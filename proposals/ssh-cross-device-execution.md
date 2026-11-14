@@ -6,6 +6,8 @@
 
 接口遵循 [AI Native 与统一能力接口](../docs/ai-native-capabilities.md)：文本帮助、结构化描述和内部执行接口共用能力定义；外部 Agent 仅凭逐级帮助即可完成配置、诊断和调用。
 
+Snow 使用 Python 实现，CLI、Execution Core 以及后续 Daemon、Scheduler 和目标端 Worker 共用同一 Python 工程与核心逻辑。以 Python 包发布，提供 `snow-agent` 命令入口；部署 Snow 的设备安装受支持的 Python 运行时及项目依赖，最低版本与依赖范围在工程配置中统一声明。
+
 首个交付闭环包含设备注册、连接检查、同步执行、命令复用和结构化错误。优先验证 macOS、Linux；其他远端 shell 和 Windows 执行环境需要相应适配。
 
 长期部署按调用端和目标端均安装 Snow 设计：调用端负责发起与编排，目标端 Snow 负责执行和任务生命周期。首期完成同步 SSH 链路，后续接入目标端 Worker、异步任务和恢复能力。异步执行沿用架构文档中的 Task Daemon，调度沿用 Job；文件同步和交互式终端不属于本次执行闭环。
@@ -143,7 +145,7 @@ JSON 结果至少包含 `schema_version`、`host`、`status`、`execution`、`ex
 
 | 步骤 | 交付内容 | 完成条件 |
 | --- | --- | --- |
-| 1. 能力声明与本地基线 | 建立 CLI 入口、统一命令声明、公共参数及本地 Executor；确定语言和打包方式 | 离线逐级 help 可读；本地 argv、退出码和 JSON 契约可验证 |
+| 1. 能力声明与本地基线 | 建立 Python 工程和包发布配置，声明运行时版本与依赖；提供 snow-agent 命令入口、统一命令声明、公共参数及本地 Executor | 包安装后命令可用；离线逐级 help 可读；本地 argv、退出码和 JSON 契约可验证 |
 | 2. 配置资源 | 实现 init、Host 与 Command 的增查删、配置校验及原子写入 | 可以保存并读回目标；不覆盖冲突配置、不产生悬空引用 |
 | 3. SSH 传输与执行入口 | 分离 SSH 传输和目标端执行入口；实现首期 POSIX 编码器、包装器控制记录及 host test | 参数边界正确；业务退出码与传输结果可区分；上层不依赖包装器协议 |
 | 4. 执行闭环 | 实现远程 exec、command check/run、超时和输出处理 | 同一 Core 完成本地与远端调用；错误和恢复建议可解析 |

@@ -7,6 +7,8 @@
 
 Snow 是单一的本地 CLI + 可选 Daemon，负责跨设备执行、可复用的命令注册、自动化调度、异步任务，以及未来的 Agent 委派和 Snow 自身 Agent Loop。
 
+实现语言为 Python；CLI、核心执行逻辑、Daemon 和目标端 Worker 共用同一工程，以 Python 包提供 `snow-agent` 命令入口。
+
 - **第一优先级**：备用机执行循环 Job，主力机保留 meishi 等 CLI 的登录态，通过 SSH 调用主力机命令；不复制业务凭据。
 
 - **AI Native 的最低契约**：任意能运行 CLI 的外部 Agent，无须 Snow 自有模型、Prompt 或 Skill，也能仅阅读 `--help` 完成配置和使用。
