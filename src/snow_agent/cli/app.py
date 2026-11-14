@@ -1,0 +1,363 @@
+"""CLI application: dispatch parsed invocations to core operations.
+
+Dispatch rules: ``--help`` (at any level) and command groups render help;
+everything else maps to a core service call. Exit codes: confirmed business
+exit keeps the target's code, Snow-side failures exit 1, unknown outcomes
+exit 2. In ``--json`` mode stdout carries exactly one result object.
+"""
+
+from __future__ import annotations
+
+import sys
+
+from .. import __version__
+from ..core import help as help_mod
+from ..core import services
+from ..core.errors import SnowError
+from ..core.models import ExecutionRequest, ExecutionResult, interrupted_result
+from ..core.util import parse_duration
+from .parser import ParsedInvocation, parse_invocation
+from .render import (
+    emit_json,
+    error_envelope,
+    render_check_report,
+    render_command_line,
+    render_error,
+    render_host_line,
+    render_test_report,
+    success_envelope,
+)
+
+
+def run_cli(argv: list[str]) -> int:
+    """Console entry point for argument invocations. Returns the process exit code."""
+    args = list(argv)
+    json_requested = _argv_requests_json(args)
+    try:
+        parsed = parse_invocation(args)
+        return _dispatch(parsed)
+    except SnowError as err:
+        if json_requested:
+            emit_json(error_envelope(err))
+        else:
+            render_error(err)
+        return 1
+    except KeyboardInterrupt:
+        print("error[interrupted]: interrupted before completion.", file=sys.stderr)
+        return 2
+
+
+def _argv_requests_json(args: list[str]) -> bool:
+    for token in args:
+        if token == "--":
+            return False
+        if token == "--json":
+            return True
+    return False
+
+
+def _dispatch(parsed: ParsedInvocation) -> int:
+    if parsed.options.get("--version"):
+        return _render_version(parsed)
+    if parsed.wants_help or parsed.path == () or parsed.decl.is_group:
+        return _render_help_for(parsed.path, parsed.options)
+    handler = _HANDLERS.get(parsed.path)
+    if handler is None:  # the table and the declaration tree are built together
+        raise SnowError(
+            "unknown_command",
+            f"There is no handler for '{' '.join(parsed.path)}'.",
+            next_steps=("Run 'snow-agent --help' to see available commands.",),
+        )
+    return handler(parsed)
+
+
+# ---- help ------------------------------------------------------------------
+
+
+def _render_version(parsed: ParsedInvocation) -> int:
+    """One version line in text mode; a version object with --json."""
+    if parsed.options.get("--json"):
+        emit_json({"schema_version": 1, "kind": "version", "version": __version__})
+    else:
+        sys.stdout.write(f"snow-agent {__version__}\n")
+    return 0
+
+
+def _render_help_for(path: tuple[str, ...], options: dict[str, str | bool]) -> int:
+    fmt = options.get("--format")
+    if fmt is not None and fmt not in ("text", "json"):
+        raise SnowError(
+            "invalid_option_value",
+            f"Unknown --format value {fmt!r}; expected 'text' or 'json'.",
+            next_steps=("Use --format text or --format json.",),
+        )
+    json_mode = fmt == "json" or (fmt is None and bool(options.get("--json")))
+    if json_mode:
+        emit_json(help_mod.capability_json(path))
+    else:
+        sys.stdout.write(help_mod.render_text(path))
+    return 0
+
+
+def _cmd_help(parsed: ParsedInvocation) -> int:
+    words = parsed.arguments.get("PATH") or []
+    return _render_help_for(tuple(words), parsed.options)
+
+
+# ---- configuration ---------------------------------------------------------
+
+
+def _cmd_init(parsed: ParsedInvocation) -> int:
+    result = services.init_config()
+    if parsed.options.get("--json"):
+        emit_json(success_envelope(result))
+        return 0
+    state = "Initialized" if result["created"] else "Already initialized"
+    print(f"{state}: {result['config_file']}")
+    print("  next: snow-agent host add main --ssh user@192.168.1.10")
+    return 0
+
+
+# ---- host ------------------------------------------------------------------
+
+
+def _cmd_host_add(parsed: ParsedInvocation) -> int:
+    host = services.add_host(parsed.arguments["NAME"], parsed.options["--ssh"])
+    if parsed.options.get("--json"):
+        emit_json(success_envelope({"host": host}))
+        return 0
+    print(f"Host '{host['name']}' added ({host['transport']}: {host['ssh_destination']}).")
+    print(f"  next: snow-agent host test {host['name']}")
+    return 0
+
+
+def _cmd_host_list(parsed: ParsedInvocation) -> int:
+    hosts = services.list_hosts()
+    if parsed.options.get("--json"):
+        emit_json(success_envelope({"hosts": hosts}))
+        return 0
+    if not hosts:
+        print("No hosts registered.")
+        print("  next: snow-agent host add main --ssh user@192.168.1.10")
+        return 0
+    print("Registered hosts:")
+    for host in hosts:
+        print(render_host_line(host))
+    return 0
+
+
+def _cmd_host_show(parsed: ParsedInvocation) -> int:
+    host = services.show_host(parsed.arguments["NAME"])
+    if parsed.options.get("--json"):
+        emit_json(success_envelope({"host": host}))
+        return 0
+    print(f"name: {host['name']}")
+    print(f"transport: {host['transport']}")
+    print(f"ssh_destination: {host['ssh_destination']}")
+    return 0
+
+
+def _cmd_host_test(parsed: ParsedInvocation) -> int:
+    report = services.test_host(parsed.arguments["NAME"])
+    if parsed.options.get("--json"):
+        emit_json(report)
+    else:
+        print(render_test_report(report))
+    if report["status"] == "pass":
+        return 0
+    return 2 if report["status"] == "unknown" else 1
+
+
+def _cmd_host_remove(parsed: ParsedInvocation) -> int:
+    result = services.remove_host(parsed.arguments["NAME"])
+    if parsed.options.get("--json"):
+        emit_json(success_envelope(result))
+        return 0
+    print(f"Host '{result['removed']}' removed.")
+    return 0
+
+
+# ---- command ---------------------------------------------------------------
+
+
+def _cmd_command_add(parsed: ParsedInvocation) -> int:
+    cmd = services.add_command(
+        parsed.arguments["NAME"],
+        parsed.options.get("--host", "local"),
+        parsed.options["--bin"],
+        parsed.options.get("--cwd"),
+    )
+    if parsed.options.get("--json"):
+        emit_json(success_envelope({"command": cmd}))
+        return 0
+    print(f"Command '{cmd['name']}' added (host: {cmd['host']}, bin: {cmd['bin']}).")
+    print(f"  next: snow-agent command check {cmd['name']}")
+    return 0
+
+
+def _cmd_command_list(parsed: ParsedInvocation) -> int:
+    commands = services.list_commands()
+    if parsed.options.get("--json"):
+        emit_json(success_envelope({"commands": commands}))
+        return 0
+    if not commands:
+        print("No commands registered.")
+        print("  next: snow-agent command add NAME --host HOST --bin EXECUTABLE")
+        return 0
+    print("Registered commands:")
+    for cmd in commands:
+        print(render_command_line(cmd))
+    return 0
+
+
+def _cmd_command_show(parsed: ParsedInvocation) -> int:
+    cmd = services.show_command(parsed.arguments["NAME"])
+    if parsed.options.get("--json"):
+        emit_json(success_envelope({"command": cmd}))
+        return 0
+    print(f"name: {cmd['name']}")
+    print(f"host: {cmd['host']}")
+    print(f"bin: {cmd['bin']}")
+    print(f"cwd: {cmd['cwd'] if cmd['cwd'] is not None else '(target default)'}")
+    return 0
+
+
+def _cmd_command_check(parsed: ParsedInvocation) -> int:
+    report = services.check_command(parsed.arguments["NAME"])
+    if parsed.options.get("--json"):
+        emit_json(report)
+    else:
+        print(render_check_report(report))
+    if report["result"] == "pass":
+        return 0
+    return 2 if report["result"] == "unknown" else 1
+
+
+def _cmd_command_run(parsed: ParsedInvocation) -> int:
+    cmd = services.resolve_command(parsed.arguments["NAME"])
+    request = ExecutionRequest(
+        host=cmd.host,
+        argv=(cmd.bin, *parsed.target_argv),
+        cwd=cmd.cwd,
+        stdin=_forwardable_stdin(),
+        timeout=_optional_timeout(parsed),
+    )
+    capture = bool(parsed.options.get("--json"))
+    result = _run_with_interrupt(
+        lambda is_capture: services.execute(request, capture=is_capture), cmd.host, capture
+    )
+    return _emit_execution(result, capture=capture)
+
+
+def _cmd_command_remove(parsed: ParsedInvocation) -> int:
+    result = services.remove_command(parsed.arguments["NAME"])
+    if parsed.options.get("--json"):
+        emit_json(success_envelope(result))
+        return 0
+    print(f"Command '{result['removed']}' removed.")
+    return 0
+
+
+# ---- exec ------------------------------------------------------------------
+
+
+def _cmd_exec(parsed: ParsedInvocation) -> int:
+    target_argv = parsed.target_argv
+    if not target_argv:
+        raise SnowError(
+            "invalid_arguments",
+            "No target command after '--'.",
+            next_steps=(
+                "Put the target command after '--', e.g."
+                " snow-agent exec --host main -- meishi unread.",
+            ),
+        )
+    request = ExecutionRequest(
+        host=parsed.options.get("--host", "local"),
+        argv=tuple(target_argv),
+        cwd=parsed.options.get("--cwd"),
+        stdin=_forwardable_stdin(),
+        timeout=_optional_timeout(parsed),
+    )
+    capture = bool(parsed.options.get("--json"))
+    result = _run_with_interrupt(
+        lambda is_capture: services.execute(request, capture=is_capture), request.host, capture
+    )
+    return _emit_execution(result, capture=capture)
+
+
+# ---- shared helpers --------------------------------------------------------
+
+
+def _run_with_interrupt(run, host: str, capture: bool) -> ExecutionResult:
+    """Run the request with the mode the caller chose; JSON captures, text streams."""
+    try:
+        return run(capture)
+    except KeyboardInterrupt:
+        return interrupted_result(host, duration_ms=0, output_complete=False)
+
+
+def _optional_timeout(parsed: ParsedInvocation) -> float | None:
+    raw = parsed.options.get("--timeout")
+    if raw is None:
+        return None
+    return parse_duration(str(raw))
+
+
+def _forwardable_stdin() -> bytes:
+    """Forward piped/file stdin; a terminal (or unavailable) stdin becomes EOF."""
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return b""
+        return sys.stdin.buffer.read() or b""
+    except (OSError, ValueError, AttributeError):
+        return b""
+
+
+def _emit_execution(result: ExecutionResult, *, capture: bool) -> int:
+    if capture:
+        emit_json(result.to_dict())
+        return _execution_exit_code(result)
+    if result.stdout_raw is not None:
+        sys.stdout.buffer.write(result.stdout_raw)
+        sys.stdout.buffer.flush()
+    if result.stderr_raw is not None:
+        sys.stderr.buffer.write(result.stderr_raw)
+        sys.stderr.buffer.flush()
+    if result.error:
+        _print_result_error(result.error)
+    return _execution_exit_code(result)
+
+
+def _print_result_error(error: dict) -> None:
+    print(f"error[{error.get('code')}]: {error.get('message')}", file=sys.stderr)
+    for step in error.get("next_steps") or ():
+        print(f"  next: {step}", file=sys.stderr)
+
+
+def _execution_exit_code(result: ExecutionResult) -> int:
+    if result.status == "completed":
+        return 0
+    if result.status == "failed":
+        if result.execution == "finished":
+            return int(result.exit_code)
+        return 1
+    return 2
+
+
+_HANDLERS = {
+    ("help",): _cmd_help,
+    ("init",): _cmd_init,
+    ("host", "add"): _cmd_host_add,
+    ("host", "list"): _cmd_host_list,
+    ("host", "show"): _cmd_host_show,
+    ("host", "test"): _cmd_host_test,
+    ("host", "remove"): _cmd_host_remove,
+    ("command", "add"): _cmd_command_add,
+    ("command", "list"): _cmd_command_list,
+    ("command", "show"): _cmd_command_show,
+    ("command", "check"): _cmd_command_check,
+    ("command", "run"): _cmd_command_run,
+    ("command", "remove"): _cmd_command_remove,
+    ("exec",): _cmd_exec,
+}

@@ -1,0 +1,432 @@
+"""User-level configuration: hosts and reusable commands.
+
+Stored as a single JSON document with ``schema_version``. Writes are atomic
+(temp file + fsync + rename) and serialised with an flock lock file, so
+concurrent processes never lose updates. The directory is kept owner-only
+(0700) and the config file 0600. ``SNOW_AGENT_CONFIG_DIR`` overrides the
+location (used by tests); the default is ``~/.snow-agent``.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import tempfile
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, TypeVar
+
+from .errors import SnowError
+
+SCHEMA_VERSION = 1
+CONFIG_FILENAME = "config.json"
+LOCK_FILENAME = "config.lock"
+CONFIG_DIR_ENV = "SNOW_AGENT_CONFIG_DIR"
+
+_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+RESERVED_HOST_NAMES = ("local",)
+
+T = TypeVar("T")
+
+
+@dataclass
+class HostConfig:
+    """One registered remote execution target."""
+
+    name: str
+    transport: str
+    ssh_destination: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "name": self.name,
+            "transport": self.transport,
+            "ssh_destination": self.ssh_destination,
+        }
+
+
+@dataclass
+class CommandConfig:
+    """One reusable executable registered on a host."""
+
+    name: str
+    host: str
+    bin: str
+    cwd: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"name": self.name, "host": self.host, "bin": self.bin, "cwd": self.cwd}
+
+
+@dataclass
+class ConfigData:
+    """Parsed configuration document."""
+
+    schema_version: int
+    hosts: list[HostConfig] = field(default_factory=list)
+    commands: list[CommandConfig] = field(default_factory=list)
+
+
+def _reject_name(kind: str, value: str) -> None:
+    if not value or _CONTROL_RE.search(value) or _NAME_RE.match(value) is None:
+        raise SnowError(
+            f"invalid_{kind}_name",
+            f"Invalid {kind} name {value!r}.",
+            next_steps=(
+                "Use 1-64 characters: letters, digits, '.', '_' or '-',"
+                " starting with a letter or digit.",
+            ),
+        )
+
+
+def validate_host_name(value: str) -> None:
+    _reject_name("host", value)
+
+
+def validate_command_name(value: str) -> None:
+    _reject_name("command", value)
+
+
+def validate_ssh_destination(value: str) -> None:
+    if not value or value.startswith("-") or re.search(r"\s", value) or _CONTROL_RE.search(value):
+        raise SnowError(
+            "invalid_ssh_destination",
+            f"Invalid SSH destination {value!r}.",
+            next_steps=(
+                "Use an SSH destination such as user@192.168.1.10 or an alias from ~/.ssh/config; "
+                "it must not be empty, start with '-' or contain whitespace.",
+            ),
+        )
+
+
+def validate_bin(value: str) -> None:
+    if not value or value.startswith("-") or _CONTROL_RE.search(value):
+        raise SnowError(
+            "invalid_bin",
+            f"Invalid executable {value!r}.",
+            next_steps=(
+                "Use a program name or an absolute path on the target host; "
+                "it must not be empty or start with '-'.",
+            ),
+        )
+
+
+def validate_cwd(value: str) -> None:
+    if not value or not value.startswith("/") or _CONTROL_RE.search(value):
+        raise SnowError(
+            "invalid_cwd",
+            f"Invalid working directory {value!r}.",
+            next_steps=(
+                "--cwd must be an absolute path on the target host, e.g. /Users/example/workspace.",
+            ),
+        )
+
+
+class ConfigStore:
+    """Reads and writes the user-level configuration document."""
+
+    def __init__(self, base_dir: str | Path | None = None) -> None:
+        if base_dir is not None:
+            self.base_dir = Path(base_dir)
+        elif os.environ.get(CONFIG_DIR_ENV):
+            self.base_dir = Path(os.environ[CONFIG_DIR_ENV])
+        else:
+            self.base_dir = Path.home() / ".snow-agent"
+
+    @property
+    def config_path(self) -> Path:
+        return self.base_dir / CONFIG_FILENAME
+
+    # ---- low-level storage -------------------------------------------------
+
+    def ensure_layout(self) -> None:
+        """Create the config directory if needed and enforce owner-only access."""
+        self.base_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.base_dir, 0o700)
+
+    @contextmanager
+    def _locked(self):
+        self.ensure_layout()
+        fd = os.open(self.base_dir / LOCK_FILENAME, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    def _write(self, data: ConfigData) -> None:
+        payload = json.dumps(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "hosts": [host.to_dict() for host in data.hosts],
+                "commands": [cmd.to_dict() for cmd in data.commands],
+            },
+            indent=2,
+            ensure_ascii=False,
+        ) + "\n"
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=CONFIG_FILENAME + ".", suffix=".tmp", dir=self.base_dir
+        )
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload.encode("utf-8"))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, self.config_path)
+            dir_fd = os.open(self.base_dir, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    def _parse(self, raw: bytes) -> ConfigData:
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as err:
+            raise SnowError(
+                "config_corrupt",
+                f"The configuration file {self.config_path} is not valid JSON.",
+                next_steps=(
+                    "Inspect and repair the file, or remove it and run 'snow-agent init'.",
+                ),
+            ) from err
+        if not isinstance(doc, dict) or not isinstance(doc.get("schema_version"), int):
+            raise SnowError(
+                "config_corrupt",
+                f"The configuration file {self.config_path} has no valid schema_version.",
+                next_steps=(
+                    "Inspect and repair the file, or remove it and run 'snow-agent init'.",
+                ),
+            )
+        version = doc["schema_version"]
+        if version > SCHEMA_VERSION:
+            raise SnowError(
+                "config_version_too_new",
+                f"The configuration uses schema version {version}; this build supports up to "
+                f"{SCHEMA_VERSION}. Writing would break the file, so the operation was refused.",
+                next_steps=(
+                    "Run snow-agent from a build that supports this configuration schema.",
+                ),
+            )
+        if version < SCHEMA_VERSION:
+            raise SnowError(
+                "config_corrupt",
+                f"The configuration uses unknown schema version {version}.",
+                next_steps=(
+                    "Inspect and repair the file, or remove it and run 'snow-agent init'.",
+                ),
+            )
+        data = ConfigData(schema_version=version)
+        for raw_host in self._typed_list(doc.get("hosts"), "hosts"):
+            try:
+                data.hosts.append(
+                    HostConfig(
+                        name=raw_host["name"],
+                        transport=raw_host.get("transport", "ssh"),
+                        ssh_destination=raw_host["ssh_destination"],
+                    )
+                )
+            except (KeyError, TypeError) as err:
+                raise self._corrupt("a host entry is malformed") from err
+        for raw_cmd in self._typed_list(doc.get("commands"), "commands"):
+            try:
+                data.commands.append(
+                    CommandConfig(
+                        name=raw_cmd["name"],
+                        host=raw_cmd["host"],
+                        bin=raw_cmd["bin"],
+                        cwd=raw_cmd.get("cwd"),
+                    )
+                )
+            except (KeyError, TypeError) as err:
+                raise self._corrupt("a command entry is malformed") from err
+        return data
+
+    @staticmethod
+    def _typed_list(value: object, field_name: str) -> list[Any]:
+        if not isinstance(value, list):
+            raise SnowError(
+                "config_corrupt",
+                f"The configuration field {field_name!r} must be a list.",
+                next_steps=(
+                    "Inspect and repair the file, or remove it and run 'snow-agent init'.",
+                ),
+            )
+        return value
+
+    def _corrupt(self, detail: str) -> SnowError:
+        return SnowError(
+            "config_corrupt",
+            f"The configuration file {self.config_path} is corrupt: {detail}.",
+            next_steps=("Inspect and repair the file, or remove it and run 'snow-agent init'.",),
+        )
+
+    def load(self) -> ConfigData:
+        """Read the configuration; a missing file is an empty configuration."""
+        self.ensure_layout()
+        if not self.config_path.exists():
+            return ConfigData(schema_version=SCHEMA_VERSION)
+        return self._parse(self.config_path.read_bytes())
+
+    def mutate(self, mutator: Callable[[ConfigData], T]) -> T:
+        """Read-modify-write under the lock so concurrent writers never lose updates."""
+        with self._locked():
+            if self.config_path.exists():
+                data = self._parse(self.config_path.read_bytes())
+            else:
+                data = ConfigData(schema_version=SCHEMA_VERSION)
+            result = mutator(data)
+            self._write(data)
+            return result
+
+    # ---- resource operations ----------------------------------------------
+
+    def init(self) -> dict[str, Any]:
+        """Create the configuration file if missing; never overwrites existing data."""
+        with self._locked():
+            created = not self.config_path.exists()
+            if created:
+                self._write(ConfigData(schema_version=SCHEMA_VERSION))
+            return {
+                "config_dir": str(self.base_dir),
+                "config_file": str(self.config_path),
+                "created": created,
+                "schema_version": SCHEMA_VERSION,
+            }
+
+    def add_host(self, name: str, ssh_destination: str) -> dict[str, Any]:
+        validate_host_name(name)
+        if name in RESERVED_HOST_NAMES:
+            raise SnowError(
+                "reserved_host_name",
+                "'local' is the built-in local execution target and cannot be registered.",
+                next_steps=("Choose another alias; 'local' always works without registration.",),
+            )
+        validate_ssh_destination(ssh_destination)
+
+        def op(data: ConfigData) -> dict[str, Any]:
+            if any(host.name == name for host in data.hosts):
+                raise SnowError(
+                    "host_already_exists",
+                    f"Host {name!r} already exists; the existing configuration was kept.",
+                    next_steps=(
+                        f"Inspect it with 'snow-agent host show {name}'.",
+                        f"Replace it with 'snow-agent host remove {name}'"
+                        " followed by 'snow-agent host add'.",
+                    ),
+                )
+            host = HostConfig(name=name, transport="ssh", ssh_destination=ssh_destination)
+            data.hosts.append(host)
+            return host.to_dict()
+
+        return self.mutate(op)
+
+    def add_command(self, name: str, host: str, bin_path: str, cwd: str | None) -> dict[str, Any]:
+        validate_command_name(name)
+        validate_bin(bin_path)
+        if cwd is not None:
+            validate_cwd(cwd)
+
+        def op(data: ConfigData) -> dict[str, Any]:
+            if host != "local" and not any(existing.name == host for existing in data.hosts):
+                raise SnowError(
+                    "host_not_found",
+                    f"Host {host!r} is not registered; the command was not saved.",
+                    next_steps=(
+                        "Run 'snow-agent host list' to see registered hosts.",
+                        "Register the host first with"
+                        " 'snow-agent host add <alias> --ssh DESTINATION'.",
+                    ),
+                )
+            if any(cmd.name == name for cmd in data.commands):
+                raise SnowError(
+                    "command_already_exists",
+                    f"Command {name!r} already exists; the existing configuration was kept.",
+                    next_steps=(
+                        f"Inspect it with 'snow-agent command show {name}'.",
+                        f"Replace it with 'snow-agent command remove {name}'"
+                        " followed by 'snow-agent command add'.",
+                    ),
+                )
+            cmd = CommandConfig(name=name, host=host, bin=bin_path, cwd=cwd)
+            data.commands.append(cmd)
+            return cmd.to_dict()
+
+        return self.mutate(op)
+
+    def remove_host(self, name: str) -> dict[str, Any]:
+        def op(data: ConfigData) -> dict[str, Any]:
+            referenced = [cmd.name for cmd in data.commands if cmd.host == name]
+            if referenced:
+                raise SnowError(
+                    "host_in_use",
+                    f"Host {name!r} is still referenced by {len(referenced)} command(s);"
+                    " it was not removed.",
+                    next_steps=(
+                        "Remove or reassign the referencing commands first.",
+                        "List them with 'snow-agent command list'.",
+                    ),
+                    details={"referenced_by": referenced},
+                )
+            found = [host for host in data.hosts if host.name == name]
+            if not found:
+                raise SnowError(
+                    "host_not_found",
+                    f"Host {name!r} is not registered.",
+                    next_steps=("Run 'snow-agent host list' to see registered hosts.",),
+                )
+            data.hosts.remove(found[0])
+            return {"removed": name}
+
+        return self.mutate(op)
+
+    def remove_command(self, name: str) -> dict[str, Any]:
+        def op(data: ConfigData) -> dict[str, Any]:
+            found = [cmd for cmd in data.commands if cmd.name == name]
+            if not found:
+                raise SnowError(
+                    "command_not_found",
+                    f"Command {name!r} is not registered.",
+                    next_steps=("Run 'snow-agent command list' to see registered commands.",),
+                )
+            data.commands.remove(found[0])
+            return {"removed": name}
+
+        return self.mutate(op)
+
+    def _find(self, items: list[T], name: str, code: str, label: str) -> T:
+        for item in items:
+            if item.name == name:  # type: ignore[union-attr]
+                return item
+        raise SnowError(
+            code,
+            f"{label} {name!r} is not registered.",
+            next_steps=(f"Run 'snow-agent {label.lower()} list' to see registered entries.",),
+        )
+
+    def show_host(self, name: str) -> dict[str, Any]:
+        host = self._find(self.load().hosts, name, "host_not_found", "Host")
+        return host.to_dict()  # type: ignore[union-attr]
+
+    def show_command(self, name: str) -> dict[str, Any]:
+        cmd = self._find(self.load().commands, name, "command_not_found", "Command")
+        return cmd.to_dict()  # type: ignore[union-attr]
+
+    def list_hosts(self) -> list[dict[str, Any]]:
+        return [host.to_dict() for host in self.load().hosts]
+
+    def list_commands(self) -> list[dict[str, Any]]:
+        return [cmd.to_dict() for cmd in self.load().commands]

@@ -1,6 +1,6 @@
 # snow-agent CLI 命令体系与模块划分方案
 
-> **状态：设计草案（当前有效，未实现）**｜2026-11-14
+> **状态：现行设计文档**｜2026-11-14。首期已交付 `help`、`init`、`host`、`command`、`exec`（契约见第 3—8、12 节）；树中其余顶层命令为规划中，调用返回结构化 `not_available` 错误。
 > **AI Native 目标**：所有核心功能提供语义明确的 Subcommand、分层 Help、机器可读能力描述、结构化结果与可查询状态。人类、外部 Agent 和未来 Snow 自有 Agent 复用同一份能力定义及执行逻辑。
 
 ## 1. 产品定位与约束
@@ -41,6 +41,8 @@ snow-agent
 └── agent                chat | run | session（未来 Snow 自有 Agent）
 ```
 
+当前可用子树为 `help`、`init`、`host`（add|list|show|test|remove）、`command`（add|list|show|check|run|remove）与 `exec`；其余顶层命令调用即返回 `not_available`。
+
 ## 3. 任意 Agent 仅通过 help 即可自主操作
 
 帮助采用**逐层披露**，不要求一次把完整系统放进上下文：
@@ -52,12 +54,14 @@ snow-agent host add --help                # 具体必填参数、示例、返回
 snow-agent command --help                 # 注册和复用 CLI 命令
 snow-agent command add --help             # 注册参数和下一步操作
 snow-agent help command add --format json # 同一命令的结构化规范
-snow-agent job schema --format json       # Job 定义文件 Schema
+snow-agent host list --json               # 结构化结果输出
 ```
 
-每一级命令帮助至少包括：Purpose（用途）、Usage（调用形式）、Arguments/Options（类型、必填、默认值）、Examples（可直接执行的示例）、Output（返回字段及 stdout/stderr）、Errors（错误码与修复建议）、Next steps（下一步常用命令）、Side effects/Permissions（副作用与权限）。
+每个叶子命令的帮助至少包括：Purpose（用途）、Usage（调用形式）、Arguments/Options（类型、必填、默认值）、Examples（可直接执行的示例）、Output（返回字段及 stdout/stderr）、Errors（错误码与修复建议）、Next steps（下一步常用命令）、Side effects/Permissions（副作用与权限）。命令组与根级帮助以 Summary/Details、Usage、Options 与 SUBCOMMANDS 列表为主（根级另含 Examples 与快速路径），逐级下钻到叶子命令。
 根帮助提供一条短的跨设备操作路径，不铺满参数：`host add → host test → exec`；对于需要复用的远端 CLI，再提示 `command add → command check → command run`。
 所有 help 必须**离线可读**，不依赖 Daemon、网络、登录、模型或初始化；帮助和 JSON 规范从同一份命令声明生成，并用测试约束示例不失效。
+
+根帮助 OPTIONS 区声明四个根级公共选项：`--help/-h`、`--json`、`--no-input`、`--version`。`--version` 文本模式输出一行 `snow-agent 0.1.0`，`--json` 时输出 `{"schema_version":1,"kind":"version","version":"0.1.0"}`；该选项仅在根级可用，子命令携带它返回结构化 `unknown_option` 错误。
 
 ## 4. Host 设备注册：连接能力，不代表业务权限
 
@@ -83,14 +87,15 @@ snow-agent host remove main
 snow-agent exec -- git status
 snow-agent exec --host main -- meishi unread
 snow-agent exec --host main --cwd /workspace/repo -- git status
-snow-agent exec --host main --async -- meishi unread
 ```
 
-- 默认本地同步执行；`--host` 指向目标设备；`--cwd` 永远是**目标设备**的路径。异步执行返回 Task ID。
+- 默认本地同步执行；`--host` 选择目标设备；`--cwd` 是执行主机上的路径，不是调用方路径。异步执行（返回 Task ID）随 `task` 交付。
 
 - `--` 后是目标命令的 argv；默认不解释 shell 管道或重定向，需要 shell 时显式开启并额外检查权限。
 
-- 直接执行时应保持目标命令退出码，并让 `--json` 返回 stdout、stderr、exit_code、host、duration 等字段。
+- 远端执行的文本模式（无 `--json`）下，目标输出剥离 snow-agent 控制记录后逐块实时转发到本进程 stdout/stderr，不等待命令结束；本地执行在命令结束后写出输出。
+
+- 直接执行保持目标命令退出码，`--json` 返回 stdout、stderr、exit_code、host、duration_ms 等字段（完整字段见 `snow-agent exec --help`）。
 
 - SSH 断线、远端进程结果不明时使用 `unknown` 等不确定状态；不将网络故障直接视为命令未执行。
 
@@ -105,7 +110,7 @@ snow-agent command list --json
 snow-agent command remove meishi
 ```
 
-- `command` 是命名的可执行目标配置（name、host、bin、可选 cwd/执行策略），不是动态代理，也不自带 LLM。
+- `command` 是命名的可执行目标配置（name、host、bin、可选 cwd），不是动态代理，也不自带 LLM。
 
 - `command add` 仅保存配置并验证字段；`command check` 验证目标设备是否可找到/启动指定可执行程序，**不保证**其业务登录态有效；真实鉴权需运行适当的业务探测命令。
 
@@ -141,34 +146,48 @@ snow-agent command run meishi -- unread
 
 ## 8. help 的参考输出规范（命令自身即文档）
 
+当前实际输出（节选自 `snow-agent command add --help`）：
+
 ```text
-$ snow-agent command add --help
-Register a reusable local or remote executable.
+snow-agent command add — Register a reusable executable on a host.
+
+Only saves and validates the configuration. BIN may be a name found via the target's SSH session PATH or an absolute path. Optional --cwd is an absolute path on the target host. Business login state is not verified here.
 
 USAGE
   snow-agent command add NAME --host HOST --bin EXECUTABLE
 
 ARGUMENTS
-  NAME            Unique command alias (required)
+  NAME  Local alias for the command.
 
 OPTIONS
-  --host HOST     Registered host alias (default: local)
-  --bin PATH      Executable name or absolute path (required)
-  --json          Emit machine-readable result
+  --host HOST       Registered host alias, or the built-in 'local'. (default: local)
+  --bin EXECUTABLE  Executable name or absolute path on the target host.
+  --cwd PATH        Working directory on the target host (absolute path).
+  --json            Emit a machine-readable result object on stdout instead of text.
+  --help, -h        Show this help.
 
 EXAMPLES
-  snow-agent command add meishi --host main --bin meishi
+  snow-agent command add meishi --host main --bin /opt/homebrew/bin/meishi
   snow-agent command add git --host local --bin git
 
+OUTPUT
+  stdout: confirmation; --json: {schema_version, ok, command:{name, host, bin, cwd}}.
+
+ERRORS
+  command_already_exists  A command with this name exists; nothing was overwritten.
+  ...
+
 NEXT STEPS
-  snow-agent command show meishi
-  snow-agent command check meishi
-  snow-agent command run meishi -- --help
+  snow-agent command check NAME
+  snow-agent command show NAME
+
+SIDE EFFECTS
+  Writes the command entry to the user-level configuration file.
 ```
 
-`snow-agent help command add --format json` 应提供相同声明的结构化对象，包括参数类型、约束、风险等级、结果 Schema、错误类型、示例及版本。**JSON Help 是可选增强，文本 Help 是最低保障**。不要要求 Agent 必须先安装某个 Snow Skill。
+`snow-agent help command add --format json` 从同一份命令声明生成结构化对象，包括参数类型、必填与默认值、alias、结果字段、错误码、示例及版本。**JSON Help 是可选增强，文本 Help 是最低保障**。不要要求 Agent 必须先安装某个 Snow Skill。
 
-## 9. Job Scheduler：复用 Host/Command，而非每次重复配置
+## 9. Job Scheduler：复用 Host/Command，而非每次重复配置（规划中）
 
 ```bash
 snow-agent job schema --format json
@@ -205,7 +224,7 @@ steps:
 
 - 备用机承担 Scheduler，主力机执行 meishi，返回数据在备用机处理。Daemon 是 Job 调度和 Task 可靠持久化的运行时。
 
-## 10. Task 统一执行实例
+## 10. Task 统一执行实例（规划中）
 
 ```bash
 snow-agent task list --json
@@ -244,21 +263,21 @@ snow-agent agent session resume session_123
 
 1. **帮助可发现且正确**：所有命令与子命令支持 `--help`；根帮助包含主线用例；示例自动测试；可机器读取的 help 与文本 help 同源。
 
-2. **输出可解析**：业务数据 stdout，诊断信息 stderr；关键命令 `--json` 输出稳定 Schema 和结构化错误码。`--json` 在不同层级有统一放置规则。
+2. **输出可解析**：业务数据 stdout，诊断信息 stderr；关键命令 `--json` 输出稳定 Schema 和结构化错误码。子命令调用中，`--json`、`--no-input` 等子命令参数须放在子命令路径之后（如 `snow-agent exec --json -- COMMAND`）；置于路径前会被当作根级参数并返回 `unexpected_argument`（`snow-agent --json exec …` 无效）。不带子命令时 `snow-agent --json` 输出根能力对象，属根级用法。
 
 3. **不依赖交互**：脚本和外部 Agent 支持 `--no-input`；缺必要凭据或审批时清晰返回错误，不自动做危险授权。
 
-4. **增删改查完整**：资源有 list/show/create-or-add/update-if-needed/remove-or-delete、check/validate；命令写入的配置必须能读取和复核。
+4. **增删改查完整**：资源有 list/show/create-or-add/remove-or-delete、check/validate；命令写入的配置必须能读取和复核。`update` 类操作随后续迭代交付，当前以 remove + add 替换（冲突错误的提示引导该路径）。
 
 5. **无隐式魔法**：不默认猜 Host、不隐式转发任意系统命令、不静默运行 shell、不假设目标端 CLI 登录态能通过 SSH 非交互会话复用。
 
-6. **安全和幂等**：SSH 主机密钥验证、命令白名单/策略、权限范围、敏感输出脱敏、幂等执行和超时策略。任何模型都不能因会使用 CLI 就获得无限操作权限。
+6. **安全和幂等**：已落地 SSH 主机密钥验证、幂等资源写入（拒绝覆盖）、不自动重放和超时策略；命令白名单/策略、权限范围、敏感输出脱敏随后续迭代交付。任何模型都不能因会使用 CLI 就获得无限操作权限。
 
 7. **Daemon 与 help 解耦**：读取 help、查看 CLI 参数规范不需要启动服务；同步 SSH exec 可直接工作；Job 和持久任务需要 Daemon。
 
 ## 13. 分阶段交付与验收
 
-**P0 — SSH/命令复用/基础 Scheduler**：`help`、`init`、`host`、`exec`、`command`、`job`、`task` 最小集、`daemon`、`config`、`doctor`。验收为外部 Agent 只靠帮助完成设备注册、远程 meishi 调用、持久命令注册、Job 创建、启用、结果查询。运行时不依赖 LLM。
+**P0 — SSH/命令复用/基础 Scheduler**：`help`、`init`、`host`、`exec`、`command`、`job`、`task` 最小集、`daemon`、`config`、`doctor`。其中 `help`、`init`、`host`、`exec`、`command` 已交付并通过帮助驱动的验收；`job`/`task`/`daemon`/`config`/`doctor` 随后续迭代交付。P0 验收为外部 Agent 只靠帮助完成设备注册、远程 meishi 调用、持久命令注册、Job 创建、启用、结果查询。运行时不依赖 LLM。
 **P1 — 强化协议与运行时**：统一 JSON Help、Job Schema 版本化、stdio MCP、持久事件、重启/断线恢复、权限/幂等/审批和目标端 Snow Worker。
 **P2 — 外部 Agent 委派与 Snow 自身 Agent**：`delegate` + Adapter 能力矩阵、会话续接和主 Agent 恢复；随后补充 `agent chat/run`、自有 Loop、TUI。研究 Codex、Gemini CLI、OpenCode、Claude Code、Zcode、Antigravity 时区分官方能力与未经确认的猜测。
 
