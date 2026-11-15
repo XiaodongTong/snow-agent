@@ -2,7 +2,7 @@
 
 Cross-device command execution and agent orchestration CLI.
 
-snow-agent 把目标设备（host）与可复用命令（command）作为确定性资源管理：先注册可通过 SSH 访问的目标设备，再在本地或目标机上执行命令，直接复用目标机用户的登录态与业务凭据，不复制私钥或业务令牌。跨 Agent 任务委派（delegate/task/daemon）把开发方案交给执行设备上的原生编码 Agent（Codex / OpenCode / Claude Code / Antigravity CLI）持久执行：同项目任务 FIFO 串行，Snow 独立验证并受控提交。定时调度（job）、配置管理（config）、环境检查（doctor）、MCP 接入与 Snow 自有 Agent Loop 在 [docs](docs/) 中规划，随迭代交付。
+snow-agent 把目标设备（host）与可复用命令（command）作为确定性资源管理：先注册可通过 SSH 访问的目标设备，再在本地或目标机上执行命令，直接复用目标机用户的登录态与业务凭据，不复制私钥或业务令牌。跨 Agent 任务委派（delegate/task/daemon）把开发方案交给执行设备上的原生编码 Agent（Codex / OpenCode / Claude Code / Antigravity CLI / ZCode）持久执行：同项目任务 FIFO 串行，Snow 独立验证并受控提交。定时调度（job）、配置管理（config）、环境检查（doctor）、MCP 接入与 Snow 自有 Agent Loop 在 [docs](docs/) 中规划，随迭代交付。
 
 ## 安装
 
@@ -70,7 +70,7 @@ snow-agent command run meishi -- unread
 
 ```bash
 snow-agent daemon start                                             # 在执行设备上启动任务调度
-snow-agent delegate targets                                         # 查看当前设备可用的委派目标（codex / opencode / claude-code / antigravity）
+snow-agent delegate targets                                         # 查看当前设备可用的委派目标（codex / opencode / claude-code / antigravity / zcode）
 snow-agent delegate submit --cwd /workspace/repo --agent codex --file ./plans/B.md
 snow-agent task show <task_id>                                      # 轮询阶段、验证结论与提交哈希
 ```

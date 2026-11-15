@@ -21,7 +21,7 @@
 
 - **四家 CLI 全部实测跑通主链路**:双机各完成真实编码任务(沙盒 git 仓库内创建 fib.py + 测试并运行 pytest)、SSH BatchMode 非交互提交、取消信号干净、会话可恢复;验收时(2026-11-15)四条链路经独立最小调用复测依然可用。
 - **ZCode 内置 CLI 本机实测跑通同构主链路**:`--attach` 方案文件 → `--prompt` 无头执行 → `--json` 结果信封 → pytest 复跑验收;取消(SIGINT/SIGTERM)干净、会话可恢复(含 interrupted 会话);SSH 双机提交未实测。官方无独立 CLI 安装渠道,CLI 随桌面 App bundle 分发,路径随 App 升级漂移。
-- **无一例外:退出码/结果信封都不反映任务业务成败**。四家在"agent 轮次正常结束"与"任务真正成功"上均不可区分(任务内测试失败、工具被拒、甚至写错位置时照样 success/exit 0)。Snow 的 completed 判定必须来自自身 Validate(复跑测试 + git diff 核对),这是 delegate 工作流的硬规则。
+- **无一例外:退出码/结果信封都不反映任务业务成败**。已实测的五家(四家 CLI 与 ZCode 内置 CLI)在"agent 轮次正常结束"与"任务真正成功"上均不可区分(任务内测试失败、工具被拒、甚至写错位置时照样 success/exit 0)。Snow 的 completed 判定必须来自自身 Validate(复跑测试 + git diff 核对),这是 delegate 工作流的硬规则。
 - **SSH 跨设备模式统一可行**:主力机执行 + 备用机 `ssh -o BatchMode=yes` 提交;后台长任务用 `setsid`/`nohup` + 事件/退出码落盘,状态判定以主力机磁盘(session 存储 + 产物)为准;禁用 `ssh -tt`(pty 断线即 HUP 杀进程,claude 报告 E8 对照实测)。
 - **鉴权均为"缓存凭据可无头、过期需人工"**:四家 headless 都不做登录流程,凭据失效时报错不挂起;恢复登录都是一次性人工交互。Snow Preflight 必须做登录态探针,失效即挂起队列。
 - **`/goal` 目标循环能力支持**:
@@ -53,8 +53,8 @@
 
 ## Snow 接入现状
 
-持久任务、项目串行调度、双阶段上报与恢复骨架已交付，Codex / OpenCode / Claude Code / Antigravity 四个 Adapter 均已通过本机完整闭环验收（现行契约见 [docs/design.md](../design.md)）；SSH 转发通过模拟测试检查，不要求真实远端环境。调研建议不是可用目标注册表；`delegate targets` 只列已经交付并通过接入验收且当前设备可用的实现。
+持久任务、项目串行调度、双阶段上报与恢复骨架已交付，Codex / OpenCode / Claude Code / Antigravity / ZCode 五个 Adapter 均已通过本机完整闭环验收（现行契约见 [docs/design.md](../design.md)）；SSH 转发通过模拟测试检查，不要求真实远端环境。调研建议不是可用目标注册表；`delegate targets` 只列已经交付并通过接入验收且当前设备可用的实现。
 
 Agent 通过 `task report` 上报 implemented/committed，Snow 再核验验证结果、Git 状态及写入停止；正常轮次结束但漏报时有限续接原会话补报。各报告的产品级 success/退出码、原生目标循环均不能代替这一契约。
 
-首期通过 `task show` 汇总阶段、结论、提交哈希与原生会话引用；不复制完整对话建立统一日志界面。四家 CLI 的机器可读输出用于内部观察；ZCode 无头会话不进桌面任务列表，观察走 CLI 自身 db/日志，不能承诺可直接在 GUI 中查看。相关命令与阶段契约见 [CLI 架构](../cli-command-architecture.md)。
+首期通过 `task show` 汇总阶段、结论、提交哈希与原生会话引用；不复制完整对话建立统一日志界面。各目标的机器可读输出用于内部观察；ZCode 无头会话不进桌面任务列表，观察走 CLI 自身 db/日志，不能承诺可直接在 GUI 中查看。相关命令与阶段契约见 [CLI 架构](../cli-command-architecture.md)。

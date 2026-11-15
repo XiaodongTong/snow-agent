@@ -392,6 +392,7 @@ class Worker:
             task_dir=self.store.task_dir(self.task_id),
             prompt=prompt,
             env=self._agent_env(attempt, token),
+            attach=Path(task["input_path"]) if task.get("input_path") else None,
         )
         adapter = self._adapter()
         if task.get("session_id"):

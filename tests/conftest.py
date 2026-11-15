@@ -553,9 +553,9 @@ def run_ssh_argv_spy(spy: Path) -> list[list[str]]:
     ]
 
 
-# ---- delegation harness: fake jsonl agents (opencode / claude / agy) ------------
+# ---- delegation harness: fake jsonl agents (opencode / claude / agy / zcode) ----
 #
-# The three JSONL execution targets share one behaviour core (projects keyed
+# The four JSONL execution targets share one behaviour core (projects keyed
 # by cwd, persisted per-stage step queues, variants, the report/commit child
 # steps) with PYFAKE_CODEX above; each product injects a small CLI contract
 # shim: probe subcommand answers, argv shape, event stream format, the prompt
@@ -1050,6 +1050,86 @@ main()
 '''
 
 
+PYFAKE_ZCODE_SHIM = '''\
+# ---- zcode bundled-CLI contract shim --------------------------------------------
+#
+# The real target is `node <zcode.cjs> --cwd <repo> --mode yolo --json
+# (--attach <plan> | --resume <id>) --prompt <instruction>`: no per-event
+# stream, one JSON envelope (sessionId/response/usage/projection) on stdout
+# at turn end, errors as a single stderr line + exit 1. The fake installs as
+# a `node` runner next to an empty fake zcode.cjs (SNOW_ZCODE_CJS_PATH).
+
+CONFIG_ENV = "SNOW_FAKE_ZCODE_CONFIG"
+ARGV_DUMP_ENV = "SNOW_FAKE_ZCODE_ARGV_DUMP"
+PROMPT_DUMP_ENV = "SNOW_FAKE_ZCODE_DUMP_PROMPTS"
+DEFAULT_VERSION = "0.17.1"
+
+
+def new_session_id():
+    return "sess_fake-" + os.urandom(6).hex()
+
+
+def handle_probe(argv):
+    """Answer the probe invocations; returns True when argv was a probe.
+
+    ``argv`` is sys.argv[1:]: the fake zcode.cjs path followed by the CLI
+    arguments. Probe calls run outside any task (no SNOW_TASK_ID): the
+    doctor subcommand and the ping round are answered without task state.
+    """
+    rest = argv[1:]
+    probe = probe_cfg()
+    if rest and rest[0] == "doctor":
+        sys.stdout.write(
+            "zcode doctor\\n"
+            "version: " + probe.get("version", DEFAULT_VERSION) + "\\n"
+            "process: zcode-cli\\n"
+            "node: v22.22.2\\n"
+            "platform: darwin/arm64\\n"
+            "sea: no (optional)\\n"
+            "default artifact: node-bundle\\n"
+        )
+        return True
+    if os.environ.get("SNOW_TASK_ID", "") == "" and "--json" in rest and "--prompt" in rest:
+        if probe.get("ping") == "fail":
+            sys.stderr.write("Error: credentials expired\\n")
+            sys.exit(1)
+        out({
+            "sessionId": "sess_probe-" + os.urandom(6).hex(),
+            "response": "pong",
+            "usage": {"modelRequestCount": 1, "totalTokens": 10},
+            "projection": {"status": "idle"},
+        })
+        return True
+    return False
+
+
+def read_prompt(argv):
+    """`zcode --prompt` takes the prompt as the argv value after --prompt."""
+    if "--prompt" in argv:
+        return argv[argv.index("--prompt") + 1]
+    return ""
+
+
+def agent_fail(message):
+    sys.stderr.write("Error: " + message + "\\n")
+    sys.stderr.flush()
+    sys.exit(1)
+
+
+def emit_start(sid):
+    pass  # zcode announces no start event; the envelope arrives at turn end
+
+
+def emit_end(sid):
+    out({
+        "sessionId": sid,
+        "response": "fake zcode round finished",
+        "usage": {"modelRequestCount": 1, "totalTokens": 10},
+        "projection": {"status": "idle"},
+    })
+'''
+
+
 def jsonl_fake_source(product: str, shim: str) -> str:
     """Render one standalone fake agent script for ``product``."""
     source = PYFAKE_JSONL_AGENT.replace("__PYTHON__", sys.executable)
@@ -1083,3 +1163,23 @@ def fake_claude_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def fake_agy_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Install the fake agy first on PATH; return its bin directory."""
     return _install_jsonl_fake(tmp_path, monkeypatch, "agy", PYFAKE_AGY_SHIM)
+
+
+@pytest.fixture
+def fake_zcode_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Install the fake zcode target: a `node` runner plus a fake bundle .cjs.
+
+    The adapter discovers zcode.cjs through SNOW_ZCODE_CJS_PATH (the same
+    override production uses) and invokes ``node <cjs> ...``, so the fake is
+    a `node` executable first on PATH and an empty .cjs file at the
+    overridden path.
+    """
+    bin_dir = tmp_path / "fake-zcode-bin"
+    install_executable(bin_dir, "node", jsonl_fake_source("zcode-node", PYFAKE_ZCODE_SHIM))
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    bundle = tmp_path / "zcode-bundle"
+    bundle.mkdir()
+    cjs = bundle / "zcode.cjs"
+    cjs.write_text("// fake bundle entry point\n", encoding="utf-8")
+    monkeypatch.setenv("SNOW_ZCODE_CJS_PATH", str(cjs))
+    return bin_dir

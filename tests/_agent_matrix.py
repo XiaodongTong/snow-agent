@@ -1,12 +1,15 @@
-"""Shared scenario matrix for the JSONL agent fakes (opencode/claude/agy).
+"""Shared scenario matrix for the JSONL agent fakes (opencode/claude/agy/zcode).
 
 The per-target files (``test_delegation_loop_opencode.py``,
-``test_delegation_loop_claude_code.py``, ``test_delegation_loop_antigravity.py``)
-bind their fake binary fixture to :func:`make_harness_fixture` and call the
-scenario runners below. The runners are agent-agnostic and mirror the codex
-coverage of ``test_delegation_loop.py`` / ``test_delegation_recovery.py``
-against the real daemon, real workers and the real SQLite store; only the
-agent binary is a scripted double (see ``PYFAKE_JSONL_AGENT`` in conftest).
+``test_delegation_loop_claude_code.py``, ``test_delegation_loop_antigravity.py``,
+``test_delegation_loop_zcode.py``) bind their fake binary fixture to
+:func:`make_harness_fixture` and call the scenario runners below. The runners
+are agent-agnostic and mirror the codex coverage of ``test_delegation_loop.py``
+/ ``test_delegation_recovery.py`` against the real daemon, real workers and the
+real SQLite store; only the agent binary is a scripted double (see
+``PYFAKE_JSONL_AGENT`` in conftest). Envelope agents (zcode) differ where the
+session id only exists at round end: the crash-adoption runner below models the
+lost session handle, and per-target files add launch-argv/zero-envelope cases.
 """
 
 from __future__ import annotations
@@ -54,6 +57,11 @@ class JsonlAgentHarness(loop.Harness):
         return services.submit_delegation(
             cwd=str(repo), agent=self.AGENT, task=plan, **kwargs
         )
+
+    @property
+    def cjs_path(self) -> str:
+        """The bundle .cjs path the zcode adapter resolves (env override)."""
+        return os.environ.get("SNOW_ZCODE_CJS_PATH", "")
 
 
 @contextlib.contextmanager
@@ -106,9 +114,10 @@ RESUME_FLAG = {
     "opencode": "-s",
     "claude-code": "--resume",
     "antigravity": "--conversation",
+    "zcode": "--resume",
 }
-SESSION_PREFIX = {"opencode": "ses_fake-"}
-PROMPT_IN_STDIN = {"opencode", "claude-code"}  # agy carries the prompt in argv
+SESSION_PREFIX = {"opencode": "ses_fake-", "zcode": "sess_fake-"}
+PROMPT_IN_STDIN = {"opencode", "claude-code"}  # agy and zcode carry the prompt in argv
 
 
 def argv_lines(harness: JsonlAgentHarness) -> list[list[str]]:
@@ -136,11 +145,14 @@ def assert_round_argv(
     *,
     resumed: bool,
     session_id: str | None,
+    cwd: Path | str | None = None,
+    attach: Path | str | None = None,
 ) -> None:
     """Pin each adapter's verified launch argv (see src/snow_agent/adapters).
 
     ``argv`` is the fake's dump line: the adapter's arguments after the
-    binary path.
+    binary path. ``cwd``/``attach`` pin the zcode bundle CLI's working
+    directory and plan attachment when the caller knows them.
     """
     rest = list(argv)
     agent = harness.AGENT
@@ -171,12 +183,50 @@ def assert_round_argv(
             assert len(rest) == 7
         else:
             assert len(rest) == 5
+    elif agent == "zcode":
+        # node <zcode.cjs> --cwd <repo> --mode yolo --json
+        # (--attach <plan snapshot> | --resume <session id>) --prompt <prompt>
+        assert rest[0] == harness.cjs_path
+        flags = rest[1:]
+        if cwd is not None:
+            assert flags[:2] == ["--cwd", str(cwd)]
+        else:
+            assert flags[0] == "--cwd" and os.path.isabs(flags[1])
+        assert flags[2:5] == ["--mode", "yolo", "--json"]
+        if resumed:
+            assert flags[5:9] == ["--resume", session_id, "--prompt", flags[8]]
+            assert len(flags) == 9
+        else:
+            if attach is not None:
+                assert flags[5:7] == ["--attach", str(attach)]
+            else:
+                assert flags[5] == "--attach" and os.path.isabs(flags[6])
+            assert flags[7] == "--prompt" and flags[8] and len(flags) == 9
     else:  # pragma: no cover - guards a misconfigured matrix file
         raise AssertionError(f"unknown agent {agent!r}")
 
 
 def fake_session_id(store, task_id: str) -> str:
     return (store.task_dir(task_id) / "fake-session-id").read_text(encoding="utf-8").strip()
+
+
+def wait_for_agent_pid(
+    store, task_id: str, stage: str, timeout_s: float = 20.0
+) -> dict:
+    """The live agent process is recorded on the active attempt.
+
+    Envelope agents (zcode) only announce their session at round end, so
+    mid-round timing must key on the recorded agent pid instead of the
+    session id.
+    """
+    deadline = time.monotonic() + timeout_s
+    attempt: dict | None = None
+    while time.monotonic() < deadline:
+        attempt = store.active_attempt(task_id, stage)
+        if attempt and attempt.get("agent_pid"):
+            return attempt
+        time.sleep(0.1)
+    raise AssertionError(f"no live agent pid was recorded for {task_id}/{stage}")
 
 
 # ---- scenario runners -------------------------------------------------------------
@@ -637,6 +687,46 @@ def worker_crash_agent_round_adopted_and_completes(
     assert [a["kind"] for a in store.attempts_for(task_id, "implement")] == ["start"]
     # the commit stage resumed the same native session
     assert final["session"]["id"] == fake_session_id(store, task_id)
+
+
+def worker_crash_envelope_agent_blocks_without_session(
+    harness: JsonlAgentHarness, tmp_path: Path
+) -> None:
+    """Envelope-agent variant of the worker-crash scenario.
+
+    The envelope CLI announces its session only at round end, and an adopted
+    round's stdout belongs to the dead worker — so a crash mid-round loses
+    the session handle for good. The adopted round still completes and its
+    report is accepted, but the commit stage cannot resume a session and the
+    task blocks with ``no_session_to_resume`` (the workflow core requires the
+    commit round to resume; a fresh commit round is not part of the skeleton).
+    """
+    repo = make_repo(tmp_path / "repo")
+    baseline = git("rev-parse", "HEAD", cwd=repo)
+    harness.add_project(repo, implement_steps=["slow_report"])
+    harness.config["projects"][str(repo)]["implement"]["slow_report_s"] = 10
+    harness._write_config()
+    task_id = harness.submit(repo)["task_id"]
+    harness.wait_for(task_id, "running", stage="implement")
+    store = harness.store()
+    attempt_one = wait_for_agent_pid(store, task_id, "implement")
+    task = store.get_task(task_id)
+    old_worker = task["worker_pid"]
+    kill_worker(task)
+
+    wait_worker_replaced(harness, task_id, old_worker)
+    assert process_alive(old_worker) is False
+    time.sleep(1.5)  # the new worker settles on adopt-vs-relaunch
+    attempt = store.active_attempt(task_id, "implement")
+    assert attempt["attempt_id"] == attempt_one["attempt_id"]
+    assert attempt["agent_pid"] == attempt_one["agent_pid"]
+
+    final = harness.wait_for(task_id, "blocked", timeout_s=120)
+    assert final["error"]["code"] == "no_session_to_resume"
+    # the adopted implement round ran to its report; no second implement round
+    assert [a["kind"] for a in store.attempts_for(task_id, "implement")] == ["start"]
+    head = git("rev-parse", "HEAD", cwd=repo)
+    assert head == baseline  # no commit: the workflow never reached one
 
 
 def plan_secret_stays_out_of_logs_store_and_show(
