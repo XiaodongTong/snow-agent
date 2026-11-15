@@ -1,1 +1,1 @@
-"""Agent adapters: the only first-phase implementation is the Codex CLI."""
+"""Agent adapters: one module per delivered delegation target."""

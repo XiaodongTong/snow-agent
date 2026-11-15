@@ -598,8 +598,9 @@ DELEGATE = CommandDecl(
         "Delegation runs a plan through the fixed code-change workflow on the"
         " device that owns the project: an independent agent session implements,"
         " Snow independently validates, the same session commits through a"
-        " controlled script. The first delivered target is the Codex CLI; only"
-        " targets delivered and accepted on the current device are listed."
+        " controlled script. Delivered targets are codex, opencode, claude-code"
+        " and antigravity; only targets passing the current device's checks are"
+        " listed."
     ),
 )
 
@@ -623,7 +624,12 @@ DELEGATE_SUBMIT = _leaf(
         _value(
             "--cwd", "PATH", "Project root on the execution host (queue boundary).", required=True
         ),
-        _value("--agent", "AGENT", "Delegation target, e.g. codex.", required=True),
+        _value(
+            "--agent",
+            "AGENT",
+            "Delegation target: codex, opencode, claude-code or antigravity.",
+            required=True,
+        ),
         _value("--file", "FILE", "Read the plan text from this local file."),
         _value("--task", "TEXT", "Inline plan text (mutually exclusive with --file)."),
         _value(
@@ -637,7 +643,8 @@ DELEGATE_SUBMIT = _leaf(
     ),
     examples=(
         "snow-agent delegate submit --cwd /workspace/repo --agent codex --file ./plans/B.md",
-        "snow-agent delegate submit --host main --cwd /workspace/repo --agent codex"
+        "snow-agent delegate submit --cwd /workspace/repo --agent opencode --task 'Plan text'",
+        "snow-agent delegate submit --host main --cwd /workspace/repo --agent claude-code"
         " --file ./plans/B.md --idempotency-key issue-123-B",
     ),
     output=(
@@ -670,9 +677,10 @@ DELEGATE_TARGETS = _leaf(
     usage="snow-agent delegate targets [--host HOST]",
     details=(
         "A target is listed only when its adapter is delivered and the device"
-        " passes its checks (binary, verified version, subscription login)."
-        " Missing targets carry an unavailable_reason instead of requiring"
-        " extra diagnostics commands."
+        " passes its checks (binary, verified version baseline, login state and,"
+        " for opencode, an unattended-safe permission configuration). Missing"
+        " targets carry an unavailable_reason instead of requiring extra"
+        " diagnostics commands."
     ),
     options=(
         _value(
@@ -683,7 +691,7 @@ DELEGATE_TARGETS = _leaf(
     output="stdout: one line per target; --json: {schema_version, ok, targets:[...]}.",
     errors=(("host_not_found", "The requested host is not registered."),),
     side_effects="None beyond read-only probes of installed agent binaries.",
-    next_steps=("snow-agent delegate submit --cwd PATH --agent codex --file PLAN.md",),
+    next_steps=("snow-agent delegate submit --cwd PATH --agent AGENT --file PLAN.md",),
 )
 
 TASK = CommandDecl(

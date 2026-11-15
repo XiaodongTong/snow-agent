@@ -320,7 +320,7 @@ def test_targets_probe_with_fake_codex(snow_config: Path, fake_codex_bin: Path) 
 
 
 def test_targets_probe_unknown_agent() -> None:
-    result = probe_target("claude-code")
+    result = probe_target("not-a-real-agent")
     assert not result.available
     assert "no adapter" in (result.unavailable_reason or "")
 
@@ -449,7 +449,7 @@ def test_submit_unsupported_workflow_and_agent(snow_config: Path, tmp_path: Path
         )
     assert err.value.code == "unsupported_workflow"
     with pytest.raises(SnowError) as err:
-        delegation.submit_task(cwd=str(repo), agent="opencode", input_text="plan")
+        delegation.submit_task(cwd=str(repo), agent="not-a-real-agent", input_text="plan")
     assert err.value.code == "unknown_agent"
     with pytest.raises(SnowError) as err:
         delegation.submit_task(cwd=str(tmp_path / "missing"), agent="codex", input_text="plan")

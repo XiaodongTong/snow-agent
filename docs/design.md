@@ -31,7 +31,7 @@
  任务 Worker（独立进程；持有项目/仓库锁与 Agent 进程组）
    │                      │
  Agent Adapter         阶段核验 / 受控 Git
- （首期 Codex）             ▲
+ （已交付四目标）           ▲
    │                      │
  目标 Agent ── 任务 IPC 上报（socket + token）──┘
 ```
@@ -41,7 +41,17 @@
 - **Worker**：每个活动任务一个独立进程，先取得项目/仓库文件锁再经 SQLite 比较更新领取任务（锁竞争时任务保持 queued 由 Daemon 重试），持有 Agent 进程组、任务 IPC（本地 socket 与轮次 token），经同一 Core 事务写执行端 SQLite。Worker 死亡后的处理走统一恢复决策表：依据持久记录判定 hold（worker 仍存活）、requeue（从核实阶段续接，含提交意图与 Git 实际提交的唯一匹配回收）或 blocked（需人工核实）。
 - **Loop**：正常轮次结束但漏报时，Worker 在同一原生会话内有限续接补报；每阶段连续自动补报最多 2 轮且共享阶段期限，人工 resume 授权新轮次并刷新期限，超限或真实失败转 blocked。自主循环（超出漏报补报的规划与重试）未实现。
 - **Router**：未实现。目标由调用方在 `delegate submit --agent` 显式选择；自动路由策略待确定。
-- **Agent Adapter**：已交付 Codex Adapter（probe 启动前探测、start 新会话、resume 续接、轮次事件观察与受控停止）：新会话以 `codex exec --json --sandbox workspace-write` 启动，续接用 `codex exec resume <session-id>` 回到同一会话；业务完成判定留在 Core 工作流。其他 Agent 依据独立调研逐个验收接入，不提前列入目标。
+- **Agent Adapter**：每个目标一个 Adapter 模块（probe 启动前探测、start 新会话、resume 续接、轮次事件观察与受控停止），已交付 Codex / OpenCode / Claude Code / Antigravity；注册表只登记已交付且通过接入验收的目标，业务完成判定留在 Core 工作流。各目标已验证的启动/续接/取消契约与探测门槛：
+
+  | 目标 | 启动（新会话） | 续接 | 取消阶梯 | 版本基线与探测门槛 |
+  | --- | --- | --- | --- | --- |
+  | `codex` | `codex exec --json --sandbox workspace-write -C <项目> --add-dir <任务目录> -`，提示词走 stdin | `codex exec resume <session-id> --json -`（拒绝 `-C/--sandbox`） | SIGTERM→SIGKILL | 0.166.x/0.167.x；`codex login status` 已登录 |
+  | `opencode` | `opencode run --format json`，提示词走 stdin | `run -s <session-id>` | SIGTERM→SIGKILL | 1.18.x/1.19.x；有存储凭据；权限配置无 `ask` 规则 |
+  | `claude-code` | `claude -p --output-format stream-json --verbose --permission-mode bypassPermissions`，提示词走 stdin | `-p --resume <session-id>`（沿用同一会话） | SIGTERM→SIGKILL | 2.1.204/2.1.269；`claude auth status` loggedIn |
+  | `antigravity` | `agy --dangerously-skip-permissions --output-format stream-json -p <提示词>`，提示词走 argv | `--conversation <id>` | SIGINT→SIGTERM→SIGKILL | ≥1.5.3（1.1.x 会把文件写到工作目录之外）；`agy models` 有可用凭据；任务必须限定专用沙盒仓库 |
+
+  各目标的实测依据、无人值守风险与凭据形态见 [外部 Agent 委派能力调研](agent-delegation-research/README.md)。
+- **轮次观察的事件形态兼容**：Codex 以 `turn.completed`/`turn.failed` 事件标记轮次结束；opencode / claude-code / antigravity 的事件流没有该信号，进程退出码即终态。Worker 观察循环统一处理两者：轮询期间持续持久化会话 ID 并持续读取轮次事件，进程退出后补写会话并排空尾部事件再判定；退出码非 0（或 Codex `turn.failed`）按 `agent_failed` 阻塞，退出码 0 不证明业务成功，仍走上报核验与独立验证判定。运行中取消与 Worker 崩溃后的收养共用同一 `stop_sequence` 阶梯。
 
 Daemon 与 Worker 是独立进程；Loop 内嵌于 Worker，Adapter 接口与业务完成核验分离，CLI/MCP/未来 Snow Agent 复用同一 Core。任务状态、轮次、回报、验证、提交意图与会话引用持久化在执行端 SQLite；日志不得包含凭据、令牌或用户消息正文。
 
@@ -55,8 +65,8 @@ Daemon 与 Worker 是独立进程；Loop 内嵌于 Worker，Adapter 接口与业
 
 ## 待验证和确定
 
-- 真实 Codex 产品环境（订阅登录、真实事件流、沙盒行为）下的无人值守闭环验收；现有自动化验收以脚本化 Codex 替身驱动真实的 daemon/Worker/SQLite/IPC，不能替代真实产品行为验证。
-- 各目标 Agent 的非交互执行、状态、取消和会话恢复接口，以及不同版本的实际限制。
+- 四目标（Codex / OpenCode / Claude Code / Antigravity）的无人值守闭环已在本机以真实产品验收（单任务、同项目串行、漏报补报同会话续接、无变更结项、查询/取消）；opencode / claude-code / antigravity 的自动化验收另以脚本化替身驱动真实 daemon/Worker/SQLite/IPC。跨设备形态仍为 SSH 短请求转发加模拟验证，跨设备真实闭环未验收。
+- 已验收四目标版本基线之外（探测拒绝基线外版本）的升级验收，以及其他产品目标的接入验收。
 - 能否向桌面应用已有会话派活并接收结果；不能假设 CLI 与桌面端共享会话。
 - 崩溃恢复决策表（Worker/Agent 崩溃、漏报轮次、提交意图与 Git 实际提交的匹配回收）已实现并经单元与闭环测试验证；真实长时间运行与重叠工作区的恢复、互斥仍需实际验收。
 - 后续 Router 如何选择目标，漏报补报之外的自主循环由谁驱动，以及完成后如何主动通知或恢复发起方。
