@@ -288,7 +288,8 @@ def _cmd_delegate_targets(parsed: ParsedInvocation) -> int:
         return 0
     if not targets:
         print("No delegation targets are usable on the execution device.")
-        print("  next: install and log in a supported agent (first phase: Codex CLI).")
+        print("  next: install and log in a supported agent (codex, opencode,")
+        print("  claude-code or antigravity).")
         return 0
     print("Delegation targets:")
     for target in targets:
@@ -312,7 +313,7 @@ def _cmd_task_list(parsed: ParsedInvocation) -> int:
         return 0
     if not tasks:
         print("No tasks.")
-        print("  next: snow-agent delegate submit --cwd PATH --agent codex --file PLAN.md")
+        print("  next: snow-agent delegate submit --cwd PATH --agent AGENT --file PLAN.md")
         return 0
     print("Tasks:")
     for task in tasks:

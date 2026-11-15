@@ -1,6 +1,6 @@
 # snow-agent 使用指南
 
-snow-agent 在本地或已注册的 SSH 设备上执行命令，复用目标机用户的登录态；跨设备时把开发方案提交给项目所在设备的原生编码 Agent（首期 Codex CLI）持久执行：同项目任务串行排队，Agent 独立实现，Snow 独立验证并受控提交 Git。
+snow-agent 在本地或已注册的 SSH 设备上执行命令，复用目标机用户的登录态；跨设备时把开发方案提交给项目所在设备的原生编码 Agent（Codex / OpenCode / Claude Code / Antigravity CLI）持久执行：同项目任务串行排队，Agent 独立实现，Snow 独立验证并受控提交 Git。
 
 所有命令都有离线分层 `--help`，`--json` 输出机器可读结果。本指南按工作流展开：先跑通命令，再看字段和错误处理。
 
@@ -43,7 +43,7 @@ snow-agent command run meishi -- unread            # 按注册配置执行
 
 ## 委派：把开发方案交给原生 Agent 持久执行
 
-委派把一份方案（plan）变成执行设备上的持久任务：原生 Agent（首期 Codex CLI）在独立会话中校准并实现，Snow 独立运行验证命令，再由同一会话通过受控脚本提交 Git，全程不依赖调用方在线。
+委派把一份方案（plan）变成执行设备上的持久任务：原生 Agent（Codex / OpenCode / Claude Code / Antigravity CLI）在独立会话中校准并实现，Snow 独立运行验证命令，再由同一会话通过受控脚本提交 Git，全程不依赖调用方在线。
 
 ### 1. 启动调度并确认目标可用
 
@@ -54,7 +54,22 @@ snow-agent daemon start      # 后台单实例调度器；已运行则原样报�
 snow-agent delegate targets  # 列出当前设备可用的委派目标
 ```
 
-`delegate targets` 只列出已交付且探测通过的目标；不可用时给出 `unavailable_reason`（如未安装、版本不在已验证基线、未登录），不需要额外诊断命令。首期仅有 `codex`。
+`delegate targets` 只列出已交付且探测通过的目标；不可用时给出 `unavailable_reason`（如未安装、版本不在已验证基线、未登录），不需要额外诊断命令。已交付目标为 `codex`、`opencode`、`claude-code`、`antigravity`，探测要求与差异：
+
+| 目标 | 探测要求 | 执行差异 |
+| --- | --- | --- |
+| `codex` | 已安装且版本在已验证基线（0.166.x/0.167.x）、`codex login status` 已登录 | workspace-write 沙盒内执行，任务目录经 `--add-dir` 单独授权 |
+| `opencode` | 已安装且版本在基线（1.18.x/1.19.x）、已存储登录凭据、权限配置不含 `ask` 规则 | 无凭据会静默落到匿名免费模型，故探测明确拦截；`ask` 规则在 headless 下被自动拒绝，需配置 allow；模型由登录凭据自动选择 |
+| `claude-code` | 已安装且版本在基线（2.1.204/2.1.269）、`claude auth status` 已登录 | 鉴权复用本机 `claude` 配置的登录态；以显式 bypassPermissions 无人值守执行 |
+| `antigravity` | 已安装且版本 ≥1.5.3、`agy` 有可用凭据 | 全放行模式执行，**任务必须限定在专用沙盒仓库**，不得指向日常使用或含敏感内容的目录 |
+
+```text
+$ snow-agent delegate targets
+Delegation targets:
+  codex  available
+  claude-code  available
+  opencode  unavailable — opencode permission configuration is not unattended-safe: ...
+```
 
 ### 2. 提交方案
 
@@ -89,7 +104,7 @@ snow-agent task show t-0000000000000000 --json     # 单任务全景
 | `state` | `queued` / `running` / `blocked` / `unknown` / `completed` / `cancelled` |
 | `stage` | `preflight` → `implement` → `validate` → `commit` → `finalize` |
 | `queue_position` / `blocked_by` | 项目内排队位置 / 挡住本任务的更早任务 |
-| `session` | 原生 Agent 会话 ID、所在设备与查看指引（`codex resume <id>`） |
+| `session` | 原生 Agent 会话 ID、所在设备与按目标给出的查看指引（codex 用 `codex resume <id>`，opencode 用 `opencode export <id>`，claude-code 用 `claude --resume <id>`，antigravity 的会话存于执行设备 `~/.gemini/antigravity-cli/conversations/`） |
 | `plan_adjustments` | 方案校准记录（Agent 对照最新源码的调整说明；`no_change` 标记无需改码） |
 | `validation` | Snow 独立运行的验证命令、退出码与输出摘要 |
 | `commits` | 每个仓库的 parent → head 提交哈希；无变更时记录 `no_change` |
@@ -106,6 +121,7 @@ snow-agent task resume t-...    # 核实事实（进程/上报/Git）后从确�
 
 - **取消**：运行中取消会先停止 Agent 并确认写入停止；工作区留有未提交变更时任务转为 `blocked`（`cancel_residual_changes`），人工处理后 `resume` 完成收尾——Snow 不会自动清理、回滚或提交残留。
 - **恢复**：`resume` 先核实再续接，不重复已完成的实现或提交。典型场景：验证失败（`validation_failed`）→ 修复后 `resume` 进入同一会话的修复轮；上报哈希不匹配 → `resume` 续接补报真实哈希（受控提交幂等，不会二次提交）；进程崩溃 → 自动恢复或 `resume` 核实后继续。`queued/running/completed/cancelled` 状态不能 resume。
+- **变更清单**：受控提交要求声明的变更与实际 Git 变更完全一致；Agent 自验产生的未跟踪文件（如跑 pytest 留下的 `__pycache__`）会以 `change_list_mismatch` 阻塞，建议在项目仓库配置忽略规则（`.gitignore`），清理后 `resume` 即可完成。
 
 正常轮次结束但 Agent 漏报时，Snow 自动续接**同一会话**补报，每阶段连续自动补报最多 2 次；超限或真实失败转 `blocked` 并说明原因。同项目任务严格按提交顺序串行，前序任务未完成（含 blocked/unknown）时后续保持排队并展示 `blocked_by`；不同项目并行，重叠仓库不并发写入。
 

@@ -1,4 +1,4 @@
-"""Codex CLI adapter: the only first-phase delegation target.
+"""Codex CLI adapter: the first delivered delegation target.
 
 Launch contract (from the delegation research, verified on 0.166.0/0.167.0):
 ``codex exec --json --sandbox workspace-write -C <project> --add-dir <task-dir> -``
@@ -279,3 +279,6 @@ class CodexAdapter:
         binary = self._resolve_binary()
         argv = [binary, "exec", "resume", session_id, "--json", "-"]
         return self._spawn(argv, spec)
+
+
+Adapter = CodexAdapter

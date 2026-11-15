@@ -13,7 +13,6 @@ import fcntl
 import hashlib
 import os
 import secrets
-import signal
 import sys
 import time
 from datetime import datetime, timezone
@@ -93,12 +92,14 @@ class AdoptedAgentProcess(agent_adapters.AgentProcess):
 
     The adapter spawns the agent with ``start_new_session`` so the recorded
     agent pid doubles as the process group id; an adopting worker can observe
-    and stop the round without owning the original Popen handle.
+    and stop the round without owning the original Popen handle. The stop
+    ladder comes from the task's adapter (Antigravity wants SIGINT first).
     """
 
-    def __init__(self, pgid: int) -> None:
+    def __init__(self, pgid: int, stop_sequence: tuple[tuple[int, float], ...]) -> None:
         super().__init__()
         self._pgid = pgid
+        self._stop_sequence = stop_sequence
 
     @property
     def pid(self) -> int | None:
@@ -124,12 +125,12 @@ class AdoptedAgentProcess(agent_adapters.AgentProcess):
         return group_alive(self._pgid)
 
     def stop(self, *, grace_s: float = 10.0) -> None:
-        for sig in (signal.SIGTERM, signal.SIGKILL):
+        for sig, wait_s in self._stop_sequence:
             try:
                 os.killpg(self._pgid, sig)
             except (ProcessLookupError, PermissionError):
                 return
-            deadline = time.monotonic() + (grace_s if sig == signal.SIGTERM else 5)
+            deadline = time.monotonic() + wait_s
             while time.monotonic() < deadline:
                 if not group_alive(self._pgid):
                     return
@@ -266,13 +267,18 @@ class Worker:
         server.start()
         self.ipc = server
 
+    def _adopt(self, pgid: int) -> AdoptedAgentProcess:
+        """Adopt a recorded agent round with its product's stop ladder."""
+        agent = self.store.get_task(self.task_id)["agent"]
+        return AdoptedAgentProcess(pgid, agent_adapters.stop_sequence(agent))
+
     def _stop_agent(self) -> None:
         if self.proc is not None:
             self.proc.stop()
         for stage in ("implement", "commit"):
             attempt = self.store.active_attempt(self.task_id, stage)
             if attempt and attempt.get("agent_pid"):
-                AdoptedAgentProcess(int(attempt["agent_pid"])).stop()
+                self._adopt(int(attempt["agent_pid"])).stop()
 
     def _verify_all_agent_groups_stopped(self) -> bool:
         """Cancellation only concludes after every writer is confirmed gone."""
@@ -308,7 +314,7 @@ class Worker:
         if task.get("session_id") != proc.session_id:
             self.store.update_task(self.task_id, session_id=proc.session_id)
 
-    def _adapter(self) -> agent_adapters.CodexAdapter:
+    def _adapter(self):
         agent = self.store.get_task(self.task_id)["agent"]
         adapter_cls = agent_adapters.adapter_for(agent)
         return adapter_cls()
@@ -352,7 +358,7 @@ class Worker:
                 f" (pgid {active['agent_pid']})",
                 flush=True,
             )
-            return active, AdoptedAgentProcess(int(active["agent_pid"]))
+            return active, self._adopt(int(active["agent_pid"]))
         if active is not None:
             self.store.finish_attempt(active["attempt_id"], "aborted")
         prior = self.store.attempts_for(self.task_id, stage)
@@ -417,6 +423,16 @@ class Worker:
             rc = proc.poll()
             if rc is not None:
                 rc = proc.wait(timeout=5)
+                # The round is over: capture anything parsed in the final
+                # window (session id, late turn events) before reporting.
+                self._persist_session(proc)
+                while True:
+                    try:
+                        event = proc.events.get_nowait()
+                    except Empty:
+                        break
+                    if event.get("type") == "turn.failed":
+                        turn_failed = True
                 return (rc if rc is not None else 1) if turn_failed else rc
             if deadline is not None and datetime.now(timezone.utc) > deadline:
                 proc.stop()
@@ -461,7 +477,11 @@ class Worker:
                 self.store.finish_attempt(attempt["attempt_id"], "done")
                 return report
             if rc not in (0, None):
-                raise StageBlocked("agent_failed", {"stage": stage, "exit_code": rc})
+                stderr_tail = (getattr(proc, "stderr_tail", "") or "")[-400:]
+                detail: dict[str, Any] = {"stage": stage, "exit_code": rc}
+                if stderr_tail:
+                    detail["stderr_tail"] = stderr_tail
+                raise StageBlocked("agent_failed", detail)
             if self.store.consecutive_missing_reports(self.task_id, stage) >= (
                 delegation.MAX_MISSING_REPORTS
             ):

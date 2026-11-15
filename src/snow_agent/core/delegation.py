@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -171,14 +172,12 @@ def blocking_task(store: TaskStore, task: dict[str, Any]) -> str | None:
 def _session_view(store: TaskStore, task: dict[str, Any]) -> dict[str, Any] | None:
     if not task.get("session_id"):
         return None
+    viewer_cmd, view_hint = agent_adapters.native_viewer(task["agent"], task["session_id"])
     return {
         "id": task["session_id"],
         "device": device_id(store.base_dir),
-        "native_viewer": f"codex resume {task['session_id']}",
-        "view_hint": (
-            "On the execution device run 'codex resume <session-id>' to inspect the"
-            " native conversation; pause/block this task before taking it over."
-        ),
+        "native_viewer": viewer_cmd,
+        "view_hint": view_hint,
     }
 
 
@@ -632,11 +631,17 @@ def targets(*, store: TaskStore | None = None) -> list[dict[str, Any]]:
 
 
 def cli_invocation() -> list[str]:
-    """Absolute CLI entry used inside agent prompts and scripts."""
+    """Absolute CLI entry used inside agent prompts and scripts.
+
+    The fallback must use the running interpreter: it is executing snow_agent
+    code right now, so ``<sys.executable> -m snow_agent`` always works even
+    when no console script is on PATH and the PATH pythons cannot import the
+    package (a PATH ``python3`` produced unrunnable report commands).
+    """
     found = shutil.which("snow-agent")
     if found:
         return [found]
-    return [shutil.which("python3") or "python3", "-m", "snow_agent"]
+    return [sys.executable or shutil.which("python3") or "python3", "-m", "snow_agent"]
 
 
 def stage_deadline_iso() -> str:

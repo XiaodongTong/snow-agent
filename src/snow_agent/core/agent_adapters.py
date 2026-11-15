@@ -1,9 +1,9 @@
 """Minimal agent adapter boundary for delegated execution.
 
-The first phase ships exactly one implementation (Codex CLI, see
-:mod:`snow_agent.adapters.codex`). The registry below is deliberately the
-only place product names appear; targets that are not delivered and accepted
-are never registered, so ``delegate targets`` cannot list them.
+Delivered implementations live in :mod:`snow_agent.adapters` (one module per
+product). The registry below is deliberately the only place product names
+appear; targets that are not delivered and accepted are never registered, so
+``delegate targets`` cannot list them.
 """
 
 from __future__ import annotations
@@ -105,11 +105,25 @@ def run_probe(argv: list[str], *, timeout_s: float = 30.0) -> subprocess.Complet
     )
 
 
-def adapter_registry() -> dict[str, str]:
-    """Delivered and accepted adapter names (first phase: Codex only)."""
-    from ..adapters import codex as codex_adapter
+# Delivered adapter modules by agent name (lazy imports keep the module
+# importable without every target's adapter on the import path).
+_ADAPTER_MODULES = {
+    "codex": "codex",
+    "opencode": "opencode",
+    "claude-code": "claude_code",
+    "antigravity": "antigravity",
+}
 
-    return {"codex": codex_adapter.AGENT_NAME}
+
+def _adapter_module(agent: str):
+    import importlib
+
+    return importlib.import_module(f"snow_agent.adapters.{_ADAPTER_MODULES[agent]}")
+
+
+def adapter_registry() -> dict[str, str]:
+    """Delivered and accepted adapter names."""
+    return dict.fromkeys(_ADAPTER_MODULES)
 
 
 def validate_agent_name(agent: str) -> None:
@@ -133,19 +147,60 @@ def probe_target(agent: str) -> ProbeResult:
             checks=[],
             unavailable_reason=f"no adapter for {agent!r} is delivered in this build",
         )
-    from ..adapters import codex as codex_adapter
-
-    if agent == codex_adapter.AGENT_NAME:
-        return codex_adapter.probe()
-    return ProbeResult(agent=agent, available=False, unavailable_reason="unknown adapter")
+    return _adapter_module(agent).probe()
 
 
 def adapter_for(agent: str):
     """Return the adapter class for a registered agent name."""
     validate_agent_name(agent)
-    from ..adapters import codex as codex_adapter
+    return _adapter_module(agent).Adapter
 
-    return codex_adapter.CodexAdapter
+
+def stop_sequence(agent: str) -> tuple[tuple[int, float], ...]:
+    """The adapter's cancellation ladder as ``(signal, grace seconds)`` pairs.
+
+    Antigravity needs SIGINT first (its documented interrupt path); the
+    others stop on SIGTERM like Codex. Callers that only hold a recorded
+    agent pid (adoption after a worker crash) use this to stop the round
+    the way its product expects.
+    """
+    validate_agent_name(agent)
+    import signal as _signal
+
+    default = ((_signal.SIGTERM, 10.0), (_signal.SIGKILL, 5.0))
+    return getattr(_adapter_module(agent), "STOP_SEQUENCE", default)
+
+
+def native_viewer(agent: str, session_id: str) -> tuple[str, str]:
+    """Per-product (command, hint) for inspecting a native conversation."""
+    if agent == "codex":
+        return (
+            f"codex resume {session_id}",
+            "On the execution device run 'codex resume <session-id>' to inspect the"
+            " native conversation; pause/block this task before taking it over.",
+        )
+    if agent == "opencode":
+        return (
+            f"opencode export {session_id}",
+            "On the execution device run 'opencode export <session-id>' for a"
+            " read-only dump of the native conversation; pause/block this task"
+            " before resuming it interactively.",
+        )
+    if agent == "claude-code":
+        return (
+            f"claude --resume {session_id}",
+            "On the execution device run 'claude --resume <session-id>' to inspect"
+            " the native conversation; pause/block this task before taking it over.",
+        )
+    if agent == "antigravity":
+        return (
+            f"agy --conversation {session_id}",
+            "Antigravity conversations are stored under"
+            " ~/.gemini/antigravity-cli/conversations/ on the execution device;"
+            " continuing with 'agy --conversation <id>' starts a new turn, so"
+            " pause/block this task first.",
+        )
+    return ("", "No native viewer is known for this agent.")
 
 
 __all__ = [
@@ -155,7 +210,9 @@ __all__ = [
     "ProbeResult",
     "adapter_for",
     "adapter_registry",
+    "native_viewer",
     "probe_binary",
+    "stop_sequence",
     "probe_target",
     "run_probe",
     "validate_agent_name",

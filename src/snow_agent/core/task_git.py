@@ -152,7 +152,7 @@ def discover_repos(root: Path) -> list[RepoInfo]:
                 f"Repository {str(repo_dir)!r} registers submodules or embedded repos"
                 f" (gitlinks): {', '.join(gitlinks[:5])}.",
                 next_steps=(
-                    "First-phase delegation does not orchestrate parent/child gitlink"
+                    "Delegation does not orchestrate parent/child gitlink"
                     " commits; remove the submodule from the index or delegate a"
                     " workspace without it.",
                 ),

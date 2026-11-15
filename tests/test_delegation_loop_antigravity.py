@@ -1,0 +1,106 @@
+"""Delegation scenario matrix for the fake ``agy`` CLI.
+
+Mirrors the codex coverage of test_delegation_loop.py /
+test_delegation_recovery.py for the Antigravity target: the real daemon,
+workers and store run against the scripted fake ``agy`` (``conversation_id``
+top-level init/result events, ``--conversation <id>`` resume, prompt as the
+final ``-p`` argv value; see conftest).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import _agent_matrix as matrix
+from _agent_matrix import JsonlAgentHarness
+
+
+class AntigravityHarness(JsonlAgentHarness):
+    AGENT = "antigravity"
+    CONFIG_ENV = "SNOW_FAKE_AGY_CONFIG"
+    CONFIG_NAME = "fake-agy-config.json"
+    ARGV_DUMP_ENV = "SNOW_FAKE_AGY_ARGV_DUMP"
+    PROMPT_DUMP_ENV = "SNOW_FAKE_AGY_DUMP_PROMPTS"
+
+
+harness = matrix.make_harness_fixture("fake_agy_bin", AntigravityHarness)
+
+
+def test_happy_path_single_repo(harness, tmp_path: Path) -> None:
+    matrix.happy_path(harness, tmp_path)
+
+
+def test_fifo_b_then_c_same_project(harness, tmp_path: Path) -> None:
+    matrix.fifo_b_then_c_same_project(harness, tmp_path)
+
+
+def test_missing_report_auto_resume_same_session(harness, tmp_path: Path) -> None:
+    matrix.missing_report_auto_resume_same_session(harness, tmp_path)
+
+
+def test_commit_missing_report_recovers_without_second_commit(
+    harness, tmp_path: Path
+) -> None:
+    matrix.commit_missing_report_recovers_without_second_commit(harness, tmp_path)
+
+
+def test_late_report_within_grace_is_accepted(harness, tmp_path: Path) -> None:
+    matrix.late_report_within_grace_is_accepted(harness, tmp_path)
+
+
+def test_late_report_after_grace_is_rejected_stale(harness, tmp_path: Path) -> None:
+    matrix.late_report_after_grace_is_rejected_stale(harness, tmp_path)
+
+
+def test_report_after_round_with_live_child_blocks(harness, tmp_path: Path) -> None:
+    matrix.report_after_round_with_live_child_blocks(harness, tmp_path)
+
+
+def test_agent_exit_one_blocks_with_stderr_tail(harness, tmp_path: Path) -> None:
+    matrix.agent_exit_one_blocks_with_stderr_tail(harness, tmp_path)
+
+
+def test_zero_event_round_gets_missing_report_continuation(
+    harness, tmp_path: Path
+) -> None:
+    matrix.zero_event_round_gets_missing_report_continuation(harness, tmp_path)
+
+
+def test_zero_event_rounds_exhaust_budget_block(harness, tmp_path: Path) -> None:
+    matrix.zero_event_rounds_exhaust_budget_block(harness, tmp_path)
+
+
+def test_cancel_queued_task(harness, tmp_path: Path) -> None:
+    matrix.cancel_queued_task(harness, tmp_path)
+
+
+def test_cancel_running_stops_process_group(harness, tmp_path: Path) -> None:
+    matrix.cancel_running_stops_process_group(harness, tmp_path)
+
+
+def test_validation_failure_blocks_then_repair_resumes(harness, tmp_path: Path) -> None:
+    matrix.validation_failure_blocks_then_repair_resumes(harness, tmp_path)
+
+
+def test_no_change_task_completes_without_commit(harness, tmp_path: Path) -> None:
+    matrix.no_change_task_completes_without_commit(harness, tmp_path)
+
+
+def test_wrong_commit_hash_report_blocked(harness, tmp_path: Path) -> None:
+    matrix.wrong_commit_hash_report_blocked(harness, tmp_path)
+
+
+def test_multi_repo_partial_commit_failure_resumes(harness, tmp_path: Path) -> None:
+    matrix.multi_repo_partial_commit_failure_resumes(harness, tmp_path)
+
+
+def test_worker_crash_agent_round_adopted_and_completes(harness, tmp_path: Path) -> None:
+    matrix.worker_crash_agent_round_adopted_and_completes(harness, tmp_path)
+
+
+def test_plan_secret_stays_out_of_logs_store_and_show(harness, tmp_path: Path) -> None:
+    matrix.plan_secret_stays_out_of_logs_store_and_show(harness, tmp_path)
+
+
+def test_submit_requires_daemon(snow_config: Path, fake_agy_bin: Path) -> None:
+    matrix.submit_requires_daemon(snow_config, "antigravity")

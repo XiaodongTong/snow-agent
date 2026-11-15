@@ -551,3 +551,535 @@ def run_ssh_argv_spy(spy: Path) -> list[list[str]]:
         for line in spy.read_text().splitlines()
         if line.strip()
     ]
+
+
+# ---- delegation harness: fake jsonl agents (opencode / claude / agy) ------------
+#
+# The three JSONL execution targets share one behaviour core (projects keyed
+# by cwd, persisted per-stage step queues, variants, the report/commit child
+# steps) with PYFAKE_CODEX above; each product injects a small CLI contract
+# shim: probe subcommand answers, argv shape, event stream format, the prompt
+# channel (stdin vs argv) and the resume flag. PYFAKE_CODEX is intentionally
+# left untouched; controlled duplication with it keeps the existing tests
+# regression-free.
+
+PYFAKE_OPENCODE_SHIM = '''\
+# ---- opencode CLI contract shim -------------------------------------------------
+
+CONFIG_ENV = "SNOW_FAKE_OPENCODE_CONFIG"
+ARGV_DUMP_ENV = "SNOW_FAKE_OPENCODE_ARGV_DUMP"
+PROMPT_DUMP_ENV = "SNOW_FAKE_OPENCODE_DUMP_PROMPTS"
+DEFAULT_VERSION = "1.19.5"
+
+
+def new_session_id():
+    return "ses_fake-" + os.urandom(6).hex()
+
+
+def handle_probe(argv):
+    """Answer the probe subcommands; returns True when argv was a probe."""
+    head = argv[0] if argv else ""
+    probe = probe_cfg()
+    if head == "--version":
+        sys.stdout.write(probe.get("version", DEFAULT_VERSION) + "\\n")
+        return True
+    if head == "auth":
+        sys.stdout.write(str(probe.get("credentials", 3)) + " credentials\\n")
+        return True
+    if head == "debug":
+        permission = probe.get("permission", {"*": "allow"})
+        if permission == "absent":
+            sys.stdout.write(json.dumps({}) + "\\n")
+        else:
+            sys.stdout.write(json.dumps({"permission": permission}) + "\\n")
+        return True
+    return False
+
+
+def read_prompt(argv):
+    """`opencode run` takes the prompt from stdin, never from argv."""
+    return sys.stdin.read()
+
+
+def agent_fail(message):
+    sys.stderr.write("Error: " + message + "\\n")
+    sys.stderr.flush()
+    sys.exit(1)
+
+
+def emit_start(sid):
+    out({"type": "step_start", "sessionID": sid,
+         "part": {"type": "step_start", "title": "fake opencode round"}})
+
+
+def emit_end(sid):
+    out({"type": "text", "sessionID": sid,
+         "part": {"type": "text", "text": "fake opencode round finished"}})
+'''
+
+PYFAKE_CLAUDE_SHIM = '''\
+# ---- claude CLI contract shim ---------------------------------------------------
+
+CONFIG_ENV = "SNOW_FAKE_CLAUDE_CONFIG"
+ARGV_DUMP_ENV = "SNOW_FAKE_CLAUDE_ARGV_DUMP"
+PROMPT_DUMP_ENV = "SNOW_FAKE_CLAUDE_DUMP_PROMPTS"
+DEFAULT_VERSION = "2.1.204 (Claude Code)"
+
+
+def new_session_id():
+    return str(uuid.uuid4())
+
+
+def handle_probe(argv):
+    """Answer the probe subcommands; returns True when argv was a probe."""
+    head = argv[0] if argv else ""
+    probe = probe_cfg()
+    if head == "--version":
+        sys.stdout.write(probe.get("version", DEFAULT_VERSION) + "\\n")
+        return True
+    if head == "auth":
+        if probe.get("auth", "ok") == "ok":
+            status = {"loggedIn": True, "authMethod": "oauth_token",
+                      "apiProvider": "firstParty"}
+        else:
+            status = {"loggedIn": False}
+        sys.stdout.write(json.dumps(status) + "\\n")
+        return True
+    return False
+
+
+def read_prompt(argv):
+    """`claude -p` takes the prompt from stdin, never from argv."""
+    return sys.stdin.read()
+
+
+def agent_fail(message):
+    sys.stderr.write("Error: " + message + "\\n")
+    sys.stderr.flush()
+    sys.exit(1)
+
+
+def emit_start(sid):
+    out({"type": "system", "subtype": "init", "session_id": sid,
+         "cwd": os.getcwd(), "model": "fake-claude",
+         "permissionMode": "bypassPermissions"})
+
+
+def emit_end(sid):
+    out({"type": "result", "subtype": "success", "session_id": sid,
+         "is_error": False, "result": "fake claude round finished"})
+'''
+
+PYFAKE_AGY_SHIM = '''\
+# ---- agy CLI contract shim ------------------------------------------------------
+
+CONFIG_ENV = "SNOW_FAKE_AGY_CONFIG"
+ARGV_DUMP_ENV = "SNOW_FAKE_AGY_ARGV_DUMP"
+PROMPT_DUMP_ENV = "SNOW_FAKE_AGY_DUMP_PROMPTS"
+DEFAULT_VERSION = "1.5.9"
+
+
+def new_session_id():
+    return str(uuid.uuid4())
+
+
+def handle_probe(argv):
+    """Answer the probe subcommands; returns True when argv was a probe."""
+    head = argv[0] if argv else ""
+    probe = probe_cfg()
+    if head == "--version":
+        sys.stdout.write(probe.get("version", DEFAULT_VERSION) + "\\n")
+        return True
+    if head == "models":
+        mode = probe.get("auth", "ok")
+        if mode == "fail":
+            sys.stderr.write("agy: no cached credentials\\n")
+            sys.exit(1)
+        if mode == "empty":
+            return True  # exit 0 with an empty model list
+        sys.stdout.write("gemini-3-pro-preview\\ngemini-3-flash\\n")
+        return True
+    return False
+
+
+def read_prompt(argv):
+    """`agy -p` takes the prompt as the argv value after -p; stdin stays unread."""
+    if "-p" in argv:
+        return argv[argv.index("-p") + 1]
+    return ""
+
+
+def agent_fail(message):
+    sys.stderr.write("Error: " + message + "\\n")
+    sys.stderr.flush()
+    sys.exit(1)
+
+
+def emit_start(sid):
+    out({"event": "init", "conversation_id": sid, "init": {"cwd": os.getcwd()}})
+
+
+def emit_end(sid):
+    out({"event": "step_update", "conversation_id": sid,
+         "step_update": {"step": "finalizing"}})
+    out({"event": "result", "result": {"status": "SUCCESS", "conversation_id": sid}})
+'''
+
+PYFAKE_JSONL_CORE = '''\
+# ---- shared delegation fake core (behaviour mirror of PYFAKE_CODEX) -------------
+
+CONFIG_PATH = os.environ.get(CONFIG_ENV, "")
+
+
+def out(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+
+def config():
+    if not CONFIG_PATH or not os.path.exists(CONFIG_PATH):
+        return {}
+    with open(CONFIG_PATH, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def probe_cfg():
+    probe = config().get("probe")
+    return probe if isinstance(probe, dict) else {}
+
+
+def project_cfg():
+    cwd = os.getcwd()
+    projects = config().get("projects", {})
+    return projects.get(cwd, {})
+
+
+def task_dir():
+    base = os.environ["SNOW_AGENT_CONFIG_DIR"]
+    return os.path.join(base, "tasks", os.environ["SNOW_TASK_ID"])
+
+
+def session_id():
+    """One stable per-task session id, persisted like a native session."""
+    path = os.path.join(task_dir(), "fake-session-id")
+    if not os.path.exists(path):
+        sid = new_session_id()
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(sid)
+    with open(path, encoding="utf-8") as fh:
+        return fh.read().strip()
+
+
+def pop_step(stage_key):
+    """Consume the next scripted step for this task+stage.
+
+    The queue starts from the project config (<stage>_steps) on the first
+    round and then persists inside the task directory, so resumed and
+    missing-report rounds advance through the script.
+    """
+    path = os.path.join(task_dir(), "fake-step-" + stage_key)
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            queue = json.load(fh)
+    else:
+        queue = list(project_cfg().get(stage_key + "_steps") or ["report"])
+    if not queue:
+        return "report"
+    step = queue[0]
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(queue[1:], fh)
+    return step
+
+
+def run_cli(args):
+    return subprocess.run(
+        [sys.executable, "-m", "snow_agent", *args],
+        capture_output=True,
+        text=True,
+    )
+
+
+def write_implementation(cfg):
+    for change in cfg.get("implement", {}).get("files", []):
+        target = os.path.join(change["repo"], change["path"])
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write(change["content"])
+    products = os.path.join(task_dir(), "products")
+    os.makedirs(products, exist_ok=True)
+    with open(os.path.join(products, "plan-adjustments.md"), "w", encoding="utf-8") as fh:
+        fh.write(cfg.get("implement", {}).get("adjustments", "checked; no change needed"))
+    evidence = {
+        "schema_version": 1,
+        "plan_adjustments_file": "products/plan-adjustments.md",
+        "changes": [
+            {"repo": c["repo"], "paths": c["paths"]}
+            for c in cfg.get("implement", {}).get("changes", [])
+        ],
+        "validation": cfg.get("implement", {}).get("validation", []),
+        "no_change": cfg.get("implement", {}).get("no_change", False),
+    }
+    path = os.path.join(products, "implemented.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(evidence, fh)
+    return path
+
+
+def do_report(stage, path):
+    proc = run_cli(
+        [
+            "task",
+            "report",
+            os.environ["SNOW_TASK_ID"],
+            "--stage",
+            stage,
+            "--evidence-file",
+            path,
+        ]
+    )
+    if proc.returncode != 0:
+        sys.stderr.write("fake agent report failed: " + proc.stderr[-2000:] + "\\n")
+        sys.exit(3)
+
+
+def do_commit():
+    products = os.path.join(task_dir(), "products")
+    os.makedirs(products, exist_ok=True)
+    message = os.path.join(products, "commit-message.txt")
+    with open(message, "w", encoding="utf-8") as fh:
+        fh.write(project_cfg().get("commit_message", "fake agent change\\n"))
+    proc = subprocess.run(
+        [sys.executable, os.path.join(task_dir(), "commit.py"), message],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        sys.stderr.write("fake agent commit failed: " + proc.stderr[-2000:] + "\\n")
+        sys.exit(3)
+    payload = json.loads(proc.stdout)
+    commits = [
+        {"repo": c["repo"], "parent": c["parent"], "head": c["head"]}
+        for c in payload.get("commits", [])
+        if not c.get("no_change")
+    ]
+    evidence = {"schema_version": 1}
+    if commits:
+        evidence["commits"] = commits
+    else:
+        evidence["no_change"] = True
+    path = os.path.join(products, "committed.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(evidence, fh)
+    return path
+
+
+def spawn_child(seconds, touch=None):
+    """Keep a child inside the agent process group alive after the round."""
+    code = (
+        "import sys,time,os\\n"
+        "deadline=time.time()+float(sys.argv[1])\\n"
+        "target=sys.argv[2] if len(sys.argv)>2 else None\\n"
+        "while time.time()<deadline:\\n"
+        "  try:\\n"
+        "    if target: open(target,'a').write('x')\\n"
+        "  except OSError: pass\\n"
+        "  time.sleep(0.5)\\n"
+    )
+    subprocess.Popen(
+        [sys.executable, "-c", code, str(seconds), touch or ""],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def record_argv(argv):
+    dump = os.environ.get(ARGV_DUMP_ENV, "")
+    if dump:
+        with open(dump, "a", encoding="utf-8") as fh:
+            fh.write(repr(argv) + "\\n")
+
+
+def detect_stage(prompt):
+    """Split the round's stage from the Chinese markers in Snow's prompts."""
+    if "进入提交阶段" in prompt or "提交阶段" in prompt.splitlines()[0]:
+        return "commit"
+    if "未收到" in prompt and "implemented" in prompt:
+        return "implement"
+    if "未收到" in prompt:
+        return "commit"
+    if "独立验证未通过" in prompt:
+        return "implement"
+    return "implement"
+
+
+def run_step(stage, step, cfg):
+    """Execute one scripted step; the exit-code-only steps may exit here."""
+    if step == "report":
+        if stage == "implement":
+            do_report("implemented", write_implementation(cfg))
+        else:
+            do_report("committed", do_commit())
+    elif step == "missing":
+        pass
+    elif step == "child_alive":
+        if stage == "implement":
+            path = write_implementation(cfg)
+            do_report("implemented", path)
+        spawn_child(30)
+    elif step == "fail":
+        agent_fail("scripted failure")
+    elif step == "hang":
+        time.sleep(120)
+    elif step == "slow_report":
+        # Keep the round open for a while, then report normally; the delay is
+        # configured per project (implement.slow_report_s) so recovery tests
+        # can kill the worker while the agent is still mid-round.
+        time.sleep(float(cfg.get("implement", {}).get("slow_report_s", 10)))
+        if stage == "implement":
+            do_report("implemented", write_implementation(cfg))
+        else:
+            do_report("committed", do_commit())
+    elif step == "commit_only":
+        # Run the controlled commit but end the round without the stage
+        # report; the next round must recover from the persisted commit.
+        if stage == "commit":
+            do_commit()
+    elif step == "late_report":
+        # Write the evidence now, but let a detached child process report it
+        # after a delay (implement.late_report_s); the parent exits without
+        # reporting. The child records the report CLI outcome for the test.
+        if stage == "implement":
+            path = write_implementation(cfg)
+            stage_name = "implemented"
+        else:
+            path = do_commit()
+            stage_name = "committed"
+        result_file = os.path.join(task_dir(), "late-report-result.txt")
+        child = (
+            "import subprocess, sys, time\\n"
+            "time.sleep(float(sys.argv[1]))\\n"
+            "proc = subprocess.run([sys.executable, '-m', 'snow_agent', 'task', 'report',\\n"
+            "    sys.argv[2], '--stage', sys.argv[3], '--evidence-file', sys.argv[4]],\\n"
+            "    capture_output=True, text=True)\\n"
+            "with open(sys.argv[5], 'w') as fh:\\n"
+            "    print(proc.returncode, file=fh)\\n"
+            "    print(proc.stdout[-2000:], file=fh)\\n"
+            "    print(proc.stderr[-2000:], file=fh)\\n"
+        )
+        subprocess.Popen(
+            [sys.executable, "-c", child,
+             str(cfg.get("implement", {}).get("late_report_s", 16)),
+             os.environ["SNOW_TASK_ID"], stage_name, path, result_file],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    elif step == "wrong_hashes":
+        # run the controlled commit for real, then report fabricated hashes
+        do_commit()
+        products = os.path.join(task_dir(), "products")
+        path = os.path.join(products, "committed.json")
+        repos = [c["repo"] for c in cfg.get("implement", {}).get("changes", [])]
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "schema_version": 1,
+                    "commits": [
+                        {"repo": r, "parent": "0" * 40, "head": "1" * 40}
+                        for r in repos
+                    ] or [{"repo": os.getcwd(), "parent": "0" * 40, "head": "1" * 40}],
+                },
+                fh,
+            )
+        do_report("committed", path)
+    elif step == "zero_events":
+        # exit 0 without any stdout event: the round ended but announced
+        # neither a session nor a report; only the exit code is observable.
+        sys.exit(0)
+    elif step == "fail_exit":
+        agent_fail("scripted failure")
+
+
+def main():
+    argv = sys.argv[1:]
+    if handle_probe(argv):
+        sys.exit(0)
+    record_argv(argv)
+    prompt = read_prompt(argv)
+    prompt_dump = os.environ.get(PROMPT_DUMP_ENV, "")
+    if prompt_dump:
+        with open(prompt_dump, "a", encoding="utf-8") as fh:
+            fh.write(prompt + "\\n---END---\\n")
+    cfg = project_cfg()
+    plan_path = os.path.join(task_dir(), "input.md")
+    plan_text = ""
+    if os.path.exists(plan_path):
+        with open(plan_path, encoding="utf-8") as fh:
+            plan_text = fh.read()
+    for marker, override in config().get("variants", {}).items():
+        if marker in plan_text or marker in prompt:
+            cfg.setdefault("implement", {}).update(override)
+            break
+    stage = detect_stage(prompt)
+    step = pop_step(stage)
+    if step in ("zero_events", "fail_exit"):
+        # exit-code-only terminations happen before any event is emitted
+        run_step(stage, step, cfg)
+    sid = session_id()
+    emit_start(sid)
+    run_step(stage, step, cfg)
+    emit_end(sid)
+    sys.exit(0)
+'''
+
+PYFAKE_JSONL_AGENT = '''\
+#!__PYTHON__
+"""Fake __PRODUCT__ for delegation tests; see tests/conftest.py."""
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+
+__SHIM__
+
+__CORE__
+
+main()
+'''
+
+
+def jsonl_fake_source(product: str, shim: str) -> str:
+    """Render one standalone fake agent script for ``product``."""
+    source = PYFAKE_JSONL_AGENT.replace("__PYTHON__", sys.executable)
+    source = source.replace("__PRODUCT__", product)
+    source = source.replace("__SHIM__", shim.strip("\n"))
+    return source.replace("__CORE__", PYFAKE_JSONL_CORE.strip("\n"))
+
+
+def _install_jsonl_fake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, shim: str
+) -> Path:
+    bin_dir = tmp_path / f"fake-{name}-bin"
+    install_executable(bin_dir, name, jsonl_fake_source(name, shim))
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    return bin_dir
+
+
+@pytest.fixture
+def fake_opencode_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Install the fake opencode first on PATH; return its bin directory."""
+    return _install_jsonl_fake(tmp_path, monkeypatch, "opencode", PYFAKE_OPENCODE_SHIM)
+
+
+@pytest.fixture
+def fake_claude_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Install the fake claude first on PATH; return its bin directory."""
+    return _install_jsonl_fake(tmp_path, monkeypatch, "claude", PYFAKE_CLAUDE_SHIM)
+
+
+@pytest.fixture
+def fake_agy_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Install the fake agy first on PATH; return its bin directory."""
+    return _install_jsonl_fake(tmp_path, monkeypatch, "agy", PYFAKE_AGY_SHIM)
