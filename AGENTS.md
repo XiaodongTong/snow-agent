@@ -66,4 +66,4 @@ config / doctor Task Daemon       delegate / agent
 - **AI Native 与统一能力接口**（能力发现、分层帮助、状态感知、结构化结果与错误恢复原则）：[docs/ai-native-capabilities.md](docs/ai-native-capabilities.md)
 - **CLI 命令体系与模块划分**（顶层命令树、`help` 规范、`host` / `exec` / `command` / `job` / `task` / `delegate` / `agent` 模块契约、AI 友好 CLI 实现要求及分阶段交付）：[docs/cli-command-architecture.md](docs/cli-command-architecture.md)
 - **跨 Agent 任务委派与协同架构**（委派核心流程、Router / Loop / Task Daemon / Agent Adapter 职责边界与待验证项）：[docs/design.md](docs/design.md)
-- **外部 Agent 被委派执行能力调研结果**（Claude Code / Codex / OpenCode / Antigravity CLI 的实测接入结论、能力矩阵、Snow Adapter 接口草案与无人值守风险）：[docs/agent-delegation-research/README.md](docs/agent-delegation-research/README.md)
+- **外部 Agent 被委派执行能力调研结果**（Claude Code / Codex / OpenCode / Antigravity CLI / ZCode Desktop 的实测接入结论、能力矩阵、Snow Adapter 接口草案与无人值守风险）：[docs/agent-delegation-research/README.md](docs/agent-delegation-research/README.md)

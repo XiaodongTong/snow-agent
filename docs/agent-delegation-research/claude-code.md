@@ -29,7 +29,7 @@
 | # | 维度 | 判定 | 证据 |
 | --- | --- | --- | --- |
 | 1 | 产品与版本 | **已验证支持**(原生 CLI,native installer,双平台) | E0;[cli-reference](https://code.claude.com/docs/en/cli-reference) |
-| 2 | 启动 Agent 任务 | **已验证支持**(`claude -p "<任务>"` 一条命令真实执行写文件+跑命令,非仅打开 UI) | E1、E8/R1 |
+| 2 | 启动 Agent 任务 | **已验证支持**(`claude -p "<任务>"` 一条命令真实执行写文件+跑命令,非仅打开 UI;且内置 `goalNonInteractive`,支持 `claude -p "/goal <完成条件>"` 触发会话级 Stop Hook 循环自检直至条件达成) | E1、E8/R1、E10 |
 | 3 | 任务输入 | **已验证支持**(`-p` 参数与 stdin 管道均可用,特殊字符/多行/中文无损;stdin 上限 10MB 为文档值) | E2;【官方文档】headless |
 | 4 | 项目路径 | **已验证支持,受限**(cwd 即工作区与 session 归属;文件写入限定 cwd 内;但 agent 可执行影响环境的命令,如向系统 Python 安装包——cwd 之外的副作用,需 Snow 侧约束) | E1、E3 |
 | 5 | 非交互与授权 | **已验证支持,受限**(SSH 无 TTY 可运行;无凭据时明确报错 exit 1;`manual` 模式下无头授权阻塞确定性发生且可机读;`bypassPermissions` 可无人值守放行;登录 MFA/弹窗不适用于当前 env-token 鉴权方式) | E0、E4、E7、E8 |
@@ -180,6 +180,16 @@
 - 原生后台机制(结构级):`claude --bg/--background` 启动后台 agent 并立即返回,由 `claude agents` 管理;2.1.269 有 `attach/logs <id>/respawn/stop|kill <id>/rm <id>` 与 `--json`(脚本化枚举);`--bg` 不能与 `-p` 同用。【官方文档】+help 实测;实际行为【未验证+障碍:预算用尽】。
 - 判定:Snow 可以不依赖 `--bg`,用自身进程管理(setsid/_start_new_session + 输出重定向 + SIGTERM)覆盖全部生命周期;`--bg`+`claude agents` 可作为 2.1.257+ 上的增强路径,启用前需单独标定。
 
+### E10 无头 `/goal` 目标循环能力核查(二进制与 `system/init` 核查)
+
+- 目的:确认 `claude -p` 无头模式下能否使用 `/goal` 实现持续迭代直至条件达成。
+- 证据与机制:
+  - `system/init` 事件实测(E2 `L2-stream.jsonl`):`slash_commands` 清单包含内置 `"goal"`。【实测通过】
+  - 非交互专用注册(`claude` 内置 bundle 核查):除交互式 `local-jsx` 版 `/goal` 外,专门注册了 `goalNonInteractive`(`type: "local"`, `name: "goal"`, `supportsNonInteractive: true`, `isEnabled: () => !isInteractive || workspace === "remote"`),且在 `-p` 非交互模式下自动跳过交互式的 `trust_gate` 弹窗检查。【实测通过(二进制核查)】
+  - 执行机制:传入 `claude -p "/goal <condition>"` 时,向当前会话 `sessionHooksRegistry` 注册一条 `Stop` 类型的 prompt hook(`{type: "prompt", prompt: <condition>}`),并把任务指令重写为要求模型立即朝 `<condition>` 推进;每次模型准备结束响应时,Stop hook 会校验 `<condition>` 是否成立,未成立则阻止停止并继续下一轮,成立后自动移除 hook。【实测通过(二进制核查)】
+  - 硬约束:① `<condition>` 长度上限硬编码为 **4000 字符**(`Goal condition is limited to 4000 characters`),长方案不可直接塞入 `/goal` 参数,须落盘为文件后以 `/goal 完成 <方案文件路径> 的要求并通过 pytest` 触发;② 禁止传 `--disable-slash-commands`,且 settings 中不得开启 `disableAllHooks` 或 `allowManagedHooksOnly`(否则报 `/goal can't run while hooks are restricted`)。【实测通过(二进制核查)】
+- 结论:`claude -p "/goal <条件>"` 可作为单次委派进程内的自驱动闭环增强,但 Stop hook 仍属模型自评,不能替代 Snow 侧的 Validate 产物核验。
+
 ## 5. 最小可复现 Demo
 
 macOS/Linux 通用(差异处已注释)。假定 `claude` 已在 PATH 且已配置鉴权。
@@ -235,7 +245,7 @@ init 事件(`stream-json` 首行)提供运行时能力快照(model/tools/mcp/ski
 ### startTask(input, cwd, sessionPolicy) → task
 
 - argv:`claude -p --output-format stream-json --verbose --permission-mode bypassPermissions [--allowedTools …] [--disallowed-tools …] [--max-turns N] [--max-budget-usd X] [--json-schema <schema>]`。
-- 输入传递:方案文本一律走 **stdin**(避免 shell 转义与长度限制);`cwd` = 项目目录(**禁止 `$HOME`**,防项目级 settings 注入)。
+- 输入传递:方案文本一律走 **stdin**(避免 shell 转义与长度限制);`cwd` = 项目目录(**禁止 `$HOME`**,防项目级 settings 注入)。若启用 `/goal` 自驱动循环,可将输入构造为 `/goal <简短验收条件 + 落盘方案文件路径>`(条件文本须 ≤ 4000 字符,此时不可传 `--disable-slash-commands` 或 `--bare`,且必须配 `--max-turns` / `--max-budget-usd` 与外层 `timeout` 防无限续跑)。
 - sessionPolicy:`fresh`(默认)/ `resume <sid>`(`--resume`)/ `continue`(`-c`)/ `fork`(`--resume --fork-session`)/ `ephemeral`(`--no-session-persistence`)。
 - 环境加固(建议):`--setting-sources user` 或在受控目录运行,防止项目级 `.claude/settings.json` 意外注入;必要时 `--strict-mcp-config` + `--bare`。
 - 启动后读 stream 首个 `system/init` → 记录 `session_id`、`model`;超时未出现 init → `LAUNCH_FAILED`。

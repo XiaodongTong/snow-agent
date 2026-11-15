@@ -16,7 +16,7 @@
 | 维度 | 判定 | 证据 |
 | --- | --- | --- |
 | 产品与版本 | 已验证支持 | codex-cli 0.166.0(macOS 本机)/ 0.167.0(Linux 远端)实测;官方文档 learn.chatgpt.com/docs/developer-commands 列 exec 为 Stable【官方文档】【实测通过 E1/E7】 |
-| 启动 Agent 任务 | 已验证支持 | `codex exec '<prompt>'` 直接发起真实 Agent 执行(非打开 UI):E1/E2/E4a/E7a 均真实创建文件并运行测试【实测通过 E1/E7a】 |
+| 启动 Agent 任务 | 已验证支持 | `codex exec '<prompt>'` 直接发起真实 Agent 执行(非打开 UI):E1/E2/E4a/E7a 均真实创建文件并运行测试【实测通过 E1/E7a】;内置 `goals` 特性默认为 `stable / true`,提供 `create_goal`/`update_goal` 工具与 `codex_goal_extension` 跨轮续跑机制,但 `/goal` 斜杠命令仅限 TUI(`slash_dispatch.rs`),`codex exec` 不解析 `/goal` 斜杠前缀【实测通过 E9】 |
 | 任务输入 | 已验证支持 | 位置参数传 prompt(E1);stdin 管道传多行含特殊字符文本(E2,内容逐字还原正确);`-` 显式 stdin;`-i` 附图;`--output-schema` 约束 JSON 输出【实测通过 E2】【官方文档】 |
 | 项目路径 | 已验证支持 | `-C/--cd` 外部指定工作目录(E2:shell cwd 在 /tmp,会话 cwd 落在目标目录);`--worktree` 新建受管 worktree;`--add-dir` 扩展可写目录;`--skip-git-repo-check` 允许非 git 目录【实测通过 E2】【CLI help】 |
 | 非交互与授权 | 已验证支持(带条件) | 本机 ChatGPT 登录态下无人值守完成;exec 模式审批策略恒为 `never`(远端 agent 消息自述"当前审批策略为 never",E7a),不会弹审批卡死;SSH 非交互/无 TTY 可用(E7a/B2);条件:Linux 沙盒依赖 bubblewrap+非特权 user namespace,实测主机被 AppArmor 阻断,须 `danger-full-access` 或系统级修复【实测通过 E5 探针/E7a】【官方文档 sandboxing 页】 |
@@ -105,6 +105,16 @@ codex exec --json --sandbox workspace-write -o /tmp/.../e1-last-message.txt \
 - 用户本机 `~/.codex/config.toml` 已设 `approval_policy="never"`、`sandbox_mode="danger-full-access"`(实测读取)→ **exec 缺省值来自配置文件,不同机器不同,Snow 必须每次显式传 `--sandbox`,不得依赖默认**。【实测通过】
 - 关联命令:`codex doctor`(诊断安装/配置/auth 健康)、`codex queue --thread <id> --message <text> --resume`(向既有会话投递消息,实验未跑,【CLI help】级)、`codex features list`(特性开关清单,实测可列)。【CLI help】【实测通过】
 
+### E9 Goal 扩展与 `/goal` 入口边界(features + 二进制核查)
+
+- 目的:确认 `codex` 是否支持 `/goal` 目标循环及其在 `codex exec` 与 TUI/`app-server` 下的边界。
+- 证据与结论:
+  - `codex features list` 实测:`goals` 特性状态为 `stable`、默认值 `true`。【实测通过】
+  - 入口分层(`codex` 二进制符号与内置模板核查):
+    1. **TUI 斜杠命令 `/goal [<objective>|clear|edit|pause|resume]`**:位于 `tui/src/chatwidget/slash_dispatch.rs`,仅在交互式 TUI 会话中解析;在 `codex exec` 下直接传入 `/goal ...` 只会被当作普通文本发给模型,不会触发斜杠命令分发。
+    2. **底层 `codex_goal_extension`(`ext/goal/src/{tool,extension,runtime,api}.rs`)**:提供模型工具 `create_goal`(参数 `objective`、可选 `token_budget`)与 `update_goal`(状态 `complete` / `blocked` / `paused`),以及 `app-server` 协议的 `ThreadGoalSet` / `ThreadGoalGet` / `ThreadGoalClear`。在持久化线程(要求非 `--ephemeral`,报错提示 `Goal tools require a persistent thread`)且挂载 `GoalExtension` 生命周期钩子(`on_turn_stop` / `on_thread_idle`)时,每轮停止会自动渲染 `goals/continuation.md` 模板(含逐项证据核验的 `Completion audit`、`No-progress check` 与 `token_budget` 计量),直至模型核验通过并调用 `update_goal(status="complete")`(或连续 3 轮同一阻塞条件后标 `blocked`)。【实测通过(二进制核查)】
+  - 对 Snow 的含义:`codex exec` 属于单次非交互 runner,不应向 `codex exec` 传 `/goal` 斜杠文本;多轮目标闭环在 `exec` 模式下由 Snow 外层 Validate + `codex exec resume <thread_id>` 驱动(若未来接入 `app-server` 常驻通道,则可直接调用 `ThreadGoalSet` 或在指令中显式要求调用 `create_goal`)。
+
 ## 4. 最小可复现 Demo
 
 前置:已安装 codex-cli 且 `codex login status` 退出码 0;沙盒 git 仓库内含 pytest 可用环境。以下脚本可直接运行(macOS/Linux 通用;macOS 无 timeout 用 gtimeout 替代):
@@ -151,7 +161,7 @@ gtimeout 600 codex exec resume "$THREAD" --json '在 hello.py 末尾追加一行
 - **cancelTask**:向前台进程发 SIGTERM(预期 exit 143,秒级退出);确认无孤儿(`pgrep -f 'codex exec'` 仅剩无关进程);随后以 rollout 尾部 `turn_aborted` 落档"已中止"。SIGINT 亦可(exit 1)。cancel 后的写入停止已实测(中断点之后无新文件)。
 - **recoverTask**:按 rollout 判定 interrupted → `codex exec resume <thread_id> '继续完成 <原始目标>;先检查当前文件状态再续做'`;新进程产生新 turn,同一 thread_id;若任务改为后台长跑,仍用 setsid wrapper + exit.log。恢复失败(如 thread_id 不存在)报错误并暂停队列。
 - **错误映射**:exit 1 + `turn.failed` + "401" → `auth_expired`(阻断队列,待用户重登);exit 1 + `turn.failed` + 4xx/5xx/timeout 字样 → `model_or_network_error`(可重试/可切换目标);exit 2 → `cli_usage_error`(Adapter 自身 bug,上报);exit 124 → `timeout`;rollout `turn_aborted` → `cancelled`;bwrap/RTM_NEWADDR → `sandbox_unavailable`(降级 danger-full-access 需显式授权,或阻断);turn.completed + Validate 失败 → `task_failed`(进 Router 分类)。
-- **缺失项**:无服务端任务对象(不能 query 一个"远端任务号",只能查进程/文件);`exec resume` 不支持改沙盒/cwd;额度余量无查询接口(仅 usage 统计);`codex queue` 投递需 app-server daemon 配合,首轮不依赖。
+- **缺失项**:无服务端任务对象(不能 query 一个"远端任务号",只能查进程/文件);`exec resume` 不支持改沙盒/cwd;额度余量无查询接口(仅 usage 统计);`/goal` 斜杠命令仅限 TUI(`codex exec` 不解析,多轮目标续跑靠 `exec resume` 或 `app-server` 的 `codex_goal_extension`);`codex queue` 投递需 app-server daemon 配合,首轮不依赖。
 
 ## 6. 跨设备适配结论
 
