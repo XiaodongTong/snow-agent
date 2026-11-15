@@ -53,7 +53,7 @@ config / doctor Task Daemon       delegate / agent
 
 - **功能开发完成后，必须将当前的实现同步修改到对应文档**；每次改动核查受影响的文档、指令、验证设施和测试，需要时同步更新，清除与现行需求冲突的规则或基线。失败用例先查根因，不得通过删除测试来换取通过。
 - 独立功能模块的设计与契约拆分到 `./docs` 目录下的文档，并在下方「功能路由」中添加与维护引用；文档只在职责独立或现有主题确实跨界时拆分，新增或移动正文时同步更新相关入口和引用。
-- 项目提案和实施方案写入 `proposals/` 目录。不主动在 `README.md` 中添加提案或实施方案的引用；仅在用户明确要求时添加。
+- 项目提案和实施方案写入 `proposals/` 目录。`AGENTS.md` 与 `README.md` 只维护当前状态，绝对禁止引用 `proposals/` 目录下的任何文件。
 - 只记录会影响后续实现或操作选择的内容。新增约束须有明确需求、已确认的问题或实际依赖，并写清限制的行为；不从单次修复推演泛化禁令，不重复代码已表达的实现细节或已有规则。
 - 文档只描述当前有效的契约和操作：行为变化时原位更新主规则及受影响的例外，删除被替代或已确认废弃的描述。变更历史和实施过程由 Git 等记录，不在现行文档中保留流水账或删除留痕。
 - 文档不写概括全文用途或笼统声明内容尚未实现的套话；仅在影响实际使用或设计决策时说明具体状态和待确定事项。样式细节归实现与测试，文档描述行为语义及无障碍、防溢出等功能目的。
@@ -61,9 +61,9 @@ config / doctor Task Daemon       delegate / agent
 
 ## 3. 功能路由
 
-独立模块的设计与契约维护在 `./docs` 目录中（实施方案位于 `./proposals`），按功能域路由如下：
+独立模块的设计与契约维护在 `./docs` 目录中，按功能域路由如下：
 
 - **AI Native 与统一能力接口**（能力发现、分层帮助、状态感知、结构化结果与错误恢复原则）：[docs/ai-native-capabilities.md](docs/ai-native-capabilities.md)
 - **CLI 命令体系与模块划分**（顶层命令树、`help` 规范、`host` / `exec` / `command` / `job` / `task` / `delegate` / `agent` 模块契约、AI 友好 CLI 实现要求及分阶段交付）：[docs/cli-command-architecture.md](docs/cli-command-architecture.md)
 - **跨 Agent 任务委派与协同架构**（委派核心流程、Router / Loop / Task Daemon / Agent Adapter 职责边界与待验证项）：[docs/design.md](docs/design.md)
-- **SSH 跨设备调用实施方案**（`host`、`exec --host`、`command` 的 Execution Core、OpenSSH 传输与远端控制记录协议、错误恢复及双机验收步骤）：[proposals/ssh-cross-device-execution.md](proposals/ssh-cross-device-execution.md)
+- **外部 Agent 被委派执行能力调研结果**（Claude Code / Codex / OpenCode / Antigravity CLI 的实测接入结论、能力矩阵、Snow Adapter 接口草案与无人值守风险）：[docs/agent-delegation-research/README.md](docs/agent-delegation-research/README.md)

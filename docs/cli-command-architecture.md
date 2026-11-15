@@ -33,11 +33,14 @@ snow-agent
 │       | enable | disable | history | schema | delete
 ├── task                 一次异步执行实例的生命周期
 │   └── list | show | wait | result | logs | cancel | events
+├── delegate             外部 Agent 委派与项目串行调度
+│   ├── submit | targets | inspect
+│   ├── workflow         add | list | show | validate | remove
+│   └── queue            list | status | pause | resume
 ├── daemon               start | stop | status
 ├── config               get | set | list | path
 ├── doctor               检查环境、权限与运行时
 ├── mcp                  serve（stdio，可选接入）
-├── delegate             run | targets | inspect（未来 Agent 委派）
 └── agent                chat | run | session（未来 Snow 自有 Agent）
 ```
 
@@ -77,7 +80,7 @@ snow-agent host remove main
 
 - `host test` 验证连接/认证和基础远程执行，不宣称 meishi 的业务登录态可用。
 
-- 长期部署按调用端和目标端均安装 Snow 设计。SSH 承担连接与传输，目标端 Snow 承接执行和任务生命周期；首期同步入口与后续 Worker/Daemon 复用统一执行契约。
+- 普通同步 `exec --host` 通过 SSH 执行，目标设备无需安装 Snow。持久的跨设备 Agent 委派由项目所在设备运行 Snow Task Daemon，管理项目队列、工作流、状态与进程恢复；调用端经 SSH 提交和查询。
 
 - SSH 主机密钥必须校验；拒绝静默信任未知设备。主机状态异常需有结构化错误。
 
@@ -236,28 +239,50 @@ snow-agent task events task_123 --cursor 100 --json
 snow-agent task cancel task_123
 ```
 
-`task` 是一次执行实例（由异步 exec、command、job 或未来 delegate/agent 创建），不是 Job 定义。任务状态要区分 queued/running/waiting_approval/completed/failed/cancelled/unknown。事件需可持久化和按游标消费，以便发起 Agent 后续恢复和统筹；不能把未知执行状态自动重试。
+`task` 是一次执行实例（可由异步 exec、command、job、delegate 或 agent 创建），不是 Job 定义。委派任务的完整工作流同属一个顶层 Task，包含独立的 implement、validate、commit-message、git-commit 等步骤与事件。任务状态需支持 queued/running/waiting_approval/completed/failed/cancelled/unknown；项目队列额外维护可查询的 paused/blocked 状态。事件持久化并可按游标消费，供外部 Agent 在完成后继续统筹；网络或进程状态不明不能自动重复执行。跨设备 `task show/wait/result/logs/events/cancel --host main` 路由到目标机 Daemon 的权威任务记录。
 
-## 11. Delegate 与 Agent：未来任务委派与自有 Agent
+## 11. Delegate：完整项目变更任务与外部 Agent（规划中）
 
 ```bash
-snow-agent delegate targets
-snow-agent delegate inspect codex
-snow-agent delegate run --agent codex --cwd /repo --task '修复登录错误'
-snow-agent delegate run --agent opencode --host main --cwd /repo --task '补充测试'
+# 提交任务，立即返回 Task ID；file 是调用端文件，cwd 是执行端路径
+snow-agent delegate targets --host main
+snow-agent delegate inspect antigravity --host main
+snow-agent delegate submit --cwd /workspace/meishiagents --agent antigravity --workflow code-change --file ./plans/B.md
+snow-agent delegate submit --cwd /workspace/meishiagents --agent antigravity --workflow code-change --file ./plans/C.md
+snow-agent delegate submit --host main --cwd /workspace/meishiagents --agent codex --workflow code-change --file ./plans/B.md --idempotency-key issue-123-B
+snow-agent delegate submit --agent opencode --cwd /repo --workflow code-change --task '修复登录失败并验证'
 
+# 固定工作流配置
+snow-agent delegate workflow add code-change --file ./workflows/code-change.yaml
+snow-agent delegate workflow list
+snow-agent delegate workflow show code-change
+snow-agent delegate workflow validate code-change
+
+# 每个项目独立串行队列
+snow-agent delegate queue list --host main
+snow-agent delegate queue status --host main --cwd /workspace/meishiagents
+snow-agent delegate queue pause --host main --cwd /workspace/meishiagents
+snow-agent delegate queue resume --host main --cwd /workspace/meishiagents
+
+# 统一 Task 生命周期
+snow-agent task show task_B --host main --json
+snow-agent task logs task_B --host main --follow
+snow-agent task result task_B --host main --json
+snow-agent task cancel task_B --host main
+
+# Snow 自有 Agent 使用同一组 Core 能力
 snow-agent agent chat
 snow-agent agent run --task '分析当前代码'
 snow-agent agent session resume session_123
 ```
 
-- `delegate` 专门针对外部 Agent（本机/跨机统一 `--host`），执行端能力必须调研验证。主 Agent **不限产品**。
+- `delegate submit` 的语义是**异步持久化提交完整工作流 Task**，不是要求立即启动一个 Agent 命令；返回 task_id、host、project、state、queue_position、workflow。主 Agent 不限产品，可以是任意能执行 Snow CLI/MCP 的外部 Agent。`--host` 表示执行设备；`--cwd` 是目标设备的项目根路径；`--file` 来自调用设备并被安全传入一次性任务快照。`--idempotency-key` 防止 SSH 断线重试造成重复实施。
 
-- `agent` 是未来 Snow 自己的 Agent Loop、TUI 与无头执行入口。启用后，`snow-agent` 可作为默认 TUI 入口，`snow-agent agent run` 用于非交互任务。它与外部 Agent 一样从统一能力定义发现工具，并通过相同 Core API 执行。首期的 CLI、Help 和调度不依赖自有 Agent。
+- `delegate workflow` 保存确定性的步骤顺序和执行主体，典型 `code-change`：检查工作区 → 外部 Coding Agent 独立实现 → 运行项目验证 → 可选低成本 Agent 生成 Commit Message → 由受控 Git 脚本提交并保存 hash。整个流程完成才释放项目队列。各任务使用隔离的新 Agent 会话，后一个任务读取前一个任务提交的真实源码，而非继承对话历史。
 
-- Adapter 能力声明需暴露是否支持无头任务、结果查询、会话恢复、取消、结构化事件、订阅额度状态；不存在时标记未知或不支持，不伪造能力。
+- `delegate queue` 由项目所在设备的 Task Daemon 管理，以执行设备身份 + 规范化项目根路径为队列键；同项目默认单个写入型工作流，项目间可以并行。B、C 连续提交时，B 完成验证与提交后才启动 C。B 中途失败、人工审批阻塞、工作区污染或远程执行状态不明时，项目队列暂停，不得自动继续 C。队列锁约束 Snow 的调度任务，不能防止用户在 IDE 内手动修改目录。
 
-- 委派任务由统一 Task Daemon 追踪，完成后可以被主 Agent 查询或订阅，以便继续编排。
+- Agent Adapter 需经产品独立调研，明确是否支持真实无头启动、SSH/图形会话约束、工作目录、认证/订阅、独立会话、机器可读状态、取消、恢复、额度与错误分类。`targets/inspect` 必须基于已验证的本机实际能力，不得伪造。Task Daemon 持久化任务、事件、步骤与会话引用；SSH 只转发提交与查询，不承载长时间进程。
 
 ## 12. AI 友好 CLI 的统一实现要求
 
@@ -277,18 +302,20 @@ snow-agent agent session resume session_123
 
 ## 13. 分阶段交付与验收
 
-**P0 — SSH/命令复用/基础 Scheduler**：`help`、`init`、`host`、`exec`、`command`、`job`、`task` 最小集、`daemon`、`config`、`doctor`。其中 `help`、`init`、`host`、`exec`、`command` 已交付并通过帮助驱动的验收；`job`/`task`/`daemon`/`config`/`doctor` 随后续迭代交付。P0 验收为外部 Agent 只靠帮助完成设备注册、远程 meishi 调用、持久命令注册、Job 创建、启用、结果查询。运行时不依赖 LLM。
-**P1 — 强化协议与运行时**：统一 JSON Help、Job Schema 版本化、stdio MCP、持久事件、重启/断线恢复、权限/幂等/审批和目标端 Snow Worker。
-**P2 — 外部 Agent 委派与 Snow 自身 Agent**：`delegate` + Adapter 能力矩阵、会话续接和主 Agent 恢复；随后补充 `agent chat/run`、自有 Loop、TUI。研究 Codex、Gemini CLI、OpenCode、Claude Code、Zcode、Antigravity 时区分官方能力与未经确认的猜测。
+**P0 — SSH/命令复用/基础 Scheduler**：`help`、`init`、`host`、`exec`、`command`、`job`、`task` 最小集、`daemon`、`config`、`doctor`。其中 `help`、`init`、`host`、`exec`、`command` 已交付，其余命令规划中。验收为外部 Agent 只靠帮助完成设备注册、远程 meishi 调用、持久命令注册、Job 创建与任务查询。
 
-## 14. 待确认的设计细节
+**P1 — 持久委派与项目串行工作流**：提供 `delegate submit/targets/inspect`、workflow 配置与项目队列、跨设备任务查询、步骤级状态、幂等、崩溃/断线恢复和 Git 受控提交；按实测结果接入可用的外部 Agent Adapter。验收为 B → 验证 → Commit → C 的无人值守闭环，同项目串行、跨项目可并行、失败暂停。
 
-- `command` 资源是否需再提供环境变量、允许参数范围、命令级权限以及默认 cwd？建议分期添加，不阻塞首期。
+**P2 — 统一入口与高级自主协作**：stdio MCP、增强的结构化事件/能力描述、可配置额度感知与安全路由、Snow 自有 Agent Loop/TUI。CLI/MCP/Agent 复用同一 Core；不依赖 Snow 自身 LLM 才能使用 Delegate。
 
-- 宿主 SSH 非交互环境与用户图形登录会话是否能共享 meishi 的认证状态，需要实际测试；`host test` 和 `command check` 不应给出虚假保证。
+## 14. 待验证的接入与执行约束
 
-- `job` 的正式文件结构、filter 规则 DSL 和状态存储格式尚未确定，应由 `job schema` 和运行时验证共同约束。
+- `command` 资源的环境变量、允许参数范围、命令级权限及默认 cwd 需分期明确。
 
-- 后续 Adapter 的目录映射、工作区隔离、订阅额度和会话恢复需要独立研究。
+- SSH 非交互会话可能无法访问图形登录态、系统密钥链或桌面 Agent 进程。每个接入产品必须分别实测，不能用 `host test` 或 `command check` 的成功替代业务认证和真实 Agent 调用的验证。
 
-**关联资料**：[产品定位与初步架构方案](https://chatgpt.com/space/page_9de4b3c9d38081919e2765bd0d34fffb) · [Agent 接入与额度感知｜调研任务书](https://chatgpt.com/space/page_9eec1d7358188191bfb8dcc2dfefb4d2)
+- `job` 的文件 Schema、filter 规则与持久化协议以 `job schema` 为权威；Job 可以形成方案并调用 `delegate submit`，不得自建另一套项目开发队列。
+
+- Agent 的目录隔离、原生会话/进程生命周期、完成判据、取消与恢复、审批、订阅限额和额度错误分类由产品级研究提供证据。无头完成状态无法可靠识别时不得启用无人值守开发工作流。
+
+**关联资料**：[产品定位与初步架构方案](https://chatgpt.com/space/page_9de4b3c9d38081919e2765bd0d34fffb) · [委派任务与项目串行调度需求](../proposals/delegate-project-queue.md) · [Agent 产品委派能力调研](../proposals/agent-delegation-research/README.md)
