@@ -17,6 +17,8 @@ pip install -e .       # 开发安装
 
 ## 当前可用命令
 
+完整调用说明（参数、工作流、JSON 字段与错误恢复）见 [docs/cli-usage.md](docs/cli-usage.md)；本节只列命令速览。
+
 ```text
 snow-agent help [COMMAND...]        # 分层帮助；--format json 输出同源的结构化能力描述
 snow-agent init                     # 初始化用户级配置
@@ -74,5 +76,7 @@ snow-agent task show <task_id>                                      # 轮询阶�
 ```
 
 `submit` 立即返回任务 ID；执行设备上的队列、Agent 轮次、独立验证与受控提交在调用方离线后继续。同项目任务按提交顺序串行，失败或状态不明的任务阻塞后续任务，处理后用 `task resume` 恢复。跨设备查询与提交经 SSH 短请求转发到执行设备，方案文件在调用端读取后以不可变快照传输。
+
+取消、恢复、崩溃续接与各阶段上报语义，以及全部命令的参数、JSON 字段和错误处理，见 [docs/cli-usage.md](docs/cli-usage.md)。
 
 每个命令都有分层 `--help`；外部 Agent 无需预置专属 Skill，仅凭逐级帮助与结构化结果即可完成配置、检查、执行和错误恢复。

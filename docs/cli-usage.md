@@ -1,0 +1,144 @@
+# snow-agent 使用指南
+
+snow-agent 在本地或已注册的 SSH 设备上执行命令，复用目标机用户的登录态；跨设备时把开发方案提交给项目所在设备的原生编码 Agent（首期 Codex CLI）持久执行：同项目任务串行排队，Agent 独立实现，Snow 独立验证并受控提交 Git。
+
+所有命令都有离线分层 `--help`，`--json` 输出机器可读结果。本指南按工作流展开：先跑通命令，再看字段和错误处理。
+
+## 通用约定
+
+- **帮助**：任何层级 `--help`，如 `snow-agent host add --help`；加 `--json` 输出机器可读的能力对象（`snow-agent host add --help --json`）。帮助离线可用。
+- **结构化结果**：子命令支持 `--json`（放在子命令路径后），stdout 输出恰好一个 JSON 对象，成功为 `{"schema_version":1,"ok":true,...}`，失败为 `{"schema_version":1,"ok":false,"error":{"code","message","next_steps"}}`。
+- **退出码**：确认的业务退出码原样保留；Snow 自身失败为 1；超时或中断等结果不确定为 2。
+- **配置**：存储在 `~/.snow-agent/`（目录 0700、文件 0600），可用环境变量 `SNOW_AGENT_CONFIG_DIR` 指定其他位置。
+
+## 初始化与目标设备
+
+```bash
+snow-agent init                                    # 创建用户级配置（已存在则跳过）
+snow-agent host add main --ssh user@192.168.1.10   # 注册 SSH 目标（认证沿用标准 SSH 配置）
+snow-agent host test main                          # 检查连接、非交互认证与目标执行环境
+snow-agent host list                               # 已注册设备
+snow-agent host show main                          # 单个设备详情
+snow-agent host remove main                        # 删除（仍被 command 引用时拒绝）
+```
+
+`host test` 只跑 snow-agent 自身的探测，不执行业务命令；通过不代表业务 CLI 已登录，业务登录态用该 CLI 自己的非交互命令确认。
+
+## 一次性执行与可复用命令
+
+```bash
+# 本地执行，无需任何配置
+snow-agent exec -- git status
+
+# 在目标设备执行（--cwd 是目标机上的路径；-- 后面的 argv 原样传递，不走 shell）
+snow-agent exec --host main --cwd /workspace/repo --timeout 30s --json -- git status
+
+# 反复调用的 CLI 注册后复用
+snow-agent command add meishi --host main --bin /opt/homebrew/bin/meishi
+snow-agent command check meishi                    # 只做解析与可执行性检查
+snow-agent command run meishi -- unread            # 按注册配置执行
+```
+
+文本模式下远端输出实时转发到本地 stdout/stderr；`--json` 时 stdout 只有一个结果对象（含 exit_code、stdout/stderr、truncation 标记与 error）。
+
+## 委派：把开发方案交给原生 Agent 持久执行
+
+委派把一份方案（plan）变成执行设备上的持久任务：原生 Agent（首期 Codex CLI）在独立会话中校准并实现，Snow 独立运行验证命令，再由同一会话通过受控脚本提交 Git，全程不依赖调用方在线。
+
+### 1. 启动调度并确认目标可用
+
+在**项目所在设备**上：
+
+```bash
+snow-agent daemon start      # 后台单实例调度器；已运行则原样报告
+snow-agent delegate targets  # 列出当前设备可用的委派目标
+```
+
+`delegate targets` 只列出已交付且探测通过的目标；不可用时给出 `unavailable_reason`（如未安装、版本不在已验证基线、未登录），不需要额外诊断命令。首期仅有 `codex`。
+
+### 2. 提交方案
+
+```bash
+# 方案文件在调用端读取，作为不可变快照传输（UTF-8，最大 256 KiB）
+snow-agent delegate submit --cwd /workspace/repo --agent codex --file ./plans/B.md
+
+# 简单任务直接写文字；--file 与 --task 二选一
+snow-agent delegate submit --cwd /workspace/repo --agent codex --task '修复登录失败并补充测试'
+
+# 备用机提交到主力机（主力机需已运行 daemon）
+snow-agent delegate submit --host main --cwd /workspace/repo --agent codex \
+  --file ./plans/B.md --idempotency-key issue-123-B
+```
+
+- `--cwd` 是**执行设备上**的项目根目录，按执行端真实路径规范化后作为队列边界；项目可以是单仓库或多独立仓工作区。
+- `--workflow` 可省略，默认且唯一支持 `code-change`，传其他值返回 `unsupported_workflow`。
+- `--idempotency-key` 在执行端去重：同键同输入返回原任务，同键不同输入返回 `idempotency_conflict`。跨设备重试（连接断开、响应丢失）自动复用同一请求标识，不会创建第二个任务。
+- 提交成功立即返回 `task_id`；执行设备没启动 daemon 时返回 `daemon_not_running` 并提示先 `daemon start`。
+
+### 3. 跟踪进度与结果
+
+```bash
+snow-agent task list --cwd /workspace/repo          # 项目内队列（序号、状态、阶段、blocked_by）
+snow-agent task show t-0000000000000000 --json     # 单任务全景
+```
+
+`task show` 的关键字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `state` | `queued` / `running` / `blocked` / `unknown` / `completed` / `cancelled` |
+| `stage` | `preflight` → `implement` → `validate` → `commit` → `finalize` |
+| `queue_position` / `blocked_by` | 项目内排队位置 / 挡住本任务的更早任务 |
+| `session` | 原生 Agent 会话 ID、所在设备与查看指引（`codex resume <id>`） |
+| `plan_adjustments` | 方案校准记录（Agent 对照最新源码的调整说明；`no_change` 标记无需改码） |
+| `validation` | Snow 独立运行的验证命令、退出码与输出摘要 |
+| `commits` | 每个仓库的 parent → head 提交哈希；无变更时记录 `no_change` |
+| `error` / `next_steps` | 阻塞原因与下一步建议 |
+
+外部流程用 `task show --json` 轮询即可获得进度与最终结论，无需保持连接。
+
+### 4. 取消与恢复
+
+```bash
+snow-agent task cancel t-...    # 排队任务直接取消；运行中任务记录取消意图并停止 Agent
+snow-agent task resume t-...    # 核实事实（进程/上报/Git）后从确认的阶段续接
+```
+
+- **取消**：运行中取消会先停止 Agent 并确认写入停止；工作区留有未提交变更时任务转为 `blocked`（`cancel_residual_changes`），人工处理后 `resume` 完成收尾——Snow 不会自动清理、回滚或提交残留。
+- **恢复**：`resume` 先核实再续接，不重复已完成的实现或提交。典型场景：验证失败（`validation_failed`）→ 修复后 `resume` 进入同一会话的修复轮；上报哈希不匹配 → `resume` 续接补报真实哈希（受控提交幂等，不会二次提交）；进程崩溃 → 自动恢复或 `resume` 核实后继续。`queued/running/completed/cancelled` 状态不能 resume。
+
+正常轮次结束但 Agent 漏报时，Snow 自动续接**同一会话**补报，每阶段连续自动补报最多 2 次；超限或真实失败转 `blocked` 并说明原因。同项目任务严格按提交顺序串行，前序任务未完成（含 blocked/unknown）时后续保持排队并展示 `blocked_by`；不同项目并行，重叠仓库不并发写入。
+
+### 5. 阶段上报（由 Snow 注入，无需手动调用）
+
+Agent 的 `implemented` / `committed` 两阶段上报通过 `snow-agent task report TASK_ID --stage ... --evidence-file ...` 完成，该命令只在接受注入环境（`SNOW_TASK_SOCKET` / `SNOW_REPORT_TOKEN`）的任务轮次内有效，授权绑定任务、轮次与阶段，落盘先于回执、同轮次幂等。日常发起者不调用它。
+
+## Daemon 管理
+
+```bash
+snow-agent daemon start     # 启动（单实例；已在运行则原样报告 pid）
+snow-agent daemon status    # 运行状态、各状态任务计数与活动任务
+snow-agent daemon stop      # 停止调度；运行中的任务 Worker 继续完成当前轮次
+```
+
+Daemon 重启自动恢复中断任务（依据 SQLite 中的持久记录核实进程、上报与 Git 状态），不重复执行或提交。诊断日志位于配置目录 `logs/`（`daemon.log`、`worker-<task_id>.log`），只记录阶段转换与调度事件。
+
+## 常见错误与处理
+
+| 错误码 | 场景 | 处理 |
+| --- | --- | --- |
+| `daemon_not_running` | 提交时执行设备未运行 daemon | 在执行设备 `snow-agent daemon start` |
+| `unsupported_workflow` | `--workflow` 传了非 `code-change` | 省略该参数 |
+| `idempotency_conflict` | 幂等键复用但输入不同 | 一个逻辑提交一个键；取回原任务用原输入 |
+| `host_not_found` | `--host` 未注册 | `snow-agent host list` 检查后注册 |
+| `task_not_found` | 任务 ID 不存在 | `snow-agent task list` 查 ID |
+| `invalid_task_state` | 对 completed/cancelled 任务 cancel/resume | 用 `task show` 查看终态结果 |
+| `resume_not_ready` | 核实未通过（如 Agent 进程仍存活） | 按 error 详情处理后再 resume |
+| `transport_failed` | SSH 会话中断，结果未知 | 相同幂等键/请求重试即可，执行端状态不被破坏 |
+| `timeout` | 同步 exec 超时 | 到执行设备上确认命令是否仍在运行 |
+
+每个错误都带 `next_steps` 建议；`--json` 模式下结构化返回，适合外部 Agent 自行恢复。
+
+## 规划中的命令
+
+`job`（定时/事件调度）、`config`、`doctor`、`mcp`、`agent` 已在命令树声明但未实现，调用返回结构化 `not_available`。`_rpc` 是委派 SSH 传输的内部入口，不面向日常调用。
