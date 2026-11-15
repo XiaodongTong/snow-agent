@@ -1,0 +1,775 @@
+"""Persistent delegation task store (SQLite).
+
+The store owns ``tasks.sqlite3`` plus the per-task data directories under
+``tasks/<task_id>/`` inside the snow-agent config directory. It provides
+transactional access only: business rules (state transitions, queueing,
+evidence checks) live in :mod:`snow_agent.core.delegation` and the worker.
+All timestamps are UTC ISO-8601 strings; unknown future schema versions are
+refused, never migrated.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import secrets
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .config import CONFIG_DIR_ENV
+from .errors import SnowError
+
+SCHEMA_VERSION = 1
+DB_FILENAME = "tasks.sqlite3"
+TASKS_DIRNAME = "tasks"
+LOCKS_DIRNAME = "locks"
+LOGS_DIRNAME = "logs"
+
+TASK_STATES = ("queued", "running", "blocked", "unknown", "completed", "cancelled")
+STAGES = ("preflight", "implement", "validate", "commit", "finalize")
+REPORT_STAGES = ("implemented", "committed")
+ACTIVE_STATES = ("queued", "running", "blocked", "unknown")
+
+_DDL = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id TEXT PRIMARY KEY,
+    seq INTEGER NOT NULL,
+    project_key TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    workflow TEXT NOT NULL,
+    input_path TEXT NOT NULL,
+    input_sha256 TEXT NOT NULL,
+    state TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    session_id TEXT,
+    blocked_reason TEXT,
+    blocked_detail TEXT,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    resume_granted INTEGER NOT NULL DEFAULT 0,
+    worker_pid INTEGER,
+    worker_started_at TEXT,
+    not_before TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_key, seq);
+CREATE TABLE IF NOT EXISTS attempts (
+    attempt_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    round_no INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    agent_pid INTEGER,
+    agent_started_at TEXT,
+    deadline_at TEXT,
+    report_token_digest TEXT,
+    state TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_attempts_task ON attempts(task_id, stage, round_no);
+CREATE TABLE IF NOT EXISTS reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    evidence_sha256 TEXT NOT NULL,
+    evidence_path TEXT NOT NULL,
+    receipt_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(task_id, attempt_id, stage)
+);
+CREATE TABLE IF NOT EXISTS repos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    repo_path TEXT NOT NULL,
+    git_dir TEXT NOT NULL,
+    common_dir TEXT NOT NULL,
+    baseline_head TEXT NOT NULL,
+    baseline_branch TEXT,
+    ordinal INTEGER NOT NULL,
+    UNIQUE(task_id, repo_path)
+);
+CREATE TABLE IF NOT EXISTS steps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_steps_task ON steps(task_id, id);
+CREATE TABLE IF NOT EXISTS requests (
+    key TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+"""
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def parse_iso(value: str) -> datetime:
+    return datetime.fromisoformat(value)
+
+
+def utc_from_timestamp(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(timespec="seconds")
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def new_task_id() -> str:
+    return "t-" + secrets.token_hex(8)
+
+
+def new_attempt_id() -> str:
+    return "a-" + secrets.token_hex(8)
+
+
+def new_receipt_id() -> str:
+    return "r-" + secrets.token_hex(8)
+
+
+def new_request_id() -> str:
+    return "req-" + secrets.token_hex(12)
+
+
+def device_id(base_dir: Path) -> str:
+    """Stable per-device identity kept next to the task store."""
+    path = base_dir / "device_id"
+    if path.exists():
+        value = path.read_text(encoding="utf-8").strip()
+        if value:
+            return value
+    value = "dev-" + secrets.token_hex(10)
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(value + "\n")
+    return value
+
+
+class TaskStore:
+    """Transactional access to the delegation task database and task dirs."""
+
+    def __init__(self, base_dir: str | Path | None = None) -> None:
+        if base_dir is not None:
+            self.base_dir = Path(base_dir)
+        elif os.environ.get(CONFIG_DIR_ENV):
+            self.base_dir = Path(os.environ[CONFIG_DIR_ENV])
+        else:
+            self.base_dir = Path.home() / ".snow-agent"
+        self.db_path = self.base_dir / DB_FILENAME
+        self.tasks_root = self.base_dir / TASKS_DIRNAME
+        self.locks_dir = self.base_dir / LOCKS_DIRNAME
+        self.logs_dir = self.base_dir / LOGS_DIRNAME
+
+    # ---- layout and connections -------------------------------------------
+
+    def ensure_layout(self) -> None:
+        self.base_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.base_dir, 0o700)
+        for sub in (self.tasks_root, self.locks_dir, self.logs_dir):
+            sub.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(sub, 0o700)
+
+    def task_dir(self, task_id: str) -> Path:
+        return self.tasks_root / task_id
+
+    def products_dir(self, task_id: str) -> Path:
+        return self.task_dir(task_id) / "products"
+
+    def evidence_dir(self, task_id: str) -> Path:
+        return self.task_dir(task_id) / "evidence"
+
+    def socket_path(self, task_id: str) -> Path:
+        return self.task_dir(task_id) / "task.sock"
+
+    def create_task_layout(self, task_id: str) -> Path:
+        """Create the protected per-task directories and return the task dir."""
+        root = self.task_dir(task_id)
+        for sub in (root, self.products_dir(task_id), self.evidence_dir(task_id)):
+            sub.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(sub, 0o700)
+        return root
+
+    @contextmanager
+    def connect(self):
+        """Open the database; ``BEGIN IMMEDIATE`` keeps writers serialized."""
+        self.ensure_layout()
+        conn = sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("PRAGMA foreign_keys=ON")
+            yield conn
+        finally:
+            conn.close()
+
+    def init(self) -> None:
+        with self.connect() as conn:
+            conn.executescript(_DDL)
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+                if row is None:
+                    conn.execute(
+                        "INSERT INTO meta(key, value) VALUES('schema_version', ?)",
+                        (str(SCHEMA_VERSION),),
+                    )
+                else:
+                    version = int(row["value"])
+                    if version > SCHEMA_VERSION:
+                        raise SnowError(
+                            "task_store_version_too_new",
+                            f"The task store {self.db_path} uses schema version {version};"
+                            f" this build supports up to {SCHEMA_VERSION}.",
+                            next_steps=(
+                                "Run snow-agent from a build that supports this task store schema.",
+                            ),
+                        )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+    def _read_schema_version(self, conn: sqlite3.Connection) -> int:
+        row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+        return int(row["value"]) if row else 0
+
+    # ---- tasks -------------------------------------------------------------
+
+    def create_task(
+        self,
+        *,
+        project_key: str,
+        agent: str,
+        workflow: str,
+        input_path: str,
+        input_sha256: str,
+        idempotency_key: str,
+        fingerprint: str,
+    ) -> dict[str, Any]:
+        """Insert a queued task; the idempotency key deduplicates submissions.
+
+        Same key + same fingerprint returns the original task; a different
+        fingerprint raises ``idempotency_conflict``.
+        """
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if self._read_schema_version(conn) != SCHEMA_VERSION:
+                    self._refuse_version(conn)
+                existing = conn.execute(
+                    "SELECT task_id, fingerprint FROM requests WHERE key=?", (idempotency_key,)
+                ).fetchone()
+                if existing is not None:
+                    if existing["fingerprint"] != fingerprint:
+                        raise SnowError(  # the except clause rolls the read-only txn back
+                            "idempotency_conflict",
+                            f"The idempotency key {idempotency_key!r} was already used"
+                            " with a different request.",
+                            next_steps=(
+                                "Keep one key per logical submission, or reuse the exact"
+                                " same input to retrieve the original task.",
+                            ),
+                        )
+                    conn.execute("COMMIT")
+                    return self.get_task(existing["task_id"])
+                task_id = new_task_id()
+                now = now_iso()
+                seq_row = conn.execute(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM tasks"
+                ).fetchone()
+                conn.execute(
+                    "INSERT INTO tasks(task_id, seq, project_key, agent, workflow, input_path,"
+                    " input_sha256, state, stage, created_at, updated_at)"
+                    " VALUES(?,?,?,?,?,?,?,'queued','preflight',?,?)",
+                    (
+                        task_id,
+                        seq_row["next"],
+                        project_key,
+                        agent,
+                        workflow,
+                        input_path,
+                        input_sha256,
+                        now,
+                        now,
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO requests(key, fingerprint, task_id, created_at)"
+                    " VALUES(?,?,?,?)",
+                    (idempotency_key, fingerprint, task_id, now),
+                )
+                conn.execute("COMMIT")
+                return self.get_task(task_id)
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+    @staticmethod
+    def _refuse_version(conn: sqlite3.Connection) -> None:
+        conn.execute("ROLLBACK")
+        raise SnowError(
+            "task_store_version_too_new",
+            "The task store uses an unknown schema version.",
+            next_steps=("Run snow-agent from a build that supports this task store schema.",),
+        )
+
+    def _task_from_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        task = dict(row)
+        task["cancel_requested"] = bool(task["cancel_requested"])
+        task["resume_granted"] = bool(task["resume_granted"])
+        return task
+
+    def get_task(self, task_id: str) -> dict[str, Any]:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        if row is None:
+            raise SnowError(
+                "task_not_found",
+                f"Task {task_id!r} does not exist.",
+                next_steps=("Run 'snow-agent task list' to see known tasks.",),
+            )
+        return self._task_from_row(row)
+
+    def find_task(self, task_id: str) -> dict[str, Any] | None:
+        try:
+            return self.get_task(task_id)
+        except SnowError:
+            return None
+
+    def list_tasks(self, project_key: str | None = None) -> list[dict[str, Any]]:
+        query = "SELECT * FROM tasks"
+        params: tuple[Any, ...] = ()
+        if project_key is not None:
+            query += " WHERE project_key=?"
+            params = (project_key,)
+        query += " ORDER BY seq"
+        with self.connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [self._task_from_row(row) for row in rows]
+
+    def update_task(self, task_id: str, **fields: Any) -> None:
+        if not fields:
+            return
+        fields = dict(fields, updated_at=now_iso())
+        assignments = ", ".join(f"{name}=?" for name in fields)
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    f"UPDATE tasks SET {assignments} WHERE task_id=?",
+                    (*fields.values(), task_id),
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+    def claim_task(self, task_id: str, worker_pid: int, worker_started_at: str) -> bool:
+        """Compare-and-update queued -> running; only one claimant wins.
+
+        The claim also re-checks the project FIFO right inside the same
+        transaction: a queued task never starts while an earlier task of the
+        same project is queued/running/blocked/unknown.
+        """
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    "UPDATE tasks SET state='running', worker_pid=?, worker_started_at=?,"
+                    " not_before=NULL, updated_at=? WHERE task_id=? AND state='queued'"
+                    " AND (not_before IS NULL OR not_before <= ?)"
+                    " AND NOT EXISTS (SELECT 1 FROM tasks t2 WHERE"
+                    " t2.project_key = tasks.project_key AND t2.seq < tasks.seq"
+                    " AND t2.state IN ('queued','running','blocked','unknown'))",
+                    (worker_pid, worker_started_at, now_iso(), task_id, now_iso()),
+                )
+                claimed = cur.rowcount == 1
+                conn.execute("COMMIT")
+                return claimed
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+    def cancel_queued_task(self, task_id: str) -> bool:
+        """Compare-and-update queued -> cancelled; loses only to a live claim."""
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    "UPDATE tasks SET state='cancelled', updated_at=?"
+                    " WHERE task_id=? AND state='queued'",
+                    (now_iso(), task_id),
+                )
+                cancelled = cur.rowcount == 1
+                conn.execute("COMMIT")
+                return cancelled
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+    def delete_request(self, key: str) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM requests WHERE key=?", (key,))
+
+    def requeue_task(self, task_id: str, *, stage: str | None = None, delay_s: float = 0.0) -> None:
+        """Return a claimed task to the queue (optionally after a delay)."""
+        not_before = utc_from_timestamp(datetime.now(timezone.utc).timestamp() + delay_s)
+        fields: dict[str, Any] = {
+            "state": "queued",
+            "worker_pid": None,
+            "worker_started_at": None,
+            "not_before": not_before,
+        }
+        if stage is not None:
+            fields["stage"] = stage
+        self.update_task(task_id, **fields)
+
+    def set_stage(self, task_id: str, stage: str) -> None:
+        self.update_task(task_id, stage=stage, blocked_reason=None, blocked_detail=None)
+
+    def set_blocked(self, task_id: str, reason: str, detail: dict[str, Any] | None = None) -> None:
+        self.update_task(
+            task_id,
+            state="blocked",
+            blocked_reason=reason,
+            blocked_detail=json.dumps(detail or {}, ensure_ascii=False),
+        )
+
+    def set_unknown(self, task_id: str, reason: str, detail: dict[str, Any] | None = None) -> None:
+        self.update_task(
+            task_id,
+            state="unknown",
+            blocked_reason=reason,
+            blocked_detail=json.dumps(detail or {}, ensure_ascii=False),
+        )
+
+    # ---- attempts ----------------------------------------------------------
+
+    def create_attempt(
+        self,
+        task_id: str,
+        stage: str,
+        kind: str,
+        *,
+        deadline_at: str | None = None,
+        report_token_digest: str | None = None,
+    ) -> dict[str, Any]:
+        attempt_id = new_attempt_id()
+        now = now_iso()
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT COALESCE(MAX(round_no), 0) + 1 AS next FROM attempts"
+                    " WHERE task_id=? AND stage=?",
+                    (task_id, stage),
+                ).fetchone()
+                conn.execute(
+                    "INSERT INTO attempts(attempt_id, task_id, stage, round_no, kind,"
+                    " deadline_at, report_token_digest, state, created_at, updated_at)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        attempt_id,
+                        task_id,
+                        stage,
+                        row["next"],
+                        kind,
+                        deadline_at,
+                        report_token_digest,
+                        "active",
+                        now,
+                        now,
+                    ),
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        return self.get_attempt(attempt_id)
+
+    def get_attempt(self, attempt_id: str) -> dict[str, Any]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)
+            ).fetchone()
+        if row is None:
+            raise SnowError("stale_attempt", f"Attempt {attempt_id!r} does not exist.")
+        return dict(row)
+
+    def attempts_for(self, task_id: str, stage: str | None = None) -> list[dict[str, Any]]:
+        query = "SELECT * FROM attempts WHERE task_id=?"
+        params: list[Any] = [task_id]
+        if stage is not None:
+            query += " AND stage=?"
+            params.append(stage)
+        query += " ORDER BY round_no"
+        with self.connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [dict(row) for row in rows]
+
+    def active_attempt(self, task_id: str, stage: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM attempts WHERE task_id=? AND stage=? AND state='active'"
+                " ORDER BY round_no DESC LIMIT 1",
+                (task_id, stage),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def update_attempt(self, attempt_id: str, **fields: Any) -> None:
+        if not fields:
+            return
+        fields = dict(fields, updated_at=now_iso())
+        assignments = ", ".join(f"{name}=?" for name in fields)
+        with self.connect() as conn:
+            conn.execute(
+                f"UPDATE attempts SET {assignments} WHERE attempt_id=?",
+                (*fields.values(), attempt_id),
+            )
+
+    def finish_attempt(self, attempt_id: str, state: str) -> None:
+        self.update_attempt(attempt_id, state=state)
+
+    def stage_deadline(self, task_id: str, stage: str) -> str | None:
+        """Earliest deadline recorded for the stage; resumptions do not extend it."""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT deadline_at FROM attempts WHERE task_id=? AND stage=?"
+                " AND deadline_at IS NOT NULL ORDER BY round_no LIMIT 1",
+                (task_id, stage),
+            ).fetchone()
+        return row["deadline_at"] if row else None
+
+    def missing_report_count(self, task_id: str, stage: str) -> int:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM attempts WHERE task_id=? AND stage=?"
+                " AND kind='missing_report'",
+                (task_id, stage),
+            ).fetchone()
+        return int(row["n"])
+
+    def consecutive_missing_reports(self, task_id: str, stage: str) -> int:
+        """Automatic missing-report rounds since the last authorized round.
+
+        A user-authorized round (start/resume/repair) resets the automatic
+        budget without erasing the persisted history.
+        """
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT kind FROM attempts WHERE task_id=? AND stage=?"
+                " ORDER BY round_no DESC",
+                (task_id, stage),
+            ).fetchall()
+        count = 0
+        for row in rows:
+            if row["kind"] == "missing_report":
+                count += 1
+            else:
+                break
+        return count
+
+    def refresh_stage_deadline(self, task_id: str, stage: str, deadline_at: str) -> None:
+        """A user resume starts a new round with a fresh deadline."""
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE attempts SET deadline_at=?, updated_at=? WHERE task_id=? AND stage=?",
+                (deadline_at, now_iso(), task_id, stage),
+            )
+
+    # ---- reports -----------------------------------------------------------
+
+    def record_report(
+        self,
+        *,
+        task_id: str,
+        attempt_id: str,
+        stage: str,
+        evidence_sha256: str,
+        evidence_path: str,
+    ) -> tuple[dict[str, Any], bool]:
+        """Persist a stage report; idempotent per task/attempt/stage.
+
+        Returns ``(report, created)``; a duplicate with the same fingerprint
+        returns the original receipt, a different fingerprint raises
+        ``report_conflict``.
+        """
+        receipt_id = new_receipt_id()
+        now = now_iso()
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = conn.execute(
+                    "SELECT * FROM reports WHERE task_id=? AND attempt_id=? AND stage=?",
+                    (task_id, attempt_id, stage),
+                ).fetchone()
+                if existing is not None:
+                    if existing["evidence_sha256"] != evidence_sha256:
+                        raise SnowError(  # the except clause rolls the read-only txn back
+                            "report_conflict",
+                            f"A different {stage} report for this attempt already exists.",
+                            next_steps=(
+                                "Reuse the original evidence file; conflicting evidence"
+                                " requires a new execution round.",
+                            ),
+                        )
+                    conn.execute("COMMIT")
+                    return dict(existing), False
+                conn.execute(
+                    "INSERT INTO reports(task_id, attempt_id, stage, evidence_sha256,"
+                    " evidence_path, receipt_id, created_at) VALUES(?,?,?,?,?,?,?)",
+                    (task_id, attempt_id, stage, evidence_sha256, evidence_path, receipt_id, now),
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        return self.report_for(task_id, attempt_id, stage), True
+
+    def report_for(self, task_id: str, attempt_id: str, stage: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM reports WHERE task_id=? AND attempt_id=? AND stage=?",
+                (task_id, attempt_id, stage),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def latest_report(self, task_id: str, stage: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM reports WHERE task_id=? AND stage=? ORDER BY id DESC LIMIT 1",
+                (task_id, stage),
+            ).fetchone()
+        return dict(row) if row else None
+
+    # ---- repos, steps ------------------------------------------------------
+
+    def freeze_repos(self, task_id: str, repos: list[dict[str, Any]]) -> None:
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("DELETE FROM repos WHERE task_id=?", (task_id,))
+                for ordinal, repo in enumerate(repos):
+                    conn.execute(
+                        "INSERT INTO repos(task_id, repo_path, git_dir, common_dir,"
+                        " baseline_head, baseline_branch, ordinal) VALUES(?,?,?,?,?,?,?)",
+                        (
+                            task_id,
+                            repo["repo_path"],
+                            repo["git_dir"],
+                            repo["common_dir"],
+                            repo["baseline_head"],
+                            repo["baseline_branch"],
+                            ordinal,
+                        ),
+                    )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+    def repos_for(self, task_id: str) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM repos WHERE task_id=? ORDER BY ordinal", (task_id,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def add_step(
+        self, task_id: str, stage: str, kind: str, detail: dict[str, Any]
+    ) -> dict[str, Any]:
+        now = now_iso()
+        with self.connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO steps(task_id, stage, kind, detail, created_at) VALUES(?,?,?,?,?)",
+                (task_id, stage, kind, json.dumps(detail, ensure_ascii=False), now),
+            )
+            step_id = cur.lastrowid
+        return {"id": step_id, "task_id": task_id, "stage": stage, "kind": kind, "created_at": now}
+
+    def steps_for(
+        self, task_id: str, kind: str | None = None, stage: str | None = None
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM steps WHERE task_id=?"
+        params: list[Any] = [task_id]
+        if kind is not None:
+            query += " AND kind=?"
+            params.append(kind)
+        if stage is not None:
+            query += " AND stage=?"
+            params.append(stage)
+        query += " ORDER BY id"
+        with self.connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        steps = []
+        for row in rows:
+            step = dict(row)
+            step["detail"] = json.loads(step["detail"])
+            steps.append(step)
+        return steps
+
+    def latest_step(
+        self, task_id: str, kind: str, stage: str | None = None
+    ) -> dict[str, Any] | None:
+        steps = self.steps_for(task_id, kind=kind, stage=stage)
+        return steps[-1] if steps else None
+
+    # ---- queue queries -----------------------------------------------------
+
+    def project_active_tasks(self, project_key: str) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM tasks WHERE project_key=? AND state IN"
+                " ('queued','running','blocked','unknown') ORDER BY seq",
+                (project_key,),
+            ).fetchall()
+        return [self._task_from_row(row) for row in rows]
+
+    def running_tasks(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM tasks WHERE state='running' ORDER BY seq"
+            ).fetchall()
+        return [self._task_from_row(row) for row in rows]
+
+    def queued_tasks(self, *, due_only: bool = True) -> list[dict[str, Any]]:
+        query = "SELECT * FROM tasks WHERE state='queued'"
+        if due_only:
+            query += " AND (not_before IS NULL OR not_before <= ?)"
+        query += " ORDER BY seq"
+        params: tuple[Any, ...] = (now_iso(),) if due_only else ()
+        with self.connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [self._task_from_row(row) for row in rows]
+
+    def running_repo_paths(self) -> list[list[str]]:
+        """Frozen repo paths of tasks currently running (other projects)."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT r.common_dir FROM repos r JOIN tasks t"
+                " ON t.task_id = r.task_id WHERE t.state='running'"
+            ).fetchall()
+        return [row["common_dir"] for row in rows]
+
+    def request_for_key(self, key: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM requests WHERE key=?", (key,)).fetchone()
+        return dict(row) if row else None

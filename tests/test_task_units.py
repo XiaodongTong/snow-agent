@@ -1,0 +1,483 @@
+"""Unit tests for the delegation core: store, contracts, git boundary,
+transport RPC and CLI wiring (no daemon, no agent)."""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from snow_agent.cli.app import run_cli
+from snow_agent.core import delegation, task_contract, task_git, task_transport
+from snow_agent.core.agent_adapters import probe_target
+from snow_agent.core.errors import SnowError
+from snow_agent.core.task_store import TaskStore
+
+
+def git(*args: str, cwd: Path) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True
+    )
+    return proc.stdout.strip()
+
+
+def make_repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    git("init", "-q", "-b", "main", cwd=path)
+    git("config", "user.email", "test@snow.invalid", cwd=path)
+    git("config", "user.name", "Snow Test", cwd=path)
+    (path / "README.md").write_text("# test\n", encoding="utf-8")
+    git("add", "-A", cwd=path)
+    git("commit", "-q", "-m", "init", cwd=path)
+    return path
+
+
+# ---- task store ----------------------------------------------------------------
+
+
+def test_store_roundtrip_and_idempotency(snow_config: Path, tmp_path: Path) -> None:
+    store = TaskStore()
+    store.init()
+    task = store.create_task(
+        project_key="/proj",
+        agent="codex",
+        workflow="code-change",
+        input_path="/tmp/input.md",
+        input_sha256="a" * 64,
+        idempotency_key="k1",
+        fingerprint="f1",
+    )
+    assert task["state"] == "queued"
+    assert task["seq"] == 1
+    again = store.create_task(
+        project_key="/proj",
+        agent="codex",
+        workflow="code-change",
+        input_path="/tmp/input.md",
+        input_sha256="a" * 64,
+        idempotency_key="k1",
+        fingerprint="f1",
+    )
+    assert again["task_id"] == task["task_id"]
+    with pytest.raises(SnowError) as err:
+        store.create_task(
+            project_key="/proj",
+            agent="codex",
+            workflow="code-change",
+            input_path="/tmp/input.md",
+            input_sha256="b" * 64,
+            idempotency_key="k1",
+            fingerprint="f2",
+        )
+    assert err.value.code == "idempotency_conflict"
+    second = store.create_task(
+        project_key="/proj",
+        agent="codex",
+        workflow="code-change",
+        input_path="/tmp/input2.md",
+        input_sha256="c" * 64,
+        idempotency_key="k2",
+        fingerprint="f3",
+    )
+    assert second["seq"] == 2
+
+
+def test_claim_respects_project_fifo(snow_config: Path) -> None:
+    store = TaskStore()
+    store.init()
+    first = store.create_task(
+        project_key="/p", agent="codex", workflow="code-change",
+        input_path="i", input_sha256="a", idempotency_key="k1", fingerprint="f",
+    )
+    second = store.create_task(
+        project_key="/p", agent="codex", workflow="code-change",
+        input_path="i", input_sha256="b", idempotency_key="k2", fingerprint="g",
+    )
+    other = store.create_task(
+        project_key="/q", agent="codex", workflow="code-change",
+        input_path="i", input_sha256="c", idempotency_key="k3", fingerprint="h",
+    )
+    assert store.claim_task(first["task_id"], 1, "s")
+    assert not store.claim_task(second["task_id"], 2, "s")  # earlier task holds the queue
+    assert store.claim_task(other["task_id"], 3, "s")  # other project independent
+    store.update_task(first["task_id"], state="blocked")
+    assert not store.claim_task(second["task_id"], 4, "s")  # blocked still holds it
+    store.update_task(first["task_id"], state="completed")
+    assert store.claim_task(second["task_id"], 5, "s")
+
+
+def test_report_idempotency_and_conflict(snow_config: Path) -> None:
+    store = TaskStore()
+    store.init()
+    task = store.create_task(
+        project_key="/p", agent="codex", workflow="code-change",
+        input_path="i", input_sha256="a", idempotency_key="k", fingerprint="f",
+    )
+    attempt = store.create_attempt(task["task_id"], "implement", "start")
+    report, created = store.record_report(
+        task_id=task["task_id"], attempt_id=attempt["attempt_id"],
+        stage="implemented", evidence_sha256="x", evidence_path="/e",
+    )
+    assert created
+    dup, created2 = store.record_report(
+        task_id=task["task_id"], attempt_id=attempt["attempt_id"],
+        stage="implemented", evidence_sha256="x", evidence_path="/e",
+    )
+    assert not created2 and dup["receipt_id"] == report["receipt_id"]
+    with pytest.raises(SnowError) as err:
+        store.record_report(
+            task_id=task["task_id"], attempt_id=attempt["attempt_id"],
+            stage="implemented", evidence_sha256="y", evidence_path="/e",
+        )
+    assert err.value.code == "report_conflict"
+
+
+# ---- evidence contract -----------------------------------------------------------
+
+
+def _snapshots(repo: Path, changed: list[str]) -> dict[str, task_git.RepoSnapshot]:
+    snapshot = task_git.snapshot_repo(repo)
+    return {str(repo): snapshot}
+
+
+def test_implemented_evidence_contract(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "repo")
+    (repo / "src").mkdir()
+    (repo / "src" / "a.py").write_text("print('a')\n", encoding="utf-8")
+    task_dir = tmp_path / "task"
+    (task_dir / "products").mkdir(parents=True)
+    (task_dir / "products" / "plan-adjustments.md").write_text("ok", encoding="utf-8")
+    snapshots = _snapshots(repo, ["src/a.py"])
+    base = {
+        "schema_version": 1,
+        "plan_adjustments_file": "products/plan-adjustments.md",
+        "changes": [{"repo": str(repo), "paths": ["src/a.py"]}],
+        "validation": [{"repo": str(repo), "argv": [sys.executable, "-c", "pass"]}],
+        "no_change": False,
+    }
+    parsed = task_contract.validate_implemented_evidence(
+        dict(base), task_dir=task_dir, repo_paths=[str(repo)], snapshots=snapshots
+    )
+    assert parsed["no_change"] is False
+    # wrong change list
+    bad = dict(base, changes=[{"repo": str(repo), "paths": ["src/other.py"]}])
+    with pytest.raises(SnowError) as err:
+        task_contract.validate_implemented_evidence(
+            bad, task_dir=task_dir, repo_paths=[str(repo)], snapshots=snapshots
+        )
+    assert err.value.code == "change_list_mismatch"
+    # banned validation command
+    bad = dict(base, validation=[{"repo": str(repo), "argv": ["sudo", "rm", "-rf", "/"]}])
+    with pytest.raises(SnowError) as err:
+        task_contract.validate_implemented_evidence(
+            bad, task_dir=task_dir, repo_paths=[str(repo)], snapshots=snapshots
+        )
+    assert err.value.code == "invalid_validation_command"
+    # shell -c rejected
+    bad = dict(base, validation=[{"repo": str(repo), "argv": ["sh", "-c", "echo hi"]}])
+    with pytest.raises(SnowError):
+        task_contract.validate_implemented_evidence(
+            bad, task_dir=task_dir, repo_paths=[str(repo)], snapshots=snapshots
+        )
+    # missing adjustments file
+    bad = dict(base, plan_adjustments_file="products/missing.md")
+    with pytest.raises(SnowError):
+        task_contract.validate_implemented_evidence(
+            bad, task_dir=task_dir, repo_paths=[str(repo)], snapshots=snapshots
+        )
+    # no validation commands
+    bad = dict(base, validation=[])
+    with pytest.raises(SnowError):
+        task_contract.validate_implemented_evidence(
+            bad, task_dir=task_dir, repo_paths=[str(repo)], snapshots=snapshots
+        )
+
+
+def test_committed_evidence_contract(tmp_path: Path) -> None:
+    recorded = {"/repo": {"parent": "p" * 40, "head": "h" * 40}}
+    ok = {
+        "schema_version": 1,
+        "commits": [{"repo": "/repo", "parent": "p" * 40, "head": "h" * 40}],
+    }
+    task_contract.validate_committed_evidence(
+        ok, repo_paths=["/repo"], recorded_commits=recorded, no_change=False
+    )
+    wrong = {
+        "schema_version": 1,
+        "commits": [{"repo": "/repo", "parent": "p" * 40, "head": "x" * 40}],
+    }
+    with pytest.raises(SnowError) as err:
+        task_contract.validate_committed_evidence(
+            wrong, repo_paths=["/repo"], recorded_commits=recorded, no_change=False
+        )
+    assert err.value.code == "commit_hash_mismatch"
+    no_change = {"schema_version": 1, "no_change": True}
+    task_contract.validate_committed_evidence(
+        no_change, repo_paths=["/repo"], recorded_commits={}, no_change=True
+    )
+
+
+# ---- git boundary -----------------------------------------------------------------
+
+
+def test_discover_repos_rejects_non_git(tmp_path: Path) -> None:
+    (tmp_path / "plain").mkdir()
+    with pytest.raises(SnowError) as err:
+        task_git.discover_repos(tmp_path / "plain")
+    assert err.value.code == "project_not_git"
+
+
+def test_discover_repos_rejects_dirty_and_submodules(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "repo")
+    (repo / "stray.txt").write_text("dirt", encoding="utf-8")
+    repos = task_git.discover_repos(repo)
+    with pytest.raises(SnowError) as err:
+        task_git.preflight_repo(repos[0])
+    assert err.value.code == "worktree_not_clean"
+    (repo / "stray.txt").unlink()
+    # submodule via gitlink
+    sub = make_repo(tmp_path / "sub")
+    git("submodule", "add", str(sub), "vendor/sub", cwd=repo) if False else None
+    # register a gitlink directly without cloning
+    git(
+        "update-index", "--add", "--cacheinfo",
+        "160000,0000000000000000000000000000000000000001,vendor/sub", cwd=repo,
+    )
+    with pytest.raises(SnowError) as err:
+        task_git.discover_repos(repo)
+    assert err.value.code == "submodule_unsupported"
+
+
+def test_snapshot_and_controlled_commit_roundtrip(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "repo")
+    (repo / "src").mkdir()
+    (repo / "src" / "a.py").write_text("VALUE = 1\n", encoding="utf-8")
+    baseline = git("rev-parse", "HEAD", cwd=repo)
+    snapshot = task_git.snapshot_repo(repo)
+    assert snapshot.head == baseline
+    assert [c["path"] for c in snapshot.changes] == ["src/a.py"]
+    # a competing edit invalidates the commit
+    intent = task_git.controlled_commit(
+        repo,
+        expected_head=snapshot.head,
+        expected_candidate_tree=snapshot.candidate_tree,
+        expected_changes=snapshot.changes,
+        message_path=tmp_path / "msg.txt",
+        commit_label="t",
+    )
+    (tmp_path / "msg.txt").write_text("add feature\n\nbody\n", encoding="utf-8")
+    record = task_git.execute_commit(repo, intent, tmp_path / "msg.txt")
+    assert record["parent"] == baseline
+    assert git("status", "--porcelain", cwd=repo) == ""
+    task_git.finalize_repo_check(
+        repo, baseline_head=baseline, recorded_head=record["head"],
+        candidate_tree=snapshot.candidate_tree,
+    )
+    # drift after snapshot is rejected by the precondition check
+    (repo / "src" / "b.py").write_text("VALUE = 2\n", encoding="utf-8")
+    with pytest.raises(SnowError) as err:
+        task_git.controlled_commit(
+            repo,
+            expected_head=snapshot.head,
+            expected_candidate_tree=snapshot.candidate_tree,
+            expected_changes=snapshot.changes,
+            message_path=tmp_path / "msg.txt",
+            commit_label="t",
+        )
+    assert err.value.code == "commit_precondition_failed"
+
+
+def test_crash_recovery_matches_unique_commit(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "repo")
+    (repo / "f.txt").write_text("v1\n", encoding="utf-8")
+    snapshot = task_git.snapshot_repo(repo)
+    intent = task_git.controlled_commit(
+        repo, expected_head=snapshot.head,
+        expected_candidate_tree=snapshot.candidate_tree,
+        expected_changes=snapshot.changes,
+        message_path=tmp_path / "m.txt", commit_label="t",
+    )
+    (tmp_path / "m.txt").write_text("msg\n", encoding="utf-8")
+    record = task_git.execute_commit(repo, intent, tmp_path / "m.txt")
+    matches = task_git.find_matching_commit(
+        repo, intent["parent"], intent["candidate_tree"]
+    )
+    assert matches == [record["head"]]
+
+
+# ---- adapter probing ----------------------------------------------------------------
+
+
+def test_targets_probe_with_fake_codex(snow_config: Path, fake_codex_bin: Path) -> None:
+    result = probe_target("codex")
+    assert result.available
+    names = [c["name"] for c in result.checks]
+    assert "binary" in names and "version" in names and "login" in names
+
+
+def test_targets_probe_unknown_agent() -> None:
+    result = probe_target("claude-code")
+    assert not result.available
+    assert "no adapter" in (result.unavailable_reason or "")
+
+
+# ---- transport RPC --------------------------------------------------------------------
+
+
+def test_rpc_submit_requires_daemon(snow_config: Path, fake_codex_bin: Path) -> None:
+    response = task_transport.serve_rpc(
+        stdin=io.StringIO(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "op": "submit",
+                    "request_id": "req-1",
+                    "params": {"cwd": "/definitely/missing", "agent": "codex", "task_text": "x"},
+                }
+            )
+        ),
+        stdout=io.StringIO(),
+    )
+    assert response["ok"] is False
+    assert response["error"]["code"] == "daemon_not_running"
+
+
+def test_rpc_invalid_request() -> None:
+    response = task_transport.serve_rpc(
+        stdin=io.StringIO("not json"), stdout=io.StringIO()
+    )
+    assert response["ok"] is False
+    assert response["error"]["code"] == "rpc_request_invalid"
+
+
+def test_remote_call_over_fake_ssh(
+    snow_config: Path,
+    tmp_path: Path,
+    pyfake_bin: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Remote routing end to end over the loopback fake ssh (no real network).
+
+    The fake ssh executes the remote command through a real /bin/sh, so the
+    wrapper's `command -v snow-agent` needs a shim that re-enters this
+    interpreter.
+    """
+    import os
+    import stat
+
+    from snow_agent.core.config import ConfigStore
+
+    shim_dir = tmp_path / "cli-shim"
+    shim_dir.mkdir()
+    shim = shim_dir / "snow-agent"
+    shim.write_text(
+        f"#!{sys.executable}\nfrom snow_agent.entrypoints.cli import main\n"
+        "import sys\nsys.exit(main(sys.argv[1:]))\n",
+        encoding="utf-8",
+    )
+    shim.chmod(stat.S_IRWXU)
+    monkeypatch.setenv("PATH", f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    ConfigStore().add_host("main", "user@mainhost.test")
+    response = task_transport.remote_call("main", "targets", {}, request_id="req-targets")
+    assert response["targets"][0]["agent"] == "codex"
+
+
+# ---- CLI wiring ------------------------------------------------------------------------
+
+
+def test_cli_declared_commands_help(snow_config: Path, capsys: pytest.CaptureFixture) -> None:
+    for path in (
+        ("delegate",), ("delegate", "submit"), ("delegate", "targets"),
+        ("task",), ("task", "list"), ("task", "show"), ("task", "cancel"),
+        ("task", "resume"), ("task", "report"), ("daemon",), ("daemon", "start"),
+        ("daemon", "stop"), ("daemon", "status"), ("_rpc",),
+    ):
+        assert run_cli([*path, "--help"]) == 0
+        capsys.readouterr()
+    assert run_cli(["help", "delegate", "submit", "--format", "json"]) == 0
+    capabilities = json.loads(capsys.readouterr().out)
+    assert capabilities["path"] == ["delegate", "submit"]
+
+
+def test_cli_planned_commands_rejected(
+    snow_config: Path, capsys: pytest.CaptureFixture
+) -> None:
+    assert run_cli(["job", "list"]) == 1
+    assert "not_available" in capsys.readouterr().err
+
+
+def test_cli_task_report_env_missing(
+    snow_config: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    monkeypatch.delenv("SNOW_TASK_SOCKET", raising=False)
+    assert (
+        run_cli(
+            [
+                "task", "report", "t-0" * 8, "--stage", "implemented",
+                "--evidence-file", "/tmp/e.json",
+            ]
+        )
+        == 1
+    )
+    assert "report_env_missing" in capsys.readouterr().err
+
+
+def test_cli_task_report_bad_stage(
+    snow_config: Path, capsys: pytest.CaptureFixture
+) -> None:
+    assert (
+        run_cli(
+            [
+                "task", "report", "t-0" * 8, "--stage", "finalized",
+                "--evidence-file", "/tmp/e.json",
+            ]
+        )
+        == 1
+    )
+    assert "invalid_stage" in capsys.readouterr().err
+
+
+def test_submit_unsupported_workflow_and_agent(snow_config: Path, tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "repo")
+    with pytest.raises(SnowError) as err:
+        delegation.submit_task(
+            cwd=str(repo), agent="codex", input_text="plan", workflow="custom-flow"
+        )
+    assert err.value.code == "unsupported_workflow"
+    with pytest.raises(SnowError) as err:
+        delegation.submit_task(cwd=str(repo), agent="opencode", input_text="plan")
+    assert err.value.code == "unknown_agent"
+    with pytest.raises(SnowError) as err:
+        delegation.submit_task(cwd=str(tmp_path / "missing"), agent="codex", input_text="plan")
+    assert err.value.code == "invalid_cwd"
+
+
+def test_cancel_resume_state_rules(snow_config: Path, tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "repo")
+    store = TaskStore()
+    store.init()
+    task = delegation.submit_task(
+        cwd=str(repo), agent="codex", input_text="plan", idempotency_key="k", store=store
+    )
+    task_id = task["task_id"]
+    result = delegation.cancel_task(task_id, store=store)
+    assert result["cancelled_now"] is True
+    with pytest.raises(SnowError) as err:
+        delegation.cancel_task(task_id, store=store)
+    assert err.value.code == "invalid_task_state"
+    with pytest.raises(SnowError) as err:
+        delegation.resume_task(task_id, store=store)
+    assert err.value.code == "invalid_task_state"
+
+
+def test_read_plan_input_exclusive_options() -> None:
+    from snow_agent.core.services import read_plan_input
+
+    with pytest.raises(SnowError):
+        read_plan_input(file=None, task=None)
+    with pytest.raises(SnowError):
+        read_plan_input(file="a.md", task="text")

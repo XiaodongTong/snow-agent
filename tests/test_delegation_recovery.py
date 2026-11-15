@@ -1,0 +1,574 @@
+"""Worker-crash recovery, multi-repo and overlapping-repository scenarios.
+
+These run the real daemon, real workers and the real store; only the agent
+is the scripted double from conftest. They prove the proposal's recovery
+table: a crashed worker is replaced within seconds, a live agent round is
+adopted instead of re-launched, a committed-but-unrecorded commit is matched
+from git without a second commit, partial multi-repo failures only resume the
+unfinished repository, overlapping repositories never run concurrently, late
+reports are rejected as stale and a daemon restart never touches a running
+worker.
+"""
+
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import sys
+import time
+
+import test_delegation_loop as loop
+from snow_agent.core import delegation, services, task_git
+from snow_agent.core.task_store import TaskStore
+from snow_agent.core.util import process_alive, process_start_time
+from test_delegation_loop import git, make_repo
+
+harness = loop.harness  # reuse the delegation harness fixture verbatim
+
+DEAD_PID = 999999
+DEAD_STARTED_AT = "Wed Dec 31 00:00:00 2025"
+
+
+def wait_for_session(store: TaskStore, task_id: str, timeout_s: float = 20.0) -> dict:
+    """The agent session is persisted as soon as the round announces it."""
+    deadline = time.monotonic() + timeout_s
+    task: dict = {}
+    while time.monotonic() < deadline:
+        task = store.get_task(task_id)
+        if task.get("session_id"):
+            return task
+        time.sleep(0.1)
+    raise AssertionError(f"session id was never persisted for {task_id}: {task}")
+
+
+def wait_worker_replaced(
+    harness: loop.Harness, task_id: str, old_pid: int, timeout_s: float = 30.0
+) -> dict:
+    store = harness.store()
+    deadline = time.monotonic() + timeout_s
+    task: dict = {}
+    while time.monotonic() < deadline:
+        task = store.get_task(task_id)
+        if (
+            task["state"] == "running"
+            and task.get("worker_pid")
+            and task["worker_pid"] != old_pid
+        ):
+            return task
+        time.sleep(0.3)
+    raise AssertionError(
+        f"crashed worker {old_pid} was not replaced for {task_id}; last: {task}"
+    )
+
+
+def kill_worker(task: dict) -> None:
+    os.kill(task["worker_pid"], signal.SIGKILL)
+
+
+# ---- worker crash while the agent round is still running -----------------------
+
+
+def test_worker_crash_agent_round_adopted_and_completes(
+    harness: loop.Harness, tmp_path
+) -> None:
+    repo = make_repo(tmp_path / "repo")
+    baseline = git("rev-parse", "HEAD", cwd=repo)
+    # keep the first round open long enough to crash the worker inside it
+    harness.add_project(repo, implement_steps=["slow_report"])
+    harness.config["projects"][str(repo)]["implement"]["slow_report_s"] = 10
+    harness._write_config()
+    task_id = harness.submit(repo)["task_id"]
+    harness.wait_for(task_id, "running", stage="implement")
+    store = harness.store()
+    task = wait_for_session(store, task_id)
+    old_worker = task["worker_pid"]
+    attempt_one = store.active_attempt(task_id, "implement")
+    kill_worker(task)
+
+    wait_worker_replaced(harness, task_id, old_worker)
+    assert process_alive(old_worker) is False
+    time.sleep(1.5)  # the new worker settles on adopt-vs-relaunch
+    attempt = store.active_attempt(task_id, "implement")
+    assert attempt["attempt_id"] == attempt_one["attempt_id"]
+    assert attempt["agent_pid"] == attempt_one["agent_pid"]
+
+    final = harness.wait_for(task_id, "completed", timeout_s=120)
+    assert final["error"] is None
+    head = git("rev-parse", "HEAD", cwd=repo)
+    assert head != baseline
+    assert final["commits"][0]["parent"] == baseline
+    assert final["commits"][0]["head"] == head
+    # the adopted round finished; no second implement round was launched
+    assert [a["kind"] for a in store.attempts_for(task_id, "implement")] == ["start"]
+    # the commit stage resumed the same native session
+    fake_session = (store.task_dir(task_id) / "fake-session-id").read_text().strip()
+    assert final["session"]["id"] == fake_session
+
+
+def test_worker_crash_then_agent_exit_runs_missing_report_round(
+    harness: loop.Harness, tmp_path
+) -> None:
+    repo = make_repo(tmp_path / "repo")
+    baseline = git("rev-parse", "HEAD", cwd=repo)
+    harness.add_project(repo, implement_steps=["hang", "report"])
+    task_id = harness.submit(repo)["task_id"]
+    harness.wait_for(task_id, "running", stage="implement")
+    store = harness.store()
+    task = wait_for_session(store, task_id)
+    old_worker = task["worker_pid"]
+    attempt_one = store.active_attempt(task_id, "implement")
+    kill_worker(task)
+
+    wait_worker_replaced(harness, task_id, old_worker)
+    time.sleep(1.5)
+    attempt = store.active_attempt(task_id, "implement")
+    assert attempt["attempt_id"] == attempt_one["attempt_id"]
+    assert attempt["agent_pid"] == attempt_one["agent_pid"]
+    # stop the hung agent; the adopting worker observes the exit and continues
+    os.killpg(attempt["agent_pid"], signal.SIGKILL)
+
+    final = harness.wait_for(task_id, "completed", timeout_s=150)
+    head = git("rev-parse", "HEAD", cwd=repo)
+    assert head != baseline
+    assert final["commits"][0]["parent"] == baseline
+    assert final["commits"][0]["head"] == head
+    # the hung round ended without a report, so one automatic continuation
+    # round resumed the same session and completed the stage
+    assert [a["kind"] for a in store.attempts_for(task_id, "implement")] == [
+        "start",
+        "missing_report",
+    ]
+    assert [a["kind"] for a in store.attempts_for(task_id, "commit")] == ["start"]
+    fake_session = (store.task_dir(task_id) / "fake-session-id").read_text().strip()
+    assert final["session"]["id"] == fake_session
+
+
+def test_externally_killed_agent_blocks_task(harness: loop.Harness, tmp_path) -> None:
+    """A worker-owned round that is killed from outside is abnormal death."""
+    repo = make_repo(tmp_path / "repo")
+    harness.add_project(repo, implement_steps=["hang"])
+    task_id = harness.submit(repo)["task_id"]
+    harness.wait_for(task_id, "running", stage="implement")
+    store = harness.store()
+    wait_for_session(store, task_id)
+    attempt = store.active_attempt(task_id, "implement")
+    os.killpg(attempt["agent_pid"], signal.SIGKILL)
+    final = harness.wait_for(task_id, "blocked", timeout_s=90)
+    assert final["error"]["code"] == "agent_failed"
+    assert final["error"]["details"]["stage"] == "implement"
+    assert final["error"]["details"]["exit_code"] == -9
+    # no automatic continuation is scheduled for an abnormal agent death
+    assert [a["kind"] for a in store.attempts_for(task_id, "implement")] == ["start"]
+
+
+# ---- verify_task decision table (no daemon needed) -----------------------------
+
+
+def _queued_task(store: TaskStore, key: str) -> str:
+    task = store.create_task(
+        project_key=key,
+        agent="codex",
+        workflow="code-change",
+        input_path="i",
+        input_sha256=key,
+        idempotency_key=key,
+        fingerprint="f-" + key,
+    )
+    return task["task_id"]
+
+
+def test_verify_task_decision_table(snow_config) -> None:
+    store = TaskStore()
+    store.init()
+    worker = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True
+    )
+    worker_started = process_start_time(worker.pid)
+    try:
+        # live worker: hold - the owner is still executing
+        hold_id = _queued_task(store, "/hold")
+        store.update_task(
+            hold_id,
+            state="running",
+            stage="implement",
+            worker_pid=worker.pid,
+            worker_started_at=worker_started,
+        )
+        verdict = delegation.verify_task(store.get_task(hold_id), store=store)
+        assert verdict["action"] == "hold"
+
+        # dead worker, live agent round: requeue so the next worker adopts it
+        adopt_id = _queued_task(store, "/adopt")
+        store.update_task(
+            adopt_id,
+            state="running",
+            stage="implement",
+            worker_pid=DEAD_PID,
+            worker_started_at=DEAD_STARTED_AT,
+        )
+        attempt = store.create_attempt(adopt_id, "implement", "start")
+        store.update_attempt(
+            attempt["attempt_id"],
+            agent_pid=worker.pid,
+            agent_started_at=worker_started,
+        )
+        verdict = delegation.verify_task(store.get_task(adopt_id), store=store)
+        assert verdict["action"] == "requeue"
+        assert verdict["stage"] == "implement"
+        assert "re-attaches" in verdict["reason"]
+
+        # dead worker, dead agent, no report but a session: missing-report round
+        missing_id = _queued_task(store, "/missing")
+        store.update_task(
+            missing_id,
+            state="running",
+            stage="implement",
+            session_id="fake-session",
+            worker_pid=DEAD_PID,
+            worker_started_at=DEAD_STARTED_AT,
+        )
+        store.create_attempt(missing_id, "implement", "start")
+        verdict = delegation.verify_task(store.get_task(missing_id), store=store)
+        assert verdict["action"] == "requeue"
+        assert verdict["stage"] == "implement"
+        assert "missing" in verdict["reason"]
+
+        # dead worker, dead agent, no session: the round cannot continue
+        nosession_id = _queued_task(store, "/nosession")
+        store.update_task(
+            nosession_id,
+            state="running",
+            stage="implement",
+            worker_pid=DEAD_PID,
+            worker_started_at=DEAD_STARTED_AT,
+        )
+        store.create_attempt(nosession_id, "implement", "start")
+        verdict = delegation.verify_task(store.get_task(nosession_id), store=store)
+        assert verdict["action"] == "blocked"
+        assert verdict["reason"] == "missing_report"
+
+        # dead worker before any agent round: restart the stage
+        fresh_id = _queued_task(store, "/fresh")
+        store.update_task(
+            fresh_id,
+            state="running",
+            stage="implement",
+            worker_pid=DEAD_PID,
+            worker_started_at=DEAD_STARTED_AT,
+        )
+        verdict = delegation.verify_task(store.get_task(fresh_id), store=store)
+        assert verdict == {
+            "action": "requeue",
+            "stage": "implement",
+            "reason": "no agent round ever started; restart the stage",
+        }
+    finally:
+        worker.kill()
+        worker.wait()
+
+
+def test_verify_task_recovers_commit_after_crash(snow_config, tmp_path) -> None:
+    """A commit that exists in git but was never recorded is matched exactly."""
+    repo = make_repo(tmp_path / "repo")
+    (repo / "src").mkdir()
+    (repo / "src" / "a.py").write_text("VALUE = 1\n", encoding="utf-8")
+    snapshot = task_git.snapshot_repo(repo)
+    git_dir, common_dir = task_git.repo_identity(repo)
+    store = TaskStore()
+    store.init()
+    task_id = _queued_task(store, str(repo))
+    store.freeze_repos(
+        task_id,
+        [
+            {
+                "repo_path": str(repo),
+                "git_dir": git_dir,
+                "common_dir": common_dir,
+                "baseline_head": snapshot.head,
+                "baseline_branch": "main",
+            }
+        ],
+    )
+    store.update_task(
+        task_id,
+        state="running",
+        stage="commit",
+        session_id="fake-unit-session",
+        worker_pid=DEAD_PID,
+        worker_started_at=DEAD_STARTED_AT,
+    )
+    store.create_attempt(task_id, "commit", "start")
+    store.add_step(
+        task_id, "validate", "validated", {"snapshots": [snapshot.to_dict()]}
+    )
+    message = tmp_path / "msg.txt"
+    message.write_text("crashed commit\n\nbody\n", encoding="utf-8")
+    intent = task_git.controlled_commit(
+        repo,
+        expected_head=snapshot.head,
+        expected_candidate_tree=snapshot.candidate_tree,
+        expected_changes=snapshot.changes,
+        message_path=message,
+        commit_label=task_id,
+    )
+    store.add_step(task_id, "commit", "commit_intent", intent)
+    record = task_git.execute_commit(repo, intent, message)
+    # crash point: the commit exists, commit_done was never recorded
+
+    verdict = delegation.verify_task(store.get_task(task_id), store=store)
+    assert verdict["action"] == "requeue"
+    assert verdict["stage"] == "finalize"
+    assert verdict["detail"]["recovered"] == [
+        {
+            "repo": str(repo),
+            "parent": snapshot.head,
+            "head": record["head"],
+            "candidate_tree": snapshot.candidate_tree,
+        }
+    ]
+    done = store.steps_for(task_id, kind="commit_done")
+    assert len(done) == 1
+    assert done[0]["detail"]["head"] == record["head"]
+    assert len(git("log", "--oneline", cwd=repo).splitlines()) == 2
+
+    # verifying again never records the same commit twice
+    delegation.verify_task(store.get_task(task_id), store=store)
+    assert len(store.steps_for(task_id, kind="commit_done")) == 1
+    assert len(git("log", "--oneline", cwd=repo).splitlines()) == 2
+
+
+# ---- committed but not reported ------------------------------------------------
+
+
+def test_committed_but_unreported_recovers_without_second_commit(
+    harness: loop.Harness, tmp_path
+) -> None:
+    repo = make_repo(tmp_path / "repo")
+    baseline = git("rev-parse", "HEAD", cwd=repo)
+    harness.add_project(repo, commit_steps=["commit_only", "report"])
+    task_id = harness.submit(repo)["task_id"]
+    final = harness.wait_for(task_id, "completed", timeout_s=120)
+
+    assert len(git("log", "--oneline", cwd=repo).splitlines()) == 2
+    head = git("rev-parse", "HEAD", cwd=repo)
+    assert head != baseline
+    assert final["commits"] == [
+        {"repo": str(repo), "parent": baseline, "head": head}
+    ]
+    store = harness.store()
+    assert [a["kind"] for a in store.attempts_for(task_id, "commit")] == [
+        "start",
+        "missing_report",
+    ]
+    assert len(store.steps_for(task_id, kind="commit_done")) == 1
+
+
+# ---- multi-repository workspaces ----------------------------------------------
+
+
+def _two_repo_project(harness: loop.Harness, tmp_path) -> tuple:
+    wk = tmp_path / "wk"
+    repo_a = make_repo(wk / "repoA")
+    repo_b = make_repo(wk / "repoB")
+    harness.add_project(
+        wk,
+        files=[
+            {"repo": str(repo_a), "path": "src/a.py", "content": "A = 1\n"},
+            {"repo": str(repo_b), "path": "src/b.py", "content": "B = 1\n"},
+        ],
+        changes=[
+            {"repo": str(repo_a), "paths": ["src/a.py"]},
+            {"repo": str(repo_b), "paths": ["src/b.py"]},
+        ],
+        validation=[
+            {"repo": str(repo_a), "argv": [sys.executable, "-c", "print('a ok')"]},
+            {"repo": str(repo_b), "argv": [sys.executable, "-c", "print('b ok')"]},
+        ],
+    )
+    return wk, repo_a, repo_b
+
+
+def test_multi_repo_workspace_commits_in_fixed_order(
+    harness: loop.Harness, tmp_path
+) -> None:
+    _, repo_a, repo_b = _two_repo_project(harness, tmp_path)
+    base_a = git("rev-parse", "HEAD", cwd=repo_a)
+    base_b = git("rev-parse", "HEAD", cwd=repo_b)
+
+    task_id = harness.submit(tmp_path / "wk")["task_id"]
+    final = harness.wait_for(task_id, "completed", timeout_s=120)
+
+    head_a = git("rev-parse", "HEAD", cwd=repo_a)
+    head_b = git("rev-parse", "HEAD", cwd=repo_b)
+    assert final["commits"] == [
+        {"repo": str(repo_a), "parent": base_a, "head": head_a},
+        {"repo": str(repo_b), "parent": base_b, "head": head_b},
+    ]
+    assert git("status", "--porcelain", cwd=repo_a) == ""
+    assert git("status", "--porcelain", cwd=repo_b) == ""
+    assert [v["status"] for v in final["validation"]] == ["passed", "passed"]
+
+
+def test_multi_repo_partial_commit_failure_resumes_remaining_repo(
+    harness: loop.Harness, tmp_path
+) -> None:
+    _, repo_a, repo_b = _two_repo_project(harness, tmp_path)
+    base_a = git("rev-parse", "HEAD", cwd=repo_a)
+    base_b = git("rev-parse", "HEAD", cwd=repo_b)
+    hook = repo_b / ".git" / "hooks" / "pre-commit"
+    hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    hook.chmod(0o755)
+
+    task_id = harness.submit(tmp_path / "wk")["task_id"]
+    final = harness.wait_for(task_id, "blocked", timeout_s=120)
+    assert final["error"]["code"] == "agent_failed"
+    # repo A kept its successful commit; repo B has none
+    head_a = git("rev-parse", "HEAD", cwd=repo_a)
+    assert head_a != base_a
+    assert git("rev-parse", "HEAD", cwd=repo_b) == base_b
+    store = harness.store()
+    assert [s["detail"]["repo"] for s in store.steps_for(task_id, kind="commit_done")] == [
+        str(repo_a)
+    ]
+
+    # fix the hook and resume: only repo B is committed now; repo A is not
+    # committed a second time
+    hook.unlink()
+    services.resume_delegation(task_id)
+    final = harness.wait_for(task_id, "completed", timeout_s=150)
+    assert git("rev-parse", "HEAD", cwd=repo_a) == head_a
+    head_b = git("rev-parse", "HEAD", cwd=repo_b)
+    assert head_b != base_b
+    assert final["commits"] == [
+        {"repo": str(repo_a), "parent": base_a, "head": head_a},
+        {"repo": str(repo_b), "parent": base_b, "head": head_b},
+    ]
+
+
+# ---- overlapping repositories across projects ----------------------------------
+
+
+def test_overlapping_repo_projects_run_serialized(harness: loop.Harness, tmp_path) -> None:
+    parent = tmp_path / "ov"
+    repo = make_repo(parent / "repo")
+    baseline = git("rev-parse", "HEAD", cwd=repo)
+    # project one is the repository itself; project two is the parent
+    # directory whose frozen repo set resolves to the same git common dir.
+    # Task one runs a slow implement round so the overlap window is observable.
+    harness.add_project(repo, implement_steps=["slow_report"])
+    harness.config["projects"][str(repo)]["implement"]["slow_report_s"] = 8
+    harness._write_config()
+    harness.add_project(
+        parent,
+        files=[{"repo": str(repo), "path": "src/feature2.py", "content": "VALUE = 2\n"}],
+        changes=[{"repo": str(repo), "paths": ["src/feature2.py"]}],
+        validation=[{"repo": str(repo), "argv": [sys.executable, "-c", "print('two ok')"]}],
+    )
+    task_one = harness.submit(repo, plan="plan one")["task_id"]
+    harness.wait_for(task_one, "running", stage="implement")
+    task_two = harness.submit(parent, plan="plan two")["task_id"]
+    assert harness.show(task_two)["project"] == str(parent.resolve())
+
+    store = harness.store()
+    samples = 0
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        one = store.get_task(task_one)
+        two = store.get_task(task_two)
+        if one["state"] == "completed":
+            break
+        assert two["state"] == "queued", (
+            f"task two was {two['state']!r} while task one still holds the repository"
+        )
+        samples += 1
+        time.sleep(0.25)
+    assert samples > 10
+
+    final_two = harness.wait_for(task_two, "completed", timeout_s=150)
+    head_one = harness.show(task_one)["commits"][0]["head"]
+    assert harness.show(task_one)["commits"][0]["parent"] == baseline
+    # the second project wrote on top of the first one's commit, never beside it
+    assert final_two["commits"][0]["parent"] == head_one
+    assert final_two["commits"][0]["head"] == git("rev-parse", "HEAD", cwd=repo)
+
+
+# ---- late (迟报) reports ---------------------------------------------------------
+
+
+def test_late_report_after_grace_is_rejected_stale(
+    harness: loop.Harness, tmp_path
+) -> None:
+    repo = make_repo(tmp_path / "repo")
+    harness.add_project(repo, implement_steps=["late_report", "slow_report"])
+    harness.config["projects"][str(repo)]["implement"]["late_report_s"] = 15
+    harness.config["projects"][str(repo)]["implement"]["slow_report_s"] = 5
+    harness._write_config()
+    task_id = harness.submit(repo)["task_id"]
+
+    final = harness.wait_for(task_id, "completed", timeout_s=150)
+    assert final["commits"]
+
+    store = harness.store()
+    attempts = store.attempts_for(task_id, "implement")
+    assert [a["kind"] for a in attempts] == ["start", "missing_report"]
+    # the first round never got a report; the second one did
+    assert store.report_for(task_id, attempts[0]["attempt_id"], "implemented") is None
+    assert store.report_for(task_id, attempts[1]["attempt_id"], "implemented") is not None
+
+    # the detached late reporter's outcome: the report CLI must have been
+    # rejected as stale against the finished attempt
+    result_path = store.task_dir(task_id) / "late-report-result.txt"
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline and not result_path.exists():
+        time.sleep(0.5)
+    assert result_path.exists(), "the late reporter never recorded its outcome"
+    content = result_path.read_text(encoding="utf-8")
+    assert content.splitlines()[0] == "1"
+    assert "stale_attempt" in content
+
+
+# ---- daemon restart does not touch a running worker -----------------------------
+
+
+def test_daemon_restart_keeps_worker_running(harness: loop.Harness, tmp_path) -> None:
+    repo = make_repo(tmp_path / "repo")
+    baseline = git("rev-parse", "HEAD", cwd=repo)
+    # round one ends normally without a report, so the worker itself runs the
+    # automatic missing-report continuation while the daemon is stopped
+    harness.add_project(repo, implement_steps=["missing", "report"])
+    task_id = harness.submit(repo)["task_id"]
+    harness.wait_for(task_id, "running", stage="implement")
+    store = harness.store()
+    task = wait_for_session(store, task_id)
+    worker_pid = task["worker_pid"]
+
+    assert services.daemon_stop()["stopped"] is True
+    assert services.daemon_status()["running"] is False
+    time.sleep(3)
+    task = store.get_task(task_id)
+    assert task["state"] == "running"
+    assert task["worker_pid"] == worker_pid
+    assert process_alive(worker_pid, task["worker_started_at"]) is True
+
+    # the worker keeps driving the whole flow (grace, continuation round,
+    # validate, commit, finalize) without any daemon
+    final = harness.wait_for(task_id, "completed", timeout_s=150)
+    assert final["commits"][0]["parent"] == baseline
+    assert final["commits"][0]["head"] == git("rev-parse", "HEAD", cwd=repo)
+    assert [a["kind"] for a in store.attempts_for(task_id, "implement")] == [
+        "start",
+        "missing_report",
+    ]
+
+    # restarting the daemon must not re-run or re-spawn the finished task
+    attempts_before = store.attempts_for(task_id)
+    worker_before = store.get_task(task_id)
+    harness.start_daemon()
+    time.sleep(5)
+    assert store.get_task(task_id)["state"] == "completed"
+    assert store.get_task(task_id)["worker_pid"] == worker_before["worker_pid"]
+    assert store.attempts_for(task_id) == attempts_before
+    status = services.daemon_status()
+    assert status["running"] is True
+    assert status["tasks"]["running"] == 0

@@ -2,7 +2,7 @@
 
 Cross-device command execution and agent orchestration CLI.
 
-snow-agent 把目标设备（host）与可复用命令（command）作为确定性资源管理：先注册可通过 SSH 访问的目标设备，再在本地或目标机上执行命令，直接复用目标机用户的登录态与业务凭据，不复制私钥或业务令牌。跨 Agent 任务委派（delegate）与自动化调度（job/task/daemon）在 [docs](docs/) 中规划，随迭代交付。
+snow-agent 把目标设备（host）与可复用命令（command）作为确定性资源管理：先注册可通过 SSH 访问的目标设备，再在本地或目标机上执行命令，直接复用目标机用户的登录态与业务凭据，不复制私钥或业务令牌。跨 Agent 任务委派（delegate/task/daemon）把开发方案交给原生编码 Agent（首期 Codex CLI）持久执行：同项目任务 FIFO 串行，Snow 独立验证并受控提交。定时调度（job）、配置管理（config）、环境检查（doctor）、MCP 接入与 Snow 自有 Agent Loop 在 [docs](docs/) 中规划，随迭代交付。
 
 ## 安装
 
@@ -23,11 +23,14 @@ snow-agent init                     # 初始化用户级配置
 snow-agent host add|list|show|test|remove          # 目标设备注册与 SSH 连通性检查
 snow-agent command add|list|show|check|run|remove  # 可复用命令注册、检查与执行
 snow-agent exec [--host HOST] [--cwd PATH] [--timeout DURATION] -- COMMAND [ARGS...]
+snow-agent delegate submit|targets  # 把开发方案提交给原生编码 Agent 持久执行
+snow-agent task list|show|cancel|resume|report     # 委派任务的查询、取消、恢复与阶段上报
+snow-agent daemon start|stop|status # 任务调度守护进程（单实例）
 ```
 
 无参数调用 `snow-agent` 预留给未来的交互式 TUI，当前降级为输出根帮助。
 
-`job`、`task`、`daemon`、`config`、`doctor`、`mcp`、`delegate`、`agent` 已在命令树中声明但尚未实现，调用返回结构化 `not_available` 错误。
+`job`、`config`、`doctor`、`mcp`、`agent` 已在命令树中声明但尚未实现，调用返回结构化 `not_available` 错误。`_rpc` 是委派传输经 SSH 调用的内部入口，不面向日常调用。
 
 根级支持 `snow-agent --version`：文本模式输出一行 `snow-agent 0.1.0`；`--json` 输出 `{"schema_version":1,"kind":"version","version":"0.1.0"}`。该选项仅在根级可用。
 
@@ -60,5 +63,16 @@ snow-agent command add meishi --host main --bin /opt/homebrew/bin/meishi
 snow-agent command check meishi
 snow-agent command run meishi -- unread
 ```
+
+跨设备委派在项目所在设备执行（`--host` 指定，默认 local）；方案文件在调用端读取，以不可变快照传输。执行设备需先启动调度进程：
+
+```bash
+snow-agent daemon start                                             # 在执行设备上启动任务调度
+snow-agent delegate targets                                         # 查看当前设备可用的委派目标（首期 Codex）
+snow-agent delegate submit --cwd /workspace/repo --agent codex --file ./plans/B.md
+snow-agent task show <task_id>                                      # 轮询阶段、验证结论与提交哈希
+```
+
+`submit` 立即返回任务 ID；执行设备上的队列、Agent 轮次、独立验证与受控提交在调用方离线后继续。同项目任务按提交顺序串行，失败或状态不明的任务阻塞后续任务，处理后用 `task resume` 恢复。跨设备查询与提交经 SSH 短请求转发到执行设备，方案文件在调用端读取后以不可变快照传输。
 
 每个命令都有分层 `--help`；外部 Agent 无需预置专属 Skill，仅凭逐级帮助与结构化结果即可完成配置、检查、执行和错误恢复。

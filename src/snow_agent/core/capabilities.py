@@ -14,12 +14,9 @@ from dataclasses import dataclass, field
 
 PLANNED_COMMANDS = (
     "job",
-    "task",
-    "daemon",
     "config",
     "doctor",
     "mcp",
-    "delegate",
     "agent",
 )
 
@@ -563,7 +560,7 @@ EXEC = _leaf(
     ),
     output=(
         "stdout: target stdout (text mode) or one result object (--json);"
-        " stderr: target stderr and diagnostics (the stderr field may contain both)."
+        " stderr: diagnostics (the stderr field may contain both)."
         " --json fields: schema_version, host, status, execution, exit_code,"
         " transport_exit_code, stdout, stderr, stdout_encoding, stderr_encoding,"
         " stdout_truncated, stderr_truncated, output_complete, duration_ms, error."
@@ -593,6 +590,328 @@ EXEC = _leaf(
     ),
 )
 
+DELEGATE = CommandDecl(
+    path=("delegate",),
+    summary="Submit development work to native coding agents.",
+    usage="snow-agent delegate SUBCOMMAND [OPTIONS]",
+    details=(
+        "Delegation runs a plan through the fixed code-change workflow on the"
+        " device that owns the project: an independent agent session implements,"
+        " Snow independently validates, the same session commits through a"
+        " controlled script. The first delivered target is the Codex CLI; only"
+        " targets delivered and accepted on the current device are listed."
+    ),
+)
+
+DELEGATE_SUBMIT = _leaf(
+    path=("delegate", "submit"),
+    summary="Submit one plan as a persistent, queued task.",
+    usage=(
+        "snow-agent delegate submit --cwd PATH --agent AGENT (--file FILE | --task TEXT)"
+        " [--host HOST] [--workflow code-change] [--idempotency-key KEY]"
+    ),
+    details=(
+        "The plan file is read on the calling machine, transferred as an immutable"
+        " UTF-8 snapshot (max 256 KiB) and executed on the device that owns the"
+        " project directory (--host, default local). Submission returns a task id"
+        " immediately; the queue, agent rounds, validation and commits continue on"
+        " the execution device without the caller staying online. --workflow"
+        " defaults to the only built-in flow, code-change. The daemon must be"
+        " running on the execution device."
+    ),
+    options=(
+        _value(
+            "--cwd", "PATH", "Project root on the execution host (queue boundary).", required=True
+        ),
+        _value("--agent", "AGENT", "Delegation target, e.g. codex.", required=True),
+        _value("--file", "FILE", "Read the plan text from this local file."),
+        _value("--task", "TEXT", "Inline plan text (mutually exclusive with --file)."),
+        _value(
+            "--host", "HOST", "Execution device: 'local' or a registered host.", default="local"
+        ),
+        _value(
+            "--workflow", "WORKFLOW", "Built-in workflow; defaults to code-change.",
+            default="code-change",
+        ),
+        _value("--idempotency-key", "KEY", "Deduplicate retries of the same submission."),
+    ),
+    examples=(
+        "snow-agent delegate submit --cwd /workspace/repo --agent codex --file ./plans/B.md",
+        "snow-agent delegate submit --host main --cwd /workspace/repo --agent codex"
+        " --file ./plans/B.md --idempotency-key issue-123-B",
+    ),
+    output=(
+        "stdout: task id, host, project, state, queue position;"
+        " --json: the full task view (task_id, seq, host, project, agent, workflow,"
+        " state, stage, queue_position, blocked_by, session, plan_adjustments,"
+        " validation, commits, error, next_steps)."
+    ),
+    errors=(
+        ("daemon_not_running", "The task daemon on the execution device is not running."),
+        ("unsupported_workflow", "Only the built-in code-change workflow exists."),
+        ("unknown_agent", "The agent is not a delivered delegation target."),
+        ("invalid_cwd", "The project path does not exist on the execution device."),
+        ("invalid_task_input", "Empty, oversized or non-UTF-8 plan text."),
+        ("idempotency_conflict", "The idempotency key was reused with different input."),
+    ),
+    side_effects=(
+        "Persists the task on the execution device; the daemon then starts a worker"
+        " that runs the agent and creates verified git commits in the project."
+    ),
+    next_steps=(
+        "snow-agent task list --cwd PATH",
+        "snow-agent task show TASK_ID",
+    ),
+)
+
+DELEGATE_TARGETS = _leaf(
+    path=("delegate", "targets"),
+    summary="List delegation targets usable on the execution device.",
+    usage="snow-agent delegate targets [--host HOST]",
+    details=(
+        "A target is listed only when its adapter is delivered and the device"
+        " passes its checks (binary, verified version, subscription login)."
+        " Missing targets carry an unavailable_reason instead of requiring"
+        " extra diagnostics commands."
+    ),
+    options=(
+        _value(
+            "--host", "HOST", "Execution device: 'local' or a registered host.", default="local"
+        ),
+    ),
+    examples=("snow-agent delegate targets", "snow-agent delegate targets --host main --json"),
+    output="stdout: one line per target; --json: {schema_version, ok, targets:[...]}.",
+    errors=(("host_not_found", "The requested host is not registered."),),
+    side_effects="None beyond read-only probes of installed agent binaries.",
+    next_steps=("snow-agent delegate submit --cwd PATH --agent codex --file PLAN.md",),
+)
+
+TASK = CommandDecl(
+    path=("task",),
+    summary="Inspect and control delegated tasks.",
+    usage="snow-agent task SUBCOMMAND [OPTIONS]",
+    details=(
+        "Tasks are persistent: list/show work after the caller disconnects."
+        " The fixed queue is internal; same-project tasks run strictly in"
+        " submission order."
+    ),
+)
+
+TASK_LIST = _leaf(
+    path=("task", "list"),
+    summary="List tasks, optionally filtered to one project.",
+    usage="snow-agent task list [--host HOST] [--cwd PATH]",
+    details=(
+        "Ordered by queue sequence. Each row shows state, stage, FIFO position"
+        " and which task blocks it. --cwd is normalized on the execution device."
+    ),
+    options=(
+        _value(
+            "--host", "HOST", "Execution device: 'local' or a registered host.", default="local"
+        ),
+        _value("--cwd", "PATH", "Project root on the execution host to filter by."),
+    ),
+    examples=("snow-agent task list --cwd /workspace/repo --json",),
+    output="stdout: one line per task; --json: {schema_version, ok, tasks:[...]}.",
+    errors=(("invalid_cwd", "The filter path does not exist on the execution device."),),
+    side_effects="None.",
+    next_steps=("snow-agent task show TASK_ID",),
+)
+
+TASK_SHOW = _leaf(
+    path=("task", "show"),
+    summary="Show one task's stage, results, session and blockers.",
+    usage="snow-agent task show TASK_ID [--host HOST]",
+    details=(
+        "The unified progress and final-conclusion view: state, stage, queue"
+        " position, blocking reason, validation command results, commit hashes"
+        " per repository, and the native agent session with a viewing hint."
+    ),
+    arguments=(ArgDecl(name="TASK_ID", help="Task id returned by delegate submit."),),
+    options=(
+        _value(
+            "--host", "HOST", "Execution device: 'local' or a registered host.", default="local"
+        ),
+    ),
+    examples=("snow-agent task show t-0000000000000000 --json",),
+    output=(
+        "stdout: task summary; --json: {schema_version, ok, task_id, seq, host, project,"
+        " agent, workflow, state, stage, queue_position, blocked_by, session,"
+        " plan_adjustments, validation, commits, error, next_steps}."
+    ),
+    errors=(("task_not_found", "No task with this id exists on the execution device."),),
+    side_effects="None.",
+    next_steps=("snow-agent task resume TASK_ID", "snow-agent task cancel TASK_ID"),
+)
+
+TASK_CANCEL = _leaf(
+    path=("task", "cancel"),
+    summary="Cancel a task; queued tasks cancel immediately.",
+    usage="snow-agent task cancel TASK_ID [--host HOST]",
+    details=(
+        "A queued task is cancelled directly. For a live task the cancellation"
+        " intent is persisted, the agent is stopped and writes are verified"
+        " stopped; leftover changes block the task for manual cleanup instead"
+        " of being cleaned or committed automatically."
+    ),
+    arguments=(ArgDecl(name="TASK_ID", help="Task id."),),
+    options=(
+        _value(
+            "--host", "HOST", "Execution device: 'local' or a registered host.", default="local"
+        ),
+    ),
+    examples=("snow-agent task cancel t-0000000000000000",),
+    output="stdout: cancellation result; --json: {schema_version, ok, ...}.",
+    errors=(
+        ("task_not_found", "No task with this id exists."),
+        ("invalid_task_state", "The task is already completed or cancelled."),
+    ),
+    side_effects=(
+        "Stops the agent process group for live tasks; never resets, cleans or"
+        " commits the workspace."
+    ),
+    next_steps=("snow-agent task show TASK_ID",),
+)
+
+TASK_RESUME = _leaf(
+    path=("task", "resume"),
+    summary="Verify a blocked/unknown task and continue it.",
+    usage="snow-agent task resume TASK_ID [--host HOST]",
+    details=(
+        "Resume first re-verifies recorded facts (processes, reports, git), then"
+        " continues from the confirmed stage in the same native session. It never"
+        " restarts completed work, never resubmits commits and cannot resume a"
+        " completed/cancelled task."
+    ),
+    arguments=(ArgDecl(name="TASK_ID", help="Task id."),),
+    options=(
+        _value(
+            "--host", "HOST", "Execution device: 'local' or a registered host.", default="local"
+        ),
+    ),
+    examples=("snow-agent task resume t-0000000000000000",),
+    output="stdout: resume verdict; --json: {schema_version, ok, state, stage, verification}.",
+    errors=(
+        ("task_not_found", "No task with this id exists."),
+        ("invalid_task_state", "The task is queued/running/completed/cancelled."),
+        ("resume_not_ready", "Verification cannot continue the task yet."),
+    ),
+    side_effects=(
+        "Requeues the task on the execution device; a worker continues the"
+        " verified stage."
+    ),
+    next_steps=("snow-agent task show TASK_ID",),
+)
+
+TASK_REPORT = _leaf(
+    path=("task", "report"),
+    summary="Stage report used by the delegated agent (task environment only).",
+    usage="snow-agent task report TASK_ID --stage implemented|committed --evidence-file FILE",
+    details=(
+        "Internal contract endpoint invoked from the prompt Snow injects into the"
+        " agent round. It authenticates with the task environment variables"
+        " (SNOW_TASK_SOCKET / SNOW_REPORT_TOKEN), accepts only the current round"
+        " and stage, persists the evidence before answering and is idempotent per"
+        " round. Not a caller-facing remote interface."
+    ),
+    arguments=(ArgDecl(name="TASK_ID", help="Task id."),),
+    options=(
+        _value(
+            "--stage", "STAGE", "implemented or committed.", required=True
+        ),
+        _value(
+            "--evidence-file", "FILE", "Evidence JSON inside the task directory.",
+            required=True,
+        ),
+    ),
+    examples=(
+        "snow-agent task report t-0000000000000000 --stage implemented"
+        " --evidence-file /path/tasks/t-.../products/implemented.json",
+    ),
+    output="stdout: acceptance receipt; --json: {schema_version, ok, status, receipt_id}.",
+    errors=(
+        ("report_env_missing", "Run outside a delegated task environment."),
+        ("task_ipc_unreachable", "The execution round is not running."),
+        ("stale_attempt", "The token or round no longer matches."),
+        ("invalid_stage", "The stage cannot be reported in this round."),
+        ("report_conflict", "A different report for this round already exists."),
+        ("invalid_evidence", "The evidence file fails its contract."),
+    ),
+    side_effects="Persists one stage report and its evidence on the execution device.",
+    next_steps=("snow-agent task show TASK_ID",),
+)
+
+DAEMON = CommandDecl(
+    path=("daemon",),
+    summary="Run the delegation scheduler on this device.",
+    usage="snow-agent daemon SUBCOMMAND",
+    details=(
+        "One daemon instance per user schedules the task queue. It owns no task"
+        " truth: stopping it stops scheduling only; running workers keep their"
+        " project locks and finish their agent rounds."
+    ),
+)
+
+DAEMON_START = _leaf(
+    path=("daemon", "start"),
+    summary="Start the task daemon (single instance).",
+    usage="snow-agent daemon start",
+    details=(
+        "Starts the scheduler in the background and returns once it is ready."
+        " Already running is reported as such. The daemon recovers interrupted"
+        " tasks on start."
+    ),
+    examples=("snow-agent daemon start",),
+    output="stdout: pid and started state; --json: {schema_version, ok, started, pid}.",
+    errors=(("daemon_start_failed", "The daemon process did not become ready."),),
+    side_effects="Runs a background scheduler process on this device.",
+    next_steps=("snow-agent daemon status", "snow-agent delegate submit ..."),
+)
+
+DAEMON_STOP = _leaf(
+    path=("daemon", "stop"),
+    summary="Stop scheduling; active workers finish on their own.",
+    usage="snow-agent daemon stop",
+    details=(
+        "Stops the scheduler without touching running tasks: their workers keep"
+        " the project locks and complete the current rounds."
+    ),
+    examples=("snow-agent daemon stop",),
+    output="stdout: stop result; --json: {schema_version, ok, stopped, was_running}.",
+    errors=(("daemon_stop_failed", "The daemon could not be signalled."),),
+    side_effects="Terminates the background scheduler process.",
+    next_steps=("snow-agent daemon status",),
+)
+
+DAEMON_STATUS = _leaf(
+    path=("daemon", "status"),
+    summary="Show whether the daemon runs and summarize the queue.",
+    usage="snow-agent daemon status",
+    examples=("snow-agent daemon status --json",),
+    output=(
+        "stdout: running state, pid, per-state task counts and active tasks;"
+        " --json: {schema_version, ok, running, pid, tasks, active}."
+    ),
+    side_effects="None.",
+    next_steps=("snow-agent daemon start", "snow-agent task list"),
+)
+
+RPC_INTERNAL = _leaf(
+    path=("_rpc",),
+    summary="Internal RPC endpoint for delegation transport over SSH.",
+    usage="snow-agent _rpc [--json]",
+    details=(
+        "Reads one JSON request (schema_version 1) from stdin, executes it"
+        " against the local core and prints one JSON response. Used by"
+        " 'delegate/task ... --host' through the SSH execution layer; callers"
+        " do not need to invoke it directly."
+    ),
+    examples=(),  # internal entry; no caller examples
+    output="stdout: exactly one JSON response object.",
+    errors=(("rpc_request_invalid", "The request is not a valid RPC request."),),
+    side_effects="Executes the requested delegation operation locally.",
+)
+
 HOST = CommandDecl(
     path=("host",),
     summary=HOST.summary,
@@ -616,6 +935,30 @@ COMMAND = CommandDecl(
     ),
 )
 
+DELEGATE = CommandDecl(
+    path=("delegate",),
+    summary=DELEGATE.summary,
+    usage=DELEGATE.usage,
+    details=DELEGATE.details,
+    subcommands=(DELEGATE_SUBMIT, DELEGATE_TARGETS),
+)
+
+TASK = CommandDecl(
+    path=("task",),
+    summary=TASK.summary,
+    usage=TASK.usage,
+    details=TASK.details,
+    subcommands=(TASK_LIST, TASK_SHOW, TASK_CANCEL, TASK_RESUME, TASK_REPORT),
+)
+
+DAEMON = CommandDecl(
+    path=("daemon",),
+    summary=DAEMON.summary,
+    usage=DAEMON.usage,
+    details=DAEMON.details,
+    subcommands=(DAEMON_START, DAEMON_STOP, DAEMON_STATUS),
+)
+
 ROOT = CommandDecl(
     path=(),
     summary=ROOT.summary,
@@ -625,7 +968,7 @@ ROOT = CommandDecl(
     examples=ROOT.examples,
     next_steps=ROOT.next_steps,
     extra=ROOT.extra,
-    subcommands=(HELP, INIT, HOST, COMMAND, EXEC),
+    subcommands=(HELP, INIT, HOST, COMMAND, EXEC, DELEGATE, TASK, DAEMON, RPC_INTERNAL),
 )
 
 

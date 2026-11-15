@@ -1,6 +1,6 @@
 # snow-agent CLI 命令体系与模块划分方案
 
-> **状态：现行设计文档**｜2026-11-14。首期已交付 `help`、`init`、`host`、`command`、`exec`（契约见第 3—8、12 节）；树中其余顶层命令为规划中，调用返回结构化 `not_available` 错误。
+> **状态：现行设计文档**。已交付 `help`、`init`、`host`、`command`、`exec`（契约见第 3—8、12 节）与委派链路 `delegate`、`task`、`daemon`（契约见第 10—11 节）；树中其余顶层命令为规划中，调用返回结构化 `not_available` 错误。
 > **AI Native 目标**：所有核心功能提供语义明确的 Subcommand、分层 Help、机器可读能力描述、结构化结果与可查询状态。人类、外部 Agent 和未来 Snow 自有 Agent 复用同一份能力定义及执行逻辑。
 
 ## 1. 产品定位与约束
@@ -42,7 +42,7 @@ snow-agent
 └── agent                chat | run | session（未来 Snow 自有 Agent）
 ```
 
-当前可用子树为 `help`、`init`、`host`（add|list|show|test|remove）、`command`（add|list|show|check|run|remove）与 `exec`；其余顶层命令调用即返回 `not_available`。
+当前可用子树为 `help`、`init`、`host`（add|list|show|test|remove）、`command`（add|list|show|check|run|remove）、`exec`、`delegate`（submit|targets）、`task`（list|show|cancel|resume|report）、`daemon`（start|stop|status）与内部 RPC 入口 `_rpc`；其余顶层命令调用即返回 `not_available`。
 
 ## 3. 任意 Agent 仅通过 help 即可自主操作
 
@@ -58,7 +58,7 @@ snow-agent help command add --format json # 同一命令的结构化规范
 snow-agent host list --json               # 结构化结果输出
 ```
 
-每个叶子命令的帮助至少包括：Purpose（用途）、Usage（调用形式）、Arguments/Options（类型、必填、默认值）、Examples（可直接执行的示例）、Output（返回字段及 stdout/stderr）、Errors（错误码与修复建议）、Next steps（下一步常用命令）、Side effects/Permissions（副作用与权限）。命令组与根级帮助以 Summary/Details、Usage、Options 与 SUBCOMMANDS 列表为主（根级另含 Examples 与快速路径），逐级下钻到叶子命令。
+叶子命令的帮助各节按声明内容渲染：Purpose（用途）、Usage（调用形式）、Arguments/Options（类型、必填、默认值）、Examples（可直接执行的示例）、Output（返回字段及 stdout/stderr）、Errors（错误码与修复建议，声明了错误码的命令必须包含）、Next steps（下一步常用命令）、Side effects/Permissions（副作用与权限）。命令组与根级帮助以 Summary/Details、Usage、Options 与 SUBCOMMANDS 列表为主（根级另含 Examples 与快速路径），逐级下钻到叶子命令。
 根帮助提供一条短的跨设备操作路径，不铺满参数：`host add → host test → exec`；对于需要复用的远端 CLI，再提示 `command add → command check → command run`。
 所有 help 必须**离线可读**，不依赖 Daemon、网络、登录、模型或初始化；帮助和 JSON 规范从同一份命令声明生成，并用测试约束示例不失效。
 
@@ -90,7 +90,7 @@ snow-agent exec --host main -- meishi unread
 snow-agent exec --host main --cwd /workspace/repo -- git status
 ```
 
-- 默认本地同步执行；`--host` 选择目标设备；`--cwd` 是执行主机上的路径，不是调用方路径。异步执行（返回 Task ID）随 `task` 交付。
+- 默认本地同步执行；`--host` 选择目标设备；`--cwd` 是执行主机上的路径，不是调用方路径。`exec` 自身不产生任务 ID；持久异步执行由 `delegate submit` 提交的委派任务承载（见第 10—11 节）。
 
 - `--` 后是目标命令的 argv；默认不解释 shell 管道或重定向，需要 shell 时显式开启并额外检查权限。
 
@@ -225,48 +225,48 @@ steps:
 
 - 备用机承担 Scheduler，主力机执行 meishi，返回数据在备用机处理。Daemon 是 Job 调度和 Task 可靠持久化的运行时。
 
-## 10. Task 统一执行实例（规划中）
+## 10. Task：委派任务的生命周期
 
 ```bash
-snow-agent task list --host main --cwd /workspace/meishiagents --json
-snow-agent task show task_123 --host main --json
-snow-agent task cancel task_123 --host main
-snow-agent task resume task_123 --host main
+snow-agent task list --host main --cwd /workspace/repo --json
+snow-agent task show t-0000000000000000 --host main --json
+snow-agent task cancel t-0000000000000000 --host main
+snow-agent task resume t-0000000000000000 --host main
 
 # 以下由执行端 Agent 按任务提示调用，使用任务环境授权
-snow-agent task report task_123 --stage implemented --evidence-file /absolute/task-dir/implemented.json
-snow-agent task report task_123 --stage committed --evidence-file /absolute/task-dir/committed.json
+snow-agent task report t-0000000000000000 --stage implemented --evidence-file /absolute/task-dir/products/implemented.json
+snow-agent task report t-0000000000000000 --stage committed --evidence-file /absolute/task-dir/products/committed.json
 ```
 
-`task` 是一次持久执行实例。首期围绕委派闭环交付：`list` 展示项目内任务顺序及阻塞关系；`show` 统一提供阶段、验证结论、提交哈希、失败原因、下一步建议和原生 Agent 会话引用。外部流程轮询 `show --json` 获取进度与最终结论；完整对话通过原生 Agent 查看。
+`task` 管理一次持久执行实例，当前服务于委派闭环（见第 11 节）；异步 exec/command、Job 和未来 Agent 后续按同一任务语义接入。`list` 展示项目内任务顺序及阻塞关系；`show` 统一提供阶段、验证结论、提交哈希、失败原因、下一步建议和原生 Agent 会话引用（`session.native_viewer` 为 `codex resume <session-id>`）。外部流程轮询 `show --json` 获取进度与最终结论；完整对话通过原生 Agent 查看。
 
-首期状态为 queued/running/blocked/unknown/completed/cancelled，阶段为 preflight/implement/validate/commit/finalize。Agent 分别上报实现完成和提交完成；回报按任务、阶段与执行轮次授权并幂等持久化。Snow 必须核对 Agent 写入停止、实际验证与 Git 状态后再结项；原生进程退出或 success 信封不等于 completed。
+状态为 queued/running/blocked/unknown/completed/cancelled，阶段为 preflight/implement/validate/commit/finalize。Agent 分别上报实现完成和提交完成；回报按任务、阶段与执行轮次授权并幂等持久化，只接受当前轮次与阶段。Snow 核对 Agent 写入停止、独立验证与 Git 状态后再结项；原生进程退出或 success 信封不等于 completed。
 
-正常轮次结束但漏报时，自动续接同一原生会话补报，每阶段最多 2 次且共享阶段期限；真实失败或状态不明先阻塞，不能当漏报直接重做。`resume` 核实已完成阶段后继续，不重复实现或提交。排队任务可直接取消；运行取消需确认进程与工作区，残留变更会阻塞后续任务。取消后的 `resume` 只核实收尾，不撤销取消意图。
+正常轮次结束但漏报时，自动续接同一原生会话补报，每阶段**连续**自动补报最多 2 次，补报不刷新阶段期限；人工 `resume` 授权新的执行轮次并刷新该阶段期限。验证失败阻塞后 `resume` 进入**同一会话**的修复轮次，修复并重新上报后才再次验证。真实失败或状态不明先阻塞，不能当漏报直接重做。`resume` 先核实记录的事实（进程、回报、Git）再从确认阶段续接，不重复实现或提交；queued/running/completed/cancelled 状态不能 resume，核实不能续接时返回 `resume_not_ready`。排队任务可直接取消；运行中任务持久化取消意图后停止 Agent 进程并核实写入停止，残留变更阻塞任务等待人工处理而不被自动清理或提交。`task report` 是任务环境内的本地接口，凭 SNOW_TASK_SOCKET/SNOW_REPORT_TOKEN 授权，不接受远程指定。
 
-跨设备查询及恢复路由到执行设备 Daemon 的权威记录。异步 exec/command、Job 和未来 Agent 可按相同任务语义逐步接入，不是首期委派的交付前置条件。
+跨设备查询与控制路由到执行设备的权威记录（SQLite 任务存储）；`--host` 经 SSH 短请求转发到执行端，本地调用直接读写本地核心。Daemon 与 Worker 的运行诊断日志位于执行设备配置目录的 `logs/`（`daemon.log`、`worker-<task_id>.log`），只记录阶段转换与调度事件，不含方案正文或凭据。
 
-## 11. Delegate：完整项目变更任务与外部 Agent（规划中）
+## 11. Delegate：完整项目变更任务与外部 Agent
 
 ```bash
-# 首期仅接入 Codex；可用目标以执行设备实际验收结果为准
+# 首期仅接入 Codex；可用目标以执行设备实际探测结果为准
 snow-agent delegate targets --host main
 
 # workflow 默认 code-change，日常提交无需填写
-snow-agent delegate submit --cwd /workspace/meishiagents --agent codex --file ./plans/B.md
-snow-agent delegate submit --cwd /workspace/meishiagents --agent codex --file ./plans/C.md
-snow-agent delegate submit --host main --cwd /workspace/meishiagents --agent codex --file ./plans/B.md --idempotency-key issue-123-B
-snow-agent delegate submit --cwd /workspace/meishiagents --agent codex --task '修复登录失败并补充验证'
+snow-agent delegate submit --cwd /workspace/repo --agent codex --file ./plans/B.md
+snow-agent delegate submit --cwd /workspace/repo --agent codex --file ./plans/C.md
+snow-agent delegate submit --host main --cwd /workspace/repo --agent codex --file ./plans/B.md --idempotency-key issue-123-B
+snow-agent delegate submit --cwd /workspace/repo --agent codex --task '修复登录失败并补充验证'
 ```
 
-- `submit` 异步持久化完整流程 Task，返回 task_id、host、project、state、queue_position、workflow。`--host` 为执行设备，默认 local；`--cwd` 为目标项目根目录；`--file` 为调用端文件，提交后保存不可变快照；与 `--task` 互斥且必选其一。幂等键避免 SSH 重试重复实施。
-- **`--workflow` 可选，默认 `code-change`。** 首期只实现这一固定流程，其他值返回 unsupported_workflow。流程内部保留标识与步骤边界，首期不实现配置文件加载或工作流注册管理入口。
-- 固定流程：启动检查 → 新 Agent 会话先按最新源码校准方案并实现 → implemented 上报 → Snow 独立验证 → 续接同任务会话生成提交信息并调用受控 Git 脚本 → committed 上报 → Snow 核验并结项。首期不另选模型生成提交信息。
-- 方案校准必须保持目标、需求边界及验收标准不变，只调整实施细节；记录调整摘要，不覆盖原始方案快照。需要改变目标时停止说明阻碍。
-- 项目队列由执行端 Daemon 内部维护，以设备身份 + 规范化项目根为键，同项目 FIFO、不同项目可并行，并防止重叠仓库同时写入。B 完成全部流程后 C 才启动；C 使用独立新会话，先读 B 提交后的真实源码。失败、污染或状态不明时由 B 阻塞 C。
-- 排队情况和阻塞原因通过 `task list/show` 展示，人工处理后用 `task resume` 恢复具体任务。首期不开放独立队列管理命令组。
-- 先搭通用任务、上报与恢复骨架，**只接 Codex CLI 跑完整闭环**。`targets` 只列已实现、通过接入验收且当前设备可用的目标；其他 Agent 依据独立调研逐个接入，不预注册全部产品。Adapter 的启动/观察/续接/取消接口与业务完成核验分离，CLI/MCP/未来 Snow Agent 复用 Core。
-- Codex 本机订阅登录、事件流和会话续接已有实测；Snow 双阶段回报及受控提交链路仍需真实验收。报告中的 Ubuntu 沙盒不可用时明确报错，不静默切全权限。Daemon 保存输入、轮次、回报、验证、提交意图和会话引用；SSH 只负责短请求转发。
+- `submit` 异步持久化完整流程 Task，返回 task_id、host、project、state、queue_position、workflow。`--host` 为执行设备，默认 local；`--cwd` 为目标项目根目录；`--file` 为调用端文件，提交后保存不可变快照（UTF-8，最大 256 KiB）；与 `--task` 互斥且必选其一。执行设备 daemon 未运行时返回 `daemon_not_running` 并提示 `daemon start`。
+- **`--workflow` 可选，默认 `code-change`。** 当前只实现这一固定流程，其他值返回 `unsupported_workflow`。流程内部保留标识与步骤边界，不提供配置文件加载或工作流注册管理入口。
+- 固定流程：启动检查 → 新 Agent 会话先按最新源码校准方案并实现 → implemented 上报 → Snow 独立验证 → 续接同任务会话生成提交信息并调用受控 Git 脚本 → committed 上报 → Snow 核验并结项。提交信息由同一原生会话生成，不另选模型。
+- 方案校准必须保持目标、需求边界及验收标准不变，只调整实施细节；调整摘要写入任务产物，原始方案快照保持只读。需要改变目标时停止说明阻碍。
+- 项目队列由执行端维护，以设备身份 + 规范化项目根为键，同项目 FIFO、不同项目可并行，并防止重叠仓库同时写入。B 完成全部流程后 C 才启动；C 使用独立新会话，先读 B 提交后的真实源码。失败、污染或状态不明时由 B 阻塞 C。
+- 排队情况和阻塞原因通过 `task list/show` 展示，人工处理后用 `task resume` 恢复具体任务；不开放独立队列管理命令组。
+- `targets` 只列已交付、通过接入验收且当前设备探测可用的目标（二进制、版本、订阅登录）；缺失目标返回 `unavailable_reason` 而不要求额外诊断命令。其他 Agent 依据独立调研逐个接入，不预注册全部产品。Adapter 的启动/观察/续接/取消接口与业务完成核验分离，CLI/MCP/未来 Snow Agent 复用同一 Core。
+- Codex 轮次以 `codex exec --json --sandbox workspace-write` 非交互执行，续接通过 `codex exec resume <session-id>` 回到同一会话。Daemon 保存输入、轮次、回报、验证、提交意图和会话引用；跨设备调用只经 SSH 短请求转发到执行端 `snow-agent _rpc`（一次一个 JSON 请求与响应），重试复用同一 request id，执行端按幂等键去重，丢失响应不会产生第二个任务。
 
 ## 12. AI 友好 CLI 的统一实现要求
 
@@ -282,13 +282,13 @@ snow-agent delegate submit --cwd /workspace/meishiagents --agent codex --task '�
 
 6. **安全和幂等**：已落地 SSH 主机密钥验证、幂等资源写入（拒绝覆盖）、不自动重放和超时策略；命令白名单/策略、权限范围、敏感输出脱敏随后续迭代交付。任何模型都不能因会使用 CLI 就获得无限操作权限。
 
-7. **Daemon 与 help 解耦**：读取 help、查看 CLI 参数规范不需要启动服务；同步 SSH exec 可直接工作；Job 和持久任务需要 Daemon。
+7. **Daemon 与 help 解耦**：读取 help、查看 CLI 参数规范不需要启动服务；同步 SSH exec 可直接工作；委派任务需要执行端 `daemon start`，提交在 daemon 未运行时返回结构化 `daemon_not_running` 错误。
 
 ## 13. 分阶段交付与验收
 
-**P0 — SSH/命令复用/基础 Scheduler**：`help`、`init`、`host`、`exec`、`command`、`job`、`task` 最小集、`daemon`、`config`、`doctor`。其中 `help`、`init`、`host`、`exec`、`command` 已交付，其余命令规划中。验收为外部 Agent 只靠帮助完成设备注册、远程 meishi 调用、持久命令注册、Job 创建与任务查询。
+**P0 — SSH/命令复用/基础 Scheduler**：`help`、`init`、`host`、`exec`、`command`、`job`、`task` 最小集、`daemon`、`config`、`doctor`。其中 `help`、`init`、`host`、`command`、`exec` 与委派链路 `task`、`daemon` 已交付；`job`、`config`、`doctor` 规划中。验收为外部 Agent 只靠帮助完成设备注册、远程 meishi 调用、持久命令注册、Job 创建与任务查询。
 
-**P1 — 持久委派与项目串行流程**：先搭任务持久化、Daemon/Worker、内部项目队列、分阶段上报及有限补报循环，只接 Codex CLI 跑通实现 → Snow 验证 → 受控提交 → 核验 → 下一任务。`--workflow` 默认 code-change，首期固定流程；查看与恢复收敛到 task list/show/cancel/resume。独立于完整 Scheduler 交付，以本机 Codex 闭环、幂等及崩溃恢复为真实验收；SSH 转发仅做模拟测试，不要求真实远端环境。本阶段只实现 Codex Adapter。
+**P1 — 持久委派与项目串行流程（已交付）**：任务持久化（SQLite）、Daemon/Worker 双进程、内部项目队列、分阶段上报、有限补报循环与崩溃恢复；只实现 Codex Adapter，跑通实现 → Snow 验证 → 受控提交 → 核验 → 下一任务闭环。`--workflow` 默认 code-change 固定流程；查看与恢复收敛到 task list/show/cancel/resume。验收为 daemon start → delegate submit → task show 的完整本机闭环、幂等键去重与崩溃恢复；SSH 转发按同一 `_rpc` 契约经模拟验证。
 
 **P2 — 统一入口与高级自主协作**：按实际需求逐个增加已验收 Adapter，提供 stdio MCP、增强能力描述、额度感知与安全路由、Snow 自有 Agent Loop/TUI；固定流程积累实践后再评估工作流配置化。CLI/MCP/Agent 复用同一 Core；不依赖 Snow 自身 LLM 才能使用 Delegate。
 
@@ -302,4 +302,4 @@ snow-agent delegate submit --cwd /workspace/meishiagents --agent codex --task '�
 
 - Agent 的目录隔离、原生会话/进程生命周期、完成判据、取消与恢复、审批、订阅限额和额度错误分类由产品级研究提供证据。无头完成状态无法可靠识别时不得启用无人值守开发工作流。
 
-**关联资料**：[产品定位与初步架构方案](https://chatgpt.com/space/page_9de4b3c9d38081919e2765bd0d34fffb) · [委派任务与项目串行调度需求](../proposals/delegate-project-queue.md) · [Agent 产品委派能力调研](../proposals/agent-delegation-research/README.md)
+**关联资料**：[产品定位与初步架构方案](https://chatgpt.com/space/page_9de4b3c9d38081919e2765bd0d34fffb) · [委派任务与项目串行调度需求](../proposals/delegate-project-queue.md) · [Agent 产品委派能力调研](agent-delegation-research/README.md)
