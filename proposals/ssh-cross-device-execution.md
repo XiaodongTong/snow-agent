@@ -10,7 +10,7 @@ Snow 使用 Python 实现，CLI、Execution Core 以及后续 Daemon、Scheduler
 
 首个交付闭环包含设备注册、连接检查、同步执行、命令复用和结构化错误。优先验证 macOS、Linux；其他远端 shell 和 Windows 执行环境需要相应适配。
 
-长期部署按调用端和目标端均安装 Snow 设计：调用端负责发起与编排，目标端 Snow 负责执行和任务生命周期。首期完成同步 SSH 链路，后续接入目标端 Worker、异步任务和恢复能力。异步执行沿用架构文档中的 Task Daemon，调度沿用 Job；文件同步和交互式终端不属于本次执行闭环。
+普通同步 SSH 执行不要求目标端安装 Snow。持久的跨设备 Agent 委派由项目所在设备的 Snow Task Daemon 管理任务生命周期和项目队列，调用端通过 SSH 提交与查询。异步执行沿用架构文档中的 Task Daemon，调度沿用 Job；文件同步和交互式终端不属于本次执行闭环。
 
 ## 2. 调用架构
 
