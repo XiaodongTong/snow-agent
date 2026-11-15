@@ -265,6 +265,19 @@ def test_zcode_probe_passes(
     )
 
 
+def test_zcode_probe_passes_with_ambient_task_id(
+    fake_zcode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # probe calls executed within a delegated task or dogfood session inherit
+    # SNOW_TASK_ID; the probe must still recognize the ping round
+    monkeypatch.setenv("SNOW_TASK_ID", "t-ambient-task-id")
+    _zcode_home(tmp_path, monkeypatch, plan=_available_plan())
+    result = probe_target("zcode")
+    assert result.available is True
+    assert result.unavailable_reason is None
+    assert all(check["result"] == "pass" for check in result.checks)
+
+
 def test_zcode_bundle_override_missing_fails(
     fake_zcode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1073,8 +1073,8 @@ def handle_probe(argv):
     """Answer the probe invocations; returns True when argv was a probe.
 
     ``argv`` is sys.argv[1:]: the fake zcode.cjs path followed by the CLI
-    arguments. Probe calls run outside any task (no SNOW_TASK_ID): the
-    doctor subcommand and the ping round are answered without task state.
+    arguments. The doctor subcommand and the ping round are answered without
+    task state.
     """
     rest = argv[1:]
     probe = probe_cfg()
@@ -1089,7 +1089,9 @@ def handle_probe(argv):
             "default artifact: node-bundle\\n"
         )
         return True
-    if os.environ.get("SNOW_TASK_ID", "") == "" and "--json" in rest and "--prompt" in rest:
+    prompt = read_prompt(rest)
+    is_ping = "只回复一个词：ping" in prompt or prompt == "ping"
+    if "--json" in rest and "--prompt" in rest and (is_ping or not os.environ.get("SNOW_TASK_ID", "")):
         if probe.get("ping") == "fail":
             sys.stderr.write("Error: credentials expired\\n")
             sys.exit(1)
