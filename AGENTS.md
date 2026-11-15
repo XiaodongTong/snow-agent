@@ -8,7 +8,7 @@
 
 - **跨设备与本地命令执行**：支持备用机通过 SSH 调用主力机上已登录的业务 CLI（如 `meishi`），直接复用目标机用户的登录态与业务凭据，不复制私钥或业务令牌。
 - **可复用资源与自动化调度**：将目标设备（`host`）、可执行命令（`command`）与定时/事件任务（`job`）作为确定性资源管理，支持数据采集、确定性规则粗筛与后续动作编排。
-- **异步任务与跨 Agent 委派**：通过独立于单次调用生命周期的异步任务（`task`）管理长耗时执行、状态查询、事件流消费与结果回收；支持不同 AI Agent（Codex、Gemini CLI、OpenCode、Claude Code 等）互相委派任务（`delegate`），不预设固定主 Agent，并预留内置 Agent Loop（`agent`）。
+- **异步任务与跨 Agent 委派**：通过独立于单次调用生命周期的持久异步任务（`task`）管理长耗时执行与状态查询；跨 Agent 委派（`delegate`）把开发方案交给执行设备上的原生编码 Agent 持久执行，不预设固定主 Agent，并预留内置 Agent Loop（`agent`）。委派链路已交付本机 Codex 闭环（任务持久化、项目 FIFO、分阶段上报、独立验证与受控提交）与跨设备 SSH 短请求转发；其他执行目标逐个验收接入。
 - **AI Native 统一能力接口**：人类用户、外部 Agent 与未来内置 Agent 共用同一套能力定义与执行逻辑。任意外部 Agent 无需预置专用 Skill 或 Prompt，仅凭 CLI 逐级 `--help` 即可发现能力、查询状态、完成配置并根据结构化输出与错误提示自主处理。
 
 ### 整体架构
@@ -22,22 +22,22 @@
                     │
   ┌─────────────────┼─────────────────┐
   ▼                 ▼                 ▼
-资源与配置      编排与运行时       任务委派与会话
-host / command  Job Scheduler     Router / Loop
-config / doctor Task Daemon       delegate / agent
+资源与配置      编排与运行时       任务委派与执行
+host / command  Task Daemon       delegate / task
+config / doctor Job Scheduler     Task Store / Worker
   └─────────────────┼─────────────────┘
                     ▼
         执行与适配层（Execution Core）
   ├── LocalExecutor  → 本机 CLI / 进程
-  ├── SshExecutor    → OpenSSH → 目标端执行入口 / Worker → 远端 CLI
-  └── Agent Adapter  → 目标外部 Agent 或会话
+  ├── SshExecutor    → OpenSSH → 远端 CLI / snow-agent _rpc
+  └── Agent Adapter  → 目标外部 Agent 或会话（首期 Codex）
 ```
 
 - **统一能力与入口层**：同源维护命令用途、参数约束、结果 Schema、错误码、恢复建议与权限说明；CLI、stdio MCP 与内部调用复用同一核心实现，查看帮助离线可用且不依赖 Daemon。
-- **资源管理层（`host` / `command` / `config`）**：管理目标设备连接与可复用的本地/远端 CLI 入口，提供完整的增删改查与连通性/可执行性检查（`host test`、`command check`）。
+- **资源管理层（`host` / `command` 已交付，`config` / `doctor` 规划中）**：管理目标设备连接与可复用的本地/远端 CLI 入口，提供完整的增删改查与连通性/可执行性检查（`host test`、`command check`）。
 - **执行核心（Execution Core）**：统一接收 `ExecutionRequest`（`host`、`argv`、`cwd`、`stdin`、`timeout`）并返回 `ExecutionResult`；执行位置通过 `--host` 参数指定（默认 `local`），向调用层屏蔽本地执行与 SSH 跨机传输差异。
-- **编排与运行时（Task Daemon / Job Scheduler）**：Daemon 负责持久化管理异步执行实例（`task`）的生命周期、日志/事件游标与结果回收，并驱动 `job` 的定时/事件触发、规则过滤与步骤执行。
-- **委派与适配层（Router / Loop / Agent Adapter）**：适配不同外部 Agent 的非交互调用、状态检查、取消、额度感知与会话恢复，支撑跨 Agent 任务路由与后续结果统筹。
+- **编排与运行时（Task Daemon / Job Scheduler）**：Task Daemon 以单实例调度委派任务队列：恢复中断任务并按队列为每个可领取任务启动独立任务 Worker（Worker 持有项目/仓库锁与 Agent 进程组）；`daemon stop` 只停止调度，运行中的 Worker 完成当前轮次。Job Scheduler（`job` 的定时/事件触发与规则过滤）规划中。
+- **委派与适配层（Task Store / Worker / Agent Adapter）**：任务、轮次、回报、验证与提交记录持久化在执行端 SQLite（Task Store）；Worker 经 Adapter 驱动原生 Agent 会话（启动、观察、续接、取消），按固定流程分阶段上报并由 Snow 独立核验后受控提交；跨设备调用经 SSH 短请求转发到执行端 `snow-agent _rpc`。Router 与额度感知未实现，其他 Agent Adapter 待逐个验收接入。
 
 ## 2. 工程约束
 
@@ -64,6 +64,6 @@ config / doctor Task Daemon       delegate / agent
 独立模块的设计与契约维护在 `./docs` 目录中，按功能域路由如下：
 
 - **AI Native 与统一能力接口**（能力发现、分层帮助、状态感知、结构化结果与错误恢复原则）：[docs/ai-native-capabilities.md](docs/ai-native-capabilities.md)
-- **CLI 命令体系与模块划分**（顶层命令树、`help` 规范、`host` / `exec` / `command` / `job` / `task` / `delegate` / `agent` 模块契约、AI 友好 CLI 实现要求及分阶段交付）：[docs/cli-command-architecture.md](docs/cli-command-architecture.md)
-- **跨 Agent 任务委派与协同架构**（委派核心流程、Router / Loop / Task Daemon / Agent Adapter 职责边界与待验证项）：[docs/design.md](docs/design.md)
+- **CLI 命令体系与模块划分**（顶层命令树、`help` 规范、`host` / `exec` / `command` / `delegate` / `task` / `daemon` / `job` / `agent` 模块契约、AI 友好 CLI 实现要求及分阶段交付）：[docs/cli-command-architecture.md](docs/cli-command-architecture.md)
+- **跨 Agent 任务委派与协同架构**（委派核心流程、Task Daemon / Worker / Task Store / Agent Adapter 职责边界与待验证项）：[docs/design.md](docs/design.md)
 - **外部 Agent 被委派执行能力调研结果**（Claude Code / Codex / OpenCode / Antigravity CLI / ZCode Desktop 的实测接入结论、能力矩阵、Snow Adapter 接口草案与无人值守风险）：[docs/agent-delegation-research/README.md](docs/agent-delegation-research/README.md)

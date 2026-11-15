@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
 import secrets
+import subprocess
 import time
 
 from .errors import SnowError
@@ -51,3 +53,46 @@ class Stopwatch:
 
     def elapsed_ms(self) -> int:
         return int((time.monotonic() - self._start) * 1000)
+
+
+def process_start_time(pid: int) -> str | None:
+    """The kernel-reported start time of a pid, for identity comparison.
+
+    A recycled pid reports a different start time, so "pid exists" never
+    proves "the same process is alive".
+    """
+    try:
+        proc = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
+def process_alive(pid: int | None, started_at: str | None = None) -> bool:
+    """True only when the pid exists and matches the recorded start time."""
+    if not pid:
+        return False
+    start = process_start_time(pid)
+    if start is None:
+        return False
+    if started_at and start != started_at:
+        return False
+    return True
+
+
+def group_alive(pgid: int) -> bool:
+    """Whether any process still exists in a process group."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True

@@ -258,6 +258,208 @@ def _cmd_command_remove(parsed: ParsedInvocation) -> int:
     return 0
 
 
+# ---- delegate -----------------------------------------------------------------
+
+
+def _cmd_delegate_submit(parsed: ParsedInvocation) -> int:
+    result = services.submit_delegation(
+        cwd=str(parsed.options["--cwd"]),
+        agent=str(parsed.options["--agent"]),
+        file=parsed.options.get("--file"),
+        task=parsed.options.get("--task"),
+        host=str(parsed.options.get("--host", "local")),
+        workflow=parsed.options.get("--workflow"),
+        idempotency_key=parsed.options.get("--idempotency-key"),
+    )
+    if parsed.options.get("--json"):
+        emit_json(success_envelope(result))
+        return 0
+    print(f"Task {result['task_id']} submitted ({result['state']}, queue position"
+          f" {result.get('queue_position')}).")
+    print(f"  project: {result['project']}")
+    print(f"  next: snow-agent task show {result['task_id']}")
+    return 0
+
+
+def _cmd_delegate_targets(parsed: ParsedInvocation) -> int:
+    targets = services.delegate_targets(host=str(parsed.options.get("--host", "local")))
+    if parsed.options.get("--json"):
+        emit_json(success_envelope({"targets": targets}))
+        return 0
+    if not targets:
+        print("No delegation targets are usable on the execution device.")
+        print("  next: install and log in a supported agent (first phase: Codex CLI).")
+        return 0
+    print("Delegation targets:")
+    for target in targets:
+        if target.get("available"):
+            print(f"  {target['agent']}  available")
+        else:
+            print(f"  {target['agent']}  unavailable — {target.get('unavailable_reason')}")
+    return 0
+
+
+# ---- task ---------------------------------------------------------------------
+
+
+def _cmd_task_list(parsed: ParsedInvocation) -> int:
+    tasks = services.list_delegations(
+        host=str(parsed.options.get("--host", "local")),
+        cwd=parsed.options.get("--cwd"),
+    )
+    if parsed.options.get("--json"):
+        emit_json(success_envelope({"tasks": tasks}))
+        return 0
+    if not tasks:
+        print("No tasks.")
+        print("  next: snow-agent delegate submit --cwd PATH --agent codex --file PLAN.md")
+        return 0
+    print("Tasks:")
+    for task in tasks:
+        blocked = f"  blocked_by: {task['blocked_by']}" if task.get("blocked_by") else ""
+        print(
+            f"  {task['task_id']}  {task['state']}/{task['stage']}"
+            f"  pos: {task.get('queue_position')}  agent: {task['agent']}{blocked}"
+        )
+    return 0
+
+
+def _cmd_task_show(parsed: ParsedInvocation) -> int:
+    task = services.show_delegation(
+        parsed.arguments["TASK_ID"], host=str(parsed.options.get("--host", "local"))
+    )
+    if parsed.options.get("--json"):
+        emit_json(success_envelope({"task": task}))
+        return 0
+    print(f"task: {task['task_id']}")
+    print(f"project: {task['project']}")
+    print(f"agent: {task['agent']}  workflow: {task['workflow']}")
+    print(f"state: {task['state']}  stage: {task['stage']}")
+    print(f"queue_position: {task.get('queue_position')}")
+    if task.get("blocked_by"):
+        print(f"blocked_by: {task['blocked_by']}")
+    if task.get("session"):
+        print(f"session: {task['session']['id']} (view: {task['session']['native_viewer']})")
+    if task.get("plan_adjustments"):
+        print(f"plan_adjustments: {task['plan_adjustments'].get('file')}"
+              f" (no_change: {task['plan_adjustments'].get('no_change')})")
+    for run in task.get("validation") or []:
+        status = run.get("status", "recorded")
+        print(f"validation: {' '.join(run.get('argv') or [])} -> {status}")
+    for commit in task.get("commits") or []:
+        if commit.get("no_change"):
+            print(f"commit: {commit['repo']}  no change")
+        else:
+            print(f"commit: {commit['repo']}  {commit['parent'][:8]} -> {commit['head'][:8]}")
+    if task.get("error"):
+        print(f"error: {task['error'].get('code')}")
+    for step in task.get("next_steps") or []:
+        print(f"  next: {step}")
+    return 0
+
+
+def _cmd_task_cancel(parsed: ParsedInvocation) -> int:
+    result = services.cancel_delegation(
+        parsed.arguments["TASK_ID"], host=str(parsed.options.get("--host", "local"))
+    )
+    if parsed.options.get("--json"):
+        emit_json(success_envelope(result))
+        return 0
+    if result.get("cancelled_now"):
+        print(f"Task {result['task_id']} cancelled.")
+    else:
+        print(f"Cancellation intent recorded for task {result['task_id']}.")
+        print(f"  {result.get('note', '')}")
+    return 0
+
+
+def _cmd_task_resume(parsed: ParsedInvocation) -> int:
+    result = services.resume_delegation(
+        parsed.arguments["TASK_ID"], host=str(parsed.options.get("--host", "local"))
+    )
+    if parsed.options.get("--json"):
+        emit_json(success_envelope(result))
+        return 0
+    print(f"Task {result['task_id']} requeued at stage {result.get('stage')}.")
+    return 0
+
+
+def _cmd_task_report(parsed: ParsedInvocation) -> int:
+    stage = str(parsed.options["--stage"])
+    if stage not in ("implemented", "committed"):
+        raise SnowError(
+            "invalid_stage",
+            f"Stage must be implemented or committed, got {stage!r}.",
+            next_steps=("Use --stage implemented or --stage committed.",),
+        )
+    result = services.report_stage(
+        parsed.arguments["TASK_ID"], stage, str(parsed.options["--evidence-file"])
+    )
+    if parsed.options.get("--json"):
+        emit_json(success_envelope(result))
+        return 0
+    print(f"Report accepted: {result.get('stage')} (receipt {result.get('receipt_id')}).")
+    return 0
+
+
+# ---- daemon -------------------------------------------------------------------
+
+
+def _cmd_daemon_start(parsed: ParsedInvocation) -> int:
+    result = services.daemon_start()
+    if parsed.options.get("--json"):
+        emit_json(success_envelope(result))
+        return 0
+    if result.get("already_running"):
+        print(f"Daemon already running (pid {result.get('pid')}).")
+    else:
+        print(f"Daemon started (pid {result.get('pid')}).")
+    return 0
+
+
+def _cmd_daemon_stop(parsed: ParsedInvocation) -> int:
+    result = services.daemon_stop()
+    if parsed.options.get("--json"):
+        emit_json(success_envelope(result))
+        return 0
+    if result.get("was_running"):
+        print("Daemon stop requested; active workers finish their rounds.")
+    else:
+        print("Daemon was not running.")
+    return 0
+
+
+def _cmd_daemon_status(parsed: ParsedInvocation) -> int:
+    result = services.daemon_status()
+    if parsed.options.get("--json"):
+        emit_json(success_envelope(result))
+        return 0
+    if result.get("running"):
+        print(f"Daemon running (pid {result['pid']}).")
+    else:
+        print("Daemon not running.")
+        print("  next: snow-agent daemon start")
+    counts = result.get("tasks") or {}
+    print(
+        "tasks: "
+        + "  ".join(f"{state}={counts.get(state, 0)}" for state in counts)
+    )
+    for active in result.get("active") or []:
+        print(f"  active: {active['task_id']} stage={active['stage']}"
+              f" worker_pid={active.get('worker_pid')}")
+    return 0
+
+
+# ---- internal RPC ---------------------------------------------------------------
+
+
+def _cmd_rpc(parsed: ParsedInvocation) -> int:
+    from ..core.task_transport import serve_rpc
+
+    serve_rpc()
+    return 0
+
+
 # ---- exec ------------------------------------------------------------------
 
 
@@ -360,4 +562,15 @@ _HANDLERS = {
     ("command", "run"): _cmd_command_run,
     ("command", "remove"): _cmd_command_remove,
     ("exec",): _cmd_exec,
+    ("delegate", "submit"): _cmd_delegate_submit,
+    ("delegate", "targets"): _cmd_delegate_targets,
+    ("task", "list"): _cmd_task_list,
+    ("task", "show"): _cmd_task_show,
+    ("task", "cancel"): _cmd_task_cancel,
+    ("task", "resume"): _cmd_task_resume,
+    ("task", "report"): _cmd_task_report,
+    ("daemon", "start"): _cmd_daemon_start,
+    ("daemon", "stop"): _cmd_daemon_stop,
+    ("daemon", "status"): _cmd_daemon_status,
+    ("_rpc",): _cmd_rpc,
 }

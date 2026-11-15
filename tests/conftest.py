@@ -106,6 +106,32 @@ elif mode == "authfail":
     sys.stderr.write("user@host: Permission denied (publickey).\\r\\n")
     sys.stderr.flush()
     sys.exit(255)
+elif mode == "drop_first_response":
+    # First invocation runs the target for real but swallows every byte, so
+    # the caller sees a session that ended without any result record even
+    # though the remote side may already have persisted the effect. Later
+    # invocations run normally; SNOW_FAKE_SSH_CALLS counts invocations.
+    counter = os.environ.get("SNOW_FAKE_SSH_CALLS", "")
+    calls = 0
+    if counter:
+        try:
+            with open(counter, encoding="utf-8") as fh:
+                calls = int(fh.read().strip() or "0")
+        except (OSError, ValueError):
+            calls = 0
+    calls += 1
+    if counter:
+        with open(counter, "w", encoding="utf-8") as fh:
+            fh.write(str(calls))
+    if calls == 1:
+        if cmd:
+            subprocess.run(
+                ["/bin/sh", "-c", cmd],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        sys.exit(0)
+    sys.exit(run_target().returncode)
 elif mode == "hang":
     time.sleep(60)
     sys.exit(0)
@@ -165,6 +191,315 @@ def snow_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     config_dir = tmp_path / "config"
     monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_dir))
     return config_dir
+
+
+# ---- delegation harness: fake codex on PATH -----------------------------------
+#
+# The fake is a real subprocess that speaks the subset of the Codex CLI
+# contract Snow depends on: stdin prompt, JSONL thread/turn events, evidence
+# files, the report CLI and the controlled commit script. Behaviour per
+# round comes from a JSON config keyed by project path, so task ids never
+# need to be known in advance.
+
+PYFAKE_CODEX = '''\
+#!{python}
+"""Fake `codex` for delegation tests; see tests/conftest.py."""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+CONFIG = os.environ.get("SNOW_FAKE_CODEX_CONFIG", "")
+
+
+def out(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+
+def emit_turn():
+    out({{"type": "thread.started", "thread_id": session_id()}})
+    out({{"type": "turn.completed"}})
+
+
+def config():
+    with open(CONFIG, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def project_cfg():
+    cwd = os.getcwd()
+    projects = config().get("projects", {{}})
+    return projects.get(cwd, {{}})
+
+
+def task_dir():
+    base = os.environ["SNOW_AGENT_CONFIG_DIR"]
+    return os.path.join(base, "tasks", os.environ["SNOW_TASK_ID"])
+
+
+def session_id():
+    path = os.path.join(task_dir(), "fake-session-id")
+    if not os.path.exists(path):
+        sid = "fake-" + os.urandom(6).hex()
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(sid)
+    with open(path, encoding="utf-8") as fh:
+        return fh.read().strip()
+
+
+def pop_step(stage_key):
+    """Consume the next scripted step for this task+stage.
+
+    The queue starts from the project config (<stage>_steps) on the first
+    round and then persists inside the task directory, so resumed and
+    missing-report rounds advance through the script.
+    """
+    path = os.path.join(task_dir(), "fake-step-" + stage_key)
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            queue = json.load(fh)
+    else:
+        queue = list(project_cfg().get(stage_key + "_steps") or ["report"])
+    if not queue:
+        return "report"
+    step = queue[0]
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(queue[1:], fh)
+    return step
+
+
+def run_cli(args):
+    proc = subprocess.run(
+        [sys.executable, "-m", "snow_agent", *args],
+        capture_output=True,
+        text=True,
+    )
+    return proc
+
+
+def write_implementation(cfg):
+    for change in cfg.get("implement", {{}}).get("files", []):
+        target = os.path.join(change["repo"], change["path"])
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write(change["content"])
+    products = os.path.join(task_dir(), "products")
+    os.makedirs(products, exist_ok=True)
+    with open(os.path.join(products, "plan-adjustments.md"), "w", encoding="utf-8") as fh:
+        fh.write(cfg.get("implement", {{}}).get("adjustments", "checked; no change needed"))
+    evidence = {{
+        "schema_version": 1,
+        "plan_adjustments_file": "products/plan-adjustments.md",
+        "changes": [
+            {{"repo": c["repo"], "paths": c["paths"]}}
+            for c in cfg.get("implement", {{}}).get("changes", [])
+        ],
+        "validation": cfg.get("implement", {{}}).get("validation", []),
+        "no_change": cfg.get("implement", {{}}).get("no_change", False),
+    }}
+    path = os.path.join(products, "implemented.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(evidence, fh)
+    return path
+
+
+def do_report(stage, path):
+    proc = run_cli(
+        [
+            "task",
+            "report",
+            os.environ["SNOW_TASK_ID"],
+            "--stage",
+            stage,
+            "--evidence-file",
+            path,
+        ]
+    )
+    if proc.returncode != 0:
+        sys.stderr.write("fake codex report failed: " + proc.stderr[-2000:] + "\\n")
+        sys.exit(3)
+
+
+def do_commit():
+    products = os.path.join(task_dir(), "products")
+    os.makedirs(products, exist_ok=True)
+    message = os.path.join(products, "commit-message.txt")
+    with open(message, "w", encoding="utf-8") as fh:
+        fh.write(project_cfg().get("commit_message", "fake codex change\\n"))
+    proc = subprocess.run(
+        [sys.executable, os.path.join(task_dir(), "commit.py"), message],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        sys.stderr.write("fake codex commit failed: " + proc.stderr[-2000:] + "\\n")
+        sys.exit(3)
+    payload = json.loads(proc.stdout)
+    commits = [
+        {{"repo": c["repo"], "parent": c["parent"], "head": c["head"]}}
+        for c in payload.get("commits", [])
+        if not c.get("no_change")
+    ]
+    evidence = {{"schema_version": 1}}
+    if commits:
+        evidence["commits"] = commits
+    else:
+        evidence["no_change"] = True
+    path = os.path.join(products, "committed.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(evidence, fh)
+    return path
+
+
+def spawn_child(seconds, touch=None):
+    code = (
+        "import sys,time,os\\n"
+        "deadline=time.time()+float(sys.argv[1])\\n"
+        "target=sys.argv[2] if len(sys.argv)>2 else None\\n"
+        "while time.time()<deadline:\\n"
+        "  try:\\n"
+        "    if target: open(target,'a').write('x')\\n"
+        "  except OSError: pass\\n"
+        "  time.sleep(0.5)\\n"
+    )
+    subprocess.Popen(
+        [sys.executable, "-c", code, str(seconds), touch or ""],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def main():
+    if "--version" in sys.argv:
+        sys.stdout.write("codex-cli 0.166.0\\n")
+        sys.exit(0)
+    if "login" in sys.argv and "status" in sys.argv:
+        sys.stdout.write("Logged in using ChatGPT\\n")
+        sys.exit(0)
+    prompt = sys.stdin.read()
+    if os.environ.get("SNOW_FAKE_CODEX_DUMP_PROMPTS"):
+        with open(os.environ["SNOW_FAKE_CODEX_DUMP_PROMPTS"], "a", encoding="utf-8") as fh:
+            fh.write(prompt + "\\n---END---\\n")
+    cfg = project_cfg()
+    plan_path = os.path.join(task_dir(), "input.md")
+    plan_text = ""
+    if os.path.exists(plan_path):
+        with open(plan_path, encoding="utf-8") as fh:
+            plan_text = fh.read()
+    for marker, override in config().get("variants", {{}}).items():
+        if marker in plan_text or marker in prompt:
+            cfg["implement"].update(override)
+            break
+    if "进入提交阶段" in prompt or "提交阶段" in prompt.splitlines()[0]:
+        stage = "commit"
+    elif "未收到" in prompt and "implemented" in prompt:
+        stage = "implement"
+    elif "未收到" in prompt:
+        stage = "commit"
+    elif "独立验证未通过" in prompt:
+        stage = "implement"
+    else:
+        stage = "implement"
+    step = pop_step(stage)
+    emit_turn()
+    if step == "report":
+        if stage == "implement":
+            do_report("implemented", write_implementation(cfg))
+        else:
+            do_report("committed", do_commit())
+    elif step == "missing":
+        pass
+    elif step == "child_alive":
+        if stage == "implement":
+            path = write_implementation(cfg)
+            do_report("implemented", path)
+        spawn_child(30)
+    elif step == "fail":
+        out({{"type": "turn.failed", "error": {{"message": "scripted failure"}}}})
+        sys.exit(1)
+    elif step == "hang":
+        time.sleep(120)
+    elif step == "slow_report":
+        # Keep the round open for a while, then report normally; the delay is
+        # configured per project (implement.slow_report_s) so recovery tests
+        # can kill the worker while the agent is still mid-round.
+        time.sleep(float(cfg.get("implement", {{}}).get("slow_report_s", 10)))
+        if stage == "implement":
+            do_report("implemented", write_implementation(cfg))
+        else:
+            do_report("committed", do_commit())
+    elif step == "commit_only":
+        # Run the controlled commit but end the round without the stage
+        # report; the next round must recover from the persisted commit.
+        if stage == "commit":
+            do_commit()
+    elif step == "late_report":
+        # Write the evidence now, but let a detached child process report it
+        # long after this round ended (implement.late_report_s delay); the
+        # parent exits without reporting. The child records the report CLI
+        # outcome into the task directory for the test to assert on.
+        if stage == "implement":
+            path = write_implementation(cfg)
+            stage_name = "implemented"
+        else:
+            path = do_commit()
+            stage_name = "committed"
+        result_file = os.path.join(task_dir(), "late-report-result.txt")
+        child = (
+            "import subprocess, sys, time\\n"
+            "time.sleep(float(sys.argv[1]))\\n"
+            "proc = subprocess.run([sys.executable, '-m', 'snow_agent', 'task', 'report',\\n"
+            "    sys.argv[2], '--stage', sys.argv[3], '--evidence-file', sys.argv[4]],\\n"
+            "    capture_output=True, text=True)\\n"
+            "with open(sys.argv[5], 'w') as fh:\\n"
+            "    print(proc.returncode, file=fh)\\n"
+            "    print(proc.stdout[-2000:], file=fh)\\n"
+            "    print(proc.stderr[-2000:], file=fh)\\n"
+        )
+        subprocess.Popen(
+            [sys.executable, "-c", child,
+             str(cfg.get("implement", {{}}).get("late_report_s", 16)),
+             os.environ["SNOW_TASK_ID"], stage_name, path, result_file],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    elif step == "wrong_hashes":
+        # run the controlled commit for real, then report fabricated hashes
+        do_commit()
+        products = os.path.join(task_dir(), "products")
+        path = os.path.join(products, "committed.json")
+        repos = [c["repo"] for c in cfg.get("implement", {{}}).get("changes", [])]
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {{
+                    "schema_version": 1,
+                    "commits": [
+                        {{"repo": r, "parent": "0" * 40, "head": "1" * 40}}
+                        for r in repos
+                    ] or [{{"repo": os.getcwd(), "parent": "0" * 40, "head": "1" * 40}}],
+                }},
+                fh,
+            )
+        do_report("committed", path)
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+@pytest.fixture
+def fake_codex_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Install the fake codex first on PATH; return its bin directory."""
+    bin_dir = tmp_path / "fake-codex-bin"
+    install_executable(bin_dir, "codex", PYFAKE_CODEX.format(python=sys.executable))
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    return bin_dir
 
 
 @pytest.fixture
