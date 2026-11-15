@@ -1,180 +1,145 @@
 # Snow Agent 委派任务与项目串行调度需求
 
-Snow 的委派能力用于把独立开发方案交给用户已安装、已订阅的外部 Agent 执行，并让同一项目的多个方案在无人值守时依次完成实现、验证和 Git 提交。任务发起者可以是人、Snow 自有 Agent、任意能够调用 CLI/MCP 的外部 Agent，或由 Job 触发的自动化流程。Snow 提供持久任务、项目队列和固定工作流，而不是重新实现 Coding Agent。
+实施方案：[委派任务与项目串行调度实施方案](delegate-project-queue-implementation.md)。
 
-# 用户目标与实际场景
+## 背景与基础诉求
 
-1. **复用订阅能力**：将 Codex、OpenCode、Antigravity、Claude Code 等可自动化 Agent 作为执行目标，尽量利用各自产品的原生登录与订阅额度。是否适合接入，取决于独立的可复现调研；不能把模型 API 等同于 Agent 产品。
+用户持有多个模型厂商的原生 Agent 产品订阅，希望统一调度这些产品已有的能力。部分模型在自家 Agent 产品中的执行效果更好，模型能力的开放方式、订阅价格和用量权益也与独立 API 不同；有些能力无法通过单独购买 API 获得。因此，委派需要直接复用原生 Agent 及其正常登录态、订阅权益，由一个发起 Agent 给其他 Agent 派活。发起者可以是 Snow 自有 Agent，也可以是任何能够调用 Snow CLI 的外部 Agent。
 
-2. **同项目串行开发**：用户可以连续提交方案 B、C。B 先独立实现、验证、提交代码；B 全部成功后，C 才在新的 Agent 上下文中基于已提交代码执行。用户无需守在终端等待。
+主要使用场景是无人值守开发：用户在同一项目中准备多个方案，希望一次性交给 Snow，减少人工等待、切换会话和逐项发送任务的介入。同项目并行开发容易造成工作区冲突和复杂的代码合并，难以稳定交付，因此多个方案按顺序串行执行。
 
-3. **跨项目隔离**：一个项目正在执行，不妨碍其他项目按自身队列推进。
+串行执行也需要任务级上下文隔离。把多个方案全部交给同一个长会话，会使任务边界和上下文混杂，影响实现效果；每个方案应使用独立的新会话，基于前序任务已提交的真实源码完成当前目标。现在用户需要等一个方案完成后，再手动开启或切换会话发送下一个方案，成为流程衔接的人力瓶颈。
 
-4. **跨设备发起**：备用机负责 IM 轮询、问题归并及方案准备，主力机保存代码、Agent 安装、登录态与项目执行队列。通过现有 SSH 能力把任务提交给主力机。
+Snow 要承接这部分衔接工作：接收多个方案，按相对固定的流程依次完成方案校准、实现、验证、提交及完成确认，再自动启动下一个方案。正常流程持续推进，异常或必要授权时才需要人工处理，使用户无需逐个守候、派发和转述进度。
 
-5. **固定流程可复用**：开发、验证、生成提交信息、Git Commit 是可配置且受控的工作流，不依赖主 Agent 每一步重新作自由决策。
+## 本次交付目标与范围
 
-# CLI 调用契约
+将多份开发方案一次性交给 Snow，由执行设备上已安装、已登录的原生 Coding Agent 按任务独立会话、项目内串行的方式，异步完成实现、验证与 Git 提交。同一项目的方案依次执行，不同项目各自推进；发起方不必保持在线。
 
-## 提交任务
+首期先搭建持久任务、项目串行调度、分阶段完成上报与补报循环的通用骨架，选用 **Codex CLI** 跑通本机完整闭环。SSH 短请求转发按契约实现并以模拟测试检查，真实 SSH 验证不属于本次验收，也不作为交付前置条件。`delegate targets` 只列出已实现、通过接入验收且在当前设备可用的 Agent；首期只有 Codex Adapter，不提前注册其他产品。OpenCode、Claude Code、Antigravity（agy）与 ZCode 的调研仅作为本次选型依据，本次不实现其 Adapter。交付范围为通用骨架与 Codex 闭环，完成验收后结束本次实施；其他 Agent 接入需独立需求与实施方案。
 
-```bash
-# 在代码所在设备连续提交 B、C；命令立即返回 Task ID
-snow-agent delegate submit --cwd /workspace/meishiagents --agent antigravity --workflow code-change --file ./plans/B.md
-snow-agent delegate submit --cwd /workspace/meishiagents --agent antigravity --workflow code-change --file ./plans/C.md
+主要场景：
 
-# 备用机提交方案到主力机，任务在主力机持久化
-snow-agent delegate submit --host main --cwd /workspace/meishiagents --agent antigravity --workflow code-change --file ./plans/B.md --idempotency-key issue-123-B
+1. 连续提交 B、C：B 完成实现、验证、提交及完成上报后，C 在独立新会话中读取最新源码，先校准方案，再开始开发。
+2. 跨设备提交契约：备用机读取方案文件，通过 SSH 提交到保存源码与 Codex 登录态的主力机；主力机 Daemon 持久化并执行。本次检查请求转发的模拟测试，本机闭环承担真实验收。
+3. 无人值守衔接：外部 Agent 或自动化流程通过提交与任务查询接口统筹工作；Job、MCP 和 Snow 自有 Agent 的入口不作为首期闭环的前置依赖。
 
-# 简短任务也允许直接携带指令
-snow-agent delegate submit --cwd /workspace/meishiagents --agent codex --workflow code-change --task '修复登录失败并补充验证'
-```
+## 首期 CLI 契约
 
-- `--host` 指定**执行设备**，缺省为 local；跨设备与本地使用同一个 subcommand。
-
-- `--cwd` 是**执行设备上的项目根路径**，同时是默认项目队列隔离边界；目标机解析和规范化路径，避免不同路径别名导致重复队列。跨多个源码仓库的工作区也可以整体作为项目根路径。
-
-- `--file` 是**调用端**可访问的方案文件。Snow 读取内容并安全传输为一次提交的不可变任务输入；无需让远端访问调用端路径。`--task` 是直接文本输入，二者至少提供一项，具体是否互斥由命令规范约束。
-
-- `--agent` 指定执行 Agent；`--workflow` 选择固定步骤模板。默认 Agent 或工作流可由配置确定，但不能静默选择未经授权、未经验证的产品。
-
-- `--idempotency-key` 用于网络重试和外部事件去重；相同提交不得生成两次实际开发任务。
-
-- 提交是**异步持久化操作**；返回 `task_id`、`host`、`project`、`state`、`queue_position`、`workflow` 与查询提示。完成时间不受 CLI 连接生命周期限制。
-
-## 查看任务与项目队列
+### 提交与目标列表
 
 ```bash
+# 省略 workflow，默认执行 code-change
+snow-agent delegate submit --cwd /workspace/meishiagents --agent codex --file ./plans/B.md
+snow-agent delegate submit --cwd /workspace/meishiagents --agent codex --file ./plans/C.md
+
+# 备用机读取本地方案，提交到主力机项目
+snow-agent delegate submit --host main --cwd /workspace/meishiagents --agent codex --file ./plans/B.md --idempotency-key issue-123-B
+
+# 简单任务直接输入文字
+snow-agent delegate submit --cwd /workspace/meishiagents --agent codex --task '修复登录失败并补充验证'
+
 snow-agent delegate targets --host main
-snow-agent delegate inspect antigravity --host main
-snow-agent delegate queue list --host main
-snow-agent delegate queue status --host main --cwd /workspace/meishiagents
-snow-agent delegate queue pause --host main --cwd /workspace/meishiagents
-snow-agent delegate queue resume --host main --cwd /workspace/meishiagents
-
-snow-agent task show task_B --host main --json
-snow-agent task logs task_B --host main --follow
-snow-agent task events task_B --host main --cursor 100 --json
-snow-agent task result task_B --host main --json
-snow-agent task cancel task_B --host main
 ```
 
-- `delegate` 管理委派目标、工作流、提交和项目队列；`task` 管理一次执行实例及其状态、事件、日志、结果和取消。
+- `--host` 为执行设备，默认 `local`；`--cwd` 为执行设备上的项目根目录，由执行端解析并规范化，作为项目队列边界。项目可以是单仓库或包含多个独立源码仓库的工作区。
+- `--file` 为调用端文件。提交时读取内容并传输为不可变输入快照，执行端不依赖原路径。`--file` 与 `--task` 首期互斥且必选其一。
+- `--agent` 首期显式指定 `codex`，不自动更换产品或后端。
+- **`--workflow` 为可选参数，默认 `code-change`，正常使用不需要填写。** 首期只接受这一内置流程；显式传入其他值返回 `unsupported_workflow`。
+- 首期固定实现流程，不实现工作流配置文件加载、自定义工作流注册或工作流管理入口。内部保留流程标识与步骤边界。
+- `--idempotency-key` 在同一执行端去重；同键同输入返回原任务，同键不同输入返回冲突，禁止生成第二次开发执行。
+- 提交持久化后立即返回 `task_id`、`host`、`project`、`state`、`queue_position`、`workflow` 和查询提示；完成时间不依赖 CLI/SSH 连接。
+- `targets` 展示当前可用目标；具体项目的权限、工作区和运行条件在提交及启动前检查，失败时直接给出原因和处理建议。
 
-- `--host` 在任务查询和队列管理中具有同一含义。远端任务 ID 由执行设备负责持久化，不能仅靠备用机缓存恢复。
-
-- `task result` 给出最终摘要、验证结果、提交哈希、产物引用与失败分类；完整日志单独获取。外部 Agent 能持续轮询或消费事件后续统筹。
-
-## 固定工作流
+### 查看、取消与恢复
 
 ```bash
-snow-agent delegate workflow add code-change --file ./workflows/code-change.yaml
-snow-agent delegate workflow list
-snow-agent delegate workflow show code-change
-snow-agent delegate workflow validate code-change
+snow-agent task list --host main --cwd /workspace/meishiagents --json
+snow-agent task show task_B --host main --json
+snow-agent task cancel task_C --host main
+snow-agent task resume task_B --host main
 ```
 
-`code-change` 是一个完整项目变更任务，而不是单次 Agent 进程调用。默认步骤：
+- `task list` 按项目列出任务、状态、队列顺序和阻塞任务，满足查看项目排队情况的需要。
+- `task show` 汇总阶段、阻塞原因、下一步建议、验证摘要、各仓库提交哈希，以及原生 Agent 的会话 ID 与查看/续接指引；执行设备路径须标明所属设备。
+- Snow 不提供独立日志跟随、事件订阅或结果查询入口；外部流程轮询 `task show --json` 获取进度和最终结论。完整对话优先通过原生 Agent 的会话查看，Snow 只保存运行与恢复所需的结构化记录。
+- 项目串行队列为内部调度能力，不开放独立的队列命令组。首期只需要自动排队、失败阻塞及对具体任务的恢复。
+- `task resume` 先核对工作区、进程、会话、上报及 Git 状态，再从已确认的阶段继续；不自动重跑已完成的实现或提交。处于 unknown 的任务须先完成状态核实，不能以“恢复”名义重复启动。
+- 排队任务直接取消。运行任务先停止 Agent 并确认写入停止；取消留下未提交变更或状态不明时，阻塞该项目。人工处理后对原任务执行 `resume` 进行核实收尾，保持取消意图，不重新开发。
 
-1. **Preflight**：确认项目路径、Agent 能力、Git 状态及工作区没有未归属的变更；发现不安全工作区时暂停而不是自动清理。
+### Agent 分阶段上报
 
-2. **Implement**：启动独立的原生 Agent 会话，仅提供本任务方案、必要项目背景和真实源码；保存进程、会话与产物引用。
+以下调用由 Snow 注入任务提示词，运行于执行设备，日常发起者无需手动填写：
 
-3. **Validate**：执行项目配置的构建、测试或验收命令并收集退出码；不把 Agent 自述的“已完成”视为验证通过。
-
-4. **Commit message**：将变更摘要交给可配置 Agent 生成提交信息；允许使用低成本模型。
-
-5. **Git commit**：由受控 Git 脚本审查/暂存本任务变更并提交，记录 commit hash；不能误提交用户其他变更。
-
-6. **Finish**：记录完成事件并释放执行权，随后启动本项目下一个已排队任务。
-
-每个步骤应能明确配置执行主体和完成条件。不能无声跳过验证或 Commit；缺少必要条件时明确停止并要求人工处理。
-
-# 项目串行队列与状态语义
-
-- **队列键**：执行设备身份 + 规范化项目根路径；相同项目只有一个活动写入型开发工作流，不同项目可以并行。
-
-- **FIFO**：任务 B、C 连续提交后，B 占用本项目执行权直到整个工作流完成；C 处于 queued。B 成功提交后 C 开始，并使用独立的新会话；C 基于真实文件和 B 的 Git 状态，不继承 B 的冗长对话。
-
-- **失败即暂停**：B 在实现、验证、提交任一阶段失败，或工作区出现无法确认的修改，项目队列进入 paused/blocked；不得继续执行 C。人工检查和修复后通过队列 resume 或任务恢复策略继续。
-
-- **不确定状态**：SSH 断线、Daemon 重启、外部进程失联等不能等同于任务失败或未执行。记录 unknown，核实远端状态/工作区后再决定是否恢复，禁止自动重复开发或二次提交。
-
-- **取消**：排队任务可以直接取消；运行中取消应请求目标 Agent 停止，并确认进程与工作区状态。取消结果不明确时暂停项目队列。
-
-- **持久化**：Daemon 保存任务输入、步骤状态、队列顺序、执行主体、事件游标、幂等键、必要的会话引用与产物。重启后能够查询、恢复或明确阻断，不依赖发起方在线。
-
-- **执行权边界**：Snow 的队列只约束经过 Snow 调度的写入任务，不能阻止用户或 IDE 直接编辑同一目录；Preflight 必须检测 Git/工作区冲突。
-
-# 跨设备执行与架构职责
-
-```text
-外部 Agent / Snow Agent / 用户 / Job（IM Loop）
-                    |
-               CLI 或 MCP
-                    |
-              Snow 命令层
-                    |
-              Host / SSH 层
-                    |
-        主力机 Snow Task Daemon
-          |         |          |
-    Task Store  Project Queue  Workflow Engine
-                                   |
-                             Agent Adapter
-                                   |
-                         本机已登录 Coding Agent
-                                   |
-                           项目代码与 Git
+```bash
+snow-agent task report task_B --stage implemented --evidence-file /absolute/task-dir/implemented.json
+snow-agent task report task_B --stage committed --evidence-file /absolute/task-dir/committed.json
 ```
 
-| 模块 | 责任 | 不负责 |
-| --- | --- | --- |
-| CLI/MCP | 提交、查询、暂停、取消和机器可读结果；使用同一个 Core 契约 | 保持长任务进程存活 |
-| Host/SSH | 已注册设备认证、请求转发、上传不可变任务输入、获取结果 | 复制 Agent 业务登录凭据 |
-| 目标机 Task Daemon | 持久任务和事件、协调重试与恢复、唯一项目队列权威 | 代替 Coding Agent 写业务代码 |
-| Project Queue | 同项目串行、公平排队、暂停/继续、执行权控制 | 规划方案和生成代码 |
-| Workflow Engine | 按配置推进 Preflight、Implement、Validate、Commit 等步骤 | 每步靠 LLM 自由判断流程 |
-| Agent Adapter | 启动/观察/取消原生 Agent，转换能力与结果，保留原生会话信息 | 假设每个产品支持相同无头接口 |
-| Job Scheduler | 周期/事件采集、去重、形成方案并调用 `delegate submit` | 自己实现第二套委派队列 |
-| Task Store | SQLite 等本地持久化实现，保存任务、事件、幂等与产物引用 | 在备用机重复维护项目写入真相 |
+- `implemented` 表示 Agent 已完成方案校准、代码实现和自验，等待 Snow 独立核验；证据包含校准摘要、变更文件清单和验证命令。
+- `committed` 表示 Git 提交已经完成；证据包含各仓库提交哈希。只有当前阶段获准提交后才接受该上报。
+- 上报必须绑定当前任务与执行轮次，按阶段有序、幂等持久化；拒绝跨任务、过期轮次或冲突上报。
+- CLI 成功返回前必须已落盘；Agent 必须确认返回成功。任务 ID 本身不作为上报授权凭据。
+- 上报是完成通知契约；Snow 仍核验测试、变更范围、Git 提交及 Agent 写入停止。不能仅凭上报、自然语言结论或原生 Agent 的 success/exit 0 放行下一任务。
 
-对于可靠跨设备委派，**项目所在主力机运行 Snow Daemon**；备用机只需通过 SSH 远程提交并查询。普通 `snow-agent exec --host main` 仍可在目标机没有 Snow 的情况下执行，不与持久委派能力混淆。SSH 非交互会话是否能访问某个 Agent 的登录态与图形桌面环境，必须由对应产品调研验证。
+## 默认流程与提示词契约
 
-# 自动化入口示例
+1. **启动检查**：核对项目目录、Codex 环境、上报命令可达性、Git 基线和工作区归属。执行检查发生在出队时，后续任务以当时最新代码为准。
+2. **方案校准与实现**：新建本任务独立会话，读取不可变方案输入和最新源码。在目标、需求边界与验收标准不变的前提下，调整已过时的路径、接口或实施顺序，再实现并自验；最后上报 `implemented`。
+3. **Snow 验证**：等待本轮 Agent 及其写入进程停止，独立运行核实后的项目验证命令，检查实际 Diff 与文件清单。没有有效验收命令或验证失败时阻塞，不能跳过。
+4. **提交**：验证通过后续接同一任务会话，由该 Agent 生成提交信息并调用 Snow 下发的受控 Git 提交脚本。脚本只暂存和提交本任务已验证的变更；Agent 在提交成功后上报 `committed`。首期不引入第二个模型或 Agent 专门生成提交信息。
+5. **收尾**：Snow 核对提交哈希、提交树与验证对象一致、工作区无未归属变更、Agent 及子进程停止后，标记 completed 并启动下一个任务。
 
-备用机的 Job 执行 IM CLI 拉取消息 → 去重并归并 Issue → 形成可执行方案 → 使用 `delegate submit --host main --cwd <项目>` 提交。主力机按项目队列执行并记录状态。备用机随后使用 `task events/result` 获取结论，决定是否更新 Issue 或向 IM 发出报告。Job 不直接访问主力机项目代码，也不需要持有主力机 Coding Agent 的账号。
+必须注入的方案校准提示：
 
-# 安全与无人值守边界
+> 开始修改代码前，先读取当前源码、项目指令与本任务方案。此前排队任务可能已经改变实现。保持本任务目标、需求边界与验收标准不变，检查方案中的路径、接口、依赖和步骤是否需要按当前代码调整；记录必要调整后再实施。若目标已被实现，核实证据；若发现需求冲突或必须改变目标，停止并说明阻碍，不擅自缩减需求。不要覆盖原始方案快照。
 
-- 对目标设备、允许的项目目录、可执行 Agent、命令参数和工作流步骤执行权限检查。SSH host key 必须验证，不自动信任陌生设备。
+必须注入的上报提示：
 
-- 登录凭据留在真实执行设备；测试 CLI 的订阅登录、额度和交互授权能否在非交互/SSH 环境使用，不绕过产品授权或付费限制。
+> 实现、自验和文档同步完成后，调用 Snow 提供的完整 `task report ... --stage implemented` 命令，确认返回成功。实现阶段不要 Git Commit。Snow 验证通过并下发提交阶段后，生成提交信息，调用指定的受控 Git 脚本；确认提交成功后调用 `task report ... --stage committed` 并确认成功。文字回复“完成”不能代替上报。上报后不要继续修改源码；下一阶段由 Snow 续接本会话。
 
-- 默认只能执行明确授权的开发、验证和 Git 操作；危险 Git 操作、生产部署、删除/迁移数据、需要提权或额外认证的步骤应停下等待授权。
+方案调整记录作为执行产物保存，原始输入保持不变。若功能已由前序任务完整实现，可记录验证通过且无变更的结果；不制造空提交，Snow 核实后按无变更完成收尾。
 
-- Agent 运行日志可包含敏感数据，应脱敏并按明确边界存储。输出和状态必须能被脚本稳定解析。
+## 完成识别与补报循环
 
-- 不将一个产品在桌面上可操作推断为可无人值守委派；未通过接入验收的 Agent 不出现在可用目标列表。
+Daemon 同时观察上报记录、原生会话/进程状态、验证结果和 Git 状态。
 
-# 验收场景
+- 收到上报后不立即切阶段或释放队列；先确认本轮 Agent 与写入进程停止，防止上报后继续修改。
+- Agent 正常给出最终答复，但当前阶段缺少有效上报时，Snow 续接**同一会话**，指出缺少哪一阶段，要求检查事实、补齐必要工作并上报；补报提示不重发整个开发任务，不要求重复提交。
+- 首期每阶段最多自动补报 2 轮，每轮受统一超时约束；轮次与截止时间持久化。连续无进展、会话不可恢复或仍未上报时标记 blocked，显示原因与原生会话指引。
+- 验证失败、鉴权/权限失败、进程异常结束或状态不明，不进入“只是漏报”的自动补报路径。先阻塞并核实，人工处理后通过 `task resume` 继续。
+- 发生“已提交但漏报/崩溃”时，先读取 Git 与提交脚本记录，确认已有提交；不得再次 Git Commit。
 
-1. 在同一项目连续提交 B、C，立即获得两个不同 Task ID；B 实现、验证、Git 提交全部成功后才开始 C。
+## 持久化、串行与恢复
 
-2. C 的 Agent 是独立会话，读取 B 已提交的源码；不需要人工再次发送 C。
+- 队列键由执行端身份和规范化项目根组成。每个项目只有一个活动写入任务，FIFO 调度；多项目可并行。同一 Git 工作区经不同入口被引用时仍须避免重叠写入。
+- B 完成整个流程才释放执行权，C 使用独立新会话；同任务补报和提交阶段续接原会话。
+- B 失败、工作区污染或状态不明时，C 保持 queued 并展示 `blocked_by`；只恢复 B 不能跳过检查直接启动 C。
+- 执行端保存输入快照、步骤、队列顺序、原生会话 ID、进程身份、上报、验证摘要、提交记录、幂等键和补报计数。重启后核实执行事实，不能把连接断开或找不到父进程当作“未执行”。
+- 多仓工作区记录各仓库基线、验证对象和提交结果；部分仓库已提交而其他仓库失败时，保留已有提交并阻塞，不自动回滚，也不重复提交成功的仓库。
+- Snow 调度不能阻止用户或 IDE 同时修改同一目录；发现未归属变更或基线冲突即阻塞，不能自动清理。
 
-3. B 验证失败、工作区污染或远程状态不明时 C 不会启动；项目状态可查询、可人工恢复。
+## 运行与权限边界
 
-4. 两个不同项目的委派能各自推进，不相互占用队列。
+主力机运行 Snow Daemon，保存项目、原生 Agent 登录态及权威任务记录；备用机通过 SSH 提交和查询，不复制凭据。普通同步 `exec --host` 仍不要求目标端安装 Snow；持久委派需要目标端 Snow 与 Daemon。
 
-5. 备用机通过 SSH 提交主力机本地项目任务，断开 SSH 后主力机仍能执行、查询并保存结果；SSH 重试同一幂等键不重复执行。
+Daemon 的启动、停止与状态查询是首期运行基础。停止 Daemon 时不把活动任务标记成功、不放行后续任务；重启后按执行事实核实。
 
-6. 任务与队列能够经 Daemon 重启恢复；失联执行绝不直接当作未运行而重试。
+实现沿用 Python 工程、统一 Core 与分层 Help；工作流标识、状态与错误结果需能被 CLI 和未来入口复用。日志不得泄漏凭据、令牌或用户消息正文；任务输入作为受保护数据存储，不能混入运行日志。
 
-7. 固定工作流能使用不同 Agent 分别承担实现与生成提交信息，最终 Git 操作由受控命令执行。
+Agent 能力与运行权限按接入实测检查。Codex 沙盒不可用时返回具体阻碍，不静默切换全权限模式。危险 Git 操作、生产部署、删除/迁移数据及额外提权不属于默认开发授权。
 
-8. CLI、MCP 与未来 Snow 自有 Agent 共享相同能力和结果契约；任意兼容外部 Agent 仅通过 Help 就能发现用法。
+## 验收场景
 
-# 接入调研依赖
+1. 不填写 `--workflow` 提交成功，实际流程为 `code-change`；首期没有工作流注册与配置文件加载入口。
+2. 首期仅有 Codex Adapter；可用目标列表不出现尚未实现、未验收或当前设备不可用的其他 Agent。
+3. B、C 连续提交立即返回不同 Task ID；B 完成双阶段上报、验证与 Git 核验后才启动 C。
+4. B 改变 C 原方案引用的接口后，C 在新会话中保持目标不变，基于最新源码校准方案并完成；原始方案快照不变。
+5. 实现上报后 Agent 仍在写入时不运行并发验证、不放行 C；测试失败、伪造哈希或过期上报不能导致 completed。
+6. Agent 正常结束但漏报时，自动续接同会话补报；最多 2 轮后明确阻塞，不无限循环，不重复实施或提交。
+7. 先提交后崩溃、上报已落盘但响应丢失、Daemon 重启等情况下，恢复核对真实 Git 状态，上报和 Git 提交不重复。
+8. `task list/show` 足以查看排队、阶段、最终摘要、原生会话入口和阻塞原因；`task resume/cancel` 可处理失败与取消后的收尾。
+9. 本机调用端退出后任务仍执行；重新查询得到持久状态，相同幂等键重试只得到原任务。不同项目各自推进。
+10. 在多仓工作区部分提交失败时保留成功记录，恢复只处理剩余仓库；完成前不启动下一任务。
 
-Codex、OpenCode、Antigravity、Claude Code 分别验证 CLI 的被委派能力；Zcode 仅验证桌面应用能否作为受控委派执行端。调研需提供真实运行命令、结果格式、登录/订阅行为、SSH/无人值守能力、任务恢复与停止、适配器输入输出和可复现实验。Snow 依据证据决定各 Adapter 能力矩阵、可用目标和降级策略，不能先把未验证能力写成既有事实。
+11. 模拟 SSH 传输时，请求编码、输入传递、目标端路由、响应丢失重试与错误分类符合契约；不连接真实远端设备。

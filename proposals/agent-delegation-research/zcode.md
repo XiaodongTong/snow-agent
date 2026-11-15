@@ -55,8 +55,6 @@ Snow 会将研究证据转为版本化 Agent Adapter 能力声明和运行时检
 
 - `snow-agent delegate targets --host main` 只列出该设备已安装、已授权且满足相应工作流要求的目标。
 
-- `snow-agent delegate inspect <agent> --host main` 输出任务启动、无头授权、可解析完成状态、取消、恢复、订阅限制等事实能力和阻碍。
-
 - `delegate submit` 在真正执行前进行 Preflight；缺少可靠完成判据时不得将任务标记为 completed，也不得释放项目队列让下一个方案开始写代码。
 
 - Workflow Engine 使用实际返回值与产物决定是否进入 Validate/Commit；任务未知或授权受阻时暂停本项目队列。
