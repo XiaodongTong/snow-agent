@@ -15,10 +15,12 @@
 | OpenCode CLI | `opencode run --format json` / `opencode serve` + HTTP API | 条件支持 | [opencode.md](opencode.md) |
 | Antigravity CLI(官方命令 `agy`) | `agy --output-format json/stream-json -p` | 条件支持 | [antigravity.md](antigravity.md) |
 | ZCode Desktop | 1. 无头 CLI (`node zcode.cjs`)<br>2. Web 远控 (`https://zcode.z.ai/remote/v4?sid=...`) | 条件支持 (受限/需桌面常驻) | [zcode.md](zcode.md) |
+| ZCode 内置 CLI(随桌面 App 分发,无头实测) | `node zcode.cjs --prompt --json`(+ `--target` / `--resume` / `--attach`) | 条件支持 (无头主链路已完整实测) | [zcode-cli.md](zcode-cli.md) |
 
-## 四产品横向要点
+## 横向要点
 
-- **全部实测跑通主链路**:双机各完成真实编码任务(沙盒 git 仓库内创建 fib.py + 测试并运行 pytest)、SSH BatchMode 非交互提交、取消信号干净、会话可恢复;验收时(2026-11-15)四条链路经独立最小调用复测依然可用。
+- **四家 CLI 全部实测跑通主链路**:双机各完成真实编码任务(沙盒 git 仓库内创建 fib.py + 测试并运行 pytest)、SSH BatchMode 非交互提交、取消信号干净、会话可恢复;验收时(2026-11-15)四条链路经独立最小调用复测依然可用。
+- **ZCode 内置 CLI 本机实测跑通同构主链路**:`--attach` 方案文件 → `--prompt` 无头执行 → `--json` 结果信封 → pytest 复跑验收;取消(SIGINT/SIGTERM)干净、会话可恢复(含 interrupted 会话);SSH 双机提交未实测。官方无独立 CLI 安装渠道,CLI 随桌面 App bundle 分发,路径随 App 升级漂移。
 - **无一例外:退出码/结果信封都不反映任务业务成败**。四家在"agent 轮次正常结束"与"任务真正成功"上均不可区分(任务内测试失败、工具被拒、甚至写错位置时照样 success/exit 0)。Snow 的 completed 判定必须来自自身 Validate(复跑测试 + git diff 核对),这是 delegate 工作流的硬规则。
 - **SSH 跨设备模式统一可行**:主力机执行 + 备用机 `ssh -o BatchMode=yes` 提交;后台长任务用 `setsid`/`nohup` + 事件/退出码落盘,状态判定以主力机磁盘(session 存储 + 产物)为准;禁用 `ssh -tt`(pty 断线即 HUP 杀进程,claude 报告 E8 对照实测)。
 - **鉴权均为"缓存凭据可无头、过期需人工"**:四家 headless 都不做登录流程,凭据失效时报错不挂起;恢复登录都是一次性人工交互。Snow Preflight 必须做登录态探针,失效即挂起队列。
@@ -27,6 +29,7 @@
   - **Claude Code(`claude`)**:`init.slash_commands` 含 `goal`,且内部专门注册了非交互实现 `goalNonInteractive`(`supportsNonInteractive: true`),直接支持 `claude -p "/goal <条件>"`;底层挂载会话级 `Stop` prompt hook 逐轮校验条件直至达成。条件文本上限 4000 字符(长方案须落盘后在条件中引用路径),且不可传 `--disable-slash-commands` 或禁用 hooks。
   - **Codex(`codex`)**:`codex features list` 中 `goals` 特性默认为 `stable / true`,内置 `codex_goal_extension`(`create_goal` / `update_goal` 工具 + `on_turn_stop` 自动注入 `goals/continuation.md` 严格逐项核验模板,支持 `token_budget`),但 `/goal` 斜杠命令仅限 TUI(`slash_dispatch.rs`),`codex exec` 不解析 `/goal` 斜杠前缀。
   - **OpenCode(`opencode`)**:**不支持**内置 `/goal` 命令或 Stop Hook 防停循环(自定义 `.opencode/command/goal.md` + `opencode run --command goal` 仅为静态 Prompt 展开,无进程级拦截);多轮目标闭环须由 Snow 外层结合 Validate 与 `-s <sessionID>`(或 Server 模式 `prompt_async`)续接驱动。
+  - **ZCode(内置 CLI)**:`--target "<目标>"` 无头可用,原生 GoalState 状态机(active/paused/complete)+ 独立 GoalVerification 模型核验,goal 状态、token/时间预算落盘 `~/.zcode/cli/db/db.sqlite` 的 `session_target` 表可观察;与其他家相同,模型自评核验不替代 Snow Validate。
   - 即使启用内置 `/goal`,模型自评完成(`<!-- GOAL_COMPLETE -->` / Stop hook / `update_goal(complete)`)仍不替代 Snow 侧的 Validate 产物核验。
 
 ## 各产品关键条件与阻碍(摘要)
@@ -38,6 +41,7 @@
 | OpenCode | 显式 `-m <provider/model>`(无凭据时会匿名兜底免费模型);权限必须 allow 白名单或 `--auto`(`ask` 非交互下静默拒绝);serve 模式必须设 `OPENCODE_SERVER_PASSWORD` | 模型/provider/网络错误在 stderr 同形(笼统 UnknownError);执行所有权在 server(杀 attach 客户端≠取消,必须 abort API);版本将漂移到 V2(权限字段改名) |
 | Antigravity(`agy`) | 版本 ≥1.5.3(1.1.x 有把文件写到 `$HOME` 的 cwd 缺陷);`agy models` 探针通过;**仅限 Snow 管理的专用沙盒仓库** | v1.5.3 headless 下细粒度 `permissions.allow` 规则实测全部不生效,无人值守唯一授权路径是 `--dangerously-skip-permissions`;假完成风险实测存在(工具被拒/写错位置仍 SUCCESS+"DONE");取消信号必须直达 agy PID(经 timeout 包装转发无效) |
 | ZCode Desktop | 桌面端已登录且保持运行; 工作区需预先在桌面注册/信任; 桌面回显需启用 Web Remote Control | 原 CLI 方案无头运行但桌面端零回显(看不到任务); 桌面实时回显必须走 Web 远控或无障碍自动化; 远控依赖云端中继(`zcode.z.ai`); 纯 SSH 无图形环境无法驱动桌面回显 |
+| ZCode 内置 CLI | 桌面 App 已安装(bundle 内 CLI 0.17.1)+ `~/.zcode` 登录态;显式 `--mode yolo`;`--json` 信封,完成判定走 Snow Validate | 官方无独立 CLI 安装,App 升级替换 zcode.cjs 需 Preflight 版本校验;无 `--model` 按任务选模(跟随账号默认);登录过期/429 报错形态与 SSH 双机未实测;取消时无 JSON 信封(仅 stderr 单行 cancelled) |
 
 ## 未验证项(共同)
 
@@ -53,4 +57,4 @@
 
 Agent 通过 `task report` 上报 implemented/committed，Snow 再核验验证结果、Git 状态及写入停止；正常轮次结束但漏报时有限续接原会话补报。各报告的产品级 success/退出码、原生目标循环均不能代替这一契约。Codex 的 Snow 回报通道与完整双阶段流程、其他产品的相同契约均需接入时另做真实验收。
 
-首期通过 `task show` 汇总阶段、结论、提交哈希与原生会话引用；不复制完整对话建立统一日志界面。四家 CLI 的机器可读输出用于内部观察；ZCode 无头运行不会在桌面回显，不能承诺可直接在 GUI 中查看。相关命令与阶段契约见 [CLI 架构](../cli-command-architecture.md)。
+首期通过 `task show` 汇总阶段、结论、提交哈希与原生会话引用；不复制完整对话建立统一日志界面。四家 CLI 的机器可读输出用于内部观察；ZCode 无头会话不进桌面任务列表，观察走 CLI 自身 db/日志，不能承诺可直接在 GUI 中查看。相关命令与阶段契约见 [CLI 架构](../cli-command-architecture.md)。
