@@ -19,7 +19,7 @@
 | 维度 | 判定 | 证据 |
 | --- | --- | --- |
 | 产品与版本 | 已验证支持 | 官方仓库 sst/opencode、opencode.ai/docs;实测环境:macOS 26.4 arm64 + opencode 1.18.31(`~/.opencode/bin/opencode`)、Ubuntu 24.04.4 x86_64 + opencode 1.18.23(`/usr/bin/opencode`);单二进制安装脚本/`opencode upgrade`(E0) |
-| 启动 Agent 任务 | 已验证支持 | `opencode run` 真实发起 Agent 并产生文件改动,非仅打开 UI(E1/R1);服务模式 `POST /session` + `/prompt_async` 同样真实执行(R2) |
+| 启动 Agent 任务 | 已验证支持 | `opencode run` 真实发起 Agent 并产生文件改动,非仅打开 UI(E1/R1);服务模式 `POST /session` + `/prompt_async` 同样真实执行(R2);无内置 `/goal` 目标循环命令或 Stop Hook 机制(E9) |
 | 任务输入 | 已验证支持 | 位置参数、stdin 多行+特殊字符、`-f/--file` 附件、HTTP `prompt`/`prompt_async`;`--format json` 机器可读事件流(E2) |
 | 项目路径 | 已验证支持 | `cd` 到项目目录运行即工作区边界,session 按 project(由 git 仓库派生 projectID)隔离;`--dir` 参数与 TUI 位置参数可指定项目(E1/E3);`--attach` 远端路径(E2 未实测,见【未验证+障碍】) |
 | 非交互与授权 | 已验证支持(受限) | SSH BatchMode 无 TTY 完整跑通(R1);本机登录态直接复用(`auth list` 双机各 3 provider);`permission: ask` 非交互下 auto-reject,不挂起(E8);`--auto` 与 allow 配置可无人值守(E1 隐证 + help 文本);MFA/弹窗不存在(纯 CLI+API key/订阅 token,无系统弹窗,E1/E8 佐证) |
@@ -202,6 +202,7 @@ stderr(黄色警告):permission requested: bash (echo PERM_PROBE_OK > perm.txt, 
 
 - `opencode stats`:输出会话数/消息数/总成本/平均 token 等汇总(本机 265 sessions / $2.64 累计),可作额度感知的粗粒度信号。【实测通过】
 - `opencode models`、`opencode session list/delete`、`opencode export/import`、`opencode debug config/paths` 全部离线可用,不依赖 Daemon。【实测通过】
+- `/goal` 目标循环能力核查(二进制与 CLI help):内置斜杠命令仅含 `/help`、`/review`、`/rename`、`/permission`、`/question`、`/fmt` 等,**无内置 `/goal` 命令**,也无类似 `agy` / `claude` 的会话级 Stop Hook 循环防停机制。虽可通过 `.opencode/command/goal.md` 自定义命令配合 `opencode run --command goal` 使用,但本质仅为静态 Prompt 模板展开,无法在进程层阻止模型提前结束 turn;长任务目标闭环需由 Snow 外层通过 Validate + `-s <sessionID>` / `prompt_async` 续接驱动。【实测通过(二进制核查)】
 - 版本漂移提示:官方文档(opencode.ai/docs)已在描述 **V2 形态**(共享后台 server、`opencode service` 命令、`opencode mini`、权限字段改名),与实测的 1.18.x CLI(`run`/`serve`/`session`)存在差异;升级到 V2 后需重验本报告结论。【官方文档+实测对照】
 
 **模型调用预算使用**:本机 5 次(L1 标准任务、L2 续接、空 XDG "say OK"、E5 慢任务、E8 权限探测),远端 3 次(R1/R2/R3),均在限额内。
@@ -275,7 +276,7 @@ serve 健康(可选)             GET /global/health(带 basic auth)    server �
   - `sessionPolicy.isolation=new` → 不带 `-s/-c`;`resume` → `-s`;`fork` → `-s … --fork`【--fork 未实测】。
   - sessionID 从首个事件行提取(每行都带)。
 - Server 模式:`POST /session`(或复用 sessionID)→ `POST /session/{id}/prompt_async`(204);Handle = {serverBase, sessionID, auth}。执行所有权在 server,提交方退出不影响。
-- 必传 `-m`(显式模型);不支持/未验证的输入项:`-f` 附件(未实测)、超长 prompt 上限(未验证)。
+- 必传 `-m`(显式模型);不支持内置 `/goal` 循环(多轮目标闭环由 Snow 外层 Validate 失败后以 `-s <sessionID>` 或同会话 `prompt_async` 续接实现);不支持/未验证的输入项:`-f` 附件(未实测)、超长 prompt 上限(未验证)。
 
 ### observeTask(handle) → {state: started|running|completed|failed|cancelled|unknown, detail}
 

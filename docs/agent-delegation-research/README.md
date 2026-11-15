@@ -14,6 +14,7 @@
 | Codex CLI | `codex exec --json -o <file>` | 条件支持 | [codex.md](codex.md) |
 | OpenCode CLI | `opencode run --format json` / `opencode serve` + HTTP API | 条件支持 | [opencode.md](opencode.md) |
 | Antigravity CLI(官方命令 `agy`) | `agy --output-format json/stream-json -p` | 条件支持 | [antigravity.md](antigravity.md) |
+| ZCode Desktop | 1. 无头 CLI (`node zcode.cjs`)<br>2. Web 远控 (`https://zcode.z.ai/remote/v4?sid=...`) | 条件支持 (受限/需桌面常驻) | [zcode.md](zcode.md) |
 
 ## 四产品横向要点
 
@@ -21,6 +22,12 @@
 - **无一例外:退出码/结果信封都不反映任务业务成败**。四家在"agent 轮次正常结束"与"任务真正成功"上均不可区分(任务内测试失败、工具被拒、甚至写错位置时照样 success/exit 0)。Snow 的 completed 判定必须来自自身 Validate(复跑测试 + git diff 核对),这是 delegate 工作流的硬规则。
 - **SSH 跨设备模式统一可行**:主力机执行 + 备用机 `ssh -o BatchMode=yes` 提交;后台长任务用 `setsid`/`nohup` + 事件/退出码落盘,状态判定以主力机磁盘(session 存储 + 产物)为准;禁用 `ssh -tt`(pty 断线即 HUP 杀进程,claude 报告 E8 对照实测)。
 - **鉴权均为"缓存凭据可无头、过期需人工"**:四家 headless 都不做登录流程,凭据失效时报错不挂起;恢复登录都是一次性人工交互。Snow Preflight 必须做登录态探针,失效即挂起队列。
+- **`/goal` 目标循环能力支持**:
+  - **Antigravity(`agy`)**:`agy -p` 默认展开斜杠命令,直接支持 `agy -p "/goal <目标>"`;底层激活 `GoalState` 与 `NewGoalStopHook`,在模型输出 `<!-- GOAL_COMPLETE -->`(或 `<!-- GOAL_CANCELLED -->`)前自动拦截停止并续跑,需配合 `--print-timeout` 限制总时长。
+  - **Claude Code(`claude`)**:`init.slash_commands` 含 `goal`,且内部专门注册了非交互实现 `goalNonInteractive`(`supportsNonInteractive: true`),直接支持 `claude -p "/goal <条件>"`;底层挂载会话级 `Stop` prompt hook 逐轮校验条件直至达成。条件文本上限 4000 字符(长方案须落盘后在条件中引用路径),且不可传 `--disable-slash-commands` 或禁用 hooks。
+  - **Codex(`codex`)**:`codex features list` 中 `goals` 特性默认为 `stable / true`,内置 `codex_goal_extension`(`create_goal` / `update_goal` 工具 + `on_turn_stop` 自动注入 `goals/continuation.md` 严格逐项核验模板,支持 `token_budget`),但 `/goal` 斜杠命令仅限 TUI(`slash_dispatch.rs`),`codex exec` 不解析 `/goal` 斜杠前缀。
+  - **OpenCode(`opencode`)**:**不支持**内置 `/goal` 命令或 Stop Hook 防停循环(自定义 `.opencode/command/goal.md` + `opencode run --command goal` 仅为静态 Prompt 展开,无进程级拦截);多轮目标闭环须由 Snow 外层结合 Validate 与 `-s <sessionID>`(或 Server 模式 `prompt_async`)续接驱动。
+  - 即使启用内置 `/goal`,模型自评完成(`<!-- GOAL_COMPLETE -->` / Stop hook / `update_goal(complete)`)仍不替代 Snow 侧的 Validate 产物核验。
 
 ## 各产品关键条件与阻碍(摘要)
 
@@ -30,6 +37,7 @@
 | Codex | `codex login status` 通过;显式 `--sandbox`(默认值随 config.toml 漂移);stdin 必须 `</dev/null` | 任务内失败仍 exit 0;**target 主机因 Ubuntu AppArmor 限制非特权 userns,read-only/workspace-write 沙盒全部不可用**(bwrap 报错),远端仅 `danger-full-access` 可用或需用户做系统级修复;401 鉴权失败需挂起队列 |
 | OpenCode | 显式 `-m <provider/model>`(无凭据时会匿名兜底免费模型);权限必须 allow 白名单或 `--auto`(`ask` 非交互下静默拒绝);serve 模式必须设 `OPENCODE_SERVER_PASSWORD` | 模型/provider/网络错误在 stderr 同形(笼统 UnknownError);执行所有权在 server(杀 attach 客户端≠取消,必须 abort API);版本将漂移到 V2(权限字段改名) |
 | Antigravity(`agy`) | 版本 ≥1.5.3(1.1.x 有把文件写到 `$HOME` 的 cwd 缺陷);`agy models` 探针通过;**仅限 Snow 管理的专用沙盒仓库** | v1.5.3 headless 下细粒度 `permissions.allow` 规则实测全部不生效,无人值守唯一授权路径是 `--dangerously-skip-permissions`;假完成风险实测存在(工具被拒/写错位置仍 SUCCESS+"DONE");取消信号必须直达 agy PID(经 timeout 包装转发无效) |
+| ZCode Desktop | 桌面端已登录且保持运行; 工作区需预先在桌面注册/信任; 桌面回显需启用 Web Remote Control | 原 CLI 方案无头运行但桌面端零回显(看不到任务); 桌面实时回显必须走 Web 远控或无障碍自动化; 远控依赖云端中继(`zcode.z.ai`); 纯 SSH 无图形环境无法驱动桌面回显 |
 
 ## 未验证项(共同)
 

@@ -17,7 +17,7 @@
 | 维度 | 判定 | 证据 |
 | --- | --- | --- |
 | 产品与版本 | 已验证支持 | Google Antigravity 官方产品家族三件套(Antigravity 编排平台 App / Antigravity IDE / Antigravity CLI)均有官方文档与 Homebrew 官方 cask:antigravity 2.32.1、antigravity-cli 1.5.9(命令 `agy`)、antigravity-ide 2.7.0【官方文档 R1】;本机实测 `~/.local/bin/agy` 1.5.3、`agy --version` 正常输出【实测通过 R3】;远端 `/usr/local/bin/agy` 1.1.22【实测通过 R4】 |
-| 启动 Agent 任务 | 已验证支持 | `agy -p '<prompt>'` 单条命令直接发起真实 Agent 执行(非打开 UI):E2/E12/E14 均真实创建文件、运行 pytest【实测通过 E2/E14】;官方文档:"Headless mode (also called print mode) sends a single prompt to the agent … and exits"【官方文档】 |
+| 启动 Agent 任务 | 已验证支持 | `agy -p '<prompt>'` 单条命令直接发起真实 Agent 执行(非打开 UI):E2/E12/E14 均真实创建文件、运行 pytest【实测通过 E2/E14】;官方文档:"Headless mode (also called print mode) sends a single prompt to the agent … and exits"【官方文档】;`-p` 默认启用斜杠命令与 Skill 展开(除非传 `--disable-slash-commands`),直接支持 `agy -p "/goal <目标>"` 发起内置多轮目标自驱动执行【实测通过 E15】 |
 | 任务输入 | 已验证支持(带限制) | argv 直接传 prompt:63KB 长文本实测成功(E13,回复"收到")【实测通过】;**纯 stdin 文本不被 `--print` 读取**(`--print` 是"取下一个参数为 prompt"的 Go flag,缺参直接报用法错误)【实测通过 E13】;多轮 stdin 用 `--input-format stream-json`(官方文档+CLI help);实测 24 万字符级 stream-json 输入会被截断且 agent 如实自述"长度超限已被截断"(E13)→ 大方案文件建议 <60KB 或分块【实测通过】;`--json-schema` 结构化输出实测成功(E11)【实测通过】 |
 | 项目路径 | 已验证支持(带版本限制) | 无显式 `--cwd` flag,cwd 由进程工作目录决定:stream-json `init.cwd` 实测准确反映启动目录(E9b:`/tmp/snow-delegate-research/antigravity-local`),文件落在 cwd【实测通过】;`--add-dir` 扩展工作区、`--project`/`--new-project` 指定项目【CLI help,后两者未实测:障碍——需要 Antigravity 云端项目概念,避免误建云端资源】;**版本坑:远端 v1.1.22 实测把"创建文件"写到 $HOME 而非 cwd(E14),1.5.x 已正确**——Snow 必须对目标机做最低版本门槛 |
 | 非交互与授权 | 需交互或受限(当前版本) | 缓存凭据无头可用:本机与远端 SSH BatchMode 非交互下 `agy models`/真实任务均成功(R3/E14),官方文档:"Headless mode uses your cached credentials … a run that isn't already authenticated exits with an `authentication required` error instead of hanging"【官方文档+实测通过 R3/E14】;**无人值守授权路径受限**:默认 headless 对需审批工具 soft-deny(官方文档"soft-denied … exits 0 … notice to stderr",实测 E1);细粒度 allow 规则三处注入全部不生效(E9/V3–V7),`--mode auto` 亦无效(V6),当前唯一实测可行的无人值守授权是 `--dangerously-skip-permissions`(E2/E10/E12/E14 全部通过)【实测通过】;锁屏/图形会话:纯 CLI + 网络,无 TTY、脱离父进程实测可完成(E7),锁屏本身【未验证+障碍:不可对本机锁屏干扰用户】 |
@@ -141,6 +141,16 @@
 - E14a:`ssh -o BatchMode=yes target 'cd /tmp/agy-ssh-test && timeout 120 agy --dangerously-skip-permissions --output-format json -p "只做一件事:创建 note.txt 内容为 ssh-target-ok。…"'` → `status:"SUCCESS"`、回复 `DONE`,但 `note.txt` 落在 **`/home/russell/note.txt`** 而非 cwd(v1.1.22 的 workspace/cwd 处理缺陷);测试残留已清理。【实测通过】
 - E14b:改让 agent 执行显式 shell 命令(`echo ssh-target-ok > /tmp/agy-ssh-test/note2.txt` 并 `cat` 验证)→ exit 0、SUCCESS、文件落在指定绝对路径。→ SSH BatchMode 无 TTY 非交互链路成立;版本坑确认:必须升级 target 至 1.5.x 或强制 agent 用绝对路径产物约定。【实测通过】
 
+### E15 无头 `/goal` 目标循环能力核查(macOS 本机,1 次 turn + 二进制/help 核查)
+
+- 目的:确认 `agy -p` 无头模式是否支持 `/goal` 长任务自驱动循环及其停止判据。
+- 证据与结果:
+  - CLI help 与内置 changelog(v1.1.9 / v1.0.14):`-p` 模式默认展开斜杠命令与 Skill(可通过 `--disable-slash-commands` 关闭);v1.0.14 起移除 `/goal` 最大续跑轮数上限,允许持续运行至完成或取消;v1.4.8+ 修复了从带活跃 `/goal` 会话 fork 子会话时的继承停止问题。【CLI help+官方文档】
+  - 内核符号与状态机(`agy` 二进制核查):`/goal` 激活 `cortex_pb.GoalState`(`STATE_ACTIVE` / `STATE_COMPLETED` / `STATE_CANCELLED`,含 `goal_text`、`start_step_index`、`continuation_count`),并挂载 `NewGoalStopHook`(`goal_stop_hook.go` / `buildReminderMessage`)。当单轮结束但未输出完成标记 `<!-- GOAL_COMPLETE -->` 或取消标记 `<!-- GOAL_CANCELLED -->` 时,Stop Hook 拦截停止并自动续跑下一轮。【实测通过(二进制核查)】
+  - 无参探针实测:`agy -p "/goal" --output-format json` → exit 0,打印模式成功展开 `/goal` 指令,模型因未提供具体目标回复提示并输出 `<!-- GOAL_CANCELLED -->` 收尾。【实测通过】
+  - 只读斜杠命令零配额直出:`agy -p "/help" --output-format json` → `num_turns:0`、`total_tokens:0`,直接返回 `command.data.commands` 结构化列表(`agents`/`changelog`/`config`/`credits`/`effort`/`help`/`hooks`/`model`/`permissions`/`plugin`/`skills`/`usage`)。【实测通过】
+- 结论:`agy -p "/goal <具体目标>"` 在无头委派下原生可用;但 `<!-- GOAL_COMPLETE -->` 仍属模型自评信号,不能替代 Snow Validate,且必须配合 `--print-timeout` 防无限循环。
+
 ## 4. 最小可复现 Demo
 
 前置:`agy` 在 PATH 且本机完成过一次交互式登录(缓存凭据存在,`agy models` 10 秒内出清单即通过);在**专用沙盒 git 仓库**内运行。以下脚本 macOS/Linux 通用(macOS 无 timeout 用 gtimeout):
@@ -179,7 +189,7 @@ git status --short                         # 产物核对
 
 - **进程所有权**:Snow spawn `agy -p`(前台,Snow 持有 PID,可 SIGINT);后台长任务由 Snow 生成 `nohup` wrapper(E7 形态),退出码与事件落盘。**禁止把 agy 放在 `timeout`/`gtimeout` 之后再用信号取消**(E4a 失效),外层超时只作为 SIGKILL 兜底。
 - **inspectCapabilities**:① `agy --version`(≤1.1.x 直接降级不可用:cwd 缺陷,要求 ≥1.5.x);② `agy models` 探针(成功=缓存凭据可用;输出 `authentication required`/报错=需人工交互登录);③ 权限规则探针(每次版本升级后跑一次 V3 形态的最小写文件用例,判断 allow 规则是否已生效,生效才启用细粒度授权模式);④ 确认目标目录是专用沙盒仓库(skip-permissions 的前提)。
-- **startTask(input, cwd, sessionPolicy)**:命令模板 `agy [--dangerously-skip-permissions] --output-format stream-json --print-timeout <T> -p <prompt>`,进程 cwd=项目路径(agy 无 `--cwd` flag,cwd 即工作区);stdin 显式 `</dev/null`。`sessionPolicy=fresh`(默认)/`resume:<conversation_id>`(追加 `--conversation <id>`)。启动后从首行 `init` 事件解析 `conversation_id` 作 Snow 侧 task 标识(启动即得,无需等结束)。输入超 60KB 时落盘文件并在 prompt 中引用路径。暂不启用:`--project`/`--new-project`(云端项目概念,未实测)、`--remote-agent`/`--remote-control`(需 hub 基础设施,未实测)、`agy acp`(ACP stdio 服务器,未实测,未来可做长会话通道)。
+- **startTask(input, cwd, sessionPolicy)**:命令模板 `agy [--dangerously-skip-permissions] --output-format stream-json --print-timeout <T> -p <prompt>`,进程 cwd=项目路径(agy 无 `--cwd` flag,cwd 即工作区);stdin 显式 `</dev/null`。`sessionPolicy=fresh`(默认)/`resume:<conversation_id>`(追加 `--conversation <id>`)。启动后从首行 `init` 事件解析 `conversation_id` 作 Snow 侧 task 标识(启动即得,无需等结束)。输入超 60KB 时落盘文件并在 prompt 中引用路径。对复杂长任务,可将 prompt 构造为 `"/goal <目标与验收条件(引用落盘方案路径)>"` 启用内置 `GoalStopHook` 自驱动循环(此时禁止传 `--disable-slash-commands`,且必须设 `--print-timeout <T>` 作时长上限)。暂不启用:`--project`/`--new-project`(云端项目概念,未实测)、`--remote-agent`/`--remote-control`(需 hub 基础设施,未实测)、`agy acp`(ACP stdio 服务器,未实测,未来可做长会话通道)。
 - **observeTask**:流式读 NDJSON:`init` → `step_update`(step_type=tool 可展示工具级进度)→ `result`;同时收集 stderr(权限通知/诊断)。后台模式改读落盘 events 文件尾部。
 - **getResult**:`result` 事件(同 JSON 信封):`status`、`response`、`denied_actions`、`usage`(额度感知)、`finished_reason`;**判定规则:`status=SUCCESS` 只代表轮次完成**——若 `denied_actions` 非空或 `response` 为空,或 Snow Validate(git diff/测试复跑/产物存在性)不过,一律不得标 completed、不得放行 B→C 队列。
 - **cancelTask**:对 agy 真实 PID 发 SIGINT → 预期 exit 1 + `finished_reason:"interrupted"`;5 秒未退再 SIGTERM;`pgrep -f 'agy'` 复核无孤儿(实测无孤儿残留)。
