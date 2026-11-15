@@ -238,7 +238,7 @@ snow-agent task report t-0000000000000000 --stage implemented --evidence-file /a
 snow-agent task report t-0000000000000000 --stage committed --evidence-file /absolute/task-dir/products/committed.json
 ```
 
-`task` 管理一次持久执行实例，当前服务于委派闭环（见第 11 节）；异步 exec/command、Job 和未来 Agent 后续按同一任务语义接入。`list` 展示项目内任务顺序及阻塞关系；`show` 统一提供阶段、验证结论、提交哈希、失败原因、下一步建议和原生 Agent 会话引用（`session.native_viewer` 按目标给出查看指引：codex 为 `codex resume <session-id>`、opencode 为 `opencode export <session-id>`、claude-code 为 `claude --resume <session-id>`，antigravity 指引查看执行设备 `~/.gemini/antigravity-cli/conversations/` 目录）。外部流程轮询 `show --json` 获取进度与最终结论；完整对话通过原生 Agent 查看。
+`task` 管理一次持久执行实例，当前服务于委派闭环（见第 11 节）；异步 exec/command、Job 和未来 Agent 后续按同一任务语义接入。`list` 展示项目内任务顺序及阻塞关系；`show` 统一提供阶段、验证结论、提交哈希、失败原因、下一步建议和原生 Agent 会话引用（`session.native_viewer` 按目标给出查看指引：codex 为 `codex resume <session-id>`、opencode 为 `opencode export <session-id>`、claude-code 为 `claude --resume <session-id>`，antigravity 指引查看执行设备 `~/.gemini/antigravity-cli/conversations/` 目录，zcode 为 `node <zcode.cjs> --resume <session-id>` 并提示会话数据在执行设备 `~/.zcode/cli/db/db.sqlite` 与 `~/.zcode/cli/log/` JSONL）。外部流程轮询 `show --json` 获取进度与最终结论；完整对话通过原生 Agent 查看。
 
 状态为 queued/running/blocked/unknown/completed/cancelled，阶段为 preflight/implement/validate/commit/finalize。Agent 分别上报实现完成和提交完成；回报按任务、阶段与执行轮次授权并幂等持久化，只接受当前轮次与阶段。Snow 核对 Agent 写入停止、独立验证与 Git 状态后再结项；原生进程退出或 success 信封不等于 completed。
 
@@ -249,7 +249,7 @@ snow-agent task report t-0000000000000000 --stage committed --evidence-file /abs
 ## 11. Delegate：完整项目变更任务与外部 Agent
 
 ```bash
-# 可用目标以执行设备实际探测结果为准（codex / opencode / claude-code / antigravity）
+# 可用目标以执行设备实际探测结果为准（codex / opencode / claude-code / antigravity / zcode）
 snow-agent delegate targets --host main
 
 # workflow 默认 code-change，日常提交无需填写
@@ -265,9 +265,9 @@ snow-agent delegate submit --cwd /workspace/repo --agent codex --task '修复登
 - 方案校准必须保持目标、需求边界及验收标准不变，只调整实施细节；调整摘要写入任务产物，原始方案快照保持只读。需要改变目标时停止说明阻碍。
 - 项目队列由执行端维护，以设备身份 + 规范化项目根为键，同项目 FIFO、不同项目可并行，并防止重叠仓库同时写入。B 完成全部流程后 C 才启动；C 使用独立新会话，先读 B 提交后的真实源码。失败、污染或状态不明时由 B 阻塞 C。
 - 排队情况和阻塞原因通过 `task list/show` 展示，人工处理后用 `task resume` 恢复具体任务；不开放独立队列管理命令组。
-- `targets` 只列已交付、通过接入验收且当前设备探测可用的目标（二进制、已验证版本基线、登录态/凭据，opencode 另查无人值守安全的权限配置）；缺失目标返回 `unavailable_reason` 而不要求额外诊断命令。其他 Agent 依据独立调研逐个接入，不预注册全部产品。Adapter 的启动/观察/续接/取消接口与业务完成核验分离，CLI/MCP/未来 Snow Agent 复用同一 Core。
+- `targets` 只列已交付、通过接入验收且当前设备探测可用的目标（二进制、已验证版本基线、登录态/凭据，opencode 另查无人值守安全的权限配置，zcode 另查 node 运行时、套餐缓存与一次最小 ping 探针）；缺失目标返回 `unavailable_reason` 而不要求额外诊断命令。其他 Agent 依据独立调研逐个接入，不预注册全部产品。Adapter 的启动/观察/续接/取消接口与业务完成核验分离，CLI/MCP/未来 Snow Agent 复用同一 Core。
 - **Adapter 模块契约**：每个目标一个模块（`src/snow_agent/adapters/<product>.py`），导出 `AGENT_NAME`、`probe()`、`Adapter`（`start` 新会话 / `resume` 续接，返回的进程对象承载轮次事件与受控停止）与可选 `STOP_SEQUENCE`；只有已交付且通过接入验收的目标才登记到 `core/agent_adapters.py` 的注册表，`probe_target` / `adapter_for` / `stop_sequence` / `native_viewer` 按目标名分发，未注册名字返回 `unknown_agent`。取消默认 SIGTERM→SIGKILL 阶梯，antigravity 按产品中断路径覆写为 SIGINT→SIGTERM→SIGKILL。
-- 各 Adapter 以产品自身验证过的非交互参数集启动：codex 以 `codex exec --json --sandbox workspace-write` 执行、续接经 `codex exec resume <session-id>`（续接拒绝 `-C/--sandbox`）；opencode 与 claude-code 的提示词走 stdin（opencode `run --format json`、claude `-p --output-format stream-json`）；antigravity 提示词走 `-p` argv 且要求专用沙盒仓库。各目标版本基线与探测门槛见 [docs/design.md](design.md)。Daemon 保存输入、轮次、回报、验证、提交意图和会话引用；跨设备调用只经 SSH 短请求转发到执行端 `snow-agent _rpc`（一次一个 JSON 请求与响应），重试复用同一 request id，执行端按幂等键去重，丢失响应不会产生第二个任务。
+- 各 Adapter 以产品自身验证过的非交互参数集启动：codex 以 `codex exec --json --sandbox workspace-write` 执行、续接经 `codex exec resume <session-id>`（续接拒绝 `-C/--sandbox`）；opencode 与 claude-code 的提示词走 stdin（opencode `run --format json`、claude `-p --output-format stream-json`）；antigravity 提示词走 `-p` argv 且要求专用沙盒仓库；zcode 以 `node <zcode.cjs> --cwd <项目> --mode yolo --json --prompt <提示词>` 执行（提示词走 argv，方案快照经 `--attach` 注入新会话轮，bundle 路径经候选探测或 `SNOW_ZCODE_CJS_PATH` 指定）、续接经 `--resume <session-id>`。各目标版本基线与探测门槛见 [docs/design.md](design.md)。Daemon 保存输入、轮次、回报、验证、提交意图和会话引用；跨设备调用只经 SSH 短请求转发到执行端 `snow-agent _rpc`（一次一个 JSON 请求与响应），重试复用同一 request id，执行端按幂等键去重，丢失响应不会产生第二个任务。
 
 ## 12. AI 友好 CLI 的统一实现要求
 
@@ -289,7 +289,7 @@ snow-agent delegate submit --cwd /workspace/repo --agent codex --task '修复登
 
 **P0 — SSH/命令复用/基础 Scheduler**：`help`、`init`、`host`、`exec`、`command`、`job`、`task` 最小集、`daemon`、`config`、`doctor`。其中 `help`、`init`、`host`、`command`、`exec` 与委派链路 `task`、`daemon` 已交付；`job`、`config`、`doctor` 规划中。验收为外部 Agent 只靠帮助完成设备注册、远程 meishi 调用、持久命令注册、Job 创建与任务查询。
 
-**P1 — 持久委派与项目串行流程（已交付）**：任务持久化（SQLite）、Daemon/Worker 双进程、内部项目队列、分阶段上报、有限补报循环与崩溃恢复；已交付 Codex / OpenCode / Claude Code / Antigravity 四个 Adapter，跑通实现 → Snow 验证 → 受控提交 → 核验 → 下一任务闭环。`--workflow` 默认 code-change 固定流程；查看与恢复收敛到 task list/show/cancel/resume。验收分两层：完整本机闭环场景矩阵（单任务、同项目 B/C 串行、漏报补报同会话续接、无变更结项、查询与取消、崩溃恢复）以脚本化假 CLI（conftest 的 `fake_opencode_bin` / `fake_claude_bin` / `fake_agy_bin`）驱动真实 daemon/Worker/SQLite/IPC 纳入 pytest，共享矩阵在 `tests/_agent_matrix.py`；四个目标另各自通过真实产品 CLI 的本机闭环验收（见 [docs/design.md](design.md)）。幂等键去重与崩溃恢复经同一设施验证，SSH 转发按同一 `_rpc` 契约经模拟验证。
+**P1 — 持久委派与项目串行流程（已交付）**：任务持久化（SQLite）、Daemon/Worker 双进程、内部项目队列、分阶段上报、有限补报循环与崩溃恢复；已交付 Codex / OpenCode / Claude Code / Antigravity / ZCode 五个 Adapter，跑通实现 → Snow 验证 → 受控提交 → 核验 → 下一任务闭环。`--workflow` 默认 code-change 固定流程；查看与恢复收敛到 task list/show/cancel/resume。验收分两层：完整本机闭环场景矩阵（单任务、同项目 B/C 串行、漏报补报同会话续接、无变更结项、查询与取消、崩溃恢复）以脚本化假 CLI（conftest 的 `fake_opencode_bin` / `fake_claude_bin` / `fake_agy_bin` / `fake_zcode_bin`）驱动真实 daemon/Worker/SQLite/IPC 纳入 pytest，共享矩阵在 `tests/_agent_matrix.py`；五个目标另各自通过真实产品 CLI 的本机闭环验收（见 [docs/design.md](design.md)）。幂等键去重与崩溃恢复经同一设施验证，SSH 转发按同一 `_rpc` 契约经模拟验证。
 
 **P2 — 统一入口与高级自主协作**：按实际需求逐个增加已验收 Adapter，提供 stdio MCP、增强能力描述、额度感知与安全路由、Snow 自有 Agent Loop/TUI；固定流程积累实践后再评估工作流配置化。CLI/MCP/Agent 复用同一 Core；不依赖 Snow 自身 LLM 才能使用 Delegate。
 

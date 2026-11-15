@@ -23,12 +23,18 @@ AdapterEvent = dict[str, Any]
 
 @dataclass
 class AgentStartSpec:
-    """Everything an adapter needs to launch one agent round."""
+    """Everything an adapter needs to launch one agent round.
+
+    ``attach`` is the read-only plan snapshot for this task; adapters that
+    take task input as a CLI attachment (zcode ``--attach``) use it, the
+    others deliver it through the prompt's absolute path only.
+    """
 
     cwd: Path
     task_dir: Path
     prompt: str
     env: dict[str, str]
+    attach: Path | None = None
 
 
 @dataclass
@@ -39,6 +45,7 @@ class ProbeResult:
     available: bool
     checks: list[dict[str, Any]] = field(default_factory=list)
     unavailable_reason: str | None = None
+    note: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -48,6 +55,8 @@ class ProbeResult:
         }
         if self.unavailable_reason:
             payload["unavailable_reason"] = self.unavailable_reason
+        if self.note:
+            payload["note"] = self.note
         return payload
 
 
@@ -112,6 +121,7 @@ _ADAPTER_MODULES = {
     "opencode": "opencode",
     "claude-code": "claude_code",
     "antigravity": "antigravity",
+    "zcode": "zcode",
 }
 
 
@@ -199,6 +209,16 @@ def native_viewer(agent: str, session_id: str) -> tuple[str, str]:
             " ~/.gemini/antigravity-cli/conversations/ on the execution device;"
             " continuing with 'agy --conversation <id>' starts a new turn, so"
             " pause/block this task first.",
+        )
+    if agent == "zcode":
+        return (
+            f"node <zcode.cjs> --resume {session_id}",
+            "The zcode CLI ships inside the ZCode Desktop bundle (macOS:"
+            " /Applications/ZCode.app/Contents/Resources/glm/zcode.cjs); continuing"
+            " with 'node <zcode.cjs> --resume <id>' starts a new turn on the next"
+            " prompt, so pause/block this task first. Session data lives in"
+            " ~/.zcode/cli/db/db.sqlite and the ~/.zcode/cli/log/ JSONL files on"
+            " the execution device.",
         )
     return ("", "No native viewer is known for this agent.")
 

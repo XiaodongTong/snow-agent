@@ -3,7 +3,10 @@
 Each adapter probe runs the PATH-injected fake binary (``PYFAKE_JSONL_AGENT``
 in conftest); a per-product ``probe`` config drives the version gate, the
 login probe and the opencode permission policy through every pass/fail
-branch without real CLIs.
+branch without real CLIs. The zcode probe resolves the bundle through
+``SNOW_ZCODE_CJS_PATH`` and reads credentials/plan cache from a redirected
+``HOME``'s ``~/.zcode/v2`` (read-only), with the ping probe answered by the
+same fake.
 """
 
 from __future__ import annotations
@@ -192,3 +195,176 @@ def test_agy_empty_models_list_fails(
     assert result.available is False
     assert _check(result, "login")["result"] == "fail"
     assert "returned no models" in _check(result, "login")["detail"]
+
+
+# ---- zcode ----------------------------------------------------------------------
+
+
+ZCODE_ENV = "SNOW_FAKE_ZCODE_CONFIG"
+
+
+def _zcode_home(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    credentials: bool = True,
+    plan: dict | None = None,
+) -> None:
+    """Redirect HOME to a fake ~/.zcode/v2 state directory (read-only probe)."""
+    home = tmp_path / "zcode-home"
+    state = home / ".zcode" / "v2"
+    state.mkdir(parents=True)
+    if credentials:
+        (state / "credentials.json").write_text("{}", encoding="utf-8")
+    if plan is not None:
+        (state / "coding-plan-cache.json").write_text(
+            json.dumps(plan), encoding="utf-8"
+        )
+    monkeypatch.setenv("HOME", str(home))
+
+
+def _available_plan() -> dict:
+    return {"entryStatus": {"items": {"builtin:zai-start-plan": {"status": "available"}}}}
+
+
+def _not_entitled_plan() -> dict:
+    return {
+        "entryStatus": {
+            "items": {
+                "builtin:zai-coding-plan": {
+                    "status": "unavailable",
+                    "reason": "coding_plan_not_entitled",
+                }
+            }
+        }
+    }
+
+
+def test_zcode_probe_passes(
+    fake_zcode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _zcode_home(tmp_path, monkeypatch, plan=_available_plan())
+    result = probe_target("zcode")
+    assert result.available is True
+    assert result.unavailable_reason is None
+    assert [check["name"] for check in result.checks] == [
+        "binary",
+        "runtime",
+        "version",
+        "login",
+        "plan",
+        "ping",
+    ]
+    assert all(check["result"] == "pass" for check in result.checks)
+    assert "0.17.1" in _check(result, "version")["detail"]
+    assert "credentials file present" in _check(result, "login")["detail"]
+    assert "available" in _check(result, "plan")["detail"]
+    assert result.note == (
+        "zcode headless via bundled CLI; model fixed to account default;"
+        " path drifts with app updates"
+    )
+
+
+def test_zcode_bundle_override_missing_fails(
+    fake_zcode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the override wins even when it points at a missing file: a wrong value
+    # fails loudly instead of silently falling back to another install
+    monkeypatch.setenv("SNOW_ZCODE_CJS_PATH", str(tmp_path / "missing" / "zcode.cjs"))
+    result = probe_target("zcode")
+    assert result.available is False
+    assert "points to a missing file" in (result.unavailable_reason or "")
+    assert _check(result, "binary")["result"] == "fail"
+    assert [check["name"] for check in result.checks] == ["binary"]
+
+
+def test_zcode_node_missing_fails(
+    fake_zcode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _zcode_home(tmp_path, monkeypatch)
+    empty = tmp_path / "empty-bin"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    result = probe_target("zcode")
+    assert result.available is False
+    assert _check(result, "runtime")["result"] == "fail"
+    assert [check["name"] for check in result.checks] == ["binary", "runtime"]
+
+
+def test_zcode_version_outside_baseline_fails(
+    fake_zcode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _zcode_home(tmp_path, monkeypatch)
+    _probe_config(tmp_path, monkeypatch, ZCODE_ENV, {"version": "0.18.0"})
+    result = probe_target("zcode")
+    assert result.available is False
+    assert "outside the verified baseline" in result.unavailable_reason
+    assert _check(result, "version")["result"] == "fail"
+    assert [check["name"] for check in result.checks] == ["binary", "runtime", "version"]
+
+
+def test_zcode_unrecognized_doctor_version_fails(
+    fake_zcode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _zcode_home(tmp_path, monkeypatch)
+    _probe_config(tmp_path, monkeypatch, ZCODE_ENV, {"version": "future"})
+    result = probe_target("zcode")
+    assert result.available is False
+    assert _check(result, "version")["result"] == "fail"
+    assert "version: future" in _check(result, "version")["detail"]
+
+
+def test_zcode_login_missing_fails(
+    fake_zcode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _zcode_home(tmp_path, monkeypatch, credentials=False)
+    result = probe_target("zcode")
+    assert result.available is False
+    assert "not logged in" in result.unavailable_reason
+    assert _check(result, "login")["result"] == "fail"
+    assert [check["name"] for check in result.checks] == [
+        "binary",
+        "runtime",
+        "version",
+        "login",
+    ]
+
+
+def test_zcode_plan_not_entitled_fails(
+    fake_zcode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _zcode_home(tmp_path, monkeypatch, plan=_not_entitled_plan())
+    result = probe_target("zcode")
+    assert result.available is False
+    assert "no plan entitlement available" in result.unavailable_reason
+    assert "coding_plan_not_entitled" in result.unavailable_reason
+    assert _check(result, "plan")["result"] == "fail"
+
+
+def test_zcode_plan_cache_missing_still_passes(
+    fake_zcode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # a fresh install has no plan cache yet; the ping probe is the real gate
+    _zcode_home(tmp_path, monkeypatch)
+    result = probe_target("zcode")
+    assert result.available is True
+    assert "entitlement unknown" in _check(result, "plan")["detail"]
+
+
+def test_zcode_ping_failure_fails(
+    fake_zcode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _zcode_home(tmp_path, monkeypatch, plan=_available_plan())
+    _probe_config(tmp_path, monkeypatch, ZCODE_ENV, {"ping": "fail"})
+    result = probe_target("zcode")
+    assert result.available is False
+    assert "credentials expired" in (result.unavailable_reason or "")
+    assert _check(result, "ping")["result"] == "fail"
+    assert [check["name"] for check in result.checks] == [
+        "binary",
+        "runtime",
+        "version",
+        "login",
+        "plan",
+        "ping",
+    ]

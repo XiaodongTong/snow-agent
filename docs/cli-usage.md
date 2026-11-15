@@ -1,6 +1,6 @@
 # snow-agent 使用指南
 
-snow-agent 在本地或已注册的 SSH 设备上执行命令，复用目标机用户的登录态；跨设备时把开发方案提交给项目所在设备的原生编码 Agent（Codex / OpenCode / Claude Code / Antigravity CLI）持久执行：同项目任务串行排队，Agent 独立实现，Snow 独立验证并受控提交 Git。
+snow-agent 在本地或已注册的 SSH 设备上执行命令，复用目标机用户的登录态；跨设备时把开发方案提交给项目所在设备的原生编码 Agent（Codex / OpenCode / Claude Code / Antigravity CLI / ZCode）持久执行：同项目任务串行排队，Agent 独立实现，Snow 独立验证并受控提交 Git。
 
 所有命令都有离线分层 `--help`，`--json` 输出机器可读结果。本指南按工作流展开：先跑通命令，再看字段和错误处理。
 
@@ -43,7 +43,7 @@ snow-agent command run meishi -- unread            # 按注册配置执行
 
 ## 委派：把开发方案交给原生 Agent 持久执行
 
-委派把一份方案（plan）变成执行设备上的持久任务：原生 Agent（Codex / OpenCode / Claude Code / Antigravity CLI）在独立会话中校准并实现，Snow 独立运行验证命令，再由同一会话通过受控脚本提交 Git，全程不依赖调用方在线。
+委派把一份方案（plan）变成执行设备上的持久任务：原生 Agent（Codex / OpenCode / Claude Code / Antigravity CLI / ZCode）在独立会话中校准并实现，Snow 独立运行验证命令，再由同一会话通过受控脚本提交 Git，全程不依赖调用方在线。
 
 ### 1. 启动调度并确认目标可用
 
@@ -54,7 +54,7 @@ snow-agent daemon start      # 后台单实例调度器；已运行则原样报�
 snow-agent delegate targets  # 列出当前设备可用的委派目标
 ```
 
-`delegate targets` 只列出已交付且探测通过的目标；不可用时给出 `unavailable_reason`（如未安装、版本不在已验证基线、未登录），不需要额外诊断命令。已交付目标为 `codex`、`opencode`、`claude-code`、`antigravity`，探测要求与差异：
+`delegate targets` 只列出已交付且探测通过的目标；不可用时给出 `unavailable_reason`（如未安装、版本不在已验证基线、未登录），不需要额外诊断命令。已交付目标为 `codex`、`opencode`、`claude-code`、`antigravity`、`zcode`，探测要求与差异：
 
 | 目标 | 探测要求 | 执行差异 |
 | --- | --- | --- |
@@ -62,6 +62,7 @@ snow-agent delegate targets  # 列出当前设备可用的委派目标
 | `opencode` | 已安装且版本在基线（1.18.x/1.19.x）、已存储登录凭据、权限配置不含 `ask` 规则 | 无凭据会静默落到匿名免费模型，故探测明确拦截；`ask` 规则在 headless 下被自动拒绝，需配置 allow；模型由登录凭据自动选择 |
 | `claude-code` | 已安装且版本在基线（2.1.204/2.1.269）、`claude auth status` 已登录 | 鉴权复用本机 `claude` 配置的登录态；以显式 bypassPermissions 无人值守执行 |
 | `antigravity` | 已安装且版本 ≥1.5.3、`agy` 有可用凭据 | 全放行模式执行，**任务必须限定在专用沙盒仓库**，不得指向日常使用或含敏感内容的目录 |
+| `zcode` | ZCode Desktop 内置 CLI（版本基线 0.17.x，经 `zcode doctor` 探测）、`node` 运行时可用、`~/.zcode/v2/credentials.json` 登录态存在、套餐缓存有可用条目（缓存文件缺失视为未知，由 ping 探针兜底）、一次最小 ping 探针通过 | 经桌面应用 bundle 内的 `zcode.cjs` 无头执行（非标准安装位置用 `SNOW_ZCODE_CJS_PATH` 指定）；CLI 无按任务选模型的参数，模型跟随账号默认；探测中的 ping 探针会消耗一次最小模型调用 |
 
 ```text
 $ snow-agent delegate targets
@@ -104,7 +105,7 @@ snow-agent task show t-0000000000000000 --json     # 单任务全景
 | `state` | `queued` / `running` / `blocked` / `unknown` / `completed` / `cancelled` |
 | `stage` | `preflight` → `implement` → `validate` → `commit` → `finalize` |
 | `queue_position` / `blocked_by` | 项目内排队位置 / 挡住本任务的更早任务 |
-| `session` | 原生 Agent 会话 ID、所在设备与按目标给出的查看指引（codex 用 `codex resume <id>`，opencode 用 `opencode export <id>`，claude-code 用 `claude --resume <id>`，antigravity 的会话存于执行设备 `~/.gemini/antigravity-cli/conversations/`） |
+| `session` | 原生 Agent 会话 ID、所在设备与按目标给出的查看指引（codex 用 `codex resume <id>`，opencode 用 `opencode export <id>`，claude-code 用 `claude --resume <id>`，antigravity 的会话存于执行设备 `~/.gemini/antigravity-cli/conversations/`，zcode 用 `node <zcode.cjs> --resume <id>` 且会话数据在执行设备 `~/.zcode/cli/db/db.sqlite` 与 `~/.zcode/cli/log/` JSONL） |
 | `plan_adjustments` | 方案校准记录（Agent 对照最新源码的调整说明；`no_change` 标记无需改码） |
 | `validation` | Snow 独立运行的验证命令、退出码与输出摘要 |
 | `commits` | 每个仓库的 parent → head 提交哈希；无变更时记录 `no_change` |

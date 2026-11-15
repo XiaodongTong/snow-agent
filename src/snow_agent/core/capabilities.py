@@ -598,9 +598,9 @@ DELEGATE = CommandDecl(
         "Delegation runs a plan through the fixed code-change workflow on the"
         " device that owns the project: an independent agent session implements,"
         " Snow independently validates, the same session commits through a"
-        " controlled script. Delivered targets are codex, opencode, claude-code"
-        " and antigravity; only targets passing the current device's checks are"
-        " listed."
+        " controlled script. Delivered targets are codex, opencode, claude-code,"
+        " antigravity and zcode; only targets passing the current device's checks"
+        " are listed."
     ),
 )
 
@@ -627,7 +627,7 @@ DELEGATE_SUBMIT = _leaf(
         _value(
             "--agent",
             "AGENT",
-            "Delegation target: codex, opencode, claude-code or antigravity.",
+            "Delegation target: codex, opencode, claude-code, antigravity or zcode.",
             required=True,
         ),
         _value("--file", "FILE", "Read the plan text from this local file."),

@@ -289,12 +289,13 @@ def _cmd_delegate_targets(parsed: ParsedInvocation) -> int:
     if not targets:
         print("No delegation targets are usable on the execution device.")
         print("  next: install and log in a supported agent (codex, opencode,")
-        print("  claude-code or antigravity).")
+        print("  claude-code, antigravity or zcode).")
         return 0
     print("Delegation targets:")
     for target in targets:
         if target.get("available"):
-            print(f"  {target['agent']}  available")
+            note = f" — {target['note']}" if target.get("note") else ""
+            print(f"  {target['agent']}  available{note}")
         else:
             print(f"  {target['agent']}  unavailable — {target.get('unavailable_reason')}")
     return 0
