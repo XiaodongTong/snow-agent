@@ -45,4 +45,12 @@
 
 ## 结果进入 Snow 的方式
 
-按 [proposals/agent-delegation-research/README.md](../../proposals/agent-delegation-research/) 的约定,各产品报告的 Adapter 草案(`inspectCapabilities` / `startTask` / `observeTask` / `getResult` / `cancelTask` / `recoverTask` + 错误映射)是 `delegate targets` / `delegate inspect` / Preflight 与失败分类的实现依据;未经验证的能力一律不启用,缺少可靠完成判据时不得标记 completed、不得释放项目队列。
+按 [proposals/agent-delegation-research/README.md](../../proposals/agent-delegation-research/) 的约定,各产品报告的 Adapter 草案(`inspectCapabilities` / `startTask` / `observeTask` / `getResult` / `cancelTask` / `recoverTask` + 错误映射)是 `delegate targets` / Preflight 与失败分类的实现依据;未经验证的能力一律不启用,缺少可靠完成判据时不得标记 completed、不得释放项目队列。
+
+## Snow 首期接入边界
+
+首期先搭持久任务、项目串行调度、双阶段上报与恢复骨架，只实现 Codex CLI Adapter，以本机完整闭环验收；SSH 转发通过模拟测试检查，不要求真实远端环境。其他产品接入不属于本次实施范围。调研建议不是可用目标注册表；`delegate targets` 只列已经交付并通过接入验收且当前设备可用的实现。
+
+Agent 通过 `task report` 上报 implemented/committed，Snow 再核验验证结果、Git 状态及写入停止；正常轮次结束但漏报时有限续接原会话补报。各报告的产品级 success/退出码、原生目标循环均不能代替这一契约。Codex 的 Snow 回报通道与完整双阶段流程、其他产品的相同契约均需接入时另做真实验收。
+
+首期通过 `task show` 汇总阶段、结论、提交哈希与原生会话引用；不复制完整对话建立统一日志界面。四家 CLI 的机器可读输出用于内部观察；ZCode 无头运行不会在桌面回显，不能承诺可直接在 GUI 中查看。相关命令与阶段契约见 [CLI 架构](../cli-command-architecture.md)。
