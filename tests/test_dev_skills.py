@@ -1,0 +1,252 @@
+"""项目级开发运维 skills 的验收测试。
+
+覆盖 script/s-plan.sh、script/s-tag.sh 的固化行为，以及 skills/ 正本与
+.agents/skills/ 软链接的布局完整性。脚本测试在临时目录中构造最小仓库结构，
+不触碰真实 proposals/ 与版本文件。
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SKILLS_DIR = REPO_ROOT / "skills"
+AGENTS_SKILLS_DIR = REPO_ROOT / ".agents" / "skills"
+
+VERSION_FILE_REL = "src/snow_agent/__init__.py"
+
+README_BODY = (
+    "# snow-agent\n\n"
+    "已发布至 [PyPI](https://pypi.org/project/snow-agent/0.1.0/)，要求 Python >= 3.10。\n"
+)
+
+
+def run_script(
+    script: Path, *args: str, cwd: Path | None = None
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(script), *args],
+        capture_output=True,
+        text=True,
+        cwd=str(cwd) if cwd else None,
+        timeout=60,
+    )
+
+
+def init_version_tree(tmp_path: Path) -> Path:
+    """构造 script/s-tag.sh 可运行的最小 git 仓库（脚本按自身位置定位仓库根）。"""
+    repo = tmp_path / "repo"
+    (repo / "script").mkdir(parents=True)
+    (repo / "src" / "snow_agent").mkdir(parents=True)
+    shutil.copy(REPO_ROOT / "script" / "s-tag.sh", repo / "script" / "s-tag.sh")
+    (repo / VERSION_FILE_REL).write_text(
+        '"""snow-agent package."""\n\n__version__ = "0.1.0"\n', encoding="utf-8"
+    )
+    (repo / "README.md").write_text(README_BODY, encoding="utf-8")
+    git("-C", str(repo), "init", "-b", "main")
+    git("-C", str(repo), "config", "user.email", "test@example.com")
+    git("-C", str(repo), "config", "user.name", "test")
+    git("-C", str(repo), "add", "-A")
+    git("-C", str(repo), "commit", "-m", "init")
+    return repo
+
+
+def git(*args: str) -> str:
+    result = subprocess.run(
+        ["git", *args], capture_output=True, text=True, timeout=60
+    )
+    if result.returncode != 0:
+        raise AssertionError(f"git {args} failed: {result.stderr}")
+    return result.stdout
+
+
+def read_version(repo: Path) -> str:
+    text = (repo / VERSION_FILE_REL).read_text(encoding="utf-8")
+    match = re.search(r'^__version__ = "(\d+\.\d+\.\d+)"$', text, re.MULTILINE)
+    assert match, text
+    return match.group(1)
+
+
+# ---------------------------------------------------------------------------
+# 布局完整性：skills/ 正本与 .agents/skills/ 软链接一一对应
+# ---------------------------------------------------------------------------
+
+
+def test_canonical_skills_have_agent_symlinks() -> None:
+    canonical = sorted(p.stem for p in SKILLS_DIR.glob("s-*.md"))
+    assert canonical, "skills/ 下必须存在 s-* 正本"
+    for name in canonical:
+        link = AGENTS_SKILLS_DIR / name / "SKILL.md"
+        assert link.is_symlink(), f"缺少软链接: {link}"
+        assert link.resolve() == (SKILLS_DIR / f"{name}.md").resolve()
+        body = link.read_text(encoding="utf-8")
+        assert f"name: {name}" in body
+
+
+def test_agent_skills_have_no_orphans() -> None:
+    names = {p.stem for p in SKILLS_DIR.glob("s-*.md")}
+    linked = {
+        p.parent.name
+        for p in AGENTS_SKILLS_DIR.glob("s-*/SKILL.md")
+        if p.is_symlink()
+    }
+    assert linked <= names
+
+
+def test_release_workflow_exists() -> None:
+    workflow = REPO_ROOT / ".github" / "workflows" / "release.yml"
+    text = workflow.read_text(encoding="utf-8")
+    assert 'tags:\n      - "v*"' in text
+    assert "pypa/gh-action-pypi-publish" in text
+    assert "id-token: write" in text
+
+
+# ---------------------------------------------------------------------------
+# script/s-plan.sh
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def plan_root(tmp_path: Path) -> Path:
+    root = tmp_path / "plan-repo"
+    (root / "script").mkdir(parents=True)
+    shutil.copy(REPO_ROOT / "script" / "s-plan.sh", root / "script" / "s-plan.sh")
+    (root / "proposals").mkdir()
+    return root
+
+
+def test_s_plan_list_empty(plan_root: Path) -> None:
+    result = run_script(plan_root / "script" / "s-plan.sh", "list")
+    assert result.returncode == 0
+    assert result.stdout.strip() == ""
+
+
+def test_s_plan_list_excludes_complete(plan_root: Path) -> None:
+    (plan_root / "proposals" / "delegate").mkdir()
+    (plan_root / "proposals" / "complete").mkdir()
+    result = run_script(plan_root / "script" / "s-plan.sh", "list")
+    assert result.returncode == 0
+    assert result.stdout.strip() == "delegate (0)"
+
+
+def test_s_plan_list_counts_numbered_plans(plan_root: Path) -> None:
+    topic = plan_root / "proposals" / "delegate"
+    topic.mkdir()
+    (topic / "01-first-plan.md").write_text("x", encoding="utf-8")
+    (topic / "02-second-plan.md").write_text("x", encoding="utf-8")
+    (topic / "notes.md").write_text("x", encoding="utf-8")
+    result = run_script(plan_root / "script" / "s-plan.sh", "list")
+    assert result.stdout.strip() == "delegate (2)"
+
+
+def test_s_plan_next_creates_first_number(plan_root: Path) -> None:
+    result = run_script(
+        plan_root / "script" / "s-plan.sh", "next", "delegate", "queue-impl"
+    )
+    assert result.returncode == 0
+    expected = plan_root / "proposals" / "delegate" / "01-queue-impl-plan.md"
+    assert result.stdout.strip() == str(expected)
+    assert expected.parent.is_dir()
+
+
+def test_s_plan_next_increments_existing_number(plan_root: Path) -> None:
+    topic = plan_root / "proposals" / "delegate"
+    topic.mkdir()
+    (topic / "01-first-plan.md").write_text("x", encoding="utf-8")
+    (topic / "07-latest-plan.md").write_text("x", encoding="utf-8")
+    result = run_script(
+        plan_root / "script" / "s-plan.sh", "next", "delegate", "next-step"
+    )
+    assert result.returncode == 0
+    assert result.stdout.strip().endswith("08-next-step-plan.md")
+
+
+def test_s_plan_next_rejects_bad_subject(plan_root: Path) -> None:
+    for bad in ("Hello World", "kebab_case", "中文主题", ""):
+        result = run_script(
+            plan_root / "script" / "s-plan.sh", "next", "delegate", bad
+        )
+        assert result.returncode == 1, bad
+        assert "kebab-case" in result.stderr
+
+
+def test_s_plan_next_rejects_nested_and_reserved_topic(plan_root: Path) -> None:
+    for bad in ("a/b", "complete", ".."):
+        result = run_script(plan_root / "script" / "s-plan.sh", "next", bad, "topic")
+        assert result.returncode == 1, bad
+
+
+def test_s_plan_rejects_unknown_command(plan_root: Path) -> None:
+    result = run_script(plan_root / "script" / "s-plan.sh", "bogus")
+    assert result.returncode == 1
+
+
+# ---------------------------------------------------------------------------
+# script/s-tag.sh
+# ---------------------------------------------------------------------------
+
+
+def test_s_tag_patch_bump(tmp_path: Path) -> None:
+    repo = init_version_tree(tmp_path)
+    result = run_script(repo / "script" / "s-tag.sh", "patch")
+    assert result.returncode == 0, result.stderr
+    assert read_version(repo) == "0.1.1"
+    assert 'snow-agent/0.1.1/' in (repo / "README.md").read_text(encoding="utf-8")
+    assert git("-C", str(repo), "rev-parse", "v0.1.1").strip()
+    log = git("-C", str(repo), "log", "--format=%s", "-1")
+    assert log.strip() == "chore: 发布 v0.1.1"
+    assert "未配置 origin，跳过推送" in result.stdout
+    # 发布后工作区保持干净
+    status = git("-C", str(repo), "status", "--porcelain")
+    assert status == ""
+
+
+def test_s_tag_minor_major_explicit(tmp_path: Path) -> None:
+    for bump, expected in (("minor", "0.2.0"), ("major", "1.0.0"), ("0.3.5", "0.3.5")):
+        repo = init_version_tree(tmp_path / expected.replace(".", "-"))
+        result = run_script(repo / "script" / "s-tag.sh", bump)
+        assert result.returncode == 0, result.stderr
+        assert read_version(repo) == expected
+        assert git("-C", str(repo), "rev-parse", f"v{expected}").strip()
+
+
+def test_s_tag_refuses_dirty_worktree(tmp_path: Path) -> None:
+    repo = init_version_tree(tmp_path)
+    (repo / "README.md").write_text("dirty\n", encoding="utf-8")
+    result = run_script(repo / "script" / "s-tag.sh", "patch")
+    assert result.returncode == 1
+    assert "工作区不干净" in result.stderr
+    assert read_version(repo) == "0.1.0"
+
+
+def test_s_tag_refuses_non_main_branch(tmp_path: Path) -> None:
+    repo = init_version_tree(tmp_path)
+    git("-C", str(repo), "checkout", "-b", "feature")
+    result = run_script(repo / "script" / "s-tag.sh", "patch")
+    assert result.returncode == 1
+    assert "main" in result.stderr
+    assert read_version(repo) == "0.1.0"
+
+
+def test_s_tag_refuses_existing_tag(tmp_path: Path) -> None:
+    repo = init_version_tree(tmp_path)
+    git("-C", str(repo), "tag", "v0.1.1")
+    result = run_script(repo / "script" / "s-tag.sh", "patch")
+    assert result.returncode == 1
+    assert "v0.1.1" in result.stderr
+    assert read_version(repo) == "0.1.0"
+
+
+def test_s_tag_refuses_invalid_argument(tmp_path: Path) -> None:
+    repo = init_version_tree(tmp_path)
+    for bad in ("", "beta", "1.2", "1.2.3.4"):
+        result = run_script(repo / "script" / "s-tag.sh", bad) if bad else run_script(
+            repo / "script" / "s-tag.sh"
+        )
+        assert result.returncode == 1, bad
+        assert read_version(repo) == "0.1.0"
