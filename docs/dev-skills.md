@@ -1,0 +1,53 @@
+# 项目级开发运维 Skills（s-*）
+
+本仓库为日常开发运维维护一组项目级 Agent Skills，供各 Agent 在本仓库工作时以 `/s-commit` 等形式调用。布局沿用「正本 + 软链接」：
+
+- `skills/s-*.md` 是唯一正本，内容修改只发生在正本上；
+- `.agents/skills/<name>/SKILL.md` 是接入各 Agent 的软链接，指向 `../../../skills/<name>.md`；
+- 新增或改名 Skill 时两处同步，且 frontmatter `name` 必须与文件名一致。
+
+## s-commit
+
+`/s-commit [补充说明]`：提交仓库改动。范围按「暂存区非空 → 只提交暂存区；上下文明确涉及 → 只加这些文件；否则 → `git add -A`」确定，一轮最多一个 commit，剩余改动留待下次。commit message 由 AI 依据 diff 生成，conventional commit 标题 + 简体中文描述。提交前拦截敏感文件，并按 AGENTS.md 自检文档/测试同步遗漏（只提醒，不擅自扩改）。不 push、不 amend、不绕过 hook。
+
+## s-plan 与 s-plan-v2
+
+`/s-plan <子目录> <需求描述>` 与 `/s-plan-v2 <子目录> <需求描述>`：把方案写成 `proposals/` 下的单个 markdown 文件。两者共享文件路径规则，差别在写作契约：
+
+- `s-plan`：通用实施方案。必须写清背景（用具体代码事实佐证）与目标，按需展开实现步骤与验收口径。
+- `s-plan-v2`：需求闭合、实现不预设。方案规定要解决的问题与结果，不替执行者决定具体改法；明确列有禁止写入清单（实现步骤、文件清单、架构设计等不得主动补写）。
+
+两者共同约束：方案自包含，禁止引用 `proposals/` 与 `docs/` 下的文件作为事实来源；不重复 AGENTS.md 概况；不进入 plan mode；写完不执行、不自动提交；每份方案末尾必须原样携带「同步审视测试与文档 harness」要求。
+
+### 文件路径与编号
+
+由 `script/s-plan.sh` 唯一决定，AI 不手工猜测：
+
+```bash
+bash script/s-plan.sh list                    # 列出现有子目录及方案数（不含 complete/）
+bash script/s-plan.sh next <子目录> <主题>    # 输出下一个规范文件路径，必要时创建子目录
+```
+
+- 文件名形如 `proposals/<子目录>/<两位编号>-<kebab-case 主题>-plan.md`，编号取该子目录内现有最大编号 +1（没有则 `01`）。
+- 子目录只允许一级，不得使用保留目录名 `complete`；主题必须是 kebab-case，否则脚本以非 0 退出。
+- 完成的方案移动到 `proposals/complete/<子目录>/`（保留文件名），不参与编号。
+
+## s-tag
+
+`/s-tag <patch|minor|major|X.Y.Z>`：版本发布。前置条件为全量测试通过、工作区干净、当前分支 `main`。核心动作固化为：
+
+```bash
+bash script/s-tag.sh <patch|minor|major|X.Y.Z>
+```
+
+脚本依次完成：升级 `src/snow_agent/__init__.py` 的 `__version__` → 同步 `README.md` 的 PyPI 版本链接 → 提交 `chore: 发布 vX.Y.Z` → 创建 annotated tag `vX.Y.Z` → 推送分支与 tag。任一步失败即停止，已产生的变更如实报告，不自动回滚。
+
+- `src/snow_agent/__init__.py` 的 `__version__` 是唯一版本来源；`pyproject.toml` 以 `dynamic = ["version"]` 读取，禁止手工改 `pyproject.toml` 版本。
+- 脚本要求干净工作区与 `main` 分支，本地或远程已存在同名 tag 时拒绝执行。
+
+## 发布流水线（GitHub Actions）
+
+`.github/workflows/release.yml` 由 tag `v*` 推送触发，执行：tag 与包版本一致性校验 → `python -m build` 构建 sdist/wheel → 通过 PyPI Trusted Publishing（OIDC）发布。
+
+- 仓库不存放 PyPI token；发布凭据由 PyPI 侧的 Trusted Publisher 配置颁发，需在 PyPI 的 snow-agent 项目设置中登记一次：owner `XiaodongTong`、repo `snow-agent`、workflow `release.yml`。未配置时发布失败，修复配置后删除该 tag 重新打版。
+- npm 发布未接入：npm 壳包尚未实施，当前工作流只发布 PyPI。npm 包落地后在同一工作流追加 publish job，skill 与本文档同步更新。
