@@ -13,7 +13,7 @@
 ## 核心能力
 
 - **跨 Agent 统一委派（告别窗口切换与会话中断）**
-  通过 `delegate submit --agent <name>`，在一个终端内把开发方案交给任意原生编码 Agent（已支持 Codex、OpenCode、Claude Code、Antigravity CLI、ZCode）。
+  通过 `delegate submit --agent <name>`，在一个终端内把开发方案交给任意原生编码 Agent。
   - **一个入口统筹**：无需打开多个 Agent 客户端或终端分屏，统一提交、统一查进度；
   - **离线持久运行**：提交后立即返回任务 ID，后台守护进程接管执行，终端关闭或网络断开不影响任务进行；
   - **项目队列排队**：同项目任务 FIFO 串行推进，异常时自动暂停防污染；
@@ -23,6 +23,20 @@
 - **辅助能力：设备连接与常用命令**
   - **跨设备命令执行**：通过 `host` 注册设备，经 SSH 调用远端命令（`exec --host`），直接复用远端当前用户的登录态与权限；
   - **常用命令托管**：通过 `command` 将常用 CLI 注册为命名命令并自动检查可执行性，日常使用 `command run` 快速调用。
+
+---
+
+## 已支持的 Agent
+
+运行 `snow-agent delegate targets` 可一键检测本机已安装且可用的 Agent：
+
+| 标识 (`--agent`) | 对应工具 | 特点与运行环境 |
+| --- | --- | --- |
+| `codex` | Codex CLI | 沙盒隔离执行，任务目录按需授权 |
+| `claude-code` | Claude Code CLI | 复用本机登录态，无人值守执行 |
+| `opencode` | OpenCode CLI | 自动识别凭据与模型，需配置放行权限 |
+| `antigravity` | Antigravity CLI (`agy`) | 全放行模式执行，建议独立沙盒仓库 |
+| `zcode` | ZCode Desktop | 经桌面端内置 bundle 无头执行 |
 
 ---
 
@@ -46,6 +60,7 @@ pipx install snow-agent        # 独立环境安装
 ```bash
 snow-agent init
 snow-agent daemon start
+snow-agent delegate targets                        # 查看本机可用的 Agent
 ```
 
 提交开发方案给编码 Agent（以 Codex 为例）：
