@@ -1185,3 +1185,120 @@ def fake_zcode_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     cjs.write_text("// fake bundle entry point\n", encoding="utf-8")
     monkeypatch.setenv("SNOW_ZCODE_CJS_PATH", str(cjs))
     return bin_dir
+
+
+PYFAKE_CURSOR_SHIM = '''\
+# ---- cursor agent CLI contract shim --------------------------------------------
+#
+# Real target: `cursor-agent --print --output-format stream-json --force --trust
+# --workspace <cwd> --add-dir <task-dir> [--resume <id>] <prompt>`
+# (--print is a boolean; the prompt is a positional argv value).
+
+CONFIG_ENV = "SNOW_FAKE_CURSOR_CONFIG"
+ARGV_DUMP_ENV = "SNOW_FAKE_CURSOR_ARGV_DUMP"
+PROMPT_DUMP_ENV = "SNOW_FAKE_CURSOR_DUMP_PROMPTS"
+DEFAULT_VERSION = "2026.11.13-eacade1"
+
+
+def new_session_id():
+    return str(uuid.uuid4())
+
+
+def handle_probe(argv):
+    """Answer the probe subcommands; returns True when argv was a probe."""
+    head = argv[0] if argv else ""
+    probe = probe_cfg()
+    if head == "--version":
+        sys.stdout.write(probe.get("version", DEFAULT_VERSION) + "\\n")
+        return True
+    if head == "about":
+        version = probe.get("version", DEFAULT_VERSION)
+        if probe.get("about") == "fail":
+            sys.stderr.write("about failed\\n")
+            sys.exit(1)
+        sys.stdout.write(json.dumps({
+            "cliVersion": version,
+            "latestStatus": "up_to_date",
+            "latestVersion": version,
+            "osPlatform": "linux",
+            "osArch": "x64",
+            "shell": "bash",
+        }) + "\\n")
+        return True
+    if head == "status":
+        mode = probe.get("auth", "ok")
+        if mode == "fail":
+            sys.stdout.write(json.dumps({
+                "status": "unauthenticated",
+                "isAuthenticated": False,
+                "hasAccessToken": False,
+                "hasRefreshToken": False,
+                "message": "Not logged in",
+            }) + "\\n")
+            return True
+        if mode == "bad-json":
+            sys.stdout.write("not-json\\n")
+            return True
+        sys.stdout.write(json.dumps({
+            "status": "authenticated",
+            "isAuthenticated": True,
+            "hasAccessToken": True,
+            "hasRefreshToken": True,
+            "message": "Logged in",
+        }) + "\\n")
+        return True
+    return False
+
+
+def read_prompt(argv):
+    """Cursor takes the prompt as the trailing positional after boolean --print."""
+    skip_next = False
+    value_flags = {
+        "--output-format", "--workspace", "--add-dir", "--resume",
+        "--model", "--api-key", "--sandbox", "--mode", "--header",
+        "--endpoint", "--plugin-dir", "--worktree-base",
+    }
+    short_value = {"-H", "-e", "-w"}
+    parts = []
+    for arg in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in value_flags or arg in short_value:
+            skip_next = True
+            continue
+        if arg.startswith("--") or arg.startswith("-"):
+            continue
+        parts.append(arg)
+    return " ".join(parts)
+
+
+def agent_fail(message):
+    sys.stderr.write("Error: " + message + "\\n")
+    sys.stderr.flush()
+    sys.exit(1)
+
+
+def emit_start(sid):
+    out({"type": "system", "subtype": "init", "session_id": sid,
+         "cwd": os.getcwd(), "model": "fake-cursor",
+         "permissionMode": "default", "apiKeySource": "login"})
+
+
+def emit_end(sid):
+    out({"type": "result", "subtype": "success", "session_id": sid,
+         "is_error": False, "result": "fake cursor round finished"})
+'''
+
+
+@pytest.fixture
+def fake_cursor_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Install the fake Cursor Agent CLI as ``cursor-agent`` first on PATH."""
+    bin_dir = _install_jsonl_fake(tmp_path, monkeypatch, "cursor-agent", PYFAKE_CURSOR_SHIM)
+    # Also expose the generic `agent` name the installer creates as a symlink.
+    agent_link = bin_dir / "agent"
+    if not agent_link.exists():
+        agent_link.symlink_to(bin_dir / "cursor-agent")
+    monkeypatch.delenv("SNOW_CURSOR_AGENT_PATH", raising=False)
+    monkeypatch.delenv("CURSOR_API_KEY", raising=False)
+    return bin_dir

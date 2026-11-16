@@ -1,15 +1,16 @@
-"""Shared scenario matrix for the JSONL agent fakes (opencode/claude/agy/zcode).
+"""Shared scenario matrix for the JSONL agent fakes (opencode/claude/agy/zcode/cursor).
 
 The per-target files (``test_delegation_loop_opencode.py``,
 ``test_delegation_loop_claude_code.py``, ``test_delegation_loop_antigravity.py``,
-``test_delegation_loop_zcode.py``) bind their fake binary fixture to
-:func:`make_harness_fixture` and call the scenario runners below. The runners
-are agent-agnostic and mirror the codex coverage of ``test_delegation_loop.py``
-/ ``test_delegation_recovery.py`` against the real daemon, real workers and the
-real SQLite store; only the agent binary is a scripted double (see
-``PYFAKE_JSONL_AGENT`` in conftest). Envelope agents (zcode) differ where the
-session id only exists at round end: the crash-adoption runner below models the
-lost session handle, and per-target files add launch-argv/zero-envelope cases.
+``test_delegation_loop_zcode.py``, ``test_delegation_loop_cursor.py``) bind
+their fake binary fixture to :func:`make_harness_fixture` and call the scenario
+runners below. The runners are agent-agnostic and mirror the codex coverage of
+``test_delegation_loop.py`` / ``test_delegation_recovery.py`` against the real
+daemon, real workers and the real SQLite store; only the agent binary is a
+scripted double (see ``PYFAKE_JSONL_AGENT`` in conftest). Envelope agents
+(zcode) differ where the session id only exists at round end: the crash-adoption
+runner below models the lost session handle, and per-target files add
+launch-argv/zero-envelope cases.
 """
 
 from __future__ import annotations
@@ -115,9 +116,10 @@ RESUME_FLAG = {
     "claude-code": "--resume",
     "antigravity": "--conversation",
     "zcode": "--resume",
+    "cursor": "--resume",
 }
 SESSION_PREFIX = {"opencode": "ses_fake-", "zcode": "sess_fake-"}
-PROMPT_IN_STDIN = {"opencode", "claude-code"}  # agy and zcode carry the prompt in argv
+PROMPT_IN_STDIN = {"opencode", "claude-code"}  # agy/zcode/cursor carry the prompt in argv
 
 
 def argv_lines(harness: JsonlAgentHarness) -> list[list[str]]:
@@ -202,6 +204,29 @@ def assert_round_argv(
             else:
                 assert flags[5] == "--attach" and os.path.isabs(flags[6])
             assert flags[7] == "--prompt" and flags[8] and len(flags) == 9
+    elif agent == "cursor":
+        # cursor-agent [--resume <id>] --print --output-format stream-json
+        # --force --trust --workspace <cwd> --add-dir <task_dir> <prompt>
+        expected = []
+        if resumed:
+            expected += ["--resume", session_id]
+        expected += [
+            "--print",
+            "--output-format",
+            "stream-json",
+            "--force",
+            "--trust",
+            "--workspace",
+        ]
+        assert rest[: len(expected)] == expected
+        workspace = rest[len(expected)]
+        assert os.path.isabs(workspace)
+        if cwd is not None:
+            assert workspace == str(cwd)
+        assert rest[len(expected) + 1] == "--add-dir"
+        assert os.path.isabs(rest[len(expected) + 2])
+        assert rest[len(expected) + 3]  # positional prompt
+        assert len(rest) == len(expected) + 4
     else:  # pragma: no cover - guards a misconfigured matrix file
         raise AssertionError(f"unknown agent {agent!r}")
 

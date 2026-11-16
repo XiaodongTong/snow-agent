@@ -1,0 +1,280 @@
+"""Cursor Agent CLI (``agent`` / ``cursor-agent``) adapter for delegated execution.
+
+Launch contract (research-verified on 2026.11.13-eacade1,
+docs/agent-delegation-research/cursor.md):
+``cursor-agent --print --output-format stream-json --force --trust
+--workspace <project> --add-dir <task-dir> <prompt>`` with the prompt as a
+positional argv value (``--print``/``-p`` is a boolean flag, unlike
+Antigravity's ``-p <prompt>``). The first ``system/init`` stream-json event
+carries ``session_id``; resume prepends ``--resume <chatId>``. Do **not** call
+``create-chat`` — it prints an id then hangs on the verified build.
+Unattended authorization requires ``--force`` (alias ``--yolo``) plus
+``--trust`` so headless runs neither prompt for workspace trust nor soft-deny
+tool actions. ``subtype=success`` / exit 0 only mean the turn ended; business
+success is decided by the workflow core. Binary discovery prefers the
+specific ``cursor-agent`` name (and ``SNOW_CURSOR_AGENT_PATH``) over the
+generic ``agent`` PATH entry, then fingerprints with ``about --format json`` /
+the dated ``YYYY.MM.DD-<hash>`` version string.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import signal
+from pathlib import Path
+
+from ..core.agent_adapters import (
+    AgentStartSpec,
+    ProbeResult,
+    run_probe,
+)
+from ..core.errors import SnowError
+from ._process import JsonlProcess, spawn_jsonl_agent
+
+AGENT_NAME = "cursor"
+MINIMUM_VERSION = (2026, 11, 13)
+STOP_SEQUENCE = ((signal.SIGTERM, 10.0), (signal.SIGKILL, 5.0))
+BINARY_OVERRIDE_ENV = "SNOW_CURSOR_AGENT_PATH"
+BINARY_CANDIDATES = ("cursor-agent", "agent")
+_VERSION_RE = re.compile(r"^(\d{4})\.(\d{1,2})\.(\d{1,2})(?:-[0-9a-fA-F]+)?\s*$")
+_BASE_FLAGS = (
+    "--print",
+    "--output-format",
+    "stream-json",
+    "--force",
+    "--trust",
+)
+NOTE = (
+    "cursor headless via agent/cursor-agent CLI; prefer cursor-agent or"
+    f" {BINARY_OVERRIDE_ENV}; create-chat is not used (hangs after printing id)"
+)
+_STDERR_TAIL = 400
+
+
+def _version_supported(version: str) -> tuple[bool, str]:
+    match = _VERSION_RE.match(version.strip())
+    if not match:
+        return False, f"unrecognized version output: {version.strip()!r}"
+    triple = tuple(int(part) for part in match.groups())
+    if triple >= MINIMUM_VERSION:
+        return True, ""
+    dots = ".".join(str(part) for part in triple)
+    required = ".".join(str(part) for part in MINIMUM_VERSION)
+    return (
+        False,
+        f"version {dots} is below the required minimum {required}"
+        " (verified baseline 2026.11.13-eacade1)",
+    )
+
+
+def _looks_like_cursor(binary: str) -> tuple[bool, str]:
+    """Fingerprint a candidate so a random PATH ``agent`` is not accepted."""
+    try:
+        about = run_probe([binary, "about", "--format", "json"], timeout_s=15.0)
+    except Exception as err:  # noqa: BLE001 - probe reports, never raises
+        return False, f"cursor about failed: {err}"
+    if about.returncode == 0 and about.stdout.strip():
+        try:
+            payload = json.loads(about.stdout)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict):
+            cli_version = payload.get("cliVersion")
+            if isinstance(cli_version, str) and cli_version.strip():
+                return True, cli_version.strip()
+    try:
+        version = run_probe([binary, "--version"], timeout_s=15.0).stdout
+    except Exception as err:  # noqa: BLE001
+        return False, f"cursor --version failed: {err}"
+    ok, detail = _version_supported(version)
+    if ok:
+        return True, version.strip()
+    return False, detail or version.strip()
+
+
+def discover_binary() -> tuple[str | None, str | None]:
+    """Locate the Cursor Agent CLI; returns ``(path, unavailable_reason)``."""
+    override = os.environ.get(BINARY_OVERRIDE_ENV, "").strip()
+    if override:
+        path = Path(override)
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path), None
+        return None, f"{BINARY_OVERRIDE_ENV} points to a missing file: {override}"
+    for name in BINARY_CANDIDATES:
+        found = shutil.which(name)
+        if not found:
+            continue
+        ok, detail = _looks_like_cursor(found)
+        if ok:
+            return found, None
+        if name == "cursor-agent":
+            return None, (
+                f"found {found!r} but it did not look like Cursor Agent CLI:"
+                f" {detail}"
+            )
+    agent_path = shutil.which("agent")
+    if agent_path:
+        _ok, detail = _looks_like_cursor(agent_path)
+        return None, (
+            f"found {agent_path!r} but it did not look like Cursor Agent CLI:"
+            f" {detail}; install Cursor CLI or set {BINARY_OVERRIDE_ENV}"
+        )
+    return None, (
+        "the Cursor Agent CLI (cursor-agent/agent) was not found on PATH;"
+        f" install it or set {BINARY_OVERRIDE_ENV}"
+    )
+
+
+def _login_state(binary: str) -> tuple[bool, str]:
+    api_key = os.environ.get("CURSOR_API_KEY", "").strip()
+    if api_key:
+        return True, "CURSOR_API_KEY is set"
+    try:
+        status = run_probe([binary, "status", "--format", "json"], timeout_s=30.0)
+    except Exception as err:  # noqa: BLE001
+        return False, f"cursor status failed: {err}"
+    detail = (status.stdout or status.stderr).strip()[-_STDERR_TAIL:]
+    if status.returncode == 0 and status.stdout.strip():
+        try:
+            payload = json.loads(status.stdout)
+        except json.JSONDecodeError:
+            return False, detail or "status did not return JSON"
+        if isinstance(payload, dict) and payload.get("isAuthenticated"):
+            method = payload.get("status") or "authenticated"
+            return True, f"authenticated ({method})"
+        message = ""
+        if isinstance(payload, dict):
+            message = str(payload.get("message") or "")
+        return False, message or detail or "Not logged in"
+    return False, detail or f"status exited {status.returncode}"
+
+
+def probe() -> ProbeResult:
+    """Check binary fingerprint, version baseline and login / API key."""
+    result = ProbeResult(agent=AGENT_NAME, available=True, note=NOTE)
+    binary, reason = discover_binary()
+    if binary is None:
+        result.available = False
+        result.unavailable_reason = reason
+        result.checks.append({"name": "binary", "result": "fail", "detail": reason})
+        return result
+    result.checks.append({"name": "binary", "result": "pass", "detail": binary})
+    try:
+        version = run_probe([binary, "--version"]).stdout
+    except Exception as err:  # noqa: BLE001
+        result.available = False
+        reason = f"cursor --version failed: {err}"
+        result.unavailable_reason = reason
+        result.checks.append({"name": "version", "result": "fail", "detail": reason})
+        return result
+    ok, detail = _version_supported(version)
+    result.checks.append(
+        {
+            "name": "version",
+            "result": "pass" if ok else "fail",
+            "detail": detail or version.strip(),
+        }
+    )
+    if not ok:
+        result.available = False
+        result.unavailable_reason = detail
+        return result
+    logged_in, login_detail = _login_state(binary)
+    result.checks.append(
+        {
+            "name": "login",
+            "result": "pass" if logged_in else "fail",
+            "detail": login_detail,
+        }
+    )
+    if not logged_in:
+        result.available = False
+        result.unavailable_reason = (
+            "cursor is not logged in on this device; run 'agent login' or set"
+            " CURSOR_API_KEY"
+        )
+    return result
+
+
+class CursorProcess(JsonlProcess):
+    """One ``agent --print`` round: session_id from init/result events."""
+
+    def _handle_event(self, event: dict) -> None:
+        kind = event.get("type")
+        if kind == "system" and event.get("subtype") == "init":
+            session_id = event.get("session_id")
+            if self.session_id is None and isinstance(session_id, str) and session_id:
+                self.session_id = session_id
+        elif kind == "result":
+            session_id = event.get("session_id")
+            if isinstance(session_id, str) and session_id:
+                self.session_id = session_id
+
+
+class CursorAdapter:
+    """Launch and resume Cursor Agent CLI rounds with the verified argument set."""
+
+    def __init__(self, binary: str | None = None) -> None:
+        self._binary = binary
+
+    def _resolve_binary(self) -> str:
+        if self._binary:
+            return self._binary
+        binary, reason = discover_binary()
+        if binary is None:
+            raise SnowError(
+                "agent_binary_missing",
+                f"Cannot start cursor: {reason}.",
+                next_steps=(
+                    "Install the Cursor Agent CLI (cursor.com/install) or set"
+                    f" {BINARY_OVERRIDE_ENV} to the cursor-agent binary.",
+                ),
+            )
+        return binary
+
+    def _argv(self, spec: AgentStartSpec, *, session_id: str | None = None) -> list[str]:
+        binary = self._resolve_binary()
+        # --resume before the positional prompt so parsers never treat the chat
+        # id as prompt text; --print is a boolean flag (prompt is positional).
+        argv = [binary]
+        if session_id is not None:
+            argv += ["--resume", session_id]
+        argv += [
+            *_BASE_FLAGS,
+            "--workspace",
+            str(spec.cwd),
+            "--add-dir",
+            str(spec.task_dir),
+            spec.prompt,
+        ]
+        return argv
+
+    def _spawn(self, argv: list[str], spec: AgentStartSpec) -> CursorProcess:
+        return spawn_jsonl_agent(
+            argv,
+            spec,
+            product="cursor",
+            stop_sequence=STOP_SEQUENCE,
+            prompt_stdin=False,
+            process_cls=CursorProcess,
+        )
+
+    def start(self, spec: AgentStartSpec) -> CursorProcess:
+        """Fresh session: prompt as the trailing positional argument."""
+        return self._spawn(self._argv(spec), spec)
+
+    def resume(self, session_id: str, spec: AgentStartSpec) -> CursorProcess:
+        """Continue the same chat with ``--resume <chatId>``."""
+        if not session_id:
+            raise SnowError(
+                "agent_session_missing",
+                "Cannot resume without a native session id.",
+                next_steps=("Let Snow start a fresh implement round instead.",),
+            )
+        return self._spawn(self._argv(spec, session_id=session_id), spec)
+
+
+Adapter = CursorAdapter
