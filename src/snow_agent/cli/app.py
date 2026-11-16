@@ -118,6 +118,21 @@ def _cmd_init(parsed: ParsedInvocation) -> int:
     return 0
 
 
+def _cmd_skill(parsed: ParsedInvocation) -> int:
+    agents = parsed.arguments.get("AGENT") or []
+    result = services.install_snow_skill(list(agents) if agents else None)
+    if parsed.options.get("--json"):
+        emit_json(success_envelope(result))
+        return 0
+    installations = result["installations"]
+    print(f"Installed snow Skill into {len(installations)} agent(s):")
+    for item in installations:
+        print(f"  {item['agent']}: {item['path']} ({item['status']})")
+    print("  next: snow-agent --help")
+    print("  next: snow-agent delegate targets")
+    return 0
+
+
 # ---- host ------------------------------------------------------------------
 
 
@@ -552,6 +567,7 @@ def _execution_exit_code(result: ExecutionResult) -> int:
 _HANDLERS = {
     ("help",): _cmd_help,
     ("init",): _cmd_init,
+    ("skill",): _cmd_skill,
     ("host", "add"): _cmd_host_add,
     ("host", "list"): _cmd_host_list,
     ("host", "show"): _cmd_host_show,

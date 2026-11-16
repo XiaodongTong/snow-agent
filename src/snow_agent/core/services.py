@@ -13,6 +13,7 @@ from .errors import SnowError
 from .execution import execute
 from .models import ExecutionRequest, ExecutionResult
 from .probes import check_command, test_host
+from .skills import install_snow_skill
 from .task_ipc import client_report
 from .task_transport import remote_call
 
@@ -27,6 +28,7 @@ __all__ = [
     "delegate_targets",
     "execute",
     "init_config",
+    "install_snow_skill",
     "list_commands",
     "list_delegations",
     "list_hosts",
