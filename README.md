@@ -9,11 +9,14 @@ snow-agent 把目标设备（host）与可复用命令（command）作为确定�
 需要 Python >= 3.10，无第三方运行时依赖：
 
 ```bash
-pip install .          # 常规安装
-pip install -e .       # 开发安装
+uvx snow-agent --version       # 免安装直接运行（uv）
+pipx install snow-agent        # 独立环境常规安装
+pip install snow-agent         # 装入当前环境
 ```
 
-安装后获得 `snow-agent` 命令入口。
+开发安装：克隆仓库后 `pip install -e .`。
+
+安装后获得 `snow-agent` 命令入口；`uvx snow-agent` 无需安装即可使用全部子命令。
 
 ## 当前可用命令
 
