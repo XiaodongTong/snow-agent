@@ -1,20 +1,48 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "snow-agent"
-version = "0.1.0"
 description = "Cross-device command execution and agent orchestration CLI."
 readme = "README.md"
 requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "XiaodongTong" }]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development",
+    "Topic :: System :: Distributed Computing",
+]
 dependencies = []
+dynamic = ["version"]
+
+[project.urls]
+Homepage = "https://github.com/XiaodongTong/snow-agent"
+Repository = "https://github.com/XiaodongTong/snow-agent"
+Issues = "https://github.com/XiaodongTong/snow-agent/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=7.4", "ruff>=0.4"]
 
 [project.scripts]
 snow-agent = "snow_agent.entrypoints.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.dynamic]
+version = { attr = "snow_agent.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
