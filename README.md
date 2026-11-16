@@ -1,85 +1,90 @@
 # snow-agent
 
-Cross-device command execution and agent orchestration CLI.
+> 人在外面，用身边的备用机指挥主力机干活；把开发方案委派给原生编码 Agent，出门回来只看 commit。
 
-snow-agent 把目标设备（host）与可复用命令（command）作为确定性资源管理：先注册可通过 SSH 访问的目标设备，再在本地或目标机上执行命令，直接复用目标机用户的登录态与业务凭据，不复制私钥或业务令牌。跨 Agent 任务委派（delegate/task/daemon）把开发方案交给执行设备上的原生编码 Agent（Codex / OpenCode / Claude Code / Antigravity CLI / ZCode）持久执行：同项目任务 FIFO 串行，Snow 独立验证并受控提交。定时调度（job）、配置管理（config）、环境检查（doctor）、MCP 接入与 Snow 自有 Agent Loop 在 [docs](docs/) 中规划，随迭代交付。
+你是不是也经常遇到这些场景：
+- **业务 CLI 的登录态全在主力机上**：换到备用机，想查数据或跑命令，重新登录麻烦，拷贝私钥与凭据又不安全。
+- **给 AI 编码 Agent 派活，终端一关会话就丢**：长任务无法排队；装了多个 Agent（Codex、Claude Code、OpenCode 等）各自为政，缺乏统一的队列、独立验证与受控提交。
+
+`snow-agent` 解决两件事：**跨设备复用已登录 CLI**（私钥与令牌不出机器），以及**把开发方案委派给原生编码 Agent 持久执行**（调用方离线照跑，独立验证通过才提交）。
+
+---
+
+## 核心能力
+
+- **跨设备命令执行（登录态不出机器）**
+  通过 `host` 注册目标设备，用 `exec --host` 经 SSH 远程调用主力机上的业务 CLI。直接复用目标机当前用户的登录态与权限，无需在备用机上配置或复制任何私钥与业务 Token。设备与命令均为注册即校验的确定性资源。
+
+- **可复用命令**
+  通过 `command` 将目标设备上的常用 CLI 注册为命名命令。注册时自动做可执行性检查（`command check`），日常调用只需 `command run <name>` 传入参数。
+
+- **跨 Agent 任务委派（比会话更长寿）**
+  通过 `delegate submit` 将开发方案交给执行端设备的原生编码 Agent（已支持 Codex、OpenCode、Claude Code、Antigravity CLI、ZCode）。
+  - **离线持久运行**：提交后立即返回任务 ID，后台守护进程接管执行，终端关闭或网络断开不影响任务进行；
+  - **项目队列排队**：同项目任务 FIFO 串行，异常时自动暂停防污染；
+  - **独立核验与受控提交**：Agent 实现后由 Snow 独立执行验证命令，验证通过才执行 Git 提交，不凭 Agent 凭空汇报；
+  - **AI Native**：任何外部 Agent 无需预装专属 Prompt 或 Skill，仅凭 `--help` 分层帮助即可自主感知能力与排错。
+
+---
 
 ## 安装
 
-需要 Python >= 3.10，无第三方运行时依赖：
+已发布至 [PyPI](https://pypi.org/project/snow-agent/0.1.0/)，要求 Python >= 3.10，零第三方运行时依赖：
 
 ```bash
-uvx snow-agent --version       # 免安装直接运行（uv）
-pipx install snow-agent        # 独立环境常规安装
-pip install snow-agent         # 装入当前环境
+pip install snow-agent         # PyPI 安装
+uvx snow-agent --version       # 免安装直接运行（推荐尝鲜）
+pipx install snow-agent        # 独立环境安装
 ```
 
-开发安装：克隆仓库后 `pip install -e .`。
+---
 
-安装后获得 `snow-agent` 命令入口；`uvx snow-agent` 无需安装即可使用全部子命令。
+## 快速开始
 
-## 当前可用命令
-
-完整调用说明（参数、工作流、JSON 字段与错误恢复）见 [docs/cli-usage.md](docs/cli-usage.md)；本节只列命令速览。
-
-```text
-snow-agent help [COMMAND...]        # 分层帮助；--format json 输出同源的结构化能力描述
-snow-agent init                     # 初始化用户级配置
-snow-agent host add|list|show|test|remove          # 目标设备注册与 SSH 连通性检查
-snow-agent command add|list|show|check|run|remove  # 可复用命令注册、检查与执行
-snow-agent exec [--host HOST] [--cwd PATH] [--timeout DURATION] -- COMMAND [ARGS...]
-snow-agent delegate submit|targets  # 把开发方案提交给原生编码 Agent 持久执行
-snow-agent task list|show|cancel|resume|report     # 委派任务的查询、取消、恢复与阶段上报
-snow-agent daemon start|stop|status # 任务调度守护进程（单实例）
-```
-
-无参数调用 `snow-agent` 预留给未来的交互式 TUI，当前降级为输出根帮助。
-
-`job`、`config`、`doctor`、`mcp`、`agent` 已在命令树中声明但尚未实现，调用返回结构化 `not_available` 错误。`_rpc` 是委派传输经 SSH 调用的内部入口，不面向日常调用。
-
-根级支持 `snow-agent --version`：文本模式输出一行 `snow-agent 0.1.0`；`--json` 输出 `{"schema_version":1,"kind":"version","version":"0.1.0"}`。该选项仅在根级可用。
-
-退出码：确认的业务退出码原样保留；Snow 自身失败为 1；超时或中断等结果不确定的情况为 2。
-
-文本模式（无 `--json`）下，远端执行的输出剥离 snow-agent 控制记录后逐块实时转发到本进程 stdout/stderr，不等待命令结束；`--json` 时 stdout 只有一个结果对象，字段契约见 `snow-agent exec --help`。
-
-配置存储在 `~/.snow-agent/`（目录 0700、文件 0600、原子写入），用环境变量 `SNOW_AGENT_CONFIG_DIR` 可指定其他位置。
-
-## 快速上手
-
-本地执行，无需任何配置：
-
+### 1. 本地体验（30 秒）
+初始化配置并尝试本地执行：
 ```bash
+snow-agent init
 snow-agent exec -- git status
 ```
 
-跨设备执行（备用机调用主力机上已登录的业务 CLI）：
-
+### 2. 跨机调用已登录 CLI
+在备用机上注册主力机并执行远程命令：
 ```bash
-snow-agent host add main --ssh user@192.168.1.10   # 注册目标设备，认证沿用标准 SSH 配置
-snow-agent host test main                          # 检查连接、认证与目标执行环境
-snow-agent exec --host main -- meishi unread       # 在目标机上执行一次
+snow-agent host add main --ssh user@192.168.1.10   # 注册设备（沿用标准 SSH 配置）
+snow-agent host test main                          # 连通性与执行环境检查
+snow-agent exec --host main -- meishi unread       # 直接调用主力机上已登录的命令
 ```
 
-对需要反复调用的 CLI，注册为可复用命令：
-
+### 3. 注册常用命令
+将高频远程命令注册为固定入口：
 ```bash
 snow-agent command add meishi --host main --bin /opt/homebrew/bin/meishi
-snow-agent command check meishi
-snow-agent command run meishi -- unread
+snow-agent command check meishi                    # 检查可执行性
+snow-agent command run meishi -- unread            # 之后直接运行
 ```
 
-跨设备委派在项目所在设备执行（`--host` 指定，默认 local）；方案文件在调用端读取，以不可变快照传输。执行设备需先启动调度进程：
-
+### 4. 委派任务给原生编码 Agent
+在项目所在机器上启动后台调度：
 ```bash
-snow-agent daemon start                                             # 在执行设备上启动任务调度
-snow-agent delegate targets                                         # 查看当前设备可用的委派目标（codex / opencode / claude-code / antigravity / zcode）
-snow-agent delegate submit --cwd /workspace/repo --agent codex --file ./plans/B.md
-snow-agent task show <task_id>                                      # 轮询阶段、验证结论与提交哈希
+snow-agent daemon start
 ```
+提交开发方案给编码 Agent（以 Codex 为例）：
+```bash
+snow-agent delegate submit --cwd /path/to/repo --agent codex --file ./plans/B.md
+snow-agent task show <task_id>                     # 查询执行阶段、验证结果与提交状态
+```
+提交后即可关闭终端。任务完成后回来查看 Git commit 即可。使用 `snow-agent task list/cancel/resume` 可随时查看和管理任务。
 
-`submit` 立即返回任务 ID；执行设备上的队列、Agent 轮次、独立验证与受控提交在调用方离线后继续。同项目任务按提交顺序串行，失败或状态不明的任务阻塞后续任务，处理后用 `task resume` 恢复。跨设备查询与提交经 SSH 短请求转发到执行设备，方案文件在调用端读取后以不可变快照传输。
+---
 
-取消、恢复、崩溃续接与各阶段上报语义，以及全部命令的参数、JSON 字段和错误处理，见 [docs/cli-usage.md](docs/cli-usage.md)。
+## 当前边界
 
-每个命令都有分层 `--help`；外部 Agent 无需预置专属 Skill，仅凭逐级帮助与结构化结果即可完成配置、检查、执行和错误恢复。
+以下能力仍在规划中，尚未交付：定时调度（`job`）、配置管理（`config`）、环境检查（`doctor`）、MCP 接入与内置 Agent Loop。
+
+---
+
+## 深入了解
+
+全部命令参数、跨设备委派完整工作流、状态机与错误处理规范，请查阅完整文档：
+- [CLI 使用指南](docs/cli-usage.md)
