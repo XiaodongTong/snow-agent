@@ -218,6 +218,53 @@ INIT = _leaf(
     next_steps=("snow-agent host add main --ssh user@192.168.1.10",),
 )
 
+SKILL = _leaf(
+    path=("skill",),
+    summary="Install the optional snow Skill into supported agent skill directories.",
+    usage="snow-agent skill [AGENT...]",
+    details=(
+        "Writes a thin discovery Skill named 'snow' so calling agents that load Skills "
+        "can notice snow-agent and learn to delegate via layered --help. With no AGENT "
+        "arguments, installs to every delivered target (codex, opencode, claude-code, "
+        "antigravity, zcode). The CLI remains fully usable without this Skill."
+    ),
+    arguments=(
+        ArgDecl(
+            name="AGENT",
+            help=(
+                "Delegation agent id to install into: codex, opencode, claude-code, "
+                "antigravity or zcode. Omit to install into all of them."
+            ),
+            required=False,
+            variadic=True,
+        ),
+    ),
+    examples=(
+        "snow-agent skill",
+        "snow-agent skill claude-code",
+        "snow-agent skill codex opencode",
+        "snow-agent skill --json",
+    ),
+    output=(
+        "stdout: one line per installed agent path and status;"
+        " --json: {schema_version, ok, installations:[{agent, path, status}]}."
+    ),
+    errors=(
+        ("unknown_agent", "An AGENT value is not a delivered delegation target."),
+    ),
+    side_effects=(
+        "Creates or overwrites <agent-skills-root>/snow/SKILL.md under the user home "
+        "(claude-code: ~/.claude/skills; codex: ~/.agents/skills;"
+        " opencode: ~/.config/opencode/skills; antigravity: ~/.gemini/config/skills;"
+        " zcode: ~/.zcode/skills)."
+    ),
+    next_steps=(
+        "snow-agent --help",
+        "snow-agent delegate targets",
+        "snow-agent delegate submit --help",
+    ),
+)
+
 HOST = CommandDecl(
     path=("host",),
     summary="Manage target devices and SSH connections.",
@@ -976,7 +1023,18 @@ ROOT = CommandDecl(
     examples=ROOT.examples,
     next_steps=ROOT.next_steps,
     extra=ROOT.extra,
-    subcommands=(HELP, INIT, HOST, COMMAND, EXEC, DELEGATE, TASK, DAEMON, RPC_INTERNAL),
+    subcommands=(
+        HELP,
+        INIT,
+        SKILL,
+        HOST,
+        COMMAND,
+        EXEC,
+        DELEGATE,
+        TASK,
+        DAEMON,
+        RPC_INTERNAL,
+    ),
 )
 
 

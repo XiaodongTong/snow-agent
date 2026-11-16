@@ -24,6 +24,26 @@ snow-agent host remove main                        # 删除（仍被 command 引
 
 `host test` 只跑 snow-agent 自身的探测，不执行业务命令；通过不代表业务 CLI 已登录，业务登录态用该 CLI 自己的非交互命令确认。
 
+## 可选：向各 Agent 安装 snow Skill
+
+会加载 Skills 的调用方往往不知道 snow-agent 的存在。`skill` 写入一份极薄的发现用 Skill（名字 `snow`）：说明可用 snow-agent 委派其他 Agent，列出明确的 `--agent` 取值，并引导去各命令 `--help` 自学具体调用。不安装也能完整使用 CLI。固定正文在包内 [`src/snow_agent/skills/snow/SKILL.md`](../src/snow_agent/skills/snow/SKILL.md)（可人工 review）；安装时只替换其中的动态占位符（已交付委派目标列表）。
+
+```bash
+snow-agent skill                         # 安装到全部已交付目标
+snow-agent skill claude-code             # 只装到指定 Agent
+snow-agent skill codex opencode --json   # 多个 Agent；结构化结果
+```
+
+| Agent | 写入路径 |
+| --- | --- |
+| `claude-code` | `~/.claude/skills/snow/SKILL.md` |
+| `codex` | `~/.agents/skills/snow/SKILL.md` |
+| `opencode` | `~/.config/opencode/skills/snow/SKILL.md` |
+| `antigravity` | `~/.gemini/config/skills/snow/SKILL.md` |
+| `zcode` | `~/.zcode/skills/snow/SKILL.md` |
+
+重复执行会覆盖同名 `SKILL.md`（幂等更新）。
+
 ## 一次性执行与可复用命令
 
 ```bash

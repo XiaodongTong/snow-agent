@@ -1,6 +1,6 @@
 # snow-agent CLI 命令体系与模块划分方案
 
-> **状态：现行设计文档**。已交付 `help`、`init`、`host`、`command`、`exec`（契约见第 3—8、12 节）与委派链路 `delegate`、`task`、`daemon`（契约见第 10—11 节）；树中其余顶层命令为规划中，调用返回结构化 `not_available` 错误。
+> **状态：现行设计文档**。已交付 `help`、`init`、`skill`、`host`、`command`、`exec`（契约见第 3—8、12 节）与委派链路 `delegate`、`task`、`daemon`（契约见第 10—11 节）；树中其余顶层命令为规划中，调用返回结构化 `not_available` 错误。
 > **AI Native 目标**：所有核心功能提供语义明确的 Subcommand、分层 Help、机器可读能力描述、结构化结果与可查询状态。人类、外部 Agent 和未来 Snow 自有 Agent 复用同一份能力定义及执行逻辑。
 
 ## 1. 产品定位与约束
@@ -11,7 +11,7 @@ Snow 是单一的本地 CLI + 可选 Daemon，负责跨设备执行、可复用�
 
 - **第一优先级**：备用机执行循环 Job，主力机保留 meishi 等 CLI 的登录态，通过 SSH 调用主力机命令；不复制业务凭据。
 
-- **AI Native 的最低契约**：任意能运行 CLI 的外部 Agent，无须 Snow 自有模型、Prompt 或 Skill，也能仅阅读 `--help` 完成配置和使用。
+- **AI Native 的最低契约**：任意能运行 CLI 的外部 Agent，无须 Snow 自有模型或 Prompt，也能仅阅读 `--help` 完成配置和使用。可选的 `skill` 命令可向各 Agent 写入薄的发现用 Skill，方便会加载 Skills 的调用方注意到 snow-agent；不安装也能完整使用 CLI。
 
 - **配置即确定性资源**：通过 `host`、`command`、`job` 等领域命令创建、检查与管理；配置、状态与权限均有可查询、可验证的明确接口。
 
@@ -23,6 +23,7 @@ Snow 是单一的本地 CLI + 可选 Daemon，负责跨设备执行、可复用�
 snow-agent
 ├── help                 逐层帮助；支持机器可读格式
 ├── init                 初始化本地配置
+├── skill                向已支持 Agent 安装可选的 snow 发现 Skill
 ├── host                 目标设备/SSH 连接管理
 │   └── add | list | show | test | remove
 ├── command              注册可复用的本地/远程 CLI 入口
@@ -42,7 +43,7 @@ snow-agent
 └── agent                chat | run | session（未来 Snow 自有 Agent）
 ```
 
-当前可用子树为 `help`、`init`、`host`（add|list|show|test|remove）、`command`（add|list|show|check|run|remove）、`exec`、`delegate`（submit|targets）、`task`（list|show|cancel|resume|report）、`daemon`（start|stop|status）与内部 RPC 入口 `_rpc`；其余顶层命令调用即返回 `not_available`。
+当前可用子树为 `help`、`init`、`skill`、`host`（add|list|show|test|remove）、`command`（add|list|show|check|run|remove）、`exec`、`delegate`（submit|targets）、`task`（list|show|cancel|resume|report）、`daemon`（start|stop|status）与内部 RPC 入口 `_rpc`；其余顶层命令调用即返回 `not_available`。
 
 ## 3. 任意 Agent 仅通过 help 即可自主操作
 
@@ -186,7 +187,7 @@ SIDE EFFECTS
   Writes the command entry to the user-level configuration file.
 ```
 
-`snow-agent help command add --format json` 从同一份命令声明生成结构化对象，包括参数类型、必填与默认值、alias、结果字段、错误码、示例及版本。**JSON Help 是可选增强，文本 Help 是最低保障**。不要要求 Agent 必须先安装某个 Snow Skill。
+`snow-agent help command add --format json` 从同一份命令声明生成结构化对象，包括参数类型、必填与默认值、alias、结果字段、错误码、示例及版本。**JSON Help 是可选增强，文本 Help 是最低保障**。不要要求 Agent 必须先安装某个 Snow Skill；`snow-agent skill` 仅作为可选发现辅助。
 
 ## 9. Job Scheduler：复用 Host/Command，而非每次重复配置（规划中）
 
