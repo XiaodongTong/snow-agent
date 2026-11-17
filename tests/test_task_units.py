@@ -140,147 +140,72 @@ def test_report_idempotency_and_conflict(snow_config: Path) -> None:
 
 
 def test_stage_prompts_are_thin_and_plan_first(tmp_path: Path) -> None:
-    task_dir = tmp_path / "task"
-    (task_dir / "products").mkdir(parents=True)
-    input_path = task_dir / "input.md"
-    input_path.write_text("# plan\n", encoding="utf-8")
-    cli = ["snow-agent"]
+    task_dir = tmp_path / "task with spaces"
+    cli = ["/path with spaces/python", "-m", "snow_agent"]
     implement = task_contract.build_implement_prompt(
-        task_id="t-1",
-        input_path=input_path,
-        task_dir=task_dir,
-        cli_argv=cli,
+        task_id="t-1", input_path=task_dir / "input.md", task_dir=task_dir, cli_argv=cli,
     )
-    assert implement.startswith("本轮要做的事：")
-    assert "在当前项目里实现并自验，然后上报 implemented。" in implement
-    assert "原始方案（只读）" in implement
-    assert str(input_path) in implement
-    assert "plan-adjustments.md" in implement
-    assert str(task_dir / "products" / "plan-adjustments.md") not in implement
-    assert implement.count(str(task_dir)) == 2
-    assert "项目根" not in implement
-    assert "## 仓库" not in implement
-    assert implement.count("task report t-1 --stage implemented") == 1
-    assert "结束本轮前必须完成" not in implement
-    assert "你是被 Snow 委派" not in implement
-    assert len(implement) < 1200
-
-    commit = task_contract.build_commit_prompt(
-        task_id="t-1", task_dir=task_dir, cli_argv=cli
-    )
-    assert commit.startswith("本轮进入提交阶段：")
-    assert "提交阶段" in commit.splitlines()[0]
-    assert "products/commit-message.txt" in commit
-    assert "products/committed.json" in commit
-    assert commit.count("task report t-1 --stage committed") == 1
-    assert len(commit) < 800
-
-    missing = task_contract.build_missing_report_prompt(
-        task_id="t-1",
-        stage="implemented",
-        task_dir=task_dir,
-        cli_argv=cli,
-    )
-    assert missing.startswith("本轮要做的事：")
-    assert "未收到" in missing
-    assert missing.count("task report t-1 --stage implemented") == 1
-    assert len(missing) < 500
-
-    repair = task_contract.build_repair_prompt(
-        task_id="t-1",
-        task_dir=task_dir,
-        failure={"code": "validation_failed"},
-        cli_argv=cli,
-    )
-    assert repair.startswith("本轮要做的事：")
-    assert "独立验证未通过" in repair
-    assert str(task_dir / "products" / "implemented.json") in repair
-    assert len(repair) < 500
+    assert implement.startswith("Goal: Complete the plan")
+    for requirement in ("current code", "goals", "acceptance criteria", "self-tests",
+                        "original plan file", "harnesses", "tests, docs and instructions"):
+        assert requirement in implement
+    commit = task_contract.build_commit_prompt(task_id="t-1", task_dir=task_dir, cli_argv=cli)
+    assert "accurate commit message" in commit
+    assert "Do not modify code or the original plan file" in commit
+    for stage in ("implemented", "committed"):
+        missing = task_contract.build_missing_report_prompt(
+            task_id="t-1", stage=stage, task_dir=task_dir, cli_argv=cli,
+        )
+        assert "Do not repeat completed work" in missing
+        assert ("pass self-tests" in missing) == (stage == "implemented")
+        assert ("Do not modify code" in missing) == (stage == "committed")
+        assert (str(task_dir / "input.md") in missing) == (stage == "implemented")
+        for prompt in (implement, commit, missing):
+            assert "task report --help" in prompt
+            assert "Do not run git commit" in prompt
+            assert "'/path with spaces/python'" in prompt
+            assert not any("\u4e00" <= c <= "\u9fff" for c in prompt)
+            for internal in ("schema_version", "products/", "commit.py", "parent", "token"):
+                assert internal not in prompt
+            assert len(prompt) < 1100
 
 
 # ---- evidence contract -----------------------------------------------------------
 
 
-def _snapshots(repo: Path, changed: list[str]) -> dict[str, task_git.RepoSnapshot]:
-    snapshot = task_git.snapshot_repo(repo)
-    return {str(repo): snapshot}
-
-
 def test_implemented_evidence_contract(tmp_path: Path) -> None:
     repo = make_repo(tmp_path / "repo")
-    (repo / "src").mkdir()
-    (repo / "src" / "a.py").write_text("print('a')\n", encoding="utf-8")
-    task_dir = tmp_path / "task"
-    (task_dir / "products").mkdir(parents=True)
-    (task_dir / "products" / "plan-adjustments.md").write_text("ok", encoding="utf-8")
-    snapshots = _snapshots(repo, ["src/a.py"])
+    (repo / "a.py").write_text("VALUE = 1\n", encoding="utf-8")
+    snapshots = {str(repo): task_git.snapshot_repo(repo)}
     base = {
-        "schema_version": 1,
-        "plan_adjustments_file": "products/plan-adjustments.md",
-        "changes": [{"repo": str(repo), "paths": ["src/a.py"]}],
-        "validation": [{"repo": str(repo), "argv": [sys.executable, "-c", "pass"]}],
+        "schema_version": 1, "summary": "Done", "plan_adjustments": "Reviewed; none",
+        "tests": "pytest passed", "tests_passed": True, "no_change": False,
+    }
+    assert task_contract.validate_implemented_evidence(base, snapshots=snapshots) == {
         "no_change": False,
     }
-    parsed = task_contract.validate_implemented_evidence(
-        dict(base), task_dir=task_dir, repo_paths=[str(repo)], snapshots=snapshots
-    )
-    assert parsed["no_change"] is False
-    # wrong change list
-    bad = dict(base, changes=[{"repo": str(repo), "paths": ["src/other.py"]}])
-    with pytest.raises(SnowError) as err:
-        task_contract.validate_implemented_evidence(
-            bad, task_dir=task_dir, repo_paths=[str(repo)], snapshots=snapshots
-        )
-    assert err.value.code == "change_list_mismatch"
-    # banned validation command
-    bad = dict(base, validation=[{"repo": str(repo), "argv": ["sudo", "rm", "-rf", "/"]}])
-    with pytest.raises(SnowError) as err:
-        task_contract.validate_implemented_evidence(
-            bad, task_dir=task_dir, repo_paths=[str(repo)], snapshots=snapshots
-        )
-    assert err.value.code == "invalid_validation_command"
-    # shell -c rejected
-    bad = dict(base, validation=[{"repo": str(repo), "argv": ["sh", "-c", "echo hi"]}])
-    with pytest.raises(SnowError):
-        task_contract.validate_implemented_evidence(
-            bad, task_dir=task_dir, repo_paths=[str(repo)], snapshots=snapshots
-        )
-    # missing adjustments file
-    bad = dict(base, plan_adjustments_file="products/missing.md")
-    with pytest.raises(SnowError):
-        task_contract.validate_implemented_evidence(
-            bad, task_dir=task_dir, repo_paths=[str(repo)], snapshots=snapshots
-        )
-    # no validation commands
-    bad = dict(base, validation=[])
-    with pytest.raises(SnowError):
-        task_contract.validate_implemented_evidence(
-            bad, task_dir=task_dir, repo_paths=[str(repo)], snapshots=snapshots
-        )
+    for key in base:
+        bad = {k: v for k, v in base.items() if k != key}
+        with pytest.raises(SnowError) as err:
+            task_contract.validate_implemented_evidence(bad, snapshots=snapshots)
+        assert err.value.next_steps
+    for bad in (dict(base, tests_passed=False), dict(base, tests_passed=1),
+                dict(base, summary=" "), dict(base, no_change=True),
+                dict(base, schema_version=True)):
+        with pytest.raises(SnowError):
+            task_contract.validate_implemented_evidence(bad, snapshots=snapshots)
 
 
-def test_committed_evidence_contract(tmp_path: Path) -> None:
-    recorded = {"/repo": {"parent": "p" * 40, "head": "h" * 40}}
-    ok = {
-        "schema_version": 1,
-        "commits": [{"repo": "/repo", "parent": "p" * 40, "head": "h" * 40}],
-    }
-    task_contract.validate_committed_evidence(
-        ok, repo_paths=["/repo"], recorded_commits=recorded, no_change=False
-    )
-    wrong = {
-        "schema_version": 1,
-        "commits": [{"repo": "/repo", "parent": "p" * 40, "head": "x" * 40}],
-    }
-    with pytest.raises(SnowError) as err:
-        task_contract.validate_committed_evidence(
-            wrong, repo_paths=["/repo"], recorded_commits=recorded, no_change=False
-        )
-    assert err.value.code == "commit_hash_mismatch"
-    no_change = {"schema_version": 1, "no_change": True}
-    task_contract.validate_committed_evidence(
-        no_change, repo_paths=["/repo"], recorded_commits={}, no_change=True
-    )
+def test_committed_evidence_contract() -> None:
+    assert task_contract.validate_committed_evidence({
+        "schema_version": 1, "commit_message": "feat: complete plan\n\nDetails",
+    }).startswith("feat:")
+    for bad in ({"schema_version": 1}, {"schema_version": 1, "commit_message": " "},
+                {"schema_version": 1, "commit_message": "x" * (65536 + 1)},
+                {"schema_version": 1, "commit_message": "bad\x00message"}):
+        with pytest.raises(SnowError) as err:
+            task_contract.validate_committed_evidence(bad)
+        assert err.value.next_steps
 
 
 # ---- git boundary -----------------------------------------------------------------
@@ -731,3 +656,23 @@ def test_dev_checkout_detection(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(delegation.importlib.metadata, "distribution", raise_missing)
     assert delegation.dev_checkout() is True
+
+
+@pytest.mark.parametrize("leader_start, expected", [(None, True), ("recycled-pid", False)])
+def test_recovery_observes_remaining_group_without_adopting_recycled_pid(
+    snow_config, monkeypatch, leader_start, expected,
+):
+    store = TaskStore()
+    store.init()
+    task = store.create_task(
+        project_key="/p", agent="codex", workflow="code-change", input_path="i",
+        input_sha256="a", idempotency_key="identity", fingerprint="identity",
+    )
+    store.set_stage(task["task_id"], "implement")
+    attempt = store.create_attempt(task["task_id"], "implement", "start")
+    store.update_attempt(attempt["attempt_id"], agent_pid=1234, agent_started_at="original")
+    monkeypatch.setattr(delegation, "process_alive", lambda *args: False)
+    monkeypatch.setattr(delegation, "process_start_time", lambda pid: leader_start)
+    monkeypatch.setattr(delegation, "group_alive", lambda pid: True)
+    _, alive = delegation.attempt_agent_alive(store, store.get_task(task["task_id"]))
+    assert alive is expected

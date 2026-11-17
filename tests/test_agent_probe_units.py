@@ -371,6 +371,7 @@ def test_zcode_ping_failure_fails(
     _zcode_home(tmp_path, monkeypatch, plan=_available_plan())
     _probe_config(tmp_path, monkeypatch, ZCODE_ENV, {"ping": "fail"})
     result = probe_target("zcode")
+    json.dumps(result.to_dict())  # Failure details must survive CLI/RPC serialization.
     assert result.available is False
     assert "credentials expired" in (result.unavailable_reason or "")
     assert _check(result, "ping")["result"] == "fail"

@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from . import agent_adapters, task_contract, task_git
+from . import agent_adapters, task_contract, task_git, task_ipc
 from .errors import SnowError
 from .task_store import (
     STAGES,
@@ -27,7 +27,7 @@ from .task_store import (
     parse_iso,
     sha256_hex,
 )
-from .util import process_alive
+from .util import group_alive, process_alive, process_start_time
 
 WORKFLOW = "code-change"
 STAGE_DEADLINE_S = 3600.0
@@ -38,8 +38,7 @@ POLL_INTERVAL_S = 1.0
 _STAGE_HINTS = {
     "preflight": "Waiting for project preflight (git baselines, workspace ownership).",
     "implement": "The agent is calibrating the plan and implementing; stage report pending.",
-    "validate": "Snow is independently running the reported validation commands.",
-    "commit": "The agent is preparing the commit through the controlled script.",
+    "commit": "The agent is reporting a commit message for Snow to commit.",
     "finalize": "Snow is verifying commits and workspace state before completion.",
 }
 
@@ -183,21 +182,21 @@ def _session_view(store: TaskStore, task: dict[str, Any]) -> dict[str, Any] | No
 
 
 def _validation_view(store: TaskStore, task_id: str) -> list[dict[str, Any]]:
-    steps = store.steps_for(task_id)
-    commands: dict[int, dict[str, Any]] = {}
-    for step in steps:
-        if step["kind"] == "validation_run":
-            commands[step["id"]] = step["detail"]
-        elif step["kind"] == "validation_result" and step["detail"].get("run_id") in commands:
-            run = commands[step["detail"]["run_id"]]
-            run.update(
-                {
-                    "exit_code": step["detail"].get("exit_code"),
-                    "summary": step["detail"].get("summary"),
-                    "status": "passed" if step["detail"].get("exit_code") == 0 else "failed",
-                }
-            )
-    return [commands[key] for key in sorted(commands)]
+    report = store.latest_report(task_id, "implemented")
+    if report is None:
+        return []
+    try:
+        data = task_contract.read_evidence_file(Path(report["evidence_path"]))
+    except SnowError:
+        return []
+    if data.get("tests_passed") is True:
+        return [{"source": "agent", "status": "passed", "summary": data.get("tests")}]
+    # Historical independent-test records remain readable.
+    return [
+        {**step["detail"], "source": "snow",
+         "status": "passed" if step["detail"].get("exit_code") == 0 else "failed"}
+        for step in store.steps_for(task_id, kind="validation_result")
+    ]
 
 
 def _commits_view(store: TaskStore, task_id: str) -> list[dict[str, Any]]:
@@ -308,6 +307,7 @@ def _adjustments_view(store: TaskStore, task: dict[str, Any]) -> dict[str, Any] 
     except (OSError, json.JSONDecodeError):
         return None
     return {
+        "summary": data.get("plan_adjustments"),
         "file": data.get("plan_adjustments_file"),
         "no_change": data.get("no_change"),
     }
@@ -401,7 +401,11 @@ def attempt_agent_alive(
     active = store.active_attempt(task["task_id"], task["stage"])
     if active is None:
         return None, False
-    return active, process_alive(active.get("agent_pid"), active.get("agent_started_at"))
+    pid = active.get("agent_pid")
+    return active, bool(pid) and (
+        process_alive(pid, active.get("agent_started_at"))
+        or (process_start_time(pid) is None and group_alive(int(pid)))
+    )
 
 
 def _missing_report_budget_left(store: TaskStore, task: dict[str, Any], stage: str) -> bool:
@@ -455,6 +459,8 @@ def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict
     effective_store = store or TaskStore()
     task_id = task["task_id"]
     stage = task["stage"]
+    if stage == "validate":
+        stage = "commit" if task_ipc.implementation_ready(effective_store, task_id) else "implement"
     if stage not in STAGES:
         return {"action": "blocked", "reason": f"unknown stage {stage!r}"}
 
@@ -472,12 +478,12 @@ def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict
         if stage == "preflight":
             return {"action": "requeue", "stage": "preflight", "reason": "preflight is idempotent"}
         if stage == "implement":
-            if effective_store.latest_report(task_id, "implemented") is not None:
+            if task_ipc.implementation_ready(effective_store, task_id):
                 return {
                     "action": "requeue",
-                    "stage": "validate",
+                    "stage": "commit",
                     "reason": "implementation report is persisted; continue with"
-                    " independent validation",
+                    " the commit stage",
                 }
             if not effective_store.attempts_for(task_id, "implement"):
                 return {
@@ -499,8 +505,6 @@ def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict
                 "reason": "missing_report",
                 "detail": {"stage": "implement", "session": task.get("session_id")},
             }
-        if stage == "validate":
-            return {"action": "requeue", "stage": "validate", "reason": "validation is Snow-side"}
         if stage == "commit":
             if effective_store.latest_report(task_id, "committed") is not None:
                 return {
@@ -563,37 +567,21 @@ def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict
                 " resume again for verification.",
             ),
         }
-    if stage == "validate":
-        if task.get("blocked_reason") == "validation_failed":
-            return {
-                "action": "requeue",
-                "stage": "implement",
-                "reason": "repair round in the same session after the reported"
-                " validation failure",
-            }
-        return {"action": "requeue", "stage": "validate", "reason": "validation is Snow-side"}
     if stage == "finalize":
         if task.get("blocked_reason") in ("commit_hash_mismatch", "invalid_evidence"):
             return {
                 "action": "requeue",
                 "stage": "commit",
                 "reason": "the committed report does not match Snow's records;"
-                " resume the same session to re-report the verified hashes"
+                " resume the same session to report the commit message"
                 " (the controlled commit is idempotent)",
             }
         return {"action": "requeue", "stage": "finalize", "reason": "finalize is Snow-side"}
     if stage == "preflight":
         return {"action": "requeue", "stage": "preflight", "reason": "preflight is idempotent"}
     if stage == "implement":
-        if task.get("blocked_reason") == "validation_failed":
-            return {
-                "action": "requeue",
-                "stage": "implement",
-                "reason": "repair round in the same session after the reported"
-                " failure",
-            }
-        if effective_store.latest_report(task_id, "implemented") is not None:
-            return {"action": "requeue", "stage": "validate", "reason": "report persisted"}
+        if task_ipc.implementation_ready(effective_store, task_id):
+            return {"action": "requeue", "stage": "commit", "reason": "report persisted"}
         if task.get("session_id"):
             return {
                 "action": "requeue",

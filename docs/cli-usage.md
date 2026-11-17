@@ -1,6 +1,6 @@
 # snow-agent 使用指南
 
-snow-agent 在本地或已注册的 SSH 设备上执行命令，复用目标机用户的登录态；跨设备时把开发方案提交给项目所在设备的原生编码 Agent（Codex / OpenCode / Claude Code / Antigravity CLI / ZCode / Cursor）持久执行：同项目任务串行排队，Agent 独立实现，Snow 独立验证并受控提交 Git。
+snow-agent 在本地或已注册的 SSH 设备上执行命令，复用目标机用户的登录态；跨设备时把开发方案提交给项目所在设备的原生编码 Agent（Codex / OpenCode / Claude Code / Antigravity CLI / ZCode / Cursor）持久执行：同项目任务串行排队，Agent 独立实现并自测，通过 CLI 受控提交 Git。
 
 所有命令都有离线分层 `--help`，`--json` 输出机器可读结果。本指南按工作流展开：先跑通命令，再看字段和错误处理。
 
@@ -63,7 +63,7 @@ snow-agent command run meishi -- unread            # 按注册配置执行
 
 ## 委派：把开发方案交给原生 Agent 持久执行
 
-委派把一份方案（plan）变成执行设备上的持久任务：原生 Agent（Codex / OpenCode / Claude Code / Antigravity CLI / ZCode / Cursor）在独立会话中校准并实现，Snow 独立运行验证命令，再由同一会话通过受控脚本提交 Git，全程不依赖调用方在线。
+委派把一份方案（plan）变成执行设备上的持久任务：原生 Agent（Codex / OpenCode / Claude Code / Antigravity CLI / ZCode / Cursor）在独立会话中校准方案、实现并自测，再由同一会话上报 commit message，通过 CLI 提交 Git，全程不依赖调用方在线。
 
 ### 1. 启动调度并确认目标可用
 
@@ -124,11 +124,11 @@ snow-agent task show t-0000000000000000 --json     # 单任务全景
 | 字段 | 含义 |
 | --- | --- |
 | `state` | `queued` / `running` / `blocked` / `unknown` / `completed` / `cancelled` |
-| `stage` | `preflight` → `implement` → `validate` → `commit` → `finalize` |
+| `stage` | `preflight` → `implement` → `commit` → `finalize` |
 | `queue_position` / `blocked_by` | 项目内排队位置 / 挡住本任务的更早任务 |
 | `session` | 原生 Agent 会话 ID、所在设备与按目标给出的查看指引（codex 用 `codex resume <id>`，opencode 用 `opencode export <id>`，claude-code 用 `claude --resume <id>`，antigravity 的会话存于执行设备 `~/.gemini/antigravity-cli/conversations/`，zcode 用 `node <zcode.cjs> --resume <id>` 且会话数据在执行设备 `~/.zcode/cli/db/db.sqlite` 与 `~/.zcode/cli/log/` JSONL，cursor 用 `agent --resume <id>` / `cursor-agent`） |
 | `plan_adjustments` | 方案校准记录（Agent 对照最新源码的调整说明；`no_change` 标记无需改码） |
-| `validation` | Snow 独立运行的验证命令、退出码与输出摘要 |
+| `validation` | Agent 上报的自测结论（`source: agent`、`status: passed`、`summary`） |
 | `commits` | 每个仓库的 parent → head 提交哈希；无变更时记录 `no_change` |
 | `error` / `next_steps` | 阻塞原因与下一步建议 |
 
@@ -142,14 +142,34 @@ snow-agent task resume t-...    # 核实事实（进程/上报/Git）后从确�
 ```
 
 - **取消**：运行中取消会先停止 Agent 并确认写入停止；工作区留有未提交变更时任务转为 `blocked`（`cancel_residual_changes`），人工处理后 `resume` 完成收尾——Snow 不会自动清理、回滚或提交残留。
-- **恢复**：`resume` 先核实再续接，不重复已完成的实现或提交。典型场景：验证失败（`validation_failed`）→ 修复后 `resume` 进入同一会话的修复轮；上报哈希不匹配 → `resume` 续接补报真实哈希（受控提交幂等，不会二次提交）；进程崩溃 → 自动恢复或 `resume` 核实后继续。`queued/running/completed/cancelled` 状态不能 resume。
-- **变更清单**：受控提交要求声明的变更与实际 Git 变更完全一致；Agent 自验产生的未跟踪文件（如跑 pytest 留下的 `__pycache__`）会以 `change_list_mismatch` 阻塞，建议在项目仓库配置忽略规则（`.gitignore`），清理后 `resume` 即可完成。
+- **恢复**：`resume` 先核实进程、上报与 Git 再续接同一会话。Agent 自测失败或进程失败时，解决原因后恢复实现；Git hook 或多仓库提交失败时，修复原因后恢复上报，已完成的仓库不会重复提交。缺少已持久化的原生会话句柄时，恢复返回 `resume_not_ready`（`no_session_to_resume`）。`queued/running/completed/cancelled` 状态不能 resume。
+- **工作区一致性**：实现上报自动记录实际变更与候选树；提交时必须保持内容、HEAD、分支与仓库身份一致。自测产生的临时文件应按项目规则忽略或处理后再报，实现上报的 `no_change` 必须与实际 Git 状态一致。
 
 正常轮次结束但 Agent 漏报时，Snow 自动续接**同一会话**补报，每阶段连续自动补报最多 2 次；超限或真实失败转 `blocked` 并说明原因。同项目任务严格按提交顺序串行，前序任务未完成（含 blocked/unknown）时后续保持排队并展示 `blocked_by`；不同项目并行，重叠仓库不并发写入。
 
-### 5. 阶段上报（由 Snow 注入，无需手动调用）
+### 5. 阶段上报（由执行 Agent 调用）
 
-Agent 的 `implemented` / `committed` 两阶段上报通过 `snow-agent task report TASK_ID --stage ... --evidence-file ...` 完成，该命令只在接受注入环境（`SNOW_TASK_SOCKET` / `SNOW_REPORT_TOKEN`）的任务轮次内有效，授权绑定任务、轮次与阶段，落盘先于回执、同轮次幂等。日常发起者不调用它。
+提示词以英文提供目标、研发要求和上报入口。Agent 先运行 `snow-agent task report --help` 获取字段与示例；帮助离线可用。实现前必须对照当前代码审视方案，保持目标和验收标准，按代码现状调整实施细节；实现中自测通过，并同步相关测试、文档和指令等 harness，不修改原方案，不自行运行 `git commit`。
+
+命令为 `snow-agent task report TASK_ID --stage implemented|committed --evidence-file FILE`，只在当前任务轮次环境中有效。`SNOW_TASK_ID` 是任务标识，`SNOW_TASK_DIR` 是绝对任务目录；报告文件须在该目录内，为 UTF-8 JSON，最大 256 KiB。授权绑定任务、轮次和阶段；校验与阶段动作成功并持久化后才返回 `accepted`。报错会指明缺失或不符内容及修复建议，可在当轮修正后重报。
+
+实现阶段报告示例：
+
+```json
+{"schema_version":1,"summary":"已完成方案","plan_adjustments":"已对照当前代码审视，无需调整","tests":"pytest 全部通过","tests_passed":true,"no_change":false}
+```
+
+`summary`、`plan_adjustments` 和 `tests` 必须为非空文本，`tests` 说明执行过的自测及结果，`tests_passed` 必须为 `true`，`no_change` 为布尔值且与全部仓库实际状态一致。CLI 自动采集仓库变更并记录提交依据，通过后直接进入 `commit` 阶段。`task show.validation` 展示 Agent 的自测陈述及来源。
+
+提交阶段报告示例：
+
+```json
+{"schema_version":1,"commit_message":"feat: 完成方案要求"}
+```
+
+`commit_message` 必须为非空文本，最大 64 KiB，准确概括当前改动；这一阶段不再改代码或原方案。CLI 校验工作区与已接收的实现一致后直接提交并记录哈希。无变更任务仍需说明结果，不创建空提交。相同报告重复调用返回同一回执，已接收轮次不接受不同内容；多仓库部分提交失败后重报会核对并跳过已提交仓库。
+
+升级后既有任务和历史记录保留。已完成旧流程校验的任务可复用其 Git 快照继续提交；尚未取得有效快照的任务续接实现轮，由 Agent 按当前帮助完成上报。
 
 ## Daemon 管理
 

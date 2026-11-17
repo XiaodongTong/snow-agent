@@ -649,9 +649,10 @@ DELEGATE = CommandDecl(
     usage="snow-agent delegate SUBCOMMAND [OPTIONS]",
     details=(
         "Delegation runs a plan through the fixed code-change workflow on the"
-        " device that owns the project: an independent agent session implements,"
-        " Snow independently validates, the same session commits through a"
-        " controlled script. Delivered targets are codex, opencode, claude-code,"
+        " device that owns the project: an independent agent session implements and"
+        " self-tests, then reports through the CLI. The same session reports a commit"
+        " message and the CLI validates Git state and commits. Delivered targets are codex,"
+        " opencode, claude-code,"
         " antigravity, zcode and cursor; only targets passing the current device's"
         " checks are listed."
     ),
@@ -668,7 +669,7 @@ DELEGATE_SUBMIT = _leaf(
         "The plan file is read on the calling machine, transferred as an immutable"
         " UTF-8 snapshot (max 256 KiB) and executed on the device that owns the"
         " project directory (--host, default local). Submission returns a task id"
-        " immediately; the queue, agent rounds, validation and commits continue on"
+        " immediately; the queue, agent rounds, reports and commits continue on"
         " the execution device without the caller staying online. --workflow"
         " defaults to the only built-in flow, code-change. The daemon must be"
         " running on the execution device."
@@ -869,11 +870,30 @@ TASK_REPORT = _leaf(
     summary="Stage report used by the delegated agent (task environment only).",
     usage="snow-agent task report TASK_ID --stage implemented|committed --evidence-file FILE",
     details=(
-        "Internal contract endpoint invoked from the prompt Snow injects into the"
-        " agent round. It authenticates with the task environment variables"
-        " (SNOW_TASK_SOCKET / SNOW_REPORT_TOKEN), accepts only the current round"
-        " and stage, persists the evidence before answering and is idempotent per"
-        " round. Not a caller-facing remote interface."
+        "Run inside the active delegated task environment. TASK_ID is available as "
+        "$SNOW_TASK_ID; $SNOW_TASK_DIR is the absolute task directory. Write a UTF-8 JSON "
+        "object (at most 256 KiB) inside that directory and pass its absolute path. "
+        "The CLI validates the report and Git state before returning accepted. "
+        "On error, correct the indicated fields or workspace and retry in the same round.\n\n"
+        "IMPLEMENTED (implementation round): schema_version: 1; summary: non-empty text "
+        "describing the result; plan_adjustments: non-empty text describing review against "
+        "current code and any implementation adjustments (say none if unnecessary); "
+        "tests: non-empty text describing self-tests run and results; tests_passed: true; "
+        "no_change: boolean, true exactly when all project repositories have no changes. "
+        "Complete the plan, pass self-tests and update relevant tests/docs/instructions "
+        "before reporting. Preserve plan goals, acceptance criteria and original file. "
+        "Snow captures changed files and Git trees automatically. Successful reporting "
+        "authorizes the commit stage.\n\n"
+        "COMMITTED (commit round): schema_version: 1; commit_message: non-empty UTF-8 "
+        "text, at most 64 KiB, accurately summarizing the current changes. Do not modify "
+        "code or the plan. Reporting immediately commits the accepted implementation in "
+        "each changed repository; the CLI records hashes automatically. For no-change "
+        "tasks supply a message explaining the outcome; no empty commit is created. "
+        "Do not run git commit yourself. Workspace content, HEAD and branch must still "
+        "match the accepted implementation. A failed multi-repository report may have "
+        "committed earlier repositories: fix the error and retry; completed repositories "
+        "are checked and skipped. Identical accepted reports return the same receipt; "
+        "different content in an already accepted round is rejected."
     ),
     arguments=(ArgDecl(name="TASK_ID", help="Task id."),),
     options=(
@@ -886,8 +906,17 @@ TASK_REPORT = _leaf(
         ),
     ),
     examples=(
-        "snow-agent task report t-0000000000000000 --stage implemented"
-        " --evidence-file /path/tasks/t-.../products/implemented.json",
+        "mkdir -p \"$SNOW_TASK_DIR/products\"",
+        "printf '%s\\n' '{\"schema_version\":1,\"summary\":\"Implemented the plan\","
+        "\"plan_adjustments\":\"Reviewed current code; none needed\","
+        "\"tests\":\"pytest: all passed\",\"tests_passed\":true,\"no_change\":false}'"
+        " > \"$SNOW_TASK_DIR/products/implemented.json\"",
+        'snow-agent task report "$SNOW_TASK_ID" --stage implemented'
+        ' --evidence-file "$SNOW_TASK_DIR/products/implemented.json"',
+        "printf '%s\\n' '{\"schema_version\":1,\"commit_message\":\"feat: implement the plan\"}'"
+        " > \"$SNOW_TASK_DIR/products/committed.json\"",
+        'snow-agent task report "$SNOW_TASK_ID" --stage committed'
+        ' --evidence-file "$SNOW_TASK_DIR/products/committed.json"',
     ),
     output="stdout: acceptance receipt; --json: {schema_version, ok, status, receipt_id}.",
     errors=(
@@ -896,9 +925,14 @@ TASK_REPORT = _leaf(
         ("stale_attempt", "The token or round no longer matches."),
         ("invalid_stage", "The stage cannot be reported in this round."),
         ("report_conflict", "A different report for this round already exists."),
-        ("invalid_evidence", "The evidence file fails its contract."),
+        ("invalid_evidence", "Fix the named missing/invalid evidence field and retry."),
+        ("change_list_mismatch", "no_change disagrees with actual Git changes."),
+        ("commit_precondition_failed", "Workspace or HEAD changed since acceptance."),
+        ("repository_set_changed", "The project repository set changed."),
+        ("git_failed", "A Git operation or hook failed; fix it and retry."),
     ),
-    side_effects="Persists one stage report and its evidence on the execution device.",
+    side_effects=("Persists accepted evidence; committed reports stage and commit the accepted "
+                  "changes on the execution device before returning success."),
     next_steps=("snow-agent task show TASK_ID",),
 )
 

@@ -38,10 +38,10 @@ def test_missing_report_auto_resume_same_session(harness, tmp_path: Path) -> Non
     matrix.missing_report_auto_resume_same_session(harness, tmp_path)
 
 
-def test_commit_missing_report_recovers_without_second_commit(
+def test_duplicate_commit_report_does_not_commit_twice(
     harness, tmp_path: Path
 ) -> None:
-    matrix.commit_missing_report_recovers_without_second_commit(harness, tmp_path)
+    matrix.duplicate_commit_report_does_not_commit_twice(harness, tmp_path)
 
 
 def test_late_report_within_grace_is_accepted(harness, tmp_path: Path) -> None:
@@ -78,16 +78,16 @@ def test_cancel_running_stops_process_group(harness, tmp_path: Path) -> None:
     matrix.cancel_running_stops_process_group(harness, tmp_path)
 
 
-def test_validation_failure_blocks_then_repair_resumes(harness, tmp_path: Path) -> None:
-    matrix.validation_failure_blocks_then_repair_resumes(harness, tmp_path)
+def test_agent_self_test_failure_blocks_then_resumes(harness, tmp_path: Path) -> None:
+    matrix.agent_self_test_failure_blocks_then_resumes(harness, tmp_path)
 
 
 def test_no_change_task_completes_without_commit(harness, tmp_path: Path) -> None:
     matrix.no_change_task_completes_without_commit(harness, tmp_path)
 
 
-def test_wrong_commit_hash_report_blocked(harness, tmp_path: Path) -> None:
-    matrix.wrong_commit_hash_report_blocked(harness, tmp_path)
+def test_invalid_commit_report_corrected_in_same_round(harness, tmp_path: Path) -> None:
+    matrix.invalid_commit_report_corrected_in_same_round(harness, tmp_path)
 
 
 def test_multi_repo_partial_commit_failure_resumes(harness, tmp_path: Path) -> None:
@@ -104,3 +104,11 @@ def test_plan_secret_stays_out_of_logs_store_and_show(harness, tmp_path: Path) -
 
 def test_submit_requires_daemon(snow_config: Path, fake_agy_bin: Path) -> None:
     matrix.submit_requires_daemon(snow_config, "antigravity")
+
+
+def test_invalid_implementation_report_corrected_in_same_round(harness, tmp_path: Path) -> None:
+    matrix.invalid_implementation_report_corrected_in_same_round(harness, tmp_path)
+
+
+def test_missing_commit_report_resumes_same_session(harness, tmp_path: Path) -> None:
+    matrix.missing_commit_report_resumes_same_session(harness, tmp_path)

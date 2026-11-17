@@ -1,7 +1,7 @@
 """Task worker: one process per active task, owning the agent process group.
 
 The worker claims a task from the queue, holds the project/repository locks,
-drives the fixed code-change stages (preflight, implement, validate, commit,
+drives the fixed code-change stages (preflight, implement, commit,
 finalize) and records every transition in the task store. Daemon restarts do
 not touch workers; a dead worker's task is re-verified and requeued by the
 daemon, and the next worker re-attaches to a still-running agent round.
@@ -23,7 +23,7 @@ from typing import Any
 from ..core import agent_adapters, delegation, task_contract, task_git, task_ipc
 from ..core.errors import SnowError
 from ..core.task_store import TaskStore, parse_iso, sha256_hex
-from ..core.util import group_alive, process_alive, process_start_time
+from ..core.util import group_alive, process_start_time
 
 POLL_S = 0.5
 LOCK_RETRY_DELAY_S = 5.0
@@ -211,13 +211,19 @@ class Worker:
                 elif stage == "implement":
                     next_stage = self._run_implement(task)
                 elif stage == "validate":
-                    next_stage = self._run_validate(task)
+                    # Resume persisted tasks from older installations without
+                    # changing stored rows or running external test commands.
+                    next_stage = (
+                        "commit" if task_ipc.implementation_ready(self.store, self.task_id)
+                        else "implement"
+                    )
                 elif stage == "commit":
                     next_stage = self._run_commit(task)
                 elif stage == "finalize":
-                    self._run_finalize(task)
-                    print(f"[worker] {self.task_id} completed", flush=True)
-                    return 0
+                    next_stage = self._run_finalize(task)
+                    if next_stage is None:
+                        print(f"[worker] {self.task_id} completed", flush=True)
+                        return 0
                 else:
                     raise StageBlocked("unknown_stage", {"stage": stage})
                 if next_stage is None:
@@ -322,6 +328,7 @@ class Worker:
     def _agent_env(self, attempt: dict[str, Any], token: str) -> dict[str, str]:
         return {
             "SNOW_TASK_ID": self.task_id,
+            "SNOW_TASK_DIR": str(self.store.task_dir(self.task_id)),
             "SNOW_ATTEMPT_ID": attempt["attempt_id"],
             "SNOW_TASK_SOCKET": str(self.store.socket_path(self.task_id)),
             "SNOW_REPORT_TOKEN": token,
@@ -349,10 +356,8 @@ class Worker:
         automatic continuation rounds are created as ``missing_report``.
         """
         self._check_cancel()
-        active = self.store.active_attempt(self.task_id, stage)
-        if active is not None and process_alive(
-            active.get("agent_pid"), active.get("agent_started_at")
-        ):
+        active, agent_alive = delegation.attempt_agent_alive(self.store, task)
+        if active is not None and agent_alive:
             print(
                 f"[worker] {self.task_id} adopting live {stage} round"
                 f" (pgid {active['agent_pid']})",
@@ -365,7 +370,7 @@ class Worker:
         if authorized and not prior:
             kind = "start"
         elif authorized and prior:
-            kind = "repair" if task.get("blocked_reason") == "validation_failed" else "resume"
+            kind = "resume"
         else:
             kind = "missing_report"
         print(
@@ -373,7 +378,7 @@ class Worker:
         )
         token = secrets.token_hex(16)
         deadline = self.store.stage_deadline(self.task_id, stage)
-        if deadline is None or kind in ("start", "resume", "repair"):
+        if deadline is None or kind in ("start", "resume"):
             deadline = delegation.stage_deadline_iso()
             if prior:
                 self.store.refresh_stage_deadline(self.task_id, stage, deadline)
@@ -386,7 +391,6 @@ class Worker:
         )
         if task.get("resume_granted"):
             self.store.update_task(self.task_id, resume_granted=0)
-        task_contract.write_commit_script(self.store.task_dir(self.task_id))
         spec = agent_adapters.AgentStartSpec(
             cwd=Path(task["project_key"]),
             task_dir=self.store.task_dir(self.task_id),
@@ -487,18 +491,11 @@ class Worker:
                 delegation.MAX_MISSING_REPORTS
             ):
                 raise StageBlocked("missing_report", {"stage": stage})
-            known = None
-            if report_stage == "committed":
-                known = [
-                    {"repo": repo, "head": record["head"]}
-                    for repo, record in self._recorded_commits().items()
-                ]
             prompt = task_contract.build_missing_report_prompt(
                 task_id=self.task_id,
                 stage=report_stage,
                 task_dir=task_dir,
                 cli_argv=cli,
-                known_commits=known,
             )
             authorized = False  # automatic continuation rounds only
             task = self.store.get_task(self.task_id)
@@ -530,12 +527,6 @@ class Worker:
                 for repo in repos
             ],
         )
-        products = self.store.task_dir(self.task_id) / "products"
-        products.mkdir(parents=True, exist_ok=True)
-        (products / "repos.txt").write_text(
-            "".join(f"{repo.repo_path}\n" for repo in repos),
-            encoding="utf-8",
-        )
         self.store.add_step(
             self.task_id,
             "preflight",
@@ -546,31 +537,20 @@ class Worker:
 
     def _run_implement(self, task: dict[str, Any]) -> str | None:
         self._ensure_ipc()
-        if (
-            self.store.latest_report(self.task_id, "implemented") is not None
-            and not task.get("resume_granted")
-        ):
-            return "validate"
+        _, agent_alive = delegation.attempt_agent_alive(self.store, task)
+        if task_ipc.implementation_ready(self.store, self.task_id) and not agent_alive:
+            return "commit"
         task_dir = self.store.task_dir(self.task_id)
         cli = delegation.cli_invocation()
         prior = self.store.attempts_for(self.task_id, "implement")
-        if prior and task.get("blocked_reason") == "validation_failed":
-            failure_step = self.store.latest_step(self.task_id, kind="validation_failed")
-            prompt = task_contract.build_repair_prompt(
-                task_id=self.task_id,
-                task_dir=task_dir,
-                failure=(failure_step or {}).get("detail", {}),
-                cli_argv=cli,
-            )
-            authorized = True
-        elif prior:
+        if prior:
             prompt = task_contract.build_missing_report_prompt(
                 task_id=self.task_id,
                 stage="implemented",
                 task_dir=task_dir,
                 cli_argv=cli,
             )
-            authorized = not task.get("resume_granted")
+            authorized = bool(task.get("resume_granted"))
         else:
             prompt = task_contract.build_implement_prompt(
                 task_id=self.task_id,
@@ -586,86 +566,12 @@ class Worker:
             initial_prompt=prompt,
             initial_authorized=authorized,
         )
-        return "validate"
-
-    def _run_validate(self, task: dict[str, Any]) -> str | None:
-        report = self.store.latest_report(self.task_id, "implemented")
-        if report is None:
-            raise StageBlocked("missing_report", {"stage": "implement"})
-        data = task_contract.read_evidence_file(Path(report["evidence_path"]))
-        repos = self.store.repos_for(self.task_id)
-        repo_paths = [repo["repo_path"] for repo in repos]
-        snapshots = {
-            repo["repo_path"]: task_git.snapshot_repo(Path(repo["repo_path"])) for repo in repos
-        }
-        try:
-            parsed = task_contract.validate_implemented_evidence(
-                data,
-                task_dir=self.store.task_dir(self.task_id),
-                repo_paths=repo_paths,
-                snapshots=snapshots,
-            )
-        except SnowError as err:
-            raise StageBlocked(err.code, {"message": err.message, **err.details}) from err
-        failures: list[dict[str, Any]] = []
-        for entry in parsed["validation"]:
-            run = self.store.add_step(
-                self.task_id,
-                "validate",
-                "validation_run",
-                {"repo": entry["repo"], "argv": entry["argv"]},
-            )
-            result = task_git.run_validation_command(Path(entry["repo"]), entry["argv"])
-            self.store.add_step(
-                self.task_id,
-                "validate",
-                "validation_result",
-                {
-                    "run_id": run["id"],
-                    "repo": entry["repo"],
-                    "argv": entry["argv"],
-                    "exit_code": result["exit_code"],
-                    "summary": result["summary"],
-                },
-            )
-            if result["exit_code"] != 0:
-                failures.append(
-                    {
-                        "argv": entry["argv"],
-                        "exit_code": result["exit_code"],
-                        "summary": (result["summary"] or "")[-2000:],
-                    }
-                )
-        fresh = {
-            repo["repo_path"]: task_git.snapshot_repo(Path(repo["repo_path"])) for repo in repos
-        }
-        for repo_path, before in snapshots.items():
-            after = fresh[repo_path]
-            if (
-                before.head != after.head
-                or before.candidate_tree != after.candidate_tree
-                or before.changes != after.changes
-            ):
-                raise StageBlocked("validation_drift", {"repo": repo_path})
-        if failures:
-            self.store.add_step(
-                self.task_id, "validate", "validation_failed", {"failures": failures}
-            )
-            raise StageBlocked("validation_failed", {"failures": failures})
-        self.store.add_step(
-            self.task_id,
-            "validate",
-            "validated",
-            {"snapshots": [snapshots[repo].to_dict() for repo in repo_paths]},
-        )
         return "commit"
 
     def _run_commit(self, task: dict[str, Any]) -> str | None:
         self._ensure_ipc()
-        if (
-            self.store.latest_report(self.task_id, "committed") is not None
-            and not task.get("resume_granted")
-        ):
+        _, agent_alive = delegation.attempt_agent_alive(self.store, task)
+        if self.store.latest_report(self.task_id, "committed") is not None and not agent_alive:
             return "finalize"
         if not task.get("session_id"):
             raise StageBlocked("no_session_to_resume", {"stage": "commit"})
@@ -673,18 +579,13 @@ class Worker:
         task_dir = self.store.task_dir(self.task_id)
         prior = self.store.attempts_for(self.task_id, "commit")
         if prior:
-            known = [
-                {"repo": repo, "head": record["head"]}
-                for repo, record in self._recorded_commits().items()
-            ]
             prompt = task_contract.build_missing_report_prompt(
                 task_id=self.task_id,
                 stage="committed",
                 task_dir=task_dir,
                 cli_argv=cli,
-                known_commits=known or None,
             )
-            authorized = not task.get("resume_granted")
+            authorized = bool(task.get("resume_granted"))
         else:
             prompt = task_contract.build_commit_prompt(
                 task_id=self.task_id, task_dir=task_dir, cli_argv=cli
@@ -700,65 +601,15 @@ class Worker:
         return "finalize"
 
     def _run_finalize(self, task: dict[str, Any]) -> str | None:
-        report = self.store.latest_report(self.task_id, "committed")
-        if report is None:
-            raise StageBlocked("missing_report", {"stage": "commit"})
-        data = task_contract.read_evidence_file(Path(report["evidence_path"]))
-        validated = self.store.latest_step(self.task_id, kind="validated")
-        if validated is None:
-            raise StageBlocked("commit_not_authorized", {})
-        snapshots = {
-            snapshot["repo_path"]: snapshot for snapshot in validated["detail"]["snapshots"]
-        }
-        repo_paths = list(snapshots)
-        no_change = all(not snapshot.get("changes") for snapshot in snapshots.values())
-        try:
-            task_contract.validate_committed_evidence(
-                data,
-                repo_paths=repo_paths,
-                recorded_commits=self._recorded_commits(),
-                no_change=no_change,
-            )
-        except SnowError as err:
-            raise StageBlocked(err.code, {"message": err.message, **err.details}) from err
+        if self.store.latest_report(self.task_id, "committed") is None:
+            return "commit"
         done = self._recorded_commits()
-        no_change_marked = {
-            step["detail"]["repo"]
-            for step in self.store.steps_for(self.task_id, kind="no_change")
-        }
-        try:
-            for repo in self.store.repos_for(self.task_id):
-                record = done.get(repo["repo_path"])
-                if record is not None:
-                    task_git.finalize_repo_check(
-                        Path(repo["repo_path"]),
-                        baseline_head=repo["baseline_head"],
-                        recorded_head=record["head"],
-                        recorded_parent=record["parent"],
-                        candidate_tree=snapshots[repo["repo_path"]]["candidate_tree"],
-                    )
-                elif repo["repo_path"] in no_change_marked or not snapshots[repo["repo_path"]].get(
-                    "changes"
-                ):
-                    task_git.finalize_repo_check(
-                        Path(repo["repo_path"]),
-                        baseline_head=repo["baseline_head"],
-                        recorded_head=None,
-                        candidate_tree=None,
-                    )
-                else:
-                    # A repo with validated changes but no commit yet (e.g. a
-                    # partial multi-repo failure): continue the commit stage;
-                    # it skips repositories that already committed.
-                    self.store.add_step(
-                        self.task_id,
-                        "finalize",
-                        "finalize_incomplete",
-                        {"repo": repo["repo_path"]},
-                    )
-                    return "commit"
-        except SnowError as err:
-            raise StageBlocked(err.code, {"message": err.message, **err.details}) from err
+        for snapshot in task_ipc.load_accepted_snapshots(self.store, self.task_id):
+            if snapshot["changes"] and snapshot["repo_path"] not in done:
+                # An interrupted multi-repository commit must finish reporting
+                # before completion, while preserving earlier commits.
+                return "commit"
+        task_ipc.check_commit_workspaces(self.store, self.task_id)
         self.store.update_task(
             self.task_id, state="completed", blocked_reason=None, blocked_detail=None
         )

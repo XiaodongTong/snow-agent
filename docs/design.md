@@ -12,10 +12,10 @@
 
 1. 发起方提交任务、目标 Agent 和工作上下文。
 2. 系统创建任务并尽快返回标识，由独立执行过程运行任务。
-3. 执行方按契约上报实现完成，系统核验后进入提交阶段；提交完成后再次上报，系统核对 Git 与进程状态再结项。
-4. 发起方通过任务查询获取阶段、验证结论、提交哈希和原生会话引用，按需取消或处理阻塞后恢复。
+3. 执行方审视当前代码、实现并自测后，通过 CLI 上报实现结论；CLI 当场校验并记录 Git 快照，直接进入提交阶段。执行方在同一会话上报 commit message，CLI 当场核对快照并提交，系统核对 Git 与进程状态再结项。
+4. 发起方通过任务查询获取阶段、自测结论、提交哈希和原生会话引用，按需取消或处理阻塞后恢复。
 
-任务执行时间不应依赖一次长时间阻塞的工具调用。原生 Agent 一轮结束不等于业务完成；Snow 必须核验完成上报、项目验证和 Git 提交，才能把任务标记 completed 并启动下一个方案。发起方仍可基于这些证据做进一步验收。
+任务执行时间不应依赖一次长时间阻塞的工具调用。原生 Agent 一轮结束不等于业务完成；Snow 必须校验完成上报、自测结论和 Git 提交，才能把任务标记 completed 并启动下一个方案。发起方仍可基于这些证据做进一步验收。
 
 ## 架构方向
 
@@ -38,7 +38,7 @@
 
 - **入口**：`delegate submit/targets` 与 `task list/show/cancel/resume/report` 已交付。调用按 `--host` 路由：本地直接读写执行核心，跨设备经 SSH 短请求转发到执行端 `snow-agent _rpc`（一次一个 JSON 请求与响应，重试复用同一 request id，由执行端按幂等键去重；模拟传输已验证）。MCP 接入后续交付。
 - **Task Daemon**：单用户单实例调度器。任务真相只在 SQLite Task Store；daemon 每个周期先恢复 worker 已死的任务，再按队列为每个可执行任务启动独立 Worker 进程。`daemon stop` 只停止调度：运行中的 Worker 保留项目锁并完成当前轮次。
-- **Worker**：每个活动任务一个独立进程，先取得项目/仓库文件锁再经 SQLite 比较更新领取任务（锁竞争时任务保持 queued 由 Daemon 重试），持有 Agent 进程组、任务 IPC（本地 socket 与轮次 token），经同一 Core 事务写执行端 SQLite。Worker 死亡后的处理走统一恢复决策表：依据持久记录判定 hold（worker 仍存活）、requeue（从核实阶段续接，含提交意图与 Git 实际提交的唯一匹配回收）或 blocked（需人工核实）。
+- **Worker**：每个活动任务一个独立进程，先取得项目/仓库文件锁再经 SQLite 比较更新领取任务（锁竞争时任务保持 queued 由 Daemon 重试），持有 Agent 进程组、任务 IPC（本地 socket 与轮次 token），经同一 Core 事务写执行端 SQLite。Worker 死亡后的处理走统一恢复决策表：依据持久记录判定 hold（worker 仍存活）、requeue（从核实阶段续接，含提交意图与 Git 实际提交的唯一匹配回收；部分仓库完成后继续提交阶段补齐上报）或 blocked（需人工核实）。
 - **Loop**：正常轮次结束但漏报时，Worker 在同一原生会话内有限续接补报；每阶段连续自动补报最多 2 轮且共享阶段期限，人工 resume 授权新轮次并刷新期限，超限或真实失败转 blocked。自主循环（超出漏报补报的规划与重试）未实现。
 - **Router**：未实现。目标由调用方在 `delegate submit --agent` 显式选择；自动路由策略待确定。
 - **Agent Adapter**：每个目标一个 Adapter 模块（probe 启动前探测、start 新会话、resume 续接、轮次事件观察与受控停止），已交付 Codex / OpenCode / Claude Code / Antigravity / ZCode / Cursor；注册表只登记已交付且通过接入验收的目标，业务完成判定留在 Core 工作流。各目标已验证的启动/续接/取消契约与探测门槛：
@@ -53,9 +53,9 @@
   | `cursor` | `cursor-agent --print --output-format stream-json --force --trust --workspace <项目> --add-dir <任务目录> <提示词>`，提示词为位置参数（`--print` 为布尔开关） | `--resume <session-id>` | SIGTERM→SIGKILL | ≥2026.11.13（日期版本 `YYYY.MM.DD-<hash>`，基线 2026.11.13-eacade1）；优先 `cursor-agent` / `SNOW_CURSOR_AGENT_PATH` 并经 `about` 指纹；`status --format json` 已登录或 `CURSOR_API_KEY`；不调用 `create-chat` |
 
   各目标的实测依据、无人值守风险与凭据形态见 [外部 Agent 委派能力调研](agent-delegation-research/README.md)。
-- **轮次观察的事件形态兼容**：Codex 以 `turn.completed`/`turn.failed` 事件标记轮次结束；opencode / claude-code / antigravity / cursor 的事件流没有该信号，进程退出码即终态（cursor 的 `system/init` 启动即带 `session_id`，与 claude-code 同构）；zcode 的 stdout 是轮次结束时打印的单个 JSON 信封（无逐事件流），会话 ID 在轮次结束时才可知，被取消的轮次不产生信封。Worker 观察循环统一处理：轮询期间持续持久化会话 ID 并持续读取轮次事件，进程退出后补写会话并排空尾部事件再判定；退出码非 0（或 Codex `turn.failed`）按 `agent_failed` 阻塞，退出码 0 不证明业务成功，仍走上报核验与独立验证判定。运行中取消与 Worker 崩溃后的收养共用同一 `stop_sequence` 阶梯；信封型目标的会话句柄随崩溃 Worker 的 stdout 管道丢失，其后 commit 阶段按 `no_session_to_resume` 阻塞。
+- **轮次观察的事件形态兼容**：Codex 以 `turn.completed`/`turn.failed` 事件标记轮次结束；opencode / claude-code / antigravity / cursor 的事件流没有该信号，进程退出码即终态（cursor 的 `system/init` 启动即带 `session_id`，与 claude-code 同构）；zcode 的 stdout 是轮次结束时打印的单个 JSON 信封（无逐事件流），会话 ID 在轮次结束时才可知，被取消的轮次不产生信封。Worker 观察循环统一处理：轮询期间持续持久化会话 ID 并持续读取轮次事件，进程退出后补写会话并排空尾部事件再判定；退出码非 0（或 Codex `turn.failed`）按 `agent_failed` 阻塞，退出码 0 不证明业务成功，仍按上报与 Git 状态判定。运行中取消与 Worker 崩溃后的收养共用同一 `stop_sequence` 阶梯；信封型目标在返回信封前进程失败，或会话句柄随崩溃 Worker 的 stdout 管道丢失时，恢复或进入提交阶段按 `no_session_to_resume` 阻塞。
 
-Daemon 与 Worker 是独立进程；Loop 内嵌于 Worker，Adapter 接口与业务完成核验分离，CLI/MCP/未来 Snow Agent 复用同一 Core。任务状态、轮次、回报、验证、提交意图与会话引用持久化在执行端 SQLite；日志不得包含凭据、令牌或用户消息正文。
+Daemon 与 Worker 是独立进程；Loop 内嵌于 Worker，Adapter 接口与业务完成核验分离，CLI/MCP/未来 Snow Agent 复用同一 Core。任务状态、轮次、回报、自测结论、提交意图与会话引用持久化在执行端 SQLite；日志不得包含凭据、令牌或用户消息正文。
 
 ## 设计重点
 
@@ -67,7 +67,7 @@ Daemon 与 Worker 是独立进程；Loop 内嵌于 Worker，Adapter 接口与业
 
 ## 待验证和确定
 
-- Codex / OpenCode / Claude Code / Antigravity 的无人值守闭环已在本机以真实产品验收（单任务、同项目串行、漏报补报同会话续接、无变更结项、查询/取消）；ZCode 以真实产品验收了单任务闭环（含 commit 阶段同会话受控提交）、运行中取消与跨进程续接，同项目串行、漏报补报与无变更结项同 opencode / claude-code / antigravity / zcode 的自动化验收一样经脚本化替身驱动真实 daemon/Worker/SQLite/IPC。Cursor 已完成 CLI 安装、鉴权失败形态、`create-chat` 挂起与 status JSON 探针实测，以及假 CLI 场景矩阵；真实登录设备上的编码闭环（单任务 / 取消 / resume）仍待补测。跨设备形态仍为 SSH 短请求转发加模拟验证，跨设备真实闭环未验收。
+- Codex 已用当前英文提示词与 CLI 上报契约完成真实产品的单任务与无变更闭环验收，包括按当前代码调整方案实施细节、同步测试与文档、自测上报及同会话提交。六目标的单任务、同项目串行、漏报补报、无变更、查询/取消、崩溃恢复及当轮修正报告，通过脚本化替身驱动真实 daemon/Worker/SQLite/IPC 验证。OpenCode / Claude Code / Antigravity / ZCode / Cursor 的当前契约真实编码闭环仍需逐个补测；各 Adapter 的原生调用实测见 [外部 Agent 委派能力调研](agent-delegation-research/README.md)。跨设备 SSH 短请求转发已模拟验证，跨设备真实闭环未验收。
 - 已验收目标版本基线之外（探测拒绝基线外版本）的升级验收，以及其他产品目标的接入验收。
 - 能否向桌面应用已有会话派活并接收结果；不能假设 CLI 与桌面端共享会话。
 - 崩溃恢复决策表（Worker/Agent 崩溃、漏报轮次、提交意图与 Git 实际提交的匹配回收）已实现并经单元与闭环测试验证；真实长时间运行与重叠工作区的恢复、互斥仍需实际验收。

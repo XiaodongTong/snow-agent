@@ -197,7 +197,7 @@ def snow_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 #
 # The fake is a real subprocess that speaks the subset of the Codex CLI
 # contract Snow depends on: stdin prompt, JSONL thread/turn events, evidence
-# files, the report CLI and the controlled commit script. Behaviour per
+# files and the report CLI. Behaviour per
 # round comes from a JSON config keyed by project path, so task ids never
 # need to be known in advance.
 
@@ -288,16 +288,19 @@ def write_implementation(cfg):
             fh.write(change["content"])
     products = os.path.join(task_dir(), "products")
     os.makedirs(products, exist_ok=True)
-    with open(os.path.join(products, "plan-adjustments.md"), "w", encoding="utf-8") as fh:
-        fh.write(cfg.get("implement", {{}}).get("adjustments", "checked; no change needed"))
+    results = []
+    for entry in cfg.get("implement", {{}}).get("validation", []):
+        proc = subprocess.run(entry["argv"], cwd=entry["repo"], capture_output=True, text=True)
+        if proc.returncode:
+            sys.stderr.write("agent self-test failed")
+            sys.exit(3)
+        results.append(" ".join(entry["argv"]) + ": passed")
     evidence = {{
         "schema_version": 1,
-        "plan_adjustments_file": "products/plan-adjustments.md",
-        "changes": [
-            {{"repo": c["repo"], "paths": c["paths"]}}
-            for c in cfg.get("implement", {{}}).get("changes", [])
-        ],
-        "validation": cfg.get("implement", {{}}).get("validation", []),
+        "summary": "Implemented the plan",
+        "plan_adjustments": cfg.get("implement", {{}}).get("adjustments", "Reviewed; none needed"),
+        "tests": "; ".join(results) or "Self-tests passed",
+        "tests_passed": True,
         "no_change": cfg.get("implement", {{}}).get("no_change", False),
     }}
     path = os.path.join(products, "implemented.json")
@@ -307,6 +310,9 @@ def write_implementation(cfg):
 
 
 def do_report(stage, path):
+    help_result = run_cli(["task", "report", "--help"])
+    assert help_result.returncode == 0
+    assert "tests_passed" in help_result.stdout and "commit_message" in help_result.stdout
     proc = run_cli(
         [
             "task",
@@ -326,28 +332,10 @@ def do_report(stage, path):
 def do_commit():
     products = os.path.join(task_dir(), "products")
     os.makedirs(products, exist_ok=True)
-    message = os.path.join(products, "commit-message.txt")
-    with open(message, "w", encoding="utf-8") as fh:
-        fh.write(project_cfg().get("commit_message", "fake codex change\\n"))
-    proc = subprocess.run(
-        [sys.executable, os.path.join(task_dir(), "commit.py"), message],
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
-        sys.stderr.write("fake codex commit failed: " + proc.stderr[-2000:] + "\\n")
-        sys.exit(3)
-    payload = json.loads(proc.stdout)
-    commits = [
-        {{"repo": c["repo"], "parent": c["parent"], "head": c["head"]}}
-        for c in payload.get("commits", [])
-        if not c.get("no_change")
-    ]
-    evidence = {{"schema_version": 1}}
-    if commits:
-        evidence["commits"] = commits
-    else:
-        evidence["no_change"] = True
+    evidence = {{
+        "schema_version": 1,
+        "commit_message": project_cfg().get("commit_message", "fake codex change"),
+    }}
     path = os.path.join(products, "committed.json")
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(evidence, fh)
@@ -393,16 +381,7 @@ def main():
         if marker in plan_text or marker in prompt:
             cfg["implement"].update(override)
             break
-    if "进入提交阶段" in prompt or "提交阶段" in prompt.splitlines()[0]:
-        stage = "commit"
-    elif "未收到" in prompt and "implemented" in prompt:
-        stage = "implement"
-    elif "未收到" in prompt:
-        stage = "commit"
-    elif "独立验证未通过" in prompt:
-        stage = "implement"
-    else:
-        stage = "implement"
+    stage = "commit" if "--stage committed" in prompt else "implement"
     step = pop_step(stage)
     emit_turn()
     if step == "report":
@@ -412,11 +391,14 @@ def main():
             do_report("committed", do_commit())
     elif step == "missing":
         pass
+    elif step == "report_then_pause":
+        do_report("implemented", write_implementation(cfg))
+        time.sleep(10)
     elif step == "child_alive":
         if stage == "implement":
             path = write_implementation(cfg)
             do_report("implemented", path)
-        spawn_child(30)
+        spawn_child(90)
     elif step == "fail":
         out({{"type": "turn.failed", "error": {{"message": "scripted failure"}}}})
         sys.exit(1)
@@ -431,11 +413,12 @@ def main():
             do_report("implemented", write_implementation(cfg))
         else:
             do_report("committed", do_commit())
-    elif step == "commit_only":
-        # Run the controlled commit but end the round without the stage
-        # report; the next round must recover from the persisted commit.
+    elif step == "duplicate_report":
+        # Retry a successful report, as after losing its response.
         if stage == "commit":
-            do_commit()
+            path = do_commit()
+            do_report("committed", path)
+            do_report("committed", path)
     elif step == "late_report":
         # Write the evidence now, but let a detached child process report it
         # long after this round ended (implement.late_report_s delay); the
@@ -467,24 +450,32 @@ def main():
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-    elif step == "wrong_hashes":
-        # run the controlled commit for real, then report fabricated hashes
-        do_commit()
-        products = os.path.join(task_dir(), "products")
-        path = os.path.join(products, "committed.json")
-        repos = [c["repo"] for c in cfg.get("implement", {{}}).get("changes", [])]
+    elif step == "invalid_implementation_then_report":
+        path = write_implementation(cfg)
+        with open(path, encoding="utf-8") as fh:
+            original = json.load(fh)
+        bad = dict(original, tests_passed=False)
         with open(path, "w", encoding="utf-8") as fh:
-            json.dump(
-                {{
-                    "schema_version": 1,
-                    "commits": [
-                        {{"repo": r, "parent": "0" * 40, "head": "1" * 40}}
-                        for r in repos
-                    ] or [{{"repo": os.getcwd(), "parent": "0" * 40, "head": "1" * 40}}],
-                }},
-                fh,
-            )
-        do_report("committed", path)
+            json.dump(bad, fh)
+        rejected = run_cli(["task", "report", os.environ["SNOW_TASK_ID"],
+                            "--stage", "implemented", "--evidence-file", path, "--json"])
+        assert rejected.returncode != 0 and "tests_passed" in rejected.stdout
+        with open(os.path.join(task_dir(), "rejected-implementation.json"), "w") as fh:
+            fh.write(rejected.stdout)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(original, fh)
+        do_report("implemented", path)
+    elif step == "invalid_then_report":
+        path = do_commit()
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({{"schema_version": 1, "commit_message": " "}}, fh)
+        rejected = run_cli(["task", "report", os.environ["SNOW_TASK_ID"],
+                            "--stage", "committed", "--evidence-file", path, "--json"])
+        assert rejected.returncode != 0
+        assert "commit_message" in rejected.stdout
+        with open(os.path.join(task_dir(), "rejected-report.json"), "w") as fh:
+            fh.write(rejected.stdout)
+        do_report("committed", do_commit())
     sys.exit(0)
 
 
@@ -807,16 +798,19 @@ def write_implementation(cfg):
             fh.write(change["content"])
     products = os.path.join(task_dir(), "products")
     os.makedirs(products, exist_ok=True)
-    with open(os.path.join(products, "plan-adjustments.md"), "w", encoding="utf-8") as fh:
-        fh.write(cfg.get("implement", {}).get("adjustments", "checked; no change needed"))
+    results = []
+    for entry in cfg.get("implement", {}).get("validation", []):
+        proc = subprocess.run(entry["argv"], cwd=entry["repo"], capture_output=True, text=True)
+        if proc.returncode:
+            sys.stderr.write("agent self-test failed")
+            sys.exit(3)
+        results.append(" ".join(entry["argv"]) + ": passed")
     evidence = {
         "schema_version": 1,
-        "plan_adjustments_file": "products/plan-adjustments.md",
-        "changes": [
-            {"repo": c["repo"], "paths": c["paths"]}
-            for c in cfg.get("implement", {}).get("changes", [])
-        ],
-        "validation": cfg.get("implement", {}).get("validation", []),
+        "summary": "Implemented the plan",
+        "plan_adjustments": cfg.get("implement", {}).get("adjustments", "Reviewed; none needed"),
+        "tests": "; ".join(results) or "Self-tests passed",
+        "tests_passed": True,
         "no_change": cfg.get("implement", {}).get("no_change", False),
     }
     path = os.path.join(products, "implemented.json")
@@ -826,6 +820,9 @@ def write_implementation(cfg):
 
 
 def do_report(stage, path):
+    help_result = run_cli(["task", "report", "--help"])
+    assert help_result.returncode == 0
+    assert "tests_passed" in help_result.stdout and "commit_message" in help_result.stdout
     proc = run_cli(
         [
             "task",
@@ -845,28 +842,10 @@ def do_report(stage, path):
 def do_commit():
     products = os.path.join(task_dir(), "products")
     os.makedirs(products, exist_ok=True)
-    message = os.path.join(products, "commit-message.txt")
-    with open(message, "w", encoding="utf-8") as fh:
-        fh.write(project_cfg().get("commit_message", "fake agent change\\n"))
-    proc = subprocess.run(
-        [sys.executable, os.path.join(task_dir(), "commit.py"), message],
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
-        sys.stderr.write("fake agent commit failed: " + proc.stderr[-2000:] + "\\n")
-        sys.exit(3)
-    payload = json.loads(proc.stdout)
-    commits = [
-        {"repo": c["repo"], "parent": c["parent"], "head": c["head"]}
-        for c in payload.get("commits", [])
-        if not c.get("no_change")
-    ]
-    evidence = {"schema_version": 1}
-    if commits:
-        evidence["commits"] = commits
-    else:
-        evidence["no_change"] = True
+    evidence = {
+        "schema_version": 1,
+        "commit_message": project_cfg().get("commit_message", "fake agent change"),
+    }
     path = os.path.join(products, "committed.json")
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(evidence, fh)
@@ -900,16 +879,8 @@ def record_argv(argv):
 
 
 def detect_stage(prompt):
-    """Split the round's stage from the Chinese markers in Snow's prompts."""
-    if "进入提交阶段" in prompt or "提交阶段" in prompt.splitlines()[0]:
-        return "commit"
-    if "未收到" in prompt and "implemented" in prompt:
-        return "implement"
-    if "未收到" in prompt:
-        return "commit"
-    if "独立验证未通过" in prompt:
-        return "implement"
-    return "implement"
+    """Read the public reporting stage from the prompt."""
+    return "commit" if "--stage committed" in prompt else "implement"
 
 
 def run_step(stage, step, cfg):
@@ -921,11 +892,14 @@ def run_step(stage, step, cfg):
             do_report("committed", do_commit())
     elif step == "missing":
         pass
+    elif step == "report_then_pause":
+        do_report("implemented", write_implementation(cfg))
+        time.sleep(10)
     elif step == "child_alive":
         if stage == "implement":
             path = write_implementation(cfg)
             do_report("implemented", path)
-        spawn_child(30)
+        spawn_child(90)
     elif step == "fail":
         agent_fail("scripted failure")
     elif step == "hang":
@@ -939,11 +913,12 @@ def run_step(stage, step, cfg):
             do_report("implemented", write_implementation(cfg))
         else:
             do_report("committed", do_commit())
-    elif step == "commit_only":
-        # Run the controlled commit but end the round without the stage
-        # report; the next round must recover from the persisted commit.
+    elif step == "duplicate_report":
+        # Retry a successful report, as after losing its response.
         if stage == "commit":
-            do_commit()
+            path = do_commit()
+            do_report("committed", path)
+            do_report("committed", path)
     elif step == "late_report":
         # Write the evidence now, but let a detached child process report it
         # after a delay (implement.late_report_s); the parent exits without
@@ -974,24 +949,32 @@ def run_step(stage, step, cfg):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-    elif step == "wrong_hashes":
-        # run the controlled commit for real, then report fabricated hashes
-        do_commit()
-        products = os.path.join(task_dir(), "products")
-        path = os.path.join(products, "committed.json")
-        repos = [c["repo"] for c in cfg.get("implement", {}).get("changes", [])]
+    elif step == "invalid_implementation_then_report":
+        path = write_implementation(cfg)
+        with open(path, encoding="utf-8") as fh:
+            original = json.load(fh)
+        bad = dict(original, tests_passed=False)
         with open(path, "w", encoding="utf-8") as fh:
-            json.dump(
-                {
-                    "schema_version": 1,
-                    "commits": [
-                        {"repo": r, "parent": "0" * 40, "head": "1" * 40}
-                        for r in repos
-                    ] or [{"repo": os.getcwd(), "parent": "0" * 40, "head": "1" * 40}],
-                },
-                fh,
-            )
-        do_report("committed", path)
+            json.dump(bad, fh)
+        rejected = run_cli(["task", "report", os.environ["SNOW_TASK_ID"],
+                            "--stage", "implemented", "--evidence-file", path, "--json"])
+        assert rejected.returncode != 0 and "tests_passed" in rejected.stdout
+        with open(os.path.join(task_dir(), "rejected-implementation.json"), "w") as fh:
+            fh.write(rejected.stdout)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(original, fh)
+        do_report("implemented", path)
+    elif step == "invalid_then_report":
+        path = do_commit()
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"schema_version": 1, "commit_message": " "}, fh)
+        rejected = run_cli(["task", "report", os.environ["SNOW_TASK_ID"],
+                            "--stage", "committed", "--evidence-file", path, "--json"])
+        assert rejected.returncode != 0
+        assert "commit_message" in rejected.stdout
+        with open(os.path.join(task_dir(), "rejected-report.json"), "w") as fh:
+            fh.write(rejected.stdout)
+        do_report("committed", do_commit())
     elif step == "zero_events":
         # exit 0 without any stdout event: the round ended but announced
         # neither a session nor a report; only the exit code is observable.
@@ -1091,7 +1074,8 @@ def handle_probe(argv):
         return True
     prompt = read_prompt(rest)
     is_ping = "只回复一个词：ping" in prompt or prompt == "ping"
-    if "--json" in rest and "--prompt" in rest and (is_ping or not os.environ.get("SNOW_TASK_ID", "")):
+    if ("--json" in rest and "--prompt" in rest
+            and (is_ping or not os.environ.get("SNOW_TASK_ID", ""))):
         if probe.get("ping") == "fail":
             sys.stderr.write("Error: credentials expired\\n")
             sys.exit(1)

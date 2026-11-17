@@ -8,7 +8,7 @@
 
 - **跨设备与本地命令执行**：支持备用机通过 SSH 调用主力机上已登录的业务 CLI（如 `meishi`），直接复用目标机用户的登录态与业务凭据，不复制私钥或业务令牌。
 - **可复用资源与自动化调度**：将目标设备（`host`）、可执行命令（`command`）与定时/事件任务（`job`）作为确定性资源管理，支持数据采集、确定性规则粗筛与后续动作编排。
-- **异步任务与跨 Agent 委派**：通过独立于单次调用生命周期的持久异步任务（`task`）管理长耗时执行与状态查询；跨 Agent 委派（`delegate`）把开发方案交给执行设备上的原生编码 Agent 持久执行，不预设固定主 Agent，并预留内置 Agent Loop（`agent`）。委派链路已交付 Codex / OpenCode / Claude Code / Antigravity / ZCode / Cursor 六目标的本机闭环（任务持久化、项目 FIFO、分阶段上报、独立验证与受控提交）与跨设备 SSH 短请求转发；其他执行目标逐个验收接入。
+- **异步任务与跨 Agent 委派**：通过独立于单次调用生命周期的持久异步任务（`task`）管理长耗时执行与状态查询；跨 Agent 委派（`delegate`）把开发方案交给执行设备上的原生编码 Agent 持久执行，不预设固定主 Agent，并预留内置 Agent Loop（`agent`）。委派链路已交付 Codex / OpenCode / Claude Code / Antigravity / ZCode / Cursor 六目标的本机闭环（任务持久化、项目 FIFO、分阶段上报、Agent 自测与 CLI 受控提交）与跨设备 SSH 短请求转发；其他执行目标逐个验收接入。
 - **AI Native 统一能力接口**：人类用户、外部 Agent 与未来内置 Agent 共用同一套能力定义与执行逻辑。任意外部 Agent 无需预置 Prompt，仅凭 CLI 逐级 `--help` 即可发现能力、查询状态、完成配置并根据结构化输出与错误提示自主处理；可选的 `skill` 命令可向已验证 Skill 目录的 Agent 写入薄的发现用 Skill，不安装也能完整使用。
 
 ### 整体架构
@@ -37,7 +37,7 @@ config / doctor Job Scheduler     Task Store / Worker
 - **资源管理层（`host` / `command` 已交付，`config` / `doctor` 规划中）**：管理目标设备连接与可复用的本地/远端 CLI 入口，提供完整的增删改查与连通性/可执行性检查（`host test`、`command check`）。
 - **执行核心（Execution Core）**：统一接收 `ExecutionRequest`（`host`、`argv`、`cwd`、`stdin`、`timeout`）并返回 `ExecutionResult`；执行位置通过 `--host` 参数指定（默认 `local`），向调用层屏蔽本地执行与 SSH 跨机传输差异。
 - **编排与运行时（Task Daemon / Job Scheduler）**：Task Daemon 以单实例调度委派任务队列：恢复中断任务并按队列为每个可领取任务启动独立任务 Worker（Worker 持有项目/仓库锁与 Agent 进程组）；`daemon stop` 只停止调度，运行中的 Worker 完成当前轮次。Job Scheduler（`job` 的定时/事件触发与规则过滤）规划中。
-- **委派与适配层（Task Store / Worker / Agent Adapter）**：任务、轮次、回报、验证与提交记录持久化在执行端 SQLite（Task Store）；Worker 经 Adapter 驱动原生 Agent 会话（启动、观察、续接、取消），按固定流程分阶段上报并由 Snow 独立核验后受控提交；跨设备调用经 SSH 短请求转发到执行端 `snow-agent _rpc`。Router 与额度感知未实现，其他执行目标待逐个验收接入。
+- **委派与适配层（Task Store / Worker / Agent Adapter）**：任务、轮次、回报、自测结论与提交记录持久化在执行端 SQLite（Task Store）；Worker 经 Adapter 驱动原生 Agent 会话（启动、观察、续接、取消），按固定流程分阶段上报并由 CLI 当场校验上报及 Git 状态、受控提交；跨设备调用经 SSH 短请求转发到执行端 `snow-agent _rpc`。Router 与额度感知未实现，其他执行目标待逐个验收接入。
 
 ## 2. 工程约束
 

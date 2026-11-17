@@ -287,7 +287,7 @@ def test_cancel_running_leaves_residual_changes_blocked(
     assert final["commits"] == []  # cancelled task records no Snow commit
 
 
-def test_validation_failure_blocks_then_repair_resumes(
+def test_agent_self_test_failure_blocks_then_resumes(
     harness: Harness, tmp_path: Path
 ) -> None:
     repo = make_repo(tmp_path / "repo")
@@ -297,8 +297,8 @@ def test_validation_failure_blocks_then_repair_resumes(
     )
     task_id = harness.submit(repo)["task_id"]
     final = harness.wait_for(task_id, "blocked")
-    assert final["error"]["code"] == "validation_failed"
-    # user fixes the plan/test config, then resumes: repair round in same session
+    assert final["error"]["code"] == "agent_failed"
+    # Fix the agent self-test, then resume the same session.
     harness.set_steps(repo, implement=["report"])
     harness.config["projects"][str(repo)]["implement"]["validation"] = [
         {"repo": str(repo), "argv": [sys.executable, "-c", "print('fixed')"]}
@@ -326,23 +326,19 @@ def test_no_change_task_completes_without_commit(harness: Harness, tmp_path: Pat
     assert git("rev-parse", "HEAD", cwd=repo) == baseline
 
 
-def test_wrong_commit_hash_report_blocked(harness: Harness, tmp_path: Path) -> None:
+def test_invalid_commit_report_corrected_in_same_round(harness: Harness, tmp_path: Path) -> None:
     repo = make_repo(tmp_path / "repo")
     harness.add_project(
         repo,
-        commit_steps=["wrong_hashes"],
+        commit_steps=["invalid_then_report"],
         implement_steps=["report"],
     )
     task_id = harness.submit(repo)["task_id"]
-    final = harness.wait_for(task_id, "blocked")
-    assert final["error"]["code"] == "commit_hash_mismatch"
-    # the controlled script already created exactly one commit; the retry round
-    # reports the real hashes and must not create a second commit
-    log_after_block = git("log", "--oneline", cwd=repo)
-    harness.set_steps(repo, commit=["report"])
-    services.resume_delegation(task_id)
     final = harness.wait_for(task_id, "completed")
-    assert git("log", "--oneline", cwd=repo) == log_after_block
+    store = harness.store()
+    assert (store.task_dir(task_id) / "rejected-report.json").exists()
+    assert len(store.attempts_for(task_id, "commit")) == 1
+    assert len(git("log", "--oneline", cwd=repo).splitlines()) == 2
     assert final["commits"][0]["head"] == git("rev-parse", "HEAD", cwd=repo)
 
 
@@ -359,8 +355,11 @@ def test_report_after_round_with_live_child_blocks(harness: Harness, tmp_path: P
     repo = make_repo(tmp_path / "repo")
     harness.add_project(repo, implement_steps=["child_alive"])
     task_id = harness.submit(repo)["task_id"]
-    final = harness.wait_for(task_id, "blocked")
-    assert final["error"]["code"] == "agent_processes_alive"
+    try:
+        final = harness.wait_for(task_id, "blocked")
+        assert final["error"]["code"] == "agent_processes_alive"
+    finally:
+        stop_agent_groups(harness, task_id)
 
 
 def test_submit_requires_daemon(snow_config: Path, fake_codex_bin: Path) -> None:
@@ -388,3 +387,34 @@ def test_idempotency_key_reuse(harness: Harness, tmp_path: Path) -> None:
         )
     assert err.value.code == "idempotency_conflict"
     assert re.match(r"t-[0-9a-f]{16}", first["task_id"])
+
+
+def test_invalid_implementation_report_corrected_in_same_round(harness, tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "repo")
+    harness.add_project(repo, implement_steps=["invalid_implementation_then_report"])
+    task_id = harness.submit(repo)["task_id"]
+    harness.wait_for(task_id, "completed")
+    store = harness.store()
+    assert (store.task_dir(task_id) / "rejected-implementation.json").exists()
+    assert len(store.attempts_for(task_id, "implement")) == 1
+    assert not store.steps_for(task_id, kind="validation_run")
+
+
+def test_missing_commit_report_resumes_same_session(harness, tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "repo")
+    harness.add_project(repo, commit_steps=["missing", "report"])
+    task_id = harness.submit(repo)["task_id"]
+    final = harness.wait_for(task_id, "completed")
+    store = harness.store()
+    assert [a["kind"] for a in store.attempts_for(task_id, "commit")] == [
+        "start", "missing_report",
+    ]
+    assert len(final["commits"]) == 1
+    assert len(git("log", "--oneline", cwd=repo).splitlines()) == 2
+
+
+def stop_agent_groups(harness: Harness, task_id: str) -> None:
+    """Release persistent child processes created by the live-writer fixture."""
+    from snow_agent.runtime.worker import Worker
+
+    Worker(harness.store(), task_id)._stop_agent()
