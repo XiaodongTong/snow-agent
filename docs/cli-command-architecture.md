@@ -263,6 +263,7 @@ snow-agent delegate submit --cwd /workspace/repo --agent codex --task '修复登
 - `submit` 异步持久化完整流程 Task，返回 task_id、host、project、state、queue_position、workflow。`--host` 为执行设备，默认 local；`--cwd` 为目标项目根目录；`--file` 为调用端文件，提交后保存不可变快照（UTF-8，最大 256 KiB）；与 `--task` 互斥且必选其一。执行设备 daemon 未运行时返回 `daemon_not_running` 并提示 `daemon start`。
 - **`--workflow` 可选，默认 `code-change`。** 当前只实现这一固定流程，其他值返回 `unsupported_workflow`。流程内部保留标识与步骤边界，不提供配置文件加载或工作流注册管理入口。
 - 固定流程：启动检查 → 新 Agent 会话先按最新源码校准方案并实现 → implemented 上报 → Snow 独立验证 → 续接同任务会话生成提交信息并调用受控 Git 脚本 → committed 上报 → Snow 核验并结项。提交信息由同一原生会话生成，不另选模型。
+- 任务提示中的上报命令按执行设备的安装形态渲染 CLI 入口：正式安装（PyPI wheel、`uv tool install`/`pipx` 等非 editable 安装）写入全局命令名 `snow-agent`，Agent 进程继承 daemon 环境解析到同一全局入口；源码 editable 安装（开发 checkout）绑定当前解释器以 `<解释器> -m snow_agent` 调用，保证上报命令与执行端 daemon 运行同一份代码，不受 PATH 上发布版本影响。
 - 方案校准必须保持目标、需求边界及验收标准不变，只调整实施细节；调整摘要写入任务产物，原始方案快照保持只读。需要改变目标时停止说明阻碍。
 - 项目队列由执行端维护，以设备身份 + 规范化项目根为键，同项目 FIFO、不同项目可并行，并防止重叠仓库同时写入。B 完成全部流程后 C 才启动；C 使用独立新会话，先读 B 提交后的真实源码。失败、污染或状态不明时由 B 阻塞 C。
 - 排队情况和阻塞原因通过 `task list/show` 展示，人工处理后用 `task resume` 恢复具体任务；不开放独立队列管理命令组。
