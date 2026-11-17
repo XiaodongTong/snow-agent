@@ -575,7 +575,6 @@ class Worker:
                 task_id=self.task_id,
                 input_path=Path(task["input_path"]),
                 task_dir=task_dir,
-                project_root=task["project_key"],
                 cli_argv=cli,
             )
             authorized = True

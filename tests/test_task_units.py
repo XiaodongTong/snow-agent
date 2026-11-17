@@ -144,18 +144,16 @@ def test_stage_prompts_are_thin_and_plan_first(tmp_path: Path) -> None:
     (task_dir / "products").mkdir(parents=True)
     input_path = task_dir / "input.md"
     input_path.write_text("# plan\n", encoding="utf-8")
-    project_root = tmp_path / "workspace"
     cli = ["snow-agent"]
     implement = task_contract.build_implement_prompt(
         task_id="t-1",
         input_path=input_path,
         task_dir=task_dir,
-        project_root=project_root,
         cli_argv=cli,
     )
     assert implement.lstrip().startswith("## 原始方案")
     assert str(input_path) in implement
-    assert f"项目根：{project_root}" in implement
+    assert "项目根" not in implement
     assert "repos.txt" in implement
     assert "## 仓库" not in implement
     assert implement.count("task report t-1 --stage implemented") == 1
