@@ -319,13 +319,7 @@ def test_targets_probe_with_fake_codex(snow_config: Path, fake_codex_bin: Path) 
     assert "binary" in names and "version" in names and "login" in names
 
 
-def test_codex_start_argv_bypasses_sandbox(
-    fake_codex_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Delegated Codex must not use workspace-write; match human full access."""
-    from snow_agent.adapters.codex import CodexAdapter
-    from snow_agent.core.agent_adapters import AgentStartSpec
-
+def _capture_spawn(monkeypatch: pytest.MonkeyPatch, adapter_cls: type) -> list[list[str]]:
     captured: list[list[str]] = []
 
     def fake_spawn(self, argv, spec):  # noqa: ANN001
@@ -355,7 +349,18 @@ def test_codex_start_argv_bypasses_sandbox(
 
         return _Proc()
 
-    monkeypatch.setattr(CodexAdapter, "_spawn", fake_spawn)
+    monkeypatch.setattr(adapter_cls, "_spawn", fake_spawn)
+    return captured
+
+
+def test_codex_start_argv_bypasses_sandbox(
+    fake_codex_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Delegated Codex must not use workspace-write; match human full access."""
+    from snow_agent.adapters.codex import CodexAdapter
+    from snow_agent.core.agent_adapters import AgentStartSpec
+
+    captured = _capture_spawn(monkeypatch, CodexAdapter)
     adapter = CodexAdapter(binary=str(fake_codex_bin / "codex"))
     spec = AgentStartSpec(
         cwd=tmp_path / "project",
@@ -377,6 +382,63 @@ def test_codex_start_argv_bypasses_sandbox(
     assert resume_argv[1:4] == ["exec", "resume", "sess-1"]
     assert "--sandbox" not in resume_argv
     assert "--dangerously-bypass-approvals-and-sandbox" not in resume_argv
+
+
+def test_other_agents_start_argv_full_permissions(
+    fake_opencode_bin: Path,
+    fake_claude_bin: Path,
+    fake_agy_bin: Path,
+    fake_zcode_bin: Path,
+    fake_cursor_bin: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every delivered target must launch with its full-access / no-ask flag."""
+    from snow_agent.adapters.antigravity import AntigravityAdapter
+    from snow_agent.adapters.claude_code import ClaudeCodeAdapter
+    from snow_agent.adapters.cursor import CursorAdapter
+    from snow_agent.adapters.opencode import OpenCodeAdapter
+    from snow_agent.adapters.zcode import ZCodeAdapter
+    from snow_agent.core.agent_adapters import AgentStartSpec
+
+    spec = AgentStartSpec(
+        cwd=tmp_path / "project",
+        task_dir=tmp_path / "task",
+        prompt="do work",
+        env={},
+        attach=tmp_path / "plan.md",
+    )
+    (tmp_path / "plan.md").write_text("# plan\n", encoding="utf-8")
+
+    import os
+
+    cjs = os.environ["SNOW_ZCODE_CJS_PATH"]
+    cases = [
+        (OpenCodeAdapter(binary=str(fake_opencode_bin / "opencode")), ("--auto",)),
+        (
+            ClaudeCodeAdapter(binary=str(fake_claude_bin / "claude")),
+            ("--permission-mode", "bypassPermissions"),
+        ),
+        (
+            AntigravityAdapter(binary=str(fake_agy_bin / "agy")),
+            ("--dangerously-skip-permissions",),
+        ),
+        (
+            ZCodeAdapter(node=str(fake_zcode_bin / "node"), cjs_path=cjs),
+            ("--mode", "yolo"),
+        ),
+        (
+            CursorAdapter(binary=str(fake_cursor_bin / "cursor-agent")),
+            ("--force", "--trust"),
+        ),
+    ]
+    for adapter, required in cases:
+        captured = _capture_spawn(monkeypatch, type(adapter))
+        adapter.start(spec)
+        assert captured, type(adapter).__name__
+        argv = captured[0]
+        for flag in required:
+            assert flag in argv, f"{type(adapter).__name__} missing {flag} in {argv}"
 
 
 def test_targets_probe_unknown_agent() -> None:

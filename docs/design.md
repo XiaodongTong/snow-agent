@@ -46,11 +46,11 @@
   | 目标 | 启动（新会话） | 续接 | 取消阶梯 | 版本基线与探测门槛 |
   | --- | --- | --- | --- | --- |
   | `codex` | `codex exec --json --dangerously-bypass-approvals-and-sandbox -C <项目> --add-dir <任务目录> -`，提示词走 stdin | `codex exec resume <session-id> --json -`（拒绝 `-C`/沙盒旗标，继承原会话策略） | SIGTERM→SIGKILL | 0.166.x/0.167.x；`codex login status` 已登录 |
-  | `opencode` | `opencode run --format json`，提示词走 stdin | `run -s <session-id>` | SIGTERM→SIGKILL | 1.18.x/1.19.x；有存储凭据；权限配置无 `ask` 规则 |
+  | `opencode` | `opencode run --format json --auto`，提示词走 stdin | `run -s <session-id> --format json --auto` | SIGTERM→SIGKILL | 1.18.x/1.19.x；有存储凭据（`--auto` 自动批准 ask，不依赖配置白名单） |
   | `claude-code` | `claude -p --output-format stream-json --verbose --permission-mode bypassPermissions`，提示词走 stdin | `-p --resume <session-id>`（沿用同一会话） | SIGTERM→SIGKILL | 2.1.204/2.1.269；`claude auth status` loggedIn |
-  | `antigravity` | `agy --dangerously-skip-permissions --output-format stream-json -p <提示词>`，提示词走 argv | `--conversation <id>` | SIGINT→SIGTERM→SIGKILL | ≥1.5.3（1.1.x 会把文件写到工作目录之外）；`agy models` 有可用凭据；任务必须限定专用沙盒仓库 |
+  | `antigravity` | `agy --dangerously-skip-permissions --output-format stream-json -p <提示词>`，提示词走 argv | `--conversation <id>` | SIGINT→SIGTERM→SIGKILL | ≥1.5.3（1.1.x 会把文件写到工作目录之外）；`agy models` 有可用凭据 |
   | `zcode` | `node <zcode.cjs> --cwd <项目> --mode yolo --json --attach <方案快照> --prompt <提示词>`，提示词走 argv，方案快照经 `--attach` 注入（续接轮不重附） | `--resume <session-id>`（须完整 id） | SIGTERM→SIGKILL | 0.17.x（基线 0.17.1，经 `doctor` 探测）；`node` 运行时可用；`~/.zcode/v2/credentials.json` 存在；套餐缓存有可用条目（缓存缺失视为未知，由 ping 探针兜底）；最小 ping 探针通过 |
-  | `cursor` | `cursor-agent --print --output-format stream-json --force --trust --workspace <项目> --add-dir <任务目录> <提示词>`，提示词为位置参数（`--print` 为布尔开关） | `--resume <session-id>` | SIGTERM→SIGKILL | ≥2026.11.13（日期版本 `YYYY.MM.DD-<hash>`，基线 2026.11.13-eacade1）；优先 `cursor-agent` / `SNOW_CURSOR_AGENT_PATH` 并经 `about` 指纹；`status --format json` 已登录或 `CURSOR_API_KEY`；不调用 `create-chat`；任务宜限定专用沙盒仓库 |
+  | `cursor` | `cursor-agent --print --output-format stream-json --force --trust --workspace <项目> --add-dir <任务目录> <提示词>`，提示词为位置参数（`--print` 为布尔开关） | `--resume <session-id>` | SIGTERM→SIGKILL | ≥2026.11.13（日期版本 `YYYY.MM.DD-<hash>`，基线 2026.11.13-eacade1）；优先 `cursor-agent` / `SNOW_CURSOR_AGENT_PATH` 并经 `about` 指纹；`status --format json` 已登录或 `CURSOR_API_KEY`；不调用 `create-chat` |
 
   各目标的实测依据、无人值守风险与凭据形态见 [外部 Agent 委派能力调研](agent-delegation-research/README.md)。
 - **轮次观察的事件形态兼容**：Codex 以 `turn.completed`/`turn.failed` 事件标记轮次结束；opencode / claude-code / antigravity / cursor 的事件流没有该信号，进程退出码即终态（cursor 的 `system/init` 启动即带 `session_id`，与 claude-code 同构）；zcode 的 stdout 是轮次结束时打印的单个 JSON 信封（无逐事件流），会话 ID 在轮次结束时才可知，被取消的轮次不产生信封。Worker 观察循环统一处理：轮询期间持续持久化会话 ID 并持续读取轮次事件，进程退出后补写会话并排空尾部事件再判定；退出码非 0（或 Codex `turn.failed`）按 `agent_failed` 阻塞，退出码 0 不证明业务成功，仍走上报核验与独立验证判定。运行中取消与 Worker 崩溃后的收养共用同一 `stop_sequence` 阶梯；信封型目标的会话句柄随崩溃 Worker 的 stdout 管道丢失，其后 commit 阶段按 `no_session_to_resume` 阻塞。
