@@ -15,10 +15,13 @@ from pathlib import Path
 from typing import Any
 
 from .agent_adapters import adapter_registry, validate_agent_name
+from .errors import SnowError
 
 SKILL_NAME = "snow"
 
-# Canonical user-global skill roots per delivered delegation agent.
+# Canonical user-global skill roots per delivered delegation agent with a
+# verified skill directory. Agents without a verified location (currently
+# cursor) are excluded from Skill install until their contract is researched.
 # Paths are relative to the user's home directory so tests can redirect HOME.
 _AGENT_SKILL_RELATIVE: dict[str, tuple[str, ...]] = {
     "claude-code": (".claude", "skills"),
@@ -35,6 +38,7 @@ _AGENT_PROSE_NAMES: dict[str, str] = {
     "claude-code": "Claude Code",
     "antigravity": "Antigravity",
     "zcode": "ZCode",
+    "cursor": "Cursor",
 }
 
 _TEMPLATE_PATH = Path(__file__).resolve().parent.parent / "skills" / "snow" / "SKILL.md"
@@ -45,7 +49,9 @@ _PLACEHOLDER_BULLETS = "{{DELEGATION_AGENT_BULLETS}}"
 
 def skill_install_agents() -> tuple[str, ...]:
     """Agent names that accept a snow Skill install, in registry order."""
-    return tuple(adapter_registry())
+    return tuple(
+        agent for agent in adapter_registry() if agent in _AGENT_SKILL_RELATIVE
+    )
 
 
 def skill_template_path() -> Path:
@@ -54,10 +60,15 @@ def skill_template_path() -> Path:
 
 
 def render_snow_skill_markdown(agents: list[str] | None = None) -> str:
-    """Load the Skill template and substitute dynamic agent fragments."""
-    selected = list(agents) if agents is not None else list(skill_install_agents())
+    """Load the Skill template and substitute dynamic agent fragments.
+
+    ``agents`` defaults to the delivered delegation registry: the Skill body
+    advertises every target ``delegate submit`` accepts, independent of which
+    agents accept a Skill install.
+    """
+    selected = list(agents) if agents is not None else list(adapter_registry())
     if not selected:
-        selected = list(skill_install_agents())
+        selected = list(adapter_registry())
     template = _TEMPLATE_PATH.read_text(encoding="utf-8")
     if _PLACEHOLDER_PROSE not in template or _PLACEHOLDER_BULLETS not in template:
         raise RuntimeError(
@@ -75,6 +86,15 @@ def render_snow_skill_markdown(agents: list[str] | None = None) -> str:
 def skill_dir_for(agent: str, *, home: Path | None = None) -> Path:
     """Return the user-global skills directory for one agent."""
     validate_agent_name(agent)
+    if agent not in _AGENT_SKILL_RELATIVE:
+        raise SnowError(
+            "skill_target_unsupported",
+            f"Agent {agent!r} has no verified Skill install location.",
+            next_steps=(
+                "Run 'snow-agent skill' without arguments to install into every"
+                " agent with a verified Skill location.",
+            ),
+        )
     root = home if home is not None else Path.home()
     return root.joinpath(*_AGENT_SKILL_RELATIVE[agent])
 
@@ -95,7 +115,10 @@ def install_snow_skill(
     write is idempotent: existing ``SKILL.md`` files are overwritten.
     """
     selected = _resolve_agents(agents)
-    body = render_snow_skill_markdown(list(skill_install_agents()))
+    # Pre-validate every destination so a mixed list fails before any write.
+    for agent in selected:
+        skill_dir_for(agent, home=home)
+    body = render_snow_skill_markdown()
     installations: list[dict[str, str]] = []
     for agent in selected:
         path = skill_path_for(agent, home=home)

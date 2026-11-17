@@ -1,6 +1,6 @@
 # snow-agent 使用指南
 
-snow-agent 在本地或已注册的 SSH 设备上执行命令，复用目标机用户的登录态；跨设备时把开发方案提交给项目所在设备的原生编码 Agent（Codex / OpenCode / Claude Code / Antigravity CLI / ZCode）持久执行：同项目任务串行排队，Agent 独立实现，Snow 独立验证并受控提交 Git。
+snow-agent 在本地或已注册的 SSH 设备上执行命令，复用目标机用户的登录态；跨设备时把开发方案提交给项目所在设备的原生编码 Agent（Codex / OpenCode / Claude Code / Antigravity CLI / ZCode / Cursor）持久执行：同项目任务串行排队，Agent 独立实现，Snow 独立验证并受控提交 Git。
 
 所有命令都有离线分层 `--help`，`--json` 输出机器可读结果。本指南按工作流展开：先跑通命令，再看字段和错误处理。
 
@@ -29,7 +29,7 @@ snow-agent host remove main                        # 删除（仍被 command 引
 会加载 Skills 的调用方往往不知道 snow-agent 的存在。`skill` 写入一份极薄的发现用 Skill（名字 `snow`）：说明可用 snow-agent 委派其他 Agent，列出明确的 `--agent` 取值，并引导去各命令 `--help` 自学具体调用。不安装也能完整使用 CLI。固定正文在包内 [`src/snow_agent/skills/snow/SKILL.md`](../src/snow_agent/skills/snow/SKILL.md)（可人工 review）；安装时只替换其中的动态占位符（已交付委派目标列表）。
 
 ```bash
-snow-agent skill                         # 安装到全部已交付目标
+snow-agent skill                         # 安装到全部已验证 Skill 目录的委派目标
 snow-agent skill claude-code             # 只装到指定 Agent
 snow-agent skill codex opencode --json   # 多个 Agent；结构化结果
 ```
@@ -42,7 +42,7 @@ snow-agent skill codex opencode --json   # 多个 Agent；结构化结果
 | `antigravity` | `~/.gemini/config/skills/snow/SKILL.md` |
 | `zcode` | `~/.zcode/skills/snow/SKILL.md` |
 
-重复执行会覆盖同名 `SKILL.md`（幂等更新）。
+`cursor` 虽已是可委派目标，但尚未验证其 Skill 安装目录，`skill cursor` 返回结构化错误（`skill_target_unsupported`）；Skill 正文仍会列出全部可委派目标。重复执行会覆盖同名 `SKILL.md`（幂等更新）。
 
 ## 一次性执行与可复用命令
 
@@ -63,7 +63,7 @@ snow-agent command run meishi -- unread            # 按注册配置执行
 
 ## 委派：把开发方案交给原生 Agent 持久执行
 
-委派把一份方案（plan）变成执行设备上的持久任务：原生 Agent（Codex / OpenCode / Claude Code / Antigravity CLI / ZCode）在独立会话中校准并实现，Snow 独立运行验证命令，再由同一会话通过受控脚本提交 Git，全程不依赖调用方在线。
+委派把一份方案（plan）变成执行设备上的持久任务：原生 Agent（Codex / OpenCode / Claude Code / Antigravity CLI / ZCode / Cursor）在独立会话中校准并实现，Snow 独立运行验证命令，再由同一会话通过受控脚本提交 Git，全程不依赖调用方在线。
 
 ### 1. 启动调度并确认目标可用
 
@@ -74,7 +74,7 @@ snow-agent daemon start      # 后台单实例调度器；已运行则原样报�
 snow-agent delegate targets  # 列出当前设备可用的委派目标
 ```
 
-`delegate targets` 只列出已交付且探测通过的目标；不可用时给出 `unavailable_reason`（如未安装、版本不在已验证基线、未登录），不需要额外诊断命令。已交付目标为 `codex`、`opencode`、`claude-code`、`antigravity`、`zcode`，探测要求与差异：
+`delegate targets` 只列出已交付且探测通过的目标；不可用时给出 `unavailable_reason`（如未安装、版本不在已验证基线、未登录），不需要额外诊断命令。已交付目标为 `codex`、`opencode`、`claude-code`、`antigravity`、`zcode`、`cursor`，探测要求与差异：
 
 | 目标 | 探测要求 | 执行差异 |
 | --- | --- | --- |
@@ -83,6 +83,7 @@ snow-agent delegate targets  # 列出当前设备可用的委派目标
 | `claude-code` | 已安装且版本在基线（2.1.204/2.1.269）、`claude auth status` 已登录 | 鉴权复用本机 `claude` 配置的登录态；以显式 bypassPermissions 无人值守执行 |
 | `antigravity` | 已安装且版本 ≥1.5.3、`agy` 有可用凭据 | 全放行模式执行，**任务必须限定在专用沙盒仓库**，不得指向日常使用或含敏感内容的目录 |
 | `zcode` | ZCode Desktop 内置 CLI（版本基线 0.17.x，经 `zcode doctor` 探测）、`node` 运行时可用、`~/.zcode/v2/credentials.json` 登录态存在、套餐缓存有可用条目（缓存文件缺失视为未知，由 ping 探针兜底）、一次最小 ping 探针通过 | 经桌面应用 bundle 内的 `zcode.cjs` 无头执行（非标准安装位置用 `SNOW_ZCODE_CJS_PATH` 指定）；CLI 无按任务选模型的参数，模型跟随账号默认；探测中的 ping 探针会消耗一次最小模型调用 |
+| `cursor` | Cursor Agent CLI（`cursor-agent`/`agent`，版本 ≥2026.11.13，经 `about`/`--version` 指纹）、`agent status --format json` 已登录或环境变量 `CURSOR_API_KEY` 非空 | 无头 `--print --output-format stream-json --force --trust`；`--workspace` 指向项目、`--add-dir` 授权任务目录；优先解析 `cursor-agent` 或 `SNOW_CURSOR_AGENT_PATH`（避免 PATH 上其它名为 `agent` 的程序）；不调用 `create-chat`（验证版本上会挂起）；**任务宜限定专用沙盒仓库** |
 
 ```text
 $ snow-agent delegate targets
@@ -125,7 +126,7 @@ snow-agent task show t-0000000000000000 --json     # 单任务全景
 | `state` | `queued` / `running` / `blocked` / `unknown` / `completed` / `cancelled` |
 | `stage` | `preflight` → `implement` → `validate` → `commit` → `finalize` |
 | `queue_position` / `blocked_by` | 项目内排队位置 / 挡住本任务的更早任务 |
-| `session` | 原生 Agent 会话 ID、所在设备与按目标给出的查看指引（codex 用 `codex resume <id>`，opencode 用 `opencode export <id>`，claude-code 用 `claude --resume <id>`，antigravity 的会话存于执行设备 `~/.gemini/antigravity-cli/conversations/`，zcode 用 `node <zcode.cjs> --resume <id>` 且会话数据在执行设备 `~/.zcode/cli/db/db.sqlite` 与 `~/.zcode/cli/log/` JSONL） |
+| `session` | 原生 Agent 会话 ID、所在设备与按目标给出的查看指引（codex 用 `codex resume <id>`，opencode 用 `opencode export <id>`，claude-code 用 `claude --resume <id>`，antigravity 的会话存于执行设备 `~/.gemini/antigravity-cli/conversations/`，zcode 用 `node <zcode.cjs> --resume <id>` 且会话数据在执行设备 `~/.zcode/cli/db/db.sqlite` 与 `~/.zcode/cli/log/` JSONL，cursor 用 `agent --resume <id>` / `cursor-agent`） |
 | `plan_adjustments` | 方案校准记录（Agent 对照最新源码的调整说明；`no_change` 标记无需改码） |
 | `validation` | Snow 独立运行的验证命令、退出码与输出摘要 |
 | `commits` | 每个仓库的 parent → head 提交哈希；无变更时记录 `no_change` |

@@ -8,8 +8,8 @@
 
 - **跨设备与本地命令执行**：支持备用机通过 SSH 调用主力机上已登录的业务 CLI（如 `meishi`），直接复用目标机用户的登录态与业务凭据，不复制私钥或业务令牌。
 - **可复用资源与自动化调度**：将目标设备（`host`）、可执行命令（`command`）与定时/事件任务（`job`）作为确定性资源管理，支持数据采集、确定性规则粗筛与后续动作编排。
-- **异步任务与跨 Agent 委派**：通过独立于单次调用生命周期的持久异步任务（`task`）管理长耗时执行与状态查询；跨 Agent 委派（`delegate`）把开发方案交给执行设备上的原生编码 Agent 持久执行，不预设固定主 Agent，并预留内置 Agent Loop（`agent`）。委派链路已交付 Codex / OpenCode / Claude Code / Antigravity / ZCode 五目标的本机闭环（任务持久化、项目 FIFO、分阶段上报、独立验证与受控提交）与跨设备 SSH 短请求转发；其他执行目标逐个验收接入。
-- **AI Native 统一能力接口**：人类用户、外部 Agent 与未来内置 Agent 共用同一套能力定义与执行逻辑。任意外部 Agent 无需预置 Prompt，仅凭 CLI 逐级 `--help` 即可发现能力、查询状态、完成配置并根据结构化输出与错误提示自主处理；可选的 `skill` 命令可向各已支持 Agent 写入薄的发现用 Skill，不安装也能完整使用。
+- **异步任务与跨 Agent 委派**：通过独立于单次调用生命周期的持久异步任务（`task`）管理长耗时执行与状态查询；跨 Agent 委派（`delegate`）把开发方案交给执行设备上的原生编码 Agent 持久执行，不预设固定主 Agent，并预留内置 Agent Loop（`agent`）。委派链路已交付 Codex / OpenCode / Claude Code / Antigravity / ZCode / Cursor 六目标的本机闭环（任务持久化、项目 FIFO、分阶段上报、独立验证与受控提交）与跨设备 SSH 短请求转发；其他执行目标逐个验收接入。
+- **AI Native 统一能力接口**：人类用户、外部 Agent 与未来内置 Agent 共用同一套能力定义与执行逻辑。任意外部 Agent 无需预置 Prompt，仅凭 CLI 逐级 `--help` 即可发现能力、查询状态、完成配置并根据结构化输出与错误提示自主处理；可选的 `skill` 命令可向已验证 Skill 目录的 Agent 写入薄的发现用 Skill，不安装也能完整使用。
 
 ### 整体架构
 
@@ -30,7 +30,7 @@ config / doctor Job Scheduler     Task Store / Worker
         执行与适配层（Execution Core）
   ├── LocalExecutor  → 本机 CLI / 进程
   ├── SshExecutor    → OpenSSH → 远端 CLI / snow-agent _rpc
-  └── Agent Adapter  → 目标外部 Agent 或会话（已交付五目标）
+  └── Agent Adapter  → 目标外部 Agent 或会话（已交付六目标）
 ```
 
 - **统一能力与入口层**：同源维护命令用途、参数约束、结果 Schema、错误码、恢复建议与权限说明；CLI、stdio MCP 与内部调用复用同一核心实现，查看帮助离线可用且不依赖 Daemon。
@@ -67,5 +67,5 @@ config / doctor Job Scheduler     Task Store / Worker
 - **CLI 使用指南**（全部已交付命令的调用方式、委派完整工作流、字段与错误处理）：[docs/cli-usage.md](docs/cli-usage.md)
 - **CLI 命令体系与模块划分**（顶层命令树、`help` 规范、`host` / `exec` / `command` / `delegate` / `task` / `daemon` / `job` / `agent` 模块契约、AI 友好 CLI 实现要求及分阶段交付）：[docs/cli-command-architecture.md](docs/cli-command-architecture.md)
 - **跨 Agent 任务委派与协同架构**（委派核心流程、Task Daemon / Worker / Task Store / Agent Adapter 职责边界与待验证项）：[docs/design.md](docs/design.md)
-- **外部 Agent 被委派执行能力调研结果**（Claude Code / Codex / OpenCode / Antigravity CLI / ZCode Desktop 的实测接入结论、能力矩阵、Snow Adapter 接口草案与无人值守风险）：[docs/agent-delegation-research/README.md](docs/agent-delegation-research/README.md)
+- **外部 Agent 被委派执行能力调研结果**（Claude Code / Codex / OpenCode / Antigravity CLI / ZCode Desktop / Cursor Agent CLI 的实测接入结论、能力矩阵、Snow Adapter 接口草案与无人值守风险）：[docs/agent-delegation-research/README.md](docs/agent-delegation-research/README.md)
 - **项目级开发运维 Skills**（`s-commit` / `s-plan` / `s-plan-v2` / `s-tag` 的调用契约、`script/s-*.sh` 工具与 GitHub Actions 发布流水线）：[docs/dev-skills.md](docs/dev-skills.md)

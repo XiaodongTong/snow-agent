@@ -122,6 +122,7 @@ _ADAPTER_MODULES = {
     "claude-code": "claude_code",
     "antigravity": "antigravity",
     "zcode": "zcode",
+    "cursor": "cursor",
 }
 
 
@@ -219,6 +220,14 @@ def native_viewer(agent: str, session_id: str) -> tuple[str, str]:
             " prompt, so pause/block this task first. Session data lives in"
             " ~/.zcode/cli/db/db.sqlite and the ~/.zcode/cli/log/ JSONL files on"
             " the execution device.",
+        )
+    if agent == "cursor":
+        return (
+            f"agent --resume {session_id}",
+            "On the execution device run 'agent --resume <session-id>' (or"
+            " cursor-agent) to inspect the native conversation; pause/block this"
+            " task before taking it over. Prefer the cursor-agent binary or"
+            " SNOW_CURSOR_AGENT_PATH when PATH has other programs named agent.",
         )
     return ("", "No native viewer is known for this agent.")
 

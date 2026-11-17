@@ -41,8 +41,13 @@ def fake_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def test_skill_path_map_covers_all_adapters() -> None:
-    assert set(_AGENT_SKILL_RELATIVE) == set(adapter_registry())
+    # Every delegation target is advertised in the Skill body; only targets
+    # with a verified Skill directory accept an install.
+    assert set(_AGENT_SKILL_RELATIVE) <= set(adapter_registry())
     assert set(skill_install_agents()) == set(_AGENT_SKILL_RELATIVE)
+    for agent in adapter_registry():
+        if agent not in _AGENT_SKILL_RELATIVE:
+            assert agent not in skill_install_agents()
 
 
 def test_skill_template_is_reviewed_markdown() -> None:
@@ -60,7 +65,7 @@ def test_render_substitutes_placeholders_only() -> None:
     assert "{{DELEGATION_AGENT_PROSE}}" not in rendered
     assert "{{DELEGATION_AGENT_BULLETS}}" not in rendered
     assert "name: snow" in rendered
-    for agent in skill_install_agents():
+    for agent in adapter_registry():
         assert f"- `{agent}`" in rendered
     assert "Codex" in rendered
     assert "Claude Code" in rendered
@@ -138,11 +143,32 @@ def test_install_is_idempotent_overwrite(fake_home: Path, capsys) -> None:
 
 
 def test_unknown_agent_returns_structured_error(fake_home: Path, capsys) -> None:
-    code, payload = json_out(capsys, "skill", "cursor", "--json")
+    code, payload = json_out(capsys, "skill", "no-such-agent", "--json")
     assert code == 1
     assert payload["ok"] is False
     assert payload["error"]["code"] == "unknown_agent"
+
+
+def test_unsupported_skill_agent_returns_structured_error(
+    fake_home: Path, capsys
+) -> None:
+    # cursor is a delivered delegation target but has no verified Skill
+    # install location, so an explicit install attempt fails structured.
+    code, payload = json_out(capsys, "skill", "cursor", "--json")
+    assert code == 1
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "skill_target_unsupported"
     assert not (fake_home / ".cursor").exists()
+
+
+def test_mixed_install_list_fails_without_partial_write(
+    fake_home: Path, capsys
+) -> None:
+    code, payload = json_out(capsys, "skill", "claude-code", "cursor", "--json")
+    assert code == 1
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "skill_target_unsupported"
+    assert not skill_path_for("claude-code", home=fake_home).exists()
 
 
 def test_text_output_lists_paths(fake_home: Path, capsys) -> None:

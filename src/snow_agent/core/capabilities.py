@@ -233,7 +233,8 @@ SKILL = _leaf(
             name="AGENT",
             help=(
                 "Delegation agent id to install into: codex, opencode, claude-code, "
-                "antigravity or zcode. Omit to install into all of them."
+                "antigravity or zcode. Omit to install into all of them. cursor has"
+                " no verified Skill install location yet."
             ),
             required=False,
             variadic=True,
@@ -251,6 +252,11 @@ SKILL = _leaf(
     ),
     errors=(
         ("unknown_agent", "An AGENT value is not a delivered delegation target."),
+        (
+            "skill_target_unsupported",
+            "The agent is a delegation target without a verified Skill install"
+            " location.",
+        ),
     ),
     side_effects=(
         "Creates or overwrites <agent-skills-root>/snow/SKILL.md under the user home "
@@ -646,8 +652,8 @@ DELEGATE = CommandDecl(
         " device that owns the project: an independent agent session implements,"
         " Snow independently validates, the same session commits through a"
         " controlled script. Delivered targets are codex, opencode, claude-code,"
-        " antigravity and zcode; only targets passing the current device's checks"
-        " are listed."
+        " antigravity, zcode and cursor; only targets passing the current device's"
+        " checks are listed."
     ),
 )
 
@@ -674,7 +680,8 @@ DELEGATE_SUBMIT = _leaf(
         _value(
             "--agent",
             "AGENT",
-            "Delegation target: codex, opencode, claude-code, antigravity or zcode.",
+            "Delegation target: codex, opencode, claude-code, antigravity, zcode"
+            " or cursor.",
             required=True,
         ),
         _value("--file", "FILE", "Read the plan text from this local file."),
