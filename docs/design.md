@@ -45,7 +45,7 @@
 
   | 目标 | 启动（新会话） | 续接 | 取消阶梯 | 版本基线与探测门槛 |
   | --- | --- | --- | --- | --- |
-  | `codex` | `codex exec --json --sandbox workspace-write -C <项目> --add-dir <任务目录> -`，提示词走 stdin | `codex exec resume <session-id> --json -`（拒绝 `-C/--sandbox`） | SIGTERM→SIGKILL | 0.166.x/0.167.x；`codex login status` 已登录 |
+  | `codex` | `codex exec --json --dangerously-bypass-approvals-and-sandbox -C <项目> --add-dir <任务目录> -`，提示词走 stdin | `codex exec resume <session-id> --json -`（拒绝 `-C`/沙盒旗标，继承原会话策略） | SIGTERM→SIGKILL | 0.166.x/0.167.x；`codex login status` 已登录 |
   | `opencode` | `opencode run --format json`，提示词走 stdin | `run -s <session-id>` | SIGTERM→SIGKILL | 1.18.x/1.19.x；有存储凭据；权限配置无 `ask` 规则 |
   | `claude-code` | `claude -p --output-format stream-json --verbose --permission-mode bypassPermissions`，提示词走 stdin | `-p --resume <session-id>`（沿用同一会话） | SIGTERM→SIGKILL | 2.1.204/2.1.269；`claude auth status` loggedIn |
   | `antigravity` | `agy --dangerously-skip-permissions --output-format stream-json -p <提示词>`，提示词走 argv | `--conversation <id>` | SIGINT→SIGTERM→SIGKILL | ≥1.5.3（1.1.x 会把文件写到工作目录之外）；`agy models` 有可用凭据；任务必须限定专用沙盒仓库 |
