@@ -296,8 +296,11 @@ def read_evidence_file(path: Path) -> dict[str, Any]:
 
 
 # ---- prompt construction -----------------------------------------------------
-# Keep prompts short: plan path first, one-line rules, one report command.
-# Fake-agent tests key off markers: 原始方案 / 提交阶段 / 未收到 / 独立验证未通过.
+# Each prompt opens with one complete sentence: what this round must do, and
+# the constraints that must not move. The plan path is absolute because it
+# lives outside the project cwd. Product files are named relative to that
+# plan's directory. The report command stays a single absolute invocation.
+# Fake-agent tests key off: 原始方案 / 提交阶段 / 未收到 / 独立验证未通过.
 
 
 def _cli_label(cli_argv: list[str]) -> str:
@@ -311,28 +314,25 @@ def build_implement_prompt(
     task_dir: Path,
     cli_argv: list[str],
 ) -> str:
-    adjustments = task_dir / "products" / "plan-adjustments.md"
     evidence = task_dir / "products" / "implemented.json"
     report_cmd = (
         f"{_cli_label(cli_argv)} task report {task_id} --stage implemented"
         f" --evidence-file {evidence}"
     )
     return (
-        f"## 原始方案（只读）\n"
-        f"{input_path}\n\n"
-        "先读方案与当前源码；校准过时路径/接口后再实现并自验。"
-        "目标与验收不变；勿覆盖方案快照；冲突则停止说明。\n\n"
-        f"## 产物\n"
-        f"- 校准记录：{adjustments}（无调整也写结论）\n"
-        f"- 证据：{evidence}\n"
+        "本轮要做的事：阅读下面的方案，在当前项目里实现并自验，然后上报 implemented。"
+        "方案里的目标和验收标准不能改；不要改方案文件；这一阶段不要 git commit。\n\n"
+        f"原始方案（只读）：{input_path}\n\n"
+        "产物写在方案文件同级的 products/ 里（不是项目目录）：\n"
+        "- plan-adjustments.md：对照当前代码的调整说明，没有调整也要写结论\n"
+        "- implemented.json：\n"
         '{"schema_version": 1, "plan_adjustments_file": "products/plan-adjustments.md",'
         ' "changes": [{"repo": "<repo>", "paths": ["src/a.py"]}],'
         ' "validation": [{"repo": "<repo>", "argv": ["python3", "-m", "pytest", "-q"]}],'
         ' "no_change": false}\n'
-        "repo 填真实 git 根绝对路径（多仓见任务产物 repos.txt）；"
-        "paths 与 git 实际变更一致；无代码改动时 no_change=true 仍须提供 validation。\n\n"
-        "## 上报\n"
-        "实现阶段勿 commit；文字“完成”无效。自验通过后执行并确认 accepted：\n"
+        "repo 填改动所在 git 仓库的绝对路径，多仓名单在同级 products/repos.txt；"
+        "paths 必须和 git 实际变更一致；没有代码改动时 no_change 为 true，仍要提供 validation。\n\n"
+        "自验通过后执行下面的命令，并确认输出里有 accepted。只回复「完成」不算上报：\n"
         f"{report_cmd}\n"
     )
 
@@ -351,15 +351,19 @@ def build_missing_report_prompt(
         f" --evidence-file {evidence}"
     )
     lines = [
-        f"Snow 未收到 {stage} 上报。勿重做开发、勿重复 commit；只补齐上报。",
-        f"命令：{stage_cmd}",
+        f"本轮要做的事：Snow 未收到 {stage} 上报。"
+        "不要重做开发，不要重复提交，只把这一次上报补上。",
+        f"执行并确认输出里有 accepted：{stage_cmd}",
     ]
     if stage == "implemented":
-        lines.append("证据结构同实现轮；未完成则先做最小必要工作再报。")
+        lines.append(
+            "证据写在方案同级的 products/implemented.json，结构与实现轮相同；"
+            "实现还没做完就先做完再报。"
+        )
     else:
         lines.append(
-            "committed.json：各仓库 parent/head，或 no_change=true。"
-            "提交只走受控脚本，勿手动 git commit。"
+            "证据写在任务目录的 products/committed.json：各仓 parent/head，或 no_change 为 true。"
+            "提交只走受控脚本，不要手动 git commit。"
         )
     if known_commits:
         recorded = "; ".join(f"{c['repo']}: {c['head']}" for c in known_commits)
@@ -367,12 +371,23 @@ def build_missing_report_prompt(
     return "\n".join(lines) + "\n"
 
 
-def build_repair_prompt(*, task_id: str, failure: dict[str, Any], cli_argv: list[str]) -> str:
+def build_repair_prompt(
+    *,
+    task_id: str,
+    task_dir: Path,
+    failure: dict[str, Any],
+    cli_argv: list[str],
+) -> str:
+    evidence = task_dir / "products" / "implemented.json"
+    report_cmd = (
+        f"{_cli_label(cli_argv)} task report {task_id} --stage implemented"
+        f" --evidence-file {evidence}"
+    )
     return (
-        f"Snow 独立验证未通过（任务 {task_id}）。修复后重跑自验并重报 implemented；勿缩减目标。\n"
+        "本轮要做的事：Snow 的独立验证未通过。"
+        "按原目标和验收标准修好，重新自验，再上报 implemented；不要缩小需求。\n"
         f"失败：{json.dumps(failure, ensure_ascii=False)}\n"
-        f"上报：{_cli_label(cli_argv)} task report {task_id} --stage implemented"
-        " --evidence-file <implemented.json 路径>\n"
+        f"执行并确认输出里有 accepted：{report_cmd}\n"
     )
 
 
@@ -385,16 +400,21 @@ def build_commit_prompt(
     script = task_dir / "commit.py"
     message_path = task_dir / "products" / "commit-message.txt"
     evidence = task_dir / "products" / "committed.json"
+    report_cmd = (
+        f"{_cli_label(cli_argv)} task report {task_id} --stage committed"
+        f" --evidence-file {evidence}"
+    )
     return (
-        f"进入提交阶段（任务 {task_id}）。勿改源码。\n"
-        f"1. 写提交信息：{message_path}\n"
-        f"2. 跑脚本：{script} {message_path}\n"
-        "3. 按脚本结果写 committed.json"
+        f"本轮进入提交阶段：实现已通过验证，只为任务 {task_id} 写提交信息、"
+        "调用受控脚本并上报 committed，不要再改源码。\n"
+        f"任务目录：{task_dir}\n"
+        "1. 把提交信息写入该目录下的 products/commit-message.txt（第一行是标题）。\n"
+        f"2. 执行：{script} {message_path}\n"
+        "3. 按脚本输出写入该目录下的 products/committed.json"
         '（有提交：{"schema_version":1,"commits":[{"repo":"<repo>","parent":"<p>","head":"<h>"}]}；'
-        '无变更：{"schema_version":1,"no_change":true}）\n'
-        f"4. 上报：{_cli_label(cli_argv)} task report {task_id} --stage committed"
-        f" --evidence-file {evidence}\n"
-        "禁止手动 git commit/push/amend/reset。\n"
+        '无变更：{"schema_version":1,"no_change":true}）。\n'
+        f"4. 执行并确认输出里有 accepted：{report_cmd}\n"
+        "不要手动 git commit、push、amend 或 reset。\n"
     )
 
 

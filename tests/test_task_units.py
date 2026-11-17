@@ -151,10 +151,14 @@ def test_stage_prompts_are_thin_and_plan_first(tmp_path: Path) -> None:
         task_dir=task_dir,
         cli_argv=cli,
     )
-    assert implement.lstrip().startswith("## 原始方案")
+    assert implement.startswith("本轮要做的事：")
+    assert "在当前项目里实现并自验，然后上报 implemented。" in implement
+    assert "原始方案（只读）" in implement
     assert str(input_path) in implement
+    assert "plan-adjustments.md" in implement
+    assert str(task_dir / "products" / "plan-adjustments.md") not in implement
+    assert implement.count(str(task_dir)) == 2
     assert "项目根" not in implement
-    assert "repos.txt" in implement
     assert "## 仓库" not in implement
     assert implement.count("task report t-1 --stage implemented") == 1
     assert "结束本轮前必须完成" not in implement
@@ -164,9 +168,12 @@ def test_stage_prompts_are_thin_and_plan_first(tmp_path: Path) -> None:
     commit = task_contract.build_commit_prompt(
         task_id="t-1", task_dir=task_dir, cli_argv=cli
     )
+    assert commit.startswith("本轮进入提交阶段：")
     assert "提交阶段" in commit.splitlines()[0]
+    assert "products/commit-message.txt" in commit
+    assert "products/committed.json" in commit
     assert commit.count("task report t-1 --stage committed") == 1
-    assert len(commit) < 700
+    assert len(commit) < 800
 
     missing = task_contract.build_missing_report_prompt(
         task_id="t-1",
@@ -174,17 +181,21 @@ def test_stage_prompts_are_thin_and_plan_first(tmp_path: Path) -> None:
         task_dir=task_dir,
         cli_argv=cli,
     )
+    assert missing.startswith("本轮要做的事：")
     assert "未收到" in missing
     assert missing.count("task report t-1 --stage implemented") == 1
-    assert len(missing) < 400
+    assert len(missing) < 500
 
     repair = task_contract.build_repair_prompt(
         task_id="t-1",
+        task_dir=task_dir,
         failure={"code": "validation_failed"},
         cli_argv=cli,
     )
+    assert repair.startswith("本轮要做的事：")
     assert "独立验证未通过" in repair
-    assert len(repair) < 350
+    assert str(task_dir / "products" / "implemented.json") in repair
+    assert len(repair) < 500
 
 
 # ---- evidence contract -----------------------------------------------------------
