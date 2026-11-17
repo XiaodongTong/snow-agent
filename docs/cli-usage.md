@@ -78,7 +78,7 @@ snow-agent delegate targets  # 列出当前设备可用的委派目标
 
 | 目标 | 探测要求 | 执行差异 |
 | --- | --- | --- |
-| `codex` | 已安装且版本在已验证基线（0.166.x/0.167.x）、`codex login status` 已登录 | workspace-write 沙盒内执行，任务目录经 `--add-dir` 单独授权 |
+| `codex` | 已安装且版本在已验证基线（0.166.x/0.167.x）、`codex login status` 已登录 | 以 `--dangerously-bypass-approvals-and-sandbox` 关闭审批与沙箱（与本机人工全权限用法一致），任务目录经 `--add-dir` 注入 |
 | `opencode` | 已安装且版本在基线（1.18.x/1.19.x）、已存储登录凭据、权限配置不含 `ask` 规则 | 无凭据会静默落到匿名免费模型，故探测明确拦截；`ask` 规则在 headless 下被自动拒绝，需配置 allow；模型由登录凭据自动选择 |
 | `claude-code` | 已安装且版本在基线（2.1.204/2.1.269）、`claude auth status` 已登录 | 鉴权复用本机 `claude` 配置的登录态；以显式 bypassPermissions 无人值守执行 |
 | `antigravity` | 已安装且版本 ≥1.5.3、`agy` 有可用凭据 | 全放行模式执行，**任务必须限定在专用沙盒仓库**，不得指向日常使用或含敏感内容的目录 |

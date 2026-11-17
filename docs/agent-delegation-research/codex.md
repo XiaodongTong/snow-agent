@@ -152,10 +152,10 @@ gtimeout 600 codex exec resume "$THREAD" --json '在 hello.py 末尾追加一行
 - **进程所有权**:Snow 直接 spawn `codex exec`(前台模式,Snow 持有进程组,SIGTERM 即 cancel);后台模式由 Snow 生成 wrapper(`setsid nohup sh -c 'codex exec …; echo EXIT=$? >> <artdir>/exit.log'`),所有权转移到远端会话,Snow 凭落盘事件/退出码/rollout 判定。两条模式都必须以 `--json` + `-o <file>` 运行。
 - **inspectCapabilities**:① `codex --version`(记录版本,flag 兼容性随版本变化);② `codex login status` 退出码(0=已登录);③ 离线沙盒探针 `codex sandbox -- sh -c 'touch <tmp>/probe && rm probe'`:macOS 期望成功,返回 `bwrap: … Operation not permitted` 即该机沙盒不可用 → 能力声明降级为"仅 danger-full-access";④ 读 `config.toml` 的 `sandbox_mode`/`approval_policy` 仅作展示,运行时不依赖默认值。
 - **startTask(input, cwd, sessionPolicy)**:
-  - 命令模板:`codex exec --json --sandbox <policy> [-C <cwd>] [-o <artdir>/last-message.txt] [--skip-git-repo-check] [<prompt|->]`,stdin 显式 `</dev/null` 或管道;`-C` 与进程 cwd 二者都设为项目路径以避免歧义。
-  - sessionPolicy=`fresh`(默认)/`resume:<id>`(改用 `codex exec resume <id> --json [prompt]`,**不可传 sandbox/-C**,恢复前须确认与原任务同 cwd 同沙盒)/`fork:<id>`。暂不启用 `--ephemeral`(需要可恢复)与 `--worktree`(Snow 侧已有 git 隔离策略)。
+  - 命令模板:`codex exec --json --dangerously-bypass-approvals-and-sandbox [-C <cwd>] [--add-dir <task-dir>] [-o <artdir>/last-message.txt] [--skip-git-repo-check] [<prompt|->]`,stdin 显式 `</dev/null` 或管道;`-C` 与进程 cwd 二者都设为项目路径以避免歧义。不使用 `--sandbox workspace-write`(会拒写任务产物目录 / IPC / 家目录外路径,与人用全权限不一致)。
+  - sessionPolicy=`fresh`(默认)/`resume:<id>`(改用 `codex exec resume <id> --json [prompt]`,**不可传 `-C`/沙盒旗标**,继承原会话策略)/`fork:<id>`。暂不启用 `--ephemeral`(需要可恢复)与 `--worktree`(Snow 侧已有 git 隔离策略)。
   - 启动后立即从 stdout 第一行解析 `thread.started.thread_id` 作为 Snow 侧 task 标识,并定位 rollout 文件路径(~/.codex/sessions/YYYY/MM/DD/rollout-*-<thread_id>.jsonl)用于断线恢复。
-  - 后台模式额外写 exit.log;Preflight 必须包含登录态与沙盒探针,失败则阻断提交。
+  - 后台模式额外写 exit.log;Preflight 必须包含登录态检查,失败则阻断提交。
 - **observeTask**:前台:流式读 stdout JSONL——`item.started/item.completed` 作进度(`command_execution` 可展示命令与退出码),`turn.completed`=本轮完成,`turn.failed`=执行失败(带 error.message);外层 `gtimeout`/`timeout` 兜底(退出码 124→超时)。后台/断线后:读 rollout 尾部——有 `turn.completed` 且 exit.log=0 → completed;最后事件为 `turn_aborted(reason=interrupted)` 或无 `turn.completed` → interrupted;`event_msg` 中 401/error → auth 阻塞。
 - **getResult**:收集 `-o` 文本文件(最终消息)、JSONL 中 `usage`(token 计量,额度感知输入)、`command_execution` 的 exit_code 列表、Snow 侧自行执行的产物校验(git status/diff、测试复跑)。**判定规则:进程 exit 0 + turn.completed 只代表"agent 轮次完成";任务成功必须由 Validate 步骤(复跑测试/检查产物)或解析最终消息确认**,未确认前不得标记 completed、不得放行 B→C 队列。
 - **cancelTask**:向前台进程发 SIGTERM(预期 exit 143,秒级退出);确认无孤儿(`pgrep -f 'codex exec'` 仅剩无关进程);随后以 rollout 尾部 `turn_aborted` 落档"已中止"。SIGINT 亦可(exit 1)。cancel 后的写入停止已实测(中断点之后无新文件)。
@@ -185,6 +185,6 @@ gtimeout 600 codex exec resume "$THREAD" --json '在 hello.py 末尾追加一行
 ## 8. 最终建议
 
 - **纳入 `delegate targets` 可用列表**(条件为:Preflight 通过登录态检查 + 沙盒探针 + 版本记录)。Codex CLI 是本次调研中无头委派成熟度最高的目标之一:事件流、最终消息文件、session 恢复、取消、断线续跑均有实测证据。
-- **允许的自动模式**:`codex exec --json --sandbox workspace-write`(macOS 等沙盒可用机器)+ 外层 timeout + 事件落盘;失败/中断后经 Snow 授权的 `exec resume` 续做;`--approve-for-me` 可作为"保留沙盒、免人工审批"的半自动档。
-- **不能自动承诺的行为**:① 未经用户显式授权不得使用 `danger-full-access`/`--yolo`(Linux 沙盒不可用机器上要么授权后用、要么阻断);② 不得在未 Validate 产物前标记 completed 或放行 B→C 队列;③ 401 鉴权失败必须挂起队列等待用户处理,不得自动重试硬闯;④ 不依赖 `codex queue`/app-server daemon 等实验外能力做核心链路(本轮未实测)。
+- **允许的自动模式**:`codex exec --json --dangerously-bypass-approvals-and-sandbox` + 外层 timeout + 事件落盘;失败/中断后经 Snow 授权的 `exec resume` 续做。委派须与本机人工全权限用法一致,不使用 `workspace-write`。
+- **不能自动承诺的行为**:① 不得在未 Validate 产物前标记 completed 或放行 B→C 队列;② 401 鉴权失败必须挂起队列等待用户处理,不得自动重试硬闯;③ 不依赖 `codex queue`/app-server daemon 等实验外能力做核心链路(本轮未实测)。
 - 后续补测项(不阻塞接入):429 限流的实际事件形态、SIGKILL 硬杀的孤儿行为、`codex queue` 投递、`--output-schema` 结构化结果约束(Snow 可用它强制 agent 返回 JSON 判定字段)。

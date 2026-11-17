@@ -1,11 +1,13 @@
 """Codex CLI adapter: the first delivered delegation target.
 
-Launch contract (from the delegation research, verified on 0.166.0/0.167.0):
-``codex exec --json --sandbox workspace-write -C <project> --add-dir <task-dir> -``
-with the prompt on stdin (EOF right after), and
+Launch contract (verified on 0.166.0/0.167.0; bypass flag required so delegated
+runs match human full-access usage and are not trapped by workspace-write):
+``codex exec --json --dangerously-bypass-approvals-and-sandbox -C <project>
+--add-dir <task-dir> -`` with the prompt on stdin (EOF right after), and
 ``codex exec resume <session_id> --json -`` for continuation (resume rejects
-``-C/--sandbox``). ``turn.completed`` + exit 0 only mean "the turn ended";
-business success is decided by the workflow core, never here.
+``-C`` / sandbox flags and inherits the original session policy).
+``turn.completed`` + exit 0 only mean "the turn ended"; business success is
+decided by the workflow core, never here.
 """
 
 from __future__ import annotations
@@ -252,14 +254,13 @@ class CodexAdapter:
         return CodexProcess(proc, argv_label=argv[0])
 
     def start(self, spec: AgentStartSpec) -> CodexProcess:
-        """Fresh session: ``codex exec --json --sandbox workspace-write ... -``."""
+        """Fresh session with approvals and sandbox fully bypassed."""
         binary = self._resolve_binary()
         argv = [
             binary,
             "exec",
             "--json",
-            "--sandbox",
-            "workspace-write",
+            "--dangerously-bypass-approvals-and-sandbox",
             "-C",
             str(spec.cwd),
             "--add-dir",
@@ -269,7 +270,7 @@ class CodexAdapter:
         return self._spawn(argv, spec)
 
     def resume(self, session_id: str, spec: AgentStartSpec) -> CodexProcess:
-        """Continue the same session; resume rejects -C/--sandbox."""
+        """Continue the same session; resume inherits the original bypass policy."""
         if not session_id:
             raise SnowError(
                 "agent_session_missing",

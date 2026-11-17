@@ -319,6 +319,66 @@ def test_targets_probe_with_fake_codex(snow_config: Path, fake_codex_bin: Path) 
     assert "binary" in names and "version" in names and "login" in names
 
 
+def test_codex_start_argv_bypasses_sandbox(
+    fake_codex_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Delegated Codex must not use workspace-write; match human full access."""
+    from snow_agent.adapters.codex import CodexAdapter
+    from snow_agent.core.agent_adapters import AgentStartSpec
+
+    captured: list[list[str]] = []
+
+    def fake_spawn(self, argv, spec):  # noqa: ANN001
+        captured.append(list(argv))
+
+        class _Proc:
+            pid = None
+            session_id = None
+            events = None
+            stderr_tail = ""
+            exit_code = 0
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def stop(self, *, grace_s=10.0):
+                return None
+
+            def group_alive(self):
+                return False
+
+            def join(self, timeout=5.0):
+                return None
+
+        return _Proc()
+
+    monkeypatch.setattr(CodexAdapter, "_spawn", fake_spawn)
+    adapter = CodexAdapter(binary=str(fake_codex_bin / "codex"))
+    spec = AgentStartSpec(
+        cwd=tmp_path / "project",
+        task_dir=tmp_path / "task",
+        prompt="do work",
+        env={},
+    )
+    adapter.start(spec)
+    assert len(captured) == 1
+    argv = captured[0]
+    assert "--dangerously-bypass-approvals-and-sandbox" in argv
+    assert "workspace-write" not in argv
+    assert "--sandbox" not in argv
+    assert argv[argv.index("-C") + 1] == str(spec.cwd)
+    assert argv[argv.index("--add-dir") + 1] == str(spec.task_dir)
+
+    adapter.resume("sess-1", spec)
+    resume_argv = captured[1]
+    assert resume_argv[1:4] == ["exec", "resume", "sess-1"]
+    assert "--sandbox" not in resume_argv
+    assert "--dangerously-bypass-approvals-and-sandbox" not in resume_argv
+
+
 def test_targets_probe_unknown_agent() -> None:
     result = probe_target("not-a-real-agent")
     assert not result.available
