@@ -96,25 +96,26 @@ def test_opencode_without_credentials_fails(
     assert _check(result, "credentials")["detail"] == "0 stored credential(s)"
 
 
-def test_opencode_ask_permission_fails(
+def test_opencode_ask_permission_still_available_with_auto(
     fake_opencode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """``--auto`` covers ask rules; probe must not mark the target unavailable."""
     _probe_config(tmp_path, monkeypatch, OPENCODE_ENV, {"permission": {"*": "ask"}})
     result = probe_target("opencode")
-    assert result.available is False
-    assert _check(result, "permission")["result"] == "fail"
-    assert "ask" in result.unavailable_reason
-    assert "*=ask" in result.unavailable_reason
+    assert result.available is True
+    assert result.unavailable_reason is None
+    assert _check(result, "permission")["result"] == "pass"
+    assert "--auto" in _check(result, "permission")["detail"]
 
 
-def test_opencode_missing_permission_config_fails(
+def test_opencode_missing_permission_config_still_available(
     fake_opencode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _probe_config(tmp_path, monkeypatch, OPENCODE_ENV, {"permission": "absent"})
     result = probe_target("opencode")
-    assert result.available is False
-    assert _check(result, "permission")["result"] == "fail"
-    assert "no permission configuration" in result.unavailable_reason
+    assert result.available is True
+    assert _check(result, "permission")["result"] == "pass"
+    assert "no permission configuration" in _check(result, "permission")["detail"]
 
 
 # ---- claude-code ----------------------------------------------------------------

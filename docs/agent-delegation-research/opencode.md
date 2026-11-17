@@ -265,18 +265,18 @@ curl -s -u opencode:change-me -X POST http://127.0.0.1:4096/session/$SID/abort  
 binary 存在+版本               opencode --version                    >=1.18.x(1.18.23/1.18.31 实测基线)
 登录态                         opencode auth list(非泄密)            credentials 非空;否则阻塞(无凭据会匿名兜底,不算失败但模型不可控)
 模型可用性                     opencode models | grep <model>        目标 model 必须在列
-权限基线                       opencode debug config(或读 config)   permission 必须为 allow/白名单;存在 ask 且无 --auto → 无人值守不可用
+权限基线                       Snow 启动显式 `--auto`               ask 由 `--auto` 自动批准;探测不再因 ask 配置阻断(deny 仍生效)
 serve 健康(可选)             GET /global/health(带 basic auth)    server 模式可用性
 额度粗信号                     opencode stats                        成本/token 汇总
 ```
 
 ### startTask(input, cwd, sessionPolicy) → TaskHandle
 
-- CLI 模式:`cd <cwd> && <stdin:prompt> opencode run [-s <sessionID>|-c] [-m <provider/model>] [--agent build] --format json [--title <task 标题>]`,后台启动,记录 PID。
+- CLI 模式:`cd <cwd> && <stdin:prompt> opencode run [--auto] [-s <sessionID>|-c] [-m <provider/model>] [--agent build] --format json [--title <task 标题>]`,后台启动,记录 PID。Snow 现行启动**必须**带 `--auto`,与人用全权限一致,不依赖配置白名单。
   - `sessionPolicy.isolation=new` → 不带 `-s/-c`;`resume` → `-s`;`fork` → `-s … --fork`【--fork 未实测】。
   - sessionID 从首个事件行提取(每行都带)。
 - Server 模式:`POST /session`(或复用 sessionID)→ `POST /session/{id}/prompt_async`(204);Handle = {serverBase, sessionID, auth}。执行所有权在 server,提交方退出不影响。
-- 必传 `-m`(显式模型);不支持内置 `/goal` 循环(多轮目标闭环由 Snow 外层 Validate 失败后以 `-s <sessionID>` 或同会话 `prompt_async` 续接实现);不支持/未验证的输入项:`-f` 附件(未实测)、超长 prompt 上限(未验证)。
+- 现行实现不传 `-m`(有凭据时由 CLI 选模型;无凭据探测阻断);不支持内置 `/goal` 循环(多轮目标闭环由 Snow 外层 Validate 失败后以 `-s <sessionID>` 或同会话 `prompt_async` 续接实现);不支持/未验证的输入项:`-f` 附件(未实测)、超长 prompt 上限(未验证)。
 
 ### observeTask(handle) → {state: started|running|completed|failed|cancelled|unknown, detail}
 

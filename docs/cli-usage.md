@@ -79,18 +79,18 @@ snow-agent delegate targets  # 列出当前设备可用的委派目标
 | 目标 | 探测要求 | 执行差异 |
 | --- | --- | --- |
 | `codex` | 已安装且版本在已验证基线（0.166.x/0.167.x）、`codex login status` 已登录 | 以 `--dangerously-bypass-approvals-and-sandbox` 关闭审批与沙箱（与本机人工全权限用法一致），任务目录经 `--add-dir` 注入 |
-| `opencode` | 已安装且版本在基线（1.18.x/1.19.x）、已存储登录凭据、权限配置不含 `ask` 规则 | 无凭据会静默落到匿名免费模型，故探测明确拦截；`ask` 规则在 headless 下被自动拒绝，需配置 allow；模型由登录凭据自动选择 |
-| `claude-code` | 已安装且版本在基线（2.1.204/2.1.269）、`claude auth status` 已登录 | 鉴权复用本机 `claude` 配置的登录态；以显式 bypassPermissions 无人值守执行 |
-| `antigravity` | 已安装且版本 ≥1.5.3、`agy` 有可用凭据 | 全放行模式执行，**任务必须限定在专用沙盒仓库**，不得指向日常使用或含敏感内容的目录 |
-| `zcode` | ZCode Desktop 内置 CLI（版本基线 0.17.x，经 `zcode doctor` 探测）、`node` 运行时可用、`~/.zcode/v2/credentials.json` 登录态存在、套餐缓存有可用条目（缓存文件缺失视为未知，由 ping 探针兜底）、一次最小 ping 探针通过 | 经桌面应用 bundle 内的 `zcode.cjs` 无头执行（非标准安装位置用 `SNOW_ZCODE_CJS_PATH` 指定）；CLI 无按任务选模型的参数，模型跟随账号默认；探测中的 ping 探针会消耗一次最小模型调用 |
-| `cursor` | Cursor Agent CLI（`cursor-agent`/`agent`，版本 ≥2026.11.13，经 `about`/`--version` 指纹）、`agent status --format json` 已登录或环境变量 `CURSOR_API_KEY` 非空 | 无头 `--print --output-format stream-json --force --trust`；`--workspace` 指向项目、`--add-dir` 授权任务目录；优先解析 `cursor-agent` 或 `SNOW_CURSOR_AGENT_PATH`（避免 PATH 上其它名为 `agent` 的程序）；不调用 `create-chat`（验证版本上会挂起）；**任务宜限定专用沙盒仓库** |
+| `opencode` | 已安装且版本在基线（1.18.x/1.19.x）、已存储登录凭据 | 无凭据会静默落到匿名免费模型，故探测明确拦截；启动显式传 `--auto` 自动批准 ask（与人用全权限一致，不依赖配置白名单）；模型由登录凭据自动选择 |
+| `claude-code` | 已安装且版本在基线（2.1.204/2.1.269）、`claude auth status` 已登录 | 鉴权复用本机 `claude` 配置的登录态；以显式 `--permission-mode bypassPermissions` 全放行执行 |
+| `antigravity` | 已安装且版本 ≥1.5.3、`agy` 有可用凭据 | 以 `--dangerously-skip-permissions` 全放行执行 |
+| `zcode` | ZCode Desktop 内置 CLI（版本基线 0.17.x，经 `zcode doctor` 探测）、`node` 运行时可用、`~/.zcode/v2/credentials.json` 登录态存在、套餐缓存有可用条目（缓存文件缺失视为未知，由 ping 探针兜底）、一次最小 ping 探针通过 | 经桌面应用 bundle 内的 `zcode.cjs` 无头执行（非标准安装位置用 `SNOW_ZCODE_CJS_PATH` 指定）；显式 `--mode yolo` 全放行；CLI 无按任务选模型的参数，模型跟随账号默认；探测中的 ping 探针会消耗一次最小模型调用 |
+| `cursor` | Cursor Agent CLI（`cursor-agent`/`agent`，版本 ≥2026.11.13，经 `about`/`--version` 指纹）、`agent status --format json` 已登录或环境变量 `CURSOR_API_KEY` 非空 | 无头 `--print --output-format stream-json --force --trust` 全放行；`--workspace` 指向项目、`--add-dir` 注入任务目录；优先解析 `cursor-agent` 或 `SNOW_CURSOR_AGENT_PATH`（避免 PATH 上其它名为 `agent` 的程序）；不调用 `create-chat`（验证版本上会挂起） |
 
 ```text
 $ snow-agent delegate targets
 Delegation targets:
   codex  available
   claude-code  available
-  opencode  unavailable — opencode permission configuration is not unattended-safe: ...
+  opencode  available
 ```
 
 ### 2. 提交方案

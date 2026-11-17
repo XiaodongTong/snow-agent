@@ -39,8 +39,8 @@
 | --- | --- | --- |
 | Claude Code | `claude auth status` loggedIn;显式 `--permission-mode bypassPermissions` + 工具白名单;cwd 禁止 `$HOME` | 实测鉴权来自 `~/.claude/settings.json` env 块的第三方中转令牌(非 Anthropic OAuth 订阅),额度/限流行为未验证;信封 success 不反映业务成败 |
 | Codex | `codex login status` 通过;Snow 启动显式传 `--dangerously-bypass-approvals-and-sandbox`(不依赖 config.toml 默认、也不使用 `workspace-write`);stdin 必须 `</dev/null` | 任务内失败仍 exit 0;沙盒档在部分 Linux 上不可用,故委派统一关闭审批与沙箱以匹配本机人工全权限用法;401 鉴权失败需挂起队列 |
-| OpenCode | 显式 `-m <provider/model>`(无凭据时会匿名兜底免费模型);权限必须 allow 白名单或 `--auto`(`ask` 非交互下静默拒绝);serve 模式必须设 `OPENCODE_SERVER_PASSWORD` | 模型/provider/网络错误在 stderr 同形(笼统 UnknownError);执行所有权在 server(杀 attach 客户端≠取消,必须 abort API);版本将漂移到 V2(权限字段改名) |
-| Antigravity(`agy`) | 版本 ≥1.5.3(1.1.x 有把文件写到 `$HOME` 的 cwd 缺陷);`agy models` 探针通过;**仅限 Snow 管理的专用沙盒仓库** | v1.5.3 headless 下细粒度 `permissions.allow` 规则实测全部不生效,无人值守唯一授权路径是 `--dangerously-skip-permissions`;假完成风险实测存在(工具被拒/写错位置仍 SUCCESS+"DONE");取消信号必须直达 agy PID(经 timeout 包装转发无效) |
+| OpenCode | 有存储凭据(无凭据时会匿名兜底免费模型);Snow 启动显式传 `--auto` 自动批准 ask(不依赖配置白名单);serve 模式必须设 `OPENCODE_SERVER_PASSWORD` | 模型/provider/网络错误在 stderr 同形(笼统 UnknownError);执行所有权在 server(杀 attach 客户端≠取消,必须 abort API);版本将漂移到 V2(权限字段改名) |
+| Antigravity(`agy`) | 版本 ≥1.5.3(1.1.x 有把文件写到 `$HOME` 的 cwd 缺陷);`agy models` 探针通过;Snow 启动显式 `--dangerously-skip-permissions` | v1.5.3 headless 下细粒度 `permissions.allow` 规则实测全部不生效,无人值守唯一授权路径是全放行;假完成风险实测存在(工具被拒/写错位置仍 SUCCESS+"DONE");取消信号必须直达 agy PID(经 timeout 包装转发无效) |
 | ZCode Desktop | 桌面端已登录且保持运行; 工作区需预先在桌面注册/信任; 桌面回显需启用 Web Remote Control | 原 CLI 方案无头运行但桌面端零回显(看不到任务); 桌面实时回显必须走 Web 远控或无障碍自动化; 远控依赖云端中继(`zcode.z.ai`); 纯 SSH 无图形环境无法驱动桌面回显 |
 | ZCode 内置 CLI | 桌面 App 已安装(bundle 内 CLI 0.17.1)+ `~/.zcode` 登录态;显式 `--mode yolo`;`--json` 信封,完成判定走 Snow Validate | 官方无独立 CLI 安装,App 升级替换 zcode.cjs 需 Preflight 版本校验;无 `--model` 按任务选模(跟随账号默认);登录过期/429 报错形态与 SSH 双机未实测;取消时无 JSON 信封(仅 stderr 单行 cancelled) |
 | Cursor Agent CLI | CLI ≥2026.11.13;`agent login` 或 `CURSOR_API_KEY`;显式 `--print --force --trust`;优先 `cursor-agent` / `SNOW_CURSOR_AGENT_PATH` 指纹 | 通用名 `agent` 易冲突;`create-chat` 打印 id 后挂起(不得用于取会话);团队可禁用 headless / Run Everything;真实编码闭环与 429 形态待登录设备补测 |

@@ -1,13 +1,15 @@
 """OpenCode CLI adapter for delegated execution.
 
 Launch contract (research-verified on 1.18.x, re-smoked on 1.19.5):
-``opencode run --format json`` with the prompt on stdin; resume is
-``opencode run -s <session-id> --format json``. Execution ownership stays in
-the ``run`` process itself (it embeds the server; there is no attach client),
-so cancelling means stopping this process group. The NDJSON stream carries
-``sessionID`` on every line; exit 0 only means the turn ended and exit 1 with
-``Error:`` on stderr marks infrastructure failure — business success is
-decided by the workflow core, never here.
+``opencode run --format json --auto`` with the prompt on stdin; resume is
+``opencode run -s <session-id> --format json --auto``. ``--auto`` auto-approves
+permissions that are not explicitly denied so delegated runs match human
+full-access usage (``ask`` rules otherwise auto-reject in headless). Execution
+ownership stays in the ``run`` process itself (it embeds the server; there is
+no attach client), so cancelling means stopping this process group. The NDJSON
+stream carries ``sessionID`` on every line; exit 0 only means the turn ended
+and exit 1 with ``Error:`` on stderr marks infrastructure failure — business
+success is decided by the workflow core, never here.
 
 No explicit ``-m`` model flag is passed: with credentials present the CLI
 selects an authenticated model; the probe rejects the no-credentials state
@@ -55,37 +57,32 @@ def _credentials_count(output: str) -> int:
     return int(match.group(1)) if match else 0
 
 
-def _permission_allows_unattended(config_output: str) -> tuple[bool, str]:
-    """The effective permission set must not contain an ``ask`` rule.
+def _permission_summary(config_output: str) -> str:
+    """Summarize configured permission rules for probe detail only.
 
-    Headless ``run`` auto-rejects ``ask`` tools instead of waiting, so an
-    ``ask`` rule breaks unattended execution; ``allow``/``deny`` are fine.
+    Availability no longer depends on this: Snow always launches with ``--auto``,
+    which auto-approves ``ask`` rules (explicit ``deny`` still applies).
     """
     try:
         config = json.loads(config_output)
     except json.JSONDecodeError:
-        return False, "could not parse 'opencode debug config' output"
+        return "could not parse 'opencode debug config' output"
     permission = config.get("permission") if isinstance(config, dict) else None
     if permission is None:
-        return False, "no permission configuration found (OpenCode defaults to ask)"
+        return "no permission configuration found (defaults to ask; --auto covers it)"
     if isinstance(permission, str):
-        if "ask" in permission:
-            return False, f"permission is {permission!r}; ask auto-rejects headless"
-        return True, f"permission: {permission}"
+        return f"permission: {permission}; launch uses --auto"
     if isinstance(permission, dict):
-        asks = sorted(
-            f"{target}={value}"
-            for target, value in permission.items()
-            if isinstance(value, str) and "ask" in value
+        return (
+            "permission rules: "
+            + json.dumps(permission, ensure_ascii=False)
+            + "; launch uses --auto"
         )
-        if asks:
-            return False, "ask rules present: " + ", ".join(asks)
-        return True, "permission rules: " + json.dumps(permission, ensure_ascii=False)
-    return False, "unrecognized permission configuration shape"
+    return "unrecognized permission configuration shape; launch uses --auto"
 
 
 def probe() -> ProbeResult:
-    """Check binary, verified version baseline, credentials and permissions."""
+    """Check binary, verified version baseline and credentials."""
     result = ProbeResult(agent=AGENT_NAME, available=True)
     binary, reason = probe_binary("opencode")
     if binary is None:
@@ -129,23 +126,16 @@ def probe() -> ProbeResult:
         return result
     try:
         config = run_probe([binary, "debug", "config"])
-        allowed, permission_detail = _permission_allows_unattended(config.stdout)
+        permission_detail = _permission_summary(config.stdout)
     except Exception as err:  # noqa: BLE001 - probe reports, never raises
-        allowed = False
-        permission_detail = f"opencode debug config failed: {err}"
+        permission_detail = f"opencode debug config failed: {err}; launch still uses --auto"
     result.checks.append(
         {
             "name": "permission",
-            "result": "pass" if allowed else "fail",
+            "result": "pass",
             "detail": permission_detail[-400:],
         }
     )
-    if not allowed:
-        result.available = False
-        result.unavailable_reason = (
-            f"opencode permission configuration is not unattended-safe: {permission_detail}."
-            " Set permission allow rules (ask rules auto-reject in headless runs)."
-        )
     return result
 
 
@@ -187,12 +177,12 @@ class OpenCodeAdapter:
         )
 
     def start(self, spec: AgentStartSpec) -> OpenCodeProcess:
-        """Fresh session: ``opencode run --format json`` (prompt on stdin)."""
+        """Fresh session with ``--auto`` so ask permissions are auto-approved."""
         binary = self._resolve_binary()
-        return self._spawn([binary, "run", "--format", "json"], spec)
+        return self._spawn([binary, "run", "--format", "json", "--auto"], spec)
 
     def resume(self, session_id: str, spec: AgentStartSpec) -> OpenCodeProcess:
-        """Continue the same session with ``-s <session-id>``."""
+        """Continue the same session with ``-s <session-id>`` and ``--auto``."""
         if not session_id:
             raise SnowError(
                 "agent_session_missing",
@@ -201,7 +191,7 @@ class OpenCodeAdapter:
             )
         binary = self._resolve_binary()
         return self._spawn(
-            [binary, "run", "-s", session_id, "--format", "json"],
+            [binary, "run", "-s", session_id, "--format", "json", "--auto"],
             spec,
         )
 

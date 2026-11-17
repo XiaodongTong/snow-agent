@@ -731,10 +731,9 @@ DELEGATE_TARGETS = _leaf(
     usage="snow-agent delegate targets [--host HOST]",
     details=(
         "A target is listed only when its adapter is delivered and the device"
-        " passes its checks (binary, verified version baseline, login state and,"
-        " for opencode, an unattended-safe permission configuration). Missing"
-        " targets carry an unavailable_reason instead of requiring extra"
-        " diagnostics commands."
+        " passes its checks (binary, verified version baseline and login/"
+        "credentials state). Missing targets carry an unavailable_reason"
+        " instead of requiring extra diagnostics commands."
     ),
     options=(
         _value(

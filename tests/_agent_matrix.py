@@ -160,9 +160,9 @@ def assert_round_argv(
     agent = harness.AGENT
     if agent == "opencode":
         if resumed:
-            assert rest == ["run", "-s", session_id, "--format", "json"]
+            assert rest == ["run", "-s", session_id, "--format", "json", "--auto"]
         else:
-            assert rest == ["run", "--format", "json"]
+            assert rest == ["run", "--format", "json", "--auto"]
     elif agent == "claude-code":
         base = [
             "-p",
