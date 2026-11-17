@@ -136,6 +136,54 @@ def test_report_idempotency_and_conflict(snow_config: Path) -> None:
     assert err.value.code == "report_conflict"
 
 
+# ---- stage prompts ---------------------------------------------------------------
+
+
+def test_stage_prompts_are_thin_and_plan_first(tmp_path: Path) -> None:
+    task_dir = tmp_path / "task"
+    (task_dir / "products").mkdir(parents=True)
+    input_path = task_dir / "input.md"
+    input_path.write_text("# plan\n", encoding="utf-8")
+    cli = ["snow-agent"]
+    implement = task_contract.build_implement_prompt(
+        task_id="t-1",
+        input_path=input_path,
+        task_dir=task_dir,
+        cli_argv=cli,
+    ).replace("__REPOS__", f"- {tmp_path / 'repo'}")
+    assert implement.lstrip().startswith("## 原始方案")
+    assert str(input_path) in implement
+    assert implement.count("task report t-1 --stage implemented") == 1
+    assert "结束本轮前必须完成" not in implement
+    assert "你是被 Snow 委派" not in implement
+    assert len(implement) < 1200
+
+    commit = task_contract.build_commit_prompt(
+        task_id="t-1", task_dir=task_dir, cli_argv=cli
+    )
+    assert "提交阶段" in commit.splitlines()[0]
+    assert commit.count("task report t-1 --stage committed") == 1
+    assert len(commit) < 700
+
+    missing = task_contract.build_missing_report_prompt(
+        task_id="t-1",
+        stage="implemented",
+        task_dir=task_dir,
+        cli_argv=cli,
+    )
+    assert "未收到" in missing
+    assert missing.count("task report t-1 --stage implemented") == 1
+    assert len(missing) < 400
+
+    repair = task_contract.build_repair_prompt(
+        task_id="t-1",
+        failure={"code": "validation_failed"},
+        cli_argv=cli,
+    )
+    assert "独立验证未通过" in repair
+    assert len(repair) < 350
+
+
 # ---- evidence contract -----------------------------------------------------------
 
 
