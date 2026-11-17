@@ -381,3 +381,84 @@ def test_zcode_ping_failure_fails(
         "plan",
         "ping",
     ]
+
+
+# ---- cursor -------------------------------------------------------------------
+
+
+CURSOR_ENV = "SNOW_FAKE_CURSOR_CONFIG"
+
+
+def test_cursor_probe_passes(fake_cursor_bin: Path) -> None:
+    result = probe_target("cursor")
+    assert result.available is True
+    assert result.unavailable_reason is None
+    assert [check["name"] for check in result.checks] == ["binary", "version", "login"]
+    assert all(check["result"] == "pass" for check in result.checks)
+    assert "2026.11.13" in _check(result, "version")["detail"]
+    assert "authenticated" in _check(result, "login")["detail"]
+    assert result.note is not None
+    assert "create-chat" in result.note
+
+
+def test_cursor_probe_passes_with_api_key(
+    fake_cursor_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _probe_config(tmp_path, monkeypatch, CURSOR_ENV, {"auth": "fail"})
+    monkeypatch.setenv("CURSOR_API_KEY", "test-key-not-a-secret")
+    result = probe_target("cursor")
+    assert result.available is True
+    assert _check(result, "login")["detail"] == "CURSOR_API_KEY is set"
+
+
+def test_cursor_version_below_minimum_fails(
+    fake_cursor_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _probe_config(tmp_path, monkeypatch, CURSOR_ENV, {"version": "2026.10.01-abc1234"})
+    result = probe_target("cursor")
+    assert result.available is False
+    assert "below the required minimum" in (result.unavailable_reason or "")
+    assert _check(result, "version")["result"] == "fail"
+    assert [check["name"] for check in result.checks] == ["binary", "version"]
+
+
+def test_cursor_unrecognized_version_fails(
+    fake_cursor_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _probe_config(tmp_path, monkeypatch, CURSOR_ENV, {"version": "cursor-beta"})
+    result = probe_target("cursor")
+    assert result.available is False
+    assert "unrecognized version output" in (result.unavailable_reason or "")
+
+
+def test_cursor_not_logged_in_fails(
+    fake_cursor_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _probe_config(tmp_path, monkeypatch, CURSOR_ENV, {"auth": "fail"})
+    result = probe_target("cursor")
+    assert result.available is False
+    assert "not logged in" in (result.unavailable_reason or "")
+    assert _check(result, "login")["result"] == "fail"
+    assert "Not logged in" in _check(result, "login")["detail"]
+
+
+def test_cursor_override_missing_fails(
+    fake_cursor_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SNOW_CURSOR_AGENT_PATH", str(tmp_path / "missing" / "cursor-agent"))
+    result = probe_target("cursor")
+    assert result.available is False
+    assert "points to a missing file" in (result.unavailable_reason or "")
+    assert _check(result, "binary")["result"] == "fail"
+    assert [check["name"] for check in result.checks] == ["binary"]
+
+
+def test_cursor_binary_missing_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    empty = tmp_path / "empty-bin"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    monkeypatch.delenv("SNOW_CURSOR_AGENT_PATH", raising=False)
+    result = probe_target("cursor")
+    assert result.available is False
+    assert "not found on PATH" in (result.unavailable_reason or "")
+    assert _check(result, "binary")["result"] == "fail"
