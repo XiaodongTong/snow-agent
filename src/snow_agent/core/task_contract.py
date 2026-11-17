@@ -309,12 +309,10 @@ def build_implement_prompt(
     task_id: str,
     input_path: Path,
     task_dir: Path,
-    project_root: Path | str,
     cli_argv: list[str],
 ) -> str:
     adjustments = task_dir / "products" / "plan-adjustments.md"
     evidence = task_dir / "products" / "implemented.json"
-    repos_file = task_dir / "products" / "repos.txt"
     report_cmd = (
         f"{_cli_label(cli_argv)} task report {task_id} --stage implemented"
         f" --evidence-file {evidence}"
@@ -322,7 +320,6 @@ def build_implement_prompt(
     return (
         f"## 原始方案（只读）\n"
         f"{input_path}\n\n"
-        f"项目根：{project_root}\n"
         "先读方案与当前源码；校准过时路径/接口后再实现并自验。"
         "目标与验收不变；勿覆盖方案快照；冲突则停止说明。\n\n"
         f"## 产物\n"
@@ -332,8 +329,8 @@ def build_implement_prompt(
         ' "changes": [{"repo": "<repo>", "paths": ["src/a.py"]}],'
         ' "validation": [{"repo": "<repo>", "argv": ["python3", "-m", "pytest", "-q"]}],'
         ' "no_change": false}\n'
-        "repo 填项目根下真实 git 根的绝对路径；paths 与 git 实际变更一致；"
-        f"无代码改动时 no_change=true 仍须提供 validation。多仓对照：{repos_file}\n\n"
+        "repo 填真实 git 根绝对路径（多仓见任务产物 repos.txt）；"
+        "paths 与 git 实际变更一致；无代码改动时 no_change=true 仍须提供 validation。\n\n"
         "## 上报\n"
         "实现阶段勿 commit；文字“完成”无效。自验通过后执行并确认 accepted：\n"
         f"{report_cmd}\n"
