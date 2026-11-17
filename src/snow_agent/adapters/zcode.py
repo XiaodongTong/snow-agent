@@ -189,7 +189,7 @@ def _probe_ping(node: str, cjs: str) -> tuple[bool, str]:
         session_id = None
     if proc.returncode == 0 and isinstance(session_id, str) and session_id:
         return True, f"ping round completed (session {session_id})"
-    detail = (stderr or stdout).strip()[-_STDERR_TAIL:]
+    detail = (stderr or stdout).decode("utf-8", errors="replace").strip()[-_STDERR_TAIL:]
     return False, detail or f"ping probe exited {proc.returncode} without a session"
 
 

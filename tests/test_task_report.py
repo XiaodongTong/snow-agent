@@ -1,0 +1,246 @@
+"""Exercise synchronous reporting through the real CLI, socket and Git boundary."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import tempfile
+from pathlib import Path
+
+import pytest
+
+from snow_agent.cli.app import run_cli
+from snow_agent.core import delegation, task_ipc
+from snow_agent.core.task_store import TaskStore, sha256_hex
+from test_task_units import git, make_repo
+
+
+@pytest.fixture
+def report_task(tmp_path, monkeypatch):
+    # macOS Unix sockets need a shorter path than pytest's default tree.
+    base = Path(tempfile.mkdtemp(prefix="snow-report-", dir="/tmp"))
+    monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(base))
+    repo = make_repo(tmp_path / "repo")
+    store = TaskStore()
+    result = delegation.submit_task(
+        cwd=str(repo), agent="codex", input_text="Implement the feature and test it.",
+        idempotency_key="report-test", store=store,
+    )
+    task_id = result["task_id"]
+    from snow_agent.runtime.worker import Worker
+
+    worker = Worker(store, task_id)
+    worker._run_preflight(store.get_task(task_id))
+    store.update_task(task_id, state="running", stage="implement")
+    server = task_ipc.TaskIpcServer(store.socket_path(task_id), task_ipc.make_worker_handler(store))
+    server.start()
+    monkeypatch.setenv("SNOW_TASK_SOCKET", str(store.socket_path(task_id)))
+    monkeypatch.setenv("SNOW_REPORT_TOKEN", "test-token")
+
+    def round_at(stage):
+        prior = store.active_attempt(task_id, store.get_task(task_id)["stage"])
+        if prior:
+            store.finish_attempt(prior["attempt_id"], "done")
+        store.set_stage(task_id, stage)
+        attempt = store.create_attempt(
+            task_id, stage, "start", report_token_digest=sha256_hex(b"test-token"),
+        )
+        monkeypatch.setenv("SNOW_ATTEMPT_ID", attempt["attempt_id"])
+        return attempt
+
+    round_at("implement")
+    try:
+        yield store, task_id, repo, round_at
+    finally:
+        server.stop()
+        worker._teardown()
+        shutil.rmtree(base)
+
+
+def implemented(**updates):
+    return {
+        "schema_version": 1, "summary": "Added feature", "plan_adjustments": "Reviewed; none",
+        "tests": "python -m pytest: passed", "tests_passed": True, "no_change": False,
+        **updates,
+    }
+
+
+def report(store, task_id, stage, data, capsys):
+    path = store.task_dir(task_id) / "report.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    rc = run_cli([
+        "task", "report", task_id, "--stage", stage, "--evidence-file", str(path), "--json",
+    ])
+    captured = capsys.readouterr()
+    return rc, json.loads(captured.out)
+
+
+def test_rejected_report_is_corrected_in_same_round_and_commit_is_synchronous(report_task, capsys):
+    store, task_id, repo, round_at = report_task
+    baseline = git("rev-parse", "HEAD", cwd=repo)
+    (repo / "feature.py").write_text("VALUE = 1\n")
+    for data, field in ((implemented(tests=" "), "tests"),
+                        (implemented(tests_passed=False), "tests_passed"),
+                        (implemented(no_change=True), "no_change")):
+        rc, result = report(store, task_id, "implemented", data, capsys)
+        assert rc != 0 and field in result["error"]["message"]
+        assert result["error"]["next_steps"]
+        assert store.latest_report(task_id, "implemented") is None
+    rc, result = report(store, task_id, "implemented", implemented(), capsys)
+    assert rc == 0 and result["status"] == "accepted"
+    assert git("rev-parse", "HEAD", cwd=repo) == baseline
+    assert delegation.verify_task(
+        {**store.get_task(task_id), "worker_pid": None}, store=store,
+    )["stage"] == "commit"
+    assert not store.steps_for(task_id, kind="validation_run")
+    round_at("commit")
+    rc, result = report(store, task_id, "committed", {"schema_version": 1}, capsys)
+    assert rc != 0 and "commit_message" in result["error"]["message"]
+    data = {"schema_version": 1, "commit_message": "feat: add feature\n\nVerified by tests"}
+    rc, result = report(store, task_id, "committed", data, capsys)
+    assert rc == 0 and result["status"] == "accepted"
+    head = git("rev-parse", "HEAD", cwd=repo)
+    assert head != baseline
+    assert git("status", "--porcelain", cwd=repo) == ""
+    assert git("log", "-1", "--format=%B", cwd=repo) == data["commit_message"]
+    rc2, duplicate = report(store, task_id, "committed", data, capsys)
+    assert rc2 == 0 and duplicate["receipt_id"] == result["receipt_id"]
+    assert git("rev-parse", "HEAD", cwd=repo) == head
+    assert len(store.steps_for(task_id, kind="commit_done")) == 1
+    rc, conflict = report(
+        store, task_id, "committed", dict(data, commit_message="different"), capsys,
+    )
+    assert rc != 0 and conflict["error"]["code"] == "report_conflict"
+    accepted = store.latest_report(task_id, "committed")
+    assert json.loads(Path(accepted["evidence_path"]).read_text()) == data
+
+
+def test_content_drift_is_rejected_before_committing_and_can_be_fixed(report_task, capsys):
+    store, task_id, repo, round_at = report_task
+    target = repo / "feature.py"
+    target.write_text("VALUE = 1\n")
+    assert report(store, task_id, "implemented", implemented(), capsys)[0] == 0
+    round_at("commit")
+    target.write_text("VALUE = 2\n")
+    message = {"schema_version": 1, "commit_message": "feat: add feature"}
+    rc, result = report(store, task_id, "committed", message, capsys)
+    assert rc != 0 and result["error"]["code"] == "commit_precondition_failed"
+    assert result["error"]["next_steps"]
+    assert not store.steps_for(task_id, kind="commit_done")
+    assert store.latest_report(task_id, "committed") is None
+    target.write_text("VALUE = 1\n")
+    assert report(store, task_id, "committed", message, capsys)[0] == 0
+
+
+def test_accepted_implementation_evidence_cannot_be_replaced(report_task, capsys):
+    store, task_id, repo, _ = report_task
+    (repo / "feature.py").write_text("VALUE = 1\n")
+    data = implemented()
+    rc, accepted = report(store, task_id, "implemented", data, capsys)
+    assert rc == 0
+    rc, duplicate = report(store, task_id, "implemented", data, capsys)
+    assert rc == 0 and duplicate["receipt_id"] == accepted["receipt_id"]
+    rc, conflict = report(store, task_id, "implemented", implemented(summary="different"), capsys)
+    assert rc != 0 and conflict["error"]["code"] == "report_conflict"
+    persisted = store.latest_report(task_id, "implemented")
+    assert json.loads(Path(persisted["evidence_path"]).read_text()) == data
+    assert len(store.steps_for(task_id, kind="implementation_accepted")) == 1
+
+
+@pytest.mark.parametrize("case", ["wrong_stage", "cancelled", "stale", "plan", "head", "branch"])
+def test_invalid_task_state_is_rejected_immediately(report_task, capsys, monkeypatch, case):
+    store, task_id, repo, _ = report_task
+    (repo / "feature.py").write_text("VALUE = 1\n")
+    stage = "implemented"
+    if case == "wrong_stage":
+        stage = "committed"
+    elif case == "cancelled":
+        store.update_task(task_id, cancel_requested=1)
+    elif case == "stale":
+        monkeypatch.setenv("SNOW_REPORT_TOKEN", "other-token")
+    elif case == "plan":
+        Path(store.get_task(task_id)["input_path"]).write_text("Changed goals")
+    elif case == "head":
+        git("add", "-A", cwd=repo)
+        git("commit", "-qm", "unauthorized", cwd=repo)
+    elif case == "branch":
+        git("checkout", "-qb", "other", cwd=repo)
+    rc, result = report(store, task_id, stage, implemented(), capsys)
+    assert rc != 0 and result["error"]["next_steps"]
+    assert store.latest_report(task_id, stage) is None
+
+
+def test_no_change_report_matches_reality_and_creates_no_empty_commit(report_task, capsys):
+    store, task_id, repo, round_at = report_task
+    baseline = git("rev-parse", "HEAD", cwd=repo)
+    assert report(store, task_id, "implemented", implemented(no_change=True), capsys)[0] == 0
+    round_at("commit")
+    data = {"schema_version": 1, "commit_message": "No changes required after review"}
+    assert report(store, task_id, "committed", data, capsys)[0] == 0
+    assert git("rev-parse", "HEAD", cwd=repo) == baseline
+    assert len(store.steps_for(task_id, kind="no_change")) == 1
+
+
+@pytest.mark.parametrize("case", ["missing", "bad_json", "not_object", "large", "unicode", "nan"])
+def test_malformed_evidence_is_rejected_with_recovery_guidance(report_task, capsys, case):
+    store, task_id, repo, _ = report_task
+    path = store.task_dir(task_id) / "invalid.json"
+    raw = {
+        "bad_json": b"{", "not_object": b"[]", "large": b" " * (256 * 1024 + 1),
+        "unicode": b'{"summary":"\\ud800"}', "nan": b'{"summary":NaN}',
+    }.get(case)
+    if raw is not None:
+        path.write_bytes(raw)
+    rc = run_cli(["task", "report", task_id, "--stage", "implemented",
+                  "--evidence-file", str(path), "--json"])
+    result = json.loads(capsys.readouterr().out)
+    assert rc != 0 and result["error"]["code"] == "invalid_evidence"
+    assert result["error"]["next_steps"]
+    assert store.latest_report(task_id, "implemented") is None
+
+
+def test_plan_snapshot_is_checked_before_commit(report_task, capsys):
+    store, task_id, repo, round_at = report_task
+    (repo / "feature.py").write_text("VALUE = 1\n")
+    assert report(store, task_id, "implemented", implemented(), capsys)[0] == 0
+    round_at("commit")
+    plan = Path(store.get_task(task_id)["input_path"])
+    original = plan.read_bytes()
+    plan.write_text("Changed acceptance criteria")
+    data = {"schema_version": 1, "commit_message": "feat: add feature"}
+    rc, result = report(store, task_id, "committed", data, capsys)
+    assert rc != 0 and result["error"]["code"] == "invalid_evidence"
+    assert not store.steps_for(task_id, kind="commit_done")
+    plan.write_bytes(original)
+    assert report(store, task_id, "committed", data, capsys)[0] == 0
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_persisted_legacy_validation_stage_resumes_without_test_reruns(report_task, accepted):
+    store, task_id, _, _ = report_task
+    store.update_task(task_id, state="blocked", stage="validate", session_id="existing-session")
+    if accepted:
+        store.add_step(task_id, "validate", "validated", {"snapshots": []})
+    verdict = delegation.verify_task(store.get_task(task_id), store=store)
+    assert verdict["action"] == "requeue"
+    assert verdict["stage"] == ("commit" if accepted else "implement")
+    assert not store.steps_for(task_id, kind="validation_run")
+
+
+@pytest.mark.parametrize("operation", ["rename", "delete"])
+def test_reports_commit_already_staged_renames_and_deletions(report_task, capsys, operation):
+    store, task_id, repo, round_at = report_task
+    if operation == "rename":
+        git("mv", "README.md", "说明 文档.md", cwd=repo)
+    else:
+        git("rm", "README.md", cwd=repo)
+    assert report(store, task_id, "implemented", implemented(), capsys)[0] == 0
+    round_at("commit")
+    rc, result = report(store, task_id, "committed", {
+        "schema_version": 1, "commit_message": f"refactor: {operation} documentation",
+    }, capsys)
+    assert rc == 0, result
+    assert git("status", "--porcelain", cwd=repo) == ""
+    assert not (repo / "README.md").exists()
+    if operation == "rename":
+        assert (repo / "说明 文档.md").read_text() == "# test\n"

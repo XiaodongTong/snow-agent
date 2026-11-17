@@ -19,7 +19,6 @@ from typing import Any
 from .errors import SnowError
 
 _GIT_TIMEOUT_S = 60.0
-VALIDATION_TIMEOUT_S = 900.0
 
 # Operations that mean "a merge/rebase/... is in progress" inside the git dir.
 _IN_PROGRESS_MARKERS = (
@@ -248,7 +247,7 @@ def status_changes(repo_path: Path) -> list[dict[str, str]]:
 
 @dataclass
 class RepoSnapshot:
-    """Frozen workspace state used as the validation and commit object."""
+    """Frozen workspace state used as the implementation acceptance and commit object."""
 
     repo_path: str
     head: str
@@ -297,80 +296,6 @@ def changed_paths(snapshots: list[RepoSnapshot]) -> dict[str, list[str]]:
     }
 
 
-def _deny_validation_argv(argv: list[str]) -> str | None:
-    banned = {
-        "sudo", "doas", "su", "pkexec", "osascript", "rm", "shred", "dd", "mkfs",
-        "shutdown", "reboot", "kill", "pkill", "killall", "launchctl", "systemctl",
-        "git", "curl", "wget",
-    }
-    shells = {"sh", "bash", "zsh", "fish", "csh", "tcsh", "ksh", "dash"}
-    if not argv:
-        return "the command is empty"
-    program = os.path.basename(argv[0])
-    if program in banned:
-        return f"{program} is not an accepted validation command"
-    if program in shells and "-c" in argv:
-        return "shell -c strings are not accepted; use the project's explicit entry point"
-    if any("\x00" in part for part in argv):
-        return "the command contains NUL bytes"
-    return None
-
-
-def run_validation_command(
-    repo_path: Path, argv: list[str], *, timeout_s: float = VALIDATION_TIMEOUT_S
-) -> dict[str, Any]:
-    """Execute one verified validation command with a direct exec (no shell).
-
-    The environment disables bytecode caches so test-generated ``__pycache__``
-    cannot masquerade as source drift in the post-run snapshot comparison.
-    """
-    reason = _deny_validation_argv(argv)
-    if reason:
-        raise SnowError(
-            "invalid_validation_command",
-            f"The validation command was rejected: {reason}.",
-            next_steps=(
-                "Validation commands come from the project instructions or the plan;"
-                " use the project's normal test/build entry point as a direct argv.",
-            ),
-            details={"argv": argv},
-        )
-    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
-    try:
-        proc = subprocess.run(
-            argv,
-            cwd=str(repo_path),
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            env=env,
-        )
-    except FileNotFoundError:
-        return {
-            "argv": argv,
-            "repo": str(repo_path),
-            "exit_code": 127,
-            "duration_ms": 0,
-            "summary": "program not found",
-        }
-    except subprocess.TimeoutExpired:
-        return {
-            "argv": argv,
-            "repo": str(repo_path),
-            "exit_code": None,
-            "duration_ms": int(timeout_s * 1000),
-            "summary": "timed out",
-        }
-    tail = ((proc.stdout or "") + (proc.stderr or ""))[-4000:]
-    return {
-        "argv": argv,
-        "repo": str(repo_path),
-        "exit_code": proc.returncode,
-        "duration_ms": 0,
-        "summary": tail,
-    }
-
-
 def controlled_commit(
     repo_path: Path,
     *,
@@ -380,9 +305,9 @@ def controlled_commit(
     message_path: Path,
     commit_label: str,
 ) -> dict[str, Any]:
-    """Stage exactly the validated paths and create one plain commit.
+    """Stage exactly the accepted paths and create one plain commit.
 
-    Checks HEAD, candidate tree and change list against the validated
+    Checks HEAD, candidate tree and change list against the accepted
     snapshot before staging; the commit intent is returned so the caller can
     persist it before committing.
     """
@@ -390,15 +315,15 @@ def controlled_commit(
     if current.head != expected_head:
         raise SnowError(
             "commit_precondition_failed",
-            f"HEAD in {str(repo_path)!r} changed since validation.",
+            f"HEAD in {str(repo_path)!r} changed since implementation acceptance.",
             next_steps=(
-                "Re-run validation; Snow does not commit against a moved HEAD.",
+                "Inspect and restore the accepted HEAD before retrying this report.",
             ),
             details={"expected": expected_head, "actual": current.head},
         )
     # Paths are compared without the staged/unstaged status distinction: a
     # retry round after an aborted commit (failed hook, crash between staging
-    # and commit) already has exactly the validated paths staged, which flips
+    # and commit) already has exactly the accepted paths staged, which flips
     # their porcelain status codes. Content equality is still enforced in
     # execute_commit by the staged-tree comparison against the candidate tree.
     if current.candidate_tree != expected_candidate_tree or sorted(
@@ -406,11 +331,11 @@ def controlled_commit(
     ) != sorted(c["path"] for c in expected_changes):
         raise SnowError(
             "commit_precondition_failed",
-            f"The workspace in {str(repo_path)!r} no longer matches the validated"
+            f"The workspace in {str(repo_path)!r} no longer matches the accepted"
             " snapshot.",
             next_steps=(
-                "Re-run validation after the workspace settles; Snow only commits"
-                " the exact verified state.",
+                "Restore the accepted workspace contents before retrying the commit report;"
+                " use task show to inspect the task state.",
             ),
         )
     intent = {
@@ -424,25 +349,35 @@ def controlled_commit(
 
 
 def execute_commit(repo_path: Path, intent: dict[str, Any], message_path: Path) -> dict[str, Any]:
-    """Stage the validated paths, verify the staged tree and commit."""
+    """Stage the accepted paths, verify the staged tree and commit."""
     if not intent["changes"]:
         # Callers handle the no-change path before reaching here, so an empty
         # intent is a contract violation; check before touching the index.
         raise SnowError(
             "commit_precondition_failed",
-            "A commit was requested for a repository without validated changes.",
+            "A commit was requested for a repository without accepted changes.",
             next_steps=("Snow does not create empty commits.",),
         )
-    paths = [change["path"] for change in intent["changes"]]
-    run_git(repo_path, "add", "-A", "--", *paths)
+    indexed = set(run_git(repo_path, "ls-files", "-z").split("\0"))
+    # A staged rename/deletion has already removed its old path from the
+    # index. Passing that missing path to git add would fail, although its
+    # deletion is already staged and belongs to the accepted candidate tree.
+    paths = [
+        change["path"] for change in intent["changes"]
+        if change["path"] in indexed or (repo_path / change["path"]).exists()
+        or (repo_path / change["path"]).is_symlink()
+    ]
+    if paths:
+        run_git(repo_path, "add", "-A", "--", *paths)
     staged_tree = run_git(repo_path, "write-tree").strip()
     if staged_tree != intent["candidate_tree"]:
         raise SnowError(
             "staged_tree_mismatch",
-            f"The staged tree in {str(repo_path)!r} differs from the validated"
+            f"The staged tree in {str(repo_path)!r} differs from the accepted"
             " candidate tree.",
             next_steps=(
-                "Snow does not commit a tree that was not validated; re-run validation.",
+                "Snow does not commit a tree that was not accepted;"
+                " submit a new implementation report.",
             ),
         )
     run_git(repo_path, "commit", "-F", str(message_path))
@@ -452,7 +387,7 @@ def execute_commit(repo_path: Path, intent: dict[str, Any], message_path: Path) 
     if parent != intent["parent"] or tree != intent["candidate_tree"]:
         raise SnowError(
             "commit_result_mismatch",
-            f"The created commit in {str(repo_path)!r} does not match the validated"
+            f"The created commit in {str(repo_path)!r} does not match the accepted"
             " object.",
             next_steps=("Check the repository history; Snow did not record this commit.",),
             details={"head": head, "parent": parent, "tree": tree},
@@ -514,8 +449,8 @@ def finalize_repo_check(
         raise SnowError(
             "finalize_tree_mismatch",
             f"The recorded commit tree in {str(repo_path)!r} differs from the"
-            " validated candidate tree.",
-            next_steps=("Verify the validated snapshot before completing.",),
+            " accepted candidate tree.",
+            next_steps=("Verify the accepted snapshot before completing.",),
         )
     if recorded_parent and parent != recorded_parent:
         raise SnowError(

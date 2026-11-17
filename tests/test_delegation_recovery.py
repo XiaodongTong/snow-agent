@@ -341,12 +341,12 @@ def test_verify_task_recovers_commit_after_crash(snow_config, tmp_path) -> None:
 # ---- committed but not reported ------------------------------------------------
 
 
-def test_committed_but_unreported_recovers_without_second_commit(
+def test_duplicate_commit_report_does_not_commit_twice(
     harness: loop.Harness, tmp_path
 ) -> None:
     repo = make_repo(tmp_path / "repo")
     baseline = git("rev-parse", "HEAD", cwd=repo)
-    harness.add_project(repo, commit_steps=["commit_only", "report"])
+    harness.add_project(repo, commit_steps=["duplicate_report"])
     task_id = harness.submit(repo)["task_id"]
     final = harness.wait_for(task_id, "completed", timeout_s=120)
 
@@ -359,7 +359,6 @@ def test_committed_but_unreported_recovers_without_second_commit(
     store = harness.store()
     assert [a["kind"] for a in store.attempts_for(task_id, "commit")] == [
         "start",
-        "missing_report",
     ]
     assert len(store.steps_for(task_id, kind="commit_done")) == 1
 
@@ -407,7 +406,7 @@ def test_multi_repo_workspace_commits_in_fixed_order(
     ]
     assert git("status", "--porcelain", cwd=repo_a) == ""
     assert git("status", "--porcelain", cwd=repo_b) == ""
-    assert [v["status"] for v in final["validation"]] == ["passed", "passed"]
+    assert [v["status"] for v in final["validation"]] == ["passed"]
 
 
 def test_multi_repo_partial_commit_failure_resumes_remaining_repo(
@@ -572,3 +571,26 @@ def test_daemon_restart_keeps_worker_running(harness: loop.Harness, tmp_path) ->
     status = services.daemon_status()
     assert status["running"] is True
     assert status["tasks"]["running"] == 0
+
+
+def test_worker_crash_after_accepted_report_observes_existing_round(harness, tmp_path):
+    repo = make_repo(tmp_path / "repo")
+    harness.add_project(repo, implement_steps=["report_then_pause"])
+    task_id = harness.submit(repo)["task_id"]
+    store = harness.store()
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if store.latest_report(task_id, "implemented") is not None:
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError("Implementation was never reported")
+    task = store.get_task(task_id)
+    old_pid = task["worker_pid"]
+    kill_worker(task)
+    wait_worker_replaced(harness, task_id, old_pid)
+    assert store.get_task(task_id)["stage"] == "implement"
+    assert not store.attempts_for(task_id, "commit")
+    final = harness.wait_for(task_id, "completed", timeout_s=60)
+    assert final["commits"]
+    assert len(store.attempts_for(task_id, "implement")) == 1

@@ -30,7 +30,7 @@ LOCKS_DIRNAME = "locks"
 LOGS_DIRNAME = "logs"
 
 TASK_STATES = ("queued", "running", "blocked", "unknown", "completed", "cancelled")
-STAGES = ("preflight", "implement", "validate", "commit", "finalize")
+STAGES = ("preflight", "implement", "commit", "finalize")
 REPORT_STAGES = ("implemented", "committed")
 ACTIVE_STATES = ("queued", "running", "blocked", "unknown")
 
@@ -570,7 +570,7 @@ class TaskStore:
     def consecutive_missing_reports(self, task_id: str, stage: str) -> int:
         """Automatic missing-report rounds since the last authorized round.
 
-        A user-authorized round (start/resume/repair) resets the automatic
+        A user-authorized round (start/resume) resets the automatic
         budget without erasing the persisted history.
         """
         with self.connect() as conn:

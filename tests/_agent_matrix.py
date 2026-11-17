@@ -28,6 +28,7 @@ import pytest
 
 import test_delegation_loop as loop
 from snow_agent.core import services
+from snow_agent.core.errors import SnowError
 from snow_agent.core.util import group_alive, process_alive
 from test_delegation_loop import git, make_repo
 from test_delegation_recovery import kill_worker, wait_for_session, wait_worker_replaced
@@ -289,12 +290,12 @@ def happy_path(harness: JsonlAgentHarness, tmp_path: Path) -> None:
     # itself only travels as the read-only snapshot path inside the prompt
     blocks = prompt_blocks(harness)
     assert len(blocks) == 2
-    assert "原始方案" in blocks[0]  # implement prompt
-    assert "提交阶段" in blocks[1]  # commit prompt
+    assert "Goal: Complete the plan" in blocks[0]  # implement prompt
+    assert "Goal: Review the current changes" in blocks[1]  # commit prompt
     if harness.AGENT in PROMPT_IN_STDIN:
-        assert all("原始方案" not in repr(line) for line in lines)
+        assert all("Goal: Complete the plan" not in repr(line) for line in lines)
     else:
-        assert "原始方案" in lines[0][-1]
+        assert "Goal: Complete the plan" in lines[0][-1]
 
 
 def fifo_b_then_c_same_project(harness: JsonlAgentHarness, tmp_path: Path) -> None:
@@ -359,16 +360,16 @@ def missing_report_auto_resume_same_session(
     assert_round_argv(harness, lines[1], resumed=True, session_id=session)
     assert_round_argv(harness, lines[2], resumed=True, session_id=session)
     blocks = prompt_blocks(harness)
-    assert "未收到" in blocks[1]
+    assert "missing" in blocks[1]
     assert "implemented" in blocks[1]
 
 
-def commit_missing_report_recovers_without_second_commit(
+def duplicate_commit_report_does_not_commit_twice(
     harness: JsonlAgentHarness, tmp_path: Path
 ) -> None:
     repo = make_repo(tmp_path / "repo")
     baseline = git("rev-parse", "HEAD", cwd=repo)
-    harness.add_project(repo, commit_steps=["commit_only", "report"])
+    harness.add_project(repo, commit_steps=["duplicate_report"])
     task_id = harness.submit(repo)["task_id"]
     final = harness.wait_for(task_id, "completed", timeout_s=120)
 
@@ -379,13 +380,8 @@ def commit_missing_report_recovers_without_second_commit(
     store = harness.store()
     assert [a["kind"] for a in store.attempts_for(task_id, "commit")] == [
         "start",
-        "missing_report",
     ]
     assert len(store.steps_for(task_id, kind="commit_done")) == 1
-    # the committed-report continuation knows the persisted commit
-    blocks = prompt_blocks(harness)
-    assert "未收到" in blocks[-1]
-    assert "committed" in blocks[-1]
 
 
 def late_report_within_grace_is_accepted(
@@ -452,8 +448,11 @@ def report_after_round_with_live_child_blocks(
     repo = make_repo(tmp_path / "repo")
     harness.add_project(repo, implement_steps=["child_alive"])
     task_id = harness.submit(repo)["task_id"]
-    final = harness.wait_for(task_id, "blocked")
-    assert final["error"]["code"] == "agent_processes_alive"
+    try:
+        final = harness.wait_for(task_id, "blocked")
+        assert final["error"]["code"] == "agent_processes_alive"
+    finally:
+        loop.stop_agent_groups(harness, task_id)
 
 
 def agent_exit_one_blocks_with_stderr_tail(
@@ -559,7 +558,7 @@ def cancel_running_stops_process_group(
     assert final["commits"] == []  # cancelled task records no Snow commit
 
 
-def validation_failure_blocks_then_repair_resumes(
+def agent_self_test_failure_blocks_then_resumes(
     harness: JsonlAgentHarness, tmp_path: Path
 ) -> None:
     repo = make_repo(tmp_path / "repo")
@@ -571,8 +570,23 @@ def validation_failure_blocks_then_repair_resumes(
     )
     task_id = harness.submit(repo)["task_id"]
     final = harness.wait_for(task_id, "blocked")
-    assert final["error"]["code"] == "validation_failed"
-    # user fixes the plan/test config, then resumes: repair round in same session
+    assert final["error"]["code"] == "agent_failed"
+    if harness.AGENT == "zcode":
+        # A failed envelope round has no session ID. Report correction is
+        # covered separately inside successful native rounds; a dead native
+        # round must not be restarted against an unowned workspace.
+        assert final["session"] is None
+        assert final["commits"] == []
+        with pytest.raises(SnowError) as err:
+            services.resume_delegation(task_id)
+        assert err.value.code == "resume_not_ready"
+        assert "no_session_to_resume" in err.value.message
+        assert [a["kind"] for a in harness.store().attempts_for(task_id, "implement")] == [
+            "start",
+        ]
+        assert harness.store().latest_report(task_id, "implemented") is None
+        return
+    # Fix the agent self-test, then resume the same session.
     harness.set_steps(repo, implement=["report"])
     harness.config["projects"][str(repo)]["implement"]["validation"] = [
         {"repo": str(repo), "argv": [sys.executable, "-c", "print('fixed')"]}
@@ -584,10 +598,10 @@ def validation_failure_blocks_then_repair_resumes(
     store = harness.store()
     session = fake_session_id(store, task_id)
     lines = argv_lines(harness)
-    assert len(lines) == 3  # implement start, repair round, commit round
+    assert len(lines) == 3  # implement start, resumed self-test, commit round
     assert_round_argv(harness, lines[1], resumed=True, session_id=session)
-    repair_blocks = [b for b in prompt_blocks(harness) if "独立验证未通过" in b]
-    assert len(repair_blocks) == 1
+    assert "missing implemented" in prompt_blocks(harness)[1]
+    assert [a["kind"] for a in store.attempts_for(task_id, "implement")] == ["start", "resume"]
 
 
 def no_change_task_completes_without_commit(
@@ -609,19 +623,17 @@ def no_change_task_completes_without_commit(
     assert git("rev-parse", "HEAD", cwd=repo) == baseline
 
 
-def wrong_commit_hash_report_blocked(harness: JsonlAgentHarness, tmp_path: Path) -> None:
+def invalid_commit_report_corrected_in_same_round(
+    harness: JsonlAgentHarness, tmp_path: Path
+) -> None:
     repo = make_repo(tmp_path / "repo")
-    harness.add_project(repo, commit_steps=["wrong_hashes"], implement_steps=["report"])
+    harness.add_project(repo, commit_steps=["invalid_then_report"], implement_steps=["report"])
     task_id = harness.submit(repo)["task_id"]
-    final = harness.wait_for(task_id, "blocked")
-    assert final["error"]["code"] == "commit_hash_mismatch"
-    # the controlled script already created exactly one commit; the retry round
-    # reports the real hashes and must not create a second commit
-    log_after_block = git("log", "--oneline", cwd=repo)
-    harness.set_steps(repo, commit=["report"])
-    services.resume_delegation(task_id)
     final = harness.wait_for(task_id, "completed")
-    assert git("log", "--oneline", cwd=repo) == log_after_block
+    store = harness.store()
+    assert (store.task_dir(task_id) / "rejected-report.json").exists()
+    assert len(store.attempts_for(task_id, "commit")) == 1
+    assert len(git("log", "--oneline", cwd=repo).splitlines()) == 2
     assert final["commits"][0]["head"] == git("rev-parse", "HEAD", cwd=repo)
 
 
@@ -806,3 +818,35 @@ def submit_requires_daemon(snow_config: Path, agent: str) -> None:
     with pytest.raises(Exception) as err:  # noqa: B017 - mirrors loop's assertion
         services.submit_delegation(cwd=str(repo), agent=agent, task="plan")
     assert "daemon_not_running" in str(err.value)
+
+
+def invalid_implementation_report_corrected_in_same_round(
+    harness: JsonlAgentHarness, tmp_path: Path
+) -> None:
+    repo = make_repo(tmp_path / "repo")
+    harness.add_project(repo, implement_steps=["invalid_implementation_then_report"])
+    task_id = harness.submit(repo)["task_id"]
+    final = harness.wait_for(task_id, "completed")
+    store = harness.store()
+    assert (store.task_dir(task_id) / "rejected-implementation.json").exists()
+    assert len(store.attempts_for(task_id, "implement")) == 1
+    assert len(store.attempts_for(task_id, "commit")) == 1
+    assert not store.steps_for(task_id, kind="validation_run")
+    assert final["validation"][0]["source"] == "agent"
+
+
+def missing_commit_report_resumes_same_session(harness: JsonlAgentHarness, tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "repo")
+    harness.add_project(repo, commit_steps=["missing", "report"])
+    task_id = harness.submit(repo)["task_id"]
+    final = harness.wait_for(task_id, "completed")
+    store = harness.store()
+    assert [a["kind"] for a in store.attempts_for(task_id, "commit")] == [
+        "start", "missing_report",
+    ]
+    lines = argv_lines(harness)
+    assert len(lines) == 3
+    assert_round_argv(harness, lines[2], resumed=True, session_id=fake_session_id(store, task_id))
+    assert "missing committed report" in prompt_blocks(harness)[2]
+    assert "Do not modify code" in prompt_blocks(harness)[2]
+    assert len(final["commits"]) == 1
