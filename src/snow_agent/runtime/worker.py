@@ -530,6 +530,12 @@ class Worker:
                 for repo in repos
             ],
         )
+        products = self.store.task_dir(self.task_id) / "products"
+        products.mkdir(parents=True, exist_ok=True)
+        (products / "repos.txt").write_text(
+            "".join(f"{repo.repo_path}\n" for repo in repos),
+            encoding="utf-8",
+        )
         self.store.add_step(
             self.task_id,
             "preflight",
@@ -546,7 +552,6 @@ class Worker:
         ):
             return "validate"
         task_dir = self.store.task_dir(self.task_id)
-        repos = self.store.repos_for(self.task_id)
         cli = delegation.cli_invocation()
         prior = self.store.attempts_for(self.task_id, "implement")
         if prior and task.get("blocked_reason") == "validation_failed":
@@ -570,8 +575,9 @@ class Worker:
                 task_id=self.task_id,
                 input_path=Path(task["input_path"]),
                 task_dir=task_dir,
+                project_root=task["project_key"],
                 cli_argv=cli,
-            ).replace("__REPOS__", "\n".join(f"- {repo['repo_path']}" for repo in repos))
+            )
             authorized = True
         self._agent_round(
             task,
