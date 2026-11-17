@@ -558,6 +558,7 @@ class Worker:
             failure_step = self.store.latest_step(self.task_id, kind="validation_failed")
             prompt = task_contract.build_repair_prompt(
                 task_id=self.task_id,
+                task_dir=task_dir,
                 failure=(failure_step or {}).get("detail", {}),
                 cli_argv=cli,
             )
