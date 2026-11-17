@@ -9,6 +9,7 @@ database sequence, never a client clock.
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import os
 import shutil
@@ -631,17 +632,43 @@ def targets(*, store: TaskStore | None = None) -> list[dict[str, Any]]:
 
 
 def cli_invocation() -> list[str]:
-    """Absolute CLI entry used inside agent prompts and scripts.
+    """CLI entry referenced inside agent prompts and generated scripts.
 
-    The fallback must use the running interpreter: it is executing snow_agent
-    code right now, so ``<sys.executable> -m snow_agent`` always works even
-    when no console script is on PATH and the PATH pythons cannot import the
-    package (a PATH ``python3`` produced unrunnable report commands).
+    A released install (wheel from PyPI, ``uv tool install`` / ``pipx``, or a
+    non-editable local install) presents the bare ``snow-agent`` command: the
+    agent process inherits the worker's environment (adapters spawn with
+    ``{**os.environ, ...}``), so the name resolves to the same global entry
+    the daemon was started with, and prompts stay portable across machine,
+    reinstall and upgrade. A dev checkout (editable install) keeps the
+    interpreter-pinned module invocation even when a released shim exists on
+    PATH, so report commands run the same dev code as the daemon and stay
+    schema-compatible (also what the test harness relies on: a PATH
+    ``python3`` cannot import the dev package).
     """
-    found = shutil.which("snow-agent")
-    if found:
-        return [found]
+    if not dev_checkout() and shutil.which("snow-agent"):
+        return ["snow-agent"]
     return [sys.executable or shutil.which("python3") or "python3", "-m", "snow_agent"]
+
+
+def dev_checkout() -> bool:
+    """True when this process runs the source tree via an editable install.
+
+    Detected from install metadata instead of a config switch: wheel installs
+    have no ``direct_url.json`` (or a non-editable one), while PEP 660
+    editable installs record ``dir_info.editable = true`` pointing at the
+    source tree.
+    """
+    try:
+        dist = importlib.metadata.distribution("snow-agent")
+    except importlib.metadata.PackageNotFoundError:
+        return True  # bare source tree without any installation
+    raw = dist.read_text("direct_url.json")
+    if not raw:
+        return False
+    try:
+        return bool(json.loads(raw).get("dir_info", {}).get("editable"))
+    except json.JSONDecodeError:
+        return False
 
 
 def stage_deadline_iso() -> str:

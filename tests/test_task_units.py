@@ -481,3 +481,69 @@ def test_read_plan_input_exclusive_options() -> None:
         read_plan_input(file=None, task=None)
     with pytest.raises(SnowError):
         read_plan_input(file="a.md", task="text")
+
+
+def test_cli_invocation_dev_checkout_pins_interpreter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dev checkouts pin the running interpreter even when a shim is on PATH.
+
+    Report commands must run the same dev code as the daemon; a released
+    global shim on PATH would report into it with foreign schema handling.
+    """
+    monkeypatch.setattr(delegation, "dev_checkout", lambda: True)
+    monkeypatch.setattr(delegation.shutil, "which", lambda name: "/usr/local/bin/snow-agent")
+    assert delegation.cli_invocation() == [sys.executable, "-m", "snow_agent"]
+
+
+def test_cli_invocation_released_install_uses_global_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Released installs reference the bare ``snow-agent`` command.
+
+    The agent process inherits the worker's PATH, so the bare name resolves
+    to the same global entry; prompts stay portable across machines.
+    """
+    monkeypatch.setattr(delegation, "dev_checkout", lambda: False)
+    monkeypatch.setattr(delegation.shutil, "which", lambda name: "/usr/local/bin/snow-agent")
+    assert delegation.cli_invocation() == ["snow-agent"]
+    monkeypatch.setattr(delegation.shutil, "which", lambda name: None)
+    assert delegation.cli_invocation() == [sys.executable, "-m", "snow_agent"]
+
+
+def test_dev_checkout_detection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Editable installs are dev checkouts; wheel installs are releases."""
+
+    class FakeDist:
+        def __init__(self, direct_url: str | None) -> None:
+            self._direct_url = direct_url
+
+        def read_text(self, name: str) -> str | None:
+            return self._direct_url
+
+    monkeypatch.setattr(
+        delegation.importlib.metadata,
+        "distribution",
+        lambda name: FakeDist(
+            '{"dir_info": {"editable": true}, "url": "file:///repo/snow-agent"}'
+        ),
+    )
+    assert delegation.dev_checkout() is True
+    monkeypatch.setattr(
+        delegation.importlib.metadata,
+        "distribution",
+        lambda name: FakeDist(None),
+    )
+    assert delegation.dev_checkout() is False
+    monkeypatch.setattr(
+        delegation.importlib.metadata,
+        "distribution",
+        lambda name: FakeDist('{"dir_info": {"editable": false}, "url": "file:///repo"}'),
+    )
+    assert delegation.dev_checkout() is False
+
+    def raise_missing(name: str) -> None:
+        raise delegation.importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(delegation.importlib.metadata, "distribution", raise_missing)
+    assert delegation.dev_checkout() is True
