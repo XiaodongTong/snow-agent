@@ -1,8 +1,8 @@
 """Task contracts: evidence schemas, validation policy and agent prompts.
 
-The prompts embed the calibration and reporting contract from the delegation
-requirements: the plan snapshot is immutable, the goal and acceptance
-criteria never shrink, and a text reply never replaces a stage report.
+Prompts stay thin so the plan itself stays primary. They still enforce the
+delegation contract: immutable plan snapshot, goals/acceptance never shrink,
+and a text reply never replaces a stage report.
 """
 
 from __future__ import annotations
@@ -19,20 +19,6 @@ from .errors import SnowError
 EVIDENCE_SCHEMA_VERSION = 1
 MAX_INPUT_BYTES = 256 * 1024
 MAX_EVIDENCE_BYTES = 256 * 1024
-
-CALIBRATION_PROMPT = (
-    "开始修改代码前，先读取当前源码、项目指令与本任务方案。此前排队任务可能已经改变实现。"
-    "保持本任务目标、需求边界与验收标准不变，检查方案中的路径、接口、依赖和步骤是否需要按当前代码调整；"
-    "记录必要调整后再实施。若目标已被实现，核实证据；若发现需求冲突或必须改变目标，停止并说明阻碍，"
-    "不擅自缩减需求。不要覆盖原始方案快照。"
-)
-
-REPORT_PROMPT = (
-    "实现、自验和文档同步完成后，调用 Snow 提供的完整 `task report ... --stage implemented` 命令，"
-    "确认返回成功。实现阶段不要 Git Commit。Snow 验证通过并下发提交阶段后，生成提交信息，"
-    "调用指定的受控 Git 脚本；确认提交成功后调用 `task report ... --stage committed` 并确认成功。"
-    "文字回复“完成”不能代替上报。上报后不要继续修改源码；下一阶段由 Snow 续接本会话。"
-)
 
 
 def load_input_text(raw: bytes) -> str:
@@ -310,6 +296,11 @@ def read_evidence_file(path: Path) -> dict[str, Any]:
 
 
 # ---- prompt construction -----------------------------------------------------
+# Each prompt opens with one complete sentence: what this round must do, and
+# the constraints that must not move. The plan path is absolute because it
+# lives outside the project cwd. Product files are named relative to that
+# plan's directory. The report command stays a single absolute invocation.
+# Fake-agent tests key off: 原始方案 / 提交阶段 / 未收到 / 独立验证未通过.
 
 
 def _cli_label(cli_argv: list[str]) -> str:
@@ -323,38 +314,26 @@ def build_implement_prompt(
     task_dir: Path,
     cli_argv: list[str],
 ) -> str:
+    evidence = task_dir / "products" / "implemented.json"
     report_cmd = (
         f"{_cli_label(cli_argv)} task report {task_id} --stage implemented"
-        f" --evidence-file {task_dir / 'products' / 'implemented.json'}"
+        f" --evidence-file {evidence}"
     )
     return (
-        "你是被 Snow 委派的执行 Agent。本提示由 Snow 生成，包含任务契约与方案引用。\n\n"
-        "## 方案校准\n"
-        f"{CALIBRATION_PROMPT}\n\n"
-        "## 原始方案（只读快照，不得修改）\n"
-        f"先完整读取：{input_path}\n\n"
-        "## 执行产物目录\n"
-        f"- 方案调整记录（必须创建，无调整也要写明检查结论）："
-        f"{task_dir / 'products' / 'plan-adjustments.md'}\n"
-        f"- 实现上报证据：{task_dir / 'products' / 'implemented.json'}\n\n"
-        "## 上报契约\n"
-        f"{REPORT_PROMPT}\n\n"
-        f"实现完成后的上报命令（完整执行并确认返回成功）：\n{report_cmd}\n\n"
-        "implemented.json 结构（schema_version=1）：\n"
+        "本轮要做的事：阅读下面的方案，在当前项目里实现并自验，然后上报 implemented。"
+        "方案里的目标和验收标准不能改；不要改方案文件；这一阶段不要 git commit。\n\n"
+        f"原始方案（只读）：{input_path}\n\n"
+        "产物写在方案文件同级的 products/ 里（不是项目目录）：\n"
+        "- plan-adjustments.md：对照当前代码的调整说明，没有调整也要写结论\n"
+        "- implemented.json：\n"
         '{"schema_version": 1, "plan_adjustments_file": "products/plan-adjustments.md",'
         ' "changes": [{"repo": "<repo>", "paths": ["src/a.py"]}],'
         ' "validation": [{"repo": "<repo>", "argv": ["python3", "-m", "pytest", "-q"]}],'
         ' "no_change": false}\n'
-        "repo 使用下方列出的仓库绝对路径；changes.paths 必须与 git 实际变更一致；"
-        "若方案已由前序任务完成，设 no_change=true 并仍提供验证命令。\n\n"
-        "## 本任务仓库\n"
-        "__REPOS__\n\n"
-        "## 结束本轮前必须完成（缺一不可）\n"
-        "1. 已运行自验且通过；\n"
-        "2. 已写入 plan-adjustments.md 与 implemented.json；\n"
-        "3. 已执行下面的上报命令，且输出包含 \"accepted\"：\n"
+        "repo 填改动所在 git 仓库的绝对路径，多仓名单在同级 products/repos.txt；"
+        "paths 必须和 git 实际变更一致；没有代码改动时 no_change 为 true，仍要提供 validation。\n\n"
+        "自验通过后执行下面的命令，并确认输出里有 accepted。只回复「完成」不算上报：\n"
         f"{report_cmd}\n"
-        "在本轮最终回复之前完成上报；不要以文字说明代替上报，也不要先结束回复再等下一轮提示。\n"
     )
 
 
@@ -366,42 +345,49 @@ def build_missing_report_prompt(
     cli_argv: list[str],
     known_commits: list[dict[str, str]] | None = None,
 ) -> str:
+    evidence = task_dir / "products" / f"{stage}.json"
     stage_cmd = (
         f"{_cli_label(cli_argv)} task report {task_id} --stage {stage}"
-        f" --evidence-file {task_dir / 'products' / f'{stage}.json'}"
+        f" --evidence-file {evidence}"
     )
     lines = [
-        f"Snow 未收到本任务 {stage} 阶段的有效上报，但你已结束本轮回复。",
-        "不要重新开发，不要重复 Git Commit；只检查事实并补齐上报。",
-        f"缺少阶段：{stage}",
-        f"补报命令（完整执行并确认返回成功）：\n{stage_cmd}",
-        f"证据文件路径：{task_dir / 'products' / f'{stage}.json'}",
+        f"本轮要做的事：Snow 未收到 {stage} 上报。"
+        "不要重做开发，不要重复提交，只把这一次上报补上。",
+        f"执行并确认输出里有 accepted：{stage_cmd}",
     ]
     if stage == "implemented":
         lines.append(
-            "implemented.json 按之前注入的结构生成；如实现尚未完成，先完成最小必要工作再上报。"
+            "证据写在方案同级的 products/implemented.json，结构与实现轮相同；"
+            "实现还没做完就先做完再报。"
         )
     else:
         lines.append(
-            "committed.json 包含各仓库 parent/head 或 no_change=true。"
-            "提交必须通过受控提交脚本完成，不要手动 git commit。"
+            "证据写在任务目录的 products/committed.json：各仓 parent/head，或 no_change 为 true。"
+            "提交只走受控脚本，不要手动 git commit。"
         )
     if known_commits:
         recorded = "; ".join(f"{c['repo']}: {c['head']}" for c in known_commits)
-        lines.append(
-            f"Snow 记录到以下提交已经存在：{recorded}。禁止再次提交；只补写 committed.json 并上报。"
-        )
-    return "\n".join(lines)
+        lines.append(f"已有提交：{recorded}。禁止再提交；只写 committed.json 并上报。")
+    return "\n".join(lines) + "\n"
 
 
-def build_repair_prompt(*, task_id: str, failure: dict[str, Any], cli_argv: list[str]) -> str:
+def build_repair_prompt(
+    *,
+    task_id: str,
+    task_dir: Path,
+    failure: dict[str, Any],
+    cli_argv: list[str],
+) -> str:
+    evidence = task_dir / "products" / "implemented.json"
+    report_cmd = (
+        f"{_cli_label(cli_argv)} task report {task_id} --stage implemented"
+        f" --evidence-file {evidence}"
+    )
     return (
-        f"Snow 对任务 {task_id} 的独立验证未通过，需要你在本会话中修复后重新上报 implemented。\n"
-        f"失败摘要：{json.dumps(failure, ensure_ascii=False)}\n"
-        "修复后重新运行自验，更新 implemented.json 并再次调用上报命令；"
-        "不要缩减目标或验收标准。\n"
-        f"上报命令：{_cli_label(cli_argv)} task report {task_id} --stage implemented"
-        " --evidence-file <implemented.json 路径>\n"
+        "本轮要做的事：Snow 的独立验证未通过。"
+        "按原目标和验收标准修好，重新自验，再上报 implemented；不要缩小需求。\n"
+        f"失败：{json.dumps(failure, ensure_ascii=False)}\n"
+        f"执行并确认输出里有 accepted：{report_cmd}\n"
     )
 
 
@@ -413,18 +399,22 @@ def build_commit_prompt(
 ) -> str:
     script = task_dir / "commit.py"
     message_path = task_dir / "products" / "commit-message.txt"
+    evidence = task_dir / "products" / "committed.json"
+    report_cmd = (
+        f"{_cli_label(cli_argv)} task report {task_id} --stage committed"
+        f" --evidence-file {evidence}"
+    )
     return (
-        f"实现已通过 Snow 独立验证。现在进入任务 {task_id} 的提交阶段。\n"
-        "要求：生成提交信息，调用指定提交脚本；不要继续改源码，不要重复开发。\n"
-        "步骤：\n"
-        f"1. 将提交信息写入 {message_path}（首行为标题）。\n"
-        f"2. 执行受控提交脚本：{script} {message_path}\n"
-        "3. 脚本返回各仓库 parent/head（或 no_change）后，生成 committed.json：\n"
-        '{"schema_version": 1, "commits": [{"repo": "<repo>", "parent": "<parent>",'
-        ' "head": "<head>"]}（无变更时 {"schema_version": 1, "no_change": true}）\n'
-        f"4. 上报并确认成功：{_cli_label(cli_argv)} task report {task_id} --stage committed"
-        f" --evidence-file {task_dir / 'products' / 'committed.json'}\n"
-        "不要手动执行 git commit、push、amend 或 reset；提交只经由脚本完成。\n"
+        f"本轮进入提交阶段：实现已通过验证，只为任务 {task_id} 写提交信息、"
+        "调用受控脚本并上报 committed，不要再改源码。\n"
+        f"任务目录：{task_dir}\n"
+        "1. 把提交信息写入该目录下的 products/commit-message.txt（第一行是标题）。\n"
+        f"2. 执行：{script} {message_path}\n"
+        "3. 按脚本输出写入该目录下的 products/committed.json"
+        '（有提交：{"schema_version":1,"commits":[{"repo":"<repo>","parent":"<p>","head":"<h>"}]}；'
+        '无变更：{"schema_version":1,"no_change":true}）。\n'
+        f"4. 执行并确认输出里有 accepted：{report_cmd}\n"
+        "不要手动 git commit、push、amend 或 reset。\n"
     )
 
 
