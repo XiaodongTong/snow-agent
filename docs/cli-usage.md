@@ -6,6 +6,7 @@ snow-agent 在本地或已注册的 SSH 设备上执行命令，复用目标机�
 
 ## 通用约定
 
+- **命令名**：安装后 `snow` 与 `snow-agent` 指向同一 CLI（帮助与示例统一写 `snow-agent`，可互换）。
 - **帮助**：任何层级 `--help`，如 `snow-agent host add --help`；加 `--json` 输出机器可读的能力对象（`snow-agent host add --help --json`）。帮助离线可用。
 - **结构化结果**：子命令支持 `--json`（放在子命令路径后），stdout 输出恰好一个 JSON 对象，成功为 `{"schema_version":1,"ok":true,...}`，失败为 `{"schema_version":1,"ok":false,"error":{"code","message","next_steps"}}`。
 - **退出码**：确认的业务退出码原样保留；Snow 自身失败为 1；超时或中断等结果不确定为 2。

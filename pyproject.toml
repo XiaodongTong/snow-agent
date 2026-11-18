@@ -36,6 +36,7 @@ Issues = "https://github.com/XiaodongTong/snow-agent/issues"
 dev = ["pytest>=7.4", "ruff>=0.4"]
 
 [project.scripts]
+snow = "snow_agent.entrypoints.cli:main"
 snow-agent = "snow_agent.entrypoints.cli:main"
 
 [tool.setuptools]
