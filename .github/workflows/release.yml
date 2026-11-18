@@ -5,15 +5,16 @@ on:
     tags:
       - "v*"
 
+# 两个 scope 必须在同一级 permissions 声明：permissions 块内未列出的 scope 一律归 none，
+# 若只在 job 级写 id-token: write 会把 contents 覆盖归零，checkout 拉取本仓库报 Repository not found。
 permissions:
   contents: read
+  # PyPI Trusted Publishing：以 OIDC 换取发布凭据，仓库无需存放 token
+  id-token: write
 
 jobs:
   publish-pypi:
     runs-on: ubuntu-latest
-    permissions:
-      # PyPI Trusted Publishing：以 OIDC 换取发布凭据，仓库无需存放 token
-      id-token: write
     steps:
       - uses: actions/checkout@v4
 
