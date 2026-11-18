@@ -45,7 +45,7 @@
 
 ## 安装
 
-已发布至 [PyPI](https://pypi.org/project/snow-agent/0.2.4/)，要求 Python >= 3.10，零第三方运行时依赖。一次安装同时提供 `snow` 与 `snow-agent` 两个等价命令入口（同一 CLI）：
+已发布至 [PyPI](https://pypi.org/project/snow-agent/0.2.5/)，要求 Python >= 3.10，零第三方运行时依赖。一次安装同时提供 `snow` 与 `snow-agent` 两个等价命令入口（同一 CLI）：
 
 ```bash
 pip install snow-agent         # PyPI 安装
