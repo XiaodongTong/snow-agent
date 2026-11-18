@@ -45,18 +45,15 @@
 
 ## 安装
 
-已发布至 [PyPI](https://pypi.org/project/snow-agent/0.2.5/)，要求 Python >= 3.10，零第三方运行时依赖。一次安装同时提供 `snow` 与 `snow-agent` 两个等价命令入口（同一 CLI）：
+已发布至 [PyPI](https://pypi.org/project/snow-agent/0.2.5/)，要求 Python >= 3.10，零第三方运行时依赖。
+
 
 ```bash
-pip install snow-agent         # PyPI 安装
-uvx snow-agent --version       # 免安装直接运行（推荐尝鲜）
-pipx install snow-agent        # 独立环境安装
-snow --version                 # 与 snow-agent --version 相同
-snow upgrade                   # 更新当前安装到 PyPI 最新稳定版
-snow upgrade --check           # 只检查是否有新版本
+# 一次安装，同时提供 `snow` 与 `snow-agent` 两个等价命令入口。
+pip install snow-agent
+snow-agent --version
+snow-agent upgrade    # 与 pip install --upgrade snow-agent 等价
 ```
-
-`snow upgrade` 按当前安装方式更新：`pip` 用同一解释器升级，`pipx` 与 `uv tool` 用各自的升级命令。源码 editable 安装和 `uvx` 一次性运行不会被覆盖；`uvx` 要最新版时用 `uvx --refresh snow-agent`。
 
 ---
 
