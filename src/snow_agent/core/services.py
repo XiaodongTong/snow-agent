@@ -43,6 +43,7 @@ __all__ = [
     "show_host",
     "submit_delegation",
     "test_host",
+    "upgrade_package",
 ]
 
 
@@ -219,3 +220,26 @@ def daemon_stop() -> dict[str, Any]:
 
 def daemon_status() -> dict[str, Any]:
     return _daemon_control().status()
+
+
+def _daemon_is_running() -> bool:
+    try:
+        return bool(_daemon_control().is_running())
+    except OSError:
+        return False
+
+
+def upgrade_package(*, check_only: bool = False) -> dict[str, Any]:
+    """Upgrade this install, and note when a running daemon still has old code."""
+    from .upgrade import upgrade
+
+    result = upgrade(check_only=check_only)
+    running = _daemon_is_running()
+    result["daemon_running"] = running
+    if running and result.get("updated"):
+        steps = list(result.get("next_steps") or [])
+        for step in ("snow-agent daemon stop", "snow-agent daemon start"):
+            if step not in steps:
+                steps.append(step)
+        result["next_steps"] = steps
+    return result

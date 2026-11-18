@@ -12,6 +12,22 @@ snow-agent 在本地或已注册的 SSH 设备上执行命令，复用目标机�
 - **退出码**：确认的业务退出码原样保留；Snow 自身失败为 1；超时或中断等结果不确定为 2。
 - **配置**：存储在 `~/.snow-agent/`（目录 0700、文件 0600），可用环境变量 `SNOW_AGENT_CONFIG_DIR` 指定其他位置。
 
+## 更新安装
+
+`snow upgrade` 把当前这条命令所属的安装更新到 PyPI 最新稳定版。`snow-agent upgrade` 与它相同。
+
+```bash
+snow upgrade                 # 有新版本则安装；已是最新则不改动
+snow upgrade --check         # 只比较版本
+snow upgrade --check --json
+```
+
+- `pip` 安装使用当前解释器的 `python -m pip install --upgrade snow-agent`（用户目录安装加 `--user`；解释器被标记为外部管理时加 `--break-system-packages`）。`pipx` 安装执行 `pipx upgrade snow-agent`。`uv tool` 安装执行 `uv tool upgrade snow-agent`。
+- 版本检查只访问 `https://pypi.org/pypi/snow-agent/json`，不接受包名、版本号或索引 URL，也不使用 sudo。
+- 源码 editable、本地路径或 VCS 安装不会被 PyPI 包覆盖。`uvx` / `uv tool run` 没有持久安装；发现新版本时返回 `upgrade_ephemeral`，下一步是 `uvx --refresh snow-agent`，或先 `uv tool install snow-agent`。
+- 安装成功后当前进程仍是旧版本，需要新开一条命令。daemon 正在运行时，先 `daemon stop` 再 `daemon start`，调度器才会用新代码；已经在跑的 Worker 会把当前轮次跑完。
+- `--json` 成功对象包含 `version`、`latest_version`、`installed_version`、`update_available`、`updated`、`installer`、`can_upgrade`、`blocker`、`checked_only`、`restart_required`、`daemon_running`、`next_steps`。有新版本但不能自动替换时，`--check` 仍成功退出，`can_upgrade` 为 false，`blocker` 为 `upgrade_editable`、`upgrade_unmanaged`、`upgrade_ephemeral`、`upgrade_not_installed` 或 `upgrade_tool_missing`。
+
 ## 初始化与目标设备
 
 ```bash

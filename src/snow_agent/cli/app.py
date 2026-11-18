@@ -133,6 +133,40 @@ def _cmd_skill(parsed: ParsedInvocation) -> int:
     return 0
 
 
+def _cmd_upgrade(parsed: ParsedInvocation) -> int:
+    result = services.upgrade_package(check_only=bool(parsed.options.get("--check")))
+    if parsed.options.get("--json"):
+        emit_json(success_envelope(result))
+        return 0
+    print(_render_upgrade(result))
+    return 0
+
+
+def _render_upgrade(result: dict) -> str:
+    version = result["version"]
+    latest = result["latest_version"]
+    installed = result["installed_version"]
+    installer = result["installer"]
+    if result["updated"]:
+        lines = [
+            f"Updated snow-agent {version} -> {installed} ({installer}).",
+            f"This process is still {version}; start a new command to use {installed}.",
+        ]
+        if result.get("daemon_running"):
+            lines.append(
+                "A running daemon keeps scheduling on the old code until it is"
+                " restarted. Workers already running finish the current round"
+                " on the old code."
+            )
+    elif result["update_available"]:
+        lines = [f"Update available: snow-agent {version} -> {latest} ({installer})."]
+    else:
+        lines = [f"snow-agent {version} is up to date."]
+    for step in result.get("next_steps") or ():
+        lines.append(f"  next: {step}")
+    return "\n".join(lines)
+
+
 # ---- host ------------------------------------------------------------------
 
 
@@ -568,6 +602,7 @@ _HANDLERS = {
     ("help",): _cmd_help,
     ("init",): _cmd_init,
     ("skill",): _cmd_skill,
+    ("upgrade",): _cmd_upgrade,
     ("host", "add"): _cmd_host_add,
     ("host", "list"): _cmd_host_list,
     ("host", "show"): _cmd_host_show,
