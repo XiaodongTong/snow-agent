@@ -199,29 +199,40 @@ def _reap_children() -> None:
             return
 
 
+def _apply_recovery(store: TaskStore, task: dict[str, Any], verdict: dict[str, Any]) -> None:
+    action = verdict.get("action")
+    if action in (None, "hold"):
+        return
+    if action == "blocked" and task["state"] == "blocked":
+        return  # still waiting (e.g. agent process group alive)
+    print(
+        f"[daemon] recovering {task['task_id']} stage={task['stage']}"
+        f" action={action}",
+        flush=True,
+    )
+    if action == "requeue":
+        store.requeue_task(task["task_id"], stage=verdict.get("stage", task["stage"]))
+    elif action == "blocked":
+        store.set_blocked(
+            task["task_id"], verdict.get("reason", "unknown"), verdict.get("detail")
+        )
+    elif action == "unknown":
+        store.set_unknown(
+            task["task_id"], verdict.get("reason", "unknown"), verdict.get("detail")
+        )
+
+
 def _recover_dead_workers(store: TaskStore) -> None:
     for task in store.running_tasks():
         if process_alive(task.get("worker_pid"), task.get("worker_started_at")):
             continue
-        verdict = delegation.verify_task(task, store=store)
-        action = verdict.get("action")
-        if action == "hold":
+        _apply_recovery(store, task, delegation.verify_task(task, store=store))
+    # Soft-block while a task process group lingers after the CLI exits: once
+    # the group is gone, re-verify and continue (e.g. committed → finalize).
+    for task in store.blocked_tasks():
+        if task.get("blocked_reason") != "agent_processes_alive":
             continue
-        print(
-            f"[daemon] recovering {task['task_id']} stage={task['stage']}"
-            f" action={action}",
-            flush=True,
-        )
-        if action == "requeue":
-            store.requeue_task(task["task_id"], stage=verdict.get("stage", task["stage"]))
-        elif action == "blocked":
-            store.set_blocked(
-                task["task_id"], verdict.get("reason", "unknown"), verdict.get("detail")
-            )
-        elif action == "unknown":
-            store.set_unknown(
-                task["task_id"], verdict.get("reason", "unknown"), verdict.get("detail")
-            )
+        _apply_recovery(store, task, delegation.verify_task(task, store=store))
 
 
 def _schedule(store: TaskStore, spawned: dict[str, tuple[int, float]]) -> None:

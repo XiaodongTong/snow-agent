@@ -143,7 +143,7 @@ snow-agent task resume t-...    # 核实事实（进程/上报/Git）后从确�
 ```
 
 - **取消**：运行中取消会先停止 Agent 并确认写入停止；工作区留有未提交变更时任务转为 `blocked`（`cancel_residual_changes`），人工处理后 `resume` 完成收尾——Snow 不会自动清理、回滚或提交残留。
-- **恢复**：`resume` 先核实进程、上报与 Git 再续接同一会话。Agent 自测失败或进程失败时，解决原因后恢复实现；Git hook 或多仓库提交失败时，修复原因后恢复上报，已完成的仓库不会重复提交。缺少已持久化的原生会话句柄时，恢复返回 `resume_not_ready`（`no_session_to_resume`）。`queued/running/completed/cancelled` 状态不能 resume。
+- **恢复**：`resume` 先核实进程、上报与 Git 再续接同一会话。Agent 自测失败或进程失败时，解决原因后恢复实现；Git hook 或多仓库提交失败时，修复原因后恢复上报，已完成的仓库不会重复提交。缺少已持久化的原生会话句柄时，恢复返回 `resume_not_ready`（`no_session_to_resume`）。`queued/running/completed/cancelled` 状态不能 resume。因写入停止核验超时进入 `blocked`（`agent_processes_alive`）的任务在进程组仍存活时保持阻塞；进程组退出后 Daemon 自动按同一核实表 requeue（已有有效 `committed` 报告则直接进入 `finalize` 并复用原提交），无需人工 `resume`。
 - **工作区一致性**：实现上报自动记录实际变更与候选树；提交时必须保持内容、HEAD、分支与仓库身份一致。自测产生的临时文件应按项目规则忽略或处理后再报，实现上报的 `no_change` 必须与实际 Git 状态一致。
 
 正常轮次结束但 Agent 漏报时，Snow 自动续接**同一会话**补报，每阶段连续自动补报最多 2 次；超限或真实失败转 `blocked` 并说明原因。同项目任务严格按提交顺序串行，前序任务未完成（含 blocked/unknown）时后续保持排队并展示 `blocked_by`；不同项目并行，重叠仓库不并发写入。
