@@ -149,9 +149,32 @@ class Worker:
 
     # ---- lifecycle -----------------------------------------------------------
 
+    def _frozen_repos(self) -> list[dict[str, Any]]:
+        """Frozen repos with ``common_dir`` healed when an older build mis-resolved it."""
+        repos = self.store.repos_for(self.task_id)
+        healed = [task_git.heal_common_dir(repo) for repo in repos]
+        if any(
+            healed_repo["common_dir"] != repo["common_dir"]
+            for healed_repo, repo in zip(healed, repos, strict=True)
+        ):
+            self.store.freeze_repos(
+                self.task_id,
+                [
+                    {
+                        "repo_path": repo["repo_path"],
+                        "git_dir": repo["git_dir"],
+                        "common_dir": repo["common_dir"],
+                        "baseline_head": repo["baseline_head"],
+                        "baseline_branch": repo["baseline_branch"],
+                    }
+                    for repo in healed
+                ],
+            )
+        return healed
+
     def _acquire_repo_locks(self, task: dict[str, Any]) -> bool:
         """Hold the frozen repository locks; False when another task owns one."""
-        for repo in self.store.repos_for(self.task_id):
+        for repo in self._frozen_repos():
             if not self.locks.acquire("repo", repo["common_dir"]):
                 self.locks.release()
                 self.store.requeue_task(self.task_id, delay_s=LOCK_RETRY_DELAY_S)
@@ -171,9 +194,7 @@ class Worker:
             repos = task_git.discover_repos(Path(task["project_key"]))
             repo_keys = [repo.common_dir for repo in repos]
         else:
-            repo_keys = [
-                repo["common_dir"] for repo in self.store.repos_for(self.task_id)
-            ]
+            repo_keys = [repo["common_dir"] for repo in self._frozen_repos()]
         if not self.locks.acquire("proj", task["project_key"]):
             self.locks.release()
             return False

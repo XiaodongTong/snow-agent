@@ -38,7 +38,7 @@
 
 - **入口**：`delegate submit/targets` 与 `task list/show/cancel/resume/report` 已交付。调用按 `--host` 路由：本地直接读写执行核心，跨设备经 SSH 短请求转发到执行端 `snow-agent _rpc`（一次一个 JSON 请求与响应，重试复用同一 request id，由执行端按幂等键去重；模拟传输已验证）。MCP 接入后续交付。
 - **Task Daemon**：单用户单实例调度器。任务真相只在 SQLite Task Store；daemon 每个周期先恢复 worker 已死的任务，再按队列为每个可执行任务启动独立 Worker 进程。`daemon stop` 只停止调度：运行中的 Worker 保留项目锁并完成当前轮次。
-- **Worker**：每个活动任务一个独立进程，先取得项目/仓库文件锁再经 SQLite 比较更新领取任务（锁竞争时任务保持 queued 由 Daemon 重试），持有 Agent 进程组、任务 IPC（本地 socket 与轮次 token），经同一 Core 事务写执行端 SQLite。Worker 死亡后的处理走统一恢复决策表：依据持久记录判定 hold（worker 仍存活）、requeue（从核实阶段续接，含提交意图与 Git 实际提交的唯一匹配回收；部分仓库完成后继续提交阶段补齐上报）或 blocked（需人工核实）。
+- **Worker**：每个活动任务一个独立进程，先取得项目/仓库文件锁再经 SQLite 比较更新领取任务（锁竞争时任务保持 queued 由 Daemon 重试），持有 Agent 进程组、任务 IPC（本地 socket 与轮次 token），经同一 Core 事务写执行端 SQLite。仓库锁键为该仓库 `git rev-parse --git-common-dir` 的绝对路径（相对结果相对仓库目录解析，不依赖 Worker 进程 cwd），因此独立仓库互不阻塞，同一仓库的主工作区与 linked worktree 共用一把锁；恢复时若存量任务记录里的 `common_dir` 仍是旧版相对 cwd 误解析的值（例如 `/.git`），Worker/上报核验会在 `git_dir` 未漂移时就地改写为正确绝对路径后再加锁。Worker 死亡后的处理走统一恢复决策表：依据持久记录判定 hold（worker 仍存活）、requeue（从核实阶段续接，含提交意图与 Git 实际提交的唯一匹配回收；部分仓库完成后继续提交阶段补齐上报）或 blocked（需人工核实）。
 - **Loop**：正常轮次结束但漏报时，Worker 在同一原生会话内有限续接补报；每阶段连续自动补报最多 2 轮且共享阶段期限，人工 resume 授权新轮次并刷新期限，超限或真实失败转 blocked。自主循环（超出漏报补报的规划与重试）未实现。
 - **Router**：未实现。目标由调用方在 `delegate submit --agent` 显式选择；自动路由策略待确定。
 - **Agent Adapter**：每个目标一个 Adapter 模块（probe 启动前探测、start 新会话、resume 续接、轮次事件观察与受控停止），已交付 Codex / OpenCode / Claude Code / Antigravity / ZCode / Cursor；注册表只登记已交付且通过接入验收的目标，业务完成判定留在 Core 工作流。各目标已验证的启动/续接/取消契约与探测门槛：
