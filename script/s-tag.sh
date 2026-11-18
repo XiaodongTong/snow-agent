@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # 发布打版：升级 src/snow_agent/__init__.py 的 __version__ 与 README 的 PyPI 链接，
-# 创建发布 commit 与 vX.Y.Z tag 并推送。前置条件：pytest 全绿、工作区干净、当前分支 main。
-# 用法：s-tag.sh <patch|minor|major|X.Y.Z>
+# 创建发布 commit 与 vX.Y.Z tag 并直接推送。不做发布前检查。
+# 用法：s-tag.sh [1|2|3|X.Y.Z]：1=大版本 2=中间版本 3=小版本（缺省） X.Y.Z=指定版本
 set -euo pipefail
 
 usage() {
-  echo "用法: s-tag.sh <patch|minor|major|X.Y.Z>" >&2
+  echo "用法: s-tag.sh [1|2|3|X.Y.Z]（1=大版本 2=中间版本 3=小版本，缺省为 3；X.Y.Z=指定版本）" >&2
   exit 1
 }
 
@@ -15,22 +15,18 @@ cd "$ROOT"
 VERSION_FILE="src/snow_agent/__init__.py"
 README_FILE="README.md"
 
-[ "$#" -eq 1 ] || usage
-BUMP="$1"
+[ "$#" -le 1 ] || usage
+BUMP="${1:-3}"
 
 die() {
   echo "错误: $1" >&2
   exit 1
 }
 
-# 前置检查
+# 机制性防撞（非发布门禁）
 [ -f "$VERSION_FILE" ] || die "未找到 $VERSION_FILE"
-dirty="$(git status --porcelain)"
-[ -z "$dirty" ] || die "工作区不干净，先提交或暂存改动:
-$dirty"
 
 branch="$(git branch --show-current)"
-[ "$branch" = "main" ] || die "当前分支是 ${branch}，发布只允许在 main 上进行"
 
 version_line="$(grep -E '^__version__ = "[0-9]+\.[0-9]+\.[0-9]+"$' "$VERSION_FILE")" \
   || die "$VERSION_FILE 中未找到 __version__ 行"
@@ -42,14 +38,14 @@ MINOR="${REST%%.*}"
 PATCH="${REST#*.}"
 
 case "$BUMP" in
-  patch)
+  3|patch)
     PATCH=$((PATCH + 1))
     ;;
-  minor)
+  2|minor)
     MINOR=$((MINOR + 1))
     PATCH=0
     ;;
-  major)
+  1|major)
     MAJOR=$((MAJOR + 1))
     MINOR=0
     PATCH=0
