@@ -177,11 +177,41 @@ def _current_branch(repo: Path) -> str | None:
         return None
 
 
+def _resolve_git_path(repo: Path, raw: str) -> Path:
+    """Resolve a git path against ``repo``, never the process cwd.
+
+    ``git rev-parse --git-common-dir`` often prints a relative path such as
+    ``.git``. ``Path.resolve()`` would then use the worker cwd (daemon workers
+    often start at ``/``), collapsing every ordinary repo to ``/.git``.
+    """
+    path = Path(raw)
+    if not path.is_absolute():
+        path = repo / path
+    return path.resolve()
+
+
 def repo_identity(repo: Path) -> tuple[str, str]:
     """Return ``(git_dir, common_dir)``; aliased worktrees share identity."""
+    repo = repo.resolve()
     git_dir = Path(run_git(repo, "rev-parse", "--absolute-git-dir").strip()).resolve()
-    common_dir = Path(run_git(repo, "rev-parse", "--git-common-dir").strip()).resolve()
+    common_raw = run_git(repo, "rev-parse", "--git-common-dir").strip()
+    common_dir = _resolve_git_path(repo, common_raw)
     return str(git_dir), str(common_dir)
+
+
+def heal_common_dir(repo: dict[str, Any]) -> dict[str, Any]:
+    """Correct a frozen ``common_dir`` mis-resolved against the process cwd.
+
+    Safe only when live ``git_dir`` still matches the stored value (the 0.2.2
+    relative-path bug). Real identity drift is left unchanged for callers to
+    reject.
+    """
+    git_dir, common_dir = repo_identity(Path(repo["repo_path"]))
+    if git_dir != repo["git_dir"] or common_dir == repo["common_dir"]:
+        return repo
+    updated = dict(repo)
+    updated["common_dir"] = common_dir
+    return updated
 
 
 def preflight_repo(repo: RepoInfo) -> None:

@@ -16,6 +16,7 @@ from snow_agent.core import delegation, task_contract, task_git, task_transport
 from snow_agent.core.agent_adapters import probe_target
 from snow_agent.core.errors import SnowError
 from snow_agent.core.task_store import TaskStore
+from snow_agent.runtime.worker import Worker, _Locks
 
 
 def git(*args: str, cwd: Path) -> str:
@@ -209,6 +210,115 @@ def test_committed_evidence_contract() -> None:
 
 
 # ---- git boundary -----------------------------------------------------------------
+
+
+def test_repo_identity_absolute_common_dir_outside_cwd(tmp_path: Path, monkeypatch) -> None:
+    """Worker cwd outside the repo must not collapse distinct repos to /.git."""
+    first = make_repo(tmp_path / "IMTalk_Web")
+    second = make_repo(tmp_path / "meishiagents-client")
+    outside = tmp_path / "worker-cwd"
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+
+    first_git, first_common = task_git.repo_identity(first)
+    second_git, second_common = task_git.repo_identity(second)
+
+    assert Path(first_common).is_absolute()
+    assert Path(second_common).is_absolute()
+    assert first_common == str((first / ".git").resolve())
+    assert second_common == str((second / ".git").resolve())
+    assert first_common != second_common
+    assert first_git == first_common
+    assert second_git == second_common
+    assert first_common != str(Path("/.git").resolve())
+    assert second_common != str(Path("/.git").resolve())
+
+
+def test_repo_identity_worktree_shares_common_dir(tmp_path: Path, monkeypatch) -> None:
+    """Main worktree and linked worktree share one absolute common_dir lock key."""
+    main = make_repo(tmp_path / "main")
+    linked = tmp_path / "linked"
+    git("worktree", "add", str(linked), cwd=main)
+    monkeypatch.chdir(Path("/"))
+
+    main_git, main_common = task_git.repo_identity(main)
+    linked_git, linked_common = task_git.repo_identity(linked)
+
+    assert main_common == linked_common
+    assert main_common == str((main / ".git").resolve())
+    assert Path(main_git).is_absolute()
+    assert Path(linked_git).is_absolute()
+    assert main_git != linked_git
+
+
+def test_heal_common_dir_rewrites_cwd_collapsed_path(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "repo")
+    git_dir, common_dir = task_git.repo_identity(repo)
+    broken = {
+        "repo_path": str(repo),
+        "git_dir": git_dir,
+        "common_dir": "/.git",
+        "baseline_head": "deadbeef",
+        "baseline_branch": "main",
+    }
+    healed = task_git.heal_common_dir(broken)
+    assert healed["common_dir"] == common_dir
+    assert healed["git_dir"] == git_dir
+    # Real git_dir drift must not be silently rewritten.
+    drifted = {**broken, "git_dir": str(tmp_path / "other.git")}
+    assert task_git.heal_common_dir(drifted) is drifted
+
+
+def test_worker_heals_stored_common_dir_for_distinct_repo_locks(
+    snow_config: Path, tmp_path: Path, monkeypatch,
+) -> None:
+    """Recovered tasks keep real lock keys even when SQLite still has /.git."""
+    first = make_repo(tmp_path / "IMTalk_Web")
+    second = make_repo(tmp_path / "meishiagents-client")
+    monkeypatch.chdir(Path("/"))
+    store = TaskStore()
+    store.init()
+
+    def _seed(repo: Path, key: str) -> str:
+        git_dir, _common = task_git.repo_identity(repo)
+        task = store.create_task(
+            project_key=str(repo),
+            agent="codex",
+            workflow="code-change",
+            input_path=str(tmp_path / f"{key}.md"),
+            input_sha256="a" * 64,
+            idempotency_key=key,
+            fingerprint=key,
+        )
+        store.freeze_repos(
+            task["task_id"],
+            [
+                {
+                    "repo_path": str(repo),
+                    "git_dir": git_dir,
+                    "common_dir": "/.git",
+                    "baseline_head": git("rev-parse", "HEAD", cwd=repo),
+                    "baseline_branch": "main",
+                }
+            ],
+        )
+        store.update_task(task["task_id"], stage="implement")
+        return task["task_id"]
+
+    first_id = _seed(first, "k1")
+    second_id = _seed(second, "k2")
+    first_repos = Worker(store, first_id)._frozen_repos()
+    second_repos = Worker(store, second_id)._frozen_repos()
+    assert first_repos[0]["common_dir"] == str((first / ".git").resolve())
+    assert second_repos[0]["common_dir"] == str((second / ".git").resolve())
+    assert first_repos[0]["common_dir"] != second_repos[0]["common_dir"]
+    assert store.repos_for(first_id)[0]["common_dir"] == first_repos[0]["common_dir"]
+    assert store.repos_for(second_id)[0]["common_dir"] == second_repos[0]["common_dir"]
+
+    locks = _Locks(store)
+    assert locks.acquire("repo", first_repos[0]["common_dir"])
+    assert locks.acquire("repo", second_repos[0]["common_dir"])
+    locks.release()
 
 
 def test_discover_repos_rejects_non_git(tmp_path: Path) -> None:

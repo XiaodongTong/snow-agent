@@ -192,16 +192,36 @@ def _check_repo_boundaries(store: TaskStore, task: dict[str, Any]) -> list[dict[
             "repository_set_changed", "The project repository set changed during implementation.",
             next_steps=("Restore the original repository set before reporting.",),
         )
+    healed_repos: list[dict[str, Any]] = []
+    needs_rewrite = False
     for repo in repos:
-        current = task_git.repo_identity(Path(repo["repo_path"]))
-        if current != (repo["git_dir"], repo["common_dir"]) or (
-            task_git._current_branch(Path(repo["repo_path"])) != repo["baseline_branch"]
+        healed = task_git.heal_common_dir(repo)
+        if healed["common_dir"] != repo["common_dir"]:
+            needs_rewrite = True
+        current = task_git.repo_identity(Path(healed["repo_path"]))
+        if current != (healed["git_dir"], healed["common_dir"]) or (
+            task_git._current_branch(Path(healed["repo_path"])) != healed["baseline_branch"]
         ):
             raise SnowError(
                 "commit_precondition_failed", "Repository identity or branch changed.",
                 next_steps=("Restore the original repository and branch before reporting.",),
             )
-    return repos
+        healed_repos.append(healed)
+    if needs_rewrite:
+        store.freeze_repos(
+            task["task_id"],
+            [
+                {
+                    "repo_path": repo["repo_path"],
+                    "git_dir": repo["git_dir"],
+                    "common_dir": repo["common_dir"],
+                    "baseline_head": repo["baseline_head"],
+                    "baseline_branch": repo["baseline_branch"],
+                }
+                for repo in healed_repos
+            ],
+        )
+    return healed_repos
 
 
 def _check_workspace_baselines(
