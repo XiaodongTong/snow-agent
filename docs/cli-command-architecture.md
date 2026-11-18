@@ -243,7 +243,7 @@ snow-agent task report t-0000000000000000 --stage committed --evidence-file /abs
 
 状态为 queued/running/blocked/unknown/completed/cancelled，阶段为 preflight/implement/commit/finalize。Agent 分别上报实现完成和提交完成；回报按任务、阶段与执行轮次授权并幂等持久化，只接受当前轮次与阶段。Snow 核对上报、Agent 写入停止与 Git 状态后再结项；原生进程退出或 success 信封不等于 completed。
 
-正常轮次结束但漏报时，自动续接同一原生会话补报，每阶段**连续**自动补报最多 2 次，补报不刷新阶段期限；人工 `resume` 授权新的执行轮次并刷新该阶段期限。Agent 负责实现阶段的自测；失败处理后 `resume` 续接同一会话完成实现或上报。真实失败或状态不明先阻塞，不能当漏报直接重做。`resume` 先核实记录的事实（进程、回报、Git）再从确认阶段续接，不重复实现或提交；queued/running/completed/cancelled 状态不能 resume，核实不能续接时返回 `resume_not_ready`。排队任务可直接取消；运行中任务持久化取消意图后停止 Agent 进程并核实写入停止，残留变更阻塞任务等待人工处理而不被自动清理或提交。`task report` 是任务环境内的本地接口，凭 SNOW_TASK_SOCKET/SNOW_REPORT_TOKEN 授权，不接受远程指定。
+正常轮次结束但漏报时，自动续接同一原生会话补报，每阶段**连续**自动补报最多 2 次，补报不刷新阶段期限；人工 `resume` 授权新的执行轮次并刷新该阶段期限。Agent 负责实现阶段的自测；失败处理后 `resume` 续接同一会话完成实现或上报。真实失败或状态不明先阻塞，不能当漏报直接重做。`resume` 先核实记录的事实（进程、回报、Git）再从确认阶段续接，不重复实现或提交；queued/running/completed/cancelled 状态不能 resume，核实不能续接时返回 `resume_not_ready`。轮次结束后任务进程组若在写入停止核验窗口内仍存活，任务以 `agent_processes_alive` 阻塞；Daemon 在进程组退出后自动重审并 requeue（已有有效 `committed` 报告则进入 `finalize`），无需人工 resume。排队任务可直接取消；运行中任务持久化取消意图后停止 Agent 进程并核实写入停止，残留变更阻塞任务等待人工处理而不被自动清理或提交。`task report` 是任务环境内的本地接口，凭 SNOW_TASK_SOCKET/SNOW_REPORT_TOKEN 授权，不接受远程指定。
 
 跨设备查询与控制路由到执行设备的权威记录（SQLite 任务存储）；`--host` 经 SSH 短请求转发到执行端，本地调用直接读写本地核心。Daemon 与 Worker 的运行诊断日志位于执行设备配置目录的 `logs/`（`daemon.log`、`worker-<task_id>.log`），只记录阶段转换与调度事件，不含方案正文或凭据。
 

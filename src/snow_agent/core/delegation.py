@@ -408,6 +408,24 @@ def attempt_agent_alive(
     )
 
 
+def _blocked_pgid(task: dict[str, Any]) -> int | None:
+    """Process group id persisted when write-stop verification timed out."""
+    raw = task.get("blocked_detail")
+    if not raw:
+        return None
+    try:
+        detail = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(detail, dict):
+        return None
+    pgid = detail.get("pgid")
+    try:
+        return int(pgid) if pgid is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 def _missing_report_budget_left(store: TaskStore, task: dict[str, Any], stage: str) -> bool:
     if store.consecutive_missing_reports(task["task_id"], stage) >= MAX_MISSING_REPORTS:
         return False
@@ -565,6 +583,20 @@ def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict
             "next_steps": (
                 "Wait for the agent process to exit or stop it yourself, then"
                 " resume again for verification.",
+            ),
+        }
+    # Worker records the process group id when write-stop verification times
+    # out; the attempt pid may already be gone while a child keeps the group
+    # alive, so also hold on the persisted pgid.
+    blocked_pgid = _blocked_pgid(task)
+    if blocked_pgid is not None and group_alive(blocked_pgid):
+        return {
+            "action": "blocked",
+            "reason": "agent_process_alive",
+            "detail": {"pgid": blocked_pgid},
+            "next_steps": (
+                "Wait for the agent process group to exit or stop it yourself,"
+                " then resume again for verification.",
             ),
         }
     if stage == "finalize":
