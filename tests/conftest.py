@@ -398,6 +398,8 @@ def main():
         if stage == "implement":
             path = write_implementation(cfg)
             do_report("implemented", path)
+        else:
+            do_report("committed", do_commit())
         spawn_child(90)
     elif step == "fail":
         out({{"type": "turn.failed", "error": {{"message": "scripted failure"}}}})
@@ -899,6 +901,8 @@ def run_step(stage, step, cfg):
         if stage == "implement":
             path = write_implementation(cfg)
             do_report("implemented", path)
+        else:
+            do_report("committed", do_commit())
         spawn_child(90)
     elif step == "fail":
         agent_fail("scripted failure")
