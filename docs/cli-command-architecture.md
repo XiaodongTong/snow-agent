@@ -7,7 +7,7 @@
 
 Snow 是单一的本地 CLI + 可选 Daemon，负责跨设备执行、可复用的命令注册、自动化调度、异步任务，以及未来的 Agent 委派和 Snow 自身 Agent Loop。
 
-实现语言为 Python；CLI、核心执行逻辑、Daemon 和目标端 Worker 共用同一工程，以 Python 包提供 `snow-agent` 命令入口。
+实现语言为 Python；CLI、核心执行逻辑、Daemon 和目标端 Worker 共用同一工程，以 Python 包提供 `snow` 与 `snow-agent` 两个等价命令入口（同一 `main`）。
 
 - **第一优先级**：备用机执行循环 Job，主力机保留 meishi 等 CLI 的登录态，通过 SSH 调用主力机命令；不复制业务凭据。
 
@@ -263,7 +263,7 @@ snow-agent delegate submit --cwd /workspace/repo --agent codex --task '修复登
 - `submit` 异步持久化完整流程 Task，返回 task_id、host、project、state、queue_position、workflow。`--host` 为执行设备，默认 local；`--cwd` 为目标项目根目录；`--file` 为调用端文件，提交后保存不可变快照（UTF-8，最大 256 KiB）；与 `--task` 互斥且必选其一。执行设备 daemon 未运行时返回 `daemon_not_running` 并提示 `daemon start`。
 - **`--workflow` 可选，默认 `code-change`。** 当前只实现这一固定流程，其他值返回 `unsupported_workflow`。流程内部保留标识与步骤边界，不提供配置文件加载或工作流注册管理入口。
 - 固定流程：启动检查 → 新 Agent 会话先按最新源码审视方案、实现并自测 → implemented 当场校验并记录 Git 快照 → 续接同任务会话生成提交信息 → committed 当场校验并提交 Git → Snow 核对进程与 Git 并结项。提交信息由同一原生会话生成，不另选模型。
-- 任务提示中的上报命令按执行设备的安装形态渲染 CLI 入口：正式安装（PyPI wheel、`uv tool install`/`pipx` 等非 editable 安装）写入全局命令名 `snow-agent`，Agent 进程继承 daemon 环境解析到同一全局入口；源码 editable 安装（开发 checkout）绑定当前解释器以 `<解释器> -m snow_agent` 调用，保证上报命令与执行端 daemon 运行同一份代码，不受 PATH 上发布版本影响。
+- 任务提示中的上报命令按执行设备的安装形态渲染 CLI 入口：正式安装（PyPI wheel、`uv tool install`/`pipx` 等非 editable 安装）写入全局命令名 `snow-agent`（与同包提供的 `snow` 入口等价；提示词保持单一规范名），Agent 进程继承 daemon 环境解析到同一全局入口；源码 editable 安装（开发 checkout）绑定当前解释器以 `<解释器> -m snow_agent` 调用，保证上报命令与执行端 daemon 运行同一份代码，不受 PATH 上发布版本影响。
 - 各目标共用英文的实现、提交、漏报补报三种提示词，只提供目标、要求和 CLI 上报入口。实现前对照当前代码审视方案，保持目标与验收标准，按现状调整实施细节，自测通过，同步相关测试、文档与指令 harness，保留原方案，不自行 `git commit`。补报续接原会话并提供实现方案路径，已完成工作不重做；未完成先实现并自测。提交轮只整理实际改动的 commit message，不再改代码或原方案。
 - 上报字段、约束与示例由 `task report --help` 提供，完整使用方式见 [CLI 使用指南](cli-usage.md#5-阶段上报由执行-agent-调用)。实现上报包含方案审视与自测结论，CLI 自动捕获仓库变更；提交上报提供 commit message，CLI 当场校验并完成提交，自动记录哈希。缺漏和状态冲突必须在调用当场报错并给出可操作的修复建议，通过后才返回成功。
 
