@@ -12,6 +12,7 @@ worker.
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -20,7 +21,7 @@ import time
 
 import test_delegation_loop as loop
 from snow_agent.core import delegation, services, task_git
-from snow_agent.core.task_store import TaskStore
+from snow_agent.core.task_store import TaskStore, sha256_hex
 from snow_agent.core.util import process_alive, process_start_time
 from test_delegation_loop import git, make_repo
 
@@ -490,6 +491,89 @@ def test_overlapping_repo_projects_run_serialized(harness: loop.Harness, tmp_pat
     # the second project wrote on top of the first one's commit, never beside it
     assert final_two["commits"][0]["parent"] == head_one
     assert final_two["commits"][0]["head"] == git("rev-parse", "HEAD", cwd=repo)
+
+
+# ---- agent_processes_alive soft-block auto-recovery (issue #6) ----------------
+
+
+def test_agent_processes_alive_after_commit_auto_recovers(
+    harness: loop.Harness, tmp_path
+) -> None:
+    """Committed report + lingering process group stays blocked while alive;
+    after the group exits the daemon requeues into finalize without resume.
+    """
+    repo = make_repo(tmp_path / "repo")
+    baseline = git("rev-parse", "HEAD", cwd=repo)
+    harness.add_project(repo, commit_steps=["child_alive"])
+    task_id = harness.submit(repo)["task_id"]
+    try:
+        blocked = harness.wait_for(task_id, "blocked", timeout_s=120)
+        assert blocked["error"]["code"] == "agent_processes_alive"
+        store = harness.store()
+        assert store.latest_report(task_id, "committed") is not None
+        head_while_blocked = git("rev-parse", "HEAD", cwd=repo)
+        assert head_while_blocked != baseline
+        # Must not complete while the process group is still alive.
+        time.sleep(3)
+        still = harness.show(task_id)
+        assert still["state"] == "blocked"
+        assert still["error"]["code"] == "agent_processes_alive"
+        # Group exits → daemon auto-recovers; no manual resume.
+        loop.stop_agent_groups(harness, task_id)
+        final = harness.wait_for(task_id, "completed", timeout_s=120)
+        assert final["error"] is None
+        assert final["commits"][0]["parent"] == baseline
+        assert final["commits"][0]["head"] == head_while_blocked
+        assert len(git("log", "--oneline", cwd=repo).splitlines()) == 2
+        assert [a["kind"] for a in store.attempts_for(task_id, "commit")] == ["start"]
+    finally:
+        loop.stop_agent_groups(harness, task_id)
+
+
+def test_verify_task_holds_on_blocked_pgid(snow_config) -> None:
+    """Persisted pgid keeps agent_processes_alive blocked until the group dies."""
+    store = TaskStore()
+    store.init()
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+    )
+    try:
+        task_id = _queued_task(store, "/pgid-hold")
+        store.update_task(
+            task_id,
+            state="blocked",
+            stage="commit",
+            blocked_reason="agent_processes_alive",
+            blocked_detail=json.dumps({"pgid": child.pid}),
+            session_id="fake-session",
+        )
+        # Seed a committed report so recovery would otherwise advance to finalize.
+        attempt = store.create_attempt(task_id, "commit", "start")
+        store.finish_attempt(attempt["attempt_id"], "done")
+        store.create_task_layout(task_id)
+        evidence = store.task_dir(task_id) / "committed.json"
+        body = '{"schema_version":1,"commit_message":"x"}'
+        evidence.write_text(body, encoding="utf-8")
+        store.record_report(
+            task_id=task_id,
+            attempt_id=attempt["attempt_id"],
+            stage="committed",
+            evidence_sha256=sha256_hex(body.encode("utf-8")),
+            evidence_path=str(evidence),
+        )
+        hold = delegation.verify_task(store.get_task(task_id), store=store)
+        assert hold["action"] == "blocked"
+        assert hold["reason"] == "agent_process_alive"
+        os.killpg(child.pid, signal.SIGKILL)
+        child.wait(timeout=5)
+        free = delegation.verify_task(store.get_task(task_id), store=store)
+        assert free["action"] == "requeue"
+        assert free["stage"] == "finalize"
+    finally:
+        if child.poll() is None:
+            os.killpg(child.pid, signal.SIGKILL)
+            child.wait(timeout=5)
 
 
 # ---- late (迟报) reports ---------------------------------------------------------

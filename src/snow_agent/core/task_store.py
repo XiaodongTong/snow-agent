@@ -750,6 +750,13 @@ class TaskStore:
             ).fetchall()
         return [self._task_from_row(row) for row in rows]
 
+    def blocked_tasks(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM tasks WHERE state='blocked' ORDER BY seq"
+            ).fetchall()
+        return [self._task_from_row(row) for row in rows]
+
     def queued_tasks(self, *, due_only: bool = True) -> list[dict[str, Any]]:
         query = "SELECT * FROM tasks WHERE state='queued'"
         if due_only:
