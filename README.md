@@ -52,7 +52,11 @@ pip install snow-agent         # PyPI 安装
 uvx snow-agent --version       # 免安装直接运行（推荐尝鲜）
 pipx install snow-agent        # 独立环境安装
 snow --version                 # 与 snow-agent --version 相同
+snow upgrade                   # 更新当前安装到 PyPI 最新稳定版
+snow upgrade --check           # 只检查是否有新版本
 ```
+
+`snow upgrade` 按当前安装方式更新：`pip` 用同一解释器升级，`pipx` 与 `uv tool` 用各自的升级命令。源码 editable 安装和 `uvx` 一次性运行不会被覆盖；`uvx` 要最新版时用 `uvx --refresh snow-agent`。
 
 ---
 

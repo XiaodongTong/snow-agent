@@ -271,6 +271,83 @@ SKILL = _leaf(
     ),
 )
 
+UPGRADE = _leaf(
+    path=("upgrade",),
+    summary="Update this snow-agent install to the latest stable PyPI release.",
+    usage="snow-agent upgrade [--check]",
+    details=(
+        "Compares this process with the newest stable snow-agent release on PyPI "
+        "and, when a newer release exists, upgrades the install that is running "
+        "this command. pip installs use this interpreter's pip; pipx and uv tool "
+        "installs use that tool's upgrade command. An editable checkout, a local "
+        "or VCS install, and a one-shot uvx run are left unchanged. --check only "
+        "reports the comparison. snow and snow-agent are the same command."
+    ),
+    options=(
+        _flag("--check", "Report the latest PyPI release and do not install anything."),
+    ),
+    examples=(
+        "snow-agent upgrade",
+        "snow-agent upgrade --check",
+        "snow-agent upgrade --check --json",
+    ),
+    output=(
+        "stdout: a status line and next steps. --json: {schema_version, ok, version,"
+        " latest_version, installed_version, update_available, updated, installer,"
+        " can_upgrade, blocker, checked_only, restart_required, daemon_running,"
+        " next_steps}. installer is pip, pipx, uv, ephemeral, editable, unmanaged,"
+        " or missing. blocker is an error code when a newer release cannot be"
+        " installed, otherwise null."
+    ),
+    errors=(
+        (
+            "upgrade_check_failed",
+            "The latest release could not be read from https://pypi.org.",
+        ),
+        (
+            "upgrade_failed",
+            "The installer exited non-zero, timed out, or left the version unchanged.",
+        ),
+        (
+            "upgrade_tool_missing",
+            "pip, pipx, or uv is required for this install and was not available.",
+        ),
+        (
+            "upgrade_editable",
+            "An editable source checkout is not replaced with a PyPI release.",
+        ),
+        (
+            "upgrade_unmanaged",
+            "A local-path or VCS install is not replaced with a PyPI release.",
+        ),
+        (
+            "upgrade_ephemeral",
+            "A one-shot uvx/uv tool run has no persistent install to replace.",
+        ),
+        (
+            "upgrade_not_installed",
+            "This process has no snow-agent distribution metadata to upgrade.",
+        ),
+        (
+            "upgrade_version_unsupported",
+            "The running version is not an X.Y.Z release and cannot be compared.",
+        ),
+    ),
+    side_effects=(
+        "Contacts https://pypi.org to read the latest stable release. Without"
+        " --check, a pip, pipx, or uv tool install is replaced in place. Does not"
+        " use sudo, does not restart a running daemon, and does not modify an"
+        " editable, local, VCS, or uvx install. The running process keeps the old"
+        " code until a new command starts. A running daemon keeps scheduling on"
+        " the old code until it is restarted; workers already running finish the"
+        " current round on the old code."
+    ),
+    next_steps=(
+        "snow-agent upgrade --check",
+        "snow-agent --version",
+    ),
+)
+
 HOST = CommandDecl(
     path=("host",),
     summary="Manage target devices and SSH connections.",
@@ -1067,6 +1144,7 @@ ROOT = CommandDecl(
         HELP,
         INIT,
         SKILL,
+        UPGRADE,
         HOST,
         COMMAND,
         EXEC,
