@@ -220,6 +220,7 @@ def test_help_is_offline_needs_no_daemon_and_no_config(
         ("--help",),
         ("init", "--help"),
         ("skill", "--help"),
+        ("upgrade", "--help"),
         ("host", "--help"),
         ("host", "add", "--help"),
         ("exec", "--help"),

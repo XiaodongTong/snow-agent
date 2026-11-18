@@ -1,6 +1,6 @@
 # snow-agent CLI 命令体系与模块划分方案
 
-> **状态：现行设计文档**。已交付 `help`、`init`、`skill`、`host`、`command`、`exec`（契约见第 3—8、12 节）与委派链路 `delegate`、`task`、`daemon`（契约见第 10—11 节）；树中其余顶层命令为规划中，调用返回结构化 `not_available` 错误。
+> **状态：现行设计文档**。已交付 `help`、`init`、`skill`、`upgrade`、`host`、`command`、`exec`（契约见第 2、3—8、12 节）与委派链路 `delegate`、`task`、`daemon`（契约见第 10—11 节）；树中其余顶层命令为规划中，调用返回结构化 `not_available` 错误。
 > **AI Native 目标**：所有核心功能提供语义明确的 Subcommand、分层 Help、机器可读能力描述、结构化结果与可查询状态。人类、外部 Agent 和未来 Snow 自有 Agent 复用同一份能力定义及执行逻辑。
 
 ## 1. 产品定位与约束
@@ -24,6 +24,7 @@ snow-agent
 ├── help                 逐层帮助；支持机器可读格式
 ├── init                 初始化本地配置
 ├── skill                向已验证 Skill 目录的 Agent 安装可选的 snow 发现 Skill
+├── upgrade              把当前安装更新到 PyPI 最新稳定版（--check 只查询）
 ├── host                 目标设备/SSH 连接管理
 │   └── add | list | show | test | remove
 ├── command              注册可复用的本地/远程 CLI 入口
@@ -43,7 +44,19 @@ snow-agent
 └── agent                chat | run | session（未来 Snow 自有 Agent）
 ```
 
-当前可用子树为 `help`、`init`、`skill`、`host`（add|list|show|test|remove）、`command`（add|list|show|check|run|remove）、`exec`、`delegate`（submit|targets）、`task`（list|show|cancel|resume|report）、`daemon`（start|stop|status）与内部 RPC 入口 `_rpc`；其余顶层命令调用即返回 `not_available`。
+当前可用子树为 `help`、`init`、`skill`、`upgrade`、`host`（add|list|show|test|remove）、`command`（add|list|show|check|run|remove）、`exec`、`delegate`（submit|targets）、`task`（list|show|cancel|resume|report）、`daemon`（start|stop|status）与内部 RPC 入口 `_rpc`；其余顶层命令调用即返回 `not_available`。
+
+### upgrade
+
+`snow upgrade` 与 `snow-agent upgrade` 是同一命令，更新**当前进程所属的那一份安装**。版本检查只请求 `https://pypi.org/pypi/snow-agent/json`，采用未 yanked 的最高 `X.Y.Z` 稳定版。已是该版本或更高时成功退出且不改安装。`--check` 只比较版本。
+
+- `pip` 安装执行当前解释器的 `python -m pip install --upgrade snow-agent`。发行版位于用户 site 时附加 `--user`；解释器带 PEP 668 `EXTERNALLY-MANAGED` 标记且不在虚拟环境中时附加 `--break-system-packages`。
+- `pipx` 安装执行 `pipx upgrade snow-agent`。`uv tool` 安装（环境根目录有 `uv-receipt.toml`，或路径位于 `uv/tools`）执行 `uv tool upgrade snow-agent`。
+- 源码 editable、本地路径或 VCS 安装不会被 PyPI 包覆盖，有新版本时分别返回 `upgrade_editable`、`upgrade_unmanaged`。没有发行版元数据时返回 `upgrade_not_installed`。
+- `uvx` / `uv tool run` 的一次性环境没有可持久替换的安装。有新版本时返回 `upgrade_ephemeral`，下一步是 `uvx --refresh snow-agent`，或先 `uv tool install snow-agent`。
+- 命令不接受包名、版本号或索引 URL，不用 sudo。安装器输出里的 URL 用户信息会从错误详情中去掉。
+- 成功后当前进程仍是旧代码。`daemon_running` 为真时，调度器要 `daemon stop` 后再 `daemon start` 才加载新代码；已经在跑的 Worker 把当前轮次跑完。
+- `--check` 在有新版本但不能自动替换时仍成功退出：`can_upgrade` 为 false，`blocker` 为上面的错误码。真正执行升级时同一情况改为该错误码的失败结果。
 
 ## 3. 任意 Agent 仅通过 help 即可自主操作
 
@@ -291,7 +304,7 @@ snow-agent delegate submit --cwd /workspace/repo --agent codex --task '修复登
 
 ## 13. 分阶段交付与验收
 
-**P0 — SSH/命令复用/基础 Scheduler**：`help`、`init`、`host`、`exec`、`command`、`job`、`task` 最小集、`daemon`、`config`、`doctor`。其中 `help`、`init`、`host`、`command`、`exec` 与委派链路 `task`、`daemon` 已交付；`job`、`config`、`doctor` 规划中。验收为外部 Agent 只靠帮助完成设备注册、远程 meishi 调用、持久命令注册、Job 创建与任务查询。
+**P0 — SSH/命令复用/基础 Scheduler**：`help`、`init`、`host`、`exec`、`command`、`job`、`task` 最小集、`daemon`、`config`、`doctor`。其中 `help`、`init`、`skill`、`upgrade`、`host`、`command`、`exec` 与委派链路 `task`、`daemon` 已交付；`job`、`config`、`doctor` 规划中。验收为外部 Agent 只靠帮助完成设备注册、远程 meishi 调用、持久命令注册、Job 创建与任务查询。
 
 **P1 — 持久委派与项目串行流程（已交付）**：任务持久化（SQLite）、Daemon/Worker 双进程、内部项目队列、分阶段上报、有限补报循环与崩溃恢复；已交付 Codex / OpenCode / Claude Code / Antigravity / ZCode / Cursor 六个 Adapter，跑通实现与自测 → CLI 校验上报 → CLI 受控提交 → 核验 → 下一任务闭环。`--workflow` 默认 code-change 固定流程；查看与恢复收敛到 task list/show/cancel/resume。验收分两层：完整本机闭环场景矩阵（单任务、同项目 B/C 串行、漏报补报同会话续接、无变更结项、查询与取消、崩溃恢复）以脚本化假 CLI（conftest 的 `fake_opencode_bin` / `fake_claude_bin` / `fake_agy_bin` / `fake_zcode_bin` / `fake_cursor_bin`）驱动真实 daemon/Worker/SQLite/IPC 纳入 pytest，共享矩阵在 `tests/_agent_matrix.py`；Codex 已以当前契约通过真实 CLI 的单任务与无变更闭环，其他目标的当前契约真实闭环仍待逐个补测（见 [docs/design.md](design.md)）。幂等键去重与崩溃恢复经同一设施验证，SSH 转发按同一 `_rpc` 契约经模拟验证。
 
