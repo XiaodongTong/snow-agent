@@ -45,12 +45,13 @@
 
 ## 安装
 
-已发布至 [PyPI](https://pypi.org/project/snow-agent/0.2.3/)，要求 Python >= 3.10，零第三方运行时依赖：
+已发布至 [PyPI](https://pypi.org/project/snow-agent/0.2.3/)，要求 Python >= 3.10，零第三方运行时依赖。一次安装同时提供 `snow` 与 `snow-agent` 两个等价命令入口（同一 CLI）：
 
 ```bash
 pip install snow-agent         # PyPI 安装
 uvx snow-agent --version       # 免安装直接运行（推荐尝鲜）
 pipx install snow-agent        # 独立环境安装
+snow --version                 # 与 snow-agent --version 相同
 ```
 
 ---
@@ -59,7 +60,7 @@ pipx install snow-agent        # 独立环境安装
 
 ### 1. 委派任务给原生编码 Agent（本机主线）
 
-初始化配置并启动后台调度器：
+初始化配置并启动后台调度器（下文示例用 `snow-agent`；也可一律换成 `snow`）：
 ```bash
 snow-agent init
 snow-agent daemon start
