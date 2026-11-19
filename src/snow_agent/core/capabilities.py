@@ -17,7 +17,6 @@ PLANNED_COMMANDS = (
     "config",
     "doctor",
     "mcp",
-    "agent",
 )
 
 _JSON_OPT = (
@@ -1178,6 +1177,199 @@ DAEMON_STATUS = _leaf(
     next_steps=("snow-agent daemon start", "snow-agent task list"),
 )
 
+AGENT = CommandDecl(
+    path=("agent",),
+    summary="Run the built-in agent against configured models and a workspace.",
+    usage="snow-agent agent SUBCOMMAND [OPTIONS]",
+    details=(
+        "The built-in agent answers from one configured model and works inside"
+        " one workspace directory with the Glob, Grep, Read and Write file"
+        " tools; existing files are never overwritten. The model configuration"
+        " is resolved from --config, then SNOW_AGENT_CONFIG_DIR/models.yaml,"
+        " then ~/.snow-agent/models.yaml. Running 'snow-agent' with no"
+        " arguments opens this agent's TUI in an interactive terminal."
+    ),
+)
+
+AGENT_MODELS = _leaf(
+    path=("agent", "models"),
+    summary="List the configured agent models (offline).",
+    usage="snow-agent agent models [--config PATH]",
+    details=(
+        "Reads only the model configuration metadata: selection id, provider,"
+        " protocol, upstream model id and the default flag. Key files are not"
+        " read and no network access happens."
+    ),
+    options=(
+        _value(
+            "--config", "PATH", "Path to a models.yaml file; overrides the default location."
+        ),
+    ),
+    examples=(
+        "snow-agent agent models",
+        "snow-agent agent models --json",
+        "snow-agent agent models --config ./llm/models.yaml",
+    ),
+    output=(
+        "stdout: one line per model (id, provider, protocol, upstream model id,"
+        " default marker) plus the config path; --json:"
+        " {schema_version, ok, models:[{id, provider, protocol, model,"
+        " default}], config_path}."
+    ),
+    errors=(
+        ("model_config_missing", "No models.yaml exists at the resolved location."),
+        (
+            "model_config_invalid",
+            "The models.yaml is not valid YAML or an entry is malformed.",
+        ),
+        ("model_config_empty", "The models.yaml defines no models."),
+    ),
+    side_effects="None; reads the model configuration file only.",
+    next_steps=(
+        "snow-agent agent run --task 'Summarize notes/ and write summary.md' --json",
+        "snow-agent agent chat",
+    ),
+)
+
+AGENT_CHAT = CommandDecl(
+    path=("agent", "chat"),
+    summary="Open the interactive agent TUI with an explicit configuration.",
+    usage="snow-agent agent chat [--config PATH] [--model ID] [--cwd PATH]",
+    details=(
+        "Starts the same TUI as running 'snow-agent' with no arguments, with an"
+        " explicit model configuration, model id and workspace. Needs an"
+        " interactive terminal; non-interactive callers (or --json /"
+        " --no-input) get a structured error pointing at 'agent run'. On the"
+        " first run, when no model configuration exists yet, the TUI shows a"
+        " setup screen naming the expected models.yaml path and the next"
+        " steps; quitting that screen exits with code 0."
+    ),
+    options=(
+        _value(
+            "--config", "PATH", "Path to a models.yaml file; overrides the default location."
+        ),
+        _value(
+            "--model",
+            "ID",
+            "Model configuration id to start with"
+            " (default: default_model or the first entry).",
+        ),
+        _value(
+            "--cwd",
+            "PATH",
+            "Workspace directory the file tools operate in"
+            " (default: the current directory).",
+        ),
+    ),
+    examples=(
+        "snow-agent agent chat",
+        "snow-agent agent chat --config ./llm/models.yaml --cwd /workspace/repo",
+    ),
+    output="stdout and stderr: the interactive TUI (no structured output).",
+    errors=(
+        (
+            "agent_chat_not_interactive",
+            "The terminal is not interactive or --json/--no-input was requested.",
+        ),
+        ("model_config_missing", "No models.yaml exists at the resolved location."),
+        (
+            "model_config_invalid",
+            "The models.yaml is not valid YAML or an entry is malformed.",
+        ),
+        ("model_not_found", "The --model id is not defined in the configuration."),
+        ("invalid_workspace", "The --cwd path is not an existing directory."),
+        (
+            "tool_execution_failed",
+            "A workspace tool call raised unexpectedly during a chat turn;"
+            " the TUI renders the failure and re-enables input.",
+        ),
+    ),
+    side_effects="None beyond the interactive session's own workspace writes.",
+    next_steps=("snow-agent agent run --task 'Summarize notes/ and write summary.md' --json",),
+)
+
+AGENT_RUN = _leaf(
+    path=("agent", "run"),
+    summary="Run one foreground agent task and print the final answer.",
+    usage="snow-agent agent run --task TEXT [--config PATH] [--model ID] [--cwd PATH]",
+    details=(
+        "Consumes the same turn events as the TUI but renders only the final"
+        " answer and the files the turn created. In --json mode stdout carries"
+        " exactly one result object; failed or cancelled turns return the"
+        " error envelope with the created files in details."
+    ),
+    options=(
+        _value("--task", "TEXT", "Task text for one agent turn.", required=True),
+        _value(
+            "--config", "PATH", "Path to a models.yaml file; overrides the default location."
+        ),
+        _value(
+            "--model",
+            "ID",
+            "Model configuration id to run (default: default_model or the"
+            " first entry).",
+        ),
+        _value(
+            "--cwd",
+            "PATH",
+            "Workspace directory the file tools operate in"
+            " (default: the current directory).",
+        ),
+    ),
+    examples=(
+        "snow-agent agent run --task 'Summarize notes/ and write summary.md' --json",
+        "snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna"
+        " --task 'List the markdown files under notes/'",
+    ),
+    output=(
+        "stdout: the final answer, then a created-files summary (text mode);"
+        " --json: {schema_version, ok, model:{id, provider, model}, reply,"
+        " files}."
+    ),
+    errors=(
+        ("invalid_task_input", "The --task text is empty."),
+        ("model_config_missing", "No models.yaml exists at the resolved location."),
+        (
+            "model_config_invalid",
+            "The models.yaml is not valid YAML or an entry is malformed.",
+        ),
+        ("model_config_empty", "The models.yaml defines no models."),
+        ("model_not_found", "The --model id is not defined in the configuration."),
+        (
+            "model_api_key_invalid",
+            "The entry's key file is missing, blank or still contains a newline.",
+        ),
+        ("invalid_workspace", "The --cwd path is not an existing directory."),
+        ("turn_in_progress", "A turn is already running in this session."),
+        (
+            "turn_cancelled",
+            "The turn was cancelled; created files are in the error details.",
+        ),
+        ("model_auth_failed", "The provider endpoint rejected the credentials."),
+        ("model_rate_limited", "The provider endpoint rate limited the request."),
+        ("model_request_failed", "The model request failed before an answer."),
+        (
+            "model_stream_interrupted",
+            "The response stream ended without a complete assistant message.",
+        ),
+        ("model_request_timeout", "The model response exceeded the request timeout."),
+        (
+            "model_request_limit",
+            "The turn hit the per-turn model request limit without an answer.",
+        ),
+        (
+            "tool_execution_failed",
+            "A tool call raised unexpectedly; the turn stopped with the"
+            " conversation restored and created files in the error details.",
+        ),
+    ),
+    side_effects=(
+        "The model may create new files inside the workspace directory via the"
+        " Write tool; existing files are never overwritten."
+    ),
+    next_steps=("snow-agent agent chat",),
+)
+
 RPC_INTERNAL = _leaf(
     path=("_rpc",),
     summary="Internal RPC endpoint for delegation transport over SSH.",
@@ -1241,6 +1433,14 @@ DAEMON = CommandDecl(
     subcommands=(DAEMON_START, DAEMON_STOP, DAEMON_STATUS),
 )
 
+AGENT = CommandDecl(
+    path=("agent",),
+    summary=AGENT.summary,
+    usage=AGENT.usage,
+    details=AGENT.details,
+    subcommands=(AGENT_MODELS, AGENT_CHAT, AGENT_RUN),
+)
+
 ROOT = CommandDecl(
     path=(),
     summary=ROOT.summary,
@@ -1261,6 +1461,7 @@ ROOT = CommandDecl(
         DELEGATE,
         TASK,
         DAEMON,
+        AGENT,
         RPC_INTERNAL,
     ),
 )

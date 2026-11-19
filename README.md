@@ -26,6 +26,12 @@
   - **跨设备命令执行**：通过 `host` 注册设备，经 SSH 调用远端命令（`exec --host`），直接复用远端当前用户的登录态与权限；
   - **常用命令托管**：通过 `command` 将常用 CLI 注册为命名命令并自动检查可执行性，日常使用 `command run` 快速调用。
 
+- **内置 Agent Loop（`agent`）**
+  - **无参数即用**：交互式终端直接运行 `snow-agent` 即进入内置 Agent TUI，与选定模型流式对话并驱动工具执行；
+  - **模型配置**：`models.yaml` 声明 openai / anthropic 协议模型条目（`id`/`provider`/`protocol`/`base_url`/`model`/`api_key_file`），密钥只从文件按请求读取，不进环境变量与日志；`agent models` 离线查看已配置模型目录；
+  - **首阶段工具**：Glob / Grep / Read / Write 四个文件工具严格限定在工作区内，只新建文件、绝不覆盖已有文件，`.git/`、`.env` 与密钥文件始终不可触达；
+  - **两种使用方式**：`agent chat` 交互式多轮对话，`agent run --task TEXT` 单轮前台执行并输出最终答案与新建文件清单（`--json` 结构化）。
+
 ---
 
 ## 已支持的 Agent
@@ -45,7 +51,7 @@
 
 ## 安装
 
-已发布至 [PyPI](https://pypi.org/project/snow-agent/0.2.6/)，要求 Python >= 3.10，零第三方运行时依赖。
+已发布至 [PyPI](https://pypi.org/project/snow-agent/0.2.6/)，要求 Python >= 3.10；运行时依赖 `litellm-core`（模型协议调用）、`textual`（内置 Agent TUI）与 `PyYAML`（`models.yaml` 解析），分层帮助与能力发现仍离线可用。
 
 
 ```bash
@@ -92,11 +98,32 @@ snow-agent command add meishi --host main --bin /opt/homebrew/bin/meishi
 snow-agent command run meishi -- unread            # 作为命名命令快速复用
 ```
 
+### 3. 内置 Agent Loop：直接与模型对话
+
+在 `~/.snow-agent/models.yaml`（或 `--config` 指定路径）声明模型条目后即可使用，无需 Daemon：
+```yaml
+models:
+  - id: gpt-6-luna
+    provider: openai
+    protocol: openai
+    base_url: https://api.example.com/v1
+    model: gpt-6-luna
+    api_key_file: ./keys/openai.txt   # 相对 models.yaml 所在目录，按请求读取
+default_model: gpt-6-luna
+```
+
+```bash
+snow-agent agent models                            # 离线查看已配置模型目录
+snow-agent                                         # 交互式终端直接进入 Agent TUI
+snow-agent agent chat --cwd /path/to/repo          # 指定工作区的交互对话
+snow-agent agent run --task 'Summarize notes/ and write summary.md' --json
+```
+
 ---
 
 ## 当前边界
 
-以下能力仍在规划中，尚未交付：定时调度（`job`）、配置管理（`config`）、环境检查（`doctor`）、MCP 接入与内置 Agent Loop。此外，跨设备命令执行与跨设备委派转发仍属早期功能，持续完善中。
+以下能力仍在规划中，尚未交付：定时调度（`job`）、配置管理（`config`）、环境检查（`doctor`）与 MCP 接入。此外，跨设备命令执行与跨设备委派转发仍属早期功能，持续完善中。
 
 ---
 

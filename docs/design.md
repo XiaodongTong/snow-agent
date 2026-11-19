@@ -58,7 +58,7 @@
 
 - **轮次观察的事件形态兼容**：Codex 以 `turn.completed`/`turn.failed` 事件标记轮次结束；opencode / claude-code / antigravity / cursor 的事件流没有该信号，进程退出码即终态（cursor 的 `system/init` 启动即带 `session_id`，与 claude-code 同构）；zcode 的 stdout 是轮次结束时打印的单个 JSON 信封（无逐事件流），会话 ID 在轮次结束时才可知，被取消的轮次不产生信封。Worker 观察循环统一处理：轮询期间持续持久化会话 ID 并持续读取轮次事件，进程退出后补写会话并排空尾部事件再判定；退出码非 0（或 Codex `turn.failed`）按 `agent_failed` 阻塞，退出码 0 不证明业务成功，仍按上报与 Git 状态判定。运行中取消与 Worker 崩溃后的收养共用同一 `stop_sequence` 阶梯；信封型目标在返回信封前进程失败，或会话句柄随崩溃 Worker 的 stdout 管道丢失时，恢复或进入提交阶段按 `no_session_to_resume` 阻塞。
 
-Daemon 与 Worker 是独立进程；Loop 内嵌于 Worker，Adapter 接口与业务完成核验分离，CLI/MCP/未来 Snow Agent 复用同一 Core。任务状态、轮次、回报、自测结论、提交意图与会话引用持久化在执行端 SQLite；日志不得包含凭据、令牌或用户消息正文。
+Daemon 与 Worker 是独立进程；Loop 内嵌于 Worker，Adapter 接口与业务完成核验分离，CLI/MCP/Snow 内置 Agent 复用同一 Core。任务状态、轮次、回报、自测结论、提交意图与会话引用持久化在执行端 SQLite；日志不得包含凭据、令牌或用户消息正文。
 
 ## 设计重点
 
