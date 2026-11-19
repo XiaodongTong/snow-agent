@@ -367,6 +367,18 @@ def main():
     if "login" in sys.argv and "status" in sys.argv:
         sys.stdout.write("Logged in using ChatGPT\\n")
         sys.exit(0)
+    if "debug" in sys.argv and "models" in sys.argv:
+        catalog = config().get("catalog")
+        if isinstance(catalog, dict):
+            sys.stdout.write(json.dumps(catalog) + "\\n")
+        else:
+            sys.stderr.write("no fake catalog\\n")
+            sys.exit(1)
+        sys.exit(0)
+    argv_dump = os.environ.get("SNOW_FAKE_CODEX_ARGV_DUMP", "")
+    if argv_dump:
+        with open(argv_dump, "a", encoding="utf-8") as fh:
+            fh.write(repr(sys.argv[1:]) + "\\n")
     prompt = sys.stdin.read()
     if os.environ.get("SNOW_FAKE_CODEX_DUMP_PROMPTS"):
         with open(os.environ["SNOW_FAKE_CODEX_DUMP_PROMPTS"], "a", encoding="utf-8") as fh:
@@ -586,6 +598,16 @@ def handle_probe(argv):
         else:
             sys.stdout.write(json.dumps({"permission": permission}) + "\\n")
         return True
+    if head == "models":
+        listing = probe.get("catalog")
+        if not isinstance(listing, list):
+            sys.stderr.write("no fake opencode catalog\\n")
+            sys.exit(1)
+        for item in listing:
+            sys.stdout.write(item["composite"] + "\\n")
+            data = {k: v for k, v in item.items() if k != "composite"}
+            sys.stdout.write(json.dumps(data, indent=2) + "\\n")
+        return True
     return False
 
 
@@ -690,7 +712,11 @@ def handle_probe(argv):
             sys.exit(1)
         if mode == "empty":
             return True  # exit 0 with an empty model list
-        sys.stdout.write("gemini-3-pro-preview\\ngemini-3-flash\\n")
+        listing = probe.get("catalog_models")
+        if not isinstance(listing, list):
+            listing = ["gemini-3-pro-preview", "gemini-3-flash"]
+        for entry in listing:
+            sys.stdout.write(entry + "\\t" + entry + "\\n")
         return True
     return False
 
@@ -1269,6 +1295,16 @@ def handle_probe(argv):
             "hasRefreshToken": True,
             "message": "Logged in",
         }) + "\\n")
+        return True
+    if head == "models":
+        listing = probe.get("catalog_models")
+        if not isinstance(listing, list):
+            sys.stderr.write("no fake cursor catalog\\n")
+            sys.exit(1)
+        sys.stdout.write("Available models\\n\\n")
+        for entry in listing:
+            sys.stdout.write(entry + " - " + entry + "\\n")
+        sys.stdout.write("Tip: use --model <id> to switch.\\n")
         return True
     return False
 

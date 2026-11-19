@@ -328,6 +328,10 @@ def _cmd_delegate_submit(parsed: ParsedInvocation) -> int:
         host=str(parsed.options.get("--host", "local")),
         workflow=parsed.options.get("--workflow"),
         idempotency_key=parsed.options.get("--idempotency-key"),
+        provider=parsed.options.get("--provider"),
+        model=parsed.options.get("--model"),
+        reasoning=parsed.options.get("--reasoning"),
+        fast=bool(parsed.options.get("--fast")),
     )
     if parsed.options.get("--json"):
         emit_json(success_envelope(result))
@@ -335,8 +339,76 @@ def _cmd_delegate_submit(parsed: ParsedInvocation) -> int:
     print(f"Task {result['task_id']} submitted ({result['state']}, queue position"
           f" {result.get('queue_position')}).")
     print(f"  project: {result['project']}")
+    selection = result.get("model_selection_request")
+    if selection:
+        parts = []
+        if selection.get("provider"):
+            parts.append(selection["provider"])
+        if selection.get("model"):
+            parts.append(selection["model"])
+        if selection.get("reasoning"):
+            parts.append(f"reasoning={selection['reasoning']}")
+        if selection.get("fast"):
+            parts.append("fast")
+        if parts:
+            print(f"  model: {' / '.join(parts)}")
     print(f"  next: snow-agent task show {result['task_id']}")
     return 0
+
+
+def _cmd_delegate_models(parsed: ParsedInvocation) -> int:
+    catalog = services.delegate_models(
+        str(parsed.options["--agent"]), host=str(parsed.options.get("--host", "local"))
+    )
+    if parsed.options.get("--json"):
+        emit_json(success_envelope({"catalog": catalog}))
+        return 0
+    print(_render_model_catalog(catalog))
+    return 0
+
+
+def _render_model_catalog(catalog: dict) -> str:
+    """Layered text view of one agent's normalized model catalog."""
+    lines = [f"Model catalog for {catalog['agent']} (source: {catalog['source']}"]
+    if catalog.get("source_command"):
+        lines[0] += f", via '{catalog['source_command']}'"
+    lines[0] += ")"
+    for group in catalog.get("providers") or []:
+        provider = group.get("provider")
+        if provider:
+            lines.append(f"provider {provider}:")
+        for entry in group.get("models") or []:
+            row = f"  {entry['model']}"
+            levels = entry.get("reasoning")
+            if levels:
+                row += f"  reasoning: {'|'.join(levels)}"
+                if entry.get("default_reasoning"):
+                    row += f" (default {entry['default_reasoning']})"
+            elif entry.get("default_reasoning"):
+                row += f"  reasoning: {entry['default_reasoning']} (only level)"
+            if entry.get("fast"):
+                row += "  [fast]"
+            lines.append(row)
+    default = catalog.get("default")
+    if default:
+        bits = []
+        if default.get("provider"):
+            bits.append(str(default["provider"]))
+        if default.get("model"):
+            bits.append(str(default["model"]))
+        if default.get("reasoning"):
+            bits.append(f"reasoning={default['reasoning']}")
+        if bits:
+            lines.append(f"default: {' / '.join(bits)}")
+    else:
+        lines.append("default: the agent's own current selection (submit without"
+                     " the selection options)")
+    if catalog.get("fast_supported"):
+        lines.append("fast tier: supported (--fast, defaults to false)")
+    notes = catalog.get("notes")
+    if notes:
+        lines.append(f"notes: {notes}")
+    return "\n".join(lines)
 
 
 def _cmd_delegate_targets(parsed: ParsedInvocation) -> int:
@@ -396,6 +468,19 @@ def _cmd_task_show(parsed: ParsedInvocation) -> int:
     print(f"agent: {task['agent']}  workflow: {task['workflow']}")
     print(f"state: {task['state']}  stage: {task['stage']}")
     print(f"queue_position: {task.get('queue_position')}")
+    if task.get("model_selection_request"):
+        selection = task["model_selection_request"]
+        bits = []
+        if selection.get("provider"):
+            bits.append(selection["provider"])
+        if selection.get("model"):
+            bits.append(selection["model"])
+        label = "/".join(bits) or "(agent default)"
+        if selection.get("reasoning"):
+            label += f" reasoning={selection['reasoning']}"
+        if selection.get("fast"):
+            label += " fast"
+        print(f"model_selection_request: {label}")
     if task.get("model_selection"):
         selection = task["model_selection"]
         print(f"model: {selection.get('source_provider')}/{selection.get('model')}"
@@ -631,6 +716,7 @@ _HANDLERS = {
     ("exec",): _cmd_exec,
     ("delegate", "submit"): _cmd_delegate_submit,
     ("delegate", "targets"): _cmd_delegate_targets,
+    ("delegate", "models"): _cmd_delegate_models,
     ("task", "list"): _cmd_task_list,
     ("task", "show"): _cmd_task_show,
     ("task", "cancel"): _cmd_task_cancel,

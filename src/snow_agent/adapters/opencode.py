@@ -30,6 +30,8 @@ from ..core.agent_adapters import (
     run_probe,
 )
 from ..core.errors import SnowError
+from ..core.model_catalog import parse_opencode_catalog
+from ..core.model_selection import ModelSelection
 from ._process import JsonlProcess, spawn_jsonl_agent
 
 AGENT_NAME = "opencode"
@@ -79,6 +81,109 @@ def _permission_summary(config_output: str) -> str:
             + "; launch uses --auto"
         )
     return "unrecognized permission configuration shape; launch uses --auto"
+
+
+def catalog() -> dict:
+    """The provider/model catalog (``opencode models --verbose``).
+
+    Variants are the reasoning strengths. Raises ``agent_catalog_unavailable``
+    when the CLI is missing or the listing cannot be parsed; validators treat
+    that as pass-through.
+    """
+    binary, reason = probe_binary("opencode")
+    if binary is None:
+        raise SnowError(
+            "agent_binary_missing",
+            f"Cannot read the opencode model catalog: {reason}.",
+            next_steps=("Install the OpenCode CLI or add it to PATH on this device.",),
+        )
+    raw = run_probe([binary, "models", "--verbose"])
+    if raw.returncode != 0:
+        raise SnowError(
+            "agent_catalog_unavailable",
+            f"opencode models --verbose exited {raw.returncode}.",
+            next_steps=(raw.stderr.strip()[-400:] or "Check the opencode installation.",),
+        )
+    try:
+        config = json.loads(run_probe([binary, "debug", "config"]).stdout)
+    except Exception:  # noqa: BLE001 - the config default block is best-effort
+        config = {}
+    config_model = config.get("model") if isinstance(config, dict) else None
+    if not isinstance(config_model, str):
+        config_model = None
+    parsed = parse_opencode_catalog(raw.stdout, config_model)
+    if not parsed["providers"]:
+        raise SnowError(
+            "agent_catalog_unavailable",
+            "opencode models --verbose returned no parsable model entries.",
+            next_steps=("Run 'opencode models' on this device and check its output.",),
+        )
+    return parsed
+
+
+def _composite(selection: ModelSelection) -> str | None:
+    """The ``provider/model`` composite ``-m`` consumes, when one is selected."""
+    if not selection.model:
+        return None
+    if selection.provider and "/" not in selection.model:
+        return f"{selection.provider}/{selection.model}"
+    return selection.model
+
+
+def validate_selection(selection: ModelSelection) -> None:
+    """Strict when the provider is in the catalog, pass-through otherwise.
+
+    Catalog-unknown providers may be declared in the user config (they
+    resolve at run time), so only known providers get their models and
+    variants vetoed here; OpenCode's native provider errors are otherwise
+    opaque ``UnknownError``s that would cost a whole round to discover.
+    """
+    composite = _composite(selection)
+    if composite is None:
+        return
+    try:
+        data = catalog()
+    except SnowError:
+        return
+    provider, _, model = composite.partition("/")
+    group = next(
+        (item for item in data["providers"] if item["provider"] == provider),
+        None,
+    )
+    if group is None:
+        return  # config-declared provider; resolved by opencode itself
+    entry = next((item for item in group["models"] if item["model"] == model), None)
+    if entry is None:
+        raise _invalid(selection, f"{provider}/{model} is not in the catalog")
+    variants = entry.get("reasoning") or []
+    if selection.reasoning and variants and selection.reasoning not in variants:
+        raise _invalid(
+            selection,
+            f"{composite} does not offer the variant {selection.reasoning!r}",
+        )
+
+
+def _invalid(selection: ModelSelection, why: str) -> SnowError:
+    return SnowError(
+        "agent_model_invalid",
+        f"The opencode model selection was rejected: {why}.",
+        next_steps=(
+            "Run 'snow-agent delegate models --agent opencode' for the"
+            " provider/model/variant values this device offers.",
+        ),
+        details=selection.to_json(),
+    )
+
+
+def selection_args(selection: ModelSelection) -> list[str]:
+    """``-m provider/model`` plus ``--variant <reasoning>`` when selected."""
+    argv: list[str] = []
+    composite = _composite(selection)
+    if composite is not None:
+        argv += ["-m", composite]
+    if selection.reasoning:
+        argv += ["--variant", selection.reasoning]
+    return argv
 
 
 def probe() -> ProbeResult:
@@ -178,8 +283,12 @@ class OpenCodeAdapter:
 
     def start(self, spec: AgentStartSpec) -> OpenCodeProcess:
         """Fresh session with ``--auto`` so ask permissions are auto-approved."""
+        selection = spec.selection or ModelSelection()
+        validate_selection(selection)
         binary = self._resolve_binary()
-        return self._spawn([binary, "run", "--format", "json", "--auto"], spec)
+        return self._spawn(
+            [binary, "run", *selection_args(selection), "--format", "json", "--auto"], spec
+        )
 
     def resume(self, session_id: str, spec: AgentStartSpec) -> OpenCodeProcess:
         """Continue the same session with ``-s <session-id>`` and ``--auto``."""
@@ -189,9 +298,20 @@ class OpenCodeAdapter:
                 "Cannot resume without a native session id.",
                 next_steps=("Let Snow start a fresh implement round instead.",),
             )
+        selection = spec.selection or ModelSelection()
+        validate_selection(selection)
         binary = self._resolve_binary()
         return self._spawn(
-            [binary, "run", "-s", session_id, "--format", "json", "--auto"],
+            [
+                binary,
+                "run",
+                "-s",
+                session_id,
+                *selection_args(selection),
+                "--format",
+                "json",
+                "--auto",
+            ],
             spec,
         )
 

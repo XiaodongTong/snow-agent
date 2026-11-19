@@ -18,7 +18,7 @@
 | ZCode 内置 CLI(随桌面 App 分发,无头实测) | `node zcode.cjs --prompt --json`(+ `--target` / `--resume` / `--attach`) | 条件支持 (无头主链路已完整实测) | [zcode-cli.md](zcode-cli.md) |
 | Cursor Agent CLI | `agent` / `cursor-agent`（`--print --output-format stream-json --force --trust`） | 条件支持 (参数与鉴权失败已实测；真实编码闭环待登录设备补测) | [cursor.md](cursor.md) |
 
-ZCode 供应商目录、实时权益、任务选模与续接限制见 [供应商与模型调研](model-selection.md)。
+ZCode 供应商目录、实时权益、任务选模与续接限制见 [供应商与模型调研](model-selection.md)；六目标的供应商-模型-思考强度目录与单任务指定调研见 [docs/agent-provider-models/](../agent-provider-models/README.md)，对应 Snow 的 `delegate models` 查询与 `delegate submit` 选模选项。
 
 ## 横向要点
 

@@ -7,7 +7,11 @@ runs match human full-access usage and are not trapped by workspace-write):
 ``codex exec resume <session_id> --json -`` for continuation (resume rejects
 ``-C`` / sandbox flags and inherits the original session policy).
 ``turn.completed`` + exit 0 only mean "the turn ended"; business success is
-decided by the workflow core, never here.
+decided by the workflow core, never here. A task-level model selection adds
+``-m <model>``, ``-c model_reasoning_effort='<level>'`` and optionally
+``-c model_provider='<id>'`` / ``-c service_tier='priority'`` (the fast tier)
+to start and resume alike; the rollout's ``turn_context`` records the model
+and effort that actually took effect.
 """
 
 from __future__ import annotations
@@ -29,6 +33,8 @@ from ..core.agent_adapters import (
     run_probe,
 )
 from ..core.errors import SnowError
+from ..core.model_catalog import parse_codex_catalog
+from ..core.model_selection import ModelSelection
 
 AGENT_NAME = "codex"
 ACCEPTED_VERSIONS = (("0", "166"), ("0", "167"))
@@ -48,6 +54,127 @@ def _version_supported(version: str) -> tuple[bool, str]:
         f"version {pair[0]}.{pair[1]}.x is outside the verified baseline"
         " (0.166.x/0.167.x); upgrade acceptance has not been run for it",
     )
+
+
+def _config_model_keys() -> dict[str, Any]:
+    """The model-related keys of the user config (never credential material).
+
+    This is exactly what the CLI resolves when ``-m`` / ``-c`` are omitted,
+    so it doubles as the catalog's default block.
+    """
+    from pathlib import Path
+
+    import tomllib
+
+    home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+    try:
+        with (Path(home) / "config.toml").open("rb") as handle:
+            data = tomllib.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return {
+        key: data[key]
+        for key in ("model", "model_provider", "model_reasoning_effort")
+        if isinstance(data.get(key), str)
+    }
+
+
+def catalog() -> dict[str, Any]:
+    """The account's model catalog (``codex debug models``) plus the config default.
+
+    Raises nothing beyond :class:`SnowError` for a missing binary; a catalog
+    that cannot be read or parsed propagates as ``agent_catalog_unavailable``
+    so callers can fall back to pass-through validation.
+    """
+    binary, reason = probe_binary("codex")
+    if binary is None:
+        raise SnowError(
+            "agent_binary_missing",
+            f"Cannot read the codex model catalog: {reason}.",
+            next_steps=("Install the Codex CLI or add it to PATH on this device.",),
+        )
+    raw = run_probe([binary, "debug", "models"])
+    if raw.returncode != 0:
+        raise SnowError(
+            "agent_catalog_unavailable",
+            f"codex debug models exited {raw.returncode}.",
+            next_steps=(raw.stderr.strip()[-400:] or "Check the codex installation.",),
+        )
+    try:
+        payload = json.loads(raw.stdout)
+    except json.JSONDecodeError as err:
+        raise SnowError(
+            "agent_catalog_unavailable",
+            "codex debug models did not return JSON.",
+            next_steps=("Check the codex version on this device.",),
+        ) from err
+    return parse_codex_catalog(payload, _config_model_keys())
+
+
+def _entry_for(catalog: dict[str, Any], model: str) -> dict[str, Any] | None:
+    for provider in catalog.get("providers") or []:
+        for entry in provider.get("models") or []:
+            if entry.get("model") == model:
+                return entry
+    return None
+
+
+def validate_selection(selection: ModelSelection) -> None:
+    """Reject a selection the live catalog cannot serve; pass through otherwise.
+
+    A catalog that cannot be read (older CLI, scripted fake) is not an
+    error: the native CLI reports unknown values itself, so only readable
+    catalogs may veto a value here.
+    """
+    if selection.is_empty() or not (selection.model or selection.provider):
+        return
+    try:
+        data = catalog()
+    except SnowError:
+        return
+    if selection.model:
+        entry = _entry_for(data, selection.model)
+        if entry is None:
+            raise _invalid(selection, f"model {selection.model!r} is not in the catalog")
+        levels = entry.get("reasoning") or []
+        if selection.reasoning and levels and selection.reasoning not in levels:
+            raise _invalid(
+                selection,
+                f"model {selection.model!r} does not offer reasoning"
+                f" {selection.reasoning!r}",
+            )
+    if selection.fast and not data.get("fast_supported"):
+        raise _invalid(selection, "this catalog does not expose the fast tier")
+
+
+def _invalid(selection: ModelSelection, why: str) -> SnowError:
+    return SnowError(
+        "agent_model_invalid",
+        f"The codex model selection was rejected: {why}.",
+        next_steps=(
+            "Run 'snow-agent delegate models --agent codex' for the values"
+            " this device's account offers.",
+        ),
+        details=selection.to_json(),
+    )
+
+
+def selection_args(selection: ModelSelection) -> list[str]:
+    """The exec/resume arguments that apply one task model selection.
+
+    Values ride as ``-c key='value'`` config overrides (TOML literal
+    strings); the fast tier is the catalog's ``priority`` service tier.
+    """
+    argv: list[str] = []
+    if selection.provider:
+        argv += ["-c", f"model_provider='{selection.provider}'"]
+    if selection.model:
+        argv += ["-m", selection.model]
+    if selection.reasoning:
+        argv += ["-c", f"model_reasoning_effort='{selection.reasoning}'"]
+    if selection.fast:
+        argv += ["-c", "service_tier='priority'"]
+    return argv
 
 
 def probe() -> ProbeResult:
@@ -255,11 +382,14 @@ class CodexAdapter:
 
     def start(self, spec: AgentStartSpec) -> CodexProcess:
         """Fresh session with approvals and sandbox fully bypassed."""
+        selection = spec.selection or ModelSelection()
+        validate_selection(selection)
         binary = self._resolve_binary()
         argv = [
             binary,
             "exec",
             "--json",
+            *selection_args(selection),
             "--dangerously-bypass-approvals-and-sandbox",
             "-C",
             str(spec.cwd),
@@ -277,8 +407,18 @@ class CodexAdapter:
                 "Cannot resume without a native session id.",
                 next_steps=("Let Snow start a fresh implement round instead.",),
             )
+        selection = spec.selection or ModelSelection()
+        validate_selection(selection)
         binary = self._resolve_binary()
-        argv = [binary, "exec", "resume", session_id, "--json", "-"]
+        argv = [
+            binary,
+            "exec",
+            "resume",
+            session_id,
+            "--json",
+            *selection_args(selection),
+            "-",
+        ]
         return self._spawn(argv, spec)
 
 

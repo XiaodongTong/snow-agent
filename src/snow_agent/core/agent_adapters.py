@@ -17,6 +17,7 @@ from queue import Queue
 from typing import Any
 
 from .errors import SnowError
+from .model_selection import ModelSelection
 
 AdapterEvent = dict[str, Any]
 
@@ -27,7 +28,10 @@ class AgentStartSpec:
 
     ``attach`` is the read-only plan snapshot for this task; adapters that
     take task input as a CLI attachment (zcode ``--attach``) use it, the
-    others deliver it through the prompt's absolute path only.
+    others deliver it through the prompt's absolute path only. ``selection``
+    is the optional task-level provider/model/reasoning/fast pin; adapters
+    translate it into their native flags and keep the target's own default
+    model when it is empty.
     """
 
     cwd: Path
@@ -35,6 +39,7 @@ class AgentStartSpec:
     prompt: str
     env: dict[str, str]
     attach: Path | None = None
+    selection: ModelSelection | None = None
 
 
 @dataclass
@@ -161,6 +166,16 @@ def probe_target(agent: str) -> ProbeResult:
     return _adapter_module(agent).probe()
 
 
+def catalog_for(agent: str) -> dict[str, Any]:
+    """The agent's provider/model/reasoning catalog on this device.
+
+    Raises ``unknown_agent`` for undelivered names and an adapter-specific
+    ``SnowError`` when the native catalog cannot be read.
+    """
+    validate_agent_name(agent)
+    return _adapter_module(agent).catalog()
+
+
 def adapter_for(agent: str):
     """Return the adapter class for a registered agent name."""
     validate_agent_name(agent)
@@ -239,6 +254,7 @@ __all__ = [
     "ProbeResult",
     "adapter_for",
     "adapter_registry",
+    "catalog_for",
     "native_viewer",
     "probe_binary",
     "stop_sequence",

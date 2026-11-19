@@ -265,3 +265,176 @@ def test_invalid_duration_is_structured_error(capsys, config: Path) -> None:
     code, payload = json_out(capsys, "exec", "--json", "--timeout", "abc", "--", "true")
     assert code == 1
     assert payload["error"]["code"] == "invalid_duration"
+
+
+# ---- delegate models / model selection -------------------------------------
+
+
+def test_delegate_models_json_envelope(capsys, config: Path, monkeypatch) -> None:
+    from snow_agent.core import services
+
+    captured: dict = {}
+
+    def fake_delegate_models(agent: str, *, host: str = "local") -> dict:
+        captured.update(agent=agent, host=host)
+        return {
+            "agent": agent,
+            "source": "cli-catalog",
+            "source_command": "codex debug models",
+            "provider_mode": "optional",
+            "fast_supported": True,
+            "providers": [
+                {
+                    "provider": None,
+                    "models": [
+                        {
+                            "model": "gpt-6.1-sol",
+                            "reasoning": ["low", "medium", "high"],
+                            "default_reasoning": "medium",
+                            "fast": True,
+                        }
+                    ],
+                }
+            ],
+            "default": {"provider": None, "model": "gpt-6.1-sol", "reasoning": "high"},
+            "notes": "",
+        }
+
+    monkeypatch.setattr(services, "delegate_models", fake_delegate_models)
+    code, payload = json_out(capsys, "delegate", "models", "--agent", "codex", "--json")
+    assert code == 0
+    assert captured == {"agent": "codex", "host": "local"}
+    assert payload["ok"] is True
+    catalog = payload["catalog"]
+    assert catalog["fast_supported"] is True
+    assert catalog["providers"][0]["models"][0]["model"] == "gpt-6.1-sol"
+
+
+def test_delegate_models_text_mode_lists_reasoning_and_fast(
+    capsys, config: Path, monkeypatch
+) -> None:
+    from snow_agent.core import services
+
+    monkeypatch.setattr(
+        services,
+        "delegate_models",
+        lambda agent, host="local": {
+            "agent": agent,
+            "source": "cli-catalog",
+            "source_command": "agent models",
+            "provider_mode": "none",
+            "fast_supported": True,
+            "providers": [
+                {
+                    "provider": None,
+                    "models": [
+                        {"model": "grok-4.7-low", "reasoning": ["low"], "fast": False},
+                        {"model": "grok-4.7-low-fast", "reasoning": ["low"], "fast": True},
+                    ],
+                }
+            ],
+            "default": None,
+            "notes": "note text",
+        },
+    )
+    code, out, _ = cli(capsys, "delegate", "models", "--agent", "cursor")
+    assert code == 0
+    assert "grok-4.7-low-fast" in out
+    assert "reasoning: low" in out
+    assert "[fast]" in out
+    assert "default: the agent's own current selection" in out
+    assert "note text" in out
+
+
+def test_delegate_submit_forwards_selection_options(
+    capsys, config: Path, monkeypatch
+) -> None:
+    from snow_agent.core import services
+
+    captured: dict = {}
+
+    def fake_submit_delegation(**kwargs):
+        captured.update(kwargs)
+        return {
+            "task_id": "t-test",
+            "state": "queued",
+            "queue_position": 0,
+            "project": "/repo",
+            "model_selection_request": {
+                "provider": "zai",
+                "model": "glm-5.3",
+                "reasoning": "high",
+                "fast": True,
+            },
+        }
+
+    monkeypatch.setattr(services, "submit_delegation", fake_submit_delegation)
+    code, out, _ = cli(
+        capsys,
+        "delegate", "submit",
+        "--cwd", "/repo", "--agent", "codex", "--task", "plan",
+        "--provider", "zai", "--model", "glm-5.3", "--reasoning", "high", "--fast",
+    )
+    assert code == 0
+    assert captured["provider"] == "zai"
+    assert captured["model"] == "glm-5.3"
+    assert captured["reasoning"] == "high"
+    assert captured["fast"] is True
+    assert "model: zai / glm-5.3 / reasoning=high / fast" in out
+
+
+def test_delegate_submit_without_selection_omits_the_line(
+    capsys, config: Path, monkeypatch
+) -> None:
+    from snow_agent.core import services
+
+    captured: dict = {}
+
+    def fake_submit_delegation(**kwargs):
+        captured.update(kwargs)
+        return {"task_id": "t-test", "state": "queued", "queue_position": 0,
+                "project": "/repo"}
+
+    monkeypatch.setattr(services, "submit_delegation", fake_submit_delegation)
+    code, out, _ = cli(
+        capsys, "delegate", "submit", "--cwd", "/repo", "--agent", "codex", "--task", "plan"
+    )
+    assert code == 0
+    assert captured["provider"] is None
+    assert captured["model"] is None
+    assert captured["reasoning"] is None
+    assert captured["fast"] is False
+    assert "model:" not in out
+
+
+def test_delegate_models_help_documents_selection_contract(capsys) -> None:
+    code, out, _ = cli(capsys, "help", "delegate", "models")
+    assert code == 0
+    assert "--agent AGENT" in out
+    assert "thinking" in out or "reasoning" in out
+    code, payload = json_out(capsys, "help", "delegate", "submit", "--format", "json")
+    assert code == 0
+    flags = {opt["flag"] for opt in payload["options"]}
+    assert {"--provider", "--model", "--reasoning", "--fast"} <= flags
+
+
+def test_delegate_submit_renders_partial_selection(capsys, config: Path, monkeypatch) -> None:
+    from snow_agent.core import services
+
+    monkeypatch.setattr(
+        services,
+        "submit_delegation",
+        lambda **kwargs: {
+            "task_id": "t-part",
+            "state": "queued",
+            "queue_position": 0,
+            "project": "/repo",
+            "model_selection_request": {"reasoning": "high"},
+        },
+    )
+    code, out, _ = cli(
+        capsys, "delegate", "submit", "--cwd", "/repo", "--agent", "codex",
+        "--task", "plan", "--reasoning", "high",
+    )
+    assert code == 0
+    assert "model: reasoning=high" in out

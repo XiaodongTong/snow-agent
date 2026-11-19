@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import re
 import signal
+from pathlib import Path
 
 from ..core.agent_adapters import (
     AgentStartSpec,
@@ -25,6 +26,8 @@ from ..core.agent_adapters import (
     run_probe,
 )
 from ..core.errors import SnowError
+from ..core.model_catalog import claude_static_catalog
+from ..core.model_selection import ModelSelection
 from ._process import JsonlProcess, spawn_jsonl_agent
 
 AGENT_NAME = "claude-code"
@@ -38,6 +41,45 @@ _BASE_ARGV = (
     "--permission-mode",
     "bypassPermissions",
 )
+
+
+def catalog() -> dict:
+    """The static ``claude -p`` model surface; no headless catalog exists.
+
+    ``--model`` takes documented aliases or any full name the configured
+    auth backend resolves; which models the account may use is not
+    programmatically enumerable, so values pass through unvalidated and the
+    round's result JSON records the model actually used.
+    """
+    binary, _reason = probe_binary("claude")
+    if binary is None:
+        raise SnowError(
+            "agent_binary_missing",
+            "Cannot read the claude-code model catalog: the 'claude'"
+            " executable was not found on PATH.",
+            next_steps=("Install the Claude Code CLI or add it to PATH on this device.",),
+        )
+    default_model = None
+    try:
+        settings = json.loads(
+            (Path.home() / ".claude" / "settings.json").read_text(encoding="utf-8")
+        )
+        env_value = (settings.get("env") or {}).get("ANTHROPIC_MODEL")
+        if isinstance(env_value, str) and env_value.strip():
+            default_model = env_value.strip()
+    except (OSError, ValueError):
+        default_model = None
+    return claude_static_catalog(default_model)
+
+
+def selection_args(selection: ModelSelection) -> list[str]:
+    """``--model <value>`` plus ``--effort <level>`` when selected."""
+    argv: list[str] = []
+    if selection.model:
+        argv += ["--model", selection.model]
+    if selection.reasoning:
+        argv += ["--effort", selection.reasoning]
+    return argv
 
 
 def _version_supported(version: str) -> tuple[bool, str]:
@@ -154,7 +196,8 @@ class ClaudeCodeAdapter:
     def start(self, spec: AgentStartSpec) -> ClaudeCodeProcess:
         """Fresh session: ``claude -p --output-format stream-json ...``."""
         binary = self._resolve_binary()
-        return self._spawn([binary, *_BASE_ARGV], spec)
+        selection = spec.selection or ModelSelection()
+        return self._spawn([binary, *selection_args(selection), *_BASE_ARGV], spec)
 
     def resume(self, session_id: str, spec: AgentStartSpec) -> ClaudeCodeProcess:
         """Continue the same session; ``--resume`` keeps the session id."""
@@ -165,7 +208,11 @@ class ClaudeCodeAdapter:
                 next_steps=("Let Snow start a fresh implement round instead.",),
             )
         binary = self._resolve_binary()
-        return self._spawn([binary, "-p", "--resume", session_id, *_BASE_ARGV], spec)
+        selection = spec.selection or ModelSelection()
+        return self._spawn(
+            [binary, "-p", "--resume", session_id, *selection_args(selection), *_BASE_ARGV],
+            spec,
+        )
 
 
 Adapter = ClaudeCodeAdapter

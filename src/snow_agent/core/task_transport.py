@@ -18,11 +18,12 @@ from . import delegation
 from .config import ConfigStore
 from .errors import SnowError
 from .execution import execute
+from .model_selection import ModelSelection
 from .models import ExecutionRequest
 from .task_store import TaskStore, new_request_id
 
 RPC_SCHEMA_VERSION = 1
-_OPS = ("submit", "list", "show", "cancel", "resume", "targets")
+_OPS = ("submit", "list", "show", "cancel", "resume", "targets", "models")
 _RETRYABLE_CODES = {"transport_failed", "execution_unknown", "timeout"}
 _MAX_ATTEMPTS = 3
 _MAX_RPC_REQUEST_BYTES = 2 * 1024 * 1024
@@ -54,6 +55,12 @@ def local_dispatch(op: str, params: dict[str, Any]) -> dict[str, Any]:
             input_text=params["task_text"],
             workflow=params.get("workflow"),
             idempotency_key=params.get("idempotency_key"),
+            selection=ModelSelection.from_params(
+                provider=params.get("provider"),
+                model=params.get("model"),
+                reasoning=params.get("reasoning"),
+                fast=bool(params.get("fast")),
+            ),
             request_id=params.get("request_id") or new_request_id(),
             store=store,
         )
@@ -67,6 +74,8 @@ def local_dispatch(op: str, params: dict[str, Any]) -> dict[str, Any]:
         return delegation.resume_task(params["task_id"], store=store)
     if op == "targets":
         return {"targets": delegation.targets(store=store)}
+    if op == "models":
+        return {"catalog": delegation.model_catalog(params["agent"])}
     raise SnowError("rpc_unknown_op", f"Unknown operation {op!r}.")
 
 

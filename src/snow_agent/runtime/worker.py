@@ -20,7 +20,7 @@ from pathlib import Path
 from queue import Empty
 from typing import Any
 
-from ..core import agent_adapters, delegation, task_contract, task_git, task_ipc
+from ..core import agent_adapters, delegation, model_selection, task_contract, task_git, task_ipc
 from ..core.errors import SnowError
 from ..core.task_store import TaskStore, parse_iso, sha256_hex
 from ..core.util import group_alive, process_start_time
@@ -209,6 +209,19 @@ class Worker:
         task = self.store.get_task(self.task_id)
         if task["state"] != "queued":
             return 0  # cancelled or claimed elsewhere between spawn and run
+        if task.get("cancel_requested"):
+            # Finish the cancellation before project discovery: a project
+            # whose preflight deterministically fails (e.g. not a git work
+            # tree) would otherwise never reach the cancel check. The claim
+            # keeps any competing worker out while we finish it.
+            if not self.store.claim_task(self.task_id, os.getpid(), started_at):
+                return 0
+            try:
+                self._check_cancel(self.store.get_task(self.task_id))
+                self._finish_cancellation()
+            except TaskCancelled:
+                self._finish_cancellation()
+            return 0
         try:
             if not self._prepare_locks(task):
                 return 0
@@ -418,6 +431,7 @@ class Worker:
             prompt=prompt,
             env=self._agent_env(attempt, token),
             attach=Path(task["input_path"]) if task.get("input_path") else None,
+            selection=model_selection.read_selection(self.store.task_dir(self.task_id)),
         )
         adapter = self._adapter()
         if task.get("session_id"):
