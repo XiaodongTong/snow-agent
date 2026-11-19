@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import os
 import stat
+import sys
 from pathlib import Path
 
 import pytest
 
 from snow_agent.cli.app import run_cli
+from snow_agent.entrypoints import cli as entrypoints_cli
 from snow_agent.entrypoints.cli import main
 
 FAKE_SSH = """\
@@ -59,12 +61,35 @@ def json_out(capsys, *args: str) -> tuple[int, dict]:
 # ---- help ------------------------------------------------------------------
 
 
-def test_no_arguments_degrades_to_root_help(capsys) -> None:
+def test_no_arguments_non_interactive_shows_root_help(
+    capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False, raising=False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False, raising=False)
     code = main([])
     out = capsys.readouterr().out
     assert code == 0
     assert "QUICK PATH" in out
     assert "host add" in out
+
+
+def test_no_arguments_interactive_launches_tty_tui(
+    capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    recorded: list[list[str]] = []
+
+    def fake_launch(argv: list[str]) -> int:
+        recorded.append(list(argv))
+        return 42
+
+    monkeypatch.setattr(entrypoints_cli.tui, "launch", fake_launch)
+    try:
+        assert main([]) == 42
+    finally:
+        capsys.readouterr()
+    assert recorded == [[]]
 
 
 def test_root_help_and_layered_help(capsys) -> None:
