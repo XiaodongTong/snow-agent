@@ -253,17 +253,13 @@ def test_zcode_probe_passes(
         "runtime",
         "version",
         "login",
-        "plan",
         "ping",
     ]
     assert all(check["result"] == "pass" for check in result.checks)
     assert "0.17.1" in _check(result, "version")["detail"]
     assert "credentials file present" in _check(result, "login")["detail"]
-    assert "available" in _check(result, "plan")["detail"]
-    assert result.note == (
-        "zcode headless via bundled CLI; model fixed to account default;"
-        " path drifts with app updates"
-    )
+    assert "Start Plan preferred" in result.note
+    assert "no personal fallback" in result.note
 
 
 def test_zcode_probe_passes_with_ambient_task_id(
@@ -344,15 +340,13 @@ def test_zcode_login_missing_fails(
     ]
 
 
-def test_zcode_plan_not_entitled_fails(
+def test_zcode_stale_plan_cache_does_not_override_live_account(
     fake_zcode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _zcode_home(tmp_path, monkeypatch, plan=_not_entitled_plan())
     result = probe_target("zcode")
-    assert result.available is False
-    assert "no plan entitlement available" in result.unavailable_reason
-    assert "coding_plan_not_entitled" in result.unavailable_reason
-    assert _check(result, "plan")["result"] == "fail"
+    assert result.available is True
+    assert _check(result, "ping")["result"] == "pass"
 
 
 def test_zcode_plan_cache_missing_still_passes(
@@ -362,7 +356,7 @@ def test_zcode_plan_cache_missing_still_passes(
     _zcode_home(tmp_path, monkeypatch)
     result = probe_target("zcode")
     assert result.available is True
-    assert "entitlement unknown" in _check(result, "plan")["detail"]
+    assert _check(result, "ping")["result"] == "pass"
 
 
 def test_zcode_ping_failure_fails(
@@ -380,7 +374,6 @@ def test_zcode_ping_failure_fails(
         "runtime",
         "version",
         "login",
-        "plan",
         "ping",
     ]
 

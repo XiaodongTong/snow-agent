@@ -295,6 +295,18 @@ def task_view(
             "next_steps": _next_steps(task, blocked_by),
         }
     )
+    if task["agent"] == "zcode":
+        try:
+            selection = json.loads(
+                (effective_store.task_dir(task["task_id"]) / "zcode-model.json").read_text()
+            )
+            view["model_selection"] = {
+                key: selection[key] for key in
+                ("source_provider", "provider", "model", "reasoning", "start_status")
+                if isinstance(selection.get(key), str)
+            }
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
     return view
 
 

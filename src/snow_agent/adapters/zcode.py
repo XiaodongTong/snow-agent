@@ -10,23 +10,27 @@ fresh rounds (resume rounds keep the plan in session context). stdout is one
 JSON envelope (sessionId/response/usage/projection) printed at turn end —
 there is no per-event stream, so the session id is only known once the round
 ends and a cancelled round never announces one. The envelope and exit 0 never
-prove business success — decided by the workflow core. The CLI has no
-``--model`` flag: the model follows the account default. Cancellation is
+prove business success — decided by the workflow core. A private account
+configuration pins Start Plan or the connected Coding Plan per task. Cancellation is
 SIGTERM then SIGKILL on the process group (SIGTERM exits cleanly within
 seconds). There is no timeout flag; the worker enforces deadlines at the
 process layer. Bundle discovery covers the macOS install paths today; other
 platforms point ``SNOW_ZCODE_CJS_PATH`` at their zcode.cjs explicitly.
+The bundled provider source is discovered next to the CLI or under Desktop
+Resources/config and supplied consistently to probes, starts and resumes.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import plistlib
 import re
 import shutil
 import signal
 import subprocess
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -46,16 +50,14 @@ STOP_SEQUENCE = ((signal.SIGTERM, 10.0), (signal.SIGKILL, 5.0))
 # override wins even when it points at a missing file, so a wrong value fails
 # loudly instead of silently falling back to a different CLI.
 CJS_OVERRIDE_ENV = "SNOW_ZCODE_CJS_PATH"
+BUILTIN_PROVIDER_ENV = "ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"
 BUNDLE_CANDIDATES = (
     "/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs",
     "~/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs",
 )
 STATE_DIR_RELATIVE = "~/.zcode/v2"
 PING_PROMPT = "只回复一个词：ping。不要做任何其他事。"
-NOTE = (
-    "zcode headless via bundled CLI; model fixed to account default;"
-    " path drifts with app updates"
-)
+NOTE = "zcode headless; Start Plan preferred, then connected Coding Plan; no personal fallback"
 _PING_TIMEOUT_S = 60.0
 _STDERR_TAIL = 400
 
@@ -78,6 +80,28 @@ def discover_cjs() -> tuple[str | None, str | None]:
     )
 
 
+def _provider_env(cjs: str, env: dict[str, str] | None = None) -> dict[str, str]:
+    """Supply the installed provider bundle without changing account/model selection.
+
+    The 0.17.1 node bundle searches a source-tree relative path that misses
+    Desktop's Resources/config directory. Pass the bundled source only: the
+    CLI still manages its active provider cache and personal configuration.
+    Explicit caller/worker environment values take precedence.
+    """
+    overrides = dict(env or {})
+    if overrides.get(BUILTIN_PROVIDER_ENV, os.environ.get(BUILTIN_PROVIDER_ENV, "")).strip():
+        return overrides
+    root = Path(cjs).expanduser().resolve().parent
+    for candidate in (
+        root / "provider" / "zcode-builtin.json",
+        root.parent / "config" / "provider" / "zcode-builtin.json",
+    ):
+        if candidate.is_file():
+            overrides[BUILTIN_PROVIDER_ENV] = str(candidate)
+            break
+    return overrides
+
+
 def _version_supported(version: str) -> tuple[bool, str]:
     match = re.match(r"^(\d+)\.(\d+)\.\d+$", version.strip())
     if not match:
@@ -97,28 +121,41 @@ def _state_dir() -> Path:
     return Path(STATE_DIR_RELATIVE).expanduser()
 
 
-def _plan_entitlement() -> tuple[bool, str]:
-    """Static read of the cached coding-plan entitlements (read-only)."""
-    cache = _state_dir() / "coding-plan-cache.json"
-    if not cache.is_file():
-        return True, "plan cache not written yet; entitlement unknown"
+def _prepare_model(cjs: str, task_dir: Path) -> dict[str, Any]:
+    resources = Path(cjs).resolve().parent.parent
+    desktop = resources.parent / "MacOS" / "ZCode"
+    if not desktop.is_file():
+        raise SnowError(
+            "agent_account_unavailable", "ZCode Desktop account runtime was not found.",
+            next_steps=("Install ZCode Desktop with its account runtime on this device.",),
+        )
+    helper = Path(__file__).with_name("zcode_runtime.mjs")
+    task_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # A prior worker may have been killed before it removed its private account file.
+    for stale in task_dir.glob("zcode-runtime-*"):
+        if stale.is_dir() and not stale.is_symlink():
+            shutil.rmtree(stale)
     try:
-        data = json.loads(cache.read_text(encoding="utf-8"))
-        items = data["entryStatus"]["items"]
-        statuses = [entry.get("status") for entry in items.values() if isinstance(entry, dict)]
-    except (OSError, json.JSONDecodeError, KeyError, TypeError, AttributeError):
-        return True, "plan cache unreadable; entitlement unknown"
-    available = sum(1 for status in statuses if status == "available")
-    if available:
-        return True, f"{available} plan entr(ies) available"
-    reasons = sorted(
-        {
-            entry.get("reason", "unavailable")
-            for entry in items.values()
-            if isinstance(entry, dict)
-        }
-    )
-    return False, "no plan entitlement available: " + ", ".join(reasons)
+        with (resources.parent / "Info.plist").open("rb") as file:
+            app_version = plistlib.load(file)["CFBundleShortVersionString"]
+        result = subprocess.run(
+            [str(desktop), str(helper), str(resources), str(task_dir),
+             str(task_dir / "zcode-model.json"), app_version],
+            env={**os.environ, "ELECTRON_RUN_AS_NODE": "1"},
+            capture_output=True, text=True, timeout=45,
+        )
+        if result.returncode != 0:
+            raise ValueError("account runtime failed")
+        data = json.loads(result.stdout)
+        if not isinstance(data, dict) or not Path(data["personal"]).is_file():
+            raise ValueError("invalid account runtime result")
+        return data
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as err:
+        raise SnowError(
+            "agent_account_unavailable", "ZCode account preparation failed.",
+            next_steps=("Verify the ZCode Desktop login and its connected Coding Plan;"
+                        " Snow does not fall back to OpenAI or MiniMax.",),
+        ) from err
 
 
 def _stop_round_group(proc: subprocess.Popen) -> None:
@@ -160,15 +197,17 @@ def _probe_ping(node: str, cjs: str) -> tuple[bool, str]:
         PING_PROMPT,
     ]
     try:
+        prepared = _prepare_model(cjs, Path(scratch))
         proc = subprocess.Popen(
             argv,
             cwd=scratch,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,
-            env={**os.environ, "LC_ALL": "C"},
+            env={**os.environ, **_provider_env(cjs), "LC_ALL": "C",
+                 "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE": prepared["personal"]},
         )
-    except OSError as err:
+    except (OSError, SnowError) as err:
         shutil.rmtree(scratch, ignore_errors=True)
         return False, f"zcode ping probe failed to start: {err}"
     try:
@@ -188,7 +227,11 @@ def _probe_ping(node: str, cjs: str) -> tuple[bool, str]:
     except json.JSONDecodeError:
         session_id = None
     if proc.returncode == 0 and isinstance(session_id, str) and session_id:
-        return True, f"ping round completed (session {session_id})"
+        selected = prepared["selection"]
+        return True, (f"ping round completed (session {session_id}); "
+                      f"{selected['source_provider']}/{selected['model']} "
+                      f"reasoning={selected['reasoning']}; Start Plan: "
+                      f"{prepared['start_status']}")
     detail = (stderr or stdout).decode("utf-8", errors="replace").strip()[-_STDERR_TAIL:]
     return False, detail or f"ping probe exited {proc.returncode} without a session"
 
@@ -242,14 +285,6 @@ def probe() -> ProbeResult:
             " or 'zcode login --no-browser' once"
         )
         return result
-    entitled, plan_detail = _plan_entitlement()
-    result.checks.append(
-        {"name": "plan", "result": "pass" if entitled else "fail", "detail": plan_detail}
-    )
-    if not entitled:
-        result.available = False
-        result.unavailable_reason = f"zcode plan entitlement unavailable: {plan_detail}"
-        return result
     ping_ok, ping_detail = _probe_ping(node, cjs)
     result.checks.append(
         {"name": "ping", "result": "pass" if ping_ok else "fail", "detail": ping_detail}
@@ -262,6 +297,20 @@ def probe() -> ProbeResult:
 
 class ZCodeProcess(JsonlProcess):
     """One ``zcode --prompt`` round: stdout is a single envelope at turn end."""
+
+    runtime_directory: str | None = None
+
+    def wait(self, timeout: float | None = None) -> int | None:
+        result = super().wait(timeout)
+        if result is not None and self.runtime_directory:
+            shutil.rmtree(self.runtime_directory, ignore_errors=True)
+            self.runtime_directory = None
+        return result
+
+    def stop(self, *, grace_s: float = 10.0) -> None:
+        super().stop(grace_s=grace_s)
+        if self.poll() is not None:
+            self.wait(timeout=0)
 
     def _read_stdout(self) -> None:
         assert self._proc.stdout is not None
@@ -347,6 +396,18 @@ class ZCodeAdapter:
         return argv
 
     def _spawn(self, argv: list[str], spec: AgentStartSpec) -> ZCodeProcess:
+        prepared = _prepare_model(argv[1], spec.task_dir)
+        env = {**_provider_env(argv[1], spec.env),
+               "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE": prepared["personal"]}
+        try:
+            proc = self._spawn_prepared(argv, replace(spec, env=env))
+        except Exception:
+            shutil.rmtree(prepared["directory"], ignore_errors=True)
+            raise
+        proc.runtime_directory = prepared["directory"]
+        return proc
+
+    def _spawn_prepared(self, argv: list[str], spec: AgentStartSpec) -> ZCodeProcess:
         return spawn_jsonl_agent(
             argv,
             spec,
@@ -367,6 +428,12 @@ class ZCodeAdapter:
                 "agent_session_missing",
                 "Cannot resume without a native session id.",
                 next_steps=("Let Snow start a fresh implement round instead.",),
+            )
+        if not (spec.task_dir / "zcode-model.json").is_file():
+            raise SnowError(
+                "agent_model_unknown", "This ZCode session has no recorded task model.",
+                next_steps=("Check residual changes, then submit a new task"
+                            " with account selection.",),
             )
         return self._spawn(self._argv(spec, session_id=session_id), spec)
 

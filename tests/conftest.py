@@ -1076,6 +1076,11 @@ def handle_probe(argv):
             "default artifact: node-bundle\\n"
         )
         return True
+    expected_provider = os.environ.get("SNOW_FAKE_ZCODE_PROVIDER_FILE")
+    if (expected_provider and
+            os.environ.get("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE") != expected_provider):
+        sys.stderr.write("Error: bundled provider config not resolved\\n")
+        sys.exit(1)
     prompt = read_prompt(rest)
     is_ping = "只回复一个词：ping" in prompt or prompt == "ping"
     if ("--json" in rest and "--prompt" in rest
@@ -1167,11 +1172,40 @@ def fake_zcode_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     bin_dir = tmp_path / "fake-zcode-bin"
     install_executable(bin_dir, "node", jsonl_fake_source("zcode-node", PYFAKE_ZCODE_SHIM))
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
-    bundle = tmp_path / "zcode-bundle"
-    bundle.mkdir()
+    resources = tmp_path / "ZCode.app" / "Contents" / "Resources"
+    bundle = resources / "glm"
+    bundle.mkdir(parents=True)
+    provider = resources / "config" / "provider" / "zcode-builtin.json"
+    provider.parent.mkdir(parents=True)
+    provider.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("SNOW_FAKE_ZCODE_PROVIDER_FILE", str(provider))
+    monkeypatch.delenv("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE", raising=False)
     cjs = bundle / "zcode.cjs"
     cjs.write_text("// fake bundle entry point\n", encoding="utf-8")
     monkeypatch.setenv("SNOW_ZCODE_CJS_PATH", str(cjs))
+    import plistlib
+
+    (resources.parent / "Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleShortVersionString": "3.18.2"})
+    )
+    desktop = resources.parent / "MacOS"
+    desktop.mkdir()
+    install_executable(desktop, "ZCode", r'''#!__PYTHON__
+import json, os, sys, tempfile
+from pathlib import Path
+base = Path(sys.argv[3])
+private = Path(tempfile.mkdtemp(prefix="zcode-runtime-", dir=base))
+selection = {"family": "bigmodel", "plan": "individual-coding-plan",
+             "provider": "snow-bigmodel-individual-coding-plan",
+             "source_provider": "account:bigmodel-individual-coding-plan",
+             "model": "GLM-5.3-Flash", "reasoning": "high"}
+private.joinpath("provider_config.json").write_text(json.dumps({"selection": selection}))
+private.joinpath("provider_config.json").chmod(0o600)
+Path(sys.argv[4]).write_text(json.dumps(selection))
+print(json.dumps({"directory": str(private),
+                  "personal": str(private / "provider_config.json"),
+                  "selection": selection, "start_status": "unavailable"}))
+'''.replace("__PYTHON__", sys.executable))
     return bin_dir
 
 

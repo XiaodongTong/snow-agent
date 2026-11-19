@@ -20,8 +20,8 @@
    - `--attach <file>` 方案文件作为任务输入，真实编码任务端到端落盘并通过 pytest【实测通过 E1/E7】。
 2. **硬条件与限制**：
    - 官方唯一分发载体是桌面应用安装包（macOS/Windows/Linux），无独立 CLI 安装渠道【官方文档】；CLI 运行时位于 app bundle 内（macOS：`/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs`），App 更新会替换该路径下的产物 → Snow Preflight 必须做路径发现与 `doctor`/版本探测；
-   - 登录态为 `~/.zcode` 下的账号凭据（账号体系与套餐划分见 [zcode.md](zcode.md) 第 3.2/3.3 节），无头进程直接复用；无头运行不做登录流程，凭据失效时报错退出【CLI help + 个人推断】。鉴权过期与 429/额度耗尽的真实报错形态未实测【未验证+障碍：无法安全触发登出】；
-   - CLI 无按任务选择模型的参数（无 `--model` 旗标【CLI help】），模型跟随账号默认配置；模型目录与思考强度发现脚本见 [zcode.md](zcode.md) 第 3.1 节；
+   - 登录态为 `~/.zcode` 下的账号凭据（账号体系与套餐划分见 [zcode.md](zcode.md) 第 3.2/3.3 节），无头进程直接复用；无头运行不做登录流程，凭据失效时报错退出【CLI help + 个人推断】。登录过期未实测；MiniMax 执行中额度耗尽已观察到 HTTP 429 / `2056`，见选模调研；
+   - CLI 无 `--model` 旗标【CLI help】；单任务可通过独立供应商配置覆盖默认选择，需补齐桌面账号运行时，见 [选模调研](model-selection.md)；
    - `tasks-index.sqlite` 是桌面 GUI 的任务索引，无头会话不写入其中；桌面端能否在历史列表中看到无头会话未做可视化确认【未验证+障碍】。Snow 的观察通道是 CLI 自己的 `~/.zcode/cli/`（db.sqlite + 日志 JSONL），与桌面 GUI 无关。
 
 ---
@@ -34,12 +34,12 @@
 | **启动 Agent 任务** | 已验证支持 | `node zcode.cjs --cwd <dir> --mode yolo --prompt "<指令>"` 无头发起真实 Agent 任务，21 秒完成 fib.py + pytest 编码任务并落盘【实测通过 E1】 |
 | **任务输入** | 已验证支持 | `--prompt` 直接传长中文指令；`--attach <file>` 可重复传入方案文件，Agent 严格按附件方案执行（greet.py 方案文件 → 产物落盘 → 4 passed）【实测通过 E7】【CLI help】 |
 | **项目路径** | 已验证支持 | `--cwd` 指定任意目录即可，**无头运行无工作区信任弹窗、无需预先在桌面注册**（首次调用即成功写入全新 /tmp 目录）【实测通过 E1】 |
-| **非交互与授权** | 已验证支持（带关键限制） | `--mode` 支持 build/edit/plan/yolo/guarded，`--prompt` 默认 yolo【CLI help】；凭据复用 `~/.zcode` 登录态，无头不做登录；过期/限流形态未实测【未验证+障碍】 |
+| **非交互与授权** | 已验证支持（带关键限制） | `--mode` 支持 build/edit/plan/yolo/guarded，`--prompt` 默认 yolo【CLI help】；凭据复用 `~/.zcode` 登录态，无头不做登录；登录过期未实测；额度失败与目标供应商相关，见选模调研 |
 | **状态与结果** | 已验证支持 | `--json` 输出结构化信封（sessionId/traceId/turnId/response/usage/projection）；退出码仅区分进程成败；会话级结果落盘 `~/.zcode/cli/db/db.sqlite`（`session.last_outcome`：completed/interrupted）【实测通过 E2/E5】 |
 | **进程与生命周期** | 已验证支持 | SIGINT/SIGTERM 均数秒内干净退出，stderr 输出 `Error: Turn was cancelled. (traceId: …)`，无孤儿子进程残留【实测通过 E5】 |
 | **会话与恢复** | 已验证支持 | `--resume <sess_…>` 跨进程恢复上下文（能准确回忆上轮内容）；取消后的 interrupted 会话可继续【实测通过 E3/E6】；`-c/--continue` 恢复当前目录最近会话【CLI help】 |
 | **目标循环** | 已验证支持 | `--target "<目标>"` 无头可用：执行 + 自主验证后终止，goal 记录落盘 `session_target`（status=complete、tokens_used 可查）【实测通过 E4】；GoalState 状态机（active/paused/complete）+ 独立 GoalVerification 模型核验 + iterationCount/tokenBudget/timeUsedSeconds 字段【代码/二进制静态核实】 |
-| **错误与额度** | 部分验证 | 非法 session id 报 `Error: Session not found: …` 且 exit 1、stderr 单行错误【实测通过 E6】；套餐状态可静态读取 `~/.zcode/v2/coding-plan-cache.json`（`coding_plan_not_entitled`）【代码/二进制静态核实】；429 限流、登录过期 mid-run 行为未实测【未验证+障碍】 |
+| **错误与额度** | 部分验证 | 非法 session id 报 `Error: Session not found: …` 且 exit 1、stderr 单行错误【实测通过 E6】；Start Plan 需实时查询权益；已观察到 MiniMax HTTP 429 / `2056` 额度失败，登录过期 mid-run 行为未实测 |
 | **安全边界** | 已验证支持 | 凭据存 `~/.zcode/v2/credentials.json`（桌面端配合 Keychain）；CLI 日志为结构化事件（event/sessionId/traceId），抽查无消息正文与凭据【实测通过 E1 日志抽查】；`--disallowed-tools` 可移除指定工具【CLI help】 |
 
 ---
@@ -116,7 +116,7 @@ node …/zcode.cjs --cwd <repo> --mode yolo --json \
 | `--json` stdout 信封 | sessionId/response/usage/projection | 主结果通道（成功路径） |
 | `~/.zcode/cli/db/db.sqlite` | `session`（last_outcome）、`session_target`（goal 状态）、`turn_usage`/`model_usage`、`permission` | 事后状态对账、goal 观察、用量统计 |
 | `~/.zcode/cli/log/zcode-<date>.jsonl` | 结构化事件流（E1 会话 174 条：bootstrap → tool.call.started/completed → …，含 sessionId/traceId） | 执行中进度观察与故障定位 |
-| `~/.zcode/v2/coding-plan-cache.json` | 套餐权益状态（`available` / `coding_plan_not_entitled`） | Preflight 额度探针 |
+| `~/.zcode/v2/coding-plan-cache.json` | 旧套餐权益缓存 | 不用于当前选模可用性判定 |
 
 ### 3.8 `app-server` stdio 协议（E9，不采用）
 
@@ -206,8 +206,8 @@ git -C "$REPO" diff --stat
 | --- | --- | --- |
 | CLI 路径存在 | 探测 `<ZCode.app>/Contents/Resources/glm/zcode.cjs`（Linux/Windows 路径按安装形态发现） | 缺失 → 目标不可用 |
 | 版本兼容 | `node zcode.cjs doctor` + `version`（当前基线 0.17.1） | 版本漂移 → 挂起并要求复验 |
-| 登录态 | `~/.zcode/v2/credentials.json` 存在 + 最小 `--prompt "ping" --json` 探针 | 失效 → 挂起队列，提示 `zcode login --no-browser`（打印 OAuth URL，一次性人工） |
-| 套餐额度 | 静态读 `coding-plan-cache.json`（`coding_plan_not_entitled`） | 不可用 → 挂起并提示切换套餐 |
+| 登录态 | 桌面凭据、账号连接及任务独立配置的最小 ping | 失效 → 明确失败，检查桌面登录和 Coding Plan 连接 |
+| 套餐与模型 | 实时 Start Plan 权益、当前 Coding Plan 连接及原生模型目录 | 默认免费优先；不可用时用已连接的 Coding Plan；个人供应商不作自动兜底 |
 | 会话不存在 | stderr `Session not found` | resume 前从信封/db 取完整 id |
 | 未知错误 | stderr 单行 `Error: …` + traceId | 归类 unknown → 挂起队列 |
 
@@ -262,14 +262,14 @@ export interface ZCodeAdapter {
 | **假完成风险** | 任务内测试失败/工具异常 | exit 0 + 正常信封，业务上未完成 | Snow Validate 硬验收，信封不作数（与其他四家同款硬规则） |
 | **CLI 路径/版本漂移** | 桌面 App 升级 | zcode.cjs 被替换，接口行为可能变化 | Preflight 路径发现 + doctor 版本校验，基线 0.17.1 |
 | **登录态失效** | Token 过期/异地踢出 | 无头报错退出（形态未实测） | Preflight ping 探针；失效挂起队列 + `zcode login --no-browser` 一次性人工 |
-| **额度耗尽/429** | Start Plan 额度用完 | 报错或限流（形态未实测） | 静态读 `coding-plan-cache.json` 预检；usage 计量入 Adapter |
-| **模型不可按任务选择** | 想为不同方案指定不同模型 | CLI 无 `--model` 旗标，跟随账号默认 | 需要切模型时改 `provider_config.json`/TUI（需人工）；Snow 按"目标=默认模型"建模 |
+| **额度耗尽/429** | 运行中供应商额度用完 | 例如 MiniMax HTTP 429 / `2056` | 启动前查询实时权益，运行中失败保留任务现场，不自动换供应商重做 |
+| **原生模型回退** | 默认模型不可选 | CLI 可退到目录首个可用模型，可能命中非预期供应商 | Snow 使用任务独立账号配置，只允许本任务选择的供应商和模型；见[选模调研](model-selection.md) |
 | **无超时旗标** | 任务失控长跑 | 进程不退出 | Daemon 进程层超时 + SIGTERM → interrupted → 可续跑 |
 | **goal 无限续跑** | `--target` 条件写得不可满足 | 反复迭代耗额度 | 验收条件必须可执行可判定；`session_target` 的 `token_budget`/`time_used_seconds` 设预算 |
 | **桌面 App 未运行场景未验证** | 纯 SSH/无 GUI 主力机 | 机制上独立，未实测 | 上线前补测：退出 App 后无头跑通 |
 
 ## 8. 最终建议
 
-1. **纳入 `delegate targets`**：条件支持，作为继 Codex 之后的候选执行端接入；`delegate targets` 输出受限说明：`zcode headless via bundled CLI; model fixed to account default; path drifts with app updates`。
+1. **纳入 `delegate targets`**：条件支持，作为继 Codex 之后的候选执行端接入；`delegate targets` 输出受限说明：`zcode headless; Start Plan preferred, then connected Coding Plan; no personal fallback`。
 2. **首期实现范围**：one-shot `--prompt/--json` + `--attach` + `--resume` + SIGTERM 取消 + Snow Validate 完成契约；`--target` 目标循环与 app-server 长驻协议列为二期增强。
 3. **上线前必补验证**：(a) 退出桌面 App 后无头跑通；(b) 登录过期/429 真实报错形态；(c) SSH BatchMode 双机提交。
