@@ -19,16 +19,16 @@ from .errors import SnowError
 
 SKILL_NAME = "snow"
 
-# Canonical user-global skill roots per delivered delegation agent with a
-# verified skill directory. Agents without a verified location (currently
-# cursor) are excluded from Skill install until their contract is researched.
+# Canonical user-global skill roots per delivered delegation agent.
 # Paths are relative to the user's home directory so tests can redirect HOME.
+# Codex and Cursor share ~/.agents/skills (Cursor's user-level skill root).
 _AGENT_SKILL_RELATIVE: dict[str, tuple[str, ...]] = {
     "claude-code": (".claude", "skills"),
     "codex": (".agents", "skills"),
     "opencode": (".config", "opencode", "skills"),
     "antigravity": (".gemini", "config", "skills"),
     "zcode": (".zcode", "skills"),
+    "cursor": (".agents", "skills"),
 }
 
 # Prose labels for the Skill description; ids remain the CLI ``--agent`` values.
@@ -111,28 +111,48 @@ def install_snow_skill(
 ) -> dict[str, Any]:
     """Write the thin snow Skill into each selected agent's skill directory.
 
-    ``agents`` ``None`` or empty installs to every delivered target. Each
-    write is idempotent: existing ``SKILL.md`` files are overwritten.
+    ``agents`` ``None`` or empty installs to every delivered target. Agents
+    that share a path (Codex and Cursor) are each reported, but that file is
+    created and written once. ``created`` / ``updated`` is decided from whether
+    the file existed before this call and applied to every result for that
+    path. ``shared_with`` lists the other supported agents on the same path.
+    Existing ``SKILL.md`` files are overwritten.
     """
     selected = _resolve_agents(agents)
     # Pre-validate every destination so a mixed list fails before any write.
     for agent in selected:
         skill_dir_for(agent, home=home)
     body = render_snow_skill_markdown()
-    installations: list[dict[str, str]] = []
+    status_by_path: dict[Path, str] = {}
     for agent in selected:
         path = skill_path_for(agent, home=home)
-        status = "updated" if path.is_file() else "created"
+        if path in status_by_path:
+            continue
+        status_by_path[path] = "updated" if path.is_file() else "created"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(body, encoding="utf-8")
+    installations: list[dict[str, Any]] = []
+    for agent in selected:
+        path = skill_path_for(agent, home=home)
         installations.append(
             {
                 "agent": agent,
                 "path": str(path),
-                "status": status,
+                "status": status_by_path[path],
+                "shared_with": _shared_with(agent),
             }
         )
     return {"installations": installations}
+
+
+def _shared_with(agent: str) -> list[str]:
+    """Other supported agents that install to the same skill file."""
+    relative = _AGENT_SKILL_RELATIVE[agent]
+    return [
+        other
+        for other in skill_install_agents()
+        if other != agent and _AGENT_SKILL_RELATIVE[other] == relative
+    ]
 
 
 def _resolve_agents(agents: list[str] | None) -> list[str]:

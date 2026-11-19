@@ -108,4 +108,4 @@ agent --resume "$SESSION_ID" --print --output-format stream-json --force --trust
 - 首期范围:print + stream-json + force + trust + workspace + add-dir + resume + SIGTERM 取消
 - 二期:原生 `/goal`、worktree 隔离、MCP 自动批准策略细化
 - 注册条件:假 CLI 场景矩阵通过；真实登录设备上的单任务闭环 / 取消 / resume 作为上线前补测（本报告 R5）
-- Skill 安装:Cursor CLI 的 Skill 安装目录【未验证】；`snow-agent skill` 暂不含 `cursor`，显式 `skill cursor` 返回 `skill_target_unsupported`；验证到目录契约后再纳入
+- Skill 安装:用户级 `~/.agents/skills/snow/SKILL.md`，与 Codex 共用【官方文档: cursor.com/docs/skills】。`snow-agent skill` 默认包含 `cursor`；`skill cursor` 写入该路径，`shared_with` 为 `["codex"]`，不额外返回未选择的 Codex。同一次调用对该文件只写一次。安装范围是执行命令设备上的用户级 Skill，不探测本机是否已安装 Cursor
