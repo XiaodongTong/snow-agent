@@ -226,15 +226,19 @@ SKILL = _leaf(
         "Writes a thin discovery Skill named 'snow' so calling agents that load Skills "
         "can notice snow-agent and learn to delegate via layered --help. With no AGENT "
         "arguments, installs to every delivered target (codex, opencode, claude-code, "
-        "antigravity, zcode). The CLI remains fully usable without this Skill."
+        "antigravity, zcode, cursor). Codex and cursor share "
+        "~/.agents/skills/snow/SKILL.md; each selected agent is still reported, and "
+        "shared_with names the other supported agents on that path. The CLI remains "
+        "fully usable without this Skill."
     ),
     arguments=(
         ArgDecl(
             name="AGENT",
             help=(
                 "Delegation agent id to install into: codex, opencode, claude-code, "
-                "antigravity or zcode. Omit to install into all of them. cursor has"
-                " no verified Skill install location yet."
+                "antigravity, zcode, or cursor. Omit to install into all six. "
+                "Repeated names install once. Codex and cursor share "
+                "~/.agents/skills/snow/SKILL.md."
             ),
             required=False,
             variadic=True,
@@ -242,13 +246,18 @@ SKILL = _leaf(
     ),
     examples=(
         "snow-agent skill",
+        "snow-agent skill cursor",
         "snow-agent skill claude-code",
         "snow-agent skill codex opencode",
         "snow-agent skill --json",
     ),
     output=(
-        "stdout: one line per installed agent path and status;"
-        " --json: {schema_version, ok, installations:[{agent, path, status}]}."
+        "stdout: one line per selected agent with path and status; a shared path "
+        "appends '; shared with <agent>'. "
+        "--json: {schema_version, ok, installations:[{agent, path, status, shared_with}]}. "
+        "status is created or updated. shared_with lists the other supported agents "
+        "that use the same path (empty when the path is not shared), including agents "
+        "not selected in this call."
     ),
     errors=(
         ("unknown_agent", "An AGENT value is not a delivered delegation target."),
@@ -259,10 +268,11 @@ SKILL = _leaf(
         ),
     ),
     side_effects=(
-        "Creates or overwrites <agent-skills-root>/snow/SKILL.md under the user home "
-        "(claude-code: ~/.claude/skills; codex: ~/.agents/skills;"
-        " opencode: ~/.config/opencode/skills; antigravity: ~/.gemini/config/skills;"
-        " zcode: ~/.zcode/skills)."
+        "Creates or overwrites <agent-skills-root>/snow/SKILL.md under the user home. "
+        "Each distinct path is written once per invocation. "
+        "claude-code: ~/.claude/skills; codex and cursor: ~/.agents/skills; "
+        "opencode: ~/.config/opencode/skills; antigravity: ~/.gemini/config/skills; "
+        "zcode: ~/.zcode/skills."
     ),
     next_steps=(
         "snow-agent --help",

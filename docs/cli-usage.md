@@ -46,20 +46,31 @@ snow-agent host remove main                        # 删除（仍被 command 引
 会加载 Skills 的调用方往往不知道 snow-agent 的存在。`skill` 写入一份极薄的发现用 Skill（名字 `snow`）：说明可用 snow-agent 委派其他 Agent，列出明确的 `--agent` 取值，并引导去各命令 `--help` 自学具体调用。不安装也能完整使用 CLI。固定正文在包内 [`src/snow_agent/skills/snow/SKILL.md`](../src/snow_agent/skills/snow/SKILL.md)（可人工 review）；安装时只替换其中的动态占位符（已交付委派目标列表）。
 
 ```bash
-snow-agent skill                         # 安装到全部已验证 Skill 目录的委派目标
-snow-agent skill claude-code             # 只装到指定 Agent
+snow-agent skill                         # 安装到全部六个已交付目标（五个文件）
+snow-agent skill cursor                  # 只装 Cursor；与 Codex 共用同一文件
 snow-agent skill codex opencode --json   # 多个 Agent；结构化结果
 ```
 
 | Agent | 写入路径 |
 | --- | --- |
-| `claude-code` | `~/.claude/skills/snow/SKILL.md` |
-| `codex` | `~/.agents/skills/snow/SKILL.md` |
+| `codex` | `~/.agents/skills/snow/SKILL.md`（与 `cursor` 共用） |
 | `opencode` | `~/.config/opencode/skills/snow/SKILL.md` |
+| `claude-code` | `~/.claude/skills/snow/SKILL.md` |
 | `antigravity` | `~/.gemini/config/skills/snow/SKILL.md` |
 | `zcode` | `~/.zcode/skills/snow/SKILL.md` |
+| `cursor` | `~/.agents/skills/snow/SKILL.md`（与 `codex` 共用） |
 
-`cursor` 虽已是可委派目标，但尚未验证其 Skill 安装目录，`skill cursor` 返回结构化错误（`skill_target_unsupported`）；Skill 正文仍会列出全部可委派目标。重复执行会覆盖同名 `SKILL.md`（幂等更新）。
+默认安装返回六条结果、五个不同文件。同一路径在一次调用里只写入一次；`created` / `updated` 由写入前该文件是否存在决定，共用该路径的所选 Agent 状态相同，与参数顺序无关。`installations` 按所选 Agent 返回 `agent`、`path`、`status` 和 `shared_with`（同一路径上的其他受支持 Agent；独立路径为空数组）。共享关系来自路径映射，不限于本次选择，也不探测对方程序是否安装。默认结果中 `codex.shared_with` 为 `["cursor"]`，`cursor.shared_with` 为 `["codex"]`。只安装其中一个时仍标明共用，但不返回未选择的另一条记录。
+
+文本输出按所选 Agent 数汇总。首次默认安装里的共享项为：
+
+```text
+Installed snow Skill into 6 agent(s):
+  codex: ~/.agents/skills/snow/SKILL.md (created; shared with cursor)
+  cursor: ~/.agents/skills/snow/SKILL.md (created; shared with codex)
+```
+
+实际输出还包含其余四个 Agent 的路径与状态，以及 next 指引。Skill 正文仍列出全部可委派目标。重复执行覆盖同名 `SKILL.md`（文件已存在时状态为 `updated`）。未知 Agent 在任何写入前失败。
 
 ## 一次性执行与可复用命令
 

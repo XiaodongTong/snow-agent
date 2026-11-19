@@ -127,10 +127,19 @@ def _cmd_skill(parsed: ParsedInvocation) -> int:
     installations = result["installations"]
     print(f"Installed snow Skill into {len(installations)} agent(s):")
     for item in installations:
-        print(f"  {item['agent']}: {item['path']} ({item['status']})")
+        print(f"  {item['agent']}: {item['path']} ({_skill_status_label(item)})")
     print("  next: snow-agent --help")
     print("  next: snow-agent delegate targets")
     return 0
+
+
+def _skill_status_label(item: dict) -> str:
+    """Status text, with the shared-path marker when other agents use the file."""
+    shared = item.get("shared_with") or []
+    status = str(item["status"])
+    if not shared:
+        return status
+    return f"{status}; shared with {', '.join(shared)}"
 
 
 def _cmd_upgrade(parsed: ParsedInvocation) -> int:
