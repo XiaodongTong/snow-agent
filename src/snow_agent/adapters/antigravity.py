@@ -28,12 +28,109 @@ from ..core.agent_adapters import (
     run_probe,
 )
 from ..core.errors import SnowError
+from ..core.model_catalog import parse_antigravity_catalog, split_flat_model_id
+from ..core.model_selection import ModelSelection
 from ._process import JsonlProcess, spawn_jsonl_agent
 
 AGENT_NAME = "antigravity"
 MINIMUM_VERSION = (1, 5, 3)
 STOP_SEQUENCE = ((signal.SIGINT, 10.0), (signal.SIGTERM, 5.0), (signal.SIGKILL, 5.0))
 _BASE_ARGV = ("--dangerously-skip-permissions", "--output-format", "stream-json")
+_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+
+
+def catalog() -> dict:
+    """The account's model directory (``agy models``); effort rides in the id.
+
+    Raises ``agent_catalog_unavailable`` when the listing cannot be read;
+    validators treat that as pass-through.
+    """
+    binary, reason = probe_binary("agy")
+    if binary is None:
+        raise SnowError(
+            "agent_binary_missing",
+            f"Cannot read the antigravity model catalog: {reason}.",
+            next_steps=("Install the Antigravity CLI or add it to PATH on this device.",),
+        )
+    raw = run_probe([binary, "models"], timeout_s=60.0)
+    if raw.returncode != 0:
+        raise SnowError(
+            "agent_catalog_unavailable",
+            f"agy models exited {raw.returncode}.",
+            next_steps=(raw.stderr.strip()[-400:] or "Check the agy login on this device.",),
+        )
+    parsed = parse_antigravity_catalog(raw.stdout)
+    if not parsed["providers"][0]["models"]:
+        raise SnowError(
+            "agent_catalog_unavailable",
+            "agy models returned no parsable model entries.",
+            next_steps=("Run 'agy models' on this device and check its output.",),
+        )
+    return parsed
+
+
+def _resolved_selection(selection: ModelSelection) -> tuple[str | None, str | None]:
+    """Resolve (model id, effort flag) from a selection, rejecting conflicts.
+
+    ``agy --model`` consumes suffixed ids (``gemini-3.8-flash-low``) and a
+    bare ``--effort`` composes with a base id natively; combining a
+    suffixed id with a different ``--effort`` has no verified precedence,
+    so it is rejected instead of guessed.
+    """
+    model = selection.model
+    if selection.reasoning and selection.reasoning not in _EFFORT_LEVELS:
+        raise _invalid(
+            selection,
+            f"reasoning {selection.reasoning!r} is not one of"
+            f" {', '.join(_EFFORT_LEVELS)}",
+        )
+    base, effort, _fast = split_flat_model_id(model) if model else (None, None, False)
+    if model and effort and selection.reasoning and selection.reasoning != effort:
+        raise _invalid(
+            selection,
+            f"model {model!r} already pins effort {effort!r}; pass the base id"
+            f" {base!r} with --reasoning to change it",
+        )
+    return model, selection.reasoning
+
+
+def validate_selection(selection: ModelSelection) -> None:
+    """Check the selected id against the live catalog when it is readable."""
+    if selection.is_empty() or not selection.model:
+        _resolved_selection(selection)  # still enforce the effort ladder
+        return
+    try:
+        data = catalog()
+    except SnowError:
+        _resolved_selection(selection)
+        return
+    model, _effort = _resolved_selection(selection)
+    ids = {entry["model"] for entry in data["providers"][0]["models"]}
+    if model not in ids:
+        raise _invalid(selection, f"model {model!r} is not in the catalog")
+
+
+def _invalid(selection: ModelSelection, why: str) -> SnowError:
+    return SnowError(
+        "agent_model_invalid",
+        f"The antigravity model selection was rejected: {why}.",
+        next_steps=(
+            "Run 'snow-agent delegate models --agent antigravity' for the"
+            " model ids this device's account offers.",
+        ),
+        details=selection.to_json(),
+    )
+
+
+def selection_args(selection: ModelSelection) -> list[str]:
+    """``--model <id>`` plus ``--effort <level>`` when selected."""
+    model, effort = _resolved_selection(selection)
+    argv: list[str] = []
+    if model:
+        argv += ["--model", model]
+    if effort:
+        argv += ["--effort", effort]
+    return argv
 
 
 def _version_supported(version: str) -> tuple[bool, str]:
@@ -142,7 +239,11 @@ class AntigravityAdapter:
     def start(self, spec: AgentStartSpec) -> AntigravityProcess:
         """Fresh conversation: prompt as the ``-p`` argv value."""
         binary = self._resolve_binary()
-        return self._spawn([binary, *_BASE_ARGV, "-p", spec.prompt], spec)
+        selection = spec.selection or ModelSelection()
+        validate_selection(selection)
+        return self._spawn(
+            [binary, *_BASE_ARGV, *selection_args(selection), "-p", spec.prompt], spec
+        )
 
     def resume(self, session_id: str, spec: AgentStartSpec) -> AntigravityProcess:
         """Continue the same conversation with ``--conversation <id>``."""
@@ -153,8 +254,18 @@ class AntigravityAdapter:
                 next_steps=("Let Snow start a fresh implement round instead.",),
             )
         binary = self._resolve_binary()
+        selection = spec.selection or ModelSelection()
+        validate_selection(selection)
         return self._spawn(
-            [binary, *_BASE_ARGV, "--conversation", session_id, "-p", spec.prompt],
+            [
+                binary,
+                *_BASE_ARGV,
+                "--conversation",
+                session_id,
+                *selection_args(selection),
+                "-p",
+                spec.prompt,
+            ],
             spec,
         )
 

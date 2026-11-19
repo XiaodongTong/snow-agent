@@ -25,6 +25,7 @@ __all__ = [
     "daemon_start",
     "daemon_status",
     "daemon_stop",
+    "delegate_models",
     "delegate_targets",
     "execute",
     "init_config",
@@ -160,9 +161,13 @@ def submit_delegation(
     host: str = "local",
     workflow: str | None = None,
     idempotency_key: str | None = None,
+    provider: str | None = None,
+    model: str | None = None,
+    reasoning: str | None = None,
+    fast: bool = False,
 ) -> dict[str, Any]:
     task_text = read_plan_input(file=file, task=task)
-    return remote_call(
+    result = remote_call(
         host,
         "submit",
         {
@@ -171,8 +176,29 @@ def submit_delegation(
             "task_text": task_text,
             "workflow": workflow,
             "idempotency_key": idempotency_key,
+            "provider": provider,
+            "model": model,
+            "reasoning": reasoning,
+            "fast": fast,
         },
     )
+    if (provider or model or reasoning or fast) and "model_selection_request" not in result:
+        # An executor predating task-level selection ignores the selection
+        # params and answers with a task view that lacks the field; the task
+        # would run on the agent's own model against the caller's intent.
+        raise SnowError(
+            "executor_model_selection_unsupported",
+            f"Task {result.get('task_id')} was created but the executor's"
+            " snow-agent ignored the model selection (its installed version"
+            " predates task-level selection).",
+            next_steps=(
+                f"Cancel it with 'snow-agent task cancel {result.get('task_id')}'.",
+                "Upgrade snow-agent on the execution device ('snow-agent upgrade')"
+                " and restart its daemon, then resubmit.",
+            ),
+            details={"task_id": result.get("task_id")},
+        )
+    return result
 
 
 def list_delegations(*, host: str = "local", cwd: str | None = None) -> list[dict[str, Any]]:
@@ -195,6 +221,12 @@ def resume_delegation(task_id: str, *, host: str = "local") -> dict[str, Any]:
 def delegate_targets(*, host: str = "local") -> list[dict[str, Any]]:
     result = remote_call(host, "targets", {})
     return result["targets"]
+
+
+def delegate_models(agent: str, *, host: str = "local") -> dict[str, Any]:
+    """The execution device's provider/model/reasoning catalog for one agent."""
+    result = remote_call(host, "models", {"agent": agent})
+    return result["catalog"]
 
 
 def report_stage(task_id: str, stage: str, evidence_file: str) -> dict[str, Any]:

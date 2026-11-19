@@ -41,6 +41,7 @@ from ..core.agent_adapters import (
     run_probe,
 )
 from ..core.errors import SnowError
+from ..core.model_catalog import zcode_catalog
 from ._process import JsonlProcess, spawn_jsonl_agent
 
 AGENT_NAME = "zcode"
@@ -236,6 +237,17 @@ def _probe_ping(node: str, cjs: str) -> tuple[bool, str]:
     return False, detail or f"ping probe exited {proc.returncode} without a session"
 
 
+def catalog() -> dict:
+    """ZCode exposes no stable headless model catalog.
+
+    The native CLI takes no ``--model`` argument and the account entitlement
+    surfaces need Desktop state; the adapter pins each task's model through
+    the account plans instead (see ``_prepare_model`` and the
+    model-selection research document).
+    """
+    return zcode_catalog()
+
+
 def probe() -> ProbeResult:
     """Check bundle CLI, node runtime, version baseline, login and entitlement."""
     result = ProbeResult(agent=AGENT_NAME, available=True, note=NOTE)
@@ -350,6 +362,27 @@ class ZCodeAdapter:
         self._node = node
         self._cjs_path = cjs_path
 
+    @staticmethod
+    def _reject_selection(spec: AgentStartSpec) -> None:
+        """A task-level selection has no native flag; keep the pin logic sole.
+
+        Submission already rejects selections for zcode; this guards direct
+        adapter use so a selection can never silently no-op here.
+        """
+        selection = spec.selection
+        if selection is not None and not selection.is_empty():
+            raise SnowError(
+                "model_selection_unsupported",
+                "ZCode pins each task's model from its account plans; a"
+                " task-level provider/model/reasoning/fast selection is not"
+                " accepted.",
+                next_steps=(
+                    "Resubmit without the selection options.",
+                    "See docs/agent-delegation-research/model-selection.md for"
+                    " the ZCode selection contract.",
+                ),
+            )
+
     def _resolve(self) -> tuple[str, str]:
         node = self._node
         if node is None:
@@ -419,10 +452,12 @@ class ZCodeAdapter:
 
     def start(self, spec: AgentStartSpec) -> ZCodeProcess:
         """Fresh session: plan snapshot rides as ``--attach``."""
+        self._reject_selection(spec)
         return self._spawn(self._argv(spec), spec)
 
     def resume(self, session_id: str, spec: AgentStartSpec) -> ZCodeProcess:
         """Continue the session; ``--resume`` needs the full session id."""
+        self._reject_selection(spec)
         if not session_id:
             raise SnowError(
                 "agent_session_missing",

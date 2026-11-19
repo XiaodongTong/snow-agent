@@ -20,6 +20,7 @@ from typing import Any
 
 from . import agent_adapters, task_contract, task_git, task_ipc
 from .errors import SnowError
+from .model_selection import ModelSelection, read_selection, validate_for_agent, write_selection
 from .task_store import (
     STAGES,
     TaskStore,
@@ -73,6 +74,7 @@ def submit_task(
     input_text: str,
     workflow: str | None = None,
     idempotency_key: str | None = None,
+    selection: ModelSelection | None = None,
     store: TaskStore | None = None,
     request_id: str | None = None,
 ) -> dict[str, Any]:
@@ -88,6 +90,8 @@ def submit_task(
             next_steps=("Omit --workflow to use the default code-change flow.",),
         )
     agent_adapters.validate_agent_name(agent)
+    effective_selection = selection or ModelSelection()
+    validate_for_agent(agent, effective_selection)
     raw = input_text.encode("utf-8")
     task_contract.load_input_text(raw)  # validates emptiness/size/UTF-8
     project_key = normalize_project(cwd)
@@ -99,9 +103,10 @@ def submit_task(
             "Submission needs an idempotency key or a transport request id.",
             next_steps=("Retry the original request unchanged to keep deduplication.",),
         )
-    fingerprint = sha256_hex(
-        "\x00".join((project_key, agent, effective_workflow, input_sha)).encode("utf-8")
+    fingerprint_material = (
+        project_key, agent, effective_workflow, input_sha, effective_selection.canonical()
     )
+    fingerprint = sha256_hex("\x00".join(fingerprint_material).encode("utf-8"))
     existing = effective_store.request_for_key(key)
     if existing is not None:
         if existing["fingerprint"] != fingerprint:
@@ -138,6 +143,7 @@ def submit_task(
             f"The task input snapshot could not be written under {str(task_dir)!r}.",
             next_steps=("Check permissions of the snow-agent config directory.",),
         ) from write_err
+    write_selection(task_dir, effective_selection)
     effective_store.update_task(task["task_id"], input_path=str(input_path))
     task["input_path"] = str(input_path)
     return task_view(task, store=effective_store)
@@ -295,6 +301,9 @@ def task_view(
             "next_steps": _next_steps(task, blocked_by),
         }
     )
+    requested = read_selection(effective_store.task_dir(task["task_id"]))
+    if not requested.is_empty():
+        view["model_selection_request"] = requested.to_json()
     if task["agent"] == "zcode":
         try:
             selection = json.loads(
@@ -658,6 +667,11 @@ def targets(*, store: TaskStore | None = None) -> list[dict[str, Any]]:
         probe_result = agent_adapters.probe_target(agent)
         results.append(probe_result.to_dict())
     return results
+
+
+def model_catalog(agent: str) -> dict[str, Any]:
+    """The device's provider/model/reasoning catalog for one target."""
+    return agent_adapters.catalog_for(agent)
 
 
 # ---- misc helpers used by the worker ------------------------------------------

@@ -759,7 +759,11 @@ DELEGATE_SUBMIT = _leaf(
         " immediately; the queue, agent rounds, reports and commits continue on"
         " the execution device without the caller staying online. --workflow"
         " defaults to the only built-in flow, code-change. The daemon must be"
-        " running on the execution device."
+        " running on the execution device. Without --provider/--model/--reasoning"
+        " /--fast the agent keeps using the model the user last selected there"
+        " (ZCode always pins its own account-plan model); a specified selection"
+        " is persisted with the task, applied on every round including resumes,"
+        " and validated against the target's live model catalog when it starts."
     ),
     options=(
         _value(
@@ -782,10 +786,38 @@ DELEGATE_SUBMIT = _leaf(
             default="code-change",
         ),
         _value("--idempotency-key", "KEY", "Deduplicate retries of the same submission."),
+        _value(
+            "--provider",
+            "PROVIDER",
+            "Provider id for targets that have one (codex, opencode). Omit it"
+            " unless the target needs an explicit provider.",
+        ),
+        _value(
+            "--model",
+            "MODEL",
+            "Model id exactly as 'delegate models --agent AGENT' lists it"
+            " (opencode takes provider/model). Omit to keep the agent's own"
+            " current model.",
+        ),
+        _value(
+            "--reasoning",
+            "LEVEL",
+            "Thinking strength as the target lists it (e.g. low, medium, high,"
+            " xhigh, max). Omit to keep the model's default.",
+        ),
+        _flag(
+            "--fast",
+            "Request the fast speed tier where offered (codex, cursor);"
+            " defaults to false.",
+        ),
     ),
     examples=(
         "snow-agent delegate submit --cwd /workspace/repo --agent codex --file ./plans/B.md",
         "snow-agent delegate submit --cwd /workspace/repo --agent opencode --task 'Plan text'",
+        "snow-agent delegate submit --cwd /workspace/repo --agent codex --model gpt-6.1-sol"
+        " --reasoning high --file ./plans/B.md",
+        "snow-agent delegate submit --cwd /workspace/repo --agent cursor"
+        " --model grok-4.7 --reasoning high --fast --task 'Plan text'",
         "snow-agent delegate submit --host main --cwd /workspace/repo --agent claude-code"
         " --file ./plans/B.md --idempotency-key issue-123-B",
     ),
@@ -793,7 +825,8 @@ DELEGATE_SUBMIT = _leaf(
         "stdout: task id, host, project, state, queue position;"
         " --json: the full task view (task_id, seq, host, project, agent, workflow,"
         " state, stage, queue_position, blocked_by, session, plan_adjustments,"
-        " validation, commits, error, next_steps)."
+        " validation, commits, error, next_steps; model_selection_request when a"
+        " provider/model/reasoning/fast selection was submitted)."
     ),
     errors=(
         ("daemon_not_running", "The task daemon on the execution device is not running."),
@@ -802,6 +835,16 @@ DELEGATE_SUBMIT = _leaf(
         ("invalid_cwd", "The project path does not exist on the execution device."),
         ("invalid_task_input", "Empty, oversized or non-UTF-8 plan text."),
         ("idempotency_conflict", "The idempotency key was reused with different input."),
+        (
+            "model_selection_unsupported",
+            "The target does not accept a task-level selection (zcode pins its"
+            " own account-plan model).",
+        ),
+        (
+            "model_option_unsupported",
+            "The target has no provider dimension or fast tier for the given"
+            " option.",
+        ),
     ),
     side_effects=(
         "Persists the task on the execution device; the daemon then starts a worker"
@@ -833,6 +876,63 @@ DELEGATE_TARGETS = _leaf(
     errors=(("host_not_found", "The requested host is not registered."),),
     side_effects="None beyond read-only probes of installed agent binaries.",
     next_steps=("snow-agent delegate submit --cwd PATH --agent AGENT --file PLAN.md",),
+)
+
+DELEGATE_MODELS = _leaf(
+    path=("delegate", "models"),
+    summary="List one target's providers, models and thinking strengths.",
+    usage="snow-agent delegate models --agent AGENT [--host HOST]",
+    details=(
+        "Reads the model catalog on the execution device and normalizes it:"
+        " each provider group lists the model ids the target's own CLI"
+        " consumes, the reasoning (thinking-strength) levels per model and"
+        " whether the fast speed tier exists. The result is account-scoped --"
+        " it reflects what the logged-in account can see at query time."
+        " claude-code publishes no headless catalog (static --model/--effort"
+        " surface only) and zcode pins models through its account plans, so"
+        " both report a limited source instead of pretending completeness."
+        " Use the returned ids verbatim in 'delegate submit'."
+    ),
+    options=(
+        _value(
+            "--agent",
+            "AGENT",
+            "Delegation target: codex, opencode, claude-code, antigravity,"
+            " zcode or cursor.",
+            required=True,
+        ),
+        _value(
+            "--host", "HOST", "Execution device: 'local' or a registered host.", default="local"
+        ),
+    ),
+    examples=(
+        "snow-agent delegate models --agent codex",
+        "snow-agent delegate models --agent cursor --json",
+        "snow-agent delegate models --agent opencode --host main",
+    ),
+    output=(
+        "stdout: one provider group with model lines (reasoning levels, fast"
+        " marker) and the account default when discoverable; --json:"
+        " {schema_version, ok, catalog:{agent, source, source_command,"
+        " provider_mode, fast_supported, providers:[{provider,"
+        " models:[{model, reasoning, default_reasoning, fast}]}], default,"
+        " notes}}."
+    ),
+    errors=(
+        ("unknown_agent", "The agent is not a delivered delegation target."),
+        ("agent_binary_missing", "The target's CLI is not installed on the device."),
+        (
+            "agent_catalog_unavailable",
+            "The native catalog could not be read (login or CLI state); the"
+            " error carries the native diagnostic.",
+        ),
+        ("host_not_found", "The requested host is not registered."),
+    ),
+    side_effects="None; read-only catalog queries of the logged-in agents.",
+    next_steps=(
+        "snow-agent delegate submit --cwd PATH --agent AGENT --model MODEL"
+        " --file PLAN.md",
+    ),
 )
 
 TASK = CommandDecl(
@@ -1122,7 +1222,7 @@ DELEGATE = CommandDecl(
     summary=DELEGATE.summary,
     usage=DELEGATE.usage,
     details=DELEGATE.details,
-    subcommands=(DELEGATE_SUBMIT, DELEGATE_TARGETS),
+    subcommands=(DELEGATE_SUBMIT, DELEGATE_TARGETS, DELEGATE_MODELS),
 )
 
 TASK = CommandDecl(

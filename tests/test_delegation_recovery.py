@@ -678,3 +678,25 @@ def test_worker_crash_after_accepted_report_observes_existing_round(harness, tmp
     final = harness.wait_for(task_id, "completed", timeout_s=60)
     assert final["commits"]
     assert len(store.attempts_for(task_id, "implement")) == 1
+
+
+def test_cancel_before_preflight_finishes_without_project_discovery(
+    harness: loop.Harness, tmp_path
+) -> None:
+    """A queued task whose project discovery fails still reaches cancellation.
+
+    Regression: the cancel check used to sit behind ``_prepare_locks``, so a
+    task cancelled while queued for a project that is not a git work tree
+    blocked on ``git_failed`` forever instead of closing as cancelled.
+    """
+    project = tmp_path / "not-a-repo"
+    project.mkdir()
+    submitted = harness.submit(project)  # daemon is running; the store accepts it
+    task_id = submitted["task_id"]
+    harness.wait_for(task_id, "blocked")
+    assert harness.show(task_id)["error"]["code"] == "project_not_git"
+    services.cancel_delegation(task_id)
+    result = services.resume_delegation(task_id)
+    assert result["state"] == "queued"
+    final = harness.wait_for(task_id, "cancelled")
+    assert final["state"] == "cancelled"

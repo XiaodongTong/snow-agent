@@ -75,6 +75,13 @@ snow-agent task show <task_id>                     # 查询执行阶段、验证
 ```
 提交后即可关闭终端，后台守护进程接管排队与执行；任务完成且验证通过后自动受控提交 Git。使用 `snow-agent task list/cancel/resume` 可随时查看和管理任务。
 
+需要固定某次任务的模型时，先查目录再随任务指定（不指定则沿用各 Agent 自己的当前模型；ZCode 始终由账号套餐固定）：
+```bash
+snow-agent delegate models --agent codex           # 查供应商、模型与思考强度目录
+snow-agent delegate submit --cwd /path/to/repo --agent codex \
+  --model gpt-6.1-sol --reasoning high --file ./plans/feat.md
+```
+
 ### 2. 辅助能力：跨设备调用与常用命令
 
 如需跨机调用或管理常用命令：

@@ -1,0 +1,401 @@
+"""Unit tests for task-level model selection and the normalized catalogs.
+
+Covers the selection dataclass rules (structure, per-agent acceptance,
+persistence, fingerprint input), the pure catalog parsers against recorded
+native output shapes, and the adapter-side composition/validation helpers.
+Adapter launch argv with a selection is pinned end to end by the delegation
+loop tests (``tests/test_delegation_selection_argv.py``).
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from snow_agent.core.errors import SnowError
+from snow_agent.core.model_catalog import (
+    claude_static_catalog,
+    parse_antigravity_catalog,
+    parse_codex_catalog,
+    parse_cursor_catalog,
+    parse_opencode_catalog,
+    parse_opencode_models_verbose,
+    split_flat_model_id,
+    zcode_catalog,
+)
+from snow_agent.core.model_selection import (
+    ModelSelection,
+    read_selection,
+    validate_for_agent,
+    validate_structure,
+    write_selection,
+)
+
+# ---- selection dataclass ---------------------------------------------------------
+
+
+def test_empty_selection_is_the_default_everywhere() -> None:
+    empty = ModelSelection.from_params()
+    assert empty.is_empty()
+    assert empty.canonical() == ""
+    assert json.dumps(empty.to_json()) == "{}"
+
+
+def test_from_params_strips_and_rejects_dirty_values() -> None:
+    assert ModelSelection.from_params(model=" gpt-6.1-sol ").model == "gpt-6.1-sol"
+    # direct construction bypasses the cleaning; validation still rejects it
+    with pytest.raises(SnowError) as err:
+        validate_structure(ModelSelection(model=" gpt-6.1-sol"))
+    assert err.value.code == "invalid_model_selection"
+
+
+def test_zcode_rejects_any_selection() -> None:
+    for selection in (
+        ModelSelection(model="glm-5.3"),
+        ModelSelection(reasoning="high"),
+        ModelSelection(fast=True),
+        ModelSelection(provider="bigmodel"),
+    ):
+        with pytest.raises(SnowError) as err:
+            validate_for_agent("zcode", selection)
+        assert err.value.code == "model_selection_unsupported"
+    validate_for_agent("zcode", ModelSelection())  # empty stays fine
+
+
+def test_provider_only_for_codex_and_opencode() -> None:
+    validate_for_agent("codex", ModelSelection(provider="openrouter"))
+    validate_for_agent("opencode", ModelSelection(provider="zai"))
+    for agent in ("claude-code", "antigravity", "cursor"):
+        with pytest.raises(SnowError) as err:
+            validate_for_agent(agent, ModelSelection(provider="zai"))
+        assert err.value.code == "model_option_unsupported"
+
+
+def test_fast_only_for_codex_and_cursor() -> None:
+    validate_for_agent("codex", ModelSelection(fast=True))
+    validate_for_agent("cursor", ModelSelection(model="grok-4.7", fast=True))
+    for agent in ("opencode", "claude-code", "antigravity"):
+        with pytest.raises(SnowError) as err:
+            validate_for_agent(agent, ModelSelection(fast=True))
+        assert err.value.code == "model_option_unsupported"
+
+
+def test_cursor_needs_a_base_model_for_strength_and_fast() -> None:
+    with pytest.raises(SnowError) as err:
+        validate_for_agent("cursor", ModelSelection(reasoning="high"))
+    assert err.value.code == "model_option_unsupported"
+    with pytest.raises(SnowError) as err:
+        validate_for_agent("cursor", ModelSelection(fast=True))
+    assert err.value.code == "model_option_unsupported"
+    validate_for_agent("cursor", ModelSelection(model="grok-4.7", reasoning="high", fast=True))
+
+
+def test_selection_round_trips_through_the_task_directory(tmp_path) -> None:
+    write_selection(tmp_path, ModelSelection())
+    assert not (tmp_path / "model-selection.json").exists()  # empty writes nothing
+    selection = ModelSelection(
+        provider="zai", model="glm-5.3", reasoning="high", fast=False
+    )
+    write_selection(tmp_path, selection)
+    assert read_selection(tmp_path) == selection
+    corrupt = tmp_path / "model-selection.json"
+    corrupt.write_text("{not json", encoding="utf-8")
+    assert read_selection(tmp_path).is_empty()
+
+
+def test_canonical_selection_feeds_the_idempotency_fingerprint() -> None:
+    plain = ModelSelection(model="gpt-6.1-sol").canonical()
+    with_fast = ModelSelection(model="gpt-6.1-sol", fast=True).canonical()
+    assert plain != with_fast
+    assert json.loads(with_fast) == {"model": "gpt-6.1-sol", "fast": True}
+
+
+# ---- catalog parsers ---------------------------------------------------------------
+
+CODEX_CATALOG = {
+    "models": [
+        {
+            "slug": "gpt-6.2-sol",
+            "display_name": "GPT-6.2-Sol",
+            "default_reasoning_level": "medium",
+            "supported_reasoning_levels": [
+                {"effort": "low"},
+                {"effort": "medium"},
+                {"effort": "high"},
+            ],
+            "additional_speed_tiers": ["fast"],
+            "visibility": "list",
+        },
+        {
+            "slug": "gpt-reserve",
+            "default_reasoning_level": "medium",
+            "supported_reasoning_levels": [{"effort": "high"}],
+            "visibility": "hide",
+        },
+    ]
+}
+
+
+def test_codex_catalog_parser_filters_hidden_and_keeps_fast() -> None:
+    parsed = parse_codex_catalog(
+        CODEX_CATALOG, {"model": "gpt-6.2-sol", "model_reasoning_effort": "high"}
+    )
+    assert parsed["agent"] == "codex"
+    assert parsed["source"] == "cli-catalog"
+    assert parsed["provider_mode"] == "optional"
+    assert parsed["fast_supported"] is True
+    models = parsed["providers"][0]["models"]
+    assert [entry["model"] for entry in models] == ["gpt-6.2-sol"]
+    entry = models[0]
+    assert entry["reasoning"] == ["low", "medium", "high"]
+    assert entry["default_reasoning"] == "medium"
+    assert entry["fast"] is True
+    assert parsed["default"] == {
+        "provider": None,
+        "model": "gpt-6.2-sol",
+        "reasoning": "high",
+    }
+
+
+def test_codex_catalog_without_config_default_has_none() -> None:
+    parsed = parse_codex_catalog({"models": []}, None)
+    assert parsed["default"] is None
+    assert parsed["providers"][0]["models"] == []
+
+
+OPENCODE_LISTING = """opencode-go/glm-5.3
+{
+  "id": "glm-5.3",
+  "providerID": "opencode-go",
+  "variants": {
+    "low": {"reasoningEffort": "low"},
+    "high": {"reasoningEffort": "high"}
+  }
+}
+zai/glm-5.3
+{
+  "id": "glm-5.3",
+  "providerID": "zai",
+  "variants": {}
+}
+"""
+
+
+def test_opencode_parser_groups_by_provider_and_reads_variants() -> None:
+    entries = parse_opencode_models_verbose(OPENCODE_LISTING)
+    assert set(entries) == {"opencode-go/glm-5.3", "zai/glm-5.3"}
+    parsed = parse_opencode_catalog(OPENCODE_LISTING, "zai/glm-5.3")
+    assert parsed["provider_mode"] == "required"
+    assert parsed["fast_supported"] is False
+    assert [group["provider"] for group in parsed["providers"]] == ["opencode-go", "zai"]
+    zai = parsed["providers"][1]
+    assert zai["models"][0]["reasoning"] == []  # empty variants = no choices
+    go = parsed["providers"][0]
+    assert go["models"][0]["reasoning"] == ["high", "low"]
+    assert parsed["default"] == {"provider": "zai", "model": "glm-5.3"}
+
+
+def test_opencode_parser_tolerates_unparsable_blocks() -> None:
+    entries = parse_opencode_models_verbose("broken/model\n{not json\nother/model\n{}\n")
+    assert set(entries) == {"other/model"}
+
+
+AGY_LISTING = (
+    "Fetching available models...\n"
+    "gemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n"
+    "gemini-3.8-flash\tGemini 3.8 Flash\n"
+    "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n"
+)
+
+
+def test_antigravity_parser_keeps_flat_ids_with_effort_metadata() -> None:
+    parsed = parse_antigravity_catalog(AGY_LISTING)
+    assert parsed["agent"] == "antigravity"
+    assert parsed["provider_mode"] == "none"
+    assert parsed["fast_supported"] is False
+    models = parsed["providers"][0]["models"]
+    assert models[0]["model"] == "gemini-3.8-flash-low"
+    assert models[0]["base"] == "gemini-3.8-flash"
+    assert models[0]["reasoning"] == ["low"]
+    assert models[1]["model"] == "gemini-3.8-flash"
+    assert "reasoning" not in models[1]  # base id without a strength suffix
+    assert "base" not in models[2]  # a non-suffixed id keeps no base metadata
+
+
+CURSOR_LISTING = (
+    "Available models\n\n"
+    "auto - Auto (default)\n"
+    "grok-4.7-low - Grok 4.7 Low\n"
+    "grok-4.7-low-fast - Grok 4.7 Low Fast\n"
+    "composer-2.5 - Composer 2.5 (current)\n"
+    "claude-4-sonnet-thinking - Claude Sonnet 4 Thinking\n"
+    "Tip: use --model <id> (or /model <id> in interactive mode) to switch.\n"
+)
+
+
+def test_cursor_parser_reads_fast_and_current_markers() -> None:
+    parsed = parse_cursor_catalog(CURSOR_LISTING)
+    assert parsed["agent"] == "cursor"
+    assert parsed["provider_mode"] == "none"
+    assert parsed["fast_supported"] is True
+    models = {entry["model"]: entry for entry in parsed["providers"][0]["models"]}
+    assert "auto" in models and "grok-4.7-low" in models
+    assert models["grok-4.7-low-fast"]["fast"] is True
+    assert models["grok-4.7-low"]["reasoning"] == ["low"]
+    assert "reasoning" not in models["claude-4-sonnet-thinking"]
+    assert parsed["default"] == {"provider": None, "model": "composer-2.5"}
+
+
+def test_claude_static_catalog_reports_the_documented_surface() -> None:
+    parsed = claude_static_catalog("MiniMax-M3")
+    assert parsed["source"] == "static-help"
+    assert parsed["provider_mode"] == "none"
+    assert parsed["fast_supported"] is False
+    aliases = parsed["providers"][0]["models"]
+    assert [entry["model"] for entry in aliases] == ["fable", "opus", "sonnet", "haiku"]
+    assert aliases[0]["reasoning"] == ["low", "medium", "high", "xhigh", "max"]
+    assert parsed["default"] == {
+        "provider": None,
+        "model": "MiniMax-M3",
+        "reasoning": None,
+    }
+
+
+def test_zcode_catalog_reports_the_pinned_selection_source() -> None:
+    parsed = zcode_catalog()
+    assert parsed["source"] == "unavailable"
+    assert parsed["providers"] == []
+    assert parsed["fast_supported"] is False
+
+
+# ---- flat id decomposition ------------------------------------------------------------
+
+
+def test_split_flat_model_id_decomposes_suffixes() -> None:
+    assert split_flat_model_id("grok-4.7-high-fast") == ("grok-4.7", "high", True)
+    assert split_flat_model_id("gpt-5.3-codex-xhigh") == ("gpt-5.3-codex", "xhigh", False)
+    assert split_flat_model_id("composer-2.5") == ("composer-2.5", None, False)
+    assert split_flat_model_id("claude-4-sonnet-thinking") == (
+        "claude-4-sonnet-thinking",
+        None,
+        False,
+    )
+    assert split_flat_model_id("deepseek-v41-flash-1017-none") == (
+        "deepseek-v41-flash-1017",
+        "none",
+        False,
+    )
+
+
+# ---- adapter composition helpers ------------------------------------------------------
+
+
+def test_cursor_composes_flat_ids_from_parts() -> None:
+    from snow_agent.adapters.cursor import composed_model_id
+
+    base = ModelSelection(model="grok-4.7")
+    assert composed_model_id(base) == "grok-4.7"
+    assert composed_model_id(ModelSelection(model="grok-4.7", reasoning="high")) == (
+        "grok-4.7-high"
+    )
+    assert composed_model_id(ModelSelection(model="grok-4.7", fast=True)) == "grok-4.7-fast"
+    assert composed_model_id(
+        ModelSelection(model="grok-4.7", reasoning="low", fast=True)
+    ) == "grok-4.7-low-fast"
+    # a suffixed id passes through verbatim; conflicting parts are rejected
+    assert composed_model_id(ModelSelection(model="grok-4.7-low")) == "grok-4.7-low"
+    assert composed_model_id(ModelSelection(model="grok-4.7-low-fast")) == "grok-4.7-low-fast"
+    with pytest.raises(SnowError) as err:
+        composed_model_id(ModelSelection(model="grok-4.7-low", reasoning="high"))
+    assert err.value.code == "agent_model_invalid"
+    with pytest.raises(SnowError):
+        composed_model_id(ModelSelection(model="grok-4.7-low", fast=True))
+
+
+def test_antigravity_rejects_conflicting_effort_precedence() -> None:
+    from snow_agent.adapters.antigravity import selection_args
+
+    args = selection_args(ModelSelection(model="gemini-3.8-flash-low"))
+    assert args == ["--model", "gemini-3.8-flash-low"]
+    args = selection_args(ModelSelection(model="gemini-3.8-flash", reasoning="low"))
+    assert args == ["--model", "gemini-3.8-flash", "--effort", "low"]
+    with pytest.raises(SnowError) as err:
+        selection_args(ModelSelection(model="gemini-3.8-flash-low", reasoning="high"))
+    assert err.value.code == "agent_model_invalid"
+    with pytest.raises(SnowError):
+        selection_args(ModelSelection(model="gemini-3.8-flash", reasoning="ultra"))
+
+
+def test_codex_selection_args_use_config_overrides() -> None:
+    from snow_agent.adapters.codex import selection_args
+
+    args = selection_args(
+        ModelSelection(provider="openrouter", model="gpt-6.1-sol", reasoning="high", fast=True)
+    )
+    assert args == [
+        "-c",
+        "model_provider='openrouter'",
+        "-m",
+        "gpt-6.1-sol",
+        "-c",
+        "model_reasoning_effort='high'",
+        "-c",
+        "service_tier='priority'",
+    ]
+    assert selection_args(ModelSelection()) == []
+
+
+def test_opencode_selection_args_compose_provider_model() -> None:
+    from snow_agent.adapters.opencode import selection_args
+
+    assert selection_args(ModelSelection(model="zai/glm-5.3")) == ["-m", "zai/glm-5.3"]
+    assert selection_args(ModelSelection(provider="zai", model="glm-5.3")) == [
+        "-m",
+        "zai/glm-5.3",
+    ]
+    assert selection_args(
+        ModelSelection(provider="zai", model="glm-5.3", reasoning="high")
+    ) == ["-m", "zai/glm-5.3", "--variant", "high"]
+
+
+def test_claude_selection_args_map_to_model_and_effort() -> None:
+    from snow_agent.adapters.claude_code import selection_args
+
+    assert selection_args(ModelSelection(model="sonnet", reasoning="low")) == [
+        "--model",
+        "sonnet",
+        "--effort",
+        "low",
+    ]
+    assert selection_args(ModelSelection()) == []
+
+
+# ---- executor version skew -------------------------------------------------------
+
+
+def test_submit_detects_an_executor_that_ignored_the_selection(
+    monkeypatch, snow_config, tmp_path
+) -> None:
+    """A pre-selection executor drops the params and answers without the field."""
+    from snow_agent.core import services
+
+    def fake_remote_call(host, op, params):
+        assert op == "submit"
+        return {  # a task view from an older daemon: no model_selection_request
+            "task_id": "t-old",
+            "state": "queued",
+            "queue_position": 0,
+            "project": str(tmp_path),
+        }
+
+    monkeypatch.setattr(services, "remote_call", fake_remote_call)
+    with pytest.raises(SnowError) as err:
+        services.submit_delegation(
+            cwd=str(tmp_path), agent="codex", task="plan", model="gpt-6.1-sol"
+        )
+    assert err.value.code == "executor_model_selection_unsupported"
+    assert err.value.details["task_id"] == "t-old"
+    # without a selection the same response is accepted as before
+    result = services.submit_delegation(cwd=str(tmp_path), agent="codex", task="plan")
+    assert result["task_id"] == "t-old"

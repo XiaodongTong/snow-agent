@@ -134,6 +134,17 @@ snow-agent delegate submit --cwd /workspace/repo --agent codex --file ./plans/B.
 # 简单任务直接写文字；--file 与 --task 二选一
 snow-agent delegate submit --cwd /workspace/repo --agent codex --task '修复登录失败并补充测试'
 
+# 指定模型三元组（先查目录再指定；也可只指定其中一部分）
+snow-agent delegate models --agent codex
+snow-agent delegate submit --cwd /workspace/repo --agent codex \
+  --model gpt-6.1-sol --reasoning high --file ./plans/B.md
+
+# OpenCode 的模型带供应商前缀；Cursor 支持 fast 档
+snow-agent delegate submit --cwd /workspace/repo --agent opencode \
+  --model opencode-go/glm-5.3 --reasoning low --task '...'
+snow-agent delegate submit --cwd /workspace/repo --agent cursor \
+  --model grok-4.7 --reasoning high --fast --task '...'
+
 # 备用机提交到主力机（主力机需已运行 daemon）
 snow-agent delegate submit --host main --cwd /workspace/repo --agent codex \
   --file ./plans/B.md --idempotency-key issue-123-B
@@ -143,6 +154,25 @@ snow-agent delegate submit --host main --cwd /workspace/repo --agent codex \
 - `--workflow` 可省略，默认且唯一支持 `code-change`，传其他值返回 `unsupported_workflow`。
 - `--idempotency-key` 在执行端去重：同键同输入返回原任务，同键不同输入返回 `idempotency_conflict`。跨设备重试（连接断开、响应丢失）自动复用同一请求标识，不会创建第二个任务。
 - 提交成功立即返回 `task_id`；执行设备没启动 daemon 时返回 `daemon_not_running` 并提示先 `daemon start`。
+
+#### 模型选模（--provider / --model / --reasoning / --fast）
+
+- `snow-agent delegate models --agent AGENT [--host HOST]` 返回该目标在执行设备上的规范化目录（供应商分组、模型 id、每个模型的思考强度档位、fast 支持与账号默认值），模型 id 以目录列出的原样值传入 `--model`。查询失败以 `agent_catalog_unavailable` / `agent_binary_missing` 结构化报错。
+- 四个选项全部省略时，目标 Agent 沿用它自己的当前模型（通常即用户上次选择的模型）；ZCode 例外，始终由账号套餐逐任务固定，不接受任务级选模选项（传了返回 `model_selection_unsupported`）。
+- 逐目标参数映射与差异：
+
+| 目标 | provider | model | reasoning | fast |
+| --- | --- | --- | --- | --- |
+| `codex` | `--provider`（自定义 provider 时） | slug 原样 | `model_reasoning_effort` | 支持（priority 速度档） |
+| `opencode` | 必须成组：`--provider X --model Y` 等价 `--model X/Y` | `provider/model` | `--variant` 档位 | 不支持 |
+| `claude-code` | 不接受 | 别名或全名透传 | `--effort` 档位 | 不支持 |
+| `antigravity` | 不接受 | 目录 id（可带强度后缀） | 基础 id 时传 `--effort`；后缀 id 再传不同档位会被拒绝 | 不支持 |
+| `cursor` | 不接受 | 基础 id | 与 `--fast` 组合成目录 id（如 `grok-4.7-high-fast`）；组合结果不在目录启动前拒绝 | 支持（`-fast` 后缀） |
+| `zcode` | 整体不接受 | 整体不接受 | 整体不接受 | 整体不接受 |
+
+- 指定的选模随任务持久化（`task show` 的 `model_selection_request`），实现、补报与提交续接各轮一致；目录可读的目标在轮启动前校验，未知模型/档位以 `agent_model_invalid` 阻塞并给出 `delegate models` 指引，不会烧一轮模型调用才发现。
+- 执行端 daemon 需升级到支持选模的版本并重启后，任务级选模才生效；旧 daemon 会忽略选模参数，客户端按提交回执缺字段检测并报 `executor_model_selection_unsupported`（附取消与升级指引）。
+- Claude Code 无头无目录（`delegate models` 标注 `static-help`），选模值透传，实际生效模型看轮次回执的 `modelUsage`。
 
 ### 3. 跟踪进度与结果
 

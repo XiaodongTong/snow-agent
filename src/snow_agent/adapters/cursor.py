@@ -32,6 +32,8 @@ from ..core.agent_adapters import (
     run_probe,
 )
 from ..core.errors import SnowError
+from ..core.model_catalog import parse_cursor_catalog, split_flat_model_id
+from ..core.model_selection import ModelSelection
 from ._process import JsonlProcess, spawn_jsonl_agent
 
 AGENT_NAME = "cursor"
@@ -155,6 +157,105 @@ def _login_state(binary: str) -> tuple[bool, str]:
     return False, detail or f"status exited {status.returncode}"
 
 
+def catalog() -> dict:
+    """The account's model directory (``agent models``); ids are flat.
+
+    Raises ``agent_catalog_unavailable`` when the listing cannot be read;
+    validators treat that as pass-through.
+    """
+    binary, reason = discover_binary()
+    if binary is None:
+        raise SnowError(
+            "agent_binary_missing",
+            f"Cannot read the cursor model catalog: {reason}.",
+            next_steps=(
+                "Install the Cursor Agent CLI (cursor.com/install) or set"
+                f" {BINARY_OVERRIDE_ENV} to the cursor-agent binary.",
+            ),
+        )
+    raw = run_probe([binary, "models"], timeout_s=60.0)
+    if raw.returncode != 0:
+        raise SnowError(
+            "agent_catalog_unavailable",
+            f"agent models exited {raw.returncode}.",
+            next_steps=(raw.stderr.strip()[-400:] or "Check the cursor login on this device.",),
+        )
+    parsed = parse_cursor_catalog(raw.stdout)
+    if not parsed["providers"][0]["models"]:
+        raise SnowError(
+            "agent_catalog_unavailable",
+            "agent models returned no parsable model entries.",
+            next_steps=("Run 'agent models' on this device and check its output.",),
+        )
+    return parsed
+
+
+def composed_model_id(selection: ModelSelection) -> str:
+    """Compose the flat account id from base / reasoning / fast parts.
+
+    The account namespace spells reasoning and the fast tier as suffixes
+    (``grok-4.7-low``, ``gpt-5.3-codex-low-fast``); an id that already ends
+    with a known effort suffix passes through verbatim, and composing on top
+    of it is rejected instead of guessing the native precedence.
+    """
+    model = selection.model or ""
+    base, effort, fast = split_flat_model_id(model) if model else ("", None, False)
+    if effort:
+        conflict = []
+        if selection.reasoning and selection.reasoning != effort:
+            conflict.append(f"reasoning {selection.reasoning!r}")
+        if selection.fast and not fast:
+            conflict.append("--fast")
+        if conflict:
+            raise _invalid(
+                selection,
+                f"model {model!r} already pins {' and '.join(conflict)}; pass"
+                f" the base id {base!r} without the suffix instead",
+            )
+        return model
+    composed = model
+    if selection.reasoning:
+        composed = f"{composed}-{selection.reasoning}"
+    if selection.fast:
+        composed = f"{composed}-fast"
+    return composed
+
+
+def validate_selection(selection: ModelSelection) -> None:
+    """Check the composed id against the live catalog when it is readable."""
+    if selection.is_empty() or not selection.model:
+        if selection.model or selection.reasoning or selection.fast:
+            composed_model_id(selection)  # still enforce composition conflicts
+        return
+    model_id = composed_model_id(selection)
+    try:
+        data = catalog()
+    except SnowError:
+        return
+    ids = {entry["model"] for entry in data["providers"][0]["models"]}
+    if model_id not in ids:
+        raise _invalid(selection, f"model {model_id!r} is not in the catalog")
+
+
+def _invalid(selection: ModelSelection, why: str) -> SnowError:
+    return SnowError(
+        "agent_model_invalid",
+        f"The cursor model selection was rejected: {why}.",
+        next_steps=(
+            "Run 'snow-agent delegate models --agent cursor' for the model"
+            " ids this device's account offers.",
+        ),
+        details=selection.to_json(),
+    )
+
+
+def selection_args(selection: ModelSelection) -> list[str]:
+    """``--model <composed-id>`` when a selection names a model."""
+    if not selection.model:
+        return []
+    return ["--model", composed_model_id(selection)]
+
+
 def probe() -> ProbeResult:
     """Check binary fingerprint, version baseline and login / API key."""
     result = ProbeResult(agent=AGENT_NAME, available=True, note=NOTE)
@@ -240,6 +341,8 @@ class CursorAdapter:
 
     def _argv(self, spec: AgentStartSpec, *, session_id: str | None = None) -> list[str]:
         binary = self._resolve_binary()
+        selection = spec.selection or ModelSelection()
+        validate_selection(selection)
         # --resume before the positional prompt so parsers never treat the chat
         # id as prompt text; --print is a boolean flag (prompt is positional).
         argv = [binary]
@@ -247,6 +350,7 @@ class CursorAdapter:
             argv += ["--resume", session_id]
         argv += [
             *_BASE_FLAGS,
+            *selection_args(selection),
             "--workspace",
             str(spec.cwd),
             "--add-dir",

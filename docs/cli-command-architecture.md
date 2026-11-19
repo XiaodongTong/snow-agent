@@ -44,7 +44,7 @@ snow-agent
 └── agent                chat | run | session（未来 Snow 自有 Agent）
 ```
 
-当前可用子树为 `help`、`init`、`skill`、`upgrade`、`host`（add|list|show|test|remove）、`command`（add|list|show|check|run|remove）、`exec`、`delegate`（submit|targets）、`task`（list|show|cancel|resume|report）、`daemon`（start|stop|status）与内部 RPC 入口 `_rpc`；其余顶层命令调用即返回 `not_available`。
+当前可用子树为 `help`、`init`、`skill`、`upgrade`、`host`（add|list|show|test|remove）、`command`（add|list|show|check|run|remove）、`exec`、`delegate`（submit|targets|models）、`task`（list|show|cancel|resume|report）、`daemon`（start|stop|status）与内部 RPC 入口 `_rpc`；其余顶层命令调用即返回 `not_available`。
 
 ### upgrade
 
@@ -265,6 +265,7 @@ snow-agent task report t-0000000000000000 --stage committed --evidence-file /abs
 ```bash
 # 可用目标以执行设备实际探测结果为准（codex / opencode / claude-code / antigravity / zcode / cursor）
 snow-agent delegate targets --host main
+snow-agent delegate models --agent codex
 
 # workflow 默认 code-change，日常提交无需填写
 snow-agent delegate submit --cwd /workspace/repo --agent codex --file ./plans/B.md
