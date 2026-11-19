@@ -387,6 +387,11 @@ def _cmd_task_show(parsed: ParsedInvocation) -> int:
     print(f"agent: {task['agent']}  workflow: {task['workflow']}")
     print(f"state: {task['state']}  stage: {task['stage']}")
     print(f"queue_position: {task.get('queue_position')}")
+    if task.get("model_selection"):
+        selection = task["model_selection"]
+        print(f"model: {selection.get('source_provider')}/{selection.get('model')}"
+              f" reasoning={selection.get('reasoning')}"
+              f" start_plan={selection.get('start_status', 'unknown')}")
     if task.get("blocked_by"):
         print(f"blocked_by: {task['blocked_by']}")
     if task.get("session"):

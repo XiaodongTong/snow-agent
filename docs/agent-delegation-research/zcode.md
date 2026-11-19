@@ -40,69 +40,11 @@
 
 ## 3. 架构与底层机制剖析
 
-### 3.1 模型列表与思考强度发现机制
+### 3.1 供应商、模型与思考强度目录
 
-ZCode 的模型生态基于**套餐能力驱动**，并非静态写死，而是由本地配置与云端权益缓存结合确定：
+当前 Desktop 供应商规则来自内置 `Resources/config/provider/zcode-builtin.json` 与个人 `~/.zcode/v2/provider_config.json`；个人默认值位于后者的 `config.defaultModelSelection`。账号套餐需结合实时权益，旧 `config.json` 和 `coding-plan-cache.json` 不足以证明当前可用。
 
-* **套餐可用性缓存**：`~/.zcode/v2/coding-plan-cache.json`
-  * 记录当前机器登录账号已授权的套餐状态。
-  * 状态包括 `available`（可用）与 `unavailable`（未授权，通常附带 `reason: "coding_plan_not_entitled"`）。
-* **模型定义与能力清单**：`~/.zcode/v2/config.json`
-  * 包含各 Provider 的具体模型列表、上下文窗口大小、输入输出模态以及所支持的思考强度。
-* **默认生效选择**：`~/.zcode/v2/provider_config.json`
-  * 其中的 `defaultModelSelection` 记录当前活跃的默认模型。
-
-#### 动态获取可用模型与思考强度的脚本
-
-通过 Python 读取本地配置，即可实时列出当前环境下可用的 Provider、模型及思考强度档位：
-
-```python
-import json
-import os
-
-def get_zcode_models():
-    config_path = os.path.expanduser("~/.zcode/v2/config.json")
-    cache_path = os.path.expanduser("~/.zcode/v2/coding-plan-cache.json")
-    
-    if not os.path.exists(config_path) or not os.path.exists(cache_path):
-        return {}
-
-    with open(config_path, "r", encoding="utf-8") as f:
-        config = json.load(f)
-    with open(cache_path, "r", encoding="utf-8") as f:
-        cache = json.load(f)
-
-    status_map = cache.get("entryStatus", {}).get("items", {})
-    available_catalog = {}
-
-    for provider_id, prov in config.get("provider", {}).items():
-        # 仅筛选国产账号体系 (bigmodel) 且状态为 available 或已启用的套餐
-        cache_status = status_map.get(provider_id, {}).get("status", "unknown")
-        is_bigmodel = "bigmodel" in provider_id
-        if is_bigmodel and (cache_status == "available" or prov.get("enabled")):
-            models_info = {}
-            for model_id, mcfg in prov.get("models", {}).items():
-                reasoning = mcfg.get("reasoning", {})
-                models_info[model_id] = {
-                    "variants": reasoning.get("variants", []),
-                    "default_variant": reasoning.get("defaultVariant"),
-                    "context_limit": mcfg.get("limit", {}).get("context"),
-                    "modalities": mcfg.get("modalities", {}).get("input", [])
-                }
-            available_catalog[provider_id] = {
-                "name": prov.get("name"),
-                "status": cache_status,
-                "models": models_info
-            }
-    return available_catalog
-
-if __name__ == "__main__":
-    catalog = get_zcode_models()
-    for pid, data in catalog.items():
-        print(f"套餐: {pid} ({data['name']}) [状态: {data['status']}]")
-        for mid, minfo in data["models"].items():
-            print(f"  └─ 模型: {mid} | 思考强度: {minfo['variants']} (默认: {minfo['default_variant']})")
-```
+无头 CLI 与桌面账号的支持范围、单任务覆盖方式及当前实测证据见 [ZCode 供应商与选模](model-selection.md)。
 
 ---
 
@@ -124,8 +66,8 @@ ZCode 在设计上区分了国内与国际两套完全独立的账号与接入�
 | 维度 | Start Plan (免费/活动套餐) | Coding Plan (专业/付费套餐) |
 | :--- | :--- | :--- |
 | **国产 Provider ID** | `builtin:bigmodel-start-plan`<br>`account:bigmodel-start-plan` | `builtin:bigmodel-coding-plan`<br>`account:bigmodel-coding-plan`<br>`account:bigmodel-individual-coding-plan` |
-| **服务定位与权益** | 周末发放的免费额度、新人体验或活动试用配额。受时间窗口及频次限制。 | 正式订阅套餐或绑定专属 API Key。享有专属通道与高并发保障。 |
-| **实际可用模型** | **仅有 `GLM-5.3-Flash`**<br>*(注：支持图文/视频多模态视觉能力)* | **`GLM-5.3`**（满血旗舰模型，支持超深推理思考）<br>**`GLM-5.3-Flash`** |
+| **服务定位与权益** | 免费或活动配额，实际生效时间与模型由实时权益接口决定。 | 正式订阅套餐或绑定专属 API Key。享有专属通道与高并发保障。 |
+| **实际可用模型** | 由实时权益返回的模型决定，不能只据内置目录认定当前可用 | **`GLM-5.3`**（满血旗舰模型，支持超深推理思考）<br>**`GLM-5.3-Flash`** |
 | **思考强度档位** | `GLM-5.3-Flash`: `['low', 'high', 'max']`<br>*(对应客户端 UI 上的「低」、「高」、「最高」)* | `GLM-5.3`: `['low', 'max', 'high']`<br>`GLM-5.3-Flash`: `['low', 'max', 'high']` |
 | **上下文范围** | 约 128,000 上下文 | 支持 1,000,000 (100万) 超长上下文与 12.8万 输出上限。 |
 
@@ -467,7 +409,7 @@ export interface ZCodeAdapter {
 | **桌面不可见** | 使用 CLI 脚本派活 | 任务虽已执行，但人类在客户端界面完全看不到记录 | 在需要人工复核的场景走 Web Remote Control 桥接，纯流水线场景明确标注无回显 |
 | **新项目信任弹窗** | 向全新目录派活 | 桌面端弹出“是否信任此文件夹”阻塞性模态框，无人确认导致挂起 | 委派前检查 `projects` 表，仅允许向已注册、已信任的工作区派发任务 |
 | **登录态与凭据失效** | Token 到期或异地踢出 | 远控状态跃迁为 `auth-required`，任务无法启动 | Snow Preflight 探针读取 `setting.json` 与凭据有效性，失效时立即阻断队列并提醒用户重新登录 |
-| **套餐额度耗尽** | 免费 Start Plan 额度用完 | 弹出套餐切换选择框或提示 `coding_plan_not_entitled` | 静态读取 `coding-plan-cache.json`，在提交前校验所选 Provider 的配额状态 |
+| **套餐额度耗尽** | 免费 Start Plan 额度用完 | 弹出套餐切换选择框或提示 `coding_plan_not_entitled` | 查询实时权益与可用模型，运行中额度失败保留任务现场并明确阻塞 |
 | **云端中继网络中断** | 外部网络波动或断网 | Web Remote Control WebSocket 断开，无法双向推送 | 本地通过监控 `~/.zcode/cli/rollout/` 日志游标作为本地降级兜底 |
 
 ---

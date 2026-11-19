@@ -49,10 +49,13 @@
   | `opencode` | `opencode run --format json --auto`，提示词走 stdin | `run -s <session-id> --format json --auto` | SIGTERM→SIGKILL | 1.18.x/1.19.x；有存储凭据（`--auto` 自动批准 ask，不依赖配置白名单） |
   | `claude-code` | `claude -p --output-format stream-json --verbose --permission-mode bypassPermissions`，提示词走 stdin | `-p --resume <session-id>`（沿用同一会话） | SIGTERM→SIGKILL | 2.1.204/2.1.269；`claude auth status` loggedIn |
   | `antigravity` | `agy --dangerously-skip-permissions --output-format stream-json -p <提示词>`，提示词走 argv | `--conversation <id>` | SIGINT→SIGTERM→SIGKILL | ≥1.5.3（1.1.x 会把文件写到工作目录之外）；`agy models` 有可用凭据 |
-  | `zcode` | `node <zcode.cjs> --cwd <项目> --mode yolo --json --attach <方案快照> --prompt <提示词>`，提示词走 argv，方案快照经 `--attach` 注入（续接轮不重附） | `--resume <session-id>`（须完整 id） | SIGTERM→SIGKILL | 0.17.x（基线 0.17.1，经 `doctor` 探测）；`node` 运行时可用；`~/.zcode/v2/credentials.json` 存在；套餐缓存有可用条目（缓存缺失视为未知，由 ping 探针兜底）；最小 ping 探针通过 |
+  | `zcode` | `node <zcode.cjs> --cwd <项目> --mode yolo --json --attach <方案快照> --prompt <提示词>`，提示词走 argv，方案快照经 `--attach` 注入（续接轮不重附） | `--resume <session-id>`（须完整 id） | SIGTERM→SIGKILL | 0.17.x（基线 0.17.1，经 `doctor` 探测）；`node` 运行时可用；`~/.zcode/v2/credentials.json` 存在；完整 macOS Desktop 的账号运行时可用；已登录并连接 Coding Plan；通过任务独立账号配置的最小 ping |
   | `cursor` | `cursor-agent --print --output-format stream-json --force --trust --workspace <项目> --add-dir <任务目录> <提示词>`，提示词为位置参数（`--print` 为布尔开关） | `--resume <session-id>` | SIGTERM→SIGKILL | ≥2026.11.13（日期版本 `YYYY.MM.DD-<hash>`，基线 2026.11.13-eacade1）；优先 `cursor-agent` / `SNOW_CURSOR_AGENT_PATH` 并经 `about` 指纹；`status --format json` 已登录或 `CURSOR_API_KEY`；不调用 `create-chat` |
 
   各目标的实测依据、无人值守风险与凭据形态见 [外部 Agent 委派能力调研](agent-delegation-research/README.md)。
+
+- **ZCode 供应商与模型**：执行端优先查询实时 Start Plan 权益，不可用或查询失败时选择桌面当前连接的 Coding Plan。原生 CLI 的 standalone 账号适配仅处理 Individual Coding Plan，Snow 通过桌面包导出的凭据服务和项目令牌客户端取得请求材料，注入仅包含本任务所选供应商与模型的独立配置；不让原生默认模型回退到个人供应商。任务选模元数据保存在 `zcode-model.json`，通过 `task show.model_selection` 展示，后续轮次固定选择。请求凭据在每轮刷新并写入私有临时配置，结束/取消后清理，崩溃残留在下一次启动同任务时清理；共享默认配置不变。当前平台依赖完整 macOS Desktop 安装；具体账号、目录及单任务覆盖证据见 [ZCode 选模调研](agent-delegation-research/model-selection.md)。
+
 - **轮次观察的事件形态兼容**：Codex 以 `turn.completed`/`turn.failed` 事件标记轮次结束；opencode / claude-code / antigravity / cursor 的事件流没有该信号，进程退出码即终态（cursor 的 `system/init` 启动即带 `session_id`，与 claude-code 同构）；zcode 的 stdout 是轮次结束时打印的单个 JSON 信封（无逐事件流），会话 ID 在轮次结束时才可知，被取消的轮次不产生信封。Worker 观察循环统一处理：轮询期间持续持久化会话 ID 并持续读取轮次事件，进程退出后补写会话并排空尾部事件再判定；退出码非 0（或 Codex `turn.failed`）按 `agent_failed` 阻塞，退出码 0 不证明业务成功，仍按上报与 Git 状态判定。运行中取消与 Worker 崩溃后的收养共用同一 `stop_sequence` 阶梯；信封型目标在返回信封前进程失败，或会话句柄随崩溃 Worker 的 stdout 管道丢失时，恢复或进入提交阶段按 `no_session_to_resume` 阻塞。
 
 Daemon 与 Worker 是独立进程；Loop 内嵌于 Worker，Adapter 接口与业务完成核验分离，CLI/MCP/未来 Snow Agent 复用同一 Core。任务状态、轮次、回报、自测结论、提交意图与会话引用持久化在执行端 SQLite；日志不得包含凭据、令牌或用户消息正文。
