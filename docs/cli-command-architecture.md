@@ -55,6 +55,8 @@ snow-agent
 - 源码 editable、本地路径或 VCS 安装不会被 PyPI 包覆盖，有新版本时分别返回 `upgrade_editable`、`upgrade_unmanaged`。没有发行版元数据时返回 `upgrade_not_installed`。
 - `uvx` / `uv tool run` 的一次性环境没有可持久替换的安装。有新版本时返回 `upgrade_ephemeral`，下一步是 `uvx --refresh snow-agent`，或先 `uv tool install snow-agent`。
 - 命令不接受包名、版本号或索引 URL，不用 sudo。安装器输出里的 URL 用户信息会从错误详情中去掉。
+- 版本检查的代理选择与 curl 一致：`https_proxy`/`HTTPS_PROXY` 优先于 `all_proxy`/`ALL_PROXY`，`http_proxy` 不用于这次 HTTPS 请求，`no_proxy`/`NO_PROXY` 命中则直连。环境里没有代理变量时使用操作系统代理（macOS 系统配置、Windows Internet 设置），包括只配置了 SOCKS 的系统代理。支持 `http`、`https` 和 `socks4`/`socks4a`/`socks5`/`socks5h`；没写协议的代理地址按 HTTP 代理，缺省端口与 curl 一样是 1080。不关闭 TLS 校验。
+- `upgrade_check_failed` 的 `details.reason` 是底层错误文本（URL 用户信息已去掉），不是只有异常类名。
 - 成功后当前进程仍是旧代码。`daemon_running` 为真时，调度器要 `daemon stop` 后再 `daemon start` 才加载新代码；已经在跑的 Worker 把当前轮次跑完。
 - `--check` 在有新版本但不能自动替换时仍成功退出：`can_upgrade` 为 false，`blocker` 为上面的错误码。真正执行升级时同一情况改为该错误码的失败结果。
 
