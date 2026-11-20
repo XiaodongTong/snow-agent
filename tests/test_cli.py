@@ -194,9 +194,21 @@ def test_missing_target_argv_is_usage_error(capsys, config: Path) -> None:
 
 
 def test_arguments_after_separator_pass_verbatim(capsys, config: Path) -> None:
-    code, payload = json_out(capsys, "exec", "--json", "--", "/bin/echo", "-n", "-e", "a;b")
+    # printf reprints every argument. /bin/echo -e is a GNU flag, so it cannot
+    # witness that "-e" survived the '--' boundary on Linux.
+    code, payload = json_out(
+        capsys,
+        "exec",
+        "--json",
+        "--",
+        "/usr/bin/printf",
+        "%s\n",
+        "-n",
+        "-e",
+        "a;b",
+    )
     assert code == 0
-    assert payload["stdout"] == "-e a;b"
+    assert payload["stdout"] == "-n\n-e\na;b\n"
 
 
 def test_text_mode_passes_target_output_through(capsys, config: Path) -> None:

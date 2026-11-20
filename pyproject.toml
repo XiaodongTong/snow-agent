@@ -25,7 +25,6 @@ classifiers = [
     "Topic :: System :: Distributed Computing",
 ]
 dependencies = [
-    "litellm-core==1.110.0",
     "httpx>=0.27",
     "textual>=0.80",
     "PyYAML>=6.0",

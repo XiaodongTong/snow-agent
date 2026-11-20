@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import socket
+import ssl
 import subprocess
+import threading
 import urllib.error
 from pathlib import Path
 
@@ -193,6 +197,7 @@ def test_fetch_rejects_non_json() -> None:
     with pytest.raises(SnowError) as caught:
         fetch_pypi_payload(opener=open)
     assert caught.value.code == "upgrade_check_failed"
+    assert "Expecting value" in caught.value.details["reason"]
 
 
 def test_fetch_rejects_an_oversized_body() -> None:
@@ -213,7 +218,8 @@ def test_network_failure_does_not_echo_url_credentials() -> None:
     rendered = json.dumps(caught.value.to_dict())
     assert caught.value.code == "upgrade_check_failed"
     assert "SECRETTOKEN" not in rendered
-    assert caught.value.details["reason"] == "URLError"
+    assert caught.value.details["reason"] == "https://example.com/simple"
+    assert "URLError" not in caught.value.details["reason"]
 
 
 def test_unsupported_running_version_does_not_contact_pypi(monkeypatch) -> None:
@@ -230,6 +236,7 @@ def test_unsupported_running_version_does_not_contact_pypi(monkeypatch) -> None:
 def test_scrub_text_drops_url_userinfo() -> None:
     cleaned = scrub_text("see https://user:SECRETTOKEN@pypi.org/simple")
     assert cleaned == "see https://pypi.org/simple"
+    assert scrub_text("socks5://user:SECRETTOKEN@127.0.0.1:1") == "socks5://127.0.0.1:1"
 
 
 # ---- install kind ------------------------------------------------------------
@@ -649,9 +656,443 @@ def test_cli_hides_index_credentials(capsys, config: Path, monkeypatch) -> None:
     assert code == 1
     assert "SECRETTOKEN" not in out + err
     assert "upgrade_check_failed" in out
+    assert "https://example.com/simple" in out
 
 
 def test_upgrade_rejects_an_unexpected_argument(capsys) -> None:
     code, payload = json_out(capsys, "upgrade", "now", "--json")
     assert code == 1
     assert payload["error"]["code"] == "unexpected_argument"
+
+
+# ---- proxy selection (curl-compatible) ---------------------------------------
+
+
+_PROXY_ENV = (
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "socks_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SOCKS_PROXY",
+)
+
+
+@pytest.fixture
+def clean_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in _PROXY_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+
+def _closed_port() -> int:
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
+def _listen() -> socket.socket:
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen()
+    return sock
+
+
+def _serve(handler) -> socket.socket:
+    listener = _listen()
+
+    def loop() -> None:
+        while True:
+            try:
+                conn, _addr = listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=handler, args=(conn,), daemon=True).start()
+
+    threading.Thread(target=loop, daemon=True).start()
+    return listener
+
+
+def _read_header(conn) -> bytes:
+    data = bytearray()
+    while b"\r\n\r\n" not in data:
+        chunk = conn.recv(1)
+        if not chunk:
+            break
+        data += chunk
+        if len(data) > 65536:
+            break
+    return bytes(data)
+
+
+def _bridge(left, right) -> None:
+    def pipe(src, dst) -> None:
+        try:
+            while True:
+                data = src.recv(65536)
+                if not data:
+                    break
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    threads = [
+        threading.Thread(target=pipe, args=(left, right), daemon=True),
+        threading.Thread(target=pipe, args=(right, left), daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=15)
+
+
+def _make_cert(tmp_path: Path) -> tuple[Path, Path]:
+    cert = tmp_path / "cert.pem"
+    key = tmp_path / "key.pem"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+            "-days",
+            "1",
+            "-nodes",
+            "-subj",
+            "/CN=127.0.0.1",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return cert, key
+
+
+def _trust(cert: Path) -> ssl.SSLContext:
+    context = ssl.create_default_context()
+    context.load_verify_locations(cafile=str(cert))
+    context.set_alpn_protocols(["http/1.1"])
+    return context
+
+
+def _start_origin(cert: Path, key: Path) -> socket.socket:
+    body = json.dumps(
+        {"releases": {"9.9.9": [{"yanked": False, "packagetype": "bdist_wheel"}]}}
+    ).encode()
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert, key)
+
+    def handler(conn) -> None:
+        try:
+            tls = ctx.wrap_socket(conn, server_side=True)
+            if not _read_header(tls):
+                return
+            prefix = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/json\r\n"
+                + f"Content-Length: {len(body)}\r\n".encode()
+                + b"Connection: close\r\n\r\n"
+            )
+            tls.sendall(prefix + body)
+            tls.close()
+        except OSError:
+            pass
+
+    return _serve(handler)
+
+
+def _tunnel_to(header: bytes):
+    line = header.split(b"\r\n", 1)[0].decode()
+    target = line.split()[1]
+    host, _, port_s = target.rpartition(":")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    return line, socket.create_connection((host, int(port_s)), timeout=5)
+
+
+def _start_http_proxy(hits: list[str], *, auth: str | None = None) -> socket.socket:
+    def handler(conn) -> None:
+        remote = None
+        try:
+            header = _read_header(conn)
+            if not header:
+                return
+            if auth is not None and auth.encode() not in header:
+                conn.sendall(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n"
+                )
+                return
+            line, remote = _tunnel_to(header)
+            hits.append(line)
+            conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            _bridge(conn, remote)
+        except OSError:
+            pass
+        finally:
+            for item in (remote, conn):
+                if item is None:
+                    continue
+                try:
+                    item.close()
+                except OSError:
+                    pass
+
+    return _serve(handler)
+
+
+def _recvn(conn, size: int) -> bytes:
+    data = b""
+    while len(data) < size:
+        chunk = conn.recv(size - len(data))
+        if not chunk:
+            raise ConnectionError("closed")
+        data += chunk
+    return data
+
+
+def _start_socks(hits: list[str]) -> socket.socket:
+    def handler(conn) -> None:
+        remote = None
+        try:
+            version, nmethods = _recvn(conn, 2)
+            conn.recv(nmethods)
+            if version != 5:
+                hits.append(f"not-socks5:{version}")
+                return
+            conn.sendall(b"\x05\x00")
+            version, _cmd, _rsv, atyp = _recvn(conn, 4)
+            if atyp == 1:
+                host = socket.inet_ntoa(_recvn(conn, 4))
+            elif atyp == 3:
+                host = _recvn(conn, _recvn(conn, 1)[0]).decode()
+            elif atyp == 4:
+                host = socket.inet_ntop(socket.AF_INET6, _recvn(conn, 16))
+            else:
+                return
+            port = int.from_bytes(_recvn(conn, 2), "big")
+            hits.append(f"socks5 {host}:{port}")
+            remote = socket.create_connection((host, port), timeout=5)
+            conn.sendall(b"\x05\x00\x00\x01" + socket.inet_aton("0.0.0.0") + b"\x00\x00")
+            _bridge(conn, remote)
+        except OSError:
+            hits.append("socks-error")
+        finally:
+            for item in (remote, conn):
+                if item is None:
+                    continue
+                try:
+                    item.close()
+                except OSError:
+                    pass
+
+    return _serve(handler)
+
+
+def _start_https_proxy(cert: Path, key: Path, hits: list[str]) -> socket.socket:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert, key)
+
+    def handler(conn) -> None:
+        remote = None
+        try:
+            tls = ctx.wrap_socket(conn, server_side=True)
+            header = _read_header(tls)
+            line, remote = _tunnel_to(header)
+            hits.append(line)
+            tls.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            _bridge(tls, remote)
+        except OSError:
+            pass
+        finally:
+            for item in (remote, conn):
+                if item is None:
+                    continue
+                try:
+                    item.close()
+                except OSError:
+                    pass
+
+    return _serve(handler)
+
+
+def _use_origin(monkeypatch, origin: socket.socket, context: ssl.SSLContext | None) -> None:
+    port = origin.getsockname()[1]
+    monkeypatch.setattr(upgrade_mod, "PYPI_JSON_URL", f"https://127.0.0.1:{port}/pypi/snow-agent/json")
+    monkeypatch.setattr(upgrade_mod, "_PYPI_HOSTS", frozenset({"127.0.0.1"}))
+    if context is not None:
+        monkeypatch.setattr(upgrade_mod, "_client_context", lambda: context)
+
+
+def test_normalize_proxy_matches_curl_forms() -> None:
+    assert upgrade_mod._normalize_proxy("127.0.0.1:9", "https") == "http://127.0.0.1:9"
+    assert upgrade_mod._normalize_proxy("http://127.0.0.1:9", "socks") == "socks5://127.0.0.1:9"
+    assert upgrade_mod._normalize_proxy("socks5h://127.0.0.1:9", "all") == "socks5h://127.0.0.1:9"
+    assert upgrade_mod._normalize_proxy("proxy.example", "https") == "http://proxy.example:1080"
+    assert upgrade_mod._normalize_proxy("http://[::1]:9", "https") == "http://[::1]:9"
+
+
+def test_failure_reason_keeps_the_os_error_text() -> None:
+    err = urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+    text = upgrade_mod._failure_reason(err)
+    assert "Connection refused" in text
+    assert text != "URLError"
+
+
+def test_all_proxy_http_reads_pypi_json(clean_proxy, monkeypatch, tmp_path: Path) -> None:
+    cert, key = _make_cert(tmp_path)
+    origin = _start_origin(cert, key)
+    hits: list[str] = []
+    proxy = _start_http_proxy(hits)
+    monkeypatch.setenv("all_proxy", f"http://127.0.0.1:{proxy.getsockname()[1]}")
+    _use_origin(monkeypatch, origin, _trust(cert))
+    payload = fetch_pypi_payload()
+    assert "9.9.9" in payload["releases"]
+    assert hits and hits[0].startswith("CONNECT 127.0.0.1:")
+
+
+def test_schemeless_https_proxy_and_https_proxy_wins(
+    clean_proxy, monkeypatch, tmp_path: Path
+) -> None:
+    cert, key = _make_cert(tmp_path)
+    origin = _start_origin(cert, key)
+    hits: list[str] = []
+    proxy = _start_http_proxy(hits)
+    monkeypatch.setenv("https_proxy", f"127.0.0.1:{proxy.getsockname()[1]}")
+    monkeypatch.setenv("all_proxy", f"http://127.0.0.1:{_closed_port()}")
+    _use_origin(monkeypatch, origin, _trust(cert))
+    assert "9.9.9" in fetch_pypi_payload()["releases"]
+    assert hits and hits[0].startswith("CONNECT ")
+
+
+def test_http_proxy_alone_does_not_proxy_https(clean_proxy, monkeypatch, tmp_path: Path) -> None:
+    cert, key = _make_cert(tmp_path)
+    origin = _start_origin(cert, key)
+    monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{_closed_port()}")
+    _use_origin(monkeypatch, origin, _trust(cert))
+    assert "9.9.9" in fetch_pypi_payload()["releases"]
+
+
+def test_no_proxy_bypasses_all_proxy(clean_proxy, monkeypatch, tmp_path: Path) -> None:
+    cert, key = _make_cert(tmp_path)
+    origin = _start_origin(cert, key)
+    monkeypatch.setenv("all_proxy", f"http://127.0.0.1:{_closed_port()}")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    _use_origin(monkeypatch, origin, _trust(cert))
+    assert "9.9.9" in fetch_pypi_payload()["releases"]
+
+
+def test_all_proxy_socks5_reads_pypi_json(clean_proxy, monkeypatch, tmp_path: Path) -> None:
+    cert, key = _make_cert(tmp_path)
+    origin = _start_origin(cert, key)
+    hits: list[str] = []
+    proxy = _start_socks(hits)
+    monkeypatch.setenv("all_proxy", f"socks5://127.0.0.1:{proxy.getsockname()[1]}")
+    _use_origin(monkeypatch, origin, _trust(cert))
+    assert "9.9.9" in fetch_pypi_payload()["releases"]
+    assert any(item.startswith("socks5 127.0.0.1:") for item in hits)
+
+
+def test_system_proxy_without_env(clean_proxy, monkeypatch, tmp_path: Path) -> None:
+    cert, key = _make_cert(tmp_path)
+    origin = _start_origin(cert, key)
+    hits: list[str] = []
+    proxy = _start_http_proxy(hits)
+    port = proxy.getsockname()[1]
+    monkeypatch.setattr(upgrade_mod, "_proxy_map", lambda: {"https": f"127.0.0.1:{port}"})
+    _use_origin(monkeypatch, origin, _trust(cert))
+    assert "9.9.9" in fetch_pypi_payload()["releases"]
+    assert hits and hits[0].startswith("CONNECT ")
+
+
+def test_system_socks_proxy_uses_socks(clean_proxy, monkeypatch, tmp_path: Path) -> None:
+    cert, key = _make_cert(tmp_path)
+    origin = _start_origin(cert, key)
+    hits: list[str] = []
+    proxy = _start_socks(hits)
+    port = proxy.getsockname()[1]
+    monkeypatch.setattr(upgrade_mod, "_proxy_map", lambda: {"socks": f"http://127.0.0.1:{port}"})
+    _use_origin(monkeypatch, origin, _trust(cert))
+    assert "9.9.9" in fetch_pypi_payload()["releases"]
+    assert any(item.startswith("socks5 ") for item in hits)
+
+
+def test_https_scheme_proxy_tunnels_with_tls(clean_proxy, monkeypatch, tmp_path: Path) -> None:
+    cert, key = _make_cert(tmp_path)
+    origin = _start_origin(cert, key)
+    hits: list[str] = []
+    proxy = _start_https_proxy(cert, key, hits)
+    monkeypatch.setenv("https_proxy", f"https://127.0.0.1:{proxy.getsockname()[1]}")
+    _use_origin(monkeypatch, origin, _trust(cert))
+    assert "9.9.9" in fetch_pypi_payload()["releases"]
+    assert hits and hits[0].startswith("CONNECT ")
+
+
+def test_proxy_basic_auth_is_sent_and_not_echoed(clean_proxy, monkeypatch, tmp_path: Path) -> None:
+    cert, key = _make_cert(tmp_path)
+    origin = _start_origin(cert, key)
+    hits: list[str] = []
+    token = "Basic " + base64.b64encode(b"user:SECRETTOKEN").decode("ascii")
+    proxy = _start_http_proxy(hits, auth=token)
+    port = proxy.getsockname()[1]
+    monkeypatch.setenv("https_proxy", f"http://user:SECRETTOKEN@127.0.0.1:{port}")
+    _use_origin(monkeypatch, origin, _trust(cert))
+    payload = fetch_pypi_payload()
+    assert "9.9.9" in payload["releases"]
+    assert hits and "SECRETTOKEN" not in hits[0]
+
+
+def test_tls_verification_stays_enabled(clean_proxy, monkeypatch, tmp_path: Path) -> None:
+    cert, key = _make_cert(tmp_path)
+    origin = _start_origin(cert, key)
+    hits: list[str] = []
+    proxy = _start_http_proxy(hits)
+    monkeypatch.setenv("all_proxy", f"http://127.0.0.1:{proxy.getsockname()[1]}")
+    _use_origin(monkeypatch, origin, None)
+    with pytest.raises(SnowError) as caught:
+        fetch_pypi_payload()
+    assert caught.value.code == "upgrade_check_failed"
+    reason = caught.value.details["reason"]
+    assert reason != "URLError"
+    assert "CERTIFICATE" in reason or "certificate" in reason
+    assert hits and hits[0].startswith("CONNECT ")
+
+
+def test_proxy_connect_tries_the_next_address(clean_proxy, monkeypatch, tmp_path: Path) -> None:
+    cert, key = _make_cert(tmp_path)
+    origin = _start_origin(cert, key)
+    hits: list[str] = []
+    proxy = _start_http_proxy(hits)
+    proxy_port = proxy.getsockname()[1]
+    closed = _closed_port()
+    real_getaddrinfo = upgrade_mod.socket.getaddrinfo
+
+    def fake(host, port, *args, **kwargs):
+        if host == "proxy.test":
+            return [
+                (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", closed)),
+                (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port)),
+            ]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(upgrade_mod.socket, "getaddrinfo", fake)
+    monkeypatch.setenv("https_proxy", f"http://proxy.test:{proxy_port}")
+    _use_origin(monkeypatch, origin, _trust(cert))
+    assert "9.9.9" in fetch_pypi_payload()["releases"]
+    assert hits and hits[0].startswith("CONNECT ")

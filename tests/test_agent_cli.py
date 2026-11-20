@@ -1,7 +1,7 @@
 """CLI acceptance tests for the built-in agent commands (plan §1, §5).
 
-``agent run`` is exercised through two seams so no network and no real
-litellm import happens: ``snow_agent.core.agent_loop.build_adapter`` is
+``agent run`` is exercised through two seams so no network and no provider
+HTTP call happens: ``snow_agent.core.agent_loop.build_adapter`` is
 patched with a scripted adapter (the real loop and workspace tools still
 run), and ``snow_agent.core.services._build_session`` is patched with a
 scripted session for the failure/cancellation envelopes. Key material uses a
