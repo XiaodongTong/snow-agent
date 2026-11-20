@@ -51,7 +51,7 @@
 
 ## 安装
 
-已发布至 [PyPI](https://pypi.org/project/snow-agent/0.2.6/)，要求 Python >= 3.10；运行时依赖 `litellm-core`（模型协议调用）、`textual`（内置 Agent TUI）与 `PyYAML`（`models.yaml` 解析），分层帮助与能力发现仍离线可用。
+已发布至 [PyPI](https://pypi.org/project/snow-agent/0.2.7/)，要求 Python >= 3.10；运行时依赖 `litellm-core`（模型协议调用）、`textual`（内置 Agent TUI）与 `PyYAML`（`models.yaml` 解析），分层帮助与能力发现仍离线可用。
 
 
 ```bash
