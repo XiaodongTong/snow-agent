@@ -850,3 +850,49 @@ def missing_commit_report_resumes_same_session(harness: JsonlAgentHarness, tmp_p
     assert "missing committed report" in prompt_blocks(harness)[2]
     assert "Do not modify code" in prompt_blocks(harness)[2]
     assert len(final["commits"]) == 1
+
+
+FREE_PROMPT = "check each repo branch and write TEST-REPORT.md"
+
+
+def free_workflow_runs_prompt_without_commit(harness, tmp_path: Path) -> None:
+    """Free mode runs the prompt on a dirty tree and never commits.
+
+    Shared by codex and every JSONL target. The fake exits without reporting
+    so a mistaken commit round would either block or create a commit.
+    """
+    repo = make_repo(tmp_path / "repo")
+    baseline = git("rev-parse", "HEAD", cwd=repo)
+    (repo / "scratch.txt").write_text("unrelated local edit\n", encoding="utf-8")
+    harness.add_project(
+        repo,
+        implement_steps=["missing"],
+        commit_steps=["report"],
+        files=[],
+        changes=[],
+        validation=[],
+    )
+    result = harness.submit(repo, plan=FREE_PROMPT, workflow="free")
+    task_id = result["task_id"]
+    assert result["workflow"] == "free"
+    assert result["state"] == "queued"
+
+    final = harness.wait_for(task_id, "completed")
+    assert final["workflow"] == "free"
+    assert final["stage"] == "finalize"
+    assert final["commits"] == []
+    assert git("rev-parse", "HEAD", cwd=repo) == baseline
+    assert "scratch.txt" in git("status", "--porcelain", cwd=repo)
+
+    store = harness.store()
+    assert store.attempts_for(task_id, "commit") == []
+    assert store.steps_for(task_id, kind="commit_done") == []
+    assert store.steps_for(task_id, kind="commit_intent") == []
+    assert "commit" not in {step["stage"] for step in store.steps_for(task_id)}
+
+    blocks = prompt_blocks(harness)
+    assert len(blocks) == 1
+    assert FREE_PROMPT in blocks[0]
+    assert "Goal: Complete the plan" not in blocks[0]
+    assert "Goal: Review the current changes" not in blocks[0]
+    assert "--stage committed" not in blocks[0]

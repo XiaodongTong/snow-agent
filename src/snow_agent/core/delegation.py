@@ -31,6 +31,8 @@ from .task_store import (
 from .util import group_alive, process_alive, process_start_time
 
 WORKFLOW = "code-change"
+FREE_WORKFLOW = "free"
+WORKFLOWS = (WORKFLOW, FREE_WORKFLOW)
 STAGE_DEADLINE_S = 3600.0
 MAX_MISSING_REPORTS = 2
 REPORT_GRACE_S = 10.0
@@ -42,6 +44,15 @@ _STAGE_HINTS = {
     "commit": "The agent is reporting a commit message for Snow to commit.",
     "finalize": "Snow is verifying commits and workspace state before completion.",
 }
+_FREE_RUNNING_HINT = (
+    "The agent is running the submitted prompt. This free delegation does not"
+    " check the worktree or create a git commit."
+)
+
+
+def is_free_workflow(workflow: str | None) -> bool:
+    """True when the task is delegation only, with no commit pipeline."""
+    return workflow == FREE_WORKFLOW
 
 
 # ---- submission ---------------------------------------------------------------
@@ -82,12 +93,15 @@ def submit_task(
     effective_store = store or TaskStore()
     effective_store.init()
     effective_workflow = workflow or WORKFLOW
-    if effective_workflow != WORKFLOW:
+    if effective_workflow not in WORKFLOWS:
         raise SnowError(
             "unsupported_workflow",
-            f"Workflow {workflow!r} is not supported; the only built-in workflow"
-            f" is {WORKFLOW!r}.",
-            next_steps=("Omit --workflow to use the default code-change flow.",),
+            f"Workflow {effective_workflow!r} is not supported. Built-in workflows"
+            f" are {WORKFLOW!r} and {FREE_WORKFLOW!r}.",
+            next_steps=(
+                "Pass --workflow code-change for the implement-and-commit pipeline.",
+                "Pass --workflow free to hand the prompt to the agent without a commit.",
+            ),
         )
     agent_adapters.validate_agent_name(agent)
     effective_selection = selection or ModelSelection()
@@ -266,10 +280,19 @@ def _next_steps(task: dict[str, Any], blocked_by: str | None) -> list[str]:
             " resume first verifies the recorded facts."
         )
     elif task["state"] == "running":
-        steps.append(_STAGE_HINTS.get(task["stage"], "Task is running."))
+        if is_free_workflow(task.get("workflow")):
+            steps.append(_FREE_RUNNING_HINT)
+        else:
+            steps.append(_STAGE_HINTS.get(task["stage"], "Task is running."))
         steps.append("Poll this task again later; state is persisted server-side.")
     elif task["state"] == "completed":
-        steps.append("The task finished; its commits are recorded in the commits field.")
+        if is_free_workflow(task.get("workflow")):
+            steps.append(
+                "The free delegation finished. Snow did not create a git commit;"
+                " any file the agent wrote is the output the prompt asked for."
+            )
+        else:
+            steps.append("The task finished; its commits are recorded in the commits field.")
     elif (
         task["state"] == "cancelled"
         and task.get("stage") == "preflight"
@@ -583,6 +606,96 @@ def _recover_worktree_not_clean(task: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _verify_free_task(task: dict[str, Any], *, store: TaskStore) -> dict[str, Any]:
+    """Recovery for a free delegation. Never selects the commit stage.
+
+    A free task hands the prompt to the agent and finishes when that process
+    exits successfully. Crash recovery re-runs or re-attaches that round; it
+    does not promote the task into the code-change commit pipeline.
+    """
+    stage = task["stage"]
+    if stage == "validate":
+        stage = "implement"
+    if stage == "commit":
+        return {
+            "action": "requeue",
+            "stage": "finalize",
+            "reason": "free workflow does not commit",
+        }
+    if stage not in STAGES:
+        return {"action": "blocked", "reason": f"unknown stage {stage!r}"}
+
+    if task["state"] == "running":
+        if process_alive(task.get("worker_pid"), task.get("worker_started_at")):
+            return {"action": "hold", "reason": "worker process is alive"}
+        attempt, agent_alive = attempt_agent_alive(store, task)
+        if agent_alive and attempt is not None:
+            resume_stage = "implement" if stage in ("commit", "finalize") else stage
+            return {
+                "action": "requeue",
+                "stage": resume_stage,
+                "reason": "worker died while the agent is still running; the next"
+                " worker re-attaches and observes the same round",
+            }
+        if stage == "finalize":
+            return {
+                "action": "requeue",
+                "stage": "finalize",
+                "reason": "free workflow finishes without a commit",
+            }
+        if stage == "preflight":
+            return {
+                "action": "requeue",
+                "stage": "preflight",
+                "reason": "free preflight does not check the worktree",
+            }
+        return {
+            "action": "requeue",
+            "stage": "implement",
+            "reason": "free workflow runs the prompt again; it does not commit",
+        }
+
+    if task.get("cancel_requested"):
+        return {
+            "action": "requeue",
+            "stage": "finalize" if stage == "commit" else stage,
+            "reason": "cancellation finish for a free delegation",
+        }
+    attempt, agent_alive = attempt_agent_alive(store, task)
+    if agent_alive and attempt is not None:
+        return {
+            "action": "blocked",
+            "reason": "agent_process_alive",
+            "detail": {"agent_pid": attempt.get("agent_pid")},
+            "next_steps": (
+                "Wait for the agent process to exit or stop it yourself, then"
+                " resume again for verification.",
+            ),
+        }
+    blocked_pgid = _blocked_pgid(task)
+    if blocked_pgid is not None and group_alive(blocked_pgid):
+        return {
+            "action": "blocked",
+            "reason": "agent_process_alive",
+            "detail": {"pgid": blocked_pgid},
+            "next_steps": (
+                "Wait for the agent process group to exit or stop it yourself,"
+                " then resume again for verification.",
+            ),
+        }
+    if stage == "finalize":
+        return {
+            "action": "requeue",
+            "stage": "finalize",
+            "reason": "free workflow finishes without a commit",
+        }
+    return {
+        "action": "requeue",
+        "stage": "implement" if stage != "preflight" else "preflight",
+        "reason": "resume the free delegation; Snow does not commit",
+    }
+
+
 def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict[str, Any]:
     """The recovery decision table for one task.
 
@@ -591,6 +704,8 @@ def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict
     ``blocked`` (needs human verification first).
     """
     effective_store = store or TaskStore()
+    if is_free_workflow(task.get("workflow")):
+        return _verify_free_task(task, store=effective_store)
     task_id = task["task_id"]
     stage = task["stage"]
     if stage == "validate":

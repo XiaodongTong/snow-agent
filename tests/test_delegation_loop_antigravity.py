@@ -112,3 +112,7 @@ def test_invalid_implementation_report_corrected_in_same_round(harness, tmp_path
 
 def test_missing_commit_report_resumes_same_session(harness, tmp_path: Path) -> None:
     matrix.missing_commit_report_resumes_same_session(harness, tmp_path)
+
+
+def test_free_workflow_runs_prompt_without_commit(harness, tmp_path: Path) -> None:
+    matrix.free_workflow_runs_prompt_without_commit(harness, tmp_path)
