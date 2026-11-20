@@ -290,7 +290,12 @@ UPGRADE = _leaf(
         "this command. pip installs use this interpreter's pip; pipx and uv tool "
         "installs use that tool's upgrade command. An editable checkout, a local "
         "or VCS install, and a one-shot uvx run are left unchanged. --check only "
-        "reports the comparison. snow and snow-agent are the same command."
+        "reports the comparison. snow and snow-agent are the same command. "
+        "The version check follows curl's proxy environment: https_proxy if set, "
+        "otherwise all_proxy, skipping hosts in no_proxy. When none of those "
+        "variables are set, it uses the operating-system proxy. TLS verification "
+        "stays enabled. upgrade_check_failed details.reason is the underlying "
+        "error with URL userinfo removed."
     ),
     options=(
         _flag("--check", "Report the latest PyPI release and do not install anything."),

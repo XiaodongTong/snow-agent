@@ -23,7 +23,8 @@ snow upgrade --check --json
 ```
 
 - `pip` 安装使用当前解释器的 `python -m pip install --upgrade snow-agent`（用户目录安装加 `--user`；解释器被标记为外部管理时加 `--break-system-packages`）。`pipx` 安装执行 `pipx upgrade snow-agent`。`uv tool` 安装执行 `uv tool upgrade snow-agent`。
-- 版本检查只访问 `https://pypi.org/pypi/snow-agent/json`，不接受包名、版本号或索引 URL，也不使用 sudo。
+- 版本检查只访问 `https://pypi.org/pypi/snow-agent/json`，不接受包名、版本号或索引 URL，也不使用 sudo。代理与 curl 相同：已设置时用 `https_proxy`/`HTTPS_PROXY`，否则用 `all_proxy`/`ALL_PROXY`；`no_proxy`/`NO_PROXY` 命中的主机直连。这些变量都没有时使用系统代理（macOS 系统配置、Windows Internet 设置）。代理 URL 可以是 `http`、`https`、`socks4`、`socks4a`、`socks5` 或 `socks5h`，没有写明协议时按 HTTP 代理。TLS 证书校验保持开启。
+- 读不到 PyPI 时错误码是 `upgrade_check_failed`。`details.reason` 是底层失败原因（证书错误、连接被拒绝、隧道状态行等），URL 里的用户名和密码会去掉，不只给出异常类名。
 - 源码 editable、本地路径或 VCS 安装不会被 PyPI 包覆盖。`uvx` / `uv tool run` 没有持久安装；发现新版本时返回 `upgrade_ephemeral`，下一步是 `uvx --refresh snow-agent`，或先 `uv tool install snow-agent`。
 - 安装成功后当前进程仍是旧版本，需要新开一条命令。daemon 正在运行时，先 `daemon stop` 再 `daemon start`，调度器才会用新代码；已经在跑的 Worker 会把当前轮次跑完。
 - `--json` 成功对象包含 `version`、`latest_version`、`installed_version`、`update_available`、`updated`、`installer`、`can_upgrade`、`blocker`、`checked_only`、`restart_required`、`daemon_running`、`next_steps`。有新版本但不能自动替换时，`--check` 仍成功退出，`can_upgrade` 为 false，`blocker` 为 `upgrade_editable`、`upgrade_unmanaged`、`upgrade_ephemeral`、`upgrade_not_installed` 或 `upgrade_tool_missing`。
