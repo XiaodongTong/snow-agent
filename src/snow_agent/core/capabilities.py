@@ -1028,8 +1028,14 @@ TASK_RESUME = _leaf(
     details=(
         "Resume first re-verifies recorded facts (processes, reports, git), then"
         " continues from the confirmed stage in the same native session. It never"
-        " restarts completed work, never resubmits commits and cannot resume a"
-        " completed/cancelled task."
+        " restarts completed work and never resubmits commits. It cannot resume a"
+        " completed task, or a cancelled task other than a preflight stop recorded"
+        " as worktree_not_clean. That stop stays blocked while a repository"
+        " worktree is dirty (Snow does not reset or clean it). Once every"
+        " worktree is clean, the daemon continues a blocked task on its own, and"
+        " resume continues it as well — including when that preflight stop was"
+        " cancelled. While the worktree is still dirty, resume returns"
+        " resume_not_ready."
     ),
     arguments=(ArgDecl(name="TASK_ID", help="Task id."),),
     options=(

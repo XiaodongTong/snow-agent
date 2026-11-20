@@ -3,7 +3,8 @@ commits and finalization checks.
 
 All git access goes through explicit argv (never a shell). Snow never runs
 reset/clean/stash/push/amend; workspaces with unowned changes are blocked,
-not cleaned.
+not cleaned. That preflight block is not terminal: the daemon continues the
+same task once every managed worktree is clean, and ``task resume`` does too.
 """
 
 from __future__ import annotations
@@ -214,19 +215,41 @@ def heal_common_dir(repo: dict[str, Any]) -> dict[str, Any]:
     return updated
 
 
+def uncommitted_status(repo_path: Path) -> str:
+    """Porcelain status of one repository. Read-only: never reset, clean, or stash."""
+    return run_git(repo_path, "status", "--porcelain").strip()
+
+
+def dirty_worktrees(root: Path) -> list[dict[str, str]]:
+    """Repositories under ``root`` that still have uncommitted changes.
+
+    Read-only. Used to decide whether a ``worktree_not_clean`` preflight block
+    has cleared. Does not reset, clean, stash, or otherwise modify the workspace.
+    """
+    dirty: list[dict[str, str]] = []
+    for repo in discover_repos(root):
+        status = uncommitted_status(Path(repo.repo_path))
+        if status:
+            dirty.append({"repo": repo.repo_path, "status": status[-2000:]})
+    return dirty
+
+
 def preflight_repo(repo: RepoInfo) -> None:
     """Reject unowned changes and in-progress git operations."""
     repo_path = Path(repo.repo_path)
-    status = run_git(repo_path, "status", "--porcelain")
-    if status.strip():
+    status = uncommitted_status(repo_path)
+    if status:
         raise SnowError(
             "worktree_not_clean",
             f"Repository {repo.repo_path!r} has uncommitted changes.",
             next_steps=(
-                "Commit or stash them yourself, then submit or resume the task;"
-                " Snow never resets or cleans a workspace.",
+                "The task stays blocked, not cancelled. Commit or stash the"
+                " changes yourself; Snow never resets or cleans a workspace."
+                " Once every repository worktree is clean, the daemon continues"
+                " the task automatically, and 'snow-agent task resume TASK_ID'"
+                " continues it as well.",
             ),
-            details={"status": status.strip()[-2000:]},
+            details={"status": status[-2000:]},
         )
     git_dir = Path(repo.git_dir)
     for marker in _IN_PROGRESS_MARKERS:

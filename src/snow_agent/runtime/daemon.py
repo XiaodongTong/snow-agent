@@ -1,10 +1,12 @@
 """Task daemon: single-instance scheduler for the delegation queue.
 
 The daemon owns no task truth - SQLite does. Each tick it re-verifies tasks
-whose worker died, then spawns one worker process per eligible queued task
-(workers enforce the project FIFO and repository locks themselves at claim
-time). Stopping the daemon stops scheduling only; running workers keep their
-locks and finish their rounds.
+whose worker died, rechecks transient blocks (``agent_processes_alive`` and
+``worktree_not_clean``), then spawns one worker process per eligible queued
+task (workers enforce the project FIFO and repository locks themselves at
+claim time). A dirty worktree stays blocked and is not cleaned; once it is
+clean the same task is requeued at preflight. Stopping the daemon stops
+scheduling only; running workers keep their locks and finish their rounds.
 """
 
 from __future__ import annotations
@@ -212,6 +214,10 @@ def _apply_recovery(store: TaskStore, task: dict[str, Any], verdict: dict[str, A
     )
     if action == "requeue":
         store.requeue_task(task["task_id"], stage=verdict.get("stage", task["stage"]))
+        if task.get("blocked_reason") == "worktree_not_clean":
+            store.update_task(
+                task["task_id"], blocked_reason=None, blocked_detail=None
+            )
     elif action == "blocked":
         store.set_blocked(
             task["task_id"], verdict.get("reason", "unknown"), verdict.get("detail")
@@ -227,10 +233,16 @@ def _recover_dead_workers(store: TaskStore) -> None:
         if process_alive(task.get("worker_pid"), task.get("worker_started_at")):
             continue
         _apply_recovery(store, task, delegation.verify_task(task, store=store))
-    # Soft-block while a task process group lingers after the CLI exits: once
-    # the group is gone, re-verify and continue (e.g. committed → finalize).
+    # Transient blocks the daemon rechecks itself:
+    # - agent_processes_alive: once the group is gone, continue (e.g. committed → finalize)
+    # - worktree_not_clean: once every managed worktree is clean, retry preflight.
+    #   An explicit cancel is left for `task resume` and is not auto-continued.
+    # Neither path resets, cleans, or stashes the workspace.
     for task in store.blocked_tasks():
-        if task.get("blocked_reason") != "agent_processes_alive":
+        reason = task.get("blocked_reason")
+        if reason == "worktree_not_clean" and task.get("cancel_requested"):
+            continue
+        if reason not in ("agent_processes_alive", "worktree_not_clean"):
             continue
         _apply_recovery(store, task, delegation.verify_task(task, store=store))
 

@@ -19,10 +19,14 @@ import subprocess
 import sys
 import time
 
+import pytest
+
 import test_delegation_loop as loop
 from snow_agent.core import delegation, services, task_git
+from snow_agent.core.errors import SnowError
 from snow_agent.core.task_store import TaskStore, sha256_hex
 from snow_agent.core.util import process_alive, process_start_time
+from snow_agent.runtime import daemon as task_daemon
 from test_delegation_loop import git, make_repo
 
 harness = loop.harness  # reuse the delegation harness fixture verbatim
@@ -574,6 +578,187 @@ def test_verify_task_holds_on_blocked_pgid(snow_config) -> None:
         if child.poll() is None:
             os.killpg(child.pid, signal.SIGKILL)
             child.wait(timeout=5)
+
+
+def _dirty_nested_checkout(tmp_path):
+    """Parent repo plus an ignored nested repo with one tracked modification.
+
+    The nested checkout is not a submodule. Parent status stays clean so the
+    only ``worktree_not_clean`` hit is the nested ``M src/config.py``.
+    """
+    parent = make_repo(tmp_path / "meishiagents")
+    (parent / ".gitignore").write_text(
+        "hermes-channel-meishiagents/\n", encoding="utf-8"
+    )
+    git("add", "-A", cwd=parent)
+    git("commit", "-q", "-m", "ignore nested checkout", cwd=parent)
+    nested = make_repo(parent / "hermes-channel-meishiagents")
+    (nested / "src").mkdir()
+    config = nested / "src" / "config.py"
+    config.write_text("VALUE = 1\n", encoding="utf-8")
+    git("add", "-A", cwd=nested)
+    git("commit", "-q", "-m", "config", cwd=nested)
+    config.write_text("VALUE = 2\n", encoding="utf-8")
+    return parent, nested, config
+
+
+def _block_on_dirty_worktree(store: TaskStore, project) -> str:
+    task_id = _queued_task(store, str(project.resolve()))
+    store.update_task(
+        task_id,
+        state="blocked",
+        stage="preflight",
+        blocked_reason="worktree_not_clean",
+        blocked_detail=json.dumps({"message": "nested worktree is dirty"}),
+    )
+    return task_id
+
+
+def test_worktree_not_clean_stays_blocked_until_clean_then_resume_and_daemon(
+    snow_config, tmp_path
+) -> None:
+    """Dirty nested worktree is not terminal, and Snow does not edit the file.
+
+    While dirty, verify and resume refuse. The daemon leaves the task blocked.
+    Once the user restores the file, the daemon requeues preflight, and a
+    cancelled preflight stop of the same reason can still be resumed.
+    """
+    parent, nested, config = _dirty_nested_checkout(tmp_path)
+    store = TaskStore()
+    store.init()
+    task_id = _block_on_dirty_worktree(store, parent)
+
+    held = delegation.verify_task(store.get_task(task_id), store=store)
+    assert held["action"] == "blocked"
+    assert held["reason"] == "worktree_not_clean"
+    dirty_repos = [item["repo"] for item in held["detail"]["repos"]]
+    assert any(repo.endswith("hermes-channel-meishiagents") for repo in dirty_repos)
+    with pytest.raises(SnowError) as err:
+        delegation.resume_task(task_id, store=store)
+    assert err.value.code == "resume_not_ready"
+    assert config.read_text(encoding="utf-8") == "VALUE = 2\n"
+    assert git("status", "--porcelain", cwd=nested) != ""
+    assert store.get_task(task_id)["state"] == "blocked"
+
+    task_daemon._recover_dead_workers(store)
+    assert store.get_task(task_id)["state"] == "blocked"
+    assert config.read_text(encoding="utf-8") == "VALUE = 2\n"
+
+    # An explicit cancel must not auto-start, and must not be a dead end.
+    store.update_task(task_id, cancel_requested=1)
+    git("checkout", "--", "src/config.py", cwd=nested)
+    assert git("status", "--porcelain", cwd=nested) == ""
+    assert git("status", "--porcelain", cwd=parent) == ""
+    task_daemon._recover_dead_workers(store)
+    assert store.get_task(task_id)["state"] == "blocked"
+    assert store.get_task(task_id)["cancel_requested"] is True
+
+    store.update_task(task_id, state="cancelled")
+    config.write_text("VALUE = 2\n", encoding="utf-8")
+    with pytest.raises(SnowError) as err:
+        delegation.resume_task(task_id, store=store)
+    assert err.value.code == "resume_not_ready"
+    still = store.get_task(task_id)
+    assert still["state"] == "cancelled"
+    assert still["cancel_requested"] is True
+    assert config.read_text(encoding="utf-8") == "VALUE = 2\n"
+
+    git("checkout", "--", "src/config.py", cwd=nested)
+    resumed = delegation.resume_task(task_id, store=store)
+    assert resumed["state"] == "queued"
+    assert resumed["stage"] == "preflight"
+    recovered = store.get_task(task_id)
+    assert recovered["state"] == "queued"
+    assert recovered["cancel_requested"] is False
+    assert recovered["blocked_reason"] is None
+    assert config.read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+def test_dirty_nested_worktree_auto_recovers_without_resume(
+    harness: loop.Harness, tmp_path
+) -> None:
+    """Preflight blocks on a dirty nested repo, then continues once it is clean."""
+    parent, nested, config = _dirty_nested_checkout(tmp_path)
+    harness.add_project(
+        parent,
+        files=[],
+        changes=[],
+        no_change=True,
+        validation=[
+            {"repo": str(parent), "argv": [sys.executable, "-c", "print('ok')"]}
+        ],
+    )
+    task_id = harness.submit(parent)["task_id"]
+    blocked = harness.wait_for(task_id, "blocked", timeout_s=60)
+    assert blocked["state"] == "blocked"
+    assert blocked["error"]["code"] == "worktree_not_clean"
+    assert "hermes-channel-meishiagents" in blocked["error"]["message"]
+    steps = " ".join(blocked["next_steps"])
+    assert "task resume" in steps
+    assert "daemon" in steps
+    time.sleep(3)
+    still = harness.show(task_id)
+    assert still["state"] == "blocked"
+    assert still["error"]["code"] == "worktree_not_clean"
+    assert config.read_text(encoding="utf-8") == "VALUE = 2\n"
+    assert git("status", "--porcelain", cwd=nested) != ""
+
+    git("checkout", "--", "src/config.py", cwd=nested)
+    final = harness.wait_for(task_id, "completed", timeout_s=120)
+    assert final["error"] is None
+    assert final["commits"]
+    assert all(item.get("no_change") for item in final["commits"])
+    assert config.read_text(encoding="utf-8") == "VALUE = 1\n"
+    assert git("status", "--porcelain", cwd=parent) == ""
+    assert git("status", "--porcelain", cwd=nested) == ""
+
+
+def test_dirty_nested_worktree_resume_continues_when_daemon_is_stopped(
+    harness: loop.Harness, tmp_path
+) -> None:
+    """Manual resume is a real continuation, including after the task was cancelled."""
+    parent, nested, config = _dirty_nested_checkout(tmp_path)
+    harness.add_project(
+        parent,
+        files=[],
+        changes=[],
+        no_change=True,
+        validation=[
+            {"repo": str(parent), "argv": [sys.executable, "-c", "print('ok')"]}
+        ],
+    )
+    task_id = harness.submit(parent)["task_id"]
+    blocked = harness.wait_for(task_id, "blocked", timeout_s=60)
+    assert blocked["error"]["code"] == "worktree_not_clean"
+    harness.stop_daemon()
+
+    with pytest.raises(SnowError) as err:
+        services.resume_delegation(task_id)
+    assert err.value.code == "resume_not_ready"
+    assert config.read_text(encoding="utf-8") == "VALUE = 2\n"
+
+    services.cancel_delegation(task_id)
+    store = harness.store()
+    # No live worker: cancel only records intent. Finish it the way a later
+    # resume used to, leaving a cancelled preflight stop with the same reason.
+    store.update_task(task_id, state="cancelled")
+    assert store.get_task(task_id)["blocked_reason"] == "worktree_not_clean"
+    with pytest.raises(SnowError) as err:
+        services.resume_delegation(task_id)
+    assert err.value.code == "resume_not_ready"
+    assert store.get_task(task_id)["state"] == "cancelled"
+    assert config.read_text(encoding="utf-8") == "VALUE = 2\n"
+
+    git("checkout", "--", "src/config.py", cwd=nested)
+    resumed = services.resume_delegation(task_id)
+    assert resumed["state"] == "queued"
+    assert resumed["stage"] == "preflight"
+    assert store.get_task(task_id)["cancel_requested"] is False
+    harness.start_daemon()
+    final = harness.wait_for(task_id, "completed", timeout_s=120)
+    assert final["error"] is None
+    assert all(item.get("no_change") for item in final["commits"])
+    assert config.read_text(encoding="utf-8") == "VALUE = 1\n"
 
 
 # ---- late (迟报) reports ---------------------------------------------------------
