@@ -1,0 +1,1223 @@
+"""Offline tests for the built-in agent loop and its model adapters.
+
+Loop tests run :class:`AgentSession` against a scripted fake adapter, so no
+network and no real litellm import happens. OpenAI adapter tests drive the
+real adapter with a fake litellm module patched over the
+:func:`snow_agent.core.model_adapter.import_litellm` seam; Anthropic adapter
+tests patch the
+:func:`snow_agent.core.model_adapter._anthropic_async_client` seam with an
+``httpx.AsyncClient`` on a ``MockTransport`` that records every request and
+serves canned SSE byte streams or non-2xx responses. Async code is driven
+with ``asyncio.run`` because the project tests run on plain pytest without
+an asyncio plugin.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from snow_agent.core import agent_loop, model_adapter
+from snow_agent.core.agent_loop import (
+    AgentSession,
+    LoopLimits,
+    TextDelta,
+    ToolCallFinished,
+    ToolCallStarted,
+    TurnCancelled,
+    TurnFailed,
+    TurnFinished,
+)
+from snow_agent.core.agent_models import ModelEntry
+from snow_agent.core.agent_tools import WorkspaceTools
+from snow_agent.core.errors import SnowError
+from snow_agent.core.model_adapter import (
+    ANTHROPIC_MAX_TOKENS,
+    AssistantDone,
+    StreamDone,
+    ToolCallInvalid,
+)
+from snow_agent.core.model_adapter import (
+    TextDelta as AdapterTextDelta,
+)
+from snow_agent.core.model_adapter import (
+    ToolCall as AdapterToolCall,
+)
+
+OPENAI_ENTRY = ModelEntry(
+    id="gpt-6-luna",
+    provider="openai",
+    protocol="openai",
+    base_url="https://api.example.com/v1",
+    model="gpt-6-luna",
+    api_key_path=Path("/cfg/k.env"),
+)
+
+ANTHROPIC_ENTRY = ModelEntry(
+    id="MiniMax-M3.1-flash",
+    provider="minimax",
+    protocol="anthropic",
+    base_url="https://api.minimaxi.com/anthropic",
+    model="MiniMax-M3.1-flash",
+    api_key_path=Path("/cfg/m.env"),
+)
+
+
+# ---- shared helpers -------------------------------------------------------------
+
+
+class FakeProviderError(Exception):
+    """A provider exception carrying a litellm-style ``status_code``."""
+
+    def __init__(self, status_code: int) -> None:
+        super().__init__("provider failure")
+        self.status_code = status_code
+
+
+class FakeStream:
+    """Async-iterable scripted response; records whether it was closed."""
+
+    def __init__(self, chunks: list[Any]) -> None:
+        self.closed = False
+        self._chunks = list(chunks)
+
+    def __aiter__(self) -> FakeStream:
+        return self
+
+    async def __anext__(self) -> Any:
+        if not self._chunks:
+            raise StopAsyncIteration
+        return self._chunks.pop(0)
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class FakeLitellm:
+    """Fake litellm module for the OpenAI adapter: records call kwargs."""
+
+    def __init__(self) -> None:
+        self.acompletion_calls: list[dict[str, Any]] = []
+        self.acompletion_responses: list[Any] = []
+
+    async def acompletion(self, **kwargs: Any) -> Any:
+        self.acompletion_calls.append(dict(kwargs))
+        item = self.acompletion_responses.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+
+async def _async_chunks(chunks: list[bytes]) -> AsyncIterator[bytes]:
+    """Serve canned byte chunks as an async stream.
+
+    An ``httpx.AsyncClient`` only iterates responses backed by an async byte
+    stream, so scripted 200 responses are wrapped in an async generator.
+    """
+    for chunk in chunks:
+        yield chunk
+
+
+class FakeAnthropicHttp:
+    """Scripted httpx transport for the Anthropic adapter.
+
+    Install over the ``_anthropic_async_client`` seam, then append one
+    script item per request: a list of byte chunks serves one streamed 200
+    response, a ``(status, body_bytes)`` tuple serves a non-2xx response,
+    and a ``BaseException`` raises from the transport (connect/timeout
+    simulation). Every request is recorded for assertions.
+    """
+
+    def __init__(self) -> None:
+        self.requests: list[Any] = []
+        self.responses: list[Any] = []
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> FakeAnthropicHttp:
+        transport = httpx.MockTransport(self)
+
+        def factory() -> httpx.AsyncClient:
+            return httpx.AsyncClient(transport=transport)
+
+        monkeypatch.setattr(model_adapter, "_anthropic_async_client", factory)
+        return self
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        item = self.responses.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        if isinstance(item, tuple):
+            status, body = item
+            return httpx.Response(status, content=body)
+        return httpx.Response(200, content=_async_chunks(item))
+
+
+def _assistant(text: str | None = None, tool_calls: list[dict] | None = None) -> dict:
+    """OpenAI-style assistant message."""
+    return {"role": "assistant", "content": text, "tool_calls": tool_calls}
+
+
+def _assistant_message_for(call: AdapterToolCall) -> dict:
+    """OpenAI-style assistant message echoing one tool call verbatim."""
+    return {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": call.call_id,
+                "type": "function",
+                "function": {"name": call.name, "arguments": json.dumps(call.arguments)},
+            }
+        ],
+    }
+
+
+def _assistant_message_for_many(calls: list[AdapterToolCall]) -> dict:
+    """OpenAI-style assistant message echoing several tool calls verbatim."""
+    return {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": call.call_id,
+                "type": "function",
+                "function": {"name": call.name, "arguments": json.dumps(call.arguments)},
+            }
+            for call in calls
+        ],
+    }
+
+
+def _tool_request(call: AdapterToolCall, *more: AdapterToolCall) -> list[Any]:
+    """One scripted request: complete tool calls plus their assistant message."""
+    calls = [call, *more]
+    return list(calls) + [AssistantDone(_assistant_message_for_many(calls))]
+
+
+def _final(text: str) -> list[Any]:
+    """One scripted request that answers with final text."""
+    return [AdapterTextDelta(text), AssistantDone(_assistant(text=text)), StreamDone()]
+
+
+class FakeAdapter:
+    """Scripted adapter matching the ModelAdapter surface for loop tests."""
+
+    def __init__(self, script: list[Any]) -> None:
+        self.script = list(script)
+        self.requests: list[dict[str, Any]] = []
+        self.closed_streams = 0
+
+    async def stream(
+        self, history: list[dict], tools: list[dict], api_key: str
+    ) -> Any:
+        self.requests.append(
+            {
+                "history": [dict(message) for message in history],
+                "tools": [dict(tool) for tool in tools],
+                "api_key": api_key,
+            }
+        )
+        try:
+            item = self.script.pop(0) if self.script else []
+            if isinstance(item, BaseException):
+                raise item
+            if callable(item):
+                gen = item()
+                try:
+                    async for event in gen:
+                        yield event
+                finally:
+                    await gen.aclose()
+                return
+            for event in item:
+                yield event
+        finally:
+            self.closed_streams += 1
+
+    def user_message(self, text: str) -> dict[str, Any]:
+        return {"role": "user", "content": text}
+
+    def tool_results_message(
+        self, calls: list[Any], results: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        return [
+            {
+                "role": "tool",
+                "tool_call_id": call.call_id,
+                "content": json.dumps(result),
+            }
+            for call, result in zip(calls, results, strict=True)
+        ]
+
+
+def _make_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    script: list[Any],
+    *,
+    entry: ModelEntry | None = None,
+    limits: LoopLimits | None = None,
+) -> tuple[AgentSession, FakeAdapter, WorkspaceTools]:
+    entry = entry if entry is not None else OPENAI_ENTRY
+    fake = FakeAdapter(script)
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry: fake)
+    tools = WorkspaceTools(tmp_path)
+    session = AgentSession(entry, tools, limits=limits)
+    return session, fake, tools
+
+
+def _collect(session: AgentSession, task: str = "task", key: str = "key-1") -> list:
+    async def drive() -> list:
+        events = []
+        async for event in session.run_turn(task, key):
+            events.append(event)
+        return events
+
+    return asyncio.run(drive())
+
+
+def _sse(payload: dict[str, Any]) -> bytes:
+    """One native Anthropic SSE frame."""
+    return f"event: {payload['type']}\ndata: {json.dumps(payload)}\n\n".encode()
+
+
+def _glob_call(call_id: str, pattern: str = "notes/*.md") -> AdapterToolCall:
+    return AdapterToolCall(call_id=call_id, name="Glob", arguments={"pattern": pattern})
+
+
+# ---- loop tests -------------------------------------------------------------------
+
+
+def test_text_streaming_reemitted_and_turn_finished(tmp_path, monkeypatch):
+    session, _fake, _tools = _make_session(tmp_path, monkeypatch, [_final("Hello")])
+    events = _collect(session)
+    assert [type(event) for event in events] == [TextDelta, TurnFinished]
+    assert events[0].text == "Hello"
+    assert events[1].reply == "Hello"
+    assert events[1].created_files == ()
+    assert session.history_len == 2  # user message + assistant message
+
+
+def test_tool_call_happy_path_glob_then_write(tmp_path, monkeypatch):
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes" / "a.md").write_text("delayed", encoding="utf-8")
+    (tmp_path / "out").mkdir()
+    glob_call = _glob_call("call_1")
+    write_call = AdapterToolCall(
+        call_id="call_2",
+        name="Write",
+        arguments={"path": "out/result.md", "content": "delayed"},
+    )
+    script = [
+        _tool_request(glob_call),
+        _tool_request(write_call),
+        _final("written"),
+    ]
+    session, fake, _tools = _make_session(tmp_path, monkeypatch, script)
+    events = _collect(session)
+    assert [type(event) for event in events] == [
+        ToolCallStarted,
+        ToolCallFinished,
+        ToolCallStarted,
+        ToolCallFinished,
+        TextDelta,
+        TurnFinished,
+    ]
+    assert events[1].ok is True
+    assert events[3].ok is True
+    assert events[5].reply == "written"
+    assert events[5].created_files == ("out/result.md",)
+    assert (tmp_path / "out" / "result.md").read_text(encoding="utf-8") == "delayed"
+    # Second request history: user, assistant(tool_calls), paired tool result.
+    second = fake.requests[1]["history"]
+    assert [message["role"] for message in second] == ["user", "assistant", "tool"]
+    result = json.loads(second[2]["content"])
+    assert result["ok"] is True
+    assert result["data"]["paths"] == ["notes/a.md"]
+
+
+def test_multiple_calls_in_one_batch_paired_in_order(tmp_path, monkeypatch):
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes" / "a.md").write_text("hello", encoding="utf-8")
+    glob_call = _glob_call("call_a")
+    grep_call = AdapterToolCall(
+        call_id="call_b",
+        name="Grep",
+        arguments={"query": "hello", "pattern": "notes/*.md"},
+    )
+    script = [_tool_request(glob_call, grep_call), _final("ok")]
+    session, fake, _tools = _make_session(tmp_path, monkeypatch, script)
+    events = _collect(session)
+    started = [event for event in events if isinstance(event, ToolCallStarted)]
+    finished = [event for event in events if isinstance(event, ToolCallFinished)]
+    assert [(event.name, event.call_id) for event in started] == [
+        ("Glob", "call_a"),
+        ("Grep", "call_b"),
+    ]
+    assert [(event.name, event.call_id) for event in finished] == [
+        ("Glob", "call_a"),
+        ("Grep", "call_b"),
+    ]
+    history = fake.requests[1]["history"]
+    tool_messages = [message for message in history if message["role"] == "tool"]
+    assert [message["tool_call_id"] for message in tool_messages] == [
+        "call_a",
+        "call_b",
+    ]
+    assert all(json.loads(message["content"])["ok"] for message in tool_messages)
+
+
+def test_tool_failure_returned_to_model_then_success(tmp_path, monkeypatch):
+    read_call = AdapterToolCall(
+        call_id="call_1", name="Read", arguments={"path": "missing.md"}
+    )
+    write_call = AdapterToolCall(
+        call_id="call_2",
+        name="Write",
+        arguments={"path": "recovered.md", "content": "data"},
+    )
+    script = [
+        _tool_request(read_call),
+        _tool_request(write_call),
+        _final("recovered"),
+    ]
+    session, fake, _tools = _make_session(tmp_path, monkeypatch, script)
+    events = _collect(session)
+    finished = [event for event in events if isinstance(event, ToolCallFinished)]
+    assert finished[0].ok is False
+    assert finished[0].error_code == "not_found"
+    assert finished[1].ok is True
+    result = json.loads(fake.requests[1]["history"][2]["content"])
+    assert result["ok"] is False
+    assert result["error"]["code"] == "not_found"
+    assert events[-1] == TurnFinished("recovered", ("recovered.md",))
+
+
+def test_invalid_json_args_never_executed_and_paired(tmp_path, monkeypatch):
+    invalid = ToolCallInvalid(call_id="call_1", name="Write", raw_args="{bad json")
+    message = _assistant(
+        tool_calls=[
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "Write", "arguments": "{bad json"},
+            }
+        ]
+    )
+    script = [[invalid, AssistantDone(message)], _final("understood")]
+    session, fake, tools = _make_session(tmp_path, monkeypatch, script)
+    events = _collect(session)
+    started = [event for event in events if isinstance(event, ToolCallStarted)]
+    finished = [event for event in events if isinstance(event, ToolCallFinished)]
+    assert [(event.name, event.call_id) for event in started] == [("Write", "call_1")]
+    assert finished[0].ok is False
+    assert finished[0].error_code == "invalid_params"
+    assert tools.created_files() == ()  # Write was never executed
+    result = json.loads(fake.requests[1]["history"][2]["content"])
+    assert result["ok"] is False
+    assert result["error"]["code"] == "invalid_params"
+    assert events[-1] == TurnFinished("understood", ())
+    assert session.history_len == 4
+
+
+def test_model_request_limit_reached(tmp_path, monkeypatch):
+    first = _glob_call("call_1")
+    second = _glob_call("call_2")
+    script = [_tool_request(first), _tool_request(second)]
+    limits = LoopLimits(max_model_requests=2)
+    session, fake, _tools = _make_session(tmp_path, monkeypatch, script, limits=limits)
+    events = _collect(session)
+    assert isinstance(events[-1], TurnFailed)
+    assert events[-1].code == "model_request_limit"
+    assert len(fake.requests) == 2
+    assert session.history_len == 0  # failed turn leaves no history trace
+
+
+def test_adapter_failure_maps_code_and_restores_history(tmp_path, monkeypatch):
+    failure = SnowError(
+        "model_auth_failed",
+        "The endpoint rejected the credentials (HTTP 401).",
+    )
+    session, fake, _tools = _make_session(tmp_path, monkeypatch, [failure])
+    events = _collect(session)
+    assert isinstance(events[-1], TurnFailed)
+    assert events[-1].code == "model_auth_failed"
+    assert events[-1].message == failure.message
+    assert events[-1].created_files == ()
+    assert len(fake.requests) == 1
+    assert session.history_len == 0
+
+
+def test_request_timeout(tmp_path, monkeypatch):
+    finally_ran = {"value": False}
+
+    def stalled_stream() -> Any:
+        async def gen() -> Any:
+            try:
+                await asyncio.sleep(30)
+                yield AdapterTextDelta("late")
+            finally:
+                finally_ran["value"] = True
+
+        return gen()
+
+    limits = LoopLimits(request_timeout=0.05, max_model_requests=1)
+    session, fake, _tools = _make_session(
+        tmp_path, monkeypatch, [stalled_stream], limits=limits
+    )
+    events = _collect(session)
+    assert isinstance(events[-1], TurnFailed)
+    assert events[-1].code == "model_request_timeout"
+    assert len(fake.requests) == 1
+    assert session.history_len == 0
+    assert fake.closed_streams == 1  # the timed-out stream was closed
+    assert finally_ran["value"]  # the adapter's finally ran before aclose
+
+
+def test_cancel_mid_stream_restores_and_next_turn_works(tmp_path, monkeypatch):
+    (tmp_path / "out").mkdir()
+
+    async def scenario() -> tuple[list, AgentSession, FakeAdapter, WorkspaceTools]:
+        blocker = asyncio.Event()
+
+        def blocked_stream() -> Any:
+            async def gen() -> Any:
+                yield AdapterTextDelta("partial")
+                await blocker.wait()
+
+            return gen()
+
+        write_call = AdapterToolCall(
+            call_id="call_1",
+            name="Write",
+            arguments={"path": "out/x.md", "content": "hi"},
+        )
+        script: list[Any] = [_tool_request(write_call), blocked_stream]
+        session, fake, tools = _make_session(tmp_path, monkeypatch, script)
+        events = []
+        async for event in session.run_turn("task", "key-1"):
+            events.append(event)
+            if isinstance(event, TextDelta):
+                session.cancel()
+        return events, session, fake, tools
+
+    events, session, fake, tools = asyncio.run(scenario())
+    assert [type(event) for event in events] == [
+        ToolCallStarted,
+        ToolCallFinished,
+        TextDelta,
+        TurnCancelled,
+    ]
+    assert events[-1].created_files == ("out/x.md",)
+    assert (tmp_path / "out" / "x.md").read_text(encoding="utf-8") == "hi"
+    assert session.history_len == 0
+    # Next turn runs normally and never re-executes the Write.
+    fake.script.append(_final("done"))
+    events2 = _collect(session)
+    assert isinstance(events2[-1], TurnFinished)
+    assert events2[-1].reply == "done"
+    assert tools.created_files() == ("out/x.md",)
+    assert len(fake.requests) == 3
+
+
+def test_cancel_mid_stream_closes_stream_and_runs_adapter_finally(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "out").mkdir()
+
+    async def scenario() -> tuple[list, FakeAdapter, bool]:
+        finally_ran = {"value": False}
+
+        def blocked_stream() -> Any:
+            async def gen() -> Any:
+                try:
+                    yield AdapterTextDelta("partial")
+                    await asyncio.Event().wait()
+                finally:
+                    finally_ran["value"] = True
+
+            return gen()
+
+        write_call = AdapterToolCall(
+            call_id="call_1",
+            name="Write",
+            arguments={"path": "out/x.md", "content": "hi"},
+        )
+        script: list[Any] = [_tool_request(write_call), blocked_stream]
+        session, fake, _tools = _make_session(tmp_path, monkeypatch, script)
+        events = []
+        async for event in session.run_turn("task", "key-1"):
+            events.append(event)
+            if isinstance(event, TextDelta):
+                session.cancel()
+        return events, fake, finally_ran["value"]
+
+    events, fake, finally_ran = asyncio.run(scenario())
+    assert isinstance(events[-1], TurnCancelled)
+    assert finally_ran  # the adapter generator's finally ran during teardown
+    assert fake.closed_streams == 2  # both requests closed, none leaked running
+
+
+def test_cancel_between_tool_executions_skips_remaining(tmp_path, monkeypatch):
+    (tmp_path / "out").mkdir()
+
+    async def scenario() -> list:
+        first = AdapterToolCall(
+            call_id="call_1",
+            name="Write",
+            arguments={"path": "out/a.md", "content": "a"},
+        )
+        second = AdapterToolCall(
+            call_id="call_2",
+            name="Write",
+            arguments={"path": "out/b.md", "content": "b"},
+        )
+        session, _fake, _tools = _make_session(
+            tmp_path, monkeypatch, [_tool_request(first, second)]
+        )
+        events = []
+        async for event in session.run_turn("task", "key-1"):
+            events.append(event)
+            if isinstance(event, ToolCallFinished):
+                session.cancel()
+        return events
+
+    events = asyncio.run(scenario())
+    assert [type(event) for event in events] == [
+        ToolCallStarted,
+        ToolCallFinished,
+        TurnCancelled,
+    ]
+    assert events[-1].created_files == ("out/a.md",)
+    assert (tmp_path / "out" / "a.md").exists()
+    assert not (tmp_path / "out" / "b.md").exists()
+
+
+def test_oversized_tool_result_truncated(tmp_path, monkeypatch):
+    (tmp_path / "big.md").write_text("x" * 1200, encoding="utf-8")
+    read_call = AdapterToolCall(
+        call_id="call_1", name="Read", arguments={"path": "big.md"}
+    )
+    script = [_tool_request(read_call), _final("summarized")]
+    limits = LoopLimits(max_tool_result_bytes=500)
+    session, fake, _tools = _make_session(tmp_path, monkeypatch, script, limits=limits)
+    events = _collect(session)
+    finished = [event for event in events if isinstance(event, ToolCallFinished)]
+    assert finished[0].ok is True  # the tool itself succeeded
+    result = json.loads(fake.requests[1]["history"][2]["content"])
+    assert result["ok"] is True
+    assert result["truncated"] is True
+    assert "500" in result["note"]
+    assert len(json.dumps(result).encode("utf-8")) <= 500
+    assert isinstance(result["data"], str)
+
+
+def test_tool_execution_crash_fails_turn_and_restores_history(
+    tmp_path, monkeypatch
+):
+    glob_call = _glob_call("call_1")
+    session, fake, tools = _make_session(
+        tmp_path, monkeypatch, [_tool_request(glob_call), _final("unused")]
+    )
+
+    def exploding(name: str, params: dict) -> dict:
+        raise RuntimeError("simulated tool crash")
+
+    monkeypatch.setattr(tools, "execute", exploding)
+    events = _collect(session)
+    assert [type(event) for event in events] == [ToolCallStarted, TurnFailed]
+    assert events[-1].code == "tool_execution_failed"
+    assert events[-1].created_files == ()
+    assert session.history_len == 0  # history restored to the pre-turn snapshot
+    assert len(fake.requests) == 1  # no further model request
+
+
+def test_turn_in_progress_guard(tmp_path, monkeypatch):
+    async def scenario() -> str:
+        def blocked_stream() -> Any:
+            async def gen() -> Any:
+                yield AdapterTextDelta("partial")
+                await asyncio.Event().wait()
+
+            return gen()
+
+        limits = LoopLimits(request_timeout=5.0)
+        session, fake, _tools = _make_session(
+            tmp_path, monkeypatch, [blocked_stream], limits=limits
+        )
+        turn = session.run_turn("first", "key-1")
+        await turn.__anext__()  # start the turn; it now blocks mid-stream
+        code = ""
+        try:
+            async for _event in session.run_turn("second", "key-1"):
+                pass
+        except SnowError as err:
+            code = err.code
+        await turn.aclose()  # abandons the blocked turn and closes its stream
+        assert code == "turn_in_progress"
+        # The abandoned turn cleaned up: a fresh turn works again.
+        fake.script.append(_final("ok"))
+        events = []
+        async for event in session.run_turn("third", "key-1"):
+            events.append(event)
+        assert isinstance(events[-1], TurnFinished)
+        return code
+
+    asyncio.run(scenario())
+
+
+# ---- openai adapter tests -----------------------------------------------------------
+
+
+def _openai_chunks() -> list[dict]:
+    def tool_delta(
+        index: int, call_id: str | None, name: str | None, args: str
+    ) -> dict:
+        return {
+            "index": index,
+            "id": call_id,
+            "function": {"name": name, "arguments": args},
+        }
+
+    def chunk(
+        content: str | None = None,
+        tool_calls: list[dict] | None = None,
+        finish: str | None = None,
+    ) -> dict:
+        return {
+            "choices": [
+                {
+                    "delta": {"content": content, "tool_calls": tool_calls or []},
+                    "finish_reason": finish,
+                }
+            ]
+        }
+
+    return [
+        chunk(content="He"),
+        chunk(content="y"),
+        chunk(tool_calls=[tool_delta(0, "call_a", "Glob", '{"pat')]),
+        chunk(tool_calls=[tool_delta(1, "call_b", "Read", '{"pa')]),
+        chunk(tool_calls=[tool_delta(0, None, None, 'tern":"n"}')]),
+        chunk(tool_calls=[tool_delta(1, None, None, 'th":"x.md"}')]),
+        chunk(content="!"),
+        chunk(finish="tool_calls"),
+    ]
+
+
+def _tools_schemas(tmp_path: Path) -> list[dict]:
+    return WorkspaceTools(tmp_path).schemas()
+
+
+def test_openai_request_kwargs(tmp_path, monkeypatch):
+    fake_llm = FakeLitellm()
+    fake_llm.acompletion_responses.append(FakeStream(_openai_chunks()))
+    monkeypatch.setattr(model_adapter, "import_litellm", lambda: fake_llm)
+    adapter = model_adapter.build_adapter(OPENAI_ENTRY)
+    events = _collect_adapter(adapter, _tools_schemas(tmp_path), "key-1")
+    call = fake_llm.acompletion_calls[0]
+    assert call["model"] == "openai/gpt-6-luna"
+    assert call["base_url"] == "https://api.example.com/v1"
+    assert call["api_key"] == "key-1"
+    assert call["stream"] is True
+    assert call["reasoning_effort"] == "none"  # gpt-6-luna with tools
+    assert call["tools"][0]["function"]["name"] == "Glob"
+    assert isinstance(events[-1], StreamDone)
+
+
+def test_openai_reasoning_effort_only_for_luna_with_tools(tmp_path, monkeypatch):
+    fake_llm = FakeLitellm()
+    chunks = [
+        {
+            "choices": [
+                {"delta": {"content": "ok", "tool_calls": []}, "finish_reason": "stop"}
+            ]
+        }
+    ]
+    fake_llm.acompletion_responses = [
+        FakeStream(chunks),
+        FakeStream(chunks),
+        FakeStream(chunks),
+    ]
+    monkeypatch.setattr(model_adapter, "import_litellm", lambda: fake_llm)
+    schemas = _tools_schemas(tmp_path)
+    other_entry = ModelEntry(
+        id="other",
+        provider="openai",
+        protocol="openai",
+        base_url="https://api.example.com/v1",
+        model="some-other-model",
+        api_key_path=Path("/cfg/k.env"),
+    )
+    _run_all(_run_stream(model_adapter.build_adapter(OPENAI_ENTRY), schemas, "key-1"))
+    _run_all(_run_stream(model_adapter.build_adapter(other_entry), schemas, "key-1"))
+    # gpt-6-luna WITHOUT tools also omits reasoning_effort
+    _run_all(_run_stream(model_adapter.build_adapter(OPENAI_ENTRY), [], "key-1"))
+    assert fake_llm.acompletion_calls[0]["reasoning_effort"] == "none"
+    assert "reasoning_effort" not in fake_llm.acompletion_calls[1]
+    assert "reasoning_effort" not in fake_llm.acompletion_calls[2]
+
+
+def test_openai_stream_aggregation(tmp_path, monkeypatch):
+    fake_llm = FakeLitellm()
+    stream = FakeStream(_openai_chunks())
+    fake_llm.acompletion_responses.append(stream)
+    monkeypatch.setattr(model_adapter, "import_litellm", lambda: fake_llm)
+    adapter = model_adapter.build_adapter(OPENAI_ENTRY)
+    events = _collect_adapter(adapter, _tools_schemas(tmp_path), "key-1")
+    deltas = [event for event in events if isinstance(event, AdapterTextDelta)]
+    assert "".join(event.text for event in deltas) == "Hey!"
+    calls = [event for event in events if isinstance(event, AdapterToolCall)]
+    assert [(c.call_id, c.name, c.arguments) for c in calls] == [
+        ("call_a", "Glob", {"pattern": "n"}),
+        ("call_b", "Read", {"path": "x.md"}),
+    ]
+    done = [event for event in events if isinstance(event, AssistantDone)][0]
+    message = done.message
+    assert message["role"] == "assistant"
+    assert message["content"] == "Hey!"
+    assert [tc["id"] for tc in message["tool_calls"]] == ["call_a", "call_b"]
+    assert message["tool_calls"][0]["function"]["arguments"] == '{"pattern":"n"}'
+    assert message["tool_calls"][1]["function"]["arguments"] == '{"path":"x.md"}'
+    assert stream.closed  # adapter closes the underlying stream
+
+
+def test_openai_tool_results_message(tmp_path):
+    adapter = model_adapter.build_adapter(OPENAI_ENTRY)
+    calls = [
+        AdapterToolCall(call_id="call_a", name="Glob", arguments={"pattern": "*"}),
+        ToolCallInvalid(call_id="call_b", name="Write", raw_args="{oops"),
+    ]
+    results = [
+        {"ok": True, "data": {"paths": []}},
+        {"ok": False, "error": {"code": "invalid_params", "message": "bad"}},
+    ]
+    messages = adapter.tool_results_message(calls, results)
+    assert [message["role"] for message in messages] == ["tool", "tool"]
+    assert messages[0]["tool_call_id"] == "call_a"
+    assert json.loads(messages[0]["content"]) == {"ok": True, "data": {"paths": []}}
+    assert messages[1]["tool_call_id"] == "call_b"
+    assert json.loads(messages[1]["content"])["error"]["code"] == "invalid_params"
+
+
+def test_openai_error_mapping_and_interrupted_stream(tmp_path, monkeypatch):
+    schemas = _tools_schemas(tmp_path)
+
+    def _auth() -> None:
+        fake_llm = FakeLitellm()
+        fake_llm.acompletion_responses.append(FakeProviderError(401))
+        monkeypatch.setattr(model_adapter, "import_litellm", lambda: fake_llm)
+        adapter = model_adapter.build_adapter(OPENAI_ENTRY)
+        with pytest.raises(SnowError) as exc:
+            _run_all(adapter.stream([], schemas, "secret-key-1"))
+        assert exc.value.code == "model_auth_failed"
+        assert "secret-key-1" not in exc.value.message
+
+    def _rate() -> None:
+        fake_llm = FakeLitellm()
+        fake_llm.acompletion_responses.append(FakeProviderError(429))
+        monkeypatch.setattr(model_adapter, "import_litellm", lambda: fake_llm)
+        adapter = model_adapter.build_adapter(OPENAI_ENTRY)
+        with pytest.raises(SnowError) as exc:
+            _run_all(adapter.stream([], schemas, "key"))
+        assert exc.value.code == "model_rate_limited"
+
+    def _generic() -> None:
+        fake_llm = FakeLitellm()
+        fake_llm.acompletion_responses.append(RuntimeError("boom"))
+        monkeypatch.setattr(model_adapter, "import_litellm", lambda: fake_llm)
+        adapter = model_adapter.build_adapter(OPENAI_ENTRY)
+        with pytest.raises(SnowError) as exc:
+            _run_all(adapter.stream([], schemas, "key"))
+        assert exc.value.code == "model_request_failed"
+
+    def _interrupted() -> None:
+        fake_llm = FakeLitellm()
+        chunks = [
+            {
+                "choices": [
+                    {
+                        "delta": {"content": "partial", "tool_calls": []},
+                        "finish_reason": None,
+                    }
+                ]
+            }
+        ]
+        fake_llm.acompletion_responses.append(FakeStream(chunks))
+        monkeypatch.setattr(model_adapter, "import_litellm", lambda: fake_llm)
+        adapter = model_adapter.build_adapter(OPENAI_ENTRY)
+        with pytest.raises(SnowError) as exc:
+            _run_all(adapter.stream([], schemas, "key"))
+        assert exc.value.code == "model_stream_interrupted"
+
+    _auth()
+    _rate()
+    _generic()
+    _interrupted()
+
+
+# ---- anthropic adapter tests --------------------------------------------------------
+
+
+def _anthropic_text_frames() -> list[bytes]:
+    return [
+        _sse({"type": "message_start", "message": {"role": "assistant"}}),
+        _sse({"type": "content_block_start", "index": 0,
+              "content_block": {"type": "text", "text": ""}}),
+        _sse({"type": "content_block_delta", "index": 0,
+              "delta": {"type": "text_delta", "text": "hi"}}),
+        _sse({"type": "content_block_stop", "index": 0}),
+        _sse({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
+        _sse({"type": "message_stop"}),
+    ]
+
+
+def _anthropic_mixed_frames() -> list[bytes]:
+    return [
+        _sse({"type": "content_block_start", "index": 0,
+              "content_block": {"type": "thinking", "thinking": ""}}),
+        _sse({"type": "content_block_delta", "index": 0,
+              "delta": {"type": "thinking_delta", "thinking": "step "}}),
+        _sse({"type": "content_block_delta", "index": 0,
+              "delta": {"type": "signature_delta", "signature": "sig=="}}),
+        _sse({"type": "content_block_delta", "index": 0,
+              "delta": {"type": "thinking_delta", "thinking": "one"}}),
+        _sse({"type": "content_block_stop", "index": 0}),
+        _sse({"type": "content_block_start", "index": 1,
+              "content_block": {"type": "text", "text": ""}}),
+        _sse({"type": "content_block_delta", "index": 1,
+              "delta": {"type": "text_delta", "text": "Answer"}}),
+        _sse({"type": "content_block_stop", "index": 1}),
+        _sse({"type": "content_block_start", "index": 2,
+              "content_block": {"type": "tool_use", "id": "toolu_1",
+                                "name": "Glob", "input": {}}}),
+        _sse({"type": "content_block_delta", "index": 2,
+              "delta": {"type": "input_json_delta", "partial_json": '{"pattern"'}}),
+        _sse({"type": "content_block_delta", "index": 2,
+              "delta": {"type": "input_json_delta", "partial_json": ':"*.md"}'}}),
+        _sse({"type": "content_block_stop", "index": 2}),
+        _sse({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}),
+        _sse({"type": "message_stop"}),
+    ]
+
+
+def test_anthropic_request_shape(tmp_path, monkeypatch):
+    fake = FakeAnthropicHttp().install(monkeypatch)
+    fake.responses.append(_anthropic_text_frames())
+    adapter = model_adapter.build_adapter(ANTHROPIC_ENTRY)
+    schemas = _tools_schemas(tmp_path)
+    _collect_adapter(adapter, schemas, "key-2")
+    request = fake.requests[0]
+    assert request.method == "POST"
+    assert str(request.url) == "https://api.minimaxi.com/anthropic/v1/messages"
+    assert request.headers["x-api-key"] == "key-2"
+    assert request.headers["anthropic-version"] == "2023-06-01"
+    assert request.headers["content-type"] == "application/json"
+    assert request.headers["accept"] == "text/event-stream"
+    body = json.loads(request.content)
+    assert body["model"] == "MiniMax-M3.1-flash"  # exact upstream id, no prefix
+    assert body["stream"] is True
+    assert body["max_tokens"] == ANTHROPIC_MAX_TOKENS
+    assert body["messages"] == [
+        {"role": "user", "content": [{"type": "text", "text": "hi"}]}
+    ]
+    tool = body["tools"][0]
+    assert set(tool) == {"name", "description", "input_schema"}
+    assert tool["name"] == "Glob"
+    assert tool["input_schema"] == schemas[0]["parameters"]
+
+
+def test_anthropic_omits_tools_key_when_empty(tmp_path, monkeypatch):
+    fake = FakeAnthropicHttp().install(monkeypatch)
+    fake.responses.append(_anthropic_text_frames())
+    adapter = model_adapter.build_adapter(ANTHROPIC_ENTRY)
+    _collect_adapter(adapter, [], "key-2")
+    body = json.loads(fake.requests[0].content)
+    assert "tools" not in body
+
+
+def test_anthropic_stream_assembles_native_blocks(tmp_path, monkeypatch):
+    fake = FakeAnthropicHttp().install(monkeypatch)
+    frames = _anthropic_mixed_frames()
+    # One SSE frame straddles two transport chunks (a packet boundary); the
+    # adapter must reassemble it before parsing.
+    chunks = [*frames[:3], frames[3][:25], frames[3][25:], *frames[4:]]
+    fake.responses.append(chunks)
+    adapter = model_adapter.build_adapter(ANTHROPIC_ENTRY)
+    events = _collect_adapter(adapter, _tools_schemas(tmp_path), "key-2")
+    deltas = [event for event in events if isinstance(event, AdapterTextDelta)]
+    assert [event.text for event in deltas] == ["Answer"]
+    calls = [event for event in events if isinstance(event, AdapterToolCall)]
+    assert len(calls) == 1
+    assert calls[0].call_id == "toolu_1"
+    assert calls[0].arguments == {"pattern": "*.md"}
+    done = [event for event in events if isinstance(event, AssistantDone)][0]
+    blocks = done.message["content"]
+    assert done.message["role"] == "assistant"
+    assert blocks[0] == {
+        "type": "thinking",
+        "thinking": "step one",
+        "signature": "sig==",
+    }
+    assert blocks[1] == {"type": "text", "text": "Answer"}
+    assert blocks[2] == {
+        "type": "tool_use",
+        "id": "toolu_1",
+        "name": "Glob",
+        "input": {"pattern": "*.md"},
+    }
+    assert isinstance(events[-1], StreamDone)
+
+
+def test_anthropic_tool_results_message_in_call_order(tmp_path):
+    adapter = model_adapter.build_adapter(ANTHROPIC_ENTRY)
+    calls = [
+        AdapterToolCall(call_id="toolu_1", name="Glob", arguments={"pattern": "*"}),
+        AdapterToolCall(call_id="toolu_2", name="Read", arguments={"path": "a.md"}),
+    ]
+    results = [
+        {"ok": True, "data": {"paths": ["a.md"]}},
+        {"ok": False, "error": {"code": "not_found", "message": "gone"}},
+    ]
+    messages = adapter.tool_results_message(calls, results)
+    assert len(messages) == 1
+    message = messages[0]
+    assert message["role"] == "user"
+    blocks = message["content"]
+    assert [block["type"] for block in blocks] == ["tool_result", "tool_result"]
+    assert [block["tool_use_id"] for block in blocks] == ["toolu_1", "toolu_2"]
+    assert json.loads(blocks[0]["content"]) == {
+        "ok": True,
+        "data": {"paths": ["a.md"]},
+    }
+    assert json.loads(blocks[1]["content"])["error"]["code"] == "not_found"
+
+
+def test_anthropic_history_replays_thinking_blocks(tmp_path, monkeypatch):
+    fake = FakeAnthropicHttp().install(monkeypatch)
+    fake.responses.append(_anthropic_mixed_frames())
+    fake.responses.append(_anthropic_text_frames())
+    adapter = model_adapter.build_adapter(ANTHROPIC_ENTRY)
+    schemas = _tools_schemas(tmp_path)
+    events = _collect_adapter(adapter, schemas, "key-2")
+    history = [adapter.user_message("read the notes")]
+    history.append(
+        [event for event in events if isinstance(event, AssistantDone)][0].message
+    )
+    history.append(
+        adapter.tool_results_message(
+            [AdapterToolCall(call_id="toolu_1", name="Glob", arguments={"pattern": "*"})],
+            [{"ok": True, "data": {"paths": []}}],
+        )[0]
+    )
+    _run_all(adapter.stream(history, schemas, "key-2"))
+    sent = json.loads(fake.requests[1].content)["messages"]
+    thinking = sent[1]["content"][0]
+    assert thinking == {
+        "type": "thinking",
+        "thinking": "step one",
+        "signature": "sig==",
+    }
+    assert sent[2]["content"][0]["tool_use_id"] == "toolu_1"
+
+
+def test_anthropic_invalid_json_and_interrupted_stream(tmp_path, monkeypatch):
+    def _invalid() -> None:
+        fake = FakeAnthropicHttp().install(monkeypatch)
+        frames = [
+            _sse({"type": "content_block_start", "index": 0,
+                  "content_block": {"type": "tool_use", "id": "toolu_1",
+                                    "name": "Write", "input": {}}}),
+            _sse({"type": "content_block_delta", "index": 0,
+                  "delta": {"type": "input_json_delta", "partial_json": "{oops"}}),
+            _sse({"type": "content_block_stop", "index": 0}),
+            _sse({"type": "message_stop"}),
+        ]
+        fake.responses.append(frames)
+        adapter = model_adapter.build_adapter(ANTHROPIC_ENTRY)
+        events = _collect_adapter(adapter, _tools_schemas(tmp_path), "key")
+        invalid = [event for event in events if isinstance(event, ToolCallInvalid)]
+        assert len(invalid) == 1
+        assert invalid[0].call_id == "toolu_1"
+        assert invalid[0].raw_args == "{oops"
+        done = [event for event in events if isinstance(event, AssistantDone)][0]
+        assert done.message["content"][0]["input"] == {}
+
+    def _interrupted() -> None:
+        fake = FakeAnthropicHttp().install(monkeypatch)
+        frames = [
+            _sse({"type": "content_block_start", "index": 0,
+                  "content_block": {"type": "text", "text": ""}}),
+            _sse({"type": "content_block_delta", "index": 0,
+                  "delta": {"type": "text_delta", "text": "partial"}}),
+        ]
+        fake.responses.append(frames)
+        adapter = model_adapter.build_adapter(ANTHROPIC_ENTRY)
+        with pytest.raises(SnowError) as exc:
+            _run_all(adapter.stream([], _tools_schemas(tmp_path), "key"))
+        assert exc.value.code == "model_stream_interrupted"
+
+    def _error_event() -> None:
+        fake = FakeAnthropicHttp().install(monkeypatch)
+        frames = [_sse({"type": "error", "error": {"type": "authentication_error"}})]
+        fake.responses.append(frames)
+        adapter = model_adapter.build_adapter(ANTHROPIC_ENTRY)
+        with pytest.raises(SnowError) as exc:
+            _run_all(adapter.stream([], _tools_schemas(tmp_path), "key"))
+        assert exc.value.code == "model_auth_failed"
+        assert "key-1" not in exc.value.message
+
+    _invalid()
+    _interrupted()
+    _error_event()
+
+
+def test_anthropic_orphan_delta_block_dropped_from_history(tmp_path, monkeypatch):
+    fake = FakeAnthropicHttp().install(monkeypatch)
+    frames = [
+        _sse({"type": "content_block_delta", "index": 0,
+              "delta": {"type": "text_delta", "text": "orphan"}}),
+        _sse({"type": "message_stop"}),
+    ]
+    fake.responses.append(frames)
+    adapter = model_adapter.build_adapter(ANTHROPIC_ENTRY)
+    events = _collect_adapter(adapter, [], "key")
+    done = [event for event in events if isinstance(event, AssistantDone)][0]
+    assert done.message["content"] == []  # no empty {} orphan block
+    assert isinstance(events[-1], StreamDone)
+
+
+def test_sse_frames_normalize_crlf_straddling_chunks():
+    async def chunks() -> AsyncIterator[bytes]:
+        yield b"event: message\r"
+        yield b'\ndata: {"type": "message_stop"}\r'
+        yield b"\n\r"
+        yield b"\n"
+
+    async def drive() -> list[bytes]:
+        return [frame async for frame in model_adapter._sse_frames(chunks())]
+
+    frames = asyncio.run(drive())
+    assert frames == [b'event: message\ndata: {"type": "message_stop"}\n\n']
+    payloads = [
+        payload for frame in frames for payload in model_adapter._sse_payloads(frame)
+    ]
+    assert payloads == [{"type": "message_stop"}]  # data line carries no CR
+
+
+def test_anthropic_status_and_transport_errors(tmp_path, monkeypatch):
+    def _expect(item: Any, code: str, api_key: str = "key-secret") -> SnowError:
+        fake = FakeAnthropicHttp().install(monkeypatch)
+        fake.responses.append(item)
+        adapter = model_adapter.build_adapter(ANTHROPIC_ENTRY)
+        with pytest.raises(SnowError) as exc:
+            _run_all(adapter.stream([], [], api_key))
+        assert exc.value.code == code
+        assert api_key not in exc.value.message
+        assert api_key not in json.dumps(exc.value.details)
+        return exc.value
+
+    auth = _expect(
+        (401, b'{"error":{"type":"authentication_error"}}'), "model_auth_failed"
+    )
+    assert "authentication_error" not in auth.message  # body never surfaces
+    assert any("key file" in step for step in auth.next_steps)
+    assert _expect((403, b"forbidden"), "model_auth_failed")
+    assert _expect((429, b'{"error":{"type":"rate_limit_error"}}'), "model_rate_limited")
+    not_found = _expect(
+        (404, b'{"error":{"type":"not_found_error"}}'), "model_request_failed"
+    )
+    assert any("base_url" in step for step in not_found.next_steps)
+    server = _expect((500, b"upstream exploded"), "model_request_failed")
+    assert "upstream exploded" not in server.message
+    connect = _expect(httpx.ConnectError("connection refused"), "model_request_failed")
+    assert "connection refused" not in connect.message
+
+
+# ---- isolation ------------------------------------------------------------------
+
+
+def test_two_sessions_carry_only_their_own_credentials(tmp_path, monkeypatch):
+    router = FakeLitellm()
+    router.acompletion_responses.append(
+        FakeStream(
+            [
+                {
+                    "choices": [
+                        {
+                            "delta": {"content": "a", "tool_calls": []},
+                            "finish_reason": "stop",
+                        }
+                    ]
+                }
+            ]
+        )
+    )
+    monkeypatch.setattr(model_adapter, "import_litellm", lambda: router)
+    fake_http = FakeAnthropicHttp().install(monkeypatch)
+    fake_http.responses.append(_anthropic_text_frames())
+    openai_session = AgentSession(OPENAI_ENTRY, WorkspaceTools(tmp_path))
+    minimax_session = AgentSession(ANTHROPIC_ENTRY, WorkspaceTools(tmp_path))
+    assert openai_session.adapter.protocol == "openai"
+    assert minimax_session.adapter.protocol == "anthropic"
+    assert isinstance(_last(openai_session.run_turn("t", "key-openai")), TurnFinished)
+    assert isinstance(
+        _last(minimax_session.run_turn("t", "key-minimax")), TurnFinished
+    )
+    openai_call = router.acompletion_calls[0]
+    anthropic_request = fake_http.requests[0]
+    assert openai_call["api_key"] == "key-openai"
+    assert openai_call["base_url"] == "https://api.example.com/v1"
+    assert anthropic_request.headers["x-api-key"] == "key-minimax"
+    assert str(anthropic_request.url) == "https://api.minimaxi.com/anthropic/v1/messages"
+    dumped = json.dumps(openai_call, default=str)
+    assert "key-minimax" not in dumped
+    assert "api.minimaxi.com" not in dumped
+
+
+def test_unknown_protocol_rejected(tmp_path):
+    entry = ModelEntry(
+        id="weird",
+        provider="weird",
+        protocol="grpc",
+        base_url="https://api.example.com",
+        model="weird-1",
+        api_key_path=Path("/cfg/k.env"),
+    )
+    with pytest.raises(SnowError) as exc:
+        AgentSession(entry, WorkspaceTools(tmp_path))
+    assert exc.value.code == "model_protocol_unsupported"
+
+
+# ---- small helpers for adapter tests ----------------------------------------------
+
+
+def _run_stream(adapter: Any, tools: list[dict], api_key: str) -> Any:
+    history = [adapter.user_message("hi")]
+    return adapter.stream(history, tools, api_key)
+
+
+def _run_all(iterator: Any) -> list:
+    async def drive() -> list:
+        events = []
+        async for event in iterator:
+            events.append(event)
+        return events
+
+    return asyncio.run(drive())
+
+
+def _collect_adapter(adapter: Any, tools: list[dict], api_key: str) -> list:
+    return _run_all(_run_stream(adapter, tools, api_key))
+
+
+def _last(iterator: Any) -> Any:
+    events = _run_all(iterator)
+    assert events, "expected at least one event"
+    return events[-1]

@@ -1,0 +1,514 @@
+"""Agent turn loop for the built-in agent.
+
+Drives one user turn against a selected model: streams the model response
+through a :class:`~snow_agent.core.model_adapter.ModelAdapter`, executes the
+workspace tools the model calls, pairs every tool call id with exactly one
+result and keeps requesting the model until it produces a final answer.
+The TUI and ``agent run`` consume the same :class:`AgentSession` turn events.
+
+Guarantees:
+
+- Only complete tool calls are executed; prose and code blocks are never
+  treated as calls, and calls whose argument JSON did not parse are paired
+  with an ``invalid_params`` error result instead of being executed.
+- Tool failures are returned to the model as result envelopes so it can
+  correct course within the same turn. A tool call that raises unexpectedly
+  ends the turn as ``tool_execution_failed`` with the conversation restored.
+- Per-turn budgets: at most ``LoopLimits.max_model_requests`` model requests,
+  each response bounded by ``request_timeout`` and each tool result bounded
+  by ``max_tool_result_bytes`` (oversized payloads are truncated with a
+  ``truncated`` marker).
+- A failed or cancelled turn leaves no history trace: the conversation is
+  restored to its pre-turn snapshot, so the next turn starts clean and an
+  executed Write is never replayed. Created file paths are reported with the
+  terminal event.
+- Cancellation is requested via :meth:`AgentSession.cancel` (an asyncio
+  event set from the caller's context); the loop stops between stream
+  chunks, before each tool execution and between batches, cancelling the
+  pending stream-read task before closing the model stream instead of
+  draining it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from typing import Any
+
+from .agent_models import ModelEntry
+from .agent_tools import WorkspaceTools
+from .errors import SnowError
+from .model_adapter import (
+    AssistantDone,
+    ModelAdapter,
+    StreamDone,
+    ToolCallInvalid,
+    build_adapter,
+)
+from .model_adapter import TextDelta as AdapterTextDelta
+from .model_adapter import ToolCall as AdapterToolCall
+
+#: Module-level sentinels returned instead of adapter events on cancel or
+#: deadline hit; compared by identity only.
+_CANCELLED = object()
+_TIMED_OUT = object()
+
+
+@dataclass(frozen=True)
+class TextDelta:
+    """One incremental chunk of the model's answer text."""
+
+    text: str
+
+
+@dataclass(frozen=True)
+class ToolCallStarted:
+    """A tool call is about to execute."""
+
+    name: str
+    call_id: str
+
+
+@dataclass(frozen=True)
+class ToolCallFinished:
+    """A tool call returned its result envelope to the model."""
+
+    name: str
+    call_id: str
+    ok: bool
+    error_code: str | None = None
+
+
+@dataclass(frozen=True)
+class TurnFinished:
+    """The model produced the final answer for this turn."""
+
+    reply: str
+    created_files: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class TurnFailed:
+    """The turn failed; the conversation was restored to its snapshot."""
+
+    code: str
+    message: str
+    next_steps: tuple[str, ...]
+    created_files: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class TurnCancelled:
+    """The turn was cancelled; the conversation was restored to its snapshot."""
+
+    created_files: tuple[str, ...]
+
+
+TurnEvent = (
+    TextDelta
+    | ToolCallStarted
+    | ToolCallFinished
+    | TurnFinished
+    | TurnFailed
+    | TurnCancelled
+)
+
+
+@dataclass
+class LoopLimits:
+    """Per-turn budgets for the agent loop."""
+
+    #: Maximum number of model requests in one turn.
+    max_model_requests: int = 12
+    #: Wall-clock budget in seconds for each model response stream.
+    request_timeout: float = 180.0
+    #: Maximum serialized size in bytes of one tool result envelope.
+    max_tool_result_bytes: int = 64 * 1024
+
+
+def _clip_utf8(text: str, budget: int) -> str:
+    """Cut ``text`` to at most ``budget`` UTF-8 bytes on a character boundary."""
+    used = 0
+    out: list[str] = []
+    for char in text:
+        width = len(char.encode("utf-8"))
+        if used + width > budget:
+            break
+        out.append(char)
+        used += width
+    return "".join(out)
+
+
+def _json_text(value: Any) -> str:
+    """Serialize ``value`` for a tool result; never raises."""
+    try:
+        return json.dumps(value)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _bounded_tool_result(result: dict[str, Any], limit: int) -> dict[str, Any]:
+    """Bound one tool result envelope to ``limit`` serialized bytes.
+
+    Oversized results keep the envelope shape: successful results carry the
+    clipped JSON text of ``data`` with ``truncated: true`` plus a ``note``,
+    failures keep their error ``code`` with a clipped ``message``. The clip
+    budget is tightened iteratively because re-serializing the clipped text
+    escapes quotes, so a single estimate can still exceed the limit.
+    """
+    if limit > 0:
+        payload = _json_text(result)
+        if len(payload.encode("utf-8")) <= limit:
+            return result
+    note = f"Tool result truncated at the {limit}-byte limit."
+    if result.get("ok") is True:
+        envelope: dict[str, Any] = {
+            "ok": True,
+            "data": "",
+            "truncated": True,
+            "note": note,
+        }
+        source = _json_text(result.get("data"))
+    else:
+        error = result.get("error")
+        error = error if isinstance(error, dict) else {}
+        envelope = {
+            "ok": False,
+            "error": {"code": str(error.get("code", "unknown")), "message": ""},
+            "truncated": True,
+            "note": note,
+        }
+        source = str(error.get("message", ""))
+    budget = max(limit - (len(_json_text(envelope).encode("utf-8")) - 2), 1)
+    while True:
+        clipped = _clip_utf8(source, budget)
+        if result.get("ok") is True:
+            envelope["data"] = clipped
+        else:
+            envelope["error"]["message"] = clipped
+        encoded = len(_json_text(envelope).encode("utf-8"))
+        if encoded <= limit or budget <= 1:
+            return envelope
+        budget = max(budget - (encoded - limit), 1)
+
+
+async def _aclose_quietly(iterator: Any) -> None:
+    """Close an underlying async iterator without raising."""
+    close = getattr(iterator, "aclose", None)
+    if close is None:
+        return
+    try:
+        result = close()
+        if inspect.isawaitable(result):
+            await result
+    except Exception:  # noqa: BLE001 - teardown must not mask the real outcome
+        pass
+
+
+class AgentSession:
+    """One conversation with one model entry over the workspace tools.
+
+    The session owns the protocol-native history (built by its adapter),
+    the turn guard and the cancellation flag. Turns are sequential: a
+    second ``run_turn`` while one is running raises ``turn_in_progress``.
+    """
+
+    def __init__(
+        self,
+        entry: ModelEntry,
+        tools: WorkspaceTools,
+        *,
+        limits: LoopLimits | None = None,
+    ) -> None:
+        self._entry = entry
+        self._tools = tools
+        self._limits = limits if limits is not None else LoopLimits()
+        self._adapter: ModelAdapter = build_adapter(entry)
+        self._history: list[dict[str, Any]] = []
+        self._cancel_event = asyncio.Event()
+        self._running = False
+
+    @property
+    def adapter(self) -> ModelAdapter:
+        """The protocol adapter built for this session's model entry."""
+        return self._adapter
+
+    @property
+    def history_len(self) -> int:
+        """Number of protocol-native messages currently in the history."""
+        return len(self._history)
+
+    def cancel(self) -> None:
+        """Request cancellation of the running turn (asyncio-safe).
+
+        The flag is observed between stream chunks, before each tool
+        execution and between batches. Requests arriving while no turn is
+        running are dropped, since the next turn starts with a fresh flag.
+        """
+        self._cancel_event.set()
+
+    async def run_turn(self, user_text: str, api_key: str) -> AsyncIterator[TurnEvent]:
+        """Run one user turn; yields turn events until a terminal event.
+
+        Terminal events (:class:`TurnFinished`, :class:`TurnFailed`,
+        :class:`TurnCancelled`) end the turn. Failed and cancelled turns
+        restore the conversation snapshot taken before the turn.
+        """
+        if self._running:
+            raise SnowError(
+                "turn_in_progress",
+                "A turn is already running in this session.",
+                next_steps=(
+                    "Wait for the current turn to finish or cancel it,"
+                    " then submit the task again.",
+                ),
+            )
+        self._running = True
+        snapshot = list(self._history)
+        before_files = self._tools.created_files()
+        # A fresh event per turn keeps the flag bound to the running loop
+        # and drops stale cancellation requests from between turns.
+        self._cancel_event = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        try:
+            self._history.append(self._adapter.user_message(user_text))
+            for _request_number in range(self._limits.max_model_requests):
+                stream = self._adapter.stream(
+                    self._history, self._tools.schemas(), api_key
+                )
+                anext_task: asyncio.Future[Any] | None = None
+                cancel_task = loop.create_task(self._cancel_event.wait())
+                deadline = loop.time() + self._limits.request_timeout
+                text_parts: list[str] = []
+                batch: list[AdapterToolCall | ToolCallInvalid] = []
+                assistant_message: dict[str, Any] | None = None
+                failure: SnowError | None = None
+                timed_out = False
+                try:
+                    while True:
+                        event, anext_task = await self._next_adapter_event(
+                            stream, anext_task, cancel_task, deadline
+                        )
+                        if event is _CANCELLED:
+                            self._restore_history(snapshot)
+                            yield TurnCancelled(self._turn_created(before_files))
+                            return
+                        if event is _TIMED_OUT:
+                            timed_out = True
+                            break
+                        if isinstance(event, AdapterTextDelta):
+                            text_parts.append(event.text)
+                            yield TextDelta(event.text)
+                        elif isinstance(event, (AdapterToolCall, ToolCallInvalid)):
+                            batch.append(event)
+                        elif isinstance(event, AssistantDone):
+                            assistant_message = event.message
+                        elif isinstance(event, StreamDone):
+                            continue
+                except StopAsyncIteration:
+                    pass  # stream complete; AssistantDone carries the message
+                except asyncio.TimeoutError:
+                    timed_out = True
+                except SnowError as err:
+                    failure = err
+                except Exception:  # noqa: BLE001 - last-resort stream guard
+                    failure = SnowError(
+                        "model_request_failed",
+                        "The model request failed unexpectedly.",
+                        next_steps=("Retry the task; if it persists, switch models.",),
+                    )
+                finally:
+                    await self._shutdown_request(stream, anext_task, cancel_task)
+                if timed_out:
+                    self._restore_history(snapshot)
+                    yield TurnFailed(
+                        "model_request_timeout",
+                        f"The model response of {self._entry.id!r} exceeded the"
+                        f" {self._limits.request_timeout:g}s request timeout.",
+                        next_steps=(
+                            "Retry the task; repeated timeouts suggest the"
+                            " endpoint is unreachable or too slow.",
+                        ),
+                        created_files=self._turn_created(before_files),
+                    )
+                    return
+                if failure is not None:
+                    self._restore_history(snapshot)
+                    yield TurnFailed(
+                        failure.code,
+                        failure.message,
+                        next_steps=failure.next_steps,
+                        created_files=self._turn_created(before_files),
+                    )
+                    return
+                if assistant_message is None:
+                    self._restore_history(snapshot)
+                    yield TurnFailed(
+                        "model_stream_interrupted",
+                        f"The response stream of model {self._entry.id!r} ended"
+                        " without a complete assistant message.",
+                        next_steps=("Retry the task; if it persists, switch models.",),
+                        created_files=self._turn_created(before_files),
+                    )
+                    return
+
+                self._history.append(assistant_message)
+                if not batch:
+                    yield TurnFinished(
+                        "".join(text_parts), self._turn_created(before_files)
+                    )
+                    return
+
+                results: list[dict[str, Any]] = []
+                interrupted = False
+                try:
+                    for call in batch:
+                        if self._cancel_event.is_set():
+                            interrupted = True
+                            break
+                        yield ToolCallStarted(call.name, call.call_id)
+                        bounded = self._run_tool(call)
+                        ok = bool(bounded.get("ok"))
+                        error_code = None
+                        if not ok:
+                            error = bounded.get("error")
+                            error_code = (
+                                str(error.get("code"))
+                                if isinstance(error, dict)
+                                else "unknown"
+                            )
+                        yield ToolCallFinished(call.name, call.call_id, ok, error_code)
+                        results.append(bounded)
+                except Exception:  # noqa: BLE001 - a broken tool round must
+                    # not escape the loop and corrupt the session state
+                    self._restore_history(snapshot)
+                    yield TurnFailed(
+                        "tool_execution_failed",
+                        "A tool call failed unexpectedly; the turn was"
+                        " stopped and the conversation restored.",
+                        next_steps=("Retry the task; if it persists, simplify it.",),
+                        created_files=self._turn_created(before_files),
+                    )
+                    return
+                if interrupted:
+                    # Partial results are discarded: the snapshot restore keeps
+                    # the protocol history free of half-paired tool calls.
+                    self._restore_history(snapshot)
+                    yield TurnCancelled(self._turn_created(before_files))
+                    return
+                self._history.extend(
+                    self._adapter.tool_results_message(batch, results)
+                )
+            self._restore_history(snapshot)
+            yield TurnFailed(
+                "model_request_limit",
+                f"The turn reached the limit of"
+                f" {self._limits.max_model_requests} model requests without"
+                " a final answer.",
+                next_steps=(
+                    "Split the task into smaller steps, or switch to a model"
+                    " that needs fewer tool rounds.",
+                ),
+                created_files=self._turn_created(before_files),
+            )
+        except asyncio.CancelledError:
+            self._restore_history(snapshot)
+            yield TurnCancelled(self._turn_created(before_files))
+        except GeneratorExit:
+            self._restore_history(snapshot)
+            raise
+        finally:
+            self._running = False
+
+    # ---- per-request consumption ---------------------------------------------------
+
+    async def _next_adapter_event(
+        self,
+        stream: Any,
+        anext_task: asyncio.Future[Any] | None,
+        cancel_task: asyncio.Future[Any],
+        deadline: float,
+    ) -> tuple[Any, asyncio.Future[Any] | None]:
+        """The next adapter event plus the pending stream-read task handle.
+
+        Returns ``(event, anext_task)``: the event is the adapter event or
+        the ``_CANCELLED`` / ``_TIMED_OUT`` sentinel, and ``anext_task`` is
+        the still-running ``stream.__anext__()`` task the caller must pass
+        to ``_shutdown_request`` (or ``None`` when the task completed and
+        its result is returned). Raises ``StopAsyncIteration`` when the
+        stream is complete and ``SnowError`` (or any other exception) when
+        the adapter fails.
+        """
+        loop = asyncio.get_running_loop()
+        if self._cancel_event.is_set():
+            return _CANCELLED, anext_task
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return _TIMED_OUT, anext_task
+        if anext_task is None:
+            anext_task = loop.create_task(stream.__anext__())
+        done, _pending = await asyncio.wait(
+            {anext_task, cancel_task},
+            timeout=remaining,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if cancel_task in done:
+            return _CANCELLED, anext_task
+        if anext_task in done:
+            return anext_task.result(), None
+        return _TIMED_OUT, anext_task
+
+    async def _shutdown_request(
+        self,
+        stream: Any,
+        anext_task: asyncio.Future[Any] | None,
+        cancel_task: asyncio.Future[Any],
+    ) -> None:
+        """Cancel pending request tasks and close the model stream.
+
+        The pending ``stream.__anext__()`` task is cancelled and awaited
+        before the stream is closed, so the adapter's ``finally`` blocks run
+        first and ``aclose`` never hits a still-running generator.
+        """
+        tasks = [
+            task
+            for task in (anext_task, cancel_task)
+            if task is not None and not task.done()
+        ]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await _aclose_quietly(stream)
+
+    # ---- tool execution --------------------------------------------------------------
+
+    def _run_tool(self, call: AdapterToolCall | ToolCallInvalid) -> dict[str, Any]:
+        """Execute one collected call; invalid arguments are never executed."""
+        if isinstance(call, AdapterToolCall):
+            result = self._tools.execute(call.name, call.arguments)
+        else:
+            result = {
+                "ok": False,
+                "error": {
+                    "code": "invalid_params",
+                    "message": "Tool arguments were not valid JSON;"
+                    " resend the call with a JSON object.",
+                },
+            }
+        return _bounded_tool_result(result, self._limits.max_tool_result_bytes)
+
+    # ---- helpers -----------------------------------------------------------------
+
+    def _restore_history(self, snapshot: list[dict[str, Any]]) -> None:
+        """Restore the in-place history to the pre-turn snapshot."""
+        self._history[:] = snapshot
+
+    def _turn_created(self, before: tuple[str, ...]) -> tuple[str, ...]:
+        """Relative paths created during this turn (diff against ``before``)."""
+        return tuple(
+            path for path in self._tools.created_files() if path not in set(before)
+        )

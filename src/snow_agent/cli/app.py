@@ -600,6 +600,61 @@ def _cmd_daemon_status(parsed: ParsedInvocation) -> int:
     return 0
 
 
+# ---- built-in agent -----------------------------------------------------------
+
+
+def _cmd_agent_models(parsed: ParsedInvocation) -> int:
+    result = services.agent_list_models(parsed.options.get("--config"))
+    if parsed.options.get("--json"):
+        emit_json(success_envelope(result))
+        return 0
+    print(f"Model configs ({result['config_path']}):")
+    for model in result["models"]:
+        marker = "  [default]" if model["default"] else ""
+        print(
+            f"  {model['id']}  provider: {model['provider']}"
+            f"  protocol: {model['protocol']}  model: {model['model']}{marker}"
+        )
+    return 0
+
+
+def _cmd_agent_chat(parsed: ParsedInvocation) -> int:
+    if parsed.options.get("--json") or parsed.options.get("--no-input") or not _stdout_is_tty():
+        raise SnowError(
+            "agent_chat_not_interactive",
+            "'agent chat' opens an interactive TUI and needs an interactive terminal.",
+            next_steps=(
+                "Run 'snow-agent agent run --task TEXT [--json]' for"
+                " non-interactive one-shot tasks.",
+            ),
+        )
+    return services.agent_chat_launch(
+        config_path=parsed.options.get("--config"),
+        model_id=parsed.options.get("--model"),
+        cwd=parsed.options.get("--cwd"),
+    )
+
+
+def _cmd_agent_run(parsed: ParsedInvocation) -> int:
+    result = services.agent_run_task(
+        task=str(parsed.options["--task"]),
+        config_path=parsed.options.get("--config"),
+        model_id=parsed.options.get("--model"),
+        cwd=parsed.options.get("--cwd"),
+    )
+    if parsed.options.get("--json"):
+        emit_json(success_envelope(result))
+        return 0
+    print(result["reply"])
+    if result["files"]:
+        print("files:")
+        for path in result["files"]:
+            print(f"  {path}")
+    else:
+        print("no files created")
+    return 0
+
+
 # ---- internal RPC ---------------------------------------------------------------
 
 
@@ -666,6 +721,14 @@ def _forwardable_stdin() -> bytes:
         return b""
 
 
+def _stdout_is_tty() -> bool:
+    """Whether stdout is an interactive terminal; unavailable stdout is not."""
+    try:
+        return bool(sys.stdout is not None and sys.stdout.isatty())
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def _emit_execution(result: ExecutionResult, *, capture: bool) -> int:
     if capture:
         emit_json(result.to_dict())
@@ -725,5 +788,8 @@ _HANDLERS = {
     ("daemon", "start"): _cmd_daemon_start,
     ("daemon", "stop"): _cmd_daemon_stop,
     ("daemon", "status"): _cmd_daemon_status,
+    ("agent", "models"): _cmd_agent_models,
+    ("agent", "chat"): _cmd_agent_chat,
+    ("agent", "run"): _cmd_agent_run,
     ("_rpc",): _cmd_rpc,
 }

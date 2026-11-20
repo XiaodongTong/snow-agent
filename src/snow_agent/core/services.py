@@ -6,6 +6,9 @@ lives here while frontends only parse input and render results.
 
 from __future__ import annotations
 
+import asyncio
+import os
+from pathlib import Path
 from typing import Any
 
 from .config import CommandConfig, ConfigStore
@@ -20,6 +23,9 @@ from .task_transport import remote_call
 __all__ = [
     "add_command",
     "add_host",
+    "agent_chat_launch",
+    "agent_list_models",
+    "agent_run_task",
     "check_command",
     "cancel_delegation",
     "daemon_start",
@@ -275,3 +281,108 @@ def upgrade_package(*, check_only: bool = False) -> dict[str, Any]:
                 steps.append(step)
         result["next_steps"] = steps
     return result
+
+
+# ---- built-in agent ---------------------------------------------------------
+
+
+def agent_list_models(config_path: str | None) -> dict[str, Any]:
+    """Offline listing of the configured agent models (metadata only)."""
+    from .agent_models import describe_models, load_models_config
+
+    config = load_models_config(config_path)
+    return {"models": describe_models(config), "config_path": str(config.config_path)}
+
+
+def _build_session(entry: Any, tools: Any, limits: Any | None = None) -> Any:
+    """The AgentSession construction seam; tests replace this with a fake."""
+    from .agent_loop import AgentSession
+
+    return AgentSession(entry, tools, limits=limits)
+
+
+async def _consume_one_turn(session: Any, task_text: str, api_key: str) -> dict[str, Any]:
+    """Run one turn and reduce its events to the final reply and created files.
+
+    The turn generator is always iterated to its natural end (never abandoned
+    at a terminal event), so closing it never throws GeneratorExit back into
+    the running loop.
+    """
+    from .agent_loop import TextDelta, TurnCancelled, TurnFailed, TurnFinished
+
+    outcome: dict[str, Any] | SnowError | None = None
+    async for event in session.run_turn(task_text, api_key):
+        if isinstance(event, TextDelta):
+            continue
+        if isinstance(event, TurnFinished):
+            outcome = {"reply": event.reply, "files": list(event.created_files)}
+        elif isinstance(event, TurnFailed):
+            outcome = SnowError(
+                event.code,
+                event.message,
+                next_steps=event.next_steps,
+                details={"files": list(event.created_files)},
+            )
+        elif isinstance(event, TurnCancelled):
+            outcome = SnowError(
+                "turn_cancelled",
+                "The agent turn was cancelled before the model answered.",
+                next_steps=("Run the task again, or submit a smaller one.",),
+                details={"files": list(event.created_files)},
+            )
+    if outcome is None:
+        raise SnowError(
+            "model_stream_interrupted",
+            "The agent turn ended without a terminal event.",
+            next_steps=("Retry the task; if it persists, switch models.",),
+        )
+    if isinstance(outcome, SnowError):
+        raise outcome
+    return outcome
+
+
+def agent_run_task(
+    task: str,
+    config_path: str | None,
+    model_id: str | None,
+    cwd: str | None,
+) -> dict[str, Any]:
+    """Run one foreground agent turn and return the model, reply and files."""
+    from .agent_models import load_models_config, read_api_key, select_model
+    from .agent_tools import WorkspaceTools
+
+    if not isinstance(task, str) or not task.strip():
+        raise SnowError(
+            "invalid_task_input",
+            "The task text is empty.",
+            next_steps=("Pass the task with --task 'TEXT'.",),
+        )
+    config = load_models_config(config_path)
+    entry = select_model(config, model_id)
+    api_key = read_api_key(entry)
+    root = Path(cwd) if cwd is not None else Path(os.getcwd())
+    if not root.is_dir():
+        raise SnowError(
+            "invalid_workspace",
+            f"Workspace root {root} is not an existing directory.",
+            next_steps=("Point the agent at an existing workspace directory.",),
+        )
+    # Every configured key file is protected, so the model can never read
+    # another entry's key material through the workspace either.
+    tools = WorkspaceTools(
+        root, sensitive_paths=[item.api_key_path for item in config.entries]
+    )
+    session = _build_session(entry, tools)
+    turn = asyncio.run(_consume_one_turn(session, task, api_key))
+    return {
+        "model": {"id": entry.id, "provider": entry.provider, "model": entry.model},
+        "reply": turn["reply"],
+        "files": turn["files"],
+    }
+
+
+def agent_chat_launch(config_path: str | None, model_id: str | None, cwd: str | None) -> int:
+    """Pre-checked hand-off to the interactive TUI; returns its exit code."""
+    from ..entrypoints import tui
+
+    return tui.launch([], config_path=config_path, model_id=model_id, cwd=cwd)
