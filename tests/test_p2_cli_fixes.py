@@ -20,6 +20,18 @@ def json_out(capsys, *args: str) -> tuple[int, dict]:
     return code, json.loads(capsys.readouterr().out)
 
 
+def test_delegate_submit_help_documents_both_workflows(capsys) -> None:
+    code = run_cli(["delegate", "submit", "--help"])
+    assert code == 0
+    text = capsys.readouterr().out
+    assert "--workflow" in text
+    assert "code-change|free" in text
+    assert "code-change" in text
+    assert "free" in text
+    assert "no git commit" in text
+    assert "clean worktree" in text
+
+
 def test_unknown_format_value_is_structured_error(capsys) -> None:
     code, payload = json_out(capsys, "help", "host", "--format", "xml", "--json")
     assert code == 1

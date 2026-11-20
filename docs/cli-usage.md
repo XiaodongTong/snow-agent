@@ -151,7 +151,10 @@ snow-agent delegate submit --host main --cwd /workspace/repo --agent codex \
 ```
 
 - `--cwd` 是**执行设备上**的项目根目录，按执行端真实路径规范化后作为队列边界；项目可以是单仓库或多独立仓工作区。
-- `--workflow` 可省略，默认且唯一支持 `code-change`，传其他值返回 `unsupported_workflow`。
+- `--workflow` 选择委派流程，可省略，默认 `code-change`。两个值都作用于已交付的全部目标（codex、opencode、claude-code、antigravity、zcode、cursor）。
+  - `code-change`：现有代码变更闭环。要求干净工作区；Agent 实现并自测后，Snow 进入提交阶段并创建受控 git commit。
+  - `free`：只委派。把 `--task` 或 `--file` 的提示词交给所选 Agent 并运行。不要求干净工作区，不进入提交阶段，不创建 git commit。提示词若要求写出报告文件，该文件是调用方要的产物，不是 Snow 受控提交。
+  - 其他值返回 `unsupported_workflow`。
 - `--idempotency-key` 在执行端去重：同键同输入返回原任务，同键不同输入返回 `idempotency_conflict`。跨设备重试（连接断开、响应丢失）自动复用同一请求标识，不会创建第二个任务。
 - 提交成功立即返回 `task_id`；执行设备没启动 daemon 时返回 `daemon_not_running` 并提示先 `daemon start`。
 
@@ -186,7 +189,7 @@ snow-agent task show t-0000000000000000 --json     # 单任务全景
 | 字段 | 含义 |
 | --- | --- |
 | `state` | `queued` / `running` / `blocked` / `unknown` / `completed` / `cancelled` |
-| `stage` | `preflight` → `implement` → `commit` → `finalize` |
+| `stage` | `code-change`：`preflight` → `implement` → `commit` → `finalize`。`free`：`preflight` → `implement` → `finalize`，不进入 `commit` |
 | `queue_position` / `blocked_by` | 项目内排队位置 / 挡住本任务的更早任务 |
 | `session` | 原生 Agent 会话 ID、所在设备与按目标给出的查看指引（codex 用 `codex resume <id>`，opencode 用 `opencode export <id>`，claude-code 用 `claude --resume <id>`，antigravity 的会话存于执行设备 `~/.gemini/antigravity-cli/conversations/`，zcode 用 `node <zcode.cjs> --resume <id>` 且会话数据在执行设备 `~/.zcode/cli/db/db.sqlite` 与 `~/.zcode/cli/log/` JSONL，cursor 用 `agent --resume <id>` / `cursor-agent`） |
 | `plan_adjustments` | 方案校准记录（Agent 对照最新源码的调整说明；`no_change` 标记无需改码） |
@@ -210,6 +213,8 @@ snow-agent task resume t-...    # 核实事实（进程/上报/Git）后从确�
 正常轮次结束但 Agent 漏报时，Snow 自动续接**同一会话**补报，每阶段连续自动补报最多 2 次；超限或真实失败转 `blocked` 并说明原因。同项目任务严格按提交顺序串行，前序任务未完成（含 blocked/unknown）时后续保持排队并展示 `blocked_by`；不同项目并行，重叠仓库不并发写入。
 
 ### 5. 阶段上报（由执行 Agent 调用）
+
+这一节是 `code-change` 的上报契约。`free` 不注入这些提示词，也不要求 `task report`。
 
 提示词以英文提供目标、研发要求和上报入口。Agent 先运行 `snow-agent task report --help` 获取字段与示例；帮助离线可用。实现前必须对照当前代码审视方案，保持目标和验收标准，按代码现状调整实施细节；实现中自测通过，并同步相关测试、文档和指令等 harness，不修改原方案，不自行运行 `git commit`。
 
@@ -248,7 +253,7 @@ Daemon 重启自动恢复中断任务（依据 SQLite 中的持久记录核实�
 | 错误码 | 场景 | 处理 |
 | --- | --- | --- |
 | `daemon_not_running` | 提交时执行设备未运行 daemon | 在执行设备 `snow-agent daemon start` |
-| `unsupported_workflow` | `--workflow` 传了非 `code-change` | 省略该参数 |
+| `unsupported_workflow` | `--workflow` 不是 `code-change` 或 `free` | 使用二者之一；省略则是 `code-change` |
 | `idempotency_conflict` | 幂等键复用但输入不同 | 一个逻辑提交一个键；取回原任务用原输入 |
 | `host_not_found` | `--host` 未注册 | `snow-agent host list` 检查后注册 |
 | `task_not_found` | 任务 ID 不存在 | `snow-agent task list` 查 ID |

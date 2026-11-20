@@ -47,9 +47,11 @@ class Harness:
         self.config_dir = config_dir
         self.workdir = workdir
         self.config_path = workdir / "fake-codex-config.json"
+        self.prompt_dump_path = workdir / "fake-codex-prompts.txt"
         self.config: dict = {"projects": {}}
         self._write_config()
         os.environ["SNOW_FAKE_CODEX_CONFIG"] = str(self.config_path)
+        os.environ["SNOW_FAKE_CODEX_DUMP_PROMPTS"] = str(self.prompt_dump_path)
 
     def _write_config(self) -> None:
         self.config_path.write_text(
@@ -411,6 +413,12 @@ def test_missing_commit_report_resumes_same_session(harness, tmp_path: Path) -> 
     ]
     assert len(final["commits"]) == 1
     assert len(git("log", "--oneline", cwd=repo).splitlines()) == 2
+
+
+def test_free_workflow_runs_prompt_without_commit(harness: Harness, tmp_path: Path) -> None:
+    import _agent_matrix as matrix
+
+    matrix.free_workflow_runs_prompt_without_commit(harness, tmp_path)
 
 
 def stop_agent_groups(harness: Harness, task_id: str) -> None:
