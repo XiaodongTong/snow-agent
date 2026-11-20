@@ -1,10 +1,12 @@
 """Task worker: one process per active task, owning the agent process group.
 
-The worker claims a task from the queue, holds the project/repository locks,
-drives the fixed code-change stages (preflight, implement, commit,
-finalize) and records every transition in the task store. Daemon restarts do
-not touch workers; a dead worker's task is re-verified and requeued by the
-daemon, and the next worker re-attaches to a still-running agent round.
+The worker claims a task from the queue, holds the project/repository locks
+and records every transition in the task store. ``code-change`` drives
+preflight, implement, commit and finalize. ``free`` hands the prompt to the
+agent and finishes when that process exits; it does not check the worktree
+or create a git commit. Daemon restarts do not touch workers; a dead
+worker's task is re-verified and requeued by the daemon, and the next worker
+re-attaches to a still-running agent round.
 """
 
 from __future__ import annotations
@@ -190,6 +192,13 @@ class Worker:
         Discovery failures (not a git project, submodules) block the task
         instead of leaving it queued forever.
         """
+        if delegation.is_free_workflow(task.get("workflow")):
+            # Project lock only. Free delegation does not discover git repos,
+            # so a dirty or non-git directory is not a preflight failure.
+            if not self.locks.acquire("proj", task["project_key"]):
+                self.locks.release()
+                return False
+            return True
         if task["stage"] == "preflight":
             repos = task_git.discover_repos(Path(task["project_key"]))
             repo_keys = [repo.common_dir for repo in repos]
@@ -240,21 +249,30 @@ class Worker:
             while True:
                 task = self.store.get_task(self.task_id)
                 stage = task["stage"]
+                free = delegation.is_free_workflow(task.get("workflow"))
                 if stage == "preflight":
-                    next_stage = self._run_preflight(task)
+                    next_stage = (
+                        self._run_free_preflight(task) if free else self._run_preflight(task)
+                    )
                 elif stage == "implement":
-                    next_stage = self._run_implement(task)
+                    next_stage = self._run_free_agent(task) if free else self._run_implement(task)
                 elif stage == "validate":
                     # Resume persisted tasks from older installations without
                     # changing stored rows or running external test commands.
-                    next_stage = (
-                        "commit" if task_ipc.implementation_ready(self.store, self.task_id)
-                        else "implement"
-                    )
+                    if free:
+                        next_stage = "finalize"
+                    else:
+                        next_stage = (
+                            "commit" if task_ipc.implementation_ready(self.store, self.task_id)
+                            else "implement"
+                        )
                 elif stage == "commit":
-                    next_stage = self._run_commit(task)
+                    # Free tasks must not commit even if a crash left this stage.
+                    next_stage = "finalize" if free else self._run_commit(task)
                 elif stage == "finalize":
-                    next_stage = self._run_finalize(task)
+                    next_stage = (
+                        self._run_free_finish(task) if free else self._run_finalize(task)
+                    )
                     if next_stage is None:
                         print(f"[worker] {self.task_id} completed", flush=True)
                         return 0
@@ -537,6 +555,51 @@ class Worker:
 
     # ---- stages -----------------------------------------------------------------
 
+    def _run_free_preflight(self, task: dict[str, Any]) -> str:
+        """Record that free mode skipped git preflight, then run the agent."""
+        self.store.add_step(
+            self.task_id,
+            "preflight",
+            "preflight_done",
+            {"workflow": delegation.FREE_WORKFLOW, "repos": []},
+        )
+        return "implement"
+
+    def _free_prompt(self, task: dict[str, Any]) -> str:
+        """The caller's prompt, unchanged. Free mode does not wrap a code-change contract."""
+        return Path(task["input_path"]).read_text(encoding="utf-8")
+
+    def _run_free_agent(self, task: dict[str, Any]) -> str:
+        """Run one agent round with the caller's prompt. Do not wait for a commit report."""
+        prompt = self._free_prompt(task)
+        attempt, proc = self._launch_round(task, "implement", prompt, authorized=True)
+        self.proc = proc
+        rc = self._observe_round(attempt, proc)
+        self._verify_writes_stopped(proc)
+        if rc != 0:
+            self.store.finish_attempt(attempt["attempt_id"], "aborted")
+            stderr_tail = (getattr(proc, "stderr_tail", "") or "")[-400:]
+            detail: dict[str, Any] = {
+                "stage": "implement",
+                "exit_code": rc,
+                "workflow": delegation.FREE_WORKFLOW,
+            }
+            if stderr_tail:
+                detail["stderr_tail"] = stderr_tail
+            raise StageBlocked("agent_failed", detail)
+        self.store.finish_attempt(attempt["attempt_id"], "done")
+        return "finalize"
+
+    def _run_free_finish(self, task: dict[str, Any]) -> None:
+        """Complete a free delegation without checking or creating commits."""
+        self.store.update_task(
+            self.task_id, state="completed", blocked_reason=None, blocked_detail=None
+        )
+        self.store.add_step(
+            self.task_id, "finalize", "completed", {"workflow": delegation.FREE_WORKFLOW}
+        )
+        return None
+
     def _run_preflight(self, task: dict[str, Any]) -> str | None:
         try:
             repos = task_git.discover_repos(Path(task["project_key"]))
@@ -604,6 +667,8 @@ class Worker:
         return "commit"
 
     def _run_commit(self, task: dict[str, Any]) -> str | None:
+        if delegation.is_free_workflow(task.get("workflow")):
+            return "finalize"
         self._ensure_ipc()
         _, agent_alive = delegation.attempt_agent_alive(self.store, task)
         if self.store.latest_report(self.task_id, "committed") is not None and not agent_alive:
@@ -636,6 +701,8 @@ class Worker:
         return "finalize"
 
     def _run_finalize(self, task: dict[str, Any]) -> str | None:
+        if delegation.is_free_workflow(task.get("workflow")):
+            return self._run_free_finish(task)
         if self.store.latest_report(self.task_id, "committed") is None:
             return "commit"
         done = self._recorded_commits()

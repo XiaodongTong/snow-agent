@@ -734,12 +734,14 @@ DELEGATE = CommandDecl(
     summary="Submit development work to native coding agents.",
     usage="snow-agent delegate SUBCOMMAND [OPTIONS]",
     details=(
-        "Delegation runs a plan through the fixed code-change workflow on the"
-        " device that owns the project: an independent agent session implements and"
-        " self-tests, then reports through the CLI. The same session reports a commit"
-        " message and the CLI validates Git state and commits. Delivered targets are codex,"
-        " opencode, claude-code,"
-        " antigravity, zcode and cursor; only targets passing the current device's"
+        "Delegation runs a task on the device that owns the project. --workflow"
+        " selects the pipeline. code-change (the default) is an independent agent"
+        " session that implements and self-tests, then reports a commit message"
+        " so the CLI can validate Git state and commit. free hands the prompt to"
+        " that same agent and runs it only: no clean-worktree check, no commit"
+        " stage and no git commit. Delivered targets are codex, opencode,"
+        " claude-code, antigravity, zcode and cursor; both workflows apply to"
+        " every delivered target. Only targets passing the current device's"
         " checks are listed."
     ),
 )
@@ -749,15 +751,21 @@ DELEGATE_SUBMIT = _leaf(
     summary="Submit one plan as a persistent, queued task.",
     usage=(
         "snow-agent delegate submit --cwd PATH --agent AGENT (--file FILE | --task TEXT)"
-        " [--host HOST] [--workflow code-change] [--idempotency-key KEY]"
+        " [--host HOST] [--workflow code-change|free] [--idempotency-key KEY]"
     ),
     details=(
         "The plan file is read on the calling machine, transferred as an immutable"
         " UTF-8 snapshot (max 256 KiB) and executed on the device that owns the"
         " project directory (--host, default local). Submission returns a task id"
-        " immediately; the queue, agent rounds, reports and commits continue on"
-        " the execution device without the caller staying online. --workflow"
-        " defaults to the only built-in flow, code-change. The daemon must be"
+        " immediately; the queue and agent rounds continue on the execution"
+        " device without the caller staying online. --workflow selects the"
+        " pipeline and defaults to code-change: that flow requires a clean git"
+        " worktree, then implements, self-tests and creates a verified git"
+        " commit. free hands the --task or --file prompt to the chosen agent"
+        " (codex, opencode, claude-code, antigravity, zcode or cursor) and runs"
+        " it. free does not require a clean worktree, does not enter the commit"
+        " stage and does not create a git commit. A file the agent writes"
+        " because the prompt asked for one is the caller's output. The daemon must be"
         " running on the execution device. Without --provider/--model/--reasoning"
         " /--fast the agent keeps using the model the user last selected there"
         " (ZCode always pins its own account-plan model); a specified selection"
@@ -781,7 +789,12 @@ DELEGATE_SUBMIT = _leaf(
             "--host", "HOST", "Execution device: 'local' or a registered host.", default="local"
         ),
         _value(
-            "--workflow", "WORKFLOW", "Built-in workflow; defaults to code-change.",
+            "--workflow",
+            "WORKFLOW",
+            "Delegation workflow. code-change runs implement, self-test and a"
+            " Snow git commit, and requires a clean worktree. free hands the"
+            " prompt to any delivered agent and runs it, with no clean-worktree"
+            " check, no commit stage and no git commit.",
             default="code-change",
         ),
         _value("--idempotency-key", "KEY", "Deduplicate retries of the same submission."),
@@ -819,6 +832,8 @@ DELEGATE_SUBMIT = _leaf(
         " --model grok-4.7 --reasoning high --fast --task 'Plan text'",
         "snow-agent delegate submit --host main --cwd /workspace/repo --agent claude-code"
         " --file ./plans/B.md --idempotency-key issue-123-B",
+        "snow-agent delegate submit --cwd /workspace/repo --agent codex --workflow free"
+        " --task 'Run the tests and write report.md'",
     ),
     output=(
         "stdout: task id, host, project, state, queue position;"
@@ -829,7 +844,10 @@ DELEGATE_SUBMIT = _leaf(
     ),
     errors=(
         ("daemon_not_running", "The task daemon on the execution device is not running."),
-        ("unsupported_workflow", "Only the built-in code-change workflow exists."),
+        (
+            "unsupported_workflow",
+            "Workflow must be code-change or free.",
+        ),
         ("unknown_agent", "The agent is not a delivered delegation target."),
         ("invalid_cwd", "The project path does not exist on the execution device."),
         ("invalid_task_input", "Empty, oversized or non-UTF-8 plan text."),
@@ -846,8 +864,10 @@ DELEGATE_SUBMIT = _leaf(
         ),
     ),
     side_effects=(
-        "Persists the task on the execution device; the daemon then starts a worker"
-        " that runs the agent and creates verified git commits in the project."
+        "Persists the task on the execution device. code-change then starts a"
+        " worker that runs the agent and creates verified git commits. free"
+        " starts a worker that runs the agent with the prompt and does not"
+        " create a git commit."
     ),
     next_steps=(
         "snow-agent task list --cwd PATH",
