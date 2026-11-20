@@ -215,22 +215,26 @@ def test_s_tag_minor_major_explicit(tmp_path: Path) -> None:
         assert git("-C", str(repo), "rev-parse", f"v{expected}").strip()
 
 
-def test_s_tag_refuses_dirty_worktree(tmp_path: Path) -> None:
+def test_s_tag_allows_dirty_worktree(tmp_path: Path) -> None:
+    """发布不校验工作区。脏 README 没有 PyPI 链接时原样进入发布提交。"""
     repo = init_version_tree(tmp_path)
     (repo / "README.md").write_text("dirty\n", encoding="utf-8")
-    result = run_script(repo / "script" / "s-tag.sh", "patch")
-    assert result.returncode == 1
-    assert "工作区不干净" in result.stderr
-    assert read_version(repo) == "0.1.0"
+    result = run_script(repo / "script" / "s-tag.sh", "3")
+    assert result.returncode == 0, result.stderr
+    assert read_version(repo) == "0.1.1"
+    assert (repo / "README.md").read_text(encoding="utf-8") == "dirty\n"
+    assert git("-C", str(repo), "rev-parse", "v0.1.1").strip()
 
 
-def test_s_tag_refuses_non_main_branch(tmp_path: Path) -> None:
+def test_s_tag_tags_the_current_branch(tmp_path: Path) -> None:
+    """发布不要求 main，tag 打在当前分支上。"""
     repo = init_version_tree(tmp_path)
     git("-C", str(repo), "checkout", "-b", "feature")
-    result = run_script(repo / "script" / "s-tag.sh", "patch")
-    assert result.returncode == 1
-    assert "main" in result.stderr
-    assert read_version(repo) == "0.1.0"
+    result = run_script(repo / "script" / "s-tag.sh", "3")
+    assert result.returncode == 0, result.stderr
+    assert read_version(repo) == "0.1.1"
+    assert git("-C", str(repo), "branch", "--show-current").strip() == "feature"
+    assert git("-C", str(repo), "rev-parse", "v0.1.1").strip()
 
 
 def test_s_tag_refuses_existing_tag(tmp_path: Path) -> None:
@@ -244,9 +248,14 @@ def test_s_tag_refuses_existing_tag(tmp_path: Path) -> None:
 
 def test_s_tag_refuses_invalid_argument(tmp_path: Path) -> None:
     repo = init_version_tree(tmp_path)
-    for bad in ("", "beta", "1.2", "1.2.3.4"):
-        result = run_script(repo / "script" / "s-tag.sh", bad) if bad else run_script(
-            repo / "script" / "s-tag.sh"
-        )
+    for bad in ("beta", "1.2", "1.2.3.4"):
+        result = run_script(repo / "script" / "s-tag.sh", bad)
         assert result.returncode == 1, bad
         assert read_version(repo) == "0.1.0"
+
+
+def test_s_tag_default_argument_is_patch(tmp_path: Path) -> None:
+    repo = init_version_tree(tmp_path)
+    result = run_script(repo / "script" / "s-tag.sh")
+    assert result.returncode == 0, result.stderr
+    assert read_version(repo) == "0.1.1"
