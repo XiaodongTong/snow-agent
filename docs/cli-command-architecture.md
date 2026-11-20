@@ -55,6 +55,8 @@ snow-agent
 - 源码 editable、本地路径或 VCS 安装不会被 PyPI 包覆盖，有新版本时分别返回 `upgrade_editable`、`upgrade_unmanaged`。没有发行版元数据时返回 `upgrade_not_installed`。
 - `uvx` / `uv tool run` 的一次性环境没有可持久替换的安装。有新版本时返回 `upgrade_ephemeral`，下一步是 `uvx --refresh snow-agent`，或先 `uv tool install snow-agent`。
 - 命令不接受包名、版本号或索引 URL，不用 sudo。安装器输出里的 URL 用户信息会从错误详情中去掉。
+- 版本检查的代理选择与 curl 一致：`https_proxy`/`HTTPS_PROXY` 优先于 `all_proxy`/`ALL_PROXY`，`http_proxy` 不用于这次 HTTPS 请求，`no_proxy`/`NO_PROXY` 命中则直连。环境里没有代理变量时使用操作系统代理（macOS 系统配置、Windows Internet 设置），包括只配置了 SOCKS 的系统代理。支持 `http`、`https` 和 `socks4`/`socks4a`/`socks5`/`socks5h`；没写协议的代理地址按 HTTP 代理，缺省端口与 curl 一样是 1080。不关闭 TLS 校验。
+- `upgrade_check_failed` 的 `details.reason` 是底层错误文本（URL 用户信息已去掉），不是只有异常类名。
 - 成功后当前进程仍是旧代码。`daemon_running` 为真时，调度器要 `daemon stop` 后再 `daemon start` 才加载新代码；已经在跑的 Worker 把当前轮次跑完。
 - `--check` 在有新版本但不能自动替换时仍成功退出：`can_upgrade` 为 false，`blocker` 为上面的错误码。真正执行升级时同一情况改为该错误码的失败结果。
 
@@ -305,7 +307,7 @@ snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna --task 'List 
 
 - **模型配置解析**：`models.yaml` 按 `--config PATH` > `$SNOW_AGENT_CONFIG_DIR/models.yaml` > `~/.snow-agent/models.yaml` 解析。顶层 `models` 列表，每项必填 `id`/`provider`/`protocol`/`base_url`/`model`/`api_key_file`，可选顶层 `default_model`；`protocol` 限 `openai`/`anthropic`，`base_url` 必须 HTTPS。`api_key_file` 相对 YAML 所在目录解析，按请求即时读取单行明文密钥，不进环境变量、日志或 shell。模型选择优先级 `--model ID` > `default_model` > 首个条目；id 区分大小写且不可重复。
 
-- **协议适配**：`openai` 经 `litellm.acompletion` 流式调用（路由为 `openai/<model>`；`gpt-6-luna` 携带工具调用时发送 `reasoning_effort=none`）；`anthropic` 经直连 httpx SSE 流式传输 POST 到 `<base_url>/v1/messages`（litellm-core 的 anthropic 透传需代理侧 fastapi 依赖，不使用），thinking 块（含 signature）在该会话历史中原样保留与回放。协议错误映射为结构化错误码（`model_auth_failed`、`model_rate_limited`、`model_request_failed`、`model_stream_interrupted`、`model_request_timeout`），只携带状态码与错误类别，不含密钥或上游错误正文。
+- **协议适配**：`openai` 经直连 httpx SSE 流式传输 POST `<base_url>/chat/completions`（请求体 `model` 为配置的模型 id，不附加供应商前缀；`gpt-6-luna` 携带工具调用时发送 `reasoning_effort=none`）；`anthropic` 经直连 httpx SSE 流式传输 POST 到 `<base_url>/v1/messages`，thinking 块（含 signature）在该会话历史中原样保留与回放。协议错误映射为结构化错误码（`model_auth_failed`、`model_rate_limited`、`model_request_failed`、`model_stream_interrupted`、`model_request_timeout`），只携带状态码与错误类别，不含密钥或上游错误正文。
 
 - **工具与工作区安全**：首阶段工具为 Glob（模式匹配列文件）、Grep（字面量文本搜索，非正则）、Read（按行窗口读取）、Write（仅新建，绝不覆盖已有文件）；路径一律工作区相对，拒绝绝对路径、`..` 逃逸、symlink 逃逸与特殊文件，遍历不跟随 symlink。`.git/`、`.env`/`*.env` 与当前配置引用的密钥文件（含经 symlink 指向者）对遍历跳过、对直接访问返回 `sensitive_path`。结果上限带截断标记：Glob/Grep 各 200 条，Read 2000 行 / 256 KiB（单次调用读取 8 MiB），Write 256 KiB，Grep 单文件扫描 512 KiB（单次调用 8 MiB），单行缓冲 1 MiB（超长行按标记截断、余量跳过），单匹配行保留 500 字符。
 
@@ -313,7 +315,7 @@ snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna --task 'List 
 
 - **TUI 行为**：ctrl+j 发送多行输入，ctrl+c 取消运行中的轮次、空闲时退出；回答以 Markdown 流式渲染，逐工具显示开始/成功/失败行并汇报新建文件。后续轮次复用同一会话（每模型保留各自对话）；空闲时经模型菜单切换模型会开启全新对话，旧 provider 永远不会收到旧历史。需要交互终端：`--json`/`--no-input` 或非 TTY 调用 `agent chat` 返回结构化 `agent_chat_not_interactive` 并指向 `agent run`。缺少 `models.yaml` 时 TUI 显示首启配置引导界面。
 
-- **结果与依赖**：`agent run --json` 成功输出 `{schema_version, ok, model:{id, provider, model}, reply, files}`；失败走统一 SnowError 信封，新建文件路径在 `details.files`。`agent models --json` 输出 `{schema_version, ok, models:[...], config_path}`。litellm-core、httpx、textual 与 PyYAML 为运行时依赖，且均为懒加载：帮助查看与 `agent models` 离线可用，不加载模型调用栈。
+- **结果与依赖**：`agent run --json` 成功输出 `{schema_version, ok, model:{id, provider, model}, reply, files}`；失败走统一 SnowError 信封，新建文件路径在 `details.files`。`agent models --json` 输出 `{schema_version, ok, models:[...], config_path}`。httpx、textual 与 PyYAML 为运行时依赖，且均为懒加载：帮助查看与 `agent models` 离线可用，不加载模型调用栈。
 
 - 后续按需扩展 Bash/Edit 等工具、会话持久化、后台运行与远端工作区。
 

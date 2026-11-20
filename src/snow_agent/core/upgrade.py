@@ -1,23 +1,33 @@
 """Upgrade the running snow-agent install to the latest stable PyPI release.
 
-The version check always uses the public PyPI JSON API. The install step
-follows how this process was installed: pip in the current interpreter, pipx,
-or ``uv tool``. Editable checkouts, local or VCS installs, and one-shot uvx
-environments are not replaced.
+The version check always uses the public PyPI JSON API. It follows curl's
+proxy environment (``https_proxy``, otherwise ``all_proxy``, honoring
+``no_proxy``) and the operating-system proxy when those variables are unset.
+TLS verification stays enabled. The install step follows how this process was
+installed: pip in the current interpreter, pipx, or ``uv tool``. Editable
+checkouts, local or VCS installs, and one-shot uvx environments are not replaced.
 """
 
 from __future__ import annotations
 
+import base64
+import http.client
 import importlib.metadata
 import importlib.util
+import io
+import ipaddress
 import json
 import os
 import re
 import shutil
 import site
+import socket
+import ssl
 import subprocess
 import sys
 import sysconfig
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -35,7 +45,10 @@ UPGRADE_TIMEOUT_S = 180.0
 _MAX_BODY = 2 * 1024 * 1024
 _PYPI_HOSTS = frozenset({"pypi.org", "files.pythonhosted.org"})
 _STABLE_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
-_URL_USERINFO_RE = re.compile(r"(https?://)[^/\s:@]+:[^/\s@]+@")
+_URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@")
+_SOCKS_SCHEMES = frozenset({"socks", "socks4", "socks4a", "socks5", "socks5h"})
+_DEFAULT_PROXY_PORT = 1080
+_ADDR_ATTEMPT_S = 2.0
 _OUTPUT_TAIL = 800
 
 
@@ -229,9 +242,496 @@ def classify_install(env: InstallEnv) -> InstallInfo:
     return _ready("pip", _pip_command(env))
 
 
+def _failure_reason(err: BaseException) -> str:
+    """Underlying error text for ``details.reason``, without URL userinfo."""
+    if isinstance(err, urllib.error.HTTPError):
+        text = f"HTTP {err.code}: {err.reason}"
+    else:
+        reason = getattr(err, "reason", None)
+        if isinstance(reason, BaseException):
+            text = f"{type(reason).__name__}: {reason}"
+        elif isinstance(reason, str) and reason.strip():
+            text = reason.strip()
+        else:
+            text = str(err).strip() or type(err).__name__
+    return scrub_text(text).strip() or type(err).__name__
+
+
+def _proxy_map() -> dict[str, str]:
+    """Scheme to proxy URL, from the environment or the operating-system proxy."""
+    found = urllib.request.getproxies()
+    return {key: value for key, value in found.items() if isinstance(value, str)}
+
+
+def _ascii_host(host: str) -> str:
+    if ":" in host:
+        return host
+    try:
+        return host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return host
+
+
+def _normalize_proxy(raw: str, key: str) -> str:
+    """Turn a curl-style proxy value into an absolute proxy URL.
+
+    A value without a scheme is an HTTP proxy, matching curl. The macOS system
+    SOCKS entry is reported as ``http://host:port`` under the ``socks`` key;
+    that key is still a SOCKS proxy. The default port is curl's 1080.
+    """
+    text = raw.strip()
+    if "://" not in text:
+        text = "http://" + text
+    parsed = urllib.parse.urlsplit(text)
+    scheme = (parsed.scheme or "http").lower()
+    if key == "socks" and scheme not in _SOCKS_SCHEMES:
+        scheme = "socks5"
+    host = parsed.hostname
+    if not host:
+        raise OSError("proxy URL has no host")
+    port = parsed.port or _DEFAULT_PROXY_PORT
+    auth = ""
+    if parsed.username is not None:
+        user = urllib.parse.quote(urllib.parse.unquote(parsed.username), safe="")
+        if parsed.password is None:
+            auth = f"{user}@"
+        else:
+            password = urllib.parse.quote(urllib.parse.unquote(parsed.password), safe="")
+            auth = f"{user}:{password}@"
+    host_text = f"[{host}]" if ":" in host else host
+    return f"{scheme}://{auth}{host_text}:{port}"
+
+
+def _select_proxy(hostname: str) -> str | None:
+    """Proxy URL curl would use for an HTTPS request to ``hostname``.
+
+    ``https_proxy`` wins over ``all_proxy``. ``http_proxy`` is not used for
+    HTTPS. When no proxy environment variable is set, ``getproxies`` supplies
+    the macOS or Windows system proxy, including a SOCKS-only system proxy.
+    ``no_proxy`` and the system bypass list skip the proxy.
+    """
+    if hostname and urllib.request.proxy_bypass(hostname):
+        return None
+    proxies = _proxy_map()
+    for key in ("https", "all", "socks"):
+        raw = proxies.get(key, "").strip()
+        if raw:
+            return _normalize_proxy(raw, key)
+    return None
+
+
+def _client_context() -> ssl.SSLContext:
+    """Default TLS context. Certificate verification stays enabled."""
+    context = ssl.create_default_context()
+    context.set_alpn_protocols(["http/1.1"])
+    if getattr(context, "post_handshake_auth", None) is not None:
+        context.post_handshake_auth = True
+    return context
+
+
+def _timeout_seconds(timeout: object) -> float:
+    if isinstance(timeout, (int, float)) and timeout > 0:
+        return float(timeout)
+    return CHECK_TIMEOUT_S
+
+
+def _tcp_connect(host: str, port: int, timeout: float) -> socket.socket:
+    """Connect, trying each resolved address before the overall deadline.
+
+    A refused or black-holed address does not consume the whole timeout when
+    another address is available, which is the case curl covers with Happy
+    Eyeballs.
+    """
+    deadline = time.monotonic() + timeout
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        raise
+    addresses: list[tuple[int, int, int, tuple]] = []
+    seen: set[tuple] = set()
+    for family, socktype, proto, _canon, sockaddr in infos:
+        key = (family, sockaddr)
+        if key in seen:
+            continue
+        seen.add(key)
+        addresses.append((family, socktype, proto, sockaddr))
+    if not addresses:
+        raise OSError(f"could not resolve {host}")
+    last: Exception | None = None
+    for index, (family, socktype, proto, sockaddr) in enumerate(addresses):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        attempt = remaining if index == len(addresses) - 1 else min(_ADDR_ATTEMPT_S, remaining)
+        sock = socket.socket(family, socktype, proto)
+        try:
+            sock.settimeout(attempt)
+            sock.connect(sockaddr)
+            sock.settimeout(timeout)
+            return sock
+        except OSError as err:
+            last = err
+            sock.close()
+    if last is None:
+        raise TimeoutError(f"timed out connecting to {host}")
+    raise last
+
+
+def _recv_exact(sock: socket.socket, size: int) -> bytes:
+    chunks = []
+    remaining = size
+    while remaining:
+        chunk = sock.recv(remaining)
+        if not chunk:
+            raise ConnectionError("proxy closed the connection")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _read_http_header(sock) -> bytes:
+    data = bytearray()
+    while b"\r\n\r\n" not in data:
+        chunk = sock.recv(1)
+        if not chunk:
+            raise ConnectionError("proxy closed during CONNECT")
+        data += chunk
+        if len(data) > 65536:
+            raise OSError("proxy CONNECT response too large")
+    return bytes(data)
+
+
+def _proxy_auth_header(parsed: urllib.parse.SplitResult) -> str:
+    if parsed.username is None:
+        return ""
+    user = urllib.parse.unquote(parsed.username)
+    password = urllib.parse.unquote(parsed.password or "")
+    token = base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+    return f"Proxy-Authorization: Basic {token}\r\n"
+
+
+def _send_connect(sock, host: str, port: int, parsed: urllib.parse.SplitResult) -> None:
+    authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    payload = (
+        f"CONNECT {authority} HTTP/1.1\r\n"
+        f"Host: {authority}\r\n"
+        f"{_proxy_auth_header(parsed)}"
+        "\r\n"
+    ).encode("ascii")
+    sock.sendall(payload)
+    header = _read_http_header(sock)
+    status = header.split(b"\r\n", 1)[0].decode("iso-8859-1", "replace").strip()
+    parts = status.split()
+    code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+    if code != 200:
+        raise OSError(f"Tunnel connection failed: {status}")
+
+
+class _TunnelIO(io.RawIOBase):
+    """Binary reader over a TLS stream that is itself tunneled through TLS."""
+
+    def __init__(self, tunnel: _NestedTLS) -> None:
+        self._tunnel = tunnel
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        data = self._tunnel.recv(len(buffer))
+        size = len(data)
+        buffer[:size] = data
+        return size
+
+
+class _NestedTLS:
+    """TLS to the origin, carried inside an already-encrypted proxy socket.
+
+    ``SSLContext.wrap_socket`` cannot nest TLS: it would handshake on the raw
+    file descriptor and skip the proxy's TLS. This speaks the inner handshake
+    through the outer socket.
+    """
+
+    def __init__(self, outer, context: ssl.SSLContext, server_hostname: str) -> None:
+        self._outer = outer
+        self._incoming = ssl.MemoryBIO()
+        self._outgoing = ssl.MemoryBIO()
+        self._ssl = context.wrap_bio(
+            self._incoming,
+            self._outgoing,
+            server_hostname=server_hostname,
+        )
+        self._handshake()
+
+    def _flush(self) -> None:
+        data = self._outgoing.read()
+        if data:
+            self._outer.sendall(data)
+
+    def _read_more(self) -> None:
+        self._flush()
+        chunk = self._outer.recv(16384)
+        if not chunk:
+            self._incoming.write_eof()
+            raise ConnectionError("connection closed during TLS handshake")
+        self._incoming.write(chunk)
+
+    def _handshake(self) -> None:
+        while True:
+            try:
+                self._ssl.do_handshake()
+                self._flush()
+                return
+            except ssl.SSLWantReadError:
+                self._read_more()
+            except ssl.SSLWantWriteError:
+                self._flush()
+
+    def recv(self, size: int) -> bytes:
+        while True:
+            try:
+                data = self._ssl.read(size)
+                self._flush()
+                return data
+            except ssl.SSLWantReadError:
+                self._read_more()
+            except ssl.SSLWantWriteError:
+                self._flush()
+
+    def sendall(self, data: bytes) -> None:
+        view = memoryview(data)
+        while view:
+            try:
+                sent = self._ssl.write(view)
+                self._flush()
+                view = view[sent:]
+            except ssl.SSLWantReadError:
+                self._read_more()
+            except ssl.SSLWantWriteError:
+                self._flush()
+
+    def settimeout(self, timeout) -> None:
+        self._outer.settimeout(timeout)
+
+    def makefile(self, mode: str = "rb", buffering=None, *args, **kwargs):
+        if "b" not in mode or "r" not in mode:
+            raise OSError(f"unsupported socket mode {mode}")
+        return io.BufferedReader(_TunnelIO(self))
+
+    def close(self) -> None:
+        try:
+            self._ssl.unwrap()
+        except ssl.SSLError:
+            pass
+        self._flush()
+        self._outer.close()
+
+
+def _socks_connect(parsed: urllib.parse.SplitResult, host: str, port: int, timeout: float):
+    scheme = parsed.scheme.lower()
+    if scheme == "socks":
+        scheme = "socks5"
+    proxy_host = parsed.hostname or ""
+    proxy_port = parsed.port or _DEFAULT_PROXY_PORT
+    sock = _tcp_connect(proxy_host, proxy_port, timeout)
+    try:
+        sock.settimeout(timeout)
+        if scheme in {"socks5", "socks5h"}:
+            _socks5_greet(sock, parsed)
+            _socks5_connect(sock, scheme, host, port)
+        else:
+            _socks4_connect(sock, scheme, parsed, host, port)
+        return sock
+    except Exception:
+        sock.close()
+        raise
+
+
+def _socks5_greet(sock, parsed: urllib.parse.SplitResult) -> None:
+    user = urllib.parse.unquote(parsed.username) if parsed.username is not None else None
+    password = urllib.parse.unquote(parsed.password or "")
+    if user is None:
+        sock.sendall(b"\x05\x01\x00")
+    else:
+        sock.sendall(b"\x05\x02\x00\x02")
+    version, method = _recv_exact(sock, 2)
+    if version != 5:
+        raise OSError(f"SOCKS5 proxy returned version {version}")
+    if method == 2:
+        if user is None:
+            raise OSError("SOCKS5 proxy requires a username")
+        raw_user = user.encode()
+        raw_password = password.encode()
+        if not raw_user or len(raw_user) > 255 or len(raw_password) > 255:
+            raise OSError("SOCKS5 username or password has an unsupported length")
+        sock.sendall(
+            bytes([1, len(raw_user)]) + raw_user + bytes([len(raw_password)]) + raw_password
+        )
+        auth_version, status = _recv_exact(sock, 2)
+        if auth_version != 1 or status != 0:
+            raise OSError("SOCKS5 proxy rejected the username or password")
+    elif method != 0:
+        raise OSError(f"SOCKS5 proxy rejected authentication method {method}")
+
+
+def _socks5_connect(sock, scheme: str, host: str, port: int) -> None:
+    if scheme == "socks5h":
+        domain = _ascii_host(host).encode("ascii")
+        if len(domain) > 255:
+            raise OSError("SOCKS5 target host name is too long")
+        body = b"\x05\x01\x00\x03" + bytes([len(domain)]) + domain
+    else:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        sockaddr = infos[0][4]
+        ip = _ip_address(sockaddr[0])
+        if ip.version == 4:
+            body = b"\x05\x01\x00\x01" + ip.packed
+        else:
+            body = b"\x05\x01\x00\x04" + ip.packed
+    sock.sendall(body + port.to_bytes(2, "big"))
+    version, status, _reserved, atyp = _recv_exact(sock, 4)
+    if version != 5:
+        raise OSError(f"SOCKS5 proxy returned version {version}")
+    if atyp == 1:
+        _recv_exact(sock, 4)
+    elif atyp == 3:
+        _recv_exact(sock, _recv_exact(sock, 1)[0])
+    elif atyp == 4:
+        _recv_exact(sock, 16)
+    _recv_exact(sock, 2)
+    if status != 0:
+        raise OSError(f"SOCKS5 proxy rejected the connection (status {status})")
+
+
+def _ip_address(text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    return ipaddress.ip_address(text)
+
+
+def _socks4_connect(sock, scheme: str, parsed, host: str, port: int) -> None:
+    user = urllib.parse.unquote(parsed.username or "").encode("ascii", "replace")
+    if scheme == "socks4a":
+        domain = _ascii_host(host).encode("ascii")
+        request = (
+            b"\x04\x01"
+            + port.to_bytes(2, "big")
+            + b"\x00\x00\x00\x01"
+            + user
+            + b"\x00"
+            + domain
+            + b"\x00"
+        )
+    else:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+        ip = _ip_address(infos[0][4][0]).packed
+        request = b"\x04\x01" + port.to_bytes(2, "big") + ip + user + b"\x00"
+    sock.sendall(request)
+    reply = _recv_exact(sock, 8)
+    if reply[1] != 0x5A:
+        raise OSError(f"SOCKS4 proxy rejected the connection (status {reply[1]})")
+
+
+def _open_proxy_tunnel(
+    proxy_url: str,
+    host: str,
+    port: int,
+    timeout: float,
+    context: ssl.SSLContext,
+):
+    """Return a socket that already speaks TLS to ``host`` through the proxy."""
+    parsed = urllib.parse.urlsplit(proxy_url)
+    scheme = parsed.scheme.lower()
+    target = _ascii_host(host)
+    if scheme in _SOCKS_SCHEMES or scheme == "socks":
+        tunnel = _socks_connect(parsed, target, port, timeout)
+        try:
+            tunnel.settimeout(timeout)
+            return context.wrap_socket(tunnel, server_hostname=target)
+        except Exception:
+            tunnel.close()
+            raise
+    proxy_host = parsed.hostname or ""
+    proxy_port = parsed.port or _DEFAULT_PROXY_PORT
+    sock = _tcp_connect(proxy_host, proxy_port, timeout)
+    try:
+        sock.settimeout(timeout)
+        if scheme == "https":
+            sock = context.wrap_socket(sock, server_hostname=_ascii_host(proxy_host))
+        _send_connect(sock, target, port, parsed)
+        if scheme == "https":
+            return _NestedTLS(sock, context, target)
+        return context.wrap_socket(sock, server_hostname=target)
+    except Exception:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
+
+
+class _SnowHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection that can reach the origin directly or through a proxy."""
+
+    def __init__(
+        self,
+        host,
+        port=None,
+        *,
+        timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
+        context=None,
+        proxy=None,
+    ):
+        super().__init__(host, port, timeout=timeout, context=context)
+        self._snow_proxy = proxy
+
+    def connect(self) -> None:
+        timeout = _timeout_seconds(self.timeout)
+        server_name = _ascii_host(self.host)
+        if self._snow_proxy:
+            self.sock = _open_proxy_tunnel(
+                self._snow_proxy,
+                server_name,
+                self.port,
+                timeout,
+                self._context,
+            )
+            return
+        raw = _tcp_connect(server_name, self.port, timeout)
+        raw.settimeout(timeout)
+        self.sock = self._context.wrap_socket(raw, server_hostname=server_name)
+
+
+class _SnowHTTPSHandler(urllib.request.HTTPSHandler):
+    """Open HTTPS URLs with curl-compatible proxy selection."""
+
+    def https_open(self, req):
+        hostname = urllib.parse.urlparse(req.full_url).hostname or ""
+        proxy = _select_proxy(hostname)
+
+        def factory(host, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, context=None, **kwargs):
+            return _SnowHTTPSConnection(
+                host,
+                timeout=timeout,
+                context=context or self._context,
+                proxy=proxy,
+            )
+
+        return self.do_open(factory, req, context=self._context)
+
+
+def _build_opener(context: ssl.SSLContext | None = None) -> urllib.request.OpenerDirector:
+    # An explicit empty ProxyHandler stops urllib from applying getproxies()
+    # itself. urllib drops all_proxy for https:// URLs and speaks HTTP CONNECT
+    # at a SOCKS proxy.
+    handler = _SnowHTTPSHandler(context=context or _client_context())
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), handler)
+
+
+def _open_request(request, timeout, *, context: ssl.SSLContext | None = None):
+    return _build_opener(context).open(request, timeout=timeout)
+
+
 def fetch_pypi_payload(opener=None) -> dict[str, Any]:
     """Read the snow-agent project JSON from public PyPI."""
-    open_fn = opener or urllib.request.urlopen
+    open_fn = opener or _open_request
     request = urllib.request.Request(
         PYPI_JSON_URL,
         headers={
@@ -253,7 +753,7 @@ def fetch_pypi_payload(opener=None) -> dict[str, Any]:
             next_steps=(
                 "Check network access to https://pypi.org and retry 'snow-agent upgrade'.",
             ),
-            details={"reason": type(err).__name__},
+            details={"reason": _failure_reason(err)},
         ) from err
     if len(body) > _MAX_BODY:
         raise SnowError(
@@ -268,7 +768,7 @@ def fetch_pypi_payload(opener=None) -> dict[str, Any]:
             "upgrade_check_failed",
             "PyPI did not return JSON for the snow-agent project.",
             next_steps=("Retry 'snow-agent upgrade'.",),
-            details={"reason": type(err).__name__},
+            details={"reason": _failure_reason(err)},
         ) from err
     if not isinstance(payload, dict):
         raise SnowError(
@@ -397,7 +897,7 @@ def _invoke(argv: list[str]) -> subprocess.CompletedProcess[str]:
             "upgrade_failed",
             f"The upgrade command could not be started ({type(err).__name__}).",
             next_steps=("Retry 'snow-agent upgrade'.",),
-            details={"reason": type(err).__name__},
+            details={"reason": _failure_reason(err)},
         ) from err
 
 

@@ -23,7 +23,8 @@ snow upgrade --check --json
 ```
 
 - `pip` 安装使用当前解释器的 `python -m pip install --upgrade snow-agent`（用户目录安装加 `--user`；解释器被标记为外部管理时加 `--break-system-packages`）。`pipx` 安装执行 `pipx upgrade snow-agent`。`uv tool` 安装执行 `uv tool upgrade snow-agent`。
-- 版本检查只访问 `https://pypi.org/pypi/snow-agent/json`，不接受包名、版本号或索引 URL，也不使用 sudo。
+- 版本检查只访问 `https://pypi.org/pypi/snow-agent/json`，不接受包名、版本号或索引 URL，也不使用 sudo。代理与 curl 相同：已设置时用 `https_proxy`/`HTTPS_PROXY`，否则用 `all_proxy`/`ALL_PROXY`；`no_proxy`/`NO_PROXY` 命中的主机直连。这些变量都没有时使用系统代理（macOS 系统配置、Windows Internet 设置）。代理 URL 可以是 `http`、`https`、`socks4`、`socks4a`、`socks5` 或 `socks5h`，没有写明协议时按 HTTP 代理。TLS 证书校验保持开启。
+- 读不到 PyPI 时错误码是 `upgrade_check_failed`。`details.reason` 是底层失败原因（证书错误、连接被拒绝、隧道状态行等），URL 里的用户名和密码会去掉，不只给出异常类名。
 - 源码 editable、本地路径或 VCS 安装不会被 PyPI 包覆盖。`uvx` / `uv tool run` 没有持久安装；发现新版本时返回 `upgrade_ephemeral`，下一步是 `uvx --refresh snow-agent`，或先 `uv tool install snow-agent`。
 - 安装成功后当前进程仍是旧版本，需要新开一条命令。daemon 正在运行时，先 `daemon stop` 再 `daemon start`，调度器才会用新代码；已经在跑的 Worker 会把当前轮次跑完。
 - `--json` 成功对象包含 `version`、`latest_version`、`installed_version`、`update_available`、`updated`、`installer`、`can_upgrade`、`blocker`、`checked_only`、`restart_required`、`daemon_running`、`next_steps`。有新版本但不能自动替换时，`--check` 仍成功退出，`can_upgrade` 为 false，`blocker` 为 `upgrade_editable`、`upgrade_unmanaged`、`upgrade_ephemeral`、`upgrade_not_installed` 或 `upgrade_tool_missing`。
@@ -333,7 +334,7 @@ snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna --task 'List 
 
 - `.git/`、`.env`/`*.env` 与当前配置引用的全部密钥文件（含经 symlink 指向者）对遍历跳过、对直接访问返回 `sensitive_path`；symlink 逃逸与绝对路径、`..` 一律拒绝。
 - 每轮最多 12 次模型请求，单次响应 180s 超时，单条工具结果 64 KiB（超限截断并带 `truncated` 标记）。
-- 协议路由：`openai` 经 litellm 流式 Chat Completions（`openai/<model>`；`gpt-6-luna` 携带工具时发送 `reasoning_effort=none`）；`anthropic` 经直连 httpx SSE 流式传输 `<base_url>/v1/messages`，thinking 块（含 signature）在该会话历史中原样保留与回放。
+- 协议路由：`openai` 经直连 httpx SSE 流式传输 POST `<base_url>/chat/completions`（请求体 `model` 为配置的模型 id；`gpt-6-luna` 携带工具时发送 `reasoning_effort=none`）；`anthropic` 经直连 httpx SSE 流式传输 `<base_url>/v1/messages`，thinking 块（含 signature）在该会话历史中原样保留与回放。
 - 失败或取消的轮次把会话历史恢复到轮前快照：下一轮从干净状态开始，已执行的 Write 永不回放；取消在流块间、工具执行前与批间生效（取消时先撤销挂起的流读取任务再关闭流），一轮运行中再次提交返回 `turn_in_progress`。工具调用抛出意外异常时本轮以 `tool_execution_failed` 终止并同样恢复历史。
 
 agent 命令组的错误码：

@@ -12,19 +12,16 @@ base URL and upstream model id) and a neutral agent-loop stream:
 - :class:`StreamDone` - the model finished this response; when no tool
   calls were emitted the accumulated text is the final answer.
 
-Two adapters ship: OpenAI Chat Completions via :func:`litellm.acompletion`
-(model ``openai/<model>``) and the Anthropic Messages protocol for
-MiniMax-style Anthropic endpoints via a direct httpx streaming transport
-that POSTs to ``<base_url>/v1/messages``. The direct transport is used
-because litellm-core 1.110.0's ``anthropic_messages`` passthrough imports
-the proxy-only ``fastapi`` dependency at module level, and its generic
-completion transform cannot carry native thinking blocks; the raw Anthropic
-SSE frames let this adapter assemble thinking blocks (with signature
-fields), text blocks and ``tool_use`` blocks verbatim and replay them only
-in this adapter's own conversation history.
+Two adapters ship, both over a direct httpx streaming transport. OpenAI
+Chat Completions POST to ``<base_url>/chat/completions`` and send the
+configured model id (no provider prefix). The Anthropic Messages protocol
+for MiniMax-style endpoints POSTs to ``<base_url>/v1/messages``; raw SSE
+frames let this adapter assemble thinking blocks (with signature fields),
+text blocks and ``tool_use`` blocks verbatim and replay them only in this
+adapter's own conversation history.
 
-litellm and httpx are imported lazily (through :func:`import_litellm` and
-:func:`_anthropic_async_client`) so importing this module never loads them;
+httpx is imported lazily (through :func:`_openai_async_client` and
+:func:`_anthropic_async_client`) so importing this module never loads it;
 tests patch those seams with fakes. Errors are mapped to :class:`SnowError`
 codes (``model_auth_failed``, ``model_rate_limited``,
 ``model_request_failed``, ``model_stream_interrupted``) carrying the
@@ -105,20 +102,8 @@ class StreamDone:
     """The model finished this response."""
 
 
-def import_litellm() -> Any:
-    """Lazy litellm import seam; tests replace this with a fake module."""
-    import litellm
-
-    return litellm
-
-
-def _anthropic_async_client() -> Any:
-    """Build the streaming HTTP client for Anthropic Messages requests.
-
-    Module-level seam so tests inject an ``httpx.AsyncClient`` with a
-    scripted transport; like litellm, httpx is imported only here, never at
-    module import time.
-    """
+def _streaming_http_client() -> Any:
+    """Build one streaming HTTP client. httpx is imported only here."""
     import httpx
 
     return httpx.AsyncClient(
@@ -126,6 +111,24 @@ def _anthropic_async_client() -> Any:
             _ANTHROPIC_HTTP_TIMEOUT, connect=_ANTHROPIC_HTTP_CONNECT_TIMEOUT
         )
     )
+
+
+def _openai_async_client() -> Any:
+    """Build the streaming HTTP client for OpenAI Chat Completions.
+
+    Module-level seam so tests inject an ``httpx.AsyncClient`` with a
+    scripted transport.
+    """
+    return _streaming_http_client()
+
+
+def _anthropic_async_client() -> Any:
+    """Build the streaming HTTP client for Anthropic Messages requests.
+
+    Module-level seam so tests inject an ``httpx.AsyncClient`` with a
+    scripted transport.
+    """
+    return _streaming_http_client()
 
 
 def build_adapter(entry: ModelEntry) -> ModelAdapter:
@@ -178,8 +181,16 @@ async def _aclose_quietly(iterator: Any) -> None:
         pass
 
 
+class _ProviderStatus(Exception):
+    """HTTP status raised after a non-2xx response body has been discarded."""
+
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"HTTP {status_code}")
+        self.status_code = status_code
+
+
 def _status_code(err: BaseException) -> int | None:
-    """The provider HTTP status carried by a litellm exception, if any."""
+    """The provider HTTP status carried by an exception, if any."""
     status = getattr(err, "status_code", None)
     if isinstance(status, int):
         return status
@@ -293,13 +304,14 @@ class ModelAdapter:
 
 
 class OpenAIModelAdapter(ModelAdapter):
-    """OpenAI Chat Completions adapter routed through litellm.
+    """OpenAI Chat Completions adapter over a direct httpx SSE transport.
 
-    History is the OpenAI chat message format; assistant messages keep
-    ``tool_calls`` verbatim and tool results ride back as ``tool`` role
-    messages with ``tool_call_id``. Streaming ``tool_calls`` deltas are
-    aggregated by call index (arguments fragments concatenated, then parsed
-    once the stream finishes).
+    Requests POST to ``<base_url>/chat/completions``. The JSON ``model`` is
+    the configured model id. History is the OpenAI chat message format;
+    assistant messages keep ``tool_calls`` verbatim and tool results ride
+    back as ``tool`` role messages with ``tool_call_id``. Streaming
+    ``tool_calls`` deltas are aggregated by call index (arguments fragments
+    concatenated, then parsed once the stream finishes).
     """
 
     def user_message(self, text: str) -> dict[str, Any]:
@@ -322,49 +334,52 @@ class OpenAIModelAdapter(ModelAdapter):
     async def stream(
         self, history: list[dict[str, Any]], tools: list[dict], api_key: str
     ) -> AsyncIterator[TextDelta | ToolCall | ToolCallInvalid | AssistantDone | StreamDone]:
-        litellm = import_litellm()
-        kwargs: dict[str, Any] = {
-            "model": f"openai/{self._entry.model}",
-            "messages": history,
-            "tools": _openai_tools(tools),
-            "stream": True,
-            "base_url": self._entry.base_url,
-            "api_key": api_key,
+        url = self._entry.base_url.rstrip("/") + "/chat/completions"
+        headers = {
+            "authorization": f"Bearer {api_key}",
+            "content-type": "application/json",
+            "accept": "text/event-stream",
         }
+        body: dict[str, Any] = {
+            "model": self._entry.model,
+            "messages": history,
+            "stream": True,
+        }
+        tool_schemas = _openai_tools(tools)
+        if tool_schemas:
+            body["tools"] = tool_schemas
         if self._entry.model == _REASONING_NONE_MODEL and tools:
-            kwargs["reasoning_effort"] = "none"
+            body["reasoning_effort"] = "none"
         log_event(
             "agent_model_request", protocol="openai", provider=self._entry.provider
         )
-        try:
-            response = litellm.acompletion(**kwargs)
-            if inspect.isawaitable(response):
-                response = await response
-        except Exception as err:  # noqa: BLE001 - mapped to SnowError below
-            raise _map_provider_error(self._entry, err) from err
-
         aggregator = _OpenAICallAggregator()
         text_parts: list[str] = []
-        finished = False
-        stream_iter = _iterate_stream(response)
+        client = _openai_async_client()
         try:
-            async for chunk in stream_iter:
-                choice = _field(chunk, "choices")
-                if not isinstance(choice, Sequence) or not choice:
-                    continue
-                first = choice[0]
-                delta = _field(first, "delta") or {}
-                content = _field(delta, "content")
-                if isinstance(content, str) and content:
-                    text_parts.append(content)
-                    yield TextDelta(content)
-                finish = _field(first, "finish_reason")
-                if finish:
-                    finished = True
-                for fragment in _field(delta, "tool_calls") or ():
-                    aggregator.add(fragment)
-            if not finished:
-                raise _stream_interrupted(self._entry)
+            async with client.stream("POST", url, headers=headers, json=body) as response:
+                if not 200 <= response.status_code < 300:
+                    await response.aread()
+                    raise _ProviderStatus(response.status_code)
+                finished = False
+                async for frame in _sse_frames(response.aiter_bytes()):
+                    for payload in _sse_payloads(frame):
+                        choice = _field(payload, "choices")
+                        if not isinstance(choice, Sequence) or not choice:
+                            continue
+                        first = choice[0]
+                        delta = _field(first, "delta") or {}
+                        content = _field(delta, "content")
+                        if isinstance(content, str) and content:
+                            text_parts.append(content)
+                            yield TextDelta(content)
+                        finish = _field(first, "finish_reason")
+                        if finish:
+                            finished = True
+                        for fragment in _field(delta, "tool_calls") or ():
+                            aggregator.add(fragment)
+                if not finished:
+                    raise _stream_interrupted(self._entry)
         except SnowError:
             raise
         except (GeneratorExit, asyncio.CancelledError):
@@ -372,8 +387,7 @@ class OpenAIModelAdapter(ModelAdapter):
         except Exception as err:  # noqa: BLE001 - mapped to SnowError below
             raise _map_provider_error(self._entry, err) from err
         finally:
-            await _aclose_quietly(stream_iter)
-            await _aclose_quietly(response)
+            await _aclose_quietly(client)
 
         message: dict[str, Any] = {
             "role": "assistant",
@@ -476,10 +490,8 @@ class AnthropicModelAdapter(ModelAdapter):
     """Anthropic Messages adapter for MiniMax-style ``/v1/messages`` endpoints.
 
     Requests POST directly to ``<base_url>/v1/messages`` over a streaming
-    httpx transport (litellm-core's ``anthropic_messages`` passthrough needs
-    the proxy-only ``fastapi`` dependency, so it is not used here). The
-    response is raw Anthropic SSE, so this adapter assembles content blocks
-    itself:
+    httpx transport. The response is raw Anthropic SSE, so this adapter
+    assembles content blocks itself:
 
     - ``thinking`` blocks keep every field verbatim, including ``signature``
       assembled from ``signature_delta`` fragments;
@@ -870,24 +882,3 @@ def _anthropic_error_event(entry: ModelEntry, payload: Mapping[str, Any]) -> Sno
     )
 
 
-# ---- shared stream plumbing ----------------------------------------------------
-
-
-async def _iterate_stream(response: Any) -> AsyncIterator[Any]:
-    """Iterate a provider stream regardless of its sync or async shape.
-
-    litellm hands back an async iterator for both shipped paths; a sync
-    iterator is pulled through ``asyncio.to_thread`` so a blocking SDK
-    cannot stall the event loop.
-    """
-    if hasattr(response, "__aiter__"):
-        async for chunk in response:
-            yield chunk
-        return
-    iterator = iter(response)
-    sentinel = object()
-    while True:
-        chunk = await asyncio.to_thread(next, iterator, sentinel)
-        if chunk is sentinel:
-            return
-        yield chunk
