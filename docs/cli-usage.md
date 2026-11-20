@@ -1,6 +1,6 @@
 # snow-agent 使用指南
 
-snow-agent 在本地或已注册的 SSH 设备上执行命令，复用目标机用户的登录态；跨设备时把开发方案提交给项目所在设备的原生编码 Agent（Codex / OpenCode / Claude Code / Antigravity CLI / ZCode / Cursor）持久执行：同项目任务串行排队，Agent 独立实现并自测，通过 CLI 受控提交 Git。
+snow-agent 在本地或已注册的 SSH 设备上执行命令，复用目标机用户的登录态；跨设备时把开发方案提交给项目所在设备的原生编码 Agent（Codex / OpenCode / Claude Code / Antigravity CLI / ZCode / Cursor）持久执行：同项目任务串行排队，Agent 独立实现并自测，通过 CLI 受控提交 Git。内置 Agent Loop（`agent` 命令组）直接与配置的模型对话并驱动工作区文件工具，无需 daemon。
 
 所有命令都有离线分层 `--help`，`--json` 输出机器可读结果。本指南按工作流展开：先跑通命令，再看字段和错误处理。
 
@@ -259,6 +259,92 @@ Daemon 重启自动恢复中断任务（依据 SQLite 中的持久记录核实�
 
 每个错误都带 `next_steps` 建议；`--json` 模式下结构化返回，适合外部 Agent 自行恢复。
 
+## 内置 Agent Loop：与配置的模型直接对话
+
+`agent` 命令组驱动内置 Agent Loop：从 `models.yaml` 选定一个模型，在工作区内循环调用文件工具，直到给出最终答案。不需要 daemon，也不产生任务记录。交互式终端（stdin 与 stdout 均为 TTY）直接运行 `snow-agent`（无参数）即启动该 Agent TUI，等价于 `snow-agent agent chat` 的默认参数；非交互终端无参数调用输出根帮助。
+
+### 模型配置 models.yaml
+
+配置按 `--config PATH` > `$SNOW_AGENT_CONFIG_DIR/models.yaml` > `~/.snow-agent/models.yaml` 解析：
+
+```yaml
+models:
+  - id: gpt-6-luna              # 选择 id，区分大小写且不可重复
+    provider: openai            # 展示用供应商标识
+    protocol: openai            # openai 或 anthropic
+    base_url: https://api.example.com/v1   # 必须 HTTPS
+    model: gpt-6-luna           # 上游模型 id
+    api_key_file: ./keys/openai.txt        # 相对 models.yaml 所在目录
+default_model: gpt-6-luna       # 可选；省略时默认选第一个条目
+```
+
+- `api_key_file` 指向存有单行明文密钥的文件，按请求即时读取；密钥不进环境变量、日志或 shell，缺文件、空白或含换行返回 `model_api_key_invalid`。
+- 模型选择优先级：`--model ID` > `default_model` > 第一个条目；id 区分大小写，未匹配返回 `model_not_found`。
+- 配置缺失返回 `model_config_missing`；YAML 或字段不合法返回 `model_config_invalid`；`models` 为空返回 `model_config_empty`。
+
+### agent models：离线查看模型目录
+
+```bash
+snow-agent agent models
+snow-agent agent models --json
+snow-agent agent models --config ./llm/models.yaml
+```
+
+只读配置元数据（id、provider、protocol、上游 model、default 标记、配置路径），不读密钥文件、不访问网络。文本模式每行一个模型并附配置路径；`--json` 输出 `{schema_version, ok, models:[{id, provider, protocol, model, default}], config_path}`。
+
+### agent chat：交互式 TUI 对话
+
+```bash
+snow-agent agent chat
+snow-agent agent chat --config ./llm/models.yaml --cwd /workspace/repo
+```
+
+- 与无参数运行 `snow-agent` 打开的是同一 TUI；`--model` 指定起始模型，`--cwd` 指定工具工作区（默认当前目录）。
+- ctrl+j 发送多行输入；ctrl+c 取消运行中的轮次，空闲时退出。回答以 Markdown 流式渲染，逐工具显示开始/成功/失败行，轮次结束汇报新建文件。
+- 后续轮次复用同一会话（每个模型保留各自对话）；空闲时经顶部模型菜单切换模型会开启全新对话，旧 provider 永远不会收到旧历史。
+- 需要交互终端：`--json`、`--no-input` 或非 TTY 调用返回结构化 `agent_chat_not_interactive` 并指向 `agent run`。缺少 `models.yaml` 时 TUI 显示首启配置引导界面。
+
+### agent run：单轮前台执行
+
+```bash
+snow-agent agent run --task 'Summarize notes/ and write summary.md' --json
+snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna --task 'List the markdown files under notes/'
+```
+
+- `--task TEXT` 必填且非空（空文本返回 `invalid_task_input`）；消费与 TUI 相同的轮次事件，只渲染最终答案与新建文件清单。
+- 文本模式 stdout 先输出答案再输出新建文件汇总；`--json` 成功输出 `{schema_version, ok, model:{id, provider, model}, reply, files}`，失败走统一错误信封，本轮新建文件路径在 `details.files`。
+
+### 首阶段工具与轮次语义
+
+模型可调用的工具全部限定在 `--cwd` 工作区内，路径一律工作区相对：
+
+| 工具 | 参数 | 行为与限制 |
+| --- | --- | --- |
+| `Glob` | `pattern` | 工作区相对 glob（`*`/`?`/`**`），返回排序后的相对路径；上限 200 条 |
+| `Grep` | `query`, `pattern` | 字面量子串搜索（非正则），返回路径、1 起始行号与匹配行；单文件扫描 512 KiB、单次调用 8 MiB、单行缓冲 1 MiB（超长行按标记截断）、上限 200 条匹配 |
+| `Read` | `path`, `start_line?`, `line_count?` | 按行读取 UTF-8 文本；窗口默认/上限 2000 行、返回 256 KiB、单次调用读取 8 MiB、单行缓冲 1 MiB（超长行按标记截断），截断带标记 |
+| `Write` | `path`, `content` | 仅新建：父目录须已存在、目标不得存在，已有文件绝不覆盖；内容上限 256 KiB |
+
+- `.git/`、`.env`/`*.env` 与当前配置引用的全部密钥文件（含经 symlink 指向者）对遍历跳过、对直接访问返回 `sensitive_path`；symlink 逃逸与绝对路径、`..` 一律拒绝。
+- 每轮最多 12 次模型请求，单次响应 180s 超时，单条工具结果 64 KiB（超限截断并带 `truncated` 标记）。
+- 协议路由：`openai` 经 litellm 流式 Chat Completions（`openai/<model>`；`gpt-6-luna` 携带工具时发送 `reasoning_effort=none`）；`anthropic` 经直连 httpx SSE 流式传输 `<base_url>/v1/messages`，thinking 块（含 signature）在该会话历史中原样保留与回放。
+- 失败或取消的轮次把会话历史恢复到轮前快照：下一轮从干净状态开始，已执行的 Write 永不回放；取消在流块间、工具执行前与批间生效（取消时先撤销挂起的流读取任务再关闭流），一轮运行中再次提交返回 `turn_in_progress`。工具调用抛出意外异常时本轮以 `tool_execution_failed` 终止并同样恢复历史。
+
+agent 命令组的错误码：
+
+| 错误码 | 场景 | 处理 |
+| --- | --- | --- |
+| `agent_chat_not_interactive` | `agent chat` 遇到非 TTY 或 `--json`/`--no-input` | 改用 `agent run --task TEXT [--json]` |
+| `invalid_task_input` | `--task` 为空 | 传入非空任务文本 |
+| `model_config_missing` / `model_config_invalid` / `model_config_empty` | models.yaml 缺失、不合法或为空 | 按 error 详情修正或用 `--config` 指向有效文件 |
+| `model_not_found` | `--model` id 不存在（区分大小写） | `agent models` 查可用 id |
+| `model_api_key_invalid` | 密钥文件缺失、空白或含换行 | 写入单行明文密钥并核对 `api_key_file` |
+| `invalid_workspace` | `--cwd` 不是已存在目录 | 指向已存在的工作区目录 |
+| `tool_execution_failed` | 工具调用抛出意外异常，本轮终止（新建文件在 `details.files`） | 重试任务；持续失败则简化任务 |
+| `model_auth_failed` / `model_rate_limited` / `model_request_failed` / `model_stream_interrupted` / `model_request_timeout` | 供应商侧鉴权、限流、请求失败、流中断或超时 | 按 `next_steps` 重试或换模型 |
+| `model_request_limit` | 一轮达到 12 次模型请求上限仍无答案 | 拆小任务或换工具轮次更少的模型 |
+| `turn_in_progress` / `turn_cancelled` | 重复提交 / 轮次被取消（新建文件在 `details.files`） | 等当前轮结束或重新提交 |
+
 ## 规划中的命令
 
-`job`（定时/事件调度）、`config`、`doctor`、`mcp`、`agent` 已在命令树声明但未实现，调用返回结构化 `not_available`。`_rpc` 是委派 SSH 传输的内部入口，不面向日常调用。
+`job`（定时/事件调度）、`config`、`doctor`、`mcp` 已在命令树声明但未实现，调用返回结构化 `not_available`。`_rpc` 是委派 SSH 传输的内部入口，不面向日常调用。

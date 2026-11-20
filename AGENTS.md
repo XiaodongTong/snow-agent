@@ -8,13 +8,13 @@
 
 - **跨设备与本地命令执行**：支持备用机通过 SSH 调用主力机上已登录的业务 CLI（如 `meishi`），直接复用目标机用户的登录态与业务凭据，不复制私钥或业务令牌。
 - **可复用资源与自动化调度**：将目标设备（`host`）、可执行命令（`command`）与定时/事件任务（`job`）作为确定性资源管理，支持数据采集、确定性规则粗筛与后续动作编排。
-- **异步任务与跨 Agent 委派**：通过独立于单次调用生命周期的持久异步任务（`task`）管理长耗时执行与状态查询；跨 Agent 委派（`delegate`）把开发方案交给执行设备上的原生编码 Agent 持久执行，不预设固定主 Agent，并预留内置 Agent Loop（`agent`）。委派链路已交付 Codex / OpenCode / Claude Code / Antigravity / ZCode / Cursor 六目标的本机闭环（任务持久化、项目 FIFO、分阶段上报、Agent 自测与 CLI 受控提交）与跨设备 SSH 短请求转发；其他执行目标逐个验收接入。
-- **AI Native 统一能力接口**：人类用户、外部 Agent 与未来内置 Agent 共用同一套能力定义与执行逻辑。任意外部 Agent 无需预置 Prompt，仅凭 CLI 逐级 `--help` 即可发现能力、查询状态、完成配置并根据结构化输出与错误提示自主处理；可选的 `skill` 命令可向已验证 Skill 目录的 Agent 写入薄的发现用 Skill，不安装也能完整使用。
+- **异步任务与跨 Agent 委派**：通过独立于单次调用生命周期的持久异步任务（`task`）管理长耗时执行与状态查询；跨 Agent 委派（`delegate`）把开发方案交给执行设备上的原生编码 Agent 持久执行，不预设固定主 Agent；内置 Agent Loop（`agent`）已交付：models.yaml 模型配置 + 工作区文件工具循环 + `agent chat` TUI / `agent run` 单轮执行。委派链路已交付 Codex / OpenCode / Claude Code / Antigravity / ZCode / Cursor 六目标的本机闭环（任务持久化、项目 FIFO、分阶段上报、Agent 自测与 CLI 受控提交）与跨设备 SSH 短请求转发；其他执行目标逐个验收接入。
+- **AI Native 统一能力接口**：人类用户、外部 Agent 与内置 Agent 共用同一套能力定义与执行逻辑。任意外部 Agent 无需预置 Prompt，仅凭 CLI 逐级 `--help` 即可发现能力、查询状态、完成配置并根据结构化输出与错误提示自主处理；可选的 `skill` 命令可向已验证 Skill 目录的 Agent 写入薄的发现用 Skill，不安装也能完整使用。
 
 ### 整体架构
 
 ```text
-调用方：人类用户 / 外部 Agent / 未来内置 Agent
+调用方：人类用户 / 外部 Agent / 内置 Agent
                     │
          统一能力定义与分层 Help（文本 / JSON）
                     │
