@@ -667,6 +667,32 @@ def test_submit_unsupported_workflow_and_agent(snow_config: Path, tmp_path: Path
             cwd=str(repo), agent="codex", input_text="plan", workflow="custom-flow"
         )
     assert err.value.code == "unsupported_workflow"
+    assert "free" in err.value.next_steps[1]
+
+
+def test_free_workflow_recovery_never_selects_commit(
+    snow_config: Path, tmp_path: Path
+) -> None:
+    repo = make_repo(tmp_path / "repo")
+    store = TaskStore()
+    store.init()
+    task = delegation.submit_task(
+        cwd=str(repo),
+        agent="codex",
+        input_text="check each repo branch and write TEST-REPORT.md",
+        workflow="free",
+        idempotency_key="free-1",
+        store=store,
+    )
+    assert task["workflow"] == "free"
+    store.update_task(task["task_id"], state="running", stage="implement")
+    decision = delegation.verify_task(store.get_task(task["task_id"]), store=store)
+    assert decision["action"] == "requeue"
+    assert decision["stage"] == "implement"
+    store.update_task(task["task_id"], stage="commit")
+    parked = delegation.verify_task(store.get_task(task["task_id"]), store=store)
+    assert parked["stage"] == "finalize"
+    assert parked["stage"] != "commit"
     with pytest.raises(SnowError) as err:
         delegation.submit_task(cwd=str(repo), agent="not-a-real-agent", input_text="plan")
     assert err.value.code == "unknown_agent"
