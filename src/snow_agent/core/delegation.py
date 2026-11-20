@@ -245,6 +245,15 @@ def _next_steps(task: dict[str, Any], blocked_by: str | None) -> list[str]:
             " check it with 'snow-agent task show"
             f" {blocked_by}'."
         )
+    elif task["state"] == "blocked" and task.get("blocked_reason") == "worktree_not_clean":
+        steps.append(
+            "Unrelated uncommitted changes are still in a repository worktree."
+            " Snow will not reset or clean them, and the task is not cancelled."
+            " Commit or stash those changes yourself; once every worktree is"
+            " clean the daemon continues the task automatically. Or run"
+            " 'snow-agent task resume"
+            f" {task['task_id']}'."
+        )
     elif task["state"] == "blocked":
         steps.append(
             "Fix the reported blocker, then run 'snow-agent task resume"
@@ -261,6 +270,17 @@ def _next_steps(task: dict[str, Any], blocked_by: str | None) -> list[str]:
         steps.append("Poll this task again later; state is persisted server-side.")
     elif task["state"] == "completed":
         steps.append("The task finished; its commits are recorded in the commits field.")
+    elif (
+        task["state"] == "cancelled"
+        and task.get("stage") == "preflight"
+        and task.get("blocked_reason") == "worktree_not_clean"
+    ):
+        steps.append(
+            "This preflight stop is recoverable. Snow does not reset or clean"
+            " the workspace. After every repository worktree is clean, run"
+            " 'snow-agent task resume"
+            f" {task['task_id']}' to continue the same task."
+        )
     elif task["state"] == "cancelled":
         steps.append("The task is cancelled; submit a new task to redo the work.")
     return steps
@@ -377,8 +397,22 @@ def cancel_task(task_id: str, *, store: TaskStore | None = None) -> dict[str, An
     }
 
 
+def _worktree_preflight_stop(task: dict[str, Any]) -> bool:
+    """Preflight stopped because a repository worktree had uncommitted changes."""
+    return (
+        task.get("stage") == "preflight"
+        and task.get("blocked_reason") == "worktree_not_clean"
+    )
+
+
 def resume_task(task_id: str, *, store: TaskStore | None = None) -> dict[str, Any]:
-    """Verify a blocked/unknown task and requeue it at the verified stage."""
+    """Verify a blocked/unknown task and requeue it at the verified stage.
+
+    A preflight task stopped for ``worktree_not_clean`` is also resumable after
+    it was cancelled: cancellation is not a dead end for that condition. Resume
+    still refuses to continue while any repository worktree is dirty, and it
+    never resets or cleans the workspace.
+    """
     effective_store = store or TaskStore()
     task = effective_store.get_task(task_id)
     if task["state"] in ("queued", "running"):
@@ -388,14 +422,23 @@ def resume_task(task_id: str, *, store: TaskStore | None = None) -> dict[str, An
             " unknown tasks.",
             next_steps=("Poll 'snow-agent task show" f" {task_id}' instead.",),
         )
-    if task["state"] in ("completed", "cancelled"):
+    worktree_stop = _worktree_preflight_stop(task)
+    if task["state"] in ("completed", "cancelled") and not (
+        worktree_stop and task["state"] == "cancelled"
+    ):
         raise SnowError(
             "invalid_task_state",
             f"Task {task_id} is {task['state']}; completed or cancelled tasks are"
             " never restarted.",
             next_steps=("Submit a new task to redo the work.",),
         )
-    verdict = verify_task(task, store=effective_store)
+    # Explicit cancel must not turn this resume into a cancellation finish.
+    # The command continues the same task once the worktrees are clean.
+    verdict_task = task
+    if worktree_stop and task.get("cancel_requested"):
+        verdict_task = dict(task)
+        verdict_task["cancel_requested"] = False
+    verdict = verify_task(verdict_task, store=effective_store)
     if verdict["action"] == "blocked":
         raise SnowError(
             "resume_not_ready",
@@ -404,7 +447,12 @@ def resume_task(task_id: str, *, store: TaskStore | None = None) -> dict[str, An
             details=verdict.get("detail"),
         )
     effective_store.requeue_task(task_id, stage=verdict.get("stage", task["stage"]))
-    effective_store.update_task(task_id, resume_granted=1)
+    fields: dict[str, Any] = {"resume_granted": 1}
+    if worktree_stop:
+        fields["blocked_reason"] = None
+        fields["blocked_detail"] = None
+        fields["cancel_requested"] = 0
+    effective_store.update_task(task_id, **fields)
     return {
         "task_id": task_id,
         "state": "queued",
@@ -486,6 +534,53 @@ def _git_recovery(store: TaskStore, task: dict[str, Any]) -> list[dict[str, Any]
                 }
             )
     return matched
+
+
+def _worktree_recovery_steps(task_id: str) -> tuple[str, ...]:
+    return (
+        "Commit or stash the unrelated changes yourself; Snow never resets or"
+        " cleans a workspace. Once every repository worktree is clean, the"
+        " daemon continues a blocked task automatically. You can also run"
+        f" 'snow-agent task resume {task_id}'.",
+    )
+
+
+def _recover_worktree_not_clean(task: dict[str, Any]) -> dict[str, Any]:
+    """Stay blocked while any managed worktree is dirty; requeue preflight when clean.
+
+    Read-only. A dirty nested repository blocks the whole task so Snow cannot
+    clobber unrelated user changes, but the block is transient: it clears
+    without a new submission once those changes are gone.
+    """
+    task_id = task["task_id"]
+    try:
+        dirty = task_git.dirty_worktrees(Path(task["project_key"]))
+    except SnowError as err:
+        return {
+            "action": "blocked",
+            "reason": "worktree_not_clean",
+            "detail": {"message": err.message, "code": err.code, **err.details},
+            "next_steps": err.next_steps or _worktree_recovery_steps(task_id),
+        }
+    if dirty:
+        shown = ", ".join(item["repo"] for item in dirty[:5])
+        return {
+            "action": "blocked",
+            "reason": "worktree_not_clean",
+            "detail": {
+                "message": (
+                    "Repository worktrees still have uncommitted changes: "
+                    f"{shown}."
+                ),
+                "repos": dirty,
+            },
+            "next_steps": _worktree_recovery_steps(task_id),
+        }
+    return {
+        "action": "requeue",
+        "stage": "preflight",
+        "reason": "worktrees are clean; preflight can run again",
+    }
 
 
 def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict[str, Any]:
@@ -588,6 +683,12 @@ def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict
             return {"action": "requeue", "stage": "finalize", "reason": "finalize is Snow-side"}
 
     # blocked / unknown: resume-side verification
+    if (
+        stage == "preflight"
+        and task.get("blocked_reason") == "worktree_not_clean"
+        and not task.get("cancel_requested")
+    ):
+        return _recover_worktree_not_clean(task)
     if task.get("cancel_requested"):
         return {
             "action": "requeue",
