@@ -1,15 +1,14 @@
 """Offline tests for the built-in agent loop and its model adapters.
 
 Loop tests run :class:`AgentSession` against a scripted fake adapter, so no
-network and no real litellm import happens. OpenAI adapter tests drive the
-real adapter with a fake litellm module patched over the
-:func:`snow_agent.core.model_adapter.import_litellm` seam; Anthropic adapter
-tests patch the
-:func:`snow_agent.core.model_adapter._anthropic_async_client` seam with an
-``httpx.AsyncClient`` on a ``MockTransport`` that records every request and
-serves canned SSE byte streams or non-2xx responses. Async code is driven
-with ``asyncio.run`` because the project tests run on plain pytest without
-an asyncio plugin.
+network call happens. OpenAI adapter tests drive the real adapter through
+the :func:`snow_agent.core.model_adapter._openai_async_client` seam;
+Anthropic adapter tests patch
+:func:`snow_agent.core.model_adapter._anthropic_async_client`. Both seams
+receive an ``httpx.AsyncClient`` on a ``MockTransport`` that records every
+request and serves canned SSE byte streams or non-2xx responses. Async code
+is driven with ``asyncio.run`` because the project tests run on plain pytest
+without an asyncio plugin.
 """
 
 from __future__ import annotations
@@ -72,48 +71,6 @@ ANTHROPIC_ENTRY = ModelEntry(
 # ---- shared helpers -------------------------------------------------------------
 
 
-class FakeProviderError(Exception):
-    """A provider exception carrying a litellm-style ``status_code``."""
-
-    def __init__(self, status_code: int) -> None:
-        super().__init__("provider failure")
-        self.status_code = status_code
-
-
-class FakeStream:
-    """Async-iterable scripted response; records whether it was closed."""
-
-    def __init__(self, chunks: list[Any]) -> None:
-        self.closed = False
-        self._chunks = list(chunks)
-
-    def __aiter__(self) -> FakeStream:
-        return self
-
-    async def __anext__(self) -> Any:
-        if not self._chunks:
-            raise StopAsyncIteration
-        return self._chunks.pop(0)
-
-    async def aclose(self) -> None:
-        self.closed = True
-
-
-class FakeLitellm:
-    """Fake litellm module for the OpenAI adapter: records call kwargs."""
-
-    def __init__(self) -> None:
-        self.acompletion_calls: list[dict[str, Any]] = []
-        self.acompletion_responses: list[Any] = []
-
-    async def acompletion(self, **kwargs: Any) -> Any:
-        self.acompletion_calls.append(dict(kwargs))
-        item = self.acompletion_responses.pop(0)
-        if isinstance(item, BaseException):
-            raise item
-        return item
-
-
 async def _async_chunks(chunks: list[bytes]) -> AsyncIterator[bytes]:
     """Serve canned byte chunks as an async stream.
 
@@ -137,14 +94,27 @@ class FakeAnthropicHttp:
     def __init__(self) -> None:
         self.requests: list[Any] = []
         self.responses: list[Any] = []
+        self.closed = False
 
-    def install(self, monkeypatch: pytest.MonkeyPatch) -> FakeAnthropicHttp:
+    def install(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        seam: str = "_anthropic_async_client",
+    ) -> FakeAnthropicHttp:
         transport = httpx.MockTransport(self)
 
         def factory() -> httpx.AsyncClient:
-            return httpx.AsyncClient(transport=transport)
+            client = httpx.AsyncClient(transport=transport)
+            original = client.aclose
 
-        monkeypatch.setattr(model_adapter, "_anthropic_async_client", factory)
+            async def aclose() -> None:
+                self.closed = True
+                await original()
+
+            client.aclose = aclose  # type: ignore[method-assign]
+            return client
+
+        monkeypatch.setattr(model_adapter, seam, factory)
         return self
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -715,24 +685,36 @@ def _tools_schemas(tmp_path: Path) -> list[dict]:
     return WorkspaceTools(tmp_path).schemas()
 
 
+def _openai_sse(chunks: list[dict[str, Any]]) -> list[bytes]:
+    """Chat Completions SSE frames, including the terminal ``[DONE]`` line."""
+    frames = [f"data: {json.dumps(chunk)}\n\n".encode() for chunk in chunks]
+    frames.append(b"data: [DONE]\n\n")
+    return frames
+
+
+def _openai_json(request: httpx.Request) -> dict[str, Any]:
+    return json.loads(request.content)
+
+
 def test_openai_request_kwargs(tmp_path, monkeypatch):
-    fake_llm = FakeLitellm()
-    fake_llm.acompletion_responses.append(FakeStream(_openai_chunks()))
-    monkeypatch.setattr(model_adapter, "import_litellm", lambda: fake_llm)
+    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_async_client")
+    fake.responses.append(_openai_sse(_openai_chunks()))
     adapter = model_adapter.build_adapter(OPENAI_ENTRY)
     events = _collect_adapter(adapter, _tools_schemas(tmp_path), "key-1")
-    call = fake_llm.acompletion_calls[0]
-    assert call["model"] == "openai/gpt-6-luna"
-    assert call["base_url"] == "https://api.example.com/v1"
-    assert call["api_key"] == "key-1"
-    assert call["stream"] is True
-    assert call["reasoning_effort"] == "none"  # gpt-6-luna with tools
-    assert call["tools"][0]["function"]["name"] == "Glob"
+    request = fake.requests[0]
+    body = _openai_json(request)
+    assert str(request.url) == "https://api.example.com/v1/chat/completions"
+    assert body["model"] == "gpt-6-luna"
+    assert request.headers["authorization"] == "Bearer key-1"
+    assert "key-1" not in request.content.decode()
+    assert body["stream"] is True
+    assert body["reasoning_effort"] == "none"  # gpt-6-luna with tools
+    assert body["tools"][0]["function"]["name"] == "Glob"
     assert isinstance(events[-1], StreamDone)
+    assert fake.closed  # adapter closes the HTTP client
 
 
 def test_openai_reasoning_effort_only_for_luna_with_tools(tmp_path, monkeypatch):
-    fake_llm = FakeLitellm()
     chunks = [
         {
             "choices": [
@@ -740,12 +722,8 @@ def test_openai_reasoning_effort_only_for_luna_with_tools(tmp_path, monkeypatch)
             ]
         }
     ]
-    fake_llm.acompletion_responses = [
-        FakeStream(chunks),
-        FakeStream(chunks),
-        FakeStream(chunks),
-    ]
-    monkeypatch.setattr(model_adapter, "import_litellm", lambda: fake_llm)
+    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_async_client")
+    fake.responses.extend(_openai_sse(chunks) for _ in range(3))
     schemas = _tools_schemas(tmp_path)
     other_entry = ModelEntry(
         id="other",
@@ -759,16 +737,17 @@ def test_openai_reasoning_effort_only_for_luna_with_tools(tmp_path, monkeypatch)
     _run_all(_run_stream(model_adapter.build_adapter(other_entry), schemas, "key-1"))
     # gpt-6-luna WITHOUT tools also omits reasoning_effort
     _run_all(_run_stream(model_adapter.build_adapter(OPENAI_ENTRY), [], "key-1"))
-    assert fake_llm.acompletion_calls[0]["reasoning_effort"] == "none"
-    assert "reasoning_effort" not in fake_llm.acompletion_calls[1]
-    assert "reasoning_effort" not in fake_llm.acompletion_calls[2]
+    bodies = [_openai_json(request) for request in fake.requests]
+    assert bodies[0]["reasoning_effort"] == "none"
+    assert "tools" in bodies[0]
+    assert "reasoning_effort" not in bodies[1]
+    assert "reasoning_effort" not in bodies[2]
+    assert "tools" not in bodies[2]
 
 
 def test_openai_stream_aggregation(tmp_path, monkeypatch):
-    fake_llm = FakeLitellm()
-    stream = FakeStream(_openai_chunks())
-    fake_llm.acompletion_responses.append(stream)
-    monkeypatch.setattr(model_adapter, "import_litellm", lambda: fake_llm)
+    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_async_client")
+    fake.responses.append(_openai_sse(_openai_chunks()))
     adapter = model_adapter.build_adapter(OPENAI_ENTRY)
     events = _collect_adapter(adapter, _tools_schemas(tmp_path), "key-1")
     deltas = [event for event in events if isinstance(event, AdapterTextDelta)]
@@ -785,7 +764,7 @@ def test_openai_stream_aggregation(tmp_path, monkeypatch):
     assert [tc["id"] for tc in message["tool_calls"]] == ["call_a", "call_b"]
     assert message["tool_calls"][0]["function"]["arguments"] == '{"pattern":"n"}'
     assert message["tool_calls"][1]["function"]["arguments"] == '{"path":"x.md"}'
-    assert stream.closed  # adapter closes the underlying stream
+    assert fake.closed  # adapter closes the HTTP client
 
 
 def test_openai_tool_results_message(tmp_path):
@@ -810,35 +789,35 @@ def test_openai_error_mapping_and_interrupted_stream(tmp_path, monkeypatch):
     schemas = _tools_schemas(tmp_path)
 
     def _auth() -> None:
-        fake_llm = FakeLitellm()
-        fake_llm.acompletion_responses.append(FakeProviderError(401))
-        monkeypatch.setattr(model_adapter, "import_litellm", lambda: fake_llm)
+        fake = FakeAnthropicHttp().install(monkeypatch, "_openai_async_client")
+        fake.responses.append((401, b'{"error":{"message":"secret-key-1"}}'))
         adapter = model_adapter.build_adapter(OPENAI_ENTRY)
         with pytest.raises(SnowError) as exc:
             _run_all(adapter.stream([], schemas, "secret-key-1"))
         assert exc.value.code == "model_auth_failed"
         assert "secret-key-1" not in exc.value.message
+        assert "secret-key-1" not in json.dumps(exc.value.details)
 
     def _rate() -> None:
-        fake_llm = FakeLitellm()
-        fake_llm.acompletion_responses.append(FakeProviderError(429))
-        monkeypatch.setattr(model_adapter, "import_litellm", lambda: fake_llm)
+        fake = FakeAnthropicHttp().install(monkeypatch, "_openai_async_client")
+        fake.responses.append((429, b'{"error":{"message":"slow down"}}'))
         adapter = model_adapter.build_adapter(OPENAI_ENTRY)
         with pytest.raises(SnowError) as exc:
             _run_all(adapter.stream([], schemas, "key"))
         assert exc.value.code == "model_rate_limited"
+        assert "slow down" not in exc.value.message
 
     def _generic() -> None:
-        fake_llm = FakeLitellm()
-        fake_llm.acompletion_responses.append(RuntimeError("boom"))
-        monkeypatch.setattr(model_adapter, "import_litellm", lambda: fake_llm)
+        fake = FakeAnthropicHttp().install(monkeypatch, "_openai_async_client")
+        fake.responses.append(RuntimeError("boom"))
         adapter = model_adapter.build_adapter(OPENAI_ENTRY)
         with pytest.raises(SnowError) as exc:
             _run_all(adapter.stream([], schemas, "key"))
         assert exc.value.code == "model_request_failed"
+        assert "boom" not in exc.value.message
 
     def _interrupted() -> None:
-        fake_llm = FakeLitellm()
+        fake = FakeAnthropicHttp().install(monkeypatch, "_openai_async_client")
         chunks = [
             {
                 "choices": [
@@ -849,8 +828,7 @@ def test_openai_error_mapping_and_interrupted_stream(tmp_path, monkeypatch):
                 ]
             }
         ]
-        fake_llm.acompletion_responses.append(FakeStream(chunks))
-        monkeypatch.setattr(model_adapter, "import_litellm", lambda: fake_llm)
+        fake.responses.append(_openai_sse(chunks))
         adapter = model_adapter.build_adapter(OPENAI_ENTRY)
         with pytest.raises(SnowError) as exc:
             _run_all(adapter.stream([], schemas, "key"))
@@ -1144,9 +1122,9 @@ def test_anthropic_status_and_transport_errors(tmp_path, monkeypatch):
 
 
 def test_two_sessions_carry_only_their_own_credentials(tmp_path, monkeypatch):
-    router = FakeLitellm()
-    router.acompletion_responses.append(
-        FakeStream(
+    openai_http = FakeAnthropicHttp().install(monkeypatch, "_openai_async_client")
+    openai_http.responses.append(
+        _openai_sse(
             [
                 {
                     "choices": [
@@ -1159,7 +1137,6 @@ def test_two_sessions_carry_only_their_own_credentials(tmp_path, monkeypatch):
             ]
         )
     )
-    monkeypatch.setattr(model_adapter, "import_litellm", lambda: router)
     fake_http = FakeAnthropicHttp().install(monkeypatch)
     fake_http.responses.append(_anthropic_text_frames())
     openai_session = AgentSession(OPENAI_ENTRY, WorkspaceTools(tmp_path))
@@ -1170,15 +1147,19 @@ def test_two_sessions_carry_only_their_own_credentials(tmp_path, monkeypatch):
     assert isinstance(
         _last(minimax_session.run_turn("t", "key-minimax")), TurnFinished
     )
-    openai_call = router.acompletion_calls[0]
+    openai_request = openai_http.requests[0]
     anthropic_request = fake_http.requests[0]
-    assert openai_call["api_key"] == "key-openai"
-    assert openai_call["base_url"] == "https://api.example.com/v1"
+    assert openai_request.headers["authorization"] == "Bearer key-openai"
+    assert str(openai_request.url) == "https://api.example.com/v1/chat/completions"
     assert anthropic_request.headers["x-api-key"] == "key-minimax"
     assert str(anthropic_request.url) == "https://api.minimaxi.com/anthropic/v1/messages"
-    dumped = json.dumps(openai_call, default=str)
-    assert "key-minimax" not in dumped
-    assert "api.minimaxi.com" not in dumped
+    openai_dump = openai_request.content.decode() + str(openai_request.url)
+    assert "key-minimax" not in openai_dump
+    assert "key-minimax" not in openai_request.headers["authorization"]
+    assert "api.minimaxi.com" not in openai_dump
+    anthropic_dump = anthropic_request.content.decode() + str(anthropic_request.url)
+    assert "key-openai" not in anthropic_dump
+    assert "key-openai" not in anthropic_request.headers["x-api-key"]
 
 
 def test_unknown_protocol_rejected(tmp_path):

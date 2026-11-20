@@ -334,7 +334,7 @@ snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna --task 'List 
 
 - `.git/`、`.env`/`*.env` 与当前配置引用的全部密钥文件（含经 symlink 指向者）对遍历跳过、对直接访问返回 `sensitive_path`；symlink 逃逸与绝对路径、`..` 一律拒绝。
 - 每轮最多 12 次模型请求，单次响应 180s 超时，单条工具结果 64 KiB（超限截断并带 `truncated` 标记）。
-- 协议路由：`openai` 经 litellm 流式 Chat Completions（`openai/<model>`；`gpt-6-luna` 携带工具时发送 `reasoning_effort=none`）；`anthropic` 经直连 httpx SSE 流式传输 `<base_url>/v1/messages`，thinking 块（含 signature）在该会话历史中原样保留与回放。
+- 协议路由：`openai` 经直连 httpx SSE 流式传输 POST `<base_url>/chat/completions`（请求体 `model` 为配置的模型 id；`gpt-6-luna` 携带工具时发送 `reasoning_effort=none`）；`anthropic` 经直连 httpx SSE 流式传输 `<base_url>/v1/messages`，thinking 块（含 signature）在该会话历史中原样保留与回放。
 - 失败或取消的轮次把会话历史恢复到轮前快照：下一轮从干净状态开始，已执行的 Write 永不回放；取消在流块间、工具执行前与批间生效（取消时先撤销挂起的流读取任务再关闭流），一轮运行中再次提交返回 `turn_in_progress`。工具调用抛出意外异常时本轮以 `tool_execution_failed` 终止并同样恢复历史。
 
 agent 命令组的错误码：
