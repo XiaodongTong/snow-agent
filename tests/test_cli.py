@@ -10,7 +10,9 @@ from pathlib import Path
 
 import pytest
 
+from snow_agent import __version__
 from snow_agent.cli.app import run_cli
+from snow_agent.core.help import capability_json, render_text
 from snow_agent.entrypoints import cli as entrypoints_cli
 from snow_agent.entrypoints.cli import main
 
@@ -126,6 +128,118 @@ def test_unknown_command_returns_structured_error(capsys) -> None:
     code, payload = json_out(capsys, "no-such-thing", "--json")
     assert code == 1
     assert payload["error"]["code"] == "unknown_command"
+
+
+def test_unknown_format_value_is_structured_error(capsys) -> None:
+    code, payload = json_out(capsys, "help", "host", "--format", "xml", "--json")
+    assert code == 1
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "invalid_option_value"
+    assert "text" in payload["error"]["message"] and "json" in payload["error"]["message"]
+
+
+def test_help_short_alias_is_accepted(capsys) -> None:
+    code, out, _ = cli(capsys, "host", "add", "-h")
+    assert code == 0
+    assert "--ssh SSH_DESTINATION" in out
+
+
+def test_help_alias_is_declared_in_capability_object() -> None:
+    payload = capability_json(("exec",))
+    help_opt = next(opt for opt in payload["options"] if opt["flag"] == "--help")
+    assert help_opt["alias"] == "-h"
+    text = render_text(("exec",))
+    assert "--help, -h" in text
+
+
+def test_delegate_submit_help_documents_both_workflows(capsys) -> None:
+    code, out, _ = cli(capsys, "delegate", "submit", "--help")
+    assert code == 0
+    assert "--workflow" in out
+    assert "code-change|free" in out
+    assert "code-change" in out
+    assert "free" in out
+    assert "no git commit" in out
+    assert "clean worktree" in out
+
+
+def test_exec_help_documents_encoding_and_truncation_fields() -> None:
+    text = render_text(("exec",))
+    assert "stdout_encoding" in text
+    assert "stderr_encoding" in text
+    assert "stdout_truncated" in text
+    assert "stderr_truncated" in text
+    text = render_text(("command", "run"))
+    assert "stdout_truncated" in text and "stderr_truncated" in text
+
+
+@pytest.mark.parametrize(
+    "path",
+    [("exec",), ("command", "run")],
+)
+def test_json_field_enumeration_covers_result_contract(path) -> None:
+    text = render_text(path)
+    for field in (
+        "schema_version",
+        "host",
+        "status",
+        "execution",
+        "exit_code",
+        "transport_exit_code",
+        "stdout",
+        "stderr",
+        "output_complete",
+        "duration_ms",
+        "error",
+    ):
+        assert field in text, (path, field)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [("exec",), ("command", "run"), ("command", "check")],
+)
+def test_cwd_not_found_is_declared_where_it_can_occur(path) -> None:
+    """Local --cwd failures surface as cwd_not_found; help must list it."""
+    text = render_text(path)
+    assert "cwd_not_found" in text, path
+    payload = capability_json(path)
+    assert "cwd_not_found" in {entry["code"] for entry in payload["errors"]}, path
+
+
+def test_cwd_not_found_is_not_declared_where_it_cannot_occur() -> None:
+    """host test probes never pass a cwd, so it must not claim the code."""
+    payload = capability_json(("host", "test"))
+    assert "cwd_not_found" not in {entry["code"] for entry in payload["errors"]}
+
+
+def test_root_unknown_option_help_hint_has_no_doubled_program_name(capsys) -> None:
+    code, _, err = cli(capsys, "--nope")
+    assert code == 1
+    assert "Unknown option '--nope'" in err
+    assert "Run 'snow-agent --help'" in err
+    assert "snow-agent snow-agent" not in err
+
+
+# ---- version ----------------------------------------------------------------
+
+
+def test_root_version_text(capsys) -> None:
+    code, out, _ = cli(capsys, "--version")
+    assert code == 0
+    assert out == f"snow-agent {__version__}\n"
+
+
+def test_root_version_json(capsys) -> None:
+    code, payload = json_out(capsys, "--version", "--json")
+    assert code == 0
+    assert payload == {"schema_version": 1, "kind": "version", "version": __version__}
+
+
+def test_version_is_declared_in_root_capability_and_help() -> None:
+    payload = capability_json(())
+    assert any(opt["flag"] == "--version" for opt in payload["options"])
+    assert "--version" in render_text(())
 
 
 # ---- exit code semantics ----------------------------------------------------

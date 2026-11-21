@@ -70,3 +70,4 @@ config / doctor Job Scheduler     Task Store / Worker
 - **外部 Agent 被委派执行能力调研结果**（Claude Code / Codex / OpenCode / Antigravity CLI / ZCode Desktop / Cursor Agent CLI 的实测接入结论、能力矩阵、Snow Adapter 接口草案与无人值守风险）：[docs/agent-delegation-research/README.md](docs/agent-delegation-research/README.md)
 - **委派目标供应商与模型目录调研**（六目标的供应商、模型、思考强度、fast 档目录查询结论与单任务指定语义，支撑 `delegate models` 与 `delegate submit` 选模选项）：[docs/agent-provider-models/README.md](docs/agent-provider-models/README.md)
 - **项目级开发运维 Skills**（`s-commit` / `s-plan` / `s-plan-v2` / `s-tag` 的调用契约、`script/s-*.sh` 工具与 GitHub Actions 发布流水线）：[docs/dev-skills.md](docs/dev-skills.md)
+- **测试分层与交互式链路回归**（单元 / 组件 / 真实链路三层分工、PTY e2e 的覆盖契约、设施与时序约束）：[docs/testing.md](docs/testing.md)

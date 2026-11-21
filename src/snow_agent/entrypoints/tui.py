@@ -814,8 +814,14 @@ def _load_app_classes() -> None:
             yield Footer()
 
         def on_mount(self) -> None:
+            # markup=False: status lines carry error codes in [brackets] that
+            # Rich markup would otherwise swallow as style tags.
             self._body.mount(
-                Static("Loading the provider catalog (models.dev)…", id="catalog-status")
+                Static(
+                    "Loading the provider catalog (models.dev)…",
+                    id="catalog-status",
+                    markup=False,
+                )
             )
             self._catalog_worker()
 
@@ -936,7 +942,7 @@ def _load_app_classes() -> None:
             body.mount(Input(password=True, placeholder="API key", id="api-key"))
             body.mount(Button("Fetch models", id="fetch-models", variant="primary"))
             body.mount(Button("Back", id="back-providers"))
-            body.mount(Static("", id="cred-status", classes="status"))
+            body.mount(Static("", id="cred-status", classes="status", markup=False))
             self.call_after_refresh(self.query_one("#base-url", Input).focus)
 
         # ---- model stage ------------------------------------------------------
@@ -966,7 +972,7 @@ def _load_app_classes() -> None:
                 )
             )
             body.mount(Button("Back", id="back-credentials"))
-            body.mount(Static("", id="save-status", classes="status"))
+            body.mount(Static("", id="save-status", classes="status", markup=False))
             self.call_after_refresh(option_list.focus)
 
         # ---- widget events ------------------------------------------------------
