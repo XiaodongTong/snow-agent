@@ -14,7 +14,6 @@ import json
 import os
 import shutil
 import sys
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +24,6 @@ from .task_store import (
     STAGES,
     TaskStore,
     device_id,
-    parse_iso,
     sha256_hex,
 )
 from .util import group_alive, process_alive, process_start_time
@@ -33,7 +31,6 @@ from .util import group_alive, process_alive, process_start_time
 WORKFLOW = "code-change"
 FREE_WORKFLOW = "free"
 WORKFLOWS = (WORKFLOW, FREE_WORKFLOW)
-STAGE_DEADLINE_S = 3600.0
 MAX_MISSING_REPORTS = 2
 REPORT_GRACE_S = 10.0
 POLL_INTERVAL_S = 1.0
@@ -518,13 +515,8 @@ def _blocked_pgid(task: dict[str, Any]) -> int | None:
         return None
 
 
-def _missing_report_budget_left(store: TaskStore, task: dict[str, Any], stage: str) -> bool:
-    if store.consecutive_missing_reports(task["task_id"], stage) >= MAX_MISSING_REPORTS:
-        return False
-    deadline = store.stage_deadline(task["task_id"], stage)
-    if deadline is not None and parse_iso(deadline) <= datetime.now(timezone.utc):
-        return False
-    return True
+def _missing_report_budget_left(store: TaskStore, task_id: str, stage: str) -> bool:
+    return store.consecutive_missing_reports(task_id, stage) < MAX_MISSING_REPORTS
 
 
 def _git_recovery(store: TaskStore, task: dict[str, Any]) -> list[dict[str, Any]]:
@@ -741,7 +733,7 @@ def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict
                     "reason": "no agent round ever started; restart the stage",
                 }
             if task.get("session_id") and _missing_report_budget_left(
-                effective_store, task, "implement"
+                effective_store, task_id, "implement"
             ):
                 return {
                     "action": "requeue",
@@ -781,7 +773,7 @@ def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict
                     "reason": "no commit round ever started; restart the stage",
                 }
             if task.get("session_id") and _missing_report_budget_left(
-                effective_store, task, "commit"
+                effective_store, task_id, "commit"
             ):
                 return {
                     "action": "requeue",
@@ -857,6 +849,12 @@ def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict
                 "stage": "implement",
                 "reason": "resume the same session and request the missing report",
             }
+        if task.get("blocked_reason") == "stage_deadline":
+            return {
+                "action": "requeue",
+                "stage": "implement",
+                "reason": "open a new session to continue the interrupted implementation",
+            }
         return {"action": "blocked", "reason": "no_session_to_resume"}
     if stage == "commit":
         if effective_store.latest_report(task_id, "committed") is not None:
@@ -931,9 +929,3 @@ def dev_checkout() -> bool:
         return bool(json.loads(raw).get("dir_info", {}).get("editable"))
     except json.JSONDecodeError:
         return False
-
-
-def stage_deadline_iso() -> str:
-    return (datetime.now(timezone.utc) + timedelta(seconds=STAGE_DEADLINE_S)).isoformat(
-        timespec="seconds"
-    )
