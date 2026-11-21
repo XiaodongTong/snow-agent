@@ -1,8 +1,10 @@
-"""Non-invasive probes: ``host test`` and ``command check``.
+"""Non-invasive probe: ``command check``.
 
-Both probes run through the execution core and never start a business program
-or send it parameters such as ``--version``. They verify transport, shell and
-path resolution only; business login state is always out of scope.
+The probe runs through the execution core and never starts a business program
+or sends it parameters such as ``--version``. It verifies path resolution
+only; business login state is always out of scope. Commands execute on this
+device; a command still pointing at a remote host reports the structured
+re-pair or delegation guidance instead of probing anything.
 """
 
 from __future__ import annotations
@@ -34,18 +36,9 @@ esac
 exit 3
 """
 
-_HOST_NOT_FOUND_STEPS = (
-    "Run 'snow-agent host list' to see registered hosts.",
-    "Register it with 'snow-agent host add <alias> --ssh DESTINATION'.",
-)
-
 
 def _looks_like_path(value: str) -> bool:
-    """Whether a probe's reported resolution looks like one resolved path.
-
-    Remote startup output can pollute stdout; only a single sane token is
-    claimed as the resolved path, otherwise no path is reported.
-    """
+    """Whether a probe's reported resolution looks like one resolved path."""
     if not value or len(value) > 1024:
         return False
     if value != value.strip() or any(char.isspace() for char in value):
@@ -53,109 +46,39 @@ def _looks_like_path(value: str) -> bool:
     return not any(ord(char) < 32 or ord(char) == 127 for char in value)
 
 
-def _host_or_raise(store: ConfigStore, alias: str):
-    for host in store.load().hosts:
-        if host.name == alias:
-            return host
+def _require_local_command(cmd, data) -> None:
+    """Commands run locally; a remote host gives the removal guidance."""
+    if cmd.host == "local":
+        return
+    found = next((host for host in data.hosts if host.name == cmd.host), None)
+    if found is not None and found.transport == "ssh":
+        raise SnowError(
+            "ssh_transport_removed",
+            f"Command {cmd.name!r} still points at host {cmd.host!r}, a legacy"
+            " SSH record; SSH cross-device execution was removed.",
+            next_steps=(
+                "On the target device start the listener:"
+                " 'snow-agent daemon start --port <port>'.",
+                f"Then pair from here:"
+                f" 'snow-agent host pair http://<target-ip>:<port> {cmd.host}'",
+                " or re-register the command with --host local.",
+            ),
+        )
     raise SnowError(
-        "host_not_found",
-        f"Host {alias!r} is not registered.",
-        next_steps=_HOST_NOT_FOUND_STEPS,
+        "remote_exec_unsupported",
+        f"Command {cmd.name!r} points at host {cmd.host!r}; commands execute"
+        " on this device only.",
+        next_steps=(
+            f"Re-register it with 'snow-agent command add {cmd.name}"
+            " --host local --bin EXECUTABLE'.",
+            f"For work on that device, delegate:"
+            f" 'snow-agent delegate submit --host {cmd.host} ...'.",
+        ),
     )
-
-
-def test_host(alias: str, *, store: ConfigStore | None = None) -> dict:
-    """Check connection, /bin/sh, basic execution and stdout cleanliness.
-
-    Any structured record from the wrapper proves transport and non-interactive
-    authentication; an exit record proves the probed program ran. Results are
-    reported per check and never interpreted as business login success.
-    """
-    effective_store = store or ConfigStore()
-    _host_or_raise(effective_store, alias)
-
-    checks: list[dict] = []
-    error: dict | None = None
-    next_steps: list[str] = []
-
-    first = execute(
-        ExecutionRequest(host=alias, argv=("true",), timeout=PROBE_TIMEOUT_S),
-        capture=True,
-        store=effective_store,
-    )
-
-    def add_check(name: str, result: str, detail: str | None = None) -> None:
-        checks.append({"name": name, "result": result, "detail": detail})
-
-    if first.execution == "unknown":
-        add_check("connection", "unknown", "No result record came back from the target.")
-        add_check("bin_sh", "unknown", None)
-        add_check("basic_execution", "unknown", None)
-        add_check("stdout_clean", "unknown", None)
-        error = first.error
-        next_steps.extend(
-            (
-                "Verify the host is reachable and the SSH credentials work:"
-                " run 'ssh <destination> true' manually.",
-                "Confirm the host key is trusted in known_hosts;"
-                " snow-agent never accepts unknown host keys.",
-                "Then re-run 'snow-agent host test'.",
-            )
-        )
-        status = "unknown"
-    else:
-        # Any structured record proves the connection and non-interactive auth.
-        add_check("connection", "pass", None)
-        second = execute(
-            ExecutionRequest(host=alias, argv=("/bin/sh", "-c", "exit 0"), timeout=PROBE_TIMEOUT_S),
-            capture=True,
-            store=effective_store,
-        )
-        if second.execution == "finished":
-            add_check("bin_sh", "pass", None)
-            if first.execution == "finished":
-                add_check("basic_execution", "pass", None)
-            else:
-                add_check(
-                    "basic_execution",
-                    "pass",
-                    "Default PATH lookup failed for 'true'; basic execution verified via /bin/sh.",
-                )
-        else:
-            add_check("bin_sh", "fail", "/bin/sh is not available on the target host.")
-            add_check("basic_execution", "fail", None)
-            next_steps.append(
-                "Ensure /bin/sh exists on the target host;"
-                " snow-agent requires a POSIX shell for its execution entry."
-            )
-        polluted = (first.stdout or "") != "" or (second.stdout or "") != ""
-        if polluted:
-            add_check(
-                "stdout_clean",
-                "fail",
-                "Remote startup scripts print to stdout; command results would be polluted.",
-            )
-            next_steps.append(
-                "Remove or redirect stdout output from the SSH startup scripts on the target "
-                "(for example in .profile, .bash_profile or /etc/profile)."
-            )
-        else:
-            add_check("stdout_clean", "pass", None)
-        status = "fail" if any(check["result"] == "fail" for check in checks) else "pass"
-
-    return {
-        "schema_version": 1,
-        "ok": status == "pass",
-        "host": alias,
-        "status": status,
-        "checks": checks,
-        "error": error,
-        "next_steps": next_steps,
-    }
 
 
 def check_command(name: str, *, store: ConfigStore | None = None) -> dict:
-    """Resolve a registered command's executable on its host without running it."""
+    """Resolve a registered command's executable locally without running it."""
     effective_store = store or ConfigStore()
     data = effective_store.load()
     cmd = next((item for item in data.commands if item.name == name), None)
@@ -165,16 +88,11 @@ def check_command(name: str, *, store: ConfigStore | None = None) -> dict:
             f"Command {name!r} is not registered.",
             next_steps=(
                 "Run 'snow-agent command list' to see registered commands.",
-                "Register it with 'snow-agent command add <alias> --host <host>"
-                " --bin <executable>'.",
+                "Register it with 'snow-agent command add <alias>"
+                " --host local --bin <executable>'.",
             ),
         )
-    if cmd.host != "local" and not any(host.name == cmd.host for host in data.hosts):
-        raise SnowError(
-            "host_not_found",
-            f"Host {cmd.host!r} referenced by command {name!r} is not registered.",
-            next_steps=_HOST_NOT_FOUND_STEPS,
-        )
+    _require_local_command(cmd, data)
 
     result = execute(
         ExecutionRequest(
@@ -202,28 +120,30 @@ def check_command(name: str, *, store: ConfigStore | None = None) -> dict:
             verdict = "fail"
             error = SnowError(
                 "remote_executable_not_found",
-                "The target could not resolve the executable for this command.",
+                "The executable for this command could not be resolved locally.",
                 next_steps=(
                     "Check the --bin value with 'snow-agent command show'.",
-                    "Register an absolute path if the program is not on the SSH session PATH.",
-                    "Run 'snow-agent command check' again after adjusting the configuration.",
+                    "Register an absolute path if the program is not on the"
+                    " interactive PATH.",
+                    "Run 'snow-agent command check' again after adjusting the"
+                    " configuration.",
                 ),
             ).to_dict()
     elif result.execution == "not_started":
         verdict = "fail"
-        error_code = (result.error or {}).get("code")
-        stage = (result.error or {}).get("details", {}).get("stage")
-        if stage == "cwd" or error_code in ("remote_cwd_unavailable", "cwd_not_found"):
+        if (result.error or {}).get("code") == "cwd_not_found":
             next_steps.append(
-                "Fix the configured --cwd; it is not available on the target host."
+                "Fix the configured --cwd; it does not exist on this machine."
             )
         else:
             next_steps.append(
-                "The target lacks /bin/sh;"
+                "This machine lacks /bin/sh;"
                 " snow-agent requires a POSIX shell for its execution entry."
             )
     else:
-        next_steps.append("Run 'snow-agent host test' to check connection and authentication.")
+        next_steps.append(
+            "The check could not run; inspect the error and retry."
+        )
 
     return {
         "schema_version": 1,

@@ -62,63 +62,50 @@ def run_json(capsys, *args: str) -> tuple[int, dict]:
     return code, json.loads(captured.out)
 
 
-def test_agent_registers_tests_and_executes_from_help_alone(
+def test_agent_pairs_and_executes_from_help_alone(
     tmp_path: Path,
     snow_config: Path,
-    pyfake_bin: Path,
     capsys,
 ) -> None:
     # The agent starts from the root help and finds the quick path.
     root = help_text(capsys, "--help")
-    assert "host add" in root
-    assert "host test" in root
+    assert "daemon start --port" in root
+    assert "host pair" in root
     assert "exec" in root
 
-    # Step 1: register the target, taking NAME and --ssh from the example.
-    add_args = derive_example(root, "snow-agent host add")
-    assert add_args[:2] == ["host", "add"]
-    name = add_args[2]
-    destination_flag = add_args[3]
-    assert destination_flag == "--ssh"
-    code, payload = run_json(capsys, *add_args[:4], "fake-target", "--json")
-    assert code == 0
-    assert payload["ok"] is True
-    assert payload["host"]["name"] == name
-    assert payload["host"]["ssh_destination"] == "fake-target"
-
-    # Step 2: discover 'host test' through the group help, then run it.
+    # Step 1: discover 'host pair' through the group help, then its example.
     host_group = help_text(capsys, "host", "--help")
-    assert "test" in host_group
-    code, report = run_json(capsys, "host", "test", name, "--json")
-    assert code == 0
-    assert report["status"] == "pass"
-    assert all(check["result"] == "pass" for check in report["checks"])
+    assert "pair" in host_group and "paired" in host_group and "unpair" in host_group
+    pair_help = help_text(capsys, "host", "pair", "--help")
+    pair_args = derive_example(pair_help, "snow-agent host pair")
+    assert pair_args[:2] == ["host", "pair"]
+    assert pair_args[2].startswith("http://")
 
-    # Step 3: run a one-shot command on it, discovering exec in the help.
-    exec_help = help_text(capsys, "exec", "--help")
-    exec_args = derive_example(exec_help, "snow-agent exec --host")
-    assert exec_args[0] == "exec"
-    assert exec_args[1] == "--host"
-    separator = exec_args.index("--")
-    # The help's OUTPUT section documents --json; the agent switches it on and
-    # replaces the placeholder business argv with the real target command.
-    assert "--json" in exec_help
+    # Substituting an address where nothing listens yields the documented,
+    # structured failure with recovery steps naming the daemon listener.
     code, payload = run_json(
-        capsys, *exec_args[:separator], "--json", "--", "true"
+        capsys, "host", "pair", "http://127.0.0.1:1", "main", "--json"
     )
+    assert code == 1
+    assert payload["error"]["code"] == "pairing_unreachable"
+    assert any("daemon start --port" in step for step in payload["error"]["next_steps"])
+
+    # Step 2: run a one-shot command locally, discovering exec in the help.
+    exec_help = help_text(capsys, "exec", "--help")
+    assert "--json" in exec_help
+    code, payload = run_json(capsys, "exec", "--json", "--", "true")
     assert code == 0
     assert (payload["status"], payload["execution"], payload["exit_code"]) == (
         "completed",
         "finished",
         0,
     )
-    assert payload["host"] == name
+    assert payload["host"] == "local"
 
 
 def test_agent_registers_and_reuses_a_command_from_help_alone(
     tmp_path: Path,
     snow_config: Path,
-    pyfake_bin: Path,
     capsys,
 ) -> None:
     import conftest
@@ -126,38 +113,34 @@ def test_agent_registers_and_reuses_a_command_from_help_alone(
     dump = conftest.make_argvdump(tmp_path)
 
     root = help_text(capsys, "--help")
-    # The quick path names the reuse chain; the agent drills into it.
-    assert "command add -> command check -> command run" in root
+    assert "command" in root  # the reuse entry point is named in the quick path
 
     command_group = help_text(capsys, "command", "--help")
     assert "add" in command_group and "check" in command_group
     assert "run" in command_group
 
-    # The host must exist first: the agent registers it as the quick path says.
-    root_add = derive_example(root, "snow-agent host add")
-    assert root_add[:2] == ["host", "add"]
-    code, _ = run_json(capsys, *root_add[:4], "fake-target", "--json")
-    assert code == 0
-
-    # Step 1: command add, values substituted into the shown example.
+    # Step 1: command add, values substituted into the shown example; the
+    # example's --host local is the only host commands accept.
     add_help = help_text(capsys, "command", "add", "--help")
     add_args = derive_example(add_help, "snow-agent command add")
     assert add_args[:2] == ["command", "add"]
     assert "--host" in add_args and "--bin" in add_args
+    host_value = add_args[add_args.index("--host") + 1]
+    assert host_value == "local"
     code, payload = run_json(
         capsys,
         "command",
         "add",
         "probe",
         "--host",
-        "main",
+        host_value,
         "--bin",
         str(dump),
         "--json",
     )
     assert code == 0
     assert payload["ok"] is True
-    assert payload["command"]["host"] == "main"
+    assert payload["command"]["host"] == "local"
 
     # Step 2: command check resolves the executable without running it.
     check_help = help_text(capsys, "command", "check", "--help")
@@ -195,7 +178,7 @@ def test_agent_registers_and_reuses_a_command_from_help_alone(
         "add",
         "ghost",
         "--host",
-        "main",
+        "local",
         "--bin",
         "no-such-bin-xyz",
         "--json",
@@ -214,7 +197,7 @@ def test_help_is_offline_needs_no_daemon_and_no_config(
 ) -> None:
     empty_bin = tmp_path / "empty-bin"
     empty_bin.mkdir()
-    monkeypatch.setenv("PATH", str(empty_bin))  # no ssh or other tools available
+    monkeypatch.setenv("PATH", str(empty_bin))  # no external tools available
 
     for path in (
         ("--help",),
@@ -222,7 +205,9 @@ def test_help_is_offline_needs_no_daemon_and_no_config(
         ("skill", "--help"),
         ("upgrade", "--help"),
         ("host", "--help"),
-        ("host", "add", "--help"),
+        ("host", "pair", "--help"),
+        ("host", "paired", "--help"),
+        ("host", "unpair", "--help"),
         ("exec", "--help"),
         ("command", "run", "--help"),
         ("delegate", "--help"),
@@ -238,7 +223,6 @@ def test_help_is_offline_needs_no_daemon_and_no_config(
         ("daemon", "start", "--help"),
         ("daemon", "stop", "--help"),
         ("daemon", "status", "--help"),
-        ("_rpc", "--help"),
     ):
         assert run_cli(list(path)) == 0
     capsys.readouterr()  # discard the text helps collected above

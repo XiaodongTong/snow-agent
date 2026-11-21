@@ -27,9 +27,8 @@ _DRAIN_DEADLINE_S = 1.0
 class LocalExecutor:
     """Runs an :class:`ExecutionRequest` on the local machine without a shell.
 
-    ``capture`` exists for API parity with :class:`SshExecutor`; local runs
-    always capture and text-mode frontends write ``stdout_raw``/``stderr_raw``
-    back out after completion.
+    Local runs always capture; text-mode frontends write ``stdout_raw``/
+    ``stderr_raw`` back out after completion.
     """
 
     def execute(self, request: ExecutionRequest, *, capture: bool = True) -> ExecutionResult:

@@ -22,9 +22,9 @@
   - **自测上报与受控提交**：Agent 完成实现和自测，CLI 当场校验上报与 Git 状态，并根据同一会话上报的提交信息完成 Git 提交；
   - **AI Native**：任何外部 Agent 无需预装专属 Prompt 或 Skill，仅凭 `--help` 分层帮助即可自主感知能力与排错。
 
-- **辅助能力：设备连接与常用命令**
-  - **跨设备命令执行**：通过 `host` 注册设备，经 SSH 调用远端命令（`exec --host`），直接复用远端当前用户的登录态与权限；
-  - **常用命令托管**：通过 `command` 将常用 CLI 注册为命名命令并自动检查可执行性，日常使用 `command run` 快速调用。
+- **辅助能力：局域网配对与常用命令**
+  - **跨设备委派（HTTP 配对）**：被调用方 `daemon start --port <port>` 在局域网监听并输出 `http://<ip>:<port>` 地址；调用方 `host pair` 发起配对，到被调用方本机浏览器确认后获得与其 IP 绑定的长期凭据。凭据与来源 IP 缺一不可，未配对设备得不到任何服务；两个方向各自独立配对。配对后经 `--host` 使用委派与任务能力（`delegate submit/targets`、`task list/show/cancel/resume`），不开放任意命令的远程执行；
+  - **常用命令托管**：通过 `command` 将本机常用 CLI 注册为命名命令并自动检查可执行性，日常使用 `command run` 快速调用。
 
 - **内置 Agent Loop（`agent`）**
   - **无参数即用**：交互式终端直接运行 `snow-agent` 即进入内置 Agent TUI，与选定模型流式对话并驱动工具执行；
@@ -88,13 +88,24 @@ snow-agent delegate submit --cwd /path/to/repo --agent codex \
   --model gpt-6.1-sol --reasoning high --file ./plans/feat.md
 ```
 
-### 2. 辅助能力：跨设备调用与常用命令
+### 2. 辅助能力：局域网配对委派与常用命令
 
-如需跨机调用或管理常用命令：
+跨设备委派先在**被调用方**启动监听（同一局域网内）：
 ```bash
-snow-agent host add main --ssh user@192.168.1.10   # 注册设备
-snow-agent exec --host main -- meishi unread       # 跨机执行远端命令
-snow-agent command add meishi --host main --bin /opt/homebrew/bin/meishi
+snow-agent daemon start --port 8801                 # 输出 http://<ip>:8801 供调用方使用
+```
+
+再在**调用方**发起配对，并按提示到被调用方本机浏览器打开链接确认：
+```bash
+snow-agent host pair http://192.168.1.10:8801 main  # 阻塞等待被调用方确认
+snow-agent delegate submit --host main --cwd /path/to/repo --agent codex --file ./plans/feat.md
+snow-agent task list --host main                    # 查询、取消与恢复同样支持 --host
+snow-agent host paired                              # 被调用方查看已配对设备
+snow-agent host unpair main                         # 被调用方解除配对，立即生效
+```
+配对关系持久保存，daemon 重启后无需重新配对。本机常用命令托管：
+```bash
+snow-agent command add meishi --host local --bin /opt/homebrew/bin/meishi
 snow-agent command run meishi -- unread            # 作为命名命令快速复用
 ```
 
@@ -125,7 +136,7 @@ snow-agent agent run --task 'Summarize notes/ and write summary.md' --json
 
 ## 当前边界
 
-以下能力仍在规划中，尚未交付：定时调度（`job`）、配置管理（`config`）、环境检查（`doctor`）与 MCP 接入。此外，跨设备命令执行与跨设备委派转发仍属早期功能，持续完善中。
+以下能力仍在规划中，尚未交付：定时调度（`job`）、配置管理（`config`）、环境检查（`doctor`）与 MCP 接入。此外，跨设备委派的 HTTP 配对通道为本期新交付（仅同一局域网，明文 HTTP），持续完善中。
 
 ---
 

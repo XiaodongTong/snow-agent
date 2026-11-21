@@ -36,26 +36,18 @@ def render_error(err: SnowError) -> None:
 
 
 def render_host_line(host: dict[str, Any]) -> str:
-    return f"  {host['name']}  {host['transport']}  {host['ssh_destination']}"
+    if host.get("transport") == "ssh":
+        return (
+            f"  {host['name']}  {host['transport']}  {host.get('ssh_destination', '')}"
+            "  (removed transport; re-pair required)"
+        )
+    return f"  {host['name']}  {host['transport']}  {host.get('address', '')}"
 
 
 def render_command_line(cmd: dict[str, Any]) -> str:
     cwd = cmd.get("cwd")
     suffix = f"  cwd: {cwd}" if cwd else ""
     return f"  {cmd['name']}  host: {cmd['host']}  bin: {cmd['bin']}{suffix}"
-
-
-
-
-def render_test_report(report: dict[str, Any]) -> str:
-    lines = [f"host '{report['host']}' test results:"]
-    for check in report["checks"]:
-        suffix = f" — {check['detail']}" if check.get("detail") else ""
-        lines.append(f"  {check['name']}: {check['result']}{suffix}")
-    lines.append(f"status: {report['status']}")
-    for step in report.get("next_steps") or []:
-        lines.append(f"  next: {step}")
-    return "\n".join(lines)
 
 
 def render_check_report(report: dict[str, Any]) -> str:

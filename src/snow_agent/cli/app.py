@@ -24,7 +24,6 @@ from .render import (
     render_command_line,
     render_error,
     render_host_line,
-    render_test_report,
     success_envelope,
 )
 
@@ -114,7 +113,7 @@ def _cmd_init(parsed: ParsedInvocation) -> int:
         return 0
     state = "Initialized" if result["created"] else "Already initialized"
     print(f"{state}: {result['config_file']}")
-    print("  next: snow-agent host add main --ssh user@192.168.1.10")
+    print("  next: snow-agent host pair http://<target-ip>:<port> main")
     return 0
 
 
@@ -179,13 +178,27 @@ def _render_upgrade(result: dict) -> str:
 # ---- host ------------------------------------------------------------------
 
 
-def _cmd_host_add(parsed: ParsedInvocation) -> int:
-    host = services.add_host(parsed.arguments["NAME"], parsed.options["--ssh"])
+def _cmd_host_pair(parsed: ParsedInvocation) -> int:
+    address = str(parsed.arguments["ADDRESS"])
+    name = str(parsed.arguments["NAME"])
+    timeout_s = parse_duration(str(parsed.options.get("--timeout", "10m")))
+    info = services.start_pairing(address, name)
+    # Diagnostics (the actionable link) go to stderr so --json stdout stays
+    # exactly one object and text stdout stays one result block.
+    print(f"Pairing with {address!r} as {name!r} (caller ip {info['caller_ip']}).", file=sys.stderr)
+    print("Open this link in a browser ON the target device and confirm:", file=sys.stderr)
+    print(f"  {info['link']}", file=sys.stderr)
+    print(f"Waiting for confirmation (timeout {parsed.options.get('--timeout', '10m')})...",
+          file=sys.stderr)
+    result = services.await_pairing(address, name, info["pairing_code"], timeout_s=timeout_s)
     if parsed.options.get("--json"):
-        emit_json(success_envelope({"host": host}))
+        emit_json(success_envelope(result))
         return 0
-    print(f"Host '{host['name']}' added ({host['transport']}: {host['ssh_destination']}).")
-    print(f"  next: snow-agent host test {host['name']}")
+    host = result["host"]
+    print(f"Paired with '{host['name']}' at {host['address']}"
+          f" (whitelisted caller ip: {host.get('paired_ip', info['caller_ip'])}).")
+    print(f"  next: snow-agent delegate submit --host {host['name']}"
+          " --cwd PATH --agent AGENT --file PLAN.md")
     return 0
 
 
@@ -195,10 +208,10 @@ def _cmd_host_list(parsed: ParsedInvocation) -> int:
         emit_json(success_envelope({"hosts": hosts}))
         return 0
     if not hosts:
-        print("No hosts registered.")
-        print("  next: snow-agent host add main --ssh user@192.168.1.10")
+        print("No devices registered.")
+        print("  next: snow-agent host pair http://<target-ip>:<port> NAME")
         return 0
-    print("Registered hosts:")
+    print("Registered devices:")
     for host in hosts:
         print(render_host_line(host))
     return 0
@@ -211,19 +224,12 @@ def _cmd_host_show(parsed: ParsedInvocation) -> int:
         return 0
     print(f"name: {host['name']}")
     print(f"transport: {host['transport']}")
-    print(f"ssh_destination: {host['ssh_destination']}")
-    return 0
-
-
-def _cmd_host_test(parsed: ParsedInvocation) -> int:
-    report = services.test_host(parsed.arguments["NAME"])
-    if parsed.options.get("--json"):
-        emit_json(report)
+    if host["transport"] == "ssh":
+        print(f"ssh_destination: {host['ssh_destination']}")
+        print("note: SSH transport was removed; re-pair this device to use it.")
     else:
-        print(render_test_report(report))
-    if report["status"] == "pass":
-        return 0
-    return 2 if report["status"] == "unknown" else 1
+        print(f"address: {host['address']}")
+    return 0
 
 
 def _cmd_host_remove(parsed: ParsedInvocation) -> int:
@@ -232,6 +238,30 @@ def _cmd_host_remove(parsed: ParsedInvocation) -> int:
         emit_json(success_envelope(result))
         return 0
     print(f"Host '{result['removed']}' removed.")
+    return 0
+
+
+def _cmd_host_paired(parsed: ParsedInvocation) -> int:
+    pairings = services.list_paired_devices()
+    if parsed.options.get("--json"):
+        emit_json(success_envelope({"pairings": pairings}))
+        return 0
+    if not pairings:
+        print("No devices are paired with this machine.")
+        print("  next: callers run 'snow-agent host pair <this-address> <name>'")
+        return 0
+    print("Paired devices (allowed to call this machine):")
+    for pairing in pairings:
+        print(f"  {pairing['name']}  ip: {pairing['ip']}  paired_at: {pairing['paired_at']}")
+    return 0
+
+
+def _cmd_host_unpair(parsed: ParsedInvocation) -> int:
+    result = services.unpair_device(parsed.arguments["NAME"])
+    if parsed.options.get("--json"):
+        emit_json(success_envelope(result))
+        return 0
+    print(f"Pairing '{result['removed']}' removed; its next call is rejected.")
     return 0
 
 
@@ -556,15 +586,38 @@ def _cmd_task_report(parsed: ParsedInvocation) -> int:
 
 
 def _cmd_daemon_start(parsed: ParsedInvocation) -> int:
-    result = services.daemon_start()
+    port_raw = parsed.options.get("--port")
+    port = _daemon_port_value(port_raw)
+    result = services.daemon_start(port)
     if parsed.options.get("--json"):
         emit_json(success_envelope(result))
         return 0
     if result.get("already_running"):
         print(f"Daemon already running (pid {result.get('pid')}).")
+        if port is not None and not result.get("listening"):
+            print("  It is running without a listener; run 'snow-agent daemon stop'")
+            print("  and start it again with --port to serve paired devices.")
     else:
         print(f"Daemon started (pid {result.get('pid')}).")
+    if result.get("listening") and result.get("port") is not None:
+        print(f"listening on port {result['port']}; usable addresses:")
+        for address in result.get("addresses") or []:
+            print(f"  {address}")
+        print("  callers pair with: snow-agent host pair <address> <name>")
     return 0
+
+
+def _daemon_port_value(raw: str | bool | None) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        return int(raw)
+    except ValueError as err:
+        raise SnowError(
+            "invalid_option_value",
+            f"The --port value must be a number between 1 and 65535, got {raw!r}.",
+            next_steps=("Pick the port the target device should call, e.g. 8801.",),
+        ) from err
 
 
 def _cmd_daemon_stop(parsed: ParsedInvocation) -> int:
@@ -586,9 +639,15 @@ def _cmd_daemon_status(parsed: ParsedInvocation) -> int:
         return 0
     if result.get("running"):
         print(f"Daemon running (pid {result['pid']}).")
+        if result.get("listening"):
+            print(f"listening on port {result['port']}; usable addresses:")
+            for address in result.get("addresses") or []:
+                print(f"  {address}")
+        else:
+            print("not listening for paired devices (start with --port to serve).")
     else:
         print("Daemon not running.")
-        print("  next: snow-agent daemon start")
+        print("  next: snow-agent daemon start [--port PORT]")
     counts = result.get("tasks") or {}
     print(
         "tasks: "
@@ -728,16 +787,6 @@ def _cmd_agent_run(parsed: ParsedInvocation) -> int:
     return 0
 
 
-# ---- internal RPC ---------------------------------------------------------------
-
-
-def _cmd_rpc(parsed: ParsedInvocation) -> int:
-    from ..core.task_transport import serve_rpc
-
-    serve_rpc()
-    return 0
-
-
 # ---- exec ------------------------------------------------------------------
 
 
@@ -753,7 +802,7 @@ def _cmd_exec(parsed: ParsedInvocation) -> int:
             ),
         )
     request = ExecutionRequest(
-        host=parsed.options.get("--host", "local"),
+        host="local",
         argv=tuple(target_argv),
         cwd=parsed.options.get("--cwd"),
         stdin=_forwardable_stdin(),
@@ -854,11 +903,12 @@ _HANDLERS = {
     ("init",): _cmd_init,
     ("skill",): _cmd_skill,
     ("upgrade",): _cmd_upgrade,
-    ("host", "add"): _cmd_host_add,
+    ("host", "pair"): _cmd_host_pair,
     ("host", "list"): _cmd_host_list,
     ("host", "show"): _cmd_host_show,
-    ("host", "test"): _cmd_host_test,
     ("host", "remove"): _cmd_host_remove,
+    ("host", "paired"): _cmd_host_paired,
+    ("host", "unpair"): _cmd_host_unpair,
     ("command", "add"): _cmd_command_add,
     ("command", "list"): _cmd_command_list,
     ("command", "show"): _cmd_command_show,
@@ -882,5 +932,4 @@ _HANDLERS = {
     ("agent", "models"): _cmd_agent_models,
     ("agent", "chat"): _cmd_agent_chat,
     ("agent", "run"): _cmd_agent_run,
-    ("_rpc",): _cmd_rpc,
 }

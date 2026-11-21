@@ -5,17 +5,17 @@
 
 ## 1. 产品定位与约束
 
-Snow 是单一的本地 CLI + 可选 Daemon，负责跨设备执行、可复用的命令注册、自动化调度、异步任务、Agent 委派与 Snow 内置 Agent Loop。
+Snow 是单一的本地 CLI + 可选 Daemon，负责局域网设备配对、可复用的命令注册、自动化调度、异步任务、Agent 委派与 Snow 内置 Agent Loop。
 
 实现语言为 Python；CLI、核心执行逻辑、Daemon 和目标端 Worker 共用同一工程，以 Python 包提供 `snow` 与 `snow-agent` 两个等价命令入口（同一 `main`）。
 
-- **第一优先级**：备用机执行循环 Job，主力机保留 meishi 等 CLI 的登录态，通过 SSH 调用主力机命令；不复制业务凭据。
+- **第一优先级**：跨设备协同改为局域网 HTTP 配对：被调用方 daemon 监听、其主人浏览器确认授权，调用方凭与来源 IP 绑定的长期凭据使用委派与任务能力；不复制业务凭据，也不开放任意命令的远程执行。
 
 - **AI Native 的最低契约**：任意能运行 CLI 的外部 Agent，无须 Snow 自有模型或 Prompt，也能仅阅读 `--help` 完成配置和使用。可选的 `skill` 命令可向已验证 Skill 目录的 Agent 写入薄的发现用 Skill，方便会加载 Skills 的调用方注意到 snow-agent；不安装也能完整使用 CLI。
 
 - **配置即确定性资源**：通过 `host`、`command`、`job` 等领域命令创建、检查与管理；配置、状态与权限均有可查询、可验证的明确接口。
 
-- **执行位置是参数**：本地/跨设备执行不拆两个 subcommand；共用 `--host`。CLI/MCP/后期 TUI 调用同一 Core。
+- **委派位置是参数**：委派与任务操作以 `--host` 选择本机或已配对设备；`exec`/`command` 只在本机执行。CLI/MCP/后期 TUI 调用同一 Core。
 
 ## 2. 顶层命令与分期
 
@@ -25,11 +25,11 @@ snow-agent
 ├── init                 初始化本地配置
 ├── skill                向已验证 Skill 目录的 Agent 安装可选的 snow 发现 Skill
 ├── upgrade              把当前安装更新到 PyPI 最新稳定版（--check 只查询）
-├── host                 目标设备/SSH 连接管理
-│   └── add | list | show | test | remove
-├── command              注册可复用的本地/远程 CLI 入口
+├── host                 设备配对管理（调用方 pair/list/show/remove；被调用方 paired/unpair）
+│   └── pair | list | show | remove | paired | unpair
+├── command              注册可复用的本机 CLI 入口
 │   └── add | list | show | check | run | remove
-├── exec                 一次性本地/远程命令执行
+├── exec                 一次性本机命令执行
 ├── job                  定时与事件驱动的任务定义
 │   └── create | list | show | update | validate | run
 │       | enable | disable | history | schema | delete
@@ -44,7 +44,7 @@ snow-agent
 └── agent                providers | setup | models | chat | run（Snow 内置 Agent，已交付）
 ```
 
-当前可用子树为 `help`、`init`、`skill`、`upgrade`、`host`（add|list|show|test|remove）、`command`（add|list|show|check|run|remove）、`exec`、`delegate`（submit|targets|models）、`task`（list|show|cancel|resume|report）、`daemon`（start|stop|status）、`agent`（providers|setup|models|chat|run）与内部 RPC 入口 `_rpc`；其余顶层命令调用即返回 `not_available`。
+当前可用子树为 `help`、`init`、`skill`、`upgrade`、`host`（pair|list|show|remove|paired|unpair）、`command`（add|list|show|check|run|remove）、`exec`、`delegate`（submit|targets|models）、`task`（list|show|cancel|resume|report）、`daemon`（start|stop|status）、`agent`（providers|setup|models|chat|run）；其余顶层命令调用即返回 `not_available`。
 
 ### upgrade
 
@@ -67,7 +67,7 @@ snow-agent
 ```bash
 snow-agent --help                         # 顶层功能域 + 最常用工作流
 snow-agent host --help                    # Host 命令组
-snow-agent host add --help                # 具体必填参数、示例、返回结果
+snow-agent host pair --help               # 具体必填参数、示例、返回结果
 snow-agent command --help                 # 注册和复用 CLI 命令
 snow-agent command add --help             # 注册参数和下一步操作
 snow-agent help command add --format json # 同一命令的结构化规范
@@ -75,51 +75,50 @@ snow-agent host list --json               # 结构化结果输出
 ```
 
 叶子命令的帮助各节按声明内容渲染：Purpose（用途）、Usage（调用形式）、Arguments/Options（类型、必填、默认值）、Examples（可直接执行的示例）、Output（返回字段及 stdout/stderr）、Errors（错误码与修复建议，声明了错误码的命令必须包含）、Next steps（下一步常用命令）、Side effects/Permissions（副作用与权限）。命令组与根级帮助以 Summary/Details、Usage、Options 与 SUBCOMMANDS 列表为主（根级另含 Examples 与快速路径），逐级下钻到叶子命令。
-根帮助提供一条短的跨设备操作路径，不铺满参数：`host add → host test → exec`；对于需要复用的远端 CLI，再提示 `command add → command check → command run`。
+根帮助提供一条短的跨设备操作路径，不铺满参数：`daemon start --port → host pair → delegate submit --host`；对于需要复用的本机 CLI，提示 `command add → command check → command run`。
 所有 help 必须**离线可读**，不依赖 Daemon、网络、登录、模型或初始化；帮助和 JSON 规范从同一份命令声明生成，并用测试约束示例不失效。
 
 根帮助 OPTIONS 区声明四个根级公共选项：`--help/-h`、`--json`、`--no-input`、`--version`。`--version` 文本模式输出一行 `snow-agent 0.1.0`，`--json` 时输出 `{"schema_version":1,"kind":"version","version":"0.1.0"}`；该选项仅在根级可用，子命令携带它返回结构化 `unknown_option` 错误。
 
-## 4. Host 设备注册：连接能力，不代表业务权限
+## 4. Host 设备配对：授权即边界
 
 ```bash
-snow-agent host add main --ssh user@192.168.1.10
+snow-agent daemon start --port 8801                # 被调用方：监听并输出 http://<ip>:8801
+snow-agent host pair http://192.168.1.10:8801 main # 调用方：发起配对并阻塞等待确认
 snow-agent host list --json
 snow-agent host show main --json
-snow-agent host test main
 snow-agent host remove main
+snow-agent host paired                             # 被调用方：查看允许调用本机的设备
+snow-agent host unpair main                        # 被调用方：解除配对（立即生效）
 ```
 
-- `main` 为本地别名；SSH 地址和认证沿用标准 SSH 配置/密钥；不让模型直接管理私钥。
+- `main` 为调用方本地别名；`ADDRESS` 是被调用方 daemon 启动时打印的 `http://<ip>:<port>`。配对链接输出到 stderr，只能在被调用方本机浏览器完成确认；链接只含一次性配对码，不含长期凭据。
 
-- `host test` 验证连接/认证和基础远程执行，不宣称 meishi 的业务登录态可用。
+- 每次调用必须同时满足"来源 IP 在该配对白名单内"与"携带该配对的有效凭据"；调用方 IP 变化返回 `pairing_ip_changed`，被解除配对返回 `pairing_rejected`，未配对请求得到统一 404。
 
-- 普通同步 `exec --host` 通过 SSH 执行，目标设备无需安装 Snow。持久的跨设备 Agent 委派由项目所在设备运行 Snow Task Daemon，管理项目队列、工作流、状态与进程恢复；调用端经 SSH 提交和查询。
+- 配对只开放委派与任务操作（`delegate submit/targets`、`task list/show/cancel/resume`）；不存在任意命令的远程执行路径。被调用方凭据只存哈希，`host paired/unpair` 即时生效。
 
-- SSH 主机密钥必须校验；拒绝静默信任未知设备。主机状态异常需有结构化错误。
+- 存量配置中的 SSH 主机记录不崩溃：列出时标注已移除，使用时返回 `ssh_transport_removed` 并引导重新配对。
 
-## 5. Exec 一次性命令：无需提前注册
+## 5. Exec 一次性命令：本机执行
 
 ```bash
 snow-agent exec -- git status
-snow-agent exec --host main -- meishi unread
-snow-agent exec --host main --cwd /workspace/repo -- git status
+snow-agent exec --cwd /workspace/repo -- git status
 ```
 
-- 默认本地同步执行；`--host` 选择目标设备；`--cwd` 是执行主机上的路径，不是调用方路径。`exec` 自身不产生任务 ID；持久异步执行由 `delegate submit` 提交的委派任务承载（见第 10—11 节）。
+- 本地同步执行；`--cwd` 是本机路径。`exec` 自身不产生任务 ID；持久异步执行由 `delegate submit` 提交的委派任务承载（见第 10—11 节），跨设备工作同样走委派。
 
 - `--` 后是目标命令的 argv；默认不解释 shell 管道或重定向，需要 shell 时显式开启并额外检查权限。
 
-- 远端执行的文本模式（无 `--json`）下，目标输出剥离 snow-agent 控制记录后逐块实时转发到本进程 stdout/stderr，不等待命令结束；本地执行在命令结束后写出输出。
+- 命令结束后写出输出；直接执行保持目标命令退出码，`--json` 返回 stdout、stderr、exit_code、host、duration_ms 等字段（完整字段见 `snow-agent exec --help`）。
 
-- 直接执行保持目标命令退出码，`--json` 返回 stdout、stderr、exit_code、host、duration_ms 等字段（完整字段见 `snow-agent exec --help`）。
-
-- SSH 断线、远端进程结果不明时使用 `unknown` 等不确定状态；不将网络故障直接视为命令未执行。
+- 超时或中断等结果不明时使用 `unknown` 等不确定状态。
 
 ## 6. Command：可复用 CLI 入口
 
 ```bash
-snow-agent command add meishi --host main --bin meishi
+snow-agent command add meishi --host local --bin meishi
 snow-agent command show meishi --json
 snow-agent command check meishi
 snow-agent command run meishi -- unread
@@ -129,63 +128,63 @@ snow-agent command remove meishi
 
 - `command` 是命名的可执行目标配置（name、host、bin、可选 cwd），不是动态代理，也不自带 LLM。
 
-- `command add` 仅保存配置并验证字段；`command check` 验证目标设备是否可找到/启动指定可执行程序，**不保证**其业务登录态有效；真实鉴权需运行适当的业务探测命令。
+- `command add` 仅保存配置并验证字段（`--host` 只接受 `local`，其他值返回 `remote_exec_unsupported`）；`command check` 验证本机能否找到指定可执行程序，**不保证**其业务登录态有效；真实鉴权需运行适当的业务探测命令。
 
 - `command run meishi -- unread` 在注册的 host 上执行注册的 bin，并把 `unread` 当 argv 传入。它不自动拦截系统里原生的 `meishi` 命令。
 
 - `command` 可被后续 Job、外部 Agent/MCP 与 Snow Agent 引用；建议限制已注册命令的可用调用者、参数策略和远端工作目录范围。
 
-- 注册的 Host/Command 记录不包含 SSH 私钥或业务令牌；主力机继续保留业务 CLI 的登录身份。
+- 注册的 Command 记录不包含业务令牌；调用方的配对凭据只保存在其本机配置（0600），不出现在任何输出或日志中。
 
 ## 7. meishi 场景：Agent 阅读 help 后的完整链路
 
-**一次性调用**：
+命令只在本机执行；跨设备委派先配对：
 
 ```bash
 snow-agent --help
-snow-agent host add --help
-snow-agent host add main --ssh user@192.168.1.10
-snow-agent host test main
-snow-agent exec --host main -- meishi unread
+snow-agent host pair --help
+snow-agent daemon start --port 8801                 # 在运行 meishi 的设备上
+snow-agent host pair http://192.168.1.10:8801 main  # 在调用方，确认在被调用方浏览器完成
+snow-agent delegate submit --host main --cwd /repo --agent codex --task '运行 meishi unread 并汇报'
 ```
 
-**需要多次复用**（为 Scheduler 做准备）：
+**需要多次复用**（本机）：
 
 ```bash
 snow-agent command add --help
-snow-agent command add meishi --host main --bin meishi
+snow-agent command add meishi --host local --bin meishi
 snow-agent command check meishi
 snow-agent command show meishi --json
 snow-agent command run meishi -- unread
 ```
 
-**Agent 的配置方式**：外部 Agent 通过 Help 发现命令，根据结构化结果完成检查和配置；Snow 内置 Agent 复用相同能力声明与 Core API。若缺 SSH 地址，Agent 应询问用户，而非臆造。`meishi unread` 仅为演练示例，真实参数以实际 meishi CLI 文档和帮助为准。
+**Agent 的配置方式**：外部 Agent 通过 Help 发现命令，根据结构化结果完成检查和配置；Snow 内置 Agent 复用相同能力声明与 Core API。若缺配对地址，Agent 应询问用户，而非臆造。`meishi unread` 仅为演练示例，真实参数以实际 meishi CLI 文档和帮助为准。
 
 ## 8. help 的参考输出规范（命令自身即文档）
 
 当前实际输出（节选自 `snow-agent command add --help`）：
 
 ```text
-snow-agent command add — Register a reusable executable on a host.
+snow-agent command add — Register a reusable executable on this device.
 
-Only saves and validates the configuration. BIN may be a name found via the target's SSH session PATH or an absolute path. Optional --cwd is an absolute path on the target host. Business login state is not verified here.
+Only saves and validates the configuration. BIN may be a name found on PATH or an absolute path. Optional --cwd is an absolute path. Business login state is not verified here.
 
 USAGE
-  snow-agent command add NAME --host HOST --bin EXECUTABLE
+  snow-agent command add NAME [--host local] --bin EXECUTABLE
 
 ARGUMENTS
   NAME  Local alias for the command.
 
 OPTIONS
-  --host HOST       Registered host alias, or the built-in 'local'. (default: local)
-  --bin EXECUTABLE  Executable name or absolute path on the target host.
-  --cwd PATH        Working directory on the target host (absolute path).
+  --host HOST       Execution host; only the built-in 'local' is accepted. (default: local)
+  --bin EXECUTABLE  Executable name or absolute path on this device.
+  --cwd PATH        Working directory on this device (absolute path).
   --json            Emit a machine-readable result object on stdout instead of text.
   --help, -h        Show this help.
 
 EXAMPLES
-  snow-agent command add meishi --host main --bin /opt/homebrew/bin/meishi
   snow-agent command add git --host local --bin git
+  snow-agent command add meishi --host local --bin /opt/homebrew/bin/meishi
 
 OUTPUT
   stdout: confirmation; --json: {schema_version, ok, command:{name, host, bin, cwd}}.
@@ -260,7 +259,7 @@ snow-agent task report t-0000000000000000 --stage committed --evidence-file /abs
 
 正常轮次结束但漏报时，自动续接同一原生会话补报，每阶段**连续**自动补报最多 2 次，补报不刷新阶段期限；人工 `resume` 授权新的执行轮次并刷新该阶段期限。Agent 负责实现阶段的自测；失败处理后 `resume` 续接同一会话完成实现或上报。真实失败或状态不明先阻塞，不能当漏报直接重做。`resume` 先核实记录的事实（进程、回报、Git）再从确认阶段续接，不重复实现或提交；queued/running/completed 状态不能 resume，一般 cancelled 任务也不能 resume，核实不能续接时返回 `resume_not_ready`。轮次结束后任务进程组若在写入停止核验窗口内仍存活，任务以 `agent_processes_alive` 阻塞；Daemon 在进程组退出后自动重审并 requeue（已有有效 `committed` 报告则进入 `finalize`），无需人工 resume。preflight 发现受管仓库（含嵌套仓库）有未提交变更时任务以 `worktree_not_clean` 阻塞而不是取消，Snow 不 reset/clean/stash；工作区仍脏时 resume 返回 `resume_not_ready`，全部工作区变干净后 Daemon 自动重试 preflight，`task resume` 也可立即续接。该原因下已经处于 cancelled 的 preflight 任务，在工作区干净后仍可用 `task resume` 续接，不会卡在无法恢复的终态；这类取消不会随工作区变干净而自动启动。排队任务可直接取消；运行中任务持久化取消意图后停止 Agent 进程并核实写入停止，残留变更阻塞任务等待人工处理而不被自动清理或提交。`task report` 是任务环境内的本地接口，凭 SNOW_TASK_SOCKET/SNOW_REPORT_TOKEN 授权，不接受远程指定。
 
-跨设备查询与控制路由到执行设备的权威记录（SQLite 任务存储）；`--host` 经 SSH 短请求转发到执行端，本地调用直接读写本地核心。Daemon 与 Worker 的运行诊断日志位于执行设备配置目录的 `logs/`（`daemon.log`、`worker-<task_id>.log`），只记录阶段转换与调度事件，不含方案正文或凭据。
+跨设备查询与控制路由到执行设备的权威记录（SQLite 任务存储）；`--host` 经 HTTP 配对通道转发到执行端（凭据与来源 IP 双重校验，只开放委派与任务操作），本地调用直接读写本地核心。Daemon 与 Worker 的运行诊断日志位于执行设备配置目录的 `logs/`（`daemon.log`、`worker-<task_id>.log`），只记录阶段转换与调度事件，不含方案正文或凭据。
 
 ## 11. Delegate：完整项目变更任务与外部 Agent
 
@@ -289,7 +288,7 @@ snow-agent delegate submit --cwd /workspace/repo --agent codex --task '修复登
 - 排队情况和阻塞原因通过 `task list/show` 展示，人工处理后用 `task resume` 恢复具体任务；不开放独立队列管理命令组。
 - `targets` 只列已交付、通过接入验收且当前设备探测可用的目标（二进制、已验证版本基线、登录态/凭据，opencode 另查无人值守安全的权限配置，zcode 另查 node 运行时、套餐缓存与一次最小 ping 探针）；缺失目标返回 `unavailable_reason` 而不要求额外诊断命令。其他 Agent 依据独立调研逐个接入，不预注册全部产品。Adapter 的启动/观察/续接/取消接口与业务完成核验分离，CLI/MCP/Snow 内置 Agent 复用同一 Core。
 - **Adapter 模块契约**：每个目标一个模块（`src/snow_agent/adapters/<product>.py`），导出 `AGENT_NAME`、`probe()`、`Adapter`（`start` 新会话 / `resume` 续接，返回的进程对象承载轮次事件与受控停止）与可选 `STOP_SEQUENCE`；只有已交付且通过接入验收的目标才登记到 `core/agent_adapters.py` 的注册表，`probe_target` / `adapter_for` / `stop_sequence` / `native_viewer` 按目标名分发，未注册名字返回 `unknown_agent`。取消默认 SIGTERM→SIGKILL 阶梯，antigravity 按产品中断路径覆写为 SIGINT→SIGTERM→SIGKILL。
-- 各 Adapter 以产品自身验证过的非交互参数集启动，且统一显式全放行（与人用全权限一致）：codex 以 `codex exec --json --dangerously-bypass-approvals-and-sandbox` 执行、续接经 `codex exec resume <session-id>`（续接拒绝 `-C`/沙盒旗标并继承原会话策略）；opencode 以 `run --format json --auto`（提示词走 stdin）；claude-code 以 `-p --output-format stream-json --verbose --permission-mode bypassPermissions`（提示词走 stdin）；antigravity 以 `--dangerously-skip-permissions` 且提示词走 `-p` argv；zcode 以 `node <zcode.cjs> --cwd <项目> --mode yolo --json --prompt <提示词>` 执行（提示词走 argv，方案快照经 `--attach` 注入新会话轮，bundle 路径经候选探测或 `SNOW_ZCODE_CJS_PATH` 指定）、续接经 `--resume <session-id>`；cursor 以 `--print --output-format stream-json --force --trust`。各目标版本基线与探测门槛见 [docs/design.md](design.md)。Daemon 保存输入、轮次、回报、验证、提交意图和会话引用；跨设备调用只经 SSH 短请求转发到执行端 `snow-agent _rpc`（一次一个 JSON 请求与响应），重试复用同一 request id，执行端按幂等键去重，丢失响应不会产生第二个任务。
+- 各 Adapter 以产品自身验证过的非交互参数集启动，且统一显式全放行（与人用全权限一致）：codex 以 `codex exec --json --dangerously-bypass-approvals-and-sandbox` 执行、续接经 `codex exec resume <session-id>`（续接拒绝 `-C`/沙盒旗标并继承原会话策略）；opencode 以 `run --format json --auto`（提示词走 stdin）；claude-code 以 `-p --output-format stream-json --verbose --permission-mode bypassPermissions`（提示词走 stdin）；antigravity 以 `--dangerously-skip-permissions` 且提示词走 `-p` argv；zcode 以 `node <zcode.cjs> --cwd <项目> --mode yolo --json --prompt <提示词>` 执行（提示词走 argv，方案快照经 `--attach` 注入新会话轮，bundle 路径经候选探测或 `SNOW_ZCODE_CJS_PATH` 指定）、续接经 `--resume <session-id>`；cursor 以 `--print --output-format stream-json --force --trust`。各目标版本基线与探测门槛见 [docs/design.md](design.md)。Daemon 保存输入、轮次、回报、验证、提交意图和会话引用；跨设备调用只经 HTTP 配对通道转发到执行端 daemon 的 `/v1/rpc`（一次一个 JSON 请求与响应），重试复用同一 request id，执行端按幂等键去重，丢失响应不会产生第二个任务。
 
 ## 12. Agent：内置 Agent Loop 与模型配置
 
@@ -333,17 +332,17 @@ snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna --task 'List 
 
 4. **增删改查完整**：资源有 list/show/create-or-add/remove-or-delete、check/validate；命令写入的配置必须能读取和复核。`update` 类操作随后续迭代交付，当前以 remove + add 替换（冲突错误的提示引导该路径）。
 
-5. **无隐式魔法**：不默认猜 Host、不隐式转发任意系统命令、不静默运行 shell、不假设目标端 CLI 登录态能通过 SSH 非交互会话复用。
+5. **无隐式魔法**：不默认猜配对地址、不隐式转发任意系统命令、不静默运行 shell、不假设目标端 Agent 已登录。配对必须由被调用方主人在其本机浏览器确认。
 
-6. **安全和幂等**：已落地 SSH 主机密钥验证、幂等资源写入（拒绝覆盖）、不自动重放和超时策略；命令白名单/策略、权限范围、敏感输出脱敏随后续迭代交付。任何模型都不能因会使用 CLI 就获得无限操作权限。
+6. **安全和幂等**：已落地配对凭据与来源 IP 双重校验、被调用方只存凭据哈希、幂等资源写入（拒绝覆盖）、不自动重放和超时策略；命令白名单/策略、权限范围、敏感输出脱敏随后续迭代交付。任何模型都不能因会使用 CLI 就获得无限操作权限。
 
-7. **Daemon 与 help 解耦**：读取 help、查看 CLI 参数规范不需要启动服务；同步 SSH exec 可直接工作；委派任务需要执行端 `daemon start`，提交在 daemon 未运行时返回结构化 `daemon_not_running` 错误。
+7. **Daemon 与 help 解耦**：读取 help、查看 CLI 参数规范不需要启动服务；本机 `exec`/`command` 可直接工作；委派任务需要执行端 `daemon start`，提交在 daemon 未运行时返回结构化 `daemon_not_running` 错误。
 
 ## 14. 分阶段交付与验收
 
-**P0 — SSH/命令复用/基础 Scheduler**：`help`、`init`、`host`、`exec`、`command`、`job`、`task` 最小集、`daemon`、`config`、`doctor`。其中 `help`、`init`、`skill`、`upgrade`、`host`、`command`、`exec` 与委派链路 `task`、`daemon` 已交付；`job`、`config`、`doctor` 规划中。验收为外部 Agent 只靠帮助完成设备注册、远程 meishi 调用、持久命令注册、Job 创建与任务查询。
+**P0 — 命令复用/设备配对/基础 Scheduler**：`help`、`init`、`host`、`exec`、`command`、`job`、`task` 最小集、`daemon`、`config`、`doctor`。其中 `help`、`init`、`skill`、`upgrade`、`host`（配对）、`command`、`exec`（本机）与委派链路 `task`、`daemon`（含 `--port` 监听）已交付；`job`、`config`、`doctor` 规划中。验收为外部 Agent 只靠帮助完成设备配对、跨设备委派、持久命令注册、Job 创建与任务查询。
 
-**P1 — 持久委派与项目串行流程（已交付）**：任务持久化（SQLite）、Daemon/Worker 双进程、内部项目队列、分阶段上报、有限补报循环与崩溃恢复；已交付 Codex / OpenCode / Claude Code / Antigravity / ZCode / Cursor 六个 Adapter，跑通实现与自测 → CLI 校验上报 → CLI 受控提交 → 核验 → 下一任务闭环。`--workflow` 默认 `code-change`；`free` 对六个目标只运行提示词、不进入提交阶段。查看与恢复收敛到 task list/show/cancel/resume。验收分两层：完整本机闭环场景矩阵（单任务、同项目 B/C 串行、漏报补报同会话续接、无变更结项、查询与取消、崩溃恢复）以脚本化假 CLI（conftest 的 `fake_opencode_bin` / `fake_claude_bin` / `fake_agy_bin` / `fake_zcode_bin` / `fake_cursor_bin`）驱动真实 daemon/Worker/SQLite/IPC 纳入 pytest，共享矩阵在 `tests/_agent_matrix.py`；Codex 已以当前契约通过真实 CLI 的单任务与无变更闭环，其他目标的当前契约真实闭环仍待逐个补测（见 [docs/design.md](design.md)）。幂等键去重与崩溃恢复经同一设施验证，SSH 转发按同一 `_rpc` 契约经模拟验证。
+**P1 — 持久委派与项目串行流程（已交付）**：任务持久化（SQLite）、Daemon/Worker 双进程、内部项目队列、分阶段上报、有限补报循环与崩溃恢复；已交付 Codex / OpenCode / Claude Code / Antigravity / ZCode / Cursor 六个 Adapter，跑通实现与自测 → CLI 校验上报 → CLI 受控提交 → 核验 → 下一任务闭环。`--workflow` 默认 `code-change`；`free` 对六个目标只运行提示词、不进入提交阶段。查看与恢复收敛到 task list/show/cancel/resume。验收分两层：完整本机闭环场景矩阵（单任务、同项目 B/C 串行、漏报补报同会话续接、无变更结项、查询与取消、崩溃恢复）以脚本化假 CLI（conftest 的 `fake_opencode_bin` / `fake_claude_bin` / `fake_agy_bin` / `fake_zcode_bin` / `fake_cursor_bin`）驱动真实 daemon/Worker/SQLite/IPC 纳入 pytest，共享矩阵在 `tests/_agent_matrix.py`；Codex 已以当前契约通过真实 CLI 的单任务与无变更闭环，其他目标的当前契约真实闭环仍待逐个补测（见 [docs/design.md](design.md)）。幂等键去重与崩溃恢复经同一设施验证；HTTP 配对转发经本机回环双部署与 CLI 双设备端到端验收。
 
 **P2 — 统一入口与高级自主协作**：Snow 自有 Agent Loop/TUI 已交付（`agent`，见第 12 节）；其余按实际需求逐个增加已验收 Adapter，提供 stdio MCP、增强能力描述、额度感知与安全路由；固定流程积累实践后再评估工作流配置化。CLI/MCP/Agent 复用同一 Core；不依赖 Snow 自身 LLM 才能使用 Delegate。
 
@@ -351,7 +350,7 @@ snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna --task 'List 
 
 - `command` 资源的环境变量、允许参数范围、命令级权限及默认 cwd 需分期明确。
 
-- SSH 非交互会话可能无法访问图形登录态、系统密钥链或桌面 Agent 进程。每个接入产品必须分别实测，不能用 `host test` 或 `command check` 的成功替代业务认证和真实 Agent 调用的验证。
+- 各目标 Agent 的登录态、系统密钥链与桌面进程依赖在无人值守下的可用性必须分别实测，不能用探测成功替代业务认证和真实 Agent 调用的验证。
 
 - `job` 的文件 Schema、filter 规则与持久化协议以 `job schema` 为权威；Job 可以形成方案并调用 `delegate submit`，不得自建另一套项目开发队列。
 
