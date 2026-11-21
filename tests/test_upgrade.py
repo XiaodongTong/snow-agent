@@ -9,6 +9,7 @@ import ssl
 import subprocess
 import threading
 import urllib.error
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -1016,6 +1017,9 @@ def test_system_proxy_without_env(clean_proxy, monkeypatch, tmp_path: Path) -> N
     proxy = _start_http_proxy(hits)
     port = proxy.getsockname()[1]
     monkeypatch.setattr(upgrade_mod, "_proxy_map", lambda: {"https": f"127.0.0.1:{port}"})
+    # The origin is loopback. A system bypass list that includes 127.0.0.1
+    # would skip the injected proxy and never exercise this path.
+    monkeypatch.setattr(urllib.request, "proxy_bypass", lambda _host: False)
     _use_origin(monkeypatch, origin, _trust(cert))
     assert "9.9.9" in fetch_pypi_payload()["releases"]
     assert hits and hits[0].startswith("CONNECT ")
@@ -1028,6 +1032,9 @@ def test_system_socks_proxy_uses_socks(clean_proxy, monkeypatch, tmp_path: Path)
     proxy = _start_socks(hits)
     port = proxy.getsockname()[1]
     monkeypatch.setattr(upgrade_mod, "_proxy_map", lambda: {"socks": f"http://127.0.0.1:{port}"})
+    # Same loopback bypass as the HTTP system-proxy test: isolate selection
+    # from this machine's operating-system exception list.
+    monkeypatch.setattr(urllib.request, "proxy_bypass", lambda _host: False)
     _use_origin(monkeypatch, origin, _trust(cert))
     assert "9.9.9" in fetch_pypi_payload()["releases"]
     assert any(item.startswith("socks5 ") for item in hits)
