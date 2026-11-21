@@ -4,20 +4,31 @@ Invoking ``snow-agent`` with no arguments in an interactive terminal, or
 ``snow-agent agent chat``, launches this TUI. It drives the core
 :class:`~snow_agent.core.agent_loop.AgentSession` directly: the conversation
 streams the model's answer into a Markdown widget, shows tool activity lines,
-and reports the files a turn created. One turn runs at a time; ctrl+j sends
-the input, ctrl+c cancels a running turn (or quits when idle). Follow-up
-turns reuse the same session; switching models - via the header select or
-``/model`` - keeps the conversation history and continues the active session
-on the new model. ``/model`` additionally picks a thinking intensity built
-from the model's reasoning options. Unrecognised slash input is sent to the
-model as regular text.
+and reports the files a turn created.
+
+Key contract (aligned with Claude Code / Codex CLI habits): enter sends the
+draft, ctrl+j (or shift+enter / alt+enter when the terminal reports them)
+inserts a newline, ``\\`` + enter continues the line; esc and ctrl+c stop the
+running turn, ctrl+c layering clears the draft or (twice, when idle and
+empty) quits; ctrl+d quits when the draft is empty; ``/exit`` and ``/quit``
+quit explicitly. While a turn runs the input stays editable and enter queues
+follow-up messages that run in FIFO order; up recalls queued or earlier
+drafts, ctrl+r searches this session's input history. A ``/`` at the start of
+the draft opens a command menu (``/help`` ``/model`` ``/clear`` ``/exit``
+``/quit``); unknown commands stay local with a hint, and a draft starting
+with ``\\`` is sent literally. ``/model`` opens a searchable grouped picker;
+only the final confirmation applies a model or thinking-intensity change and
+every stage can be cancelled without side effects. The conversation follows
+the bottom while the user is there; pageup/pagedown read back and ctrl+end
+returns, without moving the draft.
 
 When no model configuration exists yet, the guided
 :class:`ProviderSetupApp` runs first: it loads the models.dev provider
-catalog, lets the user pick a provider (or a custom endpoint), confirm the
-base URL and API key, fetches the provider's model list and saves it as a
-``providers`` section in models.yaml; the chat then starts with the saved
-configuration.
+catalog, lets the user pick a provider by typing to filter (or a custom
+endpoint), confirm the base URL and API key with enter advancing field by
+field, fetches the provider's model list and saves it as a ``providers``
+section in models.yaml; the chat then starts with the saved configuration.
+Form drafts survive going back and forth within one wizard run.
 
 textual and the core agent modules are imported lazily - importing this
 module (and therefore every CLI call that reads help) never loads them.
@@ -42,6 +53,46 @@ _LAZY_APP_ATTRS = ("AgentTuiApp", "ProviderSetupApp")
 
 #: Slug shape a custom provider id must fit (mirrors the parser rule).
 _PROVIDER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+#: Chat slash commands. This table is the single source for the command
+#: menu candidates, ``/help`` and command dispatch.
+CHAT_COMMANDS: tuple[dict[str, str], ...] = (
+    {
+        "name": "/help",
+        "usage": "/help",
+        "description": "show commands and key help",
+    },
+    {
+        "name": "/model",
+        "usage": "/model [ID]",
+        "description": "pick a model (searchable) and its thinking intensity",
+    },
+    {
+        "name": "/clear",
+        "usage": "/clear",
+        "description": "reset conversation and model context",
+    },
+    {
+        "name": "/exit",
+        "usage": "/exit",
+        "description": "quit snow-agent",
+    },
+    {
+        "name": "/quit",
+        "usage": "/quit",
+        "description": "quit snow-agent",
+    },
+)
+
+#: Thinking-picker results: plain ``None`` cannot separate "confirmed the
+#: provider default" from "cancelled the page", so the flow uses sentinels.
+_THINKING_DEFAULT = object()
+_THINKING_CANCEL = object()
+
+#: Input height range in display rows: compact when empty, capped growth.
+_INPUT_MIN_HEIGHT = 1
+_INPUT_MAX_HEIGHT = 8
+_INPUT_BORDER_ROWS = 2  # TextArea renders a default tall border, included in height
 
 
 def __getattr__(name: str) -> Any:
@@ -190,6 +241,7 @@ def _load_app_classes() -> None:
         return
     import selectors
     from codecs import getincrementaldecoder
+
     from textual import work
     from textual._loop import loop_last
     from textual._parser import ParseError
@@ -267,64 +319,410 @@ def _load_app_classes() -> None:
             finally:
                 selector.close()
                 try:
-                    for event in feed(""):
+                    for _rest in feed(""):
                         pass
                 except (EOFError, ParseError):
                     pass
 
-    class ModelPickerScreen(ModalScreen[str | None]):
-        """Modal model selection, grouped by provider with separators."""
+    def _key_help_lines() -> list[str]:
+        """The shared key contract text for /help and the ``?`` screen."""
+        return [
+            "keys:",
+            "  enter            send the draft",
+            "  ctrl+j           insert a newline (shift+enter / alt+enter when"
+            " the terminal reports them)",
+            "  \\ + enter        continue the line (the trailing \\ is removed)",
+            "  esc              stop the running turn; close the menu otherwise",
+            "  ctrl+c           stop the running turn; clear the draft; press"
+            " twice when idle and empty to quit",
+            "  ctrl+d           delete right; quit when the draft is empty and"
+            " idle",
+            "  ctrl+r           search this session's input history",
+            "  up / down        recall queued messages and earlier drafts"
+            " (moves the cursor first in multi-line input)",
+            "  ctrl+w / ctrl+u / ctrl+k   delete word / line start / line end;"
+            " ctrl+y pastes the deletion back; ctrl+_ undoes",
+            "  pageup / pagedown, ctrl+end   read the conversation back, jump"
+            " to the latest",
+            "  ?                open this help (when the draft is empty)",
+            "text:",
+            "  a single-line draft starting with '/' is parsed as a command;",
+            "  start the draft with '\\' to send it as plain text; multi-line",
+            "  drafts are always sent as text; pasted text is never executed.",
+        ]
+
+    class ConversationView(VerticalScroll):
+        """Scrollable transcript that reports whether the user is at the bottom."""
+
+        def __init__(
+            self, *args: Any, on_follow_change: Callable[[bool], None], **kwargs: Any
+        ) -> None:
+            super().__init__(*args, **kwargs)
+            self._on_follow_change = on_follow_change
+
+        def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+            super().watch_scroll_y(old_value, new_value)
+            self._on_follow_change(self.is_vertical_scroll_end)
+
+    class ChatInput(TextArea):
+        """The chat draft editor.
+
+        Enter submits, ctrl+j (and shift+enter / alt+enter when the terminal
+        reports them) insert a newline, and the app layer decides between
+        send, queue and commands. All routing happens in ``_on_key`` so the
+        widget's default bindings (copy on ctrl+c, redo on ctrl+y, escape
+        focus moves) never swallow chat keys. Bracketed paste arrives as one
+        ``Paste`` event and is inserted as text - it can never trigger a
+        submit by itself.
+        """
+
+        BINDINGS = [
+            Binding("enter", "submit", "Send", show=True),
+            Binding("ctrl+j", "newline", "Newline", show=True),
+            Binding("escape", "chat_escape", "Stop", show=True),
+            Binding("ctrl+r", "history_search", "Search", show=True),
+            Binding("alt+b", "cursor_word_left", show=False),
+            Binding("alt+f", "cursor_word_right", show=False),
+        ]
+
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__("", **kwargs)
+            self._last_kill: str = ""
+            self._height_lines: int = 0  # forces the first height write
+
+        def on_mount(self) -> None:
+            self._refresh_height()
+
+        # ---- height ------------------------------------------------------------
+
+        def _refresh_height(self) -> None:
+            try:
+                lines = self.wrapped_document.height
+            except Exception:  # noqa: BLE001 - before the first layout pass
+                lines = self.document.line_count
+            lines = max(_INPUT_MIN_HEIGHT, min(_INPUT_MAX_HEIGHT, lines))
+            total = lines + _INPUT_BORDER_ROWS
+            if total != self._height_lines:
+                self._height_lines = total
+                self.styles.height = total
+
+        # ---- editing helpers ---------------------------------------------------
+
+        def _line_ends_with_continuation(self) -> bool:
+            row = self.cursor_location[0]
+            return self.document.get_line(row).endswith("\\")
+
+        def _strip_continuation_and_newline(self) -> None:
+            row, _column = self.cursor_location
+            line = self.document.get_line(row)
+            self.delete((row, len(line) - 1), (row, len(line)))
+            self.insert("\n")
+
+        def _capture_kill(self, key: str) -> None:
+            """Record the text the upcoming delete binding will remove."""
+            if self.selected_text:
+                self._last_kill = self.selected_text
+                return
+            cursor = self.cursor_location
+            if key == "ctrl+w":
+                target = self.get_cursor_word_left_location()
+            elif key == "ctrl+u":
+                target = (cursor[0], 0)
+            else:  # ctrl+k: to line end, or the newline when at the line end
+                line = self.document.get_line(cursor[0])
+                if cursor[1] < len(line):
+                    target = (cursor[0], len(line))
+                elif cursor[0] < self.document.line_count - 1:
+                    self._last_kill = "\n"
+                    return
+                else:
+                    return
+            if target is None:
+                return
+            start, end = sorted((target, cursor))
+            if start != end:
+                self._last_kill = self.get_text_range(start, end)
+
+        def _yank(self) -> None:
+            if self._last_kill:
+                self.insert(self._last_kill)
+
+        # ---- display-line geometry (wrap-aware up/down boundaries) ----------
+
+        def _display_row(self) -> int:
+            try:
+                return self.wrapped_document.location_to_offset(self.cursor_location).y
+            except Exception:  # noqa: BLE001 - before the first layout pass
+                return self.cursor_location[0]
+
+        def _at_first_display_row(self) -> bool:
+            return self._display_row() == 0
+
+        def _at_last_display_row(self) -> bool:
+            try:
+                total = self.wrapped_document.height
+            except Exception:  # noqa: BLE001 - before the first layout pass
+                total = self.document.line_count
+            return self._display_row() >= total - 1
+
+        # ---- key routing ---------------------------------------------------------
+
+        async def _on_key(self, event: Any) -> None:
+            """Route chat keys before any binding and before TextArea's insert.
+
+            Textual dispatches ``_on_key`` handlers for every class in the
+            MRO until ``prevent_default``: a handled key here stops and
+            prevents, so TextArea's insertion logic (enter → newline,
+            escape → focus move) and the widget bindings (ctrl+c → copy,
+            ctrl+y → redo) never see it. Unhandled keys fall through to
+            TextArea's own handling via the dispatcher - do not call
+            ``super()._on_key`` here or characters insert twice.
+            """
+            app = self.app
+            key = event.key
+            if key != "ctrl+c":
+                # any other operation cancels the double-ctrl+c exit window
+                app.cancel_exit_window()
+            handled = True
+            if key == "enter":
+                if self._line_ends_with_continuation():
+                    self._strip_continuation_and_newline()
+                else:
+                    app.handle_enter()
+            elif key in ("ctrl+j", "shift+enter", "alt+enter"):
+                self.insert("\n")
+            elif key == "ctrl+c":
+                app.handle_ctrl_c()
+            elif key == "escape":
+                app.handle_escape()
+            elif key == "ctrl+d":
+                if not self.text and not app.turn_running:
+                    app.request_exit()
+                else:
+                    handled = False  # default delete-right
+            elif key == "ctrl+r":
+                app.open_history_search()
+            elif key == "up":
+                app.handle_input_up(self)
+            elif key == "down":
+                app.handle_input_down(self)
+            elif key in ("pageup", "pagedown", "ctrl+end"):
+                # read the conversation without touching the draft
+                app.scroll_conversation(
+                    {"pageup": "page_up", "pagedown": "page_down", "ctrl+end": "end"}[key]
+                )
+            elif key == "tab":
+                handled = app.handle_input_tab(self)
+            elif key == "ctrl+y":
+                self._yank()
+            elif key in ("ctrl+w", "ctrl+u", "ctrl+k"):
+                self._capture_kill(key)
+                handled = False  # the widget's delete binding performs it
+            elif key in ("ctrl+underscore", "ctrl+z"):
+                self.action_undo()
+            elif key == "question_mark":
+                if self.text == "":
+                    app.open_key_help()
+                else:
+                    handled = False  # plain character
+            else:
+                handled = False
+            if handled:
+                event.stop()
+                event.prevent_default()
+
+        # display actions: routing happens in _on_key, these keep the footer
+        # honest and stay correct if a binding ever fires directly.
+        def action_submit(self) -> None:
+            self.app.handle_enter()
+
+        def action_newline(self) -> None:
+            self.insert("\n")
+
+        def action_chat_escape(self) -> None:
+            self.app.handle_escape()
+
+        def action_history_search(self) -> None:
+            self.app.open_history_search()
+
+    class CommandMenu:
+        """Mixin-free helper: state for the slash-command candidate menu."""
+
+        def __init__(self) -> None:
+            self.matches: list[dict[str, str]] = []
+            self.index: int = 0
+
+    class ModelPickerScreen(ModalScreen[Any]):
+        """Searchable modal model selection, grouped by provider.
+
+        The result is ``(entry, thinking)`` on confirmation, ``None`` on
+        cancellation. The thinking page opens on top of this screen, so
+        cancelling it returns here with nothing applied; only a confirmed
+        thinking choice dismisses this screen.
+        """
 
         CSS = """
         ModelPickerScreen {
             align: center middle;
         }
         #model-picker {
-            width: 64;
-            max-height: 70%;
+            width: 70;
+            max-height: 80%;
             border: tall $panel;
             background: $surface;
             padding: 1 2;
         }
+        #model-picker-status {
+            height: auto;
+            color: $text-muted;
+        }
         #model-picker OptionList {
             height: auto;
-            max-height: 16;
+            max-height: 14;
         }
         """
 
         BINDINGS = [
             Binding("escape", "cancel", "Cancel"),
             Binding("ctrl+c", "cancel", "Cancel"),
+            Binding("down", "focus_list", show=False),
         ]
 
-        def __init__(self, groups: list[tuple[str, tuple[Any, ...]]], current_id: str) -> None:
+        def __init__(
+            self,
+            groups: list[tuple[str, tuple[Any, ...]]],
+            current_id: str,
+        ) -> None:
             super().__init__()
             self._groups = groups
             self._current_id = current_id
+            self._entries_by_id: dict[str, Any] = {}
+            for _label, entries in groups:
+                for entry in entries:
+                    self._entries_by_id[entry.id] = entry
 
         def compose(self) -> ComposeResult:
             with Vertical(id="model-picker"):
-                yield Static("Select a model (grouped by provider)", classes="picker-title")
-                option_list = OptionList(id="model-picker-options")
-                for label, entries in self._groups:
-                    option_list.add_option(Option(f"── {label} ──", disabled=True))
-                    for entry in entries:
-                        marker = "  · " if entry.id == self._current_id else ""
-                        option_list.add_option(Option(f"{marker}{entry.id}", id=entry.id))
-                yield option_list
+                yield Static(
+                    "Select a model - type to filter, enter confirms, esc cancels",
+                    classes="picker-title",
+                )
+                yield Input(
+                    placeholder="filter by provider, name or id…", id="picker-search"
+                )
+                yield Static("", id="model-picker-status", markup=False)
+                yield OptionList(id="model-picker-options")
 
         def on_mount(self) -> None:
-            self.call_after_refresh(self.query_one("#model-picker-options", OptionList).focus)
+            self._populate("")
+            self.call_after_refresh(self.query_one("#picker-search", Input).focus)
+
+        def _populate(self, query: str) -> None:
+            option_list = self.query_one("#model-picker-options", OptionList)
+            option_list.clear_options()
+            needle = query.strip().lower()
+            shown = 0
+            highlight_index = -1
+            first_selectable = -1
+            for label, entries in self._groups:
+                group_matched = needle in label.lower()
+                if needle and not group_matched:
+                    matching = [
+                        entry
+                        for entry in entries
+                        if needle in entry.id.lower()
+                        or needle in str(getattr(entry, "name", "") or "").lower()
+                        or needle in entry.display_provider.lower()
+                    ]
+                    if not matching:
+                        continue
+                    entries = matching
+                option_list.add_option(Option(f"── {label} ──", disabled=True))
+                for entry in entries:
+                    index = option_list.option_count  # index of the option below
+                    marker = "● " if entry.id == self._current_id else "  "
+                    option_list.add_option(Option(f"{marker}{entry.id}", id=entry.id))
+                    if entry.id == self._current_id:
+                        highlight_index = index
+                    if first_selectable < 0:
+                        first_selectable = index
+                    shown += 1
+            if shown:
+                option_list.highlighted = (
+                    highlight_index if highlight_index >= 0 else first_selectable
+                )
+            status = self.query_one("#model-picker-status", Static)
+            status.update(
+                f"{shown} models" if shown else f"no model matches {query.strip()!r}"
+            )
+
+        def on_input_changed(self, event: Input.Changed) -> None:
+            if event.input.id == "picker-search":
+                self._populate(event.value)
+
+        def on_input_submitted(self, event: Input.Submitted) -> None:
+            if event.input.id == "picker-search":
+                self._select_highlighted()
 
         def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-            if event.option.id:
-                self.dismiss(event.option.id)
+            self._select_highlighted()
+
+        def action_focus_list(self) -> None:
+            self.query_one("#model-picker-options", OptionList).focus()
+
+        def _select_highlighted(self) -> None:
+            option_list = self.query_one("#model-picker-options", OptionList)
+            highlighted = option_list.highlighted
+            if highlighted is None:
+                return
+            option = option_list.get_option_at_index(highlighted)
+            if option.id is None:
+                return
+            entry = self._entries_by_id.get(option.id)
+            if entry is None:
+                return
+            from ..core.agent_models import thinking_choices
+
+            choices = thinking_choices(entry)
+            if not choices:
+                self.dismiss((entry, None))
+                return
+            app = self.app
+            if entry.id == app.current_entry.id and app.current_thinking is not None:
+                preselect = next(
+                    (
+                        index + 1
+                        for index, choice in enumerate(choices)
+                        if choice.label == app.current_thinking.label
+                    ),
+                    0,
+                )
+            else:
+                preselect = 0  # provider default for a different model
+            self.app.push_screen(
+                ThinkingPickerScreen(entry.id, choices, preselect),
+                self._thinking_result(entry),
+            )
+
+        def _thinking_result(self, entry: Any) -> Callable[[Any], None]:
+            def _apply(choice: Any) -> None:
+                if choice is _THINKING_CANCEL:
+                    return  # back on the list, nothing changed
+                thinking = None if choice is _THINKING_DEFAULT else choice
+                self.dismiss((entry, thinking))
+
+            return _apply
 
         def action_cancel(self) -> None:
             self.dismiss(None)
 
     class ThinkingPickerScreen(ModalScreen[Any]):
-        """Modal thinking-intensity selection for one model."""
+        """Modal thinking-intensity selection for one model.
+
+        Dismisses with a confirmed choice, ``_THINKING_DEFAULT`` for the
+        provider default, or ``_THINKING_CANCEL`` - cancellation never
+        applies anything.
+        """
 
         CSS = """
         ThinkingPickerScreen {
@@ -344,42 +742,188 @@ def _load_app_classes() -> None:
         """
 
         BINDINGS = [
-            Binding("escape", "cancel", "Cancel"),
-            Binding("ctrl+c", "cancel", "Cancel"),
+            Binding("escape", "cancel", "Back"),
+            Binding("ctrl+c", "cancel", "Back"),
         ]
 
-        def __init__(self, model_id: str, choices: list[Any]) -> None:
+        def __init__(
+            self, model_id: str, choices: list[Any], preselect: int = 0
+        ) -> None:
             super().__init__()
             self._model_id = model_id
             self._choices = choices
+            self._preselect = preselect
 
         def compose(self) -> ComposeResult:
             with Vertical(id="thinking-picker"):
                 yield Static(
-                    f"Thinking intensity for {self._model_id}", classes="picker-title"
+                    f"Thinking intensity for {self._model_id} - esc goes back",
+                    classes="picker-title",
                 )
                 option_list = OptionList(id="thinking-picker-options")
-                option_list.add_option(Option("provider default", id=""))
+                option_list.add_option(Option("provider default", id="default"))
                 for index, choice in enumerate(self._choices):
                     option_list.add_option(Option(choice.label, id=str(index)))
                 yield option_list
 
         def on_mount(self) -> None:
-            self.call_after_refresh(
-                self.query_one("#thinking-picker-options", OptionList).focus
-            )
+            option_list = self.query_one("#thinking-picker-options", OptionList)
+            option_list.highlighted = max(0, min(self._preselect, len(self._choices)))
+            self.call_after_refresh(option_list.focus)
 
         def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
             option_id = event.option.id
-            if option_id is None or option_id == "":
-                self.dismiss(None)
+            if option_id == "default":
+                self.dismiss(_THINKING_DEFAULT)
                 return
             try:
                 self.dismiss(self._choices[int(option_id)])
             except (IndexError, ValueError):
-                self.dismiss(None)
+                self.dismiss(_THINKING_CANCEL)
 
         def action_cancel(self) -> None:
+            self.dismiss(_THINKING_CANCEL)
+
+    class HistorySearchScreen(ModalScreen[str | None]):
+        """Ctrl+R search over this session's input history.
+
+        Enter dismisses with the selected text (placed into the input for
+        editing); esc dismisses with ``None`` leaving the draft untouched.
+        """
+
+        CSS = """
+        HistorySearchScreen {
+            align: center middle;
+        }
+        #history-search {
+            width: 70;
+            max-height: 80%;
+            border: tall $panel;
+            background: $surface;
+            padding: 1 2;
+        }
+        #history-search-status {
+            height: auto;
+            color: $text-muted;
+        }
+        #history-search OptionList {
+            height: auto;
+            max-height: 12;
+        }
+        """
+
+        BINDINGS = [
+            Binding("escape", "cancel", "Cancel"),
+            Binding("ctrl+c", "cancel", "Cancel"),
+            Binding("down", "focus_list", show=False),
+        ]
+
+        def __init__(self, history: list[str]) -> None:
+            super().__init__()
+            self._history = list(history)
+
+        def compose(self) -> ComposeResult:
+            with Vertical(id="history-search"):
+                yield Static(
+                    "Search input history - enter brings the result to the"
+                    " input, esc keeps the draft",
+                    classes="picker-title",
+                )
+                yield Input(placeholder="search…", id="history-query")
+                yield Static("", id="history-search-status", markup=False)
+                yield OptionList(id="history-options")
+
+        def on_mount(self) -> None:
+            self._populate("")
+            self.call_after_refresh(self.query_one("#history-query", Input).focus)
+
+        def _populate(self, query: str) -> None:
+            option_list = self.query_one("#history-options", OptionList)
+            option_list.clear_options()
+            needle = query.strip().lower()
+            shown = 0
+            for original_index in range(len(self._history) - 1, -1, -1):
+                text = self._history[original_index]
+                if needle and needle not in text.lower():
+                    continue
+                label = text.replace("\n", " ⏎ ")
+                option_list.add_option(Option(label[:100], id=str(original_index)))
+                shown += 1
+                if shown >= 200:
+                    break
+            if shown:
+                option_list.highlighted = 0  # newest match preselected
+            status = self.query_one("#history-search-status", Static)
+            status.update(
+                f"{shown} matches" if shown else f"no history matches {query.strip()!r}"
+            )
+
+        def on_input_changed(self, event: Input.Changed) -> None:
+            if event.input.id == "history-query":
+                self._populate(event.value)
+
+        def on_input_submitted(self, event: Input.Submitted) -> None:
+            if event.input.id == "history-query":
+                self._bring_back()
+
+        def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+            self._bring_back()
+
+        def action_focus_list(self) -> None:
+            self.query_one("#history-options", OptionList).focus()
+
+        def _bring_back(self) -> None:
+            option_list = self.query_one("#history-options", OptionList)
+            highlighted = option_list.highlighted
+            if highlighted is None:
+                return
+            option = option_list.get_option_at_index(highlighted)
+            if option.id is None:
+                return
+            index = int(option.id)
+            if 0 <= index < len(self._history):
+                self.dismiss(self._history[index])
+
+        def action_cancel(self) -> None:
+            self.dismiss(None)
+
+    class HelpScreen(ModalScreen[None]):
+        """The ``?`` shortcut help: keys, commands and session details."""
+
+        CSS = """
+        HelpScreen {
+            align: center middle;
+        }
+        #help-screen {
+            width: 80;
+            max-height: 85%;
+            border: tall $panel;
+            background: $surface;
+            padding: 1 2;
+        }
+        #help-screen VerticalScroll {
+            height: auto;
+            max-height: 100%;
+        }
+        """
+
+        BINDINGS = [
+            Binding("escape", "close", "Close"),
+            Binding("ctrl+c", "close", "Close"),
+        ]
+
+        def __init__(self, session_info: str) -> None:
+            super().__init__()
+            self._session_info = session_info
+
+        def compose(self) -> ComposeResult:
+            with Vertical(id="help-screen"):
+                yield VerticalScroll(
+                    Static(self._session_info, markup=False, classes="picker-title"),
+                    Static("\n".join(_key_help_lines()), markup=False),
+                )
+
+        def action_close(self) -> None:
             self.dismiss(None)
 
     class AgentTuiApp(App[None]):
@@ -394,20 +938,43 @@ def _load_app_classes() -> None:
 
         CSS = """
         #header {
-            height: auto;
+            height: 1;
             padding: 0 1;
             background: $panel;
-        }
-        #model-select {
-            height: auto;
-            margin: 0 1;
+            overflow: hidden;
         }
         #conversation {
             height: 1fr;
             padding: 0 1;
         }
+        #status {
+            height: 1;
+            padding: 0 1;
+            color: $text-muted;
+        }
+        #queue-view {
+            height: auto;
+            max-height: 6;
+            padding: 0 1;
+            color: $secondary;
+            display: none;
+        }
+        #command-menu {
+            height: auto;
+            max-height: 6;
+            padding: 0 1;
+            display: none;
+        }
+        #command-menu .cmd {
+            color: $text-muted;
+        }
+        #command-menu .cmd-sel {
+            background: $accent 30%;
+            color: $text;
+        }
         #input {
-            height: 6;
+            min-height: 3;
+            max-height: 10;
         }
         .user-msg {
             color: $accent;
@@ -431,8 +998,7 @@ def _load_app_classes() -> None:
         """
 
         BINDINGS = [
-            Binding("ctrl+j", "send", "Send"),
-            Binding("ctrl+c", "cancel_or_quit", "Cancel/Quit"),
+            Binding("ctrl+c", "chat_ctrl_c", "Stop/Quit", show=True),
         ]
 
         def __init__(
@@ -454,8 +1020,30 @@ def _load_app_classes() -> None:
             self._thinking = thinking
             self._session = session_factory(entry, tools, thinking)
             self._turn_running = False
+            self._stopping = False
             self._switching = False
             self._activity: dict[str, tuple[str, Static]] = {}
+            # follow/unread state for the conversation transcript
+            self._follow = True
+            self._unread = 0
+            # queue of follow-up messages while a turn runs
+            self._queue: list[str] = []
+            self._queue_paused = False
+            # this-session input history (drafts cleared by ctrl+c included)
+            self._history: list[str] = []
+            self._hist_pos: int | None = None
+            self._hist_draft = ""
+            self._hist_cursor: Any = None
+            # command menu
+            self._menu_open = False
+            self._menu: CommandMenu = CommandMenu()
+            # ctrl+c exit window (second press within 2s quits)
+            self._exit_window_open = False
+            self._exit_timer: Any = None
+            self._exit_pending = False
+            # last turn outcome, shown until the next user action
+            self._last_outcome: str = ""
+            self._first_token_seen = False
 
         # ---- test/caller surface ------------------------------------------------
 
@@ -463,6 +1051,16 @@ def _load_app_classes() -> None:
         def turn_running(self) -> bool:
             """Whether a turn is currently running."""
             return self._turn_running
+
+        @property
+        def queued_messages(self) -> tuple[str, ...]:
+            """The follow-up messages waiting to run after the current turn."""
+            return tuple(self._queue)
+
+        @property
+        def queue_paused(self) -> bool:
+            """Whether the queue is paused after a cancel or failure."""
+            return self._queue_paused
 
         @property
         def current_entry(self) -> Any:
@@ -481,50 +1079,79 @@ def _load_app_classes() -> None:
 
         def header_text(self) -> str:
             entry = self._entry
-            text = (
-                f"model: {entry.id}   provider: {entry.display_provider}   "
-                f"protocol: {entry.protocol}"
+            text = f"model: {entry.id} · {entry.display_provider}"
+            if self._thinking is not None:
+                # the label already reads "thinking: <intensity>"
+                text += f" · {self._thinking.label}"
+            return text
+
+        def _session_info(self) -> str:
+            entry = self._entry
+            info = (
+                f"model: {entry.id}\n"
+                f"provider: {entry.display_provider}  protocol: {entry.protocol}\n"
+                f"workspace: {self._workspace}"
             )
             if self._thinking is not None:
-                text += f"   thinking: {self._thinking.label}"
-            text += f"   workspace: {self._workspace}"
-            return text
+                info += f"\n{self._thinking.label}"
+            return info
 
         # ---- layout -----------------------------------------------------------
 
         def compose(self) -> ComposeResult:
-            yield Static(self.header_text(), id="header")
-            yield Select(
-                [(model.id, model.id) for model in self._entries],
-                value=self._entry.id,
-                prompt="model",
-                allow_blank=False,
-                id="model-select",
+            yield Static(self.header_text(), id="header", markup=False)
+            yield ConversationView(
+                id="conversation", on_follow_change=self._set_follow
             )
-            yield VerticalScroll(id="conversation")
-            yield TextArea("", id="input")
+            yield Static("", id="status", markup=False)
+            yield Static("", id="queue-view", markup=False)
+            yield Vertical(id="command-menu")
+            yield ChatInput(id="input")
             yield Footer()
 
         def on_mount(self) -> None:
-            self.query_one("#input", TextArea).focus()
+            self.query_one("#input", ChatInput).focus()
+            self._update_status()
 
         @property
-        def _conversation(self) -> VerticalScroll:
-            return self.query_one("#conversation", VerticalScroll)
+        def _conversation(self) -> ConversationView:
+            return self.query_one("#conversation", ConversationView)
 
         @property
-        def _input(self) -> TextArea:
-            return self.query_one("#input", TextArea)
+        def _input(self) -> ChatInput:
+            return self.query_one("#input", ChatInput)
 
         @property
-        def _select(self) -> Select:
-            return self.query_one("#model-select", Select)
+        def _status_widget(self) -> Static:
+            return self.query_one("#status", Static)
 
         # ---- conversation blocks -----------------------------------------------
 
         def _post(self, widget: Static | Markdown) -> None:
+            if not self._follow:
+                self._unread += 1
             self._conversation.mount(widget)
-            self.call_after_refresh(self._conversation.scroll_end, animate=False)
+            self.call_after_refresh(self._scroll_after_post)
+
+        def _scroll_after_post(self) -> None:
+            if self._follow:
+                self._conversation.scroll_end(animate=False)
+            self._update_status()
+
+        def _set_follow(self, at_bottom: bool) -> None:
+            self._follow = at_bottom
+            if at_bottom and self._unread:
+                self._unread = 0
+                self._update_status()
+
+        def scroll_conversation(self, direction: str) -> None:
+            view = self._conversation
+            if direction == "page_up":
+                view.scroll_page_up(animate=False)
+            elif direction == "page_down":
+                view.scroll_page_down(animate=False)
+            else:  # "end"
+                view.scroll_end(animate=False)
 
         def _post_user_message(self, text: str) -> None:
             self._post(Static(text, classes="user-msg", markup=False))
@@ -548,6 +1175,7 @@ def _load_app_classes() -> None:
 
         def _post_activity(self, name: str, call_id: str) -> None:
             self._activity[call_id] = (name, self._post_line(f"→ {name}", "activity"))
+            self._update_status()
 
         def _finish_activity(self, event: Any) -> None:
             entry = self._activity.pop(event.call_id, None)
@@ -558,53 +1186,428 @@ def _load_app_classes() -> None:
                 widget.update(f"→ {name} ok")
             else:
                 widget.update(f"→ {name} failed ({event.error_code})")
+            self._update_status()
 
         def _abandon_activity(self, label: str) -> None:
             for name, widget in self._activity.values():
                 widget.update(f"→ {name} {label}")
             self._activity.clear()
 
-        # ---- turn lifecycle ------------------------------------------------------
+        # ---- status -------------------------------------------------------------
 
-        async def action_send(self) -> None:
-            if self._turn_running:
+        def _update_status(self) -> None:
+            if self._exit_window_open:
+                text = "press ctrl+c again to quit"
+            elif self._stopping:
+                text = "stopping…"
+            elif self._turn_running:
+                if not self._first_token_seen:
+                    text = "waiting for the first token… (esc stops)"
+                elif self._activity:
+                    name = next(iter(self._activity.values()))[0]
+                    text = f"running tool: {name}… (esc stops)"
+                else:
+                    text = "generating… (esc stops)"
+            elif self._queue_paused and self._queue:
+                text = (
+                    f"queue paused ({len(self._queue)} waiting) - enter"
+                    " continues, up recalls the last one"
+                )
+            elif self._last_outcome == "failed":
+                text = "last turn failed - try again, or /help for commands"
+            elif self._last_outcome == "cancelled":
+                text = "stopped"
+            else:
+                text = "ready - enter sends · ctrl+j newline · / commands · ? help"
+            if self._queue and not self._turn_running:
+                text += f" · {len(self._queue)} queued"
+            if self._unread and not self._follow:
+                text += f" · ↓{self._unread} new (ctrl+end)"
+            self._status_widget.update(text)
+
+        # ---- input helpers --------------------------------------------------------
+
+        def _set_input(self, text: str) -> None:
+            box = self._input
+            box.text = text
+            box.move_cursor(box.document.end)
+            box._refresh_height()
+
+        def _refocus_input(self) -> None:
+            self._input.focus()
+
+        def on_text_area_changed(self, event: Any) -> None:
+            """Every draft edit: keep the height, menu and status in sync.
+
+            This fires for typing, ctrl+j, undo, yank, paste and programmatic
+            ``_set_input`` calls - the single point that reacts to text moves.
+            """
+            try:
+                box = self._input
+            except Exception:  # noqa: BLE001 - teardown may unmount first
                 return
+            if event.text_area is not box:
+                return
+            box._refresh_height()
+            self._last_outcome = ""
+            self._sync_command_menu()
+            self._update_status()
+
+        def cancel_exit_window(self) -> None:
+            if not self._exit_window_open:
+                return
+            self._exit_window_open = False
+            if self._exit_timer is not None:
+                self._exit_timer.stop()
+                self._exit_timer = None
+            self._update_status()
+
+        # ---- enter: send / queue / commands ----------------------------------------
+
+        def handle_enter(self) -> None:
+            """Enter in the chat input: menu confirm, queue, command or send."""
+            self.cancel_exit_window()
+            self._last_outcome = ""
+            if self._menu_open:
+                self._menu_confirm()
+                return
+            text = self._input.text
+            if not text.strip():
+                # empty draft: an explicit enter resumes a paused queue
+                if self._queue_paused and self._queue and not self._turn_running:
+                    self._queue_paused = False
+                    self._update_status()
+                    self._maybe_start_next()
+                return
+            if text.startswith("\\") and "\n" not in text:
+                # literal send: drop the leading backslash, never parse as command
+                body = text[1:]
+            elif text.startswith("/") and "\n" not in text:
+                self._execute_command(text)
+                return
+            else:
+                body = text
+            self._record_history(body)
+            self._set_input("")
+            if self._turn_running or self._stopping:
+                self._queue.append(body)
+                self._refresh_queue_view()
+                self._update_status()
+                return
+            if self._queue_paused:
+                # submitting while paused is an explicit continue: the new
+                # message runs after the preserved queue
+                self._queue.append(body)
+                self._queue_paused = False
+                self._refresh_queue_view()
+                self._maybe_start_next()
+                return
+            self._start_turn(body)
+
+        # ---- commands -----------------------------------------------------------
+
+        def _execute_command(self, text: str) -> None:
+            command, _, argument = text.partition(" ")
+            argument = argument.strip()
+            if command in ("/exit", "/quit"):
+                self._set_input("")
+                self.request_exit()
+                return
+            if command == "/help":
+                self._set_input("")
+                self._post_help()
+                return
+            if command == "/model":
+                if self._turn_running or self._stopping:
+                    self._post_line(
+                        "Finish or cancel the current turn before switching models.",
+                        "note",
+                    )
+                    return  # keep the draft
+                self._set_input("")
+                self._open_model_flow(argument or None)
+                return
+            if command == "/clear":
+                if self._turn_running or self._stopping or self._queue:
+                    self._post_line(
+                        "Stop the turn (esc) and recall queued messages (up)"
+                        " before /clear.",
+                        "note",
+                    )
+                    return  # keep the draft
+                self._set_input("")
+                self._clear_conversation()
+                return
+            self._post_line(
+                f"unknown command {command!r} - /help lists commands; start"
+                " the draft with '\\' to send it as plain text.",
+                "error",
+            )  # the draft stays for editing or literal send
+
+        def _post_help(self) -> None:
+            lines = ["commands:"]
+            for cmd in CHAT_COMMANDS:
+                lines.append(f"  {cmd['usage']:<14}{cmd['description']}")
+            lines.extend(_key_help_lines())
+            self._post_line("\n".join(lines), "note")
+
+        def _clear_conversation(self) -> None:
+            """Reset the visible transcript and the model context."""
+            self._conversation.remove_children()
+            self._activity.clear()
+            self._unread = 0
+            self._queue_paused = False
+            # A fresh session carries the same model/thinking but an empty
+            # protocol history, so the next turn really starts clean.
+            self._session = self._session_factory(
+                self._entry, self._tools, self._thinking
+            )
+            self._hist_pos = None
+            self._post_line("conversation cleared - model context reset.", "note")
+
+        # ---- command menu ---------------------------------------------------------
+
+        def _sync_command_menu(self) -> None:
+            text = self._input.text
+            active = (
+                text.startswith("/")
+                and not text.startswith("\\")
+                and "\n" not in text
+            )
+            if not active:
+                self._close_menu()
+                return
+            token = text.split(" ", 1)[0]
+            matches = [cmd for cmd in CHAT_COMMANDS if cmd["name"].startswith(token)]
+            if not matches:
+                self._close_menu()
+                return
+            self._menu.matches = matches
+            if self._menu.index >= len(matches):
+                self._menu.index = 0
+            self._render_menu()
+
+        def _render_menu(self) -> None:
+            menu = self.query_one("#command-menu", Vertical)
+            menu.remove_children()
+            for index, cmd in enumerate(self._menu.matches):
+                row = Static(
+                    f"{cmd['usage']:<14}{cmd['description']}",
+                    classes="cmd",
+                    markup=False,
+                )
+                if index == self._menu.index:
+                    row.add_class("cmd-sel")
+                menu.mount(row)
+            menu.display = True
+            self._menu_open = True
+
+        def _close_menu(self) -> None:
+            if not self._menu_open:
+                return
+            self._menu_open = False
+            self._menu.index = 0
+            menu = self.query_one("#command-menu", Vertical)
+            menu.remove_children()
+            menu.display = False
+
+        def _menu_move(self, delta: int) -> None:
+            if not self._menu.matches:
+                return
+            count = len(self._menu.matches)
+            self._menu.index = (self._menu.index + delta) % count
+            self._render_menu()
+
+        def _menu_confirm(self) -> None:
             text = self._input.text.strip()
-            if not text:
+            token = text.split(" ", 1)[0]
+            known = {cmd["name"] for cmd in CHAT_COMMANDS}
+            if token in known:
+                # A complete command (possibly with an argument) wins over the
+                # highlighted candidate so "/model ID" switches directly.
+                self._close_menu()
+                self._execute_command(text)
                 return
-            if text.startswith("/"):
-                command, _, argument = text.partition(" ")
-                if command == "/model":
-                    self._input.text = ""
-                    self._open_model_picker(argument.strip() or None)
-                    return
-                if command == "/help":
-                    self._input.text = ""
-                    self._post_slash_help()
-                    return
-                # Unrecognised slash input falls through as regular text.
-            self._input.text = ""
-            self._input.read_only = True
-            self._select.disabled = True
-            self._turn_running = True
-            self._post_user_message(text)
-            self.run_worker(self._turn_worker(text), group="turn", exit_on_error=False)
+            matches = self._menu.matches
+            if matches and 0 <= self._menu.index < len(matches):
+                cmd = matches[self._menu.index]
+                self._close_menu()
+                self._execute_command(cmd["name"])
+                return
+            self._close_menu()
+            self._execute_command(token)
 
-        def action_cancel_or_quit(self) -> None:
-            if self._turn_running:
-                self._session.cancel()
+        def handle_input_up(self, box: Any) -> None:
+            if self._menu_open:
+                self._menu_move(-1)
+                return
+            if not box._at_first_display_row():
+                box.action_cursor_up()  # move inside the draft first
+                return
+            if self._queue:
+                text = self._queue.pop()
+                self._refresh_queue_view()
+                self._set_input(text)
+                return
+            if self._hist_pos is None:
+                self._hist_pos = len(self._history)
+                self._hist_draft = box.text
+                self._hist_cursor = box.cursor_location
+            if self._hist_pos > 0:
+                self._hist_pos -= 1
+                self._set_input(self._history[self._hist_pos])
+
+        def handle_input_down(self, box: Any) -> None:
+            if self._menu_open:
+                self._menu_move(1)
+                return
+            if not box._at_last_display_row():
+                box.action_cursor_down()
+                return
+            if self._hist_pos is None:
+                return
+            self._hist_pos += 1
+            if self._hist_pos >= len(self._history):
+                self._hist_pos = None
+                self._set_input(self._hist_draft)
+            else:
+                self._set_input(self._history[self._hist_pos])
+
+        def handle_input_tab(self, box: Any) -> bool:
+            """Tab completes the highlighted candidate; without the menu it
+            returns ``False`` so the TextArea inserts its indent."""
+            if self._menu_open and self._menu.matches:
+                cmd = self._menu.matches[self._menu.index]
+                completion = cmd["name"]
+                if cmd["name"] == "/model":
+                    completion = "/model "  # room for an optional id
+                self._set_input(completion)
+                self._sync_command_menu()
+                return True
+            return False
+
+        # ---- history search ---------------------------------------------------------
+
+        def open_history_search(self) -> None:
+            self.push_screen(HistorySearchScreen(self._history), self._history_picked)
+
+        def _history_picked(self, text: str | None) -> None:
+            if text is not None:
+                self._set_input(text)
+                self._hist_pos = None
+            self._refocus_input()
+
+        def open_key_help(self) -> None:
+            self.push_screen(HelpScreen(self._session_info()), lambda _r: self._refocus_input())
+
+        # ---- stop, exit and ctrl+c layering ------------------------------------------
+
+        def handle_escape(self) -> None:
+            self.cancel_exit_window()
+            if self._menu_open:
+                self._close_menu()  # keep the draft
+                return
+            if self._turn_running or self._stopping:
+                self._request_stop()
+
+        def handle_ctrl_c(self) -> None:
+            if self._menu_open:
+                self._close_menu()
+                return
+            if self._turn_running or self._stopping:
+                self._request_stop()
+                return
+            draft = self._input.text
+            if draft:
+                self._record_history(draft)
+                self._set_input("")
+                self._post_line("draft cleared - up recalls it.", "note")
+                return
+            if self._exit_window_open:
+                self.exit()
+                return
+            self._exit_window_open = True
+            self._exit_timer = self.set_timer(2.0, self._expire_exit_window)
+            self._update_status()
+
+        def _expire_exit_window(self) -> None:
+            self._exit_window_open = False
+            self._exit_timer = None
+            self._update_status()
+
+        def request_exit(self) -> None:
+            """/exit and /quit: cancel a running turn first, then release."""
+            self.cancel_exit_window()
+            self._exit_pending = True
+            if self._turn_running or self._stopping:
+                self._request_stop()
+                self._update_status()
             else:
                 self.exit()
 
-        def _post_slash_help(self) -> None:
+        def _request_stop(self) -> None:
+            """Idempotent stop request; repeated esc/ctrl+c never start a turn."""
+            if not (self._turn_running or self._stopping):
+                return
+            self._stopping = True
+            self._queue_paused = True  # a stop also pauses the follow-up queue
+            try:
+                self._session.cancel()
+            except Exception:  # noqa: BLE001 - cancel must never break the TUI
+                pass
+            self._update_status()
+
+        def _record_history(self, text: str) -> None:
+            if not text:
+                return
+            if self._history and self._history[-1] == text:
+                return
+            self._history.append(text)
+            if len(self._history) > 200:
+                del self._history[:-200]
+
+        # ---- queue --------------------------------------------------------------------
+
+        @staticmethod
+        def _one_line(text: str) -> str:
+            first = text.splitlines()[0] if text.splitlines() else ""
+            if len(text.splitlines()) > 1 or len(first) > 60:
+                first = first[:60] + "…"
+            return first
+
+        def _refresh_queue_view(self) -> None:
+            view = self.query_one("#queue-view", Static)
+            if not self._queue:
+                view.update("")
+                view.display = False
+                return
             lines = [
-                "slash commands:",
-                "  /model [ID]   pick a model (grouped by provider) and its thinking"
-                " intensity",
-                "  /help         show this help",
-                "anything else starting with '/' is sent to the model as regular text.",
+                f"queued [{index + 1}] {self._one_line(text)}"
+                for index, text in enumerate(self._queue)
             ]
-            self._post_line("\n".join(lines), "note")
+            view.update("\n".join(lines))
+            view.display = True
+
+        def _maybe_start_next(self) -> None:
+            if self._exit_pending:
+                return
+            if self._queue_paused or self._turn_running or not self._queue:
+                self._update_status()
+                return
+            text = self._queue.pop(0)
+            self._refresh_queue_view()
+            self._start_turn(text)
+
+        # ---- turn lifecycle ------------------------------------------------------------
+
+        def _start_turn(self, text: str) -> None:
+            self._turn_running = True
+            self._stopping = False
+            self._first_token_seen = False
+            self._last_outcome = ""
+            self._post_user_message(text)
+            self._update_status()
+            self.run_worker(self._turn_worker(text), group="turn", exit_on_error=False)
 
         async def _turn_worker(self, text: str) -> None:
             from ..core.agent_loop import (
@@ -623,6 +1626,7 @@ def _load_app_classes() -> None:
                 try:
                     api_key = read_api_key(self._entry)
                 except SnowError as err:
+                    self._last_outcome = "failed"
                     self._render_error_block(err.code, err.message, err.next_steps)
                     self._post_files_note(())
                     log_event(
@@ -640,9 +1644,12 @@ def _load_app_classes() -> None:
                     # afterwards. A mount failure lands in the handler below
                     # so the turn still reports an error and re-enables input.
                     await self._conversation.mount(markdown)
-                    self.call_after_refresh(self._conversation.scroll_end, animate=False)
+                    self.call_after_refresh(self._scroll_after_post)
                     async for event in self._session.run_turn(text, api_key):
                         if isinstance(event, TextDelta):
+                            if not self._first_token_seen:
+                                self._first_token_seen = True
+                                self._update_status()
                             parts.append(event.text)
                             await markdown.update("".join(parts))
                         elif isinstance(event, ToolCallStarted):
@@ -652,10 +1659,13 @@ def _load_app_classes() -> None:
                         elif isinstance(event, TurnFinished):
                             await markdown.update(event.reply)
                             self._post_files_note(event.created_files)
+                            self._last_outcome = ""
                             log_event(
                                 "agent_turn_end", model=self._entry.id, outcome="finished"
                             )
                         elif isinstance(event, TurnFailed):
+                            self._last_outcome = "failed"
+                            self._queue_paused = True
                             self._abandon_activity("cancelled")
                             self._render_error_block(
                                 event.code, event.message, event.next_steps
@@ -668,6 +1678,7 @@ def _load_app_classes() -> None:
                                 code=event.code,
                             )
                         elif isinstance(event, TurnCancelled):
+                            self._last_outcome = "cancelled"
                             self._abandon_activity("cancelled")
                             self._post_line("turn cancelled.", "note")
                             self._post_files_note(event.created_files)
@@ -677,6 +1688,8 @@ def _load_app_classes() -> None:
                                 outcome="cancelled",
                             )
                 except Exception:  # noqa: BLE001 - the TUI must survive a broken turn
+                    self._last_outcome = "failed"
+                    self._queue_paused = True
                     self._abandon_activity("cancelled")
                     self._render_error_block(
                         "model_request_failed",
@@ -691,81 +1704,91 @@ def _load_app_classes() -> None:
                     )
             finally:
                 self._turn_running = False
-                self._input.read_only = False
-                self._select.disabled = False
+                self._stopping = False
                 self._abandon_activity("cancelled")
+                self._update_status()
+                # The next queued turn must start only after this worker is
+                # gone, so it is scheduled instead of called inline.
+                self.call_after_refresh(self._after_turn)
 
-        # ---- model switching -----------------------------------------------------
+        def _after_turn(self) -> None:
+            if self._exit_pending:
+                self.exit()
+                return
+            if self._queue_paused:
+                self._update_status()
+                return
+            self._maybe_start_next()
 
-        def on_select_changed(self, event: Select.Changed) -> None:
-            if event.select is not self._select:
-                return
-            new_id = event.value
-            if new_id == self._entry.id or self._switching:
-                return
-            if self._turn_running:
-                self._post_line(
-                    "Finish or cancel the current turn before switching models.", "note"
-                )
-                self._revert_select()
-                return
-            entry = next(
-                (candidate for candidate in self._entries if candidate.id == new_id), None
-            )
-            if entry is None:
-                self._revert_select()
-                return
-            self._switch_entry(entry, None)
+        # ---- model switching -------------------------------------------------------------
 
-        def _open_model_picker(self, argument: str | None) -> None:
-            """Open the grouped model picker (or switch directly by id)."""
-            if self._turn_running:
-                self._post_line(
-                    "Finish or cancel the current turn before switching models.", "note"
-                )
-                return
+        def _open_model_flow(self, argument: str | None) -> None:
+            """/model [ID]: searchable picker, or direct switch by id."""
             if argument:
                 entry = next(
-                    (candidate for candidate in self._entries if candidate.id == argument),
-                    None,
+                    (item for item in self._entries if item.id == argument), None
                 )
                 if entry is None:
                     self._post_line(
-                        f"/model: no model id {argument!r}; open /model without"
+                        f"/model: no model id {argument!r}; run /model without"
                         " arguments to pick from the list.",
                         "error",
                     )
                     return
-                self._switch_entry(entry, None)
+                self._push_thinking_flow(entry)
                 return
             self.push_screen(
                 ModelPickerScreen(self._model_groups(), self._entry.id),
-                self._model_picked,
+                self._model_flow_result,
             )
 
-        def _model_groups(self) -> list[tuple[str, tuple[Any, ...]]]:
-            from ..core.agent_models import group_by_provider
-
-            return group_by_provider(self._entries)
-
-        def _model_picked(self, entry_id: str | None) -> None:
-            if not entry_id:
+        def _model_flow_result(self, result: Any) -> None:
+            if result is None:
+                self._refocus_input()
                 return
-            entry = next(
-                (candidate for candidate in self._entries if candidate.id == entry_id), None
-            )
-            if entry is None:
-                return
+            entry, thinking = result
+            self._switch_entry(entry, thinking)
+            self._refocus_input()
+
+        def _push_thinking_flow(self, entry: Any) -> None:
+            """Open the thinking picker for ``entry`` and apply on confirm."""
             from ..core.agent_models import thinking_choices
 
             choices = thinking_choices(entry)
             if not choices:
                 self._switch_entry(entry, None)
+                self._refocus_input()
                 return
+            if entry.id == self._entry.id and self._thinking is not None:
+                preselect = next(
+                    (
+                        index + 1
+                        for index, choice in enumerate(choices)
+                        if choice.label == self._thinking.label
+                    ),
+                    0,
+                )
+            else:
+                preselect = 0
             self.push_screen(
-                ThinkingPickerScreen(entry.id, choices),
-                lambda choice: self._switch_entry(entry, choice),
+                ThinkingPickerScreen(entry.id, choices, preselect),
+                self._thinking_flow_result(entry),
             )
+
+        def _thinking_flow_result(self, entry: Any) -> Callable[[Any], None]:
+            def _apply(choice: Any) -> None:
+                if choice is _THINKING_CANCEL:
+                    return  # cancelled: nothing changes
+                thinking = None if choice is _THINKING_DEFAULT else choice
+                self._switch_entry(entry, thinking)
+                self._refocus_input()
+
+            return _apply
+
+        def _model_groups(self) -> list[tuple[str, tuple[Any, ...]]]:
+            from ..core.agent_models import group_by_provider
+
+            return group_by_provider(self._entries)
 
         def _switch_entry(self, entry: Any, thinking: Any) -> None:
             """Switch the active session to ``entry`` with ``thinking``, keeping history."""
@@ -784,32 +1807,27 @@ def _load_app_classes() -> None:
                     f" keeping {self._entry.id}.",
                     "error",
                 )
-                self._revert_select()
                 return
             except Exception:  # noqa: BLE001 - a broken switch keeps the session
                 self._post_line(
                     f"Switch to {entry.id} failed; keeping {self._entry.id}.", "error"
                 )
-                self._revert_select()
                 return
             self._entry = entry
             self._thinking = thinking
             self._session = session
             self._activity.clear()
-            self._revert_select()
             self._update_header()
             note = f"Switched to {entry.id}."
             if thinking is not None:
                 note = f"Switched to {entry.id} ({thinking.label})."
             self._post_line(note, "note")
 
-        def _revert_select(self) -> None:
-            self._switching = True
-            self._select.value = self._entry.id
-            self._switching = False
-
         def _update_header(self) -> None:
             self.query_one("#header", Static).update(self.header_text())
+
+        def action_chat_ctrl_c(self) -> None:
+            self.handle_ctrl_c()
 
     class ProviderSetupApp(App[None]):
         """Guided first-run provider setup: provider → credentials → models.
@@ -820,6 +1838,13 @@ def _load_app_classes() -> None:
         ``model_lister``), with the catalog as fallback. The result is
         saved as one ``providers`` section of models.yaml via ``saver``.
         Every collaborator is injectable so the whole flow tests headless.
+
+        Interaction contract: the provider page takes typing immediately
+        (search-first focus); the credential page advances with enter from
+        URL to key and only the final field submits; form drafts (including
+        the in-memory key) survive going back and forth; esc walks back one
+        stage and ctrl+c quits without saving; late fetch results never
+        yank the user back to a stage they left.
         """
 
         def get_driver_class(self) -> type:
@@ -861,6 +1886,7 @@ def _load_app_classes() -> None:
 
         BINDINGS = [
             Binding("ctrl+c", "quit_setup", "Quit without saving"),
+            Binding("escape", "wizard_back", "Back", show=True),
         ]
 
         def __init__(
@@ -882,6 +1908,14 @@ def _load_app_classes() -> None:
             self._discovered: list[Any] = []
             self._chosen_model: str | None = None
             self._pending: dict[str, str] | None = None
+            self._stage = "loading"
+            #: Per-provider form drafts (custom endpoint under "__custom__");
+            #: the API key lives only in this in-memory draft, masked on screen.
+            self._form_drafts: dict[str, dict[str, str]] = {}
+            self._provider_query = ""
+            self._fetch_token = 0
+            self._saving = False
+            self._model_labels: dict[str, str] = {}
             #: The saved models.yaml path after a successful save.
             self.result: Path | None = None
 
@@ -944,28 +1978,39 @@ def _load_app_classes() -> None:
             self._show_providers()
 
         def _catalog_failed(self, err: SnowError) -> None:
+            self._stage = "loading"
             body = self._body
             status = body.query_one("#catalog-status", Static)
             status.update(self._status_line(err))
             body.mount(Button("Retry", id="retry-catalog"))
 
+        # ---- provider stage ---------------------------------------------------
+
         def _show_providers(self) -> None:
+            self._stage = "providers"
             body = self._body
             body.remove_children()
             body.mount(Static("Pick a model provider", classes="stage-title"))
             body.mount(
                 Static(
-                    "The list comes from the models.dev catalog; type to filter."
-                    " Pick 'Custom endpoint' for self-hosted vLLM, Ollama and"
-                    " other OpenAI-compatible services.",
+                    "Type to filter; the list comes from the models.dev"
+                    " catalog. Pick 'Custom endpoint' for self-hosted vLLM,"
+                    " Ollama and other OpenAI-compatible services.",
                     classes="hint",
                 )
             )
-            body.mount(Input(placeholder="filter providers…", id="provider-filter"))
+            body.mount(
+                Input(
+                    placeholder="filter providers…",
+                    id="provider-filter",
+                    value=self._provider_query,
+                )
+            )
             option_list = OptionList(id="provider-list")
-            self._add_provider_options(option_list, "")
+            self._add_provider_options(option_list, self._provider_query)
             body.mount(option_list)
-            self.call_after_refresh(option_list.focus)
+            self._highlight_provider_choice(option_list, self._provider_query)
+            self.call_after_refresh(self.query_one("#provider-filter", Input).focus)
 
         def _add_provider_options(self, option_list: OptionList, query: str) -> None:
             option_list.add_option(
@@ -982,31 +2027,105 @@ def _load_app_classes() -> None:
                 option_list.add_option(Option(label, id=provider.id))
                 shown += 1
 
-        # ---- credentials stage ------------------------------------------------
+        def _rebuild_provider_options(self, query: str) -> None:
+            try:
+                option_list = self.query_one("#provider-list", OptionList)
+            except Exception:  # noqa: BLE001 - stage left meanwhile
+                return
+            option_list.clear_options()
+            self._add_provider_options(option_list, query)
+            self._highlight_provider_choice(option_list, query)
+
+        def _highlight_provider_choice(self, option_list: OptionList, query: str) -> None:
+            """With an active filter highlight the first matching provider;
+            otherwise the always-present custom endpoint entry is first."""
+            if not option_list.option_count:
+                return
+            highlighted = 0
+            if query.strip():
+                for index in range(1, option_list.option_count):
+                    option = option_list.get_option_at_index(index)
+                    if option.id and option.id != "__custom__":
+                        highlighted = index
+                        break
+            option_list.highlighted = highlighted
+
+        def _select_highlighted_provider(self) -> None:
+            option_list = self.query_one("#provider-list", OptionList)
+            highlighted = option_list.highlighted
+            if highlighted is None:
+                return
+            option = option_list.get_option_at_index(highlighted)
+            if option.id is None:
+                return
+            self._choose_provider(option.id)
+
+        def _choose_provider(self, option_id: str) -> None:
+            if option_id == "__custom__":
+                self._provider = None
+            else:
+                self._provider = next(
+                    (item for item in self._providers if item.id == option_id), None
+                )
+            self._show_credentials()
+
+        # ---- credentials stage ---------------------------------------------------
+
+        @property
+        def _provider_key(self) -> str:
+            return "__custom__" if self._provider is None else str(self._provider.id)
+
+        def _capture_cred_draft(self) -> None:
+            """Snapshot the current credential fields into the wizard draft."""
+            try:
+                draft = {
+                    "base_url": self._input_value("base-url"),
+                    "api_key": self._input_value("api-key"),
+                }
+            except Exception:  # noqa: BLE001 - stage not mounted
+                return
+            if self._provider is None:
+                draft["custom_id"] = self._input_value("custom-id")
+                try:
+                    draft["protocol"] = str(
+                        self.query_one("#custom-protocol", Select).value
+                    )
+                except Exception:  # noqa: BLE001 - stage not mounted
+                    draft["protocol"] = "openai"
+            self._form_drafts[self._provider_key] = draft
 
         def _show_credentials(self) -> None:
+            self._stage = "credentials"
             body = self._body
             body.remove_children()
+            draft = self._form_drafts.get(self._provider_key, {})
             custom = self._provider is None
             if custom:
                 body.mount(Static("Custom endpoint", classes="stage-title"))
                 body.mount(
                     Static(
                         "Choose a provider id (slug) and the protocol; the model"
-                        " list is fetched from your endpoint.",
+                        " list is fetched from your endpoint. Enter advances to"
+                        " the next field.",
                         classes="hint",
                     )
                 )
-                body.mount(Input(placeholder="provider id, e.g. my-vllm", id="custom-id"))
+                body.mount(
+                    Input(
+                        placeholder="provider id, e.g. my-vllm",
+                        id="custom-id",
+                        value=draft.get("custom_id", ""),
+                    )
+                )
                 body.mount(
                     Select(
                         [("openai", "openai"), ("anthropic", "anthropic")],
-                        value="openai",
+                        value=draft.get("protocol", "openai"),
                         allow_blank=False,
                         id="custom-protocol",
                     )
                 )
-                base_prefill = ""
+                base_prefill = draft.get("base_url", "")
             else:
                 provider = self._provider
                 body.mount(
@@ -1021,17 +2140,28 @@ def _load_app_classes() -> None:
                             classes="hint",
                         )
                     )
-                base_prefill = provider.api_base
-            body.mount(Input(value=base_prefill, placeholder="https://…/v1", id="base-url"))
-            body.mount(Input(password=True, placeholder="API key", id="api-key"))
+                base_prefill = draft.get("base_url", "") or provider.api_base
+            body.mount(
+                Input(value=base_prefill, placeholder="https://…/v1", id="base-url")
+            )
+            body.mount(
+                Input(
+                    password=True,
+                    placeholder="API key",
+                    id="api-key",
+                    value=draft.get("api_key", ""),
+                )
+            )
             body.mount(Button("Fetch models", id="fetch-models", variant="primary"))
             body.mount(Button("Back", id="back-providers"))
             body.mount(Static("", id="cred-status", classes="status", markup=False))
-            self.call_after_refresh(self.query_one("#base-url", Input).focus)
+            first_focus = "#custom-id" if custom else "#base-url"
+            self.call_after_refresh(self.query_one(first_focus, Input).focus)
 
         # ---- model stage ------------------------------------------------------
 
         def _show_models(self, models: list[Any]) -> None:
+            self._stage = "models"
             body = self._body
             body.remove_children()
             source = models[0].source if models else "endpoint"
@@ -1045,10 +2175,14 @@ def _load_app_classes() -> None:
                     )
                 )
             option_list = OptionList(id="model-list")
+            self._model_labels = {}
             for model in models:
                 label = model.id + ("  · thinking" if model.reasoning else "")
+                self._model_labels[model.id] = label
                 option_list.add_option(Option(label, id=model.id))
             body.mount(option_list)
+            if option_list.option_count:
+                option_list.highlighted = 0
             body.mount(
                 Button(
                     "Save and start chatting", id="save-provider", variant="primary",
@@ -1056,39 +2190,102 @@ def _load_app_classes() -> None:
                 )
             )
             body.mount(Button("Back", id="back-credentials"))
-            body.mount(Static("", id="save-status", classes="status", markup=False))
+            body.mount(
+                Static(
+                    "up/down to browse - enter marks a model as the default;"
+                    " nothing is saved until the second enter on the button.",
+                    id="save-status",
+                    classes="status",
+                    markup=False,
+                )
+            )
             self.call_after_refresh(option_list.focus)
+
+        def _choose_model(self, model_id: str) -> None:
+            self._chosen_model = model_id
+            try:
+                option_list = self.query_one("#model-list", OptionList)
+                save_button = self.query_one("#save-provider", Button)
+                status = self.query_one("#save-status", Static)
+            except Exception:  # noqa: BLE001 - stage not mounted yet
+                return
+            for index in range(option_list.option_count):
+                option = option_list.get_option_at_index(index)
+                if option.id is None:
+                    continue
+                label = self._model_labels.get(option.id, option.id)
+                option_list.replace_option_prompt(
+                    option.id, ("● " if option.id == model_id else "  ") + label
+                )
+            save_button.disabled = False
+            save_button.focus()
+            status.update(
+                f"enter saves and starts the chat - default model: {model_id}"
+            )
 
         # ---- widget events ------------------------------------------------------
 
         def on_input_changed(self, event: Input.Changed) -> None:
             if event.input.id != "provider-filter":
                 return
-            option_list = self.query_one("#provider-list", OptionList)
-            option_list.clear_options()
-            self._add_provider_options(option_list, event.value)
+            self._provider_query = event.value
+            self._rebuild_provider_options(event.value)
 
         def on_input_submitted(self, event: Input.Submitted) -> None:
-            if event.input.id in ("base-url", "api-key"):
+            input_id = event.input.id
+            if input_id == "provider-filter":
+                self._select_highlighted_provider()
+            elif input_id == "custom-id":
+                provider_id = self._input_value("custom-id")
+                if not provider_id or _PROVIDER_ID_RE.match(provider_id) is None:
+                    self._report_invalid_provider_id()
+                    return
+                self._focus_or_report("#base-url")
+            elif input_id == "base-url":
+                if self._base_url_ok():
+                    self._focus_or_report("#api-key")
+                else:
+                    self._report_base_url_error()
+            elif input_id == "api-key":
                 self._start_fetch()
+
+        def _focus_or_report(self, selector: str) -> None:
+            try:
+                self.query_one(selector, Input).focus()
+            except Exception:  # noqa: BLE001 - stage not mounted
+                pass
+
+        def _base_url_ok(self) -> bool:
+            return self._input_value("base-url").startswith(("http://", "https://"))
+
+        def _report_invalid_provider_id(self) -> None:
+            try:
+                status = self.query_one("#cred-status", Static)
+            except Exception:  # noqa: BLE001 - stage not mounted
+                return
+            status.update(
+                "error[invalid_provider_id]: the provider id must be a short slug"
+                " (letters, digits, '.', '_' or '-')."
+            )
+            self._focus_or_report("#custom-id")
+
+        def _report_base_url_error(self) -> None:
+            try:
+                status = self.query_one("#cred-status", Static)
+            except Exception:  # noqa: BLE001 - stage not mounted
+                return
+            status.update(
+                "error[invalid_base_url]: the base URL must start with"
+                " http:// or https://."
+            )
+            self._focus_or_report("#base-url")
 
         def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
             if event.option_list.id == "provider-list":
-                option_id = event.option.id
-                if option_id == "__custom__":
-                    self._provider = None
-                else:
-                    self._provider = next(
-                        (item for item in self._providers if item.id == option_id), None
-                    )
-                self._show_credentials()
+                if event.option.id:
+                    self._choose_provider(event.option.id)
             elif event.option_list.id == "model-list" and event.option.id:
-                self._chosen_model = event.option.id
-                try:
-                    save_button = self.query_one("#save-provider", Button)
-                except Exception:  # noqa: BLE001 - stage not mounted yet
-                    return
-                save_button.disabled = False
+                self._choose_model(event.option.id)
 
         def on_button_pressed(self, event: Button.Pressed) -> None:
             if event.button.id == "retry-catalog":
@@ -1098,11 +2295,20 @@ def _load_app_classes() -> None:
             elif event.button.id == "fetch-models":
                 self._start_fetch()
             elif event.button.id == "back-providers":
+                self._capture_cred_draft()
                 self._show_providers()
             elif event.button.id == "back-credentials":
-                self._show_credentials()
+                self._show_models(self._discovered)
             elif event.button.id == "save-provider":
                 self._save()
+
+        def action_wizard_back(self) -> None:
+            """Esc walks one stage back; the root stages ignore it."""
+            if self._stage == "models":
+                self._show_credentials()
+            elif self._stage == "credentials":
+                self._capture_cred_draft()
+                self._show_providers()
 
         def action_quit_setup(self) -> None:
             self.exit()
@@ -1129,35 +2335,49 @@ def _load_app_classes() -> None:
             return self._input_value("custom-id")
 
         def _start_fetch(self) -> None:
-            status = self._body.query_one("#cred-status", Static)
+            try:
+                status = self.query_one("#cred-status", Static)
+            except Exception:  # noqa: BLE001 - stage not mounted
+                return
             provider_id = self._current_provider_id()
             base_url = self._input_value("base-url")
             api_key = self._input_value("api-key")
             if self._provider is None and (
                 not provider_id or _PROVIDER_ID_RE.match(provider_id) is None
             ):
-                status.update(
-                    "error[invalid_provider_id]: the provider id must be a short slug"
-                    " (letters, digits, '.', '_' or '-')."
-                )
+                self._report_invalid_provider_id()
                 return
-            if not base_url.startswith(("http://", "https://")) or not api_key:
-                status.update("Fill in the base URL and the API key, then fetch again.")
+            if not base_url.startswith(("http://", "https://")):
+                self._report_base_url_error()
+                return
+            if not api_key:
+                status.update(
+                    "error[missing_api_key]: enter the API key before fetching"
+                    " models."
+                )
+                self._focus_or_report("#api-key")
                 return
             # Credentials are captured here: the model stage below removes the
             # input widgets, and saving must not depend on destroyed controls.
+            self._capture_cred_draft()
             self._pending = {
                 "provider_id": provider_id,
                 "protocol": self._current_protocol(),
                 "base_url": base_url,
                 "api_key": api_key,
             }
-            self._fetch_models_worker()
+            self._fetch_token += 1
+            self._fetch_models_worker(self._fetch_token)
 
         @work(exclusive=True, group="models")
-        async def _fetch_models_worker(self) -> None:
-            status = self._body.query_one("#cred-status", Static)
+        async def _fetch_models_worker(self, token: int) -> None:
+            try:
+                status = self.query_one("#cred-status", Static)
+            except Exception:  # noqa: BLE001 - stage left meanwhile
+                return
             pending = self._pending
+            if pending is None:
+                return
             catalog_models: list[Any] = []
             if self._provider is not None:
                 catalog_models = list(self._catalog.models_for(self._provider.id))
@@ -1170,27 +2390,50 @@ def _load_app_classes() -> None:
                     catalog_models=catalog_models,
                 )
             except SnowError as err:
-                status.update(self._status_line(err))
+                self._fetch_report(token, self._status_line(err))
                 return
             except Exception:  # noqa: BLE001 - the wizard must survive any fetch error
-                status.update(
+                self._fetch_report(
+                    token,
                     "error[model_request_failed]: the fetch failed unexpectedly;"
-                    " check the base URL and key, then retry."
+                    " check the base URL and key, then retry.",
                 )
                 return
             if not models:
-                status.update(
+                self._fetch_report(
+                    token,
                     "error[model_list_empty]: the endpoint returned no models;"
-                    " check the base URL and key, then retry."
+                    " check the base URL and key, then retry.",
                 )
+                return
+            # A late result must not pull the user back to the model stage if
+            # they walked away while the request was in flight.
+            if token != self._fetch_token or self._stage != "credentials":
                 return
             self._discovered = list(models)
             self._chosen_model = None
             self._show_models(self._discovered)
 
+        def _fetch_report(self, token: int, message: str) -> None:
+            """Report a fetch failure only if the credentials page is current."""
+            if token != self._fetch_token or self._stage != "credentials":
+                return
+            try:
+                self.query_one("#cred-status", Static).update(message)
+            except Exception:  # noqa: BLE001 - stage not mounted
+                pass
+
         def _save(self) -> None:
+            if self._saving:
+                return  # a save is already in flight
             if not self._chosen_model or not self._discovered or not self._pending:
                 return
+            self._saving = True
+            try:
+                status = self.query_one("#save-status", Static)
+                status.update("Saving configuration…")
+            except Exception:  # noqa: BLE001 - stage not mounted
+                pass
             pending = self._pending
             provider_id = pending["provider_id"]
             provider: dict[str, Any] = {
@@ -1236,6 +2479,7 @@ def _load_app_classes() -> None:
             self.call_from_thread(self._saved, path)
 
         def _save_failed(self, message: str) -> None:
+            self._saving = False
             try:
                 self.query_one("#save-status", Static).update(message)
             except Exception:  # noqa: BLE001 - stage not mounted
