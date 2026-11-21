@@ -1110,7 +1110,9 @@ TASK_RESUME = _leaf(
     usage="snow-agent task resume TASK_ID [--host HOST]",
     details=(
         "Resume first re-verifies recorded facts (processes, reports, git), then"
-        " continues from the confirmed stage in the same native session. It never"
+        " continues from the confirmed stage. It reuses the native session when"
+        " available. An implementation blocked by stage_deadline can continue in"
+        " a new session if no session was recorded. It never"
         " restarts completed work and never resubmits commits. It cannot resume a"
         " completed task, or a cancelled task other than a preflight stop recorded"
         " as worktree_not_clean. That stop stays blocked while a repository"
