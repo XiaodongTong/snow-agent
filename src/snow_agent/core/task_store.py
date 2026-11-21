@@ -69,7 +69,7 @@ CREATE TABLE IF NOT EXISTS attempts (
     kind TEXT NOT NULL,
     agent_pid INTEGER,
     agent_started_at TEXT,
-    deadline_at TEXT,
+    deadline_at TEXT, -- Historical attempt metadata
     report_token_digest TEXT,
     state TEXT NOT NULL,
     created_at TEXT NOT NULL,
@@ -118,10 +118,6 @@ CREATE TABLE IF NOT EXISTS requests (
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def parse_iso(value: str) -> datetime:
-    return datetime.fromisoformat(value)
 
 
 def utc_from_timestamp(ts: float) -> str:
@@ -469,7 +465,6 @@ class TaskStore:
         stage: str,
         kind: str,
         *,
-        deadline_at: str | None = None,
         report_token_digest: str | None = None,
     ) -> dict[str, Any]:
         attempt_id = new_attempt_id()
@@ -484,15 +479,14 @@ class TaskStore:
                 ).fetchone()
                 conn.execute(
                     "INSERT INTO attempts(attempt_id, task_id, stage, round_no, kind,"
-                    " deadline_at, report_token_digest, state, created_at, updated_at)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    " report_token_digest, state, created_at, updated_at)"
+                    " VALUES(?,?,?,?,?,?,?,?,?)",
                     (
                         attempt_id,
                         task_id,
                         stage,
                         row["next"],
                         kind,
-                        deadline_at,
                         report_token_digest,
                         "active",
                         now,
@@ -548,16 +542,6 @@ class TaskStore:
     def finish_attempt(self, attempt_id: str, state: str) -> None:
         self.update_attempt(attempt_id, state=state)
 
-    def stage_deadline(self, task_id: str, stage: str) -> str | None:
-        """Earliest deadline recorded for the stage; resumptions do not extend it."""
-        with self.connect() as conn:
-            row = conn.execute(
-                "SELECT deadline_at FROM attempts WHERE task_id=? AND stage=?"
-                " AND deadline_at IS NOT NULL ORDER BY round_no LIMIT 1",
-                (task_id, stage),
-            ).fetchone()
-        return row["deadline_at"] if row else None
-
     def missing_report_count(self, task_id: str, stage: str) -> int:
         with self.connect() as conn:
             row = conn.execute(
@@ -586,14 +570,6 @@ class TaskStore:
             else:
                 break
         return count
-
-    def refresh_stage_deadline(self, task_id: str, stage: str, deadline_at: str) -> None:
-        """A user resume starts a new round with a fresh deadline."""
-        with self.connect() as conn:
-            conn.execute(
-                "UPDATE attempts SET deadline_at=?, updated_at=? WHERE task_id=? AND stage=?",
-                (deadline_at, now_iso(), task_id, stage),
-            )
 
     # ---- reports -----------------------------------------------------------
 
