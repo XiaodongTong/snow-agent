@@ -44,9 +44,13 @@ from .errors import SnowError
 from .model_adapter import (
     AssistantDone,
     ModelAdapter,
+    NeutralMessage,
     StreamDone,
     ToolCallInvalid,
     build_adapter,
+    neutral_tool_results,
+    neutral_user_message,
+    normalize_neutral_message,
 )
 from .model_adapter import TextDelta as AdapterTextDelta
 from .model_adapter import ToolCall as AdapterToolCall
@@ -209,11 +213,13 @@ async def _aclose_quietly(iterator: Any) -> None:
 
 
 class AgentSession:
-    """One conversation with one model entry over the workspace tools.
+    """One conversation with one or more model entries over the workspace tools.
 
-    The session owns the protocol-native history (built by its adapter),
-    the turn guard and the cancellation flag. Turns are sequential: a
-    second ``run_turn`` while one is running raises ``turn_in_progress``.
+    The session owns the protocol-neutral conversation history, the active
+    protocol adapter, the turn guard and the cancellation flag. Switching
+    models (:meth:`switch_model`) swaps the active adapter and thinking
+    intensity while preserving the neutral history. Turns are sequential:
+    a second ``run_turn`` while one is running raises ``turn_in_progress``.
     """
 
     def __init__(
@@ -228,14 +234,19 @@ class AgentSession:
         self._tools = tools
         self._limits = limits if limits is not None else LoopLimits()
         self._adapter: ModelAdapter = build_adapter(entry)
-        self._history: list[dict[str, Any]] = []
+        self._history: list[NeutralMessage] = []
         self._cancel_event = asyncio.Event()
         self._running = False
         self._thinking = thinking
 
     @property
+    def entry(self) -> ModelEntry:
+        """The active model entry for this session."""
+        return self._entry
+
+    @property
     def adapter(self) -> ModelAdapter:
-        """The protocol adapter built for this session's model entry."""
+        """The protocol adapter built for this session's active model entry."""
         return self._adapter
 
     @property
@@ -244,9 +255,40 @@ class AgentSession:
         return self._thinking
 
     @property
+    def history(self) -> tuple[NeutralMessage, ...]:
+        """The protocol-neutral conversation history accumulated so far."""
+        return tuple(self._history)
+
+    @property
     def history_len(self) -> int:
-        """Number of protocol-native messages currently in the history."""
+        """Number of neutral messages currently in the history."""
         return len(self._history)
+
+    def switch_model(
+        self,
+        entry: ModelEntry,
+        *,
+        thinking: ThinkingChoice | None = None,
+    ) -> None:
+        """Switch the active model entry and thinking intensity, keeping history.
+
+        Raises :class:`SnowError` (``turn_in_progress``) if called while a
+        turn is running, or ``model_protocol_unsupported`` if ``entry`` uses
+        an unsupported protocol (leaving the current model untouched).
+        """
+        if self._running:
+            raise SnowError(
+                "turn_in_progress",
+                "Cannot switch models while a turn is running in this session.",
+                next_steps=(
+                    "Wait for the current turn to finish or cancel it"
+                    " before switching models.",
+                ),
+            )
+        adapter = build_adapter(entry)
+        self._entry = entry
+        self._adapter = adapter
+        self._thinking = thinking
 
     def cancel(self) -> None:
         """Request cancellation of the running turn (asyncio-safe).
@@ -281,7 +323,7 @@ class AgentSession:
         self._cancel_event = asyncio.Event()
         loop = asyncio.get_running_loop()
         try:
-            self._history.append(self._adapter.user_message(user_text))
+            self._history.append(neutral_user_message(user_text))
             for _request_number in range(self._limits.max_model_requests):
                 stream = self._adapter.stream(
                     self._history, self._tools.schemas(), api_key, thinking=self._thinking
@@ -291,7 +333,7 @@ class AgentSession:
                 deadline = loop.time() + self._limits.request_timeout
                 text_parts: list[str] = []
                 batch: list[AdapterToolCall | ToolCallInvalid] = []
-                assistant_message: dict[str, Any] | None = None
+                assistant_message: Any = None
                 failure: SnowError | None = None
                 timed_out = False
                 try:
@@ -362,7 +404,7 @@ class AgentSession:
                     )
                     return
 
-                self._history.append(assistant_message)
+                self._history.extend(normalize_neutral_message(assistant_message))
                 if not batch:
                     yield TurnFinished(
                         "".join(text_parts), self._turn_created(before_files)
@@ -407,7 +449,7 @@ class AgentSession:
                     yield TurnCancelled(self._turn_created(before_files))
                     return
                 self._history.extend(
-                    self._adapter.tool_results_message(batch, results)
+                    neutral_tool_results(batch, results)
                 )
             self._restore_history(snapshot)
             yield TurnFailed(
@@ -510,7 +552,7 @@ class AgentSession:
 
     # ---- helpers -----------------------------------------------------------------
 
-    def _restore_history(self, snapshot: list[dict[str, Any]]) -> None:
+    def _restore_history(self, snapshot: list[NeutralMessage]) -> None:
         """Restore the in-place history to the pre-turn snapshot."""
         self._history[:] = snapshot
 

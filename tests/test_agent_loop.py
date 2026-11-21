@@ -2,24 +2,25 @@
 
 Loop tests run :class:`AgentSession` against a scripted fake adapter, so no
 network call happens. OpenAI adapter tests drive the real adapter through
-the :func:`snow_agent.core.model_adapter._openai_async_client` seam;
+the :func:`snow_agent.core.model_adapter._openai_sdk_client` seam;
 Anthropic adapter tests patch
-:func:`snow_agent.core.model_adapter._anthropic_async_client`. Both seams
-receive an ``httpx.AsyncClient`` on a ``MockTransport`` that records every
-request and serves canned SSE byte streams or non-2xx responses. Async code
-is driven with ``asyncio.run`` because the project tests run on plain pytest
-without an asyncio plugin.
+:func:`snow_agent.core.model_adapter._anthropic_sdk_client`. Both seams
+receive an official SDK client backed by an ``httpx2.AsyncClient`` on a
+``MockTransport`` that records every request and serves canned SSE byte
+streams or non-2xx responses. Async code is driven with ``asyncio.run``
+because the project tests run on plain pytest without an asyncio plugin.
 """
 
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 
 from snow_agent.core import agent_loop, model_adapter
@@ -33,14 +34,24 @@ from snow_agent.core.agent_loop import (
     TurnFailed,
     TurnFinished,
 )
-from snow_agent.core.agent_models import ModelEntry
+from snow_agent.core.agent_models import (
+    ModelEntry,
+    ThinkingChoice,
+    load_models_config,
+    thinking_choices,
+)
 from snow_agent.core.agent_tools import WorkspaceTools
 from snow_agent.core.errors import SnowError
 from snow_agent.core.model_adapter import (
     ANTHROPIC_MAX_TOKENS,
     AssistantDone,
+    RedactedThinkingPart,
     StreamDone,
+    TextPart,
+    ThinkingPart,
     ToolCallInvalid,
+    ToolCallPart,
+    _anthropic_base_url,
 )
 from snow_agent.core.model_adapter import (
     TextDelta as AdapterTextDelta,
@@ -82,34 +93,33 @@ async def _async_chunks(chunks: list[bytes]) -> AsyncIterator[bytes]:
 
 
 class FakeAnthropicHttp:
-    """Scripted httpx transport for the Anthropic adapter.
+    """Scripted httpx2 transport for the OpenAI and Anthropic SDK adapters.
 
-    Install over the ``_anthropic_async_client`` seam, then append one
-    script item per request: a list of byte chunks serves one streamed 200
-    response, a ``(status, body_bytes)`` tuple serves a non-2xx response,
-    and a ``BaseException`` raises from the transport (connect/timeout
-    simulation). Every request is recorded for assertions.
+    Install over the ``_anthropic_sdk_client`` or ``_openai_sdk_client``
+    seam, then append one script item per request: a list of byte chunks
+    serves one streamed 200 response, a ``(status, body_bytes)`` tuple
+    serves a non-2xx response, and a ``BaseException`` raises from the
+    transport (connect/timeout simulation). Every request is recorded for
+    assertions.
     """
 
     def __init__(self) -> None:
         self.requests: list[Any] = []
         self.responses: list[Any] = []
         self.closed = False
-        self._response_cls = httpx.Response
+        self._response_cls = httpx2.Response
 
     def install(
         self,
         monkeypatch: pytest.MonkeyPatch,
-        seam: str = "_anthropic_async_client",
+        seam: str = "_anthropic_sdk_client",
     ) -> FakeAnthropicHttp:
+        sdk_transport = httpx2.MockTransport(self)
+
         if seam == "_openai_sdk_client":
-            import httpx2
             from openai import AsyncOpenAI
 
-            self._response_cls = httpx2.Response
-            sdk_transport = httpx2.MockTransport(self)
-
-            def sdk_factory(base_url: str, api_key: str) -> Any:
+            def openai_factory(base_url: str, api_key: str) -> Any:
                 http = httpx2.AsyncClient(transport=sdk_transport)
                 original = http.aclose
 
@@ -122,23 +132,28 @@ class FakeAnthropicHttp:
                     base_url=base_url, api_key=api_key, http_client=http, max_retries=0
                 )
 
-            monkeypatch.setattr(model_adapter, seam, sdk_factory)
+            monkeypatch.setattr(model_adapter, seam, openai_factory)
             return self
 
-        transport = httpx.MockTransport(self)
+        from anthropic import AsyncAnthropic
 
-        def factory() -> httpx.AsyncClient:
-            client = httpx.AsyncClient(transport=transport)
-            original = client.aclose
+        def anthropic_factory(base_url: str, api_key: str) -> Any:
+            http = httpx2.AsyncClient(transport=sdk_transport)
+            original = http.aclose
 
             async def aclose() -> None:
                 self.closed = True
                 await original()
 
-            client.aclose = aclose  # type: ignore[method-assign]
-            return client
+            http.aclose = aclose  # type: ignore[method-assign]
+            return AsyncAnthropic(
+                base_url=_anthropic_base_url(base_url),
+                api_key=api_key,
+                http_client=http,
+                max_retries=0,
+            )
 
-        monkeypatch.setattr(model_adapter, seam, factory)
+        monkeypatch.setattr(model_adapter, seam, anthropic_factory)
         return self
 
     def __call__(self, request: Any) -> Any:
@@ -148,8 +163,16 @@ class FakeAnthropicHttp:
             raise item
         if isinstance(item, tuple):
             status, body = item
-            return self._response_cls(status, content=body)
-        return self._response_cls(200, content=_async_chunks(item))
+            return self._response_cls(
+                status,
+                headers={"content-type": "application/json"},
+                content=body,
+            )
+        return self._response_cls(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_async_chunks(item),
+        )
 
 
 def _assistant(text: str | None = None, tool_calls: list[dict] | None = None) -> dict:
@@ -722,7 +745,7 @@ def _openai_sse(chunks: list[dict[str, Any]]) -> list[bytes]:
     return frames
 
 
-def _openai_json(request: httpx.Request) -> dict[str, Any]:
+def _openai_json(request: httpx2.Request) -> dict[str, Any]:
     return json.loads(request.content)
 
 
@@ -924,10 +947,9 @@ def test_anthropic_request_shape(tmp_path, monkeypatch):
     request = fake.requests[0]
     assert request.method == "POST"
     assert str(request.url) == "https://api.minimaxi.com/anthropic/v1/messages"
-    assert request.headers["x-api-key"] == "key-2"
-    assert request.headers["anthropic-version"] == "2023-06-01"
+    assert request.headers["authorization"] == "Bearer key-2"
+    assert request.headers["anthropic-version"] == "2026-10-21"
     assert request.headers["content-type"] == "application/json"
-    assert request.headers["accept"] == "text/event-stream"
     body = json.loads(request.content)
     assert body["model"] == "MiniMax-M3.1-flash"  # exact upstream id, no prefix
     assert body["stream"] is True
@@ -939,6 +961,32 @@ def test_anthropic_request_shape(tmp_path, monkeypatch):
     assert set(tool) == {"name", "description", "input_schema"}
     assert tool["name"] == "Glob"
     assert tool["input_schema"] == schemas[0]["parameters"]
+    assert fake.closed
+
+
+def test_anthropic_minimax_v1_url_and_header_overrides(tmp_path, monkeypatch):
+    fake = FakeAnthropicHttp().install(monkeypatch)
+    fake.responses.append(_anthropic_text_frames())
+    entry = ModelEntry(
+        id="minimax/MiniMax-M3.1-flash",
+        provider="minimax",
+        protocol="anthropic",
+        base_url="https://api.minimax.io/anthropic/v1",
+        model="MiniMax-M3.1-flash",
+        api_key_path=Path("/cfg/m.env"),
+        headers={
+            "x-api-key": "{api_key}",
+            "anthropic-version": "2023-06-01",
+            "x-custom-gateway": "legacy",
+        },
+    )
+    adapter = model_adapter.build_adapter(entry)
+    _collect_adapter(adapter, [], "legacy-key-9")
+    request = fake.requests[0]
+    assert str(request.url) == "https://api.minimax.io/anthropic/v1/messages"
+    assert request.headers["x-api-key"] == "legacy-key-9"
+    assert request.headers["anthropic-version"] == "2023-06-01"
+    assert request.headers["x-custom-gateway"] == "legacy"
 
 
 def test_anthropic_omits_tools_key_when_empty(tmp_path, monkeypatch):
@@ -954,7 +1002,7 @@ def test_anthropic_stream_assembles_native_blocks(tmp_path, monkeypatch):
     fake = FakeAnthropicHttp().install(monkeypatch)
     frames = _anthropic_mixed_frames()
     # One SSE frame straddles two transport chunks (a packet boundary); the
-    # adapter must reassemble it before parsing.
+    # SDK SSE decoder must reassemble it before parsing.
     chunks = [*frames[:3], frames[3][:25], frames[3][25:], *frames[4:]]
     fake.responses.append(chunks)
     adapter = model_adapter.build_adapter(ANTHROPIC_ENTRY)
@@ -966,20 +1014,28 @@ def test_anthropic_stream_assembles_native_blocks(tmp_path, monkeypatch):
     assert calls[0].call_id == "toolu_1"
     assert calls[0].arguments == {"pattern": "*.md"}
     done = [event for event in events if isinstance(event, AssistantDone)][0]
-    blocks = done.message["content"]
-    assert done.message["role"] == "assistant"
-    assert blocks[0] == {
-        "type": "thinking",
-        "thinking": "step one",
-        "signature": "sig==",
-    }
-    assert blocks[1] == {"type": "text", "text": "Answer"}
-    assert blocks[2] == {
-        "type": "tool_use",
-        "id": "toolu_1",
-        "name": "Glob",
-        "input": {"pattern": "*.md"},
-    }
+    assert done.message.role == "assistant"
+    assert done.message.parts == (
+        ThinkingPart(thinking="step one", signature="sig=="),
+        TextPart(text="Answer"),
+        ToolCallPart(
+            call_id="toolu_1",
+            name="Glob",
+            arguments={"pattern": "*.md"},
+            raw_args='{"pattern":"*.md"}',
+        ),
+    )
+    encoded = adapter.encode_history([done.message])[0]["content"]
+    assert encoded == [
+        {"type": "thinking", "thinking": "step one", "signature": "sig=="},
+        {"type": "text", "text": "Answer"},
+        {
+            "type": "tool_use",
+            "id": "toolu_1",
+            "name": "Glob",
+            "input": {"pattern": "*.md"},
+        },
+    ]
     assert isinstance(events[-1], StreamDone)
 
 
@@ -993,9 +1049,11 @@ def test_anthropic_tool_results_message_in_call_order(tmp_path):
         {"ok": True, "data": {"paths": ["a.md"]}},
         {"ok": False, "error": {"code": "not_found", "message": "gone"}},
     ]
-    messages = adapter.tool_results_message(calls, results)
-    assert len(messages) == 1
-    message = messages[0]
+    neutral_messages = adapter.tool_results_message(calls, results)
+    assert len(neutral_messages) == 2
+    encoded = adapter.encode_history(neutral_messages)
+    assert len(encoded) == 1
+    message = encoded[0]
     assert message["role"] == "user"
     blocks = message["content"]
     assert [block["type"] for block in blocks] == ["tool_result", "tool_result"]
@@ -1007,30 +1065,116 @@ def test_anthropic_tool_results_message_in_call_order(tmp_path):
     assert json.loads(blocks[1]["content"])["error"]["code"] == "not_found"
 
 
-def test_anthropic_history_replays_thinking_blocks(tmp_path, monkeypatch):
+def test_anthropic_history_replays_thinking_and_redacted_thinking_blocks(
+    tmp_path, monkeypatch
+):
     fake = FakeAnthropicHttp().install(monkeypatch)
-    fake.responses.append(_anthropic_mixed_frames())
+    frames_with_redacted = [
+        _sse(
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "thinking", "thinking": ""},
+            }
+        ),
+        _sse(
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": "step one"},
+            }
+        ),
+        _sse(
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "signature_delta", "signature": "sig=="},
+            }
+        ),
+        _sse({"type": "content_block_stop", "index": 0}),
+        _sse(
+            {
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": {
+                    "type": "redacted_thinking",
+                    "data": "encrypted-redacted-payload-42",
+                },
+            }
+        ),
+        _sse({"type": "content_block_stop", "index": 1}),
+        _sse(
+            {
+                "type": "content_block_start",
+                "index": 2,
+                "content_block": {"type": "text", "text": ""},
+            }
+        ),
+        _sse(
+            {
+                "type": "content_block_delta",
+                "index": 2,
+                "delta": {"type": "text_delta", "text": "Checking files"},
+            }
+        ),
+        _sse({"type": "content_block_stop", "index": 2}),
+        _sse(
+            {
+                "type": "content_block_start",
+                "index": 3,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "Glob",
+                    "input": {},
+                },
+            }
+        ),
+        _sse(
+            {
+                "type": "content_block_delta",
+                "index": 3,
+                "delta": {
+                    "type": "input_json_delta",
+                    "partial_json": '{"pattern":"*"}',
+                },
+            }
+        ),
+        _sse({"type": "content_block_stop", "index": 3}),
+        _sse({"type": "message_stop"}),
+    ]
+    fake.responses.append(frames_with_redacted)
     fake.responses.append(_anthropic_text_frames())
     adapter = model_adapter.build_adapter(ANTHROPIC_ENTRY)
     schemas = _tools_schemas(tmp_path)
     events = _collect_adapter(adapter, schemas, "key-2")
-    history = [adapter.user_message("read the notes")]
-    history.append(
-        [event for event in events if isinstance(event, AssistantDone)][0].message
-    )
-    history.append(
+    assistant_msg = [event for event in events if isinstance(event, AssistantDone)][0].message
+    assert any(isinstance(p, RedactedThinkingPart) for p in assistant_msg.parts)
+    history = [adapter.user_message("read the notes"), assistant_msg]
+    history.extend(
         adapter.tool_results_message(
             [AdapterToolCall(call_id="toolu_1", name="Glob", arguments={"pattern": "*"})],
             [{"ok": True, "data": {"paths": []}}],
-        )[0]
+        )
     )
     _run_all(adapter.stream(history, schemas, "key-2"))
     sent = json.loads(fake.requests[1].content)["messages"]
-    thinking = sent[1]["content"][0]
-    assert thinking == {
+    replayed_blocks = sent[1]["content"]
+    assert replayed_blocks[0] == {
         "type": "thinking",
         "thinking": "step one",
         "signature": "sig==",
+    }
+    assert replayed_blocks[1] == {
+        "type": "redacted_thinking",
+        "data": "encrypted-redacted-payload-42",
+    }
+    assert replayed_blocks[2] == {"type": "text", "text": "Checking files"}
+    assert replayed_blocks[3] == {
+        "type": "tool_use",
+        "id": "toolu_1",
+        "name": "Glob",
+        "input": {"pattern": "*"},
     }
     assert sent[2]["content"][0]["tool_use_id"] == "toolu_1"
 
@@ -1055,7 +1199,8 @@ def test_anthropic_invalid_json_and_interrupted_stream(tmp_path, monkeypatch):
         assert invalid[0].call_id == "toolu_1"
         assert invalid[0].raw_args == "{oops"
         done = [event for event in events if isinstance(event, AssistantDone)][0]
-        assert done.message["content"][0]["input"] == {}
+        encoded = adapter.encode_history([done.message])[0]
+        assert encoded["content"][0]["input"] == {}
 
     def _interrupted() -> None:
         fake = FakeAnthropicHttp().install(monkeypatch)
@@ -1097,26 +1242,8 @@ def test_anthropic_orphan_delta_block_dropped_from_history(tmp_path, monkeypatch
     adapter = model_adapter.build_adapter(ANTHROPIC_ENTRY)
     events = _collect_adapter(adapter, [], "key")
     done = [event for event in events if isinstance(event, AssistantDone)][0]
-    assert done.message["content"] == []  # no empty {} orphan block
+    assert done.message.parts == ()  # no orphan block in neutral message
     assert isinstance(events[-1], StreamDone)
-
-
-def test_sse_frames_normalize_crlf_straddling_chunks():
-    async def chunks() -> AsyncIterator[bytes]:
-        yield b"event: message\r"
-        yield b'\ndata: {"type": "message_stop"}\r'
-        yield b"\n\r"
-        yield b"\n"
-
-    async def drive() -> list[bytes]:
-        return [frame async for frame in model_adapter._sse_frames(chunks())]
-
-    frames = asyncio.run(drive())
-    assert frames == [b'event: message\ndata: {"type": "message_stop"}\n\n']
-    payloads = [
-        payload for frame in frames for payload in model_adapter._sse_payloads(frame)
-    ]
-    assert payloads == [{"type": "message_stop"}]  # data line carries no CR
 
 
 def test_anthropic_status_and_transport_errors(tmp_path, monkeypatch):
@@ -1144,7 +1271,7 @@ def test_anthropic_status_and_transport_errors(tmp_path, monkeypatch):
     assert any("base_url" in step for step in not_found.next_steps)
     server = _expect((500, b"upstream exploded"), "model_request_failed")
     assert "upstream exploded" not in server.message
-    connect = _expect(httpx.ConnectError("connection refused"), "model_request_failed")
+    connect = _expect(httpx2.ConnectError("connection refused"), "model_request_failed")
     assert "connection refused" not in connect.message
 
 
@@ -1181,7 +1308,7 @@ def test_two_sessions_carry_only_their_own_credentials(tmp_path, monkeypatch):
     anthropic_request = fake_http.requests[0]
     assert openai_request.headers["authorization"] == "Bearer key-openai"
     assert str(openai_request.url) == "https://api.example.com/v1/chat/completions"
-    assert anthropic_request.headers["x-api-key"] == "key-minimax"
+    assert anthropic_request.headers["authorization"] == "Bearer key-minimax"
     assert str(anthropic_request.url) == "https://api.minimaxi.com/anthropic/v1/messages"
     openai_dump = openai_request.content.decode() + str(openai_request.url)
     assert "key-minimax" not in openai_dump
@@ -1189,7 +1316,7 @@ def test_two_sessions_carry_only_their_own_credentials(tmp_path, monkeypatch):
     assert "api.minimaxi.com" not in openai_dump
     anthropic_dump = anthropic_request.content.decode() + str(anthropic_request.url)
     assert "key-openai" not in anthropic_dump
-    assert "key-openai" not in anthropic_request.headers["x-api-key"]
+    assert "key-openai" not in anthropic_request.headers["authorization"]
 
 
 def test_unknown_protocol_rejected(tmp_path):
@@ -1241,22 +1368,29 @@ def _finish_chunks(text: str = "ok") -> list[dict]:
     return [{"choices": [{"delta": {"content": text, "tool_calls": []}, "finish_reason": "stop"}]}]
 
 
-def _thinking_entry(provider: str = "zhipu", model: str = "glm-4.7") -> ModelEntry:
+def _thinking_entry(
+    provider: str = "zhipu",
+    model: str = "glm-4.7",
+    *,
+    reasoning_options: tuple[dict[str, Any], ...] = (),
+    thinking_params: dict[str, Any] | str | None = None,
+) -> ModelEntry:
     return ModelEntry(
-        id=model,
+        id=f"{provider}/{model}",
         provider=provider,
         protocol="openai",
         base_url="https://api.example.com/v1",
         model=model,
         api_key_path=Path("/cfg/k.env"),
+        reasoning=bool(reasoning_options),
+        reasoning_options=reasoning_options,
+        thinking_params=thinking_params,
     )
 
 
 def test_openai_thinking_effort_maps_to_reasoning_effort(
     tmp_path, monkeypatch
 ):
-    from snow_agent.core.agent_models import ThinkingChoice
-
     fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
     fake.responses.append(_openai_sse(_finish_chunks()))
     adapter = model_adapter.build_adapter(_thinking_entry())
@@ -1266,42 +1400,268 @@ def test_openai_thinking_effort_maps_to_reasoning_effort(
     assert body["reasoning_effort"] == "high"
 
 
-def test_openai_thinking_toggle_default_enable_flag(tmp_path, monkeypatch):
-    from snow_agent.core.agent_models import ThinkingChoice
-
+def test_openai_thinking_toggle_alibaba_enable_flag(tmp_path, monkeypatch):
     fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
     fake.responses.append(_openai_sse(_finish_chunks()))
-    adapter = model_adapter.build_adapter(_thinking_entry(provider="deepseek"))
+    adapter = model_adapter.build_adapter(_thinking_entry(provider="alibaba", model="qwen3-max"))
     choice = ThinkingChoice(label="thinking: on", kind="toggle", enabled=True)
     _run_all(adapter.stream([], [], "key-1", thinking=choice))
     body = _openai_json(fake.requests[0])
     assert body["enable_thinking"] is True
+    assert "thinking" not in body
     assert "reasoning_effort" not in body
 
 
-def test_openai_thinking_toggle_provider_override(tmp_path, monkeypatch):
-    from snow_agent.core.agent_models import ThinkingChoice
+def test_openai_thinking_toggle_zhipu_and_deepseek_thinking_type(tmp_path, monkeypatch):
+    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
+    fake.responses.extend(_openai_sse(_finish_chunks()) for _ in range(3))
 
+    zhipu_adapter = model_adapter.build_adapter(_thinking_entry(provider="zhipu"))
+    _run_all(
+        zhipu_adapter.stream(
+            [],
+            [],
+            "key-1",
+            thinking=ThinkingChoice(label="thinking: off", kind="toggle", enabled=False),
+        )
+    )
+    deepseek_adapter = model_adapter.build_adapter(
+        _thinking_entry(provider="deepseek", model="deepseek-reasoner")
+    )
+    _run_all(
+        deepseek_adapter.stream(
+            [],
+            [],
+            "key-1",
+            thinking=ThinkingChoice(label="thinking: on", kind="toggle", enabled=True),
+        )
+    )
+    _run_all(
+        deepseek_adapter.stream(
+            [],
+            [],
+            "key-1",
+            thinking=ThinkingChoice(label="thinking: off", kind="toggle", enabled=False),
+        )
+    )
+    assert _openai_json(fake.requests[0])["thinking"] == {"type": "disabled"}
+    assert "enable_thinking" not in _openai_json(fake.requests[0])
+    assert _openai_json(fake.requests[1])["thinking"] == {"type": "enabled"}
+    assert "enable_thinking" not in _openai_json(fake.requests[1])
+    assert _openai_json(fake.requests[2])["thinking"] == {"type": "disabled"}
+
+
+def test_openai_thinking_budget_alibaba_extra_body(tmp_path, monkeypatch):
     fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
     fake.responses.append(_openai_sse(_finish_chunks()))
-    adapter = model_adapter.build_adapter(_thinking_entry(provider="zhipu"))
-    choice = ThinkingChoice(label="thinking: off", kind="toggle", enabled=False)
-    _run_all(adapter.stream([], [], "key-1", thinking=choice))
-    body = _openai_json(fake.requests[0])
-    assert body["thinking"] == {"type": "disabled"}
-    assert "enable_thinking" not in body
-
-
-def test_openai_thinking_budget_extra_body(tmp_path, monkeypatch):
-    from snow_agent.core.agent_models import ThinkingChoice
-
-    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
-    fake.responses.append(_openai_sse(_finish_chunks()))
-    adapter = model_adapter.build_adapter(_thinking_entry())
+    adapter = model_adapter.build_adapter(_thinking_entry(provider="alibaba", model="qwen3-max"))
     choice = ThinkingChoice(label="thinking: 8192 tokens", kind="budget", budget_tokens=8192)
     _run_all(adapter.stream([], [], "key-1", thinking=choice))
     body = _openai_json(fake.requests[0])
     assert body["thinking_budget"] == 8192
+
+
+def test_five_providers_thinking_matrix_matches_official_docs(tmp_path, monkeypatch):
+    """Acceptance #1: zhipu / alibaba / deepseek / minimax / kimi parameter shapes."""
+    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
+
+    def send(entry: ModelEntry, choice: ThinkingChoice) -> dict[str, Any]:
+        fake.responses.append(_openai_sse(_finish_chunks()))
+        adapter = model_adapter.build_adapter(entry)
+        _run_all(adapter.stream([], [], "key-1", thinking=choice))
+        return _openai_json(fake.requests[-1])
+
+    # 1. zhipu GLM: thinking:{type:enabled|disabled} + reasoning_effort
+    zhipu = _thinking_entry(
+        provider="zhipu",
+        model="glm-5.2",
+        reasoning_options=(
+            {"type": "toggle"},
+            {"type": "effort", "values": ["low", "high"]},
+        ),
+    )
+    zhipu_choices = {c.label: c for c in thinking_choices(zhipu)}
+    assert send(zhipu, zhipu_choices["thinking: on"])["thinking"] == {"type": "enabled"}
+    assert send(zhipu, zhipu_choices["thinking: off"])["thinking"] == {"type": "disabled"}
+    assert send(zhipu, zhipu_choices["thinking: high"])["reasoning_effort"] == "high"
+
+    # 2. alibaba Qwen: enable_thinking + thinking_budget
+    alibaba = _thinking_entry(
+        provider="alibaba",
+        model="qwen3-235b",
+        reasoning_options=(
+            {"type": "toggle"},
+            {"type": "budget_tokens", "min": 2048},
+        ),
+    )
+    alibaba_choices = {c.label: c for c in thinking_choices(alibaba)}
+    body_on = send(alibaba, alibaba_choices["thinking: on"])
+    assert body_on["enable_thinking"] is True and "thinking" not in body_on
+    body_off = send(alibaba, alibaba_choices["thinking: off"])
+    assert body_off["enable_thinking"] is False and "thinking" not in body_off
+    body_budget = send(alibaba, alibaba_choices["thinking: 4096 tokens"])
+    assert body_budget["thinking_budget"] == 4096
+
+    # 3. deepseek: thinking:{type:enabled|disabled} + reasoning_effort
+    deepseek = _thinking_entry(
+        provider="deepseek",
+        model="deepseek-reasoner",
+        reasoning_options=(
+            {"type": "toggle"},
+            {"type": "effort", "values": ["low", "high"]},
+        ),
+    )
+    deepseek_choices = {c.label: c for c in thinking_choices(deepseek)}
+    body_ds_on = send(deepseek, deepseek_choices["thinking: on"])
+    assert body_ds_on["thinking"] == {"type": "enabled"}
+    assert "enable_thinking" not in body_ds_on
+    body_ds_off = send(deepseek, deepseek_choices["thinking: off"])
+    assert body_ds_off["thinking"] == {"type": "disabled"}
+    assert send(deepseek, deepseek_choices["thinking: low"])["reasoning_effort"] == "low"
+
+    # 4. minimax: thinking:{type:adaptive|disabled} + reasoning_effort
+    minimax = _thinking_entry(
+        provider="minimax",
+        model="MiniMax-M3.1",
+        reasoning_options=(
+            {"type": "toggle"},
+            {"type": "effort", "values": ["medium", "high"]},
+        ),
+    )
+    minimax_choices = {c.label: c for c in thinking_choices(minimax)}
+    body_mm_on = send(minimax, minimax_choices["thinking: on"])
+    assert body_mm_on["thinking"] == {"type": "adaptive"}
+    assert "enable_thinking" not in body_mm_on
+    body_mm_off = send(minimax, minimax_choices["thinking: off"])
+    assert body_mm_off["thinking"] == {"type": "disabled"}
+    assert send(minimax, minimax_choices["thinking: high"])["reasoning_effort"] == "high"
+
+    # 5. moonshot kimi: reasoning always on, only reasoning_effort (no enable_thinking/thinking)
+    kimi = _thinking_entry(
+        provider="kimi",
+        model="kimi-k2.5",
+        reasoning_options=(
+            {"type": "toggle"},
+            {"type": "effort", "values": ["low", "high"]},
+        ),
+    )
+    kimi_choices = {c.label: c for c in thinking_choices(kimi)}
+    body_kimi_effort = send(kimi, kimi_choices["thinking: high"])
+    assert body_kimi_effort["reasoning_effort"] == "high"
+    body_kimi_toggle = send(kimi, kimi_choices["thinking: on"])
+    assert "enable_thinking" not in body_kimi_toggle
+    assert "thinking" not in body_kimi_toggle
+
+
+def test_fictional_enable_thinking_provider_added_by_mapping_data_only(
+    tmp_path, monkeypatch
+):
+    """Acceptance #1: onboarding a fictional provider purely by adding mapping data."""
+    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
+    fictional = _thinking_entry(
+        provider="fictional-qwen-cloud",
+        model="fq-1",
+        reasoning_options=({"type": "toggle"}, {"type": "budget_tokens", "min": 2048}),
+    )
+    toggle_on = ThinkingChoice(label="thinking: on", kind="toggle", enabled=True)
+    budget_choice = ThinkingChoice(
+        label="thinking: 4096 tokens", kind="budget", budget_tokens=4096
+    )
+
+    # Before adding mapping data: unmapped provider falls back to passthrough (zero vendor flags).
+    fake.responses.append(_openai_sse(_finish_chunks()))
+    adapter = model_adapter.build_adapter(fictional)
+    _run_all(adapter.stream([], [], "key-1", thinking=toggle_on))
+    unmapped_body = _openai_json(fake.requests[-1])
+    assert "enable_thinking" not in unmapped_body
+
+    # Add only mapping data (no code change) binding the fictional provider to enable_thinking.
+    custom_table = copy.deepcopy(model_adapter.load_thinking_mappings())
+    custom_table["providers"]["fictional-qwen-cloud"] = "enable_thinking"
+    monkeypatch.setattr(model_adapter, "_CACHED_THINKING_MAPPINGS", custom_table)
+
+    fake.responses.append(_openai_sse(_finish_chunks()))
+    fake.responses.append(_openai_sse(_finish_chunks()))
+    _run_all(adapter.stream([], [], "key-1", thinking=toggle_on))
+    _run_all(adapter.stream([], [], "key-1", thinking=budget_choice))
+    assert _openai_json(fake.requests[-2])["enable_thinking"] is True
+    assert _openai_json(fake.requests[-1])["thinking_budget"] == 4096
+
+
+def test_models_yaml_user_thinking_params_override_changes_wire_names(
+    tmp_path, monkeypatch
+):
+    """Acceptance #1: models.yaml thinking_params overrides change emitted parameter names."""
+    yaml_text = """\
+providers:
+  - id: zhipu
+    protocol: openai
+    base_url: https://open.bigmodel.cn/api/paas/v4
+    api_key: secret-1
+    thinking_params:
+      toggle:
+        param: custom_provider_thinking.state
+        "on": active
+        "off": inactive
+      effort: custom_provider_effort
+    models:
+      - id: glm-4.7
+        reasoning: true
+        reasoning_options:
+          - type: toggle
+          - type: effort
+            values: [low, high]
+      - id: glm-5.2
+        reasoning: true
+        reasoning_options:
+          - type: toggle
+        thinking_params:
+          toggle: model_level_thinking_flag
+"""
+    cfg_path = tmp_path / "models.yaml"
+    cfg_path.write_text(yaml_text, encoding="utf-8")
+    config = load_models_config(cfg_path)
+    glm47, glm52 = config.entries
+
+    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
+    fake.responses.extend(_openai_sse(_finish_chunks()) for _ in range(3))
+
+    adapter47 = model_adapter.build_adapter(glm47)
+    _run_all(
+        adapter47.stream(
+            [],
+            [],
+            "secret-1",
+            thinking=ThinkingChoice(label="thinking: on", kind="toggle", enabled=True),
+        )
+    )
+    _run_all(
+        adapter47.stream(
+            [],
+            [],
+            "secret-1",
+            thinking=ThinkingChoice(label="thinking: high", kind="effort", effort="high"),
+        )
+    )
+    adapter52 = model_adapter.build_adapter(glm52)
+    _run_all(
+        adapter52.stream(
+            [],
+            [],
+            "secret-1",
+            thinking=ThinkingChoice(label="thinking: on", kind="toggle", enabled=True),
+        )
+    )
+
+    body1 = _openai_json(fake.requests[0])
+    assert body1["custom_provider_thinking"] == {"state": "active"}
+    assert "thinking" not in body1
+    body2 = _openai_json(fake.requests[1])
+    assert body2["custom_provider_effort"] == "high"
+    assert "reasoning_effort" not in body2
+    body3 = _openai_json(fake.requests[2])
+    assert body3["model_level_thinking_flag"] is True
+    assert "custom_provider_thinking" not in body3
 
 
 def test_openai_explicit_thinking_overrides_luna_default(tmp_path, monkeypatch):
@@ -1369,3 +1729,208 @@ def test_session_passes_thinking_to_adapter_stream(tmp_path):
 async def _consume_turn(session: AgentSession) -> None:
     async for _event in session.run_turn("hi", "key-1"):
         pass
+
+
+# ---- neutral history and cross-model / cross-protocol switching ----------------
+
+
+def test_session_same_protocol_switch_preserves_full_context(
+    tmp_path, monkeypatch
+):
+    """Acceptance #3: switching models within the same protocol keeps user/assistant/tool turns."""
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes" / "secret.md").write_text("code=ORION", encoding="utf-8")
+
+    openai_http = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
+    # Turn 1 on model A: tool call Read("notes/secret.md") -> answer "Noted ORION."
+    openai_http.responses.append(
+        _openai_sse(
+            [
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_read_1",
+                                        "function": {
+                                            "name": "Read",
+                                            "arguments": '{"path":"notes/secret.md"}',
+                                        },
+                                    }
+                                ],
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ]
+                }
+            ]
+        )
+    )
+    openai_http.responses.append(_openai_sse(_finish_chunks("Noted ORION.")))
+    # Turn 2 on model B (same protocol): references prior turn
+    openai_http.responses.append(_openai_sse(_finish_chunks("The code was ORION.")))
+
+    model_a = _thinking_entry(provider="zhipu", model="glm-4.7")
+    model_b = _thinking_entry(provider="deepseek", model="deepseek-reasoner")
+    session = AgentSession(model_a, WorkspaceTools(tmp_path))
+
+    events1 = _collect(session, "Read notes/secret.md and remember the code", "key-a")
+    assert isinstance(events1[-1], TurnFinished)
+    assert events1[-1].reply == "Noted ORION."
+    assert session.history_len == 4
+
+    # Switch to model B with thinking toggle ON
+    toggle_on = ThinkingChoice(label="thinking: on", kind="toggle", enabled=True)
+    session.switch_model(model_b, thinking=toggle_on)
+    assert session.entry == model_b
+    assert session.thinking == toggle_on
+    assert session.history_len == 4
+
+    events2 = _collect(session, "What code did you just read?", "key-b")
+    assert isinstance(events2[-1], TurnFinished)
+    assert events2[-1].reply == "The code was ORION."
+    assert session.history_len == 6
+
+    third_req_body = _openai_json(openai_http.requests[2])
+    assert third_req_body["model"] == "deepseek-reasoner"
+    assert third_req_body["thinking"] == {"type": "enabled"}
+    sent_messages = third_req_body["messages"]
+    assert [m["role"] for m in sent_messages] == [
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+        "user",
+    ]
+    assert sent_messages[0]["content"] == "Read notes/secret.md and remember the code"
+    assert sent_messages[1]["tool_calls"][0]["id"] == "call_read_1"
+    assert "code=ORION" in sent_messages[2]["content"]
+    assert sent_messages[3]["content"] == "Noted ORION."
+    assert sent_messages[4]["content"] == "What code did you just read?"
+
+
+def test_session_cross_protocol_switch_with_thinking_and_tools(
+    tmp_path, monkeypatch
+):
+    """Acceptance #3: Anthropic (thinking + redacted_thinking + tool) -> OpenAI -> Anthropic."""
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes" / "a.md").write_text("alpha", encoding="utf-8")
+
+    openai_http = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
+    anthropic_http = FakeAnthropicHttp().install(monkeypatch, "_anthropic_sdk_client")
+
+    # Turn 1 on Anthropic: thinking + redacted_thinking + tool_use(Glob) -> tool_result -> text
+    turn1_round1 = [
+        _sse(
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "thinking", "thinking": ""},
+            }
+        ),
+        _sse(
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": "plan glob"},
+            }
+        ),
+        _sse(
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "signature_delta", "signature": "sig-anth-1"},
+            }
+        ),
+        _sse({"type": "content_block_stop", "index": 0}),
+        _sse(
+            {
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": {
+                    "type": "redacted_thinking",
+                    "data": "opaque-cipher-xyz",
+                },
+            }
+        ),
+        _sse({"type": "content_block_stop", "index": 1}),
+        _sse(
+            {
+                "type": "content_block_start",
+                "index": 2,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_glob_1",
+                    "name": "Glob",
+                    "input": {},
+                },
+            }
+        ),
+        _sse(
+            {
+                "type": "content_block_delta",
+                "index": 2,
+                "delta": {
+                    "type": "input_json_delta",
+                    "partial_json": '{"pattern":"notes/*.md"}',
+                },
+            }
+        ),
+        _sse({"type": "content_block_stop", "index": 2}),
+        _sse({"type": "message_stop"}),
+    ]
+    anthropic_http.responses.append(turn1_round1)
+    anthropic_http.responses.append(_anthropic_text_frames())  # replies "hi"
+
+    session = AgentSession(ANTHROPIC_ENTRY, WorkspaceTools(tmp_path))
+    events1 = _collect(session, "Find markdown files", "key-anth")
+    assert isinstance(events1[-1], TurnFinished)
+    assert events1[-1].reply == "hi"
+
+    # Switch from Anthropic to OpenAI: text and tool calls survive; thinking is omitted on wire.
+    session.switch_model(OPENAI_ENTRY)
+    openai_http.responses.append(_openai_sse(_finish_chunks("OpenAI follow-up answer")))
+    events2 = _collect(session, "Summarize what you found", "key-oa")
+    assert isinstance(events2[-1], TurnFinished)
+    assert events2[-1].reply == "OpenAI follow-up answer"
+
+    oa_messages = _openai_json(openai_http.requests[0])["messages"]
+    assert [m["role"] for m in oa_messages] == [
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+        "user",
+    ]
+    assert oa_messages[1]["tool_calls"][0]["id"] == "toolu_glob_1"
+    assert oa_messages[2]["tool_call_id"] == "toolu_glob_1"
+    assert "notes/a.md" in oa_messages[2]["content"]
+    assert oa_messages[3]["content"] == "hi"
+    assert oa_messages[4]["content"] == "Summarize what you found"
+
+    # Switch back to Anthropic: opaque thinking & redacted_thinking from Turn 1 remain intact.
+    session.switch_model(ANTHROPIC_ENTRY)
+    anthropic_http.responses.append(_anthropic_text_frames())
+    events3 = _collect(session, "Continue in Anthropic", "key-anth")
+    assert isinstance(events3[-1], TurnFinished)
+
+    anth_messages = json.loads(anthropic_http.requests[-1].content)["messages"]
+    first_assistant_blocks = anth_messages[1]["content"]
+    assert first_assistant_blocks[0] == {
+        "type": "thinking",
+        "thinking": "plan glob",
+        "signature": "sig-anth-1",
+    }
+    assert first_assistant_blocks[1] == {
+        "type": "redacted_thinking",
+        "data": "opaque-cipher-xyz",
+    }
+    assert first_assistant_blocks[2]["type"] == "tool_use"
+    assert anth_messages[3]["content"] == [{"type": "text", "text": "hi"}]
+    assert anth_messages[5]["content"] == [
+        {"type": "text", "text": "OpenAI follow-up answer"}
+    ]
+

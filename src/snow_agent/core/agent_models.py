@@ -65,6 +65,8 @@ class ModelEntry:
     api_key: str | None = None
     reasoning: bool = False
     reasoning_options: tuple[Mapping[str, Any], ...] = ()
+    thinking_params: Mapping[str, Any] | None = None
+    headers: Mapping[str, str] | None = None
 
     @property
     def display_provider(self) -> str:
@@ -108,7 +110,8 @@ def thinking_choices(entry: ModelEntry) -> list[ThinkingChoice]:
     The list is data-driven: every option shape the catalog records
     (``effort`` values, ``toggle``, ``budget_tokens`` with a minimum)
     becomes selectable choices; models without reasoning options select
-    nothing and send the provider's default behaviour.
+    nothing and send the provider's default behaviour. Malformed option
+    fields are ignored rather than crashing the caller.
     """
     out: list[ThinkingChoice] = []
     seen: set[tuple[Any, ...]] = set()
@@ -117,8 +120,11 @@ def thinking_choices(entry: ModelEntry) -> list[ThinkingChoice]:
             continue
         kind = option.get("type")
         if kind == "effort":
-            for value in option.get("values") or ():
-                if not isinstance(value, str) or not value:
+            raw_values = option.get("values")
+            if not isinstance(raw_values, (list, tuple)):
+                continue
+            for value in raw_values:
+                if not isinstance(value, str) or not value or _CONTROL_RE.search(value):
                     continue
                 if ("effort", value) in seen:
                     continue
@@ -138,7 +144,12 @@ def thinking_choices(entry: ModelEntry) -> list[ThinkingChoice]:
                 )
         elif kind == "budget_tokens":
             minimum = option.get("min")
-            minimum = minimum if isinstance(minimum, int) and minimum > 0 else 1024
+            valid_min = (
+                isinstance(minimum, int)
+                and not isinstance(minimum, bool)
+                and 0 < minimum <= 16384
+            )
+            minimum = minimum if valid_min else 1024
             levels = sorted(
                 {level for level in (*_BUDGET_LEVELS, minimum) if minimum <= level <= 16384}
             )
@@ -170,6 +181,9 @@ def load_models_config(path: str | Path | None = None) -> ModelsConfig:
             "model_config_missing",
             f"No model configuration file found at {config_path}.",
             next_steps=(
+                "Run 'snow-agent agent providers' and"
+                " 'snow-agent agent setup --provider ID --api-key-stdin'"
+                " to configure a provider non-interactively.",
                 f"Create {config_path} with a top-level 'models' or 'providers' list,"
                 " or pass --config PATH pointing at an existing models.yaml file.",
             ),
@@ -582,6 +596,16 @@ def _parse_entry(
             field="protocol",
         )
     _require_base_url(values["base_url"], config_path, f"Entry {index} ({entry_id!r})")
+    where = f"entry {index} ({entry_id!r})"
+    reasoning, options = _parse_reasoning_fields(
+        raw, config_path, where, entry_index=index, entry_id=entry_id
+    )
+    thinking_params = _parse_thinking_params(
+        raw, config_path, where, entry_index=index, entry_id=entry_id
+    )
+    headers = _parse_headers(
+        raw, config_path, where, entry_index=index, entry_id=entry_id
+    )
     return ModelEntry(
         id=entry_id,
         provider=values["provider"],
@@ -589,6 +613,10 @@ def _parse_entry(
         base_url=values["base_url"],
         model=values["model"],
         api_key_path=_resolve_key_path(config_path, values["api_key_file"]),
+        reasoning=reasoning,
+        reasoning_options=options,
+        thinking_params=thinking_params,
+        headers=headers,
     )
 
 
@@ -714,6 +742,13 @@ def _parse_provider(
             provider_index=index,
             field="models",
         )
+    provider_where = f"provider {index} ({provider_id!r})"
+    provider_thinking = _parse_thinking_params(
+        raw, config_path, provider_where, provider_index=index
+    )
+    provider_headers = _parse_headers(
+        raw, config_path, provider_where, provider_index=index
+    )
     entries: list[ModelEntry] = []
     seen_model_ids: set[str] = set()
     for model_index, model_raw in enumerate(models):
@@ -753,6 +788,10 @@ def _parse_provider(
                 api_key=inline_key,
                 reasoning=model_values["reasoning"],
                 reasoning_options=model_values["reasoning_options"],
+                thinking_params=_merge_thinking_params(
+                    provider_thinking, model_values["thinking_params"]
+                ),
+                headers=_merge_headers(provider_headers, model_values["headers"]),
             )
         )
     return entries
@@ -798,16 +837,51 @@ def _parse_provider_model(
             model_index=model_index,
             field="name",
         )
+    where = f"model {model_id!r} in provider {provider_id!r}"
+    reasoning, options = _parse_reasoning_fields(
+        raw,
+        config_path,
+        where,
+        provider_index=provider_index,
+        model_index=model_index,
+    )
+    thinking_params = _parse_thinking_params(
+        raw,
+        config_path,
+        where,
+        provider_index=provider_index,
+        model_index=model_index,
+    )
+    headers = _parse_headers(
+        raw,
+        config_path,
+        where,
+        provider_index=provider_index,
+        model_index=model_index,
+    )
+    return f"{provider_id}/{model_id}", {
+        "id": model_id,
+        "reasoning": reasoning,
+        "reasoning_options": options,
+        "thinking_params": thinking_params,
+        "headers": headers,
+    }
+
+
+def _parse_reasoning_fields(
+    raw: Mapping[str, Any],
+    config_path: Path,
+    where: str,
+    **details: Any,
+) -> tuple[bool, tuple[Mapping[str, Any], ...]]:
     reasoning = raw.get("reasoning", False)
     if not isinstance(reasoning, bool):
         raise _invalid(
             config_path,
-            f"The 'reasoning' flag of model {model_id!r} in provider {provider_id!r} in"
-            f" {config_path} must be a boolean.",
+            f"The 'reasoning' flag of {where} in {config_path} must be a boolean.",
             "Set 'reasoning' to true or false, or remove the field.",
-            provider_index=provider_index,
-            model_index=model_index,
             field="reasoning",
+            **details,
         )
     options = raw.get("reasoning_options")
     if options is not None:
@@ -816,21 +890,226 @@ def _parse_provider_model(
         ):
             raise _invalid(
                 config_path,
-                f"The 'reasoning_options' of model {model_id!r} in provider"
-                f" {provider_id!r} in {config_path} must be a list of mappings.",
+                f"The 'reasoning_options' of {where} in {config_path} must be a list of mappings.",
                 "Copy the reasoning options from the provider catalog, or remove the field.",
-                provider_index=provider_index,
-                model_index=model_index,
                 field="reasoning_options",
+                **details,
             )
         options = tuple(options)
     else:
         options = ()
-    return f"{provider_id}/{model_id}", {
-        "id": model_id,
-        "reasoning": reasoning,
-        "reasoning_options": options,
-    }
+    return reasoning, options
+
+
+_THINKING_PARAM_KEYS = frozenset({"mode", "effort", "toggle", "budget", "budget_tokens"})
+
+
+def _parse_thinking_params(
+    raw: Mapping[str, Any],
+    config_path: Path,
+    where: str,
+    **details: Any,
+) -> dict[str, Any] | None:
+    """Validate an optional ``thinking_params`` mapping or mode name."""
+    if "thinking_params" not in raw or raw.get("thinking_params") is None:
+        return None
+    value = raw.get("thinking_params")
+    if isinstance(value, str):
+        if not value or _CONTROL_RE.search(value):
+            raise _invalid(
+                config_path,
+                f"The 'thinking_params' of {where} in {config_path} must be a"
+                " non-empty mode name or a mapping.",
+                "Set 'thinking_params' to a mode name (e.g. 'thinking_type' or"
+                " 'enable_thinking') or a mapping of kind overrides.",
+                field="thinking_params",
+                **details,
+            )
+        return {"mode": value}
+    if not isinstance(value, dict):
+        raise _invalid(
+            config_path,
+            f"The 'thinking_params' of {where} in {config_path} must be a mapping"
+            " or mode name.",
+            "Write 'thinking_params' as a mapping of 'mode', 'effort', 'toggle'"
+            " or 'budget' rules.",
+            field="thinking_params",
+            **details,
+        )
+    unknown = set(value) - _THINKING_PARAM_KEYS
+    if unknown:
+        bad = ", ".join(sorted(str(k) for k in unknown))
+        raise _invalid(
+            config_path,
+            f"The 'thinking_params' of {where} in {config_path} contains unknown"
+            f" keys: {bad}.",
+            "Use only 'mode', 'effort', 'toggle' and 'budget' inside 'thinking_params'.",
+            field="thinking_params",
+            **details,
+        )
+    out: dict[str, Any] = {}
+    if "mode" in value and value["mode"] is not None:
+        mode = value["mode"]
+        if not isinstance(mode, str) or not mode or _CONTROL_RE.search(mode):
+            raise _invalid(
+                config_path,
+                f"The 'thinking_params.mode' of {where} in {config_path} must be a"
+                " non-empty string.",
+                "Set 'mode' to a built-in translation mode name, or remove it.",
+                field="thinking_params",
+                **details,
+            )
+        out["mode"] = mode
+    for key in ("effort", "toggle", "budget", "budget_tokens"):
+        if key not in value:
+            continue
+        target_key = "budget" if key == "budget_tokens" else key
+        rule = value[key]
+        out[target_key] = _validate_thinking_rule(
+            rule, target_key, config_path, where, **details
+        )
+    return out
+
+
+def _validate_thinking_rule(
+    rule: Any,
+    kind: str,
+    config_path: Path,
+    where: str,
+    **details: Any,
+) -> Any:
+    if rule is None or rule is False:
+        return None
+    if isinstance(rule, str):
+        if not rule or _CONTROL_RE.search(rule):
+            raise _invalid(
+                config_path,
+                f"The 'thinking_params.{kind}' of {where} in {config_path} must be a"
+                " non-empty parameter name.",
+                f"Set 'thinking_params.{kind}' to a parameter name or rule mapping.",
+                field="thinking_params",
+                **details,
+            )
+        return {"param": rule}
+    if isinstance(rule, dict):
+        param = rule.get("param")
+        if param is not None and (
+            not isinstance(param, str) or not param or _CONTROL_RE.search(param)
+        ):
+            raise _invalid(
+                config_path,
+                f"The 'thinking_params.{kind}.param' of {where} in {config_path} must"
+                " be a non-empty parameter name.",
+                f"Set 'thinking_params.{kind}.param' to a valid parameter path.",
+                field="thinking_params",
+                **details,
+            )
+        if param is None and kind != "toggle" and not isinstance(rule.get("template"), dict):
+            raise _invalid(
+                config_path,
+                f"The 'thinking_params.{kind}' mapping of {where} in {config_path}"
+                " must specify 'param' or 'template'.",
+                f"Add 'param: <name>' to 'thinking_params.{kind}'.",
+                field="thinking_params",
+                **details,
+            )
+        if (
+            param is None
+            and kind == "toggle"
+            and "on" not in rule
+            and "off" not in rule
+            and True not in rule
+            and False not in rule
+        ):
+            raise _invalid(
+                config_path,
+                f"The 'thinking_params.toggle' mapping of {where} in {config_path}"
+                " must specify 'param' or 'on'/'off' payloads.",
+                "Add 'param: <name>' or 'on'/'off' mappings to 'thinking_params.toggle'.",
+                field="thinking_params",
+                **details,
+            )
+        normalized = dict(rule)
+        if True in normalized and "on" not in normalized:
+            normalized["on"] = normalized.pop(True)
+        if False in normalized and "off" not in normalized:
+            normalized["off"] = normalized.pop(False)
+        return normalized
+    raise _invalid(
+        config_path,
+        f"The 'thinking_params.{kind}' of {where} in {config_path} must be a"
+        " string parameter name, a mapping or null.",
+        f"Set 'thinking_params.{kind}' to a parameter name or rule mapping.",
+        field="thinking_params",
+        **details,
+    )
+
+
+def _merge_thinking_params(
+    base: Mapping[str, Any] | None,
+    override: Mapping[str, Any] | None,
+) -> Mapping[str, Any] | None:
+    if base is None:
+        return override
+    if override is None:
+        return base
+    merged = dict(base)
+    merged.update(override)
+    return merged
+
+
+def _parse_headers(
+    raw: Mapping[str, Any],
+    config_path: Path,
+    where: str,
+    **details: Any,
+) -> dict[str, str] | None:
+    """Validate an optional ``headers`` mapping of custom HTTP headers."""
+    if "headers" not in raw or raw.get("headers") is None:
+        return None
+    headers = raw.get("headers")
+    if not isinstance(headers, dict):
+        raise _invalid(
+            config_path,
+            f"The 'headers' of {where} in {config_path} must be a YAML mapping"
+            " of header names to string values.",
+            "Write 'headers' as a mapping, e.g. 'anthropic-version: \"2023-06-01\"'.",
+            field="headers",
+            **details,
+        )
+    out: dict[str, str] = {}
+    for key, val in headers.items():
+        if (
+            not isinstance(key, str)
+            or not key.strip()
+            or _CONTROL_RE.search(key)
+            or not isinstance(val, str)
+            or not val
+            or _CONTROL_RE.search(val)
+        ):
+            raise _invalid(
+                config_path,
+                f"Every entry in 'headers' of {where} in {config_path} must map a"
+                " non-empty header name to a single-line string value.",
+                "Use plain single-line strings for header names and values.",
+                field="headers",
+                **details,
+            )
+        out[key.strip()] = val
+    return out
+
+
+def _merge_headers(
+    base: Mapping[str, str] | None,
+    override: Mapping[str, str] | None,
+) -> Mapping[str, str] | None:
+    if base is None:
+        return override
+    if override is None:
+        return base
+    merged = dict(base)
+    merged.update(override)
+    return merged
 
 
 def _require_base_url(value: str, config_path: Path, where: str) -> None:

@@ -685,3 +685,75 @@ def test_save_provider_drops_dangling_default_without_suggestion(tmp_path: Path)
     assert config.default_id is None
     # The first entry becomes the implicit default.
     assert select_model(config).id == "zhipu/glm-5"
+
+
+def test_thinking_params_and_headers_parsed_and_merged(tmp_path: Path) -> None:
+    yaml_text = """\
+models:
+  - id: custom-flat
+    provider: custom
+    protocol: anthropic
+    base_url: https://api.example.com/anthropic
+    model: claude-custom
+    api_key_file: k.env
+    thinking_params: enable_thinking
+    headers:
+      x-api-key: "{api_key}"
+      anthropic-version: "2023-06-01"
+providers:
+  - id: zhipu
+    protocol: openai
+    base_url: https://open.bigmodel.cn/api/paas/v4
+    api_key: secret-1
+    thinking_params:
+      toggle: provider_toggle
+      effort: provider_effort
+    headers:
+      X-Provider: zhipu
+      X-Shared: from-provider
+    models:
+      - id: glm-4.7
+      - id: glm-5.2
+        thinking_params:
+          toggle: model_toggle
+        headers:
+          X-Shared: from-model
+"""
+    config = load_models_config(_write_config(tmp_path, yaml_text))
+    flat, glm47, glm52 = config.entries
+    assert flat.thinking_params == {"mode": "enable_thinking"}
+    assert flat.headers == {"x-api-key": "{api_key}", "anthropic-version": "2023-06-01"}
+    assert glm47.thinking_params == {
+        "toggle": {"param": "provider_toggle"},
+        "effort": {"param": "provider_effort"},
+    }
+    assert glm47.headers == {"X-Provider": "zhipu", "X-Shared": "from-provider"}
+    assert glm52.thinking_params == {
+        "toggle": {"param": "model_toggle"},
+        "effort": {"param": "provider_effort"},
+    }
+    assert glm52.headers == {"X-Provider": "zhipu", "X-Shared": "from-model"}
+
+
+def test_thinking_choices_tolerates_malformed_option_shapes() -> None:
+    entry = ModelEntry(
+        id="m",
+        provider="p",
+        protocol="openai",
+        base_url="https://api.example.com/v1",
+        model="m",
+        api_key_path=Path("/cfg/k.env"),
+        reasoning=True,
+        reasoning_options=(
+            {"type": "effort", "values": 123},  # non-iterable int
+            {"type": "effort", "values": "high"},  # string instead of list
+            {"type": "effort", "values": [None, "", "bad\nctrl", "medium"]},
+            {"type": "budget_tokens", "min": True},  # bool is int subclass
+            {"type": "budget_tokens", "min": 999999},  # above cap
+        ),
+    )
+    choices = thinking_choices(entry)
+    assert [c.label for c in choices if c.kind == "effort"] == ["thinking: medium"]
+    valid_budgets = (1024, 2048, 4096, 8192, 16384)
+    assert all(c.budget_tokens in valid_budgets for c in choices if c.kind == "budget")
+

@@ -38,11 +38,16 @@ class FakeTuiSession:
 
     def __init__(self, entry: ModelEntry, turns: list[list[Any]]) -> None:
         self.entry = entry
+        self.thinking: Any = None
         self.turns = [list(turn) for turn in turns]
         self.turn_texts: list[str] = []
         self.cancel_requested = False
         self._cancel_event = asyncio.Event()
         self.running = False
+
+    def switch_model(self, entry: ModelEntry, *, thinking: Any = None) -> None:
+        self.entry = entry
+        self.thinking = thinking
 
     async def run_turn(self, user_text: str, api_key: str) -> Any:
         self.running = True
@@ -255,11 +260,18 @@ def test_cancel_re_enables_input_and_session_is_reused(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
-def test_model_switch_while_idle_starts_new_conversation(tmp_path: Path) -> None:
+def test_model_switch_while_idle_keeps_conversation(tmp_path: Path) -> None:
     first, second = make_entries(tmp_path)
+    shared_session = FakeTuiSession(
+        first,
+        [
+            [TurnFinished("answer one", ())],
+            [TurnFinished("answer two quoting answer one", ())],
+        ],
+    )
     sessions = {
-        first.id: FakeTuiSession(first, [[TurnFinished("answer one", ())]]),
-        second.id: FakeTuiSession(second, []),
+        first.id: shared_session,
+        second.id: shared_session,
     }
     app = make_app(tmp_path, sessions, first, second)
 
@@ -274,16 +286,22 @@ def test_model_switch_while_idle_starts_new_conversation(tmp_path: Path) -> None
             select = app.query_one("#model-select", Select)
             select.value = second.id  # switch while idle
             await wait_until(lambda: app.current_entry.id == second.id, pilot)
-            assert app.session is sessions[second.id]
+            assert app.session is shared_session
+            assert shared_session.entry == second
             header = str(app.query_one("#header", Static).content)
             assert "MiniMax-M3.1-flash" in header and "minimax" in header
-            # The old conversation is gone: no stale assistant answer remains.
-            assert not any("answer one" in m.source for m in app.query(Markdown))
-            assert any(
-                "new conversation started" in text for text in static_texts(app, ".note")
-            )
-            # The old session received no further turns.
-            assert sessions[first.id].turn_texts == ["first turn"]
+            # The prior conversation remains on screen and no 'new conversation' notice appears.
+            assert any("answer one" in m.source for m in app.query(Markdown))
+            notes = static_texts(app, ".note")
+            assert any("Switched to MiniMax-M3.1-flash." in text for text in notes)
+            assert not any("new conversation" in text for text in notes)
+
+            # Follow-up turn continues the same session.
+            app.query_one("#input", TextArea).text = "follow-up after switch"
+            await pilot.press("ctrl+j")
+            await wait_until(lambda: not app.turn_running, pilot)
+            assert shared_session.turn_texts == ["first turn", "follow-up after switch"]
+            assert any("answer two quoting answer one" in m.source for m in app.query(Markdown))
 
     asyncio.run(scenario())
 
@@ -461,10 +479,13 @@ def test_model_picker_groups_by_provider_and_switches(tmp_path: Path) -> None:
             assert app.current_thinking.effort == "high"
             header = str(app.query_one("#header", Static).content)
             assert "thinking: high" in header
-            assert app.session is sessions[second.id]
+            assert app.session is sessions[first.id]
+            assert app.session.entry == second
+            notes = static_texts(app, ".note")
             assert any(
-                "new conversation started" in text for text in static_texts(app, ".note")
+                "Switched to zhipu/glm-4.7 (thinking: high)." in text for text in notes
             )
+            assert not any("new conversation" in text for text in notes)
 
     asyncio.run(scenario())
 
@@ -722,3 +743,126 @@ def test_setup_wizard_catalog_failure_shows_retry(tmp_path: Path) -> None:
 
 async def _unused_lister(**kwargs: Any) -> list[Any]:
     return []
+
+
+def test_setup_wizard_and_model_picker_tolerate_corrupted_catalog(
+    tmp_path: Path,
+) -> None:
+    """Acceptance #4: wizard and /model work when catalog has missing/corrupted fields."""
+    from snow_agent.core.agent_models import load_models_config
+    from snow_agent.core.provider_catalog import ProviderCatalog
+    from snow_agent.core.provider_models import DiscoveredModel
+
+    corrupted_catalog = ProviderCatalog(
+        {
+            "broken/id": {"name": "Broken", "api": "https://api.example.com/v1"},
+            "bad-url": {"name": "Bad URL", "api": "ftp://nope"},
+            "zhipu": {
+                "name": ["Not a string"],  # degrades to 'zhipu'
+                "api": "https://open.bigmodel.cn/api/paas/v4",
+                "env": 12345,
+                "models": {
+                    "glm-degraded": {
+                        "name": {"bad": 1},
+                        "reasoning": True,
+                        "reasoning_options": [
+                            {"type": "effort", "values": 999},  # bad type
+                            {"type": "unknown_kind"},
+                        ],
+                    },
+                    "glm-healthy": {
+                        "name": "GLM Healthy",
+                        "reasoning": True,
+                        "reasoning_options": [
+                            {"type": "effort", "values": ["low", "high"]}
+                        ],
+                    },
+                },
+            },
+        }
+    )
+
+    config_path = tmp_path / "cfg" / "models.yaml"
+
+    async def lister(**kwargs: Any) -> list[DiscoveredModel]:
+        catalog_models = kwargs.get("catalog_models") or ()
+        return [
+            DiscoveredModel(
+                id=m.id,
+                name=m.name,
+                reasoning=m.reasoning,
+                reasoning_options=m.reasoning_options,
+                source="catalog",
+            )
+            for m in catalog_models
+        ]
+
+    wizard = tui.ProviderSetupApp(
+        config_path=config_path,
+        catalog_loader=lambda: corrupted_catalog,
+        model_lister=lister,
+        saver=tui._default_provider_saver,
+    )
+
+    async def run_wizard() -> None:
+        async with wizard.run_test() as pilot:
+            from textual.widgets import Button, Input, OptionList
+
+            await wait_until(lambda: bool(wizard.query("#provider-list")), pilot)
+            picker = wizard.query_one("#provider-list", OptionList)
+            option_ids = [opt.id for opt in picker.options]
+            # Broken providers were skipped; zhipu survived with degraded name.
+            assert option_ids == ["__custom__", "zhipu"]
+            picker.highlighted = 1
+            await focus_and_enter(pilot, picker)
+            await wait_until(lambda: bool(wizard.query("#api-key")), pilot)
+            wizard.query_one("#api-key", Input).value = "wizard-key-corrupt"
+            await press_button(wizard, "fetch-models")
+            await wait_until(lambda: bool(wizard.query("#model-list")), pilot)
+            models_list = wizard.query_one("#model-list", OptionList)
+            prompts = [str(opt.prompt) for opt in models_list.options]
+            # glm-degraded degraded to no-thinking; glm-healthy kept thinking.
+            assert prompts == ["glm-degraded", "glm-healthy  · thinking"]
+            models_list.highlighted = 0
+            await focus_and_enter(pilot, models_list)
+            save = wizard.query_one("#save-provider", Button)
+            await wait_until(lambda: not save.disabled, pilot)
+            await press_button(wizard, "save-provider")
+            await wait_until(lambda: wizard.result is not None, pilot)
+
+    asyncio.run(run_wizard())
+    config = load_models_config(config_path)
+    assert [e.id for e in config.entries] == ["zhipu/glm-degraded", "zhipu/glm-healthy"]
+    assert config.entries[0].reasoning is False
+    assert config.entries[0].reasoning_options == ()
+
+    # Now drive AgentTuiApp /model on the saved entries: switching to degraded
+    # model skips thinking picker and does not crash.
+    degraded_entry, healthy_entry = config.entries
+    session = FakeTuiSession(healthy_entry, [])
+    chat_app = tui.AgentTuiApp(
+        entries=config.entries,
+        entry=healthy_entry,
+        tools=WorkspaceTools(tmp_path),
+        workspace=tmp_path,
+        session_factory=lambda entry, tools, thinking=None: session,
+    )
+
+    async def run_chat() -> None:
+        async with chat_app.run_test() as pilot:
+            await pilot.pause()
+            picker = await open_model_picker(pilot, chat_app)
+            idx = next(
+                i
+                for i, opt in enumerate(picker.options)
+                if opt.id == "zhipu/glm-degraded"
+            )
+            picker.highlighted = idx
+            await focus_and_enter(pilot, picker)
+            await wait_until(
+                lambda: chat_app.current_entry.id == "zhipu/glm-degraded", pilot
+            )
+            assert chat_app.current_thinking is None
+
+    asyncio.run(run_chat())
+

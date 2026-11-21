@@ -7,10 +7,10 @@ streams the model's answer into a Markdown widget, shows tool activity lines,
 and reports the files a turn created. One turn runs at a time; ctrl+j sends
 the input, ctrl+c cancels a running turn (or quits when idle). Follow-up
 turns reuse the same session; switching models - via the header select or
-``/model`` - opens a new conversation and never replays the old provider's
-history. ``/model`` additionally picks a thinking intensity built from the
-model's reasoning options. Unrecognised slash input is sent to the model as
-regular text.
+``/model`` - keeps the conversation history and continues the active session
+on the new model. ``/model`` additionally picks a thinking intensity built
+from the model's reasoning options. Unrecognised slash input is sent to the
+model as regular text.
 
 When no model configuration exists yet, the guided
 :class:`ProviderSetupApp` runs first: it loads the models.dev provider
@@ -694,11 +694,16 @@ def _load_app_classes() -> None:
             )
 
         def _switch_entry(self, entry: Any, thinking: Any) -> None:
-            """Rebuild the session for ``entry`` with ``thinking``; new conversation."""
+            """Switch the active session to ``entry`` with ``thinking``, keeping history."""
             if entry.id == self._entry.id and thinking == self._thinking:
                 return
             try:
-                session = self._session_factory(entry, self._tools, thinking)
+                switch = getattr(self._session, "switch_model", None)
+                if callable(switch):
+                    switch(entry, thinking=thinking)
+                    session = self._session
+                else:
+                    session = self._session_factory(entry, self._tools, thinking)
             except SnowError as err:
                 self._post_line(
                     f"Switch to {entry.id} failed ({err.code});"
@@ -716,13 +721,12 @@ def _load_app_classes() -> None:
             self._entry = entry
             self._thinking = thinking
             self._session = session
-            self._conversation.remove_children()
             self._activity.clear()
             self._revert_select()
             self._update_header()
-            note = f"Switched to {entry.id}; new conversation started."
+            note = f"Switched to {entry.id}."
             if thinking is not None:
-                note = f"Switched to {entry.id} ({thinking.label}); new conversation started."
+                note = f"Switched to {entry.id} ({thinking.label})."
             self._post_line(note, "note")
 
         def _revert_select(self) -> None:

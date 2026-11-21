@@ -219,3 +219,162 @@ def test_force_refetch_even_when_fresh(snow_config: Path) -> None:
     load_catalog(fetch=counter)
     load_catalog(fetch=counter, force=True)
     assert counter.calls == 2
+
+
+# ---- fault tolerance & degradation (Acceptance #4) ------------------------------
+
+
+def test_fault_tolerant_catalog_skips_broken_providers_and_degrades_models() -> None:
+    """Acceptance #4: missing fields, bad types and unknown structures degrade safely."""
+    import io
+    import logging
+
+    from snow_agent.core.agent_models import ModelEntry, thinking_choices
+
+    logger = logging.getLogger("snow_agent")
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    logger.addHandler(handler)
+    old_level = logger.level
+    logger.setLevel(logging.INFO)
+    try:
+        corrupted_doc: dict[str, Any] = {
+            # Broken provider records (must be skipped, never crash)
+            "bad/slug": {"name": "Bad Slug", "api": "https://api.example.com/v1"},
+            "non-mapping-provider": ["not", "a", "dict"],
+            "bad-url-provider": {"name": "Bad URL", "api": "not-a-valid-url"},
+            "http-remote-provider": {"name": "Plain HTTP", "api": "http://api.example.com/v1"},
+            "malformed-ipv6-provider": {"name": "Bad IPv6", "api": "https://[::1"},
+            # Provider with degraded optional fields + mixed valid/corrupted models
+            "zhipu": {
+                "name": {"nested": "not a string"},  # degrades to 'zhipu'
+                "api": "https://open.bigmodel.cn/api/paas/v4",
+                "env": [123, None, "ZHIPUAI_API_KEY"],
+                "doc": 99999,  # degrades to None
+                "models": {
+                    # 1. Non-mapping model record -> degrades to metadata-free, still selectable
+                    "glm-corrupted-record": "not-a-dict",
+                    # 2. String reasoning="false" (truthy in Python!) -> degrades to False
+                    "glm-bad-reasoning-type": {
+                        "name": ["bad-name-type"],
+                        "reasoning": "false",
+                        "reasoning_options": [{"type": "toggle"}],
+                        "tool_call": "yes",
+                        "limit": {"context": True},  # bool is subclass of int!
+                        "status": 404,
+                    },
+                    # 3. Corrupted reasoning_options -> degrades to reasoning=False, options=()
+                    "glm-bad-options": {
+                        "name": "GLM Bad Options",
+                        "reasoning": True,
+                        "reasoning_options": [
+                            "not-a-dict",
+                            {"type": "unknown_future_mode", "payload": 1},
+                            {"type": "effort", "values": 12345},
+                            {"type": "effort", "values": [None, "", "bad\nval"]},
+                            {"type": "budget_tokens", "min": True},
+                            {"type": "budget_tokens", "min": -500},
+                        ],
+                    },
+                    # 4. Partially corrupted reasoning_options -> valid option survives
+                    "glm-partial-options": {
+                        "name": "GLM Partial",
+                        "reasoning": True,
+                        "reasoning_options": [
+                            {"type": "unknown_kind"},
+                            {"type": "effort", "values": [123, "low", "high"]},
+                        ],
+                    },
+                    # 5. Model with control character in id -> skipped
+                    "bad\nid": {"name": "Bad ID"},
+                },
+            },
+            # Provider where 'models' was changed to a list structure
+            "deepseek": {
+                "name": "DeepSeek",
+                "api": "https://api.deepseek.com",
+                "models": [
+                    {"id": "deepseek-chat", "reasoning": False},
+                    "deepseek-raw-string-entry",
+                    12345,
+                ],
+            },
+            # Provider where 'models' is an int
+            "alibaba": {
+                "name": "Alibaba",
+                "api": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                "models": 42,
+            },
+        }
+
+        catalog = ProviderCatalog(corrupted_doc)
+        providers = catalog.providers()
+        assert [p.id for p in providers] == ["alibaba", "deepseek", "zhipu"]
+
+        zhipu_p = catalog.provider("zhipu")
+        assert zhipu_p is not None
+        assert zhipu_p.name == "zhipu"  # degraded from dict
+        assert zhipu_p.env_var == "ZHIPUAI_API_KEY"
+        assert zhipu_p.doc_url is None
+        assert catalog.provider("bad-url-provider") is None
+        assert catalog.provider("non-mapping-provider") is None
+
+        zhipu_models = {m.id: m for m in catalog.models_for("zhipu")}
+        assert set(zhipu_models) == {
+            "glm-corrupted-record",
+            "glm-bad-reasoning-type",
+            "glm-bad-options",
+            "glm-partial-options",
+        }
+        # Degraded models remain selectable with reasoning=False and empty options
+        for degraded_id in (
+            "glm-corrupted-record",
+            "glm-bad-reasoning-type",
+            "glm-bad-options",
+        ):
+            m = zhipu_models[degraded_id]
+            assert m.reasoning is False
+            assert m.reasoning_options == ()
+            assert m.context_length is None
+            assert m.tool_call is False
+
+        partial = zhipu_models["glm-partial-options"]
+        assert partial.reasoning is True
+        assert partial.reasoning_options == (
+            {"type": "effort", "values": ["low", "high"]},
+        )
+
+        # Verify thinking_choices works without crashing on every resulting model
+        for m in zhipu_models.values():
+            entry = ModelEntry(
+                id=f"zhipu/{m.id}",
+                provider="zhipu",
+                protocol="openai",
+                base_url="https://open.bigmodel.cn/api/paas/v4",
+                model=m.id,
+                api_key_path=Path("/cfg/k.env"),
+                reasoning=m.reasoning,
+                reasoning_options=m.reasoning_options,
+            )
+            choices = thinking_choices(entry)
+            if m.id == "glm-partial-options":
+                assert [c.effort for c in choices] == ["low", "high"]
+            else:
+                assert choices == []
+
+        ds_models = {m.id: m for m in catalog.models_for("deepseek")}
+        assert set(ds_models) == {"deepseek-chat", "deepseek-raw-string-entry"}
+        assert ds_models["deepseek-raw-string-entry"].reasoning is False
+
+        assert catalog.models_for("alibaba") == []
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+
+    logs = stream.getvalue()
+    assert "provider_catalog_provider_skipped" in logs
+    assert "provider_catalog_provider_degraded" in logs
+    assert "provider_catalog_model_degraded" in logs
+    assert "provider_catalog_models_invalid" in logs
+
