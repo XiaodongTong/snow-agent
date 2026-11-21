@@ -104,7 +104,7 @@ def test_rpc_submit_show_route_over_http(rpc: loop.Harness, tmp_path: Path) -> N
     plan = "实现方案：新增 src/feature.py，包含中文注释与验收说明"
     result = rpc_call("submit", {"cwd": str(repo), "agent": "codex", "task_text": plan})
     assert result["state"] == "queued"
-    assert result["workflow"] == "code-change"
+    assert result["workflow"] == "coding"
     task_id = result["task_id"]
 
     # the plan travels as UTF-8 data and lands byte-exact in the snapshot

@@ -265,7 +265,7 @@ def happy_path(harness: JsonlAgentHarness, tmp_path: Path) -> None:
     result = harness.submit(repo)
     task_id = result["task_id"]
     assert result["state"] == "queued"
-    assert result["workflow"] == "code-change"
+    assert result["workflow"] == "coding"
 
     final = harness.wait_for(task_id, "completed")
     head = git("rev-parse", "HEAD", cwd=repo)

@@ -160,8 +160,8 @@ snow-agent delegate submit --host main --cwd /workspace/repo --agent codex \
 ```
 
 - `--cwd` 是**执行设备上**的项目根目录，按执行端真实路径规范化后作为队列边界；项目可以是单仓库或多独立仓工作区。
-- `--workflow` 选择委派流程，可省略，默认 `code-change`。两个值都作用于已交付的全部目标（codex、opencode、claude-code、antigravity、zcode、cursor）。
-  - `code-change`：现有代码变更闭环。要求干净工作区；Agent 实现并自测后，Snow 进入提交阶段并创建受控 git commit。
+- `--workflow` 选择委派流程，可省略，默认 `coding`（兼容旧名 `code-change`，持久层与展示统一归一为 `coding`）。两个值都作用于已交付的全部目标（codex、opencode、claude-code、antigravity、zcode、cursor）。
+  - `coding`：代码变更闭环。preflight 若发现受管仓库（含嵌套仓库）已有未提交改动（例如刚写好的方案文档），先启动独立轮次让该任务的 Agent 将既有改动原样提交（Snow 校验提交树与分支祖先关系并记录到 `preflight_commits`；最多尝试 2 轮，仍未干净才进入 `worktree_not_clean` 阻塞，改动被篡改则以 `pending_commit_mismatch` 阻塞）；工作区干净后冻结基线，Agent 在独立新会话中实现并自测，Snow 进入提交阶段并创建受控 git commit。
   - `free`：只委派。把 `--task` 或 `--file` 的提示词交给所选 Agent 并运行。不要求干净工作区，不进入提交阶段，不创建 git commit。提示词若要求写出报告文件，该文件是调用方要的产物，不是 Snow 受控提交。
   - 其他值返回 `unsupported_workflow`。
 - `--idempotency-key` 在执行端去重：同键同输入返回原任务，同键不同输入返回 `idempotency_conflict`。跨设备重试（连接断开、响应丢失）自动复用同一请求标识，不会创建第二个任务。
@@ -199,11 +199,12 @@ snow-agent task show t-0000000000000000 --json     # 单任务全景
 | 字段 | 含义 |
 | --- | --- |
 | `state` | `queued` / `running` / `blocked` / `unknown` / `completed` / `cancelled` |
-| `stage` | `code-change`：`preflight` → `implement` → `commit` → `finalize`。`free`：`preflight` → `implement` → `finalize`，不进入 `commit` |
+| `stage` | `coding`：`preflight` → `implement` → `commit` → `finalize`。`free`：`preflight` → `implement` → `finalize`，不进入 `commit` |
 | `queue_position` / `blocked_by` | 项目内排队位置 / 挡住本任务的更早任务 |
 | `session` | 原生 Agent 会话 ID、所在设备与按目标给出的查看指引（codex 用 `codex resume <id>`，opencode 用 `opencode export <id>`，claude-code 用 `claude --resume <id>`，antigravity 的会话存于执行设备 `~/.gemini/antigravity-cli/conversations/`，zcode 用 `node <zcode.cjs> --resume <id>` 且会话数据在执行设备 `~/.zcode/cli/db/db.sqlite` 与 `~/.zcode/cli/log/` JSONL，cursor 用 `agent --resume <id>` / `cursor-agent`） |
 | `plan_adjustments` | 方案校准记录（Agent 对照最新源码的调整说明；`no_change` 标记无需改码） |
 | `validation` | Agent 上报的自测结论（`source: agent`、`status: passed`、`summary`） |
+| `preflight_commits` | preflight 阶段由 Agent 自动提交既有未提交改动的 `repo` / `parent` → `head` 记录 |
 | `commits` | 每个仓库的 parent → head 提交哈希；无变更时记录 `no_change` |
 | `error` / `next_steps` | 阻塞原因与下一步建议 |
 
@@ -217,14 +218,14 @@ snow-agent task resume t-...    # 核实事实（进程/上报/Git）后从确�
 ```
 
 - **取消**：运行中取消会先停止 Agent 并确认写入停止；工作区留有未提交变更时任务转为 `blocked`（`cancel_residual_changes`），人工处理后 `resume` 完成收尾——Snow 不会自动清理、回滚或提交残留。
-- **恢复**：`resume` 先核实进程、上报与 Git 再续接同一会话。Agent 自测失败或进程失败时，解决原因后恢复实现；Git hook 或多仓库提交失败时，修复原因后恢复上报，已完成的仓库不会重复提交。历史任务因 `stage_deadline` 阻塞在实现阶段且缺少原生会话时，手动 `resume` 会在原任务中启动新会话，沿当前工作区进度继续原方案。其他需要续接却缺少原生会话的任务返回 `resume_not_ready`（`no_session_to_resume`）。`queued/running/completed` 状态不能 resume；一般 `cancelled` 任务也不能 resume。因写入停止核验超时进入 `blocked`（`agent_processes_alive`）的任务在进程组仍存活时保持阻塞；进程组退出后 Daemon 自动按同一核实表 requeue（已有有效 `committed` 报告则直接进入 `finalize` 并复用原提交），无需人工 `resume`。preflight 因仓库（含嵌套仓库）未提交变更进入 `blocked`（`worktree_not_clean`）时，任务不会被取消，Snow 也不会 reset、clean 或 stash 这些变更。工作区仍脏时 `task resume` 返回 `resume_not_ready`；全部受管仓库变干净后，Daemon 自动把同一任务 requeue 回 preflight 并继续执行，也可以手动 `task resume` 立即续接。若该 preflight 停顿已被记成 `cancelled` 且原因仍是 `worktree_not_clean`，工作区干净后 `task resume` 同样续接同一任务，取消不是终点；这类已取消任务不会在变干净后自行启动，需要这一次 `resume`。
+- **恢复**：`resume` 先核实进程、上报与 Git 再续接同一会话。Agent 自测失败或进程失败时，解决原因后恢复实现；Git hook 或多仓库提交失败时，修复原因后恢复上报，已完成的仓库不会重复提交。历史任务因 `stage_deadline` 阻塞在实现阶段且缺少原生会话时，手动 `resume` 会在原任务中启动新会话，沿当前工作区进度继续原方案。其他需要续接却缺少原生会话的任务返回 `resume_not_ready`（`no_session_to_resume`）。`queued/running/completed` 状态不能 resume；一般 `cancelled` 任务也不能 resume。因写入停止核验超时进入 `blocked`（`agent_processes_alive`）的任务在进程组仍存活时保持阻塞；进程组退出后 Daemon 自动按同一核实表 requeue（已有有效 `committed` 报告则直接进入 `finalize` 并复用原提交），无需人工 `resume`。preflight 发现仓库（含嵌套仓库）有未提交变更时会先让 Agent 在独立轮次中原样提交（最多 2 轮）；仅当仍未提交干净而进入 `blocked`（`worktree_not_clean`）时，任务才停下等待处理，且不会被取消，Snow 也不会 reset、clean 或 stash 这些变更。工作区仍脏时 `task resume` 返回 `resume_not_ready`；全部受管仓库变干净后，Daemon 自动把同一任务 requeue 回 preflight 并继续执行，也可以手动 `task resume` 立即续接。若该 preflight 停顿已被记成 `cancelled` 且原因仍是 `worktree_not_clean`，工作区干净后 `task resume` 同样续接同一任务，取消不是终点；这类已取消任务不会在变干净后自行启动，需要这一次 `resume`。
 - **工作区一致性**：实现上报自动记录实际变更与候选树；提交时必须保持内容、HEAD、分支与仓库身份一致。自测产生的临时文件应按项目规则忽略或处理后再报，实现上报的 `no_change` 必须与实际 Git 状态一致。
 
 Snow 等待 Agent 轮次自然结束或收到取消请求。正常轮次结束但 Agent 漏报时，Snow 自动续接**同一会话**补报，每阶段连续自动补报最多 2 次；超限或真实失败转 `blocked` 并说明原因。同项目任务严格按提交顺序串行，前序任务未完成（含 blocked/unknown）时后续保持排队并展示 `blocked_by`；不同项目并行，重叠仓库不并发写入。
 
 ### 5. 阶段上报（由执行 Agent 调用）
 
-这一节是 `code-change` 的上报契约。`free` 不注入这些提示词，也不要求 `task report`。
+这一节是 `coding` 的上报契约。`free` 不注入这些提示词，也不要求 `task report`；preflight 既有改动提交流程同样不要求 `task report`，由 Snow 直接在 Git 中核验提交树。
 
 提示词以英文提供目标、研发要求和上报入口。Agent 先运行 `snow-agent task report --help` 获取字段与示例；帮助离线可用。实现前必须对照当前代码审视方案，保持目标和验收标准，按代码现状调整实施细节；实现中自测通过，并同步相关测试、文档和指令等 harness，不修改原方案，不自行运行 `git commit`。
 
@@ -264,7 +265,7 @@ snow-agent daemon stop                # 停止调度与监听；运行中的任�
 | 错误码 | 场景 | 处理 |
 | --- | --- | --- |
 | `daemon_not_running` | 提交时执行设备未运行 daemon | 在执行设备 `snow-agent daemon start` |
-| `unsupported_workflow` | `--workflow` 不是 `code-change` 或 `free` | 使用二者之一；省略则是 `code-change` |
+| `unsupported_workflow` | `--workflow` 不是 `coding` 或 `free` | 使用二者之一；省略则是 `coding`（兼容旧名 `code-change`） |
 | `idempotency_conflict` | 幂等键复用但输入不同 | 一个逻辑提交一个键；取回原任务用原输入 |
 | `host_not_found` | `--host` 未注册 | `snow-agent host list` 检查后用 `host pair` 配对 |
 | `daemon_unreachable` | 配对地址上没有 daemon 在监听（未启动、端口变化或网络不通） | 在目标设备 `daemon status` 确认以配对时的端口监听；地址变化时重新 `host pair` |
@@ -276,7 +277,8 @@ snow-agent daemon stop                # 停止调度与监听；运行中的任�
 | `task_not_found` | 任务 ID 不存在 | `snow-agent task list` 查 ID |
 | `invalid_task_state` | 对 completed/cancelled 任务 cancel/resume | 用 `task show` 查看终态结果 |
 | `resume_not_ready` | 核实未通过（如 Agent 进程仍存活，或 `worktree_not_clean` 的工作区仍脏） | 按 error 详情处理后再 resume；工作区变干净时 daemon 也会自动继续未取消的 `worktree_not_clean` 任务 |
-| `worktree_not_clean` | preflight 发现受管仓库（含嵌套仓库）有未提交变更 | 自行 commit 或 stash。Snow 不 reset/clean/stash，任务保持 blocked 而不是 cancelled。全部工作区变干净后 daemon 自动继续，也可 `task resume`。已因此记成 cancelled 的 preflight 任务，干净后用 `task resume` 续接 |
+| `worktree_not_clean` | preflight 发现受管仓库（含嵌套仓库）有未提交变更且 Agent 在 2 轮预提交后仍未提交干净 | 自行 commit 或 stash。Snow 不 reset/clean/stash，任务保持 blocked 而不是 cancelled。全部工作区变干净后 daemon 自动继续，也可 `task resume`。已因此记成 cancelled 的 preflight 任务，干净后用 `task resume` 续接 |
+| `pending_commit_mismatch` | preflight 预提交轮次中 Agent 改动了既有变更内容、分支或非祖先历史 | 检查仓库历史与工作区；Snow 不 reset 或改写历史，恢复预期状态后 `task resume` |
 | `timeout` | 同步 exec 超时 | 确认命令是否仍在运行 |
 
 每个错误都带 `next_steps` 建议；`--json` 模式下结构化返回，适合外部 Agent 自行恢复。

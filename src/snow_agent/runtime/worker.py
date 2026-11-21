@@ -1,12 +1,13 @@
 """Task worker: one process per active task, owning the agent process group.
 
 The worker claims a task from the queue, holds the project/repository locks
-and records every transition in the task store. ``code-change`` drives
-preflight, implement, commit and finalize. ``free`` hands the prompt to the
-agent and finishes when that process exits; it does not check the worktree
-or create a git commit. Daemon restarts do not touch workers; a dead
-worker's task is re-verified and requeued by the daemon, and the next worker
-re-attaches to a still-running agent round.
+and records every transition in the task store. ``coding`` drives preflight
+(where the agent first commits changes already in the worktree), implement,
+commit and finalize. ``free`` hands the prompt to the agent and finishes when
+that process exits; it does not check the worktree or create a git commit.
+Daemon restarts do not touch workers; a dead worker's task is re-verified and
+requeued by the daemon, and the next worker re-attaches to a still-running
+agent round.
 """
 
 from __future__ import annotations
@@ -24,11 +25,16 @@ from typing import Any
 from ..core import agent_adapters, delegation, model_selection, task_contract, task_git, task_ipc
 from ..core.errors import SnowError
 from ..core.task_store import TaskStore, sha256_hex
-from ..core.util import group_alive, process_start_time
+from ..core.util import group_alive, process_alive, process_start_time
 
 POLL_S = 0.5
 LOCK_RETRY_DELAY_S = 5.0
 STOP_VERIFY_TIMEOUT_S = 30.0
+MAX_PENDING_COMMIT_ROUNDS = 2
+PENDING_ROUND_STEP = "pending_commit_round"
+PENDING_CHECKED_STEP = "pending_commit_checked"
+# Stages whose attempts own an agent process group.
+AGENT_STAGES = ("preflight", "implement", "commit")
 
 
 class TaskCancelled(Exception):
@@ -332,7 +338,7 @@ class Worker:
     def _stop_agent(self) -> None:
         if self.proc is not None:
             self.proc.stop()
-        for stage in ("implement", "commit"):
+        for stage in AGENT_STAGES:
             attempt = self.store.active_attempt(self.task_id, stage)
             if attempt and attempt.get("agent_pid"):
                 self._adopt(int(attempt["agent_pid"])).stop()
@@ -342,7 +348,7 @@ class Worker:
         deadline = time.monotonic() + STOP_VERIFY_TIMEOUT_S
         while time.monotonic() < deadline:
             alive = False
-            for stage in ("implement", "commit"):
+            for stage in AGENT_STAGES:
                 attempt = self.store.active_attempt(self.task_id, stage)
                 if attempt and attempt.get("agent_pid") and group_alive(
                     int(attempt["agent_pid"])
@@ -455,12 +461,19 @@ class Worker:
         )
         return attempt, proc
 
-    def _observe_round(self, proc: agent_adapters.AgentProcess) -> int | None:
-        """Wait for the round to end and check for cancellation."""
+    def _observe_round(
+        self, proc: agent_adapters.AgentProcess, *, persist_session: bool = True
+    ) -> int | None:
+        """Wait for the round to end and check for cancellation.
+
+        ``persist_session`` is False for the preflight pending-commit round,
+        whose session must not become the task session.
+        """
         turn_failed = False
         while True:
             self._check_cancel()
-            self._persist_session(proc)
+            if persist_session:
+                self._persist_session(proc)
             while True:
                 try:
                     event = proc.events.get_nowait()
@@ -473,7 +486,8 @@ class Worker:
                 rc = proc.wait(timeout=5)
                 # The round is over: capture anything parsed in the final
                 # window (session id, late turn events) before reporting.
-                self._persist_session(proc)
+                if persist_session:
+                    self._persist_session(proc)
                 while True:
                     try:
                         event = proc.events.get_nowait()
@@ -549,7 +563,7 @@ class Worker:
         return "implement"
 
     def _free_prompt(self, task: dict[str, Any]) -> str:
-        """The caller's prompt, unchanged. Free mode does not wrap a code-change contract."""
+        """The caller's prompt, unchanged. Free mode does not wrap a coding contract."""
         return Path(task["input_path"]).read_text(encoding="utf-8")
 
     def _run_free_agent(self, task: dict[str, Any]) -> str:
@@ -583,13 +597,231 @@ class Worker:
         )
         return None
 
-    def _run_preflight(self, task: dict[str, Any]) -> str | None:
+    # ---- preflight: commit changes that already exist ---------------------------
+
+    def _preflight_repos(self, task: dict[str, Any]) -> list[task_git.RepoInfo]:
         try:
             repos = task_git.discover_repos(Path(task["project_key"]))
             for repo in repos:
-                task_git.preflight_repo(repo)
+                task_git.check_git_operation(repo)
         except SnowError as err:
             raise StageBlocked(err.code, {"message": err.message, **err.details}) from err
+        return repos
+
+    @staticmethod
+    def _dirty_repos(repos: list[task_git.RepoInfo]) -> list[dict[str, str]]:
+        dirty: list[dict[str, str]] = []
+        for repo in repos:
+            status = task_git.uncommitted_status(Path(repo.repo_path))
+            if status:
+                dirty.append({"repo": repo.repo_path, "status": status[-2000:]})
+        return dirty
+
+    def _open_pending_round(self) -> dict[str, Any] | None:
+        """The latest pending-commit round whose Git result is not checked yet."""
+        rounds = self.store.steps_for(self.task_id, kind=PENDING_ROUND_STEP)
+        if not rounds:
+            return None
+        latest = rounds[-1]["detail"]
+        for step in self.store.steps_for(self.task_id, kind=PENDING_CHECKED_STEP):
+            if step["detail"].get("attempt_id") == latest.get("attempt_id"):
+                return None
+        return latest
+
+    def _close_pending_round(
+        self, round_: dict[str, Any], result: str, extra: dict[str, Any] | None = None
+    ) -> None:
+        self.store.add_step(
+            self.task_id,
+            "preflight",
+            PENDING_CHECKED_STEP,
+            {"attempt_id": round_["attempt_id"], "result": result, **(extra or {})},
+        )
+
+    def _start_pending_round(
+        self,
+        task: dict[str, Any],
+        repos: list[task_git.RepoInfo],
+        dirty: list[dict[str, str]],
+    ) -> tuple[dict[str, Any], dict[str, Any], agent_adapters.AgentProcess]:
+        """Record the Git baseline, then start a fresh session to commit it.
+
+        The session is not the task session: implementation still starts in
+        a new session with the plan attached, on top of these commits.
+        """
+        self._check_cancel()
+        baseline = []
+        for repo in repos:
+            snapshot = task_git.snapshot_repo(Path(repo.repo_path))
+            baseline.append(
+                {
+                    "repo_path": repo.repo_path,
+                    "head": snapshot.head,
+                    "branch": repo.baseline_branch,
+                    "candidate_tree": snapshot.candidate_tree,
+                }
+            )
+        attempt = self.store.create_attempt(self.task_id, "preflight", "pending_commit")
+        round_ = {
+            "attempt_id": attempt["attempt_id"],
+            "repos": baseline,
+            "dirty": [item["repo"] for item in dirty],
+        }
+        self.store.add_step(self.task_id, "preflight", PENDING_ROUND_STEP, round_)
+        print(
+            f"[worker] {self.task_id} starting preflight pending-commit round"
+            f" for {len(dirty)} repo(s)",
+            flush=True,
+        )
+        spec = agent_adapters.AgentStartSpec(
+            cwd=Path(task["project_key"]),
+            task_dir=self.store.task_dir(self.task_id),
+            prompt=task_contract.build_pending_commit_prompt(repos=round_["dirty"]),
+            # No report in this round: the token is never registered.
+            env=self._agent_env(attempt, secrets.token_hex(16)),
+            attach=None,
+            selection=model_selection.read_selection(self.store.task_dir(self.task_id)),
+        )
+        proc = self._adapter().start(spec)
+        started = process_start_time(proc.pid) if proc.pid else None
+        self.store.update_attempt(
+            attempt["attempt_id"], agent_pid=proc.pid, agent_started_at=started
+        )
+        return round_, attempt, proc
+
+    def _run_pending_round(
+        self,
+        proc: agent_adapters.AgentProcess,
+        attempt: dict[str, Any],
+        round_: dict[str, Any],
+    ) -> None:
+        self.proc = proc
+        rc = self._observe_round(proc, persist_session=False)
+        self._verify_writes_stopped(proc)
+        self.proc = None
+        if rc not in (0, None):
+            self.store.finish_attempt(attempt["attempt_id"], "aborted")
+            stderr_tail = (getattr(proc, "stderr_tail", "") or "")[-400:]
+            detail: dict[str, Any] = {
+                "stage": "preflight",
+                "round": "pending_commit",
+                "exit_code": rc,
+            }
+            if stderr_tail:
+                detail["stderr_tail"] = stderr_tail
+            self._close_pending_round(round_, "agent_failed", {"exit_code": rc})
+            raise StageBlocked("agent_failed", detail)
+        self.store.finish_attempt(attempt["attempt_id"], "done")
+        self._check_pending_round(round_, session=getattr(proc, "session_id", None))
+
+    def _resolve_open_round(self, round_: dict[str, Any]) -> None:
+        """Adopt a still-running round of a crashed worker, or check its result."""
+        attempt = self.store.get_attempt(round_["attempt_id"])
+        pid = attempt.get("agent_pid")
+        if attempt["state"] == "active" and pid and (
+            process_alive(pid, attempt.get("agent_started_at"))
+            or (process_start_time(pid) is None and group_alive(int(pid)))
+        ):
+            print(
+                f"[worker] {self.task_id} adopting live preflight round (pgid {pid})",
+                flush=True,
+            )
+            self._run_pending_round(self._adopt(int(pid)), attempt, round_)
+            return
+        if attempt["state"] == "active":
+            self.store.finish_attempt(attempt["attempt_id"], "aborted")
+        self._check_pending_round(round_)
+
+    def _check_pending_round(
+        self, round_: dict[str, Any], *, session: str | None = None
+    ) -> None:
+        """Verify committed repositories; record which ones stay dirty.
+
+        A repository that is clean again must have been committed exactly as
+        found (see ``task_git.check_pending_commit``); otherwise the task
+        blocks with ``pending_commit_mismatch``. Dirty repositories leave the
+        round ``still_dirty`` so preflight can try another round.
+        """
+        commits: list[dict[str, Any]] = []
+        still: list[dict[str, str]] = []
+        for item in round_["repos"]:
+            repo_path = Path(item["repo_path"])
+            status = task_git.uncommitted_status(repo_path)
+            if status:
+                still.append({"repo": item["repo_path"], "status": status[-2000:]})
+                continue
+            try:
+                record = task_git.check_pending_commit(
+                    repo_path,
+                    baseline_head=item["head"],
+                    baseline_branch=item.get("branch"),
+                    candidate_tree=item["candidate_tree"],
+                )
+            except SnowError as err:
+                self._close_pending_round(
+                    round_, "mismatch", {"message": err.message, **err.details}
+                )
+                raise StageBlocked(err.code, {"message": err.message, **err.details}) from err
+            if record["head"] != record["parent"]:
+                commits.append(record)
+        extra: dict[str, Any] = {"commits": commits}
+        if session:
+            extra["session"] = session
+        if still:
+            extra["repos"] = still
+            self._close_pending_round(round_, "still_dirty", extra)
+        else:
+            self._close_pending_round(round_, "committed", extra)
+
+    def _consecutive_still_dirty_rounds(self) -> int:
+        count = 0
+        for step in reversed(
+            self.store.steps_for(self.task_id, kind=PENDING_CHECKED_STEP)
+        ):
+            if step["detail"].get("result") == "still_dirty":
+                count += 1
+            else:
+                break
+        return count
+
+    def _run_preflight(self, task: dict[str, Any]) -> str | None:
+        """Check the project and commit changes that already exist in it.
+
+        Uncommitted changes found here (typically plan documents written
+        before delegation) do not block the task: the task's agent commits
+        them in a dedicated round, Snow checks the result in Git, then the
+        baseline is frozen on top of those commits. Only when the changes
+        stay uncommitted after the bounded rounds does the task block as
+        ``worktree_not_clean``.
+        """
+        rounds = self._consecutive_still_dirty_rounds() % MAX_PENDING_COMMIT_ROUNDS
+        while True:
+            repos = self._preflight_repos(task)
+            open_round = self._open_pending_round()
+            if open_round is not None:
+                # A previous worker started this round; adopt or check it.
+                rounds += 1
+                self._resolve_open_round(open_round)
+                continue
+            dirty = self._dirty_repos(repos)
+            if not dirty:
+                break
+            if rounds >= MAX_PENDING_COMMIT_ROUNDS:
+                shown = ", ".join(item["repo"] for item in dirty[:5])
+                raise StageBlocked(
+                    "worktree_not_clean",
+                    {
+                        "message": (
+                            f"The agent did not commit the existing changes after {rounds}"
+                            f" round(s); repository worktrees still have uncommitted"
+                            f" changes: {shown}."
+                        ),
+                        "repos": dirty,
+                    },
+                )
+            rounds += 1
+            round_, attempt, proc = self._start_pending_round(task, repos, dirty)
+            self._run_pending_round(proc, attempt, round_)
         for repo in repos:
             if not self.locks.acquire("repo", repo.common_dir):
                 self.locks.release()

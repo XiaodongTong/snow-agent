@@ -2,7 +2,8 @@
 
 Prompts stay thin so the plan itself stays primary. They still enforce the
 delegation contract: immutable plan snapshot, goals/acceptance never shrink,
-and a text reply never replaces a stage report.
+and a text reply never replaces a stage report. The preflight pending-commit
+prompt is the one round without a report: Snow checks its result in Git.
 """
 
 from __future__ import annotations
@@ -175,6 +176,32 @@ def build_commit_prompt(
         "Requirements: Summarize the actual changes. Do not modify code or the original "
         "plan file. Do not run git commit.\n"
         + _report_entry(task_id, "committed", cli_argv)
+    )
+
+
+PENDING_COMMIT_GOAL = (
+    "Goal: Commit the uncommitted changes that already exist in these repositories"
+)
+
+
+def build_pending_commit_prompt(*, repos: list[str]) -> str:
+    """Preflight round: commit changes found before the task, nothing else.
+
+    The plan is not part of this round; implementation starts afterwards in
+    its own session on top of the resulting commits.
+    """
+    listed = "".join(f"- {repo}\n" for repo in repos)
+    return (
+        f"{PENDING_COMMIT_GOAL} before a delegated task starts:\n"
+        + listed
+        + "Requirements:\n"
+        "- Review the existing changes and commit all of them with git, including\n"
+        "  untracked files, using accurate commit messages. Several commits are fine.\n"
+        "- Commit the changes exactly as they are. Do not edit, revert, discard or stash\n"
+        "  anything, and do not create other files.\n"
+        "- Stay on the current branch. Do not amend, rebase, reset or push.\n"
+        "- Do not start any other work. When done, `git status --porcelain` must be\n"
+        "  empty in every listed repository.\n"
     )
 
 

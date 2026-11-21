@@ -150,8 +150,8 @@ def test_delegate_submit_help_documents_both_workflows(capsys) -> None:
     code, out, _ = cli(capsys, "delegate", "submit", "--help")
     assert code == 0
     assert "--workflow" in out
-    assert "code-change|free" in out
-    assert "code-change" in out
+    assert "coding|free" in out
+    assert "coding" in out
     assert "free" in out
     assert "no git commit" in out
     assert "clean worktree" in out

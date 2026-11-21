@@ -782,14 +782,15 @@ DELEGATE = CommandDecl(
     usage="snow-agent delegate SUBCOMMAND [OPTIONS]",
     details=(
         "Delegation runs a task on the device that owns the project. --workflow"
-        " selects the pipeline. code-change (the default) is an independent agent"
-        " session that implements and self-tests, then reports a commit message"
-        " so the CLI can validate Git state and commit. free hands the prompt to"
-        " that same agent and runs it only: no clean-worktree check, no commit"
-        " stage and no git commit. Delivered targets are codex, opencode,"
-        " claude-code, antigravity, zcode and cursor; both workflows apply to"
-        " every delivered target. Only targets passing the current device's"
-        " checks are listed."
+        " selects the pipeline. coding (the default) commits any pre-existing"
+        " uncommitted worktree changes via the agent at preflight, then runs an"
+        " independent agent session that implements and self-tests, and reports"
+        " a commit message so the CLI can validate Git state and commit. free"
+        " hands the prompt to that same agent and runs it only: no"
+        " clean-worktree check, no commit stage and no git commit. Delivered"
+        " targets are codex, opencode, claude-code, antigravity, zcode and"
+        " cursor; both workflows apply to every delivered target. Only targets"
+        " passing the current device's checks are listed."
     ),
 )
 
@@ -798,7 +799,7 @@ DELEGATE_SUBMIT = _leaf(
     summary="Submit one plan as a persistent, queued task.",
     usage=(
         "snow-agent delegate submit --cwd PATH --agent AGENT (--file FILE | --task TEXT)"
-        " [--host HOST] [--workflow code-change|free] [--idempotency-key KEY]"
+        " [--host HOST] [--workflow coding|free] [--idempotency-key KEY]"
     ),
     details=(
         "The plan file is read on the calling machine, transferred as an immutable"
@@ -806,18 +807,21 @@ DELEGATE_SUBMIT = _leaf(
         " project directory (--host, default local). Submission returns a task id"
         " immediately; the queue and agent rounds continue on the execution"
         " device without the caller staying online. --workflow selects the"
-        " pipeline and defaults to code-change: that flow requires a clean git"
-        " worktree, then implements, self-tests and creates a verified git"
-        " commit. free hands the --task or --file prompt to the chosen agent"
-        " (codex, opencode, claude-code, antigravity, zcode or cursor) and runs"
-        " it. free does not require a clean worktree, does not enter the commit"
-        " stage and does not create a git commit. A file the agent writes"
-        " because the prompt asked for one is the caller's output. The daemon must be"
-        " running on the execution device. Without --provider/--model/--reasoning"
-        " /--fast the agent keeps using the model the user last selected there"
-        " (ZCode always pins its own account-plan model); a specified selection"
-        " is persisted with the task, applied on every round including resumes,"
-        " and validated against the target's live model catalog when it starts."
+        " pipeline and defaults to coding: if a repository worktree already has"
+        " uncommitted changes at preflight, the agent commits them first in a"
+        " dedicated round (blocking as worktree_not_clean only if a worktree"
+        " remains dirty after that); it then implements, self-tests and creates"
+        " a verified git commit. free hands the --task or --file prompt to the"
+        " chosen agent (codex, opencode, claude-code, antigravity, zcode or"
+        " cursor) and runs it. free does not require a clean worktree, does not"
+        " enter the commit stage and does not create a git commit. A file the"
+        " agent writes because the prompt asked for one is the caller's output."
+        " The daemon must be running on the execution device. Without"
+        " --provider/--model/--reasoning/--fast the agent keeps using the model"
+        " the user last selected there (ZCode always pins its own account-plan"
+        " model); a specified selection is persisted with the task, applied on"
+        " every round including resumes, and validated against the target's"
+        " live model catalog when it starts."
     ),
     options=(
         _value(
@@ -838,11 +842,12 @@ DELEGATE_SUBMIT = _leaf(
         _value(
             "--workflow",
             "WORKFLOW",
-            "Delegation workflow. code-change runs implement, self-test and a"
-            " Snow git commit, and requires a clean worktree. free hands the"
-            " prompt to any delivered agent and runs it, with no clean-worktree"
-            " check, no commit stage and no git commit.",
-            default="code-change",
+            "Delegation workflow. coding commits pre-existing worktree changes"
+            " via the agent at preflight (requiring a clean worktree before"
+            " implementation), then runs implement, self-test and a Snow git"
+            " commit. free hands the prompt to any delivered agent and runs it,"
+            " with no clean-worktree check, no commit stage and no git commit.",
+            default="coding",
         ),
         _value("--idempotency-key", "KEY", "Deduplicate retries of the same submission."),
         _value(
@@ -886,8 +891,9 @@ DELEGATE_SUBMIT = _leaf(
         "stdout: task id, host, project, state, queue position;"
         " --json: the full task view (task_id, seq, host, project, agent, workflow,"
         " state, stage, queue_position, blocked_by, session, plan_adjustments,"
-        " validation, commits, error, next_steps; model_selection_request when a"
-        " provider/model/reasoning/fast selection was submitted)."
+        " validation, preflight_commits, commits, error, next_steps;"
+        " model_selection_request when a provider/model/reasoning/fast selection"
+        " was submitted)."
     ),
     errors=(
         ("daemon_not_running", "The task daemon on the execution device is not running."),
@@ -909,7 +915,7 @@ DELEGATE_SUBMIT = _leaf(
         ),
         (
             "unsupported_workflow",
-            "Workflow must be code-change or free.",
+            "Workflow must be coding or free.",
         ),
         ("unknown_agent", "The agent is not a delivered delegation target."),
         ("invalid_cwd", "The project path does not exist on the execution device."),
@@ -927,7 +933,7 @@ DELEGATE_SUBMIT = _leaf(
         ),
     ),
     side_effects=(
-        "Persists the task on the execution device. code-change then starts a"
+        "Persists the task on the execution device. coding then starts a"
         " worker that runs the agent and creates verified git commits. free"
         " starts a worker that runs the agent with the prompt and does not"
         " create a git commit."
@@ -1068,7 +1074,7 @@ TASK_SHOW = _leaf(
     output=(
         "stdout: task summary; --json: {schema_version, ok, task_id, seq, host, project,"
         " agent, workflow, state, stage, queue_position, blocked_by, session,"
-        " plan_adjustments, validation, commits, error, next_steps}."
+        " plan_adjustments, validation, preflight_commits, commits, error, next_steps}."
     ),
     errors=(("task_not_found", "No task with this id exists on the execution device."),),
     side_effects="None.",

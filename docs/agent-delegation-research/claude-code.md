@@ -317,7 +317,7 @@ Daemon 重启/断线后:stream 文件无 `result` 且 transcript 存在 → 以 
 1. **纳入 `delegate targets` 可用列表**(标注 `claude-code`,条件支持):启动、无头执行、机器可读结果、取消、恢复、SSH 委派均有实测证据;阻碍项均有可落地缓解。
 2. **启用前置条件(Preflight)**:`claude auth status` loggedIn;`--permission-mode`/`--allowedTools` 旗标存在;版本 ≥ 2.1.257(建议 pin);cwd 非 `$HOME`;外层 `timeout` 存在。
 3. **半自动模式边界**:
-   - 允许(无人值守):在沙盒/受信任项目以 `--permission-mode bypassPermissions` + `--allowedTools`/`--disallowed-tools` 白名单执行 code-change 工作流;`--max-turns`、`--max-budget-usd` 硬上限;结果 = stream result 事件 + Snow 自验双确认后才置 completed。
+   - 允许(无人值守):在沙盒/受信任项目以 `--permission-mode bypassPermissions` + `--allowedTools`/`--disallowed-tools` 白名单执行 coding 工作流;`--max-turns`、`--max-budget-usd` 硬上限;结果 = stream result 事件 + Snow 自验双确认后才置 completed。
    - 禁止(不得自动承诺):仅凭退出码/`is_error`/`subtype` 判定任务完成并放行 B→C 队列;以 `$HOME` 为 cwd;在未验证额度行为的当前中转后端上做无限重试或并行大任务;使用 `--dangerously-skip-permissions` 而不配工具白名单;依赖 `sleep`/时序类指令。
    - 待补验证后再启用:额度/限流真实行为、`--bg`+`claude agents` 全生命周期、`CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1`、`--json-schema` 结构化输出(各需 1–2 次真实调用即可补齐)。
 

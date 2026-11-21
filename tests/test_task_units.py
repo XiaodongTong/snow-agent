@@ -45,7 +45,7 @@ def test_store_roundtrip_and_idempotency(snow_config: Path, tmp_path: Path) -> N
     task = store.create_task(
         project_key="/proj",
         agent="codex",
-        workflow="code-change",
+        workflow="coding",
         input_path="/tmp/input.md",
         input_sha256="a" * 64,
         idempotency_key="k1",
@@ -56,7 +56,7 @@ def test_store_roundtrip_and_idempotency(snow_config: Path, tmp_path: Path) -> N
     again = store.create_task(
         project_key="/proj",
         agent="codex",
-        workflow="code-change",
+        workflow="coding",
         input_path="/tmp/input.md",
         input_sha256="a" * 64,
         idempotency_key="k1",
@@ -67,7 +67,7 @@ def test_store_roundtrip_and_idempotency(snow_config: Path, tmp_path: Path) -> N
         store.create_task(
             project_key="/proj",
             agent="codex",
-            workflow="code-change",
+            workflow="coding",
             input_path="/tmp/input.md",
             input_sha256="b" * 64,
             idempotency_key="k1",
@@ -77,7 +77,7 @@ def test_store_roundtrip_and_idempotency(snow_config: Path, tmp_path: Path) -> N
     second = store.create_task(
         project_key="/proj",
         agent="codex",
-        workflow="code-change",
+        workflow="coding",
         input_path="/tmp/input2.md",
         input_sha256="c" * 64,
         idempotency_key="k2",
@@ -90,15 +90,15 @@ def test_claim_respects_project_fifo(snow_config: Path) -> None:
     store = TaskStore()
     store.init()
     first = store.create_task(
-        project_key="/p", agent="codex", workflow="code-change",
+        project_key="/p", agent="codex", workflow="coding",
         input_path="i", input_sha256="a", idempotency_key="k1", fingerprint="f",
     )
     second = store.create_task(
-        project_key="/p", agent="codex", workflow="code-change",
+        project_key="/p", agent="codex", workflow="coding",
         input_path="i", input_sha256="b", idempotency_key="k2", fingerprint="g",
     )
     other = store.create_task(
-        project_key="/q", agent="codex", workflow="code-change",
+        project_key="/q", agent="codex", workflow="coding",
         input_path="i", input_sha256="c", idempotency_key="k3", fingerprint="h",
     )
     assert store.claim_task(first["task_id"], 1, "s")
@@ -114,7 +114,7 @@ def test_report_idempotency_and_conflict(snow_config: Path) -> None:
     store = TaskStore()
     store.init()
     task = store.create_task(
-        project_key="/p", agent="codex", workflow="code-change",
+        project_key="/p", agent="codex", workflow="coding",
         input_path="i", input_sha256="a", idempotency_key="k", fingerprint="f",
     )
     attempt = store.create_attempt(task["task_id"], "implement", "start")
@@ -283,7 +283,7 @@ def test_worker_heals_stored_common_dir_for_distinct_repo_locks(
         task = store.create_task(
             project_key=str(repo),
             agent="codex",
-            workflow="code-change",
+            workflow="coding",
             input_path=str(tmp_path / f"{key}.md"),
             input_sha256="a" * 64,
             idempotency_key=key,
@@ -327,13 +327,16 @@ def test_discover_repos_rejects_non_git(tmp_path: Path) -> None:
     assert err.value.code == "project_not_git"
 
 
-def test_discover_repos_rejects_dirty_and_submodules(tmp_path: Path) -> None:
+def test_discover_repos_rejects_git_operation_and_submodules(tmp_path: Path) -> None:
     repo = make_repo(tmp_path / "repo")
     (repo / "stray.txt").write_text("dirt", encoding="utf-8")
     repos = task_git.discover_repos(repo)
+    assert [item["repo"] for item in task_git.dirty_worktrees(repo)] == [str(repo.resolve())]
+    (repo / ".git" / "MERGE_HEAD").write_text("0" * 40 + "\n", encoding="utf-8")
     with pytest.raises(SnowError) as err:
-        task_git.preflight_repo(repos[0])
-    assert err.value.code == "worktree_not_clean"
+        task_git.check_git_operation(repos[0])
+    assert err.value.code == "git_operation_in_progress"
+    (repo / ".git" / "MERGE_HEAD").unlink()
     (repo / "stray.txt").unlink()
     # submodule via gitlink
     sub = make_repo(tmp_path / "sub")
@@ -346,6 +349,61 @@ def test_discover_repos_rejects_dirty_and_submodules(tmp_path: Path) -> None:
     with pytest.raises(SnowError) as err:
         task_git.discover_repos(repo)
     assert err.value.code == "submodule_unsupported"
+
+
+def test_check_pending_commit_verifies_exact_tree_and_ancestry(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "repo")
+    baseline = git("rev-parse", "HEAD", cwd=repo)
+    (repo / "proposals").mkdir()
+    (repo / "proposals" / "01-plan.md").write_text("# Plan\n", encoding="utf-8")
+    snapshot = task_git.snapshot_repo(repo)
+    with pytest.raises(SnowError) as err:
+        task_git.check_pending_commit(
+            repo,
+            baseline_head=baseline,
+            baseline_branch="main",
+            candidate_tree=snapshot.candidate_tree,
+        )
+    assert err.value.code == "pending_commit_mismatch"
+    git("add", "-A", cwd=repo)
+    git("commit", "-q", "-m", "docs: add plan", cwd=repo)
+    record = task_git.check_pending_commit(
+        repo,
+        baseline_head=baseline,
+        baseline_branch="main",
+        candidate_tree=snapshot.candidate_tree,
+    )
+    assert record == {
+        "repo": str(repo),
+        "parent": baseline,
+        "head": git("rev-parse", "HEAD", cwd=repo),
+    }
+
+
+def test_legacy_code_change_workflow_alias_normalizes_to_coding(
+    snow_config: Path, tmp_path: Path
+) -> None:
+    repo = make_repo(tmp_path / "repo")
+    store = TaskStore()
+    store.init()
+    submitted = delegation.submit_task(
+        cwd=str(repo),
+        agent="codex",
+        input_text="Plan text",
+        workflow="code-change",
+        idempotency_key="legacy-wf-key",
+        store=store,
+    )
+    assert submitted["workflow"] == "coding"
+    dup = delegation.submit_task(
+        cwd=str(repo),
+        agent="codex",
+        input_text="Plan text",
+        workflow="coding",
+        idempotency_key="legacy-wf-key",
+        store=store,
+    )
+    assert dup["task_id"] == submitted["task_id"]
 
 
 def test_snapshot_and_controlled_commit_roundtrip(tmp_path: Path) -> None:
@@ -798,7 +856,7 @@ def test_recovery_observes_remaining_group_without_adopting_recycled_pid(
     store = TaskStore()
     store.init()
     task = store.create_task(
-        project_key="/p", agent="codex", workflow="code-change", input_path="i",
+        project_key="/p", agent="codex", workflow="coding", input_path="i",
         input_sha256="a", idempotency_key="identity", fingerprint="identity",
     )
     store.set_stage(task["task_id"], "implement")
