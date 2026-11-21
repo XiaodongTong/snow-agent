@@ -99,7 +99,7 @@ def make_app(
         entry=first,
         tools=WorkspaceTools(workspace, sensitive_paths=[first.api_key_path]),
         workspace=workspace,
-        session_factory=lambda entry, tools: sessions[entry.id],
+        session_factory=lambda entry, tools, thinking=None: sessions[entry.id],
     )
 
 
@@ -314,3 +314,411 @@ def test_model_switch_while_running_is_refused(tmp_path: Path) -> None:
             assert app.current_entry.id == first.id
 
     asyncio.run(scenario())
+
+
+# ---- slash commands ----------------------------------------------------------------
+
+
+def make_grouped_entries(tmp_path: Path) -> tuple[ModelEntry, ModelEntry]:
+    """One flat entry plus one provider entry carrying reasoning options."""
+    key = tmp_path / "k.env"
+    key.write_text("fake-tui-key\n", encoding="utf-8")
+    flat = ModelEntry(
+        id="gpt-6-luna",
+        provider="openai",
+        protocol="openai",
+        base_url="https://api.example.com/v1",
+        model="gpt-6-luna",
+        api_key_path=key,
+    )
+    zhipu = ModelEntry(
+        id="zhipu/glm-4.7",
+        provider="zhipu",
+        protocol="openai",
+        base_url="https://open.bigmodel.cn/api/paas/v4",
+        model="glm-4.7",
+        api_key_path=key,
+        provider_name="Zhipu GLM",
+        reasoning=True,
+        reasoning_options=({"type": "effort", "values": ["low", "high"]},),
+    )
+    return flat, zhipu
+
+
+def make_grouped_app(
+    tmp_path: Path, sessions: dict[str, FakeTuiSession], first: ModelEntry, second: ModelEntry
+) -> Any:
+    workspace = tmp_path / "ws"
+    workspace.mkdir(exist_ok=True)
+    return tui.AgentTuiApp(
+        entries=(first, second),
+        entry=first,
+        tools=WorkspaceTools(workspace),
+        workspace=workspace,
+        session_factory=lambda entry, tools, thinking=None: sessions[entry.id],
+    )
+
+
+async def focus_and_enter(pilot: Any, option_list: Any) -> None:
+    """Wait until the option list holds focus, then press enter."""
+    await wait_until(lambda: option_list.has_focus, pilot)
+    await pilot.press("enter")
+
+
+async def press_button(app: Any, widget_id: str) -> None:
+    """Programmatically press a wizard button (layout-height independent)."""
+    from textual.widgets import Button
+
+    app.query_one(f"#{widget_id}", Button).press()
+
+
+def screen_query(app: Any, selector: str) -> Any:
+    """Query the active screen only: modal pickers live outside App.query."""
+    return app.screen.query(selector)
+
+
+async def open_model_picker(pilot: Any, app: Any) -> Any:
+    from textual.widgets import OptionList
+
+    app.query_one("#input", TextArea).text = "/model"
+    await pilot.press("ctrl+j")
+    await wait_until(lambda: bool(screen_query(app, "#model-picker-options")), pilot)
+    return app.screen.query_one("#model-picker-options", OptionList)
+
+
+def test_slash_help_posts_command_overview(tmp_path: Path) -> None:
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(first, [])
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app.query_one("#input", TextArea).text = "/help"
+            await pilot.press("ctrl+j")
+            await wait_until(
+                lambda: any("/model" in text for text in static_texts(app, ".note")), pilot
+            )
+            assert session.turn_texts == []  # no model request happened
+
+    asyncio.run(scenario())
+
+
+def test_unknown_slash_input_is_sent_as_body_text(tmp_path: Path) -> None:
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(first, [[TurnFinished("answer", ())]])
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app.query_one("#input", TextArea).text = "/foo bar"
+            await pilot.press("ctrl+j")
+            await wait_until(lambda: not app.turn_running, pilot)
+            assert session.turn_texts == ["/foo bar"]
+
+    asyncio.run(scenario())
+
+
+def test_model_picker_groups_by_provider_and_switches(tmp_path: Path) -> None:
+    first, second = make_grouped_entries(tmp_path)
+    sessions = {
+        first.id: FakeTuiSession(first, []),
+        second.id: FakeTuiSession(second, []),
+    }
+    app = make_grouped_app(tmp_path, sessions, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            picker = await open_model_picker(pilot, app)
+            prompts = [str(option.prompt) for option in picker.options]
+            assert "── Zhipu GLM ──" in prompts
+            assert "── openai ──" in prompts
+            assert any("zhipu/glm-4.7" in prompt for prompt in prompts)
+            # Highlight the zhipu model (below its separator) and select it.
+            zhipu_index = next(
+                index
+                for index, option in enumerate(picker.options)
+                if option.id == "zhipu/glm-4.7"
+            )
+            picker.highlighted = zhipu_index
+            await focus_and_enter(pilot, picker)
+            # The zhipu entry has reasoning options: the thinking picker shows.
+            await wait_until(
+                lambda: bool(screen_query(app, "#thinking-picker-options")), pilot
+            )
+            from textual.widgets import OptionList
+
+            thinking_list = app.screen.query_one("#thinking-picker-options", OptionList)
+            thinking_prompts = [str(option.prompt) for option in thinking_list.options]
+            assert thinking_prompts[0] == "provider default"
+            assert "thinking: high" in thinking_prompts
+            thinking_list.highlighted = thinking_prompts.index("thinking: high")
+            await focus_and_enter(pilot, thinking_list)
+            await wait_until(lambda: app.current_entry.id == "zhipu/glm-4.7", pilot)
+            assert app.current_thinking is not None
+            assert app.current_thinking.effort == "high"
+            header = str(app.query_one("#header", Static).content)
+            assert "thinking: high" in header
+            assert app.session is sessions[second.id]
+            assert any(
+                "new conversation started" in text for text in static_texts(app, ".note")
+            )
+
+    asyncio.run(scenario())
+
+
+def test_model_picker_without_reasoning_options_switches_directly(tmp_path: Path) -> None:
+    first, second = make_grouped_entries(tmp_path)
+    sessions = {first.id: FakeTuiSession(first, []), second.id: FakeTuiSession(second, [])}
+    app = make_grouped_app(tmp_path, sessions, second, first)
+    app_query_entry = first
+
+    async def scenario() -> None:
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            picker = await open_model_picker(pilot, app)
+            flat_index = next(
+                index
+                for index, option in enumerate(picker.options)
+                if option.id == app_query_entry.id
+            )
+            picker.highlighted = flat_index
+            await focus_and_enter(pilot, picker)
+            await wait_until(lambda: app.current_entry.id == app_query_entry.id, pilot)
+            assert app.current_thinking is None
+            # No thinking picker was pushed for an entry without options.
+            assert not screen_query(app, "#thinking-picker-options")
+
+    asyncio.run(scenario())
+
+
+def test_model_picker_escape_cancels_switch(tmp_path: Path) -> None:
+    first, second = make_grouped_entries(tmp_path)
+    sessions = {first.id: FakeTuiSession(first, []), second.id: FakeTuiSession(second, [])}
+    app = make_grouped_app(tmp_path, sessions, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await open_model_picker(pilot, app)
+            await pilot.press("escape")
+            await wait_until(lambda: not screen_query(app, "#model-picker-options"), pilot)
+            assert app.current_entry.id == first.id
+
+    asyncio.run(scenario())
+
+
+def test_model_slash_with_unknown_id_reports_error(tmp_path: Path) -> None:
+    first, second = make_entries(tmp_path)
+    app = make_app(tmp_path, {first.id: FakeTuiSession(first, [])}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app.query_one("#input", TextArea).text = "/model does-not-exist"
+            await pilot.press("ctrl+j")
+            await wait_until(
+                lambda: any("does-not-exist" in text for text in static_texts(app, ".error")),
+                pilot,
+            )
+            assert app.current_entry.id == first.id
+
+    asyncio.run(scenario())
+
+
+# ---- provider setup wizard ----------------------------------------------------------
+
+
+def _mini_catalog() -> Any:
+    from snow_agent.core.provider_catalog import ProviderCatalog
+
+    return ProviderCatalog(
+        {
+            "zhipu": {
+                "name": "Zhipu GLM",
+                "api": "https://open.bigmodel.cn/api/paas/v4",
+                "env": ["ZHIPUAI_API_KEY"],
+                "models": {
+                    "glm-4.7": {
+                        "name": "GLM-4.7",
+                        "reasoning": True,
+                        "reasoning_options": [
+                            {"type": "effort", "values": ["low", "high"]}
+                        ],
+                    }
+                },
+            }
+        }
+    )
+
+
+def _discovered() -> Any:
+    from snow_agent.core.provider_models import DiscoveredModel
+
+    return [
+        DiscoveredModel(
+            id="glm-4.6", name=None, reasoning=False, reasoning_options=(), source="endpoint"
+        ),
+        DiscoveredModel(
+            id="glm-4.7",
+            name="GLM-4.7",
+            reasoning=True,
+            reasoning_options=({"type": "effort", "values": ["low", "high"]},),
+            source="endpoint",
+        ),
+    ]
+
+
+def test_setup_wizard_saves_provider_and_models(tmp_path: Path) -> None:
+    from snow_agent.core.agent_models import load_models_config, read_api_key
+    from snow_agent.core.provider_models import DiscoveredModel
+
+    config_path = tmp_path / "cfg" / "models.yaml"
+
+    async def lister(**kwargs: Any) -> list[DiscoveredModel]:
+        return _discovered()
+
+    app = tui.ProviderSetupApp(
+        config_path=config_path,
+        catalog_loader=_mini_catalog,
+        model_lister=lister,
+        saver=tui._default_provider_saver,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test() as pilot:
+            from textual.widgets import OptionList
+
+            await wait_until(lambda: bool(app.query("#provider-list")), pilot)
+            picker = app.query_one("#provider-list", OptionList)
+            prompts = [str(option.prompt) for option in picker.options]
+            assert prompts[0].startswith("Custom endpoint")
+            assert any("Zhipu GLM (zhipu)" in prompt for prompt in prompts)
+            picker.highlighted = next(
+                index
+                for index, option in enumerate(picker.options)
+                if option.id == "zhipu"
+            )
+            await focus_and_enter(pilot, picker)
+            await wait_until(lambda: bool(app.query("#base-url")), pilot)
+            from textual.widgets import Input
+
+            assert app.query_one("#base-url", Input).value == (
+                "https://open.bigmodel.cn/api/paas/v4"
+            )
+            app.query_one("#api-key", Input).value = "wizard-key-1"
+            await press_button(app, "fetch-models")
+            await wait_until(lambda: bool(app.query("#model-list")), pilot)
+            models = app.query_one("#model-list", OptionList)
+            assert [str(option.prompt) for option in models.options] == [
+                "glm-4.6",
+                "glm-4.7  · thinking",
+            ]
+            models.highlighted = next(
+                index
+                for index, option in enumerate(models.options)
+                if option.id == "glm-4.7"
+            )
+            await focus_and_enter(pilot, models)
+            from textual.widgets import Button
+
+            save = app.query_one("#save-provider", Button)
+            await wait_until(lambda: not save.disabled, pilot)
+            await press_button(app, "save-provider")
+            await wait_until(lambda: app.result is not None, pilot)
+
+    asyncio.run(scenario())
+    assert app.result == config_path
+    config = load_models_config(config_path)
+    assert [entry.id for entry in config.entries] == ["zhipu/glm-4.6", "zhipu/glm-4.7"]
+    assert config.default_id == "zhipu/glm-4.7"
+    assert read_api_key(config.entries[0]) == "wizard-key-1"
+    assert config.entries[1].reasoning is True
+    assert config.entries[1].reasoning_options == (
+        {"type": "effort", "values": ["low", "high"]},
+    )
+
+
+def test_setup_wizard_fetch_failure_then_retry(tmp_path: Path) -> None:
+    from snow_agent.core.errors import SnowError
+    from snow_agent.core.provider_models import DiscoveredModel
+
+    config_path = tmp_path / "models.yaml"
+    calls: list[int] = []
+
+    async def lister(**kwargs: Any) -> list[DiscoveredModel]:
+        calls.append(1)
+        if len(calls) == 1:
+            raise SnowError(
+                "model_auth_failed",
+                "The endpoint rejected the credentials while listing models (HTTP 401).",
+                next_steps=("Check the API key and base URL, then retry the fetch.",),
+            )
+        return _discovered()
+
+    app = tui.ProviderSetupApp(
+        config_path=config_path,
+        catalog_loader=_mini_catalog,
+        model_lister=lister,
+        saver=tui._default_provider_saver,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test() as pilot:
+            from textual.widgets import Input, OptionList
+
+            await wait_until(lambda: bool(app.query("#provider-list")), pilot)
+            picker = app.query_one("#provider-list", OptionList)
+            picker.highlighted = next(
+                index
+                for index, option in enumerate(picker.options)
+                if option.id == "zhipu"
+            )
+            await focus_and_enter(pilot, picker)
+            await wait_until(lambda: bool(app.query("#fetch-models")), pilot)
+            app.query_one("#api-key", Input).value = "wizard-key-1"
+            await press_button(app, "fetch-models")
+            await wait_until(
+                lambda: "model_auth_failed" in app.query_one("#cred-status", Static).content,
+                pilot,
+            )
+            await press_button(app, "fetch-models")
+            await wait_until(lambda: bool(app.query("#model-list")), pilot)
+
+    asyncio.run(scenario())
+    assert len(calls) == 2
+
+
+def test_setup_wizard_catalog_failure_shows_retry(tmp_path: Path) -> None:
+    from snow_agent.core.errors import SnowError
+
+    def broken_loader() -> Any:
+        raise SnowError(
+            "provider_catalog_unavailable",
+            "The provider catalog could not be downloaded.",
+            next_steps=("Retry.",),
+        )
+
+    app = tui.ProviderSetupApp(
+        config_path=tmp_path / "models.yaml",
+        catalog_loader=broken_loader,
+        model_lister=_unused_lister,
+        saver=tui._default_provider_saver,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test() as pilot:
+            await wait_until(
+                lambda: "provider_catalog_unavailable"
+                in app.query_one("#catalog-status", Static).content,
+                pilot,
+            )
+            assert app.query("#retry-catalog")
+
+    asyncio.run(scenario())
+
+
+async def _unused_lister(**kwargs: Any) -> list[Any]:
+    return []

@@ -28,7 +28,7 @@
 
 - **内置 Agent Loop（`agent`）**
   - **无参数即用**：交互式终端直接运行 `snow-agent` 即进入内置 Agent TUI，与选定模型流式对话并驱动工具执行；
-  - **模型配置**：`models.yaml` 声明 openai / anthropic 协议模型条目（`id`/`provider`/`protocol`/`base_url`/`model`/`api_key_file`），密钥只从文件按请求读取，不进环境变量与日志；`agent models` 离线查看已配置模型目录；
+  - **模型配置**：`models.yaml` 声明 openai / anthropic 协议模型条目（`id`/`provider`/`protocol`/`base_url`/`model`/`api_key_file`），或多供应商 `providers` 段（内联 key + 拉取的模型清单与思考强度选项）；首跑无配置时 TUI 引导选择供应商（目录来自 models.dev）→ 配 base URL 与 API key → 自动拉取模型；密钥不进环境变量与日志；`agent models` 离线查看已配置模型目录；
   - **首阶段工具**：Glob / Grep / Read / Write 四个文件工具严格限定在工作区内，只新建文件、绝不覆盖已有文件，`.git/`、`.env` 与密钥文件始终不可触达；
   - **两种使用方式**：`agent chat` 交互式多轮对话，`agent run --task TEXT` 单轮前台执行并输出最终答案与新建文件清单（`--json` 结构化）。
 
@@ -51,7 +51,7 @@
 
 ## 安装
 
-已发布至 [PyPI](https://pypi.org/project/snow-agent/0.2.9/)，要求 Python >= 3.10；运行时依赖 `httpx`（模型协议调用）、`textual`（内置 Agent TUI）与 `PyYAML`（`models.yaml` 解析），分层帮助与能力发现仍离线可用。
+已发布至 [PyPI](https://pypi.org/project/snow-agent/0.2.9/)，要求 Python >= 3.10；运行时依赖 `httpx`（模型协议调用）、`openai`（OpenAI 兼容协议客户端与模型清单）、`textual`（内置 Agent TUI）与 `PyYAML`（`models.yaml` 解析），分层帮助与能力发现仍离线可用。
 
 
 ```bash
@@ -100,7 +100,7 @@ snow-agent command run meishi -- unread            # 作为命名命令快速复
 
 ### 3. 内置 Agent Loop：直接与模型对话
 
-在 `~/.snow-agent/models.yaml`（或 `--config` 指定路径）声明模型条目后即可使用，无需 Daemon：
+首次运行直接进入引导向导：选供应商（目录来自 models.dev，或自建 vLLM/Ollama 端点）→ 确认 base URL 与 API key → 自动拉取该供应商的模型清单并保存到 `~/.snow-agent/models.yaml` 的 `providers` 段；也可手写条目（或 `--config` 指定路径）：
 ```yaml
 models:
   - id: gpt-6-luna
@@ -114,8 +114,8 @@ default_model: gpt-6-luna
 
 ```bash
 snow-agent agent models                            # 离线查看已配置模型目录
-snow-agent                                         # 交互式终端直接进入 Agent TUI
-snow-agent agent chat --cwd /path/to/repo          # 指定工作区的交互对话
+snow-agent                                         # 交互式终端直接进入 Agent TUI（无配置时先跑向导）
+snow-agent agent chat --cwd /path/to/repo          # 指定工作区的交互对话；/model 按供应商分组选模型与思考强度
 snow-agent agent run --task 'Summarize notes/ and write summary.md' --json
 ```
 

@@ -6,26 +6,42 @@ Invoking ``snow-agent`` with no arguments in an interactive terminal, or
 streams the model's answer into a Markdown widget, shows tool activity lines,
 and reports the files a turn created. One turn runs at a time; ctrl+j sends
 the input, ctrl+c cancels a running turn (or quits when idle). Follow-up
-turns reuse the same session; switching the model in the header select opens
-a new conversation and never replays the old provider's history.
+turns reuse the same session; switching models - via the header select or
+``/model`` - opens a new conversation and never replays the old provider's
+history. ``/model`` additionally picks a thinking intensity built from the
+model's reasoning options. Unrecognised slash input is sent to the model as
+regular text.
 
-textual and the core agent modules are imported lazily — importing this
-module (and therefore every CLI call that reads help) never loads them. The
-textual ``App`` classes are defined on first access of ``AgentTuiApp`` /
-``SetupNoticeApp`` through the module ``__getattr__`` below.
+When no model configuration exists yet, the guided
+:class:`ProviderSetupApp` runs first: it loads the models.dev provider
+catalog, lets the user pick a provider (or a custom endpoint), confirm the
+base URL and API key, fetches the provider's model list and saves it as a
+``providers`` section in models.yaml; the chat then starts with the saved
+configuration.
+
+textual and the core agent modules are imported lazily - importing this
+module (and therefore every CLI call that reads help) never loads them.
+The textual ``App`` classes are defined on first access of
+``AgentTuiApp`` / ``ProviderSetupApp`` through the module ``__getattr__``
+below.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from ..core.errors import SnowError
 
 #: Attributes materialised on first access by the module ``__getattr__``.
-_LAZY_APP_ATTRS = ("AgentTuiApp", "SetupNoticeApp")
+_LAZY_APP_ATTRS = ("AgentTuiApp", "ProviderSetupApp")
+
+#: Slug shape a custom provider id must fit (mirrors the parser rule).
+_PROVIDER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 def __getattr__(name: str) -> Any:
@@ -41,11 +57,34 @@ def _app_class(name: str) -> Any:
     return globals()[name]
 
 
-def _default_session_factory(entry: Any, tools: Any) -> Any:
+def _default_session_factory(entry: Any, tools: Any, thinking: Any = None) -> Any:
     """Build the real AgentSession; tests inject their own factory instead."""
     from ..core.agent_loop import AgentSession
 
-    return AgentSession(entry, tools)
+    return AgentSession(entry, tools, thinking=thinking)
+
+
+def _default_catalog_loader() -> Any:
+    """Load the provider catalog; runs inside a thread worker."""
+    from ..core.provider_catalog import load_catalog
+
+    return load_catalog()
+
+
+async def _default_model_lister(**kwargs: Any) -> Any:
+    """Discover a provider's models; runs inside an async worker."""
+    from ..core.provider_models import discover_models
+
+    return await discover_models(**kwargs)
+
+
+def _default_provider_saver(
+    config_path: Path, provider: dict[str, Any], *, default_model: str | None = None
+) -> Path:
+    """Persist one provider section; runs inside a thread worker."""
+    from ..core.agent_models import save_provider
+
+    return save_provider(config_path, provider, default_model=default_model)
 
 
 def _terminal_is_interactive() -> bool:
@@ -89,16 +128,27 @@ def launch(
         config = load_models_config(config_path)
         entry = select_model(config, model_id)
     except SnowError as err:
-        if err.code == "model_config_missing":
-            return _run_setup_notice(err)
-        _print_structured_error(err)
-        return 1
+        if err.code in ("model_config_missing", "model_config_empty"):
+            saved_path = _run_provider_setup(err)
+            if saved_path is None:
+                return 0
+            try:
+                config = load_models_config(saved_path)
+                entry = select_model(config, model_id)
+            except SnowError as reload_err:
+                _print_structured_error(reload_err)
+                return 1
+        else:
+            _print_structured_error(err)
+            return 1
     workspace = Path(cwd) if cwd is not None else Path(os.getcwd())
     from ..core.agent_tools import WorkspaceTools
 
     try:
         # Every configured key file is protected for the whole session, so a
-        # later model switch cannot expose another entry's key file.
+        # later model switch cannot expose another entry's key material.
+        # Inline provider keys live inside models.yaml itself, so those
+        # entries point at the document and protect it too.
         tools = WorkspaceTools(
             workspace, sensitive_paths=[item.api_key_path for item in config.entries]
         )
@@ -117,23 +167,20 @@ def launch(
     return code if isinstance(code, int) else 0
 
 
-def _run_setup_notice(err: SnowError) -> int:
-    """Show the friendly first-run screen for a missing model configuration."""
-    path = str(err.details.get("config_path", err.message))
-    lines = [
-        "Welcome to the snow-agent assistant.",
-        "",
-        f"No model configuration was found at {path}.",
-        "",
-        "Create a models.yaml file there with a top-level 'models' list, then run",
-        "'snow-agent agent models --help' to see the supported fields and",
-        "'snow-agent agent models' to verify the configuration.",
-        "",
-        "Press q or ctrl+c to exit.",
-    ]
-    app = _app_class("SetupNoticeApp")(lines)
+def _run_provider_setup(err: SnowError) -> Path | None:
+    """Run the guided provider setup; returns the saved config path.
+
+    ``None`` means the user quit without saving (exit code 0, like the
+    former static setup notice).
+    """
+    raw = err.details.get("config_path")
+    if not isinstance(raw, str) or not raw:
+        _print_structured_error(err)
+        return None
+    app = _app_class("ProviderSetupApp")(config_path=Path(raw))
     app.run()
-    return 0
+    result = getattr(app, "result", None)
+    return result if isinstance(result, Path) else None
 
 
 def _load_app_classes() -> None:
@@ -141,10 +188,132 @@ def _load_app_classes() -> None:
     global _APP_LOADED
     if globals().get("_APP_LOADED"):
         return
+    from textual import work
     from textual.app import App, ComposeResult
     from textual.binding import Binding
-    from textual.containers import VerticalScroll
-    from textual.widgets import Footer, Markdown, Select, Static, TextArea
+    from textual.containers import Vertical, VerticalScroll
+    from textual.screen import ModalScreen
+    from textual.widgets import (
+        Button,
+        Footer,
+        Input,
+        Markdown,
+        OptionList,
+        Select,
+        Static,
+        TextArea,
+    )
+    from textual.widgets.option_list import Option
+
+    class ModelPickerScreen(ModalScreen[str | None]):
+        """Modal model selection, grouped by provider with separators."""
+
+        CSS = """
+        ModelPickerScreen {
+            align: center middle;
+        }
+        #model-picker {
+            width: 64;
+            max-height: 70%;
+            border: tall $panel;
+            background: $surface;
+            padding: 1 2;
+        }
+        #model-picker OptionList {
+            height: auto;
+            max-height: 16;
+        }
+        """
+
+        BINDINGS = [
+            Binding("escape", "cancel", "Cancel"),
+            Binding("ctrl+c", "cancel", "Cancel"),
+        ]
+
+        def __init__(self, groups: list[tuple[str, tuple[Any, ...]]], current_id: str) -> None:
+            super().__init__()
+            self._groups = groups
+            self._current_id = current_id
+
+        def compose(self) -> ComposeResult:
+            with Vertical(id="model-picker"):
+                yield Static("Select a model (grouped by provider)", classes="picker-title")
+                option_list = OptionList(id="model-picker-options")
+                for label, entries in self._groups:
+                    option_list.add_option(Option(f"── {label} ──", disabled=True))
+                    for entry in entries:
+                        marker = "  · " if entry.id == self._current_id else ""
+                        option_list.add_option(Option(f"{marker}{entry.id}", id=entry.id))
+                yield option_list
+
+        def on_mount(self) -> None:
+            self.call_after_refresh(self.query_one("#model-picker-options", OptionList).focus)
+
+        def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+            if event.option.id:
+                self.dismiss(event.option.id)
+
+        def action_cancel(self) -> None:
+            self.dismiss(None)
+
+    class ThinkingPickerScreen(ModalScreen[Any]):
+        """Modal thinking-intensity selection for one model."""
+
+        CSS = """
+        ThinkingPickerScreen {
+            align: center middle;
+        }
+        #thinking-picker {
+            width: 56;
+            height: auto;
+            border: tall $panel;
+            background: $surface;
+            padding: 1 2;
+        }
+        #thinking-picker OptionList {
+            height: auto;
+            max-height: 12;
+        }
+        """
+
+        BINDINGS = [
+            Binding("escape", "cancel", "Cancel"),
+            Binding("ctrl+c", "cancel", "Cancel"),
+        ]
+
+        def __init__(self, model_id: str, choices: list[Any]) -> None:
+            super().__init__()
+            self._model_id = model_id
+            self._choices = choices
+
+        def compose(self) -> ComposeResult:
+            with Vertical(id="thinking-picker"):
+                yield Static(
+                    f"Thinking intensity for {self._model_id}", classes="picker-title"
+                )
+                option_list = OptionList(id="thinking-picker-options")
+                option_list.add_option(Option("provider default", id=""))
+                for index, choice in enumerate(self._choices):
+                    option_list.add_option(Option(choice.label, id=str(index)))
+                yield option_list
+
+        def on_mount(self) -> None:
+            self.call_after_refresh(
+                self.query_one("#thinking-picker-options", OptionList).focus
+            )
+
+        def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+            option_id = event.option.id
+            if option_id is None or option_id == "":
+                self.dismiss(None)
+                return
+            try:
+                self.dismiss(self._choices[int(option_id)])
+            except (IndexError, ValueError):
+                self.dismiss(None)
+
+        def action_cancel(self) -> None:
+            self.dismiss(None)
 
     class AgentTuiApp(App[None]):
         """Interactive conversation with the built-in agent loop."""
@@ -200,6 +369,7 @@ def _load_app_classes() -> None:
             tools: Any,
             workspace: Path,
             session_factory: Any,
+            thinking: Any = None,
         ) -> None:
             super().__init__()
             self._entries = tuple(entries)
@@ -207,7 +377,8 @@ def _load_app_classes() -> None:
             self._tools = tools
             self._workspace = workspace
             self._session_factory = session_factory
-            self._session = session_factory(entry, tools)
+            self._thinking = thinking
+            self._session = session_factory(entry, tools, thinking)
             self._turn_running = False
             self._switching = False
             self._activity: dict[str, tuple[str, Static]] = {}
@@ -225,16 +396,25 @@ def _load_app_classes() -> None:
             return self._entry
 
         @property
+        def current_thinking(self) -> Any:
+            """The thinking intensity applied to the active session."""
+            return self._thinking
+
+        @property
         def session(self) -> Any:
             """The active conversation session."""
             return self._session
 
         def header_text(self) -> str:
             entry = self._entry
-            return (
-                f"model: {entry.id}   provider: {entry.provider}   "
-                f"protocol: {entry.protocol}   workspace: {self._workspace}"
+            text = (
+                f"model: {entry.id}   provider: {entry.display_provider}   "
+                f"protocol: {entry.protocol}"
             )
+            if self._thinking is not None:
+                text += f"   thinking: {self._thinking.label}"
+            text += f"   workspace: {self._workspace}"
+            return text
 
         # ---- layout -----------------------------------------------------------
 
@@ -318,6 +498,17 @@ def _load_app_classes() -> None:
             text = self._input.text.strip()
             if not text:
                 return
+            if text.startswith("/"):
+                command, _, argument = text.partition(" ")
+                if command == "/model":
+                    self._input.text = ""
+                    self._open_model_picker(argument.strip() or None)
+                    return
+                if command == "/help":
+                    self._input.text = ""
+                    self._post_slash_help()
+                    return
+                # Unrecognised slash input falls through as regular text.
             self._input.text = ""
             self._input.read_only = True
             self._select.disabled = True
@@ -330,6 +521,16 @@ def _load_app_classes() -> None:
                 self._session.cancel()
             else:
                 self.exit()
+
+        def _post_slash_help(self) -> None:
+            lines = [
+                "slash commands:",
+                "  /model [ID]   pick a model (grouped by provider) and its thinking"
+                " intensity",
+                "  /help         show this help",
+                "anything else starting with '/' is sent to the model as regular text.",
+            ]
+            self._post_line("\n".join(lines), "note")
 
         async def _turn_worker(self, text: str) -> None:
             from ..core.agent_loop import (
@@ -440,11 +641,67 @@ def _load_app_classes() -> None:
             if entry is None:
                 self._revert_select()
                 return
+            self._switch_entry(entry, None)
+
+        def _open_model_picker(self, argument: str | None) -> None:
+            """Open the grouped model picker (or switch directly by id)."""
+            if self._turn_running:
+                self._post_line(
+                    "Finish or cancel the current turn before switching models.", "note"
+                )
+                return
+            if argument:
+                entry = next(
+                    (candidate for candidate in self._entries if candidate.id == argument),
+                    None,
+                )
+                if entry is None:
+                    self._post_line(
+                        f"/model: no model id {argument!r}; open /model without"
+                        " arguments to pick from the list.",
+                        "error",
+                    )
+                    return
+                self._switch_entry(entry, None)
+                return
+            self.push_screen(
+                ModelPickerScreen(self._model_groups(), self._entry.id),
+                self._model_picked,
+            )
+
+        def _model_groups(self) -> list[tuple[str, tuple[Any, ...]]]:
+            from ..core.agent_models import group_by_provider
+
+            return group_by_provider(self._entries)
+
+        def _model_picked(self, entry_id: str | None) -> None:
+            if not entry_id:
+                return
+            entry = next(
+                (candidate for candidate in self._entries if candidate.id == entry_id), None
+            )
+            if entry is None:
+                return
+            from ..core.agent_models import thinking_choices
+
+            choices = thinking_choices(entry)
+            if not choices:
+                self._switch_entry(entry, None)
+                return
+            self.push_screen(
+                ThinkingPickerScreen(entry.id, choices),
+                lambda choice: self._switch_entry(entry, choice),
+            )
+
+        def _switch_entry(self, entry: Any, thinking: Any) -> None:
+            """Rebuild the session for ``entry`` with ``thinking``; new conversation."""
+            if entry.id == self._entry.id and thinking == self._thinking:
+                return
             try:
-                session = self._session_factory(entry, self._tools)
+                session = self._session_factory(entry, self._tools, thinking)
             except SnowError as err:
                 self._post_line(
-                    f"Switch to {new_id} failed ({err.code});"
+                    f"Switch to {entry.id} failed ({err.code});"
                     f" keeping {self._entry.id}.",
                     "error",
                 )
@@ -452,16 +709,21 @@ def _load_app_classes() -> None:
                 return
             except Exception:  # noqa: BLE001 - a broken switch keeps the session
                 self._post_line(
-                    f"Switch to {new_id} failed; keeping {self._entry.id}.", "error"
+                    f"Switch to {entry.id} failed; keeping {self._entry.id}.", "error"
                 )
                 self._revert_select()
                 return
             self._entry = entry
+            self._thinking = thinking
             self._session = session
             self._conversation.remove_children()
             self._activity.clear()
+            self._revert_select()
             self._update_header()
-            self._post_line(f"Switched to {entry.id}; new conversation started.", "note")
+            note = f"Switched to {entry.id}; new conversation started."
+            if thinking is not None:
+                note = f"Switched to {entry.id} ({thinking.label}); new conversation started."
+            self._post_line(note, "note")
 
         def _revert_select(self) -> None:
             self._switching = True
@@ -471,28 +733,428 @@ def _load_app_classes() -> None:
         def _update_header(self) -> None:
             self.query_one("#header", Static).update(self.header_text())
 
-    class SetupNoticeApp(App[None]):
-        """First-run notice shown when no model configuration exists."""
+    class ProviderSetupApp(App[None]):
+        """Guided first-run provider setup: provider → credentials → models.
+
+        The provider list and the per-model reasoning metadata come from
+        the models.dev catalog (loaded through ``catalog_loader``); the
+        model ids come from the provider's own listing endpoint (through
+        ``model_lister``), with the catalog as fallback. The result is
+        saved as one ``providers`` section of models.yaml via ``saver``.
+        Every collaborator is injectable so the whole flow tests headless.
+        """
 
         CSS = """
         #setup {
             padding: 1 2;
+            height: 1fr;
+            overflow-y: auto;
+        }
+        .stage-title {
+            color: $accent;
+        }
+        .hint {
+            color: $text-muted;
+            margin-top: 1;
+        }
+        .status {
+            color: $secondary;
+            margin-top: 1;
+        }
+        ProviderSetupApp Input {
+            margin-top: 1;
+        }
+        ProviderSetupApp OptionList {
+            height: auto;
+            max-height: 12;
+            margin-top: 1;
+        }
+        ProviderSetupApp Button {
+            margin-top: 1;
+            margin-right: 1;
         }
         """
 
         BINDINGS = [
-            Binding("ctrl+c", "quit", "Quit"),
-            Binding("q", "quit", "Quit"),
-            Binding("escape", "quit", "Quit"),
+            Binding("ctrl+c", "quit_setup", "Quit without saving"),
         ]
 
-        def __init__(self, lines: list[str]) -> None:
+        def __init__(
+            self,
+            *,
+            config_path: Path,
+            catalog_loader: Callable[[], Any] = _default_catalog_loader,
+            model_lister: Callable[..., Any] = _default_model_lister,
+            saver: Callable[..., Any] = _default_provider_saver,
+        ) -> None:
             super().__init__()
-            self._lines = lines
+            self._config_path = config_path
+            self._catalog_loader = catalog_loader
+            self._model_lister = model_lister
+            self._saver = saver
+            self._catalog: Any = None
+            self._providers: list[Any] = []
+            self._provider: Any = None  # catalog provider, or None for custom
+            self._discovered: list[Any] = []
+            self._chosen_model: str | None = None
+            self._pending: dict[str, str] | None = None
+            #: The saved models.yaml path after a successful save.
+            self.result: Path | None = None
 
         def compose(self) -> ComposeResult:
-            yield Static("\n".join(self._lines), id="setup", markup=False)
+            with Vertical(id="setup"):
+                yield Static(
+                    "Welcome to the snow-agent assistant.", classes="stage-title"
+                )
+                yield Static(
+                    f"Model configuration will be saved to {self._config_path}.",
+                    classes="hint",
+                )
+                yield Vertical(id="setup-body")
+            yield Footer()
+
+        def on_mount(self) -> None:
+            self._body.mount(
+                Static("Loading the provider catalog (models.dev)…", id="catalog-status")
+            )
+            self._catalog_worker()
+
+        @property
+        def _body(self) -> Vertical:
+            return self.query_one("#setup-body", Vertical)
+
+        def _status_line(self, err: SnowError) -> str:
+            steps = " ".join(err.next_steps or ())
+            return f"error[{err.code}]: {err.message}\n  next: {steps}"
+
+        # ---- catalog stage --------------------------------------------------
+
+        @work(thread=True, exclusive=True, group="catalog")
+        def _catalog_worker(self) -> None:
+            try:
+                catalog = self._catalog_loader()
+            except SnowError as err:
+                self.call_from_thread(self._catalog_failed, err)
+                return
+            except Exception:  # noqa: BLE001 - any loader break is a setup failure
+                self.call_from_thread(
+                    self._catalog_failed,
+                    SnowError(
+                        "provider_catalog_unavailable",
+                        "The provider catalog could not be loaded.",
+                        next_steps=("Retry, or configure models.yaml manually.",),
+                    ),
+                )
+                return
+            self.call_from_thread(self._catalog_loaded, catalog)
+
+        def _catalog_loaded(self, catalog: Any) -> None:
+            self._catalog = catalog
+            self._providers = catalog.providers()
+            self._show_providers()
+
+        def _catalog_failed(self, err: SnowError) -> None:
+            body = self._body
+            status = body.query_one("#catalog-status", Static)
+            status.update(self._status_line(err))
+            body.mount(Button("Retry", id="retry-catalog"))
+
+        def _show_providers(self) -> None:
+            body = self._body
+            body.remove_children()
+            body.mount(Static("Pick a model provider", classes="stage-title"))
+            body.mount(
+                Static(
+                    "The list comes from the models.dev catalog; type to filter."
+                    " Pick 'Custom endpoint' for self-hosted vLLM, Ollama and"
+                    " other OpenAI-compatible services.",
+                    classes="hint",
+                )
+            )
+            body.mount(Input(placeholder="filter providers…", id="provider-filter"))
+            option_list = OptionList(id="provider-list")
+            self._add_provider_options(option_list, "")
+            body.mount(option_list)
+            self.call_after_refresh(option_list.focus)
+
+        def _add_provider_options(self, option_list: OptionList, query: str) -> None:
+            option_list.add_option(
+                Option("Custom endpoint (self-hosted vLLM, Ollama, …)", id="__custom__")
+            )
+            needle = query.strip().lower()
+            shown = 0
+            for provider in self._providers:
+                if shown >= 300:
+                    break
+                label = f"{provider.name} ({provider.id})"
+                if needle and needle not in label.lower():
+                    continue
+                option_list.add_option(Option(label, id=provider.id))
+                shown += 1
+
+        # ---- credentials stage ------------------------------------------------
+
+        def _show_credentials(self) -> None:
+            body = self._body
+            body.remove_children()
+            custom = self._provider is None
+            if custom:
+                body.mount(Static("Custom endpoint", classes="stage-title"))
+                body.mount(
+                    Static(
+                        "Choose a provider id (slug) and the protocol; the model"
+                        " list is fetched from your endpoint.",
+                        classes="hint",
+                    )
+                )
+                body.mount(Input(placeholder="provider id, e.g. my-vllm", id="custom-id"))
+                body.mount(
+                    Select(
+                        [("openai", "openai"), ("anthropic", "anthropic")],
+                        value="openai",
+                        allow_blank=False,
+                        id="custom-protocol",
+                    )
+                )
+                base_prefill = ""
+            else:
+                provider = self._provider
+                body.mount(
+                    Static(f"Provider: {provider.name} ({provider.id})", classes="stage-title")
+                )
+                body.mount(Static(f"protocol: {provider.protocol}", classes="hint"))
+                if provider.env_var:
+                    body.mount(
+                        Static(
+                            f"The provider documents the key environment variable"
+                            f" {provider.env_var}.",
+                            classes="hint",
+                        )
+                    )
+                base_prefill = provider.api_base
+            body.mount(Input(value=base_prefill, placeholder="https://…/v1", id="base-url"))
+            body.mount(Input(password=True, placeholder="API key", id="api-key"))
+            body.mount(Button("Fetch models", id="fetch-models", variant="primary"))
+            body.mount(Button("Back", id="back-providers"))
+            body.mount(Static("", id="cred-status", classes="status"))
+            self.call_after_refresh(self.query_one("#base-url", Input).focus)
+
+        # ---- model stage ------------------------------------------------------
+
+        def _show_models(self, models: list[Any]) -> None:
+            body = self._body
+            body.remove_children()
+            source = models[0].source if models else "endpoint"
+            body.mount(Static(f"{len(models)} models ({source})", classes="stage-title"))
+            if source == "catalog":
+                body.mount(
+                    Static(
+                        "The endpoint exposes no listing route or could not be"
+                        " reached; the catalog model list is shown instead.",
+                        classes="hint",
+                    )
+                )
+            option_list = OptionList(id="model-list")
+            for model in models:
+                label = model.id + ("  · thinking" if model.reasoning else "")
+                option_list.add_option(Option(label, id=model.id))
+            body.mount(option_list)
+            body.mount(
+                Button(
+                    "Save and start chatting", id="save-provider", variant="primary",
+                    disabled=True,
+                )
+            )
+            body.mount(Button("Back", id="back-credentials"))
+            body.mount(Static("", id="save-status", classes="status"))
+            self.call_after_refresh(option_list.focus)
+
+        # ---- widget events ------------------------------------------------------
+
+        def on_input_changed(self, event: Input.Changed) -> None:
+            if event.input.id != "provider-filter":
+                return
+            option_list = self.query_one("#provider-list", OptionList)
+            option_list.clear_options()
+            self._add_provider_options(option_list, event.value)
+
+        def on_input_submitted(self, event: Input.Submitted) -> None:
+            if event.input.id in ("base-url", "api-key"):
+                self._start_fetch()
+
+        def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+            if event.option_list.id == "provider-list":
+                option_id = event.option.id
+                if option_id == "__custom__":
+                    self._provider = None
+                else:
+                    self._provider = next(
+                        (item for item in self._providers if item.id == option_id), None
+                    )
+                self._show_credentials()
+            elif event.option_list.id == "model-list" and event.option.id:
+                self._chosen_model = event.option.id
+                try:
+                    save_button = self.query_one("#save-provider", Button)
+                except Exception:  # noqa: BLE001 - stage not mounted yet
+                    return
+                save_button.disabled = False
+
+        def on_button_pressed(self, event: Button.Pressed) -> None:
+            if event.button.id == "retry-catalog":
+                status = self._body.query_one("#catalog-status", Static)
+                status.update("Loading the provider catalog (models.dev)…")
+                self._catalog_worker()
+            elif event.button.id == "fetch-models":
+                self._start_fetch()
+            elif event.button.id == "back-providers":
+                self._show_providers()
+            elif event.button.id == "back-credentials":
+                self._show_credentials()
+            elif event.button.id == "save-provider":
+                self._save()
+
+        def action_quit_setup(self) -> None:
+            self.exit()
+
+        # ---- flow helpers -------------------------------------------------------
+
+        def _input_value(self, widget_id: str) -> str:
+            try:
+                return self.query_one(f"#{widget_id}", Input).value.strip()
+            except Exception:  # noqa: BLE001 - stage not mounted
+                return ""
+
+        def _current_protocol(self) -> str:
+            if self._provider is not None:
+                return self._provider.protocol
+            try:
+                return str(self.query_one("#custom-protocol", Select).value)
+            except Exception:  # noqa: BLE001 - stage not mounted
+                return "openai"
+
+        def _current_provider_id(self) -> str:
+            if self._provider is not None:
+                return self._provider.id
+            return self._input_value("custom-id")
+
+        def _start_fetch(self) -> None:
+            status = self._body.query_one("#cred-status", Static)
+            provider_id = self._current_provider_id()
+            base_url = self._input_value("base-url")
+            api_key = self._input_value("api-key")
+            if self._provider is None and (
+                not provider_id or _PROVIDER_ID_RE.match(provider_id) is None
+            ):
+                status.update(
+                    "error[invalid_provider_id]: the provider id must be a short slug"
+                    " (letters, digits, '.', '_' or '-')."
+                )
+                return
+            if not base_url.startswith(("http://", "https://")) or not api_key:
+                status.update("Fill in the base URL and the API key, then fetch again.")
+                return
+            # Credentials are captured here: the model stage below removes the
+            # input widgets, and saving must not depend on destroyed controls.
+            self._pending = {
+                "provider_id": provider_id,
+                "protocol": self._current_protocol(),
+                "base_url": base_url,
+                "api_key": api_key,
+            }
+            self._fetch_models_worker()
+
+        @work(exclusive=True, group="models")
+        async def _fetch_models_worker(self) -> None:
+            status = self._body.query_one("#cred-status", Static)
+            pending = self._pending
+            catalog_models: list[Any] = []
+            if self._provider is not None:
+                catalog_models = list(self._catalog.models_for(self._provider.id))
+            status.update("Fetching models from the provider…")
+            try:
+                models = await self._model_lister(
+                    protocol=pending["protocol"],
+                    base_url=pending["base_url"],
+                    api_key=pending["api_key"],
+                    catalog_models=catalog_models,
+                )
+            except SnowError as err:
+                status.update(self._status_line(err))
+                return
+            except Exception:  # noqa: BLE001 - the wizard must survive any fetch error
+                status.update(
+                    "error[model_request_failed]: the fetch failed unexpectedly;"
+                    " check the base URL and key, then retry."
+                )
+                return
+            if not models:
+                status.update(
+                    "error[model_list_empty]: the endpoint returned no models;"
+                    " check the base URL and key, then retry."
+                )
+                return
+            self._discovered = list(models)
+            self._chosen_model = None
+            self._show_models(self._discovered)
+
+        def _save(self) -> None:
+            if not self._chosen_model or not self._discovered or not self._pending:
+                return
+            pending = self._pending
+            provider_id = pending["provider_id"]
+            provider: dict[str, Any] = {
+                "id": provider_id,
+                "protocol": pending["protocol"],
+                "base_url": pending["base_url"],
+                "api_key": pending["api_key"],
+            }
+            if self._provider is not None and self._provider.name != provider_id:
+                provider["name"] = self._provider.name
+            provider["models"] = [
+                {
+                    "id": model.id,
+                    **({"name": model.name} if model.name else {}),
+                    "reasoning": bool(model.reasoning),
+                    **(
+                        {"reasoning_options": [dict(option) for option in model.reasoning_options]}
+                        if model.reasoning_options
+                        else {}
+                    ),
+                }
+                for model in self._discovered
+            ]
+            default_model = f"{provider_id}/{self._chosen_model}"
+            self._save_worker(provider, default_model)
+
+        @work(thread=True, exclusive=True, group="save")
+        def _save_worker(self, provider: dict[str, Any], default_model: str) -> None:
+            try:
+                path = self._saver(self._config_path, provider, default_model=default_model)
+            except SnowError as err:
+                self.call_from_thread(
+                    self._save_failed, self._status_line(err)
+                )
+                return
+            except Exception:  # noqa: BLE001 - surface as a retryable save failure
+                self.call_from_thread(
+                    self._save_failed,
+                    "error[model_config_invalid]: saving failed unexpectedly; retry"
+                    " or configure models.yaml manually.",
+                )
+                return
+            self.call_from_thread(self._saved, path)
+
+        def _save_failed(self, message: str) -> None:
+            try:
+                self.query_one("#save-status", Static).update(message)
+            except Exception:  # noqa: BLE001 - stage not mounted
+                pass
+
+        def _saved(self, path: Path) -> None:
+            self.result = path
+            self.exit()
 
     globals()["AgentTuiApp"] = AgentTuiApp
-    globals()["SetupNoticeApp"] = SetupNoticeApp
+    globals()["ProviderSetupApp"] = ProviderSetupApp
     _APP_LOADED = True

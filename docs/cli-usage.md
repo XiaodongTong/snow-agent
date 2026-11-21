@@ -268,26 +268,54 @@ Daemon 重启自动恢复中断任务（依据 SQLite 中的持久记录核实�
 
 ## 内置 Agent Loop：与配置的模型直接对话
 
-`agent` 命令组驱动内置 Agent Loop：从 `models.yaml` 选定一个模型，在工作区内循环调用文件工具，直到给出最终答案。不需要 daemon，也不产生任务记录。交互式终端（stdin 与 stdout 均为 TTY）直接运行 `snow-agent`（无参数）即启动该 Agent TUI，等价于 `snow-agent agent chat` 的默认参数；非交互终端无参数调用输出根帮助。
+`agent` 命令组驱动内置 Agent Loop：从 `models.yaml` 选定一个模型，在工作区内循环调用文件工具，直到给出最终答案。不需要 daemon，也不产生任务记录。交互式终端（stdin 与 stdout 均为 TTY）直接运行 `snow-agent`（无参数）即启动该 Agent TUI，等价于 `snow-agent agent chat` 的默认参数；非交互终端无参数调用输出根帮助。没有可用模型配置时，TUI 先进入引导式供应商配置（见下），完成后自动进入对话。
+
+OpenAI 协议经官方 `openai` Python SDK 传输（`AsyncOpenAI` 指向各供应商的 OpenAI 兼容端点，重试关闭以保持轮次自身的超时与取消语义）；供应商与模型元数据（base URL、思考强度选项等）不内置在项目里，运行时从 models.dev 目录拉取并缓存。
 
 ### 模型配置 models.yaml
 
-配置按 `--config PATH` > `$SNOW_AGENT_CONFIG_DIR/models.yaml` > `~/.snow-agent/models.yaml` 解析：
+配置按 `--config PATH` > `$SNOW_AGENT_CONFIG_DIR/models.yaml` > `~/.snow-agent/models.yaml` 解析。两种顶层段可共存：
 
 ```yaml
+# 手写扁平条目（原有格式，继续支持）
 models:
   - id: gpt-6-luna              # 选择 id，区分大小写且不可重复
     provider: openai            # 展示用供应商标识
     protocol: openai            # openai 或 anthropic
-    base_url: https://api.example.com/v1   # 必须 HTTPS
+    base_url: https://api.example.com/v1   # 必须 HTTPS（loopback 主机允许 http）
     model: gpt-6-luna           # 上游模型 id
     api_key_file: ./keys/openai.txt        # 相对 models.yaml 所在目录
-default_model: gpt-6-luna       # 可选；省略时默认选第一个条目
+
+# 引导配置写入的供应商段
+providers:
+  - id: zhipu                   # 供应商 slug（字母/数字/./_/-）
+    name: Zhipu GLM             # 可选展示名；/model 分组标题用它
+    protocol: openai
+    base_url: https://open.bigmodel.cn/api/paas/v4
+    api_key: <单行密钥>          # 与 api_key_file 二选一
+    models:                     # 拉取到的模型清单及其元数据
+      - id: glm-4.7             # 上游模型 id；选择 id 变为 zhipu/glm-4.7
+        name: GLM-4.7
+        reasoning: true
+        reasoning_options:      # 思考强度取值，来自 models.dev 目录
+          - type: effort
+            values: [low, high]
+default_model: zhipu/glm-4.7    # 可选；省略时默认选第一个条目
 ```
 
-- `api_key_file` 指向存有单行明文密钥的文件，按请求即时读取；密钥不进环境变量、日志或 shell，缺文件、空白或含换行返回 `model_api_key_invalid`。
+- 供应商条目的模型选择 id 统一为 `<provider id>/<model id>` 命名空间，与扁平条目在同一全局唯一性约束下。
+- `api_key`（内联，随 models.yaml 以 0600 权限保存，文件本身列入工具敏感路径）或 `api_key_file`（单行明文，按请求即时读取）必须恰好其一；密钥不进环境变量、日志或 shell，缺失/空白/含换行返回 `model_api_key_invalid`。
 - 模型选择优先级：`--model ID` > `default_model` > 第一个条目；id 区分大小写，未匹配返回 `model_not_found`。
-- 配置缺失返回 `model_config_missing`；YAML 或字段不合法返回 `model_config_invalid`；`models` 为空返回 `model_config_empty`。
+- 配置缺失返回 `model_config_missing`；YAML 或字段不合法返回 `model_config_invalid`；两段均为空返回 `model_config_empty`。
+
+### 首跑引导：从零配置到可用模型
+
+`snow-agent agent chat`（或无参数 TUI）在 models.yaml 缺失或为空时进入引导向导：
+
+1. 拉取 models.dev 供应商目录（扁平 JSON，顶层即 provider id 到条目的映射；缓存于 `$SNOW_AGENT_CONFIG_DIR/provider-catalog.json`，7 天刷新、失败回退旧缓存；`SNOW_AGENT_CATALOG_URL` 可覆盖端点；拉取或校验失败且无缓存返回 `provider_catalog_unavailable`）。
+2. 过滤并选择供应商，或选「Custom endpoint」接入自建 vLLM/Ollama 等（自填 provider slug 与协议，base URL 允许 loopback http）。
+3. 确认 base URL（目录预填）与 API key；点 Fetch models 从供应商 `GET /models` 拉取模型清单（Anthropic 协议走 `GET /v1/models`），目录元数据补齐每模型的思考强度选项；端点无清单路由或不可达时回退目录列表，鉴权/限流错误就地显示，可修改后重试。
+4. 选定默认模型后保存：供应商段原子写入 models.yaml（0600、flock 串行、写前校验、保留已有内容；已有 `default_model` 优先，若其引用的条目在本次合并中消失则改用本次所选或移除），随后自动进入对话。
 
 ### agent models：离线查看模型目录
 
@@ -297,7 +325,7 @@ snow-agent agent models --json
 snow-agent agent models --config ./llm/models.yaml
 ```
 
-只读配置元数据（id、provider、protocol、上游 model、default 标记、配置路径），不读密钥文件、不访问网络。文本模式每行一个模型并附配置路径；`--json` 输出 `{schema_version, ok, models:[{id, provider, protocol, model, default}], config_path}`。
+只读配置元数据（id、provider、provider_name、protocol、上游 model、reasoning、default 标记、配置路径），不读密钥文件、不访问网络。文本模式每行一个模型并附配置路径；`--json` 输出 `{schema_version, ok, models:[{id, provider, provider_name, protocol, model, reasoning, default}], config_path}`。
 
 ### agent chat：交互式 TUI 对话
 
@@ -308,8 +336,9 @@ snow-agent agent chat --config ./llm/models.yaml --cwd /workspace/repo
 
 - 与无参数运行 `snow-agent` 打开的是同一 TUI；`--model` 指定起始模型，`--cwd` 指定工具工作区（默认当前目录）。
 - ctrl+j 发送多行输入；ctrl+c 取消运行中的轮次，空闲时退出。回答以 Markdown 流式渲染，逐工具显示开始/成功/失败行，轮次结束汇报新建文件。
-- 后续轮次复用同一会话（每个模型保留各自对话）；空闲时经顶部模型菜单切换模型会开启全新对话，旧 provider 永远不会收到旧历史。
-- 需要交互终端：`--json`、`--no-input` 或非 TTY 调用返回结构化 `agent_chat_not_interactive` 并指向 `agent run`。缺少 `models.yaml` 时 TUI 显示首启配置引导界面。
+- 斜杠命令：`/model`（或 `/model <id>` 直接切换）打开按供应商分组（分隔线 + 供应商展示名）的模型选择器；所选模型带 `reasoning_options` 时继续弹出思考强度选择器（选项完全来自配置里的目录数据，`effort` 档映射为 `reasoning_effort`，`toggle` 映射为供应商侧思考开关，`budget_tokens` 映射为思考预算；选「provider default」则不发送任何思考参数），选中后重建会话并在顶栏显示 `thinking: …`；`/help` 列出命令；其余以 `/` 开头的输入按普通正文发送给模型。
+- 后续轮次复用同一会话（每个模型保留各自对话）；空闲时经顶部模型菜单或 `/model` 切换模型会开启全新对话，旧 provider 永远不会收到旧历史。
+- 需要交互终端：`--json`、`--no-input` 或非 TTY 调用返回结构化 `agent_chat_not_interactive` 并指向 `agent run`。缺少可用模型配置时进入首跑引导向导；退出向导（未保存）以退出码 0 结束。
 
 ### agent run：单轮前台执行
 
@@ -332,9 +361,9 @@ snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna --task 'List 
 | `Read` | `path`, `start_line?`, `line_count?` | 按行读取 UTF-8 文本；窗口默认/上限 2000 行、返回 256 KiB、单次调用读取 8 MiB、单行缓冲 1 MiB（超长行按标记截断），截断带标记 |
 | `Write` | `path`, `content` | 仅新建：父目录须已存在、目标不得存在，已有文件绝不覆盖；内容上限 256 KiB |
 
-- `.git/`、`.env`/`*.env` 与当前配置引用的全部密钥文件（含经 symlink 指向者）对遍历跳过、对直接访问返回 `sensitive_path`；symlink 逃逸与绝对路径、`..` 一律拒绝。
+- `.git/`、`.env`/`*.env` 与当前配置引用的全部密钥文件（含经 symlink 指向者）对遍历跳过、对直接访问返回 `sensitive_path`；models.yaml 本身仅在有条目使用内联 `api_key` 时列入敏感路径（此时条目的 key 路径即指向该文件），纯 `api_key_file` 配置下保护落在各 key 文件上；symlink 逃逸与绝对路径、`..` 一律拒绝。
 - 每轮最多 12 次模型请求，单次响应 180s 超时，单条工具结果 64 KiB（超限截断并带 `truncated` 标记）。
-- 协议路由：`openai` 经直连 httpx SSE 流式传输 POST `<base_url>/chat/completions`（请求体 `model` 为配置的模型 id；`gpt-6-luna` 携带工具时发送 `reasoning_effort=none`）；`anthropic` 经直连 httpx SSE 流式传输 `<base_url>/v1/messages`，thinking 块（含 signature）在该会话历史中原样保留与回放。
+- 协议路由：`openai` 经官方 openai SDK 流式 POST `<base_url>/chat/completions`（请求体 `model` 为配置的模型 id，重试关闭；思考强度按选择映射 `reasoning_effort` 或供应商思考参数——toggle 开关按条目 `provider` 标识与目录供应商 id 一致来选定参数名，自拟 provider 名的条目统一发送 `enable_thinking`；未选择且 `gpt-6-luna` 携带工具时保留 `reasoning_effort=none` 兼容行为）；`anthropic` 经直连 httpx SSE 流式传输 `<base_url>/v1/messages`（思考强度映射为 `thinking` 体参数，预算封顶 16384 以低于 `max_tokens`），thinking 块（含 signature）在该会话历史中原样保留与回放。
 - 失败或取消的轮次把会话历史恢复到轮前快照：下一轮从干净状态开始，已执行的 Write 永不回放；取消在流块间、工具执行前与批间生效（取消时先撤销挂起的流读取任务再关闭流），一轮运行中再次提交返回 `turn_in_progress`。工具调用抛出意外异常时本轮以 `tool_execution_failed` 终止并同样恢复历史。
 
 agent 命令组的错误码：
@@ -343,9 +372,10 @@ agent 命令组的错误码：
 | --- | --- | --- |
 | `agent_chat_not_interactive` | `agent chat` 遇到非 TTY 或 `--json`/`--no-input` | 改用 `agent run --task TEXT [--json]` |
 | `invalid_task_input` | `--task` 为空 | 传入非空任务文本 |
-| `model_config_missing` / `model_config_invalid` / `model_config_empty` | models.yaml 缺失、不合法或为空 | 按 error 详情修正或用 `--config` 指向有效文件 |
+| `model_config_missing` / `model_config_invalid` / `model_config_empty` | models.yaml 缺失、不合法或为空 | 走首跑引导，或按 error 详情修正 / 用 `--config` 指向有效文件 |
+| `provider_catalog_unavailable` | 引导向导拉不到或校验不过供应商目录，且无缓存（`details` 区分网络失败与文档无效） | 恢复网络后重试；用 `SNOW_AGENT_CATALOG_URL` 指向可达镜像；或手写 models.yaml |
 | `model_not_found` | `--model` id 不存在（区分大小写） | `agent models` 查可用 id |
-| `model_api_key_invalid` | 密钥文件缺失、空白或含换行 | 写入单行明文密钥并核对 `api_key_file` |
+| `model_api_key_invalid` | 密钥缺失、空白或含换行 | 修正内联 `api_key` 或密钥文件 |
 | `invalid_workspace` | `--cwd` 不是已存在目录 | 指向已存在的工作区目录 |
 | `tool_execution_failed` | 工具调用抛出意外异常，本轮终止（新建文件在 `details.files`） | 重试任务；持续失败则简化任务 |
 | `model_auth_failed` / `model_rate_limited` / `model_request_failed` / `model_stream_interrupted` / `model_request_timeout` | 供应商侧鉴权、限流、请求失败、流中断或超时 | 按 `next_steps` 重试或换模型 |
