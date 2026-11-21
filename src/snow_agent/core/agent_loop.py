@@ -38,7 +38,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
 
-from .agent_models import ModelEntry
+from .agent_models import ModelEntry, ThinkingChoice
 from .agent_tools import WorkspaceTools
 from .errors import SnowError
 from .model_adapter import (
@@ -222,6 +222,7 @@ class AgentSession:
         tools: WorkspaceTools,
         *,
         limits: LoopLimits | None = None,
+        thinking: ThinkingChoice | None = None,
     ) -> None:
         self._entry = entry
         self._tools = tools
@@ -230,11 +231,17 @@ class AgentSession:
         self._history: list[dict[str, Any]] = []
         self._cancel_event = asyncio.Event()
         self._running = False
+        self._thinking = thinking
 
     @property
     def adapter(self) -> ModelAdapter:
         """The protocol adapter built for this session's model entry."""
         return self._adapter
+
+    @property
+    def thinking(self) -> ThinkingChoice | None:
+        """The thinking intensity selected for this session's requests."""
+        return self._thinking
 
     @property
     def history_len(self) -> int:
@@ -277,7 +284,7 @@ class AgentSession:
             self._history.append(self._adapter.user_message(user_text))
             for _request_number in range(self._limits.max_model_requests):
                 stream = self._adapter.stream(
-                    self._history, self._tools.schemas(), api_key
+                    self._history, self._tools.schemas(), api_key, thinking=self._thinking
                 )
                 anext_task: asyncio.Future[Any] | None = None
                 cancel_task = loop.create_task(self._cancel_event.wait())

@@ -12,21 +12,26 @@ base URL and upstream model id) and a neutral agent-loop stream:
 - :class:`StreamDone` - the model finished this response; when no tool
   calls were emitted the accumulated text is the final answer.
 
-Two adapters ship, both over a direct httpx streaming transport. OpenAI
-Chat Completions POST to ``<base_url>/chat/completions`` and send the
-configured model id (no provider prefix). The Anthropic Messages protocol
-for MiniMax-style endpoints POSTs to ``<base_url>/v1/messages``; raw SSE
-frames let this adapter assemble thinking blocks (with signature fields),
-text blocks and ``tool_use`` blocks verbatim and replay them only in this
-adapter's own conversation history.
+Two adapters ship. OpenAI Chat Completions runs on the official
+``openai`` SDK (:class:`openai.AsyncOpenAI` with the entry's base URL and
+key, retries off) so SSE framing, streamed ``tool_calls`` parsing and the
+error taxonomy stay maintained upstream; the configured model id is sent
+without a provider prefix and thinking intensities map to
+``reasoning_effort`` or provider-specific body fields. The Anthropic
+Messages protocol for MiniMax-style endpoints stays on a direct httpx
+streaming transport posting to ``<base_url>/v1/messages``; raw SSE frames
+let this adapter assemble thinking blocks (with signature fields), text
+blocks and ``tool_use`` blocks verbatim and replay them only in this
+adapter's own conversation history, while thinking intensities map to the
+``thinking`` body parameter.
 
-httpx is imported lazily (through :func:`_openai_async_client` and
-:func:`_anthropic_async_client`) so importing this module never loads it;
-tests patch those seams with fakes. Errors are mapped to :class:`SnowError`
-codes (``model_auth_failed``, ``model_rate_limited``,
-``model_request_failed``, ``model_stream_interrupted``) carrying the
-provider status code and error category only - never the API key, auth
-headers or provider error bodies.
+The SDK and httpx clients are imported lazily (through
+:func:`_openai_sdk_client` and :func:`_anthropic_async_client`) so
+importing this module never loads them; tests patch those seams with
+fakes. Errors are mapped to :class:`SnowError` codes
+(``model_auth_failed``, ``model_rate_limited``, ``model_request_failed``,
+``model_stream_interrupted``) carrying the provider status code and error
+category only - never the API key, auth headers or provider error bodies.
 Logging records protocol, provider and status code only.
 """
 
@@ -35,11 +40,11 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from .agent_models import ModelEntry
+from .agent_models import ModelEntry, ThinkingChoice
 from .errors import SnowError
 from .logutil import log_event
 
@@ -50,15 +55,26 @@ ANTHROPIC_MAX_TOKENS = 32768
 #: ``anthropic-version`` header sent with every Anthropic Messages request.
 _ANTHROPIC_API_VERSION = "2023-06-01"
 
-#: Read/write/pool timeout (seconds) for the direct httpx transport; the
-#: agent loop keeps its own per-request deadline on top of this guard.
-_ANTHROPIC_HTTP_TIMEOUT = 120.0
+#: Read/write/pool timeout (seconds) for the model transports; the agent
+#: loop keeps its own per-request deadline on top of this guard.
+_HTTP_TIMEOUT = 120.0
 
-#: Connect timeout (seconds) for the direct httpx transport.
-_ANTHROPIC_HTTP_CONNECT_TIMEOUT = 30.0
+#: Connect timeout (seconds) for the model transports.
+_HTTP_CONNECT_TIMEOUT = 30.0
+
+#: Thinking budget cap for Anthropic Messages requests; must stay below
+#: :data:`ANTHROPIC_MAX_TOKENS` so the answer keeps room.
+_ANTHROPIC_THINKING_BUDGET_CAP = 16384
 
 #: OpenAI model id that needs ``reasoning_effort="none"`` on tool calls.
 _REASONING_NONE_MODEL = "gpt-6-luna"
+
+#: Provider-specific request bodies for toggle-style thinking switches;
+#: every other provider gets the common ``enable_thinking`` flag.
+_TOGGLE_THINKING_BODIES: dict[str, Callable[[bool], dict[str, Any]]] = {
+    "zhipu": lambda on: {"thinking": {"type": "enabled" if on else "disabled"}},
+    "zai": lambda on: {"thinking": {"type": "enabled" if on else "disabled"}},
+}
 
 _UNKNOWN_PROTOCOL_MESSAGE = (
     "Set 'protocol' of the model entry to 'openai' or 'anthropic'."
@@ -107,19 +123,27 @@ def _streaming_http_client() -> Any:
     import httpx
 
     return httpx.AsyncClient(
-        timeout=httpx.Timeout(
-            _ANTHROPIC_HTTP_TIMEOUT, connect=_ANTHROPIC_HTTP_CONNECT_TIMEOUT
-        )
+        timeout=httpx.Timeout(_HTTP_TIMEOUT, connect=_HTTP_CONNECT_TIMEOUT)
     )
 
 
-def _openai_async_client() -> Any:
-    """Build the streaming HTTP client for OpenAI Chat Completions.
+def _openai_sdk_client(base_url: str, api_key: str) -> Any:
+    """Build the ``openai`` SDK client for Chat Completions requests.
 
-    Module-level seam so tests inject an ``httpx.AsyncClient`` with a
-    scripted transport.
+    Module-level seam so tests inject a client bound to a scripted
+    transport. The SDK retries nothing (``max_retries=0``): the agent
+    loop owns the deadlines and cancellation semantics, so a silent
+    retry would break both.
     """
-    return _streaming_http_client()
+    import httpx2
+    from openai import AsyncOpenAI
+
+    return AsyncOpenAI(
+        base_url=base_url,
+        api_key=api_key,
+        max_retries=0,
+        timeout=httpx2.Timeout(_HTTP_TIMEOUT, connect=_HTTP_CONNECT_TIMEOUT),
+    )
 
 
 def _anthropic_async_client() -> Any:
@@ -168,9 +192,15 @@ def _clip_utf8(text: str, budget: int) -> str:
     return "".join(out)
 
 
-async def _aclose_quietly(iterator: Any) -> None:
-    """Close an underlying stream iterator without raising."""
-    close = getattr(iterator, "aclose", None)
+async def _aclose_quietly(resource: Any) -> None:
+    """Close a stream, SDK client or httpx client without raising.
+
+    httpx clients expose ``aclose``; the openai SDK's clients and streams
+    expose an async ``close`` - both shapes are honoured.
+    """
+    close = getattr(resource, "aclose", None)
+    if close is None:
+        close = getattr(resource, "close", None)
     if close is None:
         return
     try:
@@ -181,20 +211,25 @@ async def _aclose_quietly(iterator: Any) -> None:
         pass
 
 
-class _ProviderStatus(Exception):
-    """HTTP status raised after a non-2xx response body has been discarded."""
-
-    def __init__(self, status_code: int) -> None:
-        super().__init__(f"HTTP {status_code}")
-        self.status_code = status_code
-
-
 def _status_code(err: BaseException) -> int | None:
     """The provider HTTP status carried by an exception, if any."""
     status = getattr(err, "status_code", None)
     if isinstance(status, int):
         return status
     return None
+
+
+def _credential_step(entry: ModelEntry) -> str:
+    """The recovery step naming where this entry's key lives."""
+    if entry.api_key is not None:
+        return (
+            f"Check the inline 'api_key' of model entry {entry.id!r}"
+            " in the models.yaml file."
+        )
+    return (
+        f"Check the key file {entry.api_key_path} named by"
+        f" model entry {entry.id!r} in the models.yaml file."
+    )
 
 
 def _map_provider_error(entry: ModelEntry, err: BaseException) -> SnowError:
@@ -218,10 +253,7 @@ def _map_provider_error(entry: ModelEntry, err: BaseException) -> SnowError:
             "model_auth_failed",
             f"The {provider} endpoint rejected the credentials"
             f" (HTTP {status}) for model {entry.id!r}.",
-            next_steps=(
-                f"Check the key file {entry.api_key_path} named by"
-                f" model entry {entry.id!r} in the models.yaml file.",
-            ),
+            next_steps=(_credential_step(entry),),
             details={"model_id": entry.id, "provider": provider, "status_code": status},
         )
     if status == 429:
@@ -294,9 +326,19 @@ class ModelAdapter:
         raise NotImplementedError
 
     def stream(
-        self, history: list[dict[str, Any]], tools: list[dict], api_key: str
+        self,
+        history: list[dict[str, Any]],
+        tools: list[dict],
+        api_key: str,
+        *,
+        thinking: ThinkingChoice | None = None,
     ) -> AsyncIterator[TextDelta | ToolCall | ToolCallInvalid | AssistantDone | StreamDone]:
-        """Run one model response; yields neutral events, raises SnowError."""
+        """Run one model response; yields neutral events, raises SnowError.
+
+        ``thinking`` selects the request's thinking intensity built from
+        the entry's reasoning options; ``None`` keeps the provider's
+        default behaviour.
+        """
         raise NotImplementedError
 
 
@@ -304,14 +346,16 @@ class ModelAdapter:
 
 
 class OpenAIModelAdapter(ModelAdapter):
-    """OpenAI Chat Completions adapter over a direct httpx SSE transport.
+    """OpenAI Chat Completions adapter over the official ``openai`` SDK.
 
-    Requests POST to ``<base_url>/chat/completions``. The JSON ``model`` is
-    the configured model id. History is the OpenAI chat message format;
+    The SDK client posts to ``<base_url>/chat/completions`` with the
+    configured model id. History is the OpenAI chat message format;
     assistant messages keep ``tool_calls`` verbatim and tool results ride
     back as ``tool`` role messages with ``tool_call_id``. Streaming
     ``tool_calls`` deltas are aggregated by call index (arguments fragments
-    concatenated, then parsed once the stream finishes).
+    concatenated, then parsed once the stream finishes). Thinking
+    intensities map to ``reasoning_effort`` for effort levels and to
+    provider-specific body fields for toggle/budget switches.
     """
 
     def user_message(self, text: str) -> dict[str, Any]:
@@ -332,54 +376,53 @@ class OpenAIModelAdapter(ModelAdapter):
         ]
 
     async def stream(
-        self, history: list[dict[str, Any]], tools: list[dict], api_key: str
+        self,
+        history: list[dict[str, Any]],
+        tools: list[dict],
+        api_key: str,
+        *,
+        thinking: ThinkingChoice | None = None,
     ) -> AsyncIterator[TextDelta | ToolCall | ToolCallInvalid | AssistantDone | StreamDone]:
-        url = self._entry.base_url.rstrip("/") + "/chat/completions"
-        headers = {
-            "authorization": f"Bearer {api_key}",
-            "content-type": "application/json",
-            "accept": "text/event-stream",
-        }
-        body: dict[str, Any] = {
+        tool_schemas = _openai_tools(tools)
+        request_kwargs: dict[str, Any] = {
             "model": self._entry.model,
             "messages": history,
             "stream": True,
         }
-        tool_schemas = _openai_tools(tools)
         if tool_schemas:
-            body["tools"] = tool_schemas
-        if self._entry.model == _REASONING_NONE_MODEL and tools:
-            body["reasoning_effort"] = "none"
+            request_kwargs["tools"] = tool_schemas
+        effort, extra_body = _openai_thinking_params(self._entry, tool_schemas, thinking)
+        if effort is not None:
+            request_kwargs["reasoning_effort"] = effort
+        if extra_body:
+            request_kwargs["extra_body"] = extra_body
         log_event(
             "agent_model_request", protocol="openai", provider=self._entry.provider
         )
         aggregator = _OpenAICallAggregator()
         text_parts: list[str] = []
-        client = _openai_async_client()
+        client = _openai_sdk_client(self._entry.base_url, api_key)
+        sdk_stream: Any = None
         try:
-            async with client.stream("POST", url, headers=headers, json=body) as response:
-                if not 200 <= response.status_code < 300:
-                    await response.aread()
-                    raise _ProviderStatus(response.status_code)
-                finished = False
-                async for frame in _sse_frames(response.aiter_bytes()):
-                    for payload in _sse_payloads(frame):
-                        choice = _field(payload, "choices")
-                        if not isinstance(choice, Sequence) or not choice:
-                            continue
-                        first = choice[0]
-                        delta = _field(first, "delta") or {}
-                        content = _field(delta, "content")
-                        if isinstance(content, str) and content:
-                            text_parts.append(content)
-                            yield TextDelta(content)
-                        finish = _field(first, "finish_reason")
-                        if finish:
-                            finished = True
-                        for fragment in _field(delta, "tool_calls") or ():
-                            aggregator.add(fragment)
-                if not finished:
-                    raise _stream_interrupted(self._entry)
+            sdk_stream = await client.chat.completions.create(**request_kwargs)
+            finished = False
+            async for chunk in sdk_stream:
+                choices = getattr(chunk, "choices", None)
+                if not choices:
+                    continue
+                choice = choices[0]
+                delta = getattr(choice, "delta", None)
+                content = getattr(delta, "content", None) if delta is not None else None
+                if isinstance(content, str) and content:
+                    text_parts.append(content)
+                    yield TextDelta(content)
+                if getattr(choice, "finish_reason", None):
+                    finished = True
+                fragments = getattr(delta, "tool_calls", None) if delta is not None else None
+                for fragment in fragments or ():
+                    aggregator.add(fragment)
+            if not finished:
+                raise _stream_interrupted(self._entry)
         except SnowError:
             raise
         except (GeneratorExit, asyncio.CancelledError):
@@ -387,6 +430,8 @@ class OpenAIModelAdapter(ModelAdapter):
         except Exception as err:  # noqa: BLE001 - mapped to SnowError below
             raise _map_provider_error(self._entry, err) from err
         finally:
+            if sdk_stream is not None:
+                await _aclose_quietly(sdk_stream)
             await _aclose_quietly(client)
 
         message: dict[str, Any] = {
@@ -407,6 +452,33 @@ class OpenAIModelAdapter(ModelAdapter):
         for call in calls:
             yield _parsed_call_event(call)
         yield StreamDone()
+
+
+def _openai_thinking_params(
+    entry: ModelEntry, tool_schemas: list[dict[str, Any]], thinking: ThinkingChoice | None
+) -> tuple[str | None, dict[str, Any]]:
+    """The reasoning effort and extra body fields for one request.
+
+    An explicit selection wins: effort levels become ``reasoning_effort``,
+    toggle switches map through :data:`_TOGGLE_THINKING_BODIES` (default
+    ``enable_thinking``) and token budgets ride as ``thinking_budget``.
+    Without a selection the legacy behaviour stands - models that must not
+    reason while calling tools request ``reasoning_effort="none"``.
+    """
+    if thinking is not None:
+        if thinking.kind == "effort" and thinking.effort:
+            return thinking.effort, {}
+        if thinking.kind == "toggle" and thinking.enabled is not None:
+            builder = _TOGGLE_THINKING_BODIES.get(entry.provider)
+            if builder is not None:
+                return None, builder(thinking.enabled)
+            return None, {"enable_thinking": thinking.enabled}
+        if thinking.kind == "budget" and thinking.budget_tokens:
+            return None, {"thinking_budget": thinking.budget_tokens}
+        return None, {}
+    if entry.model == _REASONING_NONE_MODEL and tool_schemas:
+        return "none", {}
+    return None, {}
 
 
 @dataclass
@@ -528,7 +600,12 @@ class AnthropicModelAdapter(ModelAdapter):
         ]
 
     async def stream(
-        self, history: list[dict[str, Any]], tools: list[dict], api_key: str
+        self,
+        history: list[dict[str, Any]],
+        tools: list[dict],
+        api_key: str,
+        *,
+        thinking: ThinkingChoice | None = None,
     ) -> AsyncIterator[TextDelta | ToolCall | ToolCallInvalid | AssistantDone | StreamDone]:
         import httpx  # lazy: importing this module must not load httpx
 
@@ -545,6 +622,9 @@ class AnthropicModelAdapter(ModelAdapter):
             "max_tokens": ANTHROPIC_MAX_TOKENS,
             "stream": True,
         }
+        thinking_body = _anthropic_thinking_body(thinking)
+        if thinking_body is not None:
+            body["thinking"] = thinking_body
         tool_schemas = _anthropic_tools(tools)
         if tool_schemas:
             body["tools"] = tool_schemas
@@ -610,6 +690,24 @@ def _anthropic_tools(tools: list[dict]) -> list[dict[str, Any]] | None:
         for tool in tools
     ]
     return converted or None
+
+
+def _anthropic_thinking_body(thinking: ThinkingChoice | None) -> dict[str, Any] | None:
+    """The Anthropic ``thinking`` body parameter for one selection.
+
+    Budget selections map to ``{type: enabled, budget_tokens: N}`` capped
+    below :data:`ANTHROPIC_MAX_TOKENS`; a thinking ``on`` toggle enables
+    the default budget. Effort levels and ``off`` toggles send nothing -
+    the endpoint keeps its default behaviour.
+    """
+    if thinking is None:
+        return None
+    if thinking.kind == "budget" and thinking.budget_tokens:
+        budget = min(int(thinking.budget_tokens), _ANTHROPIC_THINKING_BUDGET_CAP)
+        return {"type": "enabled", "budget_tokens": budget}
+    if thinking.kind == "toggle" and thinking.enabled:
+        return {"type": "enabled", "budget_tokens": _ANTHROPIC_THINKING_BUDGET_CAP}
+    return None
 
 
 def _sse_payloads(chunk: Any) -> Iterable[dict[str, Any]]:
@@ -710,10 +808,7 @@ def _map_anthropic_status_error(
             "model_auth_failed",
             f"The {entry.provider} endpoint rejected the credentials"
             f" (HTTP {status}) for model {entry.id!r}.",
-            next_steps=(
-                f"Check the key file {entry.api_key_path} named by"
-                f" model entry {entry.id!r} in the models.yaml file.",
-            ),
+            next_steps=(_credential_step(entry),),
             details={"model_id": entry.id, "provider": entry.provider, "status_code": status},
         )
     if status == 429:
@@ -857,10 +952,7 @@ def _anthropic_error_event(entry: ModelEntry, payload: Mapping[str, Any]) -> Sno
             f"The {entry.provider} endpoint rejected the credentials"
             f" (error type {error_type or 'authentication_error'})"
             f" for model {entry.id!r}.",
-            next_steps=(
-                f"Check the key file {entry.api_key_path} named by"
-                f" model entry {entry.id!r} in the models.yaml file.",
-            ),
+            next_steps=(_credential_step(entry),),
             details={"model_id": entry.id, "provider": entry.provider},
         )
     if error_type == "rate_limit_error" or status == 429:

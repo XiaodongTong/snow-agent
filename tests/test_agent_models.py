@@ -12,9 +12,12 @@ from snow_agent.core.agent_models import (
     ModelEntry,
     ModelsConfig,
     describe_models,
+    group_by_provider,
     load_models_config,
     read_api_key,
+    save_provider,
     select_model,
+    thinking_choices,
 )
 from snow_agent.core.errors import SnowError
 
@@ -349,15 +352,19 @@ def test_describe_models_shape_order_and_default_flag(tmp_path: Path) -> None:
         {
             "id": "gpt-6-luna",
             "provider": "openai",
+            "provider_name": "openai",
             "protocol": "openai",
             "model": "gpt-6-luna",
+            "reasoning": False,
             "default": False,
         },
         {
             "id": "MiniMax-M3.1-flash",
             "provider": "minimax",
+            "provider_name": "minimax",
             "protocol": "anthropic",
             "model": "MiniMax-M3.1-flash",
+            "reasoning": False,
             "default": True,
         },
     ]
@@ -374,3 +381,307 @@ def test_describe_models_contains_no_key_material(tmp_path: Path) -> None:
     flags = [item["default"] for item in described]
     assert flags[0] is True
     assert not any(flags[1:])
+
+
+# ---- providers section (v2) -------------------------------------------------------
+
+PROVIDER_YAML = """\
+default_model: zhipu/glm-4.7
+providers:
+  - id: zhipu
+    name: Zhipu GLM
+    protocol: openai
+    base_url: https://open.bigmodel.cn/api/paas/v4
+    api_key: inline-secret-1
+    models:
+      - id: glm-4.7
+        name: GLM-4.7
+        reasoning: true
+        reasoning_options:
+          - type: effort
+            values: [low, high]
+      - id: glm-4.6
+"""
+
+MIXED_YAML = TWO_ENTRY_YAML + """\
+providers:
+  - id: my-vllm
+    protocol: openai
+    base_url: http://127.0.0.1:8000/v1
+    api_key_file: k.env
+    models:
+      - id: qwen3-max
+"""
+
+
+def test_providers_section_parses_namespaced_entries(tmp_path: Path) -> None:
+    config = load_models_config(_write_yaml(tmp_path, PROVIDER_YAML))
+    assert [entry.id for entry in config.entries] == ["zhipu/glm-4.7", "zhipu/glm-4.6"]
+    first = config.entries[0]
+    assert first.provider == "zhipu"
+    assert first.provider_name == "Zhipu GLM"
+    assert first.display_provider == "Zhipu GLM"
+    assert first.protocol == "openai"
+    assert first.base_url == "https://open.bigmodel.cn/api/paas/v4"
+    assert first.model == "glm-4.7"
+    assert first.reasoning is True
+    assert first.reasoning_options == ({"type": "effort", "values": ["low", "high"]},)
+    assert first.api_key == "inline-secret-1"
+    # Inline keys point the sensitive path at the document itself.
+    assert first.api_key_path == config.config_path
+    second = config.entries[1]
+    assert second.reasoning is False
+    assert second.reasoning_options == ()
+    assert second.provider_name == "Zhipu GLM"
+    assert select_model(config).id == "zhipu/glm-4.7"
+
+
+def test_models_and_providers_coexist(tmp_path: Path) -> None:
+    config = load_models_config(_write_config(tmp_path, MIXED_YAML))
+    assert [entry.id for entry in config.entries] == [
+        "gpt-6-luna",
+        "MiniMax-M3.1-flash",
+        "my-vllm/qwen3-max",
+    ]
+    vllm = config.entries[2]
+    # Plain http is accepted for loopback hosts (self-hosted endpoints).
+    assert vllm.base_url == "http://127.0.0.1:8000/v1"
+    assert read_api_key(vllm) == "secret-key-1"
+
+
+def test_read_api_key_uses_inline_value(tmp_path: Path) -> None:
+    config = load_models_config(_write_yaml(tmp_path, PROVIDER_YAML))
+    assert read_api_key(config.entries[0]) == "inline-secret-1"
+
+
+def test_read_api_key_rejects_inline_newline(tmp_path: Path) -> None:
+    entry = ModelEntry(
+        id="m",
+        provider="p",
+        protocol="openai",
+        base_url="https://api.example.com/v1",
+        model="m",
+        api_key_path=tmp_path / "unused.env",
+        api_key="bad\nkey",
+    )
+    with pytest.raises(SnowError) as exc:
+        read_api_key(entry)
+    assert exc.value.code == "model_api_key_invalid"
+
+
+def test_http_base_url_rejected_for_non_loopback(tmp_path: Path) -> None:
+    doc = yaml.safe_load(PROVIDER_YAML)
+    doc["providers"][0]["base_url"] = "http://api.example.com/v1"
+    path = _write_yaml(tmp_path, yaml.safe_dump(doc))
+    with pytest.raises(SnowError) as exc:
+        load_models_config(path)
+    assert exc.value.code == "model_config_invalid"
+    assert "loopback" in " ".join(exc.value.next_steps)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        pytest.param(lambda doc: doc["providers"][0].pop("api_key"), id="no-key"),
+        pytest.param(
+            lambda doc: doc["providers"][0].update({"api_key_file": "k.env"}),
+            id="both-keys",
+        ),
+        pytest.param(lambda doc: doc["providers"][0].update({"id": "bad/slash"}), id="bad-id"),
+        pytest.param(lambda doc: doc["providers"][0].update({"protocol": "grpc"}), id="protocol"),
+        pytest.param(lambda doc: doc["providers"][0].update({"models": []}), id="no-models"),
+    ],
+)
+def test_provider_section_validation_failures(
+    tmp_path: Path, mutate: object
+) -> None:
+    doc = yaml.safe_load(PROVIDER_YAML)
+    mutate(doc)  # type: ignore[operator]
+    path = _write_yaml(tmp_path, yaml.safe_dump(doc))
+    with pytest.raises(SnowError) as exc:
+        load_models_config(path)
+    assert exc.value.code == "model_config_invalid"
+
+
+def test_duplicate_namespaced_id_collides_with_flat_entry(tmp_path: Path) -> None:
+    text = MIXED_YAML.replace("  - id: gpt-6-luna\n", "  - id: my-vllm/gpt-6-luna\n", 1)
+    doc = yaml.safe_load(text)
+    doc["providers"][0]["models"][0]["id"] = "gpt-6-luna"
+    path = _write_yaml(tmp_path, yaml.safe_dump(doc))
+    with pytest.raises(SnowError) as exc:
+        load_models_config(path)
+    assert "Duplicate model id 'my-vllm/gpt-6-luna'" in exc.value.message
+
+
+# ---- save_provider ----------------------------------------------------------------
+
+
+def _provider_dict() -> dict[str, object]:
+    return {
+        "id": "deepseek",
+        "name": "DeepSeek",
+        "protocol": "openai",
+        "base_url": "https://api.deepseek.com/v1",
+        "api_key": "sk-deep-1",
+        "models": [
+            {"id": "deepseek-chat", "reasoning": False},
+            {
+                "id": "deepseek-reasoner",
+                "reasoning": True,
+                "reasoning_options": [{"type": "toggle"}],
+            },
+        ],
+    }
+
+
+def test_save_provider_creates_document(tmp_path: Path) -> None:
+    path = tmp_path / "cfg" / "models.yaml"
+    saved = save_provider(path, _provider_dict(), default_model="deepseek/deepseek-chat")
+    assert saved == path
+    config = load_models_config(path)
+    assert [entry.id for entry in config.entries] == [
+        "deepseek/deepseek-chat",
+        "deepseek/deepseek-reasoner",
+    ]
+    assert config.default_id == "deepseek/deepseek-chat"
+    assert read_api_key(config.entries[0]) == "sk-deep-1"
+    assert (path.stat().st_mode & 0o777) == 0o600
+
+
+def test_save_provider_merges_and_replaces(tmp_path: Path) -> None:
+    path = _write_config(tmp_path, MIXED_YAML)
+    save_provider(path, _provider_dict(), default_model="deepseek/deepseek-chat")
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    # The flat models, existing provider and the new default are preserved.
+    assert [item["id"] for item in doc["models"]] == ["gpt-6-luna", "MiniMax-M3.1-flash"]
+    assert [item["id"] for item in doc["providers"]] == ["my-vllm", "deepseek"]
+    assert doc["default_model"] == "deepseek/deepseek-chat"
+    save_provider(path, {**_provider_dict(), "api_key": "sk-deep-2"})
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert [item["id"] for item in doc["providers"]] == ["my-vllm", "deepseek"]
+    config = load_models_config(path)
+    deepseek = next(e for e in config.entries if e.provider == "deepseek")
+    assert read_api_key(deepseek) == "sk-deep-2"
+
+
+def test_save_provider_invalid_mapping_keeps_file_intact(tmp_path: Path) -> None:
+    path = _write_config(tmp_path, TWO_ENTRY_YAML)
+    before = path.read_text(encoding="utf-8")
+    broken = _provider_dict()
+    broken["base_url"] = "definitely-not-a-url"
+    with pytest.raises(SnowError) as exc:
+        save_provider(path, broken)
+    assert exc.value.code == "model_config_invalid"
+    assert path.read_text(encoding="utf-8") == before
+
+
+# ---- thinking choices --------------------------------------------------------------
+
+
+def test_thinking_choices_effort_toggle_budget() -> None:
+    entry = ModelEntry(
+        id="m",
+        provider="p",
+        protocol="openai",
+        base_url="https://api.example.com/v1",
+        model="m",
+        api_key_path=Path("/cfg/k.env"),
+        reasoning=True,
+        reasoning_options=(
+            {"type": "toggle"},
+            {"type": "effort", "values": ["low", "high", "low"]},
+            {"type": "budget_tokens", "min": 2048},
+        ),
+    )
+    choices = thinking_choices(entry)
+    assert [(choice.kind, choice.label) for choice in choices] == [
+        ("toggle", "thinking: on"),
+        ("toggle", "thinking: off"),
+        ("effort", "thinking: low"),
+        ("effort", "thinking: high"),
+        ("budget", "thinking: 2048 tokens"),
+        ("budget", "thinking: 4096 tokens"),
+        ("budget", "thinking: 8192 tokens"),
+        ("budget", "thinking: 16384 tokens"),
+    ]
+    effort = choices[2]
+    assert effort.effort == "low"
+    assert choices[0].enabled is True
+    assert choices[4].budget_tokens == 2048
+
+
+def test_thinking_choices_empty_without_options() -> None:
+    entry = ModelEntry(
+        id="m",
+        provider="p",
+        protocol="openai",
+        base_url="https://api.example.com/v1",
+        model="m",
+        api_key_path=Path("/cfg/k.env"),
+    )
+    assert thinking_choices(entry) == []
+
+
+def test_group_by_provider_uses_display_name_and_order(tmp_path: Path) -> None:
+    config = load_models_config(_write_yaml(tmp_path, MIXED_YAML))
+    groups = group_by_provider(config.entries)
+    assert [(label, [e.id for e in entries]) for label, entries in groups] == [
+        ("openai", ["gpt-6-luna"]),
+        ("minimax", ["MiniMax-M3.1-flash"]),
+        ("my-vllm", ["my-vllm/qwen3-max"]),
+    ]
+
+
+def test_save_provider_keeps_existing_default_model(tmp_path: Path) -> None:
+    path = _write_config(tmp_path, DEFAULT_YAML)  # default_model: MiniMax-M3.1-flash
+    save_provider(path, _provider_dict(), default_model="deepseek/deepseek-chat")
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    # An existing default_model always wins over the wizard's suggestion.
+    assert doc["default_model"] == "MiniMax-M3.1-flash"
+    config = load_models_config(path)
+    assert config.default_id == "MiniMax-M3.1-flash"
+
+
+def test_provider_empty_key_file_rejected(tmp_path: Path) -> None:
+    doc = yaml.safe_load(PROVIDER_YAML)
+    doc["providers"][0].pop("api_key")
+    doc["providers"][0]["api_key_file"] = ""
+    path = _write_yaml(tmp_path, yaml.safe_dump(doc))
+    with pytest.raises(SnowError) as exc:
+        load_models_config(path)
+    assert exc.value.code == "model_config_invalid"
+    assert "api_key_file" in exc.value.message
+
+
+def _zhipu_replacement(models: list[dict]) -> dict[str, object]:
+    return {
+        "id": "zhipu",
+        "protocol": "openai",
+        "base_url": "https://open.bigmodel.cn/api/paas/v4",
+        "api_key": "inline-secret-2",
+        "models": models,
+    }
+
+
+def test_save_provider_replaces_dangling_default_with_suggestion(tmp_path: Path) -> None:
+    path = _write_yaml(tmp_path, PROVIDER_YAML)  # default: zhipu/glm-4.7
+    # Re-save zhipu without glm-4.7: the dangling default must not block the save.
+    save_provider(
+        path, _zhipu_replacement([{"id": "glm-5"}]), default_model="zhipu/glm-5"
+    )
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert doc["default_model"] == "zhipu/glm-5"
+    assert load_models_config(path).default_id == "zhipu/glm-5"
+
+
+def test_save_provider_drops_dangling_default_without_suggestion(tmp_path: Path) -> None:
+    path = _write_yaml(tmp_path, PROVIDER_YAML)
+    save_provider(
+        path, _zhipu_replacement([{"id": "glm-5"}]), default_model="zhipu/gone"
+    )
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert "default_model" not in doc
+    config = load_models_config(path)
+    assert config.default_id is None
+    # The first entry becomes the implicit default.
+    assert select_model(config).id == "zhipu/glm-5"

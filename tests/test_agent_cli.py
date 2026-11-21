@@ -104,7 +104,9 @@ class ScriptedAdapter:
             for call, result in zip(calls, results, strict=True)
         ]
 
-    def stream(self, history: Any, tools: Any, api_key: str) -> Any:
+    def stream(
+        self, history: Any, tools: Any, api_key: str, *, thinking: Any = None
+    ) -> Any:
         self.history_lengths.append(len(history))
         return self._respond()
 
@@ -259,8 +261,10 @@ def test_agent_models_json_shape_has_no_key_material(
     assert models[0] == {
         "id": "gpt-6-luna",
         "provider": "openai",
+        "provider_name": "openai",
         "protocol": "openai",
         "model": "gpt-6-luna",
+        "reasoning": False,
         "default": True,
     }
     assert models[1]["default"] is False and models[1]["model"] == "MiniMax-M3.1-flash"
@@ -486,7 +490,9 @@ models:
                 for call, result in zip(calls, results, strict=True)
             ]
 
-        def stream(self, history: Any, tools: Any, api_key: str) -> Any:
+        def stream(
+            self, history: Any, tools: Any, api_key: str, *, thinking: Any = None
+        ) -> Any:
             self._round += 1
             self.last_history = history
             return self._respond()

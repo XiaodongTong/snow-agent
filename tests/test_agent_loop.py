@@ -95,12 +95,36 @@ class FakeAnthropicHttp:
         self.requests: list[Any] = []
         self.responses: list[Any] = []
         self.closed = False
+        self._response_cls = httpx.Response
 
     def install(
         self,
         monkeypatch: pytest.MonkeyPatch,
         seam: str = "_anthropic_async_client",
     ) -> FakeAnthropicHttp:
+        if seam == "_openai_sdk_client":
+            import httpx2
+            from openai import AsyncOpenAI
+
+            self._response_cls = httpx2.Response
+            sdk_transport = httpx2.MockTransport(self)
+
+            def sdk_factory(base_url: str, api_key: str) -> Any:
+                http = httpx2.AsyncClient(transport=sdk_transport)
+                original = http.aclose
+
+                async def aclose() -> None:
+                    self.closed = True
+                    await original()
+
+                http.aclose = aclose  # type: ignore[method-assign]
+                return AsyncOpenAI(
+                    base_url=base_url, api_key=api_key, http_client=http, max_retries=0
+                )
+
+            monkeypatch.setattr(model_adapter, seam, sdk_factory)
+            return self
+
         transport = httpx.MockTransport(self)
 
         def factory() -> httpx.AsyncClient:
@@ -117,15 +141,15 @@ class FakeAnthropicHttp:
         monkeypatch.setattr(model_adapter, seam, factory)
         return self
 
-    def __call__(self, request: httpx.Request) -> httpx.Response:
+    def __call__(self, request: Any) -> Any:
         self.requests.append(request)
         item = self.responses.pop(0)
         if isinstance(item, BaseException):
             raise item
         if isinstance(item, tuple):
             status, body = item
-            return httpx.Response(status, content=body)
-        return httpx.Response(200, content=_async_chunks(item))
+            return self._response_cls(status, content=body)
+        return self._response_cls(200, content=_async_chunks(item))
 
 
 def _assistant(text: str | None = None, tool_calls: list[dict] | None = None) -> dict:
@@ -184,13 +208,19 @@ class FakeAdapter:
         self.closed_streams = 0
 
     async def stream(
-        self, history: list[dict], tools: list[dict], api_key: str
+        self,
+        history: list[dict],
+        tools: list[dict],
+        api_key: str,
+        *,
+        thinking: Any = None,
     ) -> Any:
         self.requests.append(
             {
                 "history": [dict(message) for message in history],
                 "tools": [dict(tool) for tool in tools],
                 "api_key": api_key,
+                "thinking": thinking,
             }
         )
         try:
@@ -697,7 +727,7 @@ def _openai_json(request: httpx.Request) -> dict[str, Any]:
 
 
 def test_openai_request_kwargs(tmp_path, monkeypatch):
-    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_async_client")
+    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
     fake.responses.append(_openai_sse(_openai_chunks()))
     adapter = model_adapter.build_adapter(OPENAI_ENTRY)
     events = _collect_adapter(adapter, _tools_schemas(tmp_path), "key-1")
@@ -722,7 +752,7 @@ def test_openai_reasoning_effort_only_for_luna_with_tools(tmp_path, monkeypatch)
             ]
         }
     ]
-    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_async_client")
+    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
     fake.responses.extend(_openai_sse(chunks) for _ in range(3))
     schemas = _tools_schemas(tmp_path)
     other_entry = ModelEntry(
@@ -746,7 +776,7 @@ def test_openai_reasoning_effort_only_for_luna_with_tools(tmp_path, monkeypatch)
 
 
 def test_openai_stream_aggregation(tmp_path, monkeypatch):
-    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_async_client")
+    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
     fake.responses.append(_openai_sse(_openai_chunks()))
     adapter = model_adapter.build_adapter(OPENAI_ENTRY)
     events = _collect_adapter(adapter, _tools_schemas(tmp_path), "key-1")
@@ -789,7 +819,7 @@ def test_openai_error_mapping_and_interrupted_stream(tmp_path, monkeypatch):
     schemas = _tools_schemas(tmp_path)
 
     def _auth() -> None:
-        fake = FakeAnthropicHttp().install(monkeypatch, "_openai_async_client")
+        fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
         fake.responses.append((401, b'{"error":{"message":"secret-key-1"}}'))
         adapter = model_adapter.build_adapter(OPENAI_ENTRY)
         with pytest.raises(SnowError) as exc:
@@ -799,7 +829,7 @@ def test_openai_error_mapping_and_interrupted_stream(tmp_path, monkeypatch):
         assert "secret-key-1" not in json.dumps(exc.value.details)
 
     def _rate() -> None:
-        fake = FakeAnthropicHttp().install(monkeypatch, "_openai_async_client")
+        fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
         fake.responses.append((429, b'{"error":{"message":"slow down"}}'))
         adapter = model_adapter.build_adapter(OPENAI_ENTRY)
         with pytest.raises(SnowError) as exc:
@@ -808,7 +838,7 @@ def test_openai_error_mapping_and_interrupted_stream(tmp_path, monkeypatch):
         assert "slow down" not in exc.value.message
 
     def _generic() -> None:
-        fake = FakeAnthropicHttp().install(monkeypatch, "_openai_async_client")
+        fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
         fake.responses.append(RuntimeError("boom"))
         adapter = model_adapter.build_adapter(OPENAI_ENTRY)
         with pytest.raises(SnowError) as exc:
@@ -817,7 +847,7 @@ def test_openai_error_mapping_and_interrupted_stream(tmp_path, monkeypatch):
         assert "boom" not in exc.value.message
 
     def _interrupted() -> None:
-        fake = FakeAnthropicHttp().install(monkeypatch, "_openai_async_client")
+        fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
         chunks = [
             {
                 "choices": [
@@ -1122,7 +1152,7 @@ def test_anthropic_status_and_transport_errors(tmp_path, monkeypatch):
 
 
 def test_two_sessions_carry_only_their_own_credentials(tmp_path, monkeypatch):
-    openai_http = FakeAnthropicHttp().install(monkeypatch, "_openai_async_client")
+    openai_http = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
     openai_http.responses.append(
         _openai_sse(
             [
@@ -1202,3 +1232,140 @@ def _last(iterator: Any) -> Any:
     events = _run_all(iterator)
     assert events, "expected at least one event"
     return events[-1]
+
+
+# ---- thinking intensity plumbing --------------------------------------------------
+
+
+def _finish_chunks(text: str = "ok") -> list[dict]:
+    return [{"choices": [{"delta": {"content": text, "tool_calls": []}, "finish_reason": "stop"}]}]
+
+
+def _thinking_entry(provider: str = "zhipu", model: str = "glm-4.7") -> ModelEntry:
+    return ModelEntry(
+        id=model,
+        provider=provider,
+        protocol="openai",
+        base_url="https://api.example.com/v1",
+        model=model,
+        api_key_path=Path("/cfg/k.env"),
+    )
+
+
+def test_openai_thinking_effort_maps_to_reasoning_effort(
+    tmp_path, monkeypatch
+):
+    from snow_agent.core.agent_models import ThinkingChoice
+
+    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
+    fake.responses.append(_openai_sse(_finish_chunks()))
+    adapter = model_adapter.build_adapter(_thinking_entry())
+    choice = ThinkingChoice(label="thinking: high", kind="effort", effort="high")
+    _run_all(adapter.stream([], _tools_schemas(tmp_path), "key-1", thinking=choice))
+    body = _openai_json(fake.requests[0])
+    assert body["reasoning_effort"] == "high"
+
+
+def test_openai_thinking_toggle_default_enable_flag(tmp_path, monkeypatch):
+    from snow_agent.core.agent_models import ThinkingChoice
+
+    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
+    fake.responses.append(_openai_sse(_finish_chunks()))
+    adapter = model_adapter.build_adapter(_thinking_entry(provider="deepseek"))
+    choice = ThinkingChoice(label="thinking: on", kind="toggle", enabled=True)
+    _run_all(adapter.stream([], [], "key-1", thinking=choice))
+    body = _openai_json(fake.requests[0])
+    assert body["enable_thinking"] is True
+    assert "reasoning_effort" not in body
+
+
+def test_openai_thinking_toggle_provider_override(tmp_path, monkeypatch):
+    from snow_agent.core.agent_models import ThinkingChoice
+
+    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
+    fake.responses.append(_openai_sse(_finish_chunks()))
+    adapter = model_adapter.build_adapter(_thinking_entry(provider="zhipu"))
+    choice = ThinkingChoice(label="thinking: off", kind="toggle", enabled=False)
+    _run_all(adapter.stream([], [], "key-1", thinking=choice))
+    body = _openai_json(fake.requests[0])
+    assert body["thinking"] == {"type": "disabled"}
+    assert "enable_thinking" not in body
+
+
+def test_openai_thinking_budget_extra_body(tmp_path, monkeypatch):
+    from snow_agent.core.agent_models import ThinkingChoice
+
+    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
+    fake.responses.append(_openai_sse(_finish_chunks()))
+    adapter = model_adapter.build_adapter(_thinking_entry())
+    choice = ThinkingChoice(label="thinking: 8192 tokens", kind="budget", budget_tokens=8192)
+    _run_all(adapter.stream([], [], "key-1", thinking=choice))
+    body = _openai_json(fake.requests[0])
+    assert body["thinking_budget"] == 8192
+
+
+def test_openai_explicit_thinking_overrides_luna_default(tmp_path, monkeypatch):
+    from snow_agent.core.agent_models import ThinkingChoice
+
+    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
+    fake.responses.append(_openai_sse(_finish_chunks()))
+    adapter = model_adapter.build_adapter(OPENAI_ENTRY)  # gpt-6-luna
+    choice = ThinkingChoice(label="thinking: low", kind="effort", effort="low")
+    _run_all(adapter.stream([], _tools_schemas(tmp_path), "key-1", thinking=choice))
+    body = _openai_json(fake.requests[0])
+    assert body["reasoning_effort"] == "low"  # not the legacy "none"
+
+
+def test_anthropic_thinking_budget_body(tmp_path, monkeypatch):
+    from snow_agent.core.agent_models import ThinkingChoice
+
+    fake = FakeAnthropicHttp().install(monkeypatch)
+    fake.responses.append(_anthropic_text_frames())
+    adapter = model_adapter.build_adapter(ANTHROPIC_ENTRY)
+    choice = ThinkingChoice(label="thinking: 8192 tokens", kind="budget", budget_tokens=8192)
+    _run_all(adapter.stream([], [], "key-1", thinking=choice))
+    body = json.loads(fake.requests[0].content)
+    assert body["thinking"] == {"type": "enabled", "budget_tokens": 8192}
+
+
+def test_anthropic_thinking_toggle_off_sends_nothing(tmp_path, monkeypatch):
+    from snow_agent.core.agent_models import ThinkingChoice
+
+    fake = FakeAnthropicHttp().install(monkeypatch)
+    fake.responses.append(_anthropic_text_frames())
+    adapter = model_adapter.build_adapter(ANTHROPIC_ENTRY)
+    choice = ThinkingChoice(label="thinking: off", kind="toggle", enabled=False)
+    _run_all(adapter.stream([], [], "key-1", thinking=choice))
+    body = json.loads(fake.requests[0].content)
+    assert "thinking" not in body
+
+
+def test_session_passes_thinking_to_adapter_stream(tmp_path):
+    from snow_agent.core.agent_models import ThinkingChoice
+
+    choice = ThinkingChoice(label="thinking: high", kind="effort", effort="high")
+    entry = _thinking_entry()
+    tools = WorkspaceTools(tmp_path)
+    session = AgentSession(entry, tools, thinking=choice)
+    assert session.thinking == choice
+
+    class ProbingAdapter(FakeAdapter):
+        def __init__(self, script):
+            super().__init__(script)
+            self.thinkings = []
+
+        async def stream(self, history, tools, api_key, *, thinking=None):
+            self.thinkings.append(thinking)
+            async for event in super().stream(history, tools, api_key, thinking=thinking):
+                yield event
+
+    session._adapter = ProbingAdapter(
+        [AssistantDone({"role": "assistant", "content": "ok"}), StreamDone()]
+    )
+    asyncio.run(_consume_turn(session))
+    assert session._adapter.thinkings == [choice]
+
+
+async def _consume_turn(session: AgentSession) -> None:
+    async for _event in session.run_turn("hi", "key-1"):
+        pass

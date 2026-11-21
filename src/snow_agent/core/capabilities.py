@@ -1217,8 +1217,10 @@ AGENT = CommandDecl(
         " one workspace directory with the Glob, Grep, Read and Write file"
         " tools; existing files are never overwritten. The model configuration"
         " is resolved from --config, then SNOW_AGENT_CONFIG_DIR/models.yaml,"
-        " then ~/.snow-agent/models.yaml. Running 'snow-agent' with no"
-        " arguments opens this agent's TUI in an interactive terminal."
+        " then ~/.snow-agent/models.yaml; it holds manual 'models' entries and"
+        " provider sections saved by the guided setup. Running 'snow-agent'"
+        " with no arguments opens this agent's TUI in an interactive terminal,"
+        " running the provider setup first when no configuration exists."
     ),
 )
 
@@ -1228,8 +1230,9 @@ AGENT_MODELS = _leaf(
     usage="snow-agent agent models [--config PATH]",
     details=(
         "Reads only the model configuration metadata: selection id, provider,"
-        " protocol, upstream model id and the default flag. Key files are not"
-        " read and no network access happens."
+        " protocol, upstream model id and the default flag. Provider model ids"
+        " are namespaced as '<provider id>/<model id>'. Key files are not read"
+        " and no network access happens."
     ),
     options=(
         _value(
@@ -1244,8 +1247,8 @@ AGENT_MODELS = _leaf(
     output=(
         "stdout: one line per model (id, provider, protocol, upstream model id,"
         " default marker) plus the config path; --json:"
-        " {schema_version, ok, models:[{id, provider, protocol, model,"
-        " default}], config_path}."
+        " {schema_version, ok, models:[{id, provider, provider_name, protocol,"
+        " model, reasoning, default}], config_path}."
     ),
     errors=(
         ("model_config_missing", "No models.yaml exists at the resolved location."),
@@ -1262,7 +1265,7 @@ AGENT_MODELS = _leaf(
     ),
 )
 
-AGENT_CHAT = CommandDecl(
+AGENT_CHAT = _leaf(
     path=("agent", "chat"),
     summary="Open the interactive agent TUI with an explicit configuration.",
     usage="snow-agent agent chat [--config PATH] [--model ID] [--cwd PATH]",
@@ -1270,10 +1273,15 @@ AGENT_CHAT = CommandDecl(
         "Starts the same TUI as running 'snow-agent' with no arguments, with an"
         " explicit model configuration, model id and workspace. Needs an"
         " interactive terminal; non-interactive callers (or --json /"
-        " --no-input) get a structured error pointing at 'agent run'. On the"
-        " first run, when no model configuration exists yet, the TUI shows a"
-        " setup screen naming the expected models.yaml path and the next"
-        " steps; quitting that screen exits with code 0."
+        " --no-input) get a structured error pointing at 'agent run'. Inside"
+        " the TUI, '/model' opens a model picker grouped by provider and, for"
+        " models with reasoning options, a thinking-intensity picker;"
+        " '/help' lists the slash commands and any other '/' input is sent to"
+        " the model as regular text. On the first run, when no model"
+        " configuration exists yet, a guided setup runs first: pick a provider"
+        " from the models.dev catalog (or a custom endpoint), confirm the base"
+        " URL and API key, fetch the provider's model list and save it to"
+        " models.yaml; quitting that wizard exits with code 0."
     ),
     options=(
         _value(
@@ -1308,6 +1316,11 @@ AGENT_CHAT = CommandDecl(
             "The models.yaml is not valid YAML or an entry is malformed.",
         ),
         ("model_not_found", "The --model id is not defined in the configuration."),
+        (
+            "provider_catalog_unavailable",
+            "The guided setup could not load the provider catalog (no network"
+            " and no cached copy).",
+        ),
         ("invalid_workspace", "The --cwd path is not an existing directory."),
         (
             "tool_execution_failed",
@@ -1315,7 +1328,11 @@ AGENT_CHAT = CommandDecl(
             " the TUI renders the failure and re-enables input.",
         ),
     ),
-    side_effects="None beyond the interactive session's own workspace writes.",
+    side_effects=(
+        "None beyond the interactive session's own workspace writes; the"
+        " first-run setup writes models.yaml (and caches the provider catalog)"
+        " under the configuration directory."
+    ),
     next_steps=("snow-agent agent run --task 'Summarize notes/ and write summary.md' --json",),
 )
 
