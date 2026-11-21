@@ -22,6 +22,11 @@ These `--agent` values are supported for `delegate submit`:
 Confirm what is actually usable on the current device with
 `snow-agent delegate targets`.
 
+Keep each plan file self-contained. Describe the work, its constraints, and
+acceptance criteria. Never put delegation instructions, target Agent or model
+selection, or the choice of Snow workflow in the plan. Set those separately
+when submitting the task.
+
 ## How to call
 
 1. `snow-agent --help` — top-level capabilities
