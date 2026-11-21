@@ -8,7 +8,10 @@ OpenAI-protocol provider are played by a local HTTP server, so the chain
 runs offline and deterministically. The covered chain is the one a new
 user actually hits first: TTY check → setup wizard → catalog → provider →
 credentials → endpoint model listing → save models.yaml → reload → chat
-screen, plus the catalog-unreachable error path with a working Retry.
+screen, plus the catalog-unreachable error path with a working Retry, and
+the terminal-disconnect contract: closing the PTY master ends both the
+wizard and the chat process by themselves instead of leaving a 100% CPU
+orphan behind.
 """
 
 from __future__ import annotations
@@ -41,6 +44,19 @@ _CSI_RE = re.compile(
 _DOWN = "\x1b[B"
 _ENTER = "\r"
 _TAB = "\t"
+
+#: A saved configuration so the chat screen starts without the wizard; the
+#: endpoint is never contacted (no turn is sent before the master closes).
+_CHAT_MODELS_YAML = """\
+default_model: e2e-chat-model
+models:
+  - id: e2e-chat-model
+    provider: e2e
+    protocol: openai
+    base_url: http://127.0.0.1:1/v1
+    model: e2e-chat-model
+    api_key_file: k.env
+"""
 
 
 class LocalEndpoints:
@@ -138,7 +154,7 @@ class PtyCli:
         master, slave = pty.openpty()
         # A real window size: textual renders badly with the 0x0 default.
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 100, 0, 0))
-        self._master = master
+        self._master: int | None = master
         self._buf = b""
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "snow_agent", *args],
@@ -152,6 +168,8 @@ class PtyCli:
         os.close(slave)
 
     def send(self, keys: str) -> None:
+        if self._master is None:
+            raise AssertionError("the PTY master is already closed")
         os.write(self._master, keys.encode("utf-8"))
 
     def screen_text(self) -> str:
@@ -163,6 +181,8 @@ class PtyCli:
         while time.monotonic() < deadline and self.proc.poll() is None:
             if needle in self.screen_text():
                 return self.screen_text()
+            if self._master is None:
+                break
             ready, _, _ = select.select([self._master], [], [], 0.25)
             if not ready:
                 continue
@@ -180,6 +200,24 @@ class PtyCli:
         )
         return screen
 
+    def close_master(self) -> None:
+        """Close the master side without signalling the child in any way.
+
+        The child keeps its slave fds and runs in its own session, so no
+        kernel signal reaches it: a timely exit therefore proves the TUI
+        reacts to the disconnected terminal itself.
+        """
+        if self._master is not None:
+            os.close(self._master)
+            self._master = None
+
+    def wait_exit(self, *, timeout: float = 10.0) -> int | None:
+        """Wait for a self-triggered exit; ``None`` means it never ended."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and self.proc.poll() is None:
+            time.sleep(0.1)
+        return self.proc.poll()
+
     def close(self) -> None:
         try:
             os.killpg(self.proc.pid, signal.SIGKILL)
@@ -189,7 +227,9 @@ class PtyCli:
             self.proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
-        os.close(self._master)
+        if self._master is not None:
+            os.close(self._master)
+            self._master = None
 
 
 def _first_run_env(config_dir: Path, catalog_url: str) -> dict[str, str]:
@@ -313,3 +353,54 @@ def test_agent_chat_without_tty_prints_structured_error(tmp_path: Path) -> None:
     )
     assert result.returncode == 1
     assert "agent_chat_not_interactive" in result.stderr
+
+
+def test_pty_master_close_exits_wizard_process(tmp_path: Path) -> None:
+    """Closing the PTY master must end the wizard process by itself.
+
+    The child runs in its own session without a controlling terminal, so no
+    SIGHUP reaches it: the exit proves the TUI stops polling the dead
+    descriptor instead of spinning at 100% CPU as an orphan.
+    """
+    endpoints = LocalEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    # Bare entry point with no saved configuration: the first-run wizard.
+    cli = PtyCli([], env=_first_run_env(config_dir, endpoints.catalog_url), cwd=workspace)
+    try:
+        cli.wait_for("Welcome to the snow-agent assistant.")
+        assert cli.proc.poll() is None
+    finally:
+        endpoints.stop()
+    cli.close_master()
+    exit_code = cli.wait_exit(timeout=10.0)
+    assert exit_code is not None, (
+        f"the wizard kept running after the master closed; exit={cli.proc.poll()}"
+    )
+    cli.close()
+
+
+def test_pty_master_close_exits_chat_process(tmp_path: Path) -> None:
+    """The same disconnect behaviour on the chat screen of a configured agent."""
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "models.yaml").write_text(_CHAT_MODELS_YAML, encoding="utf-8")
+    (config_dir / "k.env").write_text("e2e-chat-key\n", encoding="utf-8")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cli = PtyCli(
+        ["agent", "chat"],
+        env={"SNOW_AGENT_CONFIG_DIR": str(config_dir)},
+        cwd=workspace,
+    )
+    try:
+        cli.wait_for("model: e2e-chat-model")
+        assert cli.proc.poll() is None
+    finally:
+        cli.close_master()
+    exit_code = cli.wait_exit(timeout=10.0)
+    assert exit_code is not None, (
+        f"the chat TUI kept running after the master closed; exit={cli.proc.poll()}"
+    )
+    cli.close()

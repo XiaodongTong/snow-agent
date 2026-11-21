@@ -9,7 +9,7 @@
 - CLI 无 `--model` 参数；`/model` 是交互式会话命令（`zcode.cjs --help` 实查）。
 - 供应商/模型规则的权威来源在 Desktop 侧：`~/.zcode/v2/provider_config.json`（个人供应商声明）、bundle 内 `Resources/config/provider/zcode-builtin.json`（账号目录规则）、`~/.zcode/v2/setting.json`（当前账号族连接）。三者是配置声明与规则，不是账号可用目录。
 - 思考强度的权威来源：原生 `session/create` 回执 `settings.model.available[].reasoning`（GLM-5.3-Flash 的 `high` 已由真实调用与会话元数据核实）。
-- Start Plan 可用模型来自 `/api/v1/zcode-plan/billing/balance`，需原生请求头；当前账号该权益为空。
+- Start Plan 可用模型来自 `/api/v1/zcode-plan/billing/balance`，需原生请求头；余额 `capabilities` 为小写（如 `model:glm-5.3-flash`），Snow 按内置目录模型 ID 做大小写无关归一并兼容 `show_name`（如 `GLM-5.3-Flash`）。
 
 Snow 的 `delegate models --agent zcode` 如实返回 `source: unavailable` 与上述说明，不合成目录。
 

@@ -164,17 +164,44 @@ def test_available_start_plan_precedes_coding_plan(account_runtime):
     assert result.returncode == 0
     assert data["selection"]["plan"] == "start-plan"
     assert data["selection"]["start_status"] == "available"
+    assert data["app_version"] == "3.18.2"
     private = Path(data["personal"])
     assert private.stat().st_mode & 0o777 == 0o600
     config = json.loads(private.read_text())["config"]
     assert len(config["providerConfigRules"]["providerRules"]) == 1
     provider = config["providerConfigRules"]["providerRules"][0]
-    assert provider["config"]["access"]["apiKey"] == "JWT-SECRET"
+    # The account JWT rides as the Authorization header (the CLI never
+    # overrides an existing one); access.apiKey carries the project-access
+    # token that satisfies the client-signing credential parser.
+    assert provider["config"]["access"]["apiKey"] == "REQUEST-SECRET"
+    assert provider["config"]["api"]["headers"]["Authorization"] == "Bearer JWT-SECRET"
     assert provider["config"]["api"]["baseUrl"] == "https://zcode.z.ai/start"
     assert "MiniMax" not in private.read_text() and "openai" not in private.read_text()
     assert all("SECRET" not in p.read_text() for p in [work / "zcode-model.json"])
     rules = config["modelConfigRules"]["providerModelRules"]
     assert {r["modelId"] for r in rules if r["config"]["enabled"]} == {"GLM-5.3-Flash"}
+
+
+@pytest.mark.parametrize(
+    "capabilities,show_name",
+    [
+        # The real balance endpoint reports lowercase capability ids while the
+        # native catalog ids are mixed-case.
+        (["model:glm-5.3-flash"], "GLM-5.3-Flash"),
+        ([], "GLM-5.3-Flash"),
+    ],
+)
+def test_start_plan_capability_normalizes_onto_catalog_model(
+    account_runtime, capabilities, show_name
+):
+    envelope = free_plan()
+    envelope["data"]["balances"] = [
+        {"user_plan_id": "free", "capabilities": capabilities, "show_name": show_name}
+    ]
+    result, data, _ = account_runtime(envelope)
+    assert result.returncode == 0
+    assert data["selection"]["plan"] == "start-plan"
+    assert data["selection"]["model"] == "GLM-5.3-Flash"
 
 
 @pytest.mark.parametrize(
@@ -201,6 +228,18 @@ def test_resume_keeps_task_selection_when_free_plan_becomes_available(account_ru
     _, first, _ = account_runtime()
     _, resumed, _ = account_runtime(free_plan())
     assert first["selection"] == resumed["selection"]
+
+
+def test_pinned_start_plan_without_signing_credential_fails(account_runtime):
+    """A pinned task never silently switches when the signing token is gone."""
+    _, _, work = account_runtime(free_plan())
+    # Remove the previous round's private file as the Python process owner does.
+    for directory in work.glob("zcode-runtime-*"):
+        shutil.rmtree(directory)
+    result, data, _ = account_runtime(free_plan(), TEST_MISSING_KEY="1")
+    assert result.returncode != 0
+    assert data is None
+    assert not list(work.glob("zcode-runtime-*"))
 
 
 def test_expired_pinned_start_plan_fails_without_silent_switch(account_runtime):

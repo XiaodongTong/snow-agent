@@ -150,6 +150,9 @@ def _prepare_model(cjs: str, task_dir: Path) -> dict[str, Any]:
         data = json.loads(result.stdout)
         if not isinstance(data, dict) or not Path(data["personal"]).is_file():
             raise ValueError("invalid account runtime result")
+        # The headless rounds need the Desktop bundle version for the gateway's
+        # official-client headers (User-Agent / X-ZCode-App-Version).
+        data["app_version"] = app_version
         return data
     except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as err:
         raise SnowError(
@@ -157,6 +160,12 @@ def _prepare_model(cjs: str, task_dir: Path) -> dict[str, Any]:
             next_steps=("Verify the ZCode Desktop login and its connected Coding Plan;"
                         " Snow does not fall back to OpenAI or MiniMax.",),
         ) from err
+
+
+def _app_version_env(prepared: dict[str, Any]) -> dict[str, str]:
+    """The official-client version header environment for one headless round."""
+    version = prepared.get("app_version")
+    return {"ZCODE_APP_VERSION": str(version)} if version else {}
 
 
 def _stop_round_group(proc: subprocess.Popen) -> None:
@@ -206,7 +215,8 @@ def _probe_ping(node: str, cjs: str) -> tuple[bool, str]:
             stderr=subprocess.PIPE,
             start_new_session=True,
             env={**os.environ, **_provider_env(cjs), "LC_ALL": "C",
-                 "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE": prepared["personal"]},
+                 "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE": prepared["personal"],
+                 **_app_version_env(prepared)},
         )
     except (OSError, SnowError) as err:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -431,7 +441,8 @@ class ZCodeAdapter:
     def _spawn(self, argv: list[str], spec: AgentStartSpec) -> ZCodeProcess:
         prepared = _prepare_model(argv[1], spec.task_dir)
         env = {**_provider_env(argv[1], spec.env),
-               "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE": prepared["personal"]}
+               "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE": prepared["personal"],
+               **_app_version_env(prepared)}
         try:
             proc = self._spawn_prepared(argv, replace(spec, env=env))
         except Exception:
