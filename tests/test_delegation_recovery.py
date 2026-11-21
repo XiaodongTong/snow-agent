@@ -210,7 +210,7 @@ def _queued_task(store: TaskStore, key: str) -> str:
     task = store.create_task(
         project_key=key,
         agent="codex",
-        workflow="code-change",
+        workflow="coding",
         input_path="i",
         input_sha256=key,
         idempotency_key=key,
@@ -717,13 +717,61 @@ def test_worktree_not_clean_stays_blocked_until_clean_then_resume_and_daemon(
     assert config.read_text(encoding="utf-8") == "VALUE = 1\n"
 
 
+def test_dirty_nested_worktree_committed_by_agent_in_preflight(
+    harness: loop.Harness, tmp_path
+) -> None:
+    """Preflight delegates a pending-commit round so dirty worktrees do not block."""
+    parent, nested, config = _dirty_nested_checkout(tmp_path)
+    nested_baseline = git("rev-parse", "HEAD", cwd=nested)
+    harness.add_project(
+        parent,
+        files=[],
+        changes=[],
+        no_change=True,
+        validation=[
+            {"repo": str(parent), "argv": [sys.executable, "-c", "print('ok')"]}
+        ],
+    )
+    task_id = harness.submit(parent)["task_id"]
+    final = harness.wait_for(task_id, "completed", timeout_s=120)
+    assert final["error"] is None
+    assert len(final["preflight_commits"]) == 1
+    assert final["preflight_commits"][0]["repo"] == str(nested)
+    assert final["preflight_commits"][0]["parent"] == nested_baseline
+    assert final["preflight_commits"][0]["head"] == git("rev-parse", "HEAD", cwd=nested)
+    assert config.read_text(encoding="utf-8") == "VALUE = 2\n"
+    assert git("status", "--porcelain", cwd=parent) == ""
+    assert git("status", "--porcelain", cwd=nested) == ""
+
+
+def test_preflight_pending_commit_mismatch_blocks_when_agent_tampers(
+    harness: loop.Harness, tmp_path
+) -> None:
+    """Preflight blocks with pending_commit_mismatch if the agent alters the dirty tree."""
+    parent, _nested, _config = _dirty_nested_checkout(tmp_path)
+    harness.add_project(
+        parent,
+        preflight_steps=["tamper"],
+        files=[],
+        changes=[],
+        no_change=True,
+        validation=[
+            {"repo": str(parent), "argv": [sys.executable, "-c", "print('ok')"]}
+        ],
+    )
+    task_id = harness.submit(parent)["task_id"]
+    blocked = harness.wait_for(task_id, "blocked", timeout_s=60)
+    assert blocked["error"]["code"] == "pending_commit_mismatch"
+
+
 def test_dirty_nested_worktree_auto_recovers_without_resume(
     harness: loop.Harness, tmp_path
 ) -> None:
-    """Preflight blocks on a dirty nested repo, then continues once it is clean."""
+    """When preflight rounds leave a repo dirty, the task blocks and auto-recovers once clean."""
     parent, nested, config = _dirty_nested_checkout(tmp_path)
     harness.add_project(
         parent,
+        preflight_steps=["noop", "noop"],
         files=[],
         changes=[],
         no_change=True,
@@ -763,6 +811,7 @@ def test_dirty_nested_worktree_resume_continues_when_daemon_is_stopped(
     parent, nested, config = _dirty_nested_checkout(tmp_path)
     harness.add_project(
         parent,
+        preflight_steps=["noop", "noop"],
         files=[],
         changes=[],
         no_change=True,

@@ -526,6 +526,10 @@ def _cmd_task_show(parsed: ParsedInvocation) -> int:
     for run in task.get("validation") or []:
         status = run.get("status", "recorded")
         print(f"validation: {' '.join(run.get('argv') or [])} -> {status}")
+    for commit in task.get("preflight_commits") or []:
+        print(
+            f"preflight_commit: {commit['repo']}  {commit['parent'][:8]} -> {commit['head'][:8]}"
+        )
     for commit in task.get("commits") or []:
         if commit.get("no_change"):
             print(f"commit: {commit['repo']}  no change")

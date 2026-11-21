@@ -64,6 +64,7 @@ class Harness:
         *,
         implement_steps: list[str] | None = None,
         commit_steps: list[str] | None = None,
+        preflight_steps: list[str] | None = None,
         files: list[dict] | None = None,
         changes: list[dict] | None = None,
         validation: list[dict] | None = None,
@@ -94,6 +95,7 @@ class Harness:
             },
             "implement_steps": implement_steps or ["report"],
             "commit_steps": commit_steps or ["report"],
+            "preflight_steps": preflight_steps or ["commit_pending"],
         }
         if variants:
             self.config["variants"] = variants
@@ -180,7 +182,7 @@ def test_happy_path_single_repo(harness: Harness, tmp_path: Path) -> None:
     result = harness.submit(repo)
     task_id = result["task_id"]
     assert result["state"] == "queued"
-    assert result["workflow"] == "code-change"
+    assert result["workflow"] == "coding"
 
     final = harness.wait_for(task_id, "completed")
     head = git("rev-parse", "HEAD", cwd=repo)
@@ -223,6 +225,45 @@ def test_fifo_b_then_c_same_project(harness: Harness, tmp_path: Path) -> None:
     # C used its own native session (independent context).
     assert final_b["session"]["id"] != final_c["session"]["id"]
     assert len(git("log", "--oneline", cwd=repo).splitlines()) >= 3
+
+
+def test_serial_delegations_with_uncommitted_plan_docs_auto_commit_in_preflight(
+    harness: Harness, tmp_path: Path
+) -> None:
+    repo = make_repo(tmp_path / "repo")
+    baseline = git("rev-parse", "HEAD", cwd=repo)
+    proposals = repo / "proposals"
+    proposals.mkdir()
+    (proposals / "01-plan-b.md").write_text("# Plan B\nImplement feature 1.\n", encoding="utf-8")
+    (proposals / "02-plan-c.md").write_text("# Plan C\nImplement feature 2.\n", encoding="utf-8")
+    harness.add_project(
+        repo,
+        variants={
+            "Plan B": {
+                "files": [{"repo": str(repo), "path": "src/feature.py", "content": "VALUE = 1\n"}],
+                "changes": [{"repo": str(repo), "paths": ["src/feature.py"]}],
+            },
+            "Plan C": {
+                "files": [{"repo": str(repo), "path": "src/feature2.py", "content": "VALUE = 2\n"}],
+                "changes": [{"repo": str(repo), "paths": ["src/feature2.py"]}],
+            },
+        },
+    )
+    task_b = harness.submit(repo, plan="# Plan B\nImplement feature 1.\n")
+    task_c = harness.submit(repo, plan="# Plan C\nImplement feature 2.\n")
+
+    final_b = harness.wait_for(task_b["task_id"], "completed")
+    final_c = harness.wait_for(task_c["task_id"], "completed")
+
+    assert len(final_b["preflight_commits"]) == 1
+    pre_commit = final_b["preflight_commits"][0]
+    assert pre_commit["parent"] == baseline
+    assert final_b["commits"][0]["parent"] == pre_commit["head"]
+    assert final_c["preflight_commits"] == []
+    assert final_c["commits"][0]["parent"] == final_b["commits"][0]["head"]
+    assert git("status", "--porcelain", cwd=repo) == ""
+    assert (proposals / "01-plan-b.md").is_file()
+    assert (proposals / "02-plan-c.md").is_file()
 
 
 def test_missing_report_auto_resume_same_session(harness: Harness, tmp_path: Path) -> None:

@@ -2,9 +2,11 @@
 commits and finalization checks.
 
 All git access goes through explicit argv (never a shell). Snow never runs
-reset/clean/stash/push/amend; workspaces with unowned changes are blocked,
-not cleaned. That preflight block is not terminal: the daemon continues the
-same task once every managed worktree is clean, and ``task resume`` does too.
+reset/clean/stash/push/amend. Changes already present at preflight are
+committed by the task's agent in a dedicated round and checked here
+(``check_pending_commit``); if they stay uncommitted the task blocks as
+``worktree_not_clean``, which the daemon clears once every managed worktree
+is clean, and ``task resume`` does too.
 """
 
 from __future__ import annotations
@@ -133,7 +135,7 @@ def discover_repos(root: Path) -> list[RepoInfo]:
             "project_not_git",
             f"No git repository was found under {str(root)!r}.",
             next_steps=(
-                "Delegated code-change tasks need a git repository so Snow can"
+                "Delegated coding tasks need a git repository so Snow can"
                 " record baselines and create verified commits.",
             ),
         )
@@ -234,23 +236,8 @@ def dirty_worktrees(root: Path) -> list[dict[str, str]]:
     return dirty
 
 
-def preflight_repo(repo: RepoInfo) -> None:
-    """Reject unowned changes and in-progress git operations."""
-    repo_path = Path(repo.repo_path)
-    status = uncommitted_status(repo_path)
-    if status:
-        raise SnowError(
-            "worktree_not_clean",
-            f"Repository {repo.repo_path!r} has uncommitted changes.",
-            next_steps=(
-                "The task stays blocked, not cancelled. Commit or stash the"
-                " changes yourself; Snow never resets or cleans a workspace."
-                " Once every repository worktree is clean, the daemon continues"
-                " the task automatically, and 'snow-agent task resume TASK_ID'"
-                " continues it as well.",
-            ),
-            details={"status": status[-2000:]},
-        )
+def check_git_operation(repo: RepoInfo) -> None:
+    """Reject a repository with an unfinished merge/rebase/cherry-pick/... ."""
     git_dir = Path(repo.git_dir)
     for marker in _IN_PROGRESS_MARKERS:
         if (git_dir / marker).exists():
@@ -260,6 +247,56 @@ def preflight_repo(repo: RepoInfo) -> None:
                 f" ({marker}).",
                 next_steps=("Finish or abort the operation, then resume the task.",),
             )
+
+
+def check_pending_commit(
+    repo_path: Path,
+    *,
+    baseline_head: str,
+    baseline_branch: str | None,
+    candidate_tree: str,
+) -> dict[str, Any]:
+    """Check that the pre-existing changes were committed as they were.
+
+    Read-only. The agent asked to commit the changes it found at preflight
+    must leave the branch in place, only add commits on top of the baseline
+    (no reset, rebase or amend), and the resulting HEAD tree must equal the
+    candidate tree recorded before the round (nothing discarded, nothing
+    added). Returns ``{"repo", "parent", "head"}`` or raises a SnowError with
+    code ``pending_commit_mismatch``.
+    """
+    head = run_git(repo_path, "rev-parse", "HEAD").strip()
+    problems: list[str] = []
+    branch = _current_branch(repo_path)
+    if baseline_branch and branch != baseline_branch:
+        problems.append(f"branch changed from {baseline_branch!r} to {branch!r}")
+    if head != baseline_head:
+        ancestor = subprocess.run(
+            ["git", "-C", str(repo_path), "merge-base", "--is-ancestor", baseline_head, head],
+            capture_output=True,
+            text=True,
+            timeout=_GIT_TIMEOUT_S,
+        )
+        if ancestor.returncode != 0:
+            problems.append("HEAD no longer descends from the preflight baseline")
+    tree = run_git(repo_path, "rev-parse", f"{head}^{{tree}}").strip()
+    if tree != candidate_tree:
+        problems.append(
+            "the committed content differs from the changes found at preflight"
+        )
+    if problems:
+        raise SnowError(
+            "pending_commit_mismatch",
+            f"Repository {str(repo_path)!r} was not committed as found: "
+            + "; ".join(problems) + ".",
+            next_steps=(
+                "Inspect the repository history and content; Snow does not reset"
+                " or rewrite it. After restoring what you want, run"
+                " 'snow-agent task resume TASK_ID'.",
+            ),
+            details={"repo": str(repo_path), "baseline_head": baseline_head, "head": head},
+        )
+    return {"repo": str(repo_path), "parent": baseline_head, "head": head}
 
 
 def status_changes(repo_path: Path) -> list[dict[str, str]]:

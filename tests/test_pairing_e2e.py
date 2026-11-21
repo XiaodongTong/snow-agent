@@ -219,7 +219,7 @@ def test_two_device_pairing_and_delegation(
             break
         time.sleep(1.0)
     assert final, "the delegated task did not complete over the pairing"
-    assert final["commits"], "the code-change flow committed"
+    assert final["commits"], "the coding flow committed"
 
     # Reverse direction stays closed: the callee cannot call the caller.
     reverse = callee.run("task", "list", "--host", "main", "--json")

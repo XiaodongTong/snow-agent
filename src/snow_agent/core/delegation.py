@@ -28,15 +28,21 @@ from .task_store import (
 )
 from .util import group_alive, process_alive, process_start_time
 
-WORKFLOW = "code-change"
+WORKFLOW = "coding"
 FREE_WORKFLOW = "free"
 WORKFLOWS = (WORKFLOW, FREE_WORKFLOW)
+# Earlier releases named the coding workflow "code-change". Stored task rows
+# and callers on older versions (paired devices) still send that value.
+LEGACY_WORKFLOW_NAMES = {"code-change": WORKFLOW}
 MAX_MISSING_REPORTS = 2
 REPORT_GRACE_S = 10.0
 POLL_INTERVAL_S = 1.0
 
 _STAGE_HINTS = {
-    "preflight": "Waiting for project preflight (git baselines, workspace ownership).",
+    "preflight": (
+        "Preflight: checking git baselines; changes already in the worktree are"
+        " committed by the agent before implementation starts."
+    ),
     "implement": "The agent is calibrating the plan and implementing; stage report pending.",
     "commit": "The agent is reporting a commit message for Snow to commit.",
     "finalize": "Snow is verifying commits and workspace state before completion.",
@@ -50,6 +56,13 @@ _FREE_RUNNING_HINT = (
 def is_free_workflow(workflow: str | None) -> bool:
     """True when the task is delegation only, with no commit pipeline."""
     return workflow == FREE_WORKFLOW
+
+
+def normalize_workflow(workflow: str | None) -> str | None:
+    """Current workflow name; maps the legacy ``code-change`` to ``coding``."""
+    if workflow is None:
+        return None
+    return LEGACY_WORKFLOW_NAMES.get(workflow, workflow)
 
 
 # ---- submission ---------------------------------------------------------------
@@ -89,14 +102,14 @@ def submit_task(
     """Persist one queued task and return its public view."""
     effective_store = store or TaskStore()
     effective_store.init()
-    effective_workflow = workflow or WORKFLOW
+    effective_workflow = normalize_workflow(workflow) or WORKFLOW
     if effective_workflow not in WORKFLOWS:
         raise SnowError(
             "unsupported_workflow",
             f"Workflow {effective_workflow!r} is not supported. Built-in workflows"
             f" are {WORKFLOW!r} and {FREE_WORKFLOW!r}.",
             next_steps=(
-                "Pass --workflow code-change for the implement-and-commit pipeline.",
+                "Pass --workflow coding for the implement-and-commit pipeline.",
                 "Pass --workflow free to hand the prompt to the agent without a commit.",
             ),
         )
@@ -118,9 +131,21 @@ def submit_task(
         project_key, agent, effective_workflow, input_sha, effective_selection.canonical()
     )
     fingerprint = sha256_hex("\x00".join(fingerprint_material).encode("utf-8"))
+    # Requests recorded before the rename hashed the legacy workflow name.
+    legacy_fingerprints = {
+        sha256_hex(
+            "\x00".join(
+                (project_key, agent, legacy, input_sha, effective_selection.canonical())
+            ).encode("utf-8")
+        )
+        for legacy, current in LEGACY_WORKFLOW_NAMES.items()
+        if current == effective_workflow
+    }
     existing = effective_store.request_for_key(key)
     if existing is not None:
-        if existing["fingerprint"] != fingerprint:
+        if existing["fingerprint"] != fingerprint and (
+            existing["fingerprint"] not in legacy_fingerprints
+        ):
             raise SnowError(
                 "idempotency_conflict",
                 f"The idempotency key {key!r} was already used with a different"
@@ -216,6 +241,17 @@ def _validation_view(store: TaskStore, task_id: str) -> list[dict[str, Any]]:
     ]
 
 
+def _preflight_commits_view(store: TaskStore, task_id: str) -> list[dict[str, Any]]:
+    """Commits the agent made at preflight for changes that already existed."""
+    commits: list[dict[str, Any]] = []
+    for step in store.steps_for(task_id, kind="pending_commit_checked"):
+        for record in step["detail"].get("commits") or []:
+            commits.append(
+                {"repo": record["repo"], "parent": record["parent"], "head": record["head"]}
+            )
+    return commits
+
+
 def _commits_view(store: TaskStore, task_id: str) -> list[dict[str, Any]]:
     commits: list[dict[str, Any]] = []
     for step in store.steps_for(task_id):
@@ -258,7 +294,7 @@ def _next_steps(task: dict[str, Any], blocked_by: str | None) -> list[str]:
         )
     elif task["state"] == "blocked" and task.get("blocked_reason") == "worktree_not_clean":
         steps.append(
-            "Unrelated uncommitted changes are still in a repository worktree."
+            "The agent did not commit the changes already in a repository worktree."
             " Snow will not reset or clean them, and the task is not cancelled."
             " Commit or stash those changes yourself; once every worktree is"
             " clean the daemon continues the task automatically. Or run"
@@ -319,7 +355,7 @@ def task_view(
         "host": "local",
         "project": task["project_key"],
         "agent": task["agent"],
-        "workflow": task["workflow"],
+        "workflow": normalize_workflow(task["workflow"]),
         "state": task["state"],
         "stage": task["stage"],
     }
@@ -336,6 +372,7 @@ def task_view(
             "session": _session_view(effective_store, task),
             "plan_adjustments": _adjustments_view(effective_store, task),
             "validation": _validation_view(effective_store, task["task_id"]),
+            "preflight_commits": _preflight_commits_view(effective_store, task["task_id"]),
             "commits": _commits_view(effective_store, task["task_id"]),
             "error": _error_view(task),
             "next_steps": _next_steps(task, blocked_by),
@@ -553,10 +590,10 @@ def _git_recovery(store: TaskStore, task: dict[str, Any]) -> list[dict[str, Any]
 
 def _worktree_recovery_steps(task_id: str) -> tuple[str, ...]:
     return (
-        "Commit or stash the unrelated changes yourself; Snow never resets or"
-        " cleans a workspace. Once every repository worktree is clean, the"
-        " daemon continues a blocked task automatically. You can also run"
-        f" 'snow-agent task resume {task_id}'.",
+        "The agent did not commit the existing changes. Commit or stash them"
+        " yourself; Snow never resets or cleans a workspace. Once every"
+        " repository worktree is clean, the daemon continues a blocked task"
+        f" automatically. You can also run 'snow-agent task resume {task_id}'.",
     )
 
 
@@ -603,7 +640,7 @@ def _verify_free_task(task: dict[str, Any], *, store: TaskStore) -> dict[str, An
 
     A free task hands the prompt to the agent and finishes when that process
     exits successfully. Crash recovery re-runs or re-attaches that round; it
-    does not promote the task into the code-change commit pipeline.
+    does not promote the task into the coding commit pipeline.
     """
     stage = task["stage"]
     if stage == "validate":

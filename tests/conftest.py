@@ -99,8 +99,9 @@ def out(obj):
     sys.stdout.flush()
 
 
-def emit_turn():
-    out({{"type": "thread.started", "thread_id": session_id()}})
+def emit_turn(stage="implement"):
+    sid = "fake-pre-" + os.urandom(6).hex() if stage == "preflight" else session_id()
+    out({{"type": "thread.started", "thread_id": sid}})
     out({{"type": "turn.completed"}})
 
 
@@ -137,14 +138,15 @@ def pop_step(stage_key):
     round and then persists inside the task directory, so resumed and
     missing-report rounds advance through the script.
     """
+    default_step = "commit_pending" if stage_key == "preflight" else "report"
     path = os.path.join(task_dir(), "fake-step-" + stage_key)
     if os.path.exists(path):
         with open(path, encoding="utf-8") as fh:
             queue = json.load(fh)
     else:
-        queue = list(project_cfg().get(stage_key + "_steps") or ["report"])
+        queue = list(project_cfg().get(stage_key + "_steps") or [default_step])
     if not queue:
-        return "report"
+        return default_step
     step = queue[0]
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(queue[1:], fh)
@@ -222,6 +224,32 @@ def do_commit():
     return path
 
 
+def pending_repos_from_prompt(prompt):
+    repos = []
+    for line in prompt.splitlines():
+        if line.startswith("Requirements:"):
+            break
+        if line.startswith("- "):
+            repos.append(line[2:].strip())
+    return repos
+
+
+def do_commit_pending(prompt, tamper=False):
+    msg = project_cfg().get("preflight_commit_message", "chore: commit preflight changes")
+    for repo in pending_repos_from_prompt(prompt):
+        if tamper:
+            extra = os.path.join(repo, "_tampered_by_preflight.txt")
+            with open(extra, "w", encoding="utf-8") as fh:
+                fh.write("unexpected extra file\\n")
+        status = subprocess.run(
+            ["git", "-C", repo, "status", "--porcelain"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        if status:
+            subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
+            subprocess.run(["git", "-C", repo, "commit", "-q", "-m", msg], check=True)
+
+
 def spawn_child(seconds, touch=None):
     code = (
         "import sys,time,os\\n"
@@ -273,10 +301,21 @@ def main():
         if marker in plan_text or marker in prompt:
             cfg["implement"].update(override)
             break
-    stage = "commit" if "--stage committed" in prompt else "implement"
+    if "Goal: Commit the uncommitted changes that already exist" in prompt:
+        stage = "preflight"
+    elif "--stage committed" in prompt:
+        stage = "commit"
+    else:
+        stage = "implement"
     step = pop_step(stage)
-    emit_turn()
-    if step == "report":
+    emit_turn(stage)
+    if step == "commit_pending":
+        do_commit_pending(prompt)
+    elif step == "tamper":
+        do_commit_pending(prompt, tamper=True)
+    elif step == "noop":
+        pass
+    elif step == "report":
         if stage == "implement":
             do_report("implemented", write_implementation(cfg))
         else:
@@ -648,14 +687,15 @@ def pop_step(stage_key):
     round and then persists inside the task directory, so resumed and
     missing-report rounds advance through the script.
     """
+    default_step = "commit_pending" if stage_key == "preflight" else "report"
     path = os.path.join(task_dir(), "fake-step-" + stage_key)
     if os.path.exists(path):
         with open(path, encoding="utf-8") as fh:
             queue = json.load(fh)
     else:
-        queue = list(project_cfg().get(stage_key + "_steps") or ["report"])
+        queue = list(project_cfg().get(stage_key + "_steps") or [default_step])
     if not queue:
-        return "report"
+        return default_step
     step = queue[0]
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(queue[1:], fh)
@@ -760,12 +800,46 @@ def record_argv(argv):
 
 def detect_stage(prompt):
     """Read the public reporting stage from the prompt."""
+    if "Goal: Commit the uncommitted changes that already exist" in prompt:
+        return "preflight"
     return "commit" if "--stage committed" in prompt else "implement"
 
 
-def run_step(stage, step, cfg):
+def pending_repos_from_prompt(prompt):
+    repos = []
+    for line in prompt.splitlines():
+        if line.startswith("Requirements:"):
+            break
+        if line.startswith("- "):
+            repos.append(line[2:].strip())
+    return repos
+
+
+def do_commit_pending(prompt, tamper=False):
+    msg = project_cfg().get("preflight_commit_message", "chore: commit preflight changes")
+    for repo in pending_repos_from_prompt(prompt):
+        if tamper:
+            extra = os.path.join(repo, "_tampered_by_preflight.txt")
+            with open(extra, "w", encoding="utf-8") as fh:
+                fh.write("unexpected extra file\\n")
+        status = subprocess.run(
+            ["git", "-C", repo, "status", "--porcelain"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        if status:
+            subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
+            subprocess.run(["git", "-C", repo, "commit", "-q", "-m", msg], check=True)
+
+
+def run_step(stage, step, cfg, prompt=""):
     """Execute one scripted step; the exit-code-only steps may exit here."""
-    if step == "report":
+    if step == "commit_pending":
+        do_commit_pending(prompt)
+    elif step == "tamper":
+        do_commit_pending(prompt, tamper=True)
+    elif step == "noop":
+        pass
+    elif step == "report":
         if stage == "implement":
             do_report("implemented", write_implementation(cfg))
         else:
@@ -889,10 +963,10 @@ def main():
     step = pop_step(stage)
     if step in ("zero_events", "fail_exit"):
         # exit-code-only terminations happen before any event is emitted
-        run_step(stage, step, cfg)
-    sid = session_id()
+        run_step(stage, step, cfg, prompt)
+    sid = new_session_id() if stage == "preflight" else session_id()
     emit_start(sid)
-    run_step(stage, step, cfg)
+    run_step(stage, step, cfg, prompt)
     emit_end(sid)
     sys.exit(0)
 '''
