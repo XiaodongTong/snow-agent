@@ -7,13 +7,25 @@ such as reasoning support and the thinking-intensity options the provider
 accepts. Nothing is bundled inside snow-agent; the JSON document is
 downloaded from models.dev (MIT-licensed, refreshed daily by its
 maintainers), cached under the user configuration directory and reused
-offline. ``SNOW_AGENT_CATALOG_URL`` overrides the endpoint. The document is a flat
-map keyed by provider id; each value is that provider's record.
+offline. ``SNOW_AGENT_CATALOG_URL`` overrides the endpoint. The document is a
+flat map keyed by provider id; each value is that provider's record.
+
+Fault tolerance: models.dev is a community directory without field-level
+schema guarantees. Missing fields, unexpected types or structural changes
+never crash the process or silently emit bogus metadata:
+
+- Unparseable provider entries (non-mapping records, invalid provider ids
+  or malformed API URLs) are skipped and logged as
+  ``provider_catalog_provider_skipped``.
+- Unparseable model entries or corrupted model reasoning metadata degrade to
+  a metadata-free :class:`CatalogModel` (still selectable, with
+  ``reasoning=False`` and ``reasoning_options=()``) and are logged as
+  ``provider_catalog_model_degraded``.
 
 A cache older than :data:`CATALOG_TTL_SECONDS` triggers one refresh
 attempt; when that fails the stale cache is still served, so a temporary
-network problem never blocks provider setup. Only when no cache exists
-at all does loading raise ``provider_catalog_unavailable``.
+network problem never blocks provider setup. Only when no valid cache
+exists at all does loading raise ``provider_catalog_unavailable``.
 """
 
 from __future__ import annotations
@@ -28,6 +40,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from .agent_models import _CONTROL_RE, _PROVIDER_ID_RE, _base_url_problem
 from .config import ConfigStore
 from .errors import SnowError
 from .logutil import log_event
@@ -69,88 +82,431 @@ class CatalogModel:
 
 
 class ProviderCatalog:
-    """Read-access view over one fetched api.json document."""
+    """Fault-tolerant read-access view over one fetched api.json document."""
 
     def __init__(self, raw: Mapping[str, Any]) -> None:
-        self._raw = raw
+        if not isinstance(raw, Mapping):
+            log_event("provider_catalog_invalid", reason=type(raw).__name__)
+            self._raw: Mapping[str, Any] = {}
+        else:
+            self._raw = raw
 
     def providers(self) -> list[CatalogProvider]:
-        """Every provider exposing an API base, sorted by display name."""
+        """Every valid provider exposing an API base, sorted by display name."""
         out: list[CatalogProvider] = []
         for provider_id, info in self._raw.items():
-            api = _provider_api(info)
-            if api is None:
-                continue
-            out.append(_catalog_provider(str(provider_id), info, api))
+            parsed = _parse_catalog_provider(provider_id, info)
+            if parsed is not None:
+                out.append(parsed)
         out.sort(key=lambda item: (item.name.lower(), item.id))
         return out
 
     def provider(self, provider_id: str) -> CatalogProvider | None:
-        """The catalog provider ``provider_id``, when it exposes an API base."""
-        info = self._raw.get(provider_id)
-        api = _provider_api(info)
-        if api is None:
+        """The catalog provider ``provider_id``, when valid and exposing an API base."""
+        if not isinstance(provider_id, str) or provider_id not in self._raw:
             return None
-        return _catalog_provider(provider_id, info, api)
+        return _parse_catalog_provider(provider_id, self._raw.get(provider_id))
 
     def models_for(self, provider_id: str) -> list[CatalogModel]:
-        """The catalog models of ``provider_id``, sorted by model id."""
-        info = self._raw.get(provider_id)
-        models = info.get("models") if isinstance(info, Mapping) else None
+        """The catalog models of ``provider_id``, sorted by model id.
+
+        Unparseable model records with a valid id degrade to metadata-free
+        entries (``reasoning=False``, ``reasoning_options=()``) so they remain
+        selectable without crashing the wizard or ``/model`` picker.
+        """
+        info = self._raw.get(provider_id) if isinstance(provider_id, str) else None
+        if not isinstance(info, Mapping):
+            return []
+        raw_models = info.get("models")
+        if raw_models is None:
+            return []
+        items: list[tuple[Any, Any]] = []
+        if isinstance(raw_models, Mapping):
+            items = list(raw_models.items())
+        elif isinstance(raw_models, list):
+            log_event(
+                "provider_catalog_models_degraded",
+                provider=provider_id,
+                reason="list_structure",
+            )
+            for entry in raw_models:
+                if isinstance(entry, Mapping) and "id" in entry:
+                    items.append((entry.get("id"), entry))
+                elif isinstance(entry, str):
+                    items.append((entry, None))
+                else:
+                    log_event(
+                        "provider_catalog_model_skipped",
+                        provider=provider_id,
+                        reason=type(entry).__name__,
+                    )
+        else:
+            log_event(
+                "provider_catalog_models_invalid",
+                provider=provider_id,
+                reason=type(raw_models).__name__,
+            )
+            return []
+
         out: list[CatalogModel] = []
-        for model_id, model in (models or {}).items():
-            if not isinstance(model, Mapping):
+        seen_ids: set[str] = set()
+        for raw_id, model in items:
+            if (
+                not isinstance(raw_id, str)
+                or not raw_id.strip()
+                or _CONTROL_RE.search(raw_id)
+            ):
+                log_event(
+                    "provider_catalog_model_skipped",
+                    provider=provider_id,
+                    model=str(raw_id),
+                    reason="invalid_model_id",
+                )
                 continue
-            out.append(_catalog_model(str(model_id), model))
+            if raw_id in seen_ids:
+                continue
+            seen_ids.add(raw_id)
+            out.append(_parse_catalog_model(provider_id, raw_id, model))
         out.sort(key=lambda item: item.id)
         return out
 
 
-def _provider_api(info: Any) -> str | None:
-    """The provider's API base, when ``info`` is a record exposing one."""
-    if not isinstance(info, Mapping):
+def _parse_catalog_provider(provider_id: Any, info: Any) -> CatalogProvider | None:
+    """Parse one provider record; returns ``None`` (logging anomalies) when unusable."""
+    if not isinstance(provider_id, str) or _PROVIDER_ID_RE.match(provider_id) is None:
+        log_event(
+            "provider_catalog_provider_skipped",
+            provider=str(provider_id),
+            reason="invalid_provider_id",
+        )
         return None
-    api = info.get("api")
-    return api if isinstance(api, str) and api else None
+    if not isinstance(info, Mapping):
+        log_event(
+            "provider_catalog_provider_skipped",
+            provider=provider_id,
+            reason="invalid_record_type",
+        )
+        return None
+    raw_api = info.get("api")
+    if raw_api is None:
+        return None
+    if (
+        not isinstance(raw_api, str)
+        or not raw_api.strip()
+        or _CONTROL_RE.search(raw_api)
+        or _base_url_problem(raw_api) is not None
+    ):
+        log_event(
+            "provider_catalog_provider_skipped",
+            provider=provider_id,
+            reason="invalid_api_url",
+        )
+        return None
+
+    raw_name = info.get("name")
+    if raw_name is None:
+        name = provider_id
+    elif isinstance(raw_name, str) and raw_name.strip() and not _CONTROL_RE.search(raw_name):
+        name = raw_name
+    else:
+        log_event(
+            "provider_catalog_provider_degraded",
+            provider=provider_id,
+            field="name",
+            reason=type(raw_name).__name__,
+        )
+        name = provider_id
+
+    env_var = _first_env_var(info.get("env"), provider_id=provider_id)
+
+    raw_doc = info.get("doc")
+    if raw_doc is None:
+        doc_url = None
+    elif isinstance(raw_doc, str) and raw_doc.strip() and not _CONTROL_RE.search(raw_doc):
+        doc_url = raw_doc
+    else:
+        log_event(
+            "provider_catalog_provider_degraded",
+            provider=provider_id,
+            field="doc",
+            reason=type(raw_doc).__name__,
+        )
+        doc_url = None
+
+    path = urlsplit(raw_api).path or ""
+    return CatalogProvider(
+        id=provider_id,
+        name=name,
+        api_base=raw_api,
+        protocol="anthropic" if "/anthropic" in path else "openai",
+        env_var=env_var,
+        doc_url=doc_url,
+    )
 
 
-def _first_env_var(env: Any) -> str | None:
-    """The key environment variable name; the catalog lists one or more."""
+def _first_env_var(env: Any, *, provider_id: str) -> str | None:
+    """The key environment variable name; malformed values degrade to ``None``."""
+    if env is None:
+        return None
     if isinstance(env, str):
-        return env or None
+        if env.strip() and not _CONTROL_RE.search(env):
+            return env
+        log_event(
+            "provider_catalog_provider_degraded",
+            provider=provider_id,
+            field="env",
+            reason="invalid_env_string",
+        )
+        return None
     if isinstance(env, list):
-        return next((name for name in env if isinstance(name, str) and name), None)
+        for item in env:
+            if isinstance(item, str) and item.strip() and not _CONTROL_RE.search(item):
+                return item
+        if env:
+            log_event(
+                "provider_catalog_provider_degraded",
+                provider=provider_id,
+                field="env",
+                reason="invalid_env_list",
+            )
+        return None
+    log_event(
+        "provider_catalog_provider_degraded",
+        provider=provider_id,
+        field="env",
+        reason=type(env).__name__,
+    )
     return None
 
 
-def _catalog_provider(provider_id: str, info: Mapping[str, Any], api: str) -> CatalogProvider:
-    doc = info.get("doc")
-    path = urlsplit(api).path or ""
-    return CatalogProvider(
-        id=provider_id,
-        name=str(info.get("name") or provider_id),
-        api_base=api,
-        protocol="anthropic" if "/anthropic" in path else "openai",
-        env_var=_first_env_var(info.get("env")),
-        doc_url=str(doc) if isinstance(doc, str) and doc else None,
-    )
-
-
-def _catalog_model(model_id: str, model: Mapping[str, Any]) -> CatalogModel:
-    options = model.get("reasoning_options")
-    limit = model.get("limit")
-    context = limit.get("context") if isinstance(limit, Mapping) else None
+def _degraded_catalog_model(model_id: str) -> CatalogModel:
     return CatalogModel(
         id=model_id,
-        name=str(model["name"]) if isinstance(model.get("name"), str) and model["name"] else None,
-        reasoning=bool(model.get("reasoning")),
-        reasoning_options=tuple(
-            option for option in options if isinstance(option, Mapping)
-        ) if isinstance(options, list) else (),
-        tool_call=bool(model.get("tool_call")),
-        context_length=context if isinstance(context, int) else None,
-        deprecated=model.get("status") == "deprecated",
+        name=None,
+        reasoning=False,
+        reasoning_options=(),
+        tool_call=False,
+        context_length=None,
+        deprecated=False,
     )
+
+
+def _parse_catalog_model(provider_id: str, model_id: str, model: Any) -> CatalogModel:
+    if not isinstance(model, Mapping):
+        log_event(
+            "provider_catalog_model_degraded",
+            provider=provider_id,
+            model=model_id,
+            reason="invalid_record_type",
+        )
+        return _degraded_catalog_model(model_id)
+
+    raw_name = model.get("name")
+    if raw_name is None:
+        name = None
+    elif isinstance(raw_name, str) and raw_name.strip() and not _CONTROL_RE.search(raw_name):
+        name = raw_name
+    else:
+        log_event(
+            "provider_catalog_model_degraded",
+            provider=provider_id,
+            model=model_id,
+            field="name",
+            reason=type(raw_name).__name__,
+        )
+        name = None
+
+    raw_reasoning = model.get("reasoning")
+    reasoning_bad = False
+    if raw_reasoning is None:
+        reasoning = False
+    elif isinstance(raw_reasoning, bool):
+        reasoning = raw_reasoning
+    else:
+        log_event(
+            "provider_catalog_model_degraded",
+            provider=provider_id,
+            model=model_id,
+            field="reasoning",
+            reason=type(raw_reasoning).__name__,
+        )
+        reasoning = False
+        reasoning_bad = True
+
+    options, options_bad = _sanitize_reasoning_options(
+        model.get("reasoning_options"), provider_id=provider_id, model_id=model_id
+    )
+    if reasoning_bad or (options_bad and not options):
+        reasoning = False
+        options = ()
+
+    raw_tool_call = model.get("tool_call")
+    if raw_tool_call is None:
+        tool_call = False
+    elif isinstance(raw_tool_call, bool):
+        tool_call = raw_tool_call
+    else:
+        log_event(
+            "provider_catalog_model_degraded",
+            provider=provider_id,
+            model=model_id,
+            field="tool_call",
+            reason=type(raw_tool_call).__name__,
+        )
+        tool_call = False
+
+    raw_limit = model.get("limit")
+    context_length: int | None = None
+    if raw_limit is not None:
+        if isinstance(raw_limit, Mapping):
+            raw_ctx = raw_limit.get("context")
+            if raw_ctx is not None:
+                if (
+                    isinstance(raw_ctx, int)
+                    and not isinstance(raw_ctx, bool)
+                    and raw_ctx > 0
+                ):
+                    context_length = raw_ctx
+                else:
+                    log_event(
+                        "provider_catalog_model_degraded",
+                        provider=provider_id,
+                        model=model_id,
+                        field="limit.context",
+                        reason=type(raw_ctx).__name__,
+                    )
+        else:
+            log_event(
+                "provider_catalog_model_degraded",
+                provider=provider_id,
+                model=model_id,
+                field="limit",
+                reason=type(raw_limit).__name__,
+            )
+
+    raw_status = model.get("status")
+    if raw_status is None:
+        deprecated = False
+    elif isinstance(raw_status, str):
+        deprecated = raw_status == "deprecated"
+    else:
+        log_event(
+            "provider_catalog_model_degraded",
+            provider=provider_id,
+            model=model_id,
+            field="status",
+            reason=type(raw_status).__name__,
+        )
+        deprecated = False
+
+    return CatalogModel(
+        id=model_id,
+        name=name,
+        reasoning=reasoning,
+        reasoning_options=options,
+        tool_call=tool_call,
+        context_length=context_length,
+        deprecated=deprecated,
+    )
+
+
+def _sanitize_reasoning_options(
+    raw_options: Any,
+    *,
+    provider_id: str,
+    model_id: str,
+) -> tuple[tuple[Mapping[str, Any], ...], bool]:
+    """Validate and normalize a model's ``reasoning_options`` list."""
+    if raw_options is None:
+        return (), False
+    if not isinstance(raw_options, list):
+        log_event(
+            "provider_catalog_model_degraded",
+            provider=provider_id,
+            model=model_id,
+            field="reasoning_options",
+            reason=type(raw_options).__name__,
+        )
+        return (), True
+
+    valid: list[Mapping[str, Any]] = []
+    had_invalid = False
+    for option in raw_options:
+        if not isinstance(option, Mapping):
+            had_invalid = True
+            log_event(
+                "provider_catalog_model_degraded",
+                provider=provider_id,
+                model=model_id,
+                field="reasoning_options",
+                reason=type(option).__name__,
+            )
+            continue
+        kind = option.get("type")
+        if kind == "toggle":
+            valid.append({"type": "toggle"})
+        elif kind == "effort":
+            raw_values = option.get("values")
+            if not isinstance(raw_values, list):
+                had_invalid = True
+                log_event(
+                    "provider_catalog_model_degraded",
+                    provider=provider_id,
+                    model=model_id,
+                    field="reasoning_options.values",
+                    reason=type(raw_values).__name__,
+                )
+                continue
+            clean_values: list[str] = []
+            for value in raw_values:
+                if (
+                    isinstance(value, str)
+                    and value.strip()
+                    and not _CONTROL_RE.search(value)
+                ):
+                    clean_values.append(value)
+                else:
+                    had_invalid = True
+                    log_event(
+                        "provider_catalog_model_degraded",
+                        provider=provider_id,
+                        model=model_id,
+                        field="reasoning_options.values",
+                        reason=type(value).__name__,
+                    )
+            if clean_values:
+                valid.append({"type": "effort", "values": clean_values})
+            else:
+                had_invalid = True
+        elif kind == "budget_tokens":
+            raw_min = option.get("min")
+            if raw_min is None:
+                valid.append({"type": "budget_tokens"})
+            elif (
+                isinstance(raw_min, int)
+                and not isinstance(raw_min, bool)
+                and 0 < raw_min <= 16384
+            ):
+                valid.append({"type": "budget_tokens", "min": raw_min})
+            else:
+                had_invalid = True
+                log_event(
+                    "provider_catalog_model_degraded",
+                    provider=provider_id,
+                    model=model_id,
+                    field="reasoning_options.min",
+                    reason=type(raw_min).__name__,
+                )
+        else:
+            had_invalid = True
+            log_event(
+                "provider_catalog_model_degraded",
+                provider=provider_id,
+                model=model_id,
+                field="reasoning_options.type",
+                reason=str(kind),
+            )
+    return tuple(valid), had_invalid
 
 
 def catalog_cache_path() -> Path:
@@ -185,23 +541,27 @@ def load_catalog(
             return ProviderCatalog(cached[1])
         raise _unavailable(url, err) from err
     _write_cache(cache_path, raw)
-    log_event("provider_catalog_refreshed", providers=len(raw.get("providers") or {}))
-    return ProviderCatalog(raw)
+    catalog = ProviderCatalog(raw)
+    log_event("provider_catalog_refreshed", providers=len(catalog.providers()))
+    return catalog
 
 
 def _validate_document(payload: Any) -> None:
-    """Reject documents without at least one API-backed provider record."""
+    """Reject documents without at least one valid API-backed provider record."""
     if not isinstance(payload, dict) or not payload:
         raise ValueError("catalog document is not a non-empty provider mapping")
-    if not any(_provider_api(info) for info in payload.values()):
+    if not any(
+        _parse_catalog_provider(provider_id, info) is not None
+        for provider_id, info in payload.items()
+    ):
         raise ValueError("catalog document lists no API-backed providers")
 
 
 def _http_fetch(url: str) -> Mapping[str, Any]:
-    """Download and validate the catalog document; httpx loads lazily."""
-    import httpx
+    """Download and validate the catalog document; httpx2 loads lazily."""
+    import httpx2
 
-    with httpx.Client(timeout=_CATALOG_HTTP_TIMEOUT, follow_redirects=True) as client:
+    with httpx2.Client(timeout=_CATALOG_HTTP_TIMEOUT, follow_redirects=True) as client:
         response = client.get(url)
         response.raise_for_status()
         payload = response.json()
@@ -220,6 +580,10 @@ def _read_cache(cache_path: Path) -> tuple[float, Mapping[str, Any]] | None:
     fetched_at = payload.get("fetched_at")
     document = payload.get("catalog")
     if not isinstance(fetched_at, (int, float)) or not isinstance(document, dict):
+        return None
+    try:
+        _validate_document(document)
+    except ValueError:
         return None
     return float(fetched_at), document
 

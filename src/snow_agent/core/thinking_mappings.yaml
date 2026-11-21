@@ -1,0 +1,95 @@
+# Built-in thinking-parameter translation table for OpenAI-compatible endpoints.
+#
+# Reasoning option values (effort levels, toggle switches, budget_tokens) come
+# from the models.dev catalog; this file defines how a selected choice is
+# translated into request body fields per translation mode and which mode each
+# catalog provider id uses by default. Users may override the mode or parameter
+# names per provider or per model in models.yaml via 'thinking_params'.
+
+default_mode: passthrough
+
+modes:
+  passthrough:
+    effort:
+      param: reasoning_effort
+    toggle: null
+    budget: null
+
+  effort_only:
+    effort:
+      param: reasoning_effort
+    toggle: null
+    budget: null
+
+  thinking_type:
+    effort:
+      param: reasoning_effort
+    toggle:
+      param: thinking.type
+      "on": enabled
+      "off": disabled
+    budget: null
+
+  thinking_adaptive:
+    effort:
+      param: reasoning_effort
+    toggle:
+      param: thinking.type
+      "on": adaptive
+      "off": disabled
+    budget: null
+
+  enable_thinking:
+    effort:
+      param: reasoning_effort
+    toggle:
+      param: enable_thinking
+      "on": true
+      "off": false
+    budget:
+      param: thinking_budget
+
+  anthropic_default:
+    effort: null
+    toggle:
+      "on":
+        thinking:
+          type: enabled
+          budget_tokens: 16384
+      "off": null
+    budget:
+      max: 16384
+      template:
+        thinking:
+          type: enabled
+          budget_tokens: "$value"
+
+providers:
+  zhipu: thinking_type
+  zai: thinking_type
+  zai-coding-plan: thinking_type
+  zhipuai: thinking_type
+  zhipuai-coding-plan: thinking_type
+  deepseek: thinking_type
+  minimax: thinking_adaptive
+  minimax-cn: thinking_adaptive
+  minimax-coding-plan: thinking_adaptive
+  minimax-cn-coding-plan: thinking_adaptive
+  minimax-anthropic: thinking_adaptive
+  alibaba: enable_thinking
+  alibaba-cn: enable_thinking
+  alibaba-coding-plan: enable_thinking
+  alibaba-coding-plan-cn: enable_thinking
+  alibaba-token-plan: enable_thinking
+  alibaba-token-plan-cn: enable_thinking
+  dashscope: enable_thinking
+  qwen: enable_thinking
+  kimi: effort_only
+  kimi-for-coding: effort_only
+  kimi-code-plan-cn: effort_only
+  kimi-code-plan-global: effort_only
+  moonshot: effort_only
+  moonshotai: effort_only
+  moonshotai-cn: effort_only
+  openai: passthrough
+  openrouter: passthrough

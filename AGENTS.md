@@ -8,7 +8,7 @@
 
 - **跨设备与本地命令执行**：支持备用机通过 SSH 调用主力机上已登录的业务 CLI（如 `meishi`），直接复用目标机用户的登录态与业务凭据，不复制私钥或业务令牌。
 - **可复用资源与自动化调度**：将目标设备（`host`）、可执行命令（`command`）与定时/事件任务（`job`）作为确定性资源管理，支持数据采集、确定性规则粗筛与后续动作编排。
-- **异步任务与跨 Agent 委派**：通过独立于单次调用生命周期的持久异步任务（`task`）管理长耗时执行与状态查询；跨 Agent 委派（`delegate`）把任务交给执行设备上的原生编码 Agent 持久执行，不预设固定主 Agent。`--workflow code-change`（默认）是代码变更闭环；`--workflow free` 只把提示词交给所选 Agent 运行，不要求干净工作区、不进入提交阶段、不创建 git commit。两种流程都覆盖已交付的全部目标。内置 Agent Loop（`agent`）已交付：models.yaml 模型配置（含多供应商 `providers` 段与 models.dev 目录驱动的首跑配置向导）+ 工作区文件工具循环 + `agent chat` TUI（`/model` 按供应商分组选模型与思考强度）/ `agent run` 单轮执行，OpenAI 协议经 openai SDK 传输。委派链路已交付 Codex / OpenCode / Claude Code / Antigravity / ZCode / Cursor 六目标的本机闭环（任务持久化、项目 FIFO、分阶段上报、Agent 自测与 CLI 受控提交，以及 free 模式的只委派）与跨设备 SSH 短请求转发；其他执行目标逐个验收接入。
+- **异步任务与跨 Agent 委派**：通过独立于单次调用生命周期的持久异步任务（`task`）管理长耗时执行与状态查询；跨 Agent 委派（`delegate`）把任务交给执行设备上的原生编码 Agent 持久执行，不预设固定主 Agent。`--workflow code-change`（默认）是代码变更闭环；`--workflow free` 只把提示词交给所选 Agent 运行，不要求干净工作区、不进入提交阶段、不创建 git commit。两种流程都覆盖已交付的全部目标。内置 Agent Loop（`agent`）已交付：models.yaml 模型配置（含多供应商 `providers` 段、models.dev 容错目录驱动的 TUI 首跑向导与非交互 `agent providers` / `agent setup --api-key-stdin`）+ 协议中立会话历史与工作区文件工具循环 + `agent chat` TUI（`/model` 按供应商分组选模型与思考强度，切换模型保留会话上下文）/ `agent run` 单轮执行；OpenAI 与 Anthropic 协议分别经官方 `openai` / `anthropic` SDK（共用单一 `httpx2` 传输栈）承载，思考强度参数按内置映射数据与 `models.yaml` 的 `thinking_params` 覆盖翻译。委派链路已交付 Codex / OpenCode / Claude Code / Antigravity / ZCode / Cursor 六目标的本机闭环（任务持久化、项目 FIFO、分阶段上报、Agent 自测与 CLI 受控提交，以及 free 模式的只委派）与跨设备 SSH 短请求转发；其他执行目标逐个验收接入。
 - **AI Native 统一能力接口**：人类用户、外部 Agent 与内置 Agent 共用同一套能力定义与执行逻辑。任意外部 Agent 无需预置 Prompt，仅凭 CLI 逐级 `--help` 即可发现能力、查询状态、完成配置并根据结构化输出与错误提示自主处理；可选的 `skill` 命令可向已验证 Skill 目录的 Agent 写入薄的发现用 Skill，不安装也能完整使用。
 
 ### 整体架构

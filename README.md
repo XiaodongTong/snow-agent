@@ -28,9 +28,9 @@
 
 - **内置 Agent Loop（`agent`）**
   - **无参数即用**：交互式终端直接运行 `snow-agent` 即进入内置 Agent TUI，与选定模型流式对话并驱动工具执行；
-  - **模型配置**：`models.yaml` 声明 openai / anthropic 协议模型条目（`id`/`provider`/`protocol`/`base_url`/`model`/`api_key_file`），或多供应商 `providers` 段（内联 key + 拉取的模型清单与思考强度选项）；首跑无配置时 TUI 引导选择供应商（目录来自 models.dev）→ 配 base URL 与 API key → 自动拉取模型；密钥不进环境变量与日志；`agent models` 离线查看已配置模型目录；
+  - **模型配置**：`models.yaml` 声明 openai / anthropic 协议模型条目（`id`/`provider`/`protocol`/`base_url`/`model`/`api_key_file`），或多供应商 `providers` 段（内联 key + 拉取的模型清单与思考强度选项，支持 `thinking_params` 思考参数映射覆盖与 `headers` 请求头覆盖）；首跑无配置时 TUI 向导或非交互 `agent providers` + `agent setup --provider ID --api-key-stdin`（密钥经 stdin 读取）选择供应商、拉取模型并保存；密钥不进命令行参数、环境变量与日志；`agent models` 离线查看已配置模型目录；
   - **首阶段工具**：Glob / Grep / Read / Write 四个文件工具严格限定在工作区内，只新建文件、绝不覆盖已有文件，`.git/`、`.env` 与密钥文件始终不可触达；
-  - **两种使用方式**：`agent chat` 交互式多轮对话，`agent run --task TEXT` 单轮前台执行并输出最终答案与新建文件清单（`--json` 结构化）。
+  - **两种使用方式**：`agent chat` 交互式多轮对话（`/model` 切换同协议或跨协议模型均保留当前对话上下文），`agent run --task TEXT` 单轮前台执行并输出最终答案与新建文件清单（`--json` 结构化）。
 
 ---
 
@@ -51,7 +51,7 @@
 
 ## 安装
 
-已发布至 [PyPI](https://pypi.org/project/snow-agent/0.2.9/)，要求 Python >= 3.10；运行时依赖 `httpx`（模型协议调用）、`openai`（OpenAI 兼容协议客户端与模型清单）、`textual`（内置 Agent TUI）与 `PyYAML`（`models.yaml` 解析），分层帮助与能力发现仍离线可用。
+已发布至 [PyPI](https://pypi.org/project/snow-agent/0.2.9/)，要求 Python >= 3.10；运行时依赖 `openai` 与 `anthropic`（官方协议客户端与模型清单，共用 `httpx2` 传输栈）、`textual`（内置 Agent TUI）与 `PyYAML`（`models.yaml` 与映射数据解析），分层帮助与能力发现仍离线可用。
 
 
 ```bash
@@ -113,9 +113,11 @@ default_model: gpt-6-luna
 ```
 
 ```bash
+snow-agent agent providers --filter zhipu          # 查看 models.dev 目录中的供应商
+printf '%s\n' "$API_KEY" | snow-agent agent setup --provider zhipu --api-key-stdin
 snow-agent agent models                            # 离线查看已配置模型目录
 snow-agent                                         # 交互式终端直接进入 Agent TUI（无配置时先跑向导）
-snow-agent agent chat --cwd /path/to/repo          # 指定工作区的交互对话；/model 按供应商分组选模型与思考强度
+snow-agent agent chat --cwd /path/to/repo          # 指定工作区的交互对话；/model 切换模型并保留当前对话
 snow-agent agent run --task 'Summarize notes/ and write summary.md' --json
 ```
 

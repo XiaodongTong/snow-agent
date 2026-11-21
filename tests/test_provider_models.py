@@ -1,6 +1,6 @@
 """Offline tests for live provider model discovery.
 
-The openai SDK client and the anthropic httpx client seams are replaced
+The openai SDK client and the anthropic SDK client seams are replaced
 with fakes, so no network access happens. Async entry points run through
 ``asyncio.run`` (plain pytest, no asyncio plugin).
 """
@@ -11,11 +11,12 @@ import asyncio
 from types import SimpleNamespace
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 
 from snow_agent.core import provider_models
 from snow_agent.core.errors import SnowError
+from snow_agent.core.model_adapter import _anthropic_base_url
 from snow_agent.core.provider_catalog import CatalogModel
 from snow_agent.core.provider_models import DiscoveredModel, discover_models
 
@@ -61,14 +62,21 @@ def _install_openai_listing(
 
 def _install_anthropic_listing(
     monkeypatch: pytest.MonkeyPatch, handler: Any
-) -> httpx.AsyncClient:
-    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+) -> None:
+    from anthropic import AsyncAnthropic
 
-    def factory() -> httpx.AsyncClient:
-        return client
+    transport = httpx2.MockTransport(handler)
+
+    def factory(base_url: str, api_key: str) -> Any:
+        http = httpx2.AsyncClient(transport=transport)
+        return AsyncAnthropic(
+            base_url=_anthropic_base_url(base_url),
+            api_key=api_key,
+            http_client=http,
+            max_retries=0,
+        )
 
     monkeypatch.setattr(provider_models, "_anthropic_listing_client", factory)
-    return client
 
 
 def _catalog_models() -> list[CatalogModel]:
@@ -139,10 +147,10 @@ def test_openai_listing_maps_transport_errors(monkeypatch: pytest.MonkeyPatch) -
 def test_anthropic_listing_parses_models_route(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: dict[str, Any] = {}
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         seen["url"] = str(request.url)
-        seen["key"] = request.headers.get("x-api-key")
-        return httpx.Response(200, json={"data": [{"id": "MiniMax-M3.1-flash"}]})
+        seen["auth"] = request.headers.get("authorization")
+        return httpx2.Response(200, json={"data": [{"id": "MiniMax-M3.1-flash"}]})
 
     _install_anthropic_listing(monkeypatch, handler)
     ids = asyncio.run(
@@ -152,12 +160,38 @@ def test_anthropic_listing_parses_models_route(monkeypatch: pytest.MonkeyPatch) 
     )
     assert ids == ["MiniMax-M3.1-flash"]
     assert seen["url"] == "https://api.minimaxi.com/anthropic/v1/models"
+    assert seen["auth"] == "Bearer k1"
+
+
+def test_anthropic_listing_strips_trailing_v1_and_applies_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        seen["url"] = str(request.url)
+        seen["key"] = request.headers.get("x-api-key")
+        seen["version"] = request.headers.get("anthropic-version")
+        return httpx2.Response(200, json={"data": [{"id": "MiniMax-M3.1-flash"}]})
+
+    _install_anthropic_listing(monkeypatch, handler)
+    ids = asyncio.run(
+        provider_models.list_endpoint_models(
+            protocol="anthropic",
+            base_url="https://api.minimax.io/anthropic/v1",
+            api_key="k1",
+            headers={"x-api-key": "{api_key}", "anthropic-version": "2023-06-01"},
+        )
+    )
+    assert ids == ["MiniMax-M3.1-flash"]
+    assert seen["url"] == "https://api.minimax.io/anthropic/v1/models"
     assert seen["key"] == "k1"
+    assert seen["version"] == "2023-06-01"
 
 
 def test_anthropic_listing_maps_auth_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(403, json={"error": {"type": "authentication_error"}})
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(403, json={"error": {"type": "authentication_error"}})
 
     _install_anthropic_listing(monkeypatch, handler)
     with pytest.raises(SnowError) as exc:
@@ -250,7 +284,7 @@ def test_discovered_model_is_a_plain_value() -> None:
 
 
 def test_anthropic_listing_maps_transport_errors(monkeypatch: pytest.MonkeyPatch) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         raise RuntimeError("boom")
 
     _install_anthropic_listing(monkeypatch, handler)
@@ -265,8 +299,8 @@ def test_anthropic_listing_maps_transport_errors(monkeypatch: pytest.MonkeyPatch
 
 
 def test_anthropic_listing_maps_invalid_json(monkeypatch: pytest.MonkeyPatch) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, content=b"<html>not json</html>")
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=b"<html>not json</html>")
 
     _install_anthropic_listing(monkeypatch, handler)
     with pytest.raises(SnowError) as exc:

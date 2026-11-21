@@ -1218,9 +1218,194 @@ AGENT = CommandDecl(
         " tools; existing files are never overwritten. The model configuration"
         " is resolved from --config, then SNOW_AGENT_CONFIG_DIR/models.yaml,"
         " then ~/.snow-agent/models.yaml; it holds manual 'models' entries and"
-        " provider sections saved by the guided setup. Running 'snow-agent'"
-        " with no arguments opens this agent's TUI in an interactive terminal,"
-        " running the provider setup first when no configuration exists."
+        " provider sections saved by 'agent setup' or the TUI setup wizard."
+        " Non-interactive callers can list catalog providers with 'agent"
+        " providers', configure a provider and fetch its models with 'agent"
+        " setup --provider ID --api-key-stdin' (passing the key on stdin), and"
+        " run tasks with 'agent run'. Running 'snow-agent' with no arguments"
+        " opens this agent's TUI in an interactive terminal."
+    ),
+)
+
+AGENT_PROVIDERS = _leaf(
+    path=("agent", "providers"),
+    summary="List model providers from the models.dev catalog.",
+    usage="snow-agent agent providers [--filter QUERY] [--refresh]",
+    details=(
+        "Loads the models.dev provider catalog (cached under the configuration"
+        " directory for offline reuse; --refresh forces a fresh download and"
+        " SNOW_AGENT_CATALOG_URL overrides the endpoint) and lists every"
+        " provider that exposes an API base URL. Use the returned provider id"
+        " with 'snow-agent agent setup --provider ID --api-key-stdin'."
+    ),
+    options=(
+        _value(
+            "--filter",
+            "QUERY",
+            "Case-insensitive substring matched against provider id or display name.",
+        ),
+        _flag(
+            "--refresh",
+            "Force a fresh download of the provider catalog instead of using the cache.",
+        ),
+    ),
+    examples=(
+        "snow-agent agent providers",
+        "snow-agent agent providers --filter zhipu --json",
+    ),
+    output=(
+        "stdout: one line per provider (id, name, protocol, base_url, env_var);"
+        " --json: {schema_version, ok, count, providers:[{id, name, protocol,"
+        " api_base, env_var, doc_url}]}."
+    ),
+    errors=(
+        (
+            "provider_catalog_unavailable",
+            "The provider catalog could not be downloaded and no cached copy exists.",
+        ),
+    ),
+    side_effects=(
+        "Downloads and caches provider-catalog.json under the user configuration"
+        " directory when the cache is missing or stale."
+    ),
+    next_steps=(
+        "snow-agent agent setup --provider zhipu --api-key-stdin",
+        "snow-agent agent setup --provider zhipu --api-key-stdin --dry-run --json",
+    ),
+)
+
+AGENT_SETUP = _leaf(
+    path=("agent", "setup"),
+    summary="Configure a model provider non-interactively, fetch its models and save models.yaml.",
+    usage=(
+        "snow-agent agent setup --provider ID [--base-url URL]"
+        " [--protocol openai|anthropic] [--name NAME] [--default-model MODEL]"
+        " [--config PATH] [--api-key-stdin | --api-key-file PATH] [--dry-run]"
+    ),
+    details=(
+        "Non-interactive equivalent of the first-run TUI setup wizard. Looks up"
+        " --provider ID in the models.dev catalog to prefill base_url, protocol"
+        " and display name (or configures a custom endpoint when --base-url URL"
+        " is supplied). The API key is read from standard input (--api-key-stdin)"
+        " or referenced from a key file (--api-key-file PATH); secrets are never"
+        " accepted as command-line arguments and never appear in output or logs."
+        " Connects to the provider's model listing endpoint (enriched with"
+        " catalog reasoning metadata, falling back to the catalog model list"
+        " when the endpoint has no listing route). With --dry-run, reports the"
+        " discovered models without writing models.yaml; otherwise atomically"
+        " merges the provider section into models.yaml (mode 0600)."
+    ),
+    options=(
+        _value(
+            "--provider",
+            "ID",
+            "Catalog provider id (from 'agent providers') or a custom provider slug.",
+            required=True,
+        ),
+        _value(
+            "--base-url",
+            "URL",
+            "API base URL (HTTPS, or plain HTTP for loopback hosts). Defaults to"
+            " the catalog provider's base URL; required for custom endpoints.",
+        ),
+        _value(
+            "--protocol",
+            "PROTOCOL",
+            "Protocol: openai or anthropic. Defaults to the catalog provider's"
+            " protocol, or openai for custom endpoints.",
+        ),
+        _value(
+            "--name",
+            "NAME",
+            "Optional display label for the provider.",
+        ),
+        _value(
+            "--default-model",
+            "MODEL",
+            "Model id to set as default_model (bare upstream id or"
+            " '<provider>/<model>'). Defaults to the first discovered model.",
+        ),
+        _value(
+            "--config",
+            "PATH",
+            "Path to a models.yaml file; overrides the default location.",
+        ),
+        _flag(
+            "--api-key-stdin",
+            "Read the single-line API key from standard input.",
+        ),
+        _value(
+            "--api-key-file",
+            "PATH",
+            "Path to a file holding the single-line API key (saved as"
+            " api_key_file instead of inline api_key).",
+        ),
+        _flag(
+            "--dry-run",
+            "Fetch and list the provider's models without writing models.yaml.",
+        ),
+    ),
+    examples=(
+        "snow-agent agent setup --provider zhipu --api-key-stdin",
+        "snow-agent agent setup --provider zhipu --api-key-stdin --dry-run --json",
+        "snow-agent agent setup --provider zhipu --default-model glm-4.7 --api-key-stdin --json",
+        "snow-agent agent setup --provider my-vllm --protocol openai"
+        " --base-url http://127.0.0.1:8000/v1 --api-key-stdin",
+    ),
+    output=(
+        "stdout: provider summary, discovered models and saved config path;"
+        " --json: {schema_version, ok, saved, config_path, provider:{id, name,"
+        " protocol, base_url}, default_model, source, models:[{id, selection_id,"
+        " name, reasoning, reasoning_options}]}."
+    ),
+    errors=(
+        ("invalid_provider_id", "The --provider value is not a valid provider slug."),
+        (
+            "provider_not_found",
+            "The provider is not in the catalog and no --base-url was given.",
+        ),
+        (
+            "provider_catalog_unavailable",
+            "The provider catalog could not be loaded to resolve the provider.",
+        ),
+        (
+            "model_protocol_unsupported",
+            "The --protocol value is not openai or anthropic.",
+        ),
+        (
+            "model_config_invalid",
+            "The base URL or existing models.yaml is invalid.",
+        ),
+        (
+            "model_api_key_invalid",
+            "No valid single-line API key was provided via stdin or --api-key-file.",
+        ),
+        (
+            "model_auth_failed",
+            "The provider endpoint rejected the credentials while listing models.",
+        ),
+        (
+            "model_rate_limited",
+            "The provider endpoint rate limited the model listing request.",
+        ),
+        (
+            "model_request_failed",
+            "The provider endpoint could not be reached and no catalog fallback exists.",
+        ),
+        ("model_list_empty", "The provider endpoint returned no models."),
+        (
+            "model_not_found",
+            "The requested --default-model is not served by the provider.",
+        ),
+    ),
+    side_effects=(
+        "Contacts the provider's model listing endpoint (and the models.dev"
+        " catalog when needed). Unless --dry-run is set, atomically writes the"
+        " provider section to models.yaml (mode 0600)."
+    ),
+    next_steps=(
+        "snow-agent agent models",
+        "snow-agent agent run --task 'Summarize notes/ and write summary.md' --json",
     ),
 )
 
@@ -1273,15 +1458,16 @@ AGENT_CHAT = _leaf(
         "Starts the same TUI as running 'snow-agent' with no arguments, with an"
         " explicit model configuration, model id and workspace. Needs an"
         " interactive terminal; non-interactive callers (or --json /"
-        " --no-input) get a structured error pointing at 'agent run'. Inside"
-        " the TUI, '/model' opens a model picker grouped by provider and, for"
-        " models with reasoning options, a thinking-intensity picker;"
-        " '/help' lists the slash commands and any other '/' input is sent to"
-        " the model as regular text. On the first run, when no model"
-        " configuration exists yet, a guided setup runs first: pick a provider"
-        " from the models.dev catalog (or a custom endpoint), confirm the base"
-        " URL and API key, fetch the provider's model list and save it to"
-        " models.yaml; quitting that wizard exits with code 0."
+        " --no-input) get a structured error pointing at 'agent run' and"
+        " 'agent setup'. Inside the TUI, '/model' opens a model picker grouped"
+        " by provider and, for models with reasoning options, a"
+        " thinking-intensity picker; switching models preserves the current"
+        " conversation history. '/help' lists the slash commands and any other"
+        " '/' input is sent to the model as regular text. On the first run,"
+        " when no model configuration exists yet, a guided setup runs first:"
+        " pick a provider from the models.dev catalog (or a custom endpoint),"
+        " confirm the base URL and API key, fetch the provider's model list"
+        " and save it to models.yaml; quitting that wizard exits with code 0."
     ),
     options=(
         _value(
@@ -1486,7 +1672,7 @@ AGENT = CommandDecl(
     summary=AGENT.summary,
     usage=AGENT.usage,
     details=AGENT.details,
-    subcommands=(AGENT_MODELS, AGENT_CHAT, AGENT_RUN),
+    subcommands=(AGENT_PROVIDERS, AGENT_SETUP, AGENT_MODELS, AGENT_CHAT, AGENT_RUN),
 )
 
 ROOT = CommandDecl(

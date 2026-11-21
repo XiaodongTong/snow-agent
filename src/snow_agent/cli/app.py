@@ -603,6 +603,79 @@ def _cmd_daemon_status(parsed: ParsedInvocation) -> int:
 # ---- built-in agent -----------------------------------------------------------
 
 
+def _cmd_agent_providers(parsed: ParsedInvocation) -> int:
+    result = services.agent_list_providers(
+        filter_query=parsed.options.get("--filter"),
+        refresh=bool(parsed.options.get("--refresh")),
+    )
+    if parsed.options.get("--json"):
+        emit_json(success_envelope(result))
+        return 0
+    providers = result["providers"]
+    if not providers:
+        print("No matching providers found.")
+        return 0
+    print(f"Catalog providers ({result['count']}):")
+    for item in providers:
+        env_note = f"  env: {item['env_var']}" if item.get("env_var") else ""
+        print(
+            f"  {item['id']}  {item['name']}"
+            f"  protocol: {item['protocol']}  base_url: {item['api_base']}{env_note}"
+        )
+    print("  next: snow-agent agent setup --provider ID --api-key-stdin")
+    return 0
+
+
+def _cmd_agent_setup(parsed: ParsedInvocation) -> int:
+    key_file = parsed.options.get("--api-key-file")
+    wants_stdin = bool(parsed.options.get("--api-key-stdin"))
+    if wants_stdin and key_file is not None:
+        raise SnowError(
+            "invalid_arguments",
+            "Specify either --api-key-stdin or --api-key-file, not both.",
+            next_steps=(
+                "Pipe the key on standard input with --api-key-stdin,"
+                " or pass --api-key-file PATH.",
+            ),
+        )
+    stdin_key = _read_secret_stdin() if (wants_stdin or key_file is None) else None
+    result = services.agent_setup_provider(
+        provider_id=str(parsed.options["--provider"]),
+        base_url=parsed.options.get("--base-url"),
+        protocol=parsed.options.get("--protocol"),
+        name=parsed.options.get("--name"),
+        default_model=parsed.options.get("--default-model"),
+        config_path=parsed.options.get("--config"),
+        api_key_stdin=stdin_key,
+        api_key_file=str(key_file) if key_file is not None else None,
+        dry_run=bool(parsed.options.get("--dry-run")),
+    )
+    if parsed.options.get("--json"):
+        emit_json(success_envelope(result))
+        return 0
+    provider = result["provider"]
+    models = result["models"]
+    if result["saved"]:
+        print(
+            f"Saved provider '{provider['id']}' ({len(models)} models,"
+            f" source: {result['source']}) to {result['config_path']}."
+        )
+        print(f"  default_model: {result['default_model']}")
+    else:
+        print(
+            f"Discovered {len(models)} models for provider '{provider['id']}'"
+            f" (source: {result['source']}, dry-run):"
+        )
+    for model in models:
+        marker = "  · thinking" if model["reasoning"] else ""
+        default_tag = (
+            "  [default]" if model["selection_id"] == result["default_model"] else ""
+        )
+        print(f"  {model['selection_id']}{marker}{default_tag}")
+    print("  next: snow-agent agent models")
+    return 0
+
+
 def _cmd_agent_models(parsed: ParsedInvocation) -> int:
     result = services.agent_list_models(parsed.options.get("--config"))
     if parsed.options.get("--json"):
@@ -721,6 +794,22 @@ def _forwardable_stdin() -> bytes:
         return b""
 
 
+def _read_secret_stdin() -> str | None:
+    """Read a piped secret from stdin; returns ``None`` when stdin is a TTY or unavailable."""
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return None
+        buf = getattr(sys.stdin, "buffer", None)
+        if buf is not None:
+            raw = buf.read()
+            if isinstance(raw, (bytes, bytearray)):
+                return bytes(raw).decode("utf-8")
+        text = sys.stdin.read()
+        return text if isinstance(text, str) else None
+    except (OSError, ValueError, AttributeError, UnicodeDecodeError):
+        return None
+
+
 def _stdout_is_tty() -> bool:
     """Whether stdout is an interactive terminal; unavailable stdout is not."""
     try:
@@ -788,6 +877,8 @@ _HANDLERS = {
     ("daemon", "start"): _cmd_daemon_start,
     ("daemon", "stop"): _cmd_daemon_stop,
     ("daemon", "status"): _cmd_daemon_status,
+    ("agent", "providers"): _cmd_agent_providers,
+    ("agent", "setup"): _cmd_agent_setup,
     ("agent", "models"): _cmd_agent_models,
     ("agent", "chat"): _cmd_agent_chat,
     ("agent", "run"): _cmd_agent_run,

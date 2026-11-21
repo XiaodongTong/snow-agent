@@ -643,7 +643,7 @@ def test_agent_group_help_contract(capsys) -> None:
     code, out, _ = cli(capsys, "agent", "--help")
     assert code == 0
     assert "SUBCOMMANDS" in out
-    for name in ("models", "chat", "run"):
+    for name in ("providers", "setup", "models", "chat", "run"):
         assert name in out
 
     # A bare group shows the group help.
@@ -694,6 +694,7 @@ def test_agent_help_examples_are_executable(
     from snow_agent.core.capabilities import find_command
 
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SNOW_AGENT_CATALOG_URL", "http://127.0.0.1:1/api.json")
 
     parse_error_codes = {
         "unknown_command",
@@ -710,12 +711,20 @@ def test_agent_help_examples_are_executable(
         "model_config_invalid",
         "model_config_empty",
         "model_not_found",
+        "model_api_key_invalid",
+        "provider_catalog_unavailable",
         "invalid_task_input",
         "invalid_workspace",
         "agent_chat_not_interactive",
     }
     checked = 0
-    for path in (("agent", "models"), ("agent", "chat"), ("agent", "run")):
+    for path in (
+        ("agent", "providers"),
+        ("agent", "setup"),
+        ("agent", "models"),
+        ("agent", "chat"),
+        ("agent", "run"),
+    ):
         decl = find_command(path)
         for example in decl.examples:
             args = shlex.split(example)[1:]  # drop the 'snow-agent' program name
@@ -801,3 +810,343 @@ def test_key_material_never_reaches_output_or_logs(
     assert KEY_MARKER not in log_capture.text()
     # Positive control: the config load and the turn metadata were logged.
     assert any("agent_models_config_loaded" in line for line in log_capture.lines())
+
+
+# ---- non-interactive provider setup (Acceptance #5) ---------------------------
+
+
+def test_non_interactive_provider_setup_and_run_flow(
+    snow_config: Path,
+    workspace: Path,
+    scripted_adapter: dict[str, Any],
+    log_capture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+) -> None:
+    """Acceptance #5: discover via --help -> agent providers -> agent setup -> agent run."""
+    import types
+
+    from snow_agent.cli import app as cli_app
+    from snow_agent.core import provider_catalog, provider_models
+    from snow_agent.core.provider_catalog import ProviderCatalog
+    from snow_agent.core.provider_models import DiscoveredModel
+
+    # 1. Discover commands and flags from --help alone; no key in help or examples.
+    code, group_help, _ = cli(capsys, "agent", "--help")
+    assert code == 0 and "providers" in group_help and "setup" in group_help
+    code, providers_help, _ = cli(capsys, "agent", "providers", "--help")
+    assert code == 0 and "--filter" in providers_help
+    code, setup_help, _ = cli(capsys, "agent", "setup", "--help")
+    assert code == 0 and "--api-key-stdin" in setup_help and "--dry-run" in setup_help
+    assert "--api-key " not in setup_help  # no CLI flag takes a raw secret value
+
+    fake_catalog = ProviderCatalog(
+        {
+            "zhipu": {
+                "name": "Zhipu GLM",
+                "api": "https://open.bigmodel.cn/api/paas/v4",
+                "env": ["ZHIPUAI_API_KEY"],
+                "doc": "https://docs.z.ai",
+                "models": {
+                    "glm-4.6": {"reasoning": False},
+                    "glm-4.7": {
+                        "name": "GLM-4.7",
+                        "reasoning": True,
+                        "reasoning_options": [
+                            {"type": "effort", "values": ["low", "high"]}
+                        ],
+                    },
+                },
+            }
+        }
+    )
+    monkeypatch.setattr(provider_catalog, "load_catalog", lambda force=False: fake_catalog)
+
+    async def fake_discover(**kwargs: Any) -> list[DiscoveredModel]:
+        assert kwargs["api_key"] == KEY_MARKER
+        return [
+            DiscoveredModel(
+                id="glm-4.6",
+                name=None,
+                reasoning=False,
+                reasoning_options=(),
+                source="endpoint",
+            ),
+            DiscoveredModel(
+                id="glm-4.7",
+                name="GLM-4.7",
+                reasoning=True,
+                reasoning_options=({"type": "effort", "values": ["low", "high"]},),
+                source="endpoint",
+            ),
+        ]
+
+    monkeypatch.setattr(provider_models, "discover_models", fake_discover)
+
+    def pipe_key(secret: str) -> None:
+        fake_stdin = types.SimpleNamespace(
+            buffer=io.BytesIO(f"{secret}\n".encode()),
+            isatty=lambda: False,
+        )
+        monkeypatch.setattr(cli_app.sys, "stdin", fake_stdin, raising=False)
+
+    # 2. List providers
+    code, prov_payload = json_out(
+        capsys, "agent", "providers", "--filter", "zhipu", "--json"
+    )
+    assert code == 0
+    assert prov_payload["count"] == 1
+    assert prov_payload["providers"][0]["id"] == "zhipu"
+
+    # 3. Dry-run fetch models with key on stdin (does not write models.yaml)
+    pipe_key(KEY_MARKER)
+    code, dry_out, dry_err = cli(
+        capsys,
+        "agent",
+        "setup",
+        "--provider",
+        "zhipu",
+        "--api-key-stdin",
+        "--dry-run",
+        "--json",
+    )
+    assert code == 0 and dry_err == ""
+    assert KEY_MARKER not in dry_out
+    dry_payload = json.loads(dry_out)
+    assert dry_payload["saved"] is False
+    assert [m["selection_id"] for m in dry_payload["models"]] == [
+        "zhipu/glm-4.6",
+        "zhipu/glm-4.7",
+    ]
+    assert not (snow_config / "models.yaml").exists()
+
+    # 4. Save provider configuration with key on stdin
+    pipe_key(KEY_MARKER)
+    code, save_out, save_err = cli(
+        capsys,
+        "agent",
+        "setup",
+        "--provider",
+        "zhipu",
+        "--default-model",
+        "glm-4.7",
+        "--api-key-stdin",
+        "--json",
+    )
+    assert code == 0 and save_err == ""
+    assert KEY_MARKER not in save_out
+    save_payload = json.loads(save_out)
+    assert save_payload["saved"] is True
+    assert save_payload["default_model"] == "zhipu/glm-4.7"
+    assert (snow_config / "models.yaml").is_file()
+
+    # 5. Run a single-turn task using the saved configuration
+    code, run_out, run_err = cli(
+        capsys,
+        "agent",
+        "run",
+        "--cwd",
+        str(workspace),
+        "--task",
+        "Write the summary",
+        "--json",
+    )
+    assert code == 0 and run_err == ""
+    assert KEY_MARKER not in run_out
+    run_payload = json.loads(run_out)
+    assert run_payload["ok"] is True
+    assert run_payload["model"] == {
+        "id": "zhipu/glm-4.7",
+        "provider": "zhipu",
+        "model": "glm-4.7",
+    }
+    assert run_payload["reply"] == "Done"
+    assert run_payload["files"] == ["summary.md"]
+
+    # Secret never appears in logs
+    assert KEY_MARKER not in log_capture.text()
+
+
+def test_non_interactive_setup_rejects_cli_key_flag_and_bad_stdin(
+    snow_config: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    import types
+
+    from snow_agent.cli import app as cli_app
+
+    # Passing --api-key on the command line is rejected by the parser.
+    code, payload = json_out(
+        capsys,
+        "agent",
+        "setup",
+        "--provider",
+        "zhipu",
+        "--api-key",
+        KEY_MARKER,
+        "--json",
+    )
+    assert code == 1
+    assert payload["error"]["code"] == "unknown_option"
+
+    # Blank stdin key is rejected before any network call.
+    fake_stdin = types.SimpleNamespace(
+        buffer=io.BytesIO(b"   \n"),
+        isatty=lambda: False,
+    )
+    monkeypatch.setattr(cli_app.sys, "stdin", fake_stdin, raising=False)
+    code, payload = json_out(
+        capsys,
+        "agent",
+        "setup",
+        "--provider",
+        "zhipu",
+        "--api-key-stdin",
+        "--json",
+    )
+    assert code == 1
+    assert payload["error"]["code"] == "model_api_key_invalid"
+
+
+def test_non_interactive_setup_and_run_in_headless_subprocess(
+    tmp_path: Path,
+) -> None:
+    """Acceptance #5: true headless subprocess flow (no TTY) against local HTTP server."""
+    import subprocess
+    import sys
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    received_auth: list[str] = []
+    outer_url: dict[str, str] = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path.startswith("/v1/models"):
+                received_auth.append(self.headers.get("Authorization", ""))
+                body = json.dumps(
+                    {"object": "list", "data": [{"id": "glm-sub-1"}]}
+                ).encode("utf-8")
+                self._send(200, "application/json", body)
+                return
+            catalog_doc = {
+                "zhipu": {
+                    "name": "Zhipu Subprocess",
+                    "api": outer_url["base"],
+                    "env": ["ZHIPUAI_API_KEY"],
+                    "models": {
+                        "glm-sub-1": {
+                            "name": "GLM Sub 1",
+                            "reasoning": True,
+                            "reasoning_options": [{"type": "toggle"}],
+                        }
+                    },
+                }
+            }
+            self._send(
+                200, "application/json", json.dumps(catalog_doc).encode("utf-8")
+            )
+
+        def do_POST(self) -> None:  # noqa: N802
+            received_auth.append(self.headers.get("Authorization", ""))
+            sse = (
+                b'data: {"choices":[{"delta":{"content":"Subprocess reply"},'
+                b'"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+            )
+            self._send(200, "text/event-stream", sse)
+
+        def _send(self, status: int, content_type: str, body: bytes) -> None:
+            self.send_response(status)
+            self.send_header("content-type", content_type)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    outer_url["base"] = f"http://127.0.0.1:{port}/v1"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    config_dir = tmp_path / "cfg"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")
+    }
+    env["SNOW_AGENT_CONFIG_DIR"] = str(config_dir)
+    env["SNOW_AGENT_CATALOG_URL"] = f"http://127.0.0.1:{port}/api.json"
+    env["NO_PROXY"] = "127.0.0.1,localhost"
+
+    try:
+        # 1. List providers in headless subprocess
+        p1 = subprocess.run(
+            [sys.executable, "-m", "snow_agent", "agent", "providers", "--json"],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=ws,
+            stdin=subprocess.DEVNULL,
+            timeout=30,
+        )
+        assert p1.returncode == 0, p1.stderr
+        assert json.loads(p1.stdout)["providers"][0]["id"] == "zhipu"
+
+        # 2. Setup provider with secret on stdin only
+        p2 = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "snow_agent",
+                "agent",
+                "setup",
+                "--provider",
+                "zhipu",
+                "--api-key-stdin",
+                "--json",
+            ],
+            input=f"{KEY_MARKER}\n",
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=ws,
+            timeout=30,
+        )
+        assert p2.returncode == 0, p2.stderr
+        assert KEY_MARKER not in p2.stdout and KEY_MARKER not in p2.stderr
+        assert json.loads(p2.stdout)["default_model"] == "zhipu/glm-sub-1"
+
+        # 3. Run agent task in headless subprocess
+        p3 = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "snow_agent",
+                "agent",
+                "run",
+                "--task",
+                "Say hello",
+                "--cwd",
+                str(ws),
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=ws,
+            stdin=subprocess.DEVNULL,
+            timeout=30,
+        )
+        assert p3.returncode == 0, p3.stderr
+        assert KEY_MARKER not in p3.stdout and KEY_MARKER not in p3.stderr
+        run_res = json.loads(p3.stdout)
+        assert run_res["reply"] == "Subprocess reply"
+        assert received_auth == [f"Bearer {KEY_MARKER}", f"Bearer {KEY_MARKER}"]
+    finally:
+        server.shutdown()
+        server.server_close()
+

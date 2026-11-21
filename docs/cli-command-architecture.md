@@ -41,10 +41,10 @@ snow-agent
 ├── config               get | set | list | path
 ├── doctor               检查环境、权限与运行时
 ├── mcp                  serve（stdio，可选接入）
-└── agent                models | chat | run（Snow 内置 Agent，已交付）
+└── agent                providers | setup | models | chat | run（Snow 内置 Agent，已交付）
 ```
 
-当前可用子树为 `help`、`init`、`skill`、`upgrade`、`host`（add|list|show|test|remove）、`command`（add|list|show|check|run|remove）、`exec`、`delegate`（submit|targets|models）、`task`（list|show|cancel|resume|report）、`daemon`（start|stop|status）、`agent`（models|chat|run）与内部 RPC 入口 `_rpc`；其余顶层命令调用即返回 `not_available`。
+当前可用子树为 `help`、`init`、`skill`、`upgrade`、`host`（add|list|show|test|remove）、`command`（add|list|show|check|run|remove）、`exec`、`delegate`（submit|targets|models）、`task`（list|show|cancel|resume|report）、`daemon`（start|stop|status）、`agent`（providers|setup|models|chat|run）与内部 RPC 入口 `_rpc`；其余顶层命令调用即返回 `not_available`。
 
 ### upgrade
 
@@ -294,6 +294,8 @@ snow-agent delegate submit --cwd /workspace/repo --agent codex --task '修复登
 ## 12. Agent：内置 Agent Loop 与模型配置
 
 ```bash
+snow-agent agent providers --filter zhipu --json
+printf '%s\n' "$API_KEY" | snow-agent agent setup --provider zhipu --api-key-stdin --json
 snow-agent agent models
 snow-agent agent models --json
 snow-agent agent models --config ./llm/models.yaml
@@ -303,21 +305,21 @@ snow-agent agent run --task 'Summarize notes/ and write summary.md' --json
 snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna --task 'List the markdown files under notes/'
 ```
 
-- **入口与能力面**：`agent` 下设 `models | chat | run`。交互式终端（stdin 与 stdout 均为 TTY）直接运行 `snow-agent` 无参数即启动同一 TUI，工作区为当前目录；非交互终端输出根帮助。`agent models` 只读模型配置元数据（id、provider、provider_name、protocol、上游 model、reasoning、default 标记、配置路径），不读密钥文件、不访问网络；`agent chat` 打开交互式 TUI（无可读模型配置时先走首跑引导向导）；`agent run --task TEXT` 前台执行单轮并输出最终答案与新建文件。TUI 与 `agent run` 消费同一 `AgentSession` 轮次事件流。
+- **入口与能力面**：`agent` 下设 `providers | setup | models | chat | run`。交互式终端（stdin 与 stdout 均为 TTY）直接运行 `snow-agent` 无参数即启动同一 TUI，工作区为当前目录；非交互终端输出根帮助。`agent providers` 从 models.dev 目录列出可用供应商（支持 `--filter` 与 `--refresh`）；`agent setup` 提供非交互供应商配置与模型清单拉取（API key 经 `--api-key-stdin` 从 stdin 读取或 `--api-key-file` 指定文件，支持 `--dry-run` 仅拉取模型与原子写入 `models.yaml`）；`agent models` 只读模型配置元数据（id、provider、provider_name、protocol、上游 model、reasoning、default 标记、配置路径），不读密钥文件、不访问网络；`agent chat` 打开交互式 TUI（无可读模型配置时先走首跑引导向导）；`agent run --task TEXT` 前台执行单轮并输出最终答案与新建文件。TUI 与 `agent run` 消费同一 `AgentSession` 轮次事件流。
 
-- **模型配置解析**：`models.yaml` 按 `--config PATH` > `$SNOW_AGENT_CONFIG_DIR/models.yaml` > `~/.snow-agent/models.yaml` 解析。两种顶层段可共存：`models` 扁平列表（每项必填 `id`/`provider`/`protocol`/`base_url`/`model`/`api_key_file`）与 `providers` 供应商段（必填 `id`（slug）/`protocol`/`base_url`/`models`，密钥为内联 `api_key` 或 `api_key_file` 恰好其一；每模型可带 `name`/`reasoning`/`reasoning_options` 元数据，选择 id 命名空间为 `<provider id>/<model id>`）；可选顶层 `default_model`。`protocol` 限 `openai`/`anthropic`；`base_url` 必须 HTTPS（loopback 主机允许 http，用于自建端点）。密钥按请求即时读取，不进环境变量、日志或 shell；`save_provider` 以原子写 + flock + 写前校验合并供应商段并保留既有内容。模型选择优先级 `--model ID` > `default_model` > 首个条目；id 区分大小写且不可重复。
+- **模型配置解析**：`models.yaml` 按 `--config PATH` > `$SNOW_AGENT_CONFIG_DIR/models.yaml` > `~/.snow-agent/models.yaml` 解析。两种顶层段可共存：`models` 扁平列表（每项必填 `id`/`provider`/`protocol`/`base_url`/`model`/`api_key_file`）与 `providers` 供应商段（必填 `id`（slug）/`protocol`/`base_url`/`models`，密钥为内联 `api_key` 或 `api_key_file` 恰好其一；每模型可带 `name`/`reasoning`/`reasoning_options` 元数据，选择 id 命名空间为 `<provider id>/<model id>`）；两类条目均可选配 `thinking_params`（覆盖思考参数翻译模式或字段名）与 `headers`（按端点覆盖请求头，支持 `{api_key}` 占位符）；可选顶层 `default_model`。`protocol` 限 `openai`/`anthropic`；`base_url` 必须 HTTPS（loopback 主机允许 http，用于自建端点）。密钥按请求即时读取，不进命令行参数、环境变量、日志或 shell；`save_provider` 以原子写 + flock + 写前校验合并供应商段并保留既有内容。模型选择优先级 `--model ID` > `default_model` > 首个条目；id 区分大小写且不可重复。
 
-- **供应商目录与模型发现**：供应商与模型元数据不在项目内写死：`core/provider_catalog.py` 运行时拉取 models.dev 的 `api.json`（`SNOW_AGENT_CATALOG_URL` 可覆盖端点），缓存于配置目录 `provider-catalog.json`（7 天刷新，刷新失败回退旧缓存，无缓存报 `provider_catalog_unavailable`）。`core/provider_models.py` 在配置向导里调用供应商自身清单端点拉取模型（openai 协议经 SDK `client.models.list()`，anthropic 协议 `GET /v1/models`），目录条目补齐每模型 reasoning 元数据；端点无清单路由或不可达时回退目录列表，鉴权/限流错误就地报出（错误 key 不得借目录静默「成功」）。
+- **供应商目录与模型发现**：供应商与模型元数据不在项目内写死：`core/provider_catalog.py` 运行时经 `httpx2` 拉取 models.dev 的 `api.json`（`SNOW_AGENT_CATALOG_URL` 可覆盖端点），缓存于配置目录 `provider-catalog.json`（7 天刷新，刷新失败回退旧缓存，无缓存报 `provider_catalog_unavailable`）。目录解析对缺字段、坏类型与未知结构具备容错降级：无法解析的供应商条目跳过并记录 `provider_catalog_provider_skipped`，损坏的模型条目或思考元数据降级为无思考选项的可用模型并记录 `provider_catalog_model_degraded`。`core/provider_models.py` 在配置向导与 `agent setup` 里调用供应商自身清单端点拉取模型（openai 与 anthropic 协议均经官方 SDK `client.models.list()`），目录条目补齐每模型 reasoning 元数据；端点无清单路由或不可达时回退目录列表，鉴权/限流错误就地报出（错误 key 不得借目录静默「成功」）。
 
-- **协议适配**：`openai` 经官方 openai Python SDK 流式传输 POST `<base_url>/chat/completions`（`AsyncOpenAI` 指向配置端点，`max_retries=0` 保持轮次自身的超时/取消语义；请求体 `model` 为配置的模型 id，不附加供应商前缀）。思考强度按选择映射：`effort` 档 → `reasoning_effort`；`toggle` → 供应商侧思考开关（按条目 `provider` 标识匹配目录供应商 id：zhipu/zai 用 `thinking.type`，其余 `enable_thinking`）；`budget_tokens` → `thinking_budget`。未选择且 `gpt-6-luna` 携带工具调用时保留 `reasoning_effort=none` 兼容行为。`anthropic` 经直连 httpx SSE 流式传输 POST 到 `<base_url>/v1/messages`，思考强度映射为 `thinking` 体参数（预算封顶 16384，低于 `max_tokens`）；thinking 块（含 signature）在该会话历史中原样保留与回放。协议错误映射为结构化错误码（`model_auth_failed`、`model_rate_limited`、`model_request_failed`、`model_stream_interrupted`、`model_request_timeout`），只携带状态码与错误类别，不含密钥或上游错误正文。
+- **协议适配与中立会话历史**：`AgentSession` 内部维护单一协议中立的部件化会话历史（`NeutralMessage` 承载 `TextPart`、`ThinkingPart`、`RedactedThinkingPart`、`OpaqueReasoningPart`、`ToolCallPart`、`ToolResultPart`），各协议适配器负责中立历史与协议原生消息的双向序列化，同协议与跨协议切换模型均保留对话上下文。`openai` 经官方 `openai` Python SDK 流式传输 POST `<base_url>/chat/completions`（`AsyncOpenAI` 指向配置端点，`max_retries=0`）；思考强度完全由 `core/thinking_mappings.yaml` 内置翻译模式表与 `models.yaml` 的 `thinking_params` 覆盖数据化翻译（内置覆盖 zhipu/zai 与 deepseek 的 `thinking:{type:enabled|disabled}` + `reasoning_effort`、minimax 的 `thinking:{type:adaptive|disabled}` + `reasoning_effort`、alibaba/qwen 的 `enable_thinking` + `thinking_budget`、kimi/moonshot 的仅 `reasoning_effort` 以及 openrouter/openai 的 `passthrough`；未选择且 `gpt-6-luna` 携带工具调用时保留 `reasoning_effort=none` 兼容行为）。`anthropic` 经官方 `anthropic` Python SDK（`AsyncAnthropic`，与 `openai` SDK 共用单一 `httpx2` 传输栈）流式传输 `<base_url>/v1/messages`，由官方 SDK 承载 SSE 解码与内容块装配（含 `thinking`/`signature` 与 `redacted_thinking` 块的多轮原样回放），并支持按条目 `headers` 覆盖鉴权头或协议版本头。协议错误映射为结构化错误码（`model_auth_failed`、`model_rate_limited`、`model_request_failed`、`model_stream_interrupted`、`model_request_timeout`），只携带状态码与错误类别，不含密钥或上游错误正文。
 
 - **工具与工作区安全**：首阶段工具为 Glob（模式匹配列文件）、Grep（字面量文本搜索，非正则）、Read（按行窗口读取）、Write（仅新建，绝不覆盖已有文件）；路径一律工作区相对，拒绝绝对路径、`..` 逃逸、symlink 逃逸与特殊文件，遍历不跟随 symlink。`.git/`、`.env`/`*.env`、models.yaml（供应商段可能内联密钥，经条目敏感路径覆盖）与当前配置引用的密钥文件（含经 symlink 指向者）对遍历跳过、对直接访问返回 `sensitive_path`。结果上限带截断标记：Glob/Grep 各 200 条，Read 2000 行 / 256 KiB（单次调用读取 8 MiB），Write 256 KiB，Grep 单文件扫描 512 KiB（单次调用 8 MiB），单行缓冲 1 MiB（超长行按标记截断、余量跳过），单匹配行保留 500 字符。
 
 - **轮次与限额**：每轮最多 12 次模型请求，单次响应 180s 超时，单条工具结果信封 64 KiB（超限截断并带 `truncated` 标记）。失败或取消的轮次把会话历史恢复到轮前快照：下一轮从干净状态开始，已执行的 Write 永不回放；新建文件路径随终态事件上报。取消在流块间、工具执行前与批间生效，先撤销挂起的流读取任务再关闭流；一轮运行中再次提交返回 `turn_in_progress`；工具调用抛出意外异常时以 `tool_execution_failed` 终止本轮并恢复历史。
 
-- **TUI 行为**：ctrl+j 发送多行输入，ctrl+c 取消运行中的轮次、空闲时退出；回答以 Markdown 流式渲染，逐工具显示开始/成功/失败行并汇报新建文件。斜杠命令：`/model [ID]` 打开按供应商分组（分隔线 + 展示名）的模型选择器，所选模型带 `reasoning_options` 时继续选思考强度（选项来自配置中的目录数据，选中后重建会话、顶栏显示 `thinking: …`）；`/help` 列出命令；其余 `/` 开头输入按普通正文发送。后续轮次复用同一会话（每模型保留各自对话）；空闲时经模型菜单或 `/model` 切换模型会开启全新对话，旧 provider 永远不会收到旧历史。需要交互终端：`--json`/`--no-input` 或非 TTY 调用 `agent chat` 返回结构化 `agent_chat_not_interactive` 并指向 `agent run`。models.yaml 缺失或为空时进入首跑引导向导（加载目录 → 选供应商或自定义端点 → 确认 base URL 与 API key → 拉取模型清单 → 选默认模型保存），退出向导（未保存）以退出码 0 结束。
+- **TUI 行为**：ctrl+j 发送多行输入，ctrl+c 取消运行中的轮次、空闲时退出；回答以 Markdown 流式渲染，逐工具显示开始/成功/失败行并汇报新建文件。斜杠命令：`/model [ID]` 打开按供应商分组（分隔线 + 展示名）的模型选择器，所选模型带 `reasoning_options` 时继续选思考强度（选项来自配置中的目录数据，选中后顶栏显示 `thinking: …`）；`/help` 列出命令；其余 `/` 开头输入按普通正文发送。空闲时经模型菜单或 `/model` 切换模型（同协议或跨协议）均在原会话上切换适配器并保留当前对话，不再清空屏幕或开启新会话。需要交互终端：`--json`/`--no-input` 或非 TTY 调用 `agent chat` 返回结构化 `agent_chat_not_interactive` 并指向 `agent run`。models.yaml 缺失或为空时进入首跑引导向导（加载目录 → 选供应商或自定义端点 → 确认 base URL 与 API key → 拉取模型清单 → 选默认模型保存），退出向导（未保存）以退出码 0 结束。
 
-- **结果与依赖**：`agent run --json` 成功输出 `{schema_version, ok, model:{id, provider, model}, reply, files}`；失败走统一 SnowError 信封，新建文件路径在 `details.files`。`agent models --json` 输出 `{schema_version, ok, models:[...], config_path}`。httpx、openai SDK、textual 与 PyYAML 为运行时依赖，且均为懒加载：帮助查看与 `agent models` 离线可用，不加载模型调用栈。
+- **结果与依赖**：`agent run --json` 成功输出 `{schema_version, ok, model:{id, provider, model}, reply, files}`；失败走统一 SnowError 信封，新建文件路径在 `details.files`。`agent models --json` 输出 `{schema_version, ok, models:[...], config_path}`。`openai`、`anthropic`、`httpx2`、`textual` 与 `PyYAML` 为运行时依赖（`httpx` 已从运行时依赖移除），且模型调用栈与 TUI 均为懒加载：帮助查看与 `agent models` 离线可用，不加载模型调用栈。
 
 - 后续按需扩展 Bash/Edit 等工具、会话持久化、后台运行与远端工作区。
 

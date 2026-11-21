@@ -1,35 +1,43 @@
 """Model protocol adapters for the built-in agent loop.
 
 Converts between one selected :class:`ModelEntry` (its provider protocol,
-base URL and upstream model id) and a neutral agent-loop stream:
+base URL and upstream model id) and a neutral agent-loop event stream:
 
 - :class:`TextDelta` - an incremental chunk of assistant text.
 - :class:`ToolCall` - one complete tool call with JSON-parsed arguments.
 - :class:`ToolCallInvalid` - a tool call whose argument JSON did not parse;
   the loop pairs an ``invalid_params`` error result with its call id.
-- :class:`AssistantDone` - the protocol-native assistant message to append
-  to the adapter-owned conversation history.
+- :class:`AssistantDone` - the neutral assistant message (:class:`NeutralMessage`)
+  to append to the session's protocol-neutral conversation history.
 - :class:`StreamDone` - the model finished this response; when no tool
   calls were emitted the accumulated text is the final answer.
 
-Two adapters ship. OpenAI Chat Completions runs on the official
-``openai`` SDK (:class:`openai.AsyncOpenAI` with the entry's base URL and
-key, retries off) so SSE framing, streamed ``tool_calls`` parsing and the
-error taxonomy stay maintained upstream; the configured model id is sent
-without a provider prefix and thinking intensities map to
-``reasoning_effort`` or provider-specific body fields. The Anthropic
-Messages protocol for MiniMax-style endpoints stays on a direct httpx
-streaming transport posting to ``<base_url>/v1/messages``; raw SSE frames
-let this adapter assemble thinking blocks (with signature fields), text
-blocks and ``tool_use`` blocks verbatim and replay them only in this
-adapter's own conversation history, while thinking intensities map to the
-``thinking`` body parameter.
+Conversation history is stored in a protocol-neutral parts representation
+(:class:`NeutralMessage` holding :class:`TextPart`, :class:`ThinkingPart`,
+:class:`RedactedThinkingPart`, :class:`OpaqueReasoningPart`,
+:class:`ToolCallPart` and :class:`ToolResultPart`). Each adapter translates
+bidirectionally between neutral messages and its protocol-native wire format
+(:meth:`ModelAdapter.encode_history` and :meth:`ModelAdapter.decode_message`),
+so switching models within or across protocols preserves the conversation.
 
-The SDK and httpx clients are imported lazily (through
-:func:`_openai_sdk_client` and :func:`_anthropic_async_client`) so
-importing this module never loads them; tests patch those seams with
-fakes. Errors are mapped to :class:`SnowError` codes
-(``model_auth_failed``, ``model_rate_limited``, ``model_request_failed``,
+Two adapters ship, both over the shared ``httpx2`` transport stack:
+
+- :class:`OpenAIModelAdapter` runs on the official ``openai`` SDK
+  (:class:`openai.AsyncOpenAI`, retries off). Thinking intensities translate
+  through the declarative mapping table in ``thinking_mappings.yaml`` (plus
+  any per-provider or per-model ``thinking_params`` override in
+  ``models.yaml``), with zero provider-specific branches in code.
+- :class:`AnthropicModelAdapter` runs on the official ``anthropic`` SDK
+  (:class:`anthropic.AsyncAnthropic`, retries off), delegating transport,
+  SSE decoding and content block assembly (including ``thinking`` with
+  ``signature`` and ``redacted_thinking`` blocks) to the SDK. Per-entry
+  ``headers`` overrides in ``models.yaml`` allow third-party endpoints to
+  customise authentication or protocol version headers.
+
+The SDK clients are imported lazily (through :func:`_openai_sdk_client` and
+:func:`_anthropic_sdk_client`) so importing this module never loads them;
+tests patch those seams with fakes. Errors are mapped to :class:`SnowError`
+codes (``model_auth_failed``, ``model_rate_limited``, ``model_request_failed``,
 ``model_stream_interrupted``) carrying the provider status code and error
 category only - never the API key, auth headers or provider error bodies.
 Logging records protocol, provider and status code only.
@@ -38,11 +46,15 @@ Logging records protocol, provider and status code only.
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import json
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
+
+import yaml
 
 from .agent_models import ModelEntry, ThinkingChoice
 from .errors import SnowError
@@ -52,9 +64,6 @@ from .logutil import log_event
 #: is required by the API and no per-entry override exists in models.yaml.
 ANTHROPIC_MAX_TOKENS = 32768
 
-#: ``anthropic-version`` header sent with every Anthropic Messages request.
-_ANTHROPIC_API_VERSION = "2023-06-01"
-
 #: Read/write/pool timeout (seconds) for the model transports; the agent
 #: loop keeps its own per-request deadline on top of this guard.
 _HTTP_TIMEOUT = 120.0
@@ -62,23 +71,18 @@ _HTTP_TIMEOUT = 120.0
 #: Connect timeout (seconds) for the model transports.
 _HTTP_CONNECT_TIMEOUT = 30.0
 
-#: Thinking budget cap for Anthropic Messages requests; must stay below
-#: :data:`ANTHROPIC_MAX_TOKENS` so the answer keeps room.
-_ANTHROPIC_THINKING_BUDGET_CAP = 16384
-
 #: OpenAI model id that needs ``reasoning_effort="none"`` on tool calls.
 _REASONING_NONE_MODEL = "gpt-6-luna"
-
-#: Provider-specific request bodies for toggle-style thinking switches;
-#: every other provider gets the common ``enable_thinking`` flag.
-_TOGGLE_THINKING_BODIES: dict[str, Callable[[bool], dict[str, Any]]] = {
-    "zhipu": lambda on: {"thinking": {"type": "enabled" if on else "disabled"}},
-    "zai": lambda on: {"thinking": {"type": "enabled" if on else "disabled"}},
-}
 
 _UNKNOWN_PROTOCOL_MESSAGE = (
     "Set 'protocol' of the model entry to 'openai' or 'anthropic'."
 )
+
+_THINKING_MAPPINGS_PATH = Path(__file__).with_name("thinking_mappings.yaml")
+_CACHED_THINKING_MAPPINGS: dict[str, Any] | None = None
+
+
+# ---- stream events ------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -108,7 +112,7 @@ class ToolCallInvalid:
 
 @dataclass(frozen=True)
 class AssistantDone:
-    """The protocol-native assistant message to append to history."""
+    """The neutral assistant message to append to session history."""
 
     message: Any
 
@@ -118,13 +122,479 @@ class StreamDone:
     """The model finished this response."""
 
 
-def _streaming_http_client() -> Any:
-    """Build one streaming HTTP client. httpx is imported only here."""
-    import httpx
+# ---- neutral conversation history ---------------------------------------------
 
-    return httpx.AsyncClient(
-        timeout=httpx.Timeout(_HTTP_TIMEOUT, connect=_HTTP_CONNECT_TIMEOUT)
+
+@dataclass(frozen=True)
+class TextPart:
+    """Plain text content part in a user or assistant turn."""
+
+    text: str
+    type: str = "text"
+
+
+@dataclass(frozen=True)
+class ThinkingPart:
+    """Model reasoning trace with an optional cryptographic signature."""
+
+    thinking: str
+    signature: str | None = None
+    type: str = "thinking"
+
+
+@dataclass(frozen=True)
+class RedactedThinkingPart:
+    """Encrypted / redacted reasoning block preserved verbatim across turns."""
+
+    data: str
+    type: str = "redacted_thinking"
+
+
+@dataclass(frozen=True)
+class OpaqueReasoningPart:
+    """Protocol-specific opaque reasoning payload preserved in neutral history."""
+
+    data: Mapping[str, Any]
+    protocol: str | None = None
+    type: str = "opaque_reasoning"
+
+
+@dataclass(frozen=True)
+class ToolCallPart:
+    """One tool invocation requested by the assistant."""
+
+    call_id: str
+    name: str
+    arguments: dict[str, Any] | None
+    raw_args: str
+    type: str = "tool_call"
+
+
+@dataclass(frozen=True)
+class ToolResultPart:
+    """One tool execution result paired with a prior :class:`ToolCallPart`."""
+
+    call_id: str
+    name: str
+    content: str
+    type: str = "tool_result"
+
+
+NeutralPart = (
+    TextPart
+    | ThinkingPart
+    | RedactedThinkingPart
+    | OpaqueReasoningPart
+    | ToolCallPart
+    | ToolResultPart
+)
+
+
+@dataclass(frozen=True)
+class NeutralMessage(Mapping[str, Any]):
+    """Protocol-neutral conversation turn item.
+
+    ``role`` is ``"user"``, ``"assistant"`` or ``"tool"``; ``parts`` holds
+    the ordered content parts of the message. Implements :class:`Mapping`
+    so callers or test doubles inspecting ``role`` / ``content`` /
+    ``tool_calls`` / ``tool_call_id`` as a dictionary can read them
+    directly while protocol adapters consume ``parts``.
+    """
+
+    role: str
+    parts: tuple[NeutralPart, ...]
+
+    def _as_dict(self) -> dict[str, Any]:
+        if self.role == "user":
+            text = "".join(p.text for p in self.parts if isinstance(p, TextPart))
+            return {"role": "user", "content": text, "parts": self.parts}
+        if self.role == "tool":
+            first = next(
+                (p for p in self.parts if isinstance(p, ToolResultPart)),
+                ToolResultPart(call_id="", name="", content=""),
+            )
+            return {
+                "role": "tool",
+                "tool_call_id": first.call_id,
+                "content": first.content,
+                "parts": self.parts,
+            }
+        text = "".join(p.text for p in self.parts if isinstance(p, TextPart))
+        calls = [
+            {
+                "id": p.call_id,
+                "type": "function",
+                "function": {"name": p.name, "arguments": p.raw_args},
+            }
+            for p in self.parts
+            if isinstance(p, ToolCallPart)
+        ]
+        out: dict[str, Any] = {
+            "role": "assistant",
+            "content": text if text else None,
+            "parts": self.parts,
+        }
+        if calls:
+            out["tool_calls"] = calls
+        return out
+
+    def __getitem__(self, key: str) -> Any:
+        return self._as_dict()[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._as_dict())
+
+    def __len__(self) -> int:
+        return len(self._as_dict())
+
+
+def neutral_user_message(text: str) -> NeutralMessage:
+    """Build a neutral user message holding ``text``."""
+    return NeutralMessage(role="user", parts=(TextPart(text=text),))
+
+
+def neutral_tool_results(
+    calls: Sequence[ToolCall | ToolCallInvalid],
+    results: Sequence[dict[str, Any]],
+) -> list[NeutralMessage]:
+    """Build one neutral tool-result message per call in call order."""
+    return [
+        NeutralMessage(
+            role="tool",
+            parts=(
+                ToolResultPart(
+                    call_id=call.call_id,
+                    name=call.name,
+                    content=json.dumps(result),
+                ),
+            ),
+        )
+        for call, result in zip(calls, results, strict=True)
+    ]
+
+
+def normalize_neutral_message(item: Any) -> list[NeutralMessage]:
+    """Convert a neutral message or protocol-native dict into neutral messages.
+
+    Anthropic batches multiple ``tool_result`` blocks inside one ``user``
+    message; decoding splits them into one ``role="tool"``
+    :class:`NeutralMessage` per tool result so neutral history has a single
+    canonical granularity across protocols.
+    """
+    if isinstance(item, NeutralMessage):
+        return [item]
+    if not isinstance(item, Mapping):
+        raise TypeError(f"Unsupported history message type: {type(item).__name__}")
+    parts_field = item.get("parts")
+    if isinstance(parts_field, tuple) and all(
+        isinstance(
+            p,
+            (
+                TextPart,
+                ThinkingPart,
+                RedactedThinkingPart,
+                OpaqueReasoningPart,
+                ToolCallPart,
+                ToolResultPart,
+            ),
+        )
+        for p in parts_field
+    ):
+        return [NeutralMessage(role=str(item.get("role", "assistant")), parts=parts_field)]
+
+    role = str(item.get("role", ""))
+    if role == "tool":
+        return [
+            NeutralMessage(
+                role="tool",
+                parts=(
+                    ToolResultPart(
+                        call_id=str(item.get("tool_call_id", "")),
+                        name=str(item.get("name", "")),
+                        content=str(item.get("content", "")),
+                    ),
+                ),
+            )
+        ]
+    content = item.get("content")
+    if role == "user":
+        if isinstance(content, str):
+            return [neutral_user_message(content)]
+        if isinstance(content, list):
+            tool_blocks = [
+                block
+                for block in content
+                if isinstance(block, Mapping) and block.get("type") == "tool_result"
+            ]
+            if tool_blocks:
+                return [
+                    NeutralMessage(
+                        role="tool",
+                        parts=(
+                            ToolResultPart(
+                                call_id=str(block.get("tool_use_id", "")),
+                                name=str(block.get("name", "")),
+                                content=str(block.get("content", "")),
+                            ),
+                        ),
+                    )
+                    for block in tool_blocks
+                ]
+            text_parts = tuple(
+                TextPart(text=str(block.get("text", "")))
+                for block in content
+                if isinstance(block, Mapping) and block.get("type") == "text"
+            )
+            return [NeutralMessage(role="user", parts=text_parts or (TextPart(text=""),))]
+        return [neutral_user_message("")]
+
+    # Assistant message (OpenAI dict or Anthropic content block list).
+    if isinstance(content, list):
+        parts: list[NeutralPart] = []
+        for block in content:
+            if not isinstance(block, Mapping):
+                continue
+            btype = block.get("type")
+            if btype == "thinking":
+                sig = block.get("signature")
+                parts.append(
+                    ThinkingPart(
+                        thinking=str(block.get("thinking", "")),
+                        signature=sig if isinstance(sig, str) and sig else None,
+                    )
+                )
+            elif btype == "redacted_thinking":
+                parts.append(RedactedThinkingPart(data=str(block.get("data", ""))))
+            elif btype == "text":
+                parts.append(TextPart(text=str(block.get("text", ""))))
+            elif btype == "tool_use":
+                raw_input = block.get("input")
+                args = dict(raw_input) if isinstance(raw_input, Mapping) else {}
+                parts.append(
+                    ToolCallPart(
+                        call_id=str(block.get("id", "")),
+                        name=str(block.get("name", "")),
+                        arguments=args,
+                        raw_args=json.dumps(args),
+                    )
+                )
+            elif btype:
+                parts.append(OpaqueReasoningPart(data=dict(block), protocol="anthropic"))
+        return [NeutralMessage(role="assistant", parts=tuple(parts))]
+
+    parts = []
+    reasoning_content = item.get("reasoning_content")
+    if isinstance(reasoning_content, str) and reasoning_content:
+        parts.append(ThinkingPart(thinking=reasoning_content, signature=None))
+    if isinstance(content, str) and content:
+        parts.append(TextPart(text=content))
+    for tc in item.get("tool_calls") or ():
+        if not isinstance(tc, Mapping):
+            continue
+        fn = tc.get("function")
+        fn = fn if isinstance(fn, Mapping) else {}
+        raw_args = str(fn.get("arguments", ""))
+        try:
+            parsed = json.loads(raw_args) if raw_args.strip() else {}
+        except ValueError:
+            parsed = None
+        if not isinstance(parsed, dict):
+            parsed = None
+        parts.append(
+            ToolCallPart(
+                call_id=str(tc.get("id", "")),
+                name=str(fn.get("name", "")),
+                arguments=parsed,
+                raw_args=raw_args,
+            )
+        )
+    return [NeutralMessage(role="assistant", parts=tuple(parts))]
+
+
+# ---- data-driven thinking parameter translation -------------------------------
+
+
+def load_thinking_mappings(path: Path | None = None) -> dict[str, Any]:
+    """Load the thinking-parameter translation table from YAML data."""
+    global _CACHED_THINKING_MAPPINGS
+    if path is None and _CACHED_THINKING_MAPPINGS is not None:
+        return _CACHED_THINKING_MAPPINGS
+    target = path if path is not None else _THINKING_MAPPINGS_PATH
+    loaded = yaml.safe_load(target.read_text(encoding="utf-8"))
+    table = dict(loaded) if isinstance(loaded, Mapping) else {}
+    if path is None:
+        _CACHED_THINKING_MAPPINGS = table
+    return table
+
+
+def _set_dotted_path(target: dict[str, Any], path: str, value: Any) -> dict[str, Any]:
+    """Set ``path`` (dotted keys create nested dicts) to ``value`` in ``target``."""
+    segments = [seg for seg in path.split(".") if seg]
+    if not segments:
+        return target
+    cursor = target
+    for seg in segments[:-1]:
+        existing = cursor.get(seg)
+        if not isinstance(existing, dict):
+            existing = {}
+            cursor[seg] = existing
+        cursor = existing
+    cursor[segments[-1]] = value
+    return target
+
+
+def _substitute_template(template: Any, value: Any) -> Any:
+    if template == "$value":
+        return value
+    if isinstance(template, Mapping):
+        return {k: _substitute_template(v, value) for k, v in template.items()}
+    if isinstance(template, list):
+        return [_substitute_template(item, value) for item in template]
+    return copy.deepcopy(template)
+
+
+def _apply_param_rule(rule: Mapping[str, Any], value: Any) -> dict[str, Any]:
+    template = rule.get("template")
+    if isinstance(template, Mapping):
+        return _substitute_template(template, value)
+    param = rule.get("param")
+    if isinstance(param, str) and param:
+        return _set_dotted_path({}, param, value)
+    return {}
+
+
+def translate_thinking_params(
+    entry: ModelEntry,
+    tool_schemas: Sequence[Mapping[str, Any]],
+    thinking: ThinkingChoice | None,
+    *,
+    mappings: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Translate ``thinking`` into request body fields purely from mapping data.
+
+    Resolution order:
+    1. Built-in provider → mode lookup in ``thinking_mappings.yaml`` (defaulting
+       to ``anthropic_default`` for ``anthropic`` protocol entries or
+       ``default_mode`` for ``openai`` protocol entries).
+    2. Per-provider and per-model ``thinking_params`` overrides from
+       ``models.yaml`` (stored on :attr:`ModelEntry.thinking_params`).
+    """
+    if thinking is None:
+        if (
+            entry.protocol == "openai"
+            and entry.model == _REASONING_NONE_MODEL
+            and tool_schemas
+        ):
+            return {"reasoning_effort": "none"}
+        return {}
+
+    table = mappings if mappings is not None else load_thinking_mappings()
+    modes = table.get("modes")
+    modes = modes if isinstance(modes, Mapping) else {}
+    providers = table.get("providers")
+    providers = providers if isinstance(providers, Mapping) else {}
+    fallback_mode = (
+        "anthropic_default"
+        if entry.protocol == "anthropic"
+        else str(table.get("default_mode") or "passthrough")
     )
+    mode_name = (
+        "anthropic_default"
+        if entry.protocol == "anthropic"
+        else str(providers.get(entry.provider) or fallback_mode)
+    )
+
+    override = entry.thinking_params
+    if isinstance(override, str):
+        override = {"mode": override}
+    if isinstance(override, Mapping) and isinstance(override.get("mode"), str):
+        mode_name = override["mode"]
+
+    base_mode = modes.get(mode_name)
+    if not isinstance(base_mode, Mapping):
+        base_mode = modes.get(fallback_mode)
+    rules: dict[str, Any] = dict(base_mode) if isinstance(base_mode, Mapping) else {}
+
+    if isinstance(override, Mapping):
+        for key in ("effort", "toggle", "budget"):
+            if key in override:
+                rules[key] = override[key]
+            elif key == "budget" and "budget_tokens" in override:
+                rules["budget"] = override["budget_tokens"]
+
+    rule = rules.get(thinking.kind)
+    if rule is None or rule is False:
+        return {}
+    if isinstance(rule, str):
+        rule = {"param": rule}
+    if not isinstance(rule, Mapping):
+        return {}
+
+    if thinking.kind == "effort":
+        if not thinking.effort:
+            return {}
+        val: Any = thinking.effort
+        value_map = rule.get("values")
+        if isinstance(value_map, Mapping):
+            val = value_map.get(val, val)
+        return _apply_param_rule(rule, val)
+
+    if thinking.kind == "toggle":
+        if thinking.enabled is None:
+            return {}
+        branch_key = "on" if thinking.enabled else "off"
+        bool_key = True if thinking.enabled else False
+        has_branch = branch_key in rule or bool_key in rule
+        branch_val = (
+            rule[branch_key]
+            if branch_key in rule
+            else (rule[bool_key] if bool_key in rule else thinking.enabled)
+        )
+        param = rule.get("param")
+        if isinstance(param, str) and param:
+            if has_branch and branch_val is None:
+                return {}
+            return _set_dotted_path({}, param, branch_val)
+        if has_branch and isinstance(branch_val, Mapping):
+            return copy.deepcopy(dict(branch_val))
+        return {}
+
+    if thinking.kind == "budget":
+        if not thinking.budget_tokens:
+            return {}
+        budget = int(thinking.budget_tokens)
+        cap = rule.get("max")
+        if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0:
+            budget = min(budget, cap)
+        return _apply_param_rule(rule, budget)
+
+    return {}
+
+
+# ---- SDK client seams ---------------------------------------------------------
+
+
+def _anthropic_base_url(base_url: str) -> str:
+    """Normalize an Anthropic base URL for the official ``anthropic`` SDK.
+
+    The SDK appends ``/v1/messages`` and ``/v1/models`` itself, so a trailing
+    ``/v1`` (as listed by models.dev for some Anthropic-compatible endpoints)
+    is stripped to avoid ``/v1/v1/...``.
+    """
+    cleaned = base_url.rstrip("/")
+    if cleaned.endswith("/v1"):
+        cleaned = cleaned[: -len("/v1")]
+    return cleaned
+
+
+def _resolve_headers(entry: ModelEntry, api_key: str) -> dict[str, str] | None:
+    """Resolve per-entry HTTP header overrides, substituting ``{api_key}`` / ``$api_key``."""
+    if not entry.headers:
+        return None
+    return {
+        key: value.replace("{api_key}", api_key).replace("$api_key", api_key)
+        for key, value in entry.headers.items()
+    }
 
 
 def _openai_sdk_client(base_url: str, api_key: str) -> Any:
@@ -146,13 +616,21 @@ def _openai_sdk_client(base_url: str, api_key: str) -> Any:
     )
 
 
-def _anthropic_async_client() -> Any:
-    """Build the streaming HTTP client for Anthropic Messages requests.
+def _anthropic_sdk_client(base_url: str, api_key: str) -> Any:
+    """Build the ``anthropic`` SDK client for Messages requests.
 
-    Module-level seam so tests inject an ``httpx.AsyncClient`` with a
-    scripted transport.
+    Module-level seam so tests inject a client bound to a scripted
+    ``httpx2`` transport. Retries stay off (``max_retries=0``).
     """
-    return _streaming_http_client()
+    import httpx2
+    from anthropic import AsyncAnthropic
+
+    return AsyncAnthropic(
+        base_url=_anthropic_base_url(base_url),
+        api_key=api_key,
+        max_retries=0,
+        timeout=httpx2.Timeout(_HTTP_TIMEOUT, connect=_HTTP_CONNECT_TIMEOUT),
+    )
 
 
 def build_adapter(entry: ModelEntry) -> ModelAdapter:
@@ -193,11 +671,7 @@ def _clip_utf8(text: str, budget: int) -> str:
 
 
 async def _aclose_quietly(resource: Any) -> None:
-    """Close a stream, SDK client or httpx client without raising.
-
-    httpx clients expose ``aclose``; the openai SDK's clients and streams
-    expose an async ``close`` - both shapes are honoured.
-    """
+    """Close a stream or SDK client without raising."""
     close = getattr(resource, "aclose", None)
     if close is None:
         close = getattr(resource, "close", None)
@@ -216,6 +690,18 @@ def _status_code(err: BaseException) -> int | None:
     status = getattr(err, "status_code", None)
     if isinstance(status, int):
         return status
+    return None
+
+
+def _provider_error_type(err: BaseException) -> str | None:
+    """Extract the structured error ``type`` from an SDK exception body, if any."""
+    body = getattr(err, "body", None)
+    if isinstance(body, Mapping):
+        error = body.get("error")
+        if isinstance(error, Mapping) and isinstance(error.get("type"), str):
+            return error["type"]
+        if isinstance(body.get("type"), str) and body.get("type") != "error":
+            return body["type"]
     return None
 
 
@@ -241,22 +727,24 @@ def _map_provider_error(entry: ModelEntry, err: BaseException) -> SnowError:
     protocol = entry.protocol
     provider = entry.provider
     status = _status_code(err)
+    error_type = _provider_error_type(err)
     log_event(
         "agent_model_error",
         protocol=protocol,
         provider=provider,
         status_code=status,
-        category=type(err).__name__,
+        category=error_type or type(err).__name__,
     )
-    if status in (401, 403):
+    if status in (401, 403) or error_type == "authentication_error":
+        label = f"HTTP {status}" if status in (401, 403) else f"error type {error_type}"
         return SnowError(
             "model_auth_failed",
             f"The {provider} endpoint rejected the credentials"
-            f" (HTTP {status}) for model {entry.id!r}.",
+            f" ({label}) for model {entry.id!r}.",
             next_steps=(_credential_step(entry),),
             details={"model_id": entry.id, "provider": provider, "status_code": status},
         )
-    if status == 429:
+    if status == 429 or error_type == "rate_limit_error":
         return SnowError(
             "model_rate_limited",
             f"The {provider} endpoint returned HTTP 429 (rate limited)"
@@ -264,14 +752,22 @@ def _map_provider_error(entry: ModelEntry, err: BaseException) -> SnowError:
             next_steps=("Retry after a short wait, or switch to another model.",),
             details={"model_id": entry.id, "provider": provider, "status_code": status},
         )
+    next_step = (
+        (
+            "Verify the model id and base_url of the model entry in the"
+            " models.yaml file, then retry."
+        )
+        if status == 404 or error_type == "not_found_error"
+        else (
+            "Check network reachability of the configured base_url,"
+            " then retry; switch models with the model menu if it persists."
+        )
+    )
     return SnowError(
         "model_request_failed",
         f"The request to the {provider} endpoint for model {entry.id!r} failed"
         + (f" (HTTP {status})." if status is not None else "."),
-        next_steps=(
-            "Check network reachability of the configured base_url,"
-            " then retry; switch models with the model menu if it persists.",
-        ),
+        next_steps=(next_step,),
         details={"model_id": entry.id, "provider": provider, "status_code": status},
     )
 
@@ -281,18 +777,21 @@ def _stream_interrupted(entry: ModelEntry) -> SnowError:
         "model_stream_interrupted",
         f"The response stream of model {entry.id!r} ended before the"
         " provider reported completion.",
-        next_steps=("Retry the task; repeated interruptions suggest a"
-                    " connectivity or endpoint problem.",),
+        next_steps=(
+            "Retry the task; repeated interruptions suggest a"
+            " connectivity or endpoint problem.",
+        ),
         details={"model_id": entry.id, "provider": entry.provider},
     )
 
 
 class ModelAdapter:
-    """Base class: one instance per conversation entry.
+    """Base class for protocol adapters.
 
-    Subclasses own the protocol-native message format of ``history``; the
-    loop only appends what :meth:`user_message`, :meth:`tool_results_message`
-    and :class:`AssistantDone` produce.
+    The session maintains a single protocol-neutral history of
+    :class:`NeutralMessage` items; each adapter translates between that
+    neutral history and its protocol-native wire messages via
+    :meth:`encode_history` and :meth:`decode_message`.
     """
 
     def __init__(self, entry: ModelEntry) -> None:
@@ -308,37 +807,39 @@ class ModelAdapter:
         """The provider protocol name, e.g. ``openai`` or ``anthropic``."""
         return self._entry.protocol
 
-    def user_message(self, text: str) -> dict[str, Any]:
-        """The protocol-native user message for ``text``."""
-        raise NotImplementedError
+    def user_message(self, text: str) -> NeutralMessage:
+        """Build a neutral user message for ``text``."""
+        return neutral_user_message(text)
 
     def tool_results_message(
         self,
         calls: Sequence[ToolCall | ToolCallInvalid],
         results: Sequence[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        """The protocol-native messages pairing every call id with its result.
+    ) -> list[NeutralMessage]:
+        """Build neutral tool-result messages pairing every call id with its result."""
+        return neutral_tool_results(calls, results)
 
-        Returns the messages to extend history with (the OpenAI chat
-        protocol needs one ``tool`` message per call; Anthropic needs one
-        ``user`` message holding the ``tool_result`` blocks in call order).
-        """
+    def encode_history(
+        self, history: Sequence[NeutralMessage | Mapping[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Serialize neutral history into protocol-native request messages."""
         raise NotImplementedError
+
+    def decode_message(
+        self, message: NeutralMessage | Mapping[str, Any]
+    ) -> list[NeutralMessage]:
+        """Deserialize a protocol-native message into neutral messages."""
+        return normalize_neutral_message(message)
 
     def stream(
         self,
-        history: list[dict[str, Any]],
+        history: Sequence[NeutralMessage | Mapping[str, Any]],
         tools: list[dict],
         api_key: str,
         *,
         thinking: ThinkingChoice | None = None,
     ) -> AsyncIterator[TextDelta | ToolCall | ToolCallInvalid | AssistantDone | StreamDone]:
-        """Run one model response; yields neutral events, raises SnowError.
-
-        ``thinking`` selects the request's thinking intensity built from
-        the entry's reasoning options; ``None`` keeps the provider's
-        default behaviour.
-        """
+        """Run one model response; yields neutral events, raises SnowError."""
         raise NotImplementedError
 
 
@@ -349,35 +850,60 @@ class OpenAIModelAdapter(ModelAdapter):
     """OpenAI Chat Completions adapter over the official ``openai`` SDK.
 
     The SDK client posts to ``<base_url>/chat/completions`` with the
-    configured model id. History is the OpenAI chat message format;
-    assistant messages keep ``tool_calls`` verbatim and tool results ride
-    back as ``tool`` role messages with ``tool_call_id``. Streaming
-    ``tool_calls`` deltas are aggregated by call index (arguments fragments
-    concatenated, then parsed once the stream finishes). Thinking
-    intensities map to ``reasoning_effort`` for effort levels and to
-    provider-specific body fields for toggle/budget switches.
+    configured model id. Neutral history is encoded to OpenAI chat messages
+    on each request: user text becomes ``role="user"``, assistant text and
+    tool calls become ``role="assistant"`` (reasoning/thinking parts stay in
+    neutral history as opaque context and are omitted from OpenAI wire
+    messages), and tool results become ``role="tool"`` messages with
+    ``tool_call_id``. Thinking intensities translate via
+    :func:`translate_thinking_params`.
     """
 
-    def user_message(self, text: str) -> dict[str, Any]:
-        return {"role": "user", "content": text}
-
-    def tool_results_message(
-        self,
-        calls: Sequence[ToolCall | ToolCallInvalid],
-        results: Sequence[dict[str, Any]],
+    def encode_history(
+        self, history: Sequence[NeutralMessage | Mapping[str, Any]]
     ) -> list[dict[str, Any]]:
-        return [
-            {
-                "role": "tool",
-                "tool_call_id": call.call_id,
-                "content": json.dumps(result),
-            }
-            for call, result in zip(calls, results, strict=True)
-        ]
+        neutral: list[NeutralMessage] = []
+        for item in history:
+            neutral.extend(normalize_neutral_message(item))
+
+        out: list[dict[str, Any]] = []
+        for msg in neutral:
+            if msg.role == "user":
+                text = "".join(p.text for p in msg.parts if isinstance(p, TextPart))
+                out.append({"role": "user", "content": text})
+            elif msg.role == "assistant":
+                text = "".join(p.text for p in msg.parts if isinstance(p, TextPart))
+                calls = [
+                    {
+                        "id": p.call_id,
+                        "type": "function",
+                        "function": {"name": p.name, "arguments": p.raw_args},
+                    }
+                    for p in msg.parts
+                    if isinstance(p, ToolCallPart)
+                ]
+                wire: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": (text or None) if calls else text,
+                }
+                if calls:
+                    wire["tool_calls"] = calls
+                out.append(wire)
+            elif msg.role == "tool":
+                for p in msg.parts:
+                    if isinstance(p, ToolResultPart):
+                        out.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": p.call_id,
+                                "content": p.content,
+                            }
+                        )
+        return out
 
     async def stream(
         self,
-        history: list[dict[str, Any]],
+        history: Sequence[NeutralMessage | Mapping[str, Any]],
         tools: list[dict],
         api_key: str,
         *,
@@ -386,21 +912,27 @@ class OpenAIModelAdapter(ModelAdapter):
         tool_schemas = _openai_tools(tools)
         request_kwargs: dict[str, Any] = {
             "model": self._entry.model,
-            "messages": history,
+            "messages": self.encode_history(history),
             "stream": True,
         }
         if tool_schemas:
             request_kwargs["tools"] = tool_schemas
-        effort, extra_body = _openai_thinking_params(self._entry, tool_schemas, thinking)
+        translated = translate_thinking_params(self._entry, tool_schemas, thinking)
+        extra_body = dict(translated)
+        effort = extra_body.pop("reasoning_effort", None)
         if effort is not None:
             request_kwargs["reasoning_effort"] = effort
         if extra_body:
             request_kwargs["extra_body"] = extra_body
+        extra_headers = _resolve_headers(self._entry, api_key)
+        if extra_headers:
+            request_kwargs["extra_headers"] = extra_headers
         log_event(
             "agent_model_request", protocol="openai", provider=self._entry.provider
         )
         aggregator = _OpenAICallAggregator()
         text_parts: list[str] = []
+        reasoning_parts: list[str] = []
         client = _openai_sdk_client(self._entry.base_url, api_key)
         sdk_stream: Any = None
         try:
@@ -412,6 +944,13 @@ class OpenAIModelAdapter(ModelAdapter):
                     continue
                 choice = choices[0]
                 delta = getattr(choice, "delta", None)
+                reasoning_chunk = (
+                    getattr(delta, "reasoning_content", None)
+                    if delta is not None
+                    else None
+                )
+                if isinstance(reasoning_chunk, str) and reasoning_chunk:
+                    reasoning_parts.append(reasoning_chunk)
                 content = getattr(delta, "content", None) if delta is not None else None
                 if isinstance(content, str) and content:
                     text_parts.append(content)
@@ -434,51 +973,31 @@ class OpenAIModelAdapter(ModelAdapter):
                 await _aclose_quietly(sdk_stream)
             await _aclose_quietly(client)
 
-        message: dict[str, Any] = {
-            "role": "assistant",
-            "content": "".join(text_parts) or None,
-        }
+        neutral_parts: list[NeutralPart] = []
+        if reasoning_parts:
+            neutral_parts.append(
+                ThinkingPart(thinking="".join(reasoning_parts), signature=None)
+            )
+        joined_text = "".join(text_parts)
+        if joined_text:
+            neutral_parts.append(TextPart(text=joined_text))
         calls = aggregator.finish()
-        if calls:
-            message["tool_calls"] = [
-                {
-                    "id": call.call_id,
-                    "type": "function",
-                    "function": {"name": call.name, "arguments": call.raw_args},
-                }
-                for call in calls
-            ]
-        yield AssistantDone(message)
+        parsed_events: list[ToolCall | ToolCallInvalid] = []
         for call in calls:
-            yield _parsed_call_event(call)
+            event = _parsed_call_event(call)
+            parsed_events.append(event)
+            neutral_parts.append(
+                ToolCallPart(
+                    call_id=call.call_id,
+                    name=call.name,
+                    arguments=event.arguments if isinstance(event, ToolCall) else None,
+                    raw_args=call.raw_args,
+                )
+            )
+        yield AssistantDone(NeutralMessage(role="assistant", parts=tuple(neutral_parts)))
+        for event in parsed_events:
+            yield event
         yield StreamDone()
-
-
-def _openai_thinking_params(
-    entry: ModelEntry, tool_schemas: list[dict[str, Any]], thinking: ThinkingChoice | None
-) -> tuple[str | None, dict[str, Any]]:
-    """The reasoning effort and extra body fields for one request.
-
-    An explicit selection wins: effort levels become ``reasoning_effort``,
-    toggle switches map through :data:`_TOGGLE_THINKING_BODIES` (default
-    ``enable_thinking``) and token budgets ride as ``thinking_budget``.
-    Without a selection the legacy behaviour stands - models that must not
-    reason while calling tools request ``reasoning_effort="none"``.
-    """
-    if thinking is not None:
-        if thinking.kind == "effort" and thinking.effort:
-            return thinking.effort, {}
-        if thinking.kind == "toggle" and thinking.enabled is not None:
-            builder = _TOGGLE_THINKING_BODIES.get(entry.provider)
-            if builder is not None:
-                return None, builder(thinking.enabled)
-            return None, {"enable_thinking": thinking.enabled}
-        if thinking.kind == "budget" and thinking.budget_tokens:
-            return None, {"thinking_budget": thinking.budget_tokens}
-        return None, {}
-    if entry.model == _REASONING_NONE_MODEL and tool_schemas:
-        return "none", {}
-    return None, {}
 
 
 @dataclass
@@ -555,128 +1074,356 @@ def _parsed_call_event(
     return ToolCall(call_id=call.call_id, name=call.name, arguments=arguments)
 
 
-# ---- Anthropic Messages (native passthrough) -----------------------------------
+# ---- Anthropic Messages (official anthropic SDK) ------------------------------
 
 
 class AnthropicModelAdapter(ModelAdapter):
-    """Anthropic Messages adapter for MiniMax-style ``/v1/messages`` endpoints.
+    """Anthropic Messages adapter over the official ``anthropic`` SDK.
 
-    Requests POST directly to ``<base_url>/v1/messages`` over a streaming
-    httpx transport. The response is raw Anthropic SSE, so this adapter
-    assembles content blocks itself:
+    Uses :class:`anthropic.AsyncAnthropic` for HTTP transport and SSE
+    decoding, and :func:`anthropic.lib.streaming._messages.accumulate_event`
+    for content block assembly:
 
-    - ``thinking`` blocks keep every field verbatim, including ``signature``
-      assembled from ``signature_delta`` fragments;
+    - ``thinking`` blocks (with ``signature``) and ``redacted_thinking``
+      blocks (with encrypted ``data``) are assembled and preserved verbatim
+      in the neutral history and replayed on subsequent Anthropic turns;
     - ``text`` blocks surface as :class:`TextDelta` events;
-    - ``tool_use`` blocks accumulate ``input_json_delta`` fragments into
-      their ``input`` object and surface as :class:`ToolCall` events.
+    - ``tool_use`` blocks surface as :class:`ToolCall` (or
+      :class:`ToolCallInvalid` when argument JSON is malformed).
 
-    History is the Anthropic messages format: assistant turns are content
-    block lists replayed as-is (thinking included) in this adapter's own
-    request context, and tool results go back as one ``user`` message of
-    ``tool_result`` blocks preserving call order. No system prompt is sent.
+    Consecutive neutral tool-result items are coalesced into one Anthropic
+    ``user`` message of ``tool_result`` blocks in call order.
     """
 
-    def user_message(self, text: str) -> dict[str, Any]:
-        return {"role": "user", "content": [{"type": "text", "text": text}]}
-
-    def tool_results_message(
-        self,
-        calls: Sequence[ToolCall | ToolCallInvalid],
-        results: Sequence[dict[str, Any]],
+    def encode_history(
+        self, history: Sequence[NeutralMessage | Mapping[str, Any]]
     ) -> list[dict[str, Any]]:
-        return [
-            {
-                "role": "user",
-                "content": [
+        neutral: list[NeutralMessage] = []
+        for item in history:
+            neutral.extend(normalize_neutral_message(item))
+
+        out: list[dict[str, Any]] = []
+        for msg in neutral:
+            if msg.role == "user":
+                blocks = [
+                    {"type": "text", "text": p.text}
+                    for p in msg.parts
+                    if isinstance(p, TextPart)
+                ]
+                out.append(
+                    {
+                        "role": "user",
+                        "content": blocks or [{"type": "text", "text": ""}],
+                    }
+                )
+            elif msg.role == "assistant":
+                blocks = []
+                for p in msg.parts:
+                    if isinstance(p, ThinkingPart):
+                        # Anthropic requires a valid signature on replayed thinking blocks;
+                        # unsigned thinking traces from other protocols are omitted on wire.
+                        if p.signature:
+                            blocks.append(
+                                {
+                                    "type": "thinking",
+                                    "thinking": p.thinking,
+                                    "signature": p.signature,
+                                }
+                            )
+                    elif isinstance(p, RedactedThinkingPart):
+                        blocks.append({"type": "redacted_thinking", "data": p.data})
+                    elif isinstance(p, OpaqueReasoningPart):
+                        if p.protocol in (None, "anthropic"):
+                            blocks.append(dict(p.data))
+                    elif isinstance(p, TextPart):
+                        if p.text:
+                            blocks.append({"type": "text", "text": p.text})
+                    elif isinstance(p, ToolCallPart):
+                        blocks.append(
+                            {
+                                "type": "tool_use",
+                                "id": p.call_id,
+                                "name": p.name,
+                                "input": (
+                                    p.arguments
+                                    if isinstance(p.arguments, dict)
+                                    else {}
+                                ),
+                            }
+                        )
+                out.append(
+                    {
+                        "role": "assistant",
+                        "content": blocks or [{"type": "text", "text": ""}],
+                    }
+                )
+            elif msg.role == "tool":
+                result_blocks = [
                     {
                         "type": "tool_result",
-                        "tool_use_id": call.call_id,
-                        "content": json.dumps(result),
+                        "tool_use_id": p.call_id,
+                        "content": p.content,
                     }
-                    for call, result in zip(calls, results, strict=True)
-                ],
-            }
-        ]
+                    for p in msg.parts
+                    if isinstance(p, ToolResultPart)
+                ]
+                if not result_blocks:
+                    continue
+                if (
+                    out
+                    and out[-1].get("role") == "user"
+                    and isinstance(out[-1].get("content"), list)
+                    and out[-1]["content"]
+                    and out[-1]["content"][0].get("type") == "tool_result"
+                ):
+                    out[-1]["content"].extend(result_blocks)
+                else:
+                    out.append({"role": "user", "content": result_blocks})
+        return out
 
     async def stream(
         self,
-        history: list[dict[str, Any]],
+        history: Sequence[NeutralMessage | Mapping[str, Any]],
         tools: list[dict],
         api_key: str,
         *,
         thinking: ThinkingChoice | None = None,
     ) -> AsyncIterator[TextDelta | ToolCall | ToolCallInvalid | AssistantDone | StreamDone]:
-        import httpx  # lazy: importing this module must not load httpx
+        from anthropic.lib.streaming._messages import accumulate_event
+        from anthropic.types.parsed_message import ParsedMessage
 
-        url = self._entry.base_url.rstrip("/") + "/v1/messages"
-        headers = {
-            "x-api-key": api_key,
-            "anthropic-version": _ANTHROPIC_API_VERSION,
-            "content-type": "application/json",
-            "accept": "text/event-stream",
-        }
-        body: dict[str, Any] = {
+        request_kwargs: dict[str, Any] = {
             "model": self._entry.model,
-            "messages": history,
+            "messages": self.encode_history(history),
             "max_tokens": ANTHROPIC_MAX_TOKENS,
             "stream": True,
         }
-        thinking_body = _anthropic_thinking_body(thinking)
-        if thinking_body is not None:
-            body["thinking"] = thinking_body
         tool_schemas = _anthropic_tools(tools)
         if tool_schemas:
-            body["tools"] = tool_schemas
+            request_kwargs["tools"] = tool_schemas
+        translated = translate_thinking_params(
+            self._entry, tool_schemas or (), thinking
+        )
+        extra_body = dict(translated)
+        thinking_body = extra_body.pop("thinking", None)
+        if thinking_body is not None:
+            request_kwargs["thinking"] = thinking_body
+        if extra_body:
+            request_kwargs["extra_body"] = extra_body
+        extra_headers = _resolve_headers(self._entry, api_key)
+        if extra_headers:
+            request_kwargs["extra_headers"] = extra_headers
+
         log_event(
             "agent_model_request", protocol="anthropic", provider=self._entry.provider
         )
-        client = _anthropic_async_client()
+        client = _anthropic_sdk_client(self._entry.base_url, api_key)
+        sdk_stream: Any = None
+        snapshot: Any = None
+        json_bufs: dict[int, bytes] = {}
+        started_indices: set[int] = set()
+        raw_tool_json: dict[int, str] = {}
+        invalid_tool_indices: set[int] = set()
         try:
-            async with client.stream("POST", url, headers=headers, json=body) as response:
-                if not 200 <= response.status_code < 300:
-                    body_bytes = await response.aread()
-                    raise _map_anthropic_status_error(
-                        self._entry,
-                        response.status_code,
-                        _error_type_of(body_bytes),
+            sdk_stream = await client.messages.create(**request_kwargs)
+            finished = False
+            async for event in sdk_stream:
+                event_type = getattr(event, "type", None)
+                if event_type == "message_start":
+                    snapshot = accumulate_event(
+                        event=event,
+                        current_snapshot=snapshot,
+                        json_bufs=json_bufs,
                     )
-                assembler = _AnthropicBlockAssembler(self._entry)
-                finished = False
-                try:
-                    async for frame in _sse_frames(response.aiter_bytes()):
-                        for payload in _sse_payloads(frame):
-                            if not isinstance(payload, dict):
-                                continue
-                            event_type = payload.get("type")
-                            if event_type == "content_block_start":
-                                assembler.start_block(payload)
-                            elif event_type == "content_block_delta":
-                                event = assembler.add_delta(payload)
-                                if isinstance(event, TextDelta):
-                                    yield event
-                            elif event_type == "content_block_stop":
-                                for event in assembler.stop_block(payload):
-                                    yield event
-                            elif event_type == "message_stop":
-                                finished = True
-                            elif event_type == "error":
-                                raise _anthropic_error_event(self._entry, payload)
-                    if not finished:
-                        raise _stream_interrupted(self._entry)
-                except SnowError:
-                    raise
-                except (GeneratorExit, asyncio.CancelledError):
-                    raise
-                except Exception as err:  # noqa: BLE001 - mapped to SnowError below
-                    raise _map_provider_error(self._entry, err) from err
-        except httpx.HTTPError as err:  # noqa: BLE001 - mapped to SnowError below
+                    if getattr(snapshot, "content", None) is None:
+                        snapshot.content = []
+                elif event_type == "content_block_start":
+                    if snapshot is None:
+                        snapshot = ParsedMessage.construct(
+                            role="assistant", content=[]
+                        )
+                    elif getattr(snapshot, "content", None) is None:
+                        snapshot.content = []
+                    snapshot = accumulate_event(
+                        event=event,
+                        current_snapshot=snapshot,
+                        json_bufs=json_bufs,
+                    )
+                    started_indices.add(event.index)
+                    if getattr(event.content_block, "type", None) == "tool_use":
+                        raw_tool_json[event.index] = ""
+                elif event_type == "content_block_delta":
+                    if (
+                        snapshot is None
+                        or event.index not in started_indices
+                        or event.index >= len(snapshot.content)
+                    ):
+                        continue
+                    delta = event.delta
+                    delta_type = getattr(delta, "type", None)
+                    if delta_type == "text_delta":
+                        text = getattr(delta, "text", None)
+                        snapshot = accumulate_event(
+                            event=event,
+                            current_snapshot=snapshot,
+                            json_bufs=json_bufs,
+                        )
+                        if isinstance(text, str) and text:
+                            yield TextDelta(text)
+                    elif delta_type == "input_json_delta":
+                        partial = getattr(delta, "partial_json", None)
+                        if isinstance(partial, str):
+                            raw_tool_json[event.index] = (
+                                raw_tool_json.get(event.index, "") + partial
+                            )
+                        try:
+                            snapshot = accumulate_event(
+                                event=event,
+                                current_snapshot=snapshot,
+                                json_bufs=json_bufs,
+                            )
+                        except ValueError:
+                            # Invalid partial JSON is finalized as ToolCallInvalid
+                            # on content_block_stop instead of aborting the stream.
+                            pass
+                    elif delta_type == "signature_delta":
+                        prev_sig = (
+                            getattr(snapshot.content[event.index], "signature", None)
+                            or ""
+                        )
+                        snapshot = accumulate_event(
+                            event=event,
+                            current_snapshot=snapshot,
+                            json_bufs=json_bufs,
+                        )
+                        piece = getattr(delta, "signature", None)
+                        if prev_sig and isinstance(piece, str):
+                            snapshot.content[event.index].signature = prev_sig + piece
+                    else:
+                        snapshot = accumulate_event(
+                            event=event,
+                            current_snapshot=snapshot,
+                            json_bufs=json_bufs,
+                        )
+                elif event_type == "content_block_stop":
+                    if (
+                        snapshot is None
+                        or event.index not in started_indices
+                        or event.index >= len(snapshot.content)
+                    ):
+                        continue
+                    snapshot = accumulate_event(
+                        event=event,
+                        current_snapshot=snapshot,
+                        json_bufs=json_bufs,
+                    )
+                    block = snapshot.content[event.index]
+                    if getattr(block, "type", None) == "tool_use":
+                        raw = raw_tool_json.get(event.index, "")
+                        try:
+                            arguments = json.loads(raw) if raw.strip() else {}
+                        except ValueError:
+                            arguments = None
+                        if not isinstance(arguments, dict):
+                            invalid_tool_indices.add(event.index)
+                            block.input = {}
+                            yield ToolCallInvalid(
+                                call_id=str(getattr(block, "id", "") or ""),
+                                name=str(getattr(block, "name", "") or ""),
+                                raw_args=raw,
+                            )
+                        else:
+                            block.input = arguments
+                            yield ToolCall(
+                                call_id=str(getattr(block, "id", "") or ""),
+                                name=str(getattr(block, "name", "") or ""),
+                                arguments=arguments,
+                            )
+                elif event_type == "message_delta":
+                    if snapshot is not None and getattr(snapshot, "usage", None) is not None:
+                        try:
+                            snapshot = accumulate_event(
+                                event=event,
+                                current_snapshot=snapshot,
+                                json_bufs=json_bufs,
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
+                elif event_type == "message_stop":
+                    finished = True
+            if not finished:
+                raise _stream_interrupted(self._entry)
+        except SnowError:
+            raise
+        except (GeneratorExit, asyncio.CancelledError):
+            raise
+        except Exception as err:  # noqa: BLE001 - mapped to SnowError below
             raise _map_provider_error(self._entry, err) from err
         finally:
+            if sdk_stream is not None:
+                await _aclose_quietly(sdk_stream)
             await _aclose_quietly(client)
 
-        yield AssistantDone(assembler.assistant_message())
+        neutral_parts = _anthropic_snapshot_to_parts(
+            snapshot, raw_tool_json, invalid_tool_indices
+        )
+        yield AssistantDone(NeutralMessage(role="assistant", parts=neutral_parts))
         yield StreamDone()
+
+
+def _anthropic_snapshot_to_parts(
+    snapshot: Any,
+    raw_tool_json: Mapping[int, str],
+    invalid_tool_indices: set[int],
+) -> tuple[NeutralPart, ...]:
+    """Convert assembled SDK content blocks into neutral message parts."""
+    if snapshot is None or not getattr(snapshot, "content", None):
+        return ()
+    parts: list[NeutralPart] = []
+    for index, block in enumerate(snapshot.content):
+        btype = getattr(block, "type", None)
+        if btype == "thinking":
+            sig = getattr(block, "signature", None)
+            parts.append(
+                ThinkingPart(
+                    thinking=str(getattr(block, "thinking", "") or ""),
+                    signature=sig if isinstance(sig, str) and sig else None,
+                )
+            )
+        elif btype == "redacted_thinking":
+            parts.append(
+                RedactedThinkingPart(data=str(getattr(block, "data", "") or ""))
+            )
+        elif btype == "text":
+            parts.append(TextPart(text=str(getattr(block, "text", "") or "")))
+        elif btype == "tool_use":
+            inp = getattr(block, "input", None)
+            valid_args = (
+                dict(inp)
+                if isinstance(inp, Mapping) and index not in invalid_tool_indices
+                else None
+            )
+            raw = raw_tool_json.get(index, "")
+            if not raw and valid_args is not None:
+                raw = json.dumps(valid_args)
+            parts.append(
+                ToolCallPart(
+                    call_id=str(getattr(block, "id", "") or ""),
+                    name=str(getattr(block, "name", "") or ""),
+                    arguments=valid_args,
+                    raw_args=raw,
+                )
+            )
+        else:
+            to_dict = getattr(block, "to_dict", None)
+            payload = (
+                to_dict()
+                if callable(to_dict)
+                else (dict(block) if isinstance(block, Mapping) else {})
+            )
+            if payload:
+                parts.append(OpaqueReasoningPart(data=payload, protocol="anthropic"))
+    return tuple(parts)
 
 
 def _anthropic_tools(tools: list[dict]) -> list[dict[str, Any]] | None:
@@ -690,287 +1437,3 @@ def _anthropic_tools(tools: list[dict]) -> list[dict[str, Any]] | None:
         for tool in tools
     ]
     return converted or None
-
-
-def _anthropic_thinking_body(thinking: ThinkingChoice | None) -> dict[str, Any] | None:
-    """The Anthropic ``thinking`` body parameter for one selection.
-
-    Budget selections map to ``{type: enabled, budget_tokens: N}`` capped
-    below :data:`ANTHROPIC_MAX_TOKENS`; a thinking ``on`` toggle enables
-    the default budget. Effort levels and ``off`` toggles send nothing -
-    the endpoint keeps its default behaviour.
-    """
-    if thinking is None:
-        return None
-    if thinking.kind == "budget" and thinking.budget_tokens:
-        budget = min(int(thinking.budget_tokens), _ANTHROPIC_THINKING_BUDGET_CAP)
-        return {"type": "enabled", "budget_tokens": budget}
-    if thinking.kind == "toggle" and thinking.enabled:
-        return {"type": "enabled", "budget_tokens": _ANTHROPIC_THINKING_BUDGET_CAP}
-    return None
-
-
-def _sse_payloads(chunk: Any) -> Iterable[dict[str, Any]]:
-    """Yield the JSON payload of every ``data:`` line in one SSE frame.
-
-    The httpx transport yields complete SSE frame bytes; some wrappers hand
-    through decoded event dicts instead. Unparseable data lines are skipped
-    so keepalive noise never aborts a healthy stream.
-    """
-    if isinstance(chunk, dict):
-        yield chunk
-        return
-    if isinstance(chunk, (bytes, bytearray)):
-        lines = bytes(chunk).decode("utf-8", errors="replace").splitlines()
-    elif isinstance(chunk, str):
-        lines = chunk.splitlines()
-    else:
-        return
-    for line in lines:
-        if not line.startswith("data:"):
-            continue
-        try:
-            payload = json.loads(line[len("data:") :].strip())
-        except ValueError:
-            continue
-        if isinstance(payload, dict):
-            yield payload
-
-
-async def _sse_frames(chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
-    """Yield complete SSE frames from the raw ``aiter_bytes`` chunks.
-
-    HTTP chunk boundaries follow packets, not SSE frames, so a frame can
-    straddle two chunks; bytes are buffered until the blank-line frame
-    terminator arrived. CR-LF terminators are normalized to LF in the buffer
-    domain: a trailing ``\\r`` is carried across the chunk boundary so a
-    ``\\r\\n`` pair split over two chunks is still normalized. A trailing
-    incomplete frame is flushed at end of stream so its complete data lines
-    still parse before the interrupted-stream check runs.
-    """
-    buffer = b""
-    trailing_cr = False
-    async for chunk in chunks:
-        if isinstance(chunk, str):
-            chunk = chunk.encode("utf-8")
-        chunk = bytes(chunk)
-        if trailing_cr:
-            chunk = b"\r" + chunk
-            trailing_cr = False
-        if chunk.endswith(b"\r"):
-            trailing_cr = True
-            chunk = chunk[:-1]
-        buffer += chunk.replace(b"\r\n", b"\n")
-        while True:
-            boundary = buffer.find(b"\n\n")
-            if boundary < 0:
-                break
-            yield buffer[: boundary + 2]
-            buffer = buffer[boundary + 2 :]
-    if trailing_cr:
-        buffer += b"\r"
-    if buffer.strip():
-        yield buffer
-
-
-def _error_type_of(body_bytes: bytes) -> str | None:
-    """The provider error ``type`` inside a non-2xx body, for logging only.
-
-    The body itself never reaches messages, next steps, details or logs.
-    """
-    try:
-        payload = json.loads(body_bytes.decode("utf-8", errors="replace"))
-    except ValueError:
-        return None
-    error = payload.get("error") if isinstance(payload, dict) else None
-    if isinstance(error, dict) and isinstance(error.get("type"), str):
-        return error["type"]
-    return None
-
-
-def _map_anthropic_status_error(
-    entry: ModelEntry, status: int, error_type: str | None
-) -> SnowError:
-    """Map a non-2xx HTTP status to a SnowError before streaming starts.
-
-    Only the status code and error category are reported; the response body,
-    headers and API key never enter the message, next steps, details or logs.
-    """
-    log_event(
-        "agent_model_error",
-        protocol="anthropic",
-        provider=entry.provider,
-        status_code=status,
-        category=error_type or "http_error",
-    )
-    if status in (401, 403):
-        return SnowError(
-            "model_auth_failed",
-            f"The {entry.provider} endpoint rejected the credentials"
-            f" (HTTP {status}) for model {entry.id!r}.",
-            next_steps=(_credential_step(entry),),
-            details={"model_id": entry.id, "provider": entry.provider, "status_code": status},
-        )
-    if status == 429:
-        return SnowError(
-            "model_rate_limited",
-            f"The {entry.provider} endpoint returned HTTP 429 (rate limited)"
-            f" for model {entry.id!r}.",
-            next_steps=("Retry after a short wait, or switch to another model.",),
-            details={"model_id": entry.id, "provider": entry.provider, "status_code": status},
-        )
-    next_steps = (
-        (
-            "Verify the model id and base_url of the model entry in the"
-            " models.yaml file, then retry."
-        )
-        if status == 404
-        else (
-            "Check network reachability of the configured base_url,"
-            " then retry; switch models with the model menu if it persists."
-        )
-    )
-    return SnowError(
-        "model_request_failed",
-        f"The request to the {entry.provider} endpoint for model {entry.id!r}"
-        f" failed (HTTP {status}).",
-        next_steps=(next_steps,),
-        details={"model_id": entry.id, "provider": entry.provider, "status_code": status},
-    )
-
-
-class _AnthropicBlockAssembler:
-    """Assembles Anthropic content blocks from streamed SSE events."""
-
-    def __init__(self, entry: ModelEntry) -> None:
-        self._entry = entry
-        self._blocks: dict[int, dict[str, Any]] = {}
-        self._fragments: dict[int, str] = {}
-
-    def assistant_message(self) -> dict[str, Any]:
-        """The native assistant message with blocks in stream order.
-
-        Blocks that never received a ``content_block_start`` (orphan deltas
-        from a malformed stream) carry no ``type`` and are dropped so the
-        history stays protocol-valid.
-        """
-        blocks = [
-            self._blocks[index]
-            for index in sorted(self._blocks)
-            if self._blocks[index].get("type")
-        ]
-        return {"role": "assistant", "content": blocks}
-
-    def start_block(self, payload: Mapping[str, Any]) -> None:
-        index = payload.get("index")
-        block = payload.get("content_block")
-        if not isinstance(index, int) or not isinstance(block, dict):
-            return
-        self._blocks[index] = dict(block)
-        if block.get("type") == "tool_use":
-            self._fragments[index] = ""
-
-    def add_delta(self, payload: Mapping[str, Any]) -> TextDelta | None:
-        """Apply one content block delta; text deltas surface as events."""
-        index = payload.get("index")
-        delta = payload.get("delta")
-        if not isinstance(index, int) or not isinstance(delta, dict):
-            return None
-        block = self._blocks.setdefault(index, {})
-        delta_type = delta.get("type")
-        if delta_type == "text_delta":
-            text = delta.get("text")
-            if isinstance(text, str) and text:
-                block["text"] = block.get("text", "") + text
-                return TextDelta(text)
-        elif delta_type == "thinking_delta":
-            text = delta.get("thinking")
-            if isinstance(text, str) and text:
-                block["thinking"] = block.get("thinking", "") + text
-        elif delta_type == "signature_delta":
-            text = delta.get("signature")
-            if isinstance(text, str) and text:
-                block["signature"] = block.get("signature", "") + text
-        elif delta_type == "input_json_delta":
-            partial = delta.get("partial_json")
-            if isinstance(partial, str):
-                self._fragments[index] = self._fragments.get(index, "") + partial
-        return None
-
-    def stop_block(self, payload: Mapping[str, Any]) -> list[ToolCall | ToolCallInvalid]:
-        """Finalize a block; completed tool_use blocks emit call events."""
-        index = payload.get("index")
-        block = self._blocks.get(index) if isinstance(index, int) else None
-        if not isinstance(block, dict) or block.get("type") != "tool_use":
-            return []
-        raw = self._fragments.get(index, "")
-        try:
-            arguments = json.loads(raw) if raw.strip() else {}
-        except ValueError:
-            arguments = None
-        if not isinstance(arguments, dict):
-            self._fragments[index] = raw
-            block["input"] = {}  # history keeps a protocol-valid tool_use block
-            return [
-                ToolCallInvalid(
-                    call_id=str(block.get("id", "")),
-                    name=str(block.get("name", "")),
-                    raw_args=raw,
-                )
-            ]
-        block["input"] = arguments
-        self._fragments.pop(index, None)
-        return [
-            ToolCall(
-                call_id=str(block.get("id", "")),
-                name=str(block.get("name", "")),
-                arguments=arguments,
-            )
-        ]
-
-
-def _anthropic_error_event(entry: ModelEntry, payload: Mapping[str, Any]) -> SnowError:
-    """Map a streamed Anthropic ``error`` event to a SnowError code.
-
-    Only the error category and provider status code are reported; the
-    provider's error body never reaches the message, next steps or details.
-    """
-    error = payload.get("error")
-    error_type = error.get("type") if isinstance(error, dict) else None
-    status = payload.get("status_code")
-    status = status if isinstance(status, int) else None
-    log_event(
-        "agent_model_error",
-        protocol="anthropic",
-        provider=entry.provider,
-        status_code=status,
-        category=error_type if isinstance(error_type, str) else "unknown",
-    )
-    if error_type == "authentication_error" or status in (401, 403):
-        return SnowError(
-            "model_auth_failed",
-            f"The {entry.provider} endpoint rejected the credentials"
-            f" (error type {error_type or 'authentication_error'})"
-            f" for model {entry.id!r}.",
-            next_steps=(_credential_step(entry),),
-            details={"model_id": entry.id, "provider": entry.provider},
-        )
-    if error_type == "rate_limit_error" or status == 429:
-        return SnowError(
-            "model_rate_limited",
-            f"The {entry.provider} endpoint rate limited model {entry.id!r}.",
-            next_steps=("Retry after a short wait, or switch to another model.",),
-            details={"model_id": entry.id, "provider": entry.provider},
-        )
-    return SnowError(
-        "model_request_failed",
-        f"The {entry.provider} endpoint reported an error"
-        f" (error type {error_type or 'unknown'}) for model {entry.id!r}.",
-        next_steps=(
-            "Check network reachability of the configured base_url,"
-            " then retry; switch models with the model menu if it persists.",
-        ),
-        details={"model_id": entry.id, "provider": entry.provider},
-    )
-
-
