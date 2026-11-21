@@ -17,14 +17,13 @@ import os
 import secrets
 import sys
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from queue import Empty
 from typing import Any
 
 from ..core import agent_adapters, delegation, model_selection, task_contract, task_git, task_ipc
 from ..core.errors import SnowError
-from ..core.task_store import TaskStore, parse_iso, sha256_hex
+from ..core.task_store import TaskStore, sha256_hex
 from ..core.util import group_alive, process_start_time
 
 POLL_S = 0.5
@@ -429,16 +428,10 @@ class Worker:
             f"[worker] {self.task_id} starting {stage} round kind={kind}", flush=True
         )
         token = secrets.token_hex(16)
-        deadline = self.store.stage_deadline(self.task_id, stage)
-        if deadline is None or kind in ("start", "resume"):
-            deadline = delegation.stage_deadline_iso()
-            if prior:
-                self.store.refresh_stage_deadline(self.task_id, stage, deadline)
         attempt = self.store.create_attempt(
             self.task_id,
             stage,
             kind,
-            deadline_at=deadline,
             report_token_digest=sha256_hex(token.encode("utf-8")),
         )
         if task.get("resume_granted"):
@@ -462,11 +455,8 @@ class Worker:
         )
         return attempt, proc
 
-    def _observe_round(
-        self, attempt: dict[str, Any], proc: agent_adapters.AgentProcess
-    ) -> int | None:
-        """Wait for the round to end; enforce deadline and cancellation."""
-        deadline = parse_iso(attempt["deadline_at"]) if attempt.get("deadline_at") else None
+    def _observe_round(self, proc: agent_adapters.AgentProcess) -> int | None:
+        """Wait for the round to end and check for cancellation."""
         turn_failed = False
         while True:
             self._check_cancel()
@@ -492,13 +482,6 @@ class Worker:
                     if event.get("type") == "turn.failed":
                         turn_failed = True
                 return (rc if rc is not None else 1) if turn_failed else rc
-            if deadline is not None and datetime.now(timezone.utc) > deadline:
-                proc.stop()
-                self._verify_writes_stopped(proc)
-                raise StageBlocked(
-                    "stage_deadline",
-                    {"stage": attempt["stage"], "deadline_at": attempt.get("deadline_at")},
-                )
             time.sleep(POLL_S)
 
     def _verify_writes_stopped(self, proc: agent_adapters.AgentProcess) -> None:
@@ -526,7 +509,7 @@ class Worker:
         while True:
             attempt, proc = self._launch_round(task, stage, prompt, authorized=authorized)
             self.proc = proc
-            rc = self._observe_round(attempt, proc)
+            rc = self._observe_round(proc)
             self._verify_writes_stopped(proc)
             report = self._wait_report(
                 report_stage, attempt["attempt_id"], delegation.REPORT_GRACE_S
@@ -574,7 +557,7 @@ class Worker:
         prompt = self._free_prompt(task)
         attempt, proc = self._launch_round(task, "implement", prompt, authorized=True)
         self.proc = proc
-        rc = self._observe_round(attempt, proc)
+        rc = self._observe_round(proc)
         self._verify_writes_stopped(proc)
         if rc != 0:
             self.store.finish_attempt(attempt["attempt_id"], "aborted")

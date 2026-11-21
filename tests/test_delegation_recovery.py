@@ -33,6 +33,7 @@ harness = loop.harness  # reuse the delegation harness fixture verbatim
 
 DEAD_PID = 999999
 DEAD_STARTED_AT = "Wed Dec 31 00:00:00 2025"
+EXPIRED_STAGE_DEADLINE = "2000-01-01T00:00:00+00:00"
 
 
 def wait_for_session(store: TaskStore, task_id: str, timeout_s: float = 20.0) -> dict:
@@ -89,6 +90,8 @@ def test_worker_crash_agent_round_adopted_and_completes(
     task = wait_for_session(store, task_id)
     old_worker = task["worker_pid"]
     attempt_one = store.active_attempt(task_id, "implement")
+    # A replacement worker may adopt a round persisted by an older release.
+    store.update_attempt(attempt_one["attempt_id"], deadline_at=EXPIRED_STAGE_DEADLINE)
     kill_worker(task)
 
     wait_worker_replaced(harness, task_id, old_worker)
@@ -167,6 +170,39 @@ def test_externally_killed_agent_blocks_task(harness: loop.Harness, tmp_path) ->
     assert [a["kind"] for a in store.attempts_for(task_id, "implement")] == ["start"]
 
 
+def test_resume_legacy_stage_deadline_without_native_session(
+    harness: loop.Harness, tmp_path
+) -> None:
+    repo = make_repo(tmp_path / "repo")
+    harness.add_project(repo)
+    harness.stop_daemon()
+    store = harness.store()
+    task_id = delegation.submit_task(
+        cwd=str(repo), agent="codex", input_text="implement the plan",
+        idempotency_key="legacy-stage-deadline", store=store,
+    )["task_id"]
+    store.freeze_repos(
+        task_id,
+        [vars(item) for item in task_git.discover_repos(repo)],
+    )
+    attempt = store.create_attempt(task_id, "implement", "start")
+    store.update_attempt(attempt["attempt_id"], deadline_at=EXPIRED_STAGE_DEADLINE)
+    store.update_task(task_id, state="blocked", stage="implement", blocked_reason="stage_deadline")
+
+    result = services.resume_delegation(task_id)
+    assert result["state"] == "queued"
+    assert result["stage"] == "implement"
+    harness.start_daemon()
+
+    final = harness.wait_for(task_id, "completed")
+    assert final["session"]["id"]
+    assert final["error"] is None
+    original, resumed = store.attempts_for(task_id, "implement")
+    assert original["deadline_at"] == EXPIRED_STAGE_DEADLINE
+    assert resumed["deadline_at"] is None
+    assert resumed["kind"] == "resume"
+
+
 # ---- verify_task decision table (no daemon needed) -----------------------------
 
 
@@ -233,11 +269,18 @@ def test_verify_task_decision_table(snow_config) -> None:
             worker_pid=DEAD_PID,
             worker_started_at=DEAD_STARTED_AT,
         )
-        store.create_attempt(missing_id, "implement", "start")
+        attempt = store.create_attempt(missing_id, "implement", "start")
+        store.update_attempt(attempt["attempt_id"], deadline_at=EXPIRED_STAGE_DEADLINE)
         verdict = delegation.verify_task(store.get_task(missing_id), store=store)
         assert verdict["action"] == "requeue"
         assert verdict["stage"] == "implement"
         assert "missing" in verdict["reason"]
+
+        store.create_attempt(missing_id, "implement", "missing_report")
+        store.create_attempt(missing_id, "implement", "missing_report")
+        verdict = delegation.verify_task(store.get_task(missing_id), store=store)
+        assert verdict["action"] == "blocked"
+        assert verdict["reason"] == "missing_report"
 
         # dead worker, dead agent, no session: the round cannot continue
         nosession_id = _queued_task(store, "/nosession")
