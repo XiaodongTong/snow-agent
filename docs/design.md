@@ -24,7 +24,7 @@
 发起方 Agent / 用户
         │
   CLI（delegate / task）
-        │  本地调用 / SSH 短请求转发（snow-agent _rpc）
+        │  本地调用 / HTTP 配对转发（daemon --port 的 /v1/rpc）
         ▼
  Task Daemon（单实例调度；SQLite Task Store 是唯一状态真相）
         │ 按队列领取
@@ -37,7 +37,8 @@
  目标 Agent ── 任务 IPC 上报（socket + token）──┘
 ```
 
-- **入口**：`delegate submit/targets/models` 与 `task list/show/cancel/resume/report` 已交付。调用按 `--host` 路由：本地直接读写执行核心，跨设备经 SSH 短请求转发到执行端 `snow-agent _rpc`（一次一个 JSON 请求与响应，重试复用同一 request id，由执行端按幂等键去重；模拟传输已验证）。MCP 接入后续交付。
+- **入口**：`delegate submit/targets/models` 与 `task list/show/cancel/resume/report` 已交付。调用按 `--host` 路由：本地直接读写执行核心；跨设备经局域网 HTTP 配对通道转发到执行端 daemon 的 `/v1/rpc`（一次一个 JSON 请求与响应，重试复用同一 request id，由执行端按幂等键去重）。配对通道同时校验调用凭据与来源 IP（任一不满足即拒绝；未配对请求得到统一 404，不暴露信息），且只开放委派与任务操作 `submit/targets/list/show/cancel/resume`——`models` 只在本机查询，`exec`/`command` 没有跨设备路径。MCP 接入后续交付。
+- **配对监听（Pairing Listener）**：`daemon start --port <port>` 时随调度器启动的局域网 HTTP 监听（`runtime/pairing_server.py`）。配对码一次性、10 分钟有效，确认只能在被调用方本机浏览器完成（loopback 来源 + 自定义配对头，阻止其他设备与网页静默触发；Host 头必须是 IP 字面量或 localhost，阻断 DNS rebinding）。确认后签发与调用方 IP 绑定的长期凭据：调用方明文保存于其配置文件（0600），被调用方只保存凭据哈希（`pairings.json`）。`host paired/unpair` 即时生效；daemon 重启后配对保持。本期明文 HTTP、仅 IPv4 局域网。
 - **Task Daemon**：单用户单实例调度器。任务真相只在 SQLite Task Store；daemon 每个周期先恢复 worker 已死的任务，并重审两类短暂阻塞：`agent_processes_alive`（进程组仍存活则保持 blocked；进程组退出后走同一恢复决策表自动 requeue，例如已有有效 `committed` 报告则进入 `finalize`，无需人工 `task resume`）与 preflight 的 `worktree_not_clean`（任一受管仓库，含嵌套仓库，仍有未提交变更则保持 blocked，且不 reset/clean/stash；全部工作区变干净后自动 requeue 回 preflight，继续同一任务）。显式取消（`cancel_requested`）的 `worktree_not_clean` 任务不会被自动拉起。`daemon stop` 只停止调度：运行中的 Worker 保留项目锁并完成当前轮次。
 - **Worker**：每个活动任务一个独立进程，先取得项目/仓库文件锁再经 SQLite 比较更新领取任务（锁竞争时任务保持 queued 由 Daemon 重试），持有 Agent 进程组、任务 IPC（本地 socket 与轮次 token），经同一 Core 事务写执行端 SQLite。仓库锁键为该仓库 `git rev-parse --git-common-dir` 的绝对路径（相对结果相对仓库目录解析，不依赖 Worker 进程 cwd），因此独立仓库互不阻塞，同一仓库的主工作区与 linked worktree 共用一把锁；恢复时若存量任务记录里的 `common_dir` 仍是旧版相对 cwd 误解析的值（例如 `/.git`），Worker/上报核验会在 `git_dir` 未漂移时就地改写为正确绝对路径后再加锁。Worker 死亡后的处理走统一恢复决策表：依据持久记录判定 hold（worker 仍存活）、requeue（从核实阶段续接，含提交意图与 Git 实际提交的唯一匹配回收；部分仓库完成后继续提交阶段补齐上报）或 blocked（需人工核实）。轮次结束后若任务进程组在写入停止核验窗口内仍存活，Worker 以 `agent_processes_alive` 阻塞并记录 `pgid`；进程组退出后由 Daemon 自动重审，已持久化的提交报告在 `finalize` 中幂等复用，不二次提交。
 - **Loop**：正常轮次结束但漏报时，Worker 在同一原生会话内有限续接补报；每阶段连续自动补报最多 2 轮且共享阶段期限，人工 resume 授权新轮次并刷新期限，超限或真实失败转 blocked。自主循环（超出漏报补报的规划与重试）未实现。
@@ -71,7 +72,7 @@ Daemon 与 Worker 是独立进程；Loop 内嵌于 Worker，Adapter 接口与业
 
 ## 待验证和确定
 
-- Codex 已用当前英文提示词与 CLI 上报契约完成真实产品的单任务与无变更闭环验收，包括按当前代码调整方案实施细节、同步测试与文档、自测上报及同会话提交。六目标的单任务、同项目串行、漏报补报、无变更、查询/取消、崩溃恢复及当轮修正报告，通过脚本化替身驱动真实 daemon/Worker/SQLite/IPC 验证。OpenCode / Claude Code / Antigravity / ZCode / Cursor 的当前契约真实编码闭环仍需逐个补测；各 Adapter 的原生调用实测见 [外部 Agent 委派能力调研](agent-delegation-research/README.md)。跨设备 SSH 短请求转发已模拟验证，跨设备真实闭环未验收。
+- Codex 已用当前英文提示词与 CLI 上报契约完成真实产品的单任务与无变更闭环验收，包括按当前代码调整方案实施细节、同步测试与文档、自测上报及同会话提交。六目标的单任务、同项目串行、漏报补报、无变更、查询/取消、崩溃恢复及当轮修正报告，通过脚本化替身驱动真实 daemon/Worker/SQLite/IPC 验证。OpenCode / Claude Code / Antigravity / ZCode / Cursor 的当前契约真实编码闭环仍需逐个补测；各 Adapter 的原生调用实测见 [外部 Agent 委派能力调研](agent-delegation-research/README.md)。跨设备 HTTP 配对转发已经过本机回环双部署（真实监听、真实配对确认、真实委派闭环）与 CLI 双设备端到端验收；跨网络（非同一局域网）场景未验收。
 - 已验收目标版本基线之外（探测拒绝基线外版本）的升级验收，以及其他产品目标的接入验收。
 - 能否向桌面应用已有会话派活并接收结果；不能假设 CLI 与桌面端共享会话。
 - 崩溃恢复决策表（Worker/Agent 崩溃、漏报轮次、提交意图与 Git 实际提交的匹配回收）已实现并经单元与闭环测试验证；真实长时间运行与重叠工作区的恢复、互斥仍需实际验收。

@@ -57,7 +57,7 @@ ZCode 供应商目录、实时权益、任务选模与续接限制见 [供应商
 
 ## Snow 接入现状
 
-持久任务、项目串行调度、双阶段上报与恢复骨架已交付，Codex / OpenCode / Claude Code / Antigravity / ZCode / Cursor 六个 Adapter 已注册（现行契约见 [docs/design.md](../design.md)）；前五目标通过本机真实产品闭环验收，Cursor 以假 CLI 场景矩阵交付并完成 CLI/鉴权探针实测，真实登录编码闭环待补测。SSH 转发通过模拟测试检查，不要求真实远端环境。调研建议不是可用目标注册表；`delegate targets` 只列已经交付并通过接入验收且当前设备可用的实现。
+持久任务、项目串行调度、双阶段上报与恢复骨架已交付，Codex / OpenCode / Claude Code / Antigravity / ZCode / Cursor 六个 Adapter 已注册（现行契约见 [docs/design.md](../design.md)）；前五目标通过本机真实产品闭环验收，Cursor 以假 CLI 场景矩阵交付并完成 CLI/鉴权探针实测，真实登录编码闭环待补测。跨设备转发经局域网 HTTP 配对通道承载（本机回环双部署与 CLI 双设备端到端验收），不要求真实远端环境。调研建议不是可用目标注册表；`delegate targets` 只列已经交付并通过接入验收且当前设备可用的实现。
 
 Agent 通过 `task report` 上报 implemented/committed，Snow 再核验验证结果、Git 状态及写入停止；正常轮次结束但漏报时有限续接原会话补报。各报告的产品级 success/退出码、原生目标循环均不能代替这一契约。
 

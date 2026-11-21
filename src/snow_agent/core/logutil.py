@@ -1,7 +1,8 @@
 """Minimal diagnostics logging.
 
 Records carry only the correlation id, host alias, phase, duration and error
-code - never argv, stdin, business output or raw SSH diagnostics. Logging is
+code - never argv, stdin, business output, credentials or raw transport
+diagnostics. Logging is
 silent by default; set SNOW_AGENT_LOG_LEVEL=INFO/DEBUG to enable.
 """
 

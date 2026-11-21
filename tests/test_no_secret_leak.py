@@ -1,9 +1,11 @@
-"""Acceptance tests for credential and content hygiene (proposal §4, §8).
+"""Acceptance tests for credential and content hygiene.
 
 Markers planted in argv, stdin and business output may only reappear in the
 sanctioned result fields (stdout/stderr). Diagnostics logs carry correlation
-id, host alias, stage, duration and error code only; the configuration file
-stores no credentials and no command content.
+id, host alias, stage, duration and error code only; the caller's pairing
+credential lives solely in the owner-only configuration file and the callee's
+pairing store keeps only its hash — neither ever reaches an output, a log
+line or the browser-visible pairing surface.
 
 Log lines are captured at file-descriptor level (capfd) because the logging
 handler binds a stderr object created earlier in the process lifetime; fd
@@ -22,11 +24,13 @@ import pytest
 
 from snow_agent.cli import app as cli_app
 from snow_agent.cli.app import run_cli
+from snow_agent.core.config import ConfigStore
 
 ARGV_MARKER = "SECRET-MARKER-ARGV"
 STDIN_MARKER = "SECRET-MARKER-STDIN"
 STDOUT_MARKER = "SECRET-MARKER-STDOUT"
 STDERR_MARKER = "SECRET-MARKER-STDERR"
+TOKEN_MARKER = "SNOW-TEST-PAIRING-CREDENTIAL"
 
 
 class _LogBuffer:
@@ -91,19 +95,13 @@ def cli_json(capsys, *args: str) -> tuple[int, dict]:
 
 def test_markers_stay_inside_the_output_fields(
     snow_config: Path,
-    pyfake_bin: Path,
     log_capture,
     piped_stdin,
     capfd,
 ) -> None:
-    run_cli(["host", "add", "main", "--json", "--ssh", "fake-target"])
-    capfd.readouterr()
-
     code = run_cli(
         [
             "exec",
-            "--host",
-            "main",
             "--json",
             "--",
             "/bin/sh",
@@ -135,56 +133,45 @@ def test_markers_stay_inside_the_output_fields(
 
     # Positive control: exec events really were logged with allowed fields.
     assert any("exec_start" in line for line in log_lines)
-    assert any('"host": "main"' in line for line in log_lines)
 
 
 def test_failure_logs_carry_only_codes_not_command_content(
     snow_config: Path,
-    pyfake_bin: Path,
     log_capture,
     capfd,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    run_cli(["host", "add", "main", "--json", "--ssh", "fake-target"])
-    capfd.readouterr()
-    monkeypatch.setenv("SNOW_FAKE_SSH_MODE", "exit255")
-
-    code = run_cli(["exec", "--host", "main", "--json", "--", "echo", ARGV_MARKER])
+    code = run_cli(["exec", "--json", "--", f"no-such-{ARGV_MARKER}-binary"])
     captured = capfd.readouterr()
-    assert code == 2
+    assert code == 1
     payload = json.loads(captured.out)
-    assert payload["status"] == "unknown"
+    assert payload["status"] == "failed"
     assert ARGV_MARKER not in json.dumps(payload)
     assert ARGV_MARKER not in log_capture.text()
-    # The structured error stays generic; SSH stderr text is not trusted as
-    # evidence about the business command.
-    assert payload["error"]["code"] == "transport_failed"
+    # The structured error stays generic; it never echoes the business argv.
+    assert payload["error"]["code"] == "executable_not_found"
     assert ARGV_MARKER not in payload["error"]["message"]
-    assert "echo" not in payload["error"]["message"]
 
 
-def test_config_file_holds_only_declared_fields_and_no_secrets(
+def test_config_file_holds_only_declared_fields(
     snow_config: Path,
-    pyfake_bin: Path,
     capfd,
 ) -> None:
     run_cli(["init", "--json"])
-    run_cli(["host", "add", "main", "--json", "--ssh", "user@192.168.1.10"])
-    run_cli(["command", "add", "meishi", "--json", "--host", "main", "--bin", "meishi"])
+    ConfigStore().pair_host("main", "http://192.168.1.10:8801", "cred-xyz")
+    run_cli(["command", "add", "meishi", "--json", "--host", "local", "--bin", "meishi"])
     capfd.readouterr()
 
     raw = (snow_config / "config.json").read_text()
     document = json.loads(raw)
     assert set(document) == {"schema_version", "hosts", "commands"}
     for host in document["hosts"]:
-        assert set(host) == {"name", "transport", "ssh_destination"}
+        assert set(host) == {"name", "transport", "address", "token"}
     for command in document["commands"]:
         assert set(command) == {"name", "host", "bin", "cwd"}
 
     lowered = raw.lower()
     for forbidden in (
         "password",
-        "token",
         "secret",
         "private key",
         "begin openssh",
@@ -195,36 +182,45 @@ def test_config_file_holds_only_declared_fields_and_no_secrets(
         assert forbidden not in lowered
 
 
-def test_config_and_logs_never_hold_key_material(
+def test_pairing_credential_never_reaches_outputs_or_logs(
     snow_config: Path,
-    pyfake_bin: Path,
     log_capture,
     capfd,
-    tmp_path: Path,
 ) -> None:
-    key_marker = "SNOW-TEST-PRIVATE-KEY-MATERIAL"
-    key_file = tmp_path / "fake-private-key"
-    key_file.write_text(f"-----BEGIN OPENSSH PRIVATE KEY-----\n{key_marker}\n")
+    ConfigStore().pair_host("main", "http://192.168.1.10:8801", TOKEN_MARKER)
 
-    # Only the destination alias is registered; key paths never enter config.
-    run_cli(["host", "add", "main", "--json", "--ssh", "fake-target"])
-    capfd.readouterr()
-    raw = (snow_config / "config.json").read_text()
-    assert key_marker not in raw
-    assert "BEGIN OPENSSH" not in raw
-    assert str(key_file) not in raw
-    assert key_marker not in log_capture.text()
+    for args in (
+        ["host", "list", "--json"],
+        ["host", "show", "main", "--json"],
+        ["host", "list"],
+        ["host", "show", "main"],
+    ):
+        run_cli(args)
+    captured = capfd.readouterr()
+    assert TOKEN_MARKER not in captured.out
+    assert TOKEN_MARKER not in captured.err
+    assert TOKEN_MARKER not in log_capture.text()
+
+
+def test_callee_pairing_store_holds_hash_not_credential(
+    snow_config: Path,
+) -> None:
+    from snow_agent.core.pairing import PairingStore
+
+    store = PairingStore()
+    token = store.confirm("backup", "192.168.1.5")
+    # The marker-equivalent check: the plaintext credential itself is absent.
+    raw = (snow_config / "pairings.json").read_text()
+    assert token not in raw
+    assert "token" not in json.loads(raw)["pairings"][0]
 
 
 def test_log_lines_carry_only_whitelisted_fields(
     snow_config: Path,
-    pyfake_bin: Path,
     log_capture,
     capfd,
 ) -> None:
-    run_cli(["host", "add", "main", "--json", "--ssh", "fake-target"])
-    capfd.readouterr()
-    run_cli(["exec", "--host", "main", "--json", "--", "echo", STDOUT_MARKER])
+    run_cli(["exec", "--json", "--", "echo", STDOUT_MARKER])
     capfd.readouterr()
     log_lines = log_capture.lines()
     assert log_lines

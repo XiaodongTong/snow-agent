@@ -6,9 +6,9 @@
 
 `snow-agent` 是面向本地与跨设备场景的轻量级 Agent 协同与自动化编排工具（单一本地 CLI + 可选 Daemon；安装后 `snow` 与 `snow-agent` 为同一入口），旨在解决多设备与多 AI Agent 之间的能力调用、任务调度与协同委派问题：
 
-- **跨设备与本地命令执行**：支持备用机通过 SSH 调用主力机上已登录的业务 CLI（如 `meishi`），直接复用目标机用户的登录态与业务凭据，不复制私钥或业务令牌。
+- **跨设备协同与本地命令执行**：被调用方以 `daemon start --port` 在局域网监听并输出 `http://<ip>:<port>` 地址；调用方 `host pair` 发起配对、由被调用方本机浏览器确认后获得长期调用凭据。凭据与调用方 IP 绑定，任一不满足即拒绝；未配对请求得不到任何可用信息。两个方向各自独立配对、互不隐含授权。本地与跨设备的任意命令执行通道（原 SSH 方式）已移除：`exec` 与 `command` 只在本机执行，跨设备只开放委派与任务操作。
 - **可复用资源与自动化调度**：将目标设备（`host`）、可执行命令（`command`）与定时/事件任务（`job`）作为确定性资源管理，支持数据采集、确定性规则粗筛与后续动作编排。
-- **异步任务与跨 Agent 委派**：通过独立于单次调用生命周期的持久异步任务（`task`）管理长耗时执行与状态查询；跨 Agent 委派（`delegate`）把任务交给执行设备上的原生编码 Agent 持久执行，不预设固定主 Agent。`--workflow code-change`（默认）是代码变更闭环；`--workflow free` 只把提示词交给所选 Agent 运行，不要求干净工作区、不进入提交阶段、不创建 git commit。两种流程都覆盖已交付的全部目标。内置 Agent Loop（`agent`）已交付：models.yaml 模型配置（含多供应商 `providers` 段、models.dev 容错目录驱动的 TUI 首跑向导与非交互 `agent providers` / `agent setup --api-key-stdin`）+ 协议中立会话历史与工作区文件工具循环 + `agent chat` TUI（`/model` 按供应商分组选模型与思考强度，切换模型保留会话上下文）/ `agent run` 单轮执行；OpenAI 与 Anthropic 协议分别经官方 `openai` / `anthropic` SDK（共用单一 `httpx2` 传输栈）承载，思考强度参数按内置映射数据与 `models.yaml` 的 `thinking_params` 覆盖翻译。委派链路已交付 Codex / OpenCode / Claude Code / Antigravity / ZCode / Cursor 六目标的本机闭环（任务持久化、项目 FIFO、分阶段上报、Agent 自测与 CLI 受控提交，以及 free 模式的只委派）与跨设备 SSH 短请求转发；其他执行目标逐个验收接入。
+- **异步任务与跨 Agent 委派**：通过独立于单次调用生命周期的持久异步任务（`task`）管理长耗时执行与状态查询；跨 Agent 委派（`delegate`）把任务交给执行设备上的原生编码 Agent 持久执行，不预设固定主 Agent。`--workflow code-change`（默认）是代码变更闭环；`--workflow free` 只把提示词交给所选 Agent 运行，不要求干净工作区、不进入提交阶段、不创建 git commit。两种流程都覆盖已交付的全部目标。内置 Agent Loop（`agent`）已交付：models.yaml 模型配置（含多供应商 `providers` 段、models.dev 容错目录驱动的 TUI 首跑向导与非交互 `agent providers` / `agent setup --api-key-stdin`）+ 协议中立会话历史与工作区文件工具循环 + `agent chat` TUI（`/model` 按供应商分组选模型与思考强度，切换模型保留会话上下文）/ `agent run` 单轮执行；OpenAI 与 Anthropic 协议分别经官方 `openai` / `anthropic` SDK（共用单一 `httpx2` 传输栈）承载，思考强度参数按内置映射数据与 `models.yaml` 的 `thinking_params` 覆盖翻译。委派链路已交付 Codex / OpenCode / Claude Code / Antigravity / ZCode / Cursor 六目标的本机闭环（任务持久化、项目 FIFO、分阶段上报、Agent 自测与 CLI 受控提交，以及 free 模式的只委派）与跨设备 HTTP 配对短请求转发；其他执行目标逐个验收接入。
 - **AI Native 统一能力接口**：人类用户、外部 Agent 与内置 Agent 共用同一套能力定义与执行逻辑。任意外部 Agent 无需预置 Prompt，仅凭 CLI 逐级 `--help` 即可发现能力、查询状态、完成配置并根据结构化输出与错误提示自主处理；可选的 `skill` 命令可向已验证 Skill 目录的 Agent 写入薄的发现用 Skill，不安装也能完整使用。
 
 ### 整体架构
@@ -29,15 +29,15 @@ config / doctor Job Scheduler     Task Store / Worker
                     ▼
         执行与适配层（Execution Core）
   ├── LocalExecutor  → 本机 CLI / 进程
-  ├── SshExecutor    → OpenSSH → 远端 CLI / snow-agent _rpc
+  ├── Pairing Listener（daemon --port）→ HTTP 配对与委派 RPC（IP+凭据双重校验）
   └── Agent Adapter  → 目标外部 Agent 或会话（已交付六目标）
 ```
 
 - **统一能力与入口层**：同源维护命令用途、参数约束、结果 Schema、错误码、恢复建议与权限说明；CLI、stdio MCP 与内部调用复用同一核心实现，查看帮助离线可用且不依赖 Daemon。
-- **资源管理层（`host` / `command` 已交付，`config` / `doctor` 规划中）**：管理目标设备连接与可复用的本地/远端 CLI 入口，提供完整的增删改查与连通性/可执行性检查（`host test`、`command check`）。
-- **执行核心（Execution Core）**：统一接收 `ExecutionRequest`（`host`、`argv`、`cwd`、`stdin`、`timeout`）并返回 `ExecutionResult`；执行位置通过 `--host` 参数指定（默认 `local`），向调用层屏蔽本地执行与 SSH 跨机传输差异。
+- **资源管理层（`host` / `command` 已交付，`config` / `doctor` 规划中）**：`host` 管理配对设备（调用方 `pair/list/show/remove`，被调用方 `paired/unpair`）；`command` 管理本机可复用 CLI 入口（`command check` 做本机解析检查）。
+- **执行核心（Execution Core）**：统一接收 `ExecutionRequest`（`host`、`argv`、`cwd`、`stdin`、`timeout`）并返回 `ExecutionResult`。执行只在本机进行；非本机 `host`（含存量 SSH 记录）返回结构化引导（重新配对或改用委派），不再有跨机命令执行。
 - **编排与运行时（Task Daemon / Job Scheduler）**：Task Daemon 以单实例调度委派任务队列：恢复中断任务并按队列为每个可领取任务启动独立任务 Worker（Worker 持有项目/仓库锁与 Agent 进程组）；`daemon stop` 只停止调度，运行中的 Worker 完成当前轮次。Job Scheduler（`job` 的定时/事件触发与规则过滤）规划中。
-- **委派与适配层（Task Store / Worker / Agent Adapter）**：任务、轮次、回报、自测结论与提交记录持久化在执行端 SQLite（Task Store）；Worker 经 Adapter 驱动原生 Agent 会话（启动、观察、续接、取消）。`code-change` 按固定流程分阶段上报并由 CLI 当场校验上报及 Git 状态、受控提交；`free` 把提示词交给 Agent 运行，成功退出后结项，不创建 git commit。跨设备调用经 SSH 短请求转发到执行端 `snow-agent _rpc`。Router 与额度感知未实现，其他执行目标待逐个验收接入。
+- **委派与适配层（Task Store / Worker / Agent Adapter）**：任务、轮次、回报、自测结论与提交记录持久化在执行端 SQLite（Task Store）；Worker 经 Adapter 驱动原生 Agent 会话（启动、观察、续接、取消）。`code-change` 按固定流程分阶段上报并由 CLI 当场校验上报及 Git 状态、受控提交；`free` 把提示词交给 Agent 运行，成功退出后结项，不创建 git commit。跨设备调用经 HTTP 配对通道转发到执行端 daemon 的 `/v1/rpc`（凭据与来源 IP 双重校验，仅开放委派与任务操作）。Router 与额度感知未实现，其他执行目标待逐个验收接入。
 
 ## 2. 工程约束
 

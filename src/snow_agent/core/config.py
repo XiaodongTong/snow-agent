@@ -1,10 +1,16 @@
-"""User-level configuration: hosts and reusable commands.
+"""User-level configuration: paired devices and reusable commands.
 
 Stored as a single JSON document with ``schema_version``. Writes are atomic
 (temp file + fsync + rename) and serialised with an flock lock file, so
 concurrent processes never lose updates. The directory is kept owner-only
 (0700) and the config file 0600. ``SNOW_AGENT_CONFIG_DIR`` overrides the
 location (used by tests); the default is ``~/.snow-agent``.
+
+Schema 2 hosts are paired devices (``transport: http``) carrying the pairing
+address and the long-term calling credential. Schema 1 documents — written
+before pairing existed — still parse: their SSH records load as legacy
+``transport: ssh`` entries that never crash anything but guide the user to
+re-pair when used.
 """
 
 from __future__ import annotations
@@ -19,10 +25,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
+from urllib.parse import urlsplit
 
 from .errors import SnowError
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 CONFIG_FILENAME = "config.json"
 LOCK_FILENAME = "config.lock"
 CONFIG_DIR_ENV = "SNOW_AGENT_CONFIG_DIR"
@@ -36,17 +43,26 @@ T = TypeVar("T")
 
 @dataclass
 class HostConfig:
-    """One registered remote execution target."""
+    """One registered device: a pairing, or a legacy SSH record."""
 
     name: str
-    transport: str
-    ssh_destination: str
+    transport: str  # "http" (paired) or "ssh" (legacy, read-only compatibility)
+    address: str | None = None  # http://<ip>:<port> of the target's listener
+    token: str | None = None  # pairing credential; never rendered to output
+    ssh_destination: str | None = None
 
     def to_dict(self) -> dict[str, str]:
+        """The public view; the credential is deliberately absent."""
+        if self.transport == "http":
+            return {
+                "name": self.name,
+                "transport": self.transport,
+                "address": self.address or "",
+            }
         return {
             "name": self.name,
             "transport": self.transport,
-            "ssh_destination": self.ssh_destination,
+            "ssh_destination": self.ssh_destination or "",
         }
 
 
@@ -92,16 +108,27 @@ def validate_command_name(value: str) -> None:
     _reject_name("command", value)
 
 
-def validate_ssh_destination(value: str) -> None:
-    if not value or value.startswith("-") or re.search(r"\s", value) or _CONTROL_RE.search(value):
+def validate_pairing_address(address: str) -> str:
+    """Validate an ``http://<host>:<port>`` listener address; return it."""
+    problem = None
+    parts = urlsplit(address)
+    if parts.scheme != "http" or not parts.hostname:
+        problem = "it must look like http://192.168.1.10:8801"
+    elif parts.port is None:
+        problem = "it must carry an explicit port"
+    elif parts.path not in ("", "/") or parts.query or parts.fragment or parts.username:
+        problem = "it must be a bare origin without path, query or credentials"
+    if problem is not None:
         raise SnowError(
-            "invalid_ssh_destination",
-            f"Invalid SSH destination {value!r}.",
+            "invalid_pairing_address",
+            f"Invalid pairing address {address!r}: {problem}.",
             next_steps=(
-                "Use an SSH destination such as user@192.168.1.10 or an alias from ~/.ssh/config; "
-                "it must not be empty, start with '-' or contain whitespace.",
+                "Use the http://<ip>:<port> address the target device printed"
+                " when its daemon started.",
             ),
+            details={"address": address},
         )
+    return address
 
 
 def validate_bin(value: str) -> None:
@@ -160,11 +187,27 @@ class ConfigStore:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
 
+    @staticmethod
+    def _host_payload(host: HostConfig) -> dict[str, Any]:
+        """Full persistence form (includes the credential); unlike to_dict."""
+        if host.transport == "http":
+            return {
+                "name": host.name,
+                "transport": "http",
+                "address": host.address,
+                "token": host.token,
+            }
+        return {
+            "name": host.name,
+            "transport": "ssh",
+            "ssh_destination": host.ssh_destination,
+        }
+
     def _write(self, data: ConfigData) -> None:
         payload = json.dumps(
             {
                 "schema_version": SCHEMA_VERSION,
-                "hosts": [host.to_dict() for host in data.hosts],
+                "hosts": [self._host_payload(host) for host in data.hosts],
                 "commands": [cmd.to_dict() for cmd in data.commands],
             },
             indent=2,
@@ -191,6 +234,30 @@ class ConfigStore:
             except OSError:
                 pass
             raise
+
+    def _parse_host(self, raw_host: Any) -> HostConfig:
+        try:
+            transport = raw_host.get("transport", "ssh")
+            if transport == "http":
+                if not isinstance(raw_host.get("address"), str) or not isinstance(
+                    raw_host.get("token"), str
+                ):
+                    raise KeyError("address/token")
+                return HostConfig(
+                    name=raw_host["name"],
+                    transport="http",
+                    address=raw_host["address"],
+                    token=raw_host["token"],
+                )
+            if not isinstance(raw_host.get("ssh_destination"), str):
+                raise KeyError("ssh_destination")
+            return HostConfig(
+                name=raw_host["name"],
+                transport="ssh",
+                ssh_destination=raw_host["ssh_destination"],
+            )
+        except (KeyError, TypeError, AttributeError) as err:
+            raise self._corrupt("a host entry is malformed") from err
 
     def _parse(self, raw: bytes) -> ConfigData:
         try:
@@ -221,7 +288,7 @@ class ConfigStore:
                     "Run snow-agent from a build that supports this configuration schema.",
                 ),
             )
-        if version < SCHEMA_VERSION:
+        if version < 1:
             raise SnowError(
                 "config_corrupt",
                 f"The configuration uses unknown schema version {version}.",
@@ -231,16 +298,7 @@ class ConfigStore:
             )
         data = ConfigData(schema_version=version)
         for raw_host in self._typed_list(doc.get("hosts"), "hosts"):
-            try:
-                data.hosts.append(
-                    HostConfig(
-                        name=raw_host["name"],
-                        transport=raw_host.get("transport", "ssh"),
-                        ssh_destination=raw_host["ssh_destination"],
-                    )
-                )
-            except (KeyError, TypeError) as err:
-                raise self._corrupt("a host entry is malformed") from err
+            data.hosts.append(self._parse_host(raw_host))
         for raw_cmd in self._typed_list(doc.get("commands"), "commands"):
             try:
                 data.commands.append(
@@ -307,7 +365,10 @@ class ConfigStore:
                 "schema_version": SCHEMA_VERSION,
             }
 
-    def add_host(self, name: str, ssh_destination: str) -> dict[str, Any]:
+    def pair_host(
+        self, name: str, address: str, token: str, *, paired_ip: str | None = None
+    ) -> dict[str, Any]:
+        """Save (or replace) the paired device ``name`` with its credential."""
         validate_host_name(name)
         if name in RESERVED_HOST_NAMES:
             raise SnowError(
@@ -315,22 +376,22 @@ class ConfigStore:
                 "'local' is the built-in local execution target and cannot be registered.",
                 next_steps=("Choose another alias; 'local' always works without registration.",),
             )
-        validate_ssh_destination(ssh_destination)
+        validate_pairing_address(address)
+        if not token or _CONTROL_RE.search(token):
+            raise SnowError(
+                "invalid_arguments",
+                "The pairing credential is empty or malformed.",
+                next_steps=("Pair again with 'snow-agent host pair'.",),
+            )
 
         def op(data: ConfigData) -> dict[str, Any]:
-            if any(host.name == name for host in data.hosts):
-                raise SnowError(
-                    "host_already_exists",
-                    f"Host {name!r} already exists; the existing configuration was kept.",
-                    next_steps=(
-                        f"Inspect it with 'snow-agent host show {name}'.",
-                        f"Replace it with 'snow-agent host remove {name}'"
-                        " followed by 'snow-agent host add'.",
-                    ),
-                )
-            host = HostConfig(name=name, transport="ssh", ssh_destination=ssh_destination)
+            data.hosts = [host for host in data.hosts if host.name != name]
+            host = HostConfig(name=name, transport="http", address=address, token=token)
             data.hosts.append(host)
-            return host.to_dict()
+            view = host.to_dict()
+            if paired_ip is not None:
+                view["paired_ip"] = paired_ip
+            return view
 
         return self.mutate(op)
 
@@ -341,15 +402,17 @@ class ConfigStore:
             validate_cwd(cwd)
 
         def op(data: ConfigData) -> dict[str, Any]:
-            if host != "local" and not any(existing.name == host for existing in data.hosts):
+            if host != "local":
                 raise SnowError(
-                    "host_not_found",
-                    f"Host {host!r} is not registered; the command was not saved.",
+                    "remote_exec_unsupported",
+                    "Commands run on this device only; cross-device execution"
+                    " was removed with the SSH transport.",
                     next_steps=(
-                        "Run 'snow-agent host list' to see registered hosts.",
-                        "Register the host first with"
-                        " 'snow-agent host add <alias> --ssh DESTINATION'.",
+                        "Register local commands with --host local.",
+                        "For work on another device, delegate to it:"
+                        " 'snow-agent delegate submit --host <paired-name> ...'.",
                     ),
+                    details={"host": host},
                 )
             if any(cmd.name == name for cmd in data.commands):
                 raise SnowError(

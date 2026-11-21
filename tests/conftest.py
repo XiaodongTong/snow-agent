@@ -1,12 +1,5 @@
 """Shared acceptance-test fixtures.
 
-The fake ``ssh`` here is a small Python program that mimics the OpenSSH
-client's contract: options before ``--``, one destination, then one remote
-command string that a POSIX shell must parse. It can record the argv it
-received and drive precise stream/exit behaviours through the
-``SNOW_FAKE_SSH_MODE`` environment variable, so the real executor, wrapper
-protocol and control-record parser are exercised end to end without a network.
-
 ``argvdump`` is a test double for a "business" program: it writes its argv
 byte-exactly to a dump file (delimited by 0x1e/0x1f) and appends one line to a
 counter file per run, so tests can prove what the target received and how
@@ -25,119 +18,6 @@ import pytest
 ARG_DUMP_DELIM_START = b"\x1e"
 ARG_DUMP_DELIM_END = b"\x1f"
 ARG_DUMP_END = b"\x1e\x1fEND"
-
-PYFAKE_SSH = """\
-#!{python}
-import os, subprocess, sys, time
-
-mode = os.environ.get("SNOW_FAKE_SSH_MODE", "run")
-args_file = os.environ.get("SNOW_SSH_ARGS_FILE", "")
-args = sys.argv[1:]
-if args_file:
-    with open(args_file, "a", encoding="utf-8") as fh:
-        fh.write(repr(args) + "\\n")
-
-def split_target(argv):
-    for i, a in enumerate(argv):
-        if a == "--":
-            return argv[i + 1], argv[i + 2:]
-    return None, []
-
-dest, rest = split_target(args)
-cmd = rest[0] if rest else ""
-
-def run_target():
-    return subprocess.run(["/bin/sh", "-c", cmd])
-
-if mode == "run":
-    if not cmd:
-        sys.exit(255)
-    sys.exit(run_target().returncode)
-elif mode == "polluted":
-    # Simulates remote startup scripts printing to stdout before the target.
-    sys.stdout.write("startup-noise\\n")
-    sys.stdout.flush()
-    if not cmd:
-        sys.exit(255)
-    sys.exit(run_target().returncode)
-elif mode == "exit255":
-    sys.exit(255)
-elif mode == "run255":
-    if cmd:
-        run_target()
-    sys.exit(255)
-elif mode == "partial":
-    sys.stdout.write("partial-out")
-    sys.stdout.flush()
-    sys.stderr.write("partial-err")
-    sys.stderr.flush()
-    sys.exit(255)
-elif mode == "record_then_hang":
-    if cmd:
-        run_target()
-    sys.stderr.flush()
-    sys.stdout.flush()
-    time.sleep(60)
-    sys.exit(0)
-elif mode == "run_then_hang_silent":
-    # Runs the target for real (side effects happen) but swallows stderr, so
-    # the executor never sees an exit record; used to prove no replay.
-    if cmd:
-        subprocess.run(["/bin/sh", "-c", cmd], stderr=subprocess.DEVNULL)
-    time.sleep(60)
-    sys.exit(0)
-elif mode == "splitrec":
-    if not cmd:
-        sys.exit(255)
-    proc = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True)
-    data = proc.stderr
-    for byte in data:
-        sys.stderr.buffer.write(bytes([byte]))
-        sys.stderr.buffer.flush()
-        time.sleep(0.002)
-    sys.stdout.buffer.write(proc.stdout)
-    sys.stdout.buffer.flush()
-    sys.exit(proc.returncode)
-elif mode == "hostkeyfail":
-    sys.stderr.write("Host key verification failed.\\r\\n")
-    sys.stderr.flush()
-    sys.exit(255)
-elif mode == "authfail":
-    sys.stderr.write("user@host: Permission denied (publickey).\\r\\n")
-    sys.stderr.flush()
-    sys.exit(255)
-elif mode == "drop_first_response":
-    # First invocation runs the target for real but swallows every byte, so
-    # the caller sees a session that ended without any result record even
-    # though the remote side may already have persisted the effect. Later
-    # invocations run normally; SNOW_FAKE_SSH_CALLS counts invocations.
-    counter = os.environ.get("SNOW_FAKE_SSH_CALLS", "")
-    calls = 0
-    if counter:
-        try:
-            with open(counter, encoding="utf-8") as fh:
-                calls = int(fh.read().strip() or "0")
-        except (OSError, ValueError):
-            calls = 0
-    calls += 1
-    if counter:
-        with open(counter, "w", encoding="utf-8") as fh:
-            fh.write(str(calls))
-    if calls == 1:
-        if cmd:
-            subprocess.run(
-                ["/bin/sh", "-c", cmd],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        sys.exit(0)
-    sys.exit(run_target().returncode)
-elif mode == "hang":
-    time.sleep(60)
-    sys.exit(0)
-else:
-    sys.exit(255)
-"""
 
 ARGV_DUMP = """\
 #!{python}
@@ -507,23 +387,6 @@ def fake_codex_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return bin_dir
 
 
-@pytest.fixture
-def pyfake_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Install the Python fake ssh first on PATH; return its bin directory."""
-    bin_dir = tmp_path / "pyfake-bin"
-    install_executable(bin_dir, "ssh", PYFAKE_SSH.format(python=sys.executable))
-    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
-    return bin_dir
-
-
-@pytest.fixture
-def args_spy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """File the fake ssh appends one repr(argv) line to per invocation."""
-    spy = tmp_path / "ssh-args-spy.txt"
-    monkeypatch.setenv("SNOW_SSH_ARGS_FILE", str(spy))
-    return spy
-
-
 def make_argvdump(tmp_path: Path, counter: Path | None = None) -> Path:
     """Create the argv-dumping target program and return its path."""
     return install_executable(
@@ -545,17 +408,6 @@ def read_counter(counter: Path) -> int:
     if not counter.exists():
         return 0
     return len([line for line in counter.read_text().splitlines() if line])
-
-
-def run_ssh_argv_spy(spy: Path) -> list[list[str]]:
-    """All recorded fake-ssh argv lists, in invocation order."""
-    if not spy.exists():
-        return []
-    return [
-        eval(line, {"__builtins__": {}}, {})  # noqa: S307 - test-controlled file
-        for line in spy.read_text().splitlines()
-        if line.strip()
-    ]
 
 
 # ---- delegation harness: fake jsonl agents (opencode / claude / agy / zcode) ----

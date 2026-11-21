@@ -3,7 +3,6 @@ transport RPC and CLI wiring (no daemon, no agent)."""
 
 from __future__ import annotations
 
-import io
 import json
 import subprocess
 import sys
@@ -548,61 +547,59 @@ def test_targets_probe_unknown_agent() -> None:
 
 
 def test_rpc_submit_requires_daemon(snow_config: Path, fake_codex_bin: Path) -> None:
-    response = task_transport.serve_rpc(
-        stdin=io.StringIO(
-            json.dumps(
-                {
-                    "schema_version": 1,
-                    "op": "submit",
-                    "request_id": "req-1",
-                    "params": {"cwd": "/definitely/missing", "agent": "codex", "task_text": "x"},
-                }
-            )
-        ),
-        stdout=io.StringIO(),
+    response = task_transport.dispatch_rpc_request(
+        {
+            "schema_version": 1,
+            "op": "submit",
+            "request_id": "req-1",
+            "params": {"cwd": "/definitely/missing", "agent": "codex", "task_text": "x"},
+        },
+        allowed_ops=task_transport.REMOTE_OPS,
     )
     assert response["ok"] is False
     assert response["error"]["code"] == "daemon_not_running"
 
 
 def test_rpc_invalid_request() -> None:
-    response = task_transport.serve_rpc(
-        stdin=io.StringIO("not json"), stdout=io.StringIO()
+    response = task_transport.dispatch_rpc_request(
+        "not json", allowed_ops=task_transport.REMOTE_OPS
     )
     assert response["ok"] is False
     assert response["error"]["code"] == "rpc_request_invalid"
 
 
-def test_remote_call_over_fake_ssh(
+def test_remote_call_over_paired_listener(
     snow_config: Path,
-    tmp_path: Path,
-    pyfake_bin: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    fake_codex_bin: Path,
 ) -> None:
-    """Remote routing end to end over the loopback fake ssh (no real network).
-
-    The fake ssh executes the remote command through a real /bin/sh, so the
-    wrapper's `command -v snow-agent` needs a shim that re-enters this
-    interpreter.
-    """
-    import os
-    import stat
+    """Remote routing end to end over a real loopback pairing (no fake shims)."""
+    import urllib.request
 
     from snow_agent.core.config import ConfigStore
+    from snow_agent.core.pairing import PAIRING_HEADER, initiate_pairing, poll_pairing
+    from snow_agent.runtime.pairing_server import start_listener
 
-    shim_dir = tmp_path / "cli-shim"
-    shim_dir.mkdir()
-    shim = shim_dir / "snow-agent"
-    shim.write_text(
-        f"#!{sys.executable}\nfrom snow_agent.entrypoints.cli import main\n"
-        "import sys\nsys.exit(main(sys.argv[1:]))\n",
-        encoding="utf-8",
-    )
-    shim.chmod(stat.S_IRWXU)
-    monkeypatch.setenv("PATH", f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '')}")
-    ConfigStore().add_host("main", "user@mainhost.test")
-    response = task_transport.remote_call("main", "targets", {}, request_id="req-targets")
-    assert response["targets"][0]["agent"] == "codex"
+    httpd = start_listener(0)
+    try:
+        address = f"http://127.0.0.1:{httpd.server_address[1]}"
+        reply = initiate_pairing(address, "caller")
+        request = urllib.request.Request(
+            f"{address}/pair/{reply['pairing_code']}/confirm",
+            data=b"",
+            method="POST",
+            headers={PAIRING_HEADER: "1"},
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            assert response.status == 200
+        token = poll_pairing(address, reply["pairing_code"])["token"]
+        ConfigStore().pair_host("main", address, token, paired_ip="127.0.0.1")
+        response = task_transport.remote_call(
+            "main", "targets", {}, request_id="req-targets"
+        )
+        assert response["targets"][0]["agent"] == "codex"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
 
 
 # ---- CLI wiring ------------------------------------------------------------------------
@@ -613,7 +610,7 @@ def test_cli_declared_commands_help(snow_config: Path, capsys: pytest.CaptureFix
         ("delegate",), ("delegate", "submit"), ("delegate", "targets"),
         ("task",), ("task", "list"), ("task", "show"), ("task", "cancel"),
         ("task", "resume"), ("task", "report"), ("daemon",), ("daemon", "start"),
-        ("daemon", "stop"), ("daemon", "status"), ("_rpc",),
+        ("daemon", "stop"), ("daemon", "status"),
     ):
         assert run_cli([*path, "--help"]) == 0
         capsys.readouterr()

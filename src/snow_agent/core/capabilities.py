@@ -118,13 +118,15 @@ def _leaf(**kwargs) -> CommandDecl:
 
 ROOT = CommandDecl(
     path=(),
-    summary="Cross-device command execution and agent orchestration.",
+    summary="Cross-device agent orchestration over LAN pairings.",
     usage="snow-agent COMMAND [SUBCOMMAND] [OPTIONS] [-- TARGET ARGV...]",
     details=(
-        "Snow registers target devices and reusable commands, then runs one-shot or "
-        "reusable commands locally or over SSH with the target user's existing login "
-        "state. Every command has layered help and a machine-readable result; no "
-        "daemon, network or login is needed to read help."
+        "Snow pairs devices on the local network and delegates development"
+        " work to native coding agents. One-shot and reusable commands run on"
+        " this device only; a paired device serves delegation and task"
+        " operations and nothing else. Every command has layered help and a"
+        " machine-readable result; no daemon, network or login is needed to"
+        " read help."
     ),
     options=(
         _flag("--help", "Show help for the current command level.", alias="-h"),
@@ -139,23 +141,27 @@ ROOT = CommandDecl(
         ),
     ),
     examples=(
-        "snow-agent host add main --ssh user@192.168.1.10",
-        "snow-agent host test main",
-        "snow-agent exec --host main -- meishi unread",
+        "snow-agent daemon start --port 8801",
+        "snow-agent host pair http://192.168.1.10:8801 main",
+        "snow-agent delegate submit --host main --cwd /workspace/repo --agent codex"
+        " --file plan.md",
     ),
     extra=(
         "QUICK PATH",
-        "  snow-agent host add main --ssh user@192.168.1.10   # register the target device",
-        "  snow-agent host test main                          # verify connection and execution",
-        "  snow-agent exec --host main -- meishi unread       # run once on the target",
-        "  For a CLI used repeatedly, register it: command add -> command check -> command run.",
+        "  snow-agent daemon start --port 8801                  # on the device to call;",
+        "                                                        # it prints http://<ip>:8801",
+        "  snow-agent host pair http://192.168.1.10:8801 main   # on the calling device;",
+        "                                                        # confirm in the target's browser",
+        "  snow-agent delegate submit --host main --cwd /repo --agent codex --file plan.md",
+        "  Pairings are per-direction and serve delegation/task operations only;",
+        "  'exec' and 'command' run on this device.",
         "",
         "PLANNED (declared in the architecture, not available in this build)",
         f"  {' '.join(PLANNED_COMMANDS)}",
         "  Invoking a planned command returns a structured not_available error.",
     ),
     next_steps=(
-        "Run 'snow-agent COMMAND --help' for any command, e.g. 'snow-agent host add --help'.",
+        "Run 'snow-agent COMMAND --help' for any command, e.g. 'snow-agent host pair --help'.",
         "Run 'snow-agent help COMMAND --format json' for the machine-readable contract.",
     ),
 )
@@ -214,7 +220,7 @@ INIT = _leaf(
         "Creates ~/.snow-agent/config.json (override the directory with"
         " SNOW_AGENT_CONFIG_DIR), owner-only."
     ),
-    next_steps=("snow-agent host add main --ssh user@192.168.1.10",),
+    next_steps=("snow-agent host pair http://<target-ip>:<port> main",),
 )
 
 SKILL = _leaf(
@@ -364,189 +370,227 @@ UPGRADE = _leaf(
 
 HOST = CommandDecl(
     path=("host",),
-    summary="Manage target devices and SSH connections.",
+    summary="Manage devices paired over the local network.",
     usage="snow-agent host SUBCOMMAND [OPTIONS]",
     details=(
-        "A host is a named SSH destination. Authentication reuses standard SSH config, "
-        "keys and agent; snow-agent stores no private keys or business tokens."
+        "A device becomes callable when its daemon listens on a port"
+        " ('daemon start --port') and its owner confirms a pairing in its"
+        " browser. 'pair' is the caller's side; 'paired' and 'unpair' are the"
+        " callee's side. Each direction pairs independently: pairing with a"
+        " device never lets it call you back."
     ),
 )
 
-HOST_ADD = _leaf(
-    path=("host", "add"),
-    summary="Register a target device reachable over SSH.",
-    usage="snow-agent host add NAME --ssh SSH_DESTINATION",
+HOST_PAIR = _leaf(
+    path=("host", "pair"),
+    summary="Pair with a listening device after its owner confirms.",
+    usage="snow-agent host pair ADDRESS NAME [--timeout DURATION]",
     details=(
-        "Registers only the name and destination; connection is not attempted. The "
-        "destination may be an SSH config alias or user@host; port, key and jump host "
-        "settings are resolved from your SSH configuration."
+        "ADDRESS is the http://<ip>:<port> the target device printed when its"
+        " daemon started. The command creates a one-time pairing code and"
+        " prints a confirmation link on stderr — open it in a browser ON the"
+        " target device; other devices cannot complete the pairing. The"
+        " command then blocks until the owner confirms, the code expires or"
+        " the timeout passes. On confirmation the pairing credential is"
+        " stored under NAME and the previous record with that name is"
+        " replaced. The link contains no long-term credential; browser"
+        " history cannot call anything. The caller IP is captured"
+        " automatically from the connection and is the only IP the"
+        " credential later works from."
     ),
     arguments=(
+        ArgDecl(name="ADDRESS", help="Target listener address, e.g. http://192.168.1.10:8801."),
         ArgDecl(name="NAME", help="Local alias for the device (letters, digits, '.', '_', '-')."),
     ),
     options=(
         _value(
-            "--ssh",
-            "SSH_DESTINATION",
-            "SSH destination, e.g. user@192.168.1.10 or an ~/.ssh/config alias.",
-            required=True,
+            "--timeout",
+            "DURATION",
+            "How long to wait for confirmation, e.g. 30s, 5m or bare seconds"
+            " (default: 10m).",
+            default="10m",
         ),
     ),
     examples=(
-        "snow-agent host add main --ssh user@192.168.1.10",
-        "snow-agent host add main --ssh main-mac",
+        "snow-agent host pair http://192.168.1.10:8801 main",
+        "snow-agent host pair http://192.168.1.10:8801 main --timeout 2m --json",
     ),
     output=(
-        "stdout: confirmation;"
-        " --json: {schema_version, ok, host:{name, transport, ssh_destination}}."
+        "stderr: the pairing link while waiting; stdout after the wait:"
+        " confirmation with the paired IP. --json: {schema_version, ok,"
+        " host:{name, transport, address, paired_ip}, status}."
     ),
     errors=(
-        ("host_already_exists", "A host with this name exists; nothing was overwritten."),
         ("invalid_host_name", "The name is empty or uses invalid characters."),
-        (
-            "invalid_ssh_destination",
-            "The destination is empty, starts with '-' or contains whitespace.",
-        ),
-        ("reserved_host_name", "'local' is the built-in local target and cannot be registered."),
+        ("invalid_pairing_address", "The address is not a bare http://<host>:<port> origin."),
+        ("pairing_unreachable", "No pairing endpoint answered at the address."),
+        ("pairing_denied", "The owner denied the pairing on the target device."),
+        ("pairing_expired", "The pairing code expired before confirmation."),
+        ("pairing_timeout", "The pairing was not confirmed before --timeout."),
+        ("pairing_busy", "Too many pairings are already waiting on the target."),
         (
             "config_version_too_new",
             "The configuration was written by a newer schema; it is not modified.",
         ),
     ),
-    next_steps=("snow-agent host test main", "snow-agent exec --host main -- COMMAND [ARGS...]"),
-    side_effects="Writes the host entry to the user-level configuration file.",
+    next_steps=(
+        "snow-agent delegate submit --host NAME --cwd PATH --agent AGENT --file PLAN.md",
+        "snow-agent task list --host NAME",
+    ),
+    side_effects=(
+        "Contacts the target's daemon over the LAN and, on confirmation,"
+        " writes the pairing (address and credential) to the user-level"
+        " configuration file."
+    ),
 )
 
 HOST_LIST = _leaf(
     path=("host", "list"),
-    summary="List registered target devices.",
+    summary="List registered devices.",
     usage="snow-agent host list",
     examples=("snow-agent host list", "snow-agent host list --json"),
     output=(
-        "stdout: one line per host;"
-        " --json: {schema_version, ok, hosts:[{name, transport, ssh_destination}]}."
+        "stdout: one line per device; --json: {schema_version, ok,"
+        " hosts:[{name, transport, address} or {name, transport,"
+        " ssh_destination}]}. Legacy SSH records are listed with a re-pair"
+        " hint."
     ),
     side_effects="None.",
-    next_steps=("snow-agent host show NAME", "snow-agent host test NAME"),
+    next_steps=("snow-agent host show NAME", "snow-agent host pair ADDRESS NAME"),
 )
 
 HOST_SHOW = _leaf(
     path=("host", "show"),
-    summary="Show one registered target device.",
+    summary="Show one registered device.",
     usage="snow-agent host show NAME",
-    arguments=(ArgDecl(name="NAME", help="Registered host alias."),),
+    arguments=(ArgDecl(name="NAME", help="Registered device alias."),),
     examples=("snow-agent host show main",),
     output=(
-        "stdout: host fields;"
-        " --json: {schema_version, ok, host:{name, transport, ssh_destination}}."
-    ),
-    errors=(("host_not_found", "No host with this name is registered."),),
-    side_effects="None.",
-    next_steps=("snow-agent host test main",),
-)
-
-HOST_TEST = _leaf(
-    path=("host", "test"),
-    summary="Check connection, authentication and the target execution environment.",
-    usage="snow-agent host test NAME",
-    details=(
-        "Runs no business commands. Checks: connection with non-interactive "
-        "authentication (BatchMode), availability of /bin/sh, basic execution through "
-        "the snow-agent entry, and whether remote startup scripts pollute stdout. "
-        "Success says nothing about any business CLI's login state; verify that with "
-        "the CLI's own non-interactive commands."
-    ),
-    arguments=(ArgDecl(name="NAME", help="Registered host alias."),),
-    examples=("snow-agent host test main", "snow-agent host test main --json"),
-    output=(
-        "stdout: one result per check plus an overall status; --json: {schema_version, ok, host, "
-        "status, checks:[{name, result, detail}], error, next_steps}."
+        "stdout: device fields; --json: {schema_version, ok, host:{name,"
+        " transport, address} or {name, transport, ssh_destination}}. The"
+        " pairing credential is never shown."
     ),
     errors=(
-        ("host_not_found", "No host with this name is registered."),
-        (
-            "transport_failed",
-            "The SSH session ended without a result record; see the report for recovery steps.",
-        ),
+        ("host_not_found", "No device with this name is registered."),
     ),
-    side_effects="Opens SSH connections to the target and runs only snow-agent's own probes.",
-    next_steps=(
-        "snow-agent exec --host main -- COMMAND [ARGS...]",
-        "snow-agent command add NAME --host main --bin EXECUTABLE",
-    ),
+    side_effects="None.",
+    next_steps=("snow-agent host pair ADDRESS NAME",),
 )
 
 HOST_REMOVE = _leaf(
     path=("host", "remove"),
-    summary="Remove a registered target device.",
+    summary="Remove a registered device.",
     usage="snow-agent host remove NAME",
-    arguments=(ArgDecl(name="NAME", help="Registered host alias."),),
+    arguments=(ArgDecl(name="NAME", help="Registered device alias."),),
     examples=("snow-agent host remove main",),
     output="stdout: confirmation; --json: {schema_version, ok, removed}.",
     errors=(
-        ("host_not_found", "No host with this name is registered."),
+        ("host_not_found", "No device with this name is registered."),
         (
             "host_in_use",
-            "Registered commands still reference this host; the reference list is returned.",
+            "Registered commands still reference this device; the reference list is returned.",
         ),
         (
             "config_version_too_new",
             "The configuration was written by a newer schema; it is not modified.",
         ),
     ),
-    side_effects="Deletes the host entry from the user-level configuration file.",
+    side_effects="Deletes the device entry from the user-level configuration file.",
     next_steps=("snow-agent host list",),
+)
+
+HOST_PAIRED = _leaf(
+    path=("host", "paired"),
+    summary="List devices whose calls this machine accepts.",
+    usage="snow-agent host paired",
+    details=(
+        "The callee's view: every confirmed pairing names the caller and the"
+        " whitelisted IP. Pairings survive daemon restarts; a daemon must be"
+        " listening again ('daemon start --port') for any of them to call."
+    ),
+    examples=("snow-agent host paired", "snow-agent host paired --json"),
+    output=(
+        "stdout: one line per pairing; --json: {schema_version, ok,"
+        " pairings:[{name, ip, paired_at}]}."
+    ),
+    side_effects="None.",
+    next_steps=("snow-agent host unpair NAME", "snow-agent daemon status"),
+)
+
+HOST_UNPAIR = _leaf(
+    path=("host", "unpair"),
+    summary="Revoke one device's pairing; its next call is rejected.",
+    usage="snow-agent host unpair NAME",
+    details=(
+        "Removes the pairing immediately; no restart is needed. The calling"
+        " device keeps its stored record and learns of the revocation from"
+        " the rejection on its next call."
+    ),
+    arguments=(ArgDecl(name="NAME", help="Name the caller chose at pairing."),),
+    examples=("snow-agent host unpair backup",),
+    output="stdout: confirmation; --json: {schema_version, ok, removed}.",
+    errors=(
+        ("pairing_not_found", "No device paired under this name on this machine."),
+        ("pairing_store_corrupt", "The pairing store is unreadable; repair or remove it."),
+    ),
+    side_effects="Deletes the pairing from this machine's pairing store.",
+    next_steps=("snow-agent host paired",),
 )
 
 COMMAND = CommandDecl(
     path=("command",),
-    summary="Register reusable local or remote CLI entry points.",
+    summary="Register reusable local CLI entry points.",
     usage="snow-agent command SUBCOMMAND [OPTIONS]",
     details=(
         "A command is a named executable configuration (name, host, bin, optional cwd). "
         "It is a reuse config, not a sandbox and not a proxy; it does not shadow any "
-        "native program and stores no business credentials."
+        "native program and stores no business credentials. Commands execute on this"
+        " device only; cross-device work goes through delegation."
     ),
 )
 
 COMMAND_ADD = _leaf(
     path=("command", "add"),
-    summary="Register a reusable executable on a host.",
-    usage="snow-agent command add NAME --host HOST --bin EXECUTABLE",
+    summary="Register a reusable executable on this device.",
+    usage="snow-agent command add NAME [--host local] --bin EXECUTABLE",
     details=(
-        "Only saves and validates the configuration. BIN may be a name found via the "
-        "target's SSH session PATH or an absolute path. Optional --cwd is an absolute "
-        "path on the target host. Business login state is not verified here."
+        "Only saves and validates the configuration. BIN may be a name found"
+        " on PATH or an absolute path. Optional --cwd is an absolute path."
+        " Business login state is not verified here."
     ),
     arguments=(ArgDecl(name="NAME", help="Local alias for the command."),),
     options=(
         _value(
-            "--host", "HOST", "Registered host alias, or the built-in 'local'.", default="local"
+            "--host", "HOST", "Execution host; only the built-in 'local' is accepted.",
+            default="local",
         ),
         _value(
             "--bin",
             "EXECUTABLE",
-            "Executable name or absolute path on the target host.",
+            "Executable name or absolute path on this device.",
             required=True,
         ),
-        _value("--cwd", "PATH", "Working directory on the target host (absolute path)."),
+        _value("--cwd", "PATH", "Working directory on this device (absolute path)."),
     ),
     examples=(
-        "snow-agent command add meishi --host main --bin /opt/homebrew/bin/meishi",
         "snow-agent command add git --host local --bin git",
+        "snow-agent command add meishi --host local --bin /opt/homebrew/bin/meishi",
     ),
     output=(
         "stdout: confirmation; --json: {schema_version, ok, command:{name, host, bin, cwd}}."
     ),
     errors=(
         ("command_already_exists", "A command with this name exists; nothing was overwritten."),
-        ("host_not_found", "The referenced host is not registered."),
+        (
+            "remote_exec_unsupported",
+            "A host other than 'local' was given; commands run on this device only.",
+        ),
         ("invalid_command_name", "The name is empty or uses invalid characters."),
         (
             "invalid_bin",
             "The executable value is empty, starts with '-' or contains control characters.",
         ),
-        ("invalid_cwd", "The working directory is not an absolute path on the target host."),
+        ("invalid_cwd", "The working directory is not an absolute path."),
         (
             "config_version_too_new",
             "The configuration was written by a newer schema; it is not modified.",
@@ -583,14 +627,16 @@ COMMAND_SHOW = _leaf(
 
 COMMAND_CHECK = _leaf(
     path=("command", "check"),
-    summary="Verify that a registered executable can be resolved on its host.",
+    summary="Verify that a registered executable can be resolved on this device.",
     usage="snow-agent command check NAME",
     details=(
-        "Checks path resolution and executability on the target host in the configured "
-        "working directory. It does not start the program and never sends --version, "
-        "--help or other parameters; launch verification is done with 'command run' "
-        "using parameters the CLI itself supports. Success says nothing about business "
-        "login state."
+        "Checks path resolution and executability in the configured working"
+        " directory on this device. It does not start the program and never"
+        " sends --version, --help or other parameters; launch verification"
+        " is done with 'command run' using parameters the CLI itself"
+        " supports. Success says nothing about business login state. A"
+        " command still pointing at another device reports the structured"
+        " re-pair or delegation guidance."
     ),
     arguments=(ArgDecl(name="NAME", help="Registered command alias."),),
     examples=("snow-agent command check meishi", "snow-agent command check meishi --json"),
@@ -602,30 +648,36 @@ COMMAND_CHECK = _leaf(
         ("command_not_found", "No command with this name is registered."),
         (
             "cwd_not_found",
-            "For local execution, the configured --cwd does not exist on the local machine.",
+            "The configured --cwd does not exist on this machine.",
         ),
         (
-            "remote_cwd_unavailable",
-            "The configured working directory is not available on the target.",
+            "remote_executable_not_found",
+            "The executable could not be resolved on this device.",
         ),
-        ("remote_executable_not_found", "The executable could not be resolved on the target."),
+        (
+            "remote_exec_unsupported",
+            "The command points at a paired device; commands run locally only.",
+        ),
+        (
+            "ssh_transport_removed",
+            "The command points at a legacy SSH record and guides re-pairing.",
+        ),
     ),
-    side_effects="Opens an SSH connection and runs only snow-agent's own resolution probe.",
+    side_effects="Runs only snow-agent's own resolution probe on this device.",
     next_steps=(
         "snow-agent command run NAME -- --help",
-        "snow-agent command add NAME --host HOST --bin /absolute/path",
+        "snow-agent command add NAME --host local --bin /absolute/path",
     ),
 )
 
 COMMAND_RUN = _leaf(
     path=("command", "run"),
-    summary="Run a registered executable on its host.",
+    summary="Run a registered executable on this device.",
     usage="snow-agent command run NAME [--timeout DURATION] -- ARGS...",
     details=(
-        "Runs the registered BIN on the registered host, passing everything after '--' "
+        "Runs the registered BIN locally, passing everything after '--' "
         "verbatim as arguments. No shell interpretation; use 'sh -c' explicitly when a "
-        "shell is needed (it executes with the target account's permissions). The "
-        "registered --cwd applies when configured."
+        "shell is needed. The registered --cwd applies when configured."
     ),
     arguments=(ArgDecl(name="NAME", help="Registered command alias."),),
     options=(_value("--timeout", "DURATION", "Total timeout, e.g. 30s, 5m or bare seconds."),),
@@ -645,13 +697,19 @@ COMMAND_RUN = _leaf(
         ("invalid_arguments", "The target command is empty or contains NUL bytes."),
         (
             "cwd_not_found",
-            "For local execution, the --cwd does not exist on the execution host.",
+            "The --cwd does not exist on this machine.",
+        ),
+        (
+            "remote_exec_unsupported",
+            "The command points at another device; commands run locally only.",
+        ),
+        (
+            "ssh_transport_removed",
+            "The command points at a legacy SSH record and guides re-pairing.",
         ),
         ("timeout", "The command exceeded the total timeout; the outcome is unknown."),
     ),
-    side_effects=(
-        "Executes the target program on the configured host with the SSH user's permissions."
-    ),
+    side_effects="Executes the target program on this device with the current user's permissions.",
     next_steps=("snow-agent command check NAME",),
 )
 
@@ -675,32 +733,24 @@ COMMAND_REMOVE = _leaf(
 
 EXEC = _leaf(
     path=("exec",),
-    summary="Run a one-shot command locally or on a registered host.",
-    usage="snow-agent exec [--host HOST] [--cwd PATH] [--timeout DURATION] -- COMMAND [ARGS...]",
+    summary="Run a one-shot command on this device.",
+    usage="snow-agent exec [--cwd PATH] [--timeout DURATION] -- COMMAND [ARGS...]",
     details=(
-        "Defaults to local execution; --host selects a registered device. Everything "
-        "after '--' is the target argv and is passed verbatim without shell "
-        "interpretation; use 'sh -c' explicitly when a shell is needed (it executes "
-        "with the target account's permissions). --cwd is always a path on the "
-        "execution host, not on the calling machine. stdin is forwarded when stdin is "
-        "a pipe or file; a terminal stdin is replaced with immediate EOF because no "
-        "PTY is allocated."
+        "Execution is local-only; cross-device command execution was removed"
+        " with the SSH transport. A pairing serves delegation and task"
+        " operations, not arbitrary commands. Everything after '--' is the"
+        " target argv and is passed verbatim without shell interpretation;"
+        " use 'sh -c' explicitly when a shell is needed. --cwd is a local"
+        " path. stdin is forwarded when stdin is a pipe or file; a terminal"
+        " stdin is replaced with immediate EOF because no PTY is allocated."
     ),
     options=(
-        _value(
-            "--host", "HOST", "Registered host alias, or the built-in 'local'.", default="local"
-        ),
-        _value(
-            "--cwd",
-            "PATH",
-            "Working directory on the execution host (absolute path for remote hosts).",
-        ),
+        _value("--cwd", "PATH", "Working directory on this device (absolute path)."),
         _value("--timeout", "DURATION", "Total timeout, e.g. 30s, 5m or bare seconds."),
     ),
     examples=(
         "snow-agent exec -- git status",
-        "snow-agent exec --host main -- meishi unread",
-        "snow-agent exec --host main --cwd /workspace/repo --timeout 30s --json -- git status",
+        "snow-agent exec --cwd /workspace/repo --timeout 30s --json -- git status",
     ),
     output=(
         "stdout: target stdout (text mode) or one result object (--json);"
@@ -710,27 +760,19 @@ EXEC = _leaf(
         " stdout_truncated, stderr_truncated, output_complete, duration_ms, error."
     ),
     errors=(
-        ("host_not_found", "The requested host is not registered."),
         ("invalid_arguments", "No target command after '--' or NUL bytes in arguments."),
-        ("invalid_cwd", "For remote execution --cwd must be an absolute path on the target host."),
         (
             "cwd_not_found",
-            "For local execution, the --cwd does not exist on the execution host.",
+            "The --cwd does not exist on this machine.",
         ),
-        ("remote_cwd_unavailable", "The target reported the working directory as unavailable."),
-        ("remote_executable_not_found", "The target could not find or execute the program."),
         (
-            "transport_failed",
-            "The SSH session ended without a result record; the outcome is unknown.",
+            "timeout",
+            "The command exceeded the total timeout; the outcome is unknown.",
         ),
-        ("timeout", "The command exceeded the total timeout; the outcome is unknown."),
     ),
-    side_effects=(
-        "Executes the target program locally or on the target host with that user's permissions."
-    ),
+    side_effects="Executes the target program on this device with the current user's permissions.",
     next_steps=(
-        "snow-agent host test main",
-        "snow-agent command add NAME --host main --bin EXECUTABLE",
+        "snow-agent command add NAME --host local --bin EXECUTABLE",
     ),
 )
 
@@ -791,7 +833,7 @@ DELEGATE_SUBMIT = _leaf(
         _value("--file", "FILE", "Read the plan text from this local file."),
         _value("--task", "TEXT", "Inline plan text (mutually exclusive with --file)."),
         _value(
-            "--host", "HOST", "Execution device: 'local' or a registered host.", default="local"
+            "--host", "HOST", "Execution device: 'local' or a paired device.", default="local"
         ),
         _value(
             "--workflow",
@@ -850,6 +892,22 @@ DELEGATE_SUBMIT = _leaf(
     errors=(
         ("daemon_not_running", "The task daemon on the execution device is not running."),
         (
+            "daemon_unreachable",
+            "The paired device's daemon could not be reached at its address.",
+        ),
+        (
+            "pairing_ip_changed",
+            "The calling device's IP changed since pairing; pair again.",
+        ),
+        (
+            "pairing_rejected",
+            "The paired device no longer serves this pairing; pair again.",
+        ),
+        (
+            "ssh_transport_removed",
+            "The host is a legacy SSH record and guides re-pairing.",
+        ),
+        (
             "unsupported_workflow",
             "Workflow must be code-change or free.",
         ),
@@ -892,7 +950,7 @@ DELEGATE_TARGETS = _leaf(
     ),
     options=(
         _value(
-            "--host", "HOST", "Execution device: 'local' or a registered host.", default="local"
+            "--host", "HOST", "Execution device: 'local' or a paired device.", default="local"
         ),
     ),
     examples=("snow-agent delegate targets", "snow-agent delegate targets --host main --json"),
@@ -926,7 +984,7 @@ DELEGATE_MODELS = _leaf(
             required=True,
         ),
         _value(
-            "--host", "HOST", "Execution device: 'local' or a registered host.", default="local"
+            "--host", "HOST", "Execution device: 'local' or a paired device.", default="local"
         ),
     ),
     examples=(
@@ -980,7 +1038,7 @@ TASK_LIST = _leaf(
     ),
     options=(
         _value(
-            "--host", "HOST", "Execution device: 'local' or a registered host.", default="local"
+            "--host", "HOST", "Execution device: 'local' or a paired device.", default="local"
         ),
         _value("--cwd", "PATH", "Project root on the execution host to filter by."),
     ),
@@ -1003,7 +1061,7 @@ TASK_SHOW = _leaf(
     arguments=(ArgDecl(name="TASK_ID", help="Task id returned by delegate submit."),),
     options=(
         _value(
-            "--host", "HOST", "Execution device: 'local' or a registered host.", default="local"
+            "--host", "HOST", "Execution device: 'local' or a paired device.", default="local"
         ),
     ),
     examples=("snow-agent task show t-0000000000000000 --json",),
@@ -1030,7 +1088,7 @@ TASK_CANCEL = _leaf(
     arguments=(ArgDecl(name="TASK_ID", help="Task id."),),
     options=(
         _value(
-            "--host", "HOST", "Execution device: 'local' or a registered host.", default="local"
+            "--host", "HOST", "Execution device: 'local' or a paired device.", default="local"
         ),
     ),
     examples=("snow-agent task cancel t-0000000000000000",),
@@ -1065,7 +1123,7 @@ TASK_RESUME = _leaf(
     arguments=(ArgDecl(name="TASK_ID", help="Task id."),),
     options=(
         _value(
-            "--host", "HOST", "Execution device: 'local' or a registered host.", default="local"
+            "--host", "HOST", "Execution device: 'local' or a paired device.", default="local"
         ),
     ),
     examples=("snow-agent task resume t-0000000000000000",),
@@ -1166,18 +1224,48 @@ DAEMON = CommandDecl(
 
 DAEMON_START = _leaf(
     path=("daemon", "start"),
-    summary="Start the task daemon (single instance).",
-    usage="snow-agent daemon start",
+    summary="Start the task daemon, optionally listening for paired devices.",
+    usage="snow-agent daemon start [--port PORT]",
     details=(
         "Starts the scheduler in the background and returns once it is ready."
         " Already running is reported as such. The daemon recovers interrupted"
-        " tasks on start."
+        " tasks on start. With --port it also listens on the local network"
+        " for pairing and paired delegation calls, and prints every usable"
+        " http://<ip>:<port> address (all of this device's LAN addresses)."
+        " Without --port it serves this device only. Stopping the daemon"
+        " stops serving; established pairings persist and work again after"
+        " the next 'daemon start --port'."
     ),
-    examples=("snow-agent daemon start",),
-    output="stdout: pid and started state; --json: {schema_version, ok, started, pid}.",
-    errors=(("daemon_start_failed", "The daemon process did not become ready."),),
-    side_effects="Runs a background scheduler process on this device.",
-    next_steps=("snow-agent daemon status", "snow-agent delegate submit ..."),
+    options=(
+        _value(
+            "--port",
+            "PORT",
+            "LAN port to listen on, e.g. 8801; omit to serve this device only.",
+        ),
+    ),
+    examples=(
+        "snow-agent daemon start",
+        "snow-agent daemon start --port 8801",
+        "snow-agent daemon start --port 8801 --json",
+    ),
+    output=(
+        "stdout: pid and started state, plus the listening addresses with"
+        " --port; --json: {schema_version, ok, started, pid, listening,"
+        " port, addresses}."
+    ),
+    errors=(
+        ("daemon_start_failed", "The daemon process did not become ready."),
+        ("daemon_port_in_use", "The requested port is not available on this machine."),
+    ),
+    side_effects=(
+        "Runs a background scheduler process on this device; with --port it"
+        " accepts pairing and paired delegation calls from the local network."
+    ),
+    next_steps=(
+        "snow-agent daemon status",
+        "snow-agent delegate submit ...",
+        "On the calling device: snow-agent host pair http://<this-ip>:<port> NAME",
+    ),
 )
 
 DAEMON_STOP = _leaf(
@@ -1604,28 +1692,12 @@ AGENT_RUN = _leaf(
     next_steps=("snow-agent agent chat",),
 )
 
-RPC_INTERNAL = _leaf(
-    path=("_rpc",),
-    summary="Internal RPC endpoint for delegation transport over SSH.",
-    usage="snow-agent _rpc [--json]",
-    details=(
-        "Reads one JSON request (schema_version 1) from stdin, executes it"
-        " against the local core and prints one JSON response. Used by"
-        " 'delegate/task ... --host' through the SSH execution layer; callers"
-        " do not need to invoke it directly."
-    ),
-    examples=(),  # internal entry; no caller examples
-    output="stdout: exactly one JSON response object.",
-    errors=(("rpc_request_invalid", "The request is not a valid RPC request."),),
-    side_effects="Executes the requested delegation operation locally.",
-)
-
 HOST = CommandDecl(
     path=("host",),
     summary=HOST.summary,
     usage=HOST.usage,
     details=HOST.details,
-    subcommands=(HOST_ADD, HOST_LIST, HOST_SHOW, HOST_TEST, HOST_REMOVE),
+    subcommands=(HOST_PAIR, HOST_LIST, HOST_SHOW, HOST_REMOVE, HOST_PAIRED, HOST_UNPAIR),
 )
 
 COMMAND = CommandDecl(
@@ -1696,7 +1768,6 @@ ROOT = CommandDecl(
         TASK,
         DAEMON,
         AGENT,
-        RPC_INTERNAL,
     ),
 )
 

@@ -1,13 +1,13 @@
 # snow-agent 使用指南
 
-snow-agent 在本地或已注册的 SSH 设备上执行命令，复用目标机用户的登录态；跨设备时把开发方案提交给项目所在设备的原生编码 Agent（Codex / OpenCode / Claude Code / Antigravity CLI / ZCode / Cursor）持久执行：同项目任务串行排队，Agent 独立实现并自测，通过 CLI 受控提交 Git。内置 Agent Loop（`agent` 命令组）直接与配置的模型对话并驱动工作区文件工具，无需 daemon。
+snow-agent 在本机执行一次性与可复用命令；跨设备协同走局域网 HTTP 配对：被调用方 `daemon start --port` 监听，调用方 `host pair` 配对并经被调用方本机浏览器确认后，把开发方案提交给项目所在设备的原生编码 Agent（Codex / OpenCode / Claude Code / Antigravity CLI / ZCode / Cursor）持久执行：同项目任务串行排队，Agent 独立实现并自测，通过 CLI 受控提交 Git。配对只开放委派与任务操作，不开放任意命令的远程执行。内置 Agent Loop（`agent` 命令组）直接与配置的模型对话并驱动工作区文件工具，无需 daemon。
 
 所有命令都有离线分层 `--help`，`--json` 输出机器可读结果。本指南按工作流展开：先跑通命令，再看字段和错误处理。
 
 ## 通用约定
 
 - **命令名**：安装后 `snow` 与 `snow-agent` 指向同一 CLI（帮助与示例统一写 `snow-agent`，可互换）。
-- **帮助**：任何层级 `--help`，如 `snow-agent host add --help`；加 `--json` 输出机器可读的能力对象（`snow-agent host add --help --json`）。帮助离线可用。
+- **帮助**：任何层级 `--help`，如 `snow-agent host pair --help`；加 `--json` 输出机器可读的能力对象（`snow-agent host pair --help --json`）。帮助离线可用。
 - **结构化结果**：子命令支持 `--json`（放在子命令路径后），stdout 输出恰好一个 JSON 对象，成功为 `{"schema_version":1,"ok":true,...}`，失败为 `{"schema_version":1,"ok":false,"error":{"code","message","next_steps"}}`。
 - **退出码**：确认的业务退出码原样保留；Snow 自身失败为 1；超时或中断等结果不确定为 2。
 - **配置**：存储在 `~/.snow-agent/`（目录 0700、文件 0600），可用环境变量 `SNOW_AGENT_CONFIG_DIR` 指定其他位置。
@@ -29,18 +29,24 @@ snow upgrade --check --json
 - 安装成功后当前进程仍是旧版本，需要新开一条命令。daemon 正在运行时，先 `daemon stop` 再 `daemon start`，调度器才会用新代码；已经在跑的 Worker 会把当前轮次跑完。
 - `--json` 成功对象包含 `version`、`latest_version`、`installed_version`、`update_available`、`updated`、`installer`、`can_upgrade`、`blocker`、`checked_only`、`restart_required`、`daemon_running`、`next_steps`。有新版本但不能自动替换时，`--check` 仍成功退出，`can_upgrade` 为 false，`blocker` 为 `upgrade_editable`、`upgrade_unmanaged`、`upgrade_ephemeral`、`upgrade_not_installed` 或 `upgrade_tool_missing`。
 
-## 初始化与目标设备
+## 初始化与设备配对
 
 ```bash
 snow-agent init                                    # 创建用户级配置（已存在则跳过）
-snow-agent host add main --ssh user@192.168.1.10   # 注册 SSH 目标（认证沿用标准 SSH 配置）
-snow-agent host test main                          # 检查连接、非交互认证与目标执行环境
-snow-agent host list                               # 已注册设备
+snow-agent daemon start --port 8801                # 被调用方：局域网监听，输出 http://<ip>:8801
+snow-agent host pair http://192.168.1.10:8801 main # 调用方：发起配对，阻塞等待确认
+snow-agent host list                               # 已配对设备
 snow-agent host show main                          # 单个设备详情
-snow-agent host remove main                        # 删除（仍被 command 引用时拒绝）
+snow-agent host remove main                        # 删除调用方记录（仍被 command 引用时拒绝）
+snow-agent host paired                             # 被调用方：查看允许调用本机的设备
+snow-agent host unpair main                        # 被调用方：解除配对，立即生效
 ```
 
-`host test` 只跑 snow-agent 自身的探测，不执行业务命令；通过不代表业务 CLI 已登录，业务登录态用该 CLI 自己的非交互命令确认。
+配对流程：调用方 `host pair ADDRESS NAME` 先向被调用方 daemon 申请一次性配对码（10 分钟有效），把确认链接输出到 stderr；用户到**被调用方本机**浏览器打开链接，核对调用方名称与将加白的 IP 后确认。确认后调用方获得长期调用凭据（与发起配对时的来源 IP 绑定）并保存到本机配置。链接只含一次性配对码，不含长期凭据；配对码使用一次即失效。同一名称重新配对会替换原有配对关系。
+
+访问规则：每次调用必须同时满足"来源 IP 在配对白名单内"与"携带该配对的有效凭据"；调用方 IP 变化后调用失败并提示重新配对（`pairing_ip_changed`）；未配对请求得到统一的 404，不暴露任何信息。配对关系持久保存，daemon 重启后无需重新配对；`daemon stop` 后停止对外服务。两个方向各自独立配对，单向配对不隐含反向授权。本期使用明文 HTTP。
+
+存量配置中的 SSH 主机记录不会导致命令崩溃：`host list/show` 照常显示（标注已移除），经 `--host` 使用时返回 `ssh_transport_removed` 并引导改为在目标设备启动监听并重新配对。
 
 ## 可选：向各 Agent 安装 snow Skill
 
@@ -75,20 +81,20 @@ Installed snow Skill into 6 agent(s):
 
 ## 一次性执行与可复用命令
 
+`exec` 与 `command` 只在本机执行（跨设备任意命令执行已随 SSH 方式移除）：
+
 ```bash
-# 本地执行，无需任何配置
+# 本地执行，无需任何配置；-- 后面的 argv 原样传递，不走 shell
 snow-agent exec -- git status
+snow-agent exec --cwd /workspace/repo --timeout 30s --json -- git status
 
-# 在目标设备执行（--cwd 是目标机上的路径；-- 后面的 argv 原样传递，不走 shell）
-snow-agent exec --host main --cwd /workspace/repo --timeout 30s --json -- git status
-
-# 反复调用的 CLI 注册后复用
-snow-agent command add meishi --host main --bin /opt/homebrew/bin/meishi
-snow-agent command check meishi                    # 只做解析与可执行性检查
+# 反复调用的 CLI 注册后复用（--host 只接受 local）
+snow-agent command add meishi --host local --bin /opt/homebrew/bin/meishi
+snow-agent command check meishi                    # 只做本机解析与可执行性检查
 snow-agent command run meishi -- unread            # 按注册配置执行
 ```
 
-文本模式下远端输出实时转发到本地 stdout/stderr；`--json` 时 stdout 只有一个结果对象（含 exit_code、stdout/stderr、truncation 标记与 error）。
+`--json` 时 stdout 只有一个结果对象（含 exit_code、stdout/stderr、truncation 标记与 error）。跨设备工作改用委派：`delegate submit --host <paired-name>`。
 
 ## 委派：把开发方案交给原生 Agent 持久执行
 
@@ -102,6 +108,8 @@ snow-agent command run meishi -- unread            # 按注册配置执行
 snow-agent daemon start      # 后台单实例调度器；已运行则原样报告
 snow-agent delegate targets  # 列出当前设备可用的委派目标
 ```
+
+需要被其他设备调用时，用 `snow-agent daemon start --port 8801` 启动监听：daemon 会列出本机全部局域网地址（如 `http://192.168.1.10:8801`）供调用方配对；不带 `--port` 时只服务本机。
 
 `delegate targets` 只列出已交付且探测通过的目标；不可用时给出 `unavailable_reason`（如未安装、版本不在已验证基线、未登录），不需要额外诊断命令。已交付目标为 `codex`、`opencode`、`claude-code`、`antigravity`、`zcode`、`cursor`，探测要求与差异：
 
@@ -157,7 +165,8 @@ snow-agent delegate submit --host main --cwd /workspace/repo --agent codex \
   - `free`：只委派。把 `--task` 或 `--file` 的提示词交给所选 Agent 并运行。不要求干净工作区，不进入提交阶段，不创建 git commit。提示词若要求写出报告文件，该文件是调用方要的产物，不是 Snow 受控提交。
   - 其他值返回 `unsupported_workflow`。
 - `--idempotency-key` 在执行端去重：同键同输入返回原任务，同键不同输入返回 `idempotency_conflict`。跨设备重试（连接断开、响应丢失）自动复用同一请求标识，不会创建第二个任务。
-- 提交成功立即返回 `task_id`；执行设备没启动 daemon 时返回 `daemon_not_running` 并提示先 `daemon start`。
+- 提交成功立即返回 `task_id`；执行设备没启动 daemon 时返回 `daemon_not_running` 并提示先 `daemon start`；配对地址不可达时返回 `daemon_unreachable`。
+- 配对连接只开放委派与任务操作：`delegate submit`、`delegate targets`、`task list/show/cancel/resume`。`delegate models` 只在本机查询（跨设备调用返回 `rpc_op_not_allowed`）；幂等键去重、断线重试不产生第二个任务、daemon 未运行的结构化提示等语义与之前一致。
 
 #### 模型选模（--provider / --model / --reasoning / --fast）
 
@@ -242,12 +251,13 @@ snow-agent task resume t-...    # 核实事实（进程/上报/Git）后从确�
 ## Daemon 管理
 
 ```bash
-snow-agent daemon start     # 启动（单实例；已在运行则原样报告 pid）
-snow-agent daemon status    # 运行状态、各状态任务计数与活动任务
-snow-agent daemon stop      # 停止调度；运行中的任务 Worker 继续完成当前轮次
+snow-agent daemon start               # 启动（单实例；已在运行则原样报告 pid）
+snow-agent daemon start --port 8801   # 同时监听局域网供配对与跨设备委派
+snow-agent daemon status              # 运行状态、监听端口与地址、任务计数
+snow-agent daemon stop                # 停止调度与监听；运行中的任务 Worker 继续完成当前轮次
 ```
 
-Daemon 重启自动恢复中断任务（依据 SQLite 中的持久记录核实进程、上报与 Git 状态），不重复执行或提交。诊断日志位于配置目录 `logs/`（`daemon.log`、`worker-<task_id>.log`），只记录阶段转换与调度事件。
+`--port` 启动后 daemon 输出全部可用地址（本机多个局域网地址时全部列出）；端口被占用返回 `daemon_port_in_use`。Daemon 重启自动恢复中断任务（依据 SQLite 中的持久记录核实进程、上报与 Git 状态），不重复执行或提交；已建立的配对关系持久保存，重启后无需重新配对（需以相同端口再次 `--port` 启动）。诊断日志位于配置目录 `logs/`（`daemon.log`、`worker-<task_id>.log`），只记录阶段转换与调度事件，不含方案正文、凭据或令牌。
 
 ## 常见错误与处理
 
@@ -256,13 +266,18 @@ Daemon 重启自动恢复中断任务（依据 SQLite 中的持久记录核实�
 | `daemon_not_running` | 提交时执行设备未运行 daemon | 在执行设备 `snow-agent daemon start` |
 | `unsupported_workflow` | `--workflow` 不是 `code-change` 或 `free` | 使用二者之一；省略则是 `code-change` |
 | `idempotency_conflict` | 幂等键复用但输入不同 | 一个逻辑提交一个键；取回原任务用原输入 |
-| `host_not_found` | `--host` 未注册 | `snow-agent host list` 检查后注册 |
+| `host_not_found` | `--host` 未注册 | `snow-agent host list` 检查后用 `host pair` 配对 |
+| `daemon_unreachable` | 配对地址上没有 daemon 在监听（未启动、端口变化或网络不通） | 在目标设备 `daemon status` 确认以配对时的端口监听；地址变化时重新 `host pair` |
+| `pairing_ip_changed` | 调用方 IP 变化，凭据与配对 IP 不符 | 重新 `host pair` 并在目标设备确认 |
+| `pairing_rejected` | 目标设备已解除配对 | 重新 `host pair` 并在目标设备确认 |
+| `pairing_unreachable` / `pairing_timeout` / `pairing_expired` / `pairing_denied` | 配对发起失败、等待确认超时、配对码过期或被拒绝 | 按提示重试；确认须在目标设备本机浏览器完成 |
+| `ssh_transport_removed` | 使用了存量 SSH 主机记录 | 在目标设备 `daemon start --port` 监听并重新 `host pair` |
+| `remote_exec_unsupported` | 对配对设备执行 exec/command | 跨设备只用委派与任务操作；命令在本机执行 |
 | `task_not_found` | 任务 ID 不存在 | `snow-agent task list` 查 ID |
 | `invalid_task_state` | 对 completed/cancelled 任务 cancel/resume | 用 `task show` 查看终态结果 |
 | `resume_not_ready` | 核实未通过（如 Agent 进程仍存活，或 `worktree_not_clean` 的工作区仍脏） | 按 error 详情处理后再 resume；工作区变干净时 daemon 也会自动继续未取消的 `worktree_not_clean` 任务 |
 | `worktree_not_clean` | preflight 发现受管仓库（含嵌套仓库）有未提交变更 | 自行 commit 或 stash。Snow 不 reset/clean/stash，任务保持 blocked 而不是 cancelled。全部工作区变干净后 daemon 自动继续，也可 `task resume`。已因此记成 cancelled 的 preflight 任务，干净后用 `task resume` 续接 |
-| `transport_failed` | SSH 会话中断，结果未知 | 相同幂等键/请求重试即可，执行端状态不被破坏 |
-| `timeout` | 同步 exec 超时 | 到执行设备上确认命令是否仍在运行 |
+| `timeout` | 同步 exec 超时 | 确认命令是否仍在运行 |
 
 每个错误都带 `next_steps` 建议；`--json` 模式下结构化返回，适合外部 Agent 自行恢复。
 
@@ -410,4 +425,4 @@ agent 命令组的错误码：
 
 ## 规划中的命令
 
-`job`（定时/事件调度）、`config`、`doctor`、`mcp` 已在命令树声明但未实现，调用返回结构化 `not_available`。`_rpc` 是委派 SSH 传输的内部入口，不面向日常调用。
+`job`（定时/事件调度）、`config`、`doctor`、`mcp` 已在命令树声明但未实现，调用返回结构化 `not_available`。
