@@ -50,7 +50,7 @@ snow-agent host unpair main                        # 被调用方：解除配对
 
 ## 可选：向各 Agent 安装 snow Skill
 
-会加载 Skills 的调用方往往不知道 snow-agent 的存在。`skill` 写入一份极薄的发现用 Skill（名字 `snow`）：说明可用 snow-agent 委派其他 Agent，列出明确的 `--agent` 取值，并引导去各命令 `--help` 自学具体调用。不安装也能完整使用 CLI。固定正文在包内 [`src/snow_agent/skills/snow/SKILL.md`](../src/snow_agent/skills/snow/SKILL.md)（可人工 review）；安装时只替换其中的动态占位符（已交付委派目标列表）。
+会加载 Skills 的调用方往往不知道 snow-agent 的存在。`skill` 安装发现用 Skill（名字 `snow`），列出支持的 `--agent` 取值，并引导调用方通过各命令的 `--help` 使用委派。方案文件独立描述需求、约束和验收，目标 Agent、模型与工作流在提交时指定。CLI 可以直接使用。安装时只替换 [Skill 模板](../src/snow_agent/skills/snow/SKILL.md) 中的委派目标占位符。
 
 ```bash
 snow-agent skill                         # 安装到全部六个已交付目标（五个文件）
