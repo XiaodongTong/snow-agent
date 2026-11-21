@@ -16,22 +16,31 @@ async function nativeExport(root, name) {
   throw new Error(`ZCode Desktop does not export ${name}`);
 }
 
-export function startModels(envelope, now) {
+export function startModels(envelope, now, catalogIds = []) {
   if (envelope.success === false || ![0, 200].includes(envelope.code ?? 0)) return null;
   const plans = (envelope.data?.plans ?? []).filter(p =>
     p.status?.toLowerCase() === 'active' &&
     (!p.ends_at || Number(p.ends_at) > now) &&
     (!p.plan_id && !p.name || /start[- ]plan/i.test(`${p.plan_id} ${p.name}`)));
   if (!plans.length) return [];
+  // Balance capabilities are lowercase ("model:glm-5.3-flash") while the
+  // native catalog ids are mixed-case ("GLM-5.3-Flash"); align every parsed
+  // id onto the catalog case-insensitively, and treat a show_name that maps
+  // onto a catalog id as a compatible model source.
+  const catalog = new Map(catalogIds.map(id => [id.toLowerCase(), id]));
+  const resolve = raw => catalog.get(String(raw).toLowerCase()) ?? String(raw);
   const ids = new Set();
   for (const balance of envelope.data?.balances ?? []) {
     const associated = plans.filter(p => balance.user_plan_id && p.user_plan_id ?
       p.user_plan_id === balance.user_plan_id : p.plan_id === balance.plan_id);
     if (!associated.length) continue;
     for (const cap of balance.capabilities ?? []) {
-      if (cap.toLowerCase().startsWith('model:')) ids.add(cap.slice(6));
+      if (cap.toLowerCase().startsWith('model:')) ids.add(resolve(cap.slice(6)));
     }
-    if (!balance.capabilities?.length && balance.show_name) ids.add(balance.show_name);
+    if (!balance.capabilities?.length && balance.show_name) ids.add(resolve(balance.show_name));
+    else if (balance.show_name && catalog.has(String(balance.show_name).toLowerCase())) {
+      ids.add(resolve(balance.show_name));
+    }
   }
   return [...ids];
 }
@@ -74,22 +83,46 @@ async function main() {
     const defaultSelection = personal.config.defaultModelSelection;
     let selection;
     let key;
+    // The headless CLI enforces client request signing on z.ai endpoints, and
+    // its credential parser only accepts project-access JWTs (<id>.<secret> or
+    // token_use=project_access); the three-part account JWT is rejected before
+    // any request ("invalid-config"). The task therefore sends the account JWT
+    // as the Authorization header — the CLI never overrides an existing
+    // Authorization header — and keeps a project-access token in access.apiKey
+    // purely to satisfy the signing handshake. Both stay in the 0600 private
+    // provider config; nothing is printed.
+    let signingKey;
     let startStatus = pinned?.start_status || 'not_checked';
     const endpoint = settings.zcodeEndpointOrigin || 'https://zcode.z.ai';
+    const templateId = family === 'bigmodel' ? 'bigmodel-api' : 'zai-api';
+    const template = builtin.config.providerConfigRules.templateRules.find(r => r.templateId === templateId);
+    const templateModels = template?.config.builtinModelIds || [];
     if (!pinned || pinned.plan === 'start-plan') {
       let models;
       try {
         const envelope = await request(`${endpoint}/api/v1/zcode-plan/billing/balance?app_version=${encodeURIComponent(appVersion)}`,
           { headers: { Authorization: `Bearer ${jwt}` } });
-        models = startModels(envelope, envelope.data?.server_time ?? Date.now() / 1000);
+        models = startModels(envelope, envelope.data?.server_time ?? Date.now() / 1000, templateModels);
         startStatus = models === null ? 'query_failed' : models.length ? 'available' : 'unavailable';
       } catch { startStatus = 'query_failed'; }
       if (models?.length && jwt) {
         const model = pinned?.model || (models.includes('GLM-5.3-Flash') ? 'GLM-5.3-Flash' : models[0]);
         if (models.includes(model)) {
-          selection = { family, plan: 'start-plan', source_provider: `account:${family}-start-plan`,
-            provider: `snow-${family}-start-plan`, model, reasoning: pinned?.reasoning || 'high' };
-          key = jwt;
+          let signing;
+          try {
+            const client = new Client({ locationStore: store, request });
+            signing = await client.resolve({ origin: family === 'bigmodel' ? 'https://bigmodel.cn' : 'https://chat.z.ai',
+              family, loginToken: await store.load(`oauth:${family}:access_token`), accountId });
+          } catch { signing = null; }
+          // Without a signing credential the CLI rejects the generated
+          // configuration before any request; leave the round to the
+          // connected Coding Plan instead.
+          if (signing?.token) {
+            selection = { family, plan: 'start-plan', source_provider: `account:${family}-start-plan`,
+              provider: `snow-${family}-start-plan`, model, reasoning: pinned?.reasoning || 'high' };
+            key = jwt;
+            signingKey = signing.token;
+          }
         }
       }
       if (pinned && !selection) throw new Error('The task Start Plan is no longer available');
@@ -114,9 +147,6 @@ async function main() {
         reasoning: pinned?.reasoning || defaultSelection?.options?.reasoningLevel || 'high' };
     }
     selection.start_status = startStatus;
-    const templateId = family === 'bigmodel' ? 'bigmodel-api' : 'zai-api';
-    const template = builtin.config.providerConfigRules.templateRules.find(r => r.templateId === templateId);
-    const templateModels = template?.config.builtinModelIds || [];
     if (!templateModels.includes(selection.model)) throw new Error('The task model is not in the native catalog');
     const accountProvider = builtin.config.providerConfigRules.providerRules.find(
       rule => rule.providerId === selection.source_provider);
@@ -127,15 +157,17 @@ async function main() {
       providerConfigRules: { providerRules: [{ providerId: selection.provider,
         templateId, providerName: 'Snow ZCode account',
         config: { group: 'standard-personal', personalModelIds: [], modelOrder: [selection.model],
-          access: { type: 'api-key', apiKey: key },
-          api: accountProvider.config.api } }] },
+          access: { type: 'api-key', apiKey: signingKey ?? key },
+          api: signingKey ? { ...accountProvider.config.api, headers: { Authorization: `Bearer ${key}` } }
+            : accountProvider.config.api } }] },
       modelConfigRules: { providerModelRules: modelRules, manualProviderModelRules: [] },
       defaultModelSelection: { providerId: selection.provider, modelId: selection.model,
         options: { reasoningLevel: selection.reasoning } } } };
     const file = path.join(privateDir, 'provider_config.json');
     await fs.writeFile(file, JSON.stringify(config), { mode: 0o600 });
     await fs.writeFile(pinnedFile, JSON.stringify(selection), { mode: 0o600 });
-    console.log(JSON.stringify({ directory: privateDir, personal: file, selection, start_status: startStatus }));
+    console.log(JSON.stringify({ directory: privateDir, personal: file, selection, start_status: startStatus,
+      app_version: appVersion }));
   } catch (error) {
     await fs.rm(privateDir, { recursive: true, force: true });
     // Native failures may contain request material; never print their raw messages.

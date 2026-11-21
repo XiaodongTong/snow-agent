@@ -13,6 +13,7 @@
 1. **首跑全链路**:TTY 判定 → 首跑向导启动 → 目录加载(真实 `load_catalog`)→ 供应商列表 → 凭据页(目录预填 base URL)→ 端点模型发现(真实 `discover_models`)→ 保存 models.yaml(真实 `save_provider`)→ 重载配置进入会话画面;并断言磁盘上 models.yaml 的内容与目录元数据(reasoning 选项)贯通。
 2. **目录不可达错误路径**:错误码与 Retry 按钮真实上屏、向导存活,Retry 后恢复到供应商列表。
 3. **非 TTY 边界**:真实进程无 TTY 时输出结构化错误并退出,不挂起。
+4. **终端断开退出**:父进程关闭伪终端 master(不发任何信号)后,首跑向导与聊天画面进程都必须在数秒内自行退出;子进程以独立会话运行、无控制终端,及时退出即证明 TUI 主动停止对失效描述符的轮询,而非遗留 100% CPU 孤儿。
 
 TUI 用户可见文本(错误码 `error[code]:` 等)必须字面渲染:状态 Static 一律 `markup=False`,否则 Rich markup 会吞掉 `[code]`;该契约由第 1、2 条对真实屏幕的断言保证。
 
@@ -22,11 +23,11 @@ TUI 用户可见文本(错误码 `error[code]:` 等)必须字面渲染:状态 St
 
 - `test_pairing_server.py` 在临时端口起真实监听,用真实 HTTP 请求覆盖配对流程与拒绝矩阵(未配对 IP 无信息、凭据错误、IP 变化、解除配对、op 白名单、非本机确认、自定义配对头与 Host 头校验);无非回环 IPv4 的机器自动跳过"其他设备打开链接"用例。
 - `test_transport_rpc.py` 用真实 daemon(`daemon start --port`)+ 回环配对驱动委派闭环,并以丢弃首响应的本地代理验证"同 request id 重试不产生第二个任务"。
-- `test_pairing_e2e.py` 以两个独立配置目录作为两台设备走 CLI 全链路:监听与地址输出 → `host pair`(从 stderr 取确认链接)→ 浏览器侧确认 → `--host` 委派提交与查询 → 反向未配对拒绝 → daemon 同端口重启免重配 → 解除配对即时生效。任务 IPC socket 受 unix 路径长度限制,双部署配置目录须用 `/tmp` 短路径。
+- `test_pairing_e2e.py` 以两个独立配置目录作为两台设备走 CLI 全链路:监听与地址输出 → `host pair`(从 stderr 取确认链接)→ 浏览器侧确认 → `--host` 委派提交与查询 → 反向未配对拒绝 → daemon 同端口重启免重配 → 解除配对即时生效。fixture teardown 保底停止被调用方 daemon(先 `daemon stop`,再按 pid 文件对进程组 SIGKILL),用例中途失败也不会遗留后台监听进程;`test_ensure_daemon_stopped_kills_running_daemon` 回归该保底行为。任务 IPC socket 受 unix 路径长度限制,双部署配置目录须用 `/tmp` 短路径。
 
 ## 设施与约束
 
 - models.dev 目录与 OpenAI 协议端点由本地 HTTP 服务扮演(`LocalEndpoints`),离线、确定性;`SNOW_AGENT_CATALOG_URL` 与供应商 api_base 都指向该服务。
-- `PtyCli` 以伪终端启动 `python -m snow_agent`,剥离代理环境变量,按窗口尺寸渲染,按 ANSI 转义清洗后对累计屏幕文本断言。
+- `PtyCli` 以伪终端启动 `python -m snow_agent`,剥离代理环境变量,按窗口尺寸渲染,按 ANSI 转义清洗后对累计屏幕文本断言;`close_master()`/`wait_exit()` 服务于终端断开契约,常规清理仍 SIGKILL 进程组兜底。
 - PTY 按键时序:阶段画面稳定后再发键,键与键分开发送留间隔;一次性突发会在焦点落定前到达而被丢弃。新建 OptionList 无初始高亮,先按方向键再回车。
 - 仅 POSIX(PTY);改动首跑向导、目录加载、入口 TTY 判定或 TUI 错误渲染时,必须跑该层并按行为变化同步扩展断言。

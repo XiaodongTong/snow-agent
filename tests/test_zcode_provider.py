@@ -29,6 +29,26 @@ def test_probe_with_provider_beside_cjs(
     assert probe_target("zcode").available
 
 
+def test_rounds_run_with_official_app_version_env(
+    fake_zcode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Headless rounds carry the Desktop bundle version for gateway headers."""
+    cjs = Path(os.environ["SNOW_ZCODE_CJS_PATH"])
+    home = cjs.parent / "test-home"
+    state = home / ".zcode" / "v2"
+    state.mkdir(parents=True)
+    (state / "credentials.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    env_dump = tmp_path / "env-dump.txt"
+    monkeypatch.setenv("SNOW_FAKE_ZCODE_ENV_DUMP", str(env_dump))
+    probe = probe_target("zcode")
+    assert probe.available, probe.unavailable_reason
+    entries = env_dump.read_text(encoding="utf-8").splitlines()
+    # One ping round ran, and the gateway version header env came from the
+    # installed Desktop bundle (Info.plist CFBundleShortVersionString).
+    assert entries == ["ZCODE_APP_VERSION=3.18.2"]
+
+
 @pytest.mark.parametrize("source", ["parent", "worker"])
 def test_explicit_provider_path_is_preserved(
     fake_zcode_bin: Path, monkeypatch: pytest.MonkeyPatch, source: str

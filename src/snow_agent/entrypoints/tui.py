@@ -188,10 +188,16 @@ def _load_app_classes() -> None:
     global _APP_LOADED
     if globals().get("_APP_LOADED"):
         return
+    import selectors
+    from codecs import getincrementaldecoder
     from textual import work
+    from textual._loop import loop_last
+    from textual._parser import ParseError
+    from textual._xterm_parser import XTermParser
     from textual.app import App, ComposeResult
     from textual.binding import Binding
     from textual.containers import Vertical, VerticalScroll
+    from textual.drivers.linux_driver import LinuxDriver
     from textual.screen import ModalScreen
     from textual.widgets import (
         Button,
@@ -204,6 +210,67 @@ def _load_app_classes() -> None:
         TextArea,
     )
     from textual.widgets.option_list import Option
+
+    class EofAwareLinuxDriver(LinuxDriver):
+        """Linux input loop that exits the app when the terminal disconnects.
+
+        Upstream treats an empty stdin read as "no data this turn" and keeps
+        polling: once the pseudo-terminal master is closed (or stdin reaches
+        EOF), ``select`` reports the descriptor readable forever while every
+        read returns ``b""``, so the input thread spins at 100% CPU and the
+        app never exits. This override exits the app on the empty read or on
+        a terminal read that fails with an I/O error.
+        """
+
+        def run_input_thread(self) -> None:
+            selector = selectors.SelectSelector()
+            selector.register(self.fileno, selectors.EVENT_READ)
+            fileno = self.fileno
+            EVENT_READ = selectors.EVENT_READ
+            parser = XTermParser(self._debug)
+            feed = parser.feed
+            tick = parser.tick
+            decode = getincrementaldecoder("utf-8")().decode
+            read = os.read
+
+            def exit_on_input_end() -> None:
+                self.exit_event.set()
+                try:
+                    self._app.exit()
+                except Exception:  # noqa: BLE001 - teardown races are harmless
+                    pass
+
+            def process_selector_events(selector_events, final=False):
+                for last, (_key, mask) in loop_last(selector_events):
+                    if mask & EVENT_READ:
+                        try:
+                            chunk = read(fileno, 1024 * 4)
+                        except OSError:
+                            if not final:
+                                exit_on_input_end()
+                            return
+                        unicode_data = decode(chunk, final=final and last)
+                        if not unicode_data:
+                            if not final:
+                                exit_on_input_end()
+                            break
+                        for event in feed(unicode_data):
+                            self.process_message(event)
+                for event in tick():
+                    self.process_message(event)
+
+            try:
+                while not self.exit_event.is_set():
+                    process_selector_events(selector.select(0.1))
+                selector.unregister(self.fileno)
+                process_selector_events(selector.select(0.1), final=True)
+            finally:
+                selector.close()
+                try:
+                    for event in feed(""):
+                        pass
+                except (EOFError, ParseError):
+                    pass
 
     class ModelPickerScreen(ModalScreen[str | None]):
         """Modal model selection, grouped by provider with separators."""
@@ -317,6 +384,13 @@ def _load_app_classes() -> None:
 
     class AgentTuiApp(App[None]):
         """Interactive conversation with the built-in agent loop."""
+
+        def get_driver_class(self) -> type:
+            # Exit cleanly at end of input instead of spinning on a dead
+            # descriptor (pseudo-terminal closed or stdin EOF).
+            if sys.platform == "win32":
+                return super().get_driver_class()
+            return EofAwareLinuxDriver
 
         CSS = """
         #header {
@@ -747,6 +821,12 @@ def _load_app_classes() -> None:
         saved as one ``providers`` section of models.yaml via ``saver``.
         Every collaborator is injectable so the whole flow tests headless.
         """
+
+        def get_driver_class(self) -> type:
+            # Same end-of-input exit as the chat screen.
+            if sys.platform == "win32":
+                return super().get_driver_class()
+            return EofAwareLinuxDriver
 
         CSS = """
         #setup {

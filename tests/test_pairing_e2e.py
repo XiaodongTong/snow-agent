@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -68,10 +69,44 @@ class Device:
 def devices(tmp_path: Path):
     pair = Device(tmp_path, "callee"), Device(tmp_path, "caller")
     yield pair
+    # The test body may fail before its own `daemon stop`: guarantee the
+    # callee's daemon never outlives the test, even mid-failure.
+    _ensure_daemon_stopped(pair[0])
     for device in pair:
         import shutil as _shutil
 
         _shutil.rmtree(device._cleanup_base, ignore_errors=True)
+
+
+def _ensure_daemon_stopped(device: Device) -> None:
+    """Stop the device daemon and, as a hard fallback, kill its process group.
+
+    `daemon start` spawns the daemon in its own session (start_new_session),
+    so the recorded pid is also the process group id and killing the group
+    takes down any worker still running a round.
+    """
+    subprocess.run(
+        [*CLI, "daemon", "stop"],
+        env=dict(os.environ, SNOW_AGENT_CONFIG_DIR=str(device.config_dir)),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    pid_file = device.config_dir / "daemon.pid"
+    try:
+        pid = int(json.loads(pid_file.read_text())["pid"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        pass
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 def _pair(callee: Device, caller: Device, address: str, name: str = "main") -> None:
@@ -114,6 +149,18 @@ def _pair(callee: Device, caller: Device, address: str, name: str = "main") -> N
     assert payload["ok"] is True
     assert payload["host"]["name"] == "main"
     return payload
+
+
+def test_ensure_daemon_stopped_kills_running_daemon(devices) -> None:
+    """The teardown fallback must stop a daemon the test body left running."""
+    callee, _ = devices
+    port = _free_port()
+    assert callee.run_json("daemon", "start", "--port", str(port))["started"] is True
+    status = callee.run_json("daemon", "status")
+    assert status["running"] is True
+    _ensure_daemon_stopped(callee)
+    status = callee.run_json("daemon", "status")
+    assert status["running"] is False
 
 
 def test_two_device_pairing_and_delegation(

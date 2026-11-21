@@ -122,9 +122,9 @@ snow-agent delegate targets  # 列出当前设备可用的委派目标
 | `zcode` | ZCode Desktop 内置 CLI（0.17.x，经 `doctor` 探测）、`node` 运行时、桌面账号凭据及已连接的 Coding Plan；使用任务独立配置的最小 ping 通过 | 默认优先当前可用的 Start Plan，其次桌面所连接的智谱 Coding Plan；不回退到 OpenAI/MiniMax。复用桌面包的凭据服务和项目令牌客户端；模型与思考强度随任务固定，不改共享默认项。需要完整 macOS Desktop 安装；非标准 CLI 位置用 `SNOW_ZCODE_CJS_PATH` 指定，但须保留对应 Desktop 资源目录。ping 消耗一次最小模型调用 |
 | `cursor` | Cursor Agent CLI（`cursor-agent`/`agent`，版本 ≥2026.11.13，经 `about`/`--version` 指纹）、`agent status --format json` 已登录或环境变量 `CURSOR_API_KEY` 非空 | 无头 `--print --output-format stream-json --force --trust` 全放行；`--workspace` 指向项目、`--add-dir` 注入任务目录；优先解析 `cursor-agent` 或 `SNOW_CURSOR_AGENT_PATH`（避免 PATH 上其它名为 `agent` 的程序）；不调用 `create-chat`（验证版本上会挂起） |
 
-ZCode 使用实时 Start Plan 余额接口判断免费模型，不用 `coding-plan-cache.json` 决定可用性，也不按固定夜间时段推断。免费套餐不可用或查询失败时尝试已连接的 Coding Plan；`delegate targets` 的 ping 详情显示本次选择与 Start Plan 状态。`task show` 的 `model_selection` 显示源供应商、执行用的任务供应商、模型、思考强度及免费套餐查询状态。Coding Plan 模型沿用该账号的默认模型（未指定时用 `GLM-5.3-Flash`），思考强度沿用默认值（缺省 `high`）。运行中额度失败按 `agent_failed` 阻塞，不自动换供应商重做代码。
+ZCode 使用实时 Start Plan 余额接口判断免费模型，不用 `coding-plan-cache.json` 决定可用性，也不按固定夜间时段推断。余额 `capabilities` 与内置目录模型 ID 做大小写无关归一，并兼容 `show_name`；免费套餐不可用或查询失败时尝试已连接的 Coding Plan；`delegate targets` 的 ping 详情显示本次选择与 Start Plan 状态。`task show` 的 `model_selection` 显示源供应商、执行用的任务供应商、模型、思考强度及免费套餐查询状态。Coding Plan 模型沿用该账号的默认模型（未指定时用 `GLM-5.3-Flash`），思考强度沿用默认值（缺省 `high`）。运行中额度失败按 `agent_failed` 阻塞，不自动换供应商重做代码。
 
-实现、补报及提交续接保持同一任务选择；已固定的 Start Plan 后续不可用时明确失败，不悄悄切换套餐。旧任务没有任务选模记录时拒绝直接续接，须先核查残留改动再提交新任务。每轮请求凭据只写入权限受限的临时配置，进程正常结束或取消后清理；中断 Worker 的残留配置在下一次启动该任务时清理。共享账号默认项不变，项目令牌的正常刷新由 ZCode 原生客户端处理。
+实现、补报及提交续接保持同一任务选择；已固定的 Start Plan 后续不可用时明确失败，不悄悄切换套餐。旧任务没有任务选模记录时拒绝直接续接，须先核查残留改动再提交新任务。每轮请求凭据只写入权限受限的临时配置，进程正常结束或取消后清理；中断 Worker 的残留配置在下一次启动该任务时清理。Start Plan 的请求材料由账号 JWT（`Authorization` 头）与满足 CLI 客户端签名的项目令牌（`access.apiKey`）组成，无头轮次注入 Desktop 包版本号（`ZCODE_APP_VERSION`）满足网关官方客户端校验。共享账号默认项不变，项目令牌的正常刷新由 ZCode 原生客户端处理。
 
 ```text
 $ snow-agent delegate targets

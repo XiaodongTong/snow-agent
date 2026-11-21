@@ -959,6 +959,10 @@ def handle_probe(argv):
             os.environ.get("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE") != expected_provider):
         sys.stderr.write("Error: bundled provider config not resolved\\n")
         sys.exit(1)
+    env_dump = os.environ.get("SNOW_FAKE_ZCODE_ENV_DUMP")
+    if env_dump:
+        with open(env_dump, "a", encoding="utf-8") as fh:
+            fh.write("ZCODE_APP_VERSION=" + os.environ.get("ZCODE_APP_VERSION", "") + "\\n")
     prompt = read_prompt(rest)
     is_ping = "只回复一个词：ping" in prompt or prompt == "ping"
     if ("--json" in rest and "--prompt" in rest
@@ -1082,7 +1086,8 @@ private.joinpath("provider_config.json").chmod(0o600)
 Path(sys.argv[4]).write_text(json.dumps(selection))
 print(json.dumps({"directory": str(private),
                   "personal": str(private / "provider_config.json"),
-                  "selection": selection, "start_status": "unavailable"}))
+                  "selection": selection, "start_status": "unavailable",
+                  "app_version": sys.argv[5]}))
 '''.replace("__PYTHON__", sys.executable))
     return bin_dir
 
