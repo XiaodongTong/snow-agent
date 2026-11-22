@@ -29,6 +29,8 @@ from snow_agent.core.util import group_alive, process_alive, process_start_time
 from snow_agent.runtime import daemon as task_daemon
 from test_delegation_loop import git, make_repo
 
+pytestmark = [pytest.mark.e2e, pytest.mark.e2e_delegation]
+
 harness = loop.harness  # reuse the delegation harness fixture verbatim
 
 DEAD_PID = 999999
@@ -863,8 +865,8 @@ def test_late_report_after_grace_is_rejected_stale(
 ) -> None:
     repo = make_repo(tmp_path / "repo")
     harness.add_project(repo, implement_steps=["late_report", "slow_report"])
-    harness.config["projects"][str(repo)]["implement"]["late_report_s"] = 15
-    harness.config["projects"][str(repo)]["implement"]["slow_report_s"] = 5
+    harness.config["projects"][str(repo)]["implement"]["late_report_s"] = 4.5
+    harness.config["projects"][str(repo)]["implement"]["slow_report_s"] = 6.0
     harness._write_config()
     task_id = harness.submit(repo)["task_id"]
 
@@ -905,7 +907,7 @@ def test_daemon_restart_keeps_worker_running(harness: loop.Harness, tmp_path) ->
     baseline = git("rev-parse", "HEAD", cwd=repo)
     # round one stays open long enough to observe the daemon stop inside it
     harness.add_project(repo, implement_steps=["slow_report"])
-    harness.config["projects"][str(repo)]["implement"]["slow_report_s"] = 6
+    harness.config["projects"][str(repo)]["implement"]["slow_report_s"] = 3
     harness._write_config()
     task_id = harness.submit(repo)["task_id"]
     harness.wait_for(task_id, "running", stage="implement")
@@ -915,7 +917,7 @@ def test_daemon_restart_keeps_worker_running(harness: loop.Harness, tmp_path) ->
 
     assert services.daemon_stop()["stopped"] is True
     assert services.daemon_status()["running"] is False
-    time.sleep(3)
+    time.sleep(1.0)
     task = store.get_task(task_id)
     assert task["state"] == "running"
     assert task["worker_pid"] == worker_pid
@@ -931,7 +933,7 @@ def test_daemon_restart_keeps_worker_running(harness: loop.Harness, tmp_path) ->
     attempts_before = store.attempts_for(task_id)
     worker_before = store.get_task(task_id)
     harness.start_daemon()
-    time.sleep(5)
+    time.sleep(1.5)
     assert store.get_task(task_id)["state"] == "completed"
     assert store.get_task(task_id)["worker_pid"] == worker_before["worker_pid"]
     assert store.attempts_for(task_id) == attempts_before
@@ -956,13 +958,13 @@ def test_backoff_retry_waits_for_daemon_restart(harness: loop.Harness, tmp_path)
         task = store.get_task(task_id)
         if task["state"] == "queued" and task["attempt_count"] == 1:
             break
-        time.sleep(0.2)
+        time.sleep(0.05)
     assert task["state"] == "queued"
     assert task["attempt_count"] == 1  # the failure survived, counted exactly once
     assert task["not_before"]
 
     harness.stop_daemon()
-    time.sleep(3)
+    time.sleep(1.5)
     still = store.get_task(task_id)
     assert still["state"] == "queued"  # no daemon: the backoff retry waits
     assert still["attempt_count"] == 1

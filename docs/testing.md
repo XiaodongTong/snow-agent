@@ -1,10 +1,23 @@
 # 测试分层与交互式链路回归
 
+## 命令入口与按改动选测
+
+`pyproject.toml` 注册了两个进程级标记：`e2e`（全部真实进程端到端测试）与 `e2e_delegation`（真实 daemon/worker 委派闭环与恢复矩阵）。默认 `addopts` 排除 `e2e_delegation`，使常规自测保持秒级到分钟内反馈；需要覆盖委派运行时或发版前通过 `-m ""` 跑全量。
+
+| 改动范围 | 必跑命令 |
+| --- | --- |
+| 常规改动（CLI 文本/help、docs、Skill、models/provider、store/archive、单测模块） | 默认 `pytest` + 对应模块测试；**不要无故跑全量 `e2e_delegation`** |
+| 内置 Agent TUI / 首跑向导 / 输入法与终端字节 | 默认 `pytest`（已包含 `tests/test_agent_first_run_e2e.py`） |
+| 跨设备配对 / HTTP RPC 转发 | 默认 `pytest`（已包含 `tests/test_pairing*.py` 与 `tests/test_transport_rpc.py`） |
+| 单一外部 Agent Adapter（如 `zcode`） | 默认 `pytest` + `pytest -m "" tests/test_delegation_loop_<agent>.py` |
+| 共享委派运行时（`daemon`、`worker`、`delegation`、`task_contract`、`task_git`）或发版前 | 全量 `pytest -m ""`（或仅重矩阵 `pytest -m e2e_delegation`） |
+
 ## 分层
 
-- **单元测试**：按模块断言内部契约,外部边界(网络、SDK、时间)在注入点替换,全套离线运行。
-- **组件测试**:textual `run_test()` pilot 驱动 TUI 状态机,session factory、catalog loader、saver 等协作者以假货注入。
-- **交互式链路回归**(`tests/test_agent_first_run_e2e.py`):组合真实链路——真实进程、真实协作者,只在最外圈替换网络端点。三层各自通过不能保证组合成立;首跑目录不可达硬阻塞曾同时通过全部单元与组件测试,该层即为堵住此类缺口而设。
+- **单元测试**：按模块断言内部契约，外部边界（网络、SDK、时间）在注入点替换，全套离线运行。
+- **组件测试**：textual `run_test()` pilot 驱动 TUI 状态机，session factory、catalog loader、saver 等协作者以假货注入。
+- **交互式链路回归**（`tests/test_agent_first_run_e2e.py`，标记 `e2e`）：组合真实链路——真实进程、真实协作者，只在最外圈替换网络端点。三层各自通过不能保证组合成立；首跑目录不可达硬阻塞曾同时通过全部单元与组件测试，该层即为堵住此类缺口而设。
+- **委派运行时与多目标适配回归**（`tests/test_delegation_loop*.py`、`tests/test_delegation_recovery.py`，标记 `e2e` + `e2e_delegation`）：真实 daemon + Worker + SQLite + Git + 脚本化假 Agent。共享运行时不变量由 `test_delegation_loop.py`（Codex）、`test_delegation_recovery.py` 与代表性 JSONL 目标 `test_delegation_loop_opencode.py` 完整覆盖；`test_delegation_loop_zcode.py` 额外覆盖信封式会话差异；其余目标（`claude_code` / `cursor` / `antigravity`）专注各自的 Adapter 启动参数、会话续接、失败/取消杀进程组、崩溃接管与 `free` 契约，避免把公共内核重复演习六遍。
 
 ## 交互式链路回归的契约
 
@@ -29,7 +42,7 @@ TUI 用户可见文本(错误码 `error[code]:` 等)必须字面渲染:状态 St
 ## 委派任务生命周期回归
 
 - 预算重试、统一停止(pause/cancel/delete + 程序回滚)、分页与历史归档在两层验证:`tests/test_task_lifecycle.py`(单元层:真实 SQLite/git,无 daemon——预算计数与重置、队尾 resume、回滚归属与拒绝、删除墓碑、19/20/21 条保留边界、归档索引重建、v1→v2 迁移与备份、未来版本拒绝)与 `tests/test_delegation_loop*.py`、`tests/test_delegation_recovery.py`(真实 daemon + Worker + IPC + 脚本化 Agent:三次预算收敛为 paused、退避持久化跨 daemon 重启、paused 释放队列、停止回滚运行中任务、多轮 preflight 收敛、信封目标缺会话时的新会话提交)。
-- 退避时间经 `SNOW_TASK_RETRY_DELAYS_S` 注入(逗号分隔秒数,daemon/Worker 子进程继承环境读取;生产默认 5s/30s 不变),测试用 `0.4,0.8` 秒级退避验证时序,不添加生产开关。
+- 委派 E2E 定时参数在测试夹具中通过环境变量注入更短周期（`SNOW_TASK_RETRY_DELAYS_S=0.6,1.0`、`SNOW_TASK_REPORT_GRACE_S=2.0`、`SNOW_DAEMON_TICK_S=0.1`、`SNOW_WORKER_POLL_S=0.05`、`SNOW_WORKER_LOCK_RETRY_S=0.5`），daemon/Worker 子进程继承读取，生产默认值不变，不引入生产开关；配置目录通过 `tempfile.mkdtemp(..., dir="/tmp")` 隔离，保证短 Unix socket 路径与并发安全。
 - 停止矩阵按状态覆盖:尚未执行(直接转换)、运行中(worker 收尾)、停止后与终态;归档/删除路径断言幂等键墓碑与 seq 不复用。
 
 ## 设施与约束

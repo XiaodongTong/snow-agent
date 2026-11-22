@@ -17,6 +17,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -24,6 +25,8 @@ import pytest
 
 import test_delegation_loop as loop
 from test_delegation_loop import make_repo
+
+pytestmark = pytest.mark.e2e
 
 CLI = [sys.executable, "-m", "snow_agent"]
 
@@ -38,7 +41,15 @@ def _free_port() -> int:
 
 
 def run_device(config_dir: Path, *args: str, timeout: float = 60.0):
-    env = dict(os.environ, SNOW_AGENT_CONFIG_DIR=str(config_dir))
+    env = dict(
+        os.environ,
+        SNOW_AGENT_CONFIG_DIR=str(config_dir),
+        SNOW_TASK_RETRY_DELAYS_S="0.6,1.0",
+        SNOW_TASK_REPORT_GRACE_S="2.0",
+        SNOW_DAEMON_TICK_S="0.1",
+        SNOW_WORKER_POLL_S="0.05",
+        SNOW_WORKER_LOCK_RETRY_S="0.5",
+    )
     return subprocess.run(
         [*CLI, *args], capture_output=True, text=True, timeout=timeout, env=env
     )
@@ -47,12 +58,7 @@ def run_device(config_dir: Path, *args: str, timeout: float = 60.0):
 class Device:
     def __init__(self, base: Path, name: str) -> None:
         # Under /tmp: the task IPC socket must stay under the unix limit.
-        short_base = Path(f"/tmp/snow-agent-e2e-{os.getpid()}-{name}")
-        if short_base.exists():
-            import shutil as _shutil
-
-            _shutil.rmtree(short_base)
-        short_base.mkdir(parents=True)
+        short_base = Path(tempfile.mkdtemp(prefix=f"snow-e2e-{name}-", dir="/tmp"))
         self.config_dir = short_base
         self._cleanup_base = short_base
 

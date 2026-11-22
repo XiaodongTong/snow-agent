@@ -1069,3 +1069,16 @@ def test_cli_task_pause_delete_rendering(
     assert run_cli(["task", "delete", task_id, "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["deleted"] is False
+
+
+def test_env_float_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SNOW_TEST_FLOAT", raising=False)
+    assert delegation.env_float("SNOW_TEST_FLOAT", 10.0) == 10.0
+    monkeypatch.setenv("SNOW_TEST_FLOAT", "1.5")
+    assert delegation.env_float("SNOW_TEST_FLOAT", 10.0) == 1.5
+    monkeypatch.setenv("SNOW_TEST_FLOAT", "0")
+    assert delegation.env_float("SNOW_TEST_FLOAT", 10.0) == 10.0
+    monkeypatch.setenv("SNOW_TEST_FLOAT", "-2")
+    assert delegation.env_float("SNOW_TEST_FLOAT", 10.0) == 10.0
+    monkeypatch.setenv("SNOW_TEST_FLOAT", "not-a-float")
+    assert delegation.env_float("SNOW_TEST_FLOAT", 10.0) == 10.0

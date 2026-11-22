@@ -12,7 +12,6 @@ flow breaks, which is exactly the contract (``docs/cli-command-architecture.md``
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -284,11 +283,11 @@ def delegation_config(
     tmp tree would exceed the OS length limit; /tmp stays short. Teardown
     stops the daemon so a failing assertion never leaks a scheduler process.
     """
-    config_dir = Path(
-        f"/tmp/snow-agent-help-{os.getpid()}-{int(time.monotonic() * 1000) % 1000000}"
-    )
-    config_dir.mkdir(parents=True)
+    import test_delegation_loop as loop
+
+    config_dir = loop.make_short_config_dir("snow-help-")
     monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_dir))
+    loop.inject_fast_test_timings(monkeypatch)
     yield config_dir
     run_cli(["daemon", "stop"])
     capsys.readouterr()

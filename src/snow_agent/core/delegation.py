@@ -40,8 +40,21 @@ WORKFLOWS = (WORKFLOW, FREE_WORKFLOW)
 # Earlier releases named the coding workflow "code-change". Stored task rows
 # and callers on older versions (paired devices) still send that value.
 LEGACY_WORKFLOW_NAMES = {"code-change": WORKFLOW}
+def env_float(name: str, default: float) -> float:
+    """Positive float from environment; tests inject shorter waits, production keeps defaults."""
+    raw = os.environ.get(name, "").strip()
+    if raw:
+        try:
+            value = float(raw)
+        except ValueError:
+            return default
+        if value > 0:
+            return value
+    return default
+
+
 MAX_MISSING_REPORTS = 2
-REPORT_GRACE_S = 10.0
+REPORT_GRACE_S = env_float("SNOW_TASK_REPORT_GRACE_S", 10.0)
 POLL_INTERVAL_S = 1.0
 # One recovery cycle: the first execution plus at most two automatic retries.
 MAX_TASK_ATTEMPTS = 3

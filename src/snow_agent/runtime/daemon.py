@@ -36,7 +36,7 @@ from ..core.pairing import lan_addresses
 from ..core.task_store import TASK_STATES, TaskStore
 from ..core.util import process_alive
 
-TICK_S = 1.0
+TICK_S = delegation.env_float("SNOW_DAEMON_TICK_S", 1.0)
 START_TIMEOUT_S = 15.0
 
 _STOP = {"requested": False}

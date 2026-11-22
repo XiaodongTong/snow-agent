@@ -38,7 +38,10 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.skipif(os.name != "posix", reason="the PTY harness is POSIX-only")
+pytestmark = [
+    pytest.mark.e2e,
+    pytest.mark.skipif(os.name != "posix", reason="the PTY harness is POSIX-only"),
+]
 
 #: Strips cursor/mode escape sequences so screen assertions see plain text.
 _CSI_RE = re.compile(

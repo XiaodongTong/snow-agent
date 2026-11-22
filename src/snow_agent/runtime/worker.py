@@ -42,8 +42,8 @@ from ..core.errors import SnowError
 from ..core.task_store import TaskStore, sha256_hex
 from ..core.util import group_alive, process_alive, process_start_time
 
-POLL_S = 0.5
-LOCK_RETRY_DELAY_S = 5.0
+POLL_S = delegation.env_float("SNOW_WORKER_POLL_S", 0.5)
+LOCK_RETRY_DELAY_S = delegation.env_float("SNOW_WORKER_LOCK_RETRY_S", 5.0)
 STOP_VERIFY_TIMEOUT_S = 30.0
 MAX_PENDING_COMMIT_ROUNDS = 2
 PENDING_ROUND_STEP = "pending_commit_round"

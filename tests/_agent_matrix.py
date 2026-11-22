@@ -77,12 +77,9 @@ def deployment(
     socket must stay below the OS limit, and pytest's tmp tree is deeper
     than any real ~/.snow-agent layout (mirrors loop.harness).
     """
-    config_dir = Path(
-        f"/tmp/snow-agent-test-{os.getpid()}-{int(time.time() * 1000) % 100000}"
-    )
-    config_dir.mkdir(parents=True)
+    config_dir = loop.make_short_config_dir("snow-test-")
     monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_dir))
-    monkeypatch.setenv("SNOW_TASK_RETRY_DELAYS_S", "0.4,0.8")
+    loop.inject_fast_test_timings(monkeypatch)
     workdir = tmp_path / "delegation"
     workdir.mkdir()
     instance = harness_cls(config_dir, workdir)
@@ -389,7 +386,7 @@ def late_report_within_grace_is_accepted(
 ) -> None:
     repo = make_repo(tmp_path / "repo")
     harness.add_project(repo, implement_steps=["late_report"])
-    harness.config["projects"][str(repo)]["implement"]["late_report_s"] = 3
+    harness.config["projects"][str(repo)]["implement"]["late_report_s"] = 0.3
     harness._write_config()
     task_id = harness.submit(repo)["task_id"]
 
@@ -415,8 +412,8 @@ def late_report_after_grace_is_rejected_stale(
 ) -> None:
     repo = make_repo(tmp_path / "repo")
     harness.add_project(repo, implement_steps=["late_report", "slow_report"])
-    harness.config["projects"][str(repo)]["implement"]["late_report_s"] = 15
-    harness.config["projects"][str(repo)]["implement"]["slow_report_s"] = 5
+    harness.config["projects"][str(repo)]["implement"]["late_report_s"] = 4.5
+    harness.config["projects"][str(repo)]["implement"]["slow_report_s"] = 6.0
     harness._write_config()
     task_id = harness.submit(repo)["task_id"]
 
@@ -694,7 +691,7 @@ def worker_crash_agent_round_adopted_and_completes(
 
     wait_worker_replaced(harness, task_id, old_worker)
     assert process_alive(old_worker) is False
-    time.sleep(1.5)  # the new worker settles on adopt-vs-relaunch
+    time.sleep(1.0)  # the new worker settles on adopt-vs-relaunch
     attempt = store.active_attempt(task_id, "implement")
     assert attempt["attempt_id"] == attempt_one["attempt_id"]
     assert attempt["agent_pid"] == attempt_one["agent_pid"]
@@ -738,7 +735,7 @@ def worker_crash_envelope_agent_commits_with_new_session(
 
     wait_worker_replaced(harness, task_id, old_worker)
     assert process_alive(old_worker) is False
-    time.sleep(1.5)  # the new worker settles on adopt-vs-relaunch
+    time.sleep(1.0)  # the new worker settles on adopt-vs-relaunch
     attempt = store.active_attempt(task_id, "implement")
     assert attempt["attempt_id"] == attempt_one["attempt_id"]
     assert attempt["agent_pid"] == attempt_one["agent_pid"]
