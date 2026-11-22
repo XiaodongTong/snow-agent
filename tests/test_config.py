@@ -246,3 +246,59 @@ def test_config_dir_env_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert store.base_dir == tmp_path / "custom"
     store.init()
     assert (tmp_path / "custom" / "config.json").exists()
+
+
+def test_is_dev_runtime_distinguishes_source_checkout_from_site_packages(
+    tmp_path: Path,
+) -> None:
+    from snow_agent.core.config import is_dev_runtime
+
+    checkout_file = tmp_path / "repo" / "src" / "snow_agent" / "core" / "config.py"
+    checkout_file.parent.mkdir(parents=True)
+    checkout_file.write_text("", encoding="utf-8")
+    assert is_dev_runtime(checkout_file) is False
+
+    (tmp_path / "repo" / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+    assert is_dev_runtime(checkout_file) is True
+
+    installed_file = (
+        tmp_path
+        / "venv"
+        / "lib"
+        / "python3.12"
+        / "site-packages"
+        / "snow_agent"
+        / "core"
+        / "config.py"
+    )
+    installed_file.parent.mkdir(parents=True)
+    installed_file.write_text("", encoding="utf-8")
+    assert is_dev_runtime(installed_file) is False
+
+
+@pytest.mark.parametrize(
+    ("dev_runtime", "expected_dirname"),
+    [
+        (True, ".snow-agent-dev"),
+        (False, ".snow-agent"),
+    ],
+)
+def test_default_config_dir_isolates_dev_from_release(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dev_runtime: bool,
+    expected_dirname: str,
+) -> None:
+    from snow_agent.core import config as config_mod
+    from snow_agent.core.pairing import PairingStore
+    from snow_agent.core.task_store import TaskStore
+
+    home = tmp_path / "home"
+    monkeypatch.delenv("SNOW_AGENT_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(config_mod, "is_dev_runtime", lambda: dev_runtime)
+
+    expected = home / expected_dirname
+    assert ConfigStore().base_dir == expected
+    assert TaskStore().base_dir == expected
+    assert PairingStore().base_dir == expected

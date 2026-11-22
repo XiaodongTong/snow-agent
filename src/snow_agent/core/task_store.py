@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .config import CONFIG_DIR_ENV
+from .config import resolve_config_dir
 from .errors import SnowError
 
 SCHEMA_VERSION = 5
@@ -204,12 +204,7 @@ class TaskStore:
     """Transactional access to the delegation task database and task dirs."""
 
     def __init__(self, base_dir: str | Path | None = None) -> None:
-        if base_dir is not None:
-            self.base_dir = Path(base_dir)
-        elif os.environ.get(CONFIG_DIR_ENV):
-            self.base_dir = Path(os.environ[CONFIG_DIR_ENV])
-        else:
-            self.base_dir = Path.home() / ".snow-agent"
+        self.base_dir = resolve_config_dir(base_dir)
         self.db_path = self.base_dir / DB_FILENAME
         self.tasks_root = self.base_dir / TASKS_DIRNAME
         self.locks_dir = self.base_dir / LOCKS_DIRNAME

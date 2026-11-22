@@ -4,7 +4,9 @@ Stored as a single JSON document with ``schema_version``. Writes are atomic
 (temp file + fsync + rename) and serialised with an flock lock file, so
 concurrent processes never lose updates. The directory is kept owner-only
 (0700) and the config file 0600. ``SNOW_AGENT_CONFIG_DIR`` overrides the
-location (used by tests); the default is ``~/.snow-agent``.
+location (used by tests); the default is ``~/.snow-agent`` for installed
+releases and ``~/.snow-agent-dev`` when running directly from a source
+checkout.
 
 Schema 2 hosts are paired devices (``transport: http``) carrying the pairing
 address and the long-term calling credential. Schema 1 documents — written
@@ -33,6 +35,32 @@ SCHEMA_VERSION = 2
 CONFIG_FILENAME = "config.json"
 LOCK_FILENAME = "config.lock"
 CONFIG_DIR_ENV = "SNOW_AGENT_CONFIG_DIR"
+DEFAULT_CONFIG_DIRNAME = ".snow-agent"
+DEV_CONFIG_DIRNAME = ".snow-agent-dev"
+
+
+def is_dev_runtime(package_file: str | Path | None = None) -> bool:
+    """Return True when snow_agent runs directly from a source checkout."""
+    path = Path(package_file if package_file is not None else __file__).resolve()
+    # Checkout layout: <repo>/src/snow_agent/core/config.py
+    src_dir = path.parent.parent.parent
+    return src_dir.name == "src" and (src_dir.parent / "pyproject.toml").is_file()
+
+
+def default_config_dir() -> Path:
+    """Default state directory: ``~/.snow-agent-dev`` in dev, ``~/.snow-agent`` in release."""
+    dirname = DEV_CONFIG_DIRNAME if is_dev_runtime() else DEFAULT_CONFIG_DIRNAME
+    return Path.home() / dirname
+
+
+def resolve_config_dir(base_dir: str | Path | None = None) -> Path:
+    """Resolve the active state directory: explicit arg > ``SNOW_AGENT_CONFIG_DIR`` > default."""
+    if base_dir is not None:
+        return Path(base_dir)
+    env_dir = os.environ.get(CONFIG_DIR_ENV)
+    if env_dir:
+        return Path(env_dir)
+    return default_config_dir()
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -158,12 +186,7 @@ class ConfigStore:
     """Reads and writes the user-level configuration document."""
 
     def __init__(self, base_dir: str | Path | None = None) -> None:
-        if base_dir is not None:
-            self.base_dir = Path(base_dir)
-        elif os.environ.get(CONFIG_DIR_ENV):
-            self.base_dir = Path(os.environ[CONFIG_DIR_ENV])
-        else:
-            self.base_dir = Path.home() / ".snow-agent"
+        self.base_dir = resolve_config_dir(base_dir)
 
     @property
     def config_path(self) -> Path:

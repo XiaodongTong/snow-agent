@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import (
-    CONFIG_DIR_ENV,
+    resolve_config_dir,
     validate_host_name,
     validate_pairing_address,  # re-exported: pairing call sites validate here
 )
@@ -133,12 +133,7 @@ class PairingStore:
     """
 
     def __init__(self, base_dir: str | Path | None = None) -> None:
-        if base_dir is not None:
-            self.base_dir = Path(base_dir)
-        elif os.environ.get(CONFIG_DIR_ENV):
-            self.base_dir = Path(os.environ[CONFIG_DIR_ENV])
-        else:
-            self.base_dir = Path.home() / ".snow-agent"
+        self.base_dir = resolve_config_dir(base_dir)
 
     @property
     def pairings_path(self) -> Path:
