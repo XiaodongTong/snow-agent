@@ -13,28 +13,32 @@ has a final-result-only view (ctrl+t or ``/view``) that hides all process
 blocks while errors always stay visible.
 
 Key contract (aligned with Claude Code / Codex CLI habits): enter sends the
-draft, ctrl+j (or shift+enter / alt+enter when the terminal reports them)
-inserts a newline, ``\\`` + enter continues the line; esc and ctrl+c stop the
-running turn, ctrl+c layering clears the draft or (twice, when idle and
-empty) quits; ctrl+d quits when the draft is empty; ``/exit`` and ``/quit``
-quit explicitly. While a turn runs the input stays editable and enter queues
-follow-up messages that run in FIFO order; up recalls queued or earlier
-drafts, ctrl+r searches this session's input history. A ``/`` at the start of
-the draft opens a command menu (``/help`` ``/model`` ``/view`` ``/clear``
-``/exit`` ``/quit``); unknown commands stay local with a hint, and a draft
-starting with ``\\`` is sent literally. ``/model`` opens a searchable grouped
-picker; only the final confirmation applies a model or thinking-intensity
-change and every stage can be cancelled without side effects. The
-conversation follows the bottom while the user is there; pageup/pagedown read
-back and ctrl+end returns, without moving the draft.
+draft, shift+enter (and alt+enter when the terminal reports it) inserts a
+newline, ``\\`` + enter continues the line; ctrl+c stops a running turn (pausing
+any follow-up queue) or clears an idle draft and opens a 2-second confirmation
+window so a second ctrl+c quits immediately (consistent across chat, modals and
+the first-run wizard); esc closes menus, modals and steps back in the wizard
+when a previous step exists (never stops a chat turn); ctrl+d quits when the
+draft is empty and idle; ``/exit`` and ``/quit`` quit explicitly. While a turn
+runs the input stays editable and enter queues follow-up messages that run in
+FIFO order; up recalls queued or earlier drafts, ctrl+r searches this session's
+input history. A ``/`` at the start of the draft opens a command menu
+(``/help`` ``/model`` ``/view`` ``/clear`` ``/exit`` ``/quit``); unknown
+commands stay local with a hint, and a draft starting with ``\\`` is sent
+literally. ``/model`` opens a searchable grouped picker where up/down move the
+highlight while focus stays in the search input; only the final confirmation
+applies a model or thinking-intensity change and every stage can be cancelled
+without side effects. The conversation follows the bottom while the user is
+there; pageup/pagedown read back and ctrl+end returns, without moving the draft.
 
 When no model configuration exists yet, the guided
 :class:`ProviderSetupApp` runs first: it loads the models.dev provider
-catalog, lets the user pick a provider by typing to filter (or a custom
-endpoint), confirm the base URL and API key with enter advancing field by
-field, fetches the provider's model list and saves it as a ``providers``
-section in models.yaml; the chat then starts with the saved configuration.
-Form drafts survive going back and forth within one wizard run.
+catalog, lets the user pick a provider by typing to filter and navigating with
+up/down directly from the search box (or a custom endpoint), walks through
+single-input Base URL and masked API key steps, fetches the provider's model
+list and saves immediately when a model is selected (Enter or click) as a
+``providers`` section in models.yaml; the chat then starts with the saved
+configuration. Form drafts survive going back and forth within one wizard run.
 
 textual and the core agent modules are imported lazily - importing this
 module (and therefore every CLI call that reads help) never loads them.
@@ -56,7 +60,7 @@ from typing import Any
 from ..core.errors import SnowError
 
 #: Attributes materialised on first access by the module ``__getattr__``.
-_LAZY_APP_ATTRS = ("AgentTuiApp", "ProviderSetupApp")
+_LAZY_APP_ATTRS = ("AgentTuiApp", "ProviderSetupApp", "ImeAwareXTermParser")
 
 #: Slug shape a custom provider id must fit (mirrors the parser rule).
 _PROVIDER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -116,6 +120,53 @@ _TRUNCATED_MARKER = " …[truncated]"
 
 #: Tool result keys rendered as a compact summary line (in this order).
 _RESULT_SUMMARY_KEYS = ("path", "bytes", "start_line")
+
+#: Unified double-Ctrl+C exit prompt and confirmation window (seconds).
+_EXIT_CONFIRM_TEXT = "再按一次 Ctrl+C 退出"
+_EXIT_WINDOW_SECONDS = 2.0
+
+#: Kitty keyboard protocol push sequence matcher; overridden to flag 1
+#: (disambiguate escape codes) so Shift+Enter/Esc stay distinct without
+#: enabling REPORT_ALL_KEYS which interferes with terminal IME composition.
+_KITTY_PUSH_RE = re.compile(r"^\x1b\[>\d+u$")
+_KITTY_DISAMBIGUATE_SEQ = "\x1b[>1u"
+
+#: Label and search keywords for the custom-endpoint wizard entry.
+_CUSTOM_PROVIDER_LABEL = "Custom endpoint (self-hosted vLLM, Ollama, …)"
+_CUSTOM_PROVIDER_KEYWORDS = (
+    "custom",
+    "endpoint",
+    "self-hosted",
+    "vllm",
+    "ollama",
+    "自定义",
+)
+
+
+def _filter_ime_burst_events(batch: list[Any]) -> list[Any]:
+    """Suppress a leaked trailing Enter bundled in the same read as committed text.
+
+    When a terminal / IME commits composition text and also leaks CR or
+    ``CSI 13u`` in the same ``os.read()`` chunk (outside bracketed paste), the
+    chunk parses to printable text ``Key`` events followed by a single trailing
+    ``Key(key="enter")``. Dropping only that trailing ``enter`` preserves all
+    committed characters without using character-range heuristics or arbitrary
+    delays; a subsequent standalone Enter read submits immediately.
+    """
+    if len(batch) < 2:
+        return batch
+    last = batch[-1]
+    if (
+        getattr(last, "key", None) == "enter"
+        and not getattr(last, "is_printable", False)
+        and all(
+            getattr(ev, "is_printable", False)
+            and isinstance(getattr(ev, "character", None), str)
+            for ev in batch[:-1]
+        )
+    ):
+        return batch[:-1]
+    return batch
 
 
 def _clip_utf8(text: str, budget: int) -> str:
@@ -353,7 +404,7 @@ def launch(
         else:
             _print_structured_error(err)
             return 1
-    workspace = Path(cwd) if cwd is not None else Path(os.getcwd())
+    workspace = (Path(cwd) if cwd is not None else Path(os.getcwd())).resolve()
     from ..core.agent_tools import WorkspaceTools
 
     try:
@@ -371,7 +422,7 @@ def launch(
         entries=config.entries,
         entry=entry,
         tools=tools,
-        workspace=workspace,
+        workspace=tools.root,
         session_factory=_default_session_factory,
     )
     app.run()
@@ -403,14 +454,20 @@ def _load_app_classes() -> None:
     import selectors
     from codecs import getincrementaldecoder
 
-    from textual import work
+    from textual import events, work
+    from textual._keyboard_protocol import FUNCTIONAL_KEYS, MODIFIER_FUNCTIONAL_KEYS
     from textual._loop import loop_last
     from textual._parser import ParseError
-    from textual._xterm_parser import XTermParser
+    from textual._xterm_parser import (
+        SPECIAL_KEY_TO_CHARACTER,
+        XTermParser,
+        _re_extended_key,
+    )
     from textual.app import App, ComposeResult
     from textual.binding import Binding
     from textual.containers import Vertical, VerticalScroll
     from textual.drivers.linux_driver import LinuxDriver
+    from textual.keys import KEY_NAME_REPLACEMENTS, Keys, _character_to_key
     from textual.screen import ModalScreen
     from textual.widgets import (
         Button,
@@ -424,8 +481,97 @@ def _load_app_classes() -> None:
     )
     from textual.widgets.option_list import Option
 
+    class ImeAwareXTermParser(XTermParser):
+        """XTerm/Kitty parser that preserves IME text and modifyOtherKeys Enter.
+
+        Fixes three terminal-input hazards in upstream ``XTermParser``:
+        1. Kitty ``CSI 13;...;<codepoints>u`` (Enter carrying associated
+           printable IME text) emits text characters instead of ``enter``.
+        2. Kitty key-release events (``:<event_type>`` == ``3``) emit
+           ``Keys.Ignore`` instead of raising ``ValueError``.
+        3. XTerm ``modifyOtherKeys`` sequences for Enter (``CSI 27;<mod>;13~``)
+           normalize to ``shift+enter`` / ``alt+enter`` / ``ctrl+enter``.
+        """
+
+        def _parse_extended_key(self, sequence: str) -> list[events.Key] | None:
+            if (match := _re_extended_key.fullmatch(sequence)) is None:
+                return None
+
+            codes, end = match.groups(default="")
+            codepoint_str, modifiers_str, text_str, *_ = codes.split(";") + ["", "", ""]
+
+            codepoint_part = codepoint_str.partition(":")[0]
+            mod_part, _, event_type = modifiers_str.partition(":")
+            if event_type == "3":
+                # Kitty key-release event: consume cleanly without firing actions.
+                return [events.Key(Keys.Ignore, sequence)]
+
+            try:
+                codepoint = int(codepoint_part or "1")
+                modifiers = int(mod_part or "0")
+            except ValueError:
+                return None
+
+            # Normalize XTerm modifyOtherKeys: CSI 27;<mod>;<key>~
+            if end == "~" and codepoint == 27 and text_str.isdecimal():
+                mapped_cp = int(text_str)
+                if mapped_cp in (9, 13, 27, 127):
+                    codepoint = mapped_cp
+                    end = "u"
+                    text_str = ""
+
+            key_events: list[events.Key] = []
+            functional = FUNCTIONAL_KEYS.get(f"{codepoint}{end}", "")
+
+            for text in self._parse_colon_codepoints(text_str):
+                if (
+                    functional
+                    and text is not None
+                    and text.isprintable()
+                    and text not in ("\r", "\n", "\t")
+                ):
+                    name = _character_to_key(text) if not text.isalnum() else text
+                    name = KEY_NAME_REPLACEMENTS.get(name, name)
+                    key_events.append(events.Key(name, text))
+                    continue
+
+                if not (key := functional):
+                    key = _character_to_key(text if text else chr(codepoint))
+
+                key_tokens: list[str] = []
+                if (
+                    modifiers
+                    and key not in MODIFIER_FUNCTIONAL_KEYS
+                    and text_str is not None
+                ):
+                    modifier_bits = modifiers - 1
+                    mod_names = ("alt", "ctrl", "super", "hyper", "meta")
+                    if modifier_bits & 1 and (text is None or text.isspace()):
+                        key_tokens.append("shift")
+                    for bit, modifier in enumerate(mod_names, 1):
+                        if modifier == "alt" and text is not None:
+                            continue
+                        if modifier_bits & (1 << bit):
+                            key_tokens.append(modifier)
+
+                key_tokens.sort()
+                if key is not None:
+                    key_tokens.append(key)
+                key_events.append(
+                    events.Key(
+                        "+".join(key_tokens),
+                        text
+                        or (
+                            None
+                            if modifiers
+                            else SPECIAL_KEY_TO_CHARACTER.get(key, None)
+                        ),
+                    )
+                )
+            return key_events
+
     class EofAwareLinuxDriver(LinuxDriver):
-        """Linux input loop that exits the app when the terminal disconnects.
+        """Linux/macOS input loop with EOF exit, disambiguate-only Kitty mode and IME guard.
 
         Upstream treats an empty stdin read as "no data this turn" and keeps
         polling: once the pseudo-terminal master is closed (or stdin reaches
@@ -433,14 +579,38 @@ def _load_app_classes() -> None:
         read returns ``b""``, so the input thread spins at 100% CPU and the
         app never exits. This override exits the app on the empty read or on
         a terminal read that fails with an I/O error.
+
+        During ``start_application_mode``, the Kitty keyboard protocol push is
+        narrowed from flag 25 (which enables ``REPORT_ALL_KEYS``) to flag 1
+        (``DISAMBIGUATE_ESCAPE_CODES``), preserving ``Shift+Enter`` / ``Esc``
+        disambiguation while keeping IME composition on the terminal's normal
+        text path. Each read chunk also runs through
+        :func:`_filter_ime_burst_events` so a trailing Enter leaked in the same
+        read as committed text does not submit prematurely.
         """
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._intercept_kitty_push = False
+
+        def start_application_mode(self) -> None:
+            self._intercept_kitty_push = True
+            try:
+                super().start_application_mode()
+            finally:
+                self._intercept_kitty_push = False
+
+        def write(self, data: str) -> None:
+            if self._intercept_kitty_push and _KITTY_PUSH_RE.match(data):
+                data = _KITTY_DISAMBIGUATE_SEQ
+            super().write(data)
 
         def run_input_thread(self) -> None:
             selector = selectors.SelectSelector()
             selector.register(self.fileno, selectors.EVENT_READ)
             fileno = self.fileno
             EVENT_READ = selectors.EVENT_READ
-            parser = XTermParser(self._debug)
+            parser = ImeAwareXTermParser(self._debug)
             feed = parser.feed
             tick = parser.tick
             decode = getincrementaldecoder("utf-8")().decode
@@ -467,7 +637,8 @@ def _load_app_classes() -> None:
                             if not final:
                                 exit_on_input_end()
                             break
-                        for event in feed(unicode_data):
+                        batch = _filter_ime_burst_events(list(feed(unicode_data)))
+                        for event in batch:
                             self.process_message(event)
                 for event in tick():
                     self.process_message(event)
@@ -490,12 +661,12 @@ def _load_app_classes() -> None:
         return [
             "keys:",
             "  enter            send the draft",
-            "  ctrl+j           insert a newline (shift+enter / alt+enter when"
-            " the terminal reports them)",
+            "  shift+enter      insert a newline (alt+enter when reported by"
+            " the terminal)",
             "  \\ + enter        continue the line (the trailing \\ is removed)",
-            "  esc              stop the running turn; close the menu otherwise",
-            "  ctrl+c           stop the running turn; clear the draft; press"
-            " twice when idle and empty to quit",
+            "  ctrl+c           stop the running turn or clear the draft;"
+            " press twice to quit",
+            "  esc              close the command menu or modal dialogs",
             "  ctrl+d           delete right; quit when the draft is empty and"
             " idle",
             "  ctrl+r           search this session's input history",
@@ -530,19 +701,17 @@ def _load_app_classes() -> None:
     class ChatInput(TextArea):
         """The chat draft editor.
 
-        Enter submits, ctrl+j (and shift+enter / alt+enter when the terminal
-        reports them) insert a newline, and the app layer decides between
-        send, queue and commands. All routing happens in ``_on_key`` so the
-        widget's default bindings (copy on ctrl+c, redo on ctrl+y, escape
-        focus moves) never swallow chat keys. Bracketed paste arrives as one
-        ``Paste`` event and is inserted as text - it can never trigger a
-        submit by itself.
+        Enter submits, shift+enter (and alt+enter when the terminal reports it)
+        inserts a newline, and the app layer decides between send, queue and
+        commands. All routing happens in ``_on_key`` so the widget's default
+        bindings (copy on ctrl+c, redo on ctrl+y, escape focus moves) never
+        swallow chat keys. Bracketed paste arrives as one ``Paste`` event and
+        is inserted as text - it can never trigger a submit by itself.
         """
 
         BINDINGS = [
             Binding("enter", "submit", "Send", show=True),
-            Binding("ctrl+j", "newline", "Newline", show=True),
-            Binding("escape", "chat_escape", "Stop", show=True),
+            Binding("shift+enter", "newline", "Newline", show=True),
             Binding("ctrl+r", "history_search", "Search", show=True),
             Binding("ctrl+o", "toggle_turns", "Collapse", show=True),
             Binding("ctrl+t", "toggle_view", "Final only", show=True),
@@ -650,12 +819,24 @@ def _load_app_classes() -> None:
                 app.cancel_exit_window()
             handled = True
             if key == "enter":
-                if self._line_ends_with_continuation():
+                # Defensive guard: if an extended-key enter event still carries
+                # printable IME text, insert it instead of submitting.
+                if (
+                    event.is_printable
+                    and isinstance(event.character, str)
+                    and event.character not in ("\r", "\n")
+                ):
+                    self.insert(event.character)
+                elif self._line_ends_with_continuation():
                     self._strip_continuation_and_newline()
                 else:
                     app.handle_enter()
-            elif key in ("ctrl+j", "shift+enter", "alt+enter"):
+            elif key in ("shift+enter", "alt+enter"):
                 self.insert("\n")
+            elif key == "ctrl+j":
+                # Ctrl+J newline is removed; consume raw LF / Ctrl+J as a no-op
+                # so neither inserts a newline nor gets misread as submit.
+                handled = True
             elif key == "ctrl+c":
                 app.handle_ctrl_c()
             elif key == "escape":
@@ -707,9 +888,6 @@ def _load_app_classes() -> None:
 
         def action_newline(self) -> None:
             self.insert("\n")
-
-        def action_chat_escape(self) -> None:
-            self.app.handle_escape()
 
         def action_history_search(self) -> None:
             self.app.open_history_search()
@@ -782,9 +960,10 @@ def _load_app_classes() -> None:
         """Searchable modal model selection, grouped by provider.
 
         The result is ``(entry, thinking)`` on confirmation, ``None`` on
-        cancellation. The thinking page opens on top of this screen, so
-        cancelling it returns here with nothing applied; only a confirmed
-        thinking choice dismisses this screen.
+        cancellation. Focus stays in the search input while up/down move the
+        option highlight (skipping disabled provider headers). The thinking
+        page opens on top of this screen, so cancelling it returns here with
+        nothing applied; only a confirmed thinking choice dismisses this screen.
         """
 
         CSS = """
@@ -802,16 +981,24 @@ def _load_app_classes() -> None:
             height: auto;
             color: $text-muted;
         }
+        #model-picker #modal-exit-hint {
+            height: auto;
+            color: $warning;
+            display: none;
+        }
         #model-picker OptionList {
             height: auto;
             max-height: 14;
+        }
+        #model-picker OptionList > .option-list--option-highlighted {
+            color: $block-cursor-foreground;
+            background: $block-cursor-background;
+            text-style: $block-cursor-text-style;
         }
         """
 
         BINDINGS = [
             Binding("escape", "cancel", "Cancel"),
-            Binding("ctrl+c", "cancel", "Cancel"),
-            Binding("down", "focus_list", show=False),
         ]
 
         def __init__(
@@ -830,7 +1017,7 @@ def _load_app_classes() -> None:
         def compose(self) -> ComposeResult:
             with Vertical(id="model-picker"):
                 yield Static(
-                    "Select a model - type to filter, enter confirms, esc cancels",
+                    "Select a model - type to filter, ↑/↓ navigate, enter confirms, esc cancels",
                     classes="picker-title",
                 )
                 yield Input(
@@ -838,10 +1025,48 @@ def _load_app_classes() -> None:
                 )
                 yield Static("", id="model-picker-status", markup=False)
                 yield OptionList(id="model-picker-options")
+                yield Static("", id="modal-exit-hint", markup=False)
 
         def on_mount(self) -> None:
             self._populate("")
             self.call_after_refresh(self.query_one("#picker-search", Input).focus)
+
+        def set_exit_hint(self, text: str | None) -> None:
+            try:
+                hint = self.query_one("#modal-exit-hint", Static)
+            except Exception:  # noqa: BLE001 - teardown races
+                return
+            hint.update(text or "")
+            hint.display = bool(text)
+
+        def on_key(self, event: Any) -> None:
+            if event.key != "ctrl+c":
+                self.app.cancel_exit_window()
+            try:
+                search = self.query_one("#picker-search", Input)
+                option_list = self.query_one("#model-picker-options", OptionList)
+            except Exception:  # noqa: BLE001 - teardown races
+                return
+            if self.focused is search:
+                if event.key == "down":
+                    option_list.action_cursor_down()
+                    event.stop()
+                    event.prevent_default()
+                elif event.key == "up":
+                    option_list.action_cursor_up()
+                    event.stop()
+                    event.prevent_default()
+                elif event.key == "pagedown":
+                    option_list.action_page_down()
+                    event.stop()
+                    event.prevent_default()
+                elif event.key == "pageup":
+                    option_list.action_page_up()
+                    event.stop()
+                    event.prevent_default()
+
+        def on_mouse_down(self, _event: Any) -> None:
+            self.app.cancel_exit_window()
 
         def _populate(self, query: str) -> None:
             option_list = self.query_one("#model-picker-options", OptionList)
@@ -877,6 +1102,8 @@ def _load_app_classes() -> None:
                 option_list.highlighted = (
                     highlight_index if highlight_index >= 0 else first_selectable
                 )
+            else:
+                option_list.highlighted = None
             status = self.query_one("#model-picker-status", Static)
             status.update(
                 f"{shown} models" if shown else f"no model matches {query.strip()!r}"
@@ -884,17 +1111,17 @@ def _load_app_classes() -> None:
 
         def on_input_changed(self, event: Input.Changed) -> None:
             if event.input.id == "picker-search":
+                self.app.cancel_exit_window()
                 self._populate(event.value)
 
         def on_input_submitted(self, event: Input.Submitted) -> None:
             if event.input.id == "picker-search":
+                self.app.cancel_exit_window()
                 self._select_highlighted()
 
         def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+            self.app.cancel_exit_window()
             self._select_highlighted()
-
-        def action_focus_list(self) -> None:
-            self.query_one("#model-picker-options", OptionList).focus()
 
         def _select_highlighted(self) -> None:
             option_list = self.query_one("#model-picker-options", OptionList)
@@ -902,7 +1129,7 @@ def _load_app_classes() -> None:
             if highlighted is None:
                 return
             option = option_list.get_option_at_index(highlighted)
-            if option.id is None:
+            if option.disabled or option.id is None:
                 return
             entry = self._entries_by_id.get(option.id)
             if entry is None:
@@ -933,6 +1160,12 @@ def _load_app_classes() -> None:
         def _thinking_result(self, entry: Any) -> Callable[[Any], None]:
             def _apply(choice: Any) -> None:
                 if choice is _THINKING_CANCEL:
+                    try:
+                        self.call_after_refresh(
+                            self.query_one("#picker-search", Input).focus
+                        )
+                    except Exception:  # noqa: BLE001 - teardown races
+                        pass
                     return  # back on the list, nothing changed
                 thinking = None if choice is _THINKING_DEFAULT else choice
                 self.dismiss((entry, thinking))
@@ -940,6 +1173,7 @@ def _load_app_classes() -> None:
             return _apply
 
         def action_cancel(self) -> None:
+            self.app.cancel_exit_window()
             self.dismiss(None)
 
     class ThinkingPickerScreen(ModalScreen[Any]):
@@ -961,6 +1195,11 @@ def _load_app_classes() -> None:
             background: $surface;
             padding: 1 2;
         }
+        #thinking-picker #modal-exit-hint {
+            height: auto;
+            color: $warning;
+            display: none;
+        }
         #thinking-picker OptionList {
             height: auto;
             max-height: 12;
@@ -969,7 +1208,6 @@ def _load_app_classes() -> None:
 
         BINDINGS = [
             Binding("escape", "cancel", "Back"),
-            Binding("ctrl+c", "cancel", "Back"),
         ]
 
         def __init__(
@@ -983,7 +1221,8 @@ def _load_app_classes() -> None:
         def compose(self) -> ComposeResult:
             with Vertical(id="thinking-picker"):
                 yield Static(
-                    f"Thinking intensity for {self._model_id} - esc goes back",
+                    f"Thinking intensity for {self._model_id} - ↑/↓ select, enter confirms,"
+                    " esc goes back",
                     classes="picker-title",
                 )
                 option_list = OptionList(id="thinking-picker-options")
@@ -991,13 +1230,30 @@ def _load_app_classes() -> None:
                 for index, choice in enumerate(self._choices):
                     option_list.add_option(Option(choice.label, id=str(index)))
                 yield option_list
+                yield Static("", id="modal-exit-hint", markup=False)
 
         def on_mount(self) -> None:
             option_list = self.query_one("#thinking-picker-options", OptionList)
             option_list.highlighted = max(0, min(self._preselect, len(self._choices)))
             self.call_after_refresh(option_list.focus)
 
+        def set_exit_hint(self, text: str | None) -> None:
+            try:
+                hint = self.query_one("#modal-exit-hint", Static)
+            except Exception:  # noqa: BLE001 - teardown races
+                return
+            hint.update(text or "")
+            hint.display = bool(text)
+
+        def on_key(self, event: Any) -> None:
+            if event.key != "ctrl+c":
+                self.app.cancel_exit_window()
+
+        def on_mouse_down(self, _event: Any) -> None:
+            self.app.cancel_exit_window()
+
         def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+            self.app.cancel_exit_window()
             option_id = event.option.id
             if option_id == "default":
                 self.dismiss(_THINKING_DEFAULT)
@@ -1008,6 +1264,7 @@ def _load_app_classes() -> None:
                 self.dismiss(_THINKING_CANCEL)
 
         def action_cancel(self) -> None:
+            self.app.cancel_exit_window()
             self.dismiss(_THINKING_CANCEL)
 
     class HistorySearchScreen(ModalScreen[str | None]):
@@ -1032,16 +1289,24 @@ def _load_app_classes() -> None:
             height: auto;
             color: $text-muted;
         }
+        #history-search #modal-exit-hint {
+            height: auto;
+            color: $warning;
+            display: none;
+        }
         #history-search OptionList {
             height: auto;
             max-height: 12;
+        }
+        #history-search OptionList > .option-list--option-highlighted {
+            color: $block-cursor-foreground;
+            background: $block-cursor-background;
+            text-style: $block-cursor-text-style;
         }
         """
 
         BINDINGS = [
             Binding("escape", "cancel", "Cancel"),
-            Binding("ctrl+c", "cancel", "Cancel"),
-            Binding("down", "focus_list", show=False),
         ]
 
         def __init__(self, history: list[str]) -> None:
@@ -1058,10 +1323,48 @@ def _load_app_classes() -> None:
                 yield Input(placeholder="search…", id="history-query")
                 yield Static("", id="history-search-status", markup=False)
                 yield OptionList(id="history-options")
+                yield Static("", id="modal-exit-hint", markup=False)
 
         def on_mount(self) -> None:
             self._populate("")
             self.call_after_refresh(self.query_one("#history-query", Input).focus)
+
+        def set_exit_hint(self, text: str | None) -> None:
+            try:
+                hint = self.query_one("#modal-exit-hint", Static)
+            except Exception:  # noqa: BLE001 - teardown races
+                return
+            hint.update(text or "")
+            hint.display = bool(text)
+
+        def on_key(self, event: Any) -> None:
+            if event.key != "ctrl+c":
+                self.app.cancel_exit_window()
+            try:
+                query = self.query_one("#history-query", Input)
+                option_list = self.query_one("#history-options", OptionList)
+            except Exception:  # noqa: BLE001 - teardown races
+                return
+            if self.focused is query:
+                if event.key == "down":
+                    option_list.action_cursor_down()
+                    event.stop()
+                    event.prevent_default()
+                elif event.key == "up":
+                    option_list.action_cursor_up()
+                    event.stop()
+                    event.prevent_default()
+                elif event.key == "pagedown":
+                    option_list.action_page_down()
+                    event.stop()
+                    event.prevent_default()
+                elif event.key == "pageup":
+                    option_list.action_page_up()
+                    event.stop()
+                    event.prevent_default()
+
+        def on_mouse_down(self, _event: Any) -> None:
+            self.app.cancel_exit_window()
 
         def _populate(self, query: str) -> None:
             option_list = self.query_one("#history-options", OptionList)
@@ -1079,6 +1382,8 @@ def _load_app_classes() -> None:
                     break
             if shown:
                 option_list.highlighted = 0  # newest match preselected
+            else:
+                option_list.highlighted = None
             status = self.query_one("#history-search-status", Static)
             status.update(
                 f"{shown} matches" if shown else f"no history matches {query.strip()!r}"
@@ -1086,17 +1391,17 @@ def _load_app_classes() -> None:
 
         def on_input_changed(self, event: Input.Changed) -> None:
             if event.input.id == "history-query":
+                self.app.cancel_exit_window()
                 self._populate(event.value)
 
         def on_input_submitted(self, event: Input.Submitted) -> None:
             if event.input.id == "history-query":
+                self.app.cancel_exit_window()
                 self._bring_back()
 
         def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+            self.app.cancel_exit_window()
             self._bring_back()
-
-        def action_focus_list(self) -> None:
-            self.query_one("#history-options", OptionList).focus()
 
         def _bring_back(self) -> None:
             option_list = self.query_one("#history-options", OptionList)
@@ -1111,6 +1416,7 @@ def _load_app_classes() -> None:
                 self.dismiss(self._history[index])
 
         def action_cancel(self) -> None:
+            self.app.cancel_exit_window()
             self.dismiss(None)
 
     class HelpScreen(ModalScreen[None]):
@@ -1131,11 +1437,15 @@ def _load_app_classes() -> None:
             height: auto;
             max-height: 100%;
         }
+        #help-screen #modal-exit-hint {
+            height: auto;
+            color: $warning;
+            display: none;
+        }
         """
 
         BINDINGS = [
             Binding("escape", "close", "Close"),
-            Binding("ctrl+c", "close", "Close"),
         ]
 
         def __init__(self, session_info: str) -> None:
@@ -1148,8 +1458,25 @@ def _load_app_classes() -> None:
                     Static(self._session_info, markup=False, classes="picker-title"),
                     Static("\n".join(_key_help_lines()), markup=False),
                 )
+                yield Static("", id="modal-exit-hint", markup=False)
+
+        def set_exit_hint(self, text: str | None) -> None:
+            try:
+                hint = self.query_one("#modal-exit-hint", Static)
+            except Exception:  # noqa: BLE001 - teardown races
+                return
+            hint.update(text or "")
+            hint.display = bool(text)
+
+        def on_key(self, event: Any) -> None:
+            if event.key != "ctrl+c":
+                self.app.cancel_exit_window()
+
+        def on_mouse_down(self, _event: Any) -> None:
+            self.app.cancel_exit_window()
 
         def action_close(self) -> None:
+            self.app.cancel_exit_window()
             self.dismiss(None)
 
     class AgentTuiApp(App[None]):
@@ -1168,6 +1495,13 @@ def _load_app_classes() -> None:
             padding: 0 1;
             background: $panel;
             overflow: hidden;
+        }
+        #workspace-bar {
+            height: auto;
+            max-height: 5;
+            padding: 0 1;
+            background: $panel;
+            color: $text-muted;
         }
         #conversation {
             height: 1fr;
@@ -1248,7 +1582,7 @@ def _load_app_classes() -> None:
         """
 
         BINDINGS = [
-            Binding("ctrl+c", "chat_ctrl_c", "Stop/Quit", show=True),
+            Binding("ctrl+c", "chat_ctrl_c", "Stop/Quit", show=True, priority=True),
             # view controls work regardless of which widget holds focus
             # (the input routes them itself, so they rarely reach here)
             Binding("ctrl+o", "toggle_turns", "Collapse", show=False),
@@ -1269,7 +1603,12 @@ def _load_app_classes() -> None:
             self._entries = tuple(entries)
             self._entry = entry
             self._tools = tools
-            self._workspace = workspace
+            resolved_root = getattr(tools, "root", None)
+            self._workspace = (
+                resolved_root
+                if isinstance(resolved_root, Path)
+                else Path(workspace).resolve()
+            )
             self._session_factory = session_factory
             self._thinking = thinking
             self._session = session_factory(entry, tools, thinking)
@@ -1300,6 +1639,7 @@ def _load_app_classes() -> None:
             self._menu: CommandMenu = CommandMenu()
             # ctrl+c exit window (second press within 2s quits)
             self._exit_window_open = False
+            self._exit_prompt_text: str = _EXIT_CONFIRM_TEXT
             self._exit_timer: Any = None
             self._exit_pending = False
             # last turn outcome, shown until the next user action
@@ -1338,6 +1678,14 @@ def _load_app_classes() -> None:
             """The active conversation session."""
             return self._session
 
+        @property
+        def workspace_path(self) -> Path:
+            """Resolved absolute path of the active tool workspace."""
+            return self._workspace
+
+        def workspace_text(self) -> str:
+            return f"workspace: {self._workspace}"
+
         def header_text(self) -> str:
             entry = self._entry
             text = f"model: {entry.id} · {entry.display_provider}"
@@ -1362,6 +1710,7 @@ def _load_app_classes() -> None:
 
         def compose(self) -> ComposeResult:
             yield Static(self.header_text(), id="header", markup=False)
+            yield Static(self.workspace_text(), id="workspace-bar", markup=False)
             yield ConversationView(
                 id="conversation", on_follow_change=self._set_follow
             )
@@ -1443,11 +1792,9 @@ def _load_app_classes() -> None:
             self._post_turn_line(turn, "\n".join(lines), "error")
 
         def _post_files_note(self, turn: _TurnState, files: Any) -> None:
-            if files:
-                note = "files: " + ", ".join(files)
-            else:
-                note = "no files created"
-            self._post_turn_line(turn, note, "note")
+            if not files:
+                return
+            self._post_turn_line(turn, "files: " + ", ".join(files), "note")
 
         def _post_activity(self, turn: _TurnState, event: Any) -> None:
             """Mount one tool row plus its (collapsed) detail block.
@@ -1667,17 +2014,17 @@ def _load_app_classes() -> None:
 
         def _update_status(self) -> None:
             if self._exit_window_open:
-                text = "press ctrl+c again to quit"
+                text = self._exit_prompt_text
             elif self._stopping:
                 text = "stopping…"
             elif self._turn_running:
                 if not self._first_token_seen:
-                    text = "waiting for the first token… (esc stops)"
+                    text = "waiting for the first token… (ctrl+c stops)"
                 elif self._activity:
                     name = next(iter(self._activity.values()))["name"]
-                    text = f"running tool: {name}… (esc stops)"
+                    text = f"running tool: {name}… (ctrl+c stops)"
                 else:
-                    text = "generating… (esc stops)"
+                    text = "generating… (ctrl+c stops)"
             elif self._queue_paused and self._queue:
                 text = (
                     f"queue paused ({len(self._queue)} waiting) - enter"
@@ -1688,10 +2035,10 @@ def _load_app_classes() -> None:
             elif self._last_outcome == "cancelled":
                 text = "stopped"
             else:
-                text = "ready - enter sends · ctrl+j newline · / commands · ? help"
-            if self._queue and not self._turn_running:
+                text = "ready - enter sends · shift+enter newline · / commands · ? help"
+            if self._queue and not self._turn_running and not self._exit_window_open:
                 text += f" · {len(self._queue)} queued"
-            if self._unread and not self._follow:
+            if self._unread and not self._follow and not self._exit_window_open:
                 text += f" · ↓{self._unread} new (ctrl+end)"
             self._status_widget.update(text)
 
@@ -1709,8 +2056,9 @@ def _load_app_classes() -> None:
         def on_text_area_changed(self, event: Any) -> None:
             """Every draft edit: keep the height, menu and status in sync.
 
-            This fires for typing, ctrl+j, undo, yank, paste and programmatic
-            ``_set_input`` calls - the single point that reacts to text moves.
+            This fires for typing, shift+enter, undo, yank, paste and
+            programmatic ``_set_input`` calls - the single point that reacts
+            to text moves.
             """
             try:
                 box = self._input
@@ -1723,13 +2071,41 @@ def _load_app_classes() -> None:
             self._sync_command_menu()
             self._update_status()
 
+        def on_key(self, event: Any) -> None:
+            if event.key != "ctrl+c":
+                self.cancel_exit_window()
+
+        def on_mouse_down(self, _event: Any) -> None:
+            self.cancel_exit_window()
+
+        def _sync_modal_exit_hint(self, text: str | None) -> None:
+            if len(self.screen_stack) <= 1:
+                return
+            setter = getattr(self.screen, "set_exit_hint", None)
+            if callable(setter):
+                setter(text)
+
+        def _open_exit_window(self, text: str) -> None:
+            if self._exit_timer is not None:
+                self._exit_timer.stop()
+                self._exit_timer = None
+            self._exit_window_open = True
+            self._exit_prompt_text = text
+            self._exit_timer = self.set_timer(
+                _EXIT_WINDOW_SECONDS, self._expire_exit_window
+            )
+            self._sync_modal_exit_hint(text)
+            self._update_status()
+
         def cancel_exit_window(self) -> None:
             if not self._exit_window_open:
                 return
             self._exit_window_open = False
+            self._exit_prompt_text = _EXIT_CONFIRM_TEXT
             if self._exit_timer is not None:
                 self._exit_timer.stop()
                 self._exit_timer = None
+            self._sync_modal_exit_hint(None)
             self._update_status()
 
         # ---- enter: send / queue / commands ----------------------------------------
@@ -1804,7 +2180,7 @@ def _load_app_classes() -> None:
             if command == "/clear":
                 if self._turn_running or self._stopping or self._queue:
                     self._post_line(
-                        "Stop the turn (esc) and recall queued messages (up)"
+                        "Stop the turn (ctrl+c) and recall queued messages (up)"
                         " before /clear.",
                         "note",
                     )
@@ -1982,33 +2358,34 @@ def _load_app_classes() -> None:
             self.cancel_exit_window()
             if self._menu_open:
                 self._close_menu()  # keep the draft
-                return
-            if self._turn_running or self._stopping:
-                self._request_stop()
 
         def handle_ctrl_c(self) -> None:
-            if self._menu_open:
-                self._close_menu()
+            if self._exit_window_open:
+                if self._turn_running or self._stopping:
+                    self._request_stop()
+                self.exit()
+                return
+            if len(self.screen_stack) > 1:
+                self._open_exit_window(_EXIT_CONFIRM_TEXT)
                 return
             if self._turn_running or self._stopping:
                 self._request_stop()
+                self._open_exit_window(f"已中断本轮，{_EXIT_CONFIRM_TEXT}")
                 return
+            if self._menu_open:
+                self._close_menu()
             draft = self._input.text
             if draft:
                 self._record_history(draft)
                 self._set_input("")
                 self._post_line("draft cleared - up recalls it.", "note")
-                return
-            if self._exit_window_open:
-                self.exit()
-                return
-            self._exit_window_open = True
-            self._exit_timer = self.set_timer(2.0, self._expire_exit_window)
-            self._update_status()
+            self._open_exit_window(_EXIT_CONFIRM_TEXT)
 
         def _expire_exit_window(self) -> None:
             self._exit_window_open = False
+            self._exit_prompt_text = _EXIT_CONFIRM_TEXT
             self._exit_timer = None
+            self._sync_modal_exit_hint(None)
             self._update_status()
 
         def request_exit(self) -> None:
@@ -2022,7 +2399,7 @@ def _load_app_classes() -> None:
                 self.exit()
 
         def _request_stop(self) -> None:
-            """Idempotent stop request; repeated esc/ctrl+c never start a turn."""
+            """Idempotent stop request; repeated ctrl+c never starts a turn."""
             if not (self._turn_running or self._stopping):
                 return
             self._stopping = True
@@ -2351,7 +2728,7 @@ def _load_app_classes() -> None:
             self.toggle_final_only()
 
     class ProviderSetupApp(App[None]):
-        """Guided first-run provider setup: provider → credentials → models.
+        """Guided first-run provider setup: provider → base URL → API key → models.
 
         The provider list and the per-model reasoning metadata come from
         the models.dev catalog (loaded through ``catalog_loader``); the
@@ -2361,15 +2738,17 @@ def _load_app_classes() -> None:
         Every collaborator is injectable so the whole flow tests headless.
 
         Interaction contract: the provider page takes typing immediately
-        (search-first focus); the credential page advances with enter from
-        URL to key and only the final field submits; form drafts (including
-        the in-memory key) survive going back and forth; esc walks back one
-        stage and ctrl+c quits without saving; late fetch results never
-        yank the user back to a stage they left.
+        (search-first focus) with up/down navigating the list without leaving
+        the search box; credentials are split into two single-input steps
+        (Base URL then masked API key) with enter advancing and immediately
+        fetching models; selecting a model (enter or click) saves atomically
+        and exits into chat; form drafts survive going back and forth; esc
+        walks back one stage (shown only when a previous stage exists);
+        two consecutive ctrl+c presses quit without saving.
         """
 
         def get_driver_class(self) -> type:
-            # Same end-of-input exit as the chat screen.
+            # Same end-of-input exit and IME/Kitty handling as the chat screen.
             if sys.platform == "win32":
                 return super().get_driver_class()
             return EofAwareLinuxDriver
@@ -2391,6 +2770,16 @@ def _load_app_classes() -> None:
             color: $secondary;
             margin-top: 1;
         }
+        #provider-status {
+            color: $text-muted;
+            margin-top: 1;
+        }
+        #setup-exit-status {
+            height: 1;
+            padding: 0 2;
+            color: $warning;
+            display: none;
+        }
         ProviderSetupApp Input {
             margin-top: 1;
         }
@@ -2399,6 +2788,11 @@ def _load_app_classes() -> None:
             max-height: 12;
             margin-top: 1;
         }
+        ProviderSetupApp OptionList > .option-list--option-highlighted {
+            color: $block-cursor-foreground;
+            background: $block-cursor-background;
+            text-style: $block-cursor-text-style;
+        }
         ProviderSetupApp Button {
             margin-top: 1;
             margin-right: 1;
@@ -2406,7 +2800,7 @@ def _load_app_classes() -> None:
         """
 
         BINDINGS = [
-            Binding("ctrl+c", "quit_setup", "Quit without saving"),
+            Binding("ctrl+c", "quit_setup", "Quit", show=True, priority=True),
             Binding("escape", "wizard_back", "Back", show=True),
         ]
 
@@ -2437,8 +2831,16 @@ def _load_app_classes() -> None:
             self._fetch_token = 0
             self._saving = False
             self._model_labels: dict[str, str] = {}
+            # unified double-ctrl+c exit confirmation
+            self._exit_window_open = False
+            self._exit_timer: Any = None
             #: The saved models.yaml path after a successful save.
             self.result: Path | None = None
+
+        def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+            if action == "wizard_back":
+                return self._stage in ("custom_endpoint", "base_url", "api_key", "models")
+            return True
 
         def compose(self) -> ComposeResult:
             with Vertical(id="setup"):
@@ -2450,11 +2852,15 @@ def _load_app_classes() -> None:
                     classes="hint",
                 )
                 yield Vertical(id="setup-body")
+                yield Static("", id="cred-status", classes="status", markup=False)
+            yield Static("", id="setup-exit-status", markup=False)
             yield Footer()
 
         def on_mount(self) -> None:
+            self.refresh_bindings()
             # markup=False: status lines carry error codes in [brackets] that
             # Rich markup would otherwise swallow as style tags.
+            self._clear_cred_status()
             self._body.mount(
                 Static(
                     "Loading the provider catalog (models.dev)…",
@@ -2471,6 +2877,105 @@ def _load_app_classes() -> None:
         def _status_line(self, err: SnowError) -> str:
             steps = " ".join(err.next_steps or ())
             return f"error[{err.code}]: {err.message}\n  next: {steps}"
+
+        def _set_stage(self, stage: str) -> None:
+            self._stage = stage
+            self._clear_cred_status()
+            self.refresh_bindings()
+
+        def _clear_cred_status(self) -> None:
+            try:
+                status = self.query_one("#cred-status", Static)
+            except Exception:  # noqa: BLE001 - teardown races
+                return
+            status.update("")
+            status.display = False
+
+        def _set_cred_status(self, text: str) -> None:
+            try:
+                status = self.query_one("#cred-status", Static)
+            except Exception:  # noqa: BLE001 - teardown races
+                return
+            status.update(text)
+            status.display = bool(text)
+
+        # ---- exit confirmation ----------------------------------------------
+
+        def _open_exit_window(self) -> None:
+            if self._exit_timer is not None:
+                self._exit_timer.stop()
+                self._exit_timer = None
+            self._exit_window_open = True
+            self._exit_timer = self.set_timer(
+                _EXIT_WINDOW_SECONDS, self._expire_exit_window
+            )
+            try:
+                bar = self.query_one("#setup-exit-status", Static)
+                bar.update(_EXIT_CONFIRM_TEXT)
+                bar.display = True
+            except Exception:  # noqa: BLE001 - teardown races
+                pass
+
+        def cancel_exit_window(self) -> None:
+            if not self._exit_window_open:
+                return
+            self._exit_window_open = False
+            if self._exit_timer is not None:
+                self._exit_timer.stop()
+                self._exit_timer = None
+            try:
+                bar = self.query_one("#setup-exit-status", Static)
+                bar.update("")
+                bar.display = False
+            except Exception:  # noqa: BLE001 - teardown races
+                pass
+
+        def _expire_exit_window(self) -> None:
+            self._exit_window_open = False
+            self._exit_timer = None
+            try:
+                bar = self.query_one("#setup-exit-status", Static)
+                bar.update("")
+                bar.display = False
+            except Exception:  # noqa: BLE001 - teardown races
+                pass
+
+        def action_quit_setup(self) -> None:
+            if self._exit_window_open:
+                self.exit()
+                return
+            self._open_exit_window()
+
+        def on_key(self, event: Any) -> None:
+            if event.key != "ctrl+c":
+                self.cancel_exit_window()
+            if self._stage != "providers":
+                return
+            try:
+                filter_input = self.query_one("#provider-filter", Input)
+                option_list = self.query_one("#provider-list", OptionList)
+            except Exception:  # noqa: BLE001 - stage not mounted
+                return
+            if self.focused is filter_input:
+                if event.key == "down":
+                    option_list.action_cursor_down()
+                    event.stop()
+                    event.prevent_default()
+                elif event.key == "up":
+                    option_list.action_cursor_up()
+                    event.stop()
+                    event.prevent_default()
+                elif event.key == "pagedown":
+                    option_list.action_page_down()
+                    event.stop()
+                    event.prevent_default()
+                elif event.key == "pageup":
+                    option_list.action_page_up()
+                    event.stop()
+                    event.prevent_default()
+
+        def on_mouse_down(self, _event: Any) -> None:
+            self.cancel_exit_window()
 
         # ---- catalog stage --------------------------------------------------
 
@@ -2499,7 +3004,7 @@ def _load_app_classes() -> None:
             self._show_providers()
 
         def _catalog_failed(self, err: SnowError) -> None:
-            self._stage = "loading"
+            self._set_stage("loading")
             body = self._body
             status = body.query_one("#catalog-status", Static)
             status.update(self._status_line(err))
@@ -2508,15 +3013,15 @@ def _load_app_classes() -> None:
         # ---- provider stage ---------------------------------------------------
 
         def _show_providers(self) -> None:
-            self._stage = "providers"
+            self._set_stage("providers")
             body = self._body
             body.remove_children()
             body.mount(Static("Pick a model provider", classes="stage-title"))
             body.mount(
                 Static(
-                    "Type to filter; the list comes from the models.dev"
-                    " catalog. Pick 'Custom endpoint' for self-hosted vLLM,"
-                    " Ollama and other OpenAI-compatible services.",
+                    "Type to filter, ↑/↓ to highlight, enter to select."
+                    " Pick 'Custom endpoint' for self-hosted vLLM, Ollama and"
+                    " other OpenAI/Anthropic-compatible services.",
                     classes="hint",
                 )
             )
@@ -2527,17 +3032,27 @@ def _load_app_classes() -> None:
                     value=self._provider_query,
                 )
             )
+            status = Static("", id="provider-status", markup=False)
+            body.mount(status)
             option_list = OptionList(id="provider-list")
             self._add_provider_options(option_list, self._provider_query)
             body.mount(option_list)
-            self._highlight_provider_choice(option_list, self._provider_query)
+            self._highlight_provider_choice(option_list)
+            self._update_provider_status(option_list, self._provider_query)
             self.call_after_refresh(self.query_one("#provider-filter", Input).focus)
 
+        @staticmethod
+        def _custom_matches(needle: str) -> bool:
+            if not needle:
+                return True
+            if needle in _CUSTOM_PROVIDER_LABEL.lower():
+                return True
+            return any(needle in kw for kw in _CUSTOM_PROVIDER_KEYWORDS)
+
         def _add_provider_options(self, option_list: OptionList, query: str) -> None:
-            option_list.add_option(
-                Option("Custom endpoint (self-hosted vLLM, Ollama, …)", id="__custom__")
-            )
             needle = query.strip().lower()
+            if not needle:
+                option_list.add_option(Option(_CUSTOM_PROVIDER_LABEL, id="__custom__"))
             shown = 0
             for provider in self._providers:
                 if shown >= 300:
@@ -2547,6 +3062,8 @@ def _load_app_classes() -> None:
                     continue
                 option_list.add_option(Option(label, id=provider.id))
                 shown += 1
+            if needle and self._custom_matches(needle):
+                option_list.add_option(Option(_CUSTOM_PROVIDER_LABEL, id="__custom__"))
 
         def _rebuild_provider_options(self, query: str) -> None:
             try:
@@ -2555,115 +3072,227 @@ def _load_app_classes() -> None:
                 return
             option_list.clear_options()
             self._add_provider_options(option_list, query)
-            self._highlight_provider_choice(option_list, query)
+            self._highlight_provider_choice(option_list)
+            self._update_provider_status(option_list, query)
 
-        def _highlight_provider_choice(self, option_list: OptionList, query: str) -> None:
-            """With an active filter highlight the first matching provider;
-            otherwise the always-present custom endpoint entry is first."""
+        def _highlight_provider_choice(self, option_list: OptionList) -> None:
+            """Highlight the first available option, or None when empty."""
             if not option_list.option_count:
+                option_list.highlighted = None
                 return
-            highlighted = 0
-            if query.strip():
-                for index in range(1, option_list.option_count):
-                    option = option_list.get_option_at_index(index)
-                    if option.id and option.id != "__custom__":
-                        highlighted = index
-                        break
-            option_list.highlighted = highlighted
+            option_list.highlighted = 0
+
+        def _update_provider_status(self, option_list: OptionList, query: str) -> None:
+            try:
+                status = self.query_one("#provider-status", Static)
+            except Exception:  # noqa: BLE001 - stage not mounted
+                return
+            count = option_list.option_count
+            if count:
+                status.update(f"{count} options")
+            else:
+                status.update(
+                    f"no provider matches {query.strip()!r} — clear filter to"
+                    " pick Custom endpoint"
+                )
 
         def _select_highlighted_provider(self) -> None:
-            option_list = self.query_one("#provider-list", OptionList)
+            try:
+                option_list = self.query_one("#provider-list", OptionList)
+            except Exception:  # noqa: BLE001 - stage not mounted
+                return
             highlighted = option_list.highlighted
-            if highlighted is None:
+            if highlighted is None or option_list.option_count == 0:
                 return
             option = option_list.get_option_at_index(highlighted)
-            if option.id is None:
+            if option.disabled or option.id is None:
                 return
             self._choose_provider(option.id)
 
         def _choose_provider(self, option_id: str) -> None:
             if option_id == "__custom__":
                 self._provider = None
+                self._show_custom_endpoint()
             else:
                 self._provider = next(
                     (item for item in self._providers if item.id == option_id), None
                 )
-            self._show_credentials()
+                if self._provider is None:
+                    return
+                self._show_base_url()
 
-        # ---- credentials stage ---------------------------------------------------
+        # ---- credentials stages (split single-input steps) --------------------
 
         @property
         def _provider_key(self) -> str:
             return "__custom__" if self._provider is None else str(self._provider.id)
 
-        def _capture_cred_draft(self) -> None:
-            """Snapshot the current credential fields into the wizard draft."""
-            try:
-                draft = {
-                    "base_url": self._input_value("base-url"),
-                    "api_key": self._input_value("api-key"),
-                }
-            except Exception:  # noqa: BLE001 - stage not mounted
-                return
-            if self._provider is None:
-                draft["custom_id"] = self._input_value("custom-id")
+        def _provider_draft(self) -> dict[str, str]:
+            return self._form_drafts.setdefault(self._provider_key, {})
+
+        def _capture_current_stage_draft(self) -> None:
+            """Snapshot the currently mounted credential field into the draft."""
+            draft = self._provider_draft()
+            if self._stage == "custom_endpoint":
+                try:
+                    draft["custom_id"] = self._input_value("custom-id")
+                except Exception:  # noqa: BLE001
+                    pass
                 try:
                     draft["protocol"] = str(
                         self.query_one("#custom-protocol", Select).value
                     )
-                except Exception:  # noqa: BLE001 - stage not mounted
-                    draft["protocol"] = "openai"
-            self._form_drafts[self._provider_key] = draft
+                except Exception:  # noqa: BLE001
+                    draft.setdefault("protocol", "openai")
+            elif self._stage == "base_url":
+                try:
+                    draft["base_url"] = self._input_value("base-url")
+                except Exception:  # noqa: BLE001
+                    pass
+            elif self._stage == "api_key":
+                try:
+                    draft["api_key"] = self._input_value("api-key")
+                except Exception:  # noqa: BLE001
+                    pass
 
-        def _show_credentials(self) -> None:
-            self._stage = "credentials"
+        def _show_custom_endpoint(self) -> None:
+            self._set_stage("custom_endpoint")
             body = self._body
             body.remove_children()
-            draft = self._form_drafts.get(self._provider_key, {})
-            custom = self._provider is None
-            if custom:
-                body.mount(Static("Custom endpoint", classes="stage-title"))
+            draft = self._provider_draft()
+            body.mount(Static("Custom endpoint", classes="stage-title"))
+            body.mount(
+                Static(
+                    "Choose a provider id (slug) and protocol; press enter to"
+                    " continue to Base URL (esc goes back).",
+                    classes="hint",
+                )
+            )
+            body.mount(
+                Input(
+                    placeholder="provider id, e.g. my-vllm",
+                    id="custom-id",
+                    value=draft.get("custom_id", ""),
+                )
+            )
+            body.mount(
+                Select(
+                    [("openai", "openai"), ("anthropic", "anthropic")],
+                    value=draft.get("protocol", "openai"),
+                    allow_blank=False,
+                    id="custom-protocol",
+                )
+            )
+            body.mount(Button("Continue", id="custom-next", variant="primary"))
+            self.call_after_refresh(self.query_one("#custom-id", Input).focus)
+
+        def _submit_custom_endpoint(self) -> None:
+            provider_id = self._input_value("custom-id")
+            if not provider_id or _PROVIDER_ID_RE.match(provider_id) is None:
+                self._report_invalid_provider_id()
+                return
+            self._capture_current_stage_draft()
+            self._show_base_url()
+
+        def _show_base_url(self) -> None:
+            self._set_stage("base_url")
+            body = self._body
+            body.remove_children()
+            draft = self._provider_draft()
+            if self._provider is None:
+                custom_id = draft.get("custom_id", "")
+                protocol = draft.get("protocol", "openai")
+                body.mount(
+                    Static(f"Custom endpoint: {custom_id}", classes="stage-title")
+                )
+                body.mount(Static(f"protocol: {protocol}", classes="hint"))
                 body.mount(
                     Static(
-                        "Choose a provider id (slug) and the protocol; the model"
-                        " list is fetched from your endpoint. Enter advances to"
-                        " the next field.",
+                        "Step 1/2: Enter the endpoint Base URL, then press"
+                        " enter (esc goes back).",
                         classes="hint",
-                    )
-                )
-                body.mount(
-                    Input(
-                        placeholder="provider id, e.g. my-vllm",
-                        id="custom-id",
-                        value=draft.get("custom_id", ""),
-                    )
-                )
-                body.mount(
-                    Select(
-                        [("openai", "openai"), ("anthropic", "anthropic")],
-                        value=draft.get("protocol", "openai"),
-                        allow_blank=False,
-                        id="custom-protocol",
                     )
                 )
                 base_prefill = draft.get("base_url", "")
             else:
                 provider = self._provider
                 body.mount(
-                    Static(f"Provider: {provider.name} ({provider.id})", classes="stage-title")
+                    Static(
+                        f"Provider: {provider.name} ({provider.id})",
+                        classes="stage-title",
+                    )
                 )
                 body.mount(Static(f"protocol: {provider.protocol}", classes="hint"))
-                if provider.env_var:
-                    body.mount(
-                        Static(
-                            f"The provider documents the key environment variable"
-                            f" {provider.env_var}.",
-                            classes="hint",
-                        )
+                body.mount(
+                    Static(
+                        "Step 1/2: Base URL (press enter to use the catalog"
+                        " default or edit it; esc goes back).",
+                        classes="hint",
                     )
+                )
                 base_prefill = draft.get("base_url", "") or provider.api_base
             body.mount(
                 Input(value=base_prefill, placeholder="https://…/v1", id="base-url")
+            )
+            self.call_after_refresh(self.query_one("#base-url", Input).focus)
+
+        def _submit_base_url(self) -> None:
+            base_url = self._input_value("base-url")
+            problem = self._base_url_problem(base_url)
+            if problem is not None:
+                self._report_base_url_error(problem)
+                return
+            self._provider_draft()["base_url"] = base_url
+            self._show_api_key()
+
+        def _show_api_key(self) -> None:
+            self._set_stage("api_key")
+            body = self._body
+            body.remove_children()
+            draft = self._provider_draft()
+            if self._provider is None:
+                custom_id = draft.get("custom_id", "")
+                protocol = draft.get("protocol", "openai")
+                body.mount(
+                    Static(f"Custom endpoint: {custom_id}", classes="stage-title")
+                )
+                body.mount(
+                    Static(
+                        f"protocol: {protocol}  ·  base URL: {draft.get('base_url', '')}",
+                        classes="hint",
+                        markup=False,
+                    )
+                )
+            else:
+                provider = self._provider
+                body.mount(
+                    Static(
+                        f"Provider: {provider.name} ({provider.id})",
+                        classes="stage-title",
+                    )
+                )
+                body.mount(
+                    Static(
+                        f"protocol: {provider.protocol}  ·  base URL:"
+                        f" {draft.get('base_url') or provider.api_base}",
+                        classes="hint",
+                        markup=False,
+                    )
+                )
+                if provider.env_var:
+                    body.mount(
+                        Static(
+                            f"The provider documents the key environment"
+                            f" variable {provider.env_var}.",
+                            classes="hint",
+                        )
+                    )
+            body.mount(
+                Static(
+                    "Step 2/2: Paste or type the API key, then press enter to"
+                    " load models (esc edits Base URL).",
+                    classes="hint",
+                )
             )
             body.mount(
                 Input(
@@ -2673,16 +3302,12 @@ def _load_app_classes() -> None:
                     value=draft.get("api_key", ""),
                 )
             )
-            body.mount(Button("Fetch models", id="fetch-models", variant="primary"))
-            body.mount(Button("Back", id="back-providers"))
-            body.mount(Static("", id="cred-status", classes="status", markup=False))
-            first_focus = "#custom-id" if custom else "#base-url"
-            self.call_after_refresh(self.query_one(first_focus, Input).focus)
+            self.call_after_refresh(self.query_one("#api-key", Input).focus)
 
         # ---- model stage ------------------------------------------------------
 
         def _show_models(self, models: list[Any]) -> None:
-            self._stage = "models"
+            self._set_stage("models")
             body = self._body
             body.remove_children()
             source = models[0].source if models else "endpoint"
@@ -2705,16 +3330,9 @@ def _load_app_classes() -> None:
             if option_list.option_count:
                 option_list.highlighted = 0
             body.mount(
-                Button(
-                    "Save and start chatting", id="save-provider", variant="primary",
-                    disabled=True,
-                )
-            )
-            body.mount(Button("Back", id="back-credentials"))
-            body.mount(
                 Static(
-                    "up/down to browse - enter marks a model as the default;"
-                    " nothing is saved until the second enter on the button.",
+                    "↑/↓ to browse - enter or click a model to save and start"
+                    " chatting; esc goes back.",
                     id="save-status",
                     classes="status",
                     markup=False,
@@ -2723,50 +3341,41 @@ def _load_app_classes() -> None:
             self.call_after_refresh(option_list.focus)
 
         def _choose_model(self, model_id: str) -> None:
+            if self._saving:
+                return
             self._chosen_model = model_id
             try:
                 option_list = self.query_one("#model-list", OptionList)
-                save_button = self.query_one("#save-provider", Button)
-                status = self.query_one("#save-status", Static)
+                for index in range(option_list.option_count):
+                    option = option_list.get_option_at_index(index)
+                    if option.id is None:
+                        continue
+                    label = self._model_labels.get(option.id, option.id)
+                    option_list.replace_option_prompt(
+                        option.id, ("● " if option.id == model_id else "  ") + label
+                    )
             except Exception:  # noqa: BLE001 - stage not mounted yet
-                return
-            for index in range(option_list.option_count):
-                option = option_list.get_option_at_index(index)
-                if option.id is None:
-                    continue
-                label = self._model_labels.get(option.id, option.id)
-                option_list.replace_option_prompt(
-                    option.id, ("● " if option.id == model_id else "  ") + label
-                )
-            save_button.disabled = False
-            save_button.focus()
-            status.update(
-                f"enter saves and starts the chat - default model: {model_id}"
-            )
+                pass
+            self._save()
 
         # ---- widget events ------------------------------------------------------
 
         def on_input_changed(self, event: Input.Changed) -> None:
+            self.cancel_exit_window()
             if event.input.id != "provider-filter":
                 return
             self._provider_query = event.value
             self._rebuild_provider_options(event.value)
 
         def on_input_submitted(self, event: Input.Submitted) -> None:
+            self.cancel_exit_window()
             input_id = event.input.id
             if input_id == "provider-filter":
                 self._select_highlighted_provider()
             elif input_id == "custom-id":
-                provider_id = self._input_value("custom-id")
-                if not provider_id or _PROVIDER_ID_RE.match(provider_id) is None:
-                    self._report_invalid_provider_id()
-                    return
-                self._focus_or_report("#base-url")
+                self._submit_custom_endpoint()
             elif input_id == "base-url":
-                if self._base_url_ok():
-                    self._focus_or_report("#api-key")
-                else:
-                    self._report_base_url_error()
+                self._submit_base_url()
             elif input_id == "api-key":
                 self._start_fetch()
 
@@ -2776,32 +3385,27 @@ def _load_app_classes() -> None:
             except Exception:  # noqa: BLE001 - stage not mounted
                 pass
 
-        def _base_url_ok(self) -> bool:
-            return self._input_value("base-url").startswith(("http://", "https://"))
+        @staticmethod
+        def _base_url_problem(base_url: str) -> str | None:
+            from ..core.agent_models import _base_url_problem
+
+            if not base_url:
+                return "must start with https:// (or http:// for loopback hosts)"
+            return _base_url_problem(base_url)
 
         def _report_invalid_provider_id(self) -> None:
-            try:
-                status = self.query_one("#cred-status", Static)
-            except Exception:  # noqa: BLE001 - stage not mounted
-                return
-            status.update(
+            self._set_cred_status(
                 "error[invalid_provider_id]: the provider id must be a short slug"
                 " (letters, digits, '.', '_' or '-')."
             )
             self._focus_or_report("#custom-id")
 
-        def _report_base_url_error(self) -> None:
-            try:
-                status = self.query_one("#cred-status", Static)
-            except Exception:  # noqa: BLE001 - stage not mounted
-                return
-            status.update(
-                "error[invalid_base_url]: the base URL must start with"
-                " http:// or https://."
-            )
+        def _report_base_url_error(self, problem: str) -> None:
+            self._set_cred_status(f"error[invalid_base_url]: the base URL {problem}.")
             self._focus_or_report("#base-url")
 
         def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+            self.cancel_exit_window()
             if event.option_list.id == "provider-list":
                 if event.option.id:
                     self._choose_provider(event.option.id)
@@ -2809,30 +3413,32 @@ def _load_app_classes() -> None:
                 self._choose_model(event.option.id)
 
         def on_button_pressed(self, event: Button.Pressed) -> None:
+            self.cancel_exit_window()
             if event.button.id == "retry-catalog":
                 status = self._body.query_one("#catalog-status", Static)
                 status.update("Loading the provider catalog (models.dev)…")
                 self._catalog_worker()
-            elif event.button.id == "fetch-models":
-                self._start_fetch()
-            elif event.button.id == "back-providers":
-                self._capture_cred_draft()
-                self._show_providers()
-            elif event.button.id == "back-credentials":
-                self._show_models(self._discovered)
-            elif event.button.id == "save-provider":
-                self._save()
+            elif event.button.id == "custom-next":
+                self._submit_custom_endpoint()
 
         def action_wizard_back(self) -> None:
-            """Esc walks one stage back; the root stages ignore it."""
+            """Esc walks one stage back; root stages disable this action."""
+            self.cancel_exit_window()
             if self._stage == "models":
-                self._show_credentials()
-            elif self._stage == "credentials":
-                self._capture_cred_draft()
+                self._show_api_key()
+            elif self._stage == "api_key":
+                self._capture_current_stage_draft()
+                self._fetch_token += 1  # discard any in-flight fetch result
+                self._show_base_url()
+            elif self._stage == "base_url":
+                self._capture_current_stage_draft()
+                if self._provider is None:
+                    self._show_custom_endpoint()
+                else:
+                    self._show_providers()
+            elif self._stage == "custom_endpoint":
+                self._capture_current_stage_draft()
                 self._show_providers()
-
-        def action_quit_setup(self) -> None:
-            self.exit()
 
         # ---- flow helpers -------------------------------------------------------
 
@@ -2845,42 +3451,41 @@ def _load_app_classes() -> None:
         def _current_protocol(self) -> str:
             if self._provider is not None:
                 return self._provider.protocol
-            try:
-                return str(self.query_one("#custom-protocol", Select).value)
-            except Exception:  # noqa: BLE001 - stage not mounted
-                return "openai"
+            return self._provider_draft().get("protocol", "openai")
 
         def _current_provider_id(self) -> str:
             if self._provider is not None:
                 return self._provider.id
-            return self._input_value("custom-id")
+            return self._provider_draft().get("custom_id", "")
 
         def _start_fetch(self) -> None:
-            try:
-                status = self.query_one("#cred-status", Static)
-            except Exception:  # noqa: BLE001 - stage not mounted
-                return
+            draft = self._provider_draft()
             provider_id = self._current_provider_id()
-            base_url = self._input_value("base-url")
+            base_url = (
+                draft.get("base_url")
+                or (self._provider.api_base if self._provider is not None else "")
+            ).strip()
             api_key = self._input_value("api-key")
             if self._provider is None and (
                 not provider_id or _PROVIDER_ID_RE.match(provider_id) is None
             ):
+                self._show_custom_endpoint()
                 self._report_invalid_provider_id()
                 return
-            if not base_url.startswith(("http://", "https://")):
-                self._report_base_url_error()
+            problem = self._base_url_problem(base_url)
+            if problem is not None:
+                self._show_base_url()
+                self._report_base_url_error(problem)
                 return
             if not api_key:
-                status.update(
+                self._set_cred_status(
                     "error[missing_api_key]: enter the API key before fetching"
                     " models."
                 )
                 self._focus_or_report("#api-key")
                 return
-            # Credentials are captured here: the model stage below removes the
-            # input widgets, and saving must not depend on destroyed controls.
-            self._capture_cred_draft()
+            draft["api_key"] = api_key
+            draft["base_url"] = base_url
             self._pending = {
                 "provider_id": provider_id,
                 "protocol": self._current_protocol(),
@@ -2892,17 +3497,13 @@ def _load_app_classes() -> None:
 
         @work(exclusive=True, group="models")
         async def _fetch_models_worker(self, token: int) -> None:
-            try:
-                status = self.query_one("#cred-status", Static)
-            except Exception:  # noqa: BLE001 - stage left meanwhile
-                return
             pending = self._pending
             if pending is None:
                 return
             catalog_models: list[Any] = []
             if self._provider is not None:
                 catalog_models = list(self._catalog.models_for(self._provider.id))
-            status.update("Fetching models from the provider…")
+            self._set_cred_status("Fetching models from the provider…")
             try:
                 models = await self._model_lister(
                     protocol=pending["protocol"],
@@ -2929,20 +3530,17 @@ def _load_app_classes() -> None:
                 return
             # A late result must not pull the user back to the model stage if
             # they walked away while the request was in flight.
-            if token != self._fetch_token or self._stage != "credentials":
+            if token != self._fetch_token or self._stage != "api_key":
                 return
             self._discovered = list(models)
             self._chosen_model = None
             self._show_models(self._discovered)
 
         def _fetch_report(self, token: int, message: str) -> None:
-            """Report a fetch failure only if the credentials page is current."""
-            if token != self._fetch_token or self._stage != "credentials":
+            """Report a fetch failure only if the API key page is current."""
+            if token != self._fetch_token or self._stage != "api_key":
                 return
-            try:
-                self.query_one("#cred-status", Static).update(message)
-            except Exception:  # noqa: BLE001 - stage not mounted
-                pass
+            self._set_cred_status(message)
 
         def _save(self) -> None:
             if self._saving:
@@ -2971,7 +3569,11 @@ def _load_app_classes() -> None:
                     **({"name": model.name} if model.name else {}),
                     "reasoning": bool(model.reasoning),
                     **(
-                        {"reasoning_options": [dict(option) for option in model.reasoning_options]}
+                        {
+                            "reasoning_options": [
+                                dict(option) for option in model.reasoning_options
+                            ]
+                        }
                         if model.reasoning_options
                         else {}
                     ),
@@ -3012,4 +3614,5 @@ def _load_app_classes() -> None:
 
     globals()["AgentTuiApp"] = AgentTuiApp
     globals()["ProviderSetupApp"] = ProviderSetupApp
+    globals()["ImeAwareXTermParser"] = ImeAwareXTermParser
     _APP_LOADED = True

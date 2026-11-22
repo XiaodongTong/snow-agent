@@ -539,6 +539,11 @@ class WorkspaceTools:
 
     # ---- public API -----------------------------------------------------------
 
+    @property
+    def root(self) -> Path:
+        """Resolved absolute path of the workspace directory."""
+        return self._root
+
     def schemas(self) -> list[dict]:
         """JSON Schema definitions of the four tools (fresh copies)."""
         return copy.deepcopy(_TOOL_SCHEMAS)

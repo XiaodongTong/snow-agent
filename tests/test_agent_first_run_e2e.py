@@ -6,16 +6,18 @@ snow_agent agent chat`` under a pseudo-terminal, the real catalog loader,
 the real model discovery and the real save path. models.dev and one
 OpenAI-protocol provider are played by a local HTTP server, so the chain
 runs offline and deterministically. The covered chain is the one a new
-user actually hits first: TTY check → setup wizard → catalog → provider →
-credentials → endpoint model listing → save models.yaml → reload → chat
-screen, plus the catalog-unreachable error path with a working Retry, the
-terminal-disconnect contract: closing the PTY master ends both the wizard
-and the chat process by themselves instead of leaving a 100% CPU orphan
-behind, and the chat input contract driven as real terminal bytes: CR
-sends while LF (ctrl+j) and the reported shift+enter / alt+enter insert
-newlines, backslash + enter continues the line, bracketed paste stays one
-inert text insert, and esc stops a turn that is waiting for its first
-token.
+user actually hits first: TTY check → setup wizard → catalog → provider
+search-first ↑/↓ selection → split Base URL / masked API key steps →
+endpoint model listing → direct model save → reload → chat screen with
+resolved absolute workspace path, plus the catalog-unreachable error path
+with a working Retry, the terminal-disconnect contract, and the chat input
+contract driven as real terminal bytes: CR sends while Shift+Enter (Kitty
+CSI 13;2u & XTerm modifyOtherKeys CSI 27;2;13~), Alt+Enter and ``\\`` +
+enter insert newlines, Ctrl+J / raw LF neither inserts a newline nor
+submits, bracketed paste stays one inert text insert, Chinese & mixed IME
+commits (Kitty associated text CSI 13;...;<cp>u and same-read bursts) do
+not submit prematurely while subsequent Enter submits verbatim, Esc does
+not stop a running turn, and Ctrl+C stops / double Ctrl+C exits.
 """
 
 from __future__ import annotations
@@ -171,6 +173,14 @@ class LocalEndpoints:
 
     def catalog_document(self) -> dict:
         return {
+            "minimax-cn": {
+                "name": "MiniMax China (e2e)",
+                "api": "https://api.minimaxi.com/anthropic",
+                "env": ["MINIMAX_API_KEY"],
+                "models": {
+                    "MiniMax-M2.5": {"name": "MiniMax M2.5", "reasoning": False},
+                },
+            },
             "zhipu": {
                 "name": "Zhipu GLM (e2e)",
                 "api": self.base_url,
@@ -183,7 +193,7 @@ class LocalEndpoints:
                     },
                     "glm-e2e-b": {"reasoning": False},
                 },
-            }
+            },
         }
 
     @property
@@ -265,6 +275,10 @@ class PtyCli:
         if self._master is None:
             raise AssertionError("the PTY master is already closed")
         os.write(self._master, keys.encode("utf-8"))
+
+    def raw_output(self) -> bytes:
+        with self._buf_lock:
+            return self._buf
 
     def screen_text(self) -> str:
         with self._buf_lock:
@@ -349,29 +363,39 @@ def test_first_run_wizard_saves_config_and_enters_chat(tmp_path: Path) -> None:
         cwd=workspace,
     )
     try:
-        # Provider stage: one catalog provider behind "Custom endpoint"; the
-        # filter input owns focus, typing filters and highlights the match.
+        # Provider stage: filter input owns focus, ↑/↓ move highlight while
+        # focus stays in the search box; root screen hides invalid Esc Back.
         cli.wait_for("Pick a model provider")
         cli.wait_for("Zhipu GLM (e2e)")
+        assert "esc Back" not in cli.screen_text()
         time.sleep(0.4)  # settle: the filter input takes focus after refresh
-        _press(cli, "zhip", _ENTER)
+        # Arrow down twice from Custom endpoint -> MiniMax China -> Zhipu GLM,
+        # without Tab or mouse, then Enter directly from the search box.
+        _press(cli, _DOWN, _DOWN, _ENTER)
 
-        # Credentials stage with the catalog-prefilled base URL: enter on the
-        # URL advances to the key field, the final field's enter fetches.
+        # Step 1/2: Base URL with catalog-prefilled address; Enter advances to API key.
         cli.wait_for("Provider: Zhipu GLM (e2e)")
+        cli.wait_for("Step 1/2")
         cli.wait_for(endpoints.base_url)
-        time.sleep(0.4)  # settle: focus moves to the base URL input
-        _press(cli, _ENTER, "e2e-key-1", _ENTER)
+        time.sleep(0.4)
+        _press(cli, _ENTER)
 
-        # Model stage: the live endpoint listing, enriched by catalog metadata;
-        # the first model is highlighted, enter marks it as the default and
-        # focuses Save, the second enter saves.
+        # Step 2/2: masked API key; Enter immediately fetches models.
+        cli.wait_for("Step 2/2")
+        time.sleep(0.4)
+        _press(cli, "e2e-key-1", _ENTER)
+
+        # Model stage: single Enter on highlighted model immediately saves and
+        # enters chat (no second Enter on a Save button).
         cli.wait_for("2 models (endpoint)")
-        time.sleep(0.4)  # settle: the model list takes focus after refresh
-        _press(cli, _ENTER, _ENTER)
+        time.sleep(0.4)
+        _press(cli, _ENTER)
 
-        # After save the CLI reloads the config and starts the chat screen.
+        # After save the CLI reloads the config and starts the chat screen with
+        # the resolved absolute workspace path continuously visible.
         cli.wait_for("model: zhipu/glm-e2e-a")
+        cli.wait_for("workspace:")
+        assert str(workspace.resolve()) in "".join(cli.screen_text().splitlines())
     finally:
         cli.close()
         endpoints.stop()
@@ -497,12 +521,16 @@ def test_pty_master_close_exits_chat_process(tmp_path: Path) -> None:
 
 
 #: Control sequences the terminal really sends; sent as one write each so
-#: the parser sees them whole. Textual pushes kitty keyboard flags (CSI >25u)
-#: on start, so capable terminals report the modifier keys as CSI 13;<mod>u;
-#: the legacy ESC+CR spelling folds to plain enter and must not be claimed.
+#: the parser sees them whole. Our driver pushes Kitty disambiguate mode
+#: (CSI >1u) on start so Shift+Enter / Alt+Enter report as CSI 13;<mod>u,
+#: and also normalizes XTerm modifyOtherKeys (CSI 27;<mod>;13~).
 _ESC = "\x1b"
+_CTRL_C = "\x03"
 _SHIFT_ENTER = "\x1b[13;2u"
+_SHIFT_ENTER_MOD_OTHER = "\x1b[27;2;13~"
 _ALT_ENTER = "\x1b[13;3u"
+_KITTY_CTRL_J = "\x1b[106;5u"
+_KITTY_IME_NIHAO = "\x1b[13;1;20320:22909u"
 _PASTE_ON = "\x1b[200~"
 _PASTE_OFF = "\x1b[201~"
 
@@ -536,19 +564,10 @@ def _wait_chat_requests(endpoints: LocalEndpoints, count: int, *, timeout: float
     raise AssertionError(f"only {len(endpoints.chat_requests)} chat requests arrived; want {count}")
 
 
-def _wait_turn_done(cli: PtyCli, done_count: int, *, timeout: float = 30.0) -> None:
-    """Every finished or cancelled turn posts exactly one files note.
-
-    The screen buffer accumulates, so counting the note is the reliable way
-    to know how many turns have ended regardless of earlier output.
-    """
-    needle = "no files created"
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline and cli.proc.poll() is None:
-        if cli.screen_text().count(needle) >= done_count:
-            return
-        time.sleep(0.1)
-    raise AssertionError(f"turn count {done_count} not reached; screen was:\n{cli.screen_text()}")
+def _wait_reply(cli: PtyCli, expected_reply: str, *, timeout: float = 30.0) -> None:
+    """Wait until the echoed reply appears on screen and status returns ready."""
+    cli.wait_for(expected_reply, timeout=timeout)
+    time.sleep(0.3)
 
 
 def _last_user_content(endpoints: LocalEndpoints) -> str:
@@ -561,70 +580,101 @@ def _last_user_content(endpoints: LocalEndpoints) -> str:
     raise AssertionError(f"no user message in the request: {body}")
 
 
-def test_chat_pty_sends_once_newlines_continuation_and_paste(tmp_path: Path) -> None:
-    """Acceptance 1: real CR/LF, alt+enter, continuation and bracketed paste.
-
-    ``hello`` + enter reaches the fake endpoint exactly once with the exact
-    text; ctrl+j (LF), alt+enter (ESC CR) and ``\\`` + enter build multi-line
-    drafts; a bracketed paste with an inner ``/help`` line is one inert
-    insert that a single explicit enter submits verbatim.
-    """
+def test_chat_pty_sends_once_newlines_continuation_ime_and_paste(tmp_path: Path) -> None:
+    """Real terminal bytes: CR send, Shift+Enter/modifyOtherKeys, LF/Ctrl+J off, IME, paste."""
     endpoints = LocalEndpoints()
     config_dir = tmp_path / "config"
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
     try:
-        cli.wait_for("ready - enter sends")
+        cli.wait_for("ready - enter sends · shift+enter newline")
+        # Driver pushes Kitty flag 1 (disambiguate) rather than flag 25 (REPORT_ALL_KEYS)
+        raw = cli.raw_output()
+        assert b"\x1b[>1u" in raw
+        assert b"\x1b[>25u" not in raw
 
-        # plain enter sends once
+        # 1. Plain ASCII Enter sends once; no "no files created" note is appended
         _press(cli, "hello", _ENTER)
         _wait_chat_requests(endpoints, 1)
-        _wait_turn_done(cli, 1)
+        _wait_reply(cli, "echo: hello (done)")
         assert len(endpoints.chat_requests) == 1
         body = endpoints.chat_requests[0]
         assert body["model"] == "e2e-chat-model"
         assert body["stream"] is True
         assert _last_user_content(endpoints) == "hello"
-        cli.wait_for("echo: hello (done)")
+        assert "no files created" not in cli.screen_text()
 
-        # ctrl+j (LF) inserts a newline instead of sending
-        _press(cli, "a", "\n", "b", _ENTER)
+        # 2. Raw LF (\n) and Kitty Ctrl+J neither send nor insert a newline
+        _press(cli, "a", "\n", _KITTY_CTRL_J, "b")
+        time.sleep(0.3)
+        assert len(endpoints.chat_requests) == 1  # raw LF must NOT submit
+        _press(cli, _ENTER)
         _wait_chat_requests(endpoints, 2)
-        _wait_turn_done(cli, 2)
-        assert _last_user_content(endpoints) == "a\nb"
+        _wait_reply(cli, "echo: ab (done)")
+        assert _last_user_content(endpoints) == "ab"
 
-        # shift+enter and alt+enter as reported by the terminal: newline only
-        _press(cli, "c", _SHIFT_ENTER, "d", _ALT_ENTER, "e", _ENTER)
+        # 3. Shift+Enter (Kitty CSI 13;2u & XTerm modifyOtherKeys CSI 27;2;13~) and Alt+Enter
+        _press(cli, "c", _SHIFT_ENTER, "d", _SHIFT_ENTER_MOD_OTHER, "e", _ALT_ENTER, "f", _ENTER)
         _wait_chat_requests(endpoints, 3)
-        _wait_turn_done(cli, 3)
-        assert _last_user_content(endpoints) == "c\nd\ne"
+        _wait_reply(cli, "echo: c")
+        assert _last_user_content(endpoints) == "c\nd\ne\nf"
 
-        # \ + enter continues the line, the trailing backslash is removed
+        # 4. \ + enter continues the line, removing the trailing backslash
         _press(cli, "e \\", _ENTER, "f", _ENTER)
         _wait_chat_requests(endpoints, 4)
-        _wait_turn_done(cli, 4)
+        _wait_reply(cli, "echo: e ")
         assert _last_user_content(endpoints) == "e \nf"
 
-        # bracketed paste: multiline code with an inner /help stays inert
-        pasted = "run:\n    print('hi')\n/help"
+        # 5. Chinese and mixed Chinese+English normal commit then separate Enter submits cleanly
+        _press(cli, "你好 world", _ENTER)
+        _wait_chat_requests(endpoints, 5)
+        _wait_reply(cli, "echo: 你好 world (done)")
+        assert _last_user_content(endpoints) == "你好 world"
+
+        # 6. Kitty Enter with associated Chinese IME text inserts text WITHOUT submitting;
+        #    subsequent Enter sends the composed message.
+        _press(cli, _KITTY_IME_NIHAO)
+        time.sleep(0.4)
+        assert len(endpoints.chat_requests) == 5  # IME selection did NOT submit
+        _press(cli, "世界", _ENTER)
+        _wait_chat_requests(endpoints, 6)
+        _wait_reply(cli, "echo: 你好世界 (done)")
+        assert _last_user_content(endpoints) == "你好世界"
+
+        # 7. Same-read IME commit + leaked CR (Chinese & mixed): inserts text WITHOUT submitting;
+        #    next standalone Enter sends it verbatim.
+        cli.send("中文选词\r")
+        time.sleep(0.5)
+        assert len(endpoints.chat_requests) == 6  # leaked CR in same read did NOT submit
+        cli.send(" mixed\x1b[13u")
+        time.sleep(0.5)
+        assert len(endpoints.chat_requests) == 6
+        _press(cli, _ENTER)
+        _wait_chat_requests(endpoints, 7)
+        _wait_reply(cli, "echo: 中文选词 mixed (done)")
+        assert _last_user_content(endpoints) == "中文选词 mixed"
+
+        # 8. Bracketed paste: multiline code with Chinese & /help stays inert until explicit Enter
+        pasted = "run:\n    print('你好')\n/help"
         cli.send(_PASTE_ON + pasted + _PASTE_OFF)
         time.sleep(0.6)  # settle: one paste insert, no submit
-        assert len(endpoints.chat_requests) == 4
+        assert len(endpoints.chat_requests) == 7
         assert "commands:" not in cli.screen_text()  # /help was not executed
-        assert "print('hi')" in cli.screen_text()  # the paste is visible text
+        assert "print('你好')" in cli.screen_text()
         _press(cli, _ENTER)
-        _wait_chat_requests(endpoints, 5)
-        _wait_turn_done(cli, 5)
-        assert len(endpoints.chat_requests) == 5  # one paste, one send
-        assert _last_user_content(endpoints) == pasted  # kept verbatim
+        _wait_chat_requests(endpoints, 8)
+        _wait_reply(cli, "(done)")
+        assert len(endpoints.chat_requests) == 8
+        assert _last_user_content(endpoints) == pasted
+        assert "no files created" not in cli.screen_text()
     finally:
         cli.close()
         endpoints.stop()
 
 
-def test_chat_pty_esc_stops_first_token_wait_and_recovers(tmp_path: Path) -> None:
-    """Acceptance 2: esc during the first-token wait stops and recovers."""
+def test_chat_pty_ctrl_c_stops_esc_does_not_and_double_ctrl_c_exits(tmp_path: Path) -> None:
+    """Esc does not stop a running turn; 1st Ctrl+C stops + prompts; 2nd Ctrl+C exits."""
     endpoints = LocalEndpoints()
     endpoints.first_token_delay = 2.0
     config_dir = tmp_path / "config"
@@ -632,23 +682,86 @@ def test_chat_pty_esc_stops_first_token_wait_and_recovers(tmp_path: Path) -> Non
     workspace.mkdir()
     cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
     try:
-        cli.wait_for("ready - enter sends")
+        cli.wait_for("ready - enter sends · shift+enter newline")
 
         _press(cli, "hi", _ENTER)
         cli.wait_for("waiting for the first token")
-        time.sleep(0.3)  # settle: the stop request follows the running state
+        assert "esc stops" not in cli.screen_text()
+        time.sleep(0.3)
+        # Esc must NOT cancel the running turn
         _press(cli, _ESC)
-        cli.wait_for("stopping")
-        cli.wait_for("turn cancelled.")
-        assert len(endpoints.chat_requests) == 1  # the request had gone out
-        _wait_turn_done(cli, 1)
+        time.sleep(0.3)
+        assert "turn cancelled." not in cli.screen_text()
 
-        # input is usable again; a new turn runs to completion
+        # First Ctrl+C stops the turn and displays exit prompt
+        _press(cli, _CTRL_C)
+        cli.wait_for("再按一次 Ctrl+C 退出")
+        cli.wait_for("turn cancelled.")
+        assert len(endpoints.chat_requests) == 1
+        assert "no files created" not in cli.screen_text()
+
+        # Typing cancels the exit confirmation and recovers for another turn
+        endpoints.first_token_delay = 0.0
         _press(cli, "again", _ENTER)
         _wait_chat_requests(endpoints, 2)
-        _wait_turn_done(cli, 2)
+        _wait_reply(cli, "echo: again (done)")
         assert _last_user_content(endpoints) == "again"
-        cli.wait_for("echo: again (done)")
+
+        # With a non-empty draft, TWO consecutive Ctrl+C presses exit cleanly
+        _press(cli, "unsent draft", gap=0.3)
+        _press(cli, _CTRL_C, gap=0.3)
+        cli.wait_for("再按一次 Ctrl+C 退出")
+        assert cli.proc.poll() is None
+        _press(cli, _CTRL_C, gap=0.2)
+        exit_code = cli.wait_exit(timeout=10.0)
+        assert exit_code == 0
     finally:
         cli.close()
         endpoints.stop()
+
+
+def test_bare_launch_in_git_subdir_and_explicit_cwd_display_actual_workspace(
+    tmp_path: Path,
+) -> None:
+    """Bare snow-agent uses startup cwd even inside a Git subdir; --cwd overrides it."""
+    repo = tmp_path / "repo"
+    subdir = repo / "packages" / "nested-subdir"
+    subdir.mkdir(parents=True)
+    # Minimal .git marker so subdir is inside a Git repository
+    (repo / ".git").mkdir()
+
+    other_dir = tmp_path / "explicit-target"
+    other_dir.mkdir()
+
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "models.yaml").write_text(_CHAT_MODELS_YAML, encoding="utf-8")
+    (config_dir / "k.env").write_text("e2e-chat-key\n", encoding="utf-8")
+
+    # 1. Bare invocation inside Git subdirectory -> workspace is subdir (not repo root)
+    cli_bare = PtyCli(
+        [],
+        env={"SNOW_AGENT_CONFIG_DIR": str(config_dir)},
+        cwd=subdir,
+    )
+    try:
+        cli_bare.wait_for("model: e2e-chat-model")
+        cli_bare.wait_for("nested-subdir")
+        unwrapped = "".join(cli_bare.screen_text().splitlines())
+        assert str(subdir.resolve()) in unwrapped
+    finally:
+        cli_bare.close()
+
+    # 2. Explicit --cwd overrides startup directory
+    cli_explicit = PtyCli(
+        ["agent", "chat", "--cwd", str(other_dir)],
+        env={"SNOW_AGENT_CONFIG_DIR": str(config_dir)},
+        cwd=subdir,
+    )
+    try:
+        cli_explicit.wait_for("model: e2e-chat-model")
+        cli_explicit.wait_for("explicit-target")
+        unwrapped_explicit = "".join(cli_explicit.screen_text().splitlines())
+        assert str(other_dir.resolve()) in unwrapped_explicit
+    finally:
+        cli_explicit.close()

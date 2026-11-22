@@ -23,11 +23,12 @@
 
 覆盖 `agent` 交互式工具的真实使用链路,入口到出口:
 
-1. **首跑全链路**:TTY 判定 → 首跑向导启动 → 目录加载(真实 `load_catalog`)→ 供应商列表 → 凭据页(目录预填 base URL)→ 端点模型发现(真实 `discover_models`)→ 保存 models.yaml(真实 `save_provider`)→ 重载配置进入会话画面;并断言磁盘上 models.yaml 的内容与目录元数据(reasoning 选项)贯通。
+1. **首跑全链路**:TTY 判定 → 首跑向导启动 → 目录加载(真实 `load_catalog`)→ 供应商列表(搜索框直接 `↑`/`↓` 选定、首屏不显示 `esc Back`)→ 拆分凭据两步(Step 1/2 目录预填 base URL → Step 2/2 遮罩 API key)→ 端点模型发现(真实 `discover_models`)→ 模型列表单次 Enter 直接保存 models.yaml(真实 `save_provider`)→ 重载配置进入会话画面并持续展示解析后的绝对工作区路径;并断言磁盘上 models.yaml 的内容与目录元数据(reasoning 选项)贯通。
 2. **目录不可达错误路径**:错误码与 Retry 按钮真实上屏、向导存活,Retry 后恢复到供应商列表。
 3. **非 TTY 边界**:真实进程无 TTY 时输出结构化错误并退出,不挂起。
 4. **终端断开退出**:父进程关闭伪终端 master(不发任何信号)后,首跑向导与聊天画面进程都必须在数秒内自行退出;子进程以独立会话运行、无控制终端,及时退出即证明 TUI 主动停止对失效描述符的轮询,而非遗留 100% CPU 孤儿。
-5. **聊天输入契约**:真实进程 PTY 以终端字节驱动聊天画面——CR 发送一次并逐字断言请求体(本地假模型端点回显最后一条用户消息);LF(ctrl+j)与终端上报的 shift+enter / alt+enter(kitty `CSI 13;<mod>u`)仅插入换行;行尾 `\` + enter 续行并去掉该反斜杠;bracketed paste 含 `/` 与多行代码时保持原文、不自动执行,显式 enter 才提交;esc 在等待首 token 阶段停止轮次并恢复可输入。组件层 pilot 按键无法证明终端字节兼容,此条覆盖 CR/LF、粘贴括号与扩展键序列。
+5. **聊天输入、IME 与退出契约**:真实进程 PTY 以终端字节驱动聊天画面——驱动推送 Kitty flag 1(`CSI >1u`)而非 `CSI >25u`;CR 发送一次并逐字断言请求体(且无新文件时不追加 `no files created`);Shift+Enter(Kitty `CSI 13;2u` 与 XTerm modifyOtherKeys `CSI 27;2;13~`)、Alt+Enter(`CSI 13;3u`)与行尾 `\` + enter 仅插入换行;原始 LF(`\n`)与 Kitty Ctrl+J(`CSI 106;5u`)既不发送也不换行;中文与中英混合正常提交及 IME 选词字节(Kitty 关联文本 `CSI 13;1;<cp>u` 与同次读取的 `<text>\r` / `<text>CSI 13u` 突发)不误发,再次按 Enter 正常发送;bracketed paste 含中文、`/` 与多行代码时保持原文、不自动执行;Esc 在等待首 token 阶段不停止轮次,首次 Ctrl+C 停止轮次并提示「再按一次 Ctrl+C 退出」,连续两次 Ctrl+C(含带草稿状态)直接退出。组件层 pilot 按键无法证明终端字节兼容,此条覆盖真实字节路径(注:PTY 字节测试不能替代真实桌面终端 + 系统 IME 的交互实测)。
+6. **工作区路径契约**:在 Git 子目录中裸跑 `python -m snow_agent` 默认以启动时的当前子目录为工具工作区(而非仓库根),显式 `--cwd` 覆盖生效,并在界面持续显示解析后的绝对路径。
 
 TUI 用户可见文本(错误码 `error[code]:` 等)必须字面渲染:状态 Static 一律 `markup=False`,否则 Rich markup 会吞掉 `[code]`;该契约由第 1、2 条对真实屏幕的断言保证。
 
