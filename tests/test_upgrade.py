@@ -300,7 +300,14 @@ def test_classify_pip_pipx_uv_and_refusals() -> None:
             uv_bin="/usr/bin/uv",
         )
     )
-    assert uv.command == ("/usr/bin/uv", "tool", "upgrade", "snow-agent")
+    assert uv.command == (
+        "/usr/bin/uv",
+        "tool",
+        "upgrade",
+        "--reinstall-package",
+        "snow-agent",
+        "snow-agent",
+    )
 
     uv_by_path = classify_install(
         make_env(prefix="/opt/uv/tools/snow-agent", uv_bin="/usr/bin/uv")

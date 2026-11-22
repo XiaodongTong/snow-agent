@@ -6,6 +6,9 @@ proxy environment (``https_proxy``, otherwise ``all_proxy``, honoring
 TLS verification stays enabled. The install step follows how this process was
 installed: pip in the current interpreter, pipx, or ``uv tool``. Editable
 checkouts, local or VCS installs, and one-shot uvx environments are not replaced.
+The uv tool upgrade passes ``--reinstall-package snow-agent`` (implying a
+cache refresh for it) so cached PyPI index metadata cannot hide a release
+published moments ago.
 """
 
 from __future__ import annotations
@@ -200,7 +203,15 @@ def classify_install(env: InstallEnv) -> InstallInfo:
     parts = _path_parts(env.prefix)
     if env.uv_receipt or _has_uv_tool(parts):
         if env.uv_bin:
-            return _ready("uv", (env.uv_bin, "tool", "upgrade", PACKAGE))
+            # uv caches PyPI index metadata, so a release published minutes ago
+            # can resolve as "Nothing to upgrade". --reinstall-package implies a
+            # cache refresh for snow-agent only; the upgrade command runs after
+            # PyPI already confirmed a newer version, so the forced reinstall
+            # never fires without a real upgrade pending.
+            return _ready(
+                "uv",
+                (env.uv_bin, "tool", "upgrade", "--reinstall-package", PACKAGE, PACKAGE),
+            )
         return _refuse(
             "uv",
             "upgrade_tool_missing",
