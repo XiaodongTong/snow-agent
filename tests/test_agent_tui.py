@@ -1,12 +1,13 @@
-"""Headless TUI tests for the built-in agent (plan: TUI interaction alignment).
+"""Headless TUI tests for the built-in agent.
 
 The textual App is driven through ``app.run_test()`` with real key presses
-whenever the behaviour lives in key routing: enter sends, ctrl+j inserts a
-newline, esc stops a turn, the command menu consumes navigation keys. The
-fake session factory is injected into the constructor, so no model adapter
-and no network are involved; fake sessions yield real ``agent_loop`` event
-dataclasses. The project tests run on plain pytest without an asyncio
-plugin, so every test drives its async body with ``asyncio.run``.
+whenever the behaviour lives in key routing: enter sends, shift+enter inserts
+a newline, ctrl+c stops/clears and double ctrl+c quits, the command menu
+consumes navigation keys. The fake session factory is injected into the
+constructor, so no model adapter and no network are involved; fake sessions
+yield real ``agent_loop`` event dataclasses. The project tests run on plain
+pytest without an asyncio plugin, so every test drives its async body with
+``asyncio.run``.
 """
 
 from __future__ import annotations
@@ -173,11 +174,22 @@ def test_app_builds_with_fake_factory_and_header(tmp_path: Path) -> None:
             header = str(app.query_one("#header", Static).content)
             assert "gpt-6-luna" in header
             assert "openai" in header
+            # workspace bar continuously shows the resolved absolute tool workspace
+            ws_bar = str(app.query_one("#workspace-bar", Static).content)
+            assert str(app._tools.root) in ws_bar
+            assert app.workspace_path == app._tools.root
             assert app.turn_running is False
             assert app.session is sessions[first.id]
-            # compact status line with the minimal idle hint
+            # compact status line with shift+enter hint, no ctrl+j
             status = str(app.query_one("#status", Static).content)
-            assert "ready" in status and "enter" in status
+            assert "ready" in status and "enter" in status and "shift+enter" in status
+            assert "ctrl+j" not in status
+            # footer shows shift+enter Newline, never ctrl+j or esc Stop
+            footer_text = app.screen._compositor.render_strips()[-1].text
+            assert "Newline" in footer_text
+            assert "^j" not in footer_text and "ctrl+j" not in footer_text
+            assert "Stop" not in footer_text or "^c" in footer_text
+            assert "esc Stop" not in footer_text
             # the chat input holds focus, not any top control
             assert app.query_one("#input", TextArea).has_focus
 
@@ -192,7 +204,9 @@ async def press_enter_and_finish(app: Any, pilot: Any) -> None:
 # ---- send, newline and continuation -----------------------------------------------
 
 
-def test_enter_sends_once_and_ctrl_j_inserts_newline(tmp_path: Path) -> None:
+def test_enter_sends_once_shift_enter_inserts_newline_and_ctrl_j_disabled(
+    tmp_path: Path,
+) -> None:
     first, second = make_entries(tmp_path)
     session = FakeTuiSession(
         first,
@@ -218,23 +232,29 @@ def test_enter_sends_once_and_ctrl_j_inserts_newline(tmp_path: Path) -> None:
             assert any("hello task" in text for text in static_texts(app, ".user-msg"))
             assert any("files: out.md" in text for text in static_texts(app, ".note"))
 
-            # ctrl+j inserts a newline instead of sending
+            # ctrl+j is removed: neither inserts a newline nor submits
             await type_text(pilot, "ab")
             await pilot.press("ctrl+j")
+            await pilot.pause()
+            assert box.text == "ab"
+            assert session.turn_texts == ["hello task"]
+
+            # shift+enter and alt+enter insert a newline
+            await pilot.press("shift+enter")
             await type_text(pilot, "cd")
             await pilot.pause()
             assert box.text == "ab\ncd"
             await press_enter_and_finish(app, pilot)
             assert session.turn_texts == ["hello task", "ab\ncd"]
+            # turn without created files must NOT append "no files created"
+            assert not any(
+                "no files created" in text for text in static_texts(app, ".note")
+            )
 
-            # shift+enter and alt+enter also insert a newline
             await type_text(pilot, "x")
-            await pilot.press("shift+enter")
-            await pilot.pause()
-            assert box.text.endswith("x\n")
             await pilot.press("alt+enter")
             await pilot.pause()
-            assert box.text.endswith("x\n\n")
+            assert box.text == "x\n"
             box.text = ""
 
     asyncio.run(scenario())
@@ -389,7 +409,7 @@ def test_kill_yank_and_undo_roundtrip(tmp_path: Path) -> None:
 # ---- stop, exit and ctrl+c layering ------------------------------------------------------
 
 
-def test_escape_cancels_running_turn_and_is_idempotent(tmp_path: Path) -> None:
+def test_escape_does_not_stop_running_turn_and_ctrl_c_stops(tmp_path: Path) -> None:
     first, second = make_entries(tmp_path)
     session = FakeTuiSession(
         first,
@@ -409,43 +429,48 @@ def test_escape_cancels_running_turn_and_is_idempotent(tmp_path: Path) -> None:
             await type_text(pilot, "first")
             await pilot.press("enter")
             await wait_until(lambda: app.turn_running, pilot)
-            # the input stays editable while the turn runs
+            # the input stays editable while the turn runs; status mentions ctrl+c, not esc
             assert box.read_only is False
+            running_status = str(app.query_one("#status", Static).content)
+            assert "esc stops" not in running_status
+            assert "ctrl+c" in running_status
             await type_text(pilot, "next draft")
             await pilot.pause()
             assert box.text == "next draft"
 
+            # Esc Stop is removed: escape must NOT cancel the running turn
             await pilot.press("escape")
             await pilot.pause()
-            status = str(app.query_one("#status", Static).content)
-            # the fake turn may already be done after one pause; the visible
-            # stop lifecycle itself is covered by the PTY regression
-            assert "stopping" in status or "stopped" in status
-            await pilot.press("escape")  # repeated stop is a no-op
-            await pilot.pause()
+            assert app.turn_running is True
+            assert session.cancel_requested is False
+
+            # First Ctrl+C stops the running turn and opens the exit window
+            await pilot.press("ctrl+c")
             await wait_until(lambda: not app.turn_running, pilot)
             assert session.cancel_requested is True
+            assert app._exit_window_open is True
+            assert "再按一次 Ctrl+C 退出" in str(app.query_one("#status", Static).content)
             assert any("turn cancelled." in text for text in static_texts(app, ".note"))
-            assert "stopped" in str(app.query_one("#status", Static).content)
+            assert not any("no files created" in text for text in static_texts(app, ".note"))
 
-            # the next turn keeps the same conversation session
+            # Another key cancels the exit window; the next turn keeps the same session
             assert app.session is session
             box.text = "follow-up"
             await pilot.press("enter")
             await wait_until(lambda: not app.turn_running, pilot)
+            assert app._exit_window_open is False
             assert session.turn_texts == ["first", "follow-up"]
             assert any("second answer" in m.source for m in app.query(Markdown))
 
     asyncio.run(scenario())
 
 
-def test_ctrl_c_layers_cancel_clear_draft_then_double_quit(tmp_path: Path) -> None:
+def test_ctrl_c_double_press_exits_idle_draft_running_and_modals(tmp_path: Path) -> None:
     first, second = make_entries(tmp_path)
     session = FakeTuiSession(
         first,
         [
             [TextDelta("part"), WaitCancel(), TurnCancelled(created_files=())],
-            [],
         ],
     )
     app = make_app(tmp_path, {first.id: session}, first, second)
@@ -456,39 +481,120 @@ def test_ctrl_c_layers_cancel_clear_draft_then_double_quit(tmp_path: Path) -> No
             box = app.query_one("#input", TextArea)
             box.focus()
             await pilot.pause()
-            await type_text(pilot, "running task")
-            await pilot.press("enter")
-            await wait_until(lambda: app.turn_running, pilot)
-            await pilot.press("ctrl+c")  # cancels the running turn
-            await wait_until(lambda: not app.turn_running, pilot)
-            assert session.cancel_requested is True
 
-            # idle with a draft: ctrl+c clears it and keeps it recallable
+            # 1. Idle with draft: 1st ctrl+c clears (recallable via up) AND opens exit window
             box.text = "precious draft"
             await pilot.pause()
             await pilot.press("ctrl+c")
             await pilot.pause()
             assert box.text == ""
             assert app._history[-1] == "precious draft"
+            assert app._exit_window_open is True
+            assert "再按一次 Ctrl+C 退出" in str(app.query_one("#status", Static).content)
+            # Pressing up cancels the exit window and recalls the draft
             await pilot.press("up")
             await pilot.pause()
+            assert app._exit_window_open is False
             assert box.text == "precious draft"
 
-            # idle and empty: the first ctrl+c opens a quit window
+            # 2. Idle empty: 1st ctrl+c opens window, typing cancels it
             box.text = ""
             await pilot.pause()
             await pilot.press("ctrl+c")
             await pilot.pause()
             assert app._exit_window_open is True
-            assert "ctrl+c again" in str(app.query_one("#status", Static).content)
-            # typing cancels the window
+            assert "再按一次 Ctrl+C 退出" in str(app.query_one("#status", Static).content)
             await pilot.press("x")
             await pilot.pause()
             assert app._exit_window_open is False
-            await pilot.press("ctrl+c")  # clear the x draft
+
+            # 3. Modal screen: 1st ctrl+c shows prompt on modal (does NOT just close modal),
+            #    another key cancels it, Esc still closes the modal
+            box.text = "/model"
+            await pilot.press("enter")
+            await wait_until(lambda: bool(screen_query(app, "#model-picker-options")), pilot)
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            assert app.is_running
+            assert screen_query(app, "#model-picker-options")
+            modal_hint = app.screen.query_one("#modal-exit-hint", Static)
+            assert modal_hint.display is True
+            assert "再按一次 Ctrl+C 退出" in str(modal_hint.content)
+            await pilot.press("down")
+            await pilot.pause()
+            assert app._exit_window_open is False
+            assert modal_hint.display is False
+            await pilot.press("escape")
+            await wait_until(lambda: not screen_query(app, "#model-picker-options"), pilot)
+
+            # 4. Idle with non-empty draft: TWO consecutive ctrl+c presses exit (not three!)
+            box.text = "unsent draft"
             await pilot.pause()
             await pilot.press("ctrl+c")
-            await pilot.press("ctrl+c")  # second press within the window quits
+            await pilot.pause()
+            assert app.is_running
+            assert app._exit_window_open is True
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            assert not app.is_running
+
+    asyncio.run(scenario())
+
+
+def test_ctrl_c_double_press_during_running_turn_exits_immediately(tmp_path: Path) -> None:
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(
+        first,
+        [
+            [WaitCancel(), TurnCancelled(created_files=())],
+            [TurnFinished("should not run", ())],
+        ],
+    )
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            box = app.query_one("#input", TextArea)
+            box.focus()
+            await type_text(pilot, "first")
+            await pilot.press("enter")
+            await wait_until(lambda: app.turn_running, pilot)
+            await type_text(pilot, "queued")
+            await pilot.press("enter")
+            await pilot.pause()
+            # 1st ctrl+c stops turn, pauses queue and shows exit prompt
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            assert session.cancel_requested is True
+            assert app.queue_paused is True
+            assert app._exit_window_open is True
+            assert "再按一次 Ctrl+C 退出" in str(app.query_one("#status", Static).content)
+            # Immediate 2nd ctrl+c exits directly
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            assert not app.is_running
+
+    asyncio.run(scenario())
+
+
+def test_ctrl_c_double_press_on_modal_exits_app(tmp_path: Path) -> None:
+    first, second = make_entries(tmp_path)
+    app = make_app(tmp_path, {first.id: FakeTuiSession(first, [])}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            await pilot.press("question_mark")
+            await pilot.pause()
+            assert screen_query(app, "#help-screen")
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            assert app.is_running
+            assert "再按一次 Ctrl+C 退出" in str(
+                app.screen.query_one("#modal-exit-hint", Static).content
+            )
+            await pilot.press("ctrl+c")
             await pilot.pause()
             assert not app.is_running
 
@@ -560,12 +666,16 @@ def test_ctrl_d_running_and_escape_idle_do_nothing(tmp_path: Path) -> None:
             await pilot.pause()
             assert app.is_running
             assert app.turn_running
-            await pilot.press("escape")
+            await pilot.press("escape")  # running: escape no longer stops
+            await pilot.pause()
+            assert app.turn_running
+            await pilot.press("ctrl+c")  # first ctrl+c stops the turn
             await wait_until(lambda: not app.turn_running, pilot)
-            # idle escape does nothing and stays alive
+            # idle escape cancels exit window and stays alive
             await pilot.press("escape")
             await pilot.pause()
             assert app.is_running
+            assert app._exit_window_open is False
 
     asyncio.run(scenario())
 
@@ -643,16 +753,16 @@ def test_up_recalls_queued_message_and_cancel_pauses_queue(tmp_path: Path) -> No
             await type_text(pilot, "queued two")
             await pilot.press("enter")
             await pilot.pause()
-            await pilot.press("escape")  # cancel → queue paused
+            await pilot.press("ctrl+c")  # cancel → queue paused + exit window
             await wait_until(lambda: not app.turn_running, pilot)
             assert app.queue_paused is True
             assert app.queued_messages == ("queued one", "queued two")
-            status = str(app.query_one("#status", Static).content)
-            assert "paused" in status
-
-            # up recalls the most recent queued message for editing
+            # up cancels the exit window and recalls the most recent queued message
             await pilot.press("up")
             await pilot.pause()
+            assert app._exit_window_open is False
+            status = str(app.query_one("#status", Static).content)
+            assert "paused" in status
             assert box.text == "queued two"
             assert app.queued_messages == ("queued one",)
             box.text = "queued two edited"
@@ -1018,8 +1128,9 @@ def test_slash_help_lists_commands_from_single_table(tmp_path: Path) -> None:
             joined = "\n".join(notes)
             for cmd in tui.CHAT_COMMANDS:
                 assert cmd["usage"] in joined
-            assert "ctrl+j" in joined
-            assert "esc" in joined
+            assert "shift+enter" in joined
+            assert "ctrl+j" not in joined
+            assert "stop the running turn" not in joined.lower().split("esc", 1)[1].splitlines()[0]
 
     asyncio.run(scenario())
 
@@ -1136,7 +1247,7 @@ def test_clear_and_model_refused_while_running(tmp_path: Path) -> None:
             await pilot.press("enter")
             await pilot.pause()
             notes = static_texts(app, ".note")
-            assert any("Stop the turn" in text for text in notes)
+            assert any("Stop the turn (ctrl+c)" in text for text in notes)
             assert box.text == "/clear"  # the draft stays
             box.text = ""
             await pilot.pause()
@@ -1145,7 +1256,7 @@ def test_clear_and_model_refused_while_running(tmp_path: Path) -> None:
             await pilot.pause()
             assert not screen_query(app, "#model-picker-options")
             assert box.text == "/model"
-            await pilot.press("escape")  # stop the turn
+            await pilot.press("ctrl+c")  # stop the turn
             await wait_until(lambda: not app.turn_running, pilot)
 
     asyncio.run(scenario())
@@ -1161,14 +1272,12 @@ async def focus_and_enter(pilot: Any, option_list: Any) -> None:
 
 
 async def pick_highlighted(pilot: Any, option_list: Any) -> None:
-    """Confirm the highlighted option through real keys.
+    """Confirm the highlighted option directly via enter.
 
-    Picker screens start with the search input focused: down moves focus to
-    the list, enter confirms whatever is highlighted.
+    Picker screens keep focus in the search input while up/down move the
+    highlight; enter confirms whatever is highlighted without changing focus.
     """
-    if not option_list.has_focus:
-        await pilot.press("down")
-        await pilot.pause()
+    del option_list
     await pilot.press("enter")
 
 
@@ -1200,15 +1309,71 @@ def test_model_picker_search_and_current_marking(tmp_path: Path) -> None:
             assert any("● gpt-6-luna" in prompt for prompt in prompts)
             highlighted = picker.get_option_at_index(picker.highlighted)
             assert highlighted.id == first.id  # the current model is preselected
-            search.value = "zhipu"
+
+            # up/down from search box moves highlight across groups, skipping disabled headers
+            await pilot.press("down")
+            await pilot.pause()
+            assert search.has_focus  # focus stays in the search input
+            assert picker.get_option_at_index(picker.highlighted).id == second.id
+            await pilot.press("up")
+            await pilot.pause()
+            assert search.has_focus
+            assert picker.get_option_at_index(picker.highlighted).id == first.id
+
+            # continuing to type filters immediately while focus is still in search
+            await type_text(pilot, "zhipu")
             await pilot.pause()
             status = str(app.screen.query_one("#model-picker-status", Static).content)
             assert "1" in status
             assert picker.get_option_at_index(picker.highlighted).id == second.id
+
+            # empty search result: enter must not select or dismiss
             search.value = "nothing-matches"
             await pilot.pause()
             status = str(app.screen.query_one("#model-picker-status", Static).content)
             assert "no model matches" in status
+            assert picker.highlighted is None
+            await pilot.press("enter")
+            await pilot.pause()
+            assert screen_query(app, "#model-picker-options")
+            assert app.current_entry.id == first.id
+
+    asyncio.run(scenario())
+
+
+def test_model_picker_keyboard_nav_and_thinking_direct_select_keeps_history(
+    tmp_path: Path,
+) -> None:
+    first, second = make_grouped_entries(tmp_path)
+    shared = FakeTuiSession(first, [])
+    sessions = {first.id: shared, second.id: shared}
+    app = make_grouped_app(tmp_path, sessions, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            picker = await open_model_picker(pilot, app)
+            search = app.screen.query_one("#picker-search", Input)
+            assert search.has_focus
+            # down skips the disabled "── Zhipu GLM ──" header onto zhipu/glm-4.7
+            await pilot.press("down")
+            await pilot.pause()
+            assert search.has_focus
+            assert picker.get_option_at_index(picker.highlighted).id == second.id
+            # enter directly from search box opens thinking picker for zhipu/glm-4.7
+            await pilot.press("enter")
+            await wait_until(
+                lambda: bool(screen_query(app, "#thinking-picker-options")), pilot
+            )
+            thinking = app.screen.query_one("#thinking-picker-options", OptionList)
+            await wait_until(lambda: thinking.has_focus, pilot)
+            # keyboard down twice (default -> low -> high) then enter
+            await pilot.press("down")
+            await pilot.press("down")
+            await pilot.press("enter")
+            await wait_until(lambda: app.current_entry.id == second.id, pilot)
+            assert app.current_thinking.effort == "high"
+            assert app.session is shared  # existing session history preserved
 
     asyncio.run(scenario())
 
@@ -1451,7 +1616,20 @@ def test_scroll_follow_pauses_and_ctrl_end_returns(tmp_path: Path) -> None:
 
 def test_narrow_terminal_keeps_core_layout_usable(tmp_path: Path) -> None:
     first, second = make_entries(tmp_path)
-    app = make_app(tmp_path, {first.id: FakeTuiSession(first, [])}, first, second)
+    long_ws = (
+        tmp_path
+        / "very-long-workspace-segment-alpha"
+        / "nested-directory-beta"
+        / "subproject-gamma"
+    )
+    long_ws.mkdir(parents=True)
+    app = tui.AgentTuiApp(
+        entries=(first, second),
+        entry=first,
+        tools=WorkspaceTools(long_ws, sensitive_paths=[first.api_key_path]),
+        workspace=long_ws,
+        session_factory=lambda entry, tools, thinking=None: FakeTuiSession(first, []),
+    )
 
     async def scenario() -> None:
         async with app.run_test(size=(60, 18)) as pilot:
@@ -1460,14 +1638,24 @@ def test_narrow_terminal_keeps_core_layout_usable(tmp_path: Path) -> None:
             box = app.query_one("#input", TextArea)
             status = app.query_one("#status", Static)
             header = app.query_one("#header", Static)
+            ws_bar = app.query_one("#workspace-bar", Static)
             footer = app.query_one("Footer")
             # every core region is present, visible and the input is focused
             assert conv.region.height > 0
             assert box.region.height >= 2
             assert status.region.height >= 1
             assert header.region.height >= 1
+            assert ws_bar.region.height >= 1
             assert footer.region.height >= 1
             assert box.has_focus
+            # long absolute workspace path wraps and remains readable across strips
+            resolved_str = str(long_ws.resolve())
+            assert resolved_str in str(ws_bar.content)
+            rendered = "".join(
+                strip.text.strip() for strip in app.screen._compositor.render_strips()[:6]
+            )
+            assert resolved_str in rendered
+            assert "subproject-gamma" in rendered
             # a long model id must not push the input off screen
             long_entry = second if len(second.id) > len(first.id) else first
             app._switch_entry(long_entry, None)
@@ -1485,6 +1673,14 @@ def _mini_catalog() -> Any:
 
     return ProviderCatalog(
         {
+            "minimax-cn": {
+                "name": "MiniMax China",
+                "api": "https://api.minimaxi.com/anthropic",
+                "env": ["MINIMAX_API_KEY"],
+                "models": {
+                    "MiniMax-M2.5": {"name": "MiniMax M2.5", "reasoning": False},
+                },
+            },
             "zhipu": {
                 "name": "Zhipu GLM",
                 "api": "https://open.bigmodel.cn/api/paas/v4",
@@ -1498,7 +1694,7 @@ def _mini_catalog() -> Any:
                         ],
                     }
                 },
-            }
+            },
         }
     )
 
@@ -1543,42 +1739,49 @@ def test_setup_wizard_saves_provider_and_models(tmp_path: Path) -> None:
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
             await wait_for_stage(app, pilot, "#provider-list")
+            # Root provider page has no previous step: Esc Back is hidden from Footer
+            assert app.check_action("wizard_back", ()) is False
+            footer_text = app.screen._compositor.render_strips()[-1].text
+            assert "Back" not in footer_text
+
             filter_input = app.query_one("#provider-filter", Input)
             assert filter_input.has_focus  # typing filters immediately
-            # typing to search narrows the list and highlights the match
+            # typing narrows the list and highlights the match
             filter_input.value = "zhip"
             await pilot.pause()
             picker = app.query_one("#provider-list", OptionList)
             assert picker.get_option_at_index(picker.highlighted).id == "zhipu"
             await pilot.press("enter")
+
+            # Step 1/2: single Base URL input with catalog default + Esc Back visible
             await wait_for_stage(app, pilot, "#base-url")
+            assert app.check_action("wizard_back", ()) is True
+            assert not app.query("#api-key")
             base_url = app.query_one("#base-url", Input)
             assert base_url.has_focus
             assert base_url.value == "https://open.bigmodel.cn/api/paas/v4"
-            await pilot.press("enter")  # URL advances to the key
-            await pilot.pause()
+            await pilot.press("enter")  # accepts catalog default -> Step 2/2 API key
+
+            # Step 2/2: single masked API key input, enter fetches immediately
+            await wait_for_stage(app, pilot, "#api-key")
+            assert not app.query("#base-url")
             api_key = app.query_one("#api-key", Input)
             assert api_key.has_focus
+            assert api_key.password is True
             api_key.value = "wizard-key-1"
-            await pilot.press("enter")  # the final field submits
+            await pilot.press("enter")
+
+            # Model stage: enter directly saves and exits without a Save button
             await wait_for_stage(app, pilot, "#model-list")
+            assert not app.query("#save-provider")
             models = app.query_one("#model-list", OptionList)
             assert [str(option.prompt) for option in models.options] == [
                 "glm-4.6",
                 "glm-4.7  · thinking",
             ]
-            # enter marks the highlighted model as default and focuses save
             await pilot.press("down")
             await pilot.pause()
-            await pilot.press("enter")
-            await pilot.pause()
-            from textual.widgets import Button
-
-            save = app.query_one("#save-provider", Button)
-            assert save.disabled is False
-            assert save.has_focus
-            assert "glm-4.7" in str(app.query_one("#save-status", Static).content)
-            await pilot.press("enter")  # second enter saves
+            await pilot.press("enter")  # single enter saves and exits immediately
             await wait_until(lambda: app.result is not None, pilot)
 
     asyncio.run(scenario())
@@ -1591,6 +1794,84 @@ def test_setup_wizard_saves_provider_and_models(tmp_path: Path) -> None:
     assert config.entries[1].reasoning_options == (
         {"type": "effort", "values": ["low", "high"]},
     )
+
+
+def test_setup_wizard_provider_search_arrows_empty_result_and_minimax_catalog_url(
+    tmp_path: Path,
+) -> None:
+    """Focus stays in provider filter while ↑/↓ move highlight; empty result never mis-selects."""
+    config_path = tmp_path / "cfg" / "models.yaml"
+    captured_urls: list[str] = []
+
+    async def lister(**kwargs: Any) -> list[Any]:
+        captured_urls.append(str(kwargs["base_url"]))
+        return _discovered()
+
+    app = tui.ProviderSetupApp(
+        config_path=config_path,
+        catalog_loader=_mini_catalog,
+        model_lister=lister,
+        saver=tui._default_provider_saver,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await wait_for_stage(app, pilot, "#provider-list")
+            filter_input = app.query_one("#provider-filter", Input)
+            picker = app.query_one("#provider-list", OptionList)
+            assert filter_input.has_focus
+            # Empty query: Custom endpoint is at index 0, followed by catalog providers
+            assert picker.get_option_at_index(0).id == "__custom__"
+            assert picker.highlighted == 0
+
+            # ↑/↓ move highlight while focus stays on #provider-filter
+            await pilot.press("down")
+            await pilot.pause()
+            assert filter_input.has_focus
+            assert picker.get_option_at_index(picker.highlighted).id == "minimax-cn"
+            await pilot.press("down")
+            await pilot.pause()
+            assert filter_input.has_focus
+            assert picker.get_option_at_index(picker.highlighted).id == "zhipu"
+            await pilot.press("up")
+            await pilot.pause()
+            assert filter_input.has_focus
+            assert picker.get_option_at_index(picker.highlighted).id == "minimax-cn"
+
+            # Continuing to type filters immediately (still focused in search box)
+            await type_text(pilot, "no-such-provider")
+            await pilot.pause()
+            assert picker.option_count == 0
+            assert picker.highlighted is None
+            # Empty result: Enter must NOT select Custom endpoint or leave providers stage
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.query("#provider-list")
+            assert not app.query("#base-url")
+            assert not app.query("#custom-id")
+
+            # Searching "mini" highlights MiniMax China; Enter opens its catalog default URL
+            filter_input.value = "mini"
+            await pilot.pause()
+            assert picker.get_option_at_index(picker.highlighted).id == "minimax-cn"
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#base-url")
+            base_url = app.query_one("#base-url", Input)
+            # Catalog URL for MiniMax China is preserved verbatim (never hardcoded)
+            assert base_url.value == "https://api.minimaxi.com/anthropic"
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#api-key")
+            app.query_one("#api-key", Input).value = "mm-key"
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#model-list")
+            # Clicking a model directly saves and exits without any Save button
+            models = app.query_one("#model-list", OptionList)
+            await pilot.click(models, offset=(2, 1))
+            await wait_until(lambda: app.result is not None, pilot)
+
+    asyncio.run(scenario())
+    assert captured_urls == ["https://api.minimaxi.com/anthropic"]
+    assert app.result == config_path
 
 
 def test_setup_wizard_esc_back_preserves_form_draft(tmp_path: Path) -> None:
@@ -1613,31 +1894,36 @@ def test_setup_wizard_esc_back_preserves_form_draft(tmp_path: Path) -> None:
             await pilot.pause()
             await pilot.press("enter")
             await wait_for_stage(app, pilot, "#base-url")
+            app.query_one("#base-url", Input).value = "https://custom.zhipu.example/v4"
             await pilot.press("enter")
-            await pilot.pause()
+            await wait_for_stage(app, pilot, "#api-key")
             app.query_one("#api-key", Input).value = "wizard-key-2"
             await pilot.press("enter")  # fetch
             await wait_for_stage(app, pilot, "#model-list")
-            # esc walks back to credentials with the form intact
+            # esc walks back: models -> api_key (key intact)
             await pilot.press("escape")
             await wait_for_stage(app, pilot, "#api-key")
             assert app.query_one("#api-key", Input).value == "wizard-key-2"
-            # esc again walks back to providers with the query intact
+            # esc again: api_key -> base_url (edited URL intact)
+            await pilot.press("escape")
+            await wait_for_stage(app, pilot, "#base-url")
+            assert app.query_one("#base-url", Input).value == "https://custom.zhipu.example/v4"
+            # esc again: base_url -> providers (query intact, Back hidden)
             await pilot.press("escape")
             await wait_for_stage(app, pilot, "#provider-filter")
             assert app.query_one("#provider-filter", Input).value == "zhip"
+            assert app.check_action("wizard_back", ()) is False
             # esc on the root stage does nothing harmful
             await pilot.press("escape")
             await pilot.pause()
             assert app.query("#provider-filter")
-            # forward again: the retained key is enough to fetch
+            # forward again: retained URL & key are enough to fetch
             await pilot.press("enter")
             await wait_for_stage(app, pilot, "#base-url")
             await pilot.press("enter")
-            await pilot.pause()
+            await wait_for_stage(app, pilot, "#api-key")
             await pilot.press("enter")  # api-key retained → fetch
             await wait_for_stage(app, pilot, "#model-list")
-            assert app.query_one("#save-provider").disabled is True
 
     asyncio.run(scenario())
     assert app.result is None  # never saved
@@ -1668,12 +1954,21 @@ def test_setup_wizard_field_validation_focuses_offender(tmp_path: Path) -> None:
             )
             assert custom_id.has_focus
             await type_text(pilot, "my-vllm")
-            await pilot.press("enter")  # custom-id → base-url
+            await pilot.press("enter")  # custom-id → base-url step
+            await wait_for_stage(app, pilot, "#base-url")
+            base_url = app.query_one("#base-url", Input)
+            assert base_url.has_focus
+            # invalid base URL keeps focus and reports invalid_base_url
+            base_url.value = "ftp://bad"
+            await pilot.press("enter")
             await pilot.pause()
-            assert app.query_one("#base-url", Input).has_focus
-            app.query_one("#base-url", Input).value = "https://my.endpoint/v1"
-            await pilot.press("enter")  # base-url → api-key
-            await pilot.pause()
+            assert "invalid_base_url" in str(
+                app.query_one("#cred-status", Static).content
+            )
+            assert base_url.has_focus
+            base_url.value = "https://my.endpoint/v1"
+            await pilot.press("enter")  # base-url → api-key step
+            await wait_for_stage(app, pilot, "#api-key")
             assert app.query_one("#api-key", Input).has_focus
             await pilot.press("enter")  # submit with no key
             await pilot.pause()
@@ -1719,7 +2014,7 @@ def test_setup_wizard_fetch_failure_then_retry(tmp_path: Path) -> None:
             await pilot.press("enter")
             await wait_for_stage(app, pilot, "#base-url")
             await pilot.press("enter")
-            await pilot.pause()
+            await wait_for_stage(app, pilot, "#api-key")
             app.query_one("#api-key", Input).value = "wizard-key-1"
             await pilot.press("enter")
             await wait_until(
@@ -1727,7 +2022,7 @@ def test_setup_wizard_fetch_failure_then_retry(tmp_path: Path) -> None:
                 in str(app.query_one("#cred-status", Static).content),
                 pilot,
             )
-            # retry through the fetch button (or enter on the key again)
+            # retry directly by pressing enter on the key again
             app.query_one("#api-key", Input).value = "wizard-key-1"
             await pilot.pause()
             await pilot.press("enter")
@@ -1764,8 +2059,8 @@ def test_setup_wizard_slow_fetch_does_not_pull_back_after_leaving(
             await pilot.pause()
             await pilot.press("enter")
             await wait_for_stage(app, pilot, "#base-url")
-            await pilot.press("enter")  # URL advances to the key
-            await pilot.pause()
+            await pilot.press("enter")  # URL advances to API key
+            await wait_for_stage(app, pilot, "#api-key")
             app.query_one("#api-key", Input).value = "wizard-key-1"
             await pilot.press("enter")  # slow fetch starts
             await wait_until(
@@ -1773,7 +2068,9 @@ def test_setup_wizard_slow_fetch_does_not_pull_back_after_leaving(
                 in str(app.query_one("#cred-status", Static).content),
                 pilot,
             )
-            # walk back to the provider page while the request is in flight
+            # walk back to base_url then providers while the request is in flight
+            await pilot.press("escape")
+            await wait_for_stage(app, pilot, "#base-url")
             await pilot.press("escape")
             await wait_for_stage(app, pilot, "#provider-list")
             release.set()
@@ -1786,7 +2083,7 @@ def test_setup_wizard_slow_fetch_does_not_pull_back_after_leaving(
             await pilot.press("enter")
             await wait_for_stage(app, pilot, "#base-url")
             await pilot.press("enter")
-            await pilot.pause()
+            await wait_for_stage(app, pilot, "#api-key")
             await pilot.press("enter")  # api-key retained → fetch
             await wait_for_stage(app, pilot, "#model-list")
 
@@ -1795,7 +2092,7 @@ def test_setup_wizard_slow_fetch_does_not_pull_back_after_leaving(
     assert app.result is None  # never saved in this scenario
 
 
-def test_setup_wizard_catalog_failure_shows_retry(tmp_path: Path) -> None:
+def test_setup_wizard_catalog_failure_and_double_ctrl_c_quit(tmp_path: Path) -> None:
     from snow_agent.core.errors import SnowError
 
     def broken_loader() -> Any:
@@ -1820,9 +2117,53 @@ def test_setup_wizard_catalog_failure_shows_retry(tmp_path: Path) -> None:
                 pilot,
             )
             assert app.query("#retry-catalog")
-            # ctrl+c quits the wizard without saving
+            assert app.check_action("wizard_back", ()) is False
+            # 1st ctrl+c shows exit confirmation and stays alive
             await pilot.press("ctrl+c")
             await pilot.pause()
+            assert app.is_running
+            hint = app.query_one("#setup-exit-status", Static)
+            assert hint.display is True
+            assert "再按一次 Ctrl+C 退出" in str(hint.content)
+            # Another key cancels confirmation
+            await pilot.press("tab")
+            await pilot.pause()
+            assert hint.display is False
+            assert app.is_running
+            # Two consecutive ctrl+c presses quit without saving
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            assert app.is_running
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            assert not app.is_running
+            assert app.result is None
+
+    asyncio.run(scenario())
+
+
+def test_setup_wizard_double_ctrl_c_works_while_input_focused(tmp_path: Path) -> None:
+    app = tui.ProviderSetupApp(
+        config_path=tmp_path / "models.yaml",
+        catalog_loader=_mini_catalog,
+        model_lister=_unused_lister,
+        saver=tui._default_provider_saver,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await wait_for_stage(app, pilot, "#provider-filter")
+            assert app.query_one("#provider-filter", Input).has_focus
+            # Even with Input focused, ctrl+c uses the unified exit confirmation
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            assert app.is_running
+            assert "再按一次 Ctrl+C 退出" in str(
+                app.query_one("#setup-exit-status", Static).content
+            )
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            assert not app.is_running
             assert app.result is None
 
     asyncio.run(scenario())
@@ -1889,8 +2230,6 @@ def test_setup_wizard_and_model_picker_tolerate_corrupted_catalog(
 
     async def run_wizard() -> None:
         async with wizard.run_test(size=(80, 24)) as pilot:
-            from textual.widgets import Button
-
             await wait_for_stage(wizard, pilot, "#provider-list")
             picker = wizard.query_one("#provider-list", OptionList)
             option_ids = [opt.id for opt in picker.options]
@@ -1901,11 +2240,10 @@ def test_setup_wizard_and_model_picker_tolerate_corrupted_catalog(
             await pilot.pause()
             assert picker.get_option_at_index(picker.highlighted).id == "zhipu"
             await pilot.press("enter")
+            await wait_for_stage(wizard, pilot, "#base-url")
+            await pilot.press("enter")
             await wait_for_stage(wizard, pilot, "#api-key")
             wizard.query_one("#api-key", Input).value = "wizard-key-corrupt"
-            # focus sits on base-url: enter advances to the key, then fetch
-            await pilot.press("enter")
-            await pilot.pause()
             await pilot.press("enter")
             await wait_for_stage(wizard, pilot, "#model-list")
             models_list = wizard.query_one("#model-list", OptionList)
@@ -1914,9 +2252,6 @@ def test_setup_wizard_and_model_picker_tolerate_corrupted_catalog(
             assert prompts == ["glm-degraded", "glm-healthy  · thinking"]
             models_list.highlighted = 0
             await focus_and_enter(pilot, models_list)
-            save = wizard.query_one("#save-provider", Button)
-            await wait_until(lambda: not save.disabled, pilot)
-            await pilot.press("enter")
             await wait_until(lambda: wizard.result is not None, pilot)
 
     asyncio.run(run_wizard())
@@ -2449,7 +2784,7 @@ def test_running_turn_never_collapses(tmp_path: Path) -> None:
             assert app._turns[1].collapsed is False
             for widget in app._turns[1].container.query(".activity"):
                 assert widget.display is True
-            await pilot.press("escape")
+            await pilot.press("ctrl+c")
             await wait_until(lambda: not app.turn_running, pilot)
             # the cancelled turn completed expanded
             assert app._turns[1].collapsed is False
@@ -2545,5 +2880,113 @@ def test_view_toggle_via_slash_command_and_footer_help(tmp_path: Path) -> None:
             assert "/view" in joined
             assert "ctrl+t" in joined
             assert "ctrl+o" in joined
+
+    asyncio.run(scenario())
+
+
+# ---- terminal byte / IME parser unit tests ------------------------------------------------
+
+
+def test_ime_aware_xterm_parser_sequences() -> None:
+    """Verify Kitty associated-text IME commits, release ignore and modifyOtherKeys."""
+    parser_cls = tui.ImeAwareXTermParser
+
+    def parse(seq: str) -> list[Any]:
+        parser = parser_cls()
+        return list(parser.feed(seq)) + list(parser.tick())
+
+    # Kitty Enter carrying Chinese associated text must emit characters, NEVER enter
+    chinese_commit = parse("\x1b[13;1;20320:22909u")
+    assert [(ev.key, ev.character) for ev in chinese_commit] == [
+        ("你", "你"),
+        ("好", "好"),
+    ]
+    assert all(ev.key != "enter" for ev in chinese_commit)
+
+    # Mixed Chinese + ASCII associated text on Enter (no-modifier form)
+    mixed_commit = parse("\x1b[13;;20320:97:98u")
+    assert [(ev.key, ev.character) for ev in mixed_commit] == [
+        ("你", "你"),
+        ("a", "a"),
+        ("b", "b"),
+    ]
+
+    # Standalone Enter sequences still emit enter
+    for seq in ("\r", "\x1b[13u", "\x1b[13;1u", "\x1b[13;1;13u", "\x1b[57414u"):
+        evts = parse(seq)
+        assert [ev.key for ev in evts] == ["enter"], seq
+
+    # Kitty release event is consumed cleanly without error or submit
+    assert parse("\x1b[13;1:3u") == []
+
+    # Shift+Enter across Kitty CSI u, KP Enter and XTerm modifyOtherKeys
+    for seq in ("\x1b[13;2u", "\x1b[57414;2u", "\x1b[27;2;13~"):
+        evts = parse(seq)
+        assert [ev.key for ev in evts] == ["shift+enter"], seq
+
+    # Alt+Enter across Kitty and XTerm modifyOtherKeys
+    for seq in ("\x1b[13;3u", "\x1b[27;3;13~"):
+        evts = parse(seq)
+        assert [ev.key for ev in evts] == ["alt+enter"], seq
+
+    # Raw LF and Kitty Ctrl+J parse as ctrl+j, never enter
+    for seq in ("\n", "\x1b[106;5u"):
+        evts = parse(seq)
+        assert [ev.key for ev in evts] == ["ctrl+j"], seq
+
+
+def test_filter_ime_burst_events_preserves_standalone_enter_and_strips_same_read_leak() -> None:
+    parser_cls = tui.ImeAwareXTermParser
+
+    def feed_chunk(chunk: str) -> list[Any]:
+        parser = parser_cls()
+        return tui._filter_ime_burst_events(list(parser.feed(chunk)) + list(parser.tick()))
+
+    # Same-read burst: committed text + leaked CR or CSI 13u -> drop trailing enter only
+    for burst, expected_text in (
+        ("你好\r", "你好"),
+        ("你好world\r", "你好world"),
+        ("你好\x1b[13u", "你好"),
+        ("nihao\r", "nihao"),
+    ):
+        evts = feed_chunk(burst)
+        assert "".join(ev.character for ev in evts) == expected_text
+        assert all(ev.key != "enter" for ev in evts)
+
+    # Standalone Enter in the next read submits immediately (no delay / no char-range block)
+    assert [ev.key for ev in feed_chunk("\r")] == ["enter"]
+    assert [ev.key for ev in feed_chunk("\x1b[13u")] == ["enter"]
+
+    # Bracketed paste stays a single Paste event
+    pasted = feed_chunk("\x1b[200~你好\nworld\r\x1b[201~")
+    assert len(pasted) == 1 and isinstance(pasted[0], events.Paste)
+    assert pasted[0].text == "你好\nworld\r"
+
+    # Shift+Enter following text in one chunk is NOT stripped
+    shift_burst = feed_chunk("你好\x1b[13;2u")
+    assert [ev.key for ev in shift_burst] == ["你", "好", "shift+enter"]
+
+
+def test_chat_input_defensively_inserts_printable_enter_event(tmp_path: Path) -> None:
+    """Even if a Key('enter', '你') reaches ChatInput directly, it inserts instead of sending."""
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(first, [[TurnFinished("ok", ())]])
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            box = app.query_one("#input", TextArea)
+            box.focus()
+            await pilot.pause()
+            box.post_message(events.Key("enter", "你"))
+            box.post_message(events.Key("enter", "好"))
+            await pilot.pause()
+            assert box.text == "你好"
+            assert session.turn_texts == []
+            # Subsequent plain Enter sends "你好"
+            await pilot.press("enter")
+            await wait_until(lambda: not app.turn_running, pilot)
+            assert session.turn_texts == ["你好"]
 
     asyncio.run(scenario())
