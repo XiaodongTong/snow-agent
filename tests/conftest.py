@@ -8,6 +8,7 @@ often it ran.
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import sys
@@ -1133,7 +1134,57 @@ def fake_zcode_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     bundle.mkdir(parents=True)
     provider = resources / "config" / "provider" / "zcode-builtin.json"
     provider.parent.mkdir(parents=True)
-    provider.write_text("{}", encoding="utf-8")
+    provider.write_text(
+        json.dumps(
+            {
+                "config": {
+                    "providerConfigRules": {
+                        "providerRules": [
+                            {
+                                "providerId": "account:bigmodel-start-plan",
+                                "config": {
+                                    "builtinModelIds": ["GLM-5.3-Flash", "GLM-5.2", "GLM-5-Turbo"],
+                                },
+                            },
+                            {
+                                "providerId": "account:bigmodel-individual-coding-plan",
+                                "config": {"builtinModelIds": ["GLM-5.3", "GLM-5.3-Flash"]},
+                            },
+                            {
+                                "providerId": "account:bigmodel-team-coding-plan",
+                                "config": {"builtinModelIds": ["GLM-5.3", "GLM-5.3-Flash"]},
+                            },
+                            {
+                                "providerId": "account:zai-start-plan",
+                                "config": {
+                                    "builtinModelIds": ["GLM-5.3-Flash", "GLM-5.2", "GLM-5-Turbo"],
+                                },
+                            },
+                            {
+                                "providerId": "account:zai-individual-coding-plan",
+                                "config": {"builtinModelIds": ["GLM-5.3", "GLM-5.3-Flash"]},
+                            },
+                            {
+                                "providerId": "account:zai-team-coding-plan",
+                                "config": {"builtinModelIds": ["GLM-5.3", "GLM-5.3-Flash"]},
+                            },
+                        ],
+                        "templateRules": [
+                            {
+                                "templateId": "bigmodel-api",
+                                "config": {"builtinModelIds": ["GLM-5.3", "GLM-5.3-Flash"]},
+                            },
+                            {
+                                "templateId": "zai-api",
+                                "config": {"builtinModelIds": ["GLM-5.3", "GLM-5.3-Flash"]},
+                            },
+                        ],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
     monkeypatch.setenv("SNOW_FAKE_ZCODE_PROVIDER_FILE", str(provider))
     monkeypatch.delenv("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE", raising=False)
     cjs = bundle / "zcode.cjs"
@@ -1149,6 +1200,29 @@ def fake_zcode_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     install_executable(desktop, "ZCode", r'''#!__PYTHON__
 import json, os, sys, tempfile
 from pathlib import Path
+if len(sys.argv) >= 3 and sys.argv[2] == "--catalog":
+    print(json.dumps({
+        "family": "bigmodel",
+        "account_status": "logged_in",
+        "connection": {
+            "kind": "individual-coding-plan",
+            "connected": True,
+            "status": "connected",
+        },
+        "desktop_default": None,
+        "builtin": {
+            "start_plan_models": ["GLM-5.3-Flash", "GLM-5.2", "GLM-5-Turbo"],
+            "individual_coding_plan_models": ["GLM-5.3", "GLM-5.3-Flash"],
+            "team_coding_plan_models": ["GLM-5.3", "GLM-5.3-Flash"],
+            "template_models": ["GLM-5.3", "GLM-5.3-Flash"],
+        },
+        "start_plan": {
+            "status": "available",
+            "models": ["GLM-5.3-Flash"],
+            "reason": None,
+        },
+    }))
+    sys.exit(0)
 base = Path(sys.argv[3])
 private = Path(tempfile.mkdtemp(prefix="zcode-runtime-", dir=base))
 selection = {"family": "bigmodel", "plan": "individual-coding-plan",

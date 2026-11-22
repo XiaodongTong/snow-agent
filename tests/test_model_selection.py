@@ -21,6 +21,7 @@ from snow_agent.core.model_catalog import (
     parse_cursor_catalog,
     parse_opencode_catalog,
     parse_opencode_models_verbose,
+    parse_zcode_catalog,
     split_flat_model_id,
     zcode_catalog,
 )
@@ -262,11 +263,163 @@ def test_claude_static_catalog_reports_the_documented_surface() -> None:
     }
 
 
-def test_zcode_catalog_reports_the_pinned_selection_source() -> None:
-    parsed = zcode_catalog()
-    assert parsed["source"] == "unavailable"
-    assert parsed["providers"] == []
+def _zcode_snapshot(**overrides):
+    base = {
+        "family": "bigmodel",
+        "account_status": "logged_in",
+        "connection": {
+            "kind": "individual-coding-plan",
+            "connected": True,
+            "status": "connected",
+        },
+        "desktop_default": {
+            "provider_id": "account:bigmodel-individual-coding-plan",
+            "model_id": "GLM-5.3",
+            "reasoning": "high",
+        },
+        "builtin": {
+            "start_plan_models": ["GLM-5.3-Flash", "GLM-5.2", "GLM-5-Turbo"],
+            "individual_coding_plan_models": ["GLM-5.3", "GLM-5.3-Flash"],
+            "team_coding_plan_models": ["GLM-5.3", "GLM-5.3-Flash"],
+            "template_models": ["GLM-5.3", "GLM-5.3-Flash"],
+        },
+        "start_plan": {
+            "status": "available",
+            "models": ["GLM-5.3-Flash"],
+            "reason": None,
+        },
+    }
+    base.update(overrides)
+    return base
+
+
+def test_zcode_catalog_groups_start_plan_and_coding_plan_with_confirmed_default() -> None:
+    parsed = parse_zcode_catalog(_zcode_snapshot())
+    assert parsed["agent"] == "zcode"
+    assert parsed["source"] == "account-plan"
+    assert parsed["provider_mode"] == "none"
     assert parsed["fast_supported"] is False
+    assert parsed["account"]["family"] == "bigmodel"
+    assert parsed["account"]["coding_plan_connection"] == "individual-coding-plan"
+
+    start, coding = parsed["providers"]
+    assert start["plan"] == "start-plan"
+    assert start["label"] == "Start Plan"
+    assert start["provider"] == "account:bigmodel-start-plan"
+    assert start["source"] == "live-entitlement"
+    assert start["availability"] == "available"
+    assert [m["model"] for m in start["models"]] == ["GLM-5.3-Flash"]
+    assert start["known_models"] == ["GLM-5.3-Flash", "GLM-5.2", "GLM-5-Turbo"]
+
+    assert coding["plan"] == "individual-coding-plan"
+    assert coding["label"] == "Coding Plan (Individual)"
+    assert coding["provider"] == "account:bigmodel-individual-coding-plan"
+    assert coding["source"] == "builtin-catalog"
+    assert coding["availability"] == "connected"
+    assert [m["model"] for m in coding["models"]] == ["GLM-5.3", "GLM-5.3-Flash"]
+
+    assert parsed["default"] == {
+        "plan": "start-plan",
+        "label": "Start Plan",
+        "provider": "account:bigmodel-start-plan",
+        "model": "GLM-5.3-Flash",
+        "reasoning": "high",
+        "status": "confirmed",
+        "availability": "available",
+    }
+
+
+def test_zcode_catalog_supports_other_start_plan_models_and_zai_team_coding_plan() -> None:
+    parsed = parse_zcode_catalog(
+        _zcode_snapshot(
+            family="zai",
+            connection={
+                "kind": "team-coding-plan",
+                "connected": True,
+                "status": "connected",
+            },
+            start_plan={"status": "available", "models": ["GLM-5.2", "GLM-5-Turbo"], "reason": None},
+        )
+    )
+    start, coding = parsed["providers"]
+    assert start["provider"] == "account:zai-start-plan"
+    assert [m["model"] for m in start["models"]] == ["GLM-5.2", "GLM-5-Turbo"]
+    assert coding["provider"] == "account:zai-team-coding-plan"
+    assert coding["label"] == "Coding Plan (Team)"
+    assert [m["model"] for m in coding["models"]] == ["GLM-5.3", "GLM-5.3-Flash"]
+    assert parsed["default"]["plan"] == "start-plan"
+    assert parsed["default"]["model"] == "GLM-5.2"
+    assert parsed["default"]["status"] == "confirmed"
+
+
+@pytest.mark.parametrize("start_status", ["expired", "no_entitlement"])
+def test_zcode_catalog_falls_back_default_to_connected_coding_plan(start_status: str) -> None:
+    parsed = parse_zcode_catalog(
+        _zcode_snapshot(
+            start_plan={"status": start_status, "models": [], "reason": start_status},
+        )
+    )
+    start, coding = parsed["providers"]
+    assert parsed["source"] == "account-plan"
+    assert start["availability"] == start_status
+    assert start["models"] == []
+    assert start["known_models"] == ["GLM-5.3-Flash", "GLM-5.2", "GLM-5-Turbo"]
+    assert coding["availability"] == "connected"
+    assert [m["model"] for m in coding["models"]] == ["GLM-5.3", "GLM-5.3-Flash"]
+    assert parsed["default"]["plan"] == "individual-coding-plan"
+    assert parsed["default"]["provider"] == "account:bigmodel-individual-coding-plan"
+    assert parsed["default"]["model"] == "GLM-5.3"
+    assert parsed["default"]["status"] == "confirmed"
+
+
+def test_zcode_catalog_entitlement_unknown_never_shows_desktop_last_as_confirmed_default() -> None:
+    for sp_status, account_status in (
+        ("query_failed", "logged_in"),
+        ("account_unavailable", "not_logged_in"),
+    ):
+        parsed = parse_zcode_catalog(
+            _zcode_snapshot(
+                account_status=account_status,
+                start_plan={"status": sp_status, "models": None, "reason": sp_status},
+            )
+        )
+        assert parsed["source"] == "builtin-catalog"
+        start, coding = parsed["providers"]
+        assert start["availability"] == sp_status
+        assert start["models"] == []
+        assert start["known_models"] == ["GLM-5.3-Flash", "GLM-5.2", "GLM-5-Turbo"]
+        assert [m["model"] for m in coding["models"]] == ["GLM-5.3", "GLM-5.3-Flash"]
+        assert parsed["default"]["status"] == "recommended"
+        assert parsed["default"]["plan"] == "start-plan"
+        assert parsed["default"]["model"] == "GLM-5.3-Flash"
+        assert parsed["default"]["availability"] == sp_status
+        if sp_status == "query_failed":
+            assert parsed["default"]["fallback"]["plan"] == "individual-coding-plan"
+        else:
+            assert "fallback" not in parsed["default"]
+
+
+def test_zcode_catalog_connection_missing_still_shows_known_models() -> None:
+    parsed = parse_zcode_catalog(
+        _zcode_snapshot(
+            connection={"kind": None, "connected": False, "status": "connection_missing"},
+            start_plan={"status": "no_entitlement", "models": [], "reason": "no_active_plan"},
+        )
+    )
+    _, coding = parsed["providers"]
+    assert coding["availability"] == "connection_missing"
+    assert [m["model"] for m in coding["models"]] == ["GLM-5.3", "GLM-5.3-Flash"]
+    assert parsed["default"]["status"] == "unavailable"
+    assert parsed["default"]["availability"] == "no_usable_plan"
+
+
+def test_zcode_catalog_empty_fallback_remains_structured() -> None:
+    parsed = zcode_catalog()
+    assert parsed["agent"] == "zcode"
+    assert parsed["source"] == "builtin-catalog"
+    assert parsed["fast_supported"] is False
+    assert len(parsed["providers"]) == 2
+    assert parsed["default"]["status"] == "recommended"
 
 
 # ---- flat id decomposition ------------------------------------------------------------

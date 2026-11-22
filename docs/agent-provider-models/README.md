@@ -12,7 +12,7 @@ Snow 已按本结论交付对应产品能力：`snow-agent delegate models --age
 | OpenCode | `opencode models --verbose` 的 `providerID`，按 provider 分组 | 同命令，`provider/model` 复合 id | 每个模型的 `variants` 键即 `--variant` 取值 | 不支持 | models.dev 目录 + 凭据/自定义 provider 混合，随设备配置变化 | config `model`（本机未设，取已认证默认） |
 | Claude Code | 无供应商维度，由设备登录/中转配置决定 | 无头无目录；`--model` 收别名（fable/opus/sonnet/haiku）或全名透传 | `--effort` 固定档位 low/medium/high/xhigh/max（help 静态面） | 不支持（usage 里有 `speed` 字段，无 CLI 入口） | 不可枚举，实际生效模型由回执 `modelUsage` 记录 | settings env `ANTHROPIC_MODEL`（若设）或 CLI 当前选择 |
 | Antigravity | 无供应商维度（Google 登录） | `agy models` 全量 id 列表，思考强度内嵌在 id 后缀 | id 后缀（-low/-medium/-high/-xhigh/-max），或裸 `--effort` 与基础 id 原生组合 | 不支持 | `agy models` 即账号可用项 | 账号模型选择器，程序不可读 |
-| ZCode | 无 CLI 参数；账号族由登录决定（[zcode](zcode.md)） | 无稳定无头目录 | 原生 `session/create` 回执 `settings.model.available[].reasoning` | 不支持 | 由 Desktop 账号权益决定 | Snow 任务级固定（Start Plan 优先，其次 Coding Plan） |
+| ZCode | 按 Start Plan / Coding Plan（Individual 或 Team）分组；账号族由登录决定（[zcode](zcode.md)） | Start Plan 取实时余额权益（按内置目录归一）；Coding Plan 取内置规则（`GLM-5.3` / `GLM-5.3-Flash`） | `high`（原生 `session/create` 回执实证） | 不支持 | Start Plan 实时权益与已知内置目录分别表达；登录/连接缺失仍可显示已知目录 | 与任务启动规则一致（Start Plan 优先 `GLM-5.3-Flash`，不可用回退已连接 Coding Plan；权益未知时标注推荐默认与状态） |
 | Cursor | 无供应商维度（账号侧路由） | `agent models` 全量扁平 id（284 个，含 auto） | id 后缀（low/medium/high/xhigh/max/none） | `-fast` 后缀 id；括号参数形式 `[fast=...]` 实测被本账号拒绝 | 列表即账号可用项 | `(current)` 标记的 id（查询时点可见，易变） |
 
 ## 指定表：能按任务指定哪些值
@@ -30,7 +30,7 @@ Snow 已按本结论交付对应产品能力：`snow-agent delegate models --age
 
 `delegate models` 把六个目标的原生目录归一为 `{agent, source, source_command, provider_mode, fast_supported, providers:[{provider, models:[{model, reasoning, default_reasoning, fast, base?}]}], default, notes}`：
 
-- `source` 取 `cli-catalog`（codex/opencode/antigravity/cursor，实时查询）、`static-help`（claude-code）或 `unavailable`（zcode）。
+- `source` 取 `cli-catalog`（codex/opencode/antigravity/cursor，实时查询）、`static-help`（claude-code）或 `account-plan` / `builtin-catalog`（zcode，实时余额权益与内置套餐规则分组目录）。
 - `provider_mode` 取 `none/optional/required`，与指定表的 provider 列一致。
 - 查询失败以结构化 `agent_catalog_unavailable` / `agent_binary_missing` 报错；适配器在校验选模时读不到目录一律透传，由原生 CLI 报错。
 - 思考强度统一记在 `reasoning`；Cursor/Antigravity 的扁平 id 同时保留 `base`/`fast`/逐条 id（任何一条都能原样传给目标 CLI）。

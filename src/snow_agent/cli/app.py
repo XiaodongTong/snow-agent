@@ -404,11 +404,36 @@ def _render_model_catalog(catalog: dict) -> str:
     if catalog.get("source_command"):
         lines[0] += f", via '{catalog['source_command']}'"
     lines[0] += ")"
+    account = catalog.get("account")
+    if isinstance(account, dict) and account.get("family"):
+        acct_bits = [f"family: {account['family']}"]
+        if account.get("status"):
+            acct_bits.append(f"status: {account['status']}")
+        if account.get("coding_plan_connection"):
+            acct_bits.append(f"coding_plan: {account['coding_plan_connection']}")
+        lines.append(f"account: {', '.join(acct_bits)}")
     for group in catalog.get("providers") or []:
         provider = group.get("provider")
-        if provider:
+        has_plan_meta = any(group.get(k) for k in ("label", "availability", "source"))
+        if has_plan_meta:
+            header_parts = []
+            if group.get("label"):
+                header_parts.append(str(group["label"]))
+            if provider:
+                header_parts.append(f"({provider})" if header_parts else f"provider {provider}")
+            meta = []
+            if group.get("source"):
+                meta.append(f"source: {group['source']}")
+            if group.get("availability"):
+                meta.append(f"status: {group['availability']}")
+            header = " ".join(header_parts) or "plan"
+            if meta:
+                header += f"  [{', '.join(meta)}]"
+            lines.append(f"{header}:")
+        elif provider:
             lines.append(f"provider {provider}:")
-        for entry in group.get("models") or []:
+        group_models = group.get("models") or []
+        for entry in group_models:
             row = f"  {entry['model']}"
             levels = entry.get("reasoning")
             if levels:
@@ -420,17 +445,52 @@ def _render_model_catalog(catalog: dict) -> str:
             if entry.get("fast"):
                 row += "  [fast]"
             lines.append(row)
+        if not group_models and has_plan_meta:
+            detail = group.get("availability_detail")
+            lines.append(f"  (no entitled models — {detail})" if detail else "  (no models)")
+            known = group.get("known_models") or []
+            if known:
+                lines.append(f"  known catalog: {', '.join(str(m) for m in known)}")
     default = catalog.get("default")
     if default:
         bits = []
-        if default.get("provider"):
+        if default.get("label"):
+            label = str(default["label"])
+            bits.append(
+                f"{label} ({default['provider']})" if default.get("provider") else label
+            )
+        elif default.get("provider"):
             bits.append(str(default["provider"]))
         if default.get("model"):
             bits.append(str(default["model"]))
         if default.get("reasoning"):
             bits.append(f"reasoning={default['reasoning']}")
         if bits:
-            lines.append(f"default: {' / '.join(bits)}")
+            status = default.get("status")
+            avail = default.get("availability")
+            if status in ("recommended", "unavailable"):
+                suffix = f" [{status}; status: {avail}]" if avail else f" [{status}]"
+                lines.append(f"default: {' / '.join(bits)}{suffix}")
+            elif status:
+                lines.append(f"default: {' / '.join(bits)} [{status}]")
+            else:
+                lines.append(f"default: {' / '.join(bits)}")
+        fallback = default.get("fallback")
+        if isinstance(fallback, dict) and fallback.get("model"):
+            fb_bits = []
+            if fallback.get("label"):
+                fb_label = str(fallback["label"])
+                fb_bits.append(
+                    f"{fb_label} ({fallback['provider']})"
+                    if fallback.get("provider")
+                    else fb_label
+                )
+            elif fallback.get("provider"):
+                fb_bits.append(str(fallback["provider"]))
+            fb_bits.append(str(fallback["model"]))
+            if fallback.get("reasoning"):
+                fb_bits.append(f"reasoning={fallback['reasoning']}")
+            lines.append(f"fallback: {' / '.join(fb_bits)}")
     else:
         lines.append("default: the agent's own current selection (submit without"
                      " the selection options)")
@@ -604,7 +664,10 @@ def _cmd_task_show(parsed: ParsedInvocation) -> int:
         print(f"model_selection_request: {label}")
     if task.get("model_selection"):
         selection = task["model_selection"]
+        plan = selection.get("plan")
+        plan_part = f" plan={plan}" if plan else ""
         print(f"model: {selection.get('source_provider')}/{selection.get('model')}"
+              f"{plan_part}"
               f" reasoning={selection.get('reasoning')}"
               f" start_plan={selection.get('start_status', 'unknown')}")
     if task.get("blocked_by"):
