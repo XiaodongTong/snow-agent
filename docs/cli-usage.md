@@ -10,7 +10,7 @@ snow-agent 在本机执行一次性与可复用命令；跨设备协同走局域
 - **帮助**：任何层级 `--help`，如 `snow-agent host pair --help`；加 `--json` 输出机器可读的能力对象（`snow-agent host pair --help --json`）。帮助离线可用。
 - **结构化结果**：子命令支持 `--json`（放在子命令路径后），stdout 输出恰好一个 JSON 对象，成功为 `{"schema_version":1,"ok":true,...}`，失败为 `{"schema_version":1,"ok":false,"error":{"code","message","next_steps"}}`。
 - **退出码**：确认的业务退出码原样保留；Snow 自身失败为 1；超时或中断等结果不确定为 2。
-- **配置**：存储在 `~/.snow-agent/`（目录 0700、文件 0600），可用环境变量 `SNOW_AGENT_CONFIG_DIR` 指定其他位置。
+- **配置**：正式安装默认存储在 `~/.snow-agent/`，从源码仓库直接运行（开发态）默认存储在 `~/.snow-agent-dev/`（目录 0700、文件 0600），均可用环境变量 `SNOW_AGENT_CONFIG_DIR` 覆盖。
 
 ## 更新安装
 

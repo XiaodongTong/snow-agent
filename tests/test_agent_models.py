@@ -109,13 +109,28 @@ def test_load_env_dir_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert config.config_path == tmp_path / "models.yaml"
 
 
-def test_load_default_home_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("dev_runtime", "expected_dirname"),
+    [
+        (False, ".snow-agent"),
+        (True, ".snow-agent-dev"),
+    ],
+)
+def test_load_default_home_resolution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dev_runtime: bool,
+    expected_dirname: str,
+) -> None:
+    from snow_agent.core import config as config_mod
+
     home = tmp_path / "home"
-    _write_config(home / ".snow-agent")
+    _write_config(home / expected_dirname)
     monkeypatch.delenv("SNOW_AGENT_CONFIG_DIR", raising=False)
     monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(config_mod, "is_dev_runtime", lambda: dev_runtime)
     config = load_models_config()
-    assert config.config_path == home / ".snow-agent" / "models.yaml"
+    assert config.config_path == home / expected_dirname / "models.yaml"
 
 
 def test_load_env_dir_wins_over_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
