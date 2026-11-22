@@ -23,7 +23,7 @@
   - **AI Native**：任何外部 Agent 无需预装专属 Prompt 或 Skill，仅凭 `--help` 分层帮助即可自主感知能力与排错。
 
 - **辅助能力：局域网配对与常用命令**
-  - **跨设备委派（HTTP 配对）**：被调用方 `daemon start --port <port>` 在局域网监听并输出 `http://<ip>:<port>` 地址；调用方 `host pair` 发起配对，到被调用方本机浏览器确认后获得与其 IP 绑定的长期凭据。凭据与来源 IP 缺一不可，未配对设备得不到任何服务；两个方向各自独立配对。配对后经 `--host` 使用委派与任务能力（`delegate submit/targets`、`task list/show/cancel/resume`），不开放任意命令的远程执行；
+  - **跨设备委派（HTTP 配对）**：被调用方 `daemon start --port <port>` 在局域网监听并输出 `http://<ip>:<port>` 地址；调用方 `host pair` 发起配对，到被调用方本机浏览器确认后获得与其 IP 绑定的长期凭据。凭据与来源 IP 缺一不可，未配对设备得不到任何服务；两个方向各自独立配对。配对后经 `--host` 使用委派与任务能力（`delegate submit/targets`、`task list/show/cancel/pause/delete/resume`），不开放任意命令的远程执行；
   - **常用命令托管**：通过 `command` 将本机常用 CLI 注册为命名命令并自动检查可执行性，日常使用 `command run` 快速调用。
 
 - **内置 Agent Loop（`agent`）**
@@ -79,7 +79,7 @@ snow-agent delegate targets                        # 查看本机可用的 Agent
 snow-agent delegate submit --cwd /path/to/repo --agent codex --file ./plans/feat.md
 snow-agent task show <task_id>                     # 查询执行阶段、验证结果与提交状态
 ```
-提交后即可关闭终端，后台守护进程接管排队与执行；默认 `coding` 在启动前若发现工作区已有未提交改动（如新写的方案文档）会先让 Agent 提交，并在任务完成且验证通过后自动受控提交 Git。只想把提示词交给 Agent、不要求干净工作区也不创建提交时，加 `--workflow free`（六个已交付目标相同）。使用 `snow-agent task list/cancel/resume` 可随时查看和管理任务。
+提交后即可关闭终端，后台守护进程接管排队与执行；默认 `coding` 在启动前若发现工作区已有未提交改动（如新写的方案文档）会先让 Agent 提交，并在任务完成且验证通过后自动受控提交 Git。只想把提示词交给 Agent、不要求干净工作区也不创建提交时，加 `--workflow free`（六个已交付目标相同）。使用 `snow-agent task list/cancel/pause/delete/resume` 可随时查看和管理任务：失败自动有限重试（3 次执行后暂停释放队列），列表分页展示并自动归档更早的终态历史（`task list --archived` 查看）。
 
 需要固定某次任务的模型时，先查目录再随任务指定（不指定则沿用各 Agent 自己的当前模型；ZCode 始终由账号套餐固定）：
 ```bash

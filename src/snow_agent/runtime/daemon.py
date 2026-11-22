@@ -1,12 +1,14 @@
 """Task daemon: single-instance scheduler for the delegation queue.
 
-The daemon owns no task truth - SQLite does. Each tick it re-verifies tasks
-whose worker died, rechecks transient blocks (``agent_processes_alive`` and
-``worktree_not_clean``), then spawns one worker process per eligible queued
-task (workers enforce the project FIFO and repository locks themselves at
-claim time). A dirty worktree stays blocked and is not cleaned; once it is
-clean the same task is requeued at preflight. Stopping the daemon stops
-scheduling only; running workers keep their locks and finish their rounds.
+The daemon owns no task truth - SQLite does. Each tick it finishes persisted
+stop requests for tasks without a live worker, re-verifies tasks whose worker
+died (legacy blocked/unknown tasks enter a fresh bounded recovery cycle),
+maintains the terminal-history retention window, then spawns one worker
+process per eligible queued task (workers enforce the project FIFO and
+repository locks themselves at claim time; backoff delays live in the
+database as ``not_before``). Paused tasks are never scheduled and never hold
+a project queue slot. Stopping the daemon stops scheduling only; running
+workers keep their locks and finish their rounds.
 
 Started with ``--port`` the daemon additionally listens on the LAN for
 pairing and paired delegation calls (see
@@ -28,10 +30,10 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..core import delegation
+from ..core import delegation, task_archive
 from ..core.errors import SnowError
 from ..core.pairing import lan_addresses
-from ..core.task_store import TaskStore
+from ..core.task_store import TASK_STATES, TaskStore
 from ..core.util import process_alive
 
 TICK_S = 1.0
@@ -85,14 +87,12 @@ class DaemonControl:
     def status(self) -> dict[str, Any]:
         pid = self.running_pid()
         port = self.listen_port() if pid is not None else None
-        counts = dict.fromkeys(
-            ("queued", "running", "blocked", "unknown", "completed", "cancelled"), 0
-        )
+        counts = dict.fromkeys(TASK_STATES, 0)
         active: list[dict[str, Any]] = []
         try:
             self.store.init()
-            for task in self.store.list_tasks():
-                counts[task["state"]] = counts.get(task["state"], 0) + 1
+            counts.update(self.store.state_counts())
+            counts["archived"] = task_archive.archived_count(self.store)
             for task in self.store.running_tasks():
                 active.append(
                     {
@@ -286,6 +286,10 @@ def _apply_recovery(store: TaskStore, task: dict[str, Any], verdict: dict[str, A
             store.update_task(
                 task["task_id"], blocked_reason=None, blocked_detail=None
             )
+    elif action == "pause":
+        store.set_paused(
+            task["task_id"], verdict.get("reason", "paused"), verdict.get("detail")
+        )
     elif action == "blocked":
         store.set_blocked(
             task["task_id"], verdict.get("reason", "unknown"), verdict.get("detail")
@@ -296,23 +300,73 @@ def _apply_recovery(store: TaskStore, task: dict[str, Any], verdict: dict[str, A
         )
 
 
+def _finish_pending_stops(store: TaskStore, tasks: list[dict[str, Any]]) -> None:
+    """Stop requests on tasks whose worker is gone: the daemon finishes them."""
+    for task in tasks:
+        if delegation.pending_stop_action(task) is None:
+            continue
+        if task["state"] == "running" and process_alive(
+            task.get("worker_pid"), task.get("worker_started_at")
+        ):
+            continue  # the live worker observes and finishes the request itself
+        try:
+            delegation.execute_stop(store, task["task_id"], delegation.pending_stop_action(task))
+        except SnowError as err:
+            print(
+                f"[daemon] stop finish failed for {task['task_id']}: {err.code}",
+                flush=True,
+            )
+
+
 def _recover_dead_workers(store: TaskStore) -> None:
-    for task in store.running_tasks():
+    running = store.running_tasks()
+    _finish_pending_stops(store, running)
+    for task in running:
         if process_alive(task.get("worker_pid"), task.get("worker_started_at")):
             continue
         _apply_recovery(store, task, delegation.verify_task(task, store=store))
-    # Transient blocks the daemon rechecks itself:
-    # - agent_processes_alive: once the group is gone, continue (e.g. committed → finalize)
-    # - worktree_not_clean: once every managed worktree is clean, retry preflight.
-    #   An explicit cancel is left for `task resume` and is not auto-continued.
-    # Neither path resets, cleans, or stashes the workspace.
-    for task in store.blocked_tasks():
+    review = store.review_tasks()
+    _finish_pending_stops(store, review)
+    for task in review:
+        # The snapshot may be stale after a stop finished; re-read and skip
+        # tasks that left the review states meanwhile.
+        current = store.find_task(task["task_id"])
+        if current is None or current["state"] not in ("blocked", "unknown"):
+            continue
+        task = current
         reason = task.get("blocked_reason")
-        if reason == "worktree_not_clean" and task.get("cancel_requested"):
+        if delegation.pending_stop_action(task) is not None:
+            continue  # already attempted this tick by the stop-finish pass
+        if reason in ("agent_processes_alive", "worktree_not_clean"):
+            # Transient blocks the daemon rechecks itself: once the process
+            # group is gone the task continues, once every managed worktree is
+            # clean the same task retries preflight. Never resets or cleans.
+            _apply_recovery(store, task, delegation.verify_task(task, store=store))
             continue
-        if reason not in ("agent_processes_alive", "worktree_not_clean"):
+        if reason in delegation.VERIFY_BLOCK_REASONS or reason in (
+            "stop_rollback_unsafe", "stop_verify_failed"
+        ):
+            continue  # needs a human decision or a retry of the stop command
+        # A legacy ordinary failure with no live worker/agent starts a fresh
+        # bounded recovery cycle instead of holding the project queue forever.
+        attempt, agent_alive = delegation.attempt_agent_alive(store, task)
+        if agent_alive and attempt is not None:
             continue
-        _apply_recovery(store, task, delegation.verify_task(task, store=store))
+        verdict = delegation.verify_task(task, store=store)
+        if verdict.get("action") != "requeue":
+            continue
+        print(
+            f"[daemon] legacy blocked task {task['task_id']} enters a new"
+            " recovery cycle",
+            flush=True,
+        )
+        store.requeue_task(task["task_id"], stage=verdict.get("stage", task["stage"]))
+        store.update_task(
+            task["task_id"],
+            blocked_reason=None,
+            blocked_detail=None,
+            attempt_count=0,
+        )
 
 
 def _schedule(store: TaskStore, spawned: dict[str, tuple[int, float]]) -> None:
@@ -336,6 +390,10 @@ def run_loop(port: int | None = None) -> int:
     lock_fd = _hold_instance_lock(store)
     if lock_fd is None:
         return 3  # another daemon holds the instance lock
+    try:
+        task_archive.maintain_retention(store)
+    except Exception:  # noqa: BLE001 - maintenance must never block scheduling
+        pass
     listener = None
     if port is not None:
         try:
@@ -370,6 +428,7 @@ def run_loop(port: int | None = None) -> int:
                 _reap_children()
                 _recover_dead_workers(store)
                 _schedule(store, spawned)
+                task_archive.maintain_retention(store)
             except Exception:  # noqa: BLE001 - the scheduler loop must survive
                 pass  # transient failures; the next tick retries
             time.sleep(TICK_S)

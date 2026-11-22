@@ -28,7 +28,6 @@ import pytest
 
 import test_delegation_loop as loop
 from snow_agent.core import services
-from snow_agent.core.errors import SnowError
 from snow_agent.core.util import group_alive, process_alive
 from test_delegation_loop import git, make_repo
 from test_delegation_recovery import kill_worker, wait_for_session, wait_worker_replaced
@@ -83,6 +82,7 @@ def deployment(
     )
     config_dir.mkdir(parents=True)
     monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_dir))
+    monkeypatch.setenv("SNOW_TASK_RETRY_DELAYS_S", "0.4,0.8")
     workdir = tmp_path / "delegation"
     workdir.mkdir()
     instance = harness_cls(config_dir, workdir)
@@ -458,18 +458,19 @@ def report_after_round_with_live_child_blocks(
 def agent_exit_one_blocks_with_stderr_tail(
     harness: JsonlAgentHarness, tmp_path: Path
 ) -> None:
-    """Exit 1 is terminal for the JSONL agents: their stream has no turn.failed."""
+    """Exit 1 is a failed execution: budget retries, then paused."""
     repo = make_repo(tmp_path / "repo")
-    harness.add_project(repo, implement_steps=["fail_exit"])
+    harness.add_project(repo, implement_steps=["fail_exit"] * 3)
     task_id = harness.submit(repo)["task_id"]
-    final = harness.wait_for(task_id, "blocked")
+    final = harness.wait_for(task_id, "paused", timeout_s=120)
     assert final["error"]["code"] == "agent_failed"
     assert final["error"]["details"]["exit_code"] == 1
     assert "scripted failure" in final["error"]["details"]["stderr_tail"]
-    # the round ended before announcing anything: no session, no continuation
+    # every round ended before announcing a session
     assert final["session"] is None
     attempts = harness.store().attempts_for(task_id, "implement")
-    assert [a["kind"] for a in attempts] == ["start"]
+    assert [a["kind"] for a in attempts] == ["start", "missing_report", "missing_report"]
+    assert final["retry"]["attempts_used"] == 3
     assert git("status", "--porcelain", cwd=repo) == ""
 
 
@@ -506,7 +507,7 @@ def zero_event_rounds_exhaust_budget_block(
         repo, implement_steps=["zero_events", "zero_events", "zero_events"]
     )
     task_id = harness.submit(repo)["task_id"]
-    final = harness.wait_for(task_id, "blocked", timeout_s=120)
+    final = harness.wait_for(task_id, "paused", timeout_s=120)
     assert final["error"]["code"] == "missing_report"
     store = harness.store()
     auto_rounds = [
@@ -514,12 +515,12 @@ def zero_event_rounds_exhaust_budget_block(
         for a in store.attempts_for(task_id, "implement")
         if a["kind"] == "missing_report"
     ]
-    assert len(auto_rounds) == 2  # capped automatic continuation rounds
+    assert len(auto_rounds) == 2  # first execution plus at most two retries
     assert final["session"] is None
-    # the follow-up task stays queued behind the blocked one
+    # paused frees the queue: the follow-up task is never blocked by it
     second = harness.submit(repo, plan="plan D")
-    view = harness.wait_for(second["task_id"], "queued", timeout_s=15)
-    assert view["blocked_by"] == task_id
+    view = harness.wait_for(second["task_id"], ("running", "completed"), timeout_s=60)
+    assert view["blocked_by"] is None
 
 
 def cancel_queued_task(harness: JsonlAgentHarness, tmp_path: Path) -> None:
@@ -540,22 +541,21 @@ def cancel_running_stops_process_group(
     harness: JsonlAgentHarness, tmp_path: Path
 ) -> None:
     repo = make_repo(tmp_path / "repo")
+    baseline = git("rev-parse", "HEAD", cwd=repo)
     harness.add_project(repo, commit_steps=["hang"])
     task_id = harness.submit(repo)["task_id"]
     harness.wait_for(task_id, "running", stage="commit")
     services.cancel_delegation(task_id)
-    final = harness.wait_for(task_id, "blocked")
-    assert final["error"]["code"] == "cancel_residual_changes"
+    final = harness.wait_for(task_id, "cancelled", timeout_s=120)
     # the running agent's process group was confirmed stopped
     attempt = harness.store().active_attempt(task_id, "commit")
     assert attempt and attempt.get("agent_pid")
     assert group_alive(int(attempt["agent_pid"])) is False
-    # manual cleanup: commit the validated changes ourselves
-    git("add", "-A", cwd=repo)
-    git("commit", "-q", "-m", "manual cleanup", cwd=repo)
-    services.resume_delegation(task_id)
-    final = harness.wait_for(task_id, "cancelled")
-    assert final["commits"] == []  # cancelled task records no Snow commit
+    # the uncommitted implementation was this task's own unfinished work:
+    # rolled back, no manual cleanup, no half-done commit
+    assert final["commits"] == []
+    assert git("status", "--porcelain", cwd=repo) == ""
+    assert git("rev-parse", "HEAD", cwd=repo) == baseline
 
 
 def agent_self_test_failure_blocks_then_resumes(
@@ -569,39 +569,24 @@ def agent_self_test_failure_blocks_then_resumes(
         ],
     )
     task_id = harness.submit(repo)["task_id"]
-    final = harness.wait_for(task_id, "blocked")
+    final = harness.wait_for(task_id, "paused", timeout_s=120)
     assert final["error"]["code"] == "agent_failed"
-    if harness.AGENT == "zcode":
-        # A failed envelope round has no session ID. Report correction is
-        # covered separately inside successful native rounds; a dead native
-        # round must not be restarted against an unowned workspace.
-        assert final["session"] is None
-        assert final["commits"] == []
-        with pytest.raises(SnowError) as err:
-            services.resume_delegation(task_id)
-        assert err.value.code == "resume_not_ready"
-        assert "no_session_to_resume" in err.value.message
-        assert [a["kind"] for a in harness.store().attempts_for(task_id, "implement")] == [
-            "start",
-        ]
-        assert harness.store().latest_report(task_id, "implemented") is None
-        return
-    # Fix the agent self-test, then resume the same session.
+    assert final["retry"]["attempts_used"] == 3
+    # Fix the agent self-test, then resume: a fresh recovery cycle completes.
+    # This includes envelope agents (zcode), whose failed rounds announce no
+    # session: resume opens a new session from the immutable plan.
     harness.set_steps(repo, implement=["report"])
     harness.config["projects"][str(repo)]["implement"]["validation"] = [
         {"repo": str(repo), "argv": [sys.executable, "-c", "print('fixed')"]}
     ]
     harness._write_config()
     services.resume_delegation(task_id)
-    final = harness.wait_for(task_id, "completed")
+    final = harness.wait_for(task_id, "completed", timeout_s=150)
     assert final["commits"]
     store = harness.store()
-    session = fake_session_id(store, task_id)
-    lines = argv_lines(harness)
-    assert len(lines) == 3  # implement start, resumed self-test, commit round
-    assert_round_argv(harness, lines[1], resumed=True, session_id=session)
-    assert "missing implemented" in prompt_blocks(harness)[1]
-    assert [a["kind"] for a in store.attempts_for(task_id, "implement")] == ["start", "resume"]
+    kinds = [a["kind"] for a in store.attempts_for(task_id, "implement")]
+    assert kinds[0] == "start"
+    assert kinds[-1] == "resume"
 
 
 def no_change_task_completes_without_commit(
@@ -665,7 +650,7 @@ def multi_repo_partial_commit_failure_resumes(
     hook.chmod(0o755)
 
     task_id = harness.submit(wk)["task_id"]
-    final = harness.wait_for(task_id, "blocked", timeout_s=120)
+    final = harness.wait_for(task_id, "paused", timeout_s=150)
     assert final["error"]["code"] == "agent_failed"
     # repo A kept its successful commit; repo B has none
     head_a = git("rev-parse", "HEAD", cwd=repo_a)
@@ -726,17 +711,17 @@ def worker_crash_agent_round_adopted_and_completes(
     assert final["session"]["id"] == fake_session_id(store, task_id)
 
 
-def worker_crash_envelope_agent_blocks_without_session(
+def worker_crash_envelope_agent_commits_with_new_session(
     harness: JsonlAgentHarness, tmp_path: Path
 ) -> None:
     """Envelope-agent variant of the worker-crash scenario.
 
     The envelope CLI announces its session only at round end, and an adopted
-    round's stdout belongs to the dead worker — so a crash mid-round loses
-    the session handle for good. The adopted round still completes and its
-    report is accepted, but the commit stage cannot resume a session and the
-    task blocks with ``no_session_to_resume`` (the workflow core requires the
-    commit round to resume; a fresh commit round is not part of the skeleton).
+    round's stdout belongs to the dead worker - so a crash mid-round loses the
+    session handle for good. The adopted round still completes and its report
+    is accepted; the commit stage then opens a fresh session whose only job is
+    reporting the remaining commit messages, and the task completes instead of
+    blocking on the lost session.
     """
     repo = make_repo(tmp_path / "repo")
     baseline = git("rev-parse", "HEAD", cwd=repo)
@@ -758,12 +743,15 @@ def worker_crash_envelope_agent_blocks_without_session(
     assert attempt["attempt_id"] == attempt_one["attempt_id"]
     assert attempt["agent_pid"] == attempt_one["agent_pid"]
 
-    final = harness.wait_for(task_id, "blocked", timeout_s=120)
-    assert final["error"]["code"] == "no_session_to_resume"
-    # the adopted implement round ran to its report; no second implement round
+    final = harness.wait_for(task_id, "completed", timeout_s=150)
+    assert final["error"] is None
+    # the adopted implement round ran to its report; the commit stage opened a
+    # brand-new session (the task session was lost with the dead worker)
     assert [a["kind"] for a in store.attempts_for(task_id, "implement")] == ["start"]
-    head = git("rev-parse", "HEAD", cwd=repo)
-    assert head == baseline  # no commit: the workflow never reached one
+    assert [a["kind"] for a in store.attempts_for(task_id, "commit")] == ["start"]
+    assert final["commits"]
+    assert final["commits"][0]["parent"] == baseline
+    assert final["commits"][0]["head"] == git("rev-parse", "HEAD", cwd=repo)
 
 
 def plan_secret_stays_out_of_logs_store_and_show(
@@ -789,8 +777,12 @@ def plan_secret_stays_out_of_logs_store_and_show(
     assert marker not in prompt_text
     assert token not in prompt_text
 
-    # daemon and worker diagnostics never carry plan content
-    log_files = list(harness.store().logs_dir.iterdir())
+    # daemon and worker diagnostics never carry plan content; the task
+    # archive directory under logs/ holds protected task data by design, so
+    # only regular log files are checked here
+    log_files = [
+        item for item in harness.store().logs_dir.iterdir() if item.is_file()
+    ]
     assert log_files, "expected daemon/worker log files"
     for log_file in log_files:
         text = log_file.read_text(encoding="utf-8", errors="replace")

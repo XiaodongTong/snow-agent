@@ -94,10 +94,10 @@ def test_multi_repo_partial_commit_failure_resumes(harness, tmp_path: Path) -> N
     matrix.multi_repo_partial_commit_failure_resumes(harness, tmp_path)
 
 
-def test_worker_crash_envelope_agent_blocks_without_session(
+def test_worker_crash_envelope_agent_commits_with_new_session(
     harness, tmp_path: Path
 ) -> None:
-    matrix.worker_crash_envelope_agent_blocks_without_session(harness, tmp_path)
+    matrix.worker_crash_envelope_agent_commits_with_new_session(harness, tmp_path)
 
 
 def test_plan_secret_stays_out_of_logs_store_and_show(harness, tmp_path: Path) -> None:

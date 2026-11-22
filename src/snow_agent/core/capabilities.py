@@ -1030,27 +1030,55 @@ TASK = CommandDecl(
     details=(
         "Tasks are persistent: list/show work after the caller disconnects."
         " The fixed queue is internal; same-project tasks run strictly in"
-        " submission order."
+        " enqueue order. Failed executions retry a bounded number of times"
+        " and then park in paused, which frees the queue: cancel, pause and"
+        " delete share one stop flow that also rolls back the task's own"
+        " uncommitted changes. Terminal history is archived after 20 entries"
+        " and stays reachable through 'task list --archived' and 'task show'."
     ),
 )
 
 TASK_LIST = _leaf(
     path=("task", "list"),
-    summary="List tasks, optionally filtered to one project.",
-    usage="snow-agent task list [--host HOST] [--cwd PATH]",
+    summary="List one page of tasks, newest first.",
+    usage="snow-agent task list [--host HOST] [--cwd PATH] [--limit N]"
+    " [--cursor CURSOR] [--archived]",
     details=(
-        "Ordered by queue sequence. Each row shows state, stage, FIFO position"
-        " and which task blocks it. --cwd is normalized on the execution device."
+        "Keyset pagination over the immutable history order (seq, newest first)."
+        " Default page size 10, maximum 20; --limit outside 1..20 is a"
+        " structured parameter error. By default only the hot task store is"
+        " listed; --archived pages through the archived terminal history."
+        " Both lists accept --cwd (normalized on the execution device). The"
+        " text output prints the full next-page command; --json adds"
+        " pagination: {limit, has_more, next_cursor}. --archived rows are"
+        " marked and carry no queue position."
     ),
     options=(
         _value(
             "--host", "HOST", "Execution device: 'local' or a paired device.", default="local"
         ),
         _value("--cwd", "PATH", "Project root on the execution host to filter by."),
+        _value(
+            "--limit", "N", "Page size, 1-20 (default 10).", default="10"
+        ),
+        _value("--cursor", "CURSOR", "Page token from the previous list result."),
+        _flag("--archived", "List archived terminal history instead of the hot store."),
     ),
-    examples=("snow-agent task list --cwd /workspace/repo --json",),
-    output="stdout: one line per task; --json: {schema_version, ok, tasks:[...]}.",
-    errors=(("invalid_cwd", "The filter path does not exist on the execution device."),),
+    examples=(
+        "snow-agent task list --cwd /workspace/repo --json",
+        "snow-agent task list --limit 20",
+        "snow-agent task list --archived",
+    ),
+    output=(
+        "stdout: one line per task plus the next-page command; --json:"
+        " {schema_version, ok, tasks:[...], pagination:{limit, has_more,"
+        " next_cursor}}."
+    ),
+    errors=(
+        ("invalid_cwd", "The filter path does not exist on the execution device."),
+        ("invalid_cursor", "The cursor is malformed or was issued for another filter."),
+        ("invalid_option_value", "--limit is outside 1..20."),
+    ),
     side_effects="None.",
     next_steps=("snow-agent task show TASK_ID",),
 )
@@ -1061,8 +1089,12 @@ TASK_SHOW = _leaf(
     usage="snow-agent task show TASK_ID [--host HOST]",
     details=(
         "The unified progress and final-conclusion view: state, stage, queue"
-        " position, blocking reason, validation command results, commit hashes"
-        " per repository, and the native agent session with a viewing hint."
+        " position, retry budget, blocking reason, validation command results,"
+        " commit hashes per repository, and the native agent session with a"
+        " viewing hint. Hot tasks are shown first; a task id that only exists"
+        " in the archive is shown with archived=true and its archive location."
+        " Paused tasks hold no queue slot: their queue_position and blocked_by"
+        " are null and next_steps point at task resume."
     ),
     arguments=(ArgDecl(name="TASK_ID", help="Task id returned by delegate submit."),),
     options=(
@@ -1073,23 +1105,33 @@ TASK_SHOW = _leaf(
     examples=("snow-agent task show t-0000000000000000 --json",),
     output=(
         "stdout: task summary; --json: {schema_version, ok, task_id, seq, host, project,"
-        " agent, workflow, state, stage, queue_position, blocked_by, session,"
-        " plan_adjustments, validation, preflight_commits, commits, error, next_steps}."
+        " agent, workflow, state, stage, queue_position, blocked_by, retry, session,"
+        " plan_adjustments, validation, preflight_commits, commits, error, next_steps,"
+        " archived?, archive_path?}."
     ),
     errors=(("task_not_found", "No task with this id exists on the execution device."),),
     side_effects="None.",
-    next_steps=("snow-agent task resume TASK_ID", "snow-agent task cancel TASK_ID"),
+    next_steps=("snow-agent task resume TASK_ID", "snow-agent task pause TASK_ID"),
 )
 
 TASK_CANCEL = _leaf(
     path=("task", "cancel"),
-    summary="Cancel a task; queued tasks cancel immediately.",
+    summary="Cancel a task; live tasks stop first, then cancel.",
     usage="snow-agent task cancel TASK_ID [--host HOST]",
     details=(
-        "A queued task is cancelled directly. For a live task the cancellation"
-        " intent is persisted, the agent is stopped and writes are verified"
-        " stopped; leftover changes block the task for manual cleanup instead"
-        " of being cleaned or committed automatically."
+        "Cancelling shares the stop flow with pause and delete: the agent"
+        " process groups are stopped, writes are verified ended, and this"
+        " task's own uncommitted changes are rolled back programmatically"
+        " (user changes that predate the task, other tasks' work and finished"
+        " commits are kept). A queued, paused or review-state task without a"
+        " live worker cancels immediately, even while the daemon is stopped."
+        " Cancelling a completed task is accepted and records"
+        " previous_state=completed while keeping its results and commits;"
+        " cancelling a cancelled task is idempotent. When changes cannot be"
+        " attributed (stopped before the rollback baseline was frozen, or the"
+        " baseline drifted), the task stays in its current state with the"
+        " request persisted and a structured stop_rollback_unsafe error; fix"
+        " the workspace and run the same command again."
     ),
     arguments=(ArgDecl(name="TASK_ID", help="Task id."),),
     options=(
@@ -1098,35 +1140,107 @@ TASK_CANCEL = _leaf(
         ),
     ),
     examples=("snow-agent task cancel t-0000000000000000",),
-    output="stdout: cancellation result; --json: {schema_version, ok, ...}.",
+    output=(
+        "stdout: cancellation result (cancelled_now, previous_state, note);"
+        " --json: {schema_version, ok, ...}."
+    ),
     errors=(
         ("task_not_found", "No task with this id exists."),
-        ("invalid_task_state", "The task is already completed or cancelled."),
+        ("stop_rollback_unsafe", "Changes could not be attributed; fix the workspace and retry."),
     ),
     side_effects=(
-        "Stops the agent process group for live tasks; never resets, cleans or"
-        " commits the workspace."
+        "Stops the task's agent process group and rolls back this task's"
+        " uncommitted changes; finished git commits are never rewritten."
     ),
     next_steps=("snow-agent task show TASK_ID",),
 )
 
+TASK_PAUSE = _leaf(
+    path=("task", "pause"),
+    summary="Pause a task: stop it, roll back its changes, free the queue.",
+    usage="snow-agent task pause TASK_ID [--host HOST]",
+    details=(
+        "Pause uses the same stop flow as cancel: stop the agent groups,"
+        " verify writes ended, roll back this task's uncommitted changes"
+        " (foreign edits and finished commits are kept). The task then enters"
+        " paused: it keeps its input, session and verified facts, holds no"
+        " project queue slot and is never restarted automatically - later"
+        " tasks of the same project run independently. A task whose retry"
+        " budget was spent is also paused. Pausing an already paused task is"
+        " idempotent; completed/cancelled tasks reject pause. When changes"
+        " cannot be attributed, the same structured stop_rollback_unsafe error"
+        " as cancel is returned and the request stays pending."
+    ),
+    arguments=(ArgDecl(name="TASK_ID", help="Task id."),),
+    options=(
+        _value(
+            "--host", "HOST", "Execution device: 'local' or a paired device.", default="local"
+        ),
+    ),
+    examples=("snow-agent task pause t-0000000000000000",),
+    output="stdout: pause result; --json: {schema_version, ok, state, paused_now}.",
+    errors=(
+        ("task_not_found", "No task with this id exists."),
+        ("invalid_task_state", "The task is completed or cancelled."),
+        ("stop_rollback_unsafe", "Changes could not be attributed; fix the workspace and retry."),
+    ),
+    side_effects=(
+        "Stops the task's agent process group and rolls back this task's"
+        " uncommitted changes; the task releases its project queue slot."
+    ),
+    next_steps=("snow-agent task resume TASK_ID",),
+)
+
+TASK_DELETE = _leaf(
+    path=("task", "delete"),
+    summary="Delete a task in any state, or its archive; idempotent.",
+    usage="snow-agent task delete TASK_ID [--host HOST]",
+    details=(
+        "Deletion runs the stop flow first for live tasks, then removes the"
+        " task record, its attempts/reports/steps, its task directory and its"
+        " scheduling entry - including any archive of it. The workspace, git"
+        " commits and the agent's own native session library are never touched."
+        " The idempotency key becomes a tombstone: resubmitting the same key"
+        " returns task_deleted; a new key submits a new task. Deleting an"
+        " unknown id succeeds with deleted=false so a lost HTTP response can"
+        " be retried safely."
+    ),
+    arguments=(ArgDecl(name="TASK_ID", help="Task id."),),
+    options=(
+        _value(
+            "--host", "HOST", "Execution device: 'local' or a paired device.", default="local"
+        ),
+    ),
+    examples=("snow-agent task delete t-0000000000000000",),
+    output="stdout: deletion result; --json: {schema_version, ok, deleted}.",
+    errors=(
+        ("stop_rollback_unsafe", "Changes could not be attributed; fix the workspace and retry."),
+    ),
+    side_effects=(
+        "Removes the task's rows, directories and archive; never modifies the"
+        " project workspace or git history."
+    ),
+    next_steps=("snow-agent task list",),
+)
+
 TASK_RESUME = _leaf(
     path=("task", "resume"),
-    summary="Verify a blocked/unknown task and continue it.",
+    summary="Verify a paused/blocked/unknown task and continue it.",
     usage="snow-agent task resume TASK_ID [--host HOST]",
     details=(
-        "Resume first re-verifies recorded facts (processes, reports, git), then"
-        " continues from the confirmed stage. It reuses the native session when"
-        " available. An implementation blocked by stage_deadline can continue in"
-        " a new session if no session was recorded. It never"
-        " restarts completed work and never resubmits commits. It cannot resume a"
-        " completed task, or a cancelled task other than a preflight stop recorded"
-        " as worktree_not_clean. That stop stays blocked while a repository"
-        " worktree is dirty (Snow does not reset or clean it). Once every"
-        " worktree is clean, the daemon continues a blocked task on its own, and"
-        " resume continues it as well — including when that preflight stop was"
-        " cancelled. While the worktree is still dirty, resume returns"
-        " resume_not_ready."
+        "Resume first re-verifies recorded facts (processes stopped, reports,"
+        " git baselines), then requeues the task at the current queue tail of"
+        " its project - it never preempts a running task or jumps ahead of"
+        " waiting ones, and its immutable history order (seq) is unchanged."
+        " A fresh retry cycle opens: the same bounded budget as automatic"
+        " retries applies again. It reuses the native session when one is"
+        " still valid; without a session the implementation restarts from the"
+        " immutable plan and verified facts, and a commit stage without a"
+        " session opens a session that only reports the remaining commits."
+        " Completed and cancelled tasks are never resumed; a queued or running"
+        " task rejects resume. If a later task moved a repository off this"
+        " task's frozen baseline, resume returns resume_not_ready and keeps"
+        " the paused state untouched."
     ),
     arguments=(ArgDecl(name="TASK_ID", help="Task id."),),
     options=(
@@ -1142,8 +1256,8 @@ TASK_RESUME = _leaf(
         ("resume_not_ready", "Verification cannot continue the task yet."),
     ),
     side_effects=(
-        "Requeues the task on the execution device; a worker continues the"
-        " verified stage."
+        "Requeues the task on the execution device at its project's queue"
+        " tail; a worker continues the verified stage."
     ),
     next_steps=("snow-agent task show TASK_ID",),
 )
@@ -1736,7 +1850,15 @@ TASK = CommandDecl(
     summary=TASK.summary,
     usage=TASK.usage,
     details=TASK.details,
-    subcommands=(TASK_LIST, TASK_SHOW, TASK_CANCEL, TASK_RESUME, TASK_REPORT),
+    subcommands=(
+        TASK_LIST,
+        TASK_SHOW,
+        TASK_CANCEL,
+        TASK_PAUSE,
+        TASK_DELETE,
+        TASK_RESUME,
+        TASK_REPORT,
+    ),
 )
 
 DAEMON = CommandDecl(

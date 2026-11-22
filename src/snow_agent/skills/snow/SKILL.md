@@ -32,7 +32,8 @@ when submitting the task.
 1. `snow-agent --help` — top-level capabilities
 2. `snow-agent delegate --help`, then `snow-agent delegate submit --help` —
    submit a plan
-3. `snow-agent task --help` — list / show / cancel / resume / report
+3. `snow-agent task --help` — list / show / cancel / pause / delete /
+   resume / report
 4. `snow-agent daemon --help` — ensure the task daemon is running on the
    execution host
 5. Prefer `--json` when you need structured output

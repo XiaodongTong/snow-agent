@@ -123,7 +123,7 @@ def test_codex_selection_rejected_against_catalog_before_spawn(
     repo = loop.make_repo(tmp_path / "repo")
     harness.add_project(repo)
     submitted = harness.submit(repo, model="no-such-model")
-    harness.wait_for(submitted["task_id"], "blocked")
+    harness.wait_for(submitted["task_id"], "paused")
     shown = harness.show(submitted["task_id"])
     assert shown["error"]["code"] == "agent_model_invalid"
     assert "no-such-model" in shown["error"]["message"]
@@ -302,7 +302,7 @@ def test_opencode_unknown_variant_rejected_before_spawn(
     repo = loop.make_repo(tmp_path / "repo")
     oc_harness.add_project(repo)
     submitted = oc_harness.submit(repo, provider="zai", model="glm-5.3", reasoning="max")
-    oc_harness.wait_for(submitted["task_id"], "blocked")
+    oc_harness.wait_for(submitted["task_id"], "paused")
     shown = oc_harness.show(submitted["task_id"])
     assert shown["error"]["code"] == "agent_model_invalid"
     assert matrix.argv_lines(oc_harness) == []

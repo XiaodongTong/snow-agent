@@ -34,7 +34,7 @@ snow-agent
 │   └── create | list | show | update | validate | run
 │       | enable | disable | history | schema | delete
 ├── task                 一次异步执行实例的生命周期
-│   └── list | show | cancel | resume | report
+│   └── list | show | cancel | pause | delete | resume | report
 ├── delegate             外部 Agent 委派与项目串行调度
 │   └── submit | targets | models
 ├── daemon               start | stop | status
@@ -44,7 +44,7 @@ snow-agent
 └── agent                providers | setup | models | chat | run（Snow 内置 Agent，已交付）
 ```
 
-当前可用子树为 `help`、`init`、`skill`、`upgrade`、`host`（pair|list|show|remove|paired|unpair）、`command`（add|list|show|check|run|remove）、`exec`、`delegate`（submit|targets|models）、`task`（list|show|cancel|resume|report）、`daemon`（start|stop|status）、`agent`（providers|setup|models|chat|run）；其余顶层命令调用即返回 `not_available`。
+当前可用子树为 `help`、`init`、`skill`、`upgrade`、`host`（pair|list|show|remove|paired|unpair）、`command`（add|list|show|check|run|remove）、`exec`、`delegate`（submit|targets|models）、`task`（list|show|cancel|pause|delete|resume|report）、`daemon`（start|stop|status）、`agent`（providers|setup|models|chat|run）；其余顶层命令调用即返回 `not_available`。
 
 ### upgrade
 
@@ -96,7 +96,7 @@ snow-agent host unpair main                        # 被调用方：解除配对
 
 - 每次调用必须同时满足"来源 IP 在该配对白名单内"与"携带该配对的有效凭据"；调用方 IP 变化返回 `pairing_ip_changed`，被解除配对返回 `pairing_rejected`，未配对请求得到统一 404。
 
-- 配对只开放委派与任务操作（`delegate submit/targets`、`task list/show/cancel/resume`）；不存在任意命令的远程执行路径。被调用方凭据只存哈希，`host paired/unpair` 即时生效。
+- 配对只开放委派与任务操作（`delegate submit/targets`、`task list/show/cancel/pause/delete/resume`，list 透传分页与归档条件）；不存在任意命令的远程执行路径。被调用方凭据只存哈希，`host paired/unpair` 即时生效。
 
 - 存量配置中的 SSH 主机记录不崩溃：列出时标注已移除，使用时返回 `ssh_transport_removed` 并引导重新配对。
 
@@ -255,9 +255,11 @@ snow-agent task report t-0000000000000000 --stage committed --evidence-file /abs
 
 `task` 管理一次持久执行实例，当前服务于委派闭环（见第 11 节）；异步 exec/command、Job 和未来 Agent 后续按同一任务语义接入。`list` 展示项目内任务顺序及阻塞关系；`show` 统一提供阶段、验证结论、提交哈希、失败原因、下一步建议和原生 Agent 会话引用（`session.native_viewer` 按目标给出查看指引：codex 为 `codex resume <session-id>`、opencode 为 `opencode export <session-id>`、claude-code 为 `claude --resume <session-id>`，antigravity 指引查看执行设备 `~/.gemini/antigravity-cli/conversations/` 目录，zcode 为 `node <zcode.cjs> --resume <session-id>` 并提示会话数据在执行设备 `~/.zcode/cli/db/db.sqlite` 与 `~/.zcode/cli/log/` JSONL）。外部流程轮询 `show --json` 获取进度与最终结论；完整对话通过原生 Agent 查看。
 
-状态为 queued/running/blocked/unknown/completed/cancelled，阶段为 preflight/implement/commit/finalize。`coding` 在 preflight 发现既有未提交改动时先驱动 Agent 原样提交并由 Snow 校验提交树，随后由 Agent 分别上报实现完成和提交完成；回报按任务、阶段与执行轮次授权并幂等持久化，只接受当前轮次与阶段。Snow 核对上报、Agent 写入停止与 Git 状态后再结项；原生进程退出或 success 信封不等于 completed。`free` 不进入 commit，也不要求这两次上报，Agent 进程成功退出即结项。
+状态为 queued/running/paused/blocked/unknown/completed/cancelled，阶段为 preflight/implement/commit/finalize。持有项目队列执行权的只有 queued/running/blocked/unknown（`paused` 与终态不占位）；`list` 按不可变历史 seq 倒序分页（默认 10 条、上限 20、cursor keyset），`--archived` 分页查看归档终态，执行端热库默认保留最近 20 条终态历史，超出的最老任务自动归档到 `logs/tasks/<task_id>/`（可经 show/cancel/delete 按 ID 访问），seq 使用持久单调计数，删空热库也不复用。`coding` 在 preflight 发现既有未提交改动时先驱动 Agent 原样提交并由 Snow 校验提交树，随后由 Agent 分别上报实现完成和提交完成；回报按任务、阶段与执行轮次授权并幂等持久化，只接受当前轮次与阶段。Snow 核对上报、Agent 写入停止与 Git 状态后再结项；原生进程退出或 success 信封不等于 completed。`free` 不进入 commit，也不要求这两次上报，Agent 进程成功退出即结项。
 
-正常轮次结束但漏报时，自动续接同一原生会话补报，每阶段**连续**自动补报最多 2 次。Agent 负责实现阶段的自测；失败处理后 `resume` 续接同一会话完成实现或上报。真实失败或状态不明先阻塞，不能当漏报直接重做。`resume` 先核实记录的事实（进程、回报、Git）再从确认阶段续接，不重复实现或提交。历史记录因 `stage_deadline` 阻塞在实现阶段且没有原生会话时，手动 `resume` 启动新会话，接着当前工作区进度完成原方案。queued/running/completed 状态不能 resume，一般 cancelled 任务也不能 resume，核实不能续接时返回 `resume_not_ready`。轮次结束后任务进程组若在写入停止核验窗口内仍存活，任务以 `agent_processes_alive` 阻塞；Daemon 在进程组退出后自动重审并 requeue（已有有效 `committed` 报告则进入 `finalize`），无需人工 resume。preflight 发现受管仓库（含嵌套仓库）有未提交变更时先启动最多 2 轮独立预提交轮次由 Agent 原样提交（若提交内容与 preflight 候选树或分支祖先不符则以 `pending_commit_mismatch` 阻塞）；若 2 轮后仍有未提交变更，任务以 `worktree_not_clean` 阻塞而不是取消，Snow 不 reset/clean/stash；工作区仍脏时 resume 返回 `resume_not_ready`，全部工作区变干净后 Daemon 自动重试 preflight，`task resume` 也可立即续接。该原因下已经处于 cancelled 的 preflight 任务，在工作区干净后仍可用 `task resume` 续接，不会卡在无法恢复的终态；这类取消不会随工作区变干净而自动启动。排队任务可直接取消；运行中任务持久化取消意图后停止 Agent 进程并核实写入停止，残留变更阻塞任务等待人工处理而不被自动清理或提交。`task report` 是任务环境内的本地接口，凭 SNOW_TASK_SOCKET/SNOW_REPORT_TOKEN 授权，不接受远程指定。
+失败与漏报统一进入**有限恢复流程**：每个恢复周期最多执行 3 次（首次 + 最多 2 次自动重试），失败后按数据库延迟（5s、30s）排回队列，Worker 不持锁睡眠；第 3 次失败进入 `paused` 并释放项目队列，由用户 `task resume` 恢复。预算与退避持久化，daemon/Worker 重启不清零、不重复扣减；分阶段成功推进开启新阶段预算，同阶段 Worker 重启与重复核实不重置，人工 resume 才开启新恢复周期；漏报补报与异常重试共享同一 3 次上限。Git 基线漂移、提交核实歧义等重执行无法解决的问题确认进程停止后直接 `paused`（不消耗预算），进程组核验超时仍以 `agent_processes_alive` 阻塞、由 Daemon 在进程组退出后自动重审。Agent 负责实现阶段的自测；失败处理后 `resume` 续接同一会话完成实现或上报。`resume` 先核实记录的事实（进程、回报、Git 基线）再从确认阶段续接，不重复实现或提交；核实通过后排到项目**当前队尾**（保留原 task_id 与不可变 seq），核实不能续接时返回 `resume_not_ready` 并保持原状态。实现阶段缺少原生会话且无有效上报时，从不可变方案与已核实事实开新会话；commit 阶段缺会话时建立只补报剩余提交消息的新会话。queued/running/completed/cancelled 状态不能 resume（cancelled 不再有例外），归档终态同样不能 resume。preflight 发现受管仓库（含嵌套仓库）有未提交变更时先启动最多 2 轮独立预提交轮次由 Agent 原样提交（若提交内容与 preflight 候选树或分支祖先不符则以 `pending_commit_mismatch` 直接 paused）；若多轮后仍有未提交变更，任务以 `worktree_not_clean` 进入有限重试并最终 `paused`，Snow 不 reset/clean/stash；预算耗尽后不因工作区变干净而自动重启，清理后 `task resume` 续接。
+
+`pause`、`cancel`、`delete` 共用统一停止流程：先持久化请求，停止本任务的 Agent 与可写工具子进程并核实写入结束；有本任务产生的未提交变更时按冻结基线程序回滚（保留用户原有改动、任务外改动与已完成提交），无法归属（preflight 未冻结基线、HEAD 偏离基线）时返回 `stop_rollback_unsafe` 并保留请求待重试。`paused` 不自动重启、不占队列；取消对排队/暂停任务直接生效，completed 可补取消（记录 `previous_state`），重复取消幂等；删除移除任务与从表、任务目录及归档（保留工作区与 Git 提交），幂等键转墓碑（同键重提返回 `task_deleted`）。没有活 Worker 时由执行端直接完成停止，daemon 停止调度也可受理。`task report` 是任务环境内的本地接口，凭 SNOW_TASK_SOCKET/SNOW_REPORT_TOKEN 授权，不接受远程指定。
 
 跨设备查询与控制路由到执行设备的权威记录（SQLite 任务存储）；`--host` 经 HTTP 配对通道转发到执行端（凭据与来源 IP 双重校验，只开放委派与任务操作），本地调用直接读写本地核心。Daemon 与 Worker 的运行诊断日志位于执行设备配置目录的 `logs/`（`daemon.log`、`worker-<task_id>.log`），只记录阶段转换与调度事件，不含方案正文或凭据。
 
