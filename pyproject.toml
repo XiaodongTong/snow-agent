@@ -59,7 +59,11 @@ snow_agent = ["skills/snow/SKILL.md", "adapters/*.mjs", "core/*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q -m 'not e2e_delegation'"
+markers = [
+    "e2e: Real-process end-to-end tests (daemon/worker, PTY, cross-device pairing)",
+    "e2e_delegation: Real daemon/worker delegation loop and recovery E2E tests",
+]
 
 [tool.ruff]
 line-length = 100

@@ -13,7 +13,6 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
@@ -26,6 +25,8 @@ from snow_agent.core.errors import SnowError
 from snow_agent.core.model_selection import ModelSelection
 from snow_agent.core.services import delegate_models
 from snow_agent.core.task_store import TaskStore
+
+pytestmark = [pytest.mark.e2e, pytest.mark.e2e_delegation]
 
 CODEX_CATALOG = {
     "models": [
@@ -52,9 +53,9 @@ def harness(
     tmp_path: Path, fake_codex_bin: Path, monkeypatch: pytest.MonkeyPatch
 ) -> loop.Harness:
     """The codex loop deployment with a fixed fake account catalog."""
-    config_dir = Path(f"/tmp/snow-agent-test-{os.getpid()}-{int(time.time() * 1000) % 100000}")
-    config_dir.mkdir(parents=True)
+    config_dir = loop.make_short_config_dir("snow-sel-")
     monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_dir))
+    loop.inject_fast_test_timings(monkeypatch)
     workdir = tmp_path / "delegation"
     workdir.mkdir()
     instance = loop.Harness(config_dir, workdir)
@@ -250,9 +251,9 @@ class OpenCodeSelectionHarness(JsonlAgentHarness):
 def oc_harness(
     tmp_path: Path, fake_opencode_bin: Path, monkeypatch: pytest.MonkeyPatch
 ) -> OpenCodeSelectionHarness:
-    config_dir = Path(f"/tmp/snow-agent-test-{os.getpid()}-{int(time.time() * 1000) % 100000}")
-    config_dir.mkdir(parents=True)
+    config_dir = loop.make_short_config_dir("snow-sel-oc-")
     monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_dir))
+    loop.inject_fast_test_timings(monkeypatch)
     workdir = tmp_path / "delegation-oc"
     workdir.mkdir()
     instance = OpenCodeSelectionHarness(config_dir, workdir)

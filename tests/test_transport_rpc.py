@@ -26,6 +26,8 @@ from snow_agent.core.errors import SnowError
 from snow_agent.core.pairing import PAIRING_HEADER
 from test_delegation_loop import git, make_repo
 
+pytestmark = pytest.mark.e2e
+
 
 def _free_port() -> int:
     probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -40,11 +42,9 @@ def _free_port() -> int:
 def rpc(tmp_path: Path, fake_codex_bin: Path, monkeypatch) -> loop.Harness:
     """One isolated deployment served by its own daemon's LAN listener."""
     # A short path: the task IPC socket must stay under the unix limit.
-    config_dir = Path(
-        f"/tmp/snow-agent-rpc-{os.getpid()}-{int(time.time() * 1000) % 100000}"
-    )
-    config_dir.mkdir(parents=True)
+    config_dir = loop.make_short_config_dir("snow-rpc-")
     monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_dir))
+    loop.inject_fast_test_timings(monkeypatch)
     workdir = tmp_path / "rpc"
     workdir.mkdir()
     env = loop.Harness(config_dir, workdir)

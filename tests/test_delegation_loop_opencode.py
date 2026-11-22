@@ -10,8 +10,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 import _agent_matrix as matrix
 from _agent_matrix import JsonlAgentHarness
+
+pytestmark = [pytest.mark.e2e, pytest.mark.e2e_delegation]
 
 
 class OpenCodeHarness(JsonlAgentHarness):

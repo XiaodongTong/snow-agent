@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -20,6 +21,26 @@ import pytest
 
 from snow_agent.core import services
 from snow_agent.core.task_store import TaskStore
+
+pytestmark = [pytest.mark.e2e, pytest.mark.e2e_delegation]
+
+
+def make_short_config_dir(prefix: str = "snow-test-") -> Path:
+    """Create a short /tmp dir so per-task Unix sockets stay under OS path limits."""
+    return Path(tempfile.mkdtemp(prefix=prefix, dir="/tmp"))
+
+
+def inject_fast_test_timings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shorten daemon/worker polling and grace waits for deterministic fast E2E runs.
+
+    Production defaults stay unchanged; child daemons and workers inherit these
+    environment variables directly.
+    """
+    monkeypatch.setenv("SNOW_TASK_RETRY_DELAYS_S", "0.6,1.0")
+    monkeypatch.setenv("SNOW_TASK_REPORT_GRACE_S", "2.0")
+    monkeypatch.setenv("SNOW_DAEMON_TICK_S", "0.1")
+    monkeypatch.setenv("SNOW_WORKER_POLL_S", "0.05")
+    monkeypatch.setenv("SNOW_WORKER_LOCK_RETRY_S", "0.5")
 
 
 def git(*args: str, cwd: Path) -> str:
@@ -143,7 +164,7 @@ class Harness:
             last = self.show(task_id)
             if last["state"] in states and (stage is None or last["stage"] == stage):
                 return last
-            time.sleep(0.5)
+            time.sleep(0.1)
         raise AssertionError(
             f"task {task_id} did not reach {states}/{stage}; last: "
             + json.dumps(last, ensure_ascii=False, default=str)
@@ -165,10 +186,9 @@ def harness(
     bounded-retry scenarios run in seconds (the injection seam the testing
     docs describe; production defaults stay 5s/30s).
     """
-    config_dir = Path(f"/tmp/snow-agent-test-{os.getpid()}-{int(time.time() * 1000) % 100000}")
-    config_dir.mkdir(parents=True)
+    config_dir = make_short_config_dir("snow-test-")
     monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_dir))
-    monkeypatch.setenv("SNOW_TASK_RETRY_DELAYS_S", "0.4,0.8")
+    inject_fast_test_timings(monkeypatch)
     workdir = tmp_path / "delegation"
     workdir.mkdir()
     instance = Harness(config_dir, workdir)
