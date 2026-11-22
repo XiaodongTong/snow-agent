@@ -160,7 +160,7 @@ snow-agent delegate submit --host main --cwd /workspace/repo --agent codex \
 ```
 
 - `--cwd` 是**执行设备上**的项目根目录，按执行端真实路径规范化后作为队列边界；项目可以是单仓库或多独立仓工作区。
-- `--workflow` 选择委派流程，可省略，默认 `coding`（兼容旧名 `code-change`，持久层与展示统一归一为 `coding`）。两个值都作用于已交付的全部目标（codex、opencode、claude-code、antigravity、zcode、cursor）。
+- `--workflow` 选择委派流程，可省略，默认 `coding`（兼容旧名 `code-change`，持久层与展示统一归一为 `coding`）。选择引导：只要任务可能改动代码就必须走 `coding`；用户未明确要求 `free` 时一律用 `coding`，`free` 只用于产物不是代码改动的任务（如跑一次测试出报告、做一次调研）。两个值都作用于已交付的全部目标（codex、opencode、claude-code、antigravity、zcode、cursor）。
   - `coding`：代码变更闭环。preflight 若发现受管仓库（含嵌套仓库）已有未提交改动（例如刚写好的方案文档），先启动独立轮次让该任务的 Agent 将既有改动原样提交（Snow 校验提交树与分支祖先关系并记录到 `preflight_commits`；最多尝试 2 轮，仍未干净才进入 `worktree_not_clean` 阻塞，改动被篡改则以 `pending_commit_mismatch` 阻塞）；工作区干净后冻结基线，Agent 在独立新会话中实现并自测，Snow 进入提交阶段并创建受控 git commit。
   - `free`：只委派。把 `--task` 或 `--file` 的提示词交给所选 Agent 并运行。不要求干净工作区，不进入提交阶段，不创建 git commit。提示词若要求写出报告文件，该文件是调用方要的产物，不是 Snow 受控提交。
   - 其他值返回 `unsupported_workflow`。
