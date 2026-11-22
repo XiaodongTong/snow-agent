@@ -2,7 +2,9 @@
 
 Drives one user turn against a selected model: streams the model response
 through a :class:`~snow_agent.core.model_adapter.ModelAdapter`, executes the
-workspace tools the model calls, pairs every tool call id with exactly one
+tools the model calls (workspace file tools plus the Skill / SkillCreate /
+Snow capability tools; each call runs on a worker thread so blocking Snow
+RPCs cannot freeze the UI), pairs every tool call id with exactly one
 result and keeps requesting the model until it produces a final answer.
 The TUI and ``agent run`` consume the same :class:`AgentSession` turn events.
 
@@ -242,13 +244,15 @@ async def _aclose_quietly(iterator: Any) -> None:
 
 
 class AgentSession:
-    """One conversation with one or more model entries over the workspace tools.
+    """One conversation with one or more model entries over the agent tools.
 
     The session owns the protocol-neutral conversation history, the active
-    protocol adapter, the turn guard and the cancellation flag. Switching
-    models (:meth:`switch_model`) swaps the active adapter and thinking
-    intensity while preserving the neutral history. Turns are sequential:
-    a second ``run_turn`` while one is running raises ``turn_in_progress``.
+    protocol adapter, the turn guard and the cancellation flag. ``primer`` is
+    optional session-start context (the skills and capability guidance) that
+    seeds the history once and rides along every request. Switching models
+    (:meth:`switch_model`) swaps the active adapter and thinking intensity
+    while preserving the neutral history. Turns are sequential: a second
+    ``run_turn`` while one is running raises ``turn_in_progress``.
     """
 
     def __init__(
@@ -258,12 +262,18 @@ class AgentSession:
         *,
         limits: LoopLimits | None = None,
         thinking: ThinkingChoice | None = None,
+        primer: str | None = None,
     ) -> None:
         self._entry = entry
         self._tools = tools
         self._limits = limits if limits is not None else LoopLimits()
         self._adapter: ModelAdapter = build_adapter(entry)
+        # The primer (skills + capability guidance) seeds the history so every
+        # request carries it; failed-turn restores keep it because snapshots
+        # are taken after seeding.
         self._history: list[NeutralMessage] = []
+        if primer:
+            self._history.append(neutral_user_message(primer))
         self._cancel_event = asyncio.Event()
         self._running = False
         self._thinking = thinking
@@ -459,7 +469,9 @@ class AgentSession:
                             yield ToolCallStarted(
                                 call.name, call.call_id, raw_args=call.raw_args
                             )
-                        bounded = self._run_tool(call)
+                        # Tools may block (Snow RPC to a daemon); run them on a
+                        # worker thread so the UI loop keeps streaming.
+                        bounded = await asyncio.to_thread(self._run_tool, call)
                         ok = bool(bounded.get("ok"))
                         error_code = None
                         if not ok:

@@ -22,6 +22,7 @@
 
 - **单元测试**：按模块断言内部契约，外部边界（网络、SDK、时间）在注入点替换，全套离线运行。
 - **TUI 组件测试**中，`test_agent_tui.py` 覆盖编辑、命令、会话队列和退出。`test_agent_tui_conversation.py` 覆盖流式呈现、滚动、折叠、错误常驻以及 Markdown 段落脱离后的点击与正常拖选。`test_agent_tui_model_picker.py` 覆盖模型/思考模态。`test_agent_tui_provider_setup.py` 覆盖首跑和聊天内向导。`test_agent_tui_terminal.py` 覆盖解析器、IME 同批事件和非 TTY 入口。共享夹具用 Textual pilot 驱动界面，并注入产生真实 Agent 事件的 fake session、目录与保存协作者。慢流、队列交接和保存测试可以用受控事件或回调驱动。
+- **内置 Agent Skills 与能力工具**（`tests/test_agent_skills.py`）覆盖三层发现与同名覆盖优先级、损坏 skill 安全跳过与 `agent_skill_scan` 诊断、按需加载（含内置 `snow` 模板动态渲染与配套文件读取）、SkillCreate 项目/全局落盘与即刻可发现、Skill / SkillCreate / Snow 工具信封与参数校验（Snow 经 monkeypatch 服务层验证全部操作映射与错误透传）、session primer 随请求携带与失败轮保留、loop 内线程执行 SkillCreate/Snow 的真实轮次、`agent run` 与 TUI `/skills` 的入口接线。
 - **交互式链路回归**（`tests/test_agent_first_run_e2e.py`，标记 `e2e`）：组合真实链路——真实进程、真实协作者，只在最外圈替换网络端点。三层各自通过不能保证组合成立；首跑目录不可达硬阻塞曾同时通过全部单元与组件测试，该层即为堵住此类缺口而设。
 - **委派运行时与多目标适配回归**（`tests/test_delegation_loop*.py`、`tests/test_delegation_recovery.py`，标记 `e2e` + `e2e_delegation`）：真实 daemon + Worker + SQLite + Git + 脚本化假 Agent。共享运行时不变量由 `test_delegation_loop.py`（Codex）、`test_delegation_recovery.py` 与代表性 JSONL 目标 `test_delegation_loop_opencode.py` 完整覆盖；`test_delegation_loop_zcode.py` 额外覆盖信封式会话差异；其余目标（`claude_code` / `cursor` / `antigravity`）专注各自的 Adapter 启动参数、会话续接、失败/取消杀进程组、崩溃接管与 `free` 契约，避免把公共内核重复演习六遍。
 
