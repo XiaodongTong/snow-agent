@@ -47,7 +47,7 @@ import posixpath
 import re
 import stat
 import tempfile
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -528,13 +528,8 @@ class WorkspaceTools:
         self._sensitive_resolved: frozenset[Path] = frozenset(
             dict.fromkeys(Path(entry).resolve() for entry in sensitive_paths)
         )
-        rels: set[str] = set()
-        for resolved in self._sensitive_resolved:
-            with contextlib.suppress(ValueError):
-                rel = resolved.relative_to(self._root)
-                if rel.as_posix() != ".":
-                    rels.add(rel.as_posix())
-        self._sensitive_rel: tuple[str, ...] = tuple(sorted(rels))
+        self._sensitive_rel: tuple[str, ...] = ()
+        self._extend_sensitive_rel(self._sensitive_resolved)
         self._created: list[str] = []
 
     # ---- public API -----------------------------------------------------------
@@ -543,6 +538,32 @@ class WorkspaceTools:
     def root(self) -> Path:
         """Resolved absolute path of the workspace directory."""
         return self._root
+
+    def add_sensitive_paths(self, paths: Sequence[Path]) -> None:
+        """Extend the protected set in place; already protected paths are kept.
+
+        The chat TUI calls this when ``/connect`` saves a provider: before any
+        key can be typed the config file is protected (the wizard writes
+        inline ``api_key`` values into it), and after a save the new entries'
+        key paths join the set, so the running session never exposes key
+        material to the file tools. Only ever called while no turn runs, so
+        no worker can observe the swap.
+        """
+        resolved: dict[Path, None] = dict.fromkeys(self._sensitive_resolved)
+        for entry in paths:
+            resolved.setdefault(Path(entry).resolve())
+        self._sensitive_resolved = frozenset(resolved)
+        self._extend_sensitive_rel(resolved)
+
+    def _extend_sensitive_rel(self, resolved: Iterable[Path]) -> None:
+        """Recompute the workspace-relative sensitive prefixes."""
+        rels: set[str] = set(self._sensitive_rel)
+        for target in resolved:
+            with contextlib.suppress(ValueError):
+                rel = target.relative_to(self._root)
+                if rel.as_posix() != ".":
+                    rels.add(rel.as_posix())
+        self._sensitive_rel = tuple(sorted(rels))
 
     def schemas(self) -> list[dict]:
         """JSON Schema definitions of the four tools (fresh copies)."""

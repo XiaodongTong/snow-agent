@@ -2290,6 +2290,285 @@ def test_setup_wizard_and_model_picker_tolerate_corrupted_catalog(
     asyncio.run(run_chat())
 
 
+# ---- /connect: in-chat provider wizard -----------------------------------------------------
+
+
+def _seed_config(tmp_path: Path) -> tuple[Path, Path]:
+    """A one-provider models.yaml (api_key_file, no inline key) in the workspace.
+
+    The config file itself therefore starts out unprotected for the file
+    tools, so a test can watch ``/connect`` protect it when the first
+    inline key arrives.
+    """
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "seed.key").write_text("seed-key-1\n", encoding="utf-8")
+    config_path = ws / "models.yaml"
+    config_path.write_text(
+        "default_model: openai-cn/gpt-test\n"
+        "providers:\n"
+        "  - id: openai-cn\n"
+        "    name: OpenAI China\n"
+        "    protocol: openai\n"
+        "    base_url: https://api.example.com/v1\n"
+        "    api_key_file: seed.key\n"
+        "    models:\n"
+        "      - id: gpt-test\n"
+        "        name: GPT Test\n",
+        encoding="utf-8",
+    )
+    return config_path, ws
+
+
+def _make_connect_app(
+    tmp_path: Path,
+    config_path: Path,
+    ws: Path,
+    lister: Any,
+    sessions: dict[str, FakeTuiSession] | None = None,
+    saver: Any = None,
+) -> tuple[Any, Any]:
+    """The chat app over the seeded config with the wizard collaborators injected."""
+    from snow_agent.core.agent_models import load_models_config
+
+    config = load_models_config(config_path)
+    store: dict[str, FakeTuiSession] = sessions if sessions is not None else {}
+
+    def factory(entry: Any, tools: Any, thinking: Any = None) -> FakeTuiSession:
+        if entry.id not in store:
+            store[entry.id] = FakeTuiSession(entry, [])
+        return store[entry.id]
+
+    tools = WorkspaceTools(ws, sensitive_paths=[item.api_key_path for item in config.entries])
+    app = tui.AgentTuiApp(
+        entries=config.entries,
+        entry=config.entries[0],
+        tools=tools,
+        workspace=ws,
+        session_factory=factory,
+        config_path=config_path,
+        catalog_loader=_mini_catalog,
+        model_lister=lister,
+        provider_saver=saver if saver is not None else tui._default_provider_saver,
+    )
+    return app, tools
+
+
+async def open_connect_wizard(pilot: Any, app: Any) -> None:
+    """Type /connect through the menu and wait for the wizard's provider page."""
+    await type_text(pilot, "/connect")
+    await pilot.press("enter")
+    await wait_until(
+        lambda: bool(screen_query(app, "#provider-list")), pilot
+    )
+
+
+def test_connect_wizard_adds_second_provider_refreshes_picker_and_switch_keeps_context(
+    tmp_path: Path,
+) -> None:
+    """The full /connect loop on a seeded one-provider config.
+
+    Saving merges the second provider into the loaded models.yaml (existing
+    provider and default_model preserved), refreshes the grouped /model
+    picker (both providers, non-selectable titles), keeps the current model
+    and session until an explicit switch, and protects the config file plus
+    new key paths for the running session.
+    """
+    from snow_agent.core.agent_models import load_models_config, read_api_key
+
+    config_path, ws = _seed_config(tmp_path)
+    key_marker = "connect-key-9"
+
+    async def lister(**kwargs: Any) -> list[Any]:
+        return _discovered()
+
+    app, tools = _make_connect_app(tmp_path, config_path, ws, lister)
+    before_bytes = config_path.read_bytes()
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            seeded_session = app.session
+            # seeded config carries no inline key: the file tools can read it
+            assert tools.execute("Read", {"path": "models.yaml"})["ok"] is True
+
+            # /connect is a menu candidate and opens the wizard as a modal
+            await type_text(pilot, "/co")
+            menu = app.query_one("#command-menu")
+            menu_text = "\n".join(str(child.content) for child in menu.children)
+            assert "/connect" in menu_text
+            await type_text(pilot, "nnect")
+            await pilot.press("enter")
+            await wait_until(lambda: bool(screen_query(app, "#provider-list")), pilot)
+            assert len(app.screen_stack) == 2
+            title = str(screen_query(app, ".stage-title").first().content)
+            assert "Add a model provider" in title
+            # the config file is protected before any key can be typed or saved
+            assert tools.execute("Read", {"path": "models.yaml"})["error"]["code"] == (
+                "sensitive_path"
+            )
+
+            # provider → base URL (catalog default) → masked key → models
+            filter_input = app.screen.query_one("#provider-filter", Input)
+            assert filter_input.has_focus
+            filter_input.value = "zhip"
+            await pilot.pause()
+            await pilot.press("enter")
+            await wait_until(lambda: bool(app.screen.query("#base-url")), pilot)
+            await pilot.pause()
+            await pilot.press("enter")
+            await wait_until(lambda: bool(app.screen.query("#api-key")), pilot)
+            key_input = app.screen.query_one("#api-key", Input)
+            assert key_input.password is True
+            key_input.value = key_marker
+            await pilot.press("enter")
+            await wait_until(lambda: bool(app.screen.query("#model-list")), pilot)
+            await pilot.press("enter")  # save and return to chat
+
+            await wait_until(lambda: len(app.screen_stack) == 1, pilot)
+            await wait_until(lambda: "Saved" in "\n".join(static_texts(app, ".note")), pilot)
+            notes = "\n".join(static_texts(app, ".note"))
+            assert key_marker not in notes  # the key never enters the chat
+            assert app.query_one("#input", TextArea).has_focus
+
+            # the picker lists both providers under non-selectable titles and
+            # keyboard navigation never rests on a title
+            picker = await open_model_picker(pilot, app)
+            options = list(picker.options)
+            labels = [str(option.prompt) for option in options]
+            assert "── OpenAI China ──" in labels
+            assert "── Zhipu GLM ──" in labels
+            assert any(option.id == "zhipu/glm-4.6" for option in options)
+            headers = [option for option in options if option.disabled]
+            assert len(headers) == 2
+            assert all(header.id is None for header in headers)
+            for _ in options:
+                await pilot.press("down")
+                await pilot.pause()
+                assert picker.get_option_at_index(picker.highlighted).disabled is False
+
+            # switch to the added model: thinking picker, context preserved
+            search = app.screen.query_one("#picker-search", Input)
+            search.value = "glm-4.7"
+            await pilot.pause()
+            await pilot.press("enter")
+            await wait_until(
+                lambda: bool(screen_query(app, "#thinking-picker-options")), pilot
+            )
+            await pilot.press("enter")  # provider default
+            await wait_until(lambda: app.current_entry.id == "zhipu/glm-4.7", pilot)
+            assert app.session is seeded_session  # same session, history intact
+            assert app.current_thinking is None
+
+    asyncio.run(scenario())
+    assert config_path.read_bytes() != before_bytes  # the wizard really saved
+
+    merged = load_models_config(config_path)
+    assert [entry.id for entry in merged.entries] == [
+        "openai-cn/gpt-test",
+        "zhipu/glm-4.6",
+        "zhipu/glm-4.7",
+    ]
+    assert merged.default_id == "openai-cn/gpt-test"  # existing default preserved
+    assert read_api_key(merged.entries[0]) == "seed-key-1"
+    assert read_api_key(merged.entries[1]) == key_marker
+    # the running session protects the config file (inline key) and the seed key
+    assert tools.execute("Read", {"path": "models.yaml"})["error"]["code"] == "sensitive_path"
+    assert tools.execute("Read", {"path": "seed.key"})["error"]["code"] == "sensitive_path"
+
+
+def test_connect_cancel_and_fetch_error_return_to_chat_without_changes(
+    tmp_path: Path,
+) -> None:
+    """Cancelling (double ctrl+c) or a failing fetch leaves config and session alone."""
+    config_path, ws = _seed_config(tmp_path)
+
+    async def lister(**kwargs: Any) -> list[Any]:
+        from snow_agent.core.errors import SnowError
+
+        raise SnowError(
+            "model_request_failed",
+            "The endpoint rejected the request.",
+            next_steps=("Check the base URL and key, then retry.",),
+        )
+
+    app, tools = _make_connect_app(tmp_path, config_path, ws, lister)
+    before_bytes = config_path.read_bytes()
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            session = app.session
+            await open_connect_wizard(pilot, app)
+            filter_input = app.screen.query_one("#provider-filter", Input)
+            filter_input.value = "zhip"
+            await pilot.pause()
+            await pilot.press("enter")
+            await wait_until(lambda: bool(app.screen.query("#base-url")), pilot)
+            await pilot.pause()
+            await pilot.press("enter")
+            await wait_until(lambda: bool(app.screen.query("#api-key")), pilot)
+            app.screen.query_one("#api-key", Input).value = "doomed-key"
+            await pilot.press("enter")
+
+            # the fetch error surfaces in the wizard and never reaches the chat
+            status = app.screen.query_one("#cred-status", Static)
+            await wait_until(lambda: "model_request_failed" in str(status.content), pilot)
+            conversation = "\n".join(
+                str(w.content) for w in app.query("#conversation Static")
+            )
+            assert "model_request_failed" not in conversation
+            assert "doomed-key" not in conversation
+
+            # double ctrl+c: first prompts in the wizard, second dismisses it
+            await pilot.press("ctrl+c")
+            exit_bar = app.screen.query_one("#setup-exit-status", Static)
+            assert exit_bar.display is True
+            await pilot.press("ctrl+c")
+            await wait_until(lambda: len(app.screen_stack) == 1, pilot)
+            assert config_path.read_bytes() == before_bytes
+            assert app.session is session
+            assert app.query_one("#input", TextArea).has_focus
+            notes = "\n".join(static_texts(app, ".note"))
+            assert "Saved" not in notes
+
+    asyncio.run(scenario())
+    assert config_path.read_bytes() == before_bytes
+
+
+def test_connect_refused_while_turn_running_keeps_draft(tmp_path: Path) -> None:
+    """/connect during a running turn behaves like /model: note, draft kept."""
+    config_path, ws = _seed_config(tmp_path)
+
+    async def lister(**kwargs: Any) -> list[Any]:
+        return _discovered()
+
+    app, _tools = _make_connect_app(tmp_path, config_path, ws, lister)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            session = app.session
+            session.turns = [[WaitBrief(), TurnFinished(reply="busy reply", created_files=())]]
+            app._input.text = "hello"
+            await pilot.press("enter")
+            await wait_until(lambda: app.turn_running, pilot)
+
+            await type_text(pilot, "/connect")
+            await pilot.press("enter")
+            notes = "\n".join(static_texts(app, ".note"))
+            await wait_until(
+                lambda: "Finish or cancel the current turn" in notes, pilot
+            )
+            assert len(app.screen_stack) == 1  # no wizard opened
+            assert app._input.text == "/connect"  # draft stays for editing
+
+            await pilot.press("ctrl+c")  # stop the turn before teardown
+            await wait_until(lambda: not app.turn_running, pilot)
+
+    asyncio.run(scenario())
+
+
 # ---- turn stream: thinking blocks and event ordering --------------------------------------
 
 
