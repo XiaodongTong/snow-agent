@@ -218,8 +218,16 @@ export function buildZCodeSourceHeadersFromContext(context) {
     billing.write_text('{"code":0,"data":{"plans":[],"balances":[]}}')
 
     def _base_env(extra: dict[str, str]) -> dict[str, str]:
+        # Shells inside ZCode Desktop export the app's real bundled catalog
+        # via ZCODE_BUILTIN_PROVIDER_CONFIG_FILE; strip it so the runtime
+        # always reads the fixture catalog.
+        inherited = {
+            key: value
+            for key, value in os.environ.items()
+            if key != "ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"
+        }
         return {
-            **os.environ,
+            **inherited,
             "HOME": str(home),
             "ZCODE_DATA_BASE_DIR": str(home),
             "TEST_BILLING": str(billing),
