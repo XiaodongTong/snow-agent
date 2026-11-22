@@ -38,23 +38,25 @@ def make_repo(path: Path) -> Path:
 
 
 def _task_cards(text: str) -> list[dict]:
-    """Parse task list card blocks: head line, metadata line, optional plan."""
+    """Parse task list blocks: head line, metadata line, optional plan line."""
     cards: list[dict] = []
     lines = text.splitlines()
+    indent = " " * 19
     index = 0
     while index < len(lines):
-        match = re.match(r"^\s{0,2}(\d{1,2})\. (.*)$", lines[index])
+        match = re.match(r"^  (\d{2})  (\[[a-z]+\]\s*)  (.*)$", lines[index])
         if match is None:
             index += 1
             continue
         card = {
             "ordinal": match.group(1),
+            "badge": match.group(2),
+            "title": match.group(3),
             "head": lines[index],
-            "head_body": match.group(2),
             "meta": lines[index + 1],
             "plan": None,
         }
-        if index + 2 < len(lines) and lines[index + 2].startswith("     plan: "):
+        if index + 2 < len(lines) and lines[index + 2].startswith(f"{indent}↳ "):
             card["plan"] = lines[index + 2]
         cards.append(card)
         index += 3 if card["plan"] else 2
@@ -1009,22 +1011,21 @@ def test_cli_task_list_rows_ordinals_times_and_plan(
     assert rows[file_task]["title"] == "Implement plan B"
     assert rows[inline["task_id"]]["source_path"] is None
 
-    # text cards: per-page ordinal, title line, aligned metadata, plan path
+    # text cards: per-page ordinal, fixed-width badge, aligned metadata, plan path
     assert run_cli(["task", "list", "--cwd", str(repo)]) == 0
     text = capsys.readouterr().out
     cards = _task_cards(text)
-    assert [card["ordinal"] for card in cards] == ["1", "2"]
+    assert [card["ordinal"] for card in cards] == ["01", "02"]
     started_card = next(card for card in cards if file_task in card["meta"])
-    # the claimed task shows the running marker; the ordinal column is 2-wide
-    assert started_card["head"] == (
-        "  1. ●  Implement plan B  -  【running/preflight】"
-    )
-    assert re.search(r"\d{2}-\d{2} \d{2}:\d{2} → \.\.\.$", started_card["meta"])
-    assert f"plan: {plan_file}" in started_card["plan"]
+    # the claimed task shows the running badge; the title column starts at col 19
+    assert started_card["head"] == "  01  [running]    Implement plan B"
+    assert re.search(r"preflight · \d{2}-\d{2} \d{2}:\d{2} → …$", started_card["meta"])
+    assert started_card["plan"] == f"{' ' * 19}↳ {plan_file}"
     assert not re.search(r"start: ", text) and not re.search(r"end: ", text)
     assert "pos" not in text
     inline_card = next(card for card in cards if inline["task_id"] in card["meta"])
-    assert inline_card["head"] == "  2. ○  Inline check  -  【queued】"
+    assert inline_card["head"] == "  02  [queued]     Inline check"
+    assert inline_card["meta"] == f"{' ' * 19}{inline['task_id']} · codex"
     assert inline_card["plan"] is None  # inline submissions print no plan line
 
     # terminal: the end appears in the history view and the start is untouched
@@ -1032,8 +1033,8 @@ def test_cli_task_list_rows_ordinals_times_and_plan(
     assert run_cli(["task", "list", "--cwd", str(repo), "--type", "history"]) == 0
     done_cards = _task_cards(capsys.readouterr().out)
     done_card = next(card for card in done_cards if file_task in card["meta"])
-    assert done_card["head"].endswith("【completed】")
-    assert done_card["head"].split("✓", 1)[0] == "  1. "  # completed drops the stage
+    assert done_card["head"] == "  01  [completed]  Implement plan B"
+    assert "finalize" not in done_card["meta"]  # completed drops the stage
     # same-day window with the sub-minute duration rendered coarsely
     assert re.search(r"\d{2}-\d{2} \d{2}:\d{2} → \d{2}:\d{2} \(<1m\)$", done_card["meta"])
     # the completed task left the queue view
@@ -1066,13 +1067,13 @@ def test_cli_task_list_ordinal_restarts_per_page(
     argv = ["task", "list", "--limit", "2", "--cwd", str(repo)]
     assert run_cli(argv) == 0
     text = capsys.readouterr().out
-    assert [card["ordinal"] for card in _task_cards(text)] == ["1", "2"]
-    # the second page restarts the ordinal at 1
+    assert [card["ordinal"] for card in _task_cards(text)] == ["01", "02"]
+    # the second page restarts the ordinal at 01
     assert run_cli(argv + ["--json"]) == 0
     cursor = json.loads(capsys.readouterr().out)["pagination"]["next_cursor"]
     assert run_cli(argv + ["--cursor", cursor]) == 0
     text = capsys.readouterr().out
-    assert [card["ordinal"] for card in _task_cards(text)] == ["1"]
+    assert [card["ordinal"] for card in _task_cards(text)] == ["01"]
 
 
 def test_cli_task_list_view_headers_and_type_errors(
@@ -1086,7 +1087,10 @@ def test_cli_task_list_view_headers_and_type_errors(
         idempotency_key="view-head", store=store,
     )
     assert run_cli(["task", "list", "--cwd", str(repo)]) == 0
-    assert "Queue (execution order, 1 shown):" in capsys.readouterr().out
+    header_lines = capsys.readouterr().out.splitlines()
+    assert header_lines[0].startswith("  QUEUE · 1 task")
+    assert header_lines[0].endswith("1 queued")
+    assert header_lines[1].startswith("  " + "─" * 50)
     assert run_cli(["task", "list", "--type", "history", "--cwd", str(repo)]) == 0
     out = capsys.readouterr().out
     assert "No tasks on this page." in out  # empty pages print hints, no header
@@ -1148,11 +1152,11 @@ def test_cli_history_list_and_show_render(
     ) == 0
     text = capsys.readouterr().out
     card = next(c for c in _task_cards(text) if task_id in c["meta"])
-    assert card["ordinal"] == "1"  # archived rows are ordinal-numbered too
+    assert card["ordinal"] == "01"  # archived rows are ordinal-numbered too
     assert "[archived]" in card["meta"]
-    assert card["plan"] is not None and "plan: plans/A.md" in card["plan"]
+    assert card["plan"] is not None and "↳ plans/A.md" in card["plan"]
     assert not re.search(r"start: --", text) and not re.search(r"end: --", text)
-    assert "(no title)" in card["head"]  # untitled submission renders the fallback
+    assert card["title"] == "(no title)"  # untitled submission renders the fallback
     assert run_cli(["task", "show", task_id]) == 0
     show_text = capsys.readouterr().out
     assert "plan: plans/A.md" in show_text and "archived: true" in show_text
@@ -1293,7 +1297,7 @@ def test_submit_title_validation_errors(
     assert run_cli(["task", "list", "--cwd", str(repo)]) == 0
     text = capsys.readouterr().out
     card = next(c for c in _task_cards(text) if "Fix the login bug" in c["head"])
-    assert "【queued/preflight】" in card["head"] or "【queued】" in card["head"]
+    assert card["badge"].strip() == "[queued]"
 
 
 def test_submit_title_rpc_passthrough_and_legacy_client(
@@ -1424,43 +1428,51 @@ def test_cli_task_list_card_contract(
     for i in range(8):  # two-digit ordinals need a page beyond nine cards
         _make_card_task(store, repo, f"card-fill-{i}", title=f"filler task {i}")
 
-    # queue view: 13 cards (5 states + 8 fillers), ordinals aligned per page
+    # queue view: 13 cards (5 states + 8 fillers), ordinals & title columns aligned
     assert run_cli(["task", "list", "--cwd", str(repo), "--limit", "20"]) == 0
     text = capsys.readouterr().out
     assert "\x1b[" not in text  # captured output never carries ANSI codes
-    assert len(_task_cards(text)) == 13
     lines = text.splitlines()
-    head_lines = [ln for ln in lines if re.match(r"^ {0,2}\d{1,2}\. ", ln)]
-    assert head_lines[0].startswith("  1. ") and head_lines[9].startswith(" 10. ")
+    assert lines[0].startswith("  QUEUE · 13 tasks")
+    assert "1 running · 9 queued · 1 paused · 1 blocked · 1 unknown" in lines[0]
+    assert lines[1].startswith("  " + "─" * 50)
+    cards = _task_cards(text)
+    assert len(cards) == 13
+    assert cards[0]["ordinal"] == "01" and cards[9]["ordinal"] == "10"
+    assert all(len(c["badge"]) == 11 for c in cards)  # straight title column
 
-    running_card = next(c for c in _task_cards(text) if ids["running"] in c["meta"])
-    assert running_card["head"] == (
-        "  2. ●  修复 ZCode 长轮次凭据过期  -  【running/implement】"
-    )
-    assert running_card["meta"].startswith(f"     {ids['running']}  codex")
-    assert re.search(r"\d{2}-\d{2} \d{2}:\d{2} → \.\.\.$", running_card["meta"])
-    queued_card = next(c for c in _task_cards(text) if ids["queued"] in c["meta"])
-    assert "【queued】" in queued_card["head"]  # never-started preflight simplifies
-    assert all(c["plan"] is None for c in _task_cards(text))  # no plan line placeholders
-    paused_card = next(c for c in _task_cards(text) if ids["paused"] in c["meta"])
-    assert "‖" in paused_card["head"] and "【paused/implement】" in paused_card["head"]
+    indent = " " * 19
+    running_card = next(c for c in cards if ids["running"] in c["meta"])
+    assert running_card["head"] == "  02  [running]    修复 ZCode 长轮次凭据过期"
+    assert running_card["meta"].startswith(f"{indent}{ids['running']} · codex · implement · ")
+    assert re.search(r"\d{2}-\d{2} \d{2}:\d{2} → …$", running_card["meta"])
+    queued_card = next(c for c in cards if ids["queued"] in c["meta"])
+    assert queued_card["badge"].strip() == "[queued]"
+    assert queued_card["meta"] == f"{indent}{ids['queued']} · codex"  # no stage/time noise
+    assert all(c["plan"] is None for c in cards)  # no plan line placeholders
+    paused_card = next(c for c in cards if ids["paused"] in c["meta"])
+    assert paused_card["badge"].strip() == "[paused]"
+    assert "· codex · implement · " in paused_card["meta"]
     assert re.search(r"\d{2}-\d{2} \d{2}:\d{2} → --$", paused_card["meta"])
-    blocked_card = next(c for c in _task_cards(text) if ids["blocked"] in c["meta"])
-    assert "!" in blocked_card["head"] and "【blocked/commit】" in blocked_card["head"]
-    assert re.search(r"antigravity ", blocked_card["meta"])
-    unknown_card = next(c for c in _task_cards(text) if ids["unknown"] in c["meta"])
-    assert "?" in unknown_card["head"] and "【unknown/implement】" in unknown_card["head"]
+    blocked_card = next(c for c in cards if ids["blocked"] in c["meta"])
+    assert blocked_card["badge"].strip() == "[blocked]"
+    assert "· antigravity · commit · " in blocked_card["meta"]
+    unknown_card = next(c for c in cards if ids["unknown"] in c["meta"])
+    assert unknown_card["badge"].strip() == "[unknown]"
+    assert "· codex · implement · " in unknown_card["meta"]
 
-    # history view: completed/cancelled markers, durations, plan and archive marks
+    # history view: completed/cancelled badges, durations, plan and archive marks
     assert run_cli(["task", "list", "--cwd", str(repo), "--type", "history",
                     "--limit", "20"]) == 0
     text = capsys.readouterr().out
+    hlines = text.splitlines()
+    assert hlines[0].startswith("  HISTORY · 8 tasks")
+    assert "6 completed · 2 cancelled" in hlines[0]
     hcards = _task_cards(text)
     completed_card = next(c for c in hcards if ids["completed"] in c["meta"])
-    assert "✓" in completed_card["head"] and "【completed】" in completed_card["head"]
-    assert completed_card["plan"] is not None and completed_card["plan"] == (
-        "     plan: plans/A.md"
-    )
+    assert completed_card["badge"] == "[completed]"
+    assert "finalize" not in completed_card["meta"]
+    assert completed_card["plan"] == f"{indent}↳ plans/A.md"
     assert re.search(r"\d{2}-\d{2} \d{2}:\d{2} → \d{2}:\d{2} \(57m\)$", completed_card["meta"])
     cross_card = next(c for c in hcards if ids["cross"] in c["meta"])
     # 30 hours apart: the two local dates differ whatever the machine zone is
@@ -1475,17 +1487,18 @@ def test_cli_task_list_card_contract(
     subminute_card = next(c for c in hcards if ids["subminute"] in c["meta"])
     assert re.search(r"\(<1m\)$", subminute_card["meta"])
     cancelled_card = next(c for c in hcards if ids["cancelled"] in c["meta"])
-    assert "✕" in cancelled_card["head"] and "【cancelled/preflight】" in cancelled_card["head"]
+    assert cancelled_card["badge"] == "[cancelled]"
+    assert "· preflight · -- → " in cancelled_card["meta"]
     assert re.search(r"-- → \d{2}-\d{2} \d{2}:\d{2}$", cancelled_card["meta"])
     untitled = next(c for c in hcards if ids["terminal_only"] in c["meta"])
-    assert "(no title)" in untitled["head"]
-    assert "plan:" not in untitled["head"] and untitled["plan"] is None
+    assert untitled["title"] == "(no title)"
+    assert untitled["plan"] is None
 
-    # the never-started queued card shows the pure '--' window in the queue
+    # the never-started queued card omits the empty time window cleanly
     assert run_cli(["task", "list", "--cwd", str(repo), "--limit", "20"]) == 0
     text = capsys.readouterr().out
     queued_card = next(c for c in _task_cards(text) if ids["queued"] in c["meta"])
-    assert queued_card["meta"].endswith("  --")
+    assert queued_card["meta"].endswith(" · codex")
 
 
 def test_cli_task_list_colors_tty_and_no_color(
@@ -1500,9 +1513,13 @@ def test_cli_task_list_colors_tty_and_no_color(
     task_id = _make_card_task(
         store, repo, "color-1", title="Colored card", state="running",
         stage="implement", started_at="2026-11-22T02:00:00+00:00",
+        source_path="plans/colored.md",
     )
     _make_card_task(
-        store, repo, "color-2", title="Done card", state="completed",
+        store, repo, "color-2", title=None, state="queued", stage="preflight",
+    )
+    _make_card_task(
+        store, repo, "color-3", title="Done card", state="completed",
         stage="finalize", started_at="2026-11-22T02:00:00+00:00",
         terminal_at="2026-11-22T03:00:00+00:00",
     )
@@ -1510,13 +1527,25 @@ def test_cli_task_list_colors_tty_and_no_color(
     monkeypatch.setattr(app, "_stdout_is_tty", lambda: True)
     assert run_cli(["task", "list", "--cwd", str(repo)]) == 0
     text = capsys.readouterr().out
+    assert "\x1b[1mQUEUE\x1b[0m" in text
     assert "\x1b[1mColored card\x1b[0m" in text  # the titled card is bold
-    assert "\x1b[2m" in text  # ordinal and metadata are dimmed
-    assert "\x1b[36m●\x1b[0m" in text  # running symbol in cyan
-    assert "\x1b[36m【running/implement】\x1b[0m" in text
+    assert "\x1b[2;3m(no title)\x1b[0m" in text  # untitled card is dimmed italic
+    assert "\x1b[2m" in text  # ordinal, rule and metadata are dimmed
+    assert "\x1b[38;5;146mcodex\x1b[0m" in text  # agent stands out softly from task id
+    assert "\x1b[2m↳ plans/colored.md\x1b[0m" in text  # plan path stays recessed
+    assert "\x1b[1;38;5;123;48;5;23m  running  \x1b[0m" in text  # running pill
+    assert "\x1b[38;5;153;48;5;24m  queued   \x1b[0m" in text  # queued pill
+    # Stripping ANSI keeps exact 19-column alignment for both head and metadata
+    stripped = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    head_line = next(ln for ln in stripped.splitlines() if "Colored card" in ln)
+    meta_line = next(ln for ln in stripped.splitlines() if task_id in ln)
+    assert head_line.index("Colored card") == 19
+    assert meta_line.index(task_id) == 19
+
     assert run_cli(["task", "list", "--cwd", str(repo), "--type", "history"]) == 0
     text = capsys.readouterr().out
-    assert "\x1b[32m✓\x1b[0m" in text  # completed symbol in green
+    assert "\x1b[1mHISTORY\x1b[0m" in text
+    assert "\x1b[38;5;120;48;5;22m completed \x1b[0m" in text  # completed pill
 
     # NO_COLOR wins over the TTY detection
     monkeypatch.setenv("NO_COLOR", "1")
