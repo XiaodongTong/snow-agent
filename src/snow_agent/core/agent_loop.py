@@ -11,6 +11,8 @@ Guarantees:
 - Only complete tool calls are executed; prose and code blocks are never
   treated as calls, and calls whose argument JSON did not parse are paired
   with an ``invalid_params`` error result instead of being executed.
+- Model reasoning deltas are re-emitted as display-only ``ThinkingDelta``
+  events: they never enter the reply text, the conversation history or logs.
 - Tool failures are returned to the model as result envelopes so it can
   correct course within the same turn. A tool call that raises unexpectedly
   ends the turn as ``tool_execution_failed`` with the conversation restored.
@@ -53,6 +55,7 @@ from .model_adapter import (
     normalize_neutral_message,
 )
 from .model_adapter import TextDelta as AdapterTextDelta
+from .model_adapter import ThinkingDelta as AdapterThinkingDelta
 from .model_adapter import ToolCall as AdapterToolCall
 
 #: Module-level sentinels returned instead of adapter events on cancel or
@@ -69,21 +72,46 @@ class TextDelta:
 
 
 @dataclass(frozen=True)
+class ThinkingDelta:
+    """One incremental chunk of the model's reasoning (display only).
+
+    Re-emitted from the adapter beside the answer stream; the text is never
+    folded into the reply, the history or any log output.
+    """
+
+    text: str
+
+
+@dataclass(frozen=True)
 class ToolCallStarted:
-    """A tool call is about to execute."""
+    """A tool call is about to execute.
+
+    ``arguments`` carries the JSON-parsed arguments of a valid call and
+    ``raw_args`` the unparsed argument fragment of an ``invalid_params``
+    call; exactly one of them is set (both default to ``None`` for callers
+    that construct the event with only the positional fields).
+    """
 
     name: str
     call_id: str
+    arguments: dict[str, Any] | None = None
+    raw_args: str | None = None
 
 
 @dataclass(frozen=True)
 class ToolCallFinished:
-    """A tool call returned its result envelope to the model."""
+    """A tool call returned its result envelope to the model.
+
+    ``result`` carries the (size-bounded) result envelope exactly as the
+    model received it, so a UI can render call details without re-reading
+    the workspace; ``None`` keeps positional construction compatible.
+    """
 
     name: str
     call_id: str
     ok: bool
     error_code: str | None = None
+    result: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -113,6 +141,7 @@ class TurnCancelled:
 
 TurnEvent = (
     TextDelta
+    | ThinkingDelta
     | ToolCallStarted
     | ToolCallFinished
     | TurnFinished
@@ -351,6 +380,10 @@ class AgentSession:
                         if isinstance(event, AdapterTextDelta):
                             text_parts.append(event.text)
                             yield TextDelta(event.text)
+                        elif isinstance(event, AdapterThinkingDelta):
+                            # Display-only passthrough: reasoning never joins
+                            # text_parts, so the reply stays thought-free.
+                            yield ThinkingDelta(event.text)
                         elif isinstance(event, (AdapterToolCall, ToolCallInvalid)):
                             batch.append(event)
                         elif isinstance(event, AssistantDone):
@@ -418,7 +451,14 @@ class AgentSession:
                         if self._cancel_event.is_set():
                             interrupted = True
                             break
-                        yield ToolCallStarted(call.name, call.call_id)
+                        if isinstance(call, AdapterToolCall):
+                            yield ToolCallStarted(
+                                call.name, call.call_id, arguments=call.arguments
+                            )
+                        else:
+                            yield ToolCallStarted(
+                                call.name, call.call_id, raw_args=call.raw_args
+                            )
                         bounded = self._run_tool(call)
                         ok = bool(bounded.get("ok"))
                         error_code = None
@@ -429,7 +469,9 @@ class AgentSession:
                                 if isinstance(error, dict)
                                 else "unknown"
                             )
-                        yield ToolCallFinished(call.name, call.call_id, ok, error_code)
+                        yield ToolCallFinished(
+                            call.name, call.call_id, ok, error_code, result=bounded
+                        )
                         results.append(bounded)
                 except Exception:  # noqa: BLE001 - a broken tool round must
                     # not escape the loop and corrupt the session state

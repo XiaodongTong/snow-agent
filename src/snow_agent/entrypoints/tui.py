@@ -2,9 +2,15 @@
 
 Invoking ``snow-agent`` with no arguments in an interactive terminal, or
 ``snow-agent agent chat``, launches this TUI. It drives the core
-:class:`~snow_agent.core.agent_loop.AgentSession` directly: the conversation
-streams the model's answer into a Markdown widget, shows tool activity lines,
-and reports the files a turn created.
+:class:`~snow_agent.core.agent_loop.AgentSession` directly: each user turn
+mounts a turn block that grows in true event order - the model's reasoning
+streams into a muted thinking block, answer text into Markdown blocks, tool
+calls appear as compact single-line activities that expand (click, or focus
+plus enter/space) into input-argument and result summaries, and the final
+answer plus the created-files note close the turn. Finished turns can be
+collapsed to a summary line (ctrl+o, or click the summary) and the session
+has a final-result-only view (ctrl+t or ``/view``) that hides all process
+blocks while errors always stay visible.
 
 Key contract (aligned with Claude Code / Codex CLI habits): enter sends the
 draft, ctrl+j (or shift+enter / alt+enter when the terminal reports them)
@@ -14,13 +20,13 @@ empty) quits; ctrl+d quits when the draft is empty; ``/exit`` and ``/quit``
 quit explicitly. While a turn runs the input stays editable and enter queues
 follow-up messages that run in FIFO order; up recalls queued or earlier
 drafts, ctrl+r searches this session's input history. A ``/`` at the start of
-the draft opens a command menu (``/help`` ``/model`` ``/clear`` ``/exit``
-``/quit``); unknown commands stay local with a hint, and a draft starting
-with ``\\`` is sent literally. ``/model`` opens a searchable grouped picker;
-only the final confirmation applies a model or thinking-intensity change and
-every stage can be cancelled without side effects. The conversation follows
-the bottom while the user is there; pageup/pagedown read back and ctrl+end
-returns, without moving the draft.
+the draft opens a command menu (``/help`` ``/model`` ``/view`` ``/clear``
+``/exit`` ``/quit``); unknown commands stay local with a hint, and a draft
+starting with ``\\`` is sent literally. ``/model`` opens a searchable grouped
+picker; only the final confirmation applies a model or thinking-intensity
+change and every stage can be cancelled without side effects. The
+conversation follows the bottom while the user is there; pageup/pagedown read
+back and ctrl+end returns, without moving the draft.
 
 When no model configuration exists yet, the guided
 :class:`ProviderSetupApp` runs first: it loads the models.dev provider
@@ -39,6 +45,7 @@ below.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -68,6 +75,11 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
         "description": "pick a model (searchable) and its thinking intensity",
     },
     {
+        "name": "/view",
+        "usage": "/view",
+        "description": "toggle the final-result-only view (ctrl+t)",
+    },
+    {
         "name": "/clear",
         "usage": "/clear",
         "description": "reset conversation and model context",
@@ -93,6 +105,155 @@ _THINKING_CANCEL = object()
 _INPUT_MIN_HEIGHT = 1
 _INPUT_MAX_HEIGHT = 8
 _INPUT_BORDER_ROWS = 2  # TextArea renders a default tall border, included in height
+
+#: Fixed UTF-8 byte caps for one tool call's displayed arguments / result in
+#: the expandable detail view; larger payloads are clipped with a marker.
+TOOL_DETAIL_DISPLAY_BYTES = 4096
+TOOL_RESULT_DISPLAY_BYTES = 4096
+
+#: Marker appended by ``_clip_label`` when a display text was cut.
+_TRUNCATED_MARKER = " …[truncated]"
+
+#: Tool result keys rendered as a compact summary line (in this order).
+_RESULT_SUMMARY_KEYS = ("path", "bytes", "start_line")
+
+
+def _clip_utf8(text: str, budget: int) -> str:
+    """Cut ``text`` to at most ``budget`` UTF-8 bytes on a character boundary."""
+    used = 0
+    out: list[str] = []
+    for char in text:
+        width = len(char.encode("utf-8"))
+        if used + width > budget:
+            break
+        out.append(char)
+        used += width
+    return "".join(out)
+
+
+def _clip_label(text: str, limit: int) -> str:
+    """Clip ``text`` to ``limit`` bytes, marking the cut for the detail view."""
+    clipped = _clip_utf8(text, limit)
+    if clipped != text:
+        return clipped + _TRUNCATED_MARKER
+    return clipped
+
+
+def _tool_result_summary(envelope: dict[str, Any]) -> str:
+    """One-line summary of a tool result envelope for the detail view.
+
+    Successful envelopes summarize their ``data`` fields (paths / bytes /
+    lines / matches plus ``truncated`` and ``note``); failures surface the
+    error code and model-readable message verbatim.
+    """
+    if envelope.get("ok") is True:
+        data = envelope.get("data")
+        parts = ["ok"]
+        if isinstance(data, dict):
+            for key in _RESULT_SUMMARY_KEYS:
+                if key in data:
+                    parts.append(f"{key}={data[key]}")
+            if isinstance(data.get("lines"), list):
+                parts.append(f"lines={len(data['lines'])}")
+                first = next(
+                    (
+                        item.get("text")
+                        for item in data["lines"]
+                        if isinstance(item, dict) and isinstance(item.get("text"), str)
+                    ),
+                    None,
+                )
+                if first:
+                    parts.append("first: " + _clip_utf8(first, 80))
+            if isinstance(data.get("paths"), list):
+                parts.append(f"paths={len(data['paths'])}")
+                if data["paths"]:
+                    parts.append("first: " + _clip_utf8(str(data["paths"][0]), 80))
+            if isinstance(data.get("matches"), list):
+                parts.append(f"matches={len(data['matches'])}")
+                first = data["matches"][0] if data["matches"] else None
+                if isinstance(first, dict):
+                    text = (
+                        f"{first.get('path')}:{first.get('line')}"
+                        f" {first.get('text', '')}"
+                    )
+                    parts.append("first: " + _clip_utf8(text, 80))
+            if data.get("truncated"):
+                parts.append("truncated")
+            if data.get("note"):
+                parts.append(f"note: {data['note']}")
+        else:
+            # A size-bounded envelope carries the clipped JSON text of data.
+            text = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
+            parts.append(_clip_utf8(text, 256))
+        if envelope.get("truncated"):
+            parts.append("truncated")
+        if envelope.get("note"):
+            parts.append(f"note: {envelope['note']}")
+        return " ".join(str(part) for part in parts)
+    error = envelope.get("error")
+    error = error if isinstance(error, dict) else {}
+    code = str(error.get("code", "unknown"))
+    message = str(error.get("message", ""))
+    return f"error[{code}]: {message}"
+
+
+def _tool_detail_text(entry: dict[str, Any]) -> str:
+    """Render one tool call's expandable detail from its recorded data.
+
+    Input arguments and the result summary are clipped independently at the
+    module byte caps; the data comes from the loop's tool events (the result
+    envelope exactly as the model received it), never from the workspace.
+    """
+    name = str(entry.get("name", ""))
+    arguments = entry.get("arguments")
+    raw_args = entry.get("raw_args")
+    if isinstance(arguments, dict):
+        try:
+            args_text = json.dumps(arguments, ensure_ascii=False, indent=2)
+        except (TypeError, ValueError):
+            args_text = str(arguments)
+        args_line = f"args: {args_text}"
+    elif isinstance(raw_args, str) and raw_args:
+        args_line = f"args (invalid JSON): {raw_args}"
+    else:
+        args_line = "args: (unavailable)"
+    lines = [f"tool: {name}", _clip_label(args_line, TOOL_DETAIL_DISPLAY_BYTES)]
+    envelope = entry.get("envelope")
+    if isinstance(envelope, dict):
+        summary = _tool_result_summary(envelope)
+    elif entry.get("finished"):
+        summary = "(no result reported)"
+    else:
+        summary = "(running…)"
+    lines.append(_clip_label(f"result: {summary}", TOOL_RESULT_DISPLAY_BYTES))
+    return "\n".join(lines)
+
+
+class _TurnState:
+    """Per-user-turn conversation state: widgets, counters and outcome.
+
+    The app creates one instance per started turn; widget references are the
+    lazily-defined textual classes and stay ``None`` until mounted. Process
+    visibility (collapse / final-only view) is applied by the app, never
+    here, so the state stays a plain data holder.
+    """
+
+    def __init__(self) -> None:
+        self.container: Any = None  # the turn Vertical in the conversation
+        self.markdown: Any = None  # answer Markdown of the current request
+        self.text_parts: list[str] = []
+        self.thinking: Any = None  # reasoning Static of the current request
+        self.thinking_parts: list[str] = []
+        self.activities: dict[str, dict[str, Any]] = {}
+        self.tool_total = 0
+        self.tool_ok = 0
+        self.tool_failed = 0
+        self.final_reply: str | None = None
+        self.terminal: str | None = None  # "failed" / "cancelled" when no reply
+        self.terminal_code: str | None = None
+        self.collapsed = False
+        self.summary: Any = None
 
 
 def __getattr__(name: str) -> Any:
@@ -338,6 +499,8 @@ def _load_app_classes() -> None:
             "  ctrl+d           delete right; quit when the draft is empty and"
             " idle",
             "  ctrl+r           search this session's input history",
+            "  ctrl+o           collapse or expand finished turns",
+            "  ctrl+t           toggle final-result-only view (also /view)",
             "  up / down        recall queued messages and earlier drafts"
             " (moves the cursor first in multi-line input)",
             "  ctrl+w / ctrl+u / ctrl+k   delete word / line start / line end;"
@@ -381,6 +544,8 @@ def _load_app_classes() -> None:
             Binding("ctrl+j", "newline", "Newline", show=True),
             Binding("escape", "chat_escape", "Stop", show=True),
             Binding("ctrl+r", "history_search", "Search", show=True),
+            Binding("ctrl+o", "toggle_turns", "Collapse", show=True),
+            Binding("ctrl+t", "toggle_view", "Final only", show=True),
             Binding("alt+b", "cursor_word_left", show=False),
             Binding("alt+f", "cursor_word_right", show=False),
         ]
@@ -502,6 +667,10 @@ def _load_app_classes() -> None:
                     handled = False  # default delete-right
             elif key == "ctrl+r":
                 app.open_history_search()
+            elif key == "ctrl+o":
+                app.toggle_completed_turns()
+            elif key == "ctrl+t":
+                app.toggle_final_only()
             elif key == "up":
                 app.handle_input_up(self)
             elif key == "down":
@@ -544,6 +713,63 @@ def _load_app_classes() -> None:
 
         def action_history_search(self) -> None:
             self.app.open_history_search()
+
+        def action_toggle_turns(self) -> None:
+            self.app.toggle_completed_turns()
+
+        def action_toggle_view(self) -> None:
+            self.app.toggle_final_only()
+
+    class ActivityRow(Static):
+        """One tool call line (``→ Name ok``) with an expandable detail block.
+
+        Clicking the row, or focusing it and pressing enter/space, toggles
+        the detail block below it; the row text stays byte-identical to the
+        pre-existing single-line activity contract.
+        """
+
+        can_focus = True
+
+        BINDINGS = [
+            Binding("enter", "toggle_detail", show=False),
+            Binding("space", "toggle_detail", show=False),
+        ]
+
+        def __init__(self, turn: Any, name: str, call_id: str) -> None:
+            super().__init__(f"→ {name}", markup=False, classes="activity")
+            self.turn = turn
+            self.call_id = call_id
+
+        def action_toggle_detail(self) -> None:
+            self.app.toggle_tool_detail(self.turn, self.call_id)
+
+        def on_click(self, _event: Any) -> None:
+            self.app.toggle_tool_detail(self.turn, self.call_id)
+
+    class TurnSummary(Static):
+        """Collapsed finished-turn summary: reply preview plus tool stats.
+
+        Visible only while the turn is collapsed (and outside final-only
+        view); clicking it, or focusing it and pressing enter/space,
+        restores the full turn content.
+        """
+
+        can_focus = True
+
+        BINDINGS = [
+            Binding("enter", "toggle_turn", show=False),
+            Binding("space", "toggle_turn", show=False),
+        ]
+
+        def __init__(self, turn: Any, text: str) -> None:
+            super().__init__(text, markup=False, classes="turn-summary")
+            self.turn = turn
+
+        def action_toggle_turn(self) -> None:
+            self.app.toggle_turn_collapsed(self.turn)
+
+        def on_click(self, _event: Any) -> None:
+            self.app.toggle_turn_collapsed(self.turn)
 
     class CommandMenu:
         """Mixin-free helper: state for the slash-command candidate menu."""
@@ -983,6 +1209,30 @@ def _load_app_classes() -> None:
         .assistant-msg {
             margin-top: 1;
         }
+        .assistant-interim {
+            color: $text-muted;
+            margin-top: 1;
+        }
+        .thinking {
+            color: $text-muted;
+            border-left: wide $panel;
+            margin-top: 1;
+            padding-left: 1;
+        }
+        .tool-detail {
+            color: $text-muted;
+            border-left: wide $panel;
+            margin-top: 1;
+            margin-left: 2;
+            padding-left: 1;
+        }
+        .turn-summary {
+            color: $text-muted;
+            margin-top: 1;
+        }
+        .turn {
+            height: auto;
+        }
         .note {
             color: $success;
             margin-top: 1;
@@ -999,6 +1249,10 @@ def _load_app_classes() -> None:
 
         BINDINGS = [
             Binding("ctrl+c", "chat_ctrl_c", "Stop/Quit", show=True),
+            # view controls work regardless of which widget holds focus
+            # (the input routes them itself, so they rarely reach here)
+            Binding("ctrl+o", "toggle_turns", "Collapse", show=False),
+            Binding("ctrl+t", "toggle_view", "Final only", show=False),
         ]
 
         def __init__(
@@ -1022,7 +1276,14 @@ def _load_app_classes() -> None:
             self._turn_running = False
             self._stopping = False
             self._switching = False
-            self._activity: dict[str, tuple[str, Static]] = {}
+            self._activity: dict[str, dict[str, Any]] = {}
+            # per-turn conversation state, in submission order
+            self._turns: list[_TurnState] = []
+            self._active_turn: _TurnState | None = None
+            # session-wide view mode: hide process blocks, keep outcomes
+            self._final_only = False
+            # last ctrl+o direction, flipped on every press
+            self._turns_collapsed = False
             # follow/unread state for the conversation transcript
             self._follow = True
             self._unread = 0
@@ -1083,6 +1344,7 @@ def _load_app_classes() -> None:
             if self._thinking is not None:
                 # the label already reads "thinking: <intensity>"
                 text += f" · {self._thinking.label}"
+            text += " · view: final-only" if self._final_only else " · view: full"
             return text
 
         def _session_info(self) -> str:
@@ -1127,11 +1389,14 @@ def _load_app_classes() -> None:
 
         # ---- conversation blocks -----------------------------------------------
 
-        def _post(self, widget: Static | Markdown) -> None:
+        def _post_to(self, container: Any, widget: Any) -> None:
             if not self._follow:
                 self._unread += 1
-            self._conversation.mount(widget)
+            container.mount(widget)
             self.call_after_refresh(self._scroll_after_post)
+
+        def _post(self, widget: Static | Markdown) -> None:
+            self._post_to(self._conversation, widget)
 
         def _scroll_after_post(self) -> None:
             if self._follow:
@@ -1153,45 +1418,250 @@ def _load_app_classes() -> None:
             else:  # "end"
                 view.scroll_end(animate=False)
 
-        def _post_user_message(self, text: str) -> None:
-            self._post(Static(text, classes="user-msg", markup=False))
-
         def _post_line(self, text: str, classes: str) -> Static:
+            """Post a session-level line outside any turn block."""
             widget = Static(text, classes=classes, markup=False)
             self._post(widget)
             return widget
 
-        def _render_error_block(self, code: str, message: str, next_steps: Any) -> None:
+        def _post_turn_line(self, turn: _TurnState, text: str, classes: str) -> Static:
+            """Post a line inside ``turn``; errors never hide, notes follow
+            the turn's collapse / final-only visibility."""
+            widget = Static(text, classes=classes, markup=False)
+            if classes == "error":
+                widget.display = True
+            elif classes == "note":
+                widget.display = (not turn.collapsed) or self._final_only
+            self._post_to(turn.container, widget)
+            return widget
+
+        def _render_error_block(
+            self, turn: _TurnState, code: str, message: str, next_steps: Any
+        ) -> None:
             lines = [f"error[{code}]: {message}"]
             lines.extend(f"  next: {step}" for step in next_steps or ())
-            self._post_line("\n".join(lines), "error")
+            self._post_turn_line(turn, "\n".join(lines), "error")
 
-        def _post_files_note(self, files: Any) -> None:
+        def _post_files_note(self, turn: _TurnState, files: Any) -> None:
             if files:
                 note = "files: " + ", ".join(files)
             else:
                 note = "no files created"
-            self._post_line(note, "note")
+            self._post_turn_line(turn, note, "note")
 
-        def _post_activity(self, name: str, call_id: str) -> None:
-            self._activity[call_id] = (name, self._post_line(f"→ {name}", "activity"))
+        def _post_activity(self, turn: _TurnState, event: Any) -> None:
+            """Mount one tool row plus its (collapsed) detail block.
+
+            The row text is the compact single line; the detail block is
+            filled on demand from the recorded arguments and result envelope.
+            """
+            row = ActivityRow(turn, event.name, event.call_id)
+            row.display = not self._final_only
+            detail = Static("", classes="tool-detail", markup=False)
+            detail.expanded = False
+            detail.display = False
+            entry: dict[str, Any] = {
+                "name": event.name,
+                "row": row,
+                "detail": detail,
+                "arguments": getattr(event, "arguments", None),
+                "raw_args": getattr(event, "raw_args", None),
+                "envelope": None,
+                "finished": False,
+                "expanded": False,
+            }
+            turn.activities[event.call_id] = entry
+            self._activity[event.call_id] = entry
+            turn.tool_total += 1
+            self._post_to(turn.container, row)
+            self._post_to(turn.container, detail)
             self._update_status()
 
-        def _finish_activity(self, event: Any) -> None:
+        def _finish_activity(self, turn: _TurnState, event: Any) -> None:
             entry = self._activity.pop(event.call_id, None)
             if entry is None:
                 return
-            name, widget = entry
+            name, row = entry["name"], entry["row"]
             if event.ok:
-                widget.update(f"→ {name} ok")
+                row.update(f"→ {name} ok")
+                turn.tool_ok += 1
             else:
-                widget.update(f"→ {name} failed ({event.error_code})")
+                row.update(f"→ {name} failed ({event.error_code})")
+                turn.tool_failed += 1
+            entry["envelope"] = (
+                event.result if isinstance(getattr(event, "result", None), dict) else None
+            )
+            entry["finished"] = True
+            if entry["expanded"]:
+                entry["detail"].update(_tool_detail_text(entry))
             self._update_status()
 
         def _abandon_activity(self, label: str) -> None:
-            for name, widget in self._activity.values():
-                widget.update(f"→ {name} {label}")
+            """Mark calls that never finished (started-minus-finished shows
+            up as the cancelled share of the turn summary)."""
+            for entry in self._activity.values():
+                entry["row"].update(f"→ {entry['name']} {label}")
+                entry["finished"] = True
             self._activity.clear()
+
+        # ---- turn view state -----------------------------------------------------
+
+        def _process_visible(self, turn: _TurnState) -> bool:
+            """Process blocks (thinking / interim text / tool rows / details)
+            show only in expanded turns outside final-only view."""
+            return not turn.collapsed and not self._final_only
+
+        def _apply_turn_visibility(self, turn: _TurnState) -> None:
+            """Recompute every widget's visibility for collapse / final-only."""
+            if turn.container is None:
+                return
+            show_process = self._process_visible(turn)
+            show_outcome = (not turn.collapsed) or self._final_only
+            show_summary = turn.collapsed and not self._final_only
+            for widget in turn.container.children:
+                classes = set(widget.classes)
+                if classes & {"thinking", "assistant-interim", "activity"}:
+                    widget.display = show_process
+                elif "tool-detail" in classes:
+                    widget.display = show_process and bool(getattr(widget, "expanded", False))
+                elif classes & {"assistant-msg", "note"}:
+                    widget.display = show_outcome
+                elif "turn-summary" in classes:
+                    widget.display = show_summary
+                # ".user-msg" and ".error" always stay visible
+
+        def _turn_summary_text(self, turn: _TurnState) -> str:
+            if turn.final_reply is not None:
+                preview = self._one_line(turn.final_reply) or "(empty reply)"
+            elif turn.terminal == "failed":
+                preview = (
+                    f"failed ({turn.terminal_code})"
+                    if turn.terminal_code
+                    else "failed"
+                )
+            else:
+                preview = "cancelled"
+            total = turn.tool_total
+            if total == 0:
+                stats = "0 tools"
+            else:
+                bits = []
+                if turn.tool_ok:
+                    bits.append(f"{turn.tool_ok} ok")
+                if turn.tool_failed:
+                    bits.append(f"{turn.tool_failed} failed")
+                abandoned = total - turn.tool_ok - turn.tool_failed
+                if abandoned:
+                    bits.append(f"{abandoned} cancelled")
+                label = "tool" if total == 1 else "tools"
+                stats = f"{total} {label} ({', '.join(bits)})" if bits else f"{total} {label}"
+            return f"▸ {preview} · {stats}"
+
+        def _complete_active_turn(self) -> None:
+            """Close the finished turn: mount its collapse summary (hidden
+            until collapsed) and release it as the active turn."""
+            turn = self._active_turn
+            self._active_turn = None
+            self._activity = {}
+            if turn is None:
+                return
+            try:
+                summary = TurnSummary(turn, self._turn_summary_text(turn))
+                summary.display = turn.collapsed and not self._final_only
+                turn.summary = summary
+                self._post_to(turn.container, summary)
+            except Exception:  # noqa: BLE001 - teardown races must not break exit
+                pass
+
+        # ---- view toggles -----------------------------------------------------------
+
+        def toggle_completed_turns(self) -> None:
+            """ctrl+o: collapse every finished turn, or expand them all.
+
+            The running turn (if any) always stays fully expanded; a turn
+            expanded or collapsed individually keeps its own state until the
+            next ctrl+o flip.
+            """
+            finished = [
+                turn for turn in self._turns if turn is not self._active_turn
+            ]
+            if not finished:
+                return
+            self._turns_collapsed = not self._turns_collapsed
+            for turn in finished:
+                turn.collapsed = self._turns_collapsed
+                self._apply_turn_visibility(turn)
+            self._update_status()
+
+        def toggle_turn_collapsed(self, turn: _TurnState) -> None:
+            """Click / enter / space on one finished turn's summary block."""
+            if turn is self._active_turn:
+                return
+            turn.collapsed = not turn.collapsed
+            self._apply_turn_visibility(turn)
+            self._update_status()
+
+        def toggle_final_only(self) -> None:
+            """ctrl+t or /view: switch full process and final-only views."""
+            self._final_only = not self._final_only
+            for turn in self._turns:
+                self._apply_turn_visibility(turn)
+            self._update_header()
+            self._update_status()
+
+        def toggle_tool_detail(self, turn: _TurnState, call_id: str) -> None:
+            """Expand or collapse one tool call's args / result detail."""
+            entry = turn.activities.get(call_id)
+            if entry is None:
+                return
+            entry["expanded"] = not entry["expanded"]
+            detail = entry["detail"]
+            detail.expanded = entry["expanded"]
+            if entry["expanded"]:
+                detail.update(_tool_detail_text(entry))
+            detail.display = entry["expanded"] and self._process_visible(turn)
+
+        # ---- streaming turn blocks -----------------------------------------------
+
+        async def _append_thinking(self, turn: _TurnState, text: str) -> None:
+            """Stream one reasoning delta into the request's thinking block."""
+            block = turn.thinking
+            if block is None:
+                block = Static("", classes="thinking", markup=False)
+                block.display = self._process_visible(turn)
+                turn.thinking = block
+                await turn.container.mount(block)
+                self.call_after_refresh(self._scroll_after_post)
+            turn.thinking_parts.append(text)
+            block.update("".join(turn.thinking_parts))
+
+        def _close_thinking(self, turn: _TurnState) -> None:
+            turn.thinking = None
+            turn.thinking_parts = []
+
+        async def _append_reply_text(self, turn: _TurnState, text: str) -> None:
+            """Stream one answer delta into the request's Markdown block."""
+            markdown = turn.markdown
+            if markdown is None:
+                markdown = Markdown("", classes="assistant-msg")
+                markdown.display = True  # the final answer shows in every view
+                turn.markdown = markdown
+                await turn.container.mount(markdown)
+                self.call_after_refresh(self._scroll_after_post)
+            turn.text_parts.append(text)
+            await markdown.update("".join(turn.text_parts))
+
+        def _close_request_blocks(self, turn: _TurnState) -> None:
+            """The request moved on to tools or ended unfinished: demote its
+            streamed text to interim process content and close thinking."""
+            self._close_thinking(turn)
+            markdown = turn.markdown
+            if markdown is not None:
+                markdown.remove_class("assistant-msg")
+                markdown.add_class("assistant-interim")
+                markdown.display = self._process_visible(turn)
+                turn.markdown = None
+            turn.text_parts = []
 
         # ---- status -------------------------------------------------------------
 
@@ -1204,7 +1674,7 @@ def _load_app_classes() -> None:
                 if not self._first_token_seen:
                     text = "waiting for the first token… (esc stops)"
                 elif self._activity:
-                    name = next(iter(self._activity.values()))[0]
+                    name = next(iter(self._activity.values()))["name"]
                     text = f"running tool: {name}… (esc stops)"
                 else:
                     text = "generating… (esc stops)"
@@ -1327,6 +1797,10 @@ def _load_app_classes() -> None:
                 self._set_input("")
                 self._open_model_flow(argument or None)
                 return
+            if command == "/view":
+                self._set_input("")
+                self.toggle_final_only()
+                return
             if command == "/clear":
                 if self._turn_running or self._stopping or self._queue:
                     self._post_line(
@@ -1355,6 +1829,8 @@ def _load_app_classes() -> None:
             """Reset the visible transcript and the model context."""
             self._conversation.remove_children()
             self._activity.clear()
+            self._turns = []
+            self._active_turn = None
             self._unread = 0
             self._queue_paused = False
             # A fresh session carries the same model/thinking but an empty
@@ -1605,13 +2081,26 @@ def _load_app_classes() -> None:
             self._stopping = False
             self._first_token_seen = False
             self._last_outcome = ""
-            self._post_user_message(text)
+            # Every user turn gets its own container: process blocks, answer
+            # and outcome notes live inside it in true event order, so
+            # finished turns can be collapsed as a unit.
+            turn = _TurnState()
+            self._turns.append(turn)
+            self._active_turn = turn
+            self._activity = {}
+            container = Vertical(classes="turn")
+            turn.container = container
+            self._post_to(self._conversation, container)
+            self._post_to(
+                container, Static(text, classes="user-msg", markup=False)
+            )
             self._update_status()
             self.run_worker(self._turn_worker(text), group="turn", exit_on_error=False)
 
         async def _turn_worker(self, text: str) -> None:
             from ..core.agent_loop import (
                 TextDelta,
+                ThinkingDelta,
                 ToolCallFinished,
                 ToolCallStarted,
                 TurnCancelled,
@@ -1621,14 +2110,17 @@ def _load_app_classes() -> None:
             from ..core.agent_models import read_api_key
             from ..core.logutil import log_event
 
+            turn = self._active_turn
             log_event("agent_turn_start", model=self._entry.id)
             try:
                 try:
                     api_key = read_api_key(self._entry)
                 except SnowError as err:
                     self._last_outcome = "failed"
-                    self._render_error_block(err.code, err.message, err.next_steps)
-                    self._post_files_note(())
+                    turn.terminal = "failed"
+                    turn.terminal_code = err.code
+                    self._render_error_block(turn, err.code, err.message, err.next_steps)
+                    self._post_files_note(turn, ())
                     log_event(
                         "agent_turn_end",
                         model=self._entry.id,
@@ -1636,41 +2128,58 @@ def _load_app_classes() -> None:
                         code=err.code,
                     )
                     return
-                markdown = Markdown("", classes="assistant-msg")
-                parts: list[str] = []
                 try:
-                    # Await the mount: Markdown._on_mount re-runs update with
-                    # the constructor source, so streaming must start only
-                    # afterwards. A mount failure lands in the handler below
-                    # so the turn still reports an error and re-enables input.
-                    await self._conversation.mount(markdown)
-                    self.call_after_refresh(self._scroll_after_post)
                     async for event in self._session.run_turn(text, api_key):
-                        if isinstance(event, TextDelta):
+                        if isinstance(event, ThinkingDelta):
                             if not self._first_token_seen:
                                 self._first_token_seen = True
                                 self._update_status()
-                            parts.append(event.text)
-                            await markdown.update("".join(parts))
+                            await self._append_thinking(turn, event.text)
+                        elif isinstance(event, TextDelta):
+                            if not self._first_token_seen:
+                                self._first_token_seen = True
+                                self._update_status()
+                            # answer text closes the request's thinking block
+                            self._close_thinking(turn)
+                            await self._append_reply_text(turn, event.text)
                         elif isinstance(event, ToolCallStarted):
-                            self._post_activity(event.name, event.call_id)
+                            self._close_request_blocks(turn)
+                            self._post_activity(turn, event)
                         elif isinstance(event, ToolCallFinished):
-                            self._finish_activity(event)
+                            self._finish_activity(turn, event)
                         elif isinstance(event, TurnFinished):
-                            await markdown.update(event.reply)
-                            self._post_files_note(event.created_files)
+                            self._close_thinking(turn)
+                            turn.final_reply = event.reply
+                            markdown = turn.markdown
+                            if markdown is not None:
+                                await markdown.update(event.reply)
+                                turn.markdown = None
+                                turn.text_parts = []
+                            elif event.reply:
+                                markdown = Markdown(
+                                    event.reply, classes="assistant-msg"
+                                )
+                                markdown.display = True
+                                await turn.container.mount(markdown)
+                                self.call_after_refresh(self._scroll_after_post)
+                            self._post_files_note(turn, event.created_files)
                             self._last_outcome = ""
                             log_event(
-                                "agent_turn_end", model=self._entry.id, outcome="finished"
+                                "agent_turn_end",
+                                model=self._entry.id,
+                                outcome="finished",
                             )
                         elif isinstance(event, TurnFailed):
                             self._last_outcome = "failed"
+                            turn.terminal = "failed"
+                            turn.terminal_code = event.code
                             self._queue_paused = True
                             self._abandon_activity("cancelled")
+                            self._close_request_blocks(turn)
                             self._render_error_block(
-                                event.code, event.message, event.next_steps
+                                turn, event.code, event.message, event.next_steps
                             )
-                            self._post_files_note(event.created_files)
+                            self._post_files_note(turn, event.created_files)
                             log_event(
                                 "agent_turn_end",
                                 model=self._entry.id,
@@ -1679,9 +2188,11 @@ def _load_app_classes() -> None:
                             )
                         elif isinstance(event, TurnCancelled):
                             self._last_outcome = "cancelled"
+                            turn.terminal = "cancelled"
                             self._abandon_activity("cancelled")
-                            self._post_line("turn cancelled.", "note")
-                            self._post_files_note(event.created_files)
+                            self._close_request_blocks(turn)
+                            self._post_turn_line(turn, "turn cancelled.", "note")
+                            self._post_files_note(turn, event.created_files)
                             log_event(
                                 "agent_turn_end",
                                 model=self._entry.id,
@@ -1689,9 +2200,12 @@ def _load_app_classes() -> None:
                             )
                 except Exception:  # noqa: BLE001 - the TUI must survive a broken turn
                     self._last_outcome = "failed"
+                    turn.terminal = "failed"
                     self._queue_paused = True
                     self._abandon_activity("cancelled")
+                    self._close_request_blocks(turn)
                     self._render_error_block(
+                        turn,
                         "model_request_failed",
                         "The turn failed unexpectedly.",
                         ("Retry the task; if it persists, switch models.",),
@@ -1706,6 +2220,7 @@ def _load_app_classes() -> None:
                 self._turn_running = False
                 self._stopping = False
                 self._abandon_activity("cancelled")
+                self._complete_active_turn()
                 self._update_status()
                 # The next queued turn must start only after this worker is
                 # gone, so it is scheduled instead of called inline.
@@ -1828,6 +2343,12 @@ def _load_app_classes() -> None:
 
         def action_chat_ctrl_c(self) -> None:
             self.handle_ctrl_c()
+
+        def action_toggle_turns(self) -> None:
+            self.toggle_completed_turns()
+
+        def action_toggle_view(self) -> None:
+            self.toggle_final_only()
 
     class ProviderSetupApp(App[None]):
         """Guided first-run provider setup: provider → credentials → models.
