@@ -150,8 +150,14 @@ def submit_task(
     selection: ModelSelection | None = None,
     store: TaskStore | None = None,
     request_id: str | None = None,
+    source_path: str | None = None,
 ) -> dict[str, Any]:
-    """Persist one queued task and return its public view."""
+    """Persist one queued task and return its public view.
+
+    ``source_path`` is the caller's plan path string from ``--file``, kept
+    exactly as typed; inline ``--task`` input leaves it NULL. The internal
+    snapshot path (``input_path``) is never exposed as the plan source.
+    """
     effective_store = store or TaskStore()
     effective_store.init()
     effective_workflow = normalize_workflow(workflow) or WORKFLOW
@@ -242,6 +248,7 @@ def submit_task(
         input_sha256=input_sha,
         idempotency_key=key,
         fingerprint=fingerprint,
+        source_path=source_path,
     )
     task_dir = effective_store.create_task_layout(task["task_id"])
     input_path = task_dir / "input.md"
@@ -446,6 +453,11 @@ def task_view(
         "workflow": normalize_workflow(task["workflow"]),
         "state": task["state"],
         "stage": task["stage"],
+        # First execution start (queued submit time is not the start) and the
+        # terminal time; full UTC timestamps, null when not yet reached.
+        "started_at": task.get("started_at"),
+        "terminal_at": task.get("terminal_at"),
+        "source_path": task.get("source_path"),
     }
     if not include_summary:
         return view
@@ -598,6 +610,9 @@ def list_tasks(
                 "workflow": normalize_workflow(entry.get("workflow")),
                 "state": entry.get("state"),
                 "stage": entry.get("stage"),
+                "started_at": entry.get("started_at"),
+                "terminal_at": entry.get("terminal_at"),
+                "source_path": entry.get("source_path"),
                 "archived": True,
             }
             for entry in rows
@@ -674,7 +689,9 @@ def archived_task_view(store: TaskStore, manifest: dict[str, Any]) -> dict[str, 
         "stage": manifest.get("stage"),
         "archived": True,
         "archive_path": str(directory),
+        "started_at": manifest.get("started_at"),
         "terminal_at": manifest.get("terminal_at"),
+        "source_path": manifest.get("source_path"),
         "session": session,
         "preflight_commits": _preflight_commits_from_steps(steps),
         "commits": commits,

@@ -9,6 +9,7 @@ exit 2. In ``--json`` mode stdout carries exactly one result object.
 from __future__ import annotations
 
 import sys
+from datetime import datetime, timezone
 
 from .. import __version__
 from ..core import help as help_mod
@@ -464,6 +465,31 @@ def _cmd_delegate_targets(parsed: ParsedInvocation) -> int:
 # ---- task ---------------------------------------------------------------------
 
 
+_DISPLAY_PLACEHOLDER = "--"
+
+
+def _format_task_time(value: str | None) -> str:
+    """MM-DD/HH:mm in the running CLI's local time; '--' when unknown.
+
+    Unknown covers not-yet-reached moments and legacy records whose times
+    cannot be recovered reliably; unparseable values stay a placeholder too.
+    """
+    if not value or not isinstance(value, str):
+        return _DISPLAY_PLACEHOLDER
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return _DISPLAY_PLACEHOLDER
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)  # the store records UTC
+    return moment.astimezone().strftime("%m-%d/%H:%M")
+
+
+def _format_task_plan(task: dict) -> str:
+    """The persisted plan path string, or the placeholder when there is none."""
+    return task.get("source_path") or _DISPLAY_PLACEHOLDER
+
+
 def _cmd_task_list(parsed: ParsedInvocation) -> int:
     limit_raw = parsed.options.get("--limit")
     limit = _task_limit_value(limit_raw)
@@ -486,17 +512,25 @@ def _cmd_task_list(parsed: ParsedInvocation) -> int:
         return 0
     scope = "archived tasks" if parsed.options.get("--archived") else "tasks"
     print(f"{scope.capitalize()} (newest first, {len(tasks)} shown):")
-    for task in tasks:
+    for position, task in enumerate(tasks, start=1):
+        # The ordinal is display-only: it counts this page's output order and
+        # is regenerated on every listing; the task id stays the identity.
+        times = (
+            f"  start: {_format_task_time(task.get('started_at'))}"
+            f"  end: {_format_task_time(task.get('terminal_at'))}"
+        )
+        plan = f"  plan: {_format_task_plan(task)}"
         if task.get("archived"):
             print(
-                f"  {task['task_id']}  {task['state']}/{task['stage']}"
-                f"  agent: {task['agent']}  [archived]"
+                f"  {position}. {task['task_id']}  {task['state']}/{task['stage']}"
+                f"{times}  agent: {task['agent']}  [archived]{plan}"
             )
             continue
         blocked = f"  blocked_by: {task['blocked_by']}" if task.get("blocked_by") else ""
         print(
-            f"  {task['task_id']}  {task['state']}/{task['stage']}"
-            f"  pos: {task.get('queue_position')}  agent: {task['agent']}{blocked}"
+            f"  {position}. {task['task_id']}  {task['state']}/{task['stage']}"
+            f"{times}  pos: {task.get('queue_position')}  agent: {task['agent']}"
+            f"{blocked}{plan}"
         )
     if pagination.get("next_cursor"):
         command = _next_list_command(parsed, pagination["next_cursor"])
@@ -540,6 +574,11 @@ def _cmd_task_show(parsed: ParsedInvocation) -> int:
     print(f"project: {task['project']}")
     print(f"agent: {task['agent']}  workflow: {task['workflow']}")
     print(f"state: {task['state']}  stage: {task['stage']}")
+    print(
+        f"start: {_format_task_time(task.get('started_at'))}"
+        f"  end: {_format_task_time(task.get('terminal_at'))}"
+    )
+    print(f"plan: {_format_task_plan(task)}")
     print(f"queue_position: {task.get('queue_position')}")
     if task.get("archived"):
         print(f"archived: true  location: {task.get('archive_path')}")

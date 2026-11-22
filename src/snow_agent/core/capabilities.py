@@ -834,7 +834,11 @@ DELEGATE_SUBMIT = _leaf(
             " or cursor.",
             required=True,
         ),
-        _value("--file", "FILE", "Read the plan text from this local file."),
+        _value(
+            "--file", "FILE", "Read the plan text from this local file. The path"
+            " string as typed is persisted with the task and shown by"
+            " task list/show.",
+        ),
         _value("--task", "TEXT", "Inline plan text (mutually exclusive with --file)."),
         _value(
             "--host", "HOST", "Execution device: 'local' or a paired device.", default="local"
@@ -890,10 +894,10 @@ DELEGATE_SUBMIT = _leaf(
     output=(
         "stdout: task id, host, project, state, queue position;"
         " --json: the full task view (task_id, seq, host, project, agent, workflow,"
-        " state, stage, queue_position, blocked_by, session, plan_adjustments,"
-        " validation, preflight_commits, commits, error, next_steps;"
-        " model_selection_request when a provider/model/reasoning/fast selection"
-        " was submitted)."
+        " state, stage, started_at, terminal_at, source_path, queue_position,"
+        " blocked_by, session, plan_adjustments, validation, preflight_commits,"
+        " commits, error, next_steps; model_selection_request when a"
+        " provider/model/reasoning/fast selection was submitted)."
     ),
     errors=(
         ("daemon_not_running", "The task daemon on the execution device is not running."),
@@ -1048,10 +1052,17 @@ TASK_LIST = _leaf(
         " Default page size 10, maximum 20; --limit outside 1..20 is a"
         " structured parameter error. By default only the hot task store is"
         " listed; --archived pages through the archived terminal history."
-        " Both lists accept --cwd (normalized on the execution device). The"
-        " text output prints the full next-page command; --json adds"
-        " pagination: {limit, has_more, next_cursor}. --archived rows are"
-        " marked and carry no queue position."
+        " Both lists accept --cwd (normalized on the execution device). Each"
+        " line starts with a display-only ordinal that counts the current"
+        " page's output order from 1 and is regenerated on every listing; the"
+        " task id stays the identity. Start and end times render as"
+        " MM-DD/HH:mm in the running CLI's local time, with '--' before the"
+        " moment exists or cannot be recovered (start = first execution,"
+        " not the submit; end = the terminal time). plan shows the plan path"
+        " string submitted with --file, as typed ('--' for inline --task or"
+        " legacy tasks). The text output prints the full next-page command;"
+        " --json adds pagination: {limit, has_more, next_cursor}. --archived"
+        " rows are marked and carry no queue position."
     ),
     options=(
         _value(
@@ -1070,9 +1081,12 @@ TASK_LIST = _leaf(
         "snow-agent task list --archived",
     ),
     output=(
-        "stdout: one line per task plus the next-page command; --json:"
-        " {schema_version, ok, tasks:[...], pagination:{limit, has_more,"
-        " next_cursor}}."
+        "stdout: one ordinal, task id, state/stage, start/end times, agent and"
+        " plan path per task plus the next-page command; --json:"
+        " {schema_version, ok, tasks:[{task_id, seq, host, project, agent,"
+        " workflow, state, stage, started_at, terminal_at, source_path,"
+        " archived?, queue_position?, blocked_by?}], pagination:{limit,"
+        " has_more, next_cursor}}."
     ),
     errors=(
         ("invalid_cwd", "The filter path does not exist on the execution device."),
@@ -1091,10 +1105,15 @@ TASK_SHOW = _leaf(
         "The unified progress and final-conclusion view: state, stage, queue"
         " position, retry budget, blocking reason, validation command results,"
         " commit hashes per repository, and the native agent session with a"
-        " viewing hint. Hot tasks are shown first; a task id that only exists"
-        " in the archive is shown with archived=true and its archive location."
-        " Paused tasks hold no queue slot: their queue_position and blocked_by"
-        " are null and next_steps point at task resume."
+        " viewing hint. start and end times render as MM-DD/HH:mm in the"
+        " running CLI's local time ('--' before the moment exists or cannot"
+        " be recovered; start = first execution, end = the terminal time)."
+        " plan shows the plan path string submitted with --file, as typed"
+        " ('--' for inline --task or legacy tasks; the internal snapshot path"
+        " is never displayed). Hot tasks are shown first; a task id that only"
+        " exists in the archive is shown with archived=true and its archive"
+        " location. Paused tasks hold no queue slot: their queue_position and"
+        " blocked_by are null and next_steps point at task resume."
     ),
     arguments=(ArgDecl(name="TASK_ID", help="Task id returned by delegate submit."),),
     options=(
@@ -1105,9 +1124,9 @@ TASK_SHOW = _leaf(
     examples=("snow-agent task show t-0000000000000000 --json",),
     output=(
         "stdout: task summary; --json: {schema_version, ok, task_id, seq, host, project,"
-        " agent, workflow, state, stage, queue_position, blocked_by, retry, session,"
-        " plan_adjustments, validation, preflight_commits, commits, error, next_steps,"
-        " archived?, archive_path?}."
+        " agent, workflow, state, stage, started_at, terminal_at, source_path,"
+        " queue_position, blocked_by, retry, session, plan_adjustments, validation,"
+        " preflight_commits, commits, error, next_steps, archived?, archive_path?}."
     ),
     errors=(("task_not_found", "No task with this id exists on the execution device."),),
     side_effects="None.",

@@ -287,6 +287,9 @@ def submit_delegation(
             "cwd": cwd,
             "agent": agent,
             "task_text": task_text,
+            # The caller's plan path string, kept as typed; an older executor
+            # ignores the field and persists a task without it.
+            "source_path": file,
             "workflow": workflow,
             "idempotency_key": idempotency_key,
             "provider": provider,

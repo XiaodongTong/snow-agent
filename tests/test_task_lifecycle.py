@@ -155,6 +155,118 @@ def test_resume_lands_at_queue_tail(snow_config: Path) -> None:
 # ---- stop / rollback ----------------------------------------------------------------
 
 
+# ---- first start and plan source ---------------------------------------------------
+
+
+def test_started_at_marks_first_execution_and_survives_retries(
+    snow_config: Path, tmp_path: Path
+) -> None:
+    store = TaskStore()
+    store.init()
+    repo = make_repo(tmp_path / "repo")
+    task_id = submit(store, repo, "started-at")["task_id"]
+
+    # queued: neither start nor end exists yet
+    short = delegation.task_view(store.get_task(task_id), store=store, include_summary=False)
+    assert short["started_at"] is None and short["terminal_at"] is None
+
+    assert store.claim_task(task_id, 1234, "recycled-pid")
+    first = store.get_task(task_id)["started_at"]
+    assert first  # the first claim records the execution start
+
+    # a retry cycle (requeue then claim again) must not refresh the start
+    store.requeue_task(task_id)
+    assert store.get_task(task_id)["started_at"] == first
+    assert store.claim_task(task_id, 1235, "recycled-pid")
+    assert store.get_task(task_id)["started_at"] == first
+
+    # terminal: the end is recorded once, the start is kept
+    store.mark_terminal(task_id, "completed")
+    row = store.get_task(task_id)
+    assert row["started_at"] == first and row["terminal_at"]
+    end = row["terminal_at"]
+    store.mark_terminal(task_id, "cancelled")  # a repeated terminal refreshes neither
+    row = store.get_task(task_id)
+    assert row["terminal_at"] == end and row["started_at"] == first
+
+    # both survive into the list and show views
+    view = delegation.show_task(task_id, store=store)
+    assert view["started_at"] == first and view["terminal_at"] == end
+    listed = delegation.list_tasks(store=store)["tasks"][0]
+    assert listed["started_at"] == first and listed["terminal_at"] == end
+
+
+def test_cancel_before_start_keeps_end_without_start(snow_config: Path, tmp_path: Path) -> None:
+    store = TaskStore()
+    store.init()
+    repo = make_repo(tmp_path / "repo")
+    task_id = submit(store, repo, "cancel-queued")["task_id"]
+    assert store.cancel_queued_task(task_id)
+    row = store.get_task(task_id)
+    assert row["state"] == "cancelled"
+    assert row["started_at"] is None and row["terminal_at"]  # end without a start
+    view = delegation.show_task(task_id, store=store)
+    assert view["started_at"] is None and view["terminal_at"] is not None
+
+
+def test_source_path_persists_as_typed_and_dedup_keeps_original(
+    snow_config: Path, tmp_path: Path
+) -> None:
+    store = TaskStore()
+    store.init()
+    repo = make_repo(tmp_path / "repo")
+    task = delegation.submit_task(
+        cwd=str(repo), agent="codex", input_text="plan",
+        idempotency_key="src-path", store=store, source_path="./plans/B.md",
+    )
+    assert task["source_path"] == "./plans/B.md"  # kept exactly as typed
+    # the same idempotency key returns the original task with its original path
+    again = delegation.submit_task(
+        cwd=str(repo), agent="codex", input_text="plan",
+        idempotency_key="src-path", store=store, source_path="./plans/other.md",
+    )
+    assert again["task_id"] == task["task_id"]
+    assert again["source_path"] == "./plans/B.md"
+    # inline submissions carry no plan path
+    inline = delegation.submit_task(
+        cwd=str(repo), agent="codex", input_text="plan",
+        idempotency_key="src-inline", store=store,
+    )
+    assert inline["source_path"] is None
+
+
+def test_archive_keeps_started_at_and_source_path(snow_config: Path, tmp_path: Path) -> None:
+    store = TaskStore()
+    store.init()
+    repo = make_repo(tmp_path / "repo")
+    task_id = submit(store, repo, "arch-fields")["task_id"]
+    store.update_task(task_id, source_path="./plans/A.md")
+    store.claim_task(task_id, 4321, "recycled-pid")
+    store.mark_terminal(task_id, "completed")
+    for i in range(20):
+        _finish(store, submit(store, repo, f"arch-fields-{i}")["task_id"])
+    task_archive.maintain_retention(store)
+
+    manifest = task_archive.find_archived(store, task_id)
+    assert manifest["started_at"] and manifest["source_path"] == "./plans/A.md"
+    assert manifest["terminal_at"]
+    # show falls through to the archive and carries the same fields
+    view = delegation.show_task(task_id, store=store)
+    assert view["archived"] is True
+    assert view["started_at"] == manifest["started_at"]
+    assert view["terminal_at"] == manifest["terminal_at"]
+    assert view["source_path"] == "./plans/A.md"
+    # the archived listing rows carry them too
+    page = delegation.list_tasks(archived=True, store=store)
+    row = next(t for t in page["tasks"] if t["task_id"] == task_id)
+    assert row["started_at"] == manifest["started_at"]
+    assert row["terminal_at"] == manifest["terminal_at"]
+    assert row["source_path"] == "./plans/A.md"
+
+
+# ---- rollback ----------------------------------------------------------------------
+
+
 def test_rollback_restores_worktree_and_keeps_commits(
     snow_config: Path, tmp_path: Path
 ) -> None:
@@ -586,6 +698,8 @@ def test_v1_store_migrates_in_place_with_backup(snow_config: Path) -> None:
     assert task["state"] == "completed"
     assert task["terminal_at"] == "2026-01-02T00:00:00+00:00"  # one-time backfill
     assert task["stop_request"] == "cancel"  # legacy cancel intent carried over
+    assert task["started_at"] is None  # no attempt rows: honestly unknown
+    assert task["source_path"] is None  # legacy rows carry no caller path
     # re-init is idempotent and does not create more backups
     store.init()
     store.init()
@@ -605,6 +719,106 @@ def test_v1_store_migrates_in_place_with_backup(snow_config: Path) -> None:
         fingerprint="f",
     )
     assert fresh["seq"] == 8
+
+
+def _make_v2_database(path: Path) -> None:
+    """A hand-rolled schema-version-2 store: one executed task, one never started."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO meta(key, value) VALUES('schema_version', '2');
+        CREATE TABLE tasks (
+            task_id TEXT PRIMARY KEY, seq INTEGER NOT NULL,
+            project_key TEXT NOT NULL, agent TEXT NOT NULL, workflow TEXT NOT NULL,
+            input_path TEXT NOT NULL, input_sha256 TEXT NOT NULL,
+            state TEXT NOT NULL, stage TEXT NOT NULL, session_id TEXT,
+            blocked_reason TEXT, blocked_detail TEXT,
+            cancel_requested INTEGER NOT NULL DEFAULT 0,
+            resume_granted INTEGER NOT NULL DEFAULT 0,
+            worker_pid INTEGER, worker_started_at TEXT, not_before TEXT,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            queue_seq INTEGER, attempt_count INTEGER NOT NULL DEFAULT 0,
+            terminal_at TEXT, stop_request TEXT
+        );
+        CREATE TABLE attempts (attempt_id TEXT PRIMARY KEY, task_id TEXT NOT NULL,
+            stage TEXT NOT NULL, round_no INTEGER NOT NULL, kind TEXT NOT NULL,
+            agent_pid INTEGER, agent_started_at TEXT, deadline_at TEXT,
+            report_token_digest TEXT, state TEXT NOT NULL,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE reports (id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL, attempt_id TEXT NOT NULL, stage TEXT NOT NULL,
+            evidence_sha256 TEXT NOT NULL, evidence_path TEXT NOT NULL,
+            receipt_id TEXT NOT NULL, created_at TEXT NOT NULL,
+            UNIQUE(task_id, attempt_id, stage));
+        CREATE TABLE repos (id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL, repo_path TEXT NOT NULL, git_dir TEXT NOT NULL,
+            common_dir TEXT NOT NULL, baseline_head TEXT NOT NULL,
+            baseline_branch TEXT, ordinal INTEGER NOT NULL,
+            UNIQUE(task_id, repo_path));
+        CREATE TABLE steps (id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL, stage TEXT NOT NULL, kind TEXT NOT NULL,
+            detail TEXT NOT NULL, created_at TEXT NOT NULL);
+        CREATE TABLE requests (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
+            task_id TEXT NOT NULL, created_at TEXT NOT NULL);
+        """
+    )
+    conn.executemany(
+        "INSERT INTO tasks(task_id, seq, queue_seq, project_key, agent, workflow,"
+        " input_path, input_sha256, state, stage, created_at, updated_at)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        [
+            ("t-v2ran0000000001", 1, 1, "/proj", "codex", "coding", "/in.md", "a",
+             "completed", "finalize", "2026-01-01T00:00:00+00:00",
+             "2026-01-01T01:00:00+00:00"),
+            ("t-v2never000000001", 2, 2, "/proj", "codex", "coding", "/in2.md", "b",
+             "cancelled", "preflight", "2026-01-01T02:00:00+00:00",
+             "2026-01-01T02:30:00+00:00"),
+        ],
+    )
+    # a v2 row cancelled before its first claim: terminal_at was set live
+    conn.execute(
+        "UPDATE tasks SET terminal_at='2026-01-01T02:30:00+00:00'"
+        " WHERE task_id='t-v2never000000001'"
+    )
+    conn.execute(
+        "INSERT INTO attempts(attempt_id, task_id, stage, round_no, kind, state,"
+        " created_at, updated_at) VALUES('a-v2-1', 't-v2ran0000000001',"
+        " 'preflight', 1, 'start', 'finished', '2026-01-01T00:05:00+00:00',"
+        " '2026-01-01T00:40:00+00:00')"
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_v2_store_migrates_to_v3_and_backfills_started_at(snow_config: Path) -> None:
+    db_path = snow_config / "tasks.sqlite3"
+    _make_v2_database(db_path)
+    store = TaskStore()
+    store.init()
+
+    with store.connect() as conn:
+        assert store._read_schema_version(conn) == SCHEMA_VERSION
+        rows = {
+            row["task_id"]: row
+            for row in conn.execute("SELECT * FROM tasks").fetchall()
+        }
+    ran = store._task_from_row(rows["t-v2ran0000000001"])
+    never = store._task_from_row(rows["t-v2never000000001"])
+    # the first attempt row is the trusted record of a legacy execution start
+    assert ran["started_at"] == "2026-01-01T00:05:00+00:00"
+    # a task that never started an attempt keeps an honest NULL
+    assert never["started_at"] is None
+    assert never["terminal_at"] == "2026-01-01T02:30:00+00:00"  # v2 backfill kept
+    assert ran["source_path"] is None and never["source_path"] is None
+    # re-init is idempotent and does not create more backups
+    store.init()
+    backups = [
+        p for p in snow_config.iterdir()
+        if p.name.startswith("tasks.sqlite3.") and "backup" in p.name
+    ]
+    assert len(backups) == 1
 
 
 def test_future_schema_version_is_refused(snow_config: Path) -> None:
