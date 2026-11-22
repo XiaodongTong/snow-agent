@@ -1180,6 +1180,7 @@ class TaskStore:
         limit: int,
         top_seq: int | None = None,
         last_seq: int | None = None,
+        states: tuple[str, ...] | None = None,
     ) -> list[dict[str, Any]]:
         """At most ``limit + 1`` tasks (one page plus a lookahead row).
 
@@ -1198,10 +1199,44 @@ class TaskStore:
         if project_key is not None:
             conditions.append("project_key=?")
             params.append(project_key)
+        if states is not None:
+            holders = ",".join(f"'{state}'" for state in states)
+            conditions.append(f"state IN ({holders})")
         if conditions:
             query += " WHERE " + " AND ".join(conditions)
         query += " ORDER BY seq DESC LIMIT ?"
         params.append(limit + 1)
+        with self.connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [self._task_from_row(row) for row in rows]
+
+    def page_queue_tasks(
+        self,
+        *,
+        project_key: str | None = None,
+        limit: int,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """At most ``limit + 1`` non-terminal tasks in execution order.
+
+        Slot-holding states (queued/running/blocked/unknown) line up by
+        queue_seq, whoever runs first listed first; paused tasks line up
+        after them because resuming re-enqueues at the project tail. The
+        queue is live, so pages walk by position, not by a keyset bound.
+        """
+        params: list[Any] = []
+        query = (
+            "SELECT * FROM tasks WHERE state IN"
+            " ('queued','running','blocked','unknown','paused')"
+        )
+        conditions: list[str] = []
+        if project_key is not None:
+            conditions.append("project_key=?")
+            params.append(project_key)
+        if conditions:
+            query += " AND " + " AND ".join(conditions)
+        query += " ORDER BY (state='paused'), queue_seq, seq LIMIT ? OFFSET ?"
+        params.extend((limit + 1, offset))
         with self.connect() as conn:
             rows = conn.execute(query, params).fetchall()
         return [self._task_from_row(row) for row in rows]

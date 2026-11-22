@@ -1040,31 +1040,39 @@ TASK = CommandDecl(
         " and then park in paused, which frees the queue: cancel, pause and"
         " delete share one stop flow that also rolls back the task's own"
         " uncommitted changes. Terminal history is archived after 20 entries"
-        " and stays reachable through 'task list --archived' and 'task show'."
+        " and stays reachable through 'task list --type history' and"
+        " 'task show'."
     ),
 )
 
 TASK_LIST = _leaf(
     path=("task", "list"),
-    summary="List one page of tasks, newest first.",
-    usage="snow-agent task list [--host HOST] [--cwd PATH] [--limit N]"
-    " [--cursor CURSOR] [--archived]",
+    summary="List one page of tasks: the execution queue or the terminal history.",
+    usage="snow-agent task list [--host HOST] [--cwd PATH] [--type TYPE]"
+    " [--limit N] [--cursor CURSOR]",
     details=(
-        "Keyset pagination over the immutable history order (seq, newest first)."
-        " Default page size 10, maximum 20; --limit outside 1..20 is a"
-        " structured parameter error. By default only the hot task store is"
-        " listed; --archived pages through the archived terminal history."
-        " Both lists accept --cwd (normalized on the execution device). Each"
-        " line starts with a display-only ordinal that counts the current"
-        " page's output order from 1 and is regenerated on every listing; the"
+        "Two views selected by --type. queue (default): the live execution"
+        " queue - queued, running, paused, blocked and unknown tasks in"
+        " execution order, whoever runs first listed first; paused tasks"
+        " line up after the waiting ones because resuming re-enqueues them"
+        " at their project's tail. history: completed and cancelled tasks"
+        " in creation order (seq, newest first), merged across the hot"
+        " store and the archive; archived rows are marked and carry no"
+        " queue position. Both views accept --cwd (normalized on the"
+        " execution device). Default page size 10, maximum 20; --limit"
+        " outside 1..20 and --type outside queue/history are structured"
+        " parameter errors. history pages with a keyset cursor; queue"
+        " pages by position because its order is live. Each line starts"
+        " with a display-only ordinal that counts the current page's"
+        " output order from 1 and is regenerated on every listing; the"
         " task id stays the identity. Start and end times render as"
-        " MM-DD/HH:mm in the running CLI's local time, with '--' before the"
-        " moment exists or cannot be recovered (start = first execution,"
-        " not the submit; end = the terminal time). plan shows the plan path"
-        " string submitted with --file, as typed ('--' for inline --task or"
-        " legacy tasks). The text output prints the full next-page command;"
-        " --json adds pagination: {limit, has_more, next_cursor}. --archived"
-        " rows are marked and carry no queue position."
+        " MM-DD/HH:mm in the running CLI's local time, with '--' before"
+        " the moment exists or cannot be recovered (start = first"
+        " execution, not the submit; end = the terminal time). plan shows"
+        " the plan path string submitted with --file, as typed ('--' for"
+        " inline --task or legacy tasks). The text output prints the full"
+        " next-page command; --json adds pagination: {limit, has_more,"
+        " next_cursor} and the served type."
     ),
     options=(
         _value(
@@ -1072,28 +1080,29 @@ TASK_LIST = _leaf(
         ),
         _value("--cwd", "PATH", "Project root on the execution host to filter by."),
         _value(
+            "--type", "TYPE", "List scope: 'queue' (default) or 'history'.", default="queue"
+        ),
+        _value(
             "--limit", "N", "Page size, 1-20 (default 10).", default="10"
         ),
         _value("--cursor", "CURSOR", "Page token from the previous list result."),
-        _flag("--archived", "List archived terminal history instead of the hot store."),
     ),
     examples=(
         "snow-agent task list --cwd /workspace/repo --json",
         "snow-agent task list --limit 20",
-        "snow-agent task list --archived",
+        "snow-agent task list --type history",
     ),
     output=(
         "stdout: one ordinal, task id, state/stage, start/end times, agent and"
         " plan path per task plus the next-page command; --json:"
-        " {schema_version, ok, tasks:[{task_id, seq, host, project, agent,"
+        " {schema_version, ok, type, tasks:[{task_id, seq, host, project, agent,"
         " workflow, state, stage, started_at, terminal_at, source_path,"
-        " archived?, queue_position?, blocked_by?}], pagination:{limit,"
-        " has_more, next_cursor}}."
+        " archived?}], pagination:{limit, has_more, next_cursor}}."
     ),
     errors=(
         ("invalid_cwd", "The filter path does not exist on the execution device."),
-        ("invalid_cursor", "The cursor is malformed or was issued for another filter."),
-        ("invalid_option_value", "--limit is outside 1..20."),
+        ("invalid_cursor", "The cursor is malformed or was issued for another view or filter."),
+        ("invalid_option_value", "--limit is outside 1..20, or --type is not queue/history."),
     ),
     side_effects="None.",
     next_steps=("snow-agent task show TASK_ID",),

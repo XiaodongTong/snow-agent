@@ -440,6 +440,17 @@ def archived_count(store: TaskStore) -> int:
     return len(read_index(store))
 
 
+def max_archived_seq(store: TaskStore) -> int:
+    """The newest archived seq (0 when the archive is empty or unreadable)."""
+    entries = read_index(store)
+    if not entries and archive_root(store).is_dir():
+        entries = rebuild_index(store)
+    return max(
+        (entry["seq"] for entry in entries if isinstance(entry.get("seq"), int)),
+        default=0,
+    )
+
+
 # ---- archived listing and views --------------------------------------------------
 
 

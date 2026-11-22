@@ -191,15 +191,20 @@ snow-agent delegate submit --host main --cwd /workspace/repo --agent codex \
 ### 3. 跟踪进度与结果
 
 ```bash
-snow-agent task list                               # 最新一页（默认 10 条，最新在前）
-snow-agent task list --cwd /workspace/repo         # 项目内队列（状态、阶段、blocked_by）
+snow-agent task list                               # 执行队列（默认 --type queue，按执行顺序）
+snow-agent task list --cwd /workspace/repo         # 项目内队列（状态、阶段）
+snow-agent task list --type history                # 终态历史（完成/取消，创建时间倒序）
 snow-agent task list --limit 20 --json             # 指定页大小（1..20）并取 JSON
 snow-agent task list --cursor CURSOR               # 翻页：上一页输出的完整下一页命令
-snow-agent task list --archived                    # 归档的终态历史（同样支持 --cwd/--limit/--cursor）
 snow-agent task show t-0000000000000000 --json     # 单任务全景（热库优先，其次归档）
 ```
 
-列表按不可变历史序号 `seq` 倒序分页：默认每页 10 条、上限 20 条，`--limit` 越界返回结构化参数错误；cursor 校验结构、版本与筛选条件（`--cwd`/`--archived` 变化返回 `invalid_cursor`）。SQL keyset 分页每页至多查询 `limit+1` 行；同一遍历中新提交不会挤入后续页。文本输出每行以纯展示序号开头（按当前页输出顺序从 1 递增，每次列表重新生成，不进入 `--json` 身份字段，也不能作为 `task show` 参数），随后是任务 ID、状态/阶段、开始与结束时间（`MM-DD/HH:mm`，24 小时制，按运行 CLI 的本地时间渲染）、agent 与方案路径；末行打印完整下一页命令。`--json` 保留 `tasks` 并增加 `pagination: {limit, has_more, next_cursor}`，任务对象带 `started_at` / `terminal_at` / `source_path` 三个稳定字段（UTC 完整时间戳与调用方路径字符串，缺失为 `null`）。执行端热库默认仅保留最近 20 条 `completed/cancelled` 历史（跨项目合计），更早的终态任务自动归档到执行端 `logs/tasks/<task_id>/`，用 `--archived` 或 `task show` 按 ID 查看；归档不自动过期清空。
+列表按 `--type` 分两个视图，两份列表共同覆盖全部任务：
+
+- **queue（默认）**：热库中的非终态任务（`queued/running/paused/blocked/unknown`），按执行顺序排列——谁先执行谁在前。持槽状态（排队、执行、重试中的 `blocked/unknown`）按入队序号 `queue_seq` 升序；`paused` 不占队列槽、恢复时排到项目队尾，因此固定排在所有等待任务之后。
+- **history**：`completed/cancelled` 终态任务，按创建时间倒序（不可变历史序号 `seq`），热库与归档合并成一个连续分页；已归档行带 `[archived]` 标记（JSON 中 `archived: true`），无队列位置。
+
+分页规则两个视图一致：默认每页 10 条、上限 20 条，`--limit` 越界与 `--type` 非 `queue/history` 返回结构化参数错误。history 用 seq keyset 游标，同一遍历中新提交不会挤入后续页；queue 的顺序是活的，游标按位置翻页。cursor 校验结构、版本、视图与筛选条件（`--type`/`--cwd` 变化返回 `invalid_cursor`）。文本输出每行以纯展示序号开头（按当前页输出顺序从 1 递增，每次列表重新生成，不进入 `--json` 身份字段，也不能作为 `task show` 参数），随后是任务 ID、状态/阶段、开始与结束时间（`MM-DD/HH:mm`，24 小时制，按运行 CLI 的本地时间渲染）、agent 与方案路径；末行打印完整下一页命令。`--json` 保留 `tasks` 并增加 `type`（本页服务的视图）与 `pagination: {limit, has_more, next_cursor}`，任务对象带 `started_at` / `terminal_at` / `source_path` 三个稳定字段（UTC 完整时间戳与调用方路径字符串，缺失为 `null`）。执行端热库默认仅保留最近 20 条 `completed/cancelled` 历史（跨项目合计），更早的终态任务自动归档到执行端 `logs/tasks/<task_id>/`，`--type history` 会合并展示两侧，`task show` 也可按 ID 查看；归档不自动过期清空。执行端 daemon 需升级到支持两视图的版本；旧版执行端不认识 `--type`，客户端按回执缺 `type` 字段检测并报 `executor_list_type_unsupported`（附升级指引）。
 
 - **开始时间**（`started_at`）：任务第一次被执行的时间，排队提交时间不算开始；重试、暂停、续接与进程退出不覆盖不清除。v2 及更早的存量任务在迁移时用首条 attempt 记录一次性回填，无法可信恢复时为 `null`。
 - **结束时间**（`terminal_at`）：沿用终态语义，任务首次到达 `completed/cancelled` 的时间，之后不刷新；排队中即被取消的任务没有开始时间但有结束时间。
@@ -296,7 +301,7 @@ snow-agent daemon stop                # 停止调度与监听；运行中的任�
 | `pairing_unreachable` / `pairing_timeout` / `pairing_expired` / `pairing_denied` | 配对发起失败、等待确认超时、配对码过期或被拒绝 | 按提示重试；确认须在目标设备本机浏览器完成 |
 | `ssh_transport_removed` | 使用了存量 SSH 主机记录 | 在目标设备 `daemon start --port` 监听并重新 `host pair` |
 | `remote_exec_unsupported` | 对配对设备执行 exec/command | 跨设备只用委派与任务操作；命令在本机执行 |
-| `task_not_found` | 任务 ID 不存在（热库与归档均无） | `snow-agent task list`（或 `task list --archived`）查 ID |
+| `task_not_found` | 任务 ID 不存在（热库与归档均无） | `snow-agent task list`（或 `task list --type history`）查 ID |
 | `invalid_task_state` | 状态不允许该操作：对 completed/cancelled 任务 pause/resume、对 queued/running/completed/cancelled 任务 resume、对 completed 任务 pause | 用 `task show` 查看当前状态与终态结果 |
 | `invalid_cursor` / `invalid_option_value` | 分页 cursor 结构或筛选条件不匹配 / `--limit` 越界（1..20） | 不带 `--cursor` 重新列出；选择 1..20 的页大小 |
 | `stop_rollback_unsafe` | 停止时变更无法归属：preflight 未冻结回滚基线即有未提交变更，或 HEAD 已偏离冻结基线 | 按错误详情处理工作区（自行 commit/stash/恢复预期状态）后重试同一 stop 命令 |

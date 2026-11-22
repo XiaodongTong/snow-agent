@@ -129,8 +129,8 @@ def test_rpc_submit_show_route_over_http(rpc: loop.Harness, tmp_path: Path) -> N
     # the paired path keeps the plan path and records first start / terminal end
     assert final["source_path"] == "./plans/B.md"
     assert final["started_at"] and final["terminal_at"]
-    # a paired listing row carries the same fields
-    listing = rpc_call("list", {"cwd": str(repo)})
+    # a paired history row carries the same fields (the task is terminal)
+    listing = rpc_call("list", {"cwd": str(repo), "type": "history"})
     row = next(t for t in listing["tasks"] if t["task_id"] == task_id)
     assert row["source_path"] == "./plans/B.md"
     assert row["started_at"] == final["started_at"]
@@ -150,11 +150,13 @@ def test_rpc_cancel_list_and_error_routing(rpc: loop.Harness, tmp_path: Path) ->
     assert wait_show(rpc, task_id, ("cancelled",))["state"] == "cancelled"
 
     # list routes to the target and filters by the normalized project cwd;
-    # the pagination object travels end to end over HTTP
-    listing = rpc_call("list", {"cwd": str(repo)})
+    # the history view serves the terminal row and the pagination object
+    # travels end to end over HTTP
+    listing = rpc_call("list", {"cwd": str(repo), "type": "history"})
     tasks = listing["tasks"]
     assert [t["task_id"] for t in tasks] == [task_id]
     assert tasks[0]["state"] == "cancelled"
+    assert listing["type"] == "history"
     assert listing["pagination"] == {
         "limit": 10, "has_more": False, "next_cursor": None,
     }

@@ -36,6 +36,8 @@ from .task_store import (
 from .util import group_alive, process_alive, process_start_time
 
 WORKFLOW = "coding"
+# The two task list views: the live execution queue and the terminal history.
+LIST_VIEW_TYPES = ("queue", "history")
 FREE_WORKFLOW = "free"
 WORKFLOWS = (WORKFLOW, FREE_WORKFLOW)
 # Earlier releases named the coding workflow "code-change". Stored task rows
@@ -658,82 +660,159 @@ def _validate_limit(limit: int | None) -> int:
     return limit
 
 
+def _validate_view(view: str) -> str:
+    if view not in LIST_VIEW_TYPES:
+        raise SnowError(
+            "invalid_option_value",
+            f"The --type value must be 'queue' or 'history', got {view!r}.",
+            next_steps=("Run 'snow-agent task list --help' to see the two views.",),
+        )
+    return view
+
+
 def list_tasks(
     *,
     cwd: str | None = None,
     limit: int | None = None,
     cursor: str | None = None,
-    archived: bool = False,
+    view: str = "queue",
     store: TaskStore | None = None,
 ) -> dict[str, Any]:
-    """One page of tasks, newest history seq first (keyset pagination)."""
+    """One page of one list view: the live queue or the terminal history.
+
+    queue (default) holds the non-terminal tasks in execution order and pages
+    by position (its order is live); history holds completed/cancelled tasks
+    in creation order (seq, newest first), merged across the hot store and
+    the archive with keyset pagination.
+    """
     effective_store = store or TaskStore()
     effective_store.init()
     page_size = _validate_limit(limit)
+    _validate_view(view)
     project_key = normalize_project(cwd) if cwd else None
     filter_label = project_key if cwd else None
-    top_seq: int | None = None
-    last_seq: int | None = None
+    cursor_payload: dict[str, Any] | None = None
     if cursor is not None:
-        payload = _decode_cursor(cursor)
-        if payload.get("archived") is not archived or payload.get("cwd") != filter_label:
+        cursor_payload = _decode_cursor(cursor)
+        if cursor_payload.get("type") != view or cursor_payload.get("cwd") != filter_label:
             raise SnowError(
                 "invalid_cursor",
-                "The --cursor value was issued for a different filter"
-                " (--cwd/--archived) than this request.",
+                "The --cursor value was issued for a different list type"
+                " (--type) or filter (--cwd) than this request.",
                 next_steps=(
-                    "Keep the same --cwd/--archived options across pages, or"
+                    "Keep the same --type/--cwd options across pages, or"
                     " list without --cursor to start over.",
                 ),
             )
-        top_seq = int(payload["top"])
-        last_seq = int(payload["last"])
-    if archived:
-        entries = task_archive.page_archived(
+    if view == "queue":
+        offset = 0
+        if cursor_payload is not None:
+            try:
+                offset = int(cursor_payload["offset"])
+            except (KeyError, ValueError):
+                raise SnowError(
+                    "invalid_cursor",
+                    "The --cursor value does not carry a queue offset.",
+                    next_steps=("Run 'snow-agent task list' without --cursor to start over.",),
+                ) from None
+            if offset < 0:
+                offset = 0
+        rows = effective_store.page_queue_tasks(
+            project_key=project_key, limit=page_size, offset=offset
+        )
+        has_more = len(rows) > page_size
+        rows = rows[:page_size]
+        tasks = [task_view(task, store=effective_store, include_summary=False) for task in rows]
+        next_cursor = None
+        if has_more:
+            next_cursor = _encode_cursor(
+                {"v": 1, "type": "queue", "cwd": filter_label, "offset": offset + page_size}
+            )
+    else:
+        top_seq: int | None = None
+        last_seq: int | None = None
+        if cursor_payload is not None:
+            try:
+                top_seq = int(cursor_payload["top"])
+                last_seq = int(cursor_payload["last"])
+            except (KeyError, ValueError):
+                raise SnowError(
+                    "invalid_cursor",
+                    "The --cursor value does not carry history page bounds.",
+                    next_steps=("Run 'snow-agent task list' without --cursor to start over.",),
+                ) from None
+        else:
+            # One traversal bound shared by the hot store and the archive, so
+            # later pages stay stable while new tasks keep arriving.
+            top_seq = max(
+                effective_store.max_seq(), task_archive.max_archived_seq(effective_store)
+            )
+        hot_rows = effective_store.page_tasks(
+            project_key=project_key,
+            limit=page_size,
+            top_seq=top_seq,
+            last_seq=last_seq,
+            states=TERMINAL_STATES,
+        )
+        archived_entries = task_archive.page_archived(
             effective_store,
             project_key=project_key,
             limit=page_size,
             top_seq=top_seq,
             last_seq=last_seq,
         )
-        has_more = len(entries) > page_size
-        rows = entries[:page_size]
-        tasks = [
-            {
-                "task_id": entry["task_id"],
-                "seq": entry["seq"],
-                "host": "local",
-                "project": entry.get("project"),
-                "agent": entry.get("agent"),
-                "workflow": normalize_workflow(entry.get("workflow")),
-                "state": entry.get("state"),
-                "stage": entry.get("stage"),
-                "started_at": entry.get("started_at"),
-                "terminal_at": entry.get("terminal_at"),
-                "source_path": entry.get("source_path"),
-                "archived": True,
-            }
-            for entry in rows
-        ]
-        tail = rows[-1]["seq"] if rows else None
-    else:
-        if top_seq is None:
-            top_seq = effective_store.max_seq()
-        rows = effective_store.page_tasks(
-            project_key=project_key, limit=page_size, top_seq=top_seq, last_seq=last_seq
+        candidates = sorted(
+            [(row["seq"], "hot", row) for row in hot_rows]
+            + [(entry["seq"], "archive", entry) for entry in archived_entries],
+            key=lambda item: item[0],
+            reverse=True,
         )
-        has_more = len(rows) > page_size
-        rows = rows[:page_size]
-        tasks = [task_view(task, store=effective_store, include_summary=False) for task in rows]
-        tail = rows[-1]["seq"] if rows else None
-    next_cursor = None
-    if has_more and tail is not None:
-        next_cursor = _encode_cursor(
-            {"v": 1, "top": top_seq, "last": tail, "cwd": filter_label, "archived": archived}
-        )
+        tasks: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        # limit + 1 keeps the has_more lookahead after deduplicating a task
+        # that moved from the hot store into the archive between the two reads.
+        for _seq, source, payload in candidates:
+            if payload["task_id"] in seen:
+                continue
+            seen.add(payload["task_id"])
+            if source == "hot":
+                tasks.append(task_view(payload, store=effective_store, include_summary=False))
+            else:
+                tasks.append(
+                    {
+                        "task_id": payload["task_id"],
+                        "seq": payload["seq"],
+                        "host": "local",
+                        "project": payload.get("project"),
+                        "agent": payload.get("agent"),
+                        "workflow": normalize_workflow(payload.get("workflow")),
+                        "state": payload.get("state"),
+                        "stage": payload.get("stage"),
+                        "started_at": payload.get("started_at"),
+                        "terminal_at": payload.get("terminal_at"),
+                        "source_path": payload.get("source_path"),
+                        "archived": True,
+                    }
+                )
+            if len(tasks) > page_size:
+                break
+        has_more = len(tasks) > page_size
+        tasks = tasks[:page_size]
+        next_cursor = None
+        if has_more:
+            next_cursor = _encode_cursor(
+                {
+                    "v": 1,
+                    "type": "history",
+                    "top": top_seq,
+                    "last": tasks[-1]["seq"],
+                    "cwd": filter_label,
+                }
+            )
     return {
         "tasks": tasks,
         "pagination": {"limit": page_size, "has_more": has_more, "next_cursor": next_cursor},
+        "type": view,
     }
 
 
@@ -830,7 +909,7 @@ def show_task(task_id: str, *, store: TaskStore | None = None) -> dict[str, Any]
     raise SnowError(
         "task_not_found",
         f"Task {task_id!r} does not exist on this execution device.",
-        next_steps=("Run 'snow-agent task list' (or 'task list --archived').",),
+        next_steps=("Run 'snow-agent task list' (or 'task list --type history').",),
     )
 
 
