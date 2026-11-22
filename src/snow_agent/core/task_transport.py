@@ -68,6 +68,7 @@ def local_dispatch(op: str, params: dict[str, Any]) -> dict[str, Any]:
             ),
             request_id=params.get("request_id") or new_request_id(),
             store=store,
+            source_path=params.get("source_path"),
         )
     if op == "list":
         result = delegation.list_tasks(

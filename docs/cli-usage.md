@@ -164,6 +164,7 @@ snow-agent delegate submit --host main --cwd /workspace/repo --agent codex \
   - `coding`：代码变更闭环。preflight 若发现受管仓库（含嵌套仓库）已有未提交改动（例如刚写好的方案文档），先启动独立轮次让该任务的 Agent 将既有改动原样提交（Snow 校验提交树与分支祖先关系并记录到 `preflight_commits`；最多尝试 2 轮，仍未干净才进入 `worktree_not_clean` 阻塞，改动被篡改则以 `pending_commit_mismatch` 阻塞）；工作区干净后冻结基线，Agent 在独立新会话中实现并自测，Snow 进入提交阶段并创建受控 git commit。
   - `free`：只委派。把 `--task` 或 `--file` 的提示词交给所选 Agent 并运行。不要求干净工作区，不进入提交阶段，不创建 git commit。提示词若要求写出报告文件，该文件是调用方要的产物，不是 Snow 受控提交。
   - 其他值返回 `unsupported_workflow`。
+- `--file` 的路径字符串按输入时的写法随任务持久化，`task list` / `task show`（含 `--json` 的 `source_path` 字段）原样显示；`--task` 内联提交没有方案路径。
 - `--idempotency-key` 在执行端去重：同键同输入返回原任务，同键不同输入返回 `idempotency_conflict`。跨设备重试（连接断开、响应丢失）自动复用同一请求标识，不会创建第二个任务。
 - 提交成功立即返回 `task_id`；执行设备没启动 daemon 时返回 `daemon_not_running` 并提示先 `daemon start`；配对地址不可达时返回 `daemon_unreachable`。
 - 配对连接只开放委派与任务操作：`delegate submit`、`delegate targets`、`task list/show/cancel/pause/delete/resume`。`delegate models` 只在本机查询（跨设备调用返回 `rpc_op_not_allowed`）；幂等键去重、断线重试不产生第二个任务、分页对象与停止/暂停/删除语义跨设备一致，daemon 未运行的结构化提示等语义与之前一致。
@@ -198,7 +199,11 @@ snow-agent task list --archived                    # 归档的终态历史（同
 snow-agent task show t-0000000000000000 --json     # 单任务全景（热库优先，其次归档）
 ```
 
-列表按不可变历史序号 `seq` 倒序分页：默认每页 10 条、上限 20 条，`--limit` 越界返回结构化参数错误；cursor 校验结构、版本与筛选条件（`--cwd`/`--archived` 变化返回 `invalid_cursor`）。SQL keyset 分页每页至多查询 `limit+1` 行；同一遍历中新提交不会挤入后续页。文本输出打印当前页与完整下一页命令；`--json` 保留 `tasks` 并增加 `pagination: {limit, has_more, next_cursor}`。执行端热库默认仅保留最近 20 条 `completed/cancelled` 历史（跨项目合计），更早的终态任务自动归档到执行端 `logs/tasks/<task_id>/`，用 `--archived` 或 `task show` 按 ID 查看；归档不自动过期清空。
+列表按不可变历史序号 `seq` 倒序分页：默认每页 10 条、上限 20 条，`--limit` 越界返回结构化参数错误；cursor 校验结构、版本与筛选条件（`--cwd`/`--archived` 变化返回 `invalid_cursor`）。SQL keyset 分页每页至多查询 `limit+1` 行；同一遍历中新提交不会挤入后续页。文本输出每行以纯展示序号开头（按当前页输出顺序从 1 递增，每次列表重新生成，不进入 `--json` 身份字段，也不能作为 `task show` 参数），随后是任务 ID、状态/阶段、开始与结束时间（`MM-DD/HH:mm`，24 小时制，按运行 CLI 的本地时间渲染）、agent 与方案路径；末行打印完整下一页命令。`--json` 保留 `tasks` 并增加 `pagination: {limit, has_more, next_cursor}`，任务对象带 `started_at` / `terminal_at` / `source_path` 三个稳定字段（UTC 完整时间戳与调用方路径字符串，缺失为 `null`）。执行端热库默认仅保留最近 20 条 `completed/cancelled` 历史（跨项目合计），更早的终态任务自动归档到执行端 `logs/tasks/<task_id>/`，用 `--archived` 或 `task show` 按 ID 查看；归档不自动过期清空。
+
+- **开始时间**（`started_at`）：任务第一次被执行的时间，排队提交时间不算开始；重试、暂停、续接与进程退出不覆盖不清除。v2 及更早的存量任务在迁移时用首条 attempt 记录一次性回填，无法可信恢复时为 `null`。
+- **结束时间**（`terminal_at`）：沿用终态语义，任务首次到达 `completed/cancelled` 的时间，之后不刷新；排队中即被取消的任务没有开始时间但有结束时间。
+- **方案路径**（`source_path`）：`delegate submit --file` 的调用方路径字符串，按输入时的相对/绝对写法原样持久化，并随配对请求与归档保留；`--task` 内联与无来源路径的存量任务为 `null`。内部快照路径（任务目录的 `input.md`）不作为方案路径展示。
 
 `task show` 的关键字段：
 
@@ -206,6 +211,8 @@ snow-agent task show t-0000000000000000 --json     # 单任务全景（热库优
 | --- | --- |
 | `state` | `queued` / `running` / `paused` / `blocked` / `unknown` / `completed` / `cancelled` |
 | `stage` | `coding`：`preflight` → `implement` → `commit` → `finalize`。`free`：`preflight` → `implement` → `finalize`，不进入 `commit` |
+| `started_at` / `terminal_at` | 第一次执行的 UTC 时间戳 / 首次到达终态的 UTC 时间戳；未开始、未结束或存量任务无法可信恢复时为 `null`（文本输出渲染为本地 `MM-DD/HH:mm`，缺失显示 `--`） |
+| `source_path` | `--file` 提交时的调用方路径字符串（原样保留）；`--task` 内联与存量无来源任务为 `null` |
 | `queue_position` / `blocked_by` | 项目内排队位置 / 挡住本任务的更早任务；`paused` 与终态二者均为 `null` |
 | `retry` | 当前恢复周期已用执行次数、上限（3）与下次自动尝试时间 |
 | `session` | 原生 Agent 会话 ID、所在设备与按目标给出的查看指引（codex 用 `codex resume <id>`，opencode 用 `opencode export <id>`，claude-code 用 `claude --resume <id>`，antigravity 的会话存于执行设备 `~/.gemini/antigravity-cli/conversations/`，zcode 用 `node <zcode.cjs> --resume <id>` 且会话数据在执行设备 `~/.zcode/cli/db/db.sqlite` 与 `~/.zcode/cli/log/` JSONL，cursor 用 `agent --resume <id>` / `cursor-agent`） |

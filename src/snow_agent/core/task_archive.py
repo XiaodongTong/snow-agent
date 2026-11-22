@@ -136,7 +136,9 @@ def _index_entry_from_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
         "project": manifest.get("project"),
         "agent": manifest.get("agent"),
         "workflow": manifest.get("workflow"),
+        "started_at": manifest.get("started_at"),
         "terminal_at": manifest.get("terminal_at"),
+        "source_path": manifest.get("source_path"),
         "archived_at": manifest.get("archived_at"),
     }
 
@@ -252,7 +254,9 @@ def archive_task(store: TaskStore, task: dict[str, Any]) -> Path:
                 "state": task["state"],
                 "stage": task["stage"],
                 "session_id": task.get("session_id"),
+                "started_at": task.get("started_at"),
                 "terminal_at": task.get("terminal_at") or task.get("updated_at"),
+                "source_path": task.get("source_path"),
                 "created_at": task.get("created_at"),
                 "archived_at": now_iso(),
                 "request": (

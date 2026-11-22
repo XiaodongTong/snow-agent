@@ -102,14 +102,20 @@ def test_rpc_submit_show_route_over_http(rpc: loop.Harness, tmp_path: Path) -> N
     baseline = git("rev-parse", "HEAD", cwd=repo)
     rpc.add_project(repo)
     plan = "实现方案：新增 src/feature.py，包含中文注释与验收说明"
-    result = rpc_call("submit", {"cwd": str(repo), "agent": "codex", "task_text": plan})
+    result = rpc_call(
+        "submit",
+        {"cwd": str(repo), "agent": "codex", "task_text": plan,
+         "source_path": "./plans/B.md"},
+    )
     assert result["state"] == "queued"
     assert result["workflow"] == "coding"
+    assert result["source_path"] == "./plans/B.md"  # kept exactly as typed
+    assert result["started_at"] is None and result["terminal_at"] is None
     task_id = result["task_id"]
 
     # the plan travels as UTF-8 data and lands byte-exact in the snapshot
     input_path = (
-        Path(__import__("os").environ["SNOW_AGENT_CONFIG_DIR"])
+        Path(os.environ["SNOW_AGENT_CONFIG_DIR"])
         / "tasks"
         / task_id
         / "input.md"
@@ -120,6 +126,15 @@ def test_rpc_submit_show_route_over_http(rpc: loop.Harness, tmp_path: Path) -> N
     assert final["commits"][0]["parent"] == baseline
     assert final["commits"][0]["head"] == git("rev-parse", "HEAD", cwd=repo)
     assert git("rev-parse", "HEAD", cwd=repo) != baseline
+    # the paired path keeps the plan path and records first start / terminal end
+    assert final["source_path"] == "./plans/B.md"
+    assert final["started_at"] and final["terminal_at"]
+    # a paired listing row carries the same fields
+    listing = rpc_call("list", {"cwd": str(repo)})
+    row = next(t for t in listing["tasks"] if t["task_id"] == task_id)
+    assert row["source_path"] == "./plans/B.md"
+    assert row["started_at"] == final["started_at"]
+    assert row["terminal_at"] == final["terminal_at"]
 
 
 def test_rpc_cancel_list_and_error_routing(rpc: loop.Harness, tmp_path: Path) -> None:

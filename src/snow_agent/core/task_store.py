@@ -23,7 +23,7 @@ from typing import Any
 from .config import CONFIG_DIR_ENV
 from .errors import SnowError
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DB_FILENAME = "tasks.sqlite3"
 TASKS_DIRNAME = "tasks"
 LOCKS_DIRNAME = "locks"
@@ -45,6 +45,11 @@ _V2_TASK_COLUMNS = {
     "attempt_count": "INTEGER NOT NULL DEFAULT 0",  # failures in this recovery cycle
     "terminal_at": "TEXT",  # when the task first reached completed/cancelled
     "stop_request": "TEXT",  # pending pause/cancel/delete request from a user
+}
+# Columns added by schema v3 (additive; v2 rows are migrated in place).
+_V3_TASK_COLUMNS = {
+    "started_at": "TEXT",  # when the task first began executing; never overwritten
+    "source_path": "TEXT",  # the caller's plan path string from --file, as typed
 }
 
 _DDL = """
@@ -75,6 +80,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     queue_seq INTEGER,
     attempt_count INTEGER NOT NULL DEFAULT 0,
     terminal_at TEXT,
+    started_at TEXT,
+    source_path TEXT,
     stop_request TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_key, seq);
@@ -261,10 +268,14 @@ class TaskStore:
                         "Run snow-agent from a build that supports this task store schema.",
                     ),
                 )
-            if version == 1:
+            if version in (1, 2):
                 # Migrate before the shared DDL: the v2 indexes reference the
-                # columns the migration adds.
-                self._migrate(conn)
+                # columns the migration adds. One consistent backup covers the
+                # whole chain; every intermediate version stays readable.
+                self._backup_before_migration(version)
+                if version == 1:
+                    self._migrate_v2(conn)
+                self._migrate_v3(conn)
             conn.executescript(_DDL)
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -279,9 +290,8 @@ class TaskStore:
                 conn.execute("ROLLBACK")
                 raise
 
-    def _migrate(self, conn: sqlite3.Connection) -> None:
-        """One transactional v1 -> v2 migration, preceded by a backup snapshot."""
-        self._backup_before_migration()
+    def _migrate_v2(self, conn: sqlite3.Connection) -> None:
+        """One transactional v1 -> v2 migration."""
         conn.execute("BEGIN IMMEDIATE")
         try:
             existing = {
@@ -302,20 +312,49 @@ class TaskStore:
                 "UPDATE tasks SET stop_request = 'cancel'"
                 " WHERE stop_request IS NULL AND cancel_requested = 1"
             )
-            conn.execute(
-                "INSERT INTO meta(key, value) VALUES('schema_version', ?)"
-                " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (str(SCHEMA_VERSION),),
-            )
+            self._bump_schema_version(conn, 2)
             conn.execute("COMMIT")
         except BaseException:
             conn.execute("ROLLBACK")
             raise
 
-    def _backup_before_migration(self) -> None:
+    def _migrate_v3(self, conn: sqlite3.Connection) -> None:
+        """One transactional v2 -> v3 migration (also runs after v1 -> v2)."""
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            existing = {
+                row["name"] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()
+            }
+            for column, decl in _V3_TASK_COLUMNS.items():
+                if column not in existing:
+                    conn.execute(f"ALTER TABLE tasks ADD COLUMN {column} {decl}")
+            # One-time compatibility backfill: the first attempt row is the
+            # trusted record that a legacy task began executing. Tasks that
+            # never started an attempt (still queued, cancelled before start)
+            # keep NULL and stay a placeholder in the views.
+            conn.execute(
+                "UPDATE tasks SET started_at = ("
+                " SELECT MIN(created_at) FROM attempts WHERE attempts.task_id = tasks.task_id)"
+                " WHERE started_at IS NULL"
+            )
+            self._bump_schema_version(conn, SCHEMA_VERSION)
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+
+    @staticmethod
+    def _bump_schema_version(conn: sqlite3.Connection, version: int) -> None:
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES('schema_version', ?)"
+            " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (str(version),),
+        )
+
+    def _backup_before_migration(self, version: int) -> None:
         """A consistent SQLite snapshot next to the database, before any DDL."""
         backup_path = self.db_path.with_suffix(
-            self.db_path.suffix + f".v{1}-backup-{now_iso().replace(':', '')}"
+            self.db_path.suffix + f".v{version}-backup-{now_iso().replace(':', '')}"
         )
         with self.connect() as source:
             target = sqlite3.connect(backup_path)
@@ -381,11 +420,14 @@ class TaskStore:
         input_sha256: str,
         idempotency_key: str,
         fingerprint: str,
+        source_path: str | None = None,
     ) -> dict[str, Any]:
         """Insert a queued task; the idempotency key deduplicates submissions.
 
         Same key + same fingerprint returns the original task; a different
-        fingerprint raises ``idempotency_conflict``.
+        fingerprint raises ``idempotency_conflict``. ``source_path`` keeps the
+        caller's plan path string from ``--file`` exactly as typed; inline
+        ``--task`` submissions leave it NULL.
         """
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -413,8 +455,8 @@ class TaskStore:
                 seq = self._next_counter(conn)
                 conn.execute(
                     "INSERT INTO tasks(task_id, seq, queue_seq, project_key, agent, workflow,"
-                    " input_path, input_sha256, state, stage, created_at, updated_at)"
-                    " VALUES(?,?,?,?,?,?,?,?,'queued','preflight',?,?)",
+                    " input_path, input_sha256, source_path, state, stage, created_at, updated_at)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,'queued','preflight',?,?)",
                     (
                         task_id,
                         seq,
@@ -424,6 +466,7 @@ class TaskStore:
                         workflow,
                         input_path,
                         input_sha256,
+                        source_path,
                         now,
                         now,
                     ),
@@ -508,6 +551,8 @@ class TaskStore:
         transaction: a queued task never starts while an earlier task of the
         same project holds the queue (queued/running/blocked/unknown in
         enqueue order). Paused and terminal tasks never hold the queue.
+        ``started_at`` records the first claim only: retries, pauses, resumes
+        and worker restarts claim again without refreshing it.
         """
         holders = ",".join(f"'{state}'" for state in QUEUE_HOLDING_STATES)
         with self.connect() as conn:
@@ -515,12 +560,13 @@ class TaskStore:
             try:
                 cur = conn.execute(
                     "UPDATE tasks SET state='running', worker_pid=?, worker_started_at=?,"
+                    " started_at=COALESCE(started_at, ?),"
                     " not_before=NULL, updated_at=? WHERE task_id=? AND state='queued'"
                     " AND (not_before IS NULL OR not_before <= ?)"
                     " AND NOT EXISTS (SELECT 1 FROM tasks t2 WHERE"
                     " t2.project_key = tasks.project_key AND t2.queue_seq < tasks.queue_seq"
                     f" AND t2.state IN ({holders}))",
-                    (worker_pid, worker_started_at, now_iso(), task_id, now_iso()),
+                    (worker_pid, worker_started_at, now_iso(), now_iso(), task_id, now_iso()),
                 )
                 claimed = cur.rowcount == 1
                 conn.execute("COMMIT")

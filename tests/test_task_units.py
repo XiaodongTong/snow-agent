@@ -4,6 +4,7 @@ transport RPC and CLI wiring (no daemon, no agent)."""
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -11,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from snow_agent.cli.app import run_cli
-from snow_agent.core import delegation, task_contract, task_git, task_transport
+from snow_agent.core import delegation, task_archive, task_contract, task_git, task_transport
 from snow_agent.core.agent_adapters import probe_target
 from snow_agent.core.errors import SnowError
 from snow_agent.core.task_store import TaskStore
@@ -918,6 +919,135 @@ def test_cli_task_list_pagination_text_and_json(
     assert "invalid_option_value" in capsys.readouterr().err
     assert run_cli(["task", "list", "--cursor", "bogus"]) == 1
     assert "invalid_cursor" in capsys.readouterr().err
+
+
+def test_cli_task_list_rows_ordinals_times_and_plan(
+    snow_config: Path, tmp_path: Path, capsys: pytest.CaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the daemon guard is a scheduling concern covered by the loop tests; the
+    # submission persistence under test happens in-process
+    monkeypatch.setattr(task_transport, "_require_daemon", lambda store: None)
+    repo = make_repo(tmp_path / "repo")
+    plan_file = tmp_path / "plans" / "B.md"
+    plan_file.parent.mkdir(parents=True)
+    plan_file.write_text("plan B", encoding="utf-8")
+    assert run_cli(["delegate", "submit", "--cwd", str(repo), "--agent", "codex",
+                    "--file", str(plan_file), "--idempotency-key", "row-file",
+                    "--json"]) == 0
+    submitted = json.loads(capsys.readouterr().out)
+    file_task = submitted["task_id"]
+    # the caller's --file path string is persisted as typed; a fresh task has
+    # neither started nor ended
+    assert submitted["source_path"] == str(plan_file)
+    assert submitted["started_at"] is None and submitted["terminal_at"] is None
+
+    assert run_cli(["delegate", "submit", "--cwd", str(repo), "--agent", "codex",
+                    "--task", "inline text", "--idempotency-key", "row-inline",
+                    "--json"]) == 0
+    inline = json.loads(capsys.readouterr().out)
+    assert inline["source_path"] is None
+
+    # first execution start survives a retry cycle (requeue + claim again)
+    store = TaskStore()
+    store.init()
+    assert store.claim_task(file_task, 4321, "recycled-pid")
+    first = store.get_task(file_task)["started_at"]
+    store.requeue_task(file_task)
+    assert store.claim_task(file_task, 4322, "recycled-pid")
+    assert store.get_task(file_task)["started_at"] == first
+
+    assert run_cli(["task", "list", "--cwd", str(repo), "--json"]) == 0
+    listing = json.loads(capsys.readouterr().out)
+    assert listing["pagination"]["limit"] == 10  # default page size kept
+    rows = {t["task_id"]: t for t in listing["tasks"]}
+    assert rows[file_task]["started_at"] == first
+    assert rows[file_task]["terminal_at"] is None
+    assert rows[inline["task_id"]]["source_path"] is None
+
+    # text rows: per-page ordinal, local start/end times, plan path, placeholders
+    assert run_cli(["task", "list", "--cwd", str(repo)]) == 0
+    text = capsys.readouterr().out
+    lines = [ln for ln in text.splitlines() if ". t-" in ln]
+    assert [ln.split(".", 1)[0].strip() for ln in lines] == ["1", "2"]
+    started_line = next(ln for ln in lines if file_task in ln)
+    assert re.search(r"start: \d{2}-\d{2}/\d{2}:\d{2}", started_line)
+    assert "end: --" in started_line and f"plan: {plan_file}" in started_line
+    inline_line = next(ln for ln in lines if inline["task_id"] in ln)
+    assert "start: --" in inline_line and "end: --" in inline_line
+    assert "plan: --" in inline_line  # inline submissions show the placeholder
+
+    # terminal: the end appears and the start is untouched
+    store.mark_terminal(file_task, "completed")
+    assert run_cli(["task", "list", "--cwd", str(repo)]) == 0
+    done_line = next(ln for ln in capsys.readouterr().out.splitlines()
+                     if file_task in ln)
+    assert re.search(r"end: \d{2}-\d{2}/\d{2}:\d{2}", done_line)
+    assert started_line.split("start: ")[1][:11] in done_line  # start kept
+
+    # show text: plan path and times for both kinds of submission
+    assert run_cli(["task", "show", file_task]) == 0
+    show_text = capsys.readouterr().out
+    assert f"plan: {plan_file}" in show_text
+    assert "start: --" not in show_text and "end: --" not in show_text
+    assert run_cli(["task", "show", inline["task_id"]]) == 0
+    show_text = capsys.readouterr().out
+    assert "plan: --" in show_text and "start: --" in show_text
+
+
+def test_cli_task_list_ordinal_restarts_per_page(
+    snow_config: Path, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    repo = make_repo(tmp_path / "repo")
+    store = TaskStore()
+    store.init()
+    for i in range(3):
+        delegation.submit_task(
+            cwd=str(repo), agent="codex", input_text=f"plan {i}",
+            idempotency_key=f"ordinal-{i}", store=store,
+        )
+    argv = ["task", "list", "--limit", "2", "--cwd", str(repo)]
+    assert run_cli(argv) == 0
+    text = capsys.readouterr().out
+    assert [ln.split(".", 1)[0].strip() for ln in text.splitlines() if ". t-" in ln] == ["1", "2"]
+    # the second page restarts the ordinal at 1
+    assert run_cli(argv + ["--json"]) == 0
+    cursor = json.loads(capsys.readouterr().out)["pagination"]["next_cursor"]
+    assert run_cli(argv + ["--cursor", cursor]) == 0
+    text = capsys.readouterr().out
+    assert [ln.split(".", 1)[0].strip() for ln in text.splitlines() if ". t-" in ln] == ["1"]
+
+
+def test_cli_archived_list_and_show_render(
+    snow_config: Path, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    repo = make_repo(tmp_path / "repo")
+    store = TaskStore()
+    store.init()
+    task_id = delegation.submit_task(
+        cwd=str(repo), agent="codex", input_text="plan",
+        idempotency_key="arch-cli", store=store, source_path="plans/A.md",
+    )["task_id"]
+    store.claim_task(task_id, 4321, "recycled-pid")
+    store.mark_terminal(task_id, "completed")
+    for i in range(20):
+        fill = delegation.submit_task(
+            cwd=str(repo), agent="codex", input_text="fill",
+            idempotency_key=f"arch-cli-{i}", store=store,
+        )["task_id"]
+        store.mark_terminal(fill, "completed")
+    task_archive.maintain_retention(store)
+
+    assert run_cli(["task", "list", "--archived", "--cwd", str(repo)]) == 0
+    text = capsys.readouterr().out
+    line = next(ln for ln in text.splitlines() if task_id in ln)
+    assert line.split(".", 1)[0].strip() == "1"  # archived rows are ordinal-numbered too
+    assert "[archived]" in line and "plan: plans/A.md" in line
+    assert not re.search(r"start: --", line) and not re.search(r"end: --", line)
+    assert run_cli(["task", "show", task_id]) == 0
+    show_text = capsys.readouterr().out
+    assert "plan: plans/A.md" in show_text and "archived: true" in show_text
+    assert "start: --" not in show_text and "end: --" not in show_text
 
 
 def test_cli_task_pause_delete_rendering(
