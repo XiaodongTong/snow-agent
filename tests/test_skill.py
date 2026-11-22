@@ -81,6 +81,25 @@ def test_render_substitutes_placeholders_only() -> None:
     assert "Claude Code" in rendered
 
 
+def test_skill_documents_coding_submission_boundary() -> None:
+    """Coding delegation is submit-and-done; tracking stays user-initiated."""
+    for text in (
+        skill_template_path().read_text(encoding="utf-8"),
+        render_snow_skill_markdown(),
+    ):
+        flat = " ".join(text.split())
+        assert "--workflow coding" in flat
+        assert (
+            "the delegating agent's work is done when the task is "
+            "successfully submitted" in flat
+        )
+        assert "successfully submitted task IDs" in flat
+        assert "do not track, poll, or wait" in flat
+        assert "`snow-agent task list`" in flat
+        assert "`snow-agent task show`" in flat
+        assert "when the user asks to check or manage delegated tasks" in flat
+
+
 def test_root_help_lists_skill(capsys) -> None:
     code, out, _ = cli(capsys, "--help")
     assert code == 0

@@ -10,8 +10,9 @@ description: >-
 # snow
 
 Use the local `snow` / `snow-agent` CLI (same entrypoint) to delegate work to
-other coding agents and to track those tasks. Do not invent flags or workflows
-from memory—discover them with layered `--help`.
+other coding agents and, when the user asks, to check or manage those tasks.
+Do not invent flags or workflows from memory—discover them with layered
+`--help`.
 
 ## Delegation targets
 
@@ -39,3 +40,17 @@ when submitting the task.
 5. Prefer `--json` when you need structured output
 
 Layered `--help` is the source of truth for arguments, errors, and next steps.
+
+## Coding work: submit, then move on
+
+For coding work (`--workflow coding`, also the default when `--workflow` is
+omitted), the delegating agent's work is done when the task is successfully
+submitted: run `snow-agent delegate submit`, take the returned task ID, and
+continue. When there are multiple coding tasks to delegate, submit the
+remaining ones directly instead of waiting, then report the successfully
+submitted task IDs to the user.
+
+After submission, do not track, poll, or wait for the target agent to finish,
+and do not automatically run `snow-agent task list` or `snow-agent task show`
+to check progress. Keep using the `task` commands when the user asks to check
+or manage delegated tasks.
