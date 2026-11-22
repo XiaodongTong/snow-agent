@@ -41,6 +41,7 @@ def inject_fast_test_timings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SNOW_DAEMON_TICK_S", "0.1")
     monkeypatch.setenv("SNOW_WORKER_POLL_S", "0.05")
     monkeypatch.setenv("SNOW_WORKER_LOCK_RETRY_S", "0.5")
+    monkeypatch.setenv("SNOW_CREDENTIAL_RAPID_DELAY_S", "0.2")
 
 
 def git(*args: str, cwd: Path) -> str:

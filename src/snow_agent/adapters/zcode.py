@@ -61,6 +61,27 @@ PING_PROMPT = "只回复一个词：ping。不要做任何其他事。"
 NOTE = "zcode headless; Start Plan preferred, then connected Coding Plan; no personal fallback"
 _PING_TIMEOUT_S = 60.0
 _STDERR_TAIL = 400
+_STDOUT_TAIL_BYTES = 8192
+
+# Gateway credential-expiry signatures (e.g. BigModel / Z.ai HTTP 401 code 1003:
+# "Authorization Token已过期"). Kept strict so quota errors (2056), invalid
+# tokens (1002), or unrelated failures stay ordinary agent failures.
+_CREDENTIAL_EXPIRED_PATTERNS = (
+    re.compile(r"authorization\s+token\s*(?:已|is\s+)?(?:过期|expired)", re.IGNORECASE),
+    re.compile(
+        r"\b1003\b.{0,120}(?:authorization|token|过期|expired)"
+        r"|(?:authorization|token|过期|expired).{0,120}\b1003\b",
+        re.IGNORECASE | re.DOTALL,
+    ),
+)
+
+
+def is_credential_expired_error(*texts: str) -> bool:
+    """True when CLI failure diagnostics match a ZCode gateway token expiry."""
+    combined = "\n".join(text for text in texts if text)
+    if not combined:
+        return False
+    return any(pattern.search(combined) for pattern in _CREDENTIAL_EXPIRED_PATTERNS)
 
 
 def discover_cjs() -> tuple[str | None, str | None]:
@@ -503,6 +524,7 @@ class ZCodeProcess(JsonlProcess):
     """One ``zcode --prompt`` round: stdout is a single envelope at turn end."""
 
     runtime_directory: str | None = None
+    _stdout_tail: str = ""
 
     def wait(self, timeout: float | None = None) -> int | None:
         result = super().wait(timeout)
@@ -515,6 +537,12 @@ class ZCodeProcess(JsonlProcess):
         super().stop(grace_s=grace_s)
         if self.poll() is not None:
             self.wait(timeout=0)
+
+    def is_credential_expired(self, exit_code: int | None) -> bool:
+        """True when a non-zero exit (not signal kill) carries gateway token-expiry diagnostics."""
+        if exit_code is None or exit_code <= 0:
+            return False
+        return is_credential_expired_error(self.stderr_tail, self._stdout_tail)
 
     def _read_stdout(self) -> None:
         assert self._proc.stdout is not None
@@ -529,7 +557,9 @@ class ZCodeProcess(JsonlProcess):
             # The envelope may be pretty-printed over several lines; the whole
             # stdout is one JSON object once the round ends (contract E2: no
             # other stdout content is expected alongside it).
-            self._absorb(self._parse_json("\n".join(chunks)))
+            joined = "\n".join(chunks)
+            self._stdout_tail = joined[-_STDOUT_TAIL_BYTES:]
+            self._absorb(self._parse_json(joined))
 
     @staticmethod
     def _parse_json(text: str) -> dict[str, Any] | None:
@@ -602,10 +632,16 @@ class ZCodeAdapter:
                 )
         return node, cjs
 
-    def _argv(self, spec: AgentStartSpec, *, session_id: str | None = None) -> list[str]:
+    def _argv(
+        self,
+        spec: AgentStartSpec,
+        *,
+        session_id: str | None = None,
+        continue_latest: bool = False,
+    ) -> list[str]:
         node, cjs = self._resolve()
         argv = [node, cjs, "--cwd", str(spec.cwd), "--mode", "yolo", "--json"]
-        if session_id is None and spec.attach is not None:
+        if session_id is None and not continue_latest and spec.attach is not None:
             # a missing plan snapshot would burn a whole model round before the
             # agent reports the unreadable path; fail the start instead
             if not spec.attach.is_file():
@@ -617,6 +653,8 @@ class ZCodeAdapter:
             argv += ["--attach", str(spec.attach)]
         if session_id is not None:
             argv += ["--resume", session_id]
+        elif continue_latest:
+            argv += ["--continue"]
         argv += ["--prompt", spec.prompt]
         return argv
 
@@ -631,6 +669,8 @@ class ZCodeAdapter:
             shutil.rmtree(prepared["directory"], ignore_errors=True)
             raise
         proc.runtime_directory = prepared["directory"]
+        expires_at = prepared.get("credential_expires_at")
+        proc.credential_expires_at = expires_at if isinstance(expires_at, str) and expires_at else None
         return proc
 
     def _spawn_prepared(self, argv: list[str], spec: AgentStartSpec) -> ZCodeProcess:
@@ -664,6 +704,23 @@ class ZCodeAdapter:
                             " with account selection.",),
             )
         return self._spawn(self._argv(spec, session_id=session_id), spec)
+
+    def continue_latest(self, spec: AgentStartSpec) -> ZCodeProcess:
+        """Continue the latest session in ``spec.cwd`` via ``--continue``.
+
+        Used when a mid-round failure (such as gateway credential expiry)
+        ended the previous round before the end-of-turn JSON envelope could
+        announce its ``sessionId``. Keeps the task's pinned model and re-resolves
+        fresh credentials without re-attaching the plan snapshot.
+        """
+        self._reject_selection(spec)
+        if not (spec.task_dir / "zcode-model.json").is_file():
+            raise SnowError(
+                "agent_model_unknown", "This ZCode session has no recorded task model.",
+                next_steps=("Check residual changes, then submit a new task"
+                            " with account selection.",),
+            )
+        return self._spawn(self._argv(spec, continue_latest=True), spec)
 
 
 Adapter = ZCodeAdapter

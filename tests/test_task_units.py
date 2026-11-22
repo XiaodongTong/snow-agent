@@ -172,6 +172,23 @@ def test_stage_prompts_are_thin_and_plan_first(tmp_path: Path) -> None:
             for internal in ("schema_version", "products/", "commit.py", "parent", "token"):
                 assert internal not in prompt
             assert len(prompt) < 1100
+        recovery = task_contract.build_credential_recovery_prompt(
+            task_id="t-1", stage=stage, task_dir=task_dir, cli_argv=cli,
+        )
+        assert "credential expired" in recovery
+        assert "task report --help" in recovery
+        assert "Do not run git commit" in recovery
+        assert not any("\u4e00" <= c <= "\u9fff" for c in recovery)
+        for internal in ("schema_version", "products/", "commit.py", "parent", "token"):
+            assert internal not in recovery
+        assert len(recovery) < 1100
+    pending_rec = task_contract.build_pending_commit_recovery_prompt(repos=["/repo/a"])
+    assert pending_rec.startswith(task_contract.PENDING_COMMIT_GOAL)
+    assert "credential expired" in pending_rec
+    assert not any("\u4e00" <= c <= "\u9fff" for c in pending_rec)
+    free_rec = task_contract.build_free_credential_recovery_prompt()
+    assert "credential expired" in free_rec
+    assert not any("\u4e00" <= c <= "\u9fff" for c in free_rec)
 
 
 # ---- evidence contract -----------------------------------------------------------

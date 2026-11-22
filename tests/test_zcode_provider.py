@@ -238,3 +238,72 @@ def test_prepare_model_surfaces_no_usable_plan_error_reason(
     assert err.value.details.get("reason") == "no_usable_plan"
     assert "Neither Start Plan" in err.value.message
     assert any("delegate models --agent zcode" in step for step in err.value.next_steps)
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ('Error: 401 {"error":{"code":"1003","message":"Authorization Token已过期，请重新生成/获取"}}', True),
+        ("1003 Authorization Token已过期", True),
+        ("Error: Authorization Token已过期", True),
+        ("API error: Authorization Token expired", True),
+        ("Error: code 1003 token expired", True),
+        ('Error: 429 {"error":{"code":"2056","message":"quota exceeded"}}', False),
+        ('Error: 401 {"error":{"code":"1002","message":"Authorization Token非法"}}', False),
+        ("Error: scripted failure", False),
+        ("Error: Session not found: sess_123", False),
+        ("Processed 1003 files without error", False),
+        ("", False),
+    ],
+)
+def test_is_credential_expired_error_classification(text: str, expected: bool) -> None:
+    from snow_agent.adapters.zcode import is_credential_expired_error
+
+    assert is_credential_expired_error(text) is expected
+
+
+def test_continue_latest_uses_continue_flag_without_attach_or_resume(
+    fake_zcode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """continue_latest passes --continue (never --resume or --attach) and records expiry."""
+    from snow_agent.adapters.zcode import ZCodeAdapter
+    from snow_agent.core.agent_adapters import AgentStartSpec
+    from snow_agent.core.errors import SnowError
+
+    task_dir = tmp_path / "task"
+    plan = task_dir / "input.md"
+    task_dir.mkdir()
+    plan.write_text("# plan\n", encoding="utf-8")
+    spec = AgentStartSpec(
+        cwd=tmp_path, task_dir=task_dir, prompt="continue work", env={}, attach=plan
+    )
+    # Without zcode-model.json, continue_latest refuses just like resume.
+    with pytest.raises(SnowError) as err:
+        ZCodeAdapter().continue_latest(spec)
+    assert err.value.code == "agent_model_unknown"
+
+    # After a start pins zcode-model.json, continue_latest passes --continue and expiry.
+    (task_dir / "zcode-model.json").write_text(
+        '{"family":"bigmodel","plan":"individual-coding-plan","model":"GLM-5.3-Flash"}',
+        encoding="utf-8",
+    )
+    captured: list[list[str]] = []
+    real_spawn_prepared = ZCodeAdapter._spawn_prepared
+
+    def capture_spawn(self, argv, prepared_spec):
+        captured.append(list(argv))
+        return real_spawn_prepared(self, argv, prepared_spec)
+
+    monkeypatch.setattr(ZCodeAdapter, "_spawn_prepared", capture_spawn)
+    monkeypatch.setenv("SNOW_FAKE_ZCODE_STATIC_EXP", "2027-01-15T08:00:00+00:00")
+    monkeypatch.delenv("SNOW_TASK_ID", raising=False)
+    proc = ZCodeAdapter().continue_latest(spec)
+    try:
+        assert proc.credential_expires_at == "2027-01-15T08:00:00+00:00"
+        assert len(captured) == 1
+        argv = captured[0]
+        assert "--continue" in argv
+        assert "--resume" not in argv
+        assert "--attach" not in argv
+    finally:
+        proc.wait(timeout=10)

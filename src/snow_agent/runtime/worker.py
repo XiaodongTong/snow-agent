@@ -456,30 +456,39 @@ class Worker:
         prompt: str,
         *,
         authorized: bool,
+        kind_override: str | None = None,
+        continue_latest: bool = False,
+        use_task_session: bool = True,
     ) -> tuple[dict[str, Any], agent_adapters.AgentProcess]:
         """Create or adopt one agent round for ``stage``.
 
         ``authorized`` marks a user-authorized round (fresh start or resume);
-        automatic continuation rounds are created as ``missing_report``.
+        automatic continuation rounds are created as ``missing_report`` unless
+        ``kind_override`` specifies a dedicated kind (such as
+        ``credential_recovery``).
         """
         self._check_stop()
-        active, agent_alive = delegation.attempt_agent_alive(self.store, task)
-        if active is not None and agent_alive:
-            print(
-                f"[worker] {self.task_id} adopting live {stage} round"
-                f" (pgid {active['agent_pid']})",
-                flush=True,
-            )
-            return active, self._adopt(int(active["agent_pid"]))
-        if active is not None:
-            self.store.finish_attempt(active["attempt_id"], "aborted")
-        prior = self.store.attempts_for(self.task_id, stage)
-        if authorized and not prior:
-            kind = "start"
-        elif authorized and prior:
-            kind = "resume"
+        if kind_override is None:
+            active, agent_alive = delegation.attempt_agent_alive(self.store, task)
+            if active is not None and agent_alive:
+                print(
+                    f"[worker] {self.task_id} adopting live {stage} round"
+                    f" (pgid {active['agent_pid']})",
+                    flush=True,
+                )
+                return active, self._adopt(int(active["agent_pid"]))
+            if active is not None:
+                self.store.finish_attempt(active["attempt_id"], "aborted")
+        if kind_override is not None:
+            kind = kind_override
         else:
-            kind = "missing_report"
+            prior = self.store.attempts_for(self.task_id, stage)
+            if authorized and not prior:
+                kind = "start"
+            elif authorized and prior:
+                kind = "resume"
+            else:
+                kind = "missing_report"
         print(
             f"[worker] {self.task_id} starting {stage} round kind={kind}", flush=True
         )
@@ -490,7 +499,7 @@ class Worker:
             kind,
             report_token_digest=sha256_hex(token.encode("utf-8")),
         )
-        if task.get("resume_granted"):
+        if task.get("resume_granted") and kind_override is None:
             self.store.update_task(self.task_id, resume_granted=0)
         spec = agent_adapters.AgentStartSpec(
             cwd=Path(task["project_key"]),
@@ -501,15 +510,120 @@ class Worker:
             selection=model_selection.read_selection(self.store.task_dir(self.task_id)),
         )
         adapter = self._adapter()
-        if task.get("session_id"):
-            proc = adapter.resume(task["session_id"], spec)
+        session_id = task.get("session_id") if use_task_session else None
+        if session_id:
+            proc = adapter.resume(session_id, spec)
+        elif continue_latest and hasattr(adapter, "continue_latest"):
+            proc = adapter.continue_latest(spec)
         else:
             proc = adapter.start(spec)
         started = process_start_time(proc.pid) if proc.pid else None
+        expires_at = getattr(proc, "credential_expires_at", None)
         self.store.update_attempt(
-            attempt["attempt_id"], agent_pid=proc.pid, agent_started_at=started
+            attempt["attempt_id"],
+            agent_pid=proc.pid,
+            agent_started_at=started,
+            credential_expires_at=expires_at,
         )
+        attempt["agent_pid"] = proc.pid
+        attempt["agent_started_at"] = started
+        attempt["credential_expires_at"] = expires_at
         return attempt, proc
+
+    def _sleep_stop_aware(self, seconds: float) -> None:
+        deadline = time.monotonic() + max(0.0, seconds)
+        while time.monotonic() < deadline:
+            self._check_stop()
+            time.sleep(min(POLL_S, max(0.0, deadline - time.monotonic())))
+
+    def _handle_credential_expiry(
+        self,
+        *,
+        attempt: dict[str, Any],
+        proc: agent_adapters.AgentProcess,
+        rc: int | None,
+        stage: str,
+        recovery_state: dict[str, Any],
+        started_mono: float,
+        started_wall: float,
+        continuation: str,
+        extra_detail: dict[str, Any] | None = None,
+    ) -> bool:
+        """Classify a failed round for credential-expiry recovery.
+
+        Returns True when the caller should immediately launch a recovery round
+        (without consuming the execution failure retry budget). Raises
+        ``StageBlocked("credential_expired", ...)`` when consecutive rapid
+        credential expiries hit the convergence boundary. Returns False for
+        ordinary non-expiry failures.
+        """
+        if not proc.is_credential_expired(rc):
+            return False
+        ended_mono = time.monotonic()
+        ended_wall = time.time()
+        expires_at = attempt.get("credential_expires_at") or getattr(
+            proc, "credential_expires_at", None
+        )
+        recovery_count = int(recovery_state["count"])
+        consecutive_rapid = int(recovery_state["consecutive_rapid"])
+        if recovery_count == 0:
+            rapid = False
+            consecutive_rapid = 0
+        else:
+            rapid = delegation.is_rapid_credential_failure(
+                duration_s=max(0.0, ended_mono - started_mono),
+                started_wall_s=started_wall,
+                ended_wall_s=ended_wall,
+                credential_expires_at=expires_at,
+                previous_expires_at=recovery_state.get("previous_expires_at"),
+            )
+            consecutive_rapid = consecutive_rapid + 1 if rapid else 0
+        self.store.finish_attempt(attempt["attempt_id"], "credential_expired")
+        stderr_tail = (getattr(proc, "stderr_tail", "") or "")[-400:]
+        if consecutive_rapid >= delegation.MAX_RAPID_CREDENTIAL_FAILURES:
+            detail: dict[str, Any] = {
+                "stage": stage,
+                "exit_code": rc,
+                "recoveries": recovery_count,
+                "rapid_failures": consecutive_rapid,
+                "message": (
+                    "The agent credential expired repeatedly immediately after"
+                    " refresh; automatic recovery stopped to prevent an"
+                    " infinite loop."
+                ),
+                **(extra_detail or {}),
+            }
+            if expires_at:
+                detail["credential_expires_at"] = expires_at
+            if stderr_tail:
+                detail["stderr_tail"] = stderr_tail
+            raise StageBlocked("credential_expired", detail)
+        recovery_count += 1
+        recovery_state["count"] = recovery_count
+        recovery_state["consecutive_rapid"] = consecutive_rapid
+        recovery_state["previous_expires_at"] = expires_at
+        step_detail: dict[str, Any] = {
+            "attempt_id": attempt["attempt_id"],
+            "round_no": attempt.get("round_no"),
+            "continuation": continuation,
+            "exit_code": rc,
+            "recovery_count": recovery_count,
+            "rapid_failures": consecutive_rapid,
+        }
+        if expires_at:
+            step_detail["credential_expires_at"] = expires_at
+        self.store.add_step(
+            self.task_id, stage, "credential_expired_recovery", step_detail
+        )
+        print(
+            f"[worker] {self.task_id} stage={stage} credential expired"
+            f" (recovery #{recovery_count}, continuation={continuation},"
+            f" rapid={consecutive_rapid})",
+            flush=True,
+        )
+        if rapid:
+            self._sleep_stop_aware(delegation.CREDENTIAL_RAPID_DELAY_S)
+        return True
 
     def _observe_round(
         self, proc: agent_adapters.AgentProcess, *, persist_session: bool = True
@@ -569,28 +683,77 @@ class Worker:
 
         Automatic retries are scheduled by the store with a database delay, so
         this method never sleeps holding the project locks: it returns to the
-        daemon, which respawns a worker once the backoff expires.
+        daemon, which respawns a worker once the backoff expires. Mid-round
+        gateway credential expiry (e.g. ZCode token expiry) recovers in-worker
+        by re-resolving credentials and continuing the original session without
+        consuming the failure retry budget.
         """
-        attempt, proc = self._launch_round(
-            task, stage, initial_prompt, authorized=initial_authorized
-        )
-        self.proc = proc
-        rc = self._observe_round(proc)
-        self._verify_writes_stopped(proc)
-        report = self._wait_report(
-            report_stage, attempt["attempt_id"], delegation.REPORT_GRACE_S
-        )
-        if report is not None:
-            self.store.finish_attempt(attempt["attempt_id"], "done")
-            return report
-        stderr_tail = (getattr(proc, "stderr_tail", "") or "")[-400:]
-        detail: dict[str, Any] = {"stage": stage}
-        if rc not in (0, None):
-            detail["exit_code"] = rc
-            if stderr_tail:
-                detail["stderr_tail"] = stderr_tail
-            raise StageBlocked("agent_failed", detail)
-        raise StageBlocked("missing_report", detail)
+        recovery_state: dict[str, Any] = {
+            "count": 0,
+            "consecutive_rapid": 0,
+            "previous_expires_at": None,
+        }
+        prompt = initial_prompt
+        authorized = initial_authorized
+        kind_override: str | None = None
+        continue_latest = False
+        current_task = task
+        while True:
+            started_mono = time.monotonic()
+            started_wall = time.time()
+            attempt, proc = self._launch_round(
+                current_task,
+                stage,
+                prompt,
+                authorized=authorized,
+                kind_override=kind_override,
+                continue_latest=continue_latest,
+            )
+            self.proc = proc
+            rc = self._observe_round(proc)
+            self._verify_writes_stopped(proc)
+            self.proc = None
+            report = self._wait_report(
+                report_stage, attempt["attempt_id"], delegation.REPORT_GRACE_S
+            )
+            if report is not None:
+                self.store.finish_attempt(attempt["attempt_id"], "done")
+                return report
+            current_task = self.store.get_task(self.task_id)
+            continuation = "resume" if current_task.get("session_id") else "continue"
+            if self._handle_credential_expiry(
+                attempt=attempt,
+                proc=proc,
+                rc=rc,
+                stage=stage,
+                recovery_state=recovery_state,
+                started_mono=started_mono,
+                started_wall=started_wall,
+                continuation=continuation,
+            ):
+                prompt = task_contract.build_credential_recovery_prompt(
+                    task_id=self.task_id,
+                    stage=report_stage,
+                    task_dir=self.store.task_dir(self.task_id),
+                    cli_argv=delegation.cli_invocation(),
+                )
+                authorized = False
+                kind_override = "credential_recovery"
+                continue_latest = not bool(current_task.get("session_id"))
+                continue
+            stderr_tail = (getattr(proc, "stderr_tail", "") or "")[-400:]
+            detail: dict[str, Any] = {"stage": stage}
+            expires_at = attempt.get("credential_expires_at") or getattr(
+                proc, "credential_expires_at", None
+            )
+            if expires_at:
+                detail["credential_expires_at"] = expires_at
+            if rc not in (0, None):
+                detail["exit_code"] = rc
+                if stderr_tail:
+                    detail["stderr_tail"] = stderr_tail
+                raise StageBlocked("agent_failed", detail)
+            raise StageBlocked("missing_report", detail)
 
     # ---- stages -----------------------------------------------------------------
 
@@ -610,12 +773,52 @@ class Worker:
 
     def _run_free_agent(self, task: dict[str, Any]) -> str:
         """Run one agent round with the caller's prompt. Do not wait for a commit report."""
+        recovery_state: dict[str, Any] = {
+            "count": 0,
+            "consecutive_rapid": 0,
+            "previous_expires_at": None,
+        }
         prompt = self._free_prompt(task)
-        attempt, proc = self._launch_round(task, "implement", prompt, authorized=True)
-        self.proc = proc
-        rc = self._observe_round(proc)
-        self._verify_writes_stopped(proc)
-        if rc != 0:
+        authorized = True
+        kind_override: str | None = None
+        continue_latest = False
+        current_task = task
+        while True:
+            started_mono = time.monotonic()
+            started_wall = time.time()
+            attempt, proc = self._launch_round(
+                current_task,
+                "implement",
+                prompt,
+                authorized=authorized,
+                kind_override=kind_override,
+                continue_latest=continue_latest,
+            )
+            self.proc = proc
+            rc = self._observe_round(proc)
+            self._verify_writes_stopped(proc)
+            self.proc = None
+            if rc == 0:
+                self.store.finish_attempt(attempt["attempt_id"], "done")
+                return "finalize"
+            current_task = self.store.get_task(self.task_id)
+            continuation = "resume" if current_task.get("session_id") else "continue"
+            if self._handle_credential_expiry(
+                attempt=attempt,
+                proc=proc,
+                rc=rc,
+                stage="implement",
+                recovery_state=recovery_state,
+                started_mono=started_mono,
+                started_wall=started_wall,
+                continuation=continuation,
+                extra_detail={"workflow": delegation.FREE_WORKFLOW},
+            ):
+                prompt = task_contract.build_free_credential_recovery_prompt()
+                authorized = False
+                kind_override = "credential_recovery"
+                continue_latest = not bool(current_task.get("session_id"))
+                continue
             self.store.finish_attempt(attempt["attempt_id"], "aborted")
             stderr_tail = (getattr(proc, "stderr_tail", "") or "")[-400:]
             detail: dict[str, Any] = {
@@ -623,11 +826,14 @@ class Worker:
                 "exit_code": rc,
                 "workflow": delegation.FREE_WORKFLOW,
             }
+            expires_at = attempt.get("credential_expires_at") or getattr(
+                proc, "credential_expires_at", None
+            )
+            if expires_at:
+                detail["credential_expires_at"] = expires_at
             if stderr_tail:
                 detail["stderr_tail"] = stderr_tail
             raise StageBlocked("agent_failed", detail)
-        self.store.finish_attempt(attempt["attempt_id"], "done")
-        return "finalize"
 
     def _run_free_finish(self, task: dict[str, Any]) -> None:
         """Complete a free delegation without checking or creating commits."""
@@ -725,39 +931,121 @@ class Worker:
         )
         proc = self._adapter().start(spec)
         started = process_start_time(proc.pid) if proc.pid else None
+        expires_at = getattr(proc, "credential_expires_at", None)
         self.store.update_attempt(
-            attempt["attempt_id"], agent_pid=proc.pid, agent_started_at=started
+            attempt["attempt_id"],
+            agent_pid=proc.pid,
+            agent_started_at=started,
+            credential_expires_at=expires_at,
         )
+        attempt["agent_pid"] = proc.pid
+        attempt["agent_started_at"] = started
+        attempt["credential_expires_at"] = expires_at
         return round_, attempt, proc
+
+    def _start_pending_recovery_round(
+        self,
+        task: dict[str, Any],
+        round_: dict[str, Any],
+    ) -> tuple[dict[str, Any], agent_adapters.AgentProcess]:
+        """Continue an interrupted preflight pending-commit round after credential expiry."""
+        self._check_stop()
+        attempt = self.store.create_attempt(self.task_id, "preflight", "credential_recovery")
+        spec = agent_adapters.AgentStartSpec(
+            cwd=Path(task["project_key"]),
+            task_dir=self.store.task_dir(self.task_id),
+            prompt=task_contract.build_pending_commit_recovery_prompt(repos=round_["dirty"]),
+            env=self._agent_env(attempt, secrets.token_hex(16)),
+            attach=None,
+            selection=model_selection.read_selection(self.store.task_dir(self.task_id)),
+        )
+        adapter = self._adapter()
+        if hasattr(adapter, "continue_latest"):
+            proc = adapter.continue_latest(spec)
+        else:
+            proc = adapter.start(spec)
+        started = process_start_time(proc.pid) if proc.pid else None
+        expires_at = getattr(proc, "credential_expires_at", None)
+        self.store.update_attempt(
+            attempt["attempt_id"],
+            agent_pid=proc.pid,
+            agent_started_at=started,
+            credential_expires_at=expires_at,
+        )
+        attempt["agent_pid"] = proc.pid
+        attempt["agent_started_at"] = started
+        attempt["credential_expires_at"] = expires_at
+        return attempt, proc
 
     def _run_pending_round(
         self,
+        task: dict[str, Any],
         proc: agent_adapters.AgentProcess,
         attempt: dict[str, Any],
         round_: dict[str, Any],
     ) -> None:
-        self.proc = proc
-        rc = self._observe_round(proc, persist_session=False)
-        self._verify_writes_stopped(proc)
-        self.proc = None
-        if rc not in (0, None):
-            self.store.finish_attempt(attempt["attempt_id"], "aborted")
-            stderr_tail = (getattr(proc, "stderr_tail", "") or "")[-400:]
+        recovery_state: dict[str, Any] = {
+            "count": 0,
+            "consecutive_rapid": 0,
+            "previous_expires_at": None,
+        }
+        current_proc = proc
+        current_attempt = attempt
+        started_mono = time.monotonic()
+        started_wall = time.time()
+        while True:
+            self.proc = current_proc
+            rc = self._observe_round(current_proc, persist_session=False)
+            self._verify_writes_stopped(current_proc)
+            self.proc = None
+            if rc in (0, None):
+                self.store.finish_attempt(current_attempt["attempt_id"], "done")
+                self._check_pending_round(
+                    round_, session=getattr(current_proc, "session_id", None)
+                )
+                return
+            try:
+                recovered = self._handle_credential_expiry(
+                    attempt=current_attempt,
+                    proc=current_proc,
+                    rc=rc,
+                    stage="preflight",
+                    recovery_state=recovery_state,
+                    started_mono=started_mono,
+                    started_wall=started_wall,
+                    continuation="continue",
+                    extra_detail={"round": "pending_commit"},
+                )
+            except StageBlocked:
+                self._close_pending_round(round_, "credential_expired", {"exit_code": rc})
+                raise
+            if recovered:
+                started_mono = time.monotonic()
+                started_wall = time.time()
+                current_attempt, current_proc = self._start_pending_recovery_round(task, round_)
+                continue
+            self.store.finish_attempt(current_attempt["attempt_id"], "aborted")
+            stderr_tail = (getattr(current_proc, "stderr_tail", "") or "")[-400:]
             detail: dict[str, Any] = {
                 "stage": "preflight",
                 "round": "pending_commit",
                 "exit_code": rc,
             }
+            expires_at = current_attempt.get("credential_expires_at") or getattr(
+                current_proc, "credential_expires_at", None
+            )
+            if expires_at:
+                detail["credential_expires_at"] = expires_at
             if stderr_tail:
                 detail["stderr_tail"] = stderr_tail
             self._close_pending_round(round_, "agent_failed", {"exit_code": rc})
             raise StageBlocked("agent_failed", detail)
-        self.store.finish_attempt(attempt["attempt_id"], "done")
-        self._check_pending_round(round_, session=getattr(proc, "session_id", None))
 
-    def _resolve_open_round(self, round_: dict[str, Any]) -> None:
+    def _resolve_open_round(self, task: dict[str, Any], round_: dict[str, Any]) -> None:
         """Adopt a still-running round of a crashed worker, or check its result."""
-        attempt = self.store.get_attempt(round_["attempt_id"])
+        attempt = self.store.active_attempt(self.task_id, "preflight") or self.store.get_attempt(
+            round_["attempt_id"]
+        )
         pid = attempt.get("agent_pid")
         if attempt["state"] == "active" and pid and (
             process_alive(pid, attempt.get("agent_started_at"))
@@ -767,7 +1055,7 @@ class Worker:
                 f"[worker] {self.task_id} adopting live preflight round (pgid {pid})",
                 flush=True,
             )
-            self._run_pending_round(self._adopt(int(pid)), attempt, round_)
+            self._run_pending_round(task, self._adopt(int(pid)), attempt, round_)
             return
         if attempt["state"] == "active":
             self.store.finish_attempt(attempt["attempt_id"], "aborted")
@@ -842,7 +1130,7 @@ class Worker:
             if open_round is not None:
                 # A previous worker started this round; adopt or check it.
                 rounds += 1
-                self._resolve_open_round(open_round)
+                self._resolve_open_round(task, open_round)
                 continue
             dirty = self._dirty_repos(repos)
             if not dirty:
@@ -862,7 +1150,7 @@ class Worker:
                 )
             rounds += 1
             round_, attempt, proc = self._start_pending_round(task, repos, dirty)
-            self._run_pending_round(proc, attempt, round_)
+            self._run_pending_round(task, proc, attempt, round_)
         for repo in repos:
             if not self.locks.acquire("repo", repo.common_dir):
                 self.locks.release()

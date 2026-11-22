@@ -670,6 +670,15 @@ def _cmd_task_show(parsed: ParsedInvocation) -> int:
               f"{plan_part}"
               f" reasoning={selection.get('reasoning')}"
               f" start_plan={selection.get('start_status', 'unknown')}")
+    cred = task.get("credential_recovery")
+    if cred:
+        bits = []
+        if cred.get("latest_credential_expires_at"):
+            bits.append(f"expires_at={cred['latest_credential_expires_at']}")
+        if cred.get("count"):
+            bits.append(f"recoveries={cred['count']}")
+        if bits:
+            print("credential: " + "  ".join(bits))
     if task.get("blocked_by"):
         print(f"blocked_by: {task['blocked_by']}")
     if task.get("session"):

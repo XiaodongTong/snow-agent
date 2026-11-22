@@ -877,3 +877,176 @@ def test_pause_rollback_invalidates_dependent_report(
     assert verdict["stage"] == "implement"  # restart the implementation, not commit
     resumed = delegation.resume_task(task_id, store=store)
     assert resumed["stage"] == "implement"
+
+
+def _make_v3_database(path: Path) -> None:
+    """A hand-rolled schema-version-3 store without attempts.credential_expires_at."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO meta(key, value) VALUES('schema_version', '3');
+        CREATE TABLE tasks (
+            task_id TEXT PRIMARY KEY, seq INTEGER NOT NULL,
+            project_key TEXT NOT NULL, agent TEXT NOT NULL, workflow TEXT NOT NULL,
+            input_path TEXT NOT NULL, input_sha256 TEXT NOT NULL,
+            state TEXT NOT NULL, stage TEXT NOT NULL, session_id TEXT,
+            blocked_reason TEXT, blocked_detail TEXT,
+            cancel_requested INTEGER NOT NULL DEFAULT 0,
+            resume_granted INTEGER NOT NULL DEFAULT 0,
+            worker_pid INTEGER, worker_started_at TEXT, not_before TEXT,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            queue_seq INTEGER, attempt_count INTEGER NOT NULL DEFAULT 0,
+            terminal_at TEXT, started_at TEXT, source_path TEXT, stop_request TEXT
+        );
+        CREATE TABLE attempts (attempt_id TEXT PRIMARY KEY, task_id TEXT NOT NULL,
+            stage TEXT NOT NULL, round_no INTEGER NOT NULL, kind TEXT NOT NULL,
+            agent_pid INTEGER, agent_started_at TEXT, deadline_at TEXT,
+            report_token_digest TEXT, state TEXT NOT NULL,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE reports (id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL, attempt_id TEXT NOT NULL, stage TEXT NOT NULL,
+            evidence_sha256 TEXT NOT NULL, evidence_path TEXT NOT NULL,
+            receipt_id TEXT NOT NULL, created_at TEXT NOT NULL,
+            UNIQUE(task_id, attempt_id, stage));
+        CREATE TABLE repos (id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL, repo_path TEXT NOT NULL, git_dir TEXT NOT NULL,
+            common_dir TEXT NOT NULL, baseline_head TEXT NOT NULL,
+            baseline_branch TEXT, ordinal INTEGER NOT NULL,
+            UNIQUE(task_id, repo_path));
+        CREATE TABLE steps (id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL, stage TEXT NOT NULL, kind TEXT NOT NULL,
+            detail TEXT NOT NULL, created_at TEXT NOT NULL);
+        CREATE TABLE requests (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
+            task_id TEXT NOT NULL, created_at TEXT NOT NULL);
+        CREATE TABLE request_tombstones (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
+            task_id TEXT NOT NULL, created_at TEXT NOT NULL);
+        """
+    )
+    conn.execute(
+        "INSERT INTO tasks(task_id, seq, queue_seq, project_key, agent, workflow,"
+        " input_path, input_sha256, state, stage, created_at, updated_at)"
+        " VALUES('t-v3task0000000001', 1, 1, '/proj', 'zcode', 'coding', '/in.md',"
+        " 'a', 'running', 'implement', '2026-01-01T00:00:00+00:00',"
+        " '2026-01-01T00:00:00+00:00')"
+    )
+    conn.execute(
+        "INSERT INTO attempts(attempt_id, task_id, stage, round_no, kind, state,"
+        " created_at, updated_at) VALUES('a-v3-1', 't-v3task0000000001',"
+        " 'implement', 1, 'start', 'active', '2026-01-01T00:01:00+00:00',"
+        " '2026-01-01T00:01:00+00:00')"
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_v3_store_migrates_to_v4_with_credential_expires_at(snow_config: Path) -> None:
+    db_path = snow_config / "tasks.sqlite3"
+    _make_v3_database(db_path)
+    store = TaskStore()
+    store.init()
+
+    with store.connect() as conn:
+        assert store._read_schema_version(conn) == SCHEMA_VERSION
+    attempt = store.get_attempt("a-v3-1")
+    assert attempt["credential_expires_at"] is None
+    store.update_attempt("a-v3-1", credential_expires_at="2027-01-15T08:00:00+00:00")
+    assert store.get_attempt("a-v3-1")["credential_expires_at"] == "2027-01-15T08:00:00+00:00"
+    store.init()
+    backups = [
+        p for p in snow_config.iterdir()
+        if p.name.startswith("tasks.sqlite3.") and "backup" in p.name
+    ]
+    assert len(backups) == 1
+
+
+def test_credential_expired_pause_is_non_retryable_with_guidance(
+    snow_config: Path, tmp_path: Path
+) -> None:
+    store = TaskStore()
+    store.init()
+    repo = make_repo(tmp_path / "repo")
+    task_id = submit(store, repo, "cred-loop")["task_id"]
+    attempt = store.create_attempt(task_id, "implement", "start")
+    store.update_attempt(
+        attempt["attempt_id"], credential_expires_at="2027-01-15T08:00:00+00:00"
+    )
+    store.add_step(
+        task_id,
+        "implement",
+        "credential_expired_recovery",
+        {
+            "attempt_id": attempt["attempt_id"],
+            "round_no": 1,
+            "continuation": "continue",
+            "credential_expires_at": "2027-01-15T08:00:00+00:00",
+            "recovery_count": 1,
+            "rapid_failures": 0,
+        },
+    )
+    verdict = delegation.record_execution_failure(
+        store,
+        task_id,
+        "credential_expired",
+        {"stage": "implement", "credential_expires_at": "2027-01-15T08:00:00+00:00"},
+    )
+    assert verdict["action"] == "paused" and verdict["non_retryable"] is True
+    row = store.get_task(task_id)
+    assert row["state"] == "paused"
+    assert row["attempt_count"] == 0
+    view = delegation.show_task(task_id, store=store)
+    assert view["error"]["code"] == "credential_expired"
+    assert view["credential_recovery"] == {
+        "count": 1,
+        "latest_credential_expires_at": "2027-01-15T08:00:00+00:00",
+    }
+    assert any("ZCode Desktop login" in step and "task resume" in step for step in view["next_steps"])
+
+
+def test_is_rapid_credential_failure_boundary_cases() -> None:
+    # Ran longer than fast-fail window -> normal expiry, not rapid.
+    assert delegation.is_rapid_credential_failure(
+        duration_s=65.0,
+        started_wall_s=1000.0,
+        ended_wall_s=1065.0,
+        credential_expires_at="2027-01-15T08:00:00+00:00",
+        previous_expires_at=None,
+        fast_fail_window_s=60.0,
+    ) is False
+    # Fresh future token (1s TTL) ran until its expiry -> normal expiry, not rapid.
+    assert delegation.is_rapid_credential_failure(
+        duration_s=1.1,
+        started_wall_s=1800000000.0,
+        ended_wall_s=1800000001.1,
+        credential_expires_at="2027-01-15T08:00:01+00:00",
+        previous_expires_at="2027-01-15T08:00:00+00:00",
+        fast_fail_window_s=60.0,
+    ) is False
+    # Fresh 5h token failed after 2s (long before its expiry) -> rapid failure.
+    assert delegation.is_rapid_credential_failure(
+        duration_s=2.0,
+        started_wall_s=1800000000.0,
+        ended_wall_s=1800000002.0,
+        credential_expires_at="2027-01-15T13:00:00+00:00",
+        previous_expires_at="2027-01-15T08:00:00+00:00",
+        fast_fail_window_s=60.0,
+    ) is True
+    # Server returned the exact same expired token -> rapid failure.
+    assert delegation.is_rapid_credential_failure(
+        duration_s=1.0,
+        started_wall_s=1800000001.0,
+        ended_wall_s=1800000002.0,
+        credential_expires_at="2027-01-15T08:00:00+00:00",
+        previous_expires_at="2027-01-15T08:00:00+00:00",
+        fast_fail_window_s=60.0,
+    ) is True
+    # Missing expiry metadata + short duration -> rapid failure.
+    assert delegation.is_rapid_credential_failure(
+        duration_s=2.0,
+        started_wall_s=1800000000.0,
+        ended_wall_s=1800000002.0,
+        credential_expires_at=None,
+        previous_expires_at=None,
+        fast_fail_window_s=60.0,
+    ) is True
