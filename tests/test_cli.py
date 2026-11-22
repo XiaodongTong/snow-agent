@@ -608,6 +608,7 @@ def test_delegate_submit_forwards_selection_options(
             "state": "queued",
             "queue_position": 0,
             "project": "/repo",
+            "title": "Run the plan",
             "model_selection_request": {
                 "provider": "zai",
                 "model": "glm-5.3",
@@ -620,7 +621,7 @@ def test_delegate_submit_forwards_selection_options(
     code, out, _ = cli(
         capsys,
         "delegate", "submit",
-        "--cwd", "/repo", "--agent", "codex", "--task", "plan",
+        "--cwd", "/repo", "--agent", "codex", "--title", "Run the plan", "--task", "plan",
         "--provider", "zai", "--model", "glm-5.3", "--reasoning", "high", "--fast",
     )
     assert code == 0
@@ -628,6 +629,8 @@ def test_delegate_submit_forwards_selection_options(
     assert captured["model"] == "glm-5.3"
     assert captured["reasoning"] == "high"
     assert captured["fast"] is True
+    assert captured["title"] == "Run the plan"
+    assert "title: Run the plan" in out
     assert "model: zai / glm-5.3 / reasoning=high / fast" in out
 
 
@@ -645,7 +648,9 @@ def test_delegate_submit_without_selection_omits_the_line(
 
     monkeypatch.setattr(services, "submit_delegation", fake_submit_delegation)
     code, out, _ = cli(
-        capsys, "delegate", "submit", "--cwd", "/repo", "--agent", "codex", "--task", "plan"
+        capsys,
+        "delegate", "submit",
+        "--cwd", "/repo", "--agent", "codex", "--title", "Run the plan", "--task", "plan",
     )
     assert code == 0
     assert captured["provider"] is None
@@ -761,7 +766,7 @@ def test_delegate_submit_renders_partial_selection(capsys, config: Path, monkeyp
     )
     code, out, _ = cli(
         capsys, "delegate", "submit", "--cwd", "/repo", "--agent", "codex",
-        "--task", "plan", "--reasoning", "high",
+        "--title", "Run the plan", "--task", "plan", "--reasoning", "high",
     )
     assert code == 0
     assert "model: reasoning=high" in out

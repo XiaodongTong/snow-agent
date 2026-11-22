@@ -271,6 +271,7 @@ def submit_delegation(
     agent: str,
     file: str | None = None,
     task: str | None = None,
+    title: str | None = None,
     host: str = "local",
     workflow: str | None = None,
     idempotency_key: str | None = None,
@@ -290,6 +291,9 @@ def submit_delegation(
             # The caller's plan path string, kept as typed; an older executor
             # ignores the field and persists a task without it.
             "source_path": file,
+            # The caller's short summary; an older executor ignores the field
+            # and the task is persisted without a title.
+            "title": title,
             "workflow": workflow,
             "idempotency_key": idempotency_key,
             "provider": provider,

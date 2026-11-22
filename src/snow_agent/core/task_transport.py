@@ -58,6 +58,9 @@ def local_dispatch(op: str, params: dict[str, Any]) -> dict[str, Any]:
             cwd=params["cwd"],
             agent=params["agent"],
             input_text=params["task_text"],
+            # Older callers predate the title field and send none; the task
+            # is accepted with a NULL title either way.
+            title=params.get("title"),
             workflow=params.get("workflow"),
             idempotency_key=params.get("idempotency_key"),
             selection=ModelSelection.from_params(

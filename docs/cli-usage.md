@@ -138,28 +138,31 @@ Delegation targets:
 
 ```bash
 # 方案文件在调用端读取，作为不可变快照传输（UTF-8，最大 256 KiB）
-snow-agent delegate submit --cwd /workspace/repo --agent codex --file ./plans/B.md
+snow-agent delegate submit --cwd /workspace/repo --agent codex \
+  --title '修复登录失败并补充测试' --file ./plans/B.md
 
 # 简单任务直接写文字；--file 与 --task 二选一
-snow-agent delegate submit --cwd /workspace/repo --agent codex --task '修复登录失败并补充测试'
+snow-agent delegate submit --cwd /workspace/repo --agent codex \
+  --title '排查跨设备 RPC 超时' --task '修复登录失败并补充测试'
 
 # 指定模型三元组（先查目录再指定；也可只指定其中一部分）
 snow-agent delegate models --agent codex
 snow-agent delegate submit --cwd /workspace/repo --agent codex \
-  --model gpt-6.1-sol --reasoning high --file ./plans/B.md
+  --model gpt-6.1-sol --reasoning high --title '新增功能 B' --file ./plans/B.md
 
 # OpenCode 的模型带供应商前缀；Cursor 支持 fast 档
 snow-agent delegate submit --cwd /workspace/repo --agent opencode \
-  --model opencode-go/glm-5.3 --reasoning low --task '...'
+  --model opencode-go/glm-5.3 --reasoning low --title '校验分库路由' --task '...'
 snow-agent delegate submit --cwd /workspace/repo --agent cursor \
-  --model grok-4.7 --reasoning high --fast --task '...'
+  --model grok-4.7 --reasoning high --fast --title '迁移配置加载器' --task '...'
 
 # 备用机提交到主力机（主力机需已运行 daemon）
 snow-agent delegate submit --host main --cwd /workspace/repo --agent codex \
-  --file ./plans/B.md --idempotency-key issue-123-B
+  --title '处理 issue 123' --file ./plans/B.md --idempotency-key issue-123-B
 ```
 
 - `--cwd` 是**执行设备上**的项目根目录，按执行端真实路径规范化后作为队列边界；项目可以是单仓库或多独立仓工作区。
+- `--title` 必填：把本次需求高度提炼为一行少于 50 个字符（最多 49 字）的标题，说清任务要做什么（不是文件名）。内部空白（含换行、制表符）折叠为单个空格并去首尾后校验；为空或达到 50 字符返回 `invalid_task_title`，漏传返回 `missing_required_option`。标题随任务持久化并纳入幂等指纹，`task list` / `task show` 以它为主要标识。
 - `--workflow` 选择委派流程，可省略，默认 `coding`（兼容旧名 `code-change`，持久层与展示统一归一为 `coding`）。选择引导：只要任务可能改动代码就必须走 `coding`；用户未明确要求 `free` 时一律用 `coding`，`free` 只用于产物不是代码改动的任务（如跑一次测试出报告、做一次调研）。两个值都作用于已交付的全部目标（codex、opencode、claude-code、antigravity、zcode、cursor）。
   - `coding`：代码变更闭环。preflight 若发现受管仓库（含嵌套仓库）已有未提交改动（例如刚写好的方案文档），先启动独立轮次让该任务的 Agent 将既有改动原样提交（Snow 校验提交树与分支祖先关系并记录到 `preflight_commits`；最多尝试 2 轮，仍未干净才进入 `worktree_not_clean` 阻塞，改动被篡改则以 `pending_commit_mismatch` 阻塞）；工作区干净后冻结基线，Agent 在独立新会话中实现并自测，Snow 进入提交阶段并创建受控 git commit。
   - `free`：只委派。把 `--task` 或 `--file` 的提示词交给所选 Agent 并运行。不要求干净工作区，不进入提交阶段，不创建 git commit。提示词若要求写出报告文件，该文件是调用方要的产物，不是 Snow 受控提交。
@@ -204,8 +207,9 @@ snow-agent task show t-0000000000000000 --json     # 单任务全景（热库优
 - **queue（默认）**：热库中的非终态任务（`queued/running/paused/blocked/unknown`），按执行顺序排列——谁先执行谁在前。持槽状态（排队、执行、重试中的 `blocked/unknown`）按入队序号 `queue_seq` 升序；`paused` 不占队列槽、恢复时排到项目队尾，因此固定排在所有等待任务之后。
 - **history**：`completed/cancelled` 终态任务，按创建时间倒序（不可变历史序号 `seq`），热库与归档合并成一个连续分页；已归档行带 `[archived]` 标记（JSON 中 `archived: true`），无队列位置。
 
-分页规则两个视图一致：默认每页 10 条、上限 20 条，`--limit` 越界与 `--type` 非 `queue/history` 返回结构化参数错误。history 用 seq keyset 游标，同一遍历中新提交不会挤入后续页；queue 的顺序是活的，游标按位置翻页。cursor 校验结构、版本、视图与筛选条件（`--type`/`--cwd` 变化返回 `invalid_cursor`）。文本输出每行以纯展示序号开头（按当前页输出顺序从 1 递增，每次列表重新生成，不进入 `--json` 身份字段，也不能作为 `task show` 参数），随后是任务 ID、状态/阶段、开始与结束时间（`MM-DD/HH:mm`，24 小时制，按运行 CLI 的本地时间渲染）、agent 与方案路径；末行打印完整下一页命令。`--json` 保留 `tasks` 并增加 `type`（本页服务的视图）与 `pagination: {limit, has_more, next_cursor}`，任务对象带 `started_at` / `terminal_at` / `source_path` 三个稳定字段（UTC 完整时间戳与调用方路径字符串，缺失为 `null`）。执行端热库默认仅保留最近 20 条 `completed/cancelled` 历史（跨项目合计），更早的终态任务自动归档到执行端 `logs/tasks/<task_id>/`，`--type history` 会合并展示两侧，`task show` 也可按 ID 查看；归档不自动过期清空。执行端 daemon 需升级到支持两视图的版本；旧版执行端不认识 `--type`，客户端按回执缺 `type` 字段检测并报 `executor_list_type_unsupported`（附升级指引）。
+分页规则两个视图一致：默认每页 10 条、上限 20 条，`--limit` 越界与 `--type` 非 `queue/history` 返回结构化参数错误。history 用 seq keyset 游标，同一遍历中新提交不会挤入后续页；queue 的顺序是活的，游标按位置翻页。cursor 校验结构、版本、视图与筛选条件（`--type`/`--cwd` 变化返回 `invalid_cursor`）。文本输出为人类优先的双行卡片（有方案路径时第三行），卡片之间以一个空行分隔，header 与首条卡片、末条卡片与翻页命令之间也各留一个空行。第一行是「右对齐两位序号 + 状态符号 + 标题 + `【状态/阶段】`」：序号按当前页输出顺序从 1 递增（纯展示，每次列表重新生成，不进入 `--json` 身份字段，也不能作为 `task show` 参数）；标题缺省显示 `(no title)`；状态符号 `●`（running）、`○`（queued）、`‖`（paused）、`!`（blocked）、`?`（unknown）、`✓`（completed）、`✕`（cancelled），标签默认为 `<state>/<stage>`，仅两处简化——从未开始的 preflight 排队任务显示 `queued`，`completed` 不带 `/finalize`。第二行是固定 5 空格缩进的定宽元数据：任务 ID（18 列左对齐）、agent（11 列左对齐）与紧凑时间区间（按运行 CLI 的本地时间，`MM-DD HH:MM` 24 小时制）——同日内 `MM-DD HH:MM → HH:MM`（已结束时追加 ` (耗时)`，`<1m`、`Nm`、`Xh` 或 `XhYm`），跨日两侧都带日期，仅 started 时 running 显示 `→ ...`、其余状态显示 `→ --`，仅有 terminal 时 `-- → MM-DD HH:MM`，两者皆缺显示 `--`；归档行尾带 `[archived]`。第三行 `plan: 路径`（`--file` 的调用方路径字符串原样）只在任务有方案路径时输出，内联与存量无路径任务不再打印占位行。TTY 下有克制的语义配色（序号/元数据/`plan:` 弱化、标题加粗、状态符号与标签按状态着色），非 TTY 或设置 `NO_COLOR` 时输出不含 ANSI 转义的纯文本。末行打印完整下一页命令。`--json` 保留 `tasks` 并增加 `type`（本页服务的视图）与 `pagination: {limit, has_more, next_cursor}`，任务对象带 `started_at` / `terminal_at` / `title` / `source_path` 稳定字段（UTC 完整时间戳、标题字符串与调用方路径字符串，缺失为 `null`）。执行端热库默认仅保留最近 20 条 `completed/cancelled` 历史（跨项目合计），更早的终态任务自动归档到执行端 `logs/tasks/<task_id>/`，`--type history` 会合并展示两侧，`task show` 也可按 ID 查看；归档不自动过期清空。执行端 daemon 需升级到支持两视图的版本；旧版执行端不认识 `--type`，客户端按回执缺 `type` 字段检测并报 `executor_list_type_unsupported`（附升级指引）。
 
+- **任务标题**（`title`）：`delegate submit --title` 提交的需求摘要，规范化（空白折叠为单空格、去首尾）后随任务持久化，并随配对请求与归档保留；`task list` 第一行与 `task show` 的 `title:` 行展示它，无标题的存量任务文本显示 `(no title)` / `--`、JSON 为 `null`。
 - **开始时间**（`started_at`）：任务第一次被执行的时间，排队提交时间不算开始；重试、暂停、续接与进程退出不覆盖不清除。v2 及更早的存量任务在迁移时用首条 attempt 记录一次性回填，无法可信恢复时为 `null`。
 - **结束时间**（`terminal_at`）：沿用终态语义，任务首次到达 `completed/cancelled` 的时间，之后不刷新；排队中即被取消的任务没有开始时间但有结束时间。
 - **方案路径**（`source_path`）：`delegate submit --file` 的调用方路径字符串，按输入时的相对/绝对写法原样持久化，并随配对请求与归档保留；`--task` 内联与无来源路径的存量任务为 `null`。内部快照路径（任务目录的 `input.md`）不作为方案路径展示。
@@ -214,6 +218,7 @@ snow-agent task show t-0000000000000000 --json     # 单任务全景（热库优
 
 | 字段 | 含义 |
 | --- | --- |
+| `title` | `--title` 提交并规范化后的任务标题；无标题的存量任务文本显示 `--`、JSON 为 `null` |
 | `state` | `queued` / `running` / `paused` / `blocked` / `unknown` / `completed` / `cancelled` |
 | `stage` | `coding`：`preflight` → `implement` → `commit` → `finalize`。`free`：`preflight` → `implement` → `finalize`，不进入 `commit` |
 | `started_at` / `terminal_at` | 第一次执行的 UTC 时间戳 / 首次到达终态的 UTC 时间戳；未开始、未结束或存量任务无法可信恢复时为 `null`（文本输出渲染为本地 `MM-DD/HH:mm`，缺失显示 `--`） |
@@ -292,6 +297,7 @@ snow-agent daemon stop                # 停止调度与监听；运行中的任�
 | 错误码 | 场景 | 处理 |
 | --- | --- | --- |
 | `daemon_not_running` | 提交时执行设备未运行 daemon | 在执行设备 `snow-agent daemon start` |
+| `invalid_task_title` | `--title` 为空或规范化后达到 50 字符 | 用一行少于 50 字的非空标题重提 |
 | `unsupported_workflow` | `--workflow` 不是 `coding` 或 `free` | 使用二者之一；省略则是 `coding`（兼容旧名 `code-change`） |
 | `idempotency_conflict` | 幂等键复用但输入不同 | 一个逻辑提交一个键；取回原任务用原输入 |
 | `host_not_found` | `--host` 未注册 | `snow-agent host list` 检查后用 `host pair` 配对 |

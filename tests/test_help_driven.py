@@ -349,12 +349,18 @@ def test_agent_delegates_a_project_from_help_alone(
     assert "submit" in delegate_group and "targets" in delegate_group
 
     # The submit example fixes the option order; the agent substitutes the
-    # placeholder values (--cwd PATH, --file FILE) with its own project.
+    # placeholder values (--cwd PATH, --title TITLE, --file FILE) with its own
+    # project. Flags are matched positionally around free-text titles.
     submit_help = help_text(capsys, "delegate", "submit", "--help")
     assert "daemon_not_running" in submit_help  # the documented first failure
     submit_args = derive_example(submit_help, "snow-agent delegate submit")
     assert submit_args[:2] == ["delegate", "submit"]
-    assert submit_args[2::2] == ["--cwd", "--agent", "--file"]
+    assert [a for a in submit_args if a.startswith("--")] == [
+        "--cwd",
+        "--agent",
+        "--title",
+        "--file",
+    ]
 
     # With no daemon the documented error names the recovery step.
     code, payload = run_json(
@@ -364,6 +370,8 @@ def test_agent_delegates_a_project_from_help_alone(
         str(repo),
         "--agent",
         "codex",
+        "--title",
+        "Add src/feature.py",
         "--file",
         str(plan),
         "--json",
@@ -396,6 +404,8 @@ def test_agent_delegates_a_project_from_help_alone(
         str(repo),
         "--agent",
         "codex",
+        "--title",
+        "Add src/feature.py",
         "--file",
         str(plan),
         "--json",
@@ -404,6 +414,7 @@ def test_agent_delegates_a_project_from_help_alone(
     task_id = payload["task_id"]
     assert payload["state"] == "queued"
     assert payload["project"] == str(repo)
+    assert payload["title"] == "Add src/feature.py"
 
     # Progress and the final conclusion come from task show alone.
     show_help = help_text(capsys, "task", "show", "--help")

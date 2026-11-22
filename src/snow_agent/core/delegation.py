@@ -138,6 +138,35 @@ def normalize_workflow(workflow: str | None) -> str | None:
     return LEGACY_WORKFLOW_NAMES.get(workflow, workflow)
 
 
+# Task titles are short human-facing labels; strictly below 50 characters.
+MAX_TITLE_LENGTH = 49
+
+
+def normalize_task_title(title: str | None) -> str | None:
+    """Normalize one task title, or pass ``None`` through untouched.
+
+    Every whitespace run (spaces, tabs, newlines, carriage returns) collapses
+    to a single space and the ends are stripped, so multi-line input becomes
+    one line. ``None`` keeps its value for internal callers and older paired
+    clients that predate the field; a result that is empty or reaches 50
+    characters is a structured error.
+    """
+    if title is None:
+        return None
+    normalized = " ".join(str(title).split())
+    if not normalized or len(normalized) > MAX_TITLE_LENGTH:
+        raise SnowError(
+            "invalid_task_title",
+            "The task title must be a non-empty single line of fewer than 50"
+            " characters.",
+            next_steps=(
+                "Summarize what the task should do in one short line and pass"
+                " it with --title.",
+            ),
+        )
+    return normalized
+
+
 # ---- submission ---------------------------------------------------------------
 
 
@@ -166,6 +195,7 @@ def submit_task(
     cwd: str,
     agent: str,
     input_text: str,
+    title: str | None = None,
     workflow: str | None = None,
     idempotency_key: str | None = None,
     selection: ModelSelection | None = None,
@@ -178,9 +208,13 @@ def submit_task(
     ``source_path`` is the caller's plan path string from ``--file``, kept
     exactly as typed; inline ``--task`` input leaves it NULL. The internal
     snapshot path (``input_path``) is never exposed as the plan source.
+    ``title`` is the caller's short summary; ``None`` keeps the value for
+    internal callers and older paired clients, and a present title joins the
+    idempotency fingerprint.
     """
     effective_store = store or TaskStore()
     effective_store.init()
+    effective_title = normalize_task_title(title)
     effective_workflow = normalize_workflow(workflow) or WORKFLOW
     if effective_workflow not in WORKFLOWS:
         raise SnowError(
@@ -209,6 +243,11 @@ def submit_task(
     fingerprint_material = (
         project_key, agent, effective_workflow, input_sha, effective_selection.canonical()
     )
+    if effective_title is not None:
+        # A titled submission fingerprints the title too; untitled material
+        # stays byte-identical to the pre-title computation so existing
+        # idempotency keys never drift.
+        fingerprint_material = (*fingerprint_material, effective_title)
     fingerprint = sha256_hex("\x00".join(fingerprint_material).encode("utf-8"))
     # Requests recorded before the rename hashed the legacy workflow name.
     legacy_fingerprints = {
@@ -270,6 +309,7 @@ def submit_task(
         idempotency_key=key,
         fingerprint=fingerprint,
         source_path=source_path,
+        title=effective_title,
     )
     task_dir = effective_store.create_task_layout(task["task_id"])
     input_path = task_dir / "input.md"
@@ -486,6 +526,7 @@ def task_view(
         # terminal time; full UTC timestamps, null when not yet reached.
         "started_at": task.get("started_at"),
         "terminal_at": task.get("terminal_at"),
+        "title": task.get("title"),
         "source_path": task.get("source_path"),
     }
     if not include_summary:
@@ -790,6 +831,7 @@ def list_tasks(
                         "stage": payload.get("stage"),
                         "started_at": payload.get("started_at"),
                         "terminal_at": payload.get("terminal_at"),
+                        "title": payload.get("title"),
                         "source_path": payload.get("source_path"),
                         "archived": True,
                     }
@@ -868,6 +910,7 @@ def archived_task_view(store: TaskStore, manifest: dict[str, Any]) -> dict[str, 
         "archive_path": str(directory),
         "started_at": manifest.get("started_at"),
         "terminal_at": manifest.get("terminal_at"),
+        "title": manifest.get("title"),
         "source_path": manifest.get("source_path"),
         "session": session,
         "preflight_commits": _preflight_commits_from_steps(steps),
