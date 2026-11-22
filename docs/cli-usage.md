@@ -382,7 +382,7 @@ printf '%s\n' "$VLLM_KEY" | snow-agent agent setup --provider my-vllm --protocol
 1. 拉取 models.dev 供应商目录（扁平 JSON，顶层即 provider id 到条目的映射；缓存于 `$SNOW_AGENT_CONFIG_DIR/provider-catalog.json`，7 天刷新、失败回退旧缓存；`SNOW_AGENT_CATALOG_URL` 可覆盖端点；拉取或校验失败且无缓存返回 `provider_catalog_unavailable`）。目录解析具备字段级容错：无法解析的供应商条目自动跳过并记录结构化日志，缺少或损坏元数据的模型条目自动降级为无思考强度选项的普通可用模型，不会崩溃或产生脏数据。
 2. 过滤并选择供应商（焦点留在搜索框，直接 `↑`/`↓` 移动高亮、Enter 选中、空结果不误选，首屏不显示无效的 Esc 返回提示），或选择自定义端点接入自建 vLLM/Ollama 等（自填 provider slug 与协议，base URL 允许 loopback http）。
 3. 凭据拆分为两个连续单输入步骤：先确认或编辑 base URL（目录供应商预填其目录默认地址，直接回车采用），再聚焦遮罩 API key，粘贴/输入后回车立即拉取模型清单（非交互模式经 `--api-key-stdin` 从标准输入读取单行密钥，或经 `--api-key-file PATH` 引用密钥文件）；从供应商 `GET /models` 拉取模型清单（Anthropic 协议走官方 SDK `GET /v1/models`），目录元数据补齐每模型的思考强度选项；端点无清单路由或不可达时回退目录列表，鉴权/限流错误就地报错。后续步骤可用 Esc 逐步返回并保留表单草稿。
-4. 在模型列表中按 Enter 或点击目标模型，立即作为默认模型将供应商段原子写入 models.yaml（0600、flock 串行、写前校验、保留已有内容；已有 `default_model` 优先，若其引用的条目在本次合并中消失则改用本次所选或移除）并直接进入会话，无需额外保存按钮。
+4. 在模型列表中按 Enter 或点击目标模型，立即作为默认模型将供应商段原子写入 models.yaml（0600、flock 串行、写前校验、保留已有内容；已有 `default_model` 优先，若其引用的条目在本次合并中消失则改用本次所选或移除）并直接进入会话，无需额外保存按钮。同一向导流程也以模态界面运行于已配置供应商的会话内（聊天中 `/connect`）：保存即合并进该会话加载的 models.yaml 并刷新模型列表，当前模型保持不变。
 
 ### agent models：离线查看模型目录
 
@@ -410,8 +410,9 @@ snow-agent agent chat --config ./llm/models.yaml --cwd /workspace/repo
 - ctrl+o 折叠/展开全部已完成轮次（再次 ctrl+o 反向）：收起后每轮仅显示用户消息、紧凑摘要（最终答复单行预览 + 工具调用计数与成败统计，如 `2 tools (2 ok)`；无最终答复时标注 `failed (code)` / `cancelled`）与错误块；鼠标点击摘要或聚焦后 enter/space 可逐轮无损还原全部过程。运行中的轮次始终完整展示。
 - ctrl+t 或 `/view` 切换「只看最终回复」模式：顶栏显示 `view: full` / `view: final-only`。开启后隐藏所有轮次（含运行中的轮次）的思考区块、中间过渡文本与工具活动行及其详情，每轮仅保留用户消息、最终答复、错误块与文件清单；切回后所有过程数据原样恢复。错误块（`error[code]: …` 与 `next: …`）在单轮收起与 Final-only 模式下始终可见；视图切换只改可见性，不改变会话历史，也不影响后续轮次。
 - up/down 在多行或换行输入内先移动光标，到首/末行边界才召回本会话输入历史（回到最新时恢复离开前的草稿）；ctrl+r 搜索历史，结果仅回填输入区。输入区随内容增高，到上限后在内部滚动。
-- 斜杠命令：草稿行首输入 `/` 打开候选菜单（输入过滤、up/down 选择、tab 补全、esc 关闭并保留正文）；`/model`（或 `/model <id>` 直接切换）打开可搜索的按供应商分组（分隔线 + 供应商展示名）模型选择器，焦点留在查询框即可直接用 `↑`/`↓` 移动高亮（自动跳过不可选的供应商分隔项）并 Enter 确认；所选模型带 `reasoning_options` 时继续弹出可直接键盘选择的思考强度选择器（选项来自配置里的目录数据，按内置翻译模式表与 `thinking_params` 覆盖映射为对应供应商的参数；选「provider default」则不发送任何思考参数），选中后在顶栏显示 `thinking: …`；`/clear` 在空闲时重置可见聊天记录与模型上下文（运行中或排队时要求先用 ctrl+c 停止 / up 撤回）；`/help` 列出命令；未知命令就地提示并保留输入，不发送给模型，行首以 `\` 开头可把 `/xxx` 按正文发送。
+- 斜杠命令：草稿行首输入 `/` 打开候选菜单（输入过滤、up/down 选择、tab 补全、esc 关闭并保留正文）；`/model`（或 `/model <id>` 直接切换）打开可搜索的按供应商分组（分隔线 + 供应商展示名）模型选择器，焦点留在查询框即可直接用 `↑`/`↓` 移动高亮（自动跳过不可选的供应商分隔项）并 Enter 确认；所选模型带 `reasoning_options` 时继续弹出可直接键盘选择的思考强度选择器（选项来自配置里的目录数据，按内置翻译模式表与 `thinking_params` 覆盖映射为对应供应商的参数；选「provider default」则不发送任何思考参数），选中后在顶栏显示 `thinking: …`；`/connect` 在空闲时打开与首跑向导同一流程的模态供应商配置向导（详见「agent chat 内的 /connect」）；`/clear` 在空闲时重置可见聊天记录与模型上下文（运行中或排队时要求先用 ctrl+c 停止 / up 撤回）；`/help` 列出命令；未知命令就地提示并保留输入，不发送给模型，行首以 `\` 开头可把 `/xxx` 按正文发送。
 - 会话历史在内部以协议中立的部件化格式维护：空闲时经 `/model` 切换模型（同协议或跨协议）均保留当前对话上下文（用户消息、助手回答与工具往来完整保留；thinking/signature 与 `redacted_thinking` 等推理载荷保留在中立历史中，由目标协议按需回放或忽略），不再清空对话。
+- `/connect`：在已配置至少一家供应商的会话内继续添加供应商，打开与首跑向导同一流程的模态向导（目录供应商或自定义端点 → base URL → 遮罩 API key → 拉取模型清单 → Enter 确认保存）。运行中或停止中的轮次会先要求 ctrl+c 结束当前轮（提示保留草稿），与 `/model` 一致。保存把新供应商合并进本会话实际加载的 models.yaml（`--config` 或配置目录解析结果；已有其他供应商、`default_model` 与全部顶层内容原样保留，已有有效 `default_model` 不被改写），随后立即刷新本会话的 `/model` 列表（按供应商分组展示所有已配置供应商，含本次新增；可直接继续 `/connect` 连续添加多家）；当前模型与对话上下文保持不动，直到用户经 `/model` 主动切换。取消（连续两次 ctrl+c）或出错（拉取/保存失败就地报错，可重试或退出）都回到聊天，会话与既有配置不变。密钥只经遮罩输入框进入向导内存草稿，不进入聊天记录、日志或工作区工具可读范围：打开向导即把当前配置文件加入敏感路径保护，保存后新条目的密钥路径（内联密钥即 models.yaml 本身）并入本会话的保护集合。
 - 需要交互终端：`--json`、`--no-input` 或非 TTY 调用返回结构化 `agent_chat_not_interactive` 并指向 `agent run`。缺少可用模型配置时进入首跑引导向导；退出向导（未保存）以退出码 0 结束。
 
 ### agent run：单轮前台执行
@@ -435,7 +436,7 @@ snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna --task 'List 
 | `Read` | `path`, `start_line?`, `line_count?` | 按行读取 UTF-8 文本；窗口默认/上限 2000 行、返回 256 KiB、单次调用读取 8 MiB、单行缓冲 1 MiB（超长行按标记截断），截断带标记 |
 | `Write` | `path`, `content` | 仅新建：父目录须已存在、目标不得存在，已有文件绝不覆盖；内容上限 256 KiB |
 
-- `.git/`、`.env`/`*.env` 与当前配置引用的全部密钥文件（含经 symlink 指向者）对遍历跳过、对直接访问返回 `sensitive_path`；models.yaml 本身仅在有条目使用内联 `api_key` 时列入敏感路径（此时条目的 key 路径即指向该文件），纯 `api_key_file` 配置下保护落在各 key 文件上；symlink 逃逸与绝对路径、`..` 一律拒绝。
+- `.git/`、`.env`/`*.env` 与当前配置引用的全部密钥文件（含经 symlink 指向者）对遍历跳过、对直接访问返回 `sensitive_path`；models.yaml 本身仅在有条目使用内联 `api_key` 时列入敏感路径（此时条目的 key 路径即指向该文件），纯 `api_key_file` 配置下保护落在各 key 文件上；symlink 逃逸与绝对路径、`..` 一律拒绝。会话内经 `/connect` 新增供应商时，向导打开即把目标配置文件并入保护集合（先于任何内联密钥写入），保存后再把新条目的密钥路径并入，本会话即刻生效。
 - 每轮最多 12 次模型请求，单次响应 180s 超时，单条工具结果 64 KiB（超限截断并带 `truncated` 标记）。
 - 轮次事件流为 TUI 与 `agent run` 共同消费的契约：`ThinkingDelta` 是思考增量的纯展示事件，绝不进入 `reply`、协议中立历史与日志；`ToolCallStarted` / `ToolCallFinished` 携带已解析参数（非法参数时为原始片段 `raw_args`）与模型实际收到的结果信封（`result`），TUI 直接用它渲染调用详情，不经工作区回读。
 - 协议路由：`openai` 经官方 `openai` SDK 流式 POST `<base_url>/chat/completions`（请求体 `model` 为配置的模型 id，重试关闭；思考强度由 `core/thinking_mappings.yaml` 内置翻译模式表与 `models.yaml` 的 `thinking_params` 用户覆盖数据化翻译——内置映射覆盖 zhipu/zai 与 deepseek 的 `thinking:{type:enabled|disabled}` + `reasoning_effort`、minimax 的 `thinking:{type:adaptive|disabled}` + `reasoning_effort`、alibaba/qwen 的 `enable_thinking` + `thinking_budget`、kimi/moonshot 的仅 `reasoning_effort` 以及 openrouter/openai 的直通 `passthrough`；未选择且 `gpt-6-luna` 携带工具时保留 `reasoning_effort=none` 兼容行为）；`anthropic` 经官方 `anthropic` SDK（共用 `httpx2` 栈）流式传输 `<base_url>/v1/messages`（自动归一化末尾 `/v1` 避免重复，支持 `headers` 覆盖请求头；思考强度映射为 `thinking` 体参数，预算封顶 16384 以低于 `max_tokens`），`thinking` 块（含 `signature`）与 `redacted_thinking` 块在中立会话历史中原样保留并在 Anthropic 轮次间回放。
