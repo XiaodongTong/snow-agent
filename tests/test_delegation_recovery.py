@@ -865,7 +865,9 @@ def test_late_report_after_grace_is_rejected_stale(
 ) -> None:
     repo = make_repo(tmp_path / "repo")
     harness.add_project(repo, implement_steps=["late_report", "slow_report"])
-    harness.config["projects"][str(repo)]["implement"]["late_report_s"] = 4.5
+    # Daemon enforces a 5s per-task respawn guard; fire the late reporter after
+    # round 2 has opened the IPC socket (t~5.2s..11.2s) so it hits stale_attempt.
+    harness.config["projects"][str(repo)]["implement"]["late_report_s"] = 6.5
     harness.config["projects"][str(repo)]["implement"]["slow_report_s"] = 6.0
     harness._write_config()
     task_id = harness.submit(repo)["task_id"]

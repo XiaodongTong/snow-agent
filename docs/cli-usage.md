@@ -124,7 +124,7 @@ snow-agent delegate targets  # 列出当前设备可用的委派目标
 
 ZCode 使用实时 Start Plan 余额接口判断免费模型，不用 `coding-plan-cache.json` 决定可用性，也不按固定夜间时段推断。余额 `capabilities` 与内置目录模型 ID（含 Start Plan 活动模型与 Coding Plan 模型）做大小写无关归一，并兼容 `show_name`；Start Plan 可用时优先选择 `GLM-5.3-Flash`（仅授予其他模型时沿用该套餐可用模型），不可用或查询失败时回退到桌面当前已连接的 Individual 或 Team Coding Plan，两种套餐均不可用时返回可恢复的 `agent_account_unavailable` 错误；`delegate targets` 的 ping 详情与 `task show` 均明确标出套餐（`plan=`）、源供应商、模型、思考强度及 Start Plan 状态。`delegate models --agent zcode`（含 `--json`）复用同一只读账号、内置规则与余额权益查询，按 Start Plan、Coding Plan 分组显示规范模型 ID、数据来源、已知目录与账号可用状态，并按与任务启动一致的规则给出确认默认或权益未知时的推荐默认（不启动会话、不扣配额、不写任务配置）。Coding Plan 模型沿用该账号族的默认模型（未指定或不在目录内时用 `GLM-5.3-Flash`），思考强度沿用默认值（缺省 `high`）。运行中额度失败按 `agent_failed` 阻塞，不自动换供应商重做代码。
 
-实现、补报及提交续接保持同一任务选择；已固定的 Start Plan 后续不可用时明确失败，不悄悄切换套餐。旧任务没有任务选模记录时拒绝直接续接，须先核查残留改动再提交新任务。每轮请求凭据只写入权限受限的临时配置，进程正常结束或取消后清理；中断 Worker 的残留配置在下一次启动该任务时清理。Start Plan 的请求材料由账号 JWT（`Authorization` 头）与满足 CLI 客户端签名的项目令牌（`access.apiKey`）组成，无头轮次注入 Desktop 包版本号（`ZCODE_APP_VERSION`）满足网关官方客户端校验。共享账号默认项不变，项目令牌的正常刷新由 ZCode 原生客户端处理。
+实现、补报及提交续接保持同一任务选择；已固定的 Start Plan 后续不可用时明确失败，不悄悄切换套餐。旧任务没有任务选模记录时拒绝直接续接，须先核查残留改动再提交新任务。每轮请求凭据只写入权限受限的临时配置，进程正常结束或取消后清理；中断 Worker 的残留配置在下一次启动该任务时清理，同时在轮次记录中保存非敏感的凭据到期时间（`credential_expires_at`）供诊断。Start Plan 的请求材料由账号 JWT（`Authorization` 头）与满足 CLI 客户端签名的项目令牌（`access.apiKey`）组成，无头轮次注入 Desktop 包版本号（`ZCODE_APP_VERSION`）满足网关官方客户端校验。共享账号默认项不变，项目令牌的正常刷新由 ZCode 原生客户端处理；若单轮执行中途遇到网关凭据过期（`1003 / Authorization Token已过期`，含 preflight 既有改动提交、coding 实现与提交及 free 流程），Snow 自动重新解析新凭据并原地续接原会话（已持久化会话用 `--resume`，未取得会话标识时用 `--continue`），不消耗执行失败重试预算，允许长任务跨越多次凭据寿命；若新凭据起跑后连续快速以同类过期失败终止，则停止自动恢复并转入 `paused`（`credential_expired`）释放队列，待核查登录或时钟后人工 `task resume`。
 
 ```text
 $ snow-agent delegate targets
@@ -215,6 +215,7 @@ snow-agent task show t-0000000000000000 --json     # 单任务全景（热库优
 | `source_path` | `--file` 提交时的调用方路径字符串（原样保留）；`--task` 内联与存量无来源任务为 `null` |
 | `queue_position` / `blocked_by` | 项目内排队位置 / 挡住本任务的更早任务；`paused` 与终态二者均为 `null` |
 | `retry` | 当前恢复周期已用执行次数、上限（3）与下次自动尝试时间 |
+| `credential_recovery` | 仅当轮次记录了凭据到期时间或发生过凭据过期自动续跑时出现：`count`（自动续跑次数）与 `latest_credential_expires_at`（最近轮次凭据的非敏感 UTC 到期时间） |
 | `session` | 原生 Agent 会话 ID、所在设备与按目标给出的查看指引（codex 用 `codex resume <id>`，opencode 用 `opencode export <id>`，claude-code 用 `claude --resume <id>`，antigravity 的会话存于执行设备 `~/.gemini/antigravity-cli/conversations/`，zcode 用 `node <zcode.cjs> --resume <id>` 且会话数据在执行设备 `~/.zcode/cli/db/db.sqlite` 与 `~/.zcode/cli/log/` JSONL，cursor 用 `agent --resume <id>` / `cursor-agent`） |
 | `plan_adjustments` | 方案校准记录（Agent 对照最新源码的调整说明；`no_change` 标记无需改码） |
 | `validation` | Agent 上报的自测结论（`source: agent`、`status: passed`、`summary`） |
@@ -238,7 +239,7 @@ snow-agent task resume t-...    # 核实事实（进程/上报/Git/基线）后�
 - **暂停**：`paused` 不自动重启、不占项目队列，后续任务独立运行；保留输入、停止记录与仍有效的执行事实。重复暂停幂等成功，`completed/cancelled` 拒绝暂停。预算耗尽的自动暂停同样保留供恢复使用的工作成果。
 - **取消**：没有本任务活进程且无待收尾操作的排队/暂停任务直接取消；`completed` 任务接受取消并记录 `previous_state=completed`（保留结果、报告与提交，终态时间不刷新）；重复取消幂等成功。已归档任务按归档侧规则取消，不重回热库。
 - **删除**：删除移除任务记录、从表、专属任务数据、调度入口与归档材料，保留工作区、Git 提交与 Agent 原生会话库。幂等键变为墓碑：同键重提返回 `task_deleted`，换新键才是新任务。重复删除返回成功且 `deleted=false`，HTTP 丢响应可安全重试。
-- **有限重试**：登录、网络、Agent 退出、启动异常与漏报统一进入有限恢复流程——每个恢复周期最多执行 3 次（首次 + 最多 2 次自动重试），第 1、2 次失败后分别延迟 5 秒、30 秒（延迟记录在数据库，Worker 不持锁睡眠），第 3 次失败后任务进入 `paused` 并释放队列。分阶段成功推进开启新阶段预算；同阶段 Worker 重启、重复核实不重置；人工 `resume` 才开启新恢复周期。漏报补报与异常重试共享同一 3 次上限，不会相乘。`worktree_not_clean` 等待处理同样按有限尝试收敛，预算耗尽进入 `paused` 后不因工作区后来变干净而自动重启。Git 基线漂移、计划快照不一致、提交核实歧义等重执行无法解决的问题在确认进程停止后直接 `paused` 并给出修复指引，不消耗重试预算。
+- **有限重试**：登录、网络、Agent 退出、启动异常与漏报统一进入有限恢复流程——每个恢复周期最多执行 3 次（首次 + 最多 2 次自动重试），第 1、2 次失败后分别延迟 5 秒、30 秒（延迟记录在数据库，Worker 不持锁睡眠），第 3 次失败后任务进入 `paused` 并释放队列。分阶段成功推进开启新阶段预算；同阶段 Worker 重启、重复核实不重置；人工 `resume` 才开启新恢复周期。漏报补报与异常重试共享同一 3 次上限，不会相乘。ZCode 轮次中途因网关凭据过期（`1003 / Authorization Token已过期`）终止属于正常运行中的续跑：Worker 自动重新解析凭据并原地续接原会话（已持久化会话用 `--resume`，未取得会话标识时用 `--continue`），不计入上述 3 次失败预算；但新凭据起跑后连续快速以同类过期失败终止时会停止自动恢复并直接进入 `paused`（`credential_expired`）。`worktree_not_clean` 等待处理同样按有限尝试收敛，预算耗尽进入 `paused` 后不因工作区后来变干净而自动重启。Git 基线漂移、计划快照不一致、提交核实歧义等重执行无法解决的问题在确认进程停止后直接 `paused` 并给出修复指引，不消耗重试预算。
 - **恢复**：`resume` 支持 `paused` 与既有 `blocked/unknown` 任务；`queued/running/completed/cancelled` 拒绝恢复（`cancelled` 不再有 `worktree_not_clean` 例外）。恢复先核实停止收尾、活进程、输入快照、上报与 Git 基线（基线被后续任务移离时返回 `resume_not_ready` 并保持 `paused`），核实通过后原子清理阻塞标记、重置预算、排到该项目**当前队尾**（不抢占 running、不倒插等待任务，保留原 task_id 与不可变 `seq`）。重复 resume 不会再追加队列或重置预算。有会话则续接同一会话；实现阶段缺会话时从不可变方案与已核实事实开新会话；commit 阶段缺会话时建立只补报剩余提交消息的新会话。因写入停止核验超时进入 `blocked`（`agent_processes_alive`）的任务在进程组仍存活时保持阻塞；进程组退出后 Daemon 自动按同一核实表 requeue（已有有效 `committed` 报告则直接进入 `finalize` 并复用原提交），无需人工 `resume`。
 - **工作区一致性**：实现上报自动记录实际变更与候选树；提交时必须保持内容、HEAD、分支与仓库身份一致。自测产生的临时文件应按项目规则忽略或处理后再报，实现上报的 `no_change` 必须与实际 Git 状态一致。
 
@@ -303,6 +304,7 @@ snow-agent daemon stop                # 停止调度与监听；运行中的任�
 | `resume_not_ready` | 核实未通过（如 Agent 进程仍存活、`worktree_not_clean` 的工作区仍脏，或基线被后续任务移离） | 按 error 详情处理后再 resume；工作区变干净时 daemon 也会自动继续未取消的 `worktree_not_clean` 任务 |
 | `worktree_not_clean` | preflight 发现受管仓库（含嵌套仓库）有未提交变更且 Agent 在多轮预提交后仍未提交干净 | 自行 commit 或 stash。Snow 不 reset/clean/stash。重试按有限预算收敛，预算耗尽进入 `paused` 后不自动重启；清理后 `task resume` 续接 |
 | `pending_commit_mismatch` | preflight 预提交轮次中 Agent 改动了既有变更内容、分支或非祖先历史 | 检查仓库历史与工作区；Snow 不 reset 或改写历史，恢复预期状态后 `task resume`（直接 `paused`，不消耗重试预算） |
+| `credential_expired` | ZCode 凭据刷新后仍连续快速以网关凭据过期终止，自动恢复收敛停止 | 检查 ZCode Desktop 登录态、Coding Plan 权益与本机时钟（可结合 `credential_recovery` / `error.details.credential_expires_at` 定位），处理后 `task resume`（直接 `paused`，不消耗重试预算） |
 | `timeout` | 同步 exec 超时 | 确认命令是否仍在运行 |
 
 每个错误都带 `next_steps` 建议；`--json` 模式下结构化返回，适合外部 Agent 自行恢复。

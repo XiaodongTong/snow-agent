@@ -76,6 +76,12 @@ class AgentProcess:
     def __init__(self) -> None:
         self.events: Queue[AdapterEvent] = Queue()
         self.session_id: str | None = None
+        self.credential_expires_at: str | None = None
+
+    def is_credential_expired(self, exit_code: int | None) -> bool:
+        """Whether a failed round ended due to an expired gateway credential."""
+        _ = exit_code
+        return False
 
     @property
     def pid(self) -> int | None:

@@ -174,7 +174,9 @@ export function createCredentialService() {
   const active = process.env.TEST_LOGIN_PROVIDER === '__NONE__'
     ? null
     : (process.env.TEST_LOGIN_PROVIDER || 'bigmodel');
-  const jwt = process.env.TEST_MISSING_JWT ? null : 'JWT-SECRET';
+  const jwt = process.env.TEST_MISSING_JWT
+    ? null
+    : (process.env.TEST_JWT_VALUE || 'JWT-SECRET');
   const data = {
     'oauth:active_provider': active,
     'oauth:bigmodel:user_info': '{"id":"test-user"}',
@@ -197,7 +199,11 @@ export class ProjectAccessTokenClient {
         JSON.stringify({ family: opts.family, origin: opts.origin, team: opts.team || null }) + '\\n'
       );
     }
-    return { token: process.env.TEST_MISSING_KEY ? '' : 'REQUEST-SECRET' };
+    const out = { token: process.env.TEST_MISSING_KEY ? '' : (process.env.TEST_REQUEST_TOKEN || 'REQUEST-SECRET') };
+    if (process.env.TEST_TOKEN_EXPIRES_AT) {
+      out.expiresAt = Number(process.env.TEST_TOKEN_EXPIRES_AT);
+    }
+    return out;
   }
 }
 export function buildZCodeSourceHeadersFromContext(context) {
@@ -560,3 +566,54 @@ def test_missing_coding_credentials_fail_without_personal_provider_fallback(acco
     assert data is None
     assert not list(work.glob("zcode-runtime-*"))
     assert not (work / "zcode-model.json").exists()
+
+
+def _make_fake_jwt(payload: dict) -> str:
+    import base64
+
+    def b64u(obj: dict) -> str:
+        raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    return f"{b64u({'alg': 'HS256', 'typ': 'JWT'})}.{b64u(payload)}.FAKE-JWT-SIGNATURE"
+
+
+def test_credential_expires_at_decoded_from_jwt_without_leaking_secrets(account_runtime):
+    """JWT exp is emitted as UTC ISO-8601; token/jti/signature never leak to stdout or model file."""
+    project_jwt = _make_fake_jwt(
+        {"exp": 1800000000, "jti": "PROJECT-JTI-SECRET", "token_use": "project_access"}
+    )
+    result, data, work = account_runtime(TEST_REQUEST_TOKEN=project_jwt)
+    assert result.returncode == 0
+    assert data["credential_expires_at"] == "2027-01-15T08:00:00+00:00"
+    for leaked in (project_jwt, "PROJECT-JTI-SECRET", "FAKE-JWT-SIGNATURE"):
+        assert leaked not in result.stdout + result.stderr
+        assert leaked not in (work / "zcode-model.json").read_text()
+
+
+def test_start_plan_picks_earliest_expiry_across_signing_and_account_jwt(account_runtime):
+    """When Start Plan carries both account JWT and signing token, the earlier expiry wins."""
+    signing_jwt = _make_fake_jwt({"exp": 1800000000, "jti": "SIGN-JTI"})
+    account_jwt = _make_fake_jwt({"exp": 1800003600, "jti": "ACCT-JTI"})
+    result, data, _ = account_runtime(
+        free_plan(), TEST_REQUEST_TOKEN=signing_jwt, TEST_JWT_VALUE=account_jwt
+    )
+    assert result.returncode == 0
+    assert data["selection"]["plan"] == "start-plan"
+    assert data["credential_expires_at"] == "2027-01-15T08:00:00+00:00"
+    assert "SIGN-JTI" not in result.stdout and "ACCT-JTI" not in result.stdout
+
+    # Reverse: account JWT expires earlier -> account JWT expiry wins.
+    earlier_account_jwt = _make_fake_jwt({"exp": 1799996400, "jti": "ACCT-EARLY"})
+    result2, data2, _ = account_runtime(
+        free_plan(), TEST_REQUEST_TOKEN=signing_jwt, TEST_JWT_VALUE=earlier_account_jwt
+    )
+    assert result2.returncode == 0
+    assert data2["credential_expires_at"] == "2027-01-15T07:00:00+00:00"
+
+
+def test_credential_expires_at_falls_back_to_material_expires_at(account_runtime):
+    """Non-JWT tokens still surface expiresAt metadata when provided."""
+    result, data, _ = account_runtime(TEST_TOKEN_EXPIRES_AT="1800000000")
+    assert result.returncode == 0
+    assert data["credential_expires_at"] == "2027-01-15T08:00:00+00:00"

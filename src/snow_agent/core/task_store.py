@@ -23,7 +23,7 @@ from typing import Any
 from .config import CONFIG_DIR_ENV
 from .errors import SnowError
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DB_FILENAME = "tasks.sqlite3"
 TASKS_DIRNAME = "tasks"
 LOCKS_DIRNAME = "locks"
@@ -50,6 +50,10 @@ _V2_TASK_COLUMNS = {
 _V3_TASK_COLUMNS = {
     "started_at": "TEXT",  # when the task first began executing; never overwritten
     "source_path": "TEXT",  # the caller's plan path string from --file, as typed
+}
+# Columns added by schema v4 (additive; v3 rows are migrated in place).
+_V4_ATTEMPT_COLUMNS = {
+    "credential_expires_at": "TEXT",  # non-secret UTC expiry of the round's credential
 }
 
 _DDL = """
@@ -96,6 +100,7 @@ CREATE TABLE IF NOT EXISTS attempts (
     agent_pid INTEGER,
     agent_started_at TEXT,
     deadline_at TEXT, -- Historical attempt metadata
+    credential_expires_at TEXT,
     report_token_digest TEXT,
     state TEXT NOT NULL,
     created_at TEXT NOT NULL,
@@ -268,14 +273,16 @@ class TaskStore:
                         "Run snow-agent from a build that supports this task store schema.",
                     ),
                 )
-            if version in (1, 2):
+            if version in (1, 2, 3):
                 # Migrate before the shared DDL: the v2 indexes reference the
                 # columns the migration adds. One consistent backup covers the
                 # whole chain; every intermediate version stays readable.
                 self._backup_before_migration(version)
                 if version == 1:
                     self._migrate_v2(conn)
-                self._migrate_v3(conn)
+                if version in (1, 2):
+                    self._migrate_v3(conn)
+                self._migrate_v4(conn)
             conn.executescript(_DDL)
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -337,6 +344,22 @@ class TaskStore:
                 " SELECT MIN(created_at) FROM attempts WHERE attempts.task_id = tasks.task_id)"
                 " WHERE started_at IS NULL"
             )
+            self._bump_schema_version(conn, 3)
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+
+    def _migrate_v4(self, conn: sqlite3.Connection) -> None:
+        """One transactional v3 -> v4 migration (additive attempt metadata)."""
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            existing = {
+                row["name"] for row in conn.execute("PRAGMA table_info(attempts)").fetchall()
+            }
+            for column, decl in _V4_ATTEMPT_COLUMNS.items():
+                if column not in existing:
+                    conn.execute(f"ALTER TABLE attempts ADD COLUMN {column} {decl}")
             self._bump_schema_version(conn, SCHEMA_VERSION)
             conn.execute("COMMIT")
         except BaseException:

@@ -187,6 +187,47 @@ function makeRequest(sourceHeaders) {
   };
 }
 
+export function decodeJwtExpMs(token) {
+  if (typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    const exp = Number(payload?.exp);
+    if (!Number.isFinite(exp) || exp <= 0) return null;
+    return exp > 1e12 ? exp : exp * 1000;
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeExpiresAtMs(value) {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value <= 0) return null;
+    return value > 1e12 ? value : value * 1000;
+  }
+  if (typeof value === 'string') {
+    const numeric = Number(value);
+    if (Number.isFinite(numeric) && numeric > 0) {
+      return numeric > 1e12 ? numeric : numeric * 1000;
+    }
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+export function formatUtcIso(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  return new Date(ms).toISOString().replace(/\.\d{3}Z$/, '+00:00');
+}
+
+function earliestExpiryMs(candidates) {
+  const valid = candidates.filter(v => Number.isFinite(v) && v > 0);
+  return valid.length ? Math.min(...valid) : null;
+}
+
 async function queryCatalog(resources, appVersion) {
   // Strictly read-only: never creates temp dirs, never writes task config,
   // never launches zcode.cjs, never sends model requests, never prints secrets.
@@ -326,7 +367,19 @@ async function prepareTask(resources, directory, pinnedFile, appVersion) {
       clientLanguage: settings.locale || 'zh-CN',
       clientTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     });
-    const request = makeRequest(sourceHeaders);
+    let observedTokenExpiresAtMs = null;
+    const rawRequest = makeRequest(sourceHeaders);
+    const request = async (url, init = {}) => {
+      const response = await rawRequest(url, init);
+      if (typeof url === 'string' && url.includes('/access_tokens') && response?.data) {
+        const expMs = normalizeExpiresAtMs(response.data.expiresAt);
+        const inSec = Number(response.data.expiresIn);
+        const fromInMs = Number.isFinite(inSec) && inSec > 0 ? Date.now() + inSec * 1000 : null;
+        const candidate = expMs && fromInMs ? Math.min(expMs, fromInMs) : (expMs ?? fromInMs);
+        if (candidate) observedTokenExpiresAtMs = candidate;
+      }
+      return response;
+    };
     let pinned;
     try { pinned = JSON.parse(await fs.readFile(pinnedFile, 'utf8')); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
@@ -348,6 +401,7 @@ async function prepareTask(resources, directory, pinnedFile, appVersion) {
     // purely to satisfy the signing handshake. Both stay in the 0600 private
     // provider config; nothing is printed.
     let signingKey;
+    let credentialExpiresAtMs = null;
     let startStatus = pinned?.start_status || 'not_checked';
     let liveStartModels = [];
     const endpoint = settings.zcodeEndpointOrigin || 'https://zcode.z.ai';
@@ -402,6 +456,11 @@ async function prepareTask(resources, directory, pinnedFile, appVersion) {
             };
             key = jwt;
             signingKey = signing.token;
+            const signingExp = decodeJwtExpMs(signing.token)
+              ?? normalizeExpiresAtMs(signing.expiresAt)
+              ?? observedTokenExpiresAtMs;
+            const jwtExp = decodeJwtExpMs(jwt);
+            credentialExpiresAtMs = earliestExpiryMs([signingExp, jwtExp]);
           }
         }
       }
@@ -446,6 +505,9 @@ async function prepareTask(resources, directory, pinnedFile, appVersion) {
         );
       }
       key = material.token;
+      credentialExpiresAtMs = decodeJwtExpMs(material.token)
+        ?? normalizeExpiresAtMs(material.expiresAt)
+        ?? observedTokenExpiresAtMs;
       selection = {
         family,
         plan,
@@ -512,6 +574,7 @@ async function prepareTask(resources, directory, pinnedFile, appVersion) {
       selection,
       start_status: startStatus,
       app_version: appVersion,
+      credential_expires_at: credentialExpiresAtMs ? formatUtcIso(credentialExpiresAtMs) : null,
     }));
   } catch (error) {
     await fs.rm(privateDir, { recursive: true, force: true });

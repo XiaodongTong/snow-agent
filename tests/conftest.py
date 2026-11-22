@@ -938,6 +938,35 @@ def run_step(stage, step, cfg, prompt=""):
         sys.exit(0)
     elif step == "fail_exit":
         agent_fail("scripted failure")
+    elif step in ("cred_expired", "cred_expired_after_ttl"):
+        if step == "cred_expired_after_ttl":
+            wait_for_token_expiry()
+        sys.stderr.write(
+            'Error: 401 {"error":{"code":"1003","message":"Authorization Token已过期，请重新生成/获取"}}\\n'
+        )
+        sys.stderr.flush()
+        sys.exit(1)
+
+
+def wait_for_token_expiry():
+    cfg_file = os.environ.get("ZCODE_PERSONAL_PROVIDER_CONFIG_FILE", "")
+    if not cfg_file or not os.path.exists(cfg_file):
+        return
+    try:
+        with open(cfg_file, encoding="utf-8") as fh:
+            data = json.load(fh)
+        expires = data.get("test_credential_expires_at")
+    except Exception:
+        return
+    if not expires:
+        return
+    from datetime import datetime, timezone
+    moment = datetime.fromisoformat(expires)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    remaining = moment.timestamp() - time.time() + 0.15
+    if remaining > 0:
+        time.sleep(remaining)
 
 
 def main():
@@ -965,7 +994,14 @@ def main():
     if step in ("zero_events", "fail_exit"):
         # exit-code-only terminations happen before any event is emitted
         run_step(stage, step, cfg, prompt)
-    sid = new_session_id() if stage == "preflight" else session_id()
+    hook = globals().get("before_round")
+    sid = hook(argv, stage) if hook else None
+    if not sid:
+        sid = new_session_id() if stage == "preflight" else session_id()
+    if step in ("cred_expired", "cred_expired_after_ttl"):
+        # session was persisted in native db before the gateway returned 1003,
+        # but no stdout envelope is printed on mid-round error exit
+        run_step(stage, step, cfg, prompt)
     emit_start(sid)
     run_step(stage, step, cfg, prompt)
     emit_end(sid)
@@ -1079,6 +1115,45 @@ def emit_end(sid):
         "usage": {"modelRequestCount": 1, "totalTokens": 10},
         "projection": {"status": "idle"},
     })
+
+
+def before_round(argv, stage):
+    """Model zcode's per-cwd session DB for --resume and --continue."""
+    rest = argv[1:]
+    has_resume = "--resume" in rest
+    has_continue = "--continue" in rest or "-c" in rest
+    if has_resume and has_continue:
+        sys.stderr.write("--resume and --continue cannot be used together.\\n")
+        sys.stderr.flush()
+        sys.exit(1)
+    cwd = os.getcwd()
+    if "--cwd" in rest:
+        cwd = rest[rest.index("--cwd") + 1]
+    latest_path = os.path.join(task_dir(), "fake-zcode-latest-session.json")
+    latest = {}
+    if os.path.exists(latest_path):
+        with open(latest_path, encoding="utf-8") as fh:
+            latest = json.load(fh)
+    if has_resume:
+        sid = rest[rest.index("--resume") + 1]
+        mode = "resume"
+    elif has_continue:
+        sid = latest.get(cwd)
+        if not sid:
+            sys.stderr.write("No resumable session found for " + cwd + "\\n")
+            sys.stderr.flush()
+            sys.exit(1)
+        mode = "continue"
+    else:
+        sid = new_session_id() if stage == "preflight" else session_id()
+        mode = "start"
+    latest[cwd] = sid
+    with open(latest_path, "w", encoding="utf-8") as fh:
+        json.dump(latest, fh)
+    log_path = os.path.join(task_dir(), "fake-zcode-sessions.jsonl")
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"stage": stage, "mode": mode, "session_id": sid, "cwd": cwd}) + "\\n")
+    return sid
 '''
 
 
@@ -1225,17 +1300,46 @@ if len(sys.argv) >= 3 and sys.argv[2] == "--catalog":
     sys.exit(0)
 base = Path(sys.argv[3])
 private = Path(tempfile.mkdtemp(prefix="zcode-runtime-", dir=base))
+from datetime import datetime, timezone
+import time
+cfg_data = {}
+cfg_path = os.environ.get("SNOW_FAKE_ZCODE_CONFIG", "").strip()
+if cfg_path and os.path.exists(cfg_path):
+    try:
+        cfg_data = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+    except Exception:
+        cfg_data = {}
+static_exp = os.environ.get("SNOW_FAKE_ZCODE_STATIC_EXP", str(cfg_data.get("static_exp", ""))).strip()
+ttl_raw = os.environ.get("SNOW_FAKE_ZCODE_TOKEN_TTL_S", str(cfg_data.get("token_ttl_s", ""))).strip()
+if static_exp == "none":
+    cred_expires_at = None
+elif static_exp:
+    cred_expires_at = static_exp
+elif ttl_raw:
+    exp_ts = int(time.time()) + max(1, int(float(ttl_raw)))
+    cred_expires_at = datetime.fromtimestamp(exp_ts, tz=timezone.utc).isoformat(timespec="seconds")
+else:
+    exp_ts = int(time.time()) + 18000
+    cred_expires_at = datetime.fromtimestamp(exp_ts, tz=timezone.utc).isoformat(timespec="seconds")
 selection = {"family": "bigmodel", "plan": "individual-coding-plan",
              "provider": "snow-bigmodel-individual-coding-plan",
              "source_provider": "account:bigmodel-individual-coding-plan",
              "model": "GLM-5.3-Flash", "reasoning": "high"}
-private.joinpath("provider_config.json").write_text(json.dumps({"selection": selection}))
+private.joinpath("provider_config.json").write_text(json.dumps({
+    "selection": selection,
+    "test_credential_expires_at": cred_expires_at,
+}))
 private.joinpath("provider_config.json").chmod(0o600)
 Path(sys.argv[4]).write_text(json.dumps(selection))
+prepare_log = os.environ.get("SNOW_FAKE_ZCODE_PREPARE_LOG", str(cfg_data.get("prepare_log", ""))).strip()
+if prepare_log:
+    with open(prepare_log, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"credential_expires_at": cred_expires_at, "dir": str(private)}) + "\n")
 print(json.dumps({"directory": str(private),
                   "personal": str(private / "provider_config.json"),
                   "selection": selection, "start_status": "unavailable",
-                  "app_version": sys.argv[5]}))
+                  "app_version": sys.argv[5],
+                  "credential_expires_at": cred_expires_at}))
 '''.replace("__PYTHON__", sys.executable))
     return bin_dir
 

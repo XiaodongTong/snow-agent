@@ -19,6 +19,7 @@ import os
 import shutil
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +61,10 @@ POLL_INTERVAL_S = 1.0
 MAX_TASK_ATTEMPTS = 3
 DEFAULT_RETRY_DELAYS_S = (5.0, 30.0)
 STOP_VERIFY_TIMEOUT_S = 30.0
+# Credential-expiry auto-recovery convergence bounds (ZCode gateway token expiry).
+CREDENTIAL_FAST_FAIL_WINDOW_S = env_float("SNOW_CREDENTIAL_FAST_FAIL_S", 60.0)
+CREDENTIAL_RAPID_DELAY_S = env_float("SNOW_CREDENTIAL_RAPID_DELAY_S", 2.0)
+MAX_RAPID_CREDENTIAL_FAILURES = 2
 # Blocked reasons that mean "verify later", not a failed execution: the daemon
 # rechecks them and they never consume the retry budget.
 VERIFY_BLOCK_REASONS = frozenset(
@@ -84,6 +89,7 @@ NON_RETRYABLE_REASONS = frozenset(
         "report_conflict",
         "invalid_evidence",
         "change_list_mismatch",
+        "credential_expired",
     }
 )
 
@@ -397,7 +403,15 @@ def _next_steps(task: dict[str, Any], blocked_by: str | None) -> list[str]:
         steps.append("The task is waiting for a worker; poll it again later.")
     elif task["state"] == "paused":
         reason = task.get("blocked_reason")
-        if reason == "retry_budget_exhausted" or int(task.get("attempt_count") or 0) >= (
+        if reason == "credential_expired":
+            steps.append(
+                "The agent credential expired repeatedly immediately after"
+                " refresh; automatic recovery stopped to avoid looping."
+                " Verify the ZCode Desktop login, Coding Plan entitlement,"
+                " and device clock, then run"
+                f" 'snow-agent task resume {task['task_id']}' to continue."
+            )
+        elif reason == "retry_budget_exhausted" or int(task.get("attempt_count") or 0) >= (
             MAX_TASK_ATTEMPTS
         ):
             steps.append(
@@ -492,6 +506,9 @@ def task_view(
             "next_steps": _next_steps(task, blocked_by),
         }
     )
+    cred_recovery = _credential_recovery_view(effective_store, task["task_id"])
+    if cred_recovery is not None:
+        view["credential_recovery"] = cred_recovery
     requested = read_selection(effective_store.task_dir(task["task_id"]))
     if not requested.is_empty():
         view["model_selection_request"] = requested.to_json()
@@ -532,6 +549,74 @@ def _retry_view(task: dict[str, Any]) -> dict[str, Any]:
         "max_attempts": MAX_TASK_ATTEMPTS,
         "next_attempt_at": task.get("not_before"),
     }
+
+
+def _credential_recovery_from_rows(
+    attempts: list[dict[str, Any]], steps: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Summarize non-secret credential expiry and recovery counts for diagnostics."""
+    recoveries = [s for s in steps if s.get("kind") == "credential_expired_recovery"]
+    latest_expires: str | None = None
+    for attempt in reversed(attempts):
+        value = attempt.get("credential_expires_at")
+        if isinstance(value, str) and value:
+            latest_expires = value
+            break
+    if not recoveries and latest_expires is None:
+        return None
+    return {
+        "count": len(recoveries),
+        "latest_credential_expires_at": latest_expires,
+    }
+
+
+def _credential_recovery_view(store: TaskStore, task_id: str) -> dict[str, Any] | None:
+    return _credential_recovery_from_rows(
+        store.attempts_for(task_id),
+        store.steps_for(task_id, kind="credential_expired_recovery"),
+    )
+
+
+def _parse_utc_timestamp(value: str | None) -> float | None:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.timestamp()
+
+
+def is_rapid_credential_failure(
+    *,
+    duration_s: float,
+    started_wall_s: float,
+    ended_wall_s: float,
+    credential_expires_at: str | None,
+    previous_expires_at: str | None,
+    fast_fail_window_s: float = CREDENTIAL_FAST_FAIL_WINDOW_S,
+) -> bool:
+    """True when a credential-recovery round failed too fast to be a normal token TTL.
+
+    A recovery round is considered a normal lifecycle expiry (not rapid) when:
+    - it ran for at least ``fast_fail_window_s`` seconds, OR
+    - it received a fresh credential whose recorded expiry was strictly in the
+      future at launch (and strictly later than the prior round's expiry, when
+      known) and the round ran until that expiry time arrived.
+    """
+    if max(0.0, duration_s) >= fast_fail_window_s:
+        return False
+    exp_ts = _parse_utc_timestamp(credential_expires_at)
+    if exp_ts is None:
+        return True
+    prev_ts = _parse_utc_timestamp(previous_expires_at)
+    if prev_ts is not None and exp_ts <= prev_ts:
+        return True
+    if exp_ts <= started_wall_s:
+        return True
+    return ended_wall_s < exp_ts
 
 
 # ---- pagination ------------------------------------------------------------------
@@ -691,7 +776,7 @@ def archived_task_view(store: TaskStore, manifest: dict[str, Any]) -> dict[str, 
             "native_viewer": viewer_cmd,
             "view_hint": view_hint,
         }
-    return {
+    view = {
         "task_id": manifest["task_id"],
         "seq": manifest["seq"],
         "host": "local",
@@ -715,6 +800,10 @@ def archived_task_view(store: TaskStore, manifest: dict[str, Any]) -> dict[str, 
             else ["The archived task is cancelled; submit a new task to redo the work."]
         ),
     }
+    cred_recovery = _credential_recovery_from_rows(snapshots.get("attempts") or [], steps)
+    if cred_recovery is not None:
+        view["credential_recovery"] = cred_recovery
+    return view
 
 
 def _preflight_commits_from_steps(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:

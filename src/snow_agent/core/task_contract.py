@@ -220,3 +220,58 @@ def build_missing_report_prompt(
         + "Do not modify the original plan file. Do not run git commit.\n"
         + _report_entry(task_id, stage, cli_argv)
     )
+
+
+def build_credential_recovery_prompt(
+    *, task_id: str, stage: str, task_dir: Path, cli_argv: list[str],
+) -> str:
+    """Continuation prompt after a mid-round gateway credential expiry."""
+    if stage == "implemented":
+        return (
+            f"Goal: Continue the interrupted work for the plan at {task_dir / 'input.md'}.\n"
+            "Requirements:\n"
+            "- The previous round ended because the session credential expired; continue from"
+            " the existing conversation context and workspace state without repeating completed"
+            " work.\n"
+            "- Complete the plan, pass the required self-tests, and update relevant harnesses"
+            " (tests, docs and instructions).\n"
+            "- Do not modify the original plan file. Do not run git commit.\n"
+            + _report_entry(task_id, "implemented", cli_argv)
+        )
+    return (
+        "Goal: Continue preparing the commit message for the current changes.\n"
+        "Requirements:\n"
+        "- The previous round ended because the session credential expired; continue from"
+        " the existing conversation context.\n"
+        "- Summarize the actual changes. Do not modify code or the original plan file."
+        " Do not run git commit.\n"
+        + _report_entry(task_id, "committed", cli_argv)
+    )
+
+
+def build_pending_commit_recovery_prompt(*, repos: list[str]) -> str:
+    """Continuation prompt for a preflight pending-commit round after credential expiry."""
+    listed = "".join(f"- {repo}\n" for repo in repos)
+    return (
+        f"{PENDING_COMMIT_GOAL} before a delegated task starts:\n"
+        + listed
+        + "Requirements:\n"
+        "- The previous round ended because the session credential expired; continue from\n"
+        "  the existing conversation context and commit any remaining listed changes\n"
+        "  (including untracked files) with accurate commit messages.\n"
+        "- Commit the changes exactly as they are. Do not edit, revert, discard or stash\n"
+        "  anything, and do not create other files.\n"
+        "- Stay on the current branch. Do not amend, rebase, reset or push.\n"
+        "- Do not start any other work. When done, `git status --porcelain` must be\n"
+        "  empty in every listed repository.\n"
+    )
+
+
+def build_free_credential_recovery_prompt() -> str:
+    """Continuation prompt for a free-workflow round after credential expiry."""
+    return (
+        "Goal: Continue the interrupted task from the existing conversation context.\n"
+        "Requirements: The previous round ended because the session credential expired."
+        " Resume where you left off and finish the submitted task without repeating"
+        " completed work.\n"
+    )
