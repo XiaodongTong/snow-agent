@@ -552,7 +552,7 @@ def _load_app_classes() -> None:
     from textual.containers import Vertical, VerticalScroll
     from textual.drivers.linux_driver import LinuxDriver
     from textual.keys import KEY_NAME_REPLACEMENTS, Keys, _character_to_key
-    from textual.screen import ModalScreen
+    from textual.screen import ModalScreen, Screen
     from textual.widgets import (
         Button,
         Footer,
@@ -739,6 +739,31 @@ def _load_app_classes() -> None:
                         pass
                 except (EOFError, ParseError):
                     pass
+
+    class ChatScreen(Screen):
+        """Default screen with a stale-compositor guard for text selection.
+
+        textual 8.2.8 rebuilds every ``Markdown.update()`` by removing all old
+        paragraph blocks and mounting new ones; until the compositor refreshes
+        its spatial map, that map still hands out the detached paragraphs.
+        A ``MouseDown`` on one of them makes the upstream selection-start path
+        dereference ``container.region`` on a ``None`` parent and crash the
+        whole TUI with ``AttributeError`` (Textualize/textual#6643, unfixed in
+        any released textual version). Filtering detached widgets out of the
+        hit test makes such a click a no-op - matching how upstream already
+        treats detached widgets in the drag-update and copy paths - while
+        selection and copy on live widgets keep working unchanged.
+        """
+
+        def get_widget_and_offset_at(self, x: int, y: int) -> tuple[Any, Any]:
+            widget, offset = super().get_widget_and_offset_at(x, y)
+            if (
+                widget is not None
+                and not isinstance(widget, Screen)
+                and not widget.is_attached
+            ):
+                return None, None
+            return widget, offset
 
     def _key_help_lines() -> list[str]:
         """The shared key contract text for /help and the ``?`` screen."""
@@ -1565,6 +1590,11 @@ def _load_app_classes() -> None:
 
     class AgentTuiApp(App[None]):
         """Interactive conversation with the built-in agent loop."""
+
+        def get_default_screen(self) -> Screen:
+            # ChatScreen guards MouseDown against stale compositor mappings
+            # left behind by streaming Markdown updates (upstream #6643).
+            return ChatScreen(id="_default")
 
         def get_driver_class(self) -> type:
             # Exit cleanly at end of input instead of spinning on a dead
