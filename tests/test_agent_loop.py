@@ -34,6 +34,9 @@ from snow_agent.core.agent_loop import (
     TurnFailed,
     TurnFinished,
 )
+from snow_agent.core.agent_loop import (
+    ThinkingDelta as LoopThinkingDelta,
+)
 from snow_agent.core.agent_models import (
     ModelEntry,
     ThinkingChoice,
@@ -45,6 +48,7 @@ from snow_agent.core.errors import SnowError
 from snow_agent.core.model_adapter import (
     ANTHROPIC_MAX_TOKENS,
     AssistantDone,
+    NeutralMessage,
     RedactedThinkingPart,
     StreamDone,
     TextPart,
@@ -55,6 +59,9 @@ from snow_agent.core.model_adapter import (
 )
 from snow_agent.core.model_adapter import (
     TextDelta as AdapterTextDelta,
+)
+from snow_agent.core.model_adapter import (
+    ThinkingDelta as AdapterThinkingDelta,
 )
 from snow_agent.core.model_adapter import (
     ToolCall as AdapterToolCall,
@@ -363,6 +370,136 @@ def test_tool_call_happy_path_glob_then_write(tmp_path, monkeypatch):
     result = json.loads(second[2]["content"])
     assert result["ok"] is True
     assert result["data"]["paths"] == ["notes/a.md"]
+
+
+def test_tool_events_carry_arguments_and_result_envelope(tmp_path, monkeypatch):
+    """Tool events expose parsed arguments and the bounded result envelope.
+
+    The envelope travels exactly as the model received it, so a UI can
+    render call details without re-reading the workspace.
+    """
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes" / "a.md").write_text("hello", encoding="utf-8")
+    glob_call = _glob_call("call_1")
+    session, _fake, _tools = _make_session(
+        tmp_path, monkeypatch, [_tool_request(glob_call), _final("done")]
+    )
+    events = _collect(session)
+    started = [event for event in events if isinstance(event, ToolCallStarted)]
+    finished = [event for event in events if isinstance(event, ToolCallFinished)]
+    assert started[0].name == "Glob"
+    assert started[0].arguments == {"pattern": "notes/*.md"}
+    assert started[0].raw_args is None
+    assert finished[0].ok is True
+    assert finished[0].error_code is None
+    assert isinstance(finished[0].result, dict)
+    assert finished[0].result["ok"] is True
+    assert finished[0].result["data"]["paths"] == ["notes/a.md"]
+
+
+def test_invalid_call_started_event_carries_raw_args(tmp_path, monkeypatch):
+    """A call whose argument JSON did not parse reports the raw fragment."""
+    invalid = ToolCallInvalid(call_id="call_1", name="Write", raw_args="{oops")
+    assistant = AssistantDone(
+        _assistant(
+            tool_calls=[
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "Write", "arguments": "{oops"},
+                }
+            ]
+        )
+    )
+    session, _fake, _tools = _make_session(
+        tmp_path,
+        monkeypatch,
+        [[invalid, assistant, StreamDone()], _final("recovered")],
+    )
+    events = _collect(session)
+    started = [event for event in events if isinstance(event, ToolCallStarted)][0]
+    assert started.arguments is None
+    assert started.raw_args == "{oops"
+    finished = [event for event in events if isinstance(event, ToolCallFinished)][0]
+    assert finished.ok is False
+    assert finished.error_code == "invalid_params"
+    assert finished.result["error"]["code"] == "invalid_params"
+
+
+def test_thinking_deltas_pass_through_and_stay_out_of_reply_and_history(
+    tmp_path, monkeypatch
+):
+    """Reasoning deltas are re-emitted for display only.
+
+    They never join the reply text, and the neutral history still carries
+    the assistant message's own ThinkingPart untouched.
+    """
+    message = NeutralMessage(
+        role="assistant",
+        parts=(ThinkingPart(thinking="thought", signature=None), TextPart(text="Answer")),
+    )
+    script = [
+        [
+            AdapterThinkingDelta("thou"),
+            AdapterThinkingDelta("ght"),
+            AdapterTextDelta("Answer"),
+            AssistantDone(message),
+            StreamDone(),
+        ]
+    ]
+    session, _fake, _tools = _make_session(tmp_path, monkeypatch, script)
+    events = _collect(session)
+    assert [type(event) for event in events] == [
+        LoopThinkingDelta,
+        LoopThinkingDelta,
+        TextDelta,
+        TurnFinished,
+    ]
+    assert events[0].text == "thou"
+    assert events[3].reply == "Answer"  # the reply contains no thinking text
+    assert session.history[-1].parts == (
+        ThinkingPart(thinking="thought", signature=None),
+        TextPart(text="Answer"),
+    )
+
+
+def test_thinking_text_never_reaches_logs(tmp_path, monkeypatch):
+    """No log record emitted during a thinking turn contains reasoning text."""
+    import logging as _logging
+
+    message = AssistantDone(
+        NeutralMessage(
+            role="assistant",
+            parts=(ThinkingPart(thinking="secret-reasoning"), TextPart(text="ok")),
+        )
+    )
+    session, _fake, _tools = _make_session(
+        tmp_path,
+        monkeypatch,
+        [[AdapterThinkingDelta("secret-reasoning"), AdapterTextDelta("ok"), message, StreamDone()]],
+    )
+    snow_logger = _logging.getLogger("snow_agent")
+    records: list[_logging.LogRecord] = []
+
+    class Capture(_logging.Handler):
+        def emit(self, record: _logging.LogRecord) -> None:
+            records.append(record)
+
+    handler = Capture()
+    old_level = snow_logger.level
+    snow_logger.addHandler(handler)
+    snow_logger.setLevel(_logging.INFO)
+    try:
+        replies = [
+            event.reply for event in _collect(session)
+            if isinstance(event, TurnFinished)
+        ]
+        assert replies == ["ok"]
+    finally:
+        snow_logger.removeHandler(handler)
+        snow_logger.setLevel(old_level)
+    joined = " ".join(record.getMessage() for record in records)
+    assert "secret-reasoning" not in joined
 
 
 def test_multiple_calls_in_one_batch_paired_in_order(tmp_path, monkeypatch):
@@ -1009,6 +1146,8 @@ def test_anthropic_stream_assembles_native_blocks(tmp_path, monkeypatch):
     events = _collect_adapter(adapter, _tools_schemas(tmp_path), "key-2")
     deltas = [event for event in events if isinstance(event, AdapterTextDelta)]
     assert [event.text for event in deltas] == ["Answer"]
+    thinking = [event for event in events if isinstance(event, AdapterThinkingDelta)]
+    assert [event.text for event in thinking] == ["step ", "one"]
     calls = [event for event in events if isinstance(event, AdapterToolCall)]
     assert len(calls) == 1
     assert calls[0].call_id == "toolu_1"
@@ -1063,6 +1202,37 @@ def test_anthropic_tool_results_message_in_call_order(tmp_path):
         "data": {"paths": ["a.md"]},
     }
     assert json.loads(blocks[1]["content"])["error"]["code"] == "not_found"
+
+
+def test_openai_reasoning_content_streams_thinking_delta(tmp_path, monkeypatch):
+    """``reasoning_content`` deltas stream as ThinkingDelta and still build
+    the assistant message's ThinkingPart."""
+    chunks = [
+        {
+            "choices": [
+                {"delta": {"reasoning_content": "think ", "content": None}, "finish_reason": None}
+            ]
+        },
+        {
+            "choices": [
+                {"delta": {"reasoning_content": "hard", "content": None}, "finish_reason": None}
+            ]
+        },
+        {"choices": [{"delta": {"content": "Answer"}, "finish_reason": "stop"}]},
+    ]
+    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
+    fake.responses.append(_openai_sse(chunks))
+    adapter = model_adapter.build_adapter(OPENAI_ENTRY)
+    events = _collect_adapter(adapter, [], "key-1")
+    thinking = [event for event in events if isinstance(event, AdapterThinkingDelta)]
+    assert [event.text for event in thinking] == ["think ", "hard"]
+    deltas = [event for event in events if isinstance(event, AdapterTextDelta)]
+    assert [event.text for event in deltas] == ["Answer"]
+    done = [event for event in events if isinstance(event, AssistantDone)][0]
+    assert done.message.parts == (
+        ThinkingPart(thinking="think hard", signature=None),
+        TextPart(text="Answer"),
+    )
 
 
 def test_anthropic_history_replays_thinking_and_redacted_thinking_blocks(

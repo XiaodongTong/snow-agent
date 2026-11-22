@@ -395,9 +395,13 @@ snow-agent agent chat --config ./llm/models.yaml --cwd /workspace/repo
 ```
 
 - 与无参数运行 `snow-agent` 打开的是同一 TUI；`--model` 指定起始模型，`--cwd` 指定工具工作区（默认当前目录）。
-- enter 发送当前草稿（全空白草稿不发送）；ctrl+j、终端可上报时的 shift+enter / alt+enter、以及行尾 `\` + enter 插入换行（续行会去掉该反斜杠）。bracketed paste 整体按纯文本插入：粘贴内容含 `/`、换行或代码不会被执行或拆分，发送前不改写原文。回答以 Markdown 流式渲染，逐工具显示开始/成功/失败行，轮次结束汇报新建文件。
+- enter 发送当前草稿（全空白草稿不发送）；ctrl+j、终端可上报时的 shift+enter / alt+enter、以及行尾 `\` + enter 插入换行（续行会去掉该反斜杠）。bracketed paste 整体按纯文本插入：粘贴内容含 `/`、换行或代码不会被执行或拆分，发送前不改写原文。
+- 轮次按真实事件时序聚合为独立轮次块：思考型模型的推理增量实时流入弱化的 thinking 区块（暗色文本 + 左侧引导线，与正文严格隔离；模型未产生思考时不挂载该区块），随后正文流入该请求的 Markdown 区块；转入工具调用后工具活动行挂载在其下，下一请求的思考与正文继续下移，最终答复位于本轮工具调用之后，轮次结束汇报新建文件。
 - esc / ctrl+c 停止运行中的轮次（停止请求幂等，重复按键不退出也不新起轮次）。空闲时 ctrl+c 先清空草稿（up 可召回），空草稿下 2 秒内再次 ctrl+c 才退出；ctrl+d 在空草稿且空闲时退出；`/exit` 与 `/quit` 显式退出。
 - 生成或工具运行期间可继续编辑下一条草稿，enter 将其加入可见的 FIFO 队列依次执行；up 优先取回最近一条排队消息供编辑，取消或失败会暂停队列并保留排队项，显式 enter 继续。
+- 工具活动行默认保持单行（开始 `→ Name`、成功 `→ Name ok`、失败 `→ Name failed (code)`、未完成 `→ Name cancelled`）；鼠标点击或键盘聚焦后按 enter/space 就地展开详情：输入参数 JSON（参数非法时显示原始片段）与结果摘要（成功可见路径、写入字节数、行数/匹配数及 `truncated` 状态与 `note`，失败可见错误码与错误消息）。参数与结果摘要分别按 4096 UTF-8 字节上限裁剪并标注 `…[truncated]`；再次点击/按键收起，展开往返不丢失已记录数据。详情数据全部取自工具结果信封，展示层不读取工作区文件，敏感路径保护不被绕过。
+- ctrl+o 折叠/展开全部已完成轮次（再次 ctrl+o 反向）：收起后每轮仅显示用户消息、紧凑摘要（最终答复单行预览 + 工具调用计数与成败统计，如 `2 tools (2 ok)`；无最终答复时标注 `failed (code)` / `cancelled`）与错误块；鼠标点击摘要或聚焦后 enter/space 可逐轮无损还原全部过程。运行中的轮次始终完整展示。
+- ctrl+t 或 `/view` 切换「只看最终回复」模式：顶栏显示 `view: full` / `view: final-only`。开启后隐藏所有轮次（含运行中的轮次）的思考区块、中间过渡文本与工具活动行及其详情，每轮仅保留用户消息、最终答复、错误块与文件清单；切回后所有过程数据原样恢复。错误块（`error[code]: …` 与 `next: …`）在单轮收起与 Final-only 模式下始终可见；视图切换只改可见性，不改变会话历史，也不影响后续轮次。
 - up/down 在多行或换行输入内先移动光标，到首/末行边界才召回本会话输入历史（回到最新时恢复离开前的草稿）；ctrl+r 搜索历史，结果仅回填输入区。输入区随内容增高，到上限后在内部滚动。
 - 斜杠命令：草稿行首输入 `/` 打开候选菜单（输入过滤、up/down 选择、tab 补全、esc 关闭并保留正文）；`/model`（或 `/model <id>` 直接切换）打开可搜索的按供应商分组（分隔线 + 供应商展示名）模型选择器；所选模型带 `reasoning_options` 时继续弹出思考强度选择器（选项来自配置里的目录数据，按内置翻译模式表与 `thinking_params` 覆盖映射为对应供应商的参数；选「provider default」则不发送任何思考参数），选中后在顶栏显示 `thinking: …`；`/clear` 在空闲时重置可见聊天记录与模型上下文（运行中或排队时要求先停止/撤回）；`/help` 列出命令；未知命令就地提示并保留输入，不发送给模型，行首以 `\` 开头可把 `/xxx` 按正文发送。
 - 会话历史在内部以协议中立的部件化格式维护：空闲时经顶部模型菜单或 `/model` 切换模型（同协议或跨协议）均保留当前对话上下文（用户消息、助手回答与工具往来完整保留；thinking/signature 与 `redacted_thinking` 等推理载荷保留在中立历史中，由目标协议按需回放或忽略），不再清空对话。
@@ -426,6 +430,7 @@ snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna --task 'List 
 
 - `.git/`、`.env`/`*.env` 与当前配置引用的全部密钥文件（含经 symlink 指向者）对遍历跳过、对直接访问返回 `sensitive_path`；models.yaml 本身仅在有条目使用内联 `api_key` 时列入敏感路径（此时条目的 key 路径即指向该文件），纯 `api_key_file` 配置下保护落在各 key 文件上；symlink 逃逸与绝对路径、`..` 一律拒绝。
 - 每轮最多 12 次模型请求，单次响应 180s 超时，单条工具结果 64 KiB（超限截断并带 `truncated` 标记）。
+- 轮次事件流为 TUI 与 `agent run` 共同消费的契约：`ThinkingDelta` 是思考增量的纯展示事件，绝不进入 `reply`、协议中立历史与日志；`ToolCallStarted` / `ToolCallFinished` 携带已解析参数（非法参数时为原始片段 `raw_args`）与模型实际收到的结果信封（`result`），TUI 直接用它渲染调用详情，不经工作区回读。
 - 协议路由：`openai` 经官方 `openai` SDK 流式 POST `<base_url>/chat/completions`（请求体 `model` 为配置的模型 id，重试关闭；思考强度由 `core/thinking_mappings.yaml` 内置翻译模式表与 `models.yaml` 的 `thinking_params` 用户覆盖数据化翻译——内置映射覆盖 zhipu/zai 与 deepseek 的 `thinking:{type:enabled|disabled}` + `reasoning_effort`、minimax 的 `thinking:{type:adaptive|disabled}` + `reasoning_effort`、alibaba/qwen 的 `enable_thinking` + `thinking_budget`、kimi/moonshot 的仅 `reasoning_effort` 以及 openrouter/openai 的直通 `passthrough`；未选择且 `gpt-6-luna` 携带工具时保留 `reasoning_effort=none` 兼容行为）；`anthropic` 经官方 `anthropic` SDK（共用 `httpx2` 栈）流式传输 `<base_url>/v1/messages`（自动归一化末尾 `/v1` 避免重复，支持 `headers` 覆盖请求头；思考强度映射为 `thinking` 体参数，预算封顶 16384 以低于 `max_tokens`），`thinking` 块（含 `signature`）与 `redacted_thinking` 块在中立会话历史中原样保留并在 Anthropic 轮次间回放。
 - 失败或取消的轮次把会话历史恢复到轮前快照：下一轮从干净状态开始，已执行的 Write 永不回放；取消在流块间、工具执行前与批间生效（取消时先撤销挂起的流读取任务再关闭流），一轮运行中再次提交返回 `turn_in_progress`。工具调用抛出意外异常时本轮以 `tool_execution_failed` 终止并同样恢复历史。
 

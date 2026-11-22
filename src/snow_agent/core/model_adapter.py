@@ -4,6 +4,8 @@ Converts between one selected :class:`ModelEntry` (its provider protocol,
 base URL and upstream model id) and a neutral agent-loop event stream:
 
 - :class:`TextDelta` - an incremental chunk of assistant text.
+- :class:`ThinkingDelta` - an incremental chunk of model reasoning, mirrored
+  for display only (the reply and neutral history never include it).
 - :class:`ToolCall` - one complete tool call with JSON-parsed arguments.
 - :class:`ToolCallInvalid` - a tool call whose argument JSON did not parse;
   the loop pairs an ``invalid_params`` error result with its call id.
@@ -88,6 +90,19 @@ _CACHED_THINKING_MAPPINGS: dict[str, Any] | None = None
 @dataclass(frozen=True)
 class TextDelta:
     """One incremental chunk of assistant answer text."""
+
+    text: str
+
+
+@dataclass(frozen=True)
+class ThinkingDelta:
+    """One incremental chunk of model reasoning, streamed beside the answer.
+
+    Display-only event: the accumulated reasoning is separately assembled
+    into the assistant message's :class:`ThinkingPart` (and signature /
+    redacted blocks), so the reply text and the neutral history are never
+    extended by these deltas.
+    """
 
     text: str
 
@@ -838,7 +853,9 @@ class ModelAdapter:
         api_key: str,
         *,
         thinking: ThinkingChoice | None = None,
-    ) -> AsyncIterator[TextDelta | ToolCall | ToolCallInvalid | AssistantDone | StreamDone]:
+    ) -> AsyncIterator[
+        TextDelta | ThinkingDelta | ToolCall | ToolCallInvalid | AssistantDone | StreamDone
+    ]:
         """Run one model response; yields neutral events, raises SnowError."""
         raise NotImplementedError
 
@@ -908,7 +925,9 @@ class OpenAIModelAdapter(ModelAdapter):
         api_key: str,
         *,
         thinking: ThinkingChoice | None = None,
-    ) -> AsyncIterator[TextDelta | ToolCall | ToolCallInvalid | AssistantDone | StreamDone]:
+    ) -> AsyncIterator[
+        TextDelta | ThinkingDelta | ToolCall | ToolCallInvalid | AssistantDone | StreamDone
+    ]:
         tool_schemas = _openai_tools(tools)
         request_kwargs: dict[str, Any] = {
             "model": self._entry.model,
@@ -951,6 +970,9 @@ class OpenAIModelAdapter(ModelAdapter):
                 )
                 if isinstance(reasoning_chunk, str) and reasoning_chunk:
                     reasoning_parts.append(reasoning_chunk)
+                    # Display-only: the ThinkingPart below is assembled from
+                    # reasoning_parts, so the reply text stays separate.
+                    yield ThinkingDelta(reasoning_chunk)
                 content = getattr(delta, "content", None) if delta is not None else None
                 if isinstance(content, str) and content:
                     text_parts.append(content)
@@ -1188,7 +1210,9 @@ class AnthropicModelAdapter(ModelAdapter):
         api_key: str,
         *,
         thinking: ThinkingChoice | None = None,
-    ) -> AsyncIterator[TextDelta | ToolCall | ToolCallInvalid | AssistantDone | StreamDone]:
+    ) -> AsyncIterator[
+        TextDelta | ThinkingDelta | ToolCall | ToolCallInvalid | AssistantDone | StreamDone
+    ]:
         from anthropic.lib.streaming._messages import accumulate_event
         from anthropic.types.parsed_message import ParsedMessage
 
@@ -1270,6 +1294,18 @@ class AnthropicModelAdapter(ModelAdapter):
                         )
                         if isinstance(text, str) and text:
                             yield TextDelta(text)
+                    elif delta_type == "thinking_delta":
+                        thinking = getattr(delta, "thinking", None)
+                        # accumulate_event keeps assembling the thinking block
+                        # (text and later signature) exactly as before; the
+                        # yield only mirrors the delta for display.
+                        snapshot = accumulate_event(
+                            event=event,
+                            current_snapshot=snapshot,
+                            json_bufs=json_bufs,
+                        )
+                        if isinstance(thinking, str) and thinking:
+                            yield ThinkingDelta(thinking)
                     elif delta_type == "input_json_delta":
                         partial = getattr(delta, "partial_json", None)
                         if isinstance(partial, str):
