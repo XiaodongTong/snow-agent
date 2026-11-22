@@ -323,16 +323,29 @@ def list_delegations(
     cwd: str | None = None,
     limit: int | None = None,
     cursor: str | None = None,
-    archived: bool = False,
+    view: str = "queue",
 ) -> dict[str, Any]:
-    """One page of tasks; the pagination object travels end to end."""
+    """One page of one task list view (queue or history)."""
     result = remote_call(
         host,
         "list",
-        {"cwd": cwd, "limit": limit, "cursor": cursor, "archived": archived},
+        {"cwd": cwd, "limit": limit, "cursor": cursor, "type": view},
     )
+    if result.get("type") != view:
+        # An executor predating the queue/history split answers with the old
+        # mixed newest-first list; neither view would match the request.
+        raise SnowError(
+            "executor_list_type_unsupported",
+            f"The execution device's snow-agent predates the queue/history"
+            " split and cannot serve this list view.",
+            next_steps=(
+                "Upgrade snow-agent on the execution device ('snow-agent upgrade')"
+                " and restart its daemon, then list again.",
+            ),
+        )
     if "pagination" not in result:  # an older executor without pagination
         result = {
+            **result,
             "tasks": result.get("tasks", []),
             "pagination": {"limit": limit or 10, "has_more": False, "next_cursor": None},
         }

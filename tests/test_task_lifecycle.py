@@ -192,7 +192,7 @@ def test_started_at_marks_first_execution_and_survives_retries(
     # both survive into the list and show views
     view = delegation.show_task(task_id, store=store)
     assert view["started_at"] == first and view["terminal_at"] == end
-    listed = delegation.list_tasks(store=store)["tasks"][0]
+    listed = delegation.list_tasks(view="history", store=store)["tasks"][0]
     assert listed["started_at"] == first and listed["terminal_at"] == end
 
 
@@ -256,8 +256,11 @@ def test_archive_keeps_started_at_and_source_path(snow_config: Path, tmp_path: P
     assert view["started_at"] == manifest["started_at"]
     assert view["terminal_at"] == manifest["terminal_at"]
     assert view["source_path"] == "./plans/A.md"
-    # the archived listing rows carry them too
-    page = delegation.list_tasks(archived=True, store=store)
+    # the archived history rows carry them too (oldest seq = last page)
+    page = delegation.list_tasks(view="history", limit=20, store=store)
+    page = delegation.list_tasks(
+        view="history", limit=20, cursor=page["pagination"]["next_cursor"], store=store
+    )
     row = next(t for t in page["tasks"] if t["task_id"] == task_id)
     assert row["started_at"] == manifest["started_at"]
     assert row["terminal_at"] == manifest["terminal_at"]
@@ -407,21 +410,26 @@ def test_pagination_default_limit_and_traversal(snow_config: Path, tmp_path: Pat
     store = TaskStore()
     store.init()
     repo = make_repo(tmp_path / "repo")
-    seed_page(store, repo, 13, "page")
+    for task in seed_page(store, repo, 13, "page"):
+        _finish(store, task["task_id"])
 
-    first = delegation.list_tasks(store=store)
+    first = delegation.list_tasks(view="history", store=store)
     assert first["pagination"]["limit"] == 10
     assert first["pagination"]["has_more"] is True
     assert first["pagination"]["next_cursor"]
     assert [t["seq"] for t in first["tasks"]] == list(range(13, 3, -1))  # newest first
-    second = delegation.list_tasks(store=store, cursor=first["pagination"]["next_cursor"])
+    second = delegation.list_tasks(
+        view="history", cursor=first["pagination"]["next_cursor"], store=store
+    )
     assert second["pagination"]["has_more"] is False
     assert second["pagination"]["next_cursor"] is None
     assert [t["seq"] for t in second["tasks"]] == [3, 2, 1]
 
     # a new submission does not squeeze into an ongoing traversal
     fresh = submit(store, repo, "page-new")
-    third = delegation.list_tasks(store=store, cursor=first["pagination"]["next_cursor"])
+    third = delegation.list_tasks(
+        view="history", cursor=first["pagination"]["next_cursor"], store=store
+    )
     assert fresh["seq"] not in [t["seq"] for t in third["tasks"]]
     assert [t["seq"] for t in third["tasks"]] == [3, 2, 1]
 
@@ -443,19 +451,88 @@ def test_pagination_limit_bounds_and_cursor_validation(
     with pytest.raises(SnowError) as err:
         delegation.list_tasks(cursor="not-a-cursor", store=store)
     assert err.value.code == "invalid_cursor"
-    # cursor/filter mismatch is rejected
+    with pytest.raises(SnowError) as err:
+        delegation.list_tasks(view="bogus", store=store)
+    assert err.value.code == "invalid_option_value"
+    # cursor/view mismatch is rejected
     seed_page(store, repo, 13, "bounds-more")
-    first = delegation.list_tasks(store=store)
+    first = delegation.list_tasks(store=store)  # the default queue view
     assert first["pagination"]["next_cursor"]
     with pytest.raises(SnowError) as err:
         delegation.list_tasks(
-            cursor=first["pagination"]["next_cursor"], archived=True, store=store
+            cursor=first["pagination"]["next_cursor"], view="history", store=store
         )
     assert err.value.code == "invalid_cursor"
     # an empty page is a valid page, not "no tasks exist"
     result = delegation.list_tasks(cwd=str(tmp_path), store=store)
     assert result["tasks"] == []
     assert result["pagination"]["has_more"] is False
+
+
+def test_queue_view_orders_by_execution_and_pages_by_position(
+    snow_config: Path, tmp_path: Path
+) -> None:
+    store = TaskStore()
+    store.init()
+    repo = make_repo(tmp_path / "repo")
+    a = submit(store, repo, "q-a")["task_id"]
+    b = submit(store, repo, "q-b")["task_id"]
+    c = submit(store, repo, "q-c")["task_id"]
+    store.claim_task(a, 4321, "recycled-pid")  # running
+    store.set_blocked(b, "probe")  # blocked mid-recovery, keeps its slot
+    assert delegation.pause_task(c, store=store)["state"] == "paused"  # holds no slot
+    d = submit(store, repo, "q-d")["task_id"]  # queued behind
+
+    # whoever runs first is listed first; the paused task lines up last
+    assert [t["task_id"] for t in delegation.list_tasks(store=store)["tasks"]] == [
+        a, b, d, c,
+    ]
+    # terminal tasks never appear in the queue view
+    done = submit(store, repo, "q-done")["task_id"]
+    _finish(store, done)
+    ids = [t["task_id"] for t in delegation.list_tasks(store=store)["tasks"]]
+    assert done not in ids and ids == [a, b, d, c]
+
+    # pages walk the live order by position
+    first = delegation.list_tasks(limit=2, store=store)
+    assert [t["task_id"] for t in first["tasks"]] == [a, b]
+    second = delegation.list_tasks(
+        limit=2, cursor=first["pagination"]["next_cursor"], store=store
+    )
+    assert [t["task_id"] for t in second["tasks"]] == [d, c]
+    assert second["pagination"]["has_more"] is False
+
+
+def test_history_view_merges_hot_store_and_archive(
+    snow_config: Path, tmp_path: Path
+) -> None:
+    store = TaskStore()
+    store.init()
+    repo = make_repo(tmp_path / "repo")
+    for i in range(23):
+        _finish(store, submit(store, repo, f"h-{i}")["task_id"])
+    task_archive.maintain_retention(store)  # 20 terminal stay hot, 3 oldest archived
+
+    first = delegation.list_tasks(view="history", limit=10, store=store)
+    assert [t["seq"] for t in first["tasks"]] == list(range(23, 13, -1))
+    assert all(t.get("archived") is None for t in first["tasks"])  # hot rows unmarked
+    second = delegation.list_tasks(
+        view="history", limit=10, cursor=first["pagination"]["next_cursor"], store=store
+    )
+    assert [t["seq"] for t in second["tasks"]] == list(range(13, 3, -1))
+    third = delegation.list_tasks(
+        view="history", limit=10, cursor=second["pagination"]["next_cursor"], store=store
+    )
+    assert [t["seq"] for t in third["tasks"]] == [3, 2, 1]
+    assert [t.get("archived") for t in third["tasks"]] == [True, True, True]
+    assert third["pagination"]["has_more"] is False
+
+    # an active submission stays out of the history traversal
+    live = submit(store, repo, "h-live")
+    follow = delegation.list_tasks(
+        view="history", cursor=second["pagination"]["next_cursor"], store=store
+    )
+    assert live["task_id"] not in [t["task_id"] for t in follow["tasks"]]
 
 
 def test_pagination_sql_is_bounded(snow_config: Path, tmp_path: Path) -> None:
@@ -536,9 +613,13 @@ def test_archived_show_cancel_delete_and_idempotency(
         delegation.resume_task(task_id, store=store)
     assert err.value.code == "invalid_task_state"
 
-    # the archived list is paged from the index
-    listing = delegation.list_tasks(archived=True, store=store)
-    assert listing["tasks"][0]["archived"] is True
+    # the history view pages across the hot rows and the archive index
+    listing = delegation.list_tasks(view="history", limit=20, store=store)
+    assert listing["tasks"][0].get("archived") is None  # newest rows are hot
+    tail = delegation.list_tasks(
+        view="history", limit=20, cursor=listing["pagination"]["next_cursor"], store=store
+    )
+    assert tail["tasks"] and tail["tasks"][0]["archived"] is True
 
     # the original idempotency key returns the archived result, never re-runs
     again = submit(store, repo, "arch-key", plan="the archived plan")
@@ -597,7 +678,7 @@ def test_archive_excludes_sockets_and_rebuilds_index(snow_config: Path, tmp_path
     assert [entry["task_id"] for entry in rebuilt] == [
         entry["task_id"] for entry in task_archive.page_archived(store, limit=50)
     ]
-    listing = delegation.list_tasks(archived=True, store=store)
+    listing = delegation.list_tasks(view="history", store=store)
     assert listing["tasks"]
 
 

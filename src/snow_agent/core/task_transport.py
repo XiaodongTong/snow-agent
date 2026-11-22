@@ -75,10 +75,14 @@ def local_dispatch(op: str, params: dict[str, Any]) -> dict[str, Any]:
             cwd=params.get("cwd"),
             limit=params.get("limit"),
             cursor=params.get("cursor"),
-            archived=bool(params.get("archived")),
+            view=params.get("type") or "queue",
             store=store,
         )
-        return {"tasks": result["tasks"], "pagination": result["pagination"]}
+        return {
+            "tasks": result["tasks"],
+            "pagination": result["pagination"],
+            "type": result["type"],
+        }
     if op == "show":
         return delegation.show_task(params["task_id"], store=store)
     if op == "cancel":

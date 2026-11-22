@@ -927,8 +927,8 @@ def test_cli_task_list_pagination_text_and_json(
     follow = json.loads(capsys.readouterr().out)
     assert len(follow["tasks"]) == 1
     assert follow["pagination"]["has_more"] is False
-    # a cursor cannot be replayed under a different filter
-    assert run_cli(["task", "list", "--cursor", cursor, "--archived"]) == 1
+    # a cursor cannot be replayed under a different view
+    assert run_cli(["task", "list", "--cursor", cursor, "--type", "history"]) == 1
     assert "invalid_cursor" in capsys.readouterr().err
 
     # invalid limits and cursors are structured parameter errors
@@ -994,13 +994,16 @@ def test_cli_task_list_rows_ordinals_times_and_plan(
     assert "start: --" in inline_line and "end: --" in inline_line
     assert "plan: --" in inline_line  # inline submissions show the placeholder
 
-    # terminal: the end appears and the start is untouched
+    # terminal: the end appears in the history view and the start is untouched
     store.mark_terminal(file_task, "completed")
-    assert run_cli(["task", "list", "--cwd", str(repo)]) == 0
+    assert run_cli(["task", "list", "--cwd", str(repo), "--type", "history"]) == 0
     done_line = next(ln for ln in capsys.readouterr().out.splitlines()
                      if file_task in ln)
     assert re.search(r"end: \d{2}-\d{2}/\d{2}:\d{2}", done_line)
     assert started_line.split("start: ")[1][:11] in done_line  # start kept
+    # the completed task left the queue view
+    assert run_cli(["task", "list", "--cwd", str(repo)]) == 0
+    assert file_task not in capsys.readouterr().out
 
     # show text: plan path and times for both kinds of submission
     assert run_cli(["task", "show", file_task]) == 0
@@ -1035,7 +1038,46 @@ def test_cli_task_list_ordinal_restarts_per_page(
     assert [ln.split(".", 1)[0].strip() for ln in text.splitlines() if ". t-" in ln] == ["1"]
 
 
-def test_cli_archived_list_and_show_render(
+def test_cli_task_list_view_headers_and_type_errors(
+    snow_config: Path, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    repo = make_repo(tmp_path / "repo")
+    store = TaskStore()
+    store.init()
+    delegation.submit_task(
+        cwd=str(repo), agent="codex", input_text="plan",
+        idempotency_key="view-head", store=store,
+    )
+    assert run_cli(["task", "list", "--cwd", str(repo)]) == 0
+    assert "Queue (execution order, 1 shown):" in capsys.readouterr().out
+    assert run_cli(["task", "list", "--type", "history", "--cwd", str(repo)]) == 0
+    out = capsys.readouterr().out
+    assert "No tasks on this page." in out  # empty pages print hints, no header
+    assert "next: snow-agent task list for the execution queue" in out
+    assert run_cli(["task", "list", "--type", "bogus"]) == 1
+    assert "invalid_option_value" in capsys.readouterr().err
+
+
+def test_list_detects_an_executor_that_predates_the_split(
+    monkeypatch: pytest.MonkeyPatch, snow_config: Path
+) -> None:
+    """A pre-split executor ignores --type and answers without the marker."""
+    from snow_agent.core import services
+
+    def fake_remote_call(host, op, params):
+        assert op == "list" and params["type"] == "queue"
+        return {  # an older executor: the old mixed list, no type marker
+            "tasks": [],
+            "pagination": {"limit": 10, "has_more": False, "next_cursor": None},
+        }
+
+    monkeypatch.setattr(services, "remote_call", fake_remote_call)
+    with pytest.raises(SnowError) as err:
+        services.list_delegations()
+    assert err.value.code == "executor_list_type_unsupported"
+
+
+def test_cli_history_list_and_show_render(
     snow_config: Path, tmp_path: Path, capsys: pytest.CaptureFixture
 ) -> None:
     repo = make_repo(tmp_path / "repo")
@@ -1055,7 +1097,17 @@ def test_cli_archived_list_and_show_render(
         store.mark_terminal(fill, "completed")
     task_archive.maintain_retention(store)
 
-    assert run_cli(["task", "list", "--archived", "--cwd", str(repo)]) == 0
+    # history merges the hot terminal rows and the archive, newest first:
+    # the archived task (oldest seq) is the last page with --limit 20
+    assert run_cli(
+        ["task", "list", "--type", "history", "--cwd", str(repo), "--limit", "20", "--json"]
+    ) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert len(first["tasks"]) == 20  # the hot rows fill page one
+    cursor = first["pagination"]["next_cursor"]
+    assert run_cli(
+        ["task", "list", "--type", "history", "--cwd", str(repo), "--cursor", cursor]
+    ) == 0
     text = capsys.readouterr().out
     line = next(ln for ln in text.splitlines() if task_id in ln)
     assert line.split(".", 1)[0].strip() == "1"  # archived rows are ordinal-numbered too

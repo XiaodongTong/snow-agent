@@ -553,12 +553,13 @@ def _format_task_plan(task: dict) -> str:
 def _cmd_task_list(parsed: ParsedInvocation) -> int:
     limit_raw = parsed.options.get("--limit")
     limit = _task_limit_value(limit_raw)
+    view = str(parsed.options.get("--type", "queue"))
     result = services.list_delegations(
         host=str(parsed.options.get("--host", "local")),
         cwd=parsed.options.get("--cwd"),
         limit=limit,
         cursor=parsed.options.get("--cursor"),
-        archived=bool(parsed.options.get("--archived")),
+        view=view,
     )
     if parsed.options.get("--json"):
         emit_json(success_envelope(result))
@@ -568,10 +569,13 @@ def _cmd_task_list(parsed: ParsedInvocation) -> int:
     if not tasks:
         print("No tasks on this page.")
         print("  next: snow-agent delegate submit --cwd PATH --agent AGENT --file PLAN.md")
-        print("  next: snow-agent task list --archived for finished history")
+        if view == "history":
+            print("  next: snow-agent task list for the execution queue")
+        else:
+            print("  next: snow-agent task list --type history for finished history")
         return 0
-    scope = "archived tasks" if parsed.options.get("--archived") else "tasks"
-    print(f"{scope.capitalize()} (newest first, {len(tasks)} shown):")
+    header = "History (newest first" if view == "history" else "Queue (execution order"
+    print(f"{header}, {len(tasks)} shown):")
     for position, task in enumerate(tasks, start=1):
         # The ordinal is display-only: it counts this page's output order and
         # is regenerated on every listing; the task id stays the identity.
@@ -580,17 +584,10 @@ def _cmd_task_list(parsed: ParsedInvocation) -> int:
             f"  end: {_format_task_time(task.get('terminal_at'))}"
         )
         plan = f"  plan: {_format_task_plan(task)}"
-        if task.get("archived"):
-            print(
-                f"  {position}. {task['task_id']}  {task['state']}/{task['stage']}"
-                f"{times}  agent: {task['agent']}  [archived]{plan}"
-            )
-            continue
-        blocked = f"  blocked_by: {task['blocked_by']}" if task.get("blocked_by") else ""
+        archived = "  [archived]" if task.get("archived") else ""
         print(
             f"  {position}. {task['task_id']}  {task['state']}/{task['stage']}"
-            f"{times}  pos: {task.get('queue_position')}  agent: {task['agent']}"
-            f"{blocked}{plan}"
+            f"{times}  agent: {task['agent']}{archived}{plan}"
         )
     if pagination.get("next_cursor"):
         command = _next_list_command(parsed, pagination["next_cursor"])
@@ -618,8 +615,8 @@ def _next_list_command(parsed: ParsedInvocation, cursor: str) -> str:
         words += ["--cwd", str(parsed.options["--cwd"])]
     if parsed.options.get("--host", "local") != "local":
         words += ["--host", str(parsed.options["--host"])]
-    if parsed.options.get("--archived"):
-        words.append("--archived")
+    if parsed.options.get("--type", "queue") != "queue":
+        words += ["--type", str(parsed.options["--type"])]
     return " ".join(words)
 
 

@@ -240,7 +240,7 @@ def test_two_device_pairing_and_delegation(
     assert json.loads(gone.stdout)["error"]["code"] == "daemon_unreachable"
 
     assert callee.run_json("daemon", "start", "--port", str(port))["started"] is True
-    tasks = caller.run_json("task", "list", "--host", "main")
+    tasks = caller.run_json("task", "list", "--host", "main", "--type", "history")
     assert any(t["task_id"] == task_id for t in tasks["tasks"])
 
     # Unpair on the callee: the very next call from B is rejected.
