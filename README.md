@@ -76,16 +76,17 @@ snow-agent delegate targets                        # 查看本机可用的 Agent
 
 提交开发方案给编码 Agent（以 Codex 为例）：
 ```bash
-snow-agent delegate submit --cwd /path/to/repo --agent codex --file ./plans/feat.md
+snow-agent delegate submit --cwd /path/to/repo --agent codex \
+  --title '高度提炼的需求标题' --file ./plans/feat.md
 snow-agent task show <task_id>                     # 查询执行阶段、验证结果与提交状态
 ```
-提交后即可关闭终端，后台守护进程接管排队与执行；默认 `coding` 在启动前若发现工作区已有未提交改动（如新写的方案文档）会先让 Agent 提交，并在任务完成且验证通过后自动受控提交 Git。只想把提示词交给 Agent、不要求干净工作区也不创建提交时，加 `--workflow free`（六个已交付目标相同）。使用 `snow-agent task list/cancel/pause/delete/resume` 可随时查看和管理任务：失败自动有限重试（3 次执行后暂停释放队列），列表分页展示并自动归档更早的终态历史（`task list --archived` 查看）。
+提交后即可关闭终端，后台守护进程接管排队与执行；默认 `coding` 在启动前若发现工作区已有未提交改动（如新写的方案文档）会先让 Agent 提交，并在任务完成且验证通过后自动受控提交 Git。只想把提示词交给 Agent、不要求干净工作区也不创建提交时，加 `--workflow free`（六个已交付目标相同）。使用 `snow-agent task list/cancel/pause/delete/resume` 可随时查看和管理任务：失败自动有限重试（3 次执行后暂停释放队列），列表按执行队列与终态历史两个视图分页展示，更早的终态历史自动归档并经 `task list --type history` 查看。
 
 需要固定某次任务的模型时，先查目录再随任务指定（不指定则沿用各 Agent 自己的当前模型；ZCode 始终由账号套餐固定）：
 ```bash
 snow-agent delegate models --agent codex           # 查供应商、模型与思考强度目录
 snow-agent delegate submit --cwd /path/to/repo --agent codex \
-  --model gpt-6.1-sol --reasoning high --file ./plans/feat.md
+  --model gpt-6.1-sol --reasoning high --title '高度提炼的需求标题' --file ./plans/feat.md
 ```
 
 ### 2. 辅助能力：局域网配对委派与常用命令
@@ -98,7 +99,7 @@ snow-agent daemon start --port 8801                 # 输出 http://<ip>:8801 �
 再在**调用方**发起配对，并按提示到被调用方本机浏览器打开链接确认：
 ```bash
 snow-agent host pair http://192.168.1.10:8801 main  # 阻塞等待被调用方确认
-snow-agent delegate submit --host main --cwd /path/to/repo --agent codex --file ./plans/feat.md
+snow-agent delegate submit --host main --cwd /path/to/repo --agent codex --title '高度提炼的需求标题' --file ./plans/feat.md
 snow-agent task list --host main                    # 查询、取消与恢复同样支持 --host
 snow-agent host paired                              # 被调用方查看已配对设备
 snow-agent host unpair main                         # 被调用方解除配对，立即生效

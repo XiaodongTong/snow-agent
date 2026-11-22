@@ -8,6 +8,7 @@ exit 2. In ``--json`` mode stdout carries exactly one result object.
 
 from __future__ import annotations
 
+import os
 import sys
 from datetime import datetime, timezone
 
@@ -356,6 +357,7 @@ def _cmd_delegate_submit(parsed: ParsedInvocation) -> int:
         agent=str(parsed.options["--agent"]),
         file=parsed.options.get("--file"),
         task=parsed.options.get("--task"),
+        title=parsed.options.get("--title"),
         host=str(parsed.options.get("--host", "local")),
         workflow=parsed.options.get("--workflow"),
         idempotency_key=parsed.options.get("--idempotency-key"),
@@ -369,6 +371,8 @@ def _cmd_delegate_submit(parsed: ParsedInvocation) -> int:
         return 0
     print(f"Task {result['task_id']} submitted ({result['state']}, queue position"
           f" {result.get('queue_position')}).")
+    if result.get("title"):
+        print(f"  title: {result['title']}")
     print(f"  project: {result['project']}")
     selection = result.get("model_selection_request")
     if selection:
@@ -550,6 +554,143 @@ def _format_task_plan(task: dict) -> str:
     return task.get("source_path") or _DISPLAY_PLACEHOLDER
 
 
+# ---- task list card rendering ---------------------------------------------------
+
+
+# Restrained semantic colors for the status symbol and the 【...】 label.
+_STATE_PALETTE = {
+    "completed": "green",
+    "running": "cyan",
+    "queued": "blue",
+    "paused": "yellow",
+    "unknown": "yellow",
+    "blocked": "red",
+    "cancelled": "red",
+}
+
+
+def _task_list_palette() -> dict[str, str]:
+    """SGR prefixes for the card renderer, empty when colors are off.
+
+    Colors need an interactive stdout and no NO_COLOR override; piped,
+    redirected or captured output stays plain text.
+    """
+    if not _stdout_is_tty() or os.environ.get("NO_COLOR", "") != "":
+        return {}
+    return {
+        "reset": "\x1b[0m",
+        "bold": "\x1b[1m",
+        "dim": "\x1b[2m",
+        "green": "\x1b[32m",
+        "yellow": "\x1b[33m",
+        "blue": "\x1b[34m",
+        "cyan": "\x1b[36m",
+        "red": "\x1b[31m",
+    }
+
+
+def _paint(palette: dict[str, str], key: str, text: str) -> str:
+    """Wrap text in one SGR style; plain passthrough when colors are off."""
+    if not palette:
+        return text
+    return palette[key] + text + palette["reset"]
+
+
+def _task_status_marker(task: dict) -> tuple[str, str]:
+    """(symbol, 【label】) per state; the labels that carry no information drop it."""
+    state = task.get("state") or "unknown"
+    stage = task.get("stage") or ""
+    if state == "completed":
+        return "✓", "completed"
+    if state == "queued":
+        if stage == "preflight" and not task.get("started_at"):
+            return "○", "queued"
+        return "○", f"queued/{stage}"
+    if state == "running":
+        return "●", f"running/{stage}"
+    if state == "paused":
+        return "‖", f"paused/{stage}"
+    if state == "blocked":
+        return "!", f"blocked/{stage}"
+    if state == "cancelled":
+        return "✕", f"cancelled/{stage}"
+    return "?", f"unknown/{stage}"
+
+
+def _task_local_moment(value: str | None) -> datetime | None:
+    """The local wall-clock moment for a stored UTC timestamp, or None."""
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)  # the store records UTC
+    return moment.astimezone()
+
+
+def _format_task_duration(seconds: int) -> str:
+    """Monotonic coarse duration: <1m, Nm, Xh or XhYm (no zero minutes)."""
+    if seconds < 60:
+        return "<1m"
+    minutes = seconds // 60
+    if minutes < 60:
+        return f"{minutes}m"
+    hours, rest = divmod(minutes, 60)
+    return f"{hours}h" if rest == 0 else f"{hours}h{rest}m"
+
+
+def _task_time_window(task: dict) -> str:
+    """Compact local-time interval for one card's second line."""
+    started = _task_local_moment(task.get("started_at"))
+    terminal = _task_local_moment(task.get("terminal_at"))
+    if started is not None and terminal is not None:
+        end = terminal.strftime("%H:%M") if started.date() == terminal.date() else (
+            terminal.strftime("%m-%d %H:%M")
+        )
+        window = f"{started.strftime('%m-%d %H:%M')} → {end}"
+        if terminal >= started:
+            window += f" ({_format_task_duration(int((terminal - started).total_seconds()))})"
+        return window
+    if started is not None:
+        suffix = "..." if task.get("state") == "running" else "--"
+        return f"{started.strftime('%m-%d %H:%M')} → {suffix}"
+    if terminal is not None:
+        return f"-- → {terminal.strftime('%m-%d %H:%M')}"
+    return _DISPLAY_PLACEHOLDER
+
+
+def _task_card_lines(task: dict, position: int, palette: dict[str, str]) -> list[str]:
+    """The two-or-three line card for one task (plain text when colors are off).
+
+    Line 1: right-aligned page ordinal, state symbol, title, 【status】.
+    Line 2: task id and agent at fixed widths, then the time window.
+    Line 3: the plan path, only when the task carries one.
+    """
+    symbol, label = _task_status_marker(task)
+    state_color = _STATE_PALETTE.get(task.get("state") or "unknown", "blue")
+    title = task.get("title")
+    title_text = title if title else "(no title)"
+    head = (
+        f"{_paint(palette, 'dim', f' {position:>2}. ')}"
+        f"{_paint(palette, state_color, symbol)}"
+        f"  {_paint(palette, 'bold' if title else 'dim', title_text)}"
+        f"{_paint(palette, 'dim', '  -  ')}"
+        f"{_paint(palette, state_color, f'【{label}】')}"
+    )
+    archived_suffix = "  [archived]" if task.get("archived") else ""
+    meta = (
+        f"     {task['task_id']:<18}  {(task.get('agent') or '--'):<11}"
+        f"  {_task_time_window(task)}{archived_suffix}"
+    )
+    lines = [head, _paint(palette, "dim", meta)]
+    source_path = task.get("source_path")
+    if source_path:
+        lines.append(f"     {_paint(palette, 'dim', 'plan:')} {source_path}")
+    return lines
+
+
 def _cmd_task_list(parsed: ParsedInvocation) -> int:
     limit_raw = parsed.options.get("--limit")
     limit = _task_limit_value(limit_raw)
@@ -576,22 +717,18 @@ def _cmd_task_list(parsed: ParsedInvocation) -> int:
         return 0
     header = "History (newest first" if view == "history" else "Queue (execution order"
     print(f"{header}, {len(tasks)} shown):")
+    # Cards separate with one blank line: header/card, card/card, card/next.
+    palette = _task_list_palette()
     for position, task in enumerate(tasks, start=1):
         # The ordinal is display-only: it counts this page's output order and
         # is regenerated on every listing; the task id stays the identity.
-        times = (
-            f"  start: {_format_task_time(task.get('started_at'))}"
-            f"  end: {_format_task_time(task.get('terminal_at'))}"
-        )
-        plan = f"  plan: {_format_task_plan(task)}"
-        archived = "  [archived]" if task.get("archived") else ""
-        print(
-            f"  {position}. {task['task_id']}  {task['state']}/{task['stage']}"
-            f"{times}  agent: {task['agent']}{archived}{plan}"
-        )
+        print()
+        for line in _task_card_lines(task, position, palette):
+            print(line)
     if pagination.get("next_cursor"):
         command = _next_list_command(parsed, pagination["next_cursor"])
-        print(f"  next: {command}")
+        print()
+        print(f"next: {command}")
     return 0
 
 
@@ -628,6 +765,7 @@ def _cmd_task_show(parsed: ParsedInvocation) -> int:
         emit_json(success_envelope({"task": task}))
         return 0
     print(f"task: {task['task_id']}")
+    print(f"title: {task.get('title') or '--'}")
     print(f"project: {task['project']}")
     print(f"agent: {task['agent']}  workflow: {task['workflow']}")
     print(f"state: {task['state']}  stage: {task['stage']}")

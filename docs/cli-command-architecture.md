@@ -253,7 +253,7 @@ snow-agent task report t-0000000000000000 --stage implemented --evidence-file /a
 snow-agent task report t-0000000000000000 --stage committed --evidence-file /absolute/task-dir/products/committed.json
 ```
 
-`task` 管理一次持久执行实例，当前服务于委派闭环（见第 11 节）；异步 exec/command、Job 和未来 Agent 后续按同一任务语义接入。`list` 展示项目内任务顺序及阻塞关系；`show` 统一提供阶段、验证结论、提交哈希、失败原因、下一步建议和原生 Agent 会话引用（`session.native_viewer` 按目标给出查看指引：codex 为 `codex resume <session-id>`、opencode 为 `opencode export <session-id>`、claude-code 为 `claude --resume <session-id>`，antigravity 指引查看执行设备 `~/.gemini/antigravity-cli/conversations/` 目录，zcode 为 `node <zcode.cjs> --resume <session-id>` 并提示会话数据在执行设备 `~/.zcode/cli/db/db.sqlite` 与 `~/.zcode/cli/log/` JSONL）。外部流程轮询 `show --json` 获取进度与最终结论；完整对话通过原生 Agent 查看。
+`task` 管理一次持久执行实例，当前服务于委派闭环（见第 11 节）；异步 exec/command、Job 和未来 Agent 后续按同一任务语义接入。`list` 展示项目内任务顺序及阻塞关系（文本输出为人类优先的双行卡片：首行右对齐序号 + 状态符号 + 标题 + `【状态/阶段】`，次行定宽对齐任务 ID、agent 与本地时间区间，有方案路径时第三行 `plan:`；标题来自提交时的 `--title`，缺失显示 `(no title)`）；`show` 统一提供标题、阶段、验证结论、提交哈希、失败原因、下一步建议和原生 Agent 会话引用（`session.native_viewer` 按目标给出查看指引：codex 为 `codex resume <session-id>`、opencode 为 `opencode export <session-id>`、claude-code 为 `claude --resume <session-id>`，antigravity 指引查看执行设备 `~/.gemini/antigravity-cli/conversations/` 目录，zcode 为 `node <zcode.cjs> --resume <session-id>` 并提示会话数据在执行设备 `~/.zcode/cli/db/db.sqlite` 与 `~/.zcode/cli/log/` JSONL）。外部流程轮询 `show --json` 获取进度与最终结论；完整对话通过原生 Agent 查看。
 
 状态为 queued/running/paused/blocked/unknown/completed/cancelled，阶段为 preflight/implement/commit/finalize。持有项目队列执行权的只有 queued/running/blocked/unknown（`paused` 与终态不占位）；`list` 按 `--type` 分两个视图：queue（默认）展示热库非终态任务、按执行顺序排列（持槽状态按入队序号升序，`paused` 恢复时排到队尾故列在等待任务之后，按位置翻页），history 展示 completed/cancelled 终态任务、按不可变创建序 seq 倒序并把热库与归档合并成一个连续 keyset 分页（默认 10 条、上限 20）。执行端热库默认保留最近 20 条终态历史，超出的最老任务自动归档到 `logs/tasks/<task_id>/`（可经 show/cancel/delete 按 ID 访问），seq 使用持久单调计数，删空热库也不复用。`coding` 在 preflight 发现既有未提交改动时先驱动 Agent 原样提交并由 Snow 校验提交树，随后由 Agent 分别上报实现完成和提交完成；回报按任务、阶段与执行轮次授权并幂等持久化，只接受当前轮次与阶段。Snow 核对上报、Agent 写入停止与 Git 状态后再结项；原生进程退出或 success 信封不等于 completed。`free` 不进入 commit，也不要求这两次上报，Agent 进程成功退出即结项。
 
@@ -271,14 +271,14 @@ snow-agent delegate targets --host main
 snow-agent delegate models --agent codex
 
 # workflow 默认 coding；自由委派显式传 free
-snow-agent delegate submit --cwd /workspace/repo --agent codex --file ./plans/B.md
-snow-agent delegate submit --cwd /workspace/repo --agent codex --workflow free --task '检查各仓库分支并写报告'
-snow-agent delegate submit --cwd /workspace/repo --agent codex --file ./plans/C.md
-snow-agent delegate submit --host main --cwd /workspace/repo --agent codex --file ./plans/B.md --idempotency-key issue-123-B
-snow-agent delegate submit --cwd /workspace/repo --agent codex --task '修复登录失败并补充验证'
+snow-agent delegate submit --cwd /workspace/repo --agent codex --title '实现功能 B' --file ./plans/B.md
+snow-agent delegate submit --cwd /workspace/repo --agent codex --workflow free --title '检查分支并写报告' --task '检查各仓库分支并写报告'
+snow-agent delegate submit --cwd /workspace/repo --agent codex --title '重构方案 C 落地' --file ./plans/C.md
+snow-agent delegate submit --host main --cwd /workspace/repo --agent codex --title '处理 issue 123' --file ./plans/B.md --idempotency-key issue-123-B
+snow-agent delegate submit --cwd /workspace/repo --agent codex --title '修复登录失败' --task '修复登录失败并补充验证'
 ```
 
-- `submit` 异步持久化完整流程 Task，返回 task_id、host、project、state、queue_position、workflow。`--host` 为执行设备，默认 local；`--cwd` 为目标项目根目录；`--file` 为调用端文件，提交后保存不可变快照（UTF-8，最大 256 KiB）；与 `--task` 互斥且必选其一。执行设备 daemon 未运行时返回 `daemon_not_running` 并提示 `daemon start`。
+- `submit` 异步持久化完整流程 Task，返回 task_id、host、project、state、queue_position、workflow。`--host` 为执行设备，默认 local；`--cwd` 为目标项目根目录；`--title` 必填，是把需求提炼为一行少于 50 字符（最多 49 字）的标题，规范化后随任务持久化并纳入幂等指纹，`task list`/`task show` 以它为主要标识（缺失回退 `(no title)`，旧版配对端忽略该字段不报错）；`--file` 为调用端文件，提交后保存不可变快照（UTF-8，最大 256 KiB）；与 `--task` 互斥且必选其一。执行设备 daemon 未运行时返回 `daemon_not_running` 并提示 `daemon start`。
 - **`--workflow` 可选，默认 `coding`。** 内置值为 `coding`（兼容旧名 `code-change`）与 `free`，其他值返回 `unsupported_workflow`。两个值都作用于已交付的全部目标。流程内部保留标识与步骤边界，不提供配置文件加载或工作流注册管理入口。
 - `coding` 固定流程：启动检查（若发现既有未提交改动，先由 Agent 在独立轮次中原样提交并经 Snow 校验树与祖先关系，再冻结干净基线）→ 新 Agent 会话先按最新源码审视方案、实现并自测 → implemented 当场校验并记录 Git 快照 → 续接同任务会话生成提交信息 → committed 当场校验并提交 Git → Snow 核对进程与 Git 并结项。提交信息由同一原生会话生成，不另选模型。
 - `free` 只把调用方提示词交给所选 Agent 并运行，进程成功退出后结项。不要求干净工作区，不进入 commit 阶段，不创建 git commit，也不把任务当成代码变更流水线。Agent 按提示词写出的报告文件是调用方要的产物，不是 Snow 受控提交。

@@ -797,7 +797,8 @@ DELEGATE_SUBMIT = _leaf(
     path=("delegate", "submit"),
     summary="Submit one plan as a persistent, queued task.",
     usage=(
-        "snow-agent delegate submit --cwd PATH --agent AGENT (--file FILE | --task TEXT)"
+        "snow-agent delegate submit --cwd PATH --agent AGENT --title TITLE"
+        " (--file FILE | --task TEXT)"
         " [--host HOST] [--workflow coding|free] [--idempotency-key KEY]"
     ),
     details=(
@@ -805,8 +806,10 @@ DELEGATE_SUBMIT = _leaf(
         " UTF-8 snapshot (max 256 KiB) and executed on the device that owns the"
         " project directory (--host, default local). Submission returns a task id"
         " immediately; the queue and agent rounds continue on the execution"
-        " device without the caller staying online. --workflow selects the"
-        " pipeline and defaults to coding. Any task that may change code must"
+        " device without the caller staying online. --title is the task's short"
+        " human-facing summary shown by task list/show: distill what the task"
+        " should do into one line of fewer than 50 characters. --workflow selects"
+        " the pipeline and defaults to coding. Any task that may change code must"
         " use coding: unless the user explicitly asks for free, coding is the"
         " correct choice, running the full pipeline of implement, self-test"
         " and a verified git commit. free only hands the prompt to the chosen"
@@ -829,6 +832,14 @@ DELEGATE_SUBMIT = _leaf(
             "AGENT",
             "Delegation target: codex, opencode, claude-code, antigravity, zcode"
             " or cursor.",
+            required=True,
+        ),
+        _value(
+            "--title",
+            "TITLE",
+            "Short summary of what this task should do, shown by task list/show."
+            " Non-empty single line, fewer than 50 characters; whitespace runs"
+            " collapse to one space before the length check.",
             required=True,
         ),
         _value(
@@ -877,21 +888,24 @@ DELEGATE_SUBMIT = _leaf(
         ),
     ),
     examples=(
-        "snow-agent delegate submit --cwd /workspace/repo --agent codex --file ./plans/B.md",
-        "snow-agent delegate submit --cwd /workspace/repo --agent opencode --task 'Plan text'",
+        "snow-agent delegate submit --cwd /workspace/repo --agent codex"
+        " --title 'Fix login failure' --file ./plans/B.md",
+        "snow-agent delegate submit --cwd /workspace/repo --agent opencode"
+        " --title 'Verify split-brain handling' --task 'Plan text'",
         "snow-agent delegate submit --cwd /workspace/repo --agent codex --model gpt-6.1-sol"
-        " --reasoning high --file ./plans/B.md",
+        " --reasoning high --title 'Add feature B' --file ./plans/B.md",
         "snow-agent delegate submit --cwd /workspace/repo --agent cursor"
-        " --model grok-4.7 --reasoning high --fast --task 'Plan text'",
+        " --model grok-4.7 --reasoning high --fast"
+        " --title 'Migrate config loader' --task 'Plan text'",
         "snow-agent delegate submit --host main --cwd /workspace/repo --agent claude-code"
-        " --file ./plans/B.md --idempotency-key issue-123-B",
+        " --title 'Resolve issue 123' --file ./plans/B.md --idempotency-key issue-123-B",
         "snow-agent delegate submit --cwd /workspace/repo --agent codex --workflow free"
-        " --task 'Run the tests and write report.md'",
+        " --title 'Write test report' --task 'Run the tests and write report.md'",
     ),
     output=(
-        "stdout: task id, host, project, state, queue position;"
+        "stdout: task id, title, host, project, state, queue position;"
         " --json: the full task view (task_id, seq, host, project, agent, workflow,"
-        " state, stage, started_at, terminal_at, source_path, queue_position,"
+        " state, stage, started_at, terminal_at, title, source_path, queue_position,"
         " blocked_by, session, plan_adjustments, validation, preflight_commits,"
         " commits, error, next_steps; model_selection_request when a"
         " provider/model/reasoning/fast selection was submitted)."
@@ -921,6 +935,11 @@ DELEGATE_SUBMIT = _leaf(
         ("unknown_agent", "The agent is not a delivered delegation target."),
         ("invalid_cwd", "The project path does not exist on the execution device."),
         ("invalid_task_input", "Empty, oversized or non-UTF-8 plan text."),
+        (
+            "invalid_task_title",
+            "The --title is empty or reaches 50 characters after whitespace"
+            " normalization.",
+        ),
         ("idempotency_conflict", "The idempotency key was reused with different input."),
         (
             "model_selection_unsupported",
@@ -1062,17 +1081,23 @@ TASK_LIST = _leaf(
         " execution device). Default page size 10, maximum 20; --limit"
         " outside 1..20 and --type outside queue/history are structured"
         " parameter errors. history pages with a keyset cursor; queue"
-        " pages by position because its order is live. Each line starts"
-        " with a display-only ordinal that counts the current page's"
-        " output order from 1 and is regenerated on every listing; the"
-        " task id stays the identity. Start and end times render as"
-        " MM-DD/HH:mm in the running CLI's local time, with '--' before"
-        " the moment exists or cannot be recovered (start = first"
-        " execution, not the submit; end = the terminal time). plan shows"
-        " the plan path string submitted with --file, as typed ('--' for"
-        " inline --task or legacy tasks). The text output prints the full"
-        " next-page command; --json adds pagination: {limit, has_more,"
-        " next_cursor} and the served type."
+        " pages by position because its order is live. Each task renders"
+        " as a card separated by blank lines. The first line carries a"
+        " display-only right-aligned ordinal that counts the current"
+        " page's output order from 1 and is regenerated on every listing"
+        " (the task id stays the identity), a state symbol, the task title"
+        " ('(no title)' when absent) and the 【state/stage】 label - the"
+        " label simplifies to 'queued' for a never-started preflight task"
+        " and to 'completed' without the stage. The second line aligns"
+        " task id and agent, then the time window in the running CLI's"
+        " local time: 'MM-DD HH:MM → HH:MM' within one day (a ' (Xd Ym)'"
+        " duration is appended when ended), '→ MM-DD HH:MM' across days,"
+        " 'MM-DD HH:MM → ...' while running, '→ --' before the end exists"
+        " and '--' when nothing can be recovered; archived tasks carry a"
+        " trailing '[archived]'. The third line shows 'plan: PATH' (the"
+        " --file path string as typed) only when the task has one. The"
+        " text output prints the full next-page command; --json adds"
+        " pagination: {limit, has_more, next_cursor} and the served type."
     ),
     options=(
         _value(
@@ -1093,10 +1118,11 @@ TASK_LIST = _leaf(
         "snow-agent task list --type history",
     ),
     output=(
-        "stdout: one ordinal, task id, state/stage, start/end times, agent and"
-        " plan path per task plus the next-page command; --json:"
+        "stdout: one card per task (ordinal, state symbol, title, 【status】;"
+        " task id, agent, time window; plan path when present) plus the"
+        " next-page command; --json:"
         " {schema_version, ok, type, tasks:[{task_id, seq, host, project, agent,"
-        " workflow, state, stage, started_at, terminal_at, source_path,"
+        " workflow, state, stage, started_at, terminal_at, title, source_path,"
         " archived?}], pagination:{limit, has_more, next_cursor}}."
     ),
     errors=(
@@ -1113,8 +1139,9 @@ TASK_SHOW = _leaf(
     summary="Show one task's stage, results, session and blockers.",
     usage="snow-agent task show TASK_ID [--host HOST]",
     details=(
-        "The unified progress and final-conclusion view: state, stage, queue"
-        " position, retry budget, blocking reason, validation command results,"
+        "The unified progress and final-conclusion view: title (the caller's"
+        " short summary, '--' when absent), state, stage, queue position,"
+        " retry budget, blocking reason, validation command results,"
         " commit hashes per repository, and the native agent session with a"
         " viewing hint. start and end times render as MM-DD/HH:mm in the"
         " running CLI's local time ('--' before the moment exists or cannot"
@@ -1135,7 +1162,7 @@ TASK_SHOW = _leaf(
     examples=("snow-agent task show t-0000000000000000 --json",),
     output=(
         "stdout: task summary; --json: {schema_version, ok, task_id, seq, host, project,"
-        " agent, workflow, state, stage, started_at, terminal_at, source_path,"
+        " agent, workflow, state, stage, started_at, terminal_at, title, source_path,"
         " queue_position, blocked_by, retry, session, plan_adjustments, validation,"
         " preflight_commits, commits, error, next_steps, archived?, archive_path?}."
     ),

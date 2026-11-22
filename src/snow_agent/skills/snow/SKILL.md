@@ -28,6 +28,11 @@ acceptance criteria. Never put delegation instructions, target Agent or model
 selection, or the choice of Snow workflow in the plan. Set those separately
 when submitting the task.
 
+Always pass `--title` when submitting: distill what the task should do into
+one line of fewer than 50 characters. The title is the primary label shown by
+`task list` and `task show`, so it must state the need itself, not the file
+name.
+
 ## How to call
 
 1. `snow-agent --help` — top-level capabilities

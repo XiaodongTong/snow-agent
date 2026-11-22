@@ -8,6 +8,7 @@ the store- and core-level rules they rely on.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -1040,6 +1041,80 @@ def test_v3_store_migrates_to_v4_with_credential_expires_at(snow_config: Path) -
         if p.name.startswith("tasks.sqlite3.") and "backup" in p.name
     ]
     assert len(backups) == 1
+
+
+def test_v4_store_migrates_to_v5_with_title_column(snow_config: Path) -> None:
+    """A hand-rolled schema-version-4 store gains tasks.title, rows stay NULL."""
+    db_path = snow_config / "tasks.sqlite3"
+    _make_v3_database(db_path)
+    conn = sqlite3.connect(db_path)
+    conn.execute("ALTER TABLE attempts ADD COLUMN credential_expires_at TEXT")
+    conn.execute("UPDATE meta SET value='4' WHERE key='schema_version'")
+    conn.commit()
+    conn.close()
+
+    store = TaskStore()
+    store.init()
+    with store.connect() as conn:
+        assert store._read_schema_version(conn) == SCHEMA_VERSION
+    legacy = store.get_task("t-v3task0000000001")
+    assert legacy["title"] is None  # existing rows are not backfilled
+    store.update_task("t-v3task0000000001", title="补上的标题")
+    assert store.get_task("t-v3task0000000001")["title"] == "补上的标题"
+
+    repo = make_repo(snow_config / "repo")
+    fresh = delegation.submit_task(
+        cwd=str(repo), agent="codex", input_text="plan", title="新任务标题",
+        idempotency_key="v5-fresh", store=store,
+    )
+    assert fresh["title"] == "新任务标题"
+    assert store.get_task(fresh["task_id"])["title"] == "新任务标题"
+    store.init()  # re-init is idempotent and does not create more backups
+    backups = [
+        p for p in snow_config.iterdir()
+        if p.name.startswith("tasks.sqlite3.") and "backup" in p.name
+    ]
+    assert len(backups) == 1
+
+
+def test_archive_and_history_preserve_title(snow_config: Path, tmp_path: Path) -> None:
+    """The title travels into the manifest, the index and the archived views."""
+    store = TaskStore()
+    store.init()
+    repo = make_repo(tmp_path / "repo")
+    task_id = delegation.submit_task(
+        cwd=str(repo), agent="codex", input_text="plan", title="修复长轮次凭据",
+        idempotency_key="arch-title", store=store,
+    )["task_id"]
+    _finish(store, task_id)
+    for i in range(20):
+        _finish(store, submit(store, repo, f"arch-title-fill-{i}")["task_id"])
+    task_archive.maintain_retention(store)
+    manifest = task_archive.find_archived(store, task_id)
+    assert manifest["title"] == "修复长轮次凭据"
+    entries = {e["task_id"]: e for e in task_archive.read_index(store)}
+    assert entries[task_id]["title"] == "修复长轮次凭据"
+
+    view = delegation.show_task(task_id, store=store)
+    assert view["title"] == "修复长轮次凭据"
+    listed = delegation.list_tasks(view="history", limit=20, store=store)
+    tail = delegation.list_tasks(
+        view="history", limit=20, cursor=listed["pagination"]["next_cursor"], store=store
+    )
+    row = next(t for t in tail["tasks"] if t["task_id"] == task_id)
+    assert row["title"] == "修复长轮次凭据"
+
+    # a pre-title archive manifest without the key reads as an untitled task
+    directory = task_archive.task_archive_dir(store, task_id)
+    manifest_path = directory / "manifest.json"
+    stripped = json.loads(manifest_path.read_text(encoding="utf-8"))
+    stripped.pop("title")
+    manifest_path.write_text(json.dumps(stripped, ensure_ascii=False), encoding="utf-8")
+    task_archive.rebuild_index(store)
+    view = delegation.show_task(task_id, store=store)
+    assert view["title"] is None
+    entries = {e["task_id"]: e for e in task_archive.read_index(store)}
+    assert entries[task_id]["title"] is None
 
 
 def test_credential_expired_pause_is_non_retryable_with_guidance(

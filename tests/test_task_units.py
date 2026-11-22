@@ -37,6 +37,30 @@ def make_repo(path: Path) -> Path:
     return path
 
 
+def _task_cards(text: str) -> list[dict]:
+    """Parse task list card blocks: head line, metadata line, optional plan."""
+    cards: list[dict] = []
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        match = re.match(r"^\s{0,2}(\d{1,2})\. (.*)$", lines[index])
+        if match is None:
+            index += 1
+            continue
+        card = {
+            "ordinal": match.group(1),
+            "head": lines[index],
+            "head_body": match.group(2),
+            "meta": lines[index + 1],
+            "plan": None,
+        }
+        if index + 2 < len(lines) and lines[index + 2].startswith("     plan: "):
+            card["plan"] = lines[index + 2]
+        cards.append(card)
+        index += 3 if card["plan"] else 2
+    return cards
+
+
 # ---- task store ----------------------------------------------------------------
 
 
@@ -950,20 +974,22 @@ def test_cli_task_list_rows_ordinals_times_and_plan(
     plan_file.parent.mkdir(parents=True)
     plan_file.write_text("plan B", encoding="utf-8")
     assert run_cli(["delegate", "submit", "--cwd", str(repo), "--agent", "codex",
-                    "--file", str(plan_file), "--idempotency-key", "row-file",
-                    "--json"]) == 0
+                    "--title", "Implement plan B", "--file", str(plan_file),
+                    "--idempotency-key", "row-file", "--json"]) == 0
     submitted = json.loads(capsys.readouterr().out)
     file_task = submitted["task_id"]
     # the caller's --file path string is persisted as typed; a fresh task has
     # neither started nor ended
     assert submitted["source_path"] == str(plan_file)
+    assert submitted["title"] == "Implement plan B"
     assert submitted["started_at"] is None and submitted["terminal_at"] is None
 
     assert run_cli(["delegate", "submit", "--cwd", str(repo), "--agent", "codex",
-                    "--task", "inline text", "--idempotency-key", "row-inline",
-                    "--json"]) == 0
+                    "--title", "Inline check", "--task", "inline text",
+                    "--idempotency-key", "row-inline", "--json"]) == 0
     inline = json.loads(capsys.readouterr().out)
     assert inline["source_path"] is None
+    assert inline["title"] == "Inline check"
 
     # first execution start survives a retry cycle (requeue + claim again)
     store = TaskStore()
@@ -980,38 +1006,49 @@ def test_cli_task_list_rows_ordinals_times_and_plan(
     rows = {t["task_id"]: t for t in listing["tasks"]}
     assert rows[file_task]["started_at"] == first
     assert rows[file_task]["terminal_at"] is None
+    assert rows[file_task]["title"] == "Implement plan B"
     assert rows[inline["task_id"]]["source_path"] is None
 
-    # text rows: per-page ordinal, local start/end times, plan path, placeholders
+    # text cards: per-page ordinal, title line, aligned metadata, plan path
     assert run_cli(["task", "list", "--cwd", str(repo)]) == 0
     text = capsys.readouterr().out
-    lines = [ln for ln in text.splitlines() if ". t-" in ln]
-    assert [ln.split(".", 1)[0].strip() for ln in lines] == ["1", "2"]
-    started_line = next(ln for ln in lines if file_task in ln)
-    assert re.search(r"start: \d{2}-\d{2}/\d{2}:\d{2}", started_line)
-    assert "end: --" in started_line and f"plan: {plan_file}" in started_line
-    inline_line = next(ln for ln in lines if inline["task_id"] in ln)
-    assert "start: --" in inline_line and "end: --" in inline_line
-    assert "plan: --" in inline_line  # inline submissions show the placeholder
+    cards = _task_cards(text)
+    assert [card["ordinal"] for card in cards] == ["1", "2"]
+    started_card = next(card for card in cards if file_task in card["meta"])
+    # the claimed task shows the running marker; the ordinal column is 2-wide
+    assert started_card["head"] == (
+        "  1. ●  Implement plan B  -  【running/preflight】"
+    )
+    assert re.search(r"\d{2}-\d{2} \d{2}:\d{2} → \.\.\.$", started_card["meta"])
+    assert f"plan: {plan_file}" in started_card["plan"]
+    assert not re.search(r"start: ", text) and not re.search(r"end: ", text)
+    assert "pos" not in text
+    inline_card = next(card for card in cards if inline["task_id"] in card["meta"])
+    assert inline_card["head"] == "  2. ○  Inline check  -  【queued】"
+    assert inline_card["plan"] is None  # inline submissions print no plan line
 
     # terminal: the end appears in the history view and the start is untouched
     store.mark_terminal(file_task, "completed")
     assert run_cli(["task", "list", "--cwd", str(repo), "--type", "history"]) == 0
-    done_line = next(ln for ln in capsys.readouterr().out.splitlines()
-                     if file_task in ln)
-    assert re.search(r"end: \d{2}-\d{2}/\d{2}:\d{2}", done_line)
-    assert started_line.split("start: ")[1][:11] in done_line  # start kept
+    done_cards = _task_cards(capsys.readouterr().out)
+    done_card = next(card for card in done_cards if file_task in card["meta"])
+    assert done_card["head"].endswith("【completed】")
+    assert done_card["head"].split("✓", 1)[0] == "  1. "  # completed drops the stage
+    # same-day window with the sub-minute duration rendered coarsely
+    assert re.search(r"\d{2}-\d{2} \d{2}:\d{2} → \d{2}:\d{2} \(<1m\)$", done_card["meta"])
     # the completed task left the queue view
     assert run_cli(["task", "list", "--cwd", str(repo)]) == 0
     assert file_task not in capsys.readouterr().out
 
-    # show text: plan path and times for both kinds of submission
+    # show text: title, plan path and times for both kinds of submission
     assert run_cli(["task", "show", file_task]) == 0
     show_text = capsys.readouterr().out
+    assert "title: Implement plan B" in show_text
     assert f"plan: {plan_file}" in show_text
     assert "start: --" not in show_text and "end: --" not in show_text
     assert run_cli(["task", "show", inline["task_id"]]) == 0
     show_text = capsys.readouterr().out
+    assert "title: Inline check" in show_text
     assert "plan: --" in show_text and "start: --" in show_text
 
 
@@ -1029,13 +1066,13 @@ def test_cli_task_list_ordinal_restarts_per_page(
     argv = ["task", "list", "--limit", "2", "--cwd", str(repo)]
     assert run_cli(argv) == 0
     text = capsys.readouterr().out
-    assert [ln.split(".", 1)[0].strip() for ln in text.splitlines() if ". t-" in ln] == ["1", "2"]
+    assert [card["ordinal"] for card in _task_cards(text)] == ["1", "2"]
     # the second page restarts the ordinal at 1
     assert run_cli(argv + ["--json"]) == 0
     cursor = json.loads(capsys.readouterr().out)["pagination"]["next_cursor"]
     assert run_cli(argv + ["--cursor", cursor]) == 0
     text = capsys.readouterr().out
-    assert [ln.split(".", 1)[0].strip() for ln in text.splitlines() if ". t-" in ln] == ["1"]
+    assert [card["ordinal"] for card in _task_cards(text)] == ["1"]
 
 
 def test_cli_task_list_view_headers_and_type_errors(
@@ -1104,18 +1141,22 @@ def test_cli_history_list_and_show_render(
     ) == 0
     first = json.loads(capsys.readouterr().out)
     assert len(first["tasks"]) == 20  # the hot rows fill page one
+    assert first["tasks"][0]["title"] is None  # the core submission had no title
     cursor = first["pagination"]["next_cursor"]
     assert run_cli(
         ["task", "list", "--type", "history", "--cwd", str(repo), "--cursor", cursor]
     ) == 0
     text = capsys.readouterr().out
-    line = next(ln for ln in text.splitlines() if task_id in ln)
-    assert line.split(".", 1)[0].strip() == "1"  # archived rows are ordinal-numbered too
-    assert "[archived]" in line and "plan: plans/A.md" in line
-    assert not re.search(r"start: --", line) and not re.search(r"end: --", line)
+    card = next(c for c in _task_cards(text) if task_id in c["meta"])
+    assert card["ordinal"] == "1"  # archived rows are ordinal-numbered too
+    assert "[archived]" in card["meta"]
+    assert card["plan"] is not None and "plan: plans/A.md" in card["plan"]
+    assert not re.search(r"start: --", text) and not re.search(r"end: --", text)
+    assert "(no title)" in card["head"]  # untitled submission renders the fallback
     assert run_cli(["task", "show", task_id]) == 0
     show_text = capsys.readouterr().out
     assert "plan: plans/A.md" in show_text and "archived: true" in show_text
+    assert "title: --" in show_text  # the untitled archived task shows the placeholder
     assert "start: --" not in show_text and "end: --" not in show_text
 
 
@@ -1151,3 +1192,341 @@ def test_env_float_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
     assert delegation.env_float("SNOW_TEST_FLOAT", 10.0) == 10.0
     monkeypatch.setenv("SNOW_TEST_FLOAT", "not-a-float")
     assert delegation.env_float("SNOW_TEST_FLOAT", 10.0) == 10.0
+
+
+# ---- task title ----------------------------------------------------------------
+
+
+def test_task_title_normalization_and_validation(snow_config: Path) -> None:
+    normalize = delegation.normalize_task_title
+    assert normalize(None) is None  # internal/legacy callers keep the value
+    assert normalize("  Fix\tthe  login\n bug ") == "Fix the login bug"
+    mixed = "修复" + "a" * 47  # 49 characters of mixed CJK and ASCII
+    assert len(mixed) == delegation.MAX_TITLE_LENGTH
+    assert normalize(mixed) == mixed
+    with pytest.raises(SnowError) as err:
+        normalize(mixed + "x")  # 50 characters
+    assert err.value.code == "invalid_task_title"
+    with pytest.raises(SnowError) as err:
+        normalize("   \n\t  ")
+    assert err.value.code == "invalid_task_title"
+    with pytest.raises(SnowError) as err:
+        normalize("第一行\n第二行" + "x" * 46)  # folds to exactly 50 characters
+    assert err.value.code == "invalid_task_title"
+    folded = "修复\t登录\n失败  并  补  测"
+    assert normalize(folded) == "修复 登录 失败 并 补 测"
+
+
+def test_submit_persists_title_and_keeps_legacy_fingerprint(
+    snow_config: Path, tmp_path: Path
+) -> None:
+    repo = make_repo(tmp_path / "repo")
+    store = TaskStore()
+    store.init()
+    titled = delegation.submit_task(
+        cwd=str(repo), agent="codex", input_text="plan",
+        title="  Implement  the\nlogin fix  ", idempotency_key="title-1", store=store,
+    )
+    assert titled["title"] == "Implement the login fix"  # normalized before persisting
+    row = store.request_for_key("title-1")
+    # the pre-title fingerprint material stays byte-identical for untitled tasks
+    input_sha = delegation.sha256_hex(b"plan")
+    legacy = delegation.sha256_hex(
+        "\x00".join((str(repo), "codex", "coding", input_sha, "")).encode("utf-8")
+    )
+    untitled = delegation.submit_task(
+        cwd=str(repo), agent="codex", input_text="plan",
+        idempotency_key="title-legacy", store=store,
+    )
+    assert untitled["title"] is None
+    assert store.request_for_key("title-legacy")["fingerprint"] == legacy
+
+    # same key + same title deduplicates, any difference conflicts
+    dup = delegation.submit_task(
+        cwd=str(repo), agent="codex", input_text="plan",
+        title="Implement the login fix", idempotency_key="title-1", store=store,
+    )
+    assert dup["task_id"] == titled["task_id"]
+    with pytest.raises(SnowError) as err:
+        delegation.submit_task(
+            cwd=str(repo), agent="codex", input_text="plan",
+            title="A different title", idempotency_key="title-1", store=store,
+        )
+    assert err.value.code == "idempotency_conflict"
+    with pytest.raises(SnowError) as err:
+        delegation.submit_task(
+            cwd=str(repo), agent="codex", input_text="plan",
+            idempotency_key="title-1", store=store,
+        )
+    assert err.value.code == "idempotency_conflict"
+    assert row["fingerprint"] != legacy  # a titled submission fingerprints the title
+
+
+def test_submit_title_validation_errors(
+    snow_config: Path, tmp_path: Path, capsys: pytest.CaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(task_transport, "_require_daemon", lambda store: None)
+    repo = make_repo(tmp_path / "repo")
+    plan = tmp_path / "plan.md"
+    plan.write_text("plan", encoding="utf-8")
+    # a missing --title is a structured parameter error before any execution
+    assert run_cli(["delegate", "submit", "--cwd", str(repo), "--agent", "codex",
+                    "--file", str(plan), "--json"]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"]["code"] == "missing_required_option"
+    # a 50-character title and a whitespace-only title are core-level errors
+    assert run_cli(["delegate", "submit", "--cwd", str(repo), "--agent", "codex",
+                    "--title", "x" * 50, "--file", str(plan), "--json"]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"]["code"] == "invalid_task_title"
+    assert run_cli(["delegate", "submit", "--cwd", str(repo), "--agent", "codex",
+                    "--title", "  \n\t ", "--file", str(plan), "--json"]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"]["code"] == "invalid_task_title"
+    # a whitespace-padded title is accepted after normalization
+    assert run_cli(["delegate", "submit", "--cwd", str(repo), "--agent", "codex",
+                    "--title", "  Fix the login\tbug \n", "--file", str(plan),
+                    "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["title"] == "Fix the login bug"
+    assert run_cli(["task", "list", "--cwd", str(repo)]) == 0
+    text = capsys.readouterr().out
+    card = next(c for c in _task_cards(text) if "Fix the login bug" in c["head"])
+    assert "【queued/preflight】" in card["head"] or "【queued】" in card["head"]
+
+
+def test_submit_title_rpc_passthrough_and_legacy_client(
+    snow_config: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The RPC layer carries the title and accepts callers that predate it."""
+    monkeypatch.setattr(task_transport, "_require_daemon", lambda store: None)
+    repo = make_repo(tmp_path / "repo")
+    with_title = task_transport.local_dispatch(
+        "submit",
+        {"cwd": str(repo), "agent": "codex", "task_text": "plan",
+         "title": "Fix the gateway", "idempotency_key": "rpc-title-1"},
+    )
+    assert with_title["title"] == "Fix the gateway"
+    legacy = task_transport.local_dispatch(
+        "submit",
+        {"cwd": str(repo), "agent": "codex", "task_text": "plan",
+         "idempotency_key": "rpc-title-2"},
+    )
+    assert legacy["title"] is None  # an old caller without the field is accepted
+
+    from snow_agent.core import services
+
+    captured: dict = {}
+
+    def fake_remote_call(host, op, params):
+        captured.update({"host": host, "op": op, "params": params})
+        return {"task_id": "t-remote", "state": "queued"}
+
+    monkeypatch.setattr(services, "remote_call", fake_remote_call)
+    services.submit_delegation(
+        cwd=str(repo), agent="codex", task="plan", title="Remote title"
+    )
+    assert captured["op"] == "submit"
+    assert captured["params"]["title"] == "Remote title"
+
+
+# ---- task list card contract -----------------------------------------------------
+
+
+def _make_card_task(
+    store: TaskStore, repo: Path, key: str, *,
+    title: str | None = None, state: str = "queued", stage: str = "preflight",
+    started_at: str | None = None, terminal_at: str | None = None,
+    source_path: str | None = None, agent: str = "codex",
+) -> str:
+    task = store.create_task(
+        project_key=str(repo), agent=agent, workflow="coding",
+        input_path="/in.md", input_sha256="a" * 64,
+        idempotency_key=key, fingerprint=f"f-{key}", title=title,
+    )
+    fields: dict[str, object] = {"state": state, "stage": stage}
+    if started_at is not None:
+        fields["started_at"] = started_at
+    if terminal_at is not None:
+        fields["terminal_at"] = terminal_at
+    if source_path is not None:
+        fields["source_path"] = source_path
+    store.update_task(task["task_id"], **fields)
+    return task["task_id"]
+
+
+def test_cli_task_list_card_contract(
+    snow_config: Path, tmp_path: Path, capsys: pytest.CaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(task_transport, "_require_daemon", lambda store: None)
+    repo = make_repo(tmp_path / "repo")
+    store = TaskStore()
+    store.init()
+    ids: dict[str, str] = {}
+    ids["queued"] = _make_card_task(store, repo, "card-queued")
+    ids["running"] = _make_card_task(
+        store, repo, "card-running", title="修复 ZCode 长轮次凭据过期",
+        state="running", stage="implement", started_at="2026-11-22T09:24:00+00:00",
+    )
+    ids["completed"] = _make_card_task(
+        store, repo, "card-completed", title="57 minute window",
+        state="completed", stage="finalize",
+        started_at="2026-11-22T02:00:00+00:00",
+        terminal_at="2026-11-22T02:57:00+00:00", source_path="plans/A.md",
+    )
+    ids["cross"] = _make_card_task(
+        store, repo, "card-cross", title="cross day window", state="completed",
+        stage="finalize", started_at="2026-11-20T09:00:00+00:00",
+        terminal_at="2026-11-21T15:00:00+00:00",
+    )
+    ids["exact_hour"] = _make_card_task(
+        store, repo, "card-exact-hour", title="exact hour", state="completed",
+        stage="finalize", started_at="2026-11-22T02:00:00+00:00",
+        terminal_at="2026-11-22T03:00:00+00:00",
+    )
+    ids["hour_minute"] = _make_card_task(
+        store, repo, "card-hour-minute", title="hour minute", state="completed",
+        stage="finalize", started_at="2026-11-22T02:00:00+00:00",
+        terminal_at="2026-11-22T03:24:00+00:00",
+    )
+    ids["seconds"] = _make_card_task(
+        store, repo, "card-seconds", title="seconds duration", state="completed",
+        stage="finalize", started_at="2026-11-22T02:00:00+00:00",
+        terminal_at="2026-11-22T02:01:30+00:00",
+    )
+    ids["subminute"] = _make_card_task(
+        store, repo, "card-subminute", title="sub minute", state="completed",
+        stage="finalize", started_at="2026-11-22T02:00:00+00:00",
+        terminal_at="2026-11-22T02:00:42+00:00",
+    )
+    ids["paused"] = _make_card_task(
+        store, repo, "card-paused", state="paused", stage="implement",
+        started_at="2026-11-22T02:00:00+00:00",
+    )
+    ids["blocked"] = _make_card_task(
+        store, repo, "card-blocked", state="blocked", stage="commit",
+        started_at="2026-11-22T02:00:00+00:00", agent="antigravity",
+    )
+    ids["unknown"] = _make_card_task(
+        store, repo, "card-unknown", state="unknown", stage="implement",
+        started_at="2026-11-22T02:00:00+00:00",
+    )
+    ids["cancelled"] = _make_card_task(
+        store, repo, "card-cancelled", state="cancelled", stage="preflight",
+        terminal_at="2026-11-22T02:16:00+00:00",
+    )
+    ids["terminal_only"] = _make_card_task(
+        store, repo, "card-terminal-only", state="cancelled", stage="preflight",
+        terminal_at="2026-11-22T02:16:00+00:00",
+    )
+    for i in range(8):  # two-digit ordinals need a page beyond nine cards
+        _make_card_task(store, repo, f"card-fill-{i}", title=f"filler task {i}")
+
+    # queue view: 13 cards (5 states + 8 fillers), ordinals aligned per page
+    assert run_cli(["task", "list", "--cwd", str(repo), "--limit", "20"]) == 0
+    text = capsys.readouterr().out
+    assert "\x1b[" not in text  # captured output never carries ANSI codes
+    assert len(_task_cards(text)) == 13
+    lines = text.splitlines()
+    head_lines = [ln for ln in lines if re.match(r"^ {0,2}\d{1,2}\. ", ln)]
+    assert head_lines[0].startswith("  1. ") and head_lines[9].startswith(" 10. ")
+
+    running_card = next(c for c in _task_cards(text) if ids["running"] in c["meta"])
+    assert running_card["head"] == (
+        "  2. ●  修复 ZCode 长轮次凭据过期  -  【running/implement】"
+    )
+    assert running_card["meta"].startswith(f"     {ids['running']}  codex")
+    assert re.search(r"\d{2}-\d{2} \d{2}:\d{2} → \.\.\.$", running_card["meta"])
+    queued_card = next(c for c in _task_cards(text) if ids["queued"] in c["meta"])
+    assert "【queued】" in queued_card["head"]  # never-started preflight simplifies
+    assert all(c["plan"] is None for c in _task_cards(text))  # no plan line placeholders
+    paused_card = next(c for c in _task_cards(text) if ids["paused"] in c["meta"])
+    assert "‖" in paused_card["head"] and "【paused/implement】" in paused_card["head"]
+    assert re.search(r"\d{2}-\d{2} \d{2}:\d{2} → --$", paused_card["meta"])
+    blocked_card = next(c for c in _task_cards(text) if ids["blocked"] in c["meta"])
+    assert "!" in blocked_card["head"] and "【blocked/commit】" in blocked_card["head"]
+    assert re.search(r"antigravity ", blocked_card["meta"])
+    unknown_card = next(c for c in _task_cards(text) if ids["unknown"] in c["meta"])
+    assert "?" in unknown_card["head"] and "【unknown/implement】" in unknown_card["head"]
+
+    # history view: completed/cancelled markers, durations, plan and archive marks
+    assert run_cli(["task", "list", "--cwd", str(repo), "--type", "history",
+                    "--limit", "20"]) == 0
+    text = capsys.readouterr().out
+    hcards = _task_cards(text)
+    completed_card = next(c for c in hcards if ids["completed"] in c["meta"])
+    assert "✓" in completed_card["head"] and "【completed】" in completed_card["head"]
+    assert completed_card["plan"] is not None and completed_card["plan"] == (
+        "     plan: plans/A.md"
+    )
+    assert re.search(r"\d{2}-\d{2} \d{2}:\d{2} → \d{2}:\d{2} \(57m\)$", completed_card["meta"])
+    cross_card = next(c for c in hcards if ids["cross"] in c["meta"])
+    # 30 hours apart: the two local dates differ whatever the machine zone is
+    assert re.search(r"\d{2}-\d{2} \d{2}:\d{2} → \d{2}-\d{2} \d{2}:\d{2} \(30h\)$",
+                     cross_card["meta"])
+    hour_card = next(c for c in hcards if ids["exact_hour"] in c["meta"])
+    assert re.search(r"\(1h\)$", hour_card["meta"])  # zero minutes are omitted
+    hm_card = next(c for c in hcards if ids["hour_minute"] in c["meta"])
+    assert re.search(r"\(1h24m\)$", hm_card["meta"])
+    seconds_card = next(c for c in hcards if ids["seconds"] in c["meta"])
+    assert re.search(r"\(1m\)$", seconds_card["meta"])
+    subminute_card = next(c for c in hcards if ids["subminute"] in c["meta"])
+    assert re.search(r"\(<1m\)$", subminute_card["meta"])
+    cancelled_card = next(c for c in hcards if ids["cancelled"] in c["meta"])
+    assert "✕" in cancelled_card["head"] and "【cancelled/preflight】" in cancelled_card["head"]
+    assert re.search(r"-- → \d{2}-\d{2} \d{2}:\d{2}$", cancelled_card["meta"])
+    untitled = next(c for c in hcards if ids["terminal_only"] in c["meta"])
+    assert "(no title)" in untitled["head"]
+    assert "plan:" not in untitled["head"] and untitled["plan"] is None
+
+    # the never-started queued card shows the pure '--' window in the queue
+    assert run_cli(["task", "list", "--cwd", str(repo), "--limit", "20"]) == 0
+    text = capsys.readouterr().out
+    queued_card = next(c for c in _task_cards(text) if ids["queued"] in c["meta"])
+    assert queued_card["meta"].endswith("  --")
+
+
+def test_cli_task_list_colors_tty_and_no_color(
+    snow_config: Path, tmp_path: Path, capsys: pytest.CaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from snow_agent.cli import app
+
+    repo = make_repo(tmp_path / "repo")
+    store = TaskStore()
+    store.init()
+    task_id = _make_card_task(
+        store, repo, "color-1", title="Colored card", state="running",
+        stage="implement", started_at="2026-11-22T02:00:00+00:00",
+    )
+    _make_card_task(
+        store, repo, "color-2", title="Done card", state="completed",
+        stage="finalize", started_at="2026-11-22T02:00:00+00:00",
+        terminal_at="2026-11-22T03:00:00+00:00",
+    )
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setattr(app, "_stdout_is_tty", lambda: True)
+    assert run_cli(["task", "list", "--cwd", str(repo)]) == 0
+    text = capsys.readouterr().out
+    assert "\x1b[1mColored card\x1b[0m" in text  # the titled card is bold
+    assert "\x1b[2m" in text  # ordinal and metadata are dimmed
+    assert "\x1b[36m●\x1b[0m" in text  # running symbol in cyan
+    assert "\x1b[36m【running/implement】\x1b[0m" in text
+    assert run_cli(["task", "list", "--cwd", str(repo), "--type", "history"]) == 0
+    text = capsys.readouterr().out
+    assert "\x1b[32m✓\x1b[0m" in text  # completed symbol in green
+
+    # NO_COLOR wins over the TTY detection
+    monkeypatch.setenv("NO_COLOR", "1")
+    assert run_cli(["task", "list", "--cwd", str(repo)]) == 0
+    text = capsys.readouterr().out
+    assert "\x1b[" not in text
+    assert task_id in text  # the plain text card is still complete
+
+    # a non-tty stdout stays plain even without NO_COLOR
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setattr(app, "_stdout_is_tty", lambda: False)
+    assert run_cli(["task", "list", "--cwd", str(repo)]) == 0
+    assert "\x1b[" not in capsys.readouterr().out

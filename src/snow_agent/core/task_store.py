@@ -23,7 +23,7 @@ from typing import Any
 from .config import CONFIG_DIR_ENV
 from .errors import SnowError
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 DB_FILENAME = "tasks.sqlite3"
 TASKS_DIRNAME = "tasks"
 LOCKS_DIRNAME = "locks"
@@ -54,6 +54,10 @@ _V3_TASK_COLUMNS = {
 # Columns added by schema v4 (additive; v3 rows are migrated in place).
 _V4_ATTEMPT_COLUMNS = {
     "credential_expires_at": "TEXT",  # non-secret UTC expiry of the round's credential
+}
+# Columns added by schema v5 (additive; v4 rows are migrated in place).
+_V5_TASK_COLUMNS = {
+    "title": "TEXT",  # the caller's short task summary; legacy rows stay NULL
 }
 
 _DDL = """
@@ -86,6 +90,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     terminal_at TEXT,
     started_at TEXT,
     source_path TEXT,
+    title TEXT,
     stop_request TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_key, seq);
@@ -273,7 +278,7 @@ class TaskStore:
                         "Run snow-agent from a build that supports this task store schema.",
                     ),
                 )
-            if version in (1, 2, 3):
+            if version in (1, 2, 3, 4):
                 # Migrate before the shared DDL: the v2 indexes reference the
                 # columns the migration adds. One consistent backup covers the
                 # whole chain; every intermediate version stays readable.
@@ -282,7 +287,9 @@ class TaskStore:
                     self._migrate_v2(conn)
                 if version in (1, 2):
                     self._migrate_v3(conn)
-                self._migrate_v4(conn)
+                if version in (1, 2, 3):
+                    self._migrate_v4(conn)
+                self._migrate_v5(conn)
             conn.executescript(_DDL)
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -360,6 +367,22 @@ class TaskStore:
             for column, decl in _V4_ATTEMPT_COLUMNS.items():
                 if column not in existing:
                     conn.execute(f"ALTER TABLE attempts ADD COLUMN {column} {decl}")
+            self._bump_schema_version(conn, 4)
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+
+    def _migrate_v5(self, conn: sqlite3.Connection) -> None:
+        """One transactional v4 -> v5 migration (additive task title column)."""
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            existing = {
+                row["name"] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()
+            }
+            for column, decl in _V5_TASK_COLUMNS.items():
+                if column not in existing:
+                    conn.execute(f"ALTER TABLE tasks ADD COLUMN {column} {decl}")
             self._bump_schema_version(conn, SCHEMA_VERSION)
             conn.execute("COMMIT")
         except BaseException:
@@ -444,13 +467,15 @@ class TaskStore:
         idempotency_key: str,
         fingerprint: str,
         source_path: str | None = None,
+        title: str | None = None,
     ) -> dict[str, Any]:
         """Insert a queued task; the idempotency key deduplicates submissions.
 
         Same key + same fingerprint returns the original task; a different
         fingerprint raises ``idempotency_conflict``. ``source_path`` keeps the
         caller's plan path string from ``--file`` exactly as typed; inline
-        ``--task`` submissions leave it NULL.
+        ``--task`` submissions leave it NULL. ``title`` is the caller's short
+        summary and stays NULL for untitled (legacy) submissions.
         """
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -478,8 +503,9 @@ class TaskStore:
                 seq = self._next_counter(conn)
                 conn.execute(
                     "INSERT INTO tasks(task_id, seq, queue_seq, project_key, agent, workflow,"
-                    " input_path, input_sha256, source_path, state, stage, created_at, updated_at)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,'queued','preflight',?,?)",
+                    " input_path, input_sha256, source_path, title, state, stage,"
+                    " created_at, updated_at)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,'queued','preflight',?,?)",
                     (
                         task_id,
                         seq,
@@ -490,6 +516,7 @@ class TaskStore:
                         input_path,
                         input_sha256,
                         source_path,
+                        title,
                         now,
                         now,
                     ),

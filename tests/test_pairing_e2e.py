@@ -211,10 +211,12 @@ def test_two_device_pairing_and_delegation(
     harness.add_project(repo)
     submit = caller.run_json(
         "delegate", "submit", "--host", "main", "--cwd", str(repo),
-        "--agent", "codex", "--task", "implement the plan",
+        "--agent", "codex", "--title", "implement the plan",
+        "--task", "implement the plan",
     )
     task_id = submit["task_id"]
     assert submit["project"] == str(repo)
+    assert submit["title"] == "implement the plan"  # RPC passthrough end to end
 
     deadline = time.monotonic() + 90
     final = None
