@@ -1,0 +1,607 @@
+"""Delegation command declarations."""
+
+from __future__ import annotations
+
+from .types import ArgDecl, CommandDecl, _flag, _leaf, _value
+
+DELEGATE_SUBMIT = _leaf(
+    path=("delegate", "submit"),
+    summary="Submit one plan as a persistent, queued task.",
+    usage=(
+        "snow-agent delegate submit --cwd PATH --agent AGENT --title TITLE"
+        " (--file FILE | --task TEXT)"
+        " [--host HOST] [--workflow coding|free] [--idempotency-key KEY]"
+    ),
+    details=(
+        "The plan file is read on the calling machine, transferred as an immutable"
+        " UTF-8 snapshot (max 256 KiB) and executed on the device that owns the"
+        " project directory (--host, default local). Submission returns a task id"
+        " immediately; the queue and agent rounds continue on the execution"
+        " device without the caller staying online. --title is the task's short"
+        " human-facing summary shown by task list/show: distill what the task"
+        " should do into one line of fewer than 50 characters. --workflow selects"
+        " the pipeline and defaults to coding. Any task that may change code must"
+        " use coding: unless the user explicitly asks for free, coding is the"
+        " correct choice, running the full pipeline of implement, self-test"
+        " and a verified git commit. free only hands the prompt to the chosen"
+        " agent and runs it, creating no git commit; reserve it for"
+        " deliverables that are not code changes, such as running the tests"
+        " to produce a report or doing research. The daemon must be running"
+        " on the execution device. Without"
+        " --provider/--model/--reasoning/--fast the agent keeps using the model"
+        " the user last selected there (ZCode always pins its own account-plan"
+        " model); a specified selection is persisted with the task, applied on"
+        " every round including resumes, and validated against the target's"
+        " live model catalog when it starts."
+    ),
+    options=(
+        _value(
+            "--cwd", "PATH", "Project root on the execution host (queue boundary).", required=True
+        ),
+        _value(
+            "--agent",
+            "AGENT",
+            "Delegation target: codex, opencode, claude-code, antigravity, zcode or cursor.",
+            required=True,
+        ),
+        _value(
+            "--title",
+            "TITLE",
+            "Short summary of what this task should do, shown by task list/show."
+            " Non-empty single line, fewer than 50 characters; whitespace runs"
+            " collapse to one space before the length check.",
+            required=True,
+        ),
+        _value(
+            "--file",
+            "FILE",
+            "Read the plan text from this local file. The path"
+            " string as typed is persisted with the task and shown by"
+            " task list/show.",
+        ),
+        _value("--task", "TEXT", "Inline plan text (mutually exclusive with --file)."),
+        _value("--host", "HOST", "Execution device: 'local' or a paired device.", default="local"),
+        _value(
+            "--workflow",
+            "WORKFLOW",
+            "Delegation pipeline. Default coding: any task that may change code"
+            " must use it; the agent implements, self-tests and lands a"
+            " verified git commit. free runs the prompt without the commit"
+            " stage and creates no git commit; use it only for deliverables"
+            " that are not code changes, such as a test report or research.",
+            default="coding",
+        ),
+        _value("--idempotency-key", "KEY", "Deduplicate retries of the same submission."),
+        _value(
+            "--provider",
+            "PROVIDER",
+            "Provider id for targets that have one (codex, opencode). Omit it"
+            " unless the target needs an explicit provider.",
+        ),
+        _value(
+            "--model",
+            "MODEL",
+            "Model id exactly as 'delegate models --agent AGENT' lists it"
+            " (opencode takes provider/model). Omit to keep the agent's own"
+            " current model.",
+        ),
+        _value(
+            "--reasoning",
+            "LEVEL",
+            "Thinking strength as the target lists it (e.g. low, medium, high,"
+            " xhigh, max). Omit to keep the model's default.",
+        ),
+        _flag(
+            "--fast",
+            "Request the fast speed tier where offered (codex, cursor); defaults to false.",
+        ),
+    ),
+    examples=(
+        "snow-agent delegate submit --cwd /workspace/repo --agent codex"
+        " --title 'Fix login failure' --file ./plans/B.md",
+        "snow-agent delegate submit --cwd /workspace/repo --agent opencode"
+        " --title 'Verify split-brain handling' --task 'Plan text'",
+        "snow-agent delegate submit --cwd /workspace/repo --agent codex --model gpt-6.1-sol"
+        " --reasoning high --title 'Add feature B' --file ./plans/B.md",
+        "snow-agent delegate submit --cwd /workspace/repo --agent cursor"
+        " --model grok-4.7 --reasoning high --fast"
+        " --title 'Migrate config loader' --task 'Plan text'",
+        "snow-agent delegate submit --host main --cwd /workspace/repo --agent claude-code"
+        " --title 'Resolve issue 123' --file ./plans/B.md --idempotency-key issue-123-B",
+        "snow-agent delegate submit --cwd /workspace/repo --agent codex --workflow free"
+        " --title 'Write test report' --task 'Run the tests and write report.md'",
+    ),
+    output=(
+        "stdout: task id, title, host, project, state, queue position;"
+        " --json: the full task view (task_id, seq, host, project, agent, workflow,"
+        " state, stage, started_at, terminal_at, title, source_path, queue_position,"
+        " blocked_by, session, plan_adjustments, validation, preflight_commits,"
+        " commits, error, next_steps; model_selection_request when a"
+        " provider/model/reasoning/fast selection was submitted)."
+    ),
+    errors=(
+        ("daemon_not_running", "The task daemon on the execution device is not running."),
+        (
+            "daemon_unreachable",
+            "The paired device's daemon could not be reached at its address.",
+        ),
+        (
+            "pairing_ip_changed",
+            "The calling device's IP changed since pairing; pair again.",
+        ),
+        (
+            "pairing_rejected",
+            "The paired device no longer serves this pairing; pair again.",
+        ),
+        (
+            "ssh_transport_removed",
+            "The host is a legacy SSH record and guides re-pairing.",
+        ),
+        (
+            "unsupported_workflow",
+            "Workflow must be coding or free.",
+        ),
+        ("unknown_agent", "The agent is not a delivered delegation target."),
+        ("invalid_cwd", "The project path does not exist on the execution device."),
+        ("invalid_task_input", "Empty, oversized or non-UTF-8 plan text."),
+        (
+            "invalid_task_title",
+            "The --title is empty or reaches 50 characters after whitespace normalization.",
+        ),
+        ("idempotency_conflict", "The idempotency key was reused with different input."),
+        (
+            "model_selection_unsupported",
+            "The target does not accept a task-level selection (zcode pins its"
+            " own account-plan model).",
+        ),
+        (
+            "model_option_unsupported",
+            "The target has no provider dimension or fast tier for the given option.",
+        ),
+    ),
+    side_effects=(
+        "Persists the task on the execution device. coding then starts a"
+        " worker that runs the agent and creates verified git commits. free"
+        " starts a worker that runs the agent with the prompt and does not"
+        " create a git commit."
+    ),
+    next_steps=(
+        "snow-agent task list --cwd PATH",
+        "snow-agent task show TASK_ID",
+    ),
+)
+
+DELEGATE_TARGETS = _leaf(
+    path=("delegate", "targets"),
+    summary="List delegation targets usable on the execution device.",
+    usage="snow-agent delegate targets [--host HOST]",
+    details=(
+        "A target is listed only when its adapter is delivered and the device"
+        " passes its checks (binary, verified version baseline and login/"
+        "credentials state). Missing targets carry an unavailable_reason"
+        " instead of requiring extra diagnostics commands."
+    ),
+    options=(
+        _value("--host", "HOST", "Execution device: 'local' or a paired device.", default="local"),
+    ),
+    examples=("snow-agent delegate targets", "snow-agent delegate targets --host main --json"),
+    output="stdout: one line per target; --json: {schema_version, ok, targets:[...]}.",
+    errors=(("host_not_found", "The requested host is not registered."),),
+    side_effects="None beyond read-only probes of installed agent binaries.",
+    next_steps=("snow-agent delegate submit --cwd PATH --agent AGENT --file PLAN.md",),
+)
+
+DELEGATE_MODELS = _leaf(
+    path=("delegate", "models"),
+    summary="List one target's providers, models and thinking strengths.",
+    usage="snow-agent delegate models --agent AGENT [--host HOST]",
+    details=(
+        "Reads the model catalog on the execution device and normalizes it:"
+        " each provider group lists the model ids the target's own CLI"
+        " consumes, the reasoning (thinking-strength) levels per model and"
+        " whether the fast speed tier exists. The result is account-scoped --"
+        " it reflects what the logged-in account can see at query time."
+        " claude-code publishes no headless catalog (static --model/--effort"
+        " surface only). zcode groups its catalog by Start Plan (resolved"
+        " from live account balance entitlements) and Coding Plan (resolved"
+        " from the connected Individual/Team plan and bundled builtin rules)"
+        " with source, availability and Snow's automatic default rule; zcode"
+        " still pins models automatically per task and rejects task-level"
+        " selection options. For targets that accept task-level selection,"
+        " use the returned ids verbatim in 'delegate submit'."
+    ),
+    options=(
+        _value(
+            "--agent",
+            "AGENT",
+            "Delegation target: codex, opencode, claude-code, antigravity, zcode or cursor.",
+            required=True,
+        ),
+        _value("--host", "HOST", "Execution device: 'local' or a paired device.", default="local"),
+    ),
+    examples=(
+        "snow-agent delegate models --agent codex",
+        "snow-agent delegate models --agent zcode",
+        "snow-agent delegate models --agent cursor --json",
+        "snow-agent delegate models --agent opencode --host main",
+    ),
+    output=(
+        "stdout: provider/plan groups with model lines (reasoning levels, fast"
+        " marker, plan source and availability status where applicable) and"
+        " the resolved or recommended default; --json: {schema_version, ok,"
+        " catalog:{agent, source, source_command, provider_mode,"
+        " fast_supported, providers:[{provider, models:[{model, reasoning,"
+        " default_reasoning, fast}], ...}], default, notes}}."
+    ),
+    errors=(
+        ("unknown_agent", "The agent is not a delivered delegation target."),
+        ("agent_binary_missing", "The target's CLI is not installed on the device."),
+        (
+            "agent_catalog_unavailable",
+            "The native catalog could not be read (login or CLI state); the"
+            " error carries the native diagnostic.",
+        ),
+        ("host_not_found", "The requested host is not registered."),
+    ),
+    side_effects="None; read-only catalog queries of the logged-in agents.",
+    next_steps=(
+        "snow-agent delegate submit --cwd PATH --agent AGENT --model MODEL --file PLAN.md",
+    ),
+)
+
+
+TASK_LIST = _leaf(
+    path=("task", "list"),
+    summary="List one page of tasks: the execution queue or the terminal history.",
+    usage="snow-agent task list [--host HOST] [--cwd PATH] [--type TYPE]"
+    " [--limit N] [--cursor CURSOR]",
+    details=(
+        "Two views selected by --type. queue (default): the live execution"
+        " queue - queued, running, paused, blocked and unknown tasks in"
+        " execution order, whoever runs first listed first; paused tasks"
+        " line up after the waiting ones because resuming re-enqueues them"
+        " at their project's tail. history: completed and cancelled tasks"
+        " in creation order (seq, newest first), merged across the hot"
+        " store and the archive; archived rows are marked and carry no"
+        " queue position. Both views accept --cwd (normalized on the"
+        " execution device). Default page size 10, maximum 20; --limit"
+        " outside 1..20 and --type outside queue/history are structured"
+        " parameter errors. history pages with a keyset cursor; queue"
+        " pages by position because its order is live. The header shows the"
+        " view name, page count and per-state summary above a horizontal rule."
+        " Each task renders as a block separated by blank lines. The first"
+        " line carries a display-only zero-padded ordinal (01..20, counted"
+        " per page and regenerated on every listing; the task id stays the"
+        " identity), a fixed-width state badge (tinted pill on TTY, '[state]'"
+        " in plain text), and the task title ('(no title)' when absent) so"
+        " all titles align on one column. The second line aligns beneath the"
+        " title and joins task id, agent, stage (omitted for completed and"
+        " never-started queued/preflight tasks), local time window (omitted"
+        " when neither start nor end exists: 'MM-DD HH:MM → HH:MM (duration)'"
+        " within one day, '→ MM-DD HH:MM' across days, 'MM-DD HH:MM → …'"
+        " while running, '→ --' before end exists, '-- → MM-DD HH:MM' when"
+        " only terminal exists), and '[archived]' with ' · '. The third line"
+        " shows '↳ PATH' (the --file path string as typed) only when the task"
+        " has one. The text output prints the full next-page command; --json"
+        " adds pagination: {limit, has_more, next_cursor} and the served type."
+    ),
+    options=(
+        _value("--host", "HOST", "Execution device: 'local' or a paired device.", default="local"),
+        _value("--cwd", "PATH", "Project root on the execution host to filter by."),
+        _value("--type", "TYPE", "List scope: 'queue' (default) or 'history'.", default="queue"),
+        _value("--limit", "N", "Page size, 1-20 (default 10).", default="10"),
+        _value("--cursor", "CURSOR", "Page token from the previous list result."),
+    ),
+    examples=(
+        "snow-agent task list --cwd /workspace/repo --json",
+        "snow-agent task list --limit 20",
+        "snow-agent task list --type history",
+    ),
+    output=(
+        "stdout: view header with state summary and rule, one block per task"
+        " (ordinal, fixed-width state badge, title; task id · agent · stage ·"
+        " time window; '↳ PATH' when present) plus the next-page command;"
+        " --json:"
+        " {schema_version, ok, type, tasks:[{task_id, seq, host, project, agent,"
+        " workflow, state, stage, started_at, terminal_at, title, source_path,"
+        " archived?}], pagination:{limit, has_more, next_cursor}}."
+    ),
+    errors=(
+        ("invalid_cwd", "The filter path does not exist on the execution device."),
+        ("invalid_cursor", "The cursor is malformed or was issued for another view or filter."),
+        ("invalid_option_value", "--limit is outside 1..20, or --type is not queue/history."),
+    ),
+    side_effects="None.",
+    next_steps=("snow-agent task show TASK_ID",),
+)
+
+TASK_SHOW = _leaf(
+    path=("task", "show"),
+    summary="Show one task's stage, results, session and blockers.",
+    usage="snow-agent task show TASK_ID [--host HOST]",
+    details=(
+        "The unified progress and final-conclusion view: title (the caller's"
+        " short summary, '--' when absent), state, stage, queue position,"
+        " retry budget, blocking reason, validation command results,"
+        " commit hashes per repository, and the native agent session with a"
+        " viewing hint. start and end times render as MM-DD/HH:mm in the"
+        " running CLI's local time ('--' before the moment exists or cannot"
+        " be recovered; start = first execution, end = the terminal time)."
+        " plan shows the plan path string submitted with --file, as typed"
+        " ('--' for inline --task or legacy tasks; the internal snapshot path"
+        " is never displayed). Hot tasks are shown first; a task id that only"
+        " exists in the archive is shown with archived=true and its archive"
+        " location. Paused tasks hold no queue slot: their queue_position and"
+        " blocked_by are null and next_steps point at task resume."
+    ),
+    arguments=(ArgDecl(name="TASK_ID", help="Task id returned by delegate submit."),),
+    options=(
+        _value("--host", "HOST", "Execution device: 'local' or a paired device.", default="local"),
+    ),
+    examples=("snow-agent task show t-0000000000000000 --json",),
+    output=(
+        "stdout: task summary; --json: {schema_version, ok, task_id, seq, host, project,"
+        " agent, workflow, state, stage, started_at, terminal_at, title, source_path,"
+        " queue_position, blocked_by, retry, session, plan_adjustments, validation,"
+        " preflight_commits, commits, error, next_steps, archived?, archive_path?}."
+    ),
+    errors=(("task_not_found", "No task with this id exists on the execution device."),),
+    side_effects="None.",
+    next_steps=("snow-agent task resume TASK_ID", "snow-agent task pause TASK_ID"),
+)
+
+TASK_CANCEL = _leaf(
+    path=("task", "cancel"),
+    summary="Cancel a task; live tasks stop first, then cancel.",
+    usage="snow-agent task cancel TASK_ID [--host HOST]",
+    details=(
+        "Cancelling shares the stop flow with pause and delete: the agent"
+        " process groups are stopped, writes are verified ended, and this"
+        " task's own uncommitted changes are rolled back programmatically"
+        " (user changes that predate the task, other tasks' work and finished"
+        " commits are kept). A queued, paused or review-state task without a"
+        " live worker cancels immediately, even while the daemon is stopped."
+        " Cancelling a completed task is accepted and records"
+        " previous_state=completed while keeping its results and commits;"
+        " cancelling a cancelled task is idempotent. When changes cannot be"
+        " attributed (stopped before the rollback baseline was frozen, or the"
+        " baseline drifted), the task stays in its current state with the"
+        " request persisted and a structured stop_rollback_unsafe error; fix"
+        " the workspace and run the same command again."
+    ),
+    arguments=(ArgDecl(name="TASK_ID", help="Task id."),),
+    options=(
+        _value("--host", "HOST", "Execution device: 'local' or a paired device.", default="local"),
+    ),
+    examples=("snow-agent task cancel t-0000000000000000",),
+    output=(
+        "stdout: cancellation result (cancelled_now, previous_state, note);"
+        " --json: {schema_version, ok, ...}."
+    ),
+    errors=(
+        ("task_not_found", "No task with this id exists."),
+        ("stop_rollback_unsafe", "Changes could not be attributed; fix the workspace and retry."),
+    ),
+    side_effects=(
+        "Stops the task's agent process group and rolls back this task's"
+        " uncommitted changes; finished git commits are never rewritten."
+    ),
+    next_steps=("snow-agent task show TASK_ID",),
+)
+
+TASK_PAUSE = _leaf(
+    path=("task", "pause"),
+    summary="Pause a task: stop it, roll back its changes, free the queue.",
+    usage="snow-agent task pause TASK_ID [--host HOST]",
+    details=(
+        "Pause uses the same stop flow as cancel: stop the agent groups,"
+        " verify writes ended, roll back this task's uncommitted changes"
+        " (foreign edits and finished commits are kept). The task then enters"
+        " paused: it keeps its input, session and verified facts, holds no"
+        " project queue slot and is never restarted automatically - later"
+        " tasks of the same project run independently. A task whose retry"
+        " budget was spent is also paused. Pausing an already paused task is"
+        " idempotent; completed/cancelled tasks reject pause. When changes"
+        " cannot be attributed, the same structured stop_rollback_unsafe error"
+        " as cancel is returned and the request stays pending."
+    ),
+    arguments=(ArgDecl(name="TASK_ID", help="Task id."),),
+    options=(
+        _value("--host", "HOST", "Execution device: 'local' or a paired device.", default="local"),
+    ),
+    examples=("snow-agent task pause t-0000000000000000",),
+    output="stdout: pause result; --json: {schema_version, ok, state, paused_now}.",
+    errors=(
+        ("task_not_found", "No task with this id exists."),
+        ("invalid_task_state", "The task is completed or cancelled."),
+        ("stop_rollback_unsafe", "Changes could not be attributed; fix the workspace and retry."),
+    ),
+    side_effects=(
+        "Stops the task's agent process group and rolls back this task's"
+        " uncommitted changes; the task releases its project queue slot."
+    ),
+    next_steps=("snow-agent task resume TASK_ID",),
+)
+
+TASK_DELETE = _leaf(
+    path=("task", "delete"),
+    summary="Delete a task in any state, or its archive; idempotent.",
+    usage="snow-agent task delete TASK_ID [--host HOST]",
+    details=(
+        "Deletion runs the stop flow first for live tasks, then removes the"
+        " task record, its attempts/reports/steps, its task directory and its"
+        " scheduling entry - including any archive of it. The workspace, git"
+        " commits and the agent's own native session library are never touched."
+        " The idempotency key becomes a tombstone: resubmitting the same key"
+        " returns task_deleted; a new key submits a new task. Deleting an"
+        " unknown id succeeds with deleted=false so a lost HTTP response can"
+        " be retried safely."
+    ),
+    arguments=(ArgDecl(name="TASK_ID", help="Task id."),),
+    options=(
+        _value("--host", "HOST", "Execution device: 'local' or a paired device.", default="local"),
+    ),
+    examples=("snow-agent task delete t-0000000000000000",),
+    output="stdout: deletion result; --json: {schema_version, ok, deleted}.",
+    errors=(
+        ("stop_rollback_unsafe", "Changes could not be attributed; fix the workspace and retry."),
+    ),
+    side_effects=(
+        "Removes the task's rows, directories and archive; never modifies the"
+        " project workspace or git history."
+    ),
+    next_steps=("snow-agent task list",),
+)
+
+TASK_RESUME = _leaf(
+    path=("task", "resume"),
+    summary="Verify a paused/blocked/unknown task and continue it.",
+    usage="snow-agent task resume TASK_ID [--host HOST]",
+    details=(
+        "Resume first re-verifies recorded facts (processes stopped, reports,"
+        " git baselines), then requeues the task at the current queue tail of"
+        " its project - it never preempts a running task or jumps ahead of"
+        " waiting ones, and its immutable history order (seq) is unchanged."
+        " A fresh retry cycle opens: the same bounded budget as automatic"
+        " retries applies again. It reuses the native session when one is"
+        " still valid; without a session the implementation restarts from the"
+        " immutable plan and verified facts, and a commit stage without a"
+        " session opens a session that only reports the remaining commits."
+        " Completed and cancelled tasks are never resumed; a queued or running"
+        " task rejects resume. If a later task moved a repository off this"
+        " task's frozen baseline, resume returns resume_not_ready and keeps"
+        " the paused state untouched."
+    ),
+    arguments=(ArgDecl(name="TASK_ID", help="Task id."),),
+    options=(
+        _value("--host", "HOST", "Execution device: 'local' or a paired device.", default="local"),
+    ),
+    examples=("snow-agent task resume t-0000000000000000",),
+    output="stdout: resume verdict; --json: {schema_version, ok, state, stage, verification}.",
+    errors=(
+        ("task_not_found", "No task with this id exists."),
+        ("invalid_task_state", "The task is queued/running/completed/cancelled."),
+        ("resume_not_ready", "Verification cannot continue the task yet."),
+    ),
+    side_effects=(
+        "Requeues the task on the execution device at its project's queue"
+        " tail; a worker continues the verified stage."
+    ),
+    next_steps=("snow-agent task show TASK_ID",),
+)
+
+TASK_REPORT = _leaf(
+    path=("task", "report"),
+    summary="Stage report used by the delegated agent (task environment only).",
+    usage="snow-agent task report TASK_ID --stage implemented|committed --evidence-file FILE",
+    details=(
+        "Run inside the active delegated task environment. TASK_ID is available as "
+        "$SNOW_TASK_ID; $SNOW_TASK_DIR is the absolute task directory. Write a UTF-8 JSON "
+        "object (at most 256 KiB) inside that directory and pass its absolute path. "
+        "The CLI validates the report and Git state before returning accepted. "
+        "On error, correct the indicated fields or workspace and retry in the same round.\n\n"
+        "IMPLEMENTED (implementation round): schema_version: 1; summary: non-empty text "
+        "describing the result; plan_adjustments: non-empty text describing review against "
+        "current code and any implementation adjustments (say none if unnecessary); "
+        "tests: non-empty text describing self-tests run and results; tests_passed: true; "
+        "no_change: boolean, true exactly when all project repositories have no changes. "
+        "Complete the plan, pass self-tests and update relevant tests/docs/instructions "
+        "before reporting. Preserve plan goals, acceptance criteria and original file. "
+        "Snow captures changed files and Git trees automatically. Successful reporting "
+        "authorizes the commit stage.\n\n"
+        "COMMITTED (commit round): schema_version: 1; commit_message: non-empty UTF-8 "
+        "text, at most 64 KiB, accurately summarizing the current changes. Do not modify "
+        "code or the plan. Reporting immediately commits the accepted implementation in "
+        "each changed repository; the CLI records hashes automatically. For no-change "
+        "tasks supply a message explaining the outcome; no empty commit is created. "
+        "Do not run git commit yourself. Workspace content, HEAD and branch must still "
+        "match the accepted implementation. A failed multi-repository report may have "
+        "committed earlier repositories: fix the error and retry; completed repositories "
+        "are checked and skipped. Identical accepted reports return the same receipt; "
+        "different content in an already accepted round is rejected."
+    ),
+    arguments=(ArgDecl(name="TASK_ID", help="Task id."),),
+    options=(
+        _value("--stage", "STAGE", "implemented or committed.", required=True),
+        _value(
+            "--evidence-file",
+            "FILE",
+            "Evidence JSON inside the task directory.",
+            required=True,
+        ),
+    ),
+    examples=(
+        'mkdir -p "$SNOW_TASK_DIR/products"',
+        'printf \'%s\\n\' \'{"schema_version":1,"summary":"Implemented the plan",'
+        '"plan_adjustments":"Reviewed current code; none needed",'
+        '"tests":"pytest: all passed","tests_passed":true,"no_change":false}\''
+        ' > "$SNOW_TASK_DIR/products/implemented.json"',
+        'snow-agent task report "$SNOW_TASK_ID" --stage implemented'
+        ' --evidence-file "$SNOW_TASK_DIR/products/implemented.json"',
+        'printf \'%s\\n\' \'{"schema_version":1,"commit_message":"feat: implement the plan"}\''
+        ' > "$SNOW_TASK_DIR/products/committed.json"',
+        'snow-agent task report "$SNOW_TASK_ID" --stage committed'
+        ' --evidence-file "$SNOW_TASK_DIR/products/committed.json"',
+    ),
+    output="stdout: acceptance receipt; --json: {schema_version, ok, status, receipt_id}.",
+    errors=(
+        ("report_env_missing", "Run outside a delegated task environment."),
+        ("task_ipc_unreachable", "The execution round is not running."),
+        ("stale_attempt", "The token or round no longer matches."),
+        ("invalid_stage", "The stage cannot be reported in this round."),
+        ("report_conflict", "A different report for this round already exists."),
+        ("invalid_evidence", "Fix the named missing/invalid evidence field and retry."),
+        ("change_list_mismatch", "no_change disagrees with actual Git changes."),
+        ("commit_precondition_failed", "Workspace or HEAD changed since acceptance."),
+        ("repository_set_changed", "The project repository set changed."),
+        ("git_failed", "A Git operation or hook failed; fix it and retry."),
+    ),
+    side_effects=(
+        "Persists accepted evidence; committed reports stage and commit the accepted "
+        "changes on the execution device before returning success."
+    ),
+    next_steps=("snow-agent task show TASK_ID",),
+)
+
+DELEGATE = CommandDecl(
+    path=("delegate",),
+    summary="Submit development work to native coding agents.",
+    usage="snow-agent delegate SUBCOMMAND [OPTIONS]",
+    details=(
+        "Delegation runs a task on the device that owns the project. --workflow"
+        " selects the pipeline and defaults to coding: any task that may change"
+        " code must use coding, where the agent implements, self-tests and"
+        " lands a verified git commit. free just runs the prompt in the agent"
+        " and creates no git commit; reserve it for deliverables that are not"
+        " code changes, such as a test report or research. Delivered targets"
+        " are codex, opencode, claude-code, antigravity, zcode and cursor;"
+        " both workflows apply to every delivered target. Only targets passing"
+        " the current device's checks are listed."
+    ),
+    subcommands=(DELEGATE_SUBMIT, DELEGATE_TARGETS, DELEGATE_MODELS),
+)
+
+TASK = CommandDecl(
+    path=("task",),
+    summary="Inspect and control delegated tasks.",
+    usage="snow-agent task SUBCOMMAND [OPTIONS]",
+    details=(
+        "Tasks are persistent: list/show work after the caller disconnects."
+        " The fixed queue is internal; same-project tasks run strictly in"
+        " enqueue order. Failed executions retry a bounded number of times"
+        " and then park in paused, which frees the queue: cancel, pause and"
+        " delete share one stop flow that also rolls back the task's own"
+        " uncommitted changes. Terminal history is archived after 20 entries"
+        " and stays reachable through 'task list --type history' and"
+        " 'task show'."
+    ),
+    subcommands=(
+        TASK_LIST,
+        TASK_SHOW,
+        TASK_CANCEL,
+        TASK_PAUSE,
+        TASK_DELETE,
+        TASK_RESUME,
+        TASK_REPORT,
+    ),
+)

@@ -1,0 +1,391 @@
+"""Draft editing, slash completion and input history recall."""
+
+from __future__ import annotations
+
+from typing import Any, Protocol
+
+from textual.binding import Binding
+from textual.containers import Vertical
+from textual.widgets import Static, TextArea
+
+from .commands import CHAT_COMMANDS
+
+#: Input height range in display rows: compact when empty, capped growth.
+_INPUT_MIN_HEIGHT = 1
+_INPUT_MAX_HEIGHT = 8
+_INPUT_BORDER_ROWS = 2  # TextArea renders a default tall border, included in height
+
+
+class ChatInputActions(Protocol):
+    """Actions routed by the chat host, including session and modal requests."""
+
+    @property
+    def turn_running(self) -> bool: ...
+    def cancel_exit_window(self) -> None: ...
+    def handle_ctrl_c(self) -> None: ...
+    def request_exit(self) -> None: ...
+    def open_history_search(self) -> None: ...
+    def open_key_help(self) -> None: ...
+    def toggle_completed_turns(self) -> None: ...
+    def toggle_final_only(self) -> None: ...
+    def scroll_conversation(self, direction: str) -> None: ...
+    def execute_command(self, text: str) -> None: ...
+    def submit_message(self, text: str) -> None: ...
+    def recall_queued(self) -> str | None: ...
+    def resume_queue(self) -> None: ...
+
+
+class ChatInput(TextArea):
+    """The chat draft editor.
+
+    Enter submits, shift+enter (and alt+enter when the terminal reports it)
+    inserts a newline, and the app layer decides between send, queue and
+    commands. All routing happens in ``_on_key`` so the widget's default
+    bindings (copy on ctrl+c, redo on ctrl+y, escape focus moves) never
+    swallow chat keys. Bracketed paste arrives as one ``Paste`` event and
+    is inserted as text - it can never trigger a submit by itself.
+    """
+
+    BINDINGS = [
+        Binding("enter", "submit", "Send", show=True),
+        Binding("shift+enter", "newline", "Newline", show=True),
+        Binding("ctrl+r", "history_search", "Search", show=True),
+        Binding("ctrl+o", "toggle_turns", "Collapse", show=True),
+        Binding("ctrl+t", "toggle_view", "Final only", show=True),
+        Binding("alt+b", "cursor_word_left", show=False),
+        Binding("alt+f", "cursor_word_right", show=False),
+    ]
+
+    def __init__(self, actions: ChatInputActions, menu: Vertical, **kwargs: Any) -> None:
+        super().__init__("", **kwargs)
+        self._actions = actions
+        self._menu = menu
+        self.menu_open = False
+        self._matches: list[dict[str, str]] = []
+        self._menu_index = 0
+        self.draft_history: list[str] = []
+        self._hist_pos: int | None = None
+        self._hist_draft = ""
+        self._last_kill: str = ""
+        self._height_lines: int = 0  # forces the first height write
+
+    def on_mount(self) -> None:
+        self._refresh_height()
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if event.text_area is self:
+            self._refresh_height()
+            self.sync_menu()
+
+    # ---- height ------------------------------------------------------------
+
+    def _refresh_height(self) -> None:
+        try:
+            lines = self.wrapped_document.height
+        except Exception:  # noqa: BLE001 - before the first layout pass
+            lines = self.document.line_count
+        lines = max(_INPUT_MIN_HEIGHT, min(_INPUT_MAX_HEIGHT, lines))
+        total = lines + _INPUT_BORDER_ROWS
+        if total != self._height_lines:
+            self._height_lines = total
+            self.styles.height = total
+
+    # ---- editing helpers ---------------------------------------------------
+
+    def _line_ends_with_continuation(self) -> bool:
+        row = self.cursor_location[0]
+        return self.document.get_line(row).endswith("\\")
+
+    def _strip_continuation_and_newline(self) -> None:
+        row, _column = self.cursor_location
+        line = self.document.get_line(row)
+        self.delete((row, len(line) - 1), (row, len(line)))
+        self.insert("\n")
+
+    def _capture_kill(self, key: str) -> None:
+        """Record the text the upcoming delete binding will remove."""
+        if self.selected_text:
+            self._last_kill = self.selected_text
+            return
+        cursor = self.cursor_location
+        if key == "ctrl+w":
+            target = self.get_cursor_word_left_location()
+        elif key == "ctrl+u":
+            target = (cursor[0], 0)
+        else:  # ctrl+k: to line end, or the newline when at the line end
+            line = self.document.get_line(cursor[0])
+            if cursor[1] < len(line):
+                target = (cursor[0], len(line))
+            elif cursor[0] < self.document.line_count - 1:
+                self._last_kill = "\n"
+                return
+            else:
+                return
+        if target is None:
+            return
+        start, end = sorted((target, cursor))
+        if start != end:
+            self._last_kill = self.get_text_range(start, end)
+
+    def _yank(self) -> None:
+        if self._last_kill:
+            self.insert(self._last_kill)
+
+    # ---- display-line geometry (wrap-aware up/down boundaries) ----------
+
+    def _display_row(self) -> int:
+        try:
+            return self.wrapped_document.location_to_offset(self.cursor_location).y
+        except Exception:  # noqa: BLE001 - before the first layout pass
+            return self.cursor_location[0]
+
+    def _at_first_display_row(self) -> bool:
+        return self._display_row() == 0
+
+    def _at_last_display_row(self) -> bool:
+        try:
+            total = self.wrapped_document.height
+        except Exception:  # noqa: BLE001 - before the first layout pass
+            total = self.document.line_count
+        return self._display_row() >= total - 1
+
+    # ---- key routing ---------------------------------------------------------
+
+    async def _on_key(self, event: Any) -> None:
+        """Route chat keys before any binding and before TextArea's insert.
+
+        Textual dispatches ``_on_key`` handlers for every class in the
+        MRO until ``prevent_default``: a handled key here stops and
+        prevents, so TextArea's insertion logic (enter → newline,
+        escape → focus move) and the widget bindings (ctrl+c → copy,
+        ctrl+y → redo) never see it. Unhandled keys fall through to
+        TextArea's own handling via the dispatcher - do not call
+        ``super()._on_key`` here or characters insert twice.
+        """
+        actions = self._actions
+        key = event.key
+        if key != "ctrl+c":
+            # any other operation cancels the double-ctrl+c exit window
+            actions.cancel_exit_window()
+        handled = True
+        if key == "enter":
+            # Defensive guard: if an extended-key enter event still carries
+            # printable IME text, insert it instead of submitting.
+            if (
+                event.is_printable
+                and isinstance(event.character, str)
+                and event.character not in ("\r", "\n")
+            ):
+                self.insert(event.character)
+            elif self._line_ends_with_continuation():
+                self._strip_continuation_and_newline()
+            else:
+                self.handle_enter()
+        elif key in ("shift+enter", "alt+enter"):
+            self.insert("\n")
+        elif key == "ctrl+j":
+            # Ctrl+J newline is removed; consume raw LF / Ctrl+J as a no-op
+            # so neither inserts a newline nor gets misread as submit.
+            handled = True
+        elif key == "ctrl+c":
+            actions.handle_ctrl_c()
+        elif key == "escape":
+            self.close_menu()
+        elif key == "ctrl+d":
+            if not self.text and not actions.turn_running:
+                actions.request_exit()
+            else:
+                handled = False  # default delete-right
+        elif key == "ctrl+r":
+            actions.open_history_search()
+        elif key == "ctrl+o":
+            actions.toggle_completed_turns()
+        elif key == "ctrl+t":
+            actions.toggle_final_only()
+        elif key == "up":
+            self.handle_input_up()
+        elif key == "down":
+            self.handle_input_down()
+        elif key in ("pageup", "pagedown", "ctrl+end"):
+            # read the conversation without touching the draft
+            actions.scroll_conversation(
+                {"pageup": "page_up", "pagedown": "page_down", "ctrl+end": "end"}[key]
+            )
+        elif key == "tab":
+            handled = self.handle_input_tab()
+        elif key == "ctrl+y":
+            self._yank()
+        elif key in ("ctrl+w", "ctrl+u", "ctrl+k"):
+            self._capture_kill(key)
+            handled = False  # the widget's delete binding performs it
+        elif key in ("ctrl+underscore", "ctrl+z"):
+            self.action_undo()
+        elif key == "question_mark":
+            if self.text == "":
+                actions.open_key_help()
+            else:
+                handled = False  # plain character
+        else:
+            handled = False
+        if handled:
+            event.stop()
+            event.prevent_default()
+
+    # display actions: routing happens in _on_key, these keep the footer
+    # honest and stay correct if a binding ever fires directly.
+    def action_submit(self) -> None:
+        self._self.handle_enter()
+
+    def action_newline(self) -> None:
+        self.insert("\n")
+
+    def action_history_search(self) -> None:
+        self._actions.open_history_search()
+
+    def action_toggle_turns(self) -> None:
+        self._actions.toggle_completed_turns()
+
+    def action_toggle_view(self) -> None:
+        self._actions.toggle_final_only()
+
+    def handle_enter(self) -> None:
+        """Interpret the draft and hand a command or message to the host."""
+        self._actions.cancel_exit_window()
+        if self.menu_open:
+            self._menu_confirm()
+            return
+        text = self.text
+        if not text.strip():
+            self._actions.resume_queue()
+            return
+        if text.startswith("\\") and "\n" not in text:
+            text = text[1:]  # escaped command or other literal text
+        elif text.startswith("/") and "\n" not in text:
+            self._actions.execute_command(text)
+            return
+        self.record_history(text)
+        self.set_draft("")
+        self._actions.submit_message(text)
+
+    def set_draft(self, text: str) -> None:
+        self.text = text
+        self.move_cursor(self.document.end)
+        self._refresh_height()
+
+    def record_history(self, text: str) -> None:
+        if text and (not self.draft_history or self.draft_history[-1] != text):
+            self.draft_history.append(text)
+            del self.draft_history[:-200]
+
+    def reset_recall(self) -> None:
+        self._hist_pos = None
+
+    def sync_menu(self) -> None:
+        text = self.text
+        active = text.startswith("/") and not text.startswith("\\") and "\n" not in text
+        if not active:
+            self.close_menu()
+            return
+        token = text.split(" ", 1)[0]
+        matches = [cmd for cmd in CHAT_COMMANDS if cmd["name"].startswith(token)]
+        if not matches:
+            self.close_menu()
+            return
+        self._matches = matches
+        if self._menu_index >= len(matches):
+            self._menu_index = 0
+        self._render_menu()
+
+    def _render_menu(self) -> None:
+        menu = self._menu
+        menu.remove_children()
+        for index, cmd in enumerate(self._matches):
+            row = Static(
+                f"{cmd['usage']:<14}{cmd['description']}",
+                classes="cmd",
+                markup=False,
+            )
+            if index == self._menu_index:
+                row.add_class("cmd-sel")
+            menu.mount(row)
+        menu.display = True
+        self.menu_open = True
+
+    def close_menu(self) -> None:
+        if not self.menu_open:
+            return
+        self.menu_open = False
+        self._menu_index = 0
+        menu = self._menu
+        menu.remove_children()
+        menu.display = False
+
+    def _menu_move(self, delta: int) -> None:
+        if not self._matches:
+            return
+        count = len(self._matches)
+        self._menu_index = (self._menu_index + delta) % count
+        self._render_menu()
+
+    def _menu_confirm(self) -> None:
+        text = self.text.strip()
+        token = text.split(" ", 1)[0]
+        known = {cmd["name"] for cmd in CHAT_COMMANDS}
+        if token in known:
+            # A complete command (possibly with an argument) wins over the
+            # highlighted candidate so "/model ID" switches directly.
+            self.close_menu()
+            self._actions.execute_command(text)
+            return
+        matches = self._matches
+        if matches and 0 <= self._menu_index < len(matches):
+            cmd = matches[self._menu_index]
+            self.close_menu()
+            self._actions.execute_command(cmd["name"])
+            return
+        self.close_menu()
+        self._actions.execute_command(token)
+
+    def handle_input_up(self) -> None:
+        if self.menu_open:
+            self._menu_move(-1)
+            return
+        if not self._at_first_display_row():
+            self.action_cursor_up()  # move inside the draft first
+            return
+        text = self._actions.recall_queued()
+        if text is not None:
+            self.set_draft(text)
+            return
+        if self._hist_pos is None:
+            self._hist_pos = len(self.draft_history)
+            self._hist_draft = self.text
+        if self._hist_pos > 0:
+            self._hist_pos -= 1
+            self.set_draft(self.draft_history[self._hist_pos])
+
+    def handle_input_down(self) -> None:
+        if self.menu_open:
+            self._menu_move(1)
+            return
+        if not self._at_last_display_row():
+            self.action_cursor_down()
+            return
+        if self._hist_pos is None:
+            return
+        self._hist_pos += 1
+        if self._hist_pos >= len(self.draft_history):
+            self._hist_pos = None
+            self.set_draft(self._hist_draft)
+        else:
+            self.set_draft(self.draft_history[self._hist_pos])
+
+    def handle_input_tab(self) -> bool:
+        """Tab completes the highlighted candidate; without the menu it
+        returns ``False`` so the TextArea inserts its indent."""
+        if self.menu_open and self._matches:
+            cmd = self._matches[self._menu_index]
+            self.set_draft(cmd.get("completion", cmd["name"]))
+            self.sync_menu()
+            return True
+        return False

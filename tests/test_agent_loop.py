@@ -2,9 +2,9 @@
 
 Loop tests run :class:`AgentSession` against a scripted fake adapter, so no
 network call happens. OpenAI adapter tests drive the real adapter through
-the :func:`snow_agent.core.model_adapter._openai_sdk_client` seam;
+the :func:`snow_agent.core.model_openai._openai_sdk_client` seam;
 Anthropic adapter tests patch
-:func:`snow_agent.core.model_adapter._anthropic_sdk_client`. Both seams
+:func:`snow_agent.core.model_anthropic._anthropic_sdk_client`. Both seams
 receive an official SDK client backed by an ``httpx2.AsyncClient`` on a
 ``MockTransport`` that records every request and serves canned SSE byte
 streams or non-2xx responses. Async code is driven with ``asyncio.run``
@@ -23,7 +23,7 @@ from typing import Any
 import httpx2
 import pytest
 
-from snow_agent.core import agent_loop, model_adapter
+from snow_agent.core import agent_loop, model_adapter, model_anthropic, model_openai, model_thinking
 from snow_agent.core.agent_loop import (
     AgentSession,
     LoopLimits,
@@ -139,7 +139,7 @@ class FakeAnthropicHttp:
                     base_url=base_url, api_key=api_key, http_client=http, max_retries=0
                 )
 
-            monkeypatch.setattr(model_adapter, seam, openai_factory)
+            monkeypatch.setattr(model_openai, seam, openai_factory)
             return self
 
         from anthropic import AsyncAnthropic
@@ -160,7 +160,7 @@ class FakeAnthropicHttp:
                 max_retries=0,
             )
 
-        monkeypatch.setattr(model_adapter, seam, anthropic_factory)
+        monkeypatch.setattr(model_anthropic, seam, anthropic_factory)
         return self
 
     def __call__(self, request: Any) -> Any:
@@ -1748,7 +1748,7 @@ def test_fictional_enable_thinking_provider_added_by_mapping_data_only(
     # Add only mapping data (no code change) binding the fictional provider to enable_thinking.
     custom_table = copy.deepcopy(model_adapter.load_thinking_mappings())
     custom_table["providers"]["fictional-qwen-cloud"] = "enable_thinking"
-    monkeypatch.setattr(model_adapter, "_CACHED_THINKING_MAPPINGS", custom_table)
+    monkeypatch.setattr(model_thinking, "_CACHED_THINKING_MAPPINGS", custom_table)
 
     fake.responses.append(_openai_sse(_finish_chunks()))
     fake.responses.append(_openai_sse(_finish_chunks()))

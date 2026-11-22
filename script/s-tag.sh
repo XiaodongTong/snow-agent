@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 发布打版：升级 src/snow_agent/__init__.py 的 __version__ 与 README 的 PyPI 链接，
-# 创建发布 commit 与 vX.Y.Z tag 并直接推送。不做发布前检查。
+# 创建发布 commit 与 vX.Y.Z tag 并推送。
 # 用法：s-tag.sh [1|2|3|X.Y.Z]：1=大版本 2=中间版本 3=小版本（缺省） X.Y.Z=指定版本
 set -euo pipefail
 
@@ -74,6 +74,8 @@ fi
 if git ls-remote --tags origin "refs/tags/$TAG" 2>/dev/null | grep -q "$TAG"; then
   die "远程 origin 已存在 tag $TAG"
 fi
+
+python3 script/check_source_budget.py
 
 # 改写版本号
 perl -pi -e 's/^__version__ = "\d+\.\d+\.\d+"$/__version__ = "'"$NEW_VERSION"'"/' "$VERSION_FILE"

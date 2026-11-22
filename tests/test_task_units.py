@@ -113,6 +113,40 @@ def test_store_roundtrip_and_idempotency(snow_config: Path, tmp_path: Path) -> N
     assert second["seq"] == 2
 
 
+def test_concurrent_claimants_preserve_project_fifo(snow_config: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    store = TaskStore(snow_config)
+    store.init()
+
+    def create(key: str) -> str:
+        return store.create_task(
+            project_key="/fifo-project", agent="codex", workflow="coding",
+            input_path="input.md", input_sha256="plan-hash",
+            idempotency_key=key, fingerprint=key,
+        )["task_id"]
+
+    head, tail = create("head"), create("tail")
+    barrier = Barrier(3)
+
+    def claim(task_id: str, pid: int) -> tuple[str, int, bool]:
+        barrier.wait(timeout=5)
+        other_store = TaskStore(snow_config)
+        return task_id, pid, other_store.claim_task(task_id, pid, "worker-start")
+
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        claims = [
+            executor.submit(claim, task_id, pid)
+            for task_id, pid in ((head, 101), (head, 102), (tail, 103))
+        ]
+        winners = [(task, pid) for task, pid, ok in (f.result() for f in claims) if ok]
+    assert len(winners) == 1
+    assert winners[0][0] == head
+    assert store.get_task(head)["worker_pid"] == winners[0][1]
+    assert store.get_task(tail)["state"] == "queued"
+
+
 def test_claim_respects_project_fifo(snow_config: Path) -> None:
     store = TaskStore()
     store.init()

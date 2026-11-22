@@ -1,0 +1,992 @@
+"""First-run and in-chat provider setup with injected adapters."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any
+
+from textual.widgets import Input, OptionList, Static, TextArea
+
+from _agent_tui_harness import (
+    FakeTuiSession,
+    WaitBrief,
+    focus_and_enter,
+    open_model_picker,
+    pick_highlighted,
+    screen_query,
+    static_texts,
+    type_text,
+    wait_until,
+)
+from snow_agent.core.agent_loop import (
+    TurnFinished,
+)
+from snow_agent.core.agent_tools import WorkspaceTools
+from snow_agent.entrypoints import tui
+from snow_agent.entrypoints.agent_tui.provider_setup import _default_provider_saver
+
+
+def _mini_catalog() -> Any:
+    from snow_agent.core.provider_catalog import ProviderCatalog
+
+    return ProviderCatalog(
+        {
+            "minimax-cn": {
+                "name": "MiniMax China",
+                "api": "https://api.minimaxi.com/anthropic",
+                "env": ["MINIMAX_API_KEY"],
+                "models": {
+                    "MiniMax-M2.5": {"name": "MiniMax M2.5", "reasoning": False},
+                },
+            },
+            "zhipu": {
+                "name": "Zhipu GLM",
+                "api": "https://open.bigmodel.cn/api/paas/v4",
+                "env": ["ZHIPUAI_API_KEY"],
+                "models": {
+                    "glm-4.7": {
+                        "name": "GLM-4.7",
+                        "reasoning": True,
+                        "reasoning_options": [
+                            {"type": "effort", "values": ["low", "high"]}
+                        ],
+                    }
+                },
+            },
+        }
+    )
+
+
+
+def _discovered() -> Any:
+    from snow_agent.core.provider_models import DiscoveredModel
+
+    return [
+        DiscoveredModel(
+            id="glm-4.6", name=None, reasoning=False, reasoning_options=(), source="endpoint"
+        ),
+        DiscoveredModel(
+            id="glm-4.7",
+            name="GLM-4.7",
+            reasoning=True,
+            reasoning_options=({"type": "effort", "values": ["low", "high"]},),
+            source="endpoint",
+        ),
+    ]
+
+
+
+async def wait_for_stage(app: Any, pilot: Any, selector: str) -> None:
+    await wait_until(lambda: bool(app.query(selector)), pilot)
+    await pilot.pause()
+
+
+
+def test_setup_wizard_saves_provider_and_models(tmp_path: Path) -> None:
+    from snow_agent.core.agent_models import load_models_config, read_api_key
+
+    config_path = tmp_path / "cfg" / "models.yaml"
+
+    async def lister(**kwargs: Any) -> list[Any]:
+        return _discovered()
+
+    app = tui.ProviderSetupApp(
+        config_path=config_path,
+        catalog_loader=_mini_catalog,
+        model_lister=lister,
+        saver=_default_provider_saver,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await wait_for_stage(app, pilot, "#provider-list")
+            # Root provider page has no previous step: Esc Back is hidden from Footer
+            assert app.check_action("wizard_back", ()) is False
+            footer_text = app.screen._compositor.render_strips()[-1].text
+            assert "Back" not in footer_text
+
+            filter_input = app.query_one("#provider-filter", Input)
+            assert filter_input.has_focus  # typing filters immediately
+            # typing narrows the list and highlights the match
+            filter_input.value = "zhip"
+            await pilot.pause()
+            picker = app.query_one("#provider-list", OptionList)
+            assert picker.get_option_at_index(picker.highlighted).id == "zhipu"
+            await pilot.press("enter")
+
+            # Step 1/2: single Base URL input with catalog default + Esc Back visible
+            await wait_for_stage(app, pilot, "#base-url")
+            assert app.check_action("wizard_back", ()) is True
+            assert not app.query("#api-key")
+            base_url = app.query_one("#base-url", Input)
+            assert base_url.has_focus
+            assert base_url.value == "https://open.bigmodel.cn/api/paas/v4"
+            await pilot.press("enter")  # accepts catalog default -> Step 2/2 API key
+
+            # Step 2/2: single masked API key input, enter fetches immediately
+            await wait_for_stage(app, pilot, "#api-key")
+            assert not app.query("#base-url")
+            api_key = app.query_one("#api-key", Input)
+            assert api_key.has_focus
+            assert api_key.password is True
+            api_key.value = "wizard-key-1"
+            await pilot.press("enter")
+
+            # Model stage: enter directly saves and exits without a Save button
+            await wait_for_stage(app, pilot, "#model-list")
+            assert not app.query("#save-provider")
+            models = app.query_one("#model-list", OptionList)
+            assert [str(option.prompt) for option in models.options] == [
+                "glm-4.6",
+                "glm-4.7  · thinking",
+            ]
+            await pilot.press("down")
+            await pilot.pause()
+            await pilot.press("enter")  # single enter saves and exits immediately
+            await wait_until(lambda: app.result is not None, pilot)
+
+    asyncio.run(scenario())
+    assert app.result == config_path
+    config = load_models_config(config_path)
+    assert [entry.id for entry in config.entries] == ["zhipu/glm-4.6", "zhipu/glm-4.7"]
+    assert config.default_id == "zhipu/glm-4.7"
+    assert read_api_key(config.entries[0]) == "wizard-key-1"
+    assert config.entries[1].reasoning is True
+    assert config.entries[1].reasoning_options == (
+        {"type": "effort", "values": ["low", "high"]},
+    )
+
+
+
+def test_setup_wizard_provider_search_arrows_empty_result_and_minimax_catalog_url(
+    tmp_path: Path,
+) -> None:
+    """Focus stays in provider filter while ↑/↓ move highlight; empty result never mis-selects."""
+    config_path = tmp_path / "cfg" / "models.yaml"
+    captured_urls: list[str] = []
+
+    async def lister(**kwargs: Any) -> list[Any]:
+        captured_urls.append(str(kwargs["base_url"]))
+        return _discovered()
+
+    app = tui.ProviderSetupApp(
+        config_path=config_path,
+        catalog_loader=_mini_catalog,
+        model_lister=lister,
+        saver=_default_provider_saver,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await wait_for_stage(app, pilot, "#provider-list")
+            filter_input = app.query_one("#provider-filter", Input)
+            picker = app.query_one("#provider-list", OptionList)
+            assert filter_input.has_focus
+            # Empty query: Custom endpoint is at index 0, followed by catalog providers
+            assert picker.get_option_at_index(0).id == "__custom__"
+            assert picker.highlighted == 0
+
+            # ↑/↓ move highlight while focus stays on #provider-filter
+            await pilot.press("down")
+            await pilot.pause()
+            assert filter_input.has_focus
+            assert picker.get_option_at_index(picker.highlighted).id == "minimax-cn"
+            await pilot.press("down")
+            await pilot.pause()
+            assert filter_input.has_focus
+            assert picker.get_option_at_index(picker.highlighted).id == "zhipu"
+            await pilot.press("up")
+            await pilot.pause()
+            assert filter_input.has_focus
+            assert picker.get_option_at_index(picker.highlighted).id == "minimax-cn"
+
+            # Continuing to type filters immediately (still focused in search box)
+            await type_text(pilot, "no-such-provider")
+            await pilot.pause()
+            assert picker.option_count == 0
+            assert picker.highlighted is None
+            # Empty result: Enter must NOT select Custom endpoint or leave providers stage
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.query("#provider-list")
+            assert not app.query("#base-url")
+            assert not app.query("#custom-id")
+
+            # Searching "mini" highlights MiniMax China; Enter opens its catalog default URL
+            filter_input.value = "mini"
+            await pilot.pause()
+            assert picker.get_option_at_index(picker.highlighted).id == "minimax-cn"
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#base-url")
+            base_url = app.query_one("#base-url", Input)
+            # Catalog URL for MiniMax China is preserved verbatim (never hardcoded)
+            assert base_url.value == "https://api.minimaxi.com/anthropic"
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#api-key")
+            app.query_one("#api-key", Input).value = "mm-key"
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#model-list")
+            # Clicking a model directly saves and exits without any Save button
+            models = app.query_one("#model-list", OptionList)
+            await pilot.click(models, offset=(2, 1))
+            await wait_until(lambda: app.result is not None, pilot)
+
+    asyncio.run(scenario())
+    assert captured_urls == ["https://api.minimaxi.com/anthropic"]
+    assert app.result == config_path
+
+
+
+def test_setup_wizard_esc_back_preserves_form_draft(tmp_path: Path) -> None:
+    config_path = tmp_path / "models.yaml"
+
+    async def lister(**kwargs: Any) -> list[Any]:
+        return _discovered()
+
+    app = tui.ProviderSetupApp(
+        config_path=config_path,
+        catalog_loader=_mini_catalog,
+        model_lister=lister,
+        saver=_default_provider_saver,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await wait_for_stage(app, pilot, "#provider-list")
+            app.query_one("#provider-filter", Input).value = "zhip"
+            await pilot.pause()
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#base-url")
+            app.query_one("#base-url", Input).value = "https://custom.zhipu.example/v4"
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#api-key")
+            app.query_one("#api-key", Input).value = "wizard-key-2"
+            await pilot.press("enter")  # fetch
+            await wait_for_stage(app, pilot, "#model-list")
+            # esc walks back: models -> api_key (key intact)
+            await pilot.press("escape")
+            await wait_for_stage(app, pilot, "#api-key")
+            assert app.query_one("#api-key", Input).value == "wizard-key-2"
+            # esc again: api_key -> base_url (edited URL intact)
+            await pilot.press("escape")
+            await wait_for_stage(app, pilot, "#base-url")
+            assert app.query_one("#base-url", Input).value == "https://custom.zhipu.example/v4"
+            # esc again: base_url -> providers (query intact, Back hidden)
+            await pilot.press("escape")
+            await wait_for_stage(app, pilot, "#provider-filter")
+            assert app.query_one("#provider-filter", Input).value == "zhip"
+            assert app.check_action("wizard_back", ()) is False
+            # esc on the root stage does nothing harmful
+            await pilot.press("escape")
+            await pilot.pause()
+            assert app.query("#provider-filter")
+            # forward again: retained URL & key are enough to fetch
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#base-url")
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#api-key")
+            await pilot.press("enter")  # api-key retained → fetch
+            await wait_for_stage(app, pilot, "#model-list")
+
+    asyncio.run(scenario())
+    assert app.result is None  # never saved
+
+
+
+def test_setup_wizard_field_validation_focuses_offender(tmp_path: Path) -> None:
+    config_path = tmp_path / "models.yaml"
+    app = tui.ProviderSetupApp(
+        config_path=config_path,
+        catalog_loader=_mini_catalog,
+        model_lister=_unused_lister,
+        saver=_default_provider_saver,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await wait_for_stage(app, pilot, "#provider-list")
+            # custom endpoint via keyboard: first option is pre-highlighted
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#custom-id")
+            custom_id = app.query_one("#custom-id", Input)
+            assert custom_id.has_focus
+            # enter with an empty id: the error names the field and keeps it
+            await pilot.press("enter")
+            await pilot.pause()
+            assert "invalid_provider_id" in str(
+                app.query_one("#cred-status", Static).content
+            )
+            assert custom_id.has_focus
+            await type_text(pilot, "my-vllm")
+            await pilot.press("enter")  # custom-id → base-url step
+            await wait_for_stage(app, pilot, "#base-url")
+            base_url = app.query_one("#base-url", Input)
+            assert base_url.has_focus
+            # invalid base URL keeps focus and reports invalid_base_url
+            base_url.value = "ftp://bad"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert "invalid_base_url" in str(
+                app.query_one("#cred-status", Static).content
+            )
+            assert base_url.has_focus
+            base_url.value = "https://my.endpoint/v1"
+            await pilot.press("enter")  # base-url → api-key step
+            await wait_for_stage(app, pilot, "#api-key")
+            assert app.query_one("#api-key", Input).has_focus
+            await pilot.press("enter")  # submit with no key
+            await pilot.pause()
+            status = str(app.query_one("#cred-status", Static).content)
+            assert "missing_api_key" in status
+            assert app.query_one("#api-key", Input).has_focus
+
+    asyncio.run(scenario())
+
+
+
+async def _unused_lister(**kwargs: Any) -> list[Any]:
+    return []
+
+
+
+def test_setup_wizard_fetch_failure_then_retry(tmp_path: Path) -> None:
+    from snow_agent.core.errors import SnowError
+
+    config_path = tmp_path / "models.yaml"
+    calls: list[int] = []
+
+    async def lister(**kwargs: Any) -> list[Any]:
+        calls.append(1)
+        if len(calls) == 1:
+            raise SnowError(
+                "model_auth_failed",
+                "The endpoint rejected the credentials while listing models (HTTP 401).",
+                next_steps=("Check the API key and base URL, then retry the fetch.",),
+            )
+        return _discovered()
+
+    app = tui.ProviderSetupApp(
+        config_path=config_path,
+        catalog_loader=_mini_catalog,
+        model_lister=lister,
+        saver=_default_provider_saver,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await wait_for_stage(app, pilot, "#provider-list")
+            app.query_one("#provider-filter", Input).value = "zhip"
+            await pilot.pause()
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#base-url")
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#api-key")
+            app.query_one("#api-key", Input).value = "wizard-key-1"
+            await pilot.press("enter")
+            await wait_until(
+                lambda: "model_auth_failed"
+                in str(app.query_one("#cred-status", Static).content),
+                pilot,
+            )
+            # retry directly by pressing enter on the key again
+            app.query_one("#api-key", Input).value = "wizard-key-1"
+            await pilot.pause()
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#model-list")
+
+    asyncio.run(scenario())
+    assert len(calls) == 2
+
+
+
+def test_setup_wizard_slow_fetch_does_not_pull_back_after_leaving(
+    tmp_path: Path,
+) -> None:
+    """A late fetch result must not drag the user to a stage they left."""
+    config_path = tmp_path / "models.yaml"
+    release = asyncio.Event()
+    calls: list[int] = []
+
+    async def lister(**kwargs: Any) -> list[Any]:
+        calls.append(1)
+        await release.wait()
+        return _discovered()
+
+    app = tui.ProviderSetupApp(
+        config_path=config_path,
+        catalog_loader=_mini_catalog,
+        model_lister=lister,
+        saver=_default_provider_saver,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await wait_for_stage(app, pilot, "#provider-list")
+            app.query_one("#provider-filter", Input).value = "zhip"
+            await pilot.pause()
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#base-url")
+            await pilot.press("enter")  # URL advances to API key
+            await wait_for_stage(app, pilot, "#api-key")
+            app.query_one("#api-key", Input).value = "wizard-key-1"
+            await pilot.press("enter")  # slow fetch starts
+            await wait_until(
+                lambda: "Fetching models"
+                in str(app.query_one("#cred-status", Static).content),
+                pilot,
+            )
+            # walk back to base_url then providers while the request is in flight
+            await pilot.press("escape")
+            await wait_for_stage(app, pilot, "#base-url")
+            await pilot.press("escape")
+            await wait_for_stage(app, pilot, "#provider-list")
+            release.set()
+            for _ in range(10):
+                await pilot.pause()
+            # the late result landed but must not have advanced the stage
+            assert not app.query("#model-list")
+            assert app.query("#provider-list")
+            # forward again: the retained draft is enough to fetch and pass
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#base-url")
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#api-key")
+            await pilot.press("enter")  # api-key retained → fetch
+            await wait_for_stage(app, pilot, "#model-list")
+
+    asyncio.run(scenario())
+    assert len(calls) == 2
+    assert app.result is None  # never saved in this scenario
+
+
+
+def test_setup_wizard_catalog_failure_and_double_ctrl_c_quit(tmp_path: Path) -> None:
+    from snow_agent.core.errors import SnowError
+
+    def broken_loader() -> Any:
+        raise SnowError(
+            "provider_catalog_unavailable",
+            "The provider catalog could not be downloaded.",
+            next_steps=("Retry.",),
+        )
+
+    app = tui.ProviderSetupApp(
+        config_path=tmp_path / "models.yaml",
+        catalog_loader=broken_loader,
+        model_lister=_unused_lister,
+        saver=_default_provider_saver,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await wait_until(
+                lambda: "provider_catalog_unavailable"
+                in str(app.query_one("#catalog-status", Static).content),
+                pilot,
+            )
+            assert app.query("#retry-catalog")
+            assert app.check_action("wizard_back", ()) is False
+            # 1st ctrl+c shows exit confirmation and stays alive
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            assert app.is_running
+            hint = app.query_one("#setup-exit-status", Static)
+            assert hint.display is True
+            assert "再按一次 Ctrl+C 退出" in str(hint.content)
+            # Another key cancels confirmation
+            await pilot.press("tab")
+            await pilot.pause()
+            assert hint.display is False
+            assert app.is_running
+            # Two consecutive ctrl+c presses quit without saving
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            assert app.is_running
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            assert not app.is_running
+            assert app.result is None
+
+    asyncio.run(scenario())
+
+
+
+def test_setup_wizard_double_ctrl_c_works_while_input_focused(tmp_path: Path) -> None:
+    app = tui.ProviderSetupApp(
+        config_path=tmp_path / "models.yaml",
+        catalog_loader=_mini_catalog,
+        model_lister=_unused_lister,
+        saver=_default_provider_saver,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await wait_for_stage(app, pilot, "#provider-filter")
+            assert app.query_one("#provider-filter", Input).has_focus
+            # Even with Input focused, ctrl+c uses the unified exit confirmation
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            assert app.is_running
+            assert "再按一次 Ctrl+C 退出" in str(
+                app.query_one("#setup-exit-status", Static).content
+            )
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            assert not app.is_running
+            assert app.result is None
+
+    asyncio.run(scenario())
+
+
+
+def test_setup_wizard_and_model_picker_tolerate_corrupted_catalog(
+    tmp_path: Path,
+) -> None:
+    """Wizard and /model keep working with missing/corrupted catalog fields."""
+    from snow_agent.core.agent_models import load_models_config
+    from snow_agent.core.provider_catalog import ProviderCatalog
+    from snow_agent.core.provider_models import DiscoveredModel
+
+    corrupted_catalog = ProviderCatalog(
+        {
+            "broken/id": {"name": "Broken", "api": "https://api.example.com/v1"},
+            "bad-url": {"name": "Bad URL", "api": "ftp://nope"},
+            "zhipu": {
+                "name": ["Not a string"],  # degrades to 'zhipu'
+                "api": "https://open.bigmodel.cn/api/paas/v4",
+                "env": 12345,
+                "models": {
+                    "glm-degraded": {
+                        "name": {"bad": 1},
+                        "reasoning": True,
+                        "reasoning_options": [
+                            {"type": "effort", "values": 999},  # bad type
+                            {"type": "unknown_kind"},
+                        ],
+                    },
+                    "glm-healthy": {
+                        "name": "GLM Healthy",
+                        "reasoning": True,
+                        "reasoning_options": [
+                            {"type": "effort", "values": ["low", "high"]}
+                        ],
+                    },
+                },
+            },
+        }
+    )
+
+    config_path = tmp_path / "cfg" / "models.yaml"
+
+    async def lister(**kwargs: Any) -> list[DiscoveredModel]:
+        catalog_models = kwargs.get("catalog_models") or ()
+        return [
+            DiscoveredModel(
+                id=m.id,
+                name=m.name,
+                reasoning=m.reasoning,
+                reasoning_options=m.reasoning_options,
+                source="catalog",
+            )
+            for m in catalog_models
+        ]
+
+    wizard = tui.ProviderSetupApp(
+        config_path=config_path,
+        catalog_loader=lambda: corrupted_catalog,
+        model_lister=lister,
+        saver=_default_provider_saver,
+    )
+
+    async def run_wizard() -> None:
+        async with wizard.run_test(size=(80, 24)) as pilot:
+            await wait_for_stage(wizard, pilot, "#provider-list")
+            picker = wizard.query_one("#provider-list", OptionList)
+            option_ids = [opt.id for opt in picker.options]
+            # Broken providers were skipped; zhipu survived with degraded name.
+            assert option_ids == ["__custom__", "zhipu"]
+            filter_input = wizard.query_one("#provider-filter", Input)
+            filter_input.value = "zhip"
+            await pilot.pause()
+            assert picker.get_option_at_index(picker.highlighted).id == "zhipu"
+            await pilot.press("enter")
+            await wait_for_stage(wizard, pilot, "#base-url")
+            await pilot.press("enter")
+            await wait_for_stage(wizard, pilot, "#api-key")
+            wizard.query_one("#api-key", Input).value = "wizard-key-corrupt"
+            await pilot.press("enter")
+            await wait_for_stage(wizard, pilot, "#model-list")
+            models_list = wizard.query_one("#model-list", OptionList)
+            prompts = [str(opt.prompt) for opt in models_list.options]
+            # glm-degraded degraded to no-thinking; glm-healthy kept thinking.
+            assert prompts == ["glm-degraded", "glm-healthy  · thinking"]
+            models_list.highlighted = 0
+            await focus_and_enter(pilot, models_list)
+            await wait_until(lambda: wizard.result is not None, pilot)
+
+    asyncio.run(run_wizard())
+    config = load_models_config(config_path)
+    assert [e.id for e in config.entries] == ["zhipu/glm-degraded", "zhipu/glm-healthy"]
+    assert config.entries[0].reasoning is False
+    assert config.entries[0].reasoning_options == ()
+
+    # Now drive AgentTuiApp /model on the saved entries: switching to degraded
+    # model skips thinking picker and does not crash.
+    degraded_entry, healthy_entry = config.entries
+    session = FakeTuiSession(healthy_entry, [])
+    chat_app = tui.AgentTuiApp(
+        entries=config.entries,
+        entry=healthy_entry,
+        tools=WorkspaceTools(tmp_path),
+        workspace=tmp_path,
+        session_factory=lambda entry, tools, thinking=None: session,
+    )
+
+    async def run_chat() -> None:
+        async with chat_app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            picker = await open_model_picker(pilot, chat_app)
+            picker.highlighted = next(
+                index
+                for index, option in enumerate(picker.options)
+                if option.id == "zhipu/glm-degraded"
+            )
+            await pick_highlighted(pilot, picker)
+            await wait_until(
+                lambda: chat_app.current_entry.id == "zhipu/glm-degraded", pilot
+            )
+            assert chat_app.current_thinking is None
+
+    asyncio.run(run_chat())
+
+
+
+def _seed_config(tmp_path: Path) -> tuple[Path, Path]:
+    """A one-provider models.yaml (api_key_file, no inline key) in the workspace.
+
+    The config file itself therefore starts out unprotected for the file
+    tools, so a test can watch ``/connect`` protect it when the first
+    inline key arrives.
+    """
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "seed.key").write_text("seed-key-1\n", encoding="utf-8")
+    config_path = ws / "models.yaml"
+    config_path.write_text(
+        "default_model: openai-cn/gpt-test\n"
+        "providers:\n"
+        "  - id: openai-cn\n"
+        "    name: OpenAI China\n"
+        "    protocol: openai\n"
+        "    base_url: https://api.example.com/v1\n"
+        "    api_key_file: seed.key\n"
+        "    models:\n"
+        "      - id: gpt-test\n"
+        "        name: GPT Test\n",
+        encoding="utf-8",
+    )
+    return config_path, ws
+
+
+
+def _make_connect_app(
+    tmp_path: Path,
+    config_path: Path,
+    ws: Path,
+    lister: Any,
+    sessions: dict[str, FakeTuiSession] | None = None,
+    saver: Any = None,
+) -> tuple[Any, Any]:
+    """The chat app over the seeded config with the wizard collaborators injected."""
+    from snow_agent.core.agent_models import load_models_config
+
+    config = load_models_config(config_path)
+    store: dict[str, FakeTuiSession] = sessions if sessions is not None else {}
+
+    def factory(entry: Any, tools: Any, thinking: Any = None) -> FakeTuiSession:
+        if entry.id not in store:
+            store[entry.id] = FakeTuiSession(entry, [])
+        return store[entry.id]
+
+    tools = WorkspaceTools(ws, sensitive_paths=[item.api_key_path for item in config.entries])
+    app = tui.AgentTuiApp(
+        entries=config.entries,
+        entry=config.entries[0],
+        tools=tools,
+        workspace=ws,
+        session_factory=factory,
+        config_path=config_path,
+        catalog_loader=_mini_catalog,
+        model_lister=lister,
+        provider_saver=saver if saver is not None else _default_provider_saver,
+    )
+    return app, tools
+
+
+
+async def open_connect_wizard(pilot: Any, app: Any) -> None:
+    """Type /connect through the menu and wait for the wizard's provider page."""
+    await type_text(pilot, "/connect")
+    await pilot.press("enter")
+    await wait_until(
+        lambda: bool(screen_query(app, "#provider-list")), pilot
+    )
+
+
+
+def test_connect_wizard_adds_second_provider_refreshes_picker_and_switch_keeps_context(
+    tmp_path: Path,
+) -> None:
+    """The full /connect loop on a seeded one-provider config.
+
+    Saving merges the second provider into the loaded models.yaml (existing
+    provider and default_model preserved), refreshes the grouped /model
+    picker (both providers, non-selectable titles), keeps the current model
+    and session until an explicit switch, and protects the config file plus
+    new key paths for the running session.
+    """
+    from snow_agent.core.agent_models import load_models_config, read_api_key
+
+    config_path, ws = _seed_config(tmp_path)
+    key_marker = "connect-key-9"
+
+    async def lister(**kwargs: Any) -> list[Any]:
+        return _discovered()
+
+    app, tools = _make_connect_app(tmp_path, config_path, ws, lister)
+    before_bytes = config_path.read_bytes()
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            seeded_session = app.session
+            # seeded config carries no inline key: the file tools can read it
+            assert tools.execute("Read", {"path": "models.yaml"})["ok"] is True
+
+            # /connect is a menu candidate and opens the wizard as a modal
+            await type_text(pilot, "/co")
+            menu = app.query_one("#command-menu")
+            menu_text = "\n".join(str(child.content) for child in menu.children)
+            assert "/connect" in menu_text
+            await type_text(pilot, "nnect")
+            await pilot.press("enter")
+            await wait_until(lambda: bool(screen_query(app, "#provider-list")), pilot)
+            assert len(app.screen_stack) == 2
+            title = str(screen_query(app, ".stage-title").first().content)
+            assert "Add a model provider" in title
+            # the config file is protected before any key can be typed or saved
+            assert tools.execute("Read", {"path": "models.yaml"})["error"]["code"] == (
+                "sensitive_path"
+            )
+
+            # provider → base URL (catalog default) → masked key → models
+            filter_input = app.screen.query_one("#provider-filter", Input)
+            assert filter_input.has_focus
+            filter_input.value = "zhip"
+            await pilot.pause()
+            await pilot.press("enter")
+            await wait_until(lambda: bool(app.screen.query("#base-url")), pilot)
+            await pilot.pause()
+            await pilot.press("enter")
+            await wait_until(lambda: bool(app.screen.query("#api-key")), pilot)
+            key_input = app.screen.query_one("#api-key", Input)
+            assert key_input.password is True
+            key_input.value = key_marker
+            await pilot.press("enter")
+            await wait_until(lambda: bool(app.screen.query("#model-list")), pilot)
+            await pilot.press("enter")  # save and return to chat
+
+            await wait_until(lambda: len(app.screen_stack) == 1, pilot)
+            await wait_until(lambda: "Saved" in "\n".join(static_texts(app, ".note")), pilot)
+            notes = "\n".join(static_texts(app, ".note"))
+            assert key_marker not in notes  # the key never enters the chat
+            assert app.query_one("#input", TextArea).has_focus
+
+            # the picker lists both providers under non-selectable titles and
+            # keyboard navigation never rests on a title
+            picker = await open_model_picker(pilot, app)
+            options = list(picker.options)
+            labels = [str(option.prompt) for option in options]
+            assert "── OpenAI China ──" in labels
+            assert "── Zhipu GLM ──" in labels
+            assert any(option.id == "zhipu/glm-4.6" for option in options)
+            headers = [option for option in options if option.disabled]
+            assert len(headers) == 2
+            assert all(header.id is None for header in headers)
+            for _ in options:
+                await pilot.press("down")
+                await pilot.pause()
+                assert picker.get_option_at_index(picker.highlighted).disabled is False
+
+            # switch to the added model: thinking picker, context preserved
+            search = app.screen.query_one("#picker-search", Input)
+            search.value = "glm-4.7"
+            await pilot.pause()
+            await pilot.press("enter")
+            await wait_until(
+                lambda: bool(screen_query(app, "#thinking-picker-options")), pilot
+            )
+            await pilot.press("enter")  # provider default
+            await wait_until(lambda: app.current_entry.id == "zhipu/glm-4.7", pilot)
+            assert app.session is seeded_session  # same session, history intact
+            assert app.current_thinking is None
+
+    asyncio.run(scenario())
+    assert config_path.read_bytes() != before_bytes  # the wizard really saved
+
+    merged = load_models_config(config_path)
+    assert [entry.id for entry in merged.entries] == [
+        "openai-cn/gpt-test",
+        "zhipu/glm-4.6",
+        "zhipu/glm-4.7",
+    ]
+    assert merged.default_id == "openai-cn/gpt-test"  # existing default preserved
+    assert read_api_key(merged.entries[0]) == "seed-key-1"
+    assert read_api_key(merged.entries[1]) == key_marker
+    # the running session protects the config file (inline key) and the seed key
+    assert tools.execute("Read", {"path": "models.yaml"})["error"]["code"] == "sensitive_path"
+    assert tools.execute("Read", {"path": "seed.key"})["error"]["code"] == "sensitive_path"
+
+
+
+def test_connect_cancel_and_fetch_error_return_to_chat_without_changes(
+    tmp_path: Path,
+) -> None:
+    """Cancelling (double ctrl+c) or a failing fetch leaves config and session alone."""
+    config_path, ws = _seed_config(tmp_path)
+
+    async def lister(**kwargs: Any) -> list[Any]:
+        from snow_agent.core.errors import SnowError
+
+        raise SnowError(
+            "model_request_failed",
+            "The endpoint rejected the request.",
+            next_steps=("Check the base URL and key, then retry.",),
+        )
+
+    app, tools = _make_connect_app(tmp_path, config_path, ws, lister)
+    before_bytes = config_path.read_bytes()
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            session = app.session
+            await open_connect_wizard(pilot, app)
+            filter_input = app.screen.query_one("#provider-filter", Input)
+            filter_input.value = "zhip"
+            await pilot.pause()
+            await pilot.press("enter")
+            await wait_until(lambda: bool(app.screen.query("#base-url")), pilot)
+            await pilot.pause()
+            await pilot.press("enter")
+            await wait_until(lambda: bool(app.screen.query("#api-key")), pilot)
+            app.screen.query_one("#api-key", Input).value = "doomed-key"
+            await pilot.press("enter")
+
+            # the fetch error surfaces in the wizard and never reaches the chat
+            status = app.screen.query_one("#cred-status", Static)
+            await wait_until(lambda: "model_request_failed" in str(status.content), pilot)
+            conversation = "\n".join(
+                str(w.content) for w in app.query("#conversation Static")
+            )
+            assert "model_request_failed" not in conversation
+            assert "doomed-key" not in conversation
+
+            # double ctrl+c: first prompts in the wizard, second dismisses it
+            await pilot.press("ctrl+c")
+            exit_bar = app.screen.query_one("#setup-exit-status", Static)
+            assert exit_bar.display is True
+            await pilot.press("ctrl+c")
+            await wait_until(lambda: len(app.screen_stack) == 1, pilot)
+            assert config_path.read_bytes() == before_bytes
+            assert app.session is session
+            assert app.query_one("#input", TextArea).has_focus
+            notes = "\n".join(static_texts(app, ".note"))
+            assert "Saved" not in notes
+
+    asyncio.run(scenario())
+    assert config_path.read_bytes() == before_bytes
+
+
+
+def test_connect_refused_while_turn_running_keeps_draft(tmp_path: Path) -> None:
+    """/connect during a running turn behaves like /model: note, draft kept."""
+    config_path, ws = _seed_config(tmp_path)
+
+    async def lister(**kwargs: Any) -> list[Any]:
+        return _discovered()
+
+    app, _tools = _make_connect_app(tmp_path, config_path, ws, lister)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            session = app.session
+            session.turns = [[WaitBrief(), TurnFinished(reply="busy reply", created_files=())]]
+            app._input.text = "hello"
+            await pilot.press("enter")
+            await wait_until(lambda: app.turn_running, pilot)
+
+            await type_text(pilot, "/connect")
+            await pilot.press("enter")
+            notes = "\n".join(static_texts(app, ".note"))
+            await wait_until(
+                lambda: "Finish or cancel the current turn" in notes, pilot
+            )
+            assert len(app.screen_stack) == 1  # no wizard opened
+            assert app._input.text == "/connect"  # draft stays for editing
+
+            await pilot.press("ctrl+c")  # stop the turn before teardown
+            await wait_until(lambda: not app.turn_running, pilot)
+
+    asyncio.run(scenario())
+
+
+
+def test_confirmed_save_finishes_before_wizard_can_leave(tmp_path: Path) -> None:
+    from threading import Event
+
+    config_path = tmp_path / "models.yaml"
+    started, release = Event(), Event()
+    saves = []
+
+    async def lister(**kwargs: Any) -> list[Any]:
+        return _discovered()
+
+    def saver(path: Path, provider: dict[str, Any], *, default_model: str) -> Path:
+        saves.append(default_model)
+        started.set()
+        assert release.wait(timeout=10), "test did not release the save worker"
+        return _default_provider_saver(path, provider, default_model=default_model)
+
+    app = tui.ProviderSetupApp(
+        config_path=config_path, catalog_loader=_mini_catalog, model_lister=lister, saver=saver,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            try:
+                await wait_for_stage(app, pilot, "#provider-list")
+                app.query_one("#provider-filter", Input).value = "zhip"
+                await pilot.pause()
+                await pilot.press("enter")
+                await wait_for_stage(app, pilot, "#base-url")
+                await pilot.press("enter")
+                await wait_for_stage(app, pilot, "#api-key")
+                app.query_one("#api-key", Input).value = "save-key"
+                await pilot.press("enter")
+                await wait_for_stage(app, pilot, "#model-list")
+                await pilot.press("enter")
+                assert await asyncio.to_thread(started.wait, 5)
+                await pilot.press("escape", "ctrl+c", "ctrl+c", "enter")
+                assert app.query("#model-list")
+                assert "Saving configuration" in str(app.query_one("#save-status", Static).content)
+                assert app.result is None and not config_path.exists()
+            finally:
+                release.set()
+            await wait_until(lambda: app.result == config_path, pilot)
+
+    asyncio.run(scenario())
+    assert len(saves) == 1
+    assert config_path.is_file()

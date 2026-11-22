@@ -273,9 +273,7 @@ def check_commit_workspaces(store: TaskStore, task_id: str) -> None:
 def _commit_report(store: TaskStore, task_id: str, attempt_id: str, message: str) -> None:
     # Recover a commit made immediately before a worker crash, before deciding
     # which repositories still need committing. Intent matching is idempotent.
-    from .delegation import _git_recovery
-
-    for record in _git_recovery(store, store.get_task(task_id)):
+    for record in task_git.recover_commit_intents(store, task_id):
         store.add_step(task_id, "commit", "commit_done", record)
     check_commit_workspaces(store, task_id)
     message_path = store.evidence_dir(task_id) / f"{attempt_id}-commit-message.txt"
