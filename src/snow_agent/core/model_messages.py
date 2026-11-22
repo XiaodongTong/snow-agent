@@ -1,0 +1,347 @@
+"""Protocol-neutral conversation messages and stream events."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class TextDelta:
+    """One incremental chunk of assistant answer text."""
+
+    text: str
+
+
+@dataclass(frozen=True)
+class ThinkingDelta:
+    """One incremental chunk of model reasoning, streamed beside the answer.
+
+    Display-only event: the accumulated reasoning is separately assembled
+    into the assistant message's :class:`ThinkingPart` (and signature /
+    redacted blocks), so the reply text and the neutral history are never
+    extended by these deltas.
+    """
+
+    text: str
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    """One complete tool call; ``arguments`` is already JSON-parsed."""
+
+    call_id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ToolCallInvalid:
+    """A tool call whose argument JSON did not parse; never executed."""
+
+    call_id: str
+    name: str
+    raw_args: str
+
+
+@dataclass(frozen=True)
+class AssistantDone:
+    """The neutral assistant message to append to session history."""
+
+    message: Any
+
+
+@dataclass(frozen=True)
+class StreamDone:
+    """The model finished this response."""
+
+
+# ---- neutral conversation history ---------------------------------------------
+
+
+@dataclass(frozen=True)
+class TextPart:
+    """Plain text content part in a user or assistant turn."""
+
+    text: str
+    type: str = "text"
+
+
+@dataclass(frozen=True)
+class ThinkingPart:
+    """Model reasoning trace with an optional cryptographic signature."""
+
+    thinking: str
+    signature: str | None = None
+    type: str = "thinking"
+
+
+@dataclass(frozen=True)
+class RedactedThinkingPart:
+    """Encrypted / redacted reasoning block preserved verbatim across turns."""
+
+    data: str
+    type: str = "redacted_thinking"
+
+
+@dataclass(frozen=True)
+class OpaqueReasoningPart:
+    """Protocol-specific opaque reasoning payload preserved in neutral history."""
+
+    data: Mapping[str, Any]
+    protocol: str | None = None
+    type: str = "opaque_reasoning"
+
+
+@dataclass(frozen=True)
+class ToolCallPart:
+    """One tool invocation requested by the assistant."""
+
+    call_id: str
+    name: str
+    arguments: dict[str, Any] | None
+    raw_args: str
+    type: str = "tool_call"
+
+
+@dataclass(frozen=True)
+class ToolResultPart:
+    """One tool execution result paired with a prior :class:`ToolCallPart`."""
+
+    call_id: str
+    name: str
+    content: str
+    type: str = "tool_result"
+
+
+NeutralPart = (
+    TextPart
+    | ThinkingPart
+    | RedactedThinkingPart
+    | OpaqueReasoningPart
+    | ToolCallPart
+    | ToolResultPart
+)
+
+
+@dataclass(frozen=True)
+class NeutralMessage(Mapping[str, Any]):
+    """Protocol-neutral conversation turn item.
+
+    ``role`` is ``"user"``, ``"assistant"`` or ``"tool"``; ``parts`` holds
+    the ordered content parts of the message. Implements :class:`Mapping`
+    so callers or test doubles inspecting ``role`` / ``content`` /
+    ``tool_calls`` / ``tool_call_id`` as a dictionary can read them
+    directly while protocol adapters consume ``parts``.
+    """
+
+    role: str
+    parts: tuple[NeutralPart, ...]
+
+    def _as_dict(self) -> dict[str, Any]:
+        if self.role == "user":
+            text = "".join(p.text for p in self.parts if isinstance(p, TextPart))
+            return {"role": "user", "content": text, "parts": self.parts}
+        if self.role == "tool":
+            first = next(
+                (p for p in self.parts if isinstance(p, ToolResultPart)),
+                ToolResultPart(call_id="", name="", content=""),
+            )
+            return {
+                "role": "tool",
+                "tool_call_id": first.call_id,
+                "content": first.content,
+                "parts": self.parts,
+            }
+        text = "".join(p.text for p in self.parts if isinstance(p, TextPart))
+        calls = [
+            {
+                "id": p.call_id,
+                "type": "function",
+                "function": {"name": p.name, "arguments": p.raw_args},
+            }
+            for p in self.parts
+            if isinstance(p, ToolCallPart)
+        ]
+        out: dict[str, Any] = {
+            "role": "assistant",
+            "content": text if text else None,
+            "parts": self.parts,
+        }
+        if calls:
+            out["tool_calls"] = calls
+        return out
+
+    def __getitem__(self, key: str) -> Any:
+        return self._as_dict()[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._as_dict())
+
+    def __len__(self) -> int:
+        return len(self._as_dict())
+
+
+def neutral_user_message(text: str) -> NeutralMessage:
+    """Build a neutral user message holding ``text``."""
+    return NeutralMessage(role="user", parts=(TextPart(text=text),))
+
+
+def neutral_tool_results(
+    calls: Sequence[ToolCall | ToolCallInvalid],
+    results: Sequence[dict[str, Any]],
+) -> list[NeutralMessage]:
+    """Build one neutral tool-result message per call in call order."""
+    return [
+        NeutralMessage(
+            role="tool",
+            parts=(
+                ToolResultPart(
+                    call_id=call.call_id,
+                    name=call.name,
+                    content=json.dumps(result),
+                ),
+            ),
+        )
+        for call, result in zip(calls, results, strict=True)
+    ]
+
+
+def normalize_neutral_message(item: Any) -> list[NeutralMessage]:
+    """Convert a neutral message or protocol-native dict into neutral messages.
+
+    Anthropic batches multiple ``tool_result`` blocks inside one ``user``
+    message; decoding splits them into one ``role="tool"``
+    :class:`NeutralMessage` per tool result so neutral history has a single
+    canonical granularity across protocols.
+    """
+    if isinstance(item, NeutralMessage):
+        return [item]
+    if not isinstance(item, Mapping):
+        raise TypeError(f"Unsupported history message type: {type(item).__name__}")
+    parts_field = item.get("parts")
+    if isinstance(parts_field, tuple) and all(
+        isinstance(
+            p,
+            (
+                TextPart,
+                ThinkingPart,
+                RedactedThinkingPart,
+                OpaqueReasoningPart,
+                ToolCallPart,
+                ToolResultPart,
+            ),
+        )
+        for p in parts_field
+    ):
+        return [NeutralMessage(role=str(item.get("role", "assistant")), parts=parts_field)]
+
+    role = str(item.get("role", ""))
+    if role == "tool":
+        return [
+            NeutralMessage(
+                role="tool",
+                parts=(
+                    ToolResultPart(
+                        call_id=str(item.get("tool_call_id", "")),
+                        name=str(item.get("name", "")),
+                        content=str(item.get("content", "")),
+                    ),
+                ),
+            )
+        ]
+    content = item.get("content")
+    if role == "user":
+        if isinstance(content, str):
+            return [neutral_user_message(content)]
+        if isinstance(content, list):
+            tool_blocks = [
+                block
+                for block in content
+                if isinstance(block, Mapping) and block.get("type") == "tool_result"
+            ]
+            if tool_blocks:
+                return [
+                    NeutralMessage(
+                        role="tool",
+                        parts=(
+                            ToolResultPart(
+                                call_id=str(block.get("tool_use_id", "")),
+                                name=str(block.get("name", "")),
+                                content=str(block.get("content", "")),
+                            ),
+                        ),
+                    )
+                    for block in tool_blocks
+                ]
+            text_parts = tuple(
+                TextPart(text=str(block.get("text", "")))
+                for block in content
+                if isinstance(block, Mapping) and block.get("type") == "text"
+            )
+            return [NeutralMessage(role="user", parts=text_parts or (TextPart(text=""),))]
+        return [neutral_user_message("")]
+
+    # Assistant message (OpenAI dict or Anthropic content block list).
+    if isinstance(content, list):
+        parts: list[NeutralPart] = []
+        for block in content:
+            if not isinstance(block, Mapping):
+                continue
+            btype = block.get("type")
+            if btype == "thinking":
+                sig = block.get("signature")
+                parts.append(
+                    ThinkingPart(
+                        thinking=str(block.get("thinking", "")),
+                        signature=sig if isinstance(sig, str) and sig else None,
+                    )
+                )
+            elif btype == "redacted_thinking":
+                parts.append(RedactedThinkingPart(data=str(block.get("data", ""))))
+            elif btype == "text":
+                parts.append(TextPart(text=str(block.get("text", ""))))
+            elif btype == "tool_use":
+                raw_input = block.get("input")
+                args = dict(raw_input) if isinstance(raw_input, Mapping) else {}
+                parts.append(
+                    ToolCallPart(
+                        call_id=str(block.get("id", "")),
+                        name=str(block.get("name", "")),
+                        arguments=args,
+                        raw_args=json.dumps(args),
+                    )
+                )
+            elif btype:
+                parts.append(OpaqueReasoningPart(data=dict(block), protocol="anthropic"))
+        return [NeutralMessage(role="assistant", parts=tuple(parts))]
+
+    parts = []
+    reasoning_content = item.get("reasoning_content")
+    if isinstance(reasoning_content, str) and reasoning_content:
+        parts.append(ThinkingPart(thinking=reasoning_content, signature=None))
+    if isinstance(content, str) and content:
+        parts.append(TextPart(text=content))
+    for tc in item.get("tool_calls") or ():
+        if not isinstance(tc, Mapping):
+            continue
+        fn = tc.get("function")
+        fn = fn if isinstance(fn, Mapping) else {}
+        raw_args = str(fn.get("arguments", ""))
+        try:
+            parsed = json.loads(raw_args) if raw_args.strip() else {}
+        except ValueError:
+            parsed = None
+        if not isinstance(parsed, dict):
+            parsed = None
+        parts.append(
+            ToolCallPart(
+                call_id=str(tc.get("id", "")),
+                name=str(fn.get("name", "")),
+                arguments=parsed,
+                raw_args=raw_args,
+            )
+        )
+    return [NeutralMessage(role="assistant", parts=tuple(parts))]

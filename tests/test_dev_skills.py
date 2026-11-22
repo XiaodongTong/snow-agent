@@ -43,7 +43,8 @@ def init_version_tree(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
     (repo / "script").mkdir(parents=True)
     (repo / "src" / "snow_agent").mkdir(parents=True)
-    shutil.copy(REPO_ROOT / "script" / "s-tag.sh", repo / "script" / "s-tag.sh")
+    for name in ("s-tag.sh", "check_source_budget.py"):
+        shutil.copy(REPO_ROOT / "script" / name, repo / "script" / name)
     (repo / VERSION_FILE_REL).write_text(
         '"""snow-agent package."""\n\n__version__ = "0.1.0"\n', encoding="utf-8"
     )
@@ -252,6 +253,21 @@ def test_s_tag_refuses_invalid_argument(tmp_path: Path) -> None:
         result = run_script(repo / "script" / "s-tag.sh", bad)
         assert result.returncode == 1, bad
         assert read_version(repo) == "0.1.0"
+
+
+def test_s_tag_rejects_oversized_source_before_changing_version(tmp_path: Path) -> None:
+    repo = init_version_tree(tmp_path)
+    source = repo / "src/snow_agent/over_budget.yaml"
+    source.write_bytes(b"x" * 51_201)
+    head = git("-C", str(repo), "rev-parse", "HEAD")
+
+    result = run_script(repo / "script" / "s-tag.sh", "patch")
+
+    assert result.returncode == 1
+    assert "over_budget.yaml: 51201 bytes (+1 over 51200)" in result.stdout
+    assert read_version(repo) == "0.1.0"
+    assert git("-C", str(repo), "rev-parse", "HEAD") == head
+    assert git("-C", str(repo), "tag") == ""
 
 
 def test_s_tag_default_argument_is_patch(tmp_path: Path) -> None:

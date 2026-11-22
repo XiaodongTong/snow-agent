@@ -34,20 +34,20 @@ bash script/s-plan.sh next <子目录> <主题>    # 输出下一个规范文件
 
 ## s-tag
 
-`/s-tag [1|2|3|X.Y.Z]`：版本发布，不做发布前检查（不跑测试、不校验工作区与分支），直接打版推送。参数：`1` 升大版本，`2` 升中间版本，`3` 升小版本（缺省即升小版本），`X.Y.Z` 指定版本号。核心动作固化为：
+`/s-tag [1|2|3|X.Y.Z]`：检查源码文件预算后打版推送。参数：`1` 升大版本，`2` 升中间版本，`3` 升小版本（缺省即升小版本），`X.Y.Z` 指定版本号。核心动作固化为：
 
 ```bash
 bash script/s-tag.sh [1|2|3|X.Y.Z]
 ```
 
-脚本依次完成：升级 `src/snow_agent/__init__.py` 的 `__version__` → 同步 `README.md` 的 PyPI 版本链接 → 提交 `chore: 发布 vX.Y.Z` → 创建 annotated tag `vX.Y.Z` → 推送当前分支与 tag。任一步失败即停止，已产生的变更如实报告，不自动回滚。
+脚本先执行 `python3 script/check_source_budget.py`，然后升级 `src/snow_agent/__init__.py` 的 `__version__` → 同步 `README.md` 的 PyPI 版本链接 → 提交 `chore: 发布 vX.Y.Z` → 创建 annotated tag `vX.Y.Z` → 推送当前分支与 tag。任一步失败即停止，已产生的变更如实报告，不自动回滚。
 
 - `src/snow_agent/__init__.py` 的 `__version__` 是唯一版本来源；`pyproject.toml` 以 `dynamic = ["version"]` 读取，禁止手工改 `pyproject.toml` 版本。
 - 发布在当前分支上进行；本地或远程已存在同名 tag、或新版本与当前版本相同时拒绝执行。
 
 ## 发布流水线（GitHub Actions）
 
-`.github/workflows/release.yml` 由 tag `v*` 推送触发，执行：tag 与包版本一致性校验 → `python -m build` 构建 sdist/wheel → 通过 PyPI Trusted Publishing（OIDC）发布。
+`.github/workflows/release.yml` 由 tag `v*` 推送触发，依次校验 tag 版本和源码字节预算，构建并验证 sdist 与 wheel，再通过 PyPI Trusted Publishing（OIDC）发布。
 
 - 仓库不存放 PyPI token；发布凭据由 PyPI 侧的 Trusted Publisher 颁发，已在 PyPI 的 snow-agent 项目设置中登记：owner `XiaodongTong`、repo `snow-agent`、workflow `release.yml`（environment 留空）。发布失败时先核对该登记与工作流是否匹配，修复后删除该 tag 重新打版。
 - npm 发布未接入：npm 壳包尚未实施，当前工作流只发布 PyPI。npm 包落地后在同一工作流追加 publish job，skill 与本文档同步更新。

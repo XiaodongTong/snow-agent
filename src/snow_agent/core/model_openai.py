@@ -1,0 +1,261 @@
+"""OpenAI Chat Completions history encoding and stream parsing."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from .agent_models import ThinkingChoice
+from .errors import SnowError
+from .logutil import log_event
+from .model_adapter_base import ModelAdapter
+from .model_messages import (
+    AssistantDone,
+    NeutralMessage,
+    NeutralPart,
+    StreamDone,
+    TextDelta,
+    TextPart,
+    ThinkingDelta,
+    ThinkingPart,
+    ToolCall,
+    ToolCallInvalid,
+    ToolCallPart,
+    ToolResultPart,
+    normalize_neutral_message,
+)
+from .model_thinking import translate_thinking_params
+from .model_transport import (
+    _aclose_quietly,
+    _field,
+    _map_provider_error,
+    _openai_sdk_client,
+    _resolve_headers,
+    _stream_interrupted,
+)
+
+
+class OpenAIModelAdapter(ModelAdapter):
+    """OpenAI Chat Completions adapter over the official ``openai`` SDK.
+
+    The SDK client posts to ``<base_url>/chat/completions`` with the
+    configured model id. Neutral history is encoded to OpenAI chat messages
+    on each request: user text becomes ``role="user"``, assistant text and
+    tool calls become ``role="assistant"`` (reasoning/thinking parts stay in
+    neutral history as opaque context and are omitted from OpenAI wire
+    messages), and tool results become ``role="tool"`` messages with
+    ``tool_call_id``. Thinking intensities translate via
+    :func:`translate_thinking_params`.
+    """
+
+    def encode_history(
+        self, history: Sequence[NeutralMessage | Mapping[str, Any]]
+    ) -> list[dict[str, Any]]:
+        neutral: list[NeutralMessage] = []
+        for item in history:
+            neutral.extend(normalize_neutral_message(item))
+
+        out: list[dict[str, Any]] = []
+        for msg in neutral:
+            if msg.role == "user":
+                text = "".join(p.text for p in msg.parts if isinstance(p, TextPart))
+                out.append({"role": "user", "content": text})
+            elif msg.role == "assistant":
+                text = "".join(p.text for p in msg.parts if isinstance(p, TextPart))
+                calls = [
+                    {
+                        "id": p.call_id,
+                        "type": "function",
+                        "function": {"name": p.name, "arguments": p.raw_args},
+                    }
+                    for p in msg.parts
+                    if isinstance(p, ToolCallPart)
+                ]
+                wire: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": (text or None) if calls else text,
+                }
+                if calls:
+                    wire["tool_calls"] = calls
+                out.append(wire)
+            elif msg.role == "tool":
+                for p in msg.parts:
+                    if isinstance(p, ToolResultPart):
+                        out.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": p.call_id,
+                                "content": p.content,
+                            }
+                        )
+        return out
+
+    async def stream(
+        self,
+        history: Sequence[NeutralMessage | Mapping[str, Any]],
+        tools: list[dict],
+        api_key: str,
+        *,
+        thinking: ThinkingChoice | None = None,
+    ) -> AsyncIterator[
+        TextDelta | ThinkingDelta | ToolCall | ToolCallInvalid | AssistantDone | StreamDone
+    ]:
+        tool_schemas = _openai_tools(tools)
+        request_kwargs: dict[str, Any] = {
+            "model": self._entry.model,
+            "messages": self.encode_history(history),
+            "stream": True,
+        }
+        if tool_schemas:
+            request_kwargs["tools"] = tool_schemas
+        translated = translate_thinking_params(self._entry, tool_schemas, thinking)
+        extra_body = dict(translated)
+        effort = extra_body.pop("reasoning_effort", None)
+        if effort is not None:
+            request_kwargs["reasoning_effort"] = effort
+        if extra_body:
+            request_kwargs["extra_body"] = extra_body
+        extra_headers = _resolve_headers(self._entry, api_key)
+        if extra_headers:
+            request_kwargs["extra_headers"] = extra_headers
+        log_event("agent_model_request", protocol="openai", provider=self._entry.provider)
+        aggregator = _OpenAICallAggregator()
+        text_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        client = _openai_sdk_client(self._entry.base_url, api_key)
+        sdk_stream: Any = None
+        try:
+            sdk_stream = await client.chat.completions.create(**request_kwargs)
+            finished = False
+            async for chunk in sdk_stream:
+                choices = getattr(chunk, "choices", None)
+                if not choices:
+                    continue
+                choice = choices[0]
+                delta = getattr(choice, "delta", None)
+                reasoning_chunk = (
+                    getattr(delta, "reasoning_content", None) if delta is not None else None
+                )
+                if isinstance(reasoning_chunk, str) and reasoning_chunk:
+                    reasoning_parts.append(reasoning_chunk)
+                    # Display-only: the ThinkingPart below is assembled from
+                    # reasoning_parts, so the reply text stays separate.
+                    yield ThinkingDelta(reasoning_chunk)
+                content = getattr(delta, "content", None) if delta is not None else None
+                if isinstance(content, str) and content:
+                    text_parts.append(content)
+                    yield TextDelta(content)
+                if getattr(choice, "finish_reason", None):
+                    finished = True
+                fragments = getattr(delta, "tool_calls", None) if delta is not None else None
+                for fragment in fragments or ():
+                    aggregator.add(fragment)
+            if not finished:
+                raise _stream_interrupted(self._entry)
+        except SnowError:
+            raise
+        except (GeneratorExit, asyncio.CancelledError):
+            raise
+        except Exception as err:  # noqa: BLE001 - mapped to SnowError below
+            raise _map_provider_error(self._entry, err) from err
+        finally:
+            if sdk_stream is not None:
+                await _aclose_quietly(sdk_stream)
+            await _aclose_quietly(client)
+
+        neutral_parts: list[NeutralPart] = []
+        if reasoning_parts:
+            neutral_parts.append(ThinkingPart(thinking="".join(reasoning_parts), signature=None))
+        joined_text = "".join(text_parts)
+        if joined_text:
+            neutral_parts.append(TextPart(text=joined_text))
+        calls = aggregator.finish()
+        parsed_events: list[ToolCall | ToolCallInvalid] = []
+        for call in calls:
+            event = _parsed_call_event(call)
+            parsed_events.append(event)
+            neutral_parts.append(
+                ToolCallPart(
+                    call_id=call.call_id,
+                    name=call.name,
+                    arguments=event.arguments if isinstance(event, ToolCall) else None,
+                    raw_args=call.raw_args,
+                )
+            )
+        yield AssistantDone(NeutralMessage(role="assistant", parts=tuple(neutral_parts)))
+        for event in parsed_events:
+            yield event
+        yield StreamDone()
+
+
+@dataclass
+class _AggregatedCall:
+    """One in-flight OpenAI tool call assembled from streaming fragments."""
+
+    index: int
+    call_id: str = ""
+    name: str = ""
+    raw_args: str = ""
+
+
+class _OpenAICallAggregator:
+    """Aggregates streamed ``tool_calls`` deltas by call index."""
+
+    def __init__(self) -> None:
+        self._calls: dict[int, _AggregatedCall] = {}
+
+    def add(self, fragment: Any) -> None:
+        index = _field(fragment, "index")
+        index = 0 if index is None else int(index)
+        call = self._calls.setdefault(index, _AggregatedCall(index=index))
+        call_id = _field(fragment, "id")
+        if isinstance(call_id, str) and call_id and not call.call_id:
+            call.call_id = call_id
+        function = _field(fragment, "function") or {}
+        name = _field(function, "name")
+        if isinstance(name, str) and name and not call.name:
+            call.name = name
+        arguments = _field(function, "arguments")
+        if isinstance(arguments, str):
+            call.raw_args += arguments
+
+    def finish(self) -> list[_AggregatedCall]:
+        """Complete calls in index order; empty ids get index-derived ones."""
+        out: list[_AggregatedCall] = []
+        for index in sorted(self._calls):
+            call = self._calls[index]
+            if not call.call_id:
+                call.call_id = f"call_{index}"
+            out.append(call)
+        return out
+
+
+def _openai_tools(tools: list[dict]) -> list[dict[str, Any]]:
+    """Convert flat tool schemas to Chat Completions ``function`` wrappers."""
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": tool["name"],
+                "description": tool["description"],
+                "parameters": tool["parameters"],
+            },
+        }
+        for tool in tools
+    ]
+
+
+def _parsed_call_event(
+    call: _AggregatedCall,
+) -> ToolCall | ToolCallInvalid:
+    """Parse aggregated arguments; unparseable JSON yields the invalid event."""
+    try:
+        arguments = json.loads(call.raw_args) if call.raw_args.strip() else {}
+    except ValueError:
+        return ToolCallInvalid(call_id=call.call_id, name=call.name, raw_args=call.raw_args)
+    if not isinstance(arguments, dict):
+        return ToolCallInvalid(call_id=call.call_id, name=call.name, raw_args=call.raw_args)
+    return ToolCall(call_id=call.call_id, name=call.name, arguments=arguments)

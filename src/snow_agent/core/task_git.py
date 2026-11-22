@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import SnowError
+from .task_store import TaskStore
 
 _GIT_TIMEOUT_S = 60.0
 
@@ -563,3 +564,35 @@ def finalize_repo_check(
             " match the persisted intent.",
             next_steps=("Verify the recorded commit intent before completing.",),
         )
+
+
+def recover_commit_intents(store: TaskStore, task_id: str) -> list[dict[str, Any]]:
+    """Match persisted commit intents against actual git (crash recovery).
+
+    A unique object-graph match is accepted even if the branch has moved on;
+    finalization re-verifies HEAD and blocks on any discrepancy.
+    """
+    matched: list[dict[str, Any]] = []
+    for step in store.steps_for(task_id, kind="commit_intent"):
+        intent = step["detail"]
+        if any(
+            done["detail"]["repo"] == intent["repo"]
+            for done in store.steps_for(task_id, kind="commit_done")
+        ):
+            continue  # already recorded; never double-record
+        try:
+            heads = find_matching_commit(
+                Path(intent["repo"]), intent["parent"], intent["candidate_tree"]
+            )
+        except SnowError:
+            continue
+        if len(heads) == 1:
+            matched.append(
+                {
+                    "repo": intent["repo"],
+                    "parent": intent["parent"],
+                    "head": heads[0],
+                    "candidate_tree": intent["candidate_tree"],
+                }
+            )
+    return matched

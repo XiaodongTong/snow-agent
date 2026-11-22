@@ -78,3 +78,9 @@ Daemon 与 Worker 是独立进程；Loop 内嵌于 Worker，Adapter 接口与业
 - 崩溃恢复决策表（Worker/Agent 崩溃、漏报轮次、提交意图与 Git 实际提交的匹配回收）已实现并经单元与闭环测试验证；真实长时间运行与重叠工作区的恢复、互斥仍需实际验收。
 - 后续 Router 如何选择目标，漏报补报之外的自主循环由谁驱动，以及完成后如何主动通知或恢复发起方。
 - 后续 MCP 与新增 Adapter 对现有 Core 契约的复用与验收。
+
+## 委派代码边界
+
+任务投影和 live/archive 分页由 `core/task_queries.py` 负责，`core/delegation.py` 负责提交、恢复决策和重试状态。停止流程在 `core/task_stop.py` 中按锁、进程身份、停止验证、Git 回滚和状态结算的顺序处理。Worker 持锁并控制阶段顺序，`runtime/worker_process.py` 封装文件锁与接管进程组的观察。中断提交的意图匹配由 `core/task_git.py` 提供，IPC 和恢复共用同一校验。
+
+`core/task_schema.py` 管理 SQLite 定义、版本校验、备份和连续迁移；`TaskStore` 持有连接与业务事务，队列领取、幂等键和序列计数仍在各自的同一事务内更新。

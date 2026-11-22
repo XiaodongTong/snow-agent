@@ -12,10 +12,16 @@
 | 单一外部 Agent Adapter（如 `zcode`） | 默认 `pytest` + `pytest -m "" tests/test_delegation_loop_<agent>.py` |
 | 共享委派运行时（`daemon`、`worker`、`delegation`、`task_contract`、`task_git`）或发版前 | 全量 `pytest -m ""`（或仅重矩阵 `pytest -m e2e_delegation`） |
 
+## 源码预算、依赖和产物
+
+- `python3 script/check_source_budget.py` 检查 `src/snow_agent` 下每个维护文件的实际字节数，上限 51,200 字节，等于上限时通过。Python、JavaScript、样式、SQL、协议映射和随包交付的 Skill 都纳入统计。包外的文档、测试与构建目录以及包内 `__pycache__`、`.pytest_cache`、`.ruff_cache` 目录不纳入统计。
+- 默认 `pytest` 执行预算和导入检查。架构测试扫描 Core 和 TUI 模块，检出内部循环与逆向依赖，并在新进程中验证文字和 JSON 帮助的轻量导入以及组件可独立导入。
+- PR、push 和 tag 发布运行预算检查。打包后执行 `python script/check_distribution.py dist/*.whl dist/*.tar.gz`，核对维护文件进入两个产物，再用独立虚拟环境验证两个命令入口、TUI 类、Worker 和运行时资源。可用 `python -m build` 生成两种产物。
+
 ## 分层
 
 - **单元测试**：按模块断言内部契约，外部边界（网络、SDK、时间）在注入点替换，全套离线运行。
-- **组件测试**：textual `run_test()` pilot 驱动 TUI 状态机，session factory、catalog loader、saver 等协作者以假货注入。
+- **TUI 组件测试**中，`test_agent_tui.py` 覆盖编辑、命令、会话队列和退出。`test_agent_tui_conversation.py` 覆盖流式呈现、滚动、折叠、错误常驻以及 Markdown 段落脱离后的点击与正常拖选。`test_agent_tui_model_picker.py` 覆盖模型/思考模态。`test_agent_tui_provider_setup.py` 覆盖首跑和聊天内向导。`test_agent_tui_terminal.py` 覆盖解析器、IME 同批事件和非 TTY 入口。共享夹具用 Textual pilot 驱动界面，并注入产生真实 Agent 事件的 fake session、目录与保存协作者。慢流、队列交接和保存测试可以用受控事件或回调驱动。
 - **交互式链路回归**（`tests/test_agent_first_run_e2e.py`，标记 `e2e`）：组合真实链路——真实进程、真实协作者，只在最外圈替换网络端点。三层各自通过不能保证组合成立；首跑目录不可达硬阻塞曾同时通过全部单元与组件测试，该层即为堵住此类缺口而设。
 - **委派运行时与多目标适配回归**（`tests/test_delegation_loop*.py`、`tests/test_delegation_recovery.py`，标记 `e2e` + `e2e_delegation`）：真实 daemon + Worker + SQLite + Git + 脚本化假 Agent。共享运行时不变量由 `test_delegation_loop.py`（Codex）、`test_delegation_recovery.py` 与代表性 JSONL 目标 `test_delegation_loop_opencode.py` 完整覆盖；`test_delegation_loop_zcode.py` 额外覆盖信封式会话差异；其余目标（`claude_code` / `cursor` / `antigravity`）专注各自的 Adapter 启动参数、会话续接、失败/取消杀进程组、崩溃接管与 `free` 契约，避免把公共内核重复演习六遍。
 
