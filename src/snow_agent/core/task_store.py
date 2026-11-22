@@ -23,16 +23,29 @@ from typing import Any
 from .config import CONFIG_DIR_ENV
 from .errors import SnowError
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DB_FILENAME = "tasks.sqlite3"
 TASKS_DIRNAME = "tasks"
 LOCKS_DIRNAME = "locks"
 LOGS_DIRNAME = "logs"
 
-TASK_STATES = ("queued", "running", "blocked", "unknown", "completed", "cancelled")
+TASK_STATES = (
+    "queued", "running", "paused", "blocked", "unknown", "completed", "cancelled",
+)
 STAGES = ("preflight", "implement", "commit", "finalize")
 REPORT_STAGES = ("implemented", "committed")
+# The one queue-right rule: exactly these states hold the project FIFO slot.
 ACTIVE_STATES = ("queued", "running", "blocked", "unknown")
+QUEUE_HOLDING_STATES = ACTIVE_STATES
+TERMINAL_STATES = ("completed", "cancelled")
+STOP_ACTIONS = ("pause", "cancel", "delete")
+# Columns added by schema v2 (additive; v1 rows are migrated in place).
+_V2_TASK_COLUMNS = {
+    "queue_seq": "INTEGER",  # enqueue order; resume moves a task to the tail
+    "attempt_count": "INTEGER NOT NULL DEFAULT 0",  # failures in this recovery cycle
+    "terminal_at": "TEXT",  # when the task first reached completed/cancelled
+    "stop_request": "TEXT",  # pending pause/cancel/delete request from a user
+}
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -58,9 +71,15 @@ CREATE TABLE IF NOT EXISTS tasks (
     worker_started_at TEXT,
     not_before TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    queue_seq INTEGER,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    terminal_at TEXT,
+    stop_request TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_key, seq);
+CREATE INDEX IF NOT EXISTS idx_tasks_queue ON tasks(project_key, queue_seq);
+CREATE INDEX IF NOT EXISTS idx_tasks_terminal ON tasks(state, terminal_at);
 CREATE TABLE IF NOT EXISTS attempts (
     attempt_id TEXT PRIMARY KEY,
     task_id TEXT NOT NULL,
@@ -108,6 +127,12 @@ CREATE TABLE IF NOT EXISTS steps (
 );
 CREATE INDEX IF NOT EXISTS idx_steps_task ON steps(task_id, id);
 CREATE TABLE IF NOT EXISTS requests (
+    key TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS request_tombstones (
     key TEXT PRIMARY KEY,
     fingerprint TEXT NOT NULL,
     task_id TEXT NOT NULL,
@@ -217,31 +242,128 @@ class TaskStore:
             conn.close()
 
     def init(self) -> None:
+        """Create or migrate the store; old rows stay readable throughout."""
+        self.ensure_layout()
         with self.connect() as conn:
+            try:
+                row = conn.execute(
+                    "SELECT value FROM meta WHERE key='schema_version'"
+                ).fetchone()
+            except sqlite3.OperationalError:
+                row = None  # a brand-new database: no meta table yet
+            version = int(row["value"]) if row else 0
+            if version > SCHEMA_VERSION:
+                raise SnowError(
+                    "task_store_version_too_new",
+                    f"The task store {self.db_path} uses schema version {version};"
+                    f" this build supports up to {SCHEMA_VERSION}.",
+                    next_steps=(
+                        "Run snow-agent from a build that supports this task store schema.",
+                    ),
+                )
+            if version == 1:
+                # Migrate before the shared DDL: the v2 indexes reference the
+                # columns the migration adds.
+                self._migrate(conn)
             conn.executescript(_DDL)
             conn.execute("BEGIN IMMEDIATE")
             try:
-                row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
                 if row is None:
                     conn.execute(
                         "INSERT INTO meta(key, value) VALUES('schema_version', ?)",
                         (str(SCHEMA_VERSION),),
                     )
-                else:
-                    version = int(row["value"])
-                    if version > SCHEMA_VERSION:
-                        raise SnowError(
-                            "task_store_version_too_new",
-                            f"The task store {self.db_path} uses schema version {version};"
-                            f" this build supports up to {SCHEMA_VERSION}.",
-                            next_steps=(
-                                "Run snow-agent from a build that supports this task store schema.",
-                            ),
-                        )
+                self._ensure_seq_counter(conn)
                 conn.execute("COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
+
+    def _migrate(self, conn: sqlite3.Connection) -> None:
+        """One transactional v1 -> v2 migration, preceded by a backup snapshot."""
+        self._backup_before_migration()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            existing = {
+                row["name"] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()
+            }
+            for column, decl in _V2_TASK_COLUMNS.items():
+                if column not in existing:
+                    conn.execute(f"ALTER TABLE tasks ADD COLUMN {column} {decl}")
+            # One-time compatibility backfill: enqueue order mirrors history
+            # order, and legacy terminal tasks keep their last update time as
+            # the terminal time (never refreshed afterwards).
+            conn.execute("UPDATE tasks SET queue_seq = seq WHERE queue_seq IS NULL")
+            conn.execute(
+                "UPDATE tasks SET terminal_at = updated_at WHERE terminal_at IS NULL"
+                " AND state IN ('completed','cancelled')"
+            )
+            conn.execute(
+                "UPDATE tasks SET stop_request = 'cancel'"
+                " WHERE stop_request IS NULL AND cancel_requested = 1"
+            )
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES('schema_version', ?)"
+                " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (str(SCHEMA_VERSION),),
+            )
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+
+    def _backup_before_migration(self) -> None:
+        """A consistent SQLite snapshot next to the database, before any DDL."""
+        backup_path = self.db_path.with_suffix(
+            self.db_path.suffix + f".v{1}-backup-{now_iso().replace(':', '')}"
+        )
+        with self.connect() as source:
+            target = sqlite3.connect(backup_path)
+            try:
+                source.backup(target)
+            finally:
+                target.close()
+        os.chmod(backup_path, 0o600)
+
+    def _archive_index_max_seq(self) -> int:
+        """The highest seq already archived under logs/tasks (0 when none)."""
+        index_path = self.logs_dir / "tasks" / "index.jsonl"
+        try:
+            lines = index_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return 0
+        highest = 0
+        for line in lines:
+            try:
+                value = int(json.loads(line).get("seq") or 0)
+            except (ValueError, json.JSONDecodeError):
+                continue
+            highest = max(highest, value)
+        return highest
+
+    def _ensure_seq_counter(self, conn: sqlite3.Connection) -> None:
+        """One persistent monotonic counter for seq/enqueue order.
+
+        Initialized once from the hottest value in the hot table, the archived
+        index and any existing counter; afterwards it only grows, so deleting
+        or archiving every hot row never reuses a seq.
+        """
+        row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS top FROM tasks").fetchone()
+        floor = max(int(row["top"]), self._archive_index_max_seq())
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES('seq_counter', ?)"
+            " ON CONFLICT(key) DO UPDATE SET value=MAX(value, excluded.value)",
+            (str(floor),),
+        )
+
+    def _next_counter(self, conn: sqlite3.Connection) -> int:
+        self._ensure_seq_counter(conn)
+        row = conn.execute("SELECT value FROM meta WHERE key='seq_counter'").fetchone()
+        nxt = int(row["value"]) + 1
+        conn.execute(
+            "UPDATE meta SET value=? WHERE key='seq_counter'", (str(nxt),)
+        )
+        return nxt
 
     def _read_schema_version(self, conn: sqlite3.Connection) -> int:
         row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
@@ -288,16 +410,15 @@ class TaskStore:
                     return self.get_task(existing["task_id"])
                 task_id = new_task_id()
                 now = now_iso()
-                seq_row = conn.execute(
-                    "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM tasks"
-                ).fetchone()
+                seq = self._next_counter(conn)
                 conn.execute(
-                    "INSERT INTO tasks(task_id, seq, project_key, agent, workflow, input_path,"
-                    " input_sha256, state, stage, created_at, updated_at)"
-                    " VALUES(?,?,?,?,?,?,?,'queued','preflight',?,?)",
+                    "INSERT INTO tasks(task_id, seq, queue_seq, project_key, agent, workflow,"
+                    " input_path, input_sha256, state, stage, created_at, updated_at)"
+                    " VALUES(?,?,?,?,?,?,?,?,'queued','preflight',?,?)",
                     (
                         task_id,
-                        seq_row["next"],
+                        seq,
+                        seq,
                         project_key,
                         agent,
                         workflow,
@@ -331,6 +452,8 @@ class TaskStore:
         task = dict(row)
         task["cancel_requested"] = bool(task["cancel_requested"])
         task["resume_granted"] = bool(task["resume_granted"])
+        if task.get("queue_seq") is None:
+            task["queue_seq"] = task["seq"]
         return task
 
     def get_task(self, task_id: str) -> dict[str, Any]:
@@ -383,8 +506,10 @@ class TaskStore:
 
         The claim also re-checks the project FIFO right inside the same
         transaction: a queued task never starts while an earlier task of the
-        same project is queued/running/blocked/unknown.
+        same project holds the queue (queued/running/blocked/unknown in
+        enqueue order). Paused and terminal tasks never hold the queue.
         """
+        holders = ",".join(f"'{state}'" for state in QUEUE_HOLDING_STATES)
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -393,8 +518,8 @@ class TaskStore:
                     " not_before=NULL, updated_at=? WHERE task_id=? AND state='queued'"
                     " AND (not_before IS NULL OR not_before <= ?)"
                     " AND NOT EXISTS (SELECT 1 FROM tasks t2 WHERE"
-                    " t2.project_key = tasks.project_key AND t2.seq < tasks.seq"
-                    " AND t2.state IN ('queued','running','blocked','unknown'))",
+                    " t2.project_key = tasks.project_key AND t2.queue_seq < tasks.queue_seq"
+                    f" AND t2.state IN ({holders}))",
                     (worker_pid, worker_started_at, now_iso(), task_id, now_iso()),
                 )
                 claimed = cur.rowcount == 1
@@ -404,29 +529,59 @@ class TaskStore:
                 conn.execute("ROLLBACK")
                 raise
 
-    def cancel_queued_task(self, task_id: str) -> bool:
-        """Compare-and-update queued -> cancelled; loses only to a live claim."""
+    def transition_queued_task(self, task_id: str, state: str) -> bool:
+        """Compare-and-update queued -> ``state``; loses only to a live claim.
+
+        Used by pause/cancel of not-yet-running tasks; the caller has already
+        confirmed there is nothing to stop or roll back.
+        """
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                fields = {
+                    "state": state,
+                    "worker_pid": None,
+                    "worker_started_at": None,
+                    "not_before": None,
+                    "stop_request": None,
+                    "cancel_requested": 0,
+                    "updated_at": now_iso(),
+                }
+                if state in TERMINAL_STATES:
+                    fields["terminal_at"] = now_iso()
+                assignments = ", ".join(f"{name}=?" for name in fields)
                 cur = conn.execute(
-                    "UPDATE tasks SET state='cancelled', updated_at=?"
-                    " WHERE task_id=? AND state='queued'",
-                    (now_iso(), task_id),
+                    f"UPDATE tasks SET {assignments} WHERE task_id=? AND state='queued'",
+                    (*fields.values(), task_id),
                 )
-                cancelled = cur.rowcount == 1
+                done = cur.rowcount == 1
                 conn.execute("COMMIT")
-                return cancelled
+                return done
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
+
+    def cancel_queued_task(self, task_id: str) -> bool:
+        """Compare-and-update queued -> cancelled; loses only to a live claim."""
+        return self.transition_queued_task(task_id, "cancelled")
 
     def delete_request(self, key: str) -> None:
         with self.connect() as conn:
             conn.execute("DELETE FROM requests WHERE key=?", (key,))
 
-    def requeue_task(self, task_id: str, *, stage: str | None = None, delay_s: float = 0.0) -> None:
-        """Return a claimed task to the queue (optionally after a delay)."""
+    def requeue_task(
+        self,
+        task_id: str,
+        *,
+        stage: str | None = None,
+        delay_s: float = 0.0,
+        tail: bool = False,
+    ) -> None:
+        """Return a claimed task to the queue (optionally after a delay).
+
+        ``tail=True`` assigns a fresh enqueue order so the task lines up behind
+        every task currently waiting in its project (used by user resume).
+        """
         not_before = utc_from_timestamp(datetime.now(timezone.utc).timestamp() + delay_s)
         fields: dict[str, Any] = {
             "state": "queued",
@@ -436,10 +591,100 @@ class TaskStore:
         }
         if stage is not None:
             fields["stage"] = stage
+        if tail:
+            with self.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    row = conn.execute(
+                        "SELECT state FROM tasks WHERE task_id=?", (task_id,)
+                    ).fetchone()
+                    if row is not None:
+                        fields["queue_seq"] = self._next_counter(conn)
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
         self.update_task(task_id, **fields)
 
+    def record_attempt_failure(
+        self,
+        task_id: str,
+        reason: str,
+        detail: dict[str, Any] | None,
+        *,
+        max_attempts: int,
+        retry_delays: tuple[float, ...],
+    ) -> dict[str, Any]:
+        """Atomically record one failed execution against the retry budget.
+
+        Counts only while the task is queued or running (the states a worker
+        can be executing in), so daemon restarts, repeated verification and
+        re-entry never double-count. Returns the verdict:
+        ``{"action": "retry"|"paused", "attempt_count": n, "not_before"?: str}``.
+        """
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT state, attempt_count FROM tasks WHERE task_id=?", (task_id,)
+                ).fetchone()
+                if row is None or row["state"] not in ("queued", "running"):
+                    conn.execute("COMMIT")
+                    return {"action": "noop", "attempt_count": row["attempt_count"] if row else 0}
+                count = int(row["attempt_count"] or 0) + 1
+                now = now_iso()
+                if count >= max_attempts:
+                    conn.execute(
+                        "UPDATE tasks SET state='paused', attempt_count=?,"
+                        " blocked_reason=?, blocked_detail=?, worker_pid=NULL,"
+                        " worker_started_at=NULL, not_before=NULL, updated_at=?"
+                        " WHERE task_id=?",
+                        (
+                            count,
+                            reason,
+                            json.dumps(
+                                {**(detail or {}), "attempts": count}, ensure_ascii=False
+                            ),
+                            now,
+                            task_id,
+                        ),
+                    )
+                    conn.execute("COMMIT")
+                    return {"action": "paused", "attempt_count": count}
+                delay = retry_delays[min(count - 1, len(retry_delays) - 1)]
+                not_before = utc_from_timestamp(
+                    datetime.now(timezone.utc).timestamp() + delay
+                )
+                conn.execute(
+                    "UPDATE tasks SET state='queued', attempt_count=?,"
+                    " blocked_reason=NULL, blocked_detail=NULL, worker_pid=NULL,"
+                    " worker_started_at=NULL, not_before=?, updated_at=? WHERE task_id=?",
+                    (count, not_before, now, task_id),
+                )
+                conn.execute("COMMIT")
+                return {
+                    "action": "retry",
+                    "attempt_count": count,
+                    "not_before": not_before,
+                    "delay_s": delay,
+                }
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+    def reset_attempt_budget(self, task_id: str) -> None:
+        """Open a new recovery cycle (stage progress or user resume)."""
+        self.update_task(task_id, attempt_count=0)
+
     def set_stage(self, task_id: str, stage: str) -> None:
-        self.update_task(task_id, stage=stage, blocked_reason=None, blocked_detail=None)
+        # Forward stage progress opens a fresh per-stage retry budget.
+        self.update_task(
+            task_id,
+            stage=stage,
+            blocked_reason=None,
+            blocked_detail=None,
+            attempt_count=0,
+        )
 
     def set_blocked(self, task_id: str, reason: str, detail: dict[str, Any] | None = None) -> None:
         self.update_task(
@@ -448,6 +693,94 @@ class TaskStore:
             blocked_reason=reason,
             blocked_detail=json.dumps(detail or {}, ensure_ascii=False),
         )
+
+    def set_paused(self, task_id: str, reason: str, detail: dict[str, Any] | None = None) -> None:
+        self.update_task(
+            task_id,
+            state="paused",
+            blocked_reason=reason,
+            blocked_detail=json.dumps(detail or {}, ensure_ascii=False),
+            worker_pid=None,
+            worker_started_at=None,
+            not_before=None,
+            stop_request=None,
+            cancel_requested=0,
+        )
+
+    def mark_terminal(self, task_id: str, state: str) -> None:
+        """Enter completed/cancelled; ``terminal_at`` is set once, never refreshed."""
+        now = now_iso()
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "UPDATE tasks SET state=?, terminal_at=COALESCE(terminal_at, ?),"
+                    " blocked_reason=NULL, blocked_detail=NULL, worker_pid=NULL,"
+                    " worker_started_at=NULL, not_before=NULL, stop_request=NULL,"
+                    " cancel_requested=0, updated_at=? WHERE task_id=?",
+                    (state, now, now, task_id),
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+    # ---- stop requests --------------------------------------------------------
+
+    def request_stop(self, task_id: str, action: str) -> None:
+        """Persist a pause/cancel/delete request; a live worker finishes it."""
+        fields: dict[str, Any] = {"stop_request": action, "updated_at": now_iso()}
+        if action == "cancel":
+            fields["cancel_requested"] = 1
+        self.update_task(task_id, **fields)
+
+    def clear_stop(self, task_id: str, **fields: Any) -> None:
+        base: dict[str, Any] = {"stop_request": None, "cancel_requested": 0}
+        self.update_task(task_id, **{**base, **fields})
+
+    # ---- deletion and tombstones ----------------------------------------------
+
+    def remove_task_rows(self, task_id: str, *, tombstone_request: bool = True) -> None:
+        """Delete every hot row of one task in one transaction.
+
+        With ``tombstone_request`` the idempotency request becomes a minimal
+        tombstone (key + fingerprint only, no plan or evidence): resubmitting
+        the same key returns ``task_deleted`` instead of executing again.
+        Without it (archiving) the request is answered from the archive index.
+        """
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                request = conn.execute(
+                    "SELECT key, fingerprint FROM requests WHERE task_id=?", (task_id,)
+                ).fetchone()
+                if request is not None:
+                    if tombstone_request:
+                        conn.execute(
+                            "INSERT INTO request_tombstones(key, fingerprint, task_id,"
+                            " created_at) VALUES(?,?,?,?)"
+                            " ON CONFLICT(key) DO NOTHING",
+                            (request["key"], request["fingerprint"], task_id, now_iso()),
+                        )
+                    conn.execute("DELETE FROM requests WHERE key=?", (request["key"],))
+                for table in ("reports", "attempts", "repos", "steps", "tasks"):
+                    conn.execute(f"DELETE FROM {table} WHERE task_id=?", (task_id,))
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+    def remove_task_dir(self, task_id: str) -> None:
+        import shutil
+
+        shutil.rmtree(self.task_dir(task_id), ignore_errors=True)
+
+    def tombstone_for_key(self, key: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM request_tombstones WHERE key=?", (key,)
+            ).fetchone()
+        return dict(row) if row else None
 
     def set_unknown(self, task_id: str, reason: str, detail: dict[str, Any] | None = None) -> None:
         self.update_task(
@@ -711,10 +1044,11 @@ class TaskStore:
     # ---- queue queries -----------------------------------------------------
 
     def project_active_tasks(self, project_key: str) -> list[dict[str, Any]]:
+        holders = ",".join(f"'{state}'" for state in QUEUE_HOLDING_STATES)
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM tasks WHERE project_key=? AND state IN"
-                " ('queued','running','blocked','unknown') ORDER BY seq",
+                f"SELECT * FROM tasks WHERE project_key=? AND state IN ({holders})"
+                " ORDER BY queue_seq",
                 (project_key,),
             ).fetchall()
         return [self._task_from_row(row) for row in rows]
@@ -722,14 +1056,23 @@ class TaskStore:
     def running_tasks(self) -> list[dict[str, Any]]:
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM tasks WHERE state='running' ORDER BY seq"
+                "SELECT * FROM tasks WHERE state='running' ORDER BY queue_seq"
             ).fetchall()
         return [self._task_from_row(row) for row in rows]
 
     def blocked_tasks(self) -> list[dict[str, Any]]:
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM tasks WHERE state='blocked' ORDER BY seq"
+                "SELECT * FROM tasks WHERE state='blocked' ORDER BY queue_seq"
+            ).fetchall()
+        return [self._task_from_row(row) for row in rows]
+
+    def review_tasks(self) -> list[dict[str, Any]]:
+        """Blocked and unknown tasks the recovery loop must re-verify."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM tasks WHERE state IN ('blocked','unknown')"
+                " ORDER BY queue_seq"
             ).fetchall()
         return [self._task_from_row(row) for row in rows]
 
@@ -737,11 +1080,84 @@ class TaskStore:
         query = "SELECT * FROM tasks WHERE state='queued'"
         if due_only:
             query += " AND (not_before IS NULL OR not_before <= ?)"
-        query += " ORDER BY seq"
+        query += " ORDER BY queue_seq"
         params: tuple[Any, ...] = (now_iso(),) if due_only else ()
         with self.connect() as conn:
             rows = conn.execute(query, params).fetchall()
         return [self._task_from_row(row) for row in rows]
+
+    def state_counts(self) -> dict[str, int]:
+        """Aggregate counts for the whole hot store (one SQL pass)."""
+        counts = dict.fromkeys(TASK_STATES, 0)
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT state, COUNT(*) AS n FROM tasks GROUP BY state"
+            ).fetchall()
+        for row in rows:
+            counts[row["state"]] = counts.get(row["state"], 0) + int(row["n"])
+        return counts
+
+    def max_seq(self) -> int:
+        with self.connect() as conn:
+            row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS top FROM tasks").fetchone()
+        return int(row["top"])
+
+    # ---- pagination (SQL keyset; never full-table slices) ---------------------
+
+    def page_tasks(
+        self,
+        *,
+        project_key: str | None = None,
+        limit: int,
+        top_seq: int | None = None,
+        last_seq: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """At most ``limit + 1`` tasks (one page plus a lookahead row).
+
+        Newest seq first, strictly below the cursor bounds; never loads the
+        whole table.
+        """
+        params: list[Any] = []
+        query = "SELECT * FROM tasks"
+        conditions: list[str] = []
+        if top_seq is not None:
+            conditions.append("seq <= ?")
+            params.append(top_seq)
+        if last_seq is not None:
+            conditions.append("seq < ?")
+            params.append(last_seq)
+        if project_key is not None:
+            conditions.append("project_key=?")
+            params.append(project_key)
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
+        query += " ORDER BY seq DESC LIMIT ?"
+        params.append(limit + 1)
+        with self.connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [self._task_from_row(row) for row in rows]
+
+    # ---- history retention candidates ------------------------------------------
+
+    def terminal_overflow(self, retain: int) -> list[dict[str, Any]]:
+        """Terminal tasks beyond the newest ``retain``, oldest first."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM tasks WHERE state IN ('completed','cancelled')"
+                " ORDER BY COALESCE(terminal_at, updated_at) DESC, seq DESC"
+                " LIMIT -1 OFFSET ?",
+                (retain,),
+            ).fetchall()
+        overflow = [self._task_from_row(row) for row in rows]
+        overflow.reverse()  # archive the oldest first
+        return overflow
+
+    def terminal_count(self) -> int:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM tasks WHERE state IN ('completed','cancelled')"
+            ).fetchone()
+        return int(row["n"])
 
     def running_repo_paths(self) -> list[list[str]]:
         """Frozen repo paths of tasks currently running (other projects)."""

@@ -5,9 +5,16 @@ and records every transition in the task store. ``coding`` drives preflight
 (where the agent first commits changes already in the worktree), implement,
 commit and finalize. ``free`` hands the prompt to the agent and finishes when
 that process exits; it does not check the worktree or create a git commit.
-Daemon restarts do not touch workers; a dead worker's task is re-verified and
-requeued by the daemon, and the next worker re-attaches to a still-running
-agent round.
+
+Failed executions (agent failures, missing reports, startup errors) converge
+into one bounded recovery cycle: the store schedules the next attempt with a
+database delay, the worker exits without sleeping on the locks, and once the
+budget is spent the task parks in ``paused`` for a user resume. Persisted
+pause/cancel/delete requests share one stop flow: stop the agent groups,
+verify writes ended, roll back the task's own uncommitted changes, then apply
+the requested end state. Daemon restarts do not touch workers; a dead
+worker's task is re-verified and requeued by the daemon, and the next worker
+re-attaches to a still-running agent round.
 """
 
 from __future__ import annotations
@@ -22,7 +29,15 @@ from pathlib import Path
 from queue import Empty
 from typing import Any
 
-from ..core import agent_adapters, delegation, model_selection, task_contract, task_git, task_ipc
+from ..core import (
+    agent_adapters,
+    delegation,
+    model_selection,
+    task_archive,
+    task_contract,
+    task_git,
+    task_ipc,
+)
 from ..core.errors import SnowError
 from ..core.task_store import TaskStore, sha256_hex
 from ..core.util import group_alive, process_alive, process_start_time
@@ -37,8 +52,16 @@ PENDING_CHECKED_STEP = "pending_commit_checked"
 AGENT_STAGES = ("preflight", "implement", "commit")
 
 
-class TaskCancelled(Exception):
-    """Raised when the persisted cancellation intent is observed."""
+class TaskStopRequested(Exception):
+    """Raised when a persisted pause/cancel/delete request is observed."""
+
+    def __init__(self, action: str) -> None:
+        super().__init__(action)
+        self.action = action
+
+
+# Retained name for pickled/persisted references to the stop signal.
+TaskCancelled = TaskStopRequested
 
 
 class StageBlocked(Exception):
@@ -220,37 +243,38 @@ class Worker:
 
     def run(self) -> int:
         started_at = process_start_time(os.getpid()) or ""
-        task = self.store.get_task(self.task_id)
+        try:
+            task = self.store.get_task(self.task_id)
+        except SnowError:
+            return 0  # deleted between spawn and run
         if task["state"] != "queued":
             return 0  # cancelled or claimed elsewhere between spawn and run
-        if task.get("cancel_requested"):
-            # Finish the cancellation before project discovery: a project
-            # whose preflight deterministically fails (e.g. not a git work
-            # tree) would otherwise never reach the cancel check. The claim
-            # keeps any competing worker out while we finish it.
+        stop_action = delegation.pending_stop_action(task)
+        if stop_action is not None:
+            # Finish the stop before project discovery: a project whose
+            # preflight deterministically fails (e.g. not a git work tree)
+            # would otherwise never reach the stop check. The claim keeps any
+            # competing worker out while we finish it.
             if not self.store.claim_task(self.task_id, os.getpid(), started_at):
                 return 0
             try:
-                self._check_cancel(self.store.get_task(self.task_id))
-                self._finish_cancellation()
-            except TaskCancelled:
-                self._finish_cancellation()
+                self._finish_stop(stop_action)
+            except SnowError as err:
+                self._record_stop_failure(err)
             return 0
         try:
             if not self._prepare_locks(task):
                 return 0
         except SnowError as err:
-            current = self.store.get_task(self.task_id)
-            if current["state"] == "queued":
-                self.store.set_blocked(
-                    self.task_id, err.code, {"message": err.message, **err.details}
-                )
+            current = self.store.find_task(self.task_id)
+            if current is not None and current["state"] == "queued":
+                self._converge_failure(err.code, {"message": err.message, **err.details})
             return 0
         if not self.store.claim_task(self.task_id, os.getpid(), started_at):
             self.locks.release()
             return 0
         try:
-            self._check_cancel(task)
+            self._check_stop()  # fresh read: a request may have landed pre-claim
             while True:
                 task = self.store.get_task(self.task_id)
                 stage = task["stage"]
@@ -267,10 +291,13 @@ class Worker:
                     if free:
                         next_stage = "finalize"
                     else:
-                        next_stage = (
-                            "commit" if task_ipc.implementation_ready(self.store, self.task_id)
-                            else "implement"
+                        ready = (
+                            task_ipc.implementation_ready(self.store, self.task_id)
+                            and not delegation.implementation_invalidated(
+                                self.store, self.task_id
+                            )
                         )
+                        next_stage = "commit" if ready else "implement"
                 elif stage == "commit":
                     # Free tasks must not commit even if a crash left this stage.
                     next_stage = "finalize" if free else self._run_commit(task)
@@ -287,26 +314,60 @@ class Worker:
                     return 0  # terminal or requeued elsewhere
                 print(f"[worker] {self.task_id} stage {stage} -> {next_stage}", flush=True)
                 self.store.set_stage(self.task_id, next_stage)
-        except TaskCancelled:
-            print(f"[worker] {self.task_id} cancelling", flush=True)
-            self._finish_cancellation()
+        except TaskStopRequested as stop:
+            print(f"[worker] {self.task_id} stopping ({stop.action})", flush=True)
+            try:
+                self._finish_stop(stop.action)
+            except SnowError as err:
+                self._record_stop_failure(err)
             return 0
         except StageBlocked as blocked:
-            print(f"[worker] {self.task_id} blocked: {blocked.reason}", flush=True)
-            self.store.set_blocked(self.task_id, blocked.reason, blocked.detail)
+            print(f"[worker] {self.task_id} failure: {blocked.reason}", flush=True)
+            self._converge_failure(blocked.reason, blocked.detail)
             return 0
         except SnowError as err:
-            print(f"[worker] {self.task_id} blocked: {err.code}", flush=True)
-            self.store.set_blocked(self.task_id, err.code, {"message": err.message, **err.details})
+            print(f"[worker] {self.task_id} failure: {err.code}", flush=True)
+            self._converge_failure(err.code, {"message": err.message, **err.details})
             return 0
         except Exception as err:  # noqa: BLE001 - a worker never dies silently
             print(f"[worker] {self.task_id} worker_error: {err}", flush=True)
-            self.store.set_blocked(
-                self.task_id, "worker_error", {"message": f"{type(err).__name__}: {err}"[:500]}
+            self._converge_failure(
+                "worker_error", {"message": f"{type(err).__name__}: {err}"[:500]}
             )
             return 0
         finally:
             self._teardown()
+
+    def _converge_failure(self, reason: str, detail: dict[str, Any] | None) -> None:
+        """One failed execution: bounded retry with backoff, or paused."""
+        if reason in delegation.VERIFY_BLOCK_REASONS:
+            # Not a failed execution: something still needs re-verification
+            # (e.g. a process group that refused to stop). Keep it blocked.
+            self.store.set_blocked(self.task_id, reason, detail)
+            return
+        verdict = delegation.record_execution_failure(
+            self.store, self.task_id, reason, detail
+        )
+        if verdict.get("action") == "retry":
+            print(
+                f"[worker] {self.task_id} retry scheduled at"
+                f" {verdict.get('not_before')} (attempt"
+                f" {verdict.get('attempt_count')} of"
+                f" {delegation.MAX_TASK_ATTEMPTS})",
+                flush=True,
+            )
+
+    def _record_stop_failure(self, err: SnowError) -> None:
+        """The stop could not conclude; keep it pending and reviewable."""
+        current = self.store.find_task(self.task_id)
+        if current is None:
+            return
+        print(f"[worker] {self.task_id} stop failed: {err.code}", flush=True)
+        self.store.set_blocked(
+            self.task_id,
+            err.code,
+            {"message": err.message, **err.details},
+        )
 
     def _teardown(self) -> None:
         if self.ipc is not None:
@@ -316,10 +377,11 @@ class Worker:
 
     # ---- shared helpers --------------------------------------------------------
 
-    def _check_cancel(self, task: dict[str, Any] | None = None) -> None:
+    def _check_stop(self, task: dict[str, Any] | None = None) -> None:
         task = task or self.store.get_task(self.task_id)
-        if task.get("cancel_requested"):
-            raise TaskCancelled()
+        action = delegation.pending_stop_action(task)
+        if action is not None:
+            raise TaskStopRequested(action)
 
     def _ensure_ipc(self) -> None:
         if self.ipc is not None:
@@ -338,28 +400,16 @@ class Worker:
     def _stop_agent(self) -> None:
         if self.proc is not None:
             self.proc.stop()
-        for stage in AGENT_STAGES:
-            attempt = self.store.active_attempt(self.task_id, stage)
-            if attempt and attempt.get("agent_pid"):
-                self._adopt(int(attempt["agent_pid"])).stop()
+        delegation.stop_task_agents(self.store, self.store.get_task(self.task_id))
 
     def _verify_all_agent_groups_stopped(self) -> bool:
-        """Cancellation only concludes after every writer is confirmed gone."""
-        deadline = time.monotonic() + STOP_VERIFY_TIMEOUT_S
-        while time.monotonic() < deadline:
-            alive = False
-            for stage in AGENT_STAGES:
-                attempt = self.store.active_attempt(self.task_id, stage)
-                if attempt and attempt.get("agent_pid") and group_alive(
-                    int(attempt["agent_pid"])
-                ):
-                    alive = True
-            if self.proc is not None and self.proc.group_alive():
-                alive = True
-            if not alive:
-                return True
-            time.sleep(0.5)
-        return False
+        """A stop only concludes after every writer is confirmed gone."""
+        extra = ()
+        if self.proc is not None and self.proc.pgid is not None:
+            extra = (self.proc.pgid,)
+        return delegation.wait_groups_stopped(
+            self.store, self.store.get_task(self.task_id), extra_pgids=extra
+        )
 
     def _wait_report(self, stage: str, attempt_id: str, timeout_s: float) -> dict[str, Any] | None:
         deadline = time.monotonic() + timeout_s
@@ -412,7 +462,7 @@ class Worker:
         ``authorized`` marks a user-authorized round (fresh start or resume);
         automatic continuation rounds are created as ``missing_report``.
         """
-        self._check_cancel()
+        self._check_stop()
         active, agent_alive = delegation.attempt_agent_alive(self.store, task)
         if active is not None and agent_alive:
             print(
@@ -464,14 +514,14 @@ class Worker:
     def _observe_round(
         self, proc: agent_adapters.AgentProcess, *, persist_session: bool = True
     ) -> int | None:
-        """Wait for the round to end and check for cancellation.
+        """Wait for the round to end and check for stop requests.
 
         ``persist_session`` is False for the preflight pending-commit round,
         whose session must not become the task session.
         """
         turn_failed = False
         while True:
-            self._check_cancel()
+            self._check_stop()
             if persist_session:
                 self._persist_session(proc)
             while True:
@@ -515,40 +565,32 @@ class Worker:
         initial_prompt: str,
         initial_authorized: bool,
     ) -> dict[str, Any]:
-        """Run agent rounds until the stage report is accepted or the task blocks."""
-        cli = delegation.cli_invocation()
-        task_dir = self.store.task_dir(self.task_id)
-        prompt = initial_prompt
-        authorized = initial_authorized
-        while True:
-            attempt, proc = self._launch_round(task, stage, prompt, authorized=authorized)
-            self.proc = proc
-            rc = self._observe_round(proc)
-            self._verify_writes_stopped(proc)
-            report = self._wait_report(
-                report_stage, attempt["attempt_id"], delegation.REPORT_GRACE_S
-            )
-            if report is not None:
-                self.store.finish_attempt(attempt["attempt_id"], "done")
-                return report
-            if rc not in (0, None):
-                stderr_tail = (getattr(proc, "stderr_tail", "") or "")[-400:]
-                detail: dict[str, Any] = {"stage": stage, "exit_code": rc}
-                if stderr_tail:
-                    detail["stderr_tail"] = stderr_tail
-                raise StageBlocked("agent_failed", detail)
-            if self.store.consecutive_missing_reports(self.task_id, stage) >= (
-                delegation.MAX_MISSING_REPORTS
-            ):
-                raise StageBlocked("missing_report", {"stage": stage})
-            prompt = task_contract.build_missing_report_prompt(
-                task_id=self.task_id,
-                stage=report_stage,
-                task_dir=task_dir,
-                cli_argv=cli,
-            )
-            authorized = False  # automatic continuation rounds only
-            task = self.store.get_task(self.task_id)
+        """Run one agent round; a round without a report is a budget failure.
+
+        Automatic retries are scheduled by the store with a database delay, so
+        this method never sleeps holding the project locks: it returns to the
+        daemon, which respawns a worker once the backoff expires.
+        """
+        attempt, proc = self._launch_round(
+            task, stage, initial_prompt, authorized=initial_authorized
+        )
+        self.proc = proc
+        rc = self._observe_round(proc)
+        self._verify_writes_stopped(proc)
+        report = self._wait_report(
+            report_stage, attempt["attempt_id"], delegation.REPORT_GRACE_S
+        )
+        if report is not None:
+            self.store.finish_attempt(attempt["attempt_id"], "done")
+            return report
+        stderr_tail = (getattr(proc, "stderr_tail", "") or "")[-400:]
+        detail: dict[str, Any] = {"stage": stage}
+        if rc not in (0, None):
+            detail["exit_code"] = rc
+            if stderr_tail:
+                detail["stderr_tail"] = stderr_tail
+            raise StageBlocked("agent_failed", detail)
+        raise StageBlocked("missing_report", detail)
 
     # ---- stages -----------------------------------------------------------------
 
@@ -589,12 +631,11 @@ class Worker:
 
     def _run_free_finish(self, task: dict[str, Any]) -> None:
         """Complete a free delegation without checking or creating commits."""
-        self.store.update_task(
-            self.task_id, state="completed", blocked_reason=None, blocked_detail=None
-        )
+        self.store.mark_terminal(self.task_id, "completed")
         self.store.add_step(
             self.task_id, "finalize", "completed", {"workflow": delegation.FREE_WORKFLOW}
         )
+        task_archive.maintain_retention(self.store)
         return None
 
     # ---- preflight: commit changes that already exist ---------------------------
@@ -649,7 +690,7 @@ class Worker:
         The session is not the task session: implementation still starts in
         a new session with the plan attached, on top of these commits.
         """
-        self._check_cancel()
+        self._check_stop()
         baseline = []
         for repo in repos:
             snapshot = task_git.snapshot_repo(Path(repo.repo_path))
@@ -851,7 +892,11 @@ class Worker:
     def _run_implement(self, task: dict[str, Any]) -> str | None:
         self._ensure_ipc()
         _, agent_alive = delegation.attempt_agent_alive(self.store, task)
-        if task_ipc.implementation_ready(self.store, self.task_id) and not agent_alive:
+        if (
+            task_ipc.implementation_ready(self.store, self.task_id)
+            and not delegation.implementation_invalidated(self.store, self.task_id)
+            and not agent_alive
+        ):
             return "commit"
         task_dir = self.store.task_dir(self.task_id)
         cli = delegation.cli_invocation()
@@ -888,8 +933,6 @@ class Worker:
         _, agent_alive = delegation.attempt_agent_alive(self.store, task)
         if self.store.latest_report(self.task_id, "committed") is not None and not agent_alive:
             return "finalize"
-        if not task.get("session_id"):
-            raise StageBlocked("no_session_to_resume", {"stage": "commit"})
         cli = delegation.cli_invocation()
         task_dir = self.store.task_dir(self.task_id)
         prior = self.store.attempts_for(self.task_id, "commit")
@@ -906,6 +949,9 @@ class Worker:
                 task_id=self.task_id, task_dir=task_dir, cli_argv=cli
             )
             authorized = True
+        # Without a native session (e.g. an envelope agent that only announces
+        # one at round end) the commit round starts a fresh session whose only
+        # job is to report the remaining commit messages.
         self._agent_round(
             task,
             stage="commit",
@@ -927,44 +973,27 @@ class Worker:
                 # before completion, while preserving earlier commits.
                 return "commit"
         task_ipc.check_commit_workspaces(self.store, self.task_id)
-        self.store.update_task(
-            self.task_id, state="completed", blocked_reason=None, blocked_detail=None
-        )
+        self.store.mark_terminal(self.task_id, "completed")
         self.store.add_step(self.task_id, "finalize", "completed", {})
+        task_archive.maintain_retention(self.store)
         return None
 
-    # ---- cancellation --------------------------------------------------------------
+    # ---- stop (pause / cancel / delete) ---------------------------------------------
 
-    def _finish_cancellation(self) -> None:
+    def _finish_stop(self, action: str) -> None:
+        """Stop this task, roll back its own changes, apply the end state."""
+        current = self.store.find_task(self.task_id)
+        if current is None:
+            return  # deleted concurrently; nothing left to finish
         self._stop_agent()
         if not self._verify_all_agent_groups_stopped():
             self.store.set_blocked(
                 self.task_id,
-                "cancel_stop_failed",
+                "stop_verify_failed",
                 {"message": "The agent process group could not be confirmed stopped."},
             )
             return
-        task = self.store.get_task(self.task_id)
-        dirty: list[dict[str, Any]] = []
-        for repo in self.store.repos_for(self.task_id):
-            status = task_git.run_git(Path(repo["repo_path"]), "status", "--porcelain")
-            if status.strip():
-                dirty.append({"repo": repo["repo_path"], "status": status.strip()[-1000:]})
-        self.store.add_step(
-            self.task_id, task["stage"], "cancel_verified", {"dirty_repos": dirty}
-        )
-        if not dirty:
-            self.store.update_task(self.task_id, state="cancelled")
-        else:
-            self.store.set_blocked(
-                self.task_id,
-                "cancel_residual_changes",
-                {
-                    "message": "Cancellation stopped the agent; the workspace still"
-                    " has changes.",
-                    "dirty_repos": dirty,
-                },
-            )
+        delegation.complete_stop(self.store, self.task_id, action)
 
 
 def main(argv: list[str]) -> int:

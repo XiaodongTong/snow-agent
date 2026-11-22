@@ -217,6 +217,8 @@ def test_help_is_offline_needs_no_daemon_and_no_config(
         ("task", "list", "--help"),
         ("task", "show", "--help"),
         ("task", "cancel", "--help"),
+        ("task", "pause", "--help"),
+        ("task", "delete", "--help"),
         ("task", "resume", "--help"),
         ("task", "report", "--help"),
         ("daemon", "--help"),

@@ -9,19 +9,25 @@ database sequence, never a client clock.
 
 from __future__ import annotations
 
+import base64
+import binascii
+import fcntl
+import hashlib
 import importlib.metadata
 import json
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
-from . import agent_adapters, task_contract, task_git, task_ipc
+from . import agent_adapters, task_archive, task_contract, task_git, task_ipc
 from .errors import SnowError
 from .model_selection import ModelSelection, read_selection, validate_for_agent, write_selection
 from .task_store import (
     STAGES,
+    TERMINAL_STATES,
     TaskStore,
     device_id,
     sha256_hex,
@@ -37,6 +43,52 @@ LEGACY_WORKFLOW_NAMES = {"code-change": WORKFLOW}
 MAX_MISSING_REPORTS = 2
 REPORT_GRACE_S = 10.0
 POLL_INTERVAL_S = 1.0
+# One recovery cycle: the first execution plus at most two automatic retries.
+MAX_TASK_ATTEMPTS = 3
+DEFAULT_RETRY_DELAYS_S = (5.0, 30.0)
+STOP_VERIFY_TIMEOUT_S = 30.0
+# Blocked reasons that mean "verify later", not a failed execution: the daemon
+# rechecks them and they never consume the retry budget.
+VERIFY_BLOCK_REASONS = frozenset(
+    {"agent_processes_alive", "agent_process_alive", "stop_verify_failed"}
+)
+# Deterministic problems a retry cannot solve: after confirming the processes
+# are stopped the task pauses immediately with repair guidance. Unknown codes
+# stay inside the bounded budget instead of looping forever.
+NON_RETRYABLE_REASONS = frozenset(
+    {
+        "pending_commit_mismatch",
+        "commit_hash_mismatch",
+        "commit_precondition_failed",
+        "repository_set_changed",
+        "baseline_drift",
+        "plan_snapshot_mismatch",
+        "project_not_git",
+        "submodule_unsupported",
+        "git_operation_in_progress",
+        "invalid_cwd",
+        "unknown_stage",
+        "report_conflict",
+        "invalid_evidence",
+        "change_list_mismatch",
+    }
+)
+
+
+def _retry_delays_from_env() -> tuple[float, ...]:
+    """Backoff seconds between automatic retries; tests inject shorter ones."""
+    raw = os.environ.get("SNOW_TASK_RETRY_DELAYS_S", "")
+    if raw:
+        try:
+            values = tuple(float(item) for item in raw.split(",") if item.strip())
+        except ValueError:
+            return DEFAULT_RETRY_DELAYS_S
+        if values:
+            return values
+    return DEFAULT_RETRY_DELAYS_S
+
+
+RETRY_DELAYS_S = _retry_delays_from_env()
 
 _STAGE_HINTS = {
     "preflight": (
@@ -142,7 +194,33 @@ def submit_task(
         if current == effective_workflow
     }
     existing = effective_store.request_for_key(key)
-    if existing is not None:
+    if existing is None:
+        tombstone = effective_store.tombstone_for_key(key)
+        if tombstone is not None:
+            raise SnowError(
+                "task_deleted",
+                f"The task submitted with idempotency key {key!r} was deleted.",
+                next_steps=(
+                    "Deleting a task is final for its key; submit the work"
+                    " again with a new idempotency key.",
+                ),
+            )
+        archived = task_archive.find_archived_by_request(
+            effective_store, key, fingerprint
+        )
+        if archived == "conflict":
+            raise SnowError(
+                "idempotency_conflict",
+                f"The idempotency key {key!r} was already used with a different"
+                " request.",
+                next_steps=(
+                    "Keep one key per logical submission, or reuse the exact"
+                    " same input to retrieve the original task.",
+                ),
+            )
+        if isinstance(archived, dict):
+            return archived_task_view(effective_store, archived)
+    else:
         if existing["fingerprint"] != fingerprint and (
             existing["fingerprint"] not in legacy_fingerprints
         ):
@@ -151,8 +229,8 @@ def submit_task(
                 f"The idempotency key {key!r} was already used with a different"
                 " request.",
                 next_steps=(
-                    "Keep one key per logical submission, or reuse the exact same"
-                    " input to retrieve the original task.",
+                    "Keep one key per logical submission, or reuse the exact"
+                    " same input to retrieve the original task.",
                 ),
             )
         return task_view(effective_store.get_task(existing["task_id"]), store=effective_store)
@@ -191,7 +269,7 @@ def submit_task(
 def queue_position(store: TaskStore, task: dict[str, Any]) -> int | None:
     """0 while running; otherwise the position within the project queue."""
     active = list(store.project_active_tasks(task["project_key"]))
-    ordered = sorted(active, key=lambda item: item["seq"])
+    ordered = sorted(active, key=lambda item: item["queue_seq"])
     ids = [item["task_id"] for item in ordered]
     if task["task_id"] not in ids:
         return None
@@ -201,14 +279,10 @@ def queue_position(store: TaskStore, task: dict[str, Any]) -> int | None:
 def blocking_task(store: TaskStore, task: dict[str, Any]) -> str | None:
     """The active earlier task that holds this project's execution right."""
     active = store.project_active_tasks(task["project_key"])
-    earlier = [
-        item
-        for item in active
-        if item["seq"] < task["seq"]
-    ]
+    earlier = [item for item in active if item["queue_seq"] < task["queue_seq"]]
     if not earlier:
         return None
-    return min(earlier, key=lambda item: item["seq"])["task_id"]
+    return min(earlier, key=lambda item: item["queue_seq"])["task_id"]
 
 
 def _session_view(store: TaskStore, task: dict[str, Any]) -> dict[str, Any] | None:
@@ -292,6 +366,31 @@ def _next_steps(task: dict[str, Any], blocked_by: str | None) -> list[str]:
             " check it with 'snow-agent task show"
             f" {blocked_by}'."
         )
+    elif task["state"] == "queued" and task.get("not_before"):
+        steps.append(
+            f"The previous execution failed; Snow retries automatically at"
+            f" {task['not_before']} (attempt"
+            f" {int(task.get('attempt_count') or 0) + 1} of {MAX_TASK_ATTEMPTS})."
+            " Poll this task again later."
+        )
+    elif task["state"] == "queued":
+        steps.append("The task is waiting for a worker; poll it again later.")
+    elif task["state"] == "paused":
+        reason = task.get("blocked_reason")
+        if reason == "retry_budget_exhausted" or int(task.get("attempt_count") or 0) >= (
+            MAX_TASK_ATTEMPTS
+        ):
+            steps.append(
+                f"The task stopped after {MAX_TASK_ATTEMPTS} failed executions;"
+                f" fix the reported error (error code {reason}) and run"
+                f" 'snow-agent task resume {task['task_id']}' to try again."
+            )
+        else:
+            steps.append(
+                "The task is paused and holds no queue slot. Run"
+                f" 'snow-agent task resume {task['task_id']}' to continue from"
+                " the verified stage."
+            )
     elif task["state"] == "blocked" and task.get("blocked_reason") == "worktree_not_clean":
         steps.append(
             "The agent did not commit the changes already in a repository worktree."
@@ -326,17 +425,6 @@ def _next_steps(task: dict[str, Any], blocked_by: str | None) -> list[str]:
             )
         else:
             steps.append("The task finished; its commits are recorded in the commits field.")
-    elif (
-        task["state"] == "cancelled"
-        and task.get("stage") == "preflight"
-        and task.get("blocked_reason") == "worktree_not_clean"
-    ):
-        steps.append(
-            "This preflight stop is recoverable. Snow does not reset or clean"
-            " the workspace. After every repository worktree is clean, run"
-            " 'snow-agent task resume"
-            f" {task['task_id']}' to continue the same task."
-        )
     elif task["state"] == "cancelled":
         steps.append("The task is cancelled; submit a new task to redo the work.")
     return steps
@@ -369,6 +457,7 @@ def task_view(
             "blocked_by": (
                 blocked_by if task["state"] in ("queued", "blocked", "unknown") else None
             ),
+            "retry": _retry_view(task),
             "session": _session_view(effective_store, task),
             "plan_adjustments": _adjustments_view(effective_store, task),
             "validation": _validation_view(effective_store, task["task_id"]),
@@ -411,111 +500,745 @@ def _adjustments_view(store: TaskStore, task: dict[str, Any]) -> dict[str, Any] 
     }
 
 
-def list_tasks(
-    *, cwd: str | None = None, store: TaskStore | None = None
-) -> list[dict[str, Any]]:
-    effective_store = store or TaskStore()
-    project_key = normalize_project(cwd) if cwd else None
-    tasks = effective_store.list_tasks(project_key)
-    return [task_view(task, store=effective_store) for task in tasks]
-
-
-def show_task(task_id: str, *, store: TaskStore | None = None) -> dict[str, Any]:
-    effective_store = store or TaskStore()
-    return task_view(effective_store.get_task(task_id), store=effective_store)
-
-
-# ---- cancel / resume ----------------------------------------------------------
-
-
-def cancel_task(task_id: str, *, store: TaskStore | None = None) -> dict[str, Any]:
-    """Cancel a queued task directly; for live tasks record the intent."""
-    effective_store = store or TaskStore()
-    task = effective_store.get_task(task_id)
-    if task["state"] == "queued":
-        if effective_store.cancel_queued_task(task_id):
-            return {"task_id": task_id, "state": "cancelled", "cancelled_now": True}
-        task = effective_store.get_task(task_id)  # claimed meanwhile; fall through
-    if task["state"] in ("completed", "cancelled"):
-        raise SnowError(
-            "invalid_task_state",
-            f"Task {task_id} is already {task['state']}; cancellation does not apply.",
-            next_steps=("Run 'snow-agent task show" f" {task_id}' for its final result.",),
-        )
-    effective_store.update_task(task_id, cancel_requested=1)
+def _retry_view(task: dict[str, Any]) -> dict[str, Any]:
+    """The bounded-retry state of the current recovery cycle."""
     return {
-        "task_id": task_id,
-        "state": task["state"],
-        "cancelled_now": False,
-        "note": (
-            "Cancellation intent recorded; the worker stops the agent, verifies"
-            " writes stopped and finishes the cancellation."
+        "attempts_used": int(task.get("attempt_count") or 0),
+        "max_attempts": MAX_TASK_ATTEMPTS,
+        "next_attempt_at": task.get("not_before"),
+    }
+
+
+# ---- pagination ------------------------------------------------------------------
+
+
+def _encode_cursor(payload: dict[str, Any]) -> str:
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_cursor(token: str) -> dict[str, Any]:
+    try:
+        padded = token + "=" * (-len(token) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+    except (binascii.Error, ValueError, UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise SnowError(
+            "invalid_cursor",
+            "The --cursor value is not a valid page token from this CLI.",
+            next_steps=("Run 'snow-agent task list' without --cursor to start over.",),
+        ) from err
+    if not isinstance(payload, dict) or payload.get("v") != 1:
+        raise SnowError(
+            "invalid_cursor",
+            "The --cursor value has an unsupported structure or version.",
+            next_steps=("Run 'snow-agent task list' without --cursor to start over.",),
+        )
+    return payload
+
+
+def _validate_limit(limit: int | None) -> int:
+    if limit is None:
+        return 10
+    if not 1 <= limit <= 20:
+        raise SnowError(
+            "invalid_option_value",
+            f"The --limit value must be 1-20, got {limit!r}.",
+            next_steps=("Pick a page size between 1 and 20 tasks.",),
+        )
+    return limit
+
+
+def list_tasks(
+    *,
+    cwd: str | None = None,
+    limit: int | None = None,
+    cursor: str | None = None,
+    archived: bool = False,
+    store: TaskStore | None = None,
+) -> dict[str, Any]:
+    """One page of tasks, newest history seq first (keyset pagination)."""
+    effective_store = store or TaskStore()
+    effective_store.init()
+    page_size = _validate_limit(limit)
+    project_key = normalize_project(cwd) if cwd else None
+    filter_label = project_key if cwd else None
+    top_seq: int | None = None
+    last_seq: int | None = None
+    if cursor is not None:
+        payload = _decode_cursor(cursor)
+        if payload.get("archived") is not archived or payload.get("cwd") != filter_label:
+            raise SnowError(
+                "invalid_cursor",
+                "The --cursor value was issued for a different filter"
+                " (--cwd/--archived) than this request.",
+                next_steps=(
+                    "Keep the same --cwd/--archived options across pages, or"
+                    " list without --cursor to start over.",
+                ),
+            )
+        top_seq = int(payload["top"])
+        last_seq = int(payload["last"])
+    if archived:
+        entries = task_archive.page_archived(
+            effective_store,
+            project_key=project_key,
+            limit=page_size,
+            top_seq=top_seq,
+            last_seq=last_seq,
+        )
+        has_more = len(entries) > page_size
+        rows = entries[:page_size]
+        tasks = [
+            {
+                "task_id": entry["task_id"],
+                "seq": entry["seq"],
+                "host": "local",
+                "project": entry.get("project"),
+                "agent": entry.get("agent"),
+                "workflow": normalize_workflow(entry.get("workflow")),
+                "state": entry.get("state"),
+                "stage": entry.get("stage"),
+                "archived": True,
+            }
+            for entry in rows
+        ]
+        tail = rows[-1]["seq"] if rows else None
+    else:
+        if top_seq is None:
+            top_seq = effective_store.max_seq()
+        rows = effective_store.page_tasks(
+            project_key=project_key, limit=page_size, top_seq=top_seq, last_seq=last_seq
+        )
+        has_more = len(rows) > page_size
+        rows = rows[:page_size]
+        tasks = [task_view(task, store=effective_store, include_summary=False) for task in rows]
+        tail = rows[-1]["seq"] if rows else None
+    next_cursor = None
+    if has_more and tail is not None:
+        next_cursor = _encode_cursor(
+            {"v": 1, "top": top_seq, "last": tail, "cwd": filter_label, "archived": archived}
+        )
+    return {
+        "tasks": tasks,
+        "pagination": {"limit": page_size, "has_more": has_more, "next_cursor": next_cursor},
+    }
+
+
+# ---- archived views ----------------------------------------------------------------
+
+
+def _archived_snapshots(directory: Path) -> dict[str, Any]:
+    data: dict[str, Any] = {}
+    for name in ("task", "attempts", "reports", "repos", "steps", "request"):
+        path = directory / f"{name}.json"
+        try:
+            data[name] = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data[name] = None
+    return data
+
+
+def archived_task_view(store: TaskStore, manifest: dict[str, Any]) -> dict[str, Any]:
+    """The public view of one archived task (hot-store-free)."""
+    directory = task_archive.task_archive_dir(store, manifest["task_id"])
+    snapshots = _archived_snapshots(directory)
+    steps = snapshots.get("steps") or []
+    commits = [
+        {"repo": step["detail"]["repo"], "parent": step["detail"]["parent"],
+         "head": step["detail"]["head"]}
+        for step in steps if step.get("kind") == "commit_done"
+    ] + [
+        {"repo": step["detail"]["repo"], "no_change": True}
+        for step in steps if step.get("kind") == "no_change"
+    ]
+    task = snapshots.get("task") or {}
+    session = None
+    if manifest.get("session_id"):
+        viewer_cmd, view_hint = agent_adapters.native_viewer(
+            manifest.get("agent", ""), manifest["session_id"]
+        )
+        session = {
+            "id": manifest["session_id"],
+            "device": device_id(store.base_dir),
+            "native_viewer": viewer_cmd,
+            "view_hint": view_hint,
+        }
+    return {
+        "task_id": manifest["task_id"],
+        "seq": manifest["seq"],
+        "host": "local",
+        "project": manifest.get("project"),
+        "agent": manifest.get("agent"),
+        "workflow": normalize_workflow(manifest.get("workflow")),
+        "state": manifest.get("state"),
+        "stage": manifest.get("stage"),
+        "archived": True,
+        "archive_path": str(directory),
+        "terminal_at": manifest.get("terminal_at"),
+        "session": session,
+        "preflight_commits": _preflight_commits_from_steps(steps),
+        "commits": commits,
+        "error": _error_view(task) if task else None,
+        "next_steps": (
+            ["Archived terminal task; it cannot be resumed."]
+            if manifest.get("state") != "cancelled"
+            else ["The archived task is cancelled; submit a new task to redo the work."]
         ),
     }
 
 
-def _worktree_preflight_stop(task: dict[str, Any]) -> bool:
-    """Preflight stopped because a repository worktree had uncommitted changes."""
-    return (
-        task.get("stage") == "preflight"
-        and task.get("blocked_reason") == "worktree_not_clean"
+def _preflight_commits_from_steps(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    commits = []
+    for step in steps:
+        if step.get("kind") != "pending_commit_checked":
+            continue
+        for record in step.get("detail", {}).get("commits") or []:
+            commits.append(
+                {"repo": record["repo"], "parent": record["parent"], "head": record["head"]}
+            )
+    return commits
+
+
+def show_task(task_id: str, *, store: TaskStore | None = None) -> dict[str, Any]:
+    effective_store = store or TaskStore()
+    effective_store.init()
+    task = effective_store.find_task(task_id)
+    if task is not None:
+        return task_view(task, store=effective_store)
+    manifest = task_archive.find_archived(effective_store, task_id)
+    if manifest is not None:
+        return archived_task_view(effective_store, manifest)
+    raise SnowError(
+        "task_not_found",
+        f"Task {task_id!r} does not exist on this execution device.",
+        next_steps=("Run 'snow-agent task list' (or 'task list --archived').",),
     )
 
 
-def resume_task(task_id: str, *, store: TaskStore | None = None) -> dict[str, Any]:
-    """Verify a blocked/unknown task and requeue it at the verified stage.
+# ---- stop / pause / cancel / delete ---------------------------------------------
 
-    A preflight task stopped for ``worktree_not_clean`` is also resumable after
-    it was cancelled: cancellation is not a dead end for that condition. Resume
-    still refuses to continue while any repository worktree is dirty, and it
-    never resets or cleans the workspace.
+
+def pending_stop_action(task: dict[str, Any]) -> str | None:
+    """The pending pause/cancel/delete request, including legacy cancel flags."""
+    action = task.get("stop_request")
+    if action in ("pause", "cancel", "delete"):
+        return action
+    if task.get("cancel_requested"):
+        return "cancel"
+    return None
+
+
+def stop_task_agents(store: TaskStore, task: dict[str, Any]) -> None:
+    """Stop every agent process group this task ever started."""
+    stop_sequence = agent_adapters.stop_sequence(task["agent"])
+    for stage in ("preflight", "implement", "commit"):
+        attempt = store.active_attempt(task["task_id"], stage)
+        pgid = attempt.get("agent_pid") if attempt else None
+        if not pgid:
+            continue
+        if not (process_alive(pgid, attempt.get("agent_started_at")) or group_alive(int(pgid))):
+            continue
+        for sig, wait_s in stop_sequence:
+            try:
+                os.killpg(int(pgid), sig)
+            except (ProcessLookupError, PermissionError, TypeError):
+                break
+            deadline = time.monotonic() + wait_s
+            while time.monotonic() < deadline:
+                if not group_alive(int(pgid)):
+                    break
+                time.sleep(0.2)
+            if not group_alive(int(pgid)):
+                break
+
+
+def agent_groups_stopped(
+    store: TaskStore, task: dict[str, Any], *, extra_pgids: tuple[int, ...] = ()
+) -> bool:
+    """True once no agent process group of this task is alive."""
+    for stage in ("preflight", "implement", "commit"):
+        attempt = store.active_attempt(task["task_id"], stage)
+        pgid = attempt.get("agent_pid") if attempt else None
+        if pgid and group_alive(int(pgid)):
+            return False
+    blocked_pgid = _blocked_pgid(task)
+    if blocked_pgid is not None and group_alive(blocked_pgid):
+        return False
+    return all(not group_alive(pgid) for pgid in extra_pgids)
+
+
+def wait_groups_stopped(
+    store: TaskStore,
+    task: dict[str, Any],
+    *,
+    timeout_s: float = STOP_VERIFY_TIMEOUT_S,
+    extra_pgids: tuple[int, ...] = (),
+) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if agent_groups_stopped(
+            store, store.get_task(task["task_id"]), extra_pgids=extra_pgids
+        ):
+            return True
+        time.sleep(0.5)
+    return agent_groups_stopped(
+        store, store.get_task(task["task_id"]), extra_pgids=extra_pgids
+    )
+
+
+def rollback_task_changes(store: TaskStore, task: dict[str, Any]) -> list[dict[str, Any]]:
+    """Roll back this task's uncommitted changes; keep foreign edits and commits.
+
+    Attribution is verifiable exactly when the frozen baseline is clean: the
+    repo locks guarantee no other Snow task wrote meanwhile, so every
+    uncommitted change after the frozen baseline belongs to this task. Before
+    the baseline is frozen (preflight), or once HEAD left the baseline line,
+    changes cannot be attributed and the caller must keep the stop unfinished.
+    """
+    records: list[dict[str, Any]] = []
+    if is_free_workflow(task.get("workflow")):
+        return records  # free delegation has no frozen write scope to verify
+    task_id = task["task_id"]
+    frozen = store.repos_for(task_id)
+    if not frozen:
+        # Coding tasks before the freeze: a dirty project mixes the user's own
+        # pending changes with anything a preflight round started.
+        if store.attempts_for(task_id) and task["stage"] == "preflight":
+            try:
+                dirty = task_git.dirty_worktrees(Path(task["project_key"]))
+            except SnowError:
+                dirty = [{"repo": task["project_key"]}]
+            if dirty:
+                raise SnowError(
+                    "stop_rollback_unsafe",
+                    "The task stopped during preflight with uncommitted changes"
+                    " that Snow cannot attribute to it (the rollback baseline"
+                    " was not frozen yet).",
+                    next_steps=(
+                        "Commit or stash the listed changes yourself, then run"
+                        " the same command again to finish the stop.",
+                    ),
+                    details={"repos": dirty},
+                )
+        return records
+    for repo in frozen:
+        repo_path = Path(repo["repo_path"])
+        status = task_git.run_git(repo_path, "status", "--porcelain")
+        if not status.strip():
+            continue
+        head = task_git.run_git(repo_path, "rev-parse", "HEAD").strip()
+        if not task_git.is_ancestor(repo_path, repo["baseline_head"], head):
+            raise SnowError(
+                "stop_rollback_unsafe",
+                f"HEAD of {repo['repo_path']} no longer contains the baseline"
+                f" {repo['baseline_head'][:12]} frozen for this task, so its"
+                " uncommitted changes cannot be attributed.",
+                next_steps=(
+                    "Inspect the repository yourself, then run the same command"
+                    " again once the workspace is consistent.",
+                ),
+                details={"repo": repo["repo_path"], "head": head},
+            )
+        task_git.run_git(repo_path, "reset", "--hard", head)
+        task_git.run_git(repo_path, "clean", "-fd")
+        records.append(
+            {
+                "repo": repo["repo_path"],
+                "restored_to": head,
+                "status_before": status.strip()[-2000:],
+            }
+        )
+    return records
+
+
+def complete_stop(
+    store: TaskStore, task_id: str, action: str, *, extra_pgids: tuple[int, ...] = ()
+) -> dict[str, Any]:
+    """Finish one stop request after its processes are confirmed stopped.
+
+    Rolls back the task's own uncommitted changes, then applies the requested
+    end state. A rollback that cannot be attributed leaves the task blocked
+    with the stop request still pending, so a retry converges.
+    """
+    task = store.get_task(task_id)
+    try:
+        rollback = rollback_task_changes(store, task)
+    except SnowError:
+        raise
+    if rollback:
+        store.add_step(
+            task_id, task["stage"], "stop_rollback",
+            {"action": action, "repos": rollback},
+        )
+        if action == "pause":
+            # The rollback destroyed the work the accepted implementation
+            # report describes; a later resume must re-run the implementation
+            # instead of committing a snapshot that no longer exists.
+            report = store.latest_report(task_id, "implemented")
+            if report is not None:
+                store.add_step(
+                    task_id, task["stage"], "pause_rollback_invalidated",
+                    {"evidence_sha256": report["evidence_sha256"]},
+                )
+    previous_state = task["state"]
+    if action == "pause":
+        store.set_paused(task_id, "paused_by_user", {"stage": task["stage"]})
+        store.add_step(task_id, task["stage"], "pause_recorded", {"previous_state": previous_state})
+        return {"task_id": task_id, "state": "paused", "paused_now": True}
+    if action == "cancel":
+        store.mark_terminal(task_id, "cancelled")
+        store.add_step(
+            task_id, task["stage"], "cancel_verified",
+            {"dirty_repos": [], "previous_state": previous_state},
+        )
+        task_archive.maintain_retention(store)
+        return {
+            "task_id": task_id,
+            "state": "cancelled",
+            "cancelled_now": True,
+            "previous_state": previous_state,
+        }
+    store.remove_task_rows(task_id, tombstone_request=True)
+    store.remove_task_dir(task_id)
+    task_archive.delete_archived(store, task_id)
+    return {"task_id": task_id, "deleted": True, "previous_state": previous_state}
+
+
+def _task_lock_keys(store: TaskStore, task: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """(project key, repo lock keys) for the stop path."""
+    if is_free_workflow(task.get("workflow")):
+        return [task["project_key"]], []
+    if task["stage"] == "preflight":
+        try:
+            repos = task_git.discover_repos(Path(task["project_key"]))
+        except SnowError:
+            repos = []
+        return [task["project_key"]], [repo.common_dir for repo in repos]
+    return [task["project_key"]], [repo["common_dir"] for repo in store.repos_for(task["task_id"])]
+
+
+def execute_stop(store: TaskStore, task_id: str, action: str) -> dict[str, Any]:
+    """Run the stop flow now, on the execution side, without a live worker.
+
+    Takes the same project/repository locks a worker would hold; if a live
+    worker owns them the request is only persisted and the worker finishes it.
+    """
+    task = store.get_task(task_id)
+    if task["state"] == "running" and process_alive(
+        task.get("worker_pid"), task.get("worker_started_at")
+    ):
+        store.request_stop(task_id, action)
+        return {
+            "task_id": task_id,
+            "state": "running",
+            "accepted": True,
+            "note": (
+                "Stop request recorded; the running worker stops the agent,"
+                " rolls back this task's uncommitted changes and finishes the"
+                f" {action}."
+            ),
+        }
+    if task["state"] in ("queued", "paused") and not store.attempts_for(task_id):
+        # Nothing ever ran: no processes to stop, no changes to attribute.
+        if action == "delete":
+            store.remove_task_rows(task_id, tombstone_request=True)
+            store.remove_task_dir(task_id)
+            task_archive.delete_archived(store, task_id)
+            return {"task_id": task_id, "deleted": True, "previous_state": task["state"]}
+        if store.transition_queued_task(task_id, "paused" if action == "pause" else "cancelled"):
+            if action == "pause":
+                store.add_step(
+                    task_id, task["stage"], "pause_recorded",
+                    {"previous_state": task["state"]},
+                )
+                return {"task_id": task_id, "state": "paused", "paused_now": True}
+            store.add_step(
+                task_id, task["stage"], "cancel_verified",
+                {"dirty_repos": [], "previous_state": task["state"]},
+            )
+            task_archive.maintain_retention(store)
+            return {
+                "task_id": task_id,
+                "state": "cancelled",
+                "cancelled_now": True,
+                "previous_state": task["state"],
+            }
+        task = store.get_task(task_id)  # claimed meanwhile; fall through
+    proj_keys, repo_keys = _task_lock_keys(store, task)
+    fds: list[int] = []
+    try:
+        for kind, keys in (("proj", proj_keys), ("repo", repo_keys)):
+            for key in keys:
+                digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:20]
+                path = store.locks_dir / f"{kind}-{digest}.lock"
+                store.locks_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    os.close(fd)
+                    # A live worker owns a lock: it will observe the request.
+                    store.request_stop(task_id, action)
+                    return {
+                        "task_id": task_id,
+                        "state": store.get_task(task_id)["state"],
+                        "accepted": True,
+                        "note": (
+                            "Stop request recorded; the task's worker finishes"
+                            f" the {action}."
+                        ),
+                    }
+                fds.append(fd)
+        stop_task_agents(store, store.get_task(task_id))
+        if not wait_groups_stopped(store, store.get_task(task_id)):
+            store.set_blocked(
+                task_id,
+                "stop_verify_failed",
+                {"message": "The agent process group could not be confirmed stopped."},
+            )
+            raise SnowError(
+                "stop_verify_failed",
+                "The task's agent processes could not be confirmed stopped.",
+                next_steps=(
+                    "Stop the remaining processes yourself, then run the same"
+                    " command again.",
+                ),
+            )
+        return complete_stop(store, task_id, action)
+    finally:
+        for fd in fds:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def pause_task(task_id: str, *, store: TaskStore | None = None) -> dict[str, Any]:
+    """Pause a task: stop it, roll back its own changes, release the queue."""
+    effective_store = store or TaskStore()
+    effective_store.init()
+    task = effective_store.get_task(task_id)
+    if task["state"] in TERMINAL_STATES:
+        raise SnowError(
+            "invalid_task_state",
+            f"Task {task_id} is already {task['state']}; pause applies to"
+            " queued, running, paused, blocked or unknown tasks.",
+            next_steps=(f"Run 'snow-agent task show {task_id}' for its final result.",),
+        )
+    if task["state"] == "paused":
+        return {"task_id": task_id, "state": "paused", "paused_now": False}
+    result = execute_stop(effective_store, task_id, "pause")
+    if result.get("accepted"):
+        return result
+    return result
+
+
+def cancel_task(task_id: str, *, store: TaskStore | None = None) -> dict[str, Any]:
+    """Cancel a task; completed tasks are cancelled, cancelled stays put."""
+    effective_store = store or TaskStore()
+    effective_store.init()
+    task = effective_store.find_task(task_id)
+    if task is None:
+        manifest = task_archive.find_archived(effective_store, task_id)
+        if manifest is not None:
+            updated = task_archive.cancel_archived(effective_store, task_id)
+            return {
+                "task_id": task_id,
+                "state": updated["state"],
+                "cancelled_now": updated["state"] == "cancelled"
+                and manifest["state"] != "cancelled",
+                "archived": True,
+            }
+        raise SnowError(
+            "task_not_found",
+            f"Task {task_id!r} does not exist.",
+            next_steps=("Run 'snow-agent task list' to see known tasks.",),
+        )
+    if task["state"] == "cancelled":
+        return {"task_id": task_id, "state": "cancelled", "cancelled_now": False}
+    if task["state"] == "completed":
+        # Accept the cancellation of a finished task; keep its results and the
+        # original terminal time (a repeated cancel never refreshes history).
+        effective_store.mark_terminal(task_id, "cancelled")
+        effective_store.add_step(
+            task_id, task["stage"], "cancel_verified",
+            {"dirty_repos": [], "previous_state": "completed"},
+        )
+        task_archive.maintain_retention(effective_store)
+        return {
+            "task_id": task_id,
+            "state": "cancelled",
+            "cancelled_now": True,
+            "previous_state": "completed",
+        }
+    result = execute_stop(effective_store, task_id, "cancel")
+    return result
+
+
+def delete_task(task_id: str, *, store: TaskStore | None = None) -> dict[str, Any]:
+    """Delete a task in any state, or its archive; idempotent."""
+    effective_store = store or TaskStore()
+    effective_store.init()
+    task = effective_store.find_task(task_id)
+    if task is None:
+        deleted_archive = task_archive.delete_archived(effective_store, task_id)
+        return {"task_id": task_id, "deleted": deleted_archive}
+    result = execute_stop(effective_store, task_id, "delete")
+    return result
+
+
+# ---- retry budget -----------------------------------------------------------------
+
+
+def record_execution_failure(
+    store: TaskStore,
+    task_id: str,
+    reason: str,
+    detail: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Converge one failed execution: bounded retry with backoff, else paused."""
+    detail = dict(detail or {})
+    if reason in NON_RETRYABLE_REASONS:
+        current = store.find_task(task_id)
+        if current is None:
+            return {"action": "paused", "reason": reason, "non_retryable": True}
+        stage = current["stage"]
+        store.set_paused(task_id, reason, detail)
+        store.add_step(
+            task_id, stage, "attempt_failed",
+            {"reason": reason, "action": "paused", "non_retryable": True},
+        )
+        return {"action": "paused", "reason": reason, "non_retryable": True}
+    verdict = store.record_attempt_failure(
+        task_id,
+        reason,
+        detail,
+        max_attempts=MAX_TASK_ATTEMPTS,
+        retry_delays=RETRY_DELAYS_S,
+    )
+    current = store.find_task(task_id)
+    if current is None:
+        return verdict  # deleted while converging; no orphan step rows
+    stage = current["stage"]
+    store.add_step(
+        task_id,
+        stage,
+        "attempt_failed",
+        {
+            "reason": reason,
+            "action": verdict["action"],
+            "attempt_count": verdict.get("attempt_count"),
+            "not_before": verdict.get("not_before"),
+        },
+    )
+    return verdict
+
+
+# ---- resume ------------------------------------------------------------------------
+
+
+def resume_task(task_id: str, *, store: TaskStore | None = None) -> dict[str, Any]:
+    """Verify a paused/blocked/unknown task and requeue it at the queue tail.
+
+    Resume first verifies recorded facts (processes stopped, reports, git
+    baselines); only then does it atomically clear the old blocker, open a new
+    retry cycle and queue the task behind everything currently waiting. A
+    verification failure keeps the task exactly as it was.
     """
     effective_store = store or TaskStore()
-    task = effective_store.get_task(task_id)
+    effective_store.init()
+    task = effective_store.find_task(task_id)
+    if task is None:
+        manifest = task_archive.find_archived(effective_store, task_id)
+        if manifest is not None:
+            raise SnowError(
+                "invalid_task_state",
+                f"Task {task_id} is archived as {manifest.get('state')};"
+                " archived terminal tasks are never resumed.",
+                next_steps=("Submit a new task to redo the work.",),
+            )
+        raise SnowError(
+            "task_not_found",
+            f"Task {task_id!r} does not exist.",
+            next_steps=("Run 'snow-agent task list' to see known tasks.",),
+        )
     if task["state"] in ("queued", "running"):
         raise SnowError(
             "invalid_task_state",
-            f"Task {task_id} is {task['state']}; resume applies to blocked or"
-            " unknown tasks.",
-            next_steps=("Poll 'snow-agent task show" f" {task_id}' instead.",),
+            f"Task {task_id} is {task['state']}; resume applies to paused,"
+            " blocked or unknown tasks.",
+            next_steps=(f"Poll 'snow-agent task show {task_id}' instead.",),
         )
-    worktree_stop = _worktree_preflight_stop(task)
-    if task["state"] in ("completed", "cancelled") and not (
-        worktree_stop and task["state"] == "cancelled"
-    ):
+    if task["state"] in TERMINAL_STATES:
         raise SnowError(
             "invalid_task_state",
-            f"Task {task_id} is {task['state']}; completed or cancelled tasks are"
-            " never restarted.",
+            f"Task {task_id} is {task['state']}; terminal tasks are never restarted.",
             next_steps=("Submit a new task to redo the work.",),
         )
-    # Explicit cancel must not turn this resume into a cancellation finish.
-    # The command continues the same task once the worktrees are clean.
-    verdict_task = task
-    if worktree_stop and task.get("cancel_requested"):
-        verdict_task = dict(task)
-        verdict_task["cancel_requested"] = False
-    verdict = verify_task(verdict_task, store=effective_store)
-    if verdict["action"] == "blocked":
+    if pending_stop_action(task) is not None:
         raise SnowError(
             "resume_not_ready",
-            f"Verification cannot continue task {task_id}: {verdict['reason']}.",
+            f"Task {task_id} has a pending {pending_stop_action(task)} request;"
+            " finish or retry that command before resuming.",
+            next_steps=(
+                "Retry the pending stop command (it converges), or wait for the"
+                " running worker to finish it.",
+            ),
+        )
+    verdict = verify_task(task, store=effective_store)
+    if verdict["action"] != "requeue":
+        raise SnowError(
+            "resume_not_ready",
+            f"Verification cannot continue task {task_id}: {verdict.get('reason')}.",
             next_steps=verdict.get("next_steps") or (),
             details=verdict.get("detail"),
         )
-    effective_store.requeue_task(task_id, stage=verdict.get("stage", task["stage"]))
-    fields: dict[str, Any] = {"resume_granted": 1}
-    if worktree_stop:
-        fields["blocked_reason"] = None
-        fields["blocked_detail"] = None
-        fields["cancel_requested"] = 0
-    effective_store.update_task(task_id, **fields)
+    _check_resume_baseline(effective_store, task)
+    effective_store.requeue_task(
+        task_id, stage=verdict.get("stage", task["stage"]), tail=True
+    )
+    effective_store.update_task(
+        task_id,
+        resume_granted=1,
+        attempt_count=0,
+        blocked_reason=None,
+        blocked_detail=None,
+        stop_request=None,
+        cancel_requested=0,
+    )
     return {
         "task_id": task_id,
         "state": "queued",
         "stage": verdict.get("stage", task["stage"]),
         "verification": verdict,
     }
+
+
+def _check_resume_baseline(store: TaskStore, task: dict[str, Any]) -> None:
+    """Refuse resume when a frozen repository left the task's baseline line."""
+    if is_free_workflow(task.get("workflow")):
+        return
+    for repo in store.repos_for(task["task_id"]):
+        repo_path = Path(repo["repo_path"])
+        try:
+            head = task_git.run_git(repo_path, "rev-parse", "HEAD").strip()
+        except SnowError:
+            continue  # reported by the worker when it actually runs
+        if not task_git.is_ancestor(repo_path, repo["baseline_head"], head):
+            raise SnowError(
+                "resume_not_ready",
+                f"Repository {repo['repo_path']} moved off the baseline frozen"
+                f" for this task ({repo['baseline_head'][:12]} -> {head[:12]}).",
+                next_steps=(
+                    "Restore the expected branch state, or delete this task and"
+                    " submit a new one against the current baseline.",
+                ),
+                details={"repo": repo["repo_path"], "head": head},
+            )
 
 
 # ---- crash verification (shared by daemon recovery and resume) -----------------
@@ -554,6 +1277,29 @@ def _blocked_pgid(task: dict[str, Any]) -> int | None:
 
 def _missing_report_budget_left(store: TaskStore, task_id: str, stage: str) -> bool:
     return store.consecutive_missing_reports(task_id, stage) < MAX_MISSING_REPORTS
+
+
+def _attempt_budget_left(task: dict[str, Any]) -> bool:
+    """Whether the current recovery cycle may still execute once more."""
+    return int(task.get("attempt_count") or 0) < MAX_TASK_ATTEMPTS
+
+
+def implementation_invalidated(store: TaskStore, task_id: str) -> bool:
+    """Whether a pause rollback destroyed the accepted implementation report's work."""
+    report = store.latest_report(task_id, "implemented")
+    if report is None:
+        return False
+    marker = store.latest_step(task_id, kind="pause_rollback_invalidated")
+    return (
+        marker is not None
+        and marker["detail"].get("evidence_sha256") == report["evidence_sha256"]
+    )
+
+
+def _implementation_ready(store: TaskStore, task_id: str) -> bool:
+    return task_ipc.implementation_ready(store, task_id) and not implementation_invalidated(
+        store, task_id
+    )
 
 
 def _git_recovery(store: TaskStore, task: dict[str, Any]) -> list[dict[str, Any]]:
@@ -684,11 +1430,12 @@ def _verify_free_task(task: dict[str, Any], *, store: TaskStore) -> dict[str, An
             "reason": "free workflow runs the prompt again; it does not commit",
         }
 
-    if task.get("cancel_requested"):
+    if pending_stop_action(task) is not None:
         return {
             "action": "requeue",
             "stage": "finalize" if stage == "commit" else stage,
-            "reason": "cancellation finish for a free delegation",
+            "reason": "stop request finish: verify processes stopped, roll back"
+            " the task's changes, then close the task",
         }
     attempt, agent_alive = attempt_agent_alive(store, task)
     if agent_alive and attempt is not None:
@@ -730,7 +1477,8 @@ def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict
 
     Returns ``{action, stage?, reason?, detail?, next_steps?}`` where action is
     one of ``hold`` (owner alive), ``requeue`` (continue at a stage),
-    ``blocked`` (needs human verification first).
+    ``blocked`` (needs human verification first) or ``pause`` (the bounded
+    retry budget is spent; the task parks in paused for a user resume).
     """
     effective_store = store or TaskStore()
     if is_free_workflow(task.get("workflow")):
@@ -738,7 +1486,9 @@ def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict
     task_id = task["task_id"]
     stage = task["stage"]
     if stage == "validate":
-        stage = "commit" if task_ipc.implementation_ready(effective_store, task_id) else "implement"
+        stage = (
+            "commit" if _implementation_ready(effective_store, task_id) else "implement"
+        )
     if stage not in STAGES:
         return {"action": "blocked", "reason": f"unknown stage {stage!r}"}
 
@@ -756,7 +1506,7 @@ def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict
         if stage == "preflight":
             return {"action": "requeue", "stage": "preflight", "reason": "preflight is idempotent"}
         if stage == "implement":
-            if task_ipc.implementation_ready(effective_store, task_id):
+            if _implementation_ready(effective_store, task_id):
                 return {
                     "action": "requeue",
                     "stage": "commit",
@@ -769,9 +1519,20 @@ def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict
                     "stage": "implement",
                     "reason": "no agent round ever started; restart the stage",
                 }
-            if task.get("session_id") and _missing_report_budget_left(
-                effective_store, task_id, "implement"
-            ):
+            if not _attempt_budget_left(task):
+                return {
+                    "action": "pause",
+                    "reason": "retry_budget_exhausted",
+                    "detail": {
+                        "stage": "implement",
+                        "session": task.get("session_id"),
+                    },
+                    "next_steps": (
+                        "Fix the reported error, then run 'snow-agent task resume"
+                        f" {task_id}' to open a new recovery cycle.",
+                    ),
+                }
+            if task.get("session_id"):
                 return {
                     "action": "requeue",
                     "stage": "implement",
@@ -779,9 +1540,10 @@ def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict
                     " session for a missing-report round",
                 }
             return {
-                "action": "blocked",
-                "reason": "missing_report",
-                "detail": {"stage": "implement", "session": task.get("session_id")},
+                "action": "requeue",
+                "stage": "implement",
+                "reason": "agent stopped without a report or session; open a new"
+                " session from the immutable plan",
             }
         if stage == "commit":
             if effective_store.latest_report(task_id, "committed") is not None:
@@ -809,9 +1571,17 @@ def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict
                     "stage": "commit",
                     "reason": "no commit round ever started; restart the stage",
                 }
-            if task.get("session_id") and _missing_report_budget_left(
-                effective_store, task_id, "commit"
-            ):
+            if not _attempt_budget_left(task):
+                return {
+                    "action": "pause",
+                    "reason": "retry_budget_exhausted",
+                    "detail": {"stage": "commit", "session": task.get("session_id")},
+                    "next_steps": (
+                        "Fix the reported error, then run 'snow-agent task resume"
+                        f" {task_id}' to open a new recovery cycle.",
+                    ),
+                }
+            if task.get("session_id"):
                 return {
                     "action": "requeue",
                     "stage": "commit",
@@ -819,26 +1589,27 @@ def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict
                     " the same session for a missing-report round",
                 }
             return {
-                "action": "blocked",
-                "reason": "missing_report",
-                "detail": {"stage": "commit", "session": task.get("session_id")},
+                "action": "requeue",
+                "stage": "commit",
+                "reason": "open a new session that only reports the remaining"
+                " commit messages",
             }
         if stage == "finalize":
             return {"action": "requeue", "stage": "finalize", "reason": "finalize is Snow-side"}
 
-    # blocked / unknown: resume-side verification
+    # paused / blocked / unknown: resume-side verification
     if (
         stage == "preflight"
         and task.get("blocked_reason") == "worktree_not_clean"
-        and not task.get("cancel_requested")
+        and pending_stop_action(task) is None
     ):
         return _recover_worktree_not_clean(task)
-    if task.get("cancel_requested"):
+    if pending_stop_action(task) is not None:
         return {
             "action": "requeue",
             "stage": stage,
-            "reason": "cancellation finish: verify writes stopped, check the"
-            " workspace, then close the task as cancelled",
+            "reason": "stop request finish: verify writes stopped, roll back the"
+            " task's changes, then close the task as requested",
         }
     attempt, agent_alive = attempt_agent_alive(effective_store, task)
     if agent_alive and attempt is not None:
@@ -878,7 +1649,7 @@ def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict
     if stage == "preflight":
         return {"action": "requeue", "stage": "preflight", "reason": "preflight is idempotent"}
     if stage == "implement":
-        if task_ipc.implementation_ready(effective_store, task_id):
+        if _implementation_ready(effective_store, task_id):
             return {"action": "requeue", "stage": "commit", "reason": "report persisted"}
         if task.get("session_id"):
             return {
@@ -886,13 +1657,12 @@ def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict
                 "stage": "implement",
                 "reason": "resume the same session and request the missing report",
             }
-        if task.get("blocked_reason") == "stage_deadline":
-            return {
-                "action": "requeue",
-                "stage": "implement",
-                "reason": "open a new session to continue the interrupted implementation",
-            }
-        return {"action": "blocked", "reason": "no_session_to_resume"}
+        return {
+            "action": "requeue",
+            "stage": "implement",
+            "reason": "no valid report and no session; open a new session from"
+            " the immutable plan and the verified execution facts",
+        }
     if stage == "commit":
         if effective_store.latest_report(task_id, "committed") is not None:
             return {"action": "requeue", "stage": "finalize", "reason": "report persisted"}
@@ -903,7 +1673,12 @@ def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict
             return {"action": "requeue", "stage": "finalize", "detail": {"recovered": recovered}}
         if task.get("session_id"):
             return {"action": "requeue", "stage": "commit", "reason": "resume the commit round"}
-        return {"action": "blocked", "reason": "no_session_to_resume"}
+        return {
+            "action": "requeue",
+            "stage": "commit",
+            "reason": "open a new session that only reports the remaining"
+            " commit messages",
+        }
     return {"action": "blocked", "reason": f"unverifiable stage {stage!r}"}
 
 

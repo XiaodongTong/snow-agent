@@ -161,11 +161,14 @@ def harness(
 
     The config dir intentionally sits on a short path: the per-task unix
     socket must stay below the OS limit, and pytest's tmp tree is deeper
-    than any real ~/.snow-agent layout.
+    than any real ~/.snow-agent layout. Retry backoff is shortened so the
+    bounded-retry scenarios run in seconds (the injection seam the testing
+    docs describe; production defaults stay 5s/30s).
     """
     config_dir = Path(f"/tmp/snow-agent-test-{os.getpid()}-{int(time.time() * 1000) % 100000}")
     config_dir.mkdir(parents=True)
     monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_dir))
+    monkeypatch.setenv("SNOW_TASK_RETRY_DELAYS_S", "0.4,0.8")
     workdir = tmp_path / "delegation"
     workdir.mkdir()
     instance = Harness(config_dir, workdir)
@@ -281,21 +284,38 @@ def test_missing_report_auto_resume_same_session(harness: Harness, tmp_path: Pat
     assert all(rounds), attempts
 
 
-def test_missing_report_blocks_after_two_rounds(harness: Harness, tmp_path: Path) -> None:
+def test_missing_report_pauses_after_budget_and_frees_queue(
+    harness: Harness, tmp_path: Path
+) -> None:
     repo = make_repo(tmp_path / "repo")
     harness.add_project(repo, implement_steps=["missing", "missing", "missing"])
     task_id = harness.submit(repo)["task_id"]
-    final = harness.wait_for(task_id, "blocked")
+    final = harness.wait_for(task_id, "paused")
     assert final["error"]["code"] == "missing_report"
+    assert final["retry"]["attempts_used"] == 3
     store = harness.store()
     auto_rounds = [
         a for a in store.attempts_for(task_id, "implement") if a["kind"] == "missing_report"
     ]
-    assert len(auto_rounds) == 2  # capped automatic continuation rounds
-    # the follow-up task stays queued behind the blocked one
+    assert len(auto_rounds) == 2  # first execution plus at most two retries
+    # paused frees the project queue: the follow-up task runs independently
     second = harness.submit(repo, plan="plan D")
-    view = harness.wait_for(second["task_id"], "queued", timeout_s=15)
-    assert view["blocked_by"] == task_id
+    followup = harness.wait_for(second["task_id"], ("running", "completed"), timeout_s=30)
+    assert followup["blocked_by"] is None
+
+
+def test_first_failure_retries_within_budget_then_completes(
+    harness: Harness, tmp_path: Path
+) -> None:
+    """Fail, fail, then succeed on the third bounded attempt."""
+    repo = make_repo(tmp_path / "repo")
+    harness.add_project(repo, implement_steps=["fail", "fail", "report"])
+    task_id = harness.submit(repo)["task_id"]
+    final = harness.wait_for(task_id, "completed")
+    store = harness.store()
+    kinds = [a["kind"] for a in store.attempts_for(task_id, "implement")]
+    assert kinds == ["start", "missing_report", "missing_report"]
+    assert final["commits"]
 
 
 def test_cancel_queued_task(harness: Harness, tmp_path: Path) -> None:
@@ -312,25 +332,52 @@ def test_cancel_queued_task(harness: Harness, tmp_path: Path) -> None:
     harness.wait_for(first["task_id"], ("blocked", "cancelled"))
 
 
-def test_cancel_running_leaves_residual_changes_blocked(
+def test_cancel_running_rolls_back_task_changes(
     harness: Harness, tmp_path: Path
 ) -> None:
+    """Cancelling mid-commit stops the agent and rolls back the task's changes.
+
+    The implementation report was accepted but the commit never happened, so
+    the uncommitted files are this task's own unfinished work: the stop flow
+    restores the worktree to the task's frozen baseline (which includes any
+    finished commits) instead of leaving a dirty blocked task behind.
+    """
     repo = make_repo(tmp_path / "repo")
+    baseline = git("rev-parse", "HEAD", cwd=repo)
     harness.add_project(repo, commit_steps=["hang"])
     task_id = harness.submit(repo)["task_id"]
     harness.wait_for(task_id, "running", stage="commit")
+    # the implementation wrote the feature file into the worktree
+    assert (repo / "src" / "feature.py").exists()
     services.cancel_delegation(task_id)
-    final = harness.wait_for(task_id, "blocked")
-    assert final["error"]["code"] == "cancel_residual_changes"
-    # manual cleanup: commit the validated changes ourselves
-    git("add", "-A", cwd=repo)
-    git("commit", "-q", "-m", "manual cleanup", cwd=repo)
-    services.resume_delegation(task_id)
     final = harness.wait_for(task_id, "cancelled")
     assert final["commits"] == []  # cancelled task records no Snow commit
+    assert git("status", "--porcelain", cwd=repo) == ""
+    assert git("rev-parse", "HEAD", cwd=repo) == baseline  # no half-done commit
+    assert not (repo / "src" / "feature.py").exists()  # task's file rolled back
 
 
-def test_agent_self_test_failure_blocks_then_resumes(
+def test_pause_running_rolls_back_and_frees_queue(
+    harness: Harness, tmp_path: Path
+) -> None:
+    """Pause stops the round, rolls back task changes and frees the queue."""
+    repo = make_repo(tmp_path / "repo")
+    harness.add_project(repo, implement_steps=["hang"])
+    first = harness.submit(repo, plan="blocking plan")
+    second = harness.submit(repo, plan="queued plan")
+    harness.wait_for(first["task_id"], "running", stage="implement")
+    result = services.pause_delegation(first["task_id"])
+    assert result["accepted"] is True
+    paused = harness.wait_for(first["task_id"], "paused")
+    assert paused["blocked_by"] is None
+    assert paused["queue_position"] is None
+    assert paused["next_steps"] and "task resume" in paused["next_steps"][0]
+    # the follow-up task is no longer blocked by the paused one
+    followup = harness.wait_for(second["task_id"], ("running", "completed"), timeout_s=30)
+    assert followup["blocked_by"] != first["task_id"]
+
+
+def test_agent_self_test_failure_pauses_then_resumes(
     harness: Harness, tmp_path: Path
 ) -> None:
     repo = make_repo(tmp_path / "repo")
@@ -339,9 +386,10 @@ def test_agent_self_test_failure_blocks_then_resumes(
         validation=[{"repo": str(repo), "argv": [sys.executable, "-c", "raise SystemExit(2)"]}],
     )
     task_id = harness.submit(repo)["task_id"]
-    final = harness.wait_for(task_id, "blocked")
+    final = harness.wait_for(task_id, "paused")
     assert final["error"]["code"] == "agent_failed"
-    # Fix the agent self-test, then resume the same session.
+    assert final["retry"]["attempts_used"] == 3
+    # Fix the agent self-test, then resume: a fresh recovery cycle completes.
     harness.set_steps(repo, implement=["report"])
     harness.config["projects"][str(repo)]["implement"]["validation"] = [
         {"repo": str(repo), "argv": [sys.executable, "-c", "print('fixed')"]}
@@ -385,12 +433,17 @@ def test_invalid_commit_report_corrected_in_same_round(harness: Harness, tmp_pat
     assert final["commits"][0]["head"] == git("rev-parse", "HEAD", cwd=repo)
 
 
-def test_agent_failure_blocks_task(harness: Harness, tmp_path: Path) -> None:
+def test_agent_failure_retries_then_pauses(harness: Harness, tmp_path: Path) -> None:
+    """A persistently failing agent exhausts the budget and parks in paused."""
     repo = make_repo(tmp_path / "repo")
-    harness.add_project(repo, implement_steps=["fail"])
+    harness.add_project(repo, implement_steps=["fail", "fail", "fail"])
     task_id = harness.submit(repo)["task_id"]
-    final = harness.wait_for(task_id, "blocked")
+    final = harness.wait_for(task_id, "paused")
     assert final["error"]["code"] == "agent_failed"
+    assert final["error"]["details"]["exit_code"] == 1
+    assert final["retry"]["attempts_used"] == 3
+    store = harness.store()
+    assert len(store.attempts_for(task_id, "implement")) == 3
     assert git("status", "--porcelain", cwd=repo) == ""
 
 

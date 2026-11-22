@@ -70,6 +70,20 @@ def run_git(repo: Path, *args: str, env_extra: dict[str, str] | None = None) -> 
     return proc.stdout
 
 
+def is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
+    """Whether ``ancestor`` is contained in ``descendant``'s history."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "merge-base", "--is-ancestor", ancestor, descendant],
+            capture_output=True,
+            text=True,
+            timeout=_GIT_TIMEOUT_S,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0
+
+
 @dataclass
 class RepoInfo:
     """One managed repository inside the project workspace."""

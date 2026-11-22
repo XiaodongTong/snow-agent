@@ -106,8 +106,11 @@ def test_claim_respects_project_fifo(snow_config: Path) -> None:
     assert store.claim_task(other["task_id"], 3, "s")  # other project independent
     store.update_task(first["task_id"], state="blocked")
     assert not store.claim_task(second["task_id"], 4, "s")  # blocked still holds it
-    store.update_task(first["task_id"], state="completed")
+    # paused releases the project queue: the later task claims immediately
+    store.update_task(first["task_id"], state="paused")
     assert store.claim_task(second["task_id"], 5, "s")
+    store.update_task(first["task_id"], state="completed")
+    assert store.claim_task(first["task_id"], 6, "s") is False
 
 
 def test_report_idempotency_and_conflict(snow_config: Path) -> None:
@@ -667,7 +670,8 @@ def test_cli_declared_commands_help(snow_config: Path, capsys: pytest.CaptureFix
     for path in (
         ("delegate",), ("delegate", "submit"), ("delegate", "targets"),
         ("task",), ("task", "list"), ("task", "show"), ("task", "cancel"),
-        ("task", "resume"), ("task", "report"), ("daemon",), ("daemon", "start"),
+        ("task", "pause"), ("task", "delete"), ("task", "resume"),
+        ("task", "report"), ("daemon",), ("daemon", "start"),
         ("daemon", "stop"), ("daemon", "status"),
     ):
         assert run_cli([*path, "--help"]) == 0
@@ -766,12 +770,18 @@ def test_cancel_resume_state_rules(snow_config: Path, tmp_path: Path) -> None:
     task_id = task["task_id"]
     result = delegation.cancel_task(task_id, store=store)
     assert result["cancelled_now"] is True
-    with pytest.raises(SnowError) as err:
-        delegation.cancel_task(task_id, store=store)
-    assert err.value.code == "invalid_task_state"
+    # repeated cancel is idempotent (a lost response can be retried)
+    again = delegation.cancel_task(task_id, store=store)
+    assert again["cancelled_now"] is False
     with pytest.raises(SnowError) as err:
         delegation.resume_task(task_id, store=store)
     assert err.value.code == "invalid_task_state"
+    with pytest.raises(SnowError) as err:
+        delegation.pause_task(task_id, store=store)
+    assert err.value.code == "invalid_task_state"
+    # terminal tasks delete directly; a repeated delete reports deleted=false
+    assert delegation.delete_task(task_id, store=store)["deleted"] is True
+    assert delegation.delete_task(task_id, store=store)["deleted"] is False
 
 
 def test_read_plan_input_exclusive_options() -> None:
@@ -867,3 +877,65 @@ def test_recovery_observes_remaining_group_without_adopting_recycled_pid(
     monkeypatch.setattr(delegation, "group_alive", lambda pid: True)
     _, alive = delegation.attempt_agent_alive(store, store.get_task(task["task_id"]))
     assert alive is expected
+
+
+# ---- CLI pagination / pause / delete rendering -----------------------------------
+
+
+def test_cli_task_list_pagination_text_and_json(
+    snow_config: Path, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    repo = make_repo(tmp_path / "repo")
+    store = TaskStore()
+    store.init()
+    for i in range(3):
+        delegation.submit_task(
+            cwd=str(repo), agent="codex", input_text=f"plan {i}",
+            idempotency_key=f"cli-page-{i}", store=store,
+        )
+    assert run_cli(["task", "list", "--limit", "2", "--cwd", str(repo), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert len(payload["tasks"]) == 2
+    assert payload["pagination"]["has_more"] is True
+    cursor = payload["pagination"]["next_cursor"]
+
+    # the first page's text output carries the full next-page command
+    assert run_cli(["task", "list", "--limit", "2"]) == 0
+    text = capsys.readouterr().out
+    assert "next: snow-agent task list --cursor" in text
+    argv = ["task", "list", "--limit", "2", "--cursor", cursor, "--cwd", str(repo), "--json"]
+    assert run_cli(argv) == 0
+    follow = json.loads(capsys.readouterr().out)
+    assert len(follow["tasks"]) == 1
+    assert follow["pagination"]["has_more"] is False
+    # a cursor cannot be replayed under a different filter
+    assert run_cli(["task", "list", "--cursor", cursor, "--archived"]) == 1
+    assert "invalid_cursor" in capsys.readouterr().err
+
+    # invalid limits and cursors are structured parameter errors
+    assert run_cli(["task", "list", "--limit", "0"]) == 1
+    assert "invalid_option_value" in capsys.readouterr().err
+    assert run_cli(["task", "list", "--cursor", "bogus"]) == 1
+    assert "invalid_cursor" in capsys.readouterr().err
+
+
+def test_cli_task_pause_delete_rendering(
+    snow_config: Path, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    repo = make_repo(tmp_path / "repo")
+    store = TaskStore()
+    store.init()
+    task = delegation.submit_task(
+        cwd=str(repo), agent="codex", input_text="plan", idempotency_key="cli-stop", store=store
+    )
+    task_id = task["task_id"]
+    assert run_cli(["task", "pause", task_id]) == 0
+    out = capsys.readouterr().out
+    assert "paused" in out and "task resume" in out
+    assert run_cli(["task", "delete", task_id]) == 0
+    assert "deleted" in capsys.readouterr().out
+    # repeated delete is a success with deleted=false
+    assert run_cli(["task", "delete", task_id, "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["deleted"] is False

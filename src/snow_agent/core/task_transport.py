@@ -24,7 +24,7 @@ from .task_store import new_request_id
 
 RPC_SCHEMA_VERSION = 1
 # What a paired (remote) connection may execute: the delegation/task surface.
-REMOTE_OPS = ("submit", "targets", "list", "show", "cancel", "resume")
+REMOTE_OPS = ("submit", "targets", "list", "show", "cancel", "resume", "pause", "delete")
 # The local CLI additionally serves the model catalog locally.
 ALL_OPS = REMOTE_OPS + ("models",)
 _MAX_ATTEMPTS = 3
@@ -70,13 +70,24 @@ def local_dispatch(op: str, params: dict[str, Any]) -> dict[str, Any]:
             store=store,
         )
     if op == "list":
-        return {"tasks": delegation.list_tasks(cwd=params.get("cwd"), store=store)}
+        result = delegation.list_tasks(
+            cwd=params.get("cwd"),
+            limit=params.get("limit"),
+            cursor=params.get("cursor"),
+            archived=bool(params.get("archived")),
+            store=store,
+        )
+        return {"tasks": result["tasks"], "pagination": result["pagination"]}
     if op == "show":
         return delegation.show_task(params["task_id"], store=store)
     if op == "cancel":
         return delegation.cancel_task(params["task_id"], store=store)
     if op == "resume":
         return delegation.resume_task(params["task_id"], store=store)
+    if op == "pause":
+        return delegation.pause_task(params["task_id"], store=store)
+    if op == "delete":
+        return delegation.delete_task(params["task_id"], store=store)
     if op == "targets":
         return {"targets": delegation.targets(store=store)}
     if op == "models":

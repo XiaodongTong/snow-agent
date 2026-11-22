@@ -131,13 +131,18 @@ def test_rpc_cancel_list_and_error_routing(rpc: loop.Harness, tmp_path: Path) ->
     wait_show(rpc, task_id, ("running",))
 
     result = rpc_call("cancel", {"task_id": task_id})
-    assert result["cancelled_now"] is False  # running: intent recorded remotely
+    assert result["accepted"] is True  # running: stop request recorded remotely
     assert wait_show(rpc, task_id, ("cancelled",))["state"] == "cancelled"
 
-    # list routes to the target and filters by the normalized project cwd
-    tasks = rpc_call("list", {"cwd": str(repo)})["tasks"]
+    # list routes to the target and filters by the normalized project cwd;
+    # the pagination object travels end to end over HTTP
+    listing = rpc_call("list", {"cwd": str(repo)})
+    tasks = listing["tasks"]
     assert [t["task_id"] for t in tasks] == [task_id]
     assert tasks[0]["state"] == "cancelled"
+    assert listing["pagination"] == {
+        "limit": 10, "has_more": False, "next_cursor": None,
+    }
 
     # remote errors pass through the transport with their original codes
     with pytest.raises(SnowError) as err:

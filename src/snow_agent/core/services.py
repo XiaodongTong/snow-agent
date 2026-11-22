@@ -37,6 +37,7 @@ __all__ = [
     "daemon_stop",
     "delegate_models",
     "delegate_targets",
+    "delete_delegation",
     "execute",
     "init_config",
     "install_snow_skill",
@@ -44,6 +45,7 @@ __all__ = [
     "list_delegations",
     "list_hosts",
     "list_paired_devices",
+    "pause_delegation",
     "read_plan_input",
     "remove_command",
     "remove_host",
@@ -312,9 +314,26 @@ def submit_delegation(
     return result
 
 
-def list_delegations(*, host: str = "local", cwd: str | None = None) -> list[dict[str, Any]]:
-    result = remote_call(host, "list", {"cwd": cwd})
-    return result["tasks"]
+def list_delegations(
+    *,
+    host: str = "local",
+    cwd: str | None = None,
+    limit: int | None = None,
+    cursor: str | None = None,
+    archived: bool = False,
+) -> dict[str, Any]:
+    """One page of tasks; the pagination object travels end to end."""
+    result = remote_call(
+        host,
+        "list",
+        {"cwd": cwd, "limit": limit, "cursor": cursor, "archived": archived},
+    )
+    if "pagination" not in result:  # an older executor without pagination
+        result = {
+            "tasks": result.get("tasks", []),
+            "pagination": {"limit": limit or 10, "has_more": False, "next_cursor": None},
+        }
+    return result
 
 
 def show_delegation(task_id: str, *, host: str = "local") -> dict[str, Any]:
@@ -327,6 +346,14 @@ def cancel_delegation(task_id: str, *, host: str = "local") -> dict[str, Any]:
 
 def resume_delegation(task_id: str, *, host: str = "local") -> dict[str, Any]:
     return remote_call(host, "resume", {"task_id": task_id})
+
+
+def pause_delegation(task_id: str, *, host: str = "local") -> dict[str, Any]:
+    return remote_call(host, "pause", {"task_id": task_id})
+
+
+def delete_delegation(task_id: str, *, host: str = "local") -> dict[str, Any]:
+    return remote_call(host, "delete", {"task_id": task_id})
 
 
 def delegate_targets(*, host: str = "local") -> list[dict[str, Any]]:

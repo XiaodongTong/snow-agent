@@ -23,8 +23,14 @@ TUI 用户可见文本(错误码 `error[code]:` 等)必须字面渲染:状态 St
 配对与配对后调用(`tests/test_pairing*.py`、`tests/test_transport_rpc.py`)同样走真实链路,只是把"两台设备"压缩到本机:
 
 - `test_pairing_server.py` 在临时端口起真实监听,用真实 HTTP 请求覆盖配对流程与拒绝矩阵(未配对 IP 无信息、凭据错误、IP 变化、解除配对、op 白名单、非本机确认、自定义配对头与 Host 头校验);无非回环 IPv4 的机器自动跳过"其他设备打开链接"用例。
-- `test_transport_rpc.py` 用真实 daemon(`daemon start --port`)+ 回环配对驱动委派闭环,并以丢弃首响应的本地代理验证"同 request id 重试不产生第二个任务"。
+- `test_transport_rpc.py` 用真实 daemon(`daemon start --port`)+ 回环配对驱动委派闭环,并以丢弃首响应的本地代理验证"同 request id 重试不产生第二个任务";分页对象随 list 全链路透传。
 - `test_pairing_e2e.py` 以两个独立配置目录作为两台设备走 CLI 全链路:监听与地址输出 → `host pair`(从 stderr 取确认链接)→ 浏览器侧确认 → `--host` 委派提交与查询 → 反向未配对拒绝 → daemon 同端口重启免重配 → 解除配对即时生效。fixture teardown 保底停止被调用方 daemon(先 `daemon stop`,再按 pid 文件对进程组 SIGKILL),用例中途失败也不会遗留后台监听进程;`test_ensure_daemon_stopped_kills_running_daemon` 回归该保底行为。任务 IPC socket 受 unix 路径长度限制,双部署配置目录须用 `/tmp` 短路径。
+
+## 委派任务生命周期回归
+
+- 预算重试、统一停止(pause/cancel/delete + 程序回滚)、分页与历史归档在两层验证:`tests/test_task_lifecycle.py`(单元层:真实 SQLite/git,无 daemon——预算计数与重置、队尾 resume、回滚归属与拒绝、删除墓碑、19/20/21 条保留边界、归档索引重建、v1→v2 迁移与备份、未来版本拒绝)与 `tests/test_delegation_loop*.py`、`tests/test_delegation_recovery.py`(真实 daemon + Worker + IPC + 脚本化 Agent:三次预算收敛为 paused、退避持久化跨 daemon 重启、paused 释放队列、停止回滚运行中任务、多轮 preflight 收敛、信封目标缺会话时的新会话提交)。
+- 退避时间经 `SNOW_TASK_RETRY_DELAYS_S` 注入(逗号分隔秒数,daemon/Worker 子进程继承环境读取;生产默认 5s/30s 不变),测试用 `0.4,0.8` 秒级退避验证时序,不添加生产开关。
+- 停止矩阵按状态覆盖:尚未执行(直接转换)、运行中(worker 收尾)、停止后与终态;归档/删除路径断言幂等键墓碑与 seq 不复用。
 
 ## 设施与约束
 

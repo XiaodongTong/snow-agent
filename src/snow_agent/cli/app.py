@@ -465,25 +465,68 @@ def _cmd_delegate_targets(parsed: ParsedInvocation) -> int:
 
 
 def _cmd_task_list(parsed: ParsedInvocation) -> int:
-    tasks = services.list_delegations(
+    limit_raw = parsed.options.get("--limit")
+    limit = _task_limit_value(limit_raw)
+    result = services.list_delegations(
         host=str(parsed.options.get("--host", "local")),
         cwd=parsed.options.get("--cwd"),
+        limit=limit,
+        cursor=parsed.options.get("--cursor"),
+        archived=bool(parsed.options.get("--archived")),
     )
     if parsed.options.get("--json"):
-        emit_json(success_envelope({"tasks": tasks}))
+        emit_json(success_envelope(result))
         return 0
+    tasks = result["tasks"]
+    pagination = result.get("pagination") or {}
     if not tasks:
-        print("No tasks.")
+        print("No tasks on this page.")
         print("  next: snow-agent delegate submit --cwd PATH --agent AGENT --file PLAN.md")
+        print("  next: snow-agent task list --archived for finished history")
         return 0
-    print("Tasks:")
+    scope = "archived tasks" if parsed.options.get("--archived") else "tasks"
+    print(f"{scope.capitalize()} (newest first, {len(tasks)} shown):")
     for task in tasks:
+        if task.get("archived"):
+            print(
+                f"  {task['task_id']}  {task['state']}/{task['stage']}"
+                f"  agent: {task['agent']}  [archived]"
+            )
+            continue
         blocked = f"  blocked_by: {task['blocked_by']}" if task.get("blocked_by") else ""
         print(
             f"  {task['task_id']}  {task['state']}/{task['stage']}"
             f"  pos: {task.get('queue_position')}  agent: {task['agent']}{blocked}"
         )
+    if pagination.get("next_cursor"):
+        command = _next_list_command(parsed, pagination["next_cursor"])
+        print(f"  next: {command}")
     return 0
+
+
+def _task_limit_value(raw: str | bool | None) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        return int(raw)
+    except ValueError as err:
+        raise SnowError(
+            "invalid_option_value",
+            f"The --limit value must be a number between 1 and 20, got {raw!r}.",
+            next_steps=("Pick a page size between 1 and 20 tasks.",),
+        ) from err
+
+
+def _next_list_command(parsed: ParsedInvocation, cursor: str) -> str:
+    """The full next-page command, keeping this request's filter conditions."""
+    words = ["snow-agent", "task", "list", "--cursor", cursor]
+    if parsed.options.get("--cwd"):
+        words += ["--cwd", str(parsed.options["--cwd"])]
+    if parsed.options.get("--host", "local") != "local":
+        words += ["--host", str(parsed.options["--host"])]
+    if parsed.options.get("--archived"):
+        words.append("--archived")
+    return " ".join(words)
 
 
 def _cmd_task_show(parsed: ParsedInvocation) -> int:
@@ -498,6 +541,15 @@ def _cmd_task_show(parsed: ParsedInvocation) -> int:
     print(f"agent: {task['agent']}  workflow: {task['workflow']}")
     print(f"state: {task['state']}  stage: {task['stage']}")
     print(f"queue_position: {task.get('queue_position')}")
+    if task.get("archived"):
+        print(f"archived: true  location: {task.get('archive_path')}")
+    retry = task.get("retry")
+    if retry and (retry.get("attempts_used") or retry.get("next_attempt_at")):
+        print(
+            f"retry: attempt {retry.get('attempts_used')} of"
+            f" {retry.get('max_attempts')}"
+            + (f"  next at {retry['next_attempt_at']}" if retry.get("next_attempt_at") else "")
+        )
     if task.get("model_selection_request"):
         selection = task["model_selection_request"]
         bits = []
@@ -549,11 +601,46 @@ def _cmd_task_cancel(parsed: ParsedInvocation) -> int:
     if parsed.options.get("--json"):
         emit_json(success_envelope(result))
         return 0
+    if result.get("archived"):
+        print(f"Archived task {result['task_id']} is {result.get('state')}.")
+        return 0
     if result.get("cancelled_now"):
-        print(f"Task {result['task_id']} cancelled.")
+        previous = result.get("previous_state")
+        note = f" (previously {previous})" if previous and previous != "queued" else ""
+        print(f"Task {result['task_id']} cancelled{note}.")
     else:
-        print(f"Cancellation intent recorded for task {result['task_id']}.")
+        print(f"Cancellation request recorded for task {result['task_id']}.")
         print(f"  {result.get('note', '')}")
+    return 0
+
+
+def _cmd_task_pause(parsed: ParsedInvocation) -> int:
+    result = services.pause_delegation(
+        parsed.arguments["TASK_ID"], host=str(parsed.options.get("--host", "local"))
+    )
+    if parsed.options.get("--json"):
+        emit_json(success_envelope(result))
+        return 0
+    if result.get("paused_now"):
+        print(f"Task {result['task_id']} paused; it no longer holds its project queue.")
+        print(f"  next: snow-agent task resume {result['task_id']}")
+    else:
+        print(f"Pause request recorded for task {result['task_id']}.")
+        print(f"  {result.get('note', '')}")
+    return 0
+
+
+def _cmd_task_delete(parsed: ParsedInvocation) -> int:
+    result = services.delete_delegation(
+        parsed.arguments["TASK_ID"], host=str(parsed.options.get("--host", "local"))
+    )
+    if parsed.options.get("--json"):
+        emit_json(success_envelope(result))
+        return 0
+    if result.get("deleted"):
+        print(f"Task {result['task_id']} deleted (workspace and git commits kept).")
+    else:
+        print(f"Task {result['task_id']} was already deleted.")
     return 0
 
 
@@ -564,7 +651,8 @@ def _cmd_task_resume(parsed: ParsedInvocation) -> int:
     if parsed.options.get("--json"):
         emit_json(success_envelope(result))
         return 0
-    print(f"Task {result['task_id']} requeued at stage {result.get('stage')}.")
+    print(f"Task {result['task_id']} requeued at stage {result.get('stage')}"
+          " (queued behind currently waiting tasks).")
     return 0
 
 
@@ -926,6 +1014,8 @@ _HANDLERS = {
     ("task", "list"): _cmd_task_list,
     ("task", "show"): _cmd_task_show,
     ("task", "cancel"): _cmd_task_cancel,
+    ("task", "pause"): _cmd_task_pause,
+    ("task", "delete"): _cmd_task_delete,
     ("task", "resume"): _cmd_task_resume,
     ("task", "report"): _cmd_task_report,
     ("daemon", "start"): _cmd_daemon_start,
