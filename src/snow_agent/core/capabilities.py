@@ -981,9 +981,13 @@ DELEGATE_MODELS = _leaf(
         " whether the fast speed tier exists. The result is account-scoped --"
         " it reflects what the logged-in account can see at query time."
         " claude-code publishes no headless catalog (static --model/--effort"
-        " surface only) and zcode pins models through its account plans, so"
-        " both report a limited source instead of pretending completeness."
-        " Use the returned ids verbatim in 'delegate submit'."
+        " surface only). zcode groups its catalog by Start Plan (resolved"
+        " from live account balance entitlements) and Coding Plan (resolved"
+        " from the connected Individual/Team plan and bundled builtin rules)"
+        " with source, availability and Snow's automatic default rule; zcode"
+        " still pins models automatically per task and rejects task-level"
+        " selection options. For targets that accept task-level selection,"
+        " use the returned ids verbatim in 'delegate submit'."
     ),
     options=(
         _value(
@@ -999,16 +1003,17 @@ DELEGATE_MODELS = _leaf(
     ),
     examples=(
         "snow-agent delegate models --agent codex",
+        "snow-agent delegate models --agent zcode",
         "snow-agent delegate models --agent cursor --json",
         "snow-agent delegate models --agent opencode --host main",
     ),
     output=(
-        "stdout: one provider group with model lines (reasoning levels, fast"
-        " marker) and the account default when discoverable; --json:"
-        " {schema_version, ok, catalog:{agent, source, source_command,"
-        " provider_mode, fast_supported, providers:[{provider,"
-        " models:[{model, reasoning, default_reasoning, fast}]}], default,"
-        " notes}}."
+        "stdout: provider/plan groups with model lines (reasoning levels, fast"
+        " marker, plan source and availability status where applicable) and"
+        " the resolved or recommended default; --json: {schema_version, ok,"
+        " catalog:{agent, source, source_command, provider_mode,"
+        " fast_supported, providers:[{provider, models:[{model, reasoning,"
+        " default_reasoning, fast}], ...}], default, notes}}."
     ),
     errors=(
         ("unknown_agent", "The agent is not a delivered delegation target."),

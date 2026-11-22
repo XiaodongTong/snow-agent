@@ -41,7 +41,7 @@ from ..core.agent_adapters import (
     run_probe,
 )
 from ..core.errors import SnowError
-from ..core.model_catalog import zcode_catalog
+from ..core.model_catalog import parse_zcode_catalog
 from ._process import JsonlProcess, spawn_jsonl_agent
 
 AGENT_NAME = "zcode"
@@ -81,6 +81,22 @@ def discover_cjs() -> tuple[str | None, str | None]:
     )
 
 
+def _discover_builtin_provider_file(cjs: str) -> Path | None:
+    """Locate the bundled ``zcode-builtin.json`` without modifying any state."""
+    explicit = os.environ.get(BUILTIN_PROVIDER_ENV, "").strip()
+    if explicit:
+        path = Path(explicit).expanduser()
+        return path if path.is_file() else None
+    root = Path(cjs).expanduser().resolve().parent
+    for candidate in (
+        root / "provider" / "zcode-builtin.json",
+        root.parent / "config" / "provider" / "zcode-builtin.json",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def _provider_env(cjs: str, env: dict[str, str] | None = None) -> dict[str, str]:
     """Supply the installed provider bundle without changing account/model selection.
 
@@ -92,14 +108,9 @@ def _provider_env(cjs: str, env: dict[str, str] | None = None) -> dict[str, str]
     overrides = dict(env or {})
     if overrides.get(BUILTIN_PROVIDER_ENV, os.environ.get(BUILTIN_PROVIDER_ENV, "")).strip():
         return overrides
-    root = Path(cjs).expanduser().resolve().parent
-    for candidate in (
-        root / "provider" / "zcode-builtin.json",
-        root.parent / "config" / "provider" / "zcode-builtin.json",
-    ):
-        if candidate.is_file():
-            overrides[BUILTIN_PROVIDER_ENV] = str(candidate)
-            break
+    candidate = _discover_builtin_provider_file(cjs)
+    if candidate is not None:
+        overrides[BUILTIN_PROVIDER_ENV] = str(candidate)
     return overrides
 
 
@@ -118,8 +129,131 @@ def _version_supported(version: str) -> tuple[bool, str]:
 
 
 def _state_dir() -> Path:
-    """The per-user zcode state directory (lazy: tests redirect HOME)."""
+    """The per-user zcode state directory (lazy: tests redirect HOME/ZCODE_DATA_BASE_DIR)."""
+    base = os.environ.get("ZCODE_DATA_BASE_DIR", "").strip()
+    if base:
+        return Path(base).expanduser() / ".zcode" / "v2"
     return Path(STATE_DIR_RELATIVE).expanduser()
+
+
+def _read_json_optional(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _extract_builtin_snapshot(builtin: dict[str, Any], family: str) -> dict[str, list[str]]:
+    pcr = ((builtin.get("config") or {}).get("providerConfigRules") or {})
+    template_rules = pcr.get("templateRules") if isinstance(pcr.get("templateRules"), list) else []
+    provider_rules = pcr.get("providerRules") if isinstance(pcr.get("providerRules"), list) else []
+    template_id = "bigmodel-api" if family == "bigmodel" else "zai-api"
+    template_models: list[str] = []
+    for rule in template_rules:
+        if isinstance(rule, dict) and rule.get("templateId") == template_id:
+            ids = (rule.get("config") or {}).get("builtinModelIds")
+            if isinstance(ids, list):
+                template_models = [str(item) for item in ids if item]
+            break
+
+    def rule_models(provider_id: str) -> list[str]:
+        for rule in provider_rules:
+            if isinstance(rule, dict) and rule.get("providerId") == provider_id:
+                ids = (rule.get("config") or {}).get("builtinModelIds")
+                if isinstance(ids, list) and ids:
+                    return [str(item) for item in ids if item]
+                break
+        return list(template_models)
+
+    return {
+        "start_plan_models": rule_models(f"account:{family}-start-plan"),
+        "individual_coding_plan_models": rule_models(f"account:{family}-individual-coding-plan"),
+        "team_coding_plan_models": rule_models(f"account:{family}-team-coding-plan"),
+        "template_models": template_models,
+    }
+
+
+def _fallback_catalog_snapshot(cjs: str, reason: str) -> dict[str, Any]:
+    """Read local builtin rules and Desktop settings without invoking the runtime."""
+    builtin_path = _discover_builtin_provider_file(cjs)
+    if builtin_path is None:
+        raise SnowError(
+            "agent_catalog_unavailable",
+            "ZCode bundled provider rules (zcode-builtin.json) could not be found.",
+            next_steps=(
+                "Install ZCode Desktop with its Resources/config/provider bundle"
+                f" or set {BUILTIN_PROVIDER_ENV}.",
+            ),
+        )
+    builtin = _read_json_optional(builtin_path)
+    if builtin is None:
+        raise SnowError(
+            "agent_catalog_unavailable",
+            "ZCode bundled provider rules (zcode-builtin.json) could not be parsed.",
+            next_steps=("Verify the ZCode Desktop installation on this device.",),
+        )
+    state = _state_dir()
+    settings = _read_json_optional(state / "setting.json") or {}
+    personal = _read_json_optional(state / "provider_config.json") or {}
+    family = "zai" if settings.get("providerFamilyDomain") == "zai" else "bigmodel"
+
+    selections = settings.get("providerFamilyConnectionSelections")
+    conn = selections.get(family) if isinstance(selections, dict) else None
+    kind = conn.get("kind").strip() if isinstance(conn, dict) and isinstance(conn.get("kind"), str) else None
+    if not kind:
+        connection = {"kind": None, "connected": False, "status": "connection_missing"}
+    elif kind == "individual-coding-plan":
+        connection = {"kind": kind, "connected": True, "status": "connected"}
+    elif kind == "team-coding-plan":
+        if conn.get("organizationId") and conn.get("projectId"):
+            connection = {"kind": kind, "connected": True, "status": "connected"}
+        else:
+            connection = {"kind": kind, "connected": False, "status": "connection_incomplete"}
+    else:
+        connection = {"kind": kind, "connected": False, "status": "unsupported_connection"}
+
+    raw_default = (personal.get("config") or {}).get("defaultModelSelection")
+    desktop_default = None
+    if isinstance(raw_default, dict):
+        opts = raw_default.get("options") if isinstance(raw_default.get("options"), dict) else {}
+        desktop_default = {
+            "provider_id": raw_default.get("providerId") if isinstance(raw_default.get("providerId"), str) else None,
+            "model_id": raw_default.get("modelId") if isinstance(raw_default.get("modelId"), str) else None,
+            "reasoning": opts.get("reasoningLevel") if isinstance(opts.get("reasoningLevel"), str) else None,
+        }
+
+    return {
+        "family": family,
+        "account_status": "account_unavailable",
+        "connection": connection,
+        "desktop_default": desktop_default,
+        "builtin": _extract_builtin_snapshot(builtin, family),
+        "start_plan": {
+            "status": "account_unavailable",
+            "models": None,
+            "reason": reason,
+        },
+    }
+
+
+def _parse_runtime_error(stderr: str) -> tuple[str | None, str | None]:
+    """Read controlled JSON diagnostics emitted by ``zcode_runtime.mjs``."""
+    text = (stderr or "").strip()
+    if not text:
+        return None, None
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict) and isinstance(payload.get("error_code"), str):
+            message = payload.get("message")
+            return payload["error_code"], message if isinstance(message, str) else None
+    return None, None
 
 
 def _prepare_model(cjs: str, task_dir: Path) -> dict[str, Any]:
@@ -136,6 +270,8 @@ def _prepare_model(cjs: str, task_dir: Path) -> dict[str, Any]:
     for stale in task_dir.glob("zcode-runtime-*"):
         if stale.is_dir() and not stale.is_symlink():
             shutil.rmtree(stale)
+    error_code: str | None = None
+    error_message: str | None = None
     try:
         with (resources.parent / "Info.plist").open("rb") as file:
             app_version = plistlib.load(file)["CFBundleShortVersionString"]
@@ -146,6 +282,7 @@ def _prepare_model(cjs: str, task_dir: Path) -> dict[str, Any]:
             capture_output=True, text=True, timeout=45,
         )
         if result.returncode != 0:
+            error_code, error_message = _parse_runtime_error(result.stderr)
             raise ValueError("account runtime failed")
         data = json.loads(result.stdout)
         if not isinstance(data, dict) or not Path(data["personal"]).is_file():
@@ -155,10 +292,16 @@ def _prepare_model(cjs: str, task_dir: Path) -> dict[str, Any]:
         data["app_version"] = app_version
         return data
     except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as err:
+        details = {"reason": error_code} if error_code else {}
         raise SnowError(
-            "agent_account_unavailable", "ZCode account preparation failed.",
-            next_steps=("Verify the ZCode Desktop login and its connected Coding Plan;"
-                        " Snow does not fall back to OpenAI or MiniMax.",),
+            "agent_account_unavailable",
+            error_message or "ZCode account preparation failed.",
+            next_steps=(
+                "Verify the ZCode Desktop login, active Start Plan or connected"
+                " Coding Plan; Snow does not fall back to OpenAI or MiniMax.",
+                "Inspect plan status with 'snow-agent delegate models --agent zcode'.",
+            ),
+            details=details,
         ) from err
 
 
@@ -240,6 +383,7 @@ def _probe_ping(node: str, cjs: str) -> tuple[bool, str]:
     if proc.returncode == 0 and isinstance(session_id, str) and session_id:
         selected = prepared["selection"]
         return True, (f"ping round completed (session {session_id}); "
+                      f"plan={selected['plan']} "
                       f"{selected['source_provider']}/{selected['model']} "
                       f"reasoning={selected['reasoning']}; Start Plan: "
                       f"{prepared['start_status']}")
@@ -248,14 +392,52 @@ def _probe_ping(node: str, cjs: str) -> tuple[bool, str]:
 
 
 def catalog() -> dict:
-    """ZCode exposes no stable headless model catalog.
+    """Read-only ZCode plan catalog: Start Plan live entitlement + Coding Plan rules.
 
-    The native CLI takes no ``--model`` argument and the account entitlement
-    surfaces need Desktop state; the adapter pins each task's model through
-    the account plans instead (see ``_prepare_model`` and the
-    model-selection research document).
+    Reuses the Desktop builtin rules, account family/connection settings, and
+    Start Plan live balance query without creating any ZCode session, writing
+    task configs, sending model requests, or exposing credentials. When the
+    Desktop runtime or login is unavailable, still returns the known builtin
+    catalog with explicit availability statuses.
     """
-    return zcode_catalog()
+    cjs, reason = discover_cjs()
+    if cjs is None:
+        raise SnowError(
+            "agent_binary_missing",
+            f"Cannot read the zcode model catalog: {reason}.",
+            next_steps=(
+                "Install ZCode Desktop on this device or set"
+                f" {CJS_OVERRIDE_ENV} to its zcode.cjs path.",
+            ),
+        )
+    resources = Path(cjs).resolve().parent.parent
+    desktop = resources.parent / "MacOS" / "ZCode"
+    plist_path = resources.parent / "Info.plist"
+    snapshot: dict[str, Any] | None = None
+    if desktop.is_file() and plist_path.is_file():
+        helper = Path(__file__).with_name("zcode_runtime.mjs")
+        try:
+            with plist_path.open("rb") as file:
+                app_version = plistlib.load(file)["CFBundleShortVersionString"]
+            result = subprocess.run(
+                [str(desktop), str(helper), "--catalog", str(resources), str(app_version)],
+                env={**os.environ, "ELECTRON_RUN_AS_NODE": "1"},
+                capture_output=True, text=True, timeout=30,
+            )
+            if result.returncode == 0:
+                parsed = json.loads(result.stdout)
+                if isinstance(parsed, dict):
+                    snapshot = parsed
+        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+            snapshot = None
+    if snapshot is None:
+        fallback_reason = (
+            "desktop_runtime_unavailable"
+            if not (desktop.is_file() and plist_path.is_file())
+            else "desktop_runtime_error"
+        )
+        snapshot = _fallback_catalog_snapshot(cjs, fallback_reason)
+    return parse_zcode_catalog(snapshot)
 
 
 def probe() -> ProbeResult:

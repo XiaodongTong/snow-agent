@@ -659,10 +659,89 @@ def test_delegate_models_help_documents_selection_contract(capsys) -> None:
     assert code == 0
     assert "--agent AGENT" in out
     assert "thinking" in out or "reasoning" in out
+    assert "Start Plan" in out and "Coding Plan" in out
     code, payload = json_out(capsys, "help", "delegate", "submit", "--format", "json")
     assert code == 0
     flags = {opt["flag"] for opt in payload["options"]}
     assert {"--provider", "--model", "--reasoning", "--fast"} <= flags
+
+
+def test_delegate_models_text_and_json_render_zcode_plans(
+    capsys, config: Path, monkeypatch
+) -> None:
+    from snow_agent.core import services
+    from snow_agent.core.model_catalog import parse_zcode_catalog
+
+    confirmed_catalog = parse_zcode_catalog(
+        {
+            "family": "bigmodel",
+            "account_status": "logged_in",
+            "connection": {
+                "kind": "individual-coding-plan",
+                "connected": True,
+                "status": "connected",
+            },
+            "desktop_default": None,
+            "builtin": {
+                "start_plan_models": ["GLM-5.3-Flash", "GLM-5.2", "GLM-5-Turbo"],
+                "individual_coding_plan_models": ["GLM-5.3", "GLM-5.3-Flash"],
+                "team_coding_plan_models": ["GLM-5.3", "GLM-5.3-Flash"],
+                "template_models": ["GLM-5.3", "GLM-5.3-Flash"],
+            },
+            "start_plan": {"status": "available", "models": ["GLM-5.3-Flash"], "reason": None},
+        }
+    )
+    monkeypatch.setattr(services, "delegate_models", lambda agent, host="local": confirmed_catalog)
+    code, out, _ = cli(capsys, "delegate", "models", "--agent", "zcode")
+    assert code == 0
+    assert "Start Plan (account:bigmodel-start-plan)  [source: live-entitlement, status: available]:" in out
+    assert "Coding Plan (Individual) (account:bigmodel-individual-coding-plan)  [source: builtin-catalog, status: connected]:" in out
+    # When Start Plan only entitles Flash, other promo models do not appear in Start Plan text.
+    start_section = out.split("Coding Plan (Individual)")[0]
+    assert "GLM-5.3-Flash" in start_section
+    assert "GLM-5.2" not in start_section
+    assert "GLM-5-Turbo" not in start_section
+    assert "default: Start Plan (account:bigmodel-start-plan) / GLM-5.3-Flash / reasoning=high [confirmed]" in out
+
+    code, payload = json_out(capsys, "delegate", "models", "--agent", "zcode", "--json")
+    assert code == 0
+    assert payload["catalog"]["source"] == "account-plan"
+    assert [g["plan"] for g in payload["catalog"]["providers"]] == [
+        "start-plan",
+        "individual-coding-plan",
+    ]
+
+    unknown_catalog = parse_zcode_catalog(
+        {
+            "family": "zai",
+            "account_status": "logged_in",
+            "connection": {
+                "kind": "team-coding-plan",
+                "connected": True,
+                "status": "connected",
+            },
+            "desktop_default": {
+                "provider_id": "account:zai-team-coding-plan",
+                "model_id": "GLM-5.3",
+                "reasoning": "high",
+            },
+            "builtin": {
+                "start_plan_models": ["GLM-5.3-Flash", "GLM-5.2", "GLM-5-Turbo"],
+                "individual_coding_plan_models": ["GLM-5.3", "GLM-5.3-Flash"],
+                "team_coding_plan_models": ["GLM-5.3", "GLM-5.3-Flash"],
+                "template_models": ["GLM-5.3", "GLM-5.3-Flash"],
+            },
+            "start_plan": {"status": "query_failed", "models": None, "reason": "balance_request_failed"},
+        }
+    )
+    monkeypatch.setattr(services, "delegate_models", lambda agent, host="local": unknown_catalog)
+    code, out, _ = cli(capsys, "delegate", "models", "--agent", "zcode")
+    assert code == 0
+    assert "status: query_failed" in out
+    assert "known catalog: GLM-5.3-Flash, GLM-5.2, GLM-5-Turbo" in out
+    assert "Coding Plan (Team) (account:zai-team-coding-plan)" in out
+    assert "default: Start Plan (account:zai-start-plan) / GLM-5.3-Flash / reasoning=high [recommended; status: query_failed]" in out
+    assert "fallback: Coding Plan (Team) (account:zai-team-coding-plan) / GLM-5.3 / reasoning=high" in out
 
 
 def test_delegate_submit_renders_partial_selection(capsys, config: Path, monkeypatch) -> None:

@@ -111,3 +111,130 @@ def test_legacy_resume_does_not_use_personal_default(tmp_path: Path) -> None:
     with pytest.raises(SnowError) as error:
         ZCodeAdapter().resume("sess-old-without-selection", spec)
     assert error.value.code == "agent_model_unknown"
+
+
+def test_catalog_query_is_read_only_and_never_starts_agent_session(
+    fake_zcode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """delegate models --agent zcode never invokes zcode.cjs or writes task files."""
+    from snow_agent.cli.app import run_cli
+
+    argv_dump = tmp_path / "zcode-argv-dump.txt"
+    monkeypatch.setenv("SNOW_FAKE_ZCODE_ARGV_DUMP", str(argv_dump))
+    env_dump = tmp_path / "zcode-env-dump.txt"
+    monkeypatch.setenv("SNOW_FAKE_ZCODE_ENV_DUMP", str(env_dump))
+    config_dir = tmp_path / "snow-cfg"
+    monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_dir))
+
+    code = run_cli(["delegate", "models", "--agent", "zcode", "--json"])
+    assert code == 0
+    import json
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    catalog = payload["catalog"]
+    assert catalog["agent"] == "zcode"
+    assert catalog["source"] == "account-plan"
+    assert [g["plan"] for g in catalog["providers"]] == [
+        "start-plan",
+        "individual-coding-plan",
+    ]
+    assert [m["model"] for m in catalog["providers"][0]["models"]] == ["GLM-5.3-Flash"]
+    assert [m["model"] for m in catalog["providers"][1]["models"]] == [
+        "GLM-5.3",
+        "GLM-5.3-Flash",
+    ]
+    assert catalog["default"]["plan"] == "start-plan"
+    assert catalog["default"]["model"] == "GLM-5.3-Flash"
+    assert catalog["default"]["status"] == "confirmed"
+
+    # CLI text mode also renders grouped plans cleanly.
+    code = run_cli(["delegate", "models", "--agent", "zcode"])
+    assert code == 0
+    text_out = capsys.readouterr().out
+    assert "Start Plan" in text_out
+    assert "Coding Plan (Individual)" in text_out
+    assert "GLM-5.3-Flash" in text_out
+    assert "GLM-5.3" in text_out
+
+    # Neither node/zcode.cjs nor task artifacts were touched.
+    assert not argv_dump.exists()
+    assert not env_dump.exists()
+    assert not (config_dir / "tasks").exists()
+
+
+def test_catalog_falls_back_to_known_builtin_catalog_when_desktop_runtime_missing(
+    fake_zcode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When MacOS/ZCode runtime is absent, known builtin catalog is still returned."""
+    import json
+
+    from snow_agent.adapters.zcode import catalog
+
+    cjs = Path(os.environ["SNOW_ZCODE_CJS_PATH"])
+    desktop_bin = cjs.resolve().parent.parent.parent / "MacOS" / "ZCode"
+    desktop_bin.unlink()
+
+    home = tmp_path / "home"
+    state = home / ".zcode" / "v2"
+    state.mkdir(parents=True)
+    (state / "setting.json").write_text(
+        json.dumps(
+            {
+                "providerFamilyDomain": "zai",
+                "providerFamilyConnectionSelections": {
+                    "zai": {
+                        "kind": "team-coding-plan",
+                        "organizationId": "org-1",
+                        "projectId": "proj-1",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ZCODE_DATA_BASE_DIR", str(home))
+
+    result = catalog()
+    assert result["source"] == "builtin-catalog"
+    assert result["account"]["family"] == "zai"
+    assert result["account"]["status"] == "account_unavailable"
+    start_group, coding_group = result["providers"]
+    assert start_group["availability"] == "account_unavailable"
+    assert start_group["models"] == []
+    assert start_group["known_models"] == ["GLM-5.3-Flash", "GLM-5.2", "GLM-5-Turbo"]
+    assert coding_group["provider"] == "account:zai-team-coding-plan"
+    assert coding_group["label"] == "Coding Plan (Team)"
+    assert coding_group["availability"] == "account_unavailable"
+    assert [m["model"] for m in coding_group["models"]] == ["GLM-5.3", "GLM-5.3-Flash"]
+    assert result["default"]["status"] == "recommended"
+    assert result["default"]["plan"] == "start-plan"
+    assert result["default"]["model"] == "GLM-5.3-Flash"
+    assert "org-1" not in json.dumps(result)
+    assert "proj-1" not in json.dumps(result)
+
+
+def test_prepare_model_surfaces_no_usable_plan_error_reason(
+    fake_zcode_bin: Path, tmp_path: Path
+) -> None:
+    """Controlled JSON errors from zcode_runtime.mjs map to recoverable SnowError."""
+    import json
+
+    from snow_agent.adapters.zcode import _prepare_model
+    from snow_agent.core.errors import SnowError
+
+    cjs = Path(os.environ["SNOW_ZCODE_CJS_PATH"])
+    desktop_bin = cjs.resolve().parent.parent.parent / "MacOS" / "ZCode"
+    desktop_bin.write_text(
+        "#!/bin/sh\n"
+        'echo \'{"error_code":"no_usable_plan","message":"Neither Start Plan nor a supported Coding Plan connection is available."}\' >&2\n'
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    desktop_bin.chmod(0o755)
+    with pytest.raises(SnowError) as err:
+        _prepare_model(str(cjs), tmp_path / "task")
+    assert err.value.code == "agent_account_unavailable"
+    assert err.value.details.get("reason") == "no_usable_plan"
+    assert "Neither Start Plan" in err.value.message
+    assert any("delegate models --agent zcode" in step for step in err.value.next_steps)
