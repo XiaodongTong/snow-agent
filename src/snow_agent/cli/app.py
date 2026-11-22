@@ -9,6 +9,7 @@ exit 2. In ``--json`` mode stdout carries exactly one result object.
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 from datetime import datetime, timezone
 
@@ -557,15 +558,15 @@ def _format_task_plan(task: dict) -> str:
 # ---- task list card rendering ---------------------------------------------------
 
 
-# Restrained semantic colors for the status symbol and the 【...】 label.
-_STATE_PALETTE = {
-    "completed": "green",
-    "running": "cyan",
-    "queued": "blue",
-    "paused": "yellow",
-    "unknown": "yellow",
-    "blocked": "red",
-    "cancelled": "red",
+# Fixed-width left status column: 11 cells for both TTY pills (" completed ")
+# and plain-text badges ("[completed]"), keeping the title column straight.
+_TASK_BADGE_WIDTH = 11
+_TASK_BODY_INDENT = " " * (2 + 2 + 2 + _TASK_BADGE_WIDTH + 2)  # "  01  <11-wide>  "
+_TASK_LIST_PLAIN_WIDTH = 74
+
+_STATE_SUMMARY_ORDER = {
+    "queue": ("running", "queued", "paused", "blocked", "unknown"),
+    "history": ("completed", "cancelled"),
 }
 
 
@@ -573,7 +574,9 @@ def _task_list_palette() -> dict[str, str]:
     """SGR prefixes for the card renderer, empty when colors are off.
 
     Colors need an interactive stdout and no NO_COLOR override; piped,
-    redirected or captured output stays plain text.
+    redirected or captured output stays plain text. Pill badges set both
+    foreground and background explicitly so contrast holds on dark and
+    light terminals alike.
     """
     if not _stdout_is_tty() or os.environ.get("NO_COLOR", "") != "":
         return {}
@@ -581,11 +584,22 @@ def _task_list_palette() -> dict[str, str]:
         "reset": "\x1b[0m",
         "bold": "\x1b[1m",
         "dim": "\x1b[2m",
-        "green": "\x1b[32m",
-        "yellow": "\x1b[33m",
-        "blue": "\x1b[34m",
-        "cyan": "\x1b[36m",
-        "red": "\x1b[31m",
+        "untitled": "\x1b[2;3m",
+        "agent": "\x1b[38;5;146m",
+        "pill_running": "\x1b[1;38;5;123;48;5;23m",
+        "pill_queued": "\x1b[38;5;153;48;5;24m",
+        "pill_completed": "\x1b[38;5;120;48;5;22m",
+        "pill_paused": "\x1b[38;5;222;48;5;58m",
+        "pill_unknown": "\x1b[38;5;222;48;5;58m",
+        "pill_blocked": "\x1b[1;38;5;210;48;5;52m",
+        "pill_cancelled": "\x1b[38;5;210;48;5;238m",
+        "fg_running": "\x1b[38;5;80m",
+        "fg_queued": "\x1b[38;5;75m",
+        "fg_completed": "\x1b[38;5;77m",
+        "fg_paused": "\x1b[38;5;215m",
+        "fg_unknown": "\x1b[38;5;215m",
+        "fg_blocked": "\x1b[38;5;203m",
+        "fg_cancelled": "\x1b[38;5;203m",
     }
 
 
@@ -596,25 +610,31 @@ def _paint(palette: dict[str, str], key: str, text: str) -> str:
     return palette[key] + text + palette["reset"]
 
 
-def _task_status_marker(task: dict) -> tuple[str, str]:
-    """(symbol, 【label】) per state; the labels that carry no information drop it."""
+def _task_list_width(palette: dict[str, str]) -> int:
+    """Header rule width: terminal-aware on TTY, deterministic in plain text."""
+    if not palette:
+        return _TASK_LIST_PLAIN_WIDTH
+    columns = shutil.get_terminal_size((_TASK_LIST_PLAIN_WIDTH + 4, 24)).columns
+    return max(56, min(columns - 4, 84))
+
+
+def _task_badge(state: str, palette: dict[str, str]) -> str:
+    """Fixed-width left status badge: tinted pill on TTY, [state] in plain text."""
+    if not palette:
+        return f"[{state}]".ljust(_TASK_BADGE_WIDTH)
+    pill_key = f"pill_{state}" if f"pill_{state}" in palette else "pill_unknown"
+    return _paint(palette, pill_key, f" {state:^9} ")
+
+
+def _task_stage_detail(task: dict) -> str | None:
+    """Stage for the metadata line, omitting stages that add no information."""
     state = task.get("state") or "unknown"
     stage = task.get("stage") or ""
-    if state == "completed":
-        return "✓", "completed"
-    if state == "queued":
-        if stage == "preflight" and not task.get("started_at"):
-            return "○", "queued"
-        return "○", f"queued/{stage}"
-    if state == "running":
-        return "●", f"running/{stage}"
-    if state == "paused":
-        return "‖", f"paused/{stage}"
-    if state == "blocked":
-        return "!", f"blocked/{stage}"
-    if state == "cancelled":
-        return "✕", f"cancelled/{stage}"
-    return "?", f"unknown/{stage}"
+    if not stage or state == "completed":
+        return None
+    if state == "queued" and stage == "preflight" and not task.get("started_at"):
+        return None
+    return stage
 
 
 def _task_local_moment(value: str | None) -> datetime | None:
@@ -641,8 +661,8 @@ def _format_task_duration(seconds: int) -> str:
     return f"{hours}h" if rest == 0 else f"{hours}h{rest}m"
 
 
-def _task_time_window(task: dict) -> str:
-    """Compact local-time interval for one card's second line."""
+def _task_time_window(task: dict) -> str | None:
+    """Compact local-time interval for one card's second line, or None before start."""
     started = _task_local_moment(task.get("started_at"))
     terminal = _task_local_moment(task.get("terminal_at"))
     if started is not None and terminal is not None:
@@ -654,40 +674,96 @@ def _task_time_window(task: dict) -> str:
             window += f" ({_format_task_duration(int((terminal - started).total_seconds()))})"
         return window
     if started is not None:
-        suffix = "..." if task.get("state") == "running" else "--"
+        suffix = "…" if task.get("state") == "running" else "--"
         return f"{started.strftime('%m-%d %H:%M')} → {suffix}"
     if terminal is not None:
         return f"-- → {terminal.strftime('%m-%d %H:%M')}"
-    return _DISPLAY_PLACEHOLDER
+    return None
+
+
+def _task_list_header_lines(
+    view: str, tasks: list[dict], palette: dict[str, str]
+) -> list[str]:
+    """View banner with task count, per-state summary, and a hairline rule."""
+    view_label = "HISTORY" if view == "history" else "QUEUE"
+    count_word = "task" if len(tasks) == 1 else "tasks"
+    count_label = f"{len(tasks)} {count_word}"
+    left_plain = f"{view_label} · {count_label}"
+    left_styled = (
+        f"{_paint(palette, 'bold', view_label)}"
+        f"{_paint(palette, 'dim', f' · {count_label}')}"
+    )
+
+    counts: dict[str, int] = {}
+    for task in tasks:
+        state = task.get("state") or "unknown"
+        counts[state] = counts.get(state, 0) + 1
+    ordered_states = [
+        state for state in _STATE_SUMMARY_ORDER.get(view, ()) if state in counts
+    ]
+    for state in counts:
+        if state not in ordered_states:
+            ordered_states.append(state)
+
+    summary_plain_parts = [f"{counts[state]} {state}" for state in ordered_states]
+    summary_styled_parts = [
+        _paint(
+            palette,
+            f"fg_{state}" if f"fg_{state}" in palette else "fg_unknown",
+            f"{counts[state]} {state}",
+        )
+        for state in ordered_states
+    ]
+    sep = _paint(palette, "dim", " · ")
+    right_plain = " · ".join(summary_plain_parts)
+    right_styled = sep.join(summary_styled_parts)
+
+    rule_width = max(_task_list_width(palette), len(left_plain) + 2 + len(right_plain))
+    gap = " " * max(2, rule_width - len(left_plain) - len(right_plain))
+    return [
+        f"  {left_styled}{gap}{right_styled}",
+        f"  {_paint(palette, 'dim', '─' * rule_width)}",
+    ]
 
 
 def _task_card_lines(task: dict, position: int, palette: dict[str, str]) -> list[str]:
-    """The two-or-three line card for one task (plain text when colors are off).
+    """Two-or-three line task block with a left status column and straight title edge.
 
-    Line 1: right-aligned page ordinal, state symbol, title, 【status】.
-    Line 2: task id and agent at fixed widths, then the time window.
-    Line 3: the plan path, only when the task carries one.
+    Line 1: zero-padded page ordinal, fixed-width status badge, task title.
+    Line 2: task id, agent, optional stage/time window/[archived], joined by ' · '.
+    Line 3: '↳ PATH' in dim style, only when the task carries a plan path.
     """
-    symbol, label = _task_status_marker(task)
-    state_color = _STATE_PALETTE.get(task.get("state") or "unknown", "blue")
+    state = task.get("state") or "unknown"
     title = task.get("title")
-    title_text = title if title else "(no title)"
+    title_styled = (
+        _paint(palette, "bold", title)
+        if title
+        else _paint(palette, "untitled", "(no title)")
+    )
     head = (
-        f"{_paint(palette, 'dim', f' {position:>2}. ')}"
-        f"{_paint(palette, state_color, symbol)}"
-        f"  {_paint(palette, 'bold' if title else 'dim', title_text)}"
-        f"{_paint(palette, 'dim', '  -  ')}"
-        f"{_paint(palette, state_color, f'【{label}】')}"
+        f"  {_paint(palette, 'dim', f'{position:02d}')}"
+        f"  {_task_badge(state, palette)}"
+        f"  {title_styled}"
     )
-    archived_suffix = "  [archived]" if task.get("archived") else ""
-    meta = (
-        f"     {task['task_id']:<18}  {(task.get('agent') or '--'):<11}"
-        f"  {_task_time_window(task)}{archived_suffix}"
-    )
-    lines = [head, _paint(palette, "dim", meta)]
+
+    meta_parts = [
+        _paint(palette, "dim", task["task_id"]),
+        _paint(palette, "agent", task.get("agent") or _DISPLAY_PLACEHOLDER),
+    ]
+    stage = _task_stage_detail(task)
+    if stage is not None:
+        meta_parts.append(_paint(palette, "dim", stage))
+    window = _task_time_window(task)
+    if window is not None:
+        meta_parts.append(_paint(palette, "dim", window))
+    if task.get("archived"):
+        meta_parts.append(_paint(palette, "dim", "[archived]"))
+    sep = _paint(palette, "dim", " · ")
+    lines = [head, f"{_TASK_BODY_INDENT}{sep.join(meta_parts)}"]
+
     source_path = task.get("source_path")
     if source_path:
-        lines.append(f"     {_paint(palette, 'dim', 'plan:')} {source_path}")
+        lines.append(f"{_TASK_BODY_INDENT}{_paint(palette, 'dim', f'↳ {source_path}')}")
     return lines
 
 
@@ -715,10 +791,10 @@ def _cmd_task_list(parsed: ParsedInvocation) -> int:
         else:
             print("  next: snow-agent task list --type history for finished history")
         return 0
-    header = "History (newest first" if view == "history" else "Queue (execution order"
-    print(f"{header}, {len(tasks)} shown):")
-    # Cards separate with one blank line: header/card, card/card, card/next.
     palette = _task_list_palette()
+    for line in _task_list_header_lines(view, tasks, palette):
+        print(line)
+    # Cards separate with one blank line: header rule/card, card/card, card/next.
     for position, task in enumerate(tasks, start=1):
         # The ordinal is display-only: it counts this page's output order and
         # is regenerated on every listing; the task id stays the identity.
@@ -728,7 +804,7 @@ def _cmd_task_list(parsed: ParsedInvocation) -> int:
     if pagination.get("next_cursor"):
         command = _next_list_command(parsed, pagination["next_cursor"])
         print()
-        print(f"next: {command}")
+        print(f"  {_paint(palette, 'dim', 'next:')} {command}")
     return 0
 
 
