@@ -25,6 +25,12 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
         "description": "add another provider (guided wizard) and refresh the model list",
     },
     {
+        "name": "/skills",
+        "action": "_command_skills",
+        "usage": "/skills [NAME]",
+        "description": "list available skills, or trigger one by name",
+    },
+    {
         "name": "/view",
         "action": "_command_view",
         "usage": "/view",

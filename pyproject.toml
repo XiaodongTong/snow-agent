@@ -55,7 +55,13 @@ version = { attr = "snow_agent.__version__" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-snow_agent = ["skills/snow/SKILL.md", "adapters/*.mjs", "core/*.yaml"]
+snow_agent = [
+    "skills/snow/SKILL.md",
+    "skills/builtin/*/SKILL.md",
+    "skills/builtin/*/references/*",
+    "adapters/*.mjs",
+    "core/*.yaml",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

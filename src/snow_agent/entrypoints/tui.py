@@ -26,11 +26,13 @@ def __getattr__(name: str) -> Any:
     return value
 
 
-def _default_session_factory(entry: Any, tools: Any, thinking: Any = None) -> Any:
+def _default_session_factory(
+    entry: Any, tools: Any, thinking: Any = None, primer: str | None = None
+) -> Any:
     """Build the real AgentSession; tests inject their own factory instead."""
     from ..core.agent_loop import AgentSession
 
-    return AgentSession(entry, tools, thinking=thinking)
+    return AgentSession(entry, tools, thinking=thinking, primer=primer)
 
 
 def _terminal_is_interactive() -> bool:
@@ -88,19 +90,29 @@ def launch(
             _print_structured_error(err)
             return 1
     workspace = (Path(cwd) if cwd is not None else Path(os.getcwd())).resolve()
-    from ..core.agent_tools import WorkspaceTools
+    from ..core.agent_capability_tools import AgentTools
+    from ..core.services import ServiceSnowOps
 
     try:
         # Every configured key file is protected for the whole session, so a
         # later model switch cannot expose another entry's key material.
         # Inline provider keys live inside models.yaml itself, so those
         # entries point at the document and protect it too.
-        tools = WorkspaceTools(
-            workspace, sensitive_paths=[item.api_key_path for item in config.entries]
+        tools = AgentTools(
+            workspace,
+            sensitive_paths=[item.api_key_path for item in config.entries],
+            snow_ops=ServiceSnowOps(),
         )
     except SnowError as err:
         _print_structured_error(err)
         return 1
+    # The skills/capability primer is fixed for this launch: rebuilt on /clear,
+    # preserved across model switches through the session history.
+    primer = tools.primer()
+
+    def session_factory(entry: Any, tools: Any, thinking: Any = None) -> Any:
+        return _default_session_factory(entry, tools, thinking, primer=primer)
+
     from .agent_tui.chat_app import AgentTuiApp
 
     app = AgentTuiApp(
@@ -108,7 +120,7 @@ def launch(
         entry=entry,
         tools=tools,
         workspace=tools.root,
-        session_factory=_default_session_factory,
+        session_factory=session_factory,
         config_path=config.config_path,
     )
     app.run()

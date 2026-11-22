@@ -768,11 +768,80 @@ def agent_setup_provider(
     }
 
 
-def _build_session(entry: Any, tools: Any, limits: Any | None = None) -> Any:
+def _build_session(
+    entry: Any, tools: Any, limits: Any | None = None, primer: str | None = None
+) -> Any:
     """The AgentSession construction seam; tests replace this with a fake."""
     from .agent_loop import AgentSession
 
-    return AgentSession(entry, tools, limits=limits)
+    return AgentSession(entry, tools, limits=limits, primer=primer)
+
+
+class ServiceSnowOps:
+    """Snow capability backend for the built-in agent's ``Snow`` tool.
+
+    Each method resolves the module-level service function at call time, so
+    tests monkeypatching ``services.*`` stay effective. The operation and
+    parameter validation lives in the tool layer
+    (:mod:`~snow_agent.core.agent_capability_tools`); this class only adapts
+    the service functions to the ``SnowOps`` interface.
+    """
+
+    def targets(self, *, host: str) -> Any:
+        return delegate_targets(host=host)
+
+    def models(self, *, agent: str, host: str) -> Any:
+        return delegate_models(agent, host=host)
+
+    def daemon_status(self) -> Any:
+        return daemon_status()
+
+    def submit(
+        self,
+        *,
+        cwd: str,
+        agent: str,
+        host: str = "local",
+        task: str | None = None,
+        title: str | None = None,
+        workflow: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        reasoning: str | None = None,
+        fast: bool = False,
+    ) -> Any:
+        return submit_delegation(
+            cwd=cwd,
+            agent=agent,
+            task=task,
+            title=title,
+            host=host,
+            workflow=workflow,
+            provider=provider,
+            model=model,
+            reasoning=reasoning,
+            fast=fast,
+        )
+
+    def task_list(
+        self, *, host: str, view: str, limit: int | None, cursor: str | None
+    ) -> Any:
+        return list_delegations(host=host, view=view, limit=limit, cursor=cursor)
+
+    def task_show(self, *, task_id: str, host: str) -> Any:
+        return show_delegation(task_id, host=host)
+
+    def task_cancel(self, *, task_id: str, host: str) -> Any:
+        return cancel_delegation(task_id, host=host)
+
+    def task_pause(self, *, task_id: str, host: str) -> Any:
+        return pause_delegation(task_id, host=host)
+
+    def task_resume(self, *, task_id: str, host: str) -> Any:
+        return resume_delegation(task_id, host=host)
+
+    def task_delete(self, *, task_id: str, host: str) -> Any:
+        return delete_delegation(task_id, host=host)
 
 
 async def _consume_one_turn(session: Any, task_text: str, api_key: str) -> dict[str, Any]:
@@ -822,8 +891,8 @@ def agent_run_task(
     cwd: str | None,
 ) -> dict[str, Any]:
     """Run one foreground agent turn and return the model, reply and files."""
+    from .agent_capability_tools import AgentTools
     from .agent_models import load_models_config, read_api_key, select_model
-    from .agent_tools import WorkspaceTools
 
     if not isinstance(task, str) or not task.strip():
         raise SnowError(
@@ -843,10 +912,12 @@ def agent_run_task(
         )
     # Every configured key file is protected, so the model can never read
     # another entry's key material through the workspace either.
-    tools = WorkspaceTools(
-        root, sensitive_paths=[item.api_key_path for item in config.entries]
+    tools = AgentTools(
+        root,
+        sensitive_paths=[item.api_key_path for item in config.entries],
+        snow_ops=ServiceSnowOps(),
     )
-    session = _build_session(entry, tools)
+    session = _build_session(entry, tools, primer=tools.primer())
     turn = asyncio.run(_consume_one_turn(session, task, api_key))
     return {
         "model": {"id": entry.id, "provider": entry.provider, "model": entry.model},

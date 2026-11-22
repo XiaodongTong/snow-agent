@@ -407,6 +407,38 @@ class AgentTuiApp(App[None]):
         self._input.set_draft("")
         self._open_connect_flow()
 
+    def _command_skills(self, argument: str) -> None:
+        self._input.set_draft("")
+        lister = getattr(self._tools, "list_skills", None)
+        if not callable(lister):
+            self._conversation.post_line(
+                "skills are not available in this session.", "note"
+            )
+            return
+        catalog = lister()
+        if argument:
+            entry = catalog.find(argument)
+            if entry is None:
+                available = ", ".join(item.name for item in catalog.entries) or "(none)"
+                self._conversation.post_line(
+                    f"/skills: no skill named {argument!r}; available: {available}.",
+                    "error",
+                )
+                return
+            self._conversation.post_line(
+                f"skill {entry.name} [{entry.source}] triggered.", "note"
+            )
+            self.submit_message(f"Load the skill '{entry.name}' and follow its instructions.")
+            return
+        lines = ["skills:"]
+        for entry in catalog.entries:
+            lines.append(f"  {entry.name:<16} [{entry.source}]  {entry.description}")
+        if catalog.skipped:
+            lines.append(
+                f"  ({len(catalog.skipped)} damaged skill directory(ies) skipped)"
+            )
+        self._conversation.post_line("\n".join(lines), "note")
+
     def _command_view(self, _argument: str) -> None:
         self._input.set_draft("")
         self.toggle_final_only()

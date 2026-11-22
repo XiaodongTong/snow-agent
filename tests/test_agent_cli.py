@@ -90,6 +90,7 @@ class ScriptedAdapter:
     def __init__(self, entry: Any) -> None:
         self.entry = entry
         self.history_lengths: list[int] = []
+        self.first_history: list[Any] | None = None
 
     def user_message(self, text: str) -> dict[str, Any]:
         return {"role": "user", "content": text}
@@ -108,6 +109,8 @@ class ScriptedAdapter:
         self, history: Any, tools: Any, api_key: str, *, thinking: Any = None
     ) -> Any:
         self.history_lengths.append(len(history))
+        if self.first_history is None:
+            self.first_history = list(history)
         return self._respond()
 
     async def _respond(self) -> Any:
@@ -175,7 +178,10 @@ def scripted_session(monkeypatch: pytest.MonkeyPatch):
     holders: list[ScriptedSession] = []
 
     def install(events: list[Any]):
-        def factory(entry: Any, tools: Any, limits: Any = None) -> ScriptedSession:
+        def factory(
+            entry: Any, tools: Any, limits: Any = None, primer: str | None = None
+        ) -> ScriptedSession:
+            del primer
             session = ScriptedSession(events, tools)
             holders.append(session)
             return session
@@ -326,7 +332,12 @@ def test_agent_run_json_happy_path_creates_file(
     assert payload["files"] == ["summary.md"]
     assert (workspace / "summary.md").read_text(encoding="utf-8") == WRITE_ARGS["content"]
     # The loop ran two model requests: tool call, then the final answer.
-    assert scripted_adapter["adapter"].history_lengths == [1, 3]
+    # The seeded skills primer message rides at the head of both requests.
+    assert scripted_adapter["adapter"].history_lengths == [2, 4]
+    first_head = scripted_adapter["adapter"].first_history[0]
+    assert first_head["parts"][0].text.startswith(
+        "You are the snow-agent built-in assistant"
+    )
     assert KEY_MARKER not in out
 
 

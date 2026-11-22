@@ -322,7 +322,7 @@ snow-agent daemon stop                # 停止调度与监听；运行中的任�
 
 ## 内置 Agent Loop：与配置的模型直接对话
 
-`agent` 命令组驱动内置 Agent Loop：从 `models.yaml` 选定一个模型，在工作区内循环调用文件工具，直到给出最终答案。不需要 daemon，也不产生任务记录。交互式终端（stdin 与 stdout 均为 TTY）直接运行 `snow-agent`（无参数）即启动该 Agent TUI，等价于 `snow-agent agent chat` 的默认参数；非交互终端无参数调用输出根帮助。没有可用模型配置时，TUI 先进入引导式供应商配置（见下），完成后自动进入对话。
+`agent` 命令组驱动内置 Agent Loop：从 `models.yaml` 选定一个模型，在工作区内循环调用文件工具与能力工具（Skills、Snow 委派），直到给出最终答案。不需要 daemon，也不产生任务记录。交互式终端（stdin 与 stdout 均为 TTY）直接运行 `snow-agent`（无参数）即启动该 Agent TUI，等价于 `snow-agent agent chat` 的默认参数；非交互终端无参数调用输出根帮助。没有可用模型配置时，TUI 先进入引导式供应商配置（见下），完成后自动进入对话。
 
 OpenAI 与 Anthropic 协议分别经官方 `openai` 与 `anthropic` Python SDK 传输（共用单一 `httpx2` 传输栈，重试关闭以保持轮次自身的超时与取消语义）；供应商与模型元数据（base URL、思考强度取值选项等）不内置在项目里，运行时从 models.dev 目录容错拉取并缓存；思考强度的参数名与形状按随包发布的 `thinking_mappings.yaml` 数据表与 `models.yaml` 用户覆盖翻译。
 
@@ -423,7 +423,7 @@ snow-agent agent chat --config ./llm/models.yaml --cwd /workspace/repo
 - ctrl+o 折叠/展开全部已完成轮次（再次 ctrl+o 反向）：收起后每轮仅显示用户消息、紧凑摘要（最终答复单行预览 + 工具调用计数与成败统计，如 `2 tools (2 ok)`；无最终答复时标注 `failed (code)` / `cancelled`）与错误块；鼠标点击摘要或聚焦后 enter/space 可逐轮无损还原全部过程。运行中的轮次始终完整展示。
 - ctrl+t 或 `/view` 切换「只看最终回复」模式：顶栏显示 `view: full` / `view: final-only`。开启后隐藏所有轮次（含运行中的轮次）的思考区块、中间过渡文本与工具活动行及其详情，每轮仅保留用户消息、最终答复、错误块与文件清单；切回后所有过程数据原样恢复。错误块（`error[code]: …` 与 `next: …`）在单轮收起与 Final-only 模式下始终可见；视图切换只改可见性，不改变会话历史，也不影响后续轮次。
 - up/down 在多行或换行输入内先移动光标，到首/末行边界才召回本会话输入历史（回到最新时恢复离开前的草稿）；ctrl+r 搜索历史，结果仅回填输入区。输入区随内容增高，到上限后在内部滚动。
-- 斜杠命令：草稿行首输入 `/` 打开候选菜单（输入过滤、up/down 选择、tab 补全、esc 关闭并保留正文）；`/model`（或 `/model <id>` 直接切换）打开可搜索的按供应商分组（分隔线 + 供应商展示名）模型选择器，焦点留在查询框即可直接用 `↑`/`↓` 移动高亮（自动跳过不可选的供应商分隔项）并 Enter 确认；所选模型带 `reasoning_options` 时继续弹出可直接键盘选择的思考强度选择器（选项来自配置里的目录数据，按内置翻译模式表与 `thinking_params` 覆盖映射为对应供应商的参数；选「provider default」则不发送任何思考参数），选中后在顶栏显示 `thinking: …`；`/connect` 在空闲时打开与首跑向导同一流程的模态供应商配置向导（详见「agent chat 内的 /connect」）；`/clear` 在空闲时重置可见聊天记录与模型上下文（运行中或排队时要求先用 ctrl+c 停止 / up 撤回）；`/help` 列出命令；未知命令就地提示并保留输入，不发送给模型，行首以 `\` 开头可把 `/xxx` 按正文发送。
+- 斜杠命令：草稿行首输入 `/` 打开候选菜单（输入过滤、up/down 选择、tab 补全、esc 关闭并保留正文）；`/model`（或 `/model <id>` 直接切换）打开可搜索的按供应商分组（分隔线 + 供应商展示名）模型选择器，焦点留在查询框即可直接用 `↑`/`↓` 移动高亮（自动跳过不可选的供应商分隔项）并 Enter 确认；所选模型带 `reasoning_options` 时继续弹出可直接键盘选择的思考强度选择器（选项来自配置里的目录数据，按内置翻译模式表与 `thinking_params` 覆盖映射为对应供应商的参数；选「provider default」则不发送任何思考参数），选中后在顶栏显示 `thinking: …`；`/connect` 在空闲时打开与首跑向导同一流程的模态供应商配置向导（详见「agent chat 内的 /connect」）；`/clear` 在空闲时重置可见聊天记录与模型上下文（运行中或排队时要求先用 ctrl+c 停止 / up 撤回）；`/skills` 列出生效 skill（名称、来源、简介与 skipped 诊断），`/skills <name>` 显式触发该 skill；`/help` 列出命令；未知命令就地提示并保留输入，不发送给模型，行首以 `\` 开头可把 `/xxx` 按正文发送。
 - 会话历史在内部以协议中立的部件化格式维护：空闲时经 `/model` 切换模型（同协议或跨协议）均保留当前对话上下文（用户消息、助手回答与工具往来完整保留；thinking/signature 与 `redacted_thinking` 等推理载荷保留在中立历史中，由目标协议按需回放或忽略），不再清空对话。
 - `/connect`：在已配置至少一家供应商的会话内继续添加供应商，打开与首跑向导同一流程的模态向导（目录供应商或自定义端点 → base URL → 遮罩 API key → 拉取模型清单 → Enter 确认保存）。运行中或停止中的轮次会先要求 ctrl+c 结束当前轮（提示保留草稿），与 `/model` 一致。保存把新供应商合并进本会话实际加载的 models.yaml（`--config` 或配置目录解析结果；已有其他供应商、`default_model` 与全部顶层内容原样保留，已有有效 `default_model` 不被改写），随后立即刷新本会话的 `/model` 列表（按供应商分组展示所有已配置供应商，含本次新增；可直接继续 `/connect` 连续添加多家）；当前模型与对话上下文保持不动，直到用户经 `/model` 主动切换。取消（连续两次 ctrl+c）或出错（拉取/保存失败就地报错，可重试或退出）都回到聊天，会话与既有配置不变。密钥只经遮罩输入框进入向导内存草稿，不进入聊天记录、日志或工作区工具可读范围：打开向导即把当前配置文件加入敏感路径保护，保存后新条目的密钥路径（内联密钥即 models.yaml 本身）并入本会话的保护集合。
 - 需要交互终端：`--json`、`--no-input` 或非 TTY 调用返回结构化 `agent_chat_not_interactive` 并指向 `agent run`。缺少可用模型配置时进入首跑引导向导；退出向导（未保存）以退出码 0 结束。
@@ -436,7 +436,26 @@ snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna --task 'List 
 ```
 
 - `--task TEXT` 必填且非空（空文本返回 `invalid_task_input`）；消费与 TUI 相同的轮次事件，只渲染最终答案与新建文件清单。
+- 与 `agent chat` 共用同一套 skill 发现、按需加载与执行能力（见下节）：非交互单轮任务同样支持 skill 触发、Snow 委派与任务管理。
 - 文本模式 stdout 先输出答案再输出新建文件汇总；`--json` 成功输出 `{schema_version, ok, model:{id, provider, model}, reply, files}`，失败走统一错误信封，本轮新建文件路径在 `details.files`。
+
+### Skills：三层发现、按需加载与执行闭环
+
+内置 Agent（`agent chat` 与 `agent run` 共用）统一发现三层来源的 skill，会话建立时只在上下文注入名称/来源/描述的摘要清单，全文按需加载：
+
+| 层级 | 目录 | 优先级 |
+| --- | --- | --- |
+| 项目级 | `<工作区>/.agents/skills/` | 最高 |
+| 全局 | `<配置目录>/skills/`（默认 `~/.snow-agent/skills/`，遵循 `SNOW_AGENT_CONFIG_DIR`） | 其次 |
+| 内置 | 随 `snow-agent` 安装包交付 | 最低 |
+
+- 格式遵循现行 Agent Skills 规范：每个 skill 一个目录，`SKILL.md` 以 YAML frontmatter 声明 `name`、`description`，正文为 Markdown 指令；目录内可含 `references/`、`scripts/`、`examples/` 等配套文件。同名 skill 按「项目级 > 全局 > 内置」覆盖；frontmatter 缺失、YAML 损坏、`SKILL.md` 为 symlink 或不可读的 skill 目录被安全跳过并记录 `agent_skill_scan` 诊断（TUI 列表与 Skill 工具都会给出 skipped 明细），不影响其他 skill 与会话启动。
+- 内置 skill 随包交付三个：`snow`（单一事实源为 [安装模板](../src/snow_agent/skills/snow/SKILL.md)，运行时动态渲染当前委派目标清单与工作流约束，与 `snow-agent skill` 安装到外部 Agent 的版本不漂移）、`skill-creator`（指导创建规范 skill，含 `references/skill-format.md`）、`plan-drafting`（指导起草自包含的委派方案文档）。
+- 模型可用的能力工具（与文件工具同一信封契约，失败返回 `{ok: false, error: {code, message, next_steps}}`）：
+  - `Skill`：无参调用列出当前生效 skill（含 skipped 诊断）；传 `name` 加载该 skill 的完整 `SKILL.md` 正文并列出配套文件；再传 `file` 读取目录内的配套文件。配套文件路径限定在 skill 目录内，symlink 逃逸、`.env` 类文件与配置敏感路径一律拒绝。
+  - `SkillCreate`：`name` + `target`（`project`/`global`）+ `content`（完整 SKILL.md 文本）创建新 skill，缺失目录自动创建；可选 `files` 写入配套文件。仅创建、绝不覆盖已有 skill；frontmatter `name` 必须与目录名一致；创建结果携带 `discoverable` 证明可被立即发现。项目级新建路径计入本轮新建文件清单。
+  - `Snow`：直接执行 Snow 能力——`targets`（委派目标）、`models`（某目标的模型目录）、`daemon_status`、`submit`（提交委派方案：`task` 方案文本或 `file` 工作区相对方案文件二选一，可带 `title`/`workflow`/`provider`/`model`/`reasoning`/`fast`/`host`）、`task_list`（`view`/`limit`/`cursor`）、`task_show`/`task_cancel`/`task_pause`/`task_resume`/`task_delete`（`task_id`）。返回真实结果或任务 ID，不生成"请手动执行"式回复。
+- `agent chat` 中 `/skills` 列出生效 skill（含来源与简介）；`/skills <name>` 显式触发指定 skill（作为一条用户消息进入轮次，过程在既有轮次视图中可见）。
 
 ### 首阶段工具与轮次语义
 
@@ -449,7 +468,9 @@ snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna --task 'List 
 | `Read` | `path`, `start_line?`, `line_count?` | 按行读取 UTF-8 文本；窗口默认/上限 2000 行、返回 256 KiB、单次调用读取 8 MiB、单行缓冲 1 MiB（超长行按标记截断），截断带标记 |
 | `Write` | `path`, `content` | 仅新建：父目录须已存在、目标不得存在，已有文件绝不覆盖；内容上限 256 KiB |
 
-- `.git/`、`.env`/`*.env` 与当前配置引用的全部密钥文件（含经 symlink 指向者）对遍历跳过、对直接访问返回 `sensitive_path`；models.yaml 本身仅在有条目使用内联 `api_key` 时列入敏感路径（此时条目的 key 路径即指向该文件），纯 `api_key_file` 配置下保护落在各 key 文件上；symlink 逃逸与绝对路径、`..` 一律拒绝。会话内经 `/connect` 新增供应商时，向导打开即把目标配置文件并入保护集合（先于任何内联密钥写入），保存后再把新条目的密钥路径并入，本会话即刻生效。
+- `.git/`、`.env`/`*.env` 与当前配置引用的全部密钥文件（含经 symlink 指向者）对遍历跳过、对直接访问返回 `sensitive_path`；models.yaml 本身仅在有条目使用内联 `api_key` 时列入敏感路径（此时条目的 key 路径即指向该文件），纯 `api_key_file` 配置下保护落在各 key 文件上；symlink 逃逸与绝对路径、`..` 一律拒绝。会话内经 `/connect` 新增供应商时，向导打开即把目标配置文件并入保护集合（先于任何内联密钥写入），保存后再把新条目的密钥路径并入，本会话即刻生效；skill 工具读取内置/全局 skill 文件时同样受该保护集合约束。
+- 会话建立时把 skill 摘要清单与能力工具指引（Skill / SkillCreate / Snow 的用法）作为上下文注入每轮请求头部；`/clear` 重建会话时按当时目录重新发现，模型切换保留既有上下文（含该注入）。
+- 工具调用在线程中执行：Snow 等 RPC 类调用不会冻结 TUI 渲染，取消语义不变（工具执行前与批间生效）。
 - 每轮最多 12 次模型请求，单次响应 180s 超时，单条工具结果 64 KiB（超限截断并带 `truncated` 标记）。
 - 轮次事件流为 TUI 与 `agent run` 共同消费的契约：`ThinkingDelta` 是思考增量的纯展示事件，绝不进入 `reply`、协议中立历史与日志；`ToolCallStarted` / `ToolCallFinished` 携带已解析参数（非法参数时为原始片段 `raw_args`）与模型实际收到的结果信封（`result`），TUI 直接用它渲染调用详情，不经工作区回读。
 - 协议路由：`openai` 经官方 `openai` SDK 流式 POST `<base_url>/chat/completions`（请求体 `model` 为配置的模型 id，重试关闭；思考强度由 `core/thinking_mappings.yaml` 内置翻译模式表与 `models.yaml` 的 `thinking_params` 用户覆盖数据化翻译——内置映射覆盖 zhipu/zai 与 deepseek 的 `thinking:{type:enabled|disabled}` + `reasoning_effort`、minimax 的 `thinking:{type:adaptive|disabled}` + `reasoning_effort`、alibaba/qwen 的 `enable_thinking` + `thinking_budget`、kimi/moonshot 的仅 `reasoning_effort` 以及 openrouter/openai 的直通 `passthrough`；未选择且 `gpt-6-luna` 携带工具时保留 `reasoning_effort=none` 兼容行为）；`anthropic` 经官方 `anthropic` SDK（共用 `httpx2` 栈）流式传输 `<base_url>/v1/messages`（自动归一化末尾 `/v1` 避免重复，支持 `headers` 覆盖请求头；思考强度映射为 `thinking` 体参数，预算封顶 16384 以低于 `max_tokens`），`thinking` 块（含 `signature`）与 `redacted_thinking` 块在中立会话历史中原样保留并在 Anthropic 轮次间回放。
