@@ -154,7 +154,8 @@ def test_delegate_submit_help_documents_both_workflows(capsys) -> None:
     assert "coding" in out
     assert "free" in out
     assert "no git commit" in out
-    assert "clean worktree" in out
+    assert "must use coding" in out
+    assert "test report or research" in out
 
 
 def test_exec_help_documents_encoding_and_truncation_fields() -> None:

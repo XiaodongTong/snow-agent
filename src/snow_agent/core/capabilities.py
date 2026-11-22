@@ -782,15 +782,14 @@ DELEGATE = CommandDecl(
     usage="snow-agent delegate SUBCOMMAND [OPTIONS]",
     details=(
         "Delegation runs a task on the device that owns the project. --workflow"
-        " selects the pipeline. coding (the default) commits any pre-existing"
-        " uncommitted worktree changes via the agent at preflight, then runs an"
-        " independent agent session that implements and self-tests, and reports"
-        " a commit message so the CLI can validate Git state and commit. free"
-        " hands the prompt to that same agent and runs it only: no"
-        " clean-worktree check, no commit stage and no git commit. Delivered"
-        " targets are codex, opencode, claude-code, antigravity, zcode and"
-        " cursor; both workflows apply to every delivered target. Only targets"
-        " passing the current device's checks are listed."
+        " selects the pipeline and defaults to coding: any task that may change"
+        " code must use coding, where the agent implements, self-tests and"
+        " lands a verified git commit. free just runs the prompt in the agent"
+        " and creates no git commit; reserve it for deliverables that are not"
+        " code changes, such as a test report or research. Delivered targets"
+        " are codex, opencode, claude-code, antigravity, zcode and cursor;"
+        " both workflows apply to every delivered target. Only targets passing"
+        " the current device's checks are listed."
     ),
 )
 
@@ -807,16 +806,14 @@ DELEGATE_SUBMIT = _leaf(
         " project directory (--host, default local). Submission returns a task id"
         " immediately; the queue and agent rounds continue on the execution"
         " device without the caller staying online. --workflow selects the"
-        " pipeline and defaults to coding: if a repository worktree already has"
-        " uncommitted changes at preflight, the agent commits them first in a"
-        " dedicated round (blocking as worktree_not_clean only if a worktree"
-        " remains dirty after that); it then implements, self-tests and creates"
-        " a verified git commit. free hands the --task or --file prompt to the"
-        " chosen agent (codex, opencode, claude-code, antigravity, zcode or"
-        " cursor) and runs it. free does not require a clean worktree, does not"
-        " enter the commit stage and does not create a git commit. A file the"
-        " agent writes because the prompt asked for one is the caller's output."
-        " The daemon must be running on the execution device. Without"
+        " pipeline and defaults to coding. Any task that may change code must"
+        " use coding: unless the user explicitly asks for free, coding is the"
+        " correct choice, running the full pipeline of implement, self-test"
+        " and a verified git commit. free only hands the prompt to the chosen"
+        " agent and runs it, creating no git commit; reserve it for"
+        " deliverables that are not code changes, such as running the tests"
+        " to produce a report or doing research. The daemon must be running"
+        " on the execution device. Without"
         " --provider/--model/--reasoning/--fast the agent keeps using the model"
         " the user last selected there (ZCode always pins its own account-plan"
         " model); a specified selection is persisted with the task, applied on"
@@ -846,11 +843,11 @@ DELEGATE_SUBMIT = _leaf(
         _value(
             "--workflow",
             "WORKFLOW",
-            "Delegation workflow. coding commits pre-existing worktree changes"
-            " via the agent at preflight (requiring a clean worktree before"
-            " implementation), then runs implement, self-test and a Snow git"
-            " commit. free hands the prompt to any delivered agent and runs it,"
-            " with no clean-worktree check, no commit stage and no git commit.",
+            "Delegation pipeline. Default coding: any task that may change code"
+            " must use it; the agent implements, self-tests and lands a"
+            " verified git commit. free runs the prompt without the commit"
+            " stage and creates no git commit; use it only for deliverables"
+            " that are not code changes, such as a test report or research.",
             default="coding",
         ),
         _value("--idempotency-key", "KEY", "Deduplicate retries of the same submission."),
