@@ -1593,3 +1593,205 @@ def test_cli_task_list_colors_tty_and_no_color(
     monkeypatch.setattr(app, "_stdout_is_tty", lambda: False)
     assert run_cli(["task", "list", "--cwd", str(repo)]) == 0
     assert "\x1b[" not in capsys.readouterr().out
+
+
+def test_cli_task_list_shows_persisted_model_pins(
+    snow_config: Path, tmp_path: Path, capsys: pytest.CaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Queue, history and the paired list payload carry existing selection files.
+
+    Text keeps the agent name when the pin is absent or unreadable, and the
+    model segment uses the same dim style that disappears under NO_COLOR.
+    """
+    from snow_agent.cli import app
+    from snow_agent.core.model_selection import ModelSelection, write_selection
+
+    monkeypatch.setattr(task_transport, "_require_daemon", lambda store: None)
+    repo = make_repo(tmp_path / "repo")
+    store = TaskStore()
+    store.init()
+    started = "2026-11-22T09:24:00+00:00"
+
+    both = _make_card_task(store, repo, "pin-both", title="both pins")
+    write_selection(
+        store.task_dir(both), ModelSelection(model="gpt-6.2-sol", reasoning="high")
+    )
+    model_only = _make_card_task(store, repo, "pin-model", title="model only")
+    write_selection(store.task_dir(model_only), ModelSelection(model="gpt-6.2-sol"))
+    tier_only = _make_card_task(store, repo, "pin-tier", title="tier only")
+    write_selection(store.task_dir(tier_only), ModelSelection(reasoning="high"))
+    fast_only = _make_card_task(store, repo, "pin-fast", title="fast only")
+    write_selection(store.task_dir(fast_only), ModelSelection(model="gpt-6.2-sol", fast=True))
+    # fast is not a thinking tier; the card shows the model and keeps fast in JSON
+    blank = _make_card_task(store, repo, "pin-blank", title="no pin")
+    corrupt = _make_card_task(store, repo, "pin-corrupt", title="corrupt pin")
+    corrupt_dir = store.task_dir(corrupt)
+    corrupt_dir.mkdir(parents=True, exist_ok=True)
+    (corrupt_dir / "model-selection.json").write_bytes(b"\xff{")
+
+    zcode = _make_card_task(
+        store, repo, "pin-zcode", title="zcode pin", agent="zcode",
+        state="running", stage="implement", started_at=started,
+    )
+    zcode_dir = store.task_dir(zcode)
+    zcode_dir.mkdir(parents=True, exist_ok=True)
+    (zcode_dir / "zcode-model.json").write_text(
+        json.dumps({
+            "source_provider": "account:zai-start-plan",
+            "provider": "snow-zai-start-plan",
+            "model": "GLM-5.3-Flash",
+            "reasoning": "high",
+            "start_status": "available",
+            "plan": "start-plan",
+        }),
+        encoding="utf-8",
+    )
+    zcode_wait = _make_card_task(
+        store, repo, "pin-zcode-wait", title="zcode waiting", agent="zcode"
+    )
+    zcode_bad = _make_card_task(
+        store, repo, "pin-zcode-bad", title="zcode bad", agent="zcode",
+        state="running", stage="implement", started_at=started,
+    )
+    bad_dir = store.task_dir(zcode_bad)
+    bad_dir.mkdir(parents=True, exist_ok=True)
+    (bad_dir / "zcode-model.json").write_text("{", encoding="utf-8")
+
+    archived = _make_card_task(
+        store, repo, "pin-archived", title="archived pin", state="completed",
+        stage="finalize", started_at=started, terminal_at="2026-11-22T10:24:00+00:00",
+        source_path="plans/archived.md",
+    )
+    write_selection(
+        store.task_dir(archived), ModelSelection(model="gpt-6.1-sol", reasoning="low")
+    )
+    task_archive.archive_task(store, store.get_task(archived))
+
+    assert run_cli(["task", "list", "--cwd", str(repo), "--limit", "20", "--json"]) == 0
+    rows = {row["task_id"]: row for row in json.loads(capsys.readouterr().out)["tasks"]}
+    assert archived not in rows
+    assert rows[both]["model_selection_request"] == {
+        "model": "gpt-6.2-sol", "reasoning": "high",
+    }
+    assert "model_selection" not in rows[both]
+    assert rows[model_only]["model_selection_request"] == {"model": "gpt-6.2-sol"}
+    assert rows[tier_only]["model_selection_request"] == {"reasoning": "high"}
+    assert rows[fast_only]["model_selection_request"] == {
+        "model": "gpt-6.2-sol", "fast": True,
+    }
+    for bare in (blank, corrupt, zcode_wait, zcode_bad):
+        assert "model_selection_request" not in rows[bare]
+        assert "model_selection" not in rows[bare]
+    assert rows[zcode]["model_selection"] == {
+        "source_provider": "account:zai-start-plan",
+        "provider": "snow-zai-start-plan",
+        "model": "GLM-5.3-Flash",
+        "reasoning": "high",
+        "start_status": "available",
+    }
+    assert "plan" not in rows[zcode]["model_selection"]
+    assert "model_selection_request" not in rows[zcode]
+
+    # the executor payload a paired caller receives is the same list
+    rpc = task_transport.local_dispatch(
+        "list", {"cwd": str(repo), "limit": 20, "type": "queue"}
+    )
+    rpc_rows = {row["task_id"]: row for row in rpc["tasks"]}
+    assert rpc_rows[both]["model_selection_request"]["reasoning"] == "high"
+    assert rpc_rows[zcode]["model_selection"]["model"] == "GLM-5.3-Flash"
+
+    assert run_cli(["task", "list", "--cwd", str(repo), "--limit", "20"]) == 0
+    text = capsys.readouterr().out
+    assert "\x1b[" not in text
+    cards = {card["title"]: card for card in _task_cards(text)}
+    assert cards["both pins"]["meta"].endswith(f"{both} · codex · gpt-6.2-sol (high)")
+    assert cards["model only"]["meta"].endswith(f"{model_only} · codex · gpt-6.2-sol")
+    assert cards["tier only"]["meta"].endswith(f"{tier_only} · codex · reasoning=high")
+    assert cards["fast only"]["meta"].endswith(f"{fast_only} · codex · gpt-6.2-sol")
+    assert cards["no pin"]["meta"].endswith(f"{blank} · codex")
+    assert cards["corrupt pin"]["meta"].endswith(f"{corrupt} · codex")
+    assert cards["zcode waiting"]["meta"].endswith(f"{zcode_wait} · zcode")
+    assert "GLM" not in cards["zcode bad"]["meta"]
+    assert " · zcode · implement · " in cards["zcode bad"]["meta"]
+    assert re.search(
+        r" · zcode · GLM-5\.3-Flash \(high\) · implement · \d{2}-\d{2} \d{2}:\d{2} → …$",
+        cards["zcode pin"]["meta"],
+    )
+
+    assert run_cli(
+        ["task", "list", "--cwd", str(repo), "--type", "history", "--json"]
+    ) == 0
+    history = json.loads(capsys.readouterr().out)["tasks"]
+    archived_row = next(row for row in history if row["task_id"] == archived)
+    assert archived_row["archived"] is True
+    assert archived_row["model_selection_request"] == {
+        "model": "gpt-6.1-sol", "reasoning": "low",
+    }
+    assert run_cli(["task", "list", "--cwd", str(repo), "--type", "history"]) == 0
+    archived_card = next(
+        card for card in _task_cards(capsys.readouterr().out) if archived in card["meta"]
+    )
+    assert " · codex · gpt-6.1-sol (low) · " in archived_card["meta"]
+    assert "[archived]" in archived_card["meta"]
+    assert archived_card["plan"] is not None and "↳ plans/archived.md" in archived_card["plan"]
+
+    assert run_cli(["task", "show", archived, "--json"]) == 0
+    shown = json.loads(capsys.readouterr().out)["task"]
+    assert shown["model_selection_request"]["model"] == "gpt-6.1-sol"
+    assert run_cli(["task", "show", both, "--json"]) == 0
+    shown_hot = json.loads(capsys.readouterr().out)["task"]
+    assert shown_hot["model_selection_request"]["reasoning"] == "high"
+
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setattr(app, "_stdout_is_tty", lambda: True)
+    assert run_cli(["task", "list", "--cwd", str(repo), "--limit", "20"]) == 0
+    colored = capsys.readouterr().out
+    assert "\x1b[2mgpt-6.2-sol (high)\x1b[0m" in colored
+    assert "\x1b[2mreasoning=high\x1b[0m" in colored
+    assert "\x1b[2mGLM-5.3-Flash (high)\x1b[0m" in colored
+    assert "\x1b[38;5;146mcodex\x1b[0m" in colored
+    assert "\x1b[38;5;146mzcode\x1b[0m" in colored
+    stripped = re.sub(r"\x1b\[[0-9;]*m", "", colored)
+    assert f"{both} · codex · gpt-6.2-sol (high)" in stripped
+
+    monkeypatch.setenv("NO_COLOR", "1")
+    assert run_cli(["task", "list", "--cwd", str(repo), "--limit", "20"]) == 0
+    no_color = capsys.readouterr().out
+    assert "\x1b[" not in no_color
+    assert f"{both} · codex · gpt-6.2-sol (high)" in no_color
+    assert f"{zcode} · zcode · GLM-5.3-Flash (high)" in no_color
+
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setattr(app, "_stdout_is_tty", lambda: False)
+    assert run_cli(["task", "list", "--cwd", str(repo), "--limit", "20"]) == 0
+    plain = capsys.readouterr().out
+    assert "\x1b[" not in plain
+    assert f"{both} · codex · gpt-6.2-sol (high)" in plain
+
+    def legacy_executor(**_kwargs: object) -> dict:
+        return {
+            "type": "queue",
+            "tasks": [{
+                "task_id": "t-legacy",
+                "agent": "codex",
+                "state": "queued",
+                "stage": "preflight",
+                "title": "legacy executor",
+                "source_path": None,
+                "started_at": None,
+                "terminal_at": None,
+            }],
+            "pagination": {"limit": 10, "has_more": False, "next_cursor": None},
+        }
+
+    monkeypatch.setattr(app.services, "list_delegations", legacy_executor)
+    assert run_cli(["task", "list", "--json"]) == 0
+    legacy_json = json.loads(capsys.readouterr().out)
+    assert "model_selection_request" not in legacy_json["tasks"][0]
+    assert run_cli(["task", "list"]) == 0
+    legacy_card = next(
+        card for card in _task_cards(capsys.readouterr().out) if "t-legacy" in card["meta"]
+    )
+    assert legacy_card["meta"].endswith("t-legacy · codex")
+

@@ -17,6 +17,7 @@ from .. import __version__
 from ..core import help as help_mod
 from ..core import services
 from ..core.errors import SnowError
+from ..core.model_selection import list_model_label
 from ..core.models import ExecutionRequest, ExecutionResult, interrupted_result
 from ..core.util import parse_duration
 from .parser import ParsedInvocation, parse_invocation
@@ -534,11 +535,7 @@ _DISPLAY_PLACEHOLDER = "--"
 
 
 def _format_task_time(value: str | None) -> str:
-    """MM-DD/HH:mm in the running CLI's local time; '--' when unknown.
-
-    Unknown covers not-yet-reached moments and legacy records whose times
-    cannot be recovered reliably; unparseable values stay a placeholder too.
-    """
+    """Local MM-DD/HH:mm, or '--' when the stored timestamp is missing."""
     if not value or not isinstance(value, str):
         return _DISPLAY_PLACEHOLDER
     try:
@@ -558,8 +555,7 @@ def _format_task_plan(task: dict) -> str:
 # ---- task list card rendering ---------------------------------------------------
 
 
-# Fixed-width left status column: 11 cells for both TTY pills (" completed ")
-# and plain-text badges ("[completed]"), keeping the title column straight.
+# 11 cells: TTY pills (" completed ") and plain badges ("[completed]").
 _TASK_BADGE_WIDTH = 11
 _TASK_BODY_INDENT = " " * (2 + 2 + 2 + _TASK_BADGE_WIDTH + 2)  # "  01  <11-wide>  "
 _TASK_LIST_PLAIN_WIDTH = 74
@@ -571,13 +567,7 @@ _STATE_SUMMARY_ORDER = {
 
 
 def _task_list_palette() -> dict[str, str]:
-    """SGR prefixes for the card renderer, empty when colors are off.
-
-    Colors need an interactive stdout and no NO_COLOR override; piped,
-    redirected or captured output stays plain text. Pill badges set both
-    foreground and background explicitly so contrast holds on dark and
-    light terminals alike.
-    """
+    """SGR prefixes; empty unless stdout is a TTY and NO_COLOR is unset."""
     if not _stdout_is_tty() or os.environ.get("NO_COLOR", "") != "":
         return {}
     return {
@@ -730,7 +720,7 @@ def _task_card_lines(task: dict, position: int, palette: dict[str, str]) -> list
     """Two-or-three line task block with a left status column and straight title edge.
 
     Line 1: zero-padded page ordinal, fixed-width status badge, task title.
-    Line 2: task id, agent, optional stage/time window/[archived], joined by ' · '.
+    Line 2: task id, agent, optional model pin, stage/time/[archived], joined by ' · '.
     Line 3: '↳ PATH' in dim style, only when the task carries a plan path.
     """
     state = task.get("state") or "unknown"
@@ -750,6 +740,9 @@ def _task_card_lines(task: dict, position: int, palette: dict[str, str]) -> list
         _paint(palette, "dim", task["task_id"]),
         _paint(palette, "agent", task.get("agent") or _DISPLAY_PLACEHOLDER),
     ]
+    model_label = list_model_label(task)
+    if model_label:
+        meta_parts.append(_paint(palette, "dim", model_label))
     stage = _task_stage_detail(task)
     if stage is not None:
         meta_parts.append(_paint(palette, "dim", stage))

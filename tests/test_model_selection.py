@@ -27,6 +27,7 @@ from snow_agent.core.model_catalog import (
 )
 from snow_agent.core.model_selection import (
     ModelSelection,
+    list_model_label,
     read_selection,
     validate_for_agent,
     validate_structure,
@@ -103,6 +104,31 @@ def test_selection_round_trips_through_the_task_directory(tmp_path) -> None:
     corrupt = tmp_path / "model-selection.json"
     corrupt.write_text("{not json", encoding="utf-8")
     assert read_selection(tmp_path).is_empty()
+
+
+def test_list_model_label_formats_known_pins_only() -> None:
+    assert list_model_label(
+        {"agent": "codex", "model_selection_request": {"model": "gpt-6.2-sol", "reasoning": "high"}}
+    ) == "gpt-6.2-sol (high)"
+    assert list_model_label(
+        {"agent": "codex", "model_selection_request": {"model": "gpt-6.2-sol"}}
+    ) == "gpt-6.2-sol"
+    assert list_model_label(
+        {"agent": "cursor", "model_selection_request": {"reasoning": "high", "fast": True}}
+    ) == "reasoning=high"
+    assert list_model_label(
+        {"agent": "codex", "model_selection_request": {"provider": "openai", "fast": True}}
+    ) is None
+    assert list_model_label({"agent": "codex"}) is None
+    assert list_model_label({"agent": "codex", "model_selection_request": "bad"}) is None
+    assert list_model_label(
+        {"agent": "zcode", "model_selection": {"model": "GLM-5.3-Flash", "reasoning": "high"},
+         "model_selection_request": {"model": "ignored"}}
+    ) == "GLM-5.3-Flash (high)"
+    assert list_model_label({"agent": "zcode"}) is None
+    assert list_model_label(
+        {"agent": "codex", "model_selection_request": {"model": "  ", "reasoning": " low "}}
+    ) == "reasoning=low"
 
 
 def test_canonical_selection_feeds_the_idempotency_fingerprint() -> None:
