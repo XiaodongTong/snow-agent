@@ -24,13 +24,13 @@
 由 `script/s-plan.sh` 唯一决定，AI 不手工猜测：
 
 ```bash
-bash script/s-plan.sh list                    # 列出现有子目录及方案数（不含 complete/）
+bash script/s-plan.sh list                    # 列出主题目录及各自的待处理方案数
 bash script/s-plan.sh next <子目录> <主题>    # 输出下一个规范文件路径，必要时创建子目录
 ```
 
-- 文件名形如 `proposals/<子目录>/<两位编号>-<kebab-case 主题>-plan.md`，编号取该子目录内现有最大编号 +1（没有则 `01`）。
-- 子目录只允许一级，不得使用保留目录名 `complete`；主题必须是 kebab-case，否则脚本以非 0 退出。
-- 完成的方案移动到 `proposals/complete/<子目录>/`（保留文件名），不参与编号。
+- 文件名形如 `proposals/<子目录>/<编号>-<kebab-case 主题>-plan.md`。编号从 `01` 开始，取主题目录和它的 `completed/` 直属方案中的最大编号加一。
+- 完成的方案移入 `proposals/<子目录>/completed/`，保留原文件名和编号。
+- 子目录只允许一级，`complete` 和 `completed` 为保留目录名。主题必须使用 kebab-case。
 
 ## s-tag
 

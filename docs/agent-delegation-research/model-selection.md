@@ -1,6 +1,6 @@
 # ZCode 供应商、模型与任务选模
 
-验证环境：2026-11-19，macOS arm64，ZCode Desktop 3.18.2，内置 CLI 0.17.1。本次范围仅含 ZCode；对应研究要求见 `proposals/v1/09-agent-model-selection-research-plan.md`。
+验证环境为 2026-11-19 的 macOS arm64，使用 ZCode Desktop 3.18.2 与内置 CLI 0.17.1。本次范围仅含 ZCode。
 
 ## 查询来源
 

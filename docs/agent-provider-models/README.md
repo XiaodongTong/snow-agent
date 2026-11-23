@@ -1,6 +1,6 @@
 # 委派目标的供应商、模型与思考强度目录
 
-六个委派目标（Codex、OpenCode、Claude Code、Antigravity、ZCode、Cursor）的模型目录查询能力与单任务指定能力实测结论。调研任务书见 `proposals/v1/09-agent-model-selection-research-plan.md`；调研日期 2026-11-19，实测环境为本机 macOS arm64（各目标版本见分篇），ZCode 部分沿用同日已交付的选模调研（[model-selection](../agent-delegation-research/model-selection.md)）。
+六个委派目标（Codex、OpenCode、Claude Code、Antigravity、ZCode、Cursor）的模型目录查询能力与单任务指定能力实测结论。调研日期 2026-11-19，实测环境为本机 macOS arm64（各目标版本见分篇），ZCode 部分沿用同日的选模调研。[ZCode 选模调研](../agent-delegation-research/model-selection.md)
 
 Snow 已按本结论交付对应产品能力：`snow-agent delegate models --agent AGENT` 返回下表规范化目录；`delegate submit` 接受 `--provider/--model/--reasoning/--fast`，未指定时保持目标 Agent 自己的当前模型（ZCode 始终由账号套餐固定选模，任务级指定选项不接受）。现行命令契约见 [CLI 使用指南](../cli-usage.md)。
 
