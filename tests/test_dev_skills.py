@@ -127,9 +127,13 @@ def test_s_plan_list_empty(plan_root: Path) -> None:
     assert result.stdout.strip() == ""
 
 
-def test_s_plan_list_excludes_complete(plan_root: Path) -> None:
-    (plan_root / "proposals" / "delegate").mkdir()
-    (plan_root / "proposals" / "complete").mkdir()
+def test_s_plan_list_excludes_archive_directories_and_plans(plan_root: Path) -> None:
+    proposals = plan_root / "proposals"
+    completed = proposals / "delegate" / "completed"
+    completed.mkdir(parents=True)
+    (completed / "01-archived-plan.md").touch()
+    (proposals / "complete").mkdir()
+    (proposals / "completed").mkdir()
     result = run_script(plan_root / "script" / "s-plan.sh", "list")
     assert result.returncode == 0
     assert result.stdout.strip() == "delegate (0)"
@@ -155,16 +159,24 @@ def test_s_plan_next_creates_first_number(plan_root: Path) -> None:
     assert expected.parent.is_dir()
 
 
-def test_s_plan_next_increments_existing_number(plan_root: Path) -> None:
+@pytest.mark.parametrize(
+    ("active_number", "archived_number", "next_number"),
+    [("07", "05", "08"), ("05", "08", "09"), (None, "100", "101")],
+)
+def test_s_plan_next_increments_highest_number(
+    plan_root: Path, active_number: str | None, archived_number: str, next_number: str
+) -> None:
     topic = plan_root / "proposals" / "delegate"
-    topic.mkdir()
-    (topic / "01-first-plan.md").write_text("x", encoding="utf-8")
-    (topic / "07-latest-plan.md").write_text("x", encoding="utf-8")
+    completed = topic / "completed"
+    completed.mkdir(parents=True)
+    (completed / f"{archived_number}-archived-plan.md").touch()
+    if active_number is not None:
+        (topic / f"{active_number}-active-plan.md").touch()
     result = run_script(
         plan_root / "script" / "s-plan.sh", "next", "delegate", "next-step"
     )
     assert result.returncode == 0
-    assert result.stdout.strip().endswith("08-next-step-plan.md")
+    assert result.stdout.strip() == str(topic / f"{next_number}-next-step-plan.md")
 
 
 def test_s_plan_next_rejects_bad_subject(plan_root: Path) -> None:
@@ -177,7 +189,7 @@ def test_s_plan_next_rejects_bad_subject(plan_root: Path) -> None:
 
 
 def test_s_plan_next_rejects_nested_and_reserved_topic(plan_root: Path) -> None:
-    for bad in ("a/b", "complete", ".."):
+    for bad in ("a/b", "complete", "completed", ".."):
         result = run_script(plan_root / "script" / "s-plan.sh", "next", bad, "topic")
         assert result.returncode == 1, bad
 

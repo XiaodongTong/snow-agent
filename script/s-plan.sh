@@ -1,13 +1,27 @@
 #!/usr/bin/env bash
 # 计算 proposals/ 下的规范方案文件路径；编号与目录由本脚本唯一决定，AI 不得手工猜测。
 # 用法：
-#   s-plan.sh list                     列出现有主题目录（不含 complete/）
+#   s-plan.sh list                     列出现有主题目录及待处理方案数
 #   s-plan.sh next <子目录> <主题>     输出下一个规范文件路径，必要时创建子目录
 set -euo pipefail
 
 usage() {
   echo "用法: s-plan.sh list | s-plan.sh next <子目录> <主题>" >&2
   exit 1
+}
+
+plan_numbers() {
+  local dir file name number
+  for dir in "$@"; do
+    for file in "$dir"/*-*-plan.md; do
+      [ -f "$file" ] || continue
+      name=${file##*/}
+      number=${name%%-*}
+      if [[ "$number" =~ ^[0-9]{2,}$ ]]; then
+        printf '%s\n' "$number"
+      fi
+    done
+  done
 }
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -25,8 +39,10 @@ case "$CMD" in
     for dir in "$PROPOSALS"/*/; do
       [ -d "$dir" ] || continue
       name="$(basename "$dir")"
-      [ "$name" = "complete" ] && continue
-      count=$(find "$dir" -maxdepth 1 -name '[0-9][0-9]-*-plan.md' -type f | wc -l | tr -d ' ')
+      case "$name" in
+        complete|completed) continue ;;
+      esac
+      count=$(plan_numbers "$dir" | wc -l | tr -d ' ')
       echo "$name ($count)"
     done
     ;;
@@ -37,8 +53,8 @@ case "$CMD" in
     SUBJECT="$3"
 
     case "$TOPIC" in
-      ""|"."|".."|"complete")
-        echo "错误: 子目录不能为空，且不得使用 complete（保留目录）。" >&2
+      ""|"."|".."|complete|completed)
+        echo "错误: 子目录不能为空，且不得使用保留目录名（.、..、complete、completed）。" >&2
         exit 1
         ;;
     esac
@@ -59,19 +75,12 @@ case "$CMD" in
     fi
 
     MAX=0
-    if [ -d "$TOPIC_DIR" ]; then
-      for f in "$TOPIC_DIR"/[0-9][0-9]-*-plan.md; do
-        [ -e "$f" ] || continue
-        base="$(basename "$f")"
-        num="${base%%-*}"
-        num="${num#0}"
-        [ -z "$num" ] && num=0
-        num=$((10#$num))
-        if [ "$num" -gt "$MAX" ]; then
-          MAX=$num
-        fi
-      done
-    fi
+    while IFS= read -r num; do
+      num=$((10#$num))
+      if [ "$num" -gt "$MAX" ]; then
+        MAX=$num
+      fi
+    done < <(plan_numbers "$TOPIC_DIR" "$TOPIC_DIR/completed")
     NEXT=$(printf '%02d' $((MAX + 1)))
 
     mkdir -p "$TOPIC_DIR"

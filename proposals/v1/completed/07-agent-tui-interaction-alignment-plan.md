@@ -4,8 +4,6 @@
 
 直接完成内置 Agent TUI 的交互修复，使用户按 Claude Code / Codex CLI 的常见操作习惯即可完成输入、发送、换行、停止、续问、历史召回、命令发现、模型选择和首次配置。以下行为表和验收标准是实施依据，不需要再选择交互方案。
 
-开始实施时，将本方案正文保存到 `proposals/v1/02-agent-tui-interaction-alignment-plan.md`，与修复一起交付。
-
 ## 已核实的问题
 
 基线为 2026-11-21 的工程源码（核查时 HEAD 为 `8062d20`）。已阅读 TUI、会话循环及相关测试，并用真实 Textual 应用的 pilot 按键操作验证；另以真实 `python -m snow_agent agent chat` 进程和 PTY 验证 Enter 与 Ctrl+J 的区别。模型响应使用注入的假会话，首次配置使用假目录与假凭据，未调用真实模型执行工作区操作。
