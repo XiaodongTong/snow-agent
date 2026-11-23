@@ -348,7 +348,7 @@ def test_start_plan_capability_normalizes_onto_catalog_model(account_runtime):
 
 
 def test_start_plan_other_promo_model_matches_catalog_and_task_startup(account_runtime):
-    """When Start Plan grants only GLM-5.2, both catalog and task startup select GLM-5.2."""
+    """Unranked live grants stay visible and do not become the launch model."""
     envelope = free_plan()
     envelope["data"]["balances"] = [
         {"user_plan_id": "free", "capabilities": ["model:glm-5.2", "model:glm-5-turbo"]}
@@ -357,19 +357,21 @@ def test_start_plan_other_promo_model_matches_catalog_and_task_startup(account_r
     assert cat_res.returncode == 0
     start_group = catalog["providers"][0]
     assert [m["model"] for m in start_group["models"]] == ["GLM-5.2", "GLM-5-Turbo"]
-    assert catalog["default"]["plan"] == "start-plan"
-    assert catalog["default"]["model"] == "GLM-5.2"
+    assert {entry["policy"] for entry in start_group["models"]} == {"deny"}
+    assert catalog["default"]["plan"] == "individual-coding-plan"
+    assert catalog["default"]["model"] == "GLM-5.3-Flash"
     assert catalog["default"]["status"] == "confirmed"
 
     result, data, _ = account_runtime(envelope)
     assert result.returncode == 0
-    assert data["selection"]["plan"] == "start-plan"
-    assert data["selection"]["model"] == "GLM-5.2"
+    assert data["selection"]["plan"] == "individual-coding-plan"
+    assert data["selection"]["model"] == "GLM-5.3-Flash"
     config = json.loads(Path(data["personal"]).read_text())["config"]
     provider = config["providerConfigRules"]["providerRules"][0]
-    assert "GLM-5.2" in provider["config"]["personalModelIds"]
+    assert provider["providerId"] == "snow-bigmodel-individual-coding-plan"
+    assert "GLM-5.2" not in json.dumps(config)
     rules = config["modelConfigRules"]["providerModelRules"]
-    assert {r["modelId"] for r in rules if r["config"]["enabled"]} == {"GLM-5.2"}
+    assert {r["modelId"] for r in rules if r["config"]["enabled"]} == {"GLM-5.3-Flash"}
 
 
 @pytest.mark.parametrize(
@@ -416,7 +418,7 @@ def test_both_families_and_individual_team_coding_plan_catalog_and_fallback(
     assert [m["model"] for m in coding_group["models"]] == ["GLM-5.3", "GLM-5.3-Flash"]
     assert catalog["default"]["plan"] == expected_plan
     assert catalog["default"]["provider"] == f"account:{family}-{expected_plan}"
-    expected_model = "GLM-5.3-Flash" if expected_plan == "individual-coding-plan" else "GLM-5.3"
+    expected_model = "GLM-5.3-Flash"
     assert catalog["default"]["model"] == expected_model
     assert catalog["default"]["status"] == "confirmed"
 
@@ -688,7 +690,7 @@ def test_effective_catalog_drives_query_and_new_task_prepare(account_runtime):
         _endpoint_dir(account_runtime.home, "3.18.2"),
         _strict_release(
             48,
-            individual=["Catalog-Alt-Model", "GLM-5.3"],
+            individual=["GLM-5.3", "GLM-5.4"],
             team=["team-alt-model"],
             start=["candidate-only-model", "GLM-5.3-Flash"],
         ),
@@ -710,12 +712,12 @@ def test_effective_catalog_drives_query_and_new_task_prepare(account_runtime):
     assert raw["builtin_catalog"] == {"source": "effective", "revision": 48}
     assert catalog["builtin_catalog"]["source"] == "effective"
     coding = catalog["providers"][1]
-    assert [m["model"] for m in coding["models"]] == ["Catalog-Alt-Model", "GLM-5.3"]
+    assert [m["model"] for m in coding["models"]] == ["GLM-5.3", "GLM-5.4"]
     assert catalog["providers"][0]["models"] == []
     assert catalog["providers"][0]["known_models"] == ["candidate-only-model", "GLM-5.3-Flash"]
     assert catalog["default"]["plan"] == "individual-coding-plan"
-    assert catalog["default"]["model"] == "Catalog-Alt-Model"
-    assert catalog["default"]["reasoning"] == "max"
+    assert catalog["default"]["model"] == "GLM-5.4"
+    assert catalog["default"]["reasoning"] == "high"
     blob = json.dumps(catalog)
     assert "decoy-version-model" not in blob and "decoy-endpoint-model" not in blob
     assert "candidate-only-model" not in [catalog["default"]["model"]]
@@ -723,8 +725,8 @@ def test_effective_catalog_drives_query_and_new_task_prepare(account_runtime):
     result, data, _ = account_runtime(empty, **_PLATFORM)
     assert result.returncode == 0
     assert data["selection"]["plan"] == "individual-coding-plan"
-    assert data["selection"]["model"] == "Catalog-Alt-Model"
-    assert data["selection"]["reasoning"] == "max"
+    assert data["selection"]["model"] == "GLM-5.4"
+    assert data["selection"]["reasoning"] == "high"
     assert current.read_bytes() == before
 
     account_runtime.configure(
@@ -735,7 +737,7 @@ def test_effective_catalog_drives_query_and_new_task_prepare(account_runtime):
         }
     )
     _, _, mismatched = account_runtime.catalog(empty, **_PLATFORM)
-    assert mismatched["default"]["model"] == "Catalog-Alt-Model"
+    assert mismatched["default"]["model"] == "GLM-5.4"
     assert mismatched["default"]["reasoning"] == "high"
 
     account_runtime.configure(
@@ -794,12 +796,12 @@ def test_catalog_release_missing_corrupt_override_and_revision(account_runtime):
     assert conflict["providers"][1]["models"][0]["model"] == "bundle-newer"
 
     current.write_text(json.dumps(_strict_release(
-        12, individual=["Catalog-Alt-Model"], team=["team-alt-model"], start=["candidate-only-model"],
+        12, individual=["GLM-5.4"], team=["team-alt-model"], start=["candidate-only-model"],
     )))
     _, effective_raw, effective = account_runtime.catalog(empty, **_PLATFORM)
     assert effective_raw["builtin_catalog"] == {"source": "effective", "revision": 12}
-    assert effective["providers"][1]["models"][0]["model"] == "Catalog-Alt-Model"
-    assert effective["default"]["model"] == "Catalog-Alt-Model"
+    assert effective["providers"][1]["models"][0]["model"] == "GLM-5.4"
+    assert effective["default"]["model"] == "GLM-5.4"
 
     current.write_text("{not-json")
     _, corrupt_raw, corrupt = account_runtime.catalog(empty, **_PLATFORM)
@@ -817,7 +819,7 @@ def test_catalog_release_missing_corrupt_override_and_revision(account_runtime):
     assert override_raw["builtin_catalog"]["source"] == "override"
     assert overridden["providers"][1]["models"][0]["model"] == "override-alt-model"
     assert "bundle-newer" not in json.dumps(overridden)
-    assert "Catalog-Alt-Model" not in json.dumps(overridden)
+    assert "GLM-5.4" not in json.dumps(overridden)
 
 
 def test_start_plan_uses_only_live_capabilities(account_runtime):
@@ -850,11 +852,13 @@ def test_start_plan_uses_only_live_capabilities(account_runtime):
     assert [m["model"] for m in start["models"]] == ["Catalog-Alt-Model"]
     assert "usable" not in start["models"][0]
     assert start["known_models"] == ["candidate-only-model", "GLM-5.2", "GLM-5-Turbo"]
-    assert catalog["default"]["plan"] == "start-plan"
-    assert catalog["default"]["model"] == "Catalog-Alt-Model"
+    assert start["models"][0]["policy"] == "deny"
+    assert catalog["default"]["plan"] == "individual-coding-plan"
+    assert catalog["default"]["model"] == "GLM-5.3-Flash"
     result, data, _ = account_runtime(granted, **_PLATFORM)
     assert result.returncode == 0
-    assert data["selection"]["model"] == "Catalog-Alt-Model"
+    assert data["selection"]["plan"] == "individual-coding-plan"
+    assert data["selection"]["model"] == "GLM-5.3-Flash"
     assert current.read_bytes()
 
     conflict = free_plan()
@@ -885,7 +889,7 @@ def test_start_plan_uses_only_live_capabilities(account_runtime):
     assert display_catalog["providers"][0]["availability"] == "no_entitlement"
     assert display_catalog["providers"][0]["models"] == []
     assert display_catalog["default"]["plan"] == "individual-coding-plan"
-    assert display_catalog["default"]["model"] == "GLM-5.3"
+    assert display_catalog["default"]["model"] == "GLM-5.3-Flash"
 
     unlisted = free_plan()
     unlisted["data"]["balances"] = [{
@@ -895,12 +899,14 @@ def test_start_plan_uses_only_live_capabilities(account_runtime):
     }]
     _, _, unlisted_catalog = account_runtime.catalog(unlisted, **_PLATFORM)
     assert [m["model"] for m in unlisted_catalog["providers"][0]["models"]] == ["granted-unlisted"]
-    assert unlisted_catalog["default"]["model"] == "granted-unlisted"
+    assert unlisted_catalog["providers"][0]["models"][0]["allowed"] is False
+    assert unlisted_catalog["default"]["plan"] == "individual-coding-plan"
+    assert unlisted_catalog["default"]["model"] == "GLM-5.3-Flash"
     _reset_task(account_runtime)
     unlisted_result, unlisted_data, _ = account_runtime(unlisted, **_PLATFORM)
     assert unlisted_result.returncode == 0
-    assert unlisted_data["selection"]["plan"] == "start-plan"
-    assert unlisted_data["selection"]["model"] == "granted-unlisted"
+    assert unlisted_data["selection"]["plan"] == "individual-coding-plan"
+    assert unlisted_data["selection"]["model"] == "GLM-5.3-Flash"
 
 
 def test_exhausted_start_plan_quota_falls_back_without_hiding_the_grant(account_runtime):
@@ -927,11 +933,11 @@ def test_exhausted_start_plan_quota_falls_back_without_hiding_the_grant(account_
     assert "4000" in start["availability_detail"]
     assert "GLM-5.2" not in [m["model"] for m in start["models"]]
     assert catalog["default"]["plan"] == "individual-coding-plan"
-    assert catalog["default"]["model"] == "GLM-5.3"
+    assert catalog["default"]["model"] == "GLM-5.3-Flash"
     result, data, _ = account_runtime(envelope, **_PLATFORM)
     assert result.returncode == 0
     assert data["selection"]["plan"] == "individual-coding-plan"
-    assert data["selection"]["model"] == "GLM-5.3"
+    assert data["selection"]["model"] == "GLM-5.3-Flash"
     assert data["selection"]["start_status"] == "unavailable"
 
 
@@ -978,3 +984,78 @@ def test_missing_coding_plan_rule_does_not_authorize_template_models(account_run
     assert data is None
     err_payload = json.loads(result.stderr.strip().splitlines()[-1])
     assert err_payload["error_code"] == "model_not_in_catalog"
+
+
+def test_live_grant_rank_and_glm_53_refusal(account_runtime):
+    """GLM-5.4 wins when both are granted; Flash-only stays Flash; GLM-5.3 never starts."""
+    account_runtime.configure(
+        desktop_default={
+            "providerId": "account:bigmodel-individual-coding-plan",
+            "modelId": "GLM-5.3",
+            "options": {"reasoningLevel": "max"},
+        }
+    )
+    _write_release(
+        _endpoint_dir(account_runtime.home, "3.18.2"),
+        _strict_release(
+            48,
+            individual=["GLM-5.4", "GLM-5.3", "GLM-5.3-Flash"],
+            team=["GLM-5.3"],
+            start=["GLM-5.4", "GLM-5.3-Flash", "GLM-5.2"],
+        ),
+    )
+    both = free_plan()
+    both["data"]["balances"] = [{
+        "user_plan_id": "free",
+        "capabilities": ["model:glm-5.3-flash", "model:glm-5.4"],
+        "remaining_units": 4,
+    }]
+    _, _, both_catalog = account_runtime.catalog(both, **_PLATFORM)
+    assert both_catalog["default"]["model"] == "GLM-5.4"
+    assert both_catalog["default"]["plan"] == "start-plan"
+    _reset_task(account_runtime)
+    both_result, both_data, _ = account_runtime(both, **_PLATFORM)
+    assert both_result.returncode == 0
+    assert both_data["selection"]["model"] == "GLM-5.4"
+
+    _, _, flash_catalog = account_runtime.catalog(free_plan(), **_PLATFORM)
+    assert [m["model"] for m in flash_catalog["providers"][0]["models"]] == ["GLM-5.3-Flash"]
+    assert "GLM-5.4" in flash_catalog["providers"][0]["known_models"]
+    assert flash_catalog["default"]["model"] == "GLM-5.3-Flash"
+    _reset_task(account_runtime)
+    flash_result, flash_data, _ = account_runtime(free_plan(), **_PLATFORM)
+    assert flash_result.returncode == 0
+    assert flash_data["selection"]["model"] == "GLM-5.3-Flash"
+
+    empty = {"code": 0, "data": {"plans": [], "balances": []}}
+    _write_release(
+        _endpoint_dir(account_runtime.home, "3.18.2"),
+        _strict_release(
+            49,
+            individual=["GLM-5.3"],
+            team=["GLM-5.3"],
+            start=["GLM-5.4"],
+        ),
+    )
+    _reset_task(account_runtime)
+    _, _, denied_catalog = account_runtime.catalog(empty, **_PLATFORM)
+    assert denied_catalog["default"]["model"] is None
+    assert denied_catalog["default"]["availability"] == "no_compliant_model"
+    denied, denied_data, work = account_runtime(empty, **_PLATFORM)
+    assert denied.returncode != 0
+    assert denied_data is None
+    err_payload = json.loads(denied.stderr.strip().splitlines()[-1])
+    assert err_payload["error_code"] == "no_compliant_model"
+    assert "GLM-5.3" in err_payload["message"]
+    assert not (work / "zcode-model.json").exists()
+
+    (work / "zcode-model.json").write_text(json.dumps({
+        "family": "bigmodel",
+        "plan": "individual-coding-plan",
+        "model": "GLM-5.3",
+        "reasoning": "high",
+    }))
+    pinned, _, _ = account_runtime(empty, **_PLATFORM)
+    assert pinned.returncode != 0
+    pinned_err = json.loads(pinned.stderr.strip().splitlines()[-1])
+    assert pinned_err["error_code"] == "model_policy_rejected"

@@ -1,9 +1,15 @@
 // Use the installed Desktop libraries for account secrets and project-token refresh.
 // stdout contains paths and model metadata only; credentials stay in private files.
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const POLICY_FILE = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../core/delegation_model_policy.json',
+);
 
 const DEFAULT_ENDPOINT_ORIGIN = 'https://zcode.z.ai';
 const RETIRED_BUILTIN_PROVIDER = 'builtin:zapi';
@@ -301,23 +307,104 @@ export function startModels(envelope, now, catalogIds = []) {
   return Array.isArray(result.usable_models) ? result.usable_models : result.models;
 }
 
-export function chooseStartPlanModel(liveModels, pinnedModel = null) {
-  if (!Array.isArray(liveModels) || !liveModels.length) return null;
-  if (pinnedModel) return liveModels.includes(pinnedModel) ? pinnedModel : null;
-  return liveModels.includes('GLM-5.3-Flash') ? 'GLM-5.3-Flash' : liveModels[0];
+export function loadDelegationPolicy() {
+  return JSON.parse(readFileSync(POLICY_FILE, 'utf8'));
 }
 
-export function chooseCodingPlanModel(codingModels, family, plan, desktopDefault = null, pinnedModel = null) {
-  if (!Array.isArray(codingModels) || !codingModels.length) return null;
-  if (pinnedModel) return codingModels.includes(pinnedModel) ? pinnedModel : null;
+export function zcodeKey(value) {
+  return String(value).trim().toLowerCase().replace(/[_-]+/g, ' ').split(/\s+/).filter(Boolean).join('-');
+}
+
+function policyRules(policy) {
+  return policy || loadDelegationPolicy();
+}
+
+function isDenied(modelId, rules) {
+  const key = zcodeKey(modelId);
+  return (rules.zcode?.deny_exact || []).some(item => zcodeKey(item) === key);
+}
+
+function isListed(modelId, names) {
+  const key = zcodeKey(modelId);
+  return (names || []).some(item => zcodeKey(item) === key);
+}
+
+export function isPlanCompliant(modelId, plan, policy = null) {
+  const rules = policyRules(policy);
+  if (isDenied(modelId, rules)) return false;
+  const planRule = rules.zcode?.plans?.[plan] || {};
+  if (Array.isArray(planRule.allow)) return isListed(modelId, planRule.allow);
+  if (plan === 'start-plan') return isListed(modelId, planRule.rank);
+  return true;
+}
+
+function findNative(wanted, models) {
+  const key = zcodeKey(wanted);
+  return (models || []).find(item => typeof item === 'string' && zcodeKey(item) === key) || null;
+}
+
+function rankedLive(live, rules) {
+  const rank = rules.zcode?.plans?.['start-plan']?.rank || [];
+  const chosen = [];
+  for (const wanted of rank) {
+    const native = findNative(wanted, live);
+    if (native && isPlanCompliant(native, 'start-plan', rules)) chosen.push(native);
+  }
+  return chosen;
+}
+
+function rejectPinned(model, plan, alternatives) {
+  const listed = alternatives.length ? alternatives.join(', ') : 'none';
+  throw new SafeError(
+    'model_policy_rejected',
+    `Pinned model ${model} is not allowed for ${plan}. Alternatives: ${listed}.`,
+  );
+}
+
+export function chooseStartPlanModel(liveModels, pinnedModel = null, policy = null) {
+  const rules = policyRules(policy);
+  const live = Array.isArray(liveModels) ? liveModels.filter(item => typeof item === 'string' && item.trim()) : [];
+  if (pinnedModel) {
+    const native = findNative(pinnedModel, live);
+    if (!native) return null;
+    if (!isPlanCompliant(native, 'start-plan', rules)) {
+      rejectPinned(native, 'start-plan', rankedLive(live, rules));
+    }
+    return native;
+  }
+  const ranked = rankedLive(live, rules);
+  return ranked.length ? ranked[0] : null;
+}
+
+export function chooseCodingPlanModel(
+  codingModels, family, plan, desktopDefault = null, pinnedModel = null, policy = null,
+) {
+  const rules = policyRules(policy);
+  const models = Array.isArray(codingModels)
+    ? codingModels.filter(item => typeof item === 'string' && item.trim())
+    : [];
+  const compliant = models.filter(item => isPlanCompliant(item, plan, rules));
+  if (pinnedModel) {
+    const native = findNative(pinnedModel, models);
+    if (!native) return null;
+    if (!isPlanCompliant(native, plan, rules)) rejectPinned(native, plan, compliant);
+    return native;
+  }
+  const planRule = rules.zcode?.plans?.[plan] || {};
+  if (Array.isArray(planRule.prefer) && planRule.prefer.length) {
+    for (const wanted of planRule.prefer) {
+      const native = findNative(wanted, compliant);
+      if (native) return native;
+    }
+    return null;
+  }
   const desktopProvider = desktopDefault?.providerId;
   const desktopModel = desktopDefault?.modelId;
-  if (desktopProvider === `account:${family}-${plan}` &&
-      typeof desktopModel === 'string' &&
-      codingModels.includes(desktopModel)) {
-    return desktopModel;
+  if (desktopProvider === `account:${family}-${plan}` && typeof desktopModel === 'string') {
+    const native = findNative(desktopModel, compliant);
+    if (native) return native;
   }
-  return codingModels[0];
+  return compliant[0] || null;
 }
 
 function summarizeDesktopDefault(personal) {
@@ -642,7 +729,19 @@ async function prepareTask(resources, directory, pinnedFile, appVersion) {
       const codingModels = plan === 'team-coding-plan' ? catalog.teamModels : catalog.individualModels;
       const model = chooseCodingPlanModel(codingModels, family, plan, defaultSelection, pinned?.model ?? null);
       if (!model) {
-        throw new SafeError('model_not_in_catalog', 'The selected ZCode model is not in the native catalog.');
+        if (pinned?.model) {
+          throw new SafeError(
+            'pinned_coding_plan_unavailable',
+            'The pinned ZCode Coding Plan model is no longer available.',
+          );
+        }
+        if (!codingModels.length) {
+          throw new SafeError('model_not_in_catalog', 'The selected ZCode model is not in the native catalog.');
+        }
+        throw new SafeError(
+          'no_compliant_model',
+          `No compliant ${plan} model is available. Native models: ${codingModels.join(', ')}. Snow will not start a denied model.`,
+        );
       }
       const client = new Client({ locationStore: store, request });
       const material = await client.resolve({

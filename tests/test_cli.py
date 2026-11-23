@@ -746,7 +746,7 @@ def test_delegate_models_text_and_json_render_zcode_plans(
     assert "status: query_failed" in out
     assert "candidates: GLM-5.3-Flash, GLM-5.2, GLM-5-Turbo" in out
     assert "Coding Plan (Team) (account:zai-team-coding-plan)" in out
-    assert "default: Coding Plan (Team) (account:zai-team-coding-plan) / GLM-5.3 / reasoning=high [confirmed]" in out
+    assert "default: Coding Plan (Team) (account:zai-team-coding-plan) / GLM-5.3-Flash / reasoning=high [confirmed]" in out
 
 
 def test_delegate_submit_renders_partial_selection(capsys, config: Path, monkeypatch) -> None:

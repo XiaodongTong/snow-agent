@@ -27,7 +27,7 @@ Snow 的无头桥接复用 Desktop 导出的 `createCredentialService` 与 `Proj
 
 无头 CLI 对 z.ai 域名的 `api-key` 供应商强制客户端请求签名，签名凭据解析只接受两段式 `<id>.<secret>` 或 `token_use=project_access` 的 JWT；账号 JWT 直接作 `access.apiKey` 会在发起请求前被拒绝（`invalid-config`）。因此 Start Plan 的任务配置携带两个凭据材料：`access.apiKey` 存原生项目令牌（只满足签名握手），账号 JWT 放在 `api.headers.Authorization`（CLI 不覆盖已存在的 Authorization 头），网关按账号 JWT 计费鉴权。两类材料都只写入 0600 私有临时配置；无头轮次还须注入 Desktop 包版本号 `ZCODE_APP_VERSION`（取 Info.plist 的 `CFBundleShortVersionString`），否则 `User-Agent` 退化为 `ZCode/unknown` 且缺少 `X-ZCode-App-Version`，会被 Start Plan 网关以官方客户端校验拒绝。
 
-`zcode-model.json` 只保存账号族、套餐、源供应商、执行供应商、模型、思考强度和 Start Plan 查询状态，不保存令牌。首次选择仅在实时余额确认 Start Plan 仍有可用授予时使用它（授予中有 `GLM-5.3-Flash` 则优先，否则用第一个可用授予）。目录候选本身不能成为 Start Plan 选择。否则回退当前已连接的 Individual 或 Team Coding Plan：同一套餐的桌面模型若在生效目录中则采用，否则按目录顺序。两种套餐均不可用时返回可恢复的账号或权益错误；后续轮次固定选择。账号族变化或固定套餐不可用时报错；缺少选模记录的旧会话不能直接续接。`delegate models --agent zcode` 复用同一只读生效目录、账号连接与余额查询，按 Start Plan、Coding Plan 分组输出，不启动会话也不写入任务配置。
+`zcode-model.json` 只保存账号族、套餐、源供应商、执行供应商、模型、思考强度和 Start Plan 查询状态，不保存令牌。首次选择使用 `delegation_model_policy.json`：Start Plan 只在实时余额的合规授予里按 GLM-5.4、GLM-5.3-Flash 取值，目录候选本身不能成为选择。没有合规免费授予时，已连接的个人 Coding Plan 在通道实际支持 GLM-5.4 时用它，否则用 GLM-5.3-Flash；团队 Coding Plan 去掉精确禁用的 GLM-5.3 后，仍用同一套餐的桌面模型，否则按目录顺序。任一套餐只剩 GLM-5.3 或其他不合规型号时返回 `no_compliant_model`，不写任务选模、不启动该型号。后续轮次固定仍合规的选择；固定项被策略拒绝或不再可用时失败，不换到禁用型号。账号族变化或固定套餐不可用时报错；缺少选模记录的旧会话不能直接续接。`delegate models --agent zcode` 复用同一只读生效目录、账号连接与余额查询，按 Start Plan、Coding Plan 分组输出原生可见项、允许项和策略默认，不启动会话也不写入任务配置。
 
 ## 实测与边界
 

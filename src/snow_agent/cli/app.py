@@ -450,6 +450,10 @@ def _render_model_catalog(catalog: dict) -> str:
                 row += f"  reasoning: {entry['default_reasoning']} (only level)"
             if entry.get("fast"):
                 row += "  [fast]"
+            if entry.get("policy") == "deny":
+                row += "  [denied]"
+            elif entry.get("policy") == "explicit":
+                row += "  [explicit]"
             if entry.get("usable") is False:
                 row += "  [quota exhausted]"
             lines.append(row)

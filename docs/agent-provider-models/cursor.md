@@ -27,7 +27,7 @@ claude-4-sonnet-thinking - Claude Sonnet 4 Thinking
 - 思考强度与 fast 都以 id 后缀表达：`-low/-medium/-high/-xhigh/-max`（个别 `none`）与 `-fast`；同一基础模型按组合逐条列出，任何一条都可原样传给 `--model`。
 - fast 括号参数形式实测被拒：`--model 'grok-4.7-low[fast=false]'` 返回 `Cannot use this model: grok-4.7-low[fast=false].` 并附完整可用列表——该形式对本账号的 id 不生效（Tip 里的示例 id 也不在本账号目录），Snow 因此按"组合后缀 id"实现 fast/强度，不走括号参数。
 - 供应商维度：无（服务端路由）；`auto` 为账号默认入口。
-- 默认值：`(current)` 标记的 id（查询时点可见，随使用漂移；`agent models` 输出之外无持久读取入口）。
+- 默认值：`(current)` 标记的 id 是账号原生当前值（查询时点可见，随使用漂移；`agent models` 输出之外无持久读取入口）。Snow 目录另给 `native_default` 与策略 `default`。策略默认才是委派实际启动的 id：合规标准档保持不变，允许型号的 fast 当前值降到同型号标准档，禁用、未知或 `auto` 时优先 `composer-2.5` 标准档，再 `grok-4.7` 标准档。Grok 4.5 与 4.6 的全部变体、Composer 2.5 Fast、`auto` 和其他未列入策略的型号不能启动。Grok 4.7 Fast 只在任务显式请求且账号目录有该 id 时使用。思考强度和 fast 分开判断，标准档可以使用 high。规则在 `src/snow_agent/core/delegation_model_policy.json`，改这份数据即可调整首选、档位授权和顺序；新型号进入目录不会自动解除禁用。
 
 ## 单任务指定
 
