@@ -181,6 +181,13 @@ class LocalEndpoints:
                     "MiniMax-M2.5": {"name": "MiniMax M2.5", "reasoning": False},
                 },
             },
+            "openai": {
+                "name": "OpenAI",
+                "npm": "@ai-sdk/openai",
+                "env": ["OPENAI_API_KEY"],
+                "doc": "https://platform.openai.com/docs",
+                "models": {"gpt-e2e": {"name": "GPT E2E", "reasoning": False}},
+            },
             "zhipu": {
                 "name": "Zhipu GLM (e2e)",
                 "api": self.base_url,
@@ -369,9 +376,9 @@ def test_first_run_wizard_saves_config_and_enters_chat(tmp_path: Path) -> None:
         cli.wait_for("Zhipu GLM (e2e)")
         assert "esc Back" not in cli.screen_text()
         time.sleep(0.4)  # settle: the filter input takes focus after refresh
-        # Arrow down twice from Custom endpoint -> MiniMax China -> Zhipu GLM,
-        # without Tab or mouse, then Enter directly from the search box.
-        _press(cli, _DOWN, _DOWN, _ENTER)
+        # Arrow down three times from Custom endpoint -> MiniMax China ->
+        # OpenAI -> Zhipu GLM, without Tab or mouse, then Enter from the search box.
+        _press(cli, _DOWN, _DOWN, _DOWN, _ENTER)
 
         # Step 1/2: Base URL with catalog-prefilled address; Enter advances to API key.
         cli.wait_for("Provider: Zhipu GLM (e2e)")
@@ -413,6 +420,34 @@ def test_first_run_wizard_saves_config_and_enters_chat(tmp_path: Path) -> None:
     assert config.entries[0].reasoning_options == ({"type": "effort", "values": ["low", "high"]},)
     # The real catalog loader cached its copy inside the config directory.
     assert (config_dir / "provider-catalog.json").is_file()
+
+
+def test_first_run_wizard_prefills_bundled_openai_endpoint(tmp_path: Path) -> None:
+    """Stop before the API key: the bundled URL is a real endpoint the local server cannot see."""
+    endpoints = LocalEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cli = PtyCli(
+        ["agent", "chat"],
+        env=_first_run_env(config_dir, endpoints.catalog_url),
+        cwd=workspace,
+    )
+    try:
+        cli.wait_for("Pick a model provider")
+        cli.wait_for("OpenAI (openai)")
+        time.sleep(0.4)
+        _press(cli, "openai", _ENTER)
+        cli.wait_for("Provider: OpenAI (openai)")
+        cli.wait_for("Step 1/2")
+        cli.wait_for("https://api.openai.com/v1")
+        assert "Step 2/2" not in cli.screen_text()
+    finally:
+        cli.close()
+        endpoints.stop()
+
+    assert endpoints.catalog_requests >= 1
+    assert endpoints.models_requests == 0
 
 
 def test_first_run_catalog_failure_shows_error_then_retry_recovers(tmp_path: Path) -> None:

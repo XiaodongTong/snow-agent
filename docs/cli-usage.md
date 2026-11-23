@@ -325,7 +325,7 @@ snow-agent daemon stop                # 停止调度与监听；运行中的任�
 
 `agent` 命令组驱动内置 Agent Loop：从 `models.yaml` 选定一个模型，在工作区内循环调用文件工具与能力工具（Skills、Snow 委派），直到给出最终答案。不需要 daemon，也不产生任务记录。交互式终端（stdin 与 stdout 均为 TTY）直接运行 `snow-agent`（无参数）即启动该 Agent TUI，等价于 `snow-agent agent chat` 的默认参数；非交互终端无参数调用输出根帮助。没有可用模型配置时，TUI 先进入引导式供应商配置（见下），完成后自动进入对话。
 
-OpenAI 与 Anthropic 协议分别经官方 `openai` 与 `anthropic` Python SDK 传输（共用单一 `httpx2` 传输栈，重试关闭以保持轮次自身的超时与取消语义）；供应商与模型元数据（base URL、思考强度取值选项等）不内置在项目里，运行时从 models.dev 目录容错拉取并缓存；思考强度的参数名与形状按随包发布的 `thinking_mappings.yaml` 数据表与 `models.yaml` 用户覆盖翻译。
+OpenAI 与 Anthropic 协议分别经官方 `openai` 与 `anthropic` Python SDK 传输（共用单一 `httpx2` 传输栈，重试关闭以保持轮次自身的超时与取消语义）；供应商与模型元数据来自 models.dev，运行时容错拉取并缓存；第一方供应商的 base URL 是唯一例外，由随包端点表兜底，目录带 api 时以目录为准；思考强度的参数名与形状按随包发布的 `thinking_mappings.yaml` 数据表与 `models.yaml` 用户覆盖翻译。
 
 ### 模型配置 models.yaml
 
@@ -393,9 +393,9 @@ printf '%s\n' "$ZHIPU_API_KEY" | snow-agent agent setup --provider zhipu --defau
 printf '%s\n' "$VLLM_KEY" | snow-agent agent setup --provider my-vllm --protocol openai --base-url http://127.0.0.1:8000/v1 --api-key-stdin
 ```
 
-1. 拉取 models.dev 供应商目录（扁平 JSON，顶层即 provider id 到条目的映射；缓存于 `$SNOW_AGENT_CONFIG_DIR/provider-catalog.json`，7 天刷新、失败回退旧缓存；`SNOW_AGENT_CATALOG_URL` 可覆盖端点；拉取或校验失败且无缓存返回 `provider_catalog_unavailable`）。目录解析具备字段级容错：无法解析的供应商条目自动跳过并记录结构化日志，缺少或损坏元数据的模型条目自动降级为无思考强度选项的普通可用模型，不会崩溃或产生脏数据。
+1. 拉取 models.dev 供应商目录（扁平 JSON，顶层即 provider id 到条目的映射；缓存于 `$SNOW_AGENT_CONFIG_DIR/provider-catalog.json`，7 天刷新、失败回退旧缓存；`SNOW_AGENT_CATALOG_URL` 可覆盖端点；拉取或校验失败且无缓存返回 `provider_catalog_unavailable`）。目录解析具备字段级容错：无法解析的供应商条目，以及没有目录 api 且无随包端点的条目，自动跳过并记录结构化日志（无端点记 `provider_catalog_provider_skipped`）；随包端点条目损坏时丢弃该条并记日志，对应供应商按无端点跳过，不影响其余条目。缺少或损坏元数据的模型条目自动降级为无思考强度选项的普通可用模型，不会崩溃或产生脏数据。
 2. 过滤并选择供应商（焦点留在搜索框，直接 `↑`/`↓` 移动高亮、Enter 选中、空结果不误选，首屏不显示无效的 Esc 返回提示），或选择自定义端点接入自建 vLLM/Ollama 等（自填 provider slug 与协议，base URL 允许 loopback http）。
-3. 凭据拆分为两个连续单输入步骤：先确认或编辑 base URL（目录供应商预填其目录默认地址，直接回车采用），再聚焦遮罩 API key，粘贴/输入后回车立即拉取模型清单（非交互模式经 `--api-key-stdin` 从标准输入读取单行密钥，或经 `--api-key-file PATH` 引用密钥文件）；从供应商 `GET /models` 拉取模型清单（Anthropic 协议走官方 SDK `GET /v1/models`），目录元数据补齐每模型的思考强度选项。供应商会长期继续返回已淘汰模型，因此清单收敛为当前可选模型：端点已公布且到达的 `shutdown_date` 的模型（OpenAI 家端点随清单发布该日期）、目录标记 `deprecated` 或非文本对话（音频/图像输出、无工具调用）的模型被剔除，同一目录模型族（`family`）内的旧代折叠为最新在售代，目录不认识的模型一律保留（自建端点不被误伤），结果按目录 `release_date` 新到旧排序（无日期者殿后），临近下线的模型行标注 `retires <日期>`；端点无清单路由或不可达时回退目录列表并应用同样的收敛，鉴权/限流错误就地报错。后续步骤可用 Esc 逐步返回并保留表单草稿。
+3. 凭据拆分为两个连续单输入步骤：先确认或编辑 base URL（目录供应商预填其目录地址或内置端点，直接回车采用），再聚焦遮罩 API key，粘贴/输入后回车立即拉取模型清单（非交互模式经 `--api-key-stdin` 从标准输入读取单行密钥，或经 `--api-key-file PATH` 引用密钥文件）；从供应商 `GET /models` 拉取模型清单（Anthropic 协议走官方 SDK `GET /v1/models`），目录元数据补齐每模型的思考强度选项。供应商会长期继续返回已淘汰模型，因此清单收敛为当前可选模型：端点已公布且到达的 `shutdown_date` 的模型（OpenAI 家端点随清单发布该日期）、目录标记 `deprecated` 或非文本对话（音频/图像输出、无工具调用）的模型被剔除，同一目录模型族（`family`）内的旧代折叠为最新在售代，目录不认识的模型一律保留（自建端点不被误伤），结果按目录 `release_date` 新到旧排序（无日期者殿后），临近下线的模型行标注 `retires <日期>`；端点无清单路由或不可达时回退目录列表并应用同样的收敛，鉴权/限流错误就地报错。后续步骤可用 Esc 逐步返回并保留表单草稿。
 4. 在模型列表中按 Enter 或点击目标模型，立即作为默认模型将供应商段原子写入 models.yaml（0600、flock 串行、写前校验、保留已有内容；已有 `default_model` 优先，若其引用的条目在本次合并中消失则改用本次所选或移除）并直接进入会话，无需额外保存按钮。同一向导流程也以模态界面运行于已配置供应商的会话内（聊天中 `/connect`）：保存即合并进该会话加载的 models.yaml 并刷新模型列表，当前模型保持不变。
 
 ### agent models：离线查看模型目录

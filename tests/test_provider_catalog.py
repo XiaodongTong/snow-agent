@@ -7,7 +7,9 @@ directory provided by the ``snow_config`` fixture.
 
 from __future__ import annotations
 
+import io
 import json
+import logging
 import time
 from pathlib import Path
 from typing import Any
@@ -16,7 +18,11 @@ import pytest
 
 from snow_agent.core import provider_catalog
 from snow_agent.core.errors import SnowError
-from snow_agent.core.provider_catalog import ProviderCatalog, load_catalog
+from snow_agent.core.provider_catalog import (
+    ProviderCatalog,
+    load_catalog,
+    load_provider_endpoints,
+)
 
 
 def _doc(providers: dict[str, Any]) -> dict[str, Any]:
@@ -61,9 +67,61 @@ FAKE_DOC = _doc(
                 }
             },
         },
+        "openai": {
+            "name": "OpenAI",
+            "npm": "@ai-sdk/openai",
+            "env": ["OPENAI_API_KEY"],
+            "doc": "https://platform.openai.com/docs",
+            "models": {"gpt-4.1": {"name": "GPT-4.1", "reasoning": False}},
+        },
+        "anthropic": {
+            "name": "Anthropic",
+            "npm": "@ai-sdk/anthropic",
+            "env": ["ANTHROPIC_API_KEY"],
+            "doc": "https://docs.anthropic.com",
+            "models": {"claude-sonnet": {"name": "Claude Sonnet", "reasoning": True}},
+        },
+        "google": {
+            "name": "Google",
+            "npm": "@ai-sdk/google",
+            "env": ["GOOGLE_GENERATIVE_AI_API_KEY"],
+            "doc": "https://ai.google.dev",
+            "api": None,
+            "models": {"gemini-flash": {"name": "Gemini Flash", "reasoning": False}},
+        },
         "noapi": {"name": "No Public API", "models": {"m1": {"reasoning": False}}},
+        "azure": {"name": "Azure", "npm": "@ai-sdk/azure", "env": ["AZURE_API_KEY"]},
     }
 )
+
+FAKE_PROVIDER_IDS = [
+    "anthropic",
+    "google",
+    "minimax-anthropic",
+    "openai",
+    "zhipu",
+]
+
+#: Appendix A of the first-party endpoint plan. The bundled table must not grow
+#: past this set; a models.dev contract change fails this list first.
+BUNDLED_ENDPOINTS = {
+    "openai": ("https://api.openai.com/v1", "openai"),
+    "anthropic": ("https://api.anthropic.com/v1", "anthropic"),
+    "google": ("https://generativelanguage.googleapis.com/v1beta/openai", "openai"),
+    "xai": ("https://api.x.ai/v1", "openai"),
+    "groq": ("https://api.groq.com/openai/v1", "openai"),
+    "mistral": ("https://api.mistral.ai/v1", "openai"),
+    "cerebras": ("https://api.cerebras.ai/v1", "openai"),
+    "deepinfra": ("https://api.deepinfra.com/v1/openai", "openai"),
+    "togetherai": ("https://api.together.xyz/v1", "openai"),
+    "perplexity": ("https://api.perplexity.ai", "openai"),
+    "cohere": ("https://api.cohere.ai/compatibility/v1", "openai"),
+    "gitlab": ("https://gitlab.com/api/v4", "openai"),
+    "venice": ("https://api.venice.ai/api/v1", "openai"),
+    "vercel": ("https://ai-gateway.vercel.sh/v1", "openai"),
+    "aihubmix": ("https://aihubmix.com/v1", "openai"),
+    "salad-cloud": ("https://ai.salad.cloud/v1", "openai"),
+}
 
 
 class FetchCounter:
@@ -87,22 +145,162 @@ class FetchCounter:
 
 def test_providers_list_only_api_backed_and_sorted() -> None:
     providers = ProviderCatalog(FAKE_DOC).providers()
-    assert [item.id for item in providers] == ["minimax-anthropic", "zhipu"]
-    zhipu = providers[1]
+    assert [item.id for item in providers] == FAKE_PROVIDER_IDS
+    by_id = {item.id: item for item in providers}
+    zhipu = by_id["zhipu"]
     assert zhipu.name == "Zhipu GLM"
     assert zhipu.api_base == "https://open.bigmodel.cn/api/paas/v4"
     assert zhipu.env_var == "ZHIPUAI_API_KEY"
     assert zhipu.doc_url == "https://docs.z.ai"
     assert zhipu.protocol == "openai"
-    assert providers[0].protocol == "anthropic"  # /anthropic in the api path
-    assert providers[0].env_var == "MINIMAX_API_KEY"  # first of the env list
+    minimax = by_id["minimax-anthropic"]
+    assert minimax.protocol == "anthropic"  # /anthropic in the api path
+    assert minimax.env_var == "MINIMAX_API_KEY"  # first of the env list
+    openai = by_id["openai"]
+    assert openai.api_base == "https://api.openai.com/v1"
+    assert openai.protocol == "openai"
+    assert openai.env_var == "OPENAI_API_KEY"
+    anthropic = by_id["anthropic"]
+    assert anthropic.api_base == "https://api.anthropic.com/v1"
+    assert anthropic.protocol == "anthropic"
+    google = by_id["google"]
+    assert google.api_base == "https://generativelanguage.googleapis.com/v1beta/openai"
+    assert google.protocol == "openai"
+    assert [item.id for item in ProviderCatalog(FAKE_DOC).models_for("openai")] == ["gpt-4.1"]
+    assert [item.id for item in ProviderCatalog(FAKE_DOC).models_for("anthropic")] == [
+        "claude-sonnet"
+    ]
 
 
 def test_provider_lookup_missing_or_without_api_is_none() -> None:
     catalog = ProviderCatalog(FAKE_DOC)
     assert catalog.provider("zhipu") is not None
+    assert catalog.provider("openai") is not None
     assert catalog.provider("noapi") is None
+    assert catalog.provider("azure") is None
     assert catalog.provider("missing") is None
+
+
+def test_catalog_api_overrides_bundled_endpoint() -> None:
+    catalog = ProviderCatalog(
+        {
+            "openai": {"name": "OpenAI", "api": "https://proxy.example/v1"},
+            "groq": {"name": "Groq", "api": "https://proxy.example/anthropic"},
+        }
+    )
+    openai = catalog.provider("openai")
+    assert openai is not None
+    assert openai.api_base == "https://proxy.example/v1"
+    assert openai.protocol == "openai"
+    groq = catalog.provider("groq")
+    assert groq is not None
+    assert groq.api_base == "https://proxy.example/anthropic"
+    assert groq.protocol == "anthropic"
+
+
+def test_missing_endpoint_is_skipped_and_logged() -> None:
+    with _capture_logs() as logs:
+        providers = ProviderCatalog(FAKE_DOC).providers()
+    assert [item.id for item in providers] == FAKE_PROVIDER_IDS
+    text = logs.getvalue()
+    assert "provider_catalog_provider_skipped" in text
+    assert '"reason": "missing_endpoint"' in text
+    assert '"provider": "noapi"' in text
+    assert '"provider": "azure"' in text
+
+
+def test_bundled_endpoints_cover_only_the_contract_ids() -> None:
+    loaded = load_provider_endpoints()
+    assert set(loaded) <= set(BUNDLED_ENDPOINTS)
+    for provider_id, endpoint in loaded.items():
+        assert endpoint == BUNDLED_ENDPOINTS[provider_id]
+    doc = {
+        provider_id: {"name": provider_id, "models": {"m": {}}}
+        for provider_id in BUNDLED_ENDPOINTS
+    }
+    by_id = {item.id: item for item in ProviderCatalog(doc).providers()}
+    assert set(by_id) == set(BUNDLED_ENDPOINTS)
+    for provider_id, (base_url, protocol) in BUNDLED_ENDPOINTS.items():
+        assert by_id[provider_id].api_base == base_url
+        assert by_id[provider_id].protocol == protocol
+        assert [item.id for item in ProviderCatalog(doc).models_for(provider_id)] == ["m"]
+
+
+def test_damaged_bundled_endpoint_skips_that_provider_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cases = [
+        (
+            "openai:\n"
+            "  base_url: http://example.com/v1\n"
+            "  protocol: openai\n"
+            "anthropic:\n"
+            "  base_url: https://api.anthropic.com/v1\n"
+            "  protocol: anthropic\n",
+            ["anthropic", "zhipu"],
+            "provider_endpoints_entry_skipped",
+        ),
+        (
+            "openai:\n"
+            "  base_url: https://api.openai.com/v1\n"
+            "  protocol: gemini\n"
+            "anthropic:\n"
+            "  base_url: https://api.anthropic.com/v1\n"
+            "  protocol: anthropic\n",
+            ["anthropic", "zhipu"],
+            "provider_endpoints_entry_skipped",
+        ),
+        (
+            "openai: https://api.openai.com/v1\n"
+            "anthropic:\n"
+            "  base_url: https://api.anthropic.com/v1\n"
+            "  protocol: anthropic\n",
+            ["anthropic", "zhipu"],
+            "provider_endpoints_entry_skipped",
+        ),
+        (":\n  - [\n", ["zhipu"], "provider_endpoints_invalid"),
+    ]
+    doc = {
+        "openai": {"name": "OpenAI", "models": {"m": {}}},
+        "anthropic": {"name": "Anthropic", "models": {"m": {}}},
+        "zhipu": {"name": "Zhipu", "api": "https://open.bigmodel.cn/api/paas/v4"},
+    }
+    for text, expected_ids, event in cases:
+        path = tmp_path / "provider_endpoints.yaml"
+        path.write_text(text, encoding="utf-8")
+        monkeypatch.setattr(provider_catalog, "_CACHED_PROVIDER_ENDPOINTS", None)
+        monkeypatch.setattr(provider_catalog, "_PROVIDER_ENDPOINTS_PATH", path)
+        with _capture_logs() as logs:
+            catalog = ProviderCatalog(doc)
+            assert [item.id for item in catalog.providers()] == expected_ids
+        captured = logs.getvalue()
+        assert event in captured
+        assert "missing_endpoint" in captured
+        if "anthropic" in expected_ids:
+            anthropic = catalog.provider("anthropic")
+            assert anthropic is not None
+            assert anthropic.api_base == "https://api.anthropic.com/v1"
+            assert anthropic.protocol == "anthropic"
+        assert catalog.provider("openai") is None
+        assert catalog.provider("zhipu") is not None
+
+
+class _capture_logs:
+    """Capture snow_agent INFO logs for the duration of the with-block."""
+
+    def __enter__(self) -> io.StringIO:
+        self._logger = logging.getLogger("snow_agent")
+        self._stream = io.StringIO()
+        self._handler = logging.StreamHandler(self._stream)
+        self._handler.setFormatter(logging.Formatter("%(message)s"))
+        self._old_level = self._logger.level
+        self._logger.setLevel(logging.INFO)
+        self._logger.addHandler(self._handler)
+        return self._stream
+
+    def __exit__(self, *exc: object) -> None:
+        self._logger.removeHandler(self._handler)
+        self._logger.setLevel(self._old_level)
 
 
 def test_models_for_sorted_with_metadata_and_deprecation() -> None:
@@ -171,11 +369,11 @@ def test_load_catalog_fetches_once_then_serves_cache(snow_config: Path) -> None:
     catalog = load_catalog(fetch=counter)
     assert counter.calls == 1
     assert counter.urls == [provider_catalog.DEFAULT_CATALOG_URL]
-    assert [item.id for item in catalog.providers()] == ["minimax-anthropic", "zhipu"]
+    assert [item.id for item in catalog.providers()] == FAKE_PROVIDER_IDS
     # A second load within the TTL does not fetch again.
     again = load_catalog(fetch=counter)
     assert counter.calls == 1
-    assert [item.id for item in again.providers()] == ["minimax-anthropic", "zhipu"]
+    assert [item.id for item in again.providers()] == FAKE_PROVIDER_IDS
 
 
 def test_cache_file_written_with_owner_only_permissions(snow_config: Path) -> None:
@@ -217,7 +415,7 @@ def test_fetch_failure_with_stale_cache_serves_stale(snow_config: Path) -> None:
     counter = FetchCounter(doc=RuntimeError("network down"))
     catalog = load_catalog(fetch=counter)
     assert counter.calls == 1
-    assert [item.id for item in catalog.providers()] == ["minimax-anthropic", "zhipu"]
+    assert [item.id for item in catalog.providers()] == FAKE_PROVIDER_IDS
 
 
 def test_fetch_failure_without_cache_raises(snow_config: Path) -> None:

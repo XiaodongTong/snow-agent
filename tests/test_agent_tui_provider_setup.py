@@ -990,3 +990,100 @@ def test_confirmed_save_finishes_before_wizard_can_leave(tmp_path: Path) -> None
     asyncio.run(scenario())
     assert len(saves) == 1
     assert config_path.is_file()
+
+
+def _openai_catalog() -> Any:
+    from snow_agent.core.provider_catalog import ProviderCatalog
+
+    return ProviderCatalog(
+        {
+            "openai": {
+                "name": "OpenAI",
+                "npm": "@ai-sdk/openai",
+                "env": ["OPENAI_API_KEY"],
+                "doc": "https://platform.openai.com/docs",
+                "models": {"gpt-test": {"name": "GPT Test", "reasoning": False}},
+            }
+        }
+    )
+
+
+def test_setup_wizard_prefills_bundled_openai_endpoint_and_keeps_edits(
+    tmp_path: Path,
+) -> None:
+    config_path = tmp_path / "models.yaml"
+    captured: list[dict[str, Any]] = []
+
+    async def lister(**kwargs: Any) -> list[Any]:
+        captured.append(kwargs)
+        return _discovered()
+
+    app = tui.ProviderSetupApp(
+        config_path=config_path,
+        catalog_loader=_openai_catalog,
+        model_lister=lister,
+        saver=_default_provider_saver,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await wait_for_stage(app, pilot, "#provider-list")
+            picker = app.query_one("#provider-list", OptionList)
+            labels = [str(option.prompt) for option in picker.options]
+            assert "OpenAI (openai)" in labels
+            app.query_one("#provider-filter", Input).value = "openai"
+            await pilot.pause()
+            assert picker.get_option_at_index(picker.highlighted).id == "openai"
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#base-url")
+            assert "protocol: openai" in "\n".join(static_texts(app, ".hint"))
+            base_url = app.query_one("#base-url", Input)
+            assert base_url.value == "https://api.openai.com/v1"
+            base_url.value = "https://override.example/v1"
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#api-key")
+            app.query_one("#api-key", Input).value = "openai-key"
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#model-list")
+
+    asyncio.run(scenario())
+    assert captured[0]["base_url"] == "https://override.example/v1"
+    assert captured[0]["protocol"] == "openai"
+
+
+def test_setup_wizard_lists_every_provider_without_a_cap(tmp_path: Path) -> None:
+    from snow_agent.core.provider_catalog import ProviderCatalog
+
+    def catalog() -> Any:
+        raw = {
+            f"p{index:03d}": {
+                "name": f"P{index:03d}",
+                "api": f"https://api.example.com/p{index:03d}/v1",
+            }
+            for index in range(320)
+        }
+        return ProviderCatalog(raw)
+
+    app = tui.ProviderSetupApp(
+        config_path=tmp_path / "models.yaml",
+        catalog_loader=catalog,
+        model_lister=_discovered,
+        saver=_default_provider_saver,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await wait_for_stage(app, pilot, "#provider-list")
+            picker = app.query_one("#provider-list", OptionList)
+            assert picker.option_count == 321
+            status = str(app.query_one("#provider-status", Static).content)
+            assert status == "321 options"
+            app.query_one("#provider-filter", Input).value = "p319"
+            await pilot.pause()
+            assert picker.option_count == 1
+            assert picker.get_option_at_index(picker.highlighted).id == "p319"
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#base-url")
+            assert app.query_one("#base-url", Input).value == "https://api.example.com/p319/v1"
+
+    asyncio.run(scenario())

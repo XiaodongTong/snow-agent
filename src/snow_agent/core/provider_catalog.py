@@ -7,12 +7,15 @@ such as reasoning support, the thinking-intensity options the provider
 accepts, the model family and release date (used to fold legacy
 generations and order model lists newest-first), modality data (used to
 tell text chat models from audio/image/embedding models) and the
-community-maintained deprecation status. Nothing is bundled inside
-snow-agent; the JSON document is downloaded from models.dev (MIT-licensed,
-refreshed daily by its maintainers), cached under the user configuration
-directory and reused offline. ``SNOW_AGENT_CATALOG_URL`` overrides the
-endpoint. The document is a flat map keyed by provider id; each value is
-that provider's record.
+community-maintained deprecation status. Provider and model metadata
+comes from models.dev. The one exception is the base URL of first-party
+providers whose record omits ``api``: ``provider_endpoints.yaml`` supplies
+that base URL and protocol, and a catalog ``api`` value always wins. The
+JSON document is downloaded from models.dev (MIT-licensed, refreshed daily
+by its maintainers), cached under the user configuration directory and
+reused offline. ``SNOW_AGENT_CATALOG_URL`` overrides the endpoint. The
+document is a flat map keyed by provider id; each value is that provider's
+record.
 
 Fault tolerance: models.dev is a community directory without field-level
 schema guarantees. Missing fields, unexpected types or structural changes
@@ -21,6 +24,12 @@ never crash the process or silently emit bogus metadata:
 - Unparseable provider entries (non-mapping records, invalid provider ids
   or malformed API URLs) are skipped and logged as
   ``provider_catalog_provider_skipped``.
+- A record with no ``api`` (missing or null) and no bundled endpoint is
+  skipped with the same event and reason ``missing_endpoint``.
+- A damaged bundled endpoint entry (illegal URL, unknown protocol or a
+  non-mapping record) or a bundled file that is not valid YAML is discarded
+  and logged; that provider is then skipped as missing an endpoint. Other
+  entries and the process are unaffected.
 - Unparseable model entries or corrupted model reasoning metadata degrade to
   a metadata-free :class:`CatalogModel` (still selectable, with
   ``reasoning=False`` and ``reasoning_options=()``) and are logged as
@@ -45,6 +54,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import yaml
+
 from .agent_models import _CONTROL_RE, _PROVIDER_ID_RE, _base_url_problem
 from .config import ConfigStore
 from .errors import SnowError
@@ -59,6 +70,10 @@ CATALOG_TTL_SECONDS = 7 * 24 * 3600
 
 #: HTTP timeout (seconds) for the catalog download and refresh attempts.
 _CATALOG_HTTP_TIMEOUT = 30.0
+
+_PROVIDER_ENDPOINTS_PATH = Path(__file__).with_name("provider_endpoints.yaml")
+_CACHED_PROVIDER_ENDPOINTS: dict[str, tuple[str, str]] | None = None
+_ENDPOINT_PROTOCOLS = frozenset({"openai", "anthropic"})
 
 
 @dataclass(frozen=True)
@@ -188,6 +203,111 @@ class ProviderCatalog:
         return out
 
 
+def load_provider_endpoints(path: Path | None = None) -> dict[str, tuple[str, str]]:
+    """Load bundled first-party endpoints as ``{id: (base_url, protocol)}``.
+
+    The default file is cached for the process. ``path`` bypasses that cache
+    so tests can inject a damaged file. A damaged file or entry is discarded
+    and logged; the remaining entries are still returned.
+    """
+    global _CACHED_PROVIDER_ENDPOINTS
+    if path is None and _CACHED_PROVIDER_ENDPOINTS is not None:
+        return _CACHED_PROVIDER_ENDPOINTS
+    table = _read_provider_endpoints(path if path is not None else _PROVIDER_ENDPOINTS_PATH)
+    if path is None:
+        _CACHED_PROVIDER_ENDPOINTS = table
+    return table
+
+
+def _read_provider_endpoints(path: Path) -> dict[str, tuple[str, str]]:
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except OSError:
+        log_event("provider_endpoints_invalid", reason="unreadable")
+        return {}
+    except yaml.YAMLError:
+        log_event("provider_endpoints_invalid", reason="yaml_error")
+        return {}
+    if not isinstance(loaded, Mapping):
+        log_event("provider_endpoints_invalid", reason=type(loaded).__name__)
+        return {}
+    table: dict[str, tuple[str, str]] = {}
+    for provider_id, entry in loaded.items():
+        if not isinstance(provider_id, str) or _PROVIDER_ID_RE.match(provider_id) is None:
+            log_event(
+                "provider_endpoints_entry_skipped",
+                provider=str(provider_id),
+                reason="invalid_provider_id",
+            )
+            continue
+        parsed = _parse_endpoint_entry(provider_id, entry)
+        if parsed is not None:
+            table[provider_id] = parsed
+    return table
+
+
+def _parse_endpoint_entry(provider_id: str, entry: Any) -> tuple[str, str] | None:
+    if not isinstance(entry, Mapping):
+        log_event(
+            "provider_endpoints_entry_skipped",
+            provider=provider_id,
+            reason="invalid_record_type",
+        )
+        return None
+    protocol = entry.get("protocol")
+    if protocol not in _ENDPOINT_PROTOCOLS:
+        log_event(
+            "provider_endpoints_entry_skipped",
+            provider=provider_id,
+            reason="invalid_protocol",
+        )
+        return None
+    base_url = entry.get("base_url")
+    if (
+        not isinstance(base_url, str)
+        or not base_url.strip()
+        or _CONTROL_RE.search(base_url)
+        or _base_url_problem(base_url) is not None
+    ):
+        log_event(
+            "provider_endpoints_entry_skipped",
+            provider=provider_id,
+            reason="invalid_base_url",
+        )
+        return None
+    return base_url, protocol
+
+
+def _resolve_catalog_endpoint(provider_id: str, info: Mapping[str, Any]) -> tuple[str, str] | None:
+    """Catalog ``api`` wins; otherwise the bundled first-party endpoint."""
+    raw_api = info.get("api")
+    if raw_api is not None:
+        if (
+            not isinstance(raw_api, str)
+            or not raw_api.strip()
+            or _CONTROL_RE.search(raw_api)
+            or _base_url_problem(raw_api) is not None
+        ):
+            log_event(
+                "provider_catalog_provider_skipped",
+                provider=provider_id,
+                reason="invalid_api_url",
+            )
+            return None
+        path = urlsplit(raw_api).path or ""
+        protocol = "anthropic" if "/anthropic" in path else "openai"
+        return raw_api, protocol
+    bundled = load_provider_endpoints().get(provider_id)
+    if bundled is None:
+        log_event(
+            "provider_catalog_provider_skipped",
+            provider=provider_id,
+            reason="missing_endpoint",
+        )
+        return None
+    return bundled
+
+
 def _parse_catalog_provider(provider_id: Any, info: Any) -> CatalogProvider | None:
     """Parse one provider record; returns ``None`` (logging anomalies) when unusable."""
     if not isinstance(provider_id, str) or _PROVIDER_ID_RE.match(provider_id) is None:
@@ -204,21 +324,10 @@ def _parse_catalog_provider(provider_id: Any, info: Any) -> CatalogProvider | No
             reason="invalid_record_type",
         )
         return None
-    raw_api = info.get("api")
-    if raw_api is None:
+    endpoint = _resolve_catalog_endpoint(provider_id, info)
+    if endpoint is None:
         return None
-    if (
-        not isinstance(raw_api, str)
-        or not raw_api.strip()
-        or _CONTROL_RE.search(raw_api)
-        or _base_url_problem(raw_api) is not None
-    ):
-        log_event(
-            "provider_catalog_provider_skipped",
-            provider=provider_id,
-            reason="invalid_api_url",
-        )
-        return None
+    api_base, protocol = endpoint
 
     raw_name = info.get("name")
     if raw_name is None:
@@ -250,12 +359,11 @@ def _parse_catalog_provider(provider_id: Any, info: Any) -> CatalogProvider | No
         )
         doc_url = None
 
-    path = urlsplit(raw_api).path or ""
     return CatalogProvider(
         id=provider_id,
         name=name,
-        api_base=raw_api,
-        protocol="anthropic" if "/anthropic" in path else "openai",
+        api_base=api_base,
+        protocol=protocol,
         env_var=env_var,
         doc_url=doc_url,
     )

@@ -1161,3 +1161,92 @@ def test_non_interactive_setup_and_run_in_headless_subprocess(
         server.shutdown()
         server.server_close()
 
+
+def test_providers_and_setup_use_bundled_openai_endpoint(
+    snow_config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+) -> None:
+    """A first-party record without api is listed and configurable from the bundled URL."""
+    import types
+
+    from snow_agent.cli import app as cli_app
+    from snow_agent.core import provider_catalog, provider_models
+    from snow_agent.core.provider_catalog import ProviderCatalog
+    from snow_agent.core.provider_models import DiscoveredModel
+
+    fake_catalog = ProviderCatalog(
+        {
+            "openai": {
+                "name": "OpenAI",
+                "npm": "@ai-sdk/openai",
+                "env": ["OPENAI_API_KEY"],
+                "doc": "https://platform.openai.com/docs",
+                "models": {"gpt-test": {"reasoning": False}},
+            }
+        }
+    )
+    monkeypatch.setattr(provider_catalog, "load_catalog", lambda force=False: fake_catalog)
+    captured: list[dict[str, Any]] = []
+
+    async def fake_discover(**kwargs: Any) -> list[DiscoveredModel]:
+        captured.append(kwargs)
+        return [
+            DiscoveredModel(
+                id="gpt-test",
+                name="GPT Test",
+                reasoning=False,
+                reasoning_options=(),
+                source="endpoint",
+            )
+        ]
+
+    monkeypatch.setattr(provider_models, "discover_models", fake_discover)
+
+    def pipe_key() -> None:
+        fake_stdin = types.SimpleNamespace(
+            buffer=io.BytesIO(b"setup-key\n"),
+            isatty=lambda: False,
+        )
+        monkeypatch.setattr(cli_app.sys, "stdin", fake_stdin, raising=False)
+
+    code, payload = json_out(capsys, "agent", "providers", "--json")
+    assert code == 0
+    assert payload["count"] == 1
+    assert payload["providers"][0]["id"] == "openai"
+    assert payload["providers"][0]["api_base"] == "https://api.openai.com/v1"
+    assert payload["providers"][0]["protocol"] == "openai"
+
+    pipe_key()
+    code, out, err = cli(
+        capsys,
+        "agent",
+        "setup",
+        "--provider",
+        "openai",
+        "--api-key-stdin",
+        "--dry-run",
+        "--json",
+    )
+    assert code == 0 and err == ""
+    assert json.loads(out)["saved"] is False
+    assert captured[0]["base_url"] == "https://api.openai.com/v1"
+    assert captured[0]["protocol"] == "openai"
+
+    pipe_key()
+    code, out, err = cli(
+        capsys,
+        "agent",
+        "setup",
+        "--provider",
+        "openai",
+        "--base-url",
+        "https://override.example/v1",
+        "--api-key-stdin",
+        "--dry-run",
+        "--json",
+    )
+    assert code == 0 and err == ""
+    assert captured[1]["base_url"] == "https://override.example/v1"
+    assert captured[1]["protocol"] == "openai"
+
