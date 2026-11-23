@@ -301,11 +301,25 @@ def test_zcode_node_missing_fails(
     assert [check["name"] for check in result.checks] == ["binary", "runtime"]
 
 
+def test_zcode_018_passes_login_and_ping(
+    fake_zcode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _zcode_home(tmp_path, monkeypatch, plan=_available_plan())
+    _probe_config(tmp_path, monkeypatch, ZCODE_ENV, {"version": "0.18.0"})
+    result = probe_target("zcode")
+    assert result.available is True
+    assert result.unavailable_reason is None
+    assert _check(result, "version")["result"] == "pass"
+    assert "0.18.0" in _check(result, "version")["detail"]
+    assert _check(result, "login")["result"] == "pass"
+    assert _check(result, "ping")["result"] == "pass"
+
+
 def test_zcode_version_outside_baseline_fails(
     fake_zcode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _zcode_home(tmp_path, monkeypatch)
-    _probe_config(tmp_path, monkeypatch, ZCODE_ENV, {"version": "0.18.0"})
+    _probe_config(tmp_path, monkeypatch, ZCODE_ENV, {"version": "0.19.0"})
     result = probe_target("zcode")
     assert result.available is False
     assert "outside the verified baseline" in result.unavailable_reason

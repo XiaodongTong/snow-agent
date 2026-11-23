@@ -1,10 +1,10 @@
 # ZCode：供应商、模型与思考强度
 
-CLI 委派验收基线仍是 macOS arm64 上的 ZCode Desktop 3.18.2 / 内置 CLI 0.17.1。Desktop 4.0.0 的生效模型目录已接入查询和任务准备；该版本捆绑 CLI 0.18.0，`delegate targets` 在完成 0.18.x 兼容验收前仍拒绝它。完整调研与选模契约在 [供应商与模型调研](../agent-delegation-research/model-selection.md)。
+CLI 委派验收基线是 macOS arm64 上的 ZCode Desktop 3.18.2 / 内置 CLI 0.17.1，以及 Desktop 4.0.0 / 内置 CLI 0.18.0。`delegate targets` 接受这两个版本线；缺失登录或基线外版本仍给出具体诊断。完整调研与选模契约在 [供应商与模型调研](../agent-delegation-research/model-selection.md)。
 
 ## 查询目录
 
-`snow-agent delegate models --agent zcode`（含 `--json`）是只读路径。它读取当前数据根、平台、Desktop 版本和端点对应的生效目录 `~/.zcode/v2/runtime/provider/<platform>/<version>/endpoint-<hash>/zcode-builtin.json`（端点键是规范化 origin 的 SHA-256 前 32 位）。该文件缺失、损坏，或与安装包 revision 相同但内容不同、或 revision 更低时，回退安装包 `Resources/config/provider/zcode-builtin.json`。`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` 优先，且指向无效文件时失败而不是改读别的目录。来源记为 `effective`、`bundled` 或 `override`。查询同时读取账号族连接（`~/.zcode/v2/setting.json`）和 Start Plan 余额（`/api/v1/zcode-plan/billing/balance`）。不启动 ZCode 会话、不发送模型请求、不扣配额、不写任务配置，凭据不输出。
+`snow-agent delegate models --agent zcode`（含 `--json`）是只读路径。它读取当前数据根、平台、Desktop 版本和端点对应的生效目录 `~/.zcode/v2/runtime/provider/<platform>/<version>/endpoint-<hash>/zcode-builtin.json`（端点键是规范化 origin 的 SHA-256 前 32 位）。该文件缺失、损坏，或与安装包 revision 相同但内容不同、或 revision 更低时，回退安装包 `Resources/config/provider/zcode-builtin.json`。`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` 优先，且指向无效文件时失败而不是改读别的目录。来源记为 `effective`、`bundled` 或 `override`。任务准备把这次解析出的同一文件交给原生进程。查询同时读取账号族连接（`~/.zcode/v2/setting.json`）和 Start Plan 余额（`/api/v1/zcode-plan/billing/balance`）。不启动 ZCode 会话、不发送模型请求、不扣配额、不写任务配置，凭据不输出。
 
 - **套餐分组**：按 **Start Plan** 与 **Coding Plan** 返回模型 ID、来源和可用状态。
   - **Start Plan**：授权模型只来自当前有效套餐关联的 `model:` capabilities。生效目录只做大小写无关的 ID 规范化；明确授予但目录尚未收录的 ID 保留。显示名不增加模型。`remaining_units` 为 0 时授予仍列出但标记不可用（`quota_exhausted`），`expires_at` 作为刷新时点。没有权益或已过期时模型列表为空。查询失败（`query_failed`）或账号不可读（`account_unavailable`）表示权益未知。`known_models` 是该版本目录里的候选，文本标为 candidates，不作为当前支持清单，也不参与确认默认。
@@ -14,6 +14,6 @@ CLI 委派验收基线仍是 macOS arm64 上的 ZCode Desktop 3.18.2 / 内置 CL
 
 ## 单任务指定
 
-不接受任务级 `--provider/--model/--reasoning/--fast` 指定（提交即结构化拒绝，`model_selection_unsupported`）。ZCode 的选模由 Snow 按上面的目录和权益规则逐任务固定，无个人供应商回退。两种套餐都不可用时返回可恢复的 `agent_account_unavailable`。选择记录在任务目录 `zcode-model.json`，各轮（含续接）保持一致，原固定选择失效时明确报错而不静默切换。
+接受任务级 `--model`。执行端按当前套餐连接、实时权益和上面的委派策略校验指定型号；未知、当前套餐或权益不可用、以及策略拒绝都在发起模型请求前停止，并且不会改选其他型号。`--provider`、`--reasoning` 和 `--fast` 返回 `model_option_unsupported`。省略 `--model` 时按自动规则选模，无个人供应商回退。两种套餐都不可用时返回可恢复的 `agent_account_unavailable`。任务准备与原生启动使用同一份解析出的目录。选择记录在任务目录 `zcode-model.json`，也出现在 `task show` 的 `model_selection`；提交的 `--model` 出现在 `model_selection_request`。首次成功选定的套餐、模型和思考强度在各轮（含续接和重试）保持一致，原固定选择失效时明确报错而不静默切换。
 
 各轮实际生效值由原生会话元数据核实（任务专属供应商 + 模型 + 思考强度），证据链见选模调研的「实测与边界」。

@@ -1,6 +1,6 @@
 """ZCode Desktop bundled CLI (``zcode.cjs``) adapter for delegated execution.
 
-Launch contract (research-verified on 0.17.1,
+Launch contract (research-verified on 0.17.1 and 0.18.0,
 docs/agent-delegation-research/zcode-cli.md):
 ``node <zcode.cjs> --cwd <project> --mode yolo --json [--attach <plan>] --prompt
 <instruction>`` with the prompt as an argv value; ``--mode yolo`` is passed
@@ -49,7 +49,7 @@ from ..core.model_catalog import parse_zcode_catalog
 from ._process import JsonlProcess, spawn_jsonl_agent
 
 AGENT_NAME = "zcode"
-ACCEPTED_VERSIONS = (("0", "17"),)
+ACCEPTED_VERSIONS = (("0", "17"), ("0", "18"))
 STOP_SEQUENCE = ((signal.SIGTERM, 10.0), (signal.SIGKILL, 5.0))
 # Deployment parameter for non-bundle installs (and tests): an explicit
 # override wins even when it points at a missing file, so a wrong value fails
@@ -313,12 +313,12 @@ def _load_builtin_release(
 
 
 def _provider_env(cjs: str, env: dict[str, str] | None = None) -> dict[str, str]:
-    """Supply the installed provider bundle without changing account/model selection.
+    """Point a launch at the installed provider bundle when no catalog was resolved.
 
-    The 0.17.1 node bundle searches a source-tree relative path that misses
-    Desktop's Resources/config directory. Pass the bundled source only: the
-    CLI still manages its active provider cache and personal configuration.
-    Explicit caller/worker environment values take precedence.
+    The node bundle searches a source-tree relative path that misses Desktop's
+    Resources/config directory. Explicit caller/worker environment values take
+    precedence. A prepared task uses ``_catalog_launch_env`` so the native
+    process receives the same resolved catalog as task preparation.
     """
     overrides = dict(env or {})
     if overrides.get(BUILTIN_PROVIDER_ENV, os.environ.get(BUILTIN_PROVIDER_ENV, "")).strip():
@@ -327,6 +327,35 @@ def _provider_env(cjs: str, env: dict[str, str] | None = None) -> dict[str, str]
     if candidate is not None:
         overrides[BUILTIN_PROVIDER_ENV] = str(candidate)
     return overrides
+
+
+def _catalog_launch_env(
+    cjs: str, prepared: dict[str, Any], env: dict[str, str] | None = None
+) -> dict[str, str]:
+    """Give the native CLI the catalog file task preparation already resolved.
+
+    An explicit ``ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`` still wins. Otherwise
+    the path is the effective, bundled, or override file chosen for this
+    round. A missing path falls back to the installed bundle.
+    """
+    overrides = dict(env or {})
+    if overrides.get(BUILTIN_PROVIDER_ENV, os.environ.get(BUILTIN_PROVIDER_ENV, "")).strip():
+        return overrides
+    catalog_path = prepared.get("catalog_path") if isinstance(prepared, dict) else None
+    if isinstance(catalog_path, str) and catalog_path.strip():
+        path = Path(catalog_path)
+        if not path.is_file():
+            raise SnowError(
+                "agent_catalog_unavailable",
+                "The ZCode catalog resolved for this task is no longer readable.",
+                next_steps=(
+                    "Retry the task. Snow resolves the effective catalog again"
+                    " and does not substitute a different model.",
+                ),
+            )
+        overrides[BUILTIN_PROVIDER_ENV] = str(path)
+        return overrides
+    return _provider_env(cjs, env)
 
 
 def _version_supported(version: str) -> tuple[bool, str]:
@@ -339,7 +368,7 @@ def _version_supported(version: str) -> tuple[bool, str]:
     return (
         False,
         f"version {pair[0]}.{pair[1]}.x is outside the verified baseline"
-        " (0.17.1); upgrade acceptance has not been run for it",
+        " (0.17.1 and 0.18.0); upgrade acceptance has not been run for it",
     )
 
 
@@ -458,7 +487,21 @@ def _parse_runtime_error(stderr: str) -> tuple[str | None, str | None]:
     return None, None
 
 
-def _prepare_model(cjs: str, task_dir: Path) -> dict[str, Any]:
+_SELECTION_ERROR_CODES = {
+    "model_unknown": "model_unknown",
+    "model_unavailable": "model_unavailable",
+    "model_not_in_catalog": "model_not_in_catalog",
+    "model_policy_rejected": "model_policy_rejected",
+    "no_compliant_model": "no_compliant_model",
+    "pinned_start_plan_unavailable": "agent_model_unavailable",
+    "pinned_coding_plan_unavailable": "agent_model_unavailable",
+    "account_family_changed": "agent_model_unavailable",
+}
+
+
+def _prepare_model(
+    cjs: str, task_dir: Path, requested_model: str | None = None
+) -> dict[str, Any]:
     resources = Path(cjs).resolve().parent.parent
     desktop = resources.parent / "MacOS" / "ZCode"
     if not desktop.is_file():
@@ -477,9 +520,14 @@ def _prepare_model(cjs: str, task_dir: Path) -> dict[str, Any]:
     try:
         with (resources.parent / "Info.plist").open("rb") as file:
             app_version = plistlib.load(file)["CFBundleShortVersionString"]
+        command = [
+            str(desktop), str(helper), str(resources), str(task_dir),
+            str(task_dir / "zcode-model.json"), app_version,
+        ]
+        if requested_model:
+            command.append(requested_model)
         result = subprocess.run(
-            [str(desktop), str(helper), str(resources), str(task_dir),
-             str(task_dir / "zcode-model.json"), app_version],
+            command,
             env={**os.environ, "ELECTRON_RUN_AS_NODE": "1"},
             capture_output=True, text=True, timeout=45,
         )
@@ -496,7 +544,7 @@ def _prepare_model(cjs: str, task_dir: Path) -> dict[str, Any]:
     except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as err:
         details = {"reason": error_code} if error_code else {}
         raise SnowError(
-            "agent_account_unavailable",
+            _SELECTION_ERROR_CODES.get(error_code or "", "agent_account_unavailable"),
             error_message or "ZCode account preparation failed.",
             next_steps=(
                 "Verify the ZCode Desktop login, active Start Plan or connected"
@@ -559,7 +607,7 @@ def _probe_ping(node: str, cjs: str) -> tuple[bool, str]:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,
-            env={**os.environ, **_provider_env(cjs), "LC_ALL": "C",
+            env={**os.environ, **_catalog_launch_env(cjs, prepared), "LC_ALL": "C",
                  "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE": prepared["personal"],
                  **_app_version_env(prepared)},
         )
@@ -773,25 +821,23 @@ class ZCodeAdapter:
         self._cjs_path = cjs_path
 
     @staticmethod
-    def _reject_selection(spec: AgentStartSpec) -> None:
-        """A task-level selection has no native flag; keep the pin logic sole.
-
-        Submission already rejects selections for zcode; this guards direct
-        adapter use so a selection can never silently no-op here.
-        """
+    def _task_model(spec: AgentStartSpec) -> str | None:
+        """The optional ``--model`` for this task. Other selection fields are rejected."""
         selection = spec.selection
-        if selection is not None and not selection.is_empty():
+        if selection is None or selection.is_empty():
+            return None
+        if selection.provider or selection.reasoning or selection.fast or not selection.model:
             raise SnowError(
-                "model_selection_unsupported",
-                "ZCode pins each task's model from its account plans; a"
-                " task-level provider/model/reasoning/fast selection is not"
-                " accepted.",
+                "model_option_unsupported",
+                "ZCode accepts a task-level --model only. --provider,"
+                " --reasoning and --fast are not accepted.",
                 next_steps=(
-                    "Resubmit without the selection options.",
-                    "See docs/agent-delegation-research/model-selection.md for"
-                    " the ZCode selection contract.",
+                    "Pass --model alone, using an id from 'snow-agent delegate"
+                    " models --agent zcode'.",
+                    "Omit --model to use the account plan rules.",
                 ),
             )
+        return selection.model
 
     def _resolve(self) -> tuple[str, str]:
         node = self._node
@@ -847,8 +893,8 @@ class ZCodeAdapter:
         return argv
 
     def _spawn(self, argv: list[str], spec: AgentStartSpec) -> ZCodeProcess:
-        prepared = _prepare_model(argv[1], spec.task_dir)
-        env = {**_provider_env(argv[1], spec.env),
+        prepared = _prepare_model(argv[1], spec.task_dir, self._task_model(spec))
+        env = {**_catalog_launch_env(argv[1], prepared, spec.env),
                "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE": prepared["personal"],
                **_app_version_env(prepared)}
         try:
@@ -873,12 +919,10 @@ class ZCodeAdapter:
 
     def start(self, spec: AgentStartSpec) -> ZCodeProcess:
         """Fresh session: plan snapshot rides as ``--attach``."""
-        self._reject_selection(spec)
         return self._spawn(self._argv(spec), spec)
 
     def resume(self, session_id: str, spec: AgentStartSpec) -> ZCodeProcess:
         """Continue the session; ``--resume`` needs the full session id."""
-        self._reject_selection(spec)
         if not session_id:
             raise SnowError(
                 "agent_session_missing",
@@ -901,7 +945,6 @@ class ZCodeAdapter:
         announce its ``sessionId``. Keeps the task's pinned model and re-resolves
         fresh credentials without re-attaching the plan snapshot.
         """
-        self._reject_selection(spec)
         if not (spec.task_dir / "zcode-model.json").is_file():
             raise SnowError(
                 "agent_model_unknown", "This ZCode session has no recorded task model.",

@@ -1,10 +1,12 @@
 """Per-task provider / model / reasoning selection for delegation targets.
 
 A selection is what the caller may pin for one delegated task. Every field is
-optional. Cursor and ZCode then resolve a model from the versioned delegation
-policy and the execution account; other targets keep their own current model.
-The selection is validated at submission, persisted as ``model-selection.json``
-in the task directory and applied by the adapter on every agent round.
+optional. Cursor resolves a model from the versioned delegation policy and the
+execution account. ZCode accepts ``--model`` and checks it against the current
+plan, live entitlement and the same policy when the round starts; other
+targets keep their own current model. The selection is validated at
+submission, persisted as ``model-selection.json`` in the task directory and
+applied by the adapter on every agent round.
 """
 
 from __future__ import annotations
@@ -113,14 +115,13 @@ def validate_for_agent(agent: str, selection: ModelSelection) -> None:
     """Structural per-target rules enforced at submission time."""
     if selection.is_empty():
         return
-    if agent == "zcode":
+    if agent == "zcode" and (selection.provider or selection.reasoning or selection.fast):
         raise SnowError(
-            "model_selection_unsupported",
-            "ZCode pins each task's model from its account plans; a task-level"
-            " provider/model/reasoning/fast selection is not accepted.",
+            "model_option_unsupported",
+            "ZCode accepts a task-level --model only. --provider, --reasoning"
+            " and --fast are not accepted.",
             next_steps=(
-                "Omit the selection options; the ZCode adapter keeps its"
-                " documented Start Plan / Coding Plan selection.",
+                "Pass --model alone, or omit it to use the account plan rules.",
                 "See docs/agent-delegation-research/model-selection.md for the"
                 " ZCode selection contract.",
             ),

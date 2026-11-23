@@ -238,18 +238,21 @@ export function buildZCodeSourceHeadersFromContext(context) {
             **extra,
         }
 
-    def run(envelope=None, **env):
+    def run(envelope=None, *, model=None, **env):
         if envelope is not None:
             billing.write_text(json.dumps(envelope))
+        command = [
+            node,
+            str(HELPER),
+            str(resources),
+            str(work),
+            str(work / "zcode-model.json"),
+            "3.18.2",
+        ]
+        if model:
+            command.append(model)
         result = subprocess.run(
-            [
-                node,
-                str(HELPER),
-                str(resources),
-                str(work),
-                str(work / "zcode-model.json"),
-                "3.18.2",
-            ],
+            command,
             env=_base_env(env),
             capture_output=True,
             text=True,
@@ -709,6 +712,7 @@ def test_effective_catalog_drives_query_and_new_task_prepare(account_runtime):
     assert cat_res.returncode == 0
     assert current.read_bytes() == before
     assert not (current.parent / "zcode-builtin-refresh.json").exists()
+    assert "catalog_path" not in raw
     assert raw["builtin_catalog"] == {"source": "effective", "revision": 48}
     assert catalog["builtin_catalog"]["source"] == "effective"
     coding = catalog["providers"][1]
@@ -727,6 +731,7 @@ def test_effective_catalog_drives_query_and_new_task_prepare(account_runtime):
     assert data["selection"]["plan"] == "individual-coding-plan"
     assert data["selection"]["model"] == "GLM-5.4"
     assert data["selection"]["reasoning"] == "high"
+    assert data["catalog_path"] == str(current)
     assert current.read_bytes() == before
 
     account_runtime.configure(
@@ -1059,3 +1064,117 @@ def test_live_grant_rank_and_glm_53_refusal(account_runtime):
     assert pinned.returncode != 0
     pinned_err = json.loads(pinned.stderr.strip().splitlines()[-1])
     assert pinned_err["error_code"] == "model_policy_rejected"
+
+
+def test_requested_model_uses_the_resolved_catalog_and_never_reselects(account_runtime):
+    """An explicit model is checked before any model request and stays pinned."""
+    bundle = account_runtime.resources / "config/provider/zcode-builtin.json"
+    bundle.write_text(json.dumps(_strict_release(
+        44,
+        individual=["GLM-5.3", "GLM-5.3-Flash"],
+        team=["GLM-5.3"],
+        start=["GLM-5.3-Flash"],
+    )))
+    effective = _write_release(
+        _endpoint_dir(account_runtime.home, "3.18.2"),
+        _strict_release(
+            48,
+            individual=["GLM-5.4", "GLM-5.3", "GLM-5.3-Flash"],
+            team=["GLM-5.3"],
+            start=["GLM-5.4", "GLM-5.3-Flash"],
+        ),
+    )
+    granted = free_plan()
+    granted["data"]["balances"] = [{
+        "user_plan_id": "free",
+        "capabilities": ["model:glm-5.3-flash"],
+        "remaining_units": 3,
+    }]
+    _, raw, catalog = account_runtime.catalog(granted, **_PLATFORM)
+    assert raw["builtin_catalog"] == {"source": "effective", "revision": 48}
+    assert [item["model"] for item in catalog["providers"][1]["models"]] == [
+        "GLM-5.4", "GLM-5.3", "GLM-5.3-Flash",
+    ]
+    assert catalog["default"]["model"] == "GLM-5.3-Flash"
+    assert catalog["default"]["plan"] == "start-plan"
+
+    omitted, omitted_data, _ = account_runtime(granted, **_PLATFORM)
+    assert omitted.returncode == 0
+    assert omitted_data["selection"]["plan"] == "start-plan"
+    assert omitted_data["selection"]["model"] == "GLM-5.3-Flash"
+    assert omitted_data["catalog_path"] == str(effective)
+
+    _reset_task(account_runtime)
+    chosen, chosen_data, _ = account_runtime(granted, model="glm-5.4", **_PLATFORM)
+    assert chosen.returncode == 0
+    assert chosen_data["catalog_path"] == str(effective)
+    assert chosen_data["selection"]["plan"] == "individual-coding-plan"
+    assert chosen_data["selection"]["model"] == "GLM-5.4"
+    personal = json.loads(Path(chosen_data["personal"]).read_text())
+    assert personal["config"]["defaultModelSelection"]["modelId"] == "GLM-5.4"
+
+    kept, kept_data, _ = account_runtime(granted, model="GLM-5.3-Flash", **_PLATFORM)
+    assert kept.returncode == 0
+    assert kept_data["selection"]["model"] == "GLM-5.4"
+    assert kept_data["selection"]["plan"] == "individual-coding-plan"
+    assert kept_data["catalog_path"] == str(effective)
+
+    calls_before = account_runtime.token_calls.read_text(encoding="utf-8")
+    effective.write_text(json.dumps(_strict_release(
+        48,
+        individual=["GLM-5.3-Flash"],
+        team=["GLM-5.3"],
+        start=["GLM-5.3-Flash"],
+    )))
+    lost, _, work = account_runtime(granted, model="GLM-5.4", **_PLATFORM)
+    assert lost.returncode != 0
+    lost_err = json.loads(lost.stderr.strip().splitlines()[-1])
+    assert lost_err["error_code"] == "pinned_coding_plan_unavailable"
+    assert account_runtime.token_calls.read_text(encoding="utf-8") == calls_before
+    assert json.loads((work / "zcode-model.json").read_text())["model"] == "GLM-5.4"
+
+    _reset_task(account_runtime)
+    unknown, _, _ = account_runtime(granted, model="not-a-model", **_PLATFORM)
+    assert unknown.returncode != 0
+    unknown_err = json.loads(unknown.stderr.strip().splitlines()[-1])
+    assert unknown_err["error_code"] == "model_unknown"
+    assert not (work / "zcode-model.json").exists()
+
+    denied, _, _ = account_runtime(granted, model="GLM-5.3", **_PLATFORM)
+    assert denied.returncode != 0
+    denied_err = json.loads(denied.stderr.strip().splitlines()[-1])
+    assert denied_err["error_code"] == "model_policy_rejected"
+    assert not (work / "zcode-model.json").exists()
+
+    effective.write_text(json.dumps(_strict_release(
+        48,
+        individual=["GLM-5.3-Flash"],
+        team=["GLM-5.3"],
+        start=["GLM-5.3-Flash", "side-model"],
+    )))
+    missing_plan, _, _ = account_runtime(granted, model="side-model", **_PLATFORM)
+    assert missing_plan.returncode != 0
+    missing_err = json.loads(missing_plan.stderr.strip().splitlines()[-1])
+    assert missing_err["error_code"] == "model_unavailable"
+    assert "side-model" in missing_err["message"]
+
+    override = account_runtime.home / "override-builtin.json"
+    override.write_text(json.dumps(_strict_release(
+        2,
+        individual=["GLM-5.3-Flash"],
+        team=["GLM-5.3-Flash"],
+        start=["GLM-5.3-Flash"],
+    )))
+    overridden, overridden_data, _ = account_runtime(
+        granted, ZCODE_BUILTIN_PROVIDER_CONFIG_FILE=str(override), **_PLATFORM,
+    )
+    assert overridden.returncode == 0
+    assert overridden_data["catalog_path"] == str(override)
+    assert overridden_data["selection"]["model"] == "GLM-5.3-Flash"
+
+    effective.unlink()
+    _reset_task(account_runtime)
+    fallback, fallback_data, _ = account_runtime(granted, **_PLATFORM)
+    assert fallback.returncode == 0
+    assert fallback_data["catalog_path"] == str(bundle)
+    assert fallback_data["selection"]["model"] == "GLM-5.3-Flash"

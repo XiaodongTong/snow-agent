@@ -52,17 +52,18 @@ def test_from_params_strips_and_rejects_dirty_values() -> None:
     assert err.value.code == "invalid_model_selection"
 
 
-def test_zcode_rejects_any_selection() -> None:
+def test_zcode_accepts_model_and_rejects_other_selection_fields() -> None:
+    validate_for_agent("zcode", ModelSelection())
+    validate_for_agent("zcode", ModelSelection(model="GLM-5.4"))
     for selection in (
-        ModelSelection(model="glm-5.3"),
         ModelSelection(reasoning="high"),
         ModelSelection(fast=True),
         ModelSelection(provider="bigmodel"),
+        ModelSelection(model="GLM-5.4", reasoning="high"),
     ):
         with pytest.raises(SnowError) as err:
             validate_for_agent("zcode", selection)
-        assert err.value.code == "model_selection_unsupported"
-    validate_for_agent("zcode", ModelSelection())  # empty stays fine
+        assert err.value.code == "model_option_unsupported"
 
 
 def test_provider_only_for_codex_and_opencode() -> None:

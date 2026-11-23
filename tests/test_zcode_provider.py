@@ -396,3 +396,85 @@ def test_continue_latest_uses_continue_flag_without_attach_or_resume(
         assert "--attach" not in argv
     finally:
         proc.wait(timeout=10)
+
+
+def test_catalog_launch_env_uses_the_prepared_catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from snow_agent.adapters.zcode import BUILTIN_PROVIDER_ENV, _catalog_launch_env
+    from snow_agent.core.errors import SnowError
+
+    monkeypatch.delenv(BUILTIN_PROVIDER_ENV, raising=False)
+    catalog = tmp_path / "effective.json"
+    catalog.write_text("{}", encoding="utf-8")
+    merged = {**os.environ, **_catalog_launch_env("missing.cjs", {"catalog_path": str(catalog)})}
+    assert merged[BUILTIN_PROVIDER_ENV] == str(catalog)
+
+    explicit = tmp_path / "override.json"
+    explicit.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv(BUILTIN_PROVIDER_ENV, str(explicit))
+    kept = {**os.environ, **_catalog_launch_env("missing.cjs", {"catalog_path": str(catalog)})}
+    assert kept[BUILTIN_PROVIDER_ENV] == str(explicit)
+
+    missing = tmp_path / "gone.json"
+    monkeypatch.delenv(BUILTIN_PROVIDER_ENV, raising=False)
+    with pytest.raises(SnowError) as err:
+        _catalog_launch_env("missing.cjs", {"catalog_path": str(missing)})
+    assert err.value.code == "agent_catalog_unavailable"
+
+
+def test_native_launch_receives_prepared_catalog_and_model(
+    fake_zcode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from snow_agent.adapters.zcode import ZCodeAdapter
+    from snow_agent.core.agent_adapters import AgentStartSpec
+    from snow_agent.core.model_selection import ModelSelection
+
+    cjs = Path(os.environ["SNOW_ZCODE_CJS_PATH"])
+    desktop = cjs.resolve().parent.parent.parent / "MacOS" / "ZCode"
+    catalog = tmp_path / "resolved-catalog.json"
+    catalog.write_text('{"revision":48}', encoding="utf-8")
+    argv_log = tmp_path / "desktop-argv.txt"
+    desktop.write_text(
+        "#!" + sys.executable + "\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"Path({str(argv_log)!r}).write_text('\\n'.join(sys.argv), encoding='utf-8')\n"
+        "base = Path(sys.argv[3])\n"
+        "private = base / 'zcode-runtime-prepared'\n"
+        "private.mkdir(parents=True, exist_ok=True)\n"
+        "personal = private / 'provider_config.json'\n"
+        "personal.write_text('{}', encoding='utf-8')\n"
+        "Path(sys.argv[4]).write_text(json.dumps({\n"
+        "    'family': 'bigmodel', 'plan': 'individual-coding-plan',\n"
+        "    'model': 'GLM-5.4', 'reasoning': 'high',\n"
+        "}), encoding='utf-8')\n"
+        "print(json.dumps({\n"
+        "    'directory': str(private),\n"
+        "    'personal': str(personal),\n"
+        "    'selection': {'plan': 'individual-coding-plan', 'model': 'GLM-5.4', 'reasoning': 'high'},\n"
+        f"    'catalog_path': {str(catalog)!r},\n"
+        "    'app_version': sys.argv[5],\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+    desktop.chmod(0o755)
+    monkeypatch.setenv("SNOW_FAKE_ZCODE_PROVIDER_FILE", str(catalog))
+    monkeypatch.delenv("SNOW_TASK_ID", raising=False)
+    task_dir = tmp_path / "task"
+    spec = AgentStartSpec(
+        cwd=tmp_path,
+        task_dir=task_dir,
+        prompt="ping",
+        env={},
+        selection=ModelSelection(model="GLM-5.4"),
+    )
+    proc = ZCodeAdapter().start(spec)
+    try:
+        assert proc.wait(timeout=10) == 0
+    finally:
+        if proc.poll() is None:
+            proc.wait(timeout=10)
+    logged = argv_log.read_text(encoding="utf-8")
+    assert logged.endswith("GLM-5.4") or "\nGLM-5.4" in logged
+    assert "GLM-5.4" in logged
