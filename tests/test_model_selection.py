@@ -373,8 +373,9 @@ def test_zcode_catalog_supports_other_start_plan_models_and_zai_team_coding_plan
     assert coding["provider"] == "account:zai-team-coding-plan"
     assert coding["label"] == "Coding Plan (Team)"
     assert [m["model"] for m in coding["models"]] == ["GLM-5.3", "GLM-5.3-Flash"]
-    assert parsed["default"]["plan"] == "start-plan"
-    assert parsed["default"]["model"] == "GLM-5.2"
+    assert all(item["policy"] == "deny" for item in start["models"])
+    assert parsed["default"]["plan"] == "team-coding-plan"
+    assert parsed["default"]["model"] == "GLM-5.3-Flash"
     assert parsed["default"]["status"] == "confirmed"
 
 
@@ -394,7 +395,7 @@ def test_zcode_catalog_falls_back_default_to_connected_coding_plan(start_status:
     assert [m["model"] for m in coding["models"]] == ["GLM-5.3", "GLM-5.3-Flash"]
     assert parsed["default"]["plan"] == "individual-coding-plan"
     assert parsed["default"]["provider"] == "account:bigmodel-individual-coding-plan"
-    assert parsed["default"]["model"] == "GLM-5.3"
+    assert parsed["default"]["model"] == "GLM-5.3-Flash"
     assert parsed["default"]["status"] == "confirmed"
 
 
@@ -419,7 +420,7 @@ def test_zcode_catalog_entitlement_unknown_never_shows_desktop_last_as_confirmed
         if sp_status == "query_failed":
             assert parsed["default"]["status"] == "confirmed"
             assert parsed["default"]["plan"] == "individual-coding-plan"
-            assert parsed["default"]["model"] == "GLM-5.3"
+            assert parsed["default"]["model"] == "GLM-5.3-Flash"
         else:
             assert parsed["default"]["status"] == "unknown"
             assert parsed["default"]["model"] is None
@@ -464,44 +465,62 @@ def test_zcode_catalog_does_not_treat_template_or_candidates_as_authorized() -> 
     assert parsed["default"]["model"] is None
 
 
-def test_zcode_coding_default_prefers_same_plan_desktop_then_catalog_order() -> None:
+def test_zcode_individual_policy_order_and_team_desktop_order() -> None:
     builtin = {
         "start_plan_models": ["candidate-only-model"],
-        "individual_coding_plan_models": ["catalog-alt-model", "GLM-5.3-Flash"],
-        "team_coding_plan_models": ["team-alt-model", "GLM-5.3-Flash"],
+        "individual_coding_plan_models": ["GLM-5.3", "GLM-5.4", "GLM-5.3-Flash"],
+        "team_coding_plan_models": ["GLM-5.4", "GLM-5.3", "GLM-5.3-Flash"],
         "template_models": ["template-only-model"],
     }
-    same = parse_zcode_catalog(
+    individual = parse_zcode_catalog(
         _zcode_snapshot(
             builtin=builtin,
             desktop_default={
                 "provider_id": "account:bigmodel-individual-coding-plan",
-                "model_id": "catalog-alt-model",
-                "reasoning": "max",
-            },
-            start_plan={"status": "no_entitlement", "models": [], "reason": "no_active_plan"},
-        )
-    )
-    assert same["default"]["plan"] == "individual-coding-plan"
-    assert same["default"]["model"] == "catalog-alt-model"
-    assert same["default"]["reasoning"] == "max"
-    assert "template-only-model" not in json.dumps(same)
-
-    mismatched = parse_zcode_catalog(
-        _zcode_snapshot(
-            builtin=builtin,
-            desktop_default={
-                "provider_id": "account:bigmodel-start-plan",
                 "model_id": "GLM-5.3-Flash",
                 "reasoning": "max",
             },
             start_plan={"status": "no_entitlement", "models": [], "reason": "no_active_plan"},
         )
     )
-    assert mismatched["default"]["model"] == "catalog-alt-model"
-    assert mismatched["default"]["reasoning"] == "high"
-    assert mismatched["providers"][0]["known_models"] == ["candidate-only-model"]
-    assert mismatched["default"]["plan"] != "start-plan"
+    assert individual["default"]["plan"] == "individual-coding-plan"
+    assert individual["default"]["model"] == "GLM-5.4"
+    assert individual["default"]["reasoning"] == "high"
+    denied = next(
+        item for item in individual["providers"][1]["models"] if item["model"] == "GLM-5.3"
+    )
+    assert denied["policy"] == "deny" and denied["allowed"] is False
+    assert individual["providers"][1]["allowed_models"] == ["GLM-5.4", "GLM-5.3-Flash"]
+    assert "template-only-model" not in json.dumps(individual)
+
+    team = parse_zcode_catalog(
+        _zcode_snapshot(
+            builtin=builtin,
+            connection={"kind": "team-coding-plan", "connected": True, "status": "connected"},
+            desktop_default={
+                "provider_id": "account:bigmodel-team-coding-plan",
+                "model_id": "GLM-5.3-Flash",
+                "reasoning": "max",
+            },
+            start_plan={"status": "no_entitlement", "models": [], "reason": "no_active_plan"},
+        )
+    )
+    assert team["default"]["model"] == "GLM-5.3-Flash"
+    assert team["default"]["reasoning"] == "max"
+    denied_desktop = parse_zcode_catalog(
+        _zcode_snapshot(
+            builtin=builtin,
+            connection={"kind": "team-coding-plan", "connected": True, "status": "connected"},
+            desktop_default={
+                "provider_id": "account:bigmodel-team-coding-plan",
+                "model_id": "GLM-5.3",
+                "reasoning": "max",
+            },
+            start_plan={"status": "no_entitlement", "models": [], "reason": "no_active_plan"},
+        )
+    )
+    assert denied_desktop["default"]["model"] == "GLM-5.4"
+    assert denied_desktop["default"]["reasoning"] == "high"
 
 
 def test_zcode_quota_exhausted_grant_is_not_the_default() -> None:
@@ -527,7 +546,7 @@ def test_zcode_quota_exhausted_grant_is_not_the_default() -> None:
     assert start["models"][0]["usable"] is False
     assert "4000" in start["availability_detail"]
     assert parsed["default"]["plan"] == "individual-coding-plan"
-    assert parsed["default"]["model"] == "GLM-5.3"
+    assert parsed["default"]["model"] == "GLM-5.3-Flash"
     assert parsed["default"]["status"] == "confirmed"
 
 

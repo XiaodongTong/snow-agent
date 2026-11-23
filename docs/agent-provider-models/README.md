@@ -2,7 +2,7 @@
 
 六个委派目标（Codex、OpenCode、Claude Code、Antigravity、ZCode、Cursor）的模型目录查询能力与单任务指定能力实测结论。调研日期 2026-11-19，实测环境为本机 macOS arm64（各目标版本见分篇），ZCode 部分沿用同日的选模调研。[ZCode 选模调研](../agent-delegation-research/model-selection.md)
 
-Snow 已按本结论交付对应产品能力：`snow-agent delegate models --agent AGENT` 返回下表规范化目录；`delegate submit` 接受 `--provider/--model/--reasoning/--fast`，未指定时保持目标 Agent 自己的当前模型（ZCode 始终由账号套餐固定选模，任务级指定选项不接受）。现行命令契约见 [CLI 使用指南](../cli-usage.md)。
+Snow 已按本结论交付对应产品能力：`snow-agent delegate models --agent AGENT` 返回下表规范化目录；`delegate submit` 接受 `--provider/--model/--reasoning/--fast`。Codex、OpenCode、Claude Code 与 Antigravity 在未指定时保持目标自己的当前模型。Cursor 与 ZCode 用版本化策略 `src/snow_agent/core/delegation_model_policy.json` 在执行端账号的可见型号里选择，不把原生当前值或新出现的目录项自动当成允许项。ZCode 不接受任务级选模选项。现行命令契约见 [CLI 使用指南](../cli-usage.md)。
 
 ## 查询表：能查到哪些可用组合
 
@@ -12,8 +12,8 @@ Snow 已按本结论交付对应产品能力：`snow-agent delegate models --age
 | OpenCode | `opencode models --verbose` 的 `providerID`，按 provider 分组 | 同命令，`provider/model` 复合 id | 每个模型的 `variants` 键即 `--variant` 取值 | 不支持 | models.dev 目录 + 凭据/自定义 provider 混合，随设备配置变化 | config `model`（本机未设，取已认证默认） |
 | Claude Code | 无供应商维度，由设备登录/中转配置决定 | 无头无目录；`--model` 收别名（fable/opus/sonnet/haiku）或全名透传 | `--effort` 固定档位 low/medium/high/xhigh/max（help 静态面） | 不支持（usage 里有 `speed` 字段，无 CLI 入口） | 不可枚举，实际生效模型由回执 `modelUsage` 记录 | settings env `ANTHROPIC_MODEL`（若设）或 CLI 当前选择 |
 | Antigravity | 无供应商维度（Google 登录） | `agy models` 全量 id 列表，思考强度内嵌在 id 后缀 | id 后缀（-low/-medium/-high/-xhigh/-max），或裸 `--effort` 与基础 id 原生组合 | 不支持 | `agy models` 即账号可用项 | 账号模型选择器，程序不可读 |
-| ZCode | 按 Start Plan / Coding Plan（Individual 或 Team）分组；账号族由登录决定（[zcode](zcode.md)） | Start Plan 只取实时 `model:` 授予并按生效目录归一；Coding Plan 取已连接套餐在生效目录中的规则，缺少规则时不用 API 模板 | `high`（原生 `session/create` 回执实证；选中桌面模型时沿用其档位） | 不支持 | 实时权益、套餐连接和目录候选分开；`known_models` 不是当前权益 | 与任务启动一致：Start Plan 仅在仍有可用授予时优先，否则用同一套餐的桌面模型或目录顺序 |
-| Cursor | 无供应商维度（账号侧路由） | `agent models` 全量扁平 id（284 个，含 auto） | id 后缀（low/medium/high/xhigh/max/none） | `-fast` 后缀 id；括号参数形式 `[fast=...]` 实测被本账号拒绝 | 列表即账号可用项 | `(current)` 标记的 id（查询时点可见，易变） |
+| ZCode | 按 Start Plan / Coding Plan（Individual 或 Team）分组；账号族由登录决定（[zcode](zcode.md)） | Start Plan 只取实时 `model:` 授予并按生效目录归一；Coding Plan 取已连接套餐在生效目录中的规则，缺少规则时不用 API 模板 | `high`（原生 `session/create` 回执实证；选中桌面模型时沿用其档位） | 不支持 | 实时权益、套餐连接和目录候选分开；`known_models` 不是当前权益。`native_models` 是账号可见项，`allowed_models` 是策略允许项 | 与任务启动一致：免费权益按策略顺序在当期授予中取 GLM-5.4、GLM-5.3-Flash；个人 Coding Plan 优先 GLM-5.4，否则 Flash；团队在去掉 GLM-5.3 后沿用桌面同套餐选择或目录顺序 |
+| Cursor | 无供应商维度（账号侧路由） | `agent models` 全量扁平 id（284 个，含 auto）。每行带 `policy`：`allow` / `explicit` / `deny` | id 后缀（low/medium/high/xhigh/max/none）。思考强度与 fast 分开判断，标准档可以用 high | `-fast` 后缀 id；括号参数形式 `[fast=...]` 实测被本账号拒绝。Composer 2.5 的 fast 为 deny，Grok 4.7 的 fast 为 explicit | 列表即账号可见项；`allowed` 才是可提交项 | 策略默认，与同一目录下的实际启动一致。保留合规的标准档当前值；fast 当前值降到同型号标准档；禁用、未知或 auto 时优先 Composer 2.5 标准档，再 Grok 4.7 标准档。`native_default` 保留 `(current)` |
 
 ## 指定表：能按任务指定哪些值
 
@@ -23,8 +23,8 @@ Snow 已按本结论交付对应产品能力：`snow-agent delegate models --age
 | OpenCode | `-m provider/model` 复合（必须成组），server log `llm.runtime selected` 实证 | 同左 | `--variant <key>`，仅 help 与目录佐证，本机凭据过期未复现真实生成 | 不支持 | `run -s <id>` 接受 `-m/--variant` | provider 不在目录时透传（可能是 config 自定义 provider）；原生错误形同为笼统 UnknownError |
 | Claude Code | 不接受 | `--model <别名或全名>`，回执 `modelUsage` 实证（别名经中转映射为实际模型） | `--effort <level>`，接受已验证，实际档位效果无法与账号侧区分 | 不接受 | `--resume` 轮同样附加（help 层面；真实续接未复测） | 目录不可枚举，值透传；`modelUsage` 是唯一生效证据 |
 | Antigravity | 不接受 | `--model <id>`，会话库 blob 记录所传 id 实证 | `--effort <level>`，原生组合成 `gemini-3.8-flash-low` 落库实证 | 不接受 | `--conversation` 轮同样附加 | 内嵌后缀 id 与 `--effort` 冲突时 Snow 拒绝（原生优先级未验证） |
-| ZCode | 不接受（任务级指定整体拒绝） | 不接受；适配器按账号套餐固定 | 不接受 | 不接受 | 任务自身 `zcode-model.json` 固定选择，各轮一致 | 默认逻辑保持不变，见 [model-selection](../agent-delegation-research/model-selection.md) |
-| Cursor | 不接受 | `--model <id>`，stream-json init 事件 `model` 字段实证 | 组合进 id 后缀（Snow 按 base+reasoning 组合并对目录校验） | `-fast` 后缀组合（Snow 组合）；`[fast=false]` 括号形式本账号拒绝 | `--resume` 轮同样附加 | 组合 id 不在目录时启动前拒绝；配额不足是账号态错误（非参数错误） |
+| ZCode | 不接受（任务级指定整体拒绝） | 不接受；适配器按策略和账号套餐固定 | 不接受 | 不接受 | 任务自身 `zcode-model.json` 固定仍合规的选择，各轮一致 | 固定项不再合规时失败，不改启动禁用型号。见 [model-selection](../agent-delegation-research/model-selection.md) |
+| Cursor | 不接受 | `--model <id>`，stream-json init 事件 `model` 字段实证 | 组合进 id 后缀（Snow 按 base+reasoning 组合并对目录校验）。high 可以留在标准档 | 仅 Grok 4.7 等策略标为 explicit 的型号，且必须是本任务显式请求并被账号目录列出。原生当前值不能授权 fast | `--resume` 轮使用已固定且仍合规的 id | 未指定时也传明确的 `--model`。Composer 2.5 Fast、Grok 4.5/4.6、auto 和未批准型号在提交时拒绝。组合 id 不在目录时启动前拒绝 |
 
 ## Snow 侧规范化目录
 

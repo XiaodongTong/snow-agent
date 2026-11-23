@@ -1348,7 +1348,7 @@ PYFAKE_CURSOR_SHIM = '''\
 # ---- cursor agent CLI contract shim --------------------------------------------
 #
 # Real target: `cursor-agent [--resume <id>] --print --output-format stream-json
-# --force --trust --workspace <cwd> --add-dir <task-dir> <prompt>`
+# --force --trust --model <id> --workspace <cwd> --add-dir <task-dir> <prompt>`
 # (--print is a boolean; --resume precedes --print; the prompt is a positional
 # argv value).
 
@@ -1407,6 +1407,19 @@ def handle_probe(argv):
         return True
     if head == "models":
         listing = probe.get("catalog_models")
+        if listing is None:
+            sys.stdout.write(
+                "Available models\\n\\n"
+                "auto - Auto (current)\\n"
+                "grok-4.5-low - Grok 4.5 Low\\n"
+                "grok-4.6-high - Grok 4.6 High\\n"
+                "composer-2.5-fast - Composer 2.5 Fast\\n"
+                "composer-2.5 - Composer 2.5\\n"
+                "grok-4.7-high-fast - Grok 4.7 High Fast\\n"
+                "grok-4.7-high - Grok 4.7 High\\n"
+                "Tip: use --model <id> to switch.\\n"
+            )
+            return True
         if not isinstance(listing, list):
             sys.stderr.write("no fake cursor catalog\\n")
             sys.exit(1)
@@ -1448,8 +1461,14 @@ def agent_fail(message):
 
 
 def emit_start(sid):
+    model = "fake-cursor"
+    argv = sys.argv[1:]
+    if "--model" in argv:
+        index = argv.index("--model")
+        if index + 1 < len(argv):
+            model = argv[index + 1]
     out({"type": "system", "subtype": "init", "session_id": sid,
-         "cwd": os.getcwd(), "model": "fake-cursor",
+         "cwd": os.getcwd(), "model": model,
          "permissionMode": "default", "apiKeySource": "login"})
 
 

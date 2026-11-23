@@ -82,8 +82,9 @@ DELEGATE_SUBMIT = _leaf(
             "--model",
             "MODEL",
             "Model id exactly as 'delegate models --agent AGENT' lists it"
-            " (opencode takes provider/model). Omit to keep the agent's own"
-            " current model.",
+            " (opencode takes provider/model). Omit to keep that agent's current"
+            " model. Cursor instead launches a policy-approved standard model,"
+            " and ZCode pins from the account plan.",
         ),
         _value(
             "--reasoning",
@@ -93,7 +94,9 @@ DELEGATE_SUBMIT = _leaf(
         ),
         _flag(
             "--fast",
-            "Request the fast speed tier where offered (codex, cursor); defaults to false.",
+            "Request the fast speed tier where offered. Codex accepts it."
+            " Cursor accepts it only for a policy-explicit model such as"
+            " Grok 4.7, and only on this task. Defaults to false.",
         ),
     ),
     examples=(
@@ -158,6 +161,12 @@ DELEGATE_SUBMIT = _leaf(
             "model_option_unsupported",
             "The target has no provider dimension or fast tier for the given option.",
         ),
+        (
+            "model_policy_rejected",
+            "The model or tier is outside the delegation policy. The error lists"
+            " alternatives. Cursor fast on Composer 2.5, Grok 4.5, Grok 4.6 and"
+            " unapproved ids are rejected at submit.",
+        ),
     ),
     side_effects=(
         "Persists the task on the execution device. coding then starts a"
@@ -202,13 +211,13 @@ DELEGATE_MODELS = _leaf(
         " whether the fast speed tier exists. The result is account-scoped --"
         " it reflects what the logged-in account can see at query time."
         " claude-code publishes no headless catalog (static --model/--effort"
-        " surface only). zcode groups its catalog by Start Plan (resolved"
-        " from live account balance entitlements) and Coding Plan (resolved"
-        " from the connected Individual/Team plan and the effective catalog)"
-        " with source, availability and Snow's automatic default rule; zcode"
-        " still pins models automatically per task and rejects task-level"
-        " selection options. For targets that accept task-level selection,"
-        " use the returned ids verbatim in 'delegate submit'."
+        " surface only). zcode groups its catalog by Start Plan (live grants)"
+        " and Coding Plan (connected plan plus the effective catalog). Cursor"
+        " and zcode rows carry policy allow/deny/explicit marks. native rows,"
+        " allowed_models and default are distinct; default is the id a new"
+        " task launches. zcode still rejects task-level selection options."
+        " For targets that accept task-level selection, use an allowed id"
+        " from the catalog in 'delegate submit'."
     ),
     options=(
         _value(
@@ -231,7 +240,9 @@ DELEGATE_MODELS = _leaf(
         " the resolved or recommended default; --json: {schema_version, ok,"
         " catalog:{agent, source, source_command, provider_mode,"
         " fast_supported, providers:[{provider, models:[{model, reasoning,"
-        " default_reasoning, fast}], ...}], default, notes}}."
+        " default_reasoning, fast, policy?, allowed?}]}], default, notes}}."
+        " Cursor also returns native_default and policy_version. ZCode also"
+        " returns native_models, allowed_models and policy_version."
     ),
     errors=(
         ("unknown_agent", "The agent is not a delivered delegation target."),

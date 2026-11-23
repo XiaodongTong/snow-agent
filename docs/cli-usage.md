@@ -119,10 +119,10 @@ snow-agent delegate targets  # 列出当前设备可用的委派目标
 | `opencode` | 已安装且版本在基线（1.18.x/1.19.x）、已存储登录凭据 | 无凭据会静默落到匿名免费模型，故探测明确拦截；启动显式传 `--auto` 自动批准 ask（与人用全权限一致，不依赖配置白名单）；模型由登录凭据自动选择 |
 | `claude-code` | 已安装且版本在基线（2.1.204/2.1.269）、`claude auth status` 已登录 | 鉴权复用本机 `claude` 配置的登录态；以显式 `--permission-mode bypassPermissions` 全放行执行 |
 | `antigravity` | 已安装且版本 ≥1.5.3、`agy` 有可用凭据 | 以 `--dangerously-skip-permissions` 全放行执行 |
-| `zcode` | ZCode Desktop 内置 CLI（探针仍只接受 0.17.x；Desktop 4.0 捆绑的 0.18.0 尚未完成委派验收）、`node` 运行时、桌面账号凭据及已连接的 Coding Plan；使用任务独立配置的最小 ping 通过 | 仅当实时余额确认 Start Plan 可用时优先该套餐，否则使用已连接的 Coding Plan；不回退到 OpenAI/MiniMax。目录取当前版本的生效缓存，缺失时用安装包。模型与思考强度随任务固定，不改共享默认项。需要完整 macOS Desktop 安装；非标准 CLI 位置用 `SNOW_ZCODE_CJS_PATH` 指定，但须保留对应 Desktop 资源目录。ping 消耗一次最小模型调用 |
-| `cursor` | Cursor Agent CLI（`cursor-agent`/`agent`，版本 ≥2026.11.13，经 `about`/`--version` 指纹）、`agent status --format json` 已登录或环境变量 `CURSOR_API_KEY` 非空 | 无头 `--print --output-format stream-json --force --trust` 全放行；`--workspace` 指向项目、`--add-dir` 注入任务目录；优先解析 `cursor-agent` 或 `SNOW_CURSOR_AGENT_PATH`（避免 PATH 上其它名为 `agent` 的程序）；不调用 `create-chat`（验证版本上会挂起） |
+| `zcode` | ZCode Desktop 内置 CLI（探针仍只接受 0.17.x；Desktop 4.0 捆绑的 0.18.0 尚未完成委派验收）、`node` 运行时、桌面账号凭据及已连接的 Coding Plan；使用任务独立配置的最小 ping 通过 | 按策略使用实时 Start Plan 的合规授予，否则使用已连接 Coding Plan 的合规型号；GLM-5.3 精确禁用，不回退到 OpenAI/MiniMax。目录取当前版本的生效缓存，缺失时用安装包。模型与思考强度随任务固定，不改共享默认项。需要完整 macOS Desktop 安装；非标准 CLI 位置用 `SNOW_ZCODE_CJS_PATH` 指定，但须保留对应 Desktop 资源目录。ping 消耗一次最小模型调用 |
+| `cursor` | Cursor Agent CLI（`cursor-agent`/`agent`，版本 ≥2026.11.13，经 `about`/`--version` 指纹）、`agent status --format json` 已登录或环境变量 `CURSOR_API_KEY` 非空 | 无头 `--print --output-format stream-json --force --trust` 全放行，并带策略选出的 `--model`；`--workspace` 指向项目、`--add-dir` 注入任务目录；优先解析 `cursor-agent` 或 `SNOW_CURSOR_AGENT_PATH`（避免 PATH 上其它名为 `agent` 的程序）；不调用 `create-chat`（验证版本上会挂起） |
 
-ZCode 使用实时 Start Plan 余额接口判断免费模型，不用 `coding-plan-cache.json` 决定可用性，也不按固定夜间时段推断。授权模型只来自有效套餐的 `model:` capabilities，并按生效目录做大小写无关归一；目录里有而余额没授予的 ID 不会进入实时列表，显示名只用于呈现。余额记录里的 `remaining_units` 若明确为 0，则该授予当前不可用，并可用 `expires_at` 表示刷新时点。Start Plan 仅在仍有可用授予时优先（已授予 `GLM-5.3-Flash` 时优先它，否则取第一个可用授予）；无权益、过期、额度耗尽或查询失败时，已登录账号回退到已连接的 Individual 或 Team Coding Plan。Coding Plan 优先使用同一账号族、同一套餐且存在于当前目录中的桌面模型，否则按目录顺序，不把某个模型 ID 写死为回退。两种套餐都不可用时返回可恢复的 `agent_account_unavailable`。账号不可读时目录状态为未知，不把候选模型当成已确认默认。`delegate targets` 的 ping 详情与 `task show` 标出套餐（`plan=`）、源供应商、模型、思考强度及 Start Plan 状态。`delegate models --agent zcode`（含 `--json`）复用同一只读查询，按 Start Plan 与 Coding Plan 分组；`known_models` 是目录候选而不是当前权益，文本里标为 candidates。生效目录位于 `~/.zcode/v2/runtime/provider/<platform>/<Desktop 版本>/endpoint-<origin 哈希>/zcode-builtin.json`，缺失、损坏或 revision 不高于安装包时回退安装包并标注 `effective` / `bundled` / `override`。`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` 显式覆盖优先。查询不启动会话、不扣配额、不写任务配置。思考强度在选中桌面模型时沿用该选择，否则缺省 `high`。`delegate targets` 仍以 CLI 0.17.x 为验收基线；Desktop 4.0 捆绑的 0.18.0 可以查询 4.0 目录，但在完成兼容验收前探针会拒绝该 CLI。运行中额度失败按 `agent_failed` 阻塞，不自动换供应商重做代码。
+ZCode 使用实时 Start Plan 余额接口判断免费模型，不用 `coding-plan-cache.json` 决定可用性，也不按固定夜间时段推断。授权模型只来自有效套餐的 `model:` capabilities，并按生效目录做大小写无关归一；目录里有而余额没授予的 ID 不会进入实时列表，显示名只用于呈现。余额记录里的 `remaining_units` 若明确为 0，则该授予当前不可用，并可用 `expires_at` 表示刷新时点。Start Plan 仅在实时授予里有策略排名型号时优先，顺序为 GLM-5.4、GLM-5.3-Flash。无合规授予、无权益、过期、额度耗尽或查询失败时，已登录账号回退到已连接的 Coding Plan：个人套餐优先 GLM-5.4，否则 GLM-5.3-Flash；团队套餐去掉 GLM-5.3 后使用同一套餐的桌面模型，否则按目录顺序。只剩不合规型号时返回 `no_compliant_model`，不启动该型号。两种套餐都不可用时返回可恢复的 `agent_account_unavailable`。账号不可读时目录状态为未知，不把候选模型当成已确认默认。`delegate targets` 的 ping 详情与 `task show` 标出套餐（`plan=`）、源供应商、模型、思考强度及 Start Plan 状态。`delegate models --agent zcode`（含 `--json`）复用同一只读查询，按 Start Plan 与 Coding Plan 分组；`known_models` 是目录候选而不是当前权益，文本里标为 candidates。生效目录位于 `~/.zcode/v2/runtime/provider/<platform>/<Desktop 版本>/endpoint-<origin 哈希>/zcode-builtin.json`，缺失、损坏或 revision 不高于安装包时回退安装包并标注 `effective` / `bundled` / `override`。`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` 显式覆盖优先。查询不启动会话、不扣配额、不写任务配置。思考强度在选中桌面模型时沿用该选择，否则缺省 `high`。`delegate targets` 仍以 CLI 0.17.x 为验收基线；Desktop 4.0 捆绑的 0.18.0 可以查询 4.0 目录，但在完成兼容验收前探针会拒绝该 CLI。运行中额度失败按 `agent_failed` 阻塞，不自动换供应商重做代码。
 
 实现、补报及提交续接保持同一任务选择；已固定的 Start Plan 后续不可用时明确失败，不悄悄切换套餐。旧任务没有任务选模记录时拒绝直接续接，须先核查残留改动再提交新任务。每轮请求凭据只写入权限受限的临时配置，进程正常结束或取消后清理；中断 Worker 的残留配置在下一次启动该任务时清理，同时在轮次记录中保存非敏感的凭据到期时间（`credential_expires_at`）供诊断。Start Plan 的请求材料由账号 JWT（`Authorization` 头）与满足 CLI 客户端签名的项目令牌（`access.apiKey`）组成，无头轮次注入 Desktop 包版本号（`ZCODE_APP_VERSION`）满足网关官方客户端校验。共享账号默认项不变，项目令牌的正常刷新由 ZCode 原生客户端处理；若单轮执行中途遇到网关凭据过期（`1003 / Authorization Token已过期`，含 preflight 既有改动提交、coding 实现与提交及 free 流程），Snow 自动重新解析新凭据并原地续接原会话（已持久化会话用 `--resume`，未取得会话标识时用 `--continue`），不消耗执行失败重试预算，允许长任务跨越多次凭据寿命；若新凭据起跑后连续快速以同类过期失败终止，则停止自动恢复并转入 `paused`（`credential_expired`）释放队列，待核查登录或时钟后人工 `task resume`。
 
@@ -150,7 +150,7 @@ snow-agent delegate models --agent codex
 snow-agent delegate submit --cwd /workspace/repo --agent codex \
   --model gpt-6.1-sol --reasoning high --title '新增功能 B' --file ./plans/B.md
 
-# OpenCode 的模型带供应商前缀；Cursor 支持 fast 档
+# OpenCode 的模型带供应商前缀；Cursor 仅对策略允许的型号显式请求 fast
 snow-agent delegate submit --cwd /workspace/repo --agent opencode \
   --model opencode-go/glm-5.3 --reasoning low --title '校验分库路由' --task '...'
 snow-agent delegate submit --cwd /workspace/repo --agent cursor \
@@ -175,7 +175,7 @@ snow-agent delegate submit --host main --cwd /workspace/repo --agent codex \
 #### 模型选模（--provider / --model / --reasoning / --fast）
 
 - `snow-agent delegate models --agent AGENT [--host HOST]` 返回该目标在执行设备上的规范化目录（供应商分组、模型 id、每个模型的思考强度档位、fast 支持与账号默认值），模型 id 以目录列出的原样值传入 `--model`。查询失败以 `agent_catalog_unavailable` / `agent_binary_missing` 结构化报错。
-- 四个选项全部省略时，目标 Agent 沿用它自己的当前模型（通常即用户上次选择的模型）；ZCode 例外，始终由账号套餐逐任务固定，不接受任务级选模选项（传了返回 `model_selection_unsupported`）。
+- 四个选项全部省略时，Codex、OpenCode、Claude Code 和 Antigravity 沿用自己的当前模型。Cursor 改为启动策略允许的标准档，并把该选择写入任务的 `model-selection.json`，续接和重试继续使用它。ZCode 不接受任务级选模选项（传了返回 `model_selection_unsupported`），由策略和账号套餐逐任务固定。
 - 逐目标参数映射与差异：
 
 | 目标 | provider | model | reasoning | fast |
@@ -184,10 +184,10 @@ snow-agent delegate submit --host main --cwd /workspace/repo --agent codex \
 | `opencode` | 必须成组：`--provider X --model Y` 等价 `--model X/Y` | `provider/model` | `--variant` 档位 | 不支持 |
 | `claude-code` | 不接受 | 别名或全名透传 | `--effort` 档位 | 不支持 |
 | `antigravity` | 不接受 | 目录 id（可带强度后缀） | 基础 id 时传 `--effort`；后缀 id 再传不同档位会被拒绝 | 不支持 |
-| `cursor` | 不接受 | 基础 id | 与 `--fast` 组合成目录 id（如 `grok-4.7-high-fast`）；组合结果不在目录启动前拒绝 | 支持（`-fast` 后缀） |
+| `cursor` | 不接受 | 已批准的基础 id。未指定时由策略选择标准档 | 与 fast 分开判断；high 可以用于标准档。组合成目录 id（如 `grok-4.7-high`） | 仅显式请求且策略允许的型号（Grok 4.7）；Composer 2.5 Fast 在提交时拒绝 |
 | `zcode` | 整体不接受 | 整体不接受 | 整体不接受 | 整体不接受 |
 
-- 指定的选模随任务持久化（`task show` 与 `task list` 的 `model_selection_request`；列表在 agent 名后显示模型与思考强度），实现、补报与提交续接各轮一致；目录可读的目标在轮启动前校验，未知模型/档位以 `agent_model_invalid` 停止并给出 `delegate models` 指引，不会烧一轮模型调用才发现。
+- 指定的选模随任务持久化（`task show` 与 `task list` 的 `model_selection_request`；列表在 agent 名后显示模型与思考强度）。Cursor 未指定时，首次启动写入策略选出的标准档，之后各轮复用。实现、补报与提交续接使用已固定且仍合规的选择；该选择被策略拒绝、或目录里已经没有时，以 `model_policy_rejected` 或 `agent_model_invalid` 停止并给出替代项，不会改由原生默认值代选。显式的 Composer 2.5 Fast、Grok 4.5、Grok 4.6、auto 和其他未批准型号在提交时返回 `model_policy_rejected`。
 - 执行端 daemon 需升级到支持选模的版本并重启后，任务级选模才生效；旧 daemon 会忽略选模参数，客户端按提交回执缺字段检测并报 `executor_model_selection_unsupported`（附取消与升级指引）。
 - Claude Code 无头无目录（`delegate models` 标注 `static-help`），选模值透传，实际生效模型看轮次回执的 `modelUsage`。
 

@@ -77,7 +77,7 @@ agent --resume "$SESSION_ID" --print --output-format stream-json --force --trust
 | 接口 | Cursor 映射 |
 | --- | --- |
 | probe | 解析二进制（`SNOW_CURSOR_AGENT_PATH` → `cursor-agent` → 指纹通过的 `agent`）→ `about`/`--version` 基线 ≥2026.11.13 → `status --format json` 或 `CURSOR_API_KEY` |
-| start | `cursor-agent --print --output-format stream-json --force --trust --workspace <cwd> --add-dir <task_dir> <prompt>`（prompt 走 argv 位置参数） |
+| start | `cursor-agent --print --output-format stream-json --force --trust --model <策略标准档> --workspace <cwd> --add-dir <task_dir> <prompt>`（prompt 走 argv 位置参数；`--model` 由委派策略选出，不省略） |
 | observe | 解析 NDJSON：`system/init` 与 `result` 上的 `session_id`；进程退出为轮次终态 |
 | resume | 同上并加 `--resume <session_id>` |
 | cancel | SIGTERM → SIGKILL（进程组） |

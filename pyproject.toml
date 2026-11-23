@@ -61,6 +61,7 @@ snow_agent = [
     "skills/builtin/*/references/*",
     "adapters/*.mjs",
     "core/*.yaml",
+    "core/*.json",
 ]
 
 [tool.pytest.ini_options]

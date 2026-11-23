@@ -3,7 +3,8 @@
 Launch contract (research-verified on 2026.11.13-eacade1,
 docs/agent-delegation-research/cursor.md):
 ``cursor-agent --print --output-format stream-json --force --trust
---workspace <project> --add-dir <task-dir> <prompt>`` with the prompt as a
+--model <policy id> --workspace <project> --add-dir <task-dir> <prompt>``
+with the prompt as a
 positional argv value (``--print``/``-p`` is a boolean flag, unlike
 Antigravity's ``-p <prompt>``). The first ``system/init`` stream-json event
 carries ``session_id``; resume prepends ``--resume <chatId>``. Do **not** call
@@ -32,8 +33,8 @@ from ..core.agent_adapters import (
     run_probe,
 )
 from ..core.errors import SnowError
-from ..core.model_catalog import parse_cursor_catalog, split_flat_model_id
-from ..core.model_selection import ModelSelection
+from ..core.model_catalog import parse_cursor_catalog
+from ..core.model_selection import ModelSelection, write_selection
 from ._process import JsonlProcess, spawn_jsonl_agent
 
 AGENT_NAME = "cursor"
@@ -198,27 +199,65 @@ def composed_model_id(selection: ModelSelection) -> str:
     with a known effort suffix passes through verbatim, and composing on top
     of it is rejected instead of guessing the native precedence.
     """
-    model = selection.model or ""
-    base, effort, fast = split_flat_model_id(model) if model else ("", None, False)
-    if effort:
-        conflict = []
-        if selection.reasoning and selection.reasoning != effort:
-            conflict.append(f"reasoning {selection.reasoning!r}")
-        if selection.fast and not fast:
-            conflict.append("--fast")
-        if conflict:
-            raise _invalid(
-                selection,
-                f"model {model!r} already pins {' and '.join(conflict)}; pass"
-                f" the base id {base!r} without the suffix instead",
-            )
-        return model
-    composed = model
-    if selection.reasoning:
-        composed = f"{composed}-{selection.reasoning}"
-    if selection.fast:
-        composed = f"{composed}-fast"
-    return composed
+    from ..core.delegation_model_policy import compose_cursor_model_id
+
+    try:
+        return compose_cursor_model_id(
+            selection.model or "", selection.reasoning, selection.fast
+        )
+    except SnowError as err:
+        raise _invalid(selection, err.message) from err
+
+
+def launch_model_args(selection: ModelSelection, task_dir: Path) -> list[str]:
+    """``--model`` for the policy choice. Never omits the flag.
+
+    An empty request is resolved from the account catalog and written into
+    ``model-selection.json`` so later rounds keep that standard id. An
+    explicit or already pinned id is rechecked and not replaced.
+    """
+    from ..core.delegation_model_policy import (
+        decide_cursor_auto,
+        decide_cursor_explicit,
+        structural_cursor,
+    )
+
+    if selection.model:
+        composed = composed_model_id(selection)
+        structural = structural_cursor(composed)
+        if not structural.ok:
+            raise structural.as_error()
+        try:
+            data = catalog()
+        except SnowError:
+            if structural.fast:
+                raise SnowError(
+                    "agent_catalog_unavailable",
+                    "Cursor fast tier needs the account catalog to confirm"
+                    " support; Snow will not launch it while the catalog is unread.",
+                    next_steps=(
+                        "Run 'snow-agent delegate models --agent cursor' once"
+                        " the account catalog is readable.",
+                    ),
+                ) from None
+            return ["--model", composed]
+        ids = [entry["model"] for entry in data["providers"][0]["models"]]
+        decision = decide_cursor_explicit(composed, ids)
+    else:
+        if selection.reasoning or selection.fast:
+            composed_model_id(selection)
+        data = catalog()
+        ids = [entry["model"] for entry in data["providers"][0]["models"]]
+        native_default = data.get("native_default")
+        native = native_default.get("model") if isinstance(native_default, dict) else None
+        if not isinstance(native, str):
+            native = None
+        decision = decide_cursor_auto(native, ids)
+        if decision.ok and decision.model:
+            write_selection(task_dir, ModelSelection(model=decision.model))
+    if not decision.ok or not decision.model:
+        raise decision.as_error()
+    return ["--model", decision.model]
 
 
 def validate_selection(selection: ModelSelection) -> None:
@@ -342,7 +381,6 @@ class CursorAdapter:
     def _argv(self, spec: AgentStartSpec, *, session_id: str | None = None) -> list[str]:
         binary = self._resolve_binary()
         selection = spec.selection or ModelSelection()
-        validate_selection(selection)
         # --resume before the positional prompt so parsers never treat the chat
         # id as prompt text; --print is a boolean flag (prompt is positional).
         argv = [binary]
@@ -350,7 +388,7 @@ class CursorAdapter:
             argv += ["--resume", session_id]
         argv += [
             *_BASE_FLAGS,
-            *selection_args(selection),
+            *launch_model_args(selection, spec.task_dir),
             "--workspace",
             str(spec.cwd),
             "--add-dir",

@@ -1,13 +1,10 @@
 """Per-task provider / model / reasoning selection for delegation targets.
 
 A selection is what the caller may pin for one delegated task. Every field is
-optional: an omitted field keeps the target's own default behaviour (the
-model the user last selected in the native agent; ZCode additionally pins a
-task model from its account plans, which stays untouched). The selection is
-validated structurally at submission, persisted as ``model-selection.json``
-in the task directory and applied by the adapter on every agent round;
-adapter-side catalog checks decide whether the concrete value exists on the
-execution device.
+optional. Cursor and ZCode then resolve a model from the versioned delegation
+policy and the execution account; other targets keep their own current model.
+The selection is validated at submission, persisted as ``model-selection.json``
+in the task directory and applied by the adapter on every agent round.
 """
 
 from __future__ import annotations
@@ -155,6 +152,10 @@ def validate_for_agent(agent: str, selection: ModelSelection) -> None:
                 " --agent cursor'.",
             ),
         )
+    if agent == "cursor" and selection.model:
+        from .delegation_model_policy import reject_cursor_submission
+
+        reject_cursor_submission(selection)
 
 
 def write_selection(task_dir: Path, selection: ModelSelection) -> None:
