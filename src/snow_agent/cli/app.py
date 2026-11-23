@@ -450,13 +450,15 @@ def _render_model_catalog(catalog: dict) -> str:
                 row += f"  reasoning: {entry['default_reasoning']} (only level)"
             if entry.get("fast"):
                 row += "  [fast]"
+            if entry.get("usable") is False:
+                row += "  [quota exhausted]"
             lines.append(row)
         if not group_models and has_plan_meta:
             detail = group.get("availability_detail")
             lines.append(f"  (no entitled models — {detail})" if detail else "  (no models)")
             known = group.get("known_models") or []
             if known:
-                lines.append(f"  known catalog: {', '.join(str(m) for m in known)}")
+                lines.append(f"  candidates: {', '.join(str(m) for m in known)}")
     default = catalog.get("default")
     if default:
         bits = []

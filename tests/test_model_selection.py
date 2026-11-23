@@ -415,14 +415,15 @@ def test_zcode_catalog_entitlement_unknown_never_shows_desktop_last_as_confirmed
         assert start["models"] == []
         assert start["known_models"] == ["GLM-5.3-Flash", "GLM-5.2", "GLM-5-Turbo"]
         assert [m["model"] for m in coding["models"]] == ["GLM-5.3", "GLM-5.3-Flash"]
-        assert parsed["default"]["status"] == "recommended"
-        assert parsed["default"]["plan"] == "start-plan"
-        assert parsed["default"]["model"] == "GLM-5.3-Flash"
-        assert parsed["default"]["availability"] == sp_status
+        assert "fallback" not in parsed["default"]
         if sp_status == "query_failed":
-            assert parsed["default"]["fallback"]["plan"] == "individual-coding-plan"
+            assert parsed["default"]["status"] == "confirmed"
+            assert parsed["default"]["plan"] == "individual-coding-plan"
+            assert parsed["default"]["model"] == "GLM-5.3"
         else:
-            assert "fallback" not in parsed["default"]
+            assert parsed["default"]["status"] == "unknown"
+            assert parsed["default"]["model"] is None
+            assert parsed["default"]["availability"] == sp_status
 
 
 def test_zcode_catalog_connection_missing_still_shows_known_models() -> None:
@@ -434,9 +435,100 @@ def test_zcode_catalog_connection_missing_still_shows_known_models() -> None:
     )
     _, coding = parsed["providers"]
     assert coding["availability"] == "connection_missing"
-    assert [m["model"] for m in coding["models"]] == ["GLM-5.3", "GLM-5.3-Flash"]
+    assert coding["models"] == []
+    assert coding["known_models"] == ["GLM-5.3", "GLM-5.3-Flash"]
     assert parsed["default"]["status"] == "unavailable"
+    assert parsed["default"]["model"] is None
     assert parsed["default"]["availability"] == "no_usable_plan"
+
+
+def test_zcode_catalog_does_not_treat_template_or_candidates_as_authorized() -> None:
+    parsed = parse_zcode_catalog(
+        _zcode_snapshot(
+            builtin={
+                "start_plan_models": ["candidate-only-model"],
+                "individual_coding_plan_models": [],
+                "team_coding_plan_models": ["team-alt-model"],
+                "template_models": ["template-only-model"],
+            },
+            start_plan={"status": "no_entitlement", "models": [], "reason": "no_active_plan"},
+        )
+    )
+    start, coding = parsed["providers"]
+    assert start["models"] == []
+    assert start["known_models"] == ["candidate-only-model"]
+    assert coding["models"] == []
+    assert coding["known_models"] == []
+    assert "template-only-model" not in json.dumps(parsed)
+    assert parsed["default"]["status"] == "unavailable"
+    assert parsed["default"]["model"] is None
+
+
+def test_zcode_coding_default_prefers_same_plan_desktop_then_catalog_order() -> None:
+    builtin = {
+        "start_plan_models": ["candidate-only-model"],
+        "individual_coding_plan_models": ["catalog-alt-model", "GLM-5.3-Flash"],
+        "team_coding_plan_models": ["team-alt-model", "GLM-5.3-Flash"],
+        "template_models": ["template-only-model"],
+    }
+    same = parse_zcode_catalog(
+        _zcode_snapshot(
+            builtin=builtin,
+            desktop_default={
+                "provider_id": "account:bigmodel-individual-coding-plan",
+                "model_id": "catalog-alt-model",
+                "reasoning": "max",
+            },
+            start_plan={"status": "no_entitlement", "models": [], "reason": "no_active_plan"},
+        )
+    )
+    assert same["default"]["plan"] == "individual-coding-plan"
+    assert same["default"]["model"] == "catalog-alt-model"
+    assert same["default"]["reasoning"] == "max"
+    assert "template-only-model" not in json.dumps(same)
+
+    mismatched = parse_zcode_catalog(
+        _zcode_snapshot(
+            builtin=builtin,
+            desktop_default={
+                "provider_id": "account:bigmodel-start-plan",
+                "model_id": "GLM-5.3-Flash",
+                "reasoning": "max",
+            },
+            start_plan={"status": "no_entitlement", "models": [], "reason": "no_active_plan"},
+        )
+    )
+    assert mismatched["default"]["model"] == "catalog-alt-model"
+    assert mismatched["default"]["reasoning"] == "high"
+    assert mismatched["providers"][0]["known_models"] == ["candidate-only-model"]
+    assert mismatched["default"]["plan"] != "start-plan"
+
+
+def test_zcode_quota_exhausted_grant_is_not_the_default() -> None:
+    parsed = parse_zcode_catalog(
+        _zcode_snapshot(
+            desktop_default={
+                "provider_id": "account:bigmodel-individual-coding-plan",
+                "model_id": "GLM-5.3",
+                "reasoning": "high",
+            },
+            start_plan={
+                "status": "quota_exhausted",
+                "models": ["GLM-5.3-Flash"],
+                "usable_models": [],
+                "reason": "quota_exhausted",
+                "quota_refreshes_at": 4000,
+            },
+        )
+    )
+    start = parsed["providers"][0]
+    assert start["availability"] == "quota_exhausted"
+    assert start["models"][0]["model"] == "GLM-5.3-Flash"
+    assert start["models"][0]["usable"] is False
+    assert "4000" in start["availability_detail"]
+    assert parsed["default"]["plan"] == "individual-coding-plan"
+    assert parsed["default"]["model"] == "GLM-5.3"
+    assert parsed["default"]["status"] == "confirmed"
 
 
 def test_zcode_catalog_empty_fallback_remains_structured() -> None:
@@ -445,7 +537,8 @@ def test_zcode_catalog_empty_fallback_remains_structured() -> None:
     assert parsed["source"] == "builtin-catalog"
     assert parsed["fast_supported"] is False
     assert len(parsed["providers"]) == 2
-    assert parsed["default"]["status"] == "recommended"
+    assert parsed["default"]["status"] == "unknown"
+    assert parsed["default"]["model"] is None
 
 
 # ---- flat id decomposition ------------------------------------------------------------

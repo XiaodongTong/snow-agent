@@ -207,19 +207,108 @@ def test_catalog_falls_back_to_known_builtin_catalog_when_desktop_runtime_missin
     assert coding_group["label"] == "Coding Plan (Team)"
     assert coding_group["availability"] == "account_unavailable"
     assert [m["model"] for m in coding_group["models"]] == ["GLM-5.3", "GLM-5.3-Flash"]
-    assert result["default"]["status"] == "recommended"
-    assert result["default"]["plan"] == "start-plan"
-    assert result["default"]["model"] == "GLM-5.3-Flash"
+    assert result["default"]["status"] == "unknown"
+    assert result["default"]["model"] is None
+    assert result["builtin_catalog"]["source"] == "bundled"
     assert "org-1" not in json.dumps(result)
     assert "proj-1" not in json.dumps(result)
+
+
+def test_python_fallback_reads_effective_catalog_and_keeps_override(
+    fake_zcode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Desktop-runtime fallback uses the same versioned cache contract as the runtime."""
+    import hashlib
+    import json
+
+    from snow_agent.adapters.zcode import BUILTIN_PROVIDER_ENV, catalog
+
+    cjs = Path(os.environ["SNOW_ZCODE_CJS_PATH"])
+    desktop_bin = cjs.resolve().parent.parent.parent / "MacOS" / "ZCode"
+    desktop_bin.unlink()
+    home = tmp_path / "home"
+    state = home / ".zcode" / "v2"
+    state.mkdir(parents=True)
+    (state / "setting.json").write_text(
+        json.dumps(
+            {
+                "providerFamilyDomain": "bigmodel",
+                "providerFamilyConnectionSelections": {
+                    "bigmodel": {"kind": "individual-coding-plan"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (state / "provider_config.json").write_text(
+        json.dumps(
+            {
+                "config": {
+                    "defaultModelSelection": {
+                        "providerId": "account:bigmodel-individual-coding-plan",
+                        "modelId": "Catalog-Alt-Model",
+                        "options": {"reasoningLevel": "max"},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ZCODE_DATA_BASE_DIR", str(home))
+    monkeypatch.setenv("ZCODE_TEST_CLIENT_CONFIG_PLATFORM", "darwin-test")
+    digest = hashlib.sha256(b"https://zcode.z.ai").hexdigest()[:32]
+    cache = (
+        state / "runtime/provider/darwin-test/3.18.2" / f"endpoint-{digest}" / "zcode-builtin.json"
+    )
+    decoy = state / "runtime/provider/darwin-test/9.9.9" / f"endpoint-{digest}" / "zcode-builtin.json"
+
+    def release(model_id: str, revision: int) -> dict:
+        return {
+            "schemaVersion": 1,
+            "revision": revision,
+            "config": {
+                "providerConfigRules": {
+                    "providerRules": [
+                        {
+                            "providerId": "account:bigmodel-individual-coding-plan",
+                            "config": {"builtinModelIds": [model_id], "api": {"type": "anthropic-messages"}},
+                        }
+                    ],
+                    "templateRules": [],
+                },
+                "modelConfigRules": {},
+            },
+        }
+
+    decoy.parent.mkdir(parents=True)
+    decoy.write_text(json.dumps(release("decoy-version-model", 99)), encoding="utf-8")
+    cache.parent.mkdir(parents=True)
+    cache.write_text(json.dumps(release("Catalog-Alt-Model", 48)), encoding="utf-8")
+
+    result = catalog()
+    assert result["builtin_catalog"] == {"source": "effective", "revision": 48}
+    assert [m["model"] for m in result["providers"][1]["models"]] == ["Catalog-Alt-Model"]
+    assert result["default"]["model"] is None
+    assert "decoy-version-model" not in json.dumps(result)
+
+    cache.write_text("{not-json", encoding="utf-8")
+    bundled = catalog()
+    assert bundled["builtin_catalog"]["source"] == "bundled"
+    assert "Catalog-Alt-Model" not in json.dumps(bundled)
+    assert [m["model"] for m in bundled["providers"][1]["models"]] == ["GLM-5.3", "GLM-5.3-Flash"]
+
+    override = tmp_path / "override.json"
+    override.write_text(json.dumps(release("override-alt-model", 2)), encoding="utf-8")
+    monkeypatch.setenv(BUILTIN_PROVIDER_ENV, str(override))
+    overridden = catalog()
+    assert overridden["builtin_catalog"]["source"] == "override"
+    assert [m["model"] for m in overridden["providers"][1]["models"]] == ["override-alt-model"]
 
 
 def test_prepare_model_surfaces_no_usable_plan_error_reason(
     fake_zcode_bin: Path, tmp_path: Path
 ) -> None:
     """Controlled JSON errors from zcode_runtime.mjs map to recoverable SnowError."""
-    import json
-
     from snow_agent.adapters.zcode import _prepare_model
     from snow_agent.core.errors import SnowError
 

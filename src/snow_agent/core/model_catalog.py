@@ -338,10 +338,19 @@ ZCODE_PREFERRED_START_MODEL = "GLM-5.3-Flash"
 
 _ZCODE_START_AVAILABILITY_DETAIL = {
     "available": "Active Start Plan entitlement verified via live balance query.",
+    "quota_exhausted": (
+        "Start Plan models are entitled, but the live balance has no remaining quota."
+    ),
     "expired": "Start Plan activity has expired on this account.",
     "no_entitlement": "No active Start Plan entitlement on this account.",
     "query_failed": "Live Start Plan balance query failed; entitlement is unknown.",
     "account_unavailable": "ZCode account login or Desktop runtime is unavailable; entitlement is unknown.",
+}
+
+_ZCODE_CATALOG_SOURCE = {
+    "effective": "effective-catalog",
+    "bundled": "bundled-catalog",
+    "override": "override-catalog",
 }
 
 
@@ -361,7 +370,7 @@ def _dedupe_strings(items: Any) -> list[str]:
 
 
 def choose_zcode_start_model(live_models: list[str]) -> str | None:
-    """Default Start Plan model: prefer GLM-5.3-Flash, else the first entitled model."""
+    """Default among usable Start Plan grants. Prefer Flash only when it is granted."""
     if not live_models:
         return None
     if ZCODE_PREFERRED_START_MODEL in live_models:
@@ -372,53 +381,59 @@ def choose_zcode_start_model(live_models: list[str]) -> str | None:
 def choose_zcode_coding_model(
     coding_models: list[str],
     family: str,
+    plan: str,
     desktop_default: dict[str, Any] | None = None,
 ) -> str | None:
-    """Default Coding Plan model matching ``zcode_runtime.mjs`` startup rules."""
+    """Coding Plan default: same-plan desktop choice, otherwise catalog order."""
     if not coding_models:
         return None
+    expected = f"account:{family}-{plan}"
     if isinstance(desktop_default, dict):
         provider_id = desktop_default.get("provider_id")
         model_id = desktop_default.get("model_id")
-        if (
-            isinstance(provider_id, str)
-            and provider_id.startswith(f"account:{family}-")
-            and isinstance(model_id, str)
-            and model_id in coding_models
-        ):
+        if provider_id == expected and isinstance(model_id, str) and model_id in coding_models:
             return model_id
-    if ZCODE_PREFERRED_START_MODEL in coding_models:
-        return ZCODE_PREFERRED_START_MODEL
     return coding_models[0]
 
 
 def parse_zcode_catalog(snapshot: dict[str, Any]) -> dict[str, Any]:
     """Normalize a read-only ZCode Desktop plan snapshot into the catalog shape.
 
-    Separates known builtin plan directories from live account entitlements:
-    - Start Plan lists live entitled models when available, and keeps builtin
-      known models separately in ``known_models``.
-    - Coding Plan resolves the active Individual or Team connection for the
-      current account family (or reports connection/login gaps while still
-      displaying the known builtin Coding Plan models).
-    - ``default`` uses the exact same selection rule as task startup, marking
-      confirmed vs recommended/unavailable status explicitly so Desktop's last
-      selection is never mistaken for Snow's confirmed default when entitlement
-      is unknown.
+    Separates version-catalog candidates, the account connection, and live
+    entitlements:
+    - Start Plan ``models`` are grants from live ``model:`` capabilities.
+      ``known_models`` stays a candidate list and is not a support list.
+    - Coding Plan lists the connected Individual or Team rule only. A missing
+      rule does not borrow ordinary API template ids.
+    - ``default`` follows task startup. Start Plan wins only when a grant is
+      currently usable. Coding Plan then uses the same-plan desktop model when
+      that id is in the catalog, otherwise catalog order.
     """
     family = "zai" if snapshot.get("family") == "zai" else "bigmodel"
     account_status = str(snapshot.get("account_status") or "account_unavailable")
     logged_in = account_status == "logged_in"
 
     builtin = snapshot.get("builtin") if isinstance(snapshot.get("builtin"), dict) else {}
-    template_models = _dedupe_strings(builtin.get("template_models"))
-    start_known = _dedupe_strings(builtin.get("start_plan_models")) or list(template_models)
-    individual_known = (
-        _dedupe_strings(builtin.get("individual_coding_plan_models")) or list(template_models)
+    start_known = _dedupe_strings(builtin.get("start_plan_models"))
+    individual_known = _dedupe_strings(builtin.get("individual_coding_plan_models"))
+    team_known = _dedupe_strings(builtin.get("team_coding_plan_models"))
+    builtin_meta = (
+        snapshot.get("builtin_catalog")
+        if isinstance(snapshot.get("builtin_catalog"), dict)
+        else {}
     )
-    team_known = (
-        _dedupe_strings(builtin.get("team_coding_plan_models")) or list(template_models)
+    builtin_source = (
+        builtin_meta.get("source") if isinstance(builtin_meta.get("source"), str) else None
     )
+    builtin_revision = builtin_meta.get("revision")
+    if isinstance(builtin_revision, bool) or not isinstance(builtin_revision, int):
+        builtin_revision = None
+    catalog_source_label = _ZCODE_CATALOG_SOURCE.get(builtin_source or "", "builtin-catalog")
+    catalog_phrase = {
+        "effective": "the effective ZCode catalog",
+        "bundled": "the installed ZCode catalog",
+        "override": "the explicitly configured ZCode catalog",
+    }.get(builtin_source or "", "the ZCode catalog")
 
     conn = snapshot.get("connection") if isinstance(snapshot.get("connection"), dict) else {}
     conn_kind = conn.get("kind") if isinstance(conn.get("kind"), str) else None
@@ -442,14 +457,39 @@ def parse_zcode_catalog(snapshot: dict[str, Any]) -> dict[str, Any]:
     sp_status = str(sp.get("status") or "account_unavailable")
     if sp_status not in _ZCODE_START_AVAILABILITY_DETAIL:
         sp_status = "account_unavailable"
-    sp_live_models = _dedupe_strings(sp.get("models")) if sp_status == "available" else []
-    if sp_status == "available" and not sp_live_models:
-        sp_status = "no_entitlement"
+    authorized = _dedupe_strings(sp.get("models")) if isinstance(sp.get("models"), list) else []
+    usable_field = sp.get("usable_models")
+    usable = _dedupe_strings(usable_field) if isinstance(usable_field, list) else None
+    if sp_status == "available":
+        if usable is None:
+            usable = list(authorized)
+        if not authorized and not usable:
+            sp_status = "no_entitlement"
+            authorized = []
+            usable = []
+        elif not usable:
+            sp_status = "quota_exhausted"
+            authorized = authorized or list(usable)
+    elif sp_status == "quota_exhausted":
+        usable = []
+        if not authorized:
+            sp_status = "no_entitlement"
+    else:
+        authorized = []
+        usable = []
+    usable_set = set(usable or [])
     sp_reason = sp.get("reason") if isinstance(sp.get("reason"), str) else None
 
-    start_live_checked = sp_status in ("available", "expired", "no_entitlement")
+    start_live_checked = sp_status in ("available", "quota_exhausted", "expired", "no_entitlement")
     start_provider_id = f"account:{family}-start-plan"
     start_detail = _ZCODE_START_AVAILABILITY_DETAIL[sp_status]
+    refresh_at = sp.get("quota_refreshes_at")
+    if (
+        isinstance(refresh_at, (int, float))
+        and not isinstance(refresh_at, bool)
+        and sp_status == "quota_exhausted"
+    ):
+        start_detail += f" Quota refresh evidence: {refresh_at}."
     if sp_status == "account_unavailable" and sp_reason == "not_logged_in":
         start_detail = "ZCode account is not logged in; Start Plan entitlement is unknown."
     elif sp_status == "account_unavailable" and sp_reason == "family_mismatch":
@@ -464,73 +504,72 @@ def parse_zcode_catalog(snapshot: dict[str, Any]) -> dict[str, Any]:
         "provider": start_provider_id,
         "plan": "start-plan",
         "label": "Start Plan",
-        "source": "live-entitlement" if start_live_checked else "builtin-catalog",
+        "source": "live-entitlement" if start_live_checked else catalog_source_label,
         "availability": sp_status,
         "availability_detail": start_detail,
         "models": [
-            _model_entry(
-                model_id,
-                reasoning=[ZCODE_DEFAULT_REASONING],
-                default_reasoning=ZCODE_DEFAULT_REASONING,
-            )
-            for model_id in sp_live_models
+            _start_model_entry(model_id, usable=model_id in usable_set)
+            for model_id in authorized
         ],
         "known_models": start_known,
     }
 
-    # Resolve the Coding Plan group from the account's actual connection.
+    # Coding Plan candidates follow the connected plan's own rule. They are
+    # listed as models only once that connection exists; otherwise they stay
+    # in known_models and are not treated as authorized.
     if conn_kind == "team-coding-plan":
         coding_plan = "team-coding-plan"
         coding_label = "Coding Plan (Team)"
         coding_provider_id = f"account:{family}-team-coding-plan"
-        coding_models = team_known
+        coding_candidates = team_known
     elif conn_kind == "individual-coding-plan":
         coding_plan = "individual-coding-plan"
         coding_label = "Coding Plan (Individual)"
         coding_provider_id = f"account:{family}-individual-coding-plan"
-        coding_models = individual_known
+        coding_candidates = individual_known
     else:
         coding_plan = "coding-plan"
         coding_label = "Coding Plan"
         coding_provider_id = f"account:{family}-coding-plan"
-        coding_models = individual_known or team_known
+        coding_candidates = individual_known or team_known
+    coding_models = list(coding_candidates) if conn_connected else []
 
     if conn_connected and logged_in:
         coding_availability = "connected"
         coding_detail = (
-            f"Connected {coding_label} for {family}; models come from bundled"
-            " builtin rules (live quota not probed)."
+            f"Connected {coding_label} for {family}; model ids are candidates"
+            f" from {catalog_phrase} (live quota is not probed)."
         )
     elif conn_connected and not logged_in:
         coding_availability = "account_unavailable"
         coding_detail = (
             f"{coding_label} is configured for {family}, but the account is not"
-            " logged in; showing known builtin catalog."
+            f" logged in; candidates come from {catalog_phrase}."
         )
     elif conn_status == "connection_incomplete":
         coding_availability = "connection_incomplete"
         coding_detail = (
-            "Team Coding Plan connection is missing organization or project details;"
-            " showing known builtin catalog."
+            "Team Coding Plan connection is missing organization or project"
+            f" details; candidates from {catalog_phrase} are not authorized."
         )
     elif conn_status == "unsupported_connection":
         coding_availability = "unsupported_connection"
         coding_detail = (
             f"Selected connection {conn_kind!r} is not a supported Coding Plan;"
-            " showing known builtin catalog."
+            " catalog candidates are not authorized."
         )
     else:
         coding_availability = "connection_missing"
         coding_detail = (
-            f"No Coding Plan connection is selected for {family}; showing known"
-            " builtin catalog."
+            f"No Coding Plan connection is selected for {family}; catalog"
+            " candidates are not authorized."
         )
 
     coding_group: dict[str, Any] = {
         "provider": coding_provider_id,
         "plan": coding_plan,
         "label": coding_label,
-        "source": "builtin-catalog",
+        "source": catalog_source_label,
         "availability": coding_availability,
         "availability_detail": coding_detail,
         "models": [
@@ -541,20 +580,27 @@ def parse_zcode_catalog(snapshot: dict[str, Any]) -> dict[str, Any]:
             )
             for model_id in coding_models
         ],
-        "known_models": list(coding_models),
+        "known_models": list(coding_candidates),
     }
 
-    # Compute default using the exact same rule as task startup.
-    coding_default_model = choose_zcode_coding_model(coding_models, family, desktop_default)
-    coding_reasoning = desktop_reasoning or ZCODE_DEFAULT_REASONING
-    recommended_start_model = (
-        ZCODE_PREFERRED_START_MODEL
-        if not start_known or ZCODE_PREFERRED_START_MODEL in start_known
-        else start_known[0]
+    coding_default_model = (
+        choose_zcode_coding_model(coding_candidates, family, coding_plan, desktop_default)
+        if conn_connected
+        else None
+    )
+    same_plan_desktop = (
+        isinstance(desktop_default, dict)
+        and desktop_default.get("provider_id") == coding_provider_id
+        and desktop_default.get("model_id") == coding_default_model
+    )
+    coding_reasoning = (
+        desktop_reasoning if same_plan_desktop and desktop_reasoning else ZCODE_DEFAULT_REASONING
+    )
+    chosen_start = (
+        choose_zcode_start_model(list(usable or [])) if sp_status == "available" else None
     )
 
-    if sp_status == "available":
-        chosen_start = choose_zcode_start_model(sp_live_models)
+    if chosen_start:
         default: dict[str, Any] = {
             "plan": "start-plan",
             "label": "Start Plan",
@@ -564,49 +610,38 @@ def parse_zcode_catalog(snapshot: dict[str, Any]) -> dict[str, Any]:
             "status": "confirmed",
             "availability": "available",
         }
-    elif sp_status in ("expired", "no_entitlement"):
-        if coding_availability == "connected" and coding_default_model:
-            default = {
-                "plan": coding_plan,
-                "label": coding_label,
-                "provider": coding_provider_id,
-                "model": coding_default_model,
-                "reasoning": coding_reasoning,
-                "status": "confirmed",
-                "availability": "connected",
-            }
-        else:
-            default = {
-                "plan": "start-plan",
-                "label": "Start Plan",
-                "provider": start_provider_id,
-                "model": recommended_start_model,
-                "reasoning": ZCODE_DEFAULT_REASONING,
-                "status": "unavailable",
-                "availability": "no_usable_plan",
-            }
-    else:
-        # Entitlement is unknown (query_failed or account_unavailable):
-        # never present Desktop's last selection as Snow's confirmed default.
+    elif logged_in and coding_availability == "connected" and coding_default_model:
+        default = {
+            "plan": coding_plan,
+            "label": coding_label,
+            "provider": coding_provider_id,
+            "model": coding_default_model,
+            "reasoning": coding_reasoning,
+            "status": "confirmed",
+            "availability": "connected",
+        }
+    elif sp_status in ("query_failed", "account_unavailable"):
         default = {
             "plan": "start-plan",
             "label": "Start Plan",
             "provider": start_provider_id,
-            "model": recommended_start_model,
+            "model": None,
             "reasoning": ZCODE_DEFAULT_REASONING,
-            "status": "recommended",
+            "status": "unknown",
             "availability": sp_status,
         }
-        if coding_availability == "connected" and coding_default_model:
-            default["fallback"] = {
-                "plan": coding_plan,
-                "label": coding_label,
-                "provider": coding_provider_id,
-                "model": coding_default_model,
-                "reasoning": coding_reasoning,
-            }
+    else:
+        default = {
+            "plan": "start-plan",
+            "label": "Start Plan",
+            "provider": start_provider_id,
+            "model": None,
+            "reasoning": ZCODE_DEFAULT_REASONING,
+            "status": "unavailable",
+            "availability": "no_usable_plan",
+        }
 
-    return {
+    parsed = {
         "agent": "zcode",
         "source": "account-plan" if start_live_checked else "builtin-catalog",
         "source_command": None,
@@ -621,12 +656,31 @@ def parse_zcode_catalog(snapshot: dict[str, Any]) -> dict[str, Any]:
         "providers": [start_group, coding_group],
         "default": default,
         "notes": (
-            "Snow selects ZCode models automatically per task (Start Plan first,"
-            " preferring GLM-5.3-Flash, then the connected Coding Plan; no"
-            " personal provider fallback). Task-level --provider/--model/"
-            "--reasoning/--fast options are rejected."
+            "Snow selects ZCode models per task from the effective catalog and"
+            " live entitlements. Start Plan is used only when the balance query"
+            " confirms a usable grant (GLM-5.3-Flash first when that grant is"
+            " present, otherwise the first usable grant). The connected Coding"
+            " Plan then uses the desktop model for that same plan when it is in"
+            " the catalog, otherwise catalog order. known_models lists catalog"
+            " candidates and is not an entitlement. Task-level selection options"
+            " are rejected. A pinned task keeps its model and fails if that"
+            " choice is no longer valid."
         ),
     }
+    if builtin_source:
+        parsed["builtin_catalog"] = {"source": builtin_source, "revision": builtin_revision}
+    return parsed
+
+
+def _start_model_entry(model_id: str, *, usable: bool) -> dict[str, Any]:
+    entry = _model_entry(
+        model_id,
+        reasoning=[ZCODE_DEFAULT_REASONING],
+        default_reasoning=ZCODE_DEFAULT_REASONING,
+    )
+    if not usable:
+        entry["usable"] = False
+    return entry
 
 
 def zcode_catalog(snapshot: dict[str, Any] | None = None) -> dict[str, Any]:

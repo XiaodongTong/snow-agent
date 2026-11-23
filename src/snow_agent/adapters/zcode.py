@@ -22,17 +22,21 @@ Resources/config and supplied consistently to probes, starts and resumes.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import platform
 import plistlib
 import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from ..core.agent_adapters import (
     AgentStartSpec,
@@ -52,6 +56,10 @@ STOP_SEQUENCE = ((signal.SIGTERM, 10.0), (signal.SIGKILL, 5.0))
 # loudly instead of silently falling back to a different CLI.
 CJS_OVERRIDE_ENV = "SNOW_ZCODE_CJS_PATH"
 BUILTIN_PROVIDER_ENV = "ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"
+_DEFAULT_ENDPOINT_ORIGIN = "https://zcode.z.ai"
+_RETIRED_BUILTIN_PROVIDER = "builtin:zapi"
+_RELEASE_TARGET = {"darwin": "darwin", "linux": "linux", "win32": "windows"}
+_RELEASE_ARCH = {"x64": "x86_64", "arm64": "aarch64"}
 BUNDLE_CANDIDATES = (
     "/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs",
     "~/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs",
@@ -103,11 +111,20 @@ def discover_cjs() -> tuple[str | None, str | None]:
 
 
 def _discover_builtin_provider_file(cjs: str) -> Path | None:
-    """Locate the bundled ``zcode-builtin.json`` without modifying any state."""
+    """Locate the bundled ``zcode-builtin.json`` without modifying any state.
+
+    An explicit override wins, including when the file is missing: callers
+    must not silently substitute a different catalog. This path is the CLI's
+    bundled release, not the versioned effective cache.
+    """
     explicit = os.environ.get(BUILTIN_PROVIDER_ENV, "").strip()
     if explicit:
         path = Path(explicit).expanduser()
         return path if path.is_file() else None
+    return _bundled_provider_file(cjs)
+
+
+def _bundled_provider_file(cjs: str) -> Path | None:
     root = Path(cjs).expanduser().resolve().parent
     for candidate in (
         root / "provider" / "zcode-builtin.json",
@@ -116,6 +133,183 @@ def _discover_builtin_provider_file(cjs: str) -> Path | None:
         if candidate.is_file():
             return candidate
     return None
+
+
+def _node_arch() -> str:
+    machine = platform.machine().lower()
+    if machine in {"arm64", "aarch64"}:
+        return "arm64"
+    if machine in {"x86_64", "amd64", "x64"}:
+        return "x64"
+    if machine in {"i386", "i686", "x86", "ia32"}:
+        return "ia32"
+    return machine
+
+
+def _client_platform() -> str:
+    """Match ZCode ``resolveClientConfigPlatform`` (``darwin-aarch64`` on Apple Silicon)."""
+    full = os.environ.get("ZCODE_TEST_CLIENT_CONFIG_PLATFORM", "").strip()
+    if full:
+        return full
+    node_arch = _node_arch()
+    target = os.environ.get("ZCODE_TEST_RELEASE_TARGET", "").strip() or _RELEASE_TARGET.get(
+        sys.platform, sys.platform
+    )
+    arch = os.environ.get("ZCODE_TEST_RELEASE_ARCH", "").strip() or _RELEASE_ARCH.get(
+        node_arch, node_arch
+    )
+    return f"{target}-{arch}"
+
+
+def _path_segment(value: str) -> str | None:
+    text = value.strip()
+    if not text or text in {".", ".."} or "/" in text or "\\" in text:
+        return None
+    return text
+
+
+def _normalize_origin(value: str) -> str | None:
+    """Match ``new URL(value).origin`` for http(s) endpoints."""
+    try:
+        parts = urlsplit(value.strip())
+    except ValueError:
+        return None
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        return None
+    host = parts.hostname.lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = parts.port
+    default_port = (parts.scheme == "https" and port == 443) or (
+        parts.scheme == "http" and port == 80
+    )
+    if port is None or default_port:
+        return f"{parts.scheme}://{host}"
+    return f"{parts.scheme}://{host}:{port}"
+
+
+def _endpoint_key(origin: str) -> str | None:
+    normalized = _normalize_origin(origin)
+    if normalized is None:
+        return None
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:32]
+    return f"endpoint-{digest}"
+
+
+def _active_provider_file(app_version: str | None, settings: dict[str, Any]) -> Path | None:
+    platform_segment = _path_segment(_client_platform())
+    version = _path_segment(app_version or "")
+    if platform_segment is None or version is None:
+        return None
+    raw = settings.get("zcodeEndpointOrigin")
+    origin = raw.strip() if isinstance(raw, str) and raw.strip() else _DEFAULT_ENDPOINT_ORIGIN
+    key = _endpoint_key(origin)
+    if key is None:
+        return None
+    return (
+        _state_dir()
+        / "runtime"
+        / "provider"
+        / platform_segment
+        / version
+        / key
+        / "zcode-builtin.json"
+    )
+
+
+def _strict_release(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    if set(data) - {"schemaVersion", "revision", "config"}:
+        return False
+    revision = data.get("revision")
+    if (
+        data.get("schemaVersion") != 1
+        or isinstance(revision, bool)
+        or not isinstance(revision, int)
+        or revision < 0
+    ):
+        return False
+    config = data.get("config")
+    if not isinstance(config, dict) or set(config) - {"providerConfigRules", "modelConfigRules"}:
+        return False
+    if "providerConfigRules" not in config or "modelConfigRules" not in config:
+        return False
+    rules_root = config.get("providerConfigRules")
+    rules = rules_root.get("providerRules") if isinstance(rules_root, dict) else None
+    if isinstance(rules, list) and any(
+        isinstance(rule, dict) and rule.get("providerId") == _RETIRED_BUILTIN_PROVIDER
+        for rule in rules
+    ):
+        return False
+    return True
+
+
+def _has_provider_rules(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    config = data.get("config")
+    if not isinstance(config, dict):
+        return False
+    return isinstance(config.get("providerConfigRules"), dict)
+
+
+def _choose_release(
+    bundled: dict[str, Any] | None, active: dict[str, Any] | None
+) -> tuple[dict[str, Any], str, int | None] | None:
+    """Same revision rule as ZCode ``selectReleaseCandidate``."""
+    bundled_strict = _strict_release(bundled)
+    active_strict = _strict_release(active)
+    if bundled_strict and active_strict:
+        assert bundled is not None and active is not None
+        if bundled["revision"] == active["revision"] and bundled != active:
+            return bundled, "bundled", bundled["revision"]
+        if active["revision"] > bundled["revision"]:
+            return active, "effective", active["revision"]
+        return bundled, "bundled", bundled["revision"]
+    if active_strict and active is not None:
+        return active, "effective", active["revision"]
+    if bundled_strict and bundled is not None:
+        return bundled, "bundled", bundled["revision"]
+    if _has_provider_rules(bundled) and bundled is not None:
+        return bundled, "bundled", None
+    return None
+
+
+def _load_builtin_release(
+    cjs: str, app_version: str | None, settings: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Read the explicit, effective, or installed catalog. Never writes one."""
+    explicit = os.environ.get(BUILTIN_PROVIDER_ENV, "").strip()
+    if explicit:
+        path = Path(explicit).expanduser()
+        data = _read_json_optional(path)
+        if not _strict_release(data) and not _has_provider_rules(data):
+            raise SnowError(
+                "agent_catalog_unavailable",
+                f"{BUILTIN_PROVIDER_ENV} does not point at a readable ZCode catalog.",
+                next_steps=(f"Point {BUILTIN_PROVIDER_ENV} at a valid zcode-builtin.json.",),
+            )
+        revision = data["revision"] if _strict_release(data) else None
+        return data, {"source": "override", "revision": revision}
+    bundled_path = _bundled_provider_file(cjs)
+    bundled = _read_json_optional(bundled_path) if bundled_path is not None else None
+    active_path = _active_provider_file(app_version, settings)
+    active = _read_json_optional(active_path) if active_path is not None else None
+    bundled_release = bundled if isinstance(bundled, dict) else None
+    active_release = active if isinstance(active, dict) else None
+    chosen = _choose_release(bundled_release, active_release)
+    if chosen is None:
+        raise SnowError(
+            "agent_catalog_unavailable",
+            "ZCode provider rules (zcode-builtin.json) could not be found.",
+            next_steps=(
+                "Install ZCode Desktop with its Resources/config/provider bundle"
+                f" or set {BUILTIN_PROVIDER_ENV}.",
+            ),
+        )
+    builtin, source, revision = chosen
+    return builtin, {"source": source, "revision": revision}
 
 
 def _provider_env(cjs: str, env: dict[str, str] | None = None) -> dict[str, str]:
@@ -182,10 +376,10 @@ def _extract_builtin_snapshot(builtin: dict[str, Any], family: str) -> dict[str,
         for rule in provider_rules:
             if isinstance(rule, dict) and rule.get("providerId") == provider_id:
                 ids = (rule.get("config") or {}).get("builtinModelIds")
-                if isinstance(ids, list) and ids:
+                if isinstance(ids, list):
                     return [str(item) for item in ids if item]
-                break
-        return list(template_models)
+                return []
+        return []
 
     return {
         "start_plan_models": rule_models(f"account:{family}-start-plan"),
@@ -195,27 +389,13 @@ def _extract_builtin_snapshot(builtin: dict[str, Any], family: str) -> dict[str,
     }
 
 
-def _fallback_catalog_snapshot(cjs: str, reason: str) -> dict[str, Any]:
-    """Read local builtin rules and Desktop settings without invoking the runtime."""
-    builtin_path = _discover_builtin_provider_file(cjs)
-    if builtin_path is None:
-        raise SnowError(
-            "agent_catalog_unavailable",
-            "ZCode bundled provider rules (zcode-builtin.json) could not be found.",
-            next_steps=(
-                "Install ZCode Desktop with its Resources/config/provider bundle"
-                f" or set {BUILTIN_PROVIDER_ENV}.",
-            ),
-        )
-    builtin = _read_json_optional(builtin_path)
-    if builtin is None:
-        raise SnowError(
-            "agent_catalog_unavailable",
-            "ZCode bundled provider rules (zcode-builtin.json) could not be parsed.",
-            next_steps=("Verify the ZCode Desktop installation on this device.",),
-        )
+def _fallback_catalog_snapshot(
+    cjs: str, reason: str, app_version: str | None = None
+) -> dict[str, Any]:
+    """Read the effective or installed catalog without invoking the Desktop runtime."""
     state = _state_dir()
     settings = _read_json_optional(state / "setting.json") or {}
+    builtin, builtin_catalog = _load_builtin_release(cjs, app_version, settings)
     personal = _read_json_optional(state / "provider_config.json") or {}
     family = "zai" if settings.get("providerFamilyDomain") == "zai" else "bigmodel"
 
@@ -249,6 +429,7 @@ def _fallback_catalog_snapshot(cjs: str, reason: str) -> dict[str, Any]:
         "account_status": "account_unavailable",
         "connection": connection,
         "desktop_default": desktop_default,
+        "builtin_catalog": builtin_catalog,
         "builtin": _extract_builtin_snapshot(builtin, family),
         "start_plan": {
             "status": "account_unavailable",
@@ -415,11 +596,11 @@ def _probe_ping(node: str, cjs: str) -> tuple[bool, str]:
 def catalog() -> dict:
     """Read-only ZCode plan catalog: Start Plan live entitlement + Coding Plan rules.
 
-    Reuses the Desktop builtin rules, account family/connection settings, and
+    Reuses the effective ZCode catalog, account family/connection settings, and
     Start Plan live balance query without creating any ZCode session, writing
     task configs, sending model requests, or exposing credentials. When the
-    Desktop runtime or login is unavailable, still returns the known builtin
-    catalog with explicit availability statuses.
+    Desktop runtime or login is unavailable, still returns the resolved catalog
+    with explicit availability statuses.
     """
     cjs, reason = discover_cjs()
     if cjs is None:
@@ -434,14 +615,21 @@ def catalog() -> dict:
     resources = Path(cjs).resolve().parent.parent
     desktop = resources.parent / "MacOS" / "ZCode"
     plist_path = resources.parent / "Info.plist"
-    snapshot: dict[str, Any] | None = None
-    if desktop.is_file() and plist_path.is_file():
-        helper = Path(__file__).with_name("zcode_runtime.mjs")
+    app_version: str | None = None
+    if plist_path.is_file():
         try:
             with plist_path.open("rb") as file:
-                app_version = plistlib.load(file)["CFBundleShortVersionString"]
+                loaded = plistlib.load(file).get("CFBundleShortVersionString")
+            if isinstance(loaded, str) and loaded.strip():
+                app_version = loaded.strip()
+        except (OSError, ValueError, KeyError, TypeError):
+            app_version = None
+    snapshot: dict[str, Any] | None = None
+    if desktop.is_file() and app_version:
+        helper = Path(__file__).with_name("zcode_runtime.mjs")
+        try:
             result = subprocess.run(
-                [str(desktop), str(helper), "--catalog", str(resources), str(app_version)],
+                [str(desktop), str(helper), "--catalog", str(resources), app_version],
                 env={**os.environ, "ELECTRON_RUN_AS_NODE": "1"},
                 capture_output=True, text=True, timeout=30,
             )
@@ -454,10 +642,10 @@ def catalog() -> dict:
     if snapshot is None:
         fallback_reason = (
             "desktop_runtime_unavailable"
-            if not (desktop.is_file() and plist_path.is_file())
+            if not (desktop.is_file() and app_version)
             else "desktop_runtime_error"
         )
-        snapshot = _fallback_catalog_snapshot(cjs, fallback_reason)
+        snapshot = _fallback_catalog_snapshot(cjs, fallback_reason, app_version)
     return parse_zcode_catalog(snapshot)
 
 
