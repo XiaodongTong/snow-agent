@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import agent_adapters, task_archive, task_git
+from . import agent_adapters, task_archive, task_delivery, task_git
 from .errors import SnowError
 from .task_policy import is_free_workflow
 from .task_store import TERMINAL_STATES, TaskStore
@@ -158,6 +158,17 @@ def complete_stop(
     with the stop request still pending, so a retry converges.
     """
     task = store.get_task(task_id)
+    refusal = task_delivery.stop_refusal(store, task)
+    if refusal is not None:
+        store.clear_stop(task_id)
+        store.set_blocked(task_id, "delivery_incomplete", refusal)
+        store.add_step(task_id, task["stage"], "delivery_stop_kept", refusal)
+        return {
+            "task_id": task_id,
+            "state": "blocked",
+            "delivery_kept": True,
+            "note": refusal["message"],
+        }
     try:
         rollback = rollback_task_changes(store, task)
     except SnowError:

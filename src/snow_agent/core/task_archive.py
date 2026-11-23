@@ -29,7 +29,7 @@ MANIFEST_NAME = "manifest.json"
 INDEX_NAME = "index.jsonl"
 # Files that must never travel into an archive (credentials, live sockets).
 _EXCLUDED_NAMES = {"task.sock"}
-_SNAPSHOT_TABLES = ("attempts", "reports", "repos", "steps")
+_SNAPSHOT_TABLES = ("attempts", "reports", "repos", "steps", "delivery_targets")
 
 
 def archive_root(store: TaskStore) -> Path:

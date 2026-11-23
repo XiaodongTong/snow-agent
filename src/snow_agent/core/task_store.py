@@ -347,8 +347,13 @@ class TaskStore:
                     " not_before=NULL, updated_at=? WHERE task_id=? AND state='queued'"
                     " AND (not_before IS NULL OR not_before <= ?)"
                     " AND NOT EXISTS (SELECT 1 FROM tasks t2 WHERE"
-                    " t2.project_key = tasks.project_key AND t2.queue_seq < tasks.queue_seq"
-                    f" AND t2.state IN ({holders}))",
+                    " t2.queue_seq < tasks.queue_seq"
+                    f" AND t2.state IN ({holders}) AND ("
+                    " t2.project_key = tasks.project_key OR EXISTS ("
+                    " SELECT 1 FROM delivery_targets mine"
+                    " JOIN delivery_targets other"
+                    " ON other.common_dir = mine.common_dir AND other.branch = mine.branch"
+                    " WHERE mine.task_id = tasks.task_id AND other.task_id = t2.task_id)))",
                     (worker_pid, worker_started_at, now_iso(), now_iso(), task_id, now_iso()),
                 )
                 claimed = cur.rowcount == 1
@@ -592,7 +597,9 @@ class TaskStore:
                             (request["key"], request["fingerprint"], task_id, now_iso()),
                         )
                     conn.execute("DELETE FROM requests WHERE key=?", (request["key"],))
-                for table in ("reports", "attempts", "repos", "steps", "tasks"):
+                for table in (
+                    "reports", "attempts", "repos", "steps", "delivery_targets", "tasks",
+                ):
                     conn.execute(f"DELETE FROM {table} WHERE task_id=?", (task_id,))
                 conn.execute("COMMIT")
             except BaseException:
@@ -797,6 +804,62 @@ class TaskStore:
                 (task_id, stage),
             ).fetchone()
         return dict(row) if row else None
+
+    # ---- delivery targets, repos, steps ------------------------------------
+
+    def replace_delivery_targets(self, task_id: str, targets: list[dict[str, Any]]) -> None:
+        """Replace the frozen delivery branches of one task."""
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("DELETE FROM delivery_targets WHERE task_id=?", (task_id,))
+                for ordinal, target in enumerate(targets):
+                    conn.execute(
+                        "INSERT INTO delivery_targets(task_id, common_dir, branch,"
+                        " source_path, repo_path, bound_head, ordinal)"
+                        " VALUES(?,?,?,?,?,?,?)",
+                        (
+                            task_id,
+                            target["common_dir"],
+                            target["branch"],
+                            target["source_path"],
+                            target["repo_path"],
+                            target["bound_head"],
+                            ordinal,
+                        ),
+                    )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+    def delivery_targets(self, task_id: str) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM delivery_targets WHERE task_id=? ORDER BY ordinal",
+                (task_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def queue_peers(self, task: dict[str, Any]) -> list[dict[str, Any]]:
+        """Active tasks that share this task's directory or a delivery branch.
+
+        Same-directory tasks stay ordered together. Tasks submitted from a
+        subdirectory or another worktree join that order when they bind the
+        same repository and branch. Paused and terminal tasks are absent.
+        """
+        holders = ",".join(f"'{state}'" for state in QUEUE_HOLDING_STATES)
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT DISTINCT tasks.* FROM tasks WHERE state IN ({holders}) AND ("
+                " project_key=? OR task_id IN ("
+                " SELECT other.task_id FROM delivery_targets mine"
+                " JOIN delivery_targets other"
+                " ON other.common_dir = mine.common_dir AND other.branch = mine.branch"
+                " WHERE mine.task_id=?)) ORDER BY queue_seq",
+                (task["project_key"], task["task_id"]),
+            ).fetchall()
+        return [self._task_from_row(row) for row in rows]
 
     # ---- repos, steps ------------------------------------------------------
 

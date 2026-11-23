@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from . import agent_adapters, task_archive, task_contract
+from . import agent_adapters, task_archive, task_contract, task_delivery
 from .errors import SnowError
 from .model_selection import read_selection
 from .task_policy import MAX_TASK_ATTEMPTS, is_free_workflow, normalize_project, normalize_workflow
@@ -43,9 +43,8 @@ _FREE_RUNNING_HINT = (
 
 
 def queue_position(store: TaskStore, task: dict[str, Any]) -> int | None:
-    """0 while running; otherwise the position within the project queue."""
-    active = list(store.project_active_tasks(task["project_key"]))
-    ordered = sorted(active, key=lambda item: item["queue_seq"])
+    """0 while running; otherwise the position among tasks that share a delivery branch."""
+    ordered = store.queue_peers(task)
     ids = [item["task_id"] for item in ordered]
     if task["task_id"] not in ids:
         return None
@@ -53,9 +52,10 @@ def queue_position(store: TaskStore, task: dict[str, Any]) -> int | None:
 
 
 def blocking_task(store: TaskStore, task: dict[str, Any]) -> str | None:
-    """The active earlier task that holds this project's execution right."""
-    active = store.project_active_tasks(task["project_key"])
-    earlier = [item for item in active if item["queue_seq"] < task["queue_seq"]]
+    """The earlier task that holds a shared directory or delivery branch."""
+    earlier = [
+        item for item in store.queue_peers(task) if item["queue_seq"] < task["queue_seq"]
+    ]
     if not earlier:
         return None
     return min(earlier, key=lambda item: item["queue_seq"])["task_id"]
@@ -178,6 +178,24 @@ def _next_steps(task: dict[str, Any], blocked_by: str | None) -> list[str]:
                 f" 'snow-agent task resume {task['task_id']}' to continue from"
                 " the verified stage."
             )
+    elif task["state"] == "blocked" and str(task.get("blocked_reason") or "").startswith(
+        "delivery_"
+    ):
+        reason = task.get("blocked_reason")
+        if reason == "delivery_target_required":
+            steps.append(
+                "Name the workspace that is checked out on the branch which"
+                " should receive the commits:"
+                f" 'snow-agent task resume {task['task_id']} --deliver-from PATH'."
+                " A branch name is not accepted."
+            )
+        else:
+            steps.append(
+                "The delivery branch was not moved. Verified commits remain on"
+                " the execution checkout. Fix the reported blocker, then resume;"
+                f" 'snow-agent task show {task['task_id']}' lists the branch and"
+                " any commit that already landed."
+            )
     elif task["state"] == "blocked" and task.get("blocked_reason") == "worktree_not_clean":
         steps.append(
             "The agent did not commit the changes already in a repository worktree."
@@ -261,6 +279,7 @@ def task_view(
             "validation": _validation_view(effective_store, task["task_id"]),
             "preflight_commits": _preflight_commits_view(effective_store, task["task_id"]),
             "commits": _commits_view(effective_store, task["task_id"]),
+            "delivery": task_delivery.public_targets(effective_store, task),
             "error": _error_view(task),
             "next_steps": _next_steps(task, blocked_by),
         }
@@ -560,7 +579,9 @@ def list_tasks(
 
 def _archived_snapshots(directory: Path) -> dict[str, Any]:
     data: dict[str, Any] = {}
-    for name in ("task", "attempts", "reports", "repos", "steps", "request"):
+    for name in (
+        "task", "attempts", "reports", "repos", "steps", "delivery_targets", "request",
+    ):
         path = directory / f"{name}.json"
         try:
             data[name] = json.loads(path.read_text(encoding="utf-8"))
@@ -617,6 +638,9 @@ def archived_task_view(store: TaskStore, manifest: dict[str, Any]) -> dict[str, 
         "session": session,
         "preflight_commits": _preflight_commits_from_steps(steps),
         "commits": commits,
+        "delivery": task_delivery.public_from_rows(
+            snapshots.get("delivery_targets"), steps, task
+        ),
         "error": _error_view(task) if task else None,
         "next_steps": (
             ["Archived terminal task; it cannot be resumed."]

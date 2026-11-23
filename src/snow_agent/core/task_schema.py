@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .errors import SnowError
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _V2_TASK_COLUMNS = {
     "queue_seq": "INTEGER",  # enqueue order; resume moves a task to the tail
@@ -114,6 +114,19 @@ CREATE TABLE IF NOT EXISTS steps (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_steps_task ON steps(task_id, id);
+CREATE TABLE IF NOT EXISTS delivery_targets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    common_dir TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    source_path TEXT NOT NULL,
+    repo_path TEXT NOT NULL,
+    bound_head TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    UNIQUE(task_id, common_dir)
+);
+CREATE INDEX IF NOT EXISTS idx_delivery_task ON delivery_targets(task_id);
+CREATE INDEX IF NOT EXISTS idx_delivery_branch ON delivery_targets(common_dir, branch);
 CREATE TABLE IF NOT EXISTS requests (
     key TEXT PRIMARY KEY,
     fingerprint TEXT NOT NULL,
@@ -148,7 +161,7 @@ def initialize_schema(
             f" this build supports up to {SCHEMA_VERSION}.",
             next_steps=("Run snow-agent from a build that supports this task store schema.",),
         )
-    if version in (1, 2, 3, 4):
+    if version in (1, 2, 3, 4, 5):
         # Migrate before the shared DDL: the v2 indexes reference the
         # columns the migration adds. One consistent backup covers the
         # whole chain; every intermediate version stays readable.
@@ -159,7 +172,9 @@ def initialize_schema(
             _migrate_v3(conn)
         if version in (1, 2, 3):
             _migrate_v4(conn)
-        _migrate_v5(conn)
+        if version in (1, 2, 3, 4):
+            _migrate_v5(conn)
+        _migrate_v6(conn)
     conn.executescript(_DDL)
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -249,6 +264,21 @@ def _migrate_v5(conn: sqlite3.Connection) -> None:
         for column, decl in _V5_TASK_COLUMNS.items():
             if column not in existing:
                 conn.execute(f"ALTER TABLE tasks ADD COLUMN {column} {decl}")
+        _bump_schema_version(conn, 5)
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def _migrate_v6(conn: sqlite3.Connection) -> None:
+    """One transactional v5 -> v6 migration.
+
+    Delivery targets live in their own table, created by the shared DDL after
+    this bump. Existing tasks keep zero rows until an explicit target is bound.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
         _bump_schema_version(conn, SCHEMA_VERSION)
         conn.execute("COMMIT")
     except BaseException:

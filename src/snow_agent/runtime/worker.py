@@ -33,6 +33,7 @@ from ..core import (
     model_selection,
     task_archive,
     task_contract,
+    task_delivery,
     task_git,
     task_ipc,
 )
@@ -1026,11 +1027,15 @@ class Worker:
         them in a dedicated round, Snow checks the result in Git, then the
         baseline is frozen on top of those commits. Only when the changes
         stay uncommitted after the bounded rounds does the task block as
-        ``worktree_not_clean``.
+        ``worktree_not_clean``. A directory that is not a git worktree still
+        fails as ``project_not_git`` before any delivery-branch check.
         """
         rounds = self._consecutive_still_dirty_rounds() % MAX_PENDING_COMMIT_ROUNDS
         while True:
             repos = self._preflight_repos(task)
+            # Discovery succeeded, so a missing target is a real gap. Report it
+            # before a pending-commit or implementation agent starts.
+            task_delivery.require_bound(self.store, task)
             open_round = self._open_pending_round()
             if open_round is not None:
                 # A previous worker started this round; adopt or check it.
@@ -1056,6 +1061,7 @@ class Worker:
             rounds += 1
             round_, attempt, proc = self._start_pending_round(task, repos, dirty)
             self._run_pending_round(task, proc, attempt, round_)
+        repos = task_delivery.catch_up(self.store, task, repos)
         for repo in repos:
             if not self.locks.acquire("repo", repo.common_dir):
                 self.locks.release()
@@ -1122,6 +1128,7 @@ class Worker:
     def _run_commit(self, task: dict[str, Any]) -> str | None:
         if delegation.is_free_workflow(task.get("workflow")):
             return "finalize"
+        task_delivery.require_bound(self.store, task)
         self._ensure_ipc()
         _, agent_alive = delegation.attempt_agent_alive(self.store, task)
         if self.store.latest_report(self.task_id, "committed") is not None and not agent_alive:
@@ -1166,6 +1173,7 @@ class Worker:
                 # before completion, while preserving earlier commits.
                 return "commit"
         task_ipc.check_commit_workspaces(self.store, self.task_id)
+        task_delivery.land(self.store, task)
         self.store.mark_terminal(self.task_id, "completed")
         self.store.add_step(self.task_id, "finalize", "completed", {})
         task_archive.maintain_retention(self.store)

@@ -1,6 +1,6 @@
 # snow-agent 使用指南
 
-snow-agent 在本机执行一次性与可复用命令；跨设备协同走局域网 HTTP 配对：被调用方 `daemon start --port` 监听，调用方 `host pair` 配对并经被调用方本机浏览器确认后，把开发方案提交给项目所在设备的原生编码 Agent（Codex / OpenCode / Claude Code / Antigravity CLI / ZCode / Cursor）持久执行：同项目任务串行排队，Agent 独立实现并自测，通过 CLI 受控提交 Git。配对只开放委派与任务操作，不开放任意命令的远程执行。内置 Agent Loop（`agent` 命令组）直接与配置的模型对话并驱动工作区文件工具，无需 daemon。
+snow-agent 在本机执行一次性与可复用命令；跨设备协同走局域网 HTTP 配对：被调用方 `daemon start --port` 监听，调用方 `host pair` 配对并经被调用方本机浏览器确认后，把开发方案提交给项目所在设备的原生编码 Agent（Codex / OpenCode / Claude Code / Antigravity CLI / ZCode / Cursor）持久执行：同一交付分支的任务串行排队，Agent 独立实现并自测，通过 CLI 受控提交 Git。配对只开放委派与任务操作，不开放任意命令的远程执行。内置 Agent Loop（`agent` 命令组）直接与配置的模型对话并驱动工作区文件工具，无需 daemon。
 
 所有命令都有离线分层 `--help`，`--json` 输出机器可读结果。本指南按工作流展开：先跑通命令，再看字段和错误处理。
 
@@ -161,10 +161,10 @@ snow-agent delegate submit --host main --cwd /workspace/repo --agent codex \
   --title '处理 issue 123' --file ./plans/B.md --idempotency-key issue-123-B
 ```
 
-- `--cwd` 是**执行设备上**的项目根目录，按执行端真实路径规范化后作为队列边界；项目可以是单仓库或多独立仓工作区。
+- `--cwd` 是**执行设备上**的执行目录，按执行端真实路径规范化。队列按「仓库公共目录 + 提交时绑定的交付分支」串行：原工作区、其子目录、以及指向同一交付分支的隔离 worktree 共用一条 FIFO。不同分支是不同队列，仍共享仓库锁。项目可以是单仓库或多独立仓工作区。默认交付分支是 `--cwd` 所在检出的命名分支；`--cwd` 是隔离 worktree 或临时分支时，用 `--deliver-from` 指向仍检出目标分支的原工作区，Snow 在提交时读取该检出，不接受分支名。提交之后原工作区改切分支，不改变已入队任务的交付目标。
 - `--title` 必填：把本次需求高度提炼为一行少于 50 个字符（最多 49 字）的标题，说清任务要做什么（不是文件名）。内部空白（含换行、制表符）折叠为单个空格并去首尾后校验；为空或达到 50 字符返回 `invalid_task_title`，漏传返回 `missing_required_option`。标题随任务持久化并纳入幂等指纹，`task list` / `task show` 以它为主要标识。
 - `--workflow` 选择委派流程，可省略，默认 `coding`（兼容旧名 `code-change`，持久层与展示统一归一为 `coding`）。选择引导：只要任务可能改动代码就必须走 `coding`；用户未明确要求 `free` 时一律用 `coding`，`free` 只用于产物不是代码改动的任务（如跑一次测试出报告、做一次调研）。两个值都作用于已交付的全部目标（codex、opencode、claude-code、antigravity、zcode、cursor）。
-  - `coding`：代码变更闭环。preflight 若发现受管仓库（含嵌套仓库）已有未提交改动（例如刚写好的方案文档），先启动独立轮次让该任务的 Agent 将既有改动原样提交（Snow 校验提交树与分支祖先关系并记录到 `preflight_commits`；最多尝试 2 轮，仍未干净才进入 `worktree_not_clean` 阻塞，改动被篡改则以 `pending_commit_mismatch` 阻塞）；工作区干净后冻结基线，Agent 在独立新会话中实现并自测，Snow 进入提交阶段并创建受控 git commit。
+  - `coding`：代码变更闭环。preflight 若发现受管仓库（含嵌套仓库）已有未提交改动（例如刚写好的方案文档），先启动独立轮次让该任务的 Agent 将既有改动原样提交（Snow 校验提交树与分支祖先关系并记录到 `preflight_commits`；最多尝试 2 轮，仍未干净才进入 `worktree_not_clean` 阻塞，改动被篡改则以 `pending_commit_mismatch` 阻塞）；工作区干净后，若执行检出落后于交付分支则先快进或合并该分支尖端再冻结基线；Agent 在独立新会话中实现并自测，Snow 进入提交阶段并创建受控 git commit，结项前把核实过的提交合回交付分支。直接在交付分支上执行时，受控提交本身就是交付，无改动任务同样可以结项。目标分支无法合回时任务保持阻塞并占住队列。
   - `free`：只委派。把 `--task` 或 `--file` 的提示词交给所选 Agent 并运行。不要求干净工作区，不进入提交阶段，不创建 git commit。提示词若要求写出报告文件，该文件是调用方要的产物，不是 Snow 受控提交。
   - 其他值返回 `unsupported_workflow`。
 - `--file` 的路径字符串按输入时的写法随任务持久化，`task list` / `task show`（含 `--json` 的 `source_path` 字段）原样显示；`--task` 内联提交没有方案路径。
@@ -246,7 +246,7 @@ snow-agent task delete t-...    # 删除任意状态任务（含归档）：幂�
 snow-agent task resume t-...    # 核实事实（进程/上报/Git/基线）后排到项目队尾续接
 ```
 
-- **统一停止流程**：`pause`、`cancel`、`delete` 共用一套停止语义——先停止本任务的 Agent 及可写工作区的工具子进程并核实写入已结束；有本任务产生的未提交文件变更时由程序回滚这些变更（恢复被修改/删除的文件、清除本任务新增文件），保留用户原有改动、任务外改动与已完成的 Git 提交。回滚依据 preflight 冻结的干净基线：基线缺失（preflight 未冻结）或 HEAD 偏离基线线无法归属时，返回 `stop_rollback_unsafe` 并保留停止请求，处理工作区后重试同一命令即可收敛。操作由执行端处理，daemon 停止调度时也能受理和完成；CLI 与 JSON 区分已受理（worker 收尾中）与已完成。
+- **统一停止流程**：`pause`、`cancel`、`delete` 共用一套停止语义——先停止本任务的 Agent 及可写工作区的工具子进程并核实写入已结束；有本任务产生的未提交文件变更时由程序回滚这些变更（恢复被修改/删除的文件、清除本任务新增文件），保留用户原有改动、任务外改动与已完成的 Git 提交。回滚依据 preflight 冻结的干净基线：基线缺失（preflight 未冻结）或 HEAD 偏离基线线无法归属时，返回 `stop_rollback_unsafe` 并保留停止请求，处理工作区后重试同一命令即可收敛。任一受管仓库已经合回交付分支时，pause/cancel/delete 不释放队列，任务保持 `blocked`（`delivery_incomplete`），已合回的提交保留。操作由执行端处理，daemon 停止调度时也能受理和完成；CLI 与 JSON 区分已受理（worker 收尾中）与已完成。
 - **暂停**：`paused` 不自动重启、不占项目队列，后续任务独立运行；保留输入、停止记录与仍有效的执行事实。重复暂停幂等成功，`completed/cancelled` 拒绝暂停。预算耗尽的自动暂停同样保留供恢复使用的工作成果。
 - **取消**：没有本任务活进程且无待收尾操作的排队/暂停任务直接取消；`completed` 任务接受取消并记录 `previous_state=completed`（保留结果、报告与提交，终态时间不刷新）；重复取消幂等成功。已归档任务按归档侧规则取消，不重回热库。
 - **删除**：删除移除任务记录、从表、专属任务数据、调度入口与归档材料，保留工作区、Git 提交与 Agent 原生会话库。幂等键变为墓碑：同键重提返回 `task_deleted`，换新键才是新任务。重复删除返回成功且 `deleted=false`，HTTP 丢响应可安全重试。
@@ -254,7 +254,7 @@ snow-agent task resume t-...    # 核实事实（进程/上报/Git/基线）后�
 - **恢复**：`resume` 支持 `paused` 与既有 `blocked/unknown` 任务；`queued/running/completed/cancelled` 拒绝恢复（`cancelled` 不再有 `worktree_not_clean` 例外）。恢复先核实停止收尾、活进程、输入快照、上报与 Git 基线（基线被后续任务移离时返回 `resume_not_ready` 并保持 `paused`），核实通过后原子清理阻塞标记、重置预算、排到该项目**当前队尾**（不抢占 running、不倒插等待任务，保留原 task_id 与不可变 `seq`）。重复 resume 不会再追加队列或重置预算。有会话则续接同一会话；实现阶段缺会话时从不可变方案与已核实事实开新会话；commit 阶段缺会话时建立只补报剩余提交消息的新会话。因写入停止核验超时进入 `blocked`（`agent_processes_alive`）的任务在进程组仍存活时保持阻塞；进程组退出后 Daemon 自动按同一核实表 requeue（已有有效 `committed` 报告则直接进入 `finalize` 并复用原提交），无需人工 `resume`。
 - **工作区一致性**：实现上报自动记录实际变更与候选树；提交时必须保持内容、HEAD、分支与仓库身份一致。自测产生的临时文件应按项目规则忽略或处理后再报，实现上报的 `no_change` 必须与实际 Git 状态一致。
 
-Snow 等待 Agent 轮次自然结束或收到停止请求。同项目任务严格按入队顺序串行，持有队列执行权的只有 `queued/running/blocked/unknown`；`paused` 与终态不占位，后续任务独立尝试，但活 Agent 与重叠仓库始终互斥。不同项目并行，重叠仓库不并发写入。
+Snow 等待 Agent 轮次自然结束或收到停止请求。同一交付分支（仓库公共目录 + 提交时绑定的分支）严格按入队顺序串行，持有队列执行权的只有 `queued/running/blocked/unknown`；`paused` 与终态不占位。不同分支、不同仓库可以并行，重叠仓库不并发写入。直接在原分支上执行的任务仍走受控提交；隔离检出的提交在结项阶段合回后才算完成。中断发生在临时提交之后、写回之后尚未记账、或多仓库只合回一部分时，恢复沿用已绑定的目标并复用已经落在该分支上的提交，剩余仓库核验完成后才放行后续任务。
 
 ### 5. 阶段上报（由执行 Agent 调用）
 

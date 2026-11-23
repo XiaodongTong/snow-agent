@@ -10,7 +10,8 @@ DELEGATE_SUBMIT = _leaf(
     usage=(
         "snow-agent delegate submit --cwd PATH --agent AGENT --title TITLE"
         " (--file FILE | --task TEXT)"
-        " [--host HOST] [--workflow coding|free] [--idempotency-key KEY]"
+        " [--deliver-from PATH] [--host HOST] [--workflow coding|free]"
+        " [--idempotency-key KEY]"
     ),
     details=(
         "The plan file is read on the calling machine, transferred as an immutable"
@@ -36,7 +37,21 @@ DELEGATE_SUBMIT = _leaf(
     ),
     options=(
         _value(
-            "--cwd", "PATH", "Project root on the execution host (queue boundary).", required=True
+            "--cwd",
+            "PATH",
+            "Execution directory on the execution host. A subdirectory of a"
+            " worktree belongs to that worktree's delivery branch.",
+            required=True,
+        ),
+        _value(
+            "--deliver-from",
+            "PATH",
+            "Workspace checked out on the branch that should receive commits"
+            " when --cwd is an isolation worktree or temporary branch. Snow"
+            " reads the branch from that checkout at submit time and keeps it"
+            " if the workspace later switches branches. A branch name is not"
+            " accepted. Omit it to deliver to the branch checked out at --cwd"
+            " (including a linked worktree on a named branch).",
         ),
         _value(
             "--agent",
@@ -119,7 +134,8 @@ DELEGATE_SUBMIT = _leaf(
         " --json: the full task view (task_id, seq, host, project, agent, workflow,"
         " state, stage, started_at, terminal_at, title, source_path, queue_position,"
         " blocked_by, session, plan_adjustments, validation, preflight_commits,"
-        " commits, error, next_steps; model_selection_request when a"
+        " commits, delivery (branch, source checkout, landed head, pending"
+        " reason), error, next_steps; model_selection_request when a"
         " provider/model/reasoning/fast selection was submitted)."
     ),
     errors=(
@@ -146,6 +162,12 @@ DELEGATE_SUBMIT = _leaf(
         ),
         ("unknown_agent", "The agent is not a delivered delegation target."),
         ("invalid_cwd", "The project path does not exist on the execution device."),
+        (
+            "delivery_target_unverified",
+            "The delivery branch could not be read from a named checkout before"
+            " an agent starts. Pass --deliver-from as that workspace. A branch"
+            " name, shared history, or worktree path is not sufficient.",
+        ),
         ("invalid_task_input", "Empty, oversized or non-UTF-8 plan text."),
         (
             "invalid_task_title",
@@ -485,7 +507,7 @@ TASK_DELETE = _leaf(
 TASK_RESUME = _leaf(
     path=("task", "resume"),
     summary="Verify a paused/blocked/unknown task and continue it.",
-    usage="snow-agent task resume TASK_ID [--host HOST]",
+    usage="snow-agent task resume TASK_ID [--deliver-from PATH] [--host HOST]",
     details=(
         "Resume first re-verifies recorded facts (processes stopped, reports,"
         " git baselines), then requeues the task at the current queue tail of"
@@ -499,11 +521,21 @@ TASK_RESUME = _leaf(
         " Completed and cancelled tasks are never resumed; a queued or running"
         " task rejects resume. If a later task moved a repository off this"
         " task's frozen baseline, resume returns resume_not_ready and keeps"
-        " the paused state untouched."
+        " the paused state untouched. A task blocked with"
+        " delivery_target_required resumes only with --deliver-from pointing"
+        " at the workspace checked out on the branch that should receive the"
+        " commits; Snow reads that checkout and does not accept a branch name."
     ),
     arguments=(ArgDecl(name="TASK_ID", help="Task id."),),
     options=(
         _value("--host", "HOST", "Execution device: 'local' or a paired device.", default="local"),
+        _value(
+            "--deliver-from",
+            "PATH",
+            "Workspace checked out on the delivery branch. Required when the"
+            " task has no verified target yet. Ignored as a retarget when the"
+            " task is already bound to that same branch.",
+        ),
     ),
     examples=("snow-agent task resume t-0000000000000000",),
     output="stdout: resume verdict; --json: {schema_version, ok, state, stage, verification}.",

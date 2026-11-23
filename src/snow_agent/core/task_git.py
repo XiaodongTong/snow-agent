@@ -123,8 +123,9 @@ def discover_repos(root: Path) -> list[RepoInfo]:
             next_steps=("Check the --cwd path on the execution host.",),
         )
     repo_dirs: list[Path] = []
-    if _has_git_entry(root):
-        repo_dirs.append(root)
+    enclosing = _enclosing_worktree(root)
+    if enclosing is not None:
+        repo_dirs.append(enclosing)
     current: list[tuple[Path, int]] = [(root, 0)]
     while current:
         nxt: list[tuple[Path, int]] = []
@@ -193,6 +194,63 @@ def _current_branch(repo: Path) -> str | None:
         return run_git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip() or None
     except SnowError:
         return None
+
+
+def named_branch(repo: Path) -> str | None:
+    """The branch checked out at ``repo``, or None when HEAD is detached.
+
+    Reads the symbolic ref. A caller-supplied branch name is not accepted.
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "symbolic-ref", "--quiet", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=_GIT_TIMEOUT_S,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    ref = proc.stdout.strip()
+    prefix = "refs/heads/"
+    if not ref.startswith(prefix):
+        return None
+    name = ref[len(prefix):]
+    return name or None
+
+
+def list_worktrees(repo: Path) -> list[dict[str, str]]:
+    """Porcelain worktree list. ``branch`` is omitted when HEAD is detached."""
+    raw = run_git(repo, "worktree", "list", "--porcelain")
+    items: list[dict[str, str]] = []
+    current: dict[str, str] = {}
+    for line in raw.splitlines():
+        if not line:
+            if current.get("path"):
+                items.append(current)
+            current = {}
+            continue
+        if line.startswith("worktree "):
+            current["path"] = line[len("worktree "):]
+        elif line.startswith("branch "):
+            current["branch"] = line[len("branch "):]
+        elif line.startswith("HEAD "):
+            current["head"] = line[len("HEAD "):]
+    if current.get("path"):
+        items.append(current)
+    return items
+
+
+def _enclosing_worktree(path: Path) -> Path | None:
+    """Nearest worktree root at ``path`` or above it, without following links."""
+    current = path.resolve()
+    for candidate in (current, *current.parents):
+        if _has_git_entry(candidate):
+            return candidate
+        if candidate.parent == candidate:
+            break
+    return None
 
 
 def _resolve_git_path(repo: Path, raw: str) -> Path:

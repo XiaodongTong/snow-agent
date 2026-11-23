@@ -28,6 +28,7 @@ from .render import (
     render_command_line,
     render_error,
     render_host_line,
+    render_model_catalog,
     success_envelope,
 )
 
@@ -367,6 +368,7 @@ def _cmd_delegate_submit(parsed: ParsedInvocation) -> int:
         model=parsed.options.get("--model"),
         reasoning=parsed.options.get("--reasoning"),
         fast=bool(parsed.options.get("--fast")),
+        deliver_from=parsed.options.get("--deliver-from") or None,
     )
     if parsed.options.get("--json"):
         emit_json(success_envelope(result))
@@ -400,118 +402,8 @@ def _cmd_delegate_models(parsed: ParsedInvocation) -> int:
     if parsed.options.get("--json"):
         emit_json(success_envelope({"catalog": catalog}))
         return 0
-    print(_render_model_catalog(catalog))
+    print(render_model_catalog(catalog))
     return 0
-
-
-def _render_model_catalog(catalog: dict) -> str:
-    """Layered text view of one agent's normalized model catalog."""
-    lines = [f"Model catalog for {catalog['agent']} (source: {catalog['source']}"]
-    if catalog.get("source_command"):
-        lines[0] += f", via '{catalog['source_command']}'"
-    lines[0] += ")"
-    account = catalog.get("account")
-    if isinstance(account, dict) and account.get("family"):
-        acct_bits = [f"family: {account['family']}"]
-        if account.get("status"):
-            acct_bits.append(f"status: {account['status']}")
-        if account.get("coding_plan_connection"):
-            acct_bits.append(f"coding_plan: {account['coding_plan_connection']}")
-        lines.append(f"account: {', '.join(acct_bits)}")
-    for group in catalog.get("providers") or []:
-        provider = group.get("provider")
-        has_plan_meta = any(group.get(k) for k in ("label", "availability", "source"))
-        if has_plan_meta:
-            header_parts = []
-            if group.get("label"):
-                header_parts.append(str(group["label"]))
-            if provider:
-                header_parts.append(f"({provider})" if header_parts else f"provider {provider}")
-            meta = []
-            if group.get("source"):
-                meta.append(f"source: {group['source']}")
-            if group.get("availability"):
-                meta.append(f"status: {group['availability']}")
-            header = " ".join(header_parts) or "plan"
-            if meta:
-                header += f"  [{', '.join(meta)}]"
-            lines.append(f"{header}:")
-        elif provider:
-            lines.append(f"provider {provider}:")
-        group_models = group.get("models") or []
-        for entry in group_models:
-            row = f"  {entry['model']}"
-            levels = entry.get("reasoning")
-            if levels:
-                row += f"  reasoning: {'|'.join(levels)}"
-                if entry.get("default_reasoning"):
-                    row += f" (default {entry['default_reasoning']})"
-            elif entry.get("default_reasoning"):
-                row += f"  reasoning: {entry['default_reasoning']} (only level)"
-            if entry.get("fast"):
-                row += "  [fast]"
-            if entry.get("policy") == "deny":
-                row += "  [denied]"
-            elif entry.get("policy") == "explicit":
-                row += "  [explicit]"
-            if entry.get("usable") is False:
-                row += "  [quota exhausted]"
-            lines.append(row)
-        if not group_models and has_plan_meta:
-            detail = group.get("availability_detail")
-            lines.append(f"  (no entitled models — {detail})" if detail else "  (no models)")
-            known = group.get("known_models") or []
-            if known:
-                lines.append(f"  candidates: {', '.join(str(m) for m in known)}")
-    default = catalog.get("default")
-    if default:
-        bits = []
-        if default.get("label"):
-            label = str(default["label"])
-            bits.append(
-                f"{label} ({default['provider']})" if default.get("provider") else label
-            )
-        elif default.get("provider"):
-            bits.append(str(default["provider"]))
-        if default.get("model"):
-            bits.append(str(default["model"]))
-        if default.get("reasoning"):
-            bits.append(f"reasoning={default['reasoning']}")
-        if bits:
-            status = default.get("status")
-            avail = default.get("availability")
-            if status in ("recommended", "unavailable"):
-                suffix = f" [{status}; status: {avail}]" if avail else f" [{status}]"
-                lines.append(f"default: {' / '.join(bits)}{suffix}")
-            elif status:
-                lines.append(f"default: {' / '.join(bits)} [{status}]")
-            else:
-                lines.append(f"default: {' / '.join(bits)}")
-        fallback = default.get("fallback")
-        if isinstance(fallback, dict) and fallback.get("model"):
-            fb_bits = []
-            if fallback.get("label"):
-                fb_label = str(fallback["label"])
-                fb_bits.append(
-                    f"{fb_label} ({fallback['provider']})"
-                    if fallback.get("provider")
-                    else fb_label
-                )
-            elif fallback.get("provider"):
-                fb_bits.append(str(fallback["provider"]))
-            fb_bits.append(str(fallback["model"]))
-            if fallback.get("reasoning"):
-                fb_bits.append(f"reasoning={fallback['reasoning']}")
-            lines.append(f"fallback: {' / '.join(fb_bits)}")
-    else:
-        lines.append("default: the agent's own current selection (submit without"
-                     " the selection options)")
-    if catalog.get("fast_supported"):
-        lines.append("fast tier: supported (--fast, defaults to false)")
-    notes = catalog.get("notes")
-    if notes:
-        lines.append(f"notes: {notes}")
-    return "\n".join(lines)
 
 
 def _cmd_delegate_targets(parsed: ParsedInvocation) -> int:
@@ -908,6 +800,15 @@ def _cmd_task_show(parsed: ParsedInvocation) -> int:
             print(f"commit: {commit['repo']}  no change")
         else:
             print(f"commit: {commit['repo']}  {commit['parent'][:8]} -> {commit['head'][:8]}")
+    for item in task.get("delivery") or []:
+        landed = item.get("landed_head")
+        landed_text = "not landed" if not landed else landed[:8]
+        if item.get("no_change"):
+            landed_text = "no change"
+        line = f"delivery: {item.get('branch')}  {item.get('repo')}  {landed_text}"
+        if item.get("pending_reason"):
+            line += f"  pending: {item['pending_reason']}"
+        print(line)
     if task.get("error"):
         print(f"error: {task['error'].get('code')}")
     for step in task.get("next_steps") or []:
@@ -925,6 +826,10 @@ def _cmd_task_cancel(parsed: ParsedInvocation) -> int:
     if result.get("archived"):
         print(f"Archived task {result['task_id']} is {result.get('state')}.")
         return 0
+    if result.get("delivery_kept"):
+        print(f"Task {result['task_id']} kept its landed commits and stays blocked.")
+        print(f"  {result.get('note', '')}")
+        return 0
     if result.get("cancelled_now"):
         previous = result.get("previous_state")
         note = f" (previously {previous})" if previous and previous != "queued" else ""
@@ -941,6 +846,10 @@ def _cmd_task_pause(parsed: ParsedInvocation) -> int:
     )
     if parsed.options.get("--json"):
         emit_json(success_envelope(result))
+        return 0
+    if result.get("delivery_kept"):
+        print(f"Task {result['task_id']} kept its landed commits and stays blocked.")
+        print(f"  {result.get('note', '')}")
         return 0
     if result.get("paused_now"):
         print(f"Task {result['task_id']} paused; it no longer holds its project queue.")
@@ -967,7 +876,9 @@ def _cmd_task_delete(parsed: ParsedInvocation) -> int:
 
 def _cmd_task_resume(parsed: ParsedInvocation) -> int:
     result = services.resume_delegation(
-        parsed.arguments["TASK_ID"], host=str(parsed.options.get("--host", "local"))
+        parsed.arguments["TASK_ID"],
+        host=str(parsed.options.get("--host", "local")),
+        deliver_from=parsed.options.get("--deliver-from") or None,
     )
     if parsed.options.get("--json"):
         emit_json(success_envelope(result))
