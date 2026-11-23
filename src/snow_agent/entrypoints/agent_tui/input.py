@@ -47,8 +47,10 @@ class ChatInput(TextArea):
     """
 
     BINDINGS = [
-        Binding("enter", "submit", "Send", show=True),
-        Binding("shift+enter", "newline", "Newline", show=True),
+        # enter/newline are universal chat gestures: routed in _on_key, kept
+        # out of the footer; the bindings stay for direct action dispatch.
+        Binding("enter", "submit", "Send", show=False),
+        Binding("shift+enter", "newline", "Newline", show=False),
         Binding("ctrl+r", "history_search", "Search", show=True),
         Binding("ctrl+o", "toggle_turns", "Collapse", show=True),
         Binding("ctrl+t", "toggle_view", "Final only", show=True),

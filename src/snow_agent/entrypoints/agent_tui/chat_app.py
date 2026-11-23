@@ -309,7 +309,7 @@ class AgentTuiApp(App[None]):
         elif chat.last_outcome == "cancelled":
             text = "stopped"
         else:
-            text = "ready - enter sends · shift+enter newline · / commands · ? help"
+            text = "ready"
         if queued and not chat.turn_running and not self._exit_window_open:
             text += f" · {len(queued)} queued"
         if (

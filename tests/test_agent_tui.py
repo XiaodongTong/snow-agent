@@ -52,13 +52,14 @@ def test_app_builds_with_fake_factory_and_header(tmp_path: Path) -> None:
             assert app.workspace_path == app._tools.root
             assert app.turn_running is False
             assert app.session is sessions[first.id]
-            # compact status line with shift+enter hint, no ctrl+j
+            # compact status line: state only, no enter/slash usage tutorial
             status = str(app.query_one("#status", Static).content)
-            assert "ready" in status and "enter" in status and "shift+enter" in status
+            assert "ready" in status
+            assert "enter" not in status and "/ commands" not in status
             assert "ctrl+j" not in status
-            # footer shows shift+enter Newline, never ctrl+j or esc Stop
+            # footer documents app-specific keys only: no enter/newline, no ctrl+j or esc Stop
             footer_text = app.screen._compositor.render_strips()[-1].text
-            assert "Newline" in footer_text
+            assert "Send" not in footer_text and "Newline" not in footer_text
             assert "^j" not in footer_text and "ctrl+j" not in footer_text
             assert "Stop" not in footer_text or "^c" in footer_text
             assert "esc Stop" not in footer_text
