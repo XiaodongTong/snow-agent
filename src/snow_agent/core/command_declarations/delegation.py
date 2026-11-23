@@ -30,10 +30,11 @@ DELEGATE_SUBMIT = _leaf(
         " to produce a report or doing research. The daemon must be running"
         " on the execution device. Without"
         " --provider/--model/--reasoning/--fast the agent keeps using the model"
-        " the user last selected there (ZCode always pins its own account-plan"
-        " model); a specified selection is persisted with the task, applied on"
-        " every round including resumes, and validated against the target's"
-        " live model catalog when it starts."
+        " the user last selected there. ZCode instead applies its account-plan"
+        " rules, or the requested --model when one was submitted. A specified"
+        " selection is persisted with the task, applied on every round"
+        " including resumes, and validated against the target's live model"
+        " catalog when it starts."
     ),
     options=(
         _value(
@@ -98,8 +99,10 @@ DELEGATE_SUBMIT = _leaf(
             "MODEL",
             "Model id exactly as 'delegate models --agent AGENT' lists it"
             " (opencode takes provider/model). Omit to keep that agent's current"
-            " model. Cursor instead launches a policy-approved standard model,"
-            " and ZCode pins from the account plan.",
+            " model. Cursor instead launches a policy-approved standard model."
+            " ZCode checks the id against the current plan, live entitlement"
+            " and delegation policy on the execution device, and keeps that"
+            " plan, model and reasoning for later rounds.",
         ),
         _value(
             "--reasoning",
@@ -176,8 +179,20 @@ DELEGATE_SUBMIT = _leaf(
         ("idempotency_conflict", "The idempotency key was reused with different input."),
         (
             "model_selection_unsupported",
-            "The target does not accept a task-level selection (zcode pins its"
-            " own account-plan model).",
+            "The target does not accept a task-level selection.",
+        ),
+        (
+            "model_unknown",
+            "The ZCode model is not in the resolved catalog. No model request is sent.",
+        ),
+        (
+            "model_unavailable",
+            "The ZCode model is outside the current plan or entitlement."
+            " Snow does not substitute another model.",
+        ),
+        (
+            "agent_model_unavailable",
+            "The ZCode plan, model or reasoning fixed at first start is no longer usable.",
         ),
         (
             "model_option_unsupported",
@@ -187,7 +202,8 @@ DELEGATE_SUBMIT = _leaf(
             "model_policy_rejected",
             "The model or tier is outside the delegation policy. The error lists"
             " alternatives. Cursor fast on Composer 2.5, Grok 4.5, Grok 4.6 and"
-            " unapproved ids are rejected at submit.",
+            " unapproved ids are rejected at submit. A denied ZCode model is"
+            " rejected on the execution device before a model request.",
         ),
     ),
     side_effects=(
@@ -237,8 +253,9 @@ DELEGATE_MODELS = _leaf(
         " and Coding Plan (connected plan plus the effective catalog). Cursor"
         " and zcode rows carry policy allow/deny/explicit marks. native rows,"
         " allowed_models and default are distinct; default is the id a new"
-        " task launches. zcode still rejects task-level selection options."
-        " For targets that accept task-level selection, use an allowed id"
+        " task launches. zcode accepts a task-level --model and rejects"
+        " --provider, --reasoning and --fast. For targets that accept"
+        " task-level selection, use an allowed id"
         " from the catalog in 'delegate submit'."
     ),
     options=(

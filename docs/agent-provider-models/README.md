@@ -2,7 +2,7 @@
 
 六个委派目标（Codex、OpenCode、Claude Code、Antigravity、ZCode、Cursor）的模型目录查询能力与单任务指定能力实测结论。调研日期 2026-11-19，实测环境为本机 macOS arm64（各目标版本见分篇），ZCode 部分沿用同日的选模调研。[ZCode 选模调研](../agent-delegation-research/model-selection.md)
 
-Snow 已按本结论交付对应产品能力：`snow-agent delegate models --agent AGENT` 返回下表规范化目录；`delegate submit` 接受 `--provider/--model/--reasoning/--fast`。Codex、OpenCode、Claude Code 与 Antigravity 在未指定时保持目标自己的当前模型。Cursor 与 ZCode 用版本化策略 `src/snow_agent/core/delegation_model_policy.json` 在执行端账号的可见型号里选择，不把原生当前值或新出现的目录项自动当成允许项。ZCode 不接受任务级选模选项。现行命令契约见 [CLI 使用指南](../cli-usage.md)。
+Snow 已按本结论交付对应产品能力：`snow-agent delegate models --agent AGENT` 返回下表规范化目录；`delegate submit` 接受 `--provider/--model/--reasoning/--fast`。Codex、OpenCode、Claude Code 与 Antigravity 在未指定时保持目标自己的当前模型。Cursor 与 ZCode 用版本化策略 `src/snow_agent/core/delegation_model_policy.json` 在执行端账号的可见型号里选择，不把原生当前值或新出现的目录项自动当成允许项。ZCode 接受任务级 `--model`，不接受 `--provider`、`--reasoning` 和 `--fast`。现行命令契约见 [CLI 使用指南](../cli-usage.md)。
 
 ## 查询表：能查到哪些可用组合
 
@@ -23,7 +23,7 @@ Snow 已按本结论交付对应产品能力：`snow-agent delegate models --age
 | OpenCode | `-m provider/model` 复合（必须成组），server log `llm.runtime selected` 实证 | 同左 | `--variant <key>`，仅 help 与目录佐证，本机凭据过期未复现真实生成 | 不支持 | `run -s <id>` 接受 `-m/--variant` | provider 不在目录时透传（可能是 config 自定义 provider）；原生错误形同为笼统 UnknownError |
 | Claude Code | 不接受 | `--model <别名或全名>`，回执 `modelUsage` 实证（别名经中转映射为实际模型） | `--effort <level>`，接受已验证，实际档位效果无法与账号侧区分 | 不接受 | `--resume` 轮同样附加（help 层面；真实续接未复测） | 目录不可枚举，值透传；`modelUsage` 是唯一生效证据 |
 | Antigravity | 不接受 | `--model <id>`，会话库 blob 记录所传 id 实证 | `--effort <level>`，原生组合成 `gemini-3.8-flash-low` 落库实证 | 不接受 | `--conversation` 轮同样附加 | 内嵌后缀 id 与 `--effort` 冲突时 Snow 拒绝（原生优先级未验证） |
-| ZCode | 不接受（任务级指定整体拒绝） | 不接受；适配器按策略和账号套餐固定 | 不接受 | 不接受 | 任务自身 `zcode-model.json` 固定仍合规的选择，各轮一致 | 固定项不再合规时失败，不改启动禁用型号。见 [model-selection](../agent-delegation-research/model-selection.md) |
+| ZCode | 不接受 | `--model <id>`，执行端按当前套餐、实时权益和策略校验；`task show` 的 `model_selection_request` 与 `model_selection` 可核对 | 不接受；沿用桌面同模型档位，否则 `high` | 不接受 | 任务自身 `zcode-model.json` 固定首次成功的套餐、模型和思考强度 | 未知、权益不可用或策略拒绝在模型请求前失败，不改选。固定项失效同样失败。见 [model-selection](../agent-delegation-research/model-selection.md) |
 | Cursor | 不接受 | `--model <id>`，stream-json init 事件 `model` 字段实证 | 组合进 id 后缀（Snow 按 base+reasoning 组合并对目录校验）。high 可以留在标准档 | 仅 Grok 4.7 等策略标为 explicit 的型号，且必须是本任务显式请求并被账号目录列出。原生当前值不能授权 fast | `--resume` 轮使用已固定且仍合规的 id | 未指定时也传明确的 `--model`。Composer 2.5 Fast、Grok 4.5/4.6、auto 和未批准型号在提交时拒绝。组合 id 不在目录时启动前拒绝 |
 
 ## Snow 侧规范化目录

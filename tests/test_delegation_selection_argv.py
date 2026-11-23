@@ -207,17 +207,25 @@ def test_submit_selection_persistence_idempotency_and_zcode_rule(
             store=store,
         )
     assert err.value.code == "idempotency_conflict"
-    # zcode rejects any selection
+    accepted = delegation.submit_task(
+        cwd=str(repo),
+        agent="zcode",
+        input_text="plan",
+        idempotency_key="unit-zcode",
+        selection=ModelSelection(model="GLM-5.4"),
+        store=store,
+    )
+    assert accepted["model_selection_request"] == {"model": "GLM-5.4"}
     with pytest.raises(SnowError) as err:
         delegation.submit_task(
             cwd=str(repo),
             agent="zcode",
             input_text="plan",
-            idempotency_key="unit-zcode",
-            selection=ModelSelection(model="glm-5.3"),
+            idempotency_key="unit-zcode-tier",
+            selection=ModelSelection(model="GLM-5.4", reasoning="high"),
             store=store,
         )
-    assert err.value.code == "model_selection_unsupported"
+    assert err.value.code == "model_option_unsupported"
     # a legacy replay without a selection still matches the stored fingerprint
     legacy = delegation.submit_task(
         cwd=str(repo),

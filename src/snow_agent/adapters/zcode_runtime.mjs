@@ -137,16 +137,16 @@ function chooseRelease(bundled, active) {
   const activeStrict = isStrictRelease(active);
   if (bundledStrict && activeStrict) {
     if (bundled.revision === active.revision && JSON.stringify(bundled) !== JSON.stringify(active)) {
-      return { builtin: bundled, source: 'bundled', revision: bundled.revision };
+      return { builtin: bundled, source: 'bundled', revision: bundled.revision, origin: 'bundled' };
     }
     if (active.revision > bundled.revision) {
-      return { builtin: active, source: 'effective', revision: active.revision };
+      return { builtin: active, source: 'effective', revision: active.revision, origin: 'active' };
     }
-    return { builtin: bundled, source: 'bundled', revision: bundled.revision };
+    return { builtin: bundled, source: 'bundled', revision: bundled.revision, origin: 'bundled' };
   }
-  if (activeStrict) return { builtin: active, source: 'effective', revision: active.revision };
-  if (bundledStrict) return { builtin: bundled, source: 'bundled', revision: bundled.revision };
-  if (hasProviderRules(bundled)) return { builtin: bundled, source: 'bundled', revision: null };
+  if (activeStrict) return { builtin: active, source: 'effective', revision: active.revision, origin: 'active' };
+  if (bundledStrict) return { builtin: bundled, source: 'bundled', revision: bundled.revision, origin: 'bundled' };
+  if (hasProviderRules(bundled)) return { builtin: bundled, source: 'bundled', revision: null, origin: 'bundled' };
   return null;
 }
 
@@ -163,6 +163,7 @@ async function loadBuiltinCatalog(resources, appVersion, settings) {
         source: 'override',
         revision: isStrictRelease(data) ? data.revision : null,
       },
+      catalog_path: explicit,
     };
   }
   const bundledPath = await findBundledProvider(resources);
@@ -171,7 +172,12 @@ async function loadBuiltinCatalog(resources, appVersion, settings) {
   const active = activePath ? await readJsonAllowInvalid(activePath) : null;
   const chosen = chooseRelease(bundled, active);
   if (!chosen) throw new Error('ZCode catalog is unavailable');
-  return { builtin: chosen.builtin, builtin_catalog: { source: chosen.source, revision: chosen.revision } };
+  const catalogPath = chosen.origin === 'active' ? activePath : bundledPath;
+  return {
+    builtin: chosen.builtin,
+    builtin_catalog: { source: chosen.source, revision: chosen.revision },
+    catalog_path: catalogPath,
+  };
 }
 
 export function extractBuiltinCatalog(builtin, family) {
@@ -407,6 +413,61 @@ export function chooseCodingPlanModel(
   return compliant[0] || null;
 }
 
+export function classifyRequestedModel(requested, {
+  liveStartModels,
+  startStatus,
+  codingModels,
+  codingPlan,
+  codingConnected,
+  catalogIds,
+  policy = null,
+}) {
+  const rules = policyRules(policy);
+  const startNative = findNative(requested, liveStartModels || []);
+  if (startNative && isPlanCompliant(startNative, 'start-plan', rules)) {
+    return { plan: 'start-plan', model: startNative };
+  }
+  const codingNative = codingConnected ? findNative(requested, codingModels) : null;
+  if (startNative && !isPlanCompliant(startNative, 'start-plan', rules)) {
+    if (!(codingNative && isPlanCompliant(codingNative, codingPlan, rules))) {
+      rejectPinned(startNative, 'start-plan', rankedLive(liveStartModels || [], rules));
+    }
+  }
+  if (codingConnected && codingPlan) {
+    if (codingNative && isPlanCompliant(codingNative, codingPlan, rules)) {
+      return { plan: codingPlan, model: codingNative };
+    }
+    if (codingNative) {
+      const compliant = (codingModels || []).filter(item => isPlanCompliant(item, codingPlan, rules));
+      rejectPinned(codingNative, codingPlan, compliant);
+    }
+  }
+  const known = findNative(requested, catalogIds || []);
+  if (isDenied(requested, rules)) {
+    const plan = codingConnected ? codingPlan : 'start-plan';
+    const alternatives = codingConnected
+      ? (codingModels || []).filter(item => isPlanCompliant(item, plan, rules))
+      : rankedLive(liveStartModels || [], rules);
+    rejectPinned(known || requested, plan, alternatives);
+  }
+  if (!known && !startNative) {
+    throw new SafeError('model_unknown', `Model ${requested} is not in the ZCode catalog.`);
+  }
+  const why = startStatus === 'query_failed'
+    ? 'Start Plan entitlement could not be confirmed'
+    : startStatus === 'quota_exhausted'
+      ? 'Start Plan quota is exhausted'
+      : startStatus === 'expired'
+        ? 'Start Plan is expired'
+        : codingConnected
+          ? `it is not listed for the connected ${codingPlan}`
+          : 'no supported Coding Plan is connected and Start Plan does not grant it';
+  throw new SafeError(
+    'model_unavailable',
+    `Model ${known || requested} is not available for this account: ${why}.`,
+  );
+}
+
 function summarizeDesktopDefault(personal) {
   const sel = personal?.config?.defaultModelSelection;
   if (!sel || typeof sel !== 'object') return null;
@@ -570,7 +631,7 @@ async function queryCatalog(resources, appVersion) {
   }));
 }
 
-async function prepareTask(resources, directory, pinnedFile, appVersion) {
+async function prepareTask(resources, directory, pinnedFile, appVersion, requestedModel) {
   const privateDir = await fs.mkdtemp(path.join(directory, 'zcode-runtime-'));
   await fs.chmod(privateDir, 0o700);
   try {
@@ -645,6 +706,10 @@ async function prepareTask(resources, directory, pinnedFile, appVersion) {
     let credentialExpiresAtMs = null;
     let startStatus = pinned?.start_status || 'not_checked';
     let liveStartModels = [];
+    let requestedChoice = null;
+    const requested = !pinned && typeof requestedModel === 'string' && requestedModel.trim()
+      ? requestedModel.trim()
+      : null;
     const endpoint = settings.zcodeEndpointOrigin || 'https://zcode.z.ai';
     if (!pinned || pinned.plan === 'start-plan') {
       let inspection;
@@ -669,8 +734,22 @@ async function prepareTask(resources, directory, pinnedFile, appVersion) {
         ? 'query_failed'
         : (inspection.status === 'available' ? 'available' : 'unavailable');
       liveStartModels = Array.isArray(inspection.usable_models) ? inspection.usable_models : [];
-      if (liveStartModels.length && jwt) {
-        const model = chooseStartPlanModel(liveStartModels, pinned?.model ?? null);
+      if (requested) {
+        const codingPlan = connection.connected ? connection.kind : null;
+        const codingConnected = codingPlan === 'individual-coding-plan' || codingPlan === 'team-coding-plan';
+        requestedChoice = classifyRequestedModel(requested, {
+          liveStartModels,
+          startStatus: inspection.status,
+          codingModels: codingPlan === 'team-coding-plan' ? catalog.teamModels : catalog.individualModels,
+          codingPlan,
+          codingConnected,
+          catalogIds: catalog.allNormalizationIds,
+        });
+      }
+      if ((!requestedChoice || requestedChoice.plan === 'start-plan') && liveStartModels.length && jwt) {
+        const model = requestedChoice
+          ? requestedChoice.model
+          : chooseStartPlanModel(liveStartModels, pinned?.model ?? null);
         if (model) {
           let signing = null;
           const loginToken = await store.load(`oauth:${family}:access_token`);
@@ -711,6 +790,23 @@ async function prepareTask(resources, directory, pinnedFile, appVersion) {
           'The pinned ZCode Start Plan or its model is no longer available.',
         );
       }
+      if (requestedChoice?.plan === 'start-plan' && !selection) {
+        const fallbackPlan = connection.connected ? connection.kind : null;
+        const fallbackModels = fallbackPlan === 'team-coding-plan'
+          ? catalog.teamModels
+          : catalog.individualModels;
+        const fallback = fallbackPlan === 'individual-coding-plan' || fallbackPlan === 'team-coding-plan'
+          ? findNative(requestedChoice.model, fallbackModels)
+          : null;
+        if (fallback && isPlanCompliant(fallback, fallbackPlan)) {
+          requestedChoice = { plan: fallbackPlan, model: fallback };
+        } else {
+          throw new SafeError(
+            'model_unavailable',
+            `Model ${requestedChoice.model} is granted by Start Plan but its request credential is unavailable, and the connected Coding Plan cannot serve that model.`,
+          );
+        }
+      }
     }
     if (!selection) {
       const plan = pinned?.plan || (connection.connected ? connection.kind : null);
@@ -727,7 +823,9 @@ async function prepareTask(resources, directory, pinnedFile, appVersion) {
         );
       }
       const codingModels = plan === 'team-coding-plan' ? catalog.teamModels : catalog.individualModels;
-      const model = chooseCodingPlanModel(codingModels, family, plan, defaultSelection, pinned?.model ?? null);
+      const model = requestedChoice
+        ? requestedChoice.model
+        : chooseCodingPlanModel(codingModels, family, plan, defaultSelection, pinned?.model ?? null);
       if (!model) {
         if (pinned?.model) {
           throw new SafeError(
@@ -832,6 +930,7 @@ async function prepareTask(resources, directory, pinnedFile, appVersion) {
       start_status: startStatus,
       app_version: appVersion,
       credential_expires_at: credentialExpiresAtMs ? formatUtcIso(credentialExpiresAtMs) : null,
+      catalog_path: loaded.catalog_path,
     }));
   } catch (error) {
     await fs.rm(privateDir, { recursive: true, force: true });
@@ -863,8 +962,8 @@ async function main() {
     }
     return;
   }
-  const [resources, directory, pinnedFile, appVersion] = args;
-  await prepareTask(resources, directory, pinnedFile, appVersion);
+  const [resources, directory, pinnedFile, appVersion, requestedModel] = args;
+  await prepareTask(resources, directory, pinnedFile, appVersion, requestedModel);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();
