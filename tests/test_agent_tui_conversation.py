@@ -574,9 +574,48 @@ def test_finished_turns_collapse_and_expand_with_summary(tmp_path: Path) -> None
             assert all(w.display is True for w in app.query(".activity"))
             assert all(w.display is True for w in app.query(".assistant-msg"))
             assert all(w.display is False for w in app.query(".turn-summary"))
+            assert "folded" not in str(app.query_one("#header", Static).content)
+
+
+def test_keyboard_shift_tab_focuses_activity_and_esc_returns_to_input(tmp_path: Path) -> None:
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(
+        first,
+        [
+            [
+                ToolCallStarted(name="Glob", call_id="c1", arguments={"pattern": "*.md"}),
+                ToolCallFinished(
+                    name="Glob",
+                    call_id="c1",
+                    ok=True,
+                    result={"ok": True, "data": {"paths": ["a.md"], "truncated": False}},
+                ),
+                TurnFinished("done", ()),
+            ]
+        ],
+    )
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            box = app.query_one("#input", TextArea)
+            box.text = "check"
+            await pilot.press("enter")
+            await wait_until(lambda: not app.turn_running, pilot)
+            assert box.has_focus
+            await pilot.press("shift+tab")
+            await pilot.pause()
+            row = app.query(".activity")[0]
+            assert row.has_focus
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.query(".tool-detail")[0].display is True
+            await pilot.press("escape")
+            await pilot.pause()
+            assert box.has_focus
 
     asyncio.run(scenario())
-
 
 
 def test_running_turn_never_collapses(tmp_path: Path) -> None:
@@ -635,11 +674,11 @@ def test_final_only_mode_hides_process_and_keeps_outcomes(tmp_path: Path) -> Non
                 await pilot.press("enter")
                 await wait_until(lambda: not app.turn_running, pilot)
             header = app.query_one("#header", Static)
-            assert "view: full" in str(header.content)
+            assert "final-only" not in str(header.content)
 
             await pilot.press("ctrl+t")
             await pilot.pause()
-            assert "view: final-only" in str(header.content)
+            assert "final-only" in str(header.content)
             for widget in app.query(".thinking"):
                 assert widget.display is False
             for widget in app.query(".activity"):
@@ -666,7 +705,7 @@ def test_final_only_mode_hides_process_and_keeps_outcomes(tmp_path: Path) -> Non
             box.text = "/view"
             await pilot.press("enter")
             await pilot.pause()
-            assert "view: full" in str(header.content)
+            assert "final-only" not in str(header.content)
             assert all(w.display is True for w in app.query(".activity"))
             assert all(w.display is True for w in app.query(".assistant-msg"))
             assert all(w.display is False for w in app.query(".turn-summary"))
@@ -696,16 +735,19 @@ def test_view_toggle_via_slash_command_and_footer_help(tmp_path: Path) -> None:
             box.text = "/view"
             await pilot.press("enter")
             await pilot.pause()
-            assert "view: final-only" in str(app.query_one("#header", Static).content)
+            assert "final-only" in str(app.query_one("#header", Static).content)
             box.text = "/view"
             await pilot.press("enter")
             await pilot.pause()
-            assert "view: full" in str(app.query_one("#header", Static).content)
-            # /help lists the view key and command from the shared tables
+            assert "final-only" not in str(app.query_one("#header", Static).content)
+            # /help opens the unified help modal listing commands and keys from shared tables
             box.text = "/help"
             await pilot.press("enter")
             await pilot.pause()
-            joined = "\n".join(static_texts(app, ".note"))
+            joined = "\n".join(
+                str(widget.content)
+                for widget in app.screen.query_one("#help-screen").query(Static)
+            )
             assert "/view" in joined
             assert "ctrl+t" in joined
             assert "ctrl+o" in joined

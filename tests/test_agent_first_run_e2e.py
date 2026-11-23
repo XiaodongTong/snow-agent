@@ -400,8 +400,9 @@ def test_first_run_wizard_saves_config_and_enters_chat(tmp_path: Path) -> None:
 
         # After save the CLI reloads the config and starts the chat screen with
         # the resolved absolute workspace path continuously visible.
-        cli.wait_for("model: zhipu/glm-e2e-a")
-        cli.wait_for("workspace:")
+        cli.wait_for("zhipu/glm-e2e-a")
+        cli.wait_for("cwd ")
+        assert "palette" not in cli.screen_text()
         assert str(workspace.resolve()) in "".join(cli.screen_text().splitlines())
     finally:
         cli.close()
@@ -541,7 +542,7 @@ def test_pty_master_close_exits_chat_process(tmp_path: Path) -> None:
         cwd=workspace,
     )
     try:
-        cli.wait_for("model: e2e-chat-model")
+        cli.wait_for("e2e-chat-model")
         assert cli.proc.poll() is None
     finally:
         cli.close_master()
@@ -720,7 +721,7 @@ def test_chat_pty_ctrl_c_stops_esc_does_not_and_double_ctrl_c_exits(tmp_path: Pa
         cli.wait_for("ready")
 
         _press(cli, "hi", _ENTER)
-        cli.wait_for("waiting for the first token")
+        cli.wait_for("thinking…")
         assert "esc stops" not in cli.screen_text()
         time.sleep(0.3)
         # Esc must NOT cancel the running turn
@@ -780,7 +781,7 @@ def test_bare_launch_in_git_subdir_and_explicit_cwd_display_actual_workspace(
         cwd=subdir,
     )
     try:
-        cli_bare.wait_for("model: e2e-chat-model")
+        cli_bare.wait_for("e2e-chat-model")
         cli_bare.wait_for("nested-subdir")
         unwrapped = "".join(cli_bare.screen_text().splitlines())
         assert str(subdir.resolve()) in unwrapped
@@ -794,7 +795,7 @@ def test_bare_launch_in_git_subdir_and_explicit_cwd_display_actual_workspace(
         cwd=subdir,
     )
     try:
-        cli_explicit.wait_for("model: e2e-chat-model")
+        cli_explicit.wait_for("e2e-chat-model")
         cli_explicit.wait_for("explicit-target")
         unwrapped_explicit = "".join(cli_explicit.screen_text().splitlines())
         assert str(other_dir.resolve()) in unwrapped_explicit

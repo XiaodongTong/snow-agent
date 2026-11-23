@@ -107,7 +107,6 @@ def test_model_picker_search_and_current_marking(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
-
 def test_model_picker_keyboard_nav_and_thinking_direct_select_keeps_history(
     tmp_path: Path,
 ) -> None:
@@ -301,6 +300,34 @@ def test_model_id_unknown_reports_error(tmp_path: Path) -> None:
                 pilot,
             )
             assert app.current_entry.id == first.id
+
+    asyncio.run(scenario())
+
+
+def test_modals_fit_narrow_terminal_without_clipping(tmp_path: Path) -> None:
+    first, second = make_grouped_entries(tmp_path)
+    app = make_grouped_app(
+        tmp_path,
+        {first.id: FakeTuiSession(first, []), second.id: FakeTuiSession(second, [])},
+        first,
+        second,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(56, 18)) as pilot:
+            await pilot.pause()
+            picker = await open_model_picker(pilot, app)
+            dialog = app.screen.query_one("#model-picker")
+            assert dialog.region.x >= 0 and dialog.region.right <= 56
+            assert dialog.region.bottom <= 18
+            assert picker.region.height >= 3
+            await pilot.press("escape")
+            await pilot.pause()
+            await pilot.press("question_mark")
+            await pilot.pause()
+            help_dialog = app.screen.query_one("#help-screen")
+            assert help_dialog.region.x >= 0 and help_dialog.region.right <= 56
+            assert help_dialog.region.bottom <= 18
 
     asyncio.run(scenario())
 

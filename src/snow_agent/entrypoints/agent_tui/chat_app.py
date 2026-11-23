@@ -9,12 +9,12 @@ from typing import Any
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import Screen
 from textual.widgets import Footer, Static
 
 from ...core.errors import SnowError
-from .commands import CHAT_COMMANDS, _key_help_lines
+from .commands import CHAT_COMMANDS
 from .conversation import ChatScreen, ConversationView, _one_line
 from .exit_keys import _EXIT_CONFIRM_TEXT, _EXIT_WINDOW_SECONDS
 from .input import ChatInput
@@ -51,6 +51,8 @@ def _default_models_path() -> Path:
 class AgentTuiApp(App[None]):
     """Interactive conversation with the built-in agent loop."""
 
+    ENABLE_COMMAND_PALETTE = False
+
     def get_default_screen(self) -> Screen:
         # ChatScreen guards MouseDown against stale compositor mappings
         # left behind by streaming Markdown updates (upstream #6643).
@@ -64,38 +66,70 @@ class AgentTuiApp(App[None]):
         return EofAwareLinuxDriver
 
     CSS = """
-    #header {
-        height: 1;
-        padding: 0 1;
+    #top-bar {
+        height: auto;
         background: $panel;
-        overflow: hidden;
+        border-bottom: solid $accent 25%;
+        padding: 0 1;
+    }
+    #header {
+        height: auto;
+        max-height: 2;
+        color: $text;
+        text-style: bold;
     }
     #workspace-bar {
         height: auto;
         max-height: 5;
-        padding: 0 1;
-        background: $panel;
+        color: $text-muted;
+    }
+    #workspace-label {
+        width: auto;
+        margin-right: 1;
+        color: $text-muted;
+    }
+    #workspace-path {
+        width: 1fr;
+        height: auto;
         color: $text-muted;
     }
     #conversation {
         height: 1fr;
         padding: 0 1;
     }
-    #status {
-        height: 1;
+    #composer {
+        height: auto;
+        border-top: solid $panel;
         padding: 0 1;
+    }
+    #status {
+        height: auto;
         color: $text-muted;
+    }
+    #status.status-busy {
+        color: $secondary;
+    }
+    #status.status-paused {
+        color: $warning;
+    }
+    #status.status-error {
+        color: $error;
+    }
+    #status.status-exit {
+        color: $warning;
+        text-style: bold;
     }
     #queue-view {
         height: auto;
-        max-height: 6;
-        padding: 0 1;
+        max-height: 4;
         color: $secondary;
         display: none;
     }
     #command-menu {
         height: auto;
-        max-height: 6;
+        max-height: 8;
+        background: $panel;
+        border-top: solid $accent 40%;
         padding: 0 1;
         display: none;
     }
@@ -109,17 +143,30 @@ class AgentTuiApp(App[None]):
     #input {
         min-height: 3;
         max-height: 10;
+        border: round $panel;
+        background: $surface;
+    }
+    #input:focus {
+        border: round $accent;
+    }
+    .turn {
+        height: auto;
+        margin-top: 1;
     }
     .user-msg {
-        color: $accent;
-        margin-top: 1;
+        border-left: thick $accent;
+        background: $panel 50%;
+        color: $text;
+        padding: 0 1;
     }
     .assistant-msg {
         margin-top: 1;
+        padding: 0 1;
     }
     .assistant-interim {
         color: $text-muted;
         margin-top: 1;
+        padding: 0 1;
     }
     .thinking {
         color: $text-muted;
@@ -127,31 +174,41 @@ class AgentTuiApp(App[None]):
         margin-top: 1;
         padding-left: 1;
     }
+    .activity {
+        color: $secondary;
+        padding: 0 1;
+    }
+    .activity:focus {
+        background: $accent 25%;
+        color: $text;
+        text-style: bold;
+    }
     .tool-detail {
         color: $text-muted;
-        border-left: wide $panel;
-        margin-top: 1;
+        border-left: wide $secondary;
+        background: $panel 35%;
         margin-left: 2;
-        padding-left: 1;
+        padding: 0 1;
     }
     .turn-summary {
         color: $text-muted;
-        margin-top: 1;
+        padding: 0 1;
     }
-    .turn {
-        height: auto;
+    .turn-summary:focus {
+        background: $accent 25%;
+        color: $text;
+        text-style: bold;
     }
     .note {
         color: $success;
-        margin-top: 1;
-    }
-    .activity {
-        color: $secondary;
-        margin-top: 1;
+        padding: 0 1;
     }
     .error {
         color: $error;
+        border-left: thick $error;
+        background: $error 10%;
         margin-top: 1;
+        padding: 0 1;
     }
     """
 
@@ -190,8 +247,8 @@ class AgentTuiApp(App[None]):
         self._provider_saver = provider_saver
         self._status_widget = Static("", id="status", markup=False)
         self._queue_view = Static("", id="queue-view", markup=False)
-        self._command_menu = Vertical(id="command-menu")
-        self._conversation = ConversationView(id="conversation", on_change=self._update_status)
+        self._command_menu = VerticalScroll(id="command-menu")
+        self._conversation = ConversationView(id="conversation", on_change=self._transcript_changed)
         self._input = ChatInput(self, self._command_menu, id="input")
         self._chat = ChatSession(
             entry,
@@ -244,16 +301,19 @@ class AgentTuiApp(App[None]):
         return self._workspace
 
     def workspace_text(self) -> str:
-        return f"workspace: {self._workspace}"
+        return f"cwd {self._workspace}"
 
     def header_text(self) -> str:
         entry = self.current_entry
-        text = f"model: {entry.id} · {entry.display_provider}"
+        parts = [f"{entry.id} · {entry.display_provider}"]
         if self.current_thinking is not None:
             # the label already reads "thinking: <intensity>"
-            text += f" · {self.current_thinking.label}"
-        text += " · view: final-only" if self._conversation.final_only else " · view: full"
-        return text
+            parts.append(self.current_thinking.label)
+        if self._conversation.final_only:
+            parts.append("final-only")
+        if self._conversation.all_collapsed:
+            parts.append("folded")
+        return " · ".join(parts)
 
     def _session_info(self) -> str:
         entry = self.current_entry
@@ -269,13 +329,17 @@ class AgentTuiApp(App[None]):
     # ---- layout -----------------------------------------------------------
 
     def compose(self) -> ComposeResult:
-        yield Static(self.header_text(), id="header", markup=False)
-        yield Static(self.workspace_text(), id="workspace-bar", markup=False)
+        with Vertical(id="top-bar"):
+            yield Static(self.header_text(), id="header", markup=False)
+            with Horizontal(id="workspace-bar"):
+                yield Static("cwd", id="workspace-label", markup=False)
+                yield Static(str(self._workspace), id="workspace-path", markup=False)
         yield self._conversation
-        yield self._status_widget
-        yield self._queue_view
-        yield self._command_menu
-        yield self._input
+        with Vertical(id="composer"):
+            yield self._status_widget
+            yield self._queue_view
+            yield self._command_menu
+            yield self._input
         yield Footer()
 
     def on_mount(self) -> None:
@@ -285,32 +349,45 @@ class AgentTuiApp(App[None]):
     def on_unmount(self) -> None:
         self._chat.shutdown()
 
+    def _transcript_changed(self) -> None:
+        self._update_header()
+        self._update_status()
+
     def _update_status(self) -> None:
         chat = self._chat
         queued = chat.queued_messages
         activity = chat.current_tool
+        state_class = "status-idle"
         if self._exit_window_open:
             text = self._exit_prompt_text
+            state_class = "status-exit"
         elif chat.stopping:
             text = "stopping…"
+            state_class = "status-busy"
         elif chat.turn_running:
+            state_class = "status-busy"
             if not chat.first_token_seen:
-                text = "waiting for the first token… (ctrl+c stops)"
+                text = "thinking…  ctrl+c stop"
             elif activity:
-                text = f"running tool: {activity}… (ctrl+c stops)"
+                text = f"tool: {activity}…  ctrl+c stop"
             else:
-                text = "generating… (ctrl+c stops)"
+                text = "generating…  ctrl+c stop"
         elif chat.queue_paused and queued:
-            text = (
-                f"queue paused ({len(queued)} waiting) - enter continues, up recalls the last one"
-            )
+            text = f"paused ({len(queued)} queued) · enter resume · ↑ edit"
+            state_class = "status-paused"
         elif chat.last_outcome == "failed":
-            text = "last turn failed - try again, or /help for commands"
+            text = "failed · retry or /model"
+            state_class = "status-error"
         elif chat.last_outcome == "cancelled":
             text = "stopped"
         else:
             text = "ready"
-        if queued and not chat.turn_running and not self._exit_window_open:
+        if (
+            queued
+            and not chat.turn_running
+            and not chat.queue_paused
+            and not self._exit_window_open
+        ):
             text += f" · {len(queued)} queued"
         if (
             self._conversation.unread
@@ -318,6 +395,9 @@ class AgentTuiApp(App[None]):
             and not self._exit_window_open
         ):
             text += f" · ↓{self._conversation.unread} new (ctrl+end)"
+        for cls in ("status-idle", "status-busy", "status-paused", "status-error", "status-exit"):
+            self._status_widget.remove_class(cls)
+        self._status_widget.add_class(state_class)
         self._status_widget.update(text)
 
     def _refocus_input(self) -> None:
@@ -383,11 +463,7 @@ class AgentTuiApp(App[None]):
 
     def _command_help(self, _argument: str) -> None:
         self._input.set_draft("")
-        lines = ["commands:"]
-        for cmd in CHAT_COMMANDS:
-            lines.append(f"  {cmd['usage']:<14}{cmd['description']}")
-        lines.extend(_key_help_lines())
-        self._conversation.post_line("\n".join(lines), "note")
+        self.open_key_help()
 
     def _command_model(self, argument: str) -> None:
         if self.turn_running:
@@ -430,9 +506,11 @@ class AgentTuiApp(App[None]):
             )
             self.submit_message(f"Load the skill '{entry.name}' and follow its instructions.")
             return
-        lines = ["skills:"]
+        lines = ["skills (use /skills <name> to run):"]
         for entry in catalog.entries:
-            lines.append(f"  {entry.name:<16} [{entry.source}]  {entry.description}")
+            lines.append(f"  {entry.name} [{entry.source}]")
+            if entry.description:
+                lines.append(f"    {entry.description}")
         if catalog.skipped:
             lines.append(
                 f"  ({len(catalog.skipped)} damaged skill directory(ies) skipped)"
@@ -467,7 +545,8 @@ class AgentTuiApp(App[None]):
 
     def open_history_search(self) -> None:
         self.push_screen(
-            HistorySearchScreen(self._input.draft_history, self.cancel_exit_window), self._history_picked
+            HistorySearchScreen(self._input.draft_history, self.cancel_exit_window),
+            self._history_picked,
         )
 
     def _history_picked(self, text: str | None) -> None:
@@ -524,14 +603,17 @@ class AgentTuiApp(App[None]):
 
     def _refresh_queue_view(self) -> None:
         view = self._queue_view
-        if not self.queued_messages:
+        queued = self.queued_messages
+        if not queued:
             view.update("")
             view.display = False
             return
         lines = [
             f"queued [{index + 1}] {_one_line(text)}"
-            for index, text in enumerate(self.queued_messages)
+            for index, text in enumerate(queued[:3])
         ]
+        if len(queued) > 3:
+            lines.append(f"  … +{len(queued) - 3} more")
         view.update("\n".join(lines))
         view.display = True
 
@@ -712,7 +794,10 @@ class AgentTuiApp(App[None]):
         self._conversation.scroll_conversation(direction)
 
     def _update_header(self) -> None:
-        self.query_one("#header", Static).update(self.header_text())
+        try:
+            self.query_one("#header", Static).update(self.header_text())
+        except Exception:  # noqa: BLE001 - before compose or during teardown
+            pass
 
     def action_chat_ctrl_c(self) -> None:
         self.handle_ctrl_c()

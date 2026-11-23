@@ -108,11 +108,7 @@ class ProviderSetupFlow(Vertical):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="setup"):
-            yield Static(self._title, classes="stage-title")
-            yield Static(
-                f"Model configuration will be saved to {self._config_path}.",
-                classes="hint",
-            )
+            yield Static(self._title, classes="wizard-title", markup=False)
             yield Vertical(id="setup-body")
             yield Static("", id="cred-status", classes="status", markup=False)
         yield Static("", id="setup-exit-status", markup=False)
@@ -311,25 +307,17 @@ class ProviderSetupFlow(Vertical):
         body.remove_children()
         body.mount(Static("Pick a model provider", classes="stage-title"))
         body.mount(
-            Static(
-                "Type to filter, ↑/↓ to highlight, enter to select."
-                " Pick 'Custom endpoint' for self-hosted vLLM, Ollama and"
-                " other OpenAI/Anthropic-compatible services.",
-                classes="hint",
-            )
-        )
-        body.mount(
             Input(
-                placeholder="filter providers…",
+                placeholder="filter providers… (↑/↓ select, enter confirm)",
                 id="provider-filter",
                 value=self._provider_query,
             )
         )
-        status = Static("", id="provider-status", markup=False)
-        body.mount(status)
         option_list = OptionList(id="provider-list")
         self._add_provider_options(option_list, self._provider_query)
         body.mount(option_list)
+        status = Static("", id="provider-status", markup=False)
+        body.mount(status)
         self._highlight_provider_choice(option_list)
         self._update_provider_status(option_list, self._provider_query)
         self.call_after_refresh(self.query_one("#provider-filter", Input).focus)
@@ -446,13 +434,6 @@ class ProviderSetupFlow(Vertical):
         draft = self._provider_draft()
         body.mount(Static("Custom endpoint", classes="stage-title"))
         body.mount(
-            Static(
-                "Choose a provider id (slug) and protocol; press enter to"
-                " continue to Base URL (esc goes back).",
-                classes="hint",
-            )
-        )
-        body.mount(
             Input(
                 placeholder="provider id, e.g. my-vllm",
                 id="custom-id",
@@ -487,11 +468,11 @@ class ProviderSetupFlow(Vertical):
             custom_id = draft.get("custom_id", "")
             protocol = draft.get("protocol", "openai")
             body.mount(Static(f"Custom endpoint: {custom_id}", classes="stage-title"))
-            body.mount(Static(f"protocol: {protocol}", classes="hint"))
             body.mount(
                 Static(
-                    "Step 1/2: Enter the endpoint Base URL, then press enter (esc goes back).",
+                    f"Step 1/2 · Base URL · protocol: {protocol}",
                     classes="hint",
+                    markup=False,
                 )
             )
             base_prefill = draft.get("base_url", "")
@@ -501,14 +482,14 @@ class ProviderSetupFlow(Vertical):
                 Static(
                     f"Provider: {provider.name} ({provider.id})",
                     classes="stage-title",
+                    markup=False,
                 )
             )
-            body.mount(Static(f"protocol: {provider.protocol}", classes="hint"))
             body.mount(
                 Static(
-                    "Step 1/2: Base URL (press enter to use the catalog"
-                    " default or edit it; esc goes back).",
+                    f"Step 1/2 · Base URL · protocol: {provider.protocol}",
                     classes="hint",
+                    markup=False,
                 )
             )
             base_prefill = draft.get("base_url", "") or provider.api_base
@@ -532,48 +513,32 @@ class ProviderSetupFlow(Vertical):
         if self._provider is None:
             custom_id = draft.get("custom_id", "")
             protocol = draft.get("protocol", "openai")
-            body.mount(Static(f"Custom endpoint: {custom_id}", classes="stage-title"))
-            body.mount(
-                Static(
-                    f"protocol: {protocol}  ·  base URL: {draft.get('base_url', '')}",
-                    classes="hint",
-                    markup=False,
-                )
-            )
+            base_url = draft.get("base_url", "")
+            body.mount(Static(f"Custom endpoint: {custom_id}", classes="stage-title", markup=False))
+            key_hint = "API key"
         else:
             provider = self._provider
+            protocol = provider.protocol
+            base_url = draft.get("base_url") or provider.api_base
             body.mount(
                 Static(
                     f"Provider: {provider.name} ({provider.id})",
                     classes="stage-title",
-                )
-            )
-            body.mount(
-                Static(
-                    f"protocol: {provider.protocol}  ·  base URL:"
-                    f" {draft.get('base_url') or provider.api_base}",
-                    classes="hint",
                     markup=False,
                 )
             )
-            if provider.env_var:
-                body.mount(
-                    Static(
-                        f"The provider documents the key environment variable {provider.env_var}.",
-                        classes="hint",
-                    )
-                )
+            key_hint = f"API key ({provider.env_var})" if provider.env_var else "API key"
         body.mount(
             Static(
-                "Step 2/2: Paste or type the API key, then press enter to"
-                " load models (esc edits Base URL).",
+                f"Step 2/2 · API key · {protocol} · {base_url}",
                 classes="hint",
+                markup=False,
             )
         )
         body.mount(
             Input(
                 password=True,
-                placeholder="API key",
+                placeholder=key_hint,
                 id="api-key",
                 value=draft.get("api_key", ""),
             )
@@ -591,18 +556,7 @@ class ProviderSetupFlow(Vertical):
         if source == "catalog":
             body.mount(
                 Static(
-                    "The endpoint exposes no listing route or could not be"
-                    " reached; the current-generation catalog model list is"
-                    " shown instead.",
-                    classes="hint",
-                )
-            )
-        else:
-            body.mount(
-                Static(
-                    "The endpoint's own listing, curated to the currently"
-                    " offerable models: retired, non-chat and superseded"
-                    " generations are folded away, newest first.",
+                    "Endpoint listing unavailable; showing catalog models.",
                     classes="hint",
                 )
             )
@@ -619,7 +573,7 @@ class ProviderSetupFlow(Vertical):
             option_list.highlighted = 0
         body.mount(
             Static(
-                "↑/↓ to browse - enter or click a model to save and start chatting; esc goes back.",
+                "enter or click a model to save and start",
                 id="save-status",
                 classes="status",
                 markup=False,

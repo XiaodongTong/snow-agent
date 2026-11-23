@@ -46,9 +46,10 @@ def test_app_builds_with_fake_factory_and_header(tmp_path: Path) -> None:
             header = str(app.query_one("#header", Static).content)
             assert "gpt-6-luna" in header
             assert "openai" in header
+            assert "view: full" not in header
             # workspace bar continuously shows the resolved absolute tool workspace
-            ws_bar = str(app.query_one("#workspace-bar", Static).content)
-            assert str(app._tools.root) in ws_bar
+            ws_path = str(app.query_one("#workspace-path", Static).content)
+            assert str(app._tools.root) in ws_path
             assert app.workspace_path == app._tools.root
             assert app.turn_running is False
             assert app.session is sessions[first.id]
@@ -57,12 +58,13 @@ def test_app_builds_with_fake_factory_and_header(tmp_path: Path) -> None:
             assert "ready" in status
             assert "enter" not in status and "/ commands" not in status
             assert "ctrl+j" not in status
-            # footer documents app-specific keys only: no enter/newline, no ctrl+j or esc Stop
+            # footer shows app-specific keys only: no enter/newline, ctrl+j, esc Stop or ^p palette
             footer_text = app.screen._compositor.render_strips()[-1].text
             assert "Send" not in footer_text and "Newline" not in footer_text
             assert "^j" not in footer_text and "ctrl+j" not in footer_text
             assert "Stop" not in footer_text or "^c" in footer_text
             assert "esc Stop" not in footer_text
+            assert "palette" not in footer_text
             # the chat input holds focus, not any top control
             assert app.query_one("#input", TextArea).has_focus
 
@@ -835,7 +837,7 @@ def test_slash_menu_filters_and_tab_completes(tmp_path: Path) -> None:
             await type_text(pilot, "he")
             await pilot.pause()
             prompts = [str(child.content) for child in menu.children]
-            assert prompts == ["/help         show commands and key help"]
+            assert prompts == ["/help             show commands and key help"]
             # tab completes the highlighted candidate
             await pilot.press("tab")
             await pilot.pause()
@@ -845,14 +847,50 @@ def test_slash_menu_filters_and_tab_completes(tmp_path: Path) -> None:
             await pilot.pause()
             assert menu.display is False
             assert box.text == "/help"
-            # enter on the complete command executes it
+            # enter on the complete command opens the unified help modal
             await pilot.press("enter")
             await pilot.pause()
-            assert any("/model" in text for text in static_texts(app, ".note"))
+            assert screen_query(app, "#help-screen")
+            help_texts = "\n".join(
+                str(w.content) for w in app.screen.query_one("#help-screen").query(Static)
+            )
+            assert "/model" in help_texts
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not screen_query(app, "#help-screen")
             assert box.text == ""
             assert not any(
                 isinstance(m, Markdown) and m.source for m in app.query(Markdown)
             ) or not any(m.source.strip() for m in app.query(Markdown))
+
+    asyncio.run(scenario())
+
+
+def test_slash_menu_scrolls_through_all_commands(tmp_path: Path) -> None:
+    first, second = make_grouped_entries(tmp_path)
+    app = make_grouped_app(
+        tmp_path,
+        {first.id: FakeTuiSession(first, []), second.id: FakeTuiSession(second, [])},
+        first,
+        second,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            box = app.query_one("#input", TextArea)
+            box.focus()
+            await pilot.pause()
+            await pilot.press("/")
+            await pilot.pause()
+            menu = app.query_one("#command-menu")
+            assert len(menu.children) == len(CHAT_COMMANDS)
+            # navigate down to the last command (/quit) and verify it stays highlighted
+            for _ in range(len(CHAT_COMMANDS) - 1):
+                await pilot.press("down")
+                await pilot.pause()
+            assert "cmd-sel" in menu.children[-1].classes
+            assert "/quit" in str(menu.children[-1].content)
 
     asyncio.run(scenario())
 
@@ -927,13 +965,20 @@ def test_slash_help_lists_commands_from_single_table(tmp_path: Path) -> None:
             await type_text(pilot, "/help")
             await pilot.press("enter")
             await pilot.pause()
-            notes = static_texts(app, ".note")
-            joined = "\n".join(notes)
+            assert screen_query(app, "#help-screen")
+            joined = "\n".join(
+                str(widget.content)
+                for widget in app.screen.query_one("#help-screen").query(Static)
+            )
             for cmd in CHAT_COMMANDS:
                 assert cmd["usage"] in joined
             assert "shift+enter" in joined
             assert "ctrl+j" not in joined
-            assert "stop the running turn" not in joined.lower().split("esc", 1)[1].splitlines()[0]
+            assert "stop" not in joined.lower().split("esc", 1)[1].splitlines()[0]
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not screen_query(app, "#help-screen")
+            assert box.has_focus
 
     asyncio.run(scenario())
 
@@ -1093,7 +1138,8 @@ def test_narrow_terminal_keeps_core_layout_usable(tmp_path: Path) -> None:
             box = app.query_one("#input", TextArea)
             status = app.query_one("#status", Static)
             header = app.query_one("#header", Static)
-            ws_bar = app.query_one("#workspace-bar", Static)
+            ws_bar = app.query_one("#workspace-bar")
+            ws_path = app.query_one("#workspace-path", Static)
             footer = app.query_one("Footer")
             # every core region is present, visible and the input is focused
             assert conv.region.height > 0
@@ -1105,7 +1151,7 @@ def test_narrow_terminal_keeps_core_layout_usable(tmp_path: Path) -> None:
             assert box.has_focus
             # long absolute workspace path wraps and remains readable across strips
             resolved_str = str(long_ws.resolve())
-            assert resolved_str in str(ws_bar.content)
+            assert resolved_str in str(ws_path.content)
             rendered = "".join(
                 strip.text.strip() for strip in app.screen._compositor.render_strips()[:6]
             )
