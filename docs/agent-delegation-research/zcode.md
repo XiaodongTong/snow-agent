@@ -42,7 +42,7 @@
 
 ### 3.1 供应商、模型与思考强度目录
 
-当前 Desktop 供应商规则来自内置 `Resources/config/provider/zcode-builtin.json` 与个人 `~/.zcode/v2/provider_config.json`；个人默认值位于后者的 `config.defaultModelSelection`。账号套餐需结合实时权益，旧 `config.json` 和 `coding-plan-cache.json` 不足以证明当前可用。
+当前 Desktop 供应商规则来自版本化生效目录 `~/.zcode/v2/runtime/provider/<platform>/<version>/endpoint-<hash>/zcode-builtin.json`，缺失或无效时回退安装包 `Resources/config/provider/zcode-builtin.json`。个人默认值位于 `~/.zcode/v2/provider_config.json` 的 `config.defaultModelSelection`。账号套餐需结合实时权益，旧 `config.json` 和 `coding-plan-cache.json` 不足以证明当前可用。
 
 无头 CLI 与桌面账号的支持范围、单任务覆盖方式及当前实测证据见 [ZCode 供应商与选模](model-selection.md)。
 

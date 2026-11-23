@@ -204,7 +204,7 @@ DELEGATE_MODELS = _leaf(
         " claude-code publishes no headless catalog (static --model/--effort"
         " surface only). zcode groups its catalog by Start Plan (resolved"
         " from live account balance entitlements) and Coding Plan (resolved"
-        " from the connected Individual/Team plan and bundled builtin rules)"
+        " from the connected Individual/Team plan and the effective catalog)"
         " with source, availability and Snow's automatic default rule; zcode"
         " still pins models automatically per task and rejects task-level"
         " selection options. For targets that accept task-level selection,"

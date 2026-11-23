@@ -1,8 +1,12 @@
 // Use the installed Desktop libraries for account secrets and project-token refresh.
 // stdout contains paths and model metadata only; credentials stay in private files.
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+
+const DEFAULT_ENDPOINT_ORIGIN = 'https://zcode.z.ai';
+const RETIRED_BUILTIN_PROVIDER = 'builtin:zapi';
 
 class SafeError extends Error {
   constructor(code, message) {
@@ -36,6 +40,134 @@ function normalizeFamily(value) {
   return value === 'zai' ? 'zai' : 'bigmodel';
 }
 
+function isPathSegment(value) {
+  const text = typeof value === 'string' ? value.trim() : '';
+  return !!text && text !== '.' && text !== '..' && !/[\\/]/u.test(text);
+}
+
+export function resolveClientConfigPlatform(platform = process.platform, arch = process.arch) {
+  const full = process.env.ZCODE_TEST_CLIENT_CONFIG_PLATFORM?.trim();
+  if (full) return full;
+  const target = process.env.ZCODE_TEST_RELEASE_TARGET?.trim()
+    || ({ darwin: 'darwin', linux: 'linux', win32: 'windows' }[platform] ?? platform);
+  const mapped = process.env.ZCODE_TEST_RELEASE_ARCH?.trim()
+    || ({ x64: 'x86_64', arm64: 'aarch64' }[arch] ?? arch);
+  return `${target}-${mapped}`;
+}
+
+export function endpointKeyForOrigin(origin) {
+  const url = new URL(String(origin).trim());
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error('unsupported origin');
+  }
+  return `endpoint-${createHash('sha256').update(url.origin).digest('hex').slice(0, 32)}`;
+}
+
+function dataRoot() {
+  return process.env.ZCODE_DATA_BASE_DIR || process.env.HOME;
+}
+
+function activeBuiltinPath(appVersion, settings) {
+  const platform = resolveClientConfigPlatform();
+  const version = typeof appVersion === 'string' ? appVersion.trim() : '';
+  if (!isPathSegment(platform) || !isPathSegment(version)) return null;
+  const raw = typeof settings?.zcodeEndpointOrigin === 'string' && settings.zcodeEndpointOrigin.trim()
+    ? settings.zcodeEndpointOrigin
+    : DEFAULT_ENDPOINT_ORIGIN;
+  let key;
+  try {
+    key = endpointKeyForOrigin(raw);
+  } catch {
+    return null;
+  }
+  return path.join(
+    dataRoot(), '.zcode', 'v2', 'runtime', 'provider', platform, version, key, 'zcode-builtin.json',
+  );
+}
+
+function isStrictRelease(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  if (Object.keys(data).some(key => !['schemaVersion', 'revision', 'config'].includes(key))) return false;
+  if (data.schemaVersion !== 1 || typeof data.revision !== 'number' || !Number.isInteger(data.revision) || data.revision < 0) {
+    return false;
+  }
+  const config = data.config;
+  if (!config || typeof config !== 'object' || Array.isArray(config)) return false;
+  if (Object.keys(config).some(key => !['providerConfigRules', 'modelConfigRules'].includes(key))) return false;
+  if (!('providerConfigRules' in config) || !('modelConfigRules' in config)) return false;
+  const rules = config.providerConfigRules?.providerRules;
+  return !(Array.isArray(rules) && rules.some(rule => rule?.providerId === RETIRED_BUILTIN_PROVIDER));
+}
+
+function hasProviderRules(data) {
+  return !!(data && typeof data === 'object' && data.config?.providerConfigRules);
+}
+
+async function readJsonAllowInvalid(filePath) {
+  try {
+    return JSON.parse(await fs.readFile(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+async function findBundledProvider(resources) {
+  for (const candidate of [
+    path.join(resources, 'config/provider/zcode-builtin.json'),
+    path.join(resources, 'glm/provider/zcode-builtin.json'),
+  ]) {
+    try {
+      await fs.access(candidate);
+      return candidate;
+    } catch {
+      // try the next layout
+    }
+  }
+  return null;
+}
+
+function chooseRelease(bundled, active) {
+  const bundledStrict = isStrictRelease(bundled);
+  const activeStrict = isStrictRelease(active);
+  if (bundledStrict && activeStrict) {
+    if (bundled.revision === active.revision && JSON.stringify(bundled) !== JSON.stringify(active)) {
+      return { builtin: bundled, source: 'bundled', revision: bundled.revision };
+    }
+    if (active.revision > bundled.revision) {
+      return { builtin: active, source: 'effective', revision: active.revision };
+    }
+    return { builtin: bundled, source: 'bundled', revision: bundled.revision };
+  }
+  if (activeStrict) return { builtin: active, source: 'effective', revision: active.revision };
+  if (bundledStrict) return { builtin: bundled, source: 'bundled', revision: bundled.revision };
+  if (hasProviderRules(bundled)) return { builtin: bundled, source: 'bundled', revision: null };
+  return null;
+}
+
+async function loadBuiltinCatalog(resources, appVersion, settings) {
+  const explicit = process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE?.trim();
+  if (explicit) {
+    const data = JSON.parse(await fs.readFile(explicit, 'utf8'));
+    if (!isStrictRelease(data) && !hasProviderRules(data)) {
+      throw new Error('invalid explicit ZCode catalog');
+    }
+    return {
+      builtin: data,
+      builtin_catalog: {
+        source: 'override',
+        revision: isStrictRelease(data) ? data.revision : null,
+      },
+    };
+  }
+  const bundledPath = await findBundledProvider(resources);
+  const bundled = bundledPath ? await readJsonAllowInvalid(bundledPath) : null;
+  const activePath = activeBuiltinPath(appVersion, settings);
+  const active = activePath ? await readJsonAllowInvalid(activePath) : null;
+  const chosen = chooseRelease(bundled, active);
+  if (!chosen) throw new Error('ZCode catalog is unavailable');
+  return { builtin: chosen.builtin, builtin_catalog: { source: chosen.source, revision: chosen.revision } };
+}
+
 export function extractBuiltinCatalog(builtin, family) {
   const pcr = builtin?.config?.providerConfigRules ?? {};
   const templateRules = Array.isArray(pcr.templateRules) ? pcr.templateRules : [];
@@ -48,14 +180,18 @@ export function extractBuiltinCatalog(builtin, family) {
   const ruleModels = providerId => {
     const rule = providerRules.find(r => r?.providerId === providerId);
     const ids = rule?.config?.builtinModelIds;
-    return Array.isArray(ids) && ids.length ? ids.map(String) : [...templateModels];
+    return Array.isArray(ids) ? ids.map(String).filter(Boolean) : [];
   };
   const startModels = ruleModels(`account:${family}-start-plan`);
   const individualModels = ruleModels(`account:${family}-individual-coding-plan`);
   const teamModels = ruleModels(`account:${family}-team-coding-plan`);
-  const allNormalizationIds = [
-    ...new Set([...startModels, ...individualModels, ...teamModels, ...templateModels]),
-  ];
+  const collected = [];
+  for (const rule of [...providerRules, ...templateRules]) {
+    const ids = rule?.config?.builtinModelIds;
+    if (!Array.isArray(ids)) continue;
+    for (const id of ids) if (id) collected.push(String(id));
+  }
+  const allNormalizationIds = [...new Set(collected)];
   return {
     templateId,
     templateModels,
@@ -110,38 +246,59 @@ export function inspectStartPlan(envelope, now, catalogIds = []) {
       reason: hasExpired ? 'plan_expired' : 'no_active_plan',
     };
   }
-  // Balance capabilities are lowercase ("model:glm-5.3-flash") while the
-  // native catalog ids are mixed-case ("GLM-5.3-Flash"); align every parsed
-  // id onto the catalog case-insensitively, and treat a show_name that maps
-  // onto a catalog id as a compatible model source.
+  // Authorization comes only from model: capabilities on an active plan.
+  // Catalog ids fix letter case; a grant the catalog has not listed yet is kept.
+  // show_name is display text and never adds a model. remaining_units, when
+  // present, separates that grant from quota that is currently usable.
   const catalog = new Map(catalogIds.map(id => [String(id).toLowerCase(), String(id)]));
   const resolve = raw => catalog.get(String(raw).toLowerCase()) ?? String(raw);
-  const ids = new Set();
+  const usableById = new Map();
+  let quotaRefreshesAt = null;
   for (const balance of envelope.data?.balances ?? []) {
     if (!balance || typeof balance !== 'object') continue;
     const associated = activePlans.filter(p => balance.user_plan_id && p.user_plan_id ?
       p.user_plan_id === balance.user_plan_id : p.plan_id === balance.plan_id);
     if (!associated.length) continue;
+    const granted = [];
     for (const cap of balance.capabilities ?? []) {
-      if (typeof cap === 'string' && cap.toLowerCase().startsWith('model:')) {
-        ids.add(resolve(cap.slice(6)));
-      }
+      if (typeof cap !== 'string' || !cap.toLowerCase().startsWith('model:')) continue;
+      const raw = cap.slice(6).trim();
+      if (raw) granted.push(resolve(raw));
     }
-    if (!balance.capabilities?.length && balance.show_name) ids.add(resolve(balance.show_name));
-    else if (balance.show_name && catalog.has(String(balance.show_name).toLowerCase())) {
-      ids.add(resolve(balance.show_name));
+    if (!granted.length) continue;
+    const remaining = numericUnits(balance.remaining_units);
+    const usable = remaining === null || remaining > 0;
+    if (!usable) {
+      const refresh = numericUnits(balance.expires_at);
+      if (refresh !== null) quotaRefreshesAt = quotaRefreshesAt === null ? refresh : Math.min(quotaRefreshesAt, refresh);
     }
+    for (const id of granted) usableById.set(id, usableById.get(id) === true || usable);
   }
-  const models = [...ids];
+  const models = [...usableById.keys()];
+  const usableModels = models.filter(id => usableById.get(id));
+  const refresh = quotaRefreshesAt === null ? {} : { quota_refreshes_at: quotaRefreshesAt };
   if (!models.length) {
-    return { status: 'no_entitlement', models: [], reason: 'no_model_capabilities' };
+    return { status: 'no_entitlement', models: [], usable_models: [], reason: 'no_model_capabilities' };
   }
-  return { status: 'available', models, reason: null };
+  if (!usableModels.length) {
+    return { status: 'quota_exhausted', models, usable_models: [], reason: 'quota_exhausted', ...refresh };
+  }
+  return { status: 'available', models, usable_models: usableModels, reason: null, ...refresh };
+}
+
+function numericUnits(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
 }
 
 export function startModels(envelope, now, catalogIds = []) {
   const result = inspectStartPlan(envelope, now, catalogIds);
-  return result.status === 'query_failed' ? null : result.models;
+  if (result.status === 'query_failed') return null;
+  return Array.isArray(result.usable_models) ? result.usable_models : result.models;
 }
 
 export function chooseStartPlanModel(liveModels, pinnedModel = null) {
@@ -150,18 +307,16 @@ export function chooseStartPlanModel(liveModels, pinnedModel = null) {
   return liveModels.includes('GLM-5.3-Flash') ? 'GLM-5.3-Flash' : liveModels[0];
 }
 
-export function chooseCodingPlanModel(codingModels, family, desktopDefault = null, pinnedModel = null) {
+export function chooseCodingPlanModel(codingModels, family, plan, desktopDefault = null, pinnedModel = null) {
   if (!Array.isArray(codingModels) || !codingModels.length) return null;
   if (pinnedModel) return codingModels.includes(pinnedModel) ? pinnedModel : null;
   const desktopProvider = desktopDefault?.providerId;
   const desktopModel = desktopDefault?.modelId;
-  if (typeof desktopProvider === 'string' &&
-      desktopProvider.startsWith(`account:${family}-`) &&
+  if (desktopProvider === `account:${family}-${plan}` &&
       typeof desktopModel === 'string' &&
       codingModels.includes(desktopModel)) {
     return desktopModel;
   }
-  if (codingModels.includes('GLM-5.3-Flash')) return 'GLM-5.3-Flash';
   return codingModels[0];
 }
 
@@ -231,11 +386,10 @@ function earliestExpiryMs(candidates) {
 async function queryCatalog(resources, appVersion) {
   // Strictly read-only: never creates temp dirs, never writes task config,
   // never launches zcode.cjs, never sends model requests, never prints secrets.
-  const baseDir = process.env.ZCODE_DATA_BASE_DIR || process.env.HOME;
-  const builtinPath = process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE ||
-    path.join(resources, 'config/provider/zcode-builtin.json');
-  const builtin = JSON.parse(await fs.readFile(builtinPath, 'utf8'));
+  const baseDir = dataRoot();
   const settings = (await readJsonOptional(path.join(baseDir, '.zcode/v2/setting.json'))) ?? {};
+  const loaded = await loadBuiltinCatalog(resources, appVersion, settings);
+  const builtin = loaded.builtin;
   const personal = await readJsonOptional(path.join(baseDir, '.zcode/v2/provider_config.json'));
   const family = normalizeFamily(settings.providerFamilyDomain);
   const catalog = extractBuiltinCatalog(builtin, family);
@@ -318,6 +472,7 @@ async function queryCatalog(resources, appVersion) {
       status: connection.status,
     },
     desktop_default: desktopDefault,
+    builtin_catalog: loaded.builtin_catalog,
     builtin: {
       start_plan_models: catalog.startModels,
       individual_coding_plan_models: catalog.individualModels,
@@ -337,11 +492,10 @@ async function prepareTask(resources, directory, pinnedFile, appVersion) {
     const Client = await nativeExport(path.join(asar, 'host'), 'ProjectAccessTokenClient');
     const buildHeaders = await nativeExport(path.join(asar, 'host'), 'buildZCodeSourceHeadersFromContext');
     const store = createStore();
-    const baseDir = process.env.ZCODE_DATA_BASE_DIR || process.env.HOME;
+    const baseDir = dataRoot();
     const settings = (await readJsonOptional(path.join(baseDir, '.zcode/v2/setting.json'))) ?? {};
-    const builtinPath = process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE ||
-      path.join(resources, 'config/provider/zcode-builtin.json');
-    const builtin = JSON.parse(await fs.readFile(builtinPath, 'utf8'));
+    const loaded = await loadBuiltinCatalog(resources, appVersion, settings);
+    const builtin = loaded.builtin;
     const personal = (await readJsonOptional(path.join(baseDir, '.zcode/v2/provider_config.json'))) ?? {};
     const family = normalizeFamily(settings.providerFamilyDomain);
     const login = await store.load('oauth:active_provider');
@@ -427,7 +581,7 @@ async function prepareTask(resources, directory, pinnedFile, appVersion) {
       startStatus = inspection.status === 'query_failed'
         ? 'query_failed'
         : (inspection.status === 'available' ? 'available' : 'unavailable');
-      liveStartModels = Array.isArray(inspection.models) ? inspection.models : [];
+      liveStartModels = Array.isArray(inspection.usable_models) ? inspection.usable_models : [];
       if (liveStartModels.length && jwt) {
         const model = chooseStartPlanModel(liveStartModels, pinned?.model ?? null);
         if (model) {
@@ -486,7 +640,7 @@ async function prepareTask(resources, directory, pinnedFile, appVersion) {
         );
       }
       const codingModels = plan === 'team-coding-plan' ? catalog.teamModels : catalog.individualModels;
-      const model = chooseCodingPlanModel(codingModels, family, defaultSelection, pinned?.model ?? null);
+      const model = chooseCodingPlanModel(codingModels, family, plan, defaultSelection, pinned?.model ?? null);
       if (!model) {
         throw new SafeError('model_not_in_catalog', 'The selected ZCode model is not in the native catalog.');
       }
@@ -514,7 +668,11 @@ async function prepareTask(resources, directory, pinnedFile, appVersion) {
         source_provider: `account:${family}-${plan}`,
         provider: `snow-${family}-${plan}`,
         model,
-        reasoning: pinned?.reasoning || defaultSelection?.options?.reasoningLevel || 'high',
+        reasoning: pinned?.reasoning
+          || (model === defaultSelection?.modelId && defaultSelection?.providerId === `account:${family}-${plan}`
+            ? defaultSelection?.options?.reasoningLevel
+            : null)
+          || 'high',
       };
     }
     selection.start_status = startStatus;
