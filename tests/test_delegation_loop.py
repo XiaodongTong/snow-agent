@@ -74,6 +74,9 @@ class Harness:
         self._write_config()
         os.environ["SNOW_FAKE_CODEX_CONFIG"] = str(self.config_path)
         os.environ["SNOW_FAKE_CODEX_DUMP_PROMPTS"] = str(self.prompt_dump_path)
+        # Same project map, so a second agent in one deployment can run.
+        os.environ["SNOW_FAKE_OPENCODE_CONFIG"] = str(self.config_path)
+        os.environ["SNOW_FAKE_OPENCODE_DUMP_PROMPTS"] = str(self.prompt_dump_path)
 
     def _write_config(self) -> None:
         self.config_path.write_text(
@@ -534,6 +537,71 @@ def test_free_workflow_runs_prompt_without_commit(harness: Harness, tmp_path: Pa
     import _agent_matrix as matrix
 
     matrix.free_workflow_runs_prompt_without_commit(harness, tmp_path)
+
+
+def test_isolation_worktrees_land_on_the_original_branch(
+    tmp_path: Path,
+    fake_codex_bin: Path,
+    fake_opencode_bin: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two agents, two temp worktrees, one delivery branch that is not main.
+
+    The second task stays behind the first until merge-back, then sees the
+    first commit. main is left untouched.
+    """
+    config_dir = make_short_config_dir("snow-deliver-")
+    monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_dir))
+    inject_fast_test_timings(monkeypatch)
+    workdir = tmp_path / "delegation"
+    workdir.mkdir()
+    harness = Harness(config_dir, workdir)
+    harness.start_daemon()
+    try:
+        origin = make_repo(tmp_path / "origin")
+        main_head = git("rev-parse", "HEAD", cwd=origin)
+        git("checkout", "-q", "-b", "feature", cwd=origin)
+        (origin / "on-feature.txt").write_text("feature\n", encoding="utf-8")
+        git("add", "-A", cwd=origin)
+        git("commit", "-q", "-m", "feature", cwd=origin)
+        wt1 = tmp_path / "wt1"
+        wt2 = tmp_path / "wt2"
+        git("worktree", "add", "-q", "-b", "iso-1", str(wt1), "feature", cwd=origin)
+        git("worktree", "add", "-q", "-b", "iso-2", str(wt2), "feature", cwd=origin)
+        harness.add_project(
+            wt1,
+            files=[{"repo": str(wt1), "path": "src/from_first.py", "content": "FIRST = 1\n"}],
+            changes=[{"repo": str(wt1), "paths": ["src/from_first.py"]}],
+        )
+        harness.add_project(
+            wt2,
+            files=[{"repo": str(wt2), "path": "src/from_second.py", "content": "SECOND = 1\n"}],
+            changes=[{"repo": str(wt2), "paths": ["src/from_second.py"]}],
+        )
+        first = harness.submit(wt1, deliver_from=str(origin), title="first delivery")
+        second = services.submit_delegation(
+            cwd=str(wt2),
+            agent="opencode",
+            task="implement the plan",
+            deliver_from=str(origin),
+            title="second delivery",
+        )
+        assert first["delivery"][0]["branch"] == "feature"
+        assert second["delivery"][0]["branch"] == "feature"
+        done1 = harness.wait_for(first["task_id"], "completed")
+        done2 = harness.wait_for(second["task_id"], "completed")
+        feature_head = git("rev-parse", "feature", cwd=origin)
+        assert git("rev-parse", "main", cwd=origin) == main_head
+        assert feature_head == done2["commits"][0]["head"]
+        assert done2["commits"][0]["parent"] == done1["commits"][0]["head"]
+        assert git("show", f"{feature_head}:src/from_first.py", cwd=origin) == "FIRST = 1"
+        assert git("show", f"{feature_head}:src/from_second.py", cwd=origin) == "SECOND = 1"
+        assert done1["delivery"][0]["landed_head"] == done1["commits"][0]["head"]
+        assert done2["delivery"][0]["landed_head"] == feature_head
+        assert harness.show(second["task_id"])["agent"] == "opencode"
+    finally:
+        harness.stop_daemon()
+        shutil.rmtree(config_dir, ignore_errors=True)
 
 
 def stop_agent_groups(harness: Harness, task_id: str) -> None:

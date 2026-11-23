@@ -279,12 +279,10 @@ def submit_delegation(
     model: str | None = None,
     reasoning: str | None = None,
     fast: bool = False,
+    deliver_from: str | None = None,
 ) -> dict[str, Any]:
     task_text = read_plan_input(file=file, task=task)
-    result = remote_call(
-        host,
-        "submit",
-        {
+    payload = {
             "cwd": cwd,
             "agent": agent,
             "task_text": task_text,
@@ -300,8 +298,10 @@ def submit_delegation(
             "model": model,
             "reasoning": reasoning,
             "fast": fast,
-        },
-    )
+    }
+    if deliver_from:
+        payload["deliver_from"] = deliver_from
+    result = remote_call(host, "submit", payload)
     if (provider or model or reasoning or fast) and "model_selection_request" not in result:
         # An executor predating task-level selection ignores the selection
         # params and answers with a task view that lacks the field; the task
@@ -311,6 +311,19 @@ def submit_delegation(
             f"Task {result.get('task_id')} was created but the executor's"
             " snow-agent ignored the model selection (its installed version"
             " predates task-level selection).",
+            next_steps=(
+                f"Cancel it with 'snow-agent task cancel {result.get('task_id')}'.",
+                "Upgrade snow-agent on the execution device ('snow-agent upgrade')"
+                " and restart its daemon, then resubmit.",
+            ),
+            details={"task_id": result.get("task_id")},
+        )
+    if deliver_from and "delivery" not in result:
+        raise SnowError(
+            "executor_delivery_unsupported",
+            f"Task {result.get('task_id')} was created but the executor's"
+            " snow-agent ignored --deliver-from (its installed version predates"
+            " delivery branches).",
             next_steps=(
                 f"Cancel it with 'snow-agent task cancel {result.get('task_id')}'.",
                 "Upgrade snow-agent on the execution device ('snow-agent upgrade')"
@@ -364,8 +377,13 @@ def cancel_delegation(task_id: str, *, host: str = "local") -> dict[str, Any]:
     return remote_call(host, "cancel", {"task_id": task_id})
 
 
-def resume_delegation(task_id: str, *, host: str = "local") -> dict[str, Any]:
-    return remote_call(host, "resume", {"task_id": task_id})
+def resume_delegation(
+    task_id: str, *, host: str = "local", deliver_from: str | None = None,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"task_id": task_id}
+    if deliver_from:
+        params["deliver_from"] = deliver_from
+    return remote_call(host, "resume", params)
 
 
 def pause_delegation(task_id: str, *, host: str = "local") -> dict[str, Any]:

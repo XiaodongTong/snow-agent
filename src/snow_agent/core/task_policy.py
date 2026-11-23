@@ -42,7 +42,22 @@ MAX_RAPID_CREDENTIAL_FAILURES = 2
 # Blocked reasons that mean "verify later", not a failed execution: the daemon
 # rechecks them and they never consume the retry budget.
 VERIFY_BLOCK_REASONS = frozenset(
-    {"agent_processes_alive", "agent_process_alive", "stop_verify_failed"}
+    {
+        "agent_processes_alive",
+        "agent_process_alive",
+        "stop_verify_failed",
+        # Delivery merge-back holds the queue until a person or a resumed
+        # verification clears it. Retrying would not make the branch match.
+        "delivery_target_required",
+        "delivery_target_unverified",
+        "delivery_advanced",
+        "delivery_diverged",
+        "delivery_missing",
+        "delivery_worktree_dirty",
+        "delivery_catchup_failed",
+        "delivery_incomplete",
+        "delivery_target_conflict",
+    }
 )
 # Deterministic problems a retry cannot solve: after confirming the processes
 # are stopped the task pauses immediately with repair guidance. Unknown codes

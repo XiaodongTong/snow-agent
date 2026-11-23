@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import agent_adapters, task_archive, task_contract, task_git, task_ipc
+from . import agent_adapters, task_archive, task_contract, task_delivery, task_git, task_ipc
 from .errors import SnowError
 from .model_selection import ModelSelection, validate_for_agent, write_selection
 from .task_policy import CREDENTIAL_FAST_FAIL_WINDOW_S as CREDENTIAL_FAST_FAIL_WINDOW_S
@@ -109,6 +109,7 @@ def submit_task(
     store: TaskStore | None = None,
     request_id: str | None = None,
     source_path: str | None = None,
+    deliver_from: str | None = None,
 ) -> dict[str, Any]:
     """Persist one queued task and return its public view.
 
@@ -117,7 +118,8 @@ def submit_task(
     snapshot path (``input_path``) is never exposed as the plan source.
     ``title`` is the caller's short summary; ``None`` keeps the value for
     internal callers and older paired clients, and a present title joins the
-    idempotency fingerprint.
+    idempotency fingerprint. ``deliver_from`` is the workspace whose checked-out
+    branch receives coding commits when ``cwd`` is an isolation directory.
     """
     effective_store = store or TaskStore()
     effective_store.init()
@@ -155,6 +157,12 @@ def submit_task(
         # stays byte-identical to the pre-title computation so existing
         # idempotency keys never drift.
         fingerprint_material = (*fingerprint_material, effective_title)
+    if deliver_from:
+        # Only an explicit origin changes the fingerprint. The default binding
+        # (the checkout at cwd) stays compatible with keys recorded before it.
+        fingerprint_material = (
+            *fingerprint_material, "deliver-from", normalize_project(deliver_from),
+        )
     fingerprint = sha256_hex("\x00".join(fingerprint_material).encode("utf-8"))
     # Requests recorded before the rename hashed the legacy workflow name.
     legacy_fingerprints = {
@@ -207,6 +215,14 @@ def submit_task(
                 ),
             )
         return task_view(effective_store.get_task(existing["task_id"]), store=effective_store)
+    delivery_targets: list[dict[str, Any]] | None = None
+    if not is_free_workflow(effective_workflow):
+        try:
+            delivery_targets = task_delivery.resolve_targets(project_key, deliver_from)
+        except SnowError as err:
+            if err.code != "project_not_git":
+                raise
+            delivery_targets = None
     task = effective_store.create_task(
         project_key=project_key,
         agent=agent,
@@ -233,6 +249,8 @@ def submit_task(
             next_steps=("Check permissions of the snow-agent config directory.",),
         ) from write_err
     write_selection(task_dir, effective_selection)
+    if delivery_targets:
+        effective_store.replace_delivery_targets(task["task_id"], delivery_targets)
     effective_store.update_task(task["task_id"], input_path=str(input_path))
     task["input_path"] = str(input_path)
     return task_view(task, store=effective_store)
@@ -290,7 +308,12 @@ def record_execution_failure(
 # ---- resume ------------------------------------------------------------------------
 
 
-def resume_task(task_id: str, *, store: TaskStore | None = None) -> dict[str, Any]:
+def resume_task(
+    task_id: str,
+    *,
+    store: TaskStore | None = None,
+    deliver_from: str | None = None,
+) -> dict[str, Any]:
     """Verify a paused/blocked/unknown task and requeue it at the queue tail.
 
     Resume first verifies recorded facts (processes stopped, reports, git
@@ -328,6 +351,23 @@ def resume_task(task_id: str, *, store: TaskStore | None = None) -> dict[str, An
             f"Task {task_id} is {task['state']}; terminal tasks are never restarted.",
             next_steps=("Submit a new task to redo the work.",),
         )
+    if deliver_from:
+        task_delivery.bind_existing(effective_store, task, deliver_from)
+        task = effective_store.get_task(task_id)
+    elif (
+        not is_free_workflow(task.get("workflow"))
+        and task.get("blocked_reason") == "delivery_target_required"
+        and not effective_store.delivery_targets(task_id)
+    ):
+        raise SnowError(
+            "delivery_target_required",
+            f"Task {task_id} has no verified delivery branch.",
+            next_steps=(
+                "Resume with --deliver-from PATH, where PATH is the workspace"
+                " checked out on the branch that should receive the commits.",
+                f"snow-agent task resume {task_id} --deliver-from PATH",
+            ),
+        )
     if pending_stop_action(task) is not None:
         raise SnowError(
             "resume_not_ready",
@@ -359,11 +399,13 @@ def resume_task(task_id: str, *, store: TaskStore | None = None) -> dict[str, An
         stop_request=None,
         cancel_requested=0,
     )
+    resumed = effective_store.get_task(task_id)
     return {
         "task_id": task_id,
         "state": "queued",
         "stage": verdict.get("stage", task["stage"]),
         "verification": verdict,
+        "delivery": task_delivery.public_targets(effective_store, resumed),
     }
 
 

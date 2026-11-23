@@ -33,6 +33,14 @@ one line of fewer than 50 characters. The title is the primary label shown by
 `task list` and `task show`, so it must state the need itself, not the file
 name.
 
+When `--cwd` is a worktree or branch created only to isolate the agent, also
+pass `--deliver-from` as the original workspace that is checked out on the
+branch which should receive the commits. Snow reads that checkout at submit
+time. A branch name is not accepted. Without `--deliver-from`, the branch
+checked out at `--cwd` is the delivery branch, including a linked worktree
+on a named branch. Do not submit an isolation directory alone and expect the
+result to land on the branch you started from.
+
 ## How to call
 
 1. `snow-agent --help` — top-level capabilities

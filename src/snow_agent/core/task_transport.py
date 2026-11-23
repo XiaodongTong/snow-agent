@@ -72,6 +72,7 @@ def local_dispatch(op: str, params: dict[str, Any]) -> dict[str, Any]:
             request_id=params.get("request_id") or new_request_id(),
             store=store,
             source_path=params.get("source_path"),
+            deliver_from=params.get("deliver_from"),
         )
     if op == "list":
         result = delegation.list_tasks(
@@ -91,7 +92,9 @@ def local_dispatch(op: str, params: dict[str, Any]) -> dict[str, Any]:
     if op == "cancel":
         return delegation.cancel_task(params["task_id"], store=store)
     if op == "resume":
-        return delegation.resume_task(params["task_id"], store=store)
+        return delegation.resume_task(
+            params["task_id"], store=store, deliver_from=params.get("deliver_from"),
+        )
     if op == "pause":
         return delegation.pause_task(params["task_id"], store=store)
     if op == "delete":
