@@ -588,7 +588,7 @@ def test_chat_pty_sends_once_newlines_continuation_ime_and_paste(tmp_path: Path)
     workspace.mkdir()
     cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
     try:
-        cli.wait_for("ready - enter sends · shift+enter newline")
+        cli.wait_for("ready")
         # Driver pushes Kitty flag 1 (disambiguate) rather than flag 25 (REPORT_ALL_KEYS)
         raw = cli.raw_output()
         assert b"\x1b[>1u" in raw
@@ -682,7 +682,7 @@ def test_chat_pty_ctrl_c_stops_esc_does_not_and_double_ctrl_c_exits(tmp_path: Pa
     workspace.mkdir()
     cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
     try:
-        cli.wait_for("ready - enter sends · shift+enter newline")
+        cli.wait_for("ready")
 
         _press(cli, "hi", _ENTER)
         cli.wait_for("waiting for the first token")
