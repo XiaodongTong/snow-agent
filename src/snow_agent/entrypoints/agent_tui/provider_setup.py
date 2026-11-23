@@ -346,15 +346,11 @@ class ProviderSetupFlow(Vertical):
         needle = query.strip().lower()
         if not needle:
             option_list.add_option(Option(_CUSTOM_PROVIDER_LABEL, id="__custom__"))
-        shown = 0
         for provider in self._providers:
-            if shown >= 300:
-                break
             label = f"{provider.name} ({provider.id})"
             if needle and needle not in label.lower():
                 continue
             option_list.add_option(Option(label, id=provider.id))
-            shown += 1
         if needle and self._custom_matches(needle):
             option_list.add_option(Option(_CUSTOM_PROVIDER_LABEL, id="__custom__"))
 

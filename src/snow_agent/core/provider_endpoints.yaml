@@ -1,0 +1,52 @@
+# Bundled base URLs for first-party providers whose models.dev record omits
+# `api` (forbidden when the provider ships a dedicated SDK). A catalog `api`
+# value always wins. Damaged entries are discarded at load time.
+
+openai:
+  base_url: https://api.openai.com/v1
+  protocol: openai
+anthropic:
+  base_url: https://api.anthropic.com/v1
+  protocol: anthropic
+google:
+  base_url: https://generativelanguage.googleapis.com/v1beta/openai
+  protocol: openai
+xai:
+  base_url: https://api.x.ai/v1
+  protocol: openai
+groq:
+  base_url: https://api.groq.com/openai/v1
+  protocol: openai
+mistral:
+  base_url: https://api.mistral.ai/v1
+  protocol: openai
+cerebras:
+  base_url: https://api.cerebras.ai/v1
+  protocol: openai
+deepinfra:
+  base_url: https://api.deepinfra.com/v1/openai
+  protocol: openai
+togetherai:
+  base_url: https://api.together.xyz/v1
+  protocol: openai
+perplexity:
+  base_url: https://api.perplexity.ai
+  protocol: openai
+cohere:
+  base_url: https://api.cohere.ai/compatibility/v1
+  protocol: openai
+gitlab:
+  base_url: https://gitlab.com/api/v4
+  protocol: openai
+venice:
+  base_url: https://api.venice.ai/api/v1
+  protocol: openai
+vercel:
+  base_url: https://ai-gateway.vercel.sh/v1
+  protocol: openai
+aihubmix:
+  base_url: https://aihubmix.com/v1
+  protocol: openai
+salad-cloud:
+  base_url: https://ai.salad.cloud/v1
+  protocol: openai

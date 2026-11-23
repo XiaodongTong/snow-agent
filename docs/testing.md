@@ -30,7 +30,7 @@
 
 覆盖 `agent` 交互式工具的真实使用链路,入口到出口:
 
-1. **首跑全链路**:TTY 判定 → 首跑向导启动 → 目录加载(真实 `load_catalog`)→ 供应商列表(搜索框直接 `↑`/`↓` 选定、首屏不显示 `esc Back`)→ 拆分凭据两步(Step 1/2 目录预填 base URL → Step 2/2 遮罩 API key)→ 端点模型发现(真实 `discover_models`)→ 模型列表单次 Enter 直接保存 models.yaml(真实 `save_provider`)→ 重载配置进入会话画面并持续展示解析后的绝对工作区路径;并断言磁盘上 models.yaml 的内容与目录元数据(reasoning 选项)贯通。
+1. **首跑全链路**:TTY 判定 → 首跑向导启动 → 目录加载(真实 `load_catalog`)→ 供应商列表(搜索框直接 `↑`/`↓` 选定、首屏不显示 `esc Back`)→ 拆分凭据两步(Step 1/2 目录预填 base URL → Step 2/2 遮罩 API key)→ 端点模型发现(真实 `discover_models`)→ 模型列表单次 Enter 直接保存 models.yaml(真实 `save_provider`)→ 重载配置进入会话画面并持续展示解析后的绝对工作区路径;并断言磁盘上 models.yaml 的内容与目录元数据(reasoning 选项)贯通。另有一条断言第一方供应商(目录记录不带 `api`)出现在列表中,选中后 base URL 预填随包端点,并在提交密钥前停止。
 2. **目录不可达错误路径**:错误码与 Retry 按钮真实上屏、向导存活,Retry 后恢复到供应商列表。
 3. **非 TTY 边界**:真实进程无 TTY 时输出结构化错误并退出,不挂起。
 4. **终端断开退出**:父进程关闭伪终端 master(不发任何信号)后,首跑向导与聊天画面进程都必须在数秒内自行退出;子进程以独立会话运行、无控制终端,及时退出即证明 TUI 主动停止对失效描述符的轮询,而非遗留 100% CPU 孤儿。
@@ -55,7 +55,7 @@ TUI 用户可见文本(错误码 `error[code]:` 等)必须字面渲染:状态 St
 
 ## 设施与约束
 
-- models.dev 目录、端点模型清单与 OpenAI 协议流式对话端点由本地 HTTP 服务扮演(`LocalEndpoints`),对话端点把最后一条用户消息回显为回复并可注入首 token 延迟,离线、确定性;`SNOW_AGENT_CATALOG_URL` 与供应商 api_base 都指向该服务。
+- models.dev 目录、端点模型清单与 OpenAI 协议流式对话端点由本地 HTTP 服务扮演(`LocalEndpoints`),对话端点把最后一条用户消息回显为回复并可注入首 token 延迟,离线、确定性;`SNOW_AGENT_CATALOG_URL` 与带 `api` 的供应商 api_base 都指向该服务。第一方记录不带 `api` 时向导预填随包端点;该断言停在 base URL 步且不提交密钥,因此不会请求该真实地址。
 - `PtyCli` 以伪终端启动 `python -m snow_agent`,剥离代理环境变量,按窗口尺寸渲染,按 ANSI 转义清洗后对累计屏幕文本断言;后台读取线程持续排空 master,防止 TUI 因输出缓冲写满而整体阻塞;`close_master()`/`wait_exit()` 服务于终端断开契约,常规清理仍 SIGKILL 进程组兜底。
 - PTY 按键时序:阶段画面稳定后再发键,键与键分开发送留间隔;一次性突发会在焦点落定前到达而被丢弃。向导列表默认高亮有效项,回车即选中默认高亮项;供应商页焦点在过滤输入框,打字即过滤。
 - 仅 POSIX(PTY);改动首跑向导、目录加载、入口 TTY 判定、TUI 错误渲染或聊天输入/按键路由时,必须跑该层并按行为变化同步扩展断言。
