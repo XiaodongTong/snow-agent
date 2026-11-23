@@ -596,7 +596,17 @@ class ProviderSetupFlow(Vertical):
             body.mount(
                 Static(
                     "The endpoint exposes no listing route or could not be"
-                    " reached; the catalog model list is shown instead.",
+                    " reached; the current-generation catalog model list is"
+                    " shown instead.",
+                    classes="hint",
+                )
+            )
+        else:
+            body.mount(
+                Static(
+                    "The endpoint's own listing, curated to the currently"
+                    " offerable models: retired, non-chat and superseded"
+                    " generations are folded away, newest first.",
                     classes="hint",
                 )
             )
@@ -604,6 +614,8 @@ class ProviderSetupFlow(Vertical):
         self._model_labels = {}
         for model in models:
             label = model.id + ("  · thinking" if model.reasoning else "")
+            if getattr(model, "retire_date", None):
+                label += f"  · retires {model.retire_date}"
             self._model_labels[model.id] = label
             option_list.add_option(Option(label, id=model.id))
         body.mount(option_list)

@@ -122,6 +122,47 @@ def test_models_for_sorted_with_metadata_and_deprecation() -> None:
     assert models[0].reasoning_options == ()
 
 
+def test_models_for_parses_family_release_date_and_text_chat() -> None:
+    doc = _doc(
+        {
+            "p": {
+                "name": "P",
+                "api": "https://api.p.example/v1",
+                "models": {
+                    "chat": {
+                        "family": "p",
+                        "release_date": "2026-08-14",
+                        "tool_call": True,
+                        "modalities": {
+                            "input": ["text", "image"],
+                            "output": ["text"],
+                        },
+                    },
+                    "audio-out": {
+                        "release_date": "2026-01-01",
+                        "modalities": {"input": ["text"], "output": ["text", "audio"]},
+                    },
+                    "no-modalities": {"family": "p"},
+                    "bad-date": {"release_date": "2026-13-45"},
+                    "bad-modalities": {"modalities": {"input": "text"}},
+                    "bad-family": {"family": 42},
+                },
+            }
+        }
+    )
+    by_id = {model.id: model for model in ProviderCatalog(doc).models_for("p")}
+    chat = by_id["chat"]
+    assert chat.family == "p"
+    assert chat.release_date == "2026-08-14"
+    assert chat.text_chat is True  # vision input is fine; output is text-only
+    assert by_id["audio-out"].text_chat is False
+    assert by_id["no-modalities"].text_chat is None
+    assert by_id["no-modalities"].release_date is None
+    assert by_id["bad-date"].release_date is None
+    assert by_id["bad-modalities"].text_chat is None
+    assert by_id["bad-family"].family is None
+
+
 # ---- load_catalog caching ----------------------------------------------------------
 
 
@@ -327,7 +368,8 @@ def test_fault_tolerant_catalog_skips_broken_providers_and_degrades_models() -> 
             "glm-bad-options",
             "glm-partial-options",
         }
-        # Degraded models remain selectable with reasoning=False and empty options
+        # Degraded models remain selectable with reasoning=False and empty options;
+        # absent or corrupted tool_call data degrades to unknown (None), never False
         for degraded_id in (
             "glm-corrupted-record",
             "glm-bad-reasoning-type",
@@ -337,7 +379,7 @@ def test_fault_tolerant_catalog_skips_broken_providers_and_degrades_models() -> 
             assert m.reasoning is False
             assert m.reasoning_options == ()
             assert m.context_length is None
-            assert m.tool_call is False
+            assert m.tool_call is None
 
         partial = zhipu_models["glm-partial-options"]
         assert partial.reasoning is True

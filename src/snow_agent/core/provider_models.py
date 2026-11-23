@@ -10,12 +10,27 @@ answer; it fills in per-model metadata (display name, reasoning support and
 the thinking-intensity options) and acts as the list of last resort when the
 endpoint implements no listing route. Only ids and metadata flow through
 this module - never the API key beyond the provider request itself.
+
+Providers keep serving models long after they stopped being worth offering,
+so the merged list is curated down to the models a chat agent would
+reasonably pick, newest first:
+
+- Models whose endpoint-published ``shutdown_date`` has passed are dropped
+  (OpenAI-family endpoints publish one; others omit it).
+- Models the catalog marks ``deprecated``, or catalog-known models that are
+  not text chat models (audio/image/embedding outputs, no tool calling),
+  are dropped.
+- Within one catalog model family only the newest served release is kept:
+  legacy generations of the same line fold into their successor.
+- Models the catalog knows nothing about always stay - a custom endpoint's
+  models must never be filtered away by missing metadata.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
 from .errors import SnowError
@@ -29,6 +44,15 @@ _LISTING_CONNECT_TIMEOUT = 10.0
 
 
 @dataclass(frozen=True)
+class EndpointModel:
+    """One model object returned by the provider's listing route."""
+
+    id: str
+    #: ISO shutdown date the provider publishes for the model, if any.
+    retire_date: str | None
+
+
+@dataclass(frozen=True)
 class DiscoveredModel:
     """One model a provider serves, with catalog metadata where known."""
 
@@ -37,6 +61,10 @@ class DiscoveredModel:
     reasoning: bool
     reasoning_options: tuple[Mapping[str, Any], ...]
     source: str
+    #: Catalog release date (ISO) used for newest-first ordering.
+    release_date: str | None = None
+    #: Shutdown date (ISO) published by the provider's listing route.
+    retire_date: str | None = None
 
 
 def _openai_listing_client(base_url: str, api_key: str) -> Any:
@@ -90,10 +118,12 @@ async def list_endpoint_models(
     base_url: str,
     api_key: str,
     headers: Mapping[str, str] | None = None,
-) -> list[str]:
-    """Model ids served by the provider's own listing endpoint.
+) -> list[EndpointModel]:
+    """Model records served by the provider's own listing endpoint.
 
-    Raises :class:`SnowError` (``model_auth_failed``, ``model_rate_limited``,
+    Each record carries the id plus the provider-published ``shutdown_date``
+    (normalized to an ISO date) when the listing exposes one. Raises
+    :class:`SnowError` (``model_auth_failed``, ``model_rate_limited``,
     ``model_list_unavailable`` or ``model_request_failed``) when the endpoint
     rejects the request; the messages carry the status category only, never
     the key or body.
@@ -115,13 +145,24 @@ async def list_endpoint_models(
         raise _listing_exception_error(protocol, err) from err
     finally:
         await _aclose_quietly(client)
-    ids = [
-        str(model.id)
+    records = [
+        EndpointModel(id=model.id, retire_date=_retire_date(model))
         for model in getattr(page, "data", None) or ()
         if isinstance(getattr(model, "id", None), str) and model.id
     ]
-    log_event("provider_models_listed", protocol=protocol, count=len(ids))
-    return ids
+    log_event("provider_models_listed", protocol=protocol, count=len(records))
+    return records
+
+
+def _retire_date(model: Any) -> str | None:
+    """The model object's ``shutdown_date`` as an ISO date, when publishable."""
+    raw = getattr(model, "shutdown_date", None)
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return date.fromisoformat(raw.strip()[:10]).isoformat()
+    except ValueError:
+        return None
 
 
 async def discover_models(
@@ -135,57 +176,164 @@ async def discover_models(
     """Discover the provider's models, preferring the live endpoint.
 
     The endpoint listing wins when it answers; catalog entries enrich
-    those ids with reasoning metadata. The catalog list is served as a
-    fallback only when the endpoint exposes no listing route or could not
-    be reached (``model_list_unavailable`` / ``model_request_failed``),
-    marked with source ``"catalog"``. Credential and rate-limit failures
-    surface immediately - a wrong key must not silently succeed on the
-    catalog list. Without any usable source the endpoint error surfaces.
+    those ids with reasoning metadata. Both sources are curated to the
+    currently offerable models (see the module docstring) and ordered
+    newest-first. The catalog list is served as a fallback only when the
+    endpoint exposes no listing route or could not be reached
+    (``model_list_unavailable`` / ``model_request_failed``), marked with
+    source ``"catalog"``. Credential and rate-limit failures surface
+    immediately - a wrong key must not silently succeed on the catalog
+    list. Without any usable source the endpoint error surfaces.
     """
-    live_ids: list[str] | None = None
+    live: list[EndpointModel] | None = None
     failure: SnowError | None = None
     try:
-        live_ids = await list_endpoint_models(
+        live = await list_endpoint_models(
             protocol=protocol, base_url=base_url, api_key=api_key, headers=headers
         )
     except SnowError as err:
         failure = err
     catalog_by_id = {model.id: model for model in catalog_models}
-    if live_ids is not None:
-        out: list[DiscoveredModel] = []
-        for model_id in sorted(set(live_ids)):
-            catalog_model = catalog_by_id.get(model_id)
-            out.append(
-                DiscoveredModel(
-                    id=model_id,
-                    name=catalog_model.name if catalog_model else None,
-                    reasoning=catalog_model.reasoning if catalog_model else False,
-                    reasoning_options=(
-                        catalog_model.reasoning_options if catalog_model else ()
-                    ),
-                    source="endpoint",
-                )
-            )
-        return out
+    if live is not None:
+        return _curate_endpoint_models(live, catalog_by_id, protocol=protocol)
     fallback_allowed = failure is not None and failure.code in (
         "model_list_unavailable",
         "model_request_failed",
     )
-    usable = [model for model in catalog_models if not model.deprecated]
+    usable = _curate_catalog_models(catalog_models)
     if fallback_allowed and usable:
         log_event("provider_models_catalog_fallback", protocol=protocol, count=len(usable))
-        return [
-            DiscoveredModel(
-                id=model.id,
-                name=model.name,
-                reasoning=model.reasoning,
-                reasoning_options=model.reasoning_options,
-                source="catalog",
-            )
-            for model in usable
-        ]
+        return usable
     assert failure is not None
     raise failure
+
+
+# ---- curation ---------------------------------------------------------------
+
+
+def _curate_endpoint_models(
+    live: Sequence[EndpointModel],
+    catalog_by_id: Mapping[str, CatalogModel],
+    *,
+    protocol: str,
+) -> list[DiscoveredModel]:
+    """Curate the endpoint listing to the currently offerable models."""
+    seen: dict[str, EndpointModel] = {}
+    for record in live:
+        seen.setdefault(record.id, record)
+    kept: list[tuple[EndpointModel, CatalogModel | None]] = []
+    dropped_retired = dropped_catalog = 0
+    for record in seen.values():
+        if _is_retired(record.retire_date):
+            dropped_retired += 1
+            continue
+        catalog_model = catalog_by_id.get(record.id)
+        if _catalog_blocked(catalog_model):
+            dropped_catalog += 1
+            continue
+        kept.append((record, catalog_model))
+    kept = _fold_superseded(kept)
+    out = [
+        DiscoveredModel(
+            id=record.id,
+            name=catalog_model.name if catalog_model else None,
+            reasoning=catalog_model.reasoning if catalog_model else False,
+            reasoning_options=(
+                catalog_model.reasoning_options if catalog_model else ()
+            ),
+            source="endpoint",
+            release_date=catalog_model.release_date if catalog_model else None,
+            retire_date=record.retire_date,
+        )
+        for record, catalog_model in kept
+    ]
+    _sort_newest_first(out)
+    log_event(
+        "provider_models_curated",
+        protocol=protocol,
+        listed=len(seen),
+        kept=len(out),
+        dropped_retired=dropped_retired,
+        dropped_catalog=dropped_catalog,
+    )
+    return out
+
+
+def _curate_catalog_models(
+    catalog_models: Sequence[CatalogModel],
+) -> list[DiscoveredModel]:
+    """Curate the catalog fallback list with the same rules."""
+    usable = [model for model in catalog_models if not _catalog_blocked(model)]
+    folded = _fold_superseded([(None, model) for model in usable])
+    out = [
+        DiscoveredModel(
+            id=catalog_model.id,
+            name=catalog_model.name,
+            reasoning=catalog_model.reasoning,
+            reasoning_options=catalog_model.reasoning_options,
+            source="catalog",
+            release_date=catalog_model.release_date,
+        )
+        for _record, catalog_model in folded
+    ]
+    _sort_newest_first(out)
+    return out
+
+
+def _is_retired(retire_date: str | None) -> bool:
+    if retire_date is None:
+        return False
+    try:
+        return date.fromisoformat(retire_date) <= date.today()
+    except ValueError:
+        return False
+
+
+def _catalog_blocked(catalog_model: CatalogModel | None) -> bool:
+    """Whether catalog metadata disqualifies a model from chat selection."""
+    if catalog_model is None:
+        return False
+    return (
+        catalog_model.deprecated
+        or catalog_model.tool_call is False
+        or catalog_model.text_chat is False
+    )
+
+
+def _fold_superseded(
+    entries: list[tuple[Any, CatalogModel | None]],
+) -> list[tuple[Any, CatalogModel | None]]:
+    """Fold each catalog family to its newest served release.
+
+    Entries whose catalog record states both family and release date are
+    dropped when a newer release of the same family is also in the list
+    (equal dates stay - aliases and dated snapshots share a date). Entries
+    without family or release metadata always stay.
+    """
+    newest: dict[str, str] = {}
+    for _record, catalog_model in entries:
+        if catalog_model is None or not catalog_model.family or not catalog_model.release_date:
+            continue
+        current = newest.get(catalog_model.family)
+        if current is None or catalog_model.release_date > current:
+            newest[catalog_model.family] = catalog_model.release_date
+    out: list[tuple[Any, CatalogModel | None]] = []
+    for record, catalog_model in entries:
+        if (
+            catalog_model is not None
+            and catalog_model.family
+            and catalog_model.release_date
+            and catalog_model.release_date < newest[catalog_model.family]
+        ):
+            continue
+        out.append((record, catalog_model))
+    return out
+
+
+def _sort_newest_first(models: list[DiscoveredModel]) -> None:
+    """Order by release date descending (unknown dates last), then id."""
+    models.sort(key=lambda model: model.id)
+    models.sort(key=lambda model: model.release_date or "", reverse=True)
 
 
 # ---- error mapping ---------------------------------------------------------

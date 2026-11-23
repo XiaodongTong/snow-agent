@@ -3,12 +3,16 @@
 The catalog is the authoritative source of provider and model metadata:
 which providers exist, their OpenAI-compatible API base URL, the key
 environment variable name and documentation link, plus per-model facts
-such as reasoning support and the thinking-intensity options the provider
-accepts. Nothing is bundled inside snow-agent; the JSON document is
-downloaded from models.dev (MIT-licensed, refreshed daily by its
-maintainers), cached under the user configuration directory and reused
-offline. ``SNOW_AGENT_CATALOG_URL`` overrides the endpoint. The document is a
-flat map keyed by provider id; each value is that provider's record.
+such as reasoning support, the thinking-intensity options the provider
+accepts, the model family and release date (used to fold legacy
+generations and order model lists newest-first), modality data (used to
+tell text chat models from audio/image/embedding models) and the
+community-maintained deprecation status. Nothing is bundled inside
+snow-agent; the JSON document is downloaded from models.dev (MIT-licensed,
+refreshed daily by its maintainers), cached under the user configuration
+directory and reused offline. ``SNOW_AGENT_CATALOG_URL`` overrides the
+endpoint. The document is a flat map keyed by provider id; each value is
+that provider's record.
 
 Fault tolerance: models.dev is a community directory without field-level
 schema guarantees. Missing fields, unexpected types or structural changes
@@ -36,6 +40,7 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -76,9 +81,21 @@ class CatalogModel:
     name: str | None
     reasoning: bool
     reasoning_options: tuple[Mapping[str, Any], ...]
-    tool_call: bool
+    #: Whether the catalog states tool-calling support; ``None`` when the
+    #: catalog does not say (never grounds for filtering).
+    tool_call: bool | None
     context_length: int | None
     deprecated: bool
+    #: Product line the model belongs to (e.g. ``glm``, ``glm-flash``);
+    #: ``None`` when the catalog does not state one.
+    family: str | None = None
+    #: ISO release date used to order models newest-first; ``None`` when
+    #: absent or not a valid date.
+    release_date: str | None = None
+    #: Whether the model is a text chat model (text input, text-only
+    #: output) per the catalog's modality data; ``None`` when the catalog
+    #: does not state modalities.
+    text_chat: bool | None = None
 
 
 class ProviderCatalog:
@@ -285,7 +302,7 @@ def _degraded_catalog_model(model_id: str) -> CatalogModel:
         name=None,
         reasoning=False,
         reasoning_options=(),
-        tool_call=False,
+        tool_call=None,
         context_length=None,
         deprecated=False,
     )
@@ -342,7 +359,7 @@ def _parse_catalog_model(provider_id: str, model_id: str, model: Any) -> Catalog
 
     raw_tool_call = model.get("tool_call")
     if raw_tool_call is None:
-        tool_call = False
+        tool_call = None
     elif isinstance(raw_tool_call, bool):
         tool_call = raw_tool_call
     else:
@@ -353,7 +370,7 @@ def _parse_catalog_model(provider_id: str, model_id: str, model: Any) -> Catalog
             field="tool_call",
             reason=type(raw_tool_call).__name__,
         )
-        tool_call = False
+        tool_call = None
 
     raw_limit = model.get("limit")
     context_length: int | None = None
@@ -399,6 +416,47 @@ def _parse_catalog_model(provider_id: str, model_id: str, model: Any) -> Catalog
         )
         deprecated = False
 
+    raw_family = model.get("family")
+    if raw_family is None:
+        family = None
+    elif isinstance(raw_family, str) and raw_family.strip() and not _CONTROL_RE.search(raw_family):
+        family = raw_family.strip()
+    else:
+        log_event(
+            "provider_catalog_model_degraded",
+            provider=provider_id,
+            model=model_id,
+            field="family",
+            reason=type(raw_family).__name__,
+        )
+        family = None
+
+    raw_release = model.get("release_date")
+    release_date: str | None = None
+    if isinstance(raw_release, str):
+        try:
+            release_date = date.fromisoformat(raw_release.strip()).isoformat()
+        except ValueError:
+            log_event(
+                "provider_catalog_model_degraded",
+                provider=provider_id,
+                model=model_id,
+                field="release_date",
+                reason="invalid_date",
+            )
+    elif raw_release is not None:
+        log_event(
+            "provider_catalog_model_degraded",
+            provider=provider_id,
+            model=model_id,
+            field="release_date",
+            reason=type(raw_release).__name__,
+        )
+
+    text_chat = _parse_text_chat(
+        model.get("modalities"), provider_id=provider_id, model_id=model_id
+    )
+
     return CatalogModel(
         id=model_id,
         name=name,
@@ -407,7 +465,54 @@ def _parse_catalog_model(provider_id: str, model_id: str, model: Any) -> Catalog
         tool_call=tool_call,
         context_length=context_length,
         deprecated=deprecated,
+        family=family,
+        release_date=release_date,
+        text_chat=text_chat,
     )
+
+
+def _parse_text_chat(
+    raw_modalities: Any, *, provider_id: str, model_id: str
+) -> bool | None:
+    """Whether the catalog marks the model a text chat model.
+
+    ``True`` requires text among the input modalities and a text-only
+    output; anything else with stated modalities is ``False`` (audio,
+    image or embedding outputs). Missing or malformed data degrades to
+    ``None`` (unknown, never filtered).
+    """
+    if raw_modalities is None:
+        return None
+    if not isinstance(raw_modalities, Mapping):
+        log_event(
+            "provider_catalog_model_degraded",
+            provider=provider_id,
+            model=model_id,
+            field="modalities",
+            reason=type(raw_modalities).__name__,
+        )
+        return None
+    raw_in = raw_modalities.get("input")
+    raw_out = raw_modalities.get("output")
+    if not isinstance(raw_in, list) or not isinstance(raw_out, list):
+        log_event(
+            "provider_catalog_model_degraded",
+            provider=provider_id,
+            model=model_id,
+            field="modalities.input_output",
+            reason="missing_side",
+        )
+        return None
+    if not all(isinstance(item, str) for item in raw_in + raw_out):
+        log_event(
+            "provider_catalog_model_degraded",
+            provider=provider_id,
+            model=model_id,
+            field="modalities.input_output",
+            reason="invalid_entry",
+        )
+        return None
+    return "text" in raw_in and raw_out == ["text"]
 
 
 def _sanitize_reasoning_options(

@@ -36,7 +36,13 @@ class FakeSdkModels:
     async def list(self) -> Any:
         if isinstance(self._result, BaseException):
             raise self._result
-        return SimpleNamespace(data=[SimpleNamespace(id=item) for item in self._result])
+
+        def page_item(item: Any) -> Any:
+            if isinstance(item, dict):
+                return SimpleNamespace(**item)
+            return SimpleNamespace(id=item)
+
+        return SimpleNamespace(data=[page_item(item) for item in self._result])
 
 
 class FakeSdkClient:
@@ -105,19 +111,49 @@ def _catalog_models() -> list[CatalogModel]:
 # ---- endpoint listing ---------------------------------------------------------
 
 
-def test_openai_listing_returns_endpoint_ids_as_served(
+def test_openai_listing_returns_endpoint_records_as_served(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = _install_openai_listing(monkeypatch, ["glm-4.7", "glm-4.6", "glm-4.7"])
-    ids = asyncio.run(
+    records = asyncio.run(
         provider_models.list_endpoint_models(
             protocol="openai", base_url="https://api.example.com/v1", api_key="key-1"
         )
     )
     # The endpoint order is kept verbatim; dedupe and sorting happen in
     # discover_models.
-    assert ids == ["glm-4.7", "glm-4.6", "glm-4.7"]
+    assert [(record.id, record.retire_date) for record in records] == [
+        ("glm-4.7", None),
+        ("glm-4.6", None),
+        ("glm-4.7", None),
+    ]
     assert client.closed
+
+
+def test_openai_listing_reads_shutdown_dates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_openai_listing(
+        monkeypatch,
+        [
+            {"id": "gpt-o3", "shutdown_date": "2026-12-11"},
+            {"id": "gpt-new", "shutdown_date": "2027-04-01T00:00:00Z"},
+            {"id": "gpt-mystery", "shutdown_date": "not-a-date"},
+            {"id": "gpt-plain"},
+        ],
+    )
+    records = asyncio.run(
+        provider_models.list_endpoint_models(
+            protocol="openai", base_url="https://api.example.com/v1", api_key="key-1"
+        )
+    )
+    by_id = {record.id: record.retire_date for record in records}
+    assert by_id == {
+        "gpt-o3": "2026-12-11",
+        "gpt-new": "2027-04-01",
+        "gpt-mystery": None,
+        "gpt-plain": None,
+    }
 
 
 def test_openai_listing_maps_status_errors(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -153,12 +189,12 @@ def test_anthropic_listing_parses_models_route(monkeypatch: pytest.MonkeyPatch) 
         return httpx2.Response(200, json={"data": [{"id": "MiniMax-M3.1-flash"}]})
 
     _install_anthropic_listing(monkeypatch, handler)
-    ids = asyncio.run(
+    records = asyncio.run(
         provider_models.list_endpoint_models(
             protocol="anthropic", base_url="https://api.minimaxi.com/anthropic", api_key="k1"
         )
     )
-    assert ids == ["MiniMax-M3.1-flash"]
+    assert [record.id for record in records] == ["MiniMax-M3.1-flash"]
     assert seen["url"] == "https://api.minimaxi.com/anthropic/v1/models"
     assert seen["auth"] == "Bearer k1"
 
@@ -175,7 +211,7 @@ def test_anthropic_listing_strips_trailing_v1_and_applies_headers(
         return httpx2.Response(200, json={"data": [{"id": "MiniMax-M3.1-flash"}]})
 
     _install_anthropic_listing(monkeypatch, handler)
-    ids = asyncio.run(
+    records = asyncio.run(
         provider_models.list_endpoint_models(
             protocol="anthropic",
             base_url="https://api.minimax.io/anthropic/v1",
@@ -183,7 +219,7 @@ def test_anthropic_listing_strips_trailing_v1_and_applies_headers(
             headers={"x-api-key": "{api_key}", "anthropic-version": "2023-06-01"},
         )
     )
-    assert ids == ["MiniMax-M3.1-flash"]
+    assert [record.id for record in records] == ["MiniMax-M3.1-flash"]
     assert seen["url"] == "https://api.minimax.io/anthropic/v1/models"
     assert seen["key"] == "k1"
     assert seen["version"] == "2023-06-01"
@@ -341,4 +377,184 @@ def test_discovery_network_failure_falls_back_to_catalog(
         )
     )
     assert [model.id for model in models] == ["glm-4.7"]
+    assert all(model.source == "catalog" for model in models)
+
+
+# ---- curation ---------------------------------------------------------------------
+
+
+def _glm_catalog_models() -> list[CatalogModel]:
+    """A zhipu-shaped catalog slice: one flagship and one flash line."""
+
+    def model(
+        model_id: str,
+        *,
+        family: str | None = None,
+        release_date: str | None = None,
+        deprecated: bool = False,
+        tool_call: bool = True,
+        text_chat: bool | None = True,
+    ) -> CatalogModel:
+        return CatalogModel(
+            id=model_id,
+            name=model_id,
+            reasoning=True,
+            reasoning_options=(),
+            tool_call=tool_call,
+            context_length=131072,
+            deprecated=deprecated,
+            family=family,
+            release_date=release_date,
+            text_chat=text_chat,
+        )
+
+    return [
+        model("glm-4.5", family="glm", release_date="2025-07-28"),
+        model("glm-4.5-air", family="glm-air", release_date="2025-07-28"),
+        model("glm-5.2", family="glm", release_date="2026-06-13"),
+        model("glm-5.3", family="glm", release_date="2026-08-14"),
+        model("glm-5.3-flash", family="glm-flash", release_date="2026-08-26"),
+        model("glm-tts", tool_call=False, text_chat=False),
+        model("glm-retired-mark", family="glm", release_date="2026-01-01", deprecated=True),
+        model("glm-nodate", family="glm"),
+    ]
+
+
+def test_endpoint_discovery_folds_legacy_generations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_openai_listing(
+        monkeypatch,
+        [
+            "glm-4.5",
+            "glm-4.5-air",
+            "glm-5.2",
+            "glm-5.3",
+            "glm-5.3-flash",
+            "glm-tts",
+            "glm-retired-mark",
+            "glm-nodate",
+            "glm-unknown-to-catalog",
+        ],
+    )
+    models = asyncio.run(
+        discover_models(
+            protocol="openai",
+            base_url="https://api.example.com/v1",
+            api_key="k",
+            catalog_models=_glm_catalog_models(),
+        )
+    )
+    # The glm family folds to its newest served release; catalog-deprecated
+    # and non-chat models drop; unknown ids and family members without a
+    # release date stay; newest release first, unknown dates last.
+    assert [model.id for model in models] == [
+        "glm-5.3-flash",
+        "glm-5.3",
+        "glm-4.5-air",
+        "glm-nodate",
+        "glm-unknown-to-catalog",
+    ]
+    assert all(model.source == "endpoint" for model in models)
+    assert models[0].release_date == "2026-08-26"
+    assert models[1].name == "glm-5.3"
+
+
+def test_endpoint_discovery_drops_shutdown_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import date
+
+    today = date.today().isoformat()
+    _install_openai_listing(
+        monkeypatch,
+        [
+            {"id": "m-dead", "shutdown_date": "2020-01-01"},
+            {"id": "m-dying-today", "shutdown_date": today},
+            {"id": "m-live", "shutdown_date": "2099-06-01"},
+        ],
+    )
+    models = asyncio.run(
+        discover_models(
+            protocol="openai",
+            base_url="https://api.example.com/v1",
+            api_key="k",
+        )
+    )
+    # A shutdown date that has arrived (or is today) retires the model;
+    # only future shutdown dates survive and carry the annotation.
+    by_id = {model.id: model for model in models}
+    assert set(by_id) == {"m-live"}
+    assert by_id["m-live"].retire_date == "2099-06-01"
+
+
+def test_endpoint_discovery_orders_newest_first_with_id_ties(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_openai_listing(monkeypatch, ["m-old", "m-alias", "m-snapshot", "m-nodate"])
+    models = asyncio.run(
+        discover_models(
+            protocol="openai",
+            base_url="https://api.example.com/v1",
+            api_key="k",
+            catalog_models=[
+                CatalogModel(
+                    id="m-old",
+                    name=None,
+                    reasoning=False,
+                    reasoning_options=(),
+                    tool_call=True,
+                    context_length=None,
+                    deprecated=False,
+                    family="f",
+                    release_date="2025-01-01",
+                ),
+                CatalogModel(
+                    id="m-alias",
+                    name=None,
+                    reasoning=False,
+                    reasoning_options=(),
+                    tool_call=True,
+                    context_length=None,
+                    deprecated=False,
+                    family="f",
+                    release_date="2026-05-05",
+                ),
+                CatalogModel(
+                    id="m-snapshot",
+                    name=None,
+                    reasoning=False,
+                    reasoning_options=(),
+                    tool_call=True,
+                    context_length=None,
+                    deprecated=False,
+                    family="f",
+                    release_date="2026-05-05",
+                ),
+            ],
+        )
+    )
+    # Equal release dates (alias + dated snapshot) both stay in id order;
+    # the superseded generation drops; models without dates sort last.
+    assert [model.id for model in models] == ["m-alias", "m-snapshot", "m-nodate"]
+
+
+def test_catalog_fallback_curates_generations_and_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_openai_listing(monkeypatch, FakeStatusError(404))
+    models = asyncio.run(
+        discover_models(
+            protocol="openai",
+            base_url="https://api.example.com/v1",
+            api_key="k",
+            catalog_models=_glm_catalog_models(),
+        )
+    )
+    assert [model.id for model in models] == [
+        "glm-5.3-flash",
+        "glm-5.3",
+        "glm-4.5-air",
+        "glm-nodate",
+    ]
     assert all(model.source == "catalog" for model in models)
