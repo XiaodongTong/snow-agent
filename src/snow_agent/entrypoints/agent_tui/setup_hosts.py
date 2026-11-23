@@ -35,12 +35,18 @@ def _setup_flow_css(host: str) -> str:
         height: 1fr;
         overflow-y: auto;
     }}
+    #setup-body {{
+        height: 1fr;
+    }}
+    .wizard-title {{
+        color: $text-muted;
+    }}
     .stage-title {{
         color: $accent;
+        text-style: bold;
     }}
     .hint {{
         color: $text-muted;
-        margin-top: 1;
     }}
     .status {{
         color: $secondary;
@@ -48,7 +54,6 @@ def _setup_flow_css(host: str) -> str:
     }}
     #provider-status {{
         color: $text-muted;
-        margin-top: 1;
     }}
     #setup-exit-status {{
         height: 1;
@@ -57,11 +62,21 @@ def _setup_flow_css(host: str) -> str:
         display: none;
     }}
     {host} Input {{
+        border: none;
+        background: $panel;
+        padding: 0 1;
+        height: 1;
+        margin-top: 1;
+    }}
+    {host} Select {{
         margin-top: 1;
     }}
     {host} OptionList {{
-        height: auto;
-        max-height: 12;
+        height: 1fr;
+        min-height: 4;
+        max-height: 16;
+        border: none;
+        background: $panel 40%;
         margin-top: 1;
     }}
     {host} OptionList > .option-list--option-highlighted {{
@@ -84,6 +99,8 @@ class ProviderSetupApp(App[None]):
     path and exits; quitting without saving keeps ``result`` ``None``
     and the caller treats it as cancelled (exit code 0).
     """
+
+    ENABLE_COMMAND_PALETTE = False
 
     def get_driver_class(self) -> type:
         # Same end-of-input exit and IME/Kitty handling as the chat screen.
@@ -150,9 +167,17 @@ class ProviderSetupScreen(ModalScreen[Path | None]):
     in the flow's in-memory draft until it is written into models.yaml.
     """
 
-    CSS = _setup_flow_css("ProviderSetupScreen")
+    CSS = (
+        """
+    ProviderSetupScreen {
+        background: $surface;
+    }
+    """
+        + _setup_flow_css("ProviderSetupScreen")
+    )
 
     BINDINGS = [
+        Binding("ctrl+c", "quit_setup", "Cancel", show=True, priority=True),
         Binding("escape", "wizard_back", "Back", show=True),
     ]
 
@@ -185,6 +210,9 @@ class ProviderSetupScreen(ModalScreen[Path | None]):
 
     def action_wizard_back(self) -> None:
         self._flow.go_back()
+
+    def action_quit_setup(self) -> None:
+        self._flow.action_quit_setup()
 
     def handle_setup_ctrl_c(self) -> None:
         self._flow.action_quit_setup()

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Protocol
 
 from textual.binding import Binding
-from textual.containers import Vertical
+from textual.containers import VerticalScroll
 from textual.widgets import Static, TextArea
 
 from .commands import CHAT_COMMANDS
@@ -13,7 +13,7 @@ from .commands import CHAT_COMMANDS
 #: Input height range in display rows: compact when empty, capped growth.
 _INPUT_MIN_HEIGHT = 1
 _INPUT_MAX_HEIGHT = 8
-_INPUT_BORDER_ROWS = 2  # TextArea renders a default tall border, included in height
+_INPUT_BORDER_ROWS = 2  # TextArea border rows, included in height
 
 
 class ChatInputActions(Protocol):
@@ -51,14 +51,16 @@ class ChatInput(TextArea):
         # out of the footer; the bindings stay for direct action dispatch.
         Binding("enter", "submit", "Send", show=False),
         Binding("shift+enter", "newline", "Newline", show=False),
-        Binding("ctrl+r", "history_search", "Search", show=True),
-        Binding("ctrl+o", "toggle_turns", "Collapse", show=True),
-        Binding("ctrl+t", "toggle_view", "Final only", show=True),
+        Binding("ctrl+r", "history_search", "History", show=True),
+        Binding("ctrl+o", "toggle_turns", "Fold", show=True),
+        Binding("ctrl+t", "toggle_view", "Final", show=True),
+        Binding("question_mark", "open_help", "Help", show=True),
         Binding("alt+b", "cursor_word_left", show=False),
         Binding("alt+f", "cursor_word_right", show=False),
     ]
 
-    def __init__(self, actions: ChatInputActions, menu: Vertical, **kwargs: Any) -> None:
+    def __init__(self, actions: ChatInputActions, menu: VerticalScroll, **kwargs: Any) -> None:
+        kwargs.setdefault("placeholder", "Message Snow… (/ commands, ? help)")
         super().__init__("", **kwargs)
         self._actions = actions
         self._menu = menu
@@ -78,15 +80,30 @@ class ChatInput(TextArea):
         if event.text_area is self:
             self._refresh_height()
             self.sync_menu()
+            self.refresh_bindings()
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "open_help":
+            return self.text == ""
+        return super().check_action(action, parameters)
 
     # ---- height ------------------------------------------------------------
+
+    def _max_input_lines(self) -> int:
+        try:
+            height = int(self.app.size.height)
+        except Exception:  # noqa: BLE001
+            return _INPUT_MAX_HEIGHT
+        if height > 0 and height <= 18:
+            return max(3, height // 3)
+        return _INPUT_MAX_HEIGHT
 
     def _refresh_height(self) -> None:
         try:
             lines = self.wrapped_document.height
         except Exception:  # noqa: BLE001 - before the first layout pass
             lines = self.document.line_count
-        lines = max(_INPUT_MIN_HEIGHT, min(_INPUT_MAX_HEIGHT, lines))
+        lines = max(_INPUT_MIN_HEIGHT, min(self._max_input_lines(), lines))
         total = lines + _INPUT_BORDER_ROWS
         if total != self._height_lines:
             self._height_lines = total
@@ -236,7 +253,7 @@ class ChatInput(TextArea):
     # display actions: routing happens in _on_key, these keep the footer
     # honest and stay correct if a binding ever fires directly.
     def action_submit(self) -> None:
-        self._self.handle_enter()
+        self.handle_enter()
 
     def action_newline(self) -> None:
         self.insert("\n")
@@ -249,6 +266,10 @@ class ChatInput(TextArea):
 
     def action_toggle_view(self) -> None:
         self._actions.toggle_final_only()
+
+    def action_open_help(self) -> None:
+        if self.text == "":
+            self._actions.open_key_help()
 
     def handle_enter(self) -> None:
         """Interpret the draft and hand a command or message to the host."""
@@ -301,17 +322,21 @@ class ChatInput(TextArea):
     def _render_menu(self) -> None:
         menu = self._menu
         menu.remove_children()
+        selected_row: Static | None = None
         for index, cmd in enumerate(self._matches):
             row = Static(
-                f"{cmd['usage']:<14}{cmd['description']}",
+                f"{cmd['usage']:<16}  {cmd['description']}",
                 classes="cmd",
                 markup=False,
             )
             if index == self._menu_index:
                 row.add_class("cmd-sel")
+                selected_row = row
             menu.mount(row)
         menu.display = True
         self.menu_open = True
+        if selected_row is not None:
+            selected_row.scroll_visible(animate=False)
 
     def close_menu(self) -> None:
         if not self.menu_open:

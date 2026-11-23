@@ -773,7 +773,7 @@ def test_connect_wizard_adds_second_provider_refreshes_picker_and_switch_keeps_c
             await pilot.press("enter")
             await wait_until(lambda: bool(screen_query(app, "#provider-list")), pilot)
             assert len(app.screen_stack) == 2
-            title = str(screen_query(app, ".stage-title").first().content)
+            title = str(screen_query(app, ".wizard-title").first().content)
             assert "Add a model provider" in title
             # the config file is protected before any key can be typed or saved
             assert tools.execute("Read", {"path": "models.yaml"})["error"]["code"] == (
@@ -1049,6 +1049,48 @@ def test_setup_wizard_prefills_bundled_openai_endpoint_and_keeps_edits(
     asyncio.run(scenario())
     assert captured[0]["base_url"] == "https://override.example/v1"
     assert captured[0]["protocol"] == "openai"
+
+
+def test_setup_wizard_narrow_terminal_keeps_lists_and_actions_visible(tmp_path: Path) -> None:
+    config_path = tmp_path / "models.yaml"
+
+    async def lister(**kwargs: Any) -> list[Any]:
+        return _discovered()
+
+    app = tui.ProviderSetupApp(
+        config_path=config_path,
+        catalog_loader=_mini_catalog,
+        model_lister=lister,
+        saver=_default_provider_saver,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(56, 18)) as pilot:
+            await wait_for_stage(app, pilot, "#provider-list")
+            plist = app.query_one("#provider-list", OptionList)
+            assert plist.region.height >= 3
+            assert plist.region.bottom <= 17
+            await pilot.press("enter")  # custom endpoint
+            await wait_for_stage(app, pilot, "#custom-next")
+            btn = app.query_one("#custom-next")
+            assert btn.region.bottom <= 17
+            await pilot.press("escape")
+            await wait_for_stage(app, pilot, "#provider-filter")
+            app.query_one("#provider-filter", Input).value = "zhip"
+            await pilot.pause()
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#base-url")
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#api-key")
+            app.query_one("#api-key", Input).value = "k"
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#model-list")
+            mlist = app.query_one("#model-list", OptionList)
+            save_status = app.query_one("#save-status", Static)
+            assert mlist.region.height >= 2
+            assert save_status.region.bottom <= 17
+
+    asyncio.run(scenario())
 
 
 def test_setup_wizard_lists_every_provider_without_a_cap(tmp_path: Path) -> None:

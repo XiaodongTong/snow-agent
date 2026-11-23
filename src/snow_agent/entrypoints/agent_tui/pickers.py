@@ -7,17 +7,44 @@ from typing import Any
 
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Vertical, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
 
-from .commands import _key_help_lines
+from .commands import _command_help_lines, _key_help_lines
 
 #: Thinking-picker results: plain ``None`` cannot separate "confirmed the
 #: provider default" from "cancelled the page", so the flow uses sentinels.
 _THINKING_DEFAULT = object()
 _THINKING_CANCEL = object()
+
+_MODAL_SHARED_CSS = """
+.picker-header {
+    height: auto;
+    margin-bottom: 1;
+}
+.picker-title {
+    width: 1fr;
+    color: $accent;
+    text-style: bold;
+}
+.picker-count {
+    width: auto;
+    color: $text-muted;
+}
+.picker-hint {
+    height: auto;
+    color: $text-muted;
+    margin-top: 1;
+}
+#modal-exit-hint {
+    height: auto;
+    color: $warning;
+    margin-top: 1;
+    display: none;
+}
+"""
 
 
 class ModelPickerScreen(ModalScreen[Any]):
@@ -30,29 +57,37 @@ class ModelPickerScreen(ModalScreen[Any]):
     nothing applied; only a confirmed thinking choice dismisses this screen.
     """
 
-    CSS = """
+    CSS = (
+        """
     ModelPickerScreen {
         align: center middle;
+        background: $background 65%;
     }
     #model-picker {
-        width: 70;
-        max-height: 80%;
-        border: tall $panel;
+        width: 72;
+        max-width: 94%;
+        max-height: 86%;
+        border: round $accent;
         background: $surface;
         padding: 1 2;
+    }
+    #picker-search {
+        border: none;
+        background: $panel;
+        padding: 0 1;
+        height: 1;
     }
     #model-picker-status {
         height: auto;
         color: $text-muted;
     }
-    #model-picker #modal-exit-hint {
-        height: auto;
-        color: $warning;
-        display: none;
-    }
     #model-picker OptionList {
-        height: auto;
-        max-height: 14;
+        height: 1fr;
+        min-height: 4;
+        max-height: 16;
+        border: none;
+        background: $panel 40%;
+        margin-top: 1;
     }
     #model-picker OptionList > .option-list--option-highlighted {
         color: $block-cursor-foreground;
@@ -60,6 +95,8 @@ class ModelPickerScreen(ModalScreen[Any]):
         text-style: $block-cursor-text-style;
     }
     """
+        + _MODAL_SHARED_CSS
+    )
 
     BINDINGS = [
         Binding("escape", "cancel", "Cancel"),
@@ -84,13 +121,14 @@ class ModelPickerScreen(ModalScreen[Any]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="model-picker"):
-            yield Static(
-                "Select a model - type to filter, ↑/↓ navigate, enter confirms, esc cancels",
-                classes="picker-title",
-            )
+            with Horizontal(classes="picker-header"):
+                yield Static("Select model", classes="picker-title", markup=False)
+                yield Static("", id="model-picker-status", classes="picker-count", markup=False)
             yield Input(placeholder="filter by provider, name or id…", id="picker-search")
-            yield Static("", id="model-picker-status", markup=False)
             yield OptionList(id="model-picker-options")
+            yield Static(
+                "↑/↓ select · enter confirm · esc cancel", classes="picker-hint", markup=False
+            )
             yield Static("", id="modal-exit-hint", markup=False)
 
     def on_mount(self) -> None:
@@ -135,6 +173,8 @@ class ModelPickerScreen(ModalScreen[Any]):
         self._cancel_exit_window()
 
     def _populate(self, query: str) -> None:
+        from ...core.agent_models import thinking_choices
+
         option_list = self.query_one("#model-picker-options", OptionList)
         option_list.clear_options()
         needle = query.strip().lower()
@@ -158,7 +198,8 @@ class ModelPickerScreen(ModalScreen[Any]):
             for entry in entries:
                 index = option_list.option_count  # index of the option below
                 marker = "● " if entry.id == self._current_id else "  "
-                option_list.add_option(Option(f"{marker}{entry.id}", id=entry.id))
+                suffix = " · thinking" if thinking_choices(entry) else ""
+                option_list.add_option(Option(f"{marker}{entry.id}{suffix}", id=entry.id))
                 if entry.id == self._current_id:
                     highlight_index = index
                 if first_selectable < 0:
@@ -244,27 +285,35 @@ class ThinkingPickerScreen(ModalScreen[Any]):
     applies anything.
     """
 
-    CSS = """
+    CSS = (
+        """
     ThinkingPickerScreen {
         align: center middle;
+        background: $background 65%;
     }
     #thinking-picker {
-        width: 56;
+        width: 52;
+        max-width: 94%;
+        max-height: 84%;
         height: auto;
-        border: tall $panel;
+        border: round $accent;
         background: $surface;
         padding: 1 2;
-    }
-    #thinking-picker #modal-exit-hint {
-        height: auto;
-        color: $warning;
-        display: none;
     }
     #thinking-picker OptionList {
         height: auto;
         max-height: 12;
+        border: none;
+        background: $panel 40%;
+    }
+    #thinking-picker OptionList > .option-list--option-highlighted {
+        color: $block-cursor-foreground;
+        background: $block-cursor-background;
+        text-style: $block-cursor-text-style;
     }
     """
+        + _MODAL_SHARED_CSS
+    )
 
     BINDINGS = [
         Binding("escape", "cancel", "Back"),
@@ -286,15 +335,18 @@ class ThinkingPickerScreen(ModalScreen[Any]):
     def compose(self) -> ComposeResult:
         with Vertical(id="thinking-picker"):
             yield Static(
-                f"Thinking intensity for {self._model_id} - ↑/↓ select, enter confirms,"
-                " esc goes back",
+                f"Thinking · {self._model_id}",
                 classes="picker-title",
+                markup=False,
             )
             option_list = OptionList(id="thinking-picker-options")
             option_list.add_option(Option("provider default", id="default"))
             for index, choice in enumerate(self._choices):
                 option_list.add_option(Option(choice.label, id=str(index)))
             yield option_list
+            yield Static(
+                "↑/↓ select · enter confirm · esc back", classes="picker-hint", markup=False
+            )
             yield Static("", id="modal-exit-hint", markup=False)
 
     def on_mount(self) -> None:
@@ -340,29 +392,37 @@ class HistorySearchScreen(ModalScreen[str | None]):
     editing); esc dismisses with ``None`` leaving the draft untouched.
     """
 
-    CSS = """
+    CSS = (
+        """
     HistorySearchScreen {
         align: center middle;
+        background: $background 65%;
     }
     #history-search {
-        width: 70;
-        max-height: 80%;
-        border: tall $panel;
+        width: 72;
+        max-width: 94%;
+        max-height: 86%;
+        border: round $accent;
         background: $surface;
         padding: 1 2;
+    }
+    #history-query {
+        border: none;
+        background: $panel;
+        padding: 0 1;
+        height: 1;
     }
     #history-search-status {
         height: auto;
         color: $text-muted;
     }
-    #history-search #modal-exit-hint {
-        height: auto;
-        color: $warning;
-        display: none;
-    }
     #history-search OptionList {
-        height: auto;
-        max-height: 12;
+        height: 1fr;
+        min-height: 4;
+        max-height: 14;
+        border: none;
+        background: $panel 40%;
+        margin-top: 1;
     }
     #history-search OptionList > .option-list--option-highlighted {
         color: $block-cursor-foreground;
@@ -370,6 +430,8 @@ class HistorySearchScreen(ModalScreen[str | None]):
         text-style: $block-cursor-text-style;
     }
     """
+        + _MODAL_SHARED_CSS
+    )
 
     BINDINGS = [
         Binding("escape", "cancel", "Cancel"),
@@ -382,13 +444,14 @@ class HistorySearchScreen(ModalScreen[str | None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="history-search"):
-            yield Static(
-                "Search input history - enter brings the result to the input, esc keeps the draft",
-                classes="picker-title",
-            )
+            with Horizontal(classes="picker-header"):
+                yield Static("Input history", classes="picker-title", markup=False)
+                yield Static("", id="history-search-status", classes="picker-count", markup=False)
             yield Input(placeholder="search…", id="history-query")
-            yield Static("", id="history-search-status", markup=False)
             yield OptionList(id="history-options")
+            yield Static(
+                "↑/↓ select · enter restore · esc cancel", classes="picker-hint", markup=False
+            )
             yield Static("", id="modal-exit-hint", markup=False)
 
     def on_mount(self) -> None:
@@ -485,32 +548,36 @@ class HistorySearchScreen(ModalScreen[str | None]):
 
 
 class HelpScreen(ModalScreen[None]):
-    """The ``?`` shortcut help: keys, commands and session details."""
+    """The ``?`` / ``/help`` shortcut help: session, commands and keys."""
 
-    CSS = """
+    CSS = (
+        """
     HelpScreen {
         align: center middle;
+        background: $background 65%;
     }
     #help-screen {
-        width: 80;
-        max-height: 85%;
-        border: tall $panel;
+        width: 76;
+        max-width: 94%;
+        max-height: 88%;
+        border: round $accent;
         background: $surface;
         padding: 1 2;
     }
-    #help-screen VerticalScroll {
-        height: auto;
-        max-height: 100%;
+    #help-scroll {
+        height: 1fr;
     }
-    #help-screen #modal-exit-hint {
-        height: auto;
-        color: $warning;
-        display: none;
+    .help-section {
+        margin-top: 1;
     }
     """
+        + _MODAL_SHARED_CSS
+    )
 
     BINDINGS = [
         Binding("escape", "close", "Close"),
+        Binding("q", "close", show=False),
+        Binding("question_mark", "close", show=False),
     ]
 
     def __init__(self, session_info: str, cancel_exit_window: Callable[[], None]) -> None:
@@ -520,11 +587,22 @@ class HelpScreen(ModalScreen[None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="help-screen"):
+            with Horizontal(classes="picker-header"):
+                yield Static("Help", classes="picker-title", markup=False)
+                yield Static("esc / ? close", classes="picker-count", markup=False)
             yield VerticalScroll(
-                Static(self._session_info, markup=False, classes="picker-title"),
-                Static("\n".join(_key_help_lines()), markup=False),
+                Static(self._session_info, markup=False),
+                Static("\n".join(_command_help_lines()), markup=False, classes="help-section"),
+                Static("\n".join(_key_help_lines()), markup=False, classes="help-section"),
+                id="help-scroll",
             )
             yield Static("", id="modal-exit-hint", markup=False)
+
+    def on_mount(self) -> None:
+        try:
+            self.call_after_refresh(self.query_one("#help-scroll", VerticalScroll).focus)
+        except Exception:  # noqa: BLE001 - teardown races
+            pass
 
     def set_exit_hint(self, text: str | None) -> None:
         try:

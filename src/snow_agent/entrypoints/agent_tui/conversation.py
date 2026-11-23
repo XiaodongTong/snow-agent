@@ -184,11 +184,23 @@ class ChatScreen(Screen):
     selection and copy on live widgets keep working unchanged.
     """
 
+    BINDINGS = [
+        Binding("escape", "focus_input", show=False),
+    ]
+
     def get_widget_and_offset_at(self, x: int, y: int) -> tuple[Any, Any]:
         widget, offset = super().get_widget_and_offset_at(x, y)
         if widget is not None and not isinstance(widget, Screen) and not widget.is_attached:
             return None, None
         return widget, offset
+
+    def action_focus_input(self) -> None:
+        try:
+            box = self.query_one("#input")
+        except Exception:  # noqa: BLE001 - teardown races
+            return
+        if not box.has_focus:
+            box.focus()
 
 
 class ActivityRow(Static):
@@ -255,6 +267,11 @@ class ConversationView(VerticalScroll):
         self._turns_collapsed = False
         self._turns: list[_TurnState] = []
         self._active_turn: _TurnState | None = None
+
+    @property
+    def all_collapsed(self) -> bool:
+        finished = [turn for turn in self._turns if turn is not self._active_turn]
+        return bool(finished) and all(turn.collapsed for turn in finished)
 
     def watch_scroll_y(self, old_value: float, new_value: float) -> None:
         super().watch_scroll_y(old_value, new_value)
