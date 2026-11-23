@@ -17,6 +17,15 @@ from .task_store import TERMINAL_STATES, TaskStore, device_id
 # The two task list views: the live execution queue and the terminal history.
 LIST_VIEW_TYPES = ("queue", "history")
 
+# String fields task show already copies out of zcode-model.json.
+_ZCODE_SELECTION_KEYS = (
+    "source_provider",
+    "provider",
+    "model",
+    "reasoning",
+    "start_status",
+)
+
 
 _STAGE_HINTS = {
     "preflight": (
@@ -231,9 +240,14 @@ def task_view(
         "title": task.get("title"),
         "source_path": task.get("source_path"),
     }
+    effective_store = store or TaskStore()
+    view.update(
+        model_selection_fields(
+            effective_store.task_dir(task["task_id"]), task.get("agent")
+        )
+    )
     if not include_summary:
         return view
-    effective_store = store or TaskStore()
     blocked_by = blocking_task(effective_store, task)
     view.update(
         {
@@ -254,22 +268,42 @@ def task_view(
     cred_recovery = _credential_recovery_view(effective_store, task["task_id"])
     if cred_recovery is not None:
         view["credential_recovery"] = cred_recovery
-    requested = read_selection(effective_store.task_dir(task["task_id"]))
-    if not requested.is_empty():
-        view["model_selection_request"] = requested.to_json()
-    if task["agent"] == "zcode":
-        try:
-            selection = json.loads(
-                (effective_store.task_dir(task["task_id"]) / "zcode-model.json").read_text()
-            )
-            view["model_selection"] = {
-                key: selection[key]
-                for key in ("source_provider", "provider", "model", "reasoning", "start_status")
-                if isinstance(selection.get(key), str)
-            }
-        except (OSError, ValueError, TypeError, AttributeError):
-            pass
     return view
+
+
+def model_selection_fields(task_dir: Path, agent: str | None) -> dict[str, Any]:
+    """Optional selection fields already stored beside one task.
+
+    The same reads as ``task show``: ``model-selection.json`` for a submitted
+    request, and for ZCode the fixed ``zcode-model.json`` written at first
+    start. Missing or unreadable files contribute nothing, so a list stays
+    usable. Empty results are omitted.
+    """
+    try:
+        return _model_selection_fields(task_dir, agent)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def _model_selection_fields(task_dir: Path, agent: str | None) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    requested = read_selection(task_dir)
+    if not requested.is_empty():
+        fields["model_selection_request"] = requested.to_json()
+    if agent != "zcode":
+        return fields
+    try:
+        selection = json.loads((task_dir / "zcode-model.json").read_text())
+        picked = {
+            key: selection[key]
+            for key in _ZCODE_SELECTION_KEYS
+            if isinstance(selection.get(key), str)
+        }
+    except (OSError, ValueError, TypeError, AttributeError):
+        return fields
+    if picked:
+        fields["model_selection"] = picked
+    return fields
 
 
 def _adjustments_view(store: TaskStore, task: dict[str, Any]) -> dict[str, Any] | None:
@@ -477,23 +511,28 @@ def list_tasks(
             if source == "hot":
                 tasks.append(task_view(payload, store=effective_store, include_summary=False))
             else:
-                tasks.append(
-                    {
-                        "task_id": payload["task_id"],
-                        "seq": payload["seq"],
-                        "host": "local",
-                        "project": payload.get("project"),
-                        "agent": payload.get("agent"),
-                        "workflow": normalize_workflow(payload.get("workflow")),
-                        "state": payload.get("state"),
-                        "stage": payload.get("stage"),
-                        "started_at": payload.get("started_at"),
-                        "terminal_at": payload.get("terminal_at"),
-                        "title": payload.get("title"),
-                        "source_path": payload.get("source_path"),
-                        "archived": True,
-                    }
+                archived_row = {
+                    "task_id": payload["task_id"],
+                    "seq": payload["seq"],
+                    "host": "local",
+                    "project": payload.get("project"),
+                    "agent": payload.get("agent"),
+                    "workflow": normalize_workflow(payload.get("workflow")),
+                    "state": payload.get("state"),
+                    "stage": payload.get("stage"),
+                    "started_at": payload.get("started_at"),
+                    "terminal_at": payload.get("terminal_at"),
+                    "title": payload.get("title"),
+                    "source_path": payload.get("source_path"),
+                    "archived": True,
+                }
+                archived_row.update(
+                    model_selection_fields(
+                        task_archive.task_archive_dir(effective_store, payload["task_id"]),
+                        payload.get("agent"),
+                    )
                 )
+                tasks.append(archived_row)
             if len(tasks) > page_size:
                 break
         has_more = len(tasks) > page_size
@@ -588,6 +627,7 @@ def archived_task_view(store: TaskStore, manifest: dict[str, Any]) -> dict[str, 
     cred_recovery = _credential_recovery_from_rows(snapshots.get("attempts") or [], steps)
     if cred_recovery is not None:
         view["credential_recovery"] = cred_recovery
+    view.update(model_selection_fields(directory, manifest.get("agent")))
     return view
 
 

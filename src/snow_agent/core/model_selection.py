@@ -169,6 +169,34 @@ def write_selection(task_dir: Path, selection: ModelSelection) -> None:
         fd.write("\n")
 
 
+def list_model_label(task: dict[str, Any]) -> str | None:
+    """Plain model pin for a task-list card, or None when nothing is known.
+
+    ZCode shows the fixed selection recorded at start (``model_selection``).
+    Every other agent shows the submitted request
+    (``model_selection_request``). Both a model and a reasoning tier render
+    as ``model (tier)``; a model alone renders the model; a tier alone
+    renders ``reasoning=<tier>``.
+    """
+    if task.get("agent") == "zcode":
+        source = task.get("model_selection")
+    else:
+        source = task.get("model_selection_request")
+    if not isinstance(source, dict):
+        return None
+    model = source.get("model")
+    reasoning = source.get("reasoning")
+    model_text = model.strip() if isinstance(model, str) else ""
+    tier = reasoning.strip() if isinstance(reasoning, str) else ""
+    if model_text and tier:
+        return f"{model_text} ({tier})"
+    if model_text:
+        return model_text
+    if tier:
+        return f"reasoning={tier}"
+    return None
+
+
 def read_selection(task_dir: Path) -> ModelSelection:
     """The persisted selection; an empty selection when absent/corrupt."""
     try:
