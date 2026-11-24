@@ -102,6 +102,49 @@ def resolve_targets(cwd: str, deliver_from: str | None) -> list[dict[str, Any]]:
     return targets
 
 
+def enforce_ignored_repo_bounds(store: TaskStore, task: dict[str, Any]) -> None:
+    """Fail when an ignored git repo changed after the task was bound.
+
+    The first call records a fingerprint. Later calls compare it. The
+    fingerprint is not a delivery baseline: Snow does not bind a branch,
+    commit, merge, or roll these repositories back.
+    """
+    if is_free_workflow(task.get("workflow")):
+        return
+    current = task_git.ignored_repo_fingerprint(Path(task["project_key"]))
+    steps = store.steps_for(task["task_id"], kind=task_git.IGNORED_REPO_WATCH)
+    if not steps:
+        store.add_step(
+            task["task_id"],
+            task.get("stage") or "preflight",
+            task_git.IGNORED_REPO_WATCH,
+            {"repos": current},
+        )
+        return
+    recorded = steps[0]["detail"].get("repos") or []
+    if recorded == current:
+        return
+    left = {item["path"]: item for item in recorded}
+    right = {item["path"]: item for item in current}
+    changed = [
+        path for path in sorted(set(left) | set(right)) if left.get(path) != right.get(path)
+    ]
+    shown = ", ".join(changed[:5])
+    raise SnowError(
+        "changes_out_of_bounds",
+        "The task changed a Git repository outside delivery ("
+        + shown
+        + "). It is ignored by the owning repository, so Snow did not create"
+        " a branch, commit, or roll it back.",
+        next_steps=(
+            "Leave that repository as you want it; Snow will not commit or"
+            " restore it. To deliver it, submit with --cwd pointed at that"
+            " repository.",
+        ),
+        details={"repos": changed},
+    )
+
+
 def require_bound(store: TaskStore, task: dict[str, Any]) -> None:
     """Block coding work that has no frozen delivery branch.
 
@@ -111,6 +154,7 @@ def require_bound(store: TaskStore, task: dict[str, Any]) -> None:
     if is_free_workflow(task.get("workflow")):
         return
     if store.delivery_targets(task["task_id"]):
+        enforce_ignored_repo_bounds(store, task)
         return
     raise SnowError(
         "delivery_target_required",

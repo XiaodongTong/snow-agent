@@ -162,9 +162,10 @@ snow-agent delegate submit --host main --cwd /workspace/repo --agent codex \
 ```
 
 - `--cwd` 是**执行设备上**的执行目录，按执行端真实路径规范化。队列按「仓库公共目录 + 提交时绑定的交付分支」串行：原工作区、其子目录、以及指向同一交付分支的隔离 worktree 共用一条 FIFO。不同分支是不同队列，仍共享仓库锁。项目可以是单仓库或多独立仓工作区。默认交付分支是 `--cwd` 所在检出的命名分支；`--cwd` 是隔离 worktree 或临时分支时，用 `--deliver-from` 指向仍检出目标分支的原工作区，Snow 在提交时读取该检出，不接受分支名。提交之后原工作区改切分支，不改变已入队任务的交付目标。
+- 交付扫描从 `--cwd` 所属的 Git 仓库开始，并遵守该仓库的忽略规则（`.gitignore`、`$GIT_DIR/info/exclude` 与全局排除文件，含否定规则，语义同 `git check-ignore`）。被忽略的目录不进入，里面的 `.git` 不是交付仓库：不绑定分支、不记基线、不参与提交、合回、干净检查或停止回滚。未被忽略的嵌套仓库仍是交付仓库，发现后不再向其内部继续扫描。父仓库忽略的独立子目录即使自身是 Git 仓库，也不加入本任务；要交付它，把 `--cwd` 指到该仓库。未被忽略且处于 detached HEAD 的仓库仍以 `delivery_target_unverified` 拒绝。Agent 可以读取被忽略目录中的文件；任务若改脏其中的 Git 仓库，以 `changes_out_of_bounds` 失败，Snow 不为其建分支、不提交、不回滚。
 - `--title` 必填：把本次需求高度提炼为一行少于 50 个字符（最多 49 字）的标题，说清任务要做什么（不是文件名）。内部空白（含换行、制表符）折叠为单个空格并去首尾后校验；为空或达到 50 字符返回 `invalid_task_title`，漏传返回 `missing_required_option`。标题随任务持久化并纳入幂等指纹，`task list` / `task show` 以它为主要标识。
 - `--workflow` 选择委派流程，可省略，默认 `coding`（兼容旧名 `code-change`，持久层与展示统一归一为 `coding`）。选择引导：只要任务可能改动代码就必须走 `coding`；用户未明确要求 `free` 时一律用 `coding`，`free` 只用于产物不是代码改动的任务（如跑一次测试出报告、做一次调研）。两个值都作用于已交付的全部目标（codex、opencode、claude-code、antigravity、zcode、cursor）。
-  - `coding`：代码变更闭环。preflight 若发现受管仓库（含嵌套仓库）已有未提交改动（例如刚写好的方案文档），先启动独立轮次让该任务的 Agent 将既有改动原样提交（Snow 校验提交树与分支祖先关系并记录到 `preflight_commits`；最多尝试 2 轮，仍未干净才进入 `worktree_not_clean` 阻塞，改动被篡改则以 `pending_commit_mismatch` 阻塞）；工作区干净后，若执行检出落后于交付分支则先快进或合并该分支尖端再冻结基线；Agent 在独立新会话中实现并自测，Snow 进入提交阶段并创建受控 git commit，结项前把核实过的提交合回交付分支。直接在交付分支上执行时，受控提交本身就是交付，无改动任务同样可以结项。目标分支无法合回时任务保持阻塞并占住队列。
+  - `coding`：代码变更闭环。preflight 若发现受管仓库（含未被忽略的嵌套仓库）已有未提交改动（例如刚写好的方案文档），先启动独立轮次让该任务的 Agent 将既有改动原样提交（Snow 校验提交树与分支祖先关系并记录到 `preflight_commits`；最多尝试 2 轮，仍未干净才进入 `worktree_not_clean` 阻塞，改动被篡改则以 `pending_commit_mismatch` 阻塞）；工作区干净后，若执行检出落后于交付分支则先快进或合并该分支尖端再冻结基线；Agent 在独立新会话中实现并自测，Snow 进入提交阶段并创建受控 git commit，结项前把核实过的提交合回交付分支。直接在交付分支上执行时，受控提交本身就是交付，无改动任务同样可以结项。目标分支无法合回时任务保持阻塞并占住队列。
   - `free`：只委派。把 `--task` 或 `--file` 的提示词交给所选 Agent 并运行。不要求干净工作区，不进入提交阶段，不创建 git commit。提示词若要求写出报告文件，该文件是调用方要的产物，不是 Snow 受控提交。
   - 其他值返回 `unsupported_workflow`。
 - `--file` 的路径字符串按输入时的写法随任务持久化，`task list` / `task show`（含 `--json` 的 `source_path` 字段）原样显示；`--task` 内联提交没有方案路径。
@@ -314,7 +315,8 @@ snow-agent daemon stop                # 停止调度与监听；运行中的任�
 | `stop_rollback_unsafe` | 停止时变更无法归属：preflight 未冻结回滚基线即有未提交变更，或 HEAD 已偏离冻结基线 | 按错误详情处理工作区（自行 commit/stash/恢复预期状态）后重试同一 stop 命令 |
 | `task_deleted` | 幂等键对应的任务已被删除（墓碑） | 删除对键是终局；换新键重新提交 |
 | `resume_not_ready` | 核实未通过（如 Agent 进程仍存活、`worktree_not_clean` 的工作区仍脏，或基线被后续任务移离） | 按 error 详情处理后再 resume；工作区变干净时 daemon 也会自动继续未取消的 `worktree_not_clean` 任务 |
-| `worktree_not_clean` | preflight 发现受管仓库（含嵌套仓库）有未提交变更且 Agent 在多轮预提交后仍未提交干净 | 自行 commit 或 stash。Snow 不 reset/clean/stash。重试按有限预算收敛，预算耗尽进入 `paused` 后不自动重启；清理后 `task resume` 续接 |
+| `worktree_not_clean` | preflight 发现受管仓库（含未被忽略的嵌套仓库）有未提交变更且 Agent 在多轮预提交后仍未提交干净 | 自行 commit 或 stash。Snow 不 reset/clean/stash。重试按有限预算收敛，预算耗尽进入 `paused` 后不自动重启；清理后 `task resume` 续接 |
+| `changes_out_of_bounds` | 任务改脏了所属仓库忽略范围内的 Git 仓库 | Snow 不建分支、不提交、不回滚该仓库。自行处理该检出；要交付它，用 `--cwd` 指向该仓库重新提交。直接 `paused`，不消耗重试预算 |
 | `pending_commit_mismatch` | preflight 预提交轮次中 Agent 改动了既有变更内容、分支或非祖先历史 | 检查仓库历史与工作区；Snow 不 reset 或改写历史，恢复预期状态后 `task resume`（直接 `paused`，不消耗重试预算） |
 | `credential_expired` | ZCode 凭据刷新后仍连续快速以网关凭据过期终止，自动恢复收敛停止 | 检查 ZCode Desktop 登录态、Coding Plan 权益与本机时钟（可结合 `credential_recovery` / `error.details.credential_expires_at` 定位），处理后 `task resume`（直接 `paused`，不消耗重试预算） |
 | `timeout` | 同步 exec 超时 | 确认命令是否仍在运行 |
