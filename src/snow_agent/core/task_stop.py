@@ -120,8 +120,8 @@ def rollback_task_changes(store: TaskStore, task: dict[str, Any]) -> list[dict[s
         return records
     for repo in frozen:
         repo_path = Path(repo["repo_path"])
-        status = task_git.run_git(repo_path, "status", "--porcelain")
-        if not status.strip():
+        status = task_git.uncommitted_status(repo_path)
+        if not status:
             continue
         head = task_git.run_git(repo_path, "rev-parse", "HEAD").strip()
         if not task_git.is_ancestor(repo_path, repo["baseline_head"], head):

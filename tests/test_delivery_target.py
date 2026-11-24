@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from snow_agent.core import delegation, task_delivery, task_git, task_stop
+from snow_agent.core import delegation, task_delivery, task_git, task_ipc, task_stop
 from snow_agent.core.errors import SnowError
 from snow_agent.core.task_store import TaskStore
 
@@ -353,3 +353,150 @@ def test_legacy_task_requires_deliver_from_before_it_continues(
     assert resumed["state"] == "queued"
     assert store.delivery_targets(task["task_id"])[0]["branch"] == "feature"
     assert store.steps_for(task["task_id"], kind="delivery_base")
+
+
+def _paths(root: Path) -> set[str]:
+    return {item.repo_path for item in task_git.discover_repos(root)}
+
+
+def _detach(repo: Path) -> None:
+    git("checkout", "-q", "--detach", cwd=repo)
+
+
+def test_ignored_detached_checkout_is_not_a_delivery_repo(
+    snow_config: Path, tmp_path: Path
+) -> None:
+    store = TaskStore()
+    store.init()
+    parent = make_repo(tmp_path / "parent")
+    (parent / ".gitignore").write_text("/vendor/*\n", encoding="utf-8")
+    git("add", "-A", cwd=parent)
+    git("commit", "-q", "-m", "ignore vendor", cwd=parent)
+    upstream = make_repo(parent / "vendor" / "upstream")
+    _detach(upstream)
+
+    submitted = submit(store, parent, "ignored-detached")
+    repos = {Path(item["repo"]).resolve() for item in submitted["delivery"]}
+    assert repos == {parent.resolve()}
+    assert submitted["delivery"][0]["branch"] == "main"
+    assert str(upstream.resolve()) not in _paths(parent)
+    assert store.list_tasks()
+
+
+def test_unignored_nested_repo_enters_delivery(
+    snow_config: Path, tmp_path: Path
+) -> None:
+    store = TaskStore()
+    store.init()
+    parent = make_repo(tmp_path / "parent")
+    nested = make_repo(parent / "packages" / "lib", branch="lib-line")
+    deeper = make_repo(nested / "deeper", branch="inner-line")
+
+    submitted = submit(store, parent, "nested-kept")
+    repos = {Path(item["repo"]).resolve() for item in submitted["delivery"]}
+    branches = {item["branch"] for item in submitted["delivery"]}
+    assert repos == {parent.resolve(), nested.resolve()}
+    assert branches == {"main", "lib-line"}
+    assert str(deeper.resolve()) not in _paths(parent)
+
+
+def test_ignored_child_repo_is_not_part_of_this_task(
+    snow_config: Path, tmp_path: Path
+) -> None:
+    store = TaskStore()
+    store.init()
+    parent = make_repo(tmp_path / "parent")
+    (parent / ".gitignore").write_text("/side-project\n", encoding="utf-8")
+    git("add", "-A", cwd=parent)
+    git("commit", "-q", "-m", "ignore child", cwd=parent)
+    child = make_repo(parent / "side-project", branch="feature")
+
+    submitted = submit(store, parent, "parent-task")
+    assert {Path(item["repo"]).resolve() for item in submitted["delivery"]} == {parent.resolve()}
+    assert str(child.resolve()) not in _paths(parent)
+
+    own = submit(store, child, "child-task")
+    assert {Path(item["repo"]).resolve() for item in own["delivery"]} == {child.resolve()}
+    assert own["delivery"][0]["branch"] == "feature"
+
+
+def test_unignored_detached_repo_is_still_unverified(
+    snow_config: Path, tmp_path: Path
+) -> None:
+    store = TaskStore()
+    store.init()
+    parent = make_repo(tmp_path / "parent")
+    nested = make_repo(parent / "packages" / "lib", branch="lib-line")
+    _detach(nested)
+    with pytest.raises(SnowError) as err:
+        submit(store, parent, "detached-nested")
+    assert err.value.code == "delivery_target_unverified"
+    missing = [item["repo"] for item in err.value.details["missing"]]
+    assert str(nested.resolve()) in missing
+    assert store.list_tasks() == []
+
+
+def test_dirtying_an_ignored_repo_is_not_committed(
+    snow_config: Path, tmp_path: Path
+) -> None:
+    store = TaskStore()
+    store.init()
+    parent = make_repo(tmp_path / "parent")
+    (parent / ".gitignore").write_text("/vendor/*\n", encoding="utf-8")
+    git("add", "-A", cwd=parent)
+    git("commit", "-q", "-m", "ignore vendor", cwd=parent)
+    ignored = make_repo(parent / "vendor" / "readonly")
+    _detach(ignored)
+    head = git("rev-parse", "HEAD", cwd=ignored)
+    branches = git("branch", cwd=ignored)
+    submitted = submit(store, parent, "bounds")
+    task = store.get_task(submitted["task_id"])
+    task_delivery.require_bound(store, task)
+    freeze_at(store, submitted["task_id"], parent)
+    (parent / "task.txt").write_text("from the task\n", encoding="utf-8")
+    (ignored / "README.md").write_text("dirty\n", encoding="utf-8")
+
+    with pytest.raises(SnowError) as err:
+        task_delivery.require_bound(store, store.get_task(submitted["task_id"]))
+    assert err.value.code == "changes_out_of_bounds"
+    assert str(ignored.resolve()) in err.value.details["repos"]
+    with pytest.raises(SnowError) as via_commit:
+        task_ipc.check_commit_workspaces(store, submitted["task_id"])
+    assert via_commit.value.code == "changes_out_of_bounds"
+
+    assert git("rev-parse", "HEAD", cwd=ignored) == head
+    assert git("rev-parse", "--abbrev-ref", "HEAD", cwd=ignored) == "HEAD"
+    assert git("branch", cwd=ignored) == branches
+    assert git("status", "--porcelain", cwd=ignored) != ""
+    task_stop.rollback_task_changes(store, store.get_task(submitted["task_id"]))
+    assert not (parent / "task.txt").exists()
+    assert (ignored / "README.md").read_text(encoding="utf-8") == "dirty\n"
+    assert git("rev-parse", "HEAD", cwd=ignored) == head
+    assert str(ignored.resolve()) not in _paths(parent)
+
+
+def test_discovery_obeys_check_ignore_rules(tmp_path: Path) -> None:
+    parent = make_repo(tmp_path / "parent")
+    (parent / ".gitignore").write_text(
+        "/external/*\n!/external/kept/\n", encoding="utf-8"
+    )
+    git("add", "-A", cwd=parent)
+    git("commit", "-q", "-m", "ignore external contents", cwd=parent)
+    readonly = make_repo(parent / "external" / "readonly")
+    _detach(readonly)
+    kept = make_repo(parent / "external" / "kept", branch="kept-line")
+    wrapped = make_repo(parent / "external" / "wrap" / "inner", branch="inner-line")
+    (parent / ".git" / "info" / "exclude").write_text("secret-tool/\n", encoding="utf-8")
+    secret = make_repo(parent / "secret-tool", branch="secret-line")
+    excludes = tmp_path / "global.excludes"
+    excludes.write_text("global-skip/\n", encoding="utf-8")
+    git("config", "core.excludesFile", str(excludes), cwd=parent)
+    skipped = make_repo(parent / "global-skip", branch="skip-line")
+
+    paths = _paths(parent)
+    assert str(parent.resolve()) in paths
+    assert str(kept.resolve()) in paths
+    assert str(readonly.resolve()) not in paths
+    assert str(wrapped.resolve()) not in paths
+    assert str(secret.resolve()) not in paths
+    assert str(skipped.resolve()) not in paths

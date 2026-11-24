@@ -18,7 +18,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from . import task_contract, task_git
+from . import task_contract, task_delivery, task_git
 from .errors import SnowError
 from .task_store import TaskStore, sha256_hex
 
@@ -243,6 +243,7 @@ def _check_workspace_baselines(
 def check_commit_workspaces(store: TaskStore, task_id: str) -> None:
     """Check all repositories, including completed and unchanged ones."""
     task = store.get_task(task_id)
+    task_delivery.enforce_ignored_repo_bounds(store, task)
     _check_repo_boundaries(store, task)
     snapshots = load_accepted_snapshots(store, task_id)
     recorded = {
@@ -371,6 +372,7 @@ def handle_report(store: TaskStore, request: dict[str, Any]) -> dict[str, Any]:
             next_steps=("Restore the original plan snapshot before reporting.",),
         )
     if stage == "implemented":
+        task_delivery.enforce_ignored_repo_bounds(store, task)
         snapshots = _check_workspace_baselines(store, task)
         task_contract.validate_implemented_evidence(data, snapshots=snapshots)
         store.add_step(task_id, "implement", "implementation_accepted", {

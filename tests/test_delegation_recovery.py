@@ -645,18 +645,14 @@ def test_verify_task_holds_on_blocked_pgid(snow_config) -> None:
 
 
 def _dirty_nested_checkout(tmp_path):
-    """Parent repo plus an ignored nested repo with one tracked modification.
+    """Parent repo plus a non-ignored nested repo with one tracked modification.
 
-    The nested checkout is not a submodule. Parent status stays clean so the
-    only ``worktree_not_clean`` hit is the nested ``M src/config.py``.
+    The nested checkout is not a submodule and is not gitignored, so it is its
+    own delivery repo. Parent status lists that untracked directory; Snow does
+    not treat it as parent content.
     """
-    parent = make_repo(tmp_path / "meishiagents")
-    (parent / ".gitignore").write_text(
-        "hermes-channel-meishiagents/\n", encoding="utf-8"
-    )
-    git("add", "-A", cwd=parent)
-    git("commit", "-q", "-m", "ignore nested checkout", cwd=parent)
-    nested = make_repo(parent / "hermes-channel-meishiagents")
+    parent = make_repo(tmp_path / "workspace")
+    nested = make_repo(parent / "nested-lib")
     (nested / "src").mkdir()
     config = nested / "src" / "config.py"
     config.write_text("VALUE = 1\n", encoding="utf-8")
@@ -697,7 +693,7 @@ def test_worktree_not_clean_stays_blocked_until_clean_then_resume_and_daemon(
     assert held["action"] == "blocked"
     assert held["reason"] == "worktree_not_clean"
     dirty_repos = [item["repo"] for item in held["detail"]["repos"]]
-    assert any(repo.endswith("hermes-channel-meishiagents") for repo in dirty_repos)
+    assert any(repo.endswith("nested-lib") for repo in dirty_repos)
     with pytest.raises(SnowError) as err:
         delegation.resume_task(task_id, store=store)
     assert err.value.code == "resume_not_ready"
@@ -714,7 +710,9 @@ def test_worktree_not_clean_stays_blocked_until_clean_then_resume_and_daemon(
     store.update_task(task_id, cancel_requested=1)
     git("checkout", "--", "src/config.py", cwd=nested)
     assert git("status", "--porcelain", cwd=nested) == ""
-    assert git("status", "--porcelain", cwd=parent) == ""
+    assert git("status", "--porcelain", cwd=parent).strip() in {
+        "?? nested-lib/", "?? nested-lib",
+    }
     task_daemon._recover_dead_workers(store)
     assert store.get_task(task_id)["state"] == "cancelled"
     assert store.get_task(task_id)["cancel_requested"] is False
@@ -747,7 +745,9 @@ def test_dirty_nested_worktree_committed_by_agent_in_preflight(
     assert final["preflight_commits"][0]["parent"] == nested_baseline
     assert final["preflight_commits"][0]["head"] == git("rev-parse", "HEAD", cwd=nested)
     assert config.read_text(encoding="utf-8") == "VALUE = 2\n"
-    assert git("status", "--porcelain", cwd=parent) == ""
+    assert git("status", "--porcelain", cwd=parent).strip() in {
+        "?? nested-lib/", "?? nested-lib",
+    }
     assert git("status", "--porcelain", cwd=nested) == ""
 
 
@@ -815,7 +815,9 @@ def test_dirty_nested_worktree_pauses_after_budget_and_resumes(
     assert final["commits"]
     assert all(item.get("no_change") for item in final["commits"])
     assert config.read_text(encoding="utf-8") == "VALUE = 1\n"
-    assert git("status", "--porcelain", cwd=parent) == ""
+    assert git("status", "--porcelain", cwd=parent).strip() in {
+        "?? nested-lib/", "?? nested-lib",
+    }
     assert git("status", "--porcelain", cwd=nested) == ""
 
 
