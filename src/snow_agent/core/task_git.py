@@ -100,20 +100,154 @@ def _has_git_entry(path: Path) -> bool:
     return (path / ".git").exists()
 
 
+# Names skipped only while searching inside an already-ignored directory.
+# Delivery itself follows gitignore, not this list.
 _SKIP_DIRS = {
     "node_modules", ".venv", "venv", ".tox", ".mypy_cache", ".pytest_cache",
-    "build", "dist", "target", "__pycache__", ".git",
+    "build", "dist", "target", "__pycache__",
 }
 _MAX_DISCOVER_DEPTH = 8
+# Guard fingerprint for git repos that sit inside ignored directories.
+# Not a delivery baseline: no branch, commit, merge-back, or rollback.
+IGNORED_REPO_WATCH = "ignored_repo_watch"
+
+
+def _rel_to(owner: Path, path: Path) -> str | None:
+    try:
+        rel = path.resolve().relative_to(owner.resolve())
+    except ValueError:
+        return None
+    text = rel.as_posix()
+    if not text or text == ".":
+        return None
+    return text
+
+
+def _check_ignore(owner: Path, paths: list[Path]) -> set[Path]:
+    """Paths ``git check-ignore`` rejects for ``owner``.
+
+    Covers ``.gitignore``, ``info/exclude`` and the global excludes file,
+    including negation. Tracked paths are not ignored.
+    """
+    mapping: dict[str, Path] = {}
+    for path in paths:
+        rel = _rel_to(owner, path)
+        if rel is not None:
+            mapping[rel] = path.resolve()
+    if not mapping:
+        return set()
+    payload = "\0".join(mapping).encode("utf-8", "surrogateescape") + b"\0"
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(owner), "check-ignore", "-z", "--stdin"],
+            input=payload,
+            capture_output=True,
+            timeout=_GIT_TIMEOUT_S,
+        )
+    except FileNotFoundError as err:
+        raise SnowError(
+            "git_missing",
+            "The git executable was not found on this machine.",
+            next_steps=("Install git or make it available on PATH.",),
+        ) from err
+    except subprocess.TimeoutExpired as err:
+        raise SnowError(
+            "git_timeout",
+            "git check-ignore timed out.",
+            next_steps=("Check the repository state manually.",),
+        ) from err
+    if proc.returncode not in (0, 1):
+        raise SnowError(
+            "git_failed",
+            f"git check-ignore failed with exit code {proc.returncode}.",
+            next_steps=("Check the repository state manually.",),
+            details={"stderr": proc.stderr.decode("utf-8", "replace").strip()[-2000:]},
+        )
+    ignored: set[Path] = set()
+    for raw in proc.stdout.split(b"\0"):
+        if not raw:
+            continue
+        key = raw.decode("utf-8", "surrogateescape").rstrip("/")
+        match = mapping.get(key)
+        if match is not None:
+            ignored.add(match)
+    return ignored
+
+
+def _collect_ignored_repos(directory: Path, found: list[Path], depth: int) -> None:
+    """Git repos under an ignored directory. Their contents are not walked."""
+    if _has_git_entry(directory):
+        found.append(directory.resolve())
+        return
+    if depth >= _MAX_DISCOVER_DEPTH or directory.name in _SKIP_DIRS:
+        return
+    try:
+        entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
+    except OSError:
+        return
+    for entry in entries:
+        if entry.is_symlink() or entry.name == ".git":
+            continue
+        if not entry.is_dir(follow_symlinks=False):
+            continue
+        child = Path(entry.path)
+        if entry.name in _SKIP_DIRS and not _has_git_entry(child):
+            continue
+        _collect_ignored_repos(child, found, depth + 1)
+
+
+def _scan_worktrees(root: Path) -> tuple[list[Path], list[Path]]:
+    """Delivery repos, then git repos that only sit inside ignored directories.
+
+    Ignore rules belong to the worktree that owns ``root``. An ignored
+    directory is not entered for delivery. A nested repo that is not ignored
+    is a delivery repo and is not walked further.
+    """
+    root = root.resolve()
+    owner = _enclosing_worktree(root)
+    delivery: list[Path] = []
+    ignored: list[Path] = []
+    if owner is not None:
+        delivery.append(owner)
+    if owner is not None and root != owner and root in _check_ignore(owner, [root]):
+        _collect_ignored_repos(root, ignored, 0)
+        return delivery, ignored
+    current: list[tuple[Path, int]] = [(root, 0)]
+    while current:
+        nxt: list[tuple[Path, int]] = []
+        for directory, depth in current:
+            if depth >= _MAX_DISCOVER_DEPTH:
+                continue
+            try:
+                entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
+            except OSError:
+                continue
+            children: list[Path] = []
+            for entry in entries:
+                if entry.is_symlink() or entry.name == ".git":
+                    continue
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                children.append(Path(entry.path))
+            skipped = _check_ignore(owner, children) if owner is not None else set()
+            for child in children:
+                if child.resolve() in skipped:
+                    _collect_ignored_repos(child, ignored, depth + 1)
+                    continue
+                if _has_git_entry(child):
+                    delivery.append(child.resolve())
+                    continue
+                nxt.append((child, depth + 1))
+        current = nxt
+    return delivery, ignored
 
 
 def discover_repos(root: Path) -> list[RepoInfo]:
-    """Find the root repo plus independent nested repos under ``root``.
+    """Find delivery repos for ``root``.
 
-    Symbolic links are never followed and bulky dependency/cache directories
-    are pruned. Repositories whose index registers a gitlink (submodule or
-    embedded repo) are rejected with the specific limitation instead of being
-    skipped.
+    The owning worktree is included. Nested repos are included only when
+    that worktree does not ignore them. Symbolic links are not followed.
+    A gitlink in a discovered repo is rejected.
     """
     root = root.resolve()
     if not root.is_dir():
@@ -122,30 +256,7 @@ def discover_repos(root: Path) -> list[RepoInfo]:
             f"The project directory {str(root)!r} does not exist or is not a directory.",
             next_steps=("Check the --cwd path on the execution host.",),
         )
-    repo_dirs: list[Path] = []
-    enclosing = _enclosing_worktree(root)
-    if enclosing is not None:
-        repo_dirs.append(enclosing)
-    current: list[tuple[Path, int]] = [(root, 0)]
-    while current:
-        nxt: list[tuple[Path, int]] = []
-        for directory, depth in current:
-            if depth >= _MAX_DISCOVER_DEPTH:
-                continue
-            try:
-                entries = sorted(os.scandir(directory), key=lambda e: e.name)
-            except OSError:
-                continue
-            for entry in entries:
-                if entry.is_symlink() or entry.name in _SKIP_DIRS:
-                    continue
-                if not entry.is_dir(follow_symlinks=False):
-                    continue
-                child = Path(entry.path)
-                if _has_git_entry(child):
-                    repo_dirs.append(child)
-                nxt.append((child, depth + 1))
-        current = nxt
+    repo_dirs, _ignored = _scan_worktrees(root)
     if not repo_dirs:
         raise SnowError(
             "project_not_git",
@@ -156,7 +267,7 @@ def discover_repos(root: Path) -> list[RepoInfo]:
             ),
         )
     repos: list[RepoInfo] = []
-    for repo_dir in sorted(repo_dirs, key=lambda p: str(p)):
+    for repo_dir in sorted(set(repo_dirs), key=lambda p: str(p)):
         identity = repo_identity(repo_dir)
         staged = run_git(repo_dir, "ls-files", "-s")
         gitlinks = [
@@ -218,6 +329,38 @@ def named_branch(repo: Path) -> str | None:
         return None
     name = ref[len(prefix):]
     return name or None
+
+
+def ignored_repo_fingerprint(root: Path) -> list[dict[str, str]]:
+    """State of git repos that live only inside ignored directories.
+
+    Not a delivery baseline. Callers store it to notice a later change and
+    then refuse to branch, commit, or roll those repos back.
+    """
+    _delivery, ignored = _scan_worktrees(root.resolve())
+    items: list[dict[str, str]] = []
+    for path in ignored:
+        try:
+            head = run_git(path, "rev-parse", "HEAD").strip()
+        except SnowError:
+            head = ""
+        status = run_git(
+            path,
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+        )
+        items.append({
+            "path": str(path),
+            "head": head,
+            "branch": named_branch(path) or "",
+            "status_sha256": hashlib.sha256(status.encode()).hexdigest(),
+        })
+    items.sort(key=lambda item: item["path"])
+    return items
 
 
 def list_worktrees(repo: Path) -> list[dict[str, str]]:
@@ -290,9 +433,85 @@ def heal_common_dir(repo: dict[str, Any]) -> dict[str, Any]:
     return updated
 
 
+def _parse_porcelain(raw: str) -> list[dict[str, str]]:
+    entries = raw.split("\0")
+    changes: list[dict[str, str]] = []
+    index = 0
+    while index < len(entries):
+        entry = entries[index]
+        index += 1
+        if not entry:
+            continue
+        code = entry[:2]
+        path = entry[3:]
+        if not path:
+            continue
+        changes.append({"status": code, "path": path})
+        if code[0] in ("R", "C") and index < len(entries):
+            origin = entries[index]
+            index += 1
+            if origin:
+                changes.append({"status": code, "path": origin})
+    return changes
+
+
+def _nested_git_prefixes(repo: Path, changes: list[dict[str, str]]) -> list[str]:
+    """Relative paths of nested git repos that appear in ``changes``."""
+    prefixes: list[str] = []
+    seen: set[str] = set()
+    for change in changes:
+        rel = change["path"].strip().rstrip("/")
+        if not rel:
+            continue
+        cursor = Path()
+        for part in Path(rel).parts:
+            cursor = cursor / part
+            key = cursor.as_posix()
+            if (repo / cursor / ".git").exists():
+                if key not in seen:
+                    seen.add(key)
+                    prefixes.append(key)
+                break
+    return prefixes
+
+
+def _outside_nested_git(
+    changes: list[dict[str, str]], prefixes: list[str]
+) -> list[dict[str, str]]:
+    if not prefixes:
+        return changes
+    kept: list[dict[str, str]] = []
+    for change in changes:
+        rel = change["path"].strip().rstrip("/")
+        if any(rel == prefix or rel.startswith(prefix + "/") for prefix in prefixes):
+            continue
+        kept.append(change)
+    return kept
+
+
+def _workspace_changes(repo_path: Path) -> tuple[list[dict[str, str]], list[str]]:
+    raw = run_git(
+        repo_path,
+        "-c",
+        "core.quotepath=false",
+        "status",
+        "--porcelain",
+        "-z",
+        "--untracked-files=all",
+    )
+    parsed = _parse_porcelain(raw)
+    prefixes = _nested_git_prefixes(repo_path, parsed)
+    return _outside_nested_git(parsed, prefixes), prefixes
+
+
 def uncommitted_status(repo_path: Path) -> str:
-    """Porcelain status of one repository. Read-only: never reset, clean, or stash."""
-    return run_git(repo_path, "status", "--porcelain").strip()
+    """Porcelain status of one repository. Read-only: never reset, clean, or stash.
+
+    A nested git repo is not this repo's content: ``git add`` would record it
+    as a gitlink, and an ignored checkout does not appear here at all.
+    """
+    changes, _prefixes = _workspace_changes(repo_path)
+    return "\n".join(f"{change['status']} {change['path']}" for change in changes)
 
 
 def dirty_worktrees(root: Path) -> list[dict[str, str]]:
@@ -377,34 +596,9 @@ def status_changes(repo_path: Path) -> list[dict[str, str]]:
 
     Uses ``-z`` with ``core.quotepath=false`` so renamed and non-ASCII paths
     survive verbatim; a rename contributes both its old and new path.
+    Nested git repos are omitted so the parent does not absorb them.
     """
-    raw = run_git(
-        repo_path,
-        "-c",
-        "core.quotepath=false",
-        "status",
-        "--porcelain",
-        "-z",
-        "--untracked-files=all",
-    )
-    entries = raw.split("\0")
-    changes: list[dict[str, str]] = []
-    index = 0
-    while index < len(entries):
-        entry = entries[index]
-        index += 1
-        if not entry:
-            continue
-        code = entry[:2]
-        path = entry[3:]
-        if not path:
-            continue
-        changes.append({"status": code, "path": path})
-        if code[0] in ("R", "C") and index < len(entries):
-            origin = entries[index]
-            index += 1
-            if origin:
-                changes.append({"status": code, "path": origin})
+    changes, _prefixes = _workspace_changes(repo_path)
     return changes
 
 
@@ -433,12 +627,15 @@ def snapshot_repo(repo_path: Path) -> RepoSnapshot:
     staging area is never touched.
     """
     head = run_git(repo_path, "rev-parse", "HEAD").strip()
-    changes = status_changes(repo_path)
+    changes, prefixes = _workspace_changes(repo_path)
     with tempfile.TemporaryDirectory(prefix="snow-idx-") as tmp:
         index = Path(tmp) / "idx"
         env = {"GIT_INDEX_FILE": str(index)}
         run_git(repo_path, "read-tree", "HEAD", env_extra=env)
-        run_git(repo_path, "add", "-A", "--", ".", env_extra=env)
+        add_args = ["add", "-A", "--", "."]
+        for prefix in prefixes:
+            add_args.append(f":(exclude){prefix}")
+        run_git(repo_path, *add_args, env_extra=env)
         candidate = run_git(repo_path, "write-tree", env_extra=env).strip()
     return RepoSnapshot(
         repo_path=str(repo_path), head=head, candidate_tree=candidate, changes=changes
@@ -578,8 +775,8 @@ def finalize_repo_check(
     candidate_tree: str | None,
 ) -> None:
     """Verify a finished repo: hash exists, parents/tree/HEAD line up, clean."""
-    status = run_git(repo_path, "status", "--porcelain")
-    if status.strip():
+    status = uncommitted_status(repo_path)
+    if status:
         raise SnowError(
             "finalize_worktree_dirty",
             f"Repository {str(repo_path)!r} still has uncommitted changes.",
