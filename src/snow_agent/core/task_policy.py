@@ -78,6 +78,7 @@ NON_RETRYABLE_REASONS = frozenset(
         "report_conflict",
         "invalid_evidence",
         "change_list_mismatch",
+        "changes_out_of_bounds",
         "credential_expired",
     }
 )
