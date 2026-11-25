@@ -6,6 +6,7 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
+from rich.cells import cell_len
 from textual import events
 from textual.widgets import Input, OptionList, Static, TextArea
 
@@ -1149,8 +1150,12 @@ def test_narrow_terminal_keeps_region_usable(tmp_path: Path) -> None:
             resolved_str = str(long_ws.resolve())
             banner_head = "".join(transcript_lines(app)[:6]).replace("\n", "").replace(" ", "")
             assert resolved_str in banner_head  # full path in the banner
-            assert str(workspace_label.content).startswith("cwd /priv")
-            assert str(workspace_label.content).endswith("…")
+            label = str(workspace_label.content)
+            assert label.startswith("cwd ")
+            assert label.endswith("…")
+            body = label[4:-1]  # the path text between "cwd " and the ellipsis
+            assert body and resolved_str.startswith(body)
+            assert cell_len(label) <= workspace_label.region.width
             # a long model id must not push the input off screen
             long_entry = second if len(second.id) > len(first.id) else first
             app._switch_entry(long_entry, None)
