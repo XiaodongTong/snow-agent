@@ -1,0 +1,623 @@
+"""TranscriptWriter: turn events rendered as append-only transcript chunks."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from typing import Any
+
+import pytest
+from rich.cells import cell_len
+from rich.style import Style
+
+from snow_agent.core.agent_loop import (
+    TextDelta,
+    ThinkingDelta,
+    ToolCallFinished,
+    ToolCallStarted,
+    TurnCancelled,
+    TurnEvent,
+    TurnFailed,
+    TurnFinished,
+)
+from snow_agent.entrypoints.agent_tui.transcript import (
+    TOOL_DETAIL_DISPLAY_BYTES,
+    TOOL_RESULT_DISPLAY_BYTES,
+    TranscriptPalette,
+    TranscriptWriter,
+)
+
+
+class Recorder:
+    """Emit callable that asserts the whole-lines-only chunk contract."""
+
+    def __init__(self) -> None:
+        self.chunks: list[str] = []
+
+    def __call__(self, chunk: str) -> None:
+        assert chunk.endswith("\n"), f"chunk not newline-terminated: {chunk!r}"
+        assert "\r" not in chunk
+        self.chunks.append(chunk)
+
+    @property
+    def text(self) -> str:
+        return "".join(self.chunks)
+
+    @property
+    def lines(self) -> list[str]:
+        return self.text.split("\n")[:-1]
+
+
+def make_writer(width: int = 40, palette: TranscriptPalette | None = None, **attrs: Any) -> tuple[
+    TranscriptWriter, Recorder
+]:
+    recorder = Recorder()
+    writer = TranscriptWriter(recorder, width=width, palette=palette)
+    for name, value in attrs.items():
+        setattr(writer, name, value)
+    return writer, recorder
+
+
+def feed(writer: TranscriptWriter, *events: TurnEvent) -> None:
+    """Drive events through the real async ``show_event`` API."""
+
+    async def run() -> None:
+        for event in events:
+            await writer.show_event(event)
+
+    asyncio.run(run())
+
+
+def strip_sgr(text: str) -> str:
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+
+def run_scenario(writer: TranscriptWriter) -> None:
+    """One representative transcript: banner, turn, tools, answer, outcome."""
+    writer.banner("snow-agent 0.2.18 · test", "/ws")
+    writer.begin_turn("fix the bug")
+    feed(writer, ThinkingDelta("plan\n"))
+    feed(
+        writer,
+        TextDelta("# Result\n\ndraft narration\n"),
+        ToolCallStarted(name="Glob", call_id="c1"),
+        ToolCallFinished(name="Glob", call_id="c1", ok=True),
+        TextDelta("done with `code`\n"),
+        TurnFinished("done with `code`\n", ("a.py",)),
+    )
+    feed(writer, TurnFailed("model_auth_failed", "rejected", ("retry",), ()))
+    writer.post_line("queued", "note")
+    writer.divider("section")
+
+
+# ---- banner and user blocks -----------------------------------------------------
+
+
+def test_banner_is_one_chunk_without_leading_blank() -> None:
+    writer, rec = make_writer(width=40)
+    writer.banner("snow-agent 0.2.18 · gpt-6", "/ws")
+    assert rec.chunks == ["snow-agent 0.2.18 · gpt-6\ncwd /ws\n"]
+
+
+def test_user_block_wraps_and_indents_multiline() -> None:
+    writer, rec = make_writer(width=30)
+    writer.begin_turn("first message\nsecond line")
+    assert rec.lines == ["❯ first message", "  second line"]
+    rec.chunks.clear()
+    writer.begin_turn("word " * 12)
+    assert len(rec.chunks) == 1
+    rows = [row for row in rec.lines if row.strip()]
+    assert rows[0].startswith("❯ ")
+    assert all(row.startswith("  ") for row in rows[1:])
+    assert all(cell_len(row) <= 30 for row in rows)
+    assert " ".join(rows).replace("❯", "").split() == ["word"] * 12
+
+
+def test_user_block_wraps_cjk_by_cell_width() -> None:
+    writer, rec = make_writer(width=12)
+    writer.begin_turn("一二三四五六七八九十甲乙")
+    assert rec.lines == ["❯ 一二三四五", "  六七八九十", "  甲乙"]
+    assert all(cell_len(row) <= 12 for row in rec.lines)
+
+
+# ---- blank-line policy ------------------------------------------------------------
+
+
+def test_blank_line_policy_between_block_kinds() -> None:
+    writer, rec = make_writer(width=40)
+    writer.banner("t", "/w")
+    writer.begin_turn("hello")
+    feed(writer, ThinkingDelta("plan\n"))
+    feed(writer, TextDelta("answer\n"))
+    feed(
+        writer,
+        ToolCallStarted(name="Glob", call_id="c1"),
+        ToolCallFinished(name="Glob", call_id="c1", ok=True),
+    )
+    feed(writer, TextDelta("more\n"), TurnFinished("more\n", ()))
+    assert rec.lines == [
+        "t",
+        "cwd /w",
+        "",
+        "❯ hello",
+        "",
+        "plan",
+        "",
+        "answer",
+        "",
+        "→ Glob ok",
+        "",
+        "more",
+    ]
+    assert rec.text.startswith("t\n")
+    assert "\n\n\n" not in rec.text
+
+
+def test_begin_turn_separates_turns_with_one_blank() -> None:
+    writer, rec = make_writer(width=40)
+    writer.begin_turn("one")
+    feed(writer, TurnFinished("reply", ()))
+    writer.begin_turn("two")
+    assert rec.lines == ["❯ one", "", "reply", "", "❯ two"]
+    assert len(rec.chunks) == 3
+    assert rec.chunks[2] == "\n❯ two\n"
+
+
+# ---- thinking ------------------------------------------------------------------
+
+
+def test_thinking_streams_lines_and_threshold_flush_cjk() -> None:
+    writer, rec = make_writer(width=40)
+    feed(writer, ThinkingDelta("step one\nstep two\n"))
+    assert rec.lines == ["step one", "step two"]
+    rec.chunks.clear()
+    feed(writer, ThinkingDelta("思" * 1001))
+    # threshold max(600, 3 * 40) = 600 chars: complete wrapped rows emit now
+    assert len(rec.chunks) == 1
+    assert len(rec.lines) == 50
+    assert all(len(line) == 20 for line in rec.lines)
+    feed(writer, ThinkingDelta("\n"))
+    rows = [line for line in rec.lines if set(line) == {"思"}]
+    assert len(rows) == 51
+    assert rows[-1] == "思"
+    assert sum(len(row) for row in rows) == 1001
+
+
+def test_thinking_dropped_when_final_only() -> None:
+    writer, rec = make_writer(width=40, final_only=True)
+    feed(writer, ThinkingDelta("secret plan\nmore\n"))
+    assert rec.chunks == []
+
+
+# ---- answer units -----------------------------------------------------------------
+
+
+def test_answer_heading_unit() -> None:
+    writer, rec = make_writer(width=40)
+    feed(writer, TextDelta("# Big Title\n"), TurnFinished("# Big Title\n", ()))
+    assert [line.strip() for line in rec.lines if line.strip()] == ["Big Title"]
+    assert "#" not in rec.text
+
+
+def test_answer_list_continuation_merges_into_one_unit() -> None:
+    writer, rec = make_writer(width=40)
+    streamed = "- item one\n  continued\n"
+    feed(writer, TextDelta(streamed), TurnFinished(streamed, ()))
+    assert [line.strip() for line in rec.lines if line.strip()] == ["• item one continued"]
+
+
+def test_answer_setext_underline_merges() -> None:
+    writer, rec = make_writer(width=40)
+    streamed = "My Title\n===\n"
+    feed(writer, TextDelta(streamed), TurnFinished(streamed, ()))
+    assert [line.strip() for line in rec.lines if line.strip()] == ["My Title"]
+    assert all("===" not in line for line in rec.lines)
+
+
+def test_answer_fence_emits_at_closing_fence() -> None:
+    writer, rec = make_writer(width=40)
+    feed(writer, TextDelta("before\n```python\nprint(1)\n```\n"))
+    assert "print(1)" in rec.text  # already out before the turn ends
+    feed(writer, TurnFinished("before\n```python\nprint(1)\n```\n", ()))
+    assert rec.text.count("print(1)") == 1
+    assert "```" not in rec.text  # rich renders the fence without markers
+    assert rec.lines.index("before") < rec.text.index("print(1)")
+
+
+def test_answer_long_fence_split_with_synthetic_fences() -> None:
+    writer, rec = make_writer(width=40)
+    code_lines = [f"line{i} = {i}" for i in range(45)]
+    feed(writer, TextDelta("```python\n" + "\n".join(code_lines[:41]) + "\n"))
+    # 41 buffered lines: forced closed block emitted as one chunk
+    assert len(rec.chunks) == 1
+    first_rows = [line.strip() for line in rec.chunks[0].split("\n") if line.strip()]
+    assert first_rows == code_lines[:41]
+    feed(writer, TextDelta("\n".join(code_lines[41:]) + "\n```\n"))
+    assert len(rec.chunks) == 2
+    rest_rows = [line.strip() for line in rec.chunks[1].split("\n") if line.strip()]
+    assert rest_rows == code_lines[41:]
+
+
+def test_answer_table_buffered_and_emitted_together() -> None:
+    writer, rec = make_writer(width=40)
+    streamed = "| a | b |\n| --- | --- |\n| 1 | 2 |\n"
+    feed(writer, TextDelta(streamed), TurnFinished(streamed, ()))
+    assert len(rec.chunks) == 1  # the whole table in one aligned chunk
+    assert [line for line in rec.lines if line.strip()] == [" a  b", " ────", " 1  2"]
+
+
+def test_answer_blank_runs_collapse() -> None:
+    writer, rec = make_writer(width=40)
+    streamed = "one\n\n\n\n\ntwo\n"
+    feed(writer, TextDelta(streamed), TurnFinished(streamed, ()))
+    assert rec.lines == ["one", "", "two"]
+
+
+def test_answer_leading_and_trailing_blank_lines_dropped() -> None:
+    writer, rec = make_writer(width=40)
+    writer.begin_turn("q")
+    feed(writer, TextDelta("\n\n\nhello\n\n\n\n"), TurnFinished("\n\n\nhello\n\n\n\n", ()))
+    assert rec.lines == ["❯ q", "", "hello"]
+
+
+def test_answer_long_paragraph_splits_at_whitespace() -> None:
+    writer, rec = make_writer(width=40)
+    paragraph = " ".join(f"w{i}" for i in range(200))
+    feed(writer, TextDelta(paragraph))
+    assert len(rec.chunks) == 1  # threshold exceeded mid-line: prefix emitted
+    assert rec.text.rstrip("\n")[-1].isdigit()  # split lands on a word end
+    feed(writer, TextDelta("\n"), TurnFinished(paragraph + "\n", ()))
+    assert rec.text.replace("\n", " ").split() == [f"w{i}" for i in range(200)]
+
+
+def test_answer_split_waits_for_balanced_inline_markdown() -> None:
+    writer, rec = make_writer(width=40)
+    ticks_odd = "`a " + "b ``c " * 120  # every boundary holds an odd backtick count
+    bolds_odd = "**a " + "x **y **z " * 110  # every boundary holds an odd ** count
+    feed(writer, TextDelta(ticks_odd))
+    assert rec.chunks == []
+    feed(writer, TextDelta(bolds_odd))  # continues the same unfinished line
+    assert rec.chunks == []
+    feed(writer, TextDelta("\n"), TurnFinished(ticks_odd + bolds_odd + "\n", ()))
+    assert rec.text.split().count("x") == 110
+
+
+# ---- final-only view ----------------------------------------------------------------
+
+
+def test_final_only_hides_process_and_keeps_error() -> None:
+    writer, rec = make_writer(width=80, final_only=True)
+    writer.begin_turn("task")
+    feed(
+        writer,
+        ThinkingDelta("plan\n"),
+        TextDelta("narration before tools\n"),
+        ToolCallStarted(name="Glob", call_id="c1"),
+        ToolCallFinished(name="Glob", call_id="c1", ok=True),
+        TextDelta("final answer text\n"),
+        TurnFinished("final answer text\n", ()),
+    )
+    text = rec.text
+    assert "plan" not in text
+    assert "narration" not in text
+    assert "→ Glob ok" not in text
+    assert "❯ task" in text
+    assert text.count("final answer text") == 1
+    feed(
+        writer,
+        TurnFailed(
+            "model_auth_failed",
+            "The API key was rejected.",
+            ("Check the key file.",),
+            (),
+        ),
+    )
+    assert "error[model_auth_failed]: The API key was rejected." in rec.lines
+    assert "  next: Check the key file." in rec.lines
+
+
+def test_final_only_buffers_answer_until_turn_end() -> None:
+    writer, rec = make_writer(width=40, final_only=True)
+    feed(writer, TextDelta("slow answer\n"), TurnFinished("slow answer\n", ()))
+    assert rec.lines == ["slow answer"]
+
+
+# ---- tool rows and detail blocks ------------------------------------------------------
+
+
+def test_tool_rows_ok_failed_and_detail_toggle() -> None:
+    writer, rec = make_writer(width=200)
+    feed(
+        writer,
+        ToolCallStarted(name="Glob", call_id="c1"),
+        ToolCallFinished(name="Glob", call_id="c1", ok=True),
+        ToolCallStarted(name="Read", call_id="c2"),
+        ToolCallFinished(name="Read", call_id="c2", ok=False, error_code="invalid_pattern"),
+    )
+    assert rec.lines == ["→ Glob ok", "→ Read failed (invalid_pattern)"]
+    assert len(rec.chunks) == 2
+    rec.chunks.clear()
+    writer.tool_detail = True
+    feed(
+        writer,
+        ToolCallStarted(name="Read", call_id="c3", arguments={"path": "a.py"}),
+        ToolCallFinished(
+            name="Read",
+            call_id="c3",
+            ok=True,
+            result={"ok": True, "data": {"path": "a.py", "bytes": 12}},
+        ),
+    )
+    # row and its detail block travel in one chunk with no blank between
+    assert len(rec.chunks) == 1
+    assert rec.lines == [
+        "→ Read ok",
+        "  tool: Read",
+        "  args: {",
+        '    "path": "a.py"',
+        "  }",
+        "  result: ok path=a.py bytes=12",
+    ]
+
+
+def test_tool_detail_byte_clipping() -> None:
+    writer, rec = make_writer(width=400, tool_detail=True)
+    big = "x" * (TOOL_DETAIL_DISPLAY_BYTES + 50)
+    feed(
+        writer,
+        ToolCallStarted(name="Read", call_id="c1", arguments={"blob": big}),
+        ToolCallFinished(
+            name="Read",
+            call_id="c1",
+            ok=False,
+            error_code="too_big",
+            result={
+                "ok": False,
+                "error": {"code": "too_big", "message": "y" * (TOOL_RESULT_DISPLAY_BYTES + 50)},
+            },
+        ),
+    )
+    assert len(rec.chunks) == 1
+    assert rec.text.count("…[truncated]") == 2  # args and result clipped apart
+    rec.chunks.clear()
+    feed(
+        writer,
+        ToolCallStarted(name="Write", call_id="c2", raw_args='{"path": '),
+        ToolCallFinished(name="Write", call_id="c2", ok=False, error_code="invalid_params"),
+    )
+    assert 'args (invalid JSON): {"path": ' in rec.text
+
+
+# ---- turn outcomes ------------------------------------------------------------------
+
+
+def test_failed_turn_prints_cancelled_rows_next_steps_and_files() -> None:
+    writer, rec = make_writer(width=60)
+    writer.begin_turn("do it")
+    feed(
+        writer,
+        TextDelta("working on it\n"),
+        ToolCallStarted(name="Edit", call_id="c1"),
+        TurnFailed(
+            "model_auth_failed",
+            "The API key was rejected.",
+            (
+                "Check the key file configured for this model.",
+                "Retry the task; if it persists, switch models and check the endpoint again.",
+            ),
+            ("a.md",),
+        ),
+    )
+    lines = rec.lines
+    assert lines.index("working on it") < lines.index("→ Edit cancelled")
+    assert lines.index("→ Edit cancelled") < lines.index(
+        "error[model_auth_failed]: The API key was rejected."
+    )
+    assert "  next: Check the key file configured for this model." in lines
+    assert "files: a.md" in lines
+    assert lines.index("error[model_auth_failed]: The API key was rejected.") < lines.index(
+        "files: a.md"
+    )
+    assert any(line.startswith("    ") for line in lines)  # wrapped next step
+    assert all(cell_len(line) <= 60 for line in lines)
+    assert "\n\n\n" not in rec.text
+
+
+def test_cancelled_turn_note_and_files() -> None:
+    writer, rec = make_writer(width=60)
+    writer.begin_turn("stop me")
+    feed(
+        writer,
+        ToolCallStarted(name="Grep", call_id="c1"),
+        TurnCancelled(("b.md",)),
+    )
+    assert rec.lines == [
+        "❯ stop me",
+        "",
+        "→ Grep cancelled",
+        "",
+        "turn cancelled.",
+        "",
+        "files: b.md",
+    ]
+
+
+def test_interim_narration_stays_visible_before_tools() -> None:
+    writer, rec = make_writer(width=60)
+    feed(
+        writer,
+        TextDelta("Let me look.\n"),
+        ToolCallStarted(name="Glob", call_id="c1"),
+        ToolCallFinished(name="Glob", call_id="c1", ok=True),
+        TextDelta("Here is what I found.\n"),
+        TurnFinished("Here is what I found.\n", ()),
+    )
+    assert rec.text.count("Let me look.") == 1
+    assert rec.text.count("Here is what I found.") == 1
+    assert "→ Glob ok" in rec.text
+
+
+# ---- TurnFinished remainder ------------------------------------------------------
+
+
+def test_turn_finished_remainder_matches_streamed() -> None:
+    writer, rec = make_writer(width=60)
+    feed(writer, TextDelta("Hello\nworld\n"), TurnFinished("Hello\nworld\n", ()))
+    assert rec.lines == ["Hello", "world"]
+
+
+def test_turn_finished_emits_only_unstreamed_tail() -> None:
+    writer, rec = make_writer(width=60)
+    feed(writer, TextDelta("Hello\n"), TurnFinished("Hello\nworld\n", ()))
+    assert rec.lines == ["Hello", "world"]
+
+
+def test_turn_finished_prints_reply_without_trailing_newline() -> None:
+    writer, rec = make_writer(width=60)
+    feed(writer, TextDelta("Hello\n"), TurnFinished("Hello\nworld", ()))
+    assert rec.lines == ["Hello", "world"]
+
+
+def test_turn_finished_mismatched_reply_is_printed_whole() -> None:
+    writer, rec = make_writer(width=60)
+    feed(writer, TextDelta("abc\n"), TurnFinished("totally different\n", ()))
+    assert rec.lines == ["totally different"]
+
+
+def test_turn_finished_without_streamed_text() -> None:
+    writer, rec = make_writer(width=60)
+    feed(writer, TurnFinished("only reply\n", ()))
+    assert rec.lines == ["only reply"]
+
+
+def test_turn_finished_empty_reply_and_no_stream() -> None:
+    writer, rec = make_writer(width=60)
+    writer.begin_turn("q")
+    feed(writer, TurnFinished("", ()))
+    assert rec.lines == ["❯ q"]
+    assert len(rec.chunks) == 1
+
+
+# ---- files note ------------------------------------------------------------------
+
+
+def test_files_note_follows_answer_directly_and_after_error_gets_blank() -> None:
+    writer, rec = make_writer(width=60)
+    feed(writer, TextDelta("answer\n"), TurnFinished("answer\n", ("new.py", "old.py")))
+    assert rec.lines == ["answer", "files: new.py, old.py"]
+    rec.chunks.clear()
+    feed(writer, TurnFailed("boom", "bad", (), ("x.md",)))
+    assert rec.lines == ["", "error[boom]: bad", "", "files: x.md"]
+
+
+def test_files_note_after_tool_rows_gets_blank() -> None:
+    writer, rec = make_writer(width=60)
+    feed(
+        writer,
+        ToolCallStarted(name="Glob", call_id="c1"),
+        ToolCallFinished(name="Glob", call_id="c1", ok=True),
+        TurnFinished("", ("new.py",)),
+    )
+    assert rec.lines == ["→ Glob ok", "", "files: new.py"]
+
+
+# ---- post_line, divider, finish_turn, width ----------------------------------------
+
+
+def test_post_line_wraps_note_and_error() -> None:
+    writer, rec = make_writer(width=30)
+    writer.post_line("queued while busy " * 3, "note")
+    rows = rec.lines
+    assert len(rows) >= 2
+    assert all(row.startswith("  ") for row in rows[1:])
+    assert all(cell_len(row) <= 30 for row in rows)
+    assert " ".join(rows).split() == ["queued", "while", "busy"] * 3
+    rec.chunks.clear()
+    writer.post_line("short error", "error")
+    assert len(rec.chunks) == 1
+    assert rec.lines == ["", "short error"]  # kind change inserts one blank
+
+
+def test_post_line_rejects_unknown_kind() -> None:
+    writer, _ = make_writer(width=40)
+    with pytest.raises(ValueError):
+        writer.post_line("x", "banner")
+
+
+def test_divider_pads_to_width_and_wraps_when_overlong() -> None:
+    writer, rec = make_writer(width=30)
+    writer.divider("mid")
+    assert len(rec.chunks) == 1
+    row = rec.lines[0]
+    assert row.startswith("── mid ")
+    assert set(row) == {"─", " ", "m", "i", "d"}
+    assert cell_len(row) == 30
+    rec.chunks.clear()
+    writer.divider("way too long section title here")
+    assert len(rec.lines) >= 2
+    assert all(cell_len(row) <= 30 for row in rec.lines)
+    assert " ".join(rec.lines).split() == "way too long section title here".split()
+
+
+def test_finish_turn_flushes_pending_text_and_abandons_calls() -> None:
+    writer, rec = make_writer(width=40)
+    writer.finish_turn()  # safe when no turn is active
+    assert rec.chunks == []
+    feed(writer, TextDelta("held line"))
+    writer.finish_turn()
+    assert "held line" in rec.lines
+    rec.chunks.clear()
+    feed(writer, ToolCallStarted(name="Edit", call_id="c1"))
+    writer.finish_turn()
+    assert rec.lines == ["", "→ Edit cancelled"]  # text -> tool separator blank
+    snapshot = rec.text
+    writer.finish_turn()
+    assert rec.text == snapshot  # idempotent
+
+
+def test_width_change_applies_to_later_output() -> None:
+    writer, rec = make_writer(width=40)
+    writer.begin_turn("word " * 12)
+    assert all(cell_len(row) <= 40 for row in rec.lines)
+    writer.width = 20
+    rec.chunks.clear()
+    writer.post_line("word " * 12, "note")
+    assert all(cell_len(row) <= 20 for row in rec.lines)
+    assert " ".join(rec.lines).split() == ["word"] * 12
+
+
+# ---- emission invariants and palette -----------------------------------------------
+
+
+def test_every_chunk_is_whole_lines_and_plain_by_default() -> None:
+    writer, rec = make_writer(width=36)
+    run_scenario(writer)
+    assert rec.chunks
+    for chunk in rec.chunks:
+        assert chunk.endswith("\n")
+        for line in chunk.split("\n")[:-1]:
+            assert line == line.rstrip(), f"trailing whitespace: {line!r}"
+    assert "\n\n\n" not in rec.text
+    assert "\x1b" not in rec.text
+    assert "error[model_auth_failed]: rejected" in rec.lines
+
+
+def test_palette_styles_lines_with_sgr() -> None:
+    palette = TranscriptPalette(
+        user=Style(color="blue"),
+        thinking=Style(color="grey37"),
+        text=Style(color="red"),
+        tool=Style(color="green"),
+        error=Style(color="yellow"),
+    )
+    writer, rec = make_writer(width=60, palette=palette)
+    run_scenario(writer)
+    user_chunk = next(chunk for chunk in rec.chunks if "❯" in strip_sgr(chunk))
+    tool_chunk = next(chunk for chunk in rec.chunks if "→ Glob ok" in strip_sgr(chunk))
+    error_chunk = next(chunk for chunk in rec.chunks if "next" in strip_sgr(chunk))
+    assert "\x1b[" in user_chunk
+    assert "\x1b[" in tool_chunk
+    assert "\x1b[" in error_chunk
+    assert "error[model_auth_failed]: rejected" in strip_sgr(error_chunk)
+    styled = [chunk for chunk in rec.chunks if "\x1b[" in chunk]
+    assert len(styled) >= 5

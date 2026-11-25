@@ -1,10 +1,11 @@
-"""XTerm/Kitty input, IME event handling and terminal EOF."""
+"""XTerm/Kitty input, IME event handling, terminal EOF and the inline driver."""
 
 from __future__ import annotations
 
 import os
 import re
 import selectors
+import sys
 from codecs import getincrementaldecoder
 from typing import Any
 
@@ -14,6 +15,7 @@ from textual._loop import loop_last
 from textual._parser import ParseError
 from textual._xterm_parser import SPECIAL_KEY_TO_CHARACTER, XTermParser, _re_extended_key
 from textual.drivers.linux_driver import LinuxDriver
+from textual.drivers.linux_inline_driver import LinuxInlineDriver
 from textual.keys import KEY_NAME_REPLACEMENTS, Keys, _character_to_key
 
 #: Kitty keyboard protocol push sequence matcher; overridden to flag 1
@@ -129,23 +131,123 @@ class ImeAwareXTermParser(XTermParser):
         return key_events
 
 
-class EofAwareLinuxDriver(LinuxDriver):
-    """Linux/macOS input loop with EOF exit, disambiguate-only Kitty mode and IME guard.
+class _DeadTerminalQuiet:
+    """Drop driver writes and flushes once the terminal went away.
+
+    When stdin reaches EOF (pseudo-terminal master closed) every further
+    write to the slave fails with ``OSError(EIO)``. Textual's inline
+    shutdown flushes unconditionally, which would turn the clean
+    disconnect exit into a traceback plus exit status 120 (CPython's
+    failed-final-std-flush status). Once the input loop observed the dead
+    descriptor, output is silently skipped instead.
+    """
+
+    _terminal_dead: bool = False
+
+    def _note_terminal_dead(self) -> None:
+        self._terminal_dead = True
+
+    def write(self, data: str) -> None:
+        if self._terminal_dead:
+            return
+        try:
+            super().write(data)
+        except OSError:
+            self._terminal_dead = True
+
+    def flush(self) -> None:
+        if self._terminal_dead:
+            return
+        try:
+            super().flush()
+        except OSError:
+            self._terminal_dead = True
+
+
+def _run_eof_aware_input_thread(driver: Any, *, track_cursor_origin: bool = False) -> None:
+    """Shared input loop for the full-screen and inline Linux drivers.
 
     Upstream treats an empty stdin read as "no data this turn" and keeps
     polling: once the pseudo-terminal master is closed (or stdin reaches
     EOF), ``select`` reports the descriptor readable forever while every
     read returns ``b""``, so the input thread spins at 100% CPU and the
-    app never exits. This override exits the app on the empty read or on
-    a terminal read that fails with an I/O error.
+    app never exits. This loop exits the app on the empty read or on a
+    terminal read that fails with an I/O error.
+
+    Every read chunk runs through :func:`_filter_ime_burst_events` so a
+    trailing Enter leaked in the same read as committed text does not
+    submit prematurely, and keys parse through :class:`ImeAwareXTermParser`.
+    Inline drivers pass ``track_cursor_origin`` so cursor-position reports
+    update ``cursor_origin`` (used by inline repaints) instead of reaching
+    the app; the full-screen driver forwards every event unchanged.
+    """
+    selector = selectors.SelectSelector()
+    selector.register(driver.fileno, selectors.EVENT_READ)
+    fileno = driver.fileno
+    EVENT_READ = selectors.EVENT_READ
+    parser = ImeAwareXTermParser(driver._debug)
+    feed = parser.feed
+    tick = parser.tick
+    decode = getincrementaldecoder("utf-8")().decode
+    read = os.read
+
+    def exit_on_input_end() -> None:
+        note_dead = getattr(driver, "_note_terminal_dead", None)
+        if callable(note_dead):
+            note_dead()
+        driver.exit_event.set()
+        try:
+            driver._app.exit()
+        except Exception:  # noqa: BLE001 - teardown races are harmless
+            pass
+
+    def take(event: Any) -> None:
+        if track_cursor_origin and isinstance(event, events.CursorPosition):
+            driver.cursor_origin = (event.x, event.y)
+        else:
+            driver.process_message(event)
+
+    def process_selector_events(selector_events, final=False):
+        for last, (_key, mask) in loop_last(selector_events):
+            if mask & EVENT_READ:
+                try:
+                    chunk = read(fileno, 1024 * 4)
+                except OSError:
+                    if not final:
+                        exit_on_input_end()
+                    return
+                unicode_data = decode(chunk, final=final and last)
+                if not unicode_data:
+                    if not final:
+                        exit_on_input_end()
+                    break
+                for event in _filter_ime_burst_events(list(feed(unicode_data))):
+                    take(event)
+        for event in tick():
+            take(event)
+
+    try:
+        while not driver.exit_event.is_set():
+            process_selector_events(selector.select(0.1))
+        selector.unregister(driver.fileno)
+        process_selector_events(selector.select(0.1), final=True)
+    finally:
+        selector.close()
+        try:
+            for _rest in feed(""):
+                pass
+        except (EOFError, ParseError):
+            pass
+
+
+class EofAwareLinuxDriver(_DeadTerminalQuiet, LinuxDriver):
+    """Full-screen driver with EOF exit, disambiguate-only Kitty mode and IME guard.
 
     During ``start_application_mode``, the Kitty keyboard protocol push is
     narrowed from flag 25 (which enables ``REPORT_ALL_KEYS``) to flag 1
     (``DISAMBIGUATE_ESCAPE_CODES``), preserving ``Shift+Enter`` / ``Esc``
     disambiguation while keeping IME composition on the terminal's normal
-    text path. Each read chunk also runs through
-    :func:`_filter_ime_burst_events` so a trailing Enter leaked in the same
-    read as committed text does not submit prematurely.
+    text path.
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -165,52 +267,23 @@ class EofAwareLinuxDriver(LinuxDriver):
         super().write(data)
 
     def run_input_thread(self) -> None:
-        selector = selectors.SelectSelector()
-        selector.register(self.fileno, selectors.EVENT_READ)
-        fileno = self.fileno
-        EVENT_READ = selectors.EVENT_READ
-        parser = ImeAwareXTermParser(self._debug)
-        feed = parser.feed
-        tick = parser.tick
-        decode = getincrementaldecoder("utf-8")().decode
-        read = os.read
+        _run_eof_aware_input_thread(self)
 
-        def exit_on_input_end() -> None:
-            self.exit_event.set()
-            try:
-                self._app.exit()
-            except Exception:  # noqa: BLE001 - teardown races are harmless
-                pass
 
-        def process_selector_events(selector_events, final=False):
-            for last, (_key, mask) in loop_last(selector_events):
-                if mask & EVENT_READ:
-                    try:
-                        chunk = read(fileno, 1024 * 4)
-                    except OSError:
-                        if not final:
-                            exit_on_input_end()
-                        return
-                    unicode_data = decode(chunk, final=final and last)
-                    if not unicode_data:
-                        if not final:
-                            exit_on_input_end()
-                        break
-                    batch = _filter_ime_burst_events(list(feed(unicode_data)))
-                    for event in batch:
-                        self.process_message(event)
-            for event in tick():
-                self.process_message(event)
+class EofAwareLinuxInlineDriver(_DeadTerminalQuiet, LinuxInlineDriver):
+    """Inline driver for the transcript-in-scrollback chat.
 
-        try:
-            while not self.exit_event.is_set():
-                process_selector_events(selector.select(0.1))
-            selector.unregister(self.fileno)
-            process_selector_events(selector.select(0.1), final=True)
-        finally:
-            selector.close()
-            try:
-                for _rest in feed(""):
-                    pass
-            except (EOFError, ParseError):
-                pass
+    Upstream's inline driver already pushes Kitty flag 1, bracketed paste
+    and focus events and never enters the alternate screen; this subclass
+    only redirects the output stream to ``sys.__stdout__`` (the transcript
+    and the live region must share one stream) and swaps in the shared
+    EOF-exiting, IME-aware input loop. Mouse support is never enabled:
+    the wheel keeps scrolling the terminal's own scrollback.
+    """
+
+    def __init__(self, app: Any, *, debug: bool = False, mouse: bool = True, size=None) -> None:
+        super().__init__(app, debug=debug, mouse=mouse, size=size)
+        self._file = sys.__stdout__
+
+    def run_input_thread(self) -> None:
+        _run_eof_aware_input_thread(self, track_cursor_origin=True)

@@ -13,6 +13,7 @@ import asyncio
 import io
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -687,7 +688,9 @@ def _tui_app(catalog_env: dict[str, Path], sessions: dict[str, Any]) -> Any:
 
 
 def _conversation_text(app: Any) -> str:
-    return "\n".join(str(widget.content) for widget in app._conversation.query("Static"))
+    """The transcript text with SGR styling stripped (conversation is printed
+    into the terminal scrollback now, not held in widgets)."""
+    return re.sub(r"\x1b\[[0-9;]*m", "", app.transcript_text)
 
 
 def test_tui_skills_command_lists_and_triggers(catalog_env) -> None:

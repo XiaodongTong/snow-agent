@@ -13,7 +13,6 @@ from .commands import CHAT_COMMANDS
 #: Input height range in display rows: compact when empty, capped growth.
 _INPUT_MIN_HEIGHT = 1
 _INPUT_MAX_HEIGHT = 8
-_INPUT_BORDER_ROWS = 2  # TextArea border rows, included in height
 
 
 class ChatInputActions(Protocol):
@@ -26,9 +25,8 @@ class ChatInputActions(Protocol):
     def request_exit(self) -> None: ...
     def open_history_search(self) -> None: ...
     def open_key_help(self) -> None: ...
-    def toggle_completed_turns(self) -> None: ...
+    def toggle_tool_detail(self) -> None: ...
     def toggle_final_only(self) -> None: ...
-    def scroll_conversation(self, direction: str) -> None: ...
     def execute_command(self, text: str) -> None: ...
     def submit_message(self, text: str) -> None: ...
     def recall_queued(self) -> str | None: ...
@@ -48,13 +46,13 @@ class ChatInput(TextArea):
 
     BINDINGS = [
         # enter/newline are universal chat gestures: routed in _on_key, kept
-        # out of the footer; the bindings stay for direct action dispatch.
+        # out of any footer; the bindings stay for direct action dispatch.
         Binding("enter", "submit", "Send", show=False),
         Binding("shift+enter", "newline", "Newline", show=False),
-        Binding("ctrl+r", "history_search", "History", show=True),
-        Binding("ctrl+o", "toggle_turns", "Fold", show=True),
-        Binding("ctrl+t", "toggle_view", "Final", show=True),
-        Binding("question_mark", "open_help", "Help", show=True),
+        Binding("ctrl+r", "history_search", "History", show=False),
+        Binding("ctrl+o", "toggle_tool_detail", "Tool detail", show=False),
+        Binding("ctrl+t", "toggle_view", "Final", show=False),
+        Binding("question_mark", "open_help", "Help", show=False),
         Binding("alt+b", "cursor_word_left", show=False),
         Binding("alt+f", "cursor_word_right", show=False),
     ]
@@ -104,10 +102,9 @@ class ChatInput(TextArea):
         except Exception:  # noqa: BLE001 - before the first layout pass
             lines = self.document.line_count
         lines = max(_INPUT_MIN_HEIGHT, min(self._max_input_lines(), lines))
-        total = lines + _INPUT_BORDER_ROWS
-        if total != self._height_lines:
-            self._height_lines = total
-            self.styles.height = total
+        if lines != self._height_lines:
+            self._height_lines = lines
+            self.styles.height = lines
 
     # ---- editing helpers ---------------------------------------------------
 
@@ -218,7 +215,7 @@ class ChatInput(TextArea):
         elif key == "ctrl+r":
             actions.open_history_search()
         elif key == "ctrl+o":
-            actions.toggle_completed_turns()
+            actions.toggle_tool_detail()
         elif key == "ctrl+t":
             actions.toggle_final_only()
         elif key == "up":
@@ -226,10 +223,10 @@ class ChatInput(TextArea):
         elif key == "down":
             self.handle_input_down()
         elif key in ("pageup", "pagedown", "ctrl+end"):
-            # read the conversation without touching the draft
-            actions.scroll_conversation(
-                {"pageup": "page_up", "pagedown": "page_down", "ctrl+end": "end"}[key]
-            )
+            # printed transcript lines are immutable and the terminal's own
+            # scrollback handles history: these fall through to the TextArea's
+            # cursor movement
+            handled = False
         elif key == "tab":
             handled = self.handle_input_tab()
         elif key == "ctrl+y":
@@ -261,8 +258,8 @@ class ChatInput(TextArea):
     def action_history_search(self) -> None:
         self._actions.open_history_search()
 
-    def action_toggle_turns(self) -> None:
-        self._actions.toggle_completed_turns()
+    def action_toggle_tool_detail(self) -> None:
+        self._actions.toggle_tool_detail()
 
     def action_toggle_view(self) -> None:
         self._actions.toggle_final_only()

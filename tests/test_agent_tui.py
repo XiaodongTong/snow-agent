@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from textual import events
-from textual.widgets import Input, Markdown, OptionList, Static, TextArea
+from textual.widgets import Input, OptionList, Static, TextArea
 
 from _agent_tui_harness import (
     FakeTuiSession,
@@ -19,10 +19,12 @@ from _agent_tui_harness import (
     make_grouped_entries,
     press_enter_and_finish,
     screen_query,
-    static_texts,
+    transcript,
+    transcript_lines,
     type_text,
     wait_until,
 )
+from snow_agent import __version__ as snow_agent_version
 from snow_agent.core.agent_loop import (
     TextDelta,
     TurnCancelled,
@@ -35,7 +37,7 @@ from snow_agent.entrypoints import tui
 from snow_agent.entrypoints.agent_tui.commands import CHAT_COMMANDS
 
 
-def test_app_builds_with_fake_factory_and_header(tmp_path: Path) -> None:
+def test_app_builds_inline_with_banner_status_and_workspace(tmp_path: Path) -> None:
     first, second = make_entries(tmp_path)
     sessions = {first.id: FakeTuiSession(first, [])}
     app = make_app(tmp_path, sessions, first, second)
@@ -43,29 +45,36 @@ def test_app_builds_with_fake_factory_and_header(tmp_path: Path) -> None:
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
-            header = str(app.query_one("#header", Static).content)
-            assert "gpt-6-luna" in header
-            assert "openai" in header
-            assert "view: full" not in header
-            # workspace bar continuously shows the resolved absolute tool workspace
-            ws_path = str(app.query_one("#workspace-path", Static).content)
-            assert str(app._tools.root) in ws_path
+            # the banner opened the transcript: version, model, provider, cwd
+            lines = transcript_lines(app)
+            assert lines[0].startswith(f"snow-agent {snow_agent_version}")
+            assert "gpt-6-luna" in lines[0]
+            assert "openai" in lines[0]
+            assert lines[1].startswith("cwd")
+            # a long path wraps inside the banner chunk; the pieces keep order
+            joined = "".join(lines[:6]).replace("\n", "").replace(" ", "")
+            assert str(app._tools.root) in joined
             assert app.workspace_path == app._tools.root
             assert app.turn_running is False
             assert app.session is sessions[first.id]
-            # compact status line: state only, no enter/slash usage tutorial
+            # status row: state only, no enter/slash usage tutorial
             status = str(app.query_one("#status", Static).content)
             assert "ready" in status
             assert "enter" not in status and "/ commands" not in status
             assert "ctrl+j" not in status
-            # footer shows app-specific keys only: no enter/newline, ctrl+j, esc Stop or ^p palette
-            footer_text = app.screen._compositor.render_strips()[-1].text
-            assert "Send" not in footer_text and "Newline" not in footer_text
-            assert "^j" not in footer_text and "ctrl+j" not in footer_text
-            assert "Stop" not in footer_text or "^c" in footer_text
-            assert "esc Stop" not in footer_text
-            assert "palette" not in footer_text
-            # the chat input holds focus, not any top control
+            # right side of the status row carries the model and flags (none on)
+            status_model = str(app.query_one("#status-model", Static).content)
+            assert status_model == "gpt-6-luna"
+                # the context row shows the workspace label (truncated at 80 cols)
+            workspace_label = str(app.query_one("#workspace", Static).content)
+            assert workspace_label.startswith("cwd ")
+            assert workspace_label.endswith("…")
+            hints = str(app.query_one("#hints", Static).content)
+            assert "ctrl+r" in hints and "ctrl+o" in hints and "ctrl+t" in hints
+            # inline region has no footer and no transcript widget
+            assert not app.query("Footer")
+            assert not app.query("#conversation")
+            # the chat input holds focus
             assert app.query_one("#input", TextArea).has_focus
 
     asyncio.run(scenario())
@@ -96,9 +105,10 @@ def test_enter_sends_once_shift_enter_inserts_newline_and_ctrl_j_disabled(
             assert box.text == "hello task"
             await press_enter_and_finish(app, pilot)
             assert session.turn_texts == ["hello task"]
-            assert any("Hello" in m.source for m in app.query(Markdown))
-            assert any("hello task" in text for text in static_texts(app, ".user-msg"))
-            assert any("files: out.md" in text for text in static_texts(app, ".note"))
+            text = transcript(app)
+            assert "❯ hello task" in text
+            assert "Hello" in text
+            assert "files: out.md" in text
 
             # ctrl+j is removed: neither inserts a newline nor submits
             await type_text(pilot, "ab")
@@ -115,9 +125,7 @@ def test_enter_sends_once_shift_enter_inserts_newline_and_ctrl_j_disabled(
             await press_enter_and_finish(app, pilot)
             assert session.turn_texts == ["hello task", "ab\ncd"]
             # turn without created files must NOT append "no files created"
-            assert not any(
-                "no files created" in text for text in static_texts(app, ".note")
-            )
+            assert "no files created" not in transcript(app)
 
             await type_text(pilot, "x")
             await pilot.press("alt+enter")
@@ -219,9 +227,8 @@ def test_input_grows_with_content_and_keeps_wrap(tmp_path: Path) -> None:
             box = app.query_one("#input", TextArea)
             box.focus()
             await pilot.pause()
-            # heights include the TextArea's own two border rows, so the
-            # compact start still shows one visible content line
-            assert box.styles.height.value == 3  # compact start
+            # borderless: one display row when empty (1..8 rows by draft length)
+            assert box.styles.height.value == 1  # compact start
             await type_text(pilot, "hello")
             await pilot.pause()
             strips = app.screen._compositor.render_strips()
@@ -230,7 +237,7 @@ def test_input_grows_with_content_and_keeps_wrap(tmp_path: Path) -> None:
             )
             box.text = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl"
             await pilot.pause()
-            assert box.styles.height.value == 10  # capped growth: 8 lines + borders
+            assert box.styles.height.value == 8  # capped growth
 
     asyncio.run(scenario())
 
@@ -318,8 +325,8 @@ def test_escape_does_not_stop_running_turn_and_ctrl_c_stops(tmp_path: Path) -> N
             assert session.cancel_requested is True
             assert app._exit_window_open is True
             assert "再按一次 Ctrl+C 退出" in str(app.query_one("#status", Static).content)
-            assert any("turn cancelled." in text for text in static_texts(app, ".note"))
-            assert not any("no files created" in text for text in static_texts(app, ".note"))
+            assert "turn cancelled." in transcript(app)
+            assert "no files created" not in transcript(app)
 
             # Another key cancels the exit window; the next turn keeps the same session
             assert app.session is session
@@ -328,7 +335,7 @@ def test_escape_does_not_stop_running_turn_and_ctrl_c_stops(tmp_path: Path) -> N
             await wait_until(lambda: not app.turn_running, pilot)
             assert app._exit_window_open is False
             assert session.turn_texts == ["first", "follow-up"]
-            assert any("second answer" in m.source for m in app.query(Markdown))
+            assert "second answer" in transcript(app)
 
     asyncio.run(scenario())
 
@@ -360,6 +367,7 @@ def test_ctrl_c_double_press_exits_idle_draft_running_and_modals(tmp_path: Path)
             assert app._input.draft_history[-1] == "precious draft"
             assert app._exit_window_open is True
             assert "再按一次 Ctrl+C 退出" in str(app.query_one("#status", Static).content)
+            assert "draft cleared - up recalls it." in transcript(app)
             # Pressing up cancels the exit window and recalls the draft
             await pilot.press("up")
             await pilot.pause()
@@ -677,8 +685,9 @@ def test_failed_turn_pauses_queue_until_explicit_continue(tmp_path: Path) -> Non
             # the failure paused the queue instead of running the follow-up
             assert app.queue_paused is True
             assert app.queued_messages == ("after failure",)
-            errors = static_texts(app, ".error")
-            assert any("error[model_auth_failed]" in text for text in errors)
+            text = transcript(app)
+            assert "error[model_auth_failed]" in text
+            assert "Check the key." in text
             # submitting a draft (or empty enter) resumes explicitly, in order
             box.text = ""
             await pilot.pause()
@@ -859,9 +868,8 @@ def test_slash_menu_filters_and_tab_completes(tmp_path: Path) -> None:
             await pilot.pause()
             assert not screen_query(app, "#help-screen")
             assert box.text == ""
-            assert not any(
-                isinstance(m, Markdown) and m.source for m in app.query(Markdown)
-            ) or not any(m.source.strip() for m in app.query(Markdown))
+            # no turn was started by the command round trip
+            assert "❯" not in transcript(app)
 
     asyncio.run(scenario())
 
@@ -895,7 +903,6 @@ def test_slash_menu_scrolls_through_all_commands(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
-
 def test_unknown_slash_stays_local_with_hint_and_kept_draft(tmp_path: Path) -> None:
     first, second = make_grouped_entries(tmp_path)
     session = FakeTuiSession(first, [[TurnFinished("answer", ())]])
@@ -910,8 +917,8 @@ def test_unknown_slash_stays_local_with_hint_and_kept_draft(tmp_path: Path) -> N
             await type_text(pilot, "/frobnicate now")
             await pilot.press("enter")
             await pilot.pause()
-            errors = static_texts(app, ".error")
-            assert any("unknown command" in text for text in errors)
+            text = transcript(app)
+            assert "unknown command" in text
             assert session.turn_texts == []  # no model call
             assert box.text == "/frobnicate now"  # draft kept
             # the documented literal send: leading backslash strips to plain text
@@ -922,7 +929,6 @@ def test_unknown_slash_stays_local_with_hint_and_kept_draft(tmp_path: Path) -> N
             assert session.turn_texts == ["/frobnicate now"]
 
     asyncio.run(scenario())
-
 
 
 def test_multiline_slash_draft_is_sent_as_body(tmp_path: Path) -> None:
@@ -944,7 +950,6 @@ def test_multiline_slash_draft_is_sent_as_body(tmp_path: Path) -> None:
             assert session.turn_texts == ["/looks like a command\nbut spans lines"]
 
     asyncio.run(scenario())
-
 
 
 def test_slash_help_lists_commands_from_single_table(tmp_path: Path) -> None:
@@ -974,6 +979,10 @@ def test_slash_help_lists_commands_from_single_table(tmp_path: Path) -> None:
                 assert cmd["usage"] in joined
             assert "shift+enter" in joined
             assert "ctrl+j" not in joined
+            # the removed gestures no longer appear in the help
+            assert "shift+tab" not in joined
+            assert "finished turns" not in joined
+            assert "scroll transcript" not in joined
             assert "stop" not in joined.lower().split("esc", 1)[1].splitlines()[0]
             await pilot.press("escape")
             await pilot.pause()
@@ -981,7 +990,6 @@ def test_slash_help_lists_commands_from_single_table(tmp_path: Path) -> None:
             assert box.has_focus
 
     asyncio.run(scenario())
-
 
 
 def test_question_mark_opens_help_only_on_empty_draft(tmp_path: Path) -> None:
@@ -1022,8 +1030,7 @@ def test_question_mark_opens_help_only_on_empty_draft(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
-
-def test_clear_resets_conversation_and_model_context(tmp_path: Path) -> None:
+def test_clear_resets_model_context_and_prints_divider(tmp_path: Path) -> None:
     first, second = make_grouped_entries(tmp_path)
 
     class Pool:
@@ -1059,25 +1066,21 @@ def test_clear_resets_conversation_and_model_context(tmp_path: Path) -> None:
             old_session = app.session
             await type_text(pilot, "hello")
             await press_enter_and_finish(app, pilot)
-            # one turn block holding the user message, answer and note
-            assert len(app._conversation.children) == 1
-            assert len(app._conversation.children[0].children) > 1
+            assert "❯ hello" in transcript(app)
+            assert "before clear" in transcript(app)
             await type_text(pilot, "/clear")
             await pilot.press("enter")
             await pilot.pause()
-            conv = app.query_one("#conversation")
-            assert len(conv.children) == 1  # only the cleared note remains
+            # the scrollback cannot be erased: a divider marks the reset
+            assert "conversation cleared · model context reset" in transcript(app)
             assert app.session is not old_session
             assert old_session.turn_texts == ["hello"]
-            notes = static_texts(app, ".note")
-            assert any("cleared" in text for text in notes)
             # the next turn hits the fresh session (empty protocol history)
             await type_text(pilot, "next")
             await press_enter_and_finish(app, pilot)
             assert pool.created[-1].turn_texts == ["next"]
 
     asyncio.run(scenario())
-
 
 
 def test_clear_and_model_refused_while_running(tmp_path: Path) -> None:
@@ -1097,8 +1100,7 @@ def test_clear_and_model_refused_while_running(tmp_path: Path) -> None:
             await type_text(pilot, "/clear")
             await pilot.press("enter")
             await pilot.pause()
-            notes = static_texts(app, ".note")
-            assert any("Stop the turn (ctrl+c)" in text for text in notes)
+            assert "Stop the turn (ctrl+c)" in transcript(app)
             assert box.text == "/clear"  # the draft stays
             box.text = ""
             await pilot.pause()
@@ -1113,8 +1115,7 @@ def test_clear_and_model_refused_while_running(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
-
-def test_narrow_terminal_keeps_core_layout_usable(tmp_path: Path) -> None:
+def test_narrow_terminal_keeps_region_usable(tmp_path: Path) -> None:
     first, second = make_entries(tmp_path)
     long_ws = (
         tmp_path
@@ -1134,37 +1135,29 @@ def test_narrow_terminal_keeps_core_layout_usable(tmp_path: Path) -> None:
     async def scenario() -> None:
         async with app.run_test(size=(60, 18)) as pilot:
             await pilot.pause()
-            conv = app.query_one("#conversation")
             box = app.query_one("#input", TextArea)
             status = app.query_one("#status", Static)
-            header = app.query_one("#header", Static)
-            ws_bar = app.query_one("#workspace-bar")
-            ws_path = app.query_one("#workspace-path", Static)
-            footer = app.query_one("Footer")
-            # every core region is present, visible and the input is focused
-            assert conv.region.height > 0
-            assert box.region.height >= 2
-            assert status.region.height >= 1
-            assert header.region.height >= 1
-            assert ws_bar.region.height >= 1
-            assert footer.region.height >= 1
+            workspace_label = app.query_one("#workspace", Static)
+            status_model = app.query_one("#status-model", Static)
+            # every region row is present, visible and the input is focused
+            assert box.region.height >= 1
+            assert status.region.height == 1
+            assert status_model.region.height == 1
+            assert workspace_label.region.height == 1
             assert box.has_focus
-            # long absolute workspace path wraps and remains readable across strips
+            # the long absolute workspace path truncates on one row (never wraps)
             resolved_str = str(long_ws.resolve())
-            assert resolved_str in str(ws_path.content)
-            rendered = "".join(
-                strip.text.strip() for strip in app.screen._compositor.render_strips()[:6]
-            )
-            assert resolved_str in rendered
-            assert "subproject-gamma" in rendered
+            banner_head = "".join(transcript_lines(app)[:6]).replace("\n", "").replace(" ", "")
+            assert resolved_str in banner_head  # full path in the banner
+            assert str(workspace_label.content).startswith("cwd /priv")
+            assert str(workspace_label.content).endswith("…")
             # a long model id must not push the input off screen
             long_entry = second if len(second.id) > len(first.id) else first
             app._switch_entry(long_entry, None)
             await pilot.pause()
-            assert app.query_one("#input", TextArea).region.height >= 2
+            assert app.query_one("#input", TextArea).region.height >= 1
 
     asyncio.run(scenario())
-
 
 
 def test_queue_handoff_ignores_stale_continuation_and_preserves_fifo(tmp_path: Path) -> None:

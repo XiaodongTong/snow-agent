@@ -156,7 +156,11 @@ class ProviderSetupApp(App[None]):
 
 
 class ProviderSetupScreen(ModalScreen[Path | None]):
-    """The guided setup pushed as a modal over the chat (``/connect``).
+    """The guided setup pushed as a bounded inline modal over the chat.
+
+    The inline chat has no full-screen layer: this modal is a fixed-height
+    (18 rows) region-wide popup whose ``#setup`` body scrolls internally
+    without a visible scrollbar, capped by the terminal height as usual.
 
     Dismisses with the saved models.yaml path, or ``None`` when the user
     quits (two ctrl+c presses) or backs out after an error: in both
@@ -170,7 +174,16 @@ class ProviderSetupScreen(ModalScreen[Path | None]):
     CSS = (
         """
     ProviderSetupScreen {
+        height: 18;
+        width: 100%;
+        border: none;
+        padding: 0;
         background: $surface;
+        scrollbar-size: 0 0;
+    }
+    ProviderSetupScreen #setup {
+        padding: 0 1;
+        scrollbar-size: 0 0;
     }
     """
         + _setup_flow_css("ProviderSetupScreen")
@@ -201,7 +214,6 @@ class ProviderSetupScreen(ModalScreen[Path | None]):
 
     def compose(self) -> ComposeResult:
         yield self._flow
-        yield Footer()
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "wizard_back":

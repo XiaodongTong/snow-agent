@@ -1,12 +1,18 @@
-"""Terminal parsing, IME bursts and chat input event handling."""
+"""Terminal parsing, IME bursts, chat input events and the inline driver."""
 
 from __future__ import annotations
 
 import asyncio
+import io
+import os
+import pty
+import sys
+import threading
 from pathlib import Path
 from typing import Any
 
 from textual import events
+from textual.drivers.linux_inline_driver import LinuxInlineDriver
 from textual.widgets import TextArea
 
 from _agent_tui_harness import (
@@ -19,7 +25,13 @@ from snow_agent.core.agent_loop import (
     TurnFinished,
 )
 from snow_agent.entrypoints import tui
-from snow_agent.entrypoints.agent_tui.terminal import ImeAwareXTermParser, _filter_ime_burst_events
+from snow_agent.entrypoints.agent_tui.terminal import (
+    EofAwareLinuxInlineDriver,
+    ImeAwareXTermParser,
+    _DeadTerminalQuiet,
+    _filter_ime_burst_events,
+    _run_eof_aware_input_thread,
+)
 
 
 def test_launch_non_tty_returns_1_with_error(capsys) -> None:
@@ -137,3 +149,117 @@ def test_chat_input_defensively_inserts_printable_enter_event(tmp_path: Path) ->
 
     asyncio.run(scenario())
 
+
+
+class _ExitAppProbe:
+    """Stand-in for the app side of the driver: records exit() calls."""
+
+    def __init__(self) -> None:
+        self.exited = threading.Event()
+
+    def exit(self, *_args: Any, **_kwargs: Any) -> None:
+        self.exited.set()
+
+
+class _DriverProbe:
+    """Duck-typed driver carrying only what the shared input loop needs."""
+
+    def __init__(self, fileno: int) -> None:
+        self.fileno = fileno
+        self.exit_event = threading.Event()
+        self._debug = False
+        self._app = _ExitAppProbe()
+        self.cursor_origin: tuple[int, int] | None = None
+        self.events: list[Any] = []
+
+    def process_message(self, event: Any) -> None:
+        self.events.append(event)
+
+
+def _wait_for_events(probe: _DriverProbe, count: int, timeout: float = 3.0) -> None:
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if len(probe.events) >= count:
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"only {len(probe.events)} events arrived; want {count}")
+
+
+def test_inline_driver_eof_exits_promptly_after_ime_burst_and_enter() -> None:
+    """The shared inline input loop: burst-filtered Enter, standalone Enter,
+    then a closed pty master ends the loop (no 100% CPU spin)."""
+    import termios
+    import tty
+
+    master, slave = pty.openpty()
+    # mirror the driver's start_application_mode termios patch: without it the
+    # pty line discipline would translate CR to LF and mask the burst case
+    attrs = termios.tcgetattr(slave)
+    attrs[tty.IFLAG] &= ~(termios.ICRNL | termios.INLCR | termios.IGNCR)
+    attrs[tty.LFLAG] &= ~(termios.ECHO | termios.ICANON | termios.IEXTEN)
+    attrs[tty.CC][termios.VMIN] = 1
+    termios.tcsetattr(slave, termios.TCSANOW, attrs)
+
+    probe = _DriverProbe(slave)
+    worker = threading.Thread(
+        target=_run_eof_aware_input_thread,
+        args=(probe,),
+        kwargs={"track_cursor_origin": True},
+    )
+    worker.start()
+    try:
+        # same-read IME commit + leaked CR: text lands, the trailing enter does not
+        os.write(master, "你好\r".encode())
+        _wait_for_events(probe, 2)
+        assert [ev.character for ev in probe.events] == ["你", "好"]
+        assert all(ev.key != "enter" for ev in probe.events)
+        # a subsequent standalone Enter read submits immediately
+        os.write(master, b"\r")
+        _wait_for_events(probe, 3, timeout=5.0)
+        assert probe.events[-1].key == "enter"
+    finally:
+        os.close(master)
+    worker.join(timeout=5.0)
+    assert not worker.is_alive(), "the inline input loop spun after stdin EOF"
+    assert probe.exit_event.is_set()
+    assert probe._app.exited.is_set()
+    os.close(slave)
+
+
+def test_inline_driver_writes_to_stdout_and_keeps_upstream_sequences() -> None:
+    """Inline output shares stdout with the transcript; upstream start/write
+    paths are kept verbatim (Kitty push stays flag 1, no alternate screen)."""
+    # the inline driver is still an upstream LinuxInlineDriver; the only
+    # local layer is the dead-terminal guard that drops output after stdin EOF
+    assert issubclass(EofAwareLinuxInlineDriver, LinuxInlineDriver)
+    assert EofAwareLinuxInlineDriver.__mro__[1] is _DeadTerminalQuiet
+    # the inline start mode hard-codes the Kitty flag-1 push and never opens
+    # the alternate screen; we must not intercept or replace it
+    assert (
+        EofAwareLinuxInlineDriver.start_application_mode
+        is LinuxInlineDriver.start_application_mode
+    )
+
+    async def build() -> EofAwareLinuxInlineDriver:
+        return EofAwareLinuxInlineDriver(object(), mouse=False)
+
+    driver = asyncio.run(build())
+    assert driver._file is sys.__stdout__
+    # mouse=False (as App.run(mouse=False) passes it): no mouse tracking sequences
+    buffer = io.StringIO()
+    driver._file = buffer
+    driver._enable_mouse_support()
+    driver._disable_mouse_support()
+    assert buffer.getvalue() == ""
+    # while the terminal is alive the write path passes data through verbatim
+    driver.write("plain text")
+    driver.flush()
+    assert buffer.getvalue() == "plain text"
+    # once the input loop observed EOF, writes and flushes are dropped
+    # instead of raising EIO out of the shutdown path
+    driver._note_terminal_dead()
+    driver.write("more")
+    driver.flush()
+    assert buffer.getvalue() == "plain text"

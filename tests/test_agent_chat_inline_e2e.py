@@ -1,0 +1,561 @@
+"""Inline chat TUI over a real pseudo-terminal and a real terminal emulator.
+
+The inline TUI prints the conversation into the terminal's normal buffer so
+the terminal's own scrollback owns the history; only a small live region
+belongs to the app. Pilot tests cannot see terminal bytes, so this module
+drives ``python -m snow_agent agent chat`` as a real process and asserts the
+raw byte stream itself - no alternate screen, no mouse tracking, transcript
+order for a streamed turn with a real tool call, toggle and clear notes,
+the inline model popup, clean exit sequences and EOF disconnect - plus, via
+a private tmux server, the user-visible scrollback contract: shell lines
+printed before the chat stay above the banner, earlier turns stay
+recoverable from scrollback after they scrolled off the visible pane, the
+live region keeps the last rows, and the shell prompt follows the last
+transcript line after exit.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from test_agent_first_run_e2e import (
+    LocalEndpoints,
+    PtyCli,
+    _chat_env,
+    _press,
+    _sse_delta,
+)
+
+pytestmark = [
+    pytest.mark.e2e,
+    pytest.mark.skipif(os.name != "posix", reason="the PTY harness is POSIX-only"),
+]
+
+#: CSI/OSC/charset escapes incl. intermediates (``>1u``, ``?2026$p``, ``6n``).
+_ANSI_BYTES_RE = re.compile(
+    rb"\x1b\[[0-9;:<=>?!\"'$ ]*[a-zA-Z@`^]"
+    rb"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    rb"|\x1b[()][0-9A-Za-z]"
+    rb"|\x1b[=>]"
+)
+
+_CTRL_C = "\x03"
+_CTRL_O = "\x0f"
+_CTRL_T = "\x14"
+_ESC = "\x1b"
+
+#: The fixed hints text of the context row: every base region frame ends with it.
+_CONTEXT_HINTS = "? help · ctrl+r history · ctrl+o tool detail · ctrl+t final-only"
+
+_EXIT_TAIL_SEQUENCES = (
+    b"\x1b[?2004l",  # bracketed paste off
+    b"\x1b[<u",  # Kitty keyboard protocol pop
+    b"\x1b[?25h",  # cursor shown
+    b"\x1b[?1004l",  # focus events off
+)
+
+#: Sequences the inline stream must never emit: no alternate screen, no
+#: mouse tracking (the wheel must scroll the terminal itself), no Kitty
+#: REPORT_ALL_KEYS push, no full-screen clear or cursor home.
+_FORBIDDEN_SEQUENCES = (
+    b"\x1b[?1049h",
+    b"\x1b[?1049l",
+    b"\x1b[?1000h",
+    b"\x1b[?1002h",
+    b"\x1b[?1003h",
+    b"\x1b[?1006h",
+    b"\x1b[?1015h",
+    b"\x1b[>25u",
+    b"\x1b[2J",
+    b"\x1b[H",
+)
+
+_TOOL_DETAIL_NOTE = "tool detail on: tool rows print their arguments and result summary."
+_FINAL_ONLY_NOTE = "final-only on: later turns print only answers, errors and created files."
+_FINAL_ONLY_OFF_NOTE = "final-only off."
+_CLEAR_DIVIDER = "── conversation cleared · model context reset"
+_EXIT_PROMPT = "再按一次 Ctrl+C 退出"
+_MODEL_PICKER_TITLE = "Select model"
+_MODEL_PICKER_HINT = "↑/↓ select · enter confirm · esc cancel"
+
+#: One scripted first turn: reasoning deltas, a real Write tool call, then a
+#: Markdown answer with a fenced code block; later turns echo the user text.
+_TURN_MESSAGE = "write a file then summarize"
+_TURN_ORDER_MARKERS = (
+    "❯ " + _TURN_MESSAGE,
+    "thinking line one.",
+    "→ Write ok",
+    "Here is the summary.",
+    "Key points",
+    "the workspace now holds one new file",
+    "print('inline e2e code')",
+    "files: answer.md",
+)
+
+
+class ScriptedTurnEndpoints(LocalEndpoints):
+    """Echo server whose first turn streams thinking, a tool call and Markdown."""
+
+    def chat_stream_chunks(self, body: dict) -> list[str]:
+        turn = len(self.chat_requests)
+        if turn == 1:
+            write_args = json.dumps(
+                {"path": "answer.md", "content": "created by the inline e2e turn"}
+            )
+            return [
+                _sse_delta({"reasoning_content": "thinking line one.\n"}),
+                _sse_delta({"reasoning_content": "thinking line two.\n"}),
+                _sse_delta(
+                    {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call-inline-e2e-1",
+                                "type": "function",
+                                "function": {"name": "Write", "arguments": write_args},
+                            }
+                        ]
+                    }
+                ),
+                _sse_delta({}, finish_reason="tool_calls"),
+                "data: [DONE]\n\n",
+            ]
+        if turn == 2:
+            texts = (
+                "Here is the summary.\n\n",
+                "## Key points\n\n",
+                "- the workspace now holds one new file\n\n",
+                "```python\n",
+                "print('inline e2e code')\n",
+                "```\n\n",
+                "All done.",
+            )
+            return [_sse_delta({"content": text}) for text in texts] + [
+                _sse_delta({}, finish_reason="stop"),
+                "data: [DONE]\n\n",
+            ]
+        return super().chat_stream_chunks(body)
+
+
+def _plain(cli: PtyCli) -> str:
+    """The accumulated raw stream with escape sequences and CR stripped."""
+    raw = cli.raw_output()
+    stripped = _ANSI_BYTES_RE.sub(b"", raw).replace(b"\r", b"")
+    return stripped.decode("utf-8", "replace")
+
+
+def _assert_no_screen_takeover(raw: bytes) -> None:
+    """The stream never takes over the screen and pushes Kitty flag 1 once."""
+    for forbidden in _FORBIDDEN_SEQUENCES:
+        assert forbidden not in raw, f"raw stream contains {forbidden!r}"
+    kitty_pushes = raw.count(b"\x1b[>1u")
+    assert kitty_pushes == 1, f"expected exactly one Kitty CSI >1u push, got {kitty_pushes}"
+
+
+def _wait_plain(cli: PtyCli, needle: str, *, timeout: float = 30.0) -> str:
+    """Poll the raw stream until ``needle`` appears; returns the plain stream."""
+    deadline = time.monotonic() + timeout
+    plain = _plain(cli)
+    while time.monotonic() < deadline and cli.proc.poll() is None:
+        plain = _plain(cli)
+        if needle in plain:
+            return plain
+        time.sleep(0.1)
+    plain = _plain(cli)
+    assert needle in plain, f"{needle!r} never appeared in the stream; tail:\n{plain[-1500:]}"
+    return plain
+
+
+def _wait_plain_after(cli: PtyCli, needle: str, after: int, *, timeout: float = 15.0) -> int:
+    """First position of ``needle`` beyond ``after`` in the plain stream."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        position = _plain(cli).find(needle, after)
+        if position >= 0:
+            return position
+        time.sleep(0.1)
+    raise AssertionError(
+        f"{needle!r} not re-rendered beyond position {after} within {timeout}s"
+    )
+
+
+def _wait_chat_requests(endpoints: LocalEndpoints, count: int, *, timeout: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if len(endpoints.chat_requests) >= count:
+            return
+        time.sleep(0.1)
+    raise AssertionError(f"only {len(endpoints.chat_requests)} chat requests arrived; want {count}")
+
+
+def _submit(cli: PtyCli, text: str, *, gap: float = 0.4) -> None:
+    """Type a draft as one write, then send Enter as its own write.
+
+    Text and Enter arriving in one read are treated as an IME commit burst
+    and that Enter is dropped by design, so the two writes must be separate.
+    """
+    _press(cli, text, gap=gap)
+    _press(cli, "\r", gap=gap)
+
+
+def _assert_clean_exit_tail(raw: bytes) -> None:
+    _assert_no_screen_takeover(raw)
+    tail = raw[-500:]
+    for sequence in _EXIT_TAIL_SEQUENCES:
+        assert sequence in tail, f"exit tail misses {sequence!r}; got {tail!r}"
+
+
+def test_inline_startup_bytes_and_clean_exit(tmp_path: Path) -> None:
+    """Startup contract of the raw stream, then a clean /exit exit tail.
+
+    The banner and cwd line print before the first region frame; the stream
+    never enters the alternate screen, never enables mouse tracking, never
+    clears the normal buffer, pushes Kitty disambiguate flag 1 exactly once,
+    and quitting restores bracketed paste / Kitty / cursor / focus state.
+    """
+    endpoints = LocalEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
+    try:
+        cli.wait_for("ready")
+        raw = cli.raw_output()
+        _assert_no_screen_takeover(raw)
+        plain = _plain(cli)
+        banner_position = plain.find("snow-agent ")
+        cwd_position = plain.find("cwd ")
+        first_frame_position = plain.find(_CONTEXT_HINTS)
+        assert banner_position >= 0, "banner title missing from the stream"
+        assert cwd_position > banner_position, "cwd line must follow the banner title"
+        assert first_frame_position >= 0, "region hints missing from the stream"
+        assert cwd_position < first_frame_position, (
+            "the banner (title + cwd) must print before the first region frame"
+        )
+        assert "ready" in plain, "status row (state ready) missing"
+        # the banner cwd line hard-wraps at terminal width for long paths
+        unwrapped = plain.replace("\n", "")
+        assert f"cwd {workspace.resolve()}" in unwrapped, "resolved workspace missing"
+
+        _submit(cli, "/exit")
+        exit_code = cli.wait_exit(timeout=10)
+        assert exit_code == 0, f"/exit ended with {exit_code}"
+        _assert_clean_exit_tail(cli.raw_output())
+    finally:
+        cli.close()
+        endpoints.stop()
+
+
+def test_inline_streamed_turn_order_tool_call_and_files_note(tmp_path: Path) -> None:
+    """One real streamed turn in the raw stream, then the double-ctrl+c exit.
+
+    After the banner the stream must show, in order: the user block, the
+    thinking line, the tool row, the answer with its fenced code block and
+    the created-files note; a region frame with state ``ready`` renders after
+    the last answer line. The Write tool call really creates the file, and
+    the double Ctrl+C path exits cleanly with the same byte tail as /exit.
+    """
+    endpoints = ScriptedTurnEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
+    try:
+        cli.wait_for("ready")
+        banner_position = _plain(cli).find("cwd ")
+        _submit(cli, _TURN_MESSAGE)
+        _wait_chat_requests(endpoints, 2)
+        plain = _wait_plain(cli, "files: answer.md")
+        previous = banner_position
+        positions = []
+        for marker in _TURN_ORDER_MARKERS:
+            position = plain.find(marker, previous)
+            assert position >= 0, f"{marker!r} missing from the stream after the banner"
+            assert position > previous, f"{marker!r} printed out of order (before the prior line)"
+            positions.append(position)
+            previous = position
+        # a region frame with state ready re-renders below the final answer
+        ready_position = _wait_plain_after(cli, "ready", positions[-1])
+        assert ready_position > positions[-1]
+
+        assert (workspace / "answer.md").is_file()
+        assert (workspace / "answer.md").read_text(encoding="utf-8") == (
+            "created by the inline e2e turn"
+        )
+
+        # double Ctrl+C (idle, empty draft) exits with the same cleanup tail
+        _press(cli, _CTRL_C)
+        _wait_plain(cli, _EXIT_PROMPT)
+        assert cli.proc.poll() is None
+        _press(cli, _CTRL_C)
+        exit_code = cli.wait_exit(timeout=10)
+        assert exit_code == 0, f"double ctrl+c ended with {exit_code}"
+        _assert_clean_exit_tail(cli.raw_output())
+    finally:
+        cli.close()
+        endpoints.stop()
+
+
+def test_inline_toggle_notes_clear_divider_and_model_popup(tmp_path: Path) -> None:
+    """ctrl+o / ctrl+t notes, the /clear divider and the inline model popup.
+
+    Every note and the divider print into the scrollback followed by a
+    re-rendered base region frame; /model replaces the region rows with the
+    bounded 13-row picker (never a screen takeover), and escape shrinks the
+    region back to the base rows without any further picker frame.
+    """
+    endpoints = LocalEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
+    try:
+        cli.wait_for("ready")
+
+        # ctrl+o posts its note, then the region re-renders below it
+        _press(cli, _CTRL_O)
+        note_position = _wait_plain(cli, _TOOL_DETAIL_NOTE).find(_TOOL_DETAIL_NOTE)
+        _wait_plain_after(cli, _CONTEXT_HINTS, note_position)
+
+        # ctrl+t posts the final-only note; a second ctrl+t turns it off again
+        _press(cli, _CTRL_T)
+        _wait_plain(cli, _FINAL_ONLY_NOTE)
+        _press(cli, _CTRL_T)
+        _wait_plain(cli, _FINAL_ONLY_OFF_NOTE)
+
+        # /clear prints the divider line, followed by a re-rendered region
+        _submit(cli, "/clear")
+        divider_position = _wait_plain(cli, _CLEAR_DIVIDER).find(_CLEAR_DIVIDER)
+        _wait_plain_after(cli, _CONTEXT_HINTS, divider_position)
+
+        _assert_no_screen_takeover(cli.raw_output())
+
+        # /model opens the bounded inline popup: the 13-row picker frame
+        # replaces the base region rows while it is open
+        _submit(cli, "/model")
+        picker_position = _wait_plain(cli, _MODEL_PICKER_TITLE).find(_MODEL_PICKER_TITLE)
+        picker_hint_position = _plain(cli).find(_MODEL_PICKER_HINT, picker_position)
+        assert picker_hint_position > picker_position, "the picker frame rendered incompletely"
+        _assert_no_screen_takeover(cli.raw_output())
+
+        # escape closes the popup: the base region frame renders again and no
+        # further picker frame follows
+        _press(cli, _ESC)
+        settled = _plain(cli).rfind(_MODEL_PICKER_TITLE)
+        _wait_plain_after(cli, _CONTEXT_HINTS, settled)
+        time.sleep(1.0)
+        count_after_escape = _plain(cli).count(_MODEL_PICKER_TITLE)
+        time.sleep(1.0)
+        assert _plain(cli).count(_MODEL_PICKER_TITLE) == count_after_escape, (
+            "a picker frame rendered after escape: the popup did not close"
+        )
+        _assert_no_screen_takeover(cli.raw_output())
+    finally:
+        cli.close()
+        endpoints.stop()
+
+
+def test_pty_master_close_exits_inline_chat_when_idle(tmp_path: Path) -> None:
+    """Closing the PTY master while idle ends the process cleanly (exit 0)."""
+    endpoints = LocalEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
+    try:
+        cli.wait_for("ready")
+        assert cli.proc.poll() is None
+    finally:
+        cli.close_master()
+    exit_code = cli.wait_exit(timeout=10)
+    assert exit_code == 0, (
+        f"the inline chat did not exit cleanly after the master closed; exit={exit_code}"
+    )
+    cli.close()
+    endpoints.stop()
+
+
+def test_pty_master_close_exits_inline_chat_mid_turn(tmp_path: Path) -> None:
+    """Closing the PTY master while a turn is running also ends the process."""
+    endpoints = LocalEndpoints()
+    endpoints.first_token_delay = 2.5
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
+    try:
+        cli.wait_for("ready")
+        _submit(cli, "slow hello")
+        _wait_chat_requests(endpoints, 1)
+        cli.wait_for("thinking")
+        assert cli.proc.poll() is None
+    finally:
+        cli.close_master()
+    exit_code = cli.wait_exit(timeout=10)
+    assert exit_code == 0, f"the inline chat did not exit cleanly mid-turn; exit={exit_code}"
+    cli.close()
+    endpoints.stop()
+
+
+# ---- real terminal emulation: tmux scrollback contract --------------------------------
+
+
+_TMUX_SERVER = "snowe2e"
+
+#: Dummy shell output printed before the chat starts; it must stay above
+#: the banner and inside the terminal's own scrollback afterwards.
+_DUMMY_CMDS = (
+    "echo inline-e2e-dummy-one",
+    "echo inline-e2e-dummy-two",
+    "echo inline-e2e-dummy-3",
+)
+_DUMMY_NEEDLES = ("inline-e2e-dummy-one", "inline-e2e-dummy-two", "inline-e2e-dummy-3")
+_PROMPT = "e2e-prompt$"
+_TURN_COUNT = 9
+
+
+def _tmux(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["tmux", "-L", _TMUX_SERVER, *args],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=check,
+    )
+
+
+def _tmux_capture(*, history: int = 0) -> str:
+    args = ["capture-pane", "-t", "inline", "-p"]
+    if history:
+        args += ["-S", f"-{history}"]
+    return _tmux(*args).stdout
+
+
+def _tmux_wait_pane(needle: str, *, history: int = 0, timeout: float = 25.0) -> str:
+    deadline = time.monotonic() + timeout
+    pane = ""
+    while time.monotonic() < deadline:
+        pane = _tmux_capture(history=history)
+        if needle in pane:
+            return pane
+        time.sleep(0.2)
+    raise AssertionError(
+        f"{needle!r} not in the tmux pane within {timeout}s; pane:\n{pane[-2000:]}"
+    )
+
+
+def _tmux_type(text: str, *, pause: float = 0.35) -> None:
+    _tmux("send-keys", "-t", "inline", "-l", text)
+    time.sleep(pause)
+
+
+def _tmux_key(key: str, *, pause: float = 0.35) -> None:
+    _tmux("send-keys", "-t", "inline", key)
+    time.sleep(pause)
+
+
+def _visible_lines(pane: str) -> list[str]:
+    return [line for line in pane.splitlines() if line.strip()]
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not on PATH")
+def test_tmux_scrollback_shares_terminal_history(tmp_path: Path) -> None:
+    """The core requirement, inside a real terminal emulator.
+
+    Shell lines printed before the chat stay above the banner; after enough
+    turns to exceed one screen, the first turn is recoverable only from the
+    terminal's own scrollback; the live region keeps the last rows while the
+    app runs; and after /exit the shell prompt follows the last transcript
+    line with the region erased. The server socket is private and killed in
+    the finally block.
+    """
+    endpoints = LocalEndpoints()
+    _tmux("kill-server", check=False)
+    try:
+        _tmux(
+            "new-session",
+            "-d",
+            "-x",
+            "110",
+            "-y",
+            "28",
+            "-s",
+            "inline",
+            f"exec env PS1='{_PROMPT}' /bin/sh -i",
+        )
+        for line in _DUMMY_CMDS:
+            _tmux_type(line, pause=0.3)
+            _tmux_key("Enter", pause=0.5)
+
+        config_dir = tmp_path / "config"
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        _chat_env(config_dir, endpoints)  # writes models.yaml + key file only
+        launch = (
+            "env -u http_proxy -u https_proxy -u all_proxy"
+            f" SNOW_AGENT_CONFIG_DIR={config_dir} NO_PROXY=127.0.0.1,localhost"
+            f" {sys.executable} -m snow_agent agent chat"
+        )
+        _tmux_type(f"cd {workspace} && {launch}", pause=0.5)
+        _tmux_key("Enter", pause=1.0)
+        _tmux_wait_pane("ready")
+
+        # the dummy shell lines are still above the banner in the pane buffer
+        full = _tmux_capture(history=500)
+        banner_position = full.find("snow-agent ")
+        assert banner_position >= 0, f"banner missing from the pane:\n{full}"
+        for needle in _DUMMY_NEEDLES:
+            position = full.find(needle)
+            assert 0 <= position < banner_position, (
+                f"{needle!r} must stay above the banner in the terminal buffer"
+            )
+
+        # several turns; each reply is echoed and lands in the pane buffer
+        for index in range(1, _TURN_COUNT + 1):
+            message = f"snow turn {index} please"
+            _tmux_type(message)
+            _tmux_key("Enter")
+            _tmux_wait_pane(f"echo: {message} (done)", history=500, timeout=20)
+
+        # the first turn scrolled off the visible pane but stays in scrollback
+        visible = _tmux_capture()
+        full = _tmux_capture(history=2000)
+        assert "snow turn 1 please" not in visible, "the first turn is stuck on the visible pane"
+        assert "snow turn 1 please" in full
+        assert "echo: snow turn 1 please (done)" in full
+        for needle in _DUMMY_NEEDLES:
+            assert needle in full, f"{needle!r} fell out of the terminal buffer entirely"
+
+        # the live region occupies the last rows: input, status, context row
+        lines = _visible_lines(visible)
+        assert lines[-1].startswith("cwd "), f"context row not last: {lines[-3:]!r}"
+        assert _CONTEXT_HINTS in lines[-1]
+        assert lines[-2].strip().startswith("ready"), f"status row not above: {lines[-3:]!r}"
+        assert "Message Snow" in lines[-3], f"input row missing: {lines[-3:]!r}"
+
+        # /exit returns to the shell; the prompt follows the last transcript line
+        _tmux_type("/exit")
+        _tmux_key("Enter")
+        _tmux_wait_pane(_PROMPT, timeout=15)
+        visible = _tmux_capture()
+        full = _tmux_capture(history=2000)
+        assert "ready" not in visible, "the live region survived the exit"
+        last_reply_position = full.rfind(f"echo: snow turn {_TURN_COUNT} please (done)")
+        prompt_position = full.rfind(_PROMPT)
+        assert 0 < last_reply_position < prompt_position, (
+            "the shell prompt must follow the last transcript line after exit"
+        )
+    finally:
+        subprocess.run(
+            ["tmux", "-L", _TMUX_SERVER, "kill-server"], capture_output=True, timeout=30
+        )
+        endpoints.stop()

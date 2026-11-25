@@ -22,7 +22,6 @@ _THINKING_CANCEL = object()
 _MODAL_SHARED_CSS = """
 .picker-header {
     height: auto;
-    margin-bottom: 1;
 }
 .picker-title {
     width: 1fr;
@@ -46,6 +45,18 @@ _MODAL_SHARED_CSS = """
 }
 """
 
+#: Bounded inline popup frame: fills the region width, no screen chrome, and
+#: no visible scrollbars anywhere (content scrolls internally when needed).
+#: Declaration block only - each rule interpolates it inside its own braces.
+_MODAL_INLINE_FRAME_CSS = """\
+    width: 100%;
+    border: none;
+    padding: 0;
+    overflow: hidden;
+    scrollbar-size: 0 0;
+    background: $surface;
+"""
+
 
 class ModelPickerScreen(ModalScreen[Any]):
     """Searchable modal model selection, grouped by provider.
@@ -62,14 +73,15 @@ class ModelPickerScreen(ModalScreen[Any]):
     ModelPickerScreen {
         align: center middle;
         background: $background 65%;
+        scrollbar-size: 0 0;
     }
     #model-picker {
-        width: 72;
-        max-width: 94%;
-        max-height: 86%;
-        border: round $accent;
-        background: $surface;
-        padding: 1 2;
+    """
+        + _MODAL_INLINE_FRAME_CSS
+        + """\
+        height: 13;
+        border-top: solid $accent;
+        padding: 0 1;
     }
     #picker-search {
         border: none;
@@ -84,10 +96,10 @@ class ModelPickerScreen(ModalScreen[Any]):
     #model-picker OptionList {
         height: 1fr;
         min-height: 4;
-        max-height: 16;
         border: none;
         background: $panel 40%;
         margin-top: 1;
+        scrollbar-size: 0 0;
     }
     #model-picker OptionList > .option-list--option-highlighted {
         color: $block-cursor-foreground;
@@ -290,21 +302,23 @@ class ThinkingPickerScreen(ModalScreen[Any]):
     ThinkingPickerScreen {
         align: center middle;
         background: $background 65%;
+        scrollbar-size: 0 0;
     }
     #thinking-picker {
-        width: 52;
-        max-width: 94%;
-        max-height: 84%;
+    """
+        + _MODAL_INLINE_FRAME_CSS
+        + """\
         height: auto;
-        border: round $accent;
-        background: $surface;
-        padding: 1 2;
+        max-height: 16;
+        border-top: solid $accent;
+        padding: 0 1;
     }
     #thinking-picker OptionList {
         height: auto;
-        max-height: 12;
+        max-height: 8;
         border: none;
         background: $panel 40%;
+        scrollbar-size: 0 0;
     }
     #thinking-picker OptionList > .option-list--option-highlighted {
         color: $block-cursor-foreground;
@@ -397,14 +411,15 @@ class HistorySearchScreen(ModalScreen[str | None]):
     HistorySearchScreen {
         align: center middle;
         background: $background 65%;
+        scrollbar-size: 0 0;
     }
     #history-search {
-        width: 72;
-        max-width: 94%;
-        max-height: 86%;
-        border: round $accent;
-        background: $surface;
-        padding: 1 2;
+    """
+        + _MODAL_INLINE_FRAME_CSS
+        + """\
+        height: 12;
+        border-top: solid $accent;
+        padding: 0 1;
     }
     #history-query {
         border: none;
@@ -419,10 +434,10 @@ class HistorySearchScreen(ModalScreen[str | None]):
     #history-search OptionList {
         height: 1fr;
         min-height: 4;
-        max-height: 14;
         border: none;
         background: $panel 40%;
         margin-top: 1;
+        scrollbar-size: 0 0;
     }
     #history-search OptionList > .option-list--option-highlighted {
         color: $block-cursor-foreground;
@@ -555,17 +570,19 @@ class HelpScreen(ModalScreen[None]):
     HelpScreen {
         align: center middle;
         background: $background 65%;
+        scrollbar-size: 0 0;
     }
     #help-screen {
-        width: 76;
-        max-width: 94%;
-        max-height: 88%;
-        border: round $accent;
-        background: $surface;
-        padding: 1 2;
+    """
+        + _MODAL_INLINE_FRAME_CSS
+        + """\
+        height: 16;
+        border-top: solid $accent;
+        padding: 0 1;
     }
     #help-scroll {
         height: 1fr;
+        scrollbar-size: 0 0;
     }
     .help-section {
         margin-top: 1;

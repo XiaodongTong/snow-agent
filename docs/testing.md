@@ -7,7 +7,7 @@
 | 改动范围 | 必跑命令 |
 | --- | --- |
 | 常规改动（CLI 文本/help、docs、Skill、models/provider、store/archive、单测模块） | 默认 `pytest` + 对应模块测试；**不要无故跑全量 `e2e_delegation`** |
-| 内置 Agent TUI / 首跑向导 / 输入法与终端字节 | 默认 `pytest`（已包含 `tests/test_agent_first_run_e2e.py`） |
+| 内置 Agent TUI（含内联聊天）/ 首跑向导 / 输入法与终端字节 | 默认 `pytest`（已包含 `tests/test_agent_first_run_e2e.py` 与 `tests/test_agent_chat_inline_e2e.py`） |
 | 跨设备配对 / HTTP RPC 转发 | 默认 `pytest`（已包含 `tests/test_pairing*.py` 与 `tests/test_transport_rpc.py`） |
 | 单一外部 Agent Adapter（如 `zcode`） | 默认 `pytest` + `pytest -m "" tests/test_delegation_loop_<agent>.py` |
 | 共享委派运行时（`daemon`、`worker`、`delegation`、`task_contract`、`task_git`）或发版前 | 全量 `pytest -m ""`（或仅重矩阵 `pytest -m e2e_delegation`） |
@@ -21,23 +21,24 @@
 ## 分层
 
 - **单元测试**：按模块断言内部契约，外部边界（网络、SDK、时间）在注入点替换，全套离线运行。
-- **TUI 组件测试**中，`test_agent_tui.py` 覆盖编辑、命令、会话队列和退出。`test_agent_tui_conversation.py` 覆盖流式呈现、滚动、折叠、错误常驻以及 Markdown 段落脱离后的点击与正常拖选。`test_agent_tui_model_picker.py` 覆盖模型/思考模态。`test_agent_tui_provider_setup.py` 覆盖首跑和聊天内向导。`test_agent_tui_terminal.py` 覆盖解析器、IME 同批事件和非 TTY 入口。共享夹具用 Textual pilot 驱动界面，并注入产生真实 Agent 事件的 fake session、目录与保存协作者。慢流、队列交接和保存测试可以用受控事件或回调驱动。
+- **TUI 组件测试**中，`test_agent_tui.py` 覆盖草稿编辑、斜杠菜单、会话队列、退出手势以及横幅、状态行与工作区标签。`test_agent_tui_transcript.py` 以纯单元方式覆盖 `TranscriptWriter`：整行换行结尾的块、块间空行策略、Markdown 单元与围栏/表格缓冲、工具详情字节裁剪、调色板 SGR、final-only / tool-detail 只作用于后续输出。`test_agent_tui_conversation.py` 覆盖脚本化轮次的转录顺序、错误与取消块、视图开关、pageup/pagedown/ctrl+end 只移动草稿光标不产生打印、命令说明行与 `/clear` 分隔线。`test_agent_tui_model_picker.py` 覆盖模型/思考模态。`test_agent_tui_provider_setup.py` 覆盖首跑和聊天内向导。`test_agent_tui_terminal.py` 覆盖解析器、IME 同批事件、内联驱动的 stdout 输出与 EOF 退出、非 TTY 入口。无头组件测试的转录断言读取内存中的 `app.transcript_text`（剥除 SGR 后比较），不再经过控件树。共享夹具用 Textual pilot 驱动界面，并注入产生真实 Agent 事件的 fake session、目录与保存协作者。慢流、队列交接和保存测试可以用受控事件或回调驱动。
 - **内置 Agent Skills 与能力工具**（`tests/test_agent_skills.py`）覆盖三层发现与同名覆盖优先级、损坏 skill 安全跳过与 `agent_skill_scan` 诊断、按需加载（含内置 `snow` 模板动态渲染与配套文件读取）、SkillCreate 项目/全局落盘与即刻可发现、Skill / SkillCreate / Snow 工具信封与参数校验（Snow 经 monkeypatch 服务层验证全部操作映射与错误透传）、session primer 随请求携带与失败轮保留、loop 内线程执行 SkillCreate/Snow 的真实轮次、`agent run` 与 TUI `/skills` 的入口接线。
-- **交互式链路回归**（`tests/test_agent_first_run_e2e.py`，标记 `e2e`）：组合真实链路——真实进程、真实协作者，只在最外圈替换网络端点。三层各自通过不能保证组合成立；首跑目录不可达硬阻塞曾同时通过全部单元与组件测试，该层即为堵住此类缺口而设。
+- **交互式链路回归**（`tests/test_agent_first_run_e2e.py` 与 `tests/test_agent_chat_inline_e2e.py`，标记 `e2e`）：组合真实链路——真实进程、真实协作者，只在最外圈替换网络端点。三层各自通过不能保证组合成立；首跑目录不可达硬阻塞曾同时通过全部单元与组件测试，该层即为堵住此类缺口而设。
 - **委派运行时与多目标适配回归**（`tests/test_delegation_loop*.py`、`tests/test_delegation_recovery.py`，标记 `e2e` + `e2e_delegation`）：真实 daemon + Worker + SQLite + Git + 脚本化假 Agent。共享运行时不变量由 `test_delegation_loop.py`（Codex）、`test_delegation_recovery.py` 与代表性 JSONL 目标 `test_delegation_loop_opencode.py` 完整覆盖；`test_delegation_loop_zcode.py` 额外覆盖信封式会话差异；其余目标（`claude_code` / `cursor` / `antigravity`）专注各自的 Adapter 启动参数、会话续接、失败/取消杀进程组、崩溃接管与 `free` 契约，避免把公共内核重复演习六遍。
 
 ## 交互式链路回归的契约
 
 覆盖 `agent` 交互式工具的真实使用链路,入口到出口:
 
-1. **首跑全链路**:TTY 判定 → 首跑向导启动 → 目录加载(真实 `load_catalog`)→ 供应商列表(搜索框直接 `↑`/`↓` 选定、首屏不显示 `esc Back`)→ 拆分凭据两步(Step 1/2 目录预填 base URL → Step 2/2 遮罩 API key)→ 端点模型发现(真实 `discover_models`)→ 模型列表单次 Enter 直接保存 models.yaml(真实 `save_provider`)→ 重载配置进入会话画面并持续展示解析后的绝对工作区路径;并断言磁盘上 models.yaml 的内容与目录元数据(reasoning 选项)贯通。另有一条断言第一方供应商(目录记录不带 `api`)出现在列表中,选中后 base URL 预填随包端点,并在提交密钥前停止。
+1. **首跑全链路**:TTY 判定 → 首跑向导启动 → 目录加载(真实 `load_catalog`)→ 供应商列表(搜索框直接 `↑`/`↓` 选定、首屏不显示 `esc Back`)→ 拆分凭据两步(Step 1/2 目录预填 base URL → Step 2/2 遮罩 API key)→ 端点模型发现(真实 `discover_models`)→ 模型列表单次 Enter 直接保存 models.yaml(真实 `save_provider`)→ 重载配置进入内联聊天画面,横幅与上下文行展示解析后的绝对工作区路径;并断言磁盘上 models.yaml 的内容与目录元数据(reasoning 选项)贯通。另有一条断言第一方供应商(目录记录不带 `api`)出现在列表中,选中后 base URL 预填随包端点,并在提交密钥前停止。
 2. **目录不可达错误路径**:错误码与 Retry 按钮真实上屏、向导存活,Retry 后恢复到供应商列表。
 3. **非 TTY 边界**:真实进程无 TTY 时输出结构化错误并退出,不挂起。
-4. **终端断开退出**:父进程关闭伪终端 master(不发任何信号)后,首跑向导与聊天画面进程都必须在数秒内自行退出;子进程以独立会话运行、无控制终端,及时退出即证明 TUI 主动停止对失效描述符的轮询,而非遗留 100% CPU 孤儿。
+4. **终端断开退出**:父进程关闭伪终端 master(不发任何信号)后,首跑向导与聊天画面进程都必须在数秒内自行退出且退出码为 0,终止过程中不再向已失效的终端写出(驱动在输入循环确认终端失效后丢弃后续写入与 flush,避免退出时 traceback 与失败刷盘的状态码 120);子进程以独立会话运行、无控制终端,及时退出即证明 TUI 主动停止对失效描述符的轮询,而非遗留 100% CPU 孤儿。
 5. **聊天输入、IME 与退出契约**:真实进程 PTY 以终端字节驱动聊天画面——驱动推送 Kitty flag 1(`CSI >1u`)而非 `CSI >25u`;CR 发送一次并逐字断言请求体(且无新文件时不追加 `no files created`);Shift+Enter(Kitty `CSI 13;2u` 与 XTerm modifyOtherKeys `CSI 27;2;13~`)、Alt+Enter(`CSI 13;3u`)与行尾 `\` + enter 仅插入换行;原始 LF(`\n`)与 Kitty Ctrl+J(`CSI 106;5u`)既不发送也不换行;中文与中英混合正常提交及 IME 选词字节(Kitty 关联文本 `CSI 13;1;<cp>u` 与同次读取的 `<text>\r` / `<text>CSI 13u` 突发)不误发,再次按 Enter 正常发送;bracketed paste 含中文、`/` 与多行代码时保持原文、不自动执行;Esc 在等待首 token 阶段不停止轮次,首次 Ctrl+C 停止轮次并提示「再按一次 Ctrl+C 退出」,连续两次 Ctrl+C(含带草稿状态)直接退出。组件层 pilot 按键无法证明终端字节兼容,此条覆盖真实字节路径(注:PTY 字节测试不能替代真实桌面终端 + 系统 IME 的交互实测)。
-6. **工作区路径契约**:在 Git 子目录中裸跑 `python -m snow_agent` 默认以启动时的当前子目录为工具工作区(而非仓库根),显式 `--cwd` 覆盖生效,并在界面持续显示解析后的绝对路径。
+6. **内联聊天 PTY 契约**(`tests/test_agent_chat_inline_e2e.py`):真实进程 PTY 驱动 `agent chat`,断言原始字节流——启动时横幅标题与 `cwd` 行先于首个常驻区帧,整条流从不进入备用屏、不开启鼠标跟踪、不清屏也不光标归位,且恰好转推一次 Kitty flag 1(`CSI >1u`);脚本化首个轮次按事件顺序流式打印(用户 `❯`、思考行、真实 Write 工具调用及其 `→ Write ok` 行、含围栏代码块的 Markdown 答案与 `files:` 清单,工具真实写出文件),随后双 ctrl+c 干净退出;ctrl+o / ctrl+t 的切换说明行与 `/clear` 分隔线各自落入滚动缓冲并伴随常驻区重绘,`/model` 打开 13 行内联选择器且 esc 收回后不再渲染弹窗帧;`/exit` 与双 ctrl+c 的退出尾部恢复 bracketed paste / Kitty / 光标 / 焦点状态且退出码为 0;PTY master 关闭(空闲与轮次中)进程数秒内退出码 0。另有一条基于 tmux 的真实终端滚动缓冲断言(私有 tmux server socket,`finally` 中清理;聊天前的 shell 输出保持在横幅上方、滚出可视区的最早轮次只能从滚动缓冲找回、常驻区占据可视区末尾行、`/exit` 后常驻区擦除且 shell 提示符跟随最后一行转录;`tmux` 不在 PATH 时自动跳过)。
+7. **工作区路径契约**:在 Git 子目录中裸跑 `python -m snow_agent` 默认以启动时的当前子目录为工具工作区(而非仓库根),显式 `--cwd` 覆盖生效;解析后的绝对路径经横幅 `cwd` 行与上下文行展示(上下文行过长时省略号截断)。
 
-TUI 用户可见文本(错误码 `error[code]:` 等)必须字面渲染:状态 Static 一律 `markup=False`,否则 Rich markup 会吞掉 `[code]`;该契约由第 1、2 条对真实屏幕的断言保证。
+TUI 用户可见文本(错误码 `error[code]:` 等)必须字面渲染:状态与提示 Static 一律 `markup=False`,对话行经 `TranscriptWriter` 以 Rich `Text` 渲染、不解析 markup,否则 Rich markup 会吞掉 `[code]`;该契约由第 1、2、6 条对真实屏幕/输出的断言保证。
 
 ## 跨设备配对链路回归
 
@@ -55,7 +56,7 @@ TUI 用户可见文本(错误码 `error[code]:` 等)必须字面渲染:状态 St
 
 ## 设施与约束
 
-- models.dev 目录、端点模型清单与 OpenAI 协议流式对话端点由本地 HTTP 服务扮演(`LocalEndpoints`),对话端点把最后一条用户消息回显为回复并可注入首 token 延迟,离线、确定性;`SNOW_AGENT_CATALOG_URL` 与带 `api` 的供应商 api_base 都指向该服务。第一方记录不带 `api` 时向导预填随包端点;该断言停在 base URL 步且不提交密钥,因此不会请求该真实地址。
+- models.dev 目录、端点模型清单与 OpenAI 协议流式对话端点由本地 HTTP 服务扮演(`LocalEndpoints`),对话端点经可覆盖的 `chat_stream_chunks(body)` 钩子生成流式回复(默认把最后一条用户消息回显为回复,内联聊天契约用例以子类脚本化思考、工具调用与 Markdown 回答),并可注入首 token 延迟,离线、确定性;`SNOW_AGENT_CATALOG_URL` 与带 `api` 的供应商 api_base 都指向该服务。第一方记录不带 `api` 时向导预填随包端点;该断言停在 base URL 步且不提交密钥,因此不会请求该真实地址。
 - `PtyCli` 以伪终端启动 `python -m snow_agent`,剥离代理环境变量,按窗口尺寸渲染,按 ANSI 转义清洗后对累计屏幕文本断言;后台读取线程持续排空 master,防止 TUI 因输出缓冲写满而整体阻塞;`close_master()`/`wait_exit()` 服务于终端断开契约,常规清理仍 SIGKILL 进程组兜底。
 - PTY 按键时序:阶段画面稳定后再发键,键与键分开发送留间隔;一次性突发会在焦点落定前到达而被丢弃。向导列表默认高亮有效项,回车即选中默认高亮项;供应商页焦点在过滤输入框,打字即过滤。
-- 仅 POSIX(PTY);改动首跑向导、目录加载、入口 TTY 判定、TUI 错误渲染或聊天输入/按键路由时,必须跑该层并按行为变化同步扩展断言。
+- 仅 POSIX(PTY);改动首跑向导、目录加载、入口 TTY 判定、TUI 错误渲染、聊天输入/按键路由、对话打印通道或常驻区/模态弹窗布局时,必须跑该层并按行为变化同步扩展断言。
