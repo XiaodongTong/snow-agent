@@ -16,7 +16,7 @@ from _agent_tui_harness import (
     open_model_picker,
     pick_highlighted,
     screen_query,
-    static_texts,
+    transcript_lines,
     type_text,
     wait_until,
 )
@@ -211,12 +211,12 @@ def test_model_picker_confirms_thinking_and_switch(tmp_path: Path) -> None:
             await focus_and_enter(pilot, thinking)
             await wait_until(lambda: app.current_entry.id == second.id, pilot)
             assert app.current_thinking.effort == "high"
-            header = str(app.query_one("#header", Static).content)
-            assert "zhipu/glm-4.7" in header and "thinking: high" in header
+            status_model = str(app.query_one("#status-model", Static).content)
+            assert "zhipu/glm-4.7" in status_model and "thinking: high" in status_model
             assert app.session is shared  # protocol-neutral history kept
-            notes = static_texts(app, ".note")
             assert any(
-                "Switched to zhipu/glm-4.7 (thinking: high)." in text for text in notes
+                "Switched to zhipu/glm-4.7 (thinking: high)." in line
+                for line in transcript_lines(app)
             )
             assert app.query_one("#input", TextArea).has_focus
 
@@ -295,7 +295,7 @@ def test_model_id_unknown_reports_error(tmp_path: Path) -> None:
             await pilot.press("enter")
             await wait_until(
                 lambda: any(
-                    "does-not-exist" in text for text in static_texts(app, ".error")
+                    "does-not-exist" in line for line in transcript_lines(app)
                 ),
                 pilot,
             )

@@ -1,0 +1,666 @@
+"""Inline transcript: turn events rendered as append-only text chunks.
+
+The inline TUI never owns the screen: finalized lines go into the terminal's
+normal buffer and the terminal's own scrollback handles scrolling. This module
+is the presentation layer for that; it consumes the same turn events as the
+widget view and hands newline-terminated chunks to an injected ``emit``
+callable. One public call produces one ``emit`` chunk where practical (the
+terminal path clears and redraws its live region around every chunk), a
+``TranscriptPalette`` turns lines into SGR-styled output, and nothing here
+depends on Textual or the App.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from io import StringIO
+from typing import Any
+
+from rich.cells import cell_len
+from rich.console import Console
+from rich.markdown import Markdown
+from rich.style import Style
+from rich.text import Text
+
+from ...core.agent_loop import (
+    TextDelta,
+    ThinkingDelta,
+    ToolCallFinished,
+    ToolCallStarted,
+    TurnCancelled,
+    TurnEvent,
+    TurnFailed,
+    TurnFinished,
+)
+
+#: Fixed UTF-8 byte caps for one tool call's displayed arguments / result in
+#: the detail block; larger payloads are clipped with a marker.
+TOOL_DETAIL_DISPLAY_BYTES = 4096
+TOOL_RESULT_DISPLAY_BYTES = 4096
+
+#: Marker appended by ``_clip_label`` when a display text was cut.
+_TRUNCATED_MARKER = " …[truncated]"
+
+#: Tool result keys rendered as a compact summary line (in this order).
+_RESULT_SUMMARY_KEYS = ("path", "bytes", "start_line")
+
+#: A streamed run without a newline may grow to this many characters before
+#: its completed wrapped rows are emitted, so long unbroken text (no spaces,
+#: e.g. CJK reasoning) never stays invisible.
+_STREAM_THRESHOLD_CHARS = 600
+
+#: Buffered content lines of one open fence before the buffer is emitted as a
+#: closed block; the remainder reopens with the same fence marker and info.
+_FENCE_SPLIT_LINES = 40
+
+_FENCE_OPEN_RE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
+_TABLE_LINE_RE = re.compile(r"\s*\|")
+#: SGR runs and OSC-8 hyperlink wrappers; only used to detect blank lines in
+#: styled Markdown output, never emitted by this module itself.
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m|\x1b\]8;;[^\x1b]*(?:\x1b\\|\x07)")
+
+
+def _clip_utf8(text: str, budget: int) -> str:
+    """Cut ``text`` to at most ``budget`` UTF-8 bytes on a character boundary."""
+    used = 0
+    out: list[str] = []
+    for char in text:
+        width = len(char.encode("utf-8"))
+        if used + width > budget:
+            break
+        out.append(char)
+        used += width
+    return "".join(out)
+
+
+def _clip_label(text: str, limit: int) -> str:
+    """Clip ``text`` to ``limit`` bytes, marking the cut for the detail block."""
+    clipped = _clip_utf8(text, limit)
+    if clipped != text:
+        return clipped + _TRUNCATED_MARKER
+    return clipped
+
+
+def _tool_result_summary(envelope: dict[str, Any]) -> str:
+    """One-line summary of a tool result envelope for the detail block.
+
+    Successful envelopes summarize their ``data`` fields (paths / bytes /
+    lines / matches plus ``truncated`` and ``note``); failures surface the
+    error code and model-readable message verbatim.
+    """
+    if envelope.get("ok") is True:
+        data = envelope.get("data")
+        parts = ["ok"]
+        if isinstance(data, dict):
+            for key in _RESULT_SUMMARY_KEYS:
+                if key in data:
+                    parts.append(f"{key}={data[key]}")
+            if isinstance(data.get("lines"), list):
+                parts.append(f"lines={len(data['lines'])}")
+                first = next(
+                    (
+                        item.get("text")
+                        for item in data["lines"]
+                        if isinstance(item, dict) and isinstance(item.get("text"), str)
+                    ),
+                    None,
+                )
+                if first:
+                    parts.append("first: " + _clip_utf8(first, 80))
+            if isinstance(data.get("paths"), list):
+                parts.append(f"paths={len(data['paths'])}")
+                if data["paths"]:
+                    parts.append("first: " + _clip_utf8(str(data["paths"][0]), 80))
+            if isinstance(data.get("matches"), list):
+                parts.append(f"matches={len(data['matches'])}")
+                first = data["matches"][0] if data["matches"] else None
+                if isinstance(first, dict):
+                    text = f"{first.get('path')}:{first.get('line')} {first.get('text', '')}"
+                    parts.append("first: " + _clip_utf8(text, 80))
+            if data.get("truncated"):
+                parts.append("truncated")
+            if data.get("note"):
+                parts.append(f"note: {data['note']}")
+        else:
+            # A size-bounded envelope carries the clipped JSON text of data.
+            text = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
+            parts.append(_clip_utf8(text, 256))
+        if envelope.get("truncated"):
+            parts.append("truncated")
+        if envelope.get("note"):
+            parts.append(f"note: {envelope['note']}")
+        return " ".join(str(part) for part in parts)
+    error = envelope.get("error")
+    error = error if isinstance(error, dict) else {}
+    code = str(error.get("code", "unknown"))
+    message = str(error.get("message", ""))
+    return f"error[{code}]: {message}"
+
+
+def _tool_detail_text(entry: dict[str, Any]) -> str:
+    """Render one tool call's detail block from its recorded data.
+
+    Input arguments and the result summary are clipped independently at the
+    module byte caps; the data comes from the loop's tool events (the result
+    envelope exactly as the model received it), never from the workspace.
+    """
+    name = str(entry.get("name", ""))
+    arguments = entry.get("arguments")
+    raw_args = entry.get("raw_args")
+    if isinstance(arguments, dict):
+        try:
+            args_text = json.dumps(arguments, ensure_ascii=False, indent=2)
+        except (TypeError, ValueError):
+            args_text = str(arguments)
+        args_line = f"args: {args_text}"
+    elif isinstance(raw_args, str) and raw_args:
+        args_line = f"args (invalid JSON): {raw_args}"
+    else:
+        args_line = "args: (unavailable)"
+    lines = [f"tool: {name}", _clip_label(args_line, TOOL_DETAIL_DISPLAY_BYTES)]
+    envelope = entry.get("envelope")
+    if isinstance(envelope, dict):
+        summary = _tool_result_summary(envelope)
+    elif entry.get("finished"):
+        summary = "(no result reported)"
+    else:
+        summary = "(running…)"
+    lines.append(_clip_label(f"result: {summary}", TOOL_RESULT_DISPLAY_BYTES))
+    return "\n".join(lines)
+
+
+@dataclass
+class TranscriptPalette:
+    """Optional rich styles per block kind; ``None`` fields render plain."""
+
+    banner: Style | None = None
+    user: Style | None = None
+    thinking: Style | None = None
+    text: Style | None = None
+    tool: Style | None = None
+    detail: Style | None = None
+    note: Style | None = None
+    error: Style | None = None
+    files: Style | None = None
+    divider: Style | None = None
+
+
+class TranscriptWriter:
+    """Renders turn events into newline-terminated chunks via ``emit``.
+
+    ``width`` is the terminal column count used for wrapping; ``final_only``
+    hides process content (thinking / tool rows / interim narration) and
+    streams only the final answer plus errors; ``tool_detail`` appends each
+    tool row's args / result block. All three are plain writable attributes
+    and apply to later output only.
+    """
+
+    def __init__(
+        self,
+        emit: Callable[[str], None],
+        *,
+        width: int = 80,
+        palette: TranscriptPalette | None = None,
+    ) -> None:
+        self._emit = emit
+        self.width = int(width)
+        self.final_only = False
+        self.tool_detail = False
+        self._palette = palette
+        # Transcript-level state (never reset between turns).
+        self._last_kind: str | None = None
+        self._emitted = False
+        self._at_blank = True  # transcript start counts as "after a blank"
+        # Per-turn state (reset by begin_turn / finish_turn).
+        self._streamed = ""  # raw answer text streamed this turn
+        self._think_buf = ""  # thinking text without a newline yet
+        self._held: str | None = None  # last answer line, awaiting its context
+        self._line = ""  # answer text after the last newline
+        self._fence: tuple[str, str, list[str]] | None = None
+        self._table: list[str] | None = None
+        self._blank_pending = False  # collapsed blank line before the next unit
+        self._text_emitted = False  # any answer content printed in this block
+        self._calls: dict[str, dict[str, Any]] = {}
+        self._layout: Console | None = None
+
+    # ---- public API ----------------------------------------------------------
+
+    def banner(self, title: str, workspace: str) -> None:
+        """Open the transcript with the title line and the workspace line."""
+        self._block("banner", [(title, "banner"), (f"cwd {workspace}", "banner")])
+
+    def divider(self, text: str) -> None:
+        """One ``── text ───…`` rule line; overlong text wraps like a note."""
+        base = f"── {text} "
+        pad = self.width - cell_len(base)
+        if pad < 0:
+            self._block("divider", [(row, "divider") for row in self._hang(text, 2)])
+            return
+        self._block("divider", [(base + "─" * pad, "divider")])
+
+    def post_line(self, text: str, kind: str) -> None:
+        """Post a session-level line outside any turn block."""
+        if kind not in ("note", "error"):
+            raise ValueError(f"unsupported post_line kind: {kind!r}")
+        self._block(kind, [(row, kind) for row in self._hang(text, 2)])
+
+    def begin_turn(self, text: str) -> None:
+        """Start a user turn: flush leftovers, then print the ``❯ `` block."""
+        self.finish_turn()
+        self._reset_turn()
+        self._block(
+            "user", [(row, "user") for row in self._hang(text, 2, "❯ ")], force_blank=True
+        )
+
+    async def show_event(self, event: TurnEvent) -> None:
+        """Present one loop event; sync work behind the session's await."""
+        if isinstance(event, ThinkingDelta):
+            if not self.final_only:
+                self._stream_thinking(event.text)
+        elif isinstance(event, TextDelta):
+            self._close_thinking()
+            self._streamed += event.text
+            if not self.final_only:
+                self._feed_answer(event.text)
+        elif isinstance(event, ToolCallStarted):
+            self._close_thinking()
+            if self.final_only:
+                # Pre-tool text was only narration; drop it unprinted.
+                self._reset_answer()
+            else:
+                self._flush_answer()
+            self._streamed = ""
+            self._calls[event.call_id] = {
+                "name": event.name,
+                "arguments": event.arguments,
+                "raw_args": event.raw_args,
+                "envelope": None,
+                "finished": False,
+            }
+        elif isinstance(event, ToolCallFinished):
+            self._finish_call(event)
+        elif isinstance(event, TurnFinished):
+            self._close_thinking()
+            self._show_reply(event.reply, event.created_files)
+        elif isinstance(event, TurnFailed):
+            self._close_thinking()
+            self._drop_or_flush_answer()
+            self._abandon_calls()
+            self._error_block(event.code, event.message, event.next_steps)
+            self._files_note(event.created_files)
+        elif isinstance(event, TurnCancelled):
+            self._close_thinking()
+            self._drop_or_flush_answer()
+            self._abandon_calls()
+            self._block("note", [("turn cancelled.", "note")])
+            self._files_note(event.created_files)
+
+    def finish_turn(self) -> None:
+        """End the turn: flush pending text and in-flight calls, reset state.
+
+        Safe to call at any point, including when no turn is active; a second
+        call emits nothing.
+        """
+        self._close_thinking()
+        self._flush_answer()
+        self._abandon_calls()
+        self._reset_turn()
+
+    # ---- emission core -------------------------------------------------------
+
+    def _block(
+        self,
+        kind: str,
+        entries: list[tuple[str, str]],
+        *,
+        force_blank: bool = False,
+        suppress_blank: bool = False,
+    ) -> bool:
+        """Emit one block of ``(text, palette key)`` lines as a single chunk.
+
+        A kind change inserts one separator blank line, with exceptions passed
+        via ``force_blank`` (user turns) and ``suppress_blank`` (files after
+        the answer). Blank lines never double up and never open the
+        transcript. Markdown lines arrive pre-styled with an empty key and are
+        written verbatim. Returns whether anything was emitted.
+        """
+        want_blank = (force_blank or kind != self._last_kind) and not suppress_blank
+        out: list[tuple[str, str]] = []
+        if want_blank and self._emitted and not self._at_blank:
+            out.append(("", ""))
+        for text, key in entries:
+            if text.strip() == "":
+                if out:
+                    if out[-1][0].strip() == "":
+                        continue
+                elif not self._emitted or self._at_blank:
+                    continue
+            out.append((text, key))
+        if not out or all(text.strip() == "" for text, _ in out):
+            return False
+        if self._palette is None:
+            chunk = "".join(text + "\n" if text else "\n" for text, _ in out)
+        else:
+            console = self._console()
+            for text, key in out:
+                if not text or not key:
+                    console.file.write(text + "\n" if text else "\n")
+                else:
+                    console.print(Text(text), style=self._style(key))
+            chunk = console.file.getvalue()
+        self._write(chunk)
+        self._last_kind = kind
+        return True
+
+    def _write(self, chunk: str) -> None:
+        if not chunk:
+            return
+        self._emitted = True
+        self._at_blank = chunk.endswith("\n\n") or chunk == "\n"
+        self._emit(chunk)
+
+    def _style(self, key: str) -> Style | None:
+        if self._palette is None:
+            return None
+        return getattr(self._palette, key, None)
+
+    def _console(self) -> Console:
+        styled = self._palette is not None
+        return Console(
+            file=StringIO(),
+            width=max(1, self.width),
+            force_terminal=styled,
+            color_system="truecolor" if styled else None,
+        )
+
+    def _layout_console(self) -> Console:
+        """Reusable plain console for wrap-only measurements."""
+        if self._layout is None:
+            self._layout = Console(file=StringIO(), width=80)
+        self._layout.width = max(1, self.width)
+        return self._layout
+
+    def _wrap(self, text: str, avail: int) -> list[str]:
+        """Fold ``text`` into visual rows of ``avail`` columns (CJK aware)."""
+        rows = Text(text).wrap(self._layout_console(), max(1, avail))
+        return [row.plain.rstrip() for row in rows] or [""]
+
+    def _hang(self, text: str, indent: int, first: str = "") -> list[str]:
+        """Wrap ``text`` with ``indent``-space hanging indent and first prefix."""
+        avail = max(1, self.width - indent)
+        rows: list[str] = []
+        for i, source in enumerate(text.splitlines() or [""]):
+            for j, row in enumerate(self._wrap(source, avail)):
+                rows.append((first if i == 0 and j == 0 else " " * indent) + row)
+        return rows
+
+    def _render_markdown(self, source: str) -> list[str]:
+        """Render one Markdown unit at the current width, rstripped."""
+        console = self._console()
+        style = self._style("text") or "none"
+        console.print(Markdown(source, justify="default", hyperlinks=False, style=style))
+        lines = []
+        for line in console.file.getvalue().splitlines():
+            line = line.rstrip()
+            if line and _ANSI_RE.sub("", line).strip() == "":
+                line = ""  # styled margin row: keep it a plain blank line
+            lines.append(line)
+        return lines
+
+    # ---- thinking ------------------------------------------------------------
+
+    def _stream_thinking(self, text: str) -> None:
+        self._think_buf += text
+        rows: list[str] = []
+        while True:
+            newline = self._think_buf.find("\n")
+            if newline < 0:
+                break
+            rows.extend(self._wrap(self._think_buf[:newline], self.width))
+            self._think_buf = self._think_buf[newline + 1 :]
+        if rows:
+            self._block("thinking", [(row, "thinking") for row in rows])
+        self._overflow_thinking()
+
+    def _overflow_thinking(self) -> None:
+        """Emit completed rows once the newline-less run passes the threshold."""
+        if len(self._think_buf) <= max(_STREAM_THRESHOLD_CHARS, 3 * self.width):
+            return
+        rows = self._wrap(self._think_buf, self.width)
+        self._block("thinking", [(row, "thinking") for row in rows[:-1]])
+        self._think_buf = rows[-1]
+
+    def _close_thinking(self) -> None:
+        buf, self._think_buf = self._think_buf, ""
+        if self.final_only or not buf.strip():
+            return
+        self._block("thinking", [(row, "thinking") for row in self._wrap(buf, self.width)])
+
+    # ---- answer streaming ------------------------------------------------------
+
+    def _feed_answer(self, chunk: str) -> None:
+        buf = self._line + chunk
+        self._line = ""
+        while True:
+            newline = buf.find("\n")
+            if newline < 0:
+                break
+            self._answer_line(buf[:newline])
+            buf = buf[newline + 1 :]
+        self._line = buf
+        self._split_paragraph()
+
+    def _answer_line(self, line: str) -> None:
+        if self._fence is not None:
+            marker, info, body = self._fence
+            if re.fullmatch(r" {0,3}" + re.escape(marker[0]) + r"{3,}\s*", line):
+                self._fence = None
+                self._code_block(marker, info, body)
+            else:
+                body.append(line)
+                if len(body) > _FENCE_SPLIT_LINES:
+                    self._code_block(marker, info, body)
+                    self._fence = (marker, info, [])
+            return
+        if line.strip() == "":
+            self._flush_table()
+            self._answer_blank()
+            return
+        if _TABLE_LINE_RE.match(line):
+            if self._table is None:
+                self._render_held()
+                self._table = []
+            self._table.append(line)
+            return
+        opening = _FENCE_OPEN_RE.match(line)
+        if opening is not None:
+            self._flush_table()
+            self._render_held()
+            self._fence = (opening.group(1), opening.group(2).strip(), [])
+            return
+        self._flush_table()
+        if self._held is not None and self._merges(line):
+            self._held += "\n" + line
+            return
+        self._render_held()
+        self._held = line
+
+    def _merges(self, line: str) -> bool:
+        """Whether ``line`` continues the held unit (indent or setext rule)."""
+        if line[:1] in (" ", "\t"):
+            return True
+        stripped = line.strip()
+        return bool(stripped) and set(stripped) <= {"=", "-"}
+
+    def _answer_blank(self) -> None:
+        if self._held is not None:
+            self._render_held()
+        if self._held is None and not self._text_emitted:
+            return  # leading blank of a text block
+        self._blank_pending = True
+
+    def _render_held(self) -> None:
+        if self._held is None:
+            return
+        source, self._held = self._held, None
+        self._render_unit(source)
+
+    def _render_unit(self, source: str) -> None:
+        entries: list[tuple[str, str]] = []
+        if self._blank_pending:
+            entries.append(("", ""))
+        entries.extend((line, "") for line in self._render_markdown(source))
+        if self._block("text", entries):
+            self._text_emitted = True
+        self._blank_pending = False
+
+    def _code_block(self, marker: str, info: str, body: list[str]) -> None:
+        if not body:
+            return
+        self._render_unit("\n".join([marker + info, *body, marker]))
+
+    def _flush_table(self) -> None:
+        if not self._table:
+            self._table = None
+            return
+        source = "\n".join(self._table)
+        self._table = None
+        self._render_unit(source)
+
+    def _split_paragraph(self) -> None:
+        """Split a newline-less paragraph past the threshold at the last
+        balanced whitespace boundary, emitting the wrapped prefix now."""
+        if self._fence is not None or self._table is not None:
+            return
+        buf = self._line
+        if len(buf) <= max(_STREAM_THRESHOLD_CHARS, 3 * self.width):
+            return
+        idx = self._balanced_split(buf)
+        if idx is None:
+            return
+        self._render_held()
+        prefix, self._line = buf[:idx], buf[idx:]
+        rows = [(row, "") for row in self._wrap(prefix, self.width)]
+        if self._block("text", rows):
+            self._text_emitted = True
+
+    def _balanced_split(self, buf: str) -> int | None:
+        """Last whitespace boundary whose left side keeps inline Markdown
+        balanced (even backticks / ``**``, never inside a code span)."""
+        limit = min(len(buf) - 1, max(_STREAM_THRESHOLD_CHARS, 3 * self.width))
+        ticks = bolds = 0
+        best: int | None = None
+        for idx, char in enumerate(buf[:limit]):
+            if char == "`":
+                ticks += 1
+            elif char == "*" and buf[idx : idx + 2] == "**":
+                bolds += 1
+            if char.isspace() and ticks % 2 == 0 and bolds % 2 == 0:
+                best = idx
+        return best
+
+    def _flush_answer(self) -> None:
+        """Print everything the answer pipeline still holds, in order."""
+        # The incomplete last line re-enters the pipeline first so it can
+        # still merge into a fence buffer, table or the held unit.
+        tail, self._line = self._line, ""
+        if tail.strip():
+            self._answer_line(tail)
+        if self._fence is not None:
+            marker, info, body = self._fence
+            self._fence = None
+            self._code_block(marker, info, body)
+        self._flush_table()
+        self._render_held()
+        self._blank_pending = False
+
+    def _reset_answer(self) -> None:
+        self._held = None
+        self._line = ""
+        self._fence = None
+        self._table = None
+        self._blank_pending = False
+        self._text_emitted = False
+
+    def _drop_or_flush_answer(self) -> None:
+        """Normal mode keeps streamed narration visible; final-only drops it."""
+        if self.final_only:
+            self._reset_answer()
+        else:
+            self._flush_answer()
+        self._streamed = ""
+
+    def _show_reply(self, reply: str, files: Any) -> None:
+        reply = reply or ""
+        # The loop's reply carries only the last model request's text, i.e.
+        # everything streamed since the last tool call, so the streamed text
+        # is the baseline and the remainder is the unstreamed tail.
+        baseline = "" if self.final_only else self._streamed
+        if reply.startswith(baseline):
+            remainder = reply[len(baseline) :]
+            if remainder:
+                self._feed_answer(remainder)
+            self._flush_answer()
+        else:
+            self._reset_answer()
+            if reply:
+                self._feed_answer(reply)
+                self._flush_answer()
+        self._files_note(files)
+
+    # ---- tools and turn outcome ------------------------------------------------
+
+    def _finish_call(self, event: ToolCallFinished) -> None:
+        entry = self._calls.get(event.call_id)
+        if entry is None:
+            return
+        entry["finished"] = True
+        entry["envelope"] = event.result if isinstance(event.result, dict) else None
+        if self.final_only:
+            return
+        if event.ok:
+            row = f"→ {entry['name']} ok"
+        else:
+            row = f"→ {entry['name']} failed ({event.error_code})"
+        entries = [(row, "tool")]
+        if self.tool_detail:
+            entries.extend(
+                ("  " + line, "detail") for line in _tool_detail_text(entry).splitlines()
+            )
+        self._block("tool", entries)
+
+    def _abandon_calls(self) -> None:
+        """Print ``cancelled`` rows for calls that never finished."""
+        for entry in self._calls.values():
+            if entry["finished"]:
+                continue
+            entry["finished"] = True
+            if not self.final_only:
+                self._block("tool", [(f"→ {entry['name']} cancelled", "tool")])
+        self._calls.clear()
+
+    def _error_block(self, code: str, message: str, next_steps: Any) -> None:
+        entries = [(row, "error") for row in self._hang(f"error[{code}]: {message}", 2)]
+        for step in next_steps or ():
+            rows = self._wrap(step, max(1, self.width - 8))
+            entries.append(("  next: " + rows[0], "error"))
+            entries.extend(("    " + row, "error") for row in rows[1:])
+        self._block("error", entries)
+
+    def _files_note(self, files: Any) -> None:
+        if not files:
+            return
+        self._block(
+            "files",
+            [("files: " + ", ".join(str(name) for name in files), "files")],
+            suppress_blank=self._last_kind == "text",
+        )
+
+    def _reset_turn(self) -> None:
+        self._streamed = ""
+        self._think_buf = ""
+        self._reset_answer()
+        self._calls = {}

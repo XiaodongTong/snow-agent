@@ -139,20 +139,9 @@ class LocalEndpoints:
 
                 if outer.first_token_delay > 0:
                     time.sleep(outer.first_token_delay)
-                last_user = ""
-                for message in reversed(body.get("messages", [])):
-                    if message.get("role") == "user":
-                        content = message.get("content", "")
-                        if isinstance(content, str):
-                            last_user = content
-                        break
                 try:
-                    for text in ("echo: " + last_user, " (done)"):
-                        chunk(_sse_delta({"content": text}))
-                    # the adapter only accepts the turn as complete when a chunk
-                    # carries a choice-level finish_reason, then [DONE] ends it
-                    chunk(_sse_delta({}, finish_reason="stop"))
-                    chunk("data: [DONE]\n\n")
+                    for payload in outer.chat_stream_chunks(body):
+                        chunk(payload)
                     self.wfile.write(b"0\r\n\r\n")
                 except (BrokenPipeError, ConnectionResetError):
                     return  # the client cancelled mid-stream
@@ -170,6 +159,27 @@ class LocalEndpoints:
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
+
+    def chat_stream_chunks(self, body: dict) -> list[str]:
+        """SSE payloads of one chat completion; overridable for scripted turns.
+
+        The default turn echoes the last user message back as the reply; the
+        inline chat E2E overrides this with reasoning, tool calls and a final
+        Markdown answer.
+        """
+        last_user = ""
+        for message in reversed(body.get("messages", [])):
+            if message.get("role") == "user":
+                content = message.get("content", "")
+                if isinstance(content, str):
+                    last_user = content
+                break
+        chunks = [_sse_delta({"content": "echo: " + last_user}), _sse_delta({"content": " (done)"})]
+        # the adapter only accepts the turn as complete when a chunk
+        # carries a choice-level finish_reason, then [DONE] ends it
+        chunks.append(_sse_delta({}, finish_reason="stop"))
+        chunks.append("data: [DONE]\n\n")
+        return chunks
 
     def catalog_document(self) -> dict:
         return {
@@ -522,8 +532,8 @@ def test_pty_master_close_exits_wizard_process(tmp_path: Path) -> None:
         endpoints.stop()
     cli.close_master()
     exit_code = cli.wait_exit(timeout=10.0)
-    assert exit_code is not None, (
-        f"the wizard kept running after the master closed; exit={cli.proc.poll()}"
+    assert exit_code == 0, (
+        f"the wizard did not exit cleanly after the master closed; exit={exit_code}"
     )
     cli.close()
 
@@ -547,8 +557,8 @@ def test_pty_master_close_exits_chat_process(tmp_path: Path) -> None:
     finally:
         cli.close_master()
     exit_code = cli.wait_exit(timeout=10.0)
-    assert exit_code is not None, (
-        f"the chat TUI kept running after the master closed; exit={cli.proc.poll()}"
+    assert exit_code == 0, (
+        f"the chat TUI did not exit cleanly after the master closed; exit={exit_code}"
     )
     cli.close()
 
@@ -659,7 +669,9 @@ def test_chat_pty_sends_once_newlines_continuation_ime_and_paste(tmp_path: Path)
         # 4. \ + enter continues the line, removing the trailing backslash
         _press(cli, "e \\", _ENTER, "f", _ENTER)
         _wait_chat_requests(endpoints, 4)
-        _wait_reply(cli, "echo: e ")
+        # the streamed reply "echo: e \nf (done)" prints as two transcript
+        # lines; the draft content itself is asserted on the request body
+        _wait_reply(cli, "echo: e")
         assert _last_user_content(endpoints) == "e \nf"
 
         # 5. Chinese and mixed Chinese+English normal commit then separate Enter submits cleanly

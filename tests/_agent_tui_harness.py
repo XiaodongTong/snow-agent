@@ -6,6 +6,7 @@ Scenarios use asyncio.run so the component suite needs no asyncio plugin.
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,9 @@ from textual.widgets import OptionList, TextArea
 from snow_agent.core.agent_models import ModelEntry
 from snow_agent.core.agent_tools import WorkspaceTools
 from snow_agent.entrypoints import tui
+
+#: SGR style runs emitted by the transcript palette; stripped for assertions.
+_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
 class WaitCancel:
@@ -125,6 +129,18 @@ async def wait_until(predicate: Any, pilot: Any, timeout: float = 5.0) -> None:
 
 def static_texts(app: Any, selector: str) -> list[str]:
     return [str(widget.content) for widget in app.query(selector)]
+
+
+
+def transcript(app: Any) -> str:
+    """The session transcript with SGR styling stripped, for assertions."""
+    return _SGR_RE.sub("", app.transcript_text)
+
+
+def transcript_lines(app: Any) -> list[str]:
+    """Non-empty transcript lines, in print order (rstripped: styled lines
+    can carry rich's own block padding inside the SGR run)."""
+    return [line.rstrip() for line in transcript(app).split("\n") if line.strip()]
 
 
 

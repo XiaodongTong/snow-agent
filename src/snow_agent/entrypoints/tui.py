@@ -123,7 +123,10 @@ def launch(
         session_factory=session_factory,
         config_path=config.config_path,
     )
-    app.run()
+    # Inline mode: the transcript prints into the terminal's normal buffer
+    # (native scrollback) and only a small live region belongs to the app.
+    # Mouse tracking stays off so the wheel scrolls the terminal itself.
+    app.run(inline=True, mouse=False)
     code = getattr(app, "return_code", 0)
     return code if isinstance(code, int) else 0
 

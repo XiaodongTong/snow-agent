@@ -16,6 +16,7 @@ from _agent_tui_harness import (
     pick_highlighted,
     screen_query,
     static_texts,
+    transcript,
     type_text,
     wait_until,
 )
@@ -798,9 +799,9 @@ def test_connect_wizard_adds_second_provider_refreshes_picker_and_switch_keeps_c
             await pilot.press("enter")  # save and return to chat
 
             await wait_until(lambda: len(app.screen_stack) == 1, pilot)
-            await wait_until(lambda: "Saved" in "\n".join(static_texts(app, ".note")), pilot)
-            notes = "\n".join(static_texts(app, ".note"))
-            assert key_marker not in notes  # the key never enters the chat
+            await wait_until(lambda: "Saved" in transcript(app), pilot)
+            chat_text = transcript(app)
+            assert key_marker not in chat_text  # the key never enters the chat
             assert app.query_one("#input", TextArea).has_focus
 
             # the picker lists both providers under non-selectable titles and
@@ -887,11 +888,9 @@ def test_connect_cancel_and_fetch_error_return_to_chat_without_changes(
             # the fetch error surfaces in the wizard and never reaches the chat
             status = app.screen.query_one("#cred-status", Static)
             await wait_until(lambda: "model_request_failed" in str(status.content), pilot)
-            conversation = "\n".join(
-                str(w.content) for w in app.query("#conversation Static")
-            )
-            assert "model_request_failed" not in conversation
-            assert "doomed-key" not in conversation
+            chat_text = transcript(app)
+            assert "model_request_failed" not in chat_text
+            assert "doomed-key" not in chat_text
 
             # double ctrl+c: first prompts in the wizard, second dismisses it
             await pilot.press("ctrl+c")
@@ -902,8 +901,7 @@ def test_connect_cancel_and_fetch_error_return_to_chat_without_changes(
             assert config_path.read_bytes() == before_bytes
             assert app.session is session
             assert app.query_one("#input", TextArea).has_focus
-            notes = "\n".join(static_texts(app, ".note"))
-            assert "Saved" not in notes
+            assert "Saved" not in transcript(app)
 
     asyncio.run(scenario())
     assert config_path.read_bytes() == before_bytes
@@ -930,9 +928,8 @@ def test_connect_refused_while_turn_running_keeps_draft(tmp_path: Path) -> None:
 
             await type_text(pilot, "/connect")
             await pilot.press("enter")
-            notes = "\n".join(static_texts(app, ".note"))
             await wait_until(
-                lambda: "Finish or cancel the current turn" in notes, pilot
+                lambda: "Finish or cancel the current turn" in transcript(app), pilot
             )
             assert len(app.screen_stack) == 1  # no wizard opened
             assert app._input.text == "/connect"  # draft stays for editing
