@@ -8,8 +8,12 @@ accepts, the model family and release date (used to fold legacy
 generations and order model lists newest-first), modality data (used to
 tell text chat models from audio/image/embedding models) and the
 community-maintained deprecation status. Provider and model metadata
-comes from models.dev. The one exception is the base URL of first-party
-providers whose record omits ``api``: ``provider_endpoints.yaml`` supplies
+comes from models.dev. Guided setup resolves a user-supplied provider id
+(exact or case-insensitive) or endpoint base URL back to a catalog
+provider through :meth:`ProviderCatalog.match_endpoint`, so custom slugs
+and out-of-order capitalisation still receive full metadata. The one
+exception is the base URL of first-party providers whose record omits
+``api``: ``provider_endpoints.yaml`` supplies
 that base URL and protocol, and a catalog ``api`` value always wins. The
 JSON document is downloaded from models.dev (MIT-licensed, refreshed daily
 by its maintainers), cached under the user configuration directory and
@@ -113,8 +117,23 @@ class CatalogModel:
     text_chat: bool | None = None
 
 
+@dataclass(frozen=True)
+class CatalogMatch:
+    """One catalog provider resolved for a setup request, plus how."""
+
+    provider: CatalogProvider
+    #: ``"id"`` when matched by provider id (exact or case-insensitive),
+    #: ``"base_url"`` when matched by the endpoint's API base URL.
+    matched_by: str
+
+
 class ProviderCatalog:
-    """Fault-tolerant read-access view over one fetched api.json document."""
+    """Fault-tolerant read-access view over one fetched api.json document.
+
+    Besides direct lookups by id, :meth:`match_endpoint` resolves the
+    catalog provider behind a guided-setup request from the id and/or the
+    base URL the user supplied.
+    """
 
     def __init__(self, raw: Mapping[str, Any]) -> None:
         if not isinstance(raw, Mapping):
@@ -138,6 +157,38 @@ class ProviderCatalog:
         if not isinstance(provider_id, str) or provider_id not in self._raw:
             return None
         return _parse_catalog_provider(provider_id, self._raw.get(provider_id))
+
+    def match_endpoint(
+        self, provider_id: str | None, base_url: str | None = None
+    ) -> CatalogMatch | None:
+        """Resolve the catalog provider behind a guided-setup request.
+
+        Matching order: the provider id exactly as given, then
+        case-insensitively against the raw document keys (both reported as
+        ``matched_by="id"``), then the supplied base URL compared against
+        every valid provider's ``api_base`` with trailing slashes ignored
+        (``matched_by="base_url"``; the smallest id wins a shared base
+        URL, so the choice is deterministic). ``None`` when nothing
+        matches; a ``None`` id or base URL skips the corresponding step.
+        """
+        if isinstance(provider_id, str):
+            exact = self.provider(provider_id)
+            if exact is not None:
+                return CatalogMatch(provider=exact, matched_by="id")
+            lowered = self.provider(provider_id.lower())
+            if lowered is not None:
+                return CatalogMatch(provider=lowered, matched_by="id")
+        if isinstance(base_url, str) and base_url:
+            target = base_url.rstrip("/")
+            best: CatalogProvider | None = None
+            for candidate in self.providers():
+                if candidate.api_base.rstrip("/") == target and (
+                    best is None or candidate.id < best.id
+                ):
+                    best = candidate
+            if best is not None:
+                return CatalogMatch(provider=best, matched_by="base_url")
+        return None
 
     def models_for(self, provider_id: str) -> list[CatalogModel]:
         """The catalog models of ``provider_id``, sorted by model id.

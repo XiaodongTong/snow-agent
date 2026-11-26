@@ -17,19 +17,36 @@ reasonably pick, newest first:
 
 - Models whose endpoint-published ``shutdown_date`` has passed are dropped
   (OpenAI-family endpoints publish one; others omit it).
+- Dated snapshots (``base-YYYY-MM-DD``) whose ``base`` alias is also served
+  are dropped - the alias represents the generation.
 - Models the catalog marks ``deprecated``, or catalog-known models that are
   not text chat models (audio/image/embedding outputs, no tool calling),
-  are dropped.
+  are dropped. A dated snapshot with no catalog record of its own inherits
+  its ``base`` alias's catalog record, so the same rules reach it.
+- Catalog-unknown ids whose full segments hit a non-chat product word
+  (tts, whisper, embedding, image, moderation, ...) are dropped; catalog
+  records always win, and unknown ids missing every word stay.
+- A lettered qualifier variant (``-pro``, ``-highspeed``, ``-healthcare``,
+  trailing ``@region`` markers ignored) with no catalog record of its own
+  inherits only its base's lifecycle: deprecated flag, family and release
+  date - never the base's name or reasoning metadata. Digit-only suffixes
+  (``5``, ``0813``, ISO dates) are newer generations or snapshots, not
+  variants.
 - Within one catalog model family only the newest served release is kept:
-  legacy generations of the same line fold into their successor.
-- Models the catalog knows nothing about always stay - a custom endpoint's
-  models must never be filtered away by missing metadata.
+  legacy generations of the same line fold into their successor. A
+  qualifier variant folds and sorts by its base's release date when both
+  share one family, so a same-generation variant can neither displace its
+  base nor outrank it, while older generations fold together with their
+  variants.
+- Remaining models the catalog knows nothing about always stay - a custom
+  endpoint's models must never be filtered away by missing metadata.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from typing import Any
 
@@ -200,7 +217,7 @@ async def discover_models(
         "model_list_unavailable",
         "model_request_failed",
     )
-    usable = _curate_catalog_models(catalog_models)
+    usable = _curate_catalog_models(catalog_models, catalog_by_id)
     if fallback_allowed and usable:
         log_event("provider_models_catalog_fallback", protocol=protocol, count=len(usable))
         return usable
@@ -209,6 +226,39 @@ async def discover_models(
 
 
 # ---- curation ---------------------------------------------------------------
+
+
+#: A dated snapshot id such as ``gpt-4.1-2025-04-14``: a base alias plus an
+#: ISO calendar date suffix.
+_SNAPSHOT_RE = re.compile(r"^(?P<base>.+)-(?P<date>\d{4}-\d{2}-\d{2})$")
+
+#: Any ASCII letter, marking a qualifier suffix segment (``-pro`` vs ``0813``).
+_ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
+
+#: Full-segment product words that mark non-chat models. Applied only to
+#: ids the catalog does not know, so a catalog-confirmed chat model never
+#: drops because of its name.
+_NON_CHAT_WORDS = frozenset(
+    {
+        "tts",
+        "whisper",
+        "transcribe",
+        "diarize",
+        "embedding",
+        "embeddings",
+        "embed",
+        "rerank",
+        "reranker",
+        "realtime",
+        "live",
+        "moderation",
+        "guard",
+        "image",
+        "video",
+        "sora",
+        "dall",
+    }
+)
 
 
 def _curate_endpoint_models(
@@ -222,17 +272,33 @@ def _curate_endpoint_models(
     for record in live:
         seen.setdefault(record.id, record)
     kept: list[tuple[EndpointModel, CatalogModel | None]] = []
-    dropped_retired = dropped_catalog = 0
+    dropped_retired = dropped_catalog = dropped_snapshots = dropped_non_chat = 0
     for record in seen.values():
         if _is_retired(record.retire_date):
             dropped_retired += 1
             continue
-        catalog_model = catalog_by_id.get(record.id)
+        base = _snapshot_base(record.id)
+        if base is not None and base in seen:
+            # The undated alias is served too; it stands for the generation.
+            dropped_snapshots += 1
+            continue
+        if (
+            record.id not in catalog_by_id
+            and (base is None or base not in catalog_by_id)
+            and _is_non_chat_id(record.id)
+        ):
+            dropped_non_chat += 1
+            continue
+        catalog_model = _resolve_catalog_model(record.id, catalog_by_id)
         if _catalog_blocked(catalog_model):
             dropped_catalog += 1
             continue
         kept.append((record, catalog_model))
-    kept = _fold_superseded(kept)
+    kept = _fold_superseded(kept, catalog_by_id)
+    effective_dates = {
+        record.id: _effective_release_date(record.id, catalog_model, catalog_by_id)
+        for record, catalog_model in kept
+    }
     out = [
         DiscoveredModel(
             id=record.id,
@@ -247,7 +313,7 @@ def _curate_endpoint_models(
         )
         for record, catalog_model in kept
     ]
-    _sort_newest_first(out)
+    _sort_newest_first(out, effective_dates)
     log_event(
         "provider_models_curated",
         protocol=protocol,
@@ -255,16 +321,100 @@ def _curate_endpoint_models(
         kept=len(out),
         dropped_retired=dropped_retired,
         dropped_catalog=dropped_catalog,
+        dropped_snapshots=dropped_snapshots,
+        dropped_non_chat=dropped_non_chat,
     )
     return out
 
 
+def _snapshot_base(model_id: str) -> str | None:
+    """The ``base`` alias of a dated snapshot id, ``None`` for other ids.
+
+    The suffix must parse as a real calendar date, so ``m-2026-13-45``
+    stays a plain model id.
+    """
+    match = _SNAPSHOT_RE.match(model_id)
+    if match is None:
+        return None
+    try:
+        date.fromisoformat(match.group("date"))
+    except ValueError:
+        return None
+    return match.group("base")
+
+
+def _qualifier_base(model_id: str) -> str | None:
+    """The base id of a lettered qualifier variant, ``None`` otherwise.
+
+    A trailing ``@region`` marker is ignored first (``requesty/…-0731@eu``).
+    Only a lettered final ``-`` segment marks a same-generation variant
+    (``-pro``, ``-highspeed``); digit-only segments (``5``, ``0813``, ISO
+    dates) are newer generations or snapshots, not variants.
+    """
+    base, separator, suffix = model_id.rsplit("@", 1)[0].rpartition("-")
+    if not separator or _ASCII_LETTER_RE.search(suffix) is None:
+        return None
+    return base
+
+
+def _resolve_catalog_model(
+    model_id: str, catalog_by_id: Mapping[str, CatalogModel]
+) -> CatalogModel | None:
+    """The catalog record for ``model_id``.
+
+    Own record first. A dated snapshot without one inherits its alias's
+    full record; a qualifier variant without one inherits only its base's
+    lifecycle (deprecated flag, family, release date) - never the base's
+    display name or reasoning metadata.
+    """
+    catalog_model = catalog_by_id.get(model_id)
+    if catalog_model is not None:
+        return catalog_model
+    snapshot = _snapshot_base(model_id)
+    if snapshot is not None:
+        inherited = catalog_by_id.get(snapshot)
+        if inherited is not None:
+            return inherited
+    qualifier = _qualifier_base(model_id)
+    if qualifier is not None:
+        inherited = catalog_by_id.get(qualifier)
+        if inherited is not None:
+            return replace(
+                inherited,
+                id=model_id,
+                name=None,
+                reasoning=False,
+                reasoning_options=(),
+                tool_call=None,
+                context_length=None,
+                text_chat=None,
+            )
+    return None
+
+
+def _is_non_chat_id(model_id: str) -> bool:
+    """Whether a catalog-unknown id names a non-chat product line.
+
+    The id is lowercased and split on non-alphanumeric runs; every full
+    segment is compared against the word list.
+    """
+    segments = re.split(r"[^a-z0-9]+", model_id.lower())
+    return any(segment in _NON_CHAT_WORDS for segment in segments)
+
+
 def _curate_catalog_models(
     catalog_models: Sequence[CatalogModel],
+    catalog_by_id: Mapping[str, CatalogModel],
 ) -> list[DiscoveredModel]:
     """Curate the catalog fallback list with the same rules."""
     usable = [model for model in catalog_models if not _catalog_blocked(model)]
-    folded = _fold_superseded([(None, model) for model in usable])
+    folded = _fold_superseded([(None, model) for model in usable], catalog_by_id)
+    effective_dates = {
+        catalog_model.id: _effective_release_date(
+            catalog_model.id, catalog_model, catalog_by_id
+        )
+        for _record, catalog_model in folded
+    }
     out = [
         DiscoveredModel(
             id=catalog_model.id,
@@ -276,7 +426,7 @@ def _curate_catalog_models(
         )
         for _record, catalog_model in folded
     ]
-    _sort_newest_first(out)
+    _sort_newest_first(out, effective_dates)
     return out
 
 
@@ -302,38 +452,86 @@ def _catalog_blocked(catalog_model: CatalogModel | None) -> bool:
 
 def _fold_superseded(
     entries: list[tuple[Any, CatalogModel | None]],
+    catalog_by_id: Mapping[str, CatalogModel],
 ) -> list[tuple[Any, CatalogModel | None]]:
     """Fold each catalog family to its newest served release.
 
     Entries whose catalog record states both family and release date are
-    dropped when a newer release of the same family is also in the list
-    (equal dates stay - aliases and dated snapshots share a date). Entries
-    without family or release metadata always stay.
+    dropped when a newer effective release of the same family is also in
+    the list (equal dates stay - aliases, dated snapshots and qualifier
+    variants of the same generation share their date). Entries without
+    family or release metadata always stay.
     """
     newest: dict[str, str] = {}
-    for _record, catalog_model in entries:
-        if catalog_model is None or not catalog_model.family or not catalog_model.release_date:
+    for record, catalog_model in entries:
+        if not _dated_family(catalog_model):
+            continue
+        effective = _effective_release_date(
+            _entry_id(record, catalog_model), catalog_model, catalog_by_id
+        )
+        if effective is None:
             continue
         current = newest.get(catalog_model.family)
-        if current is None or catalog_model.release_date > current:
-            newest[catalog_model.family] = catalog_model.release_date
+        if current is None or effective > current:
+            newest[catalog_model.family] = effective
     out: list[tuple[Any, CatalogModel | None]] = []
     for record, catalog_model in entries:
-        if (
-            catalog_model is not None
-            and catalog_model.family
-            and catalog_model.release_date
-            and catalog_model.release_date < newest[catalog_model.family]
-        ):
-            continue
+        if _dated_family(catalog_model):
+            effective = _effective_release_date(
+                _entry_id(record, catalog_model), catalog_model, catalog_by_id
+            )
+            if effective is not None and effective < newest[catalog_model.family]:
+                continue
         out.append((record, catalog_model))
     return out
 
 
-def _sort_newest_first(models: list[DiscoveredModel]) -> None:
-    """Order by release date descending (unknown dates last), then id."""
+def _dated_family(catalog_model: CatalogModel | None) -> bool:
+    """Whether the record states both family and release date."""
+    return (
+        catalog_model is not None
+        and bool(catalog_model.family)
+        and bool(catalog_model.release_date)
+    )
+
+
+def _entry_id(record: Any, catalog_model: CatalogModel) -> str:
+    """The model id of a fold entry (endpoint record or catalog-only)."""
+    return record.id if record is not None else catalog_model.id
+
+
+def _effective_release_date(
+    model_id: str,
+    catalog_model: CatalogModel | None,
+    catalog_by_id: Mapping[str, CatalogModel],
+) -> str | None:
+    """The release date a model folds and sorts by.
+
+    A qualifier variant shares its base's release date when both land in
+    one catalog family, so a same-generation variant can neither fold its
+    base nor sort ahead of it, and older generations fold together with
+    their variants. Everything else keeps its own record's date.
+    """
+    if catalog_model is None or not catalog_model.family:
+        return None if catalog_model is None else catalog_model.release_date
+    qualifier = _qualifier_base(model_id)
+    if qualifier is not None:
+        base = catalog_by_id.get(qualifier)
+        if (
+            base is not None
+            and base.family == catalog_model.family
+            and base.release_date
+        ):
+            return base.release_date
+    return catalog_model.release_date
+
+
+def _sort_newest_first(
+    models: list[DiscoveredModel], effective_dates: Mapping[str, str | None]
+) -> None:
+    """Order by effective release date descending (unknown dates last), then id."""
     models.sort(key=lambda model: model.id)
-    models.sort(key=lambda model: model.release_date or "", reverse=True)
+    models.sort(key=lambda model: effective_dates.get(model.id) or "", reverse=True)
 
 
 # ---- error mapping ---------------------------------------------------------

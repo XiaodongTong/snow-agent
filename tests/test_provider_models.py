@@ -414,7 +414,7 @@ def _glm_catalog_models() -> list[CatalogModel]:
         model("glm-5.2", family="glm", release_date="2026-06-13"),
         model("glm-5.3", family="glm", release_date="2026-08-14"),
         model("glm-5.3-flash", family="glm-flash", release_date="2026-08-26"),
-        model("glm-tts", tool_call=False, text_chat=False),
+        model("glm-chat-mark", tool_call=False, text_chat=False),
         model("glm-retired-mark", family="glm", release_date="2026-01-01", deprecated=True),
         model("glm-nodate", family="glm"),
     ]
@@ -431,7 +431,7 @@ def test_endpoint_discovery_folds_legacy_generations(
             "glm-5.2",
             "glm-5.3",
             "glm-5.3-flash",
-            "glm-tts",
+            "glm-chat-mark",
             "glm-retired-mark",
             "glm-nodate",
             "glm-unknown-to-catalog",
@@ -471,7 +471,7 @@ def test_endpoint_discovery_drops_shutdown_models(
         [
             {"id": "m-dead", "shutdown_date": "2020-01-01"},
             {"id": "m-dying-today", "shutdown_date": today},
-            {"id": "m-live", "shutdown_date": "2099-06-01"},
+            {"id": "m-alive", "shutdown_date": "2099-06-01"},
         ],
     )
     models = asyncio.run(
@@ -484,8 +484,8 @@ def test_endpoint_discovery_drops_shutdown_models(
     # A shutdown date that has arrived (or is today) retires the model;
     # only future shutdown dates survive and carry the annotation.
     by_id = {model.id: model for model in models}
-    assert set(by_id) == {"m-live"}
-    assert by_id["m-live"].retire_date == "2099-06-01"
+    assert set(by_id) == {"m-alive"}
+    assert by_id["m-alive"].retire_date == "2099-06-01"
 
 
 def test_endpoint_discovery_orders_newest_first_with_id_ties(
@@ -557,4 +557,476 @@ def test_catalog_fallback_curates_generations_and_order(
         "glm-4.5-air",
         "glm-nodate",
     ]
+    assert all(model.source == "catalog" for model in models)
+
+
+# ---- dated snapshots and non-chat ids -------------------------------------------
+
+
+def _openai_slice_catalog() -> list[CatalogModel]:
+    """A catalog slice shaped like the real OpenAI families."""
+
+    def model(
+        model_id: str,
+        *,
+        name: str | None = None,
+        reasoning: bool = True,
+        family: str | None = None,
+        release_date: str | None = None,
+        deprecated: bool = False,
+    ) -> CatalogModel:
+        return CatalogModel(
+            id=model_id,
+            name=name or model_id,
+            reasoning=reasoning,
+            reasoning_options=(),
+            tool_call=True,
+            context_length=None,
+            deprecated=deprecated,
+            family=family,
+            release_date=release_date,
+        )
+
+    return [
+        model(
+            "gpt-6.1-terra",
+            name="GPT-6.1 Terra",
+            family="gpt-terra",
+            release_date="2026-10-26",
+        ),
+        model(
+            "gpt-6.1-terra-healthcare",
+            name="GPT-6.1 Terra Healthcare",
+            family="gpt-terra",
+            release_date="2026-11-02",
+        ),
+        model("gpt-5.5", name="GPT-5.5", family="gpt", release_date="2026-04-23"),
+        model("gpt-5.5-pro", name="GPT-5.5 Pro", family="gpt-pro", release_date="2026-04-23"),
+        model("gpt-5.4", name="GPT-5.4", family="gpt", release_date="2026-03-05"),
+        model(
+            "gpt-5.4-nano",
+            name="GPT-5.4 nano",
+            family="gpt-nano",
+            release_date="2026-03-17",
+        ),
+        model(
+            "gpt-4.1",
+            name="GPT-4.1",
+            reasoning=False,
+            family="gpt-4.1",
+            release_date="2025-04-14",
+        ),
+        model(
+            "gpt-4.1-security",
+            family="gpt-4.1-security",
+            release_date="2025-06-01",
+            deprecated=True,
+        ),
+    ]
+
+
+def test_snapshot_drops_when_alias_is_also_served(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_openai_listing(monkeypatch, ["gpt-4.1", "gpt-4.1-2025-04-14"])
+    models = asyncio.run(
+        discover_models(
+            protocol="openai",
+            base_url="https://api.example.com/v1",
+            api_key="k",
+            catalog_models=_openai_slice_catalog(),
+        )
+    )
+    # The undated alias represents the generation; its dated snapshot drops.
+    assert [model.id for model in models] == ["gpt-4.1"]
+
+
+def test_snapshot_without_alias_inherits_base_catalog_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_openai_listing(monkeypatch, ["gpt-5.4-2026-03-05"])
+    models = asyncio.run(
+        discover_models(
+            protocol="openai",
+            base_url="https://api.example.com/v1",
+            api_key="k",
+            catalog_models=_openai_slice_catalog(),
+        )
+    )
+    # The alias is absent, so the snapshot stays and carries the alias's
+    # catalog metadata (name, reasoning, release date).
+    assert [model.id for model in models] == ["gpt-5.4-2026-03-05"]
+    assert models[0].name == "GPT-5.4"
+    assert models[0].reasoning is True
+    assert models[0].release_date == "2026-03-05"
+
+
+def test_inherited_snapshot_metadata_feeds_family_folding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_openai_listing(monkeypatch, ["gpt-5.4-2026-03-05", "gpt-5.5"])
+    models = asyncio.run(
+        discover_models(
+            protocol="openai",
+            base_url="https://api.example.com/v1",
+            api_key="k",
+            catalog_models=_openai_slice_catalog(),
+        )
+    )
+    # The snapshot inherits the gpt family, so the newer gpt-5.5 folds it.
+    assert [model.id for model in models] == ["gpt-5.5"]
+
+
+def test_snapshot_uses_its_own_catalog_record_when_present(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    catalog = [
+        CatalogModel(
+            id="gpt-5.4-2026-03-05",
+            name="GPT-5.4 Snapshot",
+            reasoning=False,
+            reasoning_options=(),
+            tool_call=True,
+            context_length=None,
+            deprecated=False,
+            family="gpt-snapshot",
+            release_date="2026-01-05",
+        )
+    ] + _openai_slice_catalog()
+    _install_openai_listing(monkeypatch, ["gpt-5.4-2026-03-05", "gpt-5.5"])
+    models = asyncio.run(
+        discover_models(
+            protocol="openai",
+            base_url="https://api.example.com/v1",
+            api_key="k",
+            catalog_models=catalog,
+        )
+    )
+    # The snapshot's own record wins (no family fold, own name and date).
+    assert [model.id for model in models] == ["gpt-5.5", "gpt-5.4-2026-03-05"]
+    assert models[1].name == "GPT-5.4 Snapshot"
+    assert models[1].release_date == "2026-01-05"
+
+
+def test_invalid_snapshot_date_stays_plain_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_openai_listing(monkeypatch, ["m", "m-2026-13-45"])
+    catalog = [
+        CatalogModel(
+            id="m",
+            name=None,
+            reasoning=False,
+            reasoning_options=(),
+            tool_call=True,
+            context_length=None,
+            deprecated=False,
+            family="f",
+            release_date="2026-01-01",
+        )
+    ]
+    models = asyncio.run(
+        discover_models(
+            protocol="openai",
+            base_url="https://api.example.com/v1",
+            api_key="k",
+            catalog_models=catalog,
+        )
+    )
+    # "2026-13-45" is not a calendar date, so the id is no snapshot of "m".
+    assert [model.id for model in models] == ["m", "m-2026-13-45"]
+
+
+def test_catalog_unknown_non_chat_ids_drop(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_openai_listing(
+        monkeypatch,
+        [
+            "tts-1",
+            "text-embedding-3-large",
+            "gpt-4o-mini-transcribe",
+            "omni-moderation-latest",
+            "gpt-image-2.5-flare",
+            "gpt-realtime-2.1",
+            "gpt-live-1",
+        ],
+    )
+    models = asyncio.run(
+        discover_models(
+            protocol="openai",
+            base_url="https://api.example.com/v1",
+            api_key="k",
+        )
+    )
+    assert models == []
+
+
+def test_catalog_unknown_unlisted_shapes_stay(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_openai_listing(
+        monkeypatch,
+        ["chat-latest", "gpt-audio", "gpt-5-search-api", "MiniMax-M3.1-Flash", "Qwen/Qwen3-32B"],
+    )
+    models = asyncio.run(
+        discover_models(
+            protocol="openai",
+            base_url="https://api.example.com/v1",
+            api_key="k",
+        )
+    )
+    # Words outside the non-chat list must not filter unknown ids away.
+    assert [model.id for model in models] == [
+        "MiniMax-M3.1-Flash",
+        "Qwen/Qwen3-32B",
+        "chat-latest",
+        "gpt-5-search-api",
+        "gpt-audio",
+    ]
+
+
+def test_catalog_confirmed_chat_model_survives_word_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_openai_listing(monkeypatch, ["m-image"])
+    models = asyncio.run(
+        discover_models(
+            protocol="openai",
+            base_url="https://api.example.com/v1",
+            api_key="k",
+            catalog_models=[
+                CatalogModel(
+                    id="m-image",
+                    name="M Image Chat",
+                    reasoning=True,
+                    reasoning_options=(),
+                    tool_call=True,
+                    context_length=None,
+                    deprecated=False,
+                )
+            ],
+        )
+    )
+    # The catalog record wins over the id's non-chat-shaped word.
+    assert [model.id for model in models] == ["m-image"]
+
+
+def test_endpoint_discovery_realistic_openai_slice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A real-shaped OpenAI listing slims to the offerable chat models."""
+    _install_openai_listing(
+        monkeypatch,
+        [
+            "gpt-6.1-terra",
+            "gpt-6.1-terra-healthcare",
+            "gpt-5.5",
+            "gpt-5.5-pro",
+            "gpt-5.4",
+            "gpt-5.4-2026-03-05",
+            "gpt-4.1",
+            "gpt-4.1-2025-04-14",
+            "gpt-4.1-security-preview",
+            {"id": "gpt-5.4-nano", "shutdown_date": "2027-04-01"},
+            "tts-1",
+            "whisper-1",
+            "gpt-realtime-2.1",
+            "gpt-image-2.5-flare",
+            "omni-moderation-latest",
+            "chat-latest",
+            "gpt-audio",
+        ],
+    )
+    models = asyncio.run(
+        discover_models(
+            protocol="openai",
+            base_url="https://api.example.com/v1",
+            api_key="k",
+            catalog_models=_openai_slice_catalog(),
+        )
+    )
+    # Dated releases first (newest to oldest), undated ids last in id order:
+    # the older gpt generation folds, the alias+snapshot pair keeps the alias,
+    # the healthcare variant trails its base despite its later date, the
+    # deprecated base's uncataloged variant drops, catalog-unknown non-chat
+    # ids drop, unknown chat-shaped ids stay.
+    assert [model.id for model in models] == [
+        "gpt-6.1-terra",
+        "gpt-6.1-terra-healthcare",
+        "gpt-5.5",
+        "gpt-5.5-pro",
+        "gpt-5.4-nano",
+        "gpt-4.1",
+        "chat-latest",
+        "gpt-audio",
+    ]
+    # nano is the sixth entry now (index 5): dated group order is terra,
+    # terra-healthcare, 5.5, 5.5-pro, nano, 4.1.
+    assert models[4].retire_date == "2027-04-01"
+    assert models[4].name == "GPT-5.4 nano"
+
+
+# ---- qualifier variants ------------------------------------------------------------
+
+
+def _variant_model(
+    model_id: str,
+    *,
+    family: str | None = "f",
+    release_date: str | None = None,
+    deprecated: bool = False,
+    name: str | None = None,
+) -> CatalogModel:
+    """One catalog record for the qualifier-variant fixtures."""
+
+    return CatalogModel(
+        id=model_id,
+        name=name or model_id,
+        reasoning=True,
+        reasoning_options=(),
+        tool_call=True,
+        context_length=None,
+        deprecated=deprecated,
+        family=family,
+        release_date=release_date,
+    )
+
+
+def _discover_simple(
+    monkeypatch: pytest.MonkeyPatch, listing: list[Any], catalog: list[CatalogModel]
+) -> list[DiscoveredModel]:
+    _install_openai_listing(monkeypatch, listing)
+    return asyncio.run(
+        discover_models(
+            protocol="openai",
+            base_url="https://api.example.com/v1",
+            api_key="k",
+            catalog_models=catalog,
+        )
+    )
+
+
+def test_variant_with_later_date_keeps_base_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    catalog = [
+        _variant_model("m-9", release_date="2026-01-01"),
+        _variant_model("m-9-pro", release_date="2026-01-08"),
+    ]
+    models = _discover_simple(monkeypatch, ["m-9", "m-9-pro"], catalog)
+    # The variant's effective date is its base's, so it neither folds nor
+    # outranks the base despite its own later release date.
+    assert [model.id for model in models] == ["m-9", "m-9-pro"]
+
+
+def test_legacy_variant_folds_with_its_base_generation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    catalog = [
+        _variant_model("m-9", release_date="2026-01-01"),
+        _variant_model("m-9-pro", release_date="2026-02-01"),
+        _variant_model("m-10", release_date="2026-03-01"),
+    ]
+    models = _discover_simple(monkeypatch, ["m-9", "m-9-pro", "m-10"], catalog)
+    # The variant folds even though its own date is newer than its base's.
+    assert [model.id for model in models] == ["m-10"]
+
+
+def test_digit_suffix_generation_still_folds_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    catalog = [
+        _variant_model("m-9", release_date="2026-01-01"),
+        _variant_model("m-10", release_date="2026-03-01"),
+    ]
+    models = _discover_simple(monkeypatch, ["m-9", "m-10"], catalog)
+    # A digit-only suffix is a new generation, not a variant.
+    assert [model.id for model in models] == ["m-10"]
+
+
+def test_uncataloged_variant_of_deprecated_base_drops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    catalog = [
+        _variant_model("m-9", release_date="2026-01-01", deprecated=True),
+        _variant_model("m-10", release_date="2026-03-01"),
+    ]
+    models = _discover_simple(monkeypatch, ["m-9-pro"], catalog)
+    # The variant inherits its base's lifecycle, deprecated flag included.
+    assert models == []
+
+
+def test_uncataloged_variant_folds_with_older_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    catalog = [
+        _variant_model("m-9", release_date="2026-01-01"),
+        _variant_model("m-10", release_date="2026-03-01"),
+    ]
+    models = _discover_simple(monkeypatch, ["m-9-pro", "m-10"], catalog)
+    # Inherited family and release date fold the variant with its base's
+    # generation once a newer generation of the family is served too.
+    assert [model.id for model in models] == ["m-10"]
+
+
+def test_uncataloged_variant_of_newest_base_stays_lifecycle_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    catalog = [_variant_model("m-9", release_date="2026-01-01", name="M9")]
+    models = _discover_simple(monkeypatch, ["m-9", "m-9-pro"], catalog)
+    # The variant trails its base with lifecycle metadata only: no name,
+    # no reasoning capability is inherited.
+    assert [model.id for model in models] == ["m-9", "m-9-pro"]
+    assert models[0].name == "M9"
+    assert models[0].reasoning is True
+    assert models[1].name is None
+    assert models[1].reasoning is False
+    assert models[1].reasoning_options == ()
+    assert models[1].release_date == "2026-01-01"
+
+
+def test_region_marker_does_not_make_a_variant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    catalog = [_variant_model("m", release_date="2026-01-01", name="M")]
+    models = _discover_simple(monkeypatch, ["m", "m-0731@eu"], catalog)
+    # Stripping "@eu" leaves a digit-only suffix: no variant inheritance,
+    # so the id stays catalog-unknown and undated (sorted last).
+    assert [model.id for model in models] == ["m", "m-0731@eu"]
+    assert models[1].name is None
+    assert models[1].release_date is None
+
+
+def test_word_list_gates_variant_of_cataloged_chat_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    catalog = [
+        _variant_model(
+            "gpt-4o-mini", family="gpt-4o-mini", release_date="2024-05-01"
+        )
+    ]
+    models = _discover_simple(monkeypatch, ["gpt-4o-mini-transcribe"], catalog)
+    # The non-chat word list applies before qualifier inheritance.
+    assert models == []
+
+
+def test_catalog_fallback_applies_variant_rules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    catalog = [
+        _variant_model("m-9", release_date="2026-01-01"),
+        _variant_model("m-9-pro", release_date="2026-01-08"),
+        _variant_model("m-10", release_date="2026-03-01"),
+        _variant_model("m-11", release_date="2026-04-01"),
+        _variant_model("m-11-pro", release_date="2026-04-08"),
+    ]
+    _install_openai_listing(monkeypatch, FakeStatusError(404))
+    models = asyncio.run(
+        discover_models(
+            protocol="openai",
+            base_url="https://api.example.com/v1",
+            api_key="k",
+            catalog_models=catalog,
+        )
+    )
+    # Same effective dates as the endpoint path: m-9/m-9-pro/m-10 fold,
+    # the newest generation keeps base and variant, base first.
+    assert [model.id for model in models] == ["m-11", "m-11-pro"]
     assert all(model.source == "catalog" for model in models)

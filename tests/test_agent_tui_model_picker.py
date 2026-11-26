@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -328,6 +329,31 @@ def test_modals_fit_narrow_terminal_without_clipping(tmp_path: Path) -> None:
             help_dialog = app.screen.query_one("#help-screen")
             assert help_dialog.region.x >= 0 and help_dialog.region.right <= 56
             assert help_dialog.region.bottom <= 18
+
+    asyncio.run(scenario())
+
+
+
+def test_model_picker_row_annotates_retire_date(tmp_path: Path) -> None:
+    """A model's provider-published retire date shows in its row label."""
+    first, second = make_grouped_entries(tmp_path)
+    retiring = replace(first, retire_date="2026-12-11")
+    app = make_grouped_app(
+        tmp_path,
+        {retiring.id: FakeTuiSession(retiring, []), second.id: FakeTuiSession(second, [])},
+        retiring,
+        second,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            picker = await open_model_picker(pilot, app)
+            prompts = [str(option.prompt) for option in picker.options]
+            retiring_prompt = next(prompt for prompt in prompts if "gpt-6-luna" in prompt)
+            assert "· retires 2026-12-11" in retiring_prompt
+            plain_prompt = next(prompt for prompt in prompts if "zhipu/glm-4.7" in prompt)
+            assert "retires" not in plain_prompt
 
     asyncio.run(scenario())
 

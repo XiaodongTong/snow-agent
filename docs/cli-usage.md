@@ -367,6 +367,7 @@ providers:
             values: [low, high]
         thinking_params:        # 可选：按模型进一步覆盖思考参数名
           effort: reasoning_effort
+        retire_date: "2027-06-01"  # 可选：供应商发布的下线日期（YYYY-MM-DD）
 default_model: zhipu/glm-4.7    # 可选；省略时默认选第一个条目
 ```
 
@@ -374,6 +375,7 @@ default_model: zhipu/glm-4.7    # 可选；省略时默认选第一个条目
 - `api_key`（内联，随 models.yaml 以 0600 权限保存，文件本身列入工具敏感路径）或 `api_key_file`（单行明文，按请求即时读取）必须恰好其一；密钥不进环境变量、日志或 shell，缺失/空白/含换行返回 `model_api_key_invalid`。
 - `thinking_params`（可选，可用于 `providers[*]`、`providers[*].models[*]` 或 `models[*]`）：覆盖思考强度的参数名或翻译模式（如 `thinking_type`、`thinking_adaptive`、`enable_thinking`、`effort_only`、`passthrough`，或按 `effort`/`toggle`/`budget` 指定字段路径与取值映射）；模型级覆盖叠加在供应商级之上。
 - `headers`（可选，可用于 `providers[*]`、`providers[*].models[*]` 或 `models[*]`）：按端点附加或覆盖 HTTP 请求头（例如只认旧版 `x-api-key: "{api_key}"` 或 `anthropic-version: "2023-06-01"` 的第三方 Anthropic 兼容端点）。
+- `retire_date`（可选，仅 `providers[*].models[*]`）：供应商发布的模型下线日期（`YYYY-MM-DD`，也可写 YAML 原生日期），由 `agent setup` / `/connect` 随清单保存；非法值（无法解析为日历日期，含带时间部分的形式）返回 `model_config_invalid`。`agent setup` 拉取结果、`/model` 与 `agent models` 的输出据此标注。
 - 模型选择优先级：`--model ID` > `default_model` > 第一个条目；id 区分大小写，未匹配返回 `model_not_found`。
 - 配置缺失返回 `model_config_missing`；YAML 或字段不合法返回 `model_config_invalid`；两段均为空返回 `model_config_empty`。
 
@@ -397,7 +399,14 @@ printf '%s\n' "$VLLM_KEY" | snow-agent agent setup --provider my-vllm --protocol
 
 1. 拉取 models.dev 供应商目录（扁平 JSON，顶层即 provider id 到条目的映射；缓存于 `$SNOW_AGENT_CONFIG_DIR/provider-catalog.json`，7 天刷新、失败回退旧缓存；`SNOW_AGENT_CATALOG_URL` 可覆盖端点；拉取或校验失败且无缓存返回 `provider_catalog_unavailable`）。目录解析具备字段级容错：无法解析的供应商条目，以及没有目录 api 且无随包端点的条目，自动跳过并记录结构化日志（无端点记 `provider_catalog_provider_skipped`）；随包端点条目损坏时丢弃该条并记日志，对应供应商按无端点跳过，不影响其余条目。缺少或损坏元数据的模型条目自动降级为无思考强度选项的普通可用模型，不会崩溃或产生脏数据。
 2. 过滤并选择供应商（焦点留在搜索框，直接 `↑`/`↓` 移动高亮、Enter 选中、空结果不误选，首屏不显示无效的 Esc 返回提示），或选择自定义端点接入自建 vLLM/Ollama 等（自填 provider slug 与协议，base URL 允许 loopback http）。
-3. 凭据拆分为两个连续单输入步骤：先确认或编辑 base URL（目录供应商预填其目录地址或内置端点，直接回车采用），再聚焦遮罩 API key，粘贴/输入后回车立即拉取模型清单（非交互模式经 `--api-key-stdin` 从标准输入读取单行密钥，或经 `--api-key-file PATH` 引用密钥文件）；从供应商 `GET /models` 拉取模型清单（Anthropic 协议走官方 SDK `GET /v1/models`），目录元数据补齐每模型的思考强度选项。供应商会长期继续返回已淘汰模型，因此清单收敛为当前可选模型：端点已公布且到达的 `shutdown_date` 的模型（OpenAI 家端点随清单发布该日期）、目录标记 `deprecated` 或非文本对话（音频/图像输出、无工具调用）的模型被剔除，同一目录模型族（`family`）内的旧代折叠为最新在售代，目录不认识的模型一律保留（自建端点不被误伤），结果按目录 `release_date` 新到旧排序（无日期者殿后），临近下线的模型行标注 `retires <日期>`；端点无清单路由或不可达时回退目录列表并应用同样的收敛，鉴权/限流错误就地报错。后续步骤可用 Esc 逐步返回并保留表单草稿。
+3. 凭据拆分为两个连续单输入步骤：先确认或编辑 base URL（目录供应商预填其目录地址或内置端点，直接回车采用），再聚焦遮罩 API key，粘贴/输入后回车立即拉取模型清单（非交互模式经 `--api-key-stdin` 从标准输入读取单行密钥，或经 `--api-key-file PATH` 引用密钥文件）；从供应商 `GET /models` 拉取模型清单（Anthropic 协议走官方 SDK `GET /v1/models`），目录元数据补齐每模型的思考强度选项与下线日期。目录供应商按「`--provider` id 精确 → 大小写不敏感」解析；给了 `--base-url` 且该地址（忽略末尾斜杠）等于某目录供应商的 API base 时沿用该供应商的模型元数据，显示名保持用户给的 slug，其余地址按自定义端点处理。供应商会长期继续返回已淘汰模型，因此清单收敛为当前可选模型：
+   - 端点已公布且到达的 `shutdown_date` 的模型（OpenAI 家端点随清单发布该日期）、目录标记 `deprecated` 或非文本对话（音频/图像输出、无工具调用）的模型被剔除；
+   - 带日期的快照 id（如 `gpt-4.1-2025-04-14`）在其无日期别名也在清单中时剔除（别名代表该代）；快照没有自有目录记录时继承别名的目录记录再应用同样规则；
+   - 目录未收录且 id 完整分段命中非对话产品词（tts、whisper、transcribe、diarize、embedding、embeddings、embed、rerank、reranker、realtime、live、moderation、guard、image、video、sora、dall）的模型剔除——目录记录优先，`gpt-audio`、`gpt-5-search-api` 这类目录确认的对话模型不受词表影响；
+   - 同一目录模型族（`family`）内的旧代折叠为最新在售代；末段含字母的限定词变体（`-healthcare`、`-highspeed`、`-pro`、`-preview` 等，末尾 `@region` 标记先忽略）是同代变体，折叠与排序使用其基座（前缀 id，须已收录且同族）的发布日期——变体排在基座之后、也不会把基座挤掉，旧代的变体随基座一代一起折叠；纯数字后缀（`-5`、`-0813`、ISO 日期）是新一代或快照，折叠行为照旧；目录未收录的限定词变体若基座已收录，只继承基座的弃用状态、族与发布日期，不继承名称与思考强度等能力元数据；剩余无任何目录依据的模型一律保留（自建端点不被误伤）；
+   - 结果按目录 `release_date` 新到旧排序（无日期者殿后），临近下线的模型行标注 `retires <日期>`。
+
+   端点无清单路由或不可达时回退目录列表并应用同样的收敛，鉴权/限流错误就地报错。清单在保存时固定：已到下线日的模型届时仍会留在已保存的清单里，直到重新执行 `agent setup`（或 `/connect` 选同一供应商 id）刷新。后续步骤可用 Esc 逐步返回并保留表单草稿。
 4. 在模型列表中按 Enter 或点击目标模型，立即作为默认模型将供应商段原子写入 models.yaml（0600、flock 串行、写前校验、保留已有内容；已有 `default_model` 优先，若其引用的条目在本次合并中消失则改用本次所选或移除）并直接进入会话，无需额外保存按钮。同一向导流程也以模态界面运行于已配置供应商的会话内（聊天中 `/connect`）：保存即合并进该会话加载的 models.yaml 并刷新模型列表，当前模型保持不变。
 
 ### agent models：离线查看模型目录
@@ -408,7 +417,7 @@ snow-agent agent models --json
 snow-agent agent models --config ./llm/models.yaml
 ```
 
-只读配置元数据（id、provider、provider_name、protocol、上游 model、reasoning、default 标记、配置路径），不读密钥文件、不访问网络。文本模式每行一个模型并附配置路径；`--json` 输出 `{schema_version, ok, models:[{id, provider, provider_name, protocol, model, reasoning, default}], config_path}`。
+只读配置元数据（id、provider、provider_name、protocol、上游 model、reasoning、retire_date、default 标记、配置路径），不读密钥文件、不访问网络。文本模式每行一个模型并附配置路径；发布了下线日期的模型带 `retires: <日期>` 标记（在 `[default]` 标记之前）。`--json` 输出 `{schema_version, ok, models:[{id, provider, provider_name, protocol, model, reasoning, retire_date, default}], config_path}`（`retire_date` 未知时为 `null`）。
 
 ### agent chat：交互式 TUI 对话
 
@@ -425,7 +434,7 @@ snow-agent agent chat --config ./llm/models.yaml --cwd /workspace/repo
 - ctrl+o 切换工具详情：开启后的工具行额外打印输入参数 JSON（参数非法时显示原始片段）与结果摘要（成功可见路径、写入字节数、行数/匹配数及 `truncated` 状态与 `note`，失败可见错误码与错误消息）。参数与结果摘要分别按 4096 UTF-8 字节上限裁剪并标注 `…[truncated]`。详情数据全部取自工具结果信封，展示层不读取工作区文件，敏感路径保护不被绕过。
 - ctrl+t 或 `/view` 切换「只看最终回复」模式：开启后不再打印思考行、工具行及工具前的过渡文本，每轮仅保留用户消息、最终答复、错误块与新建文件清单。它与 ctrl+o 都只作用于开启之后的输出：已打印的行不受影响也无法补显；状态行右侧以 `final-only` / `tool-detail` 标记显示开关状态，切换时各打印一行说明；开关只在本会话内有效，不改变会话历史。错误块（`error[code]: …` 与 `next: …`）在任何过滤模式下都打印。
 - up/down 在多行或换行输入内先移动光标，到首/末行边界才召回本会话输入历史（回到最新时恢复离开前的草稿）；ctrl+r 搜索历史，结果仅回填输入区。输入区随内容增高（1–8 行），到上限后在内部滚动。
-- 斜杠命令：草稿行首输入 `/` 打开候选菜单（最多 5 行；输入过滤、up/down 选择、tab 补全、esc 关闭并保留正文）；`/model`（或 `/model <id>` 直接切换）打开 13 行的可搜索模型选择弹窗（按供应商分组，分隔行不可选，焦点留在查询框即可直接用 `↑`/`↓` 移动高亮并 Enter 确认）；所选模型带 `reasoning_options` 时继续弹出思考强度选择弹窗（高度自适应，最多 8 行选项；选项来自配置里的目录数据，按内置翻译模式表与 `thinking_params` 覆盖映射为对应供应商的参数；选「provider default」则不发送任何思考参数），选中后状态行显示 `thinking: <档位>`；`/connect` 在空闲时打开与首跑向导同一流程的 18 行内联模态供应商配置向导（详见「agent chat 内的 /connect」）；`/clear` 在空闲时重置模型上下文与输入召回，并打印分隔线 `── conversation cleared · model context reset ──`，已打印的对话行保留在终端滚动缓冲中（运行中或排队时要求先用 ctrl+c 停止 / up 撤回）；`/skills` 列出生效 skill（名称、来源、简介与 skipped 诊断），`/skills <name>` 显式触发该 skill；`/help` 与空草稿 `?` 打开同一 16 行帮助弹窗列出当前会话信息、斜杠命令与快捷键。模态弹窗均为键盘操作的限定高度内联弹窗（填充整行宽、无可见滚动条、高度不超过终端）；未知命令就地提示并保留输入，不发送给模型，行首以 `\` 开头可把 `/xxx` 按正文发送。
+- 斜杠命令：草稿行首输入 `/` 打开候选菜单（最多 5 行；输入过滤、up/down 选择、tab 补全、esc 关闭并保留正文）；`/model`（或 `/model <id>` 直接切换）打开 13 行的可搜索模型选择弹窗（按供应商分组，分隔行不可选，焦点留在查询框即可直接用 `↑`/`↓` 移动高亮并 Enter 确认；带下线日期的模型行在思考后缀后标注 `· retires <日期>`）；所选模型带 `reasoning_options` 时继续弹出思考强度选择弹窗（高度自适应，最多 8 行选项；选项来自配置里的目录数据，按内置翻译模式表与 `thinking_params` 覆盖映射为对应供应商的参数；选「provider default」则不发送任何思考参数），选中后状态行显示 `thinking: <档位>`；`/connect` 在空闲时打开与首跑向导同一流程的 18 行内联模态供应商配置向导（详见「agent chat 内的 /connect」）；`/clear` 在空闲时重置模型上下文与输入召回，并打印分隔线 `── conversation cleared · model context reset ──`，已打印的对话行保留在终端滚动缓冲中（运行中或排队时要求先用 ctrl+c 停止 / up 撤回）；`/skills` 列出生效 skill（名称、来源、简介与 skipped 诊断），`/skills <name>` 显式触发该 skill；`/help` 与空草稿 `?` 打开同一 16 行帮助弹窗列出当前会话信息、斜杠命令与快捷键。模态弹窗均为键盘操作的限定高度内联弹窗（填充整行宽、无可见滚动条、高度不超过终端）；未知命令就地提示并保留输入，不发送给模型，行首以 `\` 开头可把 `/xxx` 按正文发送。
 - 已知终端行为：常驻区在屏幕底部收缩时（草稿减行、菜单或弹窗关闭）会留下空白行，直到后续输出或常驻区增长将其顶掉，滚动缓冲中不会遗留内容；终端尺寸变化时应用清空可见屏幕并重绘常驻区，此前打印的对话行仍保留在滚动缓冲中，向上滚动即可看到，应用自身从不清除滚动缓冲。
 - 会话历史在内部以协议中立的部件化格式维护：空闲时经 `/model` 切换模型（同协议或跨协议）均保留当前对话上下文（用户消息、助手回答与工具往来完整保留；thinking/signature 与 `redacted_thinking` 等推理载荷保留在中立历史中，由目标协议按需回放或忽略），不再清空对话。
 - `/connect`：在已配置至少一家供应商的会话内继续添加供应商，打开与首跑向导同一流程的模态向导（目录供应商或自定义端点 → base URL → 遮罩 API key → 拉取模型清单 → Enter 确认保存）。运行中或停止中的轮次会先要求 ctrl+c 结束当前轮（提示保留草稿），与 `/model` 一致。保存把新供应商合并进本会话实际加载的 models.yaml（`--config` 或配置目录解析结果；已有其他供应商、`default_model` 与全部顶层内容原样保留，已有有效 `default_model` 不被改写），随后立即刷新本会话的 `/model` 列表（按供应商分组展示所有已配置供应商，含本次新增；可直接继续 `/connect` 连续添加多家）；当前模型与对话上下文保持不动，直到用户经 `/model` 主动切换。取消（连续两次 ctrl+c）或出错（拉取/保存失败就地报错，可重试或退出）都回到聊天，会话与既有配置不变。密钥只经遮罩输入框进入向导内存草稿，不进入聊天记录、日志或工作区工具可读范围：打开向导即把当前配置文件加入敏感路径保护，保存后新条目的密钥路径（内联密钥即 models.yaml 本身）并入本会话的保护集合。

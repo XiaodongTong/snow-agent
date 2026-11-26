@@ -211,6 +211,9 @@ class ModelPickerScreen(ModalScreen[Any]):
                 index = option_list.option_count  # index of the option below
                 marker = "● " if entry.id == self._current_id else "  "
                 suffix = " · thinking" if thinking_choices(entry) else ""
+                retire_date = getattr(entry, "retire_date", None)
+                if retire_date:
+                    suffix += f" · retires {retire_date}"
                 option_list.add_option(Option(f"{marker}{entry.id}{suffix}", id=entry.id))
                 if entry.id == self._current_id:
                     highlight_index = index

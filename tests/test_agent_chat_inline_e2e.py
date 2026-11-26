@@ -340,11 +340,23 @@ def test_inline_toggle_notes_clear_divider_and_model_popup(tmp_path: Path) -> No
         _assert_no_screen_takeover(cli.raw_output())
 
         # /model opens the bounded inline popup: the 13-row picker frame
-        # replaces the base region rows while it is open
+        # replaces the base region rows while it is open; the row of the
+        # model with a provider-published shutdown date carries the retire
+        # marker, the plain row does not
         _submit(cli, "/model")
         picker_position = _wait_plain(cli, _MODEL_PICKER_TITLE).find(_MODEL_PICKER_TITLE)
         picker_hint_position = _plain(cli).find(_MODEL_PICKER_HINT, picker_position)
         assert picker_hint_position > picker_position, "the picker frame rendered incompletely"
+        picker_render = _plain(cli)[picker_position:]
+        assert any(
+            "e2e-sunset-model" in line and "· retires 2027-06-01" in line
+            for line in picker_render.splitlines()
+        )
+        assert all(
+            "retires" not in line
+            for line in picker_render.splitlines()
+            if "e2e-chat-model" in line
+        )
         _assert_no_screen_takeover(cli.raw_output())
 
         # escape closes the popup: the base region frame renders again and no

@@ -111,7 +111,18 @@ class LocalEndpoints:
             def do_GET(self) -> None:  # noqa: N802 - http.server API name
                 if self.path.startswith("/v1/models"):
                     outer.models_requests += 1
-                    payload = {"object": "list", "data": [{"id": "glm-e2e-a"}, {"id": "glm-e2e-b"}]}
+                    payload = {
+                        "object": "list",
+                        "data": [
+                            {"id": "glm-e2e-a", "shutdown_date": "2027-06-01"},
+                            {"id": "glm-e2e-b"},
+                            # A dated snapshot whose alias is also served and a
+                            # catalog-unknown non-chat product: both must be
+                            # curated away before the wizard lists anything.
+                            {"id": "glm-e2e-b-2025-01-15"},
+                            {"id": "e2e-whisper-mini"},
+                        ],
+                    }
                     self._reply(200, json.dumps(payload).encode("utf-8"))
                     return
                 outer.catalog_requests += 1
@@ -403,8 +414,21 @@ def test_first_run_wizard_saves_config_and_enters_chat(tmp_path: Path) -> None:
         _press(cli, "e2e-key-1", _ENTER)
 
         # Model stage: single Enter on highlighted model immediately saves and
-        # enters chat (no second Enter on a Save button).
+        # enters chat (no second Enter on a Save button). The endpoint's four
+        # ids curate to two rows: the dated snapshot folds into its served
+        # alias and the non-chat product word drops; the shutdown date the
+        # endpoint published annotates the retiring row.
         cli.wait_for("2 models (endpoint)")
+        cli.wait_for("retires 2027-06-01")
+        retiring_rows = [
+            line for line in cli.screen_text().splitlines() if "glm-e2e-a" in line
+        ]
+        assert any(
+            "thinking" in row and "retires 2027-06-01" in row for row in retiring_rows
+        )
+        model_stage = cli.screen_text()
+        assert "glm-e2e-b-2025-01-15" not in model_stage
+        assert "whisper" not in model_stage
         time.sleep(0.4)
         _press(cli, _ENTER)
 
@@ -429,6 +453,9 @@ def test_first_run_wizard_saves_config_and_enters_chat(tmp_path: Path) -> None:
     assert read_api_key(config.entries[0]) == "e2e-key-1"
     assert config.entries[0].reasoning is True
     assert config.entries[0].reasoning_options == ({"type": "effort", "values": ["low", "high"]},)
+    # The endpoint-published shutdown date survived the save/reload round trip.
+    assert config.entries[0].retire_date == "2027-06-01"
+    assert config.entries[1].retire_date is None
     # The real catalog loader cached its copy inside the config directory.
     assert (config_dir / "provider-catalog.json").is_file()
 
@@ -582,18 +609,24 @@ _PASTE_OFF = "\x1b[201~"
 
 
 def _chat_env(config_dir: Path, endpoints: LocalEndpoints) -> dict[str, str]:
-    """A saved single-model configuration that points at the fake endpoint."""
+    """A saved provider configuration that points at the fake endpoint.
+
+    The second model carries a provider-published shutdown date so the
+    model picker can be asserted to annotate retiring models.
+    """
     config_dir.mkdir(parents=True, exist_ok=True)
     (config_dir / "models.yaml").write_text(
         f"""\
-default_model: e2e-chat-model
-models:
-  - id: e2e-chat-model
-    provider: e2e
+default_model: e2e/e2e-chat-model
+providers:
+  - id: e2e
     protocol: openai
     base_url: {endpoints.base_url}
-    model: e2e-chat-model
     api_key_file: k.env
+    models:
+      - id: e2e-chat-model
+      - id: e2e-sunset-model
+        retire_date: "2027-06-01"
 """,
         encoding="utf-8",
     )

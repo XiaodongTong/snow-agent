@@ -746,6 +746,12 @@ class ProviderSetupFlow(Vertical):
         catalog_models: list[Any] = []
         if self._provider is not None:
             catalog_models = list(self._catalog.models_for(self._provider.id))
+        else:
+            # A custom endpoint may still be a catalog provider reached
+            # through a different slug; its base URL resolves the metadata.
+            match = self._catalog.match_endpoint(pending["provider_id"], pending["base_url"])
+            if match is not None:
+                catalog_models = list(self._catalog.models_for(match.provider.id))
         self._set_cred_status("Fetching models from the provider…")
         try:
             models = await self._model_lister(
@@ -817,6 +823,7 @@ class ProviderSetupFlow(Vertical):
                     if model.reasoning_options
                     else {}
                 ),
+                **({"retire_date": model.retire_date} if model.retire_date else {}),
             }
             for model in self._discovered
         ]

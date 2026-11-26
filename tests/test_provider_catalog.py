@@ -181,6 +181,82 @@ def test_provider_lookup_missing_or_without_api_is_none() -> None:
     assert catalog.provider("missing") is None
 
 
+# ---- match_endpoint ----------------------------------------------------------------
+
+
+def test_match_endpoint_hits_id_exactly_then_case_insensitively() -> None:
+    catalog = ProviderCatalog(FAKE_DOC)
+    exact = catalog.match_endpoint("zhipu")
+    assert exact is not None
+    assert exact.matched_by == "id"
+    assert exact.provider.id == "zhipu"
+    lowered = catalog.match_endpoint("OpenAI")
+    assert lowered is not None
+    assert lowered.matched_by == "id"
+    assert lowered.provider.id == "openai"
+    assert lowered.provider.name == "OpenAI"
+
+
+def test_match_endpoint_by_base_url_ignores_trailing_slashes() -> None:
+    catalog = ProviderCatalog(FAKE_DOC)
+    match = catalog.match_endpoint(None, "https://open.bigmodel.cn/api/paas/v4/")
+    assert match is not None
+    assert match.matched_by == "base_url"
+    assert match.provider.id == "zhipu"
+    # The catalog side is normalized too: query without the slash matches a
+    # recorded api_base that carries one, and vice versa.
+    again = catalog.match_endpoint(None, "https://api.minimaxi.com/anthropic")
+    assert again is not None
+    assert again.matched_by == "base_url"
+    assert again.provider.id == "minimax-anthropic"
+
+
+def test_match_endpoint_prefers_id_over_base_url() -> None:
+    catalog = ProviderCatalog(FAKE_DOC)
+    match = catalog.match_endpoint("openai", "https://open.bigmodel.cn/api/paas/v4")
+    assert match is not None
+    assert match.matched_by == "id"
+    assert match.provider.id == "openai"
+
+
+def test_match_endpoint_without_any_hit_is_none() -> None:
+    catalog = ProviderCatalog(FAKE_DOC)
+    assert catalog.match_endpoint("missing") is None
+    assert catalog.match_endpoint(None, "https://unknown.example/v1") is None
+    assert catalog.match_endpoint(None, None) is None
+    assert catalog.match_endpoint("missing", "https://unknown.example/v1") is None
+
+
+def test_match_endpoint_shared_base_url_picks_lowest_id() -> None:
+    doc = _doc(
+        {
+            "relayb": {"name": "Relay B", "api": "https://shared.example/v1"},
+            "relaya": {"name": "Relay A", "api": "https://shared.example/v1/"},
+        }
+    )
+    match = ProviderCatalog(doc).match_endpoint(None, "https://shared.example/v1")
+    assert match is not None
+    assert match.matched_by == "base_url"
+    assert match.provider.id == "relaya"  # smallest id in code-point order
+
+
+def test_match_endpoint_base_url_skips_providers_without_valid_endpoint() -> None:
+    doc = _doc(
+        {
+            "good": {"name": "Good", "api": "https://good.example/v1"},
+            # No api and no bundled endpoint: never base-URL matchable.
+            "noapi": {"name": "No API", "models": {"m1": {}}},
+            # A broken api value disqualifies the provider entirely.
+            "badurl": {"name": "Bad URL", "api": "http://plain.example/v1"},
+        }
+    )
+    catalog = ProviderCatalog(doc)
+    match = catalog.match_endpoint(None, "https://good.example/v1")
+    assert match is not None
+    assert match.provider.id == "good"
+    assert catalog.match_endpoint(None, "http://plain.example/v1") is None
+
+
 def test_catalog_api_overrides_bundled_endpoint() -> None:
     catalog = ProviderCatalog(
         {
