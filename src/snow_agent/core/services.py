@@ -509,7 +509,17 @@ def agent_setup_provider(
     api_key_file: str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Non-interactive provider setup: discover models and save to models.yaml."""
+    """Non-interactive provider setup: discover models and save to models.yaml.
+
+    The catalog provider is resolved with ``match_endpoint``: by id
+    (exact first, then case-insensitive) and, when ``--base-url`` is
+    given, by comparing it against the catalog API bases. A match supplies
+    the endpoint default, the protocol and the per-model metadata; when
+    only the base URL matches, the user's slug stays the display name.
+    Endpoint-published shutdown dates persist as per-model ``retire_date``;
+    the result's model dicts always carry the key (``None`` when unknown),
+    while the saved YAML mapping omits it without a date.
+    """
     from .agent_models import (
         _CONTROL_RE,
         _PROVIDER_ID_RE,
@@ -628,10 +638,11 @@ def agent_setup_provider(
 
     catalog_provider = None
     catalog_models = ()
+    matched_by: str | None = None
     if base_url is None:
         catalog = load_catalog()
-        catalog_provider = catalog.provider(provider_id)
-        if catalog_provider is None:
+        match = catalog.match_endpoint(provider_id)
+        if match is None:
             raise SnowError(
                 "provider_not_found",
                 f"Provider {provider_id!r} is not in the provider catalog and"
@@ -642,15 +653,19 @@ def agent_setup_provider(
                 ),
                 details={"provider": provider_id},
             )
-        catalog_models = tuple(catalog.models_for(provider_id))
+        catalog_provider = match.provider
+        matched_by = match.matched_by
+        catalog_models = tuple(catalog.models_for(catalog_provider.id))
     else:
         try:
             catalog = load_catalog()
-            catalog_provider = catalog.provider(provider_id)
-            catalog_models = tuple(catalog.models_for(provider_id))
+            match = catalog.match_endpoint(provider_id, base_url)
         except SnowError:
-            catalog_provider = None
-            catalog_models = ()
+            match = None
+        if match is not None:
+            catalog_provider = match.provider
+            matched_by = match.matched_by
+            catalog_models = tuple(catalog.models_for(match.provider.id))
 
     effective_base_url = (
         base_url if base_url is not None else catalog_provider.api_base
@@ -675,7 +690,11 @@ def agent_setup_provider(
     effective_name = (
         name.strip()
         if name is not None
-        else (catalog_provider.name if catalog_provider is not None else provider_id)
+        else (
+            catalog_provider.name
+            if catalog_provider is not None and matched_by == "id"
+            else provider_id
+        )
     )
 
     discovered = asyncio.run(
@@ -746,6 +765,7 @@ def agent_setup_provider(
                     if model.reasoning_options
                     else {}
                 ),
+                **({"retire_date": model.retire_date} if model.retire_date else {}),
             }
             for model in discovered
         ]
@@ -780,6 +800,7 @@ def agent_setup_provider(
                 "reasoning_options": [
                     dict(option) for option in model.reasoning_options
                 ],
+                "retire_date": model.retire_date,
             }
             for model in discovered
         ],

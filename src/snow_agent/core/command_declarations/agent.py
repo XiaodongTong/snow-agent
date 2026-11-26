@@ -60,10 +60,13 @@ AGENT_SETUP = _leaf(
         " [--config PATH] [--api-key-stdin | --api-key-file PATH] [--dry-run]"
     ),
     details=(
-        "Non-interactive equivalent of the first-run TUI setup wizard. Looks up"
-        " --provider ID in the models.dev catalog to prefill base_url, protocol"
-        " and display name (or configures a custom endpoint when --base-url URL"
-        " is supplied). The API key is read from standard input (--api-key-stdin)"
+        "Non-interactive equivalent of the first-run TUI setup wizard. Resolves"
+        " --provider ID against the models.dev catalog (exact first, then"
+        " case-insensitively) to prefill base_url, protocol and display name;"
+        " with --base-url URL that equals a catalog provider's API base, the"
+        " provider's model metadata still applies while the given slug stays"
+        " the display name (any other URL configures a custom endpoint). The"
+        " API key is read from standard input (--api-key-stdin)"
         " or referenced from a key file (--api-key-file PATH); secrets are never"
         " accepted as command-line arguments and never appear in output or logs."
         " Connects to the provider's model listing endpoint (enriched with"
@@ -133,7 +136,7 @@ AGENT_SETUP = _leaf(
         "stdout: provider summary, discovered models and saved config path;"
         " --json: {schema_version, ok, saved, config_path, provider:{id, name,"
         " protocol, base_url}, default_model, source, models:[{id, selection_id,"
-        " name, reasoning, reasoning_options}]}."
+        " name, reasoning, reasoning_options, retire_date}]}."
     ),
     errors=(
         ("invalid_provider_id", "The --provider value is not a valid provider slug."),
@@ -192,9 +195,10 @@ AGENT_MODELS = _leaf(
     usage="snow-agent agent models [--config PATH]",
     details=(
         "Reads only the model configuration metadata: selection id, provider,"
-        " protocol, upstream model id and the default flag. Provider model ids"
-        " are namespaced as '<provider id>/<model id>'. Key files are not read"
-        " and no network access happens."
+        " protocol, upstream model id and the default flag. Models with a"
+        " provider-published shutdown date carry a retires marker. Provider"
+        " model ids are namespaced as '<provider id>/<model id>'. Key files are"
+        " not read and no network access happens."
     ),
     options=(
         _value("--config", "PATH", "Path to a models.yaml file; overrides the default location."),
@@ -206,9 +210,10 @@ AGENT_MODELS = _leaf(
     ),
     output=(
         "stdout: one line per model (id, provider, protocol, upstream model id,"
-        " default marker) plus the config path; --json:"
+        " retires marker for published shutdown dates, default marker) plus the"
+        " config path; --json:"
         " {schema_version, ok, models:[{id, provider, provider_name, protocol,"
-        " model, reasoning, default}], config_path}."
+        " model, reasoning, retire_date, default}], config_path}."
     ),
     errors=(
         ("model_config_missing", "No models.yaml exists at the resolved location."),

@@ -1051,6 +1051,8 @@ def _cmd_agent_setup(parsed: ParsedInvocation) -> int:
         )
     for model in models:
         marker = "  · thinking" if model["reasoning"] else ""
+        if model["retire_date"]:
+            marker += f"  · retires {model['retire_date']}"
         default_tag = (
             "  [default]" if model["selection_id"] == result["default_model"] else ""
         )
@@ -1066,7 +1068,10 @@ def _cmd_agent_models(parsed: ParsedInvocation) -> int:
         return 0
     print(f"Model configs ({result['config_path']}):")
     for model in result["models"]:
-        marker = "  [default]" if model["default"] else ""
+        marker = ""
+        if model.get("retire_date"):
+            marker = f"  retires: {model['retire_date']}"
+        marker += "  [default]" if model["default"] else ""
         print(
             f"  {model['id']}  provider: {model['provider']}"
             f"  protocol: {model['protocol']}  model: {model['model']}{marker}"

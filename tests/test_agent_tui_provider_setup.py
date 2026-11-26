@@ -1126,3 +1126,151 @@ def test_setup_wizard_lists_every_provider_without_a_cap(tmp_path: Path) -> None
             assert app.query_one("#base-url", Input).value == "https://api.example.com/p319/v1"
 
     asyncio.run(scenario())
+
+
+def test_setup_wizard_custom_endpoint_resolves_catalog_by_base_url(
+    tmp_path: Path,
+) -> None:
+    """A custom slug whose base URL equals a catalog api_base inherits its metadata."""
+    config_path = tmp_path / "models.yaml"
+    captured: list[dict[str, Any]] = []
+    saved: list[dict[str, Any]] = []
+
+    async def lister(**kwargs: Any) -> list[Any]:
+        captured.append(kwargs)
+        return _discovered()
+
+    def saver(path: Path, provider: dict[str, Any], *, default_model: str) -> Path:
+        saved.append(provider)
+        return _default_provider_saver(path, provider, default_model=default_model)
+
+    app = tui.ProviderSetupApp(
+        config_path=config_path,
+        catalog_loader=_mini_catalog,
+        model_lister=lister,
+        saver=saver,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await wait_for_stage(app, pilot, "#provider-list")
+            await pilot.press("enter")  # first option: Custom endpoint
+            await wait_for_stage(app, pilot, "#custom-id")
+            app.query_one("#custom-id", Input).value = "myrelay"
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#base-url")
+            # zhipu's catalog api_base under a different slug
+            app.query_one("#base-url", Input).value = "https://open.bigmodel.cn/api/paas/v4"
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#api-key")
+            app.query_one("#api-key", Input).value = "relay-key"
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#model-list")
+            await pilot.press("enter")  # save and exit
+
+    asyncio.run(scenario())
+    # The zhipu catalog models backed the custom endpoint's discovery.
+    assert [model.id for model in captured[0]["catalog_models"]] == ["glm-4.7"]
+    # A base-URL-only match never renames the custom slug.
+    assert "name" not in saved[0]
+    assert app.result == config_path
+
+
+def test_setup_wizard_custom_endpoint_unknown_base_url_gets_no_catalog_models(
+    tmp_path: Path,
+) -> None:
+    config_path = tmp_path / "models.yaml"
+    captured: list[dict[str, Any]] = []
+
+    async def lister(**kwargs: Any) -> list[Any]:
+        captured.append(kwargs)
+        return _discovered()
+
+    app = tui.ProviderSetupApp(
+        config_path=config_path,
+        catalog_loader=_mini_catalog,
+        model_lister=lister,
+        saver=_default_provider_saver,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await wait_for_stage(app, pilot, "#provider-list")
+            await pilot.press("enter")  # first option: Custom endpoint
+            await wait_for_stage(app, pilot, "#custom-id")
+            app.query_one("#custom-id", Input).value = "myrelay"
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#base-url")
+            app.query_one("#base-url", Input).value = "https://my.endpoint/v1"
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#api-key")
+            app.query_one("#api-key", Input).value = "relay-key"
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#model-list")
+
+    asyncio.run(scenario())
+    assert captured[0]["catalog_models"] == []
+
+
+def test_setup_wizard_save_persists_retire_date(tmp_path: Path) -> None:
+    """Endpoint-published shutdown dates reach the saved provider mapping."""
+    from snow_agent.core.provider_models import DiscoveredModel
+
+    config_path = tmp_path / "cfg" / "models.yaml"
+    saved: list[dict[str, Any]] = []
+
+    def saver(path: Path, provider: dict[str, Any], *, default_model: str) -> Path:
+        saved.append(provider)
+        return _default_provider_saver(path, provider, default_model=default_model)
+
+    async def lister(**kwargs: Any) -> list[Any]:
+        return [
+            DiscoveredModel(
+                id="glm-sun",
+                name="GLM Sun",
+                reasoning=False,
+                reasoning_options=(),
+                source="endpoint",
+                retire_date="2027-06-01",
+            ),
+            DiscoveredModel(
+                id="glm-moon",
+                name="GLM Moon",
+                reasoning=True,
+                reasoning_options=({"type": "toggle"},),
+                source="endpoint",
+            ),
+        ]
+
+    app = tui.ProviderSetupApp(
+        config_path=config_path,
+        catalog_loader=_mini_catalog,
+        model_lister=lister,
+        saver=saver,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await wait_for_stage(app, pilot, "#provider-list")
+            app.query_one("#provider-filter", Input).value = "zhip"
+            await pilot.pause()
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#base-url")
+            await pilot.press("enter")  # accepts the catalog default
+            await wait_for_stage(app, pilot, "#api-key")
+            app.query_one("#api-key", Input).value = "retire-key"
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#model-list")
+            await pilot.press("enter")  # first model saves and exits
+
+    asyncio.run(scenario())
+    models = saved[0]["models"]
+    assert models[0]["retire_date"] == "2027-06-01"
+    assert "retire_date" not in models[1]
+
+    import yaml
+
+    doc = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    saved_models = {model["id"]: model for model in doc["providers"][0]["models"]}
+    assert saved_models["glm-sun"]["retire_date"] == "2027-06-01"
+    assert "retire_date" not in saved_models["glm-moon"]
