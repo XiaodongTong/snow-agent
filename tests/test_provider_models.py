@@ -8,6 +8,7 @@ with fakes, so no network access happens. Async entry points run through
 from __future__ import annotations
 
 import asyncio
+from datetime import date
 from types import SimpleNamespace
 from typing import Any
 
@@ -446,14 +447,14 @@ def test_endpoint_discovery_folds_legacy_generations(
         )
     )
     # The glm family folds to its newest served release; catalog-deprecated
-    # and non-chat models drop; unknown ids and family members without a
-    # release date stay; newest release first, unknown dates last.
+    # and non-chat models drop; the catalog covers this endpoint, so the
+    # uncatalogued id drops too; family members without a release date stay,
+    # newest release first, unknown dates last.
     assert [model.id for model in models] == [
         "glm-5.3-flash",
         "glm-5.3",
         "glm-4.5-air",
         "glm-nodate",
-        "glm-unknown-to-catalog",
     ]
     assert all(model.source == "endpoint" for model in models)
     assert models[0].release_date == "2026-08-26"
@@ -463,15 +464,14 @@ def test_endpoint_discovery_folds_legacy_generations(
 def test_endpoint_discovery_drops_shutdown_models(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from datetime import date
-
-    today = date.today().isoformat()
     _install_openai_listing(
         monkeypatch,
         [
             {"id": "m-dead", "shutdown_date": "2020-01-01"},
-            {"id": "m-dying-today", "shutdown_date": today},
-            {"id": "m-alive", "shutdown_date": "2099-06-01"},
+            {"id": "m-dying-today", "shutdown_date": date.today().isoformat()},
+            {"id": "m-dying-later", "shutdown_date": "2099-06-01"},
+            {"id": "m-unparseable", "shutdown_date": "not-a-date"},
+            {"id": "m-alive"},
         ],
     )
     models = asyncio.run(
@@ -481,11 +481,9 @@ def test_endpoint_discovery_drops_shutdown_models(
             api_key="k",
         )
     )
-    # A shutdown date that has arrived (or is today) retires the model;
-    # only future shutdown dates survive and carry the annotation.
-    by_id = {model.id: model for model in models}
-    assert set(by_id) == {"m-alive"}
-    assert by_id["m-alive"].retire_date == "2099-06-01"
+    # A published shutdown date is the deprecation notice, arrived or not;
+    # an unparseable one is no notice.
+    assert [model.id for model in models] == ["m-alive", "m-unparseable"]
 
 
 def test_endpoint_discovery_orders_newest_first_with_id_ties(
@@ -531,11 +529,20 @@ def test_endpoint_discovery_orders_newest_first_with_id_ties(
                     family="f",
                     release_date="2026-05-05",
                 ),
+                CatalogModel(
+                    id="m-nodate",
+                    name=None,
+                    reasoning=False,
+                    reasoning_options=(),
+                    tool_call=True,
+                    context_length=None,
+                    deprecated=False,
+                ),
             ],
         )
     )
     # Equal release dates (alias + dated snapshot) both stay in id order;
-    # the superseded generation drops; models without dates sort last.
+    # the superseded generation drops; catalog models without dates sort last.
     assert [model.id for model in models] == ["m-alias", "m-snapshot", "m-nodate"]
 
 
@@ -737,7 +744,7 @@ def test_invalid_snapshot_date_stays_plain_id(
     assert [model.id for model in models] == ["m", "m-2026-13-45"]
 
 
-def test_catalog_unknown_non_chat_ids_drop(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_non_chat_product_ids_drop(monkeypatch: pytest.MonkeyPatch) -> None:
     _install_openai_listing(
         monkeypatch,
         [
@@ -748,6 +755,9 @@ def test_catalog_unknown_non_chat_ids_drop(monkeypatch: pytest.MonkeyPatch) -> N
             "gpt-image-2.5-flare",
             "gpt-realtime-2.1",
             "gpt-live-1",
+            "gpt-audio",
+            "gpt-audio-1.5",
+            "gpt-6.2-astra-healthcare",
         ],
     )
     models = asyncio.run(
@@ -760,10 +770,12 @@ def test_catalog_unknown_non_chat_ids_drop(monkeypatch: pytest.MonkeyPatch) -> N
     assert models == []
 
 
-def test_catalog_unknown_unlisted_shapes_stay(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_custom_endpoint_keeps_uncatalogued_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _install_openai_listing(
         monkeypatch,
-        ["chat-latest", "gpt-audio", "gpt-5-search-api", "MiniMax-M3.1-Flash", "Qwen/Qwen3-32B"],
+        ["chat-latest", "gpt-5-search-api", "MiniMax-M3.1-Flash", "Qwen/Qwen3-32B"],
     )
     models = asyncio.run(
         discover_models(
@@ -772,17 +784,75 @@ def test_catalog_unknown_unlisted_shapes_stay(monkeypatch: pytest.MonkeyPatch) -
             api_key="k",
         )
     )
-    # Words outside the non-chat list must not filter unknown ids away.
+    # Nothing catalog-known: a custom endpoint's models are never filtered
+    # away by missing metadata.
     assert [model.id for model in models] == [
         "MiniMax-M3.1-Flash",
         "Qwen/Qwen3-32B",
         "chat-latest",
         "gpt-5-search-api",
-        "gpt-audio",
     ]
 
 
-def test_catalog_confirmed_chat_model_survives_word_list(
+def test_uncatalogued_models_drop_where_catalog_covers_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_openai_listing(monkeypatch, ["gpt-6.2-astra", "gpt-5.5", "chat-latest"])
+    models = asyncio.run(
+        discover_models(
+            protocol="openai",
+            base_url="https://api.example.com/v1",
+            api_key="k",
+            catalog_models=[
+                CatalogModel(
+                    id=known,
+                    name=known,
+                    reasoning=False,
+                    reasoning_options=(),
+                    tool_call=True,
+                    context_length=None,
+                    deprecated=False,
+                )
+                for known in ("gpt-6.2-astra", "gpt-5.5")
+            ],
+        )
+    )
+    # Known (2) at least twice the unknown (1): the catalog evidently
+    # describes this provider, so uncatalogued ids are what it leaves out.
+    assert [model.id for model in models] == ["gpt-5.5", "gpt-6.2-astra"]
+
+
+def test_uncatalogued_models_stay_while_catalog_is_sparse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_openai_listing(monkeypatch, ["glm-5.3", "vendor-chat-a"])
+    models = asyncio.run(
+        discover_models(
+            protocol="openai",
+            base_url="https://api.example.com/v1",
+            api_key="k",
+            catalog_models=_glm_catalog_models(),
+        )
+    )
+    # Known (1) below twice the unknown (1): the catalog does not describe
+    # this endpoint, so its uncatalogued model stays.
+    assert [model.id for model in models] == ["glm-5.3", "vendor-chat-a"]
+
+    _install_openai_listing(
+        monkeypatch, ["glm-5.3", "glm-5.3-flash", "glm-4.5-air", "vendor-chat-a"]
+    )
+    models = asyncio.run(
+        discover_models(
+            protocol="openai",
+            base_url="https://api.example.com/v1",
+            api_key="k",
+            catalog_models=_glm_catalog_models(),
+        )
+    )
+    assert [model.id for model in models] == ["glm-5.3-flash", "glm-5.3", "glm-4.5-air"]
+
+
+def test_word_list_applies_despite_catalog_record(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _install_openai_listing(monkeypatch, ["m-image"])
@@ -804,8 +874,9 @@ def test_catalog_confirmed_chat_model_survives_word_list(
             ],
         )
     )
-    # The catalog record wins over the id's non-chat-shaped word.
-    assert [model.id for model in models] == ["m-image"]
+    # The word list wins: catalogs do list a few audio or transcription
+    # models as chat models.
+    assert models == []
 
 
 def test_endpoint_discovery_realistic_openai_slice(
@@ -842,25 +913,17 @@ def test_endpoint_discovery_realistic_openai_slice(
             catalog_models=_openai_slice_catalog(),
         )
     )
-    # Dated releases first (newest to oldest), undated ids last in id order:
-    # the older gpt generation folds, the alias+snapshot pair keeps the alias,
-    # the healthcare variant trails its base despite its later date, the
-    # deprecated base's uncataloged variant drops, catalog-unknown non-chat
-    # ids drop, unknown chat-shaped ids stay.
+    # Dated releases first (newest to oldest): the older gpt generation
+    # folds, each alias+snapshot pair keeps the alias, the model with a
+    # published shutdown date drops, so do the healthcare, audio and other
+    # non-chat ids, and the uncatalogued chat-latest and security-preview
+    # drop because the catalog covers this endpoint.
     assert [model.id for model in models] == [
         "gpt-6.1-terra",
-        "gpt-6.1-terra-healthcare",
         "gpt-5.5",
         "gpt-5.5-pro",
-        "gpt-5.4-nano",
         "gpt-4.1",
-        "chat-latest",
-        "gpt-audio",
     ]
-    # nano is the sixth entry now (index 5): dated group order is terra,
-    # terra-healthcare, 5.5, 5.5-pro, nano, 4.1.
-    assert models[4].retire_date == "2027-04-01"
-    assert models[4].name == "GPT-5.4 nano"
 
 
 # ---- qualifier variants ------------------------------------------------------------
