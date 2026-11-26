@@ -136,7 +136,7 @@ AGENT_SETUP = _leaf(
         "stdout: provider summary, discovered models and saved config path;"
         " --json: {schema_version, ok, saved, config_path, provider:{id, name,"
         " protocol, base_url}, default_model, source, models:[{id, selection_id,"
-        " name, reasoning, reasoning_options, retire_date}]}."
+        " name, reasoning, reasoning_options}]}."
     ),
     errors=(
         ("invalid_provider_id", "The --provider value is not a valid provider slug."),
@@ -195,9 +195,8 @@ AGENT_MODELS = _leaf(
     usage="snow-agent agent models [--config PATH]",
     details=(
         "Reads only the model configuration metadata: selection id, provider,"
-        " protocol, upstream model id and the default flag. Models with a"
-        " provider-published shutdown date carry a retires marker. Provider"
-        " model ids are namespaced as '<provider id>/<model id>'. Key files are"
+        " protocol, upstream model id and the default flag. Provider model"
+        " ids are namespaced as '<provider id>/<model id>'. Key files are"
         " not read and no network access happens."
     ),
     options=(
@@ -210,10 +209,9 @@ AGENT_MODELS = _leaf(
     ),
     output=(
         "stdout: one line per model (id, provider, protocol, upstream model id,"
-        " retires marker for published shutdown dates, default marker) plus the"
-        " config path; --json:"
+        " default marker) plus the config path; --json:"
         " {schema_version, ok, models:[{id, provider, provider_name, protocol,"
-        " model, reasoning, retire_date, default}], config_path}."
+        " model, reasoning, default}], config_path}."
     ),
     errors=(
         ("model_config_missing", "No models.yaml exists at the resolved location."),

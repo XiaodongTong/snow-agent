@@ -9,8 +9,7 @@ select. Two sections are understood and may coexist in one file:
 - ``providers``: guided-setup entries. Each provider holds ``id``,
   ``protocol``, ``base_url`` and one of ``api_key`` (inline) or
   ``api_key_file``, plus the fetched ``models`` list with per-model
-  metadata (``name``, ``reasoning``, ``reasoning_options`` and the
-  optional provider-published ``retire_date``). A provider
+  metadata (``name``, ``reasoning``, ``reasoning_options``). A provider
   model's selection id is ``<provider id>/<model id>``.
 
 Relative key paths resolve against the YAML file's directory; key files
@@ -30,7 +29,6 @@ import re
 import tempfile
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
-from datetime import date, datetime
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -51,7 +49,6 @@ _PROVIDER_REQUIRED_FIELDS = ("id", "protocol", "base_url")
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _PROVIDER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 @dataclass(frozen=True)
@@ -70,8 +67,6 @@ class ModelEntry:
     reasoning_options: tuple[Mapping[str, Any], ...] = ()
     thinking_params: Mapping[str, Any] | None = None
     headers: Mapping[str, str] | None = None
-    #: Provider-published shutdown date (ISO), surfaced in the model picker.
-    retire_date: str | None = None
 
     @property
     def display_provider(self) -> str:
@@ -298,8 +293,7 @@ def describe_models(config: ModelsConfig) -> list[dict[str, Any]]:
     """Return display metadata for ``snow agent models`` in configuration order.
 
     The dicts contain ids, provider (raw id and display name), protocol,
-    upstream model id, reasoning support, the provider-published
-    ``retire_date`` (``None`` when unknown) and the default flag; key file
+    upstream model id, reasoning support and the default flag; key file
     paths and key contents are never included. The flag marks the entry an
     unqualified selection would use: ``default_model`` when set, otherwise
     the first entry (the selection priority).
@@ -313,7 +307,6 @@ def describe_models(config: ModelsConfig) -> list[dict[str, Any]]:
             "protocol": entry.protocol,
             "model": entry.model,
             "reasoning": entry.reasoning,
-            "retire_date": entry.retire_date,
             "default": entry.id == effective,
         }
         for entry in config.entries
@@ -799,7 +792,6 @@ def _parse_provider(
                     provider_thinking, model_values["thinking_params"]
                 ),
                 headers=_merge_headers(provider_headers, model_values["headers"]),
-                retire_date=model_values["retire_date"],
             )
         )
     return entries
@@ -867,55 +859,13 @@ def _parse_provider_model(
         provider_index=provider_index,
         model_index=model_index,
     )
-    retire_date = _parse_retire_date(
-        raw,
-        config_path,
-        where,
-        provider_index=provider_index,
-        model_index=model_index,
-    )
     return f"{provider_id}/{model_id}", {
         "id": model_id,
         "reasoning": reasoning,
         "reasoning_options": options,
         "thinking_params": thinking_params,
         "headers": headers,
-        "retire_date": retire_date,
     }
-
-
-def _parse_retire_date(
-    raw: Mapping[str, Any],
-    config_path: Path,
-    where: str,
-    **details: Any,
-) -> str | None:
-    """Validate the optional provider-published shutdown date.
-
-    Accepts the ISO string form and the YAML-native date object an
-    unquoted ``2027-06-01`` parses to; anything else (datetimes, ints,
-    impossible dates) is rejected.
-    """
-    value = raw.get("retire_date")
-    if value is None:
-        return None
-    if isinstance(value, date) and not isinstance(value, datetime):
-        return value.isoformat()
-    if isinstance(value, str) and _ISO_DATE_RE.match(value) is not None:
-        try:
-            date.fromisoformat(value)
-            return value
-        except ValueError:
-            pass
-    raise _invalid(
-        config_path,
-        f"The 'retire_date' of {where} in {config_path} must be a"
-        " YYYY-MM-DD calendar date.",
-        "Set 'retire_date' to the shutdown date the provider published,"
-        " or remove the field.",
-        field="retire_date",
-        **details,
-    )
 
 
 def _parse_reasoning_fields(

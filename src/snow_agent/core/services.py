@@ -516,9 +516,6 @@ def agent_setup_provider(
     given, by comparing it against the catalog API bases. A match supplies
     the endpoint default, the protocol and the per-model metadata; when
     only the base URL matches, the user's slug stays the display name.
-    Endpoint-published shutdown dates persist as per-model ``retire_date``;
-    the result's model dicts always carry the key (``None`` when unknown),
-    while the saved YAML mapping omits it without a date.
     """
     from .agent_models import (
         _CONTROL_RE,
@@ -765,7 +762,6 @@ def agent_setup_provider(
                     if model.reasoning_options
                     else {}
                 ),
-                **({"retire_date": model.retire_date} if model.retire_date else {}),
             }
             for model in discovered
         ]
@@ -800,7 +796,6 @@ def agent_setup_provider(
                 "reasoning_options": [
                     dict(option) for option in model.reasoning_options
                 ],
-                "retire_date": model.retire_date,
             }
             for model in discovered
         ],

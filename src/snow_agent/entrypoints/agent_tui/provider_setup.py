@@ -564,8 +564,6 @@ class ProviderSetupFlow(Vertical):
         self._model_labels = {}
         for model in models:
             label = model.id + ("  · thinking" if model.reasoning else "")
-            if getattr(model, "retire_date", None):
-                label += f"  · retires {model.retire_date}"
             self._model_labels[model.id] = label
             option_list.add_option(Option(label, id=model.id))
         body.mount(option_list)
@@ -823,7 +821,6 @@ class ProviderSetupFlow(Vertical):
                     if model.reasoning_options
                     else {}
                 ),
-                **({"retire_date": model.retire_date} if model.retire_date else {}),
             }
             for model in self._discovered
         ]

@@ -15,17 +15,18 @@ Providers keep serving models long after they stopped being worth offering,
 so the merged list is curated down to the models a chat agent would
 reasonably pick, newest first:
 
-- Models whose endpoint-published ``shutdown_date`` has passed are dropped
+- Models with an endpoint-published ``shutdown_date`` are dropped: the
+  published date is the provider's deprecation notice, arrived or not
   (OpenAI-family endpoints publish one; others omit it).
 - Dated snapshots (``base-YYYY-MM-DD``) whose ``base`` alias is also served
   are dropped - the alias represents the generation.
+- Ids with a full segment naming a non-chat product line (tts, whisper,
+  embedding, image, audio, moderation, ...) are dropped whatever the
+  catalog says about them.
 - Models the catalog marks ``deprecated``, or catalog-known models that are
-  not text chat models (audio/image/embedding outputs, no tool calling),
-  are dropped. A dated snapshot with no catalog record of its own inherits
-  its ``base`` alias's catalog record, so the same rules reach it.
-- Catalog-unknown ids whose full segments hit a non-chat product word
-  (tts, whisper, embedding, image, moderation, ...) are dropped; catalog
-  records always win, and unknown ids missing every word stay.
+  not text chat models (no tool calling), are dropped. A dated snapshot
+  with no catalog record of its own inherits its ``base`` alias's catalog
+  record, so the same rules reach it.
 - A lettered qualifier variant (``-pro``, ``-highspeed``, ``-healthcare``,
   trailing ``@region`` markers ignored) with no catalog record of its own
   inherits only its base's lifecycle: deprecated flag, family and release
@@ -38,8 +39,10 @@ reasonably pick, newest first:
   share one family, so a same-generation variant can neither displace its
   base nor outrank it, while older generations fold together with their
   variants.
-- Remaining models the catalog knows nothing about always stay - a custom
-  endpoint's models must never be filtered away by missing metadata.
+- Models the catalog knows nothing about stay on a custom endpoint, and on
+  a catalog provider only while the catalog-known models are fewer than
+  twice their number: a catalog that evidently describes the provider
+  leaves an id out on purpose (specialty endpoint or alias).
 """
 
 from __future__ import annotations
@@ -80,8 +83,6 @@ class DiscoveredModel:
     source: str
     #: Catalog release date (ISO) used for newest-first ordering.
     release_date: str | None = None
-    #: Shutdown date (ISO) published by the provider's listing route.
-    retire_date: str | None = None
 
 
 def _openai_listing_client(base_url: str, api_key: str) -> Any:
@@ -235,11 +236,12 @@ _SNAPSHOT_RE = re.compile(r"^(?P<base>.+)-(?P<date>\d{4}-\d{2}-\d{2})$")
 #: Any ASCII letter, marking a qualifier suffix segment (``-pro`` vs ``0813``).
 _ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
 
-#: Full-segment product words that mark non-chat models. Applied only to
-#: ids the catalog does not know, so a catalog-confirmed chat model never
-#: drops because of its name.
+#: Full-segment product words that mark non-chat models, whatever the
+#: catalog says (it lists a few transcription and audio models as chat).
 _NON_CHAT_WORDS = frozenset(
     {
+        "audio",
+        "healthcare",
         "tts",
         "whisper",
         "transcribe",
@@ -274,7 +276,8 @@ def _curate_endpoint_models(
     kept: list[tuple[EndpointModel, CatalogModel | None]] = []
     dropped_retired = dropped_catalog = dropped_snapshots = dropped_non_chat = 0
     for record in seen.values():
-        if _is_retired(record.retire_date):
+        if record.retire_date is not None:
+            # The published shutdown date is the deprecation notice itself.
             dropped_retired += 1
             continue
         base = _snapshot_base(record.id)
@@ -282,11 +285,7 @@ def _curate_endpoint_models(
             # The undated alias is served too; it stands for the generation.
             dropped_snapshots += 1
             continue
-        if (
-            record.id not in catalog_by_id
-            and (base is None or base not in catalog_by_id)
-            and _is_non_chat_id(record.id)
-        ):
+        if _is_non_chat_id(record.id):
             dropped_non_chat += 1
             continue
         catalog_model = _resolve_catalog_model(record.id, catalog_by_id)
@@ -294,6 +293,7 @@ def _curate_endpoint_models(
             dropped_catalog += 1
             continue
         kept.append((record, catalog_model))
+    kept, dropped_uncatalogued = _drop_uncatalogued(kept)
     kept = _fold_superseded(kept, catalog_by_id)
     effective_dates = {
         record.id: _effective_release_date(record.id, catalog_model, catalog_by_id)
@@ -309,7 +309,6 @@ def _curate_endpoint_models(
             ),
             source="endpoint",
             release_date=catalog_model.release_date if catalog_model else None,
-            retire_date=record.retire_date,
         )
         for record, catalog_model in kept
     ]
@@ -323,8 +322,28 @@ def _curate_endpoint_models(
         dropped_catalog=dropped_catalog,
         dropped_snapshots=dropped_snapshots,
         dropped_non_chat=dropped_non_chat,
+        dropped_uncatalogued=dropped_uncatalogued,
     )
     return out
+
+
+def _drop_uncatalogued(
+    entries: list[tuple[EndpointModel, CatalogModel | None]],
+) -> tuple[list[tuple[EndpointModel, CatalogModel | None]], int]:
+    """Drop catalog-unknown models where the catalog covers the endpoint.
+
+    A custom endpoint (nothing catalog-known) keeps them all. For a catalog
+    provider they are dropped once the catalog-known models are at least
+    twice their number: such a catalog evidently describes what the provider
+    serves for chat, and an uncatalogued id is a specialty endpoint or an
+    alias it leaves out on purpose. Returns the kept entries and the count
+    dropped.
+    """
+    known = sum(1 for _record, catalog_model in entries if catalog_model is not None)
+    unknown = len(entries) - known
+    if known < 2 * unknown:
+        return entries, 0
+    return [entry for entry in entries if entry[1] is not None], unknown
 
 
 def _snapshot_base(model_id: str) -> str | None:
@@ -393,7 +412,7 @@ def _resolve_catalog_model(
 
 
 def _is_non_chat_id(model_id: str) -> bool:
-    """Whether a catalog-unknown id names a non-chat product line.
+    """Whether an id names a non-chat product line.
 
     The id is lowercased and split on non-alphanumeric runs; every full
     segment is compared against the word list.
@@ -407,7 +426,11 @@ def _curate_catalog_models(
     catalog_by_id: Mapping[str, CatalogModel],
 ) -> list[DiscoveredModel]:
     """Curate the catalog fallback list with the same rules."""
-    usable = [model for model in catalog_models if not _catalog_blocked(model)]
+    usable = [
+        model
+        for model in catalog_models
+        if not _catalog_blocked(model) and not _is_non_chat_id(model.id)
+    ]
     folded = _fold_superseded([(None, model) for model in usable], catalog_by_id)
     effective_dates = {
         catalog_model.id: _effective_release_date(
@@ -428,15 +451,6 @@ def _curate_catalog_models(
     ]
     _sort_newest_first(out, effective_dates)
     return out
-
-
-def _is_retired(retire_date: str | None) -> bool:
-    if retire_date is None:
-        return False
-    try:
-        return date.fromisoformat(retire_date) <= date.today()
-    except ValueError:
-        return False
 
 
 def _catalog_blocked(catalog_model: CatalogModel | None) -> bool:

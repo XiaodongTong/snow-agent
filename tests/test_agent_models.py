@@ -371,7 +371,6 @@ def test_describe_models_shape_order_and_default_flag(tmp_path: Path) -> None:
             "protocol": "openai",
             "model": "gpt-6-luna",
             "reasoning": False,
-            "retire_date": None,
             "default": False,
         },
         {
@@ -381,7 +380,6 @@ def test_describe_models_shape_order_and_default_flag(tmp_path: Path) -> None:
             "protocol": "anthropic",
             "model": "MiniMax-M3.1-flash",
             "reasoning": False,
-            "retire_date": None,
             "default": True,
         },
     ]
@@ -528,64 +526,6 @@ def test_duplicate_namespaced_id_collides_with_flat_entry(tmp_path: Path) -> Non
     with pytest.raises(SnowError) as exc:
         load_models_config(path)
     assert "Duplicate model id 'my-vllm/gpt-6-luna'" in exc.value.message
-
-
-# ---- provider model retire_date -----------------------------------------------------
-
-
-def test_provider_model_retire_date_parsed(tmp_path: Path) -> None:
-    doc = yaml.safe_load(PROVIDER_YAML)
-    doc["providers"][0]["models"][0]["retire_date"] = "2026-12-11"
-    path = _write_yaml(tmp_path, yaml.safe_dump(doc))
-    config = load_models_config(path)
-    assert config.entries[0].retire_date == "2026-12-11"
-    assert config.entries[1].retire_date is None
-
-
-def test_provider_model_retire_date_missing_or_null_is_none(tmp_path: Path) -> None:
-    doc = yaml.safe_load(PROVIDER_YAML)
-    doc["providers"][0]["models"][0]["retire_date"] = None
-    path = _write_yaml(tmp_path, yaml.safe_dump(doc))
-    config = load_models_config(path)
-    assert all(entry.retire_date is None for entry in config.entries)
-
-
-def test_provider_model_retire_date_yaml_native_date(tmp_path: Path) -> None:
-    """An unquoted 2027-06-01 parses as a YAML date and normalizes to ISO."""
-    text = PROVIDER_YAML.replace(
-        "      - id: glm-4.7\n",
-        "      - id: glm-4.7\n        retire_date: 2027-06-01\n",
-    )
-    path = _write_yaml(tmp_path, text)
-    config = load_models_config(path)
-    assert config.entries[0].retire_date == "2027-06-01"
-
-
-@pytest.mark.parametrize(
-    "value",
-    ["not-a-date", "2026-13-45", "2026-12-11T00:00:00", 20261211, True],
-    ids=["text", "impossible-date", "datetime", "basic-format-int", "bool"],
-)
-def test_provider_model_retire_date_invalid(tmp_path: Path, value: object) -> None:
-    doc = yaml.safe_load(PROVIDER_YAML)
-    doc["providers"][0]["models"][0]["retire_date"] = value
-    path = _write_yaml(tmp_path, yaml.safe_dump(doc))
-    with pytest.raises(SnowError) as exc:
-        load_models_config(path)
-    assert exc.value.code == "model_config_invalid"
-    assert exc.value.details["provider_index"] == 0
-    assert exc.value.details["model_index"] == 0
-    assert exc.value.details["field"] == "retire_date"
-    assert exc.value.next_steps
-
-
-def test_describe_models_includes_retire_date(tmp_path: Path) -> None:
-    doc = yaml.safe_load(PROVIDER_YAML)
-    doc["providers"][0]["models"][0]["retire_date"] = "2027-04-01"
-    path = _write_yaml(tmp_path, yaml.safe_dump(doc))
-    described = {item["id"]: item for item in describe_models(load_models_config(path))}
-    assert described["zhipu/glm-4.7"]["retire_date"] == "2027-04-01"
-    assert described["zhipu/glm-4.6"]["retire_date"] is None
 
 
 # ---- save_provider ----------------------------------------------------------------

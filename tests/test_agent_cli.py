@@ -249,41 +249,6 @@ def test_agent_models_text_lists_configs(models_yaml: Path, capsys) -> None:
     assert KEY_MARKER not in out and "k.env" not in out
 
 
-def test_agent_models_text_marks_retiring_models(tmp_path: Path, capsys) -> None:
-    """Provider-published shutdown dates render as `retires:` before [default]."""
-    import yaml
-
-    config_dir = tmp_path / "llm"
-    config_dir.mkdir(parents=True)
-    (config_dir / "k.env").write_text(KEY_MARKER + "\n", encoding="utf-8")
-    yaml_path = config_dir / "models.yaml"
-    doc = {
-        "default_model": "sunset/gpt-test",
-        "providers": [
-            {
-                "id": "sunset",
-                "protocol": "openai",
-                "base_url": "https://api.sunset.example/v1",
-                "api_key_file": "k.env",
-                "models": [
-                    {"id": "gpt-test", "retire_date": "2027-06-01"},
-                    {"id": "gpt-next"},
-                ],
-            }
-        ],
-    }
-    yaml_path.write_text(yaml.safe_dump(doc), encoding="utf-8")
-
-    code, out, err = cli(capsys, "agent", "models", "--config", str(yaml_path))
-    assert code == 0 and err == ""
-    lines = [line for line in out.splitlines() if line.strip().startswith("sunset/")]
-    assert lines == [
-        "  sunset/gpt-test  provider: sunset  protocol: openai"
-        "  model: gpt-test  retires: 2027-06-01  [default]",
-        "  sunset/gpt-next  provider: sunset  protocol: openai  model: gpt-next",
-    ]
-
-
 def test_agent_models_json_shape_has_no_key_material(
     models_yaml: Path, capsys
 ) -> None:
@@ -306,7 +271,6 @@ def test_agent_models_json_shape_has_no_key_material(
         "protocol": "openai",
         "model": "gpt-6-luna",
         "reasoning": False,
-        "retire_date": None,
         "default": True,
     }
     assert models[1]["default"] is False and models[1]["model"] == "MiniMax-M3.1-flash"
@@ -1382,7 +1346,6 @@ def test_setup_provider_slug_case_insensitive_uses_catalog_metadata(
     assert model_doc["name"] == "GLM Chat"
     assert model_doc["reasoning"] is True
     assert model_doc["reasoning_options"] == [{"type": "effort", "values": ["low", "high"]}]
-    assert "retire_date" not in model_doc
 
 
 def test_setup_custom_slug_matching_catalog_base_url_keeps_slug_name(
@@ -1430,191 +1393,4 @@ def test_setup_custom_slug_matching_catalog_base_url_keeps_slug_name(
     assert payload["models"][0]["name"] == "GLM Chat"
     assert payload["models"][0]["reasoning"] is True
 
-
-def test_setup_persists_endpoint_retire_dates(
-    snow_config: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys,
-) -> None:
-    """Endpoint-published shutdown dates persist; absent dates write no key."""
-    import types
-
-    import yaml
-
-    from snow_agent.cli import app as cli_app
-    from snow_agent.core import provider_catalog, provider_models
-    from snow_agent.core.provider_catalog import ProviderCatalog
-    from snow_agent.core.provider_models import DiscoveredModel
-
-    fake_catalog = ProviderCatalog(
-        {
-            "sunset": {
-                "name": "Sunset",
-                "api": "https://api.sunset.example/v1",
-                "models": {
-                    "gpt-test": {"name": "GPT Test", "reasoning": False},
-                },
-            }
-        }
-    )
-    monkeypatch.setattr(provider_catalog, "load_catalog", lambda force=False: fake_catalog)
-
-    async def fake_discover(**kwargs: Any) -> list[DiscoveredModel]:
-        return [
-            DiscoveredModel(
-                id="gpt-test",
-                name="GPT Test",
-                reasoning=False,
-                reasoning_options=(),
-                source="endpoint",
-                retire_date="2027-06-01",
-            ),
-            DiscoveredModel(
-                id="gpt-next",
-                name="GPT Next",
-                reasoning=True,
-                reasoning_options=({"type": "toggle"},),
-                source="endpoint",
-            ),
-        ]
-
-    monkeypatch.setattr(provider_models, "discover_models", fake_discover)
-
-    fake_stdin = types.SimpleNamespace(
-        buffer=io.BytesIO(b"sunset-key\n"),
-        isatty=lambda: False,
-    )
-    monkeypatch.setattr(cli_app.sys, "stdin", fake_stdin, raising=False)
-
-    code, payload = json_out(
-        capsys, "agent", "setup", "--provider", "sunset", "--api-key-stdin", "--json"
-    )
-    assert code == 0
-    by_id = {model["id"]: model for model in payload["models"]}
-    assert by_id["gpt-test"]["retire_date"] == "2027-06-01"
-    # The --json result always carries the key; unknown dates are null.
-    assert by_id["gpt-next"]["retire_date"] is None
-
-    doc = yaml.safe_load((snow_config / "models.yaml").read_text(encoding="utf-8"))
-    models_doc = {model["id"]: model for model in doc["providers"][0]["models"]}
-    assert models_doc["gpt-test"]["retire_date"] == "2027-06-01"
-    # The saved YAML mapping omits the key when there is no date.
-    assert "retire_date" not in models_doc["gpt-next"]
-
-    # Text output marks the retiring model after the thinking suffix, before [default].
-    fake_stdin = types.SimpleNamespace(
-        buffer=io.BytesIO(b"sunset-key\n"),
-        isatty=lambda: False,
-    )
-    monkeypatch.setattr(cli_app.sys, "stdin", fake_stdin, raising=False)
-    code, out, err = cli(
-        capsys,
-        "agent",
-        "setup",
-        "--provider",
-        "sunset",
-        "--api-key-stdin",
-    )
-    assert code == 0 and err == ""
-    lines = [
-        line for line in out.splitlines() if line.strip().startswith("sunset/")
-    ]
-    assert lines == [
-        "  sunset/gpt-test  · retires 2027-06-01  [default]",
-        "  sunset/gpt-next  · thinking",
-    ]
-
-
-def test_setup_retire_date_flows_into_model_picker(
-    snow_config: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys,
-) -> None:
-    """Cross-slice: endpoint shutdown date -> models.yaml -> /model picker row."""
-    import asyncio
-    import types
-
-    from _agent_tui_harness import FakeTuiSession, open_model_picker
-    from snow_agent.cli import app as cli_app
-    from snow_agent.core import provider_catalog, provider_models
-    from snow_agent.core.agent_models import load_models_config
-    from snow_agent.core.agent_tools import WorkspaceTools
-    from snow_agent.core.provider_catalog import ProviderCatalog
-    from snow_agent.core.provider_models import DiscoveredModel
-    from snow_agent.entrypoints import tui
-
-    fake_catalog = ProviderCatalog(
-        {
-            "sunset": {
-                "name": "Sunset",
-                "api": "https://api.sunset.example/v1",
-                "models": {
-                    "gpt-test": {"name": "GPT Test", "reasoning": False},
-                },
-            }
-        }
-    )
-    monkeypatch.setattr(provider_catalog, "load_catalog", lambda force=False: fake_catalog)
-
-    async def fake_discover(**kwargs: Any) -> list[DiscoveredModel]:
-        return [
-            DiscoveredModel(
-                id="gpt-test",
-                name="GPT Test",
-                reasoning=False,
-                reasoning_options=(),
-                source="endpoint",
-                retire_date="2027-06-01",
-            ),
-            DiscoveredModel(
-                id="gpt-next",
-                name="GPT Next",
-                reasoning=True,
-                reasoning_options=({"type": "toggle"},),
-                source="endpoint",
-            ),
-        ]
-
-    monkeypatch.setattr(provider_models, "discover_models", fake_discover)
-
-    fake_stdin = types.SimpleNamespace(
-        buffer=io.BytesIO(b"sunset-key\n"),
-        isatty=lambda: False,
-    )
-    monkeypatch.setattr(cli_app.sys, "stdin", fake_stdin, raising=False)
-
-    code, _ = json_out(
-        capsys, "agent", "setup", "--provider", "sunset", "--api-key-stdin", "--json"
-    )
-    assert code == 0
-
-    # The real loader the chat app uses carries the persisted shutdown date.
-    config = load_models_config(snow_config / "models.yaml")
-    retiring = next(entry for entry in config.entries if entry.model == "gpt-test")
-    assert retiring.retire_date == "2027-06-01"
-    fresh = next(entry for entry in config.entries if entry.model == "gpt-next")
-    assert fresh.retire_date is None
-
-    sessions = {entry.id: FakeTuiSession(entry, []) for entry in config.entries}
-    workspace = snow_config.parent / "ws"
-    workspace.mkdir()
-    app = tui.AgentTuiApp(
-        entries=tuple(config.entries),
-        entry=config.entries[0],
-        tools=WorkspaceTools(workspace),
-        workspace=workspace,
-        session_factory=lambda entry, tools, thinking=None: sessions[entry.id],
-    )
-
-    async def scenario() -> None:
-        async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.pause()
-            picker = await open_model_picker(pilot, app)
-            prompts = [str(option.prompt) for option in picker.options]
-            retiring_prompt = next(prompt for prompt in prompts if "gpt-test" in prompt)
-            assert "· retires 2027-06-01" in retiring_prompt
-            fresh_prompt = next(prompt for prompt in prompts if "gpt-next" in prompt)
-            assert "retires" not in fresh_prompt
-
-    asyncio.run(scenario())
 
