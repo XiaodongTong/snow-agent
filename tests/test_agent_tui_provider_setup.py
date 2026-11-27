@@ -921,7 +921,7 @@ def test_connect_refused_while_turn_running_keeps_draft(tmp_path: Path) -> None:
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
             session = app.session
-            session.turns = [[WaitBrief(), TurnFinished(reply="busy reply", created_files=())]]
+            session.turns = [[WaitBrief(), TurnFinished("busy reply", ())]]
             app._input.text = "hello"
             await pilot.press("enter")
             await wait_until(lambda: app.turn_running, pilot)

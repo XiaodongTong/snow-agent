@@ -878,8 +878,13 @@ class ServiceSnowOps:
         return delete_delegation(task_id, host=host)
 
 
+def _files_payload(files: Any) -> list[dict[str, str]]:
+    """The ``[{path, change}]`` detail entries for a turn's FileChange tuple."""
+    return [{"path": change.path, "change": change.change} for change in files]
+
+
 async def _consume_one_turn(session: Any, task_text: str, api_key: str) -> dict[str, Any]:
-    """Run one turn and reduce its events to the final reply and created files.
+    """Run one turn and reduce its events to the final reply and changed files.
 
     The turn generator is always iterated to its natural end (never abandoned
     at a terminal event), so closing it never throws GeneratorExit back into
@@ -892,20 +897,20 @@ async def _consume_one_turn(session: Any, task_text: str, api_key: str) -> dict[
         if isinstance(event, TextDelta):
             continue
         if isinstance(event, TurnFinished):
-            outcome = {"reply": event.reply, "files": list(event.created_files)}
+            outcome = {"reply": event.reply, "files": _files_payload(event.files)}
         elif isinstance(event, TurnFailed):
             outcome = SnowError(
                 event.code,
                 event.message,
                 next_steps=event.next_steps,
-                details={"files": list(event.created_files)},
+                details={"files": _files_payload(event.files)},
             )
         elif isinstance(event, TurnCancelled):
             outcome = SnowError(
                 "turn_cancelled",
                 "The agent turn was cancelled before the model answered.",
                 next_steps=("Run the task again, or submit a smaller one.",),
-                details={"files": list(event.created_files)},
+                details={"files": _files_payload(event.files)},
             )
     if outcome is None:
         raise SnowError(

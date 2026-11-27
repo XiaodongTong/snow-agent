@@ -20,6 +20,7 @@ from snow_agent.core.agent_loop import (
     TurnFailed,
     TurnFinished,
 )
+from snow_agent.core.agent_tools import FileChange
 from snow_agent.entrypoints.agent_tui.transcript import (
     TOOL_DETAIL_DISPLAY_BYTES,
     TOOL_RESULT_DISPLAY_BYTES,
@@ -83,7 +84,7 @@ def run_scenario(writer: TranscriptWriter) -> None:
         ToolCallStarted(name="Glob", call_id="c1"),
         ToolCallFinished(name="Glob", call_id="c1", ok=True),
         TextDelta("done with `code`\n"),
-        TurnFinished("done with `code`\n", ("a.py",)),
+        TurnFinished("done with `code`\n", (FileChange("a.py", "created"),)),
     )
     feed(writer, TurnFailed("model_auth_failed", "rejected", ("retry",), ()))
     writer.post_line("queued", "note")
@@ -322,6 +323,25 @@ def test_final_only_buffers_answer_until_turn_end() -> None:
     assert rec.lines == ["slow answer"]
 
 
+def test_final_only_still_prints_changed_files() -> None:
+    """final-only hides the tool rows but always prints the files line."""
+    writer, rec = make_writer(width=60, final_only=True)
+    feed(
+        writer,
+        ToolCallStarted(name="Write", call_id="c1"),
+        ToolCallFinished(name="Write", call_id="c1", ok=True),
+        TextDelta("answer\n"),
+        TurnFinished(
+            "answer\n",
+            (FileChange("new.py", "created"), FileChange("old.py", "modified")),
+        ),
+    )
+    lines = rec.lines
+    assert "answer" in lines
+    assert "files: new.py (created), old.py (modified)" in lines
+    assert "→ Write ok" not in rec.text
+
+
 # ---- tool rows and detail blocks ------------------------------------------------------
 
 
@@ -358,6 +378,78 @@ def test_tool_rows_ok_failed_and_detail_toggle() -> None:
         "  }",
         "  result: ok path=a.py bytes=12",
     ]
+
+
+def test_tool_detail_summarizes_bash_and_write_results() -> None:
+    """Bash rows show ``exit_code`` (plus timed_out / truncated / note);
+    Write / Edit rows show ``path`` and ``change``."""
+    writer, rec = make_writer(width=400, tool_detail=True)
+    feed(
+        writer,
+        ToolCallStarted(name="Bash", call_id="c1", arguments={"command": "true"}),
+        ToolCallFinished(
+            name="Bash",
+            call_id="c1",
+            ok=True,
+            result={
+                "ok": True,
+                "data": {
+                    "exit_code": 3,
+                    "stdout": "",
+                    "stderr": "",
+                    "timed_out": False,
+                    "truncated": True,
+                    "note": "Output exceeded the 60KiB budget.",
+                },
+            },
+        ),
+    )
+    assert "  result: ok exit_code=3 truncated note: Output exceeded the 60KiB budget." in rec.lines
+    rec.chunks.clear()
+    feed(
+        writer,
+        ToolCallStarted(name="Bash", call_id="c2", arguments={"command": "sleep 1"}),
+        ToolCallFinished(
+            name="Bash",
+            call_id="c2",
+            ok=True,
+            result={
+                "ok": True,
+                "data": {
+                    "exit_code": -15,
+                    "stdout": "",
+                    "stderr": "",
+                    "timed_out": True,
+                    "truncated": False,
+                },
+            },
+        ),
+    )
+    assert "  result: ok exit_code=-15 timed_out" in rec.lines
+    rec.chunks.clear()
+    feed(
+        writer,
+        ToolCallStarted(name="Write", call_id="c3", arguments={"path": "a.py"}),
+        ToolCallFinished(
+            name="Write",
+            call_id="c3",
+            ok=True,
+            result={"ok": True, "data": {"path": "a.py", "bytes": 12, "change": "created"}},
+        ),
+    )
+    assert "  result: ok path=a.py change=created bytes=12" in rec.lines
+    rec.chunks.clear()
+    feed(
+        writer,
+        ToolCallStarted(name="Edit", call_id="c4", arguments={"path": "b.py"}),
+        ToolCallFinished(
+            name="Edit",
+            call_id="c4",
+            ok=True,
+            result={"ok": True, "data": {"path": "b.py", "bytes": 5, "change": "modified"}},
+        ),
+    )
+    assert "  result: ok path=b.py change=modified bytes=5" in rec.lines
 
 
 def test_tool_detail_byte_clipping() -> None:
@@ -405,7 +497,7 @@ def test_failed_turn_prints_cancelled_rows_next_steps_and_files() -> None:
                 "Check the key file configured for this model.",
                 "Retry the task; if it persists, switch models and check the endpoint again.",
             ),
-            ("a.md",),
+            (FileChange("a.md", "modified"),),
         ),
     )
     lines = rec.lines
@@ -414,9 +506,9 @@ def test_failed_turn_prints_cancelled_rows_next_steps_and_files() -> None:
         "error[model_auth_failed]: The API key was rejected."
     )
     assert "  next: Check the key file configured for this model." in lines
-    assert "files: a.md" in lines
+    assert "files: a.md (modified)" in lines
     assert lines.index("error[model_auth_failed]: The API key was rejected.") < lines.index(
-        "files: a.md"
+        "files: a.md (modified)"
     )
     assert any(line.startswith("    ") for line in lines)  # wrapped next step
     assert all(cell_len(line) <= 60 for line in lines)
@@ -429,7 +521,7 @@ def test_cancelled_turn_note_and_files() -> None:
     feed(
         writer,
         ToolCallStarted(name="Grep", call_id="c1"),
-        TurnCancelled(("b.md",)),
+        TurnCancelled((FileChange("b.md", "created"),)),
     )
     assert rec.lines == [
         "❯ stop me",
@@ -438,7 +530,7 @@ def test_cancelled_turn_note_and_files() -> None:
         "",
         "turn cancelled.",
         "",
-        "files: b.md",
+        "files: b.md (created)",
     ]
 
 
@@ -501,13 +593,20 @@ def test_turn_finished_empty_reply_and_no_stream() -> None:
 # ---- files note ------------------------------------------------------------------
 
 
-def test_files_note_follows_answer_directly_and_after_error_gets_blank() -> None:
+def test_files_note_lists_created_and_modified_with_change_kinds() -> None:
     writer, rec = make_writer(width=60)
-    feed(writer, TextDelta("answer\n"), TurnFinished("answer\n", ("new.py", "old.py")))
-    assert rec.lines == ["answer", "files: new.py, old.py"]
+    feed(
+        writer,
+        TextDelta("answer\n"),
+        TurnFinished(
+            "answer\n",
+            (FileChange("new.py", "created"), FileChange("old.py", "modified")),
+        ),
+    )
+    assert rec.lines == ["answer", "files: new.py (created), old.py (modified)"]
     rec.chunks.clear()
-    feed(writer, TurnFailed("boom", "bad", (), ("x.md",)))
-    assert rec.lines == ["", "error[boom]: bad", "", "files: x.md"]
+    feed(writer, TurnFailed("boom", "bad", (), (FileChange("x.md", "modified"),)))
+    assert rec.lines == ["", "error[boom]: bad", "", "files: x.md (modified)"]
 
 
 def test_files_note_after_tool_rows_gets_blank() -> None:
@@ -516,9 +615,9 @@ def test_files_note_after_tool_rows_gets_blank() -> None:
         writer,
         ToolCallStarted(name="Glob", call_id="c1"),
         ToolCallFinished(name="Glob", call_id="c1", ok=True),
-        TurnFinished("", ("new.py",)),
+        TurnFinished("", (FileChange("new.py", "created"),)),
     )
-    assert rec.lines == ["→ Glob ok", "", "files: new.py"]
+    assert rec.lines == ["→ Glob ok", "", "files: new.py (created)"]
 
 
 # ---- post_line, divider, finish_turn, width ----------------------------------------

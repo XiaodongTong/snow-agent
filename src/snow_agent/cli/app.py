@@ -1104,10 +1104,10 @@ def _cmd_agent_run(parsed: ParsedInvocation) -> int:
     print(result["reply"])
     if result["files"]:
         print("files:")
-        for path in result["files"]:
-            print(f"  {path}")
+        for change in result["files"]:
+            print(f"  {change['path']} ({change['change']})")
     else:
-        print("no files created")
+        print("no files changed")
     return 0
 
 

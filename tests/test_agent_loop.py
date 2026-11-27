@@ -16,6 +16,8 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import os
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -43,7 +45,7 @@ from snow_agent.core.agent_models import (
     load_models_config,
     thinking_choices,
 )
-from snow_agent.core.agent_tools import WorkspaceTools
+from snow_agent.core.agent_tools import FileChange, WorkspaceTools
 from snow_agent.core.errors import SnowError
 from snow_agent.core.model_adapter import (
     ANTHROPIC_MAX_TOKENS,
@@ -330,7 +332,7 @@ def test_text_streaming_reemitted_and_turn_finished(tmp_path, monkeypatch):
     assert [type(event) for event in events] == [TextDelta, TurnFinished]
     assert events[0].text == "Hello"
     assert events[1].reply == "Hello"
-    assert events[1].created_files == ()
+    assert events[1].files == ()
     assert session.history_len == 2  # user message + assistant message
 
 
@@ -362,7 +364,7 @@ def test_tool_call_happy_path_glob_then_write(tmp_path, monkeypatch):
     assert events[1].ok is True
     assert events[3].ok is True
     assert events[5].reply == "written"
-    assert events[5].created_files == ("out/result.md",)
+    assert events[5].files == (FileChange("out/result.md", "created"),)
     assert (tmp_path / "out" / "result.md").read_text(encoding="utf-8") == "delayed"
     # Second request history: user, assistant(tool_calls), paired tool result.
     second = fake.requests[1]["history"]
@@ -556,7 +558,7 @@ def test_tool_failure_returned_to_model_then_success(tmp_path, monkeypatch):
     result = json.loads(fake.requests[1]["history"][2]["content"])
     assert result["ok"] is False
     assert result["error"]["code"] == "not_found"
-    assert events[-1] == TurnFinished("recovered", ("recovered.md",))
+    assert events[-1] == TurnFinished("recovered", (FileChange("recovered.md", "created"),))
 
 
 def test_invalid_json_args_never_executed_and_paired(tmp_path, monkeypatch):
@@ -578,7 +580,7 @@ def test_invalid_json_args_never_executed_and_paired(tmp_path, monkeypatch):
     assert [(event.name, event.call_id) for event in started] == [("Write", "call_1")]
     assert finished[0].ok is False
     assert finished[0].error_code == "invalid_params"
-    assert tools.created_files() == ()  # Write was never executed
+    assert tools.changed_files() == ()  # Write was never executed
     result = json.loads(fake.requests[1]["history"][2]["content"])
     assert result["ok"] is False
     assert result["error"]["code"] == "invalid_params"
@@ -586,17 +588,122 @@ def test_invalid_json_args_never_executed_and_paired(tmp_path, monkeypatch):
     assert session.history_len == 4
 
 
-def test_model_request_limit_reached(tmp_path, monkeypatch):
-    first = _glob_call("call_1")
-    second = _glob_call("call_2")
-    script = [_tool_request(first), _tool_request(second)]
-    limits = LoopLimits(max_model_requests=2)
-    session, fake, _tools = _make_session(tmp_path, monkeypatch, script, limits=limits)
+def test_turn_runs_until_final_answer_without_request_cap(tmp_path, monkeypatch):
+    """A turn keeps requesting the model until a final answer, without a cap.
+
+    Fifteen consecutive tool rounds still finish as ``TurnFinished`` and
+    every round's result is paired in the history the model receives.
+    """
+    script = [
+        _tool_request(_glob_call(f"call_{index}")) for index in range(1, 16)
+    ]
+    script.append(_final("done after fifteen"))
+    session, fake, _tools = _make_session(tmp_path, monkeypatch, script)
     events = _collect(session)
+    finished = events[-1]
+    assert isinstance(finished, TurnFinished)
+    assert finished.reply == "done after fifteen"
+    assert finished.files == ()
+    assert len(fake.requests) == 16  # 15 tool rounds + the final answer
+    started = [event for event in events if isinstance(event, ToolCallStarted)]
+    finished_calls = [event for event in events if isinstance(event, ToolCallFinished)]
+    assert len(started) == 15 and len(finished_calls) == 15
+    assert [call.call_id for call in started] == [
+        f"call_{index}" for index in range(1, 16)
+    ]
+    assert session.history_len == 32  # user + 15 x (assistant + tool) + assistant
+    # The last request's history carries all 15 paired tool results.
+    last_history = fake.requests[-1]["history"]
+    tool_messages = [message for message in last_history if message["role"] == "tool"]
+    assert [message["tool_call_id"] for message in tool_messages] == [
+        f"call_{index}" for index in range(1, 16)
+    ]
+
+
+def test_turn_events_carry_created_and_modified_files(tmp_path, monkeypatch):
+    """Terminal events list Write-created and Edit-modified files in order.
+
+    Files that a Bash command changed are shell-side edits and stay out of
+    the list. Failed and cancelled turns report the same kind of diff.
+    """
+
+    def seeded_workspace(name: str) -> Path:
+        root = tmp_path / name
+        (root / "notes").mkdir(parents=True)
+        (root / "notes" / "a.md").write_text("hello\n", encoding="utf-8")
+        (root / "out").mkdir()
+        return root
+
+    write_call = AdapterToolCall(
+        call_id="call_1",
+        name="Write",
+        arguments={"path": "out/new.md", "content": "fresh"},
+    )
+    edit_call = AdapterToolCall(
+        call_id="call_2",
+        name="Edit",
+        arguments={"path": "notes/a.md", "old_text": "hello", "new_text": "hi"},
+    )
+    bash_call = AdapterToolCall(
+        call_id="call_3",
+        name="Bash",
+        arguments={"command": "printf 'shell-side' > untracked.txt"},
+    )
+
+    # Success: both changes listed in first-change order; the Bash-written
+    # file is a shell-side edit and stays untracked.
+    root = seeded_workspace("success")
+    script = [
+        _tool_request(write_call),
+        _tool_request(edit_call),
+        _tool_request(bash_call),
+        _final("all done"),
+    ]
+    session, _fake, tools = _make_session(root, monkeypatch, script)
+    events = _collect(session)
+    finished = events[-1]
+    assert isinstance(finished, TurnFinished)
+    assert finished.reply == "all done"
+    assert finished.files == (
+        FileChange("out/new.md", "created"),
+        FileChange("notes/a.md", "modified"),
+    )
+    assert (root / "untracked.txt").read_text(encoding="utf-8") == "shell-side"
+    assert tools.changed_files() == finished.files
+
+    # Failure: the changes made before the failure are reported too.
+    root = seeded_workspace("failure")
+    script = [
+        _tool_request(write_call),
+        _tool_request(edit_call),
+        SnowError("model_auth_failed", "rejected"),
+    ]
+    failed_session, _fake, _tools = _make_session(root, monkeypatch, script)
+    events = _collect(failed_session)
     assert isinstance(events[-1], TurnFailed)
-    assert events[-1].code == "model_request_limit"
-    assert len(fake.requests) == 2
-    assert session.history_len == 0  # failed turn leaves no history trace
+    assert events[-1].code == "model_auth_failed"
+    assert events[-1].files == (
+        FileChange("out/new.md", "created"),
+        FileChange("notes/a.md", "modified"),
+    )
+
+    # Cancellation: the diff of the executed calls survives the cancel.
+    root = seeded_workspace("cancelled")
+    cancelled_session, _fake, _tools = _make_session(
+        root, monkeypatch, [_tool_request(write_call), _tool_request(edit_call)]
+    )
+
+    async def cancel_after_first_call() -> list:
+        collected = []
+        async for event in cancelled_session.run_turn("task", "key-1"):
+            collected.append(event)
+            if isinstance(event, ToolCallFinished):
+                cancelled_session.cancel()
+        return collected
+
+    collected = asyncio.run(cancel_after_first_call())
+    assert isinstance(collected[-1], TurnCancelled)
+    assert collected[-1].files == (FileChange("out/new.md", "created"),)
 
 
 def test_adapter_failure_maps_code_and_restores_history(tmp_path, monkeypatch):
@@ -609,7 +716,7 @@ def test_adapter_failure_maps_code_and_restores_history(tmp_path, monkeypatch):
     assert isinstance(events[-1], TurnFailed)
     assert events[-1].code == "model_auth_failed"
     assert events[-1].message == failure.message
-    assert events[-1].created_files == ()
+    assert events[-1].files == ()
     assert len(fake.requests) == 1
     assert session.history_len == 0
 
@@ -627,7 +734,7 @@ def test_request_timeout(tmp_path, monkeypatch):
 
         return gen()
 
-    limits = LoopLimits(request_timeout=0.05, max_model_requests=1)
+    limits = LoopLimits(request_timeout=0.05)
     session, fake, _tools = _make_session(
         tmp_path, monkeypatch, [stalled_stream], limits=limits
     )
@@ -674,7 +781,7 @@ def test_cancel_mid_stream_restores_and_next_turn_works(tmp_path, monkeypatch):
         TextDelta,
         TurnCancelled,
     ]
-    assert events[-1].created_files == ("out/x.md",)
+    assert events[-1].files == (FileChange("out/x.md", "created"),)
     assert (tmp_path / "out" / "x.md").read_text(encoding="utf-8") == "hi"
     assert session.history_len == 0
     # Next turn runs normally and never re-executes the Write.
@@ -682,7 +789,7 @@ def test_cancel_mid_stream_restores_and_next_turn_works(tmp_path, monkeypatch):
     events2 = _collect(session)
     assert isinstance(events2[-1], TurnFinished)
     assert events2[-1].reply == "done"
-    assert tools.created_files() == ("out/x.md",)
+    assert tools.changed_files() == (FileChange("out/x.md", "created"),)
     assert len(fake.requests) == 3
 
 
@@ -754,9 +861,215 @@ def test_cancel_between_tool_executions_skips_remaining(tmp_path, monkeypatch):
         ToolCallFinished,
         TurnCancelled,
     ]
-    assert events[-1].created_files == ("out/a.md",)
+    assert events[-1].files == (FileChange("out/a.md", "created"),)
     assert (tmp_path / "out" / "a.md").exists()
     assert not (tmp_path / "out" / "b.md").exists()
+
+
+# ---- cancellation during a running Bash command ---------------------------------
+
+
+def _bash_with_pid_files(tmp_path: Path) -> AdapterToolCall:
+    """A Bash call that records its own and a child's pid, then waits."""
+    return AdapterToolCall(
+        call_id="call_1",
+        name="Bash",
+        arguments={
+            "command": "echo $$ > self.pid; sleep 30 & echo $! > child.pid; wait",
+            "timeout": 30,
+        },
+    )
+
+
+def _wait_pid_files(tmp_path: Path) -> tuple[int, int]:
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if (tmp_path / "self.pid").exists() and (tmp_path / "child.pid").exists():
+            return (
+                int((tmp_path / "self.pid").read_text()),
+                int((tmp_path / "child.pid").read_text()),
+            )
+        time.sleep(0.02)
+    pytest.fail("the Bash command never wrote its pid files")
+
+
+def _wait_pid_gone(pid: int, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return
+        time.sleep(0.02)
+    pytest.fail(f"pid {pid} survived the interrupted turn")
+
+
+async def _collect_rest(aiter: Any, events: list) -> None:
+    """Collect the remaining events of an in-flight turn into ``events``."""
+    async for event in aiter:
+        events.append(event)
+
+
+def _raise_keyboard_interrupt() -> None:
+    raise KeyboardInterrupt
+
+
+def test_cancel_during_running_bash_interrupts_command(tmp_path, monkeypatch):
+    """session.cancel() while Bash runs kills the command and its children.
+
+    The turn ends cancelled within a few seconds, the interrupted call has a
+    ToolCallStarted but no ToolCallFinished, and the history is restored.
+    """
+    session, _fake, _tools = _make_session(
+        tmp_path, monkeypatch, [_tool_request(_bash_with_pid_files(tmp_path))]
+    )
+
+    async def scenario() -> tuple[list, float]:
+        events: list = []
+        started_at = time.monotonic()
+        gen = session.run_turn("task", "key-1")
+        aiter = gen.__aiter__()
+        events.append(await aiter.__anext__())  # ToolCallStarted
+        # Drive the rest concurrently so the generator actually enters the
+        # Bash execution while the pid files appear.
+        rest = asyncio.create_task(_collect_rest(aiter, events))
+        # Stop the turn only once both pids are on disk, so the interrupt
+        # really hits a live process group.
+        while not (
+            (tmp_path / "self.pid").exists() and (tmp_path / "child.pid").exists()
+        ):
+            await asyncio.sleep(0.02)
+        session.cancel()
+        await asyncio.wait_for(rest, timeout=10)
+        return events, time.monotonic() - started_at
+
+    events, elapsed = asyncio.run(scenario())
+    assert elapsed < 5.0  # SIGTERM then SIGKILL grace is sub-second
+    assert isinstance(events[0], ToolCallStarted)
+    assert not any(isinstance(event, ToolCallFinished) for event in events)
+    assert isinstance(events[-1], TurnCancelled)
+    self_pid, child_pid = _wait_pid_files(tmp_path)
+    _wait_pid_gone(self_pid)
+    _wait_pid_gone(child_pid)
+    assert session.history_len == 0  # cancelled turn leaves no history trace
+
+
+def test_task_cancel_during_running_bash_leaves_no_processes(tmp_path, monkeypatch):
+    """Cancelling the consuming task (the ``agent run`` Ctrl+C path) unwinds
+    the turn: the running command and its children die, nothing lingers."""
+    session, _fake, _tools = _make_session(
+        tmp_path, monkeypatch, [_tool_request(_bash_with_pid_files(tmp_path))]
+    )
+
+    async def scenario() -> list:
+        collected: list = []
+
+        async def consume() -> None:
+            async for event in session.run_turn("task", "key-1"):
+                collected.append(event)
+
+        task = asyncio.create_task(consume())
+        while not (
+            (tmp_path / "self.pid").exists() and (tmp_path / "child.pid").exists()
+        ):
+            await asyncio.sleep(0.02)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return collected
+
+    collected = asyncio.run(scenario())
+    assert any(isinstance(event, ToolCallStarted) for event in collected)
+    assert not any(isinstance(event, ToolCallFinished) for event in collected)
+    self_pid, child_pid = _wait_pid_files(tmp_path)
+    _wait_pid_gone(self_pid)
+    _wait_pid_gone(child_pid)
+    assert session.history_len == 0
+
+
+def test_keyboard_interrupt_during_running_bash_leaves_no_processes(
+    tmp_path, monkeypatch
+):
+    """A KeyboardInterrupt in the loop thread mirrors ``agent run`` + Ctrl+C.
+
+    ``agent run`` reaches Ctrl+C as SIGINT -> KeyboardInterrupt inside
+    ``asyncio.run`` (the signal may be delivered to any thread, so the test
+    raises it deterministically in the loop thread). The unwound turn must
+    interrupt the command and its children: no process survives.
+    """
+    session, _fake, _tools = _make_session(
+        tmp_path, monkeypatch, [_tool_request(_bash_with_pid_files(tmp_path))]
+    )
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+
+        async def fire_when_running() -> None:
+            while not (
+                (tmp_path / "self.pid").exists() and (tmp_path / "child.pid").exists()
+            ):
+                await asyncio.sleep(0.02)
+            # Re-raised out of run_forever, exactly like the C-level SIGINT
+            # handler interrupting the loop.
+            loop.call_soon_threadsafe(_raise_keyboard_interrupt)
+
+        watcher = asyncio.create_task(fire_when_running())
+        try:
+            async for _event in session.run_turn("task", "key-1"):
+                pass
+        finally:
+            watcher.cancel()
+
+    raised = False
+    start = time.monotonic()
+    try:
+        asyncio.run(scenario())
+    except KeyboardInterrupt:
+        raised = True
+    assert raised, "asyncio.run completed normally despite the interrupt"
+    assert time.monotonic() - start < 10.0  # not the 30s Bash timeout
+    self_pid, child_pid = _wait_pid_files(tmp_path)
+    _wait_pid_gone(self_pid)
+    _wait_pid_gone(child_pid)
+    assert session.history_len == 0
+
+
+def test_generator_close_after_tool_call_restores_and_interrupts_safely(
+    tmp_path, monkeypatch
+):
+    """Closing an abandoned turn generator unwinds through GeneratorExit.
+
+    A concurrent ``__anext__`` keeps the generator locked, so the closeable
+    suspension point is a yielded event; the handler restores the snapshot
+    and a follow-up turn runs normally. (The mid-tool interrupt itself is
+    covered by the cancel / task-cancel / SIGINT tests above and by the
+    PTY e2e for ``agent run``.)
+    """
+    glob_call = _glob_call("call_1")
+    session, fake, tools = _make_session(
+        tmp_path,
+        monkeypatch,
+        [_tool_request(glob_call), _tool_request(_bash_with_pid_files(tmp_path))],
+    )
+
+    async def scenario() -> None:
+        gen = session.run_turn("task", "key-1")
+        aiter = gen.__aiter__()
+        events = []
+        async for event in aiter:
+            events.append(event)
+            if isinstance(event, ToolCallFinished):
+                break  # abandon mid-turn: the next call never executes
+        await aiter.aclose()  # GeneratorExit at the suspension point
+
+    asyncio.run(scenario())
+    assert session.history_len == 0  # snapshot restored on unwind
+    # A fresh turn works and the scripted Bash never ran.
+    assert tools.changed_files() == ()
+    fake.script.clear()
+    fake.script.append(_final("fresh"))
+    events = _collect(session)
+    assert isinstance(events[-1], TurnFinished)
+    assert not (tmp_path / "self.pid").exists()
 
 
 def test_oversized_tool_result_truncated(tmp_path, monkeypatch):
@@ -793,7 +1106,7 @@ def test_tool_execution_crash_fails_turn_and_restores_history(
     events = _collect(session)
     assert [type(event) for event in events] == [ToolCallStarted, TurnFailed]
     assert events[-1].code == "tool_execution_failed"
-    assert events[-1].created_files == ()
+    assert events[-1].files == ()
     assert session.history_len == 0  # history restored to the pre-turn snapshot
     assert len(fake.requests) == 1  # no further model request
 

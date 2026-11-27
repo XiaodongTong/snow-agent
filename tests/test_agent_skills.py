@@ -38,7 +38,7 @@ from snow_agent.core.agent_skills import (
     session_primer,
     skill_body,
 )
-from snow_agent.core.agent_tools import WorkspaceTools
+from snow_agent.core.agent_tools import FileChange, WorkspaceTools
 from snow_agent.core.errors import SnowError
 from snow_agent.entrypoints import tui
 from test_agent_loop import (
@@ -262,9 +262,9 @@ def test_skill_create_writes_project_and_global_layers(catalog_env) -> None:
     assert project_skills_dir(catalog_env["workspace"]).joinpath(
         "release-notes", "SKILL.md"
     ).is_file()
-    assert tools.created_files() == (
-        ".agents/skills/release-notes/SKILL.md",
-        ".agents/skills/release-notes/references/style.md",
+    assert tools.changed_files() == (
+        FileChange(".agents/skills/release-notes/SKILL.md", "created"),
+        FileChange(".agents/skills/release-notes/references/style.md", "created"),
     )
     global_content = VALID_FRONTMATTER.format(name="team-rules", description="Use for team rules.")
     result = tools.execute(
@@ -533,7 +533,17 @@ def test_snow_errors_carry_code_and_next_steps(catalog_env, monkeypatch) -> None
 def test_composite_schemas_and_dispatch(catalog_env) -> None:
     tools = _toolset(catalog_env)
     names = [schema["name"] for schema in tools.schemas()]
-    assert names == ["Glob", "Grep", "Read", "Write", "Skill", "SkillCreate", "Snow"]
+    assert names == [
+        "Glob",
+        "Grep",
+        "Read",
+        "Write",
+        "Edit",
+        "Bash",
+        "Skill",
+        "SkillCreate",
+        "Snow",
+    ]
     assert tools.root == catalog_env["workspace"].resolve()
     glob = tools.execute("Glob", {"pattern": "**/*.md"})
     assert glob["ok"] and glob["data"]["paths"] == []
@@ -625,7 +635,7 @@ class ScriptedTurnSession:
 
     async def run_turn(self, user_text: str, api_key: str) -> Any:
         del user_text, api_key
-        yield TurnFinished(reply="ok", created_files=())
+        yield TurnFinished("ok", ())
 
 
 def test_agent_run_task_builds_composite_and_primer(

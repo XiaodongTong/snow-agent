@@ -40,4 +40,4 @@
 
 当前命令树、各命令参数与结构化结果契约见 [CLI 命令体系与模块划分](cli-command-architecture.md)，以 `src/snow_agent/core/capabilities.py` 的统一命令声明为权威，帮助文本与 JSON 能力描述均从该声明生成。
 
-内置 Agent Loop（`agent` 命令组）已建立在这些基础能力之上：`agent models` / `agent chat` / `agent run` 复用同一份命令声明与 Core 实现，从 `models.yaml` 选定模型并在工作区内驱动 Glob/Grep/Read/Write 工具循环；完整用法见 [CLI 使用指南](cli-usage.md)，模块契约见 [CLI 命令体系与模块划分](cli-command-architecture.md)。基础 CLI 的可发现性和可操作性不依赖它。
+内置 Agent Loop（`agent` 命令组）已建立在这些基础能力之上：`agent models` / `agent chat` / `agent run` 复用同一份命令声明与 Core 实现，从 `models.yaml` 选定模型并在工作区内驱动 Glob/Grep/Read/Write/Edit/Bash 工具循环；完整用法见 [CLI 使用指南](cli-usage.md)，模块契约见 [CLI 命令体系与模块划分](cli-command-architecture.md)。基础 CLI 的可发现性和可操作性不依赖它。

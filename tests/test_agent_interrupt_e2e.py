@@ -1,0 +1,284 @@
+"""Interrupting a running Bash command through the real CLI processes.
+
+Composes the real chain - ``python -m snow_agent agent chat`` / ``agent run``
+under a pseudo-terminal, the real loop, workspace tools and Bash runner -
+against a local scripted OpenAI-protocol endpoint whose first turn issues
+one Bash call that records its own pid and a child's pid into the workspace
+and then waits. Ctrl+C must interrupt the running command and its process
+group, print the cancelled outcome and leave no process behind; a scripted
+model with more than twelve tool rounds must finish with its answer and the
+changed files (services level, in process).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from test_agent_first_run_e2e import (
+    LocalEndpoints,
+    PtyCli,
+    _chat_env,
+    _press,
+    _sse_delta,
+)
+
+pytestmark = [
+    pytest.mark.e2e,
+    pytest.mark.skipif(os.name != "posix", reason="the PTY harness is POSIX-only"),
+]
+
+_CTRL_C = "\x03"
+_EXIT_PROMPT = "再按一次 Ctrl+C 退出"
+
+#: The scripted command: the Bash process and one background child both
+#: write their pids into the workspace, then the command blocks on the child.
+_PID_COMMAND = "echo $$ > self.pid; sleep 30 & echo $! > child.pid; wait"
+
+
+def _wait_pid_files(workspace: Path, *, timeout: float = 15.0) -> tuple[int, int]:
+    """Wait until the scripted command has written both pid files."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if (workspace / "self.pid").exists() and (workspace / "child.pid").exists():
+            return (
+                int((workspace / "self.pid").read_text()),
+                int((workspace / "child.pid").read_text()),
+            )
+        time.sleep(0.05)
+    pytest.fail("the Bash command never wrote its pid files")
+
+
+def _wait_pid_gone(pid: int, *, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return
+        time.sleep(0.05)
+    pytest.fail(f"pid {pid} survived the interrupt")
+
+
+class BashTurnEndpoints(LocalEndpoints):
+    """Endpoint whose first chat turn is one blocking Bash tool call."""
+
+    def chat_stream_chunks(self, body: dict) -> list[str]:
+        if len(self.chat_requests) == 1:
+            args = json.dumps({"command": _PID_COMMAND, "timeout": 120})
+            return [
+                _sse_delta(
+                    {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call-bash-interrupt-1",
+                                "type": "function",
+                                "function": {"name": "Bash", "arguments": args},
+                            }
+                        ]
+                    }
+                ),
+                _sse_delta({}, finish_reason="tool_calls"),
+                "data: [DONE]\n\n",
+            ]
+        return [
+            _sse_delta({"content": "unexpected second request"}),
+            _sse_delta({}, finish_reason="stop"),
+            "data: [DONE]\n\n",
+        ]
+
+
+def test_chat_ctrl_c_interrupts_running_command_and_exits_cleanly(
+    tmp_path: Path,
+) -> None:
+    """ctrl+c during a running Bash kills command and child, prints the
+    cancelled note, keeps the TUI alive and then exits cleanly (code 0)."""
+    endpoints = BashTurnEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
+    try:
+        cli.wait_for("ready")
+        _press(cli, "run the command", gap=0.3)
+        _press(cli, "\r", gap=0.3)
+        self_pid, child_pid = _wait_pid_files(workspace)
+        assert cli.proc.poll() is None
+
+        _press(cli, _CTRL_C)  # stops the running turn (and its exit window)
+        started = time.monotonic()
+        plain = ""
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            raw = cli.raw_output()
+            stripped = raw.decode("utf-8", "replace")
+            plain = stripped
+            if "turn cancelled." in plain:
+                break
+            time.sleep(0.1)
+        assert "turn cancelled." in plain, f"tail:\n{plain[-800:]}"
+        assert time.monotonic() - started < 10.0  # not the 120s Bash timeout
+        _wait_pid_gone(self_pid)
+        _wait_pid_gone(child_pid)
+        assert cli.proc.poll() is None  # the TUI survived the cancel
+        assert len(endpoints.chat_requests) == 1  # the cancelled turn stopped
+
+        # The stop already opened the exit window: the next ctrl+c exits.
+        _press(cli, _CTRL_C)
+        exit_code = cli.wait_exit(timeout=10)
+        assert exit_code == 0, f"the interrupted chat exited with {exit_code}"
+    finally:
+        cli.close()
+        endpoints.stop()
+    # The CLI ran in its own process group; after exit nothing may remain.
+    try:
+        os.killpg(cli.proc.pid, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        pytest.fail("the chat process group still has members after exit")
+
+
+def test_agent_run_ctrl_c_interrupts_running_command(tmp_path: Path) -> None:
+    """Ctrl+C during ``agent run`` exits the CLI within seconds and leaves
+    neither the command nor its child alive."""
+    endpoints = BashTurnEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cli = PtyCli(
+        ["agent", "run", "--task", "run the command"],
+        env=_chat_env(config_dir, endpoints),
+        cwd=workspace,
+        foreground=True,  # the ctrl+c byte must become SIGINT, like a shell run
+    )
+    try:
+        self_pid, child_pid = _wait_pid_files(workspace)
+        assert cli.proc.poll() is None
+        _press(cli, _CTRL_C)
+        exit_code = cli.wait_exit(timeout=10)
+        assert exit_code is not None, "agent run ignored ctrl+c"
+        _wait_pid_gone(self_pid)
+        _wait_pid_gone(child_pid)
+    finally:
+        if cli.proc.poll() is None:
+            cli.close()
+        else:
+            cli.close_master()
+        endpoints.stop()
+
+
+# ---- more than twelve model requests in one turn (services level) ----------
+
+
+def test_services_run_task_finishes_past_twelve_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """13 tool rounds plus one Write round still complete with answer+files."""
+    from snow_agent.core import agent_loop, services
+    from snow_agent.core.model_adapter import (
+        AssistantDone,
+        StreamDone,
+    )
+    from snow_agent.core.model_adapter import TextDelta as AdapterTextDelta
+    from snow_agent.core.model_adapter import (
+        ToolCall as AdapterToolCall,
+    )
+
+    config_dir = tmp_path / "llm"
+    config_dir.mkdir()
+    (config_dir / "k.env").write_text("services-key\n", encoding="utf-8")
+    (config_dir / "models.yaml").write_text(
+        """\
+default_model: gpt-6-luna
+models:
+  - id: gpt-6-luna
+    provider: openai
+    protocol: openai
+    base_url: https://api.example.com/v1
+    model: gpt-6-luna
+    api_key_file: k.env
+""",
+        encoding="utf-8",
+    )
+    workspace = tmp_path / "ws"
+    (workspace / "notes").mkdir(parents=True)
+    (workspace / "out").mkdir()
+
+    glob_call = AdapterToolCall(
+        call_id="call_glob", name="Glob", arguments={"pattern": "notes/*.md"}
+    )
+    write_call = AdapterToolCall(
+        call_id="call_write",
+        name="Write",
+        arguments={"path": "out/late.md", "content": "after thirteen rounds"},
+    )
+
+    def tool_request(call) -> list:
+        message = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": call.call_id,
+                    "type": "function",
+                    "function": {"name": call.name, "arguments": json.dumps(call.arguments)},
+                }
+            ],
+        }
+        return [call, AssistantDone(message)]
+
+    final_request = [
+        AdapterTextDelta("Done after many rounds."),
+        AssistantDone({"role": "assistant", "content": "Done after many rounds."}),
+        StreamDone(),
+    ]
+
+    class ManyRoundsAdapter:
+        """Serves 13 Glob rounds, then a Write round, then the answer."""
+
+        def __init__(self) -> None:
+            self.requests = 0
+
+        def user_message(self, text: str) -> dict:
+            return {"role": "user", "content": text}
+
+        def tool_results_message(self, calls: Any, results: Any) -> list[dict]:
+            return [
+                {
+                    "role": "tool",
+                    "tool_call_id": call.call_id,
+                    "content": json.dumps(result),
+                }
+                for call, result in zip(calls, results, strict=True)
+            ]
+
+        async def stream(self, history: Any, tools: Any, api_key: str, *, thinking: Any = None):
+            self.requests += 1
+            if self.requests <= 13:
+                for event in tool_request(glob_call):
+                    yield event
+            elif self.requests == 14:
+                for event in tool_request(write_call):
+                    yield event
+            else:
+                for event in final_request:
+                    yield event
+
+    adapter = ManyRoundsAdapter()
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry: adapter)
+    result = services.agent_run_task(
+        "many rounds please", str(config_dir / "models.yaml"), None, str(workspace)
+    )
+    assert adapter.requests == 15
+    assert result["reply"] == "Done after many rounds."
+    assert result["files"] == [{"path": "out/late.md", "change": "created"}]
+    assert (workspace / "out" / "late.md").read_text(encoding="utf-8") == (
+        "after thirteen rounds"
+    )

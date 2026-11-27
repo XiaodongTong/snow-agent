@@ -842,7 +842,7 @@ class AgentTuiApp(App[None]):
         self._writer.final_only = not self._writer.final_only
         if self._writer.final_only:
             self._writer.post_line(
-                "final-only on: later turns print only answers, errors and created files.",
+                "final-only on: later turns print only answers, errors and changed files.",
                 "note",
             )
         else:

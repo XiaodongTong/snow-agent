@@ -18,19 +18,27 @@ Guarantees:
 - Tool failures are returned to the model as result envelopes so it can
   correct course within the same turn. A tool call that raises unexpectedly
   ends the turn as ``tool_execution_failed`` with the conversation restored.
-- Per-turn budgets: at most ``LoopLimits.max_model_requests`` model requests,
-  each response bounded by ``request_timeout`` and each tool result bounded
-  by ``max_tool_result_bytes`` (oversized payloads are truncated with a
+- No per-turn model request limit: a turn runs until the model produces a
+  final answer, the user cancels or an error occurs. Each response is still
+  bounded by ``request_timeout`` and each tool result by
+  ``max_tool_result_bytes`` (oversized payloads are truncated with a
   ``truncated`` marker).
 - A failed or cancelled turn leaves no history trace: the conversation is
   restored to its pre-turn snapshot, so the next turn starts clean and an
-  executed Write is never replayed. Created file paths are reported with the
-  terminal event.
+  executed Write is never replayed. The files the turn created or modified
+  (:class:`~snow_agent.core.agent_tools.FileChange` entries) are reported
+  with the terminal event.
 - Cancellation is requested via :meth:`AgentSession.cancel` (an asyncio
   event set from the caller's context); the loop stops between stream
-  chunks, before each tool execution and between batches, cancelling the
+  chunks, during each tool execution and between batches, cancelling the
   pending stream-read task before closing the model stream instead of
-  draining it.
+  draining it. When cancellation wins while a tool is running (a long Bash
+  command), the tool set is interrupted so the command and its process
+  group terminate, the running call is awaited to its bounded return and
+  the turn ends cancelled without a ``ToolCallFinished`` for that call.
+  Every exit path that can leave a tool running (cancel, ``GeneratorExit``,
+  ``asyncio.CancelledError``, an unexpected exception) interrupts the tool
+  set first, so nothing started by the turn outlives it.
 """
 
 from __future__ import annotations
@@ -43,7 +51,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .agent_models import ModelEntry, ThinkingChoice
-from .agent_tools import WorkspaceTools
+from .agent_tools import FileChange, WorkspaceTools
 from .errors import SnowError
 from .model_adapter import (
     AssistantDone,
@@ -64,6 +72,9 @@ from .model_adapter import ToolCall as AdapterToolCall
 #: deadline hit; compared by identity only.
 _CANCELLED = object()
 _TIMED_OUT = object()
+#: Returned by :meth:`AgentSession._run_tool_interruptibly` when cancellation
+#: won while the tool was running; the result of that call is discarded.
+_CANCELLED_MID_TOOL = object()
 
 
 @dataclass(frozen=True)
@@ -118,10 +129,15 @@ class ToolCallFinished:
 
 @dataclass(frozen=True)
 class TurnFinished:
-    """The model produced the final answer for this turn."""
+    """The model produced the final answer for this turn.
+
+    ``files`` lists what the turn changed (``FileChange`` entries with
+    ``path`` and ``change`` of ``"created"`` / ``"modified"``), in
+    first-change order; shell-side edits are not tracked.
+    """
 
     reply: str
-    created_files: tuple[str, ...]
+    files: tuple[FileChange, ...]
 
 
 @dataclass(frozen=True)
@@ -131,14 +147,14 @@ class TurnFailed:
     code: str
     message: str
     next_steps: tuple[str, ...]
-    created_files: tuple[str, ...]
+    files: tuple[FileChange, ...]
 
 
 @dataclass(frozen=True)
 class TurnCancelled:
     """The turn was cancelled; the conversation was restored to its snapshot."""
 
-    created_files: tuple[str, ...]
+    files: tuple[FileChange, ...]
 
 
 TurnEvent = (
@@ -154,10 +170,8 @@ TurnEvent = (
 
 @dataclass
 class LoopLimits:
-    """Per-turn budgets for the agent loop."""
+    """Per-turn budgets for the agent loop (a turn has no request limit)."""
 
-    #: Maximum number of model requests in one turn.
-    max_model_requests: int = 12
     #: Wall-clock budget in seconds for each model response stream.
     request_timeout: float = 180.0
     #: Maximum serialized size in bytes of one tool result envelope.
@@ -332,11 +346,21 @@ class AgentSession:
     def cancel(self) -> None:
         """Request cancellation of the running turn (asyncio-safe).
 
-        The flag is observed between stream chunks, before each tool
+        The flag is observed between stream chunks, during each tool
         execution and between batches. Requests arriving while no turn is
         running are dropped, since the next turn starts with a fresh flag.
         """
         self._cancel_event.set()
+
+    def _interrupt_tools(self) -> None:
+        """Interrupt the tool set if it supports it (terminates a running Bash).
+
+        Safe on every exit path: tool sets without ``interrupt`` and idle
+        tool sets are both no-ops.
+        """
+        interrupt = getattr(self._tools, "interrupt", None)
+        if callable(interrupt):
+            interrupt()
 
     async def run_turn(self, user_text: str, api_key: str) -> AsyncIterator[TurnEvent]:
         """Run one user turn; yields turn events until a terminal event.
@@ -356,14 +380,15 @@ class AgentSession:
             )
         self._running = True
         snapshot = list(self._history)
-        before_files = self._tools.created_files()
+        before_files = self._tools.changed_files()
         # A fresh event per turn keeps the flag bound to the running loop
         # and drops stale cancellation requests from between turns.
         self._cancel_event = asyncio.Event()
+        self._tool_task: asyncio.Task[Any] | None = None
         loop = asyncio.get_running_loop()
         try:
             self._history.append(neutral_user_message(user_text))
-            for _request_number in range(self._limits.max_model_requests):
+            while True:  # no request limit: until a final answer, cancel or error
                 stream = self._adapter.stream(
                     self._history, self._tools.schemas(), api_key, thinking=self._thinking
                 )
@@ -382,7 +407,7 @@ class AgentSession:
                         )
                         if event is _CANCELLED:
                             self._restore_history(snapshot)
-                            yield TurnCancelled(self._turn_created(before_files))
+                            yield TurnCancelled(self._turn_files(before_files))
                             return
                         if event is _TIMED_OUT:
                             timed_out = True
@@ -424,7 +449,7 @@ class AgentSession:
                             "Retry the task; repeated timeouts suggest the"
                             " endpoint is unreachable or too slow.",
                         ),
-                        created_files=self._turn_created(before_files),
+                        files=self._turn_files(before_files),
                     )
                     return
                 if failure is not None:
@@ -433,7 +458,7 @@ class AgentSession:
                         failure.code,
                         failure.message,
                         next_steps=failure.next_steps,
-                        created_files=self._turn_created(before_files),
+                        files=self._turn_files(before_files),
                     )
                     return
                 if assistant_message is None:
@@ -443,23 +468,19 @@ class AgentSession:
                         f"The response stream of model {self._entry.id!r} ended"
                         " without a complete assistant message.",
                         next_steps=("Retry the task; if it persists, switch models.",),
-                        created_files=self._turn_created(before_files),
+                        files=self._turn_files(before_files),
                     )
                     return
 
                 self._history.extend(normalize_neutral_message(assistant_message))
                 if not batch:
-                    yield TurnFinished(
-                        "".join(text_parts), self._turn_created(before_files)
-                    )
+                    yield TurnFinished("".join(text_parts), self._turn_files(before_files))
                     return
 
                 results: list[dict[str, Any]] = []
-                interrupted = False
                 try:
                     for call in batch:
                         if self._cancel_event.is_set():
-                            interrupted = True
                             break
                         if isinstance(call, AdapterToolCall):
                             yield ToolCallStarted(
@@ -469,9 +490,13 @@ class AgentSession:
                             yield ToolCallStarted(
                                 call.name, call.call_id, raw_args=call.raw_args
                             )
-                        # Tools may block (Snow RPC to a daemon); run them on a
-                        # worker thread so the UI loop keeps streaming.
-                        bounded = await asyncio.to_thread(self._run_tool, call)
+                        # Tools may block (Snow RPC to a daemon, a long Bash
+                        # command); run them on a worker thread so the UI loop
+                        # keeps streaming, and race the wait against the cancel
+                        # event so a stop interrupts the running command.
+                        bounded = await self._run_tool_interruptibly(call)
+                        if bounded is _CANCELLED_MID_TOOL:
+                            break
                         ok = bool(bounded.get("ok"))
                         error_code = None
                         if not ok:
@@ -487,44 +512,44 @@ class AgentSession:
                         results.append(bounded)
                 except Exception:  # noqa: BLE001 - a broken tool round must
                     # not escape the loop and corrupt the session state
+                    self._interrupt_tools()
                     self._restore_history(snapshot)
                     yield TurnFailed(
                         "tool_execution_failed",
                         "A tool call failed unexpectedly; the turn was"
                         " stopped and the conversation restored.",
                         next_steps=("Retry the task; if it persists, simplify it.",),
-                        created_files=self._turn_created(before_files),
+                        files=self._turn_files(before_files),
                     )
                     return
-                if interrupted:
-                    # Partial results are discarded: the snapshot restore keeps
+                if self._cancel_event.is_set():
+                    # Cancelled between or during tool calls (the interrupted
+                    # call's result was discarded): the snapshot restore keeps
                     # the protocol history free of half-paired tool calls.
                     self._restore_history(snapshot)
-                    yield TurnCancelled(self._turn_created(before_files))
+                    yield TurnCancelled(self._turn_files(before_files))
                     return
                 self._history.extend(
                     neutral_tool_results(batch, results)
                 )
-            self._restore_history(snapshot)
-            yield TurnFailed(
-                "model_request_limit",
-                f"The turn reached the limit of"
-                f" {self._limits.max_model_requests} model requests without"
-                " a final answer.",
-                next_steps=(
-                    "Split the task into smaller steps, or switch to a model"
-                    " that needs fewer tool rounds.",
-                ),
-                created_files=self._turn_created(before_files),
-            )
         except asyncio.CancelledError:
+            self._interrupt_tools()
             self._restore_history(snapshot)
-            yield TurnCancelled(self._turn_created(before_files))
+            yield TurnCancelled(self._turn_files(before_files))
         except GeneratorExit:
+            self._interrupt_tools()
             self._restore_history(snapshot)
             raise
         finally:
             self._running = False
+            # Last-resort guard for exit paths with no dedicated handler (an
+            # injected KeyboardInterrupt, a stray exception in the middle of
+            # an unwind): a tool call still in flight must not outlive the
+            # turn, so interrupt it here on the way out.
+            tool_task = self._tool_task
+            if tool_task is not None and not tool_task.done():
+                self._interrupt_tools()
+            self._tool_task = None
 
     # ---- per-request consumption ---------------------------------------------------
 
@@ -589,6 +614,45 @@ class AgentSession:
 
     # ---- tool execution --------------------------------------------------------------
 
+    async def _run_tool_interruptibly(self, call: AdapterToolCall | ToolCallInvalid) -> Any:
+        """Run one collected call on a worker thread, racing the cancel event.
+
+        Returns the bounded result envelope, or the ``_CANCELLED_MID_TOOL``
+        sentinel when cancellation won while the call was executing: the tool
+        set is interrupted (a running Bash command and its process group
+        terminate), the running call is awaited to its own bounded return
+        (Bash dies quickly; a tool without interrupt support finishes on its
+        own) and its result is discarded, so the turn ends cancelled without
+        a ``ToolCallFinished`` for this call. When the call finished before
+        or with the cancel, its result is returned normally.
+        """
+        loop = asyncio.get_running_loop()
+        tool_task = loop.create_task(asyncio.to_thread(self._run_tool, call))
+        self._tool_task = tool_task
+        cancel_task = loop.create_task(self._cancel_event.wait())
+        try:
+            done, _pending = await asyncio.wait(
+                {tool_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+        except BaseException:
+            # The turn is unwinding while the tool may still run (cancel
+            # injected into this await, generator close, loop shutdown):
+            # interrupt the tool set and stop the cancel waiter before the
+            # exception continues, so nothing started here outlives the turn.
+            self._interrupt_tools()
+            cancel_task.cancel()
+            await asyncio.gather(cancel_task, return_exceptions=True)
+            raise
+        cancel_task.cancel()
+        await asyncio.gather(cancel_task, return_exceptions=True)
+        if tool_task in done:
+            self._tool_task = None
+            return tool_task.result()
+        self._interrupt_tools()
+        await tool_task
+        self._tool_task = None
+        return _CANCELLED_MID_TOOL
+
     def _run_tool(self, call: AdapterToolCall | ToolCallInvalid) -> dict[str, Any]:
         """Execute one collected call; invalid arguments are never executed."""
         if isinstance(call, AdapterToolCall):
@@ -610,8 +674,11 @@ class AgentSession:
         """Restore the in-place history to the pre-turn snapshot."""
         self._history[:] = snapshot
 
-    def _turn_created(self, before: tuple[str, ...]) -> tuple[str, ...]:
-        """Relative paths created during this turn (diff against ``before``)."""
+    def _turn_files(self, before: tuple[FileChange, ...]) -> tuple[FileChange, ...]:
+        """Files this turn changed (diff of the tool ledger against ``before``)."""
+        earlier = {change.path for change in before}
         return tuple(
-            path for path in self._tools.created_files() if path not in set(before)
+            change
+            for change in self._tools.changed_files()
+            if change.path not in earlier
         )

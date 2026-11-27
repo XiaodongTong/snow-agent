@@ -33,7 +33,7 @@ from snow_agent.core.agent_loop import (
     TurnFinished,
 )
 from snow_agent.core.agent_models import ModelEntry
-from snow_agent.core.agent_tools import WorkspaceTools
+from snow_agent.core.agent_tools import FileChange, WorkspaceTools
 from snow_agent.entrypoints import tui
 from snow_agent.entrypoints.agent_tui.commands import CHAT_COMMANDS
 
@@ -89,7 +89,7 @@ def test_enter_sends_once_shift_enter_inserts_newline_and_ctrl_j_disabled(
     session = FakeTuiSession(
         first,
         [
-            [TurnFinished("Hello", ("out.md",))],
+            [TurnFinished("Hello", (FileChange("out.md", "created"),))],
             [TurnFinished("Second", ())],
         ],
     )
@@ -109,7 +109,7 @@ def test_enter_sends_once_shift_enter_inserts_newline_and_ctrl_j_disabled(
             text = transcript(app)
             assert "❯ hello task" in text
             assert "Hello" in text
-            assert "files: out.md" in text
+            assert "files: out.md (created)" in text
 
             # ctrl+j is removed: neither inserts a newline nor submits
             await type_text(pilot, "ab")
@@ -125,8 +125,8 @@ def test_enter_sends_once_shift_enter_inserts_newline_and_ctrl_j_disabled(
             assert box.text == "ab\ncd"
             await press_enter_and_finish(app, pilot)
             assert session.turn_texts == ["hello task", "ab\ncd"]
-            # turn without created files must NOT append "no files created"
-            assert "no files created" not in transcript(app)
+            # a turn without changes must NOT append "no files changed"
+            assert "no files changed" not in transcript(app)
 
             await type_text(pilot, "x")
             await pilot.press("alt+enter")
@@ -290,7 +290,7 @@ def test_escape_does_not_stop_running_turn_and_ctrl_c_stops(tmp_path: Path) -> N
     session = FakeTuiSession(
         first,
         [
-            [TextDelta("part"), WaitCancel(), TurnCancelled(created_files=())],
+            [TextDelta("part"), WaitCancel(), TurnCancelled(())],
             [TurnFinished("second answer", ())],
         ],
     )
@@ -327,7 +327,7 @@ def test_escape_does_not_stop_running_turn_and_ctrl_c_stops(tmp_path: Path) -> N
             assert app._exit_window_open is True
             assert "再按一次 Ctrl+C 退出" in str(app.query_one("#status", Static).content)
             assert "turn cancelled." in transcript(app)
-            assert "no files created" not in transcript(app)
+            assert "no files changed" not in transcript(app)
 
             # Another key cancels the exit window; the next turn keeps the same session
             assert app.session is session
@@ -347,7 +347,7 @@ def test_ctrl_c_double_press_exits_idle_draft_running_and_modals(tmp_path: Path)
     session = FakeTuiSession(
         first,
         [
-            [TextDelta("part"), WaitCancel(), TurnCancelled(created_files=())],
+            [TextDelta("part"), WaitCancel(), TurnCancelled(())],
         ],
     )
     app = make_app(tmp_path, {first.id: session}, first, second)
@@ -425,7 +425,7 @@ def test_ctrl_c_double_press_during_running_turn_exits_immediately(tmp_path: Pat
     session = FakeTuiSession(
         first,
         [
-            [WaitCancel(), TurnCancelled(created_files=())],
+            [WaitCancel(), TurnCancelled(())],
             [TurnFinished("should not run", ())],
         ],
     )
@@ -531,7 +531,7 @@ def test_slash_quit_and_ctrl_d_quit_when_idle_and_empty(tmp_path: Path) -> None:
 
 def test_ctrl_d_running_and_escape_idle_do_nothing(tmp_path: Path) -> None:
     first, second = make_entries(tmp_path)
-    session = FakeTuiSession(first, [[WaitCancel(), TurnCancelled(created_files=())]])
+    session = FakeTuiSession(first, [[WaitCancel(), TurnCancelled(())]])
     app = make_app(tmp_path, {first.id: session}, first, second)
 
     async def scenario() -> None:
@@ -613,7 +613,7 @@ def test_up_recalls_queued_message_and_cancel_pauses_queue(tmp_path: Path) -> No
     session = FakeTuiSession(
         first,
         [
-            [WaitCancel(), TurnCancelled(created_files=())],
+            [WaitCancel(), TurnCancelled(())],
             [TurnFinished("resumed", ())],
             [TurnFinished("again", ())],
         ],
@@ -1086,7 +1086,7 @@ def test_clear_resets_model_context_and_prints_divider(tmp_path: Path) -> None:
 
 def test_clear_and_model_refused_while_running(tmp_path: Path) -> None:
     first, second = make_grouped_entries(tmp_path)
-    session = FakeTuiSession(first, [[WaitCancel(), TurnCancelled(created_files=())]])
+    session = FakeTuiSession(first, [[WaitCancel(), TurnCancelled(())]])
     app = make_grouped_app(tmp_path, {first.id: session}, first, second)
 
     async def scenario() -> None:

@@ -237,7 +237,14 @@ AGENT_CHAT = _leaf(
         " explicit model configuration, model id and workspace. Needs an"
         " interactive terminal; non-interactive callers (or --json /"
         " --no-input) get a structured error pointing at 'agent run' and"
-        " 'agent setup'. Inside the TUI, '/model' opens a model picker grouped"
+        " 'agent setup'. The model works in the workspace with the Glob,"
+        " Grep, Read, Write and Edit file tools plus Bash shell execution"
+        " (commands run with the workspace as the working directory, without"
+        " per-call approval), a turn runs until the model gives its final"
+        " answer or fails - there is no per-turn request limit - and stopping"
+        " a turn (ctrl+c) also interrupts its running command. Each finished"
+        " turn lists the files it created or modified as 'path (change)'."
+        " Inside the TUI, '/model' opens a model picker grouped"
         " by provider and, for models with reasoning options, a"
         " thinking-intensity picker; switching models preserves the current"
         " conversation history. '/connect' runs the same guided setup as a"
@@ -293,9 +300,9 @@ AGENT_CHAT = _leaf(
         ),
     ),
     side_effects=(
-        "None beyond the interactive session's own workspace writes; the"
-        " first-run setup writes models.yaml (and caches the provider catalog)"
-        " under the configuration directory."
+        "None beyond the interactive session's own workspace writes and shell"
+        " commands; the first-run setup writes models.yaml (and caches the"
+        " provider catalog) under the configuration directory."
     ),
     next_steps=("snow-agent agent run --task 'Summarize notes/ and write summary.md' --json",),
 )
@@ -306,9 +313,17 @@ AGENT_RUN = _leaf(
     usage="snow-agent agent run --task TEXT [--config PATH] [--model ID] [--cwd PATH]",
     details=(
         "Consumes the same turn events as the TUI but renders only the final"
-        " answer and the files the turn created. In --json mode stdout carries"
-        " exactly one result object; failed or cancelled turns return the"
-        " error envelope with the created files in details."
+        " answer and the files the turn changed. The model has the Glob, Grep,"
+        " Read, Write and Edit file tools plus Bash shell execution with the"
+        " workspace as the working directory (no per-call approval); a turn"
+        " runs until the model gives its final answer or fails - there is no"
+        " per-turn request limit - and an interruption terminates the running"
+        " command and its process group. Text output is the answer, then"
+        " 'files:' with one '  <path> (<change>)' line per changed file in"
+        " first-change order, or 'no files changed' when the turn made none."
+        " --json mode carries exactly one result object; failed or cancelled"
+        " turns return the error envelope with the same files list in"
+        " details.files."
     ),
     options=(
         _value("--task", "TEXT", "Task text for one agent turn.", required=True),
@@ -330,9 +345,9 @@ AGENT_RUN = _leaf(
         " --task 'List the markdown files under notes/'",
     ),
     output=(
-        "stdout: the final answer, then a created-files summary (text mode);"
-        " --json: {schema_version, ok, model:{id, provider, model}, reply,"
-        " files}."
+        "stdout: the final answer, then 'files:' with '  <path> (<change>)'"
+        " rows or 'no files changed' (text mode); --json: {schema_version, ok,"
+        " model:{id, provider, model}, reply, files:[{path, change}]}."
     ),
     errors=(
         ("invalid_task_input", "The --task text is empty."),
@@ -351,7 +366,8 @@ AGENT_RUN = _leaf(
         ("turn_in_progress", "A turn is already running in this session."),
         (
             "turn_cancelled",
-            "The turn was cancelled; created files are in the error details.",
+            "The turn was cancelled before an answer; the changed files are in"
+            " the error details (details.files).",
         ),
         ("model_auth_failed", "The provider endpoint rejected the credentials."),
         ("model_rate_limited", "The provider endpoint rate limited the request."),
@@ -362,18 +378,16 @@ AGENT_RUN = _leaf(
         ),
         ("model_request_timeout", "The model response exceeded the request timeout."),
         (
-            "model_request_limit",
-            "The turn hit the per-turn model request limit without an answer.",
-        ),
-        (
             "tool_execution_failed",
             "A tool call raised unexpectedly; the turn stopped with the"
-            " conversation restored and created files in the error details.",
+            " conversation restored and the changed files in details.files.",
         ),
     ),
     side_effects=(
-        "The model may create new files inside the workspace directory via the"
-        " Write tool; existing files are never overwritten."
+        "The model can create and modify files inside the workspace directory"
+        " via the Write and Edit tools and run shell commands there via the"
+        " Bash tool; paths outside the workspace and .git, .env and configured"
+        " key files are refused."
     ),
     next_steps=("snow-agent agent chat",),
 )
@@ -384,8 +398,13 @@ AGENT = CommandDecl(
     usage="snow-agent agent SUBCOMMAND [OPTIONS]",
     details=(
         "The built-in agent answers from one configured model and works inside"
-        " one workspace directory with the Glob, Grep, Read and Write file"
-        " tools; existing files are never overwritten. The model configuration"
+        " one workspace directory with the Glob, Grep, Read, Write and Edit"
+        " file tools plus Bash shell execution: the model can read files,"
+        " create and modify existing files and run shell commands with the"
+        " workspace as the working directory, all without per-call approval,"
+        " and a turn runs until the model gives its final answer or fails"
+        " (no per-turn request limit). Turn results list the files the turn"
+        " created or modified as 'path (change)'. The model configuration"
         " is resolved from --config, then SNOW_AGENT_CONFIG_DIR/models.yaml,"
         " then ~/.snow-agent/models.yaml; it holds manual 'models' entries and"
         " provider sections saved by 'agent setup' or the TUI setup wizard."
