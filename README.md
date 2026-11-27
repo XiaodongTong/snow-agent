@@ -29,8 +29,8 @@
 - **内置 Agent Loop（`agent`）**
   - **无参数即用**：交互式终端直接运行 `snow-agent` 即进入内置 Agent TUI，与选定模型流式对话并驱动工具执行；
   - **模型配置**：`models.yaml` 声明 openai / anthropic 协议模型条目（`id`/`provider`/`protocol`/`base_url`/`model`/`api_key_file`），或多供应商 `providers` 段（内联 key + 拉取的模型清单与思考强度选项，支持 `thinking_params` 思考参数映射覆盖与 `headers` 请求头覆盖）；首跑无配置时 TUI 向导或非交互 `agent providers` + `agent setup --provider ID --api-key-stdin`（密钥经 stdin 读取）选择供应商、拉取模型并保存；密钥不进命令行参数、环境变量与日志；`agent models` 离线查看已配置模型目录；
-  - **首阶段工具**：Glob / Grep / Read / Write 四个文件工具严格限定在工作区内，只新建文件、绝不覆盖已有文件，`.git/`、`.env` 与密钥文件始终不可触达；
-  - **两种使用方式**：`agent chat` 交互式多轮对话（内联运行、不占满全屏也不单独建滚动条：对话逐行打印进终端滚动缓冲，与其他输出共用终端原生滚动条，向上滚可回看前面的命令执行；`/model` 切换同协议或跨协议模型均保留当前对话上下文；ctrl+o 工具调用详情展开与 ctrl+t Final-only 只看结论视图，均只影响之后的输出），`agent run --task TEXT` 单轮前台执行并输出最终答案与新建文件清单（`--json` 结构化）。
+  - **工具与轮次**：Glob / Grep / Read / Write / Edit / Bash 六个工具：文件工具严格限定在工作区内、可改写已有文件，`.git/`、`.env` 与密钥文件不可经文件工具触达；Bash 以工作区根为 cwd 执行 shell 命令，不受文件工具的路径与敏感文件保护约束；轮次没有模型请求次数上限；
+  - **两种使用方式**：`agent chat` 交互式多轮对话（内联运行、不占满全屏也不单独建滚动条：对话逐行打印进终端滚动缓冲，与其他输出共用终端原生滚动条，向上滚可回看前面的命令执行；`/model` 切换同协议或跨协议模型均保留当前对话上下文；ctrl+o 工具调用详情展开与 ctrl+t Final-only 只看结论视图，均只影响之后的输出），`agent run --task TEXT` 单轮前台执行并输出最终答案与改动文件清单（`--json` 结构化）。
 
 ---
 

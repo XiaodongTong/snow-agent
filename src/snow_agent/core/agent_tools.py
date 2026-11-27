@@ -1,8 +1,12 @@
 """Workspace file tools for the built-in agent loop.
 
-Implements the four first-phase tools the model may call during an agent
-round - ``Glob``, ``Grep``, ``Read`` and ``Write`` - as one ``WorkspaceTools``
-instance bound to a single workspace root. All paths are workspace-relative:
+Implements the six workspace tools the model may call during an agent
+round - ``Glob``, ``Grep``, ``Read``, ``Write``, ``Edit`` and ``Bash`` - as
+one ``WorkspaceTools`` instance bound to a single workspace root. The Edit
+replacement engine lives in :mod:`~snow_agent.core.agent_edit` and the Bash
+process runner in :mod:`~snow_agent.core.agent_shell`; both reuse this
+module's path-safety boundary, atomic writer and result-envelope contract,
+and their size caps are documented there. All paths are workspace-relative:
 absolute paths, ``..`` escapes, symlink escapes and special files are
 rejected, traversal never follows symlinks, and ``.git/``, ``.env`` /
 ``*.env`` entries plus the sensitive key files referenced by the current
@@ -12,8 +16,8 @@ model config are skipped by traversal and refused on direct access with
 Tool failures are returned to the model as ``{"ok": False, "error": ...}``
 result objects and never raised - only contract violations outside a tool
 call (an invalid workspace root) raise ``SnowError``. Logging records the
-tool name and the ok flag or error code only, never parameters, query text
-or file contents.
+tool name and the ok flag or error code only, never parameters, query text,
+command text or file contents.
 
 Return-size caps are module constants; every capped result carries
 ``truncated: true`` plus a ``note`` naming the limit that hit:
@@ -34,6 +38,8 @@ Return-size caps are module constants; every capped result carries
 - ``MAX_WRITE_BYTES`` encoded content bytes per Write (256 KiB)
 - ``MAX_MATCH_TEXT_CHARS`` characters kept per Grep match line (500; cut
   text is marked with an ellipsis)
+- Edit: ``MAX_EDIT_TEXT_BYTES`` / ``MAX_EDIT_FILE_BYTES`` in
+  ``agent_edit``; Bash: ``MAX_BASH_*`` in ``agent_shell``
 """
 
 from __future__ import annotations
@@ -48,9 +54,12 @@ import re
 import stat
 import tempfile
 from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from .agent_edit import MAX_EDIT_TEXT_BYTES, apply_edit
+from .agent_shell import BASH_SCHEMA, BashTool
 from .errors import SnowError
 from .logutil import log_event
 
@@ -84,6 +93,20 @@ MAX_MATCH_TEXT_CHARS = 500
 MAX_PATH_LENGTH = 4096
 
 _STREAM_CHUNK_BYTES = 64 * 1024
+
+
+@dataclass(frozen=True)
+class FileChange:
+    """One file a tool changed this session, as a workspace-relative posix path.
+
+    ``change`` is ``"created"`` for a file newly written by Write or
+    project-level SkillCreate and ``"modified"`` for an existing file
+    overwritten by Write or rewritten by Edit. First change wins: a file
+    created and then modified in the same session stays ``created``.
+    """
+
+    path: str
+    change: str
 
 
 class _ToolFailure(Exception):
@@ -148,26 +171,35 @@ def _build_schemas() -> list[dict[str, Any]]:
             "type": "function",
             "name": "Grep",
             "description": (
-                "Search literal text (exact substring, NOT a regex) inside"
-                " UTF-8 text files whose workspace-relative path matches a"
-                " glob pattern ('*', '?', '**' as in Glob). A pattern without"
-                " '*' or '?' is treated as one exact file path. Returns"
-                " matches with the relative path, 1-based line number and the"
-                " matched line. '.git/', '.env', '*.env' and configured key"
-                " files are skipped; scanning and match count are capped."
+                "Search UTF-8 text files whose workspace-relative path"
+                " matches a glob pattern ('*', '?', '**' as in Glob; a"
+                " pattern without '*' or '?' is one exact file path). By"
+                " default query is a LITERAL substring (regex metacharacters"
+                " match literally); set regex=true to interpret query as a"
+                " regular expression matched against each line. Returns"
+                " matches with the relative path, 1-based line number and"
+                " the matched line. '.git/', '.env', '*.env' and configured"
+                " key files are skipped; scanning and match count are capped."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": _string_schema(
-                        "Literal text to search for (regex metacharacters are"
-                        " matched literally).",
+                        "Literal text or regular expression to search for.",
                         max_length=1024,
                     ),
                     "pattern": _string_schema(
                         "Workspace-relative glob filter, e.g. 'notes/*.md'.",
                         max_length=MAX_PATH_LENGTH,
                     ),
+                    "regex": {
+                        "type": "boolean",
+                        "description": (
+                            "Interpret query as a regular expression matched"
+                            " against each line (default false: literal"
+                            " substring)."
+                        ),
+                    },
                 },
                 "required": ["query", "pattern"],
                 "additionalProperties": False,
@@ -211,12 +243,15 @@ def _build_schemas() -> list[dict[str, Any]]:
             "type": "function",
             "name": "Write",
             "description": (
-                "Create a NEW UTF-8 text file at a workspace-relative path."
-                " The parent directory must already exist inside the"
-                " workspace and the target must not exist: existing files are"
-                " never overwritten or modified. Returns the created relative"
-                f" path and its size in bytes (content capped at"
-                f" {MAX_WRITE_BYTES} bytes)."
+                "Create a NEW UTF-8 text file at a workspace-relative path,"
+                " or fully replace an existing regular file (atomic, with"
+                " its permission bits preserved). The parent directory of a"
+                " new file must already exist inside the workspace. For"
+                " targeted changes inside an existing file prefer Edit;"
+                " after writing, run tests or builds with Bash and fix what"
+                " they report. Returns the relative path, the resulting size"
+                " in bytes and 'change': 'created' or 'modified'. Content"
+                f" capped at {MAX_WRITE_BYTES} bytes."
             ),
             "parameters": {
                 "type": "object",
@@ -226,7 +261,7 @@ def _build_schemas() -> list[dict[str, Any]]:
                         max_length=MAX_PATH_LENGTH,
                     ),
                     "content": _string_schema(
-                        "Full text content of the new file (may be empty).",
+                        "Full text content of the file (may be empty).",
                         max_length=MAX_WRITE_BYTES,
                         min_length=0,
                     ),
@@ -235,6 +270,45 @@ def _build_schemas() -> list[dict[str, Any]]:
                 "additionalProperties": False,
             },
         },
+        {
+            "type": "function",
+            "name": "Edit",
+            "description": (
+                "Replace exactly one occurrence of old_text with new_text in"
+                " an EXISTING UTF-8 text file at a workspace-relative path."
+                " Prefer Edit for targeted changes to files that already"
+                " exist; use Write only to create a new file or rewrite a"
+                " whole file, and Bash to run the tests or builds that"
+                " verify the change. old_text must match the file content"
+                " exactly and appear exactly once: zero matches and multiple"
+                " matches are rejected with distinct errors and the file is"
+                " left unchanged, so Read first and include enough"
+                " surrounding lines to make the match unique. new_text may"
+                " be empty to delete the matched text."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": _string_schema(
+                        "Workspace-relative path of the existing file.",
+                        max_length=MAX_PATH_LENGTH,
+                    ),
+                    "old_text": _string_schema(
+                        "Exact text to replace, unique in the file, copied"
+                        " verbatim from a Read including indentation.",
+                        max_length=MAX_EDIT_TEXT_BYTES,
+                    ),
+                    "new_text": _string_schema(
+                        "Replacement text (may be empty to delete).",
+                        max_length=MAX_EDIT_TEXT_BYTES,
+                        min_length=0,
+                    ),
+                },
+                "required": ["path", "old_text", "new_text"],
+                "additionalProperties": False,
+            },
+        },
+        BASH_SCHEMA,
     ]
 
 
@@ -271,6 +345,9 @@ def _validate_params(schema: dict[str, Any], params: object) -> None:
                     "invalid_params",
                     f"Parameter {key!r} must be at most {spec['maxLength']} characters.",
                 )
+        elif spec["type"] == "boolean":
+            if not isinstance(value, bool):
+                raise _ToolFailure("invalid_params", f"Parameter {key!r} must be a boolean.")
         else:  # integer
             if not isinstance(value, int) or isinstance(value, bool):
                 raise _ToolFailure("invalid_params", f"Parameter {key!r} must be an integer.")
@@ -504,17 +581,18 @@ class _LineReader:
 
 
 class WorkspaceTools:
-    """The four workspace tools (Glob / Grep / Read / Write) for one agent round.
+    """The six workspace tools (Glob / Grep / Read / Write / Edit / Bash).
 
     Paths are workspace-relative and symlink-safe. Tool-level failures come
     back as ``{"ok": False, "error": {"code", "message"}}`` envelopes with
     codes ``unknown_tool``, ``invalid_params``, ``path_not_allowed``,
-    ``sensitive_path``, ``not_found``, ``already_exists``,
-    ``not_regular_file``, ``not_a_directory``, ``not_utf8``,
-    ``content_too_large`` and ``io_error``; ``execute`` never raises for
-    them. ``.git/``, ``.env`` / ``*.env`` entries and the configured
-    sensitive key files are skipped by traversal and refused on direct
-    access, including through symlinks that resolve to them.
+    ``sensitive_path``, ``not_found``, ``not_regular_file``,
+    ``not_a_directory``, ``not_utf8``, ``invalid_regex``,
+    ``old_text_not_found``, ``old_text_not_unique``, ``content_too_large``
+    and ``io_error``; ``execute`` never raises for them. ``.git/``, ``.env``
+    / ``*.env`` entries and the configured sensitive key files are skipped
+    by traversal and refused on direct access, including through symlinks
+    that resolve to them.
     """
 
     def __init__(self, root: Path, sensitive_paths: Sequence[Path] = ()) -> None:
@@ -530,7 +608,8 @@ class WorkspaceTools:
         )
         self._sensitive_rel: tuple[str, ...] = ()
         self._extend_sensitive_rel(self._sensitive_resolved)
-        self._created: list[str] = []
+        self._changes: list[FileChange] = []
+        self._bash = BashTool(self._root)
 
     # ---- public API -----------------------------------------------------------
 
@@ -566,7 +645,7 @@ class WorkspaceTools:
         self._sensitive_rel = tuple(sorted(rels))
 
     def schemas(self) -> list[dict]:
-        """JSON Schema definitions of the four tools (fresh copies)."""
+        """JSON Schema definitions of the six tools (fresh copies)."""
         return copy.deepcopy(_TOOL_SCHEMAS)
 
     def execute(self, name: str, params: dict) -> dict:
@@ -576,8 +655,7 @@ class WorkspaceTools:
             result = _error("unknown_tool", f"Unknown tool {name!r}.")
         else:
             try:
-                data = self._dispatch(name, params)
-                result = {"ok": True, "data": data}
+                result = self._dispatch(name, params)
             except _ToolFailure as failure:
                 result = _error(failure.code, failure.message)
             except OSError:
@@ -590,21 +668,51 @@ class WorkspaceTools:
             log_event("agent_tool", tool=name, ok=False, code=result["error"]["code"])
         return result
 
-    def created_files(self) -> tuple[str, ...]:
-        """Relative posix paths created by Write so far, in order, no duplicates."""
-        return tuple(self._created)
+    def changed_files(self) -> tuple[FileChange, ...]:
+        """Files changed by Write / Edit so far, in first-change order, no duplicates."""
+        return tuple(self._changes)
+
+    def interrupt(self) -> None:
+        """Terminate the running Bash command and its process group; idle no-op."""
+        self._bash.interrupt()
+
+    def record_change(self, rel: str, change: str) -> None:
+        """Record the first change to ``rel``; later changes keep the original kind.
+
+        The single change ledger of one session: the file tools (Write,
+        Edit) and project-level SkillCreate all record here, so a file
+        created and then modified in the same session is still reported as
+        ``created``.
+        """
+        if all(existing.path != rel for existing in self._changes):
+            self._changes.append(FileChange(rel, change))
 
     # ---- dispatch ---------------------------------------------------------------
 
     def _dispatch(self, name: str, params: dict) -> dict[str, Any]:
+        """Run one validated tool call and return its full result envelope."""
         _validate_params(_SCHEMA_BY_NAME[name], params)
         if name == "Glob":
-            return self._glob(params["pattern"])
+            return {"ok": True, "data": self._glob(params["pattern"])}
         if name == "Grep":
-            return self._grep(params["query"], params["pattern"])
+            return {
+                "ok": True,
+                "data": self._grep(
+                    params["query"], params["pattern"], bool(params.get("regex", False))
+                ),
+            }
         if name == "Read":
-            return self._read(params["path"], params.get("start_line"), params.get("line_count"))
-        return self._write(params["path"], params["content"])
+            return {
+                "ok": True,
+                "data": self._read(
+                    params["path"], params.get("start_line"), params.get("line_count")
+                ),
+            }
+        if name == "Write":
+            return {"ok": True, "data": self._write(params["path"], params["content"])}
+        if name == "Edit":
+            return apply_edit(self, params["path"], params["old_text"], params["new_text"])
+        return self._bash.execute(params)
 
     # ---- shared path safety -----------------------------------------------------
 
@@ -733,12 +841,28 @@ class WorkspaceTools:
 
     # ---- Grep ----------------------------------------------------------------------
 
-    def _grep(self, query: str, pattern: str) -> dict[str, Any]:
+    def _matcher(self, query: str, regex: bool) -> Any:
+        """The per-line predicate for one Grep call; literal substring by default."""
+        if not regex:
+            return lambda line: query in line
+        try:
+            compiled = re.compile(query)
+        except re.error as err:
+            raise _ToolFailure(
+                "invalid_regex",
+                f"Invalid regular expression {query!r}: {err}. Fix the"
+                " pattern, or drop regex=true to search for a literal"
+                " substring.",
+            ) from err
+        return lambda line: compiled.search(line) is not None
+
+    def _grep(self, query: str, pattern: str, regex: bool = False) -> dict[str, Any]:
+        matcher = self._matcher(query, regex)
         rel = self._normalize_rel(pattern, kind="pattern")
         if "*" not in rel and "?" not in rel:
-            return self._grep_single_file(rel, query)
-        regex = _glob_to_regex(rel)
-        candidates = sorted(c for c in self._iter_files() if regex.match(c))
+            return self._grep_single_file(rel, matcher)
+        glob_regex = _glob_to_regex(rel)
+        candidates = sorted(c for c in self._iter_files() if glob_regex.match(c))
         matches: list[dict[str, Any]] = []
         reasons: list[str] = []
         total_bytes = 0
@@ -754,7 +878,7 @@ class WorkspaceTools:
             result = self._scan_file(
                 self._root / candidate,
                 candidate,
-                query,
+                matcher,
                 MAX_GREP_TOTAL_SCAN_BYTES - total_bytes,
             )
             if result is None:
@@ -781,7 +905,7 @@ class WorkspaceTools:
             data["note"] = " ".join(reasons)
         return data
 
-    def _grep_single_file(self, rel: str, query: str) -> dict[str, Any]:
+    def _grep_single_file(self, rel: str, matcher: Any) -> dict[str, Any]:
         target, direct_rel = self._direct_target(rel, final_must_exist=True)
         try:
             st = os.stat(target)
@@ -793,7 +917,7 @@ class WorkspaceTools:
             raise _ToolFailure("io_error", f"Cannot inspect {direct_rel!r}.") from err
         if not stat.S_ISREG(st.st_mode):
             raise _ToolFailure("not_regular_file", f"Path {direct_rel!r} is not a regular file.")
-        result = self._scan_file(target, direct_rel, query, MAX_GREP_TOTAL_SCAN_BYTES)
+        result = self._scan_file(target, direct_rel, matcher, MAX_GREP_TOTAL_SCAN_BYTES)
         if result is None:
             raise _ToolFailure("not_utf8", f"File {direct_rel!r} is not valid UTF-8 text.")
         _, file_matches, scan_truncated, line_cut = result
@@ -817,9 +941,9 @@ class WorkspaceTools:
         return data
 
     def _scan_file(
-        self, target: Path, rel: str, query: str, byte_budget: int
+        self, target: Path, rel: str, matcher: Any, byte_budget: int
     ) -> tuple[int, list[dict[str, Any]], bool, bool] | None:
-        """Scan one file for literal ``query`` occurrences.
+        """Scan one file with the per-line ``matcher`` predicate.
 
         Returns ``(bytes_scanned, matches, scan_truncated, line_cut)`` or
         ``None`` when the file is unreadable or not valid UTF-8 (skipped by
@@ -851,7 +975,7 @@ class WorkspaceTools:
                 number += 1
                 if reader.truncated_line:
                     line_cut = True
-                if query in text:
+                if matcher(text):
                     display = text
                     if len(text) > MAX_MATCH_TEXT_CHARS:
                         display = text[:MAX_MATCH_TEXT_CHARS] + "…"
@@ -975,32 +1099,48 @@ class WorkspaceTools:
                 f"Content exceeds the {MAX_WRITE_BYTES}-byte write limit; nothing was written.",
             )
         try:
-            os.lstat(target)
+            st = os.stat(target)
         except FileNotFoundError:
-            pass
+            st = None
         except OSError as err:
             raise _ToolFailure("io_error", f"Cannot inspect {rel!r}.") from err
+        mode: int | None = None
+        if st is not None:
+            if not stat.S_ISREG(st.st_mode):
+                raise _ToolFailure(
+                    "not_regular_file",
+                    f"Target {rel!r} is not a regular file; Write creates or"
+                    " replaces regular files only.",
+                )
+            mode = stat.S_IMODE(st.st_mode)
         else:
-            raise _ToolFailure(
-                "already_exists",
-                f"Target {rel!r} already exists; Write creates new files only"
-                " and keeps the original untouched.",
-            )
-        parent = target.parent
+            parent = target.parent
+            try:
+                parent_st = os.stat(parent)
+            except FileNotFoundError as err:
+                raise _ToolFailure(
+                    "not_found", f"Parent directory of {rel!r} does not exist."
+                ) from err
+            except OSError as err:
+                raise _ToolFailure("io_error", f"Cannot inspect the parent of {rel!r}.") from err
+            if not stat.S_ISDIR(parent_st.st_mode):
+                raise _ToolFailure(
+                    "not_a_directory", f"Parent of {rel!r} is not a directory inside the workspace."
+                )
+        self._atomic_write(target, rel, payload, mode)
+        change = "modified" if mode is not None else "created"
+        self.record_change(rel, change)
+        return {"path": rel, "bytes": len(payload), "change": change}
+
+    def _atomic_write(self, target: Path, rel: str, payload: bytes, mode: int | None) -> None:
+        """Replace ``target`` atomically; a ``mode`` preserves permission bits.
+
+        Writes into a sibling temporary file, fsyncs, restores the given
+        permission bits and swaps it in with ``os.replace``; on failure the
+        temporary file is removed and the target stays untouched.
+        """
         try:
-            parent_st = os.stat(parent)
-        except FileNotFoundError as err:
-            raise _ToolFailure(
-                "not_found", f"Parent directory of {rel!r} does not exist."
-            ) from err
-        except OSError as err:
-            raise _ToolFailure("io_error", f"Cannot inspect the parent of {rel!r}.") from err
-        if not stat.S_ISDIR(parent_st.st_mode):
-            raise _ToolFailure(
-                "not_a_directory", f"Parent of {rel!r} is not a directory inside the workspace."
-            )
-        try:
-            fd, tmp_name = tempfile.mkstemp(dir=parent, prefix=".snow-write-")
+            fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".snow-write-")
         except OSError as err:
             raise _ToolFailure("io_error", f"Cannot stage a temporary file for {rel!r}.") from err
         tmp_path = Path(tmp_name)
@@ -1009,6 +1149,8 @@ class WorkspaceTools:
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
+                if mode is not None:
+                    os.fchmod(handle.fileno(), mode)
             os.replace(tmp_path, target)
         except OSError as err:
             with contextlib.suppress(OSError):
@@ -1020,6 +1162,3 @@ class WorkspaceTools:
             with contextlib.suppress(OSError):
                 tmp_path.unlink()
             raise
-        if rel not in self._created:
-            self._created.append(rel)
-        return {"path": rel, "bytes": len(payload)}

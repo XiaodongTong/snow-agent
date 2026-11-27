@@ -24,6 +24,7 @@ import pytest
 from snow_agent.cli.app import run_cli
 from snow_agent.core import agent_loop, services
 from snow_agent.core.agent_loop import TurnCancelled, TurnFailed, TurnFinished
+from snow_agent.core.agent_tools import FileChange
 from snow_agent.core.model_adapter import AssistantDone, StreamDone
 from snow_agent.core.model_adapter import TextDelta as AdapterTextDelta
 from snow_agent.core.model_adapter import ToolCall as AdapterToolCall
@@ -329,7 +330,7 @@ def test_agent_run_json_happy_path_creates_file(
         "model": "gpt-6-luna",
     }
     assert payload["reply"] == "Done"
-    assert payload["files"] == ["summary.md"]
+    assert payload["files"] == [{"path": "summary.md", "change": "created"}]
     assert (workspace / "summary.md").read_text(encoding="utf-8") == WRITE_ARGS["content"]
     # The loop ran two model requests: tool call, then the final answer.
     # The seeded skills primer message rides at the head of both requests.
@@ -361,7 +362,7 @@ def test_agent_run_text_mode_prints_reply_and_files(
     assert code == 0
     assert err == ""
     assert "Done" in out
-    assert "files:" in out and "  summary.md" in out
+    assert "files:" in out and "  summary.md (created)" in out
 
 
 def test_agent_run_without_files_says_so(
@@ -386,7 +387,7 @@ def test_agent_run_without_files_says_so(
     )
     assert code == 0
     assert "all good" in out
-    assert "no files created" in out
+    assert "no files changed" in out
 
 
 def test_agent_run_turn_failed_envelope_carries_files(
@@ -399,7 +400,7 @@ def test_agent_run_turn_failed_envelope_carries_files(
                 "model_auth_failed",
                 "The openai endpoint rejected the credentials (HTTP 401).",
                 ("Check the key file named by the model entry.",),
-                created_files=("summary.md",),
+                (FileChange("summary.md", "created"),),
             ),
         ]
     )
@@ -418,7 +419,9 @@ def test_agent_run_turn_failed_envelope_carries_files(
     assert code == 1
     assert payload["ok"] is False
     assert payload["error"]["code"] == "model_auth_failed"
-    assert payload["error"]["details"] == {"files": ["summary.md"]}
+    assert payload["error"]["details"] == {
+        "files": [{"path": "summary.md", "change": "created"}]
+    }
     assert any("key file" in step for step in payload["error"]["next_steps"])
 
 
@@ -426,7 +429,7 @@ def test_agent_run_turn_cancelled_envelope(
     models_yaml: Path, workspace: Path, scripted_session, capsys
 ) -> None:
     scripted_session(
-        [AdapterTextDelta("part"), TurnCancelled(created_files=("draft.md",))]
+        [AdapterTextDelta("part"), TurnCancelled((FileChange("draft.md", "created"),))]
     )
     code, payload = json_out(
         capsys,
@@ -442,7 +445,9 @@ def test_agent_run_turn_cancelled_envelope(
     )
     assert code == 1
     assert payload["error"]["code"] == "turn_cancelled"
-    assert payload["error"]["details"] == {"files": ["draft.md"]}
+    assert payload["error"]["details"] == {
+        "files": [{"path": "draft.md", "change": "created"}]
+    }
 
 
 def test_agent_run_protects_every_configured_key_file(
@@ -673,7 +678,12 @@ def test_agent_run_help_contract(capsys) -> None:
     assert "--task TEXT" in out
     assert "--config PATH" in out and "--model ID" in out and "--cwd PATH" in out
     assert "EXAMPLES" in out and "OUTPUT" in out and "ERRORS" in out
-    assert "model_request_limit" in out
+    # The per-turn request cap is gone; the help states the tools, the shell
+    # execution and the files shape instead.
+    assert "no per-turn request limit" in out
+    assert "Bash shell execution" in out
+    assert "files:[{path, change}]" in out
+    assert "no files changed" in out
 
     code, payload = json_out(capsys, "help", "agent", "run", "--format", "json")
     assert code == 0
@@ -797,7 +807,7 @@ def test_key_material_never_reaches_output_or_logs(
                 "model_auth_failed",
                 "The openai endpoint rejected the credentials (HTTP 401).",
                 ("Check the key file named by the model entry.",),
-                created_files=(),
+                (),
             )
         ]
     )
@@ -972,7 +982,7 @@ def test_non_interactive_provider_setup_and_run_flow(
         "model": "glm-4.7",
     }
     assert run_payload["reply"] == "Done"
-    assert run_payload["files"] == ["summary.md"]
+    assert run_payload["files"] == [{"path": "summary.md", "change": "created"}]
 
     # Secret never appears in logs
     assert KEY_MARKER not in log_capture.text()

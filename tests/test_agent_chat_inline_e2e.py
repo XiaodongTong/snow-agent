@@ -80,7 +80,7 @@ _FORBIDDEN_SEQUENCES = (
 )
 
 _TOOL_DETAIL_NOTE = "tool detail on: tool rows print their arguments and result summary."
-_FINAL_ONLY_NOTE = "final-only on: later turns print only answers, errors and created files."
+_FINAL_ONLY_NOTE = "final-only on: later turns print only answers, errors and changed files."
 _FINAL_ONLY_OFF_NOTE = "final-only off."
 _CLEAR_DIVIDER = "── conversation cleared · model context reset"
 _EXIT_PROMPT = "再按一次 Ctrl+C 退出"

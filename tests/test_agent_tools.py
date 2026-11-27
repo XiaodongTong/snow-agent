@@ -1,28 +1,38 @@
 """Unit tests for the built-in agent workspace tools.
 
-Covers the four tool happy paths, path-safety rejections (absolute paths,
-parent escapes, symlink escapes, special files), sensitive-file skipping and
-direct-access refusals, truncation caps on Glob / Grep / Read, literal grep
-semantics, parameter validation and the workspace-root guard. The agent loop
-phases built on top of this module rely on the exact result envelopes and
-error codes pinned here.
+Covers the six tool happy paths (Glob / Grep / Read / Write / Edit / Bash;
+Bash process behavior lives in ``test_agent_shell.py``), path-safety
+rejections (absolute paths, parent escapes, symlink escapes, special files),
+sensitive-file skipping and direct-access refusals, truncation caps on
+Glob / Grep / Read, literal and regex grep semantics, Write create-or-
+replace and Edit single-match replacement, the changed-files ledger,
+parameter validation and the workspace-root guard. The agent loop phases
+built on top of this module rely on the exact result envelopes and error
+codes pinned here.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import stat as stat_module
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from snow_agent.core import agent_tools
+from snow_agent.core import agent_edit, agent_tools
+from snow_agent.core.agent_shell import (
+    MAX_BASH_COMMAND_CHARS,
+    MAX_BASH_TIMEOUT_SECONDS,
+    MIN_BASH_TIMEOUT_SECONDS,
+)
 from snow_agent.core.agent_tools import (
     MAX_GLOB_ENTRIES,
     MAX_GREP_MATCHES,
     MAX_READ_LINES,
     MAX_WRITE_BYTES,
+    FileChange,
     WorkspaceTools,
 )
 from snow_agent.core.errors import SnowError
@@ -67,7 +77,14 @@ def err(result: dict[str, Any], code: str) -> str:
 
 def test_schemas_shape(workspace: Path) -> None:
     schemas = make_tools(workspace).schemas()
-    assert [schema["name"] for schema in schemas] == ["Glob", "Grep", "Read", "Write"]
+    assert [schema["name"] for schema in schemas] == [
+        "Glob",
+        "Grep",
+        "Read",
+        "Write",
+        "Edit",
+        "Bash",
+    ]
     for schema in schemas:
         assert schema["type"] == "function"
         assert schema["description"]
@@ -75,12 +92,23 @@ def test_schemas_shape(workspace: Path) -> None:
         assert params["type"] == "object"
         assert params["additionalProperties"] is False
         assert isinstance(params["required"], list)
+    grep_props = schemas[1]["parameters"]["properties"]
+    assert grep_props["regex"]["type"] == "boolean"
     read_props = schemas[2]["parameters"]["properties"]
     assert read_props["start_line"]["minimum"] == 1
     assert read_props["line_count"]["maximum"] == MAX_READ_LINES
     assert schemas[2]["parameters"]["required"] == ["path"]
     write_props = schemas[3]["parameters"]["properties"]
     assert write_props["content"]["maxLength"] == MAX_WRITE_BYTES
+    edit_props = schemas[4]["parameters"]["properties"]
+    assert edit_props["old_text"]["minLength"] == 1
+    assert edit_props["new_text"]["minLength"] == 0
+    assert schemas[4]["parameters"]["required"] == ["path", "old_text", "new_text"]
+    bash_props = schemas[5]["parameters"]["properties"]
+    assert bash_props["timeout"]["minimum"] == MIN_BASH_TIMEOUT_SECONDS
+    assert bash_props["timeout"]["maximum"] == MAX_BASH_TIMEOUT_SECONDS
+    assert bash_props["command"]["maxLength"] == MAX_BASH_COMMAND_CHARS
+    assert schemas[5]["parameters"]["required"] == ["command"]
     # copies are fresh so callers cannot corrupt the shared definitions
     schemas[0]["name"] = "mutated"
     assert make_tools(workspace).schemas()[0]["name"] == "Glob"
@@ -142,7 +170,41 @@ def test_grep_literal_not_regex(workspace: Path) -> None:
     tools = make_tools(workspace)
     data = ok(tools.execute("Grep", {"query": "a.*b", "pattern": "regex.md"}))
     assert [m["line"] for m in data["matches"]] == [1]
+    data = ok(tools.execute("Grep", {"query": "a.*b", "pattern": "regex.md", "regex": False}))
+    assert [m["line"] for m in data["matches"]] == [1]
     data = ok(tools.execute("Grep", {"query": "func(", "pattern": "regex.md"}))
+    assert data["matches"] == []
+
+
+def test_grep_regex_mode_matches_per_line(workspace: Path) -> None:
+    tools = make_tools(workspace)
+    data = ok(
+        tools.execute("Grep", {"query": r"d\w+ay \w+", "pattern": "**/*.md", "regex": True})
+    )
+    assert [(m["path"], m["line"]) for m in data["matches"]] == [
+        ("notes/a.md", 2),
+        ("notes/b.md", 1),
+    ]
+    data = ok(tools.execute("Grep", {"query": "^first", "pattern": "notes/a.md", "regex": True}))
+    assert [m["line"] for m in data["matches"]] == [1]
+    data = ok(tools.execute("Grep", {"query": r"x{2,}", "pattern": "**/*.md", "regex": True}))
+    assert data["matches"] == []
+
+
+def test_grep_invalid_regex_fails_explicitly(workspace: Path) -> None:
+    tools = make_tools(workspace)
+    message = err(
+        tools.execute("Grep", {"query": "delay(", "pattern": "**/*.md", "regex": True}),
+        "invalid_regex",
+    )
+    assert "delay(" in message
+    message = err(
+        tools.execute("Grep", {"query": "[unclosed", "pattern": "notes/a.md", "regex": True}),
+        "invalid_regex",
+    )
+    assert "literal" in message
+    # literal mode accepts the same text unchanged
+    data = ok(tools.execute("Grep", {"query": "delay(", "pattern": "**/*.md"}))
     assert data["matches"] == []
 
 
@@ -214,33 +276,46 @@ def test_read_path_normalization_keeps_target_inside(workspace: Path) -> None:
 # ---- Write happy paths ---------------------------------------------------------------
 
 
-def test_write_happy_path_and_created_files(workspace: Path) -> None:
+def test_write_create_and_overwrite_changes(workspace: Path) -> None:
     tools = make_tools(workspace)
     data = ok(tools.execute("Write", {"path": "notes/summary.md", "content": "hello\n"}))
-    assert data == {"path": "notes/summary.md", "bytes": 6}
+    assert data == {"path": "notes/summary.md", "bytes": 6, "change": "created"}
     assert (workspace / "notes" / "summary.md").read_text(encoding="utf-8") == "hello\n"
-    assert tools.created_files() == ("notes/summary.md",)
-    data = ok(tools.execute("Write", {"path": "out_new.md", "content": ""}))
-    assert data["bytes"] == 0
-    assert tools.created_files() == ("notes/summary.md", "out_new.md")
-
-
-def test_write_existing_target_preserved(workspace: Path) -> None:
-    tools = make_tools(workspace)
-    message = err(
-        tools.execute("Write", {"path": "notes/a.md", "content": "overwritten!"}),
-        "already_exists",
+    data = ok(tools.execute("Write", {"path": "notes/a.md", "content": "replaced\n"}))
+    assert data == {"path": "notes/a.md", "bytes": 9, "change": "modified"}
+    assert (workspace / "notes" / "a.md").read_text(encoding="utf-8") == "replaced\n"
+    # created-then-modified stays created; first-change order is kept
+    ok(tools.execute("Write", {"path": "notes/summary.md", "content": "again\n"}))
+    assert tools.changed_files() == (
+        FileChange("notes/summary.md", "created"),
+        FileChange("notes/a.md", "modified"),
     )
-    assert message
-    assert (workspace / "notes" / "a.md").read_text(encoding="utf-8").startswith("first line")
-    assert tools.created_files() == ()
+    data = ok(tools.execute("Write", {"path": "out_new.md", "content": ""}))
+    assert data["bytes"] == 0 and data["change"] == "created"
+    assert tools.changed_files()[-1] == FileChange("out_new.md", "created")
+
+
+def test_write_overwrite_preserves_permissions(workspace: Path) -> None:
+    target = workspace / "notes" / "a.md"
+    target.chmod(0o640)
+    tools = make_tools(workspace)
+    data = ok(tools.execute("Write", {"path": "notes/a.md", "content": "new text\n"}))
+    assert data["change"] == "modified"
+    assert stat_module.S_IMODE(target.stat().st_mode) == 0o640
+
+
+def test_write_rejects_directory_target(workspace: Path) -> None:
+    tools = make_tools(workspace)
+    message = err(tools.execute("Write", {"path": "notes", "content": "x"}), "not_regular_file")
+    assert "regular file" in message
+    assert tools.changed_files() == ()
 
 
 def test_write_missing_parent(workspace: Path) -> None:
     tools = make_tools(workspace)
     err(tools.execute("Write", {"path": "missing/new.md", "content": "x"}), "not_found")
     err(tools.execute("Write", {"path": "notes/a.md/child.md", "content": "x"}), "not_a_directory")
-    assert tools.created_files() == ()
+    assert tools.changed_files() == ()
 
 
 def test_write_content_too_large_leaves_nothing(workspace: Path) -> None:
@@ -253,7 +328,7 @@ def test_write_content_too_large_leaves_nothing(workspace: Path) -> None:
     )
     assert not (workspace / "notes" / "big.md").exists()
     assert sorted(p.name for p in (workspace / "notes").iterdir()) == before
-    assert tools.created_files() == ()
+    assert tools.changed_files() == ()
 
 
 def test_write_boundary_size_ok(workspace: Path) -> None:
@@ -271,7 +346,149 @@ def test_write_failure_cleans_temp_file(workspace: Path, monkeypatch: pytest.Mon
     err(tools.execute("Write", {"path": "notes/broken.md", "content": "data"}), "io_error")
     assert not (workspace / "notes" / "broken.md").exists()
     assert not list((workspace / "notes").glob(".snow-write-*"))
-    assert tools.created_files() == ()
+    assert tools.changed_files() == ()
+
+
+# ---- Edit ------------------------------------------------------------------------
+
+
+def test_edit_replaces_unique_match(workspace: Path) -> None:
+    tools = make_tools(workspace)
+    data = ok(
+        tools.execute(
+            "Edit",
+            {
+                "path": "notes/a.md",
+                "old_text": "delay api gateway to friday",
+                "new_text": "delay api gateway to thursday\nextra",
+            },
+        )
+    )
+    expected = "first line\ndelay api gateway to thursday\nextra\nthird\n"
+    assert data == {
+        "path": "notes/a.md",
+        "bytes": len(expected.encode("utf-8")),
+        "change": "modified",
+    }
+    assert (workspace / "notes" / "a.md").read_text(encoding="utf-8") == expected
+    assert tools.changed_files() == (FileChange("notes/a.md", "modified"),)
+
+
+def test_edit_delete_with_empty_new_text(workspace: Path) -> None:
+    tools = make_tools(workspace)
+    ok(
+        tools.execute(
+            "Edit",
+            {
+                "path": "notes/b.md",
+                "old_text": "delay docs review to monday\n",
+                "new_text": "",
+            },
+        )
+    )
+    assert (workspace / "notes" / "b.md").read_bytes() == b""
+
+
+def test_edit_zero_matches_leaves_file_untouched(workspace: Path) -> None:
+    tools = make_tools(workspace)
+    raw = (workspace / "notes" / "a.md").read_bytes()
+    message = err(
+        tools.execute(
+            "Edit", {"path": "notes/a.md", "old_text": "gateway to tuesday", "new_text": "x"}
+        ),
+        "old_text_not_found",
+    )
+    assert "0 matches" in message
+    assert (workspace / "notes" / "a.md").read_bytes() == raw
+    assert tools.changed_files() == ()
+
+
+def test_edit_multiple_matches_rejected(workspace: Path) -> None:
+    (workspace / "dup.txt").write_text("same\nmiddle\nsame\n", encoding="utf-8")
+    tools = make_tools(workspace)
+    raw = (workspace / "dup.txt").read_bytes()
+    message = err(
+        tools.execute("Edit", {"path": "dup.txt", "old_text": "same", "new_text": "other"}),
+        "old_text_not_unique",
+    )
+    assert "2 times" in message
+    assert (workspace / "dup.txt").read_bytes() == raw
+    assert tools.changed_files() == ()
+
+
+def test_edit_zero_match_on_crlf_file_explains_line_endings(workspace: Path) -> None:
+    """Read hides \\r, so the 0-match error on a CRLF file names the cause."""
+    (workspace / "crlf.txt").write_bytes(b"alpha\r\nbeta\r\n")
+    tools = make_tools(workspace)
+    message = err(
+        tools.execute(
+            "Edit", {"path": "crlf.txt", "old_text": "alpha\nbeta", "new_text": "x"}
+        ),
+        "old_text_not_found",
+    )
+    assert "CRLF" in message
+    assert (workspace / "crlf.txt").read_bytes() == b"alpha\r\nbeta\r\n"
+    assert tools.changed_files() == ()
+    # the LF-file message carries no CRLF hint
+    message = err(
+        tools.execute(
+            "Edit",
+            {"path": "notes/a.md", "old_text": "gateway to tuesday", "new_text": "x"},
+        ),
+        "old_text_not_found",
+    )
+    assert "CRLF" not in message
+
+
+def test_edit_preserves_permissions(workspace: Path) -> None:
+    target = workspace / "notes" / "b.md"
+    target.chmod(0o604)
+    tools = make_tools(workspace)
+    ok(
+        tools.execute(
+            "Edit", {"path": "notes/b.md", "old_text": "monday", "new_text": "tuesday"}
+        )
+    )
+    assert stat_module.S_IMODE(target.stat().st_mode) == 0o604
+
+
+def test_edit_rejects_directory_non_utf8_and_oversized(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tools = make_tools(workspace)
+    err(
+        tools.execute("Edit", {"path": "notes", "old_text": "a", "new_text": "b"}),
+        "not_regular_file",
+    )
+    (workspace / "latin.txt").write_bytes(b"caf\xe9 latin-1\n")
+    err(
+        tools.execute("Edit", {"path": "latin.txt", "old_text": "a", "new_text": "b"}),
+        "not_utf8",
+    )
+    monkeypatch.setattr(agent_edit, "MAX_EDIT_FILE_BYTES", 4)
+    err(
+        tools.execute("Edit", {"path": "notes/a.md", "old_text": "first", "new_text": "x"}),
+        "content_too_large",
+    )
+    err(
+        tools.execute("Edit", {"path": "absent.md", "old_text": "a", "new_text": "b"}),
+        "not_found",
+    )
+    assert tools.changed_files() == ()
+
+
+def test_write_and_edit_follow_in_workspace_symlink(workspace: Path) -> None:
+    os.symlink(workspace / "notes" / "a.md", workspace / "inlink.md")
+    tools = make_tools(workspace)
+    data = ok(tools.execute("Write", {"path": "inlink.md", "content": "via link\n"}))
+    assert data["change"] == "modified"
+    assert (workspace / "notes" / "a.md").read_text(encoding="utf-8") == "via link\n"
+    ok(
+        tools.execute(
+            "Edit", {"path": "inlink.md", "old_text": "via link", "new_text": "edited link"}
+        )
+    )
+    assert (workspace / "notes" / "a.md").read_text(encoding="utf-8") == "edited link\n"
 
 
 # ---- path-safety rejections -------------------------------------------------------------
@@ -282,6 +499,7 @@ def test_reject_absolute_paths_all_tools(workspace: Path) -> None:
     for params in [
         ("Read", {"path": "/etc/passwd"}),
         ("Write", {"path": "/tmp/escape.md", "content": "x"}),
+        ("Edit", {"path": "/etc/passwd", "old_text": "a", "new_text": "b"}),
         ("Glob", {"pattern": "/etc/*"}),
         ("Grep", {"query": "x", "pattern": "/etc/*"}),
     ]:
@@ -294,6 +512,10 @@ def test_reject_parent_escape(workspace: Path, path: str) -> None:
     (workspace.parent / "outside.md").write_text("do not read\n", encoding="utf-8")
     err(tools.execute("Read", {"path": path}), "path_not_allowed")
     err(tools.execute("Write", {"path": path, "content": "x"}), "path_not_allowed")
+    err(
+        tools.execute("Edit", {"path": path, "old_text": "a", "new_text": "b"}),
+        "path_not_allowed",
+    )
 
 
 def test_reject_symlink_file_escape(workspace: Path, tmp_path: Path) -> None:
@@ -304,6 +526,10 @@ def test_reject_symlink_file_escape(workspace: Path, tmp_path: Path) -> None:
     err(tools.execute("Read", {"path": "link.txt"}), "path_not_allowed")
     err(tools.execute("Grep", {"query": "outside", "pattern": "link.txt"}), "path_not_allowed")
     err(tools.execute("Write", {"path": "link.txt", "content": "x"}), "path_not_allowed")
+    err(
+        tools.execute("Edit", {"path": "link.txt", "old_text": "outside", "new_text": "x"}),
+        "path_not_allowed",
+    )
     # traversal neither lists nor follows file symlinks
     data = ok(tools.execute("Glob", {"pattern": "**/*"}))
     assert "link.txt" not in data["paths"]
@@ -344,6 +570,10 @@ def test_symlink_to_sensitive_key_inside_workspace(workspace: Path) -> None:
     err(tools.execute("Grep", {"query": "sk-test", "pattern": "keylink"}), "sensitive_path")
     os.symlink(key, workspace / "keylink2")
     err(tools.execute("Write", {"path": "keylink2", "content": "x"}), "sensitive_path")
+    err(
+        tools.execute("Edit", {"path": "keylink2", "old_text": "sk", "new_text": "x"}),
+        "sensitive_path",
+    )
 
 
 def test_special_file_fifo(workspace: Path) -> None:
@@ -354,7 +584,11 @@ def test_special_file_fifo(workspace: Path) -> None:
         pytest.skip("mkfifo not available on this platform")
     tools = make_tools(workspace)
     err(tools.execute("Read", {"path": "pipe"}), "not_regular_file")
-    err(tools.execute("Write", {"path": "pipe", "content": "x"}), "already_exists")
+    err(tools.execute("Write", {"path": "pipe", "content": "x"}), "not_regular_file")
+    err(
+        tools.execute("Edit", {"path": "pipe", "old_text": "x", "new_text": "y"}),
+        "not_regular_file",
+    )
     data = ok(tools.execute("Glob", {"pattern": "**/*"}))
     assert "pipe" not in data["paths"]
 
@@ -386,6 +620,10 @@ def test_direct_access_sensitive_errors(workspace: Path, path: str) -> None:
     assert message
     err(tools.execute("Grep", {"query": "SECRET", "pattern": path}), "sensitive_path")
     err(tools.execute("Write", {"path": path, "content": "x"}), "sensitive_path")
+    err(
+        tools.execute("Edit", {"path": path, "old_text": "SECRET", "new_text": "x"}),
+        "sensitive_path",
+    )
     if path == ".env":
         assert (workspace / ".env").read_text(encoding="utf-8") == "SECRET=1\n"
 
@@ -398,6 +636,10 @@ def test_configured_sensitive_dir_prefix_is_pruned(workspace: Path) -> None:
     assert not any(path.startswith("private") for path in data["paths"])
     err(tools.execute("Read", {"path": "private/inner.txt"}), "sensitive_path")
     err(tools.execute("Write", {"path": "private/new.txt", "content": "x"}), "sensitive_path")
+    err(
+        tools.execute("Edit", {"path": "private/inner.txt", "old_text": "delay", "new_text": "x"}),
+        "sensitive_path",
+    )
     data = ok(tools.execute("Grep", {"query": "delay", "pattern": "**/*"}))
     assert all(not match["path"].startswith("private") for match in data["matches"])
 
@@ -544,8 +786,9 @@ def test_read_and_grep_bounded_on_huge_single_line(workspace: Path) -> None:
 
 def test_unknown_tool(workspace: Path) -> None:
     tools = make_tools(workspace)
-    err(tools.execute("Bash", {"command": "ls"}), "unknown_tool")
+    err(tools.execute("Execute", {"command": "ls"}), "unknown_tool")
     err(tools.execute("glob", {"pattern": "*"}), "unknown_tool")  # names are exact
+    err(tools.execute("bash", {"command": "ls"}), "unknown_tool")
     err(tools.execute(42, {}), "unknown_tool")
 
 
@@ -567,6 +810,8 @@ def test_params_must_be_object(workspace: Path) -> None:
         ("Grep", {"query": "", "pattern": "*.md"}),
         ("Grep", {"query": "x", "pattern": ""}),
         ("Grep", {"query": 5, "pattern": "*.md"}),
+        ("Grep", {"query": "x", "pattern": "*.md", "regex": 1}),
+        ("Grep", {"query": "x", "pattern": "*.md", "regex": "yes"}),
         ("Read", {}),
         ("Read", {"path": 3}),
         ("Read", {"path": "notes/a.md", "start_line": 0}),
@@ -579,6 +824,19 @@ def test_params_must_be_object(workspace: Path) -> None:
         ("Write", {"path": "new.md"}),
         ("Write", {"path": "new.md", "content": 9}),
         ("Write", {"path": "", "content": "x"}),
+        ("Edit", {"path": "notes/a.md"}),
+        ("Edit", {"path": "notes/a.md", "old_text": "x"}),
+        ("Edit", {"path": "notes/a.md", "old_text": "", "new_text": "x"}),
+        ("Edit", {"path": "notes/a.md", "old_text": "x", "new_text": 7}),
+        ("Edit", {"path": 5, "old_text": "x", "new_text": "y"}),
+        ("Edit", {"path": "notes/a.md", "old_text": "x", "new_text": "y", "extra": 1}),
+        ("Bash", {}),
+        ("Bash", {"command": ""}),
+        ("Bash", {"command": 7}),
+        ("Bash", {"command": "ls", "timeout": 0}),
+        ("Bash", {"command": "ls", "timeout": MAX_BASH_TIMEOUT_SECONDS + 1}),
+        ("Bash", {"command": "ls", "timeout": "5"}),
+        ("Bash", {"command": "x" * (MAX_BASH_COMMAND_CHARS + 1)}),
     ],
 )
 def test_invalid_params_rejected(
@@ -625,3 +883,61 @@ def test_logging_records_metadata_only(workspace: Path, caplog: pytest.LogCaptur
     joined = " ".join(payloads)
     assert "super-secret-query" not in joined
     assert "pattern" not in joined
+
+
+# ---- composite facade ---------------------------------------------------------------
+
+
+def test_composite_changed_files_and_interrupt(tmp_path: Path) -> None:
+    """AgentTools exposes the six workspace tools and merges change ledgers."""
+    from snow_agent.core.agent_capability_tools import AgentTools
+
+    root = tmp_path / "ws"
+    root.mkdir()
+    (root / "existing.md").write_text("body\n", encoding="utf-8")
+    tools = AgentTools(root)
+    names = [schema["name"] for schema in tools.schemas()]
+    assert names == [
+        "Glob",
+        "Grep",
+        "Read",
+        "Write",
+        "Edit",
+        "Bash",
+        "Skill",
+        "SkillCreate",
+        "Snow",
+    ]
+    ok(tools.execute("Write", {"path": "existing.md", "content": "rewritten\n"}))
+    ok(tools.execute("Write", {"path": "fresh.md", "content": "x"}))
+    assert tools.changed_files() == (
+        FileChange("existing.md", "modified"),
+        FileChange("fresh.md", "created"),
+    )
+    tools.interrupt()  # idle: a no-op through both halves of the composite
+    assert tools.workspace.changed_files() == tools.changed_files()
+
+
+def test_skill_create_and_edit_share_one_ledger(tmp_path: Path) -> None:
+    """A project skill created by SkillCreate stays 'created' in the ledger
+    even after the model edits it in the same session."""
+    from snow_agent.core.agent_capability_tools import AgentTools
+
+    root = tmp_path / "ws"
+    root.mkdir()
+    tools = AgentTools(root)
+    content = "---\nname: ledged\ndescription: One ledger check.\n---\n\nBody.\n"
+    ok(tools.execute("SkillCreate", {"name": "ledged", "target": "project", "content": content}))
+    ok(
+        tools.execute(
+            "Edit",
+            {
+                "path": ".agents/skills/ledged/SKILL.md",
+                "old_text": "Body.",
+                "new_text": "Changed body.",
+            },
+        )
+    )
+    assert tools.changed_files() == (
+        FileChange(".agents/skills/ledged/SKILL.md", "created"),
+    )

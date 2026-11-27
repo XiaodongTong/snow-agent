@@ -12,7 +12,10 @@ envelopes that never raise. Errors carry machine-readable codes plus
   by name, and reads companion files through its ``file`` parameter.
 - ``SkillCreate`` writes a new skill into the project
   (``<workspace>/.agents/skills/``) or global (``<config-dir>/skills/``)
-  layer, creating missing directories; existing skills are never overwritten.
+  layer, creating missing directories; existing skills are never
+  overwritten. Created project files join the workspace change ledger as
+  ``created`` - the one ledger of the session, so a later Edit keeps them
+  reported as ``created``.
 - ``Snow`` executes snow-agent capabilities through the injected
   :class:`SnowOps` backend (``services.ServiceSnowOps`` in production) -
   delegation targets and models, daemon status, plan submission and task
@@ -20,7 +23,7 @@ envelopes that never raise. Errors carry machine-readable codes plus
   instructions to run commands by hand.
 
 ``AgentTools`` composes the workspace and capability tools behind one
-``schemas`` / ``execute`` / ``created_files`` surface for
+``schemas`` / ``execute`` / ``changed_files`` / ``interrupt`` surface for
 :class:`~snow_agent.core.agent_loop.AgentSession`. Snow calls run through the
 service layer without spawning processes; the loop executes tools on a worker
 thread so a slow daemon cannot freeze the UI.
@@ -46,7 +49,7 @@ from .agent_skills import (
     session_primer,
     skill_body,
 )
-from .agent_tools import WorkspaceTools
+from .agent_tools import FileChange, WorkspaceTools
 from .errors import SnowError
 from .logutil import log_event
 
@@ -422,7 +425,6 @@ class CapabilityTools:
         self._config_dir = config_dir
         self._snow_ops = snow_ops
         self._sensitive: frozenset[Path] = frozenset()
-        self._created: list[str] = []
 
     # ---- session plumbing -------------------------------------------------------
 
@@ -442,9 +444,9 @@ class CapabilityTools:
         """JSON Schemas of Skill, SkillCreate and Snow (fresh copies)."""
         return copy.deepcopy(_TOOL_SCHEMAS)
 
-    def created_files(self) -> tuple[str, ...]:
-        """Workspace-relative paths created by SkillCreate (project layer)."""
-        return tuple(self._created)
+    def interrupt(self) -> None:
+        """Terminate the running Bash command (delegates to the workspace tools)."""
+        self._workspace.interrupt()
 
     def list_skills(self) -> SkillCatalog:
         """Fresh discovery pass for the TUI and the Skill list tool."""
@@ -579,11 +581,12 @@ class CapabilityTools:
             files=files,
         )
         if params["target"] == "project":
+            # One ledger: project skill files join the workspace change
+            # ledger as created, so a later Edit keeps reporting them as
+            # created for the session.
             base = (Path(".agents") / "skills" / params["name"]).as_posix()
             for filename in result["files"]:
-                path = f"{base}/{filename}"
-                if path not in self._created:
-                    self._created.append(path)
+                self._workspace.record_change(f"{base}/{filename}", "created")
         return result
 
     # ---- Snow -----------------------------------------------------------------------
@@ -695,10 +698,10 @@ class CapabilityTools:
 class AgentTools:
     """Composite toolset: workspace file tools plus capability tools.
 
-    Owns the single ``schemas`` / ``execute`` / ``created_files`` surface the
-    agent loop consumes, plus the session-start primer. ``root`` and
-    ``add_sensitive_paths`` keep working so callers can treat it like a
-    ``WorkspaceTools``.
+    Owns the single ``schemas`` / ``execute`` / ``changed_files`` /
+    ``interrupt`` surface the agent loop consumes, plus the session-start
+    primer. ``root`` and ``add_sensitive_paths`` keep working so callers can
+    treat it like a ``WorkspaceTools``.
     """
 
     def __init__(
@@ -744,9 +747,18 @@ class AgentTools:
             return self._capability.execute(name, params)
         return self._workspace.execute(name, params)
 
-    def created_files(self) -> tuple[str, ...]:
-        """Workspace-relative paths created this session (Write + project skills)."""
-        return self._workspace.created_files() + self._capability.created_files()
+    def changed_files(self) -> tuple[FileChange, ...]:
+        """Files changed this session, in first-change order, no duplicates.
+
+        The workspace tools own the single ledger (Write, Edit and
+        project-level SkillCreate all record there), so this is exactly the
+        workspace ledger.
+        """
+        return self._workspace.changed_files()
+
+    def interrupt(self) -> None:
+        """Terminate the running Bash command and its process group; idle no-op."""
+        self._workspace.interrupt()
 
     def list_skills(self) -> SkillCatalog:
         """Fresh discovery pass for the TUI and the Skill list tool."""

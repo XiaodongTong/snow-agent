@@ -34,6 +34,7 @@ from snow_agent.core.agent_loop import (
     TurnFailed,
     TurnFinished,
 )
+from snow_agent.core.agent_tools import FileChange
 
 
 async def _submit(app: Any, pilot: Any, draft: str) -> None:
@@ -61,7 +62,10 @@ def test_scripted_turn_streams_transcript_in_order(tmp_path: Path) -> None:
                     result={"ok": True, "data": {"paths": ["a.md"]}},
                 ),
                 TextDelta("All done.\n```python\nprint(1)\n```\n"),
-                TurnFinished("All done.\n```python\nprint(1)\n```\n", ("out.md",)),
+                TurnFinished(
+                    "All done.\n```python\nprint(1)\n```\n",
+                    (FileChange("out.md", "created"),),
+                ),
             ]
         ],
     )
@@ -82,7 +86,9 @@ def test_scripted_turn_streams_transcript_in_order(tmp_path: Path) -> None:
             # the fenced code renders as a block (rich gives it a 1-space pad)
             assert any(line.lstrip() == "print(1)" for line in body)
             assert "```" not in "\n".join(body)  # fences render, never print
-            files_index = next(i for i, line in enumerate(body) if line == "files: out.md")
+            files_index = next(
+                i for i, line in enumerate(body) if line == "files: out.md (created)"
+            )
             answer_index = next(i for i, line in enumerate(body) if line == "All done.")
             assert answer_index < files_index
 
@@ -103,7 +109,7 @@ def test_failed_turn_prints_error_block_with_next_steps_and_files(tmp_path: Path
                     "model_auth_failed",
                     "The endpoint rejected the credentials.",
                     ("Check the key file.",),
-                    created_files=("a.md",),
+                    (FileChange("a.md", "modified"),),
                 ),
             ]
         ],
@@ -123,7 +129,7 @@ def test_failed_turn_prints_error_block_with_next_steps_and_files(tmp_path: Path
             )
             assert lines[error_index + 1] == "  next: Check the key file."
             assert lines.index("→ Glob failed (path_not_allowed)") < error_index
-            assert lines.index("files: a.md") > error_index
+            assert lines.index("files: a.md (modified)") > error_index
 
     asyncio.run(scenario())
 
@@ -132,7 +138,7 @@ def test_cancelled_turn_prints_note_and_stays_alive(tmp_path: Path) -> None:
     first, second = make_entries(tmp_path)
     session = FakeTuiSession(
         first,
-        [[TextDelta("part"), WaitCancel(), TurnCancelled(created_files=())]],
+        [[TextDelta("part"), WaitCancel(), TurnCancelled(())]],
     )
     app = make_app(tmp_path, {first.id: session}, first, second)
 
@@ -198,7 +204,7 @@ def test_final_only_and_tool_detail_apply_to_later_output_only(tmp_path: Path) -
             await pilot.press("ctrl+t")
             await pilot.pause()
             assert (
-                "final-only on: later turns print only answers, errors and created files."
+                "final-only on: later turns print only answers, errors and changed files."
                 in transcript_lines(app)
             )
             assert str(app.query_one("#status-model", Static).content) == (

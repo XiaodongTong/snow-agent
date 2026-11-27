@@ -35,6 +35,7 @@ import sys
 import termios
 import threading
 import time
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -239,6 +240,28 @@ class LocalEndpoints:
         self._server.server_close()
 
 
+def _foreground_tty_child(slave: int) -> Callable[[], None]:
+    """Child-side setup that mirrors an interactive shell launch.
+
+    The child becomes its session leader (like ``start_new_session``), then
+    opens the slave by name so it acquires it as the controlling terminal
+    and puts its own group in the foreground - that is what makes an ISIG
+    ctrl+c byte on the master deliver SIGINT to the CLI's process group,
+    the same way a real terminal interrupts a foreground command.
+    """
+
+    def setup() -> None:
+        os.setsid()
+        fd = os.open(os.ttyname(slave), os.O_RDWR)
+        try:
+            os.tcsetpgrp(fd, os.getpgrp())
+        except OSError:
+            pass
+        os.close(fd)
+
+    return setup
+
+
 class PtyCli:
     """``python -m snow_agent`` under a pseudo-terminal.
 
@@ -250,9 +273,18 @@ class PtyCli:
     check runs against the accumulated buffer every loop turn, not only
     after fresh output (a quiet TUI keeps rendering nothing while staying
     healthy).
+
+    ``foreground=True`` additionally gives the child the slave as its
+    controlling terminal with its own group in the foreground, so an ISIG
+    ctrl+c byte reaches the CLI as SIGINT — the way an interactive shell
+    launches a foreground command. Without it the child never owns the
+    tty, so a master close surfaces as plain read EOF (the disconnect
+    contract) instead of a kernel hangup signal.
     """
 
-    def __init__(self, args: list[str], *, env: dict[str, str], cwd: Path) -> None:
+    def __init__(
+        self, args: list[str], *, env: dict[str, str], cwd: Path, foreground: bool = False
+    ) -> None:
         child_env = {
             key: value
             for key, value in os.environ.items()
@@ -277,7 +309,11 @@ class PtyCli:
             stderr=slave,
             env=child_env,
             cwd=cwd,
-            start_new_session=True,
+            # In foreground mode the preexec_fn does the setsid itself (it
+            # must also open the tty to acquire it), so don't ask subprocess
+            # for a second one - a second setsid would fail with EPERM.
+            start_new_session=not foreground,
+            preexec_fn=_foreground_tty_child(slave) if foreground else None,
         )
         os.close(slave)
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
@@ -661,7 +697,7 @@ def test_chat_pty_sends_once_newlines_continuation_ime_and_paste(tmp_path: Path)
         assert b"\x1b[>1u" in raw
         assert b"\x1b[>25u" not in raw
 
-        # 1. Plain ASCII Enter sends once; no "no files created" note is appended
+        # 1. Plain ASCII Enter sends once; no changed-files line is printed without changes
         _press(cli, "hello", _ENTER)
         _wait_chat_requests(endpoints, 1)
         _wait_reply(cli, "echo: hello (done)")
@@ -670,7 +706,8 @@ def test_chat_pty_sends_once_newlines_continuation_ime_and_paste(tmp_path: Path)
         assert body["model"] == "e2e-chat-model"
         assert body["stream"] is True
         assert _last_user_content(endpoints) == "hello"
-        assert "no files created" not in cli.screen_text()
+        assert "no files changed" not in cli.screen_text()
+        assert "files:" not in cli.screen_text()
 
         # 2. Raw LF (\n) and Kitty Ctrl+J neither send nor insert a newline
         _press(cli, "a", "\n", _KITTY_CTRL_J, "b")
@@ -736,7 +773,8 @@ def test_chat_pty_sends_once_newlines_continuation_ime_and_paste(tmp_path: Path)
         _wait_reply(cli, "(done)")
         assert len(endpoints.chat_requests) == 8
         assert _last_user_content(endpoints) == pasted
-        assert "no files created" not in cli.screen_text()
+        assert "no files changed" not in cli.screen_text()
+        assert "files:" not in cli.screen_text()
     finally:
         cli.close()
         endpoints.stop()
@@ -767,7 +805,8 @@ def test_chat_pty_ctrl_c_stops_esc_does_not_and_double_ctrl_c_exits(tmp_path: Pa
         cli.wait_for("再按一次 Ctrl+C 退出")
         cli.wait_for("turn cancelled.")
         assert len(endpoints.chat_requests) == 1
-        assert "no files created" not in cli.screen_text()
+        assert "no files changed" not in cli.screen_text()
+        assert "files:" not in cli.screen_text()
 
         # Typing cancels the exit confirmation and recovers for another turn
         endpoints.first_token_delay = 0.0

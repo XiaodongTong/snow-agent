@@ -45,7 +45,7 @@ TOOL_RESULT_DISPLAY_BYTES = 4096
 _TRUNCATED_MARKER = " …[truncated]"
 
 #: Tool result keys rendered as a compact summary line (in this order).
-_RESULT_SUMMARY_KEYS = ("path", "bytes", "start_line")
+_RESULT_SUMMARY_KEYS = ("path", "change", "exit_code", "bytes", "start_line")
 
 #: A streamed run without a newline may grow to this many characters before
 #: its completed wrapped rows are emitted, so long unbroken text (no spaces,
@@ -87,9 +87,10 @@ def _clip_label(text: str, limit: int) -> str:
 def _tool_result_summary(envelope: dict[str, Any]) -> str:
     """One-line summary of a tool result envelope for the detail block.
 
-    Successful envelopes summarize their ``data`` fields (paths / bytes /
-    lines / matches plus ``truncated`` and ``note``); failures surface the
-    error code and model-readable message verbatim.
+    Successful envelopes summarize their ``data`` fields (paths, change,
+    exit_code, bytes, lines / matches, plus ``timed_out``, ``truncated``
+    and ``note``); failures surface the error code and model-readable
+    message verbatim.
     """
     if envelope.get("ok") is True:
         data = envelope.get("data")
@@ -120,6 +121,8 @@ def _tool_result_summary(envelope: dict[str, Any]) -> str:
                 if isinstance(first, dict):
                     text = f"{first.get('path')}:{first.get('line')} {first.get('text', '')}"
                     parts.append("first: " + _clip_utf8(text, 80))
+            if data.get("timed_out"):
+                parts.append("timed_out")
             if data.get("truncated"):
                 parts.append("truncated")
             if data.get("note"):
@@ -284,19 +287,19 @@ class TranscriptWriter:
             self._finish_call(event)
         elif isinstance(event, TurnFinished):
             self._close_thinking()
-            self._show_reply(event.reply, event.created_files)
+            self._show_reply(event.reply, event.files)
         elif isinstance(event, TurnFailed):
             self._close_thinking()
             self._drop_or_flush_answer()
             self._abandon_calls()
             self._error_block(event.code, event.message, event.next_steps)
-            self._files_note(event.created_files)
+            self._files_note(event.files)
         elif isinstance(event, TurnCancelled):
             self._close_thinking()
             self._drop_or_flush_answer()
             self._abandon_calls()
             self._block("note", [("turn cancelled.", "note")])
-            self._files_note(event.created_files)
+            self._files_note(event.files)
 
     def finish_turn(self) -> None:
         """End the turn: flush pending text and in-flight calls, reset state.
@@ -651,11 +654,18 @@ class TranscriptWriter:
         self._block("error", entries)
 
     def _files_note(self, files: Any) -> None:
+        """One ``files:`` line listing this turn's changes as ``path (change)``."""
         if not files:
             return
+        labels = []
+        for change in files:
+            if isinstance(change, dict):
+                labels.append(f"{change.get('path')} ({change.get('change')})")
+            else:
+                labels.append(f"{change.path} ({change.change})")
         self._block(
             "files",
-            [("files: " + ", ".join(str(name) for name in files), "files")],
+            [("files: " + ", ".join(labels), "files")],
             suppress_blank=self._last_kind == "text",
         )
 

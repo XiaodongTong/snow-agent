@@ -427,11 +427,11 @@ snow-agent agent chat --config ./llm/models.yaml --cwd /workspace/repo
 
 - 与无参数运行 `snow-agent` 打开的是同一 TUI；`--model` 指定起始模型，`--cwd` 指定工具工作区（省略时默认启动时的当前目录，即使位于 Git 子目录内）。界面内联运行：不占满全屏、不单独建滚动条、不开启鼠标跟踪，对话逐行打印进终端常规缓冲区，向上滚动回看历史、拖选与复制都交给终端原生能力。启动先打印横幅（`snow-agent <版本> · <模型 id> · <供应商>`，带思考强度时附 ` · thinking: <档位>`）与 `cwd <解析后的绝对工作区>` 两行。已打印的对话行是最终文本，事后不能修改、删除或隐藏；屏幕底部常驻区自上而下为排队消息（有排队时，最多 4 行）、斜杠候选菜单、草稿输入、状态行与上下文行。状态行左侧显示状态（`ready`、`thinking…` / `tool: X…` / `generating…` + `ctrl+c stop`、`stopping…`、`paused (N queued) · enter resume · ↑ edit`、`failed · retry or /model`、`stopped`、退出提示，空闲带排队时附 ` · N queued`），右侧显示模型 id、思考档位与开关标记；上下文行左侧为 `cwd <工作区>`（过长省略号截断），右侧为按键提示。
 - enter 发送当前草稿（全空白草稿不发送，改为继续被暂停的队列）；shift+enter（支持 Kitty `CSI 13;2u` 与 XTerm `modifyOtherKeys` `CSI 27;2;13~`）、终端可上报时的 alt+enter、以及行尾 `\` + enter 插入换行（续行会去掉该反斜杠）。ctrl+j 为无操作（原始 LF 既不发送也不换行）；pageup/pagedown/ctrl+end 只移动草稿光标，应用内不再有其他滚动。终端输入层使用 Kitty flag 1（`CSI >1u`）并处理关联文本及同次读取突发，防止中文输入法选词按 Enter 误发消息，完成组字后再次按 Enter 正常发送。bracketed paste 整体按纯文本插入：粘贴内容含中文、`/`、换行或代码不会被执行或拆分，发送前不改写原文。
-- 对话按真实事件时序逐行打印，不同类型的块之间以空行分隔：用户消息为 `❯ …`（续行与换行缩进对齐）；思考型模型的推理增量以弱化暗色行实时流入；工具调用在结束时打印单行结果（`→ Name ok`、`→ Name failed (code)`，被中断的调用为 `→ Name cancelled`）；正文按 Markdown 流式渲染（围栏代码块与表格等该块完整后一次性排版）；仅在确实创建新文件时打印 `files: …`（无新文件时不追加 `no files created`，`agent run` 文本输出契约不变）；失败或取消时错误块 `error[code]: …` 与 `  next: …` 总是打印；`Switched to …`、`turn cancelled.` 等提示以独立说明行打印。
+- 对话按真实事件时序逐行打印，不同类型的块之间以空行分隔：用户消息为 `❯ …`（续行与换行缩进对齐）；思考型模型的推理增量以弱化暗色行实时流入；工具调用在结束时打印单行结果（`→ Name ok`、`→ Name failed (code)`，被中断的调用为 `→ Name cancelled`）；正文按 Markdown 流式渲染（围栏代码块与表格等该块完整后一次性排版）；有改动文件时打印 `files: <path> (<change>), …`（成功、失败与取消都打印，final-only 模式照常；`agent run` 文本输出契约不变）；失败或取消时错误块 `error[code]: …` 与 `  next: …` 总是打印；`Switched to …`、`turn cancelled.` 等提示以独立说明行打印。
 - 首跑向导（全屏 App）与聊天（含模态弹窗）统一连续两次 ctrl+c（2 秒短窗口）退出：第一次给出可见提示「再按一次 Ctrl+C 退出」（生成期间同时中断本轮并暂停后续队列，空闲带草稿时清空草稿并保留 `up` 召回），紧接第二次直接退出，任意其他操作取消确认；esc 仅在命令菜单、模态界面与向导后续步骤承担返回/取消语义，不再停止聊天轮次；ctrl+d 在空草稿且空闲时退出；`/exit` 与 `/quit` 显式退出。
 - 生成或工具运行期间可继续编辑下一条草稿，enter 将其加入可见的 FIFO 队列依次执行；up 优先取回最近一条排队消息供编辑，取消或失败会暂停队列并保留排队项，显式 enter 继续。
-- ctrl+o 切换工具详情：开启后的工具行额外打印输入参数 JSON（参数非法时显示原始片段）与结果摘要（成功可见路径、写入字节数、行数/匹配数及 `truncated` 状态与 `note`，失败可见错误码与错误消息）。参数与结果摘要分别按 4096 UTF-8 字节上限裁剪并标注 `…[truncated]`。详情数据全部取自工具结果信封，展示层不读取工作区文件，敏感路径保护不被绕过。
-- ctrl+t 或 `/view` 切换「只看最终回复」模式：开启后不再打印思考行、工具行及工具前的过渡文本，每轮仅保留用户消息、最终答复、错误块与新建文件清单。它与 ctrl+o 都只作用于开启之后的输出：已打印的行不受影响也无法补显；状态行右侧以 `final-only` / `tool-detail` 标记显示开关状态，切换时各打印一行说明；开关只在本会话内有效，不改变会话历史。错误块（`error[code]: …` 与 `next: …`）在任何过滤模式下都打印。
+- ctrl+o 切换工具详情：开启后的工具行额外打印输入参数 JSON（参数非法时显示原始片段）与结果摘要（成功可见摘要键 `path`、`change`、`exit_code`、`bytes`、`start_line`，外加 `timed_out` / `truncated` 状态与 `note`，失败可见错误码与错误消息）。参数与结果摘要分别按 4096 UTF-8 字节上限裁剪并标注 `…[truncated]`。详情数据全部取自工具结果信封，展示层不读取工作区文件，敏感路径保护不被绕过。
+- ctrl+t 或 `/view` 切换「只看最终回复」模式：开启后不再打印思考行、工具行及工具前的过渡文本，每轮仅保留用户消息、最终答复、错误块与改动文件清单。它与 ctrl+o 都只作用于开启之后的输出：已打印的行不受影响也无法补显；状态行右侧以 `final-only` / `tool-detail` 标记显示开关状态，切换时各打印一行说明；开关只在本会话内有效，不改变会话历史。错误块（`error[code]: …` 与 `next: …`）在任何过滤模式下都打印。
 - up/down 在多行或换行输入内先移动光标，到首/末行边界才召回本会话输入历史（回到最新时恢复离开前的草稿）；ctrl+r 搜索历史，结果仅回填输入区。输入区随内容增高（1–8 行），到上限后在内部滚动。
 - 斜杠命令：草稿行首输入 `/` 打开候选菜单（最多 5 行；输入过滤、up/down 选择、tab 补全、esc 关闭并保留正文）；`/model`（或 `/model <id>` 直接切换）打开 13 行的可搜索模型选择弹窗（按供应商分组，分隔行不可选，焦点留在查询框即可直接用 `↑`/`↓` 移动高亮并 Enter 确认）；所选模型带 `reasoning_options` 时继续弹出思考强度选择弹窗（高度自适应，最多 8 行选项；选项来自配置里的目录数据，按内置翻译模式表与 `thinking_params` 覆盖映射为对应供应商的参数；选「provider default」则不发送任何思考参数），选中后状态行显示 `thinking: <档位>`；`/connect` 在空闲时打开与首跑向导同一流程的 18 行内联模态供应商配置向导（详见「agent chat 内的 /connect」）；`/clear` 在空闲时重置模型上下文与输入召回，并打印分隔线 `── conversation cleared · model context reset ──`，已打印的对话行保留在终端滚动缓冲中（运行中或排队时要求先用 ctrl+c 停止 / up 撤回）；`/skills` 列出生效 skill（名称、来源、简介与 skipped 诊断），`/skills <name>` 显式触发该 skill；`/help` 与空草稿 `?` 打开同一 16 行帮助弹窗列出当前会话信息、斜杠命令与快捷键。模态弹窗均为键盘操作的限定高度内联弹窗（填充整行宽、无可见滚动条、高度不超过终端）；未知命令就地提示并保留输入，不发送给模型，行首以 `\` 开头可把 `/xxx` 按正文发送。
 - 已知终端行为：常驻区在屏幕底部收缩时（草稿减行、菜单或弹窗关闭）会留下空白行，直到后续输出或常驻区增长将其顶掉，滚动缓冲中不会遗留内容；终端尺寸变化时应用清空可见屏幕并重绘常驻区，此前打印的对话行仍保留在滚动缓冲中，向上滚动即可看到，应用自身从不清除滚动缓冲。
@@ -446,9 +446,9 @@ snow-agent agent run --task 'Summarize notes/ and write summary.md' --json
 snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna --task 'List the markdown files under notes/'
 ```
 
-- `--task TEXT` 必填且非空（空文本返回 `invalid_task_input`）；消费与 TUI 相同的轮次事件，只渲染最终答案与新建文件清单。
+- `--task TEXT` 必填且非空（空文本返回 `invalid_task_input`）；消费与 TUI 相同的轮次事件，只渲染最终答案与改动文件清单。
 - 与 `agent chat` 共用同一套 skill 发现、按需加载与执行能力（见下节）：非交互单轮任务同样支持 skill 触发、Snow 委派与任务管理。
-- 文本模式 stdout 先输出答案再输出新建文件汇总；`--json` 成功输出 `{schema_version, ok, model:{id, provider, model}, reply, files}`，失败走统一错误信封，本轮新建文件路径在 `details.files`。
+- 文本模式 stdout 先输出答案再输出改动文件清单：`files:` 行加每行 `  <path> (<change>)`（`change` 为 `created`/`modified`），无改动输出 `no files changed`；`--json` 成功输出 `{schema_version, ok, model:{id, provider, model}, reply, files}`（`files` 为 `[{path, change}]`，按首次改动顺序、先新建后修改保持 `created`），失败走统一错误信封，本轮改动文件在 `details.files`（同形状）。
 
 ### Skills：三层发现、按需加载与执行闭环
 
@@ -464,28 +464,30 @@ snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna --task 'List 
 - 内置 skill 随包交付三个：`snow`（单一事实源为 [安装模板](../src/snow_agent/skills/snow/SKILL.md)，运行时动态渲染当前委派目标清单与工作流约束，与 `snow-agent skill` 安装到外部 Agent 的版本不漂移）、`skill-creator`（指导创建规范 skill，含 `references/skill-format.md`）、`plan-drafting`（指导起草自包含的委派方案文档）。
 - 模型可用的能力工具（与文件工具同一信封契约，失败返回 `{ok: false, error: {code, message, next_steps}}`）：
   - `Skill`：无参调用列出当前生效 skill（含 skipped 诊断）；传 `name` 加载该 skill 的完整 `SKILL.md` 正文并列出配套文件；再传 `file` 读取目录内的配套文件。配套文件路径限定在 skill 目录内，symlink 逃逸、`.env` 类文件与配置敏感路径一律拒绝。
-  - `SkillCreate`：`name` + `target`（`project`/`global`）+ `content`（完整 SKILL.md 文本）创建新 skill，缺失目录自动创建；可选 `files` 写入配套文件。仅创建、绝不覆盖已有 skill；frontmatter `name` 必须与目录名一致；创建结果携带 `discoverable` 证明可被立即发现。项目级新建路径计入本轮新建文件清单。
+  - `SkillCreate`：`name` + `target`（`project`/`global`）+ `content`（完整 SKILL.md 文本）创建新 skill，缺失目录自动创建；可选 `files` 写入配套文件。仅创建、绝不覆盖已有 skill；frontmatter `name` 必须与目录名一致；创建结果携带 `discoverable` 证明可被立即发现。项目级新建路径以 `created` 计入本轮改动文件清单。
   - `Snow`：直接执行 Snow 能力——`targets`（委派目标）、`models`（某目标的模型目录）、`daemon_status`、`submit`（提交委派方案：`task` 方案文本或 `file` 工作区相对方案文件二选一，可带 `title`/`workflow`/`provider`/`model`/`reasoning`/`fast`/`host`）、`task_list`（`view`/`limit`/`cursor`）、`task_show`/`task_cancel`/`task_pause`/`task_resume`/`task_delete`（`task_id`）。返回真实结果或任务 ID，不生成"请手动执行"式回复。
 - `agent chat` 中 `/skills` 列出生效 skill（含来源与简介）；`/skills <name>` 显式触发指定 skill（作为一条用户消息进入轮次，过程在既有轮次视图中可见）。
 
-### 首阶段工具与轮次语义
+### 工具与轮次语义
 
 模型可调用的工具全部限定在 `--cwd` 工作区内，路径一律工作区相对：
 
 | 工具 | 参数 | 行为与限制 |
 | --- | --- | --- |
 | `Glob` | `pattern` | 工作区相对 glob（`*`/`?`/`**`），返回排序后的相对路径；上限 200 条 |
-| `Grep` | `query`, `pattern` | 字面量子串搜索（非正则），返回路径、1 起始行号与匹配行；单文件扫描 512 KiB、单次调用 8 MiB、单行缓冲 1 MiB（超长行按标记截断）、上限 200 条匹配 |
+| `Grep` | `query`, `pattern`, `regex?` | 默认字面量子串搜索；`regex: true` 按正则匹配（语法错误报 `invalid_regex`）。返回路径、1 起始行号与匹配行；单文件扫描 512 KiB、单次调用 8 MiB、单行缓冲 1 MiB（超长行按标记截断）、上限 200 条匹配 |
 | `Read` | `path`, `start_line?`, `line_count?` | 按行读取 UTF-8 文本；窗口默认/上限 2000 行、返回 256 KiB、单次调用读取 8 MiB、单行缓冲 1 MiB（超长行按标记截断），截断带标记 |
-| `Write` | `path`, `content` | 仅新建：父目录须已存在、目标不得存在，已有文件绝不覆盖；内容上限 256 KiB |
+| `Write` | `path`, `content` | 新建或整体覆盖已有的普通文件；原子写入并保留权限位；内容上限 256 KiB |
+| `Edit` | `path`, `old_text`, `new_text` | 精确替换：`old_text` 须在已有 UTF-8 文本文件中恰好出现一次（0 次报 `old_text_not_found`、多次报 `old_text_not_unique`，失败时文件字节级不变；0 次且文件为 CRLF 行尾时错误说明 Read 会隐藏行尾 `\r`）；成功时原子写入并保留权限位；`old_text`/`new_text` 各上限 256 KiB，可编辑文件上限 8 MiB |
+| `Bash` | `command`, `timeout?` | 以工作区根为 cwd 经 `/bin/bash -c`（无 bash 回退 sh）非交互执行，stdin 关闭、环境变量原样继承，无逐条审批，不受文件工具的路径与敏感文件保护约束（以当前用户权限执行）；`command` ≤ 8192 字符，`timeout` 1–600 秒（默认 120）；结果恒为成功信封，`data` 为 `{exit_code, stdout, stderr, timed_out, truncated, note?}`：非零退出码、超时、输出超限都是数据而非工具错误，`exit_code -N` 表示被信号 N 终止；超时终止整个进程组（SIGTERM，宽限后 SIGKILL）并置 `timed_out: true`；一次调用启动的进程不活过这次调用（`setsid` 脱组者除外）；每流缓冲 256 KiB（头 64 KiB + 尾 192 KiB，中间留标记行），信封序列化预算 60 KiB，裁剪保留头尾 |
 
 - `.git/`、`.env`/`*.env` 与当前配置引用的全部密钥文件（含经 symlink 指向者）对遍历跳过、对直接访问返回 `sensitive_path`；models.yaml 本身仅在有条目使用内联 `api_key` 时列入敏感路径（此时条目的 key 路径即指向该文件），纯 `api_key_file` 配置下保护落在各 key 文件上；symlink 逃逸与绝对路径、`..` 一律拒绝。会话内经 `/connect` 新增供应商时，向导打开即把目标配置文件并入保护集合（先于任何内联密钥写入），保存后再把新条目的密钥路径并入，本会话即刻生效；skill 工具读取内置/全局 skill 文件时同样受该保护集合约束。
 - 会话建立时把 skill 摘要清单与能力工具指引（Skill / SkillCreate / Snow 的用法）作为上下文注入每轮请求头部；`/clear` 重建会话时按当时目录重新发现，模型切换保留既有上下文（含该注入）。
-- 工具调用在线程中执行：Snow 等 RPC 类调用不会冻结 TUI 渲染，取消语义不变（工具执行前与批间生效）。
-- 每轮最多 12 次模型请求，单次响应 180s 超时，单条工具结果 64 KiB（超限截断并带 `truncated` 标记）。
+- 工具调用在线程中执行：Snow 等 RPC 类调用不会冻结 TUI 渲染；轮次被取消等所有退出路径都会打断正在运行的命令，被取消的调用不发 `ToolCallFinished`。
+- 轮次没有模型请求次数上限，一轮持续到模型给出最终回复、用户取消或发生错误；单次响应 180s 超时，单条工具结果 64 KiB（超限截断并带 `truncated` 标记）。
 - 轮次事件流为 TUI 与 `agent run` 共同消费的契约：`ThinkingDelta` 是思考增量的纯展示事件，绝不进入 `reply`、协议中立历史与日志；`ToolCallStarted` / `ToolCallFinished` 携带已解析参数（非法参数时为原始片段 `raw_args`）与模型实际收到的结果信封（`result`），TUI 直接用它渲染调用详情，不经工作区回读。
 - 协议路由：`openai` 经官方 `openai` SDK 流式 POST `<base_url>/chat/completions`（请求体 `model` 为配置的模型 id，重试关闭；思考强度由 `core/thinking_mappings.yaml` 内置翻译模式表与 `models.yaml` 的 `thinking_params` 用户覆盖数据化翻译——内置映射覆盖 zhipu/zai 与 deepseek 的 `thinking:{type:enabled|disabled}` + `reasoning_effort`、minimax 的 `thinking:{type:adaptive|disabled}` + `reasoning_effort`、alibaba/qwen 的 `enable_thinking` + `thinking_budget`、kimi/moonshot 的仅 `reasoning_effort` 以及 openrouter/openai 的直通 `passthrough`；未选择且 `gpt-6-luna` 携带工具时保留 `reasoning_effort=none` 兼容行为）；`anthropic` 经官方 `anthropic` SDK（共用 `httpx2` 栈）流式传输 `<base_url>/v1/messages`（自动归一化末尾 `/v1` 避免重复，支持 `headers` 覆盖请求头；思考强度映射为 `thinking` 体参数，预算封顶 16384 以低于 `max_tokens`），`thinking` 块（含 `signature`）与 `redacted_thinking` 块在中立会话历史中原样保留并在 Anthropic 轮次间回放。
-- 失败或取消的轮次把会话历史恢复到轮前快照：下一轮从干净状态开始，已执行的 Write 永不回放；取消在流块间、工具执行前与批间生效（取消时先撤销挂起的流读取任务再关闭流），一轮运行中再次提交返回 `turn_in_progress`。工具调用抛出意外异常时本轮以 `tool_execution_failed` 终止并同样恢复历史。
+- 失败或取消的轮次把会话历史恢复到轮前快照：下一轮从干净状态开始，已执行的 Write 永不回放；取消在流块间、工具执行前与批间生效（取消时先撤销挂起的流读取任务再关闭流，工具执行期间被取消会打断正在运行的命令），一轮运行中再次提交返回 `turn_in_progress`。工具调用抛出意外异常时本轮以 `tool_execution_failed` 终止并同样恢复历史。
 
 agent 命令组的错误码：
 
@@ -498,10 +500,9 @@ agent 命令组的错误码：
 | `model_not_found` | `--model` id 不存在（区分大小写） | `agent models` 查可用 id |
 | `model_api_key_invalid` | 密钥缺失、空白或含换行 | 修正内联 `api_key` 或密钥文件 |
 | `invalid_workspace` | `--cwd` 不是已存在目录 | 指向已存在的工作区目录 |
-| `tool_execution_failed` | 工具调用抛出意外异常，本轮终止（新建文件在 `details.files`） | 重试任务；持续失败则简化任务 |
+| `tool_execution_failed` | 工具调用抛出意外异常，本轮终止（改动文件在 `details.files`） | 重试任务；持续失败则简化任务 |
 | `model_auth_failed` / `model_rate_limited` / `model_request_failed` / `model_stream_interrupted` / `model_request_timeout` | 供应商侧鉴权、限流、请求失败、流中断或超时 | 按 `next_steps` 重试或换模型 |
-| `model_request_limit` | 一轮达到 12 次模型请求上限仍无答案 | 拆小任务或换工具轮次更少的模型 |
-| `turn_in_progress` / `turn_cancelled` | 重复提交 / 轮次被取消（新建文件在 `details.files`） | 等当前轮结束或重新提交 |
+| `turn_in_progress` / `turn_cancelled` | 重复提交 / 轮次被取消，含 `agent run` 被 Ctrl+C 中断（退出码 1，正在运行的命令随之终止）；改动文件在 `details.files` | 等当前轮结束或重新提交 |
 
 ## 规划中的命令
 
