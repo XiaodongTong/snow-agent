@@ -9,5 +9,3 @@ dist/
 llm/*.env
 .venv-demo/
 /snow-agent-proposals/
-/proposals
-/plan
