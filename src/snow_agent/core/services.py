@@ -1116,7 +1116,6 @@ def agent_run_task(
     """Run one foreground agent turn and return the model, reply and files."""
     from .agent_capability_tools import AgentTools
     from .agent_models import load_models_config, read_api_key, select_model
-    from .search_config import sensitive_search_paths
 
     if not isinstance(task, str) or not task.strip():
         raise SnowError(
@@ -1134,17 +1133,7 @@ def agent_run_task(
             f"Workspace root {root} is not an existing directory.",
             next_steps=("Point the agent at an existing workspace directory.",),
         )
-    # Every configured key file is protected, so the model can never read
-    # another entry's key material through the workspace either; the search
-    # credentials get the same protection.
-    tools = AgentTools(
-        root,
-        sensitive_paths=[
-            *(item.api_key_path for item in config.entries),
-            *sensitive_search_paths(),
-        ],
-        snow_ops=ServiceSnowOps(),
-    )
+    tools = AgentTools(root, snow_ops=ServiceSnowOps())
     session = _build_session(entry, tools, primer=tools.primer())
     turn = asyncio.run(_consume_one_turn(session, task, api_key))
     return {

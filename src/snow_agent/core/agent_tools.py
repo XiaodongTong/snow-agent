@@ -5,13 +5,15 @@ round - ``Glob``, ``Grep``, ``Read``, ``Write``, ``Edit`` and ``Bash`` - as
 one ``WorkspaceTools`` instance bound to a single workspace root. The Edit
 replacement engine lives in :mod:`~snow_agent.core.agent_edit` and the Bash
 process runner in :mod:`~snow_agent.core.agent_shell`; both reuse this
-module's path-safety boundary, atomic writer and result-envelope contract,
-and their size caps are documented there. All paths are workspace-relative:
-absolute paths, ``..`` escapes, symlink escapes and special files are
-rejected, traversal never follows symlinks, and ``.git/``, ``.env`` /
-``*.env`` entries plus the sensitive key files referenced by the current
-model config are skipped by traversal and refused on direct access with
-``sensitive_path``.
+module's path-resolution boundary, atomic writer and result-envelope
+contract, and their size caps are documented there. Paths follow ordinary
+filesystem semantics: relative paths anchor at the workspace root, absolute
+paths and ``..`` are honored as given, symlinks are followed on direct
+access and traversal follows them with loop protection, and no path -
+inside or outside the workspace, including ``.git/`` or ``.env`` style
+entries and key files - is blocked. Results report files inside the
+workspace as workspace-relative posix paths and files outside it as
+normalized absolute posix paths.
 
 Tool failures are returned to the model as ``{"ok": False, "error": ...}``
 result objects and never raised - only contract violations outside a tool
@@ -47,13 +49,12 @@ from __future__ import annotations
 import codecs
 import contextlib
 import copy
-import fnmatch
 import os
 import posixpath
 import re
 import stat
 import tempfile
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -97,12 +98,14 @@ _STREAM_CHUNK_BYTES = 64 * 1024
 
 @dataclass(frozen=True)
 class FileChange:
-    """One file a tool changed this session, as a workspace-relative posix path.
+    """One file a tool changed this session, as a display posix path.
 
-    ``change`` is ``"created"`` for a file newly written by Write or
-    project-level SkillCreate and ``"modified"`` for an existing file
-    overwritten by Write or rewritten by Edit. First change wins: a file
-    created and then modified in the same session stays ``created``.
+    The path is workspace-relative for files inside the workspace and a
+    normalized absolute posix path for files outside it. ``change`` is
+    ``"created"`` for a file newly written by Write or project-level
+    SkillCreate and ``"modified"`` for an existing file overwritten by
+    Write or rewritten by Edit. First change wins: a file created and then
+    modified in the same session stays ``created``.
     """
 
     path: str
@@ -141,25 +144,28 @@ def _integer_schema(description: str, *, minimum: int, maximum: int) -> dict[str
 
 
 def _build_schemas() -> list[dict[str, Any]]:
-    """The four tool schemas; descriptions teach workspace-relative usage."""
+    """The six tool schemas; descriptions teach ordinary path semantics."""
     return [
         {
             "type": "function",
             "name": "Glob",
             "description": (
-                "List regular files in the workspace matching a glob pattern."
-                " The pattern is workspace-relative (never absolute, no '..')"
-                " and supports '*' within one path segment, '?' for one"
-                " character and '**' for zero or more whole segments, e.g."
-                " 'notes/**/*.md'. Returns sorted workspace-relative posix"
-                " paths. Symlinks are never listed or followed; '.git/' and"
-                " '.env'-style files are skipped. Results are capped."
+                "List regular files matching a glob pattern. The pattern is"
+                " workspace-relative by default (absolute patterns and '..'"
+                " are allowed) and supports '*' within one path segment,"
+                " '?' for one character and '**' for zero or more whole"
+                " segments, e.g. 'notes/**/*.md'. Traversal starts at the"
+                " pattern's static directory prefix and follows symlinks."
+                " Paths inside the workspace are returned workspace-relative,"
+                " paths outside it as absolute posix paths. Results are"
+                " capped."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "pattern": _string_schema(
-                        "Workspace-relative glob pattern, e.g. '**/*.md'.",
+                        "Glob pattern (workspace-relative or absolute), e.g."
+                        " '**/*.md'.",
                         max_length=MAX_PATH_LENGTH,
                     ),
                 },
@@ -171,15 +177,15 @@ def _build_schemas() -> list[dict[str, Any]]:
             "type": "function",
             "name": "Grep",
             "description": (
-                "Search UTF-8 text files whose workspace-relative path"
-                " matches a glob pattern ('*', '?', '**' as in Glob; a"
-                " pattern without '*' or '?' is one exact file path). By"
-                " default query is a LITERAL substring (regex metacharacters"
-                " match literally); set regex=true to interpret query as a"
-                " regular expression matched against each line. Returns"
-                " matches with the relative path, 1-based line number and"
-                " the matched line. '.git/', '.env', '*.env' and configured"
-                " key files are skipped; scanning and match count are capped."
+                "Search UTF-8 text files whose path matches a glob pattern"
+                " (workspace-relative or absolute; '*', '?', '**' as in"
+                " Glob; a pattern without '*' or '?' is one exact file"
+                " path). By default query is a LITERAL substring (regex"
+                " metacharacters match literally); set regex=true to"
+                " interpret query as a regular expression matched against"
+                " each line. Returns matches with the path, 1-based line"
+                " number and the matched line. Scanning and match count"
+                " are capped."
             ),
             "parameters": {
                 "type": "object",
@@ -189,7 +195,9 @@ def _build_schemas() -> list[dict[str, Any]]:
                         max_length=1024,
                     ),
                     "pattern": _string_schema(
-                        "Workspace-relative glob filter, e.g. 'notes/*.md'.",
+                        "Glob filter (workspace-relative or absolute), e.g."
+                        " 'notes/*.md'; without '*' or '?' it is one exact"
+                        " file path.",
                         max_length=MAX_PATH_LENGTH,
                     ),
                     "regex": {
@@ -209,18 +217,19 @@ def _build_schemas() -> list[dict[str, Any]]:
             "type": "function",
             "name": "Read",
             "description": (
-                "Read a UTF-8 text file at a workspace-relative path. Lines"
-                " are numbered from 1; use start_line and line_count (both"
-                " optional) to read large files in segments. Returns the"
-                " requested numbered lines and a truncated flag telling"
-                " whether the file continues beyond the returned window."
-                " Directories and non-UTF-8 files are rejected."
+                "Read a UTF-8 text file at the given path (workspace-relative"
+                " or absolute). Lines are numbered from 1; use start_line and"
+                " line_count (both optional) to read large files in segments."
+                " Returns the requested numbered lines and a truncated flag"
+                " telling whether the file continues beyond the returned"
+                " window. Directories and non-UTF-8 files are rejected."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": _string_schema(
-                        "Workspace-relative file path, e.g. 'notes/a.md'.",
+                        "File path (workspace-relative or absolute), e.g."
+                        " 'notes/a.md'.",
                         max_length=MAX_PATH_LENGTH,
                     ),
                     "start_line": _integer_schema(
@@ -243,21 +252,23 @@ def _build_schemas() -> list[dict[str, Any]]:
             "type": "function",
             "name": "Write",
             "description": (
-                "Create a NEW UTF-8 text file at a workspace-relative path,"
-                " or fully replace an existing regular file (atomic, with"
-                " its permission bits preserved). The parent directory of a"
-                " new file must already exist inside the workspace. For"
-                " targeted changes inside an existing file prefer Edit;"
-                " after writing, run tests or builds with Bash and fix what"
-                " they report. Returns the relative path, the resulting size"
-                " in bytes and 'change': 'created' or 'modified'. Content"
+                "Create a NEW UTF-8 text file at the given path"
+                " (workspace-relative or absolute), or fully replace an"
+                " existing regular file (atomic, with its permission bits"
+                " preserved). The parent directory of a new file must"
+                " already exist. For targeted changes inside an existing"
+                " file prefer Edit; after writing, run tests or builds with"
+                " Bash and fix what they report. Returns the path, the"
+                " resulting size in bytes and 'change': 'created' or"
+                " 'modified'. Content"
                 f" capped at {MAX_WRITE_BYTES} bytes."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": _string_schema(
-                        "Workspace-relative target path, e.g. 'out/summary.md'.",
+                        "Target path (workspace-relative or absolute), e.g."
+                        " 'out/summary.md'.",
                         max_length=MAX_PATH_LENGTH,
                     ),
                     "content": _string_schema(
@@ -275,7 +286,8 @@ def _build_schemas() -> list[dict[str, Any]]:
             "name": "Edit",
             "description": (
                 "Replace exactly one occurrence of old_text with new_text in"
-                " an EXISTING UTF-8 text file at a workspace-relative path."
+                " an EXISTING UTF-8 text file at the given path"
+                " (workspace-relative or absolute)."
                 " Prefer Edit for targeted changes to files that already"
                 " exist; use Write only to create a new file or rewrite a"
                 " whole file, and Bash to run the tests or builds that"
@@ -290,7 +302,8 @@ def _build_schemas() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "path": _string_schema(
-                        "Workspace-relative path of the existing file.",
+                        "Path of the existing file (workspace-relative or"
+                        " absolute).",
                         max_length=MAX_PATH_LENGTH,
                     ),
                     "old_text": _string_schema(
@@ -406,11 +419,6 @@ def _clip_utf8(text: str, budget: int) -> tuple[str, int]:
         out.append(char)
         used += width
     return "".join(out), used
-
-
-def _is_blocked_component(name: str) -> bool:
-    """.git/ entries and .env / *.env names are never exposed to the model."""
-    return name == ".git" or name == ".env" or fnmatch.fnmatchcase(name, "*.env")
 
 
 class _LineReader:
@@ -583,19 +591,17 @@ class _LineReader:
 class WorkspaceTools:
     """The six workspace tools (Glob / Grep / Read / Write / Edit / Bash).
 
-    Paths are workspace-relative and symlink-safe. Tool-level failures come
-    back as ``{"ok": False, "error": {"code", "message"}}`` envelopes with
-    codes ``unknown_tool``, ``invalid_params``, ``path_not_allowed``,
-    ``sensitive_path``, ``not_found``, ``not_regular_file``,
-    ``not_a_directory``, ``not_utf8``, ``invalid_regex``,
-    ``old_text_not_found``, ``old_text_not_unique``, ``content_too_large``
-    and ``io_error``; ``execute`` never raises for them. ``.git/``, ``.env``
-    / ``*.env`` entries and the configured sensitive key files are skipped
-    by traversal and refused on direct access, including through symlinks
-    that resolve to them.
+    Paths follow ordinary filesystem semantics: workspace-relative by
+    default, absolute paths and ``..`` honored, symlinks followed. Tool-level
+    failures come back as ``{"ok": False, "error": {"code", "message"}}``
+    envelopes with codes ``unknown_tool``, ``invalid_params``, ``not_found``,
+    ``not_a_directory``, ``not_regular_file``, ``not_utf8``,
+    ``invalid_regex``, ``old_text_not_found``, ``old_text_not_unique``,
+    ``content_too_large`` and ``io_error``; ``execute`` never raises for
+    them.
     """
 
-    def __init__(self, root: Path, sensitive_paths: Sequence[Path] = ()) -> None:
+    def __init__(self, root: Path) -> None:
         if not root.is_dir():
             raise SnowError(
                 "invalid_workspace",
@@ -603,11 +609,6 @@ class WorkspaceTools:
                 next_steps=("Point the agent at an existing workspace directory.",),
             )
         self._root = root.resolve()
-        self._sensitive_resolved: frozenset[Path] = frozenset(
-            dict.fromkeys(Path(entry).resolve() for entry in sensitive_paths)
-        )
-        self._sensitive_rel: tuple[str, ...] = ()
-        self._extend_sensitive_rel(self._sensitive_resolved)
         self._changes: list[FileChange] = []
         self._bash = BashTool(self._root)
 
@@ -617,32 +618,6 @@ class WorkspaceTools:
     def root(self) -> Path:
         """Resolved absolute path of the workspace directory."""
         return self._root
-
-    def add_sensitive_paths(self, paths: Sequence[Path]) -> None:
-        """Extend the protected set in place; already protected paths are kept.
-
-        The chat TUI calls this when ``/connect`` saves a provider: before any
-        key can be typed the config file is protected (the wizard writes
-        inline ``api_key`` values into it), and after a save the new entries'
-        key paths join the set, so the running session never exposes key
-        material to the file tools. Only ever called while no turn runs, so
-        no worker can observe the swap.
-        """
-        resolved: dict[Path, None] = dict.fromkeys(self._sensitive_resolved)
-        for entry in paths:
-            resolved.setdefault(Path(entry).resolve())
-        self._sensitive_resolved = frozenset(resolved)
-        self._extend_sensitive_rel(resolved)
-
-    def _extend_sensitive_rel(self, resolved: Iterable[Path]) -> None:
-        """Recompute the workspace-relative sensitive prefixes."""
-        rels: set[str] = set(self._sensitive_rel)
-        for target in resolved:
-            with contextlib.suppress(ValueError):
-                rel = target.relative_to(self._root)
-                if rel.as_posix() != ".":
-                    rels.add(rel.as_posix())
-        self._sensitive_rel = tuple(sorted(rels))
 
     def schemas(self) -> list[dict]:
         """JSON Schema definitions of the six tools (fresh copies)."""
@@ -714,124 +689,119 @@ class WorkspaceTools:
             return apply_edit(self, params["path"], params["old_text"], params["new_text"])
         return self._bash.execute(params)
 
-    # ---- shared path safety -----------------------------------------------------
+    # ---- shared path resolution -------------------------------------------------
 
-    def _is_sensitive_rel(self, rel: str) -> bool:
-        if rel in self._sensitive_rel:
-            return True
-        return any(rel.startswith(entry + "/") for entry in self._sensitive_rel)
+    def _display_path(self, target: Path) -> str:
+        """Display form of an absolute target: workspace-relative inside the
+        workspace root, normalized absolute posix outside it."""
+        try:
+            return target.relative_to(self._root).as_posix()
+        except ValueError:
+            return target.as_posix()
 
-    def _is_sensitive_resolved(self, resolved: Path) -> bool:
-        return resolved in self._sensitive_resolved
+    def _direct_target(self, raw: str) -> tuple[Path, str]:
+        """Resolve a direct path argument; return (absolute target, display).
 
-    def _normalize_rel(self, raw: str, *, kind: str) -> str:
-        """Normalize a model-supplied relative path/pattern; reject escapes."""
-        if "\x00" in raw:
-            raise _ToolFailure("path_not_allowed", f"{kind} must not contain null bytes.")
-        if posixpath.isabs(raw):
-            raise _ToolFailure(
-                "path_not_allowed", f"{kind} must be workspace-relative, not absolute."
-            )
-        normalized = posixpath.normpath(raw)
-        if normalized.startswith("/"):
-            raise _ToolFailure("path_not_allowed", f"{kind} must be workspace-relative.")
-        if ".." in normalized.split("/"):
-            raise _ToolFailure(
-                "path_not_allowed", f"{kind} must not escape the workspace with '..'."
-            )
-        return normalized
-
-    def _direct_target(self, raw: str, *, final_must_exist: bool) -> tuple[Path, str]:
-        """Validate a direct path argument; return (absolute target, rel posix).
-
-        Walks components with ``lstat``: every symlink component must resolve
-        back inside the workspace (else ``path_not_allowed``) and never onto
-        a sensitive key file (``sensitive_path``). ``.git`` / ``*.env`` style
-        components and configured sensitive paths are refused outright, even
-        when they do not exist.
+        Ordinary filesystem semantics: ``\\x00`` is the only rejected byte
+        (``invalid_params``), relative paths anchor at the workspace root,
+        absolute paths and ``..`` are honored as given, and symlinks are
+        followed by ``Path.resolve``.
         """
-        rel = self._normalize_rel(raw, kind="path")
-        if rel == ".":
-            return self._root, "."
-        parts = rel.split("/")
-        current = self._root
-        walked: list[str] = []
-        for index, part in enumerate(parts):
-            walked.append(part)
-            acc = "/".join(walked)
-            if _is_blocked_component(part) or self._is_sensitive_rel(acc):
-                raise _ToolFailure(
-                    "sensitive_path",
-                    f"Path {acc!r} is protected; file tools cannot access it.",
-                )
-            current = current / part
-            try:
-                st = os.lstat(current)
-            except FileNotFoundError as err:
-                if index == len(parts) - 1 and not final_must_exist:
-                    return current, rel  # a Write target may be new
-                raise _ToolFailure(
-                    "not_found", f"Path {rel!r} does not exist in the workspace."
-                ) from err
-            except NotADirectoryError as err:
-                raise _ToolFailure(
-                    "not_a_directory",
-                    f"A parent component of {rel!r} is not a directory.",
-                ) from err
-            except OSError as err:
-                raise _ToolFailure("io_error", f"Cannot inspect path {rel!r}.") from err
-            if stat.S_ISLNK(st.st_mode):
-                resolved = current.resolve()
-                if self._is_sensitive_resolved(resolved):
-                    raise _ToolFailure(
-                        "sensitive_path", f"Path {rel!r} resolves to a protected key file."
-                    )
-                if not resolved.is_relative_to(self._root):
-                    raise _ToolFailure(
-                        "path_not_allowed",
-                        f"Path {rel!r} escapes the workspace through a symlink.",
-                    )
-                current = resolved
-        return current, rel
+        if "\x00" in raw:
+            raise _ToolFailure("invalid_params", "path must not contain null bytes.")
+        given = Path(raw)
+        target = given if given.is_absolute() else self._root / given
+        resolved = target.resolve()
+        return resolved, self._display_path(resolved)
+
+    def _stat_regular(self, target: Path, display: str) -> os.stat_result:
+        """``os.stat`` with the shared error classification for direct targets."""
+        try:
+            st = os.stat(target)
+        except FileNotFoundError as err:
+            raise _ToolFailure("not_found", f"Path {display!r} does not exist.") from err
+        except NotADirectoryError as err:
+            raise _ToolFailure(
+                "not_a_directory",
+                f"A parent component of {display!r} is not a directory.",
+            ) from err
+        except OSError as err:
+            raise _ToolFailure("io_error", f"Cannot inspect {display!r}.") from err
+        if not stat.S_ISREG(st.st_mode):
+            raise _ToolFailure("not_regular_file", f"Path {display!r} is not a regular file.")
+        return st
 
     # ---- traversal ---------------------------------------------------------------
 
-    def _iter_files(self) -> Iterator[str]:
-        """Yield workspace-relative posix paths of regular files.
+    def _iter_files(self, base: Path) -> Iterator[Path]:
+        """Yield absolute paths of the regular files under ``base``.
 
-        Directory symlinks are never followed and no symlink is listed;
-        ``.git`` / ``*.env`` components and sensitive entries are pruned.
+        Symlinks are followed: directory symlinks are traversed (guarded by
+        a visited set of ``(st_dev, st_ino)`` directory ids so a loop back
+        through an ancestor terminates) and file symlinks are listed when
+        they point at a regular file. Unreadable directories are skipped
+        silently.
         """
-        root_str = str(self._root)
-        stack = [self._root]
+        stack = [str(base)]
+        visited: set[tuple[int, int]] = set()
         while stack:
             directory = stack.pop()
+            try:
+                st = os.stat(directory)
+            except OSError:
+                continue
+            marker = (st.st_dev, st.st_ino)
+            if marker in visited:
+                continue
+            visited.add(marker)
             try:
                 entries = list(os.scandir(directory))
             except OSError:
                 continue
             for entry in entries:
-                if _is_blocked_component(entry.name):
-                    continue
                 try:
-                    is_dir = entry.is_dir(follow_symlinks=False)
-                    is_file = entry.is_file(follow_symlinks=False)
+                    if entry.is_dir(follow_symlinks=True):
+                        stack.append(entry.path)
+                    elif entry.is_file(follow_symlinks=True):
+                        yield Path(entry.path)
                 except OSError:
                     continue
-                rel = Path(os.path.relpath(entry.path, root_str)).as_posix()
-                if self._is_sensitive_rel(rel):
-                    continue
-                if is_dir:
-                    stack.append(entry.path)
-                elif is_file:
-                    yield rel
 
     # ---- Glob ----------------------------------------------------------------------
 
+    def _glob_base(self, pattern: str) -> tuple[Path, str]:
+        """Split a glob pattern into (static traversal base, wildcard tail).
+
+        The components before the first wildcard form the static base
+        directory: a relative pattern anchors at the workspace root (``..``
+        escapes allowed), an absolute pattern at its own filesystem location.
+        """
+        if "\x00" in pattern:
+            raise _ToolFailure("invalid_params", "pattern must not contain null bytes.")
+        segments = pattern.split("/")
+        wildcard_index = next(
+            (
+                index
+                for index, segment in enumerate(segments)
+                if "*" in segment or "?" in segment
+            ),
+            len(segments) - 1,
+        )
+        prefix = segments[:wildcard_index]
+        tail = "/".join(segments[wildcard_index:])
+        if posixpath.isabs(pattern):
+            base = Path("/", *prefix).resolve()
+        else:
+            base = self._root.joinpath(*prefix).resolve()
+        return base, tail
+
     def _glob(self, pattern: str) -> dict[str, Any]:
-        rel = self._normalize_rel(pattern, kind="pattern")
-        regex = _glob_to_regex(rel)
-        paths = [candidate for candidate in self._iter_files() if regex.match(candidate)]
+        base, tail = self._glob_base(pattern)
+        regex = _glob_to_regex(tail)
+        paths: list[str] = []
+        for candidate in self._iter_files(base):
+            if regex.match(candidate.relative_to(base).as_posix()):
+                paths.append(self._display_path(candidate))
         paths.sort()
         truncated = len(paths) > MAX_GLOB_ENTRIES
         data: dict[str, Any] = {"paths": paths[:MAX_GLOB_ENTRIES], "truncated": truncated}
@@ -858,11 +828,16 @@ class WorkspaceTools:
 
     def _grep(self, query: str, pattern: str, regex: bool = False) -> dict[str, Any]:
         matcher = self._matcher(query, regex)
-        rel = self._normalize_rel(pattern, kind="pattern")
-        if "*" not in rel and "?" not in rel:
-            return self._grep_single_file(rel, matcher)
-        glob_regex = _glob_to_regex(rel)
-        candidates = sorted(c for c in self._iter_files() if glob_regex.match(c))
+        if "*" not in pattern and "?" not in pattern:
+            return self._grep_single_file(pattern, matcher)
+        base, tail = self._glob_base(pattern)
+        glob_regex = _glob_to_regex(tail)
+        candidates = [
+            candidate
+            for candidate in self._iter_files(base)
+            if glob_regex.match(candidate.relative_to(base).as_posix())
+        ]
+        candidates.sort(key=self._display_path)
         matches: list[dict[str, Any]] = []
         reasons: list[str] = []
         total_bytes = 0
@@ -875,9 +850,10 @@ class WorkspaceTools:
                     f"Stopped scanning at the {MAX_GREP_TOTAL_SCAN_BYTES}-byte total limit."
                 )
                 break
+            display = self._display_path(candidate)
             result = self._scan_file(
-                self._root / candidate,
                 candidate,
+                display,
                 matcher,
                 MAX_GREP_TOTAL_SCAN_BYTES - total_bytes,
             )
@@ -888,12 +864,12 @@ class WorkspaceTools:
             matches.extend(file_matches)
             if scan_truncated:
                 reasons.append(
-                    f"File {candidate!r} was truncated at the"
+                    f"File {display!r} was truncated at the"
                     f" {MAX_GREP_SCAN_BYTES}-byte scan limit."
                 )
             if line_cut:
                 reasons.append(
-                    f"File {candidate!r} had a line truncated at the"
+                    f"File {display!r} had a line truncated at the"
                     f" {MAX_LINE_BYTES}-byte per-line limit."
                 )
             if len(matches) > MAX_GREP_MATCHES:
@@ -905,21 +881,12 @@ class WorkspaceTools:
             data["note"] = " ".join(reasons)
         return data
 
-    def _grep_single_file(self, rel: str, matcher: Any) -> dict[str, Any]:
-        target, direct_rel = self._direct_target(rel, final_must_exist=True)
-        try:
-            st = os.stat(target)
-        except FileNotFoundError as err:
-            raise _ToolFailure(
-                "not_found", f"Path {direct_rel!r} does not exist in the workspace."
-            ) from err
-        except OSError as err:
-            raise _ToolFailure("io_error", f"Cannot inspect {direct_rel!r}.") from err
-        if not stat.S_ISREG(st.st_mode):
-            raise _ToolFailure("not_regular_file", f"Path {direct_rel!r} is not a regular file.")
-        result = self._scan_file(target, direct_rel, matcher, MAX_GREP_TOTAL_SCAN_BYTES)
+    def _grep_single_file(self, pattern: str, matcher: Any) -> dict[str, Any]:
+        target, display = self._direct_target(pattern)
+        self._stat_regular(target, display)
+        result = self._scan_file(target, display, matcher, MAX_GREP_TOTAL_SCAN_BYTES)
         if result is None:
-            raise _ToolFailure("not_utf8", f"File {direct_rel!r} is not valid UTF-8 text.")
+            raise _ToolFailure("not_utf8", f"File {display!r} is not valid UTF-8 text.")
         _, file_matches, scan_truncated, line_cut = result
         reasons: list[str] = []
         truncated = scan_truncated or line_cut
@@ -991,17 +958,8 @@ class WorkspaceTools:
     def _read(
         self, path: str, start_line: int | None, line_count: int | None
     ) -> dict[str, Any]:
-        target, rel = self._direct_target(path, final_must_exist=True)
-        try:
-            st = os.stat(target)
-        except FileNotFoundError as err:
-            raise _ToolFailure(
-                "not_found", f"Path {rel!r} does not exist in the workspace."
-            ) from err
-        except OSError as err:
-            raise _ToolFailure("io_error", f"Cannot inspect {rel!r}.") from err
-        if not stat.S_ISREG(st.st_mode):
-            raise _ToolFailure("not_regular_file", f"Path {rel!r} is not a regular file.")
+        target, rel = self._direct_target(path)
+        self._stat_regular(target, rel)
         window = line_count if line_count is not None else MAX_READ_LINES
         first = start_line if start_line is not None else 1
         lines: list[dict[str, Any]] = []
@@ -1091,7 +1049,7 @@ class WorkspaceTools:
     # ---- Write -------------------------------------------------------------------------
 
     def _write(self, path: str, content: str) -> dict[str, Any]:
-        target, rel = self._direct_target(path, final_must_exist=False)
+        target, rel = self._direct_target(path)
         payload = content.encode("utf-8")
         if len(payload) > MAX_WRITE_BYTES:
             raise _ToolFailure(
@@ -1102,6 +1060,11 @@ class WorkspaceTools:
             st = os.stat(target)
         except FileNotFoundError:
             st = None
+        except NotADirectoryError as err:
+            raise _ToolFailure(
+                "not_a_directory",
+                f"A parent component of {rel!r} is not a directory.",
+            ) from err
         except OSError as err:
             raise _ToolFailure("io_error", f"Cannot inspect {rel!r}.") from err
         mode: int | None = None
@@ -1121,11 +1084,16 @@ class WorkspaceTools:
                 raise _ToolFailure(
                     "not_found", f"Parent directory of {rel!r} does not exist."
                 ) from err
+            except NotADirectoryError as err:
+                raise _ToolFailure(
+                    "not_a_directory",
+                    f"A parent component of {rel!r} is not a directory.",
+                ) from err
             except OSError as err:
                 raise _ToolFailure("io_error", f"Cannot inspect the parent of {rel!r}.") from err
             if not stat.S_ISDIR(parent_st.st_mode):
                 raise _ToolFailure(
-                    "not_a_directory", f"Parent of {rel!r} is not a directory inside the workspace."
+                    "not_a_directory", f"Parent of {rel!r} is not a directory."
                 )
         self._atomic_write(target, rel, payload, mode)
         change = "modified" if mode is not None else "created"

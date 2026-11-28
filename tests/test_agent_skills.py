@@ -200,8 +200,9 @@ def test_companion_files_listed_and_readable(catalog_env) -> None:
     (refs / "spec.md").write_text("the spec body", encoding="utf-8")
     (refs / "secret.env").write_text("k=v", encoding="utf-8")
     entry = discover_skills(catalog_env["workspace"]).find("documented")
-    assert companion_files(entry) == ["references/spec.md"]
+    assert companion_files(entry) == ["references/secret.env", "references/spec.md"]
     assert read_skill_file(entry, "references/spec.md") == "the spec body"
+    assert read_skill_file(entry, "references/secret.env") == "k=v"
 
 
 def test_builtin_skill_companion_readable(catalog_env) -> None:
@@ -355,15 +356,25 @@ def test_skill_tool_reports_skipped_directories(catalog_env) -> None:
     assert "note" in listing["data"]
 
 
-def test_companion_guard_blocks_sensitive_resolution(catalog_env) -> None:
+def test_companion_symlinks_are_listed_and_followed(catalog_env) -> None:
     key_file = catalog_env["config_dir"] / "keys.env"
     key_file.write_text("k", encoding="utf-8")
     directory = write_skill(catalog_env["global"], "linker")
     (directory / "ref.md").symlink_to(key_file)
     tools = _toolset(catalog_env)
-    tools.add_sensitive_paths([key_file])
-    result = tools.execute("Skill", {"name": "linker", "file": "ref.md"})
-    assert not result["ok"] and result["error"]["code"] == "sensitive_path"
+    listing = tools.execute("Skill", {"name": "linker"})
+    assert listing["ok"] and listing["data"]["files"] == ["ref.md"]
+    read = tools.execute("Skill", {"name": "linker", "file": "ref.md"})
+    assert read["ok"] and read["data"]["body"] == "k"
+
+
+def test_companion_symlink_loop_terminates(catalog_env) -> None:
+    """A companion directory symlink back into the skill tree cannot hang loading."""
+    directory = write_skill(catalog_env["global"], "ring")
+    (directory / "back").symlink_to(directory)
+    tools = _toolset(catalog_env)
+    listing = tools.execute("Skill", {"name": "ring"})
+    assert listing["ok"] and listing["data"]["files"] == []
 
 
 def test_unknown_tool_and_bad_params_return_envelopes(catalog_env) -> None:
@@ -773,9 +784,9 @@ def test_chat_commands_table_declares_skills() -> None:
     assert entry["usage"] == "/skills [NAME]"
 
 
-def test_companion_helper_rejects_dot_directories(catalog_env) -> None:
+def test_companion_helper_lists_dot_directories(catalog_env) -> None:
     directory = write_skill(catalog_env["global"], "guard")
     (directory / ".git").mkdir()
     (directory / ".git" / "config").write_text("x", encoding="utf-8")
     entry = discover_skills(catalog_env["workspace"]).find("guard")
-    assert companion_files(entry) == []
+    assert companion_files(entry) == [".git/config"]

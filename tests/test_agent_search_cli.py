@@ -568,16 +568,16 @@ def test_agent_run_offers_both_web_tools_and_explains_missing_setup(
     assert results[1]["ok"] is True  # the other tools of the turn still work
 
 
-def test_agent_run_refuses_to_read_search_credentials(
+def test_agent_run_reads_search_credentials(
     snow_config: Path,
     tmp_path: Path,
     capsys,
     monkeypatch: pytest.MonkeyPatch,
     models: tuple[Path, Path],
 ) -> None:
-    """Read and Grep on search.yaml (inline key) and on a search key file are refused."""
+    """Read and Grep on search.yaml (inline key) and on a search key file return content."""
     yaml_path, _workspace = models
-    add(capsys, monkeypatch, "tavily")  # inline key: the document itself is sensitive
+    add(capsys, monkeypatch, "tavily")  # inline key: lives in the document itself
     key_file = tmp_path / "keys" / "exa.key"
     key_file.parent.mkdir()
     key_file.write_text(f"{FILE_KEY}\n", encoding="utf-8")
@@ -593,7 +593,7 @@ def test_agent_run_refuses_to_read_search_credentials(
         "--json",
     )
     # The workspace is the folder that holds the configuration directory and
-    # the key file, so the file tools could reach both by relative path.
+    # the key file, so the file tools reach both by relative path.
     results, _advertised = run_with_tools(
         monkeypatch,
         yaml_path,
@@ -602,18 +602,15 @@ def test_agent_run_refuses_to_read_search_credentials(
             ("Read", {"path": "config/search.yaml"}),
             ("Grep", {"query": "api_key", "pattern": "config/search.yaml"}),
             ("Read", {"path": "keys/exa.key"}),
-            ("Read", {"path": "config/nosuch.key"}),  # protection is per file
+            ("Read", {"path": "config/nosuch.key"}),
         ],
         capsys,
     )
-    assert [result["error"]["code"] for result in results] == [
-        "sensitive_path",
-        "sensitive_path",
-        "sensitive_path",
-        "not_found",
-    ]
-    dumped = json.dumps(results)
-    assert SEARCH_KEY not in dumped and FILE_KEY not in dumped
+    assert all(result["ok"] for result in results[:3])
+    assert results[0]["data"]["lines"]  # the inline-key document is readable
+    assert results[1]["data"]["matches"]
+    assert results[2]["data"]["lines"][0]["text"] == FILE_KEY
+    assert results[3]["error"]["code"] == "not_found"  # missing files still fail
 
 
 def test_agent_run_searches_through_the_provider_configured_by_the_cli(

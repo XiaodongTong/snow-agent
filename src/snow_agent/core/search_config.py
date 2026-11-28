@@ -17,9 +17,7 @@ Each provider entry carries exactly one of ``api_key`` (inline) or
 ``api_key_file`` (one plain key string); relative key paths resolve against
 the document's directory. The same rules as ``models.yaml`` apply: keys never
 enter the environment or logs, every write is serialised with an flock and
-lands atomically with owner-only permissions, and the key files plus the
-document itself (once it holds an inline key) are sensitive paths the
-workspace file tools must refuse.
+lands atomically with owner-only permissions.
 
 An entry whose id has no connected provider component
 (:mod:`~snow_agent.core.search_providers`) is kept in the document but never
@@ -78,8 +76,6 @@ class SearchConfig:
     config_path: Path
     #: Configured ids without a connected component; never used for searching.
     unknown_ids: tuple[str, ...] = ()
-    #: Key files of every entry plus the document when it holds an inline key.
-    sensitive_paths: tuple[Path, ...] = ()
 
 
 def resolve_search_config_path(path: str | Path | None = None) -> Path:
@@ -179,22 +175,6 @@ def describe_search_providers(config: SearchConfig) -> list[dict[str, Any]]:
             }
         )
     return out
-
-
-def sensitive_search_paths(path: str | Path | None = None) -> tuple[Path, ...]:
-    """Protected paths of the search configuration; never raises.
-
-    Used when a session starts: a broken configuration must not keep the
-    agent from starting, yet whatever key material it may hold is still
-    protected - an unparsable document protects the document itself.
-    """
-    config_path = resolve_search_config_path(path)
-    if not config_path.is_file():
-        return ()
-    try:
-        return load_search_config(config_path).sensitive_paths
-    except SnowError:
-        return _loose_sensitive_paths(config_path)
 
 
 def save_search_provider(
@@ -369,7 +349,6 @@ def _parse_document(text: str, config_path: Path) -> SearchConfig:
         )
     entries: list[SearchProviderEntry] = []
     unknown: list[str] = []
-    sensitive: list[Path] = []
     seen: set[str] = set()
     for index, item in enumerate(raw):
         entry = _parse_entry(item, index, config_path, seen)
@@ -377,14 +356,12 @@ def _parse_document(text: str, config_path: Path) -> SearchConfig:
             entries.append(entry)
         else:
             unknown.append(entry.id)
-        sensitive.append(entry.api_key_path)
     default = _parse_default(doc, config_path, seen)
     return SearchConfig(
         entries=tuple(entries),
         default_id=default,
         config_path=config_path,
         unknown_ids=tuple(unknown),
-        sensitive_paths=tuple(dict.fromkeys(sensitive)),
     )
 
 
@@ -435,8 +412,8 @@ def _parse_entry(
                 "Set 'api_key' to the provider key, or switch to 'api_key_file'.",
                 provider=provider_id,
             )
-        # Inline keys live inside search.yaml itself: pointing the sensitive
-        # path at the document keeps the workspace tools from reading the key.
+        # Inline keys live inside search.yaml itself: the key path points at
+        # the document so key errors can name the right file.
         return SearchProviderEntry(provider_id, config_path, api_key=key)
     key_file = raw["api_key_file"]
     if not isinstance(key_file, str) or not key_file or _CONTROL_RE.search(key_file):
@@ -485,23 +462,6 @@ def _resolve_key_path(config_path: Path, value: str) -> Path:
     if not path.is_absolute():
         path = path.absolute()
     return path
-
-
-def _loose_sensitive_paths(config_path: Path) -> tuple[Path, ...]:
-    """Protected paths of a document that failed validation."""
-    protected: list[Path] = [config_path]
-    try:
-        doc = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, yaml.YAMLError):
-        return tuple(protected)
-    items = doc.get("providers") if isinstance(doc, dict) else None
-    for item in items if isinstance(items, list) else []:
-        if not isinstance(item, dict):
-            continue
-        key_file = item.get("api_key_file")
-        if isinstance(key_file, str) and key_file and "\x00" not in key_file:
-            protected.append(_resolve_key_path(config_path, key_file))
-    return tuple(dict.fromkeys(protected))
 
 
 @contextmanager
@@ -595,6 +555,5 @@ __all__ = [
     "remove_search_provider",
     "resolve_search_config_path",
     "save_search_provider",
-    "sensitive_search_paths",
     "set_default_search_provider",
 ]

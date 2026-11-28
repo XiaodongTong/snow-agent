@@ -109,7 +109,7 @@ def make_app(
     return tui.AgentTuiApp(
         entries=(first, second),
         entry=first,
-        tools=WorkspaceTools(workspace, sensitive_paths=[first.api_key_path]),
+        tools=WorkspaceTools(workspace),
         workspace=workspace,
         session_factory=lambda entry, tools, thinking=None: sessions[entry.id],
     )

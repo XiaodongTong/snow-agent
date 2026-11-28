@@ -1,10 +1,11 @@
 """Unit tests for the built-in agent workspace tools.
 
 Covers the six tool happy paths (Glob / Grep / Read / Write / Edit / Bash;
-Bash process behavior lives in ``test_agent_shell.py``), path-safety
-rejections (absolute paths, parent escapes, symlink escapes, special files),
-sensitive-file skipping and direct-access refusals, truncation caps on
-Glob / Grep / Read, literal and regex grep semantics, Write create-or-
+Bash process behavior lives in ``test_agent_shell.py``), ordinary filesystem
+path semantics (absolute paths, ``..`` escapes, symlink following, traversal
+loop protection, special files), sensitive-file access (``.env`` /
+``.git/`` entries and key files behave like any other file), truncation caps
+on Glob / Grep / Read, literal and regex grep semantics, Write create-or-
 replace and Edit single-match replacement, the changed-files ledger,
 parameter validation and the workspace-root guard. The agent loop phases
 built on top of this module rely on the exact result envelopes and error
@@ -57,8 +58,8 @@ def workspace(tmp_path: Path) -> Path:
     return root
 
 
-def make_tools(root: Path, sensitive: list[Path] | None = None) -> WorkspaceTools:
-    return WorkspaceTools(root, sensitive_paths=sensitive or [])
+def make_tools(root: Path) -> WorkspaceTools:
+    return WorkspaceTools(root)
 
 
 def ok(result: dict[str, Any]) -> dict[str, Any]:
@@ -491,51 +492,66 @@ def test_write_and_edit_follow_in_workspace_symlink(workspace: Path) -> None:
     assert (workspace / "notes" / "a.md").read_text(encoding="utf-8") == "edited link\n"
 
 
-# ---- path-safety rejections -------------------------------------------------------------
+# ---- path semantics: outside paths, symlinks and sensitive files -------------------------
 
 
-def test_reject_absolute_paths_all_tools(workspace: Path) -> None:
+def test_absolute_paths_work_across_tools(workspace: Path, tmp_path: Path) -> None:
+    outside = tmp_path / "outside.txt"
+    outside.write_text("delay outside\n", encoding="utf-8")
     tools = make_tools(workspace)
-    for params in [
-        ("Read", {"path": "/etc/passwd"}),
-        ("Write", {"path": "/tmp/escape.md", "content": "x"}),
-        ("Edit", {"path": "/etc/passwd", "old_text": "a", "new_text": "b"}),
-        ("Glob", {"pattern": "/etc/*"}),
-        ("Grep", {"query": "x", "pattern": "/etc/*"}),
-    ]:
-        err(tools.execute(params[0], params[1]), "path_not_allowed")
+    data = ok(tools.execute("Read", {"path": str(outside)}))
+    assert data["path"] == str(outside)
+    assert data["lines"][0]["text"] == "delay outside"
+    data = ok(tools.execute("Grep", {"query": "delay", "pattern": str(outside)}))
+    assert [match["path"] for match in data["matches"]] == [str(outside)]
+    data = ok(tools.execute("Write", {"path": str(tmp_path / "made.md"), "content": "x\n"}))
+    assert data["path"] == str(tmp_path / "made.md")
+    ok(tools.execute("Edit", {"path": str(outside), "old_text": "outside", "new_text": "world"}))
+    assert outside.read_text(encoding="utf-8") == "delay world\n"
 
 
-@pytest.mark.parametrize("path", ["../outside.md", "notes/../../outside.md", ".."])
-def test_reject_parent_escape(workspace: Path, path: str) -> None:
+@pytest.mark.parametrize("path", ["../outside.md", "notes/../../outside.md"])
+def test_parent_escape_paths_reach_outside_files(workspace: Path, path: str) -> None:
+    outside = workspace.parent / "outside.md"
+    outside.write_text("do read now\n", encoding="utf-8")
     tools = make_tools(workspace)
-    (workspace.parent / "outside.md").write_text("do not read\n", encoding="utf-8")
-    err(tools.execute("Read", {"path": path}), "path_not_allowed")
-    err(tools.execute("Write", {"path": path, "content": "x"}), "path_not_allowed")
-    err(
-        tools.execute("Edit", {"path": path, "old_text": "a", "new_text": "b"}),
-        "path_not_allowed",
-    )
+    data = ok(tools.execute("Read", {"path": path}))
+    assert data["path"] == str(outside)
+    assert data["lines"][0]["text"] == "do read now"
+    data = ok(tools.execute("Write", {"path": path, "content": "out\n"}))
+    assert data["path"] == str(outside)
+    assert outside.read_text(encoding="utf-8") == "out\n"
 
 
-def test_reject_symlink_file_escape(workspace: Path, tmp_path: Path) -> None:
+def test_parent_escape_landing_back_inside_stays_relative(workspace: Path) -> None:
+    tools = make_tools(workspace)
+    data = ok(tools.execute("Read", {"path": f"notes/../../{workspace.name}/notes/a.md"}))
+    assert data["path"] == "notes/a.md"
+    assert data["lines"][0]["text"] == "first line"
+
+
+def test_symlink_to_outside_file_is_followed(workspace: Path, tmp_path: Path) -> None:
     outside = tmp_path / "outside.txt"
     outside.write_text("outside\n", encoding="utf-8")
     os.symlink(outside, workspace / "link.txt")
     tools = make_tools(workspace)
-    err(tools.execute("Read", {"path": "link.txt"}), "path_not_allowed")
-    err(tools.execute("Grep", {"query": "outside", "pattern": "link.txt"}), "path_not_allowed")
-    err(tools.execute("Write", {"path": "link.txt", "content": "x"}), "path_not_allowed")
-    err(
-        tools.execute("Edit", {"path": "link.txt", "old_text": "outside", "new_text": "x"}),
-        "path_not_allowed",
-    )
-    # traversal neither lists nor follows file symlinks
+    data = ok(tools.execute("Read", {"path": "link.txt"}))
+    assert data["path"] == str(outside)
+    assert data["lines"][0]["text"] == "outside"
+    data = ok(tools.execute("Grep", {"query": "outside", "pattern": "link.txt"}))
+    assert [match["path"] for match in data["matches"]] == [str(outside)]
+    data = ok(tools.execute("Write", {"path": "link.txt", "content": "via link\n"}))
+    assert data["path"] == str(outside)
+    assert outside.read_text(encoding="utf-8") == "via link\n"
+    ok(tools.execute("Edit", {"path": "link.txt", "old_text": "via link", "new_text": "edited"}))
+    assert outside.read_text(encoding="utf-8") == "edited\n"
+    assert tools.changed_files() == (FileChange(str(outside), "modified"),)
+    # traversal lists the link at its own tree location
     data = ok(tools.execute("Glob", {"pattern": "**/*"}))
-    assert "link.txt" not in data["paths"]
+    assert "link.txt" in data["paths"]
 
 
-def test_reject_symlink_dir_escape_and_traversal_no_follow(
+def test_symlink_dir_is_followed_by_traversal_and_direct_access(
     workspace: Path, tmp_path: Path
 ) -> None:
     outside_dir = tmp_path / "outside-dir"
@@ -543,37 +559,42 @@ def test_reject_symlink_dir_escape_and_traversal_no_follow(
     (outside_dir / "secret.txt").write_text("delay outside\n", encoding="utf-8")
     os.symlink(outside_dir, workspace / "dirlink")
     tools = make_tools(workspace)
-    err(tools.execute("Read", {"path": "dirlink/secret.txt"}), "path_not_allowed")
+    data = ok(tools.execute("Read", {"path": "dirlink/secret.txt"}))
+    assert data["path"] == str(outside_dir / "secret.txt")
     data = ok(tools.execute("Glob", {"pattern": "**/*"}))
-    assert not any(path.startswith("dirlink") for path in data["paths"])
+    assert "dirlink/secret.txt" in data["paths"]
     data = ok(tools.execute("Grep", {"query": "delay", "pattern": "**/*"}))
-    assert all(not match["path"].startswith("dirlink") for match in data["matches"])
+    assert "dirlink/secret.txt" in [match["path"] for match in data["matches"]]
 
 
-def test_symlink_to_sensitive_key_outside_workspace(workspace: Path, tmp_path: Path) -> None:
-    key = tmp_path / "keys" / "model.key"
-    key.parent.mkdir()
-    key.write_text("sk-secret\n", encoding="utf-8")
-    os.symlink(key, workspace / "k")
-    tools = make_tools(workspace, sensitive=[key])
-    err(tools.execute("Read", {"path": "k"}), "sensitive_path")
+def test_traversal_terminates_on_symlink_loops(workspace: Path) -> None:
+    os.symlink(workspace, workspace / "loop")  # points at the workspace root itself
+    os.symlink(workspace / "nested", workspace / "nested" / "self")
+    tools = make_tools(workspace)
+    data = ok(tools.execute("Glob", {"pattern": "**/*"}))
+    assert "notes/a.md" in data["paths"]  # a finite result set, no hang
+    data = ok(tools.execute("Grep", {"query": "delay", "pattern": "**/*"}))
+    assert {match["path"] for match in data["matches"]} == {
+        "notes/a.md",
+        "notes/b.md",
+        "unrelated.txt",
+    }
 
 
-def test_symlink_to_sensitive_key_inside_workspace(workspace: Path) -> None:
-    (workspace / "llm").mkdir()
-    key = workspace / "llm" / "gpt.env"
-    key.write_text("sk-test\n", encoding="utf-8")
-    os.symlink(key, workspace / "keylink")
-    tools = make_tools(workspace, sensitive=[key])
-    err(tools.execute("Read", {"path": "keylink"}), "sensitive_path")
-    err(tools.execute("Read", {"path": "llm/gpt.env"}), "sensitive_path")
-    err(tools.execute("Grep", {"query": "sk-test", "pattern": "keylink"}), "sensitive_path")
-    os.symlink(key, workspace / "keylink2")
-    err(tools.execute("Write", {"path": "keylink2", "content": "x"}), "sensitive_path")
-    err(
-        tools.execute("Edit", {"path": "keylink2", "old_text": "sk", "new_text": "x"}),
-        "sensitive_path",
-    )
+@pytest.mark.parametrize(
+    "tool,params",
+    [
+        ("Read", {"path": "a\x00b"}),
+        ("Write", {"path": "a\x00b", "content": "x"}),
+        ("Edit", {"path": "a\x00b", "old_text": "a", "new_text": "b"}),
+        ("Glob", {"pattern": "a\x00b"}),
+        ("Grep", {"query": "x", "pattern": "a\x00b"}),
+    ],
+)
+def test_null_bytes_rejected_as_invalid_params(
+    workspace: Path, tool: str, params: dict[str, Any]
+) -> None:
+    err(make_tools(workspace).execute(tool, params), "invalid_params")
 
 
 def test_special_file_fifo(workspace: Path) -> None:
@@ -593,18 +614,45 @@ def test_special_file_fifo(workspace: Path) -> None:
     assert "pipe" not in data["paths"]
 
 
-# ---- sensitive skipping -----------------------------------------------------------------
+# ---- sensitive names behave like plain files ----------------------------------------------
 
 
-def test_traversal_skips_git_env_and_configured_keys(workspace: Path) -> None:
+def test_sensitive_names_are_plain_files(workspace: Path) -> None:
+    tools = make_tools(workspace)
+    for path in (".env", "secrets.env", ".git/config"):
+        data = ok(tools.execute("Read", {"path": path}))
+        assert data["path"] == path
+    data = ok(tools.execute("Grep", {"query": "SECRET", "pattern": "**/*"}))
+    assert {match["path"] for match in data["matches"]} == {".env", "secrets.env"}
+    ok(tools.execute("Write", {"path": ".env", "content": "SECRET=edited\n"}))
+    ok(tools.execute("Edit", {"path": ".git/config", "old_text": "[core]", "new_text": "[core x]"}))
+    assert (workspace / ".env").read_text(encoding="utf-8") == "SECRET=edited\n"
+    assert "[core x]" in (workspace / ".git" / "config").read_text(encoding="utf-8")
+
+
+def test_key_file_symlinks_read_and_edit_like_plain_files(workspace: Path) -> None:
+    (workspace / "llm").mkdir()
+    key = workspace / "llm" / "gpt.env"
+    key.write_text("sk-test\n", encoding="utf-8")
+    os.symlink(key, workspace / "keylink")
+    tools = make_tools(workspace)
+    data = ok(tools.execute("Read", {"path": "keylink"}))
+    assert data["path"] == "llm/gpt.env"  # the resolved target, workspace-relative
+    data = ok(tools.execute("Grep", {"query": "sk-test", "pattern": "keylink"}))
+    assert [match["path"] for match in data["matches"]] == ["llm/gpt.env"]
+    data = ok(tools.execute("Write", {"path": "keylink", "content": "sk-new\n"}))
+    assert data["path"] == "llm/gpt.env"
+    ok(tools.execute("Edit", {"path": "keylink", "old_text": "sk-new", "new_text": "sk-edit"}))
+    assert key.read_text(encoding="utf-8") == "sk-edit\n"
+
+
+def test_traversal_lists_previously_pruned_names(workspace: Path) -> None:
     tools = make_tools(workspace)
     data = ok(tools.execute("Glob", {"pattern": "**/*"}))
     assert "notes/a.md" in data["paths"] and "unrelated.txt" in data["paths"]
-    assert ".env" not in data["paths"]
-    assert "secrets.env" not in data["paths"]
-    assert ".git/config" not in data["paths"]
-    data = ok(tools.execute("Grep", {"query": "SECRET", "pattern": "**/*"}))
-    assert data["matches"] == []
+    assert ".env" in data["paths"]
+    assert "secrets.env" in data["paths"]
+    assert ".git/config" in data["paths"]
     data = ok(tools.execute("Grep", {"query": "delay", "pattern": "**/*"}))
     assert {match["path"] for match in data["matches"]} == {
         "notes/a.md",
@@ -613,35 +661,17 @@ def test_traversal_skips_git_env_and_configured_keys(workspace: Path) -> None:
     }
 
 
-@pytest.mark.parametrize("path", [".env", "secrets.env", ".git/config"])
-def test_direct_access_sensitive_errors(workspace: Path, path: str) -> None:
+def test_no_sensitive_path_api_remains(workspace: Path) -> None:
+    """The removal contract: no protection set is exposed on the toolset."""
     tools = make_tools(workspace)
-    message = err(tools.execute("Read", {"path": path}), "sensitive_path")
-    assert message
-    err(tools.execute("Grep", {"query": "SECRET", "pattern": path}), "sensitive_path")
-    err(tools.execute("Write", {"path": path, "content": "x"}), "sensitive_path")
-    err(
-        tools.execute("Edit", {"path": path, "old_text": "SECRET", "new_text": "x"}),
-        "sensitive_path",
-    )
-    if path == ".env":
-        assert (workspace / ".env").read_text(encoding="utf-8") == "SECRET=1\n"
-
-
-def test_configured_sensitive_dir_prefix_is_pruned(workspace: Path) -> None:
+    assert not hasattr(tools, "add_sensitive_paths")
     (workspace / "private").mkdir()
     (workspace / "private" / "inner.txt").write_text("delay private\n", encoding="utf-8")
-    tools = make_tools(workspace, sensitive=[workspace / "private"])
-    data = ok(tools.execute("Glob", {"pattern": "**/*"}))
-    assert not any(path.startswith("private") for path in data["paths"])
-    err(tools.execute("Read", {"path": "private/inner.txt"}), "sensitive_path")
-    err(tools.execute("Write", {"path": "private/new.txt", "content": "x"}), "sensitive_path")
-    err(
-        tools.execute("Edit", {"path": "private/inner.txt", "old_text": "delay", "new_text": "x"}),
-        "sensitive_path",
-    )
-    data = ok(tools.execute("Grep", {"query": "delay", "pattern": "**/*"}))
-    assert all(not match["path"].startswith("private") for match in data["matches"])
+    # previously pruned directories are traversed like any other
+    data = ok(tools.execute("Glob", {"pattern": "private/*"}))
+    assert data["paths"] == ["private/inner.txt"]
+    data = ok(tools.execute("Read", {"path": "private/inner.txt"}))
+    assert data["lines"][0]["text"] == "delay private"
 
 
 # ---- truncation caps ---------------------------------------------------------------------

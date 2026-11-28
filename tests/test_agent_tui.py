@@ -1128,7 +1128,7 @@ def test_narrow_terminal_keeps_region_usable(tmp_path: Path) -> None:
     app = tui.AgentTuiApp(
         entries=(first, second),
         entry=first,
-        tools=WorkspaceTools(long_ws, sensitive_paths=[first.api_key_path]),
+        tools=WorkspaceTools(long_ws),
         workspace=long_ws,
         session_factory=lambda entry, tools, thinking=None: FakeTuiSession(first, []),
     )

@@ -30,10 +30,8 @@ thread so a slow daemon cannot freeze the UI. The web tools (WebFetch and
 WebSearch, :mod:`~snow_agent.core.agent_web_tools`) are always present and
 interrupt like Bash: stopping the turn cuts their network calls short.
 
-Sensitive-path protection carries over: skill files are refused when their
-resolved location matches a configured sensitive path (models.yaml, key
-files), companion files must stay inside their skill directory, and
-``.git`` / ``.env``-style names stay invisible inside skill directories.
+Companion files stay inside their skill directory (relative paths only);
+symlinks are followed when reading them.
 """
 
 from __future__ import annotations
@@ -427,7 +425,6 @@ class CapabilityTools:
         self._workspace = workspace
         self._config_dir = config_dir
         self._snow_ops = snow_ops
-        self._sensitive: frozenset[Path] = frozenset()
 
     # ---- session plumbing -------------------------------------------------------
 
@@ -435,13 +432,6 @@ class CapabilityTools:
     def workspace_root(self) -> Path:
         """Resolved absolute workspace path used for project skills and submit."""
         return self._workspace.root
-
-    def add_sensitive_paths(self, paths: Any) -> None:
-        """Extend the refused-resolved set (mirrors WorkspaceTools)."""
-        resolved: dict[Path, None] = dict.fromkeys(self._sensitive)
-        for entry in paths:
-            resolved.setdefault(Path(entry).resolve())
-        self._sensitive = frozenset(resolved)
 
     def schemas(self) -> list[dict]:
         """JSON Schemas of Skill, SkillCreate and Snow (fresh copies)."""
@@ -526,14 +516,12 @@ class CapabilityTools:
             )
         file_param = params.get("file")
         if file_param:
-            self._guard(entry, f"companion:{file_param}")
             return {
                 "name": entry.name,
                 "source": entry.source,
                 "file": file_param,
                 "body": read_skill_file(entry, file_param),
             }
-        self._guard(entry, "skill")
         return {
             "name": entry.name,
             "source": entry.source,
@@ -542,24 +530,6 @@ class CapabilityTools:
             "body": skill_body(entry),
             "files": companion_files(entry),
         }
-
-    def _guard(self, entry: Any, what: str) -> None:
-        """Refuse skills whose files resolve onto configured sensitive paths."""
-        try:
-            if what.startswith("companion:"):
-                resolved = (entry.path.parent / what[len("companion:") :]).resolve()
-            else:
-                resolved = entry.path.resolve()
-        except OSError as err:
-            raise _ToolFailure(
-                "not_found", f"The skill file of {entry.name!r} is unreadable."
-            ) from err
-        if resolved in self._sensitive:
-            raise _ToolFailure(
-                "sensitive_path",
-                f"The requested file of skill {entry.name!r} resolves to a"
-                " protected file and cannot be read.",
-            )
 
     # ---- SkillCreate ----------------------------------------------------------------
 
@@ -703,8 +673,8 @@ class AgentTools:
 
     Owns the single ``schemas`` / ``execute`` / ``changed_files`` /
     ``interrupt`` surface the agent loop consumes, plus the session-start
-    primer. ``root`` and ``add_sensitive_paths`` keep working so callers can
-    treat it like a ``WorkspaceTools``.
+    primer. ``root`` keeps working so callers can treat it like a
+    ``WorkspaceTools``.
     """
 
     def __init__(
@@ -712,10 +682,9 @@ class AgentTools:
         root: Path,
         *,
         config_dir: Path | None = None,
-        sensitive_paths: Any = (),
         snow_ops: SnowOps | None = None,
     ) -> None:
-        self._workspace = WorkspaceTools(root, sensitive_paths=sensitive_paths)
+        self._workspace = WorkspaceTools(root)
         self._capability = CapabilityTools(
             self._workspace, config_dir=config_dir, snow_ops=snow_ops
         )
@@ -740,11 +709,6 @@ class AgentTools:
     def web(self) -> WebTools:
         """The WebFetch / WebSearch tools."""
         return self._web
-
-    def add_sensitive_paths(self, paths: Any) -> None:
-        """Extend the protected set on both halves of the composite."""
-        self._workspace.add_sensitive_paths(paths)
-        self._capability.add_sensitive_paths(paths)
 
     def schemas(self) -> list[dict]:
         """Every tool schema: workspace, capability and web tools (fresh copies)."""
