@@ -418,6 +418,27 @@ snow-agent agent models --config ./llm/models.yaml
 
 只读配置元数据（id、provider、provider_name、protocol、上游 model、reasoning、default 标记、配置路径），不读密钥文件、不访问网络。文本模式每行一个模型并附配置路径；`--json` 输出 `{schema_version, ok, models:[{id, provider, provider_name, protocol, model, reasoning, default}], config_path}`。
 
+### 搜索 provider 配置（agent search）
+
+内置 Agent 的 `WebSearch` 工具经用户自备凭据的搜索服务执行。凭据保存在配置目录的 `search.yaml`（目录遵循 `SNOW_AGENT_CONFIG_DIR`），已接入 Exa 与 Tavily，可同时配置多家；支持的 provider 及其配置状态以 `agent search list` 为准。
+
+```bash
+# 支持的 provider、配置状态与默认标记（离线：不读密钥内容、不访问网络）
+snow-agent agent search list --json
+
+# 添加或更新凭据：密钥经 stdin 传入并内联保存，或引用一个密钥文件（不复制内容）
+printf '%s\n' "$TAVILY_API_KEY" | snow-agent agent search add --provider tavily --api-key-stdin
+snow-agent agent search add --provider exa --api-key-file ./exa.key --json
+
+snow-agent agent search default exa    # 指定默认 provider（须已配置）
+snow-agent agent search remove exa     # 删除凭据条目（被引用的密钥文件不删除）
+```
+
+- `search.yaml` 的 `providers` 下每个条目带 `id` 与恰好一个 `api_key`（内联，文件以 0600 保存）或 `api_key_file`（单行密钥文件的引用，相对路径按配置目录解析）；可选 `default_provider` 指向其中一个 id。密钥不进环境变量、日志与输出，也没有接受它的命令行参数。保存不访问网络，也不向搜索服务验证密钥。
+- 默认 provider：显式 `default_provider` 优先；只配置一家时它自动成为默认；删除默认 provider 后只剩一家时，剩下的那家自动成为默认，否则按配置顺序先使用第一家。
+- id 没有对应已接入组件的条目保留在文件中但不参与搜索，`agent search list` 以 `unrecognized` 列出；这样的条目仍可用 `agent search remove` 清理。
+- `--json` 结果：`list` 为 `{config_path, default_provider, providers:[{id, name, doc_url, configured, default, key_source}], unrecognized:[{id}]}`，`add` 为 `{config_path, default_provider, provider:{…同上…}}`，`default` 为 `{config_path, default_provider}`，`remove` 为 `{config_path, removed, default_provider}`。查看类操作不读取密钥内容，也不访问网络。
+
 ### agent chat：交互式 TUI 对话
 
 ```bash
@@ -433,10 +454,11 @@ snow-agent agent chat --config ./llm/models.yaml --cwd /workspace/repo
 - ctrl+o 切换工具详情：开启后的工具行额外打印输入参数 JSON（参数非法时显示原始片段）与结果摘要（成功可见摘要键 `path`、`change`、`exit_code`、`bytes`、`start_line`，外加 `timed_out` / `truncated` 状态与 `note`，失败可见错误码与错误消息）。参数与结果摘要分别按 4096 UTF-8 字节上限裁剪并标注 `…[truncated]`。详情数据全部取自工具结果信封，展示层不读取工作区文件，敏感路径保护不被绕过。
 - ctrl+t 或 `/view` 切换「只看最终回复」模式：开启后不再打印思考行、工具行及工具前的过渡文本，每轮仅保留用户消息、最终答复、错误块与改动文件清单。它与 ctrl+o 都只作用于开启之后的输出：已打印的行不受影响也无法补显；状态行右侧以 `final-only` / `tool-detail` 标记显示开关状态，切换时各打印一行说明；开关只在本会话内有效，不改变会话历史。错误块（`error[code]: …` 与 `next: …`）在任何过滤模式下都打印。
 - up/down 在多行或换行输入内先移动光标，到首/末行边界才召回本会话输入历史（回到最新时恢复离开前的草稿）；ctrl+r 搜索历史，结果仅回填输入区。输入区随内容增高（1–8 行），到上限后在内部滚动。
-- 斜杠命令：草稿行首输入 `/` 打开候选菜单（最多 5 行；输入过滤、up/down 选择、tab 补全、esc 关闭并保留正文）；`/model`（或 `/model <id>` 直接切换）打开 13 行的可搜索模型选择弹窗（按供应商分组，分隔行不可选，焦点留在查询框即可直接用 `↑`/`↓` 移动高亮并 Enter 确认）；所选模型带 `reasoning_options` 时继续弹出思考强度选择弹窗（高度自适应，最多 8 行选项；选项来自配置里的目录数据，按内置翻译模式表与 `thinking_params` 覆盖映射为对应供应商的参数；选「provider default」则不发送任何思考参数），选中后状态行显示 `thinking: <档位>`；`/connect` 在空闲时打开与首跑向导同一流程的 18 行内联模态供应商配置向导（详见「agent chat 内的 /connect」）；`/clear` 在空闲时重置模型上下文与输入召回，并打印分隔线 `── conversation cleared · model context reset ──`，已打印的对话行保留在终端滚动缓冲中（运行中或排队时要求先用 ctrl+c 停止 / up 撤回）；`/skills` 列出生效 skill（名称、来源、简介与 skipped 诊断），`/skills <name>` 显式触发该 skill；`/help` 与空草稿 `?` 打开同一 16 行帮助弹窗列出当前会话信息、斜杠命令与快捷键。模态弹窗均为键盘操作的限定高度内联弹窗（填充整行宽、无可见滚动条、高度不超过终端）；未知命令就地提示并保留输入，不发送给模型，行首以 `\` 开头可把 `/xxx` 按正文发送。
+- 斜杠命令：草稿行首输入 `/` 打开候选菜单（最多 5 行；输入过滤、up/down 选择、tab 补全、esc 关闭并保留正文）；`/model`（或 `/model <id>` 直接切换）打开 13 行的可搜索模型选择弹窗（按供应商分组，分隔行不可选，焦点留在查询框即可直接用 `↑`/`↓` 移动高亮并 Enter 确认）；所选模型带 `reasoning_options` 时继续弹出思考强度选择弹窗（高度自适应，最多 8 行选项；选项来自配置里的目录数据，按内置翻译模式表与 `thinking_params` 覆盖映射为对应供应商的参数；选「provider default」则不发送任何思考参数），选中后状态行显示 `thinking: <档位>`；`/connect` 在空闲时打开与首跑向导同一流程的 18 行内联模态供应商配置向导（详见「agent chat 内的 /connect」）；`/search` 管理 `WebSearch` 的搜索 provider（列出、`add <id>`、`default <id>`、`remove <id>`，详见「agent chat 内的 /search」）；`/clear` 在空闲时重置模型上下文与输入召回，并打印分隔线 `── conversation cleared · model context reset ──`，已打印的对话行保留在终端滚动缓冲中（运行中或排队时要求先用 ctrl+c 停止 / up 撤回）；`/skills` 列出生效 skill（名称、来源、简介与 skipped 诊断），`/skills <name>` 显式触发该 skill；`/help` 与空草稿 `?` 打开同一 16 行帮助弹窗列出当前会话信息、斜杠命令与快捷键。模态弹窗均为键盘操作的限定高度内联弹窗（填充整行宽、无可见滚动条、高度不超过终端）；未知命令就地提示并保留输入，不发送给模型，行首以 `\` 开头可把 `/xxx` 按正文发送。
 - 已知终端行为：常驻区在屏幕底部收缩时（草稿减行、菜单或弹窗关闭）会留下空白行，直到后续输出或常驻区增长将其顶掉，滚动缓冲中不会遗留内容；终端尺寸变化时应用清空可见屏幕并重绘常驻区，此前打印的对话行仍保留在滚动缓冲中，向上滚动即可看到，应用自身从不清除滚动缓冲。
 - 会话历史在内部以协议中立的部件化格式维护：空闲时经 `/model` 切换模型（同协议或跨协议）均保留当前对话上下文（用户消息、助手回答与工具往来完整保留；thinking/signature 与 `redacted_thinking` 等推理载荷保留在中立历史中，由目标协议按需回放或忽略），不再清空对话。
 - `/connect`：在已配置至少一家供应商的会话内继续添加供应商，打开与首跑向导同一流程的模态向导（目录供应商或自定义端点 → base URL → 遮罩 API key → 拉取模型清单 → Enter 确认保存）。运行中或停止中的轮次会先要求 ctrl+c 结束当前轮（提示保留草稿），与 `/model` 一致。保存把新供应商合并进本会话实际加载的 models.yaml（`--config` 或配置目录解析结果；已有其他供应商、`default_model` 与全部顶层内容原样保留，已有有效 `default_model` 不被改写），随后立即刷新本会话的 `/model` 列表（按供应商分组展示所有已配置供应商，含本次新增；可直接继续 `/connect` 连续添加多家）；当前模型与对话上下文保持不动，直到用户经 `/model` 主动切换。取消（连续两次 ctrl+c）或出错（拉取/保存失败就地报错，可重试或退出）都回到聊天，会话与既有配置不变。密钥只经遮罩输入框进入向导内存草稿，不进入聊天记录、日志或工作区工具可读范围：打开向导即把当前配置文件加入敏感路径保护，保存后新条目的密钥路径（内联密钥即 models.yaml 本身）并入本会话的保护集合。
+- `/search`：在会话内管理 `WebSearch` 的搜索 provider，变更对当前会话立即生效、无需重启（`WebSearch` 每次调用读取当前配置）。`/search` 列出支持的 provider、配置状态与默认标记；`/search add <id>` 打开遮罩输入框录入该 provider 的 API 密钥（内联保存到配置目录的 `search.yaml`）；`/search default <id>` 指定默认；`/search remove <id>` 删除。运行中或停止中的轮次会先要求 ctrl+c 结束当前轮（提示保留草稿），与 `/model`、`/connect` 一致。密钥只经遮罩输入框进入内存与保存线程，不进入聊天记录、终端滚动缓冲与输入历史：打开输入框即把 `search.yaml` 加入敏感路径保护，保存后再把新条目的密钥路径并入。保存失败就地报错并给出恢复步骤。
 - 需要交互终端：`--json`、`--no-input` 或非 TTY 调用返回结构化 `agent_chat_not_interactive` 并指向 `agent run`。缺少可用模型配置时进入首跑引导向导；退出向导（未保存）以退出码 0 结束。
 
 ### agent run：单轮前台执行
@@ -470,7 +492,7 @@ snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna --task 'List 
 
 ### 工具与轮次语义
 
-模型可调用的工具全部限定在 `--cwd` 工作区内，路径一律工作区相对：
+文件工具全部限定在 `--cwd` 工作区内，路径一律工作区相对；web 工具（WebFetch / WebSearch）访问网络，不受工作区路径约束：
 
 | 工具 | 参数 | 行为与限制 |
 | --- | --- | --- |
@@ -480,10 +502,13 @@ snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna --task 'List 
 | `Write` | `path`, `content` | 新建或整体覆盖已有的普通文件；原子写入并保留权限位；内容上限 256 KiB |
 | `Edit` | `path`, `old_text`, `new_text` | 精确替换：`old_text` 须在已有 UTF-8 文本文件中恰好出现一次（0 次报 `old_text_not_found`、多次报 `old_text_not_unique`，失败时文件字节级不变；0 次且文件为 CRLF 行尾时错误说明 Read 会隐藏行尾 `\r`）；成功时原子写入并保留权限位；`old_text`/`new_text` 各上限 256 KiB，可编辑文件上限 8 MiB |
 | `Bash` | `command`, `timeout?` | 以工作区根为 cwd 经 `/bin/bash -c`（无 bash 回退 sh）非交互执行，stdin 关闭、环境变量原样继承，无逐条审批，不受文件工具的路径与敏感文件保护约束（以当前用户权限执行）；`command` ≤ 8192 字符，`timeout` 1–600 秒（默认 120）；结果恒为成功信封，`data` 为 `{exit_code, stdout, stderr, timed_out, truncated, note?}`：非零退出码、超时、输出超限都是数据而非工具错误，`exit_code -N` 表示被信号 N 终止；超时终止整个进程组（SIGTERM，宽限后 SIGKILL）并置 `timed_out: true`；一次调用启动的进程不活过这次调用（`setsid` 脱组者除外）；每流缓冲 256 KiB（头 64 KiB + 尾 192 KiB，中间留标记行），信封序列化预算 60 KiB，裁剪保留头尾 |
+| `WebFetch` | `url` | 读取一个 http(s) URL，不需要凭据：自动跟随重定向（上限 5 次），HTML 转为带标题的可读文本（保留标题层级、列表、表格与可继续抓取的链接；丢弃脚本、样式与导航/页脚/表单等页面框架，按标签或 ARIA role 识别，优先正文区域），纯文本、JSON、XML 与源码按原样返回，未标明类型的正文按内容嗅探。读取上限 2 MiB、返回文本上限 48 KiB，超限截断并带 `truncated` 与 `note`；连接 10s、单次读取 30s、整次调用 60s。失败均为明确错误、不返回空内容：`http_error`（附 `status_code`）、`invalid_url`（非 http(s) 协议、内嵌凭据、格式错误）、`binary_content`、`too_many_redirects`、`timeout`、`unreachable` |
+| `WebSearch` | `query`, `limit?` | 按关键词联网搜索，`limit` 为 1–10（默认 5）。参数与结果形态与 provider 无关：`{query, provider, results:[{title, url, snippet, published_date?}], fell_back, failed}`，`provider` 注明本次实际提供服务的一家。工具始终存在；没有已配置的 provider 时返回 `web_search_unconfigured` 并附可直接照做的配置指引，不影响本轮其他工具 |
 
-- `.git/`、`.env`/`*.env` 与当前配置引用的全部密钥文件（含经 symlink 指向者）对遍历跳过、对直接访问返回 `sensitive_path`；models.yaml 本身仅在有条目使用内联 `api_key` 时列入敏感路径（此时条目的 key 路径即指向该文件），纯 `api_key_file` 配置下保护落在各 key 文件上；symlink 逃逸与绝对路径、`..` 一律拒绝。会话内经 `/connect` 新增供应商时，向导打开即把目标配置文件并入保护集合（先于任何内联密钥写入），保存后再把新条目的密钥路径并入，本会话即刻生效；skill 工具读取内置/全局 skill 文件时同样受该保护集合约束。
+- `.git/`、`.env`/`*.env` 与当前配置引用的全部密钥文件（含经 symlink 指向者）对遍历跳过、对直接访问返回 `sensitive_path`；models.yaml 本身仅在有条目使用内联 `api_key` 时列入敏感路径（此时条目的 key 路径即指向该文件），纯 `api_key_file` 配置下保护落在各 key 文件上；symlink 逃逸与绝对路径、`..` 一律拒绝。会话内经 `/connect` 新增供应商时，向导打开即把目标配置文件并入保护集合（先于任何内联密钥写入），保存后再把新条目的密钥路径并入，本会话即刻生效；skill 工具读取内置/全局 skill 文件时同样受该保护集合约束。搜索凭据遵循同一规则：`search.yaml` 在有条目使用内联 `api_key` 时列入敏感路径，`api_key_file` 时保护各密钥文件，会话启动时纳入；会话内经 `/search add` 新增时输入框打开即保护 `search.yaml`、保存后并入密钥路径。
 - 会话建立时把 skill 摘要清单与能力工具指引（Skill / SkillCreate / Snow 的用法）作为上下文注入每轮请求头部；`/clear` 重建会话时按当时目录重新发现，模型切换保留既有上下文（含该注入）。
-- 工具调用在线程中执行：Snow 等 RPC 类调用不会冻结 TUI 渲染；轮次被取消等所有退出路径都会打断正在运行的命令，被取消的调用不发 `ToolCallFinished`。
+- 工具调用在线程中执行：Snow 等 RPC 类调用不会冻结 TUI 渲染；轮次被取消等所有退出路径都会打断正在运行的命令，并切断进行中的抓取或搜索（含切换过程中对后续 provider 的尝试），被取消的调用不发 `ToolCallFinished`。
+- WebSearch 的 provider 选择：先使用默认 provider，它因服务故障失败时在同一次调用内依次改用其余已配置的 provider（按配置顺序）。服务故障指限流、不可达（含超时）、鉴权失败、额度用尽与服务端错误；搜索结果为空是成功，关键词被 provider 拒绝（`web_search_rejected`）不属于服务故障，两者都不触发切换。发生切换时成功结果带 `fell_back: true`，`failed` 逐项列出此前失败的 provider、失败类别与状态码；全部失败时返回 `web_search_failed`，`error.failures` 逐项给出每个 provider 的失败类别与恢复建议。
 - 轮次没有模型请求次数上限，一轮持续到模型给出最终回复、用户取消或发生错误；单次响应 180s 超时，单条工具结果 64 KiB（超限截断并带 `truncated` 标记）。
 - 轮次事件流为 TUI 与 `agent run` 共同消费的契约：`ThinkingDelta` 是思考增量的纯展示事件，绝不进入 `reply`、协议中立历史与日志；`ToolCallStarted` / `ToolCallFinished` 携带已解析参数（非法参数时为原始片段 `raw_args`）与模型实际收到的结果信封（`result`），TUI 直接用它渲染调用详情，不经工作区回读。
 - 协议路由：`openai` 经官方 `openai` SDK 流式 POST `<base_url>/chat/completions`（请求体 `model` 为配置的模型 id，重试关闭；思考强度由 `core/thinking_mappings.yaml` 内置翻译模式表与 `models.yaml` 的 `thinking_params` 用户覆盖数据化翻译——内置映射覆盖 zhipu/zai 与 deepseek 的 `thinking:{type:enabled|disabled}` + `reasoning_effort`、minimax 的 `thinking:{type:adaptive|disabled}` + `reasoning_effort`、alibaba/qwen 的 `enable_thinking` + `thinking_budget`、kimi/moonshot 的仅 `reasoning_effort` 以及 openrouter/openai 的直通 `passthrough`；未选择且 `gpt-6-luna` 携带工具时保留 `reasoning_effort=none` 兼容行为）；`anthropic` 经官方 `anthropic` SDK（共用 `httpx2` 栈）流式传输 `<base_url>/v1/messages`（自动归一化末尾 `/v1` 避免重复，支持 `headers` 覆盖请求头；思考强度映射为 `thinking` 体参数，预算封顶 16384 以低于 `max_tokens`），`thinking` 块（含 `signature`）与 `redacted_thinking` 块在中立会话历史中原样保留并在 Anthropic 轮次间回放。
@@ -499,6 +524,7 @@ agent 命令组的错误码：
 | `provider_catalog_unavailable` | 引导向导拉不到或校验不过供应商目录，且无缓存（`details` 区分网络失败与文档无效） | 恢复网络后重试；用 `SNOW_AGENT_CATALOG_URL` 指向可达镜像；或手写 models.yaml |
 | `model_not_found` | `--model` id 不存在（区分大小写） | `agent models` 查可用 id |
 | `model_api_key_invalid` | 密钥缺失、空白或含换行 | 修正内联 `api_key` 或密钥文件 |
+| `search_provider_unsupported` / `search_provider_not_configured` / `search_api_key_invalid` / `search_config_invalid` | `agent search` 的 provider id 未接入或未配置、密钥无效、`search.yaml` 不合法 | `agent search list` 查看状态，修正后重试 |
 | `invalid_workspace` | `--cwd` 不是已存在目录 | 指向已存在的工作区目录 |
 | `tool_execution_failed` | 工具调用抛出意外异常，本轮终止（改动文件在 `details.files`） | 重试任务；持续失败则简化任务 |
 | `model_auth_failed` / `model_rate_limited` / `model_request_failed` / `model_stream_interrupted` / `model_request_timeout` | 供应商侧鉴权、限流、请求失败、流中断或超时 | 按 `next_steps` 重试或换模型 |

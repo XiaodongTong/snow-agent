@@ -91,16 +91,22 @@ def launch(
             return 1
     workspace = (Path(cwd) if cwd is not None else Path(os.getcwd())).resolve()
     from ..core.agent_capability_tools import AgentTools
+    from ..core.search_config import sensitive_search_paths
     from ..core.services import ServiceSnowOps
 
     try:
         # Every configured key file is protected for the whole session, so a
         # later model switch cannot expose another entry's key material.
         # Inline provider keys live inside models.yaml itself, so those
-        # entries point at the document and protect it too.
+        # entries point at the document and protect it too. The search
+        # credentials (key files, and search.yaml once it holds a key) join
+        # the same set.
         tools = AgentTools(
             workspace,
-            sensitive_paths=[item.api_key_path for item in config.entries],
+            sensitive_paths=[
+                *(item.api_key_path for item in config.entries),
+                *sensitive_search_paths(),
+            ],
             snow_ops=ServiceSnowOps(),
         )
     except SnowError as err:

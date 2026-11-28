@@ -533,6 +533,8 @@ def test_snow_errors_carry_code_and_next_steps(catalog_env, monkeypatch) -> None
 def test_composite_schemas_and_dispatch(catalog_env) -> None:
     tools = _toolset(catalog_env)
     names = [schema["name"] for schema in tools.schemas()]
+    # The web tools are always present: WebFetch needs no configuration and
+    # WebSearch reports how to configure a provider instead of disappearing.
     assert names == [
         "Glob",
         "Grep",
@@ -543,6 +545,8 @@ def test_composite_schemas_and_dispatch(catalog_env) -> None:
         "Skill",
         "SkillCreate",
         "Snow",
+        "WebFetch",
+        "WebSearch",
     ]
     assert tools.root == catalog_env["workspace"].resolve()
     glob = tools.execute("Glob", {"pattern": "**/*.md"})

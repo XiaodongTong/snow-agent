@@ -2,9 +2,10 @@
 
 Drives one user turn against a selected model: streams the model response
 through a :class:`~snow_agent.core.model_adapter.ModelAdapter`, executes the
-tools the model calls (workspace file tools plus the Skill / SkillCreate /
-Snow capability tools; each call runs on a worker thread so blocking Snow
-RPCs cannot freeze the UI), pairs every tool call id with exactly one
+tools the model calls (the workspace file tools, the Skill / SkillCreate /
+Snow capability tools and the WebFetch / WebSearch web tools; each call runs
+on a worker thread so a blocking Snow RPC or a slow fetch cannot freeze the
+UI), pairs every tool call id with exactly one
 result and keeps requesting the model until it produces a final answer.
 The TUI and ``agent run`` consume the same :class:`AgentSession` turn events.
 
@@ -33,8 +34,9 @@ Guarantees:
   chunks, during each tool execution and between batches, cancelling the
   pending stream-read task before closing the model stream instead of
   draining it. When cancellation wins while a tool is running (a long Bash
-  command), the tool set is interrupted so the command and its process
-  group terminate, the running call is awaited to its bounded return and
+  command, a web fetch or search in flight), the tool set is interrupted so
+  the command and its process group terminate and the network call is cut
+  off, the running call is awaited to its bounded return and
   the turn ends cancelled without a ``ToolCallFinished`` for that call.
   Every exit path that can leave a tool running (cancel, ``GeneratorExit``,
   ``asyncio.CancelledError``, an unexpected exception) interrupts the tool
