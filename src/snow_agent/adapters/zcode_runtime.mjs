@@ -1,6 +1,6 @@
 // Use the installed Desktop libraries for account secrets and project-token refresh.
 // stdout contains paths and model metadata only; credentials stay in private files.
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -531,6 +531,169 @@ function earliestExpiryMs(candidates) {
   return valid.length ? Math.min(...valid) : null;
 }
 
+export function parseLinkedBigModel(raw, zcodeUserId) {
+  if (!raw || typeof raw !== 'string' || !zcodeUserId) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (typeof parsed.userId !== 'string' || parsed.userId !== zcodeUserId) return null;
+    const customerId = typeof parsed.customerId === 'string' ? parsed.customerId.trim() : '';
+    const accessToken = typeof parsed.accessToken === 'string' ? parsed.accessToken.trim() : '';
+    if (!customerId || !accessToken) return null;
+    return { customerId, accessToken };
+  } catch {
+    return null;
+  }
+}
+
+export function resolveAccountMaterial(snapshot, family) {
+  const loginProvider = typeof snapshot?.loginProvider === 'string' && snapshot.loginProvider.trim()
+    ? snapshot.loginProvider.trim()
+    : null;
+  const jwt = typeof snapshot?.jwt === 'string' && snapshot.jwt.trim() ? snapshot.jwt.trim() : null;
+  const sessionRevision = typeof snapshot?.sessionRevision === 'string' && snapshot.sessionRevision.trim()
+    ? snapshot.sessionRevision.trim()
+    : null;
+  if (!loginProvider) {
+    return {
+      status: 'not_logged_in',
+      loginProvider: null,
+      zcodeUserId: '',
+      accountId: '',
+      accessToken: null,
+      fallbackAccessToken: null,
+      jwt,
+      sessionRevision,
+      canAutoLinkBigModel: false,
+    };
+  }
+  let zcodeUserId = '';
+  try {
+    const profile = snapshot?.profileRaw ? JSON.parse(snapshot.profileRaw) : null;
+    zcodeUserId = String(profile?.id || profile?.user_id || '').trim();
+  } catch {
+    zcodeUserId = '';
+  }
+  if (!zcodeUserId) {
+    return {
+      status: 'account_identity_unavailable',
+      loginProvider,
+      zcodeUserId: '',
+      accountId: '',
+      accessToken: null,
+      fallbackAccessToken: null,
+      jwt,
+      sessionRevision,
+      canAutoLinkBigModel: false,
+    };
+  }
+  const directAccessToken = typeof snapshot?.directAccessToken === 'string' && snapshot.directAccessToken.trim()
+    ? snapshot.directAccessToken.trim()
+    : null;
+  const linked = family === 'bigmodel'
+    ? parseLinkedBigModel(snapshot?.linkedBigModelRaw, zcodeUserId)
+    : null;
+  const directMatch = loginProvider === family;
+  const zaiCnMatch = family === 'zai' && loginProvider === 'zai_cn';
+  const canAutoLinkBigModel = family === 'bigmodel'
+    && !directMatch
+    && !linked
+    && (loginProvider === 'zai' || loginProvider === 'zai_cn')
+    && Boolean(jwt);
+  if (!directMatch && !linked && !zaiCnMatch) {
+    return {
+      status: 'family_mismatch',
+      loginProvider,
+      zcodeUserId,
+      accountId: '',
+      accessToken: null,
+      fallbackAccessToken: null,
+      jwt,
+      sessionRevision,
+      canAutoLinkBigModel,
+    };
+  }
+  const accountId = linked?.customerId || zcodeUserId;
+  const accessToken = linked?.accessToken || ((directMatch || zaiCnMatch) ? directAccessToken : null);
+  const fallbackAccessToken = family === 'bigmodel'
+    && directMatch
+    && linked
+    && directAccessToken
+    && directAccessToken !== linked.accessToken
+    ? directAccessToken
+    : null;
+  return {
+    status: 'logged_in',
+    loginProvider,
+    zcodeUserId,
+    accountId,
+    accessToken,
+    fallbackAccessToken,
+    jwt,
+    sessionRevision,
+    canAutoLinkBigModel: false,
+  };
+}
+
+async function loadAccountMaterial(store, family) {
+  const loginProvider = await store.load('oauth:active_provider');
+  if (!loginProvider) {
+    return resolveAccountMaterial({ loginProvider: null }, family);
+  }
+  const safeLoad = key => Promise.resolve(store.load(key)).catch(() => null);
+  const [profileRaw, jwt, directAccessToken, sessionRevision, linkedBigModelRaw] = await Promise.all([
+    safeLoad(`oauth:${loginProvider}:user_info`),
+    safeLoad('zcodejwttoken'),
+    safeLoad(`oauth:${loginProvider}:access_token`),
+    safeLoad('oauth:session_revision'),
+    family === 'bigmodel' ? safeLoad('oauth:linked_bigmodel') : Promise.resolve(null),
+  ]);
+  return resolveAccountMaterial(
+    { loginProvider, profileRaw, jwt, directAccessToken, sessionRevision, linkedBigModelRaw },
+    family,
+  );
+}
+
+export function parseProfileBigModelRefresh(envelope, expectedUserId) {
+  if (!envelope || typeof envelope !== 'object' || envelope.code !== 0) return null;
+  const data = envelope.data;
+  if (!data || typeof data !== 'object') return null;
+  const userId = String(data.user?.user_id ?? '').trim();
+  if (!userId || userId !== expectedUserId) return null;
+  const bigmodel = data.bigmodel;
+  if (!bigmodel || typeof bigmodel !== 'object') return null;
+  const customerId = String(bigmodel.customer_id ?? '').trim();
+  const accessToken = String(bigmodel.access_token ?? '').trim();
+  if (!customerId || !accessToken) return null;
+  return { customerId, accessToken };
+}
+
+async function persistLinkedBigModel(store, { loginProvider, sessionRevision, userId, customerId, accessToken }) {
+  if (typeof store?.updateMany !== 'function') {
+    return { persisted: false, nextSessionRevision: null };
+  }
+  const nextSessionRevision = randomUUID();
+  try {
+    const updated = await store.updateMany(
+      {
+        'oauth:linked_bigmodel': JSON.stringify({ userId, customerId, accessToken }),
+        'oauth:session_revision': nextSessionRevision,
+      },
+      {
+        expected: {
+          'oauth:active_provider': loginProvider,
+          'oauth:session_revision': sessionRevision ?? null,
+        },
+      },
+    );
+    return updated
+      ? { persisted: true, nextSessionRevision }
+      : { persisted: false, nextSessionRevision: null };
+  } catch {
+    return { persisted: false, nextSessionRevision: null };
+  }
+}
+
 async function queryCatalog(resources, appVersion) {
   // Strictly read-only: never creates temp dirs, never writes task config,
   // never launches zcode.cjs, never sends model requests, never prints secrets.
@@ -552,57 +715,47 @@ async function queryCatalog(resources, appVersion) {
     const createStore = await nativeExport(path.join(asar, 'main'), 'createCredentialService');
     const buildHeaders = await nativeExport(path.join(asar, 'host'), 'buildZCodeSourceHeadersFromContext');
     const store = createStore();
-    const login = await store.load('oauth:active_provider');
-    if (!login) {
+    const account = await loadAccountMaterial(store, family);
+    if (account.status === 'not_logged_in') {
       accountStatus = 'not_logged_in';
       startPlan = { status: 'account_unavailable', models: null, reason: 'not_logged_in' };
-    } else if (login !== family) {
+    } else if (account.status === 'family_mismatch') {
       accountStatus = 'family_mismatch';
       startPlan = { status: 'account_unavailable', models: null, reason: 'family_mismatch' };
+    } else if (account.status === 'account_identity_unavailable') {
+      accountStatus = 'account_unavailable';
+      startPlan = { status: 'account_unavailable', models: null, reason: 'account_identity_unavailable' };
     } else {
-      let accountId = '';
-      try {
-        const profileRaw = await store.load(`oauth:${family}:user_info`);
-        const profile = profileRaw ? JSON.parse(profileRaw) : null;
-        accountId = String(profile?.id || profile?.user_id || '');
-      } catch {
-        accountId = '';
-      }
-      if (!accountId) {
-        accountStatus = 'account_unavailable';
-        startPlan = { status: 'account_unavailable', models: null, reason: 'account_identity_unavailable' };
+      accountStatus = 'logged_in';
+      const jwt = account.jwt;
+      const telemetry = await readJsonOptional(path.join(baseDir, '.zcode/v2/telemetry-state.json'));
+      if (!jwt) {
+        startPlan = { status: 'account_unavailable', models: null, reason: 'missing_jwt' };
+      } else if (!telemetry?.deviceMid) {
+        startPlan = { status: 'account_unavailable', models: null, reason: 'missing_telemetry' };
       } else {
-        accountStatus = 'logged_in';
-        const jwt = await store.load('zcodejwttoken');
-        const telemetry = await readJsonOptional(path.join(baseDir, '.zcode/v2/telemetry-state.json'));
-        if (!jwt) {
-          startPlan = { status: 'account_unavailable', models: null, reason: 'missing_jwt' };
-        } else if (!telemetry?.deviceMid) {
-          startPlan = { status: 'account_unavailable', models: null, reason: 'missing_telemetry' };
-        } else {
-          const sourceHeaders = buildHeaders({
-            appVersion,
-            platform: process.platform,
-            arch: process.arch,
-            deviceMid: telemetry.deviceMid,
-            clientLanguage: settings.locale || 'zh-CN',
-            clientTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-          });
-          const request = makeRequest(sourceHeaders);
-          const endpoint = settings.zcodeEndpointOrigin || 'https://zcode.z.ai';
-          try {
-            const envelope = await request(
-              `${endpoint}/api/v1/zcode-plan/billing/balance?app_version=${encodeURIComponent(appVersion)}`,
-              { headers: { Authorization: `Bearer ${jwt}` } },
-            );
-            startPlan = inspectStartPlan(
-              envelope,
-              envelope.data?.server_time ?? Date.now() / 1000,
-              catalog.allNormalizationIds,
-            );
-          } catch {
-            startPlan = { status: 'query_failed', models: null, reason: 'balance_request_failed' };
-          }
+        const sourceHeaders = buildHeaders({
+          appVersion,
+          platform: process.platform,
+          arch: process.arch,
+          deviceMid: telemetry.deviceMid,
+          clientLanguage: settings.locale || 'zh-CN',
+          clientTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        });
+        const request = makeRequest(sourceHeaders);
+        const endpoint = settings.zcodeEndpointOrigin || 'https://zcode.z.ai';
+        try {
+          const envelope = await request(
+            `${endpoint}/api/v1/zcode-plan/billing/balance?app_version=${encodeURIComponent(appVersion)}`,
+            { headers: { Authorization: `Bearer ${jwt}` } },
+          );
+          startPlan = inspectStartPlan(
+            envelope,
+            envelope.data?.server_time ?? Date.now() / 1000,
+            catalog.allNormalizationIds,
+          );
+        } catch {
+          startPlan = { status: 'query_failed', models: null, reason: 'balance_request_failed' };
         }
       }
     }
@@ -646,17 +799,17 @@ async function prepareTask(resources, directory, pinnedFile, appVersion, request
     const builtin = loaded.builtin;
     const personal = (await readJsonOptional(path.join(baseDir, '.zcode/v2/provider_config.json'))) ?? {};
     const family = normalizeFamily(settings.providerFamilyDomain);
-    const login = await store.load('oauth:active_provider');
-    if (login !== family) {
+    const account = await loadAccountMaterial(store, family);
+    if (account.status === 'not_logged_in') {
       throw new SafeError('not_logged_in', 'The selected ZCode account family is not logged in.');
     }
-    const profileRaw = await store.load(`oauth:${family}:user_info`);
-    const profile = profileRaw ? JSON.parse(profileRaw) : null;
-    const accountId = String(profile?.id || profile?.user_id || '');
-    if (!accountId) {
+    if (account.status === 'account_identity_unavailable') {
       throw new SafeError('account_identity_unavailable', 'The ZCode account identity is unavailable.');
     }
-    const jwt = await store.load('zcodejwttoken');
+    if (account.status === 'family_mismatch' && !account.canAutoLinkBigModel) {
+      throw new SafeError('not_logged_in', 'The selected ZCode account family is not logged in.');
+    }
+    const jwt = account.jwt;
     const telemetry = await readJsonOptional(path.join(baseDir, '.zcode/v2/telemetry-state.json'));
     if (!telemetry?.deviceMid) {
       throw new SafeError('account_unavailable', 'The ZCode device telemetry state is unavailable.');
@@ -682,6 +835,73 @@ async function prepareTask(resources, directory, pinnedFile, appVersion, request
       }
       return response;
     };
+    const endpoint = settings.zcodeEndpointOrigin || 'https://zcode.z.ai';
+    let profileRefreshed = false;
+    const refreshBigModelAccess = async () => {
+      if (profileRefreshed || family !== 'bigmodel' || !jwt) return false;
+      profileRefreshed = true;
+      try {
+        const envelope = await request(
+          `${endpoint}/api/v1/oauth/profile`,
+          { headers: { Authorization: `Bearer ${jwt}` } },
+        );
+        const refreshed = parseProfileBigModelRefresh(envelope, account.zcodeUserId);
+        if (!refreshed) return false;
+        const persisted = await persistLinkedBigModel(store, {
+          loginProvider: account.loginProvider,
+          sessionRevision: account.sessionRevision,
+          userId: account.zcodeUserId,
+          customerId: refreshed.customerId,
+          accessToken: refreshed.accessToken,
+        });
+        account.accountId = refreshed.customerId;
+        account.accessToken = refreshed.accessToken;
+        if (persisted.nextSessionRevision) {
+          account.sessionRevision = persisted.nextSessionRevision;
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    if (account.status === 'family_mismatch' && account.canAutoLinkBigModel) {
+      if (await refreshBigModelAccess()) {
+        account.status = 'logged_in';
+      } else {
+        throw new SafeError('not_logged_in', 'The selected ZCode account family is not logged in.');
+      }
+    }
+    const origin = family === 'bigmodel' ? 'https://bigmodel.cn' : 'https://chat.z.ai';
+    const resolveProjectAccessToken = async ({ team = null, throwOnFailure = false } = {}) => {
+      const tryOnce = async (loginToken, acctId) => {
+        if (!loginToken || !acctId) return { ok: false, error: null, material: null };
+        const client = new Client({ locationStore: store, request });
+        try {
+          const material = await client.resolve({
+            origin,
+            family,
+            loginToken,
+            accountId: acctId,
+            ...(team ? { team } : {}),
+          });
+          return { ok: Boolean(material?.token), error: null, material };
+        } catch (error) {
+          return { ok: false, error, material: null };
+        }
+      };
+      let attempt = await tryOnce(account.accessToken, account.accountId);
+      if (attempt.ok) return attempt.material;
+      if (await refreshBigModelAccess()) {
+        attempt = await tryOnce(account.accessToken, account.accountId);
+        if (attempt.ok) return attempt.material;
+      }
+      if (account.fallbackAccessToken) {
+        const fallback = await tryOnce(account.fallbackAccessToken, account.zcodeUserId);
+        if (fallback.ok) return fallback.material;
+      }
+      if (throwOnFailure && attempt.error) throw attempt.error;
+      return null;
+    };
     let pinned;
     try { pinned = JSON.parse(await fs.readFile(pinnedFile, 'utf8')); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
@@ -691,7 +911,6 @@ async function prepareTask(resources, directory, pinnedFile, appVersion, request
     const defaultSelection = personal?.config?.defaultModelSelection;
     const catalog = extractBuiltinCatalog(builtin, family);
     const connection = resolveConnection(settings, family);
-    const origin = family === 'bigmodel' ? 'https://bigmodel.cn' : 'https://chat.z.ai';
     let selection;
     let key;
     // The headless CLI enforces client request signing on z.ai endpoints, and
@@ -710,7 +929,6 @@ async function prepareTask(resources, directory, pinnedFile, appVersion, request
     const requested = !pinned && typeof requestedModel === 'string' && requestedModel.trim()
       ? requestedModel.trim()
       : null;
-    const endpoint = settings.zcodeEndpointOrigin || 'https://zcode.z.ai';
     if (!pinned || pinned.plan === 'start-plan') {
       let inspection;
       try {
@@ -751,16 +969,9 @@ async function prepareTask(resources, directory, pinnedFile, appVersion, request
           ? requestedChoice.model
           : chooseStartPlanModel(liveStartModels, pinned?.model ?? null);
         if (model) {
-          let signing = null;
-          const loginToken = await store.load(`oauth:${family}:access_token`);
-          const client = new Client({ locationStore: store, request });
-          try {
-            signing = await client.resolve({ origin, family, loginToken, accountId });
-          } catch { signing = null; }
+          let signing = await resolveProjectAccessToken({ team: null, throwOnFailure: false });
           if (!signing?.token && connection.team) {
-            try {
-              signing = await client.resolve({ origin, family, loginToken, accountId, team: connection.team });
-            } catch { signing = null; }
+            signing = await resolveProjectAccessToken({ team: connection.team, throwOnFailure: false });
           }
           // Without a signing credential the CLI rejects the generated
           // configuration before any request; leave the round to the
@@ -841,13 +1052,9 @@ async function prepareTask(resources, directory, pinnedFile, appVersion, request
           `No compliant ${plan} model is available. Native models: ${codingModels.join(', ')}. Snow will not start a denied model.`,
         );
       }
-      const client = new Client({ locationStore: store, request });
-      const material = await client.resolve({
-        origin,
-        family,
-        loginToken: await store.load(`oauth:${family}:access_token`),
-        accountId,
-        ...(plan === 'team-coding-plan' ? { team: connection.team } : {}),
+      const material = await resolveProjectAccessToken({
+        team: plan === 'team-coding-plan' ? connection.team : null,
+        throwOnFailure: true,
       });
       if (!material?.token) {
         throw new SafeError(
