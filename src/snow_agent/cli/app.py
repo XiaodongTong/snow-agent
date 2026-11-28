@@ -20,6 +20,13 @@ from ..core.errors import SnowError
 from ..core.model_selection import list_model_label
 from ..core.models import ExecutionRequest, ExecutionResult, interrupted_result
 from ..core.util import parse_duration
+from .agent_search import (
+    _cmd_agent_search_add,
+    _cmd_agent_search_default,
+    _cmd_agent_search_list,
+    _cmd_agent_search_remove,
+)
+from .agent_search import read_secret_stdin as _read_secret_stdin
 from .parser import ParsedInvocation, parse_invocation
 from .render import (
     emit_json,
@@ -1167,22 +1174,6 @@ def _forwardable_stdin() -> bytes:
         return b""
 
 
-def _read_secret_stdin() -> str | None:
-    """Read a piped secret from stdin; returns ``None`` when stdin is a TTY or unavailable."""
-    try:
-        if sys.stdin is None or sys.stdin.isatty():
-            return None
-        buf = getattr(sys.stdin, "buffer", None)
-        if buf is not None:
-            raw = buf.read()
-            if isinstance(raw, (bytes, bytearray)):
-                return bytes(raw).decode("utf-8")
-        text = sys.stdin.read()
-        return text if isinstance(text, str) else None
-    except (OSError, ValueError, AttributeError, UnicodeDecodeError):
-        return None
-
-
 def _stdout_is_tty() -> bool:
     """Whether stdout is an interactive terminal; unavailable stdout is not."""
     try:
@@ -1256,6 +1247,10 @@ _HANDLERS = {
     ("agent", "providers"): _cmd_agent_providers,
     ("agent", "setup"): _cmd_agent_setup,
     ("agent", "models"): _cmd_agent_models,
+    ("agent", "search", "list"): _cmd_agent_search_list,
+    ("agent", "search", "add"): _cmd_agent_search_add,
+    ("agent", "search", "default"): _cmd_agent_search_default,
+    ("agent", "search", "remove"): _cmd_agent_search_remove,
     ("agent", "chat"): _cmd_agent_chat,
     ("agent", "run"): _cmd_agent_run,
 }

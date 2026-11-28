@@ -705,12 +705,13 @@ def test_agent_capability_json_status_available(capsys) -> None:
 def test_agent_help_examples_are_executable(
     tmp_path: Path, snow_config: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
-    """Every shown example parses and fails only on missing config, never help.
+    """Every shown example parses and stops only on a business outcome, never on help.
 
     The working directory is moved to an empty tmp dir so relative example
     paths (./llm/models.yaml) never resolve to a real configuration or key
     file: every example then stops at a business error before any model
-    request could start.
+    request could start. The one exception is ``agent search list``: an
+    offline listing is complete without any configuration, so it succeeds.
     """
     from snow_agent.core.capabilities import find_command
 
@@ -737,12 +738,20 @@ def test_agent_help_examples_are_executable(
         "invalid_task_input",
         "invalid_workspace",
         "agent_chat_not_interactive",
+        "search_provider_unsupported",
+        "search_provider_not_configured",
+        "search_api_key_invalid",
     }
+    succeeds_offline = {("agent", "search", "list")}
     checked = 0
     for path in (
         ("agent", "providers"),
         ("agent", "setup"),
         ("agent", "models"),
+        ("agent", "search", "list"),
+        ("agent", "search", "add"),
+        ("agent", "search", "default"),
+        ("agent", "search", "remove"),
         ("agent", "chat"),
         ("agent", "run"),
     ):
@@ -757,6 +766,9 @@ def test_agent_help_examples_are_executable(
                 None,
             )
             assert hit is None, f"example {example!r} produced {hit}"
+            if path in succeeds_offline:
+                assert code == 0, combined
+                continue
             assert code == 1
             assert any(
                 f"error[{word}]" in combined or f'"code": "{word}"' in combined

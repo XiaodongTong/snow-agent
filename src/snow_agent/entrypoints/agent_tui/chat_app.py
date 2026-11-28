@@ -42,6 +42,15 @@ from .provider_setup import (
     _default_model_lister,
     _default_provider_saver,
 )
+from .search_setup import (
+    SearchKeyScreen,
+    _default_search_adder,
+    _default_search_default_setter,
+    _default_search_lister,
+    _default_search_remover,
+    format_search_listing,
+    parse_search_command,
+)
 from .session import ChatSession
 from .setup_hosts import ProviderSetupScreen
 from .terminal import EofAwareLinuxInlineDriver
@@ -190,6 +199,10 @@ class AgentTuiApp(App[None]):
         catalog_loader: Callable[[], Any] = _default_catalog_loader,
         model_lister: Callable[..., Any] = _default_model_lister,
         provider_saver: Callable[..., Any] = _default_provider_saver,
+        search_lister: Callable[[], dict[str, Any]] = _default_search_lister,
+        search_adder: Callable[[str, str], dict[str, Any]] = _default_search_adder,
+        search_default_setter: Callable[[str], dict[str, Any]] = _default_search_default_setter,
+        search_remover: Callable[[str], dict[str, Any]] = _default_search_remover,
     ) -> None:
         super().__init__()
         self._entries = tuple(entries)
@@ -202,6 +215,10 @@ class AgentTuiApp(App[None]):
         self._catalog_loader = catalog_loader
         self._model_lister = model_lister
         self._provider_saver = provider_saver
+        self._search_lister = search_lister
+        self._search_adder = search_adder
+        self._search_default_setter = search_default_setter
+        self._search_remover = search_remover
         self._status_widget = Static("", id="status", markup=False)
         self._status_model_widget = Static("", id="status-model", markup=False)
         self._queue_view = Static("", id="queue-view", markup=False)
@@ -812,6 +829,156 @@ class AgentTuiApp(App[None]):
                 " switch."
             )
         self._writer.post_line(note, "note")
+
+    # ---- /search: the WebSearch providers --------------------------------------
+
+    def _command_search(self, argument: str) -> None:
+        """/search [add|default|remove ID]: list, add, choose and remove search providers."""
+        if self.turn_running:
+            self._writer.post_line(
+                "Finish or cancel the current turn before changing search providers.",
+                "note",
+            )
+            return
+        self._input.set_draft("")
+        operation, provider_id = parse_search_command(argument)
+        if operation == "list":
+            self._search_list()
+        elif operation == "unknown":
+            unknown = argument.split()[0]
+            self._writer.post_line(
+                f"/search: unknown operation {unknown!r}; use /search,"
+                " /search add ID, /search default ID or /search remove ID.",
+                "error",
+            )
+        elif provider_id is None:
+            self._writer.post_line(
+                f"/search {operation}: name a provider id; /search lists them.", "error"
+            )
+        elif operation == "add":
+            self._search_add(provider_id)
+        elif operation == "default":
+            self._search_set_default(provider_id)
+        else:
+            self._search_remove(provider_id)
+
+    def _search_list(self) -> None:
+        try:
+            result = self._search_lister()
+        except SnowError as err:
+            self._writer.post_line(self._search_error_text(err), "error")
+            return
+        self._writer.post_line(format_search_listing(result), "note")
+
+    def _search_add(self, provider_id: str) -> None:
+        """/search add ID: read the key in the masked modal, then save it off the UI thread.
+
+        The config file is protected before the modal opens: saving writes
+        the key inline into search.yaml, and the running session must never
+        expose that file to the file tools.
+        """
+        from ...core.search_config import resolve_search_config_path
+        from ...core.search_providers import SEARCH_PROVIDERS
+
+        provider = SEARCH_PROVIDERS.get(provider_id)
+        if provider is None:
+            self._writer.post_line(
+                f"/search add: no search provider {provider_id!r}; supported:"
+                f" {', '.join(SEARCH_PROVIDERS)}.",
+                "error",
+            )
+            return
+        self._protect_search_paths([resolve_search_config_path()])
+        self.push_screen(
+            SearchKeyScreen(
+                provider_id=provider.id,
+                provider_name=provider.name,
+                key_url=provider.key_url,
+                cancel_exit_window=self.cancel_exit_window,
+            ),
+            self._search_key_entered(provider.id),
+        )
+
+    def _search_key_entered(self, provider_id: str) -> Callable[[str | None], None]:
+        """The modal callback: save a typed key; nothing happens on cancel."""
+        def _save(key: str | None) -> None:
+            self._input.focus()
+            if not key:
+                return
+
+            def job() -> None:
+                try:
+                    result = self._search_adder(provider_id, key)
+                except SnowError as err:
+                    self.call_from_thread(self._search_failed, err)
+                except Exception:  # noqa: BLE001 - the chat must survive a failed save
+                    self.call_from_thread(
+                        self._search_failed,
+                        SnowError(
+                            "search_config_invalid",
+                            "Saving the search provider failed unexpectedly.",
+                            next_steps=("Retry, or run 'snow-agent agent search add'.",),
+                        ),
+                    )
+                else:
+                    self.call_from_thread(self._search_saved, result)
+
+            self.run_worker(job, thread=True, exclusive=True, group="search-save")
+
+        return _save
+
+    def _search_saved(self, result: dict[str, Any]) -> None:
+        """A credential was saved: protect its files and note it takes effect now."""
+        from ...core.search_config import sensitive_search_paths
+
+        self._protect_search_paths(list(sensitive_search_paths()))
+        provider = result["provider"]
+        default_note = (
+            "; it is the default" if result.get("default_provider") == provider["id"] else ""
+        )
+        self._writer.post_line(
+            f"Saved the {provider['name']} search credential{default_note};"
+            " WebSearch uses it from now on.",
+            "note",
+        )
+
+    def _search_failed(self, err: SnowError) -> None:
+        self._writer.post_line(self._search_error_text(err, "/search add"), "error")
+
+    def _search_set_default(self, provider_id: str) -> None:
+        try:
+            result = self._search_default_setter(provider_id)
+        except SnowError as err:
+            self._writer.post_line(self._search_error_text(err, "/search default"), "error")
+            return
+        self._writer.post_line(
+            f"Default search provider: {result['default_provider']}.", "note"
+        )
+
+    def _search_remove(self, provider_id: str) -> None:
+        try:
+            result = self._search_remover(provider_id)
+        except SnowError as err:
+            self._writer.post_line(self._search_error_text(err, "/search remove"), "error")
+            return
+        default = result.get("default_provider")
+        tail = (
+            f"; the default is now {default}"
+            if default
+            else "; no search provider is configured"
+        )
+        self._writer.post_line(f"Removed search provider {result['removed']!r}{tail}.", "note")
+
+    def _search_error_text(self, err: SnowError, command: str = "/search") -> str:
+        steps = " ".join(err.next_steps or ())
+        text = f"{command}: error[{err.code}]: {err.message}"
+        return f"{text}\n  next: {steps}" if steps else text
+
+    def _protect_search_paths(self, paths: list[Path]) -> None:
+        """Add search credential files to the session's sensitive-path set."""
+        adder = getattr(self._tools, "add_sensitive_paths", None)
+        if callable(adder):
+            adder(paths)
 
     def _switch_entry(self, entry: Any, thinking: Any) -> None:
         """Apply a confirmed model selection to the current conversation."""

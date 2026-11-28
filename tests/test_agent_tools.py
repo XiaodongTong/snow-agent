@@ -889,7 +889,7 @@ def test_logging_records_metadata_only(workspace: Path, caplog: pytest.LogCaptur
 
 
 def test_composite_changed_files_and_interrupt(tmp_path: Path) -> None:
-    """AgentTools exposes the six workspace tools and merges change ledgers."""
+    """AgentTools exposes the workspace, capability and web tools with one ledger."""
     from snow_agent.core.agent_capability_tools import AgentTools
 
     root = tmp_path / "ws"
@@ -907,6 +907,8 @@ def test_composite_changed_files_and_interrupt(tmp_path: Path) -> None:
         "Skill",
         "SkillCreate",
         "Snow",
+        "WebFetch",
+        "WebSearch",
     ]
     ok(tools.execute("Write", {"path": "existing.md", "content": "rewritten\n"}))
     ok(tools.execute("Write", {"path": "fresh.md", "content": "x"}))
@@ -914,7 +916,7 @@ def test_composite_changed_files_and_interrupt(tmp_path: Path) -> None:
         FileChange("existing.md", "modified"),
         FileChange("fresh.md", "created"),
     )
-    tools.interrupt()  # idle: a no-op through both halves of the composite
+    tools.interrupt()  # idle: a no-op through every tool set of the composite
     assert tools.workspace.changed_files() == tools.changed_files()
 
 

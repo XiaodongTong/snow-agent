@@ -22,7 +22,8 @@ optional companion files (`references/`, `scripts/`, `examples/`).
   Default to `project` unless the user asks for a personal, cross-project
   skill.
 - Skills instruct, they do not grant new tools: only describe workflows the
-  current tools (Glob/Grep/Read/Write/Edit/Bash, Skill, SkillCreate, Snow) can carry out.
+  current tools (Glob/Grep/Read/Write/Edit/Bash, WebFetch/WebSearch, Skill,
+  SkillCreate, Snow) can carry out.
 
 ## 2. Write SKILL.md with SkillCreate
 

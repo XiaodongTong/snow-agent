@@ -1,0 +1,429 @@
+"""``/search`` in the chat: list, add, default and remove the WebSearch providers.
+
+Drives the real chat App with pilot. The app runs on the real composite
+tool set, so the same session can be asked to search right after ``/search
+add`` and its file tools can be pointed at the stored credential. The
+provider endpoint is routed to the loopback server in ``tests/_web_harness.py``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any
+
+import pytest
+from textual.widgets import Input, Static
+
+from _agent_tui_harness import (
+    FakeTuiSession,
+    WaitBrief,
+    make_entries,
+    screen_query,
+    transcript,
+    transcript_lines,
+    type_text,
+    wait_until,
+)
+from _web_harness import LocalWeb
+from snow_agent.core.agent_capability_tools import AgentTools
+from snow_agent.core.agent_loop import TurnFinished
+from snow_agent.core.search_config import resolve_search_config_path
+from snow_agent.core.search_providers import SEARCH_PROVIDERS
+from snow_agent.entrypoints import tui
+
+TAVILY_KEY = "tvly-TUI-KEY-MARKER-a1b2c3"
+EXA_KEY = "exa-TUI-KEY-MARKER-d4e5f6"
+
+
+@pytest.fixture(autouse=True)
+def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The configuration directory lives inside the workspace, so the file
+    tools could reach the stored credential by relative path."""
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_dir))
+    for var in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    return config_dir
+
+
+def make_app(tmp_path: Path, sessions: dict[str, FakeTuiSession], **collaborators: Any) -> tuple:
+    """The chat app over the real composite tools, rooted at ``tmp_path``."""
+    workspace = tmp_path
+    tools = AgentTools(workspace)
+    first, _second = make_entries(tmp_path)
+
+    def factory(entry: Any, tools: Any, thinking: Any = None) -> FakeTuiSession:
+        return sessions.setdefault(entry.id, FakeTuiSession(entry, []))
+
+    app = tui.AgentTuiApp(
+        entries=(first,),
+        entry=first,
+        tools=tools,
+        workspace=workspace,
+        session_factory=factory,
+        config_path=tmp_path / "models.yaml",
+        **collaborators,
+    )
+    return app, tools
+
+
+async def run_command(app: Any, pilot: Any, text: str) -> None:
+    app._input.text = text
+    await pilot.pause()
+    await pilot.press("enter")
+    await pilot.pause()
+
+
+def key_input(app: Any) -> Input:
+    """The masked key entry of the open modal."""
+    return app.screen.query_one("#search-key-input", Input)
+
+
+async def add_key(pilot: Any, app: Any, key: str) -> None:
+    """Type the key into the masked modal and confirm."""
+    await wait_until(lambda: key_input(app).has_focus, pilot)
+    await type_text(pilot, key)
+    await pilot.press("enter")
+
+
+def test_search_lists_providers_and_how_to_use_the_command(tmp_path: Path) -> None:
+    app, _tools = make_app(tmp_path, {})
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            await run_command(app, pilot, "/search")
+            await wait_until(lambda: "search providers" in transcript(app), pilot)
+            lines = transcript_lines(app)
+            assert any("exa" in line and "not configured" in line for line in lines)
+            assert any("tavily" in line and "not configured" in line for line in lines)
+            assert any(line.strip() == "default: (none configured)" for line in lines)
+            assert any("/search add ID" in line for line in lines)
+            assert app._input.text == ""  # the command itself does not stay in the draft
+
+    asyncio.run(scenario())
+
+
+def test_search_add_reads_the_key_behind_a_mask_and_never_prints_it(tmp_path: Path) -> None:
+    app, tools = make_app(tmp_path, {})
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            await run_command(app, pilot, "/search add tavily")
+            await wait_until(lambda: bool(screen_query(app, "#search-key-input")), pilot)
+            assert key_input(app).password is True  # typed characters are masked
+            assert "app.tavily.com" not in transcript(app)  # the key hint stays in the modal
+
+            await add_key(pilot, app, TAVILY_KEY)
+            await wait_until(lambda: "Saved the Tavily search credential" in transcript(app), pilot)
+            assert len(app.screen_stack) == 1  # the modal closed
+            text = transcript(app)
+            # The note wraps at the terminal width; compare it without whitespace.
+            unwrapped = "".join(text.split())
+            assert "SavedtheTavilysearchcredential;itisthedefault;WebSearchusesitfromnowon." in (
+                unwrapped
+            )
+            assert TAVILY_KEY not in text  # never in the transcript (the scrollback)
+            assert TAVILY_KEY not in app._input.text
+            assert TAVILY_KEY not in "".join(app._input.draft_history)
+
+            stored = resolve_search_config_path().read_text(encoding="utf-8")
+            assert TAVILY_KEY in stored and "default_provider: tavily" in stored
+
+            # The protection applies at once: the file tools cannot read it back.
+            refused = tools.execute("Read", {"path": "config/search.yaml"})
+            assert refused["error"]["code"] == "sensitive_path"
+            assert TAVILY_KEY not in str(refused)
+
+    asyncio.run(scenario())
+
+
+def test_search_add_protects_the_config_file_before_the_key_is_typed(tmp_path: Path) -> None:
+    """Opening the modal is enough: the file is sensitive from then on."""
+    app, tools = make_app(tmp_path, {})
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            assert tools.execute("Read", {"path": "config/search.yaml"})["error"]["code"] == (
+                "not_found"
+            )
+            await run_command(app, pilot, "/search add exa")
+            await wait_until(lambda: bool(screen_query(app, "#search-key-input")), pilot)
+            assert tools.execute("Read", {"path": "config/search.yaml"})["error"]["code"] == (
+                "sensitive_path"
+            )
+            await pilot.press("escape")
+            await pilot.pause()
+            assert len(app.screen_stack) == 1
+            assert not resolve_search_config_path().exists()  # nothing was saved
+            assert "exa" not in "".join(app._input.draft_history)
+
+    asyncio.run(scenario())
+
+
+def test_search_add_requires_a_key_and_can_be_cancelled(tmp_path: Path) -> None:
+    app, _tools = make_app(tmp_path, {})
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            await run_command(app, pilot, "/search add exa")
+            await wait_until(lambda: bool(screen_query(app, "#search-key-input")), pilot)
+            await pilot.press("enter")  # empty key: stays on the modal and says why
+            await pilot.pause()
+            assert len(app.screen_stack) == 2
+            status = app.screen.query_one("#search-key-status", Static)
+            assert "enter the API key" in str(status.content)
+            await type_text(pilot, EXA_KEY)
+            await pilot.press("escape")
+            await pilot.pause()
+            assert len(app.screen_stack) == 1
+            assert not resolve_search_config_path().exists()
+            assert EXA_KEY not in transcript(app)
+
+    asyncio.run(scenario())
+
+
+def test_search_reports_unknown_operations_and_providers(tmp_path: Path) -> None:
+    app, _tools = make_app(tmp_path, {})
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            for command, expected in (
+                ("/search bogus tavily", "unknown operation 'bogus'"),
+                ("/search add", "name a provider id"),
+                ("/search add nosuch", "no search provider 'nosuch'"),
+                ("/search default exa", "error[search_provider_not_configured]"),
+                ("/search remove exa", "error[search_provider_not_configured]"),
+            ):
+                await run_command(app, pilot, command)
+                await wait_until(lambda expected=expected: expected in transcript(app), pilot)
+            assert len(app.screen_stack) == 1  # no modal opened for any of them
+            lines = transcript_lines(app)
+            assert any("supported: exa, tavily" in line for line in lines)
+
+    asyncio.run(scenario())
+
+
+def test_search_full_loop_adds_both_sets_the_default_and_removes(tmp_path: Path) -> None:
+    app, _tools = make_app(tmp_path, {})
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            await run_command(app, pilot, "/search add tavily")
+            await wait_until(lambda: bool(screen_query(app, "#search-key-input")), pilot)
+            await add_key(pilot, app, TAVILY_KEY)
+            await wait_until(lambda: "Saved the Tavily" in transcript(app), pilot)
+
+            await run_command(app, pilot, "/search add exa")
+            await wait_until(lambda: bool(screen_query(app, "#search-key-input")), pilot)
+            await add_key(pilot, app, EXA_KEY)
+            await wait_until(lambda: "Saved the Exa" in transcript(app), pilot)
+            assert "Saved the Exa search credential; WebSearch uses it from now on." in transcript(
+                app
+            )  # exa is not the default, so the note does not say so
+
+            await run_command(app, pilot, "/search")
+            await wait_until(lambda: "default: tavily" in transcript(app), pilot)
+            lines = transcript_lines(app)
+            assert [line.strip() for line in lines if "configured" in line][-2:] == [
+                "exa       Exa       configured",
+                "tavily    Tavily    configured  [default]",
+            ]
+
+            await run_command(app, pilot, "/search default exa")
+            await wait_until(lambda: "Default search provider: exa" in transcript(app), pilot)
+
+            await run_command(app, pilot, "/search remove exa")
+            removed = "Removed search provider 'exa'; the default is now tavily"
+            await wait_until(lambda: removed in transcript(app), pilot)
+            assert "default_provider: tavily" in resolve_search_config_path().read_text(
+                encoding="utf-8"
+            )
+            assert EXA_KEY not in transcript(app) and TAVILY_KEY not in transcript(app)
+
+    asyncio.run(scenario())
+
+
+def test_search_refused_while_a_turn_is_running_keeps_the_draft(tmp_path: Path) -> None:
+    sessions: dict[str, FakeTuiSession] = {}
+    app, _tools = make_app(tmp_path, sessions)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            session = app.session
+            session.turns = [[WaitBrief(), TurnFinished("busy reply", ())]]
+            app._input.text = "hello"
+            await pilot.press("enter")
+            await wait_until(lambda: app.turn_running, pilot)
+
+            await type_text(pilot, "/search add tavily")
+            await pilot.press("enter")
+            await wait_until(
+                lambda: "Finish or cancel the current turn" in transcript(app), pilot
+            )
+            assert len(app.screen_stack) == 1  # no modal opened
+            assert app._input.text == "/search add tavily"  # the draft stays for later
+
+            await pilot.press("ctrl+c")  # stop the turn before teardown
+            await wait_until(lambda: not app.turn_running, pilot)
+
+    asyncio.run(scenario())
+
+
+def test_a_failed_save_reports_the_error_without_the_key(tmp_path: Path) -> None:
+    from snow_agent.core.errors import SnowError
+
+    def failing_adder(provider_id: str, key: str) -> dict:
+        raise SnowError(
+            "search_config_invalid",
+            "The search configuration could not be written.",
+            next_steps=("Retry, or run 'snow-agent agent search add'.",),
+        )
+
+    app, _tools = make_app(tmp_path, {}, search_adder=failing_adder)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            await run_command(app, pilot, "/search add tavily")
+            await wait_until(lambda: bool(screen_query(app, "#search-key-input")), pilot)
+            await add_key(pilot, app, TAVILY_KEY)
+            await wait_until(
+                lambda: "/search add: error[search_config_invalid]" in transcript(app), pilot
+            )
+            text = transcript(app)
+            assert "snow-agent agent search add" in text  # the recovery step
+            assert TAVILY_KEY not in text
+            assert len(app.screen_stack) == 1
+
+    asyncio.run(scenario())
+
+
+def test_search_command_is_in_the_menu_and_the_help(tmp_path: Path) -> None:
+    app, _tools = make_app(tmp_path, {})
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app._input.text = "/sea"
+            await pilot.pause()
+            assert app._input.menu_open
+            menu_text = "\n".join(
+                str(widget.content) for widget in app.query("#command-menu .cmd")
+            )
+            assert "/search" in menu_text and "add / default / remove" in menu_text
+            await pilot.press("tab")
+            await pilot.pause()
+            assert app._input.text == "/search "
+
+            await pilot.press("ctrl+u")  # clear the draft
+            await pilot.press("question_mark")
+            await wait_until(lambda: bool(screen_query(app, "#help-screen")), pilot)
+            help_text = "\n".join(
+                str(widget.content) for widget in screen_query(app, "#help-screen Static")
+            )
+            assert "/search" in help_text
+
+    asyncio.run(scenario())
+
+
+def test_search_changes_in_the_session_apply_to_the_next_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """/search add, /search default and /search remove drive the same session's
+    next WebSearch call: no restart."""
+    server = LocalWeb()
+    server.json_route(
+        "/tavily",
+        {
+            "query": "latest ai news",
+            "results": [
+                {"url": "https://news.example/one", "title": "News", "content": "Snippet"}
+            ],
+        },
+    )
+    server.json_route(
+        "/exa",
+        {
+            "requestId": "req_exa_1",
+            "results": [
+                {
+                    "title": "Exa news",
+                    "url": "https://exa.example/one",
+                    "text": "Exa snippet",
+                    "publishedDate": "2026-11-01T00:00:00.000Z",
+                }
+            ],
+        },
+    )
+    monkeypatch.setattr(SEARCH_PROVIDERS["tavily"], "endpoint", server.url("/tavily"))
+    monkeypatch.setattr(SEARCH_PROVIDERS["exa"], "endpoint", server.url("/exa"))
+    app, _tools = make_app(tmp_path, {})
+    query = {"query": "latest ai news"}
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            before = app._tools.execute("WebSearch", query)
+            assert before["error"]["code"] == "web_search_unconfigured"
+
+            async def add(provider_id: str, key: str, label: str) -> None:
+                await run_command(app, pilot, f"/search add {provider_id}")
+                await wait_until(lambda: bool(screen_query(app, "#search-key-input")), pilot)
+                await add_key(pilot, app, key)
+                await wait_until(lambda: f"Saved the {label}" in transcript(app), pilot)
+
+            await add("tavily", TAVILY_KEY, "Tavily")
+            served = app._tools.execute("WebSearch", query)
+            assert (served["ok"], served["data"]["provider"]) == (True, "tavily")
+            assert served["data"]["results"] == [
+                {"title": "News", "url": "https://news.example/one", "snippet": "Snippet"}
+            ]
+
+            await add("exa", EXA_KEY, "Exa")  # a second provider leaves the default alone
+            assert app._tools.execute("WebSearch", query)["data"]["provider"] == "tavily"
+
+            await run_command(app, pilot, "/search default exa")
+            await wait_until(lambda: "Default search provider: exa" in transcript(app), pilot)
+            chosen = app._tools.execute("WebSearch", query)
+            assert chosen["data"]["provider"] == "exa"
+            assert chosen["data"]["results"] == [
+                {
+                    "title": "Exa news",
+                    "url": "https://exa.example/one",
+                    "snippet": "Exa snippet",
+                    "published_date": "2026-11-01T00:00:00.000Z",
+                }
+            ]
+
+            await run_command(app, pilot, "/search remove exa")
+            removed = "Removed search provider 'exa'; the default is now tavily"
+            await wait_until(lambda: removed in transcript(app), pilot)
+            assert app._tools.execute("WebSearch", query)["data"]["provider"] == "tavily"
+
+            text = transcript(app)
+            assert TAVILY_KEY not in text and EXA_KEY not in text
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        server.close()
+    assert server.seen("/tavily")[0].headers["authorization"] == f"Bearer {TAVILY_KEY}"
+    assert server.seen("/exa")[0].headers["authorization"] == f"Bearer {EXA_KEY}"

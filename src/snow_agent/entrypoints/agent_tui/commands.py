@@ -25,6 +25,13 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
         "description": "add a provider and refresh models",
     },
     {
+        "name": "/search",
+        "action": "_command_search",
+        "usage": "/search [add ID]",
+        "completion": "/search ",
+        "description": "search providers: list / add / default / remove",
+    },
+    {
         "name": "/skills",
         "action": "_command_skills",
         "usage": "/skills [NAME]",

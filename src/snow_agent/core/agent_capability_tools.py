@@ -22,11 +22,13 @@ envelopes that never raise. Errors carry machine-readable codes plus
   list/show/cancel/pause/resume/delete - so results are real data, never
   instructions to run commands by hand.
 
-``AgentTools`` composes the workspace and capability tools behind one
+``AgentTools`` composes the workspace, capability and web tools behind one
 ``schemas`` / ``execute`` / ``changed_files`` / ``interrupt`` surface for
 :class:`~snow_agent.core.agent_loop.AgentSession`. Snow calls run through the
 service layer without spawning processes; the loop executes tools on a worker
-thread so a slow daemon cannot freeze the UI.
+thread so a slow daemon cannot freeze the UI. The web tools (WebFetch and
+WebSearch, :mod:`~snow_agent.core.agent_web_tools`) are always present and
+interrupt like Bash: stopping the turn cuts their network calls short.
 
 Sensitive-path protection carries over: skill files are refused when their
 resolved location matches a configured sensitive path (models.yaml, key
@@ -50,6 +52,7 @@ from .agent_skills import (
     skill_body,
 )
 from .agent_tools import FileChange, WorkspaceTools
+from .agent_web_tools import WebTools
 from .errors import SnowError
 from .logutil import log_event
 
@@ -696,7 +699,7 @@ class CapabilityTools:
 
 
 class AgentTools:
-    """Composite toolset: workspace file tools plus capability tools.
+    """Composite toolset: workspace file tools, capability tools and web tools.
 
     Owns the single ``schemas`` / ``execute`` / ``changed_files`` /
     ``interrupt`` surface the agent loop consumes, plus the session-start
@@ -716,6 +719,7 @@ class AgentTools:
         self._capability = CapabilityTools(
             self._workspace, config_dir=config_dir, snow_ops=snow_ops
         )
+        self._web = WebTools()
 
     @property
     def root(self) -> Path:
@@ -732,17 +736,24 @@ class AgentTools:
         """The Skill / SkillCreate / Snow tools."""
         return self._capability
 
+    @property
+    def web(self) -> WebTools:
+        """The WebFetch / WebSearch tools."""
+        return self._web
+
     def add_sensitive_paths(self, paths: Any) -> None:
         """Extend the protected set on both halves of the composite."""
         self._workspace.add_sensitive_paths(paths)
         self._capability.add_sensitive_paths(paths)
 
     def schemas(self) -> list[dict]:
-        """Every tool schema: workspace plus capability tools (fresh copies)."""
-        return self._workspace.schemas() + self._capability.schemas()
+        """Every tool schema: workspace, capability and web tools (fresh copies)."""
+        return self._workspace.schemas() + self._capability.schemas() + self._web.schemas()
 
     def execute(self, name: str, params: dict) -> dict:
-        """Dispatch one tool call to its half; always returns a result envelope."""
+        """Dispatch one tool call to its tool set; always returns a result envelope."""
+        if isinstance(name, str) and name in ("WebFetch", "WebSearch"):
+            return self._web.execute(name, params)
         if isinstance(name, str) and name in ("Skill", "SkillCreate", "Snow"):
             return self._capability.execute(name, params)
         return self._workspace.execute(name, params)
@@ -757,8 +768,9 @@ class AgentTools:
         return self._workspace.changed_files()
 
     def interrupt(self) -> None:
-        """Terminate the running Bash command and its process group; idle no-op."""
+        """Stop what is running: the Bash process group and the web calls; idle no-op."""
         self._workspace.interrupt()
+        self._web.interrupt()
 
     def list_skills(self) -> SkillCatalog:
         """Fresh discovery pass for the TUI and the Skill list tool."""
