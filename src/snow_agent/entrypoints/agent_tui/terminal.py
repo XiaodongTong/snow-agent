@@ -131,6 +131,39 @@ class ImeAwareXTermParser(XTermParser):
         return key_events
 
 
+def _quarantine_dead_tty_fds(dead_fd: int) -> None:
+    """Repoint the std fds that are the dead terminal itself at devnull.
+
+    Bytes accepted into Python's stdout buffer just before the terminal died
+    stay pending there (a failed flush does not clear the buffer), and the
+    interpreter's finalization flush of ``sys.stdout`` bypasses every
+    Python-level wrapper - failing on the dead slave with EIO, which turns
+    the clean disconnect exit into exit status 120. Redirecting the matching
+    fds at devnull makes the pending flush - and all later writes from any
+    thread, including CPython's - succeed while discarding the stale bytes.
+
+    Only fds referring to the same device inode as ``dead_fd`` are
+    redirected: an unrelated stdout (a pipe, a file, another terminal) keeps
+    its output. In-process harnesses that drive the input loop against a
+    private pseudo-terminal therefore stay unaffected.
+    """
+    try:
+        dead = os.fstat(dead_fd)
+        devnull = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return
+    try:
+        for fd in (1, 2):
+            try:
+                target = os.fstat(fd)
+            except OSError:
+                continue
+            if (target.st_dev, target.st_ino) == (dead.st_dev, dead.st_ino):
+                os.dup2(devnull, fd)
+    finally:
+        os.close(devnull)
+
+
 class _DeadTerminalQuiet:
     """Drop driver writes and flushes once the terminal went away.
 
@@ -139,7 +172,9 @@ class _DeadTerminalQuiet:
     shutdown flushes unconditionally, which would turn the clean
     disconnect exit into a traceback plus exit status 120 (CPython's
     failed-final-std-flush status). Once the input loop observed the dead
-    descriptor, output is silently skipped instead.
+    descriptor, output is silently skipped instead - and the std fds that
+    are the dead terminal are quarantined into devnull, so not even the
+    interpreter's final flush of pending buffered bytes can fail.
     """
 
     _terminal_dead: bool = False
@@ -147,13 +182,18 @@ class _DeadTerminalQuiet:
     def _note_terminal_dead(self) -> None:
         self._terminal_dead = True
 
+    def _quarantine_dead_terminal(self) -> None:
+        """Repoint the std fds that are the dead terminal at devnull."""
+        _quarantine_dead_tty_fds(self.fileno)
+
     def write(self, data: str) -> None:
         if self._terminal_dead:
             return
         try:
             super().write(data)
         except OSError:
-            self._terminal_dead = True
+            self._note_terminal_dead()
+            self._quarantine_dead_terminal()
 
     def flush(self) -> None:
         if self._terminal_dead:
@@ -161,7 +201,8 @@ class _DeadTerminalQuiet:
         try:
             super().flush()
         except OSError:
-            self._terminal_dead = True
+            self._note_terminal_dead()
+            self._quarantine_dead_terminal()
 
 
 def _run_eof_aware_input_thread(driver: Any, *, track_cursor_origin: bool = False) -> None:
@@ -195,6 +236,9 @@ def _run_eof_aware_input_thread(driver: Any, *, track_cursor_origin: bool = Fals
         note_dead = getattr(driver, "_note_terminal_dead", None)
         if callable(note_dead):
             note_dead()
+        quarantine = getattr(driver, "_quarantine_dead_terminal", None)
+        if callable(quarantine):
+            quarantine()
         driver.exit_event.set()
         try:
             driver._app.exit()
