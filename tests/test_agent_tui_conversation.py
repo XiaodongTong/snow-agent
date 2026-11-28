@@ -103,7 +103,7 @@ def test_failed_turn_prints_error_block_with_next_steps_and_files(tmp_path: Path
             [
                 ToolCallStarted(name="Glob", call_id="c1"),
                 ToolCallFinished(
-                    name="Glob", call_id="c1", ok=False, error_code="path_not_allowed"
+                    name="Glob", call_id="c1", ok=False, error_code="invalid_params"
                 ),
                 TurnFailed(
                     "model_auth_failed",
@@ -121,14 +121,14 @@ def test_failed_turn_prints_error_block_with_next_steps_and_files(tmp_path: Path
             await pilot.pause()
             await _submit(app, pilot, "task")
             lines = transcript_lines(app)
-            assert "→ Glob failed (path_not_allowed)" in lines
+            assert "→ Glob failed (invalid_params)" in lines
             error_index = next(
                 i
                 for i, line in enumerate(lines)
                 if line.startswith("error[model_auth_failed]: The endpoint rejected")
             )
             assert lines[error_index + 1] == "  next: Check the key file."
-            assert lines.index("→ Glob failed (path_not_allowed)") < error_index
+            assert lines.index("→ Glob failed (invalid_params)") < error_index
             assert lines.index("files: a.md (modified)") > error_index
 
     asyncio.run(scenario())

@@ -664,12 +664,7 @@ def test_setup_wizard_and_model_picker_tolerate_corrupted_catalog(
 
 
 def _seed_config(tmp_path: Path) -> tuple[Path, Path]:
-    """A one-provider models.yaml (api_key_file, no inline key) in the workspace.
-
-    The config file itself therefore starts out unprotected for the file
-    tools, so a test can watch ``/connect`` protect it when the first
-    inline key arrives.
-    """
+    """A one-provider models.yaml (api_key_file, no inline key) in the workspace."""
     ws = tmp_path / "ws"
     ws.mkdir()
     (ws / "seed.key").write_text("seed-key-1\n", encoding="utf-8")
@@ -710,7 +705,7 @@ def _make_connect_app(
             store[entry.id] = FakeTuiSession(entry, [])
         return store[entry.id]
 
-    tools = WorkspaceTools(ws, sensitive_paths=[item.api_key_path for item in config.entries])
+    tools = WorkspaceTools(ws)
     app = tui.AgentTuiApp(
         entries=config.entries,
         entry=config.entries[0],
@@ -743,9 +738,8 @@ def test_connect_wizard_adds_second_provider_refreshes_picker_and_switch_keeps_c
 
     Saving merges the second provider into the loaded models.yaml (existing
     provider and default_model preserved), refreshes the grouped /model
-    picker (both providers, non-selectable titles), keeps the current model
-    and session until an explicit switch, and protects the config file plus
-    new key paths for the running session.
+    picker (both providers, non-selectable titles), and keeps the current
+    model and session until an explicit switch.
     """
     from snow_agent.core.agent_models import load_models_config, read_api_key
 
@@ -776,10 +770,6 @@ def test_connect_wizard_adds_second_provider_refreshes_picker_and_switch_keeps_c
             assert len(app.screen_stack) == 2
             title = str(screen_query(app, ".wizard-title").first().content)
             assert "Add a model provider" in title
-            # the config file is protected before any key can be typed or saved
-            assert tools.execute("Read", {"path": "models.yaml"})["error"]["code"] == (
-                "sensitive_path"
-            )
 
             # provider → base URL (catalog default) → masked key → models
             filter_input = app.screen.query_one("#provider-filter", Input)
@@ -845,9 +835,9 @@ def test_connect_wizard_adds_second_provider_refreshes_picker_and_switch_keeps_c
     assert merged.default_id == "openai-cn/gpt-test"  # existing default preserved
     assert read_api_key(merged.entries[0]) == "seed-key-1"
     assert read_api_key(merged.entries[1]) == key_marker
-    # the running session protects the config file (inline key) and the seed key
-    assert tools.execute("Read", {"path": "models.yaml"})["error"]["code"] == "sensitive_path"
-    assert tools.execute("Read", {"path": "seed.key"})["error"]["code"] == "sensitive_path"
+    # the running session's file tools read the saved config like any file
+    assert tools.execute("Read", {"path": "models.yaml"})["ok"] is True
+    assert tools.execute("Read", {"path": "seed.key"})["ok"] is True
 
 
 

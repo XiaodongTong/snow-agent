@@ -23,7 +23,6 @@ targets stay in sync with the adapter registry and the external
 
 from __future__ import annotations
 
-import fnmatch
 import os
 import re
 import stat
@@ -256,34 +255,40 @@ def skill_body(entry: SkillEntry) -> str:
     return text
 
 
-def _is_blocked_name(name: str) -> bool:
-    """.git and .env-style files stay invisible inside skill directories too."""
-    return name == ".git" or name == ".env" or fnmatch.fnmatchcase(name, "*.env")
-
-
 def companion_files(entry: SkillEntry) -> list[str]:
     """Relative posix paths of the regular files shipped beside SKILL.md.
 
-    Symlinks are never listed or followed; blocked names (.git, .env) and
-    unreadable directories are skipped silently.
+    Symlinks are followed: directory symlinks are traversed (guarded by a
+    visited set of ``(st_dev, st_ino)`` directory ids so a loop terminates)
+    and file symlinks are listed when they point at a regular file.
+    Unreadable directories are skipped silently.
     """
     root = entry.path.parent
     found: list[str] = []
     stack: list[tuple[Path, str]] = [(root, "")]
+    visited: set[tuple[int, int]] = set()
     while stack:
         directory, prefix = stack.pop()
+        try:
+            st = os.stat(directory)
+        except OSError:
+            continue
+        marker = (st.st_dev, st.st_ino)
+        if marker in visited:
+            continue
+        visited.add(marker)
         try:
             children = sorted(os.scandir(directory), key=lambda item: item.name)
         except OSError:
             continue
         for child in children:
-            if _is_blocked_name(child.name):
-                continue
             rel = f"{prefix}/{child.name}" if prefix else child.name
+            if rel == SKILL_FILENAME:
+                continue
             try:
-                if child.is_dir(follow_symlinks=False):
+                if child.is_dir(follow_symlinks=True):
                     stack.append((Path(child.path), rel))
-                elif child.is_file(follow_symlinks=False) and rel != SKILL_FILENAME:
+                elif child.is_file(follow_symlinks=True):
                     found.append(rel)
             except OSError:
                 continue
@@ -291,7 +296,7 @@ def companion_files(entry: SkillEntry) -> list[str]:
 
 
 def read_skill_file(entry: SkillEntry, relative: str) -> str:
-    """One companion file's text; every escape or sensitive hop is refused."""
+    """One companion file's text; symlinks are followed to its real location."""
     root = entry.path.parent.resolve()
     if not relative or relative in (".", "..") or relative.endswith("/"):
         raise SnowError(
@@ -308,12 +313,6 @@ def read_skill_file(entry: SkillEntry, relative: str) -> str:
         resolved = candidate.resolve(strict=True)
         if resolved == root:
             raise SnowError("invalid_skill_file", "The skill directory itself is not a file.")
-        if not resolved.is_relative_to(root):
-            raise SnowError(
-                "path_not_allowed",
-                f"The companion file {relative!r} escapes the skill directory.",
-                next_steps=("Ask for a file that exists inside the skill directory.",),
-            )
         st = resolved.stat()
         if not stat.S_ISREG(st.st_mode):
             raise SnowError(
@@ -460,12 +459,11 @@ def _validate_companion_files(files: list[dict[str, str]] | None) -> list[dict[s
             or rel.startswith("/")
             or "\\" in rel
             or ".." in parts
-            or any(_is_blocked_name(part) for part in parts)
         ):
             raise SnowError(
                 "invalid_skill_content",
                 f"The companion file path {rel!r} must stay inside the skill"
-                " directory and may not be SKILL.md or a protected name.",
+                " directory and may not be SKILL.md.",
             )
         if not isinstance(item.get("content"), str):
             raise SnowError(
@@ -493,7 +491,8 @@ def session_primer(catalog: SkillCatalog, workspace: Path) -> str:
     """
     lines = [
         "You are the snow-agent built-in assistant working in"
-        f" {workspace} (absolute path; the file tools are workspace-relative).",
+        f" {workspace} (the file tools accept workspace-relative and"
+        " absolute paths).",
         "",
         "## Skills available in this session",
     ]

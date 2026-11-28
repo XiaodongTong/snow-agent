@@ -762,17 +762,11 @@ class AgentTuiApp(App[None]):
     def _open_connect_flow(self) -> None:
         """/connect: the guided provider wizard as a bounded inline modal.
 
-        Opening it protects the config file before any key can be typed:
-        the wizard writes inline ``api_key`` values into models.yaml, and
-        the running session must never expose that file to the file
-        tools. The wizard shares the first-run flow (same catalog,
-        discovery and merge semantics) and targets the models.yaml this
-        session actually loaded, so ``--config`` and the config-dir
-        environment variable are honoured.
+        The wizard shares the first-run flow (same catalog, discovery and
+        merge semantics) and targets the models.yaml this session actually
+        loaded, so ``--config`` and the config-dir environment variable are
+        honoured.
         """
-        adder = getattr(self._tools, "add_sensitive_paths", None)
-        if callable(adder):
-            adder([self._config_path])
         self.push_screen(
             ProviderSetupScreen(
                 config_path=self._config_path,
@@ -792,12 +786,9 @@ class AgentTuiApp(App[None]):
     def _absorb_saved_config(self, path: Path) -> None:
         """Refresh the session after /connect saved a provider.
 
-        Reloads the saved document (re-validated by the normal parser),
-        replaces the picker's entry list and extends the sensitive-path
-        protection with the new key paths - an inline key makes the
-        config file itself sensitive. The active session keeps the
-        current model and conversation until the user switches via
-        /model.
+        Reloads the saved document (re-validated by the normal parser) and
+        replaces the picker's entry list. The active session keeps the
+        current model and conversation until the user switches via /model.
         """
         from ...core.agent_models import load_models_config
 
@@ -812,9 +803,6 @@ class AgentTuiApp(App[None]):
             return
         before = {entry.id for entry in self._entries}
         self._entries = tuple(config.entries)
-        adder = getattr(self._tools, "add_sensitive_paths", None)
-        if callable(adder):
-            adder([entry.api_key_path for entry in config.entries])
         added = [entry.id for entry in config.entries if entry.id not in before]
         if added:
             listed = ", ".join(added[:4]) + ("…" if len(added) > 4 else "")
@@ -871,13 +859,7 @@ class AgentTuiApp(App[None]):
         self._writer.post_line(format_search_listing(result), "note")
 
     def _search_add(self, provider_id: str) -> None:
-        """/search add ID: read the key in the masked modal, then save it off the UI thread.
-
-        The config file is protected before the modal opens: saving writes
-        the key inline into search.yaml, and the running session must never
-        expose that file to the file tools.
-        """
-        from ...core.search_config import resolve_search_config_path
+        """/search add ID: read the key in the masked modal, then save it off the UI thread."""
         from ...core.search_providers import SEARCH_PROVIDERS
 
         provider = SEARCH_PROVIDERS.get(provider_id)
@@ -888,7 +870,6 @@ class AgentTuiApp(App[None]):
                 "error",
             )
             return
-        self._protect_search_paths([resolve_search_config_path()])
         self.push_screen(
             SearchKeyScreen(
                 provider_id=provider.id,
@@ -928,10 +909,7 @@ class AgentTuiApp(App[None]):
         return _save
 
     def _search_saved(self, result: dict[str, Any]) -> None:
-        """A credential was saved: protect its files and note it takes effect now."""
-        from ...core.search_config import sensitive_search_paths
-
-        self._protect_search_paths(list(sensitive_search_paths()))
+        """A credential was saved: note that WebSearch uses it from now on."""
         provider = result["provider"]
         default_note = (
             "; it is the default" if result.get("default_provider") == provider["id"] else ""
@@ -973,12 +951,6 @@ class AgentTuiApp(App[None]):
         steps = " ".join(err.next_steps or ())
         text = f"{command}: error[{err.code}]: {err.message}"
         return f"{text}\n  next: {steps}" if steps else text
-
-    def _protect_search_paths(self, paths: list[Path]) -> None:
-        """Add search credential files to the session's sensitive-path set."""
-        adder = getattr(self._tools, "add_sensitive_paths", None)
-        if callable(adder):
-            adder(paths)
 
     def _switch_entry(self, entry: Any, thinking: Any) -> None:
         """Apply a confirmed model selection to the current conversation."""

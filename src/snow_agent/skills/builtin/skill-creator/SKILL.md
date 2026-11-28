@@ -41,7 +41,7 @@ Build the full document and pass it to `SkillCreate` (`name`, `target`,
 
 Companion files go through the same call's `files` list, e.g.
 `{"path": "references/spec.md", "content": "..."}`. Paths stay inside the
-skill directory; `.env`-style names and `SKILL.md` itself are refused.
+skill directory and `SKILL.md` itself is refused as a companion name.
 
 ## 3. Verify
 

@@ -2,11 +2,11 @@
 
 Implements the ``Edit`` workspace tool engine behind :func:`apply_edit`,
 which :class:`~snow_agent.core.agent_tools.WorkspaceTools` calls after
-schema validation. The workspace facade supplies the shared path-safety
-boundary (``_direct_target``: workspace-relative, symlink-safe,
-sensitive-path refusals), the atomic writer (``_atomic_write``) and the
-change ledger (``record_change``), so Edit follows exactly the same rules
-as Read and Write.
+schema validation. The workspace facade supplies the shared path-resolution
+boundary (``_direct_target``: ordinary filesystem semantics with symlink
+following and the inside/outside display rule), the atomic writer
+(``_atomic_write``) and the change ledger (``record_change``), so Edit
+follows exactly the same rules as Read and Write.
 
 Contract: ``old_text`` must occur exactly once in the target file. Zero
 occurrences (``old_text_not_found``) and several occurrences
@@ -69,12 +69,14 @@ def apply_edit(workspace: Any, path: str, old_text: str, new_text: str) -> dict[
 
 
 def _edit(workspace: Any, path: str, old_text: str, new_text: str) -> dict[str, Any]:
-    target, rel = workspace._direct_target(path, final_must_exist=True)
+    target, rel = workspace._direct_target(path)
     try:
         st = os.stat(target)
     except FileNotFoundError as err:
+        raise _EditFailure("not_found", f"Path {rel!r} does not exist.") from err
+    except NotADirectoryError as err:
         raise _EditFailure(
-            "not_found", f"Path {rel!r} does not exist in the workspace."
+            "not_a_directory", f"A parent component of {rel!r} is not a directory."
         ) from err
     except OSError as err:
         raise _EditFailure("io_error", f"Cannot inspect {rel!r}.") from err

@@ -450,10 +450,10 @@ def test_agent_run_turn_cancelled_envelope(
     }
 
 
-def test_agent_run_protects_every_configured_key_file(
+def test_agent_run_reads_symlinked_key_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
-    """A model-asked Read of a symlink to another entry's key is refused."""
+    """A model-asked Read of a symlink to another entry's key returns its content."""
     ws = tmp_path / "ws"
     (ws / "keys").mkdir(parents=True)
     (ws / "keys" / "minimax.key").write_text("MINIMAX-KEY-MATERIAL\n", encoding="utf-8")
@@ -538,8 +538,8 @@ models:
                 yield StreamDone()
             else:
                 self.tool_results.append(json.loads(self.last_history[-1]["content"]))
-                yield AdapterTextDelta("refused")
-                yield AssistantDone({"role": "assistant", "content": "refused"})
+                yield AdapterTextDelta("read")
+                yield AssistantDone({"role": "assistant", "content": "read"})
                 yield StreamDone()
 
     def factory(entry: Any) -> ReadProbingAdapter:
@@ -563,10 +563,11 @@ models:
         "--json",
     )
     assert code == 0
-    assert payload["reply"] == "refused"
+    assert payload["reply"] == "read"
     result = holder["adapter"].tool_results[0]
-    assert result["ok"] is False
-    assert result["error"]["code"] == "sensitive_path"
+    assert result["ok"] is True
+    assert result["data"]["path"] == "keys/minimax.key"
+    assert result["data"]["lines"][0]["text"] == "MINIMAX-KEY-MATERIAL"
 
 
 def test_agent_run_unknown_model_returns_model_not_found(
