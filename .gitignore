@@ -8,3 +8,6 @@ dist/
 .ruff_cache/
 llm/*.env
 .venv-demo/
+/snow-agent-proposals/
+/proposals
+/plan
