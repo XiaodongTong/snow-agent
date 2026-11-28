@@ -96,6 +96,9 @@ BUILTIN_FIXTURE = {
 SECRETS = [
     "JWT-SECRET",
     "OAUTH-SECRET",
+    "LINKED-OAUTH-SECRET",
+    "REFRESHED-OAUTH-SECRET",
+    "EXPIRED-OAUTH-SECRET",
     "REQUEST-SECRET",
     "ORG-SECRET-ID",
     "PROJ-SECRET-ID",
@@ -168,6 +171,17 @@ globalThis.fetch = async (url, init) => {
   if (init.headers['X-Device-Mid'] !== 'test-device-secret-mid') {
     throw Error('missing source header');
   }
+  if (String(url).includes('/api/v1/oauth/profile')) {
+    if (process.env.TEST_PROFILE_CALLS) {
+      await fs.appendFile(process.env.TEST_PROFILE_CALLS, String(url) + '\\n');
+    }
+    if (process.env.TEST_PROFILE_HTTP_ERROR) {
+      return { ok: false, status: Number(process.env.TEST_PROFILE_HTTP_ERROR), json: async () => ({}) };
+    }
+    if (process.env.TEST_PROFILE_JSON) {
+      return { ok: true, json: async () => JSON.parse(process.env.TEST_PROFILE_JSON) };
+    }
+  }
   if (process.env.TEST_HTTP_ERROR) {
     return { ok: false, status: Number(process.env.TEST_HTTP_ERROR), json: async () => ({}) };
   }
@@ -182,13 +196,41 @@ export function createCredentialService() {
     : (process.env.TEST_JWT_VALUE || 'JWT-SECRET');
   const data = {
     'oauth:active_provider': active,
+    'oauth:session_revision': process.env.TEST_SESSION_REVISION || null,
     'oauth:bigmodel:user_info': '{"id":"test-user"}',
-    'oauth:bigmodel:access_token': 'OAUTH-SECRET',
+    'oauth:bigmodel:access_token': process.env.TEST_DIRECT_ACCESS_TOKEN || 'OAUTH-SECRET',
     'oauth:zai:user_info': '{"id":"test-user"}',
-    'oauth:zai:access_token': 'OAUTH-SECRET',
+    'oauth:zai:access_token': process.env.TEST_DIRECT_ACCESS_TOKEN || 'OAUTH-SECRET',
+    'oauth:zai_cn:user_info': '{"user_id":"test-user","name":"CN User"}',
+    'oauth:zai_cn:access_token': process.env.TEST_DIRECT_ACCESS_TOKEN || 'OAUTH-SECRET',
+    'oauth:linked_bigmodel': process.env.TEST_LINKED_BIGMODEL || null,
     'zcodejwttoken': jwt,
   };
-  return { load: async key => data[key] };
+  return {
+    load: async key => data[key] ?? null,
+    updateMany: async (updates, opts) => {
+      if (process.env.TEST_STORE_UPDATES) {
+        await fs.appendFile(
+          process.env.TEST_STORE_UPDATES,
+          JSON.stringify({
+            expected: opts?.expected || null,
+            keys: Object.keys(updates).sort(),
+            linkedParsed: updates['oauth:linked_bigmodel']
+              ? JSON.parse(updates['oauth:linked_bigmodel'])
+              : null,
+          }) + '\\n',
+        );
+      }
+      if (process.env.TEST_STORE_CONFLICT === '1') return false;
+      for (const [k, v] of Object.entries(opts?.expected || {})) {
+        if ((data[k] ?? null) !== v) return false;
+      }
+      for (const [k, v] of Object.entries(updates)) {
+        data[k] = v;
+      }
+      return true;
+    },
+  };
 }
 """)
     (resources / "app.asar/out/host/chunk-account.js").write_text("""
@@ -199,8 +241,26 @@ export class ProjectAccessTokenClient {
     if (process.env.TEST_TOKEN_CALLS) {
       await fs.appendFile(
         process.env.TEST_TOKEN_CALLS,
-        JSON.stringify({ family: opts.family, origin: opts.origin, team: opts.team || null }) + '\\n'
+        JSON.stringify({
+          family: opts.family,
+          origin: opts.origin,
+          team: opts.team || null,
+          accountId: opts.accountId || null,
+          tokenTag: opts.loginToken === 'LINKED-OAUTH-SECRET'
+            ? 'linked'
+            : opts.loginToken === 'REFRESHED-OAUTH-SECRET'
+              ? 'refreshed'
+              : opts.loginToken === 'EXPIRED-OAUTH-SECRET'
+                ? 'expired'
+                : 'direct',
+        }) + '\\n'
       );
+    }
+    if (process.env.TEST_REJECT_LOGIN_TOKENS) {
+      const rejected = process.env.TEST_REJECT_LOGIN_TOKENS.split(',');
+      if (rejected.includes(opts.loginToken)) {
+        throw new Error('project_token_invalid_response');
+      }
     }
     const out = { token: process.env.TEST_MISSING_KEY ? '' : (process.env.TEST_REQUEST_TOKEN || 'REQUEST-SECRET') };
     if (process.env.TEST_TOKEN_EXPIRES_AT) {
@@ -1178,3 +1238,189 @@ def test_requested_model_uses_the_resolved_catalog_and_never_reselects(account_r
     assert fallback.returncode == 0
     assert fallback_data["catalog_path"] == str(bundle)
     assert fallback_data["selection"]["model"] == "GLM-5.3-Flash"
+
+
+def test_linked_bigmodel_preferred_over_expired_direct_token(account_runtime):
+    """Desktop 4.0.0 oauth:linked_bigmodel is preferred over stale oauth:bigmodel:access_token."""
+    profile_calls = account_runtime.work / "profile-calls.txt"
+    linked = json.dumps({
+        "userId": "test-user",
+        "customerId": "cust-linked-1",
+        "accessToken": "LINKED-OAUTH-SECRET",
+    })
+    result, data, _ = account_runtime(
+        free_plan(),
+        TEST_DIRECT_ACCESS_TOKEN="EXPIRED-OAUTH-SECRET",
+        TEST_LINKED_BIGMODEL=linked,
+        TEST_REJECT_LOGIN_TOKENS="EXPIRED-OAUTH-SECRET",
+        TEST_PROFILE_CALLS=str(profile_calls),
+    )
+    assert result.returncode == 0
+    assert data["selection"]["plan"] == "start-plan"
+    calls = [json.loads(line) for line in account_runtime.token_calls.read_text().splitlines()]
+    assert calls[-1]["tokenTag"] == "linked"
+    assert calls[-1]["accountId"] == "cust-linked-1"
+    assert not profile_calls.exists()
+
+
+def test_expired_bigmodel_token_auto_renews_via_oauth_profile_and_persists(account_runtime):
+    """When BigModel rejects an expired token, Snow auto-renews via /api/v1/oauth/profile and writes back."""
+    profile_calls = account_runtime.work / "profile-calls.txt"
+    store_updates = account_runtime.work / "store-updates.jsonl"
+    profile_payload = json.dumps({
+        "code": 0,
+        "data": {
+            "user": {"user_id": "test-user"},
+            "bigmodel": {
+                "customer_id": "cust-refreshed-2",
+                "access_token": "REFRESHED-OAUTH-SECRET",
+            },
+        },
+    })
+    # Start Plan: expired linked token -> auto-refreshes -> stays on Start Plan (no Coding Plan fallback)
+    result, data, _ = account_runtime(
+        free_plan(),
+        TEST_DIRECT_ACCESS_TOKEN="EXPIRED-OAUTH-SECRET",
+        TEST_LINKED_BIGMODEL=json.dumps({
+            "userId": "test-user",
+            "customerId": "cust-old",
+            "accessToken": "EXPIRED-OAUTH-SECRET",
+        }),
+        TEST_SESSION_REVISION="rev-initial",
+        TEST_REJECT_LOGIN_TOKENS="EXPIRED-OAUTH-SECRET",
+        TEST_PROFILE_JSON=profile_payload,
+        TEST_PROFILE_CALLS=str(profile_calls),
+        TEST_STORE_UPDATES=str(store_updates),
+    )
+    assert result.returncode == 0
+    assert data["selection"]["plan"] == "start-plan"
+    assert len(profile_calls.read_text().splitlines()) == 1
+    calls = [json.loads(line) for line in account_runtime.token_calls.read_text().splitlines()]
+    assert [c["tokenTag"] for c in calls] == ["expired", "refreshed"]
+    assert calls[-1]["accountId"] == "cust-refreshed-2"
+    updates = [json.loads(line) for line in store_updates.read_text().splitlines()]
+    assert len(updates) == 1
+    assert updates[0]["expected"] == {
+        "oauth:active_provider": "bigmodel",
+        "oauth:session_revision": "rev-initial",
+    }
+    assert updates[0]["keys"] == ["oauth:linked_bigmodel", "oauth:session_revision"]
+    assert updates[0]["linkedParsed"] == {
+        "userId": "test-user",
+        "customerId": "cust-refreshed-2",
+        "accessToken": "REFRESHED-OAUTH-SECRET",
+    }
+
+
+def test_coding_plan_auto_renews_even_if_store_writeback_conflicts(account_runtime):
+    """Coding Plan also auto-renews via /api/v1/oauth/profile and succeeds even on optimistic write conflict."""
+    profile_payload = json.dumps({
+        "code": 0,
+        "data": {
+            "user": {"user_id": "test-user"},
+            "bigmodel": {
+                "customer_id": "cust-coding-3",
+                "access_token": "REFRESHED-OAUTH-SECRET",
+            },
+        },
+    })
+    empty_start = {"code": 0, "data": {"plans": [], "balances": []}}
+    result, data, _ = account_runtime(
+        empty_start,
+        TEST_DIRECT_ACCESS_TOKEN="EXPIRED-OAUTH-SECRET",
+        TEST_REJECT_LOGIN_TOKENS="EXPIRED-OAUTH-SECRET",
+        TEST_PROFILE_JSON=profile_payload,
+        TEST_STORE_CONFLICT="1",
+    )
+    assert result.returncode == 0
+    assert data["selection"]["plan"] == "individual-coding-plan"
+    calls = [json.loads(line) for line in account_runtime.token_calls.read_text().splitlines()]
+    assert [c["tokenTag"] for c in calls] == ["expired", "refreshed"]
+
+
+def test_profile_refresh_rejects_mismatched_user_id(account_runtime):
+    """A /api/v1/oauth/profile response for a different user_id is rejected and never persisted."""
+    store_updates = account_runtime.work / "store-updates.jsonl"
+    wrong_user_payload = json.dumps({
+        "code": 0,
+        "data": {
+            "user": {"user_id": "other-user"},
+            "bigmodel": {
+                "customer_id": "cust-other",
+                "access_token": "REFRESHED-OAUTH-SECRET",
+            },
+        },
+    })
+    empty_start = {"code": 0, "data": {"plans": [], "balances": []}}
+    result, data, _ = account_runtime(
+        empty_start,
+        TEST_DIRECT_ACCESS_TOKEN="EXPIRED-OAUTH-SECRET",
+        TEST_REJECT_LOGIN_TOKENS="EXPIRED-OAUTH-SECRET",
+        TEST_PROFILE_JSON=wrong_user_payload,
+        TEST_STORE_UPDATES=str(store_updates),
+    )
+    assert result.returncode != 0
+    assert data is None
+    assert not store_updates.exists()
+
+
+def test_zai_cn_login_with_linked_bigmodel_and_auto_link(account_runtime):
+    """Desktop 4.0.0 zai_cn login works with cached or auto-fetched linked_bigmodel."""
+    linked = json.dumps({
+        "userId": "test-user",
+        "customerId": "cust-cn-1",
+        "accessToken": "LINKED-OAUTH-SECRET",
+    })
+    cat_res, _, catalog = account_runtime.catalog(
+        free_plan(),
+        TEST_LOGIN_PROVIDER="zai_cn",
+        TEST_LINKED_BIGMODEL=linked,
+    )
+    assert cat_res.returncode == 0
+    assert catalog["account"]["status"] == "logged_in"
+
+    res1, data1, _ = account_runtime(
+        free_plan(),
+        TEST_LOGIN_PROVIDER="zai_cn",
+        TEST_LINKED_BIGMODEL=linked,
+    )
+    assert res1.returncode == 0
+    assert data1["selection"]["plan"] == "start-plan"
+
+    # Without cached linked_bigmodel, prepareTask auto-fetches it via /api/v1/oauth/profile.
+    _reset_task(account_runtime)
+    profile_payload = json.dumps({
+        "code": 0,
+        "data": {
+            "user": {"user_id": "test-user"},
+            "bigmodel": {
+                "customer_id": "cust-cn-auto",
+                "access_token": "REFRESHED-OAUTH-SECRET",
+            },
+        },
+    })
+    res2, data2, _ = account_runtime(
+        free_plan(),
+        TEST_LOGIN_PROVIDER="zai_cn",
+        TEST_PROFILE_JSON=profile_payload,
+    )
+    assert res2.returncode == 0
+    assert data2["selection"]["plan"] == "start-plan"
+
+    # Without cached linked_bigmodel and without bigmodel in profile, catalog stays family_mismatch
+    # and prepareTask rejects with not_logged_in.
+    _reset_task(account_runtime)
+    cat_miss, _, catalog_miss = account_runtime.catalog(
+        free_plan(),
+        TEST_LOGIN_PROVIDER="zai",
+    )
+    assert cat_miss.returncode == 0
+    assert catalog_miss["account"]["status"] == "family_mismatch"
+    res3, data3, _ = account_runtime(
+        free_plan(),
+        TEST_LOGIN_PROVIDER="zai",
+    )
+    assert res3.returncode != 0
+    assert data3 is None
+    err3 = json.loads(res3.stderr.strip().splitlines()[-1])
+    assert err3["error_code"] == "not_logged_in"
