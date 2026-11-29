@@ -632,12 +632,6 @@ TASK_REPORT = _leaf(
         ("change_list_mismatch", "no_change disagrees with actual Git changes."),
         ("commit_precondition_failed", "Workspace or HEAD changed since acceptance."),
         ("repository_set_changed", "The project repository set changed."),
-        (
-            "changes_out_of_bounds",
-            "The task changed a Git repository outside delivery. Snow does not"
-            " branch, commit, or roll it back. Submit with --cwd on that"
-            " repository to deliver it.",
-        ),
         ("git_failed", "A Git operation or hook failed; fix it and retry."),
     ),
     side_effects=(

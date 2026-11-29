@@ -147,7 +147,7 @@ def test_accepted_implementation_evidence_cannot_be_replaced(report_task, capsys
     assert len(store.steps_for(task_id, kind="implementation_accepted")) == 1
 
 
-@pytest.mark.parametrize("case", ["wrong_stage", "cancelled", "stale", "plan", "head", "branch"])
+@pytest.mark.parametrize("case", ["wrong_stage", "cancelled", "stale", "plan", "branch"])
 def test_invalid_task_state_is_rejected_immediately(report_task, capsys, monkeypatch, case):
     store, task_id, repo, _ = report_task
     (repo / "feature.py").write_text("VALUE = 1\n")
@@ -160,14 +160,36 @@ def test_invalid_task_state_is_rejected_immediately(report_task, capsys, monkeyp
         monkeypatch.setenv("SNOW_REPORT_TOKEN", "other-token")
     elif case == "plan":
         Path(store.get_task(task_id)["input_path"]).write_text("Changed goals")
-    elif case == "head":
-        git("add", "-A", cwd=repo)
-        git("commit", "-qm", "unauthorized", cwd=repo)
     elif case == "branch":
         git("checkout", "-qb", "other", cwd=repo)
     rc, result = report(store, task_id, stage, implemented(), capsys)
     assert rc != 0 and result["error"]["next_steps"]
     assert store.latest_report(task_id, stage) is None
+
+
+def test_head_advance_during_implementation_is_allowed(report_task, capsys):
+    store, task_id, repo, round_at = report_task
+    # An independent commit lands before the task finishes implementation.
+    (repo / "side.txt").write_text("side\n")
+    git("add", "side.txt", cwd=repo)
+    git("commit", "-qm", "side commit", cwd=repo)
+    side_head = git("rev-parse", "HEAD", cwd=repo)
+
+    (repo / "feature.py").write_text("VALUE = 1\n")
+    rc, _ = report(store, task_id, "implemented", implemented(), capsys)
+    assert rc == 0
+    round_at("commit")
+    rc, _ = report(
+        store,
+        task_id,
+        "committed",
+        {"schema_version": 1, "commit_message": "feat: add feature"},
+        capsys,
+    )
+    assert rc == 0
+    new_head = git("rev-parse", "HEAD", cwd=repo)
+    assert git("rev-parse", f"{new_head}^", cwd=repo) == side_head
+    assert git("status", "--porcelain", cwd=repo) == ""
 
 
 def test_no_change_report_matches_reality_and_creates_no_empty_commit(report_task, capsys):

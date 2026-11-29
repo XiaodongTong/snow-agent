@@ -18,7 +18,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from . import task_contract, task_delivery, task_git
+from . import task_contract, task_git
 from .errors import SnowError
 from .task_store import TaskStore, sha256_hex
 
@@ -228,22 +228,14 @@ def _check_workspace_baselines(
     store: TaskStore, task: dict[str, Any],
 ) -> dict[str, task_git.RepoSnapshot]:
     repos = _check_repo_boundaries(store, task)
-    snapshots = {
+    return {
         repo["repo_path"]: task_git.snapshot_repo(Path(repo["repo_path"])) for repo in repos
     }
-    for repo in repos:
-        if snapshots[repo["repo_path"]].head != repo["baseline_head"]:
-            raise SnowError(
-                "commit_precondition_failed", "HEAD changed during implementation.",
-                next_steps=("Do not run git commit; inspect the moved HEAD before retrying.",),
-            )
-    return snapshots
 
 
 def check_commit_workspaces(store: TaskStore, task_id: str) -> None:
     """Check all repositories, including completed and unchanged ones."""
     task = store.get_task(task_id)
-    task_delivery.enforce_ignored_repo_bounds(store, task)
     _check_repo_boundaries(store, task)
     snapshots = load_accepted_snapshots(store, task_id)
     recorded = {
@@ -372,7 +364,6 @@ def handle_report(store: TaskStore, request: dict[str, Any]) -> dict[str, Any]:
             next_steps=("Restore the original plan snapshot before reporting.",),
         )
     if stage == "implemented":
-        task_delivery.enforce_ignored_repo_bounds(store, task)
         snapshots = _check_workspace_baselines(store, task)
         task_contract.validate_implemented_evidence(data, snapshots=snapshots)
         store.add_step(task_id, "implement", "implementation_accepted", {
