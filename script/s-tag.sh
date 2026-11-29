@@ -93,8 +93,10 @@ git add "$VERSION_FILE" "$README_FILE"
 git commit -m "chore: 发布 $TAG"
 
 # 推送与打 tag
+has_origin=0
 push_note="未配置 origin，跳过推送；请自行推送分支与 tag。"
 if git remote get-url origin >/dev/null 2>&1; then
+  has_origin=1
   git push origin "$branch"
   git tag -a "$TAG" -m "snow-agent $TAG"
   git push origin "$TAG"
@@ -107,4 +109,101 @@ echo "发布完成: $OLD_VERSION -> $NEW_VERSION"
 echo "commit: $(git rev-parse --short HEAD)"
 echo "tag: $TAG"
 echo "$push_note"
-echo "GitHub Actions Release 工作流将随 tag 推送触发（需 origin）。"
+
+if [ "$has_origin" -eq 0 ]; then
+  exit 0
+fi
+
+# 等待 GitHub Actions 发布到 PyPI 并更新本地 snow 版本（超时或测试/工作流未通过则忽略并结束）
+TIMEOUT_SECONDS="${S_TAG_WAIT_TIMEOUT:-300}"
+POLL_INTERVAL="${S_TAG_POLL_INTERVAL:-5}"
+PYPI_URL_BASE="${S_TAG_PYPI_URL_BASE:-https://pypi.org/pypi/snow-agent}"
+
+pypi_has_version() {
+  python3 - "$PYPI_URL_BASE/$1/json" "$1" <<'PY'
+import json, sys, urllib.request
+url, expected = sys.argv[1], sys.argv[2]
+try:
+    req = urllib.request.Request(url, headers={"Cache-Control": "no-cache"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        status = getattr(resp, "status", None) or resp.getcode()
+        if status not in (None, 200):
+            sys.exit(1)
+        data = json.loads(resp.read().decode("utf-8"))
+        sys.exit(0 if data.get("info", {}).get("version") == expected else 1)
+except Exception:
+    sys.exit(1)
+PY
+}
+
+gh_release_state() {
+  if ! command -v gh >/dev/null 2>&1; then
+    echo "unknown"
+    return 0
+  fi
+  gh run list --workflow Release --branch "$TAG" --limit 1 --json status,conclusion \
+    --jq 'if length == 0 then "pending" else "\(.[0].status):\(.[0].conclusion // "")" end' 2>/dev/null \
+    || echo "unknown"
+}
+
+upgrade_local_snow() {
+  if command -v uv >/dev/null 2>&1 && uv tool list 2>/dev/null | grep -q '^snow-agent '; then
+    uv tool install --force --refresh "snow-agent==$NEW_VERSION"
+  elif command -v pipx >/dev/null 2>&1 && pipx list 2>/dev/null | grep -q 'package snow-agent '; then
+    pipx install --force "snow-agent==$NEW_VERSION"
+  elif command -v uv >/dev/null 2>&1; then
+    uv tool install --force --refresh "snow-agent==$NEW_VERSION"
+  else
+    python3 -m pip install --upgrade "snow-agent==$NEW_VERSION"
+  fi
+}
+
+echo "等待 GitHub Actions Release 工作流与 PyPI 发布 ${NEW_VERSION}（超时 ${TIMEOUT_SECONDS}s）..."
+deadline=$((SECONDS + TIMEOUT_SECONDS))
+pypi_ready=0
+
+while [ "$SECONDS" -lt "$deadline" ]; do
+  if pypi_has_version "$NEW_VERSION"; then
+    pypi_ready=1
+    break
+  fi
+
+  gh_state="$(gh_release_state)"
+  case "$gh_state" in
+    completed:success)
+      # GitHub Actions 已成功，继续轮询等待 PyPI 索引可读
+      ;;
+    completed:*)
+      conclusion="${gh_state#completed:}"
+      echo "提示: GitHub Actions Release 工作流未通过（conclusion=${conclusion:-unknown}），忽略并结束，跳过本地 snow 更新。"
+      exit 0
+      ;;
+  esac
+
+  remaining=$((deadline - SECONDS))
+  if [ "$remaining" -le 0 ]; then
+    break
+  fi
+  sleep_sec="$POLL_INTERVAL"
+  if [ "$remaining" -lt "$sleep_sec" ]; then
+    sleep_sec="$remaining"
+  fi
+  sleep "$sleep_sec"
+done
+
+if [ "$pypi_ready" -ne 1 ] && pypi_has_version "$NEW_VERSION"; then
+  pypi_ready=1
+fi
+
+if [ "$pypi_ready" -ne 1 ]; then
+  echo "提示: 等待 ${TIMEOUT_SECONDS}s 后仍未检测到 PyPI 新版本 ${NEW_VERSION}，忽略并结束，跳过本地 snow 更新。"
+  exit 0
+fi
+
+echo "检测到 PyPI 已发布 snow-agent ${NEW_VERSION}，正在更新本地 snow 版本..."
+if upgrade_local_snow; then
+  installed_ver="$(snow --version 2>/dev/null || snow-agent --version 2>/dev/null || echo "$NEW_VERSION")"
+  echo "本地 snow 已更新: $installed_ver"
+else
+  echo "提示: 本地 snow 更新命令执行未成功，忽略并结束。"
+fi
