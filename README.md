@@ -133,7 +133,11 @@ printf '%s\n' "$TAVILY_API_KEY" | snow-agent agent search add --provider tavily 
 snow-agent                                         # 交互式终端直接进入 Agent TUI（无配置时先跑向导）
 snow-agent agent chat --cwd /path/to/repo          # 指定工作区的交互对话；/model 切换模型并保留当前对话
 snow-agent agent run --task 'Summarize notes/ and write summary.md' --json
+snow-agent agent run --continue --task '接着刚才的结论继续' --json   # 续跑该工作区最近一次持久化会话
+snow-agent agent sessions list                     # 查看、检视与删除已保存的会话（agent sessions show/delete）
 ```
+
+每轮完整结束的对话会持久化到配置目录独立的 `agent_sessions.sqlite3`（与委派任务存储完全隔离）；`agent chat` / `agent run` 均可用 `--continue` 或 `--session <id>` 恢复上下文继续对话，TUI 内可用 `/sessions`、`/resume [ID]`、`/new`、`/clear` 管理会话。
 
 ---
 

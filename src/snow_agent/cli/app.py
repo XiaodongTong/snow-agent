@@ -27,6 +27,11 @@ from .agent_search import (
     _cmd_agent_search_remove,
 )
 from .agent_search import read_secret_stdin as _read_secret_stdin
+from .agent_sessions import (
+    _cmd_agent_sessions_delete,
+    _cmd_agent_sessions_list,
+    _cmd_agent_sessions_show,
+)
 from .parser import ParsedInvocation, parse_invocation
 from .render import (
     emit_json,
@@ -1095,6 +1100,8 @@ def _cmd_agent_chat(parsed: ParsedInvocation) -> int:
         config_path=parsed.options.get("--config"),
         model_id=parsed.options.get("--model"),
         cwd=parsed.options.get("--cwd"),
+        session_id=parsed.options.get("--session"),
+        continue_latest=bool(parsed.options.get("--continue")),
     )
 
 
@@ -1104,6 +1111,8 @@ def _cmd_agent_run(parsed: ParsedInvocation) -> int:
         config_path=parsed.options.get("--config"),
         model_id=parsed.options.get("--model"),
         cwd=parsed.options.get("--cwd"),
+        session_id=parsed.options.get("--session"),
+        continue_latest=bool(parsed.options.get("--continue")),
     )
     if parsed.options.get("--json"):
         emit_json(success_envelope(result))
@@ -1115,6 +1124,7 @@ def _cmd_agent_run(parsed: ParsedInvocation) -> int:
             print(f"  {change['path']} ({change['change']})")
     else:
         print("no files changed")
+    print(f"session: {result['session_id']}")
     return 0
 
 
@@ -1253,4 +1263,7 @@ _HANDLERS = {
     ("agent", "search", "remove"): _cmd_agent_search_remove,
     ("agent", "chat"): _cmd_agent_chat,
     ("agent", "run"): _cmd_agent_run,
+    ("agent", "sessions", "list"): _cmd_agent_sessions_list,
+    ("agent", "sessions", "show"): _cmd_agent_sessions_show,
+    ("agent", "sessions", "delete"): _cmd_agent_sessions_delete,
 }

@@ -237,7 +237,10 @@ AGENT_MODELS = _leaf(
 AGENT_CHAT = _leaf(
     path=("agent", "chat"),
     summary="Open the interactive agent TUI with an explicit configuration.",
-    usage="snow-agent agent chat [--config PATH] [--model ID] [--cwd PATH]",
+    usage=(
+        "snow-agent agent chat [--config PATH] [--model ID] [--cwd PATH]"
+        " [--continue | --session ID]"
+    ),
     details=(
         "Starts the same TUI as running 'snow-agent' with no arguments, with an"
         " explicit model configuration, model id and workspace. Needs an"
@@ -253,6 +256,14 @@ AGENT_CHAT = _leaf(
         " a turn (ctrl+c) also interrupts its running command and cuts off"
         " a web call in flight. Each finished"
         " turn lists the files it created or modified as 'path (change)'."
+        " Every finished turn is persisted into this machine's built-in agent"
+        " session store (a dedicated agent_sessions.sqlite3 in the"
+        " configuration directory, entirely separate from delegated-task"
+        " storage); a failed or cancelled turn writes nothing. With"
+        " --continue the most recently updated session of the workspace"
+        " resumes, with --session ID one specific session resumes (the"
+        " session's own workspace applies unless --cwd names exactly that"
+        " directory); one session can only be open in one process at a time."
         " Inside the TUI, '/model' opens a model picker grouped"
         " by provider and, for models with reasoning options, a"
         " thinking-intensity picker; switching models preserves the current"
@@ -263,7 +274,10 @@ AGENT_CHAT = _leaf(
         " the current model and conversation stay untouched until the user"
         " switches. '/search' manages the WebSearch providers (list, add a"
         " credential behind a masked input, set the default, remove) and"
-        " takes effect in the running session."
+        " takes effect in the running session. '/sessions' lists saved"
+        " sessions, '/resume [ID]' switches to a saved session (a bounded"
+        " inline picker without an argument) and '/new' or '/clear' start a"
+        " fresh unsaved session while everything already saved stays on disk."
         " '/help' lists the slash commands and any other"
         " '/' input is sent to the model as regular text. On the first run,"
         " when no model configuration exists yet, a guided setup runs first:"
@@ -283,10 +297,21 @@ AGENT_CHAT = _leaf(
             "PATH",
             "Workspace directory the file tools operate in (default: the current directory).",
         ),
+        _flag(
+            "--continue",
+            "Resume the workspace's most recently updated saved session.",
+        ),
+        _value(
+            "--session",
+            "ID",
+            "Resume the saved session with this id (s-<16 hex> from"
+            " 'agent sessions list').",
+        ),
     ),
     examples=(
         "snow-agent agent chat",
         "snow-agent agent chat --config ./llm/models.yaml --cwd /workspace/repo",
+        "snow-agent agent chat --continue",
     ),
     output="stdout and stderr: the interactive TUI (no structured output).",
     errors=(
@@ -306,15 +331,45 @@ AGENT_CHAT = _leaf(
         ),
         ("invalid_workspace", "The --cwd path is not an existing directory."),
         (
+            "invalid_arguments",
+            "Both --continue and --session were given.",
+        ),
+        (
+            "session_not_found",
+            "The --session id is unknown or the workspace has no saved"
+            " session for --continue.",
+        ),
+        (
+            "session_cwd_mismatch",
+            "The --session id names a session bound to a different workspace"
+            " than the --cwd value.",
+        ),
+        (
+            "session_in_use",
+            "Another running process holds that session.",
+        ),
+        (
+            "session_store_version_too_new",
+            "The session store on disk was written by a newer snow-agent"
+            " build.",
+        ),
+        (
+            "session_corrupt",
+            "A stored session record is damaged.",
+        ),
+        (
             "tool_execution_failed",
             "A workspace tool call raised unexpectedly during a chat turn;"
             " the TUI renders the failure and re-enables input.",
         ),
     ),
     side_effects=(
-        "None beyond the interactive session's own workspace writes and shell"
-        " commands; the first-run setup writes models.yaml (and caches the"
-        " provider catalog) under the configuration directory."
+        "Every finished turn is written to the built-in agent session store"
+        " (agent_sessions.sqlite3 under the configuration directory) and"
+        " holds an exclusive lock file for the session while it runs; the"
+        " first-run setup writes models.yaml (and caches the provider"
+        " catalog) under the configuration directory. The interactive session"
+        " itself may write workspace files and run shell commands."
     ),
     next_steps=("snow-agent agent run --task 'Summarize notes/ and write summary.md' --json",),
 )
@@ -322,7 +377,10 @@ AGENT_CHAT = _leaf(
 AGENT_RUN = _leaf(
     path=("agent", "run"),
     summary="Run one foreground agent task and print the final answer.",
-    usage="snow-agent agent run --task TEXT [--config PATH] [--model ID] [--cwd PATH]",
+    usage=(
+        "snow-agent agent run --task TEXT [--config PATH] [--model ID]"
+        " [--cwd PATH] [--continue | --session ID]"
+    ),
     details=(
         "Consumes the same turn events as the TUI but renders only the final"
         " answer and the files the turn changed. The model has the Glob, Grep,"
@@ -333,9 +391,19 @@ AGENT_RUN = _leaf(
         " runs until the model gives its final answer or fails - there is no"
         " per-turn request limit - and an interruption terminates the running"
         " command and its process group and cuts off a web call in flight."
+        " Every finished turn is persisted into this machine's built-in agent"
+        " session store (a dedicated agent_sessions.sqlite3 in the"
+        " configuration directory, entirely separate from delegated-task"
+        " storage); a failed or cancelled turn writes nothing. With"
+        " --continue the most recently updated session of the workspace"
+        " resumes, with --session ID one specific session resumes (the"
+        " session's own workspace applies unless --cwd names exactly that"
+        " directory); one session can only be open in one process at a time."
+        " Sessions created here and in 'agent chat' are fully interchangeable."
         " Text output is the answer, then"
         " 'files:' with one '  <path> (<change>)' line per changed file in"
-        " first-change order, or 'no files changed' when the turn made none."
+        " first-change order, or 'no files changed' when the turn made none,"
+        " and a final 'session: <id>' line naming the saved session."
         " --json mode carries exactly one result object; failed or cancelled"
         " turns return the error envelope with the same files list in"
         " details.files."
@@ -353,16 +421,29 @@ AGENT_RUN = _leaf(
             "PATH",
             "Workspace directory the file tools operate in (default: the current directory).",
         ),
+        _flag(
+            "--continue",
+            "Resume the workspace's most recently updated saved session.",
+        ),
+        _value(
+            "--session",
+            "ID",
+            "Resume the saved session with this id (s-<16 hex> from"
+            " 'agent sessions list').",
+        ),
     ),
     examples=(
         "snow-agent agent run --task 'Summarize notes/ and write summary.md' --json",
         "snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna"
         " --task 'List the markdown files under notes/'",
+        "snow-agent agent run --continue --task 'Then summarize what you changed' --json",
     ),
     output=(
         "stdout: the final answer, then 'files:' with '  <path> (<change>)'"
-        " rows or 'no files changed' (text mode); --json: {schema_version, ok,"
-        " model:{id, provider, model}, reply, files:[{path, change}]}."
+        " rows or 'no files changed', then 'session: <id>' (text mode);"
+        " --json: {schema_version, ok, session_id, model:{id, provider,"
+        " model}, reply, files:[{path, change}]} plus model_fallback_from"
+        " when the saved session's model is no longer configured."
     ),
     errors=(
         ("invalid_task_input", "The --task text is empty."),
@@ -378,6 +459,33 @@ AGENT_RUN = _leaf(
             "The entry's key file is missing, blank or still contains a newline.",
         ),
         ("invalid_workspace", "The --cwd path is not an existing directory."),
+        (
+            "invalid_arguments",
+            "Both --continue and --session were given.",
+        ),
+        (
+            "session_not_found",
+            "The --session id is unknown or the workspace has no saved"
+            " session for --continue.",
+        ),
+        (
+            "session_cwd_mismatch",
+            "The --session id names a session bound to a different workspace"
+            " than the --cwd value.",
+        ),
+        (
+            "session_in_use",
+            "Another running process holds that session.",
+        ),
+        (
+            "session_store_version_too_new",
+            "The session store on disk was written by a newer snow-agent build.",
+        ),
+        (
+            "session_persist_failed",
+            "Writing the finished turn to the session store failed (disk full,"
+            " permissions).",
+        ),
         ("turn_in_progress", "A turn is already running in this session."),
         (
             "turn_cancelled",
@@ -402,11 +510,189 @@ AGENT_RUN = _leaf(
         "The model can create and modify files inside the workspace directory"
         " via the Write and Edit tools and run shell commands there via the"
         " Bash tool; paths outside the workspace and .git, .env and configured"
-        " key files are refused. WebFetch and WebSearch contact the URLs the"
+        " key files are refused. Every finished turn is written to the"
+        " built-in agent session store (agent_sessions.sqlite3 under the"
+        " configuration directory) and holds an exclusive lock file for the"
+        " session while it runs. WebFetch and WebSearch contact the URLs the"
         " model names and the configured search provider with the search"
         " keywords."
     ),
     next_steps=("snow-agent agent chat",),
+)
+
+
+AGENT_SESSIONS_LIST = _leaf(
+    path=("agent", "sessions", "list"),
+    summary="List saved built-in agent sessions, newest activity first.",
+    usage="snow-agent agent sessions list [--cwd PATH] [--limit N] [--cursor TOKEN]",
+    details=(
+        "Lists the built-in agent's saved conversation sessions (from"
+        " 'agent chat' and 'agent run') with their workspace, model, title,"
+        " summary, turn count and timestamps. These sessions are the built-in"
+        " agent's own persisted conversation history in agent_sessions.sqlite3"
+        " under the configuration directory - delegated-task storage is a"
+        " separate database. Pass --cwd to only list sessions bound to one"
+        " workspace (the directory need not exist anymore). The listing is"
+        " ordered by last activity and pages with --cursor; a session marked"
+        " [active] is currently open in another running process and cannot be"
+        " resumed or deleted until that process closes."
+    ),
+    options=(
+        _value(
+            "--cwd",
+            "PATH",
+            "Only list sessions bound to this workspace directory (resolved"
+            " before comparison).",
+        ),
+        _value(
+            "--limit",
+            "N",
+            "Page size between 1 and 100 (default 20).",
+        ),
+        _value(
+            "--cursor",
+            "TOKEN",
+            "Opaque pagination token from a previous page's next_cursor.",
+        ),
+    ),
+    examples=(
+        "snow-agent agent sessions list",
+        "snow-agent agent sessions list --json",
+        "snow-agent agent sessions list --cwd /workspace/repo --json",
+    ),
+    output=(
+        "stdout: one block per session (id, local time, turns, model, active"
+        " marker, title, cwd, summary) plus a 'next:' line when another page"
+        " exists; --json: {schema_version, ok, sessions:[{session_id, cwd,"
+        " model_id, thinking, title, summary, turn_count, message_count,"
+        " created_at, updated_at, active}], pagination:{limit, has_more,"
+        " next_cursor}}."
+    ),
+    errors=(
+        ("invalid_option_value", "The --limit or --cursor value is invalid."),
+    ),
+    side_effects="None; offline and read-only (a missing store lists as empty).",
+    next_steps=(
+        "snow-agent agent chat --continue",
+        "snow-agent agent sessions show SESSION_ID",
+    ),
+)
+
+AGENT_SESSIONS_SHOW = _leaf(
+    path=("agent", "sessions", "show"),
+    summary="Show one saved built-in agent session's turns (and messages).",
+    usage=(
+        "snow-agent agent sessions show SESSION_ID [--messages] [--limit N]"
+        " [--json]"
+    ),
+    details=(
+        "Prints one saved built-in agent session's metadata and its finished"
+        " turns: the user text preview, reply preview, tool call count,"
+        " changed files and timestamps per turn. --messages additionally"
+        " returns the full protocol-neutral message list (every text,"
+        " thinking, tool call and tool result part) for programmatic"
+        " consumption; --limit bounds how many of the most recent turns or"
+        " messages are returned. This inspects the built-in agent's own"
+        " conversation history - delegated-task details live in"
+        " 'task show'."
+    ),
+    arguments=(
+        ArgDecl(name="SESSION_ID", help="A session id from 'agent sessions list' (s-<16 hex>)."),
+    ),
+    options=(
+        _flag(
+            "--messages",
+            "Include the full deserialized message list in the output.",
+        ),
+        _value(
+            "--limit",
+            "N",
+            "Cap the returned turns (or messages with --messages) at the most"
+            " recent N, between 1 and 500.",
+        ),
+    ),
+    examples=(
+        "snow-agent agent sessions show s-9a1b2c3d4e5f6071",
+        "snow-agent agent sessions show s-9a1b2c3d4e5f6071 --messages --json",
+    ),
+    output=(
+        "stdout: session metadata and one block per turn (text mode); --json:"
+        " {schema_version, ok, session:{session_id, cwd, model_id, thinking,"
+        " title, summary, turn_count, message_count, created_at, updated_at,"
+        " active, turns:[{turn_no, model_id, thinking, user_preview,"
+        " reply_preview, tool_call_count, files, created_at}]}}, plus"
+        " messages:[{msg_index, turn_no, role, parts, created_at}] with"
+        " --messages."
+    ),
+    errors=(
+        ("session_not_found", "No session with this id exists."),
+        ("session_corrupt", "The stored record or a message payload is damaged."),
+        (
+            "session_store_version_too_new",
+            "The session store was written by a newer snow-agent build.",
+        ),
+        ("invalid_option_value", "The --limit value is out of range."),
+    ),
+    side_effects="None; offline and read-only.",
+    next_steps=(
+        "snow-agent agent chat --session SESSION_ID",
+        "snow-agent agent sessions delete SESSION_ID",
+    ),
+)
+
+AGENT_SESSIONS_DELETE = _leaf(
+    path=("agent", "sessions", "delete"),
+    summary="Delete one saved built-in agent session.",
+    usage="snow-agent agent sessions delete SESSION_ID",
+    details=(
+        "Permanently removes one saved built-in agent session: its metadata,"
+        " turn records and persisted messages. The deletion refuses when the"
+        " session is currently open in another running process"
+        " (session_in_use); deleting never touches delegated tasks or any"
+        " workspace file."
+    ),
+    arguments=(
+        ArgDecl(name="SESSION_ID", help="The session id to delete (s-<16 hex>)."),
+    ),
+    examples=("snow-agent agent sessions delete s-9a1b2c3d4e5f6071 --json",),
+    output=(
+        "stdout: a deletion confirmation; --json: {schema_version, ok,"
+        " deleted, session_id}."
+    ),
+    errors=(
+        ("session_not_found", "No session with this id exists."),
+        ("session_in_use", "Another running process holds that session."),
+        (
+            "session_store_version_too_new",
+            "The session store was written by a newer snow-agent build.",
+        ),
+    ),
+    side_effects=(
+        "Deletes the session's rows from agent_sessions.sqlite3 in the"
+        " configuration directory and removes its lock file."
+    ),
+    next_steps=("snow-agent agent sessions list",),
+)
+
+AGENT_SESSIONS = CommandDecl(
+    path=("agent", "sessions"),
+    summary="Manage the built-in agent's saved conversation sessions.",
+    usage="snow-agent agent sessions SUBCOMMAND [OPTIONS]",
+    details=(
+        "The built-in agent persists every finished turn of 'agent chat' and"
+        " 'agent run' into agent_sessions.sqlite3 under the configuration"
+        " directory (mode 0600, entirely separate from delegated-task"
+        " storage). List the saved sessions with their workspace, model and"
+        " title, inspect one session's turns or full protocol-neutral"
+        " messages, resume one with 'agent chat --session ID' or"
+        " 'agent run --session ID', or delete one. A session can be open in"
+        " only one process at a time; listings mark such sessions [active]."
+        " These sessions are never delegated tasks; 'task' commands operate"
+        " on a different store."
+    ),
+    examples=("snow-agent agent sessions list",),
+    next_steps=("snow-agent agent sessions show SESSION_ID",),
+    subcommands=(AGENT_SESSIONS_LIST, AGENT_SESSIONS_SHOW, AGENT_SESSIONS_DELETE),
 )
 
 
@@ -611,7 +897,11 @@ AGENT = CommandDecl(
         " (search through the providers configured with 'agent search'). A"
         " turn runs until the model gives its final answer or fails"
         " (no per-turn request limit). Turn results list the files the turn"
-        " created or modified as 'path (change)'. The model configuration"
+        " created or modified as 'path (change)', and every finished turn is"
+        " persisted into the built-in agent session store"
+        " (agent_sessions.sqlite3, separate from delegated-task storage);"
+        " sessions can be listed, inspected, resumed (--continue / --session)"
+        " and deleted under 'agent sessions'. The model configuration"
         " is resolved from --config, then SNOW_AGENT_CONFIG_DIR/models.yaml,"
         " then ~/.snow-agent/models.yaml; it holds manual 'models' entries and"
         " provider sections saved by 'agent setup' or the TUI setup wizard."
@@ -627,6 +917,7 @@ AGENT = CommandDecl(
         AGENT_SETUP,
         AGENT_MODELS,
         AGENT_SEARCH,
+        AGENT_SESSIONS,
         AGENT_CHAT,
         AGENT_RUN,
     ),

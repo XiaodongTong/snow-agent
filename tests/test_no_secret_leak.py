@@ -232,3 +232,105 @@ def test_log_lines_carry_only_whitelisted_fields(
         fields = json.loads(parts[3])
         assert set(fields) <= {"host", "transport", "cid", "duration_ms", "error_code"}
         assert STDOUT_MARKER not in line
+
+
+def test_agent_session_store_and_logs_carry_no_content_or_keys(
+    snow_config: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    log_capture,
+    capfd,
+) -> None:
+    """Built-in agent sessions: user text, replies and keys never reach logs.
+
+    The session database itself is sanctioned storage for the conversation
+    (owner-only file), but diagnostics logs must stay free of the user
+    message, the reply, tool content and key material — through a fresh run,
+    a resumed run and the sessions listing commands.
+    """
+    from snow_agent.core import agent_loop
+    from snow_agent.core.model_adapter import AssistantDone, StreamDone
+    from snow_agent.core.model_adapter import TextDelta as AdapterTextDelta
+
+    reply_marker = "SECRET-MARKER-REPLY"
+    user_marker = "SECRET-MARKER-USER-TASK"
+    key_marker = "SNOW-TEST-AGENT-KEY-MARKER"
+
+    class ScriptedAdapter:
+        def __init__(self, entry):
+            self.entry = entry
+
+        async def stream(self, history, tools, api_key, *, thinking=None):
+            assert api_key == key_marker
+            yield AdapterTextDelta(reply_marker)
+            yield AssistantDone({"role": "assistant", "content": reply_marker})
+            yield StreamDone()
+
+    monkeypatch.setattr(agent_loop, "build_adapter", ScriptedAdapter)
+    config_dir = tmp_path / "llm"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    (config_dir / "k.env").write_text(key_marker + "\n", encoding="utf-8")
+    (config_dir / "models.yaml").write_text(
+        """\
+default_model: gpt-6-luna
+models:
+  - id: gpt-6-luna
+    provider: openai
+    protocol: openai
+    base_url: https://api.example.com/v1
+    model: gpt-6-luna
+    api_key_file: k.env
+""",
+        encoding="utf-8",
+    )
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    code, first = cli_json(
+        capfd,
+        "agent", "run",
+        "--config", str(config_dir / "models.yaml"),
+        "--cwd", str(workspace),
+        "--task", user_marker,
+        "--json",
+    )
+    assert code == 0
+    capfd.readouterr()
+    sid = first["session_id"]
+    assert reply_marker in first["reply"]  # the reply itself is sanctioned output
+
+    code, _resumed = cli_json(
+        capfd,
+        "agent", "run",
+        "--config", str(config_dir / "models.yaml"),
+        "--session", sid,
+        "--task", user_marker + " round two",
+        "--json",
+    )
+    assert code == 0
+    capfd.readouterr()
+
+    for args in (
+        ("agent", "sessions", "list", "--json"),
+        ("agent", "sessions", "show", sid, "--messages", "--json"),
+        ("agent", "sessions", "delete", sid, "--json"),
+    ):
+        code, _payload = cli_json(capfd, *args)
+        assert code == 0
+        capfd.readouterr()
+
+    log_text = log_capture.text()
+    assert log_text, "expected diagnostic log lines"
+    assert "agent_session_committed" in log_text
+    for marker in (user_marker, reply_marker, key_marker, STDIN_MARKER, STDOUT_MARKER):
+        assert marker not in log_text
+
+    # Private permissions on the store, the lock directory and its files.
+    db = snow_config / "agent_sessions.sqlite3"
+    locks = snow_config / "session_locks"
+    assert (db.stat().st_mode & 0o777) == 0o600
+    assert (locks.stat().st_mode & 0o777) == 0o700
+    for lock_file in locks.iterdir():
+        assert (lock_file.stat().st_mode & 0o777) == 0o600
+    for backup in snow_config.glob("agent_sessions.sqlite3.v*-backup-*"):
+        assert (backup.stat().st_mode & 0o777) == 0o600

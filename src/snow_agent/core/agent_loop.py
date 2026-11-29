@@ -48,7 +48,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -279,6 +279,7 @@ class AgentSession:
         limits: LoopLimits | None = None,
         thinking: ThinkingChoice | None = None,
         primer: str | None = None,
+        initial_history: Sequence[NeutralMessage] = (),
     ) -> None:
         self._entry = entry
         self._tools = tools
@@ -286,10 +287,16 @@ class AgentSession:
         self._adapter: ModelAdapter = build_adapter(entry)
         # The primer (skills + capability guidance) seeds the history so every
         # request carries it; failed-turn restores keep it because snapshots
-        # are taken after seeding.
+        # are taken after seeding. Restored sessions additionally replay their
+        # persisted conversation history after the primer; the primer itself is
+        # never persisted (it is rebuilt fresh on every start / resume).
         self._history: list[NeutralMessage] = []
+        self._primer_count = 0
         if primer:
             self._history.append(neutral_user_message(primer))
+            self._primer_count = 1
+        for item in initial_history:
+            self._history.extend(normalize_neutral_message(item))
         self._cancel_event = asyncio.Event()
         self._running = False
         self._thinking = thinking
@@ -318,6 +325,21 @@ class AgentSession:
     def history_len(self) -> int:
         """Number of neutral messages currently in the history."""
         return len(self._history)
+
+    @property
+    def primer_count(self) -> int:
+        """How many history-head messages are the session primer (0 or 1)."""
+        return self._primer_count
+
+    @property
+    def conversation_history(self) -> tuple[NeutralMessage, ...]:
+        """The persistable conversation history: everything but the primer.
+
+        Failed or cancelled turns restore this view to its pre-turn snapshot
+        together with the full history, so a finished turn's delta is always
+        ``conversation_history[<persisted count>:]``.
+        """
+        return tuple(self._history[self._primer_count :])
 
     def switch_model(
         self,
