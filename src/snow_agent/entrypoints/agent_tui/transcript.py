@@ -36,6 +36,7 @@ from ...core.agent_loop import (
     TurnEvent,
     TurnFailed,
     TurnFinished,
+    UsageUpdated,
 )
 
 #: Fixed UTF-8 byte caps for one tool call's displayed arguments / result in
@@ -331,6 +332,10 @@ class TranscriptWriter:
 
     async def show_event(self, event: TurnEvent) -> None:
         """Present one loop event; sync work behind the session's await."""
+        if isinstance(event, UsageUpdated):
+            # Per-request usage updates only feed the status bar and /usage;
+            # printing them here would spam the append-only scrollback.
+            return
         if isinstance(event, ThinkingDelta):
             if not self.final_only:
                 self._stream_thinking(event.text)

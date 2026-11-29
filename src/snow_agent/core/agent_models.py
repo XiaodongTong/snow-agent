@@ -67,6 +67,9 @@ class ModelEntry:
     reasoning_options: tuple[Mapping[str, Any], ...] = ()
     thinking_params: Mapping[str, Any] | None = None
     headers: Mapping[str, str] | None = None
+    #: Context window in tokens from models.yaml (or the guided setup);
+    #: ``None`` falls back to the local catalog cache at request time.
+    context_window: int | None = None
 
     @property
     def display_provider(self) -> str:
@@ -293,10 +296,10 @@ def describe_models(config: ModelsConfig) -> list[dict[str, Any]]:
     """Return display metadata for ``snow agent models`` in configuration order.
 
     The dicts contain ids, provider (raw id and display name), protocol,
-    upstream model id, reasoning support and the default flag; key file
-    paths and key contents are never included. The flag marks the entry an
-    unqualified selection would use: ``default_model`` when set, otherwise
-    the first entry (the selection priority).
+    upstream model id, reasoning support, the context window and the default
+    flag; key file paths and key contents are never included. The flag marks
+    the entry an unqualified selection would use: ``default_model`` when
+    set, otherwise the first entry (the selection priority).
     """
     effective = config.default_id or (config.entries[0].id if config.entries else None)
     return [
@@ -307,6 +310,7 @@ def describe_models(config: ModelsConfig) -> list[dict[str, Any]]:
             "protocol": entry.protocol,
             "model": entry.model,
             "reasoning": entry.reasoning,
+            "context_window": entry.context_window,
             "default": entry.id == effective,
         }
         for entry in config.entries
@@ -606,6 +610,9 @@ def _parse_entry(
     headers = _parse_headers(
         raw, config_path, where, entry_index=index, entry_id=entry_id
     )
+    context_window = _parse_context_window(
+        raw, config_path, where, entry_index=index, entry_id=entry_id
+    )
     return ModelEntry(
         id=entry_id,
         provider=values["provider"],
@@ -617,6 +624,7 @@ def _parse_entry(
         reasoning_options=options,
         thinking_params=thinking_params,
         headers=headers,
+        context_window=context_window,
     )
 
 
@@ -792,6 +800,7 @@ def _parse_provider(
                     provider_thinking, model_values["thinking_params"]
                 ),
                 headers=_merge_headers(provider_headers, model_values["headers"]),
+                context_window=model_values["context_window"],
             )
         )
     return entries
@@ -859,13 +868,44 @@ def _parse_provider_model(
         provider_index=provider_index,
         model_index=model_index,
     )
+    context_window = _parse_context_window(
+        raw,
+        config_path,
+        where,
+        provider_index=provider_index,
+        model_index=model_index,
+    )
     return f"{provider_id}/{model_id}", {
         "id": model_id,
         "reasoning": reasoning,
         "reasoning_options": options,
         "thinking_params": thinking_params,
         "headers": headers,
+        "context_window": context_window,
     }
+
+
+def _parse_context_window(
+    raw: Mapping[str, Any],
+    config_path: Path,
+    where: str,
+    **details: Any,
+) -> int | None:
+    """Validate an optional positive-integer ``context_window`` field."""
+    if "context_window" not in raw or raw.get("context_window") is None:
+        return None
+    value = raw.get("context_window")
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise _invalid(
+            config_path,
+            f"The 'context_window' of {where} in {config_path} must be a positive"
+            " integer (tokens).",
+            "Set 'context_window' to the model's context window size,"
+            " or remove the field.",
+            field="context_window",
+            **details,
+        )
+    return value
 
 
 def _parse_reasoning_fields(

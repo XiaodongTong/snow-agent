@@ -112,6 +112,7 @@ class DaemonControl:
             "tasks": counts,
             "active": active,
         }
+        status["jobs"] = _jobs_counts()
         if port is not None:
             status["addresses"] = [f"http://{ip}:{port}" for ip in lan_addresses()]
         if pid is None:
@@ -221,6 +222,16 @@ class DaemonControl:
         return {"stopped": False, "was_running": True, "note": "daemon still exiting"}
 
 
+def _jobs_counts() -> dict[str, Any]:
+    """A read-only jobs overview for 'daemon status'; absent store stays quiet."""
+    try:
+        from ..core.job_store import jobs_overview
+
+        return jobs_overview()
+    except Exception:  # noqa: BLE001 - status must never fail over jobs
+        return {"status": "unknown", "total": 0, "enabled": 0, "running": 0}
+
+
 def _request_stop(signum, frame) -> None:  # noqa: ARG001
     _STOP["requested"] = True
 
@@ -267,6 +278,25 @@ def _reap_children() -> None:
             return
         if pid == 0:
             return
+
+
+def _job_hook(phase: str) -> None:
+    """Run one job-scheduler phase inside its own exception boundary.
+
+    Job-store failures (missing file, corrupt rows, spawn errors) never
+    touch the delegation scheduling around them.
+    """
+    try:
+        from ..core.job_scheduler import recover_dead_runs, tick
+        from ..core.job_store import JobStore
+
+        jobs = JobStore()
+        if phase == "recover":
+            recover_dead_runs(jobs)
+        else:
+            tick(jobs)
+    except Exception:  # noqa: BLE001 - isolation is the whole point
+        return
 
 
 def _apply_recovery(store: TaskStore, task: dict[str, Any], verdict: dict[str, Any]) -> None:
@@ -394,6 +424,7 @@ def run_loop(port: int | None = None) -> int:
         task_archive.maintain_retention(store)
     except Exception:  # noqa: BLE001 - maintenance must never block scheduling
         pass
+    _job_hook("recover")  # reap runs whose worker died while the daemon was down
     listener = None
     if port is not None:
         try:
@@ -429,6 +460,7 @@ def run_loop(port: int | None = None) -> int:
                 _recover_dead_workers(store)
                 _schedule(store, spawned)
                 task_archive.maintain_retention(store)
+                _job_hook("tick")
             except Exception:  # noqa: BLE001 - the scheduler loop must survive
                 pass  # transient failures; the next tick retries
             time.sleep(TICK_S)

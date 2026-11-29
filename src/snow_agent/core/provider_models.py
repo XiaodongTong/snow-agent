@@ -83,6 +83,9 @@ class DiscoveredModel:
     source: str
     #: Catalog release date (ISO) used for newest-first ordering.
     release_date: str | None = None
+    #: Catalog context window in tokens; ``None`` when the catalog does not
+    #: state one (or the record was inherited without metadata).
+    context_window: int | None = None
 
 
 def _openai_listing_client(base_url: str, api_key: str) -> Any:
@@ -309,6 +312,7 @@ def _curate_endpoint_models(
             ),
             source="endpoint",
             release_date=catalog_model.release_date if catalog_model else None,
+            context_window=catalog_model.context_length if catalog_model else None,
         )
         for record, catalog_model in kept
     ]
@@ -446,6 +450,7 @@ def _curate_catalog_models(
             reasoning_options=catalog_model.reasoning_options,
             source="catalog",
             release_date=catalog_model.release_date,
+            context_window=catalog_model.context_length,
         )
         for _record, catalog_model in folded
     ]

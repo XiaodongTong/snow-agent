@@ -26,6 +26,7 @@ from textual.containers import Horizontal, VerticalScroll
 from textual.geometry import Offset
 from textual.widgets import Static
 
+from ...core.agent_usage import format_status_usage, format_usage_detail, resolve_context_window
 from ...core.errors import SnowError
 from .commands import CHAT_COMMANDS
 from .exit_keys import _EXIT_CONFIRM_TEXT, _EXIT_WINDOW_SECONDS
@@ -168,6 +169,12 @@ class AgentTuiApp(App[None]):
     #status-model {
         width: auto;
         color: $text-muted;
+    }
+    #status-model.ctx-warn {
+        color: $warning;
+    }
+    #status-model.ctx-critical {
+        color: $error;
     }
     #context-row {
         height: 1;
@@ -540,6 +547,17 @@ class AgentTuiApp(App[None]):
             parts.append("final-only")
         if self._writer.tool_detail:
             parts.append("tool-detail")
+        snapshot = getattr(self._chat, "usage_snapshot", None)
+        badge = format_status_usage(snapshot) if snapshot is not None else None
+        if badge:
+            parts.append(badge)
+        for cls in ("ctx-warn", "ctx-critical"):
+            self._status_model_widget.remove_class(cls)
+        if snapshot is not None and snapshot.context_ratio is not None:
+            if snapshot.context_ratio >= 0.95:
+                self._status_model_widget.add_class("ctx-critical")
+            elif snapshot.context_ratio >= 0.80:
+                self._status_model_widget.add_class("ctx-warn")
         self._status_model_widget.update(" · ".join(parts))
 
     def _session_changed(self) -> None:
@@ -683,6 +701,27 @@ class AgentTuiApp(App[None]):
             return
         self._input.set_draft("")
         self._open_model_flow(argument or None)
+
+    def _command_usage(self, _argument: str) -> None:
+        """Read-only usage / context detail, viewable while a turn runs."""
+        self._input.set_draft("")
+        snapshot = getattr(self._chat, "usage_snapshot", None)
+        if snapshot is None:
+            self._writer.post_line(
+                "usage tracking is not available in this session.", "note"
+            )
+            return
+        entry = self.current_entry
+        _window, window_source = resolve_context_window(entry)
+        detail = format_usage_detail(
+            model_id=entry.id,
+            provider=entry.display_provider,
+            protocol=entry.protocol,
+            snapshot=snapshot,
+            window_source=window_source,
+        )
+        for line in detail.splitlines():
+            self._writer.post_line(line, "note")
 
     def _command_connect(self, _argument: str) -> None:
         if self.turn_running:

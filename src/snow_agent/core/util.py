@@ -45,6 +45,20 @@ def new_correlation_id() -> str:
     return secrets.token_hex(16)
 
 
+def parse_int(text: str | None, *, default: int, name: str) -> int:
+    """Parse a positive integer option value or fail with invalid_option_value."""
+    if text is None:
+        return default
+    try:
+        return int(text)
+    except ValueError as err:
+        raise SnowError(
+            "invalid_option_value",
+            f"The {name} value must be an integer, got {text!r}.",
+            next_steps=(f"Pass a plain integer, e.g. {name} 20.",),
+        ) from err
+
+
 class Stopwatch:
     """Monotonic timer for duration reporting."""
 

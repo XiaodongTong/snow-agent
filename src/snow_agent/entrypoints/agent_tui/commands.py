@@ -64,6 +64,12 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
         "description": "toggle final-only output (ctrl+t)",
     },
     {
+        "name": "/usage",
+        "action": "_command_usage",
+        "usage": "/usage",
+        "description": "show token usage and context window details",
+    },
+    {
         "name": "/steer",
         "action": "_command_steer",
         "usage": "/steer [TEXT]",

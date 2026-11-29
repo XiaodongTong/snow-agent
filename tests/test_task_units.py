@@ -762,7 +762,7 @@ def test_cli_declared_commands_help(snow_config: Path, capsys: pytest.CaptureFix
 def test_cli_planned_commands_rejected(
     snow_config: Path, capsys: pytest.CaptureFixture
 ) -> None:
-    assert run_cli(["job", "list"]) == 1
+    assert run_cli(["mcp"]) == 1
     assert "not_available" in capsys.readouterr().err
 
 

@@ -39,6 +39,8 @@ __all__ = [
     "await_pairing",
     "check_command",
     "cancel_delegation",
+    "config_paths",
+    "config_show",
     "daemon_start",
     "daemon_status",
     "daemon_stop",
@@ -59,6 +61,7 @@ __all__ = [
     "report_stage",
     "resume_delegation",
     "run_command",
+    "run_doctor",
     "show_command",
     "show_delegation",
     "show_host",
@@ -71,6 +74,41 @@ __all__ = [
 
 def init_config(store: ConfigStore | None = None) -> dict[str, Any]:
     return (store or ConfigStore()).init()
+
+
+def config_paths() -> dict[str, Any]:
+    """Read-only view over the core configuration and runtime paths."""
+    from .config_inspect import inspect_paths
+
+    return inspect_paths()
+
+
+def config_show(
+    section: str = "all", models_config_path: str | None = None
+) -> dict[str, Any]:
+    """Read-only, redacted effective-configuration view."""
+    from .config_inspect import inspect_config
+
+    return inspect_config(section=section, models_config_path=models_config_path)
+
+
+def run_doctor(
+    *,
+    only: str | None = None,
+    network: bool = False,
+    config_path: str | None = None,
+    timeout: str | None = None,
+) -> dict[str, Any]:
+    """The structured offline-first diagnostic tree."""
+    from .doctor import parse_probe_timeout
+    from .doctor import run_doctor as _run_doctor
+
+    return _run_doctor(
+        only=only,
+        network=network,
+        config_path=config_path,
+        timeout_s=parse_probe_timeout(timeout),
+    )
 
 
 # ---- pairing (caller side stores peers; callee side stores pairings) ------------
@@ -360,7 +398,7 @@ def list_delegations(
         # mixed newest-first list; neither view would match the request.
         raise SnowError(
             "executor_list_type_unsupported",
-            f"The execution device's snow-agent predates the queue/history"
+            "The execution device's snow-agent predates the queue/history"
             " split and cannot serve this list view.",
             next_steps=(
                 "Upgrade snow-agent on the execution device ('snow-agent upgrade')"
@@ -1119,7 +1157,8 @@ async def _consume_one_turn(session: Any, task_text: str, api_key: str) -> dict[
 
     The turn generator is always iterated to its natural end (never abandoned
     at a terminal event), so closing it never throws GeneratorExit back into
-    the running loop.
+    the running loop. ``usage`` carries the terminal event's usage snapshot,
+    ``None`` for sessions (or test fakes) predating usage tracking.
     """
     from .agent_loop import TextDelta, TurnCancelled, TurnFailed, TurnFinished
 
@@ -1128,7 +1167,11 @@ async def _consume_one_turn(session: Any, task_text: str, api_key: str) -> dict[
         if isinstance(event, TextDelta):
             continue
         if isinstance(event, TurnFinished):
-            outcome = {"reply": event.reply, "files": _files_payload(event.files)}
+            outcome = {
+                "reply": event.reply,
+                "files": _files_payload(event.files),
+                "usage": getattr(event, "usage", None),
+            }
         elif isinstance(event, TurnFailed):
             outcome = SnowError(
                 event.code,
@@ -1251,6 +1294,10 @@ def agent_run_task(
         "reply": turn["reply"],
         "files": turn["files"],
     }
+    from .agent_usage import empty_usage_dict, usage_to_dict
+
+    snapshot = turn.get("usage")
+    result["usage"] = usage_to_dict(snapshot) if snapshot is not None else empty_usage_dict()
     if opened.model_fallback_from:
         result["model_fallback_from"] = opened.model_fallback_from
     return result

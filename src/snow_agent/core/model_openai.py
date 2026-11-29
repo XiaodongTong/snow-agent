@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .agent_models import ThinkingChoice
+from .agent_usage import TokenUsage, extract_openai_usage
 from .errors import SnowError
 from .logutil import log_event
 from .model_adapter_base import ModelAdapter
@@ -108,6 +109,7 @@ class OpenAIModelAdapter(ModelAdapter):
             "model": self._entry.model,
             "messages": self.encode_history(history),
             "stream": True,
+            "stream_options": {"include_usage": True},
         }
         if tool_schemas:
             request_kwargs["tools"] = tool_schemas
@@ -127,10 +129,16 @@ class OpenAIModelAdapter(ModelAdapter):
         reasoning_parts: list[str] = []
         client = _openai_sdk_client(self._entry.base_url, api_key)
         sdk_stream: Any = None
+        captured_usage: TokenUsage | None = None
         try:
-            sdk_stream = await client.chat.completions.create(**request_kwargs)
+            sdk_stream = await _create_stream(client, request_kwargs, self._entry.provider)
             finished = False
             async for chunk in sdk_stream:
+                # The usage frame arrives as a final chunk with empty choices;
+                # extract it before the choices check, never drop it.
+                raw_usage = getattr(chunk, "usage", None)
+                if raw_usage is not None:
+                    captured_usage = extract_openai_usage(raw_usage)
                 choices = getattr(chunk, "choices", None)
                 if not choices:
                     continue
@@ -188,7 +196,33 @@ class OpenAIModelAdapter(ModelAdapter):
         yield AssistantDone(NeutralMessage(role="assistant", parts=tuple(neutral_parts)))
         for event in parsed_events:
             yield event
-        yield StreamDone()
+        yield StreamDone(usage=captured_usage)
+
+
+async def _create_stream(client: Any, request_kwargs: dict[str, Any], provider: str) -> Any:
+    """Create the chat stream, falling back once without ``stream_options``.
+
+    Compat gateways that reject ``stream_options`` with a 400/422 naming the
+    field get exactly one retry without it (usage then stays unreported);
+    every other error propagates untouched.
+    """
+    try:
+        return await client.chat.completions.create(**request_kwargs)
+    except Exception as err:  # noqa: BLE001 - narrowed below
+        if not _is_stream_options_rejection(err):
+            raise
+    log_event("openai_stream_options_fallback", provider=provider)
+    retried = dict(request_kwargs)
+    retried.pop("stream_options", None)
+    return await client.chat.completions.create(**retried)
+
+
+def _is_stream_options_rejection(err: Exception) -> bool:
+    """Whether ``err`` is a 400/422 that names ``stream_options``."""
+    status = getattr(err, "status_code", None)
+    if status not in (400, 422):
+        return False
+    return "stream_options" in str(err).lower()
 
 
 @dataclass

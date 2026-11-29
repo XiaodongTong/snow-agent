@@ -22,15 +22,18 @@
   - **自测上报与受控提交**：Agent 完成实现和自测，CLI 当场校验上报与 Git 状态，并根据同一会话上报的提交信息完成 Git 提交；
   - **AI Native**：任何外部 Agent 无需预装专属 Prompt 或 Skill，仅凭 `--help` 分层帮助即可自主感知能力与排错。
 
-- **辅助能力：局域网配对与常用命令**
+- **辅助能力：局域网配对、常用命令与本地自动化**
   - **跨设备委派（HTTP 配对）**：被调用方 `daemon start --port <port>` 在局域网监听并输出 `http://<ip>:<port>` 地址；调用方 `host pair` 发起配对，到被调用方本机浏览器确认后获得与其 IP 绑定的长期凭据。凭据与来源 IP 缺一不可，未配对设备得不到任何服务；两个方向各自独立配对。配对后经 `--host` 使用委派与任务能力（`delegate submit/targets`、`task list/show/cancel/pause/delete/resume`），不开放任意命令的远程执行；
-  - **常用命令托管**：通过 `command` 将本机常用 CLI 注册为命名命令并自动检查可执行性，日常使用 `command run` 快速调用。
+  - **常用命令托管**：通过 `command` 将本机常用 CLI 注册为命名命令并自动检查可执行性，日常使用 `command run` 快速调用；
+  - **运维体检与配置查看**：`doctor` 一条命令输出七域结构化诊断树（环境、模型与搜索配置、daemon 与存储、配对设备、委派目标、job 存储），默认全离线，每项告警都带可执行的恢复建议；`config show/path` 只读、脱敏查看激活配置，坏一个文件不影响其余分区；
+  - **本地自动化**：`job add --every 5m / --cron …` 定义「定时采集 → 确定性粗筛 → 后续动作」闭环（六种确定性过滤规则），动作支持 command / exec / 内置 agent / 跨设备 delegate（幂等键并入既有委派队列）；调度复用同一个 daemon 进程，不补跑、防重入，规则未命中零开销。
 
 - **内置 Agent Loop（`agent`）**
   - **无参数即用**：交互式终端直接运行 `snow-agent` 即进入内置 Agent TUI，与选定模型流式对话并驱动工具执行；
   - **模型配置**：`models.yaml` 声明 openai / anthropic 协议模型条目（`id`/`provider`/`protocol`/`base_url`/`model`/`api_key_file`），或多供应商 `providers` 段（内联 key + 拉取的模型清单与思考强度选项，支持 `thinking_params` 思考参数映射覆盖与 `headers` 请求头覆盖）；首跑无配置时 TUI 向导或非交互 `agent providers` + `agent setup --provider ID --api-key-stdin`（密钥经 stdin 读取）选择供应商、拉取模型并保存；密钥不进命令行参数、环境变量与日志；`agent models` 离线查看已配置模型目录；
   - **工具与轮次**：Glob / Grep / Read / Write / Edit / Bash 六个工作区工具：文件工具严格限定在工作区内、可改写已有文件，`.git/`、`.env` 与密钥文件不可经文件工具触达；Bash 以工作区根为 cwd 执行 shell 命令，不受文件工具的路径与敏感文件保护约束；另有 WebFetch（读取网页与文本资源，HTML 转为可读文本）与 WebSearch（经用户自备凭据的搜索 provider 联网搜索，凭据以 `agent search` 或会话内 `/search` 配置，默认 provider 故障时自动切换）两个联网工具；轮次没有模型请求次数上限；
   - **两种使用方式**：`agent chat` 交互式多轮对话（内联运行、不占满全屏也不单独建滚动条：对话逐行打印进终端滚动缓冲，与其他输出共用终端原生滚动条，向上滚可回看前面的命令执行；`/model` 切换同协议或跨协议模型均保留当前对话上下文；`/search` 在会话内配置搜索 provider 并即时生效；运行中 enter 把草稿作为 Steer 在下一安全步进点注入当前轮、ctrl+n 排队待发（ctrl+p 提升队头，空闲时 Steer 优先逐条执行），ctrl+c 中断执行且保留全部待发项；ctrl+o 工具调用详情展开与 ctrl+t Final-only 只看结论视图，均只影响之后的输出），`agent run --task TEXT` 单轮前台执行并输出最终答案与改动文件清单（`--json` 结构化）。
+  - **用量与上下文可观测**：采集 OpenAI / Anthropic 流式 `usage`（cached / reasoning 明细），`agent run --json` 返回规范 `usage` 对象；`agent chat` 状态栏实时显示上下文窗口占比与累计 token（≥80% / ≥95% 着色告警），`/usage` 输出完整明细，为后续自动上下文压缩提供准确底座。
 
 ---
 
@@ -143,7 +146,7 @@ snow-agent agent sessions list                     # 查看、检视与删除已
 
 ## 当前边界
 
-以下能力仍在规划中，尚未交付：定时调度（`job`）、配置管理（`config`）、环境检查（`doctor`）与 MCP 接入。此外，跨设备委派的 HTTP 配对通道为本期新交付（仅同一局域网，明文 HTTP），持续完善中。
+以下能力仍在规划中，尚未交付：MCP 接入与内置 Agent 的自动上下文压缩（本期已交付精确的 token / 上下文占比采集与 `needs_compaction` 判定底座）。此外，跨设备委派的 HTTP 配对通道为本期新交付（仅同一局域网，明文 HTTP），持续完善中。
 
 ---
 

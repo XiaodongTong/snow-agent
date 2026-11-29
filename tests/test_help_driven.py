@@ -441,3 +441,118 @@ def test_agent_delegates_a_project_from_help_alone(
     code, payload = run_json(capsys, *stop_args, "--json")
     assert code == 0
     assert payload["was_running"] is True
+
+
+def test_agent_inspects_config_and_doctor_from_help_alone(
+    tmp_path: Path,
+    snow_config: Path,
+    capsys,
+) -> None:
+    root = help_text(capsys, "--help")
+    assert "config" in root and "doctor" in root
+
+    config_group = help_text(capsys, "config", "--help")
+    assert "path" in config_group and "show" in config_group
+
+    # Step 1: config path from the shown example, --json from the leaf help.
+    path_help = help_text(capsys, "config", "path", "--help")
+    path_args = derive_example(path_help, "snow-agent config path")
+    code, payload = run_json(capsys, *path_args, "--json")
+    assert code == 0
+    assert payload["config_dir"] == str(snow_config)
+    assert not snow_config.exists()  # the read-only contract holds
+
+    # Step 2: config show with a section discovered in the leaf help.
+    show_help = help_text(capsys, "config", "show", "--help")
+    assert "--section" in show_help and "models" in show_help
+    code, payload = run_json(capsys, "config", "show", "--section", "models", "--json")
+    assert code == 0
+    assert payload["section"] == "models"
+
+    # Step 3: doctor from the root help; the --only filter comes from the
+    # leaf help and errors name the valid categories.
+    doctor_help = help_text(capsys, "doctor", "--help")
+    assert "--only" in doctor_help and "--network" in doctor_help and "--strict" in doctor_help
+    code, payload = run_json(capsys, "doctor", "--only", "env", "--json")
+    assert code == 0
+    assert payload["mode"] == "offline"
+    assert [category["id"] for category in payload["categories"]] == ["env"]
+    code, payload = run_json(capsys, "doctor", "--only", "ghost", "--json")
+    assert code == 1
+    assert payload["error"]["code"] == "invalid_option_value"
+
+
+def test_agent_automates_a_job_from_help_alone(
+    tmp_path: Path,
+    snow_config: Path,
+    capsys,
+) -> None:
+    import conftest
+
+    conftest.make_argvdump(tmp_path)
+    probe_name = "probe"
+
+    # The agent registers the collector command first (reuse path from the
+    # existing command add flow), then builds the job on top of it.
+    add_help = help_text(capsys, "command", "add", "--help")
+    add_args = derive_example(add_help, "snow-agent command add")
+    substituted = list(add_args)
+    substituted[substituted.index("add") + 1] = probe_name  # the NAME argument
+    substituted[substituted.index("--bin") + 1] = "/bin/echo"
+    code, _payload = run_json(capsys, *substituted, "--json")
+    assert code == 0
+
+    job_group = help_text(capsys, "job", "--help")
+    for sub in ("add", "list", "show", "run-now", "history", "remove"):
+        assert sub in job_group
+
+    add_job_help = help_text(capsys, "job", "add", "--help")
+    assert "--every" in add_job_help and "--cron" in add_job_help
+    assert "--filter-mode" in add_job_help and "--action-kind" in add_job_help
+    import shlex
+
+    example_line = next(
+        line
+        for line in shown_commands(add_job_help)
+        if line.startswith("snow-agent job add")
+    )
+    # The example quotes its cron expression; the agent parses it like a
+    # shell would instead of a bare whitespace split.
+    args = shlex.split(example_line)[1:]
+    # The example names a probe command; the agent substitutes its own.
+    args = [probe_name if arg == "repo-status" else arg for arg in args]
+    code, payload = run_json(capsys, *args, "--json")
+    assert code == 0
+    job = payload["job"]
+    assert job["enabled"] is True
+    assert job["next_run_at"] is not None
+
+    list_help = help_text(capsys, "job", "list", "--help")
+    list_args = derive_example(list_help, "snow-agent job list")
+    code, payload = run_json(capsys, *list_args, "--json")
+    assert code == 0
+    assert [item["name"] for item in payload["jobs"]] == [job["name"]]
+
+    show_help = help_text(capsys, "job", "show", "--help")
+    show_args = derive_example(show_help, "snow-agent job show")
+    code, payload = run_json(capsys, *show_args, "--json")
+    assert code == 0
+    assert payload["job"]["name"] == job["name"]
+
+    run_now_help = help_text(capsys, "job", "run-now", "--help")
+    run_now_args = derive_example(run_now_help, "snow-agent job run-now")
+    code, payload = run_json(capsys, *run_now_args, "--json")
+    assert code == 0
+    assert payload["run"]["state"] in ("completed", "filtered")
+
+    history_help = help_text(capsys, "job", "history", "--help")
+    history_args = derive_example(history_help, "snow-agent job history")
+    code, payload = run_json(capsys, *history_args, "--json")
+    assert code == 0
+    assert payload["runs"]
+
+    remove_help = help_text(capsys, "job", "remove", "--help")
+    remove_args = derive_example(remove_help, "snow-agent job remove")
+    code, payload = run_json(capsys, *remove_args, "--json")
+    assert code == 0
+    assert payload["removed"] is True

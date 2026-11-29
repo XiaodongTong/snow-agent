@@ -7,6 +7,7 @@ from typing import Any, Protocol
 
 from ...core.agent_inbox import Delivery, InboxItem, SessionInbox
 from ...core.agent_loop import (
+    ContextUsageSnapshot,
     SteerInjected,
     TextDelta,
     ThinkingDelta,
@@ -16,6 +17,7 @@ from ...core.agent_loop import (
     TurnEvent,
     TurnFailed,
     TurnFinished,
+    UsageUpdated,
 )
 from ...core.agent_models import ModelEntry, ThinkingChoice, read_api_key
 from ...core.errors import SnowError
@@ -88,6 +90,9 @@ class ChatSession:
         self.last_outcome = ""
         self._tools_running: dict[str, str] = {}
         self._exit_pending = False
+        #: Latest usage / context snapshot (events or the live session);
+        #: ``None`` for sessions predating usage tracking.
+        self.usage_snapshot: ContextUsageSnapshot | None = None
 
     @property
     def turn_running(self) -> bool:
@@ -264,6 +269,7 @@ class ChatSession:
         )
         self._bind_inbox()
         self._inbox_paused = False
+        self.usage_snapshot = None
 
     def load_resumed_session(
         self, entry: ModelEntry, thinking: ThinkingChoice | None, history: tuple[Any, ...]
@@ -276,6 +282,7 @@ class ChatSession:
         self.entry = entry
         self.thinking = thinking
         self._inbox_paused = False
+        self.usage_snapshot = None
 
     def switch_model(self, entry: ModelEntry, thinking: ThinkingChoice | None) -> bool:
         if entry.id == self.entry.id and thinking == self.thinking:
@@ -295,7 +302,14 @@ class ChatSession:
                 self._post_error_line(
                     f"session model sync failed [{err.code}]: {err.message}", err
                 )
+        self._refresh_usage_snapshot()
         return True
+
+    def _refresh_usage_snapshot(self) -> None:
+        """Adopt the live session's snapshot (fresh ratio after a model swap)."""
+        snapshot = getattr(self.session, "usage_snapshot", None)
+        if snapshot is not None:
+            self.usage_snapshot = snapshot
 
     def _start_next(self) -> None:
         if (
@@ -408,6 +422,9 @@ class ChatSession:
             if not self.first_token_seen:
                 self.first_token_seen = True
                 self._changed()
+        elif isinstance(event, UsageUpdated):
+            self.usage_snapshot = event.snapshot
+            self._changed()
         elif isinstance(event, ToolCallStarted):
             self._tools_running[event.call_id] = event.name
             self._changed()
@@ -422,11 +439,20 @@ class ChatSession:
         elif isinstance(event, TurnFinished):
             outcome = "finished"
             self.clear_outcome()
+            terminal_usage = getattr(event, "usage", None)
+            if terminal_usage is not None:
+                self.usage_snapshot = terminal_usage
         elif isinstance(event, TurnFailed):
             outcome = self.last_outcome = "failed"
             self._inbox_paused |= pause_on_error
+            terminal_usage = getattr(event, "usage", None)
+            if terminal_usage is not None:
+                self.usage_snapshot = terminal_usage
         elif isinstance(event, TurnCancelled):
             outcome = self.last_outcome = "cancelled"
+            terminal_usage = getattr(event, "usage", None)
+            if terminal_usage is not None:
+                self.usage_snapshot = terminal_usage
         await self._presentation.show_event(event)
         if isinstance(event, TurnFailed):
             log_event(

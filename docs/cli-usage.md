@@ -476,7 +476,7 @@ snow-agent agent run --session s-9a1b2c3d4e5f6071 --task 'Follow up on that'
 - `--task TEXT` 必填且非空（空文本返回 `invalid_task_input`）；消费与 TUI 相同的轮次事件，只渲染最终答案与改动文件清单。
 - `--continue` / `--session ID` 与 `agent chat` 语义一致（互斥校验、工作区绑定校验、独占锁、模型回退），恢复后本轮接在该会话完整历史之后执行；`agent chat` 与 `agent run` 创建和消费的会话完全互通。
 - 与 `agent chat` 共用同一套 skill 发现、按需加载与执行能力（见下节）：非交互单轮任务同样支持 skill 触发、Snow 委派与任务管理。
-- 文本模式 stdout 先输出答案再输出改动文件清单与归属会话：`files:` 行加每行 `  <path> (<change>)`（`change` 为 `created`/`modified`），无改动输出 `no files changed`，末行 `session: <id>`；`--json` 成功输出 `{schema_version, ok, session_id, model:{id, provider, model}, reply, files}`（`files` 为 `[{path, change}]`，按首次改动顺序、先新建后修改保持 `created`；发生模型回退时附加 `model_fallback_from`），失败走统一错误信封，本轮改动文件在 `details.files`（同形状），失败轮次不写库、已存在会话保持原状。
+- 文本模式 stdout 先输出答案再输出改动文件清单与归属会话：`files:` 行加每行 `  <path> (<change>)`（`change` 为 `created`/`modified`），无改动输出 `no files changed`；供应商上报了流式用量时追加一行紧凑 `usage: in … · out … · total … [· cached … · reasoning … · ctx <p>% (x/y)]`（未上报则省略，不打印误导性零值），末行 `session: <id>`；`--json` 成功输出 `{schema_version, ok, session_id, model:{id, provider, model}, reply, files, usage}`（`files` 为 `[{path, change}]`，按首次改动顺序、先新建后修改保持 `created`；`usage` 为 `{input_tokens, output_tokens, total_tokens, cached_input_tokens, cache_creation_input_tokens, reasoning_tokens, requests, provider_reported, context_tokens, context_window, context_percent, context_source}`，`context_source` 为 `provider`（供应商上报）/`estimated`（历史估算）/`unknown`；发生模型回退时附加 `model_fallback_from`），失败走统一错误信封，本轮改动文件在 `details.files`（同形状），失败轮次不写库、已存在会话保持原状。
 
 ### 持久化会话（agent sessions）
 
@@ -552,6 +552,53 @@ agent 命令组的错误码：
 | `model_auth_failed` / `model_rate_limited` / `model_request_failed` / `model_stream_interrupted` / `model_request_timeout` | 供应商侧鉴权、限流、请求失败、流中断或超时 | 按 `next_steps` 重试或换模型 |
 | `turn_in_progress` / `turn_cancelled` | 重复提交 / 轮次被取消，含 `agent run` 被 Ctrl+C 中断（退出码 1，正在运行的命令随之终止）；改动文件在 `details.files` | 等当前轮结束或重新提交 |
 
+## config：只读配置查看
+
+```bash
+snow-agent config path
+snow-agent config path --json
+snow-agent config show
+snow-agent config show --section models
+snow-agent config show --section models --config ./llm/models.yaml --json
+```
+
+- `config path` 输出配置目录与来源（`env:SNOW_AGENT_CONFIG_DIR` / `default_dev` / `default_release`）、开发/发布运行时判定，以及每个核心文件（config.json、pairings.json、models.yaml、search.yaml、tasks.sqlite3、agent_sessions.sqlite3、jobs.sqlite3、provider-catalog.json、daemon.pid、logs/、tasks/）的 `[exists|missing]` 与权限位。严格只读：缺失的目录与文件不会被创建。
+- `config show --section` 取 `all`（默认）`| paths | env | hosts | commands | models | search | jobs | daemon`；非法值报 `invalid_option_value`。models 分区只显示密钥来源与是否已配置（`key_source`/`key_configured`）与自定义 header 名称列表；env 分区中 URL 形态的值剥离 `user:pass@`。
+- 单个文件损坏只把对应分区标为 `status: "invalid"` 并附 `error:{code, message, next_steps}`，其余分区照常输出。
+
+## doctor：结构化健康诊断
+
+```bash
+snow-agent doctor
+snow-agent doctor --only env,models
+snow-agent doctor --network --timeout 3s
+snow-agent doctor --strict --json
+```
+
+- 默认完全离线，覆盖 7 个域：`env`（Python ≥ 3.10、git、/bin/sh、CLI 解析、配置目录权限）、`models`（models.yaml 解析与凭据存在性、目录缓存 TTL）、`search`、`daemon`（进程判活与 tasks.sqlite3 只读核对）、`hosts`（legacy SSH 告警）、`adapters`（六大委派目标探测）、`jobs`。
+- 文本输出为缩进诊断树（`[PASS]/[WARN]/[FAIL]/[SKIP] <id>: <summary>`，末尾汇总与去重 `next:` 步骤）；`--json` 输出 `{schema_version, ok, status, mode, duration_ms, summary:{pass,warn,fail,skip}, categories, next_steps}`。
+- 退出码：有 `fail`（或 `--strict` 下有 `warn`）为 1，否则 0。`--only` 逗号分隔域过滤（未知域报 `invalid_option_value`）；`--network` 增加只读探针（已配对 host 的 `targets` RPC 与模型端点 `/models`，各受 `--timeout` 约束）。
+
+## job：定时采集 → 确定性粗筛 → 后续动作
+
+```bash
+snow-agent job add inbox-alert --every 5m --collect-command unread \
+  --filter-mode stdout_nonempty --action-kind command --action-command notify
+snow-agent job add nightly-check --cron '0 9 * * 1-5' --tz Asia/Shanghai \
+  --collect-command repo-status --action-kind command --action-command repo-status
+snow-agent job add cleanup --spec job.yaml        # JSON/YAML：schedule/collector/filter/action/overlap_policy
+snow-agent job list [--enabled-only]
+snow-agent job show NAME
+snow-agent job run-now NAME                       # 前台立即执行一次；状态进入 job history
+snow-agent job history NAME --limit 20
+snow-agent job enable NAME / job disable NAME / job remove NAME
+```
+
+- 调度：`--every DURATION`（最小 10s）或 `--cron '5字段'`（支持 `*`、`*/step`、范围、列表，星期 0 与 7 均为周日；`--tz` 为 IANA 名称或 `local`）。新建 job 默认启用并立即计算 `next_run_at`；`enable` 从现在重算（停机不补跑），`disable` 只清空下次触发时间、不打断运行中的轮次。
+- 粗筛：`--filter-mode` 六种确定性规则（`always`/`exit_code`/`stdout_nonempty`/`contains`/`regex`/`json_path` + `negate`），正则在 `job add` 时预校验；未命中结束为 `filtered`、不触发动作，采集退出码不在 `expect_exit_codes`（默认 `[0]`）记为采集失败。
+- 动作四类：`command`/`exec`（本机执行；默认把采集 stdout 作为 stdin，`SNOW_JOB_NAME`/`SNOW_JOB_RUN_ID`/`SNOW_JOB_TRIGGER` 注入元数据）、`agent`（内置 Agent 单轮；模板支持 `{{collector_stdout}}`，缺省时尾部追加采集输出）、`delegate`（标准委派提交，幂等键 `job-<name>-<run-id>`，遵守 Task-FIFO；本机提交需 daemon 运行）。
+- 调度复用 Task Daemon 进程（`daemon start` 后生效）；同一 job 同时最多一个运行（`overlap_policy=skip`），死 runner 被自动回收标记 `job_runner_died`，每个 job 的历史保留最近 100 条。`daemon status` 的 `jobs` 字段展示总数/启用数/运行数。
+
 ## 规划中的命令
 
-`job`（定时/事件调度）、`config`、`doctor`、`mcp` 已在命令树声明但未实现，调用返回结构化 `not_available`。
+`mcp` 已在命令树声明但未实现，调用返回结构化 `not_available`。

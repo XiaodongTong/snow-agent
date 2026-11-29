@@ -410,7 +410,9 @@ AGENT_RUN = _leaf(
         " Text output is the answer, then"
         " 'files:' with one '  <path> (<change>)' line per changed file in"
         " first-change order, or 'no files changed' when the turn made none,"
-        " and a final 'session: <id>' line naming the saved session."
+        " then a compact 'usage: ...' token summary line when the provider"
+        " reported streaming usage, and a final 'session: <id>' line naming"
+        " the saved session."
         " --json mode carries exactly one result object; failed or cancelled"
         " turns return the error envelope with the same files list in"
         " details.files."
@@ -447,9 +449,14 @@ AGENT_RUN = _leaf(
     ),
     output=(
         "stdout: the final answer, then 'files:' with '  <path> (<change>)'"
-        " rows or 'no files changed', then 'session: <id>' (text mode);"
+        " rows or 'no files changed', then a 'usage: ...' line when the"
+        " provider reported usage, then 'session: <id>' (text mode);"
         " --json: {schema_version, ok, session_id, model:{id, provider,"
-        " model}, reply, files:[{path, change}]} plus model_fallback_from"
+        " model}, reply, files:[{path, change}], usage:{input_tokens,"
+        " output_tokens, total_tokens, cached_input_tokens,"
+        " cache_creation_input_tokens, reasoning_tokens, requests,"
+        " provider_reported, context_tokens, context_window,"
+        " context_percent, context_source}} plus model_fallback_from"
         " when the saved session's model is no longer configured."
     ),
     errors=(

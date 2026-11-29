@@ -62,6 +62,7 @@ from typing import Any
 from .agent_inbox import InboxItem, SessionInbox
 from .agent_models import ModelEntry, ThinkingChoice
 from .agent_tools import FileChange, WorkspaceTools
+from .agent_usage import ContextUsageSnapshot, SessionUsageTracker, resolve_context_window
 from .errors import SnowError
 from .model_adapter import (
     AssistantDone,
@@ -138,16 +139,31 @@ class ToolCallFinished:
 
 
 @dataclass(frozen=True)
+class UsageUpdated:
+    """The usage / context occupancy changed after a model sub-request.
+
+    Emitted once per sub-request right after the assistant message joined
+    the history, carrying the tracker's current snapshot; display-only
+    (the transcript never prints it).
+    """
+
+    snapshot: ContextUsageSnapshot
+
+
+@dataclass(frozen=True)
 class TurnFinished:
     """The model produced the final answer for this turn.
 
     ``files`` lists what the turn changed (``FileChange`` entries with
     ``path`` and ``change`` of ``"created"`` / ``"modified"``), in
-    first-change order; shell-side edits are not tracked.
+    first-change order; shell-side edits are not tracked. ``usage`` carries
+    the session usage snapshot at turn end, or ``None`` when the running
+    session predates usage tracking.
     """
 
     reply: str
     files: tuple[FileChange, ...]
+    usage: ContextUsageSnapshot | None = None
 
 
 @dataclass(frozen=True)
@@ -182,6 +198,7 @@ class TurnFailed:
     next_steps: tuple[str, ...]
     files: tuple[FileChange, ...]
     rolled_back_steers: tuple[InboxItem, ...] = ()
+    usage: ContextUsageSnapshot | None = None
 
 
 @dataclass(frozen=True)
@@ -194,6 +211,7 @@ class TurnCancelled:
 
     files: tuple[FileChange, ...]
     rolled_back_steers: tuple[InboxItem, ...] = ()
+    usage: ContextUsageSnapshot | None = None
 
 
 TurnEvent = (
@@ -202,6 +220,7 @@ TurnEvent = (
     | ToolCallStarted
     | ToolCallFinished
     | SteerInjected
+    | UsageUpdated
     | TurnFinished
     | TurnFailed
     | TurnCancelled
@@ -340,6 +359,10 @@ class AgentSession:
         self._cancel_event = asyncio.Event()
         self._running = False
         self._thinking = thinking
+        window, window_source = resolve_context_window(entry)
+        self._usage_tracker = SessionUsageTracker(
+            context_window=window, context_window_source=window_source
+        )
 
     @property
     def entry(self) -> ModelEntry:
@@ -360,6 +383,20 @@ class AgentSession:
     def inbox(self) -> SessionInbox:
         """The steer / queue inbox this session drains at safe step boundaries."""
         return self._inbox
+
+    @property
+    def usage_snapshot(self) -> ContextUsageSnapshot:
+        """The current token usage / context occupancy snapshot."""
+        return self._usage_tracker.snapshot()
+
+    def needs_compaction(self, threshold: float = 0.8) -> bool:
+        """Whether the context window occupancy reached ``threshold``.
+
+        The single compaction signal for any future automatic history
+        compaction; ``False`` when the window or occupancy is unknown.
+        """
+        ratio = self._usage_tracker.snapshot().context_ratio
+        return ratio is not None and ratio >= threshold
 
     def bind_inbox(self, inbox: SessionInbox) -> None:
         """Share one inbox between the UI layer and this session.
@@ -429,6 +466,8 @@ class AgentSession:
         self._entry = entry
         self._adapter = adapter
         self._thinking = thinking
+        window, window_source = resolve_context_window(entry)
+        self._usage_tracker.configure_context_window(window, window_source)
 
     def cancel(self) -> None:
         """Request cancellation of the running turn (asyncio-safe).
@@ -468,6 +507,7 @@ class AgentSession:
         self._running = True
         snapshot = list(self._history)
         before_files = self._tools.changed_files()
+        self._usage_tracker.begin_turn()
         # A fresh event per turn keeps the flag bound to the running loop
         # and drops stale cancellation requests from between turns.
         self._cancel_event = asyncio.Event()
@@ -498,9 +538,11 @@ class AgentSession:
                         )
                         if event is _CANCELLED:
                             self._restore_history(snapshot)
+                            self._usage_tracker.rollback_turn()
                             yield TurnCancelled(
                                 self._turn_files(before_files),
                                 rolled_back_steers=tuple(injected_steers),
+                                usage=self._usage_tracker.snapshot(),
                             )
                             return
                         if event is _TIMED_OUT:
@@ -518,6 +560,10 @@ class AgentSession:
                         elif isinstance(event, AssistantDone):
                             assistant_message = event.message
                         elif isinstance(event, StreamDone):
+                            # The request really happened: its reported usage
+                            # joins the session totals even if the turn later
+                            # fails or cancels (billing already occurred).
+                            self._usage_tracker.record_request(event.usage)
                             continue
                 except StopAsyncIteration:
                     pass  # stream complete; AssistantDone carries the message
@@ -535,6 +581,7 @@ class AgentSession:
                     await self._shutdown_request(stream, anext_task, cancel_task)
                 if timed_out:
                     self._restore_history(snapshot)
+                    self._usage_tracker.rollback_turn()
                     yield TurnFailed(
                         "model_request_timeout",
                         f"The model response of {self._entry.id!r} exceeded the"
@@ -545,20 +592,24 @@ class AgentSession:
                         ),
                         files=self._turn_files(before_files),
                         rolled_back_steers=tuple(injected_steers),
+                        usage=self._usage_tracker.snapshot(),
                     )
                     return
                 if failure is not None:
                     self._restore_history(snapshot)
+                    self._usage_tracker.rollback_turn()
                     yield TurnFailed(
                         failure.code,
                         failure.message,
                         next_steps=failure.next_steps,
                         files=self._turn_files(before_files),
                         rolled_back_steers=tuple(injected_steers),
+                        usage=self._usage_tracker.snapshot(),
                     )
                     return
                 if assistant_message is None:
                     self._restore_history(snapshot)
+                    self._usage_tracker.rollback_turn()
                     yield TurnFailed(
                         "model_stream_interrupted",
                         f"The response stream of model {self._entry.id!r} ended"
@@ -566,26 +617,38 @@ class AgentSession:
                         next_steps=("Retry the task; if it persists, switch models.",),
                         files=self._turn_files(before_files),
                         rolled_back_steers=tuple(injected_steers),
+                        usage=self._usage_tracker.snapshot(),
                     )
                     return
 
                 self._history.extend(normalize_neutral_message(assistant_message))
+                # The assistant message is part of the context now: report
+                # the occupancy (provider-derived or estimated) for this
+                # sub-request before the loop continues.
+                self._usage_tracker.update_context(self._history)
+                yield UsageUpdated(self._usage_tracker.snapshot())
                 if not batch:
                     # Safe step boundary 2 (tool-free response): before the
                     # turn would finish, pending steers are injected and the
                     # loop continues with the next model request instead.
                     if self._cancel_event.is_set():
                         self._restore_history(snapshot)
+                        self._usage_tracker.rollback_turn()
                         yield TurnCancelled(
                             self._turn_files(before_files),
                             rolled_back_steers=tuple(injected_steers),
+                            usage=self._usage_tracker.snapshot(),
                         )
                         return
                     steers = self._drain_steers_at_safe_boundary(injected_steers)
                     if steers:
                         yield SteerInjected(items=steers)
                         continue
-                    yield TurnFinished("".join(text_parts), self._turn_files(before_files))
+                    yield TurnFinished(
+                        "".join(text_parts),
+                        self._turn_files(before_files),
+                        usage=self._usage_tracker.finish_turn(),
+                    )
                     return
 
                 results: list[dict[str, Any]] = []
@@ -625,6 +688,7 @@ class AgentSession:
                     # not escape the loop and corrupt the session state
                     self._interrupt_tools()
                     self._restore_history(snapshot)
+                    self._usage_tracker.rollback_turn()
                     yield TurnFailed(
                         "tool_execution_failed",
                         "A tool call failed unexpectedly; the turn was"
@@ -632,6 +696,7 @@ class AgentSession:
                         next_steps=("Retry the task; if it persists, simplify it.",),
                         files=self._turn_files(before_files),
                         rolled_back_steers=tuple(injected_steers),
+                        usage=self._usage_tracker.snapshot(),
                     )
                     return
                 if self._cancel_event.is_set():
@@ -639,9 +704,11 @@ class AgentSession:
                     # call's result was discarded): the snapshot restore keeps
                     # the protocol history free of half-paired tool calls.
                     self._restore_history(snapshot)
+                    self._usage_tracker.rollback_turn()
                     yield TurnCancelled(
                         self._turn_files(before_files),
                         rolled_back_steers=tuple(injected_steers),
+                        usage=self._usage_tracker.snapshot(),
                     )
                     return
                 self._history.extend(
@@ -655,13 +722,16 @@ class AgentSession:
         except asyncio.CancelledError:
             self._interrupt_tools()
             self._restore_history(snapshot)
+            self._usage_tracker.rollback_turn()
             yield TurnCancelled(
                 self._turn_files(before_files),
                 rolled_back_steers=tuple(injected_steers),
+                usage=self._usage_tracker.snapshot(),
             )
         except GeneratorExit:
             self._interrupt_tools()
             self._restore_history(snapshot)
+            self._usage_tracker.rollback_turn()
             raise
         finally:
             self._running = False
