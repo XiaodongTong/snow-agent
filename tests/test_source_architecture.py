@@ -187,6 +187,7 @@ INDEPENDENT_MODULES = [
     *[
         f"{CORE}.{module}"
         for module in (
+            "agent_inbox",
             "agent_session_codec",
             "agent_session_schema",
             "agent_session_store",

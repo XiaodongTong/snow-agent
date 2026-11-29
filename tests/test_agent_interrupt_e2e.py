@@ -26,6 +26,7 @@ from test_agent_first_run_e2e import (
     _chat_env,
     _press,
     _sse_delta,
+    _wait_chat_requests,
 )
 
 pytestmark = [
@@ -282,3 +283,139 @@ models:
     assert (workspace / "out" / "late.md").read_text(encoding="utf-8") == (
         "after thirteen rounds"
     )
+
+
+# ---- mid-turn steer and queue through the real PTY ---------------------------------
+
+
+class SteerTurnEndpoints(LocalEndpoints):
+    """Turn 1 issues one finishing Bash call; later turns answer with text."""
+
+    def chat_stream_chunks(self, body: dict) -> list[str]:
+        count = len(self.chat_requests)
+        if count == 1:
+            args = json.dumps({"command": "sleep 4", "timeout": 60})
+            return [
+                _sse_delta(
+                    {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call-steer-1",
+                                "type": "function",
+                                "function": {"name": "Bash", "arguments": args},
+                            }
+                        ]
+                    }
+                ),
+                _sse_delta({}, finish_reason="tool_calls"),
+                "data: [DONE]\n\n",
+            ]
+        reply = "steered reply" if count == 2 else "queued reply"
+        return [
+            _sse_delta({"content": reply}),
+            _sse_delta({}, finish_reason="stop"),
+            "data: [DONE]\n\n",
+        ]
+
+
+def _last_user_text(body: dict) -> str:
+    for message in reversed(body["messages"]):
+        if message.get("role") == "user":
+            return str(message.get("content", ""))
+    return ""
+
+
+def test_chat_steering_injects_at_boundary_and_queue_starts_next_turn(
+    tmp_path: Path,
+) -> None:
+    """Steer rides request 2 after the tool result; the queue item rides
+    request 3 as its own turn."""
+    endpoints = SteerTurnEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
+    try:
+        cli.wait_for("ready")
+        _press(cli, "run the command", gap=0.3)
+        _press(cli, "\r", gap=0.3)
+        _wait_chat_requests(endpoints, 1)
+        # steer while the 4s Bash runs: enter goes to the steer channel
+        _press(cli, "focus on the README", gap=0.2)
+        _press(cli, "\r", gap=0.2)
+        # ctrl+n queues a follow-up for after the turn
+        _press(cli, "afterwards list tests", gap=0.2)
+        _press(cli, "\x0e", gap=0.2)
+
+        # request 2: the steer injected after the paired tool result, and
+        # never the queued item
+        _wait_chat_requests(endpoints, 2)
+        cli.wait_for("↳ steer: focus on the README")
+        second = endpoints.chat_requests[1]["messages"]
+        assert _last_user_text(endpoints.chat_requests[1]) == "focus on the README"
+        assert second[-2]["role"] == "tool"
+        assert second[-3]["role"] == "assistant"
+        assert "afterwards list tests" not in json.dumps(second)
+
+        # the finished turn hands the idle boundary to the queued item:
+        # request 3 continues the committed history (steer + reply kept) and
+        # opens the queue item's own turn with a fresh assistant request
+        _wait_chat_requests(endpoints, 3)
+        third = endpoints.chat_requests[2]["messages"]
+        assert _last_user_text(endpoints.chat_requests[2]) == "afterwards list tests"
+        assert third[-2] == {"role": "assistant", "content": "steered reply"}
+        cli.wait_for("queued reply")
+
+        _press(cli, _CTRL_C, _CTRL_C)
+        exit_code = cli.wait_exit(timeout=10)
+        assert exit_code == 0, f"the chat exited with {exit_code}"
+    finally:
+        cli.close()
+        endpoints.stop()
+
+
+def test_chat_queue_survives_ctrl_c_and_resumes_afterwards(tmp_path: Path) -> None:
+    """ctrl+c during a running Bash keeps the queued item pending; enter
+    resumes and the queue item starts as the next request."""
+    endpoints = SteerTurnEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
+    try:
+        cli.wait_for("ready")
+        _press(cli, "run the command", gap=0.3)
+        _press(cli, "\r", gap=0.3)
+        _wait_chat_requests(endpoints, 1)
+        # queue while the Bash runs, then stop the turn
+        _press(cli, "queued survives", gap=0.2)
+        _press(cli, "\x0e", gap=0.2)
+        cli.wait_for("queue [1] queued survives")
+        _press(cli, _CTRL_C)
+        started = time.monotonic()
+        plain = ""
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            plain = cli.raw_output().decode("utf-8", "replace")
+            if "turn cancelled." in plain:
+                break
+            time.sleep(0.1)
+        assert "turn cancelled." in plain, f"tail:\n{plain[-800:]}"
+        assert time.monotonic() - started < 10.0  # not the 60s Bash timeout
+        # the queue item is kept pending behind the pause, nothing new runs
+        cli.wait_for("paused (1 queued)")
+        assert len(endpoints.chat_requests) == 1
+
+        # an empty-draft enter resumes: the queue item becomes request 2
+        _press(cli, "\r", gap=0.3)
+        _wait_chat_requests(endpoints, 2)
+        assert _last_user_text(endpoints.chat_requests[1]) == "queued survives"
+        cli.wait_for("steered reply")  # the endpoints' scripted second reply
+
+        _press(cli, _CTRL_C, _CTRL_C)
+        exit_code = cli.wait_exit(timeout=10)
+        assert exit_code == 0, f"the chat exited with {exit_code}"
+    finally:
+        cli.close()
+        endpoints.stop()

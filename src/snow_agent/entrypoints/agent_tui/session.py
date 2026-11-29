@@ -1,12 +1,13 @@
-"""Chat session and FIFO turn lifecycle, driven by the host event loop."""
+"""Chat session and steer / queue turn lifecycle, driven by the host event loop."""
 
 from __future__ import annotations
 
-from collections import deque
 from collections.abc import Callable, Coroutine
 from typing import Any, Protocol
 
+from ...core.agent_inbox import Delivery, InboxItem, SessionInbox
 from ...core.agent_loop import (
+    SteerInjected,
     TextDelta,
     ThinkingDelta,
     ToolCallFinished,
@@ -70,7 +71,9 @@ class ChatSession:
         self._tools = tools
         self._session_factory = session_factory
         self._persistence = persistence
+        self._inbox = SessionInbox()
         self.session = _call_factory(session_factory, entry, tools, thinking, initial_history)
+        self._bind_inbox()
         self._presentation = presentation
         self._start_worker = start_worker
         self._defer = defer
@@ -79,8 +82,7 @@ class ChatSession:
 
         self._active: object | None = None
         self._settled: object | None = None
-        self._queue: deque[str] = deque()
-        self.queue_paused = False
+        self._inbox_paused = False
         self.stopping = False
         self.first_token_seen = False
         self.last_outcome = ""
@@ -92,8 +94,45 @@ class ChatSession:
         return self._active is not None
 
     @property
+    def inbox(self) -> SessionInbox:
+        """The shared steer / queue inbox feeding the active session."""
+        return self._inbox
+
+    @property
+    def pending_items(self) -> tuple[InboxItem, ...]:
+        return self._inbox.pending_items
+
+    @property
+    def pending_steers(self) -> tuple[InboxItem, ...]:
+        return self._inbox.pending_steers
+
+    @property
+    def pending_queues(self) -> tuple[InboxItem, ...]:
+        return self._inbox.pending_queues
+
+    @property
+    def has_pending_inbox(self) -> bool:
+        return self._inbox.has_pending
+
+    @property
+    def inbox_paused(self) -> bool:
+        """Whether the idle boundary holds deliveries after a stop or failure."""
+        return self._inbox_paused
+
+    # Back-compat aliases: the pre-steer FIFO queue surface. ``queued_messages``
+    # lists every pending item's text (steers first), ``queue_paused`` is the
+    # same pause flag under its old name.
+    @property
     def queued_messages(self) -> tuple[str, ...]:
-        return tuple(self._queue)
+        return tuple(item.text for item in self._inbox.pending_items)
+
+    @property
+    def queue_paused(self) -> bool:
+        return self._inbox_paused
+
+    @queue_paused.setter
+    def queue_paused(self, value: bool) -> None:
+        self._inbox_paused = bool(value)
 
     @property
     def current_tool(self) -> str | None:
@@ -102,31 +141,90 @@ class ChatSession:
     def clear_outcome(self) -> None:
         self.last_outcome = ""
 
-    def submit(self, text: str) -> None:
+    def _bind_inbox(self) -> None:
+        """Share the inbox with a rebuilt loop session (best effort)."""
+        bind = getattr(self.session, "bind_inbox", None)
+        if callable(bind):
+            bind(self._inbox)
+
+    def submit(
+        self,
+        text: str,
+        *,
+        delivery: Delivery = "queue",
+        resume_if_paused: bool = True,
+    ) -> InboxItem | None:
+        """Enqueue one input; starts the next turn from the idle boundary.
+
+        Steer items submitted while a turn runs are injected by the loop at
+        its next safe step boundary; queue items stay pending until the turn
+        ends. An idle (non-running) submission clears the pause flag and
+        starts immediately unless ``resume_if_paused`` is False, so callers
+        can keep a paused inbox paused while the user reorganizes it.
+        """
         if self._exit_pending:
-            return
-        self._queue.append(text)
-        if not self.turn_running:
-            self.queue_paused = False
+            return None
+        item = self._inbox.enqueue(text, delivery)
+        log_event(
+            "agent_inbox_enqueued",
+            delivery=item.delivery,
+            pending_steers=len(self._inbox.pending_steers),
+            pending_queues=len(self._inbox.pending_queues),
+        )
+        if not self.turn_running and resume_if_paused:
+            self._inbox_paused = False
         self._start_next()
+        return item
+
+    def submit_steer(self, text: str, *, resume_if_paused: bool = True) -> InboxItem | None:
+        """Submit on the steer channel (mid-turn correction or next turn)."""
+        return self.submit(text, delivery="steer", resume_if_paused=resume_if_paused)
+
+    def submit_queue(self, text: str, *, resume_if_paused: bool = True) -> InboxItem | None:
+        """Submit on the queue channel (delivered after the current turn)."""
+        return self.submit(text, delivery="queue", resume_if_paused=resume_if_paused)
+
+    def promote_queued(self) -> InboxItem | None:
+        """Promote the earliest queued item to the steer channel."""
+        item = self._inbox.promote_oldest_queue()
+        if item is not None:
+            log_event(
+                "agent_inbox_promoted",
+                pending_steers=len(self._inbox.pending_steers),
+                pending_queues=len(self._inbox.pending_queues),
+            )
+            self._changed()
+        return item
 
     def resume(self) -> None:
-        if self.queue_paused and self._queue and not self.turn_running:
-            self.queue_paused = False
+        if self._inbox_paused and self._inbox and not self.turn_running:
+            self._inbox_paused = False
             self._start_next()
 
+    def recall_pending(self) -> InboxItem | None:
+        """Pop the most recently submitted pending item back for editing."""
+        item = self._inbox.recall_latest()
+        if item is not None:
+            if not self._inbox and not self.turn_running:
+                self._inbox_paused = False
+            log_event(
+                "agent_inbox_recalled",
+                pending_steers=len(self._inbox.pending_steers),
+                pending_queues=len(self._inbox.pending_queues),
+            )
+            self._changed()
+        return item
+
     def recall_queued(self) -> str | None:
-        if not self._queue:
-            return None
-        text = self._queue.pop()
-        self._changed()
-        return text
+        """Back-compat wrapper returning only the recalled text."""
+        item = self.recall_pending()
+        return item.text if item is not None else None
 
     def request_stop(self) -> None:
         if not self.turn_running or self.stopping:
             return
         self.stopping = True
-        self.queue_paused = True
+        self._inbox_paused = True
         try:
             self.session.cancel()
         except Exception:  # noqa: BLE001 - cancel must never break the TUI
@@ -164,7 +262,8 @@ class ChatSession:
         self.session = _call_factory(
             self._session_factory, self.entry, self._tools, self.thinking
         )
-        self.queue_paused = False
+        self._bind_inbox()
+        self._inbox_paused = False
 
     def load_resumed_session(
         self, entry: ModelEntry, thinking: ThinkingChoice | None, history: tuple[Any, ...]
@@ -173,9 +272,10 @@ class ChatSession:
         self.session = _call_factory(
             self._session_factory, entry, self._tools, thinking, tuple(history)
         )
+        self._bind_inbox()
         self.entry = entry
         self.thinking = thinking
-        self.queue_paused = False
+        self._inbox_paused = False
 
     def switch_model(self, entry: ModelEntry, thinking: ThinkingChoice | None) -> bool:
         if entry.id == self.entry.id and thinking == self.thinking:
@@ -185,6 +285,7 @@ class ChatSession:
             switch(entry, thinking=thinking)
         else:
             self.session = _call_factory(self._session_factory, entry, self._tools, thinking)
+            self._bind_inbox()
         self.entry = entry
         self.thinking = thinking
         if self._persistence is not None:
@@ -201,18 +302,21 @@ class ChatSession:
             self._exit_pending
             or self.turn_running
             or self._settled is not None
-            or self.queue_paused
-            or not self._queue
+            or self._inbox_paused
+            or not self._inbox
         ):
             self._changed()
             return
-        text = self._queue.popleft()
+        item = self._inbox.pop_next_turn()
+        if item is None:
+            self._changed()
+            return
         ticket = self._active = object()
         self.first_token_seen = False
         self.clear_outcome()
-        self._presentation.begin_turn(text)
+        self._presentation.begin_turn(item.text)
         self._changed()
-        self._start_worker(self._run_turn(ticket, text))
+        self._start_worker(self._run_turn(ticket, item.text))
 
     async def _run_turn(self, ticket: object, text: str) -> None:
         if self._active is not ticket:
@@ -229,7 +333,10 @@ class ChatSession:
                 await self._present(
                     TurnFailed(err.code, err.message, tuple(err.next_steps or ()), ()),
                     model,
-                    pause_on_error=False,
+                    # A pending inbox must not ride a key failure into an
+                    # auto-retry loop; without one, keep the old no-pause
+                    # behaviour so an empty idle state stays explorable.
+                    pause_on_error=bool(self._inbox),
                 )
                 return
             try:
@@ -307,17 +414,35 @@ class ChatSession:
         elif isinstance(event, ToolCallFinished):
             self._tools_running.pop(event.call_id, None)
             self._changed()
+        elif isinstance(event, SteerInjected):
+            # The steers left the inbox at the loop's safe boundary: refresh
+            # the pending preview and let the transcript print the block.
+            log_event("agent_steer_injected", model=model, count=len(event.items))
+            self._changed()
         elif isinstance(event, TurnFinished):
             outcome = "finished"
             self.clear_outcome()
         elif isinstance(event, TurnFailed):
             outcome = self.last_outcome = "failed"
-            self.queue_paused |= pause_on_error
+            self._inbox_paused |= pause_on_error
         elif isinstance(event, TurnCancelled):
             outcome = self.last_outcome = "cancelled"
         await self._presentation.show_event(event)
         if isinstance(event, TurnFailed):
-            log_event("agent_turn_end", model=model, outcome=outcome, code=event.code)
+            log_event(
+                "agent_turn_end",
+                model=model,
+                outcome=outcome,
+                code=event.code,
+                rolled_back_steers=len(event.rolled_back_steers) or None,
+            )
+        elif isinstance(event, TurnCancelled):
+            log_event(
+                "agent_turn_end",
+                model=model,
+                outcome=outcome,
+                rolled_back_steers=len(event.rolled_back_steers) or None,
+            )
         elif outcome is not None:
             log_event("agent_turn_end", model=model, outcome=outcome)
 

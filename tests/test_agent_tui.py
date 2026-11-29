@@ -11,6 +11,7 @@ from textual import events
 from textual.widgets import Input, OptionList, Static, TextArea
 
 from _agent_tui_harness import (
+    DrainSteer,
     FakeTuiSession,
     WaitBrief,
     WaitCancel,
@@ -564,14 +565,20 @@ def test_ctrl_d_running_and_escape_idle_do_nothing(tmp_path: Path) -> None:
 
 
 
-def test_running_enter_queues_fifo_and_executes_once(tmp_path: Path) -> None:
+def test_running_enter_steers_and_ctrl_n_queues_fifo(tmp_path: Path) -> None:
+    """Running enter steers the turn; ctrl+n queues for the next turn.
+
+    The steer is consumed once at the scripted safe boundary (one
+    SteerInjected event, printed into the scrollback), the queue item never
+    rides the running turn and starts as its own turn afterwards.
+    """
     first, second = make_entries(tmp_path)
     session = FakeTuiSession(
         first,
         [
-            [WaitBrief(), TurnFinished("one", ())],
-            [WaitBrief(), TurnFinished("two", ())],
-            [TurnFinished("three", ())],
+            # second WaitBrief holds the turn open so ctrl+n lands mid-turn
+            [WaitBrief(), DrainSteer(wait=True), WaitBrief(), TurnFinished("one", ())],
+            [TurnFinished("two", ())],
         ],
     )
     app = make_app(tmp_path, {first.id: session}, first, second)
@@ -585,24 +592,27 @@ def test_running_enter_queues_fifo_and_executes_once(tmp_path: Path) -> None:
             await type_text(pilot, "task one")
             await pilot.press("enter")
             await wait_until(lambda: app.turn_running, pilot)
-            # queue two follow-ups while the first turn runs
-            await type_text(pilot, "task two")
+            # running enter goes to the steer channel
+            await type_text(pilot, "steer now")
             await pilot.press("enter")
-            await pilot.pause()
-            await type_text(pilot, "task three")
-            await pilot.press("enter")
-            await pilot.pause()
-            # task two is queued (or already popped into the running turn);
-            # task three must still be waiting
-            assert "task three" in app.queued_messages
-            assert app.turn_running
-            # each queued message runs exactly once, in FIFO order
+            # the scripted boundary drains the steer exactly once
             await wait_until(
-                lambda: session.turn_texts == ["task one", "task two", "task three"],
+                lambda: "↳ steer: steer now" in transcript_lines(app), pilot
+            )
+            assert app.pending_steers == ()
+            # ctrl+n goes to the queue channel: never injected mid-turn
+            await type_text(pilot, "queued later")
+            await pilot.press("ctrl+n")
+            await wait_until(
+                lambda: [item.text for item in app.pending_queues] == ["queued later"],
                 pilot,
             )
+            # the queue item starts as its own turn after the current one
+            await wait_until(
+                lambda: session.turn_texts == ["task one", "queued later"], pilot
+            )
             assert not app.turn_running
-            assert app.queued_messages == ()
+            assert not app.pending_items
 
     asyncio.run(scenario())
 
@@ -1270,5 +1280,378 @@ def test_stop_before_worker_starts_does_not_send_or_advance_queue(tmp_path: Path
         await workers.pop(0)
         continuations.pop(0)()
         assert model.turn_texts == ["next"]
+
+    asyncio.run(scenario())
+
+
+# ---- steer / queue inbox: preview, promote, commands, pause ------------------------
+
+
+def test_queue_view_distinguishes_steer_and_queue_and_stays_within_4_lines(
+    tmp_path: Path,
+) -> None:
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(first, [[WaitCancel(), TurnCancelled(())]])
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            box = app.query_one("#input", TextArea)
+            box.focus()
+            await pilot.pause()
+            await type_text(pilot, "running task")
+            await pilot.press("enter")
+            await wait_until(lambda: app.turn_running, pilot)
+            view = app.query_one("#queue-view", Static)
+            assert view.display is False  # hidden while the inbox is empty
+            await type_text(pilot, "steer item")
+            await pilot.press("enter")
+            await type_text(pilot, "queued item")
+            await pilot.press("ctrl+n")
+            await wait_until(lambda: view.display is True, pilot)
+            content = str(view.content)
+            assert "steer [1] steer item" in content
+            assert "queue [1] queued item" in content
+            # three more queue items: the preview caps at 4 lines total
+            for extra in ("q3", "q4", "q5"):
+                await type_text(pilot, extra)
+                await pilot.press("ctrl+n")
+            await wait_until(lambda: "+2 more" in str(view.content), pilot)
+            assert len(str(view.content).splitlines()) <= 4
+            await pilot.press("ctrl+c")  # deterministic turn end
+            await wait_until(lambda: not app.turn_running, pilot)
+
+    asyncio.run(scenario())
+
+
+def test_ctrl_p_promotes_oldest_queue_without_touching_draft(tmp_path: Path) -> None:
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(first, [[WaitCancel(), TurnCancelled(())]])
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            box = app.query_one("#input", TextArea)
+            box.focus()
+            await pilot.pause()
+            await type_text(pilot, "running task")
+            await pilot.press("enter")
+            await wait_until(lambda: app.turn_running, pilot)
+            await type_text(pilot, "first q")
+            await pilot.press("ctrl+n")
+            await type_text(pilot, "second q")
+            await pilot.press("ctrl+n")
+            await wait_until(lambda: len(app.pending_queues) == 2, pilot)
+            # ctrl+p promotes the oldest queue item and leaves the draft alone
+            box.text = "draft in progress"
+            await pilot.press("ctrl+p")
+            await pilot.pause()
+            assert box.text == "draft in progress"
+            assert [item.text for item in app.pending_steers] == ["first q"]
+            assert [item.text for item in app.pending_queues] == ["second q"]
+            # '/steer' without an argument promotes the remaining one
+            box.text = ""
+            await type_text(pilot, "/steer")
+            await pilot.press("enter")
+            await pilot.pause()
+            assert [item.text for item in app.pending_steers] == ["first q", "second q"]
+            assert app.pending_queues == ()
+            # nothing left to promote: a short usage hint is printed instead
+            await type_text(pilot, "/steer")
+            await pilot.press("enter")
+            await pilot.pause()
+            assert any("queue one first" in line for line in transcript_lines(app))
+            await pilot.press("ctrl+c")  # deterministic turn end
+            await wait_until(lambda: not app.turn_running, pilot)
+
+    asyncio.run(scenario())
+
+
+def test_steer_and_queue_slash_commands_dispatch(tmp_path: Path) -> None:
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(
+        first, [[TurnFinished("ok", ())], [TurnFinished("ok2", ())]]
+    )
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            box = app.query_one("#input", TextArea)
+            box.focus()
+            await pilot.pause()
+            # /steer TEXT while idle starts the turn right away
+            await type_text(pilot, "/steer check the docs")
+            await pilot.press("enter")
+            await wait_until(lambda: not app.turn_running, pilot)
+            assert session.turn_texts == ["check the docs"]
+            # /queue TEXT starts the next turn from the idle boundary too
+            await type_text(pilot, "/queue later thing")
+            await pilot.press("enter")
+            await wait_until(lambda: not app.turn_running, pilot)
+            assert session.turn_texts == ["check the docs", "later thing"]
+            # /queue without an argument lists the (empty) pending items
+            await type_text(pilot, "/queue")
+            await pilot.press("enter")
+            await pilot.pause()
+            assert any("inbox is empty." in line for line in transcript_lines(app))
+
+    asyncio.run(scenario())
+
+
+def test_ctrl_c_keeps_pending_inbox_then_double_press_exits(tmp_path: Path) -> None:
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(first, [[WaitBrief(), TurnCancelled(())]])
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            box = app.query_one("#input", TextArea)
+            box.focus()
+            await pilot.pause()
+            await type_text(pilot, "running task")
+            await pilot.press("enter")
+            await wait_until(lambda: app.turn_running, pilot)
+            await type_text(pilot, "steer keep")
+            await pilot.press("enter")
+            await type_text(pilot, "queue keep")
+            await pilot.press("ctrl+n")
+            await wait_until(lambda: app.pending_items, pilot)
+            await pilot.press("ctrl+c")  # stop the turn, keep both channels
+            await wait_until(lambda: not app.turn_running, pilot)
+            assert [item.text for item in app.pending_steers] == ["steer keep"]
+            assert [item.text for item in app.pending_queues] == ["queue keep"]
+            assert app.queue_paused is True
+            assert app._exit_window_open is True
+            # the exit prompt outranks everything; after it closes the
+            # paused counts with both channels are visible
+            status = str(app.query_one("#status", Static).content)
+            assert "再按一次 Ctrl+C 退出" in status
+            await pilot.press("escape")  # cancels the exit window only
+            await pilot.pause()
+            status = str(app.query_one("#status", Static).content)
+            assert "paused (1 steer, 1 queued)" in status
+            assert "ctrl+p steer" not in status  # the steer hint needs queue-only
+            # the window must be re-opened and confirmed to quit; both presses
+            # go in one batch so the 2s window cannot expire in between
+            await pilot.press("ctrl+c", "ctrl+c")
+            await pilot.pause()
+            assert not app.is_running
+
+    asyncio.run(scenario())
+
+
+def test_paused_inbox_recall_resume_and_keep_queueing(tmp_path: Path) -> None:
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(
+        first,
+        [
+            [WaitCancel(), TurnCancelled(())],
+            [TurnFinished("A", ())],
+            [TurnFinished("B", ())],
+            [TurnFinished("Q", ())],
+        ],
+    )
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            box = app.query_one("#input", TextArea)
+            box.focus()
+            await pilot.pause()
+            await type_text(pilot, "first")
+            await pilot.press("enter")
+            await wait_until(lambda: app.turn_running, pilot)
+            # steer A, steer B, queue Q while the turn runs
+            await type_text(pilot, "steer A")
+            await pilot.press("enter")
+            await type_text(pilot, "steer B")
+            await pilot.press("enter")
+            await type_text(pilot, "queue Q")
+            await pilot.press("ctrl+n")
+            await wait_until(lambda: len(app.pending_items) == 3, pilot)
+            await pilot.press("ctrl+c")
+            await wait_until(lambda: not app.turn_running, pilot)
+            assert app.queue_paused is True
+            # up recalls the most recently submitted pending item (queue Q)
+            await pilot.press("up")
+            await pilot.pause()
+            assert box.text == "queue Q"
+            # ctrl+n re-queues it and the pause holds
+            await pilot.press("ctrl+n")
+            await pilot.pause()
+            assert app.queue_paused is True
+            assert len(app.pending_items) == 3
+            # empty enter resumes: steers go first, in FIFO order
+            box.text = ""
+            await pilot.press("enter")
+            await wait_until(
+                lambda: session.turn_texts == ["first", "steer A", "steer B", "queue Q"],
+                pilot,
+            )
+            assert app.queue_paused is False
+            assert not app.pending_items
+
+    asyncio.run(scenario())
+
+
+def test_clear_refused_with_pending_steer(tmp_path: Path) -> None:
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(first, [[WaitBrief(), TurnFinished("one", ())]])
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            box = app.query_one("#input", TextArea)
+            box.focus()
+            await pilot.pause()
+            await type_text(pilot, "running task")
+            await pilot.press("enter")
+            await wait_until(lambda: app.turn_running, pilot)
+            await type_text(pilot, "steer pending")
+            await pilot.press("enter")
+            await pilot.press("ctrl+c")  # idle + paused with a pending steer
+            await wait_until(lambda: not app.turn_running, pilot)
+            await type_text(pilot, "/clear")
+            await pilot.press("enter")
+            await pilot.pause()
+            assert any(
+                "recall pending messages (up)" in line for line in transcript_lines(app)
+            )
+            assert [item.text for item in app.pending_steers] == ["steer pending"]
+            assert app.session is session  # the conversation was not reset
+
+    asyncio.run(scenario())
+
+
+def test_narrow_terminal_keeps_input_usable(tmp_path: Path) -> None:
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(first, [[WaitCancel(), TurnCancelled(())]])
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(52, 16)) as pilot:
+            await pilot.pause()
+            box = app.query_one("#input", TextArea)
+            box.focus()
+            await pilot.pause()
+            await type_text(pilot, "running task")
+            await pilot.press("enter")
+            await wait_until(lambda: app.turn_running, pilot)
+            await type_text(pilot, "steer item")
+            await pilot.press("enter")
+            await type_text(pilot, "queued item")
+            await pilot.press("ctrl+n")
+            await wait_until(lambda: app.pending_items, pilot)
+            status = str(app.query_one("#status", Static).content)
+            # the narrow layout drops the steer/queue hints, keeps stop
+            assert "ctrl+c stop" in status
+            assert "enter steer" not in status
+            assert box.region.height >= 1  # the draft input never collapses
+            await pilot.press("ctrl+c")  # deterministic turn end
+            await wait_until(lambda: not app.turn_running, pilot)
+
+    asyncio.run(scenario())
+
+
+# ---- ChatSession-level steer / queue contracts -------------------------------------
+
+
+class _Recording:
+    """Minimal TurnPresentation double recording begin/show order."""
+
+    def __init__(self) -> None:
+        self.begins: list[str] = []
+        self.events: list[Any] = []
+
+    def begin_turn(self, text: str) -> None:
+        self.begins.append(text)
+
+    async def show_event(self, event: Any) -> None:
+        self.events.append(event)
+
+    def finish_turn(self) -> None:
+        pass
+
+
+def _make_chat(entry: ModelEntry, model: FakeTuiSession) -> Any:
+    from snow_agent.entrypoints.agent_tui.session import ChatSession
+
+    workers: list[Any] = []
+    continuations: list[Any] = []
+    return (
+        ChatSession(
+            entry,
+            None,
+            None,
+            lambda *_args: model,
+            presentation=_Recording(),
+            start_worker=workers.append,
+            defer=continuations.append,
+            changed=lambda: None,
+            exit_chat=lambda: None,
+        ),
+        workers,
+        continuations,
+    )
+
+
+def test_chat_session_idle_boundary_prefers_steers(tmp_path: Path) -> None:
+    entry, _second = make_entries(tmp_path)
+    model = FakeTuiSession(
+        entry, [[TurnFinished("s", ())], [TurnFinished("q", ())]]
+    )
+    chat, workers, continuations = _make_chat(entry, model)
+
+    async def scenario() -> None:
+        chat.submit_steer("s item")
+        chat.submit_queue("q item")  # lands behind the running steer turn
+        await workers.pop(0)
+        assert model.turn_texts == ["s item"]
+        assert chat.queued_messages == ("q item",)
+        continuations.pop(0)()  # releases the idle boundary
+        await workers.pop(0)
+        assert model.turn_texts == ["s item", "q item"]
+        continuations.pop(0)()
+        assert not chat.turn_running and not chat.pending_items
+
+    asyncio.run(scenario())
+
+
+def test_key_failure_pauses_only_with_pending_items(tmp_path: Path) -> None:
+    entry, _second = make_entries(tmp_path)
+    model = FakeTuiSession(
+        entry, [[TurnFinished("a", ())], [TurnFinished("b", ())], [TurnFinished("c", ())]]
+    )
+    chat, workers, continuations = _make_chat(entry, model)
+
+    async def scenario() -> None:
+        chat.submit("a")
+        await workers.pop(0)
+        continuations.pop(0)()
+        # the credential file disappears behind the running turn
+        entry.api_key_path.unlink()
+        chat.submit("b")
+        chat.submit("c")  # pending while turn b's key read fails
+        await workers.pop(0)
+        continuations.pop(0)()  # release the FIFO handoff first
+        key_failure = chat._presentation.events[-1]
+        assert key_failure.code == "model_api_key_invalid"
+        # a pending item must not ride the failure into an auto-retry loop
+        assert chat.queue_paused is True
+        assert chat.queued_messages == ("c",)
+        assert not workers
+
+        # restoring the key and resuming delivers the pending item
+        entry.api_key_path.write_text("fake-tui-key\n", encoding="utf-8")
+        chat.resume()
+        await workers.pop(0)
+        continuations.pop(0)()
+        assert model.turn_texts == ["a", "c"]
 
     asyncio.run(scenario())

@@ -13,6 +13,7 @@ from typing import Any
 
 from textual.widgets import OptionList, TextArea
 
+from snow_agent.core.agent_loop import SteerInjected
 from snow_agent.core.agent_models import ModelEntry
 from snow_agent.core.agent_tools import WorkspaceTools
 from snow_agent.entrypoints import tui
@@ -35,6 +36,21 @@ class WaitBrief:
 
 
 
+class DrainSteer:
+    """Script step that mimics the loop's safe step boundary.
+
+    Consumes every pending steer from the bound inbox and yields one
+    ``SteerInjected`` event; queue items stay pending like in the real loop.
+    With ``wait=True`` it first polls for a pending steer (bounded), so
+    multi-keystroke pilot typing does not race the scripted boundary.
+    """
+
+    def __init__(self, *, wait: bool = False, timeout: float = 8.0) -> None:
+        self.wait = wait
+        self.timeout = timeout
+
+
+
 class FakeTuiSession:
     """Scripted AgentSession stand-in; each entry of ``turns`` is one turn."""
 
@@ -46,10 +62,14 @@ class FakeTuiSession:
         self.cancel_requested = False
         self._cancel_event = asyncio.Event()
         self.running = False
+        self.inbox: Any = None  # bound by ChatSession.bind_inbox when shared
 
     def switch_model(self, entry: ModelEntry, *, thinking: Any = None) -> None:
         self.entry = entry
         self.thinking = thinking
+
+    def bind_inbox(self, inbox: Any) -> None:
+        self.inbox = inbox
 
     async def run_turn(self, user_text: str, api_key: str) -> Any:
         self.running = True
@@ -62,6 +82,17 @@ class FakeTuiSession:
                     continue
                 if isinstance(step, WaitBrief):
                     await asyncio.sleep(2.0)
+                    continue
+                if isinstance(step, DrainSteer):
+                    if step.wait:
+                        deadline = asyncio.get_event_loop().time() + step.timeout
+                        while not (self.inbox is not None and self.inbox.has_steers):
+                            if asyncio.get_event_loop().time() > deadline:
+                                break
+                            await asyncio.sleep(0.05)
+                    steers = self.inbox.drain_steers() if self.inbox is not None else ()
+                    if steers:
+                        yield SteerInjected(items=steers)
                     continue
                 yield step
         finally:

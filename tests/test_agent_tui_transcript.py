@@ -11,6 +11,7 @@ from rich.cells import cell_len
 from rich.style import Style
 
 from snow_agent.core.agent_loop import (
+    SteerInjected,
     TextDelta,
     ThinkingDelta,
     ToolCallFinished,
@@ -720,3 +721,104 @@ def test_palette_styles_lines_with_sgr() -> None:
     assert "error[model_auth_failed]: rejected" in strip_sgr(error_chunk)
     styled = [chunk for chunk in rec.chunks if "\x1b[" in chunk]
     assert len(styled) >= 5
+
+
+# ---- steer injection blocks ---------------------------------------------------------
+
+
+def _steer_event(*texts: str) -> Any:
+    from snow_agent.core.agent_inbox import InboxItem
+
+    return SteerInjected(
+        items=tuple(
+            InboxItem(index + 1, text, "steer") for index, text in enumerate(texts)
+        )
+    )
+
+
+def test_steer_block_flushes_answer_then_prints_and_keeps_streaming() -> None:
+    writer, rec = make_writer(width=60)
+    writer.begin_turn("task")
+    feed(writer, TextDelta("narration before the steer\n"))
+    feed(writer, _steer_event("actually check notes/"))
+    feed(writer, TextDelta("after steer"))
+    feed(writer, TurnFinished("after steer", ()))
+    lines = rec.lines
+    assert lines[0] == "❯ task"
+    assert "narration before the steer" in lines  # normal mode keeps it visible
+    steer_index = lines.index("↳ steer: actually check notes/")
+    assert steer_index > lines.index("narration before the steer")
+    assert "after steer" in lines
+    # the reply after the steer prints once (no duplicated tail)
+    assert lines.count("after steer") == 1
+
+
+def test_steer_block_hangs_continuation_lines_and_wraps() -> None:
+    writer, rec = make_writer(width=30)
+    writer.begin_turn("task")
+    feed(writer, _steer_event("first line\nsecond line"))
+    # the steer block opens with the standard blank separator after the user block
+    assert rec.lines == ["❯ task", "", "↳ steer: first line", "  second line"]
+
+
+def test_steer_block_merges_items_into_one_chunk() -> None:
+    writer, rec = make_writer(width=60)
+    writer.begin_turn("task")
+    feed(writer, _steer_event("steer one", "steer two"))
+    # one steer block chunk after the user block: both items share it
+    assert len(rec.chunks) == 2
+    assert rec.chunks[1] == "\n↳ steer: steer one\n↳ steer: steer two\n"
+
+
+def test_final_only_still_prints_the_steer_block() -> None:
+    writer, rec = make_writer(width=60, final_only=True)
+    writer.begin_turn("task")
+    feed(writer, TextDelta("narration to drop\n"))
+    feed(writer, _steer_event("pivot now"))
+    feed(writer, TextDelta("the answer\n"), TurnFinished("the answer\n", ()))
+    text = rec.text
+    assert "narration to drop" not in text  # unprinted narration is dropped
+    assert "↳ steer: pivot now" in rec.lines  # steer boundary stays visible
+    assert "the answer" in rec.lines
+
+
+def test_cancelled_and_failed_turns_note_rolled_back_steers() -> None:
+    writer, rec = make_writer(width=70)
+    writer.begin_turn("task")
+    feed(writer, _steer_event("rolled away"))
+    from snow_agent.core.agent_inbox import InboxItem
+
+    rolled = (InboxItem(1, "rolled away", "steer"),)
+    feed(writer, TurnCancelled((), rolled_back_steers=rolled))
+    assert "turn cancelled." in rec.lines
+    cancelled_note = " ".join(rec.text.split())
+    assert (
+        "note: 1 mid-turn steer(s) rolled back with the cancelled turn;"
+        " pending items kept." in cancelled_note
+    )
+    feed(writer, TurnFailed("model_auth_failed", "rejected", ("retry",), (), rolled))
+    failed_note = " ".join(rec.text.split())
+    assert (
+        "note: 1 mid-turn steer(s) rolled back with the failed turn;"
+        " pending items kept." in failed_note
+    )
+
+
+def test_terminal_outcomes_without_steers_print_no_rollback_note() -> None:
+    writer, rec = make_writer(width=70)
+    writer.begin_turn("task")
+    feed(writer, TurnCancelled(()))
+    assert "turn cancelled." in rec.lines
+    assert not any("rolled back" in line for line in rec.lines)
+
+
+def test_steer_palette_falls_back_to_user_style() -> None:
+    """A palette without a steer style renders steer rows with the user style."""
+    from snow_agent.core.agent_inbox import InboxItem
+
+    palette = TranscriptPalette(user=Style(color="red"))
+    writer, rec = make_writer(width=60, palette=palette)
+    writer.begin_turn("task")
+    feed(writer, SteerInjected(items=(InboxItem(1, "styled", "steer"),)))
+    styled = "\n".join(rec.chunks)
+    assert "\x1b[31m" in styled  # the user (red) style carried the steer row

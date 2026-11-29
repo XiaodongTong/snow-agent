@@ -18,6 +18,7 @@ from typing import Any
 from rich.cells import cell_len
 from rich.control import Control
 from rich.style import Style
+from rich.text import Text
 from textual.app import WINDOWS, App, ComposeResult
 from textual.binding import Binding
 from textual.color import Color, ColorParseError
@@ -272,12 +273,27 @@ class AgentTuiApp(App[None]):
 
     @property
     def queued_messages(self) -> tuple[str, ...]:
-        """The follow-up messages waiting to run after the current turn."""
+        """Pending inbox texts in priority order (steers first) - back-compat."""
         return self._chat.queued_messages
 
     @property
+    def pending_items(self) -> tuple[Any, ...]:
+        """The pending steer and queue items in consumption priority order."""
+        return self._chat.pending_items
+
+    @property
+    def pending_steers(self) -> tuple[Any, ...]:
+        """The pending mid-turn steer items."""
+        return self._chat.pending_steers
+
+    @property
+    def pending_queues(self) -> tuple[Any, ...]:
+        """The pending follow-up queue items."""
+        return self._chat.pending_queues
+
+    @property
     def queue_paused(self) -> bool:
-        """Whether the queue is paused after a cancel or failure."""
+        """Whether deliveries are paused after a stop or failure."""
         return self._chat.queue_paused
 
     @property
@@ -427,39 +443,49 @@ class AgentTuiApp(App[None]):
         driver.flush()
         self.screen._compositor_refresh()
 
+    def _theme_style(self, name: str, *, dim: bool = False) -> Style | None:
+        """One theme CSS variable as a rich Style (dim fallback when unset)."""
+        variables = self.get_css_variables()
+        base = (variables.get(name) or "").split()[0]
+        try:
+            color = Color.parse(base)
+            rich_color = None if color.auto else color.rich_color
+        except (ColorParseError, ValueError):
+            rich_color = None
+        if rich_color is None:
+            return Style(dim=True) if dim else None
+        return Style(color=rich_color, dim=dim)
+
     def _transcript_palette(self) -> TranscriptPalette:
         """Map the running theme's colors onto transcript block styles."""
-        variables = self.get_css_variables()
-
-        def style(name: str, *, dim: bool = False) -> Style | None:
-            base = (variables.get(name) or "").split()[0]
-            try:
-                color = Color.parse(base)
-                rich_color = None if color.auto else color.rich_color
-            except (ColorParseError, ValueError):
-                rich_color = None
-            if rich_color is None:
-                return Style(dim=True) if dim else None
-            return Style(color=rich_color, dim=dim)
-
-        muted = style("foreground", dim=True)
+        muted = self._theme_style("foreground", dim=True)
         return TranscriptPalette(
-            user=style("accent"),
+            user=self._theme_style("accent"),
+            steer=self._theme_style("accent"),
             banner=muted,
             thinking=muted,
             detail=muted,
             divider=muted,
-            tool=style("secondary"),
-            note=style("success"),
-            files=style("success"),
-            error=style("error"),
+            tool=self._theme_style("secondary"),
+            note=self._theme_style("success"),
+            files=self._theme_style("success"),
+            error=self._theme_style("error"),
         )
 
     # ---- status rows ----------------------------------------------------------
 
+    def _pending_counts(self) -> str:
+        """`1 steer, 2 queued`-style counts of the pending inbox items."""
+        parts = []
+        if self._chat.pending_steers:
+            parts.append(f"{len(self._chat.pending_steers)} steer")
+        if self._chat.pending_queues:
+            parts.append(f"{len(self._chat.pending_queues)} queued")
+        return ", ".join(parts)
+
     def _update_status(self) -> None:
         chat = self._chat
-        queued = chat.queued_messages
+        has_pending = chat.has_pending_inbox
         activity = chat.current_tool
         state_class = "status-idle"
         if self._exit_window_open:
@@ -470,14 +496,22 @@ class AgentTuiApp(App[None]):
             state_class = "status-busy"
         elif chat.turn_running:
             state_class = "status-busy"
-            if not chat.first_token_seen:
-                text = "thinking…  ctrl+c stop"
-            elif activity:
-                text = f"tool: {activity}…  ctrl+c stop"
+            if activity:
+                activity_label = f"tool: {activity}…"
+            elif chat.first_token_seen:
+                activity_label = "generating…"
             else:
-                text = "generating…  ctrl+c stop"
-        elif chat.queue_paused and queued:
-            text = f"paused ({len(queued)} queued) · enter resume · ↑ edit"
+                activity_label = "thinking…"
+            # Narrow terminals keep only the stop hint; the steer / queue
+            # gestures stay documented in /help.
+            if self.size.width and self.size.width < 68:
+                text = f"{activity_label}  ctrl+c stop"
+            else:
+                text = f"{activity_label}  enter steer · ctrl+n queue · ctrl+c stop"
+        elif chat.queue_paused and has_pending:
+            text = f"paused ({self._pending_counts()}) · enter resume · ↑ edit"
+            if chat.pending_queues and not chat.pending_steers:
+                text += " · ctrl+p steer"
             state_class = "status-paused"
         elif chat.last_outcome == "failed":
             text = "failed · retry or /model"
@@ -487,12 +521,12 @@ class AgentTuiApp(App[None]):
         else:
             text = "ready"
         if (
-            queued
+            has_pending
             and not chat.turn_running
             and not chat.queue_paused
             and not self._exit_window_open
         ):
-            text += f" · {len(queued)} queued"
+            text += f" · {self._pending_counts()}"
         for cls in ("status-idle", "status-busy", "status-paused", "status-error", "status-exit"):
             self._status_widget.remove_class(cls)
         self._status_widget.add_class(state_class)
@@ -515,18 +549,31 @@ class AgentTuiApp(App[None]):
 
     def _refresh_queue_view(self) -> None:
         view = self._queue_view
-        queued = self.queued_messages
-        if not queued:
+        items = self.pending_items
+        if not items:
             view.update("")
             view.display = False
             return
-        lines = [
-            f"queued [{index + 1}] {_one_line(text)}"
-            for index, text in enumerate(queued[:3])
-        ]
-        if len(queued) > 3:
-            lines.append(f"  … +{len(queued) - 3} more")
-        view.update("\n".join(lines))
+        steers = len(self.pending_steers)
+        accent = self._theme_style("accent")
+        secondary = self._theme_style("secondary")
+        content = Text()
+        for index, item in enumerate(items[:3]):
+            if index:
+                content.append("\n")
+            if index < steers:
+                # Steers inject at the next safe step boundary of the
+                # running turn; the label text keeps them identifiable
+                # even without color.
+                content.append(f"steer [{index + 1}] ", style=accent)
+            else:
+                content.append(
+                    f"queue [{index - steers + 1}] ", style=secondary
+                )
+            content.append(_one_line(item.text))
+        if len(items) > 3:
+            content.append(f"\n  … +{len(items) - 3} more")
+        view.update(content)
         view.display = True
 
     def on_text_area_changed(self, event: Any) -> None:
@@ -663,7 +710,12 @@ class AgentTuiApp(App[None]):
                 )
                 return
             self._writer.post_line(f"skill {entry.name} [{entry.source}] triggered.", "note")
-            self.submit_message(f"Load the skill '{entry.name}' and follow its instructions.")
+            # A skill run must not hijack an unrelated running turn: always
+            # queue it and let the idle boundary start it.
+            self._chat.submit(
+                f"Load the skill '{entry.name}' and follow its instructions.",
+                delivery="queue",
+            )
             return
         lines = ["skills (use /skills <name> to run):"]
         for entry in catalog.entries:
@@ -677,6 +729,34 @@ class AgentTuiApp(App[None]):
     def _command_view(self, _argument: str) -> None:
         self._input.set_draft("")
         self.toggle_final_only()
+
+    def _command_steer(self, argument: str) -> None:
+        """/steer [TEXT]: steer now; without TEXT promote the oldest queued."""
+        self._input.set_draft("")
+        if argument:
+            self.submit_steer(argument)
+            return
+        if not self.promote_queued():
+            self._writer.post_line(
+                "/steer: give the correction text, or queue one first"
+                " (ctrl+n / /queue TEXT) to promote it.",
+                "note",
+            )
+
+    def _command_queue(self, argument: str) -> None:
+        """/queue [TEXT]: queue a follow-up; without TEXT list pending items."""
+        self._input.set_draft("")
+        if argument:
+            self.submit_queue(argument)
+            return
+        steers, queues = self.pending_steers, self.pending_queues
+        if not steers and not queues:
+            self._writer.post_line("inbox is empty.", "note")
+            return
+        counts = " · ".join(
+            [f"{len(steers)} steer" if steers else "", f"{len(queues)} queued" if queues else ""]
+        )
+        self._writer.post_line(f"pending: {counts}.", "note")
 
     def _command_clear(self, _argument: str) -> None:
         if self._session_switch_blocked("clear"):
@@ -692,9 +772,9 @@ class AgentTuiApp(App[None]):
         self._start_fresh_session("new session · model context reset")
 
     def _session_switch_blocked(self, action: str) -> bool:
-        if self.turn_running or self.queued_messages:
+        if self.turn_running or self._chat.has_pending_inbox:
             self._writer.post_line(
-                f"Stop the turn (ctrl+c) and recall queued messages (up)"
+                f"Stop the turn (ctrl+c) and recall pending messages (up)"
                 f" before you {action}.",
                 "note",
             )
@@ -815,8 +895,24 @@ class AgentTuiApp(App[None]):
 
     # ---- submissions and modals ---------------------------------------------------
 
+    def _resume_on_submit(self) -> bool:
+        """Whether a queued/steered draft may clear a paused idle inbox."""
+        return not (self._chat.inbox_paused and not self._chat.turn_running)
+
     def submit_message(self, text: str) -> None:
         self._chat.submit(text)
+
+    def submit_steer(self, text: str) -> None:
+        """Steer the running turn (or start the next turn when idle)."""
+        self._chat.submit_steer(text, resume_if_paused=self._resume_on_submit())
+
+    def submit_queue(self, text: str) -> None:
+        """Queue the draft behind the current turn; a paused inbox stays paused."""
+        self._chat.submit_queue(text, resume_if_paused=self._resume_on_submit())
+
+    def promote_queued(self) -> bool:
+        """ctrl+p: promote the oldest queued item to steer; never the draft."""
+        return self._chat.promote_queued() is not None
 
     def recall_queued(self) -> str | None:
         return self._chat.recall_queued()

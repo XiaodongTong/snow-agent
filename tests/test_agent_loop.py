@@ -29,6 +29,7 @@ from snow_agent.core import agent_loop, model_adapter, model_anthropic, model_op
 from snow_agent.core.agent_loop import (
     AgentSession,
     LoopLimits,
+    SteerInjected,
     TextDelta,
     ToolCallFinished,
     ToolCallStarted,
@@ -57,7 +58,9 @@ from snow_agent.core.model_adapter import (
     ThinkingPart,
     ToolCallInvalid,
     ToolCallPart,
+    ToolResultPart,
     _anthropic_base_url,
+    neutral_user_message,
 )
 from snow_agent.core.model_adapter import (
     TextDelta as AdapterTextDelta,
@@ -2417,3 +2420,283 @@ def test_session_cross_protocol_switch_with_thinking_and_tools(
         {"type": "text", "text": "OpenAI follow-up answer"}
     ]
 
+
+
+# ---- mid-turn steer at safe step boundaries ---------------------------------------
+
+
+def _enqueue_during_tool(
+    session: AgentSession,
+    tools: WorkspaceTools,
+    monkeypatch: pytest.MonkeyPatch,
+    *items: tuple[str, str],
+) -> None:
+    """Enqueue inbox items when the first tool executes (worker thread)."""
+    original = tools.execute
+    armed = {"first": True}
+
+    def execute(name: str, params: dict) -> dict:
+        if armed["first"]:
+            armed["first"] = False
+            for text, delivery in items:
+                session.inbox.enqueue(text, delivery=delivery)  # type: ignore[arg-type]
+        return original(name, params)
+
+    monkeypatch.setattr(tools, "execute", execute)
+
+
+def test_steer_injected_after_tool_batch_pairing(tmp_path, monkeypatch):
+    """Boundary 1: both tool results are paired before the steer joins."""
+    first = _glob_call("call_1")
+    second = AdapterToolCall(
+        call_id="call_2", name="Write", arguments={"path": "out/x.md", "content": "x"}
+    )
+    (tmp_path / "out").mkdir()
+    session, fake, tools = _make_session(
+        tmp_path,
+        monkeypatch,
+        [_tool_request(first, second), _final("adjusted")],
+    )
+    _enqueue_during_tool(
+        session, tools, monkeypatch, ("focus on notes/", "steer"), ("later task", "queue")
+    )
+    events = _collect(session)
+    kinds = [type(event) for event in events]
+    assert kinds == [
+        ToolCallStarted,
+        ToolCallFinished,
+        ToolCallStarted,
+        ToolCallFinished,
+        SteerInjected,
+        TextDelta,
+        TurnFinished,
+    ]
+    injected = events[4]
+    assert injected.texts == ("focus on notes/",)
+    assert injected.items[0].delivery == "steer"
+    # Second request history: user, assistant(2 calls), tool, tool, user(steer).
+    second_request = fake.requests[1]["history"]
+    assert [message["role"] for message in second_request] == [
+        "user",
+        "assistant",
+        "tool",
+        "tool",
+        "user",
+    ]
+    assert second_request[4]["content"] == "focus on notes/"
+    assert second_request[2]["tool_call_id"] == "call_1"
+    assert second_request[3]["tool_call_id"] == "call_2"
+    # The queue item was never injected mid-turn.
+    assert [item.text for item in session.inbox.pending_queues] == ["later task"]
+    assert not session.inbox.has_steers
+
+
+def test_boundary_one_merges_pending_steers_into_one_event(tmp_path, monkeypatch):
+    """Every steer waiting at one boundary drains together, in FIFO order."""
+    glob = _glob_call("call_1")
+    session, _fake, tools = _make_session(
+        tmp_path, monkeypatch, [_tool_request(glob), _final("done")]
+    )
+    _enqueue_during_tool(
+        session,
+        tools,
+        monkeypatch,
+        ("steer one", "steer"),
+        ("steer two", "steer"),
+    )
+    events = _collect(session)
+    injected = [event for event in events if isinstance(event, SteerInjected)]
+    assert len(injected) == 1
+    assert injected[0].texts == ("steer one", "steer two")
+
+
+def test_steer_injected_after_tool_free_response(tmp_path, monkeypatch):
+    """Boundary 2: a tool-free response continues instead of finishing."""
+    session, fake, _tools = _make_session(tmp_path, monkeypatch, [])
+
+    def first_stream() -> Any:
+        async def gen() -> Any:
+            yield AdapterTextDelta("step one")
+            session.inbox.enqueue("now pivot", delivery="steer")
+            yield AssistantDone(_assistant(text="step one"))
+            yield StreamDone()
+
+        return gen()
+
+    fake.script = [first_stream, _final("final answer")]
+    events = _collect(session)
+    assert [type(event) for event in events] == [
+        TextDelta,
+        SteerInjected,
+        TextDelta,
+        TurnFinished,
+    ]
+    assert events[3].reply == "final answer"
+    second_request = fake.requests[1]["history"]
+    assert [message["role"] for message in second_request] == ["user", "assistant", "user"]
+    assert second_request[1]["content"] == "step one"
+    assert second_request[2]["content"] == "now pivot"
+    assert session.history_len == 4  # user + assistant + steer + final assistant
+
+
+def test_steer_and_cancel_race_keeps_pending_and_restores(tmp_path, monkeypatch):
+    """A steer arriving during a tool call is never injected once cancel wins."""
+    glob = _glob_call("call_1")
+    session, fake, tools = _make_session(
+        tmp_path, monkeypatch, [_tool_request(glob), _final("unused")]
+    )
+    _enqueue_during_tool(session, tools, monkeypatch, ("mid-tool steer", "steer"))
+
+    async def cancel_after_first_call() -> list:
+        collected = []
+        async for event in session.run_turn("task", "key-1"):
+            collected.append(event)
+            if isinstance(event, ToolCallFinished):
+                session.cancel()
+        return collected
+
+    events = asyncio.run(cancel_after_first_call())
+    assert [type(event) for event in events] == [ToolCallStarted, ToolCallFinished, TurnCancelled]
+    assert events[-1].rolled_back_steers == ()
+    # The steer stays pending; the history rolled back to the clean snapshot.
+    assert [item.text for item in session.inbox.pending_steers] == ["mid-tool steer"]
+    assert session.history_len == 0
+    assert len(fake.requests) == 1
+
+
+def test_rollback_reports_injected_steers_on_cancel(tmp_path, monkeypatch):
+    """A steer injected at boundary 1 rolls back with a later cancellation."""
+    glob = _glob_call("call_1")
+    session, fake, tools = _make_session(
+        tmp_path,
+        monkeypatch,
+        [_tool_request(glob), _final("partial second")],
+    )
+    _enqueue_during_tool(session, tools, monkeypatch, ("steer one", "steer"))
+
+    async def drive() -> list:
+        collected = []
+        async for event in session.run_turn("task", "key-1"):
+            collected.append(event)
+            if isinstance(event, TextDelta) and event.text == "partial second":
+                session.inbox.enqueue("steer two", delivery="steer")
+                session.cancel()
+        return collected
+
+    events = asyncio.run(drive())
+    assert [type(event) for event in events] == [
+        ToolCallStarted,
+        ToolCallFinished,
+        SteerInjected,
+        TextDelta,
+        TurnCancelled,
+    ]
+    assert events[-1].rolled_back_steers == events[2].items
+    assert events[-1].rolled_back_steers[0].text == "steer one"
+    # Zero history trace: no half-paired tool calls, no injected steer left.
+    assert session.history_len == 0
+    assert session.history == ()
+    # The steer submitted during the second request is untouched.
+    assert [item.text for item in session.inbox.pending_steers] == ["steer two"]
+
+
+def test_rollback_reports_injected_steers_on_failure(tmp_path, monkeypatch):
+    """A steer injected at boundary 1 rolls back with a later model failure."""
+    glob = _glob_call("call_1")
+    session, fake, tools = _make_session(
+        tmp_path,
+        monkeypatch,
+        [_tool_request(glob), SnowError("model_auth_failed", "rejected")],
+    )
+    _enqueue_during_tool(session, tools, monkeypatch, ("steer one", "steer"))
+    events = _collect(session)
+    assert isinstance(events[-1], TurnFailed)
+    assert events[-1].code == "model_auth_failed"
+    assert events[-1].rolled_back_steers == events[2].items
+    assert session.history_len == 0
+    assert not session.inbox.has_steers
+
+
+def test_anthropic_encoding_merges_steer_after_tool_results(tmp_path):
+    """Boundary 1 shape: tool_result blocks strictly before the steer texts."""
+    adapter = model_adapter.build_adapter(ANTHROPIC_ENTRY)
+    history = [
+        neutral_user_message("start task"),
+        NeutralMessage(
+            role="assistant",
+            parts=(
+                ToolCallPart(
+                    call_id="toolu_1",
+                    name="Read",
+                    arguments={"path": "a.md"},
+                    raw_args=json.dumps({"path": "a.md"}),
+                ),
+            ),
+        ),
+        NeutralMessage(
+            role="tool",
+            parts=(ToolResultPart(call_id="toolu_1", name="Read", content='{"ok": true}'),),
+        ),
+        neutral_user_message("steer 1"),
+        neutral_user_message("steer 2"),
+    ]
+    encoded = adapter.encode_history(history)
+    assert [message["role"] for message in encoded] == ["user", "assistant", "user"]
+    blocks = encoded[2]["content"]
+    assert [block["type"] for block in blocks] == ["tool_result", "text", "text"]
+    assert blocks[0]["tool_use_id"] == "toolu_1"
+    assert [block["text"] for block in blocks[1:]] == ["steer 1", "steer 2"]
+
+
+def test_anthropic_encoding_merges_steer_after_text_answer(tmp_path):
+    """Boundary 2 shape: one user message after the assistant text answer."""
+    adapter = model_adapter.build_adapter(ANTHROPIC_ENTRY)
+    history = [
+        neutral_user_message("start task"),
+        NeutralMessage(role="assistant", parts=(TextPart(text="step one"),)),
+        neutral_user_message("steer 1"),
+        neutral_user_message("steer 2"),
+    ]
+    encoded = adapter.encode_history(history)
+    assert [message["role"] for message in encoded] == ["user", "assistant", "user"]
+    assert encoded[2]["content"] == [
+        {"type": "text", "text": "steer 1"},
+        {"type": "text", "text": "steer 2"},
+    ]
+
+
+def test_steer_logs_never_carry_message_text(tmp_path, monkeypatch):
+    """Diagnostics logs record counts only; steer text never reaches them."""
+    import logging as _logging
+
+    records: list[_logging.LogRecord] = []
+
+    class _Capture(_logging.Handler):
+        def emit(self, record: _logging.LogRecord) -> None:
+            records.append(record)
+
+    glob = _glob_call("call_1")
+    session, fake, tools = _make_session(
+        tmp_path, monkeypatch, [_tool_request(glob), _final("done")]
+    )
+    _enqueue_during_tool(session, tools, monkeypatch, ("SECRET-STEER-BODY", "steer"))
+    logger = _logging.getLogger("snow_agent")
+    handler = _Capture()
+    old_level = logger.level
+    logger.setLevel(_logging.INFO)
+    logger.addHandler(handler)
+    try:
+        events = _collect(session)
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+    assert any(isinstance(event, SteerInjected) for event in events)
+    log_text = "\n".join(record.getMessage() for record in records)
+    assert log_text.strip()  # diagnostics were on and produced records
+    # The steer text rides the model request history, never the log stream.
+    wire_history = [
+        {key: value for key, value in message.items() if key != "parts"}
+        for message in fake.requests[1]["history"]
+    ]
+    assert "SECRET-STEER-BODY" in json.dumps(wire_history)
+    assert "SECRET-STEER-BODY" not in log_text

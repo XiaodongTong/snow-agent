@@ -25,7 +25,9 @@ from rich.markdown import Markdown
 from rich.style import Style
 from rich.text import Text
 
+from ...core.agent_inbox import InboxItem
 from ...core.agent_loop import (
+    SteerInjected,
     TextDelta,
     ThinkingDelta,
     ToolCallFinished,
@@ -186,6 +188,7 @@ class TranscriptPalette:
 
     banner: Style | None = None
     user: Style | None = None
+    steer: Style | None = None
     thinking: Style | None = None
     text: Style | None = None
     tool: Style | None = None
@@ -353,6 +356,14 @@ class TranscriptWriter:
             }
         elif isinstance(event, ToolCallFinished):
             self._finish_call(event)
+        elif isinstance(event, SteerInjected):
+            self._close_thinking()
+            # A steer cuts the streamed narration like a tool start: normal
+            # mode keeps it visible, final-only drops it unprinted. The steer
+            # block itself prints in both modes - it is a user-authored
+            # boundary explaining the coming change of direction.
+            self._drop_or_flush_answer()
+            self._steer_block(event.items)
         elif isinstance(event, TurnFinished):
             self._close_thinking()
             self._show_reply(event.reply, event.files)
@@ -361,12 +372,14 @@ class TranscriptWriter:
             self._drop_or_flush_answer()
             self._abandon_calls()
             self._error_block(event.code, event.message, event.next_steps)
+            self._rolled_back_note(len(event.rolled_back_steers), "the failed turn")
             self._files_note(event.files)
         elif isinstance(event, TurnCancelled):
             self._close_thinking()
             self._drop_or_flush_answer()
             self._abandon_calls()
             self._block("note", [("turn cancelled.", "note")])
+            self._rolled_back_note(len(event.rolled_back_steers), "the cancelled turn")
             self._files_note(event.files)
 
     def finish_turn(self) -> None:
@@ -436,7 +449,10 @@ class TranscriptWriter:
     def _style(self, key: str) -> Style | None:
         if self._palette is None:
             return None
-        return getattr(self._palette, key, None)
+        style = getattr(self._palette, key, None)
+        if style is None and key == "steer":
+            style = self._palette.user
+        return style
 
     def _console(self) -> Console:
         styled = self._palette is not None
@@ -683,6 +699,24 @@ class TranscriptWriter:
         self._files_note(files)
 
     # ---- tools and turn outcome ------------------------------------------------
+
+    def _steer_block(self, items: Any) -> None:
+        """One ``↳ steer: …`` block for the injected items (2-space hang)."""
+        entries: list[tuple[str, str]] = []
+        for item in items:
+            text = item.text if isinstance(item, InboxItem) else str(item)
+            entries.extend((row, "steer") for row in self._hang(text, 2, "↳ steer: "))
+        self._block("steer", entries)
+
+    def _rolled_back_note(self, count: int, where: str) -> None:
+        """Note how many injected steers rolled back with a failed/cancelled turn."""
+        if count <= 0:
+            return
+        text = (
+            f"note: {count} mid-turn steer(s) rolled back with {where};"
+            " pending items kept."
+        )
+        self._block("note", [(row, "note") for row in self._hang(text, 2)])
 
     def _finish_call(self, event: ToolCallFinished) -> None:
         entry = self._calls.get(event.call_id)

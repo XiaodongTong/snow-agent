@@ -29,6 +29,13 @@ Guarantees:
   executed Write is never replayed. The files the turn created or modified
   (:class:`~snow_agent.core.agent_tools.FileChange` entries) are reported
   with the terminal event.
+- Mid-turn steer messages (``delivery="steer"`` items of the session's
+  :class:`~snow_agent.core.agent_inbox.SessionInbox`) are injected only at
+  safe step boundaries — after a tool batch is fully paired, or right after
+  a tool-free response instead of finishing the turn — and are announced
+  with a ``SteerInjected`` event. Queue items are never injected mid-turn.
+  Steers injected into a turn that later cancels or fails roll back with the
+  turn and are listed on the terminal event's ``rolled_back_steers``.
 - Cancellation is requested via :meth:`AgentSession.cancel` (an asyncio
   event set from the caller's context); the loop stops between stream
   chunks, during each tool execution and between batches, cancelling the
@@ -52,6 +59,7 @@ from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from .agent_inbox import InboxItem, SessionInbox
 from .agent_models import ModelEntry, ThinkingChoice
 from .agent_tools import FileChange, WorkspaceTools
 from .errors import SnowError
@@ -143,20 +151,49 @@ class TurnFinished:
 
 
 @dataclass(frozen=True)
+class SteerInjected:
+    """Pending steer messages injected at a safe step boundary.
+
+    Emitted only after every tool call of the finished batch is paired with
+    its result (or after a tool-free response), never mid-stream and never
+    inside a tool batch. The messages are already part of the neutral history
+    when this event is yielded; queue items are never included.
+    """
+
+    items: tuple[InboxItem, ...]
+
+    @property
+    def texts(self) -> tuple[str, ...]:
+        return tuple(item.text for item in self.items)
+
+
+@dataclass(frozen=True)
 class TurnFailed:
-    """The turn failed; the conversation was restored to its snapshot."""
+    """The turn failed; the conversation was restored to its snapshot.
+
+    ``rolled_back_steers`` lists the steer messages that had already been
+    injected into this turn's history and were rolled back with it; their
+    text stays recoverable in the UI draft history and pending inbox items
+    were never consumed.
+    """
 
     code: str
     message: str
     next_steps: tuple[str, ...]
     files: tuple[FileChange, ...]
+    rolled_back_steers: tuple[InboxItem, ...] = ()
 
 
 @dataclass(frozen=True)
 class TurnCancelled:
-    """The turn was cancelled; the conversation was restored to its snapshot."""
+    """The turn was cancelled; the conversation was restored to its snapshot.
+
+    ``rolled_back_steers`` lists the steer messages injected into this turn
+    and rolled back together with it (see :class:`TurnFailed`).
+    """
 
     files: tuple[FileChange, ...]
+    rolled_back_steers: tuple[InboxItem, ...] = ()
 
 
 TurnEvent = (
@@ -164,6 +201,7 @@ TurnEvent = (
     | ThinkingDelta
     | ToolCallStarted
     | ToolCallFinished
+    | SteerInjected
     | TurnFinished
     | TurnFailed
     | TurnCancelled
@@ -280,10 +318,12 @@ class AgentSession:
         thinking: ThinkingChoice | None = None,
         primer: str | None = None,
         initial_history: Sequence[NeutralMessage] = (),
+        inbox: SessionInbox | None = None,
     ) -> None:
         self._entry = entry
         self._tools = tools
         self._limits = limits if limits is not None else LoopLimits()
+        self._inbox = inbox if inbox is not None else SessionInbox()
         self._adapter: ModelAdapter = build_adapter(entry)
         # The primer (skills + capability guidance) seeds the history so every
         # request carries it; failed-turn restores keep it because snapshots
@@ -315,6 +355,29 @@ class AgentSession:
     def thinking(self) -> ThinkingChoice | None:
         """The thinking intensity selected for this session's requests."""
         return self._thinking
+
+    @property
+    def inbox(self) -> SessionInbox:
+        """The steer / queue inbox this session drains at safe step boundaries."""
+        return self._inbox
+
+    def bind_inbox(self, inbox: SessionInbox) -> None:
+        """Share one inbox between the UI layer and this session.
+
+        Raises :class:`SnowError` (``turn_in_progress``) while a turn is
+        running; rebinding between turns keeps the session and the UI on the
+        same pending items.
+        """
+        if self._running:
+            raise SnowError(
+                "turn_in_progress",
+                "Cannot bind an inbox while a turn is running in this session.",
+                next_steps=(
+                    "Wait for the current turn to finish or cancel it"
+                    " before binding an inbox.",
+                ),
+            )
+        self._inbox = inbox
 
     @property
     def history(self) -> tuple[NeutralMessage, ...]:
@@ -409,6 +472,10 @@ class AgentSession:
         # and drops stale cancellation requests from between turns.
         self._cancel_event = asyncio.Event()
         self._tool_task: asyncio.Task[Any] | None = None
+        # Steer messages injected at safe step boundaries in this turn; they
+        # ride the single-turn atomic commit: any cancel / failure restores
+        # the pre-turn snapshot and rolls them back with the turn.
+        injected_steers: list[InboxItem] = []
         loop = asyncio.get_running_loop()
         try:
             self._history.append(neutral_user_message(user_text))
@@ -431,7 +498,10 @@ class AgentSession:
                         )
                         if event is _CANCELLED:
                             self._restore_history(snapshot)
-                            yield TurnCancelled(self._turn_files(before_files))
+                            yield TurnCancelled(
+                                self._turn_files(before_files),
+                                rolled_back_steers=tuple(injected_steers),
+                            )
                             return
                         if event is _TIMED_OUT:
                             timed_out = True
@@ -474,6 +544,7 @@ class AgentSession:
                             " endpoint is unreachable or too slow.",
                         ),
                         files=self._turn_files(before_files),
+                        rolled_back_steers=tuple(injected_steers),
                     )
                     return
                 if failure is not None:
@@ -483,6 +554,7 @@ class AgentSession:
                         failure.message,
                         next_steps=failure.next_steps,
                         files=self._turn_files(before_files),
+                        rolled_back_steers=tuple(injected_steers),
                     )
                     return
                 if assistant_message is None:
@@ -493,11 +565,26 @@ class AgentSession:
                         " without a complete assistant message.",
                         next_steps=("Retry the task; if it persists, switch models.",),
                         files=self._turn_files(before_files),
+                        rolled_back_steers=tuple(injected_steers),
                     )
                     return
 
                 self._history.extend(normalize_neutral_message(assistant_message))
                 if not batch:
+                    # Safe step boundary 2 (tool-free response): before the
+                    # turn would finish, pending steers are injected and the
+                    # loop continues with the next model request instead.
+                    if self._cancel_event.is_set():
+                        self._restore_history(snapshot)
+                        yield TurnCancelled(
+                            self._turn_files(before_files),
+                            rolled_back_steers=tuple(injected_steers),
+                        )
+                        return
+                    steers = self._drain_steers_at_safe_boundary(injected_steers)
+                    if steers:
+                        yield SteerInjected(items=steers)
+                        continue
                     yield TurnFinished("".join(text_parts), self._turn_files(before_files))
                     return
 
@@ -544,6 +631,7 @@ class AgentSession:
                         " stopped and the conversation restored.",
                         next_steps=("Retry the task; if it persists, simplify it.",),
                         files=self._turn_files(before_files),
+                        rolled_back_steers=tuple(injected_steers),
                     )
                     return
                 if self._cancel_event.is_set():
@@ -551,15 +639,26 @@ class AgentSession:
                     # call's result was discarded): the snapshot restore keeps
                     # the protocol history free of half-paired tool calls.
                     self._restore_history(snapshot)
-                    yield TurnCancelled(self._turn_files(before_files))
+                    yield TurnCancelled(
+                        self._turn_files(before_files),
+                        rolled_back_steers=tuple(injected_steers),
+                    )
                     return
                 self._history.extend(
                     neutral_tool_results(batch, results)
                 )
+                # Safe step boundary 1 (tool batch fully paired): pending
+                # steers join the history before the next model request.
+                steers = self._drain_steers_at_safe_boundary(injected_steers)
+                if steers:
+                    yield SteerInjected(items=steers)
         except asyncio.CancelledError:
             self._interrupt_tools()
             self._restore_history(snapshot)
-            yield TurnCancelled(self._turn_files(before_files))
+            yield TurnCancelled(
+                self._turn_files(before_files),
+                rolled_back_steers=tuple(injected_steers),
+            )
         except GeneratorExit:
             self._interrupt_tools()
             self._restore_history(snapshot)
@@ -697,6 +796,27 @@ class AgentSession:
     def _restore_history(self, snapshot: list[NeutralMessage]) -> None:
         """Restore the in-place history to the pre-turn snapshot."""
         self._history[:] = snapshot
+
+    def _drain_steers_at_safe_boundary(
+        self, injected: list[InboxItem]
+    ) -> tuple[InboxItem, ...]:
+        """Drain pending steers at a safe step boundary into the history.
+
+        Called only where every emitted tool call is already paired with its
+        result and the next model request follows immediately. Once
+        cancellation is set nothing is drained (the turn is unwinding and
+        pending items stay for the user); otherwise every pending steer is
+        appended as a neutral user message right here and recorded in
+        ``injected`` so a later cancel or failure rolls the whole turn —
+        steers included — back to its snapshot. Queue items are never touched.
+        """
+        if self._cancel_event.is_set():
+            return ()
+        steers = self._inbox.drain_steers()
+        for item in steers:
+            self._history.append(neutral_user_message(item.text))
+        injected.extend(steers)
+        return steers
 
     def _turn_files(self, before: tuple[FileChange, ...]) -> tuple[FileChange, ...]:
         """Files this turn changed (diff of the tool ledger against ``before``)."""

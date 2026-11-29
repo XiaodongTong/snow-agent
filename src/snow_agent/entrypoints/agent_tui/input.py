@@ -29,6 +29,9 @@ class ChatInputActions(Protocol):
     def toggle_final_only(self) -> None: ...
     def execute_command(self, text: str) -> None: ...
     def submit_message(self, text: str) -> None: ...
+    def submit_steer(self, text: str) -> None: ...
+    def submit_queue(self, text: str) -> None: ...
+    def promote_queued(self) -> bool: ...
     def recall_queued(self) -> str | None: ...
     def resume_queue(self) -> None: ...
 
@@ -214,6 +217,10 @@ class ChatInput(TextArea):
                 handled = False  # default delete-right
         elif key == "ctrl+r":
             actions.open_history_search()
+        elif key in ("ctrl+n", "ctrl+enter"):
+            self.handle_queue_submit()
+        elif key == "ctrl+p":
+            actions.promote_queued()
         elif key == "ctrl+o":
             actions.toggle_tool_detail()
         elif key == "ctrl+t":
@@ -269,7 +276,12 @@ class ChatInput(TextArea):
             self._actions.open_key_help()
 
     def handle_enter(self) -> None:
-        """Interpret the draft and hand a command or message to the host."""
+        """Interpret the draft and hand a command or message to the host.
+
+        With a turn running, a plain draft steers the running turn (injected
+        at the loop's next safe step boundary); while idle it starts the next
+        turn. Queueing from the draft is ctrl+n's job.
+        """
         self._actions.cancel_exit_window()
         if self.menu_open:
             self._menu_confirm()
@@ -285,7 +297,32 @@ class ChatInput(TextArea):
             return
         self.record_history(text)
         self.set_draft("")
-        self._actions.submit_message(text)
+        if self._actions.turn_running:
+            self._actions.submit_steer(text)
+        else:
+            self._actions.submit_message(text)
+
+    def handle_queue_submit(self) -> None:
+        """ctrl+n: submit the draft to the queue channel, never mid-turn.
+
+        A single-line '/' draft is still executed as a command (queueing
+        '/exit' would be a trap); only ordinary text - including escaped
+        '\\' drafts - lands in the queue. A paused inbox stays paused.
+        """
+        self._actions.cancel_exit_window()
+        if self.menu_open:
+            self.close_menu()
+        text = self.text
+        if not text.strip():
+            return
+        if text.startswith("/") and "\n" not in text:
+            self._actions.execute_command(text)
+            return
+        if text.startswith("\\") and "\n" not in text:
+            text = text[1:]  # escaped command or other literal text
+        self.record_history(text)
+        self.set_draft("")
+        self._actions.submit_queue(text)
 
     def set_draft(self, text: str) -> None:
         self.text = text
