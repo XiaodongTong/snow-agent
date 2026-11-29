@@ -701,9 +701,15 @@ def test_agent_run_help_contract(capsys) -> None:
     code, payload = json_out(capsys, "help", "agent", "run", "--format", "json")
     assert code == 0
     task_option = next(opt for opt in payload["options"] if opt["flag"] == "--task")
-    assert task_option["required"] is True
+    # --task and --goal are the two alternative modes; neither is required
+    # (the split validation rejects having neither or both).
+    assert task_option["required"] is False
     flags = {opt["flag"] for opt in payload["options"]}
     assert "--continue" in flags and "--session" in flags
+    assert "--goal" in flags and "--check" in flags and "--no-review" in flags
+    assert "--max-rounds" in flags and "--max-duration" in flags
+    check_option = next(opt for opt in payload["options"] if opt["flag"] == "--check")
+    assert check_option["repeatable"] is True
 
 
 def test_agent_sessions_help_contract(capsys) -> None:

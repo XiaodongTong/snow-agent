@@ -33,6 +33,7 @@
   - **模型配置**：`models.yaml` 声明 openai / anthropic 协议模型条目（`id`/`provider`/`protocol`/`base_url`/`model`/`api_key_file`），或多供应商 `providers` 段（内联 key + 拉取的模型清单与思考强度选项，支持 `thinking_params` 思考参数映射覆盖与 `headers` 请求头覆盖）；首跑无配置时 TUI 向导或非交互 `agent providers` + `agent setup --provider ID --api-key-stdin`（密钥经 stdin 读取）选择供应商、拉取模型并保存；密钥不进命令行参数、环境变量与日志；`agent models` 离线查看已配置模型目录；
   - **工具与轮次**：Glob / Grep / Read / Write / Edit / Bash 六个工作区工具：文件工具严格限定在工作区内、可改写已有文件，`.git/`、`.env` 与密钥文件不可经文件工具触达；Bash 以工作区根为 cwd 执行 shell 命令，不受文件工具的路径与敏感文件保护约束；另有 WebFetch（读取网页与文本资源，HTML 转为可读文本）与 WebSearch（经用户自备凭据的搜索 provider 联网搜索，凭据以 `agent search` 或会话内 `/search` 配置，默认 provider 故障时自动切换）两个联网工具；轮次没有模型请求次数上限；
   - **两种使用方式**：`agent chat` 交互式多轮对话（内联运行、不占满全屏也不单独建滚动条：对话逐行打印进终端滚动缓冲，与其他输出共用终端原生滚动条，向上滚可回看前面的命令执行；`/model` 切换同协议或跨协议模型均保留当前对话上下文；`/search` 在会话内配置搜索 provider 并即时生效；运行中 enter 把草稿作为 Steer 在下一安全步进点注入当前轮、ctrl+n 排队待发（ctrl+p 提升队头，空闲时 Steer 优先逐条执行），ctrl+c 中断执行且保留全部待发项；ctrl+o 工具调用详情展开与 ctrl+t Final-only 只看结论视图，均只影响之后的输出），`agent run --task TEXT` 单轮前台执行并输出最终答案与改动文件清单（`--json` 结构化）。
+  - **Goal 闭环**：把「实现 → 验证 → 修正」交给内置 Agent 自主推进，`agent run --goal TEXT`（非交互）与 `agent chat` 内的 `/goal OBJECTIVE` 共用同一闭环：每轮一个 Worker 轮次，随后按序运行可重复的 `--check` 确定性验收命令（全部退出码 0 才通过），再由独立只读 Reviewer（只有 Glob / Grep / Read 的隔离会话，不进主会话历史与会话库）对照目标核查工作区；检查失败则短路跳过评审，失败诊断与评审缺口作为下一轮的结构化反馈。硬护栏触达即停：`--max-rounds`（默认 8）、`--max-stalls`（连续停滞轮次，默认 2）、`--max-duration`（累计活跃时长，默认 30m，暂停不计时）。交互下运行中输入的普通文本成为下一轮的纠偏（`↑` 可撤回），验证通过但仍有未吸收纠偏时不会提前结项；ctrl+c 随时中断在途模型请求、检查进程组或评审并暂停（保留全部进度），可人工介入或换模型后 `/goal resume`（预算耗尽须显式增配）继续；`/goal status` 随时可用，`/goal pause` 与 `/goal clear` 分别用于运行中与暂停/终态。
   - **用量与上下文可观测**：采集 OpenAI / Anthropic 流式 `usage`（cached / reasoning 明细），`agent run --json` 返回规范 `usage` 对象；`agent chat` 状态栏实时显示上下文窗口占比与累计 token（≥80% / ≥95% 着色告警），`/usage` 输出完整明细，为后续自动上下文压缩提供准确底座。
 
 ---
@@ -137,6 +138,8 @@ snow-agent                                         # 交互式终端直接进入
 snow-agent agent chat --cwd /path/to/repo          # 指定工作区的交互对话；/model 切换模型并保留当前对话
 snow-agent agent run --task 'Summarize notes/ and write summary.md' --json
 snow-agent agent run --continue --task '接着刚才的结论继续' --json   # 续跑该工作区最近一次持久化会话
+snow-agent agent run --goal '让 tests/test_new.py 通过' --check 'pytest -q tests/test_new.py' --json   # 迭代到检查与独立评审都通过
+snow-agent agent run --goal '从 notes/ 生成 summary.md' --check 'test -s summary.md' --no-review      # 只用确定性检查验收
 snow-agent agent sessions list                     # 查看、检视与删除已保存的会话（agent sessions show/delete）
 ```
 

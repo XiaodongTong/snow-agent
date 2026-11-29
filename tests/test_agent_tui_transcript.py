@@ -10,6 +10,13 @@ import pytest
 from rich.cells import cell_len
 from rich.style import Style
 
+from snow_agent.core.agent_goal import (
+    CheckOutcome,
+    GoalBudget,
+    GoalCriteria,
+    GoalSnapshot,
+    ReviewVerdict,
+)
 from snow_agent.core.agent_loop import (
     SteerInjected,
     TextDelta,
@@ -822,3 +829,101 @@ def test_steer_palette_falls_back_to_user_style() -> None:
     feed(writer, SteerInjected(items=(InboxItem(1, "styled", "steer"),)))
     styled = "\n".join(rec.chunks)
     assert "\x1b[31m" in styled  # the user (red) style carried the steer row
+
+
+# ---- goal loop blocks (append-only like every other block) ------------------------------
+
+
+def _goal_snapshot(status: str, stop_reason: str | None) -> GoalSnapshot:
+    return GoalSnapshot(
+        goal_id="g-0123456789ab",
+        objective="make the tests pass\nsecond line",
+        criteria=GoalCriteria(checks=("pytest -q",), reviewer=True),
+        budget=GoalBudget(max_rounds=8),
+        status=status,
+        verify_phase=None,
+        current_round=2,
+        completed_rounds=1,
+        consecutive_stalls=1,
+        active_elapsed_seconds=12.4,
+        stop_reason=stop_reason,
+        pending_steering=(),
+        steering_history=(),
+        rounds=(),
+        total_files=(),
+        last_feedback=None,
+    )
+
+
+def _check_outcome(passed: bool) -> CheckOutcome:
+    return CheckOutcome(
+        command="pytest -q",
+        exit_code=0 if passed else 1,
+        timed_out=False,
+        passed=passed,
+        duration_ms=1200,
+        stdout_excerpt="ok-line\n",
+        stderr_excerpt="boom\n",
+        truncated=False,
+    )
+
+
+def test_goal_blocks_append_in_order() -> None:
+    """One goal run renders as divider + summary blocks in event order; the
+    objective preview keeps its first line only."""
+    writer, rec = make_writer(width=100)
+    writer.goal_started(_goal_snapshot("working", None))
+    writer.goal_round_started(2, 8, ("also add tests",))
+    writer.goal_check_result(1, 2, _check_outcome(True))
+    writer.goal_check_result(2, 2, _check_outcome(False))
+    writer.goal_review_verdict(
+        2, ReviewVerdict(verdict="continue", summary="b is missing", gaps=("b.md missing",))
+    )
+    writer.goal_terminal(_goal_snapshot("paused", "max_rounds_reached"))
+    text = rec.text
+    assert text.index("goal started · max 8 rounds · 1 check + reviewer") < text.index(
+        "goal round 2/8"
+    )
+    assert "make the tests pass" in text and "second line" not in text
+    assert "steering applied: also add tests" in text
+    assert text.index("→ check [1/2] ok (1.2s): pytest -q") < text.index(
+        "→ check [2/2] failed (exit 1, 1.2s): pytest -q"
+    )
+    assert text.index("review [continue]: b is missing") < text.index(
+        "goal paused · 1/8 rounds · 12s active"
+    )
+    assert "  gap: b.md missing" in text
+    assert (
+        "goal paused (max_rounds_reached); extend with /goal resume --max-rounds N." in text
+    )
+    assert "ok-line" not in text and "boom" not in text  # output needs tool detail
+
+
+def test_goal_rows_follow_view_switches() -> None:
+    """final-only hides passing check rows only: failures, review verdicts and
+    the terminal summary always print. ctrl+o / ctrl+t apply to later output."""
+    writer, rec = make_writer(width=100, final_only=True)
+    writer.goal_check_result(1, 2, _check_outcome(True))
+    writer.goal_check_result(2, 2, _check_outcome(False))
+    writer.goal_review_verdict(1, ReviewVerdict(verdict="achieved", summary="goal met"))
+    writer.goal_terminal(_goal_snapshot("achieved", "achieved"))
+    text = rec.text
+    assert "check [1/2] ok" not in text
+    assert "→ check [2/2] failed (exit 1" in text
+    assert "review [achieved]: goal met" in text
+    assert "goal achieved - all criteria passed." in text
+    assert "stdout:" not in text
+    # Both switches on: the passing row returns and carries the captured output.
+    writer.tool_detail = True
+    writer.final_only = False
+    writer.goal_check_result(1, 1, _check_outcome(False))
+    writer.goal_review_verdict(
+        1,
+        ReviewVerdict(
+            verdict="continue", summary="s", gaps=("g",), evidence=("src/a.py",)
+        ),
+    )
+    tail = rec.text[len(text) :]
+    assert "  stdout:" in tail and "  ok-line" in tail
+    assert "  stderr:" in tail and "  boom" in tail
+    assert "evidence: src/a.py" in tail

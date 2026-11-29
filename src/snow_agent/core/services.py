@@ -1303,6 +1303,38 @@ def agent_run_task(
     return result
 
 
+def agent_run_goal(
+    goal: str,
+    *,
+    criteria: Any,
+    budget: Any,
+    config_path: str | None = None,
+    model_id: str | None = None,
+    cwd: str | None = None,
+    session_id: str | None = None,
+    continue_latest: bool = False,
+) -> dict[str, Any]:
+    """Run one foreground goal loop (worker rounds until checks and the
+    independent reviewer accept, or a budget stops it); see
+    :mod:`snow_agent.core.agent_goal_service` for the contract."""
+    from .agent_goal_service import agent_run_goal as _impl
+
+    return _impl(
+        goal,
+        criteria=criteria,
+        budget=budget,
+        config_path=config_path,
+        model_id=model_id,
+        cwd=cwd,
+        session_id=session_id,
+        continue_latest=continue_latest,
+        snow_ops=ServiceSnowOps(),
+        build_session=lambda entry, tools, **kwargs: _call_session_factory(
+            _build_session, entry, tools, **kwargs
+        ),
+    )
+
+
 def agent_chat_launch(
     config_path: str | None,
     model_id: str | None,
