@@ -287,3 +287,107 @@ def test_s_tag_default_argument_is_patch(tmp_path: Path) -> None:
     result = run_script(repo / "script" / "s-tag.sh")
     assert result.returncode == 0, result.stderr
     assert read_version(repo) == "0.1.1"
+
+
+def _init_repo_with_origin(tmp_path: Path) -> tuple[Path, Path]:
+    repo = init_version_tree(tmp_path)
+    origin = tmp_path / "origin.git"
+    git("init", "--bare", str(origin))
+    git("-C", str(repo), "remote", "add", "origin", str(origin))
+    return repo, origin
+
+
+def test_s_tag_with_origin_upgrades_when_pypi_ready(tmp_path: Path) -> None:
+    repo, _ = _init_repo_with_origin(tmp_path)
+    pypi_dir = tmp_path / "pypi" / "0.1.1"
+    pypi_dir.mkdir(parents=True)
+    (pypi_dir / "json").write_text('{"info": {"version": "0.1.1"}}', encoding="utf-8")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    marker = tmp_path / "uv_called.txt"
+    uv_stub = bin_dir / "uv"
+    uv_stub.write_text(
+        f'#!/usr/bin/env bash\n'
+        f'if [ "$1" = "tool" ] && [ "$2" = "list" ]; then\n'
+        f'  echo "snow-agent v0.1.0"\n'
+        f'  exit 0\n'
+        f'fi\n'
+        f'echo "$@" > "{marker}"\n',
+        encoding="utf-8",
+    )
+    uv_stub.chmod(0o755)
+    snow_stub = bin_dir / "snow"
+    snow_stub.write_text('#!/usr/bin/env bash\necho "snow-agent 0.1.1"\n', encoding="utf-8")
+    snow_stub.chmod(0o755)
+
+    import os
+    env = os.environ.copy()
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["S_TAG_PYPI_URL_BASE"] = pypi_dir.parent.as_uri()
+    env["S_TAG_WAIT_TIMEOUT"] = "5"
+    env["S_TAG_POLL_INTERVAL"] = "1"
+
+    result = subprocess.run(
+        ["bash", str(repo / "script" / "s-tag.sh"), "patch"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "检测到 PyPI 已发布 snow-agent 0.1.1" in result.stdout
+    assert "本地 snow 已更新: snow-agent 0.1.1" in result.stdout
+    assert "snow-agent==0.1.1" in marker.read_text(encoding="utf-8")
+
+
+def test_s_tag_with_origin_ignores_gh_workflow_failure(tmp_path: Path) -> None:
+    repo, _ = _init_repo_with_origin(tmp_path)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gh_stub = bin_dir / "gh"
+    gh_stub.write_text('#!/usr/bin/env bash\necho "completed:failure"\n', encoding="utf-8")
+    gh_stub.chmod(0o755)
+
+    import os
+    env = os.environ.copy()
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["S_TAG_PYPI_URL_BASE"] = (tmp_path / "missing_pypi").as_uri()
+    env["S_TAG_WAIT_TIMEOUT"] = "5"
+    env["S_TAG_POLL_INTERVAL"] = "1"
+
+    result = subprocess.run(
+        ["bash", str(repo / "script" / "s-tag.sh"), "patch"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "GitHub Actions Release 工作流未通过（conclusion=failure），忽略并结束" in result.stdout
+
+
+def test_s_tag_with_origin_ignores_timeout(tmp_path: Path) -> None:
+    repo, _ = _init_repo_with_origin(tmp_path)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gh_stub = bin_dir / "gh"
+    gh_stub.write_text('#!/usr/bin/env bash\necho "in_progress:"\n', encoding="utf-8")
+    gh_stub.chmod(0o755)
+
+    import os
+    env = os.environ.copy()
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["S_TAG_PYPI_URL_BASE"] = (tmp_path / "missing_pypi").as_uri()
+    env["S_TAG_WAIT_TIMEOUT"] = "1"
+    env["S_TAG_POLL_INTERVAL"] = "1"
+
+    result = subprocess.run(
+        ["bash", str(repo / "script" / "s-tag.sh"), "patch"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "仍未检测到 PyPI 新版本 0.1.1，忽略并结束" in result.stdout

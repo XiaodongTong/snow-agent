@@ -40,7 +40,7 @@ bash script/s-plan.sh next <子目录> <主题>    # 输出下一个规范文件
 bash script/s-tag.sh [1|2|3|X.Y.Z]
 ```
 
-脚本先执行 `python3 script/check_source_budget.py`，然后升级 `src/snow_agent/__init__.py` 的 `__version__` → 同步 `README.md` 的 PyPI 版本链接 → 提交 `chore: 发布 vX.Y.Z` → 创建 annotated tag `vX.Y.Z` → 推送当前分支与 tag。任一步失败即停止，已产生的变更如实报告，不自动回滚。
+脚本先执行 `python3 script/check_source_budget.py`，然后升级 `src/snow_agent/__init__.py` 的 `__version__` → 同步 `README.md` 的 PyPI 版本链接 → 提交 `chore: 发布 vX.Y.Z` → 创建 annotated tag `vX.Y.Z` → 推送当前分支与 tag → 在超时时间内（默认 300 秒，`S_TAG_WAIT_TIMEOUT` 可配）等待 GitHub Actions `Release` 工作流完成且 PyPI 发布出新版本后，自动升级本地 `snow` 版本。若超时未打出新版本或 GitHub Actions 测试/构建未通过，脚本打印提示后直接忽略并正常结束（exit 0），不阻塞或追查工作流失败；打版与推送阶段任一步失败即停止，已产生的变更如实报告，不自动回滚。
 
 - `src/snow_agent/__init__.py` 的 `__version__` 是唯一版本来源；`pyproject.toml` 以 `dynamic = ["version"]` 读取，禁止手工改 `pyproject.toml` 版本。
 - 发布在当前分支上进行；本地或远程已存在同名 tag、或新版本与当前版本相同时拒绝执行。
