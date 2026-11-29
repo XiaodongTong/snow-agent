@@ -32,6 +32,17 @@ from .agent_sessions import (
     _cmd_agent_sessions_list,
     _cmd_agent_sessions_show,
 )
+from .job import (
+    _cmd_job_add,
+    _cmd_job_disable,
+    _cmd_job_enable,
+    _cmd_job_history,
+    _cmd_job_list,
+    _cmd_job_remove,
+    _cmd_job_run_now,
+    _cmd_job_show,
+)
+from .ops import _cmd_config_path, _cmd_config_show, _cmd_doctor
 from .parser import ParsedInvocation, parse_invocation
 from .render import (
     emit_json,
@@ -989,6 +1000,12 @@ def _cmd_daemon_status(parsed: ParsedInvocation) -> int:
         "tasks: "
         + "  ".join(f"{state}={counts.get(state, 0)}" for state in counts)
     )
+    jobs = result.get("jobs") or {}
+    if jobs:
+        print(
+            f"jobs: total={jobs.get('total', 0)} enabled={jobs.get('enabled', 0)}"
+            f" running={jobs.get('running', 0)}"
+        )
     for active in result.get("active") or []:
         print(f"  active: {active['task_id']} stage={active['stage']}"
               f" worker_pid={active.get('worker_pid')}")
@@ -1124,6 +1141,11 @@ def _cmd_agent_run(parsed: ParsedInvocation) -> int:
             print(f"  {change['path']} ({change['change']})")
     else:
         print("no files changed")
+    from ..core.agent_usage import format_run_usage_line
+
+    usage_line = format_run_usage_line(result.get("usage") or {})
+    if usage_line:
+        print(usage_line)
     print(f"session: {result['session_id']}")
     return 0
 
@@ -1266,4 +1288,15 @@ _HANDLERS = {
     ("agent", "sessions", "list"): _cmd_agent_sessions_list,
     ("agent", "sessions", "show"): _cmd_agent_sessions_show,
     ("agent", "sessions", "delete"): _cmd_agent_sessions_delete,
+    ("config", "path"): _cmd_config_path,
+    ("config", "show"): _cmd_config_show,
+    ("doctor",): _cmd_doctor,
+    ("job", "add"): _cmd_job_add,
+    ("job", "list"): _cmd_job_list,
+    ("job", "show"): _cmd_job_show,
+    ("job", "enable"): _cmd_job_enable,
+    ("job", "disable"): _cmd_job_disable,
+    ("job", "run-now"): _cmd_job_run_now,
+    ("job", "history"): _cmd_job_history,
+    ("job", "remove"): _cmd_job_remove,
 }

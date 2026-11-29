@@ -1,6 +1,6 @@
 # snow-agent CLI 命令体系与模块划分方案
 
-> **状态：现行设计文档**。已交付 `help`、`init`、`skill`、`upgrade`、`host`、`command`、`exec`（契约见第 2、3—8、13 节）、委派链路 `delegate`、`task`、`daemon`（契约见第 10—11 节）与内置 Agent Loop `agent`（契约见第 12 节）；树中其余顶层命令为规划中，调用返回结构化 `not_available` 错误。
+> **状态：现行设计文档**。已交付 `help`、`init`、`skill`、`upgrade`、`host`、`command`、`exec`（契约见第 2、3—8、13 节）、委派链路 `delegate`、`task`、`daemon`（契约见第 10—11 节）、内置 Agent Loop `agent`（契约见第 12 节）、运维命令 `config`、`doctor`（契约见第 9 节）与自动化 `job`（契约见第 9 节）；树中其余顶层命令为规划中，调用返回结构化 `not_available` 错误。
 > **AI Native 目标**：所有核心功能提供语义明确的 Subcommand、分层 Help、机器可读能力描述、结构化结果与可查询状态。人类、外部 Agent 和 Snow 内置 Agent 复用同一份能力定义及执行逻辑。
 
 ## 1. 产品定位与约束
@@ -30,21 +30,22 @@ snow-agent
 ├── command              注册可复用的本机 CLI 入口
 │   └── add | list | show | check | run | remove
 ├── exec                 一次性本机命令执行
-├── job                  定时与事件驱动的任务定义
-│   └── create | list | show | update | validate | run
-│       | enable | disable | history | schema | delete
+├── job                  定时采集 → 确定性粗筛 → 后续动作（已交付）
+│   └── add | list | show | enable | disable
+│       | run-now | history | remove
 ├── task                 一次异步执行实例的生命周期
 │   └── list | show | cancel | pause | delete | resume | report
 ├── delegate             外部 Agent 委派与项目串行调度
 │   └── submit | targets | models
 ├── daemon               start | stop | status
-├── config               get | set | list | path
-├── doctor               检查环境、权限与运行时
+├── config               只读脱敏配置查看（已交付）
+│   └── path | show
+├── doctor               七域结构化健康诊断树（已交付）
 ├── mcp                  serve（stdio，可选接入）
 └── agent                providers | setup | models | search | sessions | chat | run（Snow 内置 Agent，已交付）
 ```
 
-当前可用子树为 `help`、`init`、`skill`、`upgrade`、`host`（pair|list|show|remove|paired|unpair）、`command`（add|list|show|check|run|remove）、`exec`、`delegate`（submit|targets|models）、`task`（list|show|cancel|pause|delete|resume|report）、`daemon`（start|stop|status）、`agent`（providers|setup|models|search|sessions|chat|run）；其余顶层命令调用即返回 `not_available`。
+当前可用子树为 `help`、`init`、`skill`、`upgrade`、`host`（pair|list|show|remove|paired|unpair）、`command`（add|list|show|check|run|remove）、`exec`、`delegate`（submit|targets|models）、`task`（list|show|cancel|pause|delete|resume|report）、`daemon`（start|stop|status）、`agent`（providers|setup|models|search|sessions|chat|run）、`job`（add|list|show|enable|disable|run-now|history|remove）、`config`（path|show）与 `doctor`；其余顶层命令（`mcp`）调用即返回 `not_available`。
 
 ### upgrade
 
@@ -203,40 +204,70 @@ SIDE EFFECTS
 
 `snow-agent help command add --format json` 从同一份命令声明生成结构化对象，包括参数类型、必填与默认值、alias、结果字段、错误码、示例及版本。**JSON Help 是可选增强，文本 Help 是最低保障**。不要要求 Agent 必须先安装某个 Snow Skill；`snow-agent skill` 仅作为可选发现辅助。
 
-## 9. Job Scheduler：复用 Host/Command，而非每次重复配置（规划中）
+## 9. 运维命令 `config` / `doctor` 与自动化 `job`（已交付）
+
+### 9.1 `config`：只读脱敏配置查看
+
+`snow-agent config path` 输出激活配置目录（及来源：`SNOW_AGENT_CONFIG_DIR` 环境变量、开发默认 `~/.snow-agent-dev` 或发布默认 `~/.snow-agent`）与每个核心文件的存在性与权限元数据；`snow-agent config show [--section SECTION] [--config PATH]` 分区输出运行时身份、相关环境变量（URL 形态的值剥离 `user:pass@`）、文件路径与生效配置：hosts（含被叫侧 pairings）、commands、models（密钥只报 `key_source`/`key_configured`，自定义 headers 只报名称列表）、search、jobs 与 daemon（从 pid 文件判活）。
+
+核心约束（`core/config_inspect.py`）：
+
+- **严格只读零副作用**：绝不调用 `ConfigStore.load()`（其内部创建目录布局），不创建任何目录或文件；对空目录执行 `config path` / `config show` 后目标目录仍不存在（测试断言保护）。
+- **分区容错**：单个文件损坏只把该分区标为 `status: "invalid"` 并附脱敏错误，其余分区照常输出。
+- `--section` 取值 `all|paths|env|hosts|commands|models|search|jobs|daemon`，非法值报 `invalid_option_value`。
+
+### 9.2 `doctor`：离线优先的结构化诊断树
+
+`snow-agent doctor [--only CATEGORY] [--network] [--config PATH] [--timeout DURATION] [--strict]` 覆盖 7 个诊断域：`env`（python/git/shell/CLI 解析/配置目录）、`models`（配置与凭据离线校验、目录缓存 TTL）、`search`、`daemon`（进程判活 + 只读打开 `tasks.sqlite3` 核对 schema 与 blocked/unknown 计数）、`hosts`（含 legacy SSH 告警）、`adapters`（六大委派目标 `probe_target` 探测，并发上限 6、单目标受 `--timeout` 约束）与 `jobs`。每个检查产出 `pass|warn|fail|skip` 与可执行 `next_steps`；`--json` 输出 `{schema_version, ok, status, mode, duration_ms, summary, categories, next_steps}`；退出码 0 除 `fail`（或 `--strict` 下有 `warn`）外恒为 0。
+
+- 默认完全离线：无任何网络请求、无副作用（SQLite 一律 `mode=ro` 只读打开）。
+- `--network` 增加受 `--timeout` 约束的并发只读探针：已配对 host 各发一次 `targets` RPC，模型端点按去重后的 `(provider, protocol, base_url)` 各发一次 `/models` 列表调用（401/403 → fail，无列表路由 → warn，超时/不可达 → fail）。
+- 全程零凭据：探测结果、错误摘要与日志均不含密钥、token 或消息正文（`tests/test_no_secret_leak.py` 断言保护）。
+
+### 9.3 `job`：定时采集 → 确定性粗筛 → 后续动作
 
 ```bash
-snow-agent job schema --format json
-snow-agent job create --file ./jobs/meishi-unread.yaml
-snow-agent job validate meishi-unread
-snow-agent job enable meishi-unread
-snow-agent job run meishi-unread
-snow-agent job history meishi-unread --json
+snow-agent job add NAME (--spec FILE | --every DURATION | --cron EXPR) [短参数]
+snow-agent job list [--enabled-only]
+snow-agent job show NAME
+snow-agent job enable NAME        # 重新从现在计算 next_run_at（不补跑）
+snow-agent job disable NAME       # 清空 next_run_at；运行中的轮次不受影响
+snow-agent job run-now NAME       # 前台立即执行一次（trigger=manual）
+snow-agent job history NAME [--limit N]    # 默认 20，范围 1-100
+snow-agent job remove NAME
 ```
-
-Job 资源定义 Trigger、Steps（Collect/Filter/Action）、时区、去重、幂等、并发、超时与补跑策略。人类、外部 Agent 与 Snow 内置 Agent 可根据 `job create --help` 和 `job schema` 创建同一种结构化配置；调度器只执行经过验证的 Job 定义。
 
 ```yaml
-id: meishi-unread
-trigger:
-  cron: '*/5 * * * *'
-  timezone: Asia/Shanghai
-steps:
-  - id: collect
-    type: command
-    name: meishi
-    args: [unread]
-  - id: filter
-    type: filter
-    mode: rules
-    input: collect.stdout
+schedule:
+  kind: cron            # 或 interval
+  expr: '*/15 9-18 * * 1-5'
+  timezone: Asia/Shanghai   # 'local'（默认）或 IANA 名称
+collector:
+  kind: exec            # 或 command（已注册命令名 + args）
+  argv: ['/bin/echo', 'hello']
+  timeout_s: 20
+filter:
+  mode: json_path       # always | exit_code | stdout_nonempty | contains | regex | json_path
+  path: unread
+  op: nonempty
+  negate: false
+action:
+  kind: delegate        # command | exec | agent | delegate
+  agent: codex
+  cwd: ~/work/mail
+  task_template: 'handle {{collector_stdout}}'
+overlap_policy: skip    # skip（同一 job 同时最多一个运行）| allow
 ```
 
-> 以上 YAML **仅为候选 Schema 示例**，规则表达式、step 引用与接口字段需在实现阶段确定。
+关键不变量（实现于 `core/job_schedule.py`、`core/job_filter.py`、`core/job_store.py`、`core/job_runner_core.py`、`core/job_scheduler.py`、`runtime/job_runner.py`）：
 
-- `validate` 只检查配置不执行；实际执行 `run` 生成 Task；`enable` 使定时触发生效。
-
-- 粗筛应尽可能使用确定性规则，不必经过 Agent；符合要求的事件再按配置产生操作。
+- **单 Daemon 复用**：Job 调度钩子挂载在 `runtime/daemon.py` 的 `run_loop()` 内（独立异常边界），每个 tick 先回收死 runner（`job_runner_died`）再为到期 job 拉起 `python -m snow_agent.runtime.job_runner <run_id>` 子进程；不引入第二套守护进程。
+- **数据隔离**：定义与历史存放在独立的 `jobs.sqlite3`（schema v1，WAL + busy_timeout；每 job 保留最近 100 条 `job_runs`），不改 `config.json`、不碰 `tasks.sqlite3`。
+- **委派 FIFO 零冲突**：`delegate` 动作以普通调用方身份走 `submit_delegation`（幂等键 `job-<name>-<run-id>`）进入标准委派队列；本机提交需 daemon 在运行，否则运行记录为 `failed`/`daemon_not_running`。
+- **确定性粗筛**：采集进程未退出或退出码不在 `expect_exit_codes`（默认 `[0]`）时记采集失败（`failed`/`timed_out`；仅 `mode=exit_code` 视作未命中）；未命中结束为 `filtered`，不触发任何动作（零 LLM/零委派开销）。`command`/`exec` 动作默认把采集 stdout 作为 stdin 传入，并以 `SNOW_JOB_NAME`/`SNOW_JOB_RUN_ID`/`SNOW_JOB_TRIGGER` 环境变量注入元数据。
+- **不补跑**：每次触发都从「现在」计算下一次 `next_run_at`，停机恢复后到期 job 只触发一次。
+- 调度表达式为 interval（`util.parse_duration`，最小 10s）与标准 5 字段 cron（`*`、`*/step`、`a-b`、`a-b/step`、`a,b,c`；星期 0 与 7 均为周日；IANA 时区经 `zoneinfo`）。
+- 校验前置：`job add` 在写入前解析调度、预编译正则、解析 collector 引用的命令与 delegate 引用的 agent/host（错误码 `invalid_job_name`、`job_already_exists`、`invalid_schedule`、`invalid_job_spec`、`command_not_found`、`host_not_found`、`unknown_agent`）。
 
 - 备用机承担 Scheduler，主力机执行 meishi，返回数据在备用机处理。Daemon 是 Job 调度和 Task 可靠持久化的运行时。
 
@@ -325,11 +356,13 @@ snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna --task 'List 
 
 - **轮次与限额**：轮次没有模型请求次数上限，一轮持续到模型给出最终回复、用户取消或发生错误；单次响应 180s 超时，单条工具结果信封 64 KiB（超限截断并带 `truncated` 标记）。失败或取消的轮次把会话历史恢复到轮前快照：下一轮从干净状态开始，已执行的 Write 永不回放；改动文件清单（`FileChange(path, change)`，`change` 为 `created`/`modified`，按首次改动顺序、不重复，先新建后修改保持 `created`；覆盖 Write / Edit 与项目级 SkillCreate，经 Bash 命令间接改动的文件不进清单）随终态事件上报。取消在流块间、工具执行前与批间生效，工具执行期间被取消会打断正在运行的命令并切断进行中的抓取或搜索（不发该调用的 `ToolCallFinished`），所有退出路径都会打断，先撤销挂起的流读取任务再关闭流；一轮运行中再次提交返回 `turn_in_progress`；工具调用抛出意外异常时以 `tool_execution_failed` 终止本轮并恢复历史。
 
+- **Token 用量与上下文窗口可观测性**（`core/agent_usage.py`）：OpenAI 流式请求默认携带 `stream_options={"include_usage": True}`（末尾空 `choices` 帧先提取 usage 再丢弃；网关以 400/422 拒收该参数时单次自动降级重试），Anthropic 流合并 `message_start` + `message_delta` 用量并把输入归一化为 `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`；两条协议统一产出 `StreamDone(usage=TokenUsage)`，供应商未上报时按混合 ASCII/CJK 比例对历史保守估算。`AgentSession` 内置 `SessionUsageTracker`：每个子请求发出 `UsageUpdated(snapshot)` 显示事件（transcript 层显式静默，绝不进滚动缓冲），终态事件携带 `usage` 快照；失败/取消回滚历史时 `context_tokens` 同步回退到轮前值而会话累计消耗保留（真实计费已发生）；`switch_model` 重解析新模型窗口并重算占比。上下文窗口来源优先级：models.yaml 可选 `context_window` 字段（正整数校验；`agent setup` 写入目录已知值）> 本地 `provider-catalog.json` 缓存离线兜底 > 未知。`AgentSession.usage_snapshot` 与 `needs_compaction(threshold=0.8)` 是后续自动上下文压缩的唯一判定底座。TUI 呈现：状态栏模型徽标追加 `ctx 12.4k/128k (10%) · tok 18.2k`（估算口径加 `~` 前缀；未发生请求不显示占位），占比 ≥80% 加 `.ctx-warn`、≥95% 加 `.ctx-critical` 着色；`/usage` 斜杠命令随时输出模型/窗口来源、当前占用、最近一次请求与会话累计明细（运行中亦可查看，只读不阻断）。
+
 - **TUI 模块边界**由 `entrypoints/tui.py` 进入。入口负责 TTY 判定、首跑或聊天装配、`launch()` 与错误退出，Textual 组件延迟装配于 `entrypoints/agent_tui/`。`terminal.py` 承载 XTerm/Kitty 输入解析（IME 关联文本与同批突发）、共享的 EOF 退出输入循环和两个驱动：`EofAwareLinuxDriver` 服务全屏首跑向导，`EofAwareLinuxInlineDriver` 服务聊天（输出写 stdout，Kitty flag 1、bracketed paste 与焦点事件，不进备用屏、不开鼠标）。`chat_app.py` 是内联 App：常驻区布局、对话输出的打印通道（回到常驻区顶部、擦除常驻区、打印文本块后强制重绘）、模态路由与退出手势。`transcript.py` 是无 Textual 依赖的追加式呈现层：把轮次事件转成换行结尾的文本块（final-only / tool-detail 只作用于之后的输出），并提供工具详情的裁剪渲染；`input.py` 持有草稿、按键路由、斜杠菜单与输入历史，`commands.py` 同时提供命令声明、帮助与分发表。`session.py`（ChatSession）通过 Textual Worker 驱动轮次，管理 FIFO、暂停、取消与选模，经 `TurnPresentation`（即 `TranscriptWriter`）呈现事件；`pickers.py` 提供返回结果的模型/思考/历史/帮助弹窗；`setup_hosts.py` 把同一个 `provider_setup.py` 组件挂到首跑 App 或聊天内的模态 Screen；`search_setup.py` 提供 `/search` 的遮罩密钥输入模态与可注入的配置协作者，聊天 App 只做命令路由与结果应用。组件持有表单与请求代次，返回结果前清理凭据草稿；确认保存后等待写入结束，失败可重试。
 - **TUI 行为**：`agent chat` 以内联模式运行（`app.run(inline=True, mouse=False)`）：从不进入备用屏、不开启鼠标跟踪，应用自身没有滚动条，对话逐行打印进终端常规缓冲区，滚动回看、选择与复制交给终端原生 scrollback；已打印的行是最终文本，不可再修改、删除或隐藏，应用也永不清除终端滚动缓冲。启动打印横幅（`snow-agent <版本> · <模型 id> · <供应商>`，带思考强度时附 ` · thinking: <档位>`）与 `cwd <解析后的绝对工作区>`；屏幕底部常驻区自上而下为待发预览区（有待发项时最多 4 行，每行以 `steer [i]` / `queue [i]` 标签区分通道并着色，steer 在前、queue 在后，超出以 `  … +N more` 汇总）、斜杠候选菜单（最多 5 行）、无边框草稿输入（随换行 1–8 行增长后内部滚动）、状态行（左侧状态文本与待发计数，右侧模型 id · 思考档位 · 开关标记）与上下文行（左 `cwd <工作区>`，过长省略号截断；右按键提示）。无参数运行与 `agent chat` 默认使用启动时的当前目录（即使在 Git 子目录中），显式 `--cwd` 覆盖。enter 发送草稿：运行中作为 Steer（中途纠偏）在本轮下一个安全步进点注入，空闲时启动下一轮（全空白草稿改为继续被暂停的待发项）；ctrl+n（备选别名 ctrl+enter）把草稿加入 Queue 通道，ctrl+p 把最早一条 queue 提升为 steer；shift+enter（含 Kitty `CSI 13;2u` 与 XTerm `modifyOtherKeys` `CSI 27;2;13~`，以及终端可上报的 alt+enter、行尾 `\` + enter）插入换行；Ctrl+J 为无操作（原始 LF 不被当作发送也不换行）；pageup/pagedown/ctrl+end 只移动草稿光标；终端输入驱动以 Kitty flag 1（`CSI >1u`）替代 `REPORT_ALL_KEYS`，并处理 Kitty 关联文本（`CSI 13;...;<cp>u`）与同次读取突发，防止中文输入法选词按 Enter 误发消息（若终端在独立写入中发出无法与普通 Enter 区分的裸 `\r`，不以字符范围或任意延时吞掉正常发送）；bracketed paste 按纯文本整体插入，不因内容含 `/` 或换行被执行或拆分。首跑向导与聊天（含模态弹窗）统一连续两次 ctrl+c（2 秒短窗口）退出：第一次显示「再按一次 Ctrl+C 退出」（生成期间同时中断本轮、终止运行中的 Bash 进程组与在途 Web 请求，与待发项完全正交：未消费的 steer 与 queue 原样保留并切入暂停态，空闲带草稿时清空并保留历史召回），紧接第二次直接退出，任意其他操作取消确认；esc 仅在有实际返回/取消含义的命令菜单、模态界面与向导后续步骤生效；ctrl+d 空草稿且空闲时退出，`/exit` 与 `/quit` 显式退出。运行中的输入控制分 Steer 与 Queue 两条通道：Steer 只在安全步进点（工具批全部配对完成后或无工具响应刚完成时）注入当前轮，Queue 在轮次期间保持 pending、仅空闲边界且无未消费 Steer 时按 FIFO 开新轮（Steer 始终优先于 Queue）；已注入的 Steer 随失败/取消轮回滚并在终态事件与转录提示中以 `rolled_back_steers` 告知，未消费项原样保留。取消或失败切入暂停态后，up 召回最近待发项、ctrl+n 继续暂存（维持暂停）、空草稿或带草稿 enter 显式恢复（Steer 优先弹出）。up/down 在多行输入内先移动光标、到边界召回会话输入历史（待发项优先于草稿历史），ctrl+r 搜索历史。对话按真实事件时序逐行打印并以空行分隔块：用户消息 `❯ …`（续行缩进）、思考增量为弱化暗色行（无思考则不打印）、工具行在调用结束时打印（`→ Name ok` / `→ Name failed (code)` / 未完成 `→ Name cancelled`）、安全步进点注入的 Steer 以 `↳ steer: …` 块打印（final-only 模式照常）、正文按 Markdown 流式渲染（围栏代码块与表格在该块完整后一次性排版）、最终答复位于本轮工具调用之后；有改动文件时打印 `files: <path> (<change>), …`（成功、失败与取消都打印，final-only 模式照常；`agent run` 文本输出契约不变）；错误块 `error[code]: …` 与 `  next: …` 任何模式下必打印。ctrl+o 切换工具详情：开启后的工具行追加输入参数 JSON（非法参数显示原始片段）与结果摘要（摘要键 `path`、`change`、`exit_code`、`bytes`、`start_line`，外加 `timed_out` / `truncated` 状态与 `note`，失败可见错误码与错误消息），参数与结果摘要各按 4096 UTF-8 字节裁剪并标注 `…[truncated]`，数据全部取自工具结果信封而不回读工作区；ctrl+t 或 `/view` 切换 final-only 输出（开启后不再打印思考行、工具行与工具前过渡文本，仅保留用户消息、最终答复、错误块与改动文件清单）。两个开关都只作用于开启之后的输出，已打印的行不可变更；状态行右侧显示 `final-only` / `tool-detail` 标记，切换时各打印一行说明，开关不改变会话历史。斜杠命令：草稿行首 `/` 打开候选菜单（最多 5 行，输入过滤、tab 补全、esc 保留正文关闭）；`/model [ID]` 打开 13 行可搜索的按供应商分组（分隔行不可选）模型选择弹窗，焦点留在查询框即可用 `↑`/`↓` 移动高亮并 Enter 确认；所选模型带 `reasoning_options` 时继续弹出思考强度选择弹窗（高度自适应，最多 8 行选项；选中后状态行显示 `thinking: …`）；`/connect` 空闲时以 18 行内联模态复用首跑供应商配置流程（保存合并进本会话加载的 models.yaml 并即时刷新 `/model` 列表，取消或失败回到聊天且会话与配置不变，详见 [CLI 使用指南](cli-usage.md)）；`/clear` 空闲时重置模型上下文与输入召回并打印分隔线，已打印的对话行保留在滚动缓冲中；`/steer [TEXT]`（带文本提交 Steer，无参数提升最早一条 queue 为 steer）与 `/queue [TEXT]`（带文本提交 Queue，无参数打印待发摘要或 `inbox is empty.`）；`/skills` 列出生效 skill（名称、来源、简介与 skipped 诊断）或带名显式触发（始终以 Queue 通道提交）；`/help` 与空草稿 `?` 打开同一 16 行帮助弹窗列出当前会话信息、命令与快捷键。模态弹窗均为键盘操作的限定高度内联弹窗（填充整行宽、无可见滚动条、高度不超过终端）。已知终端行为：常驻区在屏幕底部收缩时残留空白行直到后续输出或增长顶掉，滚动缓冲不受影响；终端 resize 时（SIGWINCH）清空可见屏幕并重绘常驻区，已打印的对话行保留在滚动缓冲中可向上滚动查看。空闲时经 `/model` 切换模型（同协议或跨协议）均在原会话上切换适配器并保留当前对话，不开启新会话。需要交互终端：`--json`/`--no-input` 或非 TTY 调用 `agent chat` 返回结构化 `agent_chat_not_interactive` 并指向 `agent run`。models.yaml 缺失或为空时进入首跑引导向导（仍为全屏 App，流程不变：加载目录 → 供应商页焦点留在搜索框直接 `↑`/`↓` 高亮与 Enter 确认、空结果不误选、首屏无无效 Esc Back → Base URL 单输入步 → 遮罩 API key 单输入步回车即拉取模型 → 模型列表 Enter 或点击直接原子保存并进入会话），未保存退出以退出码 0 结束。
 
 - **持久化会话存储**（`core/agent_session_codec.py` 无损编解码、`core/agent_session_schema.py` Schema v1、`core/agent_session_store.py` 存储与锁、`core/agent_sessions.py` 领域服务；`agent chat` 与 `agent run` 共用）：会话独立存放于配置目录 `agent_sessions.sqlite3`（0600，WAL）与 `session_locks/`（0700/0600 flock 锁），与委派任务库 `tasks.sqlite3` / `locks/` 在文件、表、ID（`s-<16 hex>` vs `t-<16 hex>`）、错误码（`session_*` vs `task_*`）五个层面完全隔离。全部 6 种协议中立部件与思考强度选择无损往返（高 schema/payload 版本拒绝读写并报 `session_store_version_too_new`，损坏报 `session_corrupt`）；动态 primer 不落盘、启动或恢复时实时重建。仅完整结束的轮次在单 `BEGIN IMMEDIATE` 事务内原子提交（失败/取消轮次与空会话零污染；崩溃恢复到最近完整轮次边界，工具调用与结果必然成对）；跨进程独占锁拒绝并发写同一会话（`session_in_use` 带占用方 pid/mode），持锁进程崩溃由内核释放，删除会话持锁 unlink 锁文件并以 inode 复核消除竞态；恢复时 `--session` 校验工作区绑定（不一致报 `session_cwd_mismatch`），原模型被移除自动回退默认模型并提示 `model_fallback_from`。TUI 侧 `/sessions`、`/resume [ID]`（内联选择器）、`/new`、`/clear` 均保留磁盘历史，恢复呈现为纯追加分隔线与最近三轮摘要回放（严守内联 scrollback 约束）。
-- **结果与依赖**：`agent run --json` 成功输出 `{schema_version, ok, session_id, model:{id, provider, model}, reply, files}`（`files` 为 `[{path, change}]`；发生模型回退时附加 `model_fallback_from`），文本模式末行输出 `session: <id>`；失败走统一 SnowError 信封，改动文件在 `details.files`（同形状）。`agent sessions` 各子命令 的 `--json` 结果见 [CLI 使用指南](cli-usage.md)。`agent models --json` 输出 `{schema_version, ok, models:[...], config_path}`；`agent search` 各子命令的 `--json` 结果见 [CLI 使用指南](cli-usage.md)。`openai`、`anthropic`、`httpx2`、`textual` 与 `PyYAML` 为运行时依赖（`httpx` 已从运行时依赖移除），且模型调用栈、TUI 与 web 工具的 HTTP 栈均为懒加载：帮助查看与 `agent models` 离线可用，不加载模型调用栈与 HTTP 栈。
+- **结果与依赖**：`agent run --json` 成功输出 `{schema_version, ok, session_id, model:{id, provider, model}, reply, files, usage}`（`files` 为 `[{path, change}]`；发生模型回退时附加 `model_fallback_from`），文本模式在 files 之后、`session: <id>` 之前输出一行紧凑 `usage: in … · out … · total … [· cached … · reasoning … · ctx <p>% (x/y)]`（供应商未上报用量时省略该行），末行输出 `session: <id>`；失败走统一 SnowError 信封，改动文件在 `details.files`（同形状）。`agent sessions` 各子命令 的 `--json` 结果见 [CLI 使用指南](cli-usage.md)。`agent models --json` 输出 `{schema_version, ok, models:[...], config_path}`；`agent search` 各子命令的 `--json` 结果见 [CLI 使用指南](cli-usage.md)。`openai`、`anthropic`、`httpx2`、`textual` 与 `PyYAML` 为运行时依赖（`httpx` 已从运行时依赖移除），且模型调用栈、TUI 与 web 工具的 HTTP 栈均为懒加载：帮助查看与 `agent models` 离线可用，不加载模型调用栈与 HTTP 栈。
 
 - 后续按需扩展会话自动压缩/裁剪、后台运行与远端工作区。
 
@@ -351,7 +384,7 @@ snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna --task 'List 
 
 ## 14. 分阶段交付与验收
 
-**P0 — 命令复用/设备配对/基础 Scheduler**：`help`、`init`、`host`、`exec`、`command`、`job`、`task` 最小集、`daemon`、`config`、`doctor`。其中 `help`、`init`、`skill`、`upgrade`、`host`（配对）、`command`、`exec`（本机）与委派链路 `task`、`daemon`（含 `--port` 监听）已交付；`job`、`config`、`doctor` 规划中。验收为外部 Agent 只靠帮助完成设备配对、跨设备委派、持久命令注册、Job 创建与任务查询。
+**P0 — 命令复用/设备配对/基础 Scheduler**：`help`、`init`、`host`、`exec`、`command`、`job`、`task` 最小集、`daemon`、`config`、`doctor`。其中 `help`、`init`、`skill`、`upgrade`、`host`（配对）、`command`、`exec`（本机）、委派链路 `task`、`daemon`（含 `--port` 监听）、内置 Agent `agent` 与运维自动化三件套 `job`、`config`、`doctor` 均已交付（`job` 为 interval/cron 采集-粗筛-动作闭环，`config` 只读脱敏，`doctor` 离线诊断树）。验收为外部 Agent 只靠帮助完成设备配对、跨设备委派、持久命令注册、Job 创建与任务查询。
 
 **P1 — 持久委派与项目串行流程（已交付）**：任务持久化（SQLite）、Daemon/Worker 双进程、内部项目队列、preflight 既有改动自动提交、分阶段上报、有限补报循环与崩溃恢复；已交付 Codex / OpenCode / Claude Code / Antigravity / ZCode / Cursor 六个 Adapter，跑通实现与自测 → CLI 校验上报 → CLI 受控提交 → 核验 → 下一任务闭环。`--workflow` 默认 `coding`（兼容旧名 `code-change`）；`free` 对六个目标只运行提示词、不进入提交阶段。查看与恢复收敛到 task list/show/cancel/resume。验收分两层：完整本机闭环场景矩阵（单任务、同项目 B/C 串行、漏报补报同会话续接、无变更结项、查询与取消、崩溃恢复）以脚本化假 CLI（conftest 的 `fake_opencode_bin` / `fake_claude_bin` / `fake_agy_bin` / `fake_zcode_bin` / `fake_cursor_bin`）驱动真实 daemon/Worker/SQLite/IPC 纳入 pytest，共享矩阵在 `tests/_agent_matrix.py`；Codex 已以当前契约通过真实 CLI 的单任务与无变更闭环，其他目标的当前契约真实闭环仍待逐个补测（见 [docs/design.md](design.md)）。幂等键去重与崩溃恢复经同一设施验证；HTTP 配对转发经本机回环双部署与 CLI 双设备端到端验收。
 

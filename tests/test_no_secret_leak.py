@@ -334,3 +334,94 @@ models:
         assert (lock_file.stat().st_mode & 0o777) == 0o600
     for backup in snow_config.glob("agent_sessions.sqlite3.v*-backup-*"):
         assert (backup.stat().st_mode & 0o777) == 0o600
+
+
+def test_ops_commands_never_leak_credentials(
+    snow_config: Path,
+    log_capture,
+    capfd,
+) -> None:
+    """config / doctor / job surfaces stay credential-free end to end."""
+    import yaml
+
+    ConfigStore().pair_host("main", "http://192.168.1.10:8801", TOKEN_MARKER)
+    ConfigStore().add_command("meishi", "local", "meishi", None)
+    key_file = snow_config / "model-key.env"
+    key_file.write_text(f"{TOKEN_MARKER}\n", encoding="utf-8")
+    (snow_config / "models.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "models": [
+                    {
+                        "id": "prov/m-1",
+                        "provider": "prov",
+                        "protocol": "openai",
+                        "base_url": "https://api.example.com/v1",
+                        "model": "m-1",
+                        "api_key_file": str(key_file),
+                        "headers": {"X-Static-Auth": f"Bearer {TOKEN_MARKER}"},
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (snow_config / "search.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "default_provider": "tavily",
+                "providers": [{"id": "tavily", "api_key": TOKEN_MARKER}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    # A callee-side pairing store with a hashed credential.
+    from snow_agent.core.pairing import PairingStore
+
+    PairingStore().confirm("laptop", "192.168.1.20")
+    # A job whose task text embeds a marker (user content, not credentials —
+    # but job history must still not echo prompt bodies).
+    from snow_agent.core.job_store import JobStore
+
+    store = JobStore()
+    store.ensure_schema()
+    store.add_job(
+        name="leaky",
+        enabled=True,
+        schedule_kind="interval",
+        schedule_expr="1h",
+        timezone="local",
+        collector={"kind": "exec", "argv": ["/bin/echo", "hi"], "timeout_s": 20},
+        filter_spec={"mode": "always"},
+        action={"kind": "exec", "argv": ["/bin/true"]},
+        overlap_policy="skip",
+        next_run_at=None,
+    )
+
+    capfd.readouterr()
+    for args in (
+        ["config", "path", "--json"],
+        ["config", "path"],
+        ["config", "show", "--json"],
+        ["config", "show"],
+        ["config", "show", "--section", "models", "--json"],
+        ["config", "show", "--section", "search", "--json"],
+        ["config", "show", "--section", "hosts", "--json"],
+        ["doctor", "--json"],
+        ["doctor"],
+        ["doctor", "--only", "models,search,hosts", "--json"],
+        ["job", "show", "leaky", "--json"],
+        ["job", "history", "leaky", "--json"],
+        ["job", "list", "--json"],
+        ["daemon", "status", "--json"],
+    ):
+        code = run_cli(args)
+        assert code == 1 or code == 0, args
+        captured = capfd.readouterr()
+        assert TOKEN_MARKER not in captured.out, args
+        assert TOKEN_MARKER not in captured.err, args
+        assert TOKEN_MARKER not in log_capture.text(), args
+
+    # The config.json three-key contract is untouched by the ops commands.
+    document = json.loads((snow_config / "config.json").read_text())
+    assert set(document) == {"schema_version", "hosts", "commands"}

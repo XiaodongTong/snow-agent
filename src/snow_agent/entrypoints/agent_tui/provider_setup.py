@@ -821,6 +821,11 @@ class ProviderSetupFlow(Vertical):
                     if model.reasoning_options
                     else {}
                 ),
+                **(
+                    {"context_window": model.context_window}
+                    if getattr(model, "context_window", None)
+                    else {}
+                ),
             }
             for model in self._discovered
         ]

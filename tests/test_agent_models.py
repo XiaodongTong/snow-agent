@@ -371,6 +371,7 @@ def test_describe_models_shape_order_and_default_flag(tmp_path: Path) -> None:
             "protocol": "openai",
             "model": "gpt-6-luna",
             "reasoning": False,
+            "context_window": None,
             "default": False,
         },
         {
@@ -380,6 +381,7 @@ def test_describe_models_shape_order_and_default_flag(tmp_path: Path) -> None:
             "protocol": "anthropic",
             "model": "MiniMax-M3.1-flash",
             "reasoning": False,
+            "context_window": None,
             "default": True,
         },
     ]

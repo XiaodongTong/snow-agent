@@ -13,6 +13,8 @@ from .command_declarations.agent import AGENT
 from .command_declarations.daemon import DAEMON
 from .command_declarations.delegation import DELEGATE, TASK
 from .command_declarations.general import HELP, INIT, SKILL, UPGRADE
+from .command_declarations.job import JOB
+from .command_declarations.ops import CONFIG, DOCTOR
 from .command_declarations.resources import COMMAND, EXEC, HOST
 from .command_declarations.types import ArgDecl as ArgDecl
 from .command_declarations.types import CommandDecl as CommandDecl
@@ -20,9 +22,6 @@ from .command_declarations.types import OptDecl as OptDecl
 from .command_declarations.types import _flag
 
 PLANNED_COMMANDS = (
-    "job",
-    "config",
-    "doctor",
     "mcp",
 )
 
@@ -87,6 +86,9 @@ ROOT = CommandDecl(
         TASK,
         DAEMON,
         AGENT,
+        JOB,
+        CONFIG,
+        DOCTOR,
     ),
 )
 

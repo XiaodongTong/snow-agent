@@ -277,6 +277,7 @@ def test_agent_models_json_shape_has_no_key_material(
         "protocol": "openai",
         "model": "gpt-6-luna",
         "reasoning": False,
+        "context_window": None,
         "default": True,
     }
     assert models[1]["default"] is False and models[1]["model"] == "MiniMax-M3.1-flash"
@@ -836,12 +837,15 @@ def test_agent_removed_from_planned_commands(
     assert code == 0
     planned = payload["planned_commands"]
     assert "agent" not in planned
-    assert "job" in planned
+    assert "mcp" in planned
+    assert "config" not in planned
+    assert "doctor" not in planned
+    assert "job" not in planned
 
     # The delivered command runs; the planned command keeps its guard.
     code, out, _ = cli(capsys, "agent", "models", "--config", str(models_yaml))
     assert code == 0
-    code, payload = json_out(capsys, "job", "list", "--json")
+    code, payload = json_out(capsys, "mcp", "--json")
     assert code == 1
     assert payload["error"]["code"] == "not_available"
 

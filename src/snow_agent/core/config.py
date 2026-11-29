@@ -62,6 +62,13 @@ def resolve_config_dir(base_dir: str | Path | None = None) -> Path:
         return Path(env_dir)
     return default_config_dir()
 
+
+def ensure_state_layout(base_dir: str | Path) -> None:
+    """Create the state directory (owner-only) without touching any file."""
+    directory = Path(base_dir)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(directory, 0o700)
+
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 RESERVED_HOST_NAMES = ("local",)
@@ -196,8 +203,7 @@ class ConfigStore:
 
     def ensure_layout(self) -> None:
         """Create the config directory if needed and enforce owner-only access."""
-        self.base_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(self.base_dir, 0o700)
+        ensure_state_layout(self.base_dir)
 
     @contextmanager
     def _locked(self):

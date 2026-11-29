@@ -36,6 +36,7 @@ from snow_agent.core.agent_loop import (
     TurnCancelled,
     TurnFailed,
     TurnFinished,
+    UsageUpdated,
 )
 from snow_agent.core.agent_loop import (
     ThinkingDelta as LoopThinkingDelta,
@@ -308,9 +309,20 @@ def _make_session(
 
 
 def _collect(session: AgentSession, task: str = "task", key: str = "key-1") -> list:
+    """Collect a turn's events, minus the display-only UsageUpdated stream.
+
+    Usage events arrive once per sub-request (see ``test_agent_usage.py``);
+    these loop tests index into event positions, so they are dropped here.
+    """
+    return _collect_visible(session.run_turn(task, key))
+
+
+def _collect_visible(aiter: Any) -> list:
     async def drive() -> list:
         events = []
-        async for event in session.run_turn(task, key):
+        async for event in aiter:
+            if isinstance(event, UsageUpdated):
+                continue
             events.append(event)
         return events
 
@@ -561,7 +573,8 @@ def test_tool_failure_returned_to_model_then_success(tmp_path, monkeypatch):
     result = json.loads(fake.requests[1]["history"][2]["content"])
     assert result["ok"] is False
     assert result["error"]["code"] == "not_found"
-    assert events[-1] == TurnFinished("recovered", (FileChange("recovered.md", "created"),))
+    assert events[-1].reply == "recovered"
+    assert events[-1].files == (FileChange("recovered.md", "created"),)
 
 
 def test_invalid_json_args_never_executed_and_paired(tmp_path, monkeypatch):
@@ -587,7 +600,8 @@ def test_invalid_json_args_never_executed_and_paired(tmp_path, monkeypatch):
     result = json.loads(fake.requests[1]["history"][2]["content"])
     assert result["ok"] is False
     assert result["error"]["code"] == "invalid_params"
-    assert events[-1] == TurnFinished("understood", ())
+    assert events[-1].reply == "understood"
+    assert events[-1].files == ()
     assert session.history_len == 4
 
 
@@ -772,6 +786,8 @@ def test_cancel_mid_stream_restores_and_next_turn_works(tmp_path, monkeypatch):
         session, fake, tools = _make_session(tmp_path, monkeypatch, script)
         events = []
         async for event in session.run_turn("task", "key-1"):
+            if isinstance(event, UsageUpdated):
+                continue
             events.append(event)
             if isinstance(event, TextDelta):
                 session.cancel()
@@ -823,6 +839,8 @@ def test_cancel_mid_stream_closes_stream_and_runs_adapter_finally(
         session, fake, _tools = _make_session(tmp_path, monkeypatch, script)
         events = []
         async for event in session.run_turn("task", "key-1"):
+            if isinstance(event, UsageUpdated):
+                continue
             events.append(event)
             if isinstance(event, TextDelta):
                 session.cancel()
@@ -853,6 +871,8 @@ def test_cancel_between_tool_executions_skips_remaining(tmp_path, monkeypatch):
         )
         events = []
         async for event in session.run_turn("task", "key-1"):
+            if isinstance(event, UsageUpdated):
+                continue
             events.append(event)
             if isinstance(event, ToolCallFinished):
                 session.cancel()
@@ -908,8 +928,14 @@ def _wait_pid_gone(pid: int, timeout: float = 5.0) -> None:
 
 
 async def _collect_rest(aiter: Any, events: list) -> None:
-    """Collect the remaining events of an in-flight turn into ``events``."""
+    """Collect the remaining events of an in-flight turn into ``events``.
+
+    Display-only UsageUpdated events (one per sub-request) are skipped so
+    callers keep indexing the behavior-bearing events.
+    """
     async for event in aiter:
+        if isinstance(event, UsageUpdated):
+            continue
         events.append(event)
 
 
@@ -932,7 +958,10 @@ def test_cancel_during_running_bash_interrupts_command(tmp_path, monkeypatch):
         started_at = time.monotonic()
         gen = session.run_turn("task", "key-1")
         aiter = gen.__aiter__()
-        events.append(await aiter.__anext__())  # ToolCallStarted
+        first = await aiter.__anext__()
+        while isinstance(first, UsageUpdated):  # display-only usage frames
+            first = await aiter.__anext__()
+        events.append(first)  # ToolCallStarted
         # Drive the rest concurrently so the generator actually enters the
         # Bash execution while the pid files appear.
         rest = asyncio.create_task(_collect_rest(aiter, events))
@@ -969,6 +998,8 @@ def test_task_cancel_during_running_bash_leaves_no_processes(tmp_path, monkeypat
 
         async def consume() -> None:
             async for event in session.run_turn("task", "key-1"):
+                if isinstance(event, UsageUpdated):
+                    continue
                 collected.append(event)
 
         task = asyncio.create_task(consume())
@@ -2550,6 +2581,8 @@ def test_steer_and_cancel_race_keeps_pending_and_restores(tmp_path, monkeypatch)
     async def cancel_after_first_call() -> list:
         collected = []
         async for event in session.run_turn("task", "key-1"):
+            if isinstance(event, UsageUpdated):
+                continue
             collected.append(event)
             if isinstance(event, ToolCallFinished):
                 session.cancel()
@@ -2577,6 +2610,8 @@ def test_rollback_reports_injected_steers_on_cancel(tmp_path, monkeypatch):
     async def drive() -> list:
         collected = []
         async for event in session.run_turn("task", "key-1"):
+            if isinstance(event, UsageUpdated):
+                continue
             collected.append(event)
             if isinstance(event, TextDelta) and event.text == "partial second":
                 session.inbox.enqueue("steer two", delivery="steer")

@@ -22,7 +22,6 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Literal
 
-
 Delivery = Literal["steer", "queue"]
 
 _DELIVERIES = ("steer", "queue")

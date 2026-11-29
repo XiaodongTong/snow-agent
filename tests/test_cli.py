@@ -112,10 +112,23 @@ def test_help_command_is_offline_json(capsys) -> None:
 
 
 def test_planned_command_returns_structured_error(capsys) -> None:
-    code, payload = json_out(capsys, "job", "list", "--json")
+    code, payload = json_out(capsys, "mcp", "--json")
     assert code == 1
     assert payload["ok"] is False
     assert payload["error"]["code"] == "not_available"
+
+
+def test_ops_commands_delivered(capsys) -> None:
+    """config/doctor left the planned set; their help is offline-readable."""
+    code, payload = json_out(capsys, "--help", "--json")
+    assert code == 0
+    planned = payload["planned_commands"]
+    assert "config" not in planned
+    assert "doctor" not in planned
+    for command in ("config", "doctor"):
+        code, payload = json_out(capsys, "help", command, "--format", "json")
+        assert code == 0
+        assert payload["path"] == [command]
 
 
 def test_unknown_command_returns_structured_error(capsys) -> None:

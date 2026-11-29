@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 
 from .agent_models import ThinkingChoice
+from .agent_usage import TokenUsage, extract_anthropic_usage
 from .errors import SnowError
 from .logutil import log_event
 from .model_adapter_base import ModelAdapter
@@ -189,6 +190,9 @@ class AnthropicModelAdapter(ModelAdapter):
         client = _anthropic_sdk_client(self._entry.base_url, api_key)
         sdk_stream: Any = None
         snapshot: Any = None
+        start_usage: Any = None
+        delta_usage: Any = None
+        captured_usage: TokenUsage | None = None
         json_bufs: dict[int, bytes] = {}
         started_indices: set[int] = set()
         raw_tool_json: dict[int, str] = {}
@@ -206,6 +210,9 @@ class AnthropicModelAdapter(ModelAdapter):
                     )
                     if getattr(snapshot, "content", None) is None:
                         snapshot.content = []
+                    message = getattr(event, "message", None)
+                    if message is not None:
+                        start_usage = getattr(message, "usage", None) or start_usage
                 elif event_type == "content_block_start":
                     if snapshot is None:
                         snapshot = ParsedMessage.construct(role="assistant", content=[])
@@ -316,6 +323,7 @@ class AnthropicModelAdapter(ModelAdapter):
                                 arguments=arguments,
                             )
                 elif event_type == "message_delta":
+                    delta_usage = getattr(event, "usage", None) or delta_usage
                     if snapshot is not None and getattr(snapshot, "usage", None) is not None:
                         try:
                             snapshot = accumulate_event(
@@ -341,8 +349,13 @@ class AnthropicModelAdapter(ModelAdapter):
             await _aclose_quietly(client)
 
         neutral_parts = _anthropic_snapshot_to_parts(snapshot, raw_tool_json, invalid_tool_indices)
+        captured_usage = extract_anthropic_usage(
+            start_usage,
+            delta_usage,
+            getattr(snapshot, "usage", None),
+        )
         yield AssistantDone(NeutralMessage(role="assistant", parts=neutral_parts))
-        yield StreamDone()
+        yield StreamDone(usage=captured_usage)
 
 
 def _anthropic_snapshot_to_parts(

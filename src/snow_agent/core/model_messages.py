@@ -9,6 +9,26 @@ from typing import Any
 
 
 @dataclass(frozen=True)
+class TokenUsage:
+    """Protocol-neutral token usage of one model request or an accumulated total.
+
+    ``input_tokens`` is the normalized total input (cache reads and writes
+    included, per provider semantics); ``provider_reported`` marks that at
+    least one core field came from a provider response rather than zeros.
+    Defined beside :class:`StreamDone` (the event that carries it) so the
+    message layer never depends on the usage tracker above it.
+    """
+
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    total_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    cache_creation_input_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    provider_reported: bool = False
+
+
+@dataclass(frozen=True)
 class TextDelta:
     """One incremental chunk of assistant answer text."""
 
@@ -55,7 +75,14 @@ class AssistantDone:
 
 @dataclass(frozen=True)
 class StreamDone:
-    """The model finished this response."""
+    """The model finished this response.
+
+    ``usage`` carries the normalized token usage the provider reported for
+    this request, or ``None`` when it reported none (callers fall back to a
+    history estimate).
+    """
+
+    usage: TokenUsage | None = None
 
 
 # ---- neutral conversation history ---------------------------------------------
