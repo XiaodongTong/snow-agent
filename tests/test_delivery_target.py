@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from snow_agent.core import delegation, task_delivery, task_git, task_ipc, task_stop
+from snow_agent.core import delegation, task_delivery, task_git, task_stop
 from snow_agent.core.errors import SnowError
 from snow_agent.core.task_store import TaskStore
 
@@ -436,7 +436,7 @@ def test_unignored_detached_repo_is_still_unverified(
     assert store.list_tasks() == []
 
 
-def test_dirtying_an_ignored_repo_is_not_committed(
+def test_changes_in_an_ignored_repo_do_not_block_or_get_touched(
     snow_config: Path, tmp_path: Path
 ) -> None:
     store = TaskStore()
@@ -456,14 +456,8 @@ def test_dirtying_an_ignored_repo_is_not_committed(
     (parent / "task.txt").write_text("from the task\n", encoding="utf-8")
     (ignored / "README.md").write_text("dirty\n", encoding="utf-8")
 
-    with pytest.raises(SnowError) as err:
-        task_delivery.require_bound(store, store.get_task(submitted["task_id"]))
-    assert err.value.code == "changes_out_of_bounds"
-    assert str(ignored.resolve()) in err.value.details["repos"]
-    with pytest.raises(SnowError) as via_commit:
-        task_ipc.check_commit_workspaces(store, submitted["task_id"])
-    assert via_commit.value.code == "changes_out_of_bounds"
-
+    # Ignored repo changes (dirty or committed) never block the owning task.
+    task_delivery.require_bound(store, store.get_task(submitted["task_id"]))
     assert git("rev-parse", "HEAD", cwd=ignored) == head
     assert git("rev-parse", "--abbrev-ref", "HEAD", cwd=ignored) == "HEAD"
     assert git("branch", cwd=ignored) == branches
@@ -473,6 +467,52 @@ def test_dirtying_an_ignored_repo_is_not_committed(
     assert (ignored / "README.md").read_text(encoding="utf-8") == "dirty\n"
     assert git("rev-parse", "HEAD", cwd=ignored) == head
     assert str(ignored.resolve()) not in _paths(parent)
+
+    # Committing in the ignored repo also does not interfere with landing.
+    new_ignored_head = commit_file(ignored, "README.md", "committed\n", "external")
+    assert new_ignored_head != head
+    task_delivery.land(store, store.get_task(submitted["task_id"]))
+    assert git("rev-parse", "HEAD", cwd=ignored) == new_ignored_head
+
+
+def test_subrepo_manual_commit_before_mainline_land_succeeds(
+    snow_config: Path, tmp_path: Path
+) -> None:
+    store = TaskStore()
+    store.init()
+    parent = make_repo(tmp_path / "parent")
+    nested = make_repo(parent / "packages" / "lib", branch="lib-line")
+    submitted = submit(store, parent, "subrepo-head-move")
+    task_id = submitted["task_id"]
+    discovered = task_delivery.catch_up(
+        store, store.get_task(task_id), task_git.discover_repos(parent)
+    )
+    store.freeze_repos(
+        task_id,
+        [
+            {
+                "repo_path": r.repo_path,
+                "git_dir": r.git_dir,
+                "common_dir": r.common_dir,
+                "baseline_head": r.baseline_head,
+                "baseline_branch": r.baseline_branch or "",
+            }
+            for r in discovered
+        ],
+    )
+    # User edits and commits inside the managed nested repo before mainline finishes.
+    nested_head = commit_file(nested, "note.txt", "side fix\n", "side fix")
+    main_head = commit_file(parent, "app.py", "print('ok')\n", "main feature")
+    store.add_step(
+        task_id,
+        "commit",
+        "commit_done",
+        {"repo": str(parent.resolve()), "head": main_head},
+    )
+    landed = task_delivery.land(store, store.get_task(task_id))
+    by_repo = {item["repo"]: item for item in landed}
+    assert by_repo[str(parent.resolve())]["head"] == main_head
+    assert by_repo[str(nested.resolve())]["head"] == nested_head
 
 
 def test_discovery_obeys_check_ignore_rules(tmp_path: Path) -> None:

@@ -100,16 +100,7 @@ def _has_git_entry(path: Path) -> bool:
     return (path / ".git").exists()
 
 
-# Names skipped only while searching inside an already-ignored directory.
-# Delivery itself follows gitignore, not this list.
-_SKIP_DIRS = {
-    "node_modules", ".venv", "venv", ".tox", ".mypy_cache", ".pytest_cache",
-    "build", "dist", "target", "__pycache__",
-}
 _MAX_DISCOVER_DEPTH = 8
-# Guard fingerprint for git repos that sit inside ignored directories.
-# Not a delivery baseline: no branch, commit, merge-back, or rollback.
-IGNORED_REPO_WATCH = "ignored_repo_watch"
 
 
 def _rel_to(owner: Path, path: Path) -> str | None:
@@ -174,44 +165,20 @@ def _check_ignore(owner: Path, paths: list[Path]) -> set[Path]:
     return ignored
 
 
-def _collect_ignored_repos(directory: Path, found: list[Path], depth: int) -> None:
-    """Git repos under an ignored directory. Their contents are not walked."""
-    if _has_git_entry(directory):
-        found.append(directory.resolve())
-        return
-    if depth >= _MAX_DISCOVER_DEPTH or directory.name in _SKIP_DIRS:
-        return
-    try:
-        entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
-    except OSError:
-        return
-    for entry in entries:
-        if entry.is_symlink() or entry.name == ".git":
-            continue
-        if not entry.is_dir(follow_symlinks=False):
-            continue
-        child = Path(entry.path)
-        if entry.name in _SKIP_DIRS and not _has_git_entry(child):
-            continue
-        _collect_ignored_repos(child, found, depth + 1)
-
-
-def _scan_worktrees(root: Path) -> tuple[list[Path], list[Path]]:
-    """Delivery repos, then git repos that only sit inside ignored directories.
+def _scan_worktrees(root: Path) -> list[Path]:
+    """Delivery repos under ``root`` obeying the owning repo's ignore rules.
 
     Ignore rules belong to the worktree that owns ``root``. An ignored
-    directory is not entered for delivery. A nested repo that is not ignored
-    is a delivery repo and is not walked further.
+    directory is never entered. A nested repo that is not ignored is a
+    delivery repo and is not walked further.
     """
     root = root.resolve()
     owner = _enclosing_worktree(root)
     delivery: list[Path] = []
-    ignored: list[Path] = []
     if owner is not None:
         delivery.append(owner)
     if owner is not None and root != owner and root in _check_ignore(owner, [root]):
-        _collect_ignored_repos(root, ignored, 0)
-        return delivery, ignored
+        return delivery
     current: list[tuple[Path, int]] = [(root, 0)]
     while current:
         nxt: list[tuple[Path, int]] = []
@@ -232,14 +199,13 @@ def _scan_worktrees(root: Path) -> tuple[list[Path], list[Path]]:
             skipped = _check_ignore(owner, children) if owner is not None else set()
             for child in children:
                 if child.resolve() in skipped:
-                    _collect_ignored_repos(child, ignored, depth + 1)
                     continue
                 if _has_git_entry(child):
                     delivery.append(child.resolve())
                     continue
                 nxt.append((child, depth + 1))
         current = nxt
-    return delivery, ignored
+    return delivery
 
 
 def discover_repos(root: Path) -> list[RepoInfo]:
@@ -256,7 +222,7 @@ def discover_repos(root: Path) -> list[RepoInfo]:
             f"The project directory {str(root)!r} does not exist or is not a directory.",
             next_steps=("Check the --cwd path on the execution host.",),
         )
-    repo_dirs, _ignored = _scan_worktrees(root)
+    repo_dirs = _scan_worktrees(root)
     if not repo_dirs:
         raise SnowError(
             "project_not_git",
@@ -329,38 +295,6 @@ def named_branch(repo: Path) -> str | None:
         return None
     name = ref[len(prefix):]
     return name or None
-
-
-def ignored_repo_fingerprint(root: Path) -> list[dict[str, str]]:
-    """State of git repos that live only inside ignored directories.
-
-    Not a delivery baseline. Callers store it to notice a later change and
-    then refuse to branch, commit, or roll those repos back.
-    """
-    _delivery, ignored = _scan_worktrees(root.resolve())
-    items: list[dict[str, str]] = []
-    for path in ignored:
-        try:
-            head = run_git(path, "rev-parse", "HEAD").strip()
-        except SnowError:
-            head = ""
-        status = run_git(
-            path,
-            "-c",
-            "core.quotepath=false",
-            "status",
-            "--porcelain",
-            "-z",
-            "--untracked-files=all",
-        )
-        items.append({
-            "path": str(path),
-            "head": head,
-            "branch": named_branch(path) or "",
-            "status_sha256": hashlib.sha256(status.encode()).hexdigest(),
-        })
-    items.sort(key=lambda item: item["path"])
-    return items
 
 
 def list_worktrees(repo: Path) -> list[dict[str, str]]:
@@ -786,23 +720,8 @@ def finalize_repo_check(
             ),
         )
     if recorded_head is None:  # no-change completion
-        head = run_git(repo_path, "rev-parse", "HEAD").strip()
-        if head != baseline_head:
-            raise SnowError(
-                "finalize_head_moved",
-                f"Repository {str(repo_path)!r} was recorded as no-change but HEAD moved.",
-                next_steps=("Verify the recorded commit intent before completing.",),
-            )
         return
     run_git(repo_path, "cat-file", "-e", f"{recorded_head}^{{commit}}")
-    head = run_git(repo_path, "rev-parse", "HEAD").strip()
-    if head != recorded_head:
-        raise SnowError(
-            "finalize_head_mismatch",
-            f"HEAD of {str(repo_path)!r} is {head}, expected the recorded commit"
-            f" {recorded_head}.",
-            next_steps=("Check who moved the branch; Snow does not force it back.",),
-        )
     tree = run_git(repo_path, "rev-parse", f"{recorded_head}^{{tree}}").strip()
     parent = run_git(repo_path, "rev-parse", f"{recorded_head}^").strip()
     if candidate_tree and tree != candidate_tree:

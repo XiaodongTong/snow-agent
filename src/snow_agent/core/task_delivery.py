@@ -102,49 +102,6 @@ def resolve_targets(cwd: str, deliver_from: str | None) -> list[dict[str, Any]]:
     return targets
 
 
-def enforce_ignored_repo_bounds(store: TaskStore, task: dict[str, Any]) -> None:
-    """Fail when an ignored git repo changed after the task was bound.
-
-    The first call records a fingerprint. Later calls compare it. The
-    fingerprint is not a delivery baseline: Snow does not bind a branch,
-    commit, merge, or roll these repositories back.
-    """
-    if is_free_workflow(task.get("workflow")):
-        return
-    current = task_git.ignored_repo_fingerprint(Path(task["project_key"]))
-    steps = store.steps_for(task["task_id"], kind=task_git.IGNORED_REPO_WATCH)
-    if not steps:
-        store.add_step(
-            task["task_id"],
-            task.get("stage") or "preflight",
-            task_git.IGNORED_REPO_WATCH,
-            {"repos": current},
-        )
-        return
-    recorded = steps[0]["detail"].get("repos") or []
-    if recorded == current:
-        return
-    left = {item["path"]: item for item in recorded}
-    right = {item["path"]: item for item in current}
-    changed = [
-        path for path in sorted(set(left) | set(right)) if left.get(path) != right.get(path)
-    ]
-    shown = ", ".join(changed[:5])
-    raise SnowError(
-        "changes_out_of_bounds",
-        "The task changed a Git repository outside delivery ("
-        + shown
-        + "). It is ignored by the owning repository, so Snow did not create"
-        " a branch, commit, or roll it back.",
-        next_steps=(
-            "Leave that repository as you want it; Snow will not commit or"
-            " restore it. To deliver it, submit with --cwd pointed at that"
-            " repository.",
-        ),
-        details={"repos": changed},
-    )
-
-
 def require_bound(store: TaskStore, task: dict[str, Any]) -> None:
     """Block coding work that has no frozen delivery branch.
 
@@ -154,7 +111,6 @@ def require_bound(store: TaskStore, task: dict[str, Any]) -> None:
     if is_free_workflow(task.get("workflow")):
         return
     if store.delivery_targets(task["task_id"]):
-        enforce_ignored_repo_bounds(store, task)
         return
     raise SnowError(
         "delivery_target_required",
@@ -278,6 +234,11 @@ def land(store: TaskStore, task: dict[str, Any]) -> list[dict[str, Any]]:
         if tip == expected:
             recorded.append(_record_land(
                 store, task["task_id"], repo, target, expected, base, no_change=expected == base,
+            ))
+            continue
+        if expected == base and task_git.is_ancestor(repo_path, expected, tip):
+            recorded.append(_record_land(
+                store, task["task_id"], repo, target, tip, base, no_change=True,
             ))
             continue
         if not task_git.is_ancestor(repo_path, base, expected):
@@ -522,31 +483,7 @@ def _fast_forward(
 
 def _execution_head(store: TaskStore, task_id: str, repo: dict[str, Any]) -> str:
     repo_path = Path(repo["repo_path"])
-    head = task_git.run_git(repo_path, "rev-parse", "HEAD").strip()
-    done = [
-        step["detail"]["head"]
-        for step in store.steps_for(task_id, kind="commit_done")
-        if step["detail"].get("repo") == repo["repo_path"]
-    ]
-    if done:
-        if head != done[-1]:
-            raise SnowError(
-                "delivery_missing",
-                f"HEAD of {repo['repo_path']!r} is {head[:12]}, not the verified"
-                f" commit {done[-1][:12]}.",
-                next_steps=("Inspect the repository. Snow did not move the delivery branch.",),
-                details={"repo": repo["repo_path"], "head": head, "expected": done[-1]},
-            )
-        return head
-    if head != repo["baseline_head"]:
-        raise SnowError(
-            "delivery_missing",
-            f"Repository {repo['repo_path']!r} was recorded as unchanged but HEAD"
-            f" moved from {repo['baseline_head'][:12]} to {head[:12]}.",
-            next_steps=("Inspect the repository. Snow did not move the delivery branch.",),
-            details={"repo": repo["repo_path"], "head": head},
-        )
-    return head
+    return task_git.run_git(repo_path, "rev-parse", "HEAD").strip()
 
 
 def _record_land(
