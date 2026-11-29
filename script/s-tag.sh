@@ -147,14 +147,15 @@ gh_release_state() {
 }
 
 upgrade_local_snow() {
+  local index_url="https://pypi.org/simple"
   if command -v uv >/dev/null 2>&1 && uv tool list 2>/dev/null | grep -q '^snow-agent '; then
-    uv tool install --force --refresh "snow-agent==$NEW_VERSION"
+    uv tool install --force --refresh --index-url "$index_url" "snow-agent==$NEW_VERSION"
   elif command -v pipx >/dev/null 2>&1 && pipx list 2>/dev/null | grep -q 'package snow-agent '; then
-    pipx install --force "snow-agent==$NEW_VERSION"
+    pipx install --force --pip-args="--index-url $index_url" "snow-agent==$NEW_VERSION"
   elif command -v uv >/dev/null 2>&1; then
-    uv tool install --force --refresh "snow-agent==$NEW_VERSION"
+    uv tool install --force --refresh --index-url "$index_url" "snow-agent==$NEW_VERSION"
   else
-    python3 -m pip install --upgrade "snow-agent==$NEW_VERSION"
+    python3 -m pip install --upgrade --index-url "$index_url" "snow-agent==$NEW_VERSION"
   fi
 }
 
@@ -162,33 +163,40 @@ echo "等待 GitHub Actions Release 工作流与 PyPI 发布 ${NEW_VERSION}（�
 deadline=$((SECONDS + TIMEOUT_SECONDS))
 pypi_ready=0
 
+check_gh_failure() {
+  local gh_state
+  gh_state="$(gh_release_state)"
+  case "$gh_state" in
+    completed:success)
+      return 0
+      ;;
+    completed:*)
+      local conclusion="${gh_state#completed:}"
+      echo "提示: GitHub Actions Release 工作流未通过（conclusion=${conclusion:-unknown}），忽略并结束，跳过本地 snow 更新。"
+      exit 0
+      ;;
+  esac
+}
+
+sleep_until_deadline() {
+  local remaining=$((deadline - SECONDS))
+  if [ "$remaining" -le 0 ]; then
+    return 1
+  fi
+  local sleep_sec="$POLL_INTERVAL"
+  if [ "$remaining" -lt "$sleep_sec" ]; then
+    sleep_sec="$remaining"
+  fi
+  sleep "$sleep_sec"
+}
+
 while [ "$SECONDS" -lt "$deadline" ]; do
   if pypi_has_version "$NEW_VERSION"; then
     pypi_ready=1
     break
   fi
-
-  gh_state="$(gh_release_state)"
-  case "$gh_state" in
-    completed:success)
-      # GitHub Actions 已成功，继续轮询等待 PyPI 索引可读
-      ;;
-    completed:*)
-      conclusion="${gh_state#completed:}"
-      echo "提示: GitHub Actions Release 工作流未通过（conclusion=${conclusion:-unknown}），忽略并结束，跳过本地 snow 更新。"
-      exit 0
-      ;;
-  esac
-
-  remaining=$((deadline - SECONDS))
-  if [ "$remaining" -le 0 ]; then
-    break
-  fi
-  sleep_sec="$POLL_INTERVAL"
-  if [ "$remaining" -lt "$sleep_sec" ]; then
-    sleep_sec="$remaining"
-  fi
-  sleep "$sleep_sec"
+  check_gh_failure
+  sleep_until_deadline || break
 done
 
 if [ "$pypi_ready" -ne 1 ] && pypi_has_version "$NEW_VERSION"; then
@@ -201,9 +209,22 @@ if [ "$pypi_ready" -ne 1 ]; then
 fi
 
 echo "检测到 PyPI 已发布 snow-agent ${NEW_VERSION}，正在更新本地 snow 版本..."
-if upgrade_local_snow; then
+upgraded=0
+while :; do
+  if upgrade_local_snow; then
+    upgraded=1
+    break
+  fi
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    break
+  fi
+  echo "等待 PyPI Simple 索引边缘缓存同步，${POLL_INTERVAL}s 后重试..."
+  sleep_until_deadline || break
+done
+
+if [ "$upgraded" -eq 1 ]; then
   installed_ver="$(snow --version 2>/dev/null || snow-agent --version 2>/dev/null || echo "$NEW_VERSION")"
   echo "本地 snow 已更新: $installed_ver"
 else
-  echo "提示: 本地 snow 更新命令执行未成功，忽略并结束。"
+  echo "提示: 本地 snow 更新在超时时间内未完成，忽略并结束。"
 fi
