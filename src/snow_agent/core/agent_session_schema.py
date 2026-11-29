@@ -1,0 +1,163 @@
+"""SQLite schema for the built-in agent's persistent sessions.
+
+The store lives beside ``tasks.sqlite3`` but is a fully separate database
+(``agent_sessions.sqlite3``); the delegated-task store and the built-in
+session store never share tables, ids or locks. Version handling follows the
+same contract as the task store: a higher stored version refuses every read
+and write (``session_store_version_too_new``), and future migrations must be
+additive, run inside one ``BEGIN IMMEDIATE`` transaction each and take a
+consistent ``0600`` backup first.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from pathlib import Path
+
+from .errors import SnowError
+
+SESSION_SCHEMA_VERSION = 1
+
+_SESSION_DDL = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id TEXT PRIMARY KEY,
+    seq INTEGER NOT NULL UNIQUE,
+    cwd TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    thinking_json TEXT,
+    title TEXT,
+    summary TEXT,
+    turn_count INTEGER NOT NULL DEFAULT 0,
+    message_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_updated
+    ON sessions(updated_at DESC, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_cwd_updated
+    ON sessions(cwd, updated_at DESC, seq DESC);
+CREATE TABLE IF NOT EXISTS session_turns (
+    turn_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL
+        REFERENCES sessions(session_id) ON DELETE CASCADE,
+    turn_no INTEGER NOT NULL,
+    model_id TEXT NOT NULL,
+    thinking_json TEXT,
+    user_preview TEXT NOT NULL,
+    reply_preview TEXT NOT NULL,
+    tool_call_count INTEGER NOT NULL DEFAULT 0,
+    files_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    UNIQUE(session_id, turn_no)
+);
+CREATE INDEX IF NOT EXISTS idx_session_turns_session
+    ON session_turns(session_id, turn_no);
+CREATE TABLE IF NOT EXISTS session_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL
+        REFERENCES sessions(session_id) ON DELETE CASCADE,
+    turn_no INTEGER NOT NULL,
+    msg_index INTEGER NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('user', 'assistant', 'tool')),
+    payload_version INTEGER NOT NULL DEFAULT 1,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(session_id, msg_index)
+);
+CREATE INDEX IF NOT EXISTS idx_session_messages_order
+    ON session_messages(session_id, msg_index);
+"""
+
+
+def read_schema_version(conn: sqlite3.Connection) -> int:
+    """The stored ``schema_version``; 0 when the meta table does not exist yet."""
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+    except sqlite3.OperationalError:
+        return 0  # a brand-new database: no meta table yet
+    return int(row["value"]) if row else 0
+
+
+def backup_session_db(db_path: Path, version: int, timestamp: str, connect) -> Path:
+    """A consistent snapshot next to the database, taken before any migration.
+
+    ``connect`` opens the live database the same way the store does, so the
+    backup covers the WAL state too. The copy gets ``0600`` permissions.
+    """
+    backup_path = db_path.with_suffix(
+        db_path.suffix + f".v{version}-backup-{timestamp.replace(':', '')}"
+    )
+    with connect() as source:
+        target = sqlite3.connect(backup_path)
+        try:
+            source.backup(target)
+        finally:
+            target.close()
+    os.chmod(backup_path, 0o600)
+    return backup_path
+
+
+def _too_new(db_path: Path, version: int) -> SnowError:
+    return SnowError(
+        "session_store_version_too_new",
+        f"The built-in agent session store {db_path} uses schema version"
+        f" {version}; this build supports up to {SESSION_SCHEMA_VERSION}.",
+        next_steps=(
+            "Upgrade snow-agent to a build that supports this session store"
+            " schema.",
+        ),
+        details={"stored_version": version, "supported_version": SESSION_SCHEMA_VERSION},
+    )
+
+
+def initialize_session_schema(conn: sqlite3.Connection, db_path: Path) -> None:
+    """Create the store on first use; refuse stores written by newer builds.
+
+    Every write path re-checks the version inside its own transaction, so a
+    long-lived process cannot silently write an old layout after an external
+    upgrade moved the store forward.
+    """
+    version = read_schema_version(conn)
+    if version > SESSION_SCHEMA_VERSION:
+        raise _too_new(db_path, version)
+    conn.executescript(_SESSION_DDL)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES('schema_version', ?)"
+            " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (str(SESSION_SCHEMA_VERSION),),
+        )
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES('seq_counter', '0')"
+            " ON CONFLICT(key) DO NOTHING"
+        )
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def ensure_supported_version(conn: sqlite3.Connection, db_path: Path) -> None:
+    """Refuse reads/writes when a newer build upgraded the store behind us."""
+    version = read_schema_version(conn)
+    if version > SESSION_SCHEMA_VERSION:
+        raise _too_new(db_path, version)
+
+
+def next_seq(conn: sqlite3.Connection) -> int:
+    """One monotonic ordering value; deletions never roll it back."""
+    row = conn.execute("SELECT value FROM meta WHERE key='seq_counter'").fetchone()
+    current = int(row["value"]) if row else 0
+    nxt = current + 1
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES('seq_counter', ?)"
+        " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (str(nxt),),
+    )
+    return nxt

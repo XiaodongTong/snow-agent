@@ -1,0 +1,906 @@
+"""Built-in agent session persistence through the chat TUI.
+
+Component tests drive the real inline App with pilot and a scripted
+AgentSession double that carries ``conversation_history``, over the real
+session store, locks and controllers. A PTY e2e section (``e2e`` marker)
+then drives two real ``agent chat`` processes over a fake OpenAI endpoint:
+resume with replay across processes and the cross-process ``session_in_use``
+refusal.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from _agent_tui_harness import (
+    make_entries,
+    screen_query,
+    transcript,
+    transcript_lines,
+    wait_until,
+)
+from snow_agent.core.agent_loop import TurnCancelled, TurnFailed, TurnFinished
+from snow_agent.core.agent_models import ModelsConfig
+from snow_agent.core.agent_session_store import SessionLock, SessionStore
+from snow_agent.core.agent_sessions import open_or_resume_session
+from snow_agent.core.agent_tools import WorkspaceTools
+from snow_agent.core.model_messages import NeutralMessage, TextPart, neutral_user_message
+from snow_agent.entrypoints import tui
+
+PRIMER_MARKER = "PRIMER-MARKER-7f3a"
+
+
+class ScriptedPersistSession:
+    """AgentSession double: keeps conversation_history like the real loop.
+
+    The default script finishes each turn; ``app.session.script`` queues the
+    strings ``"fail"`` / ``"wait"`` / ``"cancel"`` for the next turns. Failed
+    and cancelled turns pop the turn's user message, mirroring the real
+    loop's snapshot restore.
+    """
+
+    def __init__(
+        self,
+        entry: Any,
+        tools: Any,
+        thinking: Any = None,
+        primer: str | None = None,
+        initial_history: Any = (),
+    ) -> None:
+        self.entry = entry
+        self.thinking = thinking
+        self.script: list[str] = []
+        self.turn_texts: list[str] = []
+        self._cancel_event = asyncio.Event()
+        self._primer_count = 0
+        self._history: list[Any] = []
+        if primer:
+            self._primer_count = 1
+            self._history.append(neutral_user_message(primer))
+        self._history.extend(initial_history)
+
+    @property
+    def conversation_history(self) -> tuple[Any, ...]:
+        return tuple(self._history[self._primer_count :])
+
+    def switch_model(self, entry: Any, *, thinking: Any = None) -> None:
+        self.entry = entry
+        self.thinking = thinking
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    async def run_turn(self, user_text: str, api_key: str) -> Any:
+        self.turn_texts.append(user_text)
+        self._history.append(neutral_user_message(user_text))
+        self._cancel_event = asyncio.Event()
+        step = self.script.pop(0) if self.script else "finish"
+        if step in ("wait", "fail", "cancel"):
+            if step == "wait":
+                await self._cancel_event.wait()
+            self._history.pop()  # the real loop restores the pre-turn snapshot
+            if step == "fail":
+                yield TurnFailed("model_auth_failed", "nope", ("check",), ())
+            else:
+                yield TurnCancelled(())
+        else:
+            reply = f"reply to {user_text}"
+            self._history.append(NeutralMessage("assistant", (TextPart(text=reply),)))
+            yield TurnFinished(reply, ())
+
+
+def persist_factory(entry: Any, tools: Any, thinking: Any = None, initial_history: Any = ()):
+    return ScriptedPersistSession(
+        entry, tools, thinking, primer=PRIMER_MARKER, initial_history=initial_history
+    )
+
+
+def make_persist_app(
+    tmp_path: Path,
+    entries: tuple[Any, Any],
+    entry: Any,
+    workspace: Path,
+    *,
+    controller: Any = None,
+    initial_history: Any = (),
+    initial_turns: Any = (),
+    total_turns: int = 0,
+    startup_notes: Any = (),
+) -> Any:
+    return tui.AgentTuiApp(
+        entries=entries,
+        entry=entry,
+        tools=WorkspaceTools(workspace),
+        workspace=workspace,
+        session_factory=persist_factory,
+        config_path=tmp_path / "models.yaml",
+        persistence=controller,
+        initial_history=initial_history,
+        initial_turns=initial_turns,
+        total_turns=total_turns,
+        startup_notes=startup_notes,
+        default_model_id=entries[0].id,
+    )
+
+
+@pytest.fixture
+def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(tmp_path / "config"))
+    return ws
+
+
+def _session_config(entries: tuple[Any, Any], tmp_path: Path) -> ModelsConfig:
+    return ModelsConfig(
+        entries=entries, default_id=entries[0].id, config_path=tmp_path / "models.yaml"
+    )
+
+
+async def _run_two_turns(app: Any, pilot: Any, first: str, second: str) -> None:
+    app._input.text = first
+    app.submit_message(first)
+    await wait_until(lambda: not app.turn_running, pilot)
+    app._input.text = second
+    app.submit_message(second)
+    await wait_until(lambda: not app.turn_running, pilot)
+
+
+def _seed_two_sessions(tmp_path: Path, workspace: Path, entries) -> tuple[str, str]:
+    """One fresh chat controller that completes two turns, then closes."""
+    config = _session_config(entries, tmp_path)
+    opened = open_or_resume_session(
+        config=config, model_id=None, cwd=str(workspace),
+        session_id=None, continue_latest=False, mode="chat",
+    )
+    app = make_persist_app(tmp_path, entries, opened.entry, workspace, controller=opened.controller)
+    try:
+        async def scenario() -> None:
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause()
+                await _run_two_turns(app, pilot, "first question", "second question")
+
+        asyncio.run(scenario())
+        return opened.controller.session_id
+    finally:
+        opened.controller.close()
+
+
+# ---- persistence across app instances -----------------------------------------------
+
+
+def test_finished_turns_persist_and_a_new_app_replays_the_resume(
+    tmp_path: Path, workspace: Path
+) -> None:
+    first, second = make_entries(tmp_path)
+    sid = _seed_two_sessions(tmp_path, workspace, (first, second))
+    store = SessionStore()
+    meta = store.get_session_meta(sid)
+    assert meta.turn_count == 2 and meta.message_count == 4
+
+    opened = open_or_resume_session(
+        config=_session_config((first, second), tmp_path),
+        model_id=None, cwd=str(workspace), session_id=sid,
+        continue_latest=False, mode="chat",
+    )
+    assert opened.resumed is True
+    assert len(opened.messages) == 4
+    assert opened.total_turns == 2
+    app = make_persist_app(
+        tmp_path,
+        (first, second),
+        opened.entry,
+        workspace,
+        controller=opened.controller,
+        initial_history=opened.messages,
+        initial_turns=opened.turns,
+        total_turns=opened.total_turns,
+        startup_notes=opened.notes,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            text = transcript(app)
+            assert f"resumed {sid} · 2 turns ·" in text
+            assert "❯ first question" in text and "reply to first question" in text
+            assert "❯ second question" in text and "reply to second question" in text
+            assert "earlier turn(s) omitted" not in text
+            # the restored conversation drives the model: primer + 4 messages
+            session = app.session
+            texts = [
+                part.text
+                for msg in session._history
+                for part in msg.parts
+                if hasattr(part, "text")
+            ]
+            assert texts[0] == PRIMER_MARKER  # exactly one fresh primer
+            assert texts.count(PRIMER_MARKER) == 1
+            assert texts[1:] == [
+                "first question", "reply to first question",
+                "second question", "reply to second question",
+            ]
+            # _session_info shows the stored session with its turn count
+            info = app._session_info()
+            assert f"session: {sid} (2 turns)" in info
+
+            # a third turn appends to the restored history and commits
+            app.submit_message("third question")
+            await wait_until(lambda: not app.turn_running, pilot)
+            texts = [
+                part.text
+                for msg in app.session._history
+                for part in msg.parts
+                if hasattr(part, "text")
+            ]
+            assert texts[-2:] == ["third question", "reply to third question"]
+            meta = store.get_session_meta(sid)
+            assert meta.turn_count == 3 and meta.message_count == 6
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        opened.controller.close()
+
+
+def test_omission_note_appears_for_longer_histories(tmp_path: Path, workspace: Path) -> None:
+    """Only the most recent turns replay; the note names the omitted count."""
+    store = SessionStore()
+    first, _second = make_entries(tmp_path)
+    sid = "s-" + "e" * 16
+    for index in range(5):
+        store.commit_turn(
+            session_id=sid,
+            cwd=str(workspace.resolve()),
+            model_id=first.id,
+            thinking=None,
+            user_text=f"question {index}",
+            reply=f"reply {index}",
+            files=[],
+            delta_messages=[
+                neutral_user_message(f"question {index}"),
+                NeutralMessage("assistant", (TextPart(text=f"reply {index}"),)),
+            ],
+        )
+    opened = open_or_resume_session(
+        config=_session_config((first, _second), tmp_path),
+        model_id=None, cwd=str(workspace), session_id=sid,
+        continue_latest=False, mode="chat",
+    )
+    app = make_persist_app(
+        tmp_path,
+        (first, _second),
+        opened.entry,
+        workspace,
+        controller=opened.controller,
+        initial_history=opened.messages,
+        initial_turns=opened.turns,
+        total_turns=opened.total_turns,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            lines = transcript_lines(app)
+            joined = "\n".join(lines)
+            assert "… 2 earlier turn(s) omitted (full history loaded in model context)" in joined
+            assert "❯ question 1" not in joined  # only the last three replay
+            assert "❯ question 2" in joined
+            assert "❯ question 4" in joined and "reply 4" in joined
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        opened.controller.close()
+
+
+def test_model_fallback_note_prints_on_startup(tmp_path: Path, workspace: Path) -> None:
+    store = SessionStore()
+    first, _second = make_entries(tmp_path)
+    sid = "s-" + "f" * 16
+    store.commit_turn(
+        session_id=sid,
+        cwd=str(workspace.resolve()),
+        model_id="gone/removed-model",
+        thinking=None,
+        user_text="question",
+        reply="reply",
+        files=[],
+        delta_messages=[
+            neutral_user_message("question"),
+            NeutralMessage("assistant", (TextPart(text="reply"),)),
+        ],
+    )
+    opened = open_or_resume_session(
+        config=_session_config((first, _second), tmp_path),
+        model_id=None, cwd=str(workspace), session_id=sid,
+        continue_latest=False, mode="chat",
+    )
+    assert opened.model_fallback_from == "gone/removed-model"
+    app = make_persist_app(
+        tmp_path,
+        (first, _second),
+        opened.entry,
+        workspace,
+        controller=opened.controller,
+        initial_history=opened.messages,
+        initial_turns=opened.turns,
+        total_turns=opened.total_turns,
+        startup_notes=opened.notes,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            text = transcript(app)
+            assert "model 'gone/removed-model' is no longer configured" in text
+            assert "'gpt-6-luna'" in text and "(history preserved)" in text
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        opened.controller.close()
+
+
+# ---- slash commands ------------------------------------------------------------------
+
+
+def test_sessions_command_lists_current_and_all_workspaces(
+    tmp_path: Path, workspace: Path
+) -> None:
+    first, second = make_entries(tmp_path)
+    sid = _seed_two_sessions(tmp_path, workspace, (first, second))
+    other = tmp_path / "other"
+    other.mkdir()
+    store = SessionStore()
+    store.commit_turn(
+        session_id="s-" + "9" * 16,
+        cwd=str(other.resolve()),
+        model_id=first.id,
+        thinking=None,
+        user_text="elsewhere",
+        reply="reply elsewhere",
+        files=[],
+        delta_messages=[
+            neutral_user_message("elsewhere"),
+            NeutralMessage("assistant", (TextPart(text="reply elsewhere"),)),
+        ],
+    )
+    opened = open_or_resume_session(
+        config=_session_config((first, second), tmp_path),
+        model_id=None, cwd=str(workspace), session_id=None,
+        continue_latest=True, mode="chat",
+    )
+    assert opened.controller.session_id == sid
+    app = make_persist_app(
+        tmp_path, (first, second), opened.entry, workspace, controller=opened.controller
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(240, 24)) as pilot:
+            await pilot.pause()
+            app._input.text = "/sessions"
+            await pilot.press("enter")
+            await pilot.pause()
+            text = transcript(app)
+            assert "saved agent sessions (1):" in text
+            assert sid[:10] in text
+            assert "elsewhere" not in text
+            assert f"● {sid[:10]}" in text  # current session marker
+            app._input.text = "/sessions all"
+            await pilot.press("enter")
+            await pilot.pause()
+            text = transcript(app)
+            assert "saved agent sessions (2):" in text
+            assert "elsewhere" in text
+            assert f"    cwd {other}" in text
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        opened.controller.close()
+
+
+def test_resume_by_id_switches_sessions_and_keeps_disk_state(
+    tmp_path: Path, workspace: Path
+) -> None:
+    first, second = make_entries(tmp_path)
+    sid_a = _seed_two_sessions(tmp_path, workspace, (first, second))
+    store = SessionStore()
+    sid_b = "s-" + "a" * 16
+    store.commit_turn(
+        session_id=sid_b,
+        cwd=str(workspace.resolve()),
+        model_id=first.id,
+        thinking=None,
+        user_text="older conversation",
+        reply="older reply",
+        files=[],
+        delta_messages=[
+            neutral_user_message("older conversation"),
+            NeutralMessage("assistant", (TextPart(text="older reply"),)),
+        ],
+    )
+    opened = open_or_resume_session(
+        config=_session_config((first, second), tmp_path),
+        model_id=None, cwd=str(workspace), session_id=sid_a,
+        continue_latest=False, mode="chat",
+    )
+    assert opened.controller.session_id == sid_a
+    app = make_persist_app(
+        tmp_path, (first, second), opened.entry, workspace, controller=opened.controller
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app._input.text = f"/resume {sid_b}"
+            await pilot.press("enter")
+            await pilot.pause()
+            text = transcript(app)
+            assert f"resumed {sid_b} · 1 turns ·" in text
+            assert "❯ older conversation" in text
+            controller = app._persistence
+            assert controller.session_id == sid_b and controller.persisted
+            # the previously open session stays complete on disk
+            meta = store.get_session_meta(sid_a)
+            assert meta.turn_count == 2
+            # the picker lists saved sessions; enter resumes the highlighted one
+            app._input.text = "/resume"
+            await pilot.press("enter")
+            await wait_until(lambda: bool(screen_query(app, "#session-picker-options")), pilot)
+            options = app.screen.query_one("#session-picker-options")
+            labels = [str(option) for option in options._options]
+            assert any(sid_a[:10] in label for label in labels)
+            assert any(sid_b[:10] in label for label in labels)
+            await pilot.press("o", "l", "d", "e", "r")  # filter to sid_b's title
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            await wait_until(lambda: app._persistence.session_id == sid_b, pilot)
+            text = transcript(app)
+            assert f"resumed {sid_b} · 1 turns ·" in text
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        opened.controller.close()
+
+
+def test_new_and_clear_start_unsaved_sessions_and_keep_disk_state(
+    tmp_path: Path, workspace: Path
+) -> None:
+    first, second = make_entries(tmp_path)
+    sid = _seed_two_sessions(tmp_path, workspace, (first, second))
+    opened = open_or_resume_session(
+        config=_session_config((first, second), tmp_path),
+        model_id=None, cwd=str(workspace), session_id=None,
+        continue_latest=True, mode="chat",
+    )
+    app = make_persist_app(
+        tmp_path, (first, second), opened.entry, workspace, controller=opened.controller
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app._input.text = "/new"
+            await pilot.press("enter")
+            await pilot.pause()
+            text = transcript(app)
+            assert "new session · model context reset" in text
+            assert f"previous session {sid} kept on disk." in text
+            controller = app._persistence
+            assert controller.persisted is False
+            assert controller.session_id != sid
+            assert store.get_session_meta(sid).turn_count == 2  # untouched
+            # a turn in the fresh session creates a NEW stored session
+            app.submit_message("fresh start")
+            await wait_until(lambda: not app.turn_running, pilot)
+            new_sid = controller.session_id
+            assert new_sid != sid
+            assert store.get_session_meta(new_sid).turn_count == 1
+            assert store.get_session_meta(sid).turn_count == 2
+            # /clear behaves the same and names the kept session
+            app._input.text = "/clear"
+            await pilot.press("enter")
+            await pilot.pause()
+            text = transcript(app)
+            assert "conversation cleared · model context reset" in text
+            assert f"previous session {new_sid} kept on disk." in text
+            assert controller.persisted is False
+            # /clear on an unsaved session prints no keep-note
+            app._input.text = "/clear"
+            await pilot.press("enter")
+            await pilot.pause()
+            text = transcript(app)
+            assert "kept on disk" not in text.split("conversation cleared")[-1]
+
+    store = SessionStore()
+    try:
+        asyncio.run(scenario())
+    finally:
+        opened.controller.close()
+
+
+def test_session_switches_are_refused_while_running_or_queued(
+    tmp_path: Path, workspace: Path
+) -> None:
+    first, second = make_entries(tmp_path)
+    opened = open_or_resume_session(
+        config=_session_config((first, second), tmp_path),
+        model_id=None, cwd=str(workspace), session_id=None,
+        continue_latest=False, mode="chat",
+    )
+    app = make_persist_app(
+        tmp_path, (first, second), opened.entry, workspace, controller=opened.controller
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app.session.script = ["wait"]
+            app.submit_message("slow turn")
+            await wait_until(lambda: app.turn_running, pilot)
+            app.submit_message("queued one")  # waits behind the running turn
+            for command in ("/resume", "/new", "/clear"):
+                before_sid = app._persistence.session_id
+                app._input.text = command
+                await pilot.press("enter")
+                await pilot.pause()
+                text = transcript(app)
+                assert "Stop the turn (ctrl+c)" in text
+                assert app._persistence.session_id == before_sid
+            app._chat.request_stop()
+            await wait_until(lambda: not app.turn_running, pilot)
+            # the queued follow-up (paused after the stop) also blocks switches
+            app._input.text = "/new"
+            await pilot.press("enter")
+            await pilot.pause()
+            text = transcript(app)
+            assert "recall queued messages (up)" in text
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        opened.controller.close()
+
+
+def test_failed_and_cancelled_turns_write_nothing(tmp_path: Path, workspace: Path) -> None:
+    first, second = make_entries(tmp_path)
+    opened = open_or_resume_session(
+        config=_session_config((first, second), tmp_path),
+        model_id=None, cwd=str(workspace), session_id=None,
+        continue_latest=False, mode="chat",
+    )
+    app = make_persist_app(
+        tmp_path, (first, second), opened.entry, workspace, controller=opened.controller
+    )
+    store = SessionStore()
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app.session.script = ["fail"]
+            app.submit_message("doomed")
+            await wait_until(lambda: not app.turn_running, pilot)
+            assert app._persistence.persisted is False
+            assert store.get_session_meta(app._persistence.session_id) is None
+            app.session.script = ["cancel"]
+            app.submit_message("cancelled turn")
+            await wait_until(lambda: not app.turn_running, pilot)
+            assert app._persistence.persisted is False
+            assert store.get_session_meta(app._persistence.session_id) is None
+            # the next finished turn is the session's first stored turn
+            app.submit_message("good turn")
+            await wait_until(lambda: not app.turn_running, pilot)
+            meta = store.get_session_meta(app._persistence.session_id)
+            assert meta.turn_count == 1 and meta.message_count == 2
+            assert meta.title == "good turn"
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        opened.controller.close()
+
+
+def test_resume_errors_keep_current_session_and_lock(tmp_path: Path, workspace: Path) -> None:
+    first, second = make_entries(tmp_path)
+    sid = _seed_two_sessions(tmp_path, workspace, (first, second))
+    other = tmp_path / "other"
+    other.mkdir()
+    store = SessionStore()
+    other_sid = "s-" + "b" * 16
+    store.commit_turn(
+        session_id=other_sid,
+        cwd=str(other.resolve()),
+        model_id=first.id,
+        thinking=None,
+        user_text="bound elsewhere",
+        reply="reply",
+        files=[],
+        delta_messages=[
+            neutral_user_message("bound elsewhere"),
+            NeutralMessage("assistant", (TextPart(text="reply"),)),
+        ],
+    )
+    locked_sid = "s-" + "c" * 16
+    store.commit_turn(
+        session_id=locked_sid,
+        cwd=str(workspace.resolve()),
+        model_id=first.id,
+        thinking=None,
+        user_text="held elsewhere",
+        reply="reply",
+        files=[],
+        delta_messages=[
+            neutral_user_message("held elsewhere"),
+            NeutralMessage("assistant", (TextPart(text="reply"),)),
+        ],
+    )
+    opened = open_or_resume_session(
+        config=_session_config((first, second), tmp_path),
+        model_id=None, cwd=str(workspace), session_id=sid,
+        continue_latest=False, mode="chat",
+    )
+    occupant = SessionLock(locked_sid)
+    occupant.acquire(mode="chat")
+    app = make_persist_app(
+        tmp_path, (first, second), opened.entry, workspace, controller=opened.controller
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(90, 24)) as pilot:
+            await pilot.pause()
+            # another workspace: refused with the bound path in the message
+            app._input.text = f"/resume {other_sid}"
+            await pilot.press("enter")
+            await pilot.pause()
+            text = transcript(app)
+            assert "session_cwd_mismatch" in text
+            assert app._persistence.session_id == sid
+            assert app._persistence.lock is not None
+            # a held session: refused with session_in_use
+            app._input.text = f"/resume {locked_sid}"
+            await pilot.press("enter")
+            await pilot.pause()
+            text = transcript(app)
+            assert "session_in_use" in text
+            assert app._persistence.session_id == sid
+            # resuming the session we already hold is a harmless re-open
+            app._input.text = f"/resume {sid}"
+            await pilot.press("enter")
+            await pilot.pause()
+            await wait_until(lambda: f"resumed {sid}" in transcript(app), pilot)
+            assert app._persistence.session_id == sid
+            # the current session still works end to end
+            app.submit_message("still here")
+            await wait_until(lambda: not app.turn_running, pilot)
+            assert store.get_session_meta(sid).turn_count == 3
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        occupant.release()
+        opened.controller.close()
+
+
+def test_model_switch_persists_for_stored_sessions(tmp_path: Path, workspace: Path) -> None:
+    first, second = make_entries(tmp_path)
+    sid = _seed_two_sessions(tmp_path, workspace, (first, second))
+    opened = open_or_resume_session(
+        config=_session_config((first, second), tmp_path),
+        model_id=None, cwd=str(workspace), session_id=sid,
+        continue_latest=False, mode="chat",
+    )
+    app = make_persist_app(
+        tmp_path, (first, second), opened.entry, workspace,
+        controller=opened.controller, initial_history=opened.messages,
+        initial_turns=opened.turns, total_turns=opened.total_turns,
+    )
+    store = SessionStore()
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            assert app._chat.switch_model(second, None) is True
+            await pilot.pause()
+            meta = store.get_session_meta(sid)
+            assert meta.model_id == second.id
+            # switching back with a thinking choice persists it too
+            from snow_agent.core.agent_models import ThinkingChoice
+
+            choice = ThinkingChoice(label="thinking: high", kind="effort", effort="high")
+            assert app._chat.switch_model(first, choice) is True
+            await pilot.pause()
+            meta = store.get_session_meta(sid)
+            assert meta.model_id == first.id
+            assert meta.thinking is not None and meta.thinking.effort == "high"
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        opened.controller.close()
+
+
+def test_unsaved_session_info_and_close_releases_the_lock(
+    tmp_path: Path, workspace: Path
+) -> None:
+    first, second = make_entries(tmp_path)
+    opened = open_or_resume_session(
+        config=_session_config((first, second), tmp_path),
+        model_id=None, cwd=str(workspace), session_id=None,
+        continue_latest=False, mode="chat",
+    )
+    app = make_persist_app(
+        tmp_path, (first, second), opened.entry, workspace, controller=opened.controller
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            info = app._session_info()
+            assert f"session: {opened.controller.session_id} (new, unsaved)" in info
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        # on_unmount ran ChatSession.shutdown() -> persistence.close(): the
+        # lock is gone and the fresh session can open again immediately.
+        reopened = open_or_resume_session(
+            config=_session_config((first, second), tmp_path),
+            model_id=None, cwd=str(workspace), session_id=None,
+            continue_latest=False, mode="chat",
+        )
+        assert reopened.controller.lock is None
+        reopened.controller.close()
+        opened.controller.close()
+
+
+# ---- real PTY end-to-end regression (e2e) -----------------------------------------------
+
+@pytest.mark.e2e
+@pytest.mark.skipif(os.name != "posix", reason="the PTY harness is POSIX-only")
+def test_sessions_pty_resume_across_processes(tmp_path: Path) -> None:
+    """Process 1 chats, exits; process 2 `agent chat --continue` replays and continues."""
+    from test_agent_first_run_e2e import (
+        _ENTER,
+        LocalEndpoints,
+        PtyCli,
+        _chat_env,
+        _last_user_content,
+        _press,
+        _wait_chat_requests,
+        _wait_reply,
+    )
+
+    endpoints = LocalEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    env = _chat_env(config_dir, endpoints)
+    cli = PtyCli(["agent", "chat"], env=env, cwd=workspace)
+    try:
+        cli.wait_for("ready")
+        _press(cli, "hello persistence", _ENTER)
+        _wait_chat_requests(endpoints, 1)
+        _wait_reply(cli, "echo: hello persistence (done)")
+        # exit: idle ctrl+c opens the quit window, the second confirms
+        _press(cli, "\x03", "\x03")
+        assert cli.wait_exit(timeout=10.0) == 0
+    finally:
+        cli.close()
+
+    store = SessionStore(base_dir=config_dir)
+    sessions = store.list_sessions()["sessions"]
+    assert len(sessions) == 1
+    sid = sessions[0].session_id
+
+    cli2 = PtyCli(["agent", "chat", "--continue"], env=env, cwd=workspace)
+    try:
+        cli2.wait_for("ready")
+        raw = cli2.raw_output()
+        screen = cli2.screen_text()
+        assert f"resumed {sid}" in screen
+        assert "❯ hello persistence" in screen
+        assert "echo: hello persistence (done)" in screen
+        # inline contract: no alternate screen is ever entered
+        assert b"\x1b[?1049h" not in raw
+        # the second request carries the restored conversation with one primer
+        _press(cli2, "and once more", _ENTER)
+        _wait_chat_requests(endpoints, 2)
+        _wait_reply(cli2, "echo: and once more (done)")
+        body = endpoints.chat_requests[1]
+        contents = [
+            message.get("content")
+            for message in body["messages"]
+            if isinstance(message.get("content"), str)
+        ]
+        assert contents.count("hello persistence") == 1
+        assert "echo: hello persistence (done)" in contents
+        assert _last_user_content(endpoints) == "and once more"
+        primer_texts = [c for c in contents if c.startswith("You are the snow-agent")]
+        assert len(primer_texts) == 1
+        _press(cli2, "\x03", "\x03")
+        assert cli2.wait_exit(timeout=10.0) == 0
+    finally:
+        cli2.close()
+        endpoints.stop()
+
+
+@pytest.mark.e2e
+@pytest.mark.skipif(os.name != "posix", reason="the PTY harness is POSIX-only")
+def test_sessions_pty_in_use_refusal_and_recovery(tmp_path: Path) -> None:
+    """An open chat holds the session: `agent run --session` fails, then recovers."""
+    from test_agent_first_run_e2e import (
+        _ENTER,
+        LocalEndpoints,
+        PtyCli,
+        _chat_env,
+        _press,
+        _wait_chat_requests,
+        _wait_reply,
+    )
+
+    endpoints = LocalEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    env = _chat_env(config_dir, endpoints)
+
+    # Seed one stored session via a one-shot run.
+    seed = subprocess.run(
+        [
+            sys.executable, "-m", "snow_agent", "agent", "run",
+            "--task", "seed turn", "--json",
+        ],
+        capture_output=True, text=True, env={**os.environ, **env}, cwd=workspace,
+        timeout=60,
+    )
+    assert seed.returncode == 0, seed.stderr[-500:]
+    sid = json.loads(seed.stdout)["session_id"]
+
+    holder = PtyCli(["agent", "chat", "--session", sid], env=env, cwd=workspace)
+    try:
+        holder.wait_for("ready")
+        blocked = subprocess.run(
+            [
+                sys.executable, "-m", "snow_agent", "agent", "run",
+                "--session", sid, "--task", "blocked attempt", "--json",
+            ],
+            capture_output=True, text=True, env={**os.environ, **env}, cwd=workspace,
+            timeout=60,
+        )
+        assert blocked.returncode == 1
+        payload = json.loads(blocked.stdout)
+        assert payload["error"]["code"] == "session_in_use"
+        # the holder keeps working meanwhile
+        _press(holder, "still working", _ENTER)
+        _wait_chat_requests(endpoints, 1)
+        _wait_reply(holder, "echo: still working (done)")
+        # exit the holder: ctrl+c twice
+        _press(holder, "\x03", "\x03")
+        assert holder.wait_exit(timeout=10.0) == 0
+    finally:
+        holder.close()
+
+    retry = subprocess.run(
+        [
+            sys.executable, "-m", "snow_agent", "agent", "run",
+            "--session", sid, "--task", "after release", "--json",
+        ],
+        capture_output=True, text=True, env={**os.environ, **env}, cwd=workspace,
+        timeout=60,
+    )
+    assert retry.returncode == 0, retry.stderr[-500:]
+    payload = json.loads(retry.stdout)
+    assert payload["session_id"] == sid
+    endpoints.stop()

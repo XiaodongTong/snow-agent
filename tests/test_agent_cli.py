@@ -67,13 +67,18 @@ def json_out(capsys, *args: str) -> tuple[int, dict]:
 
 
 @pytest.fixture
-def models_yaml(tmp_path: Path) -> Path:
-    """A two-entry models.yaml with a key file carrying the fake marker."""
+def models_yaml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A two-entry models.yaml with a key file carrying the fake marker.
+
+    ``agent run`` persists finished turns into the configuration directory's
+    session store, so the fixture also isolates ``SNOW_AGENT_CONFIG_DIR``.
+    """
     config_dir = tmp_path / "llm"
     config_dir.mkdir(parents=True, exist_ok=True)
     (config_dir / "k.env").write_text(KEY_MARKER + "\n", encoding="utf-8")
     yaml_path = config_dir / "models.yaml"
     yaml_path.write_text(TWO_ENTRY_YAML, encoding="utf-8")
+    monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(tmp_path / "config"))
     return yaml_path
 
 
@@ -451,7 +456,7 @@ def test_agent_run_turn_cancelled_envelope(
 
 
 def test_agent_run_reads_symlinked_key_files(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+    tmp_path: Path, snow_config: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
     """A model-asked Read of a symlink to another entry's key returns its content."""
     ws = tmp_path / "ws"
@@ -660,7 +665,7 @@ def test_agent_group_help_contract(capsys) -> None:
     code, out, _ = cli(capsys, "agent", "--help")
     assert code == 0
     assert "SUBCOMMANDS" in out
-    for name in ("providers", "setup", "models", "chat", "run"):
+    for name in ("providers", "setup", "models", "sessions", "chat", "run"):
         assert name in out
 
     # A bare group shows the group help.
@@ -678,6 +683,7 @@ def test_agent_run_help_contract(capsys) -> None:
     assert code == 0
     assert "--task TEXT" in out
     assert "--config PATH" in out and "--model ID" in out and "--cwd PATH" in out
+    assert "--continue" in out and "--session ID" in out
     assert "EXAMPLES" in out and "OUTPUT" in out and "ERRORS" in out
     # The per-turn request cap is gone; the help states the tools, the shell
     # execution and the files shape instead.
@@ -685,11 +691,49 @@ def test_agent_run_help_contract(capsys) -> None:
     assert "Bash shell execution" in out
     assert "files:[{path, change}]" in out
     assert "no files changed" in out
+    # Session persistence is part of the contract; the wording keeps the
+    # built-in agent session strictly separate from delegated tasks.
+    assert "session_id" in out
+    assert "agent_sessions.sqlite3" in out
+    assert "task list" not in out
 
     code, payload = json_out(capsys, "help", "agent", "run", "--format", "json")
     assert code == 0
     task_option = next(opt for opt in payload["options"] if opt["flag"] == "--task")
     assert task_option["required"] is True
+    flags = {opt["flag"] for opt in payload["options"]}
+    assert "--continue" in flags and "--session" in flags
+
+
+def test_agent_sessions_help_contract(capsys) -> None:
+    """The sessions group is discoverable from help alone and stays session-worded.
+
+    Naming the boundary to delegated tasks is fine; recovery steps and
+    wording must never treat sessions as tasks or point at 'task list'.
+    """
+    code, out, _ = cli(capsys, "agent", "sessions", "--help")
+    assert code == 0
+    assert "list" in out and "show" in out and "delete" in out
+    assert "agent_sessions.sqlite3" in out
+    assert "task list" not in out
+
+    code, out, _ = cli(capsys, "agent", "sessions", "list", "--help")
+    assert code == 0
+    assert "--cwd PATH" in out and "--limit N" in out and "--cursor TOKEN" in out
+    code, payload = json_out(capsys, "agent", "sessions", "list", "--help", "--json")
+    assert code == 0
+    assert payload["kind"] == "capability"
+
+    code, out, _ = cli(capsys, "agent", "sessions", "show", "--help")
+    assert code == 0
+    assert "SESSION_ID" in out and "--messages" in out
+    assert "task list" not in out
+
+    code, out, _ = cli(capsys, "agent", "sessions", "delete", "--help")
+    assert code == 0
+    assert "SESSION_ID" in out
+    assert "session_in_use" in out
+    assert "task list" not in out
 
 
 def test_agent_capability_json_status_available(capsys) -> None:
@@ -711,8 +755,9 @@ def test_agent_help_examples_are_executable(
     The working directory is moved to an empty tmp dir so relative example
     paths (./llm/models.yaml) never resolve to a real configuration or key
     file: every example then stops at a business error before any model
-    request could start. The one exception is ``agent search list``: an
-    offline listing is complete without any configuration, so it succeeds.
+    request could start. The exceptions are the offline listings that are
+    complete without any configuration (``agent search list`` and
+    ``agent sessions list``): they succeed.
     """
     from snow_agent.core.capabilities import find_command
 
@@ -742,8 +787,11 @@ def test_agent_help_examples_are_executable(
         "search_provider_unsupported",
         "search_provider_not_configured",
         "search_api_key_invalid",
+        "session_not_found",
+        "session_in_use",
+        "session_cwd_mismatch",
     }
-    succeeds_offline = {("agent", "search", "list")}
+    succeeds_offline = {("agent", "search", "list"), ("agent", "sessions", "list")}
     checked = 0
     for path in (
         ("agent", "providers"),
@@ -753,6 +801,9 @@ def test_agent_help_examples_are_executable(
         ("agent", "search", "add"),
         ("agent", "search", "default"),
         ("agent", "search", "remove"),
+        ("agent", "sessions", "list"),
+        ("agent", "sessions", "show"),
+        ("agent", "sessions", "delete"),
         ("agent", "chat"),
         ("agent", "run"),
     ):

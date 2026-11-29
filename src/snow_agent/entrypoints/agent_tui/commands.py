@@ -39,6 +39,25 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
         "description": "list skills, or trigger one by name",
     },
     {
+        "name": "/sessions",
+        "action": "_command_sessions",
+        "usage": "/sessions [all]",
+        "description": "list saved sessions (all: every workspace)",
+    },
+    {
+        "name": "/resume",
+        "action": "_command_resume",
+        "usage": "/resume [ID]",
+        "completion": "/resume ",
+        "description": "switch to a saved session",
+    },
+    {
+        "name": "/new",
+        "action": "_command_new",
+        "usage": "/new",
+        "description": "start a fresh unsaved session",
+    },
+    {
         "name": "/view",
         "action": "_command_view",
         "usage": "/view",
@@ -48,7 +67,7 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
         "name": "/clear",
         "action": "_command_clear",
         "usage": "/clear",
-        "description": "reset conversation and model context",
+        "description": "start a fresh session (keeps saved history)",
     },
     {
         "name": "/exit",

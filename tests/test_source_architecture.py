@@ -152,6 +152,8 @@ def test_architecture_gate_rejects_new_modules_with_forbidden_edges(tmp_path: Pa
         ["agent", "--help"],
         ["task", "list", "--help"],
         ["agent", "chat", "--help", "--json"],
+        ["agent", "sessions", "--help"],
+        ["agent", "sessions", "list", "--help", "--json"],
         ["help", "delegate", "submit", "--format", "json"],
     ],
 )
@@ -185,6 +187,10 @@ INDEPENDENT_MODULES = [
     *[
         f"{CORE}.{module}"
         for module in (
+            "agent_session_codec",
+            "agent_session_schema",
+            "agent_session_store",
+            "agent_sessions",
             "model_adapter_base",
             "model_anthropic",
             "model_messages",

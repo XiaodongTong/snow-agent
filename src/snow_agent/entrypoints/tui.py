@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import sys
 from importlib import import_module
 from pathlib import Path
@@ -27,12 +26,18 @@ def __getattr__(name: str) -> Any:
 
 
 def _default_session_factory(
-    entry: Any, tools: Any, thinking: Any = None, primer: str | None = None
+    entry: Any,
+    tools: Any,
+    thinking: Any = None,
+    primer: str | None = None,
+    initial_history: Any = (),
 ) -> Any:
     """Build the real AgentSession; tests inject their own factory instead."""
     from ..core.agent_loop import AgentSession
 
-    return AgentSession(entry, tools, thinking=thinking, primer=primer)
+    return AgentSession(
+        entry, tools, thinking=thinking, primer=primer, initial_history=initial_history
+    )
 
 
 def _terminal_is_interactive() -> bool:
@@ -55,6 +60,9 @@ def launch(
     config_path: str | None = None,
     model_id: str | None = None,
     cwd: str | None = None,
+    *,
+    session_id: str | None = None,
+    continue_latest: bool = False,
 ) -> int:
     """Launch the interactive TUI agent; returns the process exit code."""
     del argv  # positional arguments carry no options; the rest arrive as keywords
@@ -70,11 +78,10 @@ def launch(
             )
         )
         return 1
-    from ..core.agent_models import load_models_config, select_model
+    from ..core.agent_models import load_models_config
 
     try:
         config = load_models_config(config_path)
-        entry = select_model(config, model_id)
     except SnowError as err:
         if err.code in ("model_config_missing", "model_config_empty"):
             saved_path = _run_provider_setup(err)
@@ -82,45 +89,79 @@ def launch(
                 return 0
             try:
                 config = load_models_config(saved_path)
-                entry = select_model(config, model_id)
             except SnowError as reload_err:
                 _print_structured_error(reload_err)
                 return 1
         else:
             _print_structured_error(err)
             return 1
-    workspace = (Path(cwd) if cwd is not None else Path(os.getcwd())).resolve()
     from ..core.agent_capability_tools import AgentTools
+    from ..core.agent_sessions import open_or_resume_session
     from ..core.services import ServiceSnowOps
 
     try:
-        tools = AgentTools(workspace, snow_ops=ServiceSnowOps())
+        opened = open_or_resume_session(
+            config=config,
+            model_id=model_id,
+            cwd=cwd,
+            session_id=session_id,
+            continue_latest=continue_latest,
+            mode="chat",
+        )
     except SnowError as err:
         _print_structured_error(err)
         return 1
-    # The skills/capability primer is fixed for this launch: rebuilt on /clear,
-    # preserved across model switches through the session history.
-    primer = tools.primer()
+    controller = opened.controller
+    try:
+        try:
+            tools = AgentTools(Path(opened.cwd), snow_ops=ServiceSnowOps())
+        except SnowError as err:
+            _print_structured_error(err)
+            return 1
 
-    def session_factory(entry: Any, tools: Any, thinking: Any = None) -> Any:
-        return _default_session_factory(entry, tools, thinking, primer=primer)
+        def session_factory(
+            entry: Any, tools: Any, thinking: Any = None, initial_history: Any = ()
+        ) -> Any:
+            # A fresh primer on every (re)build: restored sessions pick up
+            # the workspace's current skills, and no primer is ever persisted.
+            return _default_session_factory(
+                entry,
+                tools,
+                thinking,
+                primer=tools.primer(),
+                initial_history=initial_history,
+            )
 
-    from .agent_tui.chat_app import AgentTuiApp
+        from .agent_tui.chat_app import AgentTuiApp
 
-    app = AgentTuiApp(
-        entries=config.entries,
-        entry=entry,
-        tools=tools,
-        workspace=tools.root,
-        session_factory=session_factory,
-        config_path=config.config_path,
-    )
-    # Inline mode: the transcript prints into the terminal's normal buffer
-    # (native scrollback) and only a small live region belongs to the app.
-    # Mouse tracking stays off so the wheel scrolls the terminal itself.
-    app.run(inline=True, mouse=False)
-    code = getattr(app, "return_code", 0)
-    return code if isinstance(code, int) else 0
+        app = AgentTuiApp(
+            entries=config.entries,
+            entry=opened.entry,
+            tools=tools,
+            workspace=tools.root,
+            session_factory=session_factory,
+            thinking=opened.thinking,
+            config_path=config.config_path,
+            persistence=controller,
+            initial_history=opened.messages,
+            initial_turns=opened.turns,
+            total_turns=opened.total_turns,
+            startup_notes=opened.notes,
+            default_model_id=config.default_id,
+        )
+        # Inline mode: the transcript prints into the terminal's normal buffer
+        # (native scrollback) and only a small live region belongs to the app.
+        # Mouse tracking stays off so the wheel scrolls the terminal itself.
+        try:
+            app.run(inline=True, mouse=False)
+            code = getattr(app, "return_code", 0)
+            return code if isinstance(code, int) else 0
+        finally:
+            controller.close()
+    finally:
+        # Idempotent: covers failures before the app ran (tool construction,
+        # factory wiring) so a resumed session's lock is never left held.
+        controller.close()
 
 
 def _run_provider_setup(err: SnowError) -> Path | None:

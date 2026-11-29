@@ -56,6 +56,11 @@ _STREAM_THRESHOLD_CHARS = 600
 #: closed block; the remainder reopens with the same fence marker and info.
 _FENCE_SPLIT_LINES = 40
 
+#: Replay caps for a resumed session's per-turn reply preview: long Markdown
+#: answers must never flood the scrollback on resume.
+_REPLAY_REPLY_CHARS = 400
+_REPLAY_REPLY_LINES = 6
+
 _FENCE_OPEN_RE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
 _TABLE_LINE_RE = re.compile(r"\s*\|")
 #: SGR runs and OSC-8 hyperlink wrappers; only used to detect blank lines in
@@ -249,6 +254,69 @@ class TranscriptWriter:
         if kind not in ("note", "error"):
             raise ValueError(f"unsupported post_line kind: {kind!r}")
         self._block(kind, [(row, kind) for row in self._hang(text, 2)])
+
+    def replay_session(
+        self,
+        session_id: str,
+        turns: Any,
+        *,
+        total_turns: int,
+        model_id: str,
+        max_recent: int = 3,
+    ) -> None:
+        """Append the resume separator and the most recent turns' summaries.
+
+        Purely additive presentation for a restored session: a divider, an
+        omission note and compact per-turn summary rows into the regular
+        scrollback. It never clears, never rewrites printed lines and never
+        opens an alternate screen; the full restored history lives in the
+        model context, not on screen.
+        """
+        self.divider(f"resumed {session_id} · {total_turns} turns · {model_id}")
+        if total_turns > max_recent:
+            self._block(
+                "note",
+                [
+                    (
+                        f"… {total_turns - max_recent} earlier turn(s) omitted"
+                        " (full history loaded in model context)",
+                        "note",
+                    )
+                ],
+            )
+        for turn in list(turns)[-max_recent:]:
+            self._block(
+                "user",
+                [(f"❯ {getattr(turn, 'user_preview', '')}", "user")],
+                force_blank=True,
+            )
+            entries: list[tuple[str, str]] = []
+            calls = int(getattr(turn, "tool_call_count", 0) or 0)
+            if calls > 0:
+                entries.append((f"  · {calls} tool call(s)", "detail"))
+            files = getattr(turn, "files", ()) or ()
+            if files:
+                labels = ", ".join(
+                    f"{item.get('path')} ({item.get('change')})" for item in files
+                )
+                entries.append((f"  files: {labels}", "detail"))
+            reply = self._replay_reply_preview(getattr(turn, "reply_preview", "") or "")
+            if reply:
+                entries.append((f"  {reply}", "detail"))
+            if entries:
+                self._block("detail", entries)
+
+    def _replay_reply_preview(self, reply: str) -> str:
+        """A compact reply preview for the replay block (chars and lines cap)."""
+        source = reply.strip()
+        if not source:
+            return ""
+        rows = self._wrap(source, max(1, self.width - 4))
+        clipped = len(rows) > _REPLAY_REPLY_LINES or len(source) > _REPLAY_REPLY_CHARS
+        text = "\n  ".join(rows[:_REPLAY_REPLY_LINES])
+        if clipped:
+            text = text[:_REPLAY_REPLY_CHARS].rstrip() + " …"
+        return text
 
     def begin_turn(self, text: str) -> None:
         """Start a user turn: flush leftovers, then print the ``❯ `` block."""

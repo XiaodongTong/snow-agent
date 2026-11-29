@@ -320,12 +320,13 @@ snow-agent daemon stop                # 停止调度与监听；运行中的任�
 | `pending_commit_mismatch` | preflight 预提交轮次中 Agent 改动了既有变更内容、分支或非祖先历史 | 检查仓库历史与工作区；Snow 不 reset 或改写历史，恢复预期状态后 `task resume`（直接 `paused`，不消耗重试预算） |
 | `credential_expired` | ZCode 凭据刷新后仍连续快速以网关凭据过期终止，自动恢复收敛停止 | 检查 ZCode Desktop 登录态、Coding Plan 权益与本机时钟（可结合 `credential_recovery` / `error.details.credential_expires_at` 定位），处理后 `task resume`（直接 `paused`，不消耗重试预算） |
 | `timeout` | 同步 exec 超时 | 确认命令是否仍在运行 |
+| `session_not_found` / `session_in_use` / `session_cwd_mismatch` / `session_corrupt` / `session_store_version_too_new` / `session_persist_failed` | 内置 Agent 持久化会话的恢复、占用与存储错误（详见「持久化会话」） | 按 `next_steps` 处理：列会话后用 `--session` 重试、关闭占用进程或换新会话、升级 snow-agent、检查配置目录磁盘与权限 |
 
 每个错误都带 `next_steps` 建议；`--json` 模式下结构化返回，适合外部 Agent 自行恢复。
 
 ## 内置 Agent Loop：与配置的模型直接对话
 
-`agent` 命令组驱动内置 Agent Loop：从 `models.yaml` 选定一个模型，在工作区内循环调用文件工具与能力工具（Skills、Snow 委派），直到给出最终答案。不需要 daemon，也不产生任务记录。交互式终端（stdin 与 stdout 均为 TTY）直接运行 `snow-agent`（无参数）即启动该 Agent TUI，等价于 `snow-agent agent chat` 的默认参数；非交互终端无参数调用输出根帮助。没有可用模型配置时，TUI 先进入引导式供应商配置（见下），完成后自动进入对话。
+`agent` 命令组驱动内置 Agent Loop：从 `models.yaml` 选定一个模型，在工作区内循环调用文件工具与能力工具（Skills、Snow 委派），直到给出最终答案。不需要 daemon；每一轮完整结束的对话自动持久化到配置目录独立的会话库（见「持久化会话」），与委派任务存储（`tasks.sqlite3`、`task` 命令）完全隔离，两者不共用数据库、ID、锁目录或错误码。交互式终端（stdin 与 stdout 均为 TTY）直接运行 `snow-agent`（无参数）即启动该 Agent TUI，等价于 `snow-agent agent chat` 的默认参数；非交互终端无参数调用输出根帮助。没有可用模型配置时，TUI 先进入引导式供应商配置（见下），完成后自动进入对话。
 
 OpenAI 与 Anthropic 协议分别经官方 `openai` 与 `anthropic` Python SDK 传输（共用单一 `httpx2` 传输栈，重试关闭以保持轮次自身的超时与取消语义）；供应商与模型元数据来自 models.dev，运行时容错拉取并缓存；第一方供应商的 base URL 是唯一例外，由随包端点表兜底，目录带 api 时以目录为准；思考强度的参数名与形状按随包发布的 `thinking_mappings.yaml` 数据表与 `models.yaml` 用户覆盖翻译。
 
@@ -444,9 +445,11 @@ snow-agent agent search remove exa     # 删除凭据条目（被引用的密钥
 ```bash
 snow-agent agent chat
 snow-agent agent chat --config ./llm/models.yaml --cwd /workspace/repo
+snow-agent agent chat --continue                       # 恢复该工作区最近一次持久化会话
+snow-agent agent chat --session s-9a1b2c3d4e5f6071     # 按会话 ID 恢复
 ```
 
-- 与无参数运行 `snow-agent` 打开的是同一 TUI；`--model` 指定起始模型，`--cwd` 指定工具工作区（省略时默认启动时的当前目录，即使位于 Git 子目录内）。界面内联运行：不占满全屏、不单独建滚动条、不开启鼠标跟踪，对话逐行打印进终端常规缓冲区，向上滚动回看历史、拖选与复制都交给终端原生能力。启动先打印横幅（`snow-agent <版本> · <模型 id> · <供应商>`，带思考强度时附 ` · thinking: <档位>`）与 `cwd <解析后的绝对工作区>` 两行。已打印的对话行是最终文本，事后不能修改、删除或隐藏；屏幕底部常驻区自上而下为排队消息（有排队时，最多 4 行）、斜杠候选菜单、草稿输入、状态行与上下文行。状态行左侧显示状态（`ready`、`thinking…` / `tool: X…` / `generating…` + `ctrl+c stop`、`stopping…`、`paused (N queued) · enter resume · ↑ edit`、`failed · retry or /model`、`stopped`、退出提示，空闲带排队时附 ` · N queued`），右侧显示模型 id、思考档位与开关标记；上下文行左侧为 `cwd <工作区>`（过长省略号截断），右侧为按键提示。
+- 与无参数运行 `snow-agent` 打开的是同一 TUI；`--model` 指定起始模型，`--cwd` 指定工具工作区（省略时默认启动时的当前目录，即使位于 Git 子目录内）。`--continue` 恢复该工作区最近更新的持久化会话（无历史时报 `session_not_found`）；`--session ID` 恢复指定会话（默认进入会话绑定的原工作区，目录已丢失报 `invalid_workspace`；显式传了不一致的 `--cwd` 报 `session_cwd_mismatch`）。两者互斥（同时给出报 `invalid_arguments`），恢复前取得该会话的跨进程独占锁（被占用报 `session_in_use`）；恢复时在横幅后以纯追加的分隔线 `── resumed <会话 id> · <N> turns · <模型 id> ──` 与最近三轮摘要回放上下文（完整历史已载入模型上下文，绝不进备用屏或清屏），原模型已从 models.yaml 移除时自动回退当前默认模型并打印 `model '<旧 id>' is no longer configured; using '<当前 id>' (history preserved).`。界面内联运行：不占满全屏、不单独建滚动条、不开启鼠标跟踪，对话逐行打印进终端常规缓冲区，向上滚动回看历史、拖选与复制都交给终端原生能力。启动先打印横幅（`snow-agent <版本> · <模型 id> · <供应商>`，带思考强度时附 ` · thinking: <档位>`）与 `cwd <解析后的绝对工作区>` 两行。已打印的对话行是最终文本，事后不能修改、删除或隐藏；屏幕底部常驻区自上而下为排队消息（有排队时，最多 4 行）、斜杠候选菜单、草稿输入、状态行与上下文行。状态行左侧显示状态（`ready`、`thinking…` / `tool: X…` / `generating…` + `ctrl+c stop`、`stopping…`、`paused (N queued) · enter resume · ↑ edit`、`failed · retry or /model`、`stopped`、退出提示，空闲带排队时附 ` · N queued`），右侧显示模型 id、思考档位与开关标记；上下文行左侧为 `cwd <工作区>`（过长省略号截断），右侧为按键提示。
 - enter 发送当前草稿（全空白草稿不发送，改为继续被暂停的队列）；shift+enter（支持 Kitty `CSI 13;2u` 与 XTerm `modifyOtherKeys` `CSI 27;2;13~`）、终端可上报时的 alt+enter、以及行尾 `\` + enter 插入换行（续行会去掉该反斜杠）。ctrl+j 为无操作（原始 LF 既不发送也不换行）；pageup/pagedown/ctrl+end 只移动草稿光标，应用内不再有其他滚动。终端输入层使用 Kitty flag 1（`CSI >1u`）并处理关联文本及同次读取突发，防止中文输入法选词按 Enter 误发消息，完成组字后再次按 Enter 正常发送。bracketed paste 整体按纯文本插入：粘贴内容含中文、`/`、换行或代码不会被执行或拆分，发送前不改写原文。
 - 对话按真实事件时序逐行打印，不同类型的块之间以空行分隔：用户消息为 `❯ …`（续行与换行缩进对齐）；思考型模型的推理增量以弱化暗色行实时流入；工具调用在结束时打印单行结果（`→ Name ok`、`→ Name failed (code)`，被中断的调用为 `→ Name cancelled`）；正文按 Markdown 流式渲染（围栏代码块与表格等该块完整后一次性排版）；有改动文件时打印 `files: <path> (<change>), …`（成功、失败与取消都打印，final-only 模式照常；`agent run` 文本输出契约不变）；失败或取消时错误块 `error[code]: …` 与 `  next: …` 总是打印；`Switched to …`、`turn cancelled.` 等提示以独立说明行打印。
 - 首跑向导（全屏 App）与聊天（含模态弹窗）统一连续两次 ctrl+c（2 秒短窗口）退出：第一次给出可见提示「再按一次 Ctrl+C 退出」（生成期间同时中断本轮并暂停后续队列，空闲带草稿时清空草稿并保留 `up` 召回），紧接第二次直接退出，任意其他操作取消确认；esc 仅在命令菜单、模态界面与向导后续步骤承担返回/取消语义，不再停止聊天轮次；ctrl+d 在空草稿且空闲时退出；`/exit` 与 `/quit` 显式退出。
@@ -454,9 +457,10 @@ snow-agent agent chat --config ./llm/models.yaml --cwd /workspace/repo
 - ctrl+o 切换工具详情：开启后的工具行额外打印输入参数 JSON（参数非法时显示原始片段）与结果摘要（成功可见摘要键 `path`、`change`、`exit_code`、`bytes`、`start_line`，外加 `timed_out` / `truncated` 状态与 `note`，失败可见错误码与错误消息）。参数与结果摘要分别按 4096 UTF-8 字节上限裁剪并标注 `…[truncated]`。详情数据全部取自工具结果信封，展示层不读取工作区文件。
 - ctrl+t 或 `/view` 切换「只看最终回复」模式：开启后不再打印思考行、工具行及工具前的过渡文本，每轮仅保留用户消息、最终答复、错误块与改动文件清单。它与 ctrl+o 都只作用于开启之后的输出：已打印的行不受影响也无法补显；状态行右侧以 `final-only` / `tool-detail` 标记显示开关状态，切换时各打印一行说明；开关只在本会话内有效，不改变会话历史。错误块（`error[code]: …` 与 `next: …`）在任何过滤模式下都打印。
 - up/down 在多行或换行输入内先移动光标，到首/末行边界才召回本会话输入历史（回到最新时恢复离开前的草稿）；ctrl+r 搜索历史，结果仅回填输入区。输入区随内容增高（1–8 行），到上限后在内部滚动。
-- 斜杠命令：草稿行首输入 `/` 打开候选菜单（最多 5 行；输入过滤、up/down 选择、tab 补全、esc 关闭并保留正文）；`/model`（或 `/model <id>` 直接切换）打开 13 行的可搜索模型选择弹窗（按供应商分组，分隔行不可选，焦点留在查询框即可直接用 `↑`/`↓` 移动高亮并 Enter 确认）；所选模型带 `reasoning_options` 时继续弹出思考强度选择弹窗（高度自适应，最多 8 行选项；选项来自配置里的目录数据，按内置翻译模式表与 `thinking_params` 覆盖映射为对应供应商的参数；选「provider default」则不发送任何思考参数），选中后状态行显示 `thinking: <档位>`；`/connect` 在空闲时打开与首跑向导同一流程的 18 行内联模态供应商配置向导（详见「agent chat 内的 /connect」）；`/search` 管理 `WebSearch` 的搜索 provider（列出、`add <id>`、`default <id>`、`remove <id>`，详见「agent chat 内的 /search」）；`/clear` 在空闲时重置模型上下文与输入召回，并打印分隔线 `── conversation cleared · model context reset ──`，已打印的对话行保留在终端滚动缓冲中（运行中或排队时要求先用 ctrl+c 停止 / up 撤回）；`/skills` 列出生效 skill（名称、来源、简介与 skipped 诊断），`/skills <name>` 显式触发该 skill；`/help` 与空草稿 `?` 打开同一 16 行帮助弹窗列出当前会话信息、斜杠命令与快捷键。模态弹窗均为键盘操作的限定高度内联弹窗（填充整行宽、无可见滚动条、高度不超过终端）；未知命令就地提示并保留输入，不发送给模型，行首以 `\` 开头可把 `/xxx` 按正文发送。
+- 斜杠命令：草稿行首输入 `/` 打开候选菜单（最多 5 行；输入过滤、up/down 选择、tab 补全、esc 关闭并保留正文）；`/model`（或 `/model <id>` 直接切换）打开 13 行的可搜索模型选择弹窗（按供应商分组，分隔行不可选，焦点留在查询框即可直接用 `↑`/`↓` 移动高亮并 Enter 确认）；所选模型带 `reasoning_options` 时继续弹出思考强度选择弹窗（高度自适应，最多 8 行选项；选项来自配置里的目录数据，按内置翻译模式表与 `thinking_params` 覆盖映射为对应供应商的参数；选「provider default」则不发送任何思考参数），选中后状态行显示 `thinking: <档位>`；`/connect` 在空闲时打开与首跑向导同一流程的 18 行内联模态供应商配置向导（详见「agent chat 内的 /connect」）；`/search` 管理 `WebSearch` 的搜索 provider（列出、`add <id>`、`default <id>`、`remove <id>`，详见「agent chat 内的 /search」）；`/sessions [all]` 纯追加列出当前工作区（`all` 为全部工作区）最近 10 条持久化会话并标记当前会话；`/resume [ID]` 空闲时切到指定持久化会话（无参打开 13 行的内联会话选择弹窗：按 id/标题/摘要/模型过滤、↑/↓ 选行、Enter 恢复、Esc 取消；目标属于其他工作区报 `session_cwd_mismatch`，被其他进程占用报 `session_in_use`，失败时当前会话与锁保持不变）；`/new` 与 `/clear` 语义一致：空闲时释放当前会话锁并开启全新未落盘会话（保留当前模型与思考强度、重建当前工作区 primer），磁盘上已保存的历史会话完整保留，`/new` 打印分隔线 `── new session · model context reset ──`、`/clear` 保留 `── conversation cleared · model context reset ──`，旧会话已落盘时紧随打印 `previous session <id> kept on disk.`（运行中或排队时要求先用 ctrl+c 停止 / up 撤回）；`/skills` 列出生效 skill（名称、来源、简介与 skipped 诊断），`/skills <name>` 显式触发该 skill；`/help` 与空草稿 `?` 打开同一 16 行帮助弹窗列出当前会话信息、斜杠命令与快捷键。模态弹窗均为键盘操作的限定高度内联弹窗（填充整行宽、无可见滚动条、高度不超过终端）；未知命令就地提示并保留输入，不发送给模型，行首以 `\` 开头可把 `/xxx` 按正文发送。
 - 已知终端行为：常驻区在屏幕底部收缩时（草稿减行、菜单或弹窗关闭）会留下空白行，直到后续输出或常驻区增长将其顶掉，滚动缓冲中不会遗留内容；终端尺寸变化时应用清空可见屏幕并重绘常驻区，此前打印的对话行仍保留在滚动缓冲中，向上滚动即可看到，应用自身从不清除滚动缓冲。
-- 会话历史在内部以协议中立的部件化格式维护：空闲时经 `/model` 切换模型（同协议或跨协议）均保留当前对话上下文（用户消息、助手回答与工具往来完整保留；thinking/signature 与 `redacted_thinking` 等推理载荷保留在中立历史中，由目标协议按需回放或忽略），不再清空对话。
+- 会话历史在内部以协议中立的部件化格式维护：空闲时经 `/model` 切换模型（同协议或跨协议）均保留当前对话上下文（用户消息、助手回答与工具往来完整保留；thinking/signature 与 `redacted_thinking` 等推理载荷保留在中立历史中，由目标协议按需回放或忽略），不再清空对话；切换后立即把新模型与思考强度同步进已落盘会话记录，未落盘会话仅更新内存态、待首轮提交时一并写入。
+- 持久化时机：仅完整结束的轮次（模型给出最终回答）在单事务内原子提交本轮全部消息；失败或取消的轮次不写库，未发过消息的会话不产生任何记录。提交失败（磁盘满、权限等）报 `session_persist_failed` 并就地打印错误行，不吞错。
 - `/connect`：在已配置至少一家供应商的会话内继续添加供应商，打开与首跑向导同一流程的模态向导（目录供应商或自定义端点 → base URL → 遮罩 API key → 拉取模型清单 → Enter 确认保存）。运行中或停止中的轮次会先要求 ctrl+c 结束当前轮（提示保留草稿），与 `/model` 一致。保存把新供应商合并进本会话实际加载的 models.yaml（`--config` 或配置目录解析结果；已有其他供应商、`default_model` 与全部顶层内容原样保留，已有有效 `default_model` 不被改写），随后立即刷新本会话的 `/model` 列表（按供应商分组展示所有已配置供应商，含本次新增；可直接继续 `/connect` 连续添加多家）；当前模型与对话上下文保持不动，直到用户经 `/model` 主动切换。取消（连续两次 ctrl+c）或出错（拉取/保存失败就地报错，可重试或退出）都回到聊天，会话与既有配置不变。密钥只经遮罩输入框进入向导内存草稿，不进入聊天记录或日志。
 - `/search`：在会话内管理 `WebSearch` 的搜索 provider，变更对当前会话立即生效、无需重启（`WebSearch` 每次调用读取当前配置）。`/search` 列出支持的 provider、配置状态与默认标记；`/search add <id>` 打开遮罩输入框录入该 provider 的 API 密钥（内联保存到配置目录的 `search.yaml`）；`/search default <id>` 指定默认；`/search remove <id>` 删除。运行中或停止中的轮次会先要求 ctrl+c 结束当前轮（提示保留草稿），与 `/model`、`/connect` 一致。密钥只经遮罩输入框进入内存与保存线程，不进入聊天记录、终端滚动缓冲与输入历史。保存失败就地报错并给出恢复步骤。
 - 需要交互终端：`--json`、`--no-input` 或非 TTY 调用返回结构化 `agent_chat_not_interactive` 并指向 `agent run`。缺少可用模型配置时进入首跑引导向导；退出向导（未保存）以退出码 0 结束。
@@ -466,11 +470,30 @@ snow-agent agent chat --config ./llm/models.yaml --cwd /workspace/repo
 ```bash
 snow-agent agent run --task 'Summarize notes/ and write summary.md' --json
 snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna --task 'List the markdown files under notes/'
+snow-agent agent run --continue --task 'Then summarize what you changed' --json
+snow-agent agent run --session s-9a1b2c3d4e5f6071 --task 'Follow up on that'
 ```
 
 - `--task TEXT` 必填且非空（空文本返回 `invalid_task_input`）；消费与 TUI 相同的轮次事件，只渲染最终答案与改动文件清单。
+- `--continue` / `--session ID` 与 `agent chat` 语义一致（互斥校验、工作区绑定校验、独占锁、模型回退），恢复后本轮接在该会话完整历史之后执行；`agent chat` 与 `agent run` 创建和消费的会话完全互通。
 - 与 `agent chat` 共用同一套 skill 发现、按需加载与执行能力（见下节）：非交互单轮任务同样支持 skill 触发、Snow 委派与任务管理。
-- 文本模式 stdout 先输出答案再输出改动文件清单：`files:` 行加每行 `  <path> (<change>)`（`change` 为 `created`/`modified`），无改动输出 `no files changed`；`--json` 成功输出 `{schema_version, ok, model:{id, provider, model}, reply, files}`（`files` 为 `[{path, change}]`，按首次改动顺序、先新建后修改保持 `created`），失败走统一错误信封，本轮改动文件在 `details.files`（同形状）。
+- 文本模式 stdout 先输出答案再输出改动文件清单与归属会话：`files:` 行加每行 `  <path> (<change>)`（`change` 为 `created`/`modified`），无改动输出 `no files changed`，末行 `session: <id>`；`--json` 成功输出 `{schema_version, ok, session_id, model:{id, provider, model}, reply, files}`（`files` 为 `[{path, change}]`，按首次改动顺序、先新建后修改保持 `created`；发生模型回退时附加 `model_fallback_from`），失败走统一错误信封，本轮改动文件在 `details.files`（同形状），失败轮次不写库、已存在会话保持原状。
+
+### 持久化会话（agent sessions）
+
+`agent chat` 与 `agent run` 的每轮完整对话自动持久化到配置目录的 `agent_sessions.sqlite3`（0600，WAL 模式；与委派任务库完全独立），会话绑定工作区、模型与思考强度；跨进程用 `session_locks/<id>.lock` 独占锁互斥，持锁进程被强杀时内核自动释放。会话 ID 形如 `s-<16 位 hex>`；恢复时动态 primer（skills 与能力指引）实时重建、不落盘也不重复叠加。
+
+```bash
+snow-agent agent sessions list                       # 最近活跃在前，--cwd 过滤、--limit/--cursor 键集分页
+snow-agent agent sessions list --cwd /workspace/repo --json
+snow-agent agent sessions show s-9a1b2c3d4e5f6071    # 轮次概览；--messages 附完整协议中立消息
+snow-agent agent sessions delete s-9a1b2c3d4e5f6071
+```
+
+- `list` 文本模式逐条展示 `session_id`、本地时间、轮次数、模型、`[active]` 占用标记与标题，末尾在还有下一页时打印完整 `next:` 命令；空列表打印 `No agent sessions found.` 与下一步提示。`--json` 输出 `{schema_version, ok, sessions:[{session_id, cwd, model_id, thinking, title, summary, turn_count, message_count, created_at, updated_at, active}], pagination:{limit, has_more, next_cursor}}`；`--limit` 取 1..100，游标损坏或与 `--cwd` 过滤不一致报 `invalid_option_value`。纯离线只读：会话库不存在时返回空列表且不创建任何文件。
+- `show` 输出会话元数据与逐轮预览（用户输入、回复、工具调用数、改动文件、时间）；`--messages` 额外返回完整消息列表 `{msg_index, turn_no, role, parts, created_at}`（`parts` 为协议中立部件 JSON）；`--limit` 限制返回的最近轮次/消息条数（1..500）。
+- `delete` 校验存在性后先取独占锁再单事务删除（级联清除轮次与消息），占用中报 `session_in_use`；文本输出 `Deleted agent session '<id>'.`，`--json` 输出 `{schema_version, ok, deleted, session_id}`。
+- 会话专属错误码：`session_not_found`（ID 不存在或格式非法；`--continue` 在该工作区无历史）、`session_in_use`（另一进程持有该会话，details 带占用方 pid 与 mode）、`session_cwd_mismatch`（`--session` 配了不一致的 `--cwd`）、`session_corrupt`（存储记录或消息 JSON 损坏）、`session_store_version_too_new`（会话库由更高版本 snow-agent 写入）、`session_persist_failed`（轮次提交时的 I/O 失败）。所有文案与恢复建议只称 `session` 并指向 `agent sessions ...`、`agent chat`、`agent run`，绝不与委派 task 混称。
 
 ### Skills：三层发现、按需加载与执行闭环
 

@@ -52,6 +52,11 @@ from .search_setup import (
     parse_search_command,
 )
 from .session import ChatSession
+from .session_picker import (
+    SESSIONS_LISTING_LIMIT,
+    SessionPickerScreen,
+    format_sessions_listing,
+)
 from .setup_hosts import ProviderSetupScreen
 from .terminal import EofAwareLinuxInlineDriver
 from .transcript import TranscriptPalette, TranscriptWriter
@@ -196,6 +201,12 @@ class AgentTuiApp(App[None]):
         session_factory: Any,
         thinking: Any = None,
         config_path: Path | None = None,
+        persistence: Any = None,
+        initial_history: Any = (),
+        initial_turns: Any = (),
+        total_turns: int = 0,
+        startup_notes: Any = (),
+        default_model_id: str | None = None,
         catalog_loader: Callable[[], Any] = _default_catalog_loader,
         model_lister: Callable[..., Any] = _default_model_lister,
         provider_saver: Callable[..., Any] = _default_provider_saver,
@@ -212,6 +223,11 @@ class AgentTuiApp(App[None]):
             resolved_root if isinstance(resolved_root, Path) else Path(workspace).resolve()
         )
         self._config_path = Path(config_path) if config_path is not None else _default_models_path()
+        self._persistence = persistence
+        self._initial_turns = tuple(initial_turns)
+        self._total_turns = int(total_turns)
+        self._startup_notes = tuple(startup_notes)
+        self._default_model_id = default_model_id
         self._catalog_loader = catalog_loader
         self._model_lister = model_lister
         self._provider_saver = provider_saver
@@ -240,6 +256,8 @@ class AgentTuiApp(App[None]):
             defer=self.call_after_refresh,
             changed=self._session_changed,
             exit_chat=self.exit,
+            persistence=persistence,
+            initial_history=tuple(initial_history),
         )
         self._exit_window_open = False
         self._exit_prompt_text = _EXIT_CONFIRM_TEXT
@@ -308,6 +326,12 @@ class AgentTuiApp(App[None]):
         )
         if self.current_thinking is not None:
             info += f"\n{self.current_thinking.label}"
+        persistence = self._persistence
+        if persistence is not None:
+            if persistence.persisted:
+                info += f"\nsession: {persistence.session_id} ({persistence.turn_count} turns)"
+            else:
+                info += f"\nsession: {persistence.session_id} (new, unsaved)"
         if self._writer.final_only:
             info += "\nview: final-only"
         if self._writer.tool_detail:
@@ -337,6 +361,15 @@ class AgentTuiApp(App[None]):
 
         title = f"snow-agent {__version__} · {self.header_text()}"
         self._writer.banner(title, str(self._workspace))
+        if self._initial_turns:
+            self._writer.replay_session(
+                self._current_session_id() or "",
+                self._initial_turns,
+                total_turns=self._total_turns,
+                model_id=self.current_entry.id,
+            )
+        for note in self._startup_notes:
+            self._writer.post_line(note, "note")
 
     def on_unmount(self) -> None:
         self._chat.shutdown()
@@ -646,15 +679,139 @@ class AgentTuiApp(App[None]):
         self.toggle_final_only()
 
     def _command_clear(self, _argument: str) -> None:
-        if self.turn_running or self.queued_messages:
-            self._writer.post_line(
-                "Stop the turn (ctrl+c) and recall queued messages (up) before /clear.", "note"
-            )
+        if self._session_switch_blocked("clear"):
             return
         self._input.set_draft("")
-        self._chat.clear_context()
+        self._start_fresh_session("conversation cleared · model context reset")
+
+    def _command_new(self, _argument: str) -> None:
+        """/new: fresh unsaved session; a saved previous session stays on disk."""
+        if self._session_switch_blocked("switch sessions"):
+            return
+        self._input.set_draft("")
+        self._start_fresh_session("new session · model context reset")
+
+    def _session_switch_blocked(self, action: str) -> bool:
+        if self.turn_running or self.queued_messages:
+            self._writer.post_line(
+                f"Stop the turn (ctrl+c) and recall queued messages (up)"
+                f" before you {action}.",
+                "note",
+            )
+            return True
+        return False
+
+    def _start_fresh_session(self, divider_text: str) -> None:
+        previous = None
+        persistence = self._persistence
+        if persistence is not None and persistence.persisted:
+            previous = persistence.session_id
+        self._chat.start_new_session()
         self._input.reset_recall()
-        self._writer.divider("conversation cleared · model context reset")
+        self._writer.divider(divider_text)
+        if previous:
+            self._writer.post_line(f"previous session {previous} kept on disk.", "note")
+        self._update_status_model()
+
+    # ---- saved sessions: listing and resume --------------------------------------
+
+    def _command_sessions(self, argument: str) -> None:
+        """/sessions [all]: the workspace's (or every workspace's) recent sessions."""
+        self._input.set_draft("")
+        from ...core.agent_sessions import agent_sessions_list
+
+        show_all = argument.strip().lower() == "all"
+        try:
+            result = agent_sessions_list(
+                cwd=None if show_all else str(self._workspace),
+                limit=SESSIONS_LISTING_LIMIT,
+            )
+        except SnowError as err:
+            self._writer.post_line(self._session_error_text(err, "/sessions"), "error")
+            return
+        sessions = result["sessions"]
+        if not sessions:
+            self._writer.post_line("No saved agent sessions yet.", "note")
+            return
+        self._writer.post_line(
+            format_sessions_listing(sessions, self._current_session_id(), show_cwd=show_all),
+            "note",
+        )
+
+    def _command_resume(self, argument: str) -> None:
+        """/resume [ID]: switch to a saved session (inline picker without ID)."""
+        if self._session_switch_blocked("switch sessions"):
+            return
+        self._input.set_draft("")
+        if argument.strip():
+            self._resume_session(argument.strip())
+            return
+        from ...core.agent_sessions import agent_sessions_list
+
+        try:
+            result = agent_sessions_list(cwd=str(self._workspace), limit=SESSIONS_LISTING_LIMIT)
+        except SnowError as err:
+            self._writer.post_line(self._session_error_text(err, "/resume"), "error")
+            return
+        sessions = result["sessions"]
+        if not sessions:
+            self._writer.post_line(
+                "No saved agent sessions in this workspace yet.", "note"
+            )
+            return
+        self.push_screen(
+            SessionPickerScreen(sessions, self._current_session_id(), self.cancel_exit_window),
+            self._session_picked,
+        )
+
+    def _session_picked(self, session_id: str | None) -> None:
+        self._input.focus()
+        if session_id:
+            self._resume_session(session_id)
+
+    def _resume_session(self, session_id: str) -> None:
+        persistence = self._persistence
+        if persistence is None:
+            self._writer.post_line("saved sessions are not available here.", "note")
+            return
+        try:
+            opened = persistence.resume_in_place(
+                session_id,
+                config=self._models_config(),
+                current_workspace=self._workspace,
+            )
+        except SnowError as err:
+            self._writer.post_line(self._session_error_text(err, "/resume"), "error")
+            return
+        self._chat.load_resumed_session(opened.entry, opened.thinking, opened.messages)
+        self._input.reset_recall()
+        self._writer.replay_session(
+            opened.session_id,
+            opened.turns,
+            total_turns=opened.total_turns,
+            model_id=opened.entry.id,
+        )
+        for note in opened.notes:
+            self._writer.post_line(note, "note")
+        self._update_status_model()
+
+    def _models_config(self) -> Any:
+        from ...core.agent_models import ModelsConfig
+
+        return ModelsConfig(
+            entries=self._entries,
+            default_id=self._default_model_id,
+            config_path=self._config_path,
+        )
+
+    def _current_session_id(self) -> str | None:
+        persistence = self._persistence
+        return persistence.session_id if persistence is not None else None
+
+    def _session_error_text(self, err: SnowError, command: str = "/sessions") -> str:
+        steps = " ".join(err.next_steps or ())
+        text = f"{command}: error[{err.code}]: {err.message}"
+        return f"{text}\n  next: {steps}" if steps else text
 
     # ---- submissions and modals ---------------------------------------------------
 

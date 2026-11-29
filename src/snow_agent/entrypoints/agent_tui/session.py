@@ -29,6 +29,24 @@ class TurnPresentation(Protocol):
     def finish_turn(self) -> None: ...
 
 
+def _call_factory(
+    factory: Callable[..., Any],
+    entry: Any,
+    tools: Any,
+    thinking: Any,
+    initial_history: tuple[Any, ...] = (),
+) -> Any:
+    """Invoke the injected session factory, passing history only when there is some.
+
+    Factories injected before persistence existed keep their
+    ``(entry, tools, thinking)`` shape; only restored sessions carry a
+    persisted conversation history.
+    """
+    if initial_history:
+        return factory(entry, tools, thinking, initial_history=initial_history)
+    return factory(entry, tools, thinking)
+
+
 class ChatSession:
     """Own model selection, model history, and which turn can modify them."""
 
@@ -44,12 +62,15 @@ class ChatSession:
         defer: Callable[[Callable[[], None]], object],
         changed: Callable[[], None],
         exit_chat: Callable[[], None],
+        persistence: Any = None,
+        initial_history: tuple[Any, ...] = (),
     ) -> None:
         self.entry = entry
         self.thinking = thinking
         self._tools = tools
         self._session_factory = session_factory
-        self.session = session_factory(entry, tools, thinking)
+        self._persistence = persistence
+        self.session = _call_factory(session_factory, entry, tools, thinking, initial_history)
         self._presentation = presentation
         self._start_worker = start_worker
         self._defer = defer
@@ -125,9 +146,35 @@ class ChatSession:
         self._exit_pending = True
         self._settled = None
         self._active = None
+        if self._persistence is not None:
+            self._persistence.close()
 
     def clear_context(self) -> None:
-        self.session = self._session_factory(self.entry, self._tools, self.thinking)
+        self.start_new_session()
+
+    def start_new_session(self) -> None:
+        """Replace the conversation with a fresh unsaved session (/new, /clear).
+
+        The persistence controller releases the old session's lock first and
+        records a fresh unsaved session id; whatever was already stored stays
+        on disk untouched.
+        """
+        if self._persistence is not None:
+            self._persistence.switch_to_new()
+        self.session = _call_factory(
+            self._session_factory, self.entry, self._tools, self.thinking
+        )
+        self.queue_paused = False
+
+    def load_resumed_session(
+        self, entry: ModelEntry, thinking: ThinkingChoice | None, history: tuple[Any, ...]
+    ) -> None:
+        """Adopt a resumed session: rebuild the loop with the loaded history."""
+        self.session = _call_factory(
+            self._session_factory, entry, self._tools, thinking, tuple(history)
+        )
+        self.entry = entry
+        self.thinking = thinking
         self.queue_paused = False
 
     def switch_model(self, entry: ModelEntry, thinking: ThinkingChoice | None) -> bool:
@@ -137,9 +184,16 @@ class ChatSession:
         if callable(switch):
             switch(entry, thinking=thinking)
         else:
-            self.session = self._session_factory(entry, self._tools, thinking)
+            self.session = _call_factory(self._session_factory, entry, self._tools, thinking)
         self.entry = entry
         self.thinking = thinking
+        if self._persistence is not None:
+            try:
+                self._persistence.sync_model(entry, thinking)
+            except SnowError as err:
+                self._post_error_line(
+                    f"session model sync failed [{err.code}]: {err.message}", err
+                )
         return True
 
     def _start_next(self) -> None:
@@ -182,6 +236,10 @@ class ChatSession:
                 async for event in self.session.run_turn(text, api_key):
                     if self._active is not ticket:
                         return
+                    if isinstance(event, TurnFinished):
+                        # Persist the finished turn before presenting it; a
+                        # failed save surfaces as an error line, never silent.
+                        self._persist_finished_turn(text, event)
                     await self._present(event, model)
             except Exception:  # noqa: BLE001 - the TUI must survive a broken turn
                 if self._active is ticket:
@@ -197,6 +255,39 @@ class ChatSession:
         finally:
             if self._active is ticket:
                 self._finish(ticket)
+
+    def _persist_finished_turn(self, text: str, event: TurnFinished) -> None:
+        """Commit one finished turn to the session store (never silently)."""
+        persistence = self._persistence
+        if persistence is None:
+            return
+        try:
+            persistence.commit_finished_turn(
+                self.session,
+                user_text=text,
+                reply=event.reply,
+                files=event.files,
+                entry=self.entry,
+                thinking=self.thinking,
+            )
+        except SnowError as err:
+            self._post_error_line(
+                f"session persist failed [{err.code}]: {err.message}", err
+            )
+        except Exception:  # noqa: BLE001 - a broken save must not kill the TUI
+            self._post_error_line(
+                "session persist failed: the finished turn could not be saved.",
+                None,
+            )
+
+    def _post_error_line(self, text: str, err: SnowError | None) -> None:
+        """Post an error line through the presentation when it supports it."""
+        post = getattr(self._presentation, "post_line", None)
+        if not callable(post):
+            return
+        steps = " ".join(err.next_steps or ()) if err is not None else ""
+        message = f"{text}  next: {steps}" if steps else text
+        post(message, "error")
 
     async def _present(
         self,

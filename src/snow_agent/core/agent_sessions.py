@@ -1,0 +1,533 @@
+"""Built-in agent session domain service: open, resume, persist, list.
+
+Coordinates the session store, the exclusive session locks and model
+resolution for every frontend. Sessions and delegated tasks are strictly
+separate domains: this module never touches ``tasks.sqlite3``, ``TaskStore``
+or any adapter, and all its errors use the ``session_*`` codes with
+wording that always says "session", never "task".
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .agent_models import ModelsConfig, ThinkingChoice, select_model, thinking_choices
+from .agent_session_codec import (
+    message_to_public_dict,
+    new_session_id,
+    thinking_to_public_dict,
+    validate_session_id,
+)
+from .agent_session_store import (
+    LoadedSession,
+    SessionLock,
+    SessionRecord,
+    SessionStore,
+    TurnRecord,
+)
+from .errors import SnowError
+from .model_messages import NeutralMessage, TextPart, neutral_user_message
+
+
+def _limit_value(raw: Any, *, low: int, high: int, flag: str) -> int | None:
+    """Validate one pagination bound; ``None`` keeps the command's default."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as err:
+        raise SnowError(
+            "invalid_option_value",
+            f"The {flag} value must be a number between {low} and {high},"
+            f" got {raw!r}.",
+            next_steps=(f"Pass {flag} as an integer between {low} and {high}.",),
+        ) from err
+    if not low <= value <= high:
+        raise SnowError(
+            "invalid_option_value",
+            f"The {flag} value must be between {low} and {high}, got {value}.",
+            next_steps=(f"Pass {flag} as an integer between {low} and {high}.",),
+        )
+    return value
+
+
+def session_to_public_dict(record: SessionRecord) -> dict[str, Any]:
+    """The JSON view of one session listing row."""
+    return {
+        "session_id": record.session_id,
+        "cwd": record.cwd,
+        "model_id": record.model_id,
+        "thinking": thinking_to_public_dict(record.thinking),
+        "title": record.title,
+        "summary": record.summary,
+        "turn_count": record.turn_count,
+        "message_count": record.message_count,
+        "created_at": record.created_at,
+        "updated_at": record.updated_at,
+        "active": record.active,
+    }
+
+
+def turn_to_public_dict(turn: TurnRecord) -> dict[str, Any]:
+    """The JSON view of one stored turn."""
+    return {
+        "turn_no": turn.turn_no,
+        "model_id": turn.model_id,
+        "thinking": thinking_to_public_dict(turn.thinking),
+        "user_preview": turn.user_preview,
+        "reply_preview": turn.reply_preview,
+        "tool_call_count": turn.tool_call_count,
+        "files": [dict(item) for item in turn.files],
+        "created_at": turn.created_at,
+    }
+
+
+def _not_found(session_id: str) -> SnowError:
+    return SnowError(
+        "session_not_found",
+        f"Built-in agent session {session_id} does not exist.",
+        next_steps=(
+            "Run 'snow-agent agent sessions list' to see saved sessions.",
+        ),
+        details={"session_id": session_id},
+    )
+
+
+# ---- CLI-facing operations --------------------------------------------------------
+
+
+def agent_sessions_list(
+    *, cwd: str | None = None, limit: Any = 20, cursor: str | None = None
+) -> dict[str, Any]:
+    """One page of saved built-in agent sessions (offline, read-only)."""
+    page_size = _limit_value(limit, low=1, high=100, flag="--limit")
+    store = SessionStore()
+    result = store.list_sessions(cwd=cwd, limit=page_size or 20, cursor=cursor)
+    return {
+        "sessions": [session_to_public_dict(item) for item in result["sessions"]],
+        "pagination": result["pagination"],
+    }
+
+
+def agent_sessions_show(
+    session_id: str,
+    *,
+    include_messages: bool = False,
+    limit: Any = None,
+) -> dict[str, Any]:
+    """One session's stored turns (and optionally its neutral messages)."""
+    validate_session_id(session_id)
+    page = _limit_value(limit, low=1, high=500, flag="--limit")
+    store = SessionStore()
+    result = store.show_session(
+        session_id, include_messages=include_messages, limit=page
+    )
+    payload: dict[str, Any] = {
+        "session": session_to_public_dict(result["session"]),
+        "turns": [turn_to_public_dict(turn) for turn in result["turns"]],
+    }
+    if include_messages:
+        payload["messages"] = [
+            {
+                "msg_index": item["msg_index"],
+                "turn_no": item["turn_no"],
+                "role": item["role"],
+                "parts": item["parts"],
+                "created_at": item["created_at"],
+            }
+            for item in result["messages"]
+        ]
+    return payload
+
+
+def agent_sessions_delete(session_id: str) -> dict[str, Any]:
+    """Delete one saved session under its exclusive lock."""
+    validate_session_id(session_id)
+    return SessionStore().delete_session(session_id)
+
+
+# ---- open / resume coordination -----------------------------------------------------
+
+
+@dataclass(frozen=True)
+class OpenedSession:
+    """Everything a frontend needs to run inside one open session."""
+
+    store: SessionStore
+    controller: SessionPersistenceController
+    session_id: str
+    cwd: str
+    entry: Any
+    thinking: ThinkingChoice | None
+    persisted: bool
+    resumed: bool
+    messages: tuple[NeutralMessage, ...]
+    turns: tuple[TurnRecord, ...]
+    total_turns: int
+    model_fallback_from: str | None = None
+    notes: tuple[str, ...] = field(default=())
+
+
+def _validated_thinking(entry: Any, thinking: ThinkingChoice | None) -> ThinkingChoice | None:
+    """Keep a restored thinking choice only when the model still offers it."""
+    if thinking is None:
+        return None
+    if any(choice == thinking for choice in thinking_choices(entry)):
+        return thinking
+    return None
+
+
+def _resolve_entry(
+    config: ModelsConfig, model_id: str | None, meta: SessionRecord
+) -> tuple[Any, ThinkingChoice | None, str | None]:
+    """Model + thinking for a resumed session, with the documented fallbacks."""
+    if model_id:
+        entry = select_model(config, model_id)
+        thinking = meta.thinking if entry.id == meta.model_id else None
+        return entry, _validated_thinking(entry, thinking), None
+    entry = next((item for item in config.entries if item.id == meta.model_id), None)
+    if entry is not None:
+        return entry, _validated_thinking(entry, meta.thinking), None
+    # The session's model is gone from models.yaml: fall back to the current
+    # default and tell the user the history kept its model context.
+    fallback_entry = select_model(config, None)
+    return fallback_entry, None, meta.model_id
+
+
+def _cwd_mismatch(session_id: str, bound: str, requested: str) -> SnowError:
+    return SnowError(
+        "session_cwd_mismatch",
+        f"Built-in agent session {session_id} is bound to workspace {bound}.",
+        next_steps=(
+            f"Omit --cwd to open the session in {bound!r}, or run"
+            f" 'snow-agent agent chat --session {session_id}'.",
+            "Omit --session to start a new session in the current workspace.",
+        ),
+        details={"session_id": session_id, "bound_cwd": bound, "requested_cwd": requested},
+    )
+
+
+def open_or_resume_session(
+    *,
+    config: ModelsConfig,
+    model_id: str | None,
+    cwd: str | None,
+    session_id: str | None,
+    continue_latest: bool,
+    mode: str,
+    store: SessionStore | None = None,
+) -> OpenedSession:
+    """Resolve --session / --continue into one locked, loaded session context.
+
+    New sessions stay entirely in memory (no store row, no lock file) until
+    their first finished turn commits; resumed sessions take the exclusive
+    lock before any history is read and release it again on every failure
+    path.
+    """
+    if session_id and continue_latest:
+        raise SnowError(
+            "invalid_arguments",
+            "Specify at most one of --continue or --session.",
+            next_steps=(
+                "Use --continue for the workspace's latest session, or"
+                " --session ID for one specific session.",
+            ),
+        )
+    effective_store = store if store is not None else SessionStore()
+    fallback: str | None = None
+    if session_id:
+        validate_session_id(session_id)
+        meta = effective_store.get_session_meta(session_id)
+        if meta is None:
+            raise _not_found(session_id)
+        if cwd is not None:
+            requested = str(Path(cwd).resolve())
+            if requested != str(Path(meta.cwd).resolve()):
+                raise _cwd_mismatch(session_id, meta.cwd, requested)
+            workspace = Path(requested)
+        else:
+            workspace = Path(meta.cwd)
+            if not workspace.is_dir():
+                raise SnowError(
+                    "invalid_workspace",
+                    f"The session's workspace {meta.cwd} no longer exists on"
+                    " disk.",
+                    next_steps=(
+                        "Recreate the directory, or run"
+                        " 'snow-agent agent sessions list' to pick another"
+                        " session.",
+                    ),
+                    details={"session_id": session_id, "cwd": meta.cwd},
+                )
+        entry, thinking, fallback = _resolve_entry(config, model_id, meta)
+    elif continue_latest:
+        workspace = (
+            Path(cwd) if cwd is not None else Path(os.getcwd())
+        ).resolve()
+        meta = effective_store.latest_session_for_cwd(str(workspace))
+        if meta is None:
+            raise SnowError(
+                "session_not_found",
+                f"No saved agent session found for workspace {workspace}.",
+                next_steps=(
+                    "Start a new session without --continue.",
+                    "Run 'snow-agent agent sessions list' to see sessions in"
+                    " other workspaces.",
+                ),
+                details={"cwd": str(workspace)},
+            )
+        session_id = meta.session_id
+        entry, thinking, fallback = _resolve_entry(config, model_id, meta)
+    else:
+        entry = select_model(config, model_id)
+        workspace = (
+            Path(cwd) if cwd is not None else Path(os.getcwd())
+        ).resolve()
+        if not workspace.is_dir():
+            raise SnowError(
+                "invalid_workspace",
+                f"Workspace root {workspace} is not an existing directory.",
+                next_steps=("Point the agent at an existing workspace directory.",),
+            )
+        session_id = new_session_id()
+        meta = None
+        thinking = None
+
+    lock: SessionLock | None = None
+    loaded: LoadedSession | None = None
+    turns: tuple[TurnRecord, ...] = ()
+    if meta is not None:
+        lock = SessionLock(session_id, base_dir=effective_store.base_dir)
+        try:
+            lock.acquire(mode=mode)
+            loaded = effective_store.load_session(session_id)
+            turns = effective_store.show_session(session_id)["turns"]
+        except BaseException:
+            lock.release()
+            raise
+    controller = SessionPersistenceController(
+        store=effective_store,
+        session_id=session_id,
+        cwd=str(workspace),
+        entry=entry,
+        thinking=thinking,
+        lock=lock,
+        persisted=meta is not None,
+        mode=mode,
+        loaded=loaded,
+        model_fallback_from=fallback,
+    )
+    notes: tuple[str, ...] = ()
+    if fallback:
+        notes = (
+            f"model '{fallback}' is no longer configured; using"
+            f" '{entry.id}' (history preserved).",
+        )
+    return OpenedSession(
+        store=effective_store,
+        controller=controller,
+        session_id=session_id,
+        cwd=str(workspace),
+        entry=entry,
+        thinking=thinking,
+        persisted=meta is not None,
+        resumed=meta is not None,
+        messages=loaded.messages if loaded is not None else (),
+        turns=turns,
+        total_turns=loaded.turn_count if loaded is not None else 0,
+        model_fallback_from=fallback,
+        notes=notes,
+    )
+
+
+class SessionPersistenceController:
+    """One open session's persistence lifecycle: lock, commits, switches.
+
+    The controller owns the exclusive lock for the session it fronts. A new
+    session takes its lock lazily at the first finished turn; switching to a
+    fresh session (``/new`` and ``/clear``) releases the old lock and leaves
+    the stored session untouched on disk.
+    """
+
+    def __init__(
+        self,
+        *,
+        store: SessionStore,
+        session_id: str,
+        cwd: str,
+        entry: Any,
+        thinking: ThinkingChoice | None,
+        lock: SessionLock | None,
+        persisted: bool,
+        mode: str,
+        loaded: LoadedSession | None = None,
+        model_fallback_from: str | None = None,
+    ) -> None:
+        self.store = store
+        self.session_id = session_id
+        self.cwd = cwd
+        self.entry = entry
+        self.thinking = thinking
+        self.lock = lock
+        self.persisted = persisted
+        self.mode = mode
+        self.turn_count = loaded.turn_count if loaded is not None else 0
+        self.model_fallback_from = model_fallback_from
+        self._persisted_count = len(loaded.messages) if loaded is not None else 0
+        self._closed = False
+
+    # ---- per-turn persistence ------------------------------------------------------
+
+    def commit_finished_turn(
+        self,
+        session: Any,
+        *,
+        user_text: str,
+        reply: str,
+        files: Any = (),
+        entry: Any | None = None,
+        thinking: ThinkingChoice | None = None,
+    ) -> dict[str, Any]:
+        """Persist one finished turn's delta; only complete turns call this.
+
+        The delta is the conversation history past everything already
+        persisted; sessions without a ``conversation_history`` view (test
+        doubles) fall back to the minimal user / final-answer pair.
+        """
+        use_entry = entry if entry is not None else self.entry
+        use_thinking = thinking if thinking is not None else self.thinking
+        history = getattr(session, "conversation_history", None)
+        if history is None:
+            delta = (
+                neutral_user_message(user_text),
+                NeutralMessage("assistant", (TextPart(reply or ""),)),
+            )
+        else:
+            delta = tuple(history[self._persisted_count :])
+            if len(delta) < 2:
+                raise SnowError(
+                    "session_corrupt",
+                    "The finished turn's conversation delta is incomplete.",
+                    next_steps=("Retry the task; if it persists, start a new session.",),
+                    details={"session_id": self.session_id},
+                )
+        if not self.persisted:
+            self.lock = SessionLock(
+                self.session_id, base_dir=self.store.base_dir
+            ).acquire(mode=self.mode)
+        files_payload = [
+            {"path": item.path, "change": item.change}
+            if not isinstance(item, dict)
+            else dict(item)
+            for item in (files or ())
+        ]
+        result = self.store.commit_turn(
+            session_id=self.session_id,
+            cwd=self.cwd,
+            model_id=use_entry.id,
+            thinking=use_thinking,
+            user_text=user_text,
+            reply=reply,
+            files=files_payload,
+            delta_messages=delta,
+        )
+        self.persisted = True
+        if history is not None:
+            self._persisted_count = len(history)
+        self.turn_count = result["turn_count"]
+        return result
+
+    def sync_model(self, entry: Any, thinking: ThinkingChoice | None) -> None:
+        """Persist a model / thinking switch for an already stored session."""
+        self.entry = entry
+        self.thinking = thinking
+        if self.persisted:
+            self.store.update_session_model(self.session_id, entry.id, thinking)
+
+    # ---- session switches ------------------------------------------------------------
+
+    def switch_to_new(self) -> None:
+        """Drop to a fresh unsaved session; the old one stays on disk."""
+        self._release_lock()
+        self.session_id = new_session_id()
+        self.persisted = False
+        self.turn_count = 0
+        self._persisted_count = 0
+        self.model_fallback_from = None
+
+    def resume_in_place(
+        self,
+        target_session_id: str,
+        *,
+        config: ModelsConfig,
+        current_workspace: str | Path,
+    ) -> OpenedSession:
+        """Switch the controller to another stored session (TUI ``/resume``).
+
+        The target is validated, locked and loaded first; only then is the
+        old lock released, so a failed resume leaves the current session and
+        its lock exactly as they were.
+        """
+        if target_session_id == self.session_id and self.persisted:
+            return self._reopened_view()
+        opened = open_or_resume_session(
+            config=config,
+            model_id=None,
+            cwd=str(Path(current_workspace).resolve()),
+            session_id=target_session_id,
+            continue_latest=False,
+            mode=self.mode,
+            store=self.store,
+        )
+        previous_lock = self.lock
+        self.lock = opened.controller.lock
+        self.session_id = opened.controller.session_id
+        self.persisted = True
+        self.turn_count = opened.controller.turn_count
+        self._persisted_count = len(opened.messages)
+        self.entry = opened.entry
+        self.thinking = opened.thinking
+        self.model_fallback_from = opened.model_fallback_from
+        if previous_lock is not None:
+            previous_lock.release()
+        return opened
+
+    def _reopened_view(self) -> OpenedSession:
+        """A fresh read of the session this controller already holds."""
+        loaded = self.store.load_session(self.session_id)
+        turns = self.store.show_session(self.session_id)["turns"]
+        return OpenedSession(
+            store=self.store,
+            controller=self,
+            session_id=self.session_id,
+            cwd=self.cwd,
+            entry=self.entry,
+            thinking=self.thinking,
+            persisted=True,
+            resumed=True,
+            messages=loaded.messages,
+            turns=turns,
+            total_turns=loaded.turn_count,
+            model_fallback_from=None,
+            notes=(),
+        )
+
+    def close(self) -> None:
+        """Release the session lock; safe to call more than once."""
+        if self._closed:
+            return
+        self._closed = True
+        self._release_lock()
+
+    def _release_lock(self) -> None:
+        if self.lock is not None:
+            self.lock.release()
+            self.lock = None
+
+
+def message_public_parts(msg: NeutralMessage) -> list[dict[str, Any]]:
+    """The canonical part list of one neutral message, for JSON output."""
+    return message_to_public_dict(msg)["parts"]

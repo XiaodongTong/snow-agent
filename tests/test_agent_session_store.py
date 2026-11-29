@@ -1,0 +1,704 @@
+"""Unit tests for the built-in agent session codec, store and locks.
+
+Covers the lossless NeutralPart / ThinkingChoice round trips (including the
+adapter wire-encoding equality after a restore), corruption and
+version-guard behaviour, per-turn atomicity with zero pollution on failed
+turns, the exclusive cross-process flock semantics (holder metadata,
+SIGKILL recovery, delete safety), strict task/session object isolation and
+keyset pagination stability.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from snow_agent.core.agent_models import ModelEntry, ThinkingChoice
+from snow_agent.core.agent_session_codec import (
+    MAX_PREVIEW_CHARS,
+    PAYLOAD_VERSION,
+    count_tool_calls,
+    derive_session_summary,
+    derive_session_title,
+    derive_turn_preview,
+    deserialize_message,
+    deserialize_thinking,
+    new_session_id,
+    serialize_message,
+    serialize_thinking,
+    validate_session_id,
+)
+from snow_agent.core.agent_session_schema import (
+    SESSION_SCHEMA_VERSION,
+    initialize_session_schema,
+    read_schema_version,
+)
+from snow_agent.core.agent_session_store import (
+    DB_FILENAME,
+    LOCK_DIRNAME,
+    SessionLock,
+    SessionStore,
+    is_session_locked,
+)
+from snow_agent.core.errors import SnowError
+from snow_agent.core.model_messages import (
+    NeutralMessage,
+    OpaqueReasoningPart,
+    RedactedThinkingPart,
+    TextPart,
+    ThinkingPart,
+    ToolCallPart,
+    ToolResultPart,
+)
+
+
+@pytest.fixture
+def config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(tmp_path / "config"))
+    return tmp_path / "config"
+
+
+def _entry(protocol: str) -> ModelEntry:
+    key = Path(os.environ["SNOW_AGENT_CONFIG_DIR"]) / "k.env"
+    key.parent.mkdir(parents=True, exist_ok=True)
+    key.write_text("test-key\n", encoding="utf-8")
+    return ModelEntry(
+        id=f"prov/{protocol}-model",
+        provider="prov",
+        protocol=protocol,
+        base_url="https://api.example.com/v1",
+        model=f"{protocol}-model",
+        api_key_path=key,
+    )
+
+
+def _pair(user: str, reply: str) -> list[NeutralMessage]:
+    return [
+        NeutralMessage("user", (TextPart(text=user),)),
+        NeutralMessage("assistant", (TextPart(text=reply),)),
+    ]
+
+
+def _rich_history() -> list[NeutralMessage]:
+    """One turn exercising every part kind, including invalid tool JSON."""
+    return [
+        NeutralMessage("user", (TextPart(text="重构登录重试逻辑\n第二行"),)),
+        NeutralMessage(
+            "assistant",
+            (
+                ThinkingPart(
+                    thinking="step-by-step reasoning\nwith newlines",
+                    signature="EqOBCkYICxgCKkA-sig",
+                ),
+                RedactedThinkingPart(data="Ep0BCk-encrypted"),
+                OpaqueReasoningPart(
+                    data={"type": "custom_reasoning", "payload": {"deep": [1, 2]}},
+                    protocol="anthropic",
+                ),
+                TextPart(text="Let me inspect that file."),
+                ToolCallPart(
+                    call_id="toolu_01ABC",
+                    name="Read",
+                    arguments={"path": "README.md"},
+                    raw_args='{"path": "README.md"}',
+                ),
+                ToolCallPart(
+                    call_id="toolu_02BAD",
+                    name="Write",
+                    arguments=None,
+                    raw_args='{"path": "a.md", content:',
+                ),
+            ),
+        ),
+        NeutralMessage(
+            "tool",
+            (ToolResultPart(call_id="toolu_01ABC", name="Read", content='{"ok": true}'),),
+        ),
+        NeutralMessage(
+            "tool",
+            (ToolResultPart(call_id="toolu_02BAD", name="Write", content='{"ok": false}'),),
+        ),
+        NeutralMessage("assistant", (TextPart(text="最终回答 ✓ preserved"),)),
+    ]
+
+
+# ---- codec: lossless round trips ---------------------------------------------------
+
+
+def test_message_round_trip_is_lossless_for_every_part() -> None:
+    for msg in _rich_history():
+        raw = serialize_message(msg)
+        doc = json.loads(raw)
+        assert doc["v"] == PAYLOAD_VERSION
+        assert deserialize_message(raw) == msg
+
+
+def test_round_trip_without_signature_and_empty_parts_keeps_identity() -> None:
+    msg = NeutralMessage(
+        "assistant", (ThinkingPart(thinking="plain thinking", signature=None),)
+    )
+    assert deserialize_message(serialize_message(msg)) == msg
+    empty = NeutralMessage("assistant", ())
+    assert deserialize_message(serialize_message(empty)) == empty
+
+
+@pytest.mark.parametrize(
+    "choice",
+    [
+        ThinkingChoice(label="thinking: high", kind="effort", effort="high"),
+        ThinkingChoice(label="thinking: on", kind="toggle", enabled=True),
+        ThinkingChoice(label="thinking: 8192", kind="budget", budget_tokens=8192),
+    ],
+)
+def test_thinking_round_trip_covers_every_kind(choice: ThinkingChoice) -> None:
+    raw = serialize_thinking(choice)
+    assert json.loads(raw)["v"] == PAYLOAD_VERSION
+    assert deserialize_thinking(raw) == choice
+
+
+def test_adapter_wire_encoding_matches_after_restore(config_dir: Path) -> None:
+    """A restored history encodes to the exact wire messages of the live one."""
+    from snow_agent.core.model_adapter import build_adapter
+
+    history = _rich_history()
+    for protocol in ("anthropic", "openai"):
+        adapter = build_adapter(_entry(protocol))
+        restored = [
+            deserialize_message(serialize_message(msg))
+            for msg in history
+        ]
+        assert adapter.encode_history(restored) == adapter.encode_history(history)
+
+
+def test_session_id_format_and_validation() -> None:
+    sid = new_session_id()
+    assert validate_session_id(sid) == sid
+    assert len(sid) == 18 and sid.startswith("s-")
+    for bad in ("../escape", "t-0123456789abcdef", "s-UPPER", "", "s-短", None, 123):
+        with pytest.raises(SnowError) as err:
+            validate_session_id(bad)
+        assert err.value.code == "session_not_found"
+
+
+def test_derived_metadata_and_tool_count() -> None:
+    assert derive_session_title("  a  b\nsecond ") == "a b"
+    long = "字" * 100
+    assert len(derive_session_title(long)) == 80
+    assert derive_session_title(long).endswith("…")
+    assert derive_session_summary("", [{"path": "a", "change": "created"}]) == "<1> file(s) changed"
+    assert derive_session_summary("", []) == "(empty reply)"
+    assert derive_session_summary("reply text", []) == "reply text"
+    assert len(derive_turn_preview("x" * 500)) == MAX_PREVIEW_CHARS
+    assert count_tool_calls(_rich_history()) == 2
+
+
+# ---- corruption and version guards --------------------------------------------------
+
+
+def test_deserialize_rejects_damaged_documents(config_dir: Path) -> None:
+    bad_docs = [
+        "not json at all",
+        json.dumps([1, 2]),
+        json.dumps({"v": 1, "role": "system", "parts": []}),
+        json.dumps({"v": 1, "role": "user", "parts": {}}),
+        json.dumps({"v": 1, "role": "user", "parts": [{"type": "text"}]}),
+        json.dumps({"v": 1, "role": "user", "parts": [{"type": "unknown"}]}),
+        json.dumps(
+            {"v": 1, "role": "tool", "parts": [{"type": "tool_result", "call_id": "c"}]}
+        ),
+        json.dumps(
+            {
+                "v": 1,
+                "role": "assistant",
+                "parts": [
+                    {
+                        "type": "tool_call",
+                        "call_id": "c",
+                        "name": "n",
+                        "arguments": 3,
+                        "raw_args": "{}",
+                    }
+                ],
+            }
+        ),
+        json.dumps(
+            {
+                "v": 1,
+                "role": "assistant",
+                "parts": [{"type": "tool_call", "call_id": "c", "name": "n"}],
+            }
+        ),
+    ]
+    for doc in bad_docs:
+        with pytest.raises(SnowError) as err:
+            deserialize_message(doc)
+        assert err.value.code == "session_corrupt"
+
+
+def test_higher_versions_are_refused_without_touching_the_file(config_dir: Path) -> None:
+    store = SessionStore()
+    store.commit_turn(
+        session_id="s-" + "1" * 16,
+        cwd="/tmp/ws",
+        model_id="m",
+        thinking=None,
+        user_text="q",
+        reply="r",
+        files=[],
+        delta_messages=_pair("q", "r"),
+    )
+    db = store.db_path
+    before = db.read_bytes()
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE meta SET value='99' WHERE key='schema_version'")
+    with pytest.raises(SnowError) as err:
+        store.list_sessions()
+    assert err.value.code == "session_store_version_too_new"
+    with pytest.raises(SnowError) as err:
+        store.load_session("s-" + "1" * 16)
+    assert err.value.code == "session_store_version_too_new"
+    assert db.read_bytes() == before
+
+    with sqlite3.connect(db) as conn:
+        row = conn.execute(
+            "SELECT payload_json FROM session_messages LIMIT 1"
+        ).fetchone()
+    payload = json.loads(row[0])
+    payload["v"] = 2
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE meta SET value='1' WHERE key='schema_version'")
+        conn.execute("UPDATE session_messages SET payload_json=?", (json.dumps(payload),))
+    with pytest.raises(SnowError) as err:
+        store.load_session("s-" + "1" * 16)
+    assert err.value.code == "session_store_version_too_new"
+
+
+def test_schema_module_reads_version_and_refuses_higher(config_dir: Path) -> None:
+    store = SessionStore()
+    store.init()
+    with store.connect() as conn:
+        assert read_schema_version(conn) == SESSION_SCHEMA_VERSION
+        conn.execute("DROP TABLE session_messages")
+    # initialize is idempotent and repairs a partially damaged new store.
+    with store.connect() as conn:
+        initialize_session_schema(conn, store.db_path)
+        assert read_schema_version(conn) == SESSION_SCHEMA_VERSION
+
+
+# ---- atomicity and zero pollution ------------------------------------------------------
+
+
+def test_commit_turn_is_atomic_and_counts_match(config_dir: Path) -> None:
+    store = SessionStore()
+    sid = "s-" + "2" * 16
+    store.commit_turn(
+        session_id=sid,
+        cwd="/tmp/ws",
+        model_id="m1",
+        thinking=None,
+        user_text="first question",
+        reply="first reply",
+        files=[{"path": "a.py", "change": "created"}],
+        delta_messages=_pair("first question", "first reply"),
+    )
+    # A second commit keeps the title (set once) and appends the delta.
+    store.commit_turn(
+        session_id=sid,
+        cwd="/tmp/ws",
+        model_id="m2",
+        thinking=None,
+        user_text="second question",
+        reply="second reply",
+        files=[],
+        delta_messages=_pair("second question", "second reply"),
+    )
+    meta = store.get_session_meta(sid)
+    assert (meta.turn_count, meta.message_count) == (2, 4)
+    assert meta.title == "first question"
+    assert meta.summary == "second reply"
+    assert meta.model_id == "m2"
+    loaded = store.load_session(sid)
+    assert [m.parts[0].text for m in loaded.messages] == [
+        "first question",
+        "first reply",
+        "second question",
+        "second reply",
+    ]
+
+
+def test_degenerate_delta_is_refused_and_leaves_no_rows(config_dir: Path) -> None:
+    store = SessionStore()
+    sid = "s-" + "3" * 16
+    with pytest.raises(SnowError) as err:
+        store.commit_turn(
+            session_id=sid,
+            cwd="/tmp/ws",
+            model_id="m",
+            thinking=None,
+            user_text="q",
+            reply="r",
+            files=[],
+            delta_messages=_pair("q", "r")[:1],
+        )
+    assert err.value.code == "session_corrupt"
+    assert store.get_session_meta(sid) is None
+
+
+def test_commit_rollback_on_injected_failure_leaves_previous_turn(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SessionStore()
+    sid = "s-" + "4" * 16
+    store.commit_turn(
+        session_id=sid,
+        cwd="/tmp/ws",
+        model_id="m",
+        thinking=None,
+        user_text="q1",
+        reply="r1",
+        files=[],
+        delta_messages=_pair("q1", "r1"),
+    )
+    # Corrupt the codec seam mid-transaction: the store must roll back whole.
+    from snow_agent.core import agent_session_store as store_module
+
+    real_serialize = store_module.serialize_message
+
+    def broken(msg):
+        if msg.role == "assistant":
+            raise sqlite3.OperationalError("injected disk failure")
+        return real_serialize(msg)
+
+    monkeypatch.setattr(store_module, "serialize_message", broken)
+    with pytest.raises(SnowError) as err:
+        store.commit_turn(
+            session_id=sid,
+            cwd="/tmp/ws",
+            model_id="m",
+            thinking=None,
+            user_text="q2",
+            reply="r2",
+            files=[],
+            delta_messages=_pair("q2", "r2"),
+        )
+    assert err.value.code == "session_persist_failed"
+    meta = store.get_session_meta(sid)
+    assert meta.turn_count == 1
+    loaded = store.load_session(sid)
+    assert [m.parts[0].text for m in loaded.messages] == ["q1", "r1"]
+
+
+def test_new_session_writes_nothing_until_a_finished_turn(config_dir: Path) -> None:
+    store = SessionStore()
+    sid = new_session_id()
+    # No commit call: no database file and no lock file for this session.
+    assert store.get_session_meta(sid) is None
+    assert not (config_dir / DB_FILENAME).exists()
+    assert not (config_dir / LOCK_DIRNAME / f"{sid}.lock").exists()
+
+
+def test_controller_skips_cancelled_turns_and_commits_finished_ones(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancelled turn writes nothing; a finished one commits minus the primer."""
+    import asyncio
+
+    from snow_agent.core import agent_loop as loop_module
+    from snow_agent.core.agent_loop import AgentSession
+    from snow_agent.core.agent_sessions import SessionPersistenceController
+    from snow_agent.core.agent_tools import WorkspaceTools
+    from snow_agent.core.model_adapter import (
+        AssistantDone,
+        StreamDone,
+    )
+    from snow_agent.core.model_adapter import TextDelta as AdapterTextDelta
+
+    class CancelAfterFirstChunk:
+        def __init__(self, entry):
+            self.entry = entry
+
+        async def stream(self, history, tools, api_key, *, thinking=None):
+            yield AdapterTextDelta("partial ")
+            await asyncio.sleep(5)
+            yield AssistantDone({"role": "assistant", "content": "never"})
+
+    class FinishImmediately:
+        def __init__(self, entry):
+            self.entry = entry
+
+        async def stream(self, history, tools, api_key, *, thinking=None):
+            yield AssistantDone({"role": "assistant", "content": "final answer"})
+            yield StreamDone()
+
+    store = SessionStore()
+    workspace = config_dir.parent / "ws"
+    workspace.mkdir()
+    controller = SessionPersistenceController(
+        store=store,
+        session_id=new_session_id(),
+        cwd=str(workspace),
+        entry=_entry("openai"),
+        thinking=None,
+        lock=None,
+        persisted=False,
+        mode="run",
+    )
+    tools = WorkspaceTools(workspace)
+
+    monkeypatch.setattr(loop_module, "build_adapter", CancelAfterFirstChunk)
+    session = AgentSession(_entry("openai"), tools, primer="PRIMER-TEXT")
+
+    async def run_and_cancel():
+        consumed = []
+        agen = session.run_turn("hello world", "key")
+        async for event in agen:
+            consumed.append(type(event).__name__)
+            if len(consumed) == 1:
+                session.cancel()
+        return consumed
+
+    # A cancelled turn: the history is restored, the controller writes nothing.
+    assert "TurnCancelled" in asyncio.run(run_and_cancel())
+    assert not controller.persisted
+    assert controller.store.get_session_meta(controller.session_id) is None
+
+    # A finished turn commits the delta minus the primer.
+    monkeypatch.setattr(loop_module, "build_adapter", FinishImmediately)
+    session2 = AgentSession(_entry("openai"), tools, primer="PRIMER-TEXT")
+
+    async def run_finished():
+        async for _event in session2.run_turn("hello world", "key"):
+            pass
+
+    asyncio.run(run_finished())
+    result = controller.commit_finished_turn(
+        session2,
+        user_text="hello world",
+        reply="final answer",
+        files=[],
+        entry=session2.entry,
+        thinking=None,
+    )
+    assert result["turn_no"] == 1
+    assert controller.persisted
+    stored = controller.store.load_session(controller.session_id)
+    texts = [part.text for msg in stored.messages for part in msg.parts]
+    assert "PRIMER-TEXT" not in texts  # the primer is never persisted
+    assert texts == ["hello world", "final answer"]
+    controller.close()
+    assert controller.lock is None
+
+
+def test_restored_session_does_not_duplicate_the_primer(config_dir: Path) -> None:
+    from snow_agent.core.agent_loop import AgentSession
+    from snow_agent.core.agent_tools import WorkspaceTools
+
+    workspace = config_dir.parent / "ws"
+    workspace.mkdir()
+    tools = WorkspaceTools(workspace)
+    history = _pair("earlier question", "earlier reply")
+    session = AgentSession(
+        _entry("openai"), tools, primer="FRESH-PRIMER", initial_history=history
+    )
+    assert session.primer_count == 1
+    texts = [part.text for msg in session.conversation_history for part in msg.parts]
+    assert texts == ["earlier question", "earlier reply"]
+    assert "FRESH-PRIMER" not in texts
+    assert session.history_len == 3  # primer + two restored messages
+    assert [part.text for part in session.history[0].parts] == ["FRESH-PRIMER"]
+
+
+# ---- exclusive locks -------------------------------------------------------------------
+
+
+def test_lock_reentry_and_holder_metadata(config_dir: Path) -> None:
+    sid = "s-" + "5" * 16
+    lock = SessionLock(sid)
+    lock.acquire(mode="chat")
+    try:
+        assert is_session_locked(sid)
+        with pytest.raises(SnowError) as err:
+            SessionLock(sid).acquire(mode="run")
+        assert err.value.code == "session_in_use"
+        holder = json.loads(lock.path.read_text(encoding="utf-8"))
+        assert holder["pid"] == os.getpid()
+        assert holder["mode"] == "chat"
+        assert holder["started_at"]
+    finally:
+        lock.release()
+    assert not is_session_locked(sid)
+
+
+def test_cross_process_lock_conflict_and_sigkill_recovery(config_dir: Path) -> None:
+    store = SessionStore()
+    sid = "s-" + "6" * 16
+    store.commit_turn(
+        session_id=sid,
+        cwd="/tmp/ws",
+        model_id="m",
+        thinking=None,
+        user_text="q",
+        reply="r",
+        files=[],
+        delta_messages=_pair("q", "r"),
+    )
+    holder = textwrap.dedent(
+        f"""
+        import fcntl, os, sys, time
+        fd = os.open({str(store.lock_dir / (sid + '.lock'))!r}, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.write(fd, ('{{"pid": %d, "mode": "chat"}}' % os.getpid()).encode())
+        sys.stderr.write("held\\n"); sys.stderr.flush()
+        time.sleep(60)
+        """
+    )
+    proc = subprocess.Popen([sys.executable, "-c", holder], stderr=subprocess.PIPE)
+    try:
+        proc.stderr.readline()
+        with pytest.raises(SnowError) as err:
+            SessionLock(sid).acquire(mode="run")
+        assert err.value.code == "session_in_use"
+        assert err.value.details["holder_pid"] == proc.pid
+        assert err.value.details["holder_mode"] == "chat"
+        # A held session refuses deletion and surfaces in listings as active.
+        with pytest.raises(SnowError) as err:
+            store.delete_session(sid)
+        assert err.value.code == "session_in_use"
+        assert store.list_sessions()["sessions"][0].active is True
+    finally:
+        proc.kill()
+        proc.wait()
+    # The kernel dropped the lock with the killed process: immediate recovery.
+    acquired = SessionLock(sid).acquire(mode="run")
+    acquired.release()
+    assert store.delete_session(sid)["deleted"] is True
+    assert not any(store.lock_dir.iterdir())
+
+
+def test_delete_removes_the_lock_file_and_all_rows(config_dir: Path) -> None:
+    store = SessionStore()
+    sid = "s-" + "7" * 16
+    store.commit_turn(
+        session_id=sid,
+        cwd="/tmp/ws",
+        model_id="m",
+        thinking=None,
+        user_text="q",
+        reply="r",
+        files=[],
+        delta_messages=_pair("q", "r"),
+    )
+    assert store.delete_session(sid)["deleted"] is True
+    assert store.get_session_meta(sid) is None
+    assert not (store.lock_dir / f"{sid}.lock").exists()
+    with pytest.raises(SnowError) as err:
+        store.delete_session(sid)
+    assert err.value.code == "session_not_found"
+
+
+# ---- object isolation: sessions vs delegated tasks -------------------------------------
+
+
+def test_session_store_and_task_store_are_fully_isolated(config_dir: Path) -> None:
+    from snow_agent.core.task_store import TaskStore
+
+    sid = "s-" + "8" * 16
+    store = SessionStore()
+    store.commit_turn(
+        session_id=sid,
+        cwd="/tmp/ws",
+        model_id="m",
+        thinking=None,
+        user_text="q",
+        reply="r",
+        files=[],
+        delta_messages=_pair("q", "r"),
+    )
+    tasks = TaskStore()
+    tasks.init()
+    # Two databases, two lock directories, no shared ids.
+    assert store.db_path.name == DB_FILENAME
+    assert tasks.db_path.name == "tasks.sqlite3"
+    assert store.lock_dir.name == LOCK_DIRNAME
+    assert tasks.locks_dir.name == "locks"
+    assert store.get_session_meta(sid) is not None
+    with sqlite3.connect(tasks.db_path) as conn:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+    assert "sessions" not in tables and "session_messages" not in tables
+    # Deleting the session leaves the task store untouched and vice versa.
+    store.delete_session(sid)
+    with sqlite3.connect(tasks.db_path) as conn:
+        assert conn.execute(
+            "SELECT value FROM meta WHERE key='schema_version'"
+        ).fetchone()
+
+
+# ---- keyset pagination -------------------------------------------------------------------
+
+
+def test_keyset_pagination_is_stable_with_same_second_records(config_dir: Path) -> None:
+    store = SessionStore()
+    ids = []
+    for index in range(7):
+        sid = "s-" + f"{index:016x}"
+        ids.append(sid)
+        store.commit_turn(
+            session_id=sid,
+            cwd=f"/tmp/ws{index % 2}",
+            model_id="m",
+            thinking=None,
+            user_text=f"q{index}",
+            reply="r",
+            files=[],
+            delta_messages=_pair(f"q{index}", "r"),
+        )
+    page = store.list_sessions(limit=3)
+    collected = [item.session_id for item in page["sessions"]]
+    cursor = page["pagination"]["next_cursor"]
+    while cursor is not None:
+        page = store.list_sessions(limit=3, cursor=cursor)
+        collected.extend(item.session_id for item in page["sessions"])
+        cursor = page["pagination"]["next_cursor"]
+    assert sorted(collected) == sorted(ids)
+    assert len(set(collected)) == len(ids)
+
+    # The cursor is bound to its --cwd filter (it was taken unfiltered).
+    unfiltered_cursor = store.list_sessions(limit=3)["pagination"]["next_cursor"]
+    with pytest.raises(SnowError) as err:
+        store.list_sessions(limit=3, cursor=unfiltered_cursor, cwd="/tmp/ws0")
+    assert err.value.code == "invalid_option_value"
+    with pytest.raises(SnowError) as err:
+        store.list_sessions(cursor="broken-cursor")
+    assert err.value.code == "invalid_option_value"
+
+    # --cwd filters without losing records.
+    expected = [ids[index] for index in range(7) if index % 2 == 1]
+    seen = []
+    page = store.list_sessions(limit=2, cwd="/tmp/ws1")
+    seen.extend(item.session_id for item in page["sessions"])
+    while page["pagination"]["next_cursor"]:
+        page = store.list_sessions(
+            limit=2, cwd="/tmp/ws1", cursor=page["pagination"]["next_cursor"]
+        )
+        seen.extend(item.session_id for item in page["sessions"])
+    assert sorted(seen) == sorted(expected)
+
+
+def test_list_on_missing_store_is_empty_and_creates_nothing(config_dir: Path) -> None:
+    store = SessionStore()
+    result = store.list_sessions()
+    assert result["sessions"] == []
+    assert result["pagination"]["has_more"] is False
+    assert not store.db_path.exists()

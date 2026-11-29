@@ -7,7 +7,7 @@ lives here while frontends only parse input and render results.
 from __future__ import annotations
 
 import asyncio
-import os
+import inspect
 import time
 from pathlib import Path
 from typing import Any
@@ -32,6 +32,9 @@ __all__ = [
     "agent_search_add",
     "agent_search_list",
     "agent_search_set_default",
+    "agent_sessions_delete",
+    "agent_sessions_list",
+    "agent_sessions_show",
     "agent_setup_provider",
     "await_pairing",
     "check_command",
@@ -987,12 +990,56 @@ def agent_search_remove(provider_id: str) -> dict[str, Any]:
 
 
 def _build_session(
-    entry: Any, tools: Any, limits: Any | None = None, primer: str | None = None
+    entry: Any,
+    tools: Any,
+    limits: Any | None = None,
+    primer: str | None = None,
+    thinking: Any | None = None,
+    initial_history: Any = (),
 ) -> Any:
     """The AgentSession construction seam; tests replace this with a fake."""
     from .agent_loop import AgentSession
 
-    return AgentSession(entry, tools, limits=limits, primer=primer)
+    return AgentSession(
+        entry,
+        tools,
+        limits=limits,
+        thinking=thinking,
+        primer=primer,
+        initial_history=initial_history,
+    )
+
+
+def _call_session_factory(
+    factory: Any,
+    entry: Any,
+    tools: Any,
+    *,
+    limits: Any | None = None,
+    primer: str | None = None,
+    thinking: Any | None = None,
+    initial_history: Any = (),
+) -> Any:
+    """Invoke the session factory seam, tolerating legacy 4-argument fakes.
+
+    Tests monkeypatch ``_build_session`` with fakes declared before
+    persistence existed; when the replacement does not accept the newer
+    keyword arguments, the legacy call shape is used instead.
+    """
+    try:
+        params = inspect.signature(factory).parameters
+    except (TypeError, ValueError):
+        return factory(entry, tools, limits, primer)
+    if "thinking" in params and "initial_history" in params:
+        return factory(
+            entry,
+            tools,
+            limits=limits,
+            primer=primer,
+            thinking=thinking,
+            initial_history=initial_history,
+        )
+    return factory(entry, tools, limits=limits, primer=primer)
 
 
 class ServiceSnowOps:
@@ -1107,15 +1154,50 @@ async def _consume_one_turn(session: Any, task_text: str, api_key: str) -> dict[
     return outcome
 
 
+def agent_sessions_list(
+    *, cwd: str | None = None, limit: Any = 20, cursor: str | None = None
+) -> dict[str, Any]:
+    """One page of saved built-in agent sessions (offline, read-only)."""
+    from .agent_sessions import agent_sessions_list as _impl
+
+    return _impl(cwd=cwd, limit=limit, cursor=cursor)
+
+
+def agent_sessions_show(
+    session_id: str, *, include_messages: bool = False, limit: Any = None
+) -> dict[str, Any]:
+    """One session's stored turns (and optionally its neutral messages)."""
+    from .agent_sessions import agent_sessions_show as _impl
+
+    return _impl(session_id, include_messages=include_messages, limit=limit)
+
+
+def agent_sessions_delete(session_id: str) -> dict[str, Any]:
+    """Delete one saved built-in agent session under its exclusive lock."""
+    from .agent_sessions import agent_sessions_delete as _impl
+
+    return _impl(session_id)
+
+
 def agent_run_task(
     task: str,
     config_path: str | None,
     model_id: str | None,
     cwd: str | None,
+    *,
+    session_id: str | None = None,
+    continue_latest: bool = False,
 ) -> dict[str, Any]:
-    """Run one foreground agent turn and return the model, reply and files."""
+    """Run one foreground agent turn and return the model, reply and files.
+
+    Finished turns persist into the built-in agent session store
+    (``agent_sessions.sqlite3`` — fully separate from the delegated-task
+    store); failed or cancelled turns and brand-new sessions that never
+    finish a turn write nothing at all.
+    """
     from .agent_capability_tools import AgentTools
-    from .agent_models import load_models_config, read_api_key, select_model
+    from .agent_models import load_models_config, read_api_key
+    from .agent_sessions import open_or_resume_session
 
     if not isinstance(task, str) or not task.strip():
         raise SnowError(
@@ -1124,27 +1206,72 @@ def agent_run_task(
             next_steps=("Pass the task with --task 'TEXT'.",),
         )
     config = load_models_config(config_path)
-    entry = select_model(config, model_id)
-    api_key = read_api_key(entry)
-    root = Path(cwd) if cwd is not None else Path(os.getcwd())
-    if not root.is_dir():
-        raise SnowError(
-            "invalid_workspace",
-            f"Workspace root {root} is not an existing directory.",
-            next_steps=("Point the agent at an existing workspace directory.",),
+    opened = open_or_resume_session(
+        config=config,
+        model_id=model_id,
+        cwd=cwd,
+        session_id=session_id,
+        continue_latest=continue_latest,
+        mode="run",
+    )
+    controller = opened.controller
+    try:
+        entry = opened.entry
+        api_key = read_api_key(entry)
+        root = Path(opened.cwd)
+        if not root.is_dir():
+            raise SnowError(
+                "invalid_workspace",
+                f"Workspace root {root} is not an existing directory.",
+                next_steps=("Point the agent at an existing workspace directory.",),
+            )
+        tools = AgentTools(root, snow_ops=ServiceSnowOps())
+        session = _call_session_factory(
+            _build_session,
+            entry,
+            tools,
+            primer=tools.primer(),
+            thinking=opened.thinking,
+            initial_history=opened.messages,
         )
-    tools = AgentTools(root, snow_ops=ServiceSnowOps())
-    session = _build_session(entry, tools, primer=tools.primer())
-    turn = asyncio.run(_consume_one_turn(session, task, api_key))
-    return {
+        turn = asyncio.run(_consume_one_turn(session, task, api_key))
+        controller.commit_finished_turn(
+            session,
+            user_text=task,
+            reply=turn["reply"],
+            files=turn["files"],
+            entry=entry,
+            thinking=opened.thinking,
+        )
+    finally:
+        controller.close()
+    result = {
+        "session_id": controller.session_id,
         "model": {"id": entry.id, "provider": entry.provider, "model": entry.model},
         "reply": turn["reply"],
         "files": turn["files"],
     }
+    if opened.model_fallback_from:
+        result["model_fallback_from"] = opened.model_fallback_from
+    return result
 
 
-def agent_chat_launch(config_path: str | None, model_id: str | None, cwd: str | None) -> int:
+def agent_chat_launch(
+    config_path: str | None,
+    model_id: str | None,
+    cwd: str | None,
+    *,
+    session_id: str | None = None,
+    continue_latest: bool = False,
+) -> int:
     """Pre-checked hand-off to the interactive TUI; returns its exit code."""
     from ..entrypoints import tui
 
-    return tui.launch([], config_path=config_path, model_id=model_id, cwd=cwd)
+    return tui.launch(
+        [],
+        config_path=config_path,
+        model_id=model_id,
+        cwd=cwd,
+        session_id=session_id,
+        continue_latest=continue_latest,
+    )
