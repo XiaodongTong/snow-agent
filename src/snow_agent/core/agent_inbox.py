@@ -1,0 +1,152 @@
+"""Mid-turn steer and queued follow-up input for one built-in agent session.
+
+A :class:`SessionInbox` holds the user input that arrives while a turn runs,
+split into two delivery channels that must never be confused with the
+cross-agent delegation task queue (SQLite + Task Daemon):
+
+- ``steer``: mid-turn course corrections. The active turn atomically drains
+  them at a safe step boundary (after every emitted tool call is paired with
+  its result) and injects them into the running model history; anything not
+  consumed before the turn ends starts the next turn first.
+- ``queue``: follow-up messages. They stay pending for the whole turn and are
+  delivered one-by-one as new turns from the idle boundary, after any steer.
+
+The inbox lives in process memory only (never persisted), is accessed from
+the single asyncio event-loop thread, and its consuming operations are
+synchronous so they cannot interleave mid-drain. Item texts never reach logs.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+from typing import Literal
+
+
+Delivery = Literal["steer", "queue"]
+
+_DELIVERIES = ("steer", "queue")
+
+
+@dataclass(frozen=True)
+class InboxItem:
+    """One pending or delivered user input in a built-in agent session."""
+
+    #: Session-unique monotonic sequence (starting at 1) used for recall
+    #: order and event correlation; never logged with the text.
+    id: int
+    #: Non-empty user input body (never written to logs).
+    text: str
+    #: Which channel the input was submitted on.
+    delivery: Delivery
+
+
+class SessionInbox:
+    """Steer / queue channels for one built-in agent session."""
+
+    def __init__(self) -> None:
+        self._steers: deque[InboxItem] = deque()
+        self._queues: deque[InboxItem] = deque()
+        self._next_id = 1
+
+    # ---- submission -------------------------------------------------------------
+
+    def enqueue(self, text: str, delivery: Delivery = "queue") -> InboxItem:
+        """Validate and append one input; returns the immutable item."""
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("inbox item text must be a non-empty string")
+        if delivery not in _DELIVERIES:
+            raise ValueError(f"unknown delivery {delivery!r}; expected 'steer' or 'queue'")
+        item = InboxItem(id=self._next_id, text=text, delivery=delivery)
+        self._next_id += 1
+        (self._steers if delivery == "steer" else self._queues).append(item)
+        return item
+
+    # ---- state queries ------------------------------------------------------------
+
+    @property
+    def pending_steers(self) -> tuple[InboxItem, ...]:
+        """All pending steer items, first-consumed first."""
+        return tuple(self._steers)
+
+    @property
+    def pending_queues(self) -> tuple[InboxItem, ...]:
+        """All pending queue items, first-delivered first."""
+        return tuple(self._queues)
+
+    @property
+    def pending_items(self) -> tuple[InboxItem, ...]:
+        """All pending items in consumption priority order (steer, queue)."""
+        return tuple(self._steers) + tuple(self._queues)
+
+    @property
+    def has_steers(self) -> bool:
+        return bool(self._steers)
+
+    @property
+    def has_queues(self) -> bool:
+        return bool(self._queues)
+
+    @property
+    def has_pending(self) -> bool:
+        return bool(self._steers or self._queues)
+
+    def __len__(self) -> int:
+        return len(self._steers) + len(self._queues)
+
+    def __bool__(self) -> bool:
+        return self.has_pending
+
+    # ---- consumption ------------------------------------------------------------
+
+    def drain_steers(self) -> tuple[InboxItem, ...]:
+        """Atomically clear and return every pending steer (never the queues).
+
+        Called only by the agent loop at a safe step boundary; a later call
+        without new submissions returns ``()``.
+        """
+        items = tuple(self._steers)
+        self._steers.clear()
+        return items
+
+    def pop_next_turn(self) -> InboxItem | None:
+        """The next input to start a turn with: earliest steer, else queue."""
+        if self._steers:
+            return self._steers.popleft()
+        if self._queues:
+            return self._queues.popleft()
+        return None
+
+    def recall_latest(self) -> InboxItem | None:
+        """Pop the most recently submitted pending item (either channel)."""
+        if self._steers and (not self._queues or self._steers[-1].id > self._queues[-1].id):
+            return self._steers.pop()
+        if self._queues:
+            return self._queues.pop()
+        return None
+
+    def promote_oldest_queue(self) -> InboxItem | None:
+        """Move the earliest queue item to the steer channel, keeping id/text."""
+        if not self._queues:
+            return None
+        item = self._queues.popleft()
+        promoted = InboxItem(id=item.id, text=item.text, delivery="steer")
+        self._steers.append(promoted)
+        return promoted
+
+    def promote_to_steer(self, item_id: int) -> InboxItem | None:
+        """Move the queue item with ``item_id`` to the steer channel."""
+        for index, item in enumerate(self._queues):
+            if item.id == item_id:
+                del self._queues[index]
+                promoted = InboxItem(id=item.id, text=item.text, delivery="steer")
+                self._steers.append(promoted)
+                return promoted
+        return None
+
+    def clear(self) -> tuple[InboxItem, ...]:
+        """Drop every pending item and return them (explicit clears only)."""
+        items = self.pending_items
+        self._steers.clear()
+        self._queues.clear()
+        return items

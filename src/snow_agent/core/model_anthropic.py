@@ -57,7 +57,11 @@ class AnthropicModelAdapter(ModelAdapter):
       :class:`ToolCallInvalid` when argument JSON is malformed).
 
     Consecutive neutral tool-result items are coalesced into one Anthropic
-    ``user`` message of ``tool_result`` blocks in call order.
+    ``user`` message of ``tool_result`` blocks in call order, and a neutral
+    ``user`` text message following tool results or another user message (a
+    mid-turn steer injection) extends that same ``user`` message after its
+    ``tool_result`` blocks — the API requires strict user/assistant
+    alternation with every ``tool_result`` before the text blocks.
     """
 
     def encode_history(
@@ -73,12 +77,20 @@ class AnthropicModelAdapter(ModelAdapter):
                 blocks = [
                     {"type": "text", "text": p.text} for p in msg.parts if isinstance(p, TextPart)
                 ]
-                out.append(
-                    {
-                        "role": "user",
-                        "content": blocks or [{"type": "text", "text": ""}],
-                    }
-                )
+                blocks = blocks or [{"type": "text", "text": ""}]
+                previous = out[-1] if out else None
+                if (
+                    isinstance(previous, dict)
+                    and previous.get("role") == "user"
+                    and isinstance(previous.get("content"), list)
+                ):
+                    # Steer text right after tool results (or after another
+                    # user message) joins the same user turn: the API forbids
+                    # consecutive user messages and requires tool_result
+                    # blocks before text blocks.
+                    previous["content"].extend(blocks)
+                else:
+                    out.append({"role": "user", "content": blocks})
             elif msg.role == "assistant":
                 blocks = []
                 for p in msg.parts:

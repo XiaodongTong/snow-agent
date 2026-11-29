@@ -566,7 +566,7 @@ def test_session_switches_are_refused_while_running_or_queued(
             await pilot.press("enter")
             await pilot.pause()
             text = transcript(app)
-            assert "recall queued messages (up)" in text
+            assert "recall pending messages (up)" in text
 
     try:
         asyncio.run(scenario())

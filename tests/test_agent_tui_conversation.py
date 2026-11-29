@@ -347,3 +347,90 @@ def test_clear_prints_divider_and_next_turn_uses_reset_context(tmp_path: Path) -
             assert created[-1].turn_texts == ["next"]
 
     asyncio.run(scenario())
+
+
+def test_steer_injection_prints_in_timeline_order(tmp_path: Path) -> None:
+    """The steer block lands after the finished tool rows, before the answer."""
+    from _agent_tui_harness import DrainSteer
+
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(
+        first,
+        [
+            [
+                TextDelta("checking files.\n"),
+                ToolCallStarted(name="Glob", call_id="c1", arguments={"pattern": "*.md"}),
+                ToolCallFinished(
+                    name="Glob", call_id="c1", ok=True, result={"ok": True, "data": {}}
+                ),
+                DrainSteer(wait=True),
+                TextDelta("pivot done.\n"),
+                TurnFinished("pivot done.\n", ()),
+            ]
+        ],
+    )
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app.query_one("#input", TextArea).text = "find the notes"
+            await pilot.press("enter")
+            await wait_until(lambda: app.turn_running, pilot)
+            # steer mid-turn while the scripted tool rows stream by
+            await type_text(pilot, "look in notes/")
+            await pilot.press("enter")
+            await wait_until(
+                lambda: "↳ steer: look in notes/" in transcript_lines(app), pilot
+            )
+            await wait_until(lambda: not app.turn_running, pilot)
+            lines = transcript_lines(app)
+            order = [
+                lines.index("checking files."),
+                lines.index("→ Glob ok"),
+                lines.index("↳ steer: look in notes/"),
+                lines.index("pivot done."),
+            ]
+            assert order == sorted(order)
+            assert not app.pending_items
+
+    asyncio.run(scenario())
+
+
+def test_inbox_logs_never_carry_steer_text(tmp_path: Path) -> None:
+    """Inbox events log counts and delivery only, never the submitted text."""
+    import logging
+
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(first, [[TurnFinished("ok", ())]])
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    records: list[logging.LogRecord] = []
+
+    class Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    logger = logging.getLogger("snow_agent")
+    handler = Capture()
+    old_level = logger.level
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+
+        async def scenario() -> None:
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause()
+                app.query_one("#input", TextArea).text = "SECRET-STEER-CONTENT"
+                await pilot.press("enter")
+                await wait_until(lambda: not app.turn_running, pilot)
+
+        asyncio.run(scenario())
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+
+    log_text = "\n".join(record.getMessage() for record in records)
+    assert "agent_inbox_enqueued" in log_text
+    assert "agent_turn_end" in log_text
+    assert "SECRET-STEER-CONTENT" not in log_text
