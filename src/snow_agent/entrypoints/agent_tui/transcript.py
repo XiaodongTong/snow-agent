@@ -25,6 +25,7 @@ from rich.markdown import Markdown
 from rich.style import Style
 from rich.text import Text
 
+from ...core.agent_goal import CheckOutcome, GoalSnapshot, ReviewVerdict
 from ...core.agent_inbox import InboxItem
 from ...core.agent_loop import (
     SteerInjected,
@@ -397,6 +398,114 @@ class TranscriptWriter:
         self._flush_answer()
         self._abandon_calls()
         self._reset_turn()
+
+    # ---- goal loop blocks (append-only, like every other block) -----------------
+
+    def goal_started(self, snapshot: GoalSnapshot) -> None:
+        """The ``goal started`` divider plus a one-line objective preview."""
+        criteria = snapshot.criteria
+        checks = len(criteria.checks)
+        noun = "check" if checks == 1 else "checks"
+        tail = " + reviewer" if criteria.reviewer else " (no reviewer)"
+        self.divider(
+            f"goal started · max {snapshot.budget.max_rounds} rounds · {checks} {noun}{tail}"
+        )
+        first = snapshot.objective.splitlines()[0] if snapshot.objective else ""
+        self._block("note", [(row, "note") for row in self._hang(_clip_utf8(first, 200), 2)])
+
+    def goal_round_started(self, round_no: int, max_rounds: int, steering: Any) -> None:
+        """Flush the previous block, then the ``goal round k/N`` divider."""
+        self.finish_turn()
+        self.divider(f"goal round {round_no}/{max_rounds}")
+        entries: list[tuple[str, str]] = []
+        for item in steering or ():
+            entries.extend((row, "note") for row in self._hang(f"steering applied: {item}", 2))
+        if entries:
+            self._block("note", entries)
+
+    def goal_check_result(self, index: int, total: int, outcome: CheckOutcome) -> None:
+        """One check row; failures always print, successes honor final-only."""
+        label = "timed out" if outcome.timed_out else f"exit {outcome.exit_code}"
+        seconds = outcome.duration_ms / 1000
+        command = _clip_utf8(outcome.command.replace("\n", " "), 96)
+        if outcome.passed:
+            if self.final_only:
+                return
+            entries = [(f"→ check [{index}/{total}] ok ({seconds:.1f}s): {command}", "tool")]
+            kind = "tool"
+        else:
+            entries = [
+                (
+                    f"→ check [{index}/{total}] failed ({label}, {seconds:.1f}s): {command}",
+                    "error",
+                )
+            ]
+            kind = "error"
+        if self.tool_detail:
+            detail = self._goal_check_detail(outcome)
+            entries.extend(("  " + row, "detail") for row in detail.splitlines())
+        self._block(kind, entries)
+
+    def _goal_check_detail(self, outcome: CheckOutcome) -> str:
+        lines = []
+        if outcome.stdout_excerpt.strip():
+            lines.append("stdout:")
+            lines.extend(_clip_label(outcome.stdout_excerpt, TOOL_RESULT_DISPLAY_BYTES).splitlines())
+        if outcome.stderr_excerpt.strip():
+            lines.append("stderr:")
+            lines.extend(_clip_label(outcome.stderr_excerpt, TOOL_RESULT_DISPLAY_BYTES).splitlines())
+        if outcome.truncated:
+            lines.append("(output truncated)")
+        return "\n".join(lines) or "(no output)"
+
+    def goal_review_verdict(self, round_no: int, verdict: ReviewVerdict) -> None:
+        """The compact review verdict; printed in every output mode."""
+        if verdict.verdict == "achieved":
+            key = "note"
+        elif verdict.verdict == "blocked":
+            key = "error"
+        else:
+            key = "detail"
+        entries = [(f"review [{verdict.verdict}]: {verdict.summary}", key)]
+        for gap in verdict.gaps[:5]:
+            entries.append((f"  gap: {gap}", key))
+        if len(verdict.gaps) > 5:
+            entries.append((f"  … +{len(verdict.gaps) - 5} more", key))
+        if self.tool_detail:
+            for item in verdict.evidence[:5]:
+                entries.append((f"  evidence: {_clip_utf8(item, 160)}", "detail"))
+        self._block("review", entries)
+
+    def goal_terminal(self, snapshot: GoalSnapshot) -> None:
+        """The final divider and the next-step summary; failures stay visible."""
+        status = snapshot.status
+        seconds = snapshot.active_elapsed_seconds
+        self.divider(
+            f"goal {status} · {snapshot.completed_rounds}/{snapshot.budget.max_rounds}"
+            f" rounds · {seconds:.0f}s active"
+        )
+        reason = snapshot.stop_reason
+        if status == "achieved":
+            row, key = "goal achieved - all criteria passed.", "note"
+        elif status == "paused":
+            hints = {
+                "max_rounds_reached": "extend with /goal resume --max-rounds N",
+                "max_duration_reached": "extend with /goal resume --max-duration DUR",
+                "max_stalls_reached": "intervene, then /goal resume [note]",
+                "reviewer_blocked": "resolve the reviewer's blockers, then /goal resume",
+                "steering_pending_at_budget": "extend with /goal resume --max-rounds N",
+                "turn_failed": "check the error above, then /goal resume",
+                "user_interrupted": "/goal resume continues from here",
+                "user_paused": "/goal resume continues from here",
+            }
+            row = (
+                f"goal paused ({reason}); {hints.get(reason, '/goal resume continues')}."
+            )
+            key = "note"
+        else:
+            row = f"goal failed ({reason}); /goal clear removes it."
+            key = "error"
+        self._block(key, [(row_, key) for row_ in self._hang(row, 2)])
 
     # ---- emission core -------------------------------------------------------
 

@@ -175,6 +175,93 @@ def test_agent_run_ctrl_c_interrupts_running_command(tmp_path: Path) -> None:
         endpoints.stop()
 
 
+def test_agent_run_goal_ctrl_c_interrupts_running_check(tmp_path: Path) -> None:
+    """Ctrl+C while a goal's deterministic ``--check`` command is running
+    stops that command's process group at once and ends the CLI with
+    ``goal_cancelled``; it must never wait for the check to end on its own."""
+    endpoints = LocalEndpoints()  # the worker round answers at once; the check blocks
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cli = PtyCli(
+        [
+            "agent", "run",
+            "--goal", "wait for the pass file",
+            "--check", _PID_COMMAND,
+            "--no-review",
+            "--json",
+        ],
+        env=_chat_env(config_dir, endpoints),
+        cwd=workspace,
+        foreground=True,  # the ctrl+c byte must become SIGINT, like a shell run
+    )
+    try:
+        self_pid, child_pid = _wait_pid_files(workspace)
+        assert cli.proc.poll() is None
+        assert len(endpoints.chat_requests) == 1  # round 1 finished; its check runs
+        _press(cli, _CTRL_C)
+        started = time.monotonic()
+        exit_code = cli.wait_exit(timeout=10)
+        assert exit_code == 1, f"agent run --goal exited with {exit_code} after ctrl+c"
+        assert time.monotonic() - started < 10.0  # not the 120s check timeout
+        _wait_pid_gone(self_pid)
+        _wait_pid_gone(child_pid)
+        assert '"goal_cancelled"' in cli.screen_text()
+    finally:
+        if cli.proc.poll() is None:
+            cli.close()
+        else:
+            cli.close_master()
+        endpoints.stop()
+    # The CLI ran in its own process group; after exit nothing may remain.
+    try:
+        os.killpg(cli.proc.pid, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        pytest.fail("the agent run process group still has members after exit")
+
+
+def test_agent_run_goal_ctrl_c_interrupts_worker_command(tmp_path: Path) -> None:
+    """Ctrl+C while the goal's worker turn runs a command stops that command
+    and its child and ends the CLI with ``goal_cancelled``: the loop's signal
+    handler interrupts the worker turn, which never counts as a finished round."""
+    endpoints = BashTurnEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cli = PtyCli(
+        [
+            "agent", "run",
+            "--goal", "run the command",
+            "--check", "true",
+            "--no-review",
+            "--json",
+        ],
+        env=_chat_env(config_dir, endpoints),
+        cwd=workspace,
+        foreground=True,  # the ctrl+c byte must become SIGINT, like a shell run
+    )
+    try:
+        self_pid, child_pid = _wait_pid_files(workspace)
+        assert cli.proc.poll() is None
+        _press(cli, _CTRL_C)
+        started = time.monotonic()
+        exit_code = cli.wait_exit(timeout=10)
+        assert exit_code == 1, f"agent run --goal exited with {exit_code} after ctrl+c"
+        assert time.monotonic() - started < 10.0  # not the 120s Bash timeout
+        _wait_pid_gone(self_pid)
+        _wait_pid_gone(child_pid)
+        assert '"goal_cancelled"' in cli.screen_text()
+        assert len(endpoints.chat_requests) == 1  # no second round after the stop
+    finally:
+        if cli.proc.poll() is None:
+            cli.close()
+        else:
+            cli.close_master()
+        endpoints.stop()
+
+
 # ---- more than twelve model requests in one turn (services level) ----------
 
 

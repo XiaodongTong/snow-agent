@@ -285,6 +285,16 @@ AGENT_CHAT = _leaf(
         " sessions, '/resume [ID]' switches to a saved session (a bounded"
         " inline picker without an argument) and '/new' or '/clear' start a"
         " fresh unsaved session while everything already saved stays on disk."
+        " '/goal' runs an iterative goal loop inside the chat"
+        " ('/goal [--check CMD]... [--max-rounds N] [--max-stalls N]"
+        " [--max-duration DUR] [--check-timeout SEC] [--no-review] OBJECTIVE',"
+        " plus '/goal status', '/goal pause', '/goal resume"
+        " [--max-rounds N] [--max-stalls N] [--max-duration DUR] [NOTE...]'"
+        " and '/goal clear'): each round is one worker turn followed by the"
+        " checks and the same independent read-only reviewer as"
+        " 'agent run --goal', plain text typed while the loop runs becomes"
+        " steering for the next round, and ctrl+c pauses the loop (all round"
+        " progress and budget state kept) instead of losing it."
         " '/help' lists the slash commands and any other"
         " '/' input is sent to the model as regular text. On the first run,"
         " when no model configuration exists yet, a guided setup runs first:"
@@ -383,10 +393,11 @@ AGENT_CHAT = _leaf(
 
 AGENT_RUN = _leaf(
     path=("agent", "run"),
-    summary="Run one foreground agent task and print the final answer.",
+    summary="Run one foreground agent task or goal loop and print the final answer.",
     usage=(
-        "snow-agent agent run --task TEXT [--config PATH] [--model ID]"
-        " [--cwd PATH] [--continue | --session ID]"
+        "snow-agent agent run (--task TEXT | --goal TEXT [--check CMD]...)"
+        " [--config PATH] [--model ID] [--cwd PATH]"
+        " [--continue | --session ID]"
     ),
     details=(
         "Consumes the same turn events as the TUI but renders only the final"
@@ -398,8 +409,23 @@ AGENT_RUN = _leaf(
         " runs until the model gives its final answer or fails - there is no"
         " per-turn request limit - and an interruption terminates the running"
         " command and its process group and cuts off a web call in flight."
-        " Every finished turn is persisted into this machine's built-in agent"
-        " session store (a dedicated agent_sessions.sqlite3 in the"
+        " --task runs exactly one turn. --goal opens an iterative goal loop:"
+        " each round runs one worker turn, then the verification decides"
+        " whether to continue - every --check command must exit 0, and an"
+        " independent read-only reviewer (Glob, Grep and Read only; a separate"
+        " throwaway session that never joins this conversation or its history)"
+        " re-checks the workspace against the goal unless --no-review. Failed"
+        " checks short-circuit the reviewer"
+        " and their trimmed diagnostics feed the next worker round; reviewer"
+        " gaps do the same. Hard budgets stop the loop instead of spinning:"
+        " --max-rounds worker rounds, --max-stalls consecutive stalled rounds"
+        " (no file or check progress, or an identical failure fingerprint)"
+        " and --max-duration of accumulated active time (paused time does not"
+        " exist here: the loop runs to a terminal state). Stopping budgets are"
+        " failures with a goal_* error carrying the full goal snapshot in"
+        " details.goal; resume later via 'agent chat --session ID'."
+        " Every finished worker turn is persisted into this machine's built-in"
+        " agent session store (a dedicated agent_sessions.sqlite3 in the"
         " configuration directory, entirely separate from delegated-task"
         " storage); a failed or cancelled turn writes nothing. With"
         " --continue the most recently updated session of the workspace"
@@ -418,7 +444,56 @@ AGENT_RUN = _leaf(
         " details.files."
     ),
     options=(
-        _value("--task", "TEXT", "Task text for one agent turn.", required=True),
+        _value(
+            "--task",
+            "TEXT",
+            "Task text for exactly one agent turn (mutually exclusive with --goal).",
+        ),
+        _value(
+            "--goal",
+            "TEXT",
+            "Objective for an iterative goal loop (mutually exclusive with --task):"
+            " worker rounds run until the checks and the independent reviewer"
+            " accept the result or a budget stops the loop.",
+        ),
+        _value(
+            "--check",
+            "CMD",
+            "Deterministic acceptance command run after each worker round (up to"
+            " 10); all must exit 0 within --check-timeout for the goal to pass.",
+            repeatable=True,
+        ),
+        _flag(
+            "--no-review",
+            "Skip the independent reviewer; requires at least one --check.",
+        ),
+        _value(
+            "--max-rounds",
+            "N",
+            "Maximum worker rounds for --goal (1-50, default 8).",
+        ),
+        _value(
+            "--max-stalls",
+            "N",
+            "Consecutive stalled rounds before --goal stops (1-10, default 2).",
+        ),
+        _value(
+            "--max-duration",
+            "DUR",
+            "Maximum accumulated active time for --goal, e.g. 10m, 1h or"
+            " seconds (10s-12h, default 30m).",
+        ),
+        _value(
+            "--check-timeout",
+            "SEC",
+            "Per-check command timeout in seconds (1-600, default 120).",
+        ),
+        _value(
+            "--reviewer-model",
+            "ID",
+            "Model id for the independent reviewer (default: the same model as"
+            " the worker rounds).",
+        ),
         _value("--config", "PATH", "Path to a models.yaml file; overrides the default location."),
         _value(
             "--model",
@@ -446,21 +521,73 @@ AGENT_RUN = _leaf(
         "snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna"
         " --task 'List the markdown files under notes/'",
         "snow-agent agent run --continue --task 'Then summarize what you changed' --json",
+        "snow-agent agent run --goal 'make pytest -q pass for tests/test_new.py'"
+        " --check 'pytest -q tests/test_new.py' --json",
+        "snow-agent agent run --goal 'write summary.md from notes/'"
+        " --check 'test -s summary.md' --no-review",
     ),
     output=(
         "stdout: the final answer, then 'files:' with '  <path> (<change>)'"
         " rows or 'no files changed', then a 'usage: ...' line when the"
-        " provider reported usage, then 'session: <id>' (text mode);"
+        " provider reported usage, then 'session: <id>' (text mode; goal"
+        " success also prints a 'goal: achieved (k/N rounds, Ts)' line and the"
+        " final round's check and review summary);"
         " --json: {schema_version, ok, session_id, model:{id, provider,"
         " model}, reply, files:[{path, change}], usage:{input_tokens,"
         " output_tokens, total_tokens, cached_input_tokens,"
         " cache_creation_input_tokens, reasoning_tokens, requests,"
         " provider_reported, context_tokens, context_window,"
         " context_percent, context_source}} plus model_fallback_from"
-        " when the saved session's model is no longer configured."
+        " when the saved session's model is no longer configured; goal runs"
+        " add goal:{goal_id, status, stop_reason, current_round,"
+        " rounds_completed, max_rounds, stalls, max_stalls, elapsed_seconds,"
+        " max_duration_seconds, checks:[{command, exit_code, timed_out,"
+        " passed, duration_ms, stdout_excerpt, stderr_excerpt, truncated}],"
+        " review:{verdict, summary, gaps, evidence, parse_fallback} | null,"
+        " rounds:[{round_no, files, checks, review, stalled, duration_ms,"
+        " steering_applied}], pending_steering} on success (status achieved)"
+        " and the same object with status failed in details.goal on failure."
     ),
     errors=(
         ("invalid_task_input", "The --task text is empty."),
+        (
+            "invalid_arguments",
+            "--task and --goal were both given or neither, a goal-only option"
+            " was used with --task, --no-review came without --check, a --goal"
+            " budget value is invalid or out of range, or both --continue and"
+            " --session were given.",
+        ),
+        (
+            "goal_max_rounds_reached",
+            "The goal loop used all --max-rounds worker rounds; the goal"
+            " snapshot is in details.goal.",
+        ),
+        (
+            "goal_max_stalls_reached",
+            "The goal loop stalled for --max-stalls consecutive rounds;"
+            " details.goal carries the progress.",
+        ),
+        (
+            "goal_max_duration_reached",
+            "The goal loop reached --max-duration of active time; details.goal"
+            " carries the progress.",
+        ),
+        (
+            "goal_reviewer_blocked",
+            "The independent reviewer judged the goal blocked and needs a"
+            " human decision; details.goal carries the verdict.",
+        ),
+        (
+            "goal_reviewer_failed",
+            "The reviewer round failed or could not produce a valid structured"
+            " verdict twice in a row; details.goal carries the progress.",
+        ),
+        (
+            "goal_cancelled",
+            "Ctrl+C interrupted the goal loop: the running worker request,"
+            " check process group or reviewer is stopped first and"
+            " details.goal (status failed) carries the progress.",
+        ),
         ("model_config_missing", "No models.yaml exists at the resolved location."),
         (
             "model_config_invalid",
@@ -473,10 +600,6 @@ AGENT_RUN = _leaf(
             "The entry's key file is missing, blank or still contains a newline.",
         ),
         ("invalid_workspace", "The --cwd path is not an existing directory."),
-        (
-            "invalid_arguments",
-            "Both --continue and --session were given.",
-        ),
         (
             "session_not_found",
             "The --session id is unknown or the workspace has no saved"

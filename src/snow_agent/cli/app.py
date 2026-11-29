@@ -1123,6 +1123,10 @@ def _cmd_agent_chat(parsed: ParsedInvocation) -> int:
 
 
 def _cmd_agent_run(parsed: ParsedInvocation) -> int:
+    from .agent_goal import run_goal_command, split_agent_run_mode
+
+    if split_agent_run_mode(parsed) == "goal":
+        return run_goal_command(parsed)
     result = services.agent_run_task(
         task=str(parsed.options["--task"]),
         config_path=parsed.options.get("--config"),

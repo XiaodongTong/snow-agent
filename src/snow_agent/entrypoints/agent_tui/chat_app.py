@@ -30,6 +30,7 @@ from ...core.agent_usage import format_status_usage, format_usage_detail, resolv
 from ...core.errors import SnowError
 from .commands import CHAT_COMMANDS
 from .exit_keys import _EXIT_CONFIRM_TEXT, _EXIT_WINDOW_SECONDS
+from .goal_commands import goal_info_line, goal_status_view, goal_steering_lines, run_goal_command
 from .input import ChatInput
 from .pickers import (
     _THINKING_CANCEL,
@@ -211,6 +212,7 @@ class AgentTuiApp(App[None]):
         config_path: Path | None = None,
         persistence: Any = None,
         initial_history: Any = (),
+        reviewer_factory: Any = None,
         initial_turns: Any = (),
         total_turns: int = 0,
         startup_notes: Any = (),
@@ -266,6 +268,7 @@ class AgentTuiApp(App[None]):
             exit_chat=self.exit,
             persistence=persistence,
             initial_history=tuple(initial_history),
+            reviewer_session_factory=reviewer_factory,
         )
         self._exit_window_open = False
         self._exit_prompt_text = _EXIT_CONFIRM_TEXT
@@ -359,6 +362,9 @@ class AgentTuiApp(App[None]):
             info += "\nview: final-only"
         if self._writer.tool_detail:
             info += "\nview: tool detail"
+        goal_line = goal_info_line(self._chat)
+        if goal_line:
+            info += f"\n{goal_line}"
         return info
 
     # ---- layout -----------------------------------------------------------
@@ -495,9 +501,14 @@ class AgentTuiApp(App[None]):
         has_pending = chat.has_pending_inbox
         activity = chat.current_tool
         state_class = "status-idle"
+        # The model badge takes its columns first; the goal text adapts to
+        # what remains so its ctrl+c / resume hint is never the part cut off.
+        goal_view = goal_status_view(chat, width=self.size.width - len(self._model_status_text()))
         if self._exit_window_open:
             text = self._exit_prompt_text
             state_class = "status-exit"
+        elif goal_view is not None:
+            text, state_class = goal_view
         elif chat.stopping:
             text = "stopping…"
             state_class = "status-busy"
@@ -539,7 +550,8 @@ class AgentTuiApp(App[None]):
         self._status_widget.add_class(state_class)
         self._status_widget.update(text)
 
-    def _update_status_model(self) -> None:
+    def _model_status_text(self) -> str:
+        """The model badge: model id, thinking, view flags and usage."""
         parts = [self.current_entry.id]
         if self.current_thinking is not None:
             parts.append(self.current_thinking.label)
@@ -551,6 +563,10 @@ class AgentTuiApp(App[None]):
         badge = format_status_usage(snapshot) if snapshot is not None else None
         if badge:
             parts.append(badge)
+        return " · ".join(parts)
+
+    def _update_status_model(self) -> None:
+        snapshot = getattr(self._chat, "usage_snapshot", None)
         for cls in ("ctx-warn", "ctx-critical"):
             self._status_model_widget.remove_class(cls)
         if snapshot is not None and snapshot.context_ratio is not None:
@@ -558,7 +574,7 @@ class AgentTuiApp(App[None]):
                 self._status_model_widget.add_class("ctx-critical")
             elif snapshot.context_ratio >= 0.80:
                 self._status_model_widget.add_class("ctx-warn")
-        self._status_model_widget.update(" · ".join(parts))
+        self._status_model_widget.update(self._model_status_text())
 
     def _session_changed(self) -> None:
         self._refresh_queue_view()
@@ -567,6 +583,17 @@ class AgentTuiApp(App[None]):
 
     def _refresh_queue_view(self) -> None:
         view = self._queue_view
+        steering = goal_steering_lines(self._chat)
+        if steering is not None:
+            content = Text()
+            accent = self._theme_style("accent")
+            for index, line in enumerate(steering):
+                if index:
+                    content.append("\n")
+                content.append(line, style=accent)
+            view.update(content)
+            view.display = True
+            return
         items = self.pending_items
         if not items:
             view.update("")
@@ -649,8 +676,12 @@ class AgentTuiApp(App[None]):
             self._open_exit_window(_EXIT_CONFIRM_TEXT)
             return
         if self.turn_running:
+            goal_pause = self._chat.goal_running
             self._chat.request_stop()
-            self._open_exit_window(f"已中断本轮，{_EXIT_CONFIRM_TEXT}")
+            if goal_pause:
+                self._open_exit_window("已暂停 Goal，再按一次 Ctrl+C 退出")
+            else:
+                self._open_exit_window(f"已中断本轮，{_EXIT_CONFIRM_TEXT}")
             return
         self._input.close_menu()
         draft = self._input.text
@@ -688,6 +719,10 @@ class AgentTuiApp(App[None]):
     def _command_exit(self, _argument: str) -> None:
         self._input.set_draft("")
         self.request_exit()
+
+    def _command_goal(self, argument: str) -> None:
+        self._input.set_draft("")
+        run_goal_command(self, argument)
 
     def _command_help(self, _argument: str) -> None:
         self._input.set_draft("")

@@ -3,11 +3,31 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Coroutine
+from pathlib import Path
 from typing import Any, Protocol
 
+from ...core.agent_goal import (
+    STOP_TURN_FAILED,
+    STOP_USER_INTERRUPTED,
+    STOP_USER_PAUSED,
+    GoalBudget,
+    GoalCheckFinished,
+    GoalCheckStarted,
+    GoalCriteria,
+    GoalEvent,
+    GoalReviewFinished,
+    GoalRoundStarted,
+    GoalSnapshot,
+    GoalStarted,
+    GoalStateChanged,
+    GoalStateMachine,
+    GoalWorkerEvent,
+)
+from ...core.agent_goal_verify import REVIEWER_PRIMER, GoalRunner, ReadOnlyAgentTools
 from ...core.agent_inbox import Delivery, InboxItem, SessionInbox
 from ...core.agent_loop import (
     ContextUsageSnapshot,
+    LoopLimits,
     SteerInjected,
     TextDelta,
     ThinkingDelta,
@@ -50,6 +70,18 @@ def _call_factory(
     return factory(entry, tools, thinking)
 
 
+def _default_reviewer_session(entry: Any, tools: Any, request_timeout: float) -> Any:
+    """The real isolated reviewer session; tests inject their own factory."""
+    from ...core.agent_loop import AgentSession
+
+    return AgentSession(
+        entry,
+        tools,
+        limits=LoopLimits(request_timeout=request_timeout),
+        primer=REVIEWER_PRIMER,
+    )
+
+
 class ChatSession:
     """Own model selection, model history, and which turn can modify them."""
 
@@ -67,12 +99,18 @@ class ChatSession:
         exit_chat: Callable[[], None],
         persistence: Any = None,
         initial_history: tuple[Any, ...] = (),
+        reviewer_session_factory: Callable[[Any, Any, float], Any] | None = None,
     ) -> None:
         self.entry = entry
         self.thinking = thinking
         self._tools = tools
         self._session_factory = session_factory
         self._persistence = persistence
+        self._reviewer_session_factory = (
+            _default_reviewer_session
+            if reviewer_session_factory is None
+            else reviewer_session_factory
+        )
         self._inbox = SessionInbox()
         self.session = _call_factory(session_factory, entry, tools, thinking, initial_history)
         self._bind_inbox()
@@ -93,6 +131,10 @@ class ChatSession:
         #: Latest usage / context snapshot (events or the live session);
         #: ``None`` for sessions predating usage tracking.
         self.usage_snapshot: ContextUsageSnapshot | None = None
+        #: Goal loop state (in-memory only; see core.agent_goal).
+        self._goal: GoalStateMachine | None = None
+        self._goal_runner: GoalRunner | None = None
+        self.goal_check_progress: tuple[int, int] | None = None
 
     @property
     def turn_running(self) -> bool:
@@ -143,6 +185,210 @@ class ChatSession:
     def current_tool(self) -> str | None:
         return next(iter(self._tools_running.values()), None)
 
+    # ---- goal loop ------------------------------------------------------------------
+
+    @property
+    def goal_snapshot(self) -> GoalSnapshot | None:
+        """The active goal's snapshot, or ``None`` when idle."""
+        return self._goal.snapshot() if self._goal is not None else None
+
+    @property
+    def goal_running(self) -> bool:
+        """Whether a goal loop is actively working or verifying."""
+        return (
+            self._goal_runner is not None
+            and self._goal is not None
+            and self._goal.status in ("working", "verifying")
+        )
+
+    @property
+    def goal_pending_steering(self) -> tuple[str, ...]:
+        return self._goal.pending_steering if self._goal is not None else ()
+
+    def start_goal(self, objective: str, criteria: GoalCriteria, budget: GoalBudget) -> None:
+        """Start a new goal loop on the current session (round 1)."""
+        if self._goal is not None and self._goal.status in ("working", "verifying", "paused"):
+            # Checked before the running-turn guard: a running goal holds the
+            # turn slot itself, and the useful answer is the conflicting goal.
+            raise SnowError(
+                "invalid_arguments",
+                "A goal is already active; check its status, pause or clear it first.",
+                next_steps=("/goal status · /goal pause · /goal clear",),
+            )
+        if self.turn_running:
+            raise SnowError(
+                "turn_in_progress",
+                "A turn is running; stop it (ctrl+c) before starting a goal.",
+            )
+        machine = GoalStateMachine(objective=objective, criteria=criteria, budget=budget)
+        self._goal = machine
+        self.goal_check_progress = None
+        machine.start()
+        self._start_goal_run("round")
+
+    def pause_goal(self) -> None:
+        """Request pausing the running goal (current step finishes interrupted)."""
+        if not self.goal_running:
+            raise SnowError("invalid_arguments", "No running goal to pause.")
+        self.stopping = True
+        assert self._goal_runner is not None
+        self._goal_runner.request_pause(STOP_USER_PAUSED)
+        self._changed()
+
+    def resume_goal(
+        self,
+        *,
+        max_rounds: int | None = None,
+        max_stalls: int | None = None,
+        max_duration_seconds: float | None = None,
+        steering: tuple[str, ...] = (),
+    ) -> None:
+        """Resume a paused goal, optionally extending budgets / adding steering."""
+        machine = self._goal
+        if machine is None or machine.status != "paused":
+            raise SnowError("invalid_arguments", "No paused goal to resume.")
+        if self.turn_running:
+            raise SnowError(
+                "turn_in_progress",
+                "A manual turn is running; wait for it to finish before resuming.",
+            )
+        if steering:
+            machine.add_steering(steering)
+            machine.intervened_while_paused = True
+        mode = machine.resume(
+            max_rounds=max_rounds,
+            max_stalls=max_stalls,
+            max_duration_seconds=max_duration_seconds,
+        )
+        self._start_goal_run(mode)
+
+    def clear_goal(self) -> None:
+        """Drop the goal state (paused / achieved / failed only)."""
+        if self._goal is None:
+            raise SnowError("invalid_arguments", "There is no goal to clear.")
+        if self._goal.status in ("working", "verifying"):
+            raise SnowError(
+                "invalid_arguments",
+                "The goal is still running; pause it (ctrl+c or /goal pause) first.",
+            )
+        self._goal = None
+        self._goal_runner = None
+        self.goal_check_progress = None
+
+    def enqueue_goal_steering(self, text: str) -> None:
+        """Queue one steering item for the running goal's next round."""
+        if self._goal is None or not self.goal_running:
+            raise SnowError("invalid_arguments", "No running goal to steer.")
+        self._goal.add_steering((text,))
+        self._changed()
+
+    def recall_goal_steering(self) -> str | None:
+        """Pop the last pending steering item back for editing."""
+        machine = self._goal
+        if machine is None or not machine.pending_steering:
+            return None
+        text = machine.pending_steering.pop()
+        self._changed()
+        return text
+
+    def _start_goal_run(self, mode: str) -> None:
+        machine = self._goal
+        assert machine is not None
+        try:
+            api_key = read_api_key(self.entry)
+        except SnowError as err:
+            machine.pause(STOP_TURN_FAILED)
+            self._post_error_line(f"goal stopped [{err.code}]: {err.message}", err)
+            return
+        runner = GoalRunner(
+            machine=machine,
+            worker_session=self.session,
+            worker_api_key=api_key,
+            workspace_root=getattr(self._tools, "root", Path.cwd()),
+            reviewer_factory=self._build_reviewer_factory(machine),
+            persist_turn=self._persist_finished_turn if self._persistence is not None else None,
+        )
+        self._goal_runner = runner
+        self._inbox_paused = False
+        ticket = self._active = object()
+        self.first_token_seen = False
+        self.clear_outcome()
+        self._changed()
+        self._start_worker(self._run_goal(ticket, runner, mode))
+
+    def _build_reviewer_factory(self, machine: GoalStateMachine) -> Any:
+        if not machine.criteria.reviewer:
+            return None
+
+        def factory(request_timeout: float) -> tuple[Any, str]:
+            assert self._goal is not None
+            root = getattr(self._tools, "root", Path.cwd())
+            entry = self.entry
+            reviewer_model = machine.criteria.reviewer_model_id
+            if reviewer_model:
+                raise SnowError(
+                    "invalid_arguments",
+                    "/goal does not support a custom reviewer model; use the"
+                    " current session model.",
+                )
+            tools = ReadOnlyAgentTools(root)
+            session = self._reviewer_session_factory(entry, tools, request_timeout)
+            return session, read_api_key(entry)
+
+        return factory
+
+    async def _run_goal(self, ticket: object, runner: GoalRunner, mode: str) -> None:
+        if self._active is not ticket:
+            return
+        try:
+            async for event in runner.run(mode):
+                if self._active is not ticket:
+                    return
+                await self._present_goal_event(event)
+        except Exception:  # noqa: BLE001 - the TUI must survive a broken goal run
+            if self._active is ticket:
+                machine = self._goal
+                if machine is not None and machine.status in ("working", "verifying"):
+                    machine.pause(STOP_TURN_FAILED)
+                self._post_error_line(
+                    "goal failed unexpectedly; it is paused (/goal resume retries).",
+                    None,
+                )
+                if machine is not None:
+                    self._goal_hook("goal_terminal", machine.snapshot())
+        finally:
+            if self._active is ticket:
+                self._goal_runner = None
+                self.goal_check_progress = None
+                self._finish(ticket)
+
+    def _goal_hook(self, name: str, *args: Any) -> None:
+        hook = getattr(self._presentation, name, None)
+        if callable(hook):
+            hook(*args)
+
+    async def _present_goal_event(self, event: GoalEvent) -> None:
+        if isinstance(event, GoalStarted):
+            self._goal_hook("goal_started", event.snapshot)
+        elif isinstance(event, GoalRoundStarted):
+            self.goal_check_progress = None
+            self._goal_hook("goal_round_started", event.round_no, event.max_rounds, event.steering)
+        elif isinstance(event, GoalWorkerEvent):
+            await self._present(event.event, self.entry.id)
+        elif isinstance(event, GoalCheckStarted):
+            self.goal_check_progress = (event.index, event.total)
+            self._changed()
+        elif isinstance(event, GoalCheckFinished):
+            self._goal_hook("goal_check_result", event.index, event.total, event.outcome)
+            self._changed()
+        elif isinstance(event, GoalReviewFinished):
+            self._goal_hook("goal_review_verdict", event.round_no, event.verdict)
+            self._changed()
+        elif isinstance(event, GoalStateChanged):
+            if event.snapshot.status in ("paused", "achieved", "failed"):
+                self._goal_hook("goal_terminal", event.snapshot)
+            self._changed()
+
     def clear_outcome(self) -> None:
         self.last_outcome = ""
 
@@ -169,6 +415,18 @@ class ChatSession:
         """
         if self._exit_pending:
             return None
+        goal = self._goal
+        if goal is not None and self.goal_running:
+            # Goal steering: plain input feeds the loop's next round instead
+            # of the FIFO inbox; the goal presents its own progress.
+            goal.add_steering((text,))
+            log_event("agent_goal_steering_enqueued", pending=len(goal.pending_steering))
+            self._changed()
+            return None
+        if goal is not None and goal.status == "paused":
+            # Manual intervention while paused keeps the goal untouched and
+            # marks the pause as intervened (resume starts a fresh round).
+            goal.intervened_while_paused = True
         item = self._inbox.enqueue(text, delivery)
         log_event(
             "agent_inbox_enqueued",
@@ -222,10 +480,21 @@ class ChatSession:
 
     def recall_queued(self) -> str | None:
         """Back-compat wrapper returning only the recalled text."""
+        steering = self.recall_goal_steering()
+        if steering is not None:
+            return steering
         item = self.recall_pending()
         return item.text if item is not None else None
 
     def request_stop(self) -> None:
+        if self.goal_running:
+            if self.stopping:
+                return
+            self.stopping = True
+            assert self._goal_runner is not None
+            self._goal_runner.request_pause(STOP_USER_INTERRUPTED)
+            self._changed()
+            return
         if not self.turn_running or self.stopping:
             return
         self.stopping = True
@@ -260,8 +529,10 @@ class ChatSession:
 
         The persistence controller releases the old session's lock first and
         records a fresh unsaved session id; whatever was already stored stays
-        on disk untouched.
+        on disk untouched. An active goal is cleared with the session (its
+        orchestration state lives only in memory).
         """
+        self._clear_goal_on_switch()
         if self._persistence is not None:
             self._persistence.switch_to_new()
         self.session = _call_factory(
@@ -275,6 +546,7 @@ class ChatSession:
         self, entry: ModelEntry, thinking: ThinkingChoice | None, history: tuple[Any, ...]
     ) -> None:
         """Adopt a resumed session: rebuild the loop with the loaded history."""
+        self._clear_goal_on_switch()
         self.session = _call_factory(
             self._session_factory, entry, self._tools, thinking, tuple(history)
         )
@@ -304,6 +576,17 @@ class ChatSession:
                 )
         self._refresh_usage_snapshot()
         return True
+
+    def _clear_goal_on_switch(self) -> None:
+        """A /new, /clear or /resume switch drops the in-memory goal state."""
+        if self._goal is None:
+            return
+        self._goal = None
+        self._goal_runner = None
+        self.goal_check_progress = None
+        post = getattr(self._presentation, "post_line", None)
+        if callable(post):
+            post("goal cleared with session switch.", "note")
 
     def _refresh_usage_snapshot(self) -> None:
         """Adopt the live session's snapshot (fresh ratio after a model swap)."""

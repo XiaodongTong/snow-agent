@@ -22,6 +22,7 @@ class OptDecl:
     default: str | None = None
     kind: str = "value"  # "value" or "flag"
     alias: str | None = None  # accepted alternative spelling, shown in help
+    repeatable: bool = False  # value options only: each occurrence appends
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,7 @@ def _value(
     help_text: str,
     required: bool = False,
     default: str | None = None,
+    repeatable: bool = False,
 ) -> OptDecl:
     return OptDecl(
         flag=flag,
@@ -87,6 +89,7 @@ def _value(
         required=required,
         default=default,
         kind="value",
+        repeatable=repeatable,
     )
 
 

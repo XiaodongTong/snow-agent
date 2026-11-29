@@ -133,8 +133,15 @@ def make_app(
     sessions: dict[str, FakeTuiSession],
     first: ModelEntry,
     second: ModelEntry,
+    *,
+    reviewer_factory: Any = None,
 ) -> Any:
-    """The real TUI App with the fake session factory injected."""
+    """The real TUI App with the fake session factory injected.
+
+    ``reviewer_factory`` optionally provides the goal reviewer sessions
+    (signature ``(entry, tools, request_timeout) -> session``); without it
+    the goal loop builds real reviewer sessions.
+    """
     workspace = tmp_path / "ws"
     workspace.mkdir(exist_ok=True)
     return tui.AgentTuiApp(
@@ -143,6 +150,7 @@ def make_app(
         tools=WorkspaceTools(workspace),
         workspace=workspace,
         session_factory=lambda entry, tools, thinking=None: sessions[entry.id],
+        reviewer_factory=reviewer_factory,
     )
 
 

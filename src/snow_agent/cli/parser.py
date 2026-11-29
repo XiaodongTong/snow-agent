@@ -23,6 +23,10 @@ class ParsedInvocation:
     decl: CommandDecl
     path: tuple[str, ...]
     options: dict[str, str | bool] = field(default_factory=dict)
+    #: Every value of each ``repeatable`` option, in occurrence order; the
+    #: last value also lands in ``options`` so single-value readers are
+    #: unaffected.
+    multi_options: dict[str, list[str]] = field(default_factory=dict)
     arguments: dict[str, str | list[str]] = field(default_factory=dict)
     target_argv: tuple[str, ...] = ()
     wants_help: bool = False
@@ -118,6 +122,8 @@ def _parse_tail(parsed: ParsedInvocation, tokens: list[str]) -> None:
                     ),
                 )
             parsed.options[opt.flag] = value
+            if opt.repeatable:
+                parsed.multi_options.setdefault(opt.flag, []).append(value)
             continue
         positionals.append(token)
 

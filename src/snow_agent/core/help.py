@@ -87,6 +87,8 @@ def render_text(path: tuple[str, ...]) -> str:
             suffix = ""
             if opt.kind == "value" and opt.default is not None:
                 suffix = f" (default: {opt.default})"
+            if opt.repeatable:
+                suffix += " (repeatable)"
             lines.append(f"  {_pad(_opt_label(opt), width)}{opt.help}{suffix}")
 
     if decl.subcommands:
@@ -165,6 +167,7 @@ def capability_json(path: tuple[str, ...]) -> dict:
                 "kind": opt.kind,
                 "required": opt.required,
                 "default": opt.default,
+                "repeatable": opt.repeatable,
                 "help": opt.help,
             }
             for opt in options
