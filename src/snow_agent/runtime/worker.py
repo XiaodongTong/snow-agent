@@ -3,8 +3,7 @@
 The worker claims a task from the queue, holds the project/repository locks
 and records every transition in the task store. ``coding`` drives preflight
 (where the agent first commits changes already in the worktree), implement,
-commit and finalize. ``free`` hands the prompt to the agent and finishes when
-that process exits; it does not check the worktree or create a git commit.
+commit and finalize. ``free`` finishes on process exit or a done report.
 
 Failed executions (agent failures, missing reports, startup errors) converge
 into one bounded recovery cycle: the store schedules the next attempt with a
@@ -183,6 +182,8 @@ class Worker:
             self._check_stop()  # fresh read: a request may have landed pre-claim
             while True:
                 task = self.store.get_task(self.task_id)
+                if delegation.task_completed(self.store, self.task_id):
+                    return 0
                 stage = task["stage"]
                 free = delegation.is_free_workflow(task.get("workflow"))
                 if stage == "preflight":
@@ -246,6 +247,8 @@ class Worker:
 
     def _converge_failure(self, reason: str, detail: dict[str, Any] | None) -> None:
         """One failed execution: bounded retry with backoff, or paused."""
+        if delegation.task_completed(self.store, self.task_id):
+            return
         if reason in delegation.VERIFY_BLOCK_REASONS:
             # Not a failed execution: something still needs re-verification
             # (e.g. a process group that refused to stop). Keep it blocked.
@@ -410,7 +413,7 @@ class Worker:
         spec = agent_adapters.AgentStartSpec(
             cwd=Path(task["project_key"]),
             task_dir=self.store.task_dir(self.task_id),
-            prompt=prompt,
+            prompt=task_contract.append_report_notice(prompt, task, stage, self.store),
             env=self._agent_env(attempt, token),
             attach=Path(task["input_path"]) if task.get("input_path") else None,
             selection=model_selection.read_selection(self.store.task_dir(self.task_id)),
@@ -542,6 +545,9 @@ class Worker:
         turn_failed = False
         while True:
             self._check_stop()
+            if delegation.task_completed(self.store, self.task_id):
+                proc.stop()
+                return 0
             if persist_session:
                 self._persist_session(proc)
             while True:

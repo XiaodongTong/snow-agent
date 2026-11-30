@@ -570,73 +570,81 @@ TASK_RESUME = _leaf(
 
 TASK_REPORT = _leaf(
     path=("task", "report"),
-    summary="Stage report used by the delegated agent (task environment only).",
-    usage="snow-agent task report TASK_ID --stage implemented|committed --evidence-file FILE",
+    summary="Report a task result from any local shell that knows the task id.",
+    usage=(
+        "snow-agent task report TASK_ID"
+        " (--stage done|implemented --summary TEXT"
+        " | --stage implemented|committed --evidence-file FILE)"
+    ),
     details=(
-        "Run inside the active delegated task environment. TASK_ID is available as "
-        "$SNOW_TASK_ID; $SNOW_TASK_DIR is the absolute task directory. Write a UTF-8 JSON "
-        "object (at most 256 KiB) inside that directory and pass its absolute path. "
-        "The CLI validates the report and Git state before returning accepted. "
-        "On error, correct the indicated fields or workspace and retry in the same round.\n\n"
-        "IMPLEMENTED (implementation round): schema_version: 1; summary: non-empty text "
-        "describing the result; plan_adjustments: non-empty text describing review against "
-        "current code and any implementation adjustments (say none if unnecessary); "
-        "tests: non-empty text describing self-tests run and results; tests_passed: true; "
-        "no_change: boolean, true exactly when all project repositories have no changes. "
-        "Complete the plan, pass self-tests and update relevant tests/docs/instructions "
-        "before reporting. Preserve plan goals, acceptance criteria and original file. "
-        "Snow captures changed files and Git trees automatically. Successful reporting "
-        "authorizes the commit stage.\n\n"
-        "COMMITTED (commit round): schema_version: 1; commit_message: non-empty UTF-8 "
-        "text, at most 64 KiB, accurately summarizing the current changes. Do not modify "
-        "code or the plan. Reporting immediately commits the accepted implementation in "
-        "each changed repository; the CLI records hashes automatically. For no-change "
-        "tasks supply a message explaining the outcome; no empty commit is created. "
-        "Do not run git commit yourself. Workspace content, HEAD and branch must still "
-        "match the accepted implementation. A failed multi-repository report may have "
-        "committed earlier repositories: fix the error and retry; completed repositories "
-        "are checked and skipped. Identical accepted reports return the same receipt; "
-        "different content in an already accepted round is rejected."
+        "Any local shell can report. SNOW_TASK_SOCKET and the task environment are "
+        "not required. Pass the task id. A repeated equivalent report is accepted; "
+        "a task that is already finished returns already completed instead of failing.\n\n"
+        "DONE (free tasks): --summary is required non-empty text. The task becomes "
+        "completed and leaves the queue. Do not assume a later commit. A chat reply "
+        "is not completion. --stage implemented with a summary is accepted as the "
+        "same free completion.\n\n"
+        "IMPLEMENTED (coding), simple form: --summary is enough. Snow records the "
+        "summary and the current Git snapshots, then the existing commit round "
+        "continues. plan_adjustments, tests, tests_passed and no_change are not "
+        "required on this form.\n\n"
+        "IMPLEMENTED evidence file (coding, optional): UTF-8 JSON, at most 256 KiB, "
+        "inside the task directory. schema_version: 1; summary; plan_adjustments; "
+        "tests; tests_passed: true; no_change: boolean matching the worktree. "
+        "When SNOW_TASK_SOCKET is set this file is delivered to the running round. "
+        "Without it, the same checks run locally against the active round.\n\n"
+        "COMMITTED (coding commit round, unchanged): schema_version: 1; "
+        "commit_message: non-empty UTF-8 text, at most 64 KiB. Reporting commits "
+        "the accepted implementation. Do not run git commit yourself. Identical "
+        "reports return the same receipt; different content in an accepted round "
+        "is rejected. tests_passed is not a committed field."
     ),
     arguments=(ArgDecl(name="TASK_ID", help="Task id."),),
     options=(
-        _value("--stage", "STAGE", "implemented or committed.", required=True),
+        _value(
+            "--stage",
+            "STAGE",
+            "done (free), implemented (coding), or committed (coding commit round).",
+            required=True,
+        ),
+        _value(
+            "--summary",
+            "TEXT",
+            "Result text. Required for --stage done. Enough for a coding implemented report.",
+        ),
         _value(
             "--evidence-file",
             "FILE",
-            "Evidence JSON inside the task directory.",
-            required=True,
+            "Evidence JSON. Required for --stage committed. Optional detailed form "
+            "for coding implemented.",
         ),
     ),
     examples=(
-        'mkdir -p "$SNOW_TASK_DIR/products"',
-        'printf \'%s\\n\' \'{"schema_version":1,"summary":"Implemented the plan",'
-        '"plan_adjustments":"Reviewed current code; none needed",'
-        '"tests":"pytest: all passed","tests_passed":true,"no_change":false}\''
-        ' > "$SNOW_TASK_DIR/products/implemented.json"',
+        'snow-agent task report t-0000000000000000 --stage done --summary "Branch diff synced"',
+        'snow-agent task report t-0000000000000000 --stage implemented'
+        ' --summary "Implemented the plan"',
         'snow-agent task report "$SNOW_TASK_ID" --stage implemented'
         ' --evidence-file "$SNOW_TASK_DIR/products/implemented.json"',
-        'printf \'%s\\n\' \'{"schema_version":1,"commit_message":"feat: implement the plan"}\''
-        ' > "$SNOW_TASK_DIR/products/committed.json"',
         'snow-agent task report "$SNOW_TASK_ID" --stage committed'
         ' --evidence-file "$SNOW_TASK_DIR/products/committed.json"',
     ),
     output="stdout: acceptance receipt; --json: {schema_version, ok, status, receipt_id}.",
     errors=(
-        ("report_env_missing", "Run outside a delegated task environment."),
-        ("task_ipc_unreachable", "The execution round is not running."),
+        ("task_not_found", "No local task has this id."),
+        ("task_ipc_unreachable", "The in-round socket is set but not accepting."),
         ("stale_attempt", "The token or round no longer matches."),
-        ("invalid_stage", "The stage cannot be reported in this round."),
+        ("invalid_stage", "The stage does not apply to this task."),
         ("report_conflict", "A different report for this round already exists."),
-        ("invalid_evidence", "Fix the named missing/invalid evidence field and retry."),
+        ("invalid_evidence", "Fix the named missing or invalid field and retry."),
         ("change_list_mismatch", "no_change disagrees with actual Git changes."),
         ("commit_precondition_failed", "Workspace or HEAD changed since acceptance."),
         ("repository_set_changed", "The project repository set changed."),
         ("git_failed", "A Git operation or hook failed; fix it and retry."),
     ),
     side_effects=(
-        "Persists accepted evidence; committed reports stage and commit the accepted "
-        "changes on the execution device before returning success."
+        "Persists the report. done marks a free task completed. implemented records "
+        "snapshots so the commit round can continue. committed commits the accepted "
+        "changes before returning success."
     ),
     next_steps=("snow-agent task show TASK_ID",),
 )

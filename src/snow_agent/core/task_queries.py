@@ -38,7 +38,9 @@ _STAGE_HINTS = {
 }
 _FREE_RUNNING_HINT = (
     "The agent is running the submitted prompt. This free delegation does not"
-    " check the worktree or create a git commit."
+    " check the worktree or create a git commit. A chat reply does not finish"
+    " it. From any local shell, 'snow-agent task report TASK_ID --stage done"
+    " --summary \"...\"' marks it completed; SNOW_TASK_SOCKET is not required."
 )
 
 
