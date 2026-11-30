@@ -301,7 +301,9 @@ def test_launched_prompt_appends_report_notice_for_every_agent(
             assert user in prompt.split(task_contract.REPORT_NOTICE_MARK, 1)[0]
             notice = prompt.split(task_contract.REPORT_NOTICE_MARK, 1)[1]
             assert task["task_id"] in notice
-            assert str(store.task_dir(task["task_id"])) in notice
+            assert "TASK_ID:" not in notice
+            assert "Task directory:" not in notice
+            assert str(store.task_dir(task["task_id"])) not in notice
             assert marker in notice
             assert "task report" in notice
             assert "A chat reply is not completion" in notice
