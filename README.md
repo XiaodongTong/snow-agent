@@ -34,7 +34,7 @@
   - **工具与轮次**：Glob / Grep / Read / Write / Edit / Bash 六个工作区工具：文件工具严格限定在工作区内、可改写已有文件，`.git/`、`.env` 与密钥文件不可经文件工具触达；Bash 以工作区根为 cwd 执行 shell 命令，不受文件工具的路径与敏感文件保护约束；另有 WebFetch（读取网页与文本资源，HTML 转为可读文本）与 WebSearch（经用户自备凭据的搜索 provider 联网搜索，凭据以 `agent search` 或会话内 `/search` 配置，默认 provider 故障时自动切换）两个联网工具；轮次没有模型请求次数上限；
   - **两种使用方式**：`agent chat` 交互式多轮对话（内联运行、不占满全屏也不单独建滚动条：对话逐行打印进终端滚动缓冲，与其他输出共用终端原生滚动条，向上滚可回看前面的命令执行；`/model` 切换同协议或跨协议模型均保留当前对话上下文；`/search` 在会话内配置搜索 provider 并即时生效；运行中 enter 把草稿作为 Steer 在下一安全步进点注入当前轮、ctrl+n 排队待发（ctrl+p 提升队头，空闲时 Steer 优先逐条执行），ctrl+c 中断执行且保留全部待发项；ctrl+o 工具调用详情展开与 ctrl+t Final-only 只看结论视图，均只影响之后的输出），`agent run --task TEXT` 单轮前台执行并输出最终答案与改动文件清单（`--json` 结构化）。
   - **Goal 闭环**：把「实现 → 验证 → 修正」交给内置 Agent 自主推进，`agent run --goal TEXT`（非交互）与 `agent chat` 内的 `/goal OBJECTIVE` 共用同一闭环：每轮一个 Worker 轮次，随后按序运行可重复的 `--check` 确定性验收命令（全部退出码 0 才通过），再由独立只读 Reviewer（只有 Glob / Grep / Read 的隔离会话，不进主会话历史与会话库）对照目标核查工作区；检查失败则短路跳过评审，失败诊断与评审缺口作为下一轮的结构化反馈。硬护栏触达即停：`--max-rounds`（默认 8）、`--max-stalls`（连续停滞轮次，默认 2）、`--max-duration`（累计活跃时长，默认 30m，暂停不计时）。交互下运行中输入的普通文本成为下一轮的纠偏（`↑` 可撤回），验证通过但仍有未吸收纠偏时不会提前结项；ctrl+c 随时中断在途模型请求、检查进程组或评审并暂停（保留全部进度），可人工介入或换模型后 `/goal resume`（预算耗尽须显式增配）继续；`/goal status` 随时可用，`/goal pause` 与 `/goal clear` 分别用于运行中与暂停/终态。
-  - **用量与上下文可观测**：采集 OpenAI / Anthropic 流式 `usage`（cached / reasoning 明细），`agent run --json` 返回规范 `usage` 对象；`agent chat` 状态栏实时显示上下文窗口占比与累计 token（≥80% / ≥95% 着色告警），`/usage` 输出完整明细，为后续自动上下文压缩提供准确底座。
+  - **用量与上下文可观测**：采集 OpenAI / Anthropic 流式 `usage`（cached / reasoning 明细），`agent run --json` 返回规范 `usage` 对象；`agent chat` 状态栏实时显示上下文窗口占比与累计 token（≥80% / ≥95% 着色告警），`/usage` 输出完整明细。会话记录本身不压缩：每次请求从完整记录装配工作集，放不下的内容只从这一次请求省略。
 
 ---
 
@@ -149,7 +149,7 @@ snow-agent agent sessions list                     # 查看、检视与删除已
 
 ## 当前边界
 
-以下能力仍在规划中，尚未交付：MCP 接入与内置 Agent 的自动上下文压缩（本期已交付精确的 token / 上下文占比采集与 `needs_compaction` 判定底座）。此外，跨设备委派的 HTTP 配对通道为本期新交付（仅同一局域网，明文 HTTP），持续完善中。
+以下能力仍在规划中，尚未交付：MCP 接入。内置 Agent 不做自动上下文压缩：会话全文保留，每次请求按窗口装配工作集，`needs_compaction` 只反映最近一次请求的占用。此外，跨设备委派的 HTTP 配对通道为本期新交付（仅同一局域网，明文 HTTP），持续完善中。
 
 ---
 
