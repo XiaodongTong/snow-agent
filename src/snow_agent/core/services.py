@@ -450,8 +450,13 @@ def delegate_models(agent: str, *, host: str = "local") -> dict[str, Any]:
     return result["catalog"]
 
 
-def report_stage(task_id: str, stage: str, evidence_file: str) -> dict[str, Any]:
-    return client_report(task_id, stage, evidence_file)
+def report_stage(
+    task_id: str,
+    stage: str,
+    evidence_file: str | None = None,
+    summary: str | None = None,
+) -> dict[str, Any]:
+    return client_report(task_id, stage, evidence_file, summary=summary)
 
 
 # ---- daemon -----------------------------------------------------------------

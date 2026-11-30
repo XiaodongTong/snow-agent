@@ -251,6 +251,67 @@ def test_stage_prompts_are_thin_and_plan_first(tmp_path: Path) -> None:
     assert not any("\u4e00" <= c <= "\u9fff" for c in free_rec)
 
 
+def test_launched_prompt_appends_report_notice_for_every_agent(
+    snow_config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The worker appends the report notice; the caller's text stays first."""
+    from snow_agent.core import agent_adapters
+
+    captured: dict[str, object] = {}
+
+    class _Proc:
+        pid = None
+        credential_expires_at = None
+        session_id = None
+
+    class _Adapter:
+        def start(self, spec):
+            captured["spec"] = spec
+            return _Proc()
+
+        def resume(self, _session_id, spec):
+            captured["spec"] = spec
+            return _Proc()
+
+    monkeypatch.setattr(agent_adapters, "adapter_for", lambda _name: _Adapter)
+    store = TaskStore()
+    store.init()
+    user = "USER PROMPT stays verbatim"
+    agents = ("codex", "opencode", "claude-code", "antigravity", "zcode", "cursor")
+    cases = (
+        ("free", "implement", "--stage done", False),
+        ("coding", "implement", "--stage implemented", False),
+        ("coding", "commit", "--stage committed", True),
+    )
+    for agent in agents:
+        for workflow, stage, marker, allows_committed in cases:
+            task = store.create_task(
+                project_key="/tmp/proj",
+                agent=agent,
+                workflow=workflow,
+                input_path="input.md",
+                input_sha256="abc",
+                idempotency_key=f"{agent}-{workflow}-{stage}",
+                fingerprint=f"fp-{agent}-{workflow}-{stage}",
+            )
+            worker = Worker(store, task["task_id"])
+            worker._launch_round(store.get_task(task["task_id"]), stage, user, authorized=True)
+            prompt = captured["spec"].prompt
+            assert prompt.startswith(user), agent
+            assert user in prompt.split(task_contract.REPORT_NOTICE_MARK, 1)[0]
+            notice = prompt.split(task_contract.REPORT_NOTICE_MARK, 1)[1]
+            assert task["task_id"] in notice
+            assert str(store.task_dir(task["task_id"])) in notice
+            assert marker in notice
+            assert "task report" in notice
+            assert "A chat reply is not completion" in notice
+            assert ("--stage committed" in notice) is allows_committed
+            if workflow == "free":
+                assert "Do not assume a later commit" in notice
+            if workflow == "coding" and stage == "implement":
+                assert "before any commit" in notice
+
+
 # ---- evidence contract -----------------------------------------------------------
 
 
@@ -766,20 +827,24 @@ def test_cli_planned_commands_rejected(
     assert "not_available" in capsys.readouterr().err
 
 
-def test_cli_task_report_env_missing(
+def test_cli_task_report_without_socket_does_not_need_task_env(
     snow_config: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:
     monkeypatch.delenv("SNOW_TASK_SOCKET", raising=False)
+    monkeypatch.delenv("SNOW_REPORT_TOKEN", raising=False)
+    monkeypatch.delenv("SNOW_ATTEMPT_ID", raising=False)
     assert (
         run_cli(
             [
                 "task", "report", "t-0" * 8, "--stage", "implemented",
-                "--evidence-file", "/tmp/e.json",
+                "--summary", "done",
             ]
         )
         == 1
     )
-    assert "report_env_missing" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "report_env_missing" not in err
+    assert "task_not_found" in err
 
 
 def test_cli_task_report_bad_stage(
@@ -879,8 +944,8 @@ def test_cli_invocation_dev_checkout_pins_interpreter(
     Report commands must run the same dev code as the daemon; a released
     global shim on PATH would report into it with foreign schema handling.
     """
-    monkeypatch.setattr(delegation, "dev_checkout", lambda: True)
-    monkeypatch.setattr(delegation.shutil, "which", lambda name: "/usr/local/bin/snow-agent")
+    monkeypatch.setattr(task_contract, "dev_checkout", lambda: True)
+    monkeypatch.setattr(task_contract.shutil, "which", lambda name: "/usr/local/bin/snow-agent")
     assert delegation.cli_invocation() == [sys.executable, "-m", "snow_agent"]
 
 
@@ -892,10 +957,10 @@ def test_cli_invocation_released_install_uses_global_command(
     The agent process inherits the worker's PATH, so the bare name resolves
     to the same global entry; prompts stay portable across machines.
     """
-    monkeypatch.setattr(delegation, "dev_checkout", lambda: False)
-    monkeypatch.setattr(delegation.shutil, "which", lambda name: "/usr/local/bin/snow-agent")
+    monkeypatch.setattr(task_contract, "dev_checkout", lambda: False)
+    monkeypatch.setattr(task_contract.shutil, "which", lambda name: "/usr/local/bin/snow-agent")
     assert delegation.cli_invocation() == ["snow-agent"]
-    monkeypatch.setattr(delegation.shutil, "which", lambda name: None)
+    monkeypatch.setattr(task_contract.shutil, "which", lambda name: None)
     assert delegation.cli_invocation() == [sys.executable, "-m", "snow_agent"]
 
 
@@ -910,7 +975,7 @@ def test_dev_checkout_detection(monkeypatch: pytest.MonkeyPatch) -> None:
             return self._direct_url
 
     monkeypatch.setattr(
-        delegation.importlib.metadata,
+        task_contract.importlib.metadata,
         "distribution",
         lambda name: FakeDist(
             '{"dir_info": {"editable": true}, "url": "file:///repo/snow-agent"}'
@@ -918,22 +983,22 @@ def test_dev_checkout_detection(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert delegation.dev_checkout() is True
     monkeypatch.setattr(
-        delegation.importlib.metadata,
+        task_contract.importlib.metadata,
         "distribution",
         lambda name: FakeDist(None),
     )
     assert delegation.dev_checkout() is False
     monkeypatch.setattr(
-        delegation.importlib.metadata,
+        task_contract.importlib.metadata,
         "distribution",
         lambda name: FakeDist('{"dir_info": {"editable": false}, "url": "file:///repo"}'),
     )
     assert delegation.dev_checkout() is False
 
     def raise_missing(name: str) -> None:
-        raise delegation.importlib.metadata.PackageNotFoundError(name)
+        raise task_contract.importlib.metadata.PackageNotFoundError(name)
 
-    monkeypatch.setattr(delegation.importlib.metadata, "distribution", raise_missing)
+    monkeypatch.setattr(task_contract.importlib.metadata, "distribution", raise_missing)
     assert delegation.dev_checkout() is True
 
 

@@ -266,3 +266,115 @@ def test_reports_commit_already_staged_renames_and_deletions(report_task, capsys
     assert not (repo / "README.md").exists()
     if operation == "rename":
         assert (repo / "说明 文档.md").read_text() == "# test\n"
+
+
+def _clear_task_env(monkeypatch) -> None:
+    for name in (
+        "SNOW_TASK_SOCKET", "SNOW_REPORT_TOKEN", "SNOW_ATTEMPT_ID",
+        "SNOW_TASK_ID", "SNOW_TASK_DIR",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_summary_implemented_then_committed_without_socket(report_task, capsys, monkeypatch):
+    """Coding implemented no longer needs the socket; commit still commits."""
+    store, task_id, repo, round_at = report_task
+    _clear_task_env(monkeypatch)
+    baseline = git("rev-parse", "HEAD", cwd=repo)
+    (repo / "feature.py").write_text("VALUE = 1\n")
+    rc = run_cli([
+        "task", "report", task_id, "--stage", "implemented",
+        "--summary", "Added feature", "--json",
+    ])
+    result = json.loads(capsys.readouterr().out)
+    assert rc == 0, result
+    assert result["status"] == "accepted"
+    assert git("rev-parse", "HEAD", cwd=repo) == baseline
+    assert task_ipc.implementation_ready(store, task_id)
+    rc = run_cli([
+        "task", "report", task_id, "--stage", "implemented",
+        "--summary", "Added feature", "--json",
+    ])
+    duplicate = json.loads(capsys.readouterr().out)
+    assert rc == 0 and duplicate["receipt_id"] == result["receipt_id"]
+    rc = run_cli([
+        "task", "report", task_id, "--stage", "implemented",
+        "--summary", "different", "--json",
+    ])
+    conflict = json.loads(capsys.readouterr().out)
+    assert rc != 0 and conflict["error"]["code"] == "report_conflict"
+    round_at("commit")
+    message = {"schema_version": 1, "commit_message": "feat: add feature"}
+    rc, committed = report(store, task_id, "committed", message, capsys)
+    assert rc == 0, committed
+    assert git("rev-parse", "HEAD", cwd=repo) != baseline
+    assert git("log", "-1", "--format=%B", cwd=repo) == message["commit_message"]
+    assert store.get_task(task_id)["state"] == "running"
+
+
+def test_free_done_report_completes_without_socket(snow_config, tmp_path, monkeypatch, capsys):
+    _clear_task_env(monkeypatch)
+    store = TaskStore()
+    project = tmp_path / "proj"
+    project.mkdir()
+    first = delegation.submit_task(
+        cwd=str(project), agent="cursor", input_text="同步候选分支远端差异",
+        workflow="free", idempotency_key="free-done", title="同步分支", store=store,
+    )
+    task_id = first["task_id"]
+    store.update_task(
+        task_id, state="blocked", stage="implement",
+        blocked_reason="agent_processes_alive",
+        blocked_detail=json.dumps({"pgid": 1, "message": "still alive"}),
+    )
+    other = delegation.submit_task(
+        cwd=str(project), agent="cursor", input_text="follow up",
+        workflow="free", idempotency_key="free-next", title="后续", store=store,
+    )
+    assert task_id in {row["task_id"] for row in store.project_active_tasks(str(project.resolve()))}
+    rc = run_cli([
+        "task", "report", task_id, "--stage", "done",
+        "--summary", "分支差异已写入报告", "--json",
+    ])
+    body = json.loads(capsys.readouterr().out)
+    assert rc == 0, body
+    assert body["status"] == "accepted"
+    task = store.get_task(task_id)
+    assert task["state"] == "completed"
+    assert task["stage"] == "finalize"
+    assert task["terminal_at"]
+    holders = {row["task_id"] for row in store.project_active_tasks(task["project_key"])}
+    assert task_id not in holders
+    assert other["task_id"] in holders
+    rc = run_cli([
+        "task", "report", task_id, "--stage", "done",
+        "--summary", "另一份总结", "--json",
+    ])
+    again = json.loads(capsys.readouterr().out)
+    assert rc == 0 and again["status"] == "already_completed"
+    assert store.get_task(task_id)["state"] == "completed"
+    # The coding stage name with a summary is the same free completion.
+    parked = delegation.submit_task(
+        cwd=str(project), agent="cursor", input_text="only chat",
+        workflow="free", idempotency_key="free-impl", title="只聊天", store=store,
+    )
+    store.update_task(parked["task_id"], state="running", stage="implement")
+    rc = run_cli([
+        "task", "report", parked["task_id"], "--stage", "implemented",
+        "--summary", "聊完了", "--json",
+    ])
+    done = json.loads(capsys.readouterr().out)
+    assert rc == 0, done
+    assert store.get_task(parked["task_id"])["state"] == "completed"
+
+
+def test_report_help_documents_the_local_commands(capsys):
+    assert run_cli(["task", "report", "--help"]) == 0
+    text = capsys.readouterr().out
+    assert "--stage done" in text
+    assert "--summary" in text
+    assert "--stage implemented" in text
+    assert "--stage committed" in text
+    assert "tests_passed" in text
+    assert "commit_message" in text
+    assert "not required" in text

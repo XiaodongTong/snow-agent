@@ -13,10 +13,10 @@
 1. 发起方提交任务、目标 Agent 和工作上下文。
 2. 系统创建任务并尽快返回标识，由独立执行过程运行任务。
 3. `--workflow coding`（默认，兼容旧名 `code-change`）时，若启动前工作区已有未提交改动（如方案文档），preflight 先调用目标 Agent 在独立轮次中原样提交并由 Snow 校验提交树与祖先关系（记录到 `preflight_commits`），随后冻结基线；执行方在新的任务会话中审视当前代码、实现并自测后，通过 CLI 上报实现结论；CLI 当场校验并记录 Git 快照，直接进入提交阶段。执行方在同一会话上报 commit message，CLI 当场核对快照并提交，系统核对 Git 与进程状态后，把已核实提交（含 preflight 提交）合回提交时绑定的交付分支，只有合回完成后才结项并释放该分支队列。目标分支被外部推进、分叉、缺失或其检出工作区不干净时保留双方并阻塞，不移动该分支。交付扫描从 `--cwd` 所属仓库起，按该仓库的 `git check-ignore` 规则（`.gitignore`、`info/exclude`、全局排除文件，含否定）进行：被忽略目录不进入，其中的 Git 仓库不绑定、不记基线、不监控改动，也不参与提交、合回、干净检查或停止回滚；未被忽略的嵌套仓库仍是交付仓库，发现后不再向内继续扫描。父仓库忽略的独立子仓库不加入本任务，调用方把 `--cwd` 指到该仓库才交付它。未被忽略的 detached HEAD 仍因 `delivery_target_unverified` 不能开工。任务执行期间受管仓库产生的新提交（`HEAD` 推进）不阻塞主线任务上报与提交。
-4. `--workflow free` 时，系统把调用方提示词交给所选已交付 Agent（Codex / OpenCode / Claude Code / Antigravity / ZCode / Cursor）并运行。不要求干净工作区，不进入提交阶段，不创建 git commit。Agent 进程成功退出即结项；提示词要求写出的报告文件是调用方产物，不是 Snow 受控提交。
+4. `--workflow free` 时，系统把调用方提示词交给所选已交付 Agent（Codex / OpenCode / Claude Code / Antigravity / ZCode / Cursor）并运行，并在原文后追加固定上报说明。不要求干净工作区，不进入提交阶段，不创建 git commit。`task report TASK_ID --stage done --summary` 被接受后立即结项并释放队列；进程成功退出且尚未上报时同样结项。提示词要求写出的报告文件是调用方产物，不是 Snow 受控提交。
 5. 发起方通过任务查询获取阶段、自测结论、提交哈希和原生会话引用，按需取消或处理阻塞后恢复。`free` 的 `commits` 为空。
 
-任务执行时间不应依赖一次长时间阻塞的工具调用。`coding` 下原生 Agent 一轮结束不等于业务完成；Snow 必须校验完成上报、自测结论和 Git 提交，才能把任务标记 completed 并启动下一个方案。`free` 不以提交核验为完成条件。发起方仍可基于这些证据做进一步验收。
+任务执行时间不应依赖一次长时间阻塞的工具调用。`coding` 下原生 Agent 一轮结束不等于业务完成；Snow 必须校验完成上报、自测结论和 Git 提交，才能把任务标记 completed 并启动下一个方案。`free` 不以提交核验为完成条件。接受 `done` 上报或进程成功退出即结项。发起方仍可基于这些证据做进一步验收。
 
 ## 架构方向
 
@@ -34,7 +34,7 @@
  Agent Adapter         阶段核验 / 受控 Git
  （已交付六目标）           ▲
    │                      │
- 目标 Agent ── 任务 IPC 上报（socket + token）──┘
+ 目标 Agent ── task report（本机 task id；证据文件在有 socket 时仍走 IPC）──┘
 ```
 
 - **入口**：`delegate submit/targets/models` 与 `task list/show/cancel/pause/delete/resume/report` 已交付。调用按 `--host` 路由：本地直接读写执行核心；跨设备经局域网 HTTP 配对通道转发到执行端 daemon 的 `/v1/rpc`（一次一个 JSON 请求与响应，重试复用同一 request id，由执行端按幂等键去重）。配对通道同时校验调用凭据与来源 IP（任一不满足即拒绝；未配对请求得到统一 404，不暴露信息），且只开放委派与任务操作 `submit/targets/list/show/cancel/pause/delete/resume`（list 全程透传 limit/cursor/type 分页对象）——`models` 只在本机查询，`exec`/`command` 没有跨设备路径。MCP 接入后续交付。
@@ -58,7 +58,7 @@
 
 - **ZCode 供应商与模型**：执行端按 `delegation_model_policy.json` 使用实时权益。Start Plan 只在仍有合规可用授予时优先，顺序为 GLM-5.4、GLM-5.3-Flash，且该项必须出现在当期授予中。无合规授予、无权益、过期、额度耗尽或查询失败时，已登录且已连接的 Coding Plan 承接：个人套餐优先 GLM-5.4，否则 GLM-5.3-Flash；团队套餐去掉精确禁用的 GLM-5.3 后，用同一套餐的桌面模型，否则按目录顺序。只剩不合规型号时返回 `no_compliant_model`，不启动该型号。两种套餐都不可用或账号不可读时返回可恢复的 `agent_account_unavailable`。Start Plan 的授权模型只来自有效套餐上的 `model:` capabilities，并按生效目录做大小写无关归一；目录尚未收录的授予 ID 保留，显示名不增加模型。`known_models` 只是版本目录候选。目录按数据根、平台、Desktop 版本和端点读取 `~/.zcode/v2/runtime/provider/<platform>/<version>/endpoint-<hash>/zcode-builtin.json`；该文件缺失或无效时回退安装包目录并标注来源，同一 revision 内容冲突时采用安装包。`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` 优先于自动定位。`delegate models --agent zcode` 复用同一只读路径（不创建会话、不发送模型请求、不写任务配置）。Desktop 4.0.0 捆绑 CLI 0.18.0 已纳入已验证基线，`delegate targets` 接受 0.17.x 与 0.18.x；缺失登录或基线外版本仍给出具体诊断。目录查询、任务准备和原生启动使用同一份解析结果：显式覆盖优先，否则在生效目录通过校验时用生效目录，否则回退安装包。`--model` 由执行端按当前套餐、实时权益和委派策略校验，不可用或不合规则在模型请求前失败且不改选；省略时按自动规则选模。首次成功的套餐、模型和思考强度在各轮、续接和重试中保持不变，失效时报告阻塞原因。原生 CLI 的 standalone 账号适配仅处理 Individual Coding Plan，且对 z.ai 域名的 api-key 供应商强制客户端签名（只接受项目令牌类凭据），Snow 通过桌面包导出的凭据服务和项目令牌客户端取得请求材料：读取账号材料对齐 Desktop 4.0.0 语义（`bigmodel` 账号族优先使用 `oauth:linked_bigmodel` 中的 `accessToken` 与 `customerId`，兼容 `zai_cn` / 跨账号族关联登录）；当缓存的 BigModel 业务令牌过期被上游拒绝（如 `401 / 登录状态已过期`）或尚未关联时，以长期 `zcodejwttoken` 自动调用 `/api/v1/oauth/profile` 续签新令牌，校对 `user_id` 一致后按乐观锁（`oauth:active_provider` + `oauth:session_revision`）尽力回写 `oauth:linked_bigmodel` 并重试换取项目令牌，覆盖 Start Plan 签名与 Coding Plan 请求；账号 JWT 作为 `Authorization` 头承载网关鉴权，项目令牌写入 `access.apiKey` 满足签名握手，注入仅包含本任务所选供应商与模型的独立配置；不让原生默认模型回退到个人供应商，无头轮次注入 Desktop 包版本号满足网关官方客户端校验。任务选模元数据保存在 `zcode-model.json`，通过 `task show.model_selection` 与 `task list` 卡片展示，后续轮次固定仍合规的选择；该选择被策略拒绝或目录中已不存在时失败，不回退到禁用型号或原生默认。Cursor 使用同一策略文件：未指定模型时也启动明确的允许标准档，并把该选择写入 `model-selection.json`。请求凭据在每轮刷新并写入私有临时配置，结束/取消后清理，崩溃残留在下一次启动同任务时清理；每轮把解析到的非敏感凭据到期时间（`credential_expires_at`）记录在 `attempts` 表中供诊断（不保存密钥或令牌本身）。轮次中途因网关凭据过期（`1003 / Authorization Token已过期`）退出时，Worker 立即重新解析新凭据并以 `--resume <session-id>`（已持久化会话）或 `--continue`（未产生信封时续接当前目录最新会话）原地续跑，创建 `credential_recovery` 轮次与 `credential_expired_recovery` 步骤记录，不消耗执行失败重试预算；跨越多次 token 寿命的长任务可持续完成，但新凭据起跑后连续快速同类失败会收敛为 `paused`（`credential_expired`）并附人工处理指引。共享默认配置不变。当前平台依赖完整 macOS Desktop 安装；具体账号、目录及单任务覆盖证据见 [ZCode 选模调研](agent-delegation-research/model-selection.md)。
 
-- **轮次观察的事件形态兼容**：Codex 以 `turn.completed`/`turn.failed` 事件标记轮次结束；opencode / claude-code / antigravity / cursor 的事件流没有该信号，进程退出码即终态（cursor 的 `system/init` 启动即带 `session_id`，与 claude-code 同构）；zcode 的 stdout 是轮次结束时打印的单个 JSON 信封（无逐事件流），会话 ID 在轮次结束时才可知，被取消或中途异常退出的轮次不产生信封。Worker 观察循环统一处理：轮询期间持续持久化会话 ID 并持续读取轮次事件，进程退出后补写会话并排空尾部事件再判定；退出码非 0（或 Codex `turn.failed`）先判定是否为可恢复的凭据过期（zcode 网关 `1003 / Authorization Token已过期` 原地续跑、不计入失败预算），其余按 `agent_failed` 计入有限重试预算。`coding` 下退出码 0 不证明业务成功，仍按上报与 Git 状态判定。`free` 以进程成功退出结项，不进入提交阶段。运行中停止与 Worker 崩溃后的收养共用同一 `stop_sequence` 阶梯；信封型目标在返回信封前因普通失败退出，或会话句柄随崩溃 Worker 的 stdout 管道丢失时，恢复从不可变方案开新会话继续实现，提交阶段建立只补报剩余提交消息的新会话。
+- **轮次观察的事件形态兼容**：Codex 以 `turn.completed`/`turn.failed` 事件标记轮次结束；opencode / claude-code / antigravity / cursor 的事件流没有该信号，进程退出码即终态（cursor 的 `system/init` 启动即带 `session_id`，与 claude-code 同构）；zcode 的 stdout 是轮次结束时打印的单个 JSON 信封（无逐事件流），会话 ID 在轮次结束时才可知，被取消或中途异常退出的轮次不产生信封。Worker 观察循环统一处理：轮询期间持续持久化会话 ID 并持续读取轮次事件，进程退出后补写会话并排空尾部事件再判定；退出码非 0（或 Codex `turn.failed`）先判定是否为可恢复的凭据过期（zcode 网关 `1003 / Authorization Token已过期` 原地续跑、不计入失败预算），其余按 `agent_failed` 计入有限重试预算。`coding` 下退出码 0 不证明业务成功，仍按上报与 Git 状态判定。`free` 在提示词末尾注入上报说明；`task report --stage done --summary` 被接受后立即结项并释放队列，进程成功退出且尚未上报时同样结项，不进入提交阶段。运行中停止与 Worker 崩溃后的收养共用同一 `stop_sequence` 阶梯；信封型目标在返回信封前因普通失败退出，或会话句柄随崩溃 Worker 的 stdout 管道丢失时，恢复从不可变方案开新会话继续实现，提交阶段建立只补报剩余提交消息的新会话。
 
 Daemon 与 Worker 是独立进程；Loop 内嵌于 Worker，Adapter 接口与业务完成核验分离，CLI/MCP/Snow 内置 Agent 复用同一 Core。任务状态、轮次、回报、自测结论、提交意图与会话引用持久化在执行端 SQLite；日志不得包含凭据、令牌或用户消息正文。
 

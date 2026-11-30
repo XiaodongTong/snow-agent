@@ -8,8 +8,11 @@ prompt is the one round without a report: Snow checks its result in Git.
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import shlex
+import shutil
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -274,4 +277,85 @@ def build_free_credential_recovery_prompt() -> str:
         "Requirements: The previous round ended because the session credential expired."
         " Resume where you left off and finish the submitted task without repeating"
         " completed work.\n"
+    )
+
+
+# Appended by the worker onto every agent prompt. The caller's text stays intact.
+REPORT_NOTICE_MARK = "Snow report (required)"
+
+
+def dev_checkout() -> bool:
+    """True when this process runs the source tree via an editable install."""
+    try:
+        dist = importlib.metadata.distribution("snow-agent")
+    except importlib.metadata.PackageNotFoundError:
+        return True
+    raw = dist.read_text("direct_url.json")
+    if not raw:
+        return False
+    try:
+        return bool(json.loads(raw).get("dir_info", {}).get("editable"))
+    except json.JSONDecodeError:
+        return False
+
+
+def cli_invocation() -> list[str]:
+    """CLI entry referenced inside agent prompts and generated scripts.
+
+    A released install presents ``snow-agent``. An editable checkout keeps the
+    interpreter-pinned ``python -m snow_agent`` so the report runs this tree.
+    """
+    if not dev_checkout() and shutil.which("snow-agent"):
+        return ["snow-agent"]
+    return [sys.executable or shutil.which("python3") or "python3", "-m", "snow_agent"]
+
+
+def append_report_notice(prompt: str, task: dict[str, Any], stage: str, store: Any) -> str:
+    """Append the fixed report notice. Never rewrite the caller prompt.
+
+    Preflight pending-commit rounds do not report through ``task report``;
+    Snow checks those in Git, so this notice is not added there.
+    """
+    if stage == "preflight":
+        return prompt
+    from .task_policy import is_free_workflow
+
+    task_id = str(task["task_id"])
+    task_dir = store.task_dir(task_id)
+    cli = shlex.join(cli_invocation())
+    quoted = shlex.quote(task_id)
+    if is_free_workflow(task.get("workflow")):
+        command = f'{cli} task report {quoted} --stage done --summary "<summary>"'
+        extra = (
+            "When the work is finished, report it and stop. Do not assume a later commit.\n"
+            f"Run: {command}\n"
+            "A chat reply is not completion. The task reaches a terminal state only after"
+            " Snow accepts this report.\n"
+        )
+    elif stage == "commit":
+        command = (
+            f"{cli} task report {quoted} --stage committed --evidence-file"
+            ' "<evidence.json>"'
+        )
+        extra = (
+            "This is the commit round. Report the commit message with:\n"
+            f"Run: {command}\n"
+            "A chat reply is not completion. Snow creates the git commit only after it"
+            " accepts this report. Do not run git commit yourself.\n"
+        )
+    else:
+        command = f'{cli} task report {quoted} --stage implemented --summary "<summary>"'
+        extra = (
+            "When implementation is finished, report it before any commit:\n"
+            f"Run: {command}\n"
+            "A chat reply is not completion. Only a report Snow accepts advances the task.\n"
+            "After that report is accepted, follow the existing commit round and let Snow"
+            " create the commit. Do not run git commit in this round.\n"
+        )
+    base = prompt if (not prompt or prompt.endswith("\n")) else prompt + "\n"
+    return (
+        f"{base}\n{REPORT_NOTICE_MARK}\n"
+        f"TASK_ID: {task_id}\n"
+        f"Task directory: {task_dir}\n"
+        f"{extra}"
     )

@@ -912,18 +912,23 @@ def _cmd_task_resume(parsed: ParsedInvocation) -> int:
 
 
 def _cmd_task_report(parsed: ParsedInvocation) -> int:
-    stage = str(parsed.options["--stage"])
-    if stage not in ("implemented", "committed"):
-        raise SnowError(
-            "invalid_stage",
-            f"Stage must be implemented or committed, got {stage!r}.",
-            next_steps=("Use --stage implemented or --stage committed.",),
-        )
+    evidence = parsed.options.get("--evidence-file")
+    summary = parsed.options.get("--summary")
     result = services.report_stage(
-        parsed.arguments["TASK_ID"], stage, str(parsed.options["--evidence-file"])
+        parsed.arguments["TASK_ID"],
+        str(parsed.options["--stage"]),
+        None if not isinstance(evidence, str) else evidence,
+        summary=None if not isinstance(summary, str) else summary,
     )
     if parsed.options.get("--json"):
         emit_json(success_envelope(result))
+        return 0
+    status = result.get("status")
+    if status == "already_completed":
+        print(f"Task {result.get('task_id')} is already completed.")
+        return 0
+    if status == "already_terminal":
+        print(f"Task {result.get('task_id')} is already {result.get('state')}.")
         return 0
     print(f"Report accepted: {result.get('stage')} (receipt {result.get('receipt_id')}).")
     return 0

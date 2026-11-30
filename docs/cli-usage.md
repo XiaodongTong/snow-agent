@@ -166,7 +166,7 @@ snow-agent delegate submit --host main --cwd /workspace/repo --agent codex \
 - `--title` 必填：把本次需求高度提炼为一行少于 50 个字符（最多 49 字）的标题，说清任务要做什么（不是文件名）。内部空白（含换行、制表符）折叠为单个空格并去首尾后校验；为空或达到 50 字符返回 `invalid_task_title`，漏传返回 `missing_required_option`。标题随任务持久化并纳入幂等指纹，`task list` / `task show` 以它为主要标识。
 - `--workflow` 选择委派流程，可省略，默认 `coding`（兼容旧名 `code-change`，持久层与展示统一归一为 `coding`）。选择引导：只要任务可能改动代码就必须走 `coding`；用户未明确要求 `free` 时一律用 `coding`，`free` 只用于产物不是代码改动的任务（如跑一次测试出报告、做一次调研）。两个值都作用于已交付的全部目标（codex、opencode、claude-code、antigravity、zcode、cursor）。
   - `coding`：代码变更闭环。preflight 若发现受管仓库（含未被忽略的嵌套仓库）已有未提交改动（例如刚写好的方案文档），先启动独立轮次让该任务的 Agent 将既有改动原样提交（Snow 校验提交树与分支祖先关系并记录到 `preflight_commits`；最多尝试 2 轮，仍未干净才进入 `worktree_not_clean` 阻塞，改动被篡改则以 `pending_commit_mismatch` 阻塞）；工作区干净后，若执行检出落后于交付分支则先快进或合并该分支尖端再冻结基线；Agent 在独立新会话中实现并自测，Snow 进入提交阶段并创建受控 git commit，结项前把核实过的提交合回交付分支。直接在交付分支上执行时，受控提交本身就是交付，无改动任务同样可以结项。目标分支无法合回时任务保持阻塞并占住队列。
-  - `free`：只委派。把 `--task` 或 `--file` 的提示词交给所选 Agent 并运行。不要求干净工作区，不进入提交阶段，不创建 git commit。提示词若要求写出报告文件，该文件是调用方要的产物，不是 Snow 受控提交。
+  - `free`：只委派。把 `--task` 或 `--file` 的提示词原样交给所选 Agent，并在末尾追加一段固定上报说明（含 task id、任务目录和上报命令），不改写原文。不要求干净工作区，不进入提交阶段，不创建 git commit。Agent 做完后执行说明里的 `task report TASK_ID --stage done --summary`；聊天回复不算完成。本机任意 shell 只要知道 task id 就能补报，不需要 `SNOW_TASK_SOCKET`。进程成功退出且尚未上报时同样结项。提示词若要求写出报告文件，该文件是调用方要的产物，不是 Snow 受控提交。
   - 其他值返回 `unsupported_workflow`。
 - `--file` 的路径字符串按输入时的写法随任务持久化，`task list` / `task show`（含 `--json` 的 `source_path` 字段）原样显示；`--task` 内联提交没有方案路径。
 - `--idempotency-key` 在执行端去重：同键同输入返回原任务，同键不同输入返回 `idempotency_conflict`。跨设备重试（连接断开、响应丢失）自动复用同一请求标识，不会创建第二个任务。
@@ -257,13 +257,37 @@ snow-agent task resume t-...    # 核实事实（进程/上报/Git/基线）后�
 
 Snow 等待 Agent 轮次自然结束或收到停止请求。同一交付分支（仓库公共目录 + 提交时绑定的分支）严格按入队顺序串行，持有队列执行权的只有 `queued/running/blocked/unknown`；`paused` 与终态不占位。不同分支、不同仓库可以并行，重叠仓库不并发写入。直接在原分支上执行的任务仍走受控提交；隔离检出的提交在结项阶段合回后才算完成。中断发生在临时提交之后、写回之后尚未记账、或多仓库只合回一部分时，恢复沿用已绑定的目标并复用已经落在该分支上的提交，剩余仓库核验完成后才放行后续任务。
 
-### 5. 阶段上报（由执行 Agent 调用）
+### 5. 阶段上报（由执行 Agent 或本机 shell 调用）
 
-这一节是 `coding` 的上报契约。`free` 不注入这些提示词，也不要求 `task report`；preflight 既有改动提交流程同样不要求 `task report`，由 Snow 直接在 Git 中核验提交树。
+Worker 在启动 Agent 前，于调用方提示词之后追加一段固定英文说明（不改写原文），六个已交付目标相同。说明里有当前 task id、任务目录，以及与下面命令一致的上报入口，并写明聊天回复不算完成。preflight 既有改动提交轮不追加这段说明，由 Snow 直接在 Git 中核验提交树。
 
-提示词以英文提供目标、研发要求和上报入口。Agent 先运行 `snow-agent task report --help` 获取字段与示例；帮助离线可用。实现前必须对照当前代码审视方案，保持目标和验收标准，按代码现状调整实施细节；实现中自测通过，并同步相关测试、文档和指令等 harness，不修改原方案，不自行运行 `git commit`。
+`free` 的说明要求做完就上报并结束，不要假设还会 commit：
 
-命令为 `snow-agent task report TASK_ID --stage implemented|committed --evidence-file FILE`，只在当前任务轮次环境中有效。`SNOW_TASK_ID` 是任务标识，`SNOW_TASK_DIR` 是绝对任务目录；报告文件须在该目录内，为 UTF-8 JSON，最大 256 KiB。授权绑定任务、轮次和阶段；校验与阶段动作成功并持久化后才返回 `accepted`。报错会指明缺失或不符内容及修复建议，可在当轮修正后重报。
+```bash
+snow-agent task report TASK_ID --stage done --summary "做完了什么"
+```
+
+上报被接受后任务立刻变为 `completed`（`terminal_at` 有值）并离开队列。同一任务再次上报返回已完成，不卡住。进程成功退出且还没有这份上报时，任务同样结项。
+
+`coding` 的说明要求先上报 implemented，再走既有的 commit / committed 流程。implemented 可以只给摘要，不必带 `plan_adjustments`、`tests`、`tests_passed`、`no_change`：
+
+```bash
+snow-agent task report TASK_ID --stage implemented --summary "实现了什么"
+```
+
+Snow 记下摘要和当前 Git 快照，随后已有的提交轮继续：Agent 上报 commit message，CLI 受控提交。不要自行 `git commit`。
+
+以上命令在本机任意 shell 执行，只需要 task id。不读取 `SNOW_TASK_SOCKET`，也不要求任务环境变量。
+
+可选的详细证据文件仍然可用。`coding` 的实现轮可以提交 UTF-8 JSON（最大 256 KiB，放在任务目录内）：`schema_version`、`summary`、`plan_adjustments`、`tests`、`tests_passed: true`、`no_change`。当进程环境里有 `SNOW_TASK_SOCKET` 时，这份文件交给当前轮次的 socket；没有 socket 时，对正在运行的同一轮做同样的校验。提交轮不变：
+
+```bash
+snow-agent task report TASK_ID --stage committed --evidence-file FILE
+```
+
+`commit_message` 为非空文本，最大 64 KiB。CLI 校验工作区与已接收的实现一致后直接提交并记录哈希。无变更任务仍需说明结果，不创建空提交。相同报告重复调用返回同一回执；已接收轮次不接受不同内容。
+
+实现阶段的方案审视、自测和 harness 要求仍由英文阶段提示词给出。Agent 可运行 `snow-agent task report --help` 查看字段；帮助离线可用。实现前对照当前代码审视方案，保持目标和验收标准，不修改原方案，不自行运行 `git commit`。
 
 实现阶段报告示例：
 
@@ -271,7 +295,7 @@ Snow 等待 Agent 轮次自然结束或收到停止请求。同一交付分支�
 {"schema_version":1,"summary":"已完成方案","plan_adjustments":"已对照当前代码审视，无需调整","tests":"pytest 全部通过","tests_passed":true,"no_change":false}
 ```
 
-`summary`、`plan_adjustments` 和 `tests` 必须为非空文本，`tests` 说明执行过的自测及结果，`tests_passed` 必须为 `true`，`no_change` 为布尔值且与全部仓库实际状态一致。CLI 自动采集仓库变更并记录提交依据，通过后直接进入 `commit` 阶段。`task show.validation` 展示 Agent 的自测陈述及来源。
+上面这份 JSON 是可选的详细形式：`summary`、`plan_adjustments` 和 `tests` 为非空文本，`tests_passed` 必须为 `true`，`no_change` 必须与全部仓库实际状态一致。只传 `--summary` 时不要求这些字段；CLI 仍自动采集仓库变更并记录提交依据，通过后进入 `commit` 阶段。`task show.validation` 在详细形式里展示 Agent 的自测陈述。
 
 提交阶段报告示例：
 
