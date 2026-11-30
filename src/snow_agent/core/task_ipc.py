@@ -1,11 +1,10 @@
-"""Task-local IPC: the worker's report/commit endpoint and its clients.
+"""Task reports: a local store path, plus the worker's optional unix socket.
 
-The worker listens on a unix socket inside the task directory; the agent
-environment receives the socket path plus a per-attempt token via
-``SNOW_TASK_*`` variables. The token authorizes exactly one task, attempt
-and stage; it never appears in argv, prompts or logs. Same-user access is
-what the socket permissions enforce - this constrains mistakes, not
-malicious same-user programs.
+Knowing the task id is enough to report from any local shell. ``SNOW_TASK_SOCKET``
+is not required. When that variable is set and the caller passes an evidence
+file for ``implemented`` or ``committed``, the report still goes through the
+worker's socket so the in-round token check and synchronous commit stay as
+they are. Same-user access is the trust boundary; there is no extra signature.
 """
 
 from __future__ import annotations
@@ -20,7 +19,8 @@ from typing import Any
 
 from . import task_contract, task_git
 from .errors import SnowError
-from .task_store import TaskStore, sha256_hex
+from .task_policy import is_free_workflow
+from .task_store import TERMINAL_STATES, TaskStore, sha256_hex
 
 _MAX_REQUEST_BYTES = 512 * 1024
 
@@ -303,8 +303,14 @@ def _commit_report(store: TaskStore, task_id: str, attempt_id: str, message: str
     check_commit_workspaces(store, task_id)
 
 
-def handle_report(store: TaskStore, request: dict[str, Any]) -> dict[str, Any]:
-    """Validate and perform the stage action before issuing a durable receipt."""
+def handle_report(
+    store: TaskStore, request: dict[str, Any], *, require_token: bool = True,
+) -> dict[str, Any]:
+    """Validate and perform the stage action before issuing a durable receipt.
+
+    ``require_token`` is false for a local evidence report that already named
+    the task. The socket path keeps the per-round token check.
+    """
     task_id = request.get("task_id")
     attempt_id = request.get("attempt_id")
     stage = request.get("stage")
@@ -315,7 +321,8 @@ def handle_report(store: TaskStore, request: dict[str, Any]) -> dict[str, Any]:
         raise SnowError("invalid_stage", "Use --stage implemented or --stage committed.")
     task = store.get_task(task_id)
     attempt = store.get_attempt(attempt_id)
-    _check_token(attempt, request.get("token", ""))
+    if require_token:
+        _check_token(attempt, request.get("token", ""))
     if attempt["task_id"] != task_id or attempt["state"] != "active":
         raise SnowError("stale_attempt", "The execution round is no longer active.")
     if (task["state"] != "running" or task.get("cancel_requested") or
@@ -390,13 +397,6 @@ def handle_report(store: TaskStore, request: dict[str, Any]) -> dict[str, Any]:
     return _receipt(report)
 
 
-def _receipt(report: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "ok": True, "status": "accepted", "receipt_id": report["receipt_id"],
-        "task_id": report["task_id"], "stage": report["stage"],
-    }
-
-
 def make_worker_handler(store: TaskStore):
     def handler(request: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -465,16 +465,372 @@ def _request(payload: dict[str, Any], *, timeout_s: float) -> dict[str, Any]:
     return response
 
 
-def client_report(task_id: str, stage: str, evidence_file: str) -> dict[str, Any]:
-    """Send one stage report from inside the task environment."""
-    return _request(
+def client_report(
+    task_id: str,
+    stage: str,
+    evidence_file: str | None = None,
+    summary: str | None = None,
+) -> dict[str, Any]:
+    """Record one stage report on this machine.
+
+    An evidence file for ``implemented`` or ``committed`` still uses the
+    worker socket when ``SNOW_TASK_SOCKET`` is set. Every other form writes
+    the local task store directly and does not read the task environment.
+    """
+    evidence = evidence_file if isinstance(evidence_file, str) and evidence_file else ""
+    sock = os.environ.get("SNOW_TASK_SOCKET", "")
+    if sock and evidence and stage in ("implemented", "committed"):
+        return _request(
+            {
+                "op": "report",
+                "token": os.environ.get("SNOW_REPORT_TOKEN", ""),
+                "task_id": task_id,
+                "attempt_id": os.environ.get("SNOW_ATTEMPT_ID", ""),
+                "stage": stage,
+                "evidence_file": evidence,
+            },
+            timeout_s=600.0,
+        )
+    return submit_local_report(task_id, stage, evidence_file=evidence or None, summary=summary)
+
+
+def submit_local_report(
+    task_id: str,
+    stage: str,
+    *,
+    evidence_file: str | None = None,
+    summary: str | None = None,
+    store: TaskStore | None = None,
+) -> dict[str, Any]:
+    """Accept a report from any local shell that knows the task id."""
+    if stage not in ("done", "implemented", "committed"):
+        raise SnowError(
+            "invalid_stage",
+            f"Stage must be done, implemented or committed, got {stage!r}.",
+            next_steps=("Use --stage done, --stage implemented, or --stage committed.",),
+        )
+    effective = store or TaskStore()
+    effective.init()
+    task = effective.find_task(task_id)
+    if task is None:
+        raise SnowError(
+            "task_not_found",
+            f"Task {task_id!r} does not exist on this machine.",
+            next_steps=("Run 'snow-agent task list' to see local tasks.",),
+        )
+    text = _clean_summary(summary)
+    if not text and evidence_file:
+        text = _summary_in_file(evidence_file)
+    if is_free_workflow(task.get("workflow")):
+        return _submit_free(effective, task, stage, text)
+    return _submit_coding(effective, task, stage, text, evidence_file)
+
+
+def _clean_summary(summary: str | None) -> str:
+    if not isinstance(summary, str):
+        return ""
+    text = summary.strip()
+    if "\x00" in text:
+        raise SnowError(
+            "invalid_evidence", "summary must be non-empty text without NUL bytes.",
+        )
+    return text
+
+
+def _summary_in_file(path: str) -> str:
+    """Read ``summary`` from an evidence file. Missing or unreadable yields ''."""
+    try:
+        data = task_contract.read_evidence_file(Path(path))
+    except SnowError:
+        return ""
+    return _clean_summary(data.get("summary") if isinstance(data.get("summary"), str) else None)
+
+
+def _receipt(report: dict[str, Any], *, status: str = "accepted", **extra: Any) -> dict[str, Any]:
+    body = {
+        "ok": True,
+        "status": status,
+        "receipt_id": report.get("receipt_id"),
+        "task_id": report.get("task_id"),
+        "stage": report.get("stage"),
+    }
+    body.update(extra)
+    return body
+
+
+def _terminal_result(store: TaskStore, task: dict[str, Any], stage: str) -> dict[str, Any]:
+    previous = store.latest_report(task["task_id"], stage) or store.latest_report(
+        task["task_id"], "done"
+    )
+    status = "already_completed" if task["state"] == "completed" else "already_terminal"
+    if previous is None:
+        return {
+            "ok": True, "status": status, "receipt_id": None,
+            "task_id": task["task_id"], "stage": stage, "state": task["state"],
+        }
+    return _receipt(previous, status=status, state=task["state"])
+
+
+def _submit_free(
+    store: TaskStore, task: dict[str, Any], stage: str, summary: str,
+) -> dict[str, Any]:
+    if stage == "committed":
+        raise SnowError(
+            "invalid_stage",
+            "A free task does not commit. Report it with --stage done --summary.",
+            next_steps=(
+                f"snow-agent task report {task['task_id']} --stage done --summary \"...\"",
+            ),
+        )
+    if stage not in ("done", "implemented"):
+        raise SnowError("invalid_stage", "Use --stage done for a free task.")
+    if not summary:
+        raise SnowError(
+            "invalid_evidence",
+            "summary must be non-empty text.",
+            next_steps=(
+                f"snow-agent task report {task['task_id']} --stage done --summary \"...\"",
+            ),
+        )
+    return _accept_done(store, task, summary)
+
+
+def _submit_coding(
+    store: TaskStore,
+    task: dict[str, Any],
+    stage: str,
+    summary: str,
+    evidence_file: str | None,
+) -> dict[str, Any]:
+    task_id = task["task_id"]
+    if stage == "done":
+        raise SnowError(
+            "invalid_stage",
+            "Stage done is for a free task. A coding task reports implemented.",
+            next_steps=(
+                f"snow-agent task report {task_id} --stage implemented --summary \"...\"",
+            ),
+        )
+    if stage == "implemented" and summary and not evidence_file:
+        return _accept_implemented_summary(store, task, summary)
+    if not evidence_file:
+        raise SnowError(
+            "invalid_evidence",
+            "Pass --summary, or --evidence-file for the coding report.",
+            next_steps=(
+                f"snow-agent task report {task_id} --stage implemented --summary \"...\"",
+                "A committed report still uses --evidence-file with commit_message.",
+            ),
+        )
+    return _submit_local_evidence(store, task, stage, evidence_file)
+
+
+def _accept_done(store: TaskStore, task: dict[str, Any], summary: str) -> dict[str, Any]:
+    """Mark a free task completed. Repeat calls stay successful."""
+    task_id = task["task_id"]
+    fresh = store.get_task(task_id)
+    if fresh["state"] in TERMINAL_STATES:
+        return _terminal_result(store, fresh, "done")
+    existing = store.latest_report(task_id, "done")
+    if existing is not None:
+        _finish_free(store, task_id)
+        return _receipt(existing, status="accepted")
+    attempt = _bind_attempt(store, fresh, "implement")
+    digest, path = _write_evidence(
+        store, task_id, attempt["attempt_id"], "done",
+        {"schema_version": task_contract.EVIDENCE_SCHEMA_VERSION, "summary": summary},
+    )
+    try:
+        report, _created = store.record_report(
+            task_id=task_id, attempt_id=attempt["attempt_id"], stage="done",
+            evidence_sha256=digest, evidence_path=path,
+        )
+    except SnowError as err:
+        if err.code != "report_conflict":
+            raise
+        report = store.latest_report(task_id, "done") or {}
+    _finish_free(store, task_id)
+    return _receipt(report, status="accepted")
+
+
+def _finish_free(store: TaskStore, task_id: str) -> None:
+    store.update_task(task_id, stage="finalize")
+    store.mark_terminal(task_id, "completed")
+    already = any(
+        step["detail"].get("source") == "report"
+        for step in store.steps_for(task_id, kind="completed")
+    )
+    if not already:
+        store.add_step(
+            task_id, "finalize", "completed",
+            {"workflow": "free", "source": "report"},
+        )
+
+
+def _accept_implemented_summary(
+    store: TaskStore, task: dict[str, Any], summary: str,
+) -> dict[str, Any]:
+    """Record a coding implementation report without the socket or extra fields.
+
+    Snapshots are captured the same way as an evidence report, so the existing
+    commit round can still commit. The task is not marked completed here.
+    """
+    task_id = task["task_id"]
+    fresh = store.get_task(task_id)
+    if fresh["state"] in TERMINAL_STATES:
+        return _terminal_result(store, fresh, "implemented")
+    if not store.repos_for(task_id):
+        raise SnowError(
+            "invalid_stage",
+            "Implementation can be reported after preflight freezes the repositories.",
+            next_steps=("Wait until the task is in the implement stage, then report again.",),
+        )
+    _assert_plan_intact(fresh)
+    snapshots = _check_workspace_baselines(store, fresh)
+    attempt = _bind_attempt(store, fresh, "implement")
+    data = {"schema_version": task_contract.EVIDENCE_SCHEMA_VERSION, "summary": summary}
+    digest, path = _write_evidence(store, task_id, attempt["attempt_id"], "implemented", data)
+    previous = store.report_for(task_id, attempt["attempt_id"], "implemented")
+    if previous is not None:
+        if previous["evidence_sha256"] != digest:
+            raise SnowError(
+                "report_conflict",
+                "A different implemented report was already accepted.",
+                next_steps=("Reuse the accepted summary, or resume if the task is paused.",),
+            )
+        _maybe_continue_commit(store, fresh)
+        return _receipt(previous)
+    report, created = store.record_report(
+        task_id=task_id, attempt_id=attempt["attempt_id"], stage="implemented",
+        evidence_sha256=digest, evidence_path=path,
+    )
+    if created:
+        store.add_step(task_id, "implement", "implementation_accepted", {
+            "evidence_sha256": digest,
+            "snapshots": [snapshot.to_dict() for snapshot in snapshots.values()],
+        })
+    _maybe_continue_commit(store, fresh)
+    return _receipt(report)
+
+
+def _assert_plan_intact(task: dict[str, Any]) -> None:
+    input_path = Path(task["input_path"])
+    try:
+        digest = sha256_hex(input_path.read_bytes())
+    except OSError as err:
+        raise SnowError(
+            "invalid_evidence", "The original plan snapshot cannot be read.",
+            next_steps=("Restore the original plan snapshot before reporting.",),
+        ) from err
+    if digest != task["input_sha256"]:
+        raise SnowError(
+            "invalid_evidence", "The original plan snapshot was modified.",
+            next_steps=("Restore the original plan snapshot before reporting.",),
+        )
+
+
+def _bind_attempt(store: TaskStore, task: dict[str, Any], attempt_stage: str) -> dict[str, Any]:
+    active = store.active_attempt(task["task_id"], attempt_stage)
+    if active is not None:
+        return active
+    prior = store.attempts_for(task["task_id"], attempt_stage)
+    if prior:
+        return prior[-1]
+    return store.create_attempt(task["task_id"], attempt_stage, "start")
+
+
+def _write_evidence(
+    store: TaskStore, task_id: str, attempt_id: str, stage: str, data: dict[str, Any],
+) -> tuple[str, str]:
+    try:
+        raw = json.dumps(data, ensure_ascii=False, sort_keys=True, allow_nan=False).encode("utf-8")
+    except (UnicodeError, ValueError) as err:
+        raise SnowError(
+            "invalid_evidence", "Evidence must use valid Unicode and finite JSON numbers.",
+        ) from err
+    if len(raw) > task_contract.MAX_EVIDENCE_BYTES:
+        raise SnowError(
+            "invalid_evidence",
+            f"The evidence exceeds {task_contract.MAX_EVIDENCE_BYTES} bytes.",
+        )
+    digest = sha256_hex(raw)
+    evidence_store = store.evidence_dir(task_id)
+    evidence_store.mkdir(parents=True, exist_ok=True, mode=0o700)
+    persisted = evidence_store / f"{attempt_id}-{stage}-{digest}.json"
+    tmp = persisted.with_suffix(".tmp")
+    with open(tmp, "wb") as handle:
+        handle.write(raw)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, persisted)
+    os.chmod(persisted, 0o600)
+    return digest, str(persisted)
+
+
+def _agent_still_alive(store: TaskStore, task: dict[str, Any]) -> bool:
+    """True when the task's agent process or recorded process group is alive."""
+    from .task_stop import _blocked_pgid
+    from .util import group_alive, process_alive, process_start_time
+
+    active = store.active_attempt(task["task_id"], task["stage"])
+    if active is not None:
+        pid = active.get("agent_pid")
+        if pid and (
+            process_alive(pid, active.get("agent_started_at"))
+            or (process_start_time(pid) is None and group_alive(int(pid)))
+        ):
+            return True
+    pgid = _blocked_pgid(task)
+    return pgid is not None and group_alive(pgid)
+
+
+def _maybe_continue_commit(store: TaskStore, task: dict[str, Any]) -> None:
+    """Requeue a parked coding task into the existing commit round.
+
+    A running worker is left alone: it observes the stored report and commits
+    after the agent exits. A live agent process is not raced.
+    """
+    fresh = store.get_task(task["task_id"])
+    if fresh["state"] not in ("blocked", "paused", "unknown"):
+        return
+    if _agent_still_alive(store, fresh):
+        return
+    store.requeue_task(fresh["task_id"], stage="commit", tail=True)
+    store.update_task(
+        fresh["task_id"],
+        blocked_reason=None,
+        blocked_detail=None,
+        attempt_count=0,
+        resume_granted=1,
+    )
+
+
+def _submit_local_evidence(
+    store: TaskStore, task: dict[str, Any], stage: str, evidence_file: str,
+) -> dict[str, Any]:
+    """Run the existing evidence checks in-process, without a socket."""
+    if stage not in ("implemented", "committed"):
+        raise SnowError("invalid_stage", "Use --stage implemented or --stage committed.")
+    attempt_stage = "implement" if stage == "implemented" else "commit"
+    active = store.active_attempt(task["task_id"], attempt_stage)
+    if active is None or task["state"] != "running":
+        raise SnowError(
+            "invalid_stage",
+            "This evidence report needs the task to be in that running round.",
+            next_steps=(
+                "For implementation, use --stage implemented --summary \"...\""
+                " from any local shell.",
+                "A committed report runs during the commit round.",
+            ),
+        )
+    return handle_report(
+        store,
         {
             "op": "report",
-            "token": os.environ.get("SNOW_REPORT_TOKEN", ""),
-            "task_id": task_id,
-            "attempt_id": os.environ.get("SNOW_ATTEMPT_ID", ""),
+            "task_id": task["task_id"],
+            "attempt_id": active["attempt_id"],
             "stage": stage,
             "evidence_file": evidence_file,
         },
-        timeout_s=600.0,
+        require_token=False,
     )
