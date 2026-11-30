@@ -29,6 +29,10 @@ Guarantees:
   executed Write is never replayed. The files the turn created or modified
   (:class:`~snow_agent.core.agent_tools.FileChange` entries) are reported
   with the terminal event.
+- The stored transcript is always-on: it is never summarized or truncated.
+  Each model call gets a working context assembled from that full transcript
+  so the request fits the active budget. Messages that do not fit are left
+  out of that call only.
 - Mid-turn steer messages (``delivery="steer"`` items of the session's
   :class:`~snow_agent.core.agent_inbox.SessionInbox`) are injected only at
   safe step boundaries — after a tool batch is fully paired, or right after
@@ -59,11 +63,13 @@ from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from .agent_context import WorkingContext, assemble_working_context, assembly_input_budget
 from .agent_inbox import InboxItem, SessionInbox
 from .agent_models import ModelEntry, ThinkingChoice
 from .agent_tools import FileChange, WorkspaceTools
 from .agent_usage import ContextUsageSnapshot, SessionUsageTracker, resolve_context_window
 from .errors import SnowError
+from .logutil import log_event
 from .model_adapter import (
     AssistantDone,
     ModelAdapter,
@@ -235,6 +241,11 @@ class LoopLimits:
     request_timeout: float = 180.0
     #: Maximum serialized size in bytes of one tool result envelope.
     max_tool_result_bytes: int = 64 * 1024
+    #: Input-token cap for one model call. ``None`` derives the cap from the
+    #: active model's context window and, when that window is unknown, sends
+    #: the full transcript. A positive value is the exact cap (tests and
+    #: callers). Omitted messages stay in the session transcript.
+    context_token_budget: int | None = None
 
 
 def _clip_utf8(text: str, budget: int) -> str:
@@ -390,10 +401,12 @@ class AgentSession:
         return self._usage_tracker.snapshot()
 
     def needs_compaction(self, threshold: float = 0.8) -> bool:
-        """Whether the context window occupancy reached ``threshold``.
+        """Whether the latest request occupancy reached ``threshold``.
 
-        The single compaction signal for any future automatic history
-        compaction; ``False`` when the window or occupancy is unknown.
+        This only reads the usage tracker's context ratio. It does not
+        summarize, rewrite or drop stored history. Each model call assembles
+        a working context from the full transcript instead. ``False`` when
+        the window or occupancy is unknown.
         """
         ratio = self._usage_tracker.snapshot().context_ratio
         return ratio is not None and ratio >= threshold
@@ -520,8 +533,12 @@ class AgentSession:
         try:
             self._history.append(neutral_user_message(user_text))
             while True:  # no request limit: until a final answer, cancel or error
+                working = self._working_context()
                 stream = self._adapter.stream(
-                    self._history, self._tools.schemas(), api_key, thinking=self._thinking
+                    working.messages,
+                    self._tools.schemas(),
+                    api_key,
+                    thinking=self._thinking,
                 )
                 anext_task: asyncio.Future[Any] | None = None
                 cancel_task = loop.create_task(self._cancel_event.wait())
@@ -621,11 +638,12 @@ class AgentSession:
                     )
                     return
 
-                self._history.extend(normalize_neutral_message(assistant_message))
-                # The assistant message is part of the context now: report
-                # the occupancy (provider-derived or estimated) for this
-                # sub-request before the loop continues.
-                self._usage_tracker.update_context(self._history)
+                new_messages = normalize_neutral_message(assistant_message)
+                self._history.extend(new_messages)
+                # Occupancy follows this call: provider usage when reported,
+                # otherwise the assembled working context plus the reply.
+                # The stored transcript can be larger and is not the call.
+                self._usage_tracker.update_context((*working.messages, *new_messages))
                 yield UsageUpdated(self._usage_tracker.snapshot())
                 if not batch:
                     # Safe step boundary 2 (tool-free response): before the
@@ -862,6 +880,30 @@ class AgentSession:
         return _bounded_tool_result(result, self._limits.max_tool_result_bytes)
 
     # ---- helpers -----------------------------------------------------------------
+
+    def _assembly_budget(self) -> int | None:
+        """Input-token cap for the next model call, or ``None`` for no cap."""
+        override = self._limits.context_token_budget
+        if override is not None:
+            return override
+        return assembly_input_budget(self._usage_tracker.context_window)
+
+    def _working_context(self) -> WorkingContext:
+        """Messages for the next model call; the transcript is not modified."""
+        assembled = assemble_working_context(
+            self._history,
+            budget_tokens=self._assembly_budget(),
+            primer_count=self._primer_count,
+        )
+        if assembled.omitted_count:
+            log_event(
+                "agent_context_assembled",
+                budget=assembled.budget_tokens,
+                kept=len(assembled.messages),
+                omitted=assembled.omitted_count,
+                estimated_tokens=assembled.estimated_tokens,
+            )
+        return assembled
 
     def _restore_history(self, snapshot: list[NeutralMessage]) -> None:
         """Restore the in-place history to the pre-turn snapshot."""
