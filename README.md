@@ -84,7 +84,7 @@ snow-agent delegate submit --cwd /path/to/repo --agent codex \
   --title '高度提炼的需求标题' --file ./plans/feat.md
 snow-agent task show <task_id>                     # 查询执行阶段、验证结果与提交状态
 ```
-提交后即可关闭终端，后台守护进程接管排队与执行；默认 `coding` 在启动前若发现工作区已有未提交改动（如新写的方案文档）会先让 Agent 提交，并在任务完成且验证通过后自动受控提交 Git。只想把提示词交给 Agent、不要求干净工作区也不创建提交时，加 `--workflow free`（六个已交付目标相同）。使用 `snow-agent task list/cancel/pause/delete/resume` 可随时查看和管理任务：失败自动有限重试（3 次执行后暂停释放队列），列表按执行队列与终态历史两个视图分页展示，更早的终态历史自动归档并经 `task list --type history` 查看。
+提交后即可关闭终端，后台守护进程接管排队与执行；默认 `coding` 在启动前若发现工作区已有未提交改动（如新写的方案文档）会先让 Agent 提交，并在任务完成且验证通过后自动受控提交 Git。只想把提示词交给 Agent、不要求干净工作区也不创建提交时，加 `--workflow free`（六个已交付目标相同；做完后本机 `snow-agent task report <task-id> --stage done --summary "..."` 即可结项，不必带任务环境变量）。使用 `snow-agent task list/cancel/pause/delete/resume` 可随时查看和管理任务：失败自动有限重试（3 次执行后暂停释放队列），列表按执行队列与终态历史两个视图分页展示，更早的终态历史自动归档并经 `task list --type history` 查看。
 
 需要固定某次任务的模型时，先查目录再随任务指定（不指定则沿用各 Agent 自己的当前模型；ZCode 始终由账号套餐固定）：
 ```bash

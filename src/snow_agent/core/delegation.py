@@ -8,11 +8,7 @@ comes from the task store sequence.
 
 from __future__ import annotations
 
-import importlib.metadata
-import json
 import os
-import shutil
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -844,41 +840,21 @@ def model_catalog(agent: str) -> dict[str, Any]:
 # ---- misc helpers used by the worker ------------------------------------------
 
 
-def cli_invocation() -> list[str]:
-    """CLI entry referenced inside agent prompts and generated scripts.
+def task_completed(store: TaskStore, task_id: str) -> bool:
+    """True once the task has been marked completed.
 
-    A released install (wheel from PyPI, ``uv tool install`` / ``pipx``, or a
-    non-editable local install) presents the bare ``snow-agent`` command: the
-    agent process inherits the worker's environment (adapters spawn with
-    ``{**os.environ, ...}``), so the name resolves to the same global entry
-    the daemon was started with, and prompts stay portable across machine,
-    reinstall and upgrade. A dev checkout (editable install) keeps the
-    interpreter-pinned module invocation even when a released shim exists on
-    PATH, so report commands run the same dev code as the daemon and stay
-    schema-compatible (also what the test harness relies on: a PATH
-    ``python3`` cannot import the dev package).
+    A local ``task report --stage done`` sets this while the worker may still
+    be observing the agent. The worker must not overwrite that state.
     """
-    if not dev_checkout() and shutil.which("snow-agent"):
-        return ["snow-agent"]
-    return [sys.executable or shutil.which("python3") or "python3", "-m", "snow_agent"]
+    row = store.find_task(task_id)
+    return row is not None and row["state"] == "completed"
+
+
+def cli_invocation() -> list[str]:
+    """CLI entry referenced inside agent prompts and generated scripts."""
+    return task_contract.cli_invocation()
 
 
 def dev_checkout() -> bool:
-    """True when this process runs the source tree via an editable install.
-
-    Detected from install metadata instead of a config switch: wheel installs
-    have no ``direct_url.json`` (or a non-editable one), while PEP 660
-    editable installs record ``dir_info.editable = true`` pointing at the
-    source tree.
-    """
-    try:
-        dist = importlib.metadata.distribution("snow-agent")
-    except importlib.metadata.PackageNotFoundError:
-        return True  # bare source tree without any installation
-    raw = dist.read_text("direct_url.json")
-    if not raw:
-        return False
-    try:
-        return bool(json.loads(raw).get("dir_info", {}).get("editable"))
-    except json.JSONDecodeError:
-        return False
+    """True when this process runs the source tree via an editable install."""
+    return task_contract.dev_checkout()
