@@ -310,18 +310,19 @@ def cli_invocation() -> list[str]:
     return [sys.executable or shutil.which("python3") or "python3", "-m", "snow_agent"]
 
 
-def append_report_notice(prompt: str, task: dict[str, Any], stage: str, store: Any) -> str:
+def append_report_notice(prompt: str, task: dict[str, Any], stage: str, _store: Any) -> str:
     """Append the fixed report notice. Never rewrite the caller prompt.
 
     Preflight pending-commit rounds do not report through ``task report``;
-    Snow checks those in Git, so this notice is not added there.
+    Snow checks those in Git, so this notice is not added there. The task id
+    appears only inside the report command. ``SNOW_TASK_DIR`` stays in the
+    agent environment and is not written into this notice.
     """
     if stage == "preflight":
         return prompt
     from .task_policy import is_free_workflow
 
     task_id = str(task["task_id"])
-    task_dir = store.task_dir(task_id)
     cli = shlex.join(cli_invocation())
     quoted = shlex.quote(task_id)
     if is_free_workflow(task.get("workflow")):
@@ -353,9 +354,4 @@ def append_report_notice(prompt: str, task: dict[str, Any], stage: str, store: A
             " create the commit. Do not run git commit in this round.\n"
         )
     base = prompt if (not prompt or prompt.endswith("\n")) else prompt + "\n"
-    return (
-        f"{base}\n{REPORT_NOTICE_MARK}\n"
-        f"TASK_ID: {task_id}\n"
-        f"Task directory: {task_dir}\n"
-        f"{extra}"
-    )
+    return f"{base}\n{REPORT_NOTICE_MARK}\n{extra}"
