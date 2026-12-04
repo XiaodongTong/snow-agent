@@ -35,6 +35,7 @@ from snow_agent.core.agent_loop import (
     TurnFinished,
 )
 from snow_agent.core.agent_tools import FileChange
+from snow_agent.entrypoints.agent_tui.thinking_row import ThinkingRow
 
 
 async def _submit(app: Any, pilot: Any, draft: str) -> None:
@@ -91,6 +92,57 @@ def test_scripted_turn_streams_transcript_in_order(tmp_path: Path) -> None:
             )
             answer_index = next(i for i, line in enumerate(body) if line == "All done.")
             assert answer_index < files_index
+
+    asyncio.run(scenario())
+
+
+def test_thinking_stays_one_line_until_the_header_opens(tmp_path: Path) -> None:
+    """Scrollback keeps the last line; the header click and ctrl+e show the rest."""
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(
+        first,
+        [
+            [
+                ThinkingDelta("alpha line\n"),
+                ThinkingDelta("beta line\n"),
+                TextDelta("Done.\n"),
+                TurnFinished("Done.\n", ()),
+            ]
+        ],
+    )
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            await _submit(app, pilot, "think")
+            lines = transcript_lines(app)
+            assert "beta line" in lines
+            assert "alpha line" not in lines
+            row = app.query_one("#thinking-row", ThinkingRow)
+            assert row.display is True
+            assert row.expanded is False
+            assert row.size.height == 1
+            await pilot.click(row)
+            await pilot.pause()
+            assert row.expanded is True
+            opened = str(row.content)
+            assert "alpha line" in opened
+            assert "beta line" in opened
+            assert row.size.height > 1
+            await pilot.click(row, offset=(1, 1))
+            await pilot.pause()
+            assert row.expanded is True  # only the header line folds it
+            await pilot.click(row, offset=(1, 0))
+            await pilot.pause()
+            assert row.expanded is False
+            assert row.size.height == 1
+            await pilot.press("ctrl+e")
+            await pilot.pause()
+            assert row.expanded is True
+            await pilot.press("ctrl+e")
+            await pilot.pause()
+            assert row.expanded is False
 
     asyncio.run(scenario())
 

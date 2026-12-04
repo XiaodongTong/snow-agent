@@ -92,7 +92,7 @@ _MODEL_PICKER_HINT = "↑/↓ select · enter confirm · esc cancel"
 _TURN_MESSAGE = "write a file then summarize"
 _TURN_ORDER_MARKERS = (
     "❯ " + _TURN_MESSAGE,
-    "thinking line one.",
+    "thinking line two.",
     "→ Write ok",
     "Here is the summary.",
     "Key points",
@@ -259,7 +259,7 @@ def test_inline_streamed_turn_order_tool_call_and_files_note(tmp_path: Path) -> 
     """One real streamed turn in the raw stream, then the double-ctrl+c exit.
 
     After the banner the stream must show, in order: the user block, the
-    thinking line, the tool row, the answer with its fenced code block and
+    one-line thinking summary, the tool row, the answer with its fenced code block and
     the created-files note; a region frame with state ``ready`` renders after
     the last answer line. The Write tool call really creates the file, and
     the double Ctrl+C path exits cleanly with the same byte tail as /exit.
