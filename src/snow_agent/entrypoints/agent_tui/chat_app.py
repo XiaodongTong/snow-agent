@@ -62,6 +62,7 @@ from .session_picker import (
 )
 from .setup_hosts import ProviderSetupScreen
 from .terminal import EofAwareLinuxInlineDriver
+from .thinking_row import ThinkingRow
 from .transcript import TranscriptPalette, TranscriptWriter
 
 #: The context row's fixed key hints (right side).
@@ -256,6 +257,8 @@ class AgentTuiApp(App[None]):
             width=max(1, self.size.width),
             palette=self._transcript_palette(),
         )
+        self._thinking_row = ThinkingRow()
+        self._writer.on_thinking = self._thinking_row.handle
         self._chat = ChatSession(
             entry,
             tools,
@@ -372,6 +375,7 @@ class AgentTuiApp(App[None]):
     def compose(self) -> ComposeResult:
         yield self._queue_view
         yield self._command_menu
+        yield self._thinking_row
         yield self._input
         with Horizontal(id="status-row"):
             yield self._status_widget
@@ -1302,6 +1306,9 @@ class AgentTuiApp(App[None]):
         self._writer.post_line(note, "note")
 
     # ---- view toggles -----------------------------------------------------------
+
+    def toggle_thinking(self) -> None:
+        self._thinking_row.toggle()
 
     def toggle_final_only(self) -> None:
         """ctrl+t / /view: later turns print only answers, errors and files."""

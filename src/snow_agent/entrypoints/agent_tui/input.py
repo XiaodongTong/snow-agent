@@ -27,6 +27,7 @@ class ChatInputActions(Protocol):
     def open_key_help(self) -> None: ...
     def toggle_tool_detail(self) -> None: ...
     def toggle_final_only(self) -> None: ...
+    def toggle_thinking(self) -> None: ...
     def execute_command(self, text: str) -> None: ...
     def submit_message(self, text: str) -> None: ...
     def submit_steer(self, text: str) -> None: ...
@@ -55,6 +56,7 @@ class ChatInput(TextArea):
         Binding("ctrl+r", "history_search", "History", show=False),
         Binding("ctrl+o", "toggle_tool_detail", "Tool detail", show=False),
         Binding("ctrl+t", "toggle_view", "Final", show=False),
+        Binding("ctrl+e", "toggle_thinking", "Thinking", show=False),
         Binding("question_mark", "open_help", "Help", show=False),
         Binding("alt+b", "cursor_word_left", show=False),
         Binding("alt+f", "cursor_word_right", show=False),
@@ -225,6 +227,8 @@ class ChatInput(TextArea):
             actions.toggle_tool_detail()
         elif key == "ctrl+t":
             actions.toggle_final_only()
+        elif key == "ctrl+e":
+            actions.toggle_thinking()
         elif key == "up":
             self.handle_input_up()
         elif key == "down":
@@ -270,6 +274,9 @@ class ChatInput(TextArea):
 
     def action_toggle_view(self) -> None:
         self._actions.toggle_final_only()
+
+    def action_toggle_thinking(self) -> None:
+        self._actions.toggle_thinking()
 
     def action_open_help(self) -> None:
         if self.text == "":

@@ -134,6 +134,7 @@ def _key_help_lines() -> list[str]:
         "  ctrl+r          search session input history",
         "  ctrl+o          tool detail on later tool rows",
         "  ctrl+t          final-only output (also /view)",
+        "  ctrl+e          expand or collapse the one-line thinking view",
         "  up / down       recall pending or drafts (cursor first)",
         "  pgup/dn, ^end   move the draft cursor (history scrolls in the terminal)",
         "  ^w / ^u / ^k    delete word / line start / line end",
