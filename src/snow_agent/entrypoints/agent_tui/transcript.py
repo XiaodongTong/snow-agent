@@ -39,6 +39,7 @@ from ...core.agent_loop import (
     TurnFinished,
     UsageUpdated,
 )
+from .thinking_reel import summary_line
 
 #: Fixed UTF-8 byte caps for one tool call's displayed arguments / result in
 #: the detail block; larger payloads are clipped with a marker.
@@ -223,13 +224,17 @@ class TranscriptWriter:
         self.final_only = False
         self.tool_detail = False
         self._palette = palette
+        # Optional ``(kind, text)`` listener for the live one-line thinking
+        # row. ``delta`` is a new chunk; ``clear`` drops the row. Scrollback
+        # still receives only the one-line summary when a segment closes.
+        self.on_thinking: Callable[[str, str], None] | None = None
         # Transcript-level state (never reset between turns).
         self._last_kind: str | None = None
         self._emitted = False
         self._at_blank = True  # transcript start counts as "after a blank"
         # Per-turn state (reset by begin_turn / finish_turn).
         self._streamed = ""  # raw answer text streamed this turn
-        self._think_buf = ""  # thinking text without a newline yet
+        self._thinking = ""  # current thinking segment, not yet summarized
         self._held: str | None = None  # last answer line, awaiting its context
         self._line = ""  # answer text after the last newline
         self._fence: tuple[str, str, list[str]] | None = None
@@ -327,6 +332,9 @@ class TranscriptWriter:
         """Start a user turn: flush leftovers, then print the ``❯ `` block."""
         self.finish_turn()
         self._reset_turn()
+        # The previous turn's expandable thinking row lives until the next
+        # user message; the one-line summary is already in the scrollback.
+        self._notify_thinking("clear", "")
         self._block(
             "user", [(row, "user") for row in self._hang(text, 2, "❯ ")], force_blank=True
         )
@@ -613,32 +621,26 @@ class TranscriptWriter:
 
     # ---- thinking ------------------------------------------------------------
 
-    def _stream_thinking(self, text: str) -> None:
-        self._think_buf += text
-        rows: list[str] = []
-        while True:
-            newline = self._think_buf.find("\n")
-            if newline < 0:
-                break
-            rows.extend(self._wrap(self._think_buf[:newline], self.width))
-            self._think_buf = self._think_buf[newline + 1 :]
-        if rows:
-            self._block("thinking", [(row, "thinking") for row in rows])
-        self._overflow_thinking()
+    def _notify_thinking(self, kind: str, text: str) -> None:
+        listener = self.on_thinking
+        if listener is not None:
+            listener(kind, text)
 
-    def _overflow_thinking(self) -> None:
-        """Emit completed rows once the newline-less run passes the threshold."""
-        if len(self._think_buf) <= max(_STREAM_THRESHOLD_CHARS, 3 * self.width):
+    def _stream_thinking(self, text: str) -> None:
+        """Keep the segment off the scrollback and hand it to the live row."""
+        if not text:
             return
-        rows = self._wrap(self._think_buf, self.width)
-        self._block("thinking", [(row, "thinking") for row in rows[:-1]])
-        self._think_buf = rows[-1]
+        self._thinking += text
+        self._notify_thinking("delta", text)
 
     def _close_thinking(self) -> None:
-        buf, self._think_buf = self._think_buf, ""
-        if self.final_only or not buf.strip():
+        """Commit one summary row. The live row keeps the full segment."""
+        text, self._thinking = self._thinking, ""
+        if self.final_only or not text.strip():
             return
-        self._block("thinking", [(row, "thinking") for row in self._wrap(buf, self.width)])
+        summary = summary_line(text, self.width)
+        if summary:
+            self._block("thinking", [(summary, "thinking")])
 
     # ---- answer streaming ------------------------------------------------------
 
@@ -887,6 +889,6 @@ class TranscriptWriter:
 
     def _reset_turn(self) -> None:
         self._streamed = ""
-        self._think_buf = ""
+        self._thinking = ""
         self._reset_answer()
         self._calls = {}

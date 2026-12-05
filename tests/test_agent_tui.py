@@ -1403,7 +1403,9 @@ def test_steer_and_queue_slash_commands_dispatch(tmp_path: Path) -> None:
 
 def test_ctrl_c_keeps_pending_inbox_then_double_press_exits(tmp_path: Path) -> None:
     first, second = make_entries(tmp_path)
-    session = FakeTuiSession(first, [[WaitBrief(), TurnCancelled(())]])
+    # WaitCancel, not a timed brief: typing both drafts can outlast a short
+    # sleep on a slow runner, and the turn would then consume the steer.
+    session = FakeTuiSession(first, [[WaitCancel(), TurnCancelled(())]])
     app = make_app(tmp_path, {first.id: session}, first, second)
 
     async def scenario() -> None:
@@ -1501,7 +1503,7 @@ def test_paused_inbox_recall_resume_and_keep_queueing(tmp_path: Path) -> None:
 
 def test_clear_refused_with_pending_steer(tmp_path: Path) -> None:
     first, second = make_entries(tmp_path)
-    session = FakeTuiSession(first, [[WaitBrief(), TurnFinished("one", ())]])
+    session = FakeTuiSession(first, [[WaitCancel(), TurnCancelled(())]])
     app = make_app(tmp_path, {first.id: session}, first, second)
 
     async def scenario() -> None:

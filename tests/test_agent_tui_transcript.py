@@ -175,21 +175,24 @@ def test_begin_turn_separates_turns_with_one_blank() -> None:
 # ---- thinking ------------------------------------------------------------------
 
 
-def test_thinking_streams_lines_and_threshold_flush_cjk() -> None:
-    writer, rec = make_writer(width=40)
+def test_thinking_commits_one_summary_line_when_the_segment_closes() -> None:
+    """Streaming thinking stays off the scrollback; close keeps the last line."""
+    writer, rec = make_writer(width=20)
+    seen: list[tuple[str, str]] = []
+    writer.on_thinking = lambda kind, text: seen.append((kind, text))
     feed(writer, ThinkingDelta("step one\nstep two\n"))
-    assert rec.lines == ["step one", "step two"]
-    rec.chunks.clear()
-    feed(writer, ThinkingDelta("思" * 1001))
-    # threshold max(600, 3 * 40) = 600 chars: complete wrapped rows emit now
-    assert len(rec.chunks) == 1
-    assert len(rec.lines) == 50
-    assert all(len(line) == 20 for line in rec.lines)
-    feed(writer, ThinkingDelta("\n"))
-    rows = [line for line in rec.lines if set(line) == {"思"}]
-    assert len(rows) == 51
-    assert rows[-1] == "思"
-    assert sum(len(row) for row in rows) == 1001
+    assert rec.lines == []
+    assert seen == [("delta", "step one\nstep two\n")]
+    feed(writer, TextDelta("answer\n"))
+    assert rec.lines == ["step two"]
+    assert "step one" not in rec.text
+    feed(writer, ThinkingDelta("思" * 30))
+    assert rec.lines == ["step two"]
+    writer.finish_turn()
+    summary = next(line for line in rec.lines if "思" in line)
+    assert "\n" not in summary
+    assert cell_len(summary) <= 20
+    assert summary.endswith("…")
 
 
 def test_thinking_dropped_when_final_only() -> None:
