@@ -1,8 +1,22 @@
-"""The current turn, in order, above the input: clickable thinking, then the rest.
+"""The live page: the newest blocks of the conversation, in order, above the input.
 
-Answer and tool lines print into the terminal scrollback on the next user
-turn. Until then they stay here, under the thinking row they follow, so a
-click hits the header that belongs to that segment.
+Blocks stay here while they fit the terminal, so the tool-detail switch can
+re-render every thinking and tool row still on screen. Once the page is full
+the oldest blocks move into the terminal scrollback, where lines are final;
+everything left follows when the chat exits.
+
+A block shows the rows its text prints, blank separators included: the page
+fills the terminal up to its last row, so printing a block's text above the
+region scrolls the terminal whenever the page gives up fewer rows than were
+printed, and the rows pushed off the top would be printed a second time when
+they leave the page.
+
+One widget shows the whole page and its content is rebuilt whenever a block
+arrives, grows or changes shape. Textual lays a widget out only after it
+processed the widget's mount, which is never within the burst that streams a
+reply. Rebuilt content is measured at once, so the page on screen always
+matches the blocks held, and a block's text is printed after the page gave up
+its rows.
 """
 
 from __future__ import annotations
@@ -10,30 +24,53 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from textual.containers import VerticalGroup
+from rich.text import Text
+from textual.widget import Widget
 from textual.widgets import Static
 
+from .thinking_reel import wrap_cells
 from .thinking_row import ThinkingRow
 
 _SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
 
-
-class _Held(Static):
-    """One already-rendered transcript chunk, plain on screen, raw on flush."""
-
-    DEFAULT_CSS = """
-    _Held {
-        height: auto;
-    }
-    """
-
-    def __init__(self, plain: str, raw: str) -> None:
-        super().__init__(plain, markup=False)
-        self.raw_chunk = raw
+_TICK_SECONDS = 0.04
 
 
-class TurnTail(VerticalGroup):
-    """Ordered blocks for the turn that is still on the page."""
+def _rows(chunk: str) -> list[str]:
+    """The rows a newline-terminated chunk prints, without color."""
+    rows = _SGR_RE.sub("", chunk).split("\n")
+    if rows and rows[-1] == "":
+        rows.pop()
+    return rows
+
+
+class _Text:
+    """A transcript chunk, or a tool row in its two shapes, as the rows it prints."""
+
+    thinking = False
+
+    def __init__(self, closed: str, opened: str | None = None) -> None:
+        self._shapes = (closed, opened if opened is not None else closed)
+        self._rows = (_rows(closed), _rows(opened if opened is not None else closed))
+        self.expanded = False
+
+    def lines(self, width: int) -> list[str]:
+        """Rows the block takes on the page, folded where the terminal got narrower."""
+        return [row for line in self._rows[int(self.expanded)] for row in wrap_cells(line, width)]
+
+    def commit(self, width: int) -> str:
+        """The scrollback text, in the shape shown."""
+        del width
+        text = self._shapes[int(self.expanded)]
+        return text if text.endswith("\n") else text + "\n"
+
+    def set_expanded(self, expanded: bool, width: int) -> None:
+        del width
+        self.expanded = expanded
+
+
+class TurnTail(Static):
+    """The newest blocks of the conversation that are still on the page."""
 
     DEFAULT_CSS = """
     TurnTail {
@@ -41,29 +78,35 @@ class TurnTail(VerticalGroup):
     }
     """
 
-    def __init__(self, printer: Any) -> None:
-        super().__init__(id="turn-tail")
+    def __init__(self, printer: Any, budget: Any, theme: Any = None) -> None:
+        super().__init__("", markup=False, id="turn-tail")
         self._printer = printer
+        # Rows the page may hold, asked for on every trim: the other live
+        # rows grow and shrink while the chat runs.
+        self._budget = budget
+        self._theme = theme
         self._writer: Any = None
+        # Blocks still on the page, in order; the open thinking row is one of them.
+        self._blocks: list[Any] = []
         self._open: ThinkingRow | None = None
+        self._lines = 0
+        self._width_used = 0
+        self._timer: Any = None
+        self.display = False
 
     def attach(self, writer: Any) -> None:
         self._writer = writer
 
     def emit(self, chunk: str) -> None:
         """Transcript sink: hold the chunk on the page, or pass it through."""
-        if self._holding():
-            self._mount_chunk(chunk)
-            self._trim()
+        if not self._holding():
+            self._printer(chunk)
             return
-        self._printer(chunk)
+        if chunk.strip():
+            self._keep(_Text(chunk if chunk.endswith("\n") else chunk + "\n"))
 
     def handle_thinking(self, kind: str, text: str) -> bool:
         """Route one thinking notice to the segment it belongs to."""
-        if kind == "clear":
-            self.flush()
-            self._open = None
-            return False
         if kind == "drop":
             self._discard_open()
             return False
@@ -71,80 +114,189 @@ class TurnTail(VerticalGroup):
             row, self._open = self._open, None
             if row is None:
                 return False
-            return row.handle("close", text)
+            row.reel.settle(self._width())
+            if self._holding():
+                self._changed()
+            return row.expanded and bool(row.text.strip())
         if kind != "delta":
             return False
-        return self._ensure_open().handle("delta", text)
+        row = self._ensure_open()
+        row.reel.push(text)
+        if not row.expanded:
+            row.reel.tick(self._body_width())
+        if self._holding():
+            self._changed()
+        return False
+
+    def handle_tool(self, closed: str, opened: str) -> None:
+        """One tool row in both shapes: print the one the switch asks for, or keep it."""
+        if not self._holding():
+            self._printer(opened if self._detail() else closed)
+            return
+        row = _Text(closed, opened)
+        row.expanded = self._detail()
+        self._keep(row)
+
+    def apply_detail(self) -> None:
+        """Show the thinking and tool rows on the page in the shape the switch asks for."""
+        detail, width = self._detail(), self._width()
+        for block in self._blocks:
+            block.set_expanded(detail, width)
+        self._changed()
+
+    def fit(self) -> None:
+        """Lay the live rows out, then give the page the room they left."""
+        self._relayout()
+        self.trim()
+
+    def on_resize(self, event: Any) -> None:
+        # A narrower terminal folds the lines held, and the count decides the trim.
+        if event.size.width != self._width_used:
+            self._changed()
+
+    def trim(self) -> None:
+        """Move the oldest blocks into the scrollback once the page is full."""
+        try:
+            budget = int(self._budget())
+        except Exception:  # noqa: BLE001 - before the first layout pass
+            return
+        width = self._width()
+        moved = []
+        lines = self._lines
+        while self._blocks and lines > budget:
+            block = self._blocks.pop(0)
+            moved.append(block)
+            lines -= len(block.lines(width))
+        if moved:
+            self._print(moved, width)
+
+    def flush(self) -> None:
+        """Print the page into the scrollback, unless the writer already printed it."""
+        blocks, self._blocks = self._blocks, []
+        self._open = None
+        if self._holding():
+            self._print(blocks, self._width())
+        self._stop_timer()
+
+    def on_unmount(self) -> None:
+        self._stop_timer()
+
+    def _keep(self, block: Any) -> None:
+        self._blocks.append(block)
+        self._changed()
+
+    def _changed(self) -> None:
+        """Show the blocks as they are now, then keep the page within its budget."""
+        self._rebuild()
+        self.trim()
+        self._sync_timer()
+
+    def _print(self, blocks: list[Any], width: int) -> None:
+        """Blocks leave the page and their text goes above it in one step."""
+        if not blocks:
+            return
+        if self._open is not None and self._open not in self._blocks:
+            self._open = None
+        self._rebuild()
+        self._relayout()
+        self._printer("".join(block.commit(width) for block in blocks))
+        self._sync_timer()
+
+    def _rebuild(self) -> None:
+        """Rebuild the page from the blocks; Textual measures the content at once."""
+        width = self._width()
+        self._width_used = width
+        text = Text()
+        muted = self._theme("text-muted") if self._theme is not None else None
+        lines = 0
+        for block in self._blocks:
+            style = muted if block.thinking else None
+            for line in block.lines(width):
+                if lines:
+                    text.append("\n")
+                text.append(line, style=style)
+                lines += 1
+        self._lines = lines
+        self.display = lines > 0
+        self.update(text)
+
+    def _relayout(self) -> None:
+        """Bring the layout up to date now; the batch keeps it from repainting.
+
+        ``refresh()`` only flags a change: Textual drops the cached
+        arrangements when the widget's own loop runs, which is after the pass
+        that streams a reply. A relayout before that would answer with the
+        page as it was.
+        """
+        if not self.is_mounted:
+            return
+        self._layout_updates += 1
+        for ancestor in self.ancestors:
+            if not isinstance(ancestor, Widget):
+                break
+            ancestor._clear_arrangement_cache()
+            ancestor._layout_updates += 1
+            if not ancestor.styles.auto_dimensions:
+                break
+        with self.app.batch_update():
+            self.screen._refresh_layout()
+
+    def _sync_timer(self) -> None:
+        """Run the marquee while the open row still has cells to slide."""
+        if self._animating():
+            if self._timer is None and self.is_mounted:
+                self._timer = self.set_interval(_TICK_SECONDS, self._tick)
+        else:
+            self._stop_timer()
+
+    def _tick(self) -> None:
+        if self._open is None:  # a tick already queued when the row left
+            self._stop_timer()
+            return
+        self._open.reel.tick(self._body_width())
+        self._rebuild()
+        self._sync_timer()
+
+    def _stop_timer(self) -> None:
+        if self._timer is not None:
+            self._timer.stop()
+            self._timer = None
+
+    def _animating(self) -> bool:
+        row = self._open
+        return row is not None and row.reel.is_animating(self._body_width())
+
+    def _body_width(self) -> int:
+        return self._open.reel.body_width(self._width())
+
+    def _ensure_open(self) -> ThinkingRow:
+        # Keep the same row across deltas. Without the page (headless runs)
+        # the writer prints each segment itself, so the row only keeps the shape.
+        if self._open is None:
+            self._open = ThinkingRow(self._detail())
+            if self._holding():
+                self._blocks.append(self._open)
+        return self._open
+
+    def _discard_open(self) -> None:
+        row, self._open = self._open, None
+        if row is not None and row in self._blocks:
+            self._blocks.remove(row)
+            self._changed()
 
     def _holding(self) -> bool:
         writer = self._writer
         return writer is not None and bool(writer.visual_thinking)
 
-    def _ensure_open(self) -> ThinkingRow:
-        # Keep the same row across deltas. ``is_mounted`` stays false until
-        # the mount message is processed, so a second delta in the same turn
-        # must not open another row.
-        if self._open is not None:
-            return self._open
-        self._open = ThinkingRow()
-        self.mount(self._open)
-        return self._open
+    def _detail(self) -> bool:
+        writer = self._writer
+        return writer is not None and bool(writer.tool_detail)
 
-    def _discard_open(self) -> None:
-        row, self._open = self._open, None
-        if row is not None and row.is_mounted:
-            row.remove()
-
-    def _mount_chunk(self, chunk: str) -> None:
-        plain = _SGR_RE.sub("", chunk).strip("\n")
-        if plain.strip() == "":
-            return
-        self.mount(_Held(plain, chunk if chunk.endswith("\n") else chunk + "\n"))
-
-    def flush(self) -> None:
-        """Print the turn into the scrollback and drop the widgets."""
-        if not self._holding():
-            self._open = None
-            for child in list(self.children):
-                child.remove()
-            return
-        parts: list[str] = []
-        width = self.size.width or 80
-        for child in list(self.children):
-            if isinstance(child, ThinkingRow):
-                text = child.plain_commit(width)
-            else:
-                text = getattr(child, "raw_chunk", "")
-            if text:
-                parts.append(text if text.endswith("\n") else text + "\n")
-            if child is self._open:
-                self._open = None
-            child.remove()
-        blob = "".join(parts)
-        if blob:
-            self._printer(blob)
-
-    def _trim(self) -> None:
-        """Move the oldest blocks into the scrollback once the page is full."""
-        try:
-            budget = max(6, int(self.app.size.height) - 6)
-        except Exception:  # noqa: BLE001 - before the first layout pass
-            return
-        while len(self.children) > 1 and self._lines() > budget:
-            child = self.children[0]
-            if isinstance(child, ThinkingRow):
-                text = child.plain_commit(self.size.width or 80)
-            else:
-                text = getattr(child, "raw_chunk", "")
-            if text:
-                self._printer(text if text.endswith("\n") else text + "\n")
-            if child is self._open:
-                self._open = None
-            child.remove()
-
-    def _lines(self) -> int:
-        total = 0
-        for child in self.children:
-            content = str(getattr(child, "renderable", ""))
-            total += content.count("\n") + 1
-        return total
+    def _width(self) -> int:
+        width = self.size.width
+        if width <= 0:
+            try:
+                width = int(self.app.size.width)
+            except Exception:  # noqa: BLE001 - before the first layout pass
+                width = 80
+        return max(1, width)

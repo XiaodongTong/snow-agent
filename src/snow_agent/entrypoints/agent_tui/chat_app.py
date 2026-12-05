@@ -251,7 +251,9 @@ class AgentTuiApp(App[None]):
         self._command_menu = VerticalScroll(id="command-menu")
         self._input = ChatInput(self, self._command_menu, id="input")
         self._transcript_chunks: list[str] = []
-        self._turn_tail = TurnTail(self.write_transcript_or_sink)
+        self._turn_tail = TurnTail(
+            self.write_transcript_or_sink, self._page_budget, self._theme_style
+        )
         self._writer = TranscriptWriter(
             self._turn_tail.emit,
             width=max(1, self.size.width),
@@ -259,6 +261,7 @@ class AgentTuiApp(App[None]):
         )
         self._turn_tail.attach(self._writer)
         self._writer.on_thinking = self._turn_tail.handle_thinking
+        self._writer.on_tool_row = self._turn_tail.handle_tool
         self._chat = ChatSession(
             entry,
             tools,
@@ -410,6 +413,7 @@ class AgentTuiApp(App[None]):
 
     def on_resize(self, event: Any) -> None:
         self._writer.width = max(1, event.size.width)
+        self.fit_page()
         self.call_after_refresh(self._sync_workspace_label)
 
     def _sync_workspace_label(self) -> None:
@@ -427,10 +431,11 @@ class AgentTuiApp(App[None]):
 
     # ---- transcript output ----------------------------------------------------
     #
-    # Verified inline mechanics: move back to the region's top-left, erase the
-    # region and below, print the chunk, then force an immediate region repaint
-    # (a plain refresh() would leave the region erased for ~250ms). Runs on the
-    # UI thread only; turn events are presented there already.
+    # Verified inline mechanics: back to the region's top-left, print the chunk
+    # with each row clearing its line, then force an immediate region repaint.
+    # No erase to the screen end: a page that fills the terminal turns it into
+    # a full clear, which tmux keeps in its scrollback. UI thread only; turn
+    # events are presented there already.
 
     def write_transcript_or_sink(self, chunk: str) -> None:
         """TranscriptWriter emit sink: print live inline, buffer headless only.
@@ -455,11 +460,21 @@ class AgentTuiApp(App[None]):
             chunk += "\n"
         px, py = self._previous_cursor_position
         driver.write(Control.move(-px, -py).segment.text)  # back to region top-left
-        driver.write("\x1b[0m\r\x1b[J")  # reset SGR, col 0, erase region and below
-        driver.write(chunk)
+        driver.write("\x1b[0m\r")
+        driver.write(chunk.replace("\n", "\x1b[K\n"))
         self._previous_cursor_position = Offset(0, 0)
         driver.flush()
         self.screen._compositor_refresh()
+
+    def _page_budget(self) -> int:
+        used = 2  # status and context rows
+        for widget in (self._queue_view, self._command_menu, self._input):
+            if widget.display:
+                used += widget.size.height
+        return max(6, self.size.height - used)
+
+    def fit_page(self) -> None:
+        self._turn_tail.fit()
 
     def _theme_style(self, name: str, *, dim: bool = False) -> Style | None:
         """One theme CSS variable as a rich Style (dim fallback when unset)."""
@@ -583,6 +598,7 @@ class AgentTuiApp(App[None]):
 
     def _session_changed(self) -> None:
         self._refresh_queue_view()
+        self.fit_page()
         self._update_status()
         self._update_status_model()
 
@@ -1312,25 +1328,12 @@ class AgentTuiApp(App[None]):
     def toggle_final_only(self) -> None:
         """ctrl+t / /view: later turns print only answers, errors and files."""
         self._writer.final_only = not self._writer.final_only
-        if self._writer.final_only:
-            self._writer.post_line(
-                "final-only on: later turns print only answers, errors and changed files.",
-                "note",
-            )
-        else:
-            self._writer.post_line("final-only off.", "note")
         self._update_status_model()
 
     def toggle_tool_detail(self) -> None:
-        """ctrl+o: later tool rows additionally print args and result summary."""
+        """ctrl+o: tool detail for the page and what follows; the status row reports it."""
         self._writer.tool_detail = not self._writer.tool_detail
-        if self._writer.tool_detail:
-            self._writer.post_line(
-                "tool detail on: tool rows print their arguments and result summary.",
-                "note",
-            )
-        else:
-            self._writer.post_line("tool detail off.", "note")
+        self._turn_tail.apply_detail()
         self._update_status_model()
 
     def action_chat_ctrl_c(self) -> None:

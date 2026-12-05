@@ -225,10 +225,14 @@ class TranscriptWriter:
         self.tool_detail = False
         self.visual_thinking = False
         self._palette = palette
-        # ``delta`` / ``close`` / ``drop`` / ``clear``. When ``visual_thinking``
-        # is set, the clickable row is the on-page block and close does not
-        # also print a second copy.
+        # ``delta`` / ``close`` / ``drop``. When ``visual_thinking`` is set,
+        # the expandable row is the on-page block and close does not also
+        # print a second copy.
         self.on_thinking: Callable[[str, str], bool] | None = None
+        # One finished tool row in both shapes (the line alone, and with its
+        # detail). The page shows the shape the tool-detail switch asks for,
+        # also for a row that was on it already when the switch was flipped.
+        self.on_tool_row: Callable[[str, str], None] | None = None
         # Transcript-level state (never reset between turns).
         self._last_kind: str | None = None
         self._emitted = False
@@ -333,9 +337,6 @@ class TranscriptWriter:
         """Start a user turn: flush leftovers, then print the ``❯ `` block."""
         self.finish_turn()
         self._reset_turn()
-        # The segment was written into the scrollback where it happened.
-        # Drop the expandable copy when the next user turn starts.
-        self._notify_thinking("clear", "")
         self._block(
             "user", [(row, "user") for row in self._hang(text, 2, "❯ ")], force_blank=True
         )
@@ -534,6 +535,24 @@ class TranscriptWriter:
         transcript. Markdown lines arrive pre-styled with an empty key and are
         written verbatim. Returns whether anything was emitted.
         """
+        chunk = self._compose(
+            kind, entries, force_blank=force_blank, suppress_blank=suppress_blank
+        )
+        if not chunk:
+            return False
+        self._write(chunk)
+        self._last_kind = kind
+        return True
+
+    def _compose(
+        self,
+        kind: str,
+        entries: list[tuple[str, str]],
+        *,
+        force_blank: bool = False,
+        suppress_blank: bool = False,
+    ) -> str:
+        """The chunk ``_block`` would emit for ``entries``; nothing is written."""
         want_blank = (force_blank or kind != self._last_kind) and not suppress_blank
         out: list[tuple[str, str]] = []
         if want_blank and self._emitted and not self._at_blank:
@@ -547,27 +566,26 @@ class TranscriptWriter:
                     continue
             out.append((text, key))
         if not out or all(text.strip() == "" for text, _ in out):
-            return False
+            return ""
         if self._palette is None:
-            chunk = "".join(text + "\n" if text else "\n" for text, _ in out)
-        else:
-            console = self._console()
-            for text, key in out:
-                if not text or not key:
-                    console.file.write(text + "\n" if text else "\n")
-                else:
-                    console.print(Text(text), style=self._style(key))
-            chunk = console.file.getvalue()
-        self._write(chunk)
-        self._last_kind = kind
-        return True
+            return "".join(text + "\n" if text else "\n" for text, _ in out)
+        console = self._console()
+        for text, key in out:
+            if not text or not key:
+                console.file.write(text + "\n" if text else "\n")
+            else:
+                console.print(Text(text), style=self._style(key))
+        return console.file.getvalue()
 
     def _write(self, chunk: str) -> None:
         if not chunk:
             return
+        self._mark_written(chunk)
+        self._emit(chunk)
+
+    def _mark_written(self, chunk: str) -> None:
         self._emitted = True
         self._at_blank = chunk.endswith("\n\n") or chunk == "\n"
-        self._emit(chunk)
 
     def _style(self, key: str) -> Style | None:
         if self._palette is None:
@@ -638,10 +656,10 @@ class TranscriptWriter:
         self._notify_thinking("delta", text)
 
     def _close_thinking(self) -> None:
-        """Leave the segment where it happened: a clickable row, or one transcript line.
+        """Leave the segment where it happened: an expandable row, or one transcript line.
 
-        The row stays on the page (collapsed unless it was already opened).
-        Headless runs have no clickable row, so the same line is printed.
+        The row stays on the page (collapsed unless tool detail is on).
+        Headless runs have no row, so the same line is printed.
         """
         text, self._thinking = self._thinking, ""
         if not text.strip():
@@ -860,12 +878,25 @@ class TranscriptWriter:
             row = f"→ {entry['name']} ok"
         else:
             row = f"→ {entry['name']} failed ({event.error_code})"
+        if self.on_tool_row is not None:
+            self._tool_block(row, _tool_detail_text(entry))
+            return
         entries = [(row, "tool")]
         if self.tool_detail:
             entries.extend(
                 ("  " + line, "detail") for line in _tool_detail_text(entry).splitlines()
             )
         self._block("tool", entries)
+
+    def _tool_block(self, row: str, detail: str) -> None:
+        """One tool row to the page in both shapes: the line alone, and with its detail."""
+        head = [(row, "tool")]
+        with_detail = head + [("  " + line, "detail") for line in detail.splitlines()]
+        closed = self._compose("tool", head)
+        opened = self._compose("tool", with_detail)
+        self._mark_written(closed)
+        self._last_kind = "tool"
+        self.on_tool_row(closed, opened)
 
     def _abandon_calls(self) -> None:
         """Print ``cancelled`` rows for calls that never finished."""

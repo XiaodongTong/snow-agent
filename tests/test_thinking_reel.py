@@ -93,12 +93,12 @@ def test_expand_shows_the_buffer_and_collapse_returns_to_one_row() -> None:
     reel = ThinkingReel()
     reel.push("alpha\nbeta\n")
     reel.tick(40)
-    reel.toggle()
+    reel.expanded = True
     assert reel.expanded
     assert reel.expanded_body(20) == "alpha\nbeta"
     assert reel.header_text() == "▾ thinking"
     assert not reel.is_animating(40)
-    reel.toggle()
+    reel.expanded = False
     assert not reel.expanded
     assert reel.view_line(40) == "alpha beta"
     assert "\n" not in reel.collapsed_text(40)

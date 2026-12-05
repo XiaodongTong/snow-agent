@@ -243,23 +243,18 @@ def test_inline_driver_writes_to_stdout_and_keeps_upstream_sequences() -> None:
     )
 
     async def build() -> EofAwareLinuxInlineDriver:
-        return EofAwareLinuxInlineDriver(object(), mouse=False)
+        # mouse reporting asked for all the same: drags and the wheel belong
+        # to the terminal, or selecting text and scrolling stop working
+        return EofAwareLinuxInlineDriver(object(), mouse=True)
 
     driver = asyncio.run(build())
     assert driver._file is sys.__stdout__
-    # mouse=False: no mouse sequences. mouse=True: button clicks only.
+    # mouse reporting is never enabled: the wheel keeps scrolling the scrollback
     buffer = io.StringIO()
     driver._file = buffer
     driver._enable_mouse_support()
     driver._disable_mouse_support()
     assert buffer.getvalue() == ""
-    driver._mouse = True
-    driver._enable_mouse_support()
-    enabled = buffer.getvalue()
-    assert "\x1b[?1000h" in enabled and "\x1b[?1006h" in enabled
-    assert "\x1b[?1003h" not in enabled and "\x1b[?1015h" not in enabled
-    buffer.seek(0)
-    buffer.truncate(0)
     # while the terminal is alive the write path passes data through verbatim
     driver.write("plain text")
     driver.flush()
