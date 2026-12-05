@@ -12,8 +12,8 @@ depends on Textual or the App.
 
 from __future__ import annotations
 
-import json
 import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from io import StringIO
@@ -41,17 +41,22 @@ from ...core.agent_loop import (
 from .markdown_render import SnowMarkdown, format_code_lines, highlight_code_lines
 from .palette import MARKDOWN_THEME, TranscriptPalette
 from .thinking_reel import render_thinking_rich_lines, thinking_commit_lines
-
-#: Fixed UTF-8 byte caps for one tool call's displayed arguments / result in
-#: the detail block; larger payloads are clipped with a marker.
-TOOL_DETAIL_DISPLAY_BYTES = 4096
-TOOL_RESULT_DISPLAY_BYTES = 4096
-
-#: Marker appended by ``_clip_label`` when a display text was cut.
-_TRUNCATED_MARKER = " …[truncated]"
-
-#: Tool result keys rendered as a compact summary line (in this order).
-_RESULT_SUMMARY_KEYS = ("path", "change", "exit_code", "bytes", "start_line")
+from .tool_render import (
+    DURATION_DISPLAY_MIN_MS,
+    TOOL_DETAIL_DISPLAY_BYTES,
+    TOOL_RESULT_DISPLAY_BYTES,
+    clip_utf8 as _clip_utf8,
+    is_tool_failure,
+    render_goal_check_cancelled,
+    render_goal_check_finished,
+    render_goal_check_running,
+    render_goal_review_cancelled,
+    render_goal_review_running,
+    render_goal_review_verdict,
+    render_tool_cancelled,
+    render_tool_finished,
+    render_tool_running,
+)
 
 #: Rolling context cap (in lines) kept for Pygments multi-line highlighting
 #: while streaming a very long fenced code block incrementally.
@@ -87,118 +92,6 @@ class _FenceState:
     header_emitted: bool = False
 
 
-def _clip_utf8(text: str, budget: int) -> str:
-    """Cut ``text`` to at most ``budget`` UTF-8 bytes on a character boundary."""
-    used = 0
-    out: list[str] = []
-    for char in text:
-        width = len(char.encode("utf-8"))
-        if used + width > budget:
-            break
-        out.append(char)
-        used += width
-    return "".join(out)
-
-
-def _clip_label(text: str, limit: int) -> str:
-    """Clip ``text`` to ``limit`` bytes, marking the cut for the detail block."""
-    clipped = _clip_utf8(text, limit)
-    if clipped != text:
-        return clipped + _TRUNCATED_MARKER
-    return clipped
-
-
-def _tool_result_summary(envelope: dict[str, Any]) -> str:
-    """One-line summary of a tool result envelope for the detail block.
-
-    Successful envelopes summarize their ``data`` fields (paths, change,
-    exit_code, bytes, lines / matches, plus ``timed_out``, ``truncated``
-    and ``note``); failures surface the error code and model-readable
-    message verbatim.
-    """
-    if envelope.get("ok") is True:
-        data = envelope.get("data")
-        parts = ["ok"]
-        if isinstance(data, dict):
-            for key in _RESULT_SUMMARY_KEYS:
-                if key in data:
-                    parts.append(f"{key}={data[key]}")
-            if isinstance(data.get("lines"), list):
-                parts.append(f"lines={len(data['lines'])}")
-                first = next(
-                    (
-                        item.get("text")
-                        for item in data["lines"]
-                        if isinstance(item, dict) and isinstance(item.get("text"), str)
-                    ),
-                    None,
-                )
-                if first:
-                    parts.append("first: " + _clip_utf8(first, 80))
-            if isinstance(data.get("paths"), list):
-                parts.append(f"paths={len(data['paths'])}")
-                if data["paths"]:
-                    parts.append("first: " + _clip_utf8(str(data["paths"][0]), 80))
-            if isinstance(data.get("matches"), list):
-                parts.append(f"matches={len(data['matches'])}")
-                first = data["matches"][0] if data["matches"] else None
-                if isinstance(first, dict):
-                    text = f"{first.get('path')}:{first.get('line')} {first.get('text', '')}"
-                    parts.append("first: " + _clip_utf8(text, 80))
-            if data.get("timed_out"):
-                parts.append("timed_out")
-            if data.get("truncated"):
-                parts.append("truncated")
-            if data.get("note"):
-                parts.append(f"note: {data['note']}")
-        else:
-            # A size-bounded envelope carries the clipped JSON text of data.
-            text = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
-            parts.append(_clip_utf8(text, 256))
-        if envelope.get("truncated"):
-            parts.append("truncated")
-        if envelope.get("note"):
-            parts.append(f"note: {envelope['note']}")
-        return " ".join(str(part) for part in parts)
-    error = envelope.get("error")
-    error = error if isinstance(error, dict) else {}
-    code = str(error.get("code", "unknown"))
-    message = str(error.get("message", ""))
-    return f"error[{code}]: {message}"
-
-
-def _tool_detail_text(entry: dict[str, Any]) -> str:
-    """Render one tool call's detail block from its recorded data.
-
-    Input arguments and the result summary are clipped independently at the
-    module byte caps; the data comes from the loop's tool events (the result
-    envelope exactly as the model received it), never from the workspace.
-    """
-    name = str(entry.get("name", ""))
-    arguments = entry.get("arguments")
-    raw_args = entry.get("raw_args")
-    if isinstance(arguments, dict):
-        try:
-            args_text = json.dumps(arguments, ensure_ascii=False, indent=2)
-        except (TypeError, ValueError):
-            args_text = str(arguments)
-        args_line = f"args: {args_text}"
-    elif isinstance(raw_args, str) and raw_args:
-        args_line = f"args (invalid JSON): {raw_args}"
-    else:
-        args_line = "args: (unavailable)"
-    lines = [f"tool: {name}", _clip_label(args_line, TOOL_DETAIL_DISPLAY_BYTES)]
-    envelope = entry.get("envelope")
-    if isinstance(envelope, dict):
-        summary = _tool_result_summary(envelope)
-    elif entry.get("finished"):
-        summary = "(no result reported)"
-    else:
-        summary = "(running…)"
-    lines.append(_clip_label(f"result: {summary}", TOOL_RESULT_DISPLAY_BYTES))
-    return "\n".join(lines)
-
-
 class TranscriptWriter:
     """Renders turn events into newline-terminated chunks via ``emit``.
 
@@ -230,6 +123,10 @@ class TranscriptWriter:
         # detail). The page shows the shape the tool-detail switch asks for,
         # also for a row that was on it already when the switch was flipped.
         self.on_tool_row: Callable[[str, str], None] | None = None
+        # Live tool / verification lifecycle hook: ``(phase, key, closed, opened)``
+        # where ``phase`` is ``"start"`` or ``"finish"`` so the live page shows
+        # in-progress rows at their exact position and converges them in place.
+        self.on_tool_event: Callable[[str, str, str, str], None] | None = None
         # Transcript-level state (never reset between turns).
         self._last_kind: str | None = None
         self._emitted = False
@@ -247,6 +144,8 @@ class TranscriptWriter:
         self._blank_pending = False  # collapsed blank line before the next unit
         self._text_emitted = False  # any answer content printed in this block
         self._calls: dict[str, dict[str, Any]] = {}
+        self._active_goal_check: tuple[str, int, int, str, bool] | None = None
+        self._active_goal_review: tuple[str, bool] | None = None
         self._layout: Console | None = None
 
     # ---- public API ----------------------------------------------------------
@@ -354,20 +253,7 @@ class TranscriptWriter:
             if not self.final_only:
                 self._feed_answer(event.text)
         elif isinstance(event, ToolCallStarted):
-            self._close_thinking()
-            if self.final_only:
-                # Pre-tool text was only narration; drop it unprinted.
-                self._reset_answer()
-            else:
-                self._flush_answer()
-            self._streamed = ""
-            self._calls[event.call_id] = {
-                "name": event.name,
-                "arguments": event.arguments,
-                "raw_args": event.raw_args,
-                "envelope": None,
-                "finished": False,
-            }
+            self._start_call(event)
         elif isinstance(event, ToolCallFinished):
             self._finish_call(event)
         elif isinstance(event, SteerInjected):
@@ -424,6 +310,7 @@ class TranscriptWriter:
     def goal_round_started(self, round_no: int, max_rounds: int, steering: Any) -> None:
         """Flush the previous block, then the ``goal round k/N`` divider."""
         self.finish_turn()
+        self._abandon_goal_live()
         self.divider(f"goal round {round_no}/{max_rounds}")
         entries: list[tuple[str, str]] = []
         for item in steering or ():
@@ -431,67 +318,88 @@ class TranscriptWriter:
         if entries:
             self._block("note", entries)
 
+    def goal_check_started(
+        self, round_no: int, index: int, total: int, command: str
+    ) -> None:
+        """Show an in-progress Goal check row on the live page."""
+        if self.final_only or not self.visual_thinking or self.on_tool_event is None:
+            return
+        key = f"goal-check-{round_no}-{index}"
+        lead_blank = bool(
+            self._emitted and not self._at_blank and self._last_kind != "tool"
+        )
+        rows = render_goal_check_running(
+            index, total, command, width=self.width, style_for=self._style
+        )
+        chunk = self._compose_with_lead(rows, lead_blank=lead_blank)
+        if not chunk:
+            return
+        self._active_goal_check = (key, index, total, command, lead_blank)
+        self._mark_written(chunk)
+        self._last_kind = "tool"
+        self.on_tool_event("start", key, chunk, chunk)
+
     def goal_check_result(self, index: int, total: int, outcome: CheckOutcome) -> None:
         """One check row; failures always print, successes honor final-only."""
-        label = "timed out" if outcome.timed_out else f"exit {outcome.exit_code}"
-        seconds = outcome.duration_ms / 1000
-        command = _clip_utf8(outcome.command.replace("\n", " "), 96)
-        if outcome.passed:
-            if self.final_only:
-                return
-            entries: list[tuple[str | Text, str]] = [
-                self._check_row_entry(index, total, f"ok ({seconds:.1f}s): {command}", passed=True)
-            ]
-            kind = "tool"
-        else:
-            entries = [
-                (
-                    f"→ check [{index}/{total}] failed ({label}, {seconds:.1f}s): {command}",
-                    "error",
-                )
-            ]
-            kind = "error"
-        if self.tool_detail:
-            detail = self._goal_check_detail(outcome)
-            entries.extend(("  " + row, "detail") for row in detail.splitlines())
-        self._block(kind, entries)
+        active = self._active_goal_check
+        self._active_goal_check = None
+        if outcome.passed and self.final_only:
+            return
+        closed_rows, opened_rows = render_goal_check_finished(
+            index, total, outcome, width=self.width, style_for=self._style
+        )
+        live = active is not None and active[1] == index and active[2] == total
+        key = active[0] if live else f"goal-check-{index}"
+        lead_blank = active[4] if live else False
+        self._emit_tool_pair(
+            call_id=key,
+            kind="tool",
+            closed_rows=closed_rows,
+            opened_rows=opened_rows,
+            live=live,
+            lead_blank=lead_blank,
+        )
 
-    def _goal_check_detail(self, outcome: CheckOutcome) -> str:
-        lines = []
-        if outcome.stdout_excerpt.strip():
-            lines.append("stdout:")
-            lines.extend(
-                _clip_label(outcome.stdout_excerpt, TOOL_RESULT_DISPLAY_BYTES).splitlines()
-            )
-        if outcome.stderr_excerpt.strip():
-            lines.append("stderr:")
-            lines.extend(
-                _clip_label(outcome.stderr_excerpt, TOOL_RESULT_DISPLAY_BYTES).splitlines()
-            )
-        if outcome.truncated:
-            lines.append("(output truncated)")
-        return "\n".join(lines) or "(no output)"
+    def goal_review_started(self, round_no: int, model_id: str) -> None:
+        """Show an in-progress Goal reviewer row on the live page."""
+        del model_id
+        if self.final_only or not self.visual_thinking or self.on_tool_event is None:
+            return
+        key = f"goal-review-{round_no}"
+        lead_blank = bool(
+            self._emitted and not self._at_blank and self._last_kind != "review"
+        )
+        rows = render_goal_review_running(style_for=self._style)
+        chunk = self._compose_with_lead(rows, lead_blank=lead_blank)
+        if not chunk:
+            return
+        self._active_goal_review = (key, lead_blank)
+        self._mark_written(chunk)
+        self._last_kind = "review"
+        self.on_tool_event("start", key, chunk, chunk)
 
     def goal_review_verdict(self, round_no: int, verdict: ReviewVerdict) -> None:
         """The compact review verdict; printed in every output mode."""
-        if verdict.verdict == "achieved":
-            key = "success"
-        elif verdict.verdict == "blocked":
-            key = "error"
-        else:
-            key = "warning"
-        entries = [(f"review [{verdict.verdict}]: {verdict.summary}", key)]
-        for gap in verdict.gaps[:5]:
-            entries.append((f"  gap: {gap}", key))
-        if len(verdict.gaps) > 5:
-            entries.append((f"  … +{len(verdict.gaps) - 5} more", key))
-        if self.tool_detail:
-            for item in verdict.evidence[:5]:
-                entries.append((f"  evidence: {_clip_utf8(item, 160)}", "detail"))
-        self._block("review", entries)
+        active = self._active_goal_review
+        self._active_goal_review = None
+        closed_rows, opened_rows = render_goal_review_verdict(
+            verdict, style_for=self._style
+        )
+        live = active is not None
+        key = active[0] if live else f"goal-review-{round_no}"
+        lead_blank = active[1] if live else False
+        self._emit_tool_pair(
+            call_id=key,
+            kind="review",
+            closed_rows=closed_rows,
+            opened_rows=opened_rows,
+            live=live,
+            lead_blank=lead_blank,
+        )
 
     def goal_terminal(self, snapshot: GoalSnapshot) -> None:
         """The final divider and the next-step summary; failures stay visible."""
+        self._abandon_goal_live()
         status = snapshot.status
         seconds = snapshot.active_elapsed_seconds
         self.divider(
@@ -559,8 +467,18 @@ class TranscriptWriter:
     ) -> str:
         """The chunk ``_block`` would emit for ``entries``; nothing is written."""
         want_blank = (force_blank or kind != self._last_kind) and not suppress_blank
+        lead_blank = bool(want_blank and self._emitted and not self._at_blank)
+        return self._compose_with_lead(entries, lead_blank=lead_blank)
+
+    def _compose_with_lead(
+        self,
+        entries: list[tuple[str | Text, str]],
+        *,
+        lead_blank: bool,
+    ) -> str:
+        """Render ``entries`` with an explicit leading separator blank decision."""
         out: list[tuple[str | Text, str]] = []
-        if want_blank and self._emitted and not self._at_blank:
+        if lead_blank:
             out.append(("", ""))
         for item, key in entries:
             plain = item.plain if isinstance(item, Text) else item
@@ -619,6 +537,7 @@ class TranscriptWriter:
             "steer": (palette.user,),
             "steer_prefix": (palette.steer, palette.user),
             "thinking_icon": (palette.thinking,),
+            "tool_running": (palette.tool, palette.note),
             "tool_ok": (palette.success, palette.files, palette.tool),
             "tool_error": (palette.error, palette.tool),
             "success": (palette.files, palette.note),
@@ -688,32 +607,6 @@ class TranscriptWriter:
         return self._anchored_entries(
             text, indent=2, prefix="❯ ", prefix_key="user_prefix", body_key="user"
         )
-
-    def _tool_row_entry(
-        self, name: str, status: str, status_key: str
-    ) -> tuple[str | Text, str]:
-        plain = f"→ {name} {status}"
-        if self._palette is None:
-            return (plain, "tool")
-        styled = Text()
-        styled.append(f"→ {name} ", style=self._style("tool") or "")
-        styled.append(status, style=self._style(status_key) or "")
-        return (styled, "")
-
-    def _check_row_entry(
-        self, index: int, total: int, detail: str, *, passed: bool
-    ) -> tuple[str | Text, str]:
-        prefix = f"→ check [{index}/{total}] "
-        if self._palette is None:
-            return (prefix + detail, "tool" if passed else "error")
-        styled = Text()
-        styled.append(prefix, style=self._style("tool") or "")
-        if passed and detail.startswith("ok"):
-            styled.append("ok", style=self._style("tool_ok") or "")
-            styled.append(detail[2:], style=self._style("tool") or "")
-        else:
-            styled.append(detail, style=self._style("error") or "")
-        return (styled, "")
 
     def _render_markdown(self, source: str) -> list[str]:
         """Render one Markdown unit at the current width, rstripped."""
@@ -1064,49 +957,154 @@ class TranscriptWriter:
         )
         self._block("note", [(row, "warning") for row in self._hang(text, 2)])
 
+    def _start_call(self, event: ToolCallStarted) -> None:
+        self._close_thinking()
+        if self.final_only:
+            # Pre-tool text was only narration; drop it unprinted.
+            self._reset_answer()
+        else:
+            self._flush_answer()
+        self._streamed = ""
+        entry: dict[str, Any] = {
+            "name": event.name,
+            "arguments": event.arguments,
+            "raw_args": event.raw_args,
+            "envelope": None,
+            "display": None,
+            "finished": False,
+            "started_at": time.monotonic(),
+            "live": False,
+            "lead_blank": False,
+        }
+        self._calls[event.call_id] = entry
+        if not self.final_only and self.visual_thinking and self.on_tool_event is not None:
+            lead_blank = bool(
+                self._emitted and not self._at_blank and self._last_kind != "tool"
+            )
+            closed_rows, opened_rows = render_tool_running(
+                entry, width=self.width, style_for=self._style
+            )
+            closed = self._compose_with_lead(closed_rows, lead_blank=lead_blank)
+            opened = self._compose_with_lead(opened_rows, lead_blank=lead_blank)
+            if closed:
+                entry["live"] = True
+                entry["lead_blank"] = lead_blank
+                self._mark_written(closed)
+                self._last_kind = "tool"
+                self.on_tool_event("start", event.call_id, closed, opened)
+
     def _finish_call(self, event: ToolCallFinished) -> None:
         entry = self._calls.get(event.call_id)
         if entry is None:
             return
         entry["finished"] = True
         entry["envelope"] = event.result if isinstance(event.result, dict) else None
-        if self.final_only:
+        entry["display"] = event.display if isinstance(event.display, dict) else None
+        failed = is_tool_failure(entry["name"], event.ok, entry["envelope"])
+        if self.final_only and not failed:
             return
-        if event.ok:
-            head_entry = self._tool_row_entry(entry["name"], "ok", "tool_ok")
-        else:
-            head_entry = self._tool_row_entry(
-                entry["name"], f"failed ({event.error_code})", "tool_error"
-            )
-        if self.on_tool_row is not None:
-            self._tool_block(head_entry, _tool_detail_text(entry))
-            return
-        entries: list[tuple[str | Text, str]] = [head_entry]
-        if self.tool_detail:
-            entries.extend(
-                ("  " + line, "detail") for line in _tool_detail_text(entry).splitlines()
-            )
-        self._block("tool", entries)
+        duration_ms = event.duration_ms
+        if duration_ms is None and isinstance(entry.get("started_at"), float):
+            elapsed = int((time.monotonic() - entry["started_at"]) * 1000)
+            if elapsed >= DURATION_DISPLAY_MIN_MS:
+                duration_ms = elapsed
+        closed_rows, opened_rows = render_tool_finished(
+            entry,
+            ok=event.ok,
+            error_code=event.error_code,
+            duration_ms=duration_ms,
+            width=self.width,
+            style_for=self._style,
+        )
+        self._emit_tool_pair(
+            call_id=event.call_id,
+            kind="tool",
+            closed_rows=closed_rows,
+            opened_rows=opened_rows,
+            live=bool(entry.get("live")),
+            lead_blank=bool(entry.get("lead_blank")),
+        )
 
-    def _tool_block(self, head_entry: tuple[str | Text, str], detail: str) -> None:
-        """One tool row to the page in both shapes: the line alone, and with its detail."""
-        head = [head_entry]
-        with_detail = head + [("  " + line, "detail") for line in detail.splitlines()]
-        closed = self._compose("tool", head)
-        opened = self._compose("tool", with_detail)
-        self._mark_written(closed)
-        self._last_kind = "tool"
-        self.on_tool_row(closed, opened)
+    def _emit_tool_pair(
+        self,
+        *,
+        call_id: str,
+        kind: str,
+        closed_rows: list[tuple[str | Text, str]],
+        opened_rows: list[tuple[str | Text, str]],
+        live: bool,
+        lead_blank: bool,
+    ) -> None:
+        """Emit one compact/expanded pair to the live page or scrollback."""
+        effective_lead = (
+            lead_blank
+            if live
+            else bool(self._emitted and not self._at_blank and self._last_kind != kind)
+        )
+        closed = self._compose_with_lead(closed_rows, lead_blank=effective_lead)
+        opened = self._compose_with_lead(opened_rows, lead_blank=effective_lead)
+        if not closed:
+            return
+        if not live:
+            self._mark_written(closed)
+            self._last_kind = kind
+        if self.on_tool_event is not None:
+            self.on_tool_event("finish", call_id, closed, opened)
+        elif self.on_tool_row is not None:
+            self.on_tool_row(closed, opened)
+        else:
+            self._write(opened if self.tool_detail else closed)
 
     def _abandon_calls(self) -> None:
-        """Print ``cancelled`` rows for calls that never finished."""
-        for entry in self._calls.values():
+        """Print or converge ``cancelled`` rows for calls that never finished."""
+        for call_id, entry in self._calls.items():
             if entry["finished"]:
                 continue
             entry["finished"] = True
-            if not self.final_only:
-                self._block("tool", [self._tool_row_entry(entry["name"], "cancelled", "warning")])
+            live = bool(entry.get("live"))
+            if self.final_only and not live:
+                continue
+            rows = render_tool_cancelled(entry, width=self.width, style_for=self._style)
+            self._emit_tool_pair(
+                call_id=call_id,
+                kind="tool",
+                closed_rows=rows,
+                opened_rows=rows,
+                live=live,
+                lead_blank=bool(entry.get("lead_blank")),
+            )
         self._calls.clear()
+
+    def _abandon_goal_live(self) -> None:
+        """Converge any interrupted in-flight Goal check or review row on the page."""
+        check = self._active_goal_check
+        self._active_goal_check = None
+        if check is not None:
+            key, index, total, command, lead_blank = check
+            rows = render_goal_check_cancelled(
+                index, total, command, width=self.width, style_for=self._style
+            )
+            self._emit_tool_pair(
+                call_id=key,
+                kind="tool",
+                closed_rows=rows,
+                opened_rows=rows,
+                live=True,
+                lead_blank=lead_blank,
+            )
+        review = self._active_goal_review
+        self._active_goal_review = None
+        if review is not None:
+            key, lead_blank = review
+            rows = render_goal_review_cancelled(style_for=self._style)
+            self._emit_tool_pair(
+                call_id=key,
+                kind="review",
+                closed_rows=rows,
+                opened_rows=rows,
+                live=True,
+                lead_blank=lead_blank,
+            )
 
     def _error_block(self, code: str, message: str, next_steps: Any) -> None:
         entries = [(row, "error") for row in self._hang(f"error[{code}]: {message}", 2)]

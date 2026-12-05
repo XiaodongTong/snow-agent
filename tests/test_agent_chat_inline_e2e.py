@@ -89,7 +89,9 @@ _FINAL_ONLY_BADGE = "· final-only"
 _OPENED_ROW_RE = re.compile(
     r"▾ thinking *\n *│ thinking line one\. *\n *│ thinking line two\."
 )
-_OPENED_TOOL_RE = re.compile(r"→ Write ok *\n *tool: Write")
+_OPENED_TOOL_RE = re.compile(
+    r"✓ Write answer\.md · created \+1.*\n *│ 1 \+ created by the inline e2e turn"
+)
 _CLEAR_DIVIDER = "── conversation cleared · model context reset"
 _EXIT_PROMPT = "再按一次 Ctrl+C 退出"
 _MODEL_PICKER_TITLE = "Select model"
@@ -101,7 +103,7 @@ _TURN_MESSAGE = "write a file then summarize"
 _TURN_ORDER_MARKERS = (
     "❯ " + _TURN_MESSAGE,
     "thinking line two.",
-    "→ Write ok",
+    "✓ Write answer.md · created +1",
     "Here is the summary.",
     "Key points",
     "the workspace now holds one new file",
@@ -722,7 +724,7 @@ def test_inline_ctrl_o_opens_the_rows_a_turn_left_on_the_page(tmp_path: Path) ->
         _press(cli, _CTRL_O)
         _wait_plain_after(cli, _CONTEXT_HINTS, settled)  # a frame rendered after it
         later = _plain(cli)[settled:]
-        assert "▾ thinking" not in later and "tool: Write" not in later
+        assert "▾ thinking" not in later and "│ 1 + created by the inline e2e turn" not in later
         assert _TOOL_DETAIL_BADGE not in later
         _assert_no_screen_takeover(cli.raw_output())
     finally:

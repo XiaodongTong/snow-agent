@@ -377,7 +377,13 @@ def test_tool_call_happy_path_glob_then_write(tmp_path, monkeypatch):
         TurnFinished,
     ]
     assert events[1].ok is True
+    assert isinstance(events[1].duration_ms, int) and events[1].duration_ms >= 0
+    assert events[1].display is None
     assert events[3].ok is True
+    assert isinstance(events[3].duration_ms, int) and events[3].duration_ms >= 0
+    assert events[3].display is not None
+    assert events[3].display["kind"] == "diff"
+    assert events[3].display["added"] == 1 and events[3].display["removed"] == 0
     assert events[5].reply == "written"
     assert events[5].files == (FileChange("out/result.md", "created"),)
     assert (tmp_path / "out" / "result.md").read_text(encoding="utf-8") == "delayed"

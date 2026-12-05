@@ -272,7 +272,7 @@ class AgentTuiApp(App[None]):
         )
         self._turn_tail.attach(self._writer)
         self._writer.on_thinking = self._turn_tail.handle_thinking
-        self._writer.on_tool_row = self._turn_tail.handle_tool
+        self._writer.on_tool_event = self._turn_tail.handle_tool_event
         self._chat = ChatSession(
             entry,
             tools,

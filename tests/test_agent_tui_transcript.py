@@ -154,7 +154,7 @@ def test_blank_line_policy_between_block_kinds() -> None:
         "",
         "answer",
         "",
-        "→ Glob ok",
+        "✓ Glob · ok",
         "",
         "more",
     ]
@@ -261,9 +261,8 @@ def test_tool_row_reaches_the_page_hook_in_both_shapes() -> None:
     )
     assert seen == [
         (
-            "→ Glob ok\n",
-            "→ Glob ok\n  tool: Glob\n  args: {\n"
-            '    "pattern": "*.md"\n  }\n  result: ok paths=1 first: a.md\n',
+            "✓ Glob *.md · 1 file\n",
+            "✓ Glob *.md · 1 file\n  ├─ pattern: *.md\n  │  a.md\n  ╰─ 1 file\n",
         )
     ]
     feed(writer, TextDelta("Done.\n"), TurnFinished("Done.\n", ()))
@@ -386,7 +385,7 @@ def test_final_only_hides_process_and_keeps_error() -> None:
     text = rec.text
     assert "plan" not in text
     assert "narration" not in text
-    assert "→ Glob ok" not in text
+    assert "Glob" not in text
     assert "❯ task" in text
     assert text.count("final answer text") == 1
     feed(
@@ -424,7 +423,7 @@ def test_final_only_still_prints_changed_files() -> None:
     lines = rec.lines
     assert "answer" in lines
     assert "files: new.py (created), old.py (modified)" in lines
-    assert "→ Write ok" not in rec.text
+    assert "Write" not in rec.text
 
 
 # ---- tool rows and detail blocks ------------------------------------------------------
@@ -439,7 +438,7 @@ def test_tool_rows_ok_failed_and_detail_toggle() -> None:
         ToolCallStarted(name="Read", call_id="c2"),
         ToolCallFinished(name="Read", call_id="c2", ok=False, error_code="invalid_pattern"),
     )
-    assert rec.lines == ["→ Glob ok", "→ Read failed (invalid_pattern)"]
+    assert rec.lines == ["✓ Glob · ok", "✗ Read · failed (invalid_pattern)"]
     assert len(rec.chunks) == 2
     rec.chunks.clear()
     writer.tool_detail = True
@@ -456,18 +455,16 @@ def test_tool_rows_ok_failed_and_detail_toggle() -> None:
     # row and its detail block travel in one chunk with no blank between
     assert len(rec.chunks) == 1
     assert rec.lines == [
-        "→ Read ok",
-        "  tool: Read",
-        "  args: {",
-        '    "path": "a.py"',
-        "  }",
-        "  result: ok path=a.py bytes=12",
+        "✓ Read a.py · 12 B",
+        "  ├─ path: a.py",
+        "  ├─ bytes: 12",
+        "  ╰─ ok",
     ]
 
 
 def test_tool_detail_summarizes_bash_and_write_results() -> None:
     """Bash rows show ``exit_code`` (plus timed_out / truncated / note);
-    Write / Edit rows show ``path`` and ``change``."""
+    Write / Edit rows show ``path``, ``change`` and diff stats."""
     writer, rec = make_writer(width=400, tool_detail=True)
     feed(
         writer,
@@ -489,7 +486,9 @@ def test_tool_detail_summarizes_bash_and_write_results() -> None:
             },
         ),
     )
-    assert "  result: ok exit_code=3 truncated note: Output exceeded the 60KiB budget." in rec.lines
+    assert rec.lines[0] == "✗ Bash true · exit 3 · truncated"
+    assert "  ├─ note: Output exceeded the 60KiB budget." in rec.lines
+    assert "  ╰─ exit 3 · truncated" in rec.lines
     rec.chunks.clear()
     feed(
         writer,
@@ -510,11 +509,12 @@ def test_tool_detail_summarizes_bash_and_write_results() -> None:
             },
         ),
     )
-    assert "  result: ok exit_code=-15 timed_out" in rec.lines
+    assert rec.lines[0] == "✗ Bash sleep 1 · timed out"
+    assert "  ╰─ timed out (exit -15)" in rec.lines
     rec.chunks.clear()
     feed(
         writer,
-        ToolCallStarted(name="Write", call_id="c3", arguments={"path": "a.py"}),
+        ToolCallStarted(name="Write", call_id="c3", arguments={"path": "a.py", "content": "x = 1\n"}),
         ToolCallFinished(
             name="Write",
             call_id="c3",
@@ -522,11 +522,19 @@ def test_tool_detail_summarizes_bash_and_write_results() -> None:
             result={"ok": True, "data": {"path": "a.py", "bytes": 12, "change": "created"}},
         ),
     )
-    assert "  result: ok path=a.py change=created bytes=12" in rec.lines
+    assert rec.lines == [
+        "✓ Write a.py · created +1",
+        "  │ 1 + x = 1",
+        "  ╰─ created · 12 B · +1",
+    ]
     rec.chunks.clear()
     feed(
         writer,
-        ToolCallStarted(name="Edit", call_id="c4", arguments={"path": "b.py"}),
+        ToolCallStarted(
+            name="Edit",
+            call_id="c4",
+            arguments={"path": "b.py", "old_text": "old\n", "new_text": "new\n"},
+        ),
         ToolCallFinished(
             name="Edit",
             call_id="c4",
@@ -534,7 +542,12 @@ def test_tool_detail_summarizes_bash_and_write_results() -> None:
             result={"ok": True, "data": {"path": "b.py", "bytes": 5, "change": "modified"}},
         ),
     )
-    assert "  result: ok path=b.py change=modified bytes=5" in rec.lines
+    assert rec.lines == [
+        "✓ Edit b.py · +1 -1",
+        "  │ 1 - old",
+        "  │ 1 + new",
+        "  ╰─ modified · 5 B · +1 -1",
+    ]
 
 
 def test_tool_detail_byte_clipping() -> None:
@@ -562,7 +575,7 @@ def test_tool_detail_byte_clipping() -> None:
         ToolCallStarted(name="Write", call_id="c2", raw_args='{"path": '),
         ToolCallFinished(name="Write", call_id="c2", ok=False, error_code="invalid_params"),
     )
-    assert 'args (invalid JSON): {"path": ' in rec.text
+    assert 'args (invalid JSON): {"path":' in rec.text
 
 
 # ---- turn outcomes ------------------------------------------------------------------
@@ -586,8 +599,8 @@ def test_failed_turn_prints_cancelled_rows_next_steps_and_files() -> None:
         ),
     )
     lines = rec.lines
-    assert lines.index("working on it") < lines.index("→ Edit cancelled")
-    assert lines.index("→ Edit cancelled") < lines.index(
+    assert lines.index("working on it") < lines.index("⊘ Edit · cancelled")
+    assert lines.index("⊘ Edit · cancelled") < lines.index(
         "error[model_auth_failed]: The API key was rejected."
     )
     assert "  next: Check the key file configured for this model." in lines
@@ -611,7 +624,7 @@ def test_cancelled_turn_note_and_files() -> None:
     assert rec.lines == [
         "❯ stop me",
         "",
-        "→ Grep cancelled",
+        "⊘ Grep · cancelled",
         "",
         "turn cancelled.",
         "",
@@ -631,7 +644,7 @@ def test_interim_narration_stays_visible_before_tools() -> None:
     )
     assert rec.text.count("Let me look.") == 1
     assert rec.text.count("Here is what I found.") == 1
-    assert "→ Glob ok" in rec.text
+    assert "✓ Glob · ok" in rec.text
 
 
 # ---- TurnFinished remainder ------------------------------------------------------
@@ -702,7 +715,7 @@ def test_files_note_after_tool_rows_gets_blank() -> None:
         ToolCallFinished(name="Glob", call_id="c1", ok=True),
         TurnFinished("", (FileChange("new.py", "created"),)),
     )
-    assert rec.lines == ["→ Glob ok", "", "files: new.py (created)"]
+    assert rec.lines == ["✓ Glob · ok", "", "files: new.py (created)"]
 
 
 # ---- post_line, divider, finish_turn, width ----------------------------------------
@@ -753,7 +766,7 @@ def test_finish_turn_flushes_pending_text_and_abandons_calls() -> None:
     rec.chunks.clear()
     feed(writer, ToolCallStarted(name="Edit", call_id="c1"))
     writer.finish_turn()
-    assert rec.lines == ["", "→ Edit cancelled"]  # text -> tool separator blank
+    assert rec.lines == ["", "⊘ Edit · cancelled"]  # text -> tool separator blank
     snapshot = rec.text
     writer.finish_turn()
     assert rec.text == snapshot  # idempotent
@@ -797,7 +810,7 @@ def test_palette_styles_lines_with_sgr() -> None:
     writer, rec = make_writer(width=60, palette=palette)
     run_scenario(writer)
     user_chunk = next(chunk for chunk in rec.chunks if "❯" in strip_sgr(chunk))
-    tool_chunk = next(chunk for chunk in rec.chunks if "→ Glob ok" in strip_sgr(chunk))
+    tool_chunk = next(chunk for chunk in rec.chunks if "✓ Glob · ok" in strip_sgr(chunk))
     error_chunk = next(chunk for chunk in rec.chunks if "next" in strip_sgr(chunk))
     assert "\x1b[" in user_chunk
     assert "\x1b[" in tool_chunk
@@ -963,17 +976,18 @@ def test_goal_blocks_append_in_order() -> None:
     )
     assert "make the tests pass" in text and "second line" not in text
     assert "steering applied: also add tests" in text
-    assert text.index("→ check [1/2] ok (1.2s): pytest -q") < text.index(
-        "→ check [2/2] failed (exit 1, 1.2s): pytest -q"
+    assert text.index("✓ check [1/2] pytest -q · ok · 1.2s") < text.index(
+        "✗ check [2/2] pytest -q · exit 1 · 1.2s"
     )
-    assert text.index("review [continue]: b is missing") < text.index(
+    assert "  ╰─ boom" in text  # failing check shows concise error excerpt even in compact view
+    assert text.index("● review [continue] · b is missing") < text.index(
         "goal paused · 1/8 rounds · 12s active"
     )
-    assert "  gap: b.md missing" in text
+    assert "  ╰─ gap: b.md missing" in text
     assert (
         "goal paused (max_rounds_reached); extend with /goal resume --max-rounds N." in text
     )
-    assert "ok-line" not in text and "boom" not in text  # output needs tool detail
+    assert "ok-line" not in text  # stdout preview needs tool detail
 
 
 def test_goal_rows_follow_view_switches() -> None:
@@ -985,9 +999,9 @@ def test_goal_rows_follow_view_switches() -> None:
     writer.goal_review_verdict(1, ReviewVerdict(verdict="achieved", summary="goal met"))
     writer.goal_terminal(_goal_snapshot("achieved", "achieved"))
     text = rec.text
-    assert "check [1/2] ok" not in text
-    assert "→ check [2/2] failed (exit 1" in text
-    assert "review [achieved]: goal met" in text
+    assert "check [1/2]" not in text
+    assert "✗ check [2/2] pytest -q · exit 1" in text
+    assert "✓ review [achieved] · goal met" in text
     assert "goal achieved - all criteria passed." in text
     assert "stdout:" not in text
     # Both switches on: the passing row returns and carries the captured output.
@@ -1001,8 +1015,8 @@ def test_goal_rows_follow_view_switches() -> None:
         ),
     )
     tail = rec.text[len(text) :]
-    assert "  stdout:" in tail and "  ok-line" in tail
-    assert "  stderr:" in tail and "  boom" in tail
+    assert "  ├─ stdout:" in tail and "  │  ok-line" in tail
+    assert "  ├─ stderr:" in tail and "  │  boom" in tail
     assert "evidence: src/a.py" in tail
 
 
@@ -1133,3 +1147,341 @@ def test_long_paragraph_and_cjk_stream_smoothly_token_by_token() -> None:
     assert len(cjk_rec.chunks) >= 2
     feed(cjk_writer, TextDelta("\n"), TurnFinished("".join(cjk_tokens) + "\n", ()))
     assert "".join(cjk_rec.lines) == "".join(cjk_tokens)
+
+
+# ---- tool visualization: compact semantics, diff preview, live lifecycle ----
+
+
+def test_tool_compact_semantics_for_all_tool_categories() -> None:
+    """Default compact view surfaces target, outcome, key stats, timing and failure reason."""
+    writer, rec = make_writer(width=120)
+    feed(
+        writer,
+        ToolCallStarted(name="Glob", call_id="g1", arguments={"pattern": "src/**/*.py"}),
+        ToolCallFinished(
+            name="Glob",
+            call_id="g1",
+            ok=True,
+            duration_ms=25,  # sub-threshold: omitted
+            result={"ok": True, "data": {"paths": ["src/a.py", "src/b.py"], "truncated": False}},
+        ),
+        ToolCallStarted(
+            name="Grep",
+            call_id="gr1",
+            arguments={"query": "def foo", "pattern": "src/**/*.py", "regex": True},
+        ),
+        ToolCallFinished(
+            name="Grep",
+            call_id="gr1",
+            ok=True,
+            duration_ms=240,
+            result={
+                "ok": True,
+                "data": {
+                    "matches": [
+                        {"path": "src/a.py", "line": 3, "text": "def foo():"},
+                        {"path": "src/b.py", "line": 8, "text": "def foo_bar():"},
+                    ],
+                    "truncated": False,
+                },
+            },
+        ),
+        ToolCallStarted(
+            name="Read",
+            call_id="r1",
+            arguments={"path": "src/a.py", "start_line": 10, "line_count": 3},
+        ),
+        ToolCallFinished(
+            name="Read",
+            call_id="r1",
+            ok=True,
+            duration_ms=10,
+            result={
+                "ok": True,
+                "data": {
+                    "path": "src/a.py",
+                    "start_line": 10,
+                    "lines": [
+                        {"line": 10, "text": "x = 1"},
+                        {"line": 11, "text": "y = 2"},
+                        {"line": 12, "text": "z = 3"},
+                    ],
+                    "truncated": True,
+                },
+            },
+        ),
+        ToolCallStarted(
+            name="Edit",
+            call_id="e1",
+            arguments={"path": "src/a.py", "old_text": "x = 1\n", "new_text": "x = 10\ny = 20\n"},
+        ),
+        ToolCallFinished(
+            name="Edit",
+            call_id="e1",
+            ok=True,
+            result={"ok": True, "data": {"path": "src/a.py", "bytes": 40, "change": "modified"}},
+        ),
+        ToolCallStarted(name="Bash", call_id="b1", arguments={"command": "pytest -q"}),
+        ToolCallFinished(
+            name="Bash",
+            call_id="b1",
+            ok=True,
+            duration_ms=1400,
+            result={"ok": True, "data": {"exit_code": 0, "stdout": "4 passed\n", "stderr": ""}},
+        ),
+        ToolCallStarted(name="Bash", call_id="b2", arguments={"command": "pytest -q tests/bad.py"}),
+        ToolCallFinished(
+            name="Bash",
+            call_id="b2",
+            ok=True,
+            duration_ms=2100,
+            result={
+                "ok": True,
+                "data": {
+                    "exit_code": 1,
+                    "stdout": "",
+                    "stderr": "FAILED tests/bad.py::test_x - AssertionError: 1 != 2\n",
+                    "timed_out": False,
+                },
+            },
+        ),
+        ToolCallStarted(
+            name="WebSearch", call_id="ws1", arguments={"query": "python difflib"}
+        ),
+        ToolCallFinished(
+            name="WebSearch",
+            call_id="ws1",
+            ok=True,
+            duration_ms=650,
+            result={
+                "ok": True,
+                "data": {
+                    "query": "python difflib",
+                    "provider": "tavily",
+                    "fell_back": True,
+                    "results": [{"title": "difflib", "url": "https://docs.python.org"}],
+                },
+            },
+        ),
+        ToolCallStarted(
+            name="WebFetch", call_id="wf1", arguments={"url": "https://example.com/guide"}
+        ),
+        ToolCallFinished(
+            name="WebFetch",
+            call_id="wf1",
+            ok=True,
+            duration_ms=820,
+            result={
+                "ok": True,
+                "data": {
+                    "url": "https://example.com/guide",
+                    "title": "Guide",
+                    "content_type": "text/html",
+                    "text": "hello world",
+                },
+            },
+        ),
+        ToolCallStarted(name="Skill", call_id="sk1", arguments={"name": "snow"}),
+        ToolCallFinished(
+            name="Skill",
+            call_id="sk1",
+            ok=True,
+            result={"ok": True, "data": {"name": "snow", "source": "builtin"}},
+        ),
+        ToolCallStarted(
+            name="Snow",
+            call_id="sn1",
+            arguments={"operation": "submit", "agent": "codex", "title": "Fix bug"},
+        ),
+        ToolCallFinished(
+            name="Snow",
+            call_id="sn1",
+            ok=True,
+            duration_ms=300,
+            result={"ok": True, "data": {"submission": {"task": {"id": "t-abc"}}}},
+        ),
+        ToolCallStarted(name="Read", call_id="r2", arguments={"path": "missing.py"}),
+        ToolCallFinished(
+            name="Read",
+            call_id="r2",
+            ok=False,
+            error_code="not_found",
+            result={"ok": False, "error": {"code": "not_found", "message": "Path 'missing.py' does not exist."}},
+        ),
+    )
+    lines = rec.lines
+    assert "✓ Glob src/**/*.py · 2 files" in lines
+    assert "✓ Grep /def foo/ in src/**/*.py · 2 matches in 2 files · 240ms" in lines
+    assert "✓ Read src/a.py:10-12 · 3 lines · truncated" in lines
+    assert "✓ Edit src/a.py · +2 -1" in lines
+    assert "✓ Bash pytest -q · exit 0 · 1.4s" in lines
+    assert "✗ Bash pytest -q tests/bad.py · exit 1 · 2.1s" in lines
+    assert "  ╰─ FAILED tests/bad.py::test_x - AssertionError: 1 != 2" in lines
+    assert '✓ WebSearch "python difflib" · 1 result (tavily, failover) · 650ms' in lines
+    assert "✓ WebFetch https://example.com/guide · Guide · 11 B · 820ms" in lines
+    assert "✓ Skill snow · loaded [builtin]" in lines
+    assert '✓ Snow submit codex "Fix bug" · queued t-abc · 300ms' in lines
+    assert "✗ Read missing.py · failed (not_found)" in lines
+    assert "  ╰─ Path 'missing.py' does not exist." in lines
+
+
+def test_edit_write_diff_preview_colors_line_numbers_and_truncation() -> None:
+    """Expanded Edit / Write renders line-numbered red/green diffs with no background fill."""
+    from snow_agent.core.agent_edit import build_edit_diff_display
+    from snow_agent.entrypoints.agent_tui.palette import default_transcript_palette
+
+    writer, rec = make_writer(width=100, palette=default_transcript_palette(), tool_detail=True)
+    original = "\n".join(f"row_{i} = {i}" for i in range(1, 16)) + "\n"
+    display = build_edit_diff_display(
+        path="src/demo.py",
+        original=original,
+        old_text="row_10 = 10",
+        new_text="row_10 = 100\nrow_10b = 101",
+    )
+    feed(
+        writer,
+        ToolCallStarted(
+            name="Edit",
+            call_id="e1",
+            arguments={"path": "src/demo.py", "old_text": "row_10 = 10", "new_text": "row_10 = 100\nrow_10b = 101"},
+        ),
+        ToolCallFinished(
+            name="Edit",
+            call_id="e1",
+            ok=True,
+            result={"ok": True, "data": {"path": "src/demo.py", "bytes": 180, "change": "modified"}},
+            display=display,
+        ),
+    )
+    raw = rec.text
+    assert not _has_bg_sgr(raw)
+    plain = strip_sgr(raw)
+    assert "✓ Edit src/demo.py · +2 -1" in plain
+    assert "│  8   row_8 = 8" in plain
+    assert "│ 10 - row_10 = 10" in plain
+    assert "│ 10 + row_10 = 100" in plain
+    assert "│ 11 + row_10b = 101" in plain
+    # Green and red foreground SGR colors appear on added/removed lines
+    del_line = next(line for line in raw.splitlines() if "row_10 = 10" in strip_sgr(line) and "-" in strip_sgr(line))
+    add_line = next(line for line in raw.splitlines() if "row_10 = 100" in strip_sgr(line))
+    assert "224;108;117" in del_line  # SNOW_COLORS["error"] #E06C75
+    assert "111;184;135" in add_line  # SNOW_COLORS["success"] #6FB887
+
+    # Long Write diff truncates gracefully with omitted count
+    rec.chunks.clear()
+    long_content = "\n".join(f"line {i}" for i in range(1, 51)) + "\n"
+    feed(
+        writer,
+        ToolCallStarted(name="Write", call_id="w1", arguments={"path": "big.txt", "content": long_content}),
+        ToolCallFinished(
+            name="Write",
+            call_id="w1",
+            ok=True,
+            result={"ok": True, "data": {"path": "big.txt", "bytes": len(long_content), "change": "created"}},
+        ),
+    )
+    big_plain = strip_sgr(rec.text)
+    assert "✓ Write big.txt · created +50" in big_plain
+    assert "… 26 more diff lines omitted" in big_plain
+
+
+def test_bash_expanded_folded_stdout_stderr_and_final_only_failure_visibility() -> None:
+    """Bash expanded view folds long stdout and colors stderr red; final-only keeps failures."""
+    from snow_agent.entrypoints.agent_tui.palette import default_transcript_palette
+
+    writer, rec = make_writer(width=100, palette=default_transcript_palette(), tool_detail=True)
+    stdout_30 = "\n".join(f"out-{i:02d}" for i in range(1, 31)) + "\n"
+    feed(
+        writer,
+        ToolCallStarted(name="Bash", call_id="b1", arguments={"command": "run-tests"}),
+        ToolCallFinished(
+            name="Bash",
+            call_id="b1",
+            ok=True,
+            duration_ms=1300,
+            result={
+                "ok": True,
+                "data": {
+                    "exit_code": 1,
+                    "stdout": stdout_30,
+                    "stderr": "fatal: test failure\n",
+                    "timed_out": False,
+                    "truncated": False,
+                },
+            },
+        ),
+    )
+    raw = rec.text
+    assert not _has_bg_sgr(raw)
+    plain = strip_sgr(raw)
+    assert "├─ stdout (30 lines):" in plain
+    assert "out-01" in plain and "out-30" in plain
+    assert "… 14 lines omitted …" in plain
+    assert "out-15" not in plain
+    assert "├─ stderr:" in plain
+    err_line = next(line for line in raw.splitlines() if "fatal: test failure" in strip_sgr(line))
+    assert "224;108;117" in err_line
+
+    # final-only hides successful tools (including Bash exit 0) but keeps all failures
+    fo_writer, fo_rec = make_writer(width=100, final_only=True)
+    feed(
+        fo_writer,
+        ToolCallStarted(name="Read", call_id="ok1", arguments={"path": "ok.py"}),
+        ToolCallFinished(name="Read", call_id="ok1", ok=True, result={"ok": True, "data": {"path": "ok.py", "lines": []}}),
+        ToolCallStarted(name="Bash", call_id="ok2", arguments={"command": "echo hi"}),
+        ToolCallFinished(name="Bash", call_id="ok2", ok=True, result={"ok": True, "data": {"exit_code": 0, "stdout": "hi\n", "stderr": ""}}),
+        ToolCallStarted(name="Read", call_id="bad1", arguments={"path": "nope.py"}),
+        ToolCallFinished(
+            name="Read",
+            call_id="bad1",
+            ok=False,
+            error_code="not_found",
+            result={"ok": False, "error": {"code": "not_found", "message": "Path 'nope.py' does not exist."}},
+        ),
+        ToolCallStarted(name="Bash", call_id="bad2", arguments={"command": "false"}),
+        ToolCallFinished(
+            name="Bash",
+            call_id="bad2",
+            ok=True,
+            result={"ok": True, "data": {"exit_code": 1, "stdout": "", "stderr": "boom\n"}},
+        ),
+    )
+    fo_text = fo_rec.text
+    assert "ok.py" not in fo_text
+    assert "echo hi" not in fo_text
+    assert "✗ Read nope.py · failed (not_found)" in fo_text
+    assert "  ╰─ Path 'nope.py' does not exist." in fo_text
+    assert "✗ Bash false · exit 1" in fo_text
+    assert "  ╰─ boom" in fo_text
+
+
+def test_live_tool_event_lifecycle_starts_and_converges_in_place() -> None:
+    """In live mode, ToolCallStarted emits a running row and finish/cancel updates the same id."""
+    events: list[tuple[str, str, str, str]] = []
+    writer, _rec = make_writer(width=80)
+    writer.visual_thinking = True
+    writer.on_tool_event = lambda phase, cid, closed, opened: events.append((phase, cid, closed, opened))
+    writer.begin_turn("run tests")
+    feed(writer, ToolCallStarted(name="Bash", call_id="c1", arguments={"command": "pytest -q"}))
+    assert len(events) == 1
+    assert events[0][0] == "start" and events[0][1] == "c1"
+    assert events[0][2] == "\n◌ Bash pytest -q …\n"
+    feed(
+        writer,
+        ToolCallFinished(
+            name="Bash",
+            call_id="c1",
+            ok=True,
+            duration_ms=1200,
+            result={"ok": True, "data": {"exit_code": 0, "stdout": "ok\n", "stderr": ""}},
+        ),
+    )
+    assert len(events) == 2
+    assert events[1][0] == "finish" and events[1][1] == "c1"
+    assert events[1][2] == "\n✓ Bash pytest -q · exit 0 · 1.2s\n"
+    # Second consecutive tool has no leading blank; cancelled converges same id
+    feed(writer, ToolCallStarted(name="Bash", call_id="c2", arguments={"command": "sleep 30"}))
+    assert events[2][0] == "start" and events[2][2] == "◌ Bash sleep 30 …\n"
+    feed(writer, TurnCancelled(()))
+    assert events[3][0] == "finish" and events[3][1] == "c2"
+    assert events[3][2] == "⊘ Bash sleep 30 · cancelled\n"

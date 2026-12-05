@@ -55,6 +55,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import time
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -128,7 +129,10 @@ class ToolCallFinished:
 
     ``result`` carries the (size-bounded) result envelope exactly as the
     model received it, so a UI can render call details without re-reading
-    the workspace; ``None`` keeps positional construction compatible.
+    the workspace; ``duration_ms`` records wall-clock execution time;
+    ``display`` carries optional display-only metadata (such as line-numbered
+    Edit / Write diffs) that never joins the model history. All trailing
+    fields default to ``None`` for positional compatibility.
     """
 
     name: str
@@ -136,6 +140,8 @@ class ToolCallFinished:
     ok: bool
     error_code: str | None = None
     result: dict[str, Any] | None = None
+    duration_ms: int | None = None
+    display: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -668,9 +674,13 @@ class AgentSession:
                         # command); run them on a worker thread so the UI loop
                         # keeps streaming, and race the wait against the cancel
                         # event so a stop interrupts the running command.
+                        started_at = time.monotonic()
                         bounded = await self._run_tool_interruptibly(call)
                         if bounded is _CANCELLED_MID_TOOL:
                             break
+                        duration_ms = int((time.monotonic() - started_at) * 1000)
+                        take_display = getattr(self._tools, "take_last_display", None)
+                        display = take_display() if callable(take_display) else None
                         ok = bool(bounded.get("ok"))
                         error_code = None
                         if not ok:
@@ -681,7 +691,13 @@ class AgentSession:
                                 else "unknown"
                             )
                         yield ToolCallFinished(
-                            call.name, call.call_id, ok, error_code, result=bounded
+                            call.name,
+                            call.call_id,
+                            ok,
+                            error_code,
+                            result=bounded,
+                            duration_ms=duration_ms,
+                            display=display,
                         )
                         results.append(bounded)
                 except Exception:  # noqa: BLE001 - a broken tool round must

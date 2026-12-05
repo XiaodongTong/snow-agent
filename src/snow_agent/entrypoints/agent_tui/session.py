@@ -16,6 +16,7 @@ from ...core.agent_goal import (
     GoalCriteria,
     GoalEvent,
     GoalReviewFinished,
+    GoalReviewStarted,
     GoalRoundStarted,
     GoalSnapshot,
     GoalStarted,
@@ -377,9 +378,15 @@ class ChatSession:
             await self._present(event.event, self.entry.id)
         elif isinstance(event, GoalCheckStarted):
             self.goal_check_progress = (event.index, event.total)
+            self._goal_hook(
+                "goal_check_started", event.round_no, event.index, event.total, event.command
+            )
             self._changed()
         elif isinstance(event, GoalCheckFinished):
             self._goal_hook("goal_check_result", event.index, event.total, event.outcome)
+            self._changed()
+        elif isinstance(event, GoalReviewStarted):
+            self._goal_hook("goal_review_started", event.round_no, event.model_id)
             self._changed()
         elif isinstance(event, GoalReviewFinished):
             self._goal_hook("goal_review_verdict", event.round_no, event.verdict)

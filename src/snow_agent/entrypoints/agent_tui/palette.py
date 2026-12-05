@@ -47,6 +47,7 @@ class TranscriptPalette:
     thinking_icon: Style | None = None
     text: Style | None = None
     tool: Style | None = None
+    tool_running: Style | None = None
     tool_ok: Style | None = None
     tool_error: Style | None = None
     detail: Style | None = None
@@ -72,6 +73,7 @@ def default_transcript_palette() -> TranscriptPalette:
         thinking_icon=Style(color=c["thinking_icon"]),
         text=None,
         tool=Style(color=c["tool"]),
+        tool_running=Style(color=c["secondary"]),
         tool_ok=Style(color=c["success"]),
         tool_error=Style(color=c["error"]),
         detail=Style(color=c["detail"]),

@@ -89,7 +89,7 @@ def test_scripted_turn_streams_transcript_in_order(tmp_path: Path) -> None:
             assert body[1] == "▸ thinking  [plan the search] then read"
             assert "then read" in body[1]
             assert body[2] == "Checking the notes first."
-            assert body[3] == "→ Glob ok"
+            assert body[3] == "✓ Glob *.md · 1 file"
             # the fenced code renders with language cap and thin left border
             assert "╭─ python" in body
             assert "│ print(1)" in body
@@ -266,14 +266,12 @@ def test_ctrl_o_reopens_the_tool_rows_already_on_the_page(tmp_path: Path) -> Non
     )
     app = make_app(tmp_path, {first.id: session}, first, second)
     tool_opened = [
-        "→ Glob ok",
-        "  tool: Glob",
-        "  args: {",
-        '    "pattern": "*.md"',
-        "  }",
-        "  result: ok paths=1 first: a.md",
+        "✓ Glob *.md · 1 file",
+        "  ├─ pattern: *.md",
+        "  │  a.md",
+        "  ╰─ 1 file",
     ]
-    closed = ["\n❯ find the notes", "\n→ Glob ok", "\nDone."]
+    closed = ["\n❯ find the notes", "\n✓ Glob *.md · 1 file", "\nDone."]
     opened = ["\n❯ find the notes", "\n" + "\n".join(tool_opened), "\nDone."]
 
     async def scenario() -> None:
@@ -647,14 +645,14 @@ def test_failed_turn_prints_error_block_with_next_steps_and_files(tmp_path: Path
             await pilot.pause()
             await _submit(app, pilot, "task")
             lines = transcript_lines(app)
-            assert "→ Glob failed (invalid_params)" in lines
+            assert "✗ Glob · failed (invalid_params)" in lines
             error_index = next(
                 i
                 for i, line in enumerate(lines)
                 if line.startswith("error[model_auth_failed]: The endpoint rejected")
             )
             assert lines[error_index + 1] == "  next: Check the key file."
-            assert lines.index("→ Glob failed (invalid_params)") < error_index
+            assert lines.index("✗ Glob · failed (invalid_params)") < error_index
             assert lines.index("files: a.md (modified)") > error_index
 
     asyncio.run(scenario())
@@ -724,7 +722,7 @@ def test_final_only_and_tool_detail_apply_to_later_output_only(tmp_path: Path) -
             await _submit(app, pilot, "one")
             lines = transcript_lines(app)
             assert any("plan one" in line for line in lines)
-            assert "→ Glob ok" in lines
+            assert "✓ Glob *.md · ok" in lines
 
             # ctrl+t: final-only affects later turns; earlier output is immutable.
             # The switch prints nothing: the status row alone reports it.
@@ -739,7 +737,8 @@ def test_final_only_and_tool_detail_apply_to_later_output_only(tmp_path: Path) -
             lines = transcript_lines(app)
             assert "Second answer" in lines
             assert "plan two" not in lines
-            assert lines.count("→ Glob ok") == 1  # only the first turn's tool row
+            assert lines.count("✓ Glob *.md · ok") == 1  # only the first turn's tool row
+            assert "✓ Glob · ok" not in lines
             assert "❯ two" in lines
 
             # /view (the slash form) switches back
@@ -756,11 +755,11 @@ def test_final_only_and_tool_detail_apply_to_later_output_only(tmp_path: Path) -
             )
             await _submit(app, pilot, "three")
             lines = transcript_lines(app)
-            assert "→ Read ok" in lines
-            assert "  tool: Read" in lines
-            assert '    "path": "a.md"' in lines  # args JSON, indented under the row
-            assert "  result: ok path=a.md bytes=3" in lines
-            assert sum(1 for line in lines if line.startswith("  tool:")) == 1
+            assert "✓ Read a.md · 3 B" in lines
+            assert "  ├─ path: a.md" in lines
+            assert "  ├─ bytes: 3" in lines
+            assert "  ╰─ ok" in lines
+            assert sum(1 for line in lines if line.startswith("  ├─ path:")) == 1
             before = transcript_lines(app)
             await pilot.press("ctrl+o")
             await pilot.pause()
@@ -910,7 +909,7 @@ def test_steer_injection_prints_in_timeline_order(tmp_path: Path) -> None:
             lines = transcript_lines(app)
             order = [
                 lines.index("checking files."),
-                lines.index("→ Glob ok"),
+                lines.index("✓ Glob *.md · ok"),
                 lines.index("↳ steer: look in notes/"),
                 lines.index("pivot done."),
             ]
@@ -998,7 +997,7 @@ def test_live_page_preserves_colors_blank_lines_and_native_background(tmp_path: 
             assert isinstance(content, Text)
             plain = content.plain
             # Blank lines and structure are intact while still on the live page
-            assert "\n❯ inspect a.py\n\n▸ thinking  checking files\n\n→ Read ok\n" in plain
+            assert "\n❯ inspect a.py\n\n▸ thinking  checking files\n\n✓ Read a.py · 10 B\n" in plain
             assert "\nSummary\n\nUse foo():\n\n╭─ python\n│ def hi():\n│     return 1\n╰─\n" in plain
             assert "files: a.py (modified)" in plain
             # Styles (accent user prompt, italic thinking, syntax colors) survive on page
@@ -1024,7 +1023,173 @@ def test_live_page_preserves_colors_blank_lines_and_native_background(tmp_path: 
             app._turn_tail.flush()
             committed = "".join(app._transcript_chunks[before_count:])
             assert "\x1b[" in committed
-            for needle in ("❯ inspect a.py", "▸ thinking", "→ Read ok", "def hi():", "files: a.py"):
+            for needle in ("❯ inspect a.py", "▸ thinking", "✓ Read a.py · 10 B", "def hi():", "files: a.py"):
                 assert needle in transcript(app)
+
+    asyncio.run(scenario())
+
+
+def test_live_page_running_tool_converges_and_ctrl_o_toggles_diff_and_bash(tmp_path: Path) -> None:
+    """A running tool appears immediately on the live page, converges in place
+    without duplicates on finish, and ctrl+o toggles both Bash output and Edit
+    line-numbered diff previews live."""
+    from _agent_tui_harness import WaitBrief
+
+    first, second = make_entries(tmp_path)
+    gate = asyncio.Event()
+
+    class GatedSession(FakeTuiSession):
+        async def run_turn(self, text: str, api_key: str):
+            yield ToolCallStarted(name="Bash", call_id="b1", arguments={"command": "pytest -q"})
+            await gate.wait()
+            yield ToolCallFinished(
+                name="Bash",
+                call_id="b1",
+                ok=True,
+                duration_ms=1200,
+                result={"ok": True, "data": {"exit_code": 0, "stdout": "3 passed\n", "stderr": ""}},
+            )
+            yield ToolCallStarted(
+                name="Edit",
+                call_id="e1",
+                arguments={"path": "app.py", "old_text": "x = 1\n", "new_text": "x = 2\ny = 3\n"},
+            )
+            yield ToolCallFinished(
+                name="Edit",
+                call_id="e1",
+                ok=True,
+                result={"ok": True, "data": {"path": "app.py", "bytes": 12, "change": "modified"}},
+            )
+            yield TurnFinished("All green.", (FileChange("app.py", "modified"),))
+
+    del WaitBrief
+    session = GatedSession(first, [])
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            app._writer.visual_thinking = True
+            app.query_one("#input", TextArea).text = "fix and test"
+            await pilot.press("enter")
+            await wait_until(
+                lambda: any("◌ Bash pytest -q …" in block for block in page_blocks(app)), pilot
+            )
+            # In-progress row is visible immediately while the tool is still executing
+            assert page_blocks(app) == ["\n❯ fix and test", "\n◌ Bash pytest -q …"]
+
+            gate.set()
+            await wait_until(lambda: not app.turn_running, pilot)
+            await pilot.pause()
+
+            # Converged in place: zero duplicate running rows left on the page
+            compact = page_blocks(app)
+            assert not any("◌" in block for block in compact)
+            assert "\n✓ Bash pytest -q · exit 0 · 1.2s" in compact
+            assert "✓ Edit app.py · +2 -1" in compact
+
+            # ctrl+o expands both Bash stdout and Edit line-numbered diff live
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            expanded_text = "\n".join(page_blocks(app))
+            assert "├─ stdout:" in expanded_text and "3 passed" in expanded_text
+            assert "1 - x = 1" in expanded_text and "1 + x = 2" in expanded_text and "2 + y = 3" in expanded_text
+
+            # Second ctrl+o collapses both back to compact single lines
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            collapsed_text = "\n".join(page_blocks(app))
+            assert "3 passed" not in collapsed_text
+            assert "1 - x = 1" not in collapsed_text
+            assert "✓ Edit app.py · +2 -1" in collapsed_text
+
+    asyncio.run(scenario())
+
+
+def test_live_page_cancelled_tool_converges_without_duplicate(tmp_path: Path) -> None:
+    """Interrupting a running tool replaces its in-progress row in place with cancelled."""
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(
+        first,
+        [
+            [
+                ToolCallStarted(name="Bash", call_id="b1", arguments={"command": "sleep 30"}),
+                WaitCancel(),
+                TurnCancelled(()),
+            ]
+        ],
+    )
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(100, 24)) as pilot:
+            await pilot.pause()
+            app._writer.visual_thinking = True
+            app.query_one("#input", TextArea).text = "sleep now"
+            await pilot.press("enter")
+            await wait_until(
+                lambda: any("◌ Bash sleep 30 …" in block for block in page_blocks(app)), pilot
+            )
+            await pilot.press("ctrl+c")
+            await wait_until(lambda: not app.turn_running, pilot)
+            await pilot.pause()
+            blocks = page_blocks(app)
+            assert not any("◌" in block for block in blocks)
+            assert any("⊘ Bash sleep 30 · cancelled" in block for block in blocks)
+
+    asyncio.run(scenario())
+
+
+def test_final_only_in_chat_hides_success_tools_and_shows_failed_tools(tmp_path: Path) -> None:
+    """ctrl+t hides regular successful tools while keeping failed tools and errors visible."""
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(
+        first,
+        [
+            [
+                ToolCallStarted(name="Read", call_id="r1", arguments={"path": "ok.py"}),
+                ToolCallFinished(
+                    name="Read",
+                    call_id="r1",
+                    ok=True,
+                    result={"ok": True, "data": {"path": "ok.py", "lines": [{"line": 1, "text": "x"}]}},
+                ),
+                ToolCallStarted(
+                    name="Edit",
+                    call_id="e1",
+                    arguments={"path": "ok.py", "old_text": "missing", "new_text": "new"},
+                ),
+                ToolCallFinished(
+                    name="Edit",
+                    call_id="e1",
+                    ok=False,
+                    error_code="old_text_not_found",
+                    result={"ok": False, "error": {"code": "old_text_not_found", "message": "old_text was not found"}},
+                ),
+                ToolCallStarted(name="Bash", call_id="b1", arguments={"command": "pytest"}),
+                ToolCallFinished(
+                    name="Bash",
+                    call_id="b1",
+                    ok=True,
+                    result={"ok": True, "data": {"exit_code": 1, "stdout": "", "stderr": "1 failed\n"}},
+                ),
+                TurnFinished("Could not complete cleanly.", ()),
+            ]
+        ],
+    )
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(100, 24)) as pilot:
+            await pilot.pause()
+            await pilot.press("ctrl+t")
+            await _submit(app, pilot, "edit and test")
+            text = transcript(app)
+            assert "✓ Read ok.py" not in text
+            assert "✗ Edit ok.py · failed (old_text_not_found)" in text
+            assert "old_text was not found" in text
+            assert "✗ Bash pytest · exit 1" in text
+            assert "1 failed" in text
+            assert "Could not complete cleanly." in text
 
     asyncio.run(scenario())
