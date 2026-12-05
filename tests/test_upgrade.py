@@ -46,6 +46,7 @@ def make_env(**overrides: object) -> InstallEnv:
         "externally_managed": False,
         "user_site_install": False,
         "uv_receipt": False,
+        "uv_pinned": False,
         "uv_cache": False,
         "pipx_env": False,
         "python": "/usr/bin/python3",
@@ -314,6 +315,27 @@ def test_classify_pip_pipx_uv_and_refusals() -> None:
     )
     assert uv_by_path.installer == "uv"
 
+    # uv tool upgrade exits 0 without installing anything for an exact pin.
+    pinned_uv = classify_install(
+        make_env(
+            prefix="/home/u/.local/share/uv/tools/snow-agent",
+            uv_receipt=True,
+            uv_pinned=True,
+            uv_bin="/usr/bin/uv",
+        )
+    )
+    assert pinned_uv.installer == "uv"
+    assert pinned_uv.can_upgrade is True
+    assert pinned_uv.command == (
+        "/usr/bin/uv",
+        "tool",
+        "install",
+        "--reinstall-package",
+        "snow-agent",
+        "snow-agent@latest",
+    )
+    assert all(" " not in part for part in pinned_uv.command)
+
     ephemeral = classify_install(
         make_env(prefix="/home/u/.cache/uv/environments-v2/snow-agent-hash")
     )
@@ -387,6 +409,49 @@ def test_inspect_install_reports_a_known_kind() -> None:
     assert isinstance(info.can_upgrade, bool)
 
 
+# The two receipt shapes uv 0.11 writes for `uv tool install snow-agent==X.Y.Z`
+# and for the `snow-agent@latest` reinstall that replaces it.
+PINNED_RECEIPT = """\
+[tool]
+requirements = [{ name = "snow-agent", specifier = "==0.3.4" }]
+entrypoints = [
+    { name = "snow", install-path = "/home/u/.local/bin/snow", from = "snow-agent" },
+    { name = "snow-agent", install-path = "/home/u/.local/bin/snow-agent", from = "snow-agent" },
+]
+
+[tool.options]
+index-url = "https://pypi.org/simple"
+"""
+UNPINNED_RECEIPT = """\
+[tool]
+requirements = [{ name = "snow-agent" }]
+entrypoints = [
+    { name = "snow", install-path = "/home/u/.local/bin/snow", from = "snow-agent" },
+]
+"""
+
+
+def test_uv_pin_is_read_from_the_receipt(tmp_path: Path) -> None:
+    receipt = tmp_path / "uv-receipt.toml"
+
+    receipt.write_text(PINNED_RECEIPT)
+    assert upgrade_mod._uv_pinned(receipt) is True
+
+    receipt.write_text(UNPINNED_RECEIPT)
+    assert upgrade_mod._uv_pinned(receipt) is False
+
+    # A pin on a `--with` package does not pin snow-agent.
+    receipt.write_text(
+        '[tool]\nrequirements = [{ name = "httpie", specifier = "==3.2.4" },'
+        ' { name = "snow-agent" }]\n'
+    )
+    assert upgrade_mod._uv_pinned(receipt) is False
+
+    receipt.write_text("[tool]\nrequirements = [{ name = ")
+    assert upgrade_mod._uv_pinned(receipt) is False
+    assert upgrade_mod._uv_pinned(tmp_path / "missing.toml") is False
+
+
 def test_run_command_does_not_use_a_shell(monkeypatch) -> None:
     seen: dict[str, object] = {}
 
@@ -440,6 +505,25 @@ def test_upgrade_installs_with_pip_and_reads_the_new_version(monkeypatch) -> Non
     assert "--user" not in runner.calls[0]
     assert runner.calls[1][1] == "-c"
     assert all("SECRETTOKEN" not in json.dumps(event) for event in events)
+
+
+def test_pinned_uv_install_is_reinstalled_with_latest(monkeypatch) -> None:
+    latest = bump(__version__)
+    info = classify_install(make_env(uv_receipt=True, uv_pinned=True, uv_bin="/usr/bin/uv"))
+    runner = patch_upgrade(monkeypatch, info, releases(__version__, latest), Runner(latest))
+    result = upgrade_mod.upgrade()
+    assert result["updated"] is True
+    assert result["installed_version"] == latest
+    assert result["installer"] == "uv"
+    assert runner.calls[0] == [
+        "/usr/bin/uv",
+        "tool",
+        "install",
+        "--reinstall-package",
+        "snow-agent",
+        "snow-agent@latest",
+    ]
+    assert runner.calls[1][1] == "-c"
 
 
 def test_already_latest_does_not_run_the_installer(monkeypatch) -> None:

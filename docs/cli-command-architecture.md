@@ -52,7 +52,7 @@ snow-agent
 `snow upgrade` 与 `snow-agent upgrade` 是同一命令，更新**当前进程所属的那一份安装**。版本检查只请求 `https://pypi.org/pypi/snow-agent/json`，采用未 yanked 的最高 `X.Y.Z` 稳定版。已是该版本或更高时成功退出且不改安装。`--check` 只比较版本。
 
 - `pip` 安装执行当前解释器的 `python -m pip install --upgrade snow-agent`。发行版位于用户 site 时附加 `--user`；解释器带 PEP 668 `EXTERNALLY-MANAGED` 标记且不在虚拟环境中时附加 `--break-system-packages`。
-- `pipx` 安装执行 `pipx upgrade snow-agent`。`uv tool` 安装（环境根目录有 `uv-receipt.toml`，或路径位于 `uv/tools`）执行 `uv tool upgrade --reinstall-package snow-agent snow-agent`：uv 会缓存 PyPI 索引元数据，刚发布的新版本可能被缓存挡住而误报 "Nothing to upgrade"，该参数隐含对 snow-agent 缓存的强制刷新，依赖仍走缓存。
+- `pipx` 安装执行 `pipx upgrade snow-agent`。`uv tool` 安装（环境根目录有 `uv-receipt.toml`，或路径位于 `uv/tools`）执行 `uv tool upgrade --reinstall-package snow-agent snow-agent`：uv 会缓存 PyPI 索引元数据，刚发布的新版本可能被缓存挡住而误报 "Nothing to upgrade"，该参数隐含对 snow-agent 缓存的强制刷新，依赖仍走缓存。`uv-receipt.toml` 把 snow-agent 精确 pin 在某个版本（`uv tool install snow-agent==X.Y.Z`，`s-tag` 升级本地安装就是这样装的）时改执行 `uv tool install --reinstall-package snow-agent snow-agent@latest`：`uv tool upgrade` 对精确 pin 的工具不安装任何东西且仍退出 0，重装同时解除 pin。
 - 源码 editable、本地路径或 VCS 安装不会被 PyPI 包覆盖，有新版本时分别返回 `upgrade_editable`、`upgrade_unmanaged`。没有发行版元数据时返回 `upgrade_not_installed`。
 - `uvx` / `uv tool run` 的一次性环境没有可持久替换的安装。有新版本时返回 `upgrade_ephemeral`，下一步是 `uvx --refresh snow-agent`，或先 `uv tool install snow-agent`。
 - 命令不接受包名、版本号或索引 URL，不用 sudo。安装器输出里的 URL 用户信息会从错误详情中去掉。

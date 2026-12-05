@@ -6,9 +6,11 @@ proxy environment (``https_proxy``, otherwise ``all_proxy``, honoring
 TLS verification stays enabled. The install step follows how this process was
 installed: pip in the current interpreter, pipx, or ``uv tool``. Editable
 checkouts, local or VCS installs, and one-shot uvx environments are not replaced.
-The uv tool upgrade passes ``--reinstall-package snow-agent`` (implying a
-cache refresh for it) so cached PyPI index metadata cannot hide a release
-published moments ago.
+A uv tool install pinned to an exact version (``uv tool install
+snow-agent==X.Y.Z``) is reinstalled with ``snow-agent@latest``: ``uv tool
+upgrade`` leaves a pinned tool untouched and still exits 0. Both uv commands
+pass ``--reinstall-package snow-agent`` (implying a cache refresh for it) so
+cached PyPI index metadata cannot hide a release published moments ago.
 """
 
 from __future__ import annotations
@@ -66,6 +68,7 @@ class InstallEnv:
     externally_managed: bool
     user_site_install: bool
     uv_receipt: bool
+    uv_pinned: bool
     uv_cache: bool
     pipx_env: bool
     python: str
@@ -208,6 +211,21 @@ def classify_install(env: InstallEnv) -> InstallInfo:
             # cache refresh for snow-agent only; the upgrade command runs after
             # PyPI already confirmed a newer version, so the forced reinstall
             # never fires without a real upgrade pending.
+            if env.uv_pinned:
+                # An exact pin (uv-receipt.toml has specifier "==X.Y.Z") makes
+                # uv tool upgrade exit 0 without installing anything, so the
+                # reinstall uv itself recommends replaces the pin instead.
+                return _ready(
+                    "uv",
+                    (
+                        env.uv_bin,
+                        "tool",
+                        "install",
+                        "--reinstall-package",
+                        PACKAGE,
+                        f"{PACKAGE}@latest",
+                    ),
+                )
             return _ready(
                 "uv",
                 (env.uv_bin, "tool", "upgrade", "--reinstall-package", PACKAGE, PACKAGE),
@@ -1061,6 +1079,36 @@ def _path_parts(prefix: str) -> list[str]:
     return [part.lower() for part in prefix.replace("\\", "/").split("/") if part]
 
 
+def _uv_pinned(receipt: Path) -> bool:
+    """Whether the uv tool receipt pins snow-agent with an ``==`` specifier.
+
+    The receipt is written by uv as ``requirements = [{ name = "snow-agent",
+    specifier = "==X.Y.Z" }]``. A receipt that cannot be read or parsed, or an
+    interpreter without ``tomllib``, leaves the pin unknown and keeps
+    ``uv tool upgrade``.
+    """
+    try:
+        import tomllib
+
+        with receipt.open("rb") as handle:
+            document = tomllib.load(handle)
+    except (ImportError, OSError, ValueError):
+        return False
+    tool = document.get("tool")
+    requirements = tool.get("requirements") if isinstance(tool, dict) else None
+    if not isinstance(requirements, list):
+        return False
+    for requirement in requirements:
+        if not isinstance(requirement, dict) or requirement.get("name") != PACKAGE:
+            continue
+        specifier = requirement.get("specifier")
+        if isinstance(specifier, str) and any(
+            clause.strip().startswith("==") for clause in specifier.split(",")
+        ):
+            return True
+    return False
+
+
 def _has_uv_tool(parts: list[str]) -> bool:
     for index in range(len(parts) - 1):
         if parts[index] == "uv" and parts[index + 1] == "tools":
@@ -1107,6 +1155,7 @@ def _require_pypi_url(url: str) -> None:
 def _live_env() -> InstallEnv:
     dist = _distribution()
     prefix = Path(sys.prefix)
+    receipt = prefix / "uv-receipt.toml"
     return InstallEnv(
         distribution_found=dist is not None,
         direct_url=_direct_url(dist),
@@ -1114,7 +1163,8 @@ def _live_env() -> InstallEnv:
         in_venv=sys.prefix != sys.base_prefix,
         externally_managed=_externally_managed(),
         user_site_install=_user_site_install(dist),
-        uv_receipt=(prefix / "uv-receipt.toml").is_file(),
+        uv_receipt=receipt.is_file(),
+        uv_pinned=_uv_pinned(receipt),
         uv_cache=_under(prefix, os.environ.get("UV_CACHE_DIR")),
         pipx_env=_under(prefix, os.environ.get("PIPX_HOME")),
         python=sys.executable or "",
