@@ -130,10 +130,10 @@ def test_goal_reviewer_loop_reaches_achieved(tmp_path: Path,entries) -> None:
             text = transcript(app)
             assert "goal started · max 8 rounds · 0 checks + reviewer" in text
             assert "goal round 1/8" in text
-            assert "review [continue]: b is missing" in text
+            assert "● review [continue] · b is missing" in text
             assert "gap: b.md is still missing" in text
             assert "goal round 2/8" in text
-            assert "review [achieved]: goal met" in text
+            assert "✓ review [achieved] · goal met" in text
             assert "goal achieved · 2/8 rounds" in text
             # The constructed round prompt is never echoed as a user block.
             assert "❯ [Goal Round 1/8]" not in text
@@ -267,7 +267,7 @@ def test_goal_ctrl_c_during_check_pauses_and_resume_reruns_verification(
             await wait_goal_status(app, pilot, "achieved")
             assert len(worker.turn_texts) == 1
             assert "goal achieved · 1/8 rounds" in transcript(app)
-            assert "→ check [1/1] ok" in transcript(app)
+            assert "✓ check [1/1]" in transcript(app) and "· ok ·" in transcript(app)
 
     asyncio.run(scenario())
 
@@ -305,7 +305,7 @@ def test_goal_steering_beats_premature_achieved(tmp_path: Path,entries) -> None:
             assert len(worker.turn_texts) == 2
             assert "also add tests" in worker.turn_texts[1]
             text = transcript(app)
-            assert text.index("review [achieved]: goal met") < text.index("goal round 2/8")
+            assert text.index("✓ review [achieved] · goal met") < text.index("goal round 2/8")
             assert "steering applied: also add tests" in text
             assert "goal achieved · 2/8 rounds" in text
 
@@ -333,7 +333,7 @@ def test_goal_budget_stop_then_extend_resume(tmp_path: Path,entries) -> None:
             await wait_goal_status(app, pilot, "paused")
             snapshot = app._chat.goal_snapshot
             assert snapshot.stop_reason == "max_rounds_reached"
-            assert "check [1/1] failed (exit 1" in transcript(app)
+            assert "✗ check [1/1] test -f marker.txt · exit 1" in transcript(app)
             assert "goal paused (max_rounds_reached)" in transcript(app)
             # The parameterless resume is rejected with the extension hint.
             await type_text(pilot, "/goal resume")
@@ -367,8 +367,8 @@ def test_goal_final_only_hides_ok_rows_keeps_failures(tmp_path: Path,entries) ->
             await wait_goal_status(app, pilot, "paused")
             text = transcript(app)
             # The passing check row is process detail; the failing one is not.
-            assert "→ check [1/2] ok" not in text
-            assert "→ check [2/2] failed (exit 1" in text
+            assert "check [1/2]" not in text
+            assert "✗ check [2/2] echo FAIL-OUT; exit 1 · exit 1" in text
             assert "stdout:" not in text  # output needs ctrl+o
             assert status_text(app).startswith("goal paused (1/1, max_rounds_reached)")
 
@@ -391,7 +391,7 @@ def test_goal_tool_detail_prints_check_output(tmp_path: Path,entries) -> None:
             )
             await wait_goal_status(app, pilot, "achieved")
             text = transcript(app)
-            assert "→ check [1/1] ok (" in text
+            assert "✓ check [1/1]" in text and "· ok ·" in text
             assert "stdout:" in text and "DETAIL-MARKER" in text
 
 

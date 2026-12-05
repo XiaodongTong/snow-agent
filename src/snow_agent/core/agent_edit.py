@@ -25,9 +25,186 @@ Caps (module constants):
 
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 import os
 import stat
 from typing import Any
+
+
+#: Maximum diff lines stored in one display-only diff payload.
+MAX_DISPLAY_DIFF_LINES = 120
+
+
+def build_diff_display(
+    *,
+    path: str,
+    change: str,
+    old_text: str | None,
+    new_text: str,
+    context_lines: int = 2,
+    max_lines: int = MAX_DISPLAY_DIFF_LINES,
+    old_line_offset: int = 1,
+    new_line_offset: int = 1,
+) -> dict[str, Any]:
+    """Compute a bounded, line-numbered display diff for Edit / Write.
+
+    Pure display metadata carried on ``ToolCallFinished.display``; never
+    enters the model-facing tool result envelope or session history.
+    """
+    if old_text is None:
+        new_lines = new_text.splitlines()
+        kept = [
+            ("add", None, new_line_offset + idx, line)
+            for idx, line in enumerate(new_lines[:max_lines])
+        ]
+        omitted = max(0, len(new_lines) - len(kept))
+        hunks = (
+            [
+                {
+                    "old_start": 0,
+                    "old_count": 0,
+                    "new_start": new_line_offset,
+                    "new_count": len(new_lines),
+                    "lines": kept,
+                }
+            ]
+            if kept
+            else []
+        )
+        return {
+            "kind": "diff",
+            "path": path,
+            "change": change,
+            "added": len(new_lines),
+            "removed": 0,
+            "hunks": hunks,
+            "omitted_lines": omitted,
+        }
+
+    old_lines = old_text.splitlines()
+    new_lines = new_text.splitlines()
+    matcher = SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    added = 0
+    removed = 0
+    hunks: list[dict[str, Any]] = []
+    kept_total = 0
+    omitted = 0
+
+    for group in matcher.get_grouped_opcodes(n=context_lines):
+        first, last = group[0], group[-1]
+        hunk_lines: list[tuple[str, int | None, int | None, str]] = []
+        for tag, i1, i2, j1, j2 in group:
+            if tag == "equal":
+                for offset in range(i2 - i1):
+                    if kept_total < max_lines:
+                        hunk_lines.append(
+                            (
+                                "ctx",
+                                old_line_offset + i1 + offset,
+                                new_line_offset + j1 + offset,
+                                old_lines[i1 + offset],
+                            )
+                        )
+                        kept_total += 1
+                    else:
+                        omitted += 1
+            elif tag == "delete":
+                removed += i2 - i1
+                for i in range(i1, i2):
+                    if kept_total < max_lines:
+                        hunk_lines.append(("del", old_line_offset + i, None, old_lines[i]))
+                        kept_total += 1
+                    else:
+                        omitted += 1
+            elif tag == "insert":
+                added += j2 - j1
+                for j in range(j1, j2):
+                    if kept_total < max_lines:
+                        hunk_lines.append(("add", None, new_line_offset + j, new_lines[j]))
+                        kept_total += 1
+                    else:
+                        omitted += 1
+            elif tag == "replace":
+                removed += i2 - i1
+                added += j2 - j1
+                for i in range(i1, i2):
+                    if kept_total < max_lines:
+                        hunk_lines.append(("del", old_line_offset + i, None, old_lines[i]))
+                        kept_total += 1
+                    else:
+                        omitted += 1
+                for j in range(j1, j2):
+                    if kept_total < max_lines:
+                        hunk_lines.append(("add", None, new_line_offset + j, new_lines[j]))
+                        kept_total += 1
+                    else:
+                        omitted += 1
+        if hunk_lines:
+            hunks.append(
+                {
+                    "old_start": old_line_offset + first[1],
+                    "old_count": last[2] - first[1],
+                    "new_start": new_line_offset + first[3],
+                    "new_count": last[4] - first[3],
+                    "lines": hunk_lines,
+                }
+            )
+
+    return {
+        "kind": "diff",
+        "path": path,
+        "change": change,
+        "added": added,
+        "removed": removed,
+        "hunks": hunks,
+        "omitted_lines": omitted,
+    }
+
+
+def build_edit_diff_display(
+    *,
+    path: str,
+    original: str,
+    old_text: str,
+    new_text: str,
+    context_lines: int = 2,
+    max_lines: int = MAX_DISPLAY_DIFF_LINES,
+) -> dict[str, Any]:
+    """Slice the affected line window of an Edit and compute its line-numbered diff."""
+    pos = original.index(old_text)
+    end = pos + len(old_text)
+    line_start = original.rfind("\n", 0, pos) + 1
+    win_start = line_start
+    for _ in range(context_lines):
+        if win_start <= 0:
+            break
+        prev_nl = original.rfind("\n", 0, win_start - 1)
+        win_start = 0 if prev_nl < 0 else prev_nl + 1
+    if old_text.endswith("\n") and end > pos:
+        line_end = end
+    else:
+        nl = original.find("\n", end)
+        line_end = len(original) if nl < 0 else nl + 1
+    win_end = line_end
+    for _ in range(context_lines):
+        if win_end >= len(original):
+            break
+        nxt_nl = original.find("\n", win_end)
+        win_end = len(original) if nxt_nl < 0 else nxt_nl + 1
+    base_line = original.count("\n", 0, win_start) + 1
+    old_window = original[win_start:win_end]
+    rel_pos = pos - win_start
+    new_window = old_window[:rel_pos] + new_text + old_window[rel_pos + len(old_text) :]
+    return build_diff_display(
+        path=path,
+        change="modified",
+        old_text=old_window,
+        new_text=new_window,
+        context_lines=context_lines,
+        max_lines=max_lines,
+        old_line_offset=base_line,
+        new_line_offset=base_line,
+    )
 
 
 class _EditFailure(Exception):
@@ -126,4 +303,11 @@ def _edit(workspace: Any, path: str, old_text: str, new_text: str) -> dict[str, 
     payload = updated.encode("utf-8")
     workspace._atomic_write(target, rel, payload, stat.S_IMODE(st.st_mode))
     workspace.record_change(rel, "modified")
+    setter = getattr(workspace, "_set_last_display", None)
+    if callable(setter):
+        setter(
+            build_edit_diff_display(
+                path=rel, original=original, old_text=old_text, new_text=new_text
+            )
+        )
     return {"path": rel, "bytes": len(payload), "change": "modified"}

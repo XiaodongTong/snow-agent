@@ -46,11 +46,18 @@ class _Text:
 
     thinking = False
 
-    def __init__(self, closed: str, opened: str | None = None) -> None:
+    def __init__(
+        self, closed: str, opened: str | None = None, *, call_id: str | None = None
+    ) -> None:
+        self.call_id = call_id
+        self.expanded = False
+        self.update(closed, opened)
+
+    def update(self, closed: str, opened: str | None = None) -> None:
+        """Replace both compact and expanded shapes in place."""
         opened_text = opened if opened is not None else closed
         self._shapes = (closed, opened_text)
         self._rich_rows = (_rich_rows(closed), _rich_rows(opened_text))
-        self.expanded = False
 
     def rich_lines(self, width: int) -> list[Text]:
         """Styled rows the block takes on the page, folded when narrower."""
@@ -142,9 +149,29 @@ class TurnTail(Static):
 
     def handle_tool(self, closed: str, opened: str) -> None:
         """One tool row in both shapes: print the one the switch asks for, or keep it."""
+        self.handle_tool_event("finish", "", closed, opened)
+
+    def handle_tool_event(
+        self, phase: str, call_id: str, closed: str, opened: str
+    ) -> None:
+        """Start or settle a tool / verification row in place on the live page."""
         if not self._holding():
-            self._printer(opened if self._detail() else closed)
+            if phase != "start":
+                self._printer(opened if self._detail() else closed)
             return
+        if phase == "start":
+            row = _Text(closed, opened, call_id=call_id or None)
+            row.expanded = self._detail()
+            self._keep(row)
+            return
+        if call_id:
+            for block in reversed(self._blocks):
+                if getattr(block, "call_id", None) == call_id:
+                    block.update(closed, opened)
+                    block.expanded = self._detail()
+                    block.call_id = None
+                    self._changed()
+                    return
         row = _Text(closed, opened)
         row.expanded = self._detail()
         self._keep(row)

@@ -59,7 +59,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from .agent_edit import MAX_EDIT_TEXT_BYTES, apply_edit
+from .agent_edit import MAX_EDIT_TEXT_BYTES, apply_edit, build_diff_display
 from .agent_shell import BASH_SCHEMA, BashTool
 from .errors import SnowError
 from .logutil import log_event
@@ -611,6 +611,7 @@ class WorkspaceTools:
         self._root = root.resolve()
         self._changes: list[FileChange] = []
         self._bash = BashTool(self._root)
+        self._last_display: dict[str, Any] | None = None
 
     # ---- public API -----------------------------------------------------------
 
@@ -625,6 +626,7 @@ class WorkspaceTools:
 
     def execute(self, name: str, params: dict) -> dict:
         """Validate and run one tool call; always returns a result envelope."""
+        self._last_display = None
         schema = _SCHEMA_BY_NAME.get(name) if isinstance(name, str) else None
         if schema is None:
             result = _error("unknown_tool", f"Unknown tool {name!r}.")
@@ -646,6 +648,14 @@ class WorkspaceTools:
     def changed_files(self) -> tuple[FileChange, ...]:
         """Files changed by Write / Edit so far, in first-change order, no duplicates."""
         return tuple(self._changes)
+
+    def _set_last_display(self, display: dict[str, Any] | None) -> None:
+        self._last_display = display
+
+    def take_last_display(self) -> dict[str, Any] | None:
+        """Pop the display-only metadata recorded by the latest Write / Edit."""
+        display, self._last_display = self._last_display, None
+        return display
 
     def interrupt(self) -> None:
         """Terminate the running Bash command and its process group; idle no-op."""
@@ -1068,6 +1078,7 @@ class WorkspaceTools:
         except OSError as err:
             raise _ToolFailure("io_error", f"Cannot inspect {rel!r}.") from err
         mode: int | None = None
+        previous_text: str | None = None
         if st is not None:
             if not stat.S_ISREG(st.st_mode):
                 raise _ToolFailure(
@@ -1076,6 +1087,9 @@ class WorkspaceTools:
                     " replaces regular files only.",
                 )
             mode = stat.S_IMODE(st.st_mode)
+            if st.st_size <= MAX_WRITE_BYTES:
+                with contextlib.suppress(OSError, UnicodeDecodeError):
+                    previous_text = target.read_bytes().decode("utf-8")
         else:
             parent = target.parent
             try:
@@ -1098,6 +1112,14 @@ class WorkspaceTools:
         self._atomic_write(target, rel, payload, mode)
         change = "modified" if mode is not None else "created"
         self.record_change(rel, change)
+        self._set_last_display(
+            build_diff_display(
+                path=rel,
+                change=change,
+                old_text=previous_text if change == "modified" else None,
+                new_text=content,
+            )
+        )
         return {"path": rel, "bytes": len(payload), "change": change}
 
     def _atomic_write(self, target: Path, rel: str, payload: bytes, mode: int | None) -> None:

@@ -717,10 +717,16 @@ class AgentTools:
     def execute(self, name: str, params: dict) -> dict:
         """Dispatch one tool call to its tool set; always returns a result envelope."""
         if isinstance(name, str) and name in ("WebFetch", "WebSearch"):
+            self._workspace._set_last_display(None)
             return self._web.execute(name, params)
         if isinstance(name, str) and name in ("Skill", "SkillCreate", "Snow"):
+            self._workspace._set_last_display(None)
             return self._capability.execute(name, params)
         return self._workspace.execute(name, params)
+
+    def take_last_display(self) -> dict[str, Any] | None:
+        """Pop the display-only metadata recorded by the latest Write / Edit."""
+        return self._workspace.take_last_display()
 
     def changed_files(self) -> tuple[FileChange, ...]:
         """Files changed this session, in first-change order, no duplicates.

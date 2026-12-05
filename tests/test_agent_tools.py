@@ -973,3 +973,64 @@ def test_skill_create_and_edit_share_one_ledger(tmp_path: Path) -> None:
     assert tools.changed_files() == (
         FileChange(".agents/skills/ledged/SKILL.md", "created"),
     )
+
+
+def test_edit_and_write_capture_display_diff_without_changing_envelope(workspace: Path) -> None:
+    """Write and Edit record display-only line-numbered diffs while keeping the
+    model-facing result envelope unchanged; subsequent read tools clear it."""
+    tools = WorkspaceTools(workspace)
+    created = tools.execute(
+        "Write", {"path": "notes/diff_demo.py", "content": "a = 1\nb = 2\nc = 3\n"}
+    )
+    assert created == {
+        "ok": True,
+        "data": {"path": "notes/diff_demo.py", "bytes": 18, "change": "created"},
+    }
+    create_diff = tools.take_last_display()
+    assert create_diff is not None
+    assert create_diff["kind"] == "diff"
+    assert create_diff["added"] == 3 and create_diff["removed"] == 0
+    assert create_diff["hunks"][0]["lines"][0] == ("add", None, 1, "a = 1")
+    assert tools.take_last_display() is None
+
+    overwritten = tools.execute(
+        "Write", {"path": "notes/diff_demo.py", "content": "a = 1\nb = 20\nc = 3\nd = 4\n"}
+    )
+    assert overwritten["ok"] is True
+    assert set(overwritten["data"]) == {"path", "bytes", "change"}
+    overwrite_diff = tools.take_last_display()
+    assert overwrite_diff is not None
+    assert overwrite_diff["added"] == 2 and overwrite_diff["removed"] == 1
+    lines = overwrite_diff["hunks"][0]["lines"]
+    assert ("del", 2, None, "b = 2") in lines
+    assert ("add", None, 2, "b = 20") in lines
+    assert ("add", None, 4, "d = 4") in lines
+
+    long_body = "\n".join(f"line_{i} = {i}" for i in range(1, 21)) + "\n"
+    tools.execute("Write", {"path": "notes/long.py", "content": long_body})
+    tools.take_last_display()
+    edited = tools.execute(
+        "Edit",
+        {
+            "path": "notes/long.py",
+            "old_text": "line_12 = 12",
+            "new_text": "line_12 = 120\nline_12b = 121",
+        },
+    )
+    assert edited["ok"] is True
+    assert edited["data"] == {
+        "path": "notes/long.py",
+        "bytes": len(long_body) + len("line_12 = 120\nline_12b = 121") - len("line_12 = 12"),
+        "change": "modified",
+    }
+    edit_diff = tools.take_last_display()
+    assert edit_diff is not None
+    assert edit_diff["added"] == 2 and edit_diff["removed"] == 1
+    edit_lines = edit_diff["hunks"][0]["lines"]
+    assert ("ctx", 10, 10, "line_10 = 10") in edit_lines
+    assert ("del", 12, None, "line_12 = 12") in edit_lines
+    assert ("add", None, 12, "line_12 = 120") in edit_lines
+    assert ("add", None, 13, "line_12b = 121") in edit_lines
+
+    tools.execute("Read", {"path": "notes/long.py"})
+    assert tools.take_last_display() is None
