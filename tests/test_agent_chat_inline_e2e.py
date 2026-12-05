@@ -4,7 +4,7 @@ The inline TUI prints the conversation into the terminal's normal buffer so
 the terminal's own scrollback owns the history; only a small live region
 belongs to the app. Pilot tests cannot see terminal bytes, so this module
 drives ``python -m snow_agent agent chat`` as a real process and asserts the
-raw byte stream itself - no alternate screen, no mouse tracking, transcript
+raw byte stream itself - no alternate screen, no motion mouse tracking, transcript
 order for a streamed turn with a real tool call, toggle and clear notes,
 the inline model popup, clean exit sequences and EOF disconnect - plus, via
 a private tmux server, the user-visible scrollback contract: shell lines
@@ -64,15 +64,14 @@ _EXIT_TAIL_SEQUENCES = (
 )
 
 #: Sequences the inline stream must never emit: no alternate screen, no
-#: mouse tracking (the wheel must scroll the terminal itself), no Kitty
-#: REPORT_ALL_KEYS push, no full-screen clear or cursor home.
+#: motion mouse tracking, no Kitty REPORT_ALL_KEYS push, no full-screen
+#: clear or cursor home. Button-click reporting (?1000 / ?1006) is allowed
+#: so a thinking header can be clicked.
 _FORBIDDEN_SEQUENCES = (
     b"\x1b[?1049h",
     b"\x1b[?1049l",
-    b"\x1b[?1000h",
     b"\x1b[?1002h",
     b"\x1b[?1003h",
-    b"\x1b[?1006h",
     b"\x1b[?1015h",
     b"\x1b[>25u",
     b"\x1b[2J",
@@ -218,7 +217,7 @@ def test_inline_startup_bytes_and_clean_exit(tmp_path: Path) -> None:
     """Startup contract of the raw stream, then a clean /exit exit tail.
 
     The banner and cwd line print before the first region frame; the stream
-    never enters the alternate screen, never enables mouse tracking, never
+    never enters the alternate screen, never enables motion mouse tracking, never
     clears the normal buffer, pushes Kitty disambiguate flag 1 exactly once,
     and quitting restores bracketed paste / Kitty / cursor / focus state.
     """

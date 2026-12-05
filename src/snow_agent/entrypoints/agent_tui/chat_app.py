@@ -1,12 +1,11 @@
 """Inline chat composition: transcript into the scrollback, small live region.
 
-The app never takes over the screen: it runs inline (no alternate screen, no
-mouse tracking) and finalizes transcript output into the terminal's normal
+The app never takes over the screen: it runs inline (no alternate screen) and
+finalizes transcript output into the terminal's normal
 buffer via :meth:`AgentTuiApp.write_transcript`, so the terminal's own
 scrollback, scrollbar and selection handle history. Only a small live region
 at the end of the buffer belongs to the app: queued messages, the slash
-menu, the draft input, the status row and the context row. Modal popups are
-bounded inline screens on top of that region.
+menu, the draft input, the status row and the context row.
 """
 
 from __future__ import annotations
@@ -62,8 +61,8 @@ from .session_picker import (
 )
 from .setup_hosts import ProviderSetupScreen
 from .terminal import EofAwareLinuxInlineDriver
-from .thinking_row import ThinkingRow
 from .transcript import TranscriptPalette, TranscriptWriter
+from .turn_tail import TurnTail
 
 #: The context row's fixed key hints (right side).
 _CONTEXT_HINTS = "? help · ctrl+r history · ctrl+o tool detail · ctrl+t final-only"
@@ -252,13 +251,14 @@ class AgentTuiApp(App[None]):
         self._command_menu = VerticalScroll(id="command-menu")
         self._input = ChatInput(self, self._command_menu, id="input")
         self._transcript_chunks: list[str] = []
+        self._turn_tail = TurnTail(self.write_transcript_or_sink)
         self._writer = TranscriptWriter(
-            self.write_transcript_or_sink,
+            self._turn_tail.emit,
             width=max(1, self.size.width),
             palette=self._transcript_palette(),
         )
-        self._thinking_row = ThinkingRow()
-        self._writer.on_thinking = self._thinking_row.handle
+        self._turn_tail.attach(self._writer)
+        self._writer.on_thinking = self._turn_tail.handle_thinking
         self._chat = ChatSession(
             entry,
             tools,
@@ -375,7 +375,7 @@ class AgentTuiApp(App[None]):
     def compose(self) -> ComposeResult:
         yield self._queue_view
         yield self._command_menu
-        yield self._thinking_row
+        yield self._turn_tail
         yield self._input
         with Horizontal(id="status-row"):
             yield self._status_widget
@@ -403,6 +403,7 @@ class AgentTuiApp(App[None]):
             )
         for note in self._startup_notes:
             self._writer.post_line(note, "note")
+        self._writer.visual_thinking = not self.is_headless
 
     def on_unmount(self) -> None:
         self._chat.shutdown()
@@ -668,7 +669,7 @@ class AgentTuiApp(App[None]):
 
     def handle_ctrl_c(self) -> None:
         if self._exit_window_open:
-            self._chat.request_exit(immediate=True)
+            self.request_exit(immediate=True)
             return
         if len(self.screen_stack) > 1:
             if isinstance(self.screen, ProviderSetupScreen):
@@ -702,9 +703,10 @@ class AgentTuiApp(App[None]):
         self._sync_modal_exit_hint(None)
         self._update_status()
 
-    def request_exit(self) -> None:
+    def request_exit(self, immediate: bool = False) -> None:
         self.cancel_exit_window()
-        self._chat.request_exit()
+        self._turn_tail.flush()
+        self._chat.request_exit(immediate=immediate)
 
     # ---- commands ---------------------------------------------------------------
 
@@ -1306,9 +1308,6 @@ class AgentTuiApp(App[None]):
         self._writer.post_line(note, "note")
 
     # ---- view toggles -----------------------------------------------------------
-
-    def toggle_thinking(self) -> None:
-        self._thinking_row.toggle()
 
     def toggle_final_only(self) -> None:
         """ctrl+t / /view: later turns print only answers, errors and files."""
