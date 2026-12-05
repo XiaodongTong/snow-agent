@@ -1,10 +1,14 @@
 # Bundled base URLs for first-party providers whose models.dev record omits
 # `api` (forbidden when the provider ships a dedicated SDK). A catalog `api`
 # value always wins. Damaged entries are discarded at load time.
+#
+# `wire_api` names the request API an `openai`-protocol endpoint serves:
+# `responses` (OpenAI Responses API) or the default `chat_completions`.
 
 openai:
   base_url: https://api.openai.com/v1
   protocol: openai
+  wire_api: responses
 anthropic:
   base_url: https://api.anthropic.com/v1
   protocol: anthropic

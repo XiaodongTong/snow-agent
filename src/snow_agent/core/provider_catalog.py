@@ -30,10 +30,10 @@ never crash the process or silently emit bogus metadata:
   ``provider_catalog_provider_skipped``.
 - A record with no ``api`` (missing or null) and no bundled endpoint is
   skipped with the same event and reason ``missing_endpoint``.
-- A damaged bundled endpoint entry (illegal URL, unknown protocol or a
-  non-mapping record) or a bundled file that is not valid YAML is discarded
-  and logged; that provider is then skipped as missing an endpoint. Other
-  entries and the process are unaffected.
+- A damaged bundled endpoint entry (illegal URL, unknown protocol, unknown
+  wire API or a non-mapping record) or a bundled file that is not valid YAML
+  is discarded and logged; that provider is then skipped as missing an
+  endpoint. Other entries and the process are unaffected.
 - Unparseable model entries or corrupted model reasoning metadata degrade to
   a metadata-free :class:`CatalogModel` (still selectable, with
   ``reasoning=False`` and ``reasoning_options=()``) and are logged as
@@ -55,7 +55,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
 import yaml
@@ -75,9 +75,23 @@ CATALOG_TTL_SECONDS = 7 * 24 * 3600
 #: HTTP timeout (seconds) for the catalog download and refresh attempts.
 _CATALOG_HTTP_TIMEOUT = 30.0
 
-_PROVIDER_ENDPOINTS_PATH = Path(__file__).with_name("provider_endpoints.yaml")
-_CACHED_PROVIDER_ENDPOINTS: dict[str, tuple[str, str]] | None = None
+#: Request APIs an ``openai``-protocol bundled endpoint may serve.
+_ENDPOINT_WIRE_APIS = frozenset({"chat_completions", "responses"})
 _ENDPOINT_PROTOCOLS = frozenset({"openai", "anthropic"})
+
+
+class BundledEndpoint(NamedTuple):
+    """One bundled first-party endpoint."""
+
+    base_url: str
+    protocol: str
+    #: Request API an ``openai``-protocol endpoint serves: ``responses``
+    #: (OpenAI Responses API) or the default ``chat_completions``.
+    wire_api: str = "chat_completions"
+
+
+_PROVIDER_ENDPOINTS_PATH = Path(__file__).with_name("provider_endpoints.yaml")
+_CACHED_PROVIDER_ENDPOINTS: dict[str, BundledEndpoint] | None = None
 
 
 @dataclass(frozen=True)
@@ -261,6 +275,28 @@ def load_provider_endpoints(path: Path | None = None) -> dict[str, tuple[str, st
     so tests can inject a damaged file. A damaged file or entry is discarded
     and logged; the remaining entries are still returned.
     """
+    return {
+        provider_id: (endpoint.base_url, endpoint.protocol)
+        for provider_id, endpoint in _bundled_endpoints(path).items()
+    }
+
+
+def responses_base_urls(path: Path | None = None) -> frozenset[str]:
+    """Base URLs of bundled endpoints served through the Responses API.
+
+    Shares the cache and damaged-entry handling of
+    :func:`load_provider_endpoints`; an entry without ``wire_api`` is not
+    included.
+    """
+    return frozenset(
+        endpoint.base_url
+        for endpoint in _bundled_endpoints(path).values()
+        if endpoint.wire_api == "responses"
+    )
+
+
+def _bundled_endpoints(path: Path | None) -> dict[str, BundledEndpoint]:
+    """The bundled table as ``(base_url, protocol, wire_api)`` records."""
     global _CACHED_PROVIDER_ENDPOINTS
     if path is None and _CACHED_PROVIDER_ENDPOINTS is not None:
         return _CACHED_PROVIDER_ENDPOINTS
@@ -270,7 +306,7 @@ def load_provider_endpoints(path: Path | None = None) -> dict[str, tuple[str, st
     return table
 
 
-def _read_provider_endpoints(path: Path) -> dict[str, tuple[str, str]]:
+def _read_provider_endpoints(path: Path) -> dict[str, BundledEndpoint]:
     try:
         loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
     except OSError:
@@ -282,7 +318,7 @@ def _read_provider_endpoints(path: Path) -> dict[str, tuple[str, str]]:
     if not isinstance(loaded, Mapping):
         log_event("provider_endpoints_invalid", reason=type(loaded).__name__)
         return {}
-    table: dict[str, tuple[str, str]] = {}
+    table: dict[str, BundledEndpoint] = {}
     for provider_id, entry in loaded.items():
         if not isinstance(provider_id, str) or _PROVIDER_ID_RE.match(provider_id) is None:
             log_event(
@@ -297,7 +333,7 @@ def _read_provider_endpoints(path: Path) -> dict[str, tuple[str, str]]:
     return table
 
 
-def _parse_endpoint_entry(provider_id: str, entry: Any) -> tuple[str, str] | None:
+def _parse_endpoint_entry(provider_id: str, entry: Any) -> BundledEndpoint | None:
     if not isinstance(entry, Mapping):
         log_event(
             "provider_endpoints_entry_skipped",
@@ -313,6 +349,14 @@ def _parse_endpoint_entry(provider_id: str, entry: Any) -> tuple[str, str] | Non
             reason="invalid_protocol",
         )
         return None
+    wire_api = entry.get("wire_api", "chat_completions")
+    if wire_api not in _ENDPOINT_WIRE_APIS:
+        log_event(
+            "provider_endpoints_entry_skipped",
+            provider=provider_id,
+            reason="invalid_wire_api",
+        )
+        return None
     base_url = entry.get("base_url")
     if (
         not isinstance(base_url, str)
@@ -326,7 +370,7 @@ def _parse_endpoint_entry(provider_id: str, entry: Any) -> tuple[str, str] | Non
             reason="invalid_base_url",
         )
         return None
-    return base_url, protocol
+    return BundledEndpoint(base_url=base_url, protocol=protocol, wire_api=wire_api)
 
 
 def _resolve_catalog_endpoint(provider_id: str, info: Mapping[str, Any]) -> tuple[str, str] | None:

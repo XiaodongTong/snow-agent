@@ -41,7 +41,7 @@ def _resolve_headers(entry: ModelEntry, api_key: str) -> dict[str, str] | None:
 
 
 def _openai_sdk_client(base_url: str, api_key: str) -> Any:
-    """Build the ``openai`` SDK client for Chat Completions requests.
+    """Build the ``openai`` SDK client for Chat Completions and Responses requests.
 
     Module-level seam so tests inject a client bound to a scripted
     transport. The SDK retries nothing (``max_retries=0``): the agent

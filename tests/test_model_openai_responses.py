@@ -1,0 +1,454 @@
+"""OpenAI Responses adapter tests.
+
+Covers the routing rule (bundled ``wire_api: responses`` endpoints go to
+``/responses``, everything else stays on Chat Completions), the request
+body and history encoding, stream parsing (text, reasoning summaries,
+function calls, usage), failure mapping and a full ``AgentSession`` tool
+round trip, all through the scripted ``httpx2.MockTransport`` seam.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import httpx2
+import pytest
+
+from snow_agent.core import model_openai_responses
+from snow_agent.core.agent_loop import AgentSession, TurnFinished
+from snow_agent.core.agent_models import ModelEntry, ThinkingChoice
+from snow_agent.core.agent_tools import WorkspaceTools
+from snow_agent.core.errors import SnowError
+from snow_agent.core.model_adapter import (
+    OpenAIModelAdapter,
+    OpenAIResponsesModelAdapter,
+    build_adapter,
+)
+from snow_agent.core.model_messages import (
+    AssistantDone,
+    NeutralMessage,
+    StreamDone,
+    TextDelta,
+    TextPart,
+    ThinkingDelta,
+    ThinkingPart,
+    ToolCall,
+    ToolCallInvalid,
+    ToolCallPart,
+    ToolResultPart,
+)
+from snow_agent.core.model_openai_responses import uses_responses_api
+
+OPENAI_ENTRY = ModelEntry(
+    id="OpenAI/gpt-6.2-astra",
+    provider="OpenAI",
+    protocol="openai",
+    base_url="https://api.openai.com/v1",
+    model="gpt-6.2-astra",
+    api_key_path=Path("/cfg/k.env"),
+    reasoning_options=({"type": "effort", "values": ["low", "medium", "high", "xhigh", "max"]},),
+)
+
+CHAT_ENTRY = replace(OPENAI_ENTRY, base_url="https://api.example.com/v1")
+
+_TOOLS = [
+    {"name": "Glob", "description": "Find files.", "parameters": {"type": "object"}},
+]
+
+_USAGE = {
+    "input_tokens": 1200,
+    "output_tokens": 350,
+    "total_tokens": 1550,
+    "input_tokens_details": {"cached_tokens": 800},
+    "output_tokens_details": {"reasoning_tokens": 120},
+}
+
+
+class FakeHttp:
+    """Scripted ``httpx2`` transport installed over the SDK client seam."""
+
+    def __init__(self) -> None:
+        self.requests: list[Any] = []
+        self.responses: list[Any] = []
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> FakeHttp:
+        from openai import AsyncOpenAI
+
+        transport = httpx2.MockTransport(self)
+
+        def factory(base_url: str, api_key: str) -> Any:
+            http = httpx2.AsyncClient(transport=transport)
+            return AsyncOpenAI(
+                base_url=base_url, api_key=api_key, http_client=http, max_retries=0
+            )
+
+        monkeypatch.setattr(model_openai_responses, "_openai_sdk_client", factory)
+        return self
+
+    def __call__(self, request: Any) -> Any:
+        self.requests.append(request)
+        item = self.responses.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        if isinstance(item, tuple):
+            status, body = item
+            return httpx2.Response(
+                status,
+                headers={"content-type": "application/json"},
+                content=body,
+                request=request,
+            )
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_async_chunks(item),
+            request=request,
+        )
+
+
+async def _run_all(iterator: Any) -> list:
+    events = []
+    async for event in iterator:
+        events.append(event)
+    return events
+
+
+def _async_chunks(chunks: list[bytes]) -> AsyncIterator[bytes]:
+    async def gen() -> AsyncIterator[bytes]:
+        for chunk in chunks:
+            yield chunk
+
+    return gen()
+
+
+def _sse(events: list[dict[str, Any]]) -> list[bytes]:
+    """Responses SSE frames; the endpoint ends after ``response.completed``."""
+    return [f"data: {json.dumps(event)}\n\n".encode() for event in events]
+
+
+def _text(delta: str) -> dict[str, Any]:
+    return {"type": "response.output_text.delta", "delta": delta}
+
+
+def _summary(delta: str) -> dict[str, Any]:
+    return {"type": "response.reasoning_summary_text.delta", "delta": delta}
+
+
+def _call(call_id: str, name: str, arguments: str) -> dict[str, Any]:
+    return {
+        "type": "response.output_item.done",
+        "item": {
+            "type": "function_call",
+            "call_id": call_id,
+            "name": name,
+            "arguments": arguments,
+        },
+    }
+
+
+def _completed(usage: Any = _USAGE) -> dict[str, Any]:
+    return {"type": "response.completed", "response": {"status": "completed", "usage": usage}}
+
+
+def _stream(adapter: Any, history: Any = None, tools: Any = None, **kwargs: Any) -> list:
+    return asyncio.run(
+        _run_all(
+            adapter.stream(
+                history if history is not None else [adapter.user_message("hi")],
+                _TOOLS if tools is None else tools,
+                "key-1",
+                **kwargs,
+            )
+        )
+    )
+
+
+def _body(fake: FakeHttp, index: int = 0) -> dict[str, Any]:
+    return json.loads(fake.requests[index].content)
+
+
+def _max_effort() -> ThinkingChoice:
+    return ThinkingChoice(label="thinking: max", kind="effort", effort="max")
+
+
+# ---- routing ------------------------------------------------------------------------
+
+
+def test_bundled_responses_endpoint_routes_to_responses_adapter() -> None:
+    assert isinstance(build_adapter(OPENAI_ENTRY), OpenAIResponsesModelAdapter)
+    trailing = replace(OPENAI_ENTRY, base_url="https://api.openai.com/v1/")
+    assert isinstance(build_adapter(trailing), OpenAIResponsesModelAdapter)
+
+
+def test_other_openai_endpoints_stay_on_chat_completions() -> None:
+    assert isinstance(build_adapter(CHAT_ENTRY), OpenAIModelAdapter)
+    assert not uses_responses_api(CHAT_ENTRY)
+    assert not uses_responses_api(replace(OPENAI_ENTRY, protocol="anthropic"))
+
+
+# ---- request body and history encoding -----------------------------------------------
+
+
+def test_request_targets_responses_with_store_false_and_flat_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeHttp().install(monkeypatch)
+    fake.responses.append(_sse([_text("pong"), _completed()]))
+    _stream(build_adapter(OPENAI_ENTRY), thinking=_max_effort())
+    request = fake.requests[0]
+    assert str(request.url) == "https://api.openai.com/v1/responses"
+    assert request.headers["authorization"] == "Bearer key-1"
+    body = _body(fake)
+    assert body["model"] == "gpt-6.2-astra"
+    assert body["stream"] is True
+    assert body["store"] is False
+    assert body["reasoning"] == {"effort": "max"}
+    assert body["tools"] == [
+        {
+            "type": "function",
+            "name": "Glob",
+            "description": "Find files.",
+            "parameters": {"type": "object"},
+        }
+    ]
+    assert body["input"] == [{"role": "user", "content": "hi"}]
+    assert "stream_options" not in body
+    assert "reasoning_effort" not in body
+
+
+def test_without_a_chosen_intensity_no_reasoning_parameter_is_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The Chat Completions compat rule (reasoning_effort="none" for
+    # gpt-6-luna with tools) must not leak into the Responses request.
+    fake = FakeHttp().install(monkeypatch)
+    fake.responses.append(_sse([_text("ok"), _completed(None)]))
+    entry = replace(OPENAI_ENTRY, id="OpenAI/gpt-6-luna", model="gpt-6-luna")
+    events = _stream(build_adapter(entry))
+    assert "reasoning" not in _body(fake)
+    assert isinstance(events[-1], StreamDone)
+    assert events[-1].usage is None
+
+
+def test_history_encodes_tool_calls_and_omits_reasoning(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeHttp().install(monkeypatch)
+    fake.responses.append(_sse([_text("done"), _completed()]))
+    history = [
+        NeutralMessage(role="user", parts=(TextPart(text="list notes"),)),
+        NeutralMessage(
+            role="assistant",
+            parts=(
+                ThinkingPart(thinking="hidden trace", signature=None),
+                TextPart(text="Let me look."),
+                ToolCallPart(
+                    call_id="call_a",
+                    name="Glob",
+                    arguments={"pattern": "n"},
+                    raw_args='{"pattern":"n"}',
+                ),
+                ToolCallPart(call_id="call_b", name="Read", arguments=None, raw_args="not json"),
+            ),
+        ),
+        NeutralMessage(
+            role="tool",
+            parts=(ToolResultPart(call_id="call_a", name="Glob", content='["a.md"]'),),
+        ),
+        NeutralMessage(
+            role="tool",
+            parts=(ToolResultPart(call_id="call_b", name="Read", content="{}"),),
+        ),
+    ]
+    _stream(build_adapter(OPENAI_ENTRY), history=history)
+    assert _body(fake)["input"] == [
+        {"role": "user", "content": "list notes"},
+        {"role": "assistant", "content": "Let me look."},
+        {
+            "type": "function_call",
+            "call_id": "call_a",
+            "name": "Glob",
+            "arguments": '{"pattern":"n"}',
+        },
+        {"type": "function_call", "call_id": "call_b", "name": "Read", "arguments": "not json"},
+        {"type": "function_call_output", "call_id": "call_a", "output": '["a.md"]'},
+        {"type": "function_call_output", "call_id": "call_b", "output": "{}"},
+    ]
+
+
+def test_assistant_message_without_text_encodes_only_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeHttp().install(monkeypatch)
+    fake.responses.append(_sse([_text("done"), _completed()]))
+    history = [
+        NeutralMessage(
+            role="assistant",
+            parts=(ToolCallPart(call_id="call_a", name="Glob", arguments={}, raw_args="{}"),),
+        ),
+    ]
+    _stream(build_adapter(OPENAI_ENTRY), history=history)
+    assert _body(fake)["input"] == [
+        {"type": "function_call", "call_id": "call_a", "name": "Glob", "arguments": "{}"}
+    ]
+
+
+def test_custom_headers_and_thinking_param_overrides_are_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeHttp().install(monkeypatch)
+    fake.responses.append(_sse([_text("ok"), _completed()]))
+    entry = replace(
+        OPENAI_ENTRY,
+        headers={"X-Trace": "t-{api_key}"},
+        thinking_params={"effort": "reasoning.effort"},
+    )
+    _stream(build_adapter(entry), thinking=_max_effort())
+    request = fake.requests[0]
+    assert request.headers["x-trace"] == "t-key-1"
+    # A dotted ``thinking_params`` override already names the Responses
+    # field and travels as-is instead of the ``reasoning_effort`` default.
+    assert _body(fake)["reasoning"] == {"effort": "max"}
+
+
+def test_without_tools_no_tools_parameter_is_sent(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeHttp().install(monkeypatch)
+    fake.responses.append(_sse([_text("ok"), _completed()]))
+    _stream(build_adapter(OPENAI_ENTRY), tools=[])
+    assert "tools" not in _body(fake)
+
+
+# ---- stream parsing -------------------------------------------------------------------
+
+
+def test_stream_parses_text_summary_calls_and_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeHttp().install(monkeypatch)
+    fake.responses.append(
+        _sse(
+            [
+                _summary("think"),
+                _summary("ing"),
+                _text("Hey"),
+                _text("!"),
+                _call("call_a", "Glob", '{"pattern":"n"}'),
+                _call("call_b", "Read", "broken"),
+                _completed(),
+            ]
+        )
+    )
+    events = _stream(build_adapter(OPENAI_ENTRY))
+    assert [event.text for event in events if isinstance(event, ThinkingDelta)] == [
+        "think",
+        "ing",
+    ]
+    assert "".join(event.text for event in events if isinstance(event, TextDelta)) == "Hey!"
+    calls = [event for event in events if isinstance(event, (ToolCall, ToolCallInvalid))]
+    assert calls[0] == ToolCall(call_id="call_a", name="Glob", arguments={"pattern": "n"})
+    assert isinstance(calls[1], ToolCallInvalid)
+    assert calls[1].call_id == "call_b"
+    assert calls[1].raw_args == "broken"
+    done = events[-1]
+    assert isinstance(done, StreamDone)
+    assert done.usage is not None
+    assert done.usage.input_tokens == 1200  # Responses input_tokens includes cached
+    assert done.usage.output_tokens == 350  # output_tokens includes reasoning
+    assert done.usage.total_tokens == 1550
+    assert done.usage.cached_input_tokens == 800
+    assert done.usage.reasoning_tokens == 120
+    assert done.usage.provider_reported is True
+    message = next(event.message for event in events if isinstance(event, AssistantDone))
+    assert message["content"] == "Hey!"
+    assert message["tool_calls"] == [
+        {
+            "id": "call_a",
+            "type": "function",
+            "function": {"name": "Glob", "arguments": '{"pattern":"n"}'},
+        },
+        {"id": "call_b", "type": "function", "function": {"name": "Read", "arguments": "broken"}},
+    ]
+    assert message.parts[0] == ThinkingPart(thinking="thinking", signature=None)
+
+
+def test_stream_without_completed_event_is_interrupted(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeHttp().install(monkeypatch)
+    fake.responses.append(_sse([_text("partial"), {"type": "response.failed"}]))
+    with pytest.raises(SnowError) as exc:
+        _stream(build_adapter(OPENAI_ENTRY))
+    assert exc.value.code == "model_stream_interrupted"
+
+
+def test_http_400_maps_to_model_request_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeHttp().install(monkeypatch)
+    fake.responses.append(
+        (400, json.dumps({"error": {"message": "upstream exploded key-1"}}).encode())
+    )
+    with pytest.raises(SnowError) as exc:
+        _stream(build_adapter(OPENAI_ENTRY))
+    assert exc.value.code == "model_request_failed"
+    assert exc.value.details == {
+        "model_id": "OpenAI/gpt-6.2-astra",
+        "provider": "OpenAI",
+        "status_code": 400,
+    }
+    assert "upstream exploded" not in exc.value.message
+    assert "key-1" not in exc.value.message
+    assert len(fake.requests) == 1
+
+
+def test_call_missing_ids_get_index_derived_ones(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeHttp().install(monkeypatch)
+    fake.responses.append(
+        _sse(
+            [
+                {
+                    "type": "response.output_item.done",
+                    "item": {"type": "function_call", "arguments": "{}"},
+                },
+                _completed(None),
+            ]
+        )
+    )
+    events = _stream(build_adapter(OPENAI_ENTRY))
+    call = next(event for event in events if isinstance(event, ToolCall))
+    assert call == ToolCall(call_id="call_0", name="", arguments={})
+
+
+# ---- agent session round trip -----------------------------------------------------------
+
+
+def test_agent_session_tool_round_trip_over_responses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeHttp().install(monkeypatch)
+    write_args = json.dumps({"path": "out.txt", "content": "data"})
+    fake.responses.extend(
+        [
+            _sse([_call("call_w", "Write", write_args), _completed(_USAGE)]),
+            _sse([_text("written"), _completed(None)]),
+        ]
+    )
+    session = AgentSession(OPENAI_ENTRY, WorkspaceTools(tmp_path))
+    events = asyncio.run(_run_all(session.run_turn("write out.txt", "key-1")))
+
+    assert isinstance(events[-1], TurnFinished)
+    assert events[-1].reply == "written"
+    assert (tmp_path / "out.txt").read_text(encoding="utf-8") == "data"
+    # Usage of the first sub-request joined the session totals.
+    assert events[-1].usage.session_usage.input_tokens == 1200
+    assert str(fake.requests[0].url) == "https://api.openai.com/v1/responses"
+    first = _body(fake)
+    assert first["input"] == [{"role": "user", "content": "write out.txt"}]
+    assert "Write" in {tool["name"] for tool in first["tools"]}
+    follow_up = _body(fake, 1)["input"]
+    assert follow_up[:2] == [
+        {"role": "user", "content": "write out.txt"},
+        {"type": "function_call", "call_id": "call_w", "name": "Write", "arguments": write_args},
+    ]
+    assert len(follow_up) == 3
+    output = follow_up[2]
+    assert output["type"] == "function_call_output"
+    assert output["call_id"] == "call_w"
+    assert json.loads(output["output"])["ok"] is True

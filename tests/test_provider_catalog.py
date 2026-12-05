@@ -22,6 +22,7 @@ from snow_agent.core.provider_catalog import (
     ProviderCatalog,
     load_catalog,
     load_provider_endpoints,
+    responses_base_urls,
 )
 
 
@@ -302,6 +303,30 @@ def test_bundled_endpoints_cover_only_the_contract_ids() -> None:
         assert [item.id for item in ProviderCatalog(doc).models_for(provider_id)] == ["m"]
 
 
+def test_responses_base_urls_lists_only_marked_bundled_endpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only OpenAI's first-party endpoint is served through the Responses API.
+    assert responses_base_urls() == frozenset({"https://api.openai.com/v1"})
+    path = tmp_path / "provider_endpoints.yaml"
+    path.write_text(
+        "openai:\n"
+        "  base_url: https://api.openai.com/v1\n"
+        "  protocol: openai\n"
+        "  wire_api: responses\n"
+        "groq:\n"
+        "  base_url: https://api.groq.com/openai/v1\n"
+        "  protocol: openai\n",
+        encoding="utf-8",
+    )
+    assert responses_base_urls(path) == frozenset({"https://api.openai.com/v1"})
+    assert load_provider_endpoints(path) == {
+        "openai": ("https://api.openai.com/v1", "openai"),
+        "groq": ("https://api.groq.com/openai/v1", "openai"),
+    }
+    monkeypatch.setattr(provider_catalog, "_CACHED_PROVIDER_ENDPOINTS", None)
+
+
 def test_damaged_bundled_endpoint_skips_that_provider_only(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -327,6 +352,18 @@ def test_damaged_bundled_endpoint_skips_that_provider_only(
             "provider_endpoints_entry_skipped",
         ),
         (
+            "openai:\n"
+            "  base_url: https://api.openai.com/v1\n"
+            "  protocol: openai\n"
+            "  wire_api: grpc\n"
+            "anthropic:\n"
+            "  base_url: https://api.anthropic.com/v1\n"
+            "  protocol: anthropic\n",
+            ["anthropic", "zhipu"],
+            "provider_endpoints_entry_skipped",
+            "invalid_wire_api",
+        ),
+        (
             "openai: https://api.openai.com/v1\n"
             "anthropic:\n"
             "  base_url: https://api.anthropic.com/v1\n"
@@ -341,7 +378,8 @@ def test_damaged_bundled_endpoint_skips_that_provider_only(
         "anthropic": {"name": "Anthropic", "models": {"m": {}}},
         "zhipu": {"name": "Zhipu", "api": "https://open.bigmodel.cn/api/paas/v4"},
     }
-    for text, expected_ids, event in cases:
+    for case in cases:
+        text, expected_ids, event, *reason = case
         path = tmp_path / "provider_endpoints.yaml"
         path.write_text(text, encoding="utf-8")
         monkeypatch.setattr(provider_catalog, "_CACHED_PROVIDER_ENDPOINTS", None)
@@ -351,6 +389,8 @@ def test_damaged_bundled_endpoint_skips_that_provider_only(
             assert [item.id for item in catalog.providers()] == expected_ids
         captured = logs.getvalue()
         assert event in captured
+        if reason:
+            assert f'"reason": "{reason[0]}"' in captured
         assert "missing_endpoint" in captured
         if "anthropic" in expected_ids:
             anthropic = catalog.provider("anthropic")

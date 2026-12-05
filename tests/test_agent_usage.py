@@ -38,6 +38,7 @@ from snow_agent.core.agent_usage import (
     empty_usage_dict,
     estimate_history_tokens,
     extract_anthropic_usage,
+    extract_openai_responses_usage,
     extract_openai_usage,
     format_run_usage_line,
     format_status_usage,
@@ -207,6 +208,47 @@ def test_extract_openai_usage_rejects_garbage() -> None:
     assert extract_openai_usage({}) is None
     assert extract_openai_usage({"prompt_tokens": -4}) is None
     assert extract_openai_usage({"prompt_tokens": True}) is None
+
+
+# ---- extract_openai_responses_usage --------------------------------------------------
+
+
+def test_extract_openai_responses_usage_reads_details_and_total() -> None:
+    usage = {
+        "input_tokens": 1200,
+        "output_tokens": 350,
+        "total_tokens": 1550,
+        "input_tokens_details": {"cached_tokens": 800},
+        "output_tokens_details": {"reasoning_tokens": 120},
+    }
+    out = extract_openai_responses_usage(usage)
+    assert out is not None
+    assert out.input_tokens == 1200  # Responses input_tokens includes cached
+    assert out.output_tokens == 350  # output_tokens includes reasoning
+    assert out.total_tokens == 1550
+    assert out.cached_input_tokens == 800
+    assert out.reasoning_tokens == 120
+    assert out.cache_creation_input_tokens is None
+    assert out.provider_reported is True
+
+
+def test_extract_openai_responses_usage_computes_missing_total() -> None:
+    out = extract_openai_responses_usage({"input_tokens": 5, "output_tokens": 7})
+    assert out is not None
+    assert out.total_tokens == 12
+    assert out.cached_input_tokens is None
+    assert out.reasoning_tokens is None
+
+
+def test_extract_openai_responses_usage_rejects_garbage() -> None:
+    assert extract_openai_responses_usage(None) is None
+    assert extract_openai_responses_usage({}) is None
+    assert extract_openai_responses_usage({"input_tokens": "many"}) is None
+    partial = extract_openai_responses_usage({"input_tokens": True, "output_tokens": 3})
+    assert partial is not None
+    assert partial.input_tokens is None
+    assert partial.output_tokens == 3
+    assert extract_openai_responses_usage("usage") is None
 
 
 # ---- extract_anthropic_usage --------------------------------------------------------
