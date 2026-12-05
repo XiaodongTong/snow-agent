@@ -240,6 +240,9 @@ class TranscriptWriter:
         # Per-turn state (reset by begin_turn / finish_turn).
         self._streamed = ""  # raw answer text streamed this turn
         self._thinking = ""  # current thinking segment, not yet summarized
+        # Whether the current visual thinking row prints a separator blank;
+        # decided when the row enters the stream, asked by the page.
+        self._thinking_lead = False
         self._held: str | None = None  # last answer line, awaiting its context
         self._line = ""  # answer text after the last newline
         self._fence: tuple[str, str, list[str]] | None = None
@@ -460,10 +463,14 @@ class TranscriptWriter:
         lines = []
         if outcome.stdout_excerpt.strip():
             lines.append("stdout:")
-            lines.extend(_clip_label(outcome.stdout_excerpt, TOOL_RESULT_DISPLAY_BYTES).splitlines())
+            lines.extend(
+                _clip_label(outcome.stdout_excerpt, TOOL_RESULT_DISPLAY_BYTES).splitlines()
+            )
         if outcome.stderr_excerpt.strip():
             lines.append("stderr:")
-            lines.extend(_clip_label(outcome.stderr_excerpt, TOOL_RESULT_DISPLAY_BYTES).splitlines())
+            lines.extend(
+                _clip_label(outcome.stderr_excerpt, TOOL_RESULT_DISPLAY_BYTES).splitlines()
+            )
         if outcome.truncated:
             lines.append("(output truncated)")
         return "\n".join(lines) or "(no output)"
@@ -597,9 +604,12 @@ class TranscriptWriter:
 
     def _console(self) -> Console:
         styled = self._palette is not None
+        # Rich honors ``width`` only when ``height`` is also given; without it
+        # the console wraps at the ambient terminal size instead of ``width``.
         return Console(
             file=StringIO(),
             width=max(1, self.width),
+            height=1,
             force_terminal=styled,
             color_system="truecolor" if styled else None,
         )
@@ -646,12 +656,27 @@ class TranscriptWriter:
             return False
         return bool(listener(kind, text))
 
+    def thinking_lead_blank(self) -> bool:
+        """Whether the current visual thinking row prints a separator blank."""
+        return self._thinking_lead
+
     def _stream_thinking(self, text: str) -> None:
         """One-line live row. A new segment first prints any answer already buffered."""
         if not text:
             return
         if not self._thinking:
             self._flush_answer()
+            if self.visual_thinking:
+                # The page row enters the stream here. Store its separator
+                # decision from the pre-thinking state, then count it like a
+                # composed thinking block so later blocks separate the same
+                # way they would around a printed one.
+                self._thinking_lead = bool(
+                    self._emitted and not self._at_blank and self._last_kind != "thinking"
+                )
+                self._emitted = True
+                self._at_blank = False
+                self._last_kind = "thinking"
         self._thinking += text
         self._notify_thinking("delta", text)
 

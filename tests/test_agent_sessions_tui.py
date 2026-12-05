@@ -591,17 +591,24 @@ def test_failed_and_cancelled_turns_write_nothing(tmp_path: Path, workspace: Pat
             await pilot.pause()
             app.session.script = ["fail"]
             app.submit_message("doomed")
-            await wait_until(lambda: not app.turn_running, pilot)
+            # scripted turns can run to completion inside one event-loop slice
+            # and a submit right behind a turn parks until the FIFO
+            # continuation runs, so waiting on turn_running edges is racy:
+            # wait for the transcript / store evidence of the run itself
+            await wait_until(lambda: "error[model_auth_failed]" in transcript(app), pilot)
             assert app._persistence.persisted is False
             assert store.get_session_meta(app._persistence.session_id) is None
             app.session.script = ["cancel"]
             app.submit_message("cancelled turn")
-            await wait_until(lambda: not app.turn_running, pilot)
+            await wait_until(lambda: "turn cancelled." in transcript(app), pilot)
             assert app._persistence.persisted is False
             assert store.get_session_meta(app._persistence.session_id) is None
             # the next finished turn is the session's first stored turn
             app.submit_message("good turn")
-            await wait_until(lambda: not app.turn_running, pilot)
+            await wait_until(
+                lambda: store.get_session_meta(app._persistence.session_id) is not None,
+                pilot,
+            )
             meta = store.get_session_meta(app._persistence.session_id)
             assert meta.turn_count == 1 and meta.message_count == 2
             assert meta.title == "good turn"

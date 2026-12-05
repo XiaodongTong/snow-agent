@@ -208,6 +208,10 @@ def test_goal_ctrl_c_pauses_then_resume_completes(tmp_path: Path,entries) -> Non
         async with app.run_test() as pilot:
             await start_goal(app, pilot, "/goal long running objective")
             await wait_until(lambda: app.turn_running, pilot)
+            # turn_running flips before the goal worker coroutine runs its
+            # first step; ctrl+c before that pauses between steps and no
+            # worker turn (no files note) ever happens
+            await wait_until(lambda: worker.turn_texts, pilot)
             await pilot.press("ctrl+c")
             await wait_goal_status(app, pilot, "paused")
             # Cancel the double-ctrl+c exit window, then the status row

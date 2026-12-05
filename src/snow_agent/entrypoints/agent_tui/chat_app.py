@@ -1,11 +1,10 @@
 """Inline chat composition: transcript into the scrollback, small live region.
 
-The app never takes over the screen: it runs inline (no alternate screen) and
-finalizes transcript output into the terminal's normal
-buffer via :meth:`AgentTuiApp.write_transcript`, so the terminal's own
-scrollback, scrollbar and selection handle history. Only a small live region
-at the end of the buffer belongs to the app: queued messages, the slash
-menu, the draft input, the status row and the context row.
+The app never owns the screen: it runs inline and finalizes transcript output
+into the terminal's normal buffer via ``write_transcript``, so the terminal's
+own scrollback handles history. Only a small live region at the end of the
+buffer belongs to the app: queue view, slash menu, draft input, status and
+context rows.
 """
 
 from __future__ import annotations
@@ -74,10 +73,8 @@ def _one_line(text: str) -> str:
 
 
 def _default_models_path() -> Path:
-    """The models.yaml location when no ``--config`` path was given.
-
-    Same resolution rules as ``load_models_config(None)``: the
-    ``SNOW_AGENT_CONFIG_DIR`` directory when set, otherwise ``~/.snow-agent``.
+    """The models.yaml location without ``--config``: the
+    ``SNOW_AGENT_CONFIG_DIR`` directory when set, else ``~/.snow-agent``.
     """
     from ...core.agent_models import MODELS_FILENAME
     from ...core.config import ConfigStore
@@ -90,16 +87,15 @@ class AgentTuiApp(App[None]):
 
     ENABLE_COMMAND_PALETTE = False
 
-    #: No blank line between the transcript and the live region: with any
-    #: padding the exit path would eat the last transcript lines instead of
-    #: erasing only the region.
+    #: No blank line before the live region: padding would make the exit path
+    #: eat transcript lines instead of erasing only the region.
     INLINE_PADDING = 0
 
     def _build_driver(
         self, headless: bool, inline: bool, mouse: bool, size: tuple[int, int] | None
     ) -> Any:
-        # Textual hard-codes the inline driver when running inline; keep the
-        # choice but swap in the stdout/EOF/IME-aware inline variant.
+        # Textual hard-codes the inline driver when running inline; swap in
+        # the stdout/EOF/IME-aware inline variant.
         if headless or not inline or WINDOWS:
             return super()._build_driver(headless, inline, mouse, size)
         from textual import constants
@@ -252,7 +248,8 @@ class AgentTuiApp(App[None]):
         self._input = ChatInput(self, self._command_menu, id="input")
         self._transcript_chunks: list[str] = []
         self._turn_tail = TurnTail(
-            self.write_transcript_or_sink, self._page_budget, self._theme_style
+            self.write_transcript_or_sink, self._page_budget, self._theme_style,
+            self._sync_cursor,
         )
         self._writer = TranscriptWriter(
             self._turn_tail.emit,
@@ -431,19 +428,17 @@ class AgentTuiApp(App[None]):
 
     # ---- transcript output ----------------------------------------------------
     #
-    # Verified inline mechanics: back to the region's top-left, print the chunk
-    # with each row clearing its line, then force an immediate region repaint.
-    # No erase to the screen end: a page that fills the terminal turns it into
-    # a full clear, which tmux keeps in its scrollback. UI thread only; turn
-    # events are presented there already.
+    # Inline mechanics: back to the region's top-left, print the chunk with
+    # each row clearing its line, then repaint the region at once. No erase to
+    # the screen end: a full page turns it into a full clear, which tmux keeps
+    # in its scrollback. UI thread only.
 
     def write_transcript_or_sink(self, chunk: str) -> None:
         """TranscriptWriter emit sink: print live inline, buffer headless only.
 
-        A real inline session must not accumulate the whole transcript in
-        memory - the terminal's scrollback owns the history - so the chunk
-        buffer (the ``transcript_text`` test sink) only fills when there is
-        no live driver to print to, i.e. in headless pilot runs.
+        The terminal's scrollback owns the history, so the chunk buffer (the
+        ``transcript_text`` test sink) only fills when there is no live driver
+        to print to, i.e. in headless pilot runs.
         """
         driver = self._driver
         if driver is None or self.is_headless or self._closed or not self._running:
@@ -475,6 +470,14 @@ class AgentTuiApp(App[None]):
 
     def fit_page(self) -> None:
         self._turn_tail.fit()
+
+    def _sync_cursor(self) -> None:
+        """Park the terminal cursor on the input row after a page shape change.
+
+        Only the input's own key events update ``App.cursor_position``; the
+        IME candidate window follows it, so it must not park mid-page.
+        """
+        self.cursor_position = self._input.cursor_screen_offset
 
     def _theme_style(self, name: str, *, dim: bool = False) -> Style | None:
         """One theme CSS variable as a rich Style (dim fallback when unset)."""

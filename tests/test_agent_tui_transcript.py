@@ -206,6 +206,39 @@ def test_thinking_dropped_when_final_only() -> None:
     assert rec.chunks == []
 
 
+def test_visual_thinking_row_separates_like_a_composed_block() -> None:
+    """The page row's separator blank follows the composed-block rules.
+
+    The writer keeps its bookkeeping as if the thinking block was written, so
+    the row the page prints later opens with the same blank a printed block
+    would have had - and adjacent segments do not double it.
+    """
+    writer, rec = make_writer(width=40)
+    writer.visual_thinking = True
+    feed(writer, ThinkingDelta("plan\n"))
+    # nothing written yet: the first block never opens with a blank
+    assert writer.thinking_lead_blank() is False
+
+    writer.banner("snow-agent · test", "/ws")
+    writer.begin_turn("task")
+    feed(writer, ThinkingDelta("more\n"))
+    # after the user block: separated like the thinking block would have been
+    assert writer.thinking_lead_blank() is True
+
+    # an answer between the segments makes the next one separated again
+    feed(writer, TextDelta("answer\n"))
+    feed(writer, ThinkingDelta("even more\n"))
+    assert writer.thinking_lead_blank() is True
+
+    # two adjacent segments (nothing composed between them) stay unseparated
+    feed(writer, TextDelta(""))
+    feed(writer, ThinkingDelta("again\n"))
+    assert writer.thinking_lead_blank() is False
+    # visual mode never prints the thinking rows; everything else does
+    assert not any("thinking" in chunk for chunk in rec.chunks)
+    assert "\nanswer\n" in rec.chunks  # the answer kept its separator blank
+
+
 def test_tool_row_reaches_the_page_hook_in_both_shapes() -> None:
     """With a page hooked, a finished tool call is handed over, not printed.
 
