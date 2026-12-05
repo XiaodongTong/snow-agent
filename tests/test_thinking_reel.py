@@ -1,4 +1,4 @@
-"""The one-line thinking reel: horizontal reveal, vertical line steps, expand."""
+"""The one-line thinking reel: type left to right, then marquee, then expand."""
 
 from __future__ import annotations
 
@@ -11,77 +11,95 @@ from snow_agent.entrypoints.agent_tui.thinking_reel import (
 )
 
 
-def _settle(reel: ThinkingReel, width: int = 40, limit: int = 50) -> str:
+def _settle(reel: ThinkingReel, width: int = 40, limit: int = 80) -> str:
     for _ in range(limit):
-        if not reel.animating:
+        if not reel.is_animating(width):
             break
-        reel.tick()
+        reel.tick(width)
     return reel.view_line(width)
 
 
-def test_short_chunk_reveals_left_to_right() -> None:
+def test_short_text_prints_left_to_right_as_it_arrives() -> None:
     reel = ThinkingReel()
-    reel.push("hello")
-    assert reel.view_line(40) == ""
-    reel.tick()
-    assert reel.view_line(40) == "hell"
-    assert reel.animating
-    reel.tick()
-    assert reel.view_line(40) == "hello"
-    assert not reel.animating
+    acc = ""
+    for char in "hello":
+        reel.push(char)
+        reel.tick(40)
+        acc += char
+        assert reel.view_line(40) == acc
+        assert not reel.is_animating(40)
     assert cell_len(reel.collapsed_text(40)) <= 40
     assert reel.collapsed_text(40).startswith("▸ thinking  hello")
 
 
-def test_long_line_scrolls_horizontally_to_the_tail() -> None:
+def test_overflow_shifts_left_like_a_marquee() -> None:
     reel = ThinkingReel()
     text = "abcdefghijklmnopqrstuvwxyz"
     reel.push(text)
-    seen: list[str] = []
+    assert reel.view_line(8) == text[:8]
+    reel.tick(8)
+    assert reel.view_line(8) == text[:8]
+    assert reel.is_animating(8)
+    reel.tick(8)
+    assert reel.view_line(8) == text[2:10]
+    seen = [text[:8], text[2:10]]
     for _ in range(20):
-        reel.tick()
+        reel.tick(8)
         seen.append(reel.view_line(8))
-        if not reel.animating:
+        if not reel.is_animating(8):
             break
-    assert seen[0] == "abcd"
     assert seen[-1] == text[-8:]
     assert all(cell_len(row) <= 8 for row in seen)
+    # each step after the parked first row is the previous window shifted left
+    assert seen[2] == text[4:12]
     assert _settle(reel, 8) == text[-8:]
 
 
-def test_multiline_burst_scrolls_one_line_at_a_time() -> None:
+def test_one_new_character_past_the_row_slides_the_tail_in() -> None:
     reel = ThinkingReel()
-    reel.push("one\ntwo\nthree\n")
-    frames = []
-    for _ in range(6):
-        assert reel.animating
-        reel.tick()
-        frames.append(reel.view_line(40))
-        if not reel.animating:
-            break
-    assert frames == ["one", "two", "three"]
-    assert reel.expanded_body(40) == "one\ntwo\nthree"
+    reel.push("12345678")
+    reel.tick(8)
+    assert reel.view_line(8) == "12345678"
+    assert not reel.is_animating(8)
+    reel.push("9")
+    reel.tick(8)
+    assert reel.view_line(8) == "23456789"
+    assert not reel.is_animating(8)
 
 
-def test_single_finished_line_does_not_scroll_vertically() -> None:
+def test_line_breaks_stay_on_the_one_row() -> None:
+    reel = ThinkingReel()
+    reel.push("one\ntwo\nthree")
+    reel.tick(40)
+    assert reel.view_line(40) == "one two three"
+    assert not reel.is_animating(40)
+    assert "\n" not in reel.collapsed_text(40)
+    narrow = ThinkingReel()
+    narrow.push("one\ntwo\nthree")
+    assert narrow.view_line(8) == "one two "
+    assert _settle(narrow, 8) == "wo three"
+
+
+def test_single_finished_line_stays_put() -> None:
     reel = ThinkingReel()
     reel.push("only line\n")
-    assert not reel.animating
+    reel.tick(40)
+    assert not reel.is_animating(40)
     assert reel.view_line(40) == "only line"
 
 
 def test_expand_shows_the_buffer_and_collapse_returns_to_one_row() -> None:
     reel = ThinkingReel()
     reel.push("alpha\nbeta\n")
-    _settle(reel)
+    reel.tick(40)
     reel.toggle()
     assert reel.expanded
     assert reel.expanded_body(20) == "alpha\nbeta"
     assert reel.header_text() == "▾ thinking"
-    assert not reel.animating
+    assert not reel.is_animating(40)
     reel.toggle()
     assert not reel.expanded
-    assert reel.view_line(40) == "beta"
+    assert reel.view_line(40) == "alpha beta"
     assert "\n" not in reel.collapsed_text(40)
 
 

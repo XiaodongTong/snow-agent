@@ -39,7 +39,7 @@ class ThinkingRow(Static):
 
     @property
     def animating(self) -> bool:
-        return self._reel.animating
+        return self._reel.is_animating(self._body_width())
 
     def handle(self, kind: str, text: str) -> None:
         """Transcript listener: ``delta`` appends text, ``clear`` drops the row."""
@@ -53,7 +53,7 @@ class ThinkingRow(Static):
             return
         self._reel.push(text)
         if not self._reel.expanded:
-            self._reel.tick()
+            self._reel.tick(self._body_width())
         self.display = True
         self._sync()
         self._ensure_timer()
@@ -64,8 +64,10 @@ class ThinkingRow(Static):
         if not self._reel.text.strip():
             return
         self.display = True
+        if not self._reel.expanded:
+            self._reel.tick(self._body_width())
         self._sync()
-        if self._reel.animating:
+        if self.animating:
             self._ensure_timer()
         elif self._reel.expanded:
             self._stop_timer()
@@ -95,18 +97,22 @@ class ThinkingRow(Static):
         self.update(self._reel.collapsed_text(width))
 
     def _tick(self) -> None:
-        if not self._reel.animating:
+        width = self._body_width()
+        if not self._reel.is_animating(width):
             self._stop_timer()
             return
-        self._reel.tick()
+        self._reel.tick(width)
         self._sync()
-        if not self._reel.animating:
+        if not self._reel.is_animating(width):
             self._stop_timer()
 
     def _ensure_timer(self) -> None:
-        if self._timer is not None or not self.is_mounted or not self._reel.animating:
+        if self._timer is not None or not self.is_mounted or not self.animating:
             return
         self._timer = self.set_interval(_TICK_SECONDS, self._tick)
+
+    def _body_width(self) -> int:
+        return self._reel.body_width(self._width())
 
     def _stop_timer(self) -> None:
         if self._timer is not None:

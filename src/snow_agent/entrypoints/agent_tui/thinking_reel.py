@@ -1,27 +1,21 @@
 """One-line thinking reel.
 
-Collapsed thinking occupies a single row. A chunk with no line break scrolls
-that row horizontally: characters reveal left to right, and once the row is
-wider than the viewport the window slides so the tail stays visible. A chunk
-that carries several lines scrolls the same row vertically, one line at a
-time. The header toggles an expanded reading of the buffered text.
+Collapsed thinking occupies a single row. Text that still fits is shown as it
+arrives, left to right. Once it is wider than the row, the same text shifts
+left like a marquee so the newest cells stay in view. The header toggles an
+expanded reading of the original buffered text.
 """
 
 from __future__ import annotations
 
 from rich.cells import cell_len
 
-#: Cells revealed per horizontal tick. Short chunks finish in a step or two;
-#: the row reads as text clattering in rather than a slow marquee.
-_H_STEP = 4
+#: Cells the marquee advances per tick once the line is wider than the row.
+_STEP = 2
 
-#: When a horizontal update is this far ahead of the reveal, snap forward and
-#: only animate the tail. A multi-kilobyte line must not spin for a minute.
-_MAX_H_LAG = 80
-
-#: Vertical frames kept from one burst. The first line and the newest tail
-#: still scroll by; the middle is skipped so a long paste stays one row.
-_MAX_VERTICAL_FRAMES = 6
+#: When a burst is this far ahead of the marquee, skip to the tail and only
+#: slide the last stretch. A multi-kilobyte paste must not spin for a minute.
+_MAX_LAG = 48
 
 #: Expanded body rows kept in the live region (the latest ones). The buffer
 #: still holds the whole segment; anything older is counted on the marker.
@@ -52,7 +46,7 @@ def clip_cells(text: str, width: int) -> str:
 
 
 def _prefix_cells(text: str, count: int) -> str:
-    """The leading ``count`` cells of ``text`` (the last cell is not split)."""
+    """The leading ``count`` cells of ``text`` (a wide cell is not split)."""
     if count <= 0:
         return ""
     used = 0
@@ -66,30 +60,21 @@ def _prefix_cells(text: str, count: int) -> str:
     return "".join(out)
 
 
-def _tail_cells(text: str, width: int) -> str:
-    """The trailing ``width`` cells of ``text``."""
-    if width <= 0:
+def _slice_cells(text: str, start: int, end: int) -> str:
+    """Cells ``[start, end)``. A wide cell that would be cut is left out."""
+    if end <= 0 or end <= start:
         return ""
-    if cell_len(text) <= width:
-        return text
     used = 0
     out: list[str] = []
-    for char in reversed(text):
+    for char in text:
         wide = cell_len(char)
-        if used + wide > width:
+        next_used = used + wide
+        if used >= start and used < end and next_used <= end:
+            out.append(char)
+        used = next_used
+        if used >= end:
             break
-        out.append(char)
-        used += wide
-    out.reverse()
     return "".join(out)
-
-
-def _window(text: str, shown: int, width: int) -> str:
-    """Viewport on the revealed prefix: the tail once it passes ``width``."""
-    revealed = _prefix_cells(text, shown)
-    if cell_len(revealed) <= width:
-        return revealed
-    return _tail_cells(revealed, width)
 
 
 def wrap_cells(text: str, width: int) -> list[str]:
@@ -121,21 +106,19 @@ def summary_line(text: str, width: int) -> str:
 
 
 class ThinkingReel:
-    """Buffer plus the collapsed one-row animation.
+    """Buffer plus the collapsed one-row marquee.
 
-    ``push`` only records text and picks horizontal or vertical mode. ``tick``
-    advances one frame. ``expanded`` replaces the animation with the buffered
-    text until toggled off.
+    ``push`` records text. While the flattened line fits in the row it is
+    shown in full. ``tick`` slides the window left only after the line is
+    wider than that row. ``expanded`` replaces the marquee with the original
+    buffered text until toggled off.
     """
 
     def __init__(self) -> None:
         self.text = ""
         self.expanded = False
-        self._line = ""
-        self._shown = 0
-        self._queue: list[str] = []
-        self._visible = ""
-        self._mode = "idle"  # idle | h | v
+        self._flat = ""
+        self._end = 0  # right edge of the marquee, in cells of the shown line
 
     def reset(self) -> None:
         self.__init__()
@@ -146,76 +129,61 @@ class ThinkingReel:
         self.expanded = not self.expanded
 
     def push(self, delta: str) -> None:
-        """Absorb one thinking chunk and choose how the single row moves."""
+        """Append one thinking chunk. Newlines stay in the buffer, not the row."""
         if not delta:
             return
         self.text += delta
-        if "\n" not in delta:
-            self._line += delta
-            if self._mode != "v":
-                self._mode = "h"
-            return
-        parts = delta.split("\n")
-        first = self._line + parts[0]
-        completed = [first] if first.strip() else []
-        completed.extend(piece for piece in parts[1:-1] if piece.strip())
-        self._line = parts[-1]
-        self._shown = 0
-        if self._mode == "v" or len(completed) >= 2:
-            self._enqueue(completed)
-            return
-        if completed:
-            self._visible = completed[0]
-        self._mode = "h" if self._line else "idle"
+        self._append_flat(delta)
 
-    def tick(self) -> None:
-        """Advance one collapsed frame. Expanded reading does not animate."""
+    def tick(self, width: int) -> None:
+        """Advance the marquee one step. A line that still fits just catches up."""
         if self.expanded:
             return
-        if self._mode == "v":
-            if self._queue:
-                self._visible = self._queue.pop(0)
-            if not self._queue:
-                self._mode = "h" if self._line else "idle"
-                self._shown = 0
+        target = cell_len(self._shown_text())
+        width = max(1, width)
+        if target <= width:
+            self._end = target
             return
-        if self._mode != "h":
-            return
-        target = cell_len(self._line)
-        if target - self._shown > _MAX_H_LAG:
-            self._shown = target - _MAX_H_LAG
-        if self._shown < target:
-            self._shown = min(target, self._shown + _H_STEP)
-        if self._shown >= target:
-            self._mode = "idle"
+        if self._end < width:
+            # The row just filled. Park on the left side for this frame, unless
+            # the burst is already too long to slide from the start.
+            if target - width > _MAX_LAG:
+                self._end = target - _MAX_LAG
+            else:
+                self._end = width
+                return
+        elif target - self._end > _MAX_LAG:
+            self._end = target - _MAX_LAG
+        if self._end < target:
+            self._end = min(target, self._end + _STEP)
 
-    @property
-    def animating(self) -> bool:
-        """Whether another collapsed tick would change the row."""
+    def is_animating(self, width: int) -> bool:
+        """Whether another tick would slide the row. A fitting line does not."""
         if self.expanded:
             return False
-        if self._mode == "v":
-            return bool(self._queue) or bool(self._line)
-        if self._mode == "h":
-            return self._shown < cell_len(self._line)
-        return False
+        target = cell_len(self._shown_text())
+        width = max(1, width)
+        return target > width and self._end < target
+
+    def body_width(self, row_width: int) -> int:
+        """Cells left for the thinking text after the collapsed header."""
+        gap = cell_len(f"▸ {_HEADER}  ")
+        return max(1, row_width - gap)
 
     def view_line(self, width: int) -> str:
         """The thinking text currently occupying the single collapsed row."""
         width = max(1, width)
-        if self._mode == "h":
-            if self._shown > 0:
-                return _window(self._line, self._shown, width)
-            # Reveal has not started: keep the previous row on screen.
-            return clip_cells(self._visible, width)
-        if self._mode == "v":
-            return clip_cells(self._visible, width)
-        if self._line:
-            return _window(self._line, cell_len(self._line), width)
-        return clip_cells(self._visible, width)
+        shown = self._shown_text()
+        target = cell_len(shown)
+        if target <= width:
+            return shown
+        end = self._end if self._end >= width else width
+        end = min(end, target)
+        start = max(0, end - width)
+        return _slice_cells(shown, start, end)
 
     def collapsed_text(self, width: int) -> str:
-        """Header and the scrolling text, clipped to one row of ``width``."""
+        """Header and the one-line text, clipped to one row of ``width``."""
         prefix = f"▸ {_HEADER}  "
         gap = cell_len(prefix)
         if width <= gap:
@@ -247,13 +215,15 @@ class ThinkingReel:
         tail = rows[-_MAX_EXPANDED_LINES :]
         return "\n".join([f"… {hidden} earlier lines", *tail])
 
-    def _enqueue(self, lines: list[str]) -> None:
-        if not lines and not self._queue:
-            self._mode = "h" if self._line else "idle"
-            return
-        self._queue.extend(lines)
-        if len(self._queue) > _MAX_VERTICAL_FRAMES:
-            # First row, then the newest tail: the middle of a long paste is skipped.
-            tail = self._queue[-(_MAX_VERTICAL_FRAMES - 1) :]
-            self._queue = [self._queue[0], *tail]
-        self._mode = "v"
+    def _shown_text(self) -> str:
+        """The one-line marquee source. A trailing break is not a blank cell."""
+        return self._flat.rstrip(" ")
+
+    def _append_flat(self, delta: str) -> None:
+        """Fold breaks into single spaces so the row stays one line."""
+        for char in delta:
+            if char.isspace():
+                if self._flat and not self._flat.endswith(" "):
+                    self._flat += " "
+                continue
+            self._flat += char
