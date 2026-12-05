@@ -19,8 +19,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from textual.widgets import OptionList, Static
 
 from _agent_tui_harness import (
+    assert_inline_card,
     make_entries,
     screen_query,
     transcript,
@@ -230,7 +232,7 @@ def test_finished_turns_persist_and_a_new_app_replays_the_resume(
             ]
             # _session_info shows the stored session with its turn count
             info = app._session_info()
-            assert f"session: {sid} (2 turns)" in info
+            assert ("Session ID", f"{sid} · 2 turns") in info
 
             # a third turn appends to the restored history and commits
             app.submit_message("third question")
@@ -391,17 +393,17 @@ def test_sessions_command_lists_current_and_all_workspaces(
             await pilot.press("enter")
             await pilot.pause()
             text = transcript(app)
-            assert "saved agent sessions (1):" in text
+            assert "Saved sessions · 1" in text
             assert sid[:10] in text
             assert "elsewhere" not in text
-            assert f"● {sid[:10]}" in text  # current session marker
+            assert "● " in next(line for line in text.splitlines() if sid[:10] in line)
             app._input.text = "/sessions all"
             await pilot.press("enter")
             await pilot.pause()
             text = transcript(app)
-            assert "saved agent sessions (2):" in text
+            assert "Saved sessions · 2" in text
             assert "elsewhere" in text
-            assert f"    cwd {other}" in text
+            assert f"Workspace · {other}" in text
 
     try:
         asyncio.run(scenario())
@@ -457,10 +459,16 @@ def test_resume_by_id_switches_sessions_and_keeps_disk_state(
             app._input.text = "/resume"
             await pilot.press("enter")
             await wait_until(lambda: bool(screen_query(app, "#session-picker-options")), pilot)
-            options = app.screen.query_one("#session-picker-options")
-            labels = [str(option) for option in options._options]
-            assert any(sid_a[:10] in label for label in labels)
-            assert any(sid_b[:10] in label for label in labels)
+            assert_inline_card(app)
+            options = app.screen.query_one("#session-picker-options", OptionList)
+            labels = [str(option.prompt) for option in options.options]
+            current = next(label for label in labels if sid_b[:10] in label)
+            previous = next(label for label in labels if sid_a[:10] in label)
+            assert current.index(sid_b[:10]) == previous.index(sid_a[:10])
+            assert "older conversation" in current
+            assert current.endswith("In use")
+            counter = app.screen.query_one("#session-picker-status", Static)
+            assert str(counter.content) == "1/2 · sessions"
             await pilot.press("o", "l", "d", "e", "r")  # filter to sid_b's title
             await pilot.pause()
             await pilot.press("enter")
@@ -566,7 +574,7 @@ def test_session_switches_are_refused_while_running_or_queued(
             await pilot.press("enter")
             await pilot.pause()
             text = transcript(app)
-            assert "recall pending messages (up)" in text
+            assert "recall pending messages (↑)" in text
 
     try:
         asyncio.run(scenario())
@@ -755,7 +763,7 @@ def test_unsaved_session_info_and_close_releases_the_lock(
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
             info = app._session_info()
-            assert f"session: {opened.controller.session_id} (new, unsaved)" in info
+            assert ("Session ID", f"{opened.controller.session_id} · Unsaved") in info
 
     try:
         asyncio.run(scenario())

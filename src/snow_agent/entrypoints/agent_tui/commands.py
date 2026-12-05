@@ -111,38 +111,24 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
 )
 
 
-def _command_help_lines() -> list[str]:
-    """Slash commands formatted for the help view."""
-    lines = ["commands:"]
-    for cmd in CHAT_COMMANDS:
-        lines.append(f"  {cmd['usage']:<15} {cmd['description']}")
-    return lines
-
-
-def _key_help_lines() -> list[str]:
-    """The shared key contract text for the help screen."""
-    return [
-        "keys:",
-        "  enter           send: steer the running turn, or start the next",
-        "  ctrl+n          queue the draft (also ctrl+enter); runs after",
-        "  ctrl+p          promote the oldest queued item to steer",
-        "  shift+enter     newline (also alt+enter, \\ + enter)",
-        "  ctrl+c          stop turn (keeps pending steer/queue), pause a",
-        "                  running goal, or clear draft; x2 quits",
-        "  esc             close menu/modal, or refocus input",
-        "  ctrl+d          delete right; quit when idle & empty",
-        "  ctrl+r          search session input history",
-        "  ctrl+o          tool detail: tool and thinking rows on screen open",
-        "  ctrl+t          final-only output (also /view)",
-        "  up / down       recall pending or drafts (cursor first)",
-        "  pgup/dn, ^end   move the draft cursor (history scrolls in the terminal)",
-        "  ^w / ^u / ^k    delete word / line start / line end",
-        "  ctrl+y / ctrl+_ yank last deletion / undo",
-        "  ?               open or close this help",
-        "text:",
-        "  leading '/' on one line runs a command; prefix '\\'",
-        "  to send as text. pasted text is never auto-run.",
-        "scrollback:",
-        "  the conversation prints above this region; the terminal's own",
-        "  scrollbar, wheel and selection read it. printed lines are final.",
-    ]
+KEY_HELP = [
+    ("enter", "Send, steer the running turn or resume the queue"),
+    ("ctrl+n", "Queue a follow-up · also ctrl+enter"),
+    ("ctrl+p", "Promote the oldest queued item to steer"),
+    ("shift+enter", "Insert a newline · also alt+enter or \\ + enter"),
+    ("ctrl+c", "Stop the turn, pause the goal or clear the draft · press twice to quit"),
+    ("esc", "Close the menu or dialog, or return to the draft"),
+    ("ctrl+d", "Delete right, or quit when idle with an empty draft"),
+    ("ctrl+r", "Search input history"),
+    ("ctrl+o", "Toggle tool and thinking details"),
+    ("ctrl+t", "Toggle final-only output · also /view"),
+    ("↑/↓", "Move the cursor or recall drafts and pending items"),
+    ("pageup/pagedown", "Move the draft cursor"),
+    ("ctrl+end", "Move to the end of the draft"),
+    ("ctrl+w", "Delete the preceding word"),
+    ("ctrl+u", "Delete to the start of the line"),
+    ("ctrl+k", "Delete to the end of the line"),
+    ("ctrl+y", "Yank the last deletion"),
+    ("ctrl+_", "Undo"),
+    ("?", "Open or close help"),
+]

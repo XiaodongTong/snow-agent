@@ -26,8 +26,9 @@ from textual.containers import Horizontal
 from textual.geometry import Offset
 from textual.widgets import Static
 
-from ...core.agent_usage import format_usage_detail, resolve_context_window
+from ...core.agent_usage import resolve_context_window
 from ...core.errors import SnowError
+from .command_output import format_skills_listing, format_usage_detail
 from .commands import CHAT_COMMANDS
 from .exit_keys import _EXIT_CONFIRM_TEXT, _EXIT_WINDOW_SECONDS
 from .goal_commands import goal_info_line, goal_steering_lines, run_goal_command
@@ -45,6 +46,7 @@ from .pickers import (
     ModelPickerScreen,
     ThinkingPickerScreen,
 )
+from .presentation import muted
 from .provider_setup import (
     _default_catalog_loader,
     _default_model_lister,
@@ -367,28 +369,30 @@ class AgentTuiApp(App[None]):
         intensity = choice.label if choice is not None else "thinking: default"
         return f"{entry.id} · {entry.display_provider} · {intensity}"
 
-    def _session_info(self) -> str:
+    def _session_info(self) -> list[tuple[str, str]]:
         entry = self.current_entry
-        info = (
-            f"model: {entry.id}\n"
-            f"provider: {entry.display_provider}  protocol: {entry.protocol}\n"
-            f"workspace: {self._workspace}"
-        )
+        info = [
+            ("Model", entry.id),
+            ("Provider", entry.display_provider),
+            ("Protocol", entry.protocol),
+            ("Workspace", str(self._workspace)),
+        ]
         if self.current_thinking is not None:
-            info += f"\n{self.current_thinking.label}"
+            info.append(("Thinking", self.current_thinking.label.removeprefix("thinking: ")))
         persistence = self._persistence
         if persistence is not None:
-            if persistence.persisted:
-                info += f"\nsession: {persistence.session_id} ({persistence.turn_count} turns)"
-            else:
-                info += f"\nsession: {persistence.session_id} (new, unsaved)"
+            state = f"{persistence.turn_count} turns" if persistence.persisted else "Unsaved"
+            info.append(("Session ID", f"{persistence.session_id} · {state}"))
+        views = []
         if self._writer.final_only:
-            info += "\nview: final-only"
+            views.append("Final only")
         if self._writer.tool_detail:
-            info += "\nview: tool detail"
+            views.append("Tool detail")
+        if views:
+            info.append(("View", " · ".join(views)))
         goal_line = goal_info_line(self._chat)
         if goal_line:
-            info += f"\n{goal_line}"
+            info.append(("Goal", goal_line))
         return info
 
     # ---- layout -----------------------------------------------------------
@@ -677,16 +681,16 @@ class AgentTuiApp(App[None]):
             goal_pause = self._chat.goal_running
             self._chat.request_stop()
             if goal_pause:
-                self._open_exit_window("已暂停 Goal，再按一次 Ctrl+C 退出")
+                self._open_exit_window("Goal paused · ctrl+c again to quit")
             else:
-                self._open_exit_window(f"已中断本轮，{_EXIT_CONFIRM_TEXT}")
+                self._open_exit_window("Turn stopped · ctrl+c again to quit")
             return
         self._input.close_menu()
         draft = self._input.text
         if draft:
             self._input.record_history(draft)
             self._input.set_draft("")
-            self._writer.post_line("draft cleared - up recalls it.", "note")
+            self._writer.post_line("Draft cleared · ↑ recalls it", "note")
         self._open_exit_window(_EXIT_CONFIRM_TEXT)
 
     def _expire_exit_window(self) -> None:
@@ -708,7 +712,7 @@ class AgentTuiApp(App[None]):
         command = next((cmd for cmd in CHAT_COMMANDS if cmd["name"] == name), None)
         if command is None:
             self._writer.post_line(
-                f"unknown command {name!r} - /help lists commands; start"
+                f"Unknown command {name!r} · See /help or start"
                 " the draft with '\\' to send it as plain text.",
                 "error",
             )
@@ -741,9 +745,7 @@ class AgentTuiApp(App[None]):
         self._input.set_draft("")
         snapshot = getattr(self._chat, "usage_snapshot", None)
         if snapshot is None:
-            self._writer.post_line(
-                "usage tracking is not available in this session.", "note"
-            )
+            self._writer.post_result("Token usage", [muted("Usage tracking is unavailable.")])
             return
         entry = self.current_entry
         _window, window_source = resolve_context_window(entry)
@@ -754,8 +756,7 @@ class AgentTuiApp(App[None]):
             snapshot=snapshot,
             window_source=window_source,
         )
-        for line in detail.splitlines():
-            self._writer.post_line(line, "note")
+        self._writer.post_result("Token usage", detail)
 
     def _command_connect(self, _argument: str) -> None:
         if self.turn_running:
@@ -770,7 +771,7 @@ class AgentTuiApp(App[None]):
         self._input.set_draft("")
         lister = getattr(self._tools, "list_skills", None)
         if not callable(lister):
-            self._writer.post_line("skills are not available in this session.", "note")
+            self._writer.post_result("Skills", [muted("Skills are unavailable in this session.")])
             return
         catalog = lister()
         if argument:
@@ -790,14 +791,7 @@ class AgentTuiApp(App[None]):
                 delivery="queue",
             )
             return
-        lines = ["skills (use /skills <name> to run):"]
-        for entry in catalog.entries:
-            lines.append(f"  {entry.name} [{entry.source}]")
-            if entry.description:
-                lines.append(f"    {entry.description}")
-        if catalog.skipped:
-            lines.append(f"  ({len(catalog.skipped)} damaged skill directory(ies) skipped)")
-        self._writer.post_line("\n".join(lines), "note")
+        self._writer.post_result("Skills", format_skills_listing(catalog))
 
     def _command_view(self, _argument: str) -> None:
         self._input.set_draft("")
@@ -847,7 +841,7 @@ class AgentTuiApp(App[None]):
     def _session_switch_blocked(self, action: str) -> bool:
         if self.turn_running or self._chat.has_pending_inbox:
             self._writer.post_line(
-                f"Stop the turn (ctrl+c) and recall pending messages (up)"
+                f"Stop the turn (ctrl+c) and recall pending messages (↑)"
                 f" before you {action}.",
                 "note",
             )
@@ -883,12 +877,12 @@ class AgentTuiApp(App[None]):
             self._writer.post_line(self._session_error_text(err, "/sessions"), "error")
             return
         sessions = result["sessions"]
-        if not sessions:
-            self._writer.post_line("No saved agent sessions yet.", "note")
-            return
-        self._writer.post_line(
-            format_sessions_listing(sessions, self._current_session_id(), show_cwd=show_all),
-            "note",
+        self._writer.post_result(
+            f"Saved sessions · {len(sessions)}",
+            format_sessions_listing(
+                sessions, self._current_session_id(), show_cwd=show_all,
+                width=max(1, self._writer.width - 2),
+            ),
         )
 
     def _command_resume(self, argument: str) -> None:
@@ -1133,14 +1127,11 @@ class AgentTuiApp(App[None]):
         if added:
             listed = ", ".join(added[:4]) + ("…" if len(added) > 4 else "")
             note = (
-                f"Saved {listed} to {path.name}; model list refreshed -"
-                " current model kept, /model to switch."
+                f"Saved {listed} to {path.name} · Use /model to switch"
             )
         else:
             note = (
-                f"Updated {path.name} ({len(config.entries)} models);"
-                " model list refreshed - current model kept, /model to"
-                " switch."
+                f"Updated {path.name} ({len(config.entries)} models) · Use /model to switch"
             )
         self._writer.post_line(note, "note")
 
@@ -1182,7 +1173,7 @@ class AgentTuiApp(App[None]):
         except SnowError as err:
             self._writer.post_line(self._search_error_text(err), "error")
             return
-        self._writer.post_line(format_search_listing(result), "note")
+        self._writer.post_result("Search providers", format_search_listing(result))
 
     def _search_add(self, provider_id: str) -> None:
         """/search add ID: read the key in the masked modal, then save it off the UI thread."""

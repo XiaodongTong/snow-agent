@@ -257,12 +257,12 @@ def test_chat_search_add_keeps_the_key_out_of_the_terminal_stream(tmp_path: Path
 
         _press(cli, "/search", gap=0.03)
         _press(cli, "\r", gap=0.3)
-        screen = cli.wait_for("[default]")
+        screen = cli.wait_for("Configured · Default")
 
         raw = cli.raw_output().decode("utf-8", "replace")
         assert TAVILY_KEY not in raw  # never echoed, never printed
         assert TAVILY_KEY not in screen
-        assert "tavily" in screen and "configured" in screen
+        assert "tavily" in screen and "Configured" in screen
 
         # The key did reach the configuration, and only there.
         stored = (config_dir / "search.yaml").read_text(encoding="utf-8")

@@ -15,6 +15,7 @@ from _agent_tui_harness import (
     FakeTuiSession,
     WaitBrief,
     WaitCancel,
+    assert_inline_card,
     make_app,
     make_entries,
     make_grouped_app,
@@ -316,7 +317,8 @@ def test_escape_does_not_stop_running_turn_and_ctrl_c_stops(tmp_path: Path) -> N
             await wait_until(lambda: not app.turn_running, pilot)
             assert session.cancel_requested is True
             assert app._exit_window_open is True
-            assert "再按一次 Ctrl+C 退出" in str(app.query_one("#status", Static).content)
+            status = app.query_one("#status", Static)
+            assert str(status.content) == "Turn stopped · ctrl+c again to quit"
             assert "turn cancelled." in transcript(app)
             assert "no files changed" not in transcript(app)
 
@@ -358,8 +360,8 @@ def test_ctrl_c_double_press_exits_idle_draft_running_and_modals(tmp_path: Path)
             assert box.text == ""
             assert app._input.draft_history[-1] == "precious draft"
             assert app._exit_window_open is True
-            assert "再按一次 Ctrl+C 退出" in str(app.query_one("#status", Static).content)
-            assert "draft cleared - up recalls it." in transcript(app)
+            assert "Press ctrl+c again to quit." in str(app.query_one("#status", Static).content)
+            assert "Draft cleared · ↑ recalls it" in transcript(app)
             # Pressing up cancels the exit window and recalls the draft
             await pilot.press("up")
             await pilot.pause()
@@ -372,7 +374,7 @@ def test_ctrl_c_double_press_exits_idle_draft_running_and_modals(tmp_path: Path)
             await pilot.press("ctrl+c")
             await pilot.pause()
             assert app._exit_window_open is True
-            assert "再按一次 Ctrl+C 退出" in str(app.query_one("#status", Static).content)
+            assert "Press ctrl+c again to quit." in str(app.query_one("#status", Static).content)
             await pilot.press("x")
             await pilot.pause()
             assert app._exit_window_open is False
@@ -388,7 +390,7 @@ def test_ctrl_c_double_press_exits_idle_draft_running_and_modals(tmp_path: Path)
             assert screen_query(app, "#model-picker-options")
             modal_hint = app.screen.query_one("#modal-exit-hint", Static)
             assert modal_hint.display is True
-            assert "再按一次 Ctrl+C 退出" in str(modal_hint.content)
+            assert "Press ctrl+c again to quit." in str(modal_hint.content)
             await pilot.press("down")
             await pilot.pause()
             assert app._exit_window_open is False
@@ -439,7 +441,8 @@ def test_ctrl_c_double_press_during_running_turn_exits_immediately(tmp_path: Pat
             assert session.cancel_requested is True
             assert app.queue_paused is True
             assert app._exit_window_open is True
-            assert "再按一次 Ctrl+C 退出" in str(app.query_one("#status", Static).content)
+            status = app.query_one("#status", Static)
+            assert str(status.content) == "Turn stopped · ctrl+c again to quit"
             # Immediate 2nd ctrl+c exits directly
             await pilot.press("ctrl+c")
             await pilot.pause()
@@ -462,7 +465,7 @@ def test_ctrl_c_double_press_on_modal_exits_app(tmp_path: Path) -> None:
             await pilot.press("ctrl+c")
             await pilot.pause()
             assert app.is_running
-            assert "再按一次 Ctrl+C 退出" in str(
+            assert "Press ctrl+c again to quit." in str(
                 app.screen.query_one("#modal-exit-hint", Static).content
             )
             await pilot.press("ctrl+c")
@@ -793,17 +796,30 @@ def test_ctrl_r_search_brings_result_and_esc_keeps_draft(tmp_path: Path) -> None
             await press_enter_and_finish(app, pilot)
             await type_text(pilot, "other message")
             await press_enter_and_finish(app, pilot)
+            for index in range(30):
+                app._input.record_history(f"earlier command {index}")
+            app._input.record_history("multi-line draft\nwith a second line")
             box.text = "draft to keep"
             await pilot.pause()
             await pilot.press("ctrl+r")
             await pilot.pause()
             assert screen_query(app, "#history-search")
+            assert_inline_card(app)
+            options = app.screen.query_one("#history-options", OptionList)
+            assert options.option_count > options.region.height
+            assert str(options.options[0].prompt).startswith("❯ multi-line draft ↵ with")
+            counter = app.screen.query_one("#history-search-status", Static)
+            assert str(counter.content) == "1/33 · matches"
+            await pilot.press("pagedown")
+            await wait_until(lambda: options.scroll_y > 0, pilot)
+            assert str(counter.content).endswith("/33 · matches")
+            assert not str(counter.content).startswith("1/")
             query = app.screen.query_one("#history-query", Input)
             assert query.has_focus
             query.value = "needle"
             await pilot.pause()
-            options = app.screen.query_one("#history-options", OptionList)
             assert options.option_count == 1
+            assert str(counter.content) == "1/1 · matches"
             await pilot.press("enter")  # brings the result into the input
             await pilot.pause()
             assert box.text == "unique needle"
@@ -921,7 +937,7 @@ def test_unknown_slash_stays_local_with_hint_and_kept_draft(tmp_path: Path) -> N
             await pilot.press("enter")
             await pilot.pause()
             text = transcript(app)
-            assert "unknown command" in text
+            assert "Unknown command" in text
             assert session.turn_texts == []  # no model call
             assert box.text == "/frobnicate now"  # draft kept
             # the documented literal send: leading backslash strips to plain text
@@ -1418,7 +1434,7 @@ def test_ctrl_c_keeps_pending_inbox_then_double_press_exits(tmp_path: Path) -> N
             # the exit prompt outranks everything; after it closes the
             # paused counts with both channels are visible
             status = str(app.query_one("#status", Static).content)
-            assert "再按一次 Ctrl+C 退出" in status
+            assert status == "Turn stopped · ctrl+c again to quit"
             await pilot.press("escape")  # cancels the exit window only
             await pilot.pause()
             status = str(app.query_one("#status", Static).content)
@@ -1510,7 +1526,7 @@ def test_clear_refused_with_pending_steer(tmp_path: Path) -> None:
             await pilot.press("enter")
             await pilot.pause()
             assert any(
-                "recall pending messages (up)" in line for line in transcript_lines(app)
+                "recall pending messages (↑)" in line for line in transcript_lines(app)
             )
             assert [item.text for item in app.pending_steers] == ["steer pending"]
             assert app.session is session  # the conversation was not reset

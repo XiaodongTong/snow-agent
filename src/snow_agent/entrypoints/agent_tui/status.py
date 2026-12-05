@@ -12,6 +12,7 @@ from rich.text import Text
 from ...core.agent_usage import ContextUsageSnapshot, format_status_usage
 from .goal_commands import goal_status_view
 from .palette import SNOW_COLORS
+from .presentation import SEPARATOR, context_meter, context_style
 from .tool_detail import clip_cells
 
 if TYPE_CHECKING:
@@ -121,13 +122,6 @@ def _workspace_label(path: str, branch: str, width: int) -> str:
     return path + suffix
 
 
-def _context_meter(ratio: float, slots: int) -> Text:
-    fill = min(slots, max(0, round(ratio * slots)))
-    bar = Text("▰" * fill)
-    bar.append("▱" * (slots - fill), style=SNOW_COLORS["divider"])
-    return bar
-
-
 def status_metadata(
     width: int,
     *,
@@ -139,7 +133,7 @@ def status_metadata(
     usage: ContextUsageSnapshot | None,
 ) -> tuple[str, Text]:
     """Allocate one row between the workspace and model, view and usage badges."""
-    separator = " · "
+    separator = SEPARATOR
     gap = 2
     path_tail = path.rsplit("/", 1)[-1]
     branch_suffix = f" ({branch})" if branch else ""
@@ -148,9 +142,6 @@ def status_metadata(
     metadata_width = max(0, width - path_floor - gap)
     percent, total = format_status_usage(usage) if usage is not None else (None, None)
     ratio = usage.context_ratio if usage is not None and usage.context_ratio is not None else 0
-    context_style = SNOW_COLORS[
-        "error" if ratio >= 0.95 else "warning" if ratio >= 0.80 else "secondary"
-    ]
 
     def badges(
         thinking_label: str, view_labels: tuple[str, ...], slots: int, tokens: str | None
@@ -160,9 +151,9 @@ def status_metadata(
             parts.append(Text(thinking_label, style=SNOW_COLORS["note"]))
         parts.extend(Text(view, style=SNOW_COLORS["accent"]) for view in view_labels)
         if percent:
-            context = Text("ctx ", style=context_style)
+            context = Text("ctx ", style=context_style(ratio))
             if slots:
-                context.append_text(_context_meter(ratio, slots))
+                context.append_text(context_meter(ratio, slots))
                 context.append(" ")
             context.append(percent)
             parts.append(context)

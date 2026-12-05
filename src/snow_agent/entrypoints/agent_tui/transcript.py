@@ -40,6 +40,7 @@ from ...core.agent_loop import (
 )
 from .markdown_render import SnowMarkdown, format_code_lines, highlight_code_lines
 from .palette import MARKDOWN_THEME, TranscriptPalette
+from .presentation import heading
 from .thinking_reel import render_thinking_rich_lines, thinking_commit_lines
 from .tool_render import (
     DURATION_DISPLAY_MIN_MS,
@@ -182,6 +183,18 @@ class TranscriptWriter:
         if kind not in ("note", "error"):
             raise ValueError(f"unsupported post_line kind: {kind!r}")
         self._block(kind, [(row, kind) for row in self._hang(text, 2)])
+
+    def post_result(self, title: str, rows: list[Text]) -> None:
+        """Append a styled command result with width-aware, background-free rows."""
+        width = max(1, self.width)
+        indent = min(2, width - 1)
+        layout = self._layout_console()
+        entries = [(line, "") for line in heading(title).wrap(layout, width)]
+        for row in rows:
+            for line in row.wrap(layout, width - indent):
+                line.rstrip()
+                entries.append((Text(" " * indent).append_text(line), ""))
+        self._block("command-result", entries, force_blank=True)
 
     def replay_session(
         self,
@@ -422,7 +435,7 @@ class TranscriptWriter:
         )
         reason = snapshot.stop_reason
         if status == "achieved":
-            row, key = "goal achieved - all criteria passed.", "success"
+            row, key = "Goal achieved · All criteria passed", "success"
         elif status == "paused":
             hints = {
                 "max_rounds_reached": "extend with /goal resume --max-rounds N",

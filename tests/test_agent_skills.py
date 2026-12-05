@@ -728,7 +728,9 @@ def test_tui_skills_command_lists_and_triggers(catalog_env) -> None:
             await wait_until(lambda: "snow" in _conversation_text(app), pilot)
             listed = _conversation_text(app)
             assert "plan-drafting" in listed and "skill-creator" in listed
-            assert "[builtin]" in listed
+            assert "Skills" in listed
+            assert "builtin · " in listed
+            assert "\x1b[1mplan-drafting\x1b[0m" in app.transcript_text
             assert "{{DELEGATION_AGENT" not in listed
             await type_text(pilot, "/skills snow")
             await pilot.press("enter")
@@ -769,7 +771,7 @@ def test_tui_skills_without_capability_tools_degrades(tmp_path: Path) -> None:
             await type_text(pilot, "/skills")
             await pilot.press("enter")
             await wait_until(
-                lambda: "skills are not available" in _conversation_text(app), pilot
+                lambda: "Skills are unavailable" in _conversation_text(app), pilot
             )
             assert sessions["gpt-6-luna"].turn_texts == []
 

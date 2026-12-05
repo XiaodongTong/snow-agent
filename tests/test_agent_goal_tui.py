@@ -216,6 +216,7 @@ def test_goal_ctrl_c_pauses_then_resume_completes(tmp_path: Path,entries) -> Non
             await wait_until(lambda: worker.turn_texts, pilot)
             await pilot.press("ctrl+c")
             await wait_goal_status(app, pilot, "paused")
+            assert status_text(app) == "Goal paused · ctrl+c again to quit"
             # Cancel the double-ctrl+c exit window, then the status row
             # shows the paused goal again.
             await pilot.press("escape")
@@ -421,10 +422,13 @@ def test_goal_status_pause_clear(tmp_path: Path,entries) -> None:
             # /goal status works while the goal is running and lists the checks.
             await type_text(pilot, "/goal status")
             await pilot.press("enter")
-            await wait_until(lambda: "goal g-" in transcript(app), pilot)
-            assert "· working (round 1/8" in transcript(app)
-            assert "criteria: 1 check(s) · reviewer on" in transcript(app)
-            assert "check [1]: test -f marker.txt" in transcript(app)
+            await wait_until(lambda: "Goal status" in transcript(app), pilot)
+            lines = transcript(app).splitlines()
+            state = next(line for line in lines if line.strip().startswith("State"))
+            criteria = next(line for line in lines if line.strip().startswith("Criteria"))
+            check = next(line for line in lines if line.strip().startswith("Check 1"))
+            assert state.index("Working") == criteria.index("1 check") == check.index("test -f")
+            assert "1 check · Reviewer on" in criteria
             # /goal pause stops the loop gracefully.
             await submit_and_wait_idle(app, pilot, "/goal pause")
             await wait_goal_status(app, pilot, "paused")
@@ -502,7 +506,7 @@ def test_goal_session_info_shows_goal_line(tmp_path: Path,entries) -> None:
         async with app.run_test() as pilot:
             await start_goal(app, pilot, "/goal quick one")
             await wait_goal_status(app, pilot, "achieved")
-            assert "goal: achieved (round 1/8)" in app._session_info()
+            assert ("Goal", "Achieved · Round 1/8") in app._session_info()
 
     asyncio.run(scenario())
 
@@ -553,9 +557,9 @@ def test_goal_status_view_keeps_key_hints_when_narrow() -> None:
         _status_view("verifying", width=40, verify_phase="checks")
         == "goal 2/8 · verifying · ctrl+c pause"
     )
-    # 31 columns still carry the phase with the ^c abbreviation.
+    # The phase can drop out, leaving the full key hint.
     assert _status_view("verifying", width=31, verify_phase="checks") == (
-        "goal 2/8 · verifying · ^c pause"
+        "goal 2/8 · ctrl+c pause"
     )
     assert _status_view("verifying", width=30, verify_phase="checks") == (
         "goal 2/8 · ctrl+c pause"

@@ -16,13 +16,14 @@ from __future__ import annotations
 
 from typing import Any
 
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical
-from textual.screen import ModalScreen
 from textual.widgets import Input, Static
 
-from .pickers import _MODAL_INLINE_FRAME_CSS, _MODAL_SHARED_CSS
+from .inline_card import InlineCardScreen
+from .presentation import SEPARATOR, detail_rows, muted
 
 
 def _default_search_lister() -> dict[str, Any]:
@@ -51,21 +52,29 @@ def _default_search_remover(provider_id: str) -> dict[str, Any]:
     return services.agent_search_remove(provider_id)
 
 
-def format_search_listing(result: dict[str, Any]) -> str:
-    """The ``/search`` listing as one transcript block (no key material)."""
-    lines = [f"search providers ({result['config_path']}):"]
+def format_search_listing(result: dict[str, Any]) -> list[Text]:
+    """Describe search provider state without accessing credentials."""
+    providers = []
     for item in result["providers"]:
-        state = "configured" if item["configured"] else "not configured"
-        marker = "  [default]" if item["default"] else ""
-        lines.append(f"  {item['id']:<10}{item['name']:<10}{state}{marker}")
-    for item in result.get("unrecognized") or []:
-        lines.append(
-            f"  {item['id']:<10}{'':<10}configured, but not supported by this build"
-        )
-    default = result.get("default_provider")
-    lines.append(f"default: {default}" if default else "default: (none configured)")
-    lines.append("/search add ID · /search default ID · /search remove ID")
-    return "\n".join(lines)
+        state = "Configured" if item["configured"] else "Not configured"
+        details = [state]
+        if item["default"]:
+            details.append("Default")
+        providers.append((f"{item['name']} ({item['id']})", SEPARATOR.join(details)))
+    providers.extend(
+        (item["id"], "Configured · Unsupported by this build")
+        for item in result.get("unrecognized") or []
+    )
+    return [
+        *detail_rows(
+            [
+                ("Config", str(result["config_path"])),
+                ("Default", result.get("default_provider") or "None configured"),
+                *providers,
+            ]
+        ),
+        muted("/search add ID · /search default ID · /search remove ID"),
+    ]
 
 
 def parse_search_command(argument: str) -> tuple[str, str | None]:
@@ -84,7 +93,7 @@ def parse_search_command(argument: str) -> tuple[str, str | None]:
     return operation, (words[1] if len(words) > 1 else None)
 
 
-class SearchKeyScreen(ModalScreen[str | None]):
+class SearchKeyScreen(InlineCardScreen):
     """Masked inline entry for one search provider's API key.
 
     Dismisses with the typed key on enter, or ``None`` on escape. The value
@@ -93,33 +102,13 @@ class SearchKeyScreen(ModalScreen[str | None]):
     """
 
     CSS = (
-        """
-    SearchKeyScreen {
-        align: center middle;
-        background: $background 65%;
-        scrollbar-size: 0 0;
-    }
-    #search-key {
-    """
-        + _MODAL_INLINE_FRAME_CSS
-        + """\
-        height: auto;
-        max-height: 12;
-        border-top: solid $accent;
-        padding: 0 1;
-    }
-    #search-key-input {
-        border: none;
-        background: $panel;
-        padding: 0 1;
-        height: 1;
-    }
+        InlineCardScreen.CSS
+        + """
     #search-key-status {
         height: auto;
         color: $error;
     }
     """
-        + _MODAL_SHARED_CSS
     )
 
     BINDINGS = [
@@ -134,46 +123,32 @@ class SearchKeyScreen(ModalScreen[str | None]):
         key_url: str,
         cancel_exit_window: Any,
     ) -> None:
-        super().__init__()
+        super().__init__(cancel_exit_window)
         self._provider_id = provider_id
         self._provider_name = provider_name
         self._key_url = key_url
-        self._cancel_exit_window = cancel_exit_window
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="search-key"):
+        with Vertical(id="search-key", classes="inline-card"):
             yield Static(
                 f"Search provider · {self._provider_name} ({self._provider_id})",
-                classes="picker-title",
+                classes="card-title",
                 markup=False,
             )
             yield Static(
                 f"Get a key at {self._key_url}" if self._key_url else "Enter the API key.",
-                classes="picker-hint",
+                classes="card-hint",
                 markup=False,
             )
-            yield Input(password=True, placeholder="API key", id="search-key-input")
+            yield Input(
+                password=True, placeholder="API key", id="search-key-input", classes="card-field"
+            )
             yield Static("", id="search-key-status", markup=False)
-            yield Static("enter save · esc cancel", classes="picker-hint", markup=False)
+            yield Static("enter save · esc cancel", classes="card-hint", markup=False)
             yield Static("", id="modal-exit-hint", markup=False)
 
     def on_mount(self) -> None:
         self.call_after_refresh(self.query_one("#search-key-input", Input).focus)
-
-    def set_exit_hint(self, text: str | None) -> None:
-        try:
-            hint = self.query_one("#modal-exit-hint", Static)
-        except Exception:  # noqa: BLE001 - teardown races
-            return
-        hint.update(text or "")
-        hint.display = bool(text)
-
-    def on_key(self, event: Any) -> None:
-        if event.key != "ctrl+c":
-            self._cancel_exit_window()
-
-    def on_mouse_down(self, _event: Any) -> None:
-        self._cancel_exit_window()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id != "search-key-input":
@@ -181,9 +156,7 @@ class SearchKeyScreen(ModalScreen[str | None]):
         self._cancel_exit_window()
         key = event.input.value.strip()
         if not key:
-            self.query_one("#search-key-status", Static).update(
-                "enter the API key before saving."
-            )
+            self.query_one("#search-key-status", Static).update("Enter the API key before saving.")
             return
         # The key leaves only as the dismiss result: the input holds no copy.
         event.input.value = ""

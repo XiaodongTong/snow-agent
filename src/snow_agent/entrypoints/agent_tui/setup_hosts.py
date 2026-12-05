@@ -10,8 +10,8 @@ from typing import Any
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.screen import ModalScreen
-from textual.widgets import Footer
 
+from .inline_card import CARD_CSS
 from .provider_setup import (
     ProviderSetupFlow,
     _default_catalog_loader,
@@ -36,7 +36,7 @@ def _setup_flow_css(host: str) -> str:
         overflow-y: auto;
     }}
     #setup-body {{
-        height: 1fr;
+        height: auto;
     }}
     .wizard-title {{
         color: $text-muted;
@@ -52,12 +52,8 @@ def _setup_flow_css(host: str) -> str:
         color: $secondary;
         margin-top: 1;
     }}
-    #provider-status {{
-        color: $text-muted;
-    }}
     #setup-exit-status {{
-        height: 1;
-        padding: 0 2;
+        height: auto;
         color: $warning;
         display: none;
     }}
@@ -70,19 +66,6 @@ def _setup_flow_css(host: str) -> str:
     }}
     {host} Select {{
         margin-top: 1;
-    }}
-    {host} OptionList {{
-        height: 1fr;
-        min-height: 4;
-        max-height: 16;
-        border: none;
-        background: $panel 40%;
-        margin-top: 1;
-    }}
-    {host} OptionList > .option-list--option-highlighted {{
-        color: $block-cursor-foreground;
-        background: $block-cursor-background;
-        text-style: $block-cursor-text-style;
     }}
     {host} Button {{
         margin-top: 1;
@@ -126,7 +109,7 @@ class ProviderSetupApp(App[None]):
         super().__init__()
         self._flow = ProviderSetupFlow(
             config_path=config_path,
-            title="Welcome to the snow-agent assistant.",
+            title="Snow Agent setup",
             completed=self._setup_complete,
             catalog_loader=catalog_loader,
             model_lister=model_lister,
@@ -137,7 +120,6 @@ class ProviderSetupApp(App[None]):
 
     def compose(self) -> ComposeResult:
         yield self._flow
-        yield Footer()
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "wizard_back":
@@ -158,10 +140,6 @@ class ProviderSetupApp(App[None]):
 class ProviderSetupScreen(ModalScreen[Path | None]):
     """The guided setup pushed as a bounded inline modal over the chat.
 
-    The inline chat has no full-screen layer: this modal is a fixed-height
-    (18 rows) region-wide popup whose ``#setup`` body scrolls internally
-    without a visible scrollbar, capped by the terminal height as usual.
-
     Dismisses with the saved models.yaml path, or ``None`` when the user
     quits (two ctrl+c presses) or backs out after an error: in both
     cases the chat session, the conversation and the existing
@@ -171,22 +149,25 @@ class ProviderSetupScreen(ModalScreen[Path | None]):
     in the flow's in-memory draft until it is written into models.yaml.
     """
 
+    SCOPED_CSS = False
     CSS = (
-        """
-    ProviderSetupScreen {
-        height: 18;
-        width: 100%;
-        border: none;
-        padding: 0;
-        background: $surface;
-        scrollbar-size: 0 0;
+        _setup_flow_css("ProviderSetupScreen")
+        + CARD_CSS
+        + """
+    ProviderSetupScreen > ProviderSetupFlow {
+        max-height: 100vh;
+        overflow-y: auto;
     }
     ProviderSetupScreen #setup {
-        padding: 0 1;
+        height: auto;
+        padding: 0;
         scrollbar-size: 0 0;
     }
+    ProviderSetupScreen Input {
+        background: transparent;
+        padding: 0;
+    }
     """
-        + _setup_flow_css("ProviderSetupScreen")
     )
 
     BINDINGS = [
@@ -202,7 +183,7 @@ class ProviderSetupScreen(ModalScreen[Path | None]):
         model_lister: Callable[..., Any] = _default_model_lister,
         saver: Callable[..., Any] = _default_provider_saver,
     ) -> None:
-        super().__init__()
+        super().__init__(classes="inline-modal")
         self._flow = ProviderSetupFlow(
             config_path=config_path,
             title="Add a model provider",
@@ -210,9 +191,11 @@ class ProviderSetupScreen(ModalScreen[Path | None]):
             catalog_loader=catalog_loader,
             model_lister=model_lister,
             saver=saver,
+            in_chat=True,
         )
 
     def compose(self) -> ComposeResult:
+        self._flow.add_class("inline-card")
         yield self._flow
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
