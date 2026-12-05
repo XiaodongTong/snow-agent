@@ -35,7 +35,6 @@ pytestmark = [
 ]
 
 _CTRL_C = "\x03"
-_EXIT_PROMPT = "再按一次 Ctrl+C 退出"
 
 #: The scripted command: the Bash process and one background child both
 #: write their pids into the workspace, then the command blocks on the child.

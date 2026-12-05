@@ -166,6 +166,14 @@ async def wait_until(predicate: Any, pilot: Any, timeout: float = 5.0) -> None:
 
 
 
+def assert_inline_card(app: Any) -> None:
+    card = app.screen.query_one(".inline-card")
+    assert 0 < card.region.width < app.size.width
+    assert card.region.bottom <= app.size.height
+    assert all(side[0] == "round" for side in card.styles.border)
+    assert card.styles.background.a == 0
+
+
 def static_texts(app: Any, selector: str) -> list[str]:
     return [str(widget.content) for widget in app.query(selector)]
 

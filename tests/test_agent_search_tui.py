@@ -18,6 +18,7 @@ from textual.widgets import Input, Static
 from _agent_tui_harness import (
     FakeTuiSession,
     WaitBrief,
+    assert_inline_card,
     make_entries,
     screen_query,
     transcript,
@@ -104,11 +105,11 @@ def test_search_lists_providers_and_how_to_use_the_command(tmp_path: Path) -> No
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
             await run_command(app, pilot, "/search")
-            await wait_until(lambda: "search providers" in transcript(app), pilot)
+            await wait_until(lambda: "Search providers" in transcript(app), pilot)
             lines = transcript_lines(app)
-            assert any("exa" in line and "not configured" in line for line in lines)
-            assert any("tavily" in line and "not configured" in line for line in lines)
-            assert any(line.strip() == "default: (none configured)" for line in lines)
+            assert any("exa" in line and "Not configured" in line for line in lines)
+            assert any("tavily" in line and "Not configured" in line for line in lines)
+            assert any(line.split() == ["Default", "None", "configured"] for line in lines)
             assert any("/search add ID" in line for line in lines)
             assert app._input.text == ""  # the command itself does not stay in the draft
 
@@ -123,6 +124,7 @@ def test_search_add_reads_the_key_behind_a_mask_and_never_prints_it(tmp_path: Pa
             await pilot.pause()
             await run_command(app, pilot, "/search add tavily")
             await wait_until(lambda: bool(screen_query(app, "#search-key-input")), pilot)
+            assert_inline_card(app)
             assert key_input(app).password is True  # typed characters are masked
             assert "app.tavily.com" not in transcript(app)  # the key hint stays in the modal
 
@@ -182,7 +184,7 @@ def test_search_add_requires_a_key_and_can_be_cancelled(tmp_path: Path) -> None:
             await pilot.pause()
             assert len(app.screen_stack) == 2
             status = app.screen.query_one("#search-key-status", Static)
-            assert "enter the API key" in str(status.content)
+            assert "Enter the API key" in str(status.content)
             await type_text(pilot, EXA_KEY)
             await pilot.press("escape")
             await pilot.pause()
@@ -235,12 +237,12 @@ def test_search_full_loop_adds_both_sets_the_default_and_removes(tmp_path: Path)
             )  # exa is not the default, so the note does not say so
 
             await run_command(app, pilot, "/search")
-            await wait_until(lambda: "default: tavily" in transcript(app), pilot)
+            await wait_until(lambda: "Configured · Default" in transcript(app), pilot)
             lines = transcript_lines(app)
-            assert [line.strip() for line in lines if "configured" in line][-2:] == [
-                "exa       Exa       configured",
-                "tavily    Tavily    configured  [default]",
-            ]
+            exa = next(line for line in lines if line.strip().startswith("Exa (exa)"))
+            tavily = next(line for line in lines if line.strip().startswith("Tavily (tavily)"))
+            assert exa.index("Configured") == tavily.index("Configured")
+            assert tavily.endswith("Configured · Default")
 
             await run_command(app, pilot, "/search default exa")
             await wait_until(lambda: "Default search provider: exa" in transcript(app), pilot)

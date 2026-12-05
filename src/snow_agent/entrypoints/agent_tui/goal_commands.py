@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from rich.cells import cell_len
+from rich.text import Text
 
 from ...core.agent_goal import (
     DEFAULT_CHECK_TIMEOUT_SECONDS,
@@ -30,6 +31,7 @@ from ...core.agent_goal import (
 from ...core.agent_shell import MAX_BASH_COMMAND_CHARS
 from ...core.errors import SnowError
 from ...core.util import parse_duration
+from .presentation import SEPARATOR, detail_rows, muted
 
 _GOAL_USAGE = (
     "/goal [--check CMD]... [--max-rounds N] [--max-stalls N]"
@@ -282,7 +284,6 @@ def goal_status_view(chat: Any, *, width: int = 0) -> tuple[str, str] | None:
                 (
                     f"{prefix}{detail} · ctrl+c pause",
                     f"{prefix}{phase} · ctrl+c pause",
-                    f"{prefix}{phase} · ^c pause",
                     f"{prefix}ctrl+c pause",
                 ),
                 width,
@@ -344,42 +345,45 @@ def goal_info_line(chat: Any) -> str | None:
     if snapshot is None:
         return None
     current = max(snapshot.current_round, snapshot.completed_rounds)
-    return f"goal: {snapshot.status} (round {current}/{snapshot.budget.max_rounds})"
+    return f"{snapshot.status.capitalize()} · Round {current}/{snapshot.budget.max_rounds}"
 
 
-def format_goal_status(snapshot: GoalSnapshot) -> str:
-    """The multi-line ``/goal status`` note."""
+def format_goal_status(snapshot: GoalSnapshot | None) -> list[Text]:
+    """Align the goal state, verification criteria and budget details."""
+    if snapshot is None:
+        return [muted("No active goal.")]
     criteria = snapshot.criteria
-    checks = len(criteria.checks)
-    review_label = "reviewer on" if criteria.reviewer else "reviewer off"
-    elapsed = snapshot.active_elapsed_seconds
+    budget = snapshot.budget
     current = max(snapshot.current_round, snapshot.completed_rounds)
-    lines = [
-        f"goal {snapshot.goal_id} · {snapshot.status}"
-        f" (round {current}/{snapshot.budget.max_rounds},"
-        f" stalls {snapshot.consecutive_stalls}/{snapshot.budget.max_stalls})"
+    total_checks = len(criteria.checks)
+    checks = f"{total_checks} {'check' if total_checks == 1 else 'checks'}"
+    elapsed = f"{snapshot.active_elapsed_seconds:.0f}s/{budget.max_duration_seconds:.0f}s"
+    items = [
+        ("Goal ID", snapshot.goal_id),
+        ("State", snapshot.status.capitalize()),
+        ("Objective", _one_line(snapshot.objective, 76)),
+        ("Rounds", f"{current}/{budget.max_rounds}"),
+        ("Stalls", f"{snapshot.consecutive_stalls}/{budget.max_stalls}"),
+        ("Active time", elapsed),
+        ("Pending steering", str(len(snapshot.pending_steering))),
+        ("Criteria", f"{checks} · Reviewer "
+                     f"{'on' if criteria.reviewer else 'off'}"),
     ]
     if snapshot.stop_reason:
-        lines.append(f"stop reason: {snapshot.stop_reason}")
-    lines.append(f"objective: {_one_line(snapshot.objective, 76)}")
-    lines.append(f"criteria: {checks} check(s) · {review_label}")
-    for index, command in enumerate(criteria.checks, 1):
-        lines.append(f"  check [{index}]: {_one_line(command, 96)}")
-    lines.append(
-        f"active {elapsed:.0f}s/{snapshot.budget.max_duration_seconds:.0f}s ·"
-        f" pending steering: {len(snapshot.pending_steering)}"
+        items.append(("Stop reason", snapshot.stop_reason))
+    items.extend(
+        (f"Check {index}", _one_line(command, 96))
+        for index, command in enumerate(criteria.checks, 1)
     )
     if snapshot.rounds:
         record = snapshot.rounds[-1]
-        passed = record.passed_checks
-        total = len(record.checks)
-        row = f"last round {record.round_no}: checks {passed}/{total} passed"
+        row = f"Round {record.round_no} · {record.passed_checks}/{len(record.checks)} checks passed"
         if record.review is not None:
-            row += f" · review {record.review.verdict}: {record.review.summary}"
-        lines.append(row)
+            row += f"{SEPARATOR}Review {record.review.verdict} · {record.review.summary}"
+        items.append(("Last round", row))
     if snapshot.status == "paused":
-        lines.append("resume: /goal resume [--max-rounds N] [--max-duration DUR] [note]")
-    return "\n".join(lines)
+        items.append(("Resume", "/goal resume [--max-rounds N] [--max-duration DUR] [NOTE]"))
+    return detail_rows(items)
 
 
 # ---- command dispatch --------------------------------------------------------------
@@ -396,21 +400,18 @@ def run_goal_command(app: Any, argument: str) -> None:
     try:
         if command.action == "usage":
             if chat.goal_snapshot is not None:
-                writer.post_line(format_goal_status(chat.goal_snapshot), "note")
+                writer.post_result("Goal status", format_goal_status(chat.goal_snapshot))
             else:
                 writer.post_line(
                     f"usage: {_GOAL_USAGE}\n"
-                    "  /goal status | /goal pause | /goal resume [NOTE] | /goal clear",
+                    "  /goal status · /goal pause · /goal resume [NOTE] · /goal clear",
                     "note",
                 )
         elif command.action == "status":
-            if chat.goal_snapshot is None:
-                writer.post_line("no active goal.", "note")
-            else:
-                writer.post_line(format_goal_status(chat.goal_snapshot), "note")
+            writer.post_result("Goal status", format_goal_status(chat.goal_snapshot))
         elif command.action == "pause":
             chat.pause_goal()
-            writer.post_line("goal pause requested; finishing the current step.", "note")
+            writer.post_line("Goal pause requested · Finishing the current step", "note")
         elif command.action == "resume":
             chat.resume_goal(
                 max_rounds=command.max_rounds,

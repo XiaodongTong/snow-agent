@@ -164,11 +164,13 @@ def test_usage_command_prints_detail(tmp_path: Path) -> None:
             app.execute_command("/usage")
             await pilot.pause()
             joined = "\n".join(transcript_lines(app))
-            assert "model: gpt-6-luna" in joined
-            assert "provider openai" in joined
-            assert "context window: 128,000" in joined
-            assert "source: provider" in joined
-            assert "session total:" in joined
+            assert "Token usage" in joined
+            assert "Model           gpt-6-luna" in joined
+            assert "Provider        openai" in joined
+            assert "Protocol        openai" in joined
+            assert "Context window  128,000" in joined
+            assert "12,400 tokens · ▰▱▱▱▱▱▱▱▱▱▱▱ 9.7% · Provider" in joined
+            assert "Session total   12,000 in" in joined
             # A missing provider report adds the estimate note.
             app._chat.usage_snapshot = _snapshot(
                 context_source="estimated",

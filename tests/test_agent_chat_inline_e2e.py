@@ -93,7 +93,7 @@ _OPENED_TOOL_RE = re.compile(
     r"✓ Write answer\.md · created \+1.*\n *│ 1 \+ created by the inline e2e turn"
 )
 _CLEAR_DIVIDER = "── conversation cleared · model context reset"
-_EXIT_PROMPT = "再按一次 Ctrl+C 退出"
+_EXIT_PROMPT = "Press ctrl+c again to quit."
 _MODEL_PICKER_TITLE = "Select model"
 _MODEL_PICKER_HINT = "↑/↓ select · enter confirm · esc cancel"
 
@@ -317,7 +317,7 @@ def test_inline_view_switches_clear_divider_and_model_popup(tmp_path: Path) -> N
     ctrl+o and ctrl+t add nothing to the scrollback: only the status row's
     badge changes, in a re-rendered region frame. The /clear divider prints
     into the scrollback followed by a base region frame; /model replaces the
-    region rows with the bounded 13-row picker (never a screen takeover), and
+    region rows with the bounded picker card (never a screen takeover), and
     escape shrinks the region back to the base rows without any further
     picker frame.
     """
@@ -353,12 +353,15 @@ def test_inline_view_switches_clear_divider_and_model_popup(tmp_path: Path) -> N
 
         _assert_no_screen_takeover(cli.raw_output())
 
-        # /model opens the bounded inline popup: the 13-row picker frame
+        # /model opens the bounded inline popup: the card frame
         # replaces the base region rows while it is open
         _submit(cli, "/model")
         picker_position = _wait_plain(cli, _MODEL_PICKER_TITLE).find(_MODEL_PICKER_TITLE)
         picker_hint_position = _plain(cli).find(_MODEL_PICKER_HINT, picker_position)
         assert picker_hint_position > picker_position, "the picker frame rendered incompletely"
+        _wait_plain_after(cli, "╰", picker_hint_position)
+        assert "1/1 · models" in _plain(cli)[picker_position:]
+        assert "❯ e2e/e2e-chat-model" in _plain(cli)[picker_position:]
         _assert_no_screen_takeover(cli.raw_output())
 
         # escape closes the popup: the base region frame renders again and no

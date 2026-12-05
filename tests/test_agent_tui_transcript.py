@@ -1011,7 +1011,7 @@ def test_goal_rows_follow_view_switches() -> None:
     assert "check [1/2]" not in text
     assert "✗ check [2/2] pytest -q · exit 1" in text
     assert "✓ review [achieved] · goal met" in text
-    assert "goal achieved - all criteria passed." in text
+    assert "Goal achieved · All criteria passed" in text
     assert "stdout:" not in text
     # Both switches on: the passing row returns and carries the captured output.
     writer.tool_detail = True
@@ -1051,6 +1051,30 @@ def _has_bg_sgr(text: str) -> bool:
                 return True
             idx += 1
     return False
+
+
+def test_command_result_keeps_semantic_styles_and_wraps_as_one_block() -> None:
+    from rich.cells import cell_len
+
+    from snow_agent.entrypoints.agent_tui.palette import default_transcript_palette
+    from snow_agent.entrypoints.agent_tui.presentation import detail_rows
+
+    writer, rec = make_writer(width=28, palette=default_transcript_palette())
+    writer.final_only = True
+    writer.post_result(
+        "Session",
+        detail_rows([("Workspace", "/a/path with spaces [literal]"), ("State", "Ready")]),
+    )
+    assert len(rec.chunks) == 1
+    raw = rec.chunks[0]
+    rows = strip_sgr(raw).splitlines()
+    assert rows[0] == "Session"
+    assert rows[1].index("/a/") == rows[-1].index("Ready")
+    assert "[literal]" in rows[2]
+    assert all(cell_len(row) <= 28 for row in rows)
+    assert "\x1b[1;38;2;122;162;247mSession" in raw
+    assert "\x1b[38;2;139;149;165mWorkspace\x1b[0m  /a/path" in raw
+    assert not _has_bg_sgr(raw)
 
 
 def test_default_palette_has_no_background_fills_and_separates_note_from_success() -> None:
@@ -1099,7 +1123,7 @@ def test_default_palette_has_no_background_fills_and_separates_note_from_success
     note_chunk = next(c for c in rec.chunks if "ordinary system note" in strip_sgr(c))
     files_chunk = next(c for c in rec.chunks if "files: demo.py" in strip_sgr(c))
     achieved_chunk = next(
-        c for c in rec.chunks if "goal achieved - all criteria passed." in strip_sgr(c)
+        c for c in rec.chunks if "Goal achieved · All criteria passed" in strip_sgr(c)
     )
     user_chunk = next(c for c in rec.chunks if "check styling" in strip_sgr(c))
     assert "\x1b[1;38;2;122;162;247m❯ \x1b[0m\x1b[1mcheck styling\x1b[0m" in user_chunk

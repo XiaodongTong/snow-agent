@@ -35,8 +35,8 @@ __all__ = [
     "extract_openai_usage",
     "format_run_usage_line",
     "format_status_usage",
-    "format_usage_detail",
     "resolve_context_window",
+    "resolve_context_windows",
     "usage_to_dict",
 ]
 
@@ -297,28 +297,45 @@ def resolve_context_window(entry: Any) -> tuple[int | None, str]:
     cache is read-only and offline; a missing or broken file degrades
     silently.
     """
-    window = getattr(entry, "context_window", None)
-    if isinstance(window, int) and not isinstance(window, bool) and window > 0:
-        return window, "config"
+    return resolve_context_windows((entry,))[0]
+
+
+def resolve_context_windows(entries: Sequence[Any]) -> list[tuple[int | None, str]]:
+    """Resolve one set of model entries against a single offline catalog read."""
+    results: list[tuple[int | None, str]] = []
+    for entry in entries:
+        window = _clean_int(getattr(entry, "context_window", None))
+        results.append((window, "config") if window else (None, "unknown"))
+    if all(window is not None for window, _ in results):
+        return results
     try:
         from .provider_catalog import ProviderCatalog, catalog_cache_path
 
         document = _catalog_cache_document(catalog_cache_path())
         if document is None:
-            return None, "unknown"
+            return results
         catalog = ProviderCatalog(document)
-        match = catalog.match_endpoint(
-            getattr(entry, "provider", None), getattr(entry, "base_url", None)
-        )
-        if match is None:
-            return None, "unknown"
-        model_id = getattr(entry, "model", None)
-        for model in catalog.models_for(match.provider.id):
-            if model.id == model_id and model.context_length:
-                return model.context_length, "catalog_cache"
     except Exception:  # noqa: BLE001 - a broken cache must never break a session
-        pass
-    return None, "unknown"
+        return results
+
+    provider_windows: dict[tuple[str | None, str | None], dict[str, int]] = {}
+    for index, entry in enumerate(entries):
+        if results[index][0] is not None:
+            continue
+        key = getattr(entry, "provider", None), getattr(entry, "base_url", None)
+        try:
+            if key not in provider_windows:
+                match = catalog.match_endpoint(*key)
+                models = catalog.models_for(match.provider.id) if match else ()
+                provider_windows[key] = {
+                    model.id: model.context_length for model in models if model.context_length
+                }
+            window = provider_windows[key].get(getattr(entry, "model", None))
+        except Exception:  # noqa: BLE001 - bad catalog metadata is local to one entry
+            continue
+        if window is not None:
+            results[index] = window, "catalog_cache"
+    return results
 
 
 # ---- session tracking ---------------------------------------------------------
@@ -532,72 +549,3 @@ def format_run_usage_line(usage: Mapping[str, Any]) -> str | None:
             f" ({_compact_count(usage.get('context_tokens'))}/{_compact_count(window)})"
         )
     return "usage: " + " · ".join(pieces) if pieces else None
-
-
-def format_usage_detail(
-    *,
-    model_id: str,
-    provider: str,
-    protocol: str,
-    snapshot: ContextUsageSnapshot,
-    window_source: str,
-) -> str:
-    """The multi-line ``/usage`` detail block."""
-    lines = [
-        f"model: {model_id} (provider {provider}, protocol {protocol})",
-    ]
-    if snapshot.context_window:
-        lines.append(
-            f"context window: {_comma_count(snapshot.context_window)}"
-            f" (source: {window_source})"
-        )
-    else:
-        lines.append("context window: unknown")
-    if snapshot.context_tokens is not None:
-        percent = (
-            f", {snapshot.context_ratio * 100:.1f}% of the window"
-            if snapshot.context_ratio is not None
-            else ""
-        )
-        lines.append(
-            f"context: {_comma_count(snapshot.context_tokens)} tokens"
-            f" (source: {snapshot.context_source}{percent})"
-        )
-    else:
-        lines.append("context: no request yet")
-    last = snapshot.last_request
-    lines.append(
-        "last request: "
-        + _usage_fields_line(last)
-        + (f" ({snapshot.turn_requests} this turn)" if snapshot.turn_requests else "")
-    )
-    session = snapshot.session_usage
-    lines.append(
-        f"session total: turns {snapshot.session_turns},"
-        f" requests {snapshot.session_requests},"
-        f" {_usage_fields_line(session)}"
-    )
-    if snapshot.session_requests > 0 and not session.provider_reported:
-        lines.append(
-            "note: provider did not report streaming usage;"
-            " context shown as estimate"
-        )
-    return "\n".join(lines)
-
-
-def _usage_fields_line(usage: TokenUsage | None) -> str:
-    """``in / out / cached / created / reasoning / total`` of one usage."""
-    if usage is None:
-        return "no usage reported"
-    pieces = []
-    for label, value in (
-        ("in", usage.input_tokens),
-        ("out", usage.output_tokens),
-        ("cached", usage.cached_input_tokens),
-        ("cache-created", usage.cache_creation_input_tokens),
-        ("reasoning", usage.reasoning_tokens),
-        ("total", usage.total_tokens),
-    ):
-        if value is not None:
-            pieces.append(f"{label} {_comma_count(value)}")
-    return " · ".join(pieces) if pieces else "no usage reported"

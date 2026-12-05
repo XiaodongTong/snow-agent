@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,7 @@ from textual.widgets import Input, OptionList, Static, TextArea
 
 from _agent_tui_harness import (
     FakeTuiSession,
+    assert_inline_card,
     focus_and_enter,
     make_grouped_app,
     make_grouped_entries,
@@ -56,6 +58,8 @@ def test_menu_enter_executes_with_argument(tmp_path: Path) -> None:
 
 def test_model_picker_search_and_current_marking(tmp_path: Path) -> None:
     first, second = make_grouped_entries(tmp_path)
+    first = replace(first, context_window=128_000)
+    second = replace(second, context_window=200_000)
     app = make_grouped_app(
         tmp_path,
         {first.id: FakeTuiSession(first, []), second.id: FakeTuiSession(second, [])},
@@ -70,9 +74,17 @@ def test_model_picker_search_and_current_marking(tmp_path: Path) -> None:
             search = app.screen.query_one("#picker-search", Input)
             assert search.has_focus  # typing filters immediately
             prompts = [str(option.prompt) for option in picker.options]
-            assert "── Zhipu GLM ──" in prompts
-            assert "── openai ──" in prompts
-            assert any("● gpt-6-luna" in prompt for prompt in prompts)
+            assert [str(row.prompt).strip() for row in picker.options if row.disabled] == [
+                "openai", "Zhipu GLM",
+            ]
+            active, other = (row for row in prompts if "ctx" in row)
+            assert active.startswith("❯ gpt-6-luna") and "Current" in active
+            assert other.startswith("  zhipu/glm-4.7") and "Thinking" in other
+            assert active.index("128,000 ctx") == other.index("200,000 ctx")
+            counter = app.screen.query_one("#model-picker-status", Static)
+            assert str(counter.content) == "1/2 · models"
+            highlighted_styles = picker.get_component_styles("option-list--option-highlighted")
+            assert highlighted_styles.background.a == 0
             highlighted = picker.get_option_at_index(picker.highlighted)
             assert highlighted.id == first.id  # the current model is preselected
 
@@ -81,6 +93,8 @@ def test_model_picker_search_and_current_marking(tmp_path: Path) -> None:
             await pilot.pause()
             assert search.has_focus  # focus stays in the search input
             assert picker.get_option_at_index(picker.highlighted).id == second.id
+            assert str(counter.content) == "2/2 · models"
+            assert str(picker.get_option_at_index(picker.highlighted).prompt).startswith("❯ ")
             await pilot.press("up")
             await pilot.pause()
             assert search.has_focus
@@ -97,7 +111,7 @@ def test_model_picker_search_and_current_marking(tmp_path: Path) -> None:
             search.value = "nothing-matches"
             await pilot.pause()
             status = str(app.screen.query_one("#model-picker-status", Static).content)
-            assert "no model matches" in status
+            assert status == "No matching models"
             assert picker.highlighted is None
             await pilot.press("enter")
             await pilot.pause()
@@ -121,7 +135,7 @@ def test_model_picker_keyboard_nav_and_thinking_direct_select_keeps_history(
             picker = await open_model_picker(pilot, app)
             search = app.screen.query_one("#picker-search", Input)
             assert search.has_focus
-            # down skips the disabled "── Zhipu GLM ──" header onto zhipu/glm-4.7
+            # down skips the disabled "Zhipu GLM" header onto zhipu/glm-4.7
             await pilot.press("down")
             await pilot.pause()
             assert search.has_focus
@@ -205,9 +219,10 @@ def test_model_picker_confirms_thinking_and_switch(tmp_path: Path) -> None:
             )
             thinking = app.screen.query_one("#thinking-picker-options", OptionList)
             prompts = [str(option.prompt) for option in thinking.options]
-            assert prompts[0] == "provider default"
-            assert "thinking: high" in prompts
-            thinking.highlighted = prompts.index("thinking: high")
+            assert prompts[0] == "❯ Provider default"
+            assert_inline_card(app)
+            assert str(app.screen.query_one(".card-count", Static).content).startswith("1/")
+            thinking.highlighted = [prompt.strip() for prompt in prompts].index("high")
             await focus_and_enter(pilot, thinking)
             await wait_until(lambda: app.current_entry.id == second.id, pilot)
             assert app.current_thinking.effort == "high"
@@ -317,17 +332,19 @@ def test_modals_fit_narrow_terminal_without_clipping(tmp_path: Path) -> None:
         async with app.run_test(size=(56, 18)) as pilot:
             await pilot.pause()
             picker = await open_model_picker(pilot, app)
-            dialog = app.screen.query_one("#model-picker")
-            assert dialog.region.x >= 0 and dialog.region.right <= 56
-            assert dialog.region.bottom <= 18
+            assert_inline_card(app)
             assert picker.region.height >= 3
             await pilot.press("escape")
             await pilot.pause()
             await pilot.press("question_mark")
             await pilot.pause()
-            help_dialog = app.screen.query_one("#help-screen")
-            assert help_dialog.region.x >= 0 and help_dialog.region.right <= 56
-            assert help_dialog.region.bottom <= 18
+            assert_inline_card(app)
+            counter = app.screen.query_one("#help-position", Static)
+            before = str(counter.content)
+            assert before.startswith("1–")
+            await pilot.press("pagedown")
+            await wait_until(lambda: str(counter.content) != before, pilot)
+            assert not str(counter.content).startswith("1–")
 
     asyncio.run(scenario())
 

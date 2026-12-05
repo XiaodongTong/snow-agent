@@ -901,7 +901,7 @@ def test_command_notes_and_errors_land_in_transcript(tmp_path: Path) -> None:
             await pilot.press("enter")
             await pilot.pause()
             assert any(
-                "unknown command '/frobnicate'" in line for line in transcript_lines(app)
+                "Unknown command '/frobnicate'" in line for line in transcript_lines(app)
             )
             assert box.text == "/frobnicate"
             # /model with an unknown id reports the error and keeps the model

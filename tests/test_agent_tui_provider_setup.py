@@ -11,6 +11,7 @@ from textual.widgets import Input, OptionList, Static, TextArea
 from _agent_tui_harness import (
     FakeTuiSession,
     WaitBrief,
+    assert_inline_card,
     focus_and_enter,
     open_model_picker,
     pick_highlighted,
@@ -102,10 +103,8 @@ def test_setup_wizard_saves_provider_and_models(tmp_path: Path) -> None:
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
             await wait_for_stage(app, pilot, "#provider-list")
-            # Root provider page has no previous step: Esc Back is hidden from Footer
             assert app.check_action("wizard_back", ()) is False
-            footer_text = app.screen._compositor.render_strips()[-1].text
-            assert "Back" not in footer_text
+            assert "esc back" not in str(app.query_one("#setup-key-hints", Static).content)
 
             filter_input = app.query_one("#provider-filter", Input)
             assert filter_input.has_focus  # typing filters immediately
@@ -138,10 +137,9 @@ def test_setup_wizard_saves_provider_and_models(tmp_path: Path) -> None:
             await wait_for_stage(app, pilot, "#model-list")
             assert not app.query("#save-provider")
             models = app.query_one("#model-list", OptionList)
-            assert [str(option.prompt) for option in models.options] == [
-                "glm-4.6",
-                "glm-4.7  · thinking",
-            ]
+            prompts = [str(option.prompt) for option in models.options]
+            assert prompts[0].startswith("❯ glm-4.6")
+            assert prompts[1].startswith("  glm-4.7") and "Thinking" in prompts[1]
             await pilot.press("down")
             await pilot.pause()
             await pilot.press("enter")  # single enter saves and exits immediately
@@ -494,7 +492,7 @@ def test_setup_wizard_catalog_failure_and_double_ctrl_c_quit(tmp_path: Path) -> 
             assert app.is_running
             hint = app.query_one("#setup-exit-status", Static)
             assert hint.display is True
-            assert "再按一次 Ctrl+C 退出" in str(hint.content)
+            assert "Press ctrl+c again to quit." in str(hint.content)
             # Another key cancels confirmation
             await pilot.press("tab")
             await pilot.pause()
@@ -529,7 +527,7 @@ def test_setup_wizard_double_ctrl_c_works_while_input_focused(tmp_path: Path) ->
             await pilot.press("ctrl+c")
             await pilot.pause()
             assert app.is_running
-            assert "再按一次 Ctrl+C 退出" in str(
+            assert "Press ctrl+c again to quit." in str(
                 app.query_one("#setup-exit-status", Static).content
             )
             await pilot.press("ctrl+c")
@@ -621,7 +619,8 @@ def test_setup_wizard_and_model_picker_tolerate_corrupted_catalog(
             models_list = wizard.query_one("#model-list", OptionList)
             prompts = [str(opt.prompt) for opt in models_list.options]
             # glm-degraded degraded to no-thinking; glm-healthy kept thinking.
-            assert prompts == ["glm-degraded", "glm-healthy  · thinking"]
+            assert prompts[0].startswith("❯ glm-degraded") and "Thinking" not in prompts[0]
+            assert prompts[1].startswith("  glm-healthy") and "Thinking" in prompts[1]
             models_list.highlighted = 0
             await focus_and_enter(pilot, models_list)
             await wait_until(lambda: wizard.result is not None, pilot)
@@ -768,6 +767,7 @@ def test_connect_wizard_adds_second_provider_refreshes_picker_and_switch_keeps_c
             await pilot.press("enter")
             await wait_until(lambda: bool(screen_query(app, "#provider-list")), pilot)
             assert len(app.screen_stack) == 2
+            assert_inline_card(app)
             title = str(screen_query(app, ".wizard-title").first().content)
             assert "Add a model provider" in title
 
@@ -798,9 +798,9 @@ def test_connect_wizard_adds_second_provider_refreshes_picker_and_switch_keeps_c
             # keyboard navigation never rests on a title
             picker = await open_model_picker(pilot, app)
             options = list(picker.options)
-            labels = [str(option.prompt) for option in options]
-            assert "── OpenAI China ──" in labels
-            assert "── Zhipu GLM ──" in labels
+            labels = [str(option.prompt).strip() for option in options]
+            assert "OpenAI China" in labels
+            assert "Zhipu GLM" in labels
             assert any(option.id == "zhipu/glm-4.6" for option in options)
             headers = [option for option in options if option.disabled]
             assert len(headers) == 2
@@ -1017,7 +1017,7 @@ def test_setup_wizard_prefills_bundled_openai_endpoint_and_keeps_edits(
             await wait_for_stage(app, pilot, "#provider-list")
             picker = app.query_one("#provider-list", OptionList)
             labels = [str(option.prompt) for option in picker.options]
-            assert "OpenAI (openai)" in labels
+            assert any("OpenAI" in label and label.endswith("openai") for label in labels)
             app.query_one("#provider-filter", Input).value = "openai"
             await pilot.pause()
             assert picker.get_option_at_index(picker.highlighted).id == "openai"
@@ -1106,7 +1106,12 @@ def test_setup_wizard_lists_every_provider_without_a_cap(tmp_path: Path) -> None
             picker = app.query_one("#provider-list", OptionList)
             assert picker.option_count == 321
             status = str(app.query_one("#provider-status", Static).content)
-            assert status == "321 options"
+            assert status == "1/321 · providers"
+            await pilot.press("pagedown")
+            await wait_until(lambda: picker.scroll_y > 0, pilot)
+            counter = app.query_one("#provider-status", Static)
+            assert str(counter.content).endswith("/321 · providers")
+            assert not str(counter.content).startswith("1/")
             app.query_one("#provider-filter", Input).value = "p319"
             await pilot.pause()
             assert picker.option_count == 1

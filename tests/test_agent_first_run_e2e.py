@@ -437,16 +437,16 @@ def test_first_run_wizard_saves_config_and_enters_chat(tmp_path: Path) -> None:
     try:
         # Provider stage: filter input owns focus, ↑/↓ move highlight while
         # focus stays in the search box; root screen hides invalid Esc Back.
-        cli.wait_for("Pick a model provider")
+        cli.wait_for("Select a model provider")
         cli.wait_for("Zhipu GLM (e2e)")
-        assert "esc Back" not in cli.screen_text()
+        assert "esc back" not in cli.screen_text()
         time.sleep(0.4)  # settle: the filter input takes focus after refresh
         # Arrow down three times from Custom endpoint -> MiniMax China ->
         # OpenAI -> Zhipu GLM, without Tab or mouse, then Enter from the search box.
         _press(cli, _DOWN, _DOWN, _DOWN, _ENTER)
 
         # Step 1/2: Base URL with catalog-prefilled address; Enter advances to API key.
-        cli.wait_for("Provider: Zhipu GLM (e2e)")
+        cli.wait_for("Zhipu GLM (e2e) · zhipu")
         cli.wait_for("Step 1/2")
         cli.wait_for(endpoints.base_url)
         time.sleep(0.4)
@@ -507,11 +507,11 @@ def test_first_run_wizard_prefills_bundled_openai_endpoint(tmp_path: Path) -> No
         cwd=workspace,
     )
     try:
-        cli.wait_for("Pick a model provider")
-        cli.wait_for("OpenAI (openai)")
+        cli.wait_for("Select a model provider")
+        cli.wait_for("OpenAI")
         time.sleep(0.4)
         _press(cli, "openai", _ENTER)
-        cli.wait_for("Provider: OpenAI (openai)")
+        cli.wait_for("OpenAI · openai")
         cli.wait_for("Step 1/2")
         cli.wait_for("https://api.openai.com/v1")
         assert "Step 2/2" not in cli.screen_text()
@@ -546,7 +546,7 @@ def test_first_run_catalog_failure_shows_error_then_retry_recovers(tmp_path: Pat
         # AUTO_FOCUS only runs at app start, so tab first grabs the Retry
         # button focus, then enter presses it.
         _press(cli, _TAB, _ENTER)
-        cli.wait_for("Pick a model provider")
+        cli.wait_for("Select a model provider")
     finally:
         cli.close()
         endpoints.stop()
@@ -588,7 +588,7 @@ def test_pty_master_close_exits_wizard_process(tmp_path: Path) -> None:
     # Bare entry point with no saved configuration: the first-run wizard.
     cli = PtyCli([], env=_first_run_env(config_dir, endpoints.catalog_url), cwd=workspace)
     try:
-        cli.wait_for("Welcome to the snow-agent assistant.")
+        cli.wait_for("Snow Agent setup")
         assert cli.proc.poll() is None
     finally:
         endpoints.stop()
@@ -807,7 +807,7 @@ def test_chat_pty_ctrl_c_stops_esc_does_not_and_double_ctrl_c_exits(tmp_path: Pa
 
         # First Ctrl+C stops the turn and displays exit prompt
         _press(cli, _CTRL_C)
-        cli.wait_for("再按一次 Ctrl+C 退出")
+        cli.wait_for("Turn stopped · ctrl+c again to quit")
         cli.wait_for("turn cancelled.")
         assert len(endpoints.chat_requests) == 1
         assert "no files changed" not in cli.screen_text()
@@ -823,7 +823,7 @@ def test_chat_pty_ctrl_c_stops_esc_does_not_and_double_ctrl_c_exits(tmp_path: Pa
         # With a non-empty draft, TWO consecutive Ctrl+C presses exit cleanly
         _press(cli, "unsent draft", gap=0.3)
         _press(cli, _CTRL_C, gap=0.3)
-        cli.wait_for("再按一次 Ctrl+C 退出")
+        cli.wait_for("Press ctrl+c again to quit.")
         assert cli.proc.poll() is None
         _press(cli, _CTRL_C, gap=0.2)
         exit_code = cli.wait_exit(timeout=10.0)

@@ -11,10 +11,10 @@ from textual import work
 from textual.app import ComposeResult
 from textual.containers import Vertical
 from textual.widgets import Button, Input, OptionList, Select, Static
-from textual.widgets.option_list import Option
 
 from ...core.errors import SnowError
 from .exit_keys import _EXIT_CONFIRM_TEXT, _EXIT_WINDOW_SECONDS
+from .inline_card import PickerList, PickerOption
 
 #: Slug shape a custom provider id must fit (mirrors the parser rule).
 _PROVIDER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -78,11 +78,13 @@ class ProviderSetupFlow(Vertical):
         catalog_loader: Callable[[], Any] = _default_catalog_loader,
         model_lister: Callable[..., Any] = _default_model_lister,
         saver: Callable[..., Any] = _default_provider_saver,
+        in_chat: bool = False,
     ) -> None:
         super().__init__()
         self._config_path = config_path
         self._title = title
         self._completed = completed
+        self._in_chat = in_chat
         self._flow_finished = False
         self._catalog_token = 0
         self._catalog_loader = catalog_loader
@@ -101,7 +103,6 @@ class ProviderSetupFlow(Vertical):
         self._provider_query = ""
         self._fetch_token = 0
         self._saving = False
-        self._model_labels: dict[str, str] = {}
         # unified double-ctrl+c exit confirmation
         self._exit_window_open = False
         self._exit_timer: Any = None
@@ -111,7 +112,8 @@ class ProviderSetupFlow(Vertical):
             yield Static(self._title, classes="wizard-title", markup=False)
             yield Vertical(id="setup-body")
             yield Static("", id="cred-status", classes="status", markup=False)
-        yield Static("", id="setup-exit-status", markup=False)
+            yield Static("", id="setup-key-hints", classes="hint", markup=False)
+            yield Static("", id="setup-exit-status", markup=False)
 
     @property
     def can_go_back(self) -> bool:
@@ -140,7 +142,7 @@ class ProviderSetupFlow(Vertical):
         self.refresh_bindings()
         # markup=False: status lines carry error codes in [brackets] that
         # Rich markup would otherwise swallow as style tags.
-        self._clear_cred_status()
+        self._set_stage(self._stage)
         self._body.mount(
             Static(
                 "Loading the provider catalog (models.dev)…",
@@ -161,6 +163,19 @@ class ProviderSetupFlow(Vertical):
     def _set_stage(self, stage: str) -> None:
         self._stage = stage
         self._clear_cred_status()
+        hints = {
+            "providers": "↑/↓ select · enter confirm",
+            "custom_endpoint": "enter continue",
+            "base_url": "enter continue",
+            "api_key": "enter find models",
+            "models": "↑/↓ select · enter save",
+        }.get(stage, "")
+        if self.can_go_back:
+            hints += " · esc back"
+        exit_hint = "ctrl+c cancel" if self._in_chat else "ctrl+c quit"
+        self.query_one("#setup-key-hints", Static).update(
+            f"{hints} · {exit_hint}" if hints else exit_hint
+        )
         self.refresh_bindings()
 
     def _clear_cred_status(self) -> None:
@@ -189,7 +204,8 @@ class ProviderSetupFlow(Vertical):
         self._exit_timer = self.set_timer(_EXIT_WINDOW_SECONDS, self._expire_exit_window)
         try:
             bar = self.query_one("#setup-exit-status", Static)
-            bar.update(_EXIT_CONFIRM_TEXT)
+            message = "Press ctrl+c again to cancel setup." if self._in_chat else _EXIT_CONFIRM_TEXT
+            bar.update(message)
             bar.display = True
         except Exception:  # noqa: BLE001 - teardown races
             pass
@@ -233,26 +249,11 @@ class ProviderSetupFlow(Vertical):
             return
         try:
             filter_input = self.query_one("#provider-filter", Input)
-            option_list = self.query_one("#provider-list", OptionList)
+            option_list = self.query_one("#provider-list", PickerList)
         except Exception:  # noqa: BLE001 - stage not mounted
             return
         if self.screen.focused is filter_input:
-            if event.key == "down":
-                option_list.action_cursor_down()
-                event.stop()
-                event.prevent_default()
-            elif event.key == "up":
-                option_list.action_cursor_up()
-                event.stop()
-                event.prevent_default()
-            elif event.key == "pagedown":
-                option_list.action_page_down()
-                event.stop()
-                event.prevent_default()
-            elif event.key == "pageup":
-                option_list.action_page_up()
-                event.stop()
-                event.prevent_default()
+            option_list.navigate(event)
 
     def on_mouse_down(self, _event: Any) -> None:
         self.cancel_exit_window()
@@ -305,21 +306,14 @@ class ProviderSetupFlow(Vertical):
         self._set_stage("providers")
         body = self._body
         body.remove_children()
-        body.mount(Static("Pick a model provider", classes="stage-title"))
+        body.mount(Static("Select a model provider", classes="stage-title", markup=False))
         body.mount(
-            Input(
-                placeholder="filter providers… (↑/↓ select, enter confirm)",
-                id="provider-filter",
-                value=self._provider_query,
-            )
+            Input(placeholder="Filter providers…", id="provider-filter", value=self._provider_query)
         )
-        option_list = OptionList(id="provider-list")
-        self._add_provider_options(option_list, self._provider_query)
-        body.mount(option_list)
-        status = Static("", id="provider-status", markup=False)
-        body.mount(status)
-        self._highlight_provider_choice(option_list)
-        self._update_provider_status(option_list, self._provider_query)
+        status = Static("", id="provider-status", classes="hint", markup=False)
+        option_list = PickerList(id="provider-list", counter=status, noun="providers")
+        body.mount(option_list, status)
+        self._rebuild_provider_options(self._provider_query)
         self.call_after_refresh(self.query_one("#provider-filter", Input).focus)
 
     @staticmethod
@@ -330,47 +324,24 @@ class ProviderSetupFlow(Vertical):
             return True
         return any(needle in kw for kw in _CUSTOM_PROVIDER_KEYWORDS)
 
-    def _add_provider_options(self, option_list: OptionList, query: str) -> None:
-        needle = query.strip().lower()
-        if not needle:
-            option_list.add_option(Option(_CUSTOM_PROVIDER_LABEL, id="__custom__"))
-        for provider in self._providers:
-            label = f"{provider.name} ({provider.id})"
-            if needle and needle not in label.lower():
-                continue
-            option_list.add_option(Option(label, id=provider.id))
-        if needle and self._custom_matches(needle):
-            option_list.add_option(Option(_CUSTOM_PROVIDER_LABEL, id="__custom__"))
-
     def _rebuild_provider_options(self, query: str) -> None:
         try:
-            option_list = self.query_one("#provider-list", OptionList)
+            option_list = self.query_one("#provider-list", PickerList)
         except Exception:  # noqa: BLE001 - stage left meanwhile
             return
-        option_list.clear_options()
-        self._add_provider_options(option_list, query)
-        self._highlight_provider_choice(option_list)
-        self._update_provider_status(option_list, query)
-
-    def _highlight_provider_choice(self, option_list: OptionList) -> None:
-        """Highlight the first available option, or None when empty."""
-        if not option_list.option_count:
-            option_list.highlighted = None
-            return
-        option_list.highlighted = 0
-
-    def _update_provider_status(self, option_list: OptionList, query: str) -> None:
-        try:
-            status = self.query_one("#provider-status", Static)
-        except Exception:  # noqa: BLE001 - stage not mounted
-            return
-        count = option_list.option_count
-        if count:
-            status.update(f"{count} options")
-        else:
-            status.update(
-                f"no provider matches {query.strip()!r} — clear filter to pick Custom endpoint"
-            )
+        needle = query.strip().casefold()
+        custom = PickerOption(_CUSTOM_PROVIDER_LABEL, id="__custom__")
+        options = [] if needle else [custom]
+        for provider in self._providers:
+            if needle in f"{provider.name} ({provider.id})".casefold():
+                options.append(
+                    PickerOption(provider.name, id=provider.id, details=((provider.id, 18),))
+                )
+        if needle and self._custom_matches(needle):
+            options.append(custom)
+        option_list.set_rows(
+            options, empty="No matching providers · Clear the filter for Custom endpoint"
+        )
 
     def _select_highlighted_provider(self) -> None:
         try:
@@ -467,7 +438,9 @@ class ProviderSetupFlow(Vertical):
         if self._provider is None:
             custom_id = draft.get("custom_id", "")
             protocol = draft.get("protocol", "openai")
-            body.mount(Static(f"Custom endpoint: {custom_id}", classes="stage-title"))
+            body.mount(
+                Static(f"Custom endpoint · {custom_id}", classes="stage-title", markup=False)
+            )
             body.mount(
                 Static(
                     f"Step 1/2 · Base URL · protocol: {protocol}",
@@ -480,7 +453,7 @@ class ProviderSetupFlow(Vertical):
             provider = self._provider
             body.mount(
                 Static(
-                    f"Provider: {provider.name} ({provider.id})",
+                    f"{provider.name} · {provider.id}",
                     classes="stage-title",
                     markup=False,
                 )
@@ -514,7 +487,9 @@ class ProviderSetupFlow(Vertical):
             custom_id = draft.get("custom_id", "")
             protocol = draft.get("protocol", "openai")
             base_url = draft.get("base_url", "")
-            body.mount(Static(f"Custom endpoint: {custom_id}", classes="stage-title", markup=False))
+            body.mount(
+                Static(f"Custom endpoint · {custom_id}", classes="stage-title", markup=False)
+            )
             key_hint = "API key"
         else:
             provider = self._provider
@@ -522,7 +497,7 @@ class ProviderSetupFlow(Vertical):
             base_url = draft.get("base_url") or provider.api_base
             body.mount(
                 Static(
-                    f"Provider: {provider.name} ({provider.id})",
+                    f"{provider.name} · {provider.id}",
                     classes="stage-title",
                     markup=False,
                 )
@@ -556,47 +531,36 @@ class ProviderSetupFlow(Vertical):
         if source == "catalog":
             body.mount(
                 Static(
-                    "Endpoint listing unavailable; showing catalog models.",
+                    "Endpoint listing unavailable · Showing catalog models",
                     classes="hint",
                 )
             )
-        option_list = OptionList(id="model-list")
-        self._model_labels = {}
-        for model in models:
-            label = model.id + ("  · thinking" if model.reasoning else "")
-            self._model_labels[model.id] = label
-            option_list.add_option(Option(label, id=model.id))
-        body.mount(option_list)
-        if option_list.option_count:
-            option_list.highlighted = 0
+        count = Static("", classes="hint", markup=False)
+        option_list = PickerList(id="model-list", counter=count, noun="models")
         body.mount(
-            Static(
-                "enter or click a model to save and start",
-                id="save-status",
-                classes="status",
-                markup=False,
-            )
+            option_list,
+            count,
+            Static("", id="save-status", classes="status", markup=False),
+        )
+        option_list.set_rows(
+            (
+                PickerOption(
+                    model.id, id=model.id,
+                    details=(
+                        ("Thinking" if model.reasoning else "", 8),
+                        (f"{model.context_window:,} ctx" if model.context_window else "", 13),
+                    ),
+                )
+                for model in models
+            ),
+            empty="No models available",
         )
         self.call_after_refresh(option_list.focus)
 
     def _choose_model(self, model_id: str) -> None:
         if self._saving or self._flow_finished:
             return
-        if self._saving:
-            return
         self._chosen_model = model_id
-        try:
-            option_list = self.query_one("#model-list", OptionList)
-            for index in range(option_list.option_count):
-                option = option_list.get_option_at_index(index)
-                if option.id is None:
-                    continue
-                label = self._model_labels.get(option.id, option.id)
-                option_list.replace_option_prompt(
-                    option.id, ("● " if option.id == model_id else "  ") + label
-                )
-        except Exception:  # noqa: BLE001 - stage not mounted yet
-            pass
         self._save()
 
     # ---- widget events ------------------------------------------------------
