@@ -2,8 +2,9 @@
 
 The conversation lives in the terminal scrollback now, so assertions read the
 session transcript (``app.transcript_text``, SGR stripped) instead of widget
-trees: a full scripted turn in order, the final-only / tool-detail toggles
-affecting later output only, command notes and errors, and the /clear divider.
+trees: a full scripted turn in order, the final-only / tool-detail switches
+(the status row reports them, the transcript does not), command notes and
+errors, and the /clear divider.
 """
 
 from __future__ import annotations
@@ -35,7 +36,10 @@ from snow_agent.core.agent_loop import (
     TurnFinished,
 )
 from snow_agent.core.agent_tools import FileChange
-from snow_agent.entrypoints.agent_tui.thinking_row import ThinkingRow
+
+#: Rows the page may fill on the 24-row test terminal: all but the input,
+#: status and context rows.
+_PAGE_ROWS = 24 - 3
 
 
 async def _submit(app: Any, pilot: Any, draft: str) -> None:
@@ -97,8 +101,8 @@ def test_scripted_turn_streams_transcript_in_order(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
-def test_thinking_stays_one_line_until_the_header_opens(tmp_path: Path) -> None:
-    """The segment stays one row in order; clicking the header opens and folds it."""
+def test_thinking_is_one_line_in_the_transcript_where_it_happened(tmp_path: Path) -> None:
+    """Without the page (headless runs) the segment is one line, in order."""
     first, second = make_entries(tmp_path)
     session = FakeTuiSession(
         first,
@@ -124,24 +128,449 @@ def test_thinking_stays_one_line_until_the_header_opens(tmp_path: Path) -> None:
             think_at = next(i for i, line in enumerate(lines) if line.startswith("▸ thinking"))
             done_at = next(i for i, line in enumerate(lines) if line == "Done.")
             assert user_at < think_at < done_at
-            row = app.query_one(ThinkingRow)
-            assert row.display is True
-            assert row.expanded is False
-            assert row.size.height == 1
-            await pilot.click(row)
+
+    asyncio.run(scenario())
+
+
+def test_ctrl_o_opens_the_thinking_rows_on_the_page_and_the_ones_to_come(
+    tmp_path: Path,
+) -> None:
+    """ctrl+o opens every thinking row on the page; later rows arrive opened.
+
+    The row is one line that follows the text as it arrives; opened it is the
+    header over the body and counts by that real height. One taller than the
+    page goes to the scrollback opened, so the page stays inside the terminal.
+    Earlier turns stay on the page while they fit, and the switch itself
+    prints nothing: the scrollback only ever receives conversation.
+    """
+    first, second = make_entries(tmp_path)
+    long_trace = "".join(f"reason {number}\n" for number in range(30))
+    session = FakeTuiSession(
+        first,
+        [
+            [
+                ThinkingDelta("alpha line\n"),
+                ThinkingDelta("beta line\n"),
+                TextDelta("Done.\n"),
+                TurnFinished("Done.\n", ()),
+            ],
+            [
+                ThinkingDelta(long_trace),
+                TextDelta("After.\n"),
+                TurnFinished("After.\n", ()),
+            ],
+            [
+                ThinkingDelta("gamma line\n"),
+                TextDelta("Last.\n"),
+                TurnFinished("Last.\n", ()),
+            ],
+        ],
+    )
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
-            assert row.expanded is True
-            opened = str(row.content)
-            assert "alpha line" in opened
-            assert "beta line" in opened
-            assert row.size.height > 1
-            await pilot.click(row, offset=(1, 1))
+            app._writer.visual_thinking = True
+            await _submit(app, pilot, "think")
+            page = app.query_one("#turn-tail")
+            # a block shows the rows its text prints: the blank that separates
+            # it from the block before is its first row
+            assert page_blocks(app) == [
+                "\n❯ think",
+                "▸ thinking  alpha line beta line",
+                "\nDone.",
+            ]
+            assert page.size.height == 5
+            banner = transcript_lines(app)
+
+            await pilot.press("ctrl+o")
             await pilot.pause()
-            assert row.expanded is True  # only the header line folds it
-            await pilot.click(row, offset=(1, 0))
+            assert page_blocks(app) == [
+                "\n❯ think",
+                "▾ thinking\nalpha line\nbeta line",
+                "\nDone.",
+            ]
+            assert page.size.height == 7
+            assert transcript_lines(app) == banner  # the switch printed nothing
+
+            # the next turn pushes the page over its budget: the opened row
+            # leaves where it happened, and the new trace, opened too, is
+            # taller than the page on its own
+            await _submit(app, pilot, "long trace")
             await pilot.pause()
-            assert row.expanded is False
-            assert row.size.height == 1
+            trace = [f"reason {number}" for number in range(30)]
+            left = ["❯ think", "▾ thinking", "alpha line", "beta line", "Done."]
+            assert transcript_lines(app)[-len(left + ["❯ long trace", "▾ thinking"] + trace) :] == (
+                left + ["❯ long trace", "▾ thinking"] + trace
+            )
+            assert page_blocks(app) == ["\nAfter."]
+            assert app.query_one("#turn-tail").size.height <= _PAGE_ROWS
+
+            # ctrl+o again folds the rows; the ones after it arrive folded too
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            await _submit(app, pilot, "last")
+            assert page_blocks(app) == [
+                "\nAfter.",
+                "\n❯ last",
+                "▸ thinking  gamma line",
+                "\nLast.",
+            ]
+            assert app.query_one("#turn-tail").size.height == 7
+
+            app._turn_tail.flush()  # what exit prints
+            assert transcript_lines(app)[-4:] == [
+                "After.",
+                "❯ last",
+                "▸ thinking  gamma line",
+                "Last.",
+            ]
+
+    asyncio.run(scenario())
+
+
+def test_ctrl_o_reopens_the_tool_rows_already_on_the_page(tmp_path: Path) -> None:
+    """ctrl+o is one switch for the page: a tool row shown before the press opens too.
+
+    Nothing reaches the scrollback when the switch flips. A row leaves in
+    whichever shape is showing when it goes.
+    """
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(
+        first,
+        [
+            [
+                ToolCallStarted(name="Glob", call_id="c1", arguments={"pattern": "*.md"}),
+                ToolCallFinished(
+                    name="Glob",
+                    call_id="c1",
+                    ok=True,
+                    result={"ok": True, "data": {"paths": ["a.md"]}},
+                ),
+                TextDelta("Done.\n"),
+                TurnFinished("Done.\n", ()),
+            ]
+        ],
+    )
+    app = make_app(tmp_path, {first.id: session}, first, second)
+    tool_opened = [
+        "→ Glob ok",
+        "  tool: Glob",
+        "  args: {",
+        '    "pattern": "*.md"',
+        "  }",
+        "  result: ok paths=1 first: a.md",
+    ]
+    closed = ["\n❯ find the notes", "\n→ Glob ok", "\nDone."]
+    opened = ["\n❯ find the notes", "\n" + "\n".join(tool_opened), "\nDone."]
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app._writer.visual_thinking = True
+            await _submit(app, pilot, "find the notes")
+            await pilot.pause()
+            assert page_blocks(app) == closed
+            banner = transcript_lines(app)
+
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            assert page_blocks(app) == opened
+            assert transcript_lines(app) == banner  # the switch printed nothing
+
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            assert page_blocks(app) == closed
+
+            # the shape showing when the row leaves is the shape that lands
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            app._turn_tail.flush()
+            assert transcript_lines(app)[-len(tool_opened) - 2 :] == (
+                ["❯ find the notes", *tool_opened, "Done."]
+            )
+
+    asyncio.run(scenario())
+
+
+def test_page_gives_up_its_oldest_rows_when_the_draft_grows(tmp_path: Path) -> None:
+    """A taller draft costs the page its oldest rows, never the status rows.
+
+    The page may fill every row the terminal leaves to it, less what whole
+    blocks leave unused: a block takes the rows its text prints, a blank
+    separator included. The input growing grows the screen, and the page hands
+    blocks to the scrollback until the live region fits the terminal again.
+    """
+    first, second = make_entries(tmp_path)
+    paragraphs = [f"Note {number} line." for number in range(30)]
+    answer = "\n\n".join(paragraphs) + "\n"
+    session = FakeTuiSession(first, [[TextDelta(answer), TurnFinished(answer, ())]])
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app._writer.visual_thinking = True
+            await _submit(app, pilot, "explain")
+            await pilot.pause()
+            tail = app.query_one("#turn-tail")
+            assert tail.size.height == _PAGE_ROWS - 1
+            before = transcript_lines(app)
+
+            app.query_one("#input", TextArea).text = "one\ntwo\nthree\nfour"
+            await pilot.pause()
+            await pilot.pause()
+            # three more draft rows: the oldest block, a blank and its line, moved out
+            assert app.query_one("#input", TextArea).size.height == 4
+            assert tail.size.height == _PAGE_ROWS - 3
+            gone = sum(line in paragraphs for line in before)
+            assert transcript_lines(app)[len(before) :] == paragraphs[gone : gone + 1]
+            assert page_blocks(app) == [f"\n{line}" for line in paragraphs[gone + 1 :]]
+
+    asyncio.run(scenario())
+
+
+def _refuse_reprints(tail: Any) -> None:
+    """Fail as soon as one block reaches the scrollback twice.
+
+    A trim that waited for the DOM reprinted its oldest block forever; a
+    later assertion on the transcript would never run, so the sink objects.
+    """
+    printed: list[str] = []
+    print_chunk = tail._printer
+
+    def printer(chunk: str) -> None:
+        assert chunk not in printed, "a block reached the scrollback twice"
+        printed.append(chunk)
+        print_chunk(chunk)
+
+    tail._printer = printer
+
+
+def _assert_once_in_order(lines: list[str], expected: list[str]) -> None:
+    assert [line for line in lines if line in expected] == expected
+
+
+def page_blocks(app: Any) -> list[str]:
+    """What the page shows right now: the lines of each block still on it."""
+    tail = app._turn_tail
+    width = tail._width()
+    return ["\n".join(block.lines(width)) for block in tail._blocks]
+
+
+def test_page_on_screen_is_the_page_held_within_one_pass(tmp_path: Path) -> None:
+    """Every block that leaves is printed after the page gave up its rows.
+
+    Textual measures a widget only once its own loop ran, which is never
+    inside the pass that streams a reply. A page relayouted against the
+    geometry from before that pass printed text above a region that did not
+    shrink by as many rows, and the scrollback kept the stale frames. Each
+    print here is checked against the laid-out page at that moment.
+    """
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(
+        first, [[TextDelta("First answer.\n"), TurnFinished("First answer.\n", ())]]
+    )
+    app = make_app(tmp_path, {first.id: session}, first, second)
+    rows = [f"Row {number} line." for number in range(40)]
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            await _submit(app, pilot, "explain")
+            app._writer.visual_thinking = True
+            tail = app._turn_tail
+            laid_out: list[int] = []
+            print_chunk = tail._printer
+
+            def printer(chunk: str) -> None:
+                laid_out.append(tail.size.height)
+                assert tail.size.height == tail._lines <= _PAGE_ROWS
+                print_chunk(chunk)
+
+            tail._printer = printer
+            app._writer.begin_turn("more")
+            # one pass: no await on the event queue between the blocks
+            for row in rows:
+                await app._writer.show_event(TextDelta(row + "\n\n"))
+            await pilot.pause()
+
+            moved = [line for line in transcript_lines(app) if line in rows]
+            assert moved == rows[: len(moved)]
+            # each row left exactly once, each print against the laid-out page
+            assert len(laid_out) == len(moved) + 1 > 1  # the user row left first
+            assert tail.size.height == tail._lines == _PAGE_ROWS - 1
+            assert page_blocks(app) == [f"\n{row}" for row in rows[len(moved) :]]
+
+    asyncio.run(scenario())
+
+
+def test_turn_taller_than_the_page_is_trimmed_as_its_blocks_arrive(tmp_path: Path) -> None:
+    """A turn taller than the terminal keeps only its newest lines on the page.
+
+    A real terminal keeps the turn on the page (``visual_thinking``) until it
+    outgrows the terminal, then hands the oldest blocks to the scrollback.
+    ``remove()`` only posts a message: a trim looping on ``children`` never
+    saw the block leave and reprinted it until the terminal flooded and the
+    page froze. Here the whole answer arrives in one pass.
+    """
+    first, second = make_entries(tmp_path)
+    paragraphs = [f"Paragraph {number} line." for number in range(40)]
+    answer = "\n\n".join(paragraphs) + "\n"
+    session = FakeTuiSession(
+        first,
+        [
+            [
+                ThinkingDelta("plan\n"),
+                TextDelta(answer),
+                TurnFinished(answer, ()),
+            ],
+            [TextDelta("Second answer.\n"), TurnFinished("Second answer.\n", ())],
+        ],
+    )
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app._writer.visual_thinking = True
+            _refuse_reprints(app._turn_tail)
+            await _submit(app, pilot, "explain")
+            await pilot.pause()
+
+            lines = transcript_lines(app)
+            moved = [line for line in lines if line in paragraphs]
+            # the oldest paragraphs left the page in order; the rest is held
+            assert moved == paragraphs[: len(moved)]
+            assert 0 < len(moved) < len(paragraphs)
+            assert lines.index("▸ thinking  plan") < lines.index(paragraphs[0])
+            # the held part fills the rows the terminal leaves to the page,
+            # less what whole blocks leave unused
+            assert app.query_one("#turn-tail").size.height == _PAGE_ROWS - 1
+            gone = len(moved)
+
+            # earlier turns stay on the page while they fit: the next one only
+            # pushes out as many of the oldest rows as its own rows need
+            await _submit(app, pilot, "thanks")
+            await pilot.pause()
+            lines = transcript_lines(app)
+            assert [line for line in lines if line in paragraphs] == paragraphs[: gone + 2]
+            assert page_blocks(app) == [f"\n{line}" for line in paragraphs[gone + 2 :]] + [
+                "\n❯ thanks",
+                "\nSecond answer.",
+            ]
+            assert app.query_one("#turn-tail").size.height == _PAGE_ROWS - 1
+
+    asyncio.run(scenario())
+
+
+def test_streamed_turn_moves_oldest_blocks_into_scrollback_once(tmp_path: Path) -> None:
+    """Blocks arriving one pass at a time leave the page exactly once each.
+
+    The same trim at the other pacing: every block has settled before the
+    next arrives, which is the state the real loop is in whenever the
+    network delays the next delta.
+    """
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(
+        first, [[TextDelta("First answer.\n"), TurnFinished("First answer.\n", ())]]
+    )
+    app = make_app(tmp_path, {first.id: session}, first, second)
+    rows = [f"Row {number} line." for number in range(40)]
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            await _submit(app, pilot, "explain")
+            app._writer.visual_thinking = True
+            _refuse_reprints(app._turn_tail)
+
+            # one block per pass, each settled before the next: the state the
+            # real loop is in whenever the network delays the next delta
+            app._writer.begin_turn("more")
+            await pilot.pause()
+            for row in rows:
+                await app._writer.show_event(TextDelta(row + "\n\n"))
+                await pilot.pause()
+                moved = [line for line in transcript_lines(app) if line in rows]
+                assert moved == rows[: len(moved)]
+                assert app.query_one("#turn-tail").size.height <= _PAGE_ROWS
+            await app._writer.show_event(TurnFinished("", ()))
+            assert 0 < len([line for line in transcript_lines(app) if line in rows]) < len(rows)
+
+            # what exit prints: the rest of the page, once each, in order
+            app._turn_tail.flush()
+            _assert_once_in_order(transcript_lines(app), rows)
+            assert page_blocks(app) == []
+
+    asyncio.run(scenario())
+
+
+def test_open_thinking_row_slides_inside_its_one_row(tmp_path: Path) -> None:
+    """Thinking longer than the row stays one row: the marquee slides under its header.
+
+    The page owns the timer now that the row is not a widget of its own. While
+    the text slides the page keeps its height: nothing below it moves.
+    """
+    first, second = make_entries(tmp_path)
+    trace = "".join(f"step {number:02d} " for number in range(12))
+    session = FakeTuiSession(first, [])
+    app = make_app(tmp_path, {first.id: session}, first, second)
+    header = "▸ thinking  "
+
+    async def scenario() -> None:
+        async with app.run_test(size=(40, 24)) as pilot:
+            await pilot.pause()
+            app._writer.visual_thinking = True
+            app._writer.begin_turn("think")
+            await app._writer.show_event(ThinkingDelta(trace))
+            await pilot.pause()
+            page = app.query_one("#turn-tail")
+            height = page.size.height
+            first = page_blocks(app)[-1]
+
+            await pilot.pause(0.3)
+            moved = page_blocks(app)[-1]
+            assert moved.startswith(header) and "\n" not in moved
+            assert moved != first
+            assert moved[len(header) :] in trace  # a stretch of the text, one row wide
+            assert page.size.height == height > 0
+
+    asyncio.run(scenario())
+
+
+def test_narrower_terminal_folds_the_page_and_keeps_it_inside(tmp_path: Path) -> None:
+    """A narrower terminal folds the rows held; the page gives up what no longer fits.
+
+    The writer wraps later text at the new width. Rows already on the page are
+    longer than the terminal now: each counts by the rows it occupies, so the
+    page still fits and the oldest blocks leave in order.
+    """
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(first, [])
+    app = make_app(tmp_path, {first.id: session}, first, second)
+    rows = [f"Row {number:02d} " + "x" * 62 for number in range(9)]
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app._writer.visual_thinking = True
+            app._writer.begin_turn("wide")
+            for row in rows:
+                await app._writer.show_event(TextDelta(row + "\n\n"))
+            await pilot.pause()
+            assert page_blocks(app) == ["\n❯ wide", *[f"\n{row}" for row in rows]]
+
+            await pilot.resize_terminal(40, 24)
+            await pilot.pause()
+            await pilot.pause()
+            tail = app.query_one("#turn-tail")
+            assert [line for line in transcript_lines(app) if line in rows] == rows[:2]
+            assert page_blocks(app) == [
+                f"\n{row[:40]}\n{row[40:]}" for row in rows[2:]
+            ]
+            assert tail.size.height == tail._lines == _PAGE_ROWS
 
     asyncio.run(scenario())
 
@@ -251,13 +680,12 @@ def test_final_only_and_tool_detail_apply_to_later_output_only(tmp_path: Path) -
             assert any("plan one" in line for line in lines)
             assert "→ Glob ok" in lines
 
-            # ctrl+t: final-only affects later turns; earlier output is immutable
+            # ctrl+t: final-only affects later turns; earlier output is immutable.
+            # The switch prints nothing: the status row alone reports it.
+            before = transcript_lines(app)
             await pilot.press("ctrl+t")
             await pilot.pause()
-            assert (
-                "final-only on: later turns print only answers, errors and changed files."
-                in transcript_lines(app)
-            )
+            assert transcript_lines(app) == before
             assert str(app.query_one("#status-model", Static).content) == (
                 "gpt-6-luna · final-only"
             )
@@ -271,15 +699,12 @@ def test_final_only_and_tool_detail_apply_to_later_output_only(tmp_path: Path) -
             # /view (the slash form) switches back
             await _submit(app, pilot, "/view")
             assert str(app.query_one("#status-model", Static).content) == "gpt-6-luna"
-            assert "final-only off." in transcript_lines(app)
 
-            # ctrl+o: tool detail affects later tool rows only
+            # ctrl+o: tool detail lands on the tool rows that follow
+            before = transcript_lines(app)
             await pilot.press("ctrl+o")
             await pilot.pause()
-            assert (
-                "tool detail on: tool rows print their arguments and result summary."
-                in transcript_lines(app)
-            )
+            assert transcript_lines(app) == before
             assert str(app.query_one("#status-model", Static).content) == (
                 "gpt-6-luna · tool-detail"
             )
@@ -290,10 +715,11 @@ def test_final_only_and_tool_detail_apply_to_later_output_only(tmp_path: Path) -
             assert '    "path": "a.md"' in lines  # args JSON, indented under the row
             assert "  result: ok path=a.md bytes=3" in lines
             assert sum(1 for line in lines if line.startswith("  tool:")) == 1
+            before = transcript_lines(app)
             await pilot.press("ctrl+o")
             await pilot.pause()
             assert str(app.query_one("#status-model", Static).content) == "gpt-6-luna"
-            assert "tool detail off." in transcript_lines(app)
+            assert transcript_lines(app) == before
 
     asyncio.run(scenario())
 

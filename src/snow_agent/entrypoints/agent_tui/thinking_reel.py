@@ -2,8 +2,8 @@
 
 Collapsed thinking occupies a single row. Text that still fits is shown as it
 arrives, left to right. Once it is wider than the row, the same text shifts
-left like a marquee so the newest cells stay in view. The header toggles an
-expanded reading of the original buffered text.
+left like a marquee so the newest cells stay in view. ctrl+o swaps the
+marquee for the original buffered text until it is pressed again.
 """
 
 from __future__ import annotations
@@ -155,7 +155,7 @@ class ThinkingReel:
     ``push`` records text. While the flattened line fits in the row it is
     shown in full. ``tick`` slides the window left only after the line is
     wider than that row. ``expanded`` replaces the marquee with the original
-    buffered text until toggled off.
+    buffered text until it is folded back.
     """
 
     def __init__(self) -> None:
@@ -166,11 +166,6 @@ class ThinkingReel:
 
     def reset(self) -> None:
         self.__init__()
-
-    def toggle(self) -> None:
-        if not self.text.strip():
-            return
-        self.expanded = not self.expanded
 
     def push(self, delta: str) -> None:
         """Append one thinking chunk. Newlines stay in the buffer, not the row."""

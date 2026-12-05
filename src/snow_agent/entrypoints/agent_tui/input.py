@@ -27,6 +27,7 @@ class ChatInputActions(Protocol):
     def open_key_help(self) -> None: ...
     def toggle_tool_detail(self) -> None: ...
     def toggle_final_only(self) -> None: ...
+    def fit_page(self) -> None: ...
     def execute_command(self, text: str) -> None: ...
     def submit_message(self, text: str) -> None: ...
     def submit_steer(self, text: str) -> None: ...
@@ -73,6 +74,10 @@ class ChatInput(TextArea):
         self._hist_draft = ""
         self._last_kill: str = ""
         self._height_lines: int = 0  # forces the first height write
+
+    def on_resize(self, event: Any) -> None:
+        # A taller draft costs the page rows above it.
+        self._actions.fit_page()
 
     def on_mount(self) -> None:
         self._refresh_height()
@@ -369,6 +374,7 @@ class ChatInput(TextArea):
             menu.mount(row)
         menu.display = True
         self.menu_open = True
+        self._actions.fit_page()
         if selected_row is not None:
             selected_row.scroll_visible(animate=False)
 
@@ -380,6 +386,7 @@ class ChatInput(TextArea):
         menu = self._menu
         menu.remove_children()
         menu.display = False
+        self._actions.fit_page()
 
     def _menu_move(self, delta: int) -> None:
         if not self._matches:

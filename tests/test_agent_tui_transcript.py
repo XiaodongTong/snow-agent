@@ -206,6 +206,37 @@ def test_thinking_dropped_when_final_only() -> None:
     assert rec.chunks == []
 
 
+def test_tool_row_reaches_the_page_hook_in_both_shapes() -> None:
+    """With a page hooked, a finished tool call is handed over, not printed.
+
+    The hook gets the row alone and the row with its detail. The writer keeps
+    its bookkeeping as if the row alone was written, so the next block is
+    separated by one blank line, as it is after a printed tool row.
+    """
+    seen: list[tuple[str, str]] = []
+    writer, rec = make_writer(width=40)
+    writer.on_tool_row = lambda closed, opened: seen.append((closed, opened))
+    feed(writer, ToolCallStarted(name="Glob", call_id="c1", arguments={"pattern": "*.md"}))
+    feed(
+        writer,
+        ToolCallFinished(
+            name="Glob",
+            call_id="c1",
+            ok=True,
+            result={"ok": True, "data": {"paths": ["a.md"]}},
+        ),
+    )
+    assert seen == [
+        (
+            "→ Glob ok\n",
+            "→ Glob ok\n  tool: Glob\n  args: {\n"
+            '    "pattern": "*.md"\n  }\n  result: ok paths=1 first: a.md\n',
+        )
+    ]
+    feed(writer, TextDelta("Done.\n"), TurnFinished("Done.\n", ()))
+    assert rec.lines == ["", "Done."]
+
+
 # ---- answer units -----------------------------------------------------------------
 
 

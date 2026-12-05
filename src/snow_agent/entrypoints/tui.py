@@ -150,10 +150,11 @@ def launch(
             default_model_id=config.default_id,
         )
         # Inline mode: the transcript prints into the terminal's normal buffer
-        # (native scrollback). Button-click reporting is on so a thinking
-        # header can be clicked; motion tracking stays off.
+        # (native scrollback) and only a small live region belongs to the app.
+        # Mouse tracking stays off so the wheel scrolls the terminal itself
+        # and drags keep selecting text.
         try:
-            app.run(inline=True, mouse=True)
+            app.run(inline=True, mouse=False)
             code = getattr(app, "return_code", 0)
             return code if isinstance(code, int) else 0
         finally:

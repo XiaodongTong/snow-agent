@@ -106,6 +106,9 @@ class LocalEndpoints:
         self.chat_requests: list[dict] = []
         #: seconds to sleep before the first streamed chat chunk
         self.first_token_delay = 0.0
+        #: seconds to pause after every streamed chat chunk, so the events
+        #: reach the TUI one event-loop pass apart like on a slow network
+        self.chunk_pause = 0.0
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -156,6 +159,9 @@ class LocalEndpoints:
                 try:
                     for payload in outer.chat_stream_chunks(body):
                         chunk(payload)
+                        if outer.chunk_pause > 0:
+                            self.wfile.flush()
+                            time.sleep(outer.chunk_pause)
                     self.wfile.write(b"0\r\n\r\n")
                 except (BrokenPipeError, ConnectionResetError):
                     return  # the client cancelled mid-stream

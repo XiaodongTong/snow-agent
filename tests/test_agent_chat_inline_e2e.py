@@ -64,12 +64,14 @@ _EXIT_TAIL_SEQUENCES = (
 )
 
 #: Sequences the inline stream must never emit: no alternate screen, no
-#: motion mouse tracking, no Kitty REPORT_ALL_KEYS push, no full-screen
-#: clear or cursor home. Button-click reporting (?1000 / ?1006) is allowed
-#: so a thinking header can be clicked.
+#: mouse reporting of any kind (clicks included: while it is on the terminal
+#: stops selecting text and scrolling its scrollback), no Kitty
+#: REPORT_ALL_KEYS push, no full-screen clear or cursor home.
 _FORBIDDEN_SEQUENCES = (
     b"\x1b[?1049h",
     b"\x1b[?1049l",
+    b"\x1b[?1000h",
+    b"\x1b[?1006h",
     b"\x1b[?1002h",
     b"\x1b[?1003h",
     b"\x1b[?1015h",
@@ -78,9 +80,16 @@ _FORBIDDEN_SEQUENCES = (
     b"\x1b[H",
 )
 
-_TOOL_DETAIL_NOTE = "tool detail on: tool rows print their arguments and result summary."
-_FINAL_ONLY_NOTE = "final-only on: later turns print only answers, errors and changed files."
-_FINAL_ONLY_OFF_NOTE = "final-only off."
+#: Status-row badges of the two view switches (the hint row spells the keys
+#: differently: ``ctrl+t final-only`` has no middle dot).
+_TOOL_DETAIL_BADGE = "· tool-detail"
+_FINAL_ONLY_BADGE = "· final-only"
+#: The opened thinking row and the opened tool row as the region renders them:
+#: one source line per row (rows are padded to the terminal width).
+_OPENED_ROW_RE = re.compile(
+    r"▾ thinking *\n *thinking line one\. *\n *thinking line two\."
+)
+_OPENED_TOOL_RE = re.compile(r"→ Write ok *\n *tool: Write")
 _CLEAR_DIVIDER = "── conversation cleared · model context reset"
 _EXIT_PROMPT = "再按一次 Ctrl+C 退出"
 _MODEL_PICKER_TITLE = "Select model"
@@ -304,13 +313,15 @@ def test_inline_streamed_turn_order_tool_call_and_files_note(tmp_path: Path) -> 
         endpoints.stop()
 
 
-def test_inline_toggle_notes_clear_divider_and_model_popup(tmp_path: Path) -> None:
-    """ctrl+o / ctrl+t notes, the /clear divider and the inline model popup.
+def test_inline_view_switches_clear_divider_and_model_popup(tmp_path: Path) -> None:
+    """Silent view switches, the /clear divider and the inline model popup.
 
-    Every note and the divider print into the scrollback followed by a
-    re-rendered base region frame; /model replaces the region rows with the
-    bounded 13-row picker (never a screen takeover), and escape shrinks the
-    region back to the base rows without any further picker frame.
+    ctrl+o and ctrl+t add nothing to the scrollback: only the status row's
+    badge changes, in a re-rendered region frame. The /clear divider prints
+    into the scrollback followed by a base region frame; /model replaces the
+    region rows with the bounded 13-row picker (never a screen takeover), and
+    escape shrinks the region back to the base rows without any further
+    picker frame.
     """
     endpoints = LocalEndpoints()
     config_dir = tmp_path / "config"
@@ -320,16 +331,22 @@ def test_inline_toggle_notes_clear_divider_and_model_popup(tmp_path: Path) -> No
     try:
         cli.wait_for("ready")
 
-        # ctrl+o posts its note, then the region re-renders below it
+        # ctrl+o: the badge shows up in the next region frame
+        idle = len(_plain(cli))
         _press(cli, _CTRL_O)
-        note_position = _wait_plain(cli, _TOOL_DETAIL_NOTE).find(_TOOL_DETAIL_NOTE)
-        _wait_plain_after(cli, _CONTEXT_HINTS, note_position)
+        _wait_plain_after(cli, _TOOL_DETAIL_BADGE, idle)
 
-        # ctrl+t posts the final-only note; a second ctrl+t turns it off again
+        # ctrl+t adds its badge; a second ctrl+t drops it again
         _press(cli, _CTRL_T)
-        _wait_plain(cli, _FINAL_ONLY_NOTE)
+        _wait_plain_after(cli, _FINAL_ONLY_BADGE, idle)
+        idle = len(_plain(cli))
         _press(cli, _CTRL_T)
-        _wait_plain(cli, _FINAL_ONLY_OFF_NOTE)
+        _wait_plain_after(cli, _CONTEXT_HINTS, idle)  # a frame rendered after it
+        later = _plain(cli)[idle:]
+        assert _FINAL_ONLY_BADGE not in later, "final-only stayed on after ctrl+t"
+        assert _TOOL_DETAIL_BADGE in later, "ctrl+t must leave tool detail on"
+        for note in ("tool detail on", "tool detail off", "final-only on", "final-only off"):
+            assert note not in _plain(cli), f"{note!r} reached the scrollback"
 
         # /clear prints the divider line, followed by a re-rendered region
         _submit(cli, "/clear")
@@ -419,7 +436,9 @@ _DUMMY_CMDS = (
 )
 _DUMMY_NEEDLES = ("inline-e2e-dummy-one", "inline-e2e-dummy-two", "inline-e2e-dummy-3")
 _PROMPT = "e2e-prompt$"
-_TURN_COUNT = 9
+#: Two rows per turn on the 28-row pane's page (25 rows): this many turns
+#: push the first ones into the scrollback.
+_TURN_COUNT = 16
 
 
 def _tmux(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -471,7 +490,7 @@ def test_tmux_scrollback_shares_terminal_history(tmp_path: Path) -> None:
     """The core requirement, inside a real terminal emulator.
 
     Shell lines printed before the chat stay above the banner; after enough
-    turns to exceed one screen, the first turn is recoverable only from the
+    turns to fill the page, the oldest ones are recoverable only from the
     terminal's own scrollback; the live region keeps the last rows while the
     app runs; and after /exit the shell prompt follows the last transcript
     line with the region erased. The server socket is private and killed in
@@ -525,10 +544,12 @@ def test_tmux_scrollback_shares_terminal_history(tmp_path: Path) -> None:
             _tmux_key("Enter")
             _tmux_wait_pane(f"echo: {message} (done)", history=500, timeout=20)
 
-        # the first turn scrolled off the visible pane but stays in scrollback
+        # the first turn left the full page but stays in the scrollback
         visible = _tmux_capture()
         full = _tmux_capture(history=2000)
-        assert "snow turn 1 please" not in visible, "the first turn is stuck on the visible pane"
+        assert "snow turn 1 please" not in visible, "the first turn is stuck on the page"
+        assert "snow turn 2 please" not in visible, "the second turn is stuck on the page"
+        assert f"snow turn {_TURN_COUNT} please" in visible, "the newest turn left the page"
         assert "snow turn 1 please" in full
         assert "echo: snow turn 1 please (done)" in full
         for needle in _DUMMY_NEEDLES:
@@ -557,4 +578,151 @@ def test_tmux_scrollback_shares_terminal_history(tmp_path: Path) -> None:
         subprocess.run(
             ["tmux", "-L", _TMUX_SERVER, "kill-server"], capture_output=True, timeout=30
         )
+        endpoints.stop()
+
+
+def _long_turn_lines(turn: int) -> list[str]:
+    #: zero-padded, so no line is a prefix of another one
+    return [f"long turn {turn} line {number:02d}" for number in range(60)]
+
+
+class _LongTurnEndpoints(LocalEndpoints):
+    """Every turn answers with more lines than the terminal is tall.
+
+    The first answer arrives as one chunk, the second one row at a time
+    with a pause after every chunk: the two pacings a trim has to survive.
+    The second answer's rows come without a blank line, so each one evicts a
+    two-row block of the first: the region shrinks, the terminal scrolls its
+    last transcript row away, and the region ends up pinned to the first row.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.chunk_pause = 0.01
+
+    def chat_stream_chunks(self, body: dict) -> list[str]:
+        turn = len(self.chat_requests)
+        lines = _long_turn_lines(turn)
+        if turn == 1:
+            lines = ["\n\n".join(lines) + "\n"]
+        else:
+            lines = [line + "\n" for line in lines]
+        return (
+            [_sse_delta({"content": text}) for text in lines]
+            + [_sse_delta({}, finish_reason="stop"), "data: [DONE]\n\n"]
+        )
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not on PATH")
+def test_tmux_turn_taller_than_the_terminal_lands_once_and_the_chat_goes_on(tmp_path: Path) -> None:
+    """One turn taller than the terminal, inside a real terminal emulator.
+
+    The blocks that outgrow the page move into the terminal's scrollback
+    once each and in order, also once the region covers every row of the
+    terminal (a print from its first row must not clear the screen: tmux
+    keeps a cleared screen in the scrollback, live rows and all); the turn
+    ends, the live region keeps the last rows and the next turn still runs.
+    The trim used to reprint its oldest block forever here: the page froze
+    and the terminal flooded.
+    """
+    endpoints = _LongTurnEndpoints()
+    _tmux("kill-server", check=False)
+    try:
+        _tmux(
+            "new-session",
+            "-d",
+            "-x",
+            "110",
+            "-y",
+            "28",
+            "-s",
+            "inline",
+            f"exec env PS1='{_PROMPT}' /bin/sh -i",
+        )
+        config_dir = tmp_path / "config"
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        _chat_env(config_dir, endpoints)  # writes models.yaml + key file only
+        launch = (
+            "env -u http_proxy -u https_proxy -u all_proxy"
+            f" SNOW_AGENT_CONFIG_DIR={config_dir} NO_PROXY=127.0.0.1,localhost"
+            f" {sys.executable} -m snow_agent agent chat"
+        )
+        _tmux_type(f"cd {workspace} && {launch}", pause=0.5)
+        _tmux_key("Enter", pause=1.0)
+        _tmux_wait_pane("ready")
+
+        for turn in (1, 2):
+            _tmux_type("a long answer please")
+            _tmux_key("Enter")
+            last = f"long turn {turn} line 59"
+            _tmux_wait_pane(last, history=2000, timeout=20)
+
+            # the oldest lines are in the scrollback, the newest on the page:
+            # every line of the answer is on the terminal exactly once, in order
+            full = _tmux_capture(history=2000)
+            lines = _long_turn_lines(turn)
+            positions = []
+            for line in lines:
+                count = full.count(line)
+                assert count == 1, f"{line!r} is on the terminal {count} times"
+                positions.append(full.find(line))
+            assert positions == sorted(positions), "the answer lines are out of order"
+            assert full.find("❯ a long answer please") < positions[0]
+
+            # the turn ended and the live region still owns the last rows
+            visible = _visible_lines(_tmux_capture())
+            assert visible[-2].strip().startswith("ready"), f"turn {turn} never ended"
+            assert visible[-1].startswith("cwd "), f"context row not last: {visible[-3:]!r}"
+
+        _tmux_type("/exit")
+        _tmux_key("Enter")
+        _tmux_wait_pane(_PROMPT, timeout=15)
+    finally:
+        subprocess.run(
+            ["tmux", "-L", _TMUX_SERVER, "kill-server"], capture_output=True, timeout=30
+        )
+        endpoints.stop()
+
+
+def test_inline_ctrl_o_opens_the_rows_a_turn_left_on_the_page(tmp_path: Path) -> None:
+    """ctrl+o opens the thinking row and the tool row the finished turn left on the page.
+
+    Until then the thinking row is the one-line summary and the tool row its
+    single line, both shown before the press. The region then renders them
+    opened: the thinking header with the whole text, one source line per row,
+    and the tool row with its detail. The next press folds both again.
+    """
+    endpoints = ScriptedTurnEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
+    try:
+        cli.wait_for("ready")
+        _submit(cli, _TURN_MESSAGE)
+        files_at = _wait_plain(cli, "files: answer.md").find("files: answer.md")
+        _wait_plain_after(cli, "ready", files_at)  # the turn ended
+        assert "▾ thinking" not in _plain(cli)  # never rendered opened
+
+        settled = len(_plain(cli))
+        _press(cli, _CTRL_O)
+        deadline = time.monotonic() + 15.0
+        while True:
+            assert time.monotonic() < deadline, "the opened rows never rendered"
+            later = _plain(cli)[settled:]
+            if _OPENED_ROW_RE.search(later) and _OPENED_TOOL_RE.search(later):
+                break
+            time.sleep(0.1)
+        assert _TOOL_DETAIL_BADGE in later
+
+        settled = len(_plain(cli))
+        _press(cli, _CTRL_O)
+        _wait_plain_after(cli, _CONTEXT_HINTS, settled)  # a frame rendered after it
+        later = _plain(cli)[settled:]
+        assert "▾ thinking" not in later and "tool: Write" not in later
+        assert _TOOL_DETAIL_BADGE not in later
+        _assert_no_screen_takeover(cli.raw_output())
+    finally:
+        cli.close()
         endpoints.stop()

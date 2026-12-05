@@ -321,27 +321,16 @@ class EofAwareLinuxInlineDriver(_DeadTerminalQuiet, LinuxInlineDriver):
     and focus events and never enters the alternate screen; this subclass
     only redirects the output stream to ``sys.__stdout__`` (the transcript
     and the live region must share one stream) and swaps in the shared
-    EOF-exiting, IME-aware input loop. When mouse reporting is on, only
-    button clicks are enabled (so a thinking header can be clicked). Motion
-    tracking stays off.
+    EOF-exiting, IME-aware input loop. Mouse support is never enabled:
+    the wheel keeps scrolling the terminal's own scrollback.
     """
 
     def __init__(self, app: Any, *, debug: bool = False, mouse: bool = True, size=None) -> None:
-        super().__init__(app, debug=debug, mouse=mouse, size=size)
+        # Mouse reporting stays off whatever the caller asks. While it is on,
+        # the terminal hands drags and the wheel to the app, so selecting and
+        # copying text and scrolling the scrollback all stop working.
+        super().__init__(app, debug=debug, mouse=False, size=size)
         self._file = sys.__stdout__
 
     def run_input_thread(self) -> None:
         _run_eof_aware_input_thread(self, track_cursor_origin=True)
-
-    def _enable_mouse_support(self) -> None:
-        """Button clicks only. No any-event tracking, so motion is not captured."""
-        if not self._mouse:
-            return
-        self.write("\x1b[?1000h\x1b[?1006h")
-        self.flush()
-
-    def _disable_mouse_support(self) -> None:
-        if not self._mouse:
-            return
-        self.write("\x1b[?1000l\x1b[?1006l")
-        self.flush()

@@ -132,7 +132,7 @@ def _key_help_lines() -> list[str]:
         "  esc             close menu/modal, or refocus input",
         "  ctrl+d          delete right; quit when idle & empty",
         "  ctrl+r          search session input history",
-        "  ctrl+o          tool detail on later tool rows",
+        "  ctrl+o          tool detail: tool and thinking rows on screen open",
         "  ctrl+t          final-only output (also /view)",
         "  up / down       recall pending or drafts (cursor first)",
         "  pgup/dn, ^end   move the draft cursor (history scrolls in the terminal)",
