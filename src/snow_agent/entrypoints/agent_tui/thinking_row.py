@@ -1,9 +1,8 @@
-"""Live-region thinking row: one scrolling line, click the header to open it.
+"""One thinking segment on the page: a single line until its header is clicked.
 
-The inline chat does not track the mouse, so the same toggle is ``ctrl+e``.
-A click on the header still toggles when a click event is delivered. While
-the row is collapsed the whole line is that header; once open, only the top
-line folds it again. Printed scrollback is not rewritten.
+Click the collapsed row to open the full text. Click the header again to
+fold it. The row stays where the segment happened; it is not a bottom dock
+and it is not a key binding.
 """
 
 from __future__ import annotations
@@ -12,13 +11,13 @@ from typing import Any
 
 from textual.widgets import Static
 
-from .thinking_reel import ThinkingReel
+from .thinking_reel import ThinkingReel, thinking_commit_lines
 
 _TICK_SECONDS = 0.04
 
 
 class ThinkingRow(Static):
-    """Collapsed by default. Hidden until the current turn has thinking text."""
+    """Collapsed by default. Stays mounted after the segment closes."""
 
     DEFAULT_CSS = """
     ThinkingRow {
@@ -29,7 +28,7 @@ class ThinkingRow(Static):
     """
 
     def __init__(self) -> None:
-        super().__init__("", id="thinking-row", markup=False)
+        super().__init__("", markup=False)
         self._reel = ThinkingReel()
         self._timer: Any = None
 
@@ -41,39 +40,56 @@ class ThinkingRow(Static):
     def animating(self) -> bool:
         return self._reel.is_animating(self._body_width())
 
-    def handle(self, kind: str, text: str) -> None:
-        """Transcript listener: ``delta`` appends text, ``clear`` drops the row."""
-        if kind == "clear":
+    def handle(self, kind: str, text: str) -> bool:
+        """``delta`` appends. ``close`` settles the row and reports if it is open."""
+        if kind == "drop":
             self._reel.reset()
             self._stop_timer()
             self.update("")
             self.display = False
-            return
-        if kind != "delta":
-            return
-        self._reel.push(text)
-        if not self._reel.expanded:
-            self._reel.tick(self._body_width())
-        self.display = True
+            return False
+        if kind != "delta" and kind != "close":
+            return False
+        if kind == "delta":
+            self._reel.push(text)
+            if not self._reel.expanded:
+                self._reel.tick(self._body_width())
+            self.display = True
+            self._sync()
+            self._ensure_timer()
+            return False
+        expanded = self._reel.expanded and bool(self._reel.text.strip())
+        self._stop_timer()
+        self._reel.settle(self._body_width())
+        self.display = bool(self._reel.text.strip())
         self._sync()
-        self._ensure_timer()
+        return expanded
+
+    def plain_commit(self, width: int) -> str:
+        """The scrollback text for this segment, collapsed or opened as shown."""
+        lines = thinking_commit_lines(
+            self._reel.text, max(1, width), expanded=self._reel.expanded
+        )
+        if not lines:
+            return ""
+        return "\n".join(lines) + "\n"
 
     def toggle(self) -> None:
-        """Expand the buffered text, or collapse back to the one scrolling row."""
-        self._reel.toggle()
+        """Open the full text, or fold it back to the one line."""
         if not self._reel.text.strip():
             return
+        self._reel.toggle()
         self.display = True
         if not self._reel.expanded:
-            self._reel.tick(self._body_width())
+            self._reel.settle(self._body_width())
         self._sync()
         if self.animating:
             self._ensure_timer()
-        elif self._reel.expanded:
+        else:
             self._stop_timer()
 
     def on_click(self, event: Any) -> None:
-        """The header toggles. On an open block that is the first line only."""
+        """Collapsed: the whole row opens. Open: only the header line folds it."""
         if not self._reel.expanded or getattr(event, "y", 0) == 0:
             self.toggle()
         event.stop()
