@@ -61,7 +61,7 @@ class TurnTail(VerticalGroup):
     def handle_thinking(self, kind: str, text: str) -> bool:
         """Route one thinking notice to the segment it belongs to."""
         if kind == "clear":
-            self._flush_held()
+            self.flush()
             self._open = None
             return False
         if kind == "drop":
@@ -101,7 +101,7 @@ class TurnTail(VerticalGroup):
             return
         self.mount(_Held(plain, chunk if chunk.endswith("\n") else chunk + "\n"))
 
-    def _flush_held(self) -> None:
+    def flush(self) -> None:
         """Print the turn into the scrollback and drop the widgets."""
         if not self._holding():
             self._open = None
