@@ -13,6 +13,7 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
+import pytest
 from textual.widgets import Static, TextArea
 
 from _agent_tui_harness import (
@@ -37,10 +38,11 @@ from snow_agent.core.agent_loop import (
     TurnFinished,
 )
 from snow_agent.core.agent_tools import FileChange
+from snow_agent.entrypoints.agent_tui.status import SPINNER_FRAMES
 
-#: Rows the page may fill on the 24-row test terminal: all but the input,
-#: status and context rows.
-_PAGE_ROWS = 24 - 3
+#: Rows the page may fill on the 24-row test terminal: all but composer (three
+#: rows), activity and context.
+_PAGE_ROWS = 24 - 5
 
 
 async def _submit(app: Any, pilot: Any, draft: str) -> None:
@@ -340,6 +342,84 @@ def test_page_gives_up_its_oldest_rows_when_the_draft_grows(tmp_path: Path) -> N
     asyncio.run(scenario())
 
 
+def test_live_activity_and_previews_stay_with_the_composer(tmp_path: Path) -> None:
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(first, [])
+    app = make_app(tmp_path, {first.id: session}, first, second)
+    generate, run_tool, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    reply = "\n".join(f"Output line {index}." for index in range(14)) + "\n"
+
+    async def scripted_turn(_draft: str, _api_key: str) -> Any:
+        yield ThinkingDelta("a plan")
+        await generate.wait()
+        yield TextDelta(reply)
+        await run_tool.wait()
+        yield ToolCallStarted(name="Read", call_id="read")
+        await finish.wait()
+        yield ToolCallFinished(name="Read", call_id="read", ok=True)
+        yield TurnFinished(reply, ())
+
+    session.run_turn = scripted_turn
+
+    async def scenario() -> None:
+        async with app.run_test(size=(68, 24)) as pilot:
+            app._writer.visual_thinking = True
+            box = app.query_one("#input", TextArea)
+            page = app.query_one("#turn-tail")
+            composer = app.query_one("#composer")
+            status = app.query_one("#status", Static)
+            queue = app.query_one("#queue-view", Static)
+            menu = app.query_one("#command-menu", Static)
+            box.text = "work"
+            await pilot.press("enter")
+            await wait_until(lambda: app.turn_running and "thinking…" in str(status.content), pilot)
+            frame = str(status.content)[0]
+            assert frame in SPINNER_FRAMES
+            await wait_until(lambda: str(status.content)[0] != frame, pilot)
+
+            generate.set()
+            await wait_until(lambda: "generating…" in str(status.content) and page.size.height > 12, pilot)
+            assert str(status.content)[0] in SPINNER_FRAMES
+            box.text = "/"
+            await pilot.pause()
+            assert page.region.bottom <= menu.region.y
+            assert menu.region.bottom == composer.region.y
+            assert app.cursor_position == box.cursor_screen_offset
+            await pilot.press("escape")
+
+            run_tool.set()
+            await wait_until(lambda: "tool: Read…" in str(status.content), pilot)
+            await wait_until(lambda: "0:01 · " in str(status.content), pilot)
+            box.text = "steer item"
+            await pilot.press("enter")
+            box.text = "queue item"
+            await pilot.press("ctrl+n")
+            await pilot.pause()
+            assert "steer [1] steer item" in str(queue.content)
+            assert "queue [1] queue item" in str(queue.content)
+            assert page.region.bottom == queue.region.y
+            assert queue.region.bottom == composer.region.y
+            box.text = "/"
+            await pilot.pause()
+            assert queue.region.bottom == menu.region.y
+            assert menu.region.bottom == composer.region.y
+            assert app.screen.region.height <= 24
+
+            # Remove the follow-ups before releasing the running turn.
+            await pilot.press("escape")
+            box.text = ""
+            await pilot.press("up")
+            box.text = ""
+            await pilot.press("up")
+            box.text = ""
+            finish.set()
+            await wait_until(lambda: not app.turn_running, pilot)
+            assert str(status.content) == "ready · ? help"
+            assert app._activity_timer is None
+
+    asyncio.run(scenario())
+
+
 def _refuse_reprints(tail: Any) -> None:
     """Fail as soon as one block reaches the scrollback twice.
 
@@ -594,7 +674,7 @@ def test_narrower_terminal_folds_the_page_and_keeps_it_inside(tmp_path: Path) ->
     first, second = make_entries(tmp_path)
     session = FakeTuiSession(first, [])
     app = make_app(tmp_path, {first.id: session}, first, second)
-    rows = [f"Row {number:02d} " + "x" * 62 for number in range(9)]
+    rows = [f"Row {number:02d} " + "x" * 62 for number in range(8)]
 
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
@@ -614,7 +694,7 @@ def test_narrower_terminal_folds_the_page_and_keeps_it_inside(tmp_path: Path) ->
             assert page_blocks(app) == [
                 f"\n{row[:40]}\n{row[40:]}" for row in rows[2:]
             ]
-            assert tail.size.height == tail._lines == _PAGE_ROWS
+            assert tail.size.height == tail._lines == _PAGE_ROWS - 1
 
     asyncio.run(scenario())
 
@@ -958,10 +1038,14 @@ def test_inbox_logs_never_carry_steer_text(tmp_path: Path) -> None:
     assert "SECRET-STEER-CONTENT" not in log_text
 
 
-def test_live_page_preserves_colors_blank_lines_and_native_background(tmp_path: Path) -> None:
+def test_live_page_preserves_colors_blank_lines_and_native_background(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Blocks still on the live page keep full colors, syntax highlighting,
     italic thinking and blank separators, and match scrollback on commit."""
     from rich.color import ColorType
+
+    monkeypatch.delenv("NO_COLOR", raising=False)
     from rich.text import Text
 
     first, second = make_entries(tmp_path)

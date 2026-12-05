@@ -37,6 +37,12 @@ from snow_agent.entrypoints.agent_tui.transcript import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _color_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep ANSI assertions independent of the parent terminal's settings."""
+    monkeypatch.delenv("NO_COLOR", raising=False)
+
+
 class Recorder:
     """Emit callable that asserts the whole-lines-only chunk contract."""
 
@@ -83,7 +89,7 @@ def strip_sgr(text: str) -> str:
 
 def run_scenario(writer: TranscriptWriter) -> None:
     """One representative transcript: banner, turn, tools, answer, outcome."""
-    writer.banner("snow-agent 0.2.18 · test", "/ws")
+    writer.banner("snow-agent 0.2.18", "test")
     writer.begin_turn("fix the bug")
     feed(writer, ThinkingDelta("plan\n"))
     feed(
@@ -104,8 +110,10 @@ def run_scenario(writer: TranscriptWriter) -> None:
 
 def test_banner_is_one_chunk_without_leading_blank() -> None:
     writer, rec = make_writer(width=40)
-    writer.banner("snow-agent 0.2.18 · gpt-6", "/ws")
-    assert rec.chunks == ["snow-agent 0.2.18 · gpt-6\ncwd /ws\n"]
+    writer.banner("snow-agent 0.2.18", "gpt-6 · provider")
+    assert rec.chunks == [
+        "snow-agent 0.2.18 ────────────────\n  gpt-6 · provider\n  / commands · ? help\n"
+    ]
 
 
 def test_user_block_wraps_and_indents_multiline() -> None:
@@ -134,7 +142,7 @@ def test_user_block_wraps_cjk_by_cell_width() -> None:
 
 def test_blank_line_policy_between_block_kinds() -> None:
     writer, rec = make_writer(width=40)
-    writer.banner("t", "/w")
+    writer.banner("t", "model")
     writer.begin_turn("hello")
     feed(writer, ThinkingDelta("plan\n"))
     feed(writer, TextDelta("answer\n"))
@@ -145,8 +153,9 @@ def test_blank_line_policy_between_block_kinds() -> None:
     )
     feed(writer, TextDelta("more\n"), TurnFinished("more\n", ()))
     assert rec.lines == [
-        "t",
-        "cwd /w",
+        "t ────────────────",
+        "  model",
+        "  / commands · ? help",
         "",
         "❯ hello",
         "",
@@ -158,7 +167,7 @@ def test_blank_line_policy_between_block_kinds() -> None:
         "",
         "more",
     ]
-    assert rec.text.startswith("t\n")
+    assert not rec.text.startswith("\n")
     assert "\n\n\n" not in rec.text
 
 
@@ -219,7 +228,7 @@ def test_visual_thinking_row_separates_like_a_composed_block() -> None:
     # nothing written yet: the first block never opens with a blank
     assert writer.thinking_lead_blank() is False
 
-    writer.banner("snow-agent · test", "/ws")
+    writer.banner("snow-agent", "test")
     writer.begin_turn("task")
     feed(writer, ThinkingDelta("more\n"))
     # after the user block: separated like the thinking block would have been

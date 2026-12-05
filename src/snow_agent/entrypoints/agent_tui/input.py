@@ -4,15 +4,17 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
+from rich.text import Text
 from textual.binding import Binding
-from textual.containers import VerticalScroll
 from textual.widgets import Static, TextArea
 
 from .commands import CHAT_COMMANDS
+from .palette import SNOW_COLORS
 
 #: Input height range in display rows: compact when empty, capped growth.
 _INPUT_MIN_HEIGHT = 1
 _INPUT_MAX_HEIGHT = 8
+_MENU_ROWS = 5
 
 
 class ChatInputActions(Protocol):
@@ -61,14 +63,15 @@ class ChatInput(TextArea):
         Binding("alt+f", "cursor_word_right", show=False),
     ]
 
-    def __init__(self, actions: ChatInputActions, menu: VerticalScroll, **kwargs: Any) -> None:
-        kwargs.setdefault("placeholder", "Message Snow… (/ commands, ? help)")
+    def __init__(self, actions: ChatInputActions, menu: Static, **kwargs: Any) -> None:
+        kwargs.setdefault("placeholder", "Message Snow…")
         super().__init__("", **kwargs)
         self._actions = actions
         self._menu = menu
         self.menu_open = False
         self._matches: list[dict[str, str]] = []
         self._menu_index = 0
+        self._menu_start = 0
         self.draft_history: list[str] = []
         self._hist_pos: int | None = None
         self._hist_draft = ""
@@ -76,8 +79,8 @@ class ChatInput(TextArea):
         self._height_lines: int = 0  # forces the first height write
 
     def on_resize(self, event: Any) -> None:
-        # A taller draft costs the page rows above it.
-        self._actions.fit_page()
+        # TextArea rewraps during resize. Measure the new document after layout.
+        self.call_after_refresh(self._refresh_height)
 
     def on_mount(self) -> None:
         self._refresh_height()
@@ -113,6 +116,7 @@ class ChatInput(TextArea):
         if lines != self._height_lines:
             self._height_lines = lines
             self.styles.height = lines
+            self._actions.fit_page()
 
     # ---- editing helpers ---------------------------------------------------
 
@@ -360,31 +364,39 @@ class ChatInput(TextArea):
 
     def _render_menu(self) -> None:
         menu = self._menu
-        menu.remove_children()
-        selected_row: Static | None = None
-        for index, cmd in enumerate(self._matches):
-            row = Static(
-                f"{cmd['usage']:<16}  {cmd['description']}",
-                classes="cmd",
-                markup=False,
-            )
-            if index == self._menu_index:
-                row.add_class("cmd-sel")
-                selected_row = row
-            menu.mount(row)
+        count = len(self._matches)
+        clipped = count > _MENU_ROWS
+        visible = _MENU_ROWS - 1 if clipped else count
+        start = min(self._menu_start, self._menu_index, count - visible)
+        start = max(start, self._menu_index - visible + 1)
+        self._menu_start = start
+        end = start + visible
+        command_width = max(len(cmd["usage"]) for cmd in CHAT_COMMANDS)
+        content = Text()
+        for index in range(start, end):
+            if index > start:
+                content.append("\n")
+            cmd = self._matches[index]
+            selected = index == self._menu_index
+            color = SNOW_COLORS["accent"] if selected else SNOW_COLORS["tool"]
+            content.append("› " if selected else "  ", style=color)
+            content.append(f"{cmd['usage']:<{command_width}}  ", style=color)
+            content.append(cmd["description"], style=SNOW_COLORS["note"])
+        if clipped:
+            content.append(f"\n  {start + 1}–{end} of {count}", style=SNOW_COLORS["note"])
+        menu.update(content)
+        menu.styles.height = visible + int(clipped)
         menu.display = True
         self.menu_open = True
         self._actions.fit_page()
-        if selected_row is not None:
-            selected_row.scroll_visible(animate=False)
 
     def close_menu(self) -> None:
         if not self.menu_open:
             return
         self.menu_open = False
         self._menu_index = 0
+        self._menu_start = 0
         menu = self._menu
-        menu.remove_children()
         menu.display = False
         self._actions.fit_page()
 

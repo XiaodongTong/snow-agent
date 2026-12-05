@@ -38,6 +38,7 @@ from snow_agent.core.agent_goal import GoalBudget, GoalCriteria, GoalSnapshot
 from snow_agent.core.agent_loop import TurnCancelled, TurnFinished
 from snow_agent.core.agent_tools import FileChange
 from snow_agent.entrypoints.agent_tui.goal_commands import goal_status_view
+from snow_agent.entrypoints.agent_tui.status import SPINNER_FRAMES
 
 ACHIEVED_REPLY = json.dumps(
     {"verdict": "achieved", "summary": "goal met", "gaps": [], "evidence": ["a.md"]}
@@ -172,6 +173,7 @@ def test_goal_steering_while_running_and_recall(tmp_path: Path,entries) -> None:
             await type_text(pilot, "also add tests")
             await pilot.press("enter")
             await wait_until(lambda: "steering [1]" in queue_text(app), pilot)
+            assert app.query_one("#queue-view").region.bottom == app.query_one("#composer").region.y
             # Up recalls the pending steering back into the draft for editing.
             await pilot.press("up")
             assert app.query_one("#input", TextArea).text == "also add tests"
@@ -252,7 +254,9 @@ def test_goal_ctrl_c_during_check_pauses_and_resume_reruns_verification(
                 pilot,
             )
             pid = int((workspace / "check.pid").read_text())
-            assert status_text(app) == "goal 1/8 · verifying (check 1/1) · ctrl+c pause"
+            assert "goal 1/8 · verifying (check 1/1) · ctrl+c pause" in status_text(app)
+            assert status_text(app)[0] in SPINNER_FRAMES
+            await wait_until(lambda: "0:01 · goal" in status_text(app), pilot)
             await pilot.press("ctrl+c")
             await wait_goal_status(app, pilot, "paused")
             snapshot = app._chat.goal_snapshot
@@ -261,6 +265,9 @@ def test_goal_ctrl_c_during_check_pauses_and_resume_reruns_verification(
             assert "goal paused (user_interrupted)" in transcript(app)
             _wait_pid_gone(pid)  # the interrupted check left nothing behind
             await pilot.press("escape")
+            paused = status_text(app)
+            assert "/goal resume" in paused and paused[0] not in SPINNER_FRAMES
+            assert app._activity_timer is None
             # Nothing else happened while paused: the resume only re-verifies.
             (workspace / "pass").write_text("ok\n", encoding="utf-8")
             await submit_and_wait_idle(app, pilot, "/goal resume")
@@ -530,7 +537,7 @@ def _status_view(status: str, *, width: int, verify_phase: Any = None) -> str:
         turn_running=status in ("working", "verifying"),
         goal_check_progress=(1, 2),
         current_tool=None,
-        first_token_seen=False,
+        streaming_text=False,
     )
     return goal_status_view(chat, width=width)[0]
 
@@ -569,18 +576,16 @@ def test_goal_status_view_keeps_key_hints_when_narrow() -> None:
 
 
 def test_goal_status_row_adapts_to_narrow_terminal(tmp_path: Path,entries) -> None:
-    """With little room left of the model badge the paused row drops its reason
-    and the clear hint but keeps the /goal resume pointer."""
+    """The narrow paused row drops its reason and clear hint and keeps /goal resume."""
 
     async def scenario() -> None:
         first, second = entries
         worker = FakeTuiSession(first, [[WaitCancel(), TurnCancelled(files=())]])
         app = make_app(tmp_path, {"gpt-6-luna": worker}, first, second)
-        # 45 columns minus the 10 of the model id leave 35 for the status.
         async with app.run_test(size=(45, 24)) as pilot:
             await start_goal(app, pilot, "/goal narrow terminal")
             await wait_until(lambda: app.turn_running, pilot)
-            assert status_text(app) == "goal 1/8 · working · ctrl+c pause"
+            assert status_text(app).endswith("goal 1/8 · working · ctrl+c pause")
             await pilot.press("ctrl+c")
             await wait_goal_status(app, pilot, "paused")
             await pilot.press("escape")

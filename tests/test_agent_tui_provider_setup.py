@@ -761,8 +761,8 @@ def test_connect_wizard_adds_second_provider_refreshes_picker_and_switch_keeps_c
 
             # /connect is a menu candidate and opens the wizard as a modal
             await type_text(pilot, "/co")
-            menu = app.query_one("#command-menu")
-            menu_text = "\n".join(str(child.content) for child in menu.children)
+            menu = app.query_one("#command-menu", Static)
+            menu_text = str(menu.content)
             assert "/connect" in menu_text
             await type_text(pilot, "nnect")
             await pilot.press("enter")

@@ -321,9 +321,7 @@ def test_search_command_is_in_the_menu_and_the_help(tmp_path: Path) -> None:
             app._input.text = "/sea"
             await pilot.pause()
             assert app._input.menu_open
-            menu_text = "\n".join(
-                str(widget.content) for widget in app.query("#command-menu .cmd")
-            )
+            menu_text = str(app.query_one("#command-menu", Static).content)
             assert "/search" in menu_text and "add / default / remove" in menu_text
             await pilot.press("tab")
             await pilot.pause()

@@ -43,9 +43,6 @@ from .palette import MARKDOWN_THEME, TranscriptPalette
 from .thinking_reel import render_thinking_rich_lines, thinking_commit_lines
 from .tool_render import (
     DURATION_DISPLAY_MIN_MS,
-    TOOL_DETAIL_DISPLAY_BYTES,
-    TOOL_RESULT_DISPLAY_BYTES,
-    clip_utf8 as _clip_utf8,
     is_tool_failure,
     render_goal_check_cancelled,
     render_goal_check_finished,
@@ -56,6 +53,11 @@ from .tool_render import (
     render_tool_cancelled,
     render_tool_finished,
     render_tool_running,
+)
+from .tool_render import TOOL_DETAIL_DISPLAY_BYTES as TOOL_DETAIL_DISPLAY_BYTES
+from .tool_render import TOOL_RESULT_DISPLAY_BYTES as TOOL_RESULT_DISPLAY_BYTES
+from .tool_render import (
+    clip_utf8 as _clip_utf8,
 )
 
 #: Rolling context cap (in lines) kept for Pygments multi-line highlighting
@@ -150,9 +152,21 @@ class TranscriptWriter:
 
     # ---- public API ----------------------------------------------------------
 
-    def banner(self, title: str, workspace: str) -> None:
-        """Open the transcript with the title line and the workspace line."""
-        self._block("banner", [(title, "banner"), (f"cwd {workspace}", "banner")])
+    def banner(self, title: str, model: str) -> None:
+        """Print the product title, model information and entry points."""
+        width = max(1, self.width)
+        indent = min(2, width - 1)
+        accent = self._style("user_prefix")
+        header = []
+        for line in self._wrap(title, width):
+            row = Text(line, style=accent or "")
+            remaining = width - row.cell_len - 1
+            if remaining > 0:
+                row.append(" " + "─" * min(16, remaining), style=self._style("divider") or "")
+            header.append((row, ""))
+        details = [(row, "banner") for row in self._hang(model, indent, " " * indent)]
+        hints = [(row, "note") for row in self._hang("/ commands · ? help", indent, " " * indent)]
+        self._block("banner", [*header, *details, *hints])
 
     def divider(self, text: str) -> None:
         """One ``── text ───…`` rule line; overlong text wraps like a note."""

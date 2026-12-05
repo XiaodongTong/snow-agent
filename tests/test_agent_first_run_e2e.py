@@ -471,12 +471,11 @@ def test_first_run_wizard_saves_config_and_enters_chat(tmp_path: Path) -> None:
         time.sleep(0.4)
         _press(cli, _ENTER)
 
-        # After save the CLI reloads the config and starts the chat screen with
-        # the resolved absolute workspace path continuously visible.
+        # The saved model opens the banner, and the workspace is in the context row.
         cli.wait_for("zhipu/glm-e2e-a")
-        cli.wait_for("cwd ")
+        cli.wait_for("ready · ? help")
+        cli.wait_for("/workspace")
         assert "palette" not in cli.screen_text()
-        assert str(workspace.resolve()) in "".join(cli.screen_text().splitlines())
     finally:
         cli.close()
         endpoints.stop()
@@ -841,8 +840,7 @@ def test_bare_launch_in_git_subdir_and_explicit_cwd_display_actual_workspace(
     repo = tmp_path / "repo"
     subdir = repo / "packages" / "nested-subdir"
     subdir.mkdir(parents=True)
-    # Minimal .git marker so subdir is inside a Git repository
-    (repo / ".git").mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "work", str(repo)], check=True)
 
     other_dir = tmp_path / "explicit-target"
     other_dir.mkdir()
@@ -860,9 +858,7 @@ def test_bare_launch_in_git_subdir_and_explicit_cwd_display_actual_workspace(
     )
     try:
         cli_bare.wait_for("e2e-chat-model")
-        cli_bare.wait_for("nested-subdir")
-        unwrapped = "".join(cli_bare.screen_text().splitlines())
-        assert str(subdir.resolve()) in unwrapped
+        cli_bare.wait_for("/nested-subdir (work)")
     finally:
         cli_bare.close()
 
@@ -874,8 +870,7 @@ def test_bare_launch_in_git_subdir_and_explicit_cwd_display_actual_workspace(
     )
     try:
         cli_explicit.wait_for("e2e-chat-model")
-        cli_explicit.wait_for("explicit-target")
-        unwrapped_explicit = "".join(cli_explicit.screen_text().splitlines())
-        assert str(other_dir.resolve()) in unwrapped_explicit
+        cli_explicit.wait_for("/explicit-target")
+        assert "(work)" not in cli_explicit.screen_text()
     finally:
         cli_explicit.close()
