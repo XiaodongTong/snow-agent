@@ -8,6 +8,7 @@ from snow_agent.entrypoints.agent_tui.thinking_reel import (
     ThinkingReel,
     clip_cells,
     summary_line,
+    thinking_commit_lines,
 )
 
 
@@ -101,6 +102,15 @@ def test_expand_shows_the_buffer_and_collapse_returns_to_one_row() -> None:
     assert not reel.expanded
     assert reel.view_line(40) == "alpha beta"
     assert "\n" not in reel.collapsed_text(40)
+
+
+def test_commit_line_is_labeled_and_expanded_keeps_every_line() -> None:
+    assert thinking_commit_lines("step one\nstep two\n", 40, expanded=False) == [
+        "▸ thinking  step two"
+    ]
+    opened = thinking_commit_lines("alpha\nbeta\n", 40, expanded=True)
+    assert opened[0] == "▾ thinking"
+    assert opened[1:] == ["alpha", "beta"]
 
 
 def test_summary_line_is_the_last_line_clipped_to_width() -> None:

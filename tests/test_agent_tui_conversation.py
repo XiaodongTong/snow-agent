@@ -81,7 +81,8 @@ def test_scripted_turn_streams_transcript_in_order(tmp_path: Path) -> None:
             body = lines[user_index:]
             # order: user block, thinking, interim text, tool row, answer+code, files
             assert body[0] == "❯ find the notes"
-            assert body[1] == "[plan the search] then read"
+            assert body[1] == "▸ thinking  [plan the search] then read"
+            assert "then read" in body[1]
             assert body[2] == "Checking the notes first."
             assert body[3] == "→ Glob ok"
             # the fenced code renders as a block (rich gives it a 1-space pad)
@@ -97,7 +98,7 @@ def test_scripted_turn_streams_transcript_in_order(tmp_path: Path) -> None:
 
 
 def test_thinking_stays_one_line_until_the_header_opens(tmp_path: Path) -> None:
-    """Scrollback keeps the last line; the header click and ctrl+e show the rest."""
+    """The segment stays one row in order; clicking the header opens and folds it."""
     first, second = make_entries(tmp_path)
     session = FakeTuiSession(
         first,
@@ -117,9 +118,13 @@ def test_thinking_stays_one_line_until_the_header_opens(tmp_path: Path) -> None:
             await pilot.pause()
             await _submit(app, pilot, "think")
             lines = transcript_lines(app)
-            assert "beta line" in lines
+            assert any(line.startswith("▸ thinking") and "beta line" in line for line in lines)
             assert "alpha line" not in lines
-            row = app.query_one("#thinking-row", ThinkingRow)
+            user_at = next(i for i, line in enumerate(lines) if line == "❯ think")
+            think_at = next(i for i, line in enumerate(lines) if line.startswith("▸ thinking"))
+            done_at = next(i for i, line in enumerate(lines) if line == "Done.")
+            assert user_at < think_at < done_at
+            row = app.query_one(ThinkingRow)
             assert row.display is True
             assert row.expanded is False
             assert row.size.height == 1
@@ -137,12 +142,6 @@ def test_thinking_stays_one_line_until_the_header_opens(tmp_path: Path) -> None:
             await pilot.pause()
             assert row.expanded is False
             assert row.size.height == 1
-            await pilot.press("ctrl+e")
-            await pilot.pause()
-            assert row.expanded is True
-            await pilot.press("ctrl+e")
-            await pilot.pause()
-            assert row.expanded is False
 
     asyncio.run(scenario())
 
@@ -249,7 +248,7 @@ def test_final_only_and_tool_detail_apply_to_later_output_only(tmp_path: Path) -
             await pilot.pause()
             await _submit(app, pilot, "one")
             lines = transcript_lines(app)
-            assert "plan one" in lines
+            assert any("plan one" in line for line in lines)
             assert "→ Glob ok" in lines
 
             # ctrl+t: final-only affects later turns; earlier output is immutable
