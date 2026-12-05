@@ -29,6 +29,8 @@ from .model_messages import neutral_tool_results as neutral_tool_results
 from .model_messages import neutral_user_message as neutral_user_message
 from .model_messages import normalize_neutral_message as normalize_neutral_message
 from .model_openai import OpenAIModelAdapter as OpenAIModelAdapter
+from .model_openai_responses import OpenAIResponsesModelAdapter as OpenAIResponsesModelAdapter
+from .model_openai_responses import uses_responses_api as uses_responses_api
 from .model_thinking import load_thinking_mappings as load_thinking_mappings
 from .model_thinking import translate_thinking_params as translate_thinking_params
 from .model_transport import _anthropic_base_url as _anthropic_base_url
@@ -39,8 +41,15 @@ _UNKNOWN_PROTOCOL_MESSAGE = (
 
 
 def build_adapter(entry: ModelEntry) -> ModelAdapter:
-    """Build the protocol adapter for ``entry``; unknown protocols fail."""
+    """Build the protocol adapter for ``entry``; unknown protocols fail.
+
+    An ``openai`` entry pointing at a bundled endpoint served through the
+    Responses API gets the Responses adapter; every other ``openai`` entry
+    stays on Chat Completions.
+    """
     if entry.protocol == "openai":
+        if uses_responses_api(entry):
+            return OpenAIResponsesModelAdapter(entry)
         return OpenAIModelAdapter(entry)
     if entry.protocol == "anthropic":
         return AnthropicModelAdapter(entry)

@@ -31,6 +31,7 @@ __all__ = [
     "empty_usage_dict",
     "estimate_history_tokens",
     "extract_anthropic_usage",
+    "extract_openai_responses_usage",
     "extract_openai_usage",
     "format_run_usage_line",
     "format_status_usage",
@@ -109,6 +110,38 @@ def extract_openai_usage(raw: Any) -> TokenUsage | None:
         total_tokens=total,
         cached_input_tokens=cached,
         cache_creation_input_tokens=cache_create,
+        reasoning_tokens=reasoning,
+        provider_reported=True,
+    )
+
+
+def extract_openai_responses_usage(raw: Any) -> TokenUsage | None:
+    """Normalize one OpenAI Responses ``usage`` payload.
+
+    ``input_tokens`` already includes cached reads and ``output_tokens``
+    already includes reasoning tokens; the detail objects carry those
+    breakdowns.
+    """
+    if raw is None:
+        return None
+    prompt = _clean_int(_attr_or_key(raw, "input_tokens"))
+    completion = _clean_int(_attr_or_key(raw, "output_tokens"))
+    if prompt is None and completion is None:
+        return None
+    cached = _clean_int(
+        _attr_or_key(_attr_or_key(raw, "input_tokens_details"), "cached_tokens")
+    )
+    reasoning = _clean_int(
+        _attr_or_key(_attr_or_key(raw, "output_tokens_details"), "reasoning_tokens")
+    )
+    total = _clean_int(_attr_or_key(raw, "total_tokens"))
+    if total is None:
+        total = _total_of(prompt, completion)
+    return TokenUsage(
+        input_tokens=prompt,
+        output_tokens=completion,
+        total_tokens=total,
+        cached_input_tokens=cached,
         reasoning_tokens=reasoning,
         provider_reported=True,
     )
