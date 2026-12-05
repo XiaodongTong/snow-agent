@@ -43,6 +43,11 @@ from .provider_setup import (
     _default_model_lister,
     _default_provider_saver,
 )
+from .palette import (
+    SNOW_INLINE_THEME_NAME,
+    build_textual_inline_theme,
+    default_transcript_palette,
+)
 from .search_setup import (
     SearchKeyScreen,
     _default_search_adder,
@@ -60,7 +65,7 @@ from .session_picker import (
 )
 from .setup_hosts import ProviderSetupScreen
 from .terminal import EofAwareLinuxInlineDriver
-from .transcript import TranscriptPalette, TranscriptWriter
+from .transcript import TranscriptWriter
 from .turn_tail import TurnTail
 
 #: The context row's fixed key hints (right side).
@@ -107,6 +112,7 @@ class AgentTuiApp(App[None]):
     CSS = """
     Screen {
         height: auto;
+        background: ansi_default;
         &:inline {
             border-top: none;
             border-bottom: none;
@@ -116,12 +122,14 @@ class AgentTuiApp(App[None]):
         height: auto;
         max-height: 4;
         color: $secondary;
+        background: transparent;
         display: none;
     }
     #command-menu {
         height: auto;
         max-height: 5;
-        background: $panel;
+        background: transparent;
+        border-left: thick $text-muted;
         padding: 0 1;
         overflow-y: auto;
         scrollbar-size: 0 0;
@@ -131,17 +139,21 @@ class AgentTuiApp(App[None]):
         color: $text-muted;
     }
     #command-menu .cmd-sel {
-        background: $accent 30%;
-        color: $text;
+        background: transparent;
+        color: $accent;
+        text-style: bold;
     }
     #input {
         height: auto;
         min-height: 1;
         max-height: 8;
         border: none;
-        border-left: thick $accent 60%;
-        background: $panel;
+        border-left: thick $accent;
+        background: transparent;
         padding: 0 1;
+    }
+    #input .text-area--cursor-line {
+        background: transparent;
     }
     #status-row {
         height: 1;
@@ -222,6 +234,8 @@ class AgentTuiApp(App[None]):
         search_remover: Callable[[str], dict[str, Any]] = _default_search_remover,
     ) -> None:
         super().__init__()
+        self.register_theme(build_textual_inline_theme())
+        self.theme = SNOW_INLINE_THEME_NAME
         self._entries = tuple(entries)
         self._tools = tools
         resolved_root = getattr(tools, "root", None)
@@ -492,21 +506,9 @@ class AgentTuiApp(App[None]):
             return Style(dim=True) if dim else None
         return Style(color=rich_color, dim=dim)
 
-    def _transcript_palette(self) -> TranscriptPalette:
-        """Map the running theme's colors onto transcript block styles."""
-        muted = self._theme_style("foreground", dim=True)
-        return TranscriptPalette(
-            user=self._theme_style("accent"),
-            steer=self._theme_style("accent"),
-            banner=muted,
-            thinking=muted,
-            detail=muted,
-            divider=muted,
-            tool=self._theme_style("secondary"),
-            note=self._theme_style("success"),
-            files=self._theme_style("success"),
-            error=self._theme_style("error"),
-        )
+    def _transcript_palette(self) -> Any:
+        """Restrained, terminal-native transcript palette."""
+        return default_transcript_palette()
 
     # ---- status rows ----------------------------------------------------------
 
@@ -610,11 +612,11 @@ class AgentTuiApp(App[None]):
         steering = goal_steering_lines(self._chat)
         if steering is not None:
             content = Text()
-            accent = self._theme_style("accent")
+            steer_style = self._theme_style("warning")
             for index, line in enumerate(steering):
                 if index:
                     content.append("\n")
-                content.append(line, style=accent)
+                content.append(line, style=steer_style)
             view.update(content)
             view.display = True
             return
@@ -624,7 +626,7 @@ class AgentTuiApp(App[None]):
             view.display = False
             return
         steers = len(self.pending_steers)
-        accent = self._theme_style("accent")
+        steer_style = self._theme_style("warning")
         secondary = self._theme_style("secondary")
         content = Text()
         for index, item in enumerate(items[:3]):
@@ -634,7 +636,7 @@ class AgentTuiApp(App[None]):
                 # Steers inject at the next safe step boundary of the
                 # running turn; the label text keeps them identifiable
                 # even without color.
-                content.append(f"steer [{index + 1}] ", style=accent)
+                content.append(f"steer [{index + 1}] ", style=steer_style)
             else:
                 content.append(
                     f"queue [{index - steers + 1}] ", style=secondary

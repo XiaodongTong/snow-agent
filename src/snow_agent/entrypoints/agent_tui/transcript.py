@@ -21,7 +21,6 @@ from typing import Any
 
 from rich.cells import cell_len
 from rich.console import Console
-from rich.markdown import Markdown
 from rich.style import Style
 from rich.text import Text
 
@@ -39,7 +38,9 @@ from ...core.agent_loop import (
     TurnFinished,
     UsageUpdated,
 )
-from .thinking_reel import thinking_commit_lines
+from .markdown_render import SnowMarkdown, format_code_lines, highlight_code_lines
+from .palette import MARKDOWN_THEME, TranscriptPalette
+from .thinking_reel import render_thinking_rich_lines, thinking_commit_lines
 
 #: Fixed UTF-8 byte caps for one tool call's displayed arguments / result in
 #: the detail block; larger payloads are clipped with a marker.
@@ -52,14 +53,16 @@ _TRUNCATED_MARKER = " …[truncated]"
 #: Tool result keys rendered as a compact summary line (in this order).
 _RESULT_SUMMARY_KEYS = ("path", "change", "exit_code", "bytes", "start_line")
 
-#: A streamed run without a newline may grow to this many characters before
-#: its completed wrapped rows are emitted, so long unbroken text (no spaces,
-#: e.g. CJK reasoning) never stays invisible.
-_STREAM_THRESHOLD_CHARS = 600
+#: Rolling context cap (in lines) kept for Pygments multi-line highlighting
+#: while streaming a very long fenced code block incrementally.
+_FENCE_CONTEXT_MAX = 200
 
-#: Buffered content lines of one open fence before the buffer is emitted as a
-#: closed block; the remainder reopens with the same fence marker and info.
-_FENCE_SPLIT_LINES = 40
+#: Block-level Markdown prefixes that should wait for a newline rather than
+#: splitting mid-line at the low streaming threshold.
+_BLOCK_PREFIX_RE = re.compile(r"^\s*(?:#|[-*+]\s|\d+[.)]\s|>|\||`{3}|~{3})")
+
+#: CJK clause/sentence punctuation preferred when splitting unspaced paragraphs.
+_CJK_BREAK_PUNCT = frozenset("。！？；，、：）」』】")
 
 #: Replay caps for a resumed session's per-turn reply preview: long Markdown
 #: answers must never flood the scrollback on resume.
@@ -71,6 +74,17 @@ _TABLE_LINE_RE = re.compile(r"\s*\|")
 #: SGR runs and OSC-8 hyperlink wrappers; only used to detect blank lines in
 #: styled Markdown output, never emitted by this module itself.
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m|\x1b\]8;;[^\x1b]*(?:\x1b\\|\x07)")
+
+
+@dataclass
+class _FenceState:
+    """State of an open fenced code block streamed incrementally."""
+
+    marker: str
+    info: str
+    lines: list[str]
+    emitted: int = 0
+    header_emitted: bool = False
 
 
 def _clip_utf8(text: str, budget: int) -> str:
@@ -185,23 +199,6 @@ def _tool_detail_text(entry: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-@dataclass
-class TranscriptPalette:
-    """Optional rich styles per block kind; ``None`` fields render plain."""
-
-    banner: Style | None = None
-    user: Style | None = None
-    steer: Style | None = None
-    thinking: Style | None = None
-    text: Style | None = None
-    tool: Style | None = None
-    detail: Style | None = None
-    note: Style | None = None
-    error: Style | None = None
-    files: Style | None = None
-    divider: Style | None = None
-
-
 class TranscriptWriter:
     """Renders turn events into newline-terminated chunks via ``emit``.
 
@@ -245,7 +242,7 @@ class TranscriptWriter:
         self._thinking_lead = False
         self._held: str | None = None  # last answer line, awaiting its context
         self._line = ""  # answer text after the last newline
-        self._fence: tuple[str, str, list[str]] | None = None
+        self._fence: _FenceState | None = None
         self._table: list[str] | None = None
         self._blank_pending = False  # collapsed blank line before the next unit
         self._text_emitted = False  # any answer content printed in this block
@@ -305,7 +302,7 @@ class TranscriptWriter:
         for turn in list(turns)[-max_recent:]:
             self._block(
                 "user",
-                [(f"❯ {getattr(turn, 'user_preview', '')}", "user")],
+                self._user_entries(str(getattr(turn, "user_preview", "") or "")),
                 force_blank=True,
             )
             entries: list[tuple[str, str]] = []
@@ -340,9 +337,7 @@ class TranscriptWriter:
         """Start a user turn: flush leftovers, then print the ``❯ `` block."""
         self.finish_turn()
         self._reset_turn()
-        self._block(
-            "user", [(row, "user") for row in self._hang(text, 2, "❯ ")], force_blank=True
-        )
+        self._block("user", self._user_entries(text), force_blank=True)
 
     async def show_event(self, event: TurnEvent) -> None:
         """Present one loop event; sync work behind the session's await."""
@@ -444,7 +439,9 @@ class TranscriptWriter:
         if outcome.passed:
             if self.final_only:
                 return
-            entries = [(f"→ check [{index}/{total}] ok ({seconds:.1f}s): {command}", "tool")]
+            entries: list[tuple[str | Text, str]] = [
+                self._check_row_entry(index, total, f"ok ({seconds:.1f}s): {command}", passed=True)
+            ]
             kind = "tool"
         else:
             entries = [
@@ -478,11 +475,11 @@ class TranscriptWriter:
     def goal_review_verdict(self, round_no: int, verdict: ReviewVerdict) -> None:
         """The compact review verdict; printed in every output mode."""
         if verdict.verdict == "achieved":
-            key = "note"
+            key = "success"
         elif verdict.verdict == "blocked":
             key = "error"
         else:
-            key = "detail"
+            key = "warning"
         entries = [(f"review [{verdict.verdict}]: {verdict.summary}", key)]
         for gap in verdict.gaps[:5]:
             entries.append((f"  gap: {gap}", key))
@@ -503,7 +500,7 @@ class TranscriptWriter:
         )
         reason = snapshot.stop_reason
         if status == "achieved":
-            row, key = "goal achieved - all criteria passed.", "note"
+            row, key = "goal achieved - all criteria passed.", "success"
         elif status == "paused":
             hints = {
                 "max_rounds_reached": "extend with /goal resume --max-rounds N",
@@ -518,7 +515,7 @@ class TranscriptWriter:
             row = (
                 f"goal paused ({reason}); {hints.get(reason, '/goal resume continues')}."
             )
-            key = "note"
+            key = "warning"
         else:
             row = f"goal failed ({reason}); /goal clear removes it."
             key = "error"
@@ -529,7 +526,7 @@ class TranscriptWriter:
     def _block(
         self,
         kind: str,
-        entries: list[tuple[str, str]],
+        entries: list[tuple[str | Text, str]],
         *,
         force_blank: bool = False,
         suppress_blank: bool = False,
@@ -540,7 +537,8 @@ class TranscriptWriter:
         via ``force_blank`` (user turns) and ``suppress_blank`` (files after
         the answer). Blank lines never double up and never open the
         transcript. Markdown lines arrive pre-styled with an empty key and are
-        written verbatim. Returns whether anything was emitted.
+        written verbatim; Rich ``Text`` entries preserve multi-span styles.
+        Returns whether anything was emitted.
         """
         chunk = self._compose(
             kind, entries, force_blank=force_blank, suppress_blank=suppress_blank
@@ -554,34 +552,49 @@ class TranscriptWriter:
     def _compose(
         self,
         kind: str,
-        entries: list[tuple[str, str]],
+        entries: list[tuple[str | Text, str]],
         *,
         force_blank: bool = False,
         suppress_blank: bool = False,
     ) -> str:
         """The chunk ``_block`` would emit for ``entries``; nothing is written."""
         want_blank = (force_blank or kind != self._last_kind) and not suppress_blank
-        out: list[tuple[str, str]] = []
+        out: list[tuple[str | Text, str]] = []
         if want_blank and self._emitted and not self._at_blank:
             out.append(("", ""))
-        for text, key in entries:
-            if text.strip() == "":
+        for item, key in entries:
+            plain = item.plain if isinstance(item, Text) else item
+            if plain.strip() == "":
                 if out:
-                    if out[-1][0].strip() == "":
+                    prev = out[-1][0]
+                    prev_plain = prev.plain if isinstance(prev, Text) else prev
+                    if prev_plain.strip() == "":
                         continue
                 elif not self._emitted or self._at_blank:
                     continue
-            out.append((text, key))
-        if not out or all(text.strip() == "" for text, _ in out):
+            out.append((item, key))
+        if not out or all(
+            (item.plain if isinstance(item, Text) else item).strip() == ""
+            for item, _ in out
+        ):
             return ""
         if self._palette is None:
-            return "".join(text + "\n" if text else "\n" for text, _ in out)
+            parts: list[str] = []
+            for item, _ in out:
+                plain = item.plain if isinstance(item, Text) else item
+                parts.append(plain + "\n" if plain else "\n")
+            return "".join(parts)
         console = self._console()
-        for text, key in out:
-            if not text or not key:
-                console.file.write(text + "\n" if text else "\n")
+        for item, key in out:
+            if isinstance(item, Text):
+                if not item.plain:
+                    console.file.write("\n")
+                else:
+                    console.print(item, end="\n", overflow="ignore", crop=False)
+            elif not item or not key:
+                console.file.write(item + "\n" if item else "\n")
             else:
-                console.print(Text(text), style=self._style(key))
+                console.print(Text(item), style=self._style(key))
         return console.file.getvalue()
 
     def _write(self, chunk: str) -> None:
@@ -597,10 +610,25 @@ class TranscriptWriter:
     def _style(self, key: str) -> Style | None:
         if self._palette is None:
             return None
-        style = getattr(self._palette, key, None)
-        if style is None and key == "steer":
-            style = self._palette.user
-        return style
+        palette = self._palette
+        style = getattr(palette, key, None)
+        if style is not None:
+            return style
+        fallbacks: dict[str, tuple[Style | None, ...]] = {
+            "user_prefix": (palette.user,),
+            "steer": (palette.user,),
+            "steer_prefix": (palette.steer, palette.user),
+            "thinking_icon": (palette.thinking,),
+            "tool_ok": (palette.success, palette.files, palette.tool),
+            "tool_error": (palette.error, palette.tool),
+            "success": (palette.files, palette.note),
+            "warning": (palette.note,),
+            "border": (palette.divider, palette.detail),
+        }
+        for candidate in fallbacks.get(key, ()):
+            if candidate is not None:
+                return candidate
+        return None
 
     def _console(self) -> Console:
         styled = self._palette is not None
@@ -612,6 +640,7 @@ class TranscriptWriter:
             height=1,
             force_terminal=styled,
             color_system="truecolor" if styled else None,
+            theme=MARKDOWN_THEME if styled else None,
         )
 
     def _layout_console(self) -> Console:
@@ -635,11 +664,62 @@ class TranscriptWriter:
                 rows.append((first if i == 0 and j == 0 else " " * indent) + row)
         return rows
 
+    def _anchored_entries(
+        self, text: str, *, indent: int, prefix: str, prefix_key: str, body_key: str
+    ) -> list[tuple[str | Text, str]]:
+        """Wrap ``text`` with a differently-styled leading anchor glyph/label."""
+        rows = self._hang(text, indent, prefix)
+        if self._palette is None:
+            return [(row, body_key) for row in rows]
+        p_style = self._style(prefix_key)
+        b_style = self._style(body_key)
+        entries: list[tuple[str | Text, str]] = []
+        for index, row in enumerate(rows):
+            if index == 0 and row.startswith(prefix):
+                styled = Text()
+                styled.append(prefix, style=p_style or "")
+                styled.append(row[len(prefix) :], style=b_style or "")
+                entries.append((styled, ""))
+            else:
+                entries.append((Text(row, style=b_style or ""), ""))
+        return entries
+
+    def _user_entries(self, text: str) -> list[tuple[str | Text, str]]:
+        return self._anchored_entries(
+            text, indent=2, prefix="❯ ", prefix_key="user_prefix", body_key="user"
+        )
+
+    def _tool_row_entry(
+        self, name: str, status: str, status_key: str
+    ) -> tuple[str | Text, str]:
+        plain = f"→ {name} {status}"
+        if self._palette is None:
+            return (plain, "tool")
+        styled = Text()
+        styled.append(f"→ {name} ", style=self._style("tool") or "")
+        styled.append(status, style=self._style(status_key) or "")
+        return (styled, "")
+
+    def _check_row_entry(
+        self, index: int, total: int, detail: str, *, passed: bool
+    ) -> tuple[str | Text, str]:
+        prefix = f"→ check [{index}/{total}] "
+        if self._palette is None:
+            return (prefix + detail, "tool" if passed else "error")
+        styled = Text()
+        styled.append(prefix, style=self._style("tool") or "")
+        if passed and detail.startswith("ok"):
+            styled.append("ok", style=self._style("tool_ok") or "")
+            styled.append(detail[2:], style=self._style("tool") or "")
+        else:
+            styled.append(detail, style=self._style("error") or "")
+        return (styled, "")
+
     def _render_markdown(self, source: str) -> list[str]:
         """Render one Markdown unit at the current width, rstripped."""
         console = self._console()
         style = self._style("text") or "none"
-        console.print(Markdown(source, justify="default", hyperlinks=False, style=style))
+        console.print(SnowMarkdown(source, justify="default", hyperlinks=False, style=style))
         lines = []
         for line in console.file.getvalue().splitlines():
             line = line.rstrip()
@@ -696,8 +776,18 @@ class TranscriptWriter:
         if self.visual_thinking:
             return
         lines = thinking_commit_lines(text, self.width, expanded=expanded)
-        if lines:
+        if not lines:
+            return
+        if self._palette is None:
             self._block("thinking", [(line, "thinking") for line in lines])
+            return
+        styled = render_thinking_rich_lines(
+            lines,
+            expanded=expanded,
+            icon_style=self._style("thinking_icon"),
+            text_style=self._style("thinking"),
+        )
+        self._block("thinking", [(row, "") for row in styled])
 
     # ---- answer streaming ------------------------------------------------------
 
@@ -711,19 +801,20 @@ class TranscriptWriter:
             self._answer_line(buf[:newline])
             buf = buf[newline + 1 :]
         self._line = buf
+        if self._fence is not None:
+            if len(self._fence.lines) > self._fence.emitted:
+                self._emit_fence(self._fence, close=False)
+            return
         self._split_paragraph()
 
     def _answer_line(self, line: str) -> None:
         if self._fence is not None:
-            marker, info, body = self._fence
-            if re.fullmatch(r" {0,3}" + re.escape(marker[0]) + r"{3,}\s*", line):
+            state = self._fence
+            if re.fullmatch(r" {0,3}" + re.escape(state.marker[0]) + r"{3,}\s*", line):
                 self._fence = None
-                self._code_block(marker, info, body)
+                self._emit_fence(state, close=True)
             else:
-                body.append(line)
-                if len(body) > _FENCE_SPLIT_LINES:
-                    self._code_block(marker, info, body)
-                    self._fence = (marker, info, [])
+                state.lines.append(line)
             return
         if line.strip() == "":
             self._flush_table()
@@ -739,7 +830,9 @@ class TranscriptWriter:
         if opening is not None:
             self._flush_table()
             self._render_held()
-            self._fence = (opening.group(1), opening.group(2).strip(), [])
+            self._fence = _FenceState(
+                marker=opening.group(1), info=opening.group(2).strip(), lines=[]
+            )
             return
         self._flush_table()
         if self._held is not None and self._merges(line):
@@ -769,7 +862,7 @@ class TranscriptWriter:
         self._render_unit(source)
 
     def _render_unit(self, source: str) -> None:
-        entries: list[tuple[str, str]] = []
+        entries: list[tuple[str | Text, str]] = []
         if self._blank_pending:
             entries.append(("", ""))
         entries.extend((line, "") for line in self._render_markdown(source))
@@ -777,10 +870,45 @@ class TranscriptWriter:
             self._text_emitted = True
         self._blank_pending = False
 
-    def _code_block(self, marker: str, info: str, body: list[str]) -> None:
-        if not body:
+    def _emit_fence(self, state: _FenceState, *, close: bool) -> None:
+        """Emit newly completed lines of a fenced code block smoothly."""
+        pending = len(state.lines) - state.emitted
+        if pending <= 0 and not (close and state.header_emitted):
             return
-        self._render_unit("\n".join([marker + info, *body, marker]))
+        open_cap = not state.header_emitted
+        highlighted = (
+            highlight_code_lines(
+                state.lines,
+                state.info,
+                start_index=state.emitted,
+                styled=self._palette is not None,
+            )
+            if pending > 0
+            else []
+        )
+        label = "" if state.info.lower() in ("", "text", "default") else state.info
+        rows = format_code_lines(
+            highlighted,
+            self.width,
+            border_style=self._style("border"),
+            label=label,
+            open_cap=open_cap,
+            close_cap=close,
+        )
+        entries: list[tuple[str | Text, str]] = []
+        if open_cap and self._blank_pending:
+            entries.append(("", ""))
+        entries.extend((row, "") for row in rows)
+        if self._block("text", entries, suppress_blank=not open_cap):
+            self._text_emitted = True
+        if open_cap:
+            self._blank_pending = False
+            state.header_emitted = True
+        state.emitted = len(state.lines)
+        if len(state.lines) > _FENCE_CONTEXT_MAX and state.emitted >= _FENCE_CONTEXT_MAX // 2:
+            drop = len(state.lines) - (_FENCE_CONTEXT_MAX // 2)
+            del state.lines[:drop]
+            state.emitted -= drop
 
     def _flush_table(self) -> None:
         if not self._table:
@@ -791,48 +919,85 @@ class TranscriptWriter:
         self._render_unit(source)
 
     def _split_paragraph(self) -> None:
-        """Split a newline-less paragraph past the threshold at the last
-        balanced whitespace boundary, emitting the wrapped prefix now."""
+        """Stream long newline-less prose smoothly at balanced boundaries."""
         if self._fence is not None or self._table is not None:
             return
         buf = self._line
-        if len(buf) <= max(_STREAM_THRESHOLD_CHARS, 3 * self.width):
+        if not buf or _BLOCK_PREFIX_RE.match(buf):
             return
-        idx = self._balanced_split(buf)
+        width = max(1, self.width)
+        lookahead = min(24, max(8, width // 3))
+        total_cells = cell_len(buf)
+        if total_cells < width + lookahead:
+            return
+        max_cells = width if total_cells < 2 * width else max(width, total_cells - lookahead)
+        idx = self._balanced_split(buf, max_cells)
         if idx is None:
             return
+        prefix = buf[:idx].rstrip()
+        if not prefix:
+            return
         self._render_held()
-        prefix, self._line = buf[:idx], buf[idx:]
-        rows = [(row, "") for row in self._wrap(prefix, self.width)]
-        if self._block("text", rows):
-            self._text_emitted = True
+        self._line = buf[idx:].lstrip(" ")
+        self._render_unit(prefix)
 
-    def _balanced_split(self, buf: str) -> int | None:
-        """Last whitespace boundary whose left side keeps inline Markdown
-        balanced (even backticks / ``**``, never inside a code span)."""
-        limit = min(len(buf) - 1, max(_STREAM_THRESHOLD_CHARS, 3 * self.width))
-        ticks = bolds = 0
-        best: int | None = None
-        for idx, char in enumerate(buf[:limit]):
+    def _balanced_split(self, buf: str, max_cells: int) -> int | None:
+        """Last boundary within ``max_cells`` whose left side keeps inline Markdown
+        balanced (even backticks / ``**`` / ``*`` and closed ``[...]``).
+
+        Prefers whitespace boundaries; falls back to CJK punctuation or wide
+        character boundaries so unspaced CJK prose also streams smoothly.
+        """
+        ticks = bolds = singles = brackets = 0
+        cells = 0
+        best_ws: int | None = None
+        best_ws_cells = 0
+        best_cjk: int | None = None
+        idx = 0
+        length = len(buf)
+        while idx < length:
+            char = buf[idx]
+            wide = max(1, cell_len(char))
+            if cells + wide > max_cells:
+                break
             if char == "`":
                 ticks += 1
-            elif char == "*" and buf[idx : idx + 2] == "**":
-                bolds += 1
-            if char.isspace() and ticks % 2 == 0 and bolds % 2 == 0:
-                best = idx
-        return best
+            elif ticks % 2 == 0:
+                if char == "*" and idx + 1 < length and buf[idx + 1] == "*":
+                    bolds += 1
+                    cells += 2
+                    idx += 2
+                    continue
+                if char == "*":
+                    singles += 1
+                elif char == "[":
+                    brackets += 1
+                elif char == "]" and brackets > 0:
+                    brackets -= 1
+            cells += wide
+            idx += 1
+            if ticks % 2 == 0 and bolds % 2 == 0 and singles % 2 == 0 and brackets == 0:
+                if char.isspace():
+                    best_ws = idx
+                    best_ws_cells = cells
+                elif char in _CJK_BREAK_PUNCT or wide == 2:
+                    best_cjk = idx
+        if best_ws is not None and (
+            best_cjk is None or best_ws_cells >= max_cells // 2
+        ):
+            return best_ws
+        return best_cjk
 
     def _flush_answer(self) -> None:
         """Print everything the answer pipeline still holds, in order."""
         # The incomplete last line re-enters the pipeline first so it can
         # still merge into a fence buffer, table or the held unit.
         tail, self._line = self._line, ""
-        if tail.strip():
+        if tail.strip() or (self._fence is not None and tail):
             self._answer_line(tail)
         if self._fence is not None:
-            marker, info, body = self._fence
-            self._fence = None
-            self._code_block(marker, info, body)
+            state, self._fence = self._fence, None
+            self._emit_fence(state, close=True)
         self._flush_table()
         self._render_held()
         self._blank_pending = False
@@ -875,10 +1040,18 @@ class TranscriptWriter:
 
     def _steer_block(self, items: Any) -> None:
         """One ``↳ steer: …`` block for the injected items (2-space hang)."""
-        entries: list[tuple[str, str]] = []
+        entries: list[tuple[str | Text, str]] = []
         for item in items:
             text = item.text if isinstance(item, InboxItem) else str(item)
-            entries.extend((row, "steer") for row in self._hang(text, 2, "↳ steer: "))
+            entries.extend(
+                self._anchored_entries(
+                    text,
+                    indent=2,
+                    prefix="↳ steer: ",
+                    prefix_key="steer_prefix",
+                    body_key="steer",
+                )
+            )
         self._block("steer", entries)
 
     def _rolled_back_note(self, count: int, where: str) -> None:
@@ -889,7 +1062,7 @@ class TranscriptWriter:
             f"note: {count} mid-turn steer(s) rolled back with {where};"
             " pending items kept."
         )
-        self._block("note", [(row, "note") for row in self._hang(text, 2)])
+        self._block("note", [(row, "warning") for row in self._hang(text, 2)])
 
     def _finish_call(self, event: ToolCallFinished) -> None:
         entry = self._calls.get(event.call_id)
@@ -900,22 +1073,24 @@ class TranscriptWriter:
         if self.final_only:
             return
         if event.ok:
-            row = f"→ {entry['name']} ok"
+            head_entry = self._tool_row_entry(entry["name"], "ok", "tool_ok")
         else:
-            row = f"→ {entry['name']} failed ({event.error_code})"
+            head_entry = self._tool_row_entry(
+                entry["name"], f"failed ({event.error_code})", "tool_error"
+            )
         if self.on_tool_row is not None:
-            self._tool_block(row, _tool_detail_text(entry))
+            self._tool_block(head_entry, _tool_detail_text(entry))
             return
-        entries = [(row, "tool")]
+        entries: list[tuple[str | Text, str]] = [head_entry]
         if self.tool_detail:
             entries.extend(
                 ("  " + line, "detail") for line in _tool_detail_text(entry).splitlines()
             )
         self._block("tool", entries)
 
-    def _tool_block(self, row: str, detail: str) -> None:
+    def _tool_block(self, head_entry: tuple[str | Text, str], detail: str) -> None:
         """One tool row to the page in both shapes: the line alone, and with its detail."""
-        head = [(row, "tool")]
+        head = [head_entry]
         with_detail = head + [("  " + line, "detail") for line in detail.splitlines()]
         closed = self._compose("tool", head)
         opened = self._compose("tool", with_detail)
@@ -930,7 +1105,7 @@ class TranscriptWriter:
                 continue
             entry["finished"] = True
             if not self.final_only:
-                self._block("tool", [(f"→ {entry['name']} cancelled", "tool")])
+                self._block("tool", [self._tool_row_entry(entry["name"], "cancelled", "warning")])
         self._calls.clear()
 
     def _error_block(self, code: str, message: str, next_steps: Any) -> None:

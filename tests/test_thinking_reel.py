@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from rich.cells import cell_len
+from rich.style import Style
 
 from snow_agent.entrypoints.agent_tui.thinking_reel import (
     ThinkingReel,
     clip_cells,
+    render_thinking_rich_lines,
     summary_line,
     thinking_commit_lines,
 )
@@ -95,7 +97,7 @@ def test_expand_shows_the_buffer_and_collapse_returns_to_one_row() -> None:
     reel.tick(40)
     reel.expanded = True
     assert reel.expanded
-    assert reel.expanded_body(20) == "alpha\nbeta"
+    assert reel.expanded_body(20) == "  │ alpha\n  │ beta"
     assert reel.header_text() == "▾ thinking"
     assert not reel.is_animating(40)
     reel.expanded = False
@@ -110,7 +112,31 @@ def test_commit_line_is_labeled_and_expanded_keeps_every_line() -> None:
     ]
     opened = thinking_commit_lines("alpha\nbeta\n", 40, expanded=True)
     assert opened[0] == "▾ thinking"
-    assert opened[1:] == ["alpha", "beta"]
+    assert opened[1:] == ["  │ alpha", "  │ beta"]
+
+
+def test_thinking_rich_lines_style_icons_guide_and_italic_body() -> None:
+    icon = Style(color="#5E6878")
+    body = Style(color="#8892A2", italic=True)
+    collapsed = render_thinking_rich_lines(
+        ["▸ thinking  step two"], expanded=False, icon_style=icon, text_style=body
+    )
+    assert len(collapsed) == 1
+    assert collapsed[0].plain == "▸ thinking  step two"
+    assert collapsed[0].spans[0].style == icon
+    assert collapsed[0].spans[1].style == body
+
+    lines = thinking_commit_lines("first\n\nsecond\n", 40, expanded=True)
+    assert lines == ["▾ thinking", "  │ first", "  │", "  │ second"]
+    expanded = render_thinking_rich_lines(
+        lines, expanded=True, icon_style=icon, text_style=body
+    )
+    assert [row.plain for row in expanded] == lines
+    # Body rows carry non-italic guide prefix + italic body text
+    assert expanded[1].spans[0].style == icon
+    assert expanded[1].spans[1].style == body
+    assert expanded[2].plain == "  │"
+    assert expanded[2].style == icon
 
 
 def test_summary_line_is_the_last_line_clipped_to_width() -> None:

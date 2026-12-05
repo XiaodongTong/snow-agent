@@ -305,18 +305,23 @@ def test_answer_fence_emits_at_closing_fence() -> None:
     assert rec.lines.index("before") < rec.text.index("print(1)")
 
 
-def test_answer_long_fence_split_with_synthetic_fences() -> None:
+def test_answer_long_fence_streams_incrementally_without_reopening_header() -> None:
     writer, rec = make_writer(width=40)
     code_lines = [f"line{i} = {i}" for i in range(45)]
-    feed(writer, TextDelta("```python\n" + "\n".join(code_lines[:41]) + "\n"))
-    # 41 buffered lines: forced closed block emitted as one chunk
+    feed(writer, TextDelta("```python\n" + "\n".join(code_lines[:10]) + "\n"))
+    # Completed lines inside an open fence stream out immediately with one header cap
     assert len(rec.chunks) == 1
     first_rows = [line.strip() for line in rec.chunks[0].split("\n") if line.strip()]
-    assert first_rows == code_lines[:41]
-    feed(writer, TextDelta("\n".join(code_lines[41:]) + "\n```\n"))
+    assert first_rows == ["╭─ python", *[f"│ {line}" for line in code_lines[:10]]]
+    feed(writer, TextDelta("\n".join(code_lines[10:25]) + "\n"))
     assert len(rec.chunks) == 2
-    rest_rows = [line.strip() for line in rec.chunks[1].split("\n") if line.strip()]
-    assert rest_rows == code_lines[41:]
+    second_rows = [line.strip() for line in rec.chunks[1].split("\n") if line.strip()]
+    assert second_rows == [f"│ {line}" for line in code_lines[10:25]]
+    assert not rec.chunks[1].startswith("\n")  # no blank line inside one code block
+    feed(writer, TextDelta("\n".join(code_lines[25:]) + "\n```\n"))
+    assert len(rec.chunks) == 3
+    rest_rows = [line.strip() for line in rec.chunks[2].split("\n") if line.strip()]
+    assert rest_rows == [*[f"│ {line}" for line in code_lines[25:]], "╰─"]
 
 
 def test_answer_table_buffered_and_emitted_together() -> None:
@@ -999,3 +1004,132 @@ def test_goal_rows_follow_view_switches() -> None:
     assert "  stdout:" in tail and "  ok-line" in tail
     assert "  stderr:" in tail and "  boom" in tail
     assert "evidence: src/a.py" in tail
+
+
+# ---- visual palette, lightweight Markdown and smooth streaming ----------------
+
+
+def _has_bg_sgr(text: str) -> bool:
+    for match in re.finditer(r"\x1b\[([0-9;]*)m", text):
+        params = [int(p) for p in match.group(1).split(";") if p]
+        idx = 0
+        while idx < len(params):
+            code = params[idx]
+            if code == 38:
+                # Foreground extended color: 38;5;N or 38;2;R;G;B
+                if idx + 1 < len(params) and params[idx + 1] == 5:
+                    idx += 3
+                elif idx + 1 < len(params) and params[idx + 1] == 2:
+                    idx += 5
+                else:
+                    idx += 1
+                continue
+            if code == 48 or 40 <= code <= 47 or 100 <= code <= 107:
+                return True
+            idx += 1
+    return False
+
+
+def test_default_palette_has_no_background_fills_and_separates_note_from_success() -> None:
+    from snow_agent.entrypoints.agent_tui.palette import default_transcript_palette
+
+    writer, rec = make_writer(width=60, palette=default_transcript_palette())
+    writer.begin_turn("check styling")
+    feed(writer, ThinkingDelta("pondering\n"))
+    feed(
+        writer,
+        TextDelta(
+            "# Top Title\n\n"
+            "## Second Title\n\n"
+            "Use `inline_fn()` and **bold**.\n\n"
+            "- item one\n\n"
+            "> a short quote\n\n"
+            "| col | val |\n| --- | --- |\n| k | v |\n\n"
+            "```python\n"
+            "def greet(name: str) -> str:\n"
+            "    return f'hi {name}'\n"
+            "```\n"
+        ),
+        TurnFinished("", (FileChange("demo.py", "modified"),)),
+    )
+    writer.post_line("ordinary system note", "note")
+    writer.goal_terminal(_goal_snapshot("achieved", "achieved"))
+    writer.goal_terminal(_goal_snapshot("paused", "user_paused"))
+    writer.post_line("hard failure", "error")
+
+    full = rec.text
+    assert not _has_bg_sgr(full), f"unexpected background SGR in transcript: {full!r}"
+    plain = strip_sgr(full)
+    # H1 is left-aligned with no box characters around it
+    h1_line = next(line for line in plain.splitlines() if "Top Title" in line)
+    assert h1_line == "Top Title"
+    assert not any(ch in plain for ch in ("┏", "┓", "┃", "▌"))
+    # Code block has language cap, thin left border, and syntax-highlight SGR
+    assert "╭─ python" in plain
+    assert "│ def greet(name: str) -> str:" in plain
+    assert "╰─" in plain
+    code_chunk = next(c for c in rec.chunks if "def greet" in strip_sgr(c))
+    assert "\x1b[" in code_chunk
+    # Blockquote uses thin left border
+    assert "│ a short quote" in plain
+    # Ordinary note uses a different SGR style than success / files
+    note_chunk = next(c for c in rec.chunks if "ordinary system note" in strip_sgr(c))
+    files_chunk = next(c for c in rec.chunks if "files: demo.py" in strip_sgr(c))
+    achieved_chunk = next(
+        c for c in rec.chunks if "goal achieved - all criteria passed." in strip_sgr(c)
+    )
+    user_chunk = next(c for c in rec.chunks if "check styling" in strip_sgr(c))
+    assert "\x1b[1;38;2;122;162;247m❯ \x1b[0m\x1b[1mcheck styling\x1b[0m" in user_chunk
+    paused_chunk = next(c for c in rec.chunks if "goal paused (" in strip_sgr(c))
+    error_chunk = next(c for c in rec.chunks if "hard failure" in strip_sgr(c))
+    note_sgr = re.findall(r"\x1b\[[0-9;]+m", note_chunk)
+    files_sgr = re.findall(r"\x1b\[[0-9;]+m", files_chunk)
+    achieved_sgr = re.findall(r"\x1b\[[0-9;]+m", achieved_chunk)
+    paused_sgr = re.findall(r"\x1b\[[0-9;]+m", paused_chunk)
+    error_sgr = re.findall(r"\x1b\[[0-9;]+m", error_chunk)
+    assert note_sgr and files_sgr and achieved_sgr and paused_sgr and error_sgr
+    assert note_sgr[0] != files_sgr[0]
+    assert files_sgr[0] == achieved_sgr[0]
+    assert paused_sgr[0] != note_sgr[0]
+    assert error_sgr[0] != paused_sgr[0]
+
+
+def test_long_paragraph_and_cjk_stream_smoothly_token_by_token() -> None:
+    from snow_agent.entrypoints.agent_tui.palette import default_transcript_palette
+
+    writer, rec = make_writer(width=40, palette=default_transcript_palette())
+    tokens = [
+        "Streaming ",
+        "with **bold** ",
+        "and `code()` ",
+        "should appear ",
+        "incrementally ",
+        "before a newline ",
+        "ever arrives ",
+        "in long replies ",
+        "on narrow screens.",
+    ]
+    for tok in tokens:
+        feed(writer, TextDelta(tok))
+    # Multiple chunks emitted smoothly while still inside the same paragraph
+    assert len(rec.chunks) >= 2
+    assert "**" not in strip_sgr(rec.text)
+    assert "`" not in strip_sgr(rec.text)
+    feed(writer, TextDelta("\n"), TurnFinished("".join(tokens) + "\n", ()))
+    final_plain = " ".join(strip_sgr(rec.text).split())
+    assert "bold" in final_plain and "code()" in final_plain and "narrow screens." in final_plain
+
+    # Unspaced CJK prose also streams progressively instead of stalling
+    cjk_writer, cjk_rec = make_writer(width=30)
+    cjk_tokens = [
+        "这是一段很长的中文回答，",
+        "中间完全没有任何空格，",
+        "在模型持续输出的过程中，",
+        "应该逐行平滑地呈现出来，",
+        "避免长时间停滞后整块弹出。",
+    ]
+    for tok in cjk_tokens:
+        feed(cjk_writer, TextDelta(tok))
+    assert len(cjk_rec.chunks) >= 2
+    feed(cjk_writer, TextDelta("\n"), TurnFinished("".join(cjk_tokens) + "\n", ()))
+    assert "".join(cjk_rec.lines) == "".join(cjk_tokens)
