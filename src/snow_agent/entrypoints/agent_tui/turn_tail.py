@@ -21,42 +21,48 @@ its rows.
 
 from __future__ import annotations
 
-import re
 from typing import Any
 
 from rich.text import Text
 from textual.widget import Widget
 from textual.widgets import Static
 
-from .thinking_reel import wrap_cells
+from .markdown_render import wrap_styled_cells
 from .thinking_row import ThinkingRow
-
-_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 _TICK_SECONDS = 0.04
 
 
-def _rows(chunk: str) -> list[str]:
-    """The rows a newline-terminated chunk prints, without color."""
-    rows = _SGR_RE.sub("", chunk).split("\n")
-    if rows and rows[-1] == "":
-        rows.pop()
-    return rows
+def _rich_rows(chunk: str) -> list[Text]:
+    """The styled rows a newline-terminated chunk prints, preserving SGR and blanks."""
+    raw_rows = chunk.split("\n")
+    if raw_rows and raw_rows[-1] == "":
+        raw_rows.pop()
+    return [Text.from_ansi(row) if row else Text("") for row in raw_rows]
 
 
 class _Text:
-    """A transcript chunk, or a tool row in its two shapes, as the rows it prints."""
+    """A transcript chunk, or a tool row in its two shapes, as styled rows."""
 
     thinking = False
 
     def __init__(self, closed: str, opened: str | None = None) -> None:
-        self._shapes = (closed, opened if opened is not None else closed)
-        self._rows = (_rows(closed), _rows(opened if opened is not None else closed))
+        opened_text = opened if opened is not None else closed
+        self._shapes = (closed, opened_text)
+        self._rich_rows = (_rich_rows(closed), _rich_rows(opened_text))
         self.expanded = False
 
+    def rich_lines(self, width: int) -> list[Text]:
+        """Styled rows the block takes on the page, folded when narrower."""
+        return [
+            row
+            for line in self._rich_rows[int(self.expanded)]
+            for row in wrap_styled_cells(line, width)
+        ]
+
     def lines(self, width: int) -> list[str]:
-        """Rows the block takes on the page, folded where the terminal got narrower."""
-        return [row for line in self._rows[int(self.expanded)] for row in wrap_cells(line, width)]
+        """Plain rows the block takes on the page, matching ``rich_lines`` 1-to-1."""
+        return [row.plain for row in self.rich_lines(width)]
 
     def commit(self, width: int) -> str:
         """The scrollback text, in the shape shown."""
@@ -75,6 +81,7 @@ class TurnTail(Static):
     DEFAULT_CSS = """
     TurnTail {
         height: auto;
+        background: transparent;
     }
     """
 
@@ -219,14 +226,12 @@ class TurnTail(Static):
         width = self._width()
         self._width_used = width
         text = Text()
-        muted = self._theme("text-muted") if self._theme is not None else None
         lines = 0
         for block in self._blocks:
-            style = muted if block.thinking else None
-            for line in block.lines(width):
+            for line in block.rich_lines(width):
                 if lines:
                     text.append("\n")
-                text.append(line, style=style)
+                text.append(line)
                 lines += 1
         self._lines = lines
         self.display = lines > 0
@@ -285,7 +290,8 @@ class TurnTail(Static):
         # Keep the same row across deltas. Without the page (headless runs)
         # the writer prints each segment itself, so the row only keeps the shape.
         if self._open is None:
-            self._open = ThinkingRow(self._detail())
+            palette = getattr(self._writer, "_palette", None)
+            self._open = ThinkingRow(self._detail(), palette=palette)
             if self._holding():
                 writer = self._writer
                 self._open.lead = bool(

@@ -22,6 +22,7 @@ from _agent_tui_harness import (
     make_entries,
     make_grouped_app,
     make_grouped_entries,
+    transcript,
     transcript_lines,
     type_text,
     wait_until,
@@ -89,8 +90,10 @@ def test_scripted_turn_streams_transcript_in_order(tmp_path: Path) -> None:
             assert "then read" in body[1]
             assert body[2] == "Checking the notes first."
             assert body[3] == "→ Glob ok"
-            # the fenced code renders as a block (rich gives it a 1-space pad)
-            assert any(line.lstrip() == "print(1)" for line in body)
+            # the fenced code renders with language cap and thin left border
+            assert "╭─ python" in body
+            assert "│ print(1)" in body
+            assert "╰─" in body
             assert "```" not in "\n".join(body)  # fences render, never print
             files_index = next(
                 i for i, line in enumerate(body) if line == "files: out.md (created)"
@@ -188,7 +191,7 @@ def test_ctrl_o_opens_the_thinking_rows_on_the_page_and_the_ones_to_come(
             await pilot.pause()
             assert page_blocks(app) == [
                 "\n❯ think",
-                "\n▾ thinking\nalpha line\nbeta line",
+                "\n▾ thinking\n  │ alpha line\n  │ beta line",
                 "\nDone.",
             ]
             assert page.size.height == 8
@@ -199,17 +202,21 @@ def test_ctrl_o_opens_the_thinking_rows_on_the_page_and_the_ones_to_come(
             # taller than the page on its own
             await _submit(app, pilot, "long trace")
             await pilot.pause()
-            trace = [f"reason {number}" for number in range(30)]
-            left = ["❯ think", "▾ thinking", "alpha line", "beta line", "Done."]
+            trace = [f"  │ reason {number}" for number in range(30)]
+            left = ["❯ think", "▾ thinking", "  │ alpha line", "  │ beta line", "Done."]
             assert transcript_lines(app)[-len(left + ["❯ long trace", "▾ thinking"] + trace) :] == (
                 left + ["❯ long trace", "▾ thinking"] + trace
             )
             assert page_blocks(app) == ["\nAfter."]
             assert app.query_one("#turn-tail").size.height <= _PAGE_ROWS
-            # the opened row left with its separator blank ahead of its text,
-            # like the block the transcript would have printed for it
-            left_chunk = next(c for c in app._transcript_chunks if "▾ thinking" in c)
-            assert "\n\n▾ thinking\n" in left_chunk
+            # the opened row left with its separator blank and SGR styling intact
+            from _agent_tui_harness import _SGR_RE
+
+            left_chunk = next(
+                c for c in app._transcript_chunks if "▾ thinking" in _SGR_RE.sub("", c)
+            )
+            assert "\x1b[" in left_chunk
+            assert "\n\n▾ thinking\n  │ alpha line\n" in _SGR_RE.sub("", left_chunk)
 
             # ctrl+o again folds the rows; the ones after it arrive folded too
             await pilot.press("ctrl+o")
@@ -950,3 +957,74 @@ def test_inbox_logs_never_carry_steer_text(tmp_path: Path) -> None:
     assert "agent_inbox_enqueued" in log_text
     assert "agent_turn_end" in log_text
     assert "SECRET-STEER-CONTENT" not in log_text
+
+
+def test_live_page_preserves_colors_blank_lines_and_native_background(tmp_path: Path) -> None:
+    """Blocks still on the live page keep full colors, syntax highlighting,
+    italic thinking and blank separators, and match scrollback on commit."""
+    from rich.color import ColorType
+    from rich.text import Text
+
+    first, second = make_entries(tmp_path)
+    answer = "# Summary\n\nUse `foo()`:\n\n```python\ndef hi():\n    return 1\n```\n"
+    session = FakeTuiSession(
+        first,
+        [
+            [
+                ThinkingDelta("checking files\n"),
+                ToolCallStarted(name="Read", call_id="c1", arguments={"path": "a.py"}),
+                ToolCallFinished(
+                    name="Read",
+                    call_id="c1",
+                    ok=True,
+                    result={"ok": True, "data": {"path": "a.py", "bytes": 10}},
+                ),
+                TextDelta(answer),
+                TurnFinished(answer, (FileChange("a.py", "modified"),)),
+            ]
+        ],
+    )
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 30)) as pilot:
+            await pilot.pause()
+            app._writer.visual_thinking = True
+            await _submit(app, pilot, "inspect a.py")
+            await pilot.pause()
+
+            tail = app.query_one("#turn-tail")
+            content = tail.content
+            assert isinstance(content, Text)
+            plain = content.plain
+            # Blank lines and structure are intact while still on the live page
+            assert "\n❯ inspect a.py\n\n▸ thinking  checking files\n\n→ Read ok\n" in plain
+            assert "\nSummary\n\nUse foo():\n\n╭─ python\n│ def hi():\n│     return 1\n╰─\n" in plain
+            assert "files: a.py (modified)" in plain
+            # Styles (accent user prompt, italic thinking, syntax colors) survive on page
+            assert content.spans, "TurnTail stripped all styles from the live page"
+            assert any(
+                isinstance(span.style, object) and getattr(span.style, "italic", False)
+                for span in content.spans
+            )
+            assert any(
+                getattr(span.style, "bold", False) and getattr(span.style, "color", None) is not None
+                for span in content.spans
+            )
+            # Native terminal background: no hardcoded dark/blue-black background slabs
+            for strip in app.screen._compositor.render_strips():
+                for seg in strip._segments:
+                    if seg.style and seg.style.bgcolor is not None:
+                        assert seg.style.bgcolor.type == ColorType.DEFAULT, (
+                            f"unexpected non-default background {seg.style.bgcolor!r} on {seg.text!r}"
+                        )
+
+            # Flushing into scrollback preserves SGR on every block including thinking
+            before_count = len(app._transcript_chunks)
+            app._turn_tail.flush()
+            committed = "".join(app._transcript_chunks[before_count:])
+            assert "\x1b[" in committed
+            for needle in ("❯ inspect a.py", "▸ thinking", "→ Read ok", "def hi():", "files: a.py"):
+                assert needle in transcript(app)
+
+    asyncio.run(scenario())

@@ -3,12 +3,23 @@
 ctrl+o (tool detail) opens the full text of every row on the page and folds
 them back on the next press. The row stays where the segment happened; it is
 not a bottom dock and it is not a key binding of its own. The page draws the
-row's lines; the row only keeps the text and the shape shown.
+row's styled lines and commits the exact same styling into scrollback.
 """
 
 from __future__ import annotations
 
-from .thinking_reel import ThinkingReel, thinking_commit_lines
+from io import StringIO
+from typing import Any
+
+from rich.console import Console
+from rich.style import Style
+from rich.text import Text
+
+from .thinking_reel import (
+    ThinkingReel,
+    render_thinking_rich_lines,
+    thinking_commit_lines,
+)
 
 
 class ThinkingRow:
@@ -16,9 +27,10 @@ class ThinkingRow:
 
     thinking = True
 
-    def __init__(self, expanded: bool = False) -> None:
+    def __init__(self, expanded: bool = False, palette: Any = None) -> None:
         self.reel = ThinkingReel()
         self.reel.expanded = expanded
+        self._palette = palette
         #: The separator blank this segment prints ahead of its text, like any
         #: other block's chunk. Decided when the row enters the page.
         self.lead = False
@@ -31,26 +43,76 @@ class ThinkingRow:
     def text(self) -> str:
         return self.reel.text
 
-    def lines(self, width: int) -> list[str]:
-        """The separator blank when set, then the row(s) shown. Blank text is no row."""
+    def _styles(self) -> tuple[Style | None, Style | None]:
+        palette = self._palette
+        if palette is None:
+            return None, None
+        text_style = getattr(palette, "thinking", None)
+        icon_style = getattr(palette, "thinking_icon", None) or text_style
+        return icon_style, text_style
+
+    def _raw_rows(self, width: int) -> list[str]:
         if not self.reel.text.strip():
             return []
         if self.reel.expanded:
             body = self.reel.expanded_body(width)
-            rows = [self.reel.header_text(), *body.split("\n")] if body else [
-                self.reel.header_text()
-            ]
-        else:
-            rows = [self.reel.collapsed_text(width)]
+            return (
+                [self.reel.header_text(), *body.split("\n")]
+                if body
+                else [self.reel.header_text()]
+            )
+        return [self.reel.collapsed_text(width)]
+
+    def lines(self, width: int) -> list[str]:
+        """The separator blank when set, then the row(s) shown. Blank text is no row."""
+        rows = self._raw_rows(width)
+        if not rows:
+            return []
         return ["", *rows] if self.lead else rows
+
+    def rich_lines(self, width: int) -> list[Text]:
+        """Styled rows matching ``lines(width)`` 1-to-1 for the live page."""
+        rows = self._raw_rows(width)
+        if not rows:
+            return []
+        icon_style, text_style = self._styles()
+        styled = render_thinking_rich_lines(
+            rows,
+            expanded=self.reel.expanded,
+            icon_style=icon_style,
+            text_style=text_style,
+        )
+        return [Text(""), *styled] if self.lead else styled
 
     def commit(self, width: int) -> str:
         """The scrollback text for this segment, collapsed or opened as shown."""
         lines = thinking_commit_lines(
             self.reel.text, width, expanded=self.reel.expanded
         )
-        text = "".join(line + "\n" for line in lines)
-        return ("\n" + text) if self.lead and text else text
+        if not lines:
+            return ""
+        if self._palette is None:
+            text = "".join(line + "\n" for line in lines)
+            return ("\n" + text) if self.lead else text
+        icon_style, text_style = self._styles()
+        styled = render_thinking_rich_lines(
+            lines,
+            expanded=self.reel.expanded,
+            icon_style=icon_style,
+            text_style=text_style,
+        )
+        console = Console(
+            file=StringIO(),
+            width=max(1, width),
+            height=1,
+            force_terminal=True,
+            color_system="truecolor",
+        )
+        if self.lead:
+            console.file.write("\n")
+        for row in styled:
+            console.print(row, end="\n", overflow="ignore", crop=False)
+        return console.file.getvalue()
 
     def set_expanded(self, expanded: bool, width: int) -> None:
         """Show the full text, or the one line: the marquee stops on the newest cells."""

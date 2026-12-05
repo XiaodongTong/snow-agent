@@ -87,7 +87,7 @@ _FINAL_ONLY_BADGE = "· final-only"
 #: The opened thinking row and the opened tool row as the region renders them:
 #: one source line per row (rows are padded to the terminal width).
 _OPENED_ROW_RE = re.compile(
-    r"▾ thinking *\n *thinking line one\. *\n *thinking line two\."
+    r"▾ thinking *\n *│ thinking line one\. *\n *│ thinking line two\."
 )
 _OPENED_TOOL_RE = re.compile(r"→ Write ok *\n *tool: Write")
 _CLEAR_DIVIDER = "── conversation cleared · model context reset"
@@ -105,7 +105,9 @@ _TURN_ORDER_MARKERS = (
     "Here is the summary.",
     "Key points",
     "the workspace now holds one new file",
-    "print('inline e2e code')",
+    "╭─ python",
+    "│ print('inline e2e code')",
+    "╰─",
     "files: answer.md",
 )
 

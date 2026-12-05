@@ -9,6 +9,8 @@ marquee for the original buffered text until it is pressed again.
 from __future__ import annotations
 
 from rich.cells import cell_len
+from rich.style import Style
+from rich.text import Text
 
 #: Cells the marquee advances per tick once the line is wider than the row.
 _STEP = 2
@@ -105,21 +107,93 @@ def summary_line(text: str, width: int) -> str:
     return clip_cells(lines[-1], max(1, width))
 
 
+_EXPANDED_PREFIX = "  │ "
+_EXPANDED_EMPTY = "  │"
+
+
 def thinking_body_lines(text: str, width: int) -> list[str]:
-    """Wrapped thinking text. A long trace keeps the latest rows."""
+    """Wrapped thinking text with a light left guide. A long trace keeps the latest rows."""
     width = max(1, width)
+    prefix_width = cell_len(_EXPANDED_PREFIX)
+    if width > prefix_width:
+        prefix, empty, inner_width = _EXPANDED_PREFIX, _EXPANDED_EMPTY, width - prefix_width
+    else:
+        prefix, empty, inner_width = "", "", width
     rows: list[str] = []
     for source in text.splitlines():
-        rows.extend(wrap_cells(source.rstrip(), width))
+        rows.extend(wrap_cells(source.rstrip(), inner_width))
     while rows and not rows[0].strip():
         rows.pop(0)
     while rows and not rows[-1].strip():
         rows.pop()
-    if len(rows) <= _MAX_EXPANDED_LINES:
+    if len(rows) > _MAX_EXPANDED_LINES:
+        hidden = len(rows) - _MAX_EXPANDED_LINES
+        rows = [f"… {hidden} earlier lines", *rows[-_MAX_EXPANDED_LINES :]]
+    if not prefix:
         return rows
-    hidden = len(rows) - _MAX_EXPANDED_LINES
-    tail = rows[-_MAX_EXPANDED_LINES :]
-    return [f"… {hidden} earlier lines", *tail]
+    return [prefix + row if row else empty for row in rows]
+
+
+def style_thinking_collapsed(
+    line: str, *, icon_style: Style | None, text_style: Style | None
+) -> Text:
+    """Style a collapsed ``▸ thinking  …`` line: calm icon + soft italic body."""
+    if line.startswith("▸"):
+        out = Text()
+        out.append("▸", style=icon_style or "")
+        out.append(line[1:], style=text_style or "")
+        return out
+    return Text(line, style=text_style or "")
+
+
+def style_thinking_header(
+    line: str, *, icon_style: Style | None, text_style: Style | None
+) -> Text:
+    """Style an expanded ``▾ thinking`` header line."""
+    if line.startswith("▾"):
+        out = Text()
+        out.append("▾", style=icon_style or "")
+        out.append(line[1:], style=text_style or "")
+        return out
+    return Text(line, style=text_style or "")
+
+
+def style_thinking_body_line(
+    line: str, *, icon_style: Style | None, text_style: Style | None
+) -> Text:
+    """Style one expanded body line: dim guide rail + soft italic thinking text."""
+    if line.startswith(_EXPANDED_PREFIX):
+        out = Text()
+        out.append(_EXPANDED_PREFIX, style=icon_style or "")
+        out.append(line[len(_EXPANDED_PREFIX) :], style=text_style or "")
+        return out
+    if line == _EXPANDED_EMPTY:
+        return Text(_EXPANDED_EMPTY, style=icon_style or "")
+    return Text(line, style=text_style or "")
+
+
+def render_thinking_rich_lines(
+    lines: list[str],
+    *,
+    expanded: bool,
+    icon_style: Style | None,
+    text_style: Style | None,
+) -> list[Text]:
+    """Turn plain thinking lines (collapsed or expanded) into styled ``Text`` rows."""
+    if not lines:
+        return []
+    if not expanded:
+        return [
+            style_thinking_collapsed(line, icon_style=icon_style, text_style=text_style)
+            for line in lines
+        ]
+    return [
+        style_thinking_header(lines[0], icon_style=icon_style, text_style=text_style),
+        *[
+            style_thinking_body_line(line, icon_style=icon_style, text_style=text_style)
+            for line in lines[1:]
+        ],
+    ]
 
 
 _COLLAPSED_PREFIX = "▸ thinking  "
