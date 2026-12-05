@@ -150,7 +150,7 @@ def test_blank_line_policy_between_block_kinds() -> None:
         "",
         "❯ hello",
         "",
-        "plan",
+        "▸ thinking  plan",
         "",
         "answer",
         "",
@@ -176,7 +176,7 @@ def test_begin_turn_separates_turns_with_one_blank() -> None:
 
 
 def test_thinking_commits_one_summary_line_when_the_segment_closes() -> None:
-    """Streaming thinking stays off the scrollback; close keeps the last line."""
+    """Streaming stays off the scrollback; close writes one labeled line in order."""
     writer, rec = make_writer(width=20)
     seen: list[tuple[str, str]] = []
     writer.on_thinking = lambda kind, text: seen.append((kind, text))
@@ -184,12 +184,17 @@ def test_thinking_commits_one_summary_line_when_the_segment_closes() -> None:
     assert rec.lines == []
     assert seen == [("delta", "step one\nstep two\n")]
     feed(writer, TextDelta("answer\n"))
-    assert rec.lines == ["step two"]
-    assert "step one" not in rec.text
+    thinking = next(line for line in rec.lines if line.startswith("▸ thinking"))
+    assert "step two" in thinking
+    assert "step one" not in thinking
     feed(writer, ThinkingDelta("思" * 30))
-    assert rec.lines == ["step two"]
+    assert any(line.strip() == "answer" for line in rec.lines)
+    assert rec.lines.index(thinking) < next(
+        i for i, line in enumerate(rec.lines) if line.strip() == "answer"
+    )
     writer.finish_turn()
     summary = next(line for line in rec.lines if "思" in line)
+    assert summary.startswith("▸ thinking")
     assert "\n" not in summary
     assert cell_len(summary) <= 20
     assert summary.endswith("…")

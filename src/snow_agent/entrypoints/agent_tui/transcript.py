@@ -39,7 +39,7 @@ from ...core.agent_loop import (
     TurnFinished,
     UsageUpdated,
 )
-from .thinking_reel import summary_line
+from .thinking_reel import thinking_commit_lines
 
 #: Fixed UTF-8 byte caps for one tool call's displayed arguments / result in
 #: the detail block; larger payloads are clipped with a marker.
@@ -223,11 +223,12 @@ class TranscriptWriter:
         self.width = int(width)
         self.final_only = False
         self.tool_detail = False
+        self.visual_thinking = False
         self._palette = palette
-        # Optional ``(kind, text)`` listener for the live one-line thinking
-        # row. ``delta`` is a new chunk; ``clear`` drops the row. Scrollback
-        # still receives only the one-line summary when a segment closes.
-        self.on_thinking: Callable[[str, str], None] | None = None
+        # ``delta`` / ``close`` / ``drop`` / ``clear``. When ``visual_thinking``
+        # is set, the clickable row is the on-page block and close does not
+        # also print a second copy.
+        self.on_thinking: Callable[[str, str], bool] | None = None
         # Transcript-level state (never reset between turns).
         self._last_kind: str | None = None
         self._emitted = False
@@ -332,8 +333,8 @@ class TranscriptWriter:
         """Start a user turn: flush leftovers, then print the ``❯ `` block."""
         self.finish_turn()
         self._reset_turn()
-        # The previous turn's expandable thinking row lives until the next
-        # user message; the one-line summary is already in the scrollback.
+        # The segment was written into the scrollback where it happened.
+        # Drop the expandable copy when the next user turn starts.
         self._notify_thinking("clear", "")
         self._block(
             "user", [(row, "user") for row in self._hang(text, 2, "❯ ")], force_blank=True
@@ -621,26 +622,39 @@ class TranscriptWriter:
 
     # ---- thinking ------------------------------------------------------------
 
-    def _notify_thinking(self, kind: str, text: str) -> None:
+    def _notify_thinking(self, kind: str, text: str) -> bool:
         listener = self.on_thinking
-        if listener is not None:
-            listener(kind, text)
+        if listener is None:
+            return False
+        return bool(listener(kind, text))
 
     def _stream_thinking(self, text: str) -> None:
-        """Keep the segment off the scrollback and hand it to the live row."""
+        """One-line live row. A new segment first prints any answer already buffered."""
         if not text:
             return
+        if not self._thinking:
+            self._flush_answer()
         self._thinking += text
         self._notify_thinking("delta", text)
 
     def _close_thinking(self) -> None:
-        """Commit one summary row. The live row keeps the full segment."""
+        """Leave the segment where it happened: a clickable row, or one transcript line.
+
+        The row stays on the page (collapsed unless it was already opened).
+        Headless runs have no clickable row, so the same line is printed.
+        """
         text, self._thinking = self._thinking, ""
-        if self.final_only or not text.strip():
+        if not text.strip():
             return
-        summary = summary_line(text, self.width)
-        if summary:
-            self._block("thinking", [(summary, "thinking")])
+        if self.final_only:
+            self._notify_thinking("drop", "")
+            return
+        expanded = self._notify_thinking("close", text)
+        if self.visual_thinking:
+            return
+        lines = thinking_commit_lines(text, self.width, expanded=expanded)
+        if lines:
+            self._block("thinking", [(line, "thinking") for line in lines])
 
     # ---- answer streaming ------------------------------------------------------
 

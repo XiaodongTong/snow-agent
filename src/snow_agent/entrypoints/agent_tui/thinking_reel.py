@@ -98,11 +98,55 @@ def wrap_cells(text: str, width: int) -> list[str]:
 
 
 def summary_line(text: str, width: int) -> str:
-    """The one scrollback row for a finished thinking segment: its last line."""
+    """The one-line preview of a finished thinking segment: its last line."""
     lines = [line.rstrip() for line in text.splitlines() if line.strip()]
     if not lines:
         return ""
     return clip_cells(lines[-1], max(1, width))
+
+
+def thinking_body_lines(text: str, width: int) -> list[str]:
+    """Wrapped thinking text. A long trace keeps the latest rows."""
+    width = max(1, width)
+    rows: list[str] = []
+    for source in text.splitlines():
+        rows.extend(wrap_cells(source.rstrip(), width))
+    while rows and not rows[0].strip():
+        rows.pop(0)
+    while rows and not rows[-1].strip():
+        rows.pop()
+    if len(rows) <= _MAX_EXPANDED_LINES:
+        return rows
+    hidden = len(rows) - _MAX_EXPANDED_LINES
+    tail = rows[-_MAX_EXPANDED_LINES :]
+    return [f"… {hidden} earlier lines", *tail]
+
+
+_COLLAPSED_PREFIX = "▸ thinking  "
+_OPEN_HEADER = "▾ thinking"
+_CLOSED_HEADER = "▸ thinking"
+
+
+def thinking_commit_lines(text: str, width: int, *, expanded: bool) -> list[str]:
+    """Lines written into the transcript where the segment happened.
+
+    Collapsed is one labeled row. Expanded is the header plus the body.
+    """
+    width = max(1, width)
+    if not text.strip():
+        return []
+    if not expanded:
+        gap = cell_len(_COLLAPSED_PREFIX)
+        if width <= gap:
+            return [clip_cells(_CLOSED_HEADER, width)]
+        preview = summary_line(text, width - gap)
+        if not preview:
+            return [clip_cells(_CLOSED_HEADER, width)]
+        return [_COLLAPSED_PREFIX + preview]
+    body = thinking_body_lines(text, width)
+    if not body:
+        return [_OPEN_HEADER]
+    return [_OPEN_HEADER, *body]
 
 
 class ThinkingReel:
@@ -134,6 +178,13 @@ class ThinkingReel:
             return
         self.text += delta
         self._append_flat(delta)
+
+    def settle(self, width: int) -> None:
+        """Stop the marquee on the newest cells. An open body stays open."""
+        del width
+        if self.expanded:
+            return
+        self._end = cell_len(self._shown_text())
 
     def tick(self, width: int) -> None:
         """Advance the marquee one step. A line that still fits just catches up."""
@@ -199,21 +250,7 @@ class ThinkingReel:
 
     def expanded_body(self, width: int) -> str:
         """Wrapped buffered text. A long trace keeps the latest rows."""
-        width = max(1, width)
-        rows: list[str] = []
-        for source in self.text.splitlines():
-            rows.extend(wrap_cells(source.rstrip(), width))
-        while rows and not rows[0].strip():
-            rows.pop(0)
-        while rows and not rows[-1].strip():
-            rows.pop()
-        if not rows:
-            return ""
-        if len(rows) <= _MAX_EXPANDED_LINES:
-            return "\n".join(rows)
-        hidden = len(rows) - _MAX_EXPANDED_LINES
-        tail = rows[-_MAX_EXPANDED_LINES :]
-        return "\n".join([f"… {hidden} earlier lines", *tail])
+        return "\n".join(thinking_body_lines(self.text, width))
 
     def _shown_text(self) -> str:
         """The one-line marquee source. A trailing break is not a blank cell."""
