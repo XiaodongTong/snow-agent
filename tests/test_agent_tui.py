@@ -47,32 +47,22 @@ def test_app_builds_inline_with_banner_status_and_workspace(tmp_path: Path) -> N
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
-            # the banner opened the transcript: version, model, provider, cwd
             lines = transcript_lines(app)
-            assert lines[0].startswith(f"snow-agent {snow_agent_version}")
-            assert "gpt-6-luna" in lines[0]
-            assert "openai" in lines[0]
-            assert lines[1].startswith("cwd")
-            # a long path wraps inside the banner chunk; the pieces keep order
-            joined = "".join(lines[:6]).replace("\n", "").replace(" ", "")
-            assert str(app._tools.root) in joined
+            assert lines[0].startswith(f"snow-agent {snow_agent_version} ─")
+            assert lines[1].strip() == "gpt-6-luna · openai · thinking: default"
+            assert lines[2].strip() == "/ commands · ? help"
+            assert str(app.workspace_path) not in transcript(app)
             assert app.workspace_path == app._tools.root
             assert app.turn_running is False
             assert app.session is sessions[first.id]
-            # status row: state only, no enter/slash usage tutorial
-            status = str(app.query_one("#status", Static).content)
-            assert "ready" in status
-            assert "enter" not in status and "/ commands" not in status
-            assert "ctrl+j" not in status
-            # right side of the status row carries the model and flags (none on)
-            status_model = str(app.query_one("#status-model", Static).content)
-            assert status_model == "gpt-6-luna"
-                # the context row shows the workspace label (truncated at 80 cols)
-            workspace_label = str(app.query_one("#workspace", Static).content)
-            assert workspace_label.startswith("cwd ")
-            assert workspace_label.endswith("…")
-            hints = str(app.query_one("#hints", Static).content)
-            assert "ctrl+r" in hints and "ctrl+o" in hints and "ctrl+t" in hints
+            assert str(app.query_one("#status", Static).content) == "ready · ? help"
+            assert str(app.query_one("#status-model", Static).content) == "gpt-6-luna"
+            workspace = str(app.query_one("#workspace", Static).content)
+            assert workspace.startswith("…") and workspace.endswith("/ws")
+            composer = app.query_one("#composer")
+            assert composer.styles.border_top[0] == "solid"
+            assert composer.styles.border_bottom[0] == "solid"
+            assert str(app.query_one("#input-prompt", Static).content) == "❯"
             # inline region has no footer and no transcript widget
             assert not app.query("Footer")
             assert not app.query("#conversation")
@@ -849,15 +839,16 @@ def test_slash_menu_filters_and_tab_completes(tmp_path: Path) -> None:
             await pilot.pause()
             await pilot.press("/")
             await pilot.pause()
-            menu = app.query_one("#command-menu")
-            assert menu.display is True
-            prompts = [str(child.content) for child in menu.children]
-            assert any(prompt.startswith("/help") for prompt in prompts)
-            assert any(prompt.startswith("/model [ID]") for prompt in prompts)
+            menu = app.query_one("#command-menu", Static)
+            assert menu.display
+            prompts = str(menu.content).splitlines()
+            assert prompts[0].startswith("› /help")
+            assert prompts[1].strip().startswith("/model [ID]")
+            assert prompts[0].index("show commands") == prompts[1].index("pick a model")
+            assert len({span.style for span in menu.content.spans}) > 1
             await type_text(pilot, "he")
             await pilot.pause()
-            prompts = [str(child.content) for child in menu.children]
-            assert prompts == ["/help             show commands and key help"]
+            assert str(menu.content).split() == ["›", "/help", "show", "commands", "and", "key", "help"]
             # tab completes the highlighted candidate
             await pilot.press("tab")
             await pilot.pause()
@@ -902,14 +893,15 @@ def test_slash_menu_scrolls_through_all_commands(tmp_path: Path) -> None:
             await pilot.pause()
             await pilot.press("/")
             await pilot.pause()
-            menu = app.query_one("#command-menu")
-            assert len(menu.children) == len(CHAT_COMMANDS)
-            # navigate down to the last command (/quit) and verify it stays highlighted
-            for _ in range(len(CHAT_COMMANDS) - 1):
-                await pilot.press("down")
-                await pilot.pause()
-            assert "cmd-sel" in menu.children[-1].classes
-            assert "/quit" in str(menu.children[-1].content)
+            menu = app.query_one("#command-menu", Static)
+            assert f"1–4 of {len(CHAT_COMMANDS)}" in str(menu.content)
+            await pilot.press("up")  # wrap to the last candidate
+            await pilot.pause()
+            assert "› /quit" in str(menu.content)
+            assert f"{len(CHAT_COMMANDS) - 3}–{len(CHAT_COMMANDS)} of {len(CHAT_COMMANDS)}" in str(menu.content)
+            await pilot.press("down")
+            await pilot.pause()
+            assert "› /help" in str(menu.content)
 
     asyncio.run(scenario())
 
@@ -1156,15 +1148,10 @@ def test_narrow_terminal_keeps_region_usable(tmp_path: Path) -> None:
             assert status_model.region.height == 1
             assert workspace_label.region.height == 1
             assert box.has_focus
-            # the long absolute workspace path truncates on one row (never wraps)
-            resolved_str = str(long_ws.resolve())
-            banner_head = "".join(transcript_lines(app)[:6]).replace("\n", "").replace(" ", "")
-            assert resolved_str in banner_head  # full path in the banner
+            assert str(long_ws.resolve()) not in transcript(app)
             label = str(workspace_label.content)
-            assert label.startswith("cwd ")
-            assert label.endswith("…")
-            body = label[4:-1]  # the path text between "cwd " and the ellipsis
-            assert body and resolved_str.startswith(body)
+            assert label.startswith("…")
+            assert label.endswith("/subproject-gamma")
             assert cell_len(label) <= workspace_label.region.width
             # a long model id must not push the input off screen
             long_entry = second if len(second.id) > len(first.id) else first
@@ -1537,7 +1524,7 @@ def test_narrow_terminal_keeps_input_usable(tmp_path: Path) -> None:
     app = make_app(tmp_path, {first.id: session}, first, second)
 
     async def scenario() -> None:
-        async with app.run_test(size=(52, 16)) as pilot:
+        async with app.run_test(size=(38, 16)) as pilot:
             await pilot.pause()
             box = app.query_one("#input", TextArea)
             box.focus()

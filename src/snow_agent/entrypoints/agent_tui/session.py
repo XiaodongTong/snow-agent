@@ -125,7 +125,7 @@ class ChatSession:
         self._settled: object | None = None
         self._inbox_paused = False
         self.stopping = False
-        self.first_token_seen = False
+        self.streaming_text = False
         self.last_outcome = ""
         self._tools_running: dict[str, str] = {}
         self._exit_pending = False
@@ -201,6 +201,12 @@ class ChatSession:
             and self._goal is not None
             and self._goal.status in ("working", "verifying")
         )
+
+    @property
+    def goal_active_elapsed(self) -> float | None:
+        if self.goal_running and self._goal is not None:
+            return self._goal.active_elapsed()
+        return None
 
     @property
     def goal_pending_steering(self) -> tuple[str, ...]:
@@ -312,7 +318,7 @@ class ChatSession:
         self._goal_runner = runner
         self._inbox_paused = False
         ticket = self._active = object()
-        self.first_token_seen = False
+        self.streaming_text = False
         self.clear_outcome()
         self._changed()
         self._start_worker(self._run_goal(ticket, runner, mode))
@@ -373,7 +379,9 @@ class ChatSession:
             self._goal_hook("goal_started", event.snapshot)
         elif isinstance(event, GoalRoundStarted):
             self.goal_check_progress = None
+            self.streaming_text = False
             self._goal_hook("goal_round_started", event.round_no, event.max_rounds, event.steering)
+            self._changed()
         elif isinstance(event, GoalWorkerEvent):
             await self._present(event.event, self.entry.id)
         elif isinstance(event, GoalCheckStarted):
@@ -616,7 +624,7 @@ class ChatSession:
             self._changed()
             return
         ticket = self._active = object()
-        self.first_token_seen = False
+        self.streaming_text = False
         self.clear_outcome()
         self._presentation.begin_turn(item.text)
         self._changed()
@@ -709,8 +717,9 @@ class ChatSession:
     ) -> None:
         outcome = None
         if isinstance(event, (ThinkingDelta, TextDelta)):
-            if not self.first_token_seen:
-                self.first_token_seen = True
+            streaming_text = isinstance(event, TextDelta)
+            if self.streaming_text != streaming_text:
+                self.streaming_text = streaming_text
                 self._changed()
         elif isinstance(event, UsageUpdated):
             self.usage_snapshot = event.snapshot
@@ -720,6 +729,7 @@ class ChatSession:
             self._changed()
         elif isinstance(event, ToolCallFinished):
             self._tools_running.pop(event.call_id, None)
+            self.streaming_text = False
             self._changed()
         elif isinstance(event, SteerInjected):
             # The steers left the inbox at the loop's safe boundary: refresh

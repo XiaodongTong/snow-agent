@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import pytest
+from rich.cells import cell_len
 from textual.widgets import Static
 
 from _agent_tui_harness import (
@@ -15,9 +19,12 @@ from _agent_tui_harness import (
     press_enter_and_finish,
     transcript_lines,
     type_text,
+    wait_until,
 )
 from snow_agent.core.agent_loop import ContextUsageSnapshot, TurnFinished, UsageUpdated
+from snow_agent.core.agent_models import ThinkingChoice
 from snow_agent.core.agent_usage import TokenUsage
+from snow_agent.entrypoints.agent_tui.palette import SNOW_COLORS
 
 
 def _snapshot(
@@ -68,41 +75,79 @@ def test_usage_events_feed_the_status_badge(tmp_path: Path) -> None:
             await type_text(pilot, "hello")
             await press_enter_and_finish(app, pilot)
             badge = _status_model(app)
-            assert "ctx 12.4k/128k (10%)" in badge
+            assert "ctx ▱▱▱▱▱ 9%" in badge
             assert "tok 18.2k" in badge
             assert app._chat.usage_snapshot == snapshot
 
     asyncio.run(scenario())
 
 
-def test_status_badge_switches_alert_classes_at_thresholds(tmp_path: Path) -> None:
+def test_context_meter_colors_only_usage_at_warning_thresholds(tmp_path: Path) -> None:
     first, second = make_entries(tmp_path)
-    session = FakeTuiSession(first, [])
-    app = make_app(tmp_path, {first.id: session}, first, second)
+    app = make_app(tmp_path, {first.id: FakeTuiSession(first, [])}, first, second)
 
     async def scenario() -> None:
         async with app.run_test(size=(100, 28)) as pilot:
             await pilot.pause()
             widget = app.query_one("#status-model", Static)
+            for ratio, percent, color in (
+                (0.799, "79%", "secondary"),
+                (0.80, "80%", "warning"),
+                (0.949, "94%", "warning"),
+                (0.95, "95%", "error"),
+            ):
+                app._chat.usage_snapshot = _snapshot(context_ratio=ratio, context_source="estimated")
+                app._update_status_model()
+                content = widget.content
+                assert f"~{percent}" in content.plain
+                assert any(
+                    str(span.style) == SNOW_COLORS[color]
+                    and content.plain[span.start:span.end].startswith("ctx ")
+                    for span in content.spans
+                )
+                assert str(content.style) == SNOW_COLORS["tool"]
 
-            def classes() -> tuple[bool, bool]:
-                return ("ctx-warn" in widget.classes, "ctx-critical" in widget.classes)
+    asyncio.run(scenario())
 
-            app._chat.usage_snapshot = _snapshot()
+
+def test_status_layout_at_68_columns_preserves_branch_and_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path.resolve()))
+    first, second = make_entries(tmp_path)
+    first = replace(first, id="provider/very-long-model-name-with-宽字符")
+    app = make_app(tmp_path, {first.id: FakeTuiSession(first, [])}, first, second)
+    repo = app.workspace_path
+    subprocess.run(["git", "init", "-q", "-b", "feature/sidebar", str(repo)], check=True)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(120, 24)) as pilot:
+            workspace = app.query_one("#workspace", Static)
+            metadata = app.query_one("#status-model", Static)
+            app._chat.thinking = ThinkingChoice("thinking: high", "effort", effort="high")
+            app._chat.usage_snapshot = _snapshot(context_ratio=0.95)
+            app._writer.final_only = True
+            app._writer.tool_detail = True
             app._update_status_model()
-            assert classes() == (False, False)
-
-            app._chat.usage_snapshot = _snapshot(
-                context_ratio=0.83, context_tokens=106000
+            for width in (120, 80, 68):
+                await pilot.resize_terminal(width, 24)
+                await wait_until(lambda: "(feature/sidebar)" in str(workspace.content), pilot)
+                await pilot.pause()
+                assert str(workspace.content) == "~/ws (feature/sidebar)"
+                assert workspace.region.height == metadata.region.height == 1
+                assert workspace.region.right <= metadata.region.x < width
+                assert metadata.region.right <= width
+                assert cell_len(str(metadata.content)) <= metadata.region.width
+                assert "95%" in str(metadata.content) and "▰" in str(metadata.content)
+                assert "final" in str(metadata.content) and "detail" in str(metadata.content)
+                if width == 120:
+                    assert "thinking: high" in str(metadata.content)
+                    assert "tok 18.2k" in str(metadata.content)
+            subprocess.run(
+                ["git", "-C", str(repo), "symbolic-ref", "HEAD", "refs/heads/feature/updated"],
+                check=True,
             )
-            app._update_status_model()
-            assert classes() == (True, False)
-
-            app._chat.usage_snapshot = _snapshot(
-                context_ratio=0.96, context_tokens=123000
-            )
-            app._update_status_model()
-            assert classes() == (False, True)
+            await wait_until(lambda: "(feature/updated)" in str(workspace.content), pilot)
 
     asyncio.run(scenario())
 
@@ -154,7 +199,7 @@ def test_usage_updated_never_prints_into_transcript(tmp_path: Path) -> None:
             await type_text(pilot, "hello")
             await press_enter_and_finish(app, pilot)
             lines = transcript_lines(app)
-            assert not any("ctx 12.4k" in line for line in lines)
+            assert not any("ctx " in line or "tok 18.2k" in line for line in lines)
             assert not any("UsageUpdated" in line for line in lines)
             assert any("done" in line for line in lines)
 
@@ -199,6 +244,6 @@ def test_switch_model_refreshes_snapshot_for_new_window(tmp_path: Path) -> None:
             app._update_status_model()
             await pilot.pause()
             assert app._chat.usage_snapshot.context_window == 64000
-            assert "ctx 12.4k/64k (19%)" in _status_model(app)
+            assert "ctx ▰▱▱▱▱ 19%" in _status_model(app)
 
     asyncio.run(scenario())

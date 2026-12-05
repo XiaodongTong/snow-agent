@@ -888,7 +888,7 @@ def test_format_status_usage_badges() -> None:
         context_source="provider",
     )
     badge = format_status_usage(snapshot)
-    assert badge == "ctx 12.4k/128k (10%) · tok 18.2k"
+    assert badge == ("9%", "18.2k")
 
 
 def test_format_status_usage_marks_estimates() -> None:
@@ -906,7 +906,7 @@ def test_format_status_usage_marks_estimates() -> None:
         context_ratio=4200 / 128000,
         context_source="estimated",
     )
-    assert format_status_usage(snapshot) == "ctx ~4.2k/128k (3%) · tok 4.2k"
+    assert format_status_usage(snapshot) == ("~3%", "4.2k")
 
 
 def test_format_status_usage_without_window_shows_totals_only() -> None:
@@ -924,7 +924,7 @@ def test_format_status_usage_without_window_shows_totals_only() -> None:
         context_ratio=None,
         context_source="unknown",
     )
-    assert format_status_usage(snapshot) == "tok 18.2k (in 12.4k/out 5.8k)"
+    assert format_status_usage(snapshot) == (None, "18.2k")
 
 
 def test_format_status_usage_hidden_before_first_request() -> None:
@@ -940,7 +940,7 @@ def test_format_status_usage_hidden_before_first_request() -> None:
         context_ratio=0.0,
         context_source="unknown",
     )
-    assert format_status_usage(snapshot) is None
+    assert format_status_usage(snapshot) == (None, None)
 
 
 def test_format_run_usage_line_variants() -> None:

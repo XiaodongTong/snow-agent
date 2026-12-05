@@ -491,36 +491,20 @@ def _comma_count(value: int | None) -> str | None:
     return f"{value:,}" if value is not None else None
 
 
-def format_status_usage(snapshot: ContextUsageSnapshot) -> str | None:
-    """The compact status-bar badge, or ``None`` before the first request."""
+def format_status_usage(snapshot: ContextUsageSnapshot) -> tuple[str | None, str | None]:
+    """Compact context percentage and cumulative token count for the status bar."""
     if snapshot.session_requests == 0:
-        return None
-    parts: list[str] = []
-    if snapshot.context_window and snapshot.context_tokens is not None:
+        return None, None
+    shown = None
+    if snapshot.context_ratio is not None:
         prefix = "~" if snapshot.context_source == "estimated" else ""
-        percent = snapshot.context_ratio * 100 if snapshot.context_ratio else 0
-        if percent < 1:
-            shown = f"{percent:.1f}%"
-        else:
-            shown = f"{round(percent):.0f}%"
-        parts.append(
-            f"ctx {prefix}{_compact_count(snapshot.context_tokens)}/"
-            f"{_compact_count(snapshot.context_window)} ({shown})"
-        )
+        percent = round(snapshot.context_ratio * 100, 12)
+        shown = f"{prefix}{percent:.1f}%" if percent < 1 else f"{prefix}{int(percent)}%"
     session = snapshot.session_usage
     total = session.total_tokens
     if total is None:
         total = _total_of(session.input_tokens, session.output_tokens)
-    if total is not None:
-        if parts:
-            parts.append(f"tok {_compact_count(total)}")
-        else:
-            parts.append(
-                f"tok {_compact_count(total)}"
-                f" (in {_compact_count(session.input_tokens)}/"
-                f"out {_compact_count(session.output_tokens)})"
-            )
-    return " · ".join(parts) if parts else None
+    return shown, _compact_count(total)
 
 
 def format_run_usage_line(usage: Mapping[str, Any]) -> str | None:

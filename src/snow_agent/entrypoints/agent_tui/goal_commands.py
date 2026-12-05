@@ -14,15 +14,17 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from rich.cells import cell_len
+
 from ...core.agent_goal import (
     DEFAULT_CHECK_TIMEOUT_SECONDS,
     DEFAULT_MAX_DURATION_SECONDS,
     DEFAULT_MAX_ROUNDS,
     DEFAULT_MAX_STALLS,
+    MAX_GOAL_CHECKS,
     GoalBudget,
     GoalCriteria,
     GoalSnapshot,
-    MAX_GOAL_CHECKS,
     validate_goal_spec,
 )
 from ...core.agent_shell import MAX_BASH_COMMAND_CHARS
@@ -233,21 +235,20 @@ def _fit(variants: tuple[str, ...], width: int) -> str:
     """The widest variant that fits ``width`` columns (``0`` = unknown)."""
     if width <= 0:
         return variants[0]
-    return next((text for text in variants if len(text) <= width), variants[-1])
+    return next((text for text in variants if cell_len(text) <= width), variants[-1])
 
 
 def goal_status_view(chat: Any, *, width: int = 0) -> tuple[str, str] | None:
     """The ``#status`` text/class for an active goal, or ``None``.
 
-    ``width`` is the column budget left of the model badge. Each state lists
-    its text from most to least detailed and the first one that fits wins, so
-    the pause key hint and the ``/goal resume`` pointer survive a narrow
-    terminal (a long model id can leave the status fewer than 40 columns).
+    ``width`` is the column budget after the elapsed indicator. The pause
+    key and the ``/goal resume`` pointer survive as details are dropped.
     """
     snapshot = getattr(chat, "goal_snapshot", None)
     if snapshot is None:
         return None
-    rounds = f"{max(snapshot.current_round, snapshot.completed_rounds)}/{snapshot.budget.max_rounds}"
+    current = max(snapshot.current_round, snapshot.completed_rounds)
+    rounds = f"{current}/{snapshot.budget.max_rounds}"
     stopping = bool(getattr(chat, "stopping", False))
     running = bool(getattr(chat, "turn_running", False))
     if snapshot.status in ("working", "verifying"):
@@ -265,13 +266,14 @@ def goal_status_view(chat: Any, *, width: int = 0) -> tuple[str, str] | None:
             )
             phase = "verifying"
         elif snapshot.verify_phase == "reviewer":
-            detail = phase = "verifying (reviewer…)"
+            detail = "verifying (reviewer…)"
+            phase = "verifying"
         else:
             activity = getattr(chat, "current_tool", None)
             phase = "working"
             if activity:
                 detail = f"working (tool: {activity}…)"
-            elif getattr(chat, "first_token_seen", False):
+            elif getattr(chat, "streaming_text", False):
                 detail = "working (generating…)"
             else:
                 detail = "working (thinking…)"
@@ -341,7 +343,8 @@ def goal_info_line(chat: Any) -> str | None:
     snapshot = getattr(chat, "goal_snapshot", None)
     if snapshot is None:
         return None
-    return f"goal: {snapshot.status} (round {max(snapshot.current_round, snapshot.completed_rounds)}/{snapshot.budget.max_rounds})"
+    current = max(snapshot.current_round, snapshot.completed_rounds)
+    return f"goal: {snapshot.status} (round {current}/{snapshot.budget.max_rounds})"
 
 
 def format_goal_status(snapshot: GoalSnapshot) -> str:
@@ -350,9 +353,10 @@ def format_goal_status(snapshot: GoalSnapshot) -> str:
     checks = len(criteria.checks)
     review_label = "reviewer on" if criteria.reviewer else "reviewer off"
     elapsed = snapshot.active_elapsed_seconds
+    current = max(snapshot.current_round, snapshot.completed_rounds)
     lines = [
         f"goal {snapshot.goal_id} · {snapshot.status}"
-        f" (round {max(snapshot.current_round, snapshot.completed_rounds)}/{snapshot.budget.max_rounds},"
+        f" (round {current}/{snapshot.budget.max_rounds},"
         f" stalls {snapshot.consecutive_stalls}/{snapshot.budget.max_stalls})"
     ]
     if snapshot.stop_reason:

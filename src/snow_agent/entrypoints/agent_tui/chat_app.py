@@ -3,14 +3,16 @@
 The app never owns the screen: it runs inline and finalizes transcript output
 into the terminal's normal buffer via ``write_transcript``, so the terminal's
 own scrollback handles history. Only a small live region at the end of the
-buffer belongs to the app: queue view, slash menu, draft input, status and
-context rows.
+buffer belongs to the app: recent output, pending previews, draft input,
+activity and workspace information.
 """
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 from rich.cells import cell_len
@@ -20,16 +22,21 @@ from rich.text import Text
 from textual.app import WINDOWS, App, ComposeResult
 from textual.binding import Binding
 from textual.color import Color, ColorParseError
-from textual.containers import Horizontal, VerticalScroll
+from textual.containers import Horizontal
 from textual.geometry import Offset
 from textual.widgets import Static
 
-from ...core.agent_usage import format_status_usage, format_usage_detail, resolve_context_window
+from ...core.agent_usage import format_usage_detail, resolve_context_window
 from ...core.errors import SnowError
 from .commands import CHAT_COMMANDS
 from .exit_keys import _EXIT_CONFIRM_TEXT, _EXIT_WINDOW_SECONDS
-from .goal_commands import goal_info_line, goal_status_view, goal_steering_lines, run_goal_command
+from .goal_commands import goal_info_line, goal_steering_lines, run_goal_command
 from .input import ChatInput
+from .palette import (
+    SNOW_INLINE_THEME_NAME,
+    build_textual_inline_theme,
+    default_transcript_palette,
+)
 from .pickers import (
     _THINKING_CANCEL,
     _THINKING_DEFAULT,
@@ -42,11 +49,6 @@ from .provider_setup import (
     _default_catalog_loader,
     _default_model_lister,
     _default_provider_saver,
-)
-from .palette import (
-    SNOW_INLINE_THEME_NAME,
-    build_textual_inline_theme,
-    default_transcript_palette,
 )
 from .search_setup import (
     SearchKeyScreen,
@@ -64,12 +66,18 @@ from .session_picker import (
     format_sessions_listing,
 )
 from .setup_hosts import ProviderSetupScreen
+from .status import (
+    STATUS_TICK_SECONDS,
+    activity_prefix,
+    activity_status,
+    current_branch,
+    status_metadata,
+    workspace_path_label,
+)
 from .terminal import EofAwareLinuxInlineDriver
+from .tool_detail import clip_cells
 from .transcript import TranscriptWriter
 from .turn_tail import TurnTail
-
-#: The context row's fixed key hints (right side).
-_CONTEXT_HINTS = "? help · ctrl+r history · ctrl+o tool detail · ctrl+t final-only"
 
 
 def _one_line(text: str) -> str:
@@ -120,46 +128,52 @@ class AgentTuiApp(App[None]):
     }
     #queue-view {
         height: auto;
-        max-height: 4;
         color: $secondary;
         background: transparent;
+        padding: 0 2;
         display: none;
     }
     #command-menu {
         height: auto;
-        max-height: 5;
         background: transparent;
-        border-left: thick $text-muted;
-        padding: 0 1;
-        overflow-y: auto;
-        scrollbar-size: 0 0;
+        border-left: solid $border-blurred;
+        padding-right: 1;
         display: none;
     }
-    #command-menu .cmd {
-        color: $text-muted;
-    }
-    #command-menu .cmd-sel {
+    #composer {
+        height: auto;
         background: transparent;
+        border-top: solid $border-blurred;
+        border-bottom: solid $border-blurred;
+        padding: 0 1;
+    }
+    #input-prompt {
+        width: 2;
+        height: 1;
         color: $accent;
-        text-style: bold;
     }
     #input {
+        width: 1fr;
         height: auto;
         min-height: 1;
-        max-height: 8;
         border: none;
-        border-left: thick $accent;
         background: transparent;
-        padding: 0 1;
+        padding: 0;
+        scrollbar-size: 0 0;
     }
     #input .text-area--cursor-line {
         background: transparent;
     }
-    #status-row {
-        height: 1;
+    #input .text-area--placeholder {
+        color: $text-muted;
+    }
+    #status, #status-model, #workspace, #queue-view, #command-menu {
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
     }
     #status {
-        width: 1fr;
+        height: 1;
+        padding: 0 1;
         color: $text-muted;
     }
     #status.status-busy {
@@ -177,26 +191,14 @@ class AgentTuiApp(App[None]):
     }
     #status-model {
         width: auto;
-        color: $text-muted;
-    }
-    #status-model.ctx-warn {
-        color: $warning;
-    }
-    #status-model.ctx-critical {
-        color: $error;
+        height: 1;
     }
     #context-row {
         height: 1;
+        padding: 0 1;
     }
     #workspace {
         width: 1fr;
-        min-width: 12;
-        height: 1;
-        overflow: hidden;
-        color: $text-muted;
-    }
-    #hints {
-        width: auto;
         height: 1;
         color: $text-muted;
     }
@@ -242,6 +244,8 @@ class AgentTuiApp(App[None]):
         self._workspace = (
             resolved_root if isinstance(resolved_root, Path) else Path(workspace).resolve()
         )
+        self._workspace_path_label = workspace_path_label(self._workspace)
+        self._branch = ""
         self._config_path = Path(config_path) if config_path is not None else _default_models_path()
         self._persistence = persistence
         self._initial_turns = tuple(initial_turns)
@@ -257,9 +261,17 @@ class AgentTuiApp(App[None]):
         self._search_remover = search_remover
         self._status_widget = Static("", id="status", markup=False)
         self._status_model_widget = Static("", id="status-model", markup=False)
+        self._workspace_widget = Static("", id="workspace", markup=False)
+        self._status_text = ""
+        self._status_class = "status-idle"
+        self._active_since: float | None = None
+        self._activity_timer: Any = None
         self._queue_view = Static("", id="queue-view", markup=False)
-        self._command_menu = VerticalScroll(id="command-menu")
+        self._command_menu = Static("", id="command-menu", markup=False)
         self._input = ChatInput(self, self._command_menu, id="input")
+        self._composer = Horizontal(
+            Static("❯", id="input-prompt", markup=False), self._input, id="composer"
+        )
         self._transcript_chunks: list[str] = []
         self._turn_tail = TurnTail(
             self.write_transcript_or_sink, self._page_budget, self._theme_style,
@@ -348,17 +360,12 @@ class AgentTuiApp(App[None]):
         """Every emitted transcript chunk in order; the headless test sink."""
         return "".join(self._transcript_chunks)
 
-    def workspace_text(self) -> str:
-        return f"cwd {self._workspace}"
-
     def header_text(self) -> str:
-        """Banner title tail: model, provider and thinking label."""
+        """Banner model, provider and thinking label."""
         entry = self.current_entry
-        parts = [f"{entry.id} · {entry.display_provider}"]
-        if self.current_thinking is not None:
-            # the label already reads "thinking: <intensity>"
-            parts.append(self.current_thinking.label)
-        return " · ".join(parts)
+        choice = self.current_thinking
+        intensity = choice.label if choice is not None else "thinking: default"
+        return f"{entry.id} · {entry.display_provider} · {intensity}"
 
     def _session_info(self) -> str:
         entry = self.current_entry
@@ -387,27 +394,25 @@ class AgentTuiApp(App[None]):
     # ---- layout -----------------------------------------------------------
 
     def compose(self) -> ComposeResult:
+        yield self._turn_tail
         yield self._queue_view
         yield self._command_menu
-        yield self._turn_tail
-        yield self._input
-        with Horizontal(id="status-row"):
-            yield self._status_widget
-            yield self._status_model_widget
+        yield self._composer
+        yield self._status_widget
         with Horizontal(id="context-row"):
-            yield Static(self.workspace_text(), id="workspace", markup=False)
-            yield Static(_CONTEXT_HINTS, id="hints", markup=False)
+            yield self._workspace_widget
+            yield self._status_model_widget
 
     def on_mount(self) -> None:
         self._writer.width = max(1, self.size.width)
         self._input.focus()
         self._update_status()
         self._update_status_model()
-        self.call_after_refresh(self._sync_workspace_label)
+        self._check_branch()
+        self.set_interval(2, self._check_branch)
         from ... import __version__
 
-        title = f"snow-agent {__version__} · {self.header_text()}"
-        self._writer.banner(title, str(self._workspace))
+        self._writer.banner(f"snow-agent {__version__}", self.header_text())
         if self._initial_turns:
             self._writer.replay_session(
                 self._current_session_id() or "",
@@ -420,25 +425,24 @@ class AgentTuiApp(App[None]):
         self._writer.visual_thinking = not self.is_headless
 
     def on_unmount(self) -> None:
+        if self._activity_timer is not None:
+            self._activity_timer.stop()
         self._chat.shutdown()
 
     def on_resize(self, event: Any) -> None:
         self._writer.width = max(1, event.size.width)
-        self.fit_page()
-        self.call_after_refresh(self._sync_workspace_label)
+        self._update_status(width=event.size.width)
+        self._update_status_model(width=event.size.width)
+        self.call_after_refresh(self.fit_page)
 
-    def _sync_workspace_label(self) -> None:
-        """Keep the workspace on one context row, ellipsized when too long."""
-        try:
-            widget = self.query_one("#workspace", Static)
-        except Exception:  # noqa: BLE001 - before compose or during teardown
-            return
-        label = self.workspace_text()
-        width = widget.region.width
-        if width > 0 and cell_len(label) > width:
-            cut = max(1, width - cell_len("cwd ") - 1)
-            label = f"cwd {str(self._workspace)[:cut]}…"
-        widget.update(label)
+    def _check_branch(self) -> None:
+        self.run_worker(self._refresh_branch, group="workspace-branch", exclusive=True)
+
+    async def _refresh_branch(self) -> None:
+        branch = await asyncio.to_thread(current_branch, self._workspace)
+        if branch != self._branch:
+            self._branch = branch
+            self._update_status_model()
 
     # ---- transcript output ----------------------------------------------------
     #
@@ -477,10 +481,10 @@ class AgentTuiApp(App[None]):
 
     def _page_budget(self) -> int:
         used = 2  # status and context rows
-        for widget in (self._queue_view, self._command_menu, self._input):
+        for widget in (self._queue_view, self._command_menu, self._composer):
             if widget.display:
-                used += widget.size.height
-        return max(6, self.size.height - used)
+                used += widget.region.height
+        return max(0, self.size.height - used)
 
     def fit_page(self) -> None:
         self._turn_tail.fit()
@@ -512,94 +516,62 @@ class AgentTuiApp(App[None]):
 
     # ---- status rows ----------------------------------------------------------
 
-    def _pending_counts(self) -> str:
-        """`1 steer, 2 queued`-style counts of the pending inbox items."""
-        parts = []
-        if self._chat.pending_steers:
-            parts.append(f"{len(self._chat.pending_steers)} steer")
-        if self._chat.pending_queues:
-            parts.append(f"{len(self._chat.pending_queues)} queued")
-        return ", ".join(parts)
+    def _update_status(self, *, width: int | None = None) -> None:
+        if self.turn_running and self._active_since is None:
+            self._active_since = monotonic()
+        elif not self.turn_running:
+            self._active_since = None
+        columns = self.size.width if width is None else width
+        exit_prompt = self._exit_prompt_text if self._exit_window_open else None
+        text, state_class = activity_status(
+            self._chat, max(1, columns - 2 - cell_len(self._activity_prefix())), exit_prompt,
+        )
+        if state_class != self._status_class:
+            self._status_widget.remove_class(self._status_class)
+            self._status_widget.add_class(state_class)
+            self._status_class = state_class
+        self._status_text = text
+        if state_class == "status-busy" and self._active_since is not None:
+            if self._activity_timer is None:
+                self._activity_timer = self.set_interval(STATUS_TICK_SECONDS, self._render_status)
+        elif self._activity_timer is not None:
+            self._activity_timer.stop()
+            self._activity_timer = None
+        self._render_status(columns)
 
-    def _update_status(self) -> None:
-        chat = self._chat
-        has_pending = chat.has_pending_inbox
-        activity = chat.current_tool
-        state_class = "status-idle"
-        # The model badge takes its columns first; the goal text adapts to
-        # what remains so its ctrl+c / resume hint is never the part cut off.
-        goal_view = goal_status_view(chat, width=self.size.width - len(self._model_status_text()))
-        if self._exit_window_open:
-            text = self._exit_prompt_text
-            state_class = "status-exit"
-        elif goal_view is not None:
-            text, state_class = goal_view
-        elif chat.stopping:
-            text = "stopping…"
-            state_class = "status-busy"
-        elif chat.turn_running:
-            state_class = "status-busy"
-            if activity:
-                activity_label = f"tool: {activity}…"
-            elif chat.first_token_seen:
-                activity_label = "generating…"
-            else:
-                activity_label = "thinking…"
-            # Narrow terminals keep only the stop hint; the steer / queue
-            # gestures stay documented in /help.
-            if self.size.width and self.size.width < 68:
-                text = f"{activity_label}  ctrl+c stop"
-            else:
-                text = f"{activity_label}  enter steer · ctrl+n queue · ctrl+c stop"
-        elif chat.queue_paused and has_pending:
-            text = f"paused ({self._pending_counts()}) · enter resume · ↑ edit"
-            if chat.pending_queues and not chat.pending_steers:
-                text += " · ctrl+p steer"
-            state_class = "status-paused"
-        elif chat.last_outcome == "failed":
-            text = "failed · retry or /model"
-            state_class = "status-error"
-        elif chat.last_outcome == "cancelled":
-            text = "stopped"
-        else:
-            text = "ready"
-        if (
-            has_pending
-            and not chat.turn_running
-            and not chat.queue_paused
-            and not self._exit_window_open
-        ):
-            text += f" · {self._pending_counts()}"
-        for cls in ("status-idle", "status-busy", "status-paused", "status-error", "status-exit"):
-            self._status_widget.remove_class(cls)
-        self._status_widget.add_class(state_class)
-        self._status_widget.update(text)
+    def _activity_prefix(self) -> str:
+        if self._active_since is None:
+            return ""
+        elapsed = monotonic() - self._active_since
+        goal_elapsed = self._chat.goal_active_elapsed
+        return activity_prefix(elapsed, elapsed if goal_elapsed is None else goal_elapsed)
 
-    def _model_status_text(self) -> str:
-        """The model badge: model id, thinking, view flags and usage."""
-        parts = [self.current_entry.id]
-        if self.current_thinking is not None:
-            parts.append(self.current_thinking.label)
+    def _render_status(self, width: int | None = None) -> None:
+        prefix = self._activity_prefix() if self._status_class == "status-busy" else ""
+        columns = self.size.width if width is None else width
+        self._status_widget.update(
+            clip_cells(prefix + self._status_text, columns - 2), layout=False,
+        )
+
+    def _update_status_model(self, *, width: int | None = None) -> None:
+        views = []
         if self._writer.final_only:
-            parts.append("final-only")
+            views.append("final-only")
         if self._writer.tool_detail:
-            parts.append("tool-detail")
-        snapshot = getattr(self._chat, "usage_snapshot", None)
-        badge = format_status_usage(snapshot) if snapshot is not None else None
-        if badge:
-            parts.append(badge)
-        return " · ".join(parts)
-
-    def _update_status_model(self) -> None:
-        snapshot = getattr(self._chat, "usage_snapshot", None)
-        for cls in ("ctx-warn", "ctx-critical"):
-            self._status_model_widget.remove_class(cls)
-        if snapshot is not None and snapshot.context_ratio is not None:
-            if snapshot.context_ratio >= 0.95:
-                self._status_model_widget.add_class("ctx-critical")
-            elif snapshot.context_ratio >= 0.80:
-                self._status_model_widget.add_class("ctx-warn")
-        self._status_model_widget.update(self._model_status_text())
+            views.append("tool-detail")
+        thinking = self.current_thinking
+        columns = self.size.width if width is None else width
+        workspace, model = status_metadata(
+            max(0, columns - 2),
+            path=self._workspace_path_label,
+            branch=self._branch,
+            model=self.current_entry.id,
+            thinking=thinking.label if thinking is not None else "",
+            views=tuple(views),
+            usage=self._chat.usage_snapshot,
+        )
+        self._workspace_widget.update(workspace)
+        self._status_model_widget.update(model)
 
     def _session_changed(self) -> None:
         self._refresh_queue_view()

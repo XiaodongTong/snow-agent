@@ -53,8 +53,8 @@ _CTRL_O = "\x0f"
 _CTRL_T = "\x14"
 _ESC = "\x1b"
 
-#: The fixed hints text of the context row: every base region frame ends with it.
-_CONTEXT_HINTS = "? help · ctrl+r history · ctrl+o tool detail · ctrl+t final-only"
+#: The idle activity row in a base region frame.
+_IDLE_STATUS = "ready · ? help"
 
 _EXIT_TAIL_SEQUENCES = (
     b"\x1b[?2004l",  # bracketed paste off
@@ -229,7 +229,7 @@ def _assert_clean_exit_tail(raw: bytes) -> None:
 def test_inline_startup_bytes_and_clean_exit(tmp_path: Path) -> None:
     """Startup contract of the raw stream, then a clean /exit exit tail.
 
-    The banner and cwd line print before the first region frame; the stream
+    The banner prints before the first region frame; the stream
     never enters the alternate screen, never enables motion mouse tracking, never
     clears the normal buffer, pushes Kitty disambiguate flag 1 exactly once,
     and quitting restores bracketed paste / Kitty / cursor / focus state.
@@ -240,23 +240,17 @@ def test_inline_startup_bytes_and_clean_exit(tmp_path: Path) -> None:
     workspace.mkdir()
     cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
     try:
-        cli.wait_for("ready")
+        cli.wait_for("/workspace")
         raw = cli.raw_output()
         _assert_no_screen_takeover(raw)
         plain = _plain(cli)
         banner_position = plain.find("snow-agent ")
-        cwd_position = plain.find("cwd ")
-        first_frame_position = plain.find(_CONTEXT_HINTS)
-        assert banner_position >= 0, "banner title missing from the stream"
-        assert cwd_position > banner_position, "cwd line must follow the banner title"
-        assert first_frame_position >= 0, "region hints missing from the stream"
-        assert cwd_position < first_frame_position, (
-            "the banner (title + cwd) must print before the first region frame"
-        )
-        assert "ready" in plain, "status row (state ready) missing"
-        # the banner cwd line hard-wraps at terminal width for long paths
-        unwrapped = plain.replace("\n", "")
-        assert f"cwd {workspace.resolve()}" in unwrapped, "resolved workspace missing"
+        model_position = plain.find("e2e-chat-model", banner_position)
+        help_position = plain.find("/ commands · ? help", model_position)
+        frame_position = plain.find(_IDLE_STATUS, help_position)
+        assert 0 <= banner_position < model_position < help_position < frame_position
+        assert str(workspace.resolve()) not in plain[:frame_position]
+        assert "/workspace" in plain[frame_position:]
 
         _submit(cli, "/exit")
         exit_code = cli.wait_exit(timeout=10)
@@ -283,7 +277,7 @@ def test_inline_streamed_turn_order_tool_call_and_files_note(tmp_path: Path) -> 
     cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
     try:
         cli.wait_for("ready")
-        banner_position = _plain(cli).find("cwd ")
+        banner_position = _plain(cli).find("snow-agent ")
         _submit(cli, _TURN_MESSAGE)
         _wait_chat_requests(endpoints, 2)
         plain = _wait_plain(cli, "files: answer.md")
@@ -345,7 +339,7 @@ def test_inline_view_switches_clear_divider_and_model_popup(tmp_path: Path) -> N
         _wait_plain_after(cli, _FINAL_ONLY_BADGE, idle)
         idle = len(_plain(cli))
         _press(cli, _CTRL_T)
-        _wait_plain_after(cli, _CONTEXT_HINTS, idle)  # a frame rendered after it
+        _wait_plain_after(cli, "? help", idle)  # the rest of the activity row
         later = _plain(cli)[idle:]
         assert _FINAL_ONLY_BADGE not in later, "final-only stayed on after ctrl+t"
         assert _TOOL_DETAIL_BADGE in later, "ctrl+t must leave tool detail on"
@@ -355,7 +349,7 @@ def test_inline_view_switches_clear_divider_and_model_popup(tmp_path: Path) -> N
         # /clear prints the divider line, followed by a re-rendered region
         _submit(cli, "/clear")
         divider_position = _wait_plain(cli, _CLEAR_DIVIDER).find(_CLEAR_DIVIDER)
-        _wait_plain_after(cli, _CONTEXT_HINTS, divider_position)
+        _wait_plain_after(cli, _IDLE_STATUS, divider_position)
 
         _assert_no_screen_takeover(cli.raw_output())
 
@@ -371,7 +365,7 @@ def test_inline_view_switches_clear_divider_and_model_popup(tmp_path: Path) -> N
         # further picker frame follows
         _press(cli, _ESC)
         settled = _plain(cli).rfind(_MODEL_PICKER_TITLE)
-        _wait_plain_after(cli, _CONTEXT_HINTS, settled)
+        _wait_plain_after(cli, "? help", settled)
         time.sleep(1.0)
         count_after_escape = _plain(cli).count(_MODEL_PICKER_TITLE)
         time.sleep(1.0)
@@ -440,8 +434,7 @@ _DUMMY_CMDS = (
 )
 _DUMMY_NEEDLES = ("inline-e2e-dummy-one", "inline-e2e-dummy-two", "inline-e2e-dummy-3")
 _PROMPT = "e2e-prompt$"
-#: Two rows per turn on the 28-row pane's page (25 rows): this many turns
-#: push the first ones into the scrollback.
+#: Enough turns in the 28-row pane to push the first ones into scrollback.
 _TURN_COUNT = 16
 
 
@@ -561,10 +554,10 @@ def test_tmux_scrollback_shares_terminal_history(tmp_path: Path) -> None:
 
         # the live region occupies the last rows: input, status, context row
         lines = _visible_lines(visible)
-        assert lines[-1].startswith("cwd "), f"context row not last: {lines[-3:]!r}"
-        assert _CONTEXT_HINTS in lines[-1]
-        assert lines[-2].strip().startswith("ready"), f"status row not above: {lines[-3:]!r}"
-        assert "Message Snow" in lines[-3], f"input row missing: {lines[-3:]!r}"
+        assert "e2e-chat-model" in lines[-1] and "/workspace" in lines[-1], lines[-5:]
+        assert lines[-2].strip() == _IDLE_STATUS, lines[-5:]
+        assert lines[-3].startswith("─") and lines[-5].startswith("─"), lines[-5:]
+        assert "❯ Message Snow" in lines[-4], lines[-5:]
 
         # /exit returns to the shell; the prompt follows the last transcript line
         _tmux_type("/exit")
@@ -677,7 +670,7 @@ def test_tmux_turn_taller_than_the_terminal_lands_once_and_the_chat_goes_on(tmp_
             # the turn ended and the live region still owns the last rows
             visible = _visible_lines(_tmux_capture())
             assert visible[-2].strip().startswith("ready"), f"turn {turn} never ended"
-            assert visible[-1].startswith("cwd "), f"context row not last: {visible[-3:]!r}"
+            assert "e2e-chat-model" in visible[-1], visible[-5:]
 
         _tmux_type("/exit")
         _tmux_key("Enter")
@@ -722,7 +715,7 @@ def test_inline_ctrl_o_opens_the_rows_a_turn_left_on_the_page(tmp_path: Path) ->
 
         settled = len(_plain(cli))
         _press(cli, _CTRL_O)
-        _wait_plain_after(cli, _CONTEXT_HINTS, settled)  # a frame rendered after it
+        _wait_plain_after(cli, "? help", settled)  # the rest of the activity row
         later = _plain(cli)[settled:]
         assert "▾ thinking" not in later and "│ 1 + created by the inline e2e turn" not in later
         assert _TOOL_DETAIL_BADGE not in later

@@ -1,0 +1,199 @@
+"""Single-line chat status formatting and workspace branch lookup."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from rich.cells import cell_len
+from rich.text import Text
+
+from ...core.agent_usage import ContextUsageSnapshot, format_status_usage
+from .goal_commands import goal_status_view
+from .palette import SNOW_COLORS
+from .tool_detail import clip_cells
+
+if TYPE_CHECKING:
+    from .session import ChatSession
+
+SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+STATUS_TICK_SECONDS = 0.12
+
+
+def activity_prefix(elapsed: float, active_elapsed: float) -> str:
+    frame = SPINNER_FRAMES[int(elapsed / STATUS_TICK_SECONDS) % len(SPINNER_FRAMES)]
+    minutes, seconds = divmod(int(active_elapsed), 60)
+    return f"{frame} {minutes}:{seconds:02} · "
+
+
+def activity_status(chat: ChatSession, width: int, exit_prompt: str | None) -> tuple[str, str]:
+    """The active phase or idle state and its available key hints."""
+    if exit_prompt:
+        return exit_prompt, "status-exit"
+    goal_view = goal_status_view(chat, width=width)
+    if goal_view is not None:
+        text, state = goal_view
+        steer_hint = " · enter steer"
+        if chat.goal_running and not chat.stopping and cell_len(text + steer_hint) <= width:
+            text += steer_hint
+        return text, state
+    if chat.stopping:
+        return "stopping…", "status-busy"
+    if chat.turn_running:
+        if chat.current_tool:
+            phase = f"tool: {chat.current_tool}…"
+        else:
+            phase = "generating…" if chat.streaming_text else "thinking…"
+        stop_hint = " · ctrl+c stop"
+        if width <= cell_len(stop_hint):
+            return "ctrl+c stop", "status-busy"
+        steer_hint = " · enter steer"
+        if cell_len(phase + stop_hint + steer_hint) <= width:
+            stop_hint += steer_hint
+        return clip_cells(phase, width - cell_len(stop_hint)) + stop_hint, "status-busy"
+    pending = ", ".join(
+        f"{count} {label}"
+        for count, label in (
+            (len(chat.pending_steers), "steer"), (len(chat.pending_queues), "queued"),
+        )
+        if count
+    )
+    if pending and chat.queue_paused:
+        text = f"paused ({pending}) · enter resume"
+        if cell_len(text) > width:
+            text = "paused · enter resume"
+        for hint in (" · ↑ edit", " · ctrl+p steer" if not chat.pending_steers else ""):
+            if cell_len(text + hint) <= width:
+                text += hint
+        return text, "status-paused"
+    if chat.last_outcome == "failed":
+        return "failed · retry or /model", "status-error"
+    text = "stopped" if chat.last_outcome == "cancelled" else "ready · ? help"
+    if pending:
+        text += f" · {pending}"
+    return text, "status-idle"
+
+
+def current_branch(workspace: Path) -> str:
+    """Read a named HEAD from a worktree, including an unborn branch."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(workspace), "symbolic-ref", "--quiet", "HEAD"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=1,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    ref = result.stdout.strip()
+    if result.returncode != 0 or not ref.startswith("refs/heads/"):
+        return ""
+    return ref.removeprefix("refs/heads/")
+
+
+def workspace_path_label(workspace: Path) -> str:
+    home = Path.home().resolve()
+    if workspace == home:
+        return "~"
+    if workspace.is_relative_to(home):
+        path = f"~/{workspace.relative_to(home)}"
+    else:
+        path = str(workspace)
+    return Text(" ".join(path.splitlines())).plain.replace("\t", " ")
+
+
+def _workspace_label(path: str, branch: str, width: int) -> str:
+    # Keep the named branch whole when possible. Long branch names still
+    # leave space for the last directory, and shorten from the left too.
+    path_minimum = min(cell_len(path.rsplit("/", 1)[-1]) or 1, max(1, width // 2))
+    branch_width = width - path_minimum - 3
+    suffix = ""
+    if branch and branch_width > 0:
+        suffix = f" ({clip_cells(branch, branch_width, from_left=True)})"
+    path_width = width - cell_len(suffix)
+    if path.startswith("~/") and cell_len(path) > path_width >= 4:
+        path = "~/" + clip_cells(path[2:], path_width - 2, from_left=True)
+    else:
+        path = clip_cells(path, path_width, from_left=True)
+    return path + suffix
+
+
+def _context_meter(ratio: float, slots: int) -> Text:
+    fill = min(slots, max(0, round(ratio * slots)))
+    bar = Text("▰" * fill)
+    bar.append("▱" * (slots - fill), style=SNOW_COLORS["divider"])
+    return bar
+
+
+def status_metadata(
+    width: int,
+    *,
+    path: str,
+    branch: str,
+    model: str,
+    thinking: str,
+    views: tuple[str, ...],
+    usage: ContextUsageSnapshot | None,
+) -> tuple[str, Text]:
+    """Allocate one row between the workspace and model, view and usage badges."""
+    separator = " · "
+    gap = 2
+    path_tail = path.rsplit("/", 1)[-1]
+    branch_suffix = f" ({branch})" if branch else ""
+    path_floor = min(cell_len(path_tail + branch_suffix) + 3, width // 3)
+    model_floor = min(cell_len(model), 10)
+    metadata_width = max(0, width - path_floor - gap)
+    percent, total = format_status_usage(usage) if usage is not None else (None, None)
+    ratio = usage.context_ratio if usage is not None and usage.context_ratio is not None else 0
+    context_style = SNOW_COLORS[
+        "error" if ratio >= 0.95 else "warning" if ratio >= 0.80 else "secondary"
+    ]
+
+    def badges(
+        thinking_label: str, view_labels: tuple[str, ...], slots: int, tokens: str | None
+    ) -> Text:
+        parts = []
+        if thinking_label:
+            parts.append(Text(thinking_label, style=SNOW_COLORS["note"]))
+        parts.extend(Text(view, style=SNOW_COLORS["accent"]) for view in view_labels)
+        if percent:
+            context = Text("ctx ", style=context_style)
+            if slots:
+                context.append_text(_context_meter(ratio, slots))
+                context.append(" ")
+            context.append(percent)
+            parts.append(context)
+        if tokens:
+            parts.append(Text(f"tok {tokens}", style=SNOW_COLORS["note"]))
+        return Text(separator, style=SNOW_COLORS["divider"]).join(parts)
+
+    short_views = tuple(view.removesuffix("-only").removeprefix("tool-") for view in views)
+    intensity = thinking.removeprefix("thinking: ")
+    fallback_total = None if percent else total
+    variants = (
+        (thinking, views, 5, total),
+        (intensity, views, 5, fallback_total),
+        (intensity, short_views, 5, fallback_total),
+        ("", short_views, 3, fallback_total),
+        ("", short_views, 0, fallback_total),
+        ("", (), 0, fallback_total),
+        ("", (), 0, None),
+    )
+    for variant in variants:
+        details = badges(*variant)
+        details_width = details.cell_len + (cell_len(separator) if details else 0)
+        if model_floor + details_width <= metadata_width:
+            break
+    else:
+        # At very small widths even the lower-priority model can disappear.
+        details.truncate(metadata_width, overflow="ellipsis")
+        return _workspace_label(path, branch, width - details.cell_len - gap), details
+
+    right = Text(clip_cells(model, metadata_width - details_width), style=SNOW_COLORS["tool"])
+    if details:
+        right.append(separator, style=SNOW_COLORS["divider"])
+        right.append_text(details)
+    return _workspace_label(path, branch, width - right.cell_len - gap), right
