@@ -5,8 +5,7 @@ finalizes transcript output into the terminal's normal
 buffer via :meth:`AgentTuiApp.write_transcript`, so the terminal's own
 scrollback, scrollbar and selection handle history. Only a small live region
 at the end of the buffer belongs to the app: queued messages, the slash
-menu, the draft input, the status row and the context row. Modal popups are
-bounded inline screens on top of that region.
+menu, the draft input, the status row and the context row.
 """
 
 from __future__ import annotations
@@ -670,7 +669,7 @@ class AgentTuiApp(App[None]):
 
     def handle_ctrl_c(self) -> None:
         if self._exit_window_open:
-            self._chat.request_exit(immediate=True)
+            self.request_exit(immediate=True)
             return
         if len(self.screen_stack) > 1:
             if isinstance(self.screen, ProviderSetupScreen):
@@ -704,9 +703,10 @@ class AgentTuiApp(App[None]):
         self._sync_modal_exit_hint(None)
         self._update_status()
 
-    def request_exit(self) -> None:
+    def request_exit(self, immediate: bool = False) -> None:
         self.cancel_exit_window()
-        self._chat.request_exit()
+        self._turn_tail.flush()
+        self._chat.request_exit(immediate=immediate)
 
     # ---- commands ---------------------------------------------------------------
 
