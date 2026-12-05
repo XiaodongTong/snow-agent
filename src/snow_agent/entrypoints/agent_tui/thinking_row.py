@@ -19,6 +19,9 @@ class ThinkingRow:
     def __init__(self, expanded: bool = False) -> None:
         self.reel = ThinkingReel()
         self.reel.expanded = expanded
+        #: The separator blank this segment prints ahead of its text, like any
+        #: other block's chunk. Decided when the row enters the page.
+        self.lead = False
 
     @property
     def expanded(self) -> bool:
@@ -29,22 +32,25 @@ class ThinkingRow:
         return self.reel.text
 
     def lines(self, width: int) -> list[str]:
-        """The marquee row, or the header over the open body. Blank text is no row."""
+        """The separator blank when set, then the row(s) shown. Blank text is no row."""
         if not self.reel.text.strip():
             return []
         if self.reel.expanded:
             body = self.reel.expanded_body(width)
-            return [self.reel.header_text(), *body.split("\n")] if body else [
+            rows = [self.reel.header_text(), *body.split("\n")] if body else [
                 self.reel.header_text()
             ]
-        return [self.reel.collapsed_text(width)]
+        else:
+            rows = [self.reel.collapsed_text(width)]
+        return ["", *rows] if self.lead else rows
 
     def commit(self, width: int) -> str:
         """The scrollback text for this segment, collapsed or opened as shown."""
         lines = thinking_commit_lines(
             self.reel.text, width, expanded=self.reel.expanded
         )
-        return "".join(line + "\n" for line in lines)
+        text = "".join(line + "\n" for line in lines)
+        return ("\n" + text) if self.lead and text else text
 
     def set_expanded(self, expanded: bool, width: int) -> None:
         """Show the full text, or the one line: the marquee stops on the newest cells."""

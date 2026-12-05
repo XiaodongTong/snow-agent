@@ -78,13 +78,18 @@ class TurnTail(Static):
     }
     """
 
-    def __init__(self, printer: Any, budget: Any, theme: Any = None) -> None:
+    def __init__(
+        self, printer: Any, budget: Any, theme: Any = None, after_change: Any = None
+    ) -> None:
         super().__init__("", markup=False, id="turn-tail")
         self._printer = printer
         # Rows the page may hold, asked for on every trim: the other live
         # rows grow and shrink while the chat runs.
         self._budget = budget
         self._theme = theme
+        # Called (deferred, after the next refresh) whenever the page's shape
+        # changed, so the host can keep the terminal cursor on the input row.
+        self._after_change = after_change
         self._writer: Any = None
         # Blocks still on the page, in order; the open thinking row is one of them.
         self._blocks: list[Any] = []
@@ -148,6 +153,7 @@ class TurnTail(Static):
         """Lay the live rows out, then give the page the room they left."""
         self._relayout()
         self.trim()
+        self._notify_change()
 
     def on_resize(self, event: Any) -> None:
         # A narrower terminal folds the lines held, and the count decides the trim.
@@ -190,6 +196,12 @@ class TurnTail(Static):
         self._rebuild()
         self.trim()
         self._sync_timer()
+        self._notify_change()
+
+    def _notify_change(self) -> None:
+        """One deferred host notification per shape change; none if unwanted."""
+        if self._after_change is not None and self.is_mounted:
+            self.call_after_refresh(self._after_change)
 
     def _print(self, blocks: list[Any], width: int) -> None:
         """Blocks leave the page and their text goes above it in one step."""
@@ -275,6 +287,10 @@ class TurnTail(Static):
         if self._open is None:
             self._open = ThinkingRow(self._detail())
             if self._holding():
+                writer = self._writer
+                self._open.lead = bool(
+                    writer is not None and writer.thinking_lead_blank()
+                )
                 self._blocks.append(self._open)
         return self._open
 

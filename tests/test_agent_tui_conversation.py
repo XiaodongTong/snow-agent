@@ -175,23 +175,23 @@ def test_ctrl_o_opens_the_thinking_rows_on_the_page_and_the_ones_to_come(
             await _submit(app, pilot, "think")
             page = app.query_one("#turn-tail")
             # a block shows the rows its text prints: the blank that separates
-            # it from the block before is its first row
+            # it from the block before is its first row, the thinking row's too
             assert page_blocks(app) == [
                 "\n❯ think",
-                "▸ thinking  alpha line beta line",
+                "\n▸ thinking  alpha line beta line",
                 "\nDone.",
             ]
-            assert page.size.height == 5
+            assert page.size.height == 6
             banner = transcript_lines(app)
 
             await pilot.press("ctrl+o")
             await pilot.pause()
             assert page_blocks(app) == [
                 "\n❯ think",
-                "▾ thinking\nalpha line\nbeta line",
+                "\n▾ thinking\nalpha line\nbeta line",
                 "\nDone.",
             ]
-            assert page.size.height == 7
+            assert page.size.height == 8
             assert transcript_lines(app) == banner  # the switch printed nothing
 
             # the next turn pushes the page over its budget: the opened row
@@ -206,6 +206,10 @@ def test_ctrl_o_opens_the_thinking_rows_on_the_page_and_the_ones_to_come(
             )
             assert page_blocks(app) == ["\nAfter."]
             assert app.query_one("#turn-tail").size.height <= _PAGE_ROWS
+            # the opened row left with its separator blank ahead of its text,
+            # like the block the transcript would have printed for it
+            left_chunk = next(c for c in app._transcript_chunks if "▾ thinking" in c)
+            assert "\n\n▾ thinking\n" in left_chunk
 
             # ctrl+o again folds the rows; the ones after it arrive folded too
             await pilot.press("ctrl+o")
@@ -214,10 +218,10 @@ def test_ctrl_o_opens_the_thinking_rows_on_the_page_and_the_ones_to_come(
             assert page_blocks(app) == [
                 "\nAfter.",
                 "\n❯ last",
-                "▸ thinking  gamma line",
+                "\n▸ thinking  gamma line",
                 "\nLast.",
             ]
-            assert app.query_one("#turn-tail").size.height == 7
+            assert app.query_one("#turn-tail").size.height == 8
 
             app._turn_tail.flush()  # what exit prints
             assert transcript_lines(app)[-4:] == [
@@ -532,10 +536,45 @@ def test_open_thinking_row_slides_inside_its_one_row(tmp_path: Path) -> None:
 
             await pilot.pause(0.3)
             moved = page_blocks(app)[-1]
-            assert moved.startswith(header) and "\n" not in moved
+            # the separator blank stays put while the marquee slides underneath
+            assert moved.startswith("\n" + header) and moved.count("\n") == 1
             assert moved != first
-            assert moved[len(header) :] in trace  # a stretch of the text, one row wide
+            assert moved[len(header) + 1 :] in trace  # a stretch of the text, one row wide
             assert page.size.height == height > 0
+
+    asyncio.run(scenario())
+
+
+def test_cursor_parks_on_the_input_after_the_page_changes(tmp_path: Path) -> None:
+    """A page that grew or shrank leaves the terminal cursor on the input row.
+
+    ``App.cursor_position`` aims the frame's cursor and only the input's own
+    key events update it; after the page reshaped below a finished turn or
+    ctrl+o, the stale aim would sit mid-page, where the IME candidate window
+    follows it.
+    """
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(
+        first,
+        [[ThinkingDelta("plan\n"), TextDelta("Done.\n"), TurnFinished("Done.\n", ())]],
+    )
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app._writer.visual_thinking = True
+            await _submit(app, pilot, "think")
+            await pilot.pause()
+            box = app.query_one("#input", TextArea)
+            # the turn moved the input up; the cursor aim moved with it
+            assert app.cursor_position == box.cursor_screen_offset
+
+            # ctrl+o opens the thinking row: the page grows, the input moves
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            await pilot.pause()
+            assert app.cursor_position == box.cursor_screen_offset
 
     asyncio.run(scenario())
 
