@@ -479,6 +479,12 @@ def _render_bash_detail(
     args = entry.get("arguments") if isinstance(entry.get("arguments"), dict) else {}
     data = data_dict(entry.get("envelope")) or {}
     rows: list[RenderedRow] = []
+    backgrounded = bool(data.get("backgrounded"))
+    cmd_id = data.get("command_id")
+    if isinstance(cmd_id, str) and cmd_id:
+        pid = data.get("pid")
+        id_val = f"{cmd_id} (pid {pid})" if isinstance(pid, int) else cmd_id
+        rows.append(kv_row("  ├─ ", "id", id_val, value_key="detail", style_for=style_for))
     command = args.get("command")
     if isinstance(command, str) and command.strip():
         clipped_cmd = clip_label(one_line(command), TOOL_DETAIL_DISPLAY_BYTES)
@@ -490,13 +496,26 @@ def _render_bash_detail(
     if stderr.strip():
         rows.extend(render_stream_section("stderr", stderr, body_key="error", style_for=style_for))
     if not stdout.strip() and not stderr.strip():
-        rows.append(tree_row("  ├─ ", [("(no output)", "detail")], style_for=style_for))
-    if data.get("note"):
+        empty_label = "(no output yet)" if backgrounded else "(no output)"
+        rows.append(tree_row("  ├─ ", [(empty_label, "detail")], style_for=style_for))
+    if data.get("note") and not backgrounded:
         note_text = clip_label(str(data["note"]), TOOL_RESULT_DISPLAY_BYTES)
         rows.append(kv_row("  ├─ ", "note", note_text, value_key="warning", style_for=style_for))
+    if backgrounded:
+        footer_bits: list[tuple[str, str | Style | None]] = [
+            ("running in background", "warning"),
+            (" · ", "detail"),
+            ("24h limit", "detail"),
+            (" · ", "detail"),
+            ("/bg to inspect", "detail"),
+        ]
+        if data.get("truncated"):
+            footer_bits.extend([(" · ", "detail"), ("truncated", "warning")])
+        rows.append(tree_row("  ╰─ ", footer_bits, style_for=style_for))
+        return rows
     exit_code = data.get("exit_code")
     timed_out = bool(data.get("timed_out"))
-    footer_bits: list[tuple[str, str | Style | None]] = []
+    footer_bits = []
     if timed_out:
         footer_bits.append(("timed out", "tool_error"))
         if isinstance(exit_code, int):

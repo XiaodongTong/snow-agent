@@ -60,6 +60,13 @@ from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from .agent_background import (
+    BackgroundCommandInfo,
+    BackgroundNotification,
+    find_orphaned_background_commands,
+    format_background_notification,
+    format_orphaned_background_notice,
+)
 from .agent_inbox import InboxItem, SessionInbox
 from .agent_models import ModelEntry, ThinkingChoice
 from .agent_tools import FileChange, WorkspaceTools
@@ -190,13 +197,21 @@ class SteerInjected:
 
 
 @dataclass(frozen=True)
+class BackgroundNotificationDelivered:
+    """Completed background Bash notifications injected at a safe step boundary."""
+
+    notifications: tuple[BackgroundNotification, ...]
+
+
+@dataclass(frozen=True)
 class TurnFailed:
     """The turn failed; the conversation was restored to its snapshot.
 
     ``rolled_back_steers`` lists the steer messages that had already been
     injected into this turn's history and were rolled back with it; their
     text stays recoverable in the UI draft history and pending inbox items
-    were never consumed.
+    were never consumed. ``rolled_back_notifications`` lists background
+    completions rolled back into the delivery queue for a later turn.
     """
 
     code: str
@@ -205,6 +220,7 @@ class TurnFailed:
     files: tuple[FileChange, ...]
     rolled_back_steers: tuple[InboxItem, ...] = ()
     usage: ContextUsageSnapshot | None = None
+    rolled_back_notifications: tuple[BackgroundNotification, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -213,11 +229,16 @@ class TurnCancelled:
 
     ``rolled_back_steers`` lists the steer messages injected into this turn
     and rolled back together with it (see :class:`TurnFailed`).
+    ``terminated_background`` lists background commands spawned by this
+    cancelled turn that were terminated with it (commands from earlier
+    finished turns stay alive).
     """
 
     files: tuple[FileChange, ...]
     rolled_back_steers: tuple[InboxItem, ...] = ()
     usage: ContextUsageSnapshot | None = None
+    rolled_back_notifications: tuple[BackgroundNotification, ...] = ()
+    terminated_background: tuple[BackgroundCommandInfo, ...] = ()
 
 
 TurnEvent = (
@@ -226,6 +247,7 @@ TurnEvent = (
     | ToolCallStarted
     | ToolCallFinished
     | SteerInjected
+    | BackgroundNotificationDelivered
     | UsageUpdated
     | TurnFinished
     | TurnFailed
@@ -349,19 +371,33 @@ class AgentSession:
         self._tools = tools
         self._limits = limits if limits is not None else LoopLimits()
         self._inbox = inbox if inbox is not None else SessionInbox()
+        self._background = getattr(tools, "background", None)
+        if self._background is not None:
+            bind_seq = getattr(self._background, "bind_seq_provider", None)
+            if callable(bind_seq):
+                bind_seq(self._inbox.allocate_seq)
         self._adapter: ModelAdapter = build_adapter(entry)
         # The primer (skills + capability guidance) seeds the history so every
         # request carries it; failed-turn restores keep it because snapshots
         # are taken after seeding. Restored sessions additionally replay their
         # persisted conversation history after the primer; the primer itself is
         # never persisted (it is rebuilt fresh on every start / resume).
+        normalized_initial: list[NeutralMessage] = []
+        for item in initial_history:
+            normalized_initial.extend(normalize_neutral_message(item))
+        self._orphaned_background = find_orphaned_background_commands(normalized_initial)
+        effective_primer = primer
+        if self._orphaned_background:
+            orphan_notice = format_orphaned_background_notice(self._orphaned_background)
+            effective_primer = (
+                f"{primer}\n\n{orphan_notice}" if primer else orphan_notice
+            )
         self._history: list[NeutralMessage] = []
         self._primer_count = 0
-        if primer:
-            self._history.append(neutral_user_message(primer))
+        if effective_primer:
+            self._history.append(neutral_user_message(effective_primer))
             self._primer_count = 1
-        for item in initial_history:
-            self._history.extend(normalize_neutral_message(item))
+        self._history.extend(normalized_initial)
         self._cancel_event = asyncio.Event()
         self._running = False
         self._thinking = thinking
@@ -389,6 +425,22 @@ class AgentSession:
     def inbox(self) -> SessionInbox:
         """The steer / queue inbox this session drains at safe step boundaries."""
         return self._inbox
+
+    @property
+    def background(self) -> Any:
+        """The background Bash manager attached to this session's tools, if any."""
+        return self._background
+
+    @property
+    def orphaned_background(self) -> tuple[tuple[str, str], ...]:
+        """Background command ids from a resumed history that no longer exist."""
+        return self._orphaned_background
+
+    def terminate_all_background(self, *, reset: bool = False) -> tuple[BackgroundCommandInfo, ...]:
+        """Terminate all running background Bash commands owned by this session."""
+        if self._background is None:
+            return ()
+        return self._background.terminate_all(reset=reset)
 
     @property
     def usage_snapshot(self) -> ContextUsageSnapshot:
@@ -421,6 +473,10 @@ class AgentSession:
                 ),
             )
         self._inbox = inbox
+        if self._background is not None:
+            bind_seq = getattr(self._background, "bind_seq_provider", None)
+            if callable(bind_seq):
+                bind_seq(inbox.allocate_seq)
 
     @property
     def history(self) -> tuple[NeutralMessage, ...]:
@@ -494,12 +550,21 @@ class AgentSession:
         if callable(interrupt):
             interrupt()
 
-    async def run_turn(self, user_text: str, api_key: str) -> AsyncIterator[TurnEvent]:
+    async def run_turn(
+        self,
+        user_text: str,
+        api_key: str,
+        *,
+        initial_notifications: Sequence[BackgroundNotification] = (),
+    ) -> AsyncIterator[TurnEvent]:
         """Run one user turn; yields turn events until a terminal event.
 
         Terminal events (:class:`TurnFinished`, :class:`TurnFailed`,
         :class:`TurnCancelled`) end the turn. Failed and cancelled turns
-        restore the conversation snapshot taken before the turn.
+        restore the conversation snapshot taken before the turn and requeue
+        any in-flight background notifications; cancelled turns also terminate
+        background commands spawned during this turn (leaving earlier turns'
+        background commands alive).
         """
         if self._running:
             raise SnowError(
@@ -518,12 +583,23 @@ class AgentSession:
         # and drops stale cancellation requests from between turns.
         self._cancel_event = asyncio.Event()
         self._tool_task: asyncio.Task[Any] | None = None
+        turn_token = object()
+        self._set_tools_turn_token(turn_token)
+        if self._background is not None and initial_notifications:
+            self._background.claim_deliveries(turn_token, initial_notifications)
         # Steer messages injected at safe step boundaries in this turn; they
         # ride the single-turn atomic commit: any cancel / failure restores
         # the pre-turn snapshot and rolls them back with the turn.
         injected_steers: list[InboxItem] = []
+        committed = False
         loop = asyncio.get_running_loop()
         try:
+            if self._orphaned_background:
+                self._history.append(
+                    neutral_user_message(
+                        format_orphaned_background_notice(self._orphaned_background)
+                    )
+                )
             self._history.append(neutral_user_message(user_text))
             while True:  # no request limit: until a final answer, cancel or error
                 stream = self._adapter.stream(
@@ -543,12 +619,8 @@ class AgentSession:
                             stream, anext_task, cancel_task, deadline
                         )
                         if event is _CANCELLED:
-                            self._restore_history(snapshot)
-                            self._usage_tracker.rollback_turn()
-                            yield TurnCancelled(
-                                self._turn_files(before_files),
-                                rolled_back_steers=tuple(injected_steers),
-                                usage=self._usage_tracker.snapshot(),
+                            yield self._cancel_turn(
+                                snapshot, before_files, injected_steers, turn_token
                             )
                             return
                         if event is _TIMED_OUT:
@@ -586,44 +658,41 @@ class AgentSession:
                 finally:
                     await self._shutdown_request(stream, anext_task, cancel_task)
                 if timed_out:
-                    self._restore_history(snapshot)
-                    self._usage_tracker.rollback_turn()
-                    yield TurnFailed(
+                    yield self._fail_turn(
                         "model_request_timeout",
                         f"The model response of {self._entry.id!r} exceeded the"
                         f" {self._limits.request_timeout:g}s request timeout.",
-                        next_steps=(
+                        (
                             "Retry the task; repeated timeouts suggest the"
                             " endpoint is unreachable or too slow.",
                         ),
-                        files=self._turn_files(before_files),
-                        rolled_back_steers=tuple(injected_steers),
-                        usage=self._usage_tracker.snapshot(),
+                        snapshot,
+                        before_files,
+                        injected_steers,
+                        turn_token,
                     )
                     return
                 if failure is not None:
-                    self._restore_history(snapshot)
-                    self._usage_tracker.rollback_turn()
-                    yield TurnFailed(
+                    yield self._fail_turn(
                         failure.code,
                         failure.message,
-                        next_steps=failure.next_steps,
-                        files=self._turn_files(before_files),
-                        rolled_back_steers=tuple(injected_steers),
-                        usage=self._usage_tracker.snapshot(),
+                        failure.next_steps,
+                        snapshot,
+                        before_files,
+                        injected_steers,
+                        turn_token,
                     )
                     return
                 if assistant_message is None:
-                    self._restore_history(snapshot)
-                    self._usage_tracker.rollback_turn()
-                    yield TurnFailed(
+                    yield self._fail_turn(
                         "model_stream_interrupted",
                         f"The response stream of model {self._entry.id!r} ended"
                         " without a complete assistant message.",
-                        next_steps=("Retry the task; if it persists, switch models.",),
-                        files=self._turn_files(before_files),
-                        rolled_back_steers=tuple(injected_steers),
-                        usage=self._usage_tracker.snapshot(),
+                        ("Retry the task; if it persists, switch models.",),
+                        snapshot,
+                        before_files,
+                        injected_steers,
+                        turn_token,
                     )
                     return
 
@@ -635,21 +704,24 @@ class AgentSession:
                 yield UsageUpdated(self._usage_tracker.snapshot())
                 if not batch:
                     # Safe step boundary 2 (tool-free response): before the
-                    # turn would finish, pending steers are injected and the
-                    # loop continues with the next model request instead.
+                    # turn would finish, pending steers and background
+                    # completions are injected and the loop continues.
                     if self._cancel_event.is_set():
-                        self._restore_history(snapshot)
-                        self._usage_tracker.rollback_turn()
-                        yield TurnCancelled(
-                            self._turn_files(before_files),
-                            rolled_back_steers=tuple(injected_steers),
-                            usage=self._usage_tracker.snapshot(),
+                        yield self._cancel_turn(
+                            snapshot, before_files, injected_steers, turn_token
                         )
                         return
                     steers = self._drain_steers_at_safe_boundary(injected_steers)
-                    if steers:
-                        yield SteerInjected(items=steers)
+                    bg_notifs = self._drain_background_at_safe_boundary(turn_token)
+                    if steers or bg_notifs:
+                        if steers:
+                            yield SteerInjected(items=steers)
+                        if bg_notifs:
+                            yield BackgroundNotificationDelivered(notifications=bg_notifs)
                         continue
+                    self._commit_background(turn_token)
+                    self._orphaned_background = ()
+                    committed = True
                     yield TurnFinished(
                         "".join(text_parts),
                         self._turn_files(before_files),
@@ -703,54 +775,54 @@ class AgentSession:
                 except Exception:  # noqa: BLE001 - a broken tool round must
                     # not escape the loop and corrupt the session state
                     self._interrupt_tools()
-                    self._restore_history(snapshot)
-                    self._usage_tracker.rollback_turn()
-                    yield TurnFailed(
+                    yield self._fail_turn(
                         "tool_execution_failed",
                         "A tool call failed unexpectedly; the turn was"
                         " stopped and the conversation restored.",
-                        next_steps=("Retry the task; if it persists, simplify it.",),
-                        files=self._turn_files(before_files),
-                        rolled_back_steers=tuple(injected_steers),
-                        usage=self._usage_tracker.snapshot(),
+                        ("Retry the task; if it persists, simplify it.",),
+                        snapshot,
+                        before_files,
+                        injected_steers,
+                        turn_token,
                     )
                     return
                 if self._cancel_event.is_set():
                     # Cancelled between or during tool calls (the interrupted
                     # call's result was discarded): the snapshot restore keeps
                     # the protocol history free of half-paired tool calls.
-                    self._restore_history(snapshot)
-                    self._usage_tracker.rollback_turn()
-                    yield TurnCancelled(
-                        self._turn_files(before_files),
-                        rolled_back_steers=tuple(injected_steers),
-                        usage=self._usage_tracker.snapshot(),
+                    yield self._cancel_turn(
+                        snapshot, before_files, injected_steers, turn_token
                     )
                     return
                 self._history.extend(
                     neutral_tool_results(batch, results)
                 )
                 # Safe step boundary 1 (tool batch fully paired): pending
-                # steers join the history before the next model request.
+                # steers and background completions join the history before
+                # the next model request.
                 steers = self._drain_steers_at_safe_boundary(injected_steers)
                 if steers:
                     yield SteerInjected(items=steers)
+                bg_notifs = self._drain_background_at_safe_boundary(turn_token)
+                if bg_notifs:
+                    yield BackgroundNotificationDelivered(notifications=bg_notifs)
         except asyncio.CancelledError:
             self._interrupt_tools()
-            self._restore_history(snapshot)
-            self._usage_tracker.rollback_turn()
-            yield TurnCancelled(
-                self._turn_files(before_files),
-                rolled_back_steers=tuple(injected_steers),
-                usage=self._usage_tracker.snapshot(),
+            yield self._cancel_turn(
+                snapshot, before_files, injected_steers, turn_token
             )
         except GeneratorExit:
             self._interrupt_tools()
             self._restore_history(snapshot)
             self._usage_tracker.rollback_turn()
+            self._requeue_background(turn_token)
+            self._terminate_turn_background(turn_token)
             raise
         finally:
             self._running = False
+            self._set_tools_turn_token(None)
+            if not committed:
+                self._requeue_background(turn_token)
             # Last-resort guard for exit paths with no dedicated handler (an
             # injected KeyboardInterrupt, a stray exception in the middle of
             # an unwind): a tool call still in flight must not outlive the
@@ -882,6 +954,84 @@ class AgentSession:
     def _restore_history(self, snapshot: list[NeutralMessage]) -> None:
         """Restore the in-place history to the pre-turn snapshot."""
         self._history[:] = snapshot
+
+    def _set_tools_turn_token(self, token: object | None) -> None:
+        setter = getattr(self._tools, "set_turn_token", None)
+        if callable(setter):
+            setter(token)
+
+    def _drain_background_at_safe_boundary(
+        self, turn_token: object
+    ) -> tuple[BackgroundNotification, ...]:
+        """Drain completed background notifications into the history safely."""
+        if self._cancel_event.is_set() or self._background is None:
+            return ()
+        notifications = self._background.take_pending_deliveries(turn_token)
+        for item in notifications:
+            self._history.append(
+                neutral_user_message(format_background_notification(item))
+            )
+        return notifications
+
+    def _commit_background(self, turn_token: object) -> None:
+        if self._background is not None:
+            self._background.commit_deliveries(turn_token)
+
+    def _requeue_background(
+        self, turn_token: object
+    ) -> tuple[BackgroundNotification, ...]:
+        if self._background is None:
+            return ()
+        return self._background.requeue_deliveries(turn_token)
+
+    def _terminate_turn_background(
+        self, turn_token: object
+    ) -> tuple[BackgroundCommandInfo, ...]:
+        if self._background is None:
+            return ()
+        return self._background.terminate_turn(turn_token)
+
+    def _fail_turn(
+        self,
+        code: str,
+        message: str,
+        next_steps: Sequence[str],
+        snapshot: list[NeutralMessage],
+        before_files: tuple[FileChange, ...],
+        injected_steers: list[InboxItem],
+        turn_token: object,
+    ) -> TurnFailed:
+        self._restore_history(snapshot)
+        self._usage_tracker.rollback_turn()
+        rolled_bg = self._requeue_background(turn_token)
+        return TurnFailed(
+            code,
+            message,
+            next_steps=tuple(next_steps),
+            files=self._turn_files(before_files),
+            rolled_back_steers=tuple(injected_steers),
+            usage=self._usage_tracker.snapshot(),
+            rolled_back_notifications=rolled_bg,
+        )
+
+    def _cancel_turn(
+        self,
+        snapshot: list[NeutralMessage],
+        before_files: tuple[FileChange, ...],
+        injected_steers: list[InboxItem],
+        turn_token: object,
+    ) -> TurnCancelled:
+        self._restore_history(snapshot)
+        self._usage_tracker.rollback_turn()
+        rolled_bg = self._requeue_background(turn_token)
+        terminated_bg = self._terminate_turn_background(turn_token)
+        return TurnCancelled(
+            self._turn_files(before_files),
+            rolled_back_steers=tuple(injected_steers),
+            usage=self._usage_tracker.snapshot(),
+            rolled_back_notifications=rolled_bg,
+            terminated_background=terminated_bg,
+        )
 
     def _drain_steers_at_safe_boundary(
         self, injected: list[InboxItem]

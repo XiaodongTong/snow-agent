@@ -134,6 +134,7 @@ def agent_run_goal(
         mode="run",
     )
     controller = opened.controller
+    tools: Any = None
     try:
         entry = opened.entry
         api_key = read_api_key(entry)
@@ -229,6 +230,8 @@ def agent_run_goal(
                 runner=runner,
             ) from None
     finally:
+        if tools is not None:
+            tools.close()
         controller.close()
     snapshot = machine.snapshot()
     if snapshot.status != "achieved":

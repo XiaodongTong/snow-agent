@@ -18,6 +18,7 @@ synchronous so they cannot interleave mid-drain. Item texts never reach logs.
 
 from __future__ import annotations
 
+import threading
 from collections import deque
 from dataclasses import dataclass
 from typing import Literal
@@ -46,7 +47,20 @@ class SessionInbox:
     def __init__(self) -> None:
         self._steers: deque[InboxItem] = deque()
         self._queues: deque[InboxItem] = deque()
+        self._seq_lock = threading.Lock()
         self._next_id = 1
+
+    def allocate_seq(self) -> int:
+        """Allocate one monotonic sequence number (thread-safe).
+
+        Shared with :class:`~snow_agent.core.agent_background.BackgroundCommandManager`
+        so queued user inputs and background completion notifications stay in
+        exact arrival order at the idle boundary.
+        """
+        with self._seq_lock:
+            seq = self._next_id
+            self._next_id += 1
+            return seq
 
     # ---- submission -------------------------------------------------------------
 
@@ -56,8 +70,7 @@ class SessionInbox:
             raise ValueError("inbox item text must be a non-empty string")
         if delivery not in _DELIVERIES:
             raise ValueError(f"unknown delivery {delivery!r}; expected 'steer' or 'queue'")
-        item = InboxItem(id=self._next_id, text=text, delivery=delivery)
-        self._next_id += 1
+        item = InboxItem(id=self.allocate_seq(), text=text, delivery=delivery)
         (self._steers if delivery == "steer" else self._queues).append(item)
         return item
 

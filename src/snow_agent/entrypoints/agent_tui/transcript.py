@@ -24,9 +24,11 @@ from rich.console import Console
 from rich.style import Style
 from rich.text import Text
 
+from ...core.agent_background import BackgroundNotification
 from ...core.agent_goal import CheckOutcome, GoalSnapshot, ReviewVerdict
 from ...core.agent_inbox import InboxItem
 from ...core.agent_loop import (
+    BackgroundNotificationDelivered,
     SteerInjected,
     TextDelta,
     ThinkingDelta,
@@ -44,7 +46,10 @@ from .presentation import heading
 from .thinking_reel import render_thinking_rich_lines, thinking_commit_lines
 from .tool_render import (
     DURATION_DISPLAY_MIN_MS,
+    is_background_failure,
     is_tool_failure,
+    render_background_cancelled,
+    render_background_completed,
     render_goal_check_cancelled,
     render_goal_check_finished,
     render_goal_check_running,
@@ -134,6 +139,7 @@ class TranscriptWriter:
         self._last_kind: str | None = None
         self._emitted = False
         self._at_blank = True  # transcript start counts as "after a blank"
+        self._printed_bg_ids: set[str] = set()
         # Per-turn state (reset by begin_turn / finish_turn).
         self._streamed = ""  # raw answer text streamed this turn
         self._thinking = ""  # current thinking segment, not yet summarized
@@ -174,6 +180,7 @@ class TranscriptWriter:
         self._last_kind = None
         self._emitted = False
         self._at_blank = True
+        self._printed_bg_ids.clear()
 
     def divider(self, text: str) -> None:
         """One ``── text ───…`` rule line; overlong text wraps like a note."""
@@ -265,6 +272,25 @@ class TranscriptWriter:
             text = text[:_REPLAY_REPLY_CHARS].rstrip() + " …"
         return text
 
+    def show_background_completed(self, notification: BackgroundNotification) -> None:
+        """Append one background-command completion row (idempotent by id)."""
+        if notification.command_id in self._printed_bg_ids:
+            return
+        self._printed_bg_ids.add(notification.command_id)
+        if self.final_only and not is_background_failure(notification):
+            return
+        closed_rows, opened_rows = render_background_completed(
+            notification, width=self.width, style_for=self._style
+        )
+        self._emit_tool_pair(
+            call_id=f"bg-done-{notification.command_id}",
+            kind="tool",
+            closed_rows=closed_rows,
+            opened_rows=opened_rows,
+            live=False,
+            lead_blank=False,
+        )
+
     def begin_turn(self, text: str) -> None:
         """Start a user turn: flush leftovers, then print the ``❯ `` block."""
         self.finish_turn()
@@ -297,6 +323,11 @@ class TranscriptWriter:
             # boundary explaining the coming change of direction.
             self._drop_or_flush_answer()
             self._steer_block(event.items)
+        elif isinstance(event, BackgroundNotificationDelivered):
+            self._close_thinking()
+            self._drop_or_flush_answer()
+            for notif in event.notifications:
+                self.show_background_completed(notif)
         elif isinstance(event, TurnFinished):
             self._close_thinking()
             self._show_reply(event.reply, event.files)
@@ -311,6 +342,18 @@ class TranscriptWriter:
             self._close_thinking()
             self._drop_or_flush_answer()
             self._abandon_calls()
+            for info in event.terminated_background:
+                rows = render_background_cancelled(
+                    info, width=self.width, style_for=self._style
+                )
+                self._emit_tool_pair(
+                    call_id=f"bg-cancel-{info.command_id}",
+                    kind="tool",
+                    closed_rows=rows,
+                    opened_rows=rows,
+                    live=False,
+                    lead_blank=False,
+                )
             self._block("note", [("turn cancelled.", "note")])
             self._rolled_back_note(len(event.rolled_back_steers), "the cancelled turn")
             self._files_note(event.files)

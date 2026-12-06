@@ -742,6 +742,19 @@ class AgentTools:
         self._workspace.interrupt()
         self._web.interrupt()
 
+    @property
+    def background(self) -> Any:
+        """Background Bash command manager bound to the workspace tools."""
+        return self._workspace.background
+
+    def set_turn_token(self, token: object | None) -> None:
+        """Tag foreground Bash calls with the running turn token."""
+        self._workspace.set_turn_token(token)
+
+    def close(self) -> None:
+        """Terminate every running background command owned by this toolset."""
+        self._workspace.close()
+
     def list_skills(self) -> SkillCatalog:
         """Fresh discovery pass for the TUI and the Skill list tool."""
         return self._capability.list_skills()

@@ -59,6 +59,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from .agent_background import BackgroundCommandManager
 from .agent_edit import MAX_EDIT_TEXT_BYTES, apply_edit, build_diff_display
 from .agent_shell import BASH_SCHEMA, BashTool
 from .errors import SnowError
@@ -601,7 +602,12 @@ class WorkspaceTools:
     them.
     """
 
-    def __init__(self, root: Path) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        background: BackgroundCommandManager | None = None,
+    ) -> None:
         if not root.is_dir():
             raise SnowError(
                 "invalid_workspace",
@@ -610,7 +616,10 @@ class WorkspaceTools:
             )
         self._root = root.resolve()
         self._changes: list[FileChange] = []
-        self._bash = BashTool(self._root)
+        self._background = (
+            background if background is not None else BackgroundCommandManager()
+        )
+        self._bash = BashTool(self._root, background=self._background)
         self._last_display: dict[str, Any] | None = None
 
     # ---- public API -----------------------------------------------------------
@@ -619,6 +628,19 @@ class WorkspaceTools:
     def root(self) -> Path:
         """Resolved absolute path of the workspace directory."""
         return self._root
+
+    @property
+    def background(self) -> BackgroundCommandManager:
+        """Background Bash command manager bound to this toolset."""
+        return self._background
+
+    def set_turn_token(self, token: object | None) -> None:
+        """Tag foreground Bash calls with the running turn token."""
+        self._bash.set_turn_token(token)
+
+    def close(self) -> None:
+        """Terminate every running background command owned by this toolset."""
+        self._background.terminate_all()
 
     def schemas(self) -> list[dict]:
         """JSON Schema definitions of the six tools (fresh copies)."""

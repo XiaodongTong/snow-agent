@@ -61,6 +61,7 @@ from .agent_goal import (
     is_round_stalled,
     parse_review_verdict,
 )
+from .agent_background import format_background_notification
 from .agent_loop import TurnCancelled, TurnFailed, TurnFinished
 from .agent_shell import BashTool
 from .agent_tools import FileChange, WorkspaceTools
@@ -369,6 +370,14 @@ class GoalRunner:
                         break  # paused on a failed or cancelled worker turn
                 else:
                     first = False
+                    bg = getattr(self._worker, "background", None)
+                    if bg is not None and (bg.has_running or bg.has_pending_deliveries):
+                        machine.status = "working"
+                        machine.verify_phase = None
+                        async for event in self._drain_worker_background():
+                            yield event
+                        if machine.status != "verifying":
+                            break
                 rounds_before = len(machine.rounds)
                 async for event in self._verify_phase(machine.current_round):
                     yield event
@@ -436,22 +445,46 @@ class GoalRunner:
             review=previous.review if previous is not None else None,
         )
 
-    async def _worker_phase(self, prompt: str) -> AsyncIterator[GoalEvent]:
-        """One worker turn; pauses the machine on a failed/cancelled turn."""
+    def _merge_staged_files(
+        self, existing: tuple[FileChange, ...], incoming: tuple[FileChange, ...]
+    ) -> tuple[FileChange, ...]:
+        known = {item.path for item in existing}
+        merged = list(existing)
+        for item in incoming:
+            if item.path not in known:
+                merged.append(item)
+                known.add(item.path)
+        return tuple(merged)
+
+    async def _run_one_worker_turn(
+        self,
+        prompt: str,
+        *,
+        initial_notifications: tuple[Any, ...] = (),
+    ) -> AsyncIterator[GoalEvent]:
+        """Run one worker turn; sets ``self._last_worker_ok``."""
         machine = self._machine
+        self._last_worker_ok = False
         if self._cancel_event.is_set():
-            # The pause landed between steps: nothing was active to interrupt
-            # and an idle session drops cancel(), so honor it here instead of
-            # letting the turn spend a round the user already stopped.
             machine.pause(self._pause_reason)
             return
-        self._round_started_at = time.monotonic()
+        self._shrink_request_timeout()
         terminal: Any = None
         terminal_seen = False
-        async for event in self._worker.run_turn(prompt, self._worker_key):
+        stream = (
+            self._worker.run_turn(
+                prompt, self._worker_key, initial_notifications=initial_notifications
+            )
+            if initial_notifications
+            else self._worker.run_turn(prompt, self._worker_key)
+        )
+        async for event in stream:
             if isinstance(event, TurnFinished):
                 preview, _clipped = clip_head_tail(event.reply or "", ROUND_PREVIEW_BYTES)
-                machine.stage_worker_result(preview, tuple(event.files))
+                merged_files = self._merge_staged_files(
+                    machine.staged_files, tuple(event.files)
+                )
+                machine.stage_worker_result(preview, merged_files)
                 if self._persist_turn is not None:
                     self._persist_turn(prompt, event)
             yield GoalWorkerEvent(machine.current_round, event)
@@ -479,7 +512,75 @@ class GoalRunner:
                 next_steps=("Resume the goal; if it persists, switch models.",),
             )
         else:
-            machine.begin_verify("checks")
+            self._last_worker_ok = True
+
+    async def _drain_worker_background(self) -> AsyncIterator[GoalEvent]:
+        """Wait for and deliver all background Bash commands before verification."""
+        machine = self._machine
+        bg = getattr(self._worker, "background", None)
+        while bg is not None and (bg.has_running or bg.has_pending_deliveries):
+            if self._cancel_event.is_set():
+                machine.pause(self._pause_reason)
+                return
+            remaining = machine.remaining_seconds()
+            if remaining <= 0:
+                machine.pause(STOP_MAX_DURATION)
+                return
+            notif = bg.pop_next_delivery()
+            if notif is not None:
+                notif_text = format_background_notification(notif)
+                async for event in self._run_one_worker_turn(
+                    notif_text, initial_notifications=(notif,)
+                ):
+                    yield event
+                if not self._last_worker_ok:
+                    return
+                continue
+            await bg.wait_for_change(
+                cancel_event=self._cancel_event,
+                timeout=max(0.05, remaining),
+            )
+        if self._cancel_event.is_set():
+            machine.pause(self._pause_reason)
+            return
+        machine.begin_verify("checks")
+
+    async def _worker_phase(self, prompt: str) -> AsyncIterator[GoalEvent]:
+        """One worker round (plus background continuations); pauses on fail/cancel."""
+        machine = self._machine
+        if self._cancel_event.is_set():
+            # The pause landed between steps: nothing was active to interrupt
+            # and an idle session drops cancel(), so honor it here instead of
+            # letting the turn spend a round the user already stopped.
+            machine.pause(self._pause_reason)
+            return
+        self._round_started_at = time.monotonic()
+        # Deliver any pending background notifications that finished while paused
+        # before sending the round prompt so the model has full context.
+        bg = getattr(self._worker, "background", None)
+        while bg is not None and bg.has_pending_deliveries:
+            if self._cancel_event.is_set():
+                machine.pause(self._pause_reason)
+                return
+            if machine.remaining_seconds() <= 0:
+                machine.pause(STOP_MAX_DURATION)
+                return
+            notif = bg.pop_next_delivery()
+            if notif is None:
+                break
+            notif_text = format_background_notification(notif)
+            async for event in self._run_one_worker_turn(
+                notif_text, initial_notifications=(notif,)
+            ):
+                yield event
+            if not self._last_worker_ok:
+                return
+        async for event in self._run_one_worker_turn(prompt):
+            yield event
+        if not self._last_worker_ok:
+            return
+        async for event in self._drain_worker_background():
+            yield event
 
     async def _verify_phase(self, round_no: int) -> AsyncIterator[GoalEvent]:
         """Checks then (conditionally) the reviewer; records the round."""

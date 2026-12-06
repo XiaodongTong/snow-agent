@@ -46,6 +46,13 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
         "description": "goal loop: start / status / pause / resume / clear",
     },
     {
+        "name": "/bg",
+        "action": "_command_bg",
+        "usage": "/bg [list|show|stop]",
+        "completion": "/bg ",
+        "description": "inspect or stop background commands",
+    },
+    {
         "name": "/sessions",
         "action": "_command_sessions",
         "usage": "/sessions [all]",

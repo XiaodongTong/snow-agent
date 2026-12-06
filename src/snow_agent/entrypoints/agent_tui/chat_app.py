@@ -28,7 +28,8 @@ from textual.widgets import Static
 
 from ...core.agent_usage import resolve_context_window
 from ...core.errors import SnowError
-from .command_output import format_skills_listing, format_usage_detail
+from .background_ui import post_orphaned_bg_note, refresh_bg_strip, run_bg_command
+from .command_output import format_queue_preview, format_skills_listing, format_usage_detail
 from .commands import CHAT_COMMANDS
 from .exit_keys import _EXIT_CONFIRM_TEXT, _EXIT_WINDOW_SECONDS
 from .goal_commands import goal_info_line, goal_steering_lines, run_goal_command
@@ -70,6 +71,7 @@ from .session_picker import (
 )
 from .setup_hosts import ProviderSetupScreen
 from .status import (
+    SPINNER_FRAMES,
     STATUS_TICK_SECONDS,
     activity_prefix,
     activity_status,
@@ -81,11 +83,6 @@ from .terminal import EofAwareLinuxInlineDriver
 from .tool_detail import clip_cells
 from .transcript import TranscriptWriter
 from .turn_tail import TurnTail
-
-
-def _one_line(text: str) -> str:
-    first, *rest = text.splitlines() or [""]
-    return first[:60] + "…" if rest or len(first) > 60 else first
 
 
 def _default_models_path() -> Path:
@@ -129,7 +126,7 @@ class AgentTuiApp(App[None]):
             border-bottom: none;
         }
     }
-    #queue-view {
+    #bg-view, #queue-view {
         height: auto;
         color: $secondary;
         background: transparent;
@@ -170,7 +167,7 @@ class AgentTuiApp(App[None]):
     #input .text-area--placeholder {
         color: $text-muted;
     }
-    #status, #status-model, #workspace, #queue-view, #command-menu {
+    #status, #status-model, #workspace, #bg-view, #queue-view, #command-menu {
         text-wrap: nowrap;
         text-overflow: ellipsis;
     }
@@ -268,7 +265,9 @@ class AgentTuiApp(App[None]):
         self._status_text = ""
         self._status_class = "status-idle"
         self._active_since: float | None = None
+        self._bg_since: float | None = None
         self._activity_timer: Any = None
+        self._bg_view = Static("", id="bg-view", markup=False)
         self._queue_view = Static("", id="queue-view", markup=False)
         self._command_menu = Static("", id="command-menu", markup=False)
         self._input = ChatInput(self, self._command_menu, id="input")
@@ -301,6 +300,7 @@ class AgentTuiApp(App[None]):
             persistence=persistence,
             initial_history=tuple(initial_history),
             reviewer_session_factory=reviewer_factory,
+            call_from_thread=self._call_from_thread_safe,
         )
         self._exit_window_open = False
         self._exit_prompt_text = _EXIT_CONFIRM_TEXT
@@ -392,12 +392,16 @@ class AgentTuiApp(App[None]):
         goal_line = goal_info_line(self._chat)
         if goal_line:
             info.append(("Goal", goal_line))
+        bg_count = self._chat.background_running_count
+        if bg_count:
+            info.append(("Background", f"{bg_count} running (/bg)"))
         return info
 
     # ---- layout -----------------------------------------------------------
 
     def compose(self) -> ComposeResult:
         yield self._turn_tail
+        yield self._bg_view
         yield self._queue_view
         yield self._command_menu
         yield self._composer
@@ -423,6 +427,7 @@ class AgentTuiApp(App[None]):
             )
         for note in self._startup_notes:
             self._writer.post_line(note, "note")
+        post_orphaned_bg_note(self.session, self._writer)
         self._writer.visual_thinking = not self.is_headless
 
     def _print_banner(self, notes: Any = ()) -> None:
@@ -497,7 +502,7 @@ class AgentTuiApp(App[None]):
 
     def _page_budget(self) -> int:
         used = 2  # status and context rows
-        for widget in (self._queue_view, self._command_menu, self._composer):
+        for widget in (self._bg_view, self._queue_view, self._command_menu, self._composer):
             if widget.display:
                 used += widget.region.height
         return max(0, self.size.height - used)
@@ -537,6 +542,11 @@ class AgentTuiApp(App[None]):
             self._active_since = monotonic()
         elif not self.turn_running:
             self._active_since = None
+        bg_running = self._chat.background_running_count > 0
+        if bg_running and self._bg_since is None:
+            self._bg_since = monotonic()
+        elif not bg_running:
+            self._bg_since = None
         columns = self.size.width if width is None else width
         exit_prompt = self._exit_prompt_text if self._exit_window_open else None
         text, state_class = activity_status(
@@ -547,7 +557,8 @@ class AgentTuiApp(App[None]):
             self._status_widget.add_class(state_class)
             self._status_class = state_class
         self._status_text = text
-        if state_class == "status-busy" and self._active_since is not None:
+        need_timer = (state_class == "status-busy" and self._active_since is not None) or bg_running
+        if need_timer:
             if self._activity_timer is None:
                 self._activity_timer = self.set_interval(STATUS_TICK_SECONDS, self._render_status)
         elif self._activity_timer is not None:
@@ -568,6 +579,22 @@ class AgentTuiApp(App[None]):
         self._status_widget.update(
             clip_cells(prefix + self._status_text, columns - 2), layout=False,
         )
+        if self._bg_since is not None:
+            self._refresh_bg_view(columns)
+
+    def _refresh_bg_view(self, width: int | None = None) -> None:
+        refresh_bg_strip(
+            self._bg_view,
+            self._chat,
+            width=self.size.width if width is None else width,
+            since=self._bg_since,
+            tick_seconds=STATUS_TICK_SECONDS,
+            frames=SPINNER_FRAMES,
+        )
+
+    def _call_from_thread_safe(self, callback: Callable[..., Any], *args: Any) -> None:
+        if not self._closed and self._running:
+            self.call_from_thread(callback, *args)
 
     def _update_status_model(self, *, width: int | None = None) -> None:
         views = []
@@ -590,6 +617,7 @@ class AgentTuiApp(App[None]):
         self._status_model_widget.update(model)
 
     def _session_changed(self) -> None:
+        self._refresh_bg_view()
         self._refresh_queue_view()
         self.fit_page()
         self._update_status()
@@ -597,43 +625,15 @@ class AgentTuiApp(App[None]):
 
     def _refresh_queue_view(self) -> None:
         view = self._queue_view
-        steering = goal_steering_lines(self._chat)
-        if steering is not None:
-            content = Text()
-            steer_style = self._theme_style("warning")
-            for index, line in enumerate(steering):
-                if index:
-                    content.append("\n")
-                content.append(line, style=steer_style)
-            view.update(content)
-            view.display = True
-            return
-        items = self.pending_items
-        if not items:
-            view.update("")
-            view.display = False
-            return
-        steers = len(self.pending_steers)
-        steer_style = self._theme_style("warning")
-        secondary = self._theme_style("secondary")
-        content = Text()
-        for index, item in enumerate(items[:3]):
-            if index:
-                content.append("\n")
-            if index < steers:
-                # Steers inject at the next safe step boundary of the
-                # running turn; the label text keeps them identifiable
-                # even without color.
-                content.append(f"steer [{index + 1}] ", style=steer_style)
-            else:
-                content.append(
-                    f"queue [{index - steers + 1}] ", style=secondary
-                )
-            content.append(_one_line(item.text))
-        if len(items) > 3:
-            content.append(f"\n  … +{len(items) - 3} more")
-        view.update(content)
-        view.display = True
+        content = format_queue_preview(
+            steering=goal_steering_lines(self._chat),
+            items=self.pending_items,
+            steers=len(self.pending_steers),
+            steer_style=self._theme_style("warning"),
+            secondary=self._theme_style("secondary"),
+        )
+        view.update(content or "")
+        view.display = content is not None
 
     def on_text_area_changed(self, event: Any) -> None:
         """Clear the last outcome when the draft changes."""
@@ -738,6 +738,10 @@ class AgentTuiApp(App[None]):
     def _command_goal(self, argument: str) -> None:
         self._input.set_draft("")
         run_goal_command(self, argument)
+
+    def _command_bg(self, argument: str) -> None:
+        self._input.set_draft("")
+        run_bg_command(self, argument)
 
     def _command_help(self, _argument: str) -> None:
         self._input.set_draft("")
@@ -951,6 +955,7 @@ class AgentTuiApp(App[None]):
         )
         for note in opened.notes:
             self._writer.post_line(note, "note")
+        post_orphaned_bg_note(self.session, self._writer)
         self._update_status_model()
 
     def _models_config(self) -> Any:

@@ -26,7 +26,10 @@ import pytest
 from snow_agent.core import agent_shell
 from snow_agent.core.agent_shell import (
     _BUDGET_MARK,
+    BASH_SCHEMA,
+    DEFAULT_BASH_TIMEOUT_SECONDS,
     MAX_BASH_ENVELOPE_BYTES,
+    MAX_BASH_HARD_TIMEOUT_SECONDS,
     MAX_BASH_HEAD_BYTES,
     MAX_BASH_TAIL_BYTES,
     MAX_BASH_TIMEOUT_SECONDS,
@@ -132,14 +135,93 @@ def test_bash_timeout_boundary_values(workspace: Path) -> None:
     )["exit_code"] == 0
 
 
-# ---- timeout and signals ---------------------------------------------------------------
+# ---- timeout, background handoff and signals -------------------------------------------
 
 
-def test_bash_timeout_kills_process_group(workspace: Path) -> None:
+def test_bash_defaults_and_schema_teach_background_handoff() -> None:
+    assert DEFAULT_BASH_TIMEOUT_SECONDS == 30
+    assert MAX_BASH_HARD_TIMEOUT_SECONDS == 24 * 3600
+    desc = BASH_SCHEMA["description"].lower()
+    assert "background" in desc
+    assert "notifies" in desc or "notify" in desc
+    assert "poll" in desc
+    assert "24-hour" in desc or "24 hour" in desc
+
+
+def test_bash_exceeding_foreground_wait_hands_off_to_background(workspace: Path) -> None:
+    """In WorkspaceTools, exceeding ``timeout`` hands the command off to background
+    without killing it, returns partial output, and delivers the final result on exit."""
     tools = make_tools(workspace)
-    result = tools.execute(
-        "Bash", {"command": "sleep 30 & echo $! > child.pid; wait", "timeout": 1}
-    )
+    try:
+        result = tools.execute(
+            "Bash",
+            {
+                "command": "echo before-handoff; sleep 1.6; echo after-handoff",
+                "timeout": 1,
+            },
+        )
+        data = ok(result)
+        assert data["backgrounded"] is True
+        assert data["status"] == "running"
+        assert data["command_id"] == "bg-1"
+        assert "before-handoff" in data["stdout"]
+        assert "after-handoff" not in data["stdout"]
+        assert "exit_code" not in data
+        assert "background" in data["note"].lower()
+        assert tools.background.running_count == 1
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not tools.background.has_pending_deliveries:
+            time.sleep(0.05)
+        assert tools.background.has_pending_deliveries
+        notif = tools.background.pop_next_delivery()
+        assert notif is not None
+        assert notif.command_id == "bg-1"
+        assert notif.exit_code == 0
+        assert notif.timed_out is False
+        assert "before-handoff" in notif.stdout
+        assert "after-handoff" in notif.stdout
+        assert tools.background.running_count == 0
+    finally:
+        tools.close()
+
+
+def test_bash_hard_timeout_kills_process_group_and_notifies(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reaching the hard runtime cap terminates the whole process group and
+    notifies with ``timed_out: True``."""
+    monkeypatch.setattr(agent_shell, "MAX_BASH_HARD_TIMEOUT_SECONDS", 2)
+    tools = make_tools(workspace)
+    try:
+        data = ok(
+            tools.execute(
+                "Bash",
+                {"command": "sleep 30 & echo $! > child.pid; wait", "timeout": 1},
+            )
+        )
+        assert data["backgrounded"] is True
+        _wait_for_file(workspace / "child.pid")
+        child_pid = int((workspace / "child.pid").read_text())
+
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline and not tools.background.has_pending_deliveries:
+            time.sleep(0.05)
+        notif = tools.background.pop_next_delivery()
+        assert notif is not None
+        assert notif.timed_out is True
+        assert isinstance(notif.exit_code, int) and notif.exit_code < 0
+        assert notif.note and "hard runtime limit" in notif.note
+        _assert_pid_gone(child_pid)
+    finally:
+        tools.close()
+
+
+def test_bash_standalone_hard_timeout_kills_process_group(workspace: Path) -> None:
+    """Standalone BashTool (used by Goal deterministic checks) keeps strict
+    hard-timeout termination at ``timeout``."""
+    bash = BashTool(workspace.resolve())
+    result = bash.execute({"command": "sleep 30 & echo $! > child.pid; wait", "timeout": 1})
     assert result["ok"] is True
     data = result["data"]
     assert data["timed_out"] is True

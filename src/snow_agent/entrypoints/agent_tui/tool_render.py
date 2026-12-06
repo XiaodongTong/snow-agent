@@ -13,6 +13,7 @@ from typing import Any
 from rich.cells import cell_len
 from rich.style import Style
 
+from ...core.agent_background import BackgroundCommandInfo, BackgroundNotification
 from ...core.agent_goal import CheckOutcome, ReviewVerdict
 from .tool_detail import (
     TOOL_DETAIL_DISPLAY_BYTES,
@@ -43,7 +44,7 @@ DURATION_DISPLAY_MIN_MS = 100
 
 
 def format_duration(duration_ms: int | None, *, always: bool = False) -> str | None:
-    """Compact human duration (``240ms``, ``1.2s``, ``1m 5s``) or ``None``."""
+    """Compact human duration (``240ms``, ``1.2s``, ``1m 5s``, ``2h 3m``) or ``None``."""
     if duration_ms is None or duration_ms < 0:
         return None
     if not always and duration_ms < DURATION_DISPLAY_MIN_MS:
@@ -53,12 +54,12 @@ def format_duration(duration_ms: int | None, *, always: bool = False) -> str | N
     seconds = duration_ms / 1000.0
     if seconds < 60.0:
         return f"{seconds:.1f}s"
-    minutes = int(seconds // 60)
-    rem = int(round(seconds % 60))
-    if rem == 60:
-        minutes += 1
-        rem = 0
-    return f"{minutes}m {rem}s"
+    total = int(round(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h {minutes}m" if secs == 0 else f"{hours}h {minutes}m {secs}s"
+    return f"{minutes}m {secs}s"
 
 
 def _name_style(style_for: StyleLookup) -> Style | None:
@@ -71,12 +72,15 @@ def is_tool_failure(name: str, ok: bool, envelope: dict[str, Any] | None) -> boo
 
     Bash returns ``ok: True`` even on non-zero exit codes or timeouts; both
     are treated as error states for visual styling and ``final-only`` visibility.
+    A backgrounded Bash call is still running, never a failure.
     """
     if not ok:
         return True
     if name == "Bash" and isinstance(envelope, dict):
         data = envelope.get("data")
         if isinstance(data, dict):
+            if data.get("backgrounded"):
+                return False
             if data.get("timed_out"):
                 return True
             exit_code = data.get("exit_code")
@@ -272,9 +276,16 @@ def _compact_summary_spans(
         return [(change, "detail")]
 
     if name == "Bash":
+        if data.get("backgrounded"):
+            cmd_id = data.get("command_id")
+            label = f"backgrounded [{cmd_id}]" if isinstance(cmd_id, str) and cmd_id else "backgrounded"
+            spans = [(label, "warning")]
+            if data.get("truncated"):
+                spans.extend([(" · ", "detail"), ("truncated", "warning")])
+            return spans
         timed_out = bool(data.get("timed_out"))
         exit_code = data.get("exit_code")
-        spans: list[tuple[str, str]] = []
+        spans = []
         if timed_out:
             spans.append(("timed out", "tool_error"))
         elif isinstance(exit_code, int) and exit_code != 0:
@@ -411,6 +422,18 @@ def render_tool_running(
     return [head], [head, *detail]
 
 
+def _bash_partial_excerpt(envelope: dict[str, Any] | None, *, width: int) -> str | None:
+    """Compact preview line of output captured so far when Bash hands off."""
+    data = data_dict(envelope)
+    if not data:
+        return None
+    for stream in (str(data.get("stdout") or ""), str(data.get("stderr") or "")):
+        lines = [line.strip() for line in stream.splitlines() if line.strip()]
+        if lines:
+            return clip_cells(one_line(lines[-1]), max(20, width - 5))
+    return None
+
+
 def render_tool_finished(
     entry: dict[str, Any],
     *,
@@ -423,6 +446,8 @@ def render_tool_finished(
     """Render a finished tool call in compact and expanded (``ctrl+o``) shapes."""
     name = str(entry.get("name", ""))
     envelope = entry.get("envelope")
+    data = data_dict(envelope)
+    backgrounded = bool(ok and name == "Bash" and data and data.get("backgrounded"))
     failed = is_tool_failure(name, ok, envelope)
     summary_spans = _compact_summary_spans(entry, ok=ok, error_code=error_code)
     duration_text = format_duration(duration_ms)
@@ -434,8 +459,12 @@ def render_tool_finished(
         name, entry.get("arguments"), envelope, max_cells=_target_budget(width, fixed)
     )
 
-    icon = "✗ " if failed else "✓ "
-    icon_key = "tool_error" if failed else "tool_ok"
+    if backgrounded:
+        icon, icon_key = "⟳ ", "warning"
+    elif failed:
+        icon, icon_key = "✗ ", "tool_error"
+    else:
+        icon, icon_key = "✓ ", "tool_ok"
     parts: list[tuple[str, str | Style | None]] = [
         (icon, icon_key),
         (name, _name_style(style_for) or "tool"),
@@ -450,7 +479,11 @@ def render_tool_finished(
     head = styled_row(parts, style_for=style_for)
 
     compact_rows: list[RenderedRow] = [head]
-    if failed:
+    if backgrounded:
+        partial = _bash_partial_excerpt(envelope, width=width)
+        if partial:
+            compact_rows.append(tree_row("  ╰─ ", [(partial, "detail")], style_for=style_for))
+    elif failed:
         reason = _compact_failure_reason(entry, ok=ok, width=width)
         if reason:
             compact_rows.append(tree_row("  ╰─ ", [(reason, "error")], style_for=style_for))
@@ -484,6 +517,121 @@ def render_tool_cancelled(
     if target:
         parts.extend([(" ", ""), (target, "")])
     parts.extend([(" · ", "detail"), ("cancelled", "warning")])
+    return [styled_row(parts, style_for=style_for)]
+
+
+def is_background_failure(notification: BackgroundNotification) -> bool:
+    """Whether a finished background command is an error/timeout state."""
+    if notification.terminated_by_user:
+        return False
+    if notification.timed_out:
+        return True
+    return isinstance(notification.exit_code, int) and notification.exit_code != 0
+
+
+def render_background_completed(
+    notification: BackgroundNotification,
+    *,
+    width: int,
+    style_for: StyleLookup,
+) -> tuple[list[RenderedRow], list[RenderedRow]]:
+    """Render one append-only background Bash completion in compact & expanded shapes."""
+    label = f"Bash [{notification.command_id}]"
+    duration_text = format_duration(notification.duration_ms, always=True) or "0ms"
+    failed = is_background_failure(notification)
+    if notification.terminated_by_user:
+        icon, icon_key = "⊘ ", "warning"
+        status_spans: list[tuple[str, str]] = [("stopped", "warning")]
+    elif notification.timed_out:
+        icon, icon_key = "✗ ", "tool_error"
+        status_spans = [("timed out", "tool_error")]
+    elif isinstance(notification.exit_code, int) and notification.exit_code != 0:
+        icon, icon_key = "✗ ", "tool_error"
+        status_spans = [(f"exit {notification.exit_code}", "tool_error")]
+    else:
+        icon, icon_key = "✓ ", "tool_ok"
+        status_spans = [("exit 0", "detail")]
+    if notification.truncated:
+        status_spans.extend([(" · ", "detail"), ("truncated", "warning")])
+
+    summary_plain = "".join(text for text, _ in status_spans)
+    tail_plain = f" · {summary_plain} · {duration_text}"
+    fixed = cell_len(f"{icon}{label} ") + cell_len(tail_plain)
+    cmd = clip_cells(one_line(notification.command), _target_budget(width, fixed))
+
+    parts: list[tuple[str, str | Style | None]] = [
+        (icon, icon_key),
+        (label, _name_style(style_for) or "tool"),
+    ]
+    if cmd:
+        parts.extend([(" ", ""), (cmd, "")])
+    parts.append((" · ", "detail"))
+    parts.extend(status_spans)
+    parts.extend([(" · ", "detail"), (duration_text, "detail")])
+    head = styled_row(parts, style_for=style_for)
+
+    compact_rows: list[RenderedRow] = [head]
+    if failed:
+        excerpt = first_error_excerpt(
+            notification.stdout, notification.stderr, notification.note
+        )
+        if excerpt:
+            compact_rows.append(
+                tree_row(
+                    "  ╰─ ",
+                    [(clip_cells(one_line(excerpt), max(20, width - 5)), "error")],
+                    style_for=style_for,
+                )
+            )
+
+    synthetic_entry: dict[str, Any] = {
+        "name": "Bash",
+        "arguments": {"command": notification.command},
+        "envelope": {
+            "ok": True,
+            "data": {
+                "command_id": notification.command_id,
+                "pid": notification.pid,
+                "exit_code": notification.exit_code,
+                "stdout": notification.stdout,
+                "stderr": notification.stderr,
+                "timed_out": notification.timed_out,
+                "truncated": notification.truncated,
+                **({"note": notification.note} if notification.note else {}),
+            },
+        },
+    }
+    detail_rows = render_tool_detail_rows(
+        synthetic_entry,
+        ok=True,
+        error_code=None,
+        duration_text=duration_text,
+        style_for=style_for,
+    )
+    return compact_rows, [head, *detail_rows]
+
+
+def render_background_cancelled(
+    info: BackgroundCommandInfo,
+    *,
+    width: int,
+    style_for: StyleLookup,
+) -> list[RenderedRow]:
+    """Render a background command terminated when its spawning turn was cancelled."""
+    label = f"Bash [{info.command_id}]"
+    duration_text = format_duration(info.elapsed_ms(), always=True) or "0ms"
+    tail = f" · cancelled · {duration_text}"
+    fixed = cell_len(f"⊘ {label} ") + cell_len(tail)
+    cmd = clip_cells(one_line(info.command), _target_budget(width, fixed))
+    parts: list[tuple[str, str | Style | None]] = [
+        ("⊘ ", "warning"),
+        (label, _name_style(style_for) or "tool"),
+    ]
+    if cmd:
+        parts.extend([(" ", ""), (cmd, "")])
+    parts.extend(
+        [(" · ", "detail"), ("cancelled", "warning"), (" · ", "detail"), (duration_text, "detail")]
+    )
     return [styled_row(parts, style_for=style_for)]
 
 
@@ -714,7 +862,10 @@ __all__ = [
     "TOOL_RESULT_DISPLAY_BYTES",
     "clip_utf8",
     "format_duration",
+    "is_background_failure",
     "is_tool_failure",
+    "render_background_cancelled",
+    "render_background_completed",
     "render_goal_check_cancelled",
     "render_goal_check_finished",
     "render_goal_check_running",
