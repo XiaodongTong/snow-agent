@@ -110,3 +110,25 @@ def test_inbox_item_is_frozen() -> None:
     item = InboxItem(id=1, text="t", delivery="steer")
     with pytest.raises(Exception):  # noqa: B017 - FrozenInstanceError subclasses AttributeError
         item.text = "other"  # type: ignore[misc]
+
+
+def test_task_text_rides_with_the_item_through_promotion() -> None:
+    """An explicit /{skill} command keeps the typed text for display and
+    carries what the model receives separately; promotion keeps both."""
+    inbox = SessionInbox()
+    plain = inbox.enqueue("q1")
+    assert plain.task_text is None and plain.model_text() == "q1"
+    body = "/extra go\n\n<skill body>"
+    skilled = inbox.enqueue("/extra go", task_text=body)
+    assert skilled.text == "/extra go" and skilled.model_text() == body
+    first = inbox.promote_oldest_queue()
+    assert (first.text, first.task_text) == ("q1", None)
+    promoted = inbox.promote_oldest_queue()
+    assert promoted is not None
+    assert (promoted.text, promoted.task_text, promoted.delivery) == (
+        "/extra go",
+        body,
+        "steer",
+    )
+    with pytest.raises(ValueError):
+        inbox.enqueue("q2", task_text="   ")

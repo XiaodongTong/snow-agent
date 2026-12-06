@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-#: Chat slash commands. This table is the single source for the command
-#: menu candidates, ``/help`` and command dispatch.
+#: Chat slash commands. This table is the single source for ``/help`` and
+#: command dispatch; the command menu offers these plus the discovered
+#: ``/{skill-name}`` skills (see ``AgentTuiApp.slash_candidates``). A system
+#: command keeps its name when a skill is called the same.
 CHAT_COMMANDS: tuple[dict[str, str], ...] = (
     {
         "name": "/help",
@@ -30,13 +32,6 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
         "usage": "/search [add ID]",
         "completion": "/search ",
         "description": "search providers: list / add / default / remove",
-    },
-    {
-        "name": "/skills",
-        "action": "_command_skills",
-        "usage": "/skills [NAME]",
-        "completion": "/skills ",
-        "description": "list skills, or trigger one by name",
     },
     {
         "name": "/goal",

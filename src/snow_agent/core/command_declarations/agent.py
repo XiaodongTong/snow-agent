@@ -454,7 +454,10 @@ AGENT_RUN = _leaf(
         _value(
             "--task",
             "TEXT",
-            "Task text for exactly one agent turn (mutually exclusive with --goal).",
+            "Task text for exactly one agent turn (mutually exclusive with"
+            " --goal). Text that starts with a discovered '/<skill-name>'"
+            " loads that skill's instructions for the turn; the rest of the"
+            " text is the task.",
         ),
         _value(
             "--goal",

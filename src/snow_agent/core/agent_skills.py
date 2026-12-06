@@ -1,18 +1,24 @@
-"""Three-layer skill discovery, on-demand loading and creation.
+"""Three-layer skill discovery, on-demand loading and direct invocation.
 
 The built-in agent sees one effective skill list merged from three layers,
 masked by priority ``project (``<workspace>``/``.agents/skills/``) > global
 (``<config dir>/``skills/``) > builtin (shipped with the package)``. Every
 skill is a directory holding ``SKILL.md`` with a YAML frontmatter (``name``,
-``description``) and an instruction body; companion files (``references/``,
-``scripts/``, ``examples/``) load on demand. The full text is never pushed
-into context up front: sessions receive only name/source/description
-summaries (see :func:`session_primer`) and load bodies through the ``Skill``
-tool.
+``description``) and an instruction body, plus optional companion files.
+``SKILL.md`` may be a symlink to a regular file: discovery follows it, reads
+the target's metadata and later loads the body from that same target.
+
+The full text is never pushed into context up front. Sessions receive only
+name / source / path / description summaries (see :func:`session_primer`)
+and read a body or companion file with the ordinary file tools when a
+request matches. An explicit ``/{skill-name}`` draft is resolved by Snow,
+which hands the skill body to that task together with the text after the
+command (:func:`skill_invocation`).
 
 Damaged skills - missing or unparsable frontmatter, empty description,
-unreadable file - are skipped with an observable ``agent_skill_scan``
-diagnostic and never break discovery or the session.
+unreadable file, broken or looping ``SKILL.md`` symlink - are skipped with
+an observable ``agent_skill_scan`` diagnostic and never break discovery or
+the session.
 
 The builtin ``snow`` entry is the reviewed template in
 ``snow_agent/skills/snow/SKILL.md`` rendered through
@@ -23,12 +29,12 @@ targets stay in sync with the adapter registry and the external
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import yaml
 
@@ -44,16 +50,20 @@ PROJECT_SKILLS_RELATIVE = (".agents", "skills")
 GLOBAL_SKILLS_DIRNAME = "skills"
 #: Package directory holding the shipped builtin skills.
 _BUILTIN_DIR = Path(__file__).resolve().parent.parent / "skills" / "builtin"
+#: The install template that is also the builtin ``snow`` skill.
+_SNOW_TEMPLATE = Path(__file__).resolve().parent.parent / "skills" / "snow" / SKILL_FILENAME
 
 #: Names a skill directory may take; matches the documented Agent Skills slug.
 SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
-#: Maximum size in bytes of one skill file returned by the read helpers.
+#: Maximum size in bytes of one SKILL.md that discovery reads.
 MAX_SKILL_FILE_BYTES = 256 * 1024
 
-_SOURCES = ("project", "global", "builtin")
+_SNOW_NAME = "snow"
 
 _FRONTMATTER_SPLIT = re.compile(r"\A---[ \t]*\r?\n(.*)\r?\n---[ \t]*\r?\n?", re.DOTALL)
+#: An explicit skill invocation: ``/{skill-name}`` then the rest of the draft.
+_SKILL_COMMAND = re.compile(r"/(?P<name>[^/\s]+)(?P<argument>[\s\S]*)")
 
 
 class _InvalidSkill(Exception):
@@ -67,15 +77,12 @@ class SkillEntry:
     name: str
     description: str
     source: str  # "project" | "global" | "builtin"
-    path: Path  # absolute SKILL.md path
-
-    def summary(self) -> dict[str, str]:
-        """The discovery summary; never carries the body."""
-        return {
-            "name": self.name,
-            "source": self.source,
-            "description": self.description,
-        }
+    #: The SKILL.md inside the skill directory; may be a symlink. Its parent
+    #: is the skill directory the companion files are relative to.
+    path: Path
+    #: The regular file that discovery read and loading reads again: the
+    #: symlink target, or ``path`` itself for a plain file.
+    target: Path
 
 
 @dataclass(frozen=True)
@@ -97,8 +104,16 @@ class SkillCatalog:
         lowered = name.strip().lower()
         return next((e for e in self.entries if e.name.lower() == lowered), None)
 
-    def summaries(self) -> list[dict[str, str]]:
-        return [entry.summary() for entry in self.entries]
+
+@dataclass(frozen=True)
+class SkillInvocation:
+    """One explicit ``/{skill-name} [ARGS]`` draft resolved to its skill."""
+
+    name: str
+    source: str
+    #: What the model receives: the command line, then the skill's name,
+    #: source and directory, then the full SKILL.md body.
+    text: str
 
 
 def global_skills_dir(config_dir: Path | None = None) -> Path:
@@ -135,25 +150,49 @@ def _parse_skill_document(text: str) -> tuple[str, str]:
     return (name.strip() if isinstance(name, str) else ""), description.strip()
 
 
-def _entry_from_directory(source: str, directory: Path) -> SkillEntry | None:
-    """Build one entry from a skill directory; ``None`` when unusable."""
-    skill_path = directory / SKILL_FILENAME
+def _resolve_skill_file(skill_path: Path) -> Path:
+    """The regular file a ``SKILL.md`` reads through, following a symlink."""
     try:
-        if not directory.is_dir() or not skill_path.is_file():
-            return None
-        if stat.S_ISLNK(os.lstat(skill_path).st_mode):
-            raise _InvalidSkill("SKILL.md is a symlink")
+        link_st = os.lstat(skill_path)
     except OSError:
+        raise _InvalidSkill("SKILL.md is not accessible")
+    if stat.S_ISLNK(link_st.st_mode):
+        try:
+            file_st = os.stat(skill_path)
+        except FileNotFoundError as err:
+            raise _InvalidSkill("SKILL.md is a dangling symlink") from err
+        except OSError as err:
+            if err.errno == errno.ELOOP:
+                raise _InvalidSkill("SKILL.md symlink loop") from err
+            raise _InvalidSkill(
+                f"SKILL.md symlink cannot be followed ({err.__class__.__name__})"
+            ) from err
+    else:
+        file_st = link_st
+    if not stat.S_ISREG(file_st.st_mode):
+        raise _InvalidSkill("SKILL.md is not a regular file")
+    if file_st.st_size > MAX_SKILL_FILE_BYTES:
+        raise _InvalidSkill(f"SKILL.md exceeds the {MAX_SKILL_FILE_BYTES}-byte limit")
+    return Path(os.path.realpath(skill_path))
+
+
+def _entry_from_directory(source: str, directory: Path) -> SkillEntry | None:
+    """Build one entry from a skill directory; ``None`` when it holds no SKILL.md."""
+    skill_path = directory / SKILL_FILENAME
+    if not directory.is_dir() or not os.path.lexists(skill_path):
         return None
+    target = _resolve_skill_file(skill_path)
     try:
-        text = skill_path.read_text(encoding="utf-8")
+        text = target.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as err:
         raise _InvalidSkill(f"SKILL.md is unreadable ({err.__class__.__name__})") from err
     front_name, description = _parse_skill_document(text)
     name = directory.name if not front_name else front_name
     if SKILL_NAME_RE.match(name) is None:
         raise _InvalidSkill(f"skill name {name!r} is not a valid slug")
-    return SkillEntry(name=name, description=description, source=source, path=skill_path)
+    return SkillEntry(
+        name=name, description=description, source=source, path=skill_path, target=target
+    )
 
 
 def _scan_layer(source: str, root: Path) -> tuple[list[SkillEntry], list[SkippedSkill]]:
@@ -185,26 +224,33 @@ def _builtin_entries() -> tuple[list[SkillEntry], list[SkippedSkill]]:
     current delegation registry at read time so the two stay in sync.
     """
     entries, skipped = _scan_layer("builtin", _BUILTIN_DIR)
-    template = Path(__file__).resolve().parent.parent / "skills" / "snow" / SKILL_FILENAME
-    if template.is_file():
-        try:
-            # Parse the RENDERED document so the description (and body) carry
-            # the current delegation targets instead of raw placeholders.
-            _, description = _parse_skill_document(render_snow_skill_markdown())
-            entries.append(
-                SkillEntry(name="snow", description=description, source="builtin", path=template)
-            )
-        except (_InvalidSkill, OSError, UnicodeDecodeError, RuntimeError) as err:
-            skipped.append(SkippedSkill(path=str(template), reason=str(err)))
-    else:
-        skipped.append(SkippedSkill(path=str(template), reason="builtin template missing"))
+    if not _SNOW_TEMPLATE.is_file():
+        skipped.append(SkippedSkill(path=str(_SNOW_TEMPLATE), reason="builtin template missing"))
+        return entries, skipped
+    try:
+        # Parse the RENDERED document so the description (and body) carry
+        # the current delegation targets instead of raw placeholders.
+        _, description = _parse_skill_document(render_snow_skill_markdown())
+    except (_InvalidSkill, OSError, UnicodeDecodeError, RuntimeError) as err:
+        skipped.append(SkippedSkill(path=str(_SNOW_TEMPLATE), reason=str(err)))
+        return entries, skipped
+    entries.append(
+        SkillEntry(
+            name=_SNOW_NAME,
+            description=description,
+            source="builtin",
+            path=_SNOW_TEMPLATE,
+            target=_SNOW_TEMPLATE,
+        )
+    )
     return entries, skipped
 
 
 def discover_skills(workspace: Path, config_dir: Path | None = None) -> SkillCatalog:
     """Merge the three layers with priority project > global > builtin.
 
-    Same-named skills from lower layers are masked, not removed; damaged
+    Same-named skills from lower layers are masked, not removed, so the
+    catalog carries the effective entry with its own source; damaged
     entries are skipped with a diagnostic log event and reported in
     ``catalog.skipped``. A broken skill never prevents the others or the
     session from working.
@@ -230,13 +276,13 @@ def discover_skills(workspace: Path, config_dir: Path | None = None) -> SkillCat
     return SkillCatalog(entries=ordered, skipped=tuple(skipped))
 
 
-# ---- on-demand loading -------------------------------------------------------
+# ---- loading -----------------------------------------------------------------
 
 
 def skill_body(entry: SkillEntry) -> str:
     """The full SKILL.md text of one entry, placeholders rendered for builtin."""
     try:
-        text = entry.path.read_text(encoding="utf-8")
+        text = entry.target.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as err:
         raise SnowError(
             "skill_unreadable",
@@ -255,300 +301,97 @@ def skill_body(entry: SkillEntry) -> str:
     return text
 
 
-def companion_files(entry: SkillEntry) -> list[str]:
-    """Relative posix paths of the regular files shipped beside SKILL.md.
+def skill_command(text: str) -> tuple[str, str] | None:
+    """Split an explicit ``/{skill-name} [ARGS]`` draft into ``(name, argument)``.
 
-    Symlinks are followed: directory symlinks are traversed (guarded by a
-    visited set of ``(st_dev, st_ino)`` directory ids so a loop terminates)
-    and file symlinks are listed when they point at a regular file.
-    Unreadable directories are skipped silently.
+    ``None`` when ``text`` is not that form. The argument is everything
+    after the command name, stripped; it may span several lines.
     """
-    root = entry.path.parent
-    found: list[str] = []
-    stack: list[tuple[Path, str]] = [(root, "")]
-    visited: set[tuple[int, int]] = set()
-    while stack:
-        directory, prefix = stack.pop()
-        try:
-            st = os.stat(directory)
-        except OSError:
-            continue
-        marker = (st.st_dev, st.st_ino)
-        if marker in visited:
-            continue
-        visited.add(marker)
-        try:
-            children = sorted(os.scandir(directory), key=lambda item: item.name)
-        except OSError:
-            continue
-        for child in children:
-            rel = f"{prefix}/{child.name}" if prefix else child.name
-            if rel == SKILL_FILENAME:
-                continue
-            try:
-                if child.is_dir(follow_symlinks=True):
-                    stack.append((Path(child.path), rel))
-                elif child.is_file(follow_symlinks=True):
-                    found.append(rel)
-            except OSError:
-                continue
-    return sorted(found)
+    match = _SKILL_COMMAND.match(text)
+    if match is None:
+        return None
+    return match.group("name"), match.group("argument").strip()
 
 
-def read_skill_file(entry: SkillEntry, relative: str) -> str:
-    """One companion file's text; symlinks are followed to its real location."""
-    root = entry.path.parent.resolve()
-    if not relative or relative in (".", "..") or relative.endswith("/"):
-        raise SnowError(
-            "invalid_skill_file",
-            f"The companion file path {relative!r} is not a file inside the skill.",
-        )
-    if relative.startswith("/") or ".." in Path(relative).parts or "\\" in relative:
-        raise SnowError(
-            "invalid_skill_file",
-            f"The companion file path {relative!r} must be relative to the skill directory.",
-        )
-    candidate = root / relative
-    try:
-        resolved = candidate.resolve(strict=True)
-        if resolved == root:
-            raise SnowError("invalid_skill_file", "The skill directory itself is not a file.")
-        st = resolved.stat()
-        if not stat.S_ISREG(st.st_mode):
-            raise SnowError(
-                "not_regular_file", f"The companion file {relative!r} is not a regular file."
-            )
-        if st.st_size > MAX_SKILL_FILE_BYTES:
-            raise SnowError(
-                "content_too_large",
-                f"The companion file {relative!r} exceeds the"
-                f" {MAX_SKILL_FILE_BYTES}-byte read limit.",
-            )
-        return resolved.read_text(encoding="utf-8")
-    except SnowError:
-        raise
-    except (OSError, RuntimeError) as err:
-        raise SnowError(
-            "not_found",
-            f"The companion file {relative!r} could not be read from skill"
-            f" {entry.name!r}.",
-            next_steps=("List the skill's files with the Skill tool first.",),
-        ) from err
+def skill_invocation(catalog: SkillCatalog, text: str) -> SkillInvocation | None:
+    """Resolve an explicit ``/{skill-name} [ARGS]`` draft against ``catalog``.
 
-
-# ---- creation ----------------------------------------------------------------
-
-
-def create_skill(
-    *,
-    target: str,
-    name: str,
-    content: str,
-    workspace: Path,
-    config_dir: Path | None = None,
-    files: list[dict[str, str]] | None = None,
-) -> dict[str, Any]:
-    """Write a new skill directory into the project or global layer.
-
-    Creation only: an existing ``SKILL.md`` is never overwritten. Missing
-    parent directories are created. ``files`` are optional companion files
-    (``{"path": "references/x.md", "content": "..."}``) confined to the new
-    skill directory. The returned catalog entry proves the skill is
-    immediately discoverable.
+    ``None`` when the draft is not a skill command or names no discovered
+    skill. The returned text is what the model receives for that task.
     """
-    if target not in ("project", "global"):
-        raise SnowError(
-            "invalid_skill_target",
-            f"Skill target {target!r} must be 'project' or 'global'.",
-            next_steps=("Use 'project' for <workspace>/.agents/skills or"
-                        " 'global' for the config-dir skills directory.",),
+    parsed = skill_command(text)
+    if parsed is None:
+        return None
+    entry = catalog.find(parsed[0])
+    if entry is None:
+        return None
+    argument = parsed[1]
+    command = f"/{entry.name}" + (f" {argument}" if argument else "")
+    task_text = "\n".join(
+        (
+            command,
+            "",
+            f'Skill "{entry.name}" [{entry.source}]. Its full instructions follow below:'
+            " follow them for the request on the first line without reading SKILL.md"
+            f" again; supporting files are in {entry.path.parent}.",
+            "",
+            skill_body(entry).strip(),
         )
-    if not isinstance(name, str) or SKILL_NAME_RE.match(name) is None:
-        raise SnowError(
-            "invalid_skill_name",
-            f"Skill name {name!r} must be a slug of lowercase letters, digits,"
-            " '.', '_' or '-' (1-64 characters, starting with a letter or digit).",
-            next_steps=("Pick a short slug like 'release-notes' or 'api-checks'.",),
-        )
-    if not isinstance(content, str) or not content.strip():
-        raise SnowError(
-            "invalid_skill_content",
-            "The SKILL.md content is empty.",
-            next_steps=("Pass the full Markdown text including the YAML frontmatter.",),
-        )
-    front_name, _description = _require_parseable_content(content)
-    if front_name and front_name != name:
-        raise SnowError(
-            "invalid_skill_content",
-            f"The frontmatter name {front_name!r} does not match the skill name"
-            f" {name!r}.",
-            next_steps=("Make the frontmatter 'name' equal the directory name.",),
-        )
-    root = project_skills_dir(workspace) if target == "project" else global_skills_dir(config_dir)
-    skill_dir = root / name
-    skill_path = skill_dir / SKILL_FILENAME
-    if skill_path.exists():
-        raise SnowError(
-            "skill_already_exists",
-            f"A skill named {name!r} already exists in the {target} layer.",
-            next_steps=(
-                f"Review it with the Skill tool (name {name!r}) or pick another name.",
-            ),
-        )
-    companion_paths = _validate_companion_files(files)
-    try:
-        skill_dir.mkdir(parents=True, exist_ok=True)
-        skill_path.write_text(content.rstrip() + "\n", encoding="utf-8")
-        written: list[str] = [SKILL_FILENAME]
-        for item in companion_paths:
-            target_path = skill_dir / item["path"]
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            target_path.write_text(item["content"], encoding="utf-8")
-            written.append(item["path"])
-    except OSError as err:
-        raise SnowError(
-            "skill_write_failed",
-            f"Writing skill {name!r} into {skill_dir} failed: {err}",
-            next_steps=("Check the directory permissions, then retry.",),
-        ) from err
-    catalog = discover_skills(workspace, config_dir)
-    created = catalog.find(name)
-    return {
-        "source": target,
-        "root": str(root),
-        "files": written,
-        "discoverable": created is not None,
-        "summary": created.summary() if created is not None else None,
-    }
-
-
-def _require_parseable_content(content: str) -> tuple[str, str]:
-    try:
-        return _parse_skill_document(content)
-    except _InvalidSkill as err:
-        raise SnowError(
-            "invalid_skill_content",
-            f"The SKILL.md content is not a valid skill document: {err}",
-            next_steps=(
-                "Start with a '---' frontmatter block holding 'name' and"
-                " 'description', then the Markdown instructions.",
-            ),
-        ) from err
-
-
-def _validate_companion_files(files: list[dict[str, str]] | None) -> list[dict[str, str]]:
-    if not files:
-        return []
-    if not isinstance(files, list):
-        raise SnowError(
-            "invalid_skill_content",
-            "The companion 'files' must be a list of {path, content} objects.",
-        )
-    validated: list[dict[str, str]] = []
-    for item in files:
-        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
-            raise SnowError(
-                "invalid_skill_content",
-                "Each companion file needs a 'path' string and a 'content' string.",
-            )
-        rel = item["path"]
-        parts = Path(rel).parts
-        if (
-            not rel
-            or rel in (SKILL_FILENAME,)
-            or rel.startswith("/")
-            or "\\" in rel
-            or ".." in parts
-        ):
-            raise SnowError(
-                "invalid_skill_content",
-                f"The companion file path {rel!r} must stay inside the skill"
-                " directory and may not be SKILL.md.",
-            )
-        if not isinstance(item.get("content"), str):
-            raise SnowError(
-                "invalid_skill_content",
-                f"The companion file {rel!r} needs a 'content' string.",
-            )
-        validated.append({"path": rel, "content": item["content"]})
-    names = [item["path"] for item in validated]
-    if len(names) != len(set(names)):
-        raise SnowError(
-            "invalid_skill_content", "Companion file paths must be unique."
-        )
-    return validated
+    )
+    return SkillInvocation(name=entry.name, source=entry.source, text=task_text)
 
 
 # ---- session primer ------------------------------------------------------------
 
 
-def session_primer(
-    catalog: SkillCatalog, workspace: Path, *, allowed: frozenset[str] | None = None
-) -> str:
-    """Seed the workspace context and guidance for the tools the session can use."""
+def session_primer(catalog: SkillCatalog, workspace: Path) -> str:
+    """Seed the workspace context and the skill summaries for a session.
+
+    Only name, source, path and description are listed: a body is read with
+    the file tools when a request matches it.
+    """
     lines = [
         "You are the snow-agent built-in assistant working in"
         f" {workspace} (the file tools accept workspace-relative and"
         " absolute paths).",
+        "",
+        "## Skills available in this session",
     ]
-    has_skill = allowed is None or "Skill" in allowed
-    if has_skill:
-        lines += ["", "## Skills available in this session"]
-        if catalog.entries:
-            for entry in catalog.entries:
-                lines.append(f"- {entry.name} [{entry.source}]: {entry.description}")
-            lines += [
-                "",
-                "Load a skill's full instructions with the Skill tool before acting"
-                " on a matching request (or when the user asks about skills): call"
-                " it with no arguments to (re)list skills, or with a name to read"
-                " the full SKILL.md; use its 'file' parameter for companion files.",
-            ]
-        else:
-            lines.append("- (none discovered)")
-    if allowed is None or "SkillCreate" in allowed:
-        lines += ["", "## Creating a skill"]
-        if has_skill:
-            lines.append(
-                "When the user asks to create a skill, load the 'skill-creator' skill"
-                " and follow it; write new skills with the SkillCreate tool (targets:"
-                " 'project' or 'global')."
-            )
-        else:
-            lines.append("Write new skills with SkillCreate (targets: 'project' or 'global').")
-    if allowed is None or "Snow" in allowed:
-        skill = " Load the 'snow' skill before delegating;" if has_skill else ""
-        submit = " submit" if has_skill else " Submit"
+    for entry in catalog.entries:
+        lines.append(f"- {entry.name} [{entry.source}] {entry.path}: {entry.description}")
+    if not catalog.entries:
+        lines.append("- (none discovered)")
+    else:
         lines += [
             "",
-            "## Snow delegation and task management",
-            "The Snow tool executes snow-agent capabilities directly - operations:"
-            " targets, models, daemon_status, submit, task_list, task_show,"
-            f" task_cancel, task_pause, task_resume, task_delete.{skill}{submit}"
-            " takes the plan text ('task') or a workspace-relative plan file ('file')."
-            " Report real results and task IDs instead of telling the user to run commands.",
+            "When a request matches a skill's description, or the user names a"
+            " skill, read its SKILL.md with the Read tool before acting and follow"
+            " it with the tools you have; supporting files sit in the same"
+            " directory. A request that already quotes a skill's instructions"
+            " carries them in full: follow them without reading the file again.",
         ]
-    if has_skill and catalog.skipped:
+    if catalog.skipped:
         lines += [
             "",
-            f"Note: {len(catalog.skipped)} skill directory(ies) were skipped as"
-            " damaged; they are listed when you call the Skill tool without"
-            " arguments.",
+            f"Note: {len(catalog.skipped)} skill director(ies) were skipped as damaged"
+            " and are not usable.",
         ]
     return "\n".join(lines)
 
 
 __all__ = [
+    "MAX_SKILL_FILE_BYTES",
     "SKILL_FILENAME",
+    "SKILL_NAME_RE",
     "SkillCatalog",
     "SkillEntry",
+    "SkillInvocation",
     "SkippedSkill",
-    "companion_files",
-    "create_skill",
     "discover_skills",
     "global_skills_dir",
     "project_skills_dir",
-    "read_skill_file",
     "session_primer",
     "skill_body",
+    "skill_command",
+    "skill_invocation",
 ]

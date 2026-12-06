@@ -100,14 +100,12 @@ def agent_run_goal(
     cwd: str | None = None,
     session_id: str | None = None,
     continue_latest: bool = False,
-    snow_ops: Any = None,
     build_session: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Run the goal loop in the foreground; returns the success payload.
 
-    ``snow_ops`` is the Snow capability backend of the worker's ``Snow`` tool
-    and ``build_session`` the loop-session construction seam;
-    :mod:`snow_agent.core.services` injects both production pieces (it is the
+    ``build_session`` is the loop-session construction seam;
+    :mod:`snow_agent.core.services` injects the production piece (it is the
     only import direction, so the capability graph stays acyclic). Raises
     :class:`SnowError` with a ``goal_*`` code (and the full snapshot in
     ``details.goal``) when the loop stops on a guardrail or interruption.
@@ -145,7 +143,7 @@ def agent_run_goal(
                 f"Workspace root {root} is not an existing directory.",
                 next_steps=("Point the agent at an existing workspace directory.",),
             )
-        tools = AgentTools(root, snow_ops=snow_ops, model_config_path=config.config_path)
+        tools = AgentTools(root, model_config_path=config.config_path)
         session = make_session(
             entry,
             tools,

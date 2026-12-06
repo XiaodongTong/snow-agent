@@ -548,8 +548,6 @@ def test_readonly_tools_reject_writes(tmp_path: Path) -> None:
         ("Write", {"path": "x.md", "content": "no"}),
         ("Edit", {"path": "x.md", "old_text": "a", "new_text": "b"}),
         ("Bash", {"command": "echo hi"}),
-        ("Snow", {"operation": "targets"}),
-        ("SkillCreate", {"name": "s", "target": "project", "content": "c"}),
         ("WebFetch", {"url": "https://example.com"}),
     ):
         result = tools.execute(name, params)

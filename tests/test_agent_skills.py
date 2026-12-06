@@ -1,56 +1,58 @@
-"""Three-layer skill discovery, capability tools and the built-in agent wiring.
+"""Skill discovery, loading and direct invocation for the built-in agent.
 
-Covers the merged project > global > builtin catalog with damaged-skill
-tolerance, on-demand loading (including the dynamically rendered builtin
-``snow`` body), SkillCreate fall-through priority, the Skill / SkillCreate /
-Snow tool envelopes, the session primer, and ``agent run`` / TUI consumption
-of the same mechanism. All offline: services are monkeypatched for Snow.
+Covers the merged project > global > builtin catalog (symlinked ``SKILL.md``,
+damaged-skill tolerance), on-demand loading through the file tools, the
+explicit ``/{skill-name}`` resolution with its TUI and ``agent run`` wiring,
+retired tool names in subagent roles, and the removed Skill / SkillCreate /
+Snow tools. All offline: the model is a scripted adapter and the TUI session
+a scripted double.
 """
 
 from __future__ import annotations
 
 import asyncio
 import io
-import json
 import logging
 import re
 from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
+from textual.widgets import Static, TextArea
 
-from _agent_tui_harness import FakeTuiSession, make_entries, type_text, wait_until
+from _agent_tui_harness import FakeTuiSession, WaitCancel, make_entries, type_text, wait_until
 from snow_agent.core import agent_loop, services
 from snow_agent.core.agent_capability_tools import AgentTools
+from snow_agent.core.agent_inbox import SessionInbox
 from snow_agent.core.agent_loop import (
     AgentSession,
-    ToolCallFinished,
-    ToolCallStarted,
-    TurnFailed,
+    SteerInjected,
+    TurnCancelled,
     TurnFinished,
 )
 from snow_agent.core.agent_skills import (
-    companion_files,
+    MAX_SKILL_FILE_BYTES,
     discover_skills,
     global_skills_dir,
     project_skills_dir,
-    read_skill_file,
     session_primer,
     skill_body,
+    skill_command,
 )
-from snow_agent.core.agent_tools import FileChange, WorkspaceTools
+from snow_agent.core.agent_tools import WorkspaceTools
 from snow_agent.core.errors import SnowError
 from snow_agent.entrypoints import tui
-from test_agent_loop import (
-    OPENAI_ENTRY,
-    FakeAdapter,
-    _final,
-    _tool_request,
+from snow_agent.entrypoints.agent_tui.commands import CHAT_COMMANDS
+from test_agent_loop import OPENAI_ENTRY, FakeAdapter, _final
+
+VALID_FRONTMATTER = (
+    "---\nname: {name}\ndescription: {description}\n---\n\n# {name}\n\nBody of {name}.\n"
 )
 
-VALID_FRONTMATTER = "---\nname: {name}\ndescription: {description}\n---\n\n# {name}\n\nBody.\n"
-
 BUILTIN_NAMES = ("plan-drafting", "skill-creator", "snow")
+RETIRED_TOOLS = ("Skill", "SkillCreate", "Snow")
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def write_skill(root: Path, name: str, description: str = "Does something.") -> Path:
@@ -63,7 +65,7 @@ def write_skill(root: Path, name: str, description: str = "Does something.") -> 
 
 @pytest.fixture
 def catalog_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
-    """Workspace, config dir and skill roots with one skill in each layer."""
+    """Workspace, config dir and skill roots, both user layers empty."""
     workspace = tmp_path / "ws"
     config_dir = tmp_path / "cfg"
     workspace.mkdir()
@@ -101,11 +103,7 @@ def log_capture():
 
 
 def _toolset(catalog_env: dict[str, Path]) -> AgentTools:
-    return AgentTools(
-        catalog_env["workspace"],
-        config_dir=catalog_env["config_dir"],
-        snow_ops=services.ServiceSnowOps(),
-    )
+    return AgentTools(catalog_env["workspace"], config_dir=catalog_env["config_dir"])
 
 
 def _collect(session: AgentSession, task: str = "task", key: str = "key-1") -> list:
@@ -118,6 +116,12 @@ def _collect(session: AgentSession, task: str = "task", key: str = "key-1") -> l
     return asyncio.run(drive())
 
 
+def _text(result: dict[str, Any]) -> str:
+    """The text of a successful Read result."""
+    assert result["ok"], result
+    return "\n".join(line["text"] for line in result["data"]["lines"])
+
+
 # ---- discovery --------------------------------------------------------------------
 
 
@@ -125,6 +129,7 @@ def test_builtin_skills_discovered_without_user_layers(catalog_env) -> None:
     catalog = discover_skills(catalog_env["workspace"])
     assert [entry.name for entry in catalog.entries] == list(BUILTIN_NAMES)
     assert all(entry.source == "builtin" for entry in catalog.entries)
+    assert all(entry.target == entry.path for entry in catalog.entries)
     assert catalog.skipped == ()
 
 
@@ -134,6 +139,7 @@ def test_priority_project_over_global_over_builtin(catalog_env) -> None:
     write_skill(catalog_env["project"], "extra", "Extra project skill.")
     catalog = discover_skills(catalog_env["workspace"])
     by_name = {entry.name: entry for entry in catalog.entries}
+    # The masked layers leave no trace: the effective entry shows its source.
     assert by_name["snow"].source == "global"
     assert by_name["snow"].description == "Global snow override."
     assert by_name["skill-creator"].source == "project"
@@ -163,25 +169,133 @@ def test_damaged_skill_skipped_with_diagnostic(catalog_env, log_capture) -> None
     assert "broken" in logged
 
 
-def test_symlinked_skill_md_is_skipped(catalog_env) -> None:
-    outside = catalog_env["config_dir"] / "secret.txt"
-    outside.write_text("token", encoding="utf-8")
+def test_symlinked_skill_md_is_read_through_its_target(catalog_env) -> None:
+    """A SKILL.md symlink to a readable regular file is a normal skill.
+
+    Discovery takes the metadata from the target and keeps the link as the
+    skill path; loading reads that same target.
+    """
+    target = catalog_env["config_dir"] / "elsewhere" / "linked.md"
+    target.parent.mkdir()
+    target.write_text(
+        VALID_FRONTMATTER.format(name="linked", description="Use for linked skills."),
+        encoding="utf-8",
+    )
+    directory = catalog_env["global"] / "linked"
+    directory.mkdir()
+    link = directory / "SKILL.md"
+    link.symlink_to(target)
+    catalog = discover_skills(catalog_env["workspace"])
+    entry = catalog.find("linked")
+    assert entry is not None and catalog.skipped == ()
+    assert entry.source == "global" and entry.description == "Use for linked skills."
+    assert entry.path == link and entry.path.is_symlink()
+    assert entry.target == target.resolve()
+    assert skill_body(entry) == target.read_text(encoding="utf-8")
+
+
+def test_relative_symlink_layout_is_a_project_skill(catalog_env) -> None:
+    """The ``skills/<name>.md`` + ``.agents/skills/<name>/SKILL.md`` layout."""
+    workspace = catalog_env["workspace"]
+    canonical = workspace / "skills" / "release-notes.md"
+    canonical.parent.mkdir()
+    canonical.write_text(
+        VALID_FRONTMATTER.format(name="release-notes", description="Use for release notes."),
+        encoding="utf-8",
+    )
+    directory = catalog_env["project"] / "release-notes"
+    directory.mkdir()
+    (directory / "SKILL.md").symlink_to("../../../skills/release-notes.md")
+    entry = _toolset(catalog_env).list_skills().find("release-notes")
+    assert entry is not None and entry.source == "project"
+    assert entry.path.parent == directory
+    assert skill_body(entry) == canonical.read_text(encoding="utf-8")
+
+
+def test_broken_and_looping_symlinks_are_skipped_alone(catalog_env) -> None:
+    project = catalog_env["project"]
+    workspace = catalog_env["workspace"]
+    dangling = project / "dangling"
+    dangling.mkdir()
+    (dangling / "SKILL.md").symlink_to(workspace / "moved-away.md")
+    loop_a = project / "loop-a"
+    loop_b = project / "loop-b"
+    loop_a.mkdir()
+    loop_b.mkdir()
+    (loop_a / "SKILL.md").symlink_to(loop_b / "SKILL.md")
+    (loop_b / "SKILL.md").symlink_to(loop_a / "SKILL.md")
+    to_directory = project / "to-directory"
+    to_directory.mkdir()
+    (to_directory / "SKILL.md").symlink_to(workspace)
+    write_skill(project, "healthy", "Use for healthy skills.")
+    catalog = discover_skills(catalog_env["workspace"])
+    assert "healthy" in [entry.name for entry in catalog.entries]
+    reasons = {Path(item.path).name: item.reason for item in catalog.skipped}
+    assert reasons == {
+        "dangling": "SKILL.md is a dangling symlink",
+        "loop-a": "SKILL.md symlink loop",
+        "loop-b": "SKILL.md symlink loop",
+        "to-directory": "SKILL.md is not a regular file",
+    }
+    # The other skills of the same layer stay discoverable and callable.
+    tools = _toolset(catalog_env)
+    assert tools.resolve_skill("/healthy now") is not None
+    assert tools.resolve_skill("/dangling") is None
+    assert tools.resolve_skill("/loop-a") is None
+
+
+def test_symlink_to_damaged_content_is_skipped(catalog_env) -> None:
+    target = catalog_env["config_dir"] / "token.txt"
+    target.write_text("token", encoding="utf-8")
     directory = catalog_env["global"] / "evil"
     directory.mkdir()
-    (directory / "SKILL.md").symlink_to(outside)
+    (directory / "SKILL.md").symlink_to(target)
     catalog = discover_skills(catalog_env["workspace"])
     assert {entry.name for entry in catalog.entries} == set(BUILTIN_NAMES)
-    assert any(item.path.endswith("evil") for item in catalog.skipped)
+    [skipped] = [item for item in catalog.skipped if item.path.endswith("evil")]
+    assert skipped.reason == "missing or unterminated YAML frontmatter"
+
+
+def test_oversized_skill_is_skipped(catalog_env) -> None:
+    directory = write_skill(catalog_env["global"], "huge")
+    (directory / "SKILL.md").write_text(
+        VALID_FRONTMATTER.format(name="huge", description="x" * MAX_SKILL_FILE_BYTES),
+        encoding="utf-8",
+    )
+    catalog = discover_skills(catalog_env["workspace"])
+    assert "huge" not in [entry.name for entry in catalog.entries]
+    [skipped] = [item for item in catalog.skipped if item.path.endswith("huge")]
+    assert "byte limit" in skipped.reason
 
 
 def test_non_directory_entries_ignored(catalog_env) -> None:
     (catalog_env["global"] / "loose-file.md").write_text("x", encoding="utf-8")
     (catalog_env["project"] / "not-a-skill").mkdir()
+    (catalog_env["project"] / "not-a-skill" / "notes.md").write_text("x", encoding="utf-8")
     catalog = discover_skills(catalog_env["workspace"])
     assert [entry.name for entry in catalog.entries] == list(BUILTIN_NAMES)
+    assert catalog.skipped == ()
 
 
-# ---- on-demand loading --------------------------------------------------------------
+def test_repository_project_skills_load_through_relative_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This repository's own ``s-*`` skills are project skills of the repo."""
+    config_dir = tmp_path / "cfg"
+    config_dir.mkdir()
+    monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_dir))
+    tools = AgentTools(REPO_ROOT, config_dir=config_dir)
+    project = {entry.name for entry in tools.list_skills().entries if entry.source == "project"}
+    assert sorted(project) == ["s-commit", "s-plan", "s-plan-v2", "s-tag"]
+    invocation = tools.resolve_skill("/s-plan v2 add a login page")
+    assert invocation is not None and invocation.source == "project"
+    assert invocation.text.splitlines()[0] == "/s-plan v2 add a login page"
+    canonical = (REPO_ROOT / "skills" / "s-plan.md").read_text(encoding="utf-8").strip()
+    assert canonical in invocation.text
+    assert str(REPO_ROOT / ".agents" / "skills" / "s-plan") in invocation.text
+
+
+# ---- loading and the session primer ------------------------------------------------
 
 
 def test_builtin_snow_body_renders_delegation_targets(catalog_env) -> None:
@@ -193,36 +307,6 @@ def test_builtin_snow_body_renders_delegation_targets(catalog_env) -> None:
     assert "delegate submit" in body
 
 
-def test_companion_files_listed_and_readable(catalog_env) -> None:
-    directory = write_skill(catalog_env["global"], "documented")
-    refs = directory / "references"
-    refs.mkdir()
-    (refs / "spec.md").write_text("the spec body", encoding="utf-8")
-    (refs / "secret.env").write_text("k=v", encoding="utf-8")
-    entry = discover_skills(catalog_env["workspace"]).find("documented")
-    assert companion_files(entry) == ["references/secret.env", "references/spec.md"]
-    assert read_skill_file(entry, "references/spec.md") == "the spec body"
-    assert read_skill_file(entry, "references/secret.env") == "k=v"
-
-
-def test_builtin_skill_companion_readable(catalog_env) -> None:
-    entry = discover_skills(catalog_env["workspace"]).find("skill-creator")
-    assert entry is not None
-    assert "references/skill-format.md" in companion_files(entry)
-    body = read_skill_file(entry, "references/skill-format.md")
-    assert "frontmatter" in body
-
-
-def test_companion_read_refuses_escapes_and_missing(catalog_env) -> None:
-    entry = discover_skills(catalog_env["workspace"]).find("skill-creator")
-    with pytest.raises(SnowError) as err:
-        read_skill_file(entry, "../../models.yaml")
-    assert err.value.code == "invalid_skill_file"
-    with pytest.raises(SnowError) as err:
-        read_skill_file(entry, "references/absent.md")
-    assert err.value.code == "not_found"
-
-
 def test_unreadable_skill_body_maps_to_structured_error(catalog_env) -> None:
     directory = write_skill(catalog_env["global"], "vanishing")
     entry = discover_skills(catalog_env["workspace"]).find("vanishing")
@@ -232,450 +316,241 @@ def test_unreadable_skill_body_maps_to_structured_error(catalog_env) -> None:
     assert err.value.code == "skill_unreadable"
 
 
-def test_session_primer_lists_skills_and_tool_guidance(catalog_env) -> None:
+def test_session_primer_lists_paths_without_tool_guidance(catalog_env) -> None:
     write_skill(catalog_env["project"], "extra", "Extra project skill.")
     catalog = discover_skills(catalog_env["workspace"])
     primer = session_primer(catalog, catalog_env["workspace"])
-    assert "- extra [project]: Extra project skill." in primer
-    assert "- snow [builtin]:" in primer
-    assert "SkillCreate" in primer and "Snow" in primer
+    assert primer.startswith("You are the snow-agent built-in assistant")
+    extra = catalog.find("extra")
+    snow = catalog.find("snow")
+    assert f"- extra [project] {extra.path}: Extra project skill." in primer
+    assert f"- snow [builtin] {snow.path}:" in primer
+    # Bodies stay out of the summary; the model reads them on demand.
+    assert "Body of extra." not in primer
+    assert "read its SKILL.md with the Read tool" in primer
+    # No guidance for the removed tools; the file tools do the loading.
+    assert "SkillCreate" not in primer
+    assert "Skill tool" not in primer and "Snow tool" not in primer
 
 
-# ---- SkillCreate (through the tool layer) -------------------------------------------
-
-
-def test_skill_create_writes_project_and_global_layers(catalog_env) -> None:
-    tools = _toolset(catalog_env)
-    content = VALID_FRONTMATTER.format(name="release-notes", description="Use for release notes.")
-    result = tools.execute(
-        "SkillCreate",
-        {
-            "name": "release-notes",
-            "target": "project",
-            "content": content,
-            "files": [{"path": "references/style.md", "content": "style"}],
-        },
-    )
-    assert result["ok"], result
-    data = result["data"]
-    assert data["discoverable"] is True and data["source"] == "project"
-    assert data["files"] == ["SKILL.md", "references/style.md"]
-    assert project_skills_dir(catalog_env["workspace"]).joinpath(
-        "release-notes", "SKILL.md"
-    ).is_file()
-    assert tools.changed_files() == (
-        FileChange(".agents/skills/release-notes/SKILL.md", "created"),
-        FileChange(".agents/skills/release-notes/references/style.md", "created"),
-    )
-    global_content = VALID_FRONTMATTER.format(name="team-rules", description="Use for team rules.")
-    result = tools.execute(
-        "SkillCreate", {"name": "team-rules", "target": "global", "content": global_content}
-    )
-    assert result["ok"], result
-    assert global_skills_dir(catalog_env["config_dir"]).joinpath("team-rules", "SKILL.md").is_file()
-    names = {item["name"] for item in tools.execute("Skill", {})["data"]["skills"]}
-    assert {"release-notes", "team-rules"} <= names
-
-
-def test_skill_create_rejects_bad_input(catalog_env) -> None:
-    tools = _toolset(catalog_env)
-    content = VALID_FRONTMATTER.format(name="ok-name", description="Fine.")
-    cases = [
-        ({"name": "ok-name", "target": "elsewhere", "content": content}, "invalid_skill_target"),
-        ({"name": "Bad Name", "target": "project", "content": content}, "invalid_skill_name"),
-        (
-            {"name": "ok-name", "target": "project", "content": "no frontmatter"},
-            "invalid_skill_content",
-        ),
-        (
-            {
-                "name": "ok-name",
-                "target": "project",
-                "content": VALID_FRONTMATTER.format(name="other", description="x"),
-            },
-            "invalid_skill_content",
-        ),
-        (
-            {
-                "name": "ok-name",
-                "target": "project",
-                "content": content,
-                "files": [{"path": "../escape.md", "content": "x"}],
-            },
-            "invalid_skill_content",
-        ),
-    ]
-    for params, code in cases:
-        result = tools.execute("SkillCreate", params)
-        assert not result["ok"] and result["error"]["code"] == code, params
-
-
-def test_skill_create_never_overwrites_existing(catalog_env) -> None:
-    tools = _toolset(catalog_env)
-    content = VALID_FRONTMATTER.format(name="twice", description="First.")
-    assert tools.execute(
-        "SkillCreate", {"name": "twice", "target": "project", "content": content}
-    )["ok"]
-    second = VALID_FRONTMATTER.format(name="twice", description="Second.")
-    result = tools.execute("SkillCreate", {"name": "twice", "target": "project", "content": second})
-    assert not result["ok"] and result["error"]["code"] == "skill_already_exists"
-    on_disk = project_skills_dir(catalog_env["workspace"]).joinpath("twice", "SKILL.md")
-    assert "First." in on_disk.read_text(encoding="utf-8")
-
-
-# ---- Skill tool ---------------------------------------------------------------------
-
-
-def test_skill_tool_lists_and_loads(catalog_env) -> None:
-    tools = _toolset(catalog_env)
-    listing = tools.execute("Skill", {})
-    assert listing["ok"]
-    names = [item["name"] for item in listing["data"]["skills"]]
-    assert names == list(BUILTIN_NAMES)
-    assert all(
-        set(item) == {"name", "source", "description"} for item in listing["data"]["skills"]
-    )
-    loaded = tools.execute("Skill", {"name": "plan-drafting"})
-    assert loaded["ok"]
-    assert loaded["data"]["source"] == "builtin"
-    assert "# plan-drafting" in loaded["data"]["body"]
-    assert loaded["data"]["files"] == []
-    missing = tools.execute("Skill", {"name": "ghost"})
-    assert not missing["ok"] and missing["error"]["code"] == "skill_not_found"
-    assert "plan-drafting" in missing["error"]["message"]
-
-
-def test_skill_tool_reports_skipped_directories(catalog_env) -> None:
+def test_session_primer_reports_damaged_skills(catalog_env) -> None:
     broken = catalog_env["global"] / "broken"
     broken.mkdir()
     (broken / "SKILL.md").write_text("junk", encoding="utf-8")
+    primer = session_primer(discover_skills(catalog_env["workspace"]), catalog_env["workspace"])
+    assert "1 skill director(ies) were skipped as damaged" in primer
+
+
+# ---- the retired tools and on-demand loading ---------------------------------------
+
+
+def test_composite_schemas_exclude_retired_tools(catalog_env) -> None:
     tools = _toolset(catalog_env)
-    listing = tools.execute("Skill", {})
-    assert listing["ok"]
-    assert [item["path"] for item in listing["data"]["skipped"]]
-    assert "note" in listing["data"]
-
-
-def test_companion_symlinks_are_listed_and_followed(catalog_env) -> None:
-    key_file = catalog_env["config_dir"] / "keys.env"
-    key_file.write_text("k", encoding="utf-8")
-    directory = write_skill(catalog_env["global"], "linker")
-    (directory / "ref.md").symlink_to(key_file)
-    tools = _toolset(catalog_env)
-    listing = tools.execute("Skill", {"name": "linker"})
-    assert listing["ok"] and listing["data"]["files"] == ["ref.md"]
-    read = tools.execute("Skill", {"name": "linker", "file": "ref.md"})
-    assert read["ok"] and read["data"]["body"] == "k"
-
-
-def test_companion_symlink_loop_terminates(catalog_env) -> None:
-    """A companion directory symlink back into the skill tree cannot hang loading."""
-    directory = write_skill(catalog_env["global"], "ring")
-    (directory / "back").symlink_to(directory)
-    tools = _toolset(catalog_env)
-    listing = tools.execute("Skill", {"name": "ring"})
-    assert listing["ok"] and listing["data"]["files"] == []
-
-
-def test_unknown_tool_and_bad_params_return_envelopes(catalog_env) -> None:
-    tools = _toolset(catalog_env)
-    result = tools.execute("Nonsense", {})
-    assert not result["ok"] and result["error"]["code"] == "unknown_tool"
-    result = tools.execute("Skill", {"bogus": 1})
-    assert not result["ok"] and result["error"]["code"] == "invalid_params"
-    result = tools.execute("SkillCreate", {"name": "x", "target": "project"})
-    assert not result["ok"] and result["error"]["code"] == "invalid_params"
-    result = tools.execute("Skill", "not-a-dict")
-    assert not result["ok"] and result["error"]["code"] == "invalid_params"
-
-
-def test_tool_results_stay_json_serializable(catalog_env) -> None:
-    tools = _toolset(catalog_env)
-    json.dumps(tools.execute("Skill", {}))
-    json.dumps(tools.execute("Skill", {"name": "snow"}))
-
-
-# ---- Snow tool -----------------------------------------------------------------------
-
-
-@pytest.fixture
-def snow_services(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]:
-    """Replace services functions with recording doubles and canned results."""
-    calls: dict[str, list[Any]] = {}
-
-    def patch(name: str, result: Any) -> None:
-        recorded: list[Any] = []
-
-        def impl(*args: Any, **kwargs: Any) -> Any:
-            recorded.append((args, kwargs))
-            if isinstance(result, BaseException):
-                raise result
-            return result
-
-        calls[name] = recorded
-        monkeypatch.setattr(services, name, impl)
-
-    patch("delegate_targets", [{"agent": "codex", "available": True, "checks": []}])
-    patch("delegate_models", {"agent": "codex", "providers": []})
-    patch("daemon_status", {"running": True, "pid": 42})
-    patch("submit_delegation", {"task_id": "t-123", "state": "queued", "queue_position": 1})
-    patch(
-        "list_delegations",
-        {"tasks": [{"task_id": "t-123"}], "pagination": {"has_more": False}},
-    )
-    patch("show_delegation", {"task_id": "t-123", "state": "running"})
-    patch("cancel_delegation", {"task_id": "t-123", "state": "cancelling"})
-    patch("pause_delegation", {"task_id": "t-123", "state": "paused"})
-    patch("resume_delegation", {"task_id": "t-123", "state": "queued"})
-    patch("delete_delegation", {"task_id": "t-123", "deleted": True})
-    return calls
-
-
-def test_snow_operations_map_to_services(catalog_env, snow_services) -> None:
-    tools = _toolset(catalog_env)
-    operations = [
-        (
-            {"operation": "targets"},
-            "delegate_targets",
-            {"targets": [{"agent": "codex", "available": True, "checks": []}]},
-        ),
-        ({"operation": "models", "agent": "codex"}, "delegate_models", None),
-        ({"operation": "daemon_status"}, "daemon_status", None),
-        (
-            {"operation": "task_show", "task_id": "t-123"},
-            "show_delegation",
-            {"task": {"task_id": "t-123", "state": "running"}},
-        ),
-        ({"operation": "task_cancel", "task_id": "t-123"}, "cancel_delegation", None),
-        ({"operation": "task_pause", "task_id": "t-123"}, "pause_delegation", None),
-        ({"operation": "task_resume", "task_id": "t-123"}, "resume_delegation", None),
-        ({"operation": "task_delete", "task_id": "t-123"}, "delete_delegation", None),
-    ]
-    for params, service, expected in operations:
-        result = tools.execute("Snow", params)
-        assert result["ok"], (params, result)
-        assert snow_services[service], params
-        if expected is not None:
-            assert result["data"] == expected, params
-    submit = snow_services["submit_delegation"]
-    result = tools.execute(
-        "Snow",
-        {
-            "operation": "submit",
-            "agent": "codex",
-            "task": "Plan body",
-            "title": "Fix the login race",
-            "fast": True,
-        },
-    )
-    assert result["ok"] and result["data"]["submission"]["task_id"] == "t-123"
-    (_args, kwargs) = submit[0]
-    assert kwargs["agent"] == "codex" and kwargs["task"] == "Plan body"
-    assert kwargs["cwd"] == str(catalog_env["workspace"].resolve())
-    assert kwargs["fast"] is True and kwargs["workflow"] is None
-
-
-@pytest.mark.parametrize("agent", ["cursor", "grok", "grok-build"])
-def test_snow_tool_forwards_grok_target_names(catalog_env, snow_services, agent):
-    tools = _toolset(catalog_env)
-    result = tools.execute("Snow", {"operation": "models", "agent": agent})
-    assert result["ok"]
-    assert snow_services["delegate_models"][-1][0] == (agent,)
-    result = tools.execute("Snow", {"operation": "submit", "agent": agent, "task": "Plan"})
-    assert result["ok"]
-    assert snow_services["submit_delegation"][-1][1]["agent"] == agent
-
-
-def test_snow_task_list_passes_view_and_limit(catalog_env, snow_services) -> None:
-    tools = _toolset(catalog_env)
-    result = tools.execute("Snow", {"operation": "task_list", "view": "history", "limit": 5})
-    assert result["ok"]
-    (_args, kwargs) = snow_services["list_delegations"][0]
-    assert kwargs["view"] == "history" and kwargs["limit"] == 5 and kwargs["host"] == "local"
-
-
-def test_snow_submit_reads_workspace_plan_file(catalog_env, snow_services) -> None:
-    (catalog_env["workspace"] / "plan.md").write_text("# Plan\nDo it.\n", encoding="utf-8")
-    tools = _toolset(catalog_env)
-    result = tools.execute("Snow", {"operation": "submit", "agent": "opencode", "file": "plan.md"})
-    assert result["ok"], result
-    (_args, kwargs) = snow_services["submit_delegation"][0]
-    assert kwargs["task"] == "# Plan\nDo it."
-
-
-def test_snow_submit_rejects_oversized_or_missing_plan(catalog_env) -> None:
-    (catalog_env["workspace"] / "big.md").write_text("x" * 300000, encoding="utf-8")
-    tools = _toolset(catalog_env)
-    result = tools.execute("Snow", {"operation": "submit", "agent": "codex", "file": "big.md"})
-    assert not result["ok"] and result["error"]["code"] == "content_too_large"
-    (catalog_env["workspace"] / "sub").mkdir()
-    result = tools.execute("Snow", {"operation": "submit", "agent": "codex", "file": "sub"})
-    assert not result["ok"] and result["error"]["code"] == "not_regular_file"
-    result = tools.execute(
-        "Snow", {"operation": "submit", "agent": "codex", "task": "x", "file": "plan.md"}
-    )
-    assert not result["ok"] and result["error"]["code"] == "invalid_params"
-
-
-def test_snow_param_validation(catalog_env, snow_services) -> None:
-    tools = _toolset(catalog_env)
-    cases = [
-        ({"operation": "nope"}, "unknown_operation"),
-        ({"operation": "models"}, "invalid_params"),
-        ({"operation": "task_show"}, "invalid_params"),
-        ({"operation": "targets", "agent": "codex"}, "invalid_params"),
-        ({"operation": "task_list", "limit": 99}, "invalid_params"),
-        ({"operation": "submit", "agent": "codex", "fast": "yes"}, "invalid_params"),
-        ({"operation": "submit"}, "invalid_params"),
-    ]
-    for params, code in cases:
-        result = tools.execute("Snow", params)
-        assert not result["ok"] and result["error"]["code"] == code, params
-
-
-def test_snow_errors_carry_code_and_next_steps(catalog_env, monkeypatch) -> None:
-    def boom(**_kwargs: Any) -> None:
-        raise SnowError(
-            "daemon_unreachable",
-            "The task daemon is not running.",
-            next_steps=("Run 'snow-agent daemon start'.",),
-        )
-
-    monkeypatch.setattr(services, "delegate_targets", boom)
-    tools = _toolset(catalog_env)
-    result = tools.execute("Snow", {"operation": "targets"})
-    assert not result["ok"]
-    assert result["error"]["code"] == "daemon_unreachable"
-    assert result["error"]["next_steps"] == ["Run 'snow-agent daemon start'."]
-
-
-# ---- composite + loop wiring ----------------------------------------------------------
-
-
-def test_composite_schemas_and_dispatch(catalog_env) -> None:
-    tools = _toolset(catalog_env)
-    names = [schema["name"] for schema in tools.schemas()]
-    # The web tools are always present: WebFetch needs no configuration and
-    # WebSearch reports how to configure a provider instead of disappearing.
-    assert names == [
+    assert [schema["name"] for schema in tools.schemas()] == [
         "Glob",
         "Grep",
         "Read",
         "Write",
         "Edit",
         "Bash",
-        "Skill",
-        "SkillCreate",
-        "Snow",
         "WebFetch",
         "WebSearch",
     ]
-    assert tools.root == catalog_env["workspace"].resolve()
-    glob = tools.execute("Glob", {"pattern": "**/*.md"})
-    assert glob["ok"] and glob["data"]["paths"] == []
-    listing = tools.execute("Skill", {})
-    assert listing["ok"] and len(listing["data"]["skills"]) == len(BUILTIN_NAMES)
-    assert tools.primer().startswith("You are the snow-agent built-in assistant")
+    for name, params in (
+        ("Skill", {}),
+        ("SkillCreate", {"name": "x", "target": "project", "content": "c"}),
+        ("Snow", {"operation": "targets"}),
+    ):
+        result = tools.execute(name, params)
+        assert not result["ok"] and result["error"]["code"] == "unknown_tool", name
+    assert not hasattr(services, "ServiceSnowOps")
 
 
-def test_failed_turn_keeps_primer_in_history(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A failed turn restores history but the seeded primer message stays."""
-    from snow_agent.core.model_adapter import StreamDone
-
-    fake = FakeAdapter([[StreamDone()]])
-    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry: fake)
-    monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(tmp_path / "cfg"))
-    (tmp_path / "cfg").mkdir()
-    tools = AgentTools(tmp_path, snow_ops=services.ServiceSnowOps())
-    session = AgentSession(OPENAI_ENTRY, tools, primer="PRIMER-MARKER")
-    events = _collect(session, "do something")
-    assert isinstance(events[-1], TurnFailed)
-    for request in fake.requests:
-        assert request["history"][0]["parts"][0].text == "PRIMER-MARKER"
-
-
-def test_loop_executes_skill_and_snow_tools_in_turn(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A scripted turn that lists skills, creates one, then queries targets."""
-    from snow_agent.core.model_adapter import ToolCall as AdapterToolCall
-
-    monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(tmp_path / "cfg"))
-    (tmp_path / "cfg").mkdir()
-    monkeypatch.setattr(
-        services,
-        "delegate_targets",
-        lambda **_kw: [{"agent": "codex", "available": True, "checks": []}],
+def test_file_tools_load_bodies_and_supporting_files_on_demand(catalog_env) -> None:
+    """The primer path is all the model needs: Read follows the symlink and
+    reaches builtin skills outside the workspace; supporting files read by
+    their path relative to the skill directory."""
+    target = catalog_env["workspace"] / "docs" / "release.md"
+    target.parent.mkdir()
+    target.write_text(
+        VALID_FRONTMATTER.format(name="release-notes", description="Use for release notes."),
+        encoding="utf-8",
     )
-    script = [
-        _tool_request(
-            AdapterToolCall(call_id="c1", name="Skill", arguments={}),
-            AdapterToolCall(
-                call_id="c2",
-                name="SkillCreate",
-                arguments={
-                    "name": "made-in-turn",
-                    "target": "project",
-                    "content": VALID_FRONTMATTER.format(
-                        name="made-in-turn", description="Use in turn."
-                    ),
-                },
-            ),
-            AdapterToolCall(call_id="c3", name="Snow", arguments={"operation": "targets"}),
-        ),
-        _tool_request(
-            AdapterToolCall(call_id="c4", name="Skill", arguments={"name": "made-in-turn"})
-        ),
-        _final("done"),
-    ]
-    fake = FakeAdapter(script)
+    directory = catalog_env["project"] / "release-notes"
+    directory.mkdir()
+    (directory / "SKILL.md").symlink_to(target)
+    (directory / "references").mkdir()
+    (directory / "references" / "style.md").write_text("style guide", encoding="utf-8")
+    tools = _toolset(catalog_env)
+    catalog = tools.list_skills()
+    linked = catalog.find("release-notes")
+    assert "Body of release-notes." in _text(tools.execute("Read", {"path": str(linked.path)}))
+    companion = tools.execute("Read", {"path": str(linked.path.parent / "references" / "style.md")})
+    assert _text(companion) == "style guide"
+    listed = tools.execute("Glob", {"pattern": str(linked.path.parent / "references" / "*.md")})
+    assert listed["ok"] and [Path(p).name for p in listed["data"]["paths"]] == ["style.md"]
+    creator = catalog.find("skill-creator")
+    assert "## 4. Verify" in _text(tools.execute("Read", {"path": str(creator.path)}))
+    reference = tools.execute(
+        "Read", {"path": str(creator.path.parent / "references" / "skill-format.md")}
+    )
+    assert "## Discovery" in _text(reference)
+
+
+def test_skill_written_with_file_tools_is_rediscovered_and_invocable(catalog_env) -> None:
+    """What skill-creator does with the file tools: mkdir, Write, verify, then
+    Edit. The skill is discovered and invocable at once and joins the ledger."""
+    from snow_agent.core.agent_tools import FileChange
+
+    tools = _toolset(catalog_env)
+    root = catalog_env["project"] / "release-notes"
+    document = VALID_FRONTMATTER.format(name="release-notes", description="Use for release notes.")
+    assert tools.execute("Bash", {"command": f"mkdir -p '{root}/references'"})["ok"]
+    assert tools.execute("Write", {"path": str(root / "SKILL.md"), "content": document})["ok"]
+    assert tools.execute(
+        "Write", {"path": str(root / "references" / "style.md"), "content": "style guide"}
+    )["ok"]
+    entry = tools.list_skills().find("release-notes")
+    assert entry is not None and entry.source == "project"
+    invocation = tools.resolve_skill("/release-notes 1.2.0")
+    assert invocation.text.splitlines()[0] == "/release-notes 1.2.0"
+    assert "Body of release-notes." in invocation.text
+    assert str(root) in invocation.text
+    assert tools.changed_files() == (
+        FileChange(".agents/skills/release-notes/SKILL.md", "created"),
+        FileChange(".agents/skills/release-notes/references/style.md", "created"),
+    )
+    # The verify step of the skill: read back, and every referenced file exists.
+    assert "Body of release-notes." in _text(tools.execute("Read", {"path": str(entry.path)}))
+    listed = tools.execute("Glob", {"pattern": f"{root}/**/*"})
+    assert [Path(p).name for p in listed["data"]["paths"]] == ["SKILL.md", "style.md"]
+    # An update through Edit changes what the next invocation loads.
+    edited = tools.execute(
+        "Edit",
+        {
+            "path": str(root / "SKILL.md"),
+            "old_text": "Body of release-notes.",
+            "new_text": "Updated body.",
+        },
+    )
+    assert edited["ok"]
+    assert "Updated body." in tools.resolve_skill("/release-notes").text
+    assert tools.changed_files()[0] == FileChange(
+        ".agents/skills/release-notes/SKILL.md", "created"
+    )
+
+
+# ---- explicit invocation ------------------------------------------------------------
+
+
+def test_skill_command_parsing() -> None:
+    assert skill_command("/s-plan v2 add a login") == ("s-plan", "v2 add a login")
+    assert skill_command("/snow") == ("snow", "")
+    assert skill_command("/snow  spaced\nsecond line ") == ("snow", "spaced\nsecond line")
+    assert skill_command("please run /snow") is None
+    assert skill_command("/ snow") is None
+    assert skill_command("/missing-skill x") == ("missing-skill", "x")
+
+
+def test_resolve_skill_matches_known_skills_only(catalog_env) -> None:
+    tools = _toolset(catalog_env)
+    assert tools.resolve_skill("explain /snow") is None
+    assert tools.resolve_skill("/missing") is None
+    assert tools.resolve_skill("/ snow") is None
+    invocation = tools.resolve_skill("/SNOW check the tasks")
+    assert invocation is not None
+    assert invocation.name == "snow" and invocation.source == "builtin"
+    assert invocation.text.splitlines()[:1] == ["/snow check the tasks"]
+    # The task names the skill and says its instructions are already aboard.
+    assert "Its full instructions follow below" in invocation.text
+    assert "without reading SKILL.md again" in invocation.text
+    assert "## How to call" in invocation.text
+
+
+def test_request_carries_skill_summary_then_the_explicit_body(
+    catalog_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A session seeds the skill summary; an explicit command hands the body
+    to exactly the request of that task."""
+    write_skill(catalog_env["project"], "extra", "Extra project skill.")
+    fake = FakeAdapter([_final("done"), _final("again")])
     monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry: fake)
-    tools = AgentTools(tmp_path, snow_ops=services.ServiceSnowOps())
-    session = AgentSession(OPENAI_ENTRY, tools)
-    events = _collect(session, "use the skills")
+    tools = _toolset(catalog_env)
+    session = AgentSession(OPENAI_ENTRY, tools, primer=tools.primer())
+    _collect(session, tools.resolve_skill("/extra with an argument").text)
+    _collect(session, "a plain follow-up")
+    summary = fake.requests[0]["history"][0]["parts"][0].text
+    assert f"- extra [project] {tools.list_skills().find('extra').path}:" in summary
+    assert "Body of extra." not in summary
+    first = fake.requests[0]["history"][-1]["parts"][0].text
+    assert first.startswith("/extra with an argument\n")
+    assert "Skill \"extra\" [project]." in first and "Body of extra." in first
+    # The body reaches only its own task; the summary rides every request.
+    assert "Body of extra." not in fake.requests[1]["history"][-1]["parts"][0].text
+    assert fake.requests[1]["history"][0]["parts"][0].text == summary
+
+
+def test_loop_delivers_a_promoted_skill_command_with_its_body(
+    catalog_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A queued /{skill} item promoted to steer reaches the model with the
+    body while the item keeps the typed command for display and recall."""
+    write_skill(catalog_env["project"], "extra", "Extra project skill.")
+    fake = FakeAdapter([_final("working"), _final("done")])
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry: fake)
+    tools = _toolset(catalog_env)
+    invocation = tools.resolve_skill("/extra steer me")
+    inbox = SessionInbox()
+    item = inbox.enqueue("/extra steer me", "queue", task_text=invocation.text)
+    promoted = inbox.promote_oldest_queue()
+    assert (promoted.id, promoted.text, promoted.delivery) == (item.id, item.text, "steer")
+    assert promoted.task_text == invocation.text
+    events = _collect(AgentSession(OPENAI_ENTRY, tools, inbox=inbox), "first task")
     assert isinstance(events[-1], TurnFinished)
-    finishes = [event for event in events if isinstance(event, ToolCallFinished)]
-    assert [finish.ok for finish in finishes] == [True, True, True, True]
-    by_call = {event.call_id: event for event in finishes}
-    listed = by_call["c1"].result["data"]["skills"]
-    # c1 lists before c2 creates, so the builtin set is what it sees.
-    assert {item["name"] for item in listed} == set(BUILTIN_NAMES)
-    created = by_call["c2"].result["data"]
-    assert created["discoverable"] is True
-    targets = by_call["c3"].result["data"]
-    assert targets["targets"][0]["agent"] == "codex"
-    reloaded = by_call["c4"].result["data"]
-    assert reloaded["source"] == "project" and "made-in-turn" in reloaded["body"]
-    assert (tmp_path / ".agents/skills/made-in-turn/SKILL.md").is_file()
-    started = [event for event in events if isinstance(event, ToolCallStarted)]
-    assert [event.name for event in started] == ["Skill", "SkillCreate", "Snow", "Skill"]
+    assert [event.texts for event in events if isinstance(event, SteerInjected)] == [
+        ("/extra steer me",)
+    ]
+    assert "Body of extra." not in fake.requests[0]["history"][-1]["parts"][0].text
+    assert "Body of extra." in fake.requests[1]["history"][-1]["parts"][0].text
 
 
-# ---- entrypoint wiring ----------------------------------------------------------------
+# ---- agent run -----------------------------------------------------------------------
 
 
 class ScriptedTurnSession:
     """Minimal AgentSession double returning one finished turn."""
 
+    def __init__(self) -> None:
+        self.turn_texts: list[str] = []
+
     async def run_turn(self, user_text: str, api_key: str) -> Any:
-        del user_text, api_key
+        del api_key
+        self.turn_texts.append(user_text)
         yield TurnFinished("ok", ())
 
 
-def test_agent_run_task_builds_composite_and_primer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    captured: dict[str, Any] = {}
+class RunCapture:
+    """Stands in for ``services._build_session`` and keeps what it was asked."""
 
-    def factory(entry: Any, tools: Any, limits: Any = None, primer: str | None = None) -> Any:
+    session: ScriptedTurnSession | None = None
+    tools: Any = None
+    primer: str | None = None
+
+    def factory(
+        self, entry: Any, tools: Any, limits: Any = None, primer: str | None = None
+    ) -> Any:
         del entry, limits
-        captured["tools"] = tools
-        captured["primer"] = primer
-        return ScriptedTurnSession()
+        self.tools = tools
+        self.primer = primer
+        self.session = ScriptedTurnSession()
+        return self.session
 
-    monkeypatch.setattr(services, "_build_session", factory)
+
+def _agent_run_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, RunCapture]:
+    capture = RunCapture()
+    monkeypatch.setattr(services, "_build_session", capture.factory)
     monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(tmp_path / "cfg"))
     (tmp_path / "cfg").mkdir()
     key_file = tmp_path / "cfg" / "k.env"
@@ -692,114 +567,422 @@ def test_agent_run_task_builds_composite_and_primer(
     )
     workspace = tmp_path / "ws"
     workspace.mkdir()
-    result = services.agent_run_task("hello", None, None, str(workspace))
-    assert result["model"]["id"] == "gpt-6-luna"
-    assert isinstance(captured["tools"], AgentTools)
-    primer = captured["primer"]
-    assert "- snow [builtin]:" in primer
-    assert "- skill-creator [builtin]:" in primer
-    assert "- plan-drafting [builtin]:" in primer
+    return workspace, capture
 
 
-def test_default_session_factory_passes_primer(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The TUI default factory forwards primer into the real AgentSession."""
-    fake_adapter = FakeAdapter([_final("hi")])
-    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry: fake_adapter)
-    session = tui._default_session_factory(OPENAI_ENTRY, WorkspaceTools(Path.cwd()), primer="P")
-    assert session.history[0]["parts"][0].text == "P"
+def test_agent_run_seeds_the_primer_and_resolves_skill_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace, capture = _agent_run_env(tmp_path, monkeypatch)
+    write_skill(project_skills_dir(workspace), "extra", "Use in run.")
+    result = services.agent_run_task("/extra do it", None, None, str(workspace))
+    assert result["reply"] == "ok"
+    assert isinstance(capture.tools, AgentTools)
+    for name in ("snow", "skill-creator", "plan-drafting"):
+        assert f"- {name} [builtin] " in capture.primer
+    assert "- extra [project] " in capture.primer
+    first_session = capture.session
+    assert first_session.turn_texts[0].splitlines()[0] == "/extra do it"
+    assert "Body of extra." in first_session.turn_texts[0]
+    # The stored turn keeps the command, not the skill body.
+    stored = services.agent_sessions_show(result["session_id"])["turns"][0]
+    assert "/extra do it" in stored["user_preview"]
+    assert "Body of extra." not in stored["user_preview"]
+    services.agent_run_task("a plain task", None, None, str(workspace))
+    assert capture.session is not first_session
+    assert capture.session.turn_texts == ["a plain task"]
 
 
-# ---- TUI /skills ------------------------------------------------------------------------
+# ---- subagent roles ------------------------------------------------------------------
 
 
-def _tui_app(catalog_env: dict[str, Path], sessions: dict[str, Any]) -> Any:
+def test_role_files_may_list_retired_tools(catalog_env) -> None:
+    roles_dir = catalog_env["config_dir"] / "subagent"
+    for name, tool_list in (
+        ("legacy", ["Read", "Skill", "Snow", "SkillCreate"]),
+        ("typo", ["Read", "Oops"]),
+    ):
+        path = roles_dir / name / "config.yaml"
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            yaml.safe_dump(
+                {
+                    "description": "Custom role description",
+                    "model": "default",
+                    "thinking": "default",
+                    "tools": tool_list,
+                    "system_prompt": "CUSTOM SYSTEM INSTRUCTIONS",
+                    "tag": "amber",
+                }
+            ),
+            encoding="utf-8",
+        )
+    roles = _toolset(catalog_env).load_subagent_roles()
+    # Earlier role files keep loading; the retired names grant nothing.
+    assert roles.get("legacy").tools == {"Read"}
+    with pytest.raises(SnowError) as err:
+        roles.get("typo")
+    assert err.value.code == "subagent_role_invalid"
+
+
+def test_shipped_explore_role_lists_no_retired_tool() -> None:
+    from importlib.resources import files
+
+    text = files("snow_agent.core").joinpath("subagent_roles/explore.yaml").read_text(
+        encoding="utf-8"
+    )
+    tool_list = yaml.safe_load(text)["tools"]
+    assert "Read" in tool_list and not set(tool_list) & set(RETIRED_TOOLS)
+
+
+# ---- TUI ----------------------------------------------------------------------------
+
+
+def _tui_app(catalog_env: dict[str, Path], session: Any) -> Any:
+    """The real TUI App over real AgentTools and a scripted session."""
     first, second = make_entries(catalog_env["config_dir"])
     return tui.AgentTuiApp(
         entries=(first, second),
         entry=first,
         tools=_toolset(catalog_env),
         workspace=catalog_env["workspace"],
-        session_factory=lambda entry, tools, thinking=None: sessions[entry.id],
+        session_factory=lambda entry, tools, thinking=None: session,
     )
 
 
 def _conversation_text(app: Any) -> str:
-    """The transcript text with SGR styling stripped (conversation is printed
-    into the terminal scrollback now, not held in widgets)."""
+    """The transcript text with SGR styling stripped."""
     return re.sub(r"\x1b\[[0-9;]*m", "", app.transcript_text)
 
 
-def test_tui_skills_command_lists_and_triggers(catalog_env) -> None:
+def _menu(app: Any) -> str:
+    return str(app.query_one("#command-menu", Static).content)
+
+
+async def _focused_input(app: Any, pilot: Any) -> Any:
+    await pilot.pause()
+    box = app.query_one("#input", TextArea)
+    box.focus()
+    await pilot.pause()
+    return box
+
+
+def test_command_table_keeps_system_commands_only() -> None:
+    names = [cmd["name"] for cmd in CHAT_COMMANDS]
+    assert {"/help", "/model", "/search", "/goal", "/exit"} <= set(names)
+    assert not {"/skills", "/skill"} & set(names)
+
+
+def test_slash_candidates_list_effective_skills_with_their_source(catalog_env) -> None:
+    write_skill(catalog_env["global"], "greet", "Global greeting.")
+    write_skill(catalog_env["project"], "extra", "Extra project skill.")
+    write_skill(catalog_env["project"], "snow", "Project snow override.")
+    write_skill(catalog_env["project"], "model", "A skill shadowed by a system command.")
+    app = _tui_app(catalog_env, FakeTuiSession({}, turns=[[]]))
+    candidates = app.slash_candidates()
+    by_name: dict[str, list[dict[str, str]]] = {}
+    for candidate in candidates:
+        by_name.setdefault(candidate["name"], []).append(candidate)
+    # System commands come first and keep their own entry.
+    assert [c["name"] for c in candidates[: len(CHAT_COMMANDS)]] == [
+        c["name"] for c in CHAT_COMMANDS
+    ]
+    assert by_name["/model"] == [CHAT_COMMANDS[1]]
+    assert by_name["/skill-creator"][0]["description"].startswith("skill · builtin · ")
+    assert by_name["/greet"][0]["description"] == "skill · global · Global greeting."
+    assert by_name["/extra"][0]["description"] == "skill · project · Extra project skill."
+    # Same name in two layers: only the effective entry is offered.
+    assert [c["description"] for c in by_name["/snow"]] == [
+        "skill · project · Project snow override."
+    ]
+    assert by_name["/snow"][0]["usage"] == "/snow"
+    assert by_name["/snow"][0]["completion"] == "/snow "
+    assert "/skills" not in by_name
+
+
+def test_tui_launched_from_the_repository_lists_its_project_skills(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """From this repository's root, ``/`` finds the four ``s-*`` skills as
+    project skills and ``/s-plan`` loads the file its symlink points to."""
+    config_dir = tmp_path / "cfg"
+    config_dir.mkdir()
+    monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_dir))
+    session = FakeTuiSession({}, turns=[[TurnFinished("ok", ())]])
+    first, second = make_entries(config_dir)
+    app = tui.AgentTuiApp(
+        entries=(first, second),
+        entry=first,
+        tools=AgentTools(REPO_ROOT, config_dir=config_dir),
+        workspace=REPO_ROOT,
+        session_factory=lambda entry, tools, thinking=None: session,
+    )
+
     async def drive() -> None:
-        session = FakeTuiSession({}, turns=[[]])
-        app = _tui_app(catalog_env, {"gpt-6-luna": session})
-        async with app.run_test() as pilot:
-            await type_text(pilot, "/skills")
-            await pilot.press("enter")
-            await wait_until(lambda: "snow" in _conversation_text(app), pilot)
-            listed = _conversation_text(app)
-            assert "plan-drafting" in listed and "skill-creator" in listed
-            assert "Skills" in listed
-            assert "builtin · " in listed
-            assert "\x1b[1mplan-drafting\x1b[0m" in app.transcript_text
-            assert "{{DELEGATION_AGENT" not in listed
-            await type_text(pilot, "/skills snow")
+        async with app.run_test(size=(110, 24)) as pilot:
+            await _focused_input(app, pilot)
+            await type_text(pilot, "/s-")
+            names = ("s-commit", "s-plan", "s-plan-v2", "s-tag")
+            menu = _menu(app)
+            assert all(f"/{name}" in menu for name in names)
+            assert menu.count("skill · project · ") == 4 and "builtin" not in menu
+            by_name = {c["name"]: c for c in app.slash_candidates()}
+            assert all(by_name[f"/{name}"]["description"].startswith("skill · project · ") for name in names)
+            await type_text(pilot, "plan v2 add a login page")
             await pilot.press("enter")
             await wait_until(lambda: session.turn_texts, pilot)
-            assert session.turn_texts == [
-                "Load the skill 'snow' and follow its instructions."
-            ]
-            assert "skill snow [builtin] triggered." in _conversation_text(app)
+            [text] = session.turn_texts
+            assert text.splitlines()[0] == "/s-plan v2 add a login page"
+            assert (REPO_ROOT / "skills" / "s-plan.md").read_text(encoding="utf-8").strip() in text
 
     asyncio.run(drive())
 
 
-def test_tui_skills_unknown_name_reports_error(catalog_env) -> None:
+def test_tui_slash_menu_shows_the_skill_source(catalog_env) -> None:
     async def drive() -> None:
         session = FakeTuiSession({}, turns=[[]])
-        app = _tui_app(catalog_env, {"gpt-6-luna": session})
-        async with app.run_test() as pilot:
-            await type_text(pilot, "/skills ghost")
-            await pilot.press("enter")
-            await wait_until(lambda: "no skill named 'ghost'" in _conversation_text(app), pilot)
+        app = _tui_app(catalog_env, session)
+        async with app.run_test(size=(100, 24)) as pilot:
+            await _focused_input(app, pilot)
+            await type_text(pilot, "/sn")
+            assert app.query_one("#command-menu", Static).display
+            assert "› /snow" in _menu(app)
+            assert "skill · builtin · " in _menu(app)
             assert session.turn_texts == []
 
     asyncio.run(drive())
 
 
-def test_tui_skills_without_capability_tools_degrades(tmp_path: Path) -> None:
+def test_tui_menu_and_command_pick_up_a_skill_created_mid_session(catalog_env) -> None:
+    async def drive() -> None:
+        session = FakeTuiSession({}, turns=[[TurnFinished("ok", ())]])
+        app = _tui_app(catalog_env, session)
+        async with app.run_test(size=(100, 24)) as pilot:
+            await _focused_input(app, pilot)
+            await type_text(pilot, "/fresh")
+            assert app.query_one("#command-menu", Static).display is False
+            await pilot.press("enter")
+            await wait_until(
+                lambda: "Unknown command '/fresh'" in _conversation_text(app), pilot
+            )
+            assert session.turn_texts == []
+            # Written while the session runs, as skill-creator does.
+            write_skill(catalog_env["project"], "fresh", "Freshly created.")
+            app._input.set_draft("")
+            await type_text(pilot, "/fres")
+            assert "› /fresh" in _menu(app)
+            assert "skill · project · Freshly created." in _menu(app)
+            await type_text(pilot, "h go")
+            await pilot.press("enter")
+            await wait_until(lambda: session.turn_texts, pilot)
+            assert session.turn_texts[0].startswith("/fresh go\n")
+            assert "Body of fresh." in session.turn_texts[0]
+
+    asyncio.run(drive())
+
+
+@pytest.mark.parametrize(
+    ("command", "source", "marker"),
+    [
+        ("/skill-creator", "builtin", "# skill-creator"),
+        ("/snow", "builtin", "# snow"),
+        ("/greet to the team", "global", "# greet"),
+        ("/extra for the release", "project", "# extra"),
+    ],
+)
+def test_tui_skill_command_hands_body_and_args_to_the_turn(
+    catalog_env, command, source, marker
+) -> None:
+    write_skill(catalog_env["global"], "greet", "Global greeting.")
+    write_skill(catalog_env["project"], "extra", "Extra project skill.")
+
+    async def drive() -> None:
+        session = FakeTuiSession({}, turns=[[TurnFinished("ok", ())]])
+        app = _tui_app(catalog_env, session)
+        async with app.run_test(size=(100, 24)) as pilot:
+            box = await _focused_input(app, pilot)
+            await type_text(pilot, command)
+            await pilot.press("enter")
+            await wait_until(lambda: session.turn_texts, pilot)
+            [text] = session.turn_texts
+            # The command line and the text after it arrive with the body.
+            assert text.splitlines()[0] == command
+            assert f'Skill "{command.partition(" ")[0][1:]}" [{source}].' in text
+            assert marker in text
+            assert f"❯ {command}" in _conversation_text(app)
+            assert box.text == ""
+
+    asyncio.run(drive())
+
+
+def test_tui_tab_completes_a_skill_command(catalog_env) -> None:
+    async def drive() -> None:
+        session = FakeTuiSession({}, turns=[[TurnFinished("ok", ())]])
+        app = _tui_app(catalog_env, session)
+        async with app.run_test(size=(100, 24)) as pilot:
+            box = await _focused_input(app, pilot)
+            await type_text(pilot, "/sno")
+            await pilot.press("tab")
+            await pilot.pause()
+            assert box.text == "/snow "
+            await type_text(pilot, "list my tasks")
+            await pilot.press("enter")
+            await wait_until(lambda: session.turn_texts, pilot)
+            assert session.turn_texts[0].splitlines()[0] == "/snow list my tasks"
+            assert "# snow" in session.turn_texts[0]
+
+    asyncio.run(drive())
+
+
+def test_tui_skill_command_waits_for_the_running_turn(catalog_env) -> None:
+    write_skill(catalog_env["project"], "extra", "Extra project skill.")
+
+    async def drive() -> None:
+        session = FakeTuiSession(
+            {},
+            turns=[[WaitCancel(), TurnCancelled(())], [TurnFinished("two", ())]],
+        )
+        app = _tui_app(catalog_env, session)
+        async with app.run_test(size=(100, 24)) as pilot:
+            await _focused_input(app, pilot)
+            await type_text(pilot, "first")
+            await pilot.press("enter")
+            await wait_until(lambda: app.turn_running, pilot)
+            await type_text(pilot, "/extra later arg")
+            await pilot.press("enter")
+            await wait_until(
+                lambda: [item.text for item in app.pending_queues] == ["/extra later arg"],
+                pilot,
+            )
+            # Queue semantics: never injected into the unrelated running turn.
+            assert session.turn_texts == ["first"]
+            assert "Body of extra." in app.pending_queues[0].task_text
+            session.cancel()
+            await wait_until(lambda: len(session.turn_texts) == 2, pilot)
+            assert session.turn_texts[1].startswith("/extra later arg\n")
+            assert "Body of extra." in session.turn_texts[1]
+
+    asyncio.run(drive())
+
+
+def test_tui_recalled_skill_command_keeps_the_typed_text(catalog_env) -> None:
+    write_skill(catalog_env["project"], "extra", "Extra project skill.")
+
+    async def drive() -> None:
+        session = FakeTuiSession(
+            {},
+            turns=[[WaitCancel(), TurnCancelled(())], [TurnFinished("two", ())]],
+        )
+        app = _tui_app(catalog_env, session)
+        async with app.run_test(size=(100, 24)) as pilot:
+            box = await _focused_input(app, pilot)
+            await type_text(pilot, "first")
+            await pilot.press("enter")
+            await wait_until(lambda: app.turn_running, pilot)
+            await type_text(pilot, "/extra later arg")
+            await pilot.press("enter")
+            await wait_until(lambda: app.pending_queues, pilot)
+            await pilot.press("ctrl+c")
+            await wait_until(lambda: not app.turn_running, pilot)
+            assert app.queue_paused is True
+            await pilot.press("up")
+            await pilot.pause()
+            assert app._exit_window_open is False
+            assert box.text == "/extra later arg"
+            assert app.pending_queues == ()
+            await pilot.press("enter")
+            await wait_until(lambda: len(session.turn_texts) == 2, pilot)
+            assert session.turn_texts[1].startswith("/extra later arg\n")
+            assert "Body of extra." in session.turn_texts[1]
+
+    asyncio.run(drive())
+
+
+def test_tui_system_command_keeps_its_name_over_a_skill(catalog_env) -> None:
+    write_skill(catalog_env["project"], "model", "A skill called model.")
+
+    async def drive() -> None:
+        session = FakeTuiSession({}, turns=[[]])
+        app = _tui_app(catalog_env, session)
+        async with app.run_test(size=(100, 24)) as pilot:
+            assert [c["name"] for c in app.slash_candidates()].count("/model") == 1
+            await _focused_input(app, pilot)
+            await type_text(pilot, "/model")
+            await pilot.press("enter")
+            await pilot.pause()
+            assert len(app.screen_stack) > 1  # the system command's picker opened
+            assert session.turn_texts == []
+
+    asyncio.run(drive())
+
+
+def test_tui_unknown_skill_name_reports_unknown_command(catalog_env) -> None:
+    async def drive() -> None:
+        session = FakeTuiSession({}, turns=[[]])
+        app = _tui_app(catalog_env, session)
+        async with app.run_test(size=(100, 24)) as pilot:
+            box = await _focused_input(app, pilot)
+            await type_text(pilot, "/ghost")
+            await pilot.press("enter")
+            await wait_until(
+                lambda: "Unknown command '/ghost'" in _conversation_text(app), pilot
+            )
+            assert session.turn_texts == []
+            assert box.text == "/ghost"
+
+    asyncio.run(drive())
+
+
+def test_tui_unreadable_skill_reports_the_error(catalog_env, monkeypatch) -> None:
+    def boom(self: AgentTools, text: str) -> None:
+        del self, text
+        raise SnowError(
+            "skill_unreadable",
+            "The skill file could not be read.",
+            next_steps=("Check the file permissions and encoding, then retry.",),
+        )
+
+    monkeypatch.setattr(AgentTools, "resolve_skill", boom)
+
+    async def drive() -> None:
+        session = FakeTuiSession({}, turns=[[]])
+        app = _tui_app(catalog_env, session)
+        async with app.run_test(size=(100, 24)) as pilot:
+            box = await _focused_input(app, pilot)
+            await type_text(pilot, "/snow")
+            await pilot.press("enter")
+            await wait_until(lambda: "error[skill_unreadable]" in _conversation_text(app), pilot)
+            assert "next: Check the file permissions and encoding, then retry." in (
+                _conversation_text(app)
+            )
+            assert session.turn_texts == []
+            assert box.text == ""
+
+    asyncio.run(drive())
+
+
+def test_tui_without_skill_tools_keeps_system_commands(tmp_path: Path) -> None:
     async def drive() -> None:
         first, second = make_entries(tmp_path)
-        sessions: dict[str, Any] = {"gpt-6-luna": FakeTuiSession({}, turns=[[]])}
+        session = FakeTuiSession({}, turns=[[]])
         app = tui.AgentTuiApp(
             entries=(first, second),
             entry=first,
             tools=WorkspaceTools(tmp_path),
             workspace=tmp_path,
-            session_factory=lambda entry, tools, thinking=None: sessions[entry.id],
+            session_factory=lambda entry, tools, thinking=None: session,
         )
-        async with app.run_test() as pilot:
-            await type_text(pilot, "/skills")
+        async with app.run_test(size=(100, 24)) as pilot:
+            assert [c["name"] for c in app.slash_candidates()] == [
+                c["name"] for c in CHAT_COMMANDS
+            ]
+            await _focused_input(app, pilot)
+            await type_text(pilot, "/snow")
+            assert app.query_one("#command-menu", Static).display is False
             await pilot.press("enter")
             await wait_until(
-                lambda: "Skills are unavailable" in _conversation_text(app), pilot
+                lambda: "Unknown command '/snow'" in _conversation_text(app), pilot
             )
-            assert sessions["gpt-6-luna"].turn_texts == []
+            assert session.turn_texts == []
 
     asyncio.run(drive())
-
-
-def test_chat_commands_table_declares_skills() -> None:
-    from snow_agent.entrypoints.agent_tui.commands import CHAT_COMMANDS
-
-    entry = next(cmd for cmd in CHAT_COMMANDS if cmd["name"] == "/skills")
-    assert entry["action"] == "_command_skills"
-    assert entry["usage"] == "/skills [NAME]"
-
-
-def test_companion_helper_lists_dot_directories(catalog_env) -> None:
-    directory = write_skill(catalog_env["global"], "guard")
-    (directory / ".git").mkdir()
-    (directory / ".git" / "config").write_text("x", encoding="utf-8")
-    entry = discover_skills(catalog_env["workspace"]).find("guard")
-    assert companion_files(entry) == [".git/config"]

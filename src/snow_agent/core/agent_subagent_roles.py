@@ -14,6 +14,10 @@ import yaml
 
 from .errors import SnowError
 
+#: Tool names removed from the built-in toolset. A role file may still list
+#: them; they are dropped from the role's tools instead of invalidating it.
+_RETIRED_TOOLS = frozenset({"Skill", "SkillCreate", "Snow"})
+
 
 @dataclass(frozen=True)
 class SubagentRole:
@@ -137,9 +141,16 @@ def _load_role(path: Path, tool_names: Collection[str]) -> SubagentRole:
     tools = raw.get("tools")
     allowed = None
     if tools != "*":
-        if not isinstance(tools, list) or any(
-            not isinstance(name, str) or name not in tool_names for name in tools
-        ):
+        if not isinstance(tools, list) or any(not isinstance(name, str) for name in tools):
             raise _invalid(path, "'tools' must be '*' or a list of known tool names.")
-        allowed = frozenset(tools)
+        # Tools the built-in toolset no longer has stay accepted so role
+        # files written earlier keep loading; the role just does not
+        # include them.
+        names = [name for name in tools if name not in _RETIRED_TOOLS]
+        unknown = sorted(set(names) - set(tool_names))
+        if unknown:
+            raise _invalid(
+                path, f"'tools' lists unknown tool names: {', '.join(unknown)}."
+            )
+        allowed = frozenset(names)
     return SubagentRole(id=path.parent.name, path=path, tools=allowed, **strings)

@@ -76,21 +76,6 @@ def _usage_counts(usage: TokenUsage | None) -> Text:
     return muted(SEPARATOR).join(parts) if parts else muted("No usage reported")
 
 
-def format_skills_listing(catalog: Any) -> list[Text]:
-    rows = []
-    for entry in catalog.entries:
-        detail = muted(entry.source)
-        if entry.description:
-            detail.append(SEPARATOR + entry.description)
-        rows.append((entry.name, detail))
-    lines = detail_rows(rows, key_style="bold") if rows else [muted("No skills available.")]
-    if catalog.skipped:
-        lines.append(muted(f"Skipped {len(catalog.skipped)} unreadable skill directories."))
-    if rows:
-        lines.append(muted("Use /skills NAME to run a skill."))
-    return lines
-
-
 def _one_line(text: str) -> str:
     first, *rest = text.splitlines() or [""]
     return first[:60] + "…" if rest or len(first) > 60 else first
