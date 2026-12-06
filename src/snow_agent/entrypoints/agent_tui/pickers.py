@@ -11,16 +11,16 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Input, OptionList, Static
 
-from ...core.agent_usage import resolve_context_windows
 from ...core.agent_models import (
     ModelEntry,
     ThinkingChoice,
     default_thinking,
     thinking_choices,
 )
+from ...core.agent_usage import resolve_context_windows
 from .commands import CHAT_COMMANDS, KEY_HELP
 from .inline_card import InlineCardScreen, PickerList, PickerOption
-from .presentation import SEPARATOR, heading, muted
+from .presentation import SEPARATOR, heading, model_name, muted
 
 #: Thinking-picker cancellation: ``None`` cannot separate "confirmed the
 #: lowest choice" from "cancelled the page", so the flow uses a sentinel.
@@ -118,12 +118,13 @@ class ModelPickerScreen(InlineCardScreen):
                 if current:
                     selected = len(options)
                 window = self._windows_by_id[entry.id]
-                label = Text(entry.id)
-                if entry.model not in (entry.id, entry.id.rsplit("/", 1)[-1]):
-                    label.append_text(muted(f"{SEPARATOR}{entry.model}"))
+                name = model_name(entry)
+                item = Text(name)
+                if entry.model not in (entry.id, name):
+                    item.append_text(muted(f"{SEPARATOR}{entry.model}"))
                 options.append(
                     PickerOption(
-                        label,
+                        item,
                         id=entry.id,
                         details=(
                             ("Current" if current else "", 7),
