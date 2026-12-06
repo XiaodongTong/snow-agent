@@ -12,6 +12,7 @@ import yaml
 from snow_agent.core.agent_models import (
     ModelEntry,
     ModelsConfig,
+    ThinkingChoice,
     default_thinking,
     describe_models,
     group_by_provider,
@@ -21,6 +22,7 @@ from snow_agent.core.agent_models import (
     select_model,
     thinking_choices,
 )
+from snow_agent.core.agent_sessions import open_or_resume_session, remember_model_selection
 from snow_agent.core.errors import SnowError
 
 KEY_NAME = "k.env"
@@ -691,6 +693,127 @@ def test_save_provider_replaces_dangling_default_with_suggestion(tmp_path: Path)
     doc = yaml.safe_load(path.read_text(encoding="utf-8"))
     assert doc["default_model"] == "zhipu/glm-5"
     assert load_models_config(path).default_id == "zhipu/glm-5"
+
+
+_THINKING_YAML = """\
+default_model: alpha
+models:
+  - id: alpha
+    provider: openai
+    protocol: openai
+    base_url: https://api.openai.com/v1
+    model: alpha
+    api_key_file: k.env
+    reasoning: true
+    reasoning_options:
+      - type: effort
+        values: [low, high]
+  - id: beta
+    provider: openai
+    protocol: openai
+    base_url: https://api.openai.com/v1
+    model: beta
+    api_key_file: k.env
+    reasoning: true
+    reasoning_options:
+      - type: effort
+        values: [low, high]
+"""
+
+
+def test_remember_model_selection_persists_model_and_thinking(tmp_path: Path) -> None:
+    path = _write_config(tmp_path, _THINKING_YAML)
+    high = ThinkingChoice(label="thinking: high", kind="effort", effort="high")
+    remember_model_selection(path, "beta", high)
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert doc["default_model"] == "beta"
+    assert doc["default_thinking"] == {"kind": "effort", "effort": "high"}
+    assert {item["id"] for item in doc["models"]} == {"alpha", "beta"}
+    assert select_model(load_models_config(path)).id == "beta"
+
+
+def test_remember_model_selection_rejects_unknown_id_without_writing(tmp_path: Path) -> None:
+    path = _write_config(tmp_path, _THINKING_YAML)
+    before = path.read_bytes()
+    with pytest.raises(SnowError) as exc:
+        remember_model_selection(path, "missing", None)
+    assert exc.value.code == "model_config_invalid"
+    assert path.read_bytes() == before
+
+
+def test_remember_model_selection_clears_thinking_when_unset(tmp_path: Path) -> None:
+    path = _write_config(tmp_path, _THINKING_YAML)
+    remember_model_selection(
+        path, "alpha", ThinkingChoice(label="thinking: high", kind="effort", effort="high")
+    )
+    remember_model_selection(path, "alpha", None)
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert doc["default_model"] == "alpha"
+    assert "default_thinking" not in doc
+
+
+def test_fresh_session_restores_saved_thinking_only_for_the_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(tmp_path / "state"))
+    path = _write_config(tmp_path, _THINKING_YAML)
+    remember_model_selection(
+        path, "alpha", ThinkingChoice(label="thinking: high", kind="effort", effort="high")
+    )
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    config = load_models_config(path)
+    opened = open_or_resume_session(
+        config=config,
+        model_id=None,
+        cwd=str(workspace),
+        session_id=None,
+        continue_latest=False,
+        mode="chat",
+    )
+    try:
+        assert opened.entry.id == "alpha"
+        assert opened.thinking is not None and opened.thinking.effort == "high"
+    finally:
+        opened.controller.close()
+    other = open_or_resume_session(
+        config=config,
+        model_id="beta",
+        cwd=str(workspace),
+        session_id=None,
+        continue_latest=False,
+        mode="chat",
+    )
+    try:
+        assert other.entry.id == "beta"
+        assert other.thinking is None
+    finally:
+        other.controller.close()
+
+
+def test_save_provider_keeps_default_thinking_and_dangling_repair_drops_it(
+    tmp_path: Path,
+) -> None:
+    path = _write_config(tmp_path, _THINKING_YAML)
+    remember_model_selection(
+        path, "alpha", ThinkingChoice(label="thinking: high", kind="effort", effort="high")
+    )
+    save_provider(path, _provider_dict(), default_model="deepseek/deepseek-chat")
+    kept = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert kept["default_model"] == "alpha"
+    assert kept["default_thinking"]["effort"] == "high"
+
+    dangling = _write_yaml(tmp_path / "dangling", PROVIDER_YAML)
+    text = dangling.read_text(encoding="utf-8")
+    dangling.write_text(
+        "default_thinking:\n  kind: effort\n  effort: high\n" + text, encoding="utf-8"
+    )
+    save_provider(
+        dangling, _zhipu_replacement([{"id": "glm-5"}]), default_model="zhipu/glm-5"
+    )
+    doc = yaml.safe_load(dangling.read_text(encoding="utf-8"))
+    assert doc["default_model"] == "zhipu/glm-5"
+    assert "default_thinking" not in doc
 
 
 def test_save_provider_drops_dangling_default_without_suggestion(tmp_path: Path) -> None:

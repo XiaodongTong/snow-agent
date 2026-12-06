@@ -17,6 +17,7 @@ from _agent_tui_harness import (
     WaitCancel,
     assert_inline_card,
     banner_count,
+    isolated_models_path,
     make_app,
     make_entries,
     make_grouped_app,
@@ -1156,6 +1157,7 @@ def test_narrow_terminal_keeps_region_usable(tmp_path: Path) -> None:
         tools=WorkspaceTools(long_ws),
         workspace=long_ws,
         session_factory=lambda entry, tools, thinking=None: FakeTuiSession(first, []),
+        config_path=isolated_models_path(tmp_path, first, second),
     )
 
     async def scenario() -> None:

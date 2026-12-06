@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from textual.widgets import OptionList, TextArea
 
 from snow_agent.core.agent_loop import SteerInjected
@@ -128,6 +130,32 @@ def make_entries(tmp_path: Path) -> tuple[ModelEntry, ModelEntry]:
 
 
 
+def isolated_models_path(tmp_path: Path, *entries: ModelEntry) -> Path:
+    """A models.yaml that contains exactly ``entries``, beside their key file."""
+    models: list[dict[str, Any]] = []
+    for entry in entries:
+        item: dict[str, Any] = {
+            "id": entry.id,
+            "provider": entry.provider,
+            "protocol": entry.protocol,
+            "base_url": entry.base_url,
+            "model": entry.model,
+            "api_key_file": entry.api_key_path.name,
+        }
+        if entry.reasoning_options:
+            item["reasoning"] = True
+            item["reasoning_options"] = [dict(option) for option in entry.reasoning_options]
+        elif entry.reasoning:
+            item["reasoning"] = True
+        models.append(item)
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        yaml.safe_dump({"models": models}, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+    return path
+
+
 def make_app(
     tmp_path: Path,
     sessions: dict[str, FakeTuiSession],
@@ -151,6 +179,7 @@ def make_app(
         workspace=workspace,
         session_factory=lambda entry, tools, thinking=None: sessions[entry.id],
         reviewer_factory=reviewer_factory,
+        config_path=isolated_models_path(tmp_path, first, second),
     )
 
 
@@ -263,6 +292,7 @@ def make_grouped_app(
         tools=WorkspaceTools(workspace),
         workspace=workspace,
         session_factory=lambda entry, tools, thinking=None: sessions[entry.id],
+        config_path=isolated_models_path(tmp_path, first, second),
     )
 
 

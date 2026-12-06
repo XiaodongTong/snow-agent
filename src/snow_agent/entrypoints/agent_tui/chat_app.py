@@ -1315,6 +1315,14 @@ class AgentTuiApp(App[None]):
                 f"Switch to {entry.id} failed; keeping {self.current_entry.id}.", "error"
             )
             return
+        from ...core.agent_sessions import remember_model_selection
+
+        try:
+            remember_model_selection(self._config_path, entry.id, self.current_thinking)
+        except SnowError as err:
+            self._writer.post_line(f"default model not saved ({err.code}).", "error")
+        else:
+            self._default_model_id = entry.id
         note = f"Switched to {entry.id}."
         if self.current_thinking is not None:
             note = f"Switched to {entry.id} ({self.current_thinking.label})."

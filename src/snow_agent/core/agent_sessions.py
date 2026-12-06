@@ -14,7 +14,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .agent_models import ModelsConfig, ThinkingChoice, select_model, thinking_choices
+import yaml
+
+from .agent_models import (
+    ModelsConfig,
+    ThinkingChoice,
+    _CONTROL_RE,
+    _atomic_write_yaml,
+    _invalid,
+    _locked_yaml,
+    _parse_document,
+    select_model,
+    thinking_choices,
+)
 from .agent_session_codec import (
     message_to_public_dict,
     new_session_id,
@@ -29,6 +41,7 @@ from .agent_session_store import (
     TurnRecord,
 )
 from .errors import SnowError
+from .logutil import log_event
 from .model_messages import NeutralMessage, TextPart, neutral_user_message
 
 
@@ -180,6 +193,105 @@ def _validated_thinking(entry: Any, thinking: ThinkingChoice | None) -> Thinking
     return None
 
 
+def remember_model_selection(
+    config_path: str | Path,
+    model_id: str,
+    thinking: ThinkingChoice | None = None,
+) -> Path:
+    """Write ``default_model`` and ``default_thinking`` for the next new session.
+
+    Other top-level keys stay. Validation runs before the atomic replace,
+    so an unknown id leaves the file untouched.
+    """
+    if not isinstance(model_id, str) or not model_id or _CONTROL_RE.search(model_id):
+        raise SnowError(
+            "invalid_arguments",
+            "The model id to remember must be a non-empty string.",
+            next_steps=("Pass a selection id from 'snow-agent agent models'.",),
+        )
+    path = Path(config_path)
+    with _locked_yaml(path):
+        if not path.is_file():
+            raise SnowError(
+                "model_config_missing",
+                f"No model configuration file found at {path}.",
+                next_steps=("Configure a provider, then switch the model again.",),
+                details={"config_path": str(path)},
+            )
+        try:
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError) as err:
+            raise _invalid(
+                path,
+                f"The model configuration file {path} could not be parsed.",
+                "Fix the YAML, then switch the model again.",
+            ) from err
+        if not isinstance(loaded, dict):
+            raise _invalid(
+                path,
+                f"The model configuration {path} must be a YAML mapping.",
+                "Restructure the file around top-level 'models' and 'providers' lists.",
+            )
+        ordered: dict[str, Any] = {"default_model": model_id}
+        if thinking is not None:
+            ordered["default_thinking"] = _thinking_document(thinking)
+        for key, value in loaded.items():
+            if key not in ("default_model", "default_thinking"):
+                ordered[key] = value
+        text = yaml.safe_dump(
+            ordered, sort_keys=False, allow_unicode=True, default_flow_style=False
+        )
+        _parse_document(text, path)
+        _atomic_write_yaml(path, text)
+    log_event(
+        "agent_models_default_saved",
+        config_path=str(path),
+        model=model_id,
+        thinking=None if thinking is None else thinking.kind,
+    )
+    return path
+
+
+def _thinking_document(thinking: ThinkingChoice) -> dict[str, Any]:
+    doc: dict[str, Any] = {"kind": thinking.kind}
+    if thinking.kind == "effort":
+        doc["effort"] = thinking.effort
+    elif thinking.kind == "toggle":
+        doc["enabled"] = bool(thinking.enabled)
+    elif thinking.kind == "budget":
+        doc["budget_tokens"] = thinking.budget_tokens
+    return doc
+
+
+def _saved_thinking(config: ModelsConfig, entry: Any) -> ThinkingChoice | None:
+    """``default_thinking`` for a new session on the configured default model.
+
+    A different ``--model`` does not inherit it. A missing, unreadable or
+    stale value falls back to no stored choice; the caller then uses the
+    model's own starting intensity.
+    """
+    if config.default_id != entry.id:
+        return None
+    try:
+        loaded = yaml.safe_load(config.config_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return None
+    raw = loaded.get("default_thinking") if isinstance(loaded, dict) else None
+    if not isinstance(raw, dict):
+        return None
+    kind = raw.get("kind")
+    for choice in thinking_choices(entry):
+        if choice.kind != kind:
+            continue
+        if kind == "effort" and choice.effort == raw.get("effort"):
+            return choice
+        if kind == "toggle" and choice.enabled is raw.get("enabled"):
+            return choice
+        if kind == "budget" and choice.budget_tokens == raw.get("budget_tokens"):
+            return choice
+    return None
+
+
 def _resolve_entry(
     config: ModelsConfig, model_id: str | None, meta: SessionRecord
 ) -> tuple[Any, ThinkingChoice | None, str | None]:
@@ -294,7 +406,7 @@ def open_or_resume_session(
             )
         session_id = new_session_id()
         meta = None
-        thinking = None
+        thinking = _saved_thinking(config, entry)
 
     lock: SessionLock | None = None
     loaded: LoadedSession | None = None

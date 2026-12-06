@@ -448,6 +448,8 @@ def _repair_dangling_default(doc: dict[str, Any], suggested: str | None) -> None
         doc["default_model"] = suggested
     else:
         doc.pop("default_model", None)
+    # The saved intensity belonged to the model that just disappeared.
+    doc.pop("default_thinking", None)
 
 
 def _resolve_config_path(path: str | Path | None) -> Path:

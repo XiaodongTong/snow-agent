@@ -7,6 +7,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from textual.widgets import Input, OptionList, Static, TextArea
 
 from _agent_tui_harness import (
@@ -247,6 +249,9 @@ def test_model_picker_confirms_thinking_and_switch(tmp_path: Path) -> None:
             assert reprinted[-1] == "Switched to zhipu/glm-4.7 (thinking: high)."
             assert len(reprinted) == 5  # remaining 4 snowflake rows + switch note (no hint row)
             assert app.query_one("#input", TextArea).has_focus
+            saved = yaml.safe_load((tmp_path / "models.yaml").read_text(encoding="utf-8"))
+            assert saved["default_model"] == "zhipu/glm-4.7"
+            assert saved["default_thinking"] == {"kind": "effort", "effort": "high"}
 
     asyncio.run(scenario())
 
