@@ -66,6 +66,10 @@ class ChatInput(TextArea):
     def __init__(self, actions: ChatInputActions, menu: Static, **kwargs: Any) -> None:
         kwargs.setdefault("placeholder", "Message Snow…")
         super().__init__("", **kwargs)
+        # A steady cursor: the blink timer repainted the live region twice a
+        # second while idle, and every inline frame passes through the
+        # region's top-left - where a terminal draws the IME composition.
+        self.cursor_blink = False
         self._actions = actions
         self._menu = menu
         self.menu_open = False
