@@ -65,6 +65,9 @@ def check_install(wheel: Path) -> None:
                 "-c",
                 """
 from importlib.resources import files
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from snow_agent.core.agent_capability_tools import AgentTools
 from snow_agent.core.model_thinking import load_thinking_mappings
 from snow_agent.entrypoints.tui import AgentTuiApp, ProviderSetupApp
 from snow_agent.runtime.worker import Worker
@@ -72,6 +75,10 @@ from snow_agent.runtime.worker import Worker
 assert load_thinking_mappings()
 assert files("snow_agent.adapters").joinpath("zcode_runtime.mjs").is_file()
 assert AgentTuiApp and ProviderSetupApp and Worker
+with TemporaryDirectory() as root:
+    tools = AgentTools(Path(root), config_dir=Path(root) / "config")
+    roles = tools.load_subagent_roles()
+    assert set(roles.roles) == {"explore", "general"} and not roles.errors
 """,
             ],
             cwd=directory,

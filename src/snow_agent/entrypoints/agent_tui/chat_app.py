@@ -17,14 +17,13 @@ from typing import Any
 
 from rich.cells import cell_len
 from rich.style import Style
-from rich.text import Text
 from textual.app import WINDOWS, App, ComposeResult
 from textual.binding import Binding
 from textual.color import Color, ColorParseError
 from textual.containers import Horizontal
-from textual.geometry import Offset
 from textual.widgets import Static
 
+from ...core.agent_sessions import OpenedSession
 from ...core.agent_usage import resolve_context_window
 from ...core.errors import SnowError
 from .background_ui import post_orphaned_bg_note, refresh_bg_strip, run_bg_command
@@ -455,12 +454,12 @@ class AgentTuiApp(App[None]):
         finally:
             self._writer.visual_thinking = holding
 
-    def on_unmount(self) -> None:
+    async def on_unmount(self) -> None:
         if self._activity_timer is not None:
             self._activity_timer.stop()
         self._screen_reset.stop()
         self._resize_coordinator.stop()
-        self._chat.shutdown()
+        await self._chat.shutdown()
 
     def _begin_terminal_resize(self) -> None:
         self._resize_coordinator.begin_pending()
@@ -695,6 +694,8 @@ class AgentTuiApp(App[None]):
             self.request_exit(immediate=True)
             return
         if len(self.screen_stack) > 1:
+            if self._chat.has_running_subagents:
+                self._chat.request_stop()
             if isinstance(self.screen, ProviderSetupScreen):
                 # The /connect wizard owns its quit flow: first press
                 # prompts, second press dismisses back to the chat with
@@ -703,7 +704,7 @@ class AgentTuiApp(App[None]):
                 return
             self._open_exit_window(_EXIT_CONFIRM_TEXT)
             return
-        if self.turn_running:
+        if self.turn_running or self._chat.has_running_subagents:
             goal_pause = self._chat.goal_running
             self._chat.request_stop()
             if goal_pause:
@@ -880,6 +881,8 @@ class AgentTuiApp(App[None]):
 
     def _start_fresh_session(self) -> None:
         """/new and /clear: the conversation leaves the screen like a new chat."""
+        if self._chat.after_subagent_shutdown(self._start_fresh_session):
+            return
         previous = None
         persistence = self._persistence
         if persistence is not None and persistence.persisted:
@@ -959,6 +962,10 @@ class AgentTuiApp(App[None]):
         except SnowError as err:
             self._writer.post_line(self._session_error_text(err, "/resume"), "error")
             return
+        if not self._chat.after_subagent_shutdown(lambda: self._replay_session(opened)):
+            self._replay_session(opened)
+
+    def _replay_session(self, opened: OpenedSession) -> None:
         self._chat.load_resumed_session(opened.entry, opened.thinking, opened.messages)
         self._input.reset_recall()
         self._writer.replay_session(

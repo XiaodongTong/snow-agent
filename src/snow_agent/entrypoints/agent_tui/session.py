@@ -9,7 +9,10 @@ from typing import Any, Protocol
 from ...core.agent_background import (
     BackgroundCommandInfo,
     BackgroundCommandManager,
+    BackgroundDelivery,
     BackgroundNotification,
+    SubagentNotification,
+    background_delivery_id,
     format_background_notification,
 )
 from ...core.agent_goal import (
@@ -267,9 +270,12 @@ class ChatSession:
     def _handle_bg_event(self, kind: str, payload: Any) -> None:
         if self._exit_pending:
             return
-        if kind == "completed" and isinstance(payload, BackgroundNotification):
-            self._notifications_paused = False
-            if not self.turn_running:
+        if kind == "completed" and isinstance(
+            payload, (BackgroundNotification, SubagentNotification)
+        ):
+            if isinstance(payload, BackgroundNotification) and not self._inbox_paused:
+                self._notifications_paused = False
+            if not self.turn_running and not self._notifications_paused:
                 show_bg = getattr(self._presentation, "show_background_completed", None)
                 if callable(show_bg):
                     show_bg(payload)
@@ -609,10 +615,12 @@ class ChatSession:
             self._goal_runner.request_pause(STOP_USER_INTERRUPTED)
             self._changed()
             return
-        if not self.turn_running or self.stopping:
+        if self.stopping or not (self.turn_running or self.has_running_subagents):
             return
-        self.stopping = True
+        self.stopping = self.turn_running
         self._inbox_paused = True
+        if self.has_running_subagents:
+            self._notifications_paused = True
         try:
             self.session.cancel()
         except Exception:  # noqa: BLE001 - cancel must never break the TUI
@@ -628,7 +636,36 @@ class ChatSession:
             self.terminate_all_background()
             self._exit_chat()
 
-    def shutdown(self) -> None:
+    @property
+    def has_running_subagents(self) -> bool:
+        return bool(getattr(self.session, "has_running_subagents", False))
+
+    async def _close_subagents(self) -> None:
+        close = getattr(self.session, "close_subagents", None)
+        if callable(close):
+            await close()
+
+    def after_subagent_shutdown(self, callback: Callable[[], None]) -> bool:
+        """Defer a session switch until the old descendants have unwound."""
+        if not self.has_running_subagents:
+            return False
+        ticket = self._active = object()
+
+        async def switch() -> None:
+            try:
+                await self._close_subagents()
+            finally:
+                if self._active is ticket:
+                    self._active = None
+                    self.stopping = False
+            if not self._exit_pending:
+                callback()
+                self._start_next()
+
+        self._start_worker(switch())
+        return True
+
+    async def shutdown(self) -> None:
         """Invalidate any posted continuation before the UI is removed."""
         self._exit_pending = True
         self._settled = None
@@ -636,6 +673,7 @@ class ChatSession:
         if self._bg_unsubscribe is not None:
             self._bg_unsubscribe()
             self._bg_unsubscribe = None
+        await self._close_subagents()
         self.terminate_all_background()
         if self._persistence is not None:
             self._persistence.close()
@@ -770,9 +808,9 @@ class ChatSession:
         self._start_worker(self._run_turn(ticket, item.text))
 
     async def _run_background_turn(
-        self, ticket: object, notif: BackgroundNotification
+        self, ticket: object, notif: BackgroundDelivery
     ) -> None:
-        """Deliver one completed background command while idle as a new turn."""
+        """Deliver one background completion while idle as a new turn."""
         if self._active is not ticket:
             return
         model = self.entry.id
@@ -781,7 +819,7 @@ class ChatSession:
         show_bg = getattr(self._presentation, "show_background_completed", None)
         if callable(show_bg):
             show_bg(notif)
-        log_event("agent_turn_start", model=model, background_id=notif.command_id)
+        log_event("agent_turn_start", model=model, background_id=background_delivery_id(notif))
 
         def _requeue_unclaimed() -> None:
             if mgr is not None:

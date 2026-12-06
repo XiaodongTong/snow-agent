@@ -115,6 +115,26 @@ class BackgroundNotification:
     seq: int = 0
 
 
+@dataclass(frozen=True)
+class SubagentNotification:
+    """A child outcome, correlated with the original Subagent tool result."""
+
+    run_id: str
+    role: str
+    status: str
+    result: dict[str, Any]
+    seq: int = 0
+
+
+BackgroundDelivery = BackgroundNotification | SubagentNotification
+
+
+def background_delivery_id(notification: BackgroundDelivery) -> str:
+    if isinstance(notification, SubagentNotification):
+        return notification.run_id
+    return notification.command_id
+
+
 def format_duration_text(duration_ms: int) -> str:
     """Compact human-readable duration for notifications and UI."""
     if duration_ms < 1000:
@@ -130,13 +150,18 @@ def format_duration_text(duration_ms: int) -> str:
     return f"{minutes}m {secs}s"
 
 
-def format_background_notification(notification: BackgroundNotification) -> str:
+def format_background_notification(notification: BackgroundDelivery) -> str:
     """Format one background completion as a self-contained model message.
 
     Includes the command id, command text, exit/timeout/truncation status,
     total duration, stdout, stderr and note so the model can understand what
     finished even without recalling earlier turns.
     """
+    if isinstance(notification, SubagentNotification):
+        return (
+            f"[Background Subagent Completed: {notification.run_id}]\n"
+            + json.dumps(notification.result)
+        )
     cmd_text = notification.command
     if len(cmd_text) > _NOTIFICATION_CMD_PREVIEW_CHARS:
         cmd_text = cmd_text[: _NOTIFICATION_CMD_PREVIEW_CHARS - 3] + "..."
@@ -342,7 +367,7 @@ def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
 
 
 class BackgroundCommandManager:
-    """Thread-safe owner of backgrounded Bash processes and their notifications."""
+    """Own Bash processes and the shared Bash and subagent delivery queue."""
 
     def __init__(self, *, seq_provider: Callable[[], int] | None = None) -> None:
         self._lock = threading.Lock()
@@ -351,8 +376,9 @@ class BackgroundCommandManager:
         self._next_num = 1
         self._running: dict[str, _RunningCommand] = {}
         self._finished: deque[BackgroundCommandInfo] = deque(maxlen=MAX_BACKGROUND_HISTORY)
-        self._pending_deliveries: deque[BackgroundNotification] = deque()
-        self._in_flight: dict[object, list[BackgroundNotification]] = {}
+        self._subagents: set[str] = set()
+        self._pending_deliveries: deque[BackgroundDelivery] = deque()
+        self._in_flight: dict[object, list[BackgroundDelivery]] = {}
         self._subscribers: list[Callable[[str, Any], None]] = []
         self._async_waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
 
@@ -459,60 +485,58 @@ class BackgroundCommandManager:
         with self._lock:
             terminate_reason = entry.terminate_reason
             suppress = entry.suppress_notification
+            effective_timed_out = timed_out and terminate_reason is None
+            data = entry.build_envelope(
+                entry.proc,
+                entry.out_buffer,
+                entry.err_buffer,
+                timed_out=effective_timed_out,
+                timeout=entry.hard_timeout_seconds,
+                hard_limit=True,
+            )
+            note_parts: list[str] = []
+            if data.get("note"):
+                note_parts.append(str(data["note"]))
+            terminated_by_user = terminate_reason == "user"
+            if terminated_by_user:
+                note_parts.append("The command was stopped by the user.")
+            elif terminate_reason == "turn_cancelled":
+                note_parts.append("The command was terminated because its turn was cancelled.")
+            elif terminate_reason == "shutdown":
+                note_parts.append("The command was terminated on session close.")
+            note = " ".join(note_parts) if note_parts else None
+
+            if terminate_reason == "turn_cancelled":
+                status: BackgroundStatus = "cancelled"
+            elif terminate_reason in ("user", "shutdown"):
+                status = "stopped"
+            elif effective_timed_out:
+                status = "timed_out"
+            else:
+                status = "finished"
+
+            info = BackgroundCommandInfo(
+                command_id=entry.command_id,
+                command=entry.command,
+                pid=entry.proc.pid,
+                status=status,
+                started_at=entry.started_at,
+                backgrounded_at=entry.backgrounded_at,
+                ended_at=ended_at,
+                foreground_wait_seconds=entry.foreground_wait_seconds,
+                hard_timeout_seconds=entry.hard_timeout_seconds,
+                exit_code=data.get("exit_code"),
+                timed_out=effective_timed_out,
+                truncated=bool(data.get("truncated", False)),
+                stdout=str(data.get("stdout", "")),
+                stderr=str(data.get("stderr", "")),
+                note=note,
+                duration_ms=duration_ms,
+                terminated_by_user=terminated_by_user,
+            )
+
+            notification: BackgroundNotification | None = None
             self._running.pop(entry.command_id, None)
-
-        effective_timed_out = timed_out and terminate_reason is None
-        data = entry.build_envelope(
-            entry.proc,
-            entry.out_buffer,
-            entry.err_buffer,
-            timed_out=effective_timed_out,
-            timeout=entry.hard_timeout_seconds,
-            hard_limit=True,
-        )
-        note_parts: list[str] = []
-        if data.get("note"):
-            note_parts.append(str(data["note"]))
-        terminated_by_user = terminate_reason == "user"
-        if terminated_by_user:
-            note_parts.append("The command was stopped by the user.")
-        elif terminate_reason == "turn_cancelled":
-            note_parts.append("The command was terminated because its turn was cancelled.")
-        elif terminate_reason == "shutdown":
-            note_parts.append("The command was terminated on session close.")
-        note = " ".join(note_parts) if note_parts else None
-
-        if terminate_reason == "turn_cancelled":
-            status: BackgroundStatus = "cancelled"
-        elif terminate_reason in ("user", "shutdown"):
-            status = "stopped"
-        elif effective_timed_out:
-            status = "timed_out"
-        else:
-            status = "finished"
-
-        info = BackgroundCommandInfo(
-            command_id=entry.command_id,
-            command=entry.command,
-            pid=entry.proc.pid,
-            status=status,
-            started_at=entry.started_at,
-            backgrounded_at=entry.backgrounded_at,
-            ended_at=ended_at,
-            foreground_wait_seconds=entry.foreground_wait_seconds,
-            hard_timeout_seconds=entry.hard_timeout_seconds,
-            exit_code=data.get("exit_code"),
-            timed_out=effective_timed_out,
-            truncated=bool(data.get("truncated", False)),
-            stdout=str(data.get("stdout", "")),
-            stderr=str(data.get("stderr", "")),
-            note=note,
-            duration_ms=duration_ms,
-            terminated_by_user=terminated_by_user,
-        )
-
-        notification: BackgroundNotification | None = None
-        with self._lock:
             self._finished.appendleft(info)
             if not suppress:
                 notification = BackgroundNotification(
@@ -545,6 +569,22 @@ class BackgroundCommandManager:
         else:
             self._notify_subscribers("terminated", info)
 
+    def start_subagent(self, run_id: str) -> None:
+        with self._lock:
+            self._subagents.add(run_id)
+
+    def finish_subagent(
+        self, run_id: str, role: str, status: str, result: dict[str, Any], *, deliver: bool
+    ) -> None:
+        with self._lock:
+            self._subagents.discard(run_id)
+            notification = SubagentNotification(run_id, role, status, result, self._next_seq())
+            if deliver:
+                self._pending_deliveries.append(notification)
+        self._wake_async_waiters()
+        if deliver:
+            self._notify_subscribers("completed", notification)
+
     # ---- inspection ----------------------------------------------------------------
 
     @property
@@ -555,7 +595,7 @@ class BackgroundCommandManager:
     @property
     def has_running(self) -> bool:
         with self._lock:
-            return bool(self._running)
+            return bool(self._running or self._subagents)
 
     def running_commands(
         self, *, include_output: bool = False
@@ -591,15 +631,15 @@ class BackgroundCommandManager:
         with self._lock:
             return bool(self._pending_deliveries)
 
-    def pending_deliveries(self) -> tuple[BackgroundNotification, ...]:
+    def pending_deliveries(self) -> tuple[BackgroundDelivery, ...]:
         with self._lock:
             return tuple(self._pending_deliveries)
 
-    def peek_next_delivery(self) -> BackgroundNotification | None:
+    def peek_next_delivery(self) -> BackgroundDelivery | None:
         with self._lock:
             return self._pending_deliveries[0] if self._pending_deliveries else None
 
-    def pop_next_delivery(self) -> BackgroundNotification | None:
+    def pop_next_delivery(self) -> BackgroundDelivery | None:
         """Pop the earliest pending notification without binding a turn token yet."""
         with self._lock:
             if not self._pending_deliveries:
@@ -607,7 +647,7 @@ class BackgroundCommandManager:
             return self._pending_deliveries.popleft()
 
     def claim_deliveries(
-        self, turn_token: object, notifications: Sequence[BackgroundNotification]
+        self, turn_token: object, notifications: Sequence[BackgroundDelivery]
     ) -> None:
         """Register already-popped notifications as in-flight for ``turn_token``."""
         if not notifications:
@@ -618,7 +658,7 @@ class BackgroundCommandManager:
 
     def take_pending_deliveries(
         self, turn_token: object
-    ) -> tuple[BackgroundNotification, ...]:
+    ) -> tuple[BackgroundDelivery, ...]:
         """Atomically move all pending notifications into ``turn_token``'s in-flight set."""
         with self._lock:
             if not self._pending_deliveries:
@@ -635,7 +675,7 @@ class BackgroundCommandManager:
 
     def requeue_deliveries(
         self, turn_token: object
-    ) -> tuple[BackgroundNotification, ...]:
+    ) -> tuple[BackgroundDelivery, ...]:
         """Restore rolled-back notifications to the front of the delivery queue."""
         with self._lock:
             rolled = self._in_flight.pop(turn_token, [])
@@ -756,16 +796,16 @@ class BackgroundCommandManager:
         cancel_event: asyncio.Event | None = None,
         timeout: float | None = None,
     ) -> bool:
-        """Wait until a pending notification exists, all commands end, or cancel/timeout.
+        """Wait for a notification, the end of all background work, or cancel/timeout.
 
         Returns ``True`` when woken by background state change (notification
-        available or no running commands left), ``False`` on cancel or timeout.
+        available or no work left), ``False`` on cancel or timeout.
         """
         loop = asyncio.get_running_loop()
         woke = asyncio.Event()
         entry = (loop, woke)
         with self._lock:
-            if self._pending_deliveries or not self._running:
+            if self._pending_deliveries or not (self._running or self._subagents):
                 return True
             self._async_waiters.append(entry)
         try:
@@ -843,16 +883,16 @@ async def run_turns_until_background_done(
         last_turn = await consume_turn(session, task, api_key)
         on_files(last_turn["files"])
         commit_turn(task, last_turn)
-        while background is not None and (
-            background.has_running or background.has_pending_deliveries
-        ):
+        while background is not None:
             if cancel_event.is_set():
                 raise SnowError(
                     "turn_cancelled",
-                    "The agent run was cancelled while waiting for background commands.",
+                    "The agent run was cancelled while waiting for background work.",
                     next_steps=("Run the task again, or submit a smaller one.",),
                     details={"files": all_files_fn()},
                 )
+            if not (background.has_running or background.has_pending_deliveries):
+                break
             notif = background.pop_next_delivery()
             if notif is not None:
                 notif_text = format_background_notification(notif)
@@ -870,6 +910,9 @@ async def run_turns_until_background_done(
     finally:
         if watched:
             loop.remove_signal_handler(signal.SIGINT)
+        close = getattr(session, "close_subagents", None)
+        if callable(close):
+            await close()
 
 
 __all__ = [
@@ -877,10 +920,13 @@ __all__ = [
     "BG_ORPHANED_HEADER_PREFIX",
     "BackgroundCommandInfo",
     "BackgroundCommandManager",
+    "BackgroundDelivery",
     "BackgroundNotification",
     "BackgroundStatus",
     "MAX_BACKGROUND_HISTORY",
     "MAX_BASH_HARD_TIMEOUT_SECONDS",
+    "SubagentNotification",
+    "background_delivery_id",
     "find_orphaned_background_commands",
     "format_background_notification",
     "format_duration_text",

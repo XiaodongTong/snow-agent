@@ -221,6 +221,20 @@ def test_request_targets_responses_with_store_false_and_flat_tools(
     assert "reasoning_effort" not in body
 
 
+def test_responses_sends_subagent_role_separately_from_task(monkeypatch):
+    fake = FakeHttp().install(monkeypatch)
+    fake.responses.append(_sse([_text("pong"), _completed()]))
+    adapter = build_adapter(OPENAI_ENTRY)
+    _stream(adapter, history=[
+        NeutralMessage("system", (TextPart("Role instruction"),)),
+        adapter.user_message("Assigned task"),
+    ])
+    assert _body(fake)["input"] == [
+        {"role": "system", "content": "Role instruction"},
+        {"role": "user", "content": "Assigned task"},
+    ]
+
+
 def test_without_a_chosen_intensity_no_reasoning_parameter_is_sent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

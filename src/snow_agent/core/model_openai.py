@@ -61,9 +61,9 @@ class OpenAIModelAdapter(ModelAdapter):
 
         out: list[dict[str, Any]] = []
         for msg in neutral:
-            if msg.role == "user":
+            if msg.role in ("system", "user"):
                 text = "".join(p.text for p in msg.parts if isinstance(p, TextPart))
-                out.append({"role": "user", "content": text})
+                out.append({"role": msg.role, "content": text})
             elif msg.role == "assistant":
                 text = "".join(p.text for p in msg.parts if isinstance(p, TextPart))
                 calls = [

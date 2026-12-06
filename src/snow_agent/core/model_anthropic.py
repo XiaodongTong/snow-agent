@@ -172,6 +172,16 @@ class AnthropicModelAdapter(ModelAdapter):
             "max_tokens": ANTHROPIC_MAX_TOKENS,
             "stream": True,
         }
+        system = [
+            part.text
+            for item in history
+            for message in normalize_neutral_message(item)
+            if message.role == "system"
+            for part in message.parts
+            if isinstance(part, TextPart)
+        ]
+        if system:
+            request_kwargs["system"] = "\n\n".join(system)
         tool_schemas = _anthropic_tools(tools)
         if tool_schemas:
             request_kwargs["tools"] = tool_schemas

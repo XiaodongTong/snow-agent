@@ -24,7 +24,11 @@ from rich.console import Console
 from rich.style import Style
 from rich.text import Text
 
-from ...core.agent_background import BackgroundNotification
+from ...core.agent_background import (
+    BackgroundDelivery,
+    SubagentNotification,
+    background_delivery_id,
+)
 from ...core.agent_goal import CheckOutcome, GoalSnapshot, ReviewVerdict
 from ...core.agent_inbox import InboxItem
 from ...core.agent_loop import (
@@ -276,18 +280,32 @@ class TranscriptWriter:
             text = text[:_REPLAY_REPLY_CHARS].rstrip() + " …"
         return text
 
-    def show_background_completed(self, notification: BackgroundNotification) -> None:
-        """Append one background-command completion row (idempotent by id)."""
-        if notification.command_id in self._printed_bg_ids:
+    def show_background_completed(self, notification: BackgroundDelivery) -> None:
+        """Append one completion row per background run."""
+        run_id = background_delivery_id(notification)
+        if run_id in self._printed_bg_ids:
             return
-        self._printed_bg_ids.add(notification.command_id)
-        if self.final_only and not is_background_failure(notification):
-            return
-        closed_rows, opened_rows = render_background_completed(
-            notification, width=self.width, style_for=self._style
-        )
+        self._printed_bg_ids.add(run_id)
+        if isinstance(notification, SubagentNotification):
+            result = notification.result
+            if self.final_only and result["ok"]:
+                return
+            closed_rows, opened_rows = render_tool_finished(
+                {"name": "Subagent", "envelope": result},
+                ok=result["ok"],
+                error_code=result.get("error", {}).get("code"),
+                duration_ms=None,
+                width=self.width,
+                style_for=self._style,
+            )
+        else:
+            if self.final_only and not is_background_failure(notification):
+                return
+            closed_rows, opened_rows = render_background_completed(
+                notification, width=self.width, style_for=self._style
+            )
         self._emit_tool_pair(
-            call_id=f"bg-done-{notification.command_id}",
+            call_id=f"bg-done-{run_id}",
             kind="tool",
             closed_rows=closed_rows,
             opened_rows=opened_rows,

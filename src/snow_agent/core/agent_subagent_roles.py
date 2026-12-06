@@ -1,0 +1,145 @@
+"""Discover and validate the role configuration for an in-process session tree."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import tempfile
+from collections.abc import Collection
+from dataclasses import dataclass
+from importlib.resources import files
+from pathlib import Path
+
+import yaml
+
+from .errors import SnowError
+
+
+@dataclass(frozen=True)
+class SubagentRole:
+    id: str
+    path: Path
+    description: str
+    model: str
+    thinking: str
+    tools: frozenset[str] | None
+    system_prompt: str
+    tag: str
+
+
+@dataclass(frozen=True)
+class SubagentRoles:
+    directory: Path
+    roles: dict[str, SubagentRole]
+    errors: dict[str, SnowError]
+
+    def get(self, role_id: str) -> SubagentRole:
+        if role_id in self.errors:
+            raise self.errors[role_id]
+        if role_id in self.roles:
+            return self.roles[role_id]
+        available = ", ".join(self.roles) or "(none)"
+        raise SnowError(
+            "subagent_role_not_found",
+            f"No role {role_id!r} in {self.directory}. Available roles: {available}.",
+        )
+
+    def schema(self) -> dict:
+        roles = "\n".join(f"- {role.id}: {role.description}" for role in self.roles.values())
+        return {
+            "type": "function",
+            "name": "Subagent",
+            "description": (
+                "Run a separate agent in this workspace. It only sees its own instructions "
+                "and the task you provide. Set background=true to continue without waiting; "
+                "you will receive a completion notification with the same run ID.\n"
+                f"Available roles:\n{roles or '(none)'}"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "role": {"type": "string", "minLength": 1, "description": "Role ID."},
+                    "task": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Self-contained task and the context needed to complete it.",
+                    },
+                    "background": {"type": "boolean", "default": False},
+                },
+                "required": ["role", "task"],
+                "additionalProperties": False,
+            },
+        }
+
+
+def load_subagent_roles(config_dir: Path, tool_names: Collection[str]) -> SubagentRoles:
+    directory = config_dir / "subagent"
+    roles: dict[str, SubagentRole] = {}
+    errors: dict[str, SnowError] = {}
+    for role_id in ("explore", "general"):
+        path = directory / role_id / "config.yaml"
+        try:
+            _seed_role(path, role_id)
+        except OSError:
+            errors[role_id] = _invalid(path, "Could not install the default role file.")
+    try:
+        directories = sorted(path for path in directory.iterdir() if path.is_dir())
+    except OSError:
+        directories = []
+    for role_dir in directories:
+        path = role_dir / "config.yaml"
+        try:
+            roles[role_dir.name] = _load_role(path, tool_names)
+        except SnowError as err:
+            errors[role_dir.name] = err
+    return SubagentRoles(directory, roles, errors)
+
+
+def _seed_role(path: Path, role_id: str) -> None:
+    if path.exists() or path.is_symlink():
+        return
+    template = files("snow_agent.core").joinpath("subagent_roles", f"{role_id}.yaml")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Publish the complete template without replacing a file written by another session.
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+            temporary = Path(file.name)
+            file.write(template.read_bytes())
+        with contextlib.suppress(FileExistsError):
+            os.link(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _invalid(path: Path, message: str) -> SnowError:
+    return SnowError("subagent_role_invalid", f"{path}: {message}")
+
+
+def _load_role(path: Path, tool_names: Collection[str]) -> SubagentRole:
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError, RecursionError) as err:
+        raise _invalid(path, "Expected a readable UTF-8 YAML role configuration.") from err
+    if not isinstance(raw, dict):
+        raise _invalid(path, "Expected a YAML mapping.")
+    strings: dict[str, str] = {}
+    for field in ("description", "model", "thinking", "system_prompt", "tag"):
+        value = raw.get(field)
+        if not isinstance(value, str) or not value.strip():
+            raise _invalid(path, f"'{field}' must be a non-empty string.")
+        strings[field] = value.strip()
+    model = strings["model"]
+    provider, _, model_name = model.partition("/")
+    if model != "default" and (not provider or not model_name):
+        raise _invalid(path, "'model' must be 'default' or 'provider/model'.")
+    tools = raw.get("tools")
+    allowed = None
+    if tools != "*":
+        if not isinstance(tools, list) or any(
+            not isinstance(name, str) or name not in tool_names for name in tools
+        ):
+            raise _invalid(path, "'tools' must be '*' or a list of known tool names.")
+        allowed = frozenset(tools)
+    return SubagentRole(id=path.parent.name, path=path, tools=allowed, **strings)

@@ -145,7 +145,7 @@ def agent_run_goal(
                 f"Workspace root {root} is not an existing directory.",
                 next_steps=("Point the agent at an existing workspace directory.",),
             )
-        tools = AgentTools(root, snow_ops=snow_ops)
+        tools = AgentTools(root, snow_ops=snow_ops, model_config_path=config.config_path)
         session = make_session(
             entry,
             tools,
@@ -216,6 +216,9 @@ def agent_run_goal(
             finally:
                 if watched:
                     loop.remove_signal_handler(signal.SIGINT)
+                close = getattr(session, "close_subagents", None)
+                if callable(close):
+                    await close()
 
         try:
             asyncio.run(_drive())

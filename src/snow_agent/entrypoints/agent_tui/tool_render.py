@@ -169,6 +169,9 @@ def _tool_target(
             label = f"{skill_name} [{layer}]" if isinstance(layer, str) and layer else skill_name
             return clip_cells(label, max_cells)
         return ""
+    if name == "Subagent":
+        role = (data or {}).get("role") or args.get("role")
+        return clip_cells(one_line(role), max_cells) if isinstance(role, str) else ""
     if name == "Snow":
         op = args.get("operation")
         if not isinstance(op, str) or not op:
@@ -337,6 +340,9 @@ def _compact_summary_spans(
         if isinstance(files, list):
             return [(f"created · {plural(len(files), 'file')}", "detail")]
         return [("created", "detail")]
+
+    if name == "Subagent":
+        return [(str(data.get("status", "ok")), "detail")]
 
     if name == "Snow":
         if isinstance(data.get("tasks"), list):

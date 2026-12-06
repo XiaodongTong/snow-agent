@@ -515,7 +515,7 @@ class GoalRunner:
             self._last_worker_ok = True
 
     async def _drain_worker_background(self) -> AsyncIterator[GoalEvent]:
-        """Wait for and deliver all background Bash commands before verification."""
+        """Wait for and deliver all background work before verification."""
         machine = self._machine
         bg = getattr(self._worker, "background", None)
         while bg is not None and (bg.has_running or bg.has_pending_deliveries):

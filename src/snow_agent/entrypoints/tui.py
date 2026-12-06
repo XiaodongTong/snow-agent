@@ -114,7 +114,9 @@ def launch(
     controller = opened.controller
     try:
         try:
-            tools = AgentTools(Path(opened.cwd), snow_ops=ServiceSnowOps())
+            tools = AgentTools(
+                Path(opened.cwd), snow_ops=ServiceSnowOps(), model_config_path=config.config_path
+            )
         except SnowError as err:
             _print_structured_error(err)
             return 1
