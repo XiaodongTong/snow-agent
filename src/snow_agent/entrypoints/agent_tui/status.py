@@ -45,7 +45,10 @@ def _with_bg_badge(
 
 
 def activity_status(chat: ChatSession, width: int, exit_prompt: str | None) -> tuple[str, str]:
-    """The active phase or idle state and its available key hints."""
+    """The activity row's text and state class, with the key hints that fit.
+
+    Idle and nothing to report is an empty text.
+    """
     if exit_prompt:
         return exit_prompt, "status-exit"
     bg_count = int(getattr(chat, "background_running_count", 0) or 0)
@@ -93,19 +96,22 @@ def activity_status(chat: ChatSession, width: int, exit_prompt: str | None) -> t
         return text, "status-paused"
     if chat.last_outcome == "failed":
         return _with_bg_badge("failed · retry or /model", bg_count, width), "status-error"
-    if bg_count > 0 and chat.last_outcome != "cancelled":
-        base = "ready"
-        text = _with_bg_badge(base, bg_count, width, cmd_hint=True)
+    # Idle has no state label: the row only reports what is still going on
+    # (background commands, pending items) or a stopped turn. Empty text
+    # hides the row.
+    stopped = chat.last_outcome == "cancelled"
+    if bg_count > 0 and not stopped:
+        text = f"⟳ {bg_count} bg"
+        if cell_len(text + " · /bg") <= width:
+            text += " · /bg"
         if pending and cell_len(text + f" · {pending}") <= width:
             text += f" · {pending}"
-        if cell_len(text + " · ? help") <= width:
-            text += " · ? help"
         return text, "status-idle"
-    text = "stopped" if chat.last_outcome == "cancelled" else "ready · ? help"
+    text = "stopped" if stopped else ""
     if bg_count > 0:
         text = _with_bg_badge(text, bg_count, width, cmd_hint=True)
     if pending:
-        text += f" · {pending}"
+        text = f"{text} · {pending}" if text else pending
     return text, "status-idle"
 
 

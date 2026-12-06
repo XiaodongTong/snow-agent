@@ -55,8 +55,10 @@ _CTRL_O = "\x0f"
 _CTRL_T = "\x14"
 _ESC = "\x1b"
 
-#: The idle activity row in a base region frame.
-_IDLE_STATUS = "ready · ? help"
+#: An idle region frame in the plain stream: the composer's lower border is
+#: followed directly by the context row, because the activity row takes no
+#: row while nothing is going on.
+_IDLE_FRAME_RE = re.compile(r"(?m)^─+\n(?=[^\n]*/workspace)")
 
 _EXIT_TAIL_SEQUENCES = (
     b"\x1b[?2004l",  # bracketed paste off
@@ -196,11 +198,18 @@ def _wait_plain(cli: PtyCli, needle: str, *, timeout: float = 30.0) -> str:
     return plain
 
 
-def _wait_plain_after(cli: PtyCli, needle: str, after: int, *, timeout: float = 15.0) -> int:
+def _wait_plain_after(
+    cli: PtyCli, needle: str | re.Pattern[str], after: int, *, timeout: float = 15.0
+) -> int:
     """First position of ``needle`` beyond ``after`` in the plain stream."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        position = _plain(cli).find(needle, after)
+        plain = _plain(cli)
+        if isinstance(needle, str):
+            position = plain.find(needle, after)
+        else:
+            found = needle.search(plain, after)
+            position = found.start() if found else -1
         if position >= 0:
             return position
         time.sleep(0.1)
@@ -255,9 +264,11 @@ def test_inline_startup_bytes_and_clean_exit(tmp_path: Path) -> None:
         plain = _plain(cli)
         banner_position = plain.find("snow-agent ")
         model_position = plain.find("e2e-chat-model", banner_position)
-        help_position = plain.find("/ commands · ? help", model_position)
-        frame_position = plain.find(_IDLE_STATUS, help_position)
-        assert 0 <= banner_position < model_position < help_position < frame_position
+        frame = _IDLE_FRAME_RE.search(plain, model_position)
+        assert 0 <= banner_position < model_position and frame is not None
+        frame_position = frame.start()
+        # neither the banner nor the activity row advertises commands or help
+        assert "/ commands" not in plain and "? help" not in plain
         assert "e2e/" not in plain  # the banner names the model, not its provider
         assert str(workspace.resolve()) not in plain[:frame_position]
         assert "/workspace" in plain[frame_position:]
@@ -276,9 +287,10 @@ def test_inline_streamed_turn_order_tool_call_and_files_note(tmp_path: Path) -> 
 
     After the banner the stream must show, in order: the user block, the
     one-line thinking summary, the tool row, the answer with its fenced code block and
-    the created-files note; a region frame with state ``ready`` renders after
-    the last answer line. The Write tool call really creates the file, and
-    the double Ctrl+C path exits cleanly with the same byte tail as /exit.
+    the created-files note; an idle region frame without an activity row
+    renders after the last answer line. The Write tool call really creates
+    the file, and the double Ctrl+C path exits cleanly with the same byte
+    tail as /exit.
     """
     endpoints = ScriptedTurnEndpoints()
     config_dir = tmp_path / "config"
@@ -286,7 +298,7 @@ def test_inline_streamed_turn_order_tool_call_and_files_note(tmp_path: Path) -> 
     workspace.mkdir()
     cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
     try:
-        cli.wait_for("ready")
+        cli.wait_for("/workspace")
         banner_position = _plain(cli).find("snow-agent ")
         _submit(cli, _TURN_MESSAGE)
         _wait_chat_requests(endpoints, 2)
@@ -299,9 +311,9 @@ def test_inline_streamed_turn_order_tool_call_and_files_note(tmp_path: Path) -> 
             assert position > previous, f"{marker!r} printed out of order (before the prior line)"
             positions.append(position)
             previous = position
-        # a region frame with state ready re-renders below the final answer
-        ready_position = _wait_plain_after(cli, "ready", positions[-1])
-        assert ready_position > positions[-1]
+        # an idle region frame (no activity row) re-renders below the final answer
+        idle_position = _wait_plain_after(cli, _IDLE_FRAME_RE, positions[-1])
+        assert idle_position > positions[-1]
 
         assert (workspace / "answer.md").is_file()
         assert (workspace / "answer.md").read_text(encoding="utf-8") == (
@@ -338,7 +350,7 @@ def test_inline_view_switches_screen_reset_and_model_popup(tmp_path: Path) -> No
     workspace.mkdir()
     cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
     try:
-        cli.wait_for("ready")
+        cli.wait_for("/workspace")
 
         # ctrl+o: the badge shows up in the next region frame
         idle = len(_plain(cli))
@@ -350,7 +362,7 @@ def test_inline_view_switches_screen_reset_and_model_popup(tmp_path: Path) -> No
         _wait_plain_after(cli, _FINAL_ONLY_BADGE, idle)
         idle = len(_plain(cli))
         _press(cli, _CTRL_T)
-        _wait_plain_after(cli, "? help", idle)  # the rest of the activity row
+        _wait_plain_after(cli, "/workspace", idle)  # the context row rendered again
         later = _plain(cli)[idle:]
         assert _FINAL_ONLY_BADGE not in later, "final-only stayed on after ctrl+t"
         assert _TOOL_DETAIL_BADGE in later, "ctrl+t must leave tool detail on"
@@ -362,7 +374,7 @@ def test_inline_view_switches_screen_reset_and_model_popup(tmp_path: Path) -> No
         settled = len(_plain(cli))
         _submit(cli, "/clear")
         banner_position = _wait_plain_after(cli, _BANNER_TITLE, settled)
-        _wait_plain_after(cli, _IDLE_STATUS, banner_position)
+        _wait_plain_after(cli, _IDLE_FRAME_RE, banner_position)
         assert "model context reset" not in _plain(cli)[settled:]
         assert _WHOLE_SCREEN_SCROLL in cli.raw_output().replace(b"\r", b"")
         assert _plain(cli).count(_BANNER_TITLE) == 2
@@ -385,7 +397,7 @@ def test_inline_view_switches_screen_reset_and_model_popup(tmp_path: Path) -> No
         # further picker frame follows
         _press(cli, _ESC)
         settled = _plain(cli).rfind(_MODEL_PICKER_TITLE)
-        _wait_plain_after(cli, "? help", settled)
+        _wait_plain_after(cli, _IDLE_FRAME_RE, settled)
         time.sleep(1.0)
         count_after_escape = _plain(cli).count(_MODEL_PICKER_TITLE)
         time.sleep(1.0)
@@ -430,7 +442,7 @@ providers:
     )
     cli = PtyCli(["agent", "chat"], env=env, cwd=workspace)
     try:
-        cli.wait_for("ready")
+        cli.wait_for("/workspace")
         assert _plain(cli).count(_BANNER_TITLE) == 1
 
         _submit(cli, "/model")
@@ -475,7 +487,7 @@ def test_pty_master_close_exits_inline_chat_when_idle(tmp_path: Path) -> None:
     workspace.mkdir()
     cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
     try:
-        cli.wait_for("ready")
+        cli.wait_for("/workspace")
         assert cli.proc.poll() is None
     finally:
         cli.close_master()
@@ -496,7 +508,7 @@ def test_pty_master_close_exits_inline_chat_mid_turn(tmp_path: Path) -> None:
     workspace.mkdir()
     cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
     try:
-        cli.wait_for("ready")
+        cli.wait_for("/workspace")
         _submit(cli, "slow hello")
         _wait_chat_requests(endpoints, 1)
         cli.wait_for("thinking")
@@ -611,7 +623,7 @@ def test_tmux_scrollback_shares_terminal_history(tmp_path: Path) -> None:
         )
         _tmux_type(f"cd {workspace} && {launch}", pause=0.5)
         _tmux_key("Enter", pause=1.0)
-        _tmux_wait_pane("ready")
+        _tmux_wait_pane("/workspace")
 
         # the dummy shell lines are still above the banner in the pane buffer
         full = _tmux_capture(history=500)
@@ -641,12 +653,12 @@ def test_tmux_scrollback_shares_terminal_history(tmp_path: Path) -> None:
         for needle in _DUMMY_NEEDLES:
             assert needle in full, f"{needle!r} fell out of the terminal buffer entirely"
 
-        # the live region occupies the last rows: input, status, context row
+        # the live region occupies the last rows: input and context row; the
+        # idle turn left no activity row
         lines = _visible_lines(visible)
         assert "e2e-chat-model" in lines[-1] and "/workspace" in lines[-1], lines[-5:]
-        assert lines[-2].strip() == _IDLE_STATUS, lines[-5:]
-        assert lines[-3].startswith("─") and lines[-5].startswith("─"), lines[-5:]
-        assert "❯ Message Snow" in lines[-4], lines[-5:]
+        assert lines[-2].startswith("─") and lines[-4].startswith("─"), lines[-5:]
+        assert "❯ Message Snow" in lines[-3], lines[-5:]
 
         # /new answers the row query: only the rows above the live region
         # scroll into the scrollback - each transcript row once, no live row
@@ -663,10 +675,12 @@ def test_tmux_scrollback_shares_terminal_history(tmp_path: Path) -> None:
             time.sleep(0.2)
         lines = _visible_lines(visible)
         assert lines[0].startswith("snow-agent "), f"the banner is not at the top:\n{visible}"
+        # the banner is the title and the model line: no command or help entry,
+        # so the kept-session note follows the model directly
         assert lines[1].strip() == "e2e-chat-model"
-        assert lines[2].strip() == "/ commands · ? help"
+        assert lines[2].startswith("previous session "), lines[:3]
         assert not any("snow turn" in line for line in lines), "old turns stayed on screen"
-        assert lines[-2].strip() == _IDLE_STATUS and "e2e-chat-model" in lines[-1]
+        assert lines[-2].startswith("─") and "e2e-chat-model" in lines[-1]
 
         full = _tmux_capture(history=4000)
         rows = full.splitlines()
@@ -674,8 +688,7 @@ def test_tmux_scrollback_shares_terminal_history(tmp_path: Path) -> None:
             f"echo: snow turn {number} please (done)" for number in range(1, _TURN_COUNT + 1)
         ):
             assert full.count(needle) == 1, f"{needle!r} is on the terminal twice"
-        for live in (_IDLE_STATUS, "❯ Message Snow"):
-            assert full.count(live) == 1, f"live row {live!r} reached the scrollback"
+        assert full.count("❯ Message Snow") == 1, "the input row reached the scrollback"
         assert sum("/workspace" in row and "e2e-chat-model" in row for row in rows) == 1, (
             "the context row reached the scrollback"
         )
@@ -691,7 +704,7 @@ def test_tmux_scrollback_shares_terminal_history(tmp_path: Path) -> None:
         _tmux_wait_pane(_PROMPT, timeout=15)
         visible = _tmux_capture()
         full = _tmux_capture(history=2000)
-        assert "ready" not in visible, "the live region survived the exit"
+        assert "❯ Message Snow" not in visible, "the live region survived the exit"
         last_reply_position = full.rfind(f"echo: snow turn {_TURN_COUNT} please (done)")
         prompt_position = full.rfind(_PROMPT)
         assert 0 < last_reply_position < prompt_position, (
@@ -773,7 +786,7 @@ def test_tmux_turn_taller_than_the_terminal_lands_once_and_the_chat_goes_on(tmp_
         )
         _tmux_type(f"cd {workspace} && {launch}", pause=0.5)
         _tmux_key("Enter", pause=1.0)
-        _tmux_wait_pane("ready")
+        _tmux_wait_pane("/workspace")
 
         for turn in (1, 2):
             _tmux_type("a long answer please")
@@ -793,9 +806,10 @@ def test_tmux_turn_taller_than_the_terminal_lands_once_and_the_chat_goes_on(tmp_
             assert positions == sorted(positions), "the answer lines are out of order"
             assert full.find("❯ a long answer please") < positions[0]
 
-            # the turn ended and the live region still owns the last rows
+            # the turn ended (no activity row: the composer's border sits right
+            # above the context row) and the live region still owns the last rows
             visible = _visible_lines(_tmux_capture())
-            assert visible[-2].strip().startswith("ready"), f"turn {turn} never ended"
+            assert visible[-2].startswith("─"), f"turn {turn} never ended"
             assert "e2e-chat-model" in visible[-1], visible[-5:]
 
         _tmux_type("/exit")
@@ -822,10 +836,10 @@ def test_inline_ctrl_o_opens_the_rows_a_turn_left_on_the_page(tmp_path: Path) ->
     workspace.mkdir()
     cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
     try:
-        cli.wait_for("ready")
+        cli.wait_for("/workspace")
         _submit(cli, _TURN_MESSAGE)
         files_at = _wait_plain(cli, "files: answer.md").find("files: answer.md")
-        _wait_plain_after(cli, "ready", files_at)  # the turn ended
+        _wait_plain_after(cli, _IDLE_FRAME_RE, files_at)  # the turn ended
         assert "▾ thinking" not in _plain(cli)  # never rendered opened
 
         settled = len(_plain(cli))
@@ -841,7 +855,7 @@ def test_inline_ctrl_o_opens_the_rows_a_turn_left_on_the_page(tmp_path: Path) ->
 
         settled = len(_plain(cli))
         _press(cli, _CTRL_O)
-        _wait_plain_after(cli, "? help", settled)  # the rest of the activity row
+        _wait_plain_after(cli, "/workspace", settled)  # the context row rendered again
         later = _plain(cli)[settled:]
         assert "▾ thinking" not in later and "│ 1 + created by the inline e2e turn" not in later
         assert _TOOL_DETAIL_BADGE not in later

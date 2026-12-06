@@ -41,8 +41,9 @@ from snow_agent.core.agent_loop import (
 from snow_agent.core.agent_tools import FileChange
 from snow_agent.entrypoints.agent_tui.status import SPINNER_FRAMES
 
-#: Rows the page may fill on the 24-row test terminal: all but composer (three
-#: rows), activity and context.
+#: Rows the page may fill on the 24-row test terminal while a turn runs: all
+#: but composer (three rows), activity and context. Idle takes no activity
+#: row and leaves one more to the page: ask ``app._page_budget()`` there.
 _PAGE_ROWS = 24 - 5
 
 
@@ -343,6 +344,79 @@ def test_page_gives_up_its_oldest_rows_when_the_draft_grows(tmp_path: Path) -> N
     asyncio.run(scenario())
 
 
+def test_activity_row_takes_its_row_back_from_the_page_when_it_has_something_to_say(
+    tmp_path: Path,
+) -> None:
+    """Idle has no activity row; whatever shows it takes its row from the page.
+
+    Output that arrives while idle may fill the row the activity row leaves
+    free. The exit prompt or a running turn shows the row again and the page
+    hands its oldest blocks to the scrollback at once, each once, so the live
+    region still fits the terminal; the row is gone again once it has nothing
+    to say.
+    """
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(first, [])
+    app = make_app(tmp_path, {first.id: session}, first, second)
+    release = asyncio.Event()
+    rows = [f"Note {number} line." for number in range(30)]
+
+    async def scripted_turn(_draft: str, _api_key: str) -> Any:
+        yield TextDelta("Working on it.\n")
+        await release.wait()
+        yield TurnFinished("Working on it.\n", ())
+
+    session.run_turn = scripted_turn
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app._writer.visual_thinking = True
+            status = app.query_one("#status", Static)
+            assert status.display is False
+            assert app._page_budget() == _PAGE_ROWS + 1
+            # idle output fills the page, the freed row included
+            app._writer.begin_turn("earlier")
+            for row in rows:
+                await app._writer.show_event(TextDelta(row + "\n\n"))
+            await pilot.pause()
+            tail = app.query_one("#turn-tail")
+            assert tail.size.height == tail._lines == _PAGE_ROWS + 1
+            _refuse_reprints(tail)
+            before = transcript_lines(app)
+
+            # the exit prompt takes the row first: the page gives it up at
+            # once, before the taller live region is repainted
+            app._exit_window_open = True
+            app._update_status()
+            assert status.display is True
+            assert tail._lines <= app._page_budget() == _PAGE_ROWS
+            await pilot.pause()
+            assert tail.size.height == tail._lines
+            assert app.screen.region.height <= 24
+            gone = sum(line in rows for line in before)
+            moved = [line for line in transcript_lines(app)[len(before) :] if line in rows]
+            assert moved == rows[gone : gone + len(moved)] and len(moved) > 0
+            app._exit_window_open = False
+            app._update_status()
+            await pilot.pause()
+            assert status.display is False
+
+            # a running turn shows the row again; the end of the turn hides it
+            app.query_one("#input", TextArea).text = "go on"
+            await pilot.press("enter")
+            await wait_until(lambda: app.turn_running and status.display, pilot)
+            await pilot.pause()
+            assert app.screen.region.height <= 24
+
+            release.set()
+            await wait_until(lambda: not app.turn_running, pilot)
+            await pilot.pause()
+            assert status.display is False
+
+    asyncio.run(scenario())
+
+
 def test_live_activity_and_previews_stay_with_the_composer(tmp_path: Path) -> None:
     first, second = make_entries(tmp_path)
     session = FakeTuiSession(first, [])
@@ -415,7 +489,7 @@ def test_live_activity_and_previews_stay_with_the_composer(tmp_path: Path) -> No
             box.text = ""
             finish.set()
             await wait_until(lambda: not app.turn_running, pilot)
-            assert str(status.content) == "ready · ? help"
+            assert str(status.content) == "" and status.display is False
             assert app._activity_timer is None
 
     asyncio.run(scenario())
@@ -471,12 +545,13 @@ def test_page_on_screen_is_the_page_held_within_one_pass(tmp_path: Path) -> None
             await _submit(app, pilot, "explain")
             app._writer.visual_thinking = True
             tail = app._turn_tail
+            budget = app._page_budget()  # idle: no activity row
             laid_out: list[int] = []
             print_chunk = tail._printer
 
             def printer(chunk: str) -> None:
                 laid_out.append(tail.size.height)
-                assert tail.size.height == tail._lines <= _PAGE_ROWS
+                assert tail.size.height == tail._lines <= budget
                 print_chunk(chunk)
 
             tail._printer = printer
@@ -490,7 +565,7 @@ def test_page_on_screen_is_the_page_held_within_one_pass(tmp_path: Path) -> None
             assert moved == rows[: len(moved)]
             # each row left exactly once, each print against the laid-out page
             assert len(laid_out) == len(moved) + 1 > 1  # the user row left first
-            assert tail.size.height == tail._lines == _PAGE_ROWS - 1
+            assert tail.size.height == tail._lines == budget
             assert page_blocks(app) == [f"\n{row}" for row in rows[len(moved) :]]
 
     asyncio.run(scenario())
@@ -585,7 +660,7 @@ def test_streamed_turn_moves_oldest_blocks_into_scrollback_once(tmp_path: Path) 
                 await pilot.pause()
                 moved = [line for line in transcript_lines(app) if line in rows]
                 assert moved == rows[: len(moved)]
-                assert app.query_one("#turn-tail").size.height <= _PAGE_ROWS
+                assert app.query_one("#turn-tail").size.height <= app._page_budget()
             await app._writer.show_event(TurnFinished("", ()))
             assert 0 < len([line for line in transcript_lines(app) if line in rows]) < len(rows)
 
