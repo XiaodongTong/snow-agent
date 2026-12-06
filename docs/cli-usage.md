@@ -549,7 +549,7 @@ snow-agent agent sessions delete s-9a1b2c3d4e5f6071
 - 同名 skill 按「项目级 > 全局 > 内置」覆盖，只保留生效条目及其来源。frontmatter 缺失、YAML 损坏、`SKILL.md` 不可读或超过 256 KiB、断链或循环链接的目录被单独跳过并记录 `agent_skill_scan` 诊断，不影响其他 skill 与会话启动。
 - 模型没有 skill 专用工具。会话建立时把摘要清单（名称、来源、`SKILL.md` 路径与描述）注入每轮请求头部；请求匹配某个 skill 的描述或用户点名时，模型用 `Read` 读取其 `SKILL.md` 与配套文件后按指引执行。
 - 直接调用：`/{skill-name} [参数]` 由 Snow 解析 skill 名，把该 skill 的正文、`SKILL.md` 所在目录和命令后的文本一并作为当次任务交给模型。`agent chat` 在 `/` 候选里列出每个生效的 `/{skill-name}` 及其来源（见「agent chat」）；运行中提交的调用按 Queue 通道排在当前轮次之后。`agent run --task` 以已发现的 `/<skill-name>` 开头时同样直接加载。与系统命令同名的 skill 不进入候选（系统命令保留名称与行为），仍可由模型按描述加载。
-- 内置 skill 随包交付三个：`snow`（单一事实源为[安装模板](../src/snow_agent/skills/snow/SKILL.md)，运行时动态渲染当前委派目标清单与工作流约束，与 `snow-agent skill` 安装到外部 Agent 的版本不漂移；指导通过 `snow` / `snow-agent` CLI 的逐级 `--help`、`--json` 与真实任务 ID 委派和管理任务）、`skill-creator`（指导用文件工具创建或更新 skill：按实际任务确定触发范围与简短描述，写入带 `name`、`description` 的 `SKILL.md`，按需补充脚本或参考资料，落盘后读回核对；含 `references/skill-format.md`）、`plan-drafting`（指导起草自包含的委派方案文档）。
+- 内置 skill 随包交付三个：`snow`（单一事实源为[安装模板](../src/snow_agent/skills/snow/SKILL.md)，运行时动态渲染当前委派目标清单与工作流约束，与 `snow-agent skill` 安装到外部 Agent 的版本不漂移；指导通过 `snow` / `snow-agent` CLI 的逐级 `--help`、`--json` 与真实任务 ID 委派和管理任务；**子 Agent 会话继承主会话范围并屏蔽内置 `snow`**，不出现在其摘要、名称查找、`/snow` 解析及普通 `Read`（含符号链接）中，独立的项目级或全局同名 `snow` 照常可用）、`skill-creator`（指导用文件工具创建或更新 skill：按实际任务确定触发范围与简短描述，写入带 `name`、`description` 的 `SKILL.md`，按需补充脚本或参考资料，落盘后读回核对；含 `references/skill-format.md`）、`plan-drafting`（指导起草自包含的委派方案文档）。
 
 ### 会话内子 Agent（Subagent）
 
@@ -568,7 +568,8 @@ tag: blue
 
 - `description` 随角色 ID 出现在父模型的工具说明中，`system_prompt` 作为子会话的系统指令，`tag` 保留颜色元数据。无效角色在调用时返回包含配置路径的工具错误，其他角色照常使用。
 - `model` 可写 `default` 或 `models.yaml` 中的 `供应商/模型`。两个 `default` 分别继承直接父会话启动时的模型和实际思考档位，包含父会话未设显式档位的情况。也可把 `thinking` 设为目标模型支持的档位，例如 `high`、`"on"` 或 `"4096"`。档位不兼容时工具会列出目标模型支持的值。
-- `tools` 同时限制子模型能看到和能执行的工具。`explore` 的默认清单禁用 `Edit` 和 `Write`，保留 `Bash` 的常规执行权限。角色文件的 `tools` 列出 `Skill`、`SkillCreate`、`Snow` 时角色照常加载，这三个名字不授予工具。`general` 的 `"*"` 包含全部内置工具。根会话深度为 0，最多嵌套两层，每棵树同时运行的同步和后台子 Agent 合计最多 4 个。达到限制的调用会直接返回工具错误。
+- `tools` 同时限制子模型能看到和能执行的工具。仅主 Agent 根会话拥有 `Subagent` 工具；所有子会话均不可见且不可执行 `Subagent`（不能再派生子会话），每棵树同时运行的同步和后台子 Agent 合计最多 4 个。`explore` 默认清单为 `[Glob, Grep, Read, WebFetch, WebSearch, Bash]`（禁止 `Edit` 和 `Write`，保留 `Bash` 的常规执行权限；存量 `explore` 配置列出超范围工具时只取有效项）；`general` 的 `"*"` 展开为全部工作工具 `[Glob, Grep, Read, WebFetch, WebSearch, Bash, Write, Edit]`；自定义角色按各自 `tools` 配置（`"*"` 或显式子集）确定工作范围并同样受子会话委派限制。角色文件的 `tools` 列出 `Subagent`、`Skill`、`SkillCreate`、`Snow` 时角色照常加载且这四个名字不授予工具，未知工具名仍报 `subagent_role_invalid`。达到并发限制的调用会直接返回工具错误。
+- 子会话继承主会话的 skill 范围并统一屏蔽内置 `snow`（包括摘要清单、名称查找、`/{skill-name}` 解析和普通 `Read` 及其符号链接目标），其余有效项目级、全局和内置 skill 以及独立的项目级/全局同名 `snow` 照常可用。
 - 同步调用等待子任务及其后台工作收敛，返回角色、运行 ID、终态和答复或错误。后台调用先返回 `started`，随后以相同运行 ID 交付最终结果。结果使用普通工具和后台通知呈现，按既有工具结果上限裁剪。子会话历史和运行记录保存在内存中，交付到父轮的结果随父轮保存。
 - 运行中的父轮在安全步进点接收通知，空闲时按到达顺序处理子 Agent 结果、Bash 结果和 Queue，Steer 保持优先级。随失败或取消轮次回滚的通知会在同一活跃会话恢复后重交付。按 ctrl+c 会级联取消全部在途子 Agent 和后代，包括之前轮次启动的后台子 Agent。退出或切换会话会等待清理并丢弃旧会话尚待交付的结果。
 

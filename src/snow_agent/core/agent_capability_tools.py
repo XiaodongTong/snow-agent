@@ -20,11 +20,15 @@ interrupt like Bash: stopping the turn cuts their network calls short.
 
 from __future__ import annotations
 
+import os
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
 from .agent_skills import (
+    SUBAGENT_EXCLUDED_SKILLS,
     SkillCatalog,
+    SkillExclusion,
     SkillInvocation,
     discover_skills,
     session_primer,
@@ -38,6 +42,27 @@ from .config import resolve_config_dir
 
 def _error(code: str, message: str) -> dict[str, Any]:
     return {"ok": False, "error": {"code": code, "message": message}}
+
+
+def _same_target(first: Path, second: Path) -> bool:
+    if first == second:
+        return True
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
+def _merge_exclusions(*groups: Collection[SkillExclusion]) -> tuple[SkillExclusion, ...]:
+    merged: list[SkillExclusion] = []
+    seen: set[tuple[str, str | None]] = set()
+    for group in groups:
+        for rule in group:
+            key = (rule.name.strip().lower(), rule.source)
+            if key not in seen:
+                seen.add(key)
+                merged.append(SkillExclusion(name=rule.name.strip(), source=rule.source))
+    return tuple(merged)
 
 
 class AgentTools:
@@ -56,11 +81,13 @@ class AgentTools:
         config_dir: Path | None = None,
         model_config_path: Path | None = None,
         allowed: frozenset[str] | None = None,
+        excluded_skills: Collection[SkillExclusion] = (),
     ) -> None:
         self._config_dir = resolve_config_dir(config_dir)
         self.model_config_path = model_config_path
         self._allowed = allowed
-        self._workspace = WorkspaceTools(root)
+        self._excluded_skills = _merge_exclusions(excluded_skills)
+        self._workspace = WorkspaceTools(root, read_guard=self._check_read_allowed)
         self._web = WebTools()
 
     @property
@@ -88,17 +115,40 @@ class AgentTools:
         """Schemas of the synchronous tools allowed in this session."""
         return [schema for schema in self._base_schemas() if self.allows(schema["name"])]
 
-    def load_subagent_roles(self) -> SubagentRoles:
-        names = {schema["name"] for schema in self._base_schemas()}
-        return load_subagent_roles(self._config_dir, names | {"Subagent"})
+    def _worker_tool_names(self) -> frozenset[str]:
+        return frozenset(schema["name"] for schema in self._base_schemas())
 
-    def for_subagent(self, allowed: frozenset[str] | None) -> AgentTools:
+    def load_subagent_roles(self) -> SubagentRoles:
+        return load_subagent_roles(self._config_dir, self._worker_tool_names())
+
+    def for_subagent(
+        self,
+        allowed: frozenset[str] | None,
+        *,
+        excluded_skills: Collection[SkillExclusion] = (),
+    ) -> AgentTools:
+        worker_names = self._worker_tool_names()
+        effective = worker_names if allowed is None else (frozenset(allowed) & worker_names)
         return AgentTools(
             self.root,
             config_dir=self._config_dir,
             model_config_path=self.model_config_path,
-            allowed=allowed,
+            allowed=effective,
+            excluded_skills=_merge_exclusions(
+                self._excluded_skills, SUBAGENT_EXCLUDED_SKILLS, excluded_skills
+            ),
         )
+
+    def _check_read_allowed(self, target: Path) -> tuple[str, str] | None:
+        if not self._excluded_skills:
+            return None
+        for entry in self.list_skills().excluded:
+            if _same_target(target, entry.target):
+                return (
+                    "skill_not_allowed",
+                    f"Skill {entry.name!r} ({entry.source}) is not available in this session.",
+                )
+        return None
 
     def execute(self, name: str, params: dict) -> dict:
         """Dispatch one tool call to its tool set; always returns a result envelope."""
@@ -140,7 +190,7 @@ class AgentTools:
 
     def list_skills(self) -> SkillCatalog:
         """Fresh discovery pass: skills change on disk while a session runs."""
-        return discover_skills(self.root, self._config_dir)
+        return discover_skills(self.root, self._config_dir, exclude=self._excluded_skills)
 
     def resolve_skill(self, text: str) -> SkillInvocation | None:
         """Resolve an explicit ``/{skill-name} [ARGS]`` draft.

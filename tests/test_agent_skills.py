@@ -51,7 +51,7 @@ VALID_FRONTMATTER = (
 )
 
 BUILTIN_NAMES = ("plan-drafting", "skill-creator", "snow")
-RETIRED_TOOLS = ("Skill", "SkillCreate", "Snow")
+RETIRED_TOOLS = ("Subagent", "Skill", "SkillCreate", "Snow")
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -599,7 +599,7 @@ def test_agent_run_seeds_the_primer_and_resolves_skill_tasks(
 def test_role_files_may_list_retired_tools(catalog_env) -> None:
     roles_dir = catalog_env["config_dir"] / "subagent"
     for name, tool_list in (
-        ("legacy", ["Read", "Skill", "Snow", "SkillCreate"]),
+        ("legacy", ["Read", "Subagent", "Skill", "Snow", "SkillCreate"]),
         ("typo", ["Read", "Oops"]),
     ):
         path = roles_dir / name / "config.yaml"
