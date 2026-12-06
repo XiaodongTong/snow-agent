@@ -115,6 +115,36 @@ def activity_status(chat: ChatSession, width: int, exit_prompt: str | None) -> t
     return text, "status-idle"
 
 
+def fast_branch(workspace: Path) -> str:
+    """Read a named HEAD directly from ``.git/HEAD`` without spawning git."""
+    try:
+        current = workspace.resolve()
+    except OSError:
+        return ""
+    for directory in (current, *current.parents):
+        dot_git = directory / ".git"
+        try:
+            if dot_git.is_dir():
+                head_path = dot_git / "HEAD"
+            elif dot_git.is_file():
+                pointer = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+                if not pointer.startswith("gitdir:"):
+                    return ""
+                git_dir = Path(pointer.removeprefix("gitdir:").strip())
+                if not git_dir.is_absolute():
+                    git_dir = (directory / git_dir).resolve()
+                head_path = git_dir / "HEAD"
+            else:
+                continue
+            head = head_path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return ""
+        if head.startswith("ref: refs/heads/"):
+            return head.removeprefix("ref: refs/heads/")
+        return ""
+    return ""
+
+
 def current_branch(workspace: Path) -> str:
     """Read a named HEAD from a worktree, including an unborn branch."""
     try:
@@ -145,7 +175,7 @@ def workspace_path_label(workspace: Path) -> str:
     return Text(" ".join(path.splitlines())).plain.replace("\t", " ")
 
 
-def _workspace_label(path: str, branch: str, width: int) -> str:
+def _workspace_label(path: str, branch: str, width: int) -> Text:
     # Keep the named branch whole when possible. Long branch names still
     # leave space for the last directory, and shorten from the left too.
     path_minimum = min(cell_len(path.rsplit("/", 1)[-1]) or 1, max(1, width // 2))
@@ -158,7 +188,10 @@ def _workspace_label(path: str, branch: str, width: int) -> str:
         path = "~/" + clip_cells(path[2:], path_width - 2, from_left=True)
     else:
         path = clip_cells(path, path_width, from_left=True)
-    return path + suffix
+    out = Text(path, style=SNOW_COLORS["note"])
+    if suffix:
+        out.append(suffix, style=SNOW_COLORS["detail"])
+    return out
 
 
 def status_metadata(
@@ -170,7 +203,7 @@ def status_metadata(
     thinking: str,
     views: tuple[str, ...],
     usage: ContextUsageSnapshot | None,
-) -> tuple[str, Text]:
+) -> tuple[Text, Text]:
     """Allocate one row between the workspace and the model, view and usage badges.
 
     ``model`` and ``thinking`` form one label (``<model> · <intensity>``). When
@@ -220,10 +253,7 @@ def status_metadata(
         details.truncate(metadata_width, overflow="ellipsis")
         return _workspace_label(path, branch, width - details.cell_len - gap), details
 
-    right = Text(
-        _model_text(model, thinking, metadata_width - details_width),
-        style=SNOW_COLORS["tool"],
-    )
+    right = _model_rich(model, thinking, metadata_width - details_width)
     if details:
         right.append(separator, style=SNOW_COLORS["divider"])
         right.append_text(details)
@@ -236,3 +266,16 @@ def _model_text(model: str, thinking: str, cells: int) -> str:
     if cells - cell_len(suffix) < 2:
         return clip_cells(model + suffix, cells)
     return clip_cells(model, cells - cell_len(suffix)) + suffix
+
+
+def _model_rich(model: str, thinking: str, cells: int) -> Text:
+    """Styled ``<model> · <intensity>`` fitting ``cells`` columns."""
+    if not thinking:
+        return Text(clip_cells(model, cells), style=SNOW_COLORS["tool"])
+    suffix = f"{SEPARATOR}{thinking}"
+    if cells - cell_len(suffix) < 2:
+        return Text(clip_cells(model + suffix, cells), style=SNOW_COLORS["tool"])
+    out = Text(clip_cells(model, cells - cell_len(suffix)), style=SNOW_COLORS["tool"])
+    out.append(SEPARATOR, style=SNOW_COLORS["divider"])
+    out.append(thinking, style=SNOW_COLORS["accent"])
+    return out

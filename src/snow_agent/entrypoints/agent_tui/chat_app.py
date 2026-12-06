@@ -76,6 +76,7 @@ from .status import (
     activity_prefix,
     activity_status,
     current_branch,
+    fast_branch,
     status_metadata,
     workspace_path_label,
 )
@@ -137,7 +138,7 @@ class AgentTuiApp(App[None]):
         height: auto;
         background: transparent;
         border-left: solid $border-blurred;
-        padding-right: 1;
+        padding: 0 1;
         display: none;
     }
     #composer {
@@ -151,6 +152,7 @@ class AgentTuiApp(App[None]):
         width: 2;
         height: 1;
         color: $accent;
+        text-style: bold;
     }
     #input {
         width: 1fr;
@@ -245,7 +247,7 @@ class AgentTuiApp(App[None]):
             resolved_root if isinstance(resolved_root, Path) else Path(workspace).resolve()
         )
         self._workspace_path_label = workspace_path_label(self._workspace)
-        self._branch = ""
+        self._branch = fast_branch(self._workspace)
         self._config_path = Path(config_path) if config_path is not None else _default_models_path()
         self._persistence = persistence
         self._initial_turns = tuple(initial_turns)
@@ -440,7 +442,12 @@ class AgentTuiApp(App[None]):
         holding = self._writer.visual_thinking
         self._writer.visual_thinking = False
         try:
-            self._writer.banner(f"snow-agent {__version__}", self.header_text())
+            self._writer.banner(
+                f"snow-agent {__version__}",
+                self.header_text(),
+                workspace=self._workspace_path_label,
+                branch=self._branch,
+            )
             for note in notes:
                 self._writer.post_line(note, "note")
         finally:
