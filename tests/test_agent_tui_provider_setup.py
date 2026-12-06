@@ -641,6 +641,7 @@ def test_setup_wizard_and_model_picker_tolerate_corrupted_catalog(
         tools=WorkspaceTools(tmp_path),
         workspace=tmp_path,
         session_factory=lambda entry, tools, thinking=None: session,
+        config_path=config_path,
     )
 
     async def run_chat() -> None:

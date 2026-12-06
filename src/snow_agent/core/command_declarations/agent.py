@@ -310,7 +310,8 @@ AGENT_CHAT = _leaf(
         _value(
             "--model",
             "ID",
-            "Model configuration id to start with (default: default_model or the first entry).",
+            "Model configuration id to start with (default: default_model or the first entry)."
+            " A new session on that default also restores default_thinking when the model still offers it.",
         ),
         _value(
             "--cwd",
@@ -504,7 +505,8 @@ AGENT_RUN = _leaf(
         _value(
             "--model",
             "ID",
-            "Model configuration id to run (default: default_model or the first entry).",
+            "Model configuration id to run (default: default_model or the first entry)."
+            " A new session on that default also restores default_thinking when the model still offers it.",
         ),
         _value(
             "--cwd",
