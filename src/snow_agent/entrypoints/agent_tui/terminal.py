@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import selectors
+import signal
 import sys
 from collections import deque
 from codecs import getincrementaldecoder
@@ -24,6 +26,7 @@ from textual.keys import KEY_NAME_REPLACEMENTS, Keys, _character_to_key
 #: enabling REPORT_ALL_KEYS which interferes with terminal IME composition.
 _KITTY_PUSH_RE = re.compile(r"^\x1b\[>\d+u$")
 _KITTY_DISAMBIGUATE_SEQ = "\x1b[>1u"
+_RESIZE_DEBOUNCE_SECONDS = 0.03
 
 
 def _filter_ime_burst_events(batch: list[Any]) -> list[Any]:
@@ -252,6 +255,9 @@ def _run_eof_aware_input_thread(driver: Any, *, track_cursor_origin: bool = Fals
         if track_cursor_origin and isinstance(event, events.CursorPosition):
             driver.cursor_origin = (event.x, event.y)
             driver.cursor_reports.append(driver.cursor_origin)
+            notify = getattr(driver, "_notify_cursor_report", None)
+            if callable(notify):
+                notify(driver.cursor_origin)
         else:
             driver.process_message(event)
 
@@ -337,6 +343,98 @@ class EofAwareLinuxInlineDriver(_DeadTerminalQuiet, LinuxInlineDriver):
         self._file = sys.__stdout__
         #: The latest cursor position reports, oldest first.
         self.cursor_reports: deque[tuple[int, int]] = deque(maxlen=8)
+        self._resize_handle: asyncio.TimerHandle | None = None
+        self._cursor_waiters: list[tuple[int, asyncio.Future[int]]] = []
+
+    def _get_terminal_size(self) -> tuple[int, int]:
+        """Read kernel PTY size directly so stale COLUMNS/LINES env vars never shadow resize."""
+        for stream_fd in (getattr(self._file, "fileno", lambda: -1), lambda: self.fileno):
+            try:
+                fd = stream_fd()
+                if fd >= 0:
+                    cols, rows = os.get_terminal_size(fd)
+                    if cols > 0 and rows > 0:
+                        return cols, rows
+            except (OSError, ValueError, AttributeError):
+                continue
+        return super()._get_terminal_size()
+
+    def start_application_mode(self) -> None:
+        super().start_application_mode()
+        # Replace upstream's SIGWINCH handler, which emits CSI 2J and posts
+        # stale Resize events captured at signal delivery time.
+        signal.signal(signal.SIGWINCH, self._on_sigwinch)
+
+    def _on_sigwinch(self, _signum: int, _stack: Any) -> None:
+        try:
+            self._loop.call_soon_threadsafe(self._schedule_resize)
+        except RuntimeError:
+            pass
+
+    def _schedule_resize(self) -> None:
+        if self._terminal_dead or self.exit_event.is_set():
+            return
+        begin = getattr(self._app, "_begin_terminal_resize", None)
+        if callable(begin):
+            begin()
+        if self._resize_handle is not None:
+            self._resize_handle.cancel()
+        self._resize_handle = self._loop.call_later(
+            _RESIZE_DEBOUNCE_SECONDS, self._fire_resize
+        )
+
+    def _fire_resize(self) -> None:
+        self._resize_handle = None
+        if self._terminal_dead or self.exit_event.is_set():
+            return
+        commit = getattr(self._app, "_commit_terminal_resize", None)
+        if callable(commit):
+            commit(self)
+
+    def _notify_cursor_report(self, report: tuple[int, int]) -> None:
+        try:
+            self._loop.call_soon_threadsafe(self._resolve_cursor_waiters, report)
+        except RuntimeError:
+            pass
+
+    def _resolve_cursor_waiters(self, report: tuple[int, int]) -> None:
+        col, row = report
+        remaining: list[tuple[int, asyncio.Future[int]]] = []
+        for target_col, future in self._cursor_waiters:
+            if future.done():
+                continue
+            if col == target_col:
+                future.set_result(row)
+            else:
+                remaining.append((target_col, future))
+        self._cursor_waiters = remaining
+
+    async def query_cursor_row(self, query_col: int, *, timeout: float = 0.08) -> int | None:
+        """Query the terminal's current 0-based cursor row using ``query_col``."""
+        if self._terminal_dead or self.exit_event.is_set():
+            return None
+        self.cursor_reports.clear()
+        future: asyncio.Future[int] = self._loop.create_future()
+        self._cursor_waiters.append((query_col, future))
+        move = f"\x1b[{query_col}C" if query_col > 0 else ""
+        self.write(f"\r{move}\x1b[6n\r")
+        self.flush()
+        try:
+            return await asyncio.wait_for(future, timeout=timeout)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            return next((row for col, row in self.cursor_reports if col == query_col), None)
+        finally:
+            self._cursor_waiters = [item for item in self._cursor_waiters if item[1] is not future]
+
+    def disable_input(self) -> None:
+        if self._resize_handle is not None:
+            self._resize_handle.cancel()
+            self._resize_handle = None
+        for _col, future in self._cursor_waiters:
+            if not future.done():
+                future.cancel()
+        self._cursor_waiters.clear()
+        super().disable_input()
 
     def run_input_thread(self) -> None:
         _run_eof_aware_input_thread(self, track_cursor_origin=True)

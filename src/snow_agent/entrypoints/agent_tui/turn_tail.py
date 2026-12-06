@@ -193,22 +193,40 @@ class TurnTail(Static):
         # A narrower terminal folds the lines held, and the count decides the trim.
         if event.size.width != self._width_used:
             self._changed()
+        elif self._blocks:
+            try:
+                budget = int(self._budget())
+            except Exception:  # noqa: BLE001 - before the first layout pass
+                return
+            if self._lines > budget:
+                self.fit()
 
-    def trim(self) -> None:
+    def handle_terminal_resize(self, width: int) -> None:
+        """Synchronously rewrap and trim the live page to ``width`` during resize."""
+        target = max(1, width)
+        if not self._holding() or not self._blocks:
+            self._width_used = target
+            return
+        self._rebuild(width=target)
+        self.trim(width=target)
+        self._relayout()
+        self._sync_timer()
+
+    def trim(self, *, width: int | None = None) -> None:
         """Move the oldest blocks into the scrollback once the page is full."""
         try:
             budget = int(self._budget())
         except Exception:  # noqa: BLE001 - before the first layout pass
             return
-        width = self._width()
+        target_width = self._width() if width is None else max(1, width)
         moved = []
         lines = self._lines
         while self._blocks and lines > budget:
             block = self._blocks.pop(0)
             moved.append(block)
-            lines -= len(block.lines(width))
+            lines -= len(block.lines(target_width))
         if moved:
-            self._print(moved, width)
+            self._print(moved, target_width)
 
     def flush(self) -> None:
         """Print the page into the scrollback, unless the writer already printed it."""
@@ -243,19 +261,19 @@ class TurnTail(Static):
             return
         if self._open is not None and self._open not in self._blocks:
             self._open = None
-        self._rebuild()
+        self._rebuild(width=width)
         self._relayout()
         self._printer("".join(block.commit(width) for block in blocks))
         self._sync_timer()
 
-    def _rebuild(self) -> None:
+    def _rebuild(self, *, width: int | None = None) -> None:
         """Rebuild the page from the blocks; Textual measures the content at once."""
-        width = self._width()
-        self._width_used = width
+        target_width = self._width() if width is None else max(1, width)
+        self._width_used = target_width
         text = Text()
         lines = 0
         for block in self._blocks:
-            for line in block.rich_lines(width):
+            for line in block.rich_lines(target_width):
                 if lines:
                     text.append("\n")
                 text.append(line)

@@ -338,8 +338,11 @@ class BackgroundProcessScreen(InlineCardScreen):
             return
         cmd_id = self._selected_id()
         info = self._manager.get_command(cmd_id, include_output=True) if cmd_id else None
-        width = max(40, self.size.width - 8)
+        width = max(16, self.size.width - 8)
         preview.update(_render_modal_preview(info, width))
+
+    def on_resize(self) -> None:
+        self._update_preview()
 
     def on_option_list_option_highlighted(self, _event: OptionList.OptionHighlighted) -> None:
         self._update_preview()

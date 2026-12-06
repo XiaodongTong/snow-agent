@@ -6,13 +6,18 @@ import asyncio
 import io
 import os
 import pty
+import signal
 import sys
 import threading
 from pathlib import Path
 from typing import Any
 
+from rich.segment import Segment
+from rich.style import Style
 from textual import events
 from textual.drivers.linux_inline_driver import LinuxInlineDriver
+from textual.geometry import Offset
+from textual.strip import Strip
 from textual.widgets import TextArea
 
 from _agent_tui_harness import (
@@ -25,6 +30,14 @@ from snow_agent.core.agent_loop import (
     TurnFinished,
 )
 from snow_agent.entrypoints import tui
+from snow_agent.entrypoints.agent_tui.inline_resize import (
+    FrameSnapshot,
+    cursor_sub_row,
+    erase_live_region_sequence,
+    rows_above_cursor,
+    trim_strip_trailing_spaces,
+    wrapped_row_count,
+)
 from snow_agent.entrypoints.agent_tui.terminal import (
     EofAwareLinuxInlineDriver,
     ImeAwareXTermParser,
@@ -230,16 +243,14 @@ def test_inline_driver_eof_exits_promptly_after_ime_burst_and_enter() -> None:
 
 def test_inline_driver_writes_to_stdout_and_keeps_upstream_sequences() -> None:
     """Inline output shares stdout with the transcript; upstream start/write
-    paths are kept verbatim (Kitty push stays flag 1, no alternate screen)."""
-    # the inline driver is still an upstream LinuxInlineDriver; the only
-    # local layer is the dead-terminal guard that drops output after stdin EOF
+    paths keep Kitty flag 1 and no alternate screen while replacing SIGWINCH."""
     assert issubclass(EofAwareLinuxInlineDriver, LinuxInlineDriver)
     assert EofAwareLinuxInlineDriver.__mro__[1] is _DeadTerminalQuiet
-    # the inline start mode hard-codes the Kitty flag-1 push and never opens
-    # the alternate screen; we must not intercept or replace it
+    # start_application_mode wraps upstream startup to swap out upstream's
+    # bare CSI 2J SIGWINCH handler for the debounced resize handler
     assert (
         EofAwareLinuxInlineDriver.start_application_mode
-        is LinuxInlineDriver.start_application_mode
+        is not LinuxInlineDriver.start_application_mode
     )
 
     async def build() -> EofAwareLinuxInlineDriver:
@@ -265,3 +276,210 @@ def test_inline_driver_writes_to_stdout_and_keeps_upstream_sequences() -> None:
     driver.write("more")
     driver.flush()
     assert buffer.getvalue() == "plain text"
+
+
+def test_inline_driver_start_application_mode_delegates_and_replaces_sigwinch(
+    monkeypatch,
+) -> None:
+    calls: list[object] = []
+
+    def fake_upstream_start(self: LinuxInlineDriver) -> None:
+        calls.append("upstream_start")
+        signal.signal(signal.SIGWINCH, lambda *_args: None)
+
+    registered: list[tuple[int, object]] = []
+    previous_sigwinch = signal.getsignal(signal.SIGWINCH)
+
+    def fake_signal(signum: int, handler: object) -> object:
+        registered.append((signum, handler))
+        return previous_sigwinch
+
+    monkeypatch.setattr(LinuxInlineDriver, "start_application_mode", fake_upstream_start)
+    monkeypatch.setattr(signal, "signal", fake_signal)
+
+    async def scenario() -> None:
+        driver = EofAwareLinuxInlineDriver(object(), mouse=False)
+        driver.start_application_mode()
+        assert calls == ["upstream_start"]
+        assert registered[-1][0] == signal.SIGWINCH
+        assert registered[-1][1] == driver._on_sigwinch
+
+    asyncio.run(scenario())
+
+
+def test_inline_driver_sigwinch_debounces_and_queries_cursor_row() -> None:
+    class StubApp:
+        def __init__(self) -> None:
+            self.begins = 0
+            self.commits: list[object] = []
+
+        def _begin_terminal_resize(self) -> None:
+            self.begins += 1
+
+        def _commit_terminal_resize(self, driver: EofAwareLinuxInlineDriver) -> None:
+            self.commits.append(driver)
+
+    async def scenario() -> None:
+        app = StubApp()
+        driver = EofAwareLinuxInlineDriver(app, mouse=False)
+
+        # Rapid consecutive SIGWINCH bursts coalesce into one synchronous commit callback.
+        driver._on_sigwinch(signal.SIGWINCH, None)
+        driver._on_sigwinch(signal.SIGWINCH, None)
+        driver._on_sigwinch(signal.SIGWINCH, None)
+        await asyncio.sleep(0.08)
+        assert app.begins == 3
+        assert app.commits == [driver]
+
+        # Cursor report matches requested column (col 2 -> x=2), ignoring col 0/1.
+        buf = io.StringIO()
+        driver._file = buf
+        task = asyncio.create_task(driver.query_cursor_row(query_col=2, timeout=0.5))
+        await asyncio.sleep(0)
+        assert "\r\x1b[2C\x1b[6n\r" in buf.getvalue()
+        driver._notify_cursor_report((0, 4))
+        driver._notify_cursor_report((1, 5))
+        await asyncio.sleep(0)
+        assert not task.done()
+        driver._notify_cursor_report((2, 11))
+        assert await task == 11
+
+        # Timeout returns None cleanly without raising.
+        assert await driver.query_cursor_row(query_col=2, timeout=0.01) is None
+
+        driver.disable_input()
+
+    asyncio.run(scenario())
+
+
+def test_inline_resize_math_trims_trailing_spaces_and_avoids_csi_2j() -> None:
+    plain_strip = Strip([Segment(" ❯ hi     ")], cell_length=10)
+    trimmed, was_trimmed = trim_strip_trailing_spaces(plain_strip)
+    assert was_trimmed is True
+    assert trimmed.text == " ❯ hi"
+
+    bg_strip = Strip(
+        [Segment("hi   ", Style(bgcolor="blue"))],
+        cell_length=5,
+    )
+    kept, kept_trimmed = trim_strip_trailing_spaces(bg_strip)
+    assert kept_trimmed is False
+    assert kept.text == "hi   "
+
+    # CJK double-width wrapping math
+    assert wrapped_row_count("中文ab", 4) == 2  # cell width 6 wraps across 2 rows
+    assert cursor_sub_row("中文ab", 5, 4) == 1
+    assert cursor_sub_row("abc", 3, 4) == 0
+
+    frame = FrameSnapshot(
+        lines=("────", " ❯ hello", "────"),
+        width=8,
+        height=3,
+        cursor=Offset(4, 1),
+    )
+    # Narrowed from 8 to 4 cols: line 0 wraps to 1 row, line 1 has ' ❯ h' then 'ello' (cursor at cell 4)
+    assert rows_above_cursor(frame, 4) == 1
+    assert rows_above_cursor(frame, 8) == 1
+
+    seq_with_cur = erase_live_region_sequence(
+        cur_y=12, rows_above=2, height=4, fallback_height=4
+    )
+    assert "\x1b[2J" not in seq_with_cur
+    assert "\x1b[H" not in seq_with_cur
+    assert "\x1b[2K" in seq_with_cur
+
+    seq_fallback = erase_live_region_sequence(
+        cur_y=None, rows_above=1, height=3, fallback_height=3
+    )
+    assert "\x1b[2J" not in seq_fallback
+    assert "\x1b[H" not in seq_fallback
+    assert "\x1b[2K" in seq_fallback
+
+
+def test_inline_resize_coordinator_buffers_transcript_and_suppresses_stale_display(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from textual._compositor import InlineUpdate
+
+    async def scenario() -> None:
+        first, second = make_entries(tmp_path)
+        sessions = {
+            first.id: FakeTuiSession(first, [[]]),
+            second.id: FakeTuiSession(second, [[]]),
+        }
+        app = make_app(tmp_path, sessions, first, second)
+
+        class StubDriver:
+            is_inline = True
+            is_headless = False
+
+            def __init__(self) -> None:
+                self.output: list[str] = []
+
+            def _get_terminal_size(self) -> tuple[int, int]:
+                return (50, 14)
+
+            async def query_cursor_row(
+                self, query_col: int = 2, *, timeout: float = 0.05
+            ) -> int:
+                return 8
+
+            def write(self, data: str) -> None:
+                self.output.append(data)
+
+            def flush(self) -> None:
+                pass
+
+            def disable_input(self) -> None:
+                pass
+
+        async with app.run_test(size=(40, 12)) as pilot:
+            await pilot.pause()
+            app_coord = app._resize_coordinator
+            driver = StubDriver()
+            orig_driver = app._driver
+            monkeypatch.setattr(app, "_driver", driver)
+            monkeypatch.setattr(
+                type(app), "is_headless", property(lambda _self: False)
+            )
+            try:
+                app_coord.begin_pending()
+                assert app_coord.pending is True
+
+                # InlineUpdate while resize is pending suppresses stdout rendering.
+                update = InlineUpdate(
+                    [Strip([Segment(" ❯ hi     ")], cell_length=10)], clear=True
+                )
+                fallback_calls: list[tuple[Any, Any]] = []
+                app_coord.display(
+                    app.screen,
+                    update,
+                    lambda s, r: fallback_calls.append((s, r)),
+                )
+                assert fallback_calls == []
+                assert driver.output == []
+
+                app.write_transcript("queued transcript line\n", refresh=False)
+                assert app_coord._pending_transcript == ["queued transcript line\n"]
+                await app_coord.commit_resize(driver, app_coord._generation)
+                assert app_coord.pending is False
+                assert app_coord._pending_transcript == []
+                joined = "".join(driver.output)
+                assert "queued transcript line" in joined
+                assert "\x1b[2J" not in joined
+                assert "\x1b[H" not in joined
+
+                # Once no longer pending, display trims trailing spaces and uses CSI K.
+                driver.output.clear()
+                app_coord.display(
+                    app.screen,
+                    update,
+                    lambda s, r: fallback_calls.append((s, r)),
+                )
+                rendered = "".join(driver.output)
+                assert "\x1b[K" in rendered
+                assert " ❯ hi     " not in rendered
+            finally:
+                app._driver = orig_driver
+
+    asyncio.run(scenario())

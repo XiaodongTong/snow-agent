@@ -16,7 +16,6 @@ from time import monotonic
 from typing import Any
 
 from rich.cells import cell_len
-from rich.control import Control
 from rich.style import Style
 from rich.text import Text
 from textual.app import WINDOWS, App, ComposeResult
@@ -33,6 +32,7 @@ from .command_output import format_queue_preview, format_skills_listing, format_
 from .commands import CHAT_COMMANDS
 from .exit_keys import _EXIT_CONFIRM_TEXT, _EXIT_WINDOW_SECONDS
 from .goal_commands import goal_info_line, goal_steering_lines, run_goal_command
+from .inline_resize import InlineResizeCoordinator, sync_app_cursor
 from .input import ChatInput
 from .palette import (
     SNOW_INLINE_THEME_NAME,
@@ -122,6 +122,7 @@ class AgentTuiApp(App[None]):
     Screen {
         height: auto;
         background: ansi_default;
+        scrollbar-size: 0 0;
         &:inline {
             border-top: none;
             border-bottom: none;
@@ -310,6 +311,7 @@ class AgentTuiApp(App[None]):
         self._exit_prompt_text = _EXIT_CONFIRM_TEXT
         self._exit_timer: Any = None
         self._screen_reset = ScreenReset(self)
+        self._resize_coordinator = InlineResizeCoordinator(self)
 
     # ---- session and state properties ---------------------------------------
 
@@ -457,13 +459,20 @@ class AgentTuiApp(App[None]):
         if self._activity_timer is not None:
             self._activity_timer.stop()
         self._screen_reset.stop()
+        self._resize_coordinator.stop()
         self._chat.shutdown()
 
+    def _begin_terminal_resize(self) -> None:
+        self._resize_coordinator.begin_pending()
+
+    def _commit_terminal_resize(self, driver: Any) -> None:
+        self._resize_coordinator.schedule_commit(driver)
+
+    def _display(self, screen: Any, renderable: Any) -> None:
+        self._resize_coordinator.display(screen, renderable, super()._display)
+
     def on_resize(self, event: Any) -> None:
-        self._writer.width = max(1, event.size.width)
-        self._update_status(width=event.size.width)
-        self._update_status_model(width=event.size.width)
-        self.call_after_refresh(self.fit_page)
+        self._resize_coordinator.on_app_resize(event)
 
     def _check_branch(self) -> None:
         self.run_worker(self._refresh_branch, group="workspace-branch", exclusive=True)
@@ -494,20 +503,9 @@ class AgentTuiApp(App[None]):
             return
         self.write_transcript(chunk)
 
-    def write_transcript(self, chunk: str) -> None:
+    def write_transcript(self, chunk: str, *, refresh: bool = True) -> None:
         """Write a newline-terminated chunk above the live region (UI thread)."""
-        driver = self._driver
-        if driver is None or self.is_headless or self._closed or not self._running:
-            return
-        if not chunk.endswith("\n"):
-            chunk += "\n"
-        px, py = self._previous_cursor_position
-        driver.write(Control.move(-px, -py).segment.text)  # back to region top-left
-        driver.write("\x1b[0m\r")
-        driver.write(chunk.replace("\n", "\x1b[K\n"))
-        self._previous_cursor_position = Offset(0, 0)
-        driver.flush()
-        self.screen._compositor_refresh()
+        self._resize_coordinator.write_transcript(chunk, refresh=refresh)
 
     def _page_budget(self) -> int:
         used = 1  # the context row
@@ -524,14 +522,11 @@ class AgentTuiApp(App[None]):
 
     def fit_page(self) -> None:
         self._turn_tail.fit()
+        self.call_after_refresh(self._turn_tail.fit)
 
     def _sync_cursor(self) -> None:
-        """Park the terminal cursor on the input row after a page shape change.
-
-        Only the input's own key events update ``App.cursor_position``; the
-        IME candidate window follows it, so it must not park mid-page.
-        """
-        self.cursor_position = self._input.cursor_screen_offset
+        """Park the terminal cursor on the active input row after a shape change."""
+        sync_app_cursor(self)
 
     def _theme_style(self, name: str, *, dim: bool = False) -> Style | None:
         """One theme CSS variable as a rich Style (dim fallback when unset)."""
@@ -596,7 +591,7 @@ class AgentTuiApp(App[None]):
         prefix = self._activity_prefix() if self._status_class == "status-busy" else ""
         columns = self.size.width if width is None else width
         self._status_widget.update(
-            clip_cells(prefix + self._status_text, columns - 2), layout=False,
+            clip_cells(prefix + self._status_text, max(1, columns - 2)), layout=False,
         )
         if self._bg_since is not None:
             self._refresh_bg_view(columns)
