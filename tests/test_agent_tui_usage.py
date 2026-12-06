@@ -140,8 +140,10 @@ def test_status_layout_at_68_columns_preserves_branch_and_usage(
                 assert cell_len(str(metadata.content)) <= metadata.region.width
                 assert "95%" in str(metadata.content) and "▰" in str(metadata.content)
                 assert "final" in str(metadata.content) and "detail" in str(metadata.content)
-                if width == 120:
-                    assert "thinking: high" in str(metadata.content)
+                # the intensity stays whole on every width; the long name gives way
+                assert "· high" in str(metadata.content)
+                if width == 120:  # only the wide characters of the name give way
+                    assert "very-long-model-name-with-宽" in str(metadata.content)
                     assert "tok 18.2k" in str(metadata.content)
             subprocess.run(
                 ["git", "-C", str(repo), "symbolic-ref", "HEAD", "refs/heads/feature/updated"],

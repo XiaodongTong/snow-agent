@@ -40,18 +40,19 @@ from .palette import (
 )
 from .pickers import (
     _THINKING_CANCEL,
-    _THINKING_DEFAULT,
     HelpScreen,
     HistorySearchScreen,
     ModelPickerScreen,
     ThinkingPickerScreen,
+    thinking_preselect,
 )
-from .presentation import muted
+from .presentation import intensity_label, model_label, model_name, muted
 from .provider_setup import (
     _default_catalog_loader,
     _default_model_lister,
     _default_provider_saver,
 )
+from .screen_reset import ScreenReset
 from .search_setup import (
     SearchKeyScreen,
     _default_search_adder,
@@ -304,6 +305,7 @@ class AgentTuiApp(App[None]):
         self._exit_window_open = False
         self._exit_prompt_text = _EXIT_CONFIRM_TEXT
         self._exit_timer: Any = None
+        self._screen_reset = ScreenReset(self)
 
     # ---- session and state properties ---------------------------------------
 
@@ -363,11 +365,8 @@ class AgentTuiApp(App[None]):
         return "".join(self._transcript_chunks)
 
     def header_text(self) -> str:
-        """Banner model, provider and thinking label."""
-        entry = self.current_entry
-        choice = self.current_thinking
-        intensity = choice.label if choice is not None else "thinking: default"
-        return f"{entry.id} · {entry.display_provider} · {intensity}"
+        """The banner's model line: the model and the intensity in use."""
+        return model_label(self.current_entry, self.current_thinking)
 
     def _session_info(self) -> list[tuple[str, str]]:
         entry = self.current_entry
@@ -414,9 +413,7 @@ class AgentTuiApp(App[None]):
         self._update_status_model()
         self._check_branch()
         self.set_interval(2, self._check_branch)
-        from ... import __version__
-
-        self._writer.banner(f"snow-agent {__version__}", self.header_text())
+        self._print_banner()
         if self._initial_turns:
             self._writer.replay_session(
                 self._current_session_id() or "",
@@ -428,9 +425,24 @@ class AgentTuiApp(App[None]):
             self._writer.post_line(note, "note")
         self._writer.visual_thinking = not self.is_headless
 
+    def _print_banner(self, notes: Any = ()) -> None:
+        """The banner and its notes as final rows: never held as page blocks."""
+        from ... import __version__
+
+        self._writer.reset_screen()
+        holding = self._writer.visual_thinking
+        self._writer.visual_thinking = False
+        try:
+            self._writer.banner(f"snow-agent {__version__}", self.header_text())
+            for note in notes:
+                self._writer.post_line(note, "note")
+        finally:
+            self._writer.visual_thinking = holding
+
     def on_unmount(self) -> None:
         if self._activity_timer is not None:
             self._activity_timer.stop()
+        self._screen_reset.stop()
         self._chat.shutdown()
 
     def on_resize(self, event: Any) -> None:
@@ -569,8 +581,8 @@ class AgentTuiApp(App[None]):
             max(0, columns - 2),
             path=self._workspace_path_label,
             branch=self._branch,
-            model=self.current_entry.id,
-            thinking=thinking.label if thinking is not None else "",
+            model=model_name(self.current_entry),
+            thinking=intensity_label(thinking),
             views=tuple(views),
             usage=self._chat.usage_snapshot,
         )
@@ -829,14 +841,14 @@ class AgentTuiApp(App[None]):
         if self._session_switch_blocked("clear"):
             return
         self._input.set_draft("")
-        self._start_fresh_session("conversation cleared · model context reset")
+        self._start_fresh_session()
 
     def _command_new(self, _argument: str) -> None:
-        """/new: fresh unsaved session; a saved previous session stays on disk."""
+        """/new: fresh unsaved session on a cleared screen; a saved one stays on disk."""
         if self._session_switch_blocked("switch sessions"):
             return
         self._input.set_draft("")
-        self._start_fresh_session("new session · model context reset")
+        self._start_fresh_session()
 
     def _session_switch_blocked(self, action: str) -> bool:
         if self.turn_running or self._chat.has_pending_inbox:
@@ -848,16 +860,15 @@ class AgentTuiApp(App[None]):
             return True
         return False
 
-    def _start_fresh_session(self, divider_text: str) -> None:
+    def _start_fresh_session(self) -> None:
+        """/new and /clear: the conversation leaves the screen like a new chat."""
         previous = None
         persistence = self._persistence
         if persistence is not None and persistence.persisted:
-            previous = persistence.session_id
+            previous = f"previous session {persistence.session_id} kept on disk."
         self._chat.start_new_session()
         self._input.reset_recall()
-        self._writer.divider(divider_text)
-        if previous:
-            self._writer.post_line(f"previous session {previous} kept on disk.", "note")
+        self._screen_reset.start(previous)
         self._update_status_model()
 
     # ---- saved sessions: listing and resume --------------------------------------
@@ -1046,19 +1057,13 @@ class AgentTuiApp(App[None]):
             self._switch_entry(entry, None)
             self._input.focus()
             return
-        if entry.id == self.current_entry.id and self.current_thinking is not None:
-            preselect = next(
-                (
-                    index + 1
-                    for index, choice in enumerate(choices)
-                    if choice.label == self.current_thinking.label
-                ),
-                0,
-            )
-        else:
-            preselect = 0
         self.push_screen(
-            ThinkingPickerScreen(entry.id, choices, preselect, self.cancel_exit_window),
+            ThinkingPickerScreen(
+                entry.id,
+                choices,
+                thinking_preselect(entry, choices, self.current_thinking),
+                self.cancel_exit_window,
+            ),
             self._thinking_flow_result(entry),
         )
 
@@ -1066,8 +1071,7 @@ class AgentTuiApp(App[None]):
         def _apply(choice: Any) -> None:
             if choice is _THINKING_CANCEL:
                 return  # cancelled: nothing changes
-            thinking = None if choice is _THINKING_DEFAULT else choice
-            self._switch_entry(entry, thinking)
+            self._switch_entry(entry, choice)
             self._input.focus()
 
         return _apply

@@ -113,8 +113,9 @@ def thinking_choices(entry: ModelEntry) -> list[ThinkingChoice]:
     The list is data-driven: every option shape the catalog records
     (``effort`` values, ``toggle``, ``budget_tokens`` with a minimum)
     becomes selectable choices; models without reasoning options select
-    nothing and send the provider's default behaviour. Malformed option
-    fields are ignored rather than crashing the caller.
+    nothing and send the provider's default behaviour, the others always run
+    on one of them (:func:`default_thinking` until the user picks). Malformed
+    option fields are ignored rather than crashing the caller.
     """
     out: list[ThinkingChoice] = []
     seen: set[tuple[Any, ...]] = set()
@@ -168,6 +169,24 @@ def thinking_choices(entry: ModelEntry) -> list[ThinkingChoice]:
                     )
                 )
     return out
+
+
+#: Effort level a model starts on when its options list it.
+_DEFAULT_EFFORT = "medium"
+
+
+def default_thinking(entry: ModelEntry) -> ThinkingChoice | None:
+    """The intensity ``entry`` runs on until the user picks another one.
+
+    ``medium`` when the model offers it, otherwise its first choice: a
+    toggle starts on and a budget at its smallest level. A model without
+    reasoning options has none and sends no thinking parameters.
+    """
+    choices = thinking_choices(entry)
+    for choice in choices:
+        if choice.kind == "effort" and choice.effort == _DEFAULT_EFFORT:
+            return choice
+    return choices[0] if choices else None
 
 
 def load_models_config(path: str | Path | None = None) -> ModelsConfig:

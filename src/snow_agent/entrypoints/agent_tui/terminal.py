@@ -6,6 +6,7 @@ import os
 import re
 import selectors
 import sys
+from collections import deque
 from codecs import getincrementaldecoder
 from typing import Any
 
@@ -220,7 +221,9 @@ def _run_eof_aware_input_thread(driver: Any, *, track_cursor_origin: bool = Fals
     submit prematurely, and keys parse through :class:`ImeAwareXTermParser`.
     Inline drivers pass ``track_cursor_origin`` so cursor-position reports
     update ``cursor_origin`` (used by inline repaints) instead of reaching
-    the app; the full-screen driver forwards every event unchanged.
+    the app; the full-screen driver forwards every event unchanged. The
+    latest reports also stay in ``cursor_reports``: a repaint's report can
+    overwrite ``cursor_origin`` before its reader gets to run.
     """
     selector = selectors.SelectSelector()
     selector.register(driver.fileno, selectors.EVENT_READ)
@@ -248,6 +251,7 @@ def _run_eof_aware_input_thread(driver: Any, *, track_cursor_origin: bool = Fals
     def take(event: Any) -> None:
         if track_cursor_origin and isinstance(event, events.CursorPosition):
             driver.cursor_origin = (event.x, event.y)
+            driver.cursor_reports.append(driver.cursor_origin)
         else:
             driver.process_message(event)
 
@@ -331,6 +335,8 @@ class EofAwareLinuxInlineDriver(_DeadTerminalQuiet, LinuxInlineDriver):
         # copying text and scrolling the scrollback all stop working.
         super().__init__(app, debug=debug, mouse=False, size=size)
         self._file = sys.__stdout__
+        #: The latest cursor position reports, oldest first.
+        self.cursor_reports: deque[tuple[int, int]] = deque(maxlen=8)
 
     def run_input_thread(self) -> None:
         _run_eof_aware_input_thread(self, track_cursor_origin=True)

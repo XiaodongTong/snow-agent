@@ -4,7 +4,7 @@ The conversation lives in the terminal scrollback now, so assertions read the
 session transcript (``app.transcript_text``, SGR stripped) instead of widget
 trees: a full scripted turn in order, the final-only / tool-detail switches
 (the status row reports them, the transcript does not), command notes and
-errors, and the /clear divider.
+errors, and the banner /clear prints for the fresh session.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from textual.widgets import Static, TextArea
 from _agent_tui_harness import (
     FakeTuiSession,
     WaitCancel,
+    banner_count,
     make_app,
     make_entries,
     make_grouped_app,
@@ -919,7 +920,7 @@ def test_command_notes_and_errors_land_in_transcript(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
-def test_clear_prints_divider_and_next_turn_uses_reset_context(tmp_path: Path) -> None:
+def test_clear_reprints_the_banner_and_next_turn_uses_reset_context(tmp_path: Path) -> None:
     first, second = make_grouped_entries(tmp_path)
     created: list[FakeTuiSession] = []
 
@@ -939,10 +940,9 @@ def test_clear_prints_divider_and_next_turn_uses_reset_context(tmp_path: Path) -
             old_session = app.session
             await _submit(app, pilot, "hello")
             await _submit(app, pilot, "/clear")
-            pad = app._writer.width - len("── conversation cleared · model context reset ")
-            assert (
-                "── conversation cleared · model context reset " + "─" * pad
-            ) in transcript_lines(app)
+            # the screen restarts on the banner again, with no divider line
+            assert banner_count(app) == 2
+            assert "model context reset" not in transcript(app)
             assert app.session is not old_session
             # the next turn runs against the fresh session
             await _submit(app, pilot, "next")

@@ -12,14 +12,31 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Input, OptionList, Static
 
 from ...core.agent_usage import resolve_context_windows
+from ...core.agent_models import (
+    ModelEntry,
+    ThinkingChoice,
+    default_thinking,
+    thinking_choices,
+)
 from .commands import CHAT_COMMANDS, KEY_HELP
 from .inline_card import InlineCardScreen, PickerList, PickerOption
 from .presentation import SEPARATOR, heading, muted
 
-#: Thinking-picker results: plain ``None`` cannot separate "confirmed the
-#: provider default" from "cancelled the page", so the flow uses sentinels.
-_THINKING_DEFAULT = object()
+#: Thinking-picker cancellation: ``None`` cannot separate "confirmed the
+#: lowest choice" from "cancelled the page", so the flow uses a sentinel.
 _THINKING_CANCEL = object()
+
+
+def thinking_preselect(
+    entry: ModelEntry, choices: list[ThinkingChoice], current: ThinkingChoice | None
+) -> int:
+    """The row the thinking page opens on: the intensity in use when this
+    model offers the same one, otherwise the one the model starts on."""
+    for index, choice in enumerate(choices):
+        if choice == current:
+            return index
+    default = default_thinking(entry)
+    return next(index for index, choice in enumerate(choices) if choice == default)
 
 
 class ModelPickerScreen(InlineCardScreen):
@@ -47,7 +64,6 @@ class ModelPickerScreen(InlineCardScreen):
         self._groups = groups
         self._current_id = current_id
         self._current_thinking = current_thinking
-        from ...core.agent_models import thinking_choices
 
         self._entries_by_id = {entry.id: entry for _, entries in groups for entry in entries}
         entries = tuple(self._entries_by_id.values())
@@ -152,19 +168,13 @@ class ModelPickerScreen(InlineCardScreen):
         if not choices:
             self.dismiss((entry, None))
             return
-        if entry.id == self._current_id and self._current_thinking is not None:
-            preselect = next(
-                (
-                    index + 1
-                    for index, choice in enumerate(choices)
-                    if choice.label == self._current_thinking.label
-                ),
-                0,
-            )
-        else:
-            preselect = 0  # provider default for a different model
         self.app.push_screen(
-            ThinkingPickerScreen(entry.id, choices, preselect, self._cancel_exit_window),
+            ThinkingPickerScreen(
+                entry.id,
+                choices,
+                thinking_preselect(entry, choices, self._current_thinking),
+                self._cancel_exit_window,
+            ),
             self._thinking_result(entry),
         )
 
@@ -176,8 +186,7 @@ class ModelPickerScreen(InlineCardScreen):
                 except Exception:  # noqa: BLE001 - teardown races
                     pass
                 return  # back on the list, nothing changed
-            thinking = None if choice is _THINKING_DEFAULT else choice
-            self.dismiss((entry, thinking))
+            self.dismiss((entry, choice))
 
         return _apply
 
@@ -189,9 +198,8 @@ class ModelPickerScreen(InlineCardScreen):
 class ThinkingPickerScreen(InlineCardScreen):
     """Modal thinking-intensity selection for one model.
 
-    Dismisses with a confirmed choice, ``_THINKING_DEFAULT`` for the
-    provider default, or ``_THINKING_CANCEL`` - cancellation never
-    applies anything.
+    Dismisses with the confirmed choice or ``_THINKING_CANCEL`` -
+    cancellation never applies anything.
     """
 
     BINDINGS = [
@@ -225,25 +233,18 @@ class ThinkingPickerScreen(InlineCardScreen):
         option_list = self.query_one(PickerList)
         option_list.set_rows(
             [
-                PickerOption("Provider default", id="default"),
-                *(
-                    PickerOption(choice.label.removeprefix("thinking: "), id=str(index))
-                    for index, choice in enumerate(self._choices)
-                ),
+                PickerOption(choice.label.removeprefix("thinking: "), id=str(index))
+                for index, choice in enumerate(self._choices)
             ],
-            selected=max(0, min(self._preselect, len(self._choices))),
+            selected=max(0, min(self._preselect, len(self._choices) - 1)),
         )
         self.call_after_refresh(option_list.focus)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         self._cancel_exit_window()
-        option_id = event.option.id
-        if option_id == "default":
-            self.dismiss(_THINKING_DEFAULT)
-            return
         try:
-            self.dismiss(self._choices[int(option_id)])
-        except (IndexError, ValueError):
+            self.dismiss(self._choices[int(event.option.id)])
+        except (IndexError, ValueError, TypeError):
             self.dismiss(_THINKING_CANCEL)
 
     def action_cancel(self) -> None:

@@ -471,8 +471,10 @@ def test_first_run_wizard_saves_config_and_enters_chat(tmp_path: Path) -> None:
         time.sleep(0.4)
         _press(cli, _ENTER)
 
-        # The saved model opens the banner, and the workspace is in the context row.
-        cli.wait_for("zhipu/glm-e2e-a")
+        # The saved model opens the banner, named with the intensity it starts
+        # on; the workspace is in the context row.
+        cli.wait_for("glm-e2e-a · low")
+        assert "zhipu/" not in cli.screen_text()  # no provider in either row
         cli.wait_for("ready · ? help")
         cli.wait_for("/workspace")
         assert "palette" not in cli.screen_text()

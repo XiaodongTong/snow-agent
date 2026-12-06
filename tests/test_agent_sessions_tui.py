@@ -23,6 +23,8 @@ from textual.widgets import OptionList, Static
 
 from _agent_tui_harness import (
     assert_inline_card,
+    banner_count,
+    last_screen,
     make_entries,
     screen_query,
     transcript,
@@ -503,9 +505,10 @@ def test_new_and_clear_start_unsaved_sessions_and_keep_disk_state(
             app._input.text = "/new"
             await pilot.press("enter")
             await pilot.pause()
-            text = transcript(app)
-            assert "new session · model context reset" in text
-            assert f"previous session {sid} kept on disk." in text
+            # the screen restarts on the banner, which names the kept session
+            assert banner_count(app) == 2
+            assert "model context reset" not in transcript(app)
+            assert f"previous session {sid} kept on disk." in last_screen(app)
             controller = app._persistence
             assert controller.persisted is False
             assert controller.session_id != sid
@@ -521,16 +524,15 @@ def test_new_and_clear_start_unsaved_sessions_and_keep_disk_state(
             app._input.text = "/clear"
             await pilot.press("enter")
             await pilot.pause()
-            text = transcript(app)
-            assert "conversation cleared · model context reset" in text
-            assert f"previous session {new_sid} kept on disk." in text
+            assert banner_count(app) == 3
+            assert f"previous session {new_sid} kept on disk." in last_screen(app)
             assert controller.persisted is False
             # /clear on an unsaved session prints no keep-note
             app._input.text = "/clear"
             await pilot.press("enter")
             await pilot.pause()
-            text = transcript(app)
-            assert "kept on disk" not in text.split("conversation cleared")[-1]
+            assert banner_count(app) == 4
+            assert "kept on disk" not in last_screen(app)
 
     store = SessionStore()
     try:

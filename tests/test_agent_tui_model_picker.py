@@ -22,7 +22,9 @@ from _agent_tui_harness import (
     type_text,
     wait_until,
 )
-from snow_agent.core.agent_models import ModelEntry
+from snow_agent.core.agent_models import ModelEntry, ThinkingChoice
+from snow_agent.core.agent_tools import WorkspaceTools
+from snow_agent.entrypoints import tui
 
 
 def test_menu_enter_executes_with_argument(tmp_path: Path) -> None:
@@ -147,8 +149,11 @@ def test_model_picker_keyboard_nav_and_thinking_direct_select_keeps_history(
             )
             thinking = app.screen.query_one("#thinking-picker-options", OptionList)
             await wait_until(lambda: thinking.has_focus, pilot)
-            # keyboard down twice (default -> low -> high) then enter
-            await pilot.press("down")
+            # the page opens on the model's own default (low); down once, then enter
+            assert [str(option.prompt).strip() for option in thinking.options] == [
+                "❯ low", "high"
+            ]
+            assert thinking.highlighted == 0
             await pilot.press("down")
             await pilot.press("enter")
             await wait_until(lambda: app.current_entry.id == second.id, pilot)
@@ -182,7 +187,7 @@ def test_thinking_cancel_returns_to_picker_and_applies_nothing(tmp_path: Path) -
                 lambda: bool(screen_query(app, "#thinking-picker-options")), pilot
             )
             thinking = app.screen.query_one("#thinking-picker-options", OptionList)
-            assert thinking.highlighted == 0  # provider default for a new model
+            assert thinking.highlighted == 0  # a new model opens on its own default
             await pilot.press("escape")  # cancel the thinking stage
             await wait_until(
                 lambda: bool(screen_query(app, "#model-picker-options")), pilot
@@ -218,8 +223,8 @@ def test_model_picker_confirms_thinking_and_switch(tmp_path: Path) -> None:
                 lambda: bool(screen_query(app, "#thinking-picker-options")), pilot
             )
             thinking = app.screen.query_one("#thinking-picker-options", OptionList)
-            prompts = [str(option.prompt) for option in thinking.options]
-            assert prompts[0] == "❯ Provider default"
+            prompts = [str(option.prompt).strip() for option in thinking.options]
+            assert prompts == ["❯ low", "high"]  # only real intensities, no "provider default"
             assert_inline_card(app)
             assert str(app.screen.query_one(".card-count", Static).content).startswith("1/")
             thinking.highlighted = [prompt.strip() for prompt in prompts].index("high")
@@ -227,7 +232,8 @@ def test_model_picker_confirms_thinking_and_switch(tmp_path: Path) -> None:
             await wait_until(lambda: app.current_entry.id == second.id, pilot)
             assert app.current_thinking.effort == "high"
             status_model = str(app.query_one("#status-model", Static).content)
-            assert "zhipu/glm-4.7" in status_model and "thinking: high" in status_model
+            assert "glm-4.7 · high" in status_model  # model and intensity, no provider
+            assert "zhipu" not in status_model and "thinking:" not in status_model
             assert app.session is shared  # protocol-neutral history kept
             assert any(
                 "Switched to zhipu/glm-4.7 (thinking: high)." in line
@@ -244,7 +250,7 @@ def test_same_model_preselects_current_thinking(tmp_path: Path) -> None:
     shared = FakeTuiSession(second, [])
     sessions = {first.id: shared, second.id: shared}
     app = make_grouped_app(tmp_path, sessions, second, first)
-    selected = _effort_choices(second)[-1]  # thinking: high
+    selected = _effort_choices(second)[-1]  # high
     app._chat.switch_model(second, selected)
 
     async def scenario() -> None:
@@ -257,7 +263,7 @@ def test_same_model_preselects_current_thinking(tmp_path: Path) -> None:
                 lambda: bool(screen_query(app, "#thinking-picker-options")), pilot
             )
             thinking = app.screen.query_one("#thinking-picker-options", OptionList)
-            assert thinking.highlighted == 2  # index 2 = thinking: high
+            assert thinking.highlighted == 1  # index 1 = high, the intensity in use
             await pilot.press("escape")
             await pilot.pause()
             assert app.current_entry.id == second.id
@@ -348,3 +354,107 @@ def test_modals_fit_narrow_terminal_without_clipping(tmp_path: Path) -> None:
 
     asyncio.run(scenario())
 
+
+
+def test_model_with_intensities_starts_on_its_default_level(tmp_path: Path) -> None:
+    """``medium`` when the model offers it.
+
+    The session is built on it before the picker ever opens, and the banner
+    and the status row name the model with it - without the provider.
+    """
+    first, second = make_grouped_entries(tmp_path)
+    second = replace(
+        second, reasoning_options=({"type": "effort", "values": ["low", "medium", "high"]},)
+    )
+    sessions = {first.id: FakeTuiSession(first, []), second.id: FakeTuiSession(second, [])}
+    built: list[Any] = []
+
+    def factory(entry: ModelEntry, tools: Any, thinking: Any = None) -> Any:
+        built.append(thinking)
+        return sessions[entry.id]
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir(exist_ok=True)
+    app = tui.AgentTuiApp(
+        entries=(second, first),
+        entry=second,
+        tools=WorkspaceTools(workspace),
+        workspace=workspace,
+        session_factory=factory,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            assert built and built[0].effort == "medium"  # the first session runs on it
+            assert app.current_thinking.effort == "medium"
+            assert transcript_lines(app)[1].strip() == "glm-4.7 · medium"
+            status_model = str(app.query_one("#status-model", Static).content)
+            assert status_model.startswith("glm-4.7 · medium")
+            assert "zhipu" not in status_model.lower()
+
+    asyncio.run(scenario())
+
+
+def test_direct_switch_applies_the_targets_default_level(tmp_path: Path) -> None:
+    """/model ID for another model opens on that model's default; enter applies it.
+
+    The entry offers no ``medium``, so its first level is the default.
+    """
+    first, second = make_grouped_entries(tmp_path)
+    sessions = {first.id: FakeTuiSession(first, []), second.id: FakeTuiSession(second, [])}
+    app = make_grouped_app(tmp_path, sessions, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app.query_one("#input", TextArea).text = "/model zhipu/glm-4.7"
+            await pilot.press("enter")
+            await wait_until(
+                lambda: bool(screen_query(app, "#thinking-picker-options")), pilot
+            )
+            thinking = app.screen.query_one("#thinking-picker-options", OptionList)
+            assert thinking.highlighted == 0  # low
+            await focus_and_enter(pilot, thinking)
+            await wait_until(lambda: app.current_entry.id == second.id, pilot)
+            assert app.current_thinking.effort == "low"
+            assert app.session.thinking.effort == "low"  # the live session got it
+
+    asyncio.run(scenario())
+
+
+def test_switch_offers_the_intensity_in_use_when_the_model_has_it(tmp_path: Path) -> None:
+    """A model that offers the level already in use opens on that level."""
+    first, second = make_grouped_entries(tmp_path)
+    levels = {"type": "effort", "values": ["low", "medium", "high"]}
+    second = replace(second, reasoning_options=(levels,))
+    other = replace(second, id="zai/glm-4.7", provider="zai", provider_name=None)
+    shared = FakeTuiSession(second, [])
+    sessions = {first.id: shared, second.id: shared, other.id: shared}
+    workspace = tmp_path / "ws"
+    workspace.mkdir(exist_ok=True)
+    app = tui.AgentTuiApp(
+        entries=(first, second, other),
+        entry=second,
+        tools=WorkspaceTools(workspace),
+        workspace=workspace,
+        session_factory=lambda entry, tools, thinking=None: sessions[entry.id],
+    )
+    high = ThinkingChoice(label="thinking: high", kind="effort", effort="high")
+    app._chat.switch_model(second, high)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app.query_one("#input", TextArea).text = "/model zai/glm-4.7"
+            await pilot.press("enter")
+            await wait_until(
+                lambda: bool(screen_query(app, "#thinking-picker-options")), pilot
+            )
+            thinking = app.screen.query_one("#thinking-picker-options", OptionList)
+            assert thinking.highlighted == 2  # high, the intensity in use
+            await pilot.press("escape")
+            await pilot.pause()
+            assert app.current_entry.id == second.id and app.current_thinking == high
+
+    asyncio.run(scenario())
