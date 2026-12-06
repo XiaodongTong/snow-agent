@@ -47,7 +47,7 @@ bash script/s-tag.sh [1|2|3|X.Y.Z]
 
 ## 发布流水线（GitHub Actions）
 
-`.github/workflows/release.yml` 由 tag `v*` 推送触发，依次校验 tag 版本和源码字节预算，构建并验证 sdist 与 wheel，再通过 PyPI Trusted Publishing（OIDC）发布。
+`.github/workflows/release.yml` 由 tag `v*` 推送触发，依次校验 tag 版本和源码字节预算，构建并验证 sdist 与 wheel，再通过 PyPI Trusted Publishing（OIDC）发布。`.github/workflows/tests.yml` 只由分支推送与 pull request 触发，tag 推送不再触发；因此一次打版只产生分支上的 Tests 与 tag 上的 Release 两次运行。
 
 - 仓库不存放 PyPI token；发布凭据由 PyPI 侧的 Trusted Publisher 颁发，已在 PyPI 的 snow-agent 项目设置中登记：owner `XiaodongTong`、repo `snow-agent`、workflow `release.yml`（environment 留空）。发布失败时先核对该登记与工作流是否匹配，修复后删除该 tag 重新打版。
 - npm 发布未接入：npm 壳包尚未实施，当前工作流只发布 PyPI。npm 包落地后在同一工作流追加 publish job，skill 与本文档同步更新。
