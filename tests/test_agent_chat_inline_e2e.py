@@ -377,7 +377,8 @@ def test_inline_view_switches_screen_reset_and_model_popup(tmp_path: Path) -> No
         assert picker_hint_position > picker_position, "the picker frame rendered incompletely"
         _wait_plain_after(cli, "╰", picker_hint_position)
         assert "1/1 · models" in _plain(cli)[picker_position:]
-        assert "❯ e2e/e2e-chat-model" in _plain(cli)[picker_position:]
+        assert "❯ e2e-chat-model" in _plain(cli)[picker_position:]
+        assert "e2e/e2e-chat-model" not in _plain(cli)[picker_position:]
         _assert_no_screen_takeover(cli.raw_output())
 
         # escape closes the popup: the base region frame renders again and no
@@ -391,6 +392,75 @@ def test_inline_view_switches_screen_reset_and_model_popup(tmp_path: Path) -> No
         assert _plain(cli).count(_MODEL_PICKER_TITLE) == count_after_escape, (
             "a picker frame rendered after escape: the popup did not close"
         )
+        _assert_no_screen_takeover(cli.raw_output())
+    finally:
+        cli.close()
+        endpoints.stop()
+
+
+def test_inline_model_switch_reprints_banner_without_erasing(tmp_path: Path) -> None:
+    """Switching models via /model lists names without provider and reprints the banner."""
+    endpoints = LocalEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    env = _chat_env(config_dir, endpoints)
+    (config_dir / "models.yaml").write_text(
+        f"""\
+default_model: e2e/e2e-chat-model
+providers:
+  - id: e2e
+    protocol: openai
+    base_url: {endpoints.base_url}
+    api_key_file: k.env
+    models:
+      - id: e2e-chat-model
+  - id: other
+    protocol: openai
+    base_url: {endpoints.base_url}
+    api_key_file: k.env
+    models:
+      - id: second-model
+        reasoning: true
+        reasoning_options:
+          - type: effort
+            values: [low, high]
+""",
+        encoding="utf-8",
+    )
+    cli = PtyCli(["agent", "chat"], env=env, cwd=workspace)
+    try:
+        cli.wait_for("ready")
+        assert _plain(cli).count(_BANNER_TITLE) == 1
+
+        _submit(cli, "/model")
+        picker_position = _wait_plain(cli, _MODEL_PICKER_TITLE).find(_MODEL_PICKER_TITLE)
+        picker_hint_position = _plain(cli).find(_MODEL_PICKER_HINT, picker_position)
+        assert picker_hint_position > picker_position
+        _wait_plain_after(cli, "╰", picker_hint_position)
+        picker_text = _plain(cli)[picker_position:]
+        assert "❯ e2e-chat-model" in picker_text
+        assert "  second-model" in picker_text
+        assert "e2e/e2e-chat-model" not in picker_text
+        assert "other/second-model" not in picker_text
+
+        # Select second-model (down + enter), then confirm its default intensity (low).
+        settled = len(_plain(cli))
+        _press(cli, "\x1b[B", gap=0.3)
+        _press(cli, "\r", gap=0.4)
+        _wait_plain_after(cli, "Thinking intensity", settled)
+        settled = len(_plain(cli))
+        _press(cli, "\r", gap=0.4)
+
+        banner_position = _wait_plain_after(cli, _BANNER_TITLE, settled)
+        note_position = _wait_plain_after(
+            cli, "Switched to other/second-model (thinking: low).", banner_position
+        )
+        _wait_plain_after(cli, "second-model · low", note_position)
+        reprinted_banner = _plain(cli)[banner_position:note_position]
+        assert "second-model · low" in reprinted_banner
+        assert _plain(cli).count(_BANNER_TITLE) == 2
+        assert _WHOLE_SCREEN_SCROLL in cli.raw_output().replace(b"\r", b"")
         _assert_no_screen_takeover(cli.raw_output())
     finally:
         cli.close()

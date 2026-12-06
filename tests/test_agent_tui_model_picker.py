@@ -12,18 +12,23 @@ from textual.widgets import Input, OptionList, Static, TextArea
 from _agent_tui_harness import (
     FakeTuiSession,
     assert_inline_card,
+    banner_count,
     focus_and_enter,
+    last_screen,
     make_grouped_app,
     make_grouped_entries,
     open_model_picker,
     pick_highlighted,
     screen_query,
+    transcript,
     transcript_lines,
     type_text,
     wait_until,
 )
+from snow_agent.core.agent_loop import TurnFinished
 from snow_agent.core.agent_models import ModelEntry, ThinkingChoice
 from snow_agent.core.agent_tools import WorkspaceTools
+from snow_agent.core.errors import SnowError
 from snow_agent.entrypoints import tui
 
 
@@ -81,7 +86,8 @@ def test_model_picker_search_and_current_marking(tmp_path: Path) -> None:
             ]
             active, other = (row for row in prompts if "ctx" in row)
             assert active.startswith("❯ gpt-6-luna") and "Current" in active
-            assert other.startswith("  zhipu/glm-4.7") and "Thinking" in other
+            assert other.startswith("  glm-4.7") and "Thinking" in other
+            assert "zhipu/" not in other
             assert active.index("128,000 ctx") == other.index("200,000 ctx")
             counter = app.screen.query_one("#model-picker-status", Static)
             assert str(counter.content) == "1/2 · models"
@@ -235,10 +241,10 @@ def test_model_picker_confirms_thinking_and_switch(tmp_path: Path) -> None:
             assert "glm-4.7 · high" in status_model  # model and intensity, no provider
             assert "zhipu" not in status_model and "thinking:" not in status_model
             assert app.session is shared  # protocol-neutral history kept
-            assert any(
-                "Switched to zhipu/glm-4.7 (thinking: high)." in line
-                for line in transcript_lines(app)
-            )
+            assert banner_count(app) == 2
+            reprinted = [line.strip() for line in last_screen(app).splitlines() if line.strip()]
+            assert reprinted[1] == "glm-4.7 · high"
+            assert reprinted[3] == "Switched to zhipu/glm-4.7 (thinking: high)."
             assert app.query_one("#input", TextArea).has_focus
 
     asyncio.run(scenario())
@@ -456,5 +462,136 @@ def test_switch_offers_the_intensity_in_use_when_the_model_has_it(tmp_path: Path
             await pilot.press("escape")
             await pilot.pause()
             assert app.current_entry.id == second.id and app.current_thinking == high
+
+    asyncio.run(scenario())
+
+
+def test_model_picker_hides_provider_prefix_and_keeps_distinct_model_suffix(
+    tmp_path: Path,
+) -> None:
+    key = tmp_path / "k.env"
+    key.write_text("fake-tui-key\n", encoding="utf-8")
+    minimax = ModelEntry(
+        id="minimax-cn-coding-plan/MiniMax-M3.1-Flash",
+        provider="minimax-cn-coding-plan",
+        protocol="anthropic",
+        base_url="https://api.minimaxi.com/anthropic",
+        model="MiniMax-M3.1-Flash",
+        api_key_path=key,
+        provider_name="MiniMax Token Plan (minimax.cn)",
+    )
+    aliased = ModelEntry(
+        id="openrouter/anthropic/claude-3.7",
+        provider="openrouter",
+        protocol="openai",
+        base_url="https://openrouter.ai/api/v1",
+        model="anthropic/claude-3.7",
+        api_key_path=key,
+        provider_name="OpenRouter",
+    )
+    sessions = {
+        minimax.id: FakeTuiSession(minimax, []),
+        aliased.id: FakeTuiSession(aliased, []),
+    }
+    app = make_grouped_app(tmp_path, sessions, minimax, aliased)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            picker = await open_model_picker(pilot, app)
+            prompts = [str(option.prompt) for option in picker.options if not option.disabled]
+            assert prompts[0].startswith("❯ MiniMax-M3.1-Flash")
+            assert "minimax-cn-coding-plan/" not in prompts[0]
+            assert "MiniMax-M3.1-Flash ·" not in prompts[0]
+            assert prompts[1].startswith("  claude-3.7 · anthropic/claude-3.7")
+            assert "openrouter/" not in prompts[1]
+
+            # Filtering still matches by provider id and full entry id.
+            search = app.screen.query_one("#picker-search", Input)
+            await type_text(pilot, "minimax-cn-coding-plan")
+            await pilot.pause()
+            assert picker.get_option_at_index(picker.highlighted).id == minimax.id
+            search.value = "openrouter/anthropic"
+            await pilot.pause()
+            assert picker.get_option_at_index(picker.highlighted).id == aliased.id
+
+    asyncio.run(scenario())
+
+
+def test_thinking_only_change_reprints_banner_and_preserves_prior_turns(
+    tmp_path: Path,
+) -> None:
+    first, second = make_grouped_entries(tmp_path)
+    shared = FakeTuiSession(second, [[TurnFinished("prior answer", ())]])
+    sessions = {first.id: shared, second.id: shared}
+    app = make_grouped_app(tmp_path, sessions, second, first)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            assert [line.strip() for line in transcript_lines(app)][1] == "glm-4.7 · low"
+            box = app.query_one("#input", TextArea)
+            box.focus()
+            await type_text(pilot, "hello")
+            await pilot.press("enter")
+            await wait_until(lambda: not app.turn_running, pilot)
+
+            box.text = "/model zhipu/glm-4.7"
+            await pilot.press("enter")
+            await wait_until(
+                lambda: bool(screen_query(app, "#thinking-picker-options")), pilot
+            )
+            thinking = app.screen.query_one("#thinking-picker-options", OptionList)
+            thinking.highlighted = 1  # high
+            await focus_and_enter(pilot, thinking)
+            await wait_until(
+                lambda: app.current_thinking and app.current_thinking.effort == "high", pilot
+            )
+
+            assert banner_count(app) == 2
+            reprinted = [line.strip() for line in last_screen(app).splitlines() if line.strip()]
+            assert reprinted[1] == "glm-4.7 · high"
+            assert reprinted[3] == "Switched to zhipu/glm-4.7 (thinking: high)."
+            status_model = str(app.query_one("#status-model", Static).content)
+            assert status_model.startswith("glm-4.7 · high")
+            # Earlier turn remains in transcript before the reprinted banner.
+            before, after = transcript(app).rsplit("glm-4.7 · high", 1)
+            assert "prior answer" in before and "prior answer" not in after
+
+    asyncio.run(scenario())
+
+
+def test_failed_or_noop_model_switch_keeps_existing_banner_and_model(
+    tmp_path: Path,
+) -> None:
+    first, second = make_grouped_entries(tmp_path)
+
+    class FailingSession(FakeTuiSession):
+        def switch_model(self, entry: ModelEntry, *, thinking: Any = None) -> None:
+            raise SnowError("switch_broken", "cannot switch right now")
+
+    sessions = {first.id: FailingSession(first, [])}
+    app = make_grouped_app(tmp_path, sessions, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            # No-op switch (same model & thinking) does not reprint banner or post note.
+            app._switch_entry(first, None)
+            await pilot.pause()
+            assert banner_count(app) == 1
+            assert "Switched to" not in transcript(app)
+
+            # Failed switch keeps old banner & status model and prints error.
+            app._switch_entry(second, _effort_choices(second)[0])
+            await pilot.pause()
+            assert banner_count(app) == 1
+            assert app.current_entry.id == first.id
+            assert [line.strip() for line in transcript_lines(app)][1] == "gpt-6-luna"
+            assert str(app.query_one("#status-model", Static).content).startswith("gpt-6-luna")
+            assert any(
+                "Switch to zhipu/glm-4.7 failed (switch_broken); keeping gpt-6-luna." in line
+                for line in transcript_lines(app)
+            )
 
     asyncio.run(scenario())

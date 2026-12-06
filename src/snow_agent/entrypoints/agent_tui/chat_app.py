@@ -1294,11 +1294,11 @@ class AgentTuiApp(App[None]):
                 f"Switch to {entry.id} failed; keeping {self.current_entry.id}.", "error"
             )
             return
-        self._update_status_model()
         note = f"Switched to {entry.id}."
-        if thinking is not None:
-            note = f"Switched to {entry.id} ({thinking.label})."
-        self._writer.post_line(note, "note")
+        if self.current_thinking is not None:
+            note = f"Switched to {entry.id} ({self.current_thinking.label})."
+        self._screen_reset.start(note)
+        self._update_status_model()
 
     # ---- view toggles -----------------------------------------------------------
 
