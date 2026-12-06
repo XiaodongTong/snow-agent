@@ -284,12 +284,18 @@ def test_job_run_now_reentry_guard(
     assert json.loads(capsys.readouterr().out)["error"]["code"] == "job_already_running"
 
 
+@pytest.mark.parametrize("agent", ["codex", "cursor", "grok", "grok-build"])
 def test_job_delegate_action_lands_in_task_fifo(
-    snow_config: Path, capsys: pytest.CaptureFixture, store: JobStore
+    snow_config: Path,
+    capsys: pytest.CaptureFixture,
+    store: JobStore,
+    agent: str,
+    request: pytest.FixtureRequest,
 ) -> None:
     """A delegate action submits through the daemon like any other caller."""
     from snow_agent.runtime.daemon import DaemonControl
 
+    request.getfixturevalue("fake_codex_bin" if agent == "codex" else "fake_grok_bin")
     _register_command()
     workspace = snow_config.parent / "ws"
     workspace.mkdir(exist_ok=True)
@@ -298,7 +304,7 @@ def test_job_delegate_action_lands_in_task_fifo(
         collector={"kind": "exec", "argv": ["/bin/echo", "collector output"], "timeout_s": 20},
         action={
             "kind": "delegate",
-            "agent": "codex",
+            "agent": agent,
             "cwd": str(workspace),
             "task_template": "handle {{collector_stdout}}",
             "title": "job run",
@@ -320,7 +326,7 @@ def test_job_delegate_action_lands_in_task_fifo(
     tasks = TaskStore()
     task = tasks.find_task(task_id)
     assert task is not None
-    assert task["agent"] == "codex"
+    assert task["agent"] == agent
     # The submission carried the job idempotency key into the requests table.
     import sqlite3
 

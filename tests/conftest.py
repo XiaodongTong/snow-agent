@@ -1355,7 +1355,10 @@ PYFAKE_CURSOR_SHIM = '''\
 CONFIG_ENV = "SNOW_FAKE_CURSOR_CONFIG"
 ARGV_DUMP_ENV = "SNOW_FAKE_CURSOR_ARGV_DUMP"
 PROMPT_DUMP_ENV = "SNOW_FAKE_CURSOR_DUMP_PROMPTS"
-DEFAULT_VERSION = "2026.11.13-eacade1"
+IS_GROK = os.path.basename(sys.argv[0]) == "grok"
+DEFAULT_VERSION = (
+    "grok 2.0.13 (c886b8920efa, public 1.0.104) [unified]" if IS_GROK else "2026.11.13-eacade1"
+)
 
 
 def new_session_id():
@@ -1375,7 +1378,7 @@ def handle_probe(argv):
             sys.stderr.write("about failed\\n")
             sys.exit(1)
         sys.stdout.write(json.dumps({
-            "cliVersion": version,
+            "cliVersion": version.split()[1] if version.startswith("grok ") else version,
             "latestStatus": "up_to_date",
             "latestVersion": version,
             "osPlatform": "linux",
@@ -1407,6 +1410,17 @@ def handle_probe(argv):
         return True
     if head == "models":
         listing = probe.get("catalog_models")
+        if probe.get("api_key_notice"):
+            sys.stdout.write("You are using XAI_API_KEY.\\n")
+        if isinstance(listing, str):
+            sys.stdout.write(listing)
+            return True
+        if IS_GROK and listing is None:
+            sys.stdout.write(
+                "Default model: grok-4.7\\nAvailable models:\\n"
+                "  * grok-4.7 (default)\\n  - grok-4.5\\n"
+            )
+            return True
         if listing is None:
             sys.stdout.write(
                 "Available models\\n\\n"
@@ -1433,10 +1447,18 @@ def handle_probe(argv):
 
 def read_prompt(argv):
     """Cursor takes the prompt as the trailing positional after boolean --print."""
+    if IS_GROK and "--add-dir" in argv:
+        if "--resume" in argv:
+            agent_fail("--resume cannot be used with --add-dir")
+        if probe_cfg().get("reject_add_dir"):
+            agent_fail(
+                "Couldn't create session: Invalid params:"
+                " task folder is already one of the session's folders"
+            )
     skip_next = False
     value_flags = {
         "--output-format", "--workspace", "--add-dir", "--resume",
-        "--model", "--api-key", "--sandbox", "--mode", "--header",
+        "--model", "--reasoning-effort", "--api-key", "--sandbox", "--mode", "--header",
         "--endpoint", "--plugin-dir", "--worktree-base",
     }
     short_value = {"-H", "-e", "-w"}
@@ -1486,6 +1508,18 @@ def fake_cursor_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     agent_link = bin_dir / "agent"
     if not agent_link.exists():
         agent_link.symlink_to(bin_dir / "cursor-agent")
-    monkeypatch.delenv("SNOW_CURSOR_AGENT_PATH", raising=False)
+    monkeypatch.delenv("SNOW_GROK_AGENT_PATH", raising=False)
+    monkeypatch.setenv("SNOW_CURSOR_AGENT_PATH", str(bin_dir / "cursor-agent"))
     monkeypatch.delenv("CURSOR_API_KEY", raising=False)
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
     return bin_dir
+
+
+@pytest.fixture
+def fake_grok_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Install the current Grok executable without legacy aliases."""
+    monkeypatch.delenv("SNOW_GROK_AGENT_PATH", raising=False)
+    monkeypatch.delenv("SNOW_CURSOR_AGENT_PATH", raising=False)
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
+    monkeypatch.delenv("CURSOR_API_KEY", raising=False)
+    return _install_jsonl_fake(tmp_path, monkeypatch, "grok", PYFAKE_CURSOR_SHIM)

@@ -275,6 +275,67 @@ def test_cursor_parser_reads_fast_and_current_markers() -> None:
     assert parsed["default"] == {"provider": None, "model": "composer-2.5"}
 
 
+@pytest.mark.parametrize(
+    "listing",
+    [
+        "Default model: grok-4.7\nAvailable models:\n  - grok-4.7\n  - grok-4.6\n",
+        "Available models:\n  * grok-4.7 (default)\n  - grok-4.6\n",
+    ],
+)
+def test_grok_bullet_catalog_preserves_default_and_policy(listing: str) -> None:
+    parsed = parse_cursor_catalog(f"You are using XAI_API_KEY.\n\n{listing}")
+    assert parsed["native_default"] == parsed["default"] == {"provider": None, "model": "grok-4.7"}
+    assert parsed["fast_supported"] is False
+    assert [(row["model"], row["policy"]) for row in parsed["providers"][0]["models"]] == [
+        ("grok-4.7", "allow"),
+        ("grok-4.6", "deny"),
+    ]
+
+
+def test_grok_launch_uses_native_effort_and_requires_live_model(
+    fake_grok_bin, tmp_path, monkeypatch
+):
+    from snow_agent.adapters.cursor import CursorAdapter
+    from snow_agent.core.agent_adapters import AgentStartSpec, catalog_for
+
+    adapter = CursorAdapter()
+    cwd = tmp_path / "workspace"
+    cwd.mkdir()
+    task_dir = tmp_path / "task"
+    task_dir.mkdir()
+    selection = ModelSelection(model="grok-4.7", reasoning="high")
+    spec = AgentStartSpec(cwd, task_dir, "plan", {}, selection=selection)
+    argv = adapter._argv(spec)
+    assert argv[0] == str(fake_grok_bin / "grok")
+    assert argv[argv.index("--model") + 1] == "grok-4.7"
+    assert argv[argv.index("--reasoning-effort") + 1] == "high"
+    assert "--always-approve" in argv
+    assert argv[-3:] == ["--add-dir", str(task_dir), "plan"]
+    assert "--add-dir" not in adapter._argv(spec, session_id="same-session")
+    assert "--add-dir" not in adapter._argv(
+        AgentStartSpec(cwd, cwd / "tasks", "plan", {}, selection=selection)
+    )
+    for agent in ("cursor", "grok", "grok-build"):
+        assert catalog_for(agent)["agent"] == agent
+
+    spec.selection = ModelSelection(model="grok-4.7", reasoning="high", fast=True)
+    with pytest.raises(SnowError, match="currently offers no fast tier") as fast_error:
+        adapter._argv(spec)
+    assert fast_error.value.code == "agent_model_invalid"
+
+    spec.selection = ModelSelection(model="composer-2.5")
+    with pytest.raises(SnowError, match="not in the account catalog") as model_error:
+        adapter._argv(spec)
+    assert model_error.value.code == "agent_model_invalid"
+
+    config = tmp_path / "grok-config.json"
+    monkeypatch.setenv("SNOW_FAKE_CURSOR_CONFIG", str(config))
+    config.write_text(json.dumps({"probe": {"catalog_models": False}}))
+    with pytest.raises(SnowError) as catalog_error:
+        adapter._argv(spec)
+    assert catalog_error.value.code == "agent_catalog_unavailable"
+
+
 def test_claude_static_catalog_reports_the_documented_surface() -> None:
     parsed = claude_static_catalog("MiniMax-M3")
     assert parsed["source"] == "static-help"

@@ -28,6 +28,8 @@ DELIVERED_SKILL_AGENTS = (
     "antigravity",
     "zcode",
     "cursor",
+    "grok",
+    "grok-build",
 )
 
 
@@ -125,14 +127,14 @@ def test_install_all_agents_under_home(fake_home: Path, capsys, monkeypatch) -> 
     installations = payload["installations"]
     assert [item["agent"] for item in installations] == list(DELIVERED_SKILL_AGENTS)
     assert "cursor" in {item["agent"] for item in installations}
-    assert len(installations) == 6
+    assert len(installations) == len(DELIVERED_SKILL_AGENTS)
     paths = {item["path"] for item in installations}
     assert len(paths) == 5
     by_agent = {item["agent"]: item for item in installations}
     assert by_agent["codex"]["path"] == by_agent["cursor"]["path"]
     assert by_agent["codex"]["status"] == by_agent["cursor"]["status"] == "created"
-    assert by_agent["codex"]["shared_with"] == ["cursor"]
-    assert by_agent["cursor"]["shared_with"] == ["codex"]
+    assert by_agent["codex"]["shared_with"] == ["cursor", "grok", "grok-build"]
+    assert by_agent["cursor"]["shared_with"] == ["codex", "grok", "grok-build"]
     shared = Path(by_agent["codex"]["path"])
     assert _write_count(writes, shared) == 1
     for agent in ("opencode", "claude-code", "antigravity", "zcode"):
@@ -159,7 +161,7 @@ def test_install_selective_agents(fake_home: Path, capsys) -> None:
     installations = payload["installations"]
     assert [item["agent"] for item in installations] == ["claude-code", "codex"]
     assert installations[0]["shared_with"] == []
-    assert installations[1]["shared_with"] == ["cursor"]
+    assert installations[1]["shared_with"] == ["cursor", "grok", "grok-build"]
     assert skill_path_for("claude-code", home=fake_home).is_file()
     assert skill_path_for("codex", home=fake_home).is_file()
     assert not skill_path_for("opencode", home=fake_home).exists()
@@ -169,15 +171,20 @@ def test_install_selective_agents(fake_home: Path, capsys) -> None:
         assert f"- `{agent}`" in text
 
 
-def test_install_cursor_only_marks_shared_codex(fake_home: Path, capsys, monkeypatch) -> None:
+@pytest.mark.parametrize("agent", ["cursor", "grok", "grok-build"])
+def test_install_one_grok_name_marks_the_shared_path(
+    fake_home: Path, capsys, monkeypatch, agent: str
+) -> None:
     writes = _spy_writes(monkeypatch)
-    code, payload = json_out(capsys, "skill", "cursor", "--json")
+    code, payload = json_out(capsys, "skill", agent, "--json")
     assert code == 0
     installations = payload["installations"]
-    assert [item["agent"] for item in installations] == ["cursor"]
+    assert [item["agent"] for item in installations] == [agent]
     item = installations[0]
     assert item["status"] == "created"
-    assert item["shared_with"] == ["codex"]
+    assert item["shared_with"] == [
+        name for name in ("codex", "cursor", "grok", "grok-build") if name != agent
+    ]
     path = Path(item["path"])
     assert path == skill_path_for("cursor", home=fake_home)
     assert path == skill_path_for("codex", home=fake_home)
@@ -205,8 +212,8 @@ def test_install_codex_and_cursor_writes_shared_file_once(
     assert installations[0]["path"] == installations[1]["path"]
     assert installations[0]["status"] == installations[1]["status"] == "created"
     by_agent = {item["agent"]: item for item in installations}
-    assert by_agent["codex"]["shared_with"] == ["cursor"]
-    assert by_agent["cursor"]["shared_with"] == ["codex"]
+    assert by_agent["codex"]["shared_with"] == ["cursor", "grok", "grok-build"]
+    assert by_agent["cursor"]["shared_with"] == ["codex", "grok", "grok-build"]
     path = Path(installations[0]["path"])
     assert path == skill_path_for("codex", home=fake_home)
     assert _write_count(writes, path) == 1
@@ -296,16 +303,16 @@ def test_text_output_lists_paths(fake_home: Path, capsys) -> None:
     assert "next: snow-agent delegate targets" in out
 
 
-def test_text_output_default_lists_six_agents_and_shared_mark(
+def test_text_output_default_lists_all_names_and_shared_mark(
     fake_home: Path, capsys
 ) -> None:
     code, out, _ = cli(capsys, "skill")
     assert code == 0
-    assert "Installed snow Skill into 6 agent(s):" in out
+    assert "Installed snow Skill into 8 agent(s):" in out
     shared = skill_path_for("codex", home=fake_home)
     assert shared == skill_path_for("cursor", home=fake_home)
-    assert f"  codex: {shared} (created; shared with cursor)" in out
-    assert f"  cursor: {shared} (created; shared with codex)" in out
+    assert f"  codex: {shared} (created; shared with cursor, grok, grok-build)" in out
+    assert f"  cursor: {shared} (created; shared with codex, grok, grok-build)" in out
     for agent in ("opencode", "claude-code", "antigravity", "zcode"):
         path = skill_path_for(agent, home=fake_home)
         assert f"  {agent}: {path} (created)" in out
@@ -318,11 +325,11 @@ def test_text_output_cursor_only(fake_home: Path, capsys) -> None:
     assert code == 0
     path = skill_path_for("cursor", home=fake_home)
     assert "Installed snow Skill into 1 agent(s):" in out
-    assert f"  cursor: {path} (created; shared with codex)" in out
+    assert f"  cursor: {path} (created; shared with codex, grok, grok-build)" in out
     assert "codex:" not in out
 
 
-def test_skill_help_documents_six_targets_and_shared_path(capsys) -> None:
+def test_skill_help_documents_all_names_and_shared_path(capsys) -> None:
     code, out, _ = cli(capsys, "skill", "--help")
     assert code == 0
     for agent in DELIVERED_SKILL_AGENTS:
@@ -341,7 +348,7 @@ def test_skill_help_documents_six_targets_and_shared_path(capsys) -> None:
     assert "shared_with" in payload["output"]
     assert "~/.agents/skills" in payload["side_effects"]
     assert "cursor" in payload["side_effects"]
-    assert "codex and cursor" in payload["side_effects"]
+    assert "codex and the Grok Build names" in payload["side_effects"]
     rendered = json.dumps(payload)
     assert "no verified Skill install location yet" not in rendered
 
@@ -353,7 +360,7 @@ def test_install_snow_skill_unit_helper(fake_home: Path) -> None:
     assert path.name == "SKILL.md"
     assert path.parent.name == SKILL_NAME
     assert path.is_relative_to(fake_home / ".agents" / "skills")
-    assert item["shared_with"] == ["cursor"]
+    assert item["shared_with"] == ["cursor", "grok", "grok-build"]
     assert len(result["installations"]) == 1
 
 

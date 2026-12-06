@@ -826,9 +826,11 @@ def targets(*, store: TaskStore | None = None) -> list[dict[str, Any]]:
     """Probe every delivered adapter on this device."""
     _ = store  # probes are device-level; the store is not consulted
     results = []
-    for agent in agent_adapters.adapter_registry():
-        probe_result = agent_adapters.probe_target(agent)
-        results.append(probe_result.to_dict())
+    probes = {}
+    for agent, module in agent_adapters.adapter_registry().items():
+        if module not in probes:
+            probes[module] = agent_adapters.probe_target(agent).to_dict()
+        results.append({**probes[module], "agent": agent})
     return results
 
 

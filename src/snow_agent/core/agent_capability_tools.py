@@ -130,7 +130,10 @@ _PARAM_SPECS: dict[str, dict[str, dict[str, Any]]] = {
             "type": "string",
             "minLength": 1,
             "maxLength": 32,
-            "description": "Delegation target id ('models', 'submit').",
+            "description": (
+                "Delegation target id ('models', 'submit'): codex, opencode, claude-code,"
+                " antigravity, zcode, or Grok Build (cursor, grok, grok-build)."
+            ),
         },
         "task": {
             "type": "string",

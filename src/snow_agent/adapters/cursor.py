@@ -1,22 +1,4 @@
-"""Cursor Agent CLI (``agent`` / ``cursor-agent``) adapter for delegated execution.
-
-Launch contract (research-verified on 2026.11.13-eacade1,
-docs/agent-delegation-research/cursor.md):
-``cursor-agent --print --output-format stream-json --force --trust
---model <policy id> --workspace <project> --add-dir <task-dir> <prompt>``
-with the prompt as a
-positional argv value (``--print``/``-p`` is a boolean flag, unlike
-Antigravity's ``-p <prompt>``). The first ``system/init`` stream-json event
-carries ``session_id``; resume prepends ``--resume <chatId>``. Do **not** call
-``create-chat`` — it prints an id then hangs on the verified build.
-Unattended authorization requires ``--force`` (alias ``--yolo``) plus
-``--trust`` so headless runs neither prompt for workspace trust nor soft-deny
-tool actions. ``subtype=success`` / exit 0 only mean the turn ended; business
-success is decided by the workflow core. Binary discovery prefers the
-specific ``cursor-agent`` name (and ``SNOW_CURSOR_AGENT_PATH``) over the
-generic ``agent`` PATH entry, then fingerprints with ``about --format json`` /
-the dated ``YYYY.MM.DD-<hash>`` version string.
-"""
+"""Shared Grok Build and legacy Cursor Agent CLI adapter."""
 
 from __future__ import annotations
 
@@ -25,394 +7,309 @@ import os
 import re
 import shutil
 import signal
+import subprocess
+import sys
+from dataclasses import dataclass
 from pathlib import Path
 
-from ..core.agent_adapters import (
-    AgentStartSpec,
-    ProbeResult,
-    run_probe,
+from ..core.agent_adapters import AgentStartSpec, ProbeResult, run_probe
+from ..core.delegation_model_policy import (
+    compose_cursor_model_id,
+    decide_cursor_auto,
+    decide_cursor_explicit,
 )
+from ..core.delegation_targets import GROK_BUILD_LABEL
 from ..core.errors import SnowError
 from ..core.model_catalog import parse_cursor_catalog
+from ..core.model_ids import split_flat_model_id
 from ..core.model_selection import ModelSelection, write_selection
 from ._process import JsonlProcess, spawn_jsonl_agent
 
-AGENT_NAME = "cursor"
 MINIMUM_VERSION = (2026, 11, 13)
 STOP_SEQUENCE = ((signal.SIGTERM, 10.0), (signal.SIGKILL, 5.0))
-BINARY_OVERRIDE_ENV = "SNOW_CURSOR_AGENT_PATH"
-BINARY_CANDIDATES = ("cursor-agent", "agent")
-_VERSION_RE = re.compile(r"^(\d{4})\.(\d{1,2})\.(\d{1,2})(?:-[0-9a-fA-F]+)?\s*$")
-_BASE_FLAGS = (
-    "--print",
-    "--output-format",
-    "stream-json",
-    "--force",
-    "--trust",
-)
-NOTE = (
-    "cursor headless via agent/cursor-agent CLI; prefer cursor-agent or"
-    f" {BINARY_OVERRIDE_ENV}; create-chat is not used (hangs after printing id)"
-)
-_STDERR_TAIL = 400
+BINARY_OVERRIDES = ("SNOW_GROK_AGENT_PATH", "SNOW_CURSOR_AGENT_PATH")
+BINARY_CANDIDATES = ("grok", "cursor-agent", "agent")
+_INSTALL = "Install Grok Build or set SNOW_GROK_AGENT_PATH (SNOW_CURSOR_AGENT_PATH also works)"
+_LOGIN = "Run 'grok login' or set XAI_API_KEY on the execution device"
+_MODELS = "Run 'snow-agent delegate models --agent grok' to inspect the live model ids."
+_LEGACY_VERSION = re.compile(r"(\d{4})\.(\d{1,2})\.(\d{1,2})-[0-9a-fA-F]+")
+_GROK_VERSION = re.compile(r"grok (\d+\.\d+\.\d+(?:-[\w.-]+)?)(?:[ \t].*)?")
+_API_KEY_NOTICE = re.compile(r"^You are using (XAI_API_KEY|CURSOR_API_KEY)\.$", re.MULTILINE)
+_BASE_FLAGS = ("--print", "--output-format", "stream-json", "--force", "--trust")
+NOTE = "Grok Build (aliases: cursor, grok, grok-build); sessions use --resume without create-chat"
 
 
-def _version_supported(version: str) -> tuple[bool, str]:
-    match = _VERSION_RE.match(version.strip())
-    if not match:
-        return False, f"unrecognized version output: {version.strip()!r}"
-    triple = tuple(int(part) for part in match.groups())
-    if triple >= MINIMUM_VERSION:
-        return True, ""
-    dots = ".".join(str(part) for part in triple)
-    required = ".".join(str(part) for part in MINIMUM_VERSION)
-    return (
-        False,
-        f"version {dots} is below the required minimum {required}"
-        " (verified baseline 2026.11.13-eacade1)",
+@dataclass(frozen=True)
+class _Binary:
+    path: str
+    version: str
+    grok: bool
+    unavailable_reason: str | None = None
+
+
+def _fingerprint(path: str, *, generic: bool = False) -> _Binary | None:
+    """Bare semver from about is ambiguous; Grok has a branded version banner."""
+    try:
+        probe = run_probe([path, "--version"], timeout_s=15.0)
+        version = probe.stdout.strip() if probe.returncode == 0 else ""
+        match = _GROK_VERSION.fullmatch(version)
+        if match:
+            return _Binary(path, f"grok {match[1]}", grok=True)
+        legacy = _LEGACY_VERSION.fullmatch(version)
+        # A bare date version alone cannot establish the product behind PATH 'agent'.
+        if not legacy or generic:
+            about = run_probe([path, "about", "--format", "json"], timeout_s=15.0)
+            payload = json.loads(about.stdout) if about.returncode == 0 else None
+            version = payload.get("cliVersion", "") if isinstance(payload, dict) else ""
+            version = version.strip() if isinstance(version, str) else ""
+            legacy = _LEGACY_VERSION.fullmatch(version)
+        if legacy:
+            reason = None
+            if tuple(map(int, legacy.groups())) < MINIMUM_VERSION:
+                reason = "Cursor Agent CLI version is below the required minimum 2026.11.13"
+            return _Binary(path, version, grok=False, unavailable_reason=reason)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _discover_binary(override_path: str | None = None) -> tuple[_Binary | None, str | None]:
+    overrides = (("configured binary", override_path),) if override_path else (
+        (name, os.environ.get(name, "").strip()) for name in BINARY_OVERRIDES
     )
-
-
-def _looks_like_cursor(binary: str) -> tuple[bool, str]:
-    """Fingerprint a candidate so a random PATH ``agent`` is not accepted."""
-    try:
-        about = run_probe([binary, "about", "--format", "json"], timeout_s=15.0)
-    except Exception as err:  # noqa: BLE001 - probe reports, never raises
-        return False, f"cursor about failed: {err}"
-    if about.returncode == 0 and about.stdout.strip():
-        try:
-            payload = json.loads(about.stdout)
-        except json.JSONDecodeError:
-            payload = None
-        if isinstance(payload, dict):
-            cli_version = payload.get("cliVersion")
-            # A version-shaped cliVersion fingerprints Cursor even below the
-            # baseline: probe()'s version gate then reports the exact failure.
-            if isinstance(cli_version, str) and _VERSION_RE.match(cli_version.strip()):
-                return True, cli_version.strip()
-    try:
-        version = run_probe([binary, "--version"], timeout_s=15.0).stdout
-    except Exception as err:  # noqa: BLE001
-        return False, f"cursor --version failed: {err}"
-    ok, detail = _version_supported(version)
-    if ok:
-        return True, version.strip()
-    return False, detail or version.strip()
-
-
-def discover_binary() -> tuple[str | None, str | None]:
-    """Locate the Cursor Agent CLI; returns ``(path, unavailable_reason)``."""
-    override = os.environ.get(BINARY_OVERRIDE_ENV, "").strip()
-    if override:
-        path = Path(override)
-        if path.is_file() and os.access(path, os.X_OK):
-            return str(path), None
-        return None, f"{BINARY_OVERRIDE_ENV} points to a missing file: {override}"
-    generic_path: str | None = None
-    generic_detail = ""
-    for name in BINARY_CANDIDATES:
-        found = shutil.which(name)
-        if not found:
+    for source, path in overrides:
+        if not path:
             continue
-        ok, detail = _looks_like_cursor(found)
-        if ok:
-            return found, None
-        if name == "cursor-agent":
+        if not Path(path).is_file() or not os.access(path, os.X_OK):
             return None, (
-                f"found {found!r} but it did not look like Cursor Agent CLI:"
-                f" {detail}"
+                f"{source} points to a missing file or non-executable {GROK_BUILD_LABEL}"
             )
-        generic_path, generic_detail = found, detail
-    if generic_path is not None:
-        return None, (
-            f"found {generic_path!r} but it did not look like Cursor Agent CLI:"
-            f" {generic_detail}; install Cursor CLI or set {BINARY_OVERRIDE_ENV}"
-        )
-    return None, (
-        "the Cursor Agent CLI (cursor-agent/agent) was not found on PATH;"
-        f" install it or set {BINARY_OVERRIDE_ENV}"
+        binary = _fingerprint(str(Path(path).absolute()))
+        reason = f"{source}: unrecognized version output for {GROK_BUILD_LABEL}"
+        return binary, None if binary else reason
+
+    old_binary = None
+    found_candidate = False
+    for name in BINARY_CANDIDATES:
+        path = shutil.which(name)
+        if not path:
+            continue
+        found_candidate = True
+        binary = _fingerprint(str(Path(path).absolute()), generic=name == "agent")
+        if binary and not binary.unavailable_reason:
+            return binary, None
+        if binary and old_binary is None:
+            old_binary = binary
+    if old_binary:
+        return old_binary, None
+    detail = (
+        "unrecognized version output from PATH candidates"
+        if found_candidate else "'grok', 'cursor-agent' and 'agent' not found on PATH"
     )
+    return None, f"{GROK_BUILD_LABEL} unavailable ({detail}); {_INSTALL}"
 
 
 def _login_state(binary: str) -> tuple[bool, str]:
-    api_key = os.environ.get("CURSOR_API_KEY", "").strip()
-    if api_key:
-        return True, "CURSOR_API_KEY is set"
+    for name in ("XAI_API_KEY", "CURSOR_API_KEY"):
+        if os.environ.get(name, "").strip():
+            return True, f"{name} is set"
     try:
-        status = run_probe([binary, "status", "--format", "json"], timeout_s=30.0)
-    except Exception as err:  # noqa: BLE001
-        return False, f"cursor status failed: {err}"
-    detail = (status.stdout or status.stderr).strip()[-_STDERR_TAIL:]
-    if status.returncode == 0 and status.stdout.strip():
-        try:
-            payload = json.loads(status.stdout)
-        except json.JSONDecodeError:
-            return False, detail or "status did not return JSON"
-        if isinstance(payload, dict) and payload.get("isAuthenticated"):
-            method = payload.get("status") or "authenticated"
-            return True, f"authenticated ({method})"
-        message = ""
-        if isinstance(payload, dict):
-            message = str(payload.get("message") or "")
-        return False, message or detail or "Not logged in"
-    return False, detail or f"status exited {status.returncode}"
-
-
-def catalog() -> dict:
-    """The account's model directory (``agent models``); ids are flat.
-
-    Raises ``agent_catalog_unavailable`` when the listing cannot be read;
-    validators treat that as pass-through.
-    """
-    binary, reason = discover_binary()
-    if binary is None:
-        raise SnowError(
-            "agent_binary_missing",
-            f"Cannot read the cursor model catalog: {reason}.",
-            next_steps=(
-                "Install the Cursor Agent CLI (cursor.com/install) or set"
-                f" {BINARY_OVERRIDE_ENV} to the cursor-agent binary.",
-            ),
-        )
-    raw = run_probe([binary, "models"], timeout_s=60.0)
-    if raw.returncode != 0:
-        raise SnowError(
-            "agent_catalog_unavailable",
-            f"agent models exited {raw.returncode}.",
-            next_steps=(raw.stderr.strip()[-400:] or "Check the cursor login on this device.",),
-        )
-    parsed = parse_cursor_catalog(raw.stdout)
-    if not parsed["providers"][0]["models"]:
-        raise SnowError(
-            "agent_catalog_unavailable",
-            "agent models returned no parsable model entries.",
-            next_steps=("Run 'agent models' on this device and check its output.",),
-        )
-    return parsed
-
-
-def composed_model_id(selection: ModelSelection) -> str:
-    """Compose the flat account id from base / reasoning / fast parts.
-
-    The account namespace spells reasoning and the fast tier as suffixes
-    (``grok-4.7-low``, ``gpt-5.3-codex-low-fast``); an id that already ends
-    with a known effort suffix passes through verbatim, and composing on top
-    of it is rejected instead of guessing the native precedence.
-    """
-    from ..core.delegation_model_policy import compose_cursor_model_id
-
+        status = run_probe([binary, "status", "--format", "json"])
+        payload = json.loads(status.stdout) if status.returncode == 0 else None
+        if isinstance(payload, dict) and payload.get("isAuthenticated") is True:
+            return True, "authenticated"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
     try:
-        return compose_cursor_model_id(
-            selection.model or "", selection.reasoning, selection.fast
-        )
-    except SnowError as err:
-        raise _invalid(selection, err.message) from err
-
-
-def launch_model_args(selection: ModelSelection, task_dir: Path) -> list[str]:
-    """``--model`` for the policy choice. Never omits the flag.
-
-    An empty request is resolved from the account catalog and written into
-    ``model-selection.json`` so later rounds keep that standard id. An
-    explicit or already pinned id is rechecked and not replaced.
-    """
-    from ..core.delegation_model_policy import (
-        decide_cursor_auto,
-        decide_cursor_explicit,
-        structural_cursor,
-    )
-
-    if selection.model:
-        composed = composed_model_id(selection)
-        structural = structural_cursor(composed)
-        if not structural.ok:
-            raise structural.as_error()
-        try:
-            data = catalog()
-        except SnowError:
-            if structural.fast:
-                raise SnowError(
-                    "agent_catalog_unavailable",
-                    "Cursor fast tier needs the account catalog to confirm"
-                    " support; Snow will not launch it while the catalog is unread.",
-                    next_steps=(
-                        "Run 'snow-agent delegate models --agent cursor' once"
-                        " the account catalog is readable.",
-                    ),
-                ) from None
-            return ["--model", composed]
-        ids = [entry["model"] for entry in data["providers"][0]["models"]]
-        decision = decide_cursor_explicit(composed, ids)
-    else:
-        if selection.reasoning or selection.fast:
-            composed_model_id(selection)
-        data = catalog()
-        ids = [entry["model"] for entry in data["providers"][0]["models"]]
-        native_default = data.get("native_default")
-        native = native_default.get("model") if isinstance(native_default, dict) else None
-        if not isinstance(native, str):
-            native = None
-        decision = decide_cursor_auto(native, ids)
-        if decision.ok and decision.model:
-            write_selection(task_dir, ModelSelection(model=decision.model))
-    if not decision.ok or not decision.model:
-        raise decision.as_error()
-    return ["--model", decision.model]
-
-
-def validate_selection(selection: ModelSelection) -> None:
-    """Check the composed id against the live catalog when it is readable."""
-    if selection.is_empty() or not selection.model:
-        if selection.model or selection.reasoning or selection.fast:
-            composed_model_id(selection)  # still enforce composition conflicts
-        return
-    model_id = composed_model_id(selection)
-    try:
-        data = catalog()
-    except SnowError:
-        return
-    ids = {entry["model"] for entry in data["providers"][0]["models"]}
-    if model_id not in ids:
-        raise _invalid(selection, f"model {model_id!r} is not in the catalog")
-
-
-def _invalid(selection: ModelSelection, why: str) -> SnowError:
-    return SnowError(
-        "agent_model_invalid",
-        f"The cursor model selection was rejected: {why}.",
-        next_steps=(
-            "Run 'snow-agent delegate models --agent cursor' for the model"
-            " ids this device's account offers.",
-        ),
-        details=selection.to_json(),
-    )
-
-
-def selection_args(selection: ModelSelection) -> list[str]:
-    """``--model <composed-id>`` when a selection names a model."""
-    if not selection.model:
-        return []
-    return ["--model", composed_model_id(selection)]
+        models = run_probe([binary, "models"])
+        notice = _API_KEY_NOTICE.search(f"{models.stdout}\n{models.stderr}")
+        if models.returncode == 0 and notice:
+            return True, f"CLI reports using {notice[1]}"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return False, "Not logged in or using an API key"
 
 
 def probe() -> ProbeResult:
-    """Check binary fingerprint, version baseline and login / API key."""
-    result = ProbeResult(agent=AGENT_NAME, available=True, note=NOTE)
-    binary, reason = discover_binary()
+    """Check the executable, supported version and native authentication."""
+    result = ProbeResult(agent="cursor", available=True, note=NOTE)
+    binary, reason = _discover_binary()
     if binary is None:
         result.available = False
         result.unavailable_reason = reason
         result.checks.append({"name": "binary", "result": "fail", "detail": reason})
         return result
-    result.checks.append({"name": "binary", "result": "pass", "detail": binary})
-    try:
-        version = run_probe([binary, "--version"]).stdout
-    except Exception as err:  # noqa: BLE001
+    result.checks.append({"name": "binary", "result": "pass", "detail": binary.path})
+    reason = binary.unavailable_reason
+    result.checks.append({
+        "name": "version",
+        "result": "fail" if reason else "pass",
+        "detail": reason or binary.version,
+    })
+    if reason:
         result.available = False
-        reason = f"cursor --version failed: {err}"
         result.unavailable_reason = reason
-        result.checks.append({"name": "version", "result": "fail", "detail": reason})
         return result
-    ok, detail = _version_supported(version)
-    result.checks.append(
-        {
-            "name": "version",
-            "result": "pass" if ok else "fail",
-            "detail": detail or version.strip(),
-        }
-    )
-    if not ok:
-        result.available = False
-        result.unavailable_reason = detail
-        return result
-    logged_in, login_detail = _login_state(binary)
-    result.checks.append(
-        {
-            "name": "login",
-            "result": "pass" if logged_in else "fail",
-            "detail": login_detail,
-        }
-    )
+    logged_in, detail = _login_state(binary.path)
+    result.checks.append({
+        "name": "login", "result": "pass" if logged_in else "fail", "detail": detail
+    })
+    result.available = logged_in
     if not logged_in:
-        result.available = False
-        result.unavailable_reason = (
-            "cursor is not logged in on this device; run 'agent login' or set"
-            " CURSOR_API_KEY"
-        )
+        result.unavailable_reason = f"{GROK_BUILD_LABEL} is not logged in; {_LOGIN}"
     return result
 
 
+def _require_binary(override_path: str | None = None) -> _Binary:
+    binary, reason = _discover_binary(override_path)
+    if binary is None or binary.unavailable_reason:
+        raise SnowError(
+            "agent_binary_missing",
+            reason if binary is None else binary.unavailable_reason,
+            next_steps=(f"{_INSTALL}.",),
+        )
+    return binary
+
+
+def _read_catalog(binary: _Binary) -> dict:
+    try:
+        raw = run_probe([binary.path, "models"], timeout_s=60.0)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise _catalog_error() from None
+    if raw.returncode == 0:
+        parsed = parse_cursor_catalog(raw.stdout)
+        if parsed["providers"][0]["models"]:
+            return parsed
+    raise _catalog_error()
+
+
+def _catalog_error() -> SnowError:
+    return SnowError(
+        "agent_catalog_unavailable",
+        f"{GROK_BUILD_LABEL} did not return a readable model catalog.",
+        next_steps=(f"{_LOGIN}.", "Check the output of 'grok models' on the execution device."),
+    )
+
+
+def catalog() -> dict:
+    return _read_catalog(_require_binary())
+
+
+def _invalid(selection: ModelSelection, why: str) -> SnowError:
+    return SnowError(
+        "agent_model_invalid",
+        f"The Grok Build model selection was rejected: {why}.",
+        next_steps=(_MODELS,),
+        details=selection.to_json(),
+    )
+
+
+def composed_model_id(selection: ModelSelection) -> str:
+    """Compose the native id for the legacy Cursor CLI."""
+    try:
+        return compose_cursor_model_id(selection.model or "", selection.reasoning, selection.fast)
+    except SnowError as err:
+        raise _invalid(selection, err.message) from err
+
+
+def launch_model_args(selection: ModelSelection, task_dir: Path, binary: _Binary) -> list[str]:
+    data = _read_catalog(binary)
+    ids = [entry["model"] for entry in data["providers"][0]["models"]]
+    if selection.model:
+        _, effort, fast = split_flat_model_id(selection.model.lower())
+        if (selection.fast or fast) and not data["fast_supported"]:
+            raise _invalid(selection, "this target currently offers no fast tier")
+        if binary.grok:
+            model = selection.model
+            if selection.fast and not fast:
+                model = f"{model}-fast"
+            if effort and selection.reasoning and effort != selection.reasoning:
+                raise _invalid(selection, f"model {model!r} already pins reasoning {effort!r}")
+        else:
+            model = composed_model_id(selection)
+        decision = decide_cursor_explicit(model, ids)
+    else:
+        if selection.reasoning or selection.fast:
+            raise _invalid(selection, "--reasoning and --fast require --model")
+        native = (data.get("native_default") or {}).get("model")
+        decision = decide_cursor_auto(native, ids)
+        if decision.ok and decision.model:
+            write_selection(task_dir, ModelSelection(model=decision.model))
+    if not decision.ok or not decision.model:
+        raise decision.as_error()
+    args = ["--model", decision.model]
+    if binary.grok and selection.reasoning:
+        args += ["--reasoning-effort", selection.reasoning]
+    return args
+
+
 class CursorProcess(JsonlProcess):
-    """One ``agent --print`` round: session_id from init/result events."""
+    """Read native session ids and keep raw CLI diagnostics out of task logs."""
+
+    def _read_stderr(self) -> None:
+        assert self._proc.stderr is not None
+        while self._proc.stderr.read(8192):
+            self.stderr_tail = f"{GROK_BUILD_LABEL} wrote to stderr; check the execution device."
 
     def _handle_event(self, event: dict) -> None:
         kind = event.get("type")
-        if kind == "system" and event.get("subtype") == "init":
-            session_id = event.get("session_id")
-            if self.session_id is None and isinstance(session_id, str) and session_id:
-                self.session_id = session_id
-        elif kind == "result":
-            session_id = event.get("session_id")
-            if isinstance(session_id, str) and session_id:
-                self.session_id = session_id
+        session_id = event.get("session_id")
+        if not isinstance(session_id, str) or not session_id:
+            return
+        if kind == "result" or (
+            kind == "system" and event.get("subtype") == "init" and self.session_id is None
+        ):
+            self.session_id = session_id
 
 
 class CursorAdapter:
-    """Launch and resume Cursor Agent CLI rounds with the verified argument set."""
+    """Launch and resume both editions of the same delegation product."""
 
     def __init__(self, binary: str | None = None) -> None:
         self._binary = binary
 
-    def _resolve_binary(self) -> str:
-        if self._binary:
-            return self._binary
-        binary, reason = discover_binary()
-        if binary is None:
-            raise SnowError(
-                "agent_binary_missing",
-                f"Cannot start cursor: {reason}.",
-                next_steps=(
-                    "Install the Cursor Agent CLI (cursor.com/install) or set"
-                    f" {BINARY_OVERRIDE_ENV} to the cursor-agent binary.",
-                ),
-            )
-        return binary
-
     def _argv(self, spec: AgentStartSpec, *, session_id: str | None = None) -> list[str]:
-        binary = self._resolve_binary()
+        binary = _require_binary(self._binary)
         selection = spec.selection or ModelSelection()
-        # --resume before the positional prompt so parsers never treat the chat
-        # id as prompt text; --print is a boolean flag (prompt is positional).
-        argv = [binary]
+        flags = list(_BASE_FLAGS)
+        if binary.grok:
+            flags.append("--always-approve")
+        argv = [binary.path]
         if session_id is not None:
             argv += ["--resume", session_id]
         argv += [
-            *_BASE_FLAGS,
-            *launch_model_args(selection, spec.task_dir),
+            *flags,
+            *launch_model_args(selection, spec.task_dir, binary),
             "--workspace",
             str(spec.cwd),
-            "--add-dir",
-            str(spec.task_dir),
-            spec.prompt,
         ]
-        return argv
+        cwd = spec.cwd.resolve()
+        task_dir = spec.task_dir.resolve()
+        # Grok Build restores the session's folders and rejects --add-dir
+        # alongside --resume. Legacy Cursor accepts the two together.
+        inherits_folders = binary.grok and session_id is not None
+        if not inherits_folders and not (
+            cwd.is_relative_to(task_dir) or task_dir.is_relative_to(cwd)
+        ):
+            argv += ["--add-dir", str(spec.task_dir)]
+        return [*argv, spec.prompt]
 
     def _spawn(self, argv: list[str], spec: AgentStartSpec) -> CursorProcess:
+        if argv[-3] == "--add-dir":
+            argv = [sys.executable, "-m", "snow_agent.adapters._cursor_launch", *argv]
         return spawn_jsonl_agent(
             argv,
             spec,
-            product="cursor",
+            product=GROK_BUILD_LABEL,
             stop_sequence=STOP_SEQUENCE,
             prompt_stdin=False,
             process_cls=CursorProcess,
         )
 
     def start(self, spec: AgentStartSpec) -> CursorProcess:
-        """Fresh session: prompt as the trailing positional argument."""
         return self._spawn(self._argv(spec), spec)
 
     def resume(self, session_id: str, spec: AgentStartSpec) -> CursorProcess:
-        """Continue the same chat with ``--resume <chatId>``."""
         if not session_id:
             raise SnowError(
                 "agent_session_missing",

@@ -20,6 +20,8 @@ These `--agent` values are supported for `delegate submit`:
 
 {{DELEGATION_AGENT_BULLETS}}
 
+`grok`, `grok-build`, and `cursor` all select the same Grok Build target.
+
 Confirm what is actually usable on the current device with
 `snow-agent delegate targets`.
 

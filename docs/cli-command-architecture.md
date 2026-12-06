@@ -218,9 +218,9 @@ SIDE EFFECTS
 
 ### 9.2 `doctor`：离线优先的结构化诊断树
 
-`snow-agent doctor [--only CATEGORY] [--network] [--config PATH] [--timeout DURATION] [--strict]` 覆盖 7 个诊断域：`env`（python/git/shell/CLI 解析/配置目录）、`models`（配置与凭据离线校验、目录缓存 TTL）、`search`、`daemon`（进程判活 + 只读打开 `tasks.sqlite3` 核对 schema 与 blocked/unknown 计数）、`hosts`（含 legacy SSH 告警）、`adapters`（六大委派目标 `probe_target` 探测，并发上限 6、单目标受 `--timeout` 约束）与 `jobs`。每个检查产出 `pass|warn|fail|skip` 与可执行 `next_steps`；`--json` 输出 `{schema_version, ok, status, mode, duration_ms, summary, categories, next_steps}`；退出码 0 除 `fail`（或 `--strict` 下有 `warn`）外恒为 0。
+`snow-agent doctor [--only CATEGORY] [--network] [--config PATH] [--timeout DURATION] [--strict]` 覆盖 7 个诊断域：`env`（python/git/shell/CLI 解析/配置目录）、`models`（配置与凭据离线校验、目录缓存 TTL）、`search`、`daemon`（进程判活 + 只读打开 `tasks.sqlite3` 核对 schema 与 blocked/unknown 计数）、`hosts`（含 legacy SSH 告警）、`adapters`（六个委派目标的原生探测，Grok Build 三个名字共用一次探测，并发上限 6、单目标受 `--timeout` 约束）与 `jobs`。每个检查产出 `pass|warn|fail|skip` 与可执行 `next_steps`；`--json` 输出 `{schema_version, ok, status, mode, duration_ms, summary, categories, next_steps}`；退出码 0 除 `fail`（或 `--strict` 下有 `warn`）外恒为 0。
 
-- 默认完全离线：无任何网络请求、无副作用（SQLite 一律 `mode=ro` 只读打开）。
+- 默认基于本地配置和原生 CLI 探测，SQLite 以 `mode=ro` 打开。原生 CLI 可访问账号服务。
 - `--network` 增加受 `--timeout` 约束的并发只读探针：已配对 host 各发一次 `targets` RPC，模型端点按去重后的 `(provider, protocol, base_url)` 各发一次 `/models` 列表调用（401/403 → fail，无列表路由 → warn，超时/不可达 → fail）。
 - 全程零凭据：探测结果、错误摘要与日志均不含密钥、token 或消息正文（`tests/test_no_secret_leak.py` 断言保护）。
 
@@ -299,7 +299,7 @@ snow-agent task report t-0000000000000000 --stage committed --evidence-file /abs
 ## 11. Delegate：完整项目变更任务与外部 Agent
 
 ```bash
-# 可用目标以执行设备实际探测结果为准（codex / opencode / claude-code / antigravity / zcode / cursor）
+# 可用目标以执行设备实际探测结果为准（codex / opencode / claude-code / antigravity / zcode / Grok Build（cursor、grok、grok-build））
 snow-agent delegate targets --host main
 snow-agent delegate models --agent codex
 
@@ -321,9 +321,9 @@ snow-agent delegate submit --cwd /workspace/repo --agent codex --title '修复�
 
 - 项目队列由执行端维护，以设备身份 + 仓库公共目录 + 提交时绑定的交付分支为键。原工作区、其子目录、以及 `--deliver-from` 指向同一分支的隔离 worktree 共用一条 FIFO；不同分支可各自排队，重叠仓库仍不并发写入。B 把核实提交合回该分支后 C 才启动；C 使用独立新会话，先读 B 合回后的真实源码。失败、污染、交付分支被外部改动或状态不明时由 B 阻塞 C。分支名、共同历史或 worktree 路径不能代替可核验的检出。
 - 排队情况和阻塞原因通过 `task list/show` 展示，人工处理后用 `task resume` 恢复具体任务；不开放独立队列管理命令组。
-- `targets` 只列已交付、通过接入验收且当前设备探测可用的目标（二进制、已验证版本基线、登录态/凭据，opencode 另查无人值守安全的权限配置，zcode 另查 node 运行时、套餐缓存与一次最小 ping 探针）；缺失目标返回 `unavailable_reason` 而不要求额外诊断命令。其他 Agent 依据独立调研逐个接入，不预注册全部产品。Adapter 的启动/观察/续接/取消接口与业务完成核验分离，CLI/MCP/Snow 内置 Agent 复用同一 Core。
-- **Adapter 模块契约**：每个目标一个模块（`src/snow_agent/adapters/<product>.py`），导出 `AGENT_NAME`、`probe()`、`Adapter`（`start` 新会话 / `resume` 续接，返回的进程对象承载轮次事件与受控停止）与可选 `STOP_SEQUENCE`；只有已交付且通过接入验收的目标才登记到 `core/agent_adapters.py` 的注册表，`probe_target` / `adapter_for` / `stop_sequence` / `native_viewer` 按目标名分发，未注册名字返回 `unknown_agent`。取消默认 SIGTERM→SIGKILL 阶梯，antigravity 按产品中断路径覆写为 SIGINT→SIGTERM→SIGKILL。
-- 各 Adapter 以产品自身验证过的非交互参数集启动，且统一显式全放行（与人用全权限一致）：codex 以 `codex exec --json --dangerously-bypass-approvals-and-sandbox` 执行、续接经 `codex exec resume <session-id>`（续接拒绝 `-C`/沙盒旗标并继承原会话策略）；opencode 以 `run --format json --auto`（提示词走 stdin）；claude-code 以 `-p --output-format stream-json --verbose --permission-mode bypassPermissions`（提示词走 stdin）；antigravity 以 `--dangerously-skip-permissions` 且提示词走 `-p` argv；zcode 以 `node <zcode.cjs> --cwd <项目> --mode yolo --json --prompt <提示词>` 执行（提示词走 argv，方案快照经 `--attach` 注入新会话轮，bundle 路径经候选探测或 `SNOW_ZCODE_CJS_PATH` 指定）、续接经 `--resume <session-id>`（轮次中途因凭据过期终止且未取得会话标识时经 `--continue` 续接当前目录最新会话）；cursor 以 `--print --output-format stream-json --force --trust`。各目标版本基线与探测门槛见 [docs/design.md](design.md)。Daemon 保存输入、轮次、回报、验证、提交意图和会话引用；跨设备调用只经 HTTP 配对通道转发到执行端 daemon 的 `/v1/rpc`（一次一个 JSON 请求与响应），重试复用同一 request id，执行端按幂等键去重，丢失响应不会产生第二个任务。
+- `targets` 列出已交付的名字及当前设备探测状态（二进制、已验证版本基线、登录态/凭据，opencode 另查无人值守安全的权限配置，zcode 另查 node 运行时、套餐缓存与一次最小 ping 探针）；缺失目标返回 `unavailable_reason` 而不要求额外诊断命令。其他 Agent 依据独立调研逐个接入，不预注册全部产品。Adapter 的启动/观察/续接/取消接口与业务完成核验分离，CLI/MCP/Snow 内置 Agent 复用同一 Core。
+- **Adapter 模块契约**：每个产品一个模块（`src/snow_agent/adapters/<product>.py`），导出 `probe()`、`Adapter`（`start` 新会话 / `resume` 续接，返回的进程对象承载轮次事件与受控停止）与可选 `STOP_SEQUENCE`；只有已交付且通过接入验收的目标才登记到 `core/agent_adapters.py` 的注册表，`probe_target` / `adapter_for` / `stop_sequence` / `native_viewer` 按目标名分发，未注册名字返回 `unknown_agent`。Grok Build 的 `cursor`、`grok`、`grok-build` 都指向同一个模块，提交保留原名，`targets` 与 `doctor` 对这三个名字复用一次探测。取消默认 SIGTERM→SIGKILL 阶梯，antigravity 按产品中断路径覆写为 SIGINT→SIGTERM→SIGKILL。
+- 各 Adapter 以产品自身验证过的非交互参数集启动，且统一显式全放行（与人用全权限一致）：codex 以 `codex exec --json --dangerously-bypass-approvals-and-sandbox` 执行、续接经 `codex exec resume <session-id>`（续接拒绝 `-C`/沙盒旗标并继承原会话策略）；opencode 以 `run --format json --auto`（提示词走 stdin）；claude-code 以 `-p --output-format stream-json --verbose --permission-mode bypassPermissions`（提示词走 stdin）；antigravity 以 `--dangerously-skip-permissions` 且提示词走 `-p` argv；zcode 以 `node <zcode.cjs> --cwd <项目> --mode yolo --json --prompt <提示词>` 执行（提示词走 argv，方案快照经 `--attach` 注入新会话轮，bundle 路径经候选探测或 `SNOW_ZCODE_CJS_PATH` 指定）、续接经 `--resume <session-id>`（轮次中途因凭据过期终止且未取得会话标识时经 `--continue` 续接当前目录最新会话）；Grok Build 以 `--print --output-format stream-json --force --trust --always-approve --workspace` 执行，提示词走位置参数。各目标版本基线与探测门槛见 [docs/design.md](design.md)。Daemon 保存输入、轮次、回报、验证、提交意图和会话引用；跨设备调用只经 HTTP 配对通道转发到执行端 daemon 的 `/v1/rpc`（一次一个 JSON 请求与响应），重试复用同一 request id，执行端按幂等键去重，丢失响应不会产生第二个任务。
 
 ## 12. Agent：内置 Agent Loop 与模型配置
 
@@ -392,7 +392,7 @@ snow-agent agent run --goal '从 notes/ 生成 summary.md' --check 'test -s summ
 
 **P0 — 命令复用/设备配对/基础 Scheduler**：`help`、`init`、`host`、`exec`、`command`、`job`、`task` 最小集、`daemon`、`config`、`doctor`。其中 `help`、`init`、`skill`、`upgrade`、`host`（配对）、`command`、`exec`（本机）、委派链路 `task`、`daemon`（含 `--port` 监听）、内置 Agent `agent` 与运维自动化三件套 `job`、`config`、`doctor` 均已交付（`job` 为 interval/cron 采集-粗筛-动作闭环，`config` 只读脱敏，`doctor` 离线诊断树）。验收为外部 Agent 只靠帮助完成设备配对、跨设备委派、持久命令注册、Job 创建与任务查询。
 
-**P1 — 持久委派与项目串行流程（已交付）**：任务持久化（SQLite）、Daemon/Worker 双进程、内部项目队列、preflight 既有改动自动提交、分阶段上报、有限补报循环与崩溃恢复；已交付 Codex / OpenCode / Claude Code / Antigravity / ZCode / Cursor 六个 Adapter，跑通实现与自测 → CLI 校验上报 → CLI 受控提交 → 核验 → 下一任务闭环。`--workflow` 默认 `coding`（兼容旧名 `code-change`）；`free` 对六个目标只运行提示词并在末尾追加上报说明、不进入提交阶段。查看与恢复收敛到 task list/show/cancel/resume。验收分两层：完整本机闭环场景矩阵（单任务、同项目 B/C 串行、漏报补报同会话续接、无变更结项、查询与取消、崩溃恢复）以脚本化假 CLI（conftest 的 `fake_opencode_bin` / `fake_claude_bin` / `fake_agy_bin` / `fake_zcode_bin` / `fake_cursor_bin`）驱动真实 daemon/Worker/SQLite/IPC 纳入 pytest，共享矩阵在 `tests/_agent_matrix.py`；Codex 已以当前契约通过真实 CLI 的单任务与无变更闭环，其他目标的当前契约真实闭环仍待逐个补测（见 [docs/design.md](design.md)）。幂等键去重与崩溃恢复经同一设施验证；HTTP 配对转发经本机回环双部署与 CLI 双设备端到端验收。
+**P1 — 持久委派与项目串行流程（已交付）**：任务持久化（SQLite）、Daemon/Worker 双进程、内部项目队列、preflight 既有改动自动提交、分阶段上报、有限补报循环与崩溃恢复；已交付 Codex / OpenCode / Claude Code / Antigravity / ZCode / Grok Build 六个 Adapter，跑通实现与自测 → CLI 校验上报 → CLI 受控提交 → 核验 → 下一任务闭环。`--workflow` 默认 `coding`（兼容旧名 `code-change`）；`free` 对六个目标只运行提示词并在末尾追加上报说明、不进入提交阶段。查看与恢复收敛到 task list/show/cancel/resume。验收分两层：完整本机闭环场景矩阵（单任务、同项目 B/C 串行、漏报补报同会话续接、无变更结项、查询与取消、崩溃恢复）以脚本化假 CLI（conftest 的 `fake_opencode_bin` / `fake_claude_bin` / `fake_agy_bin` / `fake_zcode_bin` / `fake_cursor_bin` / `fake_grok_bin`）驱动真实 daemon/Worker/SQLite/IPC 纳入 pytest，共享矩阵在 `tests/_agent_matrix.py`；Codex 已以当前契约通过真实 CLI 的单任务与无变更闭环，其他目标的当前契约真实闭环仍待逐个补测（见 [docs/design.md](design.md)）。幂等键去重与崩溃恢复经同一设施验证；HTTP 配对转发经本机回环双部署与 CLI 双设备端到端验收。
 
 **P2 — 统一入口与高级自主协作**：Snow 自有 Agent Loop/TUI 与 Goal 闭环已交付（`agent`，见第 12 节）；其余按实际需求逐个增加已验收 Adapter，提供 stdio MCP、增强能力描述、额度感知与安全路由；固定流程积累实践后再评估工作流配置化。CLI/MCP/Agent 复用同一 Core；不依赖 Snow 自身 LLM 才能使用 Delegate。
 

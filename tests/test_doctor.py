@@ -1,9 +1,7 @@
 """``doctor`` diagnostic tree tests.
 
-Offline mode runs with no network at all; network probes are exercised
-through monkeypatched seams (the RPC transport and the endpoint prober),
-which keeps the checks hermetic while still covering the pass / auth /
-timeout / unreachable verdict mapping.
+The paired RPC and model endpoint probes added by --network use
+monkeypatched transports to cover pass, auth, timeout and unreachable verdicts.
 """
 
 from __future__ import annotations
@@ -264,10 +262,11 @@ def test_doctor_hosts_broken_config_fails(snow_config: Path) -> None:
 # ---- adapters domain -----------------------------------------------------------------
 
 
-def test_doctor_adapters_reports_all_six_targets(snow_config: Path) -> None:
+def test_doctor_adapters_reports_all_target_names(snow_config: Path) -> None:
     result = doctor.run_doctor(only="adapters")
     ids = [check["id"] for check in result["categories"][0]["checks"]]
-    for agent in ("codex", "opencode", "claude-code", "antigravity", "zcode", "cursor"):
+    agents = ("codex", "opencode", "claude-code", "antigravity", "zcode", "cursor", "grok", "grok-build")
+    for agent in agents:
         assert f"adapters.{agent}" in ids
     # Whatever the machine has installed, every check is a legal verdict.
     for check in result["categories"][0]["checks"]:

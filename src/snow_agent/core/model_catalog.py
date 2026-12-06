@@ -267,44 +267,49 @@ def claude_static_catalog(default_model: str | None) -> dict[str, Any]:
 
 
 def parse_cursor_catalog(text: str) -> dict[str, Any]:
-    """Normalize ``agent models`` (``id - label`` lines, fast/effort in ids).
-
-    Ids are account-scoped: ``auto`` and the ``-fast`` suffixed variants are
-    part of the same flat namespace, and every id passes to
-    ``agent --model`` verbatim.
-    """
+    """Normalize Grok Build bullets and legacy Cursor ``id - label`` rows."""
     models = []
+    native_default = None
+    current = None
+    marked_default = None
+    has_bullets = False
     for line in text.splitlines():
         stripped = line.strip()
-        if not stripped or stripped.startswith("Available models") or " - " not in stripped:
+        if stripped.startswith("Default model:"):
+            native_default = stripped.removeprefix("Default model:").strip() or None
             continue
-        model_id = stripped.split(" - ", 1)[0].strip()
-        if not model_id or " " in model_id:
+        bullet = re.fullmatch(r"[-*]\s+(\S+)(?:\s+\(default\))?", stripped)
+        if bullet:
+            model_id = bullet[1]
+            has_bullets = True
+        elif " - " in stripped:
+            model_id = stripped.split(" - ", 1)[0].strip()
+        else:
+            continue
+        if not re.fullmatch(r"\S+", model_id):
             continue
         base, effort, fast = split_flat_model_id(model_id)
-        entry = _model_entry(model_id, reasoning=[effort] if effort else None, fast=fast)
-        if base != model_id:
-            entry["base"] = base
-        if stripped.rstrip().endswith("(current)"):
-            entry["current"] = True
-        models.append(entry)
-    default = next(
-        ({"provider": None, "model": m["model"]} for m in models if m.pop("current", False)),
-        None,
-    )
+        models.append(
+            _model_entry(model_id, reasoning=[effort] if effort else None, fast=fast, base=base)
+        )
+        if stripped.endswith("(current)"):
+            current = model_id
+        elif stripped.endswith("(default)"):
+            marked_default = model_id
+    default = native_default or current or marked_default
     return _apply_cursor_policy({
         "agent": "cursor",
         "source": "cli-catalog",
-        "source_command": "agent models",
+        "source_command": "grok models" if has_bullets else "cursor-agent models",
         "provider_mode": "none",
-        "fast_supported": True,
+        "fast_supported": any(model["fast"] for model in models),
         "providers": [{"provider": None, "models": models}],
-        "default": default,
+        "default": {"provider": None, "model": default} if default else None,
         "notes": (
-            "Ids are account-scoped; reasoning strength and the fast speed"
-            " tier are suffixes of the flat id. Bracket overrides"
-            " (model[effort=...,fast=...]) were rejected for this account's"
-            " ids; Snow composes the suffixed id instead."
+            "Grok Build takes reasoning effort separately. Fast requires a listed"
+            " and policy-approved fast id."
+            if has_bullets
+            else "This legacy catalog encodes reasoning strength and fast as model-id suffixes."
         ),
     })
 
