@@ -1085,73 +1085,6 @@ def _call_session_factory(
     return factory(entry, tools, limits=limits, primer=primer)
 
 
-class ServiceSnowOps:
-    """Snow capability backend for the built-in agent's ``Snow`` tool.
-
-    Each method resolves the module-level service function at call time, so
-    tests monkeypatching ``services.*`` stay effective. The operation and
-    parameter validation lives in the tool layer
-    (:mod:`~snow_agent.core.agent_capability_tools`); this class only adapts
-    the service functions to the ``SnowOps`` interface.
-    """
-
-    def targets(self, *, host: str) -> Any:
-        return delegate_targets(host=host)
-
-    def models(self, *, agent: str, host: str) -> Any:
-        return delegate_models(agent, host=host)
-
-    def daemon_status(self) -> Any:
-        return daemon_status()
-
-    def submit(
-        self,
-        *,
-        cwd: str,
-        agent: str,
-        host: str = "local",
-        task: str | None = None,
-        title: str | None = None,
-        workflow: str | None = None,
-        provider: str | None = None,
-        model: str | None = None,
-        reasoning: str | None = None,
-        fast: bool = False,
-    ) -> Any:
-        return submit_delegation(
-            cwd=cwd,
-            agent=agent,
-            task=task,
-            title=title,
-            host=host,
-            workflow=workflow,
-            provider=provider,
-            model=model,
-            reasoning=reasoning,
-            fast=fast,
-        )
-
-    def task_list(
-        self, *, host: str, view: str, limit: int | None, cursor: str | None
-    ) -> Any:
-        return list_delegations(host=host, view=view, limit=limit, cursor=cursor)
-
-    def task_show(self, *, task_id: str, host: str) -> Any:
-        return show_delegation(task_id, host=host)
-
-    def task_cancel(self, *, task_id: str, host: str) -> Any:
-        return cancel_delegation(task_id, host=host)
-
-    def task_pause(self, *, task_id: str, host: str) -> Any:
-        return pause_delegation(task_id, host=host)
-
-    def task_resume(self, *, task_id: str, host: str) -> Any:
-        return resume_delegation(task_id, host=host)
-
-    def task_delete(self, *, task_id: str, host: str) -> Any:
-        return delete_delegation(task_id, host=host)
-
-
 def _files_payload(files: Any) -> list[dict[str, str]]:
     """The ``[{path, change}]`` detail entries for a turn's FileChange tuple."""
     return [{"path": change.path, "change": change.change} for change in files]
@@ -1297,7 +1230,7 @@ def agent_run_task(
                 f"Workspace root {root} is not an existing directory.",
                 next_steps=("Point the agent at an existing workspace directory.",),
             )
-        tools = AgentTools(root, snow_ops=ServiceSnowOps(), model_config_path=config.config_path)
+        tools = AgentTools(root, model_config_path=config.config_path)
         session = _call_session_factory(
             _build_session,
             entry,
@@ -1306,22 +1239,29 @@ def agent_run_task(
             thinking=opened.thinking,
             initial_history=opened.messages,
         )
+        # A task written as an explicit /{skill-name} command reaches the
+        # model with the skill body; the stored turn keeps the command text.
+        invocation = tools.resolve_skill(task)
+        model_task = invocation.text if invocation is not None else task
+        first_turn = True
 
         def _commit(user_text: str, completed: dict[str, Any]) -> None:
+            nonlocal first_turn
             controller.commit_finished_turn(
                 session,
-                user_text=user_text,
+                user_text=task if first_turn else user_text,
                 reply=completed["reply"],
                 files=completed["files"],
                 entry=entry,
                 thinking=opened.thinking,
             )
+            first_turn = False
 
         try:
             turn = asyncio.run(
                 run_turns_until_background_done(
                     session=session,
-                    task=task,
+                    task=model_task,
                     api_key=api_key,
                     consume_turn=_consume_one_turn,
                     commit_turn=_commit,
@@ -1380,7 +1320,6 @@ def agent_run_goal(
         cwd=cwd,
         session_id=session_id,
         continue_latest=continue_latest,
-        snow_ops=ServiceSnowOps(),
         build_session=lambda entry, tools, **kwargs: _call_session_factory(
             _build_session, entry, tools, **kwargs
         ),

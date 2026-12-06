@@ -1411,25 +1411,6 @@ def test_tool_compact_semantics_for_all_tool_categories() -> None:
                 },
             },
         ),
-        ToolCallStarted(name="Skill", call_id="sk1", arguments={"name": "snow"}),
-        ToolCallFinished(
-            name="Skill",
-            call_id="sk1",
-            ok=True,
-            result={"ok": True, "data": {"name": "snow", "source": "builtin"}},
-        ),
-        ToolCallStarted(
-            name="Snow",
-            call_id="sn1",
-            arguments={"operation": "submit", "agent": "codex", "title": "Fix bug"},
-        ),
-        ToolCallFinished(
-            name="Snow",
-            call_id="sn1",
-            ok=True,
-            duration_ms=300,
-            result={"ok": True, "data": {"submission": {"task": {"id": "t-abc"}}}},
-        ),
         ToolCallStarted(name="Read", call_id="r2", arguments={"path": "missing.py"}),
         ToolCallFinished(
             name="Read",
@@ -1449,8 +1430,6 @@ def test_tool_compact_semantics_for_all_tool_categories() -> None:
     assert "  ╰─ FAILED tests/bad.py::test_x - AssertionError: 1 != 2" in lines
     assert '✓ WebSearch "python difflib" · 1 result (tavily, failover) · 650ms' in lines
     assert "✓ WebFetch https://example.com/guide · Guide · 11 B · 820ms" in lines
-    assert "✓ Skill snow · loaded [builtin]" in lines
-    assert '✓ Snow submit codex "Fix bug" · queued t-abc · 300ms' in lines
     assert "✗ Read missing.py · failed (not_found)" in lines
     assert "  ╰─ Path 'missing.py' does not exist." in lines
 

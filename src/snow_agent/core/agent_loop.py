@@ -2,10 +2,9 @@
 
 Drives one user turn against a selected model: streams the model response
 through a :class:`~snow_agent.core.model_adapter.ModelAdapter`, executes the
-tools the model calls (the workspace file tools, the Skill / SkillCreate /
-Snow capability tools and the WebFetch / WebSearch web tools; each call runs
-on a worker thread so a blocking Snow RPC or a slow fetch cannot freeze the
-UI), pairs every tool call id with exactly one
+tools the model calls (the workspace file tools and the WebFetch / WebSearch
+web tools; each call runs on a worker thread so a slow fetch cannot freeze
+the UI), pairs every tool call id with exactly one
 result and keeps requesting the model until it produces a final answer.
 The TUI and ``agent run`` consume the same :class:`AgentSession` turn events.
 
@@ -34,8 +33,11 @@ Guarantees:
   safe step boundaries — after a tool batch is fully paired, or right after
   a tool-free response instead of finishing the turn — and are announced
   with a ``SteerInjected`` event. Queue items are never injected mid-turn.
-  Steers injected into a turn that later cancels or fails roll back with the
-  turn and are listed on the terminal event's ``rolled_back_steers``.
+  An item carries the text the model receives (``InboxItem.model_text``),
+  which differs from what the user typed for an explicit ``/{skill-name}``
+  command. Steers injected into a turn that later cancels or fails roll
+  back with the turn and are listed on the terminal event's
+  ``rolled_back_steers``.
 - Cancellation is requested via :meth:`AgentSession.cancel` (an asyncio
   event set from the caller's context); the loop stops between stream
   chunks, during each tool execution and between batches, cancelling the
@@ -294,7 +296,7 @@ class AgentSession:
 
     The session owns the protocol-neutral conversation history, the active
     protocol adapter, the turn guard and the cancellation flag. ``primer`` is
-    optional session-start context (the skills and capability guidance) that
+    optional session-start context (the workspace and skill summaries) that
     seeds the history once and rides along every request. Switching models
     (:meth:`switch_model`) swaps the active adapter and thinking intensity
     while preserving the neutral history. Turns are sequential: a second
@@ -334,7 +336,7 @@ class AgentSession:
             self._roles = self._roles or tools.load_subagent_roles()
             self._subagents = SubagentRuns(tools.background)
             self._subagent_tree = self._subagent_tree or SubagentTree()
-        # The primer (skills + capability guidance) seeds the history so every
+        # The primer (workspace and skill summaries) seeds the history so every
         # request carries it; failed-turn restores keep it because snapshots
         # are taken after seeding. Restored sessions additionally replay their
         # persisted conversation history after the primer; the primer itself is
@@ -1113,12 +1115,14 @@ class AgentSession:
         appended as a neutral user message right here and recorded in
         ``injected`` so a later cancel or failure rolls the whole turn —
         steers included — back to its snapshot. Queue items are never touched.
+        Each steer joins the history as the model receives it
+        (:meth:`InboxItem.model_text`).
         """
         if self._cancel_event.is_set():
             return ()
         steers = self._inbox.drain_steers()
         for item in steers:
-            self._history.append(neutral_user_message(item.text))
+            self._history.append(neutral_user_message(item.model_text()))
         injected.extend(steers)
         return steers
 

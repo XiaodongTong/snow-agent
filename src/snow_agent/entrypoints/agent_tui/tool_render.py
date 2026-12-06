@@ -151,46 +151,9 @@ def _tool_target(
     if name == "WebSearch":
         query = (data.get("query") if data else None) or args.get("query")
         return clip_cells(f'"{one_line(query)}"', max_cells) if isinstance(query, str) and query else ""
-    if name == "Skill":
-        skill_name = args.get("name") or (data.get("name") if data else None)
-        file_name = args.get("file") or (data.get("file") if data else None)
-        if isinstance(skill_name, str) and skill_name:
-            label = (
-                f"{skill_name} ({file_name})"
-                if isinstance(file_name, str) and file_name
-                else skill_name
-            )
-            return clip_cells(label, max_cells)
-        return "list"
-    if name == "SkillCreate":
-        skill_name = args.get("name") or (data.get("name") if data else None)
-        layer = args.get("target") or (data.get("target") if data else None)
-        if isinstance(skill_name, str) and skill_name:
-            label = f"{skill_name} [{layer}]" if isinstance(layer, str) and layer else skill_name
-            return clip_cells(label, max_cells)
-        return ""
     if name == "Subagent":
         role = (data or {}).get("role") or args.get("role")
         return clip_cells(one_line(role), max_cells) if isinstance(role, str) else ""
-    if name == "Snow":
-        op = args.get("operation")
-        if not isinstance(op, str) or not op:
-            return ""
-        pieces = [op]
-        if isinstance(args.get("agent"), str) and args["agent"]:
-            pieces.append(args["agent"])
-        if isinstance(args.get("task_id"), str) and args["task_id"]:
-            pieces.append(args["task_id"])
-        elif isinstance(args.get("title"), str) and args["title"]:
-            pieces.append(f'"{one_line(args["title"])}"')
-        elif isinstance(args.get("file"), str) and args["file"]:
-            pieces.append(args["file"])
-        elif isinstance(args.get("view"), str) and args["view"]:
-            pieces.append(args["view"])
-        host = args.get("host")
-        if isinstance(host, str) and host and host != "local":
-            pieces.append(f"@{host}")
-        return clip_cells(" ".join(pieces), max_cells)
     for key in ("path", "file", "command", "query", "url", "name", "pattern"):
         value = args.get(key)
         if isinstance(value, str) and value.strip():
@@ -324,46 +287,8 @@ def _compact_summary_spans(
             bits.append(f"({tag})")
         return [(" ".join(bits), "detail")] if bits else [("ok", "tool_ok")]
 
-    if name == "Skill":
-        skills = data.get("skills")
-        if isinstance(skills, list):
-            text = plural(len(skills), "skill")
-            skipped = data.get("skipped")
-            if isinstance(skipped, list) and skipped:
-                text += f" · {len(skipped)} skipped"
-            return [(text, "detail")]
-        source = data.get("source")
-        return [(f"loaded [{source}]", "detail")] if isinstance(source, str) and source else [("loaded", "detail")]
-
-    if name == "SkillCreate":
-        files = data.get("files")
-        if isinstance(files, list):
-            return [(f"created · {plural(len(files), 'file')}", "detail")]
-        return [("created", "detail")]
-
     if name == "Subagent":
         return [(str(data.get("status", "ok")), "detail")]
-
-    if name == "Snow":
-        if isinstance(data.get("tasks"), list):
-            return [(plural(len(data["tasks"]), "task"), "detail")]
-        if isinstance(data.get("targets"), list):
-            return [(plural(len(data["targets"]), "target"), "detail")]
-        if isinstance(data.get("submission"), dict):
-            sub = data["submission"]
-            tid = sub.get("task_id") or (
-                sub.get("task", {}).get("id") if isinstance(sub.get("task"), dict) else None
-            )
-            return [(f"queued {tid}" if tid else "submitted", "detail")]
-        if isinstance(data.get("daemon"), dict):
-            running = data["daemon"].get("running")
-            if isinstance(running, bool):
-                return [("running" if running else "stopped", "detail")]
-        if isinstance(data.get("task"), dict):
-            status = data["task"].get("status")
-            if isinstance(status, str) and status:
-                return [(status, "detail")]
-        return [("ok", "tool_ok")]
 
     return [("ok", "tool_ok")]
 

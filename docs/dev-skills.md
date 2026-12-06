@@ -6,6 +6,8 @@
 - `.agents/skills/<name>/SKILL.md` 是接入各 Agent 的软链接，指向 `../../../skills/<name>.md`；
 - 新增或改名 Skill 时两处同步，且 frontmatter `name` 必须与文件名一致。
 
+Snow 的内置 Agent 从本仓库根目录启动时同样把这四个 skill 发现为项目级 skill：`.agents/skills/<name>/SKILL.md` 经软链接加载 `skills/<name>.md` 的正文，`/s-commit`、`/s-plan`、`/s-plan-v2`、`/s-tag` 可直接调用（见 [CLI 使用指南](cli-usage.md#skills三层发现按需加载与直接调用)）。
+
 ## s-commit
 
 `/s-commit [补充说明]`：提交仓库改动。范围按「暂存区非空 → 只提交暂存区；上下文明确涉及 → 只加这些文件；否则 → `git add -A`」确定，一轮最多一个 commit，剩余改动留待下次。commit message 由 AI 依据 diff 生成，conventional commit 标题 + 简体中文描述。提交前拦截敏感文件，并按 AGENTS.md 自检文档/测试同步遗漏（只提醒，不擅自扩改）。不 push、不 amend、不绕过 hook。

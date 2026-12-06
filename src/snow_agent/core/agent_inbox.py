@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import threading
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 Delivery = Literal["steer", "queue"]
@@ -35,10 +35,19 @@ class InboxItem:
     #: Session-unique monotonic sequence (starting at 1) used for recall
     #: order and event correlation; never logged with the text.
     id: int
-    #: Non-empty user input body (never written to logs).
+    #: Non-empty user input body (never written to logs). What the user
+    #: typed: shown in the transcript, the pending preview and the recall.
     text: str
     #: Which channel the input was submitted on.
     delivery: Delivery
+    #: What the model receives when it differs from ``text``: an explicit
+    #: ``/{skill-name}`` command keeps the command in ``text`` and carries
+    #: the command plus the loaded skill body here.
+    task_text: str | None = None
+
+    def model_text(self) -> str:
+        """The input as the model receives it."""
+        return self.text if self.task_text is None else self.task_text
 
 
 class SessionInbox:
@@ -64,13 +73,21 @@ class SessionInbox:
 
     # ---- submission -------------------------------------------------------------
 
-    def enqueue(self, text: str, delivery: Delivery = "queue") -> InboxItem:
-        """Validate and append one input; returns the immutable item."""
+    def enqueue(
+        self, text: str, delivery: Delivery = "queue", *, task_text: str | None = None
+    ) -> InboxItem:
+        """Validate and append one input; returns the immutable item.
+
+        ``task_text`` overrides what the model receives (see
+        :class:`InboxItem`); it must be non-empty when given.
+        """
         if not isinstance(text, str) or not text.strip():
             raise ValueError("inbox item text must be a non-empty string")
         if delivery not in _DELIVERIES:
             raise ValueError(f"unknown delivery {delivery!r}; expected 'steer' or 'queue'")
-        item = InboxItem(id=self.allocate_seq(), text=text, delivery=delivery)
+        if task_text is not None and (not isinstance(task_text, str) or not task_text.strip()):
+            raise ValueError("inbox item task_text must be a non-empty string when given")
+        item = InboxItem(id=self.allocate_seq(), text=text, delivery=delivery, task_text=task_text)
         (self._steers if delivery == "steer" else self._queues).append(item)
         return item
 
@@ -142,7 +159,7 @@ class SessionInbox:
         if not self._queues:
             return None
         item = self._queues.popleft()
-        promoted = InboxItem(id=item.id, text=item.text, delivery="steer")
+        promoted = replace(item, delivery="steer")
         self._steers.append(promoted)
         return promoted
 
@@ -151,7 +168,7 @@ class SessionInbox:
         for index, item in enumerate(self._queues):
             if item.id == item_id:
                 del self._queues[index]
-                promoted = InboxItem(id=item.id, text=item.text, delivery="steer")
+                promoted = replace(item, delivery="steer")
                 self._steers.append(promoted)
                 return promoted
         return None

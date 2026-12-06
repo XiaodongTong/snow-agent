@@ -27,7 +27,7 @@ from ...core.agent_sessions import OpenedSession
 from ...core.agent_usage import resolve_context_window
 from ...core.errors import SnowError
 from .background_ui import post_orphaned_bg_note, refresh_bg_strip, run_bg_command
-from .command_output import format_queue_preview, format_skills_listing, format_usage_detail
+from .command_output import format_queue_preview, format_usage_detail
 from .commands import CHAT_COMMANDS
 from .exit_keys import _EXIT_CONFIRM_TEXT, _EXIT_WINDOW_SECONDS
 from .goal_commands import goal_info_line, goal_steering_lines, run_goal_command
@@ -69,6 +69,7 @@ from .session_picker import (
     format_sessions_listing,
 )
 from .setup_hosts import ProviderSetupScreen
+from .skill_commands import run_skill_command, skill_candidates
 from .status import (
     SPINNER_FRAMES,
     STATUS_TICK_SECONDS,
@@ -734,17 +735,22 @@ class AgentTuiApp(App[None]):
 
     # ---- commands ---------------------------------------------------------------
 
+    def slash_candidates(self) -> list[dict[str, str]]:
+        """The slash menu entries: system commands, then the discovered skills."""
+        return skill_candidates(getattr(self._tools, "list_skills", None))
+
     def execute_command(self, text: str) -> None:
         name, _, argument = text.partition(" ")
         command = next((cmd for cmd in CHAT_COMMANDS if cmd["name"] == name), None)
-        if command is None:
+        if command is not None:
+            getattr(self, command["action"])(argument.strip())
+            return
+        if not run_skill_command(self, text):
             self._writer.post_line(
                 f"Unknown command {name!r} · See /help or start"
                 " the draft with '\\' to send it as plain text.",
                 "error",
             )
-            return
-        getattr(self, command["action"])(argument.strip())
 
     def _command_exit(self, _argument: str) -> None:
         self._input.set_draft("")
@@ -797,32 +803,6 @@ class AgentTuiApp(App[None]):
             return
         self._input.set_draft("")
         self._open_connect_flow()
-
-    def _command_skills(self, argument: str) -> None:
-        self._input.set_draft("")
-        lister = getattr(self._tools, "list_skills", None)
-        if not callable(lister):
-            self._writer.post_result("Skills", [muted("Skills are unavailable in this session.")])
-            return
-        catalog = lister()
-        if argument:
-            entry = catalog.find(argument)
-            if entry is None:
-                available = ", ".join(item.name for item in catalog.entries) or "(none)"
-                self._writer.post_line(
-                    f"/skills: no skill named {argument!r}; available: {available}.",
-                    "error",
-                )
-                return
-            self._writer.post_line(f"skill {entry.name} [{entry.source}] triggered.", "note")
-            # A skill run must not hijack an unrelated running turn: always
-            # queue it and let the idle boundary start it.
-            self._chat.submit(
-                f"Load the skill '{entry.name}' and follow its instructions.",
-                delivery="queue",
-            )
-            return
-        self._writer.post_result("Skills", format_skills_listing(catalog))
 
     def _command_view(self, _argument: str) -> None:
         self._input.set_draft("")
@@ -906,7 +886,7 @@ class AgentTuiApp(App[None]):
                 limit=SESSIONS_LISTING_LIMIT,
             )
         except SnowError as err:
-            self._writer.post_line(self._session_error_text(err, "/sessions"), "error")
+            self._writer.post_line(self._command_error_text(err, "/sessions"), "error")
             return
         sessions = result["sessions"]
         self._writer.post_result(
@@ -930,7 +910,7 @@ class AgentTuiApp(App[None]):
         try:
             result = agent_sessions_list(cwd=str(self._workspace), limit=SESSIONS_LISTING_LIMIT)
         except SnowError as err:
-            self._writer.post_line(self._session_error_text(err, "/resume"), "error")
+            self._writer.post_line(self._command_error_text(err, "/resume"), "error")
             return
         sessions = result["sessions"]
         if not sessions:
@@ -960,7 +940,7 @@ class AgentTuiApp(App[None]):
                 current_workspace=self._workspace,
             )
         except SnowError as err:
-            self._writer.post_line(self._session_error_text(err, "/resume"), "error")
+            self._writer.post_line(self._command_error_text(err, "/resume"), "error")
             return
         if not self._chat.after_subagent_shutdown(lambda: self._replay_session(opened)):
             self._replay_session(opened)
@@ -992,7 +972,7 @@ class AgentTuiApp(App[None]):
         persistence = self._persistence
         return persistence.session_id if persistence is not None else None
 
-    def _session_error_text(self, err: SnowError, command: str = "/sessions") -> str:
+    def _command_error_text(self, err: SnowError, command: str) -> str:
         steps = " ".join(err.next_steps or ())
         text = f"{command}: error[{err.code}]: {err.message}"
         return f"{text}\n  next: {steps}" if steps else text

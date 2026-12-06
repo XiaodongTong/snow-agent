@@ -518,6 +518,7 @@ class ChatSession:
         *,
         delivery: Delivery = "queue",
         resume_if_paused: bool = True,
+        task_text: str | None = None,
     ) -> InboxItem | None:
         """Enqueue one input; starts the next turn from the idle boundary.
 
@@ -526,6 +527,11 @@ class ChatSession:
         ends. An idle (non-running) submission clears the pause flag and
         starts immediately unless ``resume_if_paused`` is False, so callers
         can keep a paused inbox paused while the user reorganizes it.
+
+        ``task_text`` is what the model receives instead of ``text``: an
+        explicit ``/{skill-name}`` command keeps the typed command for the
+        transcript, the pending preview and the recall, while the model
+        gets the command plus the loaded skill body.
         """
         if self._exit_pending:
             return None
@@ -533,7 +539,7 @@ class ChatSession:
         if goal is not None and self.goal_running:
             # Goal steering: plain input feeds the loop's next round instead
             # of the FIFO inbox; the goal presents its own progress.
-            goal.add_steering((text,))
+            goal.add_steering((task_text or text,))
             log_event("agent_goal_steering_enqueued", pending=len(goal.pending_steering))
             self._changed()
             return None
@@ -541,7 +547,7 @@ class ChatSession:
             # Manual intervention while paused keeps the goal untouched and
             # marks the pause as intervened (resume starts a fresh round).
             goal.intervened_while_paused = True
-        item = self._inbox.enqueue(text, delivery)
+        item = self._inbox.enqueue(text, delivery, task_text=task_text)
         log_event(
             "agent_inbox_enqueued",
             delivery=item.delivery,
@@ -805,7 +811,7 @@ class ChatSession:
         self.clear_outcome()
         self._presentation.begin_turn(item.text)
         self._changed()
-        self._start_worker(self._run_turn(ticket, item.text))
+        self._start_worker(self._run_turn(ticket, item.text, item.model_text()))
 
     async def _run_background_turn(
         self, ticket: object, notif: BackgroundDelivery
@@ -882,7 +888,8 @@ class ChatSession:
             if self._active is ticket:
                 self._finish(ticket)
 
-    async def _run_turn(self, ticket: object, text: str) -> None:
+    async def _run_turn(self, ticket: object, text: str, model_text: str | None = None) -> None:
+        """Run one turn: ``text`` is shown and stored, ``model_text`` is sent."""
         if self._active is not ticket:
             return
         model = self.entry.id
@@ -904,7 +911,7 @@ class ChatSession:
                 )
                 return
             try:
-                async for event in self.session.run_turn(text, api_key):
+                async for event in self.session.run_turn(model_text or text, api_key):
                     if self._active is not ticket:
                         return
                     if isinstance(event, TurnFinished):

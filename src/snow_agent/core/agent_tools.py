@@ -103,10 +103,10 @@ class FileChange:
 
     The path is workspace-relative for files inside the workspace and a
     normalized absolute posix path for files outside it. ``change`` is
-    ``"created"`` for a file newly written by Write or project-level
-    SkillCreate and ``"modified"`` for an existing file overwritten by
-    Write or rewritten by Edit. First change wins: a file created and then
-    modified in the same session stays ``created``.
+    ``"created"`` for a file newly written by Write and ``"modified"`` for
+    an existing file overwritten by Write or rewritten by Edit. First
+    change wins: a file created and then modified in the same session
+    stays ``created``.
     """
 
     path: str
@@ -687,9 +687,8 @@ class WorkspaceTools:
         """Record the first change to ``rel``; later changes keep the original kind.
 
         The single change ledger of one session: the file tools (Write,
-        Edit) and project-level SkillCreate all record here, so a file
-        created and then modified in the same session is still reported as
-        ``created``.
+        Edit) record here, so a file created and then modified in the same
+        session is still reported as ``created``.
         """
         if all(existing.path != rel for existing in self._changes):
             self._changes.append(FileChange(rel, change))

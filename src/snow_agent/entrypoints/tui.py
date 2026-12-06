@@ -97,7 +97,6 @@ def launch(
             return 1
     from ..core.agent_capability_tools import AgentTools
     from ..core.agent_sessions import open_or_resume_session
-    from ..core.services import ServiceSnowOps
 
     try:
         opened = open_or_resume_session(
@@ -114,9 +113,7 @@ def launch(
     controller = opened.controller
     try:
         try:
-            tools = AgentTools(
-                Path(opened.cwd), snow_ops=ServiceSnowOps(), model_config_path=config.config_path
-            )
+            tools = AgentTools(Path(opened.cwd), model_config_path=config.config_path)
         except SnowError as err:
             _print_structured_error(err)
             return 1

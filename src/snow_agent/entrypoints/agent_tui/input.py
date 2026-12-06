@@ -15,6 +15,9 @@ from .palette import SNOW_COLORS
 _INPUT_MIN_HEIGHT = 1
 _INPUT_MAX_HEIGHT = 8
 _MENU_ROWS = 5
+#: Widest command column the slash menu pads to. A longer entry (a long
+#: skill name) is printed unpadded instead of squeezing every description.
+_MENU_COMMAND_WIDTH = 24
 
 
 class ChatInputActions(Protocol):
@@ -30,6 +33,7 @@ class ChatInputActions(Protocol):
     def toggle_tool_detail(self) -> None: ...
     def toggle_final_only(self) -> None: ...
     def fit_page(self) -> None: ...
+    def slash_candidates(self) -> list[dict[str, str]]: ...
     def execute_command(self, text: str) -> None: ...
     def submit_message(self, text: str) -> None: ...
     def submit_steer(self, text: str) -> None: ...
@@ -48,6 +52,10 @@ class ChatInput(TextArea):
     bindings (copy on ctrl+c, redo on ctrl+y, escape focus moves) never
     swallow chat keys. Bracketed paste arrives as one ``Paste`` event and
     is inserted as text - it can never trigger a submit by itself.
+
+    The slash menu lists the system commands plus the discovered skills as
+    ``/{skill-name}``; the host supplies both (``slash_candidates``) each
+    time the menu opens, so skills created or removed mid-session show up.
     """
 
     BINDINGS = [
@@ -73,6 +81,7 @@ class ChatInput(TextArea):
         self._actions = actions
         self._menu = menu
         self.menu_open = False
+        self._candidates: tuple[dict[str, str], ...] = CHAT_COMMANDS
         self._matches: list[dict[str, str]] = []
         self._menu_index = 0
         self._menu_start = 0
@@ -357,7 +366,10 @@ class ChatInput(TextArea):
             self.close_menu()
             return
         token = text.split(" ", 1)[0]
-        matches = [cmd for cmd in CHAT_COMMANDS if cmd["name"].startswith(token)]
+        if not self.menu_open:
+            # Re-read on every open: skills change on disk while a session runs.
+            self._candidates = tuple(self._actions.slash_candidates())
+        matches = [cmd for cmd in self._candidates if cmd["name"].startswith(token)]
         if not matches:
             self.close_menu()
             return
@@ -375,7 +387,9 @@ class ChatInput(TextArea):
         start = max(start, self._menu_index - visible + 1)
         self._menu_start = start
         end = start + visible
-        command_width = max(len(cmd["usage"]) for cmd in CHAT_COMMANDS)
+        command_width = min(
+            _MENU_COMMAND_WIDTH, max(len(cmd["usage"]) for cmd in self._candidates)
+        )
         content = Text()
         for index in range(start, end):
             if index > start:
@@ -415,7 +429,7 @@ class ChatInput(TextArea):
     def _menu_confirm(self) -> None:
         text = self.text.strip()
         token = text.split(" ", 1)[0]
-        known = {cmd["name"] for cmd in CHAT_COMMANDS}
+        known = {cmd["name"] for cmd in self._candidates}
         if token in known:
             # A complete command (possibly with an argument) wins over the
             # highlighted candidate so "/model ID" switches directly.

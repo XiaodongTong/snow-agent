@@ -919,7 +919,7 @@ def test_logging_records_metadata_only(workspace: Path, caplog: pytest.LogCaptur
 
 
 def test_composite_changed_files_and_interrupt(tmp_path: Path) -> None:
-    """AgentTools exposes the workspace, capability and web tools with one ledger."""
+    """AgentTools exposes the workspace and web tools with one ledger."""
     from snow_agent.core.agent_capability_tools import AgentTools
 
     root = tmp_path / "ws"
@@ -934,9 +934,6 @@ def test_composite_changed_files_and_interrupt(tmp_path: Path) -> None:
         "Write",
         "Edit",
         "Bash",
-        "Skill",
-        "SkillCreate",
-        "Snow",
         "WebFetch",
         "WebSearch",
     ]
@@ -948,31 +945,6 @@ def test_composite_changed_files_and_interrupt(tmp_path: Path) -> None:
     )
     tools.interrupt()  # idle: a no-op through every tool set of the composite
     assert tools.workspace.changed_files() == tools.changed_files()
-
-
-def test_skill_create_and_edit_share_one_ledger(tmp_path: Path) -> None:
-    """A project skill created by SkillCreate stays 'created' in the ledger
-    even after the model edits it in the same session."""
-    from snow_agent.core.agent_capability_tools import AgentTools
-
-    root = tmp_path / "ws"
-    root.mkdir()
-    tools = AgentTools(root)
-    content = "---\nname: ledged\ndescription: One ledger check.\n---\n\nBody.\n"
-    ok(tools.execute("SkillCreate", {"name": "ledged", "target": "project", "content": content}))
-    ok(
-        tools.execute(
-            "Edit",
-            {
-                "path": ".agents/skills/ledged/SKILL.md",
-                "old_text": "Body.",
-                "new_text": "Changed body.",
-            },
-        )
-    )
-    assert tools.changed_files() == (
-        FileChange(".agents/skills/ledged/SKILL.md", "created"),
-    )
 
 
 def test_edit_and_write_capture_display_diff_without_changing_envelope(workspace: Path) -> None:

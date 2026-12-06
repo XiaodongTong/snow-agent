@@ -769,36 +769,6 @@ def render_tool_detail_rows(
             )
             return rows
 
-    if name in ("Skill", "SkillCreate") and data is not None:
-        rows = render_args_rows(entry, skip_keys=frozenset({"content"}), style_for=style_for)
-        if isinstance(data.get("skills"), list):
-            for item in data["skills"][:MAX_LIST_PREVIEW_ITEMS]:
-                if isinstance(item, dict):
-                    label = f"{item.get('name', '')} [{item.get('source', '')}]"
-                    rows.append(tree_row("  │  ", [(label, "note")], style_for=style_for))
-            rows.append(
-                tree_row(
-                    "  ╰─ ", [(plural(len(data["skills"]), "skill"), "detail")], style_for=style_for
-                )
-            )
-            return rows
-        if isinstance(data.get("path"), str):
-            rows.append(kv_row("  ├─ ", "path", data["path"], value_key="note", style_for=style_for))
-        files = data.get("files")
-        if isinstance(files, list) and files:
-            rows.append(
-                kv_row(
-                    "  ╰─ ",
-                    "files",
-                    ", ".join(str(f) for f in files[:8]),
-                    value_key="detail",
-                    style_for=style_for,
-                )
-            )
-        else:
-            rows.append(tree_row("  ╰─ ", [("ok", "detail")], style_for=style_for))
-        return rows
-
     rows = render_args_rows(entry, style_for=style_for)
     clipped = clip_label(_generic_result_summary(envelope), TOOL_RESULT_DISPLAY_BYTES)
     rows.append(kv_row("  ╰─ ", "result", clipped, value_key="note", style_for=style_for))

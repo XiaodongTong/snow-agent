@@ -9,10 +9,10 @@ description: >-
 
 # snow
 
-Use the local `snow` / `snow-agent` CLI (same entrypoint) to delegate work to
-other coding agents and, when the user asks, to check or manage those tasks.
-Do not invent flags or workflows from memory—discover them with layered
-`--help`.
+Use the local `snow` / `snow-agent` CLI (same entrypoint), run through your
+shell tool, to delegate work to other coding agents and, when the user asks,
+to check or manage those tasks. Do not invent flags or workflows from
+memory—discover them with layered `--help`.
 
 ## Delegation targets
 
