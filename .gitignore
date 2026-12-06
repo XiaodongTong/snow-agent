@@ -9,3 +9,4 @@ dist/
 llm/*.env
 .venv-demo/
 /snow-agent-proposals/
+.DS_Store
