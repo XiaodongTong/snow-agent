@@ -54,7 +54,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import json
 import time
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
@@ -62,13 +61,24 @@ from typing import Any
 
 from .agent_background import (
     BackgroundCommandInfo,
-    BackgroundNotification,
+    BackgroundDelivery,
     find_orphaned_background_commands,
     format_background_notification,
     format_orphaned_background_notice,
 )
+from .agent_capability_tools import AgentTools
 from .agent_inbox import InboxItem, SessionInbox
-from .agent_models import ModelEntry, ThinkingChoice
+from .agent_models import ModelEntry, ThinkingChoice, read_api_key
+from .agent_subagent_roles import SubagentRoles
+from .agent_subagents import (
+    SUBAGENT_CANCELLED,
+    SubagentOutcome,
+    SubagentRuns,
+    SubagentTree,
+    parse_subagent_args,
+    resolve_subagent_model,
+)
+from .agent_tool_results import bounded_tool_result
 from .agent_tools import FileChange, WorkspaceTools
 from .agent_usage import ContextUsageSnapshot, SessionUsageTracker, resolve_context_window
 from .errors import SnowError
@@ -77,6 +87,7 @@ from .model_adapter import (
     ModelAdapter,
     NeutralMessage,
     StreamDone,
+    TextPart,
     ToolCallInvalid,
     build_adapter,
     neutral_tool_results,
@@ -198,9 +209,9 @@ class SteerInjected:
 
 @dataclass(frozen=True)
 class BackgroundNotificationDelivered:
-    """Completed background Bash notifications injected at a safe step boundary."""
+    """Completed background work notifications injected at a safe step boundary."""
 
-    notifications: tuple[BackgroundNotification, ...]
+    notifications: tuple[BackgroundDelivery, ...]
 
 
 @dataclass(frozen=True)
@@ -220,7 +231,7 @@ class TurnFailed:
     files: tuple[FileChange, ...]
     rolled_back_steers: tuple[InboxItem, ...] = ()
     usage: ContextUsageSnapshot | None = None
-    rolled_back_notifications: tuple[BackgroundNotification, ...] = ()
+    rolled_back_notifications: tuple[BackgroundDelivery, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -237,7 +248,7 @@ class TurnCancelled:
     files: tuple[FileChange, ...]
     rolled_back_steers: tuple[InboxItem, ...] = ()
     usage: ContextUsageSnapshot | None = None
-    rolled_back_notifications: tuple[BackgroundNotification, ...] = ()
+    rolled_back_notifications: tuple[BackgroundDelivery, ...] = ()
     terminated_background: tuple[BackgroundCommandInfo, ...] = ()
 
 
@@ -263,72 +274,6 @@ class LoopLimits:
     request_timeout: float = 180.0
     #: Maximum serialized size in bytes of one tool result envelope.
     max_tool_result_bytes: int = 64 * 1024
-
-
-def _clip_utf8(text: str, budget: int) -> str:
-    """Cut ``text`` to at most ``budget`` UTF-8 bytes on a character boundary."""
-    used = 0
-    out: list[str] = []
-    for char in text:
-        width = len(char.encode("utf-8"))
-        if used + width > budget:
-            break
-        out.append(char)
-        used += width
-    return "".join(out)
-
-
-def _json_text(value: Any) -> str:
-    """Serialize ``value`` for a tool result; never raises."""
-    try:
-        return json.dumps(value)
-    except (TypeError, ValueError):
-        return str(value)
-
-
-def _bounded_tool_result(result: dict[str, Any], limit: int) -> dict[str, Any]:
-    """Bound one tool result envelope to ``limit`` serialized bytes.
-
-    Oversized results keep the envelope shape: successful results carry the
-    clipped JSON text of ``data`` with ``truncated: true`` plus a ``note``,
-    failures keep their error ``code`` with a clipped ``message``. The clip
-    budget is tightened iteratively because re-serializing the clipped text
-    escapes quotes, so a single estimate can still exceed the limit.
-    """
-    if limit > 0:
-        payload = _json_text(result)
-        if len(payload.encode("utf-8")) <= limit:
-            return result
-    note = f"Tool result truncated at the {limit}-byte limit."
-    if result.get("ok") is True:
-        envelope: dict[str, Any] = {
-            "ok": True,
-            "data": "",
-            "truncated": True,
-            "note": note,
-        }
-        source = _json_text(result.get("data"))
-    else:
-        error = result.get("error")
-        error = error if isinstance(error, dict) else {}
-        envelope = {
-            "ok": False,
-            "error": {"code": str(error.get("code", "unknown")), "message": ""},
-            "truncated": True,
-            "note": note,
-        }
-        source = str(error.get("message", ""))
-    budget = max(limit - (len(_json_text(envelope).encode("utf-8")) - 2), 1)
-    while True:
-        clipped = _clip_utf8(source, budget)
-        if result.get("ok") is True:
-            envelope["data"] = clipped
-        else:
-            envelope["error"]["message"] = clipped
-        encoded = len(_json_text(envelope).encode("utf-8"))
-        if encoded <= limit or budget <= 1:
-            return envelope
-        budget = max(budget - (encoded - limit), 1)
 
 
 async def _aclose_quietly(iterator: Any) -> None:
@@ -359,13 +304,17 @@ class AgentSession:
     def __init__(
         self,
         entry: ModelEntry,
-        tools: WorkspaceTools,
+        tools: WorkspaceTools | AgentTools,
         *,
         limits: LoopLimits | None = None,
         thinking: ThinkingChoice | None = None,
         primer: str | None = None,
         initial_history: Sequence[NeutralMessage] = (),
         inbox: SessionInbox | None = None,
+        system_prompt: str | None = None,
+        subagent_roles: SubagentRoles | None = None,
+        subagent_tree: SubagentTree | None = None,
+        depth: int = 0,
     ) -> None:
         self._entry = entry
         self._tools = tools
@@ -377,6 +326,14 @@ class AgentSession:
             if callable(bind_seq):
                 bind_seq(self._inbox.allocate_seq)
         self._adapter: ModelAdapter = build_adapter(entry)
+        self._roles = subagent_roles
+        self._subagents: SubagentRuns | None = None
+        self._subagent_tree = subagent_tree
+        self._depth = depth
+        if isinstance(tools, AgentTools) and tools.allows("Subagent"):
+            self._roles = self._roles or tools.load_subagent_roles()
+            self._subagents = SubagentRuns(tools.background)
+            self._subagent_tree = self._subagent_tree or SubagentTree()
         # The primer (skills + capability guidance) seeds the history so every
         # request carries it; failed-turn restores keep it because snapshots
         # are taken after seeding. Restored sessions additionally replay their
@@ -393,10 +350,13 @@ class AgentSession:
                 f"{primer}\n\n{orphan_notice}" if primer else orphan_notice
             )
         self._history: list[NeutralMessage] = []
-        self._primer_count = 0
-        if effective_primer:
+        if system_prompt:
+            if effective_primer:
+                system_prompt = f"{system_prompt}\n\n{effective_primer}"
+            self._history.append(NeutralMessage("system", (TextPart(system_prompt),)))
+        elif effective_primer:
             self._history.append(neutral_user_message(effective_primer))
-            self._primer_count = 1
+        self._primer_count = len(self._history)
         self._history.extend(normalized_initial)
         self._cancel_event = asyncio.Event()
         self._running = False
@@ -428,7 +388,7 @@ class AgentSession:
 
     @property
     def background(self) -> Any:
-        """The background Bash manager attached to this session's tools, if any."""
+        """The background manager attached to this session's tools, if any."""
         return self._background
 
     @property
@@ -532,13 +492,110 @@ class AgentSession:
         self._usage_tracker.configure_context_window(window, window_source)
 
     def cancel(self) -> None:
-        """Request cancellation of the running turn (asyncio-safe).
+        """Request cancellation of this turn and every active descendant.
 
-        The flag is observed between stream chunks, during each tool
-        execution and between batches. Requests arriving while no turn is
-        running are dropped, since the next turn starts with a fresh flag.
+        The next turn starts with a fresh flag. Existing descendants stop
+        even when there is no parent turn in progress.
         """
         self._cancel_event.set()
+        if self._subagents is not None:
+            self._subagents.cancel()
+
+    @property
+    def has_running_subagents(self) -> bool:
+        return self._subagents is not None and self._subagents.has_running
+
+    async def close_subagents(self) -> None:
+        """Cancel children and discard their outcomes on session disposal."""
+        if self._subagents is not None:
+            self._subagents.cancel(closing=True)
+            await self._subagents.wait()
+
+    async def _settle_subagents(self) -> None:
+        if self._subagents is not None:
+            self._subagents.cancel()
+            await self._subagents.wait()
+
+    def _schemas(self) -> list[dict]:
+        schemas = self._tools.schemas()
+        if self._subagents is not None and self._roles is not None:
+            schemas.append(self._roles.schema())
+        return schemas
+
+    async def _call_subagent(self, arguments: dict[str, Any], api_key: str) -> dict[str, Any]:
+        runs, tree, roles, tools = self._subagents, self._subagent_tree, self._roles, self._tools
+        assert runs is not None and tree is not None and roles is not None
+        assert isinstance(tools, AgentTools)
+        try:
+            if self._cancel_event.is_set():
+                raise SnowError("turn_cancelled", "The parent turn was cancelled.")
+            role_id, task, background = parse_subagent_args(arguments)
+            role = roles.get(role_id)
+            tree.check_capacity(self._depth)
+            entry, thinking = resolve_subagent_model(
+                role, self.entry, self.thinking, tools.model_config_path
+            )
+            key = api_key if role.model == "default" else read_api_key(entry)
+            child_tools = tools.for_subagent(role.tools)
+            child = AgentSession(
+                entry,
+                child_tools,
+                limits=LoopLimits(self._limits.request_timeout, self._limits.max_tool_result_bytes),
+                thinking=thinking,
+                primer=child_tools.primer(),
+                system_prompt=role.system_prompt,
+                subagent_roles=roles,
+                subagent_tree=tree,
+                depth=self._depth + 1,
+            )
+            return await runs.start(
+                role_id,
+                background=background,
+                tree=tree,
+                limit=self._limits.max_tool_result_bytes,
+                drive=lambda: child._run_to_completion(task, key),
+                cancel=child.cancel,
+            )
+        except SnowError as err:
+            result = {"ok": False, "error": {"code": err.code, "message": err.message}}
+            return bounded_tool_result(result, self._limits.max_tool_result_bytes)
+
+    async def _run_to_completion(self, task: str, api_key: str) -> SubagentOutcome:
+        """Run a private initial turn and settle all of its background continuations."""
+        notifications: tuple[BackgroundDelivery, ...] = ()
+        try:
+            while True:
+                terminal: TurnFinished | TurnFailed | TurnCancelled | None = None
+                async for event in self.run_turn(
+                    task, api_key, initial_notifications=notifications
+                ):
+                    if isinstance(event, (TurnFinished, TurnFailed, TurnCancelled)):
+                        terminal = event
+                if isinstance(terminal, TurnFailed):
+                    return SubagentOutcome("failed", error=(terminal.code, terminal.message))
+                if isinstance(terminal, TurnCancelled):
+                    return SUBAGENT_CANCELLED
+                if not isinstance(terminal, TurnFinished):
+                    raise SnowError("model_stream_interrupted", "The subagent turn did not finish.")
+                delivery = None
+                while self._background and not self._cancel_event.is_set():
+                    delivery = self._background.pop_next_delivery()
+                    if delivery is not None:
+                        break
+                    if not (
+                        self._background.has_running or self._background.has_pending_deliveries
+                    ):
+                        break
+                    await self._background.wait_for_change(cancel_event=self._cancel_event)
+                if self._cancel_event.is_set():
+                    return SUBAGENT_CANCELLED
+                if delivery is None:
+                    return SubagentOutcome("completed", reply=terminal.reply)
+                task = format_background_notification(delivery)
+                notifications = (delivery,)
+        finally:
+            await self.close_subagents()
+            await asyncio.to_thread(self.terminate_all_background, reset=True)
 
     def _interrupt_tools(self) -> None:
         """Interrupt the tool set if it supports it (terminates a running Bash).
@@ -555,7 +612,7 @@ class AgentSession:
         user_text: str,
         api_key: str,
         *,
-        initial_notifications: Sequence[BackgroundNotification] = (),
+        initial_notifications: Sequence[BackgroundDelivery] = (),
     ) -> AsyncIterator[TurnEvent]:
         """Run one user turn; yields turn events until a terminal event.
 
@@ -603,7 +660,7 @@ class AgentSession:
             self._history.append(neutral_user_message(user_text))
             while True:  # no request limit: until a final answer, cancel or error
                 stream = self._adapter.stream(
-                    self._history, self._tools.schemas(), api_key, thinking=self._thinking
+                    self._history, self._schemas(), api_key, thinking=self._thinking
                 )
                 anext_task: asyncio.Future[Any] | None = None
                 cancel_task = loop.create_task(self._cancel_event.wait())
@@ -619,7 +676,7 @@ class AgentSession:
                             stream, anext_task, cancel_task, deadline
                         )
                         if event is _CANCELLED:
-                            yield self._cancel_turn(
+                            yield await self._cancel_turn(
                                 snapshot, before_files, injected_steers, turn_token
                             )
                             return
@@ -707,7 +764,7 @@ class AgentSession:
                     # turn would finish, pending steers and background
                     # completions are injected and the loop continues.
                     if self._cancel_event.is_set():
-                        yield self._cancel_turn(
+                        yield await self._cancel_turn(
                             snapshot, before_files, injected_steers, turn_token
                         )
                         return
@@ -742,12 +799,10 @@ class AgentSession:
                             yield ToolCallStarted(
                                 call.name, call.call_id, raw_args=call.raw_args
                             )
-                        # Tools may block (Snow RPC to a daemon, a long Bash
-                        # command); run them on a worker thread so the UI loop
-                        # keeps streaming, and race the wait against the cancel
-                        # event so a stop interrupts the running command.
+                        # Race tool execution against cancellation so a stop
+                        # interrupts synchronous tools and child sessions.
                         started_at = time.monotonic()
-                        bounded = await self._run_tool_interruptibly(call)
+                        bounded = await self._run_tool_interruptibly(call, api_key)
                         if bounded is _CANCELLED_MID_TOOL:
                             break
                         duration_ms = int((time.monotonic() - started_at) * 1000)
@@ -790,7 +845,7 @@ class AgentSession:
                     # Cancelled between or during tool calls (the interrupted
                     # call's result was discarded): the snapshot restore keeps
                     # the protocol history free of half-paired tool calls.
-                    yield self._cancel_turn(
+                    yield await self._cancel_turn(
                         snapshot, before_files, injected_steers, turn_token
                     )
                     return
@@ -808,7 +863,7 @@ class AgentSession:
                     yield BackgroundNotificationDelivered(notifications=bg_notifs)
         except asyncio.CancelledError:
             self._interrupt_tools()
-            yield self._cancel_turn(
+            yield await self._cancel_turn(
                 snapshot, before_files, injected_steers, turn_token
             )
         except GeneratorExit:
@@ -817,6 +872,7 @@ class AgentSession:
             self._usage_tracker.rollback_turn()
             self._requeue_background(turn_token)
             self._terminate_turn_background(turn_token)
+            await self._settle_subagents()
             raise
         finally:
             self._running = False
@@ -895,8 +951,10 @@ class AgentSession:
 
     # ---- tool execution --------------------------------------------------------------
 
-    async def _run_tool_interruptibly(self, call: AdapterToolCall | ToolCallInvalid) -> Any:
-        """Run one collected call on a worker thread, racing the cancel event.
+    async def _run_tool_interruptibly(
+        self, call: AdapterToolCall | ToolCallInvalid, api_key: str
+    ) -> Any:
+        """Race one async or worker-thread tool call against the cancel event.
 
         Returns the bounded result envelope, or the ``_CANCELLED_MID_TOOL``
         sentinel when cancellation won while the call was executing: the tool
@@ -908,7 +966,14 @@ class AgentSession:
         or with the cancel, its result is returned normally.
         """
         loop = asyncio.get_running_loop()
-        tool_task = loop.create_task(asyncio.to_thread(self._run_tool, call))
+        if (
+            isinstance(call, AdapterToolCall)
+            and call.name == "Subagent"
+            and self._subagents is not None
+        ):
+            tool_task = loop.create_task(self._call_subagent(call.arguments, api_key))
+        else:
+            tool_task = loop.create_task(asyncio.to_thread(self._run_tool, call))
         self._tool_task = tool_task
         cancel_task = loop.create_task(self._cancel_event.wait())
         try:
@@ -930,6 +995,8 @@ class AgentSession:
             self._tool_task = None
             return tool_task.result()
         self._interrupt_tools()
+        if self._subagents is not None:
+            self._subagents.cancel()
         await tool_task
         self._tool_task = None
         return _CANCELLED_MID_TOOL
@@ -947,7 +1014,7 @@ class AgentSession:
                     " resend the call with a JSON object.",
                 },
             }
-        return _bounded_tool_result(result, self._limits.max_tool_result_bytes)
+        return bounded_tool_result(result, self._limits.max_tool_result_bytes)
 
     # ---- helpers -----------------------------------------------------------------
 
@@ -962,7 +1029,7 @@ class AgentSession:
 
     def _drain_background_at_safe_boundary(
         self, turn_token: object
-    ) -> tuple[BackgroundNotification, ...]:
+    ) -> tuple[BackgroundDelivery, ...]:
         """Drain completed background notifications into the history safely."""
         if self._cancel_event.is_set() or self._background is None:
             return ()
@@ -979,7 +1046,7 @@ class AgentSession:
 
     def _requeue_background(
         self, turn_token: object
-    ) -> tuple[BackgroundNotification, ...]:
+    ) -> tuple[BackgroundDelivery, ...]:
         if self._background is None:
             return ()
         return self._background.requeue_deliveries(turn_token)
@@ -1014,7 +1081,7 @@ class AgentSession:
             rolled_back_notifications=rolled_bg,
         )
 
-    def _cancel_turn(
+    async def _cancel_turn(
         self,
         snapshot: list[NeutralMessage],
         before_files: tuple[FileChange, ...],
@@ -1025,6 +1092,7 @@ class AgentSession:
         self._usage_tracker.rollback_turn()
         rolled_bg = self._requeue_background(turn_token)
         terminated_bg = self._terminate_turn_background(turn_token)
+        await self._settle_subagents()
         return TurnCancelled(
             self._turn_files(before_files),
             rolled_back_steers=tuple(injected_steers),

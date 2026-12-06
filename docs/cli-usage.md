@@ -495,7 +495,7 @@ snow-agent agent chat --session s-9a1b2c3d4e5f6071     # 按会话 ID 恢复
 - Goal 的转录块同样只追加并沿用与工具行一致的视觉层级：启动时分隔线 `── goal started · max N rounds · <K> checks + reviewer ──` 与目标首行，每轮分隔线 `── goal round k/N ──`（构造的续接提示不按用户消息回显，有纠偏时打印 `steering applied: …`），每条检查在运行中即时显示 `◌ check [i/n] <命令> …` 并原地收敛为 `✓ check [i/n] <命令> · ok · 1.2s` 或 `✗ check [i/n] <命令> · exit 1 · 1.2s`（超时记 `timed out`，失败行紧凑视图直接附 `  ╰─ <错误摘要>`；ctrl+o 展开 `cmd:` 与 `stdout:` / `stderr:` 分层预览；ctrl+t final-only 下隐藏通过的检查行，失败行必打印），评审运行中显示 `◌ review verifying workspace …` 并收敛为 `✓`/`●`/`✗` `review [achieved|continue|blocked] · <摘要>` 与至多 5 行树形挂载的 `gap: …`（ctrl+o 展开 `evidence: …`，任何过滤模式下都打印，`blocked` 用错误样式），以及终态分隔线 `── goal <状态> · k/N rounds · Ts active ──` 与下一步提示。
 - 需要交互终端：`--json`、`--no-input` 或非 TTY 调用返回结构化 `agent_chat_not_interactive` 并指向 `agent run`。缺少可用模型配置时进入首跑引导向导；退出向导（未保存）以退出码 0 结束。
 
-### agent run：前台执行（单轮与 Goal 闭环）
+### agent run：前台执行（普通任务与 Goal 闭环）
 
 ```bash
 snow-agent agent run --task 'Summarize notes/ and write summary.md' --json
@@ -508,12 +508,12 @@ snow-agent agent run --goal '从 notes/ 生成 summary.md' --check 'test -s summ
 snow-agent agent run --goal '补齐 README 的用法说明' --max-rounds 4 --max-duration 20m
 ```
 
-- `--task TEXT` 与 `--goal TEXT` 必须二选一：两者都给、都不给，或在 `--task` 下使用任何 Goal 专属选项（`--check`、`--no-review`、`--max-rounds`、`--max-stalls`、`--max-duration`、`--check-timeout`、`--reviewer-model`）均返回 `invalid_arguments`。`--task` 文本须非空（空文本返回 `invalid_task_input`），消费与 TUI 相同的轮次事件，只渲染最终答案与改动文件清单；若一轮结束后仍有后台 Bash 命令运行，会继续等待并在每条命令完成后把结果交给模型开启后续轮次，全部结束后以最后一轮为准输出（中断或退出时终止全部剩余后台命令）。
-- **Goal 闭环（`--goal TEXT`）**：在前台迭代推进一个目标，直到验收通过或触达护栏，与 `agent chat` 内的 `/goal` 共用同一 Core 编排。每轮 Worker 结束后若仍有后台 Bash 命令，不进入验收，先等待并将完成通知交给模型继续，直到没有后台命令才进入验收（Goal 暂停期间，此前已结束轮次留下的后台命令继续运行但不触发模型轮次，恢复后交付）。验收判据由 `--check CMD`（可重复，至多 10 条，单条 ≤ 8192 字符；每轮 Worker 结束后在工作区根按声明顺序全部执行，全部退出码 0 且未超时才算通过，单条超时取 `--check-timeout`，1–600 秒、默认 120，超时即判失败并终止进程组）与独立 Reviewer（默认启用，`--no-review` 关闭，关闭时至少要有一条 `--check`）组合而成：检查未全过则短路跳过评审；全部通过后，Reviewer 在一个只含 Glob / Grep / Read 的隔离只读会话里（不读 Worker 的对话历史、不写入会话库，调用其他工具返回 `tool_not_allowed`）对照目标、已吸收纠偏、变更文件清单、检查结果与 Worker 回复摘要核查工作区，给出 `achieved | continue | blocked` 裁决；`achieved` 却列有缺口时按 Fail-Closed 降为 `continue`，无法解析的结构化输出至多修正重试一次，连续两轮仍无效以 `goal_reviewer_failed` 停止。失败检查的裁剪诊断（stdout / stderr 各按头尾保留至 4096 字节）与评审缺口构成下一轮 Worker 的结构化提示。`--reviewer-model ID` 指定 Reviewer 使用的模型（默认与 Worker 相同）。
+- `--task TEXT` 与 `--goal TEXT` 必须二选一：两者都给、都不给，或在 `--task` 下使用任何 Goal 专属选项（`--check`、`--no-review`、`--max-rounds`、`--max-stalls`、`--max-duration`、`--check-timeout`、`--reviewer-model`）均返回 `invalid_arguments`。`--task` 文本须非空（空文本返回 `invalid_task_input`），消费与 TUI 相同的轮次事件，只渲染最终答案与改动文件清单；一轮结束后会继续等待后台 Bash 和 Subagent，将完成通知交给模型开启续接轮，最终输出末轮答复。中断或退出时终止该会话的全部剩余后台工作。
+- **Goal 闭环（`--goal TEXT`）**：在前台迭代推进一个目标，直到验收通过或触达护栏，与 `agent chat` 内的 `/goal` 共用同一 Core 编排。每轮 Worker 等后台 Bash 和 Subagent 完成并交付结果后才进入验收。用户暂停 Goal 时会取消在途子 Agent。此前已结束轮次留下的 Bash 命令继续运行，相关通知在恢复后交付。验收判据由 `--check CMD`（可重复，至多 10 条，单条 ≤ 8192 字符；每轮 Worker 结束后在工作区根按声明顺序全部执行，全部退出码 0 且未超时才算通过，单条超时取 `--check-timeout`，1–600 秒、默认 120，超时即判失败并终止进程组）与独立 Reviewer（默认启用，`--no-review` 关闭，关闭时至少要有一条 `--check`）组合而成：检查未全过则短路跳过评审；全部通过后，Reviewer 在一个只含 Glob / Grep / Read 的隔离只读会话里（不读 Worker 的对话历史、不写入会话库，调用其他工具返回 `tool_not_allowed`）对照目标、已吸收纠偏、变更文件清单、检查结果与 Worker 回复摘要核查工作区，给出 `achieved | continue | blocked` 裁决；`achieved` 却列有缺口时按 Fail-Closed 降为 `continue`，无法解析的结构化输出至多修正重试一次，连续两轮仍无效以 `goal_reviewer_failed` 停止。失败检查的裁剪诊断（stdout / stderr 各按头尾保留至 4096 字节）与评审缺口构成下一轮 Worker 的结构化提示。`--reviewer-model ID` 指定 Reviewer 使用的模型（默认与 Worker 相同）。
 - **硬护栏**：`--max-rounds`（Worker 轮次上限，1–50，默认 8）、`--max-stalls`（连续停滞轮次上限，1–10，默认 2；停滞指本轮无文件改动、无新增通过的检查且 Git 工作区无变化，或失败指纹与上一轮完全相同）、`--max-duration`（累计活跃时长，10s–12h，默认 30m，接受 `30s` / `5m` / `1h` 或裸秒数）任一触达即停，绝不多跑一轮。每个完成的 Worker 轮次照常持久化（失败或取消的轮次不写库），Reviewer 轮次不入库。
 - **停止与恢复**：护栏停止、Reviewer 判 `blocked`、评审失败、Worker 轮次失败（返回原始错误码）与 Ctrl+C 中断均以退出码 1 返回，`details` 带 `session_id`、`files` 与完整 `goal` 快照（`status` 为 `failed`，含 `stop_reason`、逐轮记录与末轮检查 / 评审）；Ctrl+C 会先终止在途模型请求、检查命令进程组或评审，再返回 `goal_cancelled`。Goal 编排状态不落盘：提高预算重跑时以 `--session <id>` 接续该会话的对话上下文，或 `agent chat --session <id>` 进入会话后用 `/goal` 继续。
 - `--continue` / `--session ID` 与 `agent chat` 语义一致（互斥校验、工作区绑定校验、独占锁、模型回退），恢复后本轮接在该会话完整历史之后执行；`agent chat` 与 `agent run` 创建和消费的会话完全互通。
-- 与 `agent chat` 共用同一套 skill 发现、按需加载与执行能力（见下节）：非交互单轮任务同样支持 skill 触发、Snow 委派与任务管理。
+- 与 `agent chat` 共用同一套 skill 发现、按需加载与执行能力（见下节）：非交互任务同样支持 skill 触发、会话内子 Agent、Snow 委派与任务管理。
 - 文本模式 stdout 先输出答案再输出改动文件清单与归属会话：`files:` 行加每行 `  <path> (<change>)`（`change` 为 `created`/`modified`），无改动输出 `no files changed`；供应商上报了流式用量时追加一行紧凑 `usage: in … · out … · total … [· cached … · reasoning … · ctx <p>% (x/y)]`（未上报则省略，不打印误导性零值），末行 `session: <id>`；`--json` 成功输出 `{schema_version, ok, session_id, model:{id, provider, model}, reply, files, usage}`（`files` 为 `[{path, change}]`，按首次改动顺序、先新建后修改保持 `created`；`usage` 为 `{input_tokens, output_tokens, total_tokens, cached_input_tokens, cache_creation_input_tokens, reasoning_tokens, requests, provider_reported, context_tokens, context_window, context_percent, context_source}`，`context_source` 为 `provider`（供应商上报）/`estimated`（历史估算）/`unknown`；发生模型回退时附加 `model_fallback_from`；Goal 运行另带 `goal:{goal_id, status, stop_reason, current_round, rounds_completed, max_rounds, stalls, max_stalls, elapsed_seconds, max_duration_seconds, checks, review, rounds, pending_steering}`，其中 `checks` 为末轮检查 `[{command, exit_code, timed_out, passed, duration_ms, stdout_excerpt, stderr_excerpt, truncated}]`、`review` 为末轮裁决 `{verdict, summary, gaps, evidence, parse_fallback}` 或 `null`、`rounds` 为逐轮 `[{round_no, files, checks, review, stalled, duration_ms, steering_applied}]`），失败走统一错误信封，本轮改动文件在 `details.files`（同形状），失败轮次不写库、已存在会话保持原状。文本模式下 Goal 成功时在答案之后、`files:` 之前依次输出 `goal: achieved (k/N rounds, Ts)`、末轮每条检查 `check [i/n] ok|failed (exit <code>|timed out, <ms>ms): <命令>` 与 `review [<裁决>]: <摘要>`（至多 5 行 `  gap: …`）。
 
 ### 持久化会话（agent sessions）
@@ -550,6 +550,27 @@ snow-agent agent sessions delete s-9a1b2c3d4e5f6071
   - `Snow`：直接执行 Snow 能力（Grok Build 的三个名字都可用于 `models` 和 `submit`）——`targets`（委派目标）、`models`（某目标的模型目录）、`daemon_status`、`submit`（提交委派方案：`task` 方案文本或 `file` 工作区相对方案文件二选一，可带 `title`/`workflow`/`provider`/`model`/`reasoning`/`fast`/`host`）、`task_list`（`view`/`limit`/`cursor`）、`task_show`/`task_cancel`/`task_pause`/`task_resume`/`task_delete`（`task_id`）。返回真实结果或任务 ID，不生成"请手动执行"式回复。
 - `agent chat` 中 `/skills` 列出生效 skill（含来源与简介）；`/skills <name>` 显式触发指定 skill（作为一条用户消息进入轮次，过程在既有轮次视图中可见）。
 
+### 会话内子 Agent（Subagent）
+
+父模型通过 `Subagent(role, task, background=false)` 在同一工作区启动子会话。`task` 应包含子任务所需的事实和验收要求。子会话使用角色指令、工作区说明和本次任务，各自维护历史、工具实例和取消状态。
+
+角色文件位于 `<配置目录>/subagent/<角色 ID>/config.yaml`，配置目录遵循 `SNOW_AGENT_CONFIG_DIR`。首次启动会补齐缺失的 `explore` 和 `general` 文件，已有文件原样保留。可编辑现有角色或新增目录，下次新建或恢复父会话时读取。模型切换沿用当前会话的角色配置。
+
+```yaml
+description: Investigate the assigned files and cite the relevant lines.
+model: default
+thinking: default
+tools: [Glob, Grep, Read]
+system_prompt: Report findings with paths and line numbers.
+tag: blue
+```
+
+- `description` 随角色 ID 出现在父模型的工具说明中，`system_prompt` 作为子会话的系统指令，`tag` 保留颜色元数据。无效角色在调用时返回包含配置路径的工具错误，其他角色照常使用。
+- `model` 可写 `default` 或 `models.yaml` 中的 `供应商/模型`。两个 `default` 分别继承直接父会话启动时的模型和实际思考档位，包含父会话未设显式档位的情况。也可把 `thinking` 设为目标模型支持的档位，例如 `high`、`"on"` 或 `"4096"`。档位不兼容时工具会列出目标模型支持的值。
+- `tools` 同时限制子模型能看到和能执行的工具。`explore` 的默认清单禁用 `Edit` 和 `Write`，保留 `Bash` 的常规执行权限。`general` 的 `"*"` 包含全部内置工具。根会话深度为 0，最多嵌套两层，每棵树同时运行的同步和后台子 Agent 合计最多 4 个。达到限制的调用会直接返回工具错误。
+- 同步调用等待子任务及其后台工作收敛，返回角色、运行 ID、终态和答复或错误。后台调用先返回 `started`，随后以相同运行 ID 交付最终结果。结果使用普通工具和后台通知呈现，按既有工具结果上限裁剪。子会话历史和运行记录保存在内存中，交付到父轮的结果随父轮保存。
+- 运行中的父轮在安全步进点接收通知，空闲时按到达顺序处理子 Agent 结果、Bash 结果和 Queue，Steer 保持优先级。随失败或取消轮次回滚的通知会在同一活跃会话恢复后重交付。按 ctrl+c 会级联取消全部在途子 Agent 和后代，包括之前轮次启动的后台子 Agent。退出或切换会话会等待清理并丢弃旧会话尚待交付的结果。
+
 ### 工具与轮次语义
 
 文件工具按常规文件系统语义访问路径：相对路径以 `--cwd` 工作区为基准，绝对路径与 `..` 按原样生效，软链接在直接访问与遍历中都跟随（遍历带目录级环路防护）；不拦截任何路径，`.git/`、`.env` 类条目与配置引用的密钥文件就是普通文件。路径位于工作区内时结果以工作区相对 POSIX 路径表示，位于工作区外时以规范化绝对 POSIX 路径表示（Write / Edit 的工作台账同样如此记录）；web 工具（WebFetch / WebSearch）访问网络，不受路径语义约束：
@@ -567,7 +588,7 @@ snow-agent agent sessions delete s-9a1b2c3d4e5f6071
 
 - 路径非法时（含 `\x00` 空字节）返回 `invalid_params`；目标不存在、父组件不是目录、目标不是普通文件、文件非 UTF-8 分别报 `not_found`、`not_a_directory`、`not_regular_file`、`not_utf8`。资源上限（条数、行数、字节、扫描量）与截断标记保持不变；遍历与 skill 配套文件列举对目录软链接做 `(st_dev, st_ino)` 环路防护，循环软链接有限终止。
 - 会话建立时把 skill 摘要清单与能力工具指引（Skill / SkillCreate / Snow 的用法）作为上下文注入每轮请求头部；`/clear` 重建会话时按当时目录重新发现，模型切换保留既有上下文（含该注入）。
-- 工具调用在线程中执行：Snow 等 RPC 类调用不会冻结 TUI 渲染；轮次被取消等所有退出路径都会打断正在运行的命令，并切断进行中的抓取或搜索（含切换过程中对后续 provider 的尝试），被取消的调用不发 `ToolCallFinished`。
+- 同步工具调用在线程中执行，Snow 等 RPC 类调用不会冻结 TUI 渲染；轮次被取消等所有退出路径都会打断正在运行的命令，并切断进行中的抓取或搜索（含切换过程中对后续 provider 的尝试），被取消的调用不发 `ToolCallFinished`。
 - WebSearch 的 provider 选择：先使用默认 provider，它因服务故障失败时在同一次调用内依次改用其余已配置的 provider（按配置顺序）。服务故障指限流、不可达（含超时）、鉴权失败、额度用尽与服务端错误；搜索结果为空是成功，关键词被 provider 拒绝（`web_search_rejected`）不属于服务故障，两者都不触发切换。发生切换时成功结果带 `fell_back: true`，`failed` 逐项列出此前失败的 provider、失败类别与状态码；全部失败时返回 `web_search_failed`，`error.failures` 逐项给出每个 provider 的失败类别与恢复建议。
 - 轮次没有模型请求次数上限，一轮持续到模型给出最终回复、用户取消或发生错误；单次响应 180s 超时，单条工具结果 64 KiB（超限截断并带 `truncated` 标记）。
 - 轮次事件流为 TUI 与 `agent run` 共同消费的契约：`ThinkingDelta` 是思考增量的纯展示事件，绝不进入 `reply`、协议中立历史与日志；`ToolCallStarted` / `ToolCallFinished` 携带已解析参数（非法参数时为原始片段 `raw_args`）与模型实际收到的结果信封（`result`），TUI 直接用它渲染调用详情，不经工作区回读；`SteerInjected` 在安全步进点注入 Steer 后发出，携带注入的 `InboxItem` 元组（`agent run` 对其安全忽略，不改变返回结构与 CLI 选项）。
@@ -639,7 +660,7 @@ snow-agent job enable NAME / job disable NAME / job remove NAME
 
 - 调度：`--every DURATION`（最小 10s）或 `--cron '5字段'`（支持 `*`、`*/step`、范围、列表，星期 0 与 7 均为周日；`--tz` 为 IANA 名称或 `local`）。新建 job 默认启用并立即计算 `next_run_at`；`enable` 从现在重算（停机不补跑），`disable` 只清空下次触发时间、不打断运行中的轮次。
 - 粗筛：`--filter-mode` 六种确定性规则（`always`/`exit_code`/`stdout_nonempty`/`contains`/`regex`/`json_path` + `negate`），正则在 `job add` 时预校验；未命中结束为 `filtered`、不触发动作，采集退出码不在 `expect_exit_codes`（默认 `[0]`）记为采集失败。
-- 动作四类：`command`/`exec`（本机执行；默认把采集 stdout 作为 stdin，`SNOW_JOB_NAME`/`SNOW_JOB_RUN_ID`/`SNOW_JOB_TRIGGER` 注入元数据）、`agent`（内置 Agent 单轮；模板支持 `{{collector_stdout}}`，缺省时尾部追加采集输出）、`delegate`（标准委派提交，幂等键 `job-<name>-<run-id>`，遵守 Task-FIFO；本机提交需 daemon 运行）。
+- 动作四类：`command`/`exec`（本机执行；默认把采集 stdout 作为 stdin，`SNOW_JOB_NAME`/`SNOW_JOB_RUN_ID`/`SNOW_JOB_TRIGGER` 注入元数据）、`agent`（运行内置 Agent 任务并等待后台结果；模板支持 `{{collector_stdout}}`，缺省时尾部追加采集输出）、`delegate`（标准委派提交，幂等键 `job-<name>-<run-id>`，遵守 Task-FIFO；本机提交需 daemon 运行）。
 - 调度复用 Task Daemon 进程（`daemon start` 后生效）；同一 job 同时最多一个运行（`overlap_policy=skip`），死 runner 被自动回收标记 `job_runner_died`，每个 job 的历史保留最近 100 条。`daemon status` 的 `jobs` 字段展示总数/启用数/运行数。
 
 ## 规划中的命令

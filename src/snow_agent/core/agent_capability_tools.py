@@ -49,8 +49,10 @@ from .agent_skills import (
     session_primer,
     skill_body,
 )
+from .agent_subagent_roles import SubagentRoles, load_subagent_roles
 from .agent_tools import FileChange, WorkspaceTools
 from .agent_web_tools import WebTools
+from .config import resolve_config_dir
 from .errors import SnowError
 from .logutil import log_event
 
@@ -686,7 +688,13 @@ class AgentTools:
         *,
         config_dir: Path | None = None,
         snow_ops: SnowOps | None = None,
+        model_config_path: Path | None = None,
+        allowed: frozenset[str] | None = None,
     ) -> None:
+        self._config_dir = resolve_config_dir(config_dir)
+        self._snow_ops = snow_ops
+        self.model_config_path = model_config_path
+        self._allowed = allowed
         self._workspace = WorkspaceTools(root)
         self._capability = CapabilityTools(
             self._workspace, config_dir=config_dir, snow_ops=snow_ops
@@ -713,12 +721,34 @@ class AgentTools:
         """The WebFetch / WebSearch tools."""
         return self._web
 
-    def schemas(self) -> list[dict]:
-        """Every tool schema: workspace, capability and web tools (fresh copies)."""
+    def _base_schemas(self) -> list[dict]:
         return self._workspace.schemas() + self._capability.schemas() + self._web.schemas()
+
+    def allows(self, name: str) -> bool:
+        return self._allowed is None or name in self._allowed
+
+    def schemas(self) -> list[dict]:
+        """Schemas of the synchronous tools allowed in this session."""
+        return [schema for schema in self._base_schemas() if self.allows(schema["name"])]
+
+    def load_subagent_roles(self) -> SubagentRoles:
+        names = {schema["name"] for schema in self._base_schemas()}
+        return load_subagent_roles(self._config_dir, names | {"Subagent"})
+
+    def for_subagent(self, allowed: frozenset[str] | None) -> AgentTools:
+        return AgentTools(
+            self.root,
+            config_dir=self._config_dir,
+            snow_ops=self._snow_ops,
+            model_config_path=self.model_config_path,
+            allowed=allowed,
+        )
 
     def execute(self, name: str, params: dict) -> dict:
         """Dispatch one tool call to its tool set; always returns a result envelope."""
+        if isinstance(name, str) and not self.allows(name):
+            self._workspace._set_last_display(None)
+            return _error("unknown_tool", f"Unknown tool {name!r}.")
         if isinstance(name, str) and name in ("WebFetch", "WebSearch"):
             self._workspace._set_last_display(None)
             return self._web.execute(name, params)
@@ -764,7 +794,9 @@ class AgentTools:
 
     def primer(self) -> str:
         """The session-start context block (skills + tool guidance)."""
-        return self._capability.primer()
+        if self._allowed is None:
+            return self._capability.primer()
+        return session_primer(self.list_skills(), self.root, allowed=self._allowed)
 
 
 __all__ = [

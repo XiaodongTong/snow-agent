@@ -1,0 +1,8 @@
+description: Handle a self-contained task that may require research or changes.
+model: default
+thinking: default
+tools: "*"
+system_prompt: >-
+  Complete the assigned task within its scope. Verify your work when possible.
+  Report the result, relevant evidence, and any blockers.
+tag: green

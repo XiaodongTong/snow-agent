@@ -1259,10 +1259,10 @@ def agent_run_task(
     session_id: str | None = None,
     continue_latest: bool = False,
 ) -> dict[str, Any]:
-    """Run one foreground agent task (plus any background Bash continuations).
+    """Run one foreground agent task and its background continuations.
 
-    Finished turns persist into ``agent_sessions.sqlite3``; failed or cancelled
-    turns write nothing. Interruption or exit terminates all background commands.
+    Finished turns persist into ``agent_sessions.sqlite3``. Interruption or
+    exit terminates the session's background commands and subagents.
     """
     from .agent_background import run_turns_until_background_done
     from .agent_capability_tools import AgentTools
@@ -1297,7 +1297,7 @@ def agent_run_task(
                 f"Workspace root {root} is not an existing directory.",
                 next_steps=("Point the agent at an existing workspace directory.",),
             )
-        tools = AgentTools(root, snow_ops=ServiceSnowOps())
+        tools = AgentTools(root, snow_ops=ServiceSnowOps(), model_config_path=config.config_path)
         session = _call_session_factory(
             _build_session,
             entry,

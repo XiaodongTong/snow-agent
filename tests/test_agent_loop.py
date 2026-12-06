@@ -1454,6 +1454,22 @@ def test_anthropic_request_shape(tmp_path, monkeypatch):
     assert fake.closed
 
 
+def test_anthropic_sends_subagent_role_in_the_system_field(monkeypatch):
+    fake = FakeAnthropicHttp().install(monkeypatch)
+    fake.responses.append(_anthropic_text_frames())
+    adapter = model_adapter.build_adapter(ANTHROPIC_ENTRY)
+    history = [
+        NeutralMessage("system", (TextPart("Role instruction"),)),
+        adapter.user_message("Assigned task"),
+    ]
+    _run_all(adapter.stream(history, [], "key"))
+    body = json.loads(fake.requests[0].content)
+    assert body["system"] == "Role instruction"
+    assert body["messages"] == [
+        {"role": "user", "content": [{"type": "text", "text": "Assigned task"}]}
+    ]
+
+
 def test_anthropic_minimax_v1_url_and_header_overrides(tmp_path, monkeypatch):
     fake = FakeAnthropicHttp().install(monkeypatch)
     fake.responses.append(_anthropic_text_frames())

@@ -659,7 +659,8 @@ def test_tui_idle_interleaves_queued_user_messages_and_bg_notifications_in_arriv
             # Pause inbox & notifications so we can enqueue in exact order:
             # 1) user queue Q1 (seq 1)
             # 2) bg notification N1 (seq 2)
-            # 3) user queue Q2 (seq 3)
+            # 3) a completed subagent (seq 3)
+            # 4) user queue Q2 (seq 4)
             app._chat._inbox_paused = True
             app._chat._notifications_paused = True
             q1 = app._chat.inbox.enqueue("first user msg", "queue")
@@ -677,10 +678,21 @@ def test_tui_idle_interleaves_queued_user_messages_and_bg_notifications_in_arriv
                 seq=app._chat.inbox.allocate_seq(),
             )
             tools.background._pending_deliveries.append(n1)
+            child_result = {
+                "ok": True,
+                "data": {
+                    "role": "explore", "run_id": "sub-1", "status": "completed",
+                    "reply": "child evidence",
+                },
+            }
+            tools.background.start_subagent("sub-1")
+            tools.background.finish_subagent(
+                "sub-1", "explore", "completed", child_result, deliver=True
+            )
+            n2 = tools.background.pending_deliveries()[-1]
             q2 = app._chat.inbox.enqueue("second user msg", "queue")
-            assert q1.id < n1.seq < q2.id
+            assert q1.id < n1.seq < n2.seq < q2.id
 
-            # Resume -> must execute in order: Q1 -> N1 -> Q2!
             app._chat.resume()
             await wait_until(
                 lambda: "reply-3" in transcript(app) and not app.turn_running,
@@ -697,7 +709,9 @@ def test_tui_idle_interleaves_queued_user_messages_and_bg_notifications_in_arriv
                 for req in adapter.requests
             ]
             assert req_last_user[0] == "first user msg"
-            assert "[Background Bash Completed: bg-1]" in req_last_user[1]
+            notifications = [message["content"] for message in adapter.requests[1][-2:]]
+            assert "[Background Bash Completed: bg-1]" in notifications[0]
+            assert "[Background Subagent Completed: sub-1]" in notifications[1]
             assert req_last_user[2] == "second user msg"
 
     try:

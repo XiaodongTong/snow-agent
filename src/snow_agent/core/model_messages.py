@@ -157,7 +157,7 @@ NeutralPart = (
 class NeutralMessage(Mapping[str, Any]):
     """Protocol-neutral conversation turn item.
 
-    ``role`` is ``"user"``, ``"assistant"`` or ``"tool"``; ``parts`` holds
+    ``role`` is ``"system"``, ``"user"``, ``"assistant"`` or ``"tool"``; ``parts`` holds
     the ordered content parts of the message. Implements :class:`Mapping`
     so callers or test doubles inspecting ``role`` / ``content`` /
     ``tool_calls`` / ``tool_call_id`` as a dictionary can read them
@@ -168,9 +168,9 @@ class NeutralMessage(Mapping[str, Any]):
     parts: tuple[NeutralPart, ...]
 
     def _as_dict(self) -> dict[str, Any]:
-        if self.role == "user":
+        if self.role in ("system", "user"):
             text = "".join(p.text for p in self.parts if isinstance(p, TextPart))
-            return {"role": "user", "content": text, "parts": self.parts}
+            return {"role": self.role, "content": text, "parts": self.parts}
         if self.role == "tool":
             first = next(
                 (p for p in self.parts if isinstance(p, ToolResultPart)),
@@ -280,6 +280,8 @@ def normalize_neutral_message(item: Any) -> list[NeutralMessage]:
             )
         ]
     content = item.get("content")
+    if role == "system":
+        return [NeutralMessage("system", (TextPart(str(content or "")),))]
     if role == "user":
         if isinstance(content, str):
             return [neutral_user_message(content)]

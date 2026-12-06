@@ -482,48 +482,53 @@ def _validate_companion_files(files: list[dict[str, str]] | None) -> list[dict[s
 # ---- session primer ------------------------------------------------------------
 
 
-def session_primer(catalog: SkillCatalog, workspace: Path) -> str:
-    """The context block injected as the first history message of a session.
-
-    Names every effective skill with source and description and teaches the
-    ``Skill`` / ``SkillCreate`` / ``Snow`` tool flow, so the model can match
-    requests to skills and execute Snow delegation without guessing.
-    """
+def session_primer(
+    catalog: SkillCatalog, workspace: Path, *, allowed: frozenset[str] | None = None
+) -> str:
+    """Seed the workspace context and guidance for the tools the session can use."""
     lines = [
         "You are the snow-agent built-in assistant working in"
         f" {workspace} (the file tools accept workspace-relative and"
         " absolute paths).",
-        "",
-        "## Skills available in this session",
     ]
-    if catalog.entries:
-        for entry in catalog.entries:
-            lines.append(f"- {entry.name} [{entry.source}]: {entry.description}")
+    has_skill = allowed is None or "Skill" in allowed
+    if has_skill:
+        lines += ["", "## Skills available in this session"]
+        if catalog.entries:
+            for entry in catalog.entries:
+                lines.append(f"- {entry.name} [{entry.source}]: {entry.description}")
+            lines += [
+                "",
+                "Load a skill's full instructions with the Skill tool before acting"
+                " on a matching request (or when the user asks about skills): call"
+                " it with no arguments to (re)list skills, or with a name to read"
+                " the full SKILL.md; use its 'file' parameter for companion files.",
+            ]
+        else:
+            lines.append("- (none discovered)")
+    if allowed is None or "SkillCreate" in allowed:
+        lines += ["", "## Creating a skill"]
+        if has_skill:
+            lines.append(
+                "When the user asks to create a skill, load the 'skill-creator' skill"
+                " and follow it; write new skills with the SkillCreate tool (targets:"
+                " 'project' or 'global')."
+            )
+        else:
+            lines.append("Write new skills with SkillCreate (targets: 'project' or 'global').")
+    if allowed is None or "Snow" in allowed:
+        skill = " Load the 'snow' skill before delegating;" if has_skill else ""
+        submit = " submit" if has_skill else " Submit"
         lines += [
             "",
-            "Load a skill's full instructions with the Skill tool before acting"
-            " on a matching request (or when the user asks about skills): call"
-            " it with no arguments to (re)list skills, or with a name to read"
-            " the full SKILL.md; use its 'file' parameter for companion files.",
+            "## Snow delegation and task management",
+            "The Snow tool executes snow-agent capabilities directly - operations:"
+            " targets, models, daemon_status, submit, task_list, task_show,"
+            f" task_cancel, task_pause, task_resume, task_delete.{skill}{submit}"
+            " takes the plan text ('task') or a workspace-relative plan file ('file')."
+            " Report real results and task IDs instead of telling the user to run commands.",
         ]
-    else:
-        lines.append("- (none discovered)")
-    lines += [
-        "",
-        "## Creating a skill",
-        "When the user asks to create a skill, load the 'skill-creator' skill"
-        " and follow it; write new skills with the SkillCreate tool (targets:"
-        " 'project' or 'global').",
-        "",
-        "## Snow delegation and task management",
-        "The Snow tool executes snow-agent capabilities directly - operations:"
-        " targets, models, daemon_status, submit, task_list, task_show,"
-        " task_cancel, task_pause, task_resume, task_delete. Load the 'snow'"
-        " skill before delegating; submit takes the plan text ('task') or a"
-        " workspace-relative plan file ('file'). Report real results and task"
-        " IDs instead of telling the user to run commands.",
-    ]
-    if catalog.skipped:
+    if has_skill and catalog.skipped:
         lines += [
             "",
             f"Note: {len(catalog.skipped)} skill directory(ies) were skipped as"
