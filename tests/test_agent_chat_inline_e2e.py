@@ -5,13 +5,15 @@ the terminal's own scrollback owns the history; only a small live region
 belongs to the app. Pilot tests cannot see terminal bytes, so this module
 drives ``python -m snow_agent agent chat`` as a real process and asserts the
 raw byte stream itself - no alternate screen, no motion mouse tracking, transcript
-order for a streamed turn with a real tool call, toggle and clear notes,
-the inline model popup, clean exit sequences and EOF disconnect - plus, via
+order for a streamed turn with a real tool call, the view switches, the
+screen reset of /clear and /new, the inline model popup, clean exit
+sequences and EOF disconnect - plus, via
 a private tmux server, the user-visible scrollback contract: shell lines
 printed before the chat stay above the banner, earlier turns stay
 recoverable from scrollback after they scrolled off the visible pane, the
-live region keeps the last rows, and the shell prompt follows the last
-transcript line after exit.
+live region keeps the last rows, the shell prompt follows the last
+transcript line after exit, and /new moves the screen into the scrollback
+once and whole before the banner reopens at the top.
 """
 
 from __future__ import annotations
@@ -66,7 +68,9 @@ _EXIT_TAIL_SEQUENCES = (
 #: Sequences the inline stream must never emit: no alternate screen, no
 #: mouse reporting of any kind (clicks included: while it is on the terminal
 #: stops selecting text and scrolling its scrollback), no Kitty
-#: REPORT_ALL_KEYS push, no full-screen clear or cursor home.
+#: REPORT_ALL_KEYS push. The screen is never erased and the cursor never
+#: homes: even /new and /clear only scroll rows into the scrollback with
+#: relative cursor moves, which an erase would drop or store twice.
 _FORBIDDEN_SEQUENCES = (
     b"\x1b[?1049h",
     b"\x1b[?1049l",
@@ -92,7 +96,12 @@ _OPENED_ROW_RE = re.compile(
 _OPENED_TOOL_RE = re.compile(
     r"✓ Write answer\.md · created \+1.*\n *│ 1 \+ created by the inline e2e turn"
 )
-_CLEAR_DIVIDER = "── conversation cleared · model context reset"
+#: /clear and /new on a terminal that answers no cursor position report (a
+#: bare PTY): the live region is blanked, the whole 40-row screen scrolls
+#: into the scrollback one line feed per row, and the cursor returns to the
+#: top row with a relative move (CR stripped: the pty turns each LF into CRLF).
+_WHOLE_SCREEN_SCROLL = b"\x1b[39B" + b"\n" * 40 + b"\x1b[39A"
+_BANNER_TITLE = "snow-agent "
 _EXIT_PROMPT = "Press ctrl+c again to quit."
 _MODEL_PICKER_TITLE = "Select model"
 _MODEL_PICKER_HINT = "↑/↓ select · enter confirm · esc cancel"
@@ -249,6 +258,7 @@ def test_inline_startup_bytes_and_clean_exit(tmp_path: Path) -> None:
         help_position = plain.find("/ commands · ? help", model_position)
         frame_position = plain.find(_IDLE_STATUS, help_position)
         assert 0 <= banner_position < model_position < help_position < frame_position
+        assert "e2e/" not in plain  # the banner names the model, not its provider
         assert str(workspace.resolve()) not in plain[:frame_position]
         assert "/workspace" in plain[frame_position:]
 
@@ -311,15 +321,16 @@ def test_inline_streamed_turn_order_tool_call_and_files_note(tmp_path: Path) -> 
         endpoints.stop()
 
 
-def test_inline_view_switches_clear_divider_and_model_popup(tmp_path: Path) -> None:
-    """Silent view switches, the /clear divider and the inline model popup.
+def test_inline_view_switches_screen_reset_and_model_popup(tmp_path: Path) -> None:
+    """Silent view switches, the /clear screen reset and the inline model popup.
 
     ctrl+o and ctrl+t add nothing to the scrollback: only the status row's
-    badge changes, in a re-rendered region frame. The /clear divider prints
-    into the scrollback followed by a base region frame; /model replaces the
-    region rows with the bounded picker card (never a screen takeover), and
-    escape shrinks the region back to the base rows without any further
-    picker frame.
+    badge changes, in a re-rendered region frame. /clear scrolls the screen
+    into the scrollback and prints the banner again as the first screen of
+    the fresh session, without erasing anything; /model replaces the region
+    rows with the bounded picker card (never a screen takeover), and escape
+    shrinks the region back to the base rows without any further picker
+    frame.
     """
     endpoints = LocalEndpoints()
     config_dir = tmp_path / "config"
@@ -346,10 +357,15 @@ def test_inline_view_switches_clear_divider_and_model_popup(tmp_path: Path) -> N
         for note in ("tool detail on", "tool detail off", "final-only on", "final-only off"):
             assert note not in _plain(cli), f"{note!r} reached the scrollback"
 
-        # /clear prints the divider line, followed by a re-rendered region
+        # /clear restarts the first screen: the rows above scroll into the
+        # scrollback, then the banner and a re-rendered region follow
+        settled = len(_plain(cli))
         _submit(cli, "/clear")
-        divider_position = _wait_plain(cli, _CLEAR_DIVIDER).find(_CLEAR_DIVIDER)
-        _wait_plain_after(cli, _IDLE_STATUS, divider_position)
+        banner_position = _wait_plain_after(cli, _BANNER_TITLE, settled)
+        _wait_plain_after(cli, _IDLE_STATUS, banner_position)
+        assert "model context reset" not in _plain(cli)[settled:]
+        assert _WHOLE_SCREEN_SCROLL in cli.raw_output().replace(b"\r", b"")
+        assert _plain(cli).count(_BANNER_TITLE) == 2
 
         _assert_no_screen_takeover(cli.raw_output())
 
@@ -561,6 +577,43 @@ def test_tmux_scrollback_shares_terminal_history(tmp_path: Path) -> None:
         assert lines[-2].strip() == _IDLE_STATUS, lines[-5:]
         assert lines[-3].startswith("─") and lines[-5].startswith("─"), lines[-5:]
         assert "❯ Message Snow" in lines[-4], lines[-5:]
+
+        # /new answers the row query: only the rows above the live region
+        # scroll into the scrollback - each transcript row once, no live row
+        # and no blank padding - and the banner reopens on the cleared screen.
+        _tmux_type("/new")
+        _tmux_key("Enter")
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            visible = _tmux_capture()
+            if _visible_lines(visible)[:1] and _visible_lines(visible)[0].startswith(
+                "snow-agent "
+            ):
+                break
+            time.sleep(0.2)
+        lines = _visible_lines(visible)
+        assert lines[0].startswith("snow-agent "), f"the banner is not at the top:\n{visible}"
+        assert lines[1].strip() == "e2e-chat-model"
+        assert lines[2].strip() == "/ commands · ? help"
+        assert not any("snow turn" in line for line in lines), "old turns stayed on screen"
+        assert lines[-2].strip() == _IDLE_STATUS and "e2e-chat-model" in lines[-1]
+
+        full = _tmux_capture(history=4000)
+        rows = full.splitlines()
+        for needle in (
+            f"echo: snow turn {number} please (done)" for number in range(1, _TURN_COUNT + 1)
+        ):
+            assert full.count(needle) == 1, f"{needle!r} is on the terminal twice"
+        for live in (_IDLE_STATUS, "❯ Message Snow"):
+            assert full.count(live) == 1, f"live row {live!r} reached the scrollback"
+        assert sum("/workspace" in row and "e2e-chat-model" in row for row in rows) == 1, (
+            "the context row reached the scrollback"
+        )
+        banners = [i for i, row in enumerate(rows) if row.startswith("snow-agent ")]
+        assert len(banners) == 2
+        # the banner follows the last old reply directly: no blank rows in between
+        reply_rows = [i for i, row in enumerate(rows) if "(done)" in row]
+        assert reply_rows[-1] + 1 == banners[1], rows[reply_rows[-1] : banners[1] + 1]
 
         # /exit returns to the shell; the prompt follows the last transcript line
         _tmux_type("/exit")

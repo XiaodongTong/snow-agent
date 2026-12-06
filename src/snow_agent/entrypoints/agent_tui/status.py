@@ -132,7 +132,11 @@ def status_metadata(
     views: tuple[str, ...],
     usage: ContextUsageSnapshot | None,
 ) -> tuple[str, Text]:
-    """Allocate one row between the workspace and model, view and usage badges."""
+    """Allocate one row between the workspace and the model, view and usage badges.
+
+    ``model`` and ``thinking`` form one label (``<model> · <intensity>``). When
+    the row is narrow the name gives way and the intensity stays whole.
+    """
     separator = SEPARATOR
     gap = 2
     path_tail = path.rsplit("/", 1)[-1]
@@ -143,12 +147,8 @@ def status_metadata(
     percent, total = format_status_usage(usage) if usage is not None else (None, None)
     ratio = usage.context_ratio if usage is not None and usage.context_ratio is not None else 0
 
-    def badges(
-        thinking_label: str, view_labels: tuple[str, ...], slots: int, tokens: str | None
-    ) -> Text:
+    def badges(view_labels: tuple[str, ...], slots: int, tokens: str | None) -> Text:
         parts = []
-        if thinking_label:
-            parts.append(Text(thinking_label, style=SNOW_COLORS["note"]))
         parts.extend(Text(view, style=SNOW_COLORS["accent"]) for view in view_labels)
         if percent:
             context = Text("ctx ", style=context_style(ratio))
@@ -162,16 +162,14 @@ def status_metadata(
         return Text(separator, style=SNOW_COLORS["divider"]).join(parts)
 
     short_views = tuple(view.removesuffix("-only").removeprefix("tool-") for view in views)
-    intensity = thinking.removeprefix("thinking: ")
     fallback_total = None if percent else total
     variants = (
-        (thinking, views, 5, total),
-        (intensity, views, 5, fallback_total),
-        (intensity, short_views, 5, fallback_total),
-        ("", short_views, 3, fallback_total),
-        ("", short_views, 0, fallback_total),
-        ("", (), 0, fallback_total),
-        ("", (), 0, None),
+        (views, 5, total),
+        (short_views, 5, fallback_total),
+        (short_views, 3, fallback_total),
+        (short_views, 0, fallback_total),
+        ((), 0, fallback_total),
+        ((), 0, None),
     )
     for variant in variants:
         details = badges(*variant)
@@ -183,8 +181,19 @@ def status_metadata(
         details.truncate(metadata_width, overflow="ellipsis")
         return _workspace_label(path, branch, width - details.cell_len - gap), details
 
-    right = Text(clip_cells(model, metadata_width - details_width), style=SNOW_COLORS["tool"])
+    right = Text(
+        _model_text(model, thinking, metadata_width - details_width),
+        style=SNOW_COLORS["tool"],
+    )
     if details:
         right.append(separator, style=SNOW_COLORS["divider"])
         right.append_text(details)
     return _workspace_label(path, branch, width - right.cell_len - gap), right
+
+
+def _model_text(model: str, thinking: str, cells: int) -> str:
+    """The model label in ``cells`` columns: the name is clipped, the intensity is kept."""
+    suffix = f"{SEPARATOR}{thinking}" if thinking else ""
+    if cells - cell_len(suffix) < 2:
+        return clip_cells(model + suffix, cells)
+    return clip_cells(model, cells - cell_len(suffix)) + suffix

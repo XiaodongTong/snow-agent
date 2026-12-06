@@ -818,10 +818,10 @@ def test_connect_wizard_adds_second_provider_refreshes_picker_and_switch_keeps_c
             await wait_until(
                 lambda: bool(screen_query(app, "#thinking-picker-options")), pilot
             )
-            await pilot.press("enter")  # provider default
+            await pilot.press("enter")  # the row the page opens on: the model's default
             await wait_until(lambda: app.current_entry.id == "zhipu/glm-4.7", pilot)
             assert app.session is seeded_session  # same session, history intact
-            assert app.current_thinking is None
+            assert app.current_thinking.effort == "low"  # glm-4.7 offers no medium: its first level
 
     asyncio.run(scenario())
     assert config_path.read_bytes() != before_bytes  # the wizard really saved

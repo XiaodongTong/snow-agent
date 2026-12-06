@@ -169,6 +169,12 @@ class TranscriptWriter:
         hints = [(row, "note") for row in self._hang("/ commands · ? help", indent, " " * indent)]
         self._block("banner", [*header, *details, *hints])
 
+    def reset_screen(self) -> None:
+        """The transcript starts over: the next block opens a new first screen."""
+        self._last_kind = None
+        self._emitted = False
+        self._at_blank = True
+
     def divider(self, text: str) -> None:
         """One ``── text ───…`` rule line; overlong text wraps like a note."""
         base = f"── {text} "

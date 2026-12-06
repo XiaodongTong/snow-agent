@@ -16,6 +16,7 @@ from _agent_tui_harness import (
     WaitBrief,
     WaitCancel,
     assert_inline_card,
+    banner_count,
     make_app,
     make_entries,
     make_grouped_app,
@@ -50,7 +51,7 @@ def test_app_builds_inline_with_banner_status_and_workspace(tmp_path: Path) -> N
             await pilot.pause()
             lines = transcript_lines(app)
             assert lines[0].startswith(f"snow-agent {snow_agent_version} ─")
-            assert lines[1].strip() == "gpt-6-luna · openai · thinking: default"
+            assert lines[1].strip() == "gpt-6-luna"  # no reasoning options: no intensity
             assert lines[2].strip() == "/ commands · ? help"
             assert str(app.workspace_path) not in transcript(app)
             assert app.workspace_path == app._tools.root
@@ -1049,7 +1050,7 @@ def test_question_mark_opens_help_only_on_empty_draft(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
-def test_clear_resets_model_context_and_prints_divider(tmp_path: Path) -> None:
+def test_clear_resets_model_context_and_reprints_the_banner(tmp_path: Path) -> None:
     first, second = make_grouped_entries(tmp_path)
 
     class Pool:
@@ -1090,8 +1091,11 @@ def test_clear_resets_model_context_and_prints_divider(tmp_path: Path) -> None:
             await type_text(pilot, "/clear")
             await pilot.press("enter")
             await pilot.pause()
-            # the scrollback cannot be erased: a divider marks the reset
-            assert "conversation cleared · model context reset" in transcript(app)
+            # the screen restarts on a fresh banner; the old turn stays in the transcript
+            assert banner_count(app) == 2
+            assert "model context reset" not in transcript(app)
+            before, after = transcript(app).rsplit(f"snow-agent {snow_agent_version}", 1)
+            assert "before clear" in before and "before clear" not in after
             assert app.session is not old_session
             assert old_session.turn_texts == ["hello"]
             # the next turn hits the fresh session (empty protocol history)

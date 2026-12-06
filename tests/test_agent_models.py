@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -11,6 +12,7 @@ import yaml
 from snow_agent.core.agent_models import (
     ModelEntry,
     ModelsConfig,
+    default_thinking,
     describe_models,
     group_by_provider,
     load_models_config,
@@ -750,6 +752,30 @@ providers:
         "effort": {"param": "provider_effort"},
     }
     assert glm52.headers == {"X-Provider": "zhipu", "X-Shared": "from-model"}
+
+
+def test_default_thinking_is_medium_else_the_first_choice() -> None:
+    """A model with intensities always has one to run on; none without any."""
+
+    def entry(*options: dict[str, Any]) -> ModelEntry:
+        return ModelEntry(
+            id="m",
+            provider="p",
+            protocol="openai",
+            base_url="https://api.example.com/v1",
+            model="m",
+            api_key_path=Path("/cfg/k.env"),
+            reasoning=True,
+            reasoning_options=options,
+        )
+
+    levels = {"type": "effort", "values": ["low", "medium", "high", "max"]}
+    assert default_thinking(entry(levels)).effort == "medium"
+    # a model without a medium level starts on its first one
+    assert default_thinking(entry({"type": "effort", "values": ["low", "high"]})).effort == "low"
+    assert default_thinking(entry({"type": "toggle"})).enabled is True
+    assert default_thinking(entry({"type": "budget_tokens", "min": 2048})).budget_tokens == 2048
+    assert default_thinking(entry()) is None
 
 
 def test_thinking_choices_tolerates_malformed_option_shapes() -> None:

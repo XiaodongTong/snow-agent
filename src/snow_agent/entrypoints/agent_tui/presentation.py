@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from typing import Any
 
 from rich.cells import cell_len
 from rich.text import Text
@@ -18,6 +19,26 @@ def heading(value: str) -> Text:
 
 def muted(value: str) -> Text:
     return Text(value, style=SNOW_COLORS["note"])
+
+
+def model_name(entry: Any) -> str:
+    """The model's own name: its id without the provider namespace."""
+    return entry.id.rsplit("/", 1)[-1]
+
+
+def intensity_label(thinking: Any) -> str:
+    """The thinking intensity in use; empty for a model without reasoning options."""
+    return thinking.label.removeprefix("thinking: ") if thinking is not None else ""
+
+
+def model_label(entry: Any, thinking: Any) -> str:
+    """``<model> · <intensity>`` as the banner shows it.
+
+    The provider namespace and display name stay out of it; a model without
+    reasoning options is named alone.
+    """
+    name, intensity = model_name(entry), intensity_label(thinking)
+    return f"{name}{SEPARATOR}{intensity}" if intensity else name
 
 
 def detail_rows(

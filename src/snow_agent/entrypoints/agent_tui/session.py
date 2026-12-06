@@ -40,7 +40,12 @@ from ...core.agent_loop import (
     TurnFinished,
     UsageUpdated,
 )
-from ...core.agent_models import ModelEntry, ThinkingChoice, read_api_key
+from ...core.agent_models import (
+    ModelEntry,
+    ThinkingChoice,
+    default_thinking,
+    read_api_key,
+)
 from ...core.errors import SnowError
 from ...core.logutil import log_event
 
@@ -69,6 +74,17 @@ def _call_factory(
     if initial_history:
         return factory(entry, tools, thinking, initial_history=initial_history)
     return factory(entry, tools, thinking)
+
+
+def _resolved_thinking(
+    entry: ModelEntry, thinking: ThinkingChoice | None
+) -> ThinkingChoice | None:
+    """A model with intensities always runs on one of them.
+
+    Only a model without reasoning options sends no thinking parameters;
+    there is no "provider default" the user could land on.
+    """
+    return default_thinking(entry) if thinking is None else thinking
 
 
 def _default_reviewer_session(entry: Any, tools: Any, request_timeout: float) -> Any:
@@ -103,7 +119,7 @@ class ChatSession:
         reviewer_session_factory: Callable[[Any, Any, float], Any] | None = None,
     ) -> None:
         self.entry = entry
-        self.thinking = thinking
+        self.thinking = _resolved_thinking(entry, thinking)
         self._tools = tools
         self._session_factory = session_factory
         self._persistence = persistence
@@ -113,7 +129,9 @@ class ChatSession:
             else reviewer_session_factory
         )
         self._inbox = SessionInbox()
-        self.session = _call_factory(session_factory, entry, tools, thinking, initial_history)
+        self.session = _call_factory(
+            session_factory, entry, tools, self.thinking, initial_history
+        )
         self._bind_inbox()
         self._presentation = presentation
         self._start_worker = start_worker
@@ -562,6 +580,7 @@ class ChatSession:
     ) -> None:
         """Adopt a resumed session: rebuild the loop with the loaded history."""
         self._clear_goal_on_switch()
+        thinking = _resolved_thinking(entry, thinking)
         self.session = _call_factory(
             self._session_factory, entry, self._tools, thinking, tuple(history)
         )
@@ -572,6 +591,7 @@ class ChatSession:
         self.usage_snapshot = None
 
     def switch_model(self, entry: ModelEntry, thinking: ThinkingChoice | None) -> bool:
+        thinking = _resolved_thinking(entry, thinking)
         if entry.id == self.entry.id and thinking == self.thinking:
             return False
         switch = getattr(self.session, "switch_model", None)
