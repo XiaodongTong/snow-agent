@@ -6,6 +6,12 @@ from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any, Protocol
 
+from ...core.agent_background import (
+    BackgroundCommandInfo,
+    BackgroundCommandManager,
+    BackgroundNotification,
+    format_background_notification,
+)
 from ...core.agent_goal import (
     STOP_TURN_FAILED,
     STOP_USER_INTERRUPTED,
@@ -27,6 +33,7 @@ from ...core.agent_goal import (
 from ...core.agent_goal_verify import REVIEWER_PRIMER, GoalRunner, ReadOnlyAgentTools
 from ...core.agent_inbox import Delivery, InboxItem, SessionInbox
 from ...core.agent_loop import (
+    BackgroundNotificationDelivered,
     ContextUsageSnapshot,
     LoopLimits,
     SteerInjected,
@@ -117,6 +124,7 @@ class ChatSession:
         persistence: Any = None,
         initial_history: tuple[Any, ...] = (),
         reviewer_session_factory: Callable[[Any, Any, float], Any] | None = None,
+        call_from_thread: Callable[..., Any] | None = None,
     ) -> None:
         self.entry = entry
         self.thinking = _resolved_thinking(entry, thinking)
@@ -128,6 +136,7 @@ class ChatSession:
             if reviewer_session_factory is None
             else reviewer_session_factory
         )
+        self._call_from_thread = call_from_thread
         self._inbox = SessionInbox()
         self.session = _call_factory(
             session_factory, entry, tools, self.thinking, initial_history
@@ -142,6 +151,7 @@ class ChatSession:
         self._active: object | None = None
         self._settled: object | None = None
         self._inbox_paused = False
+        self._notifications_paused = False
         self.stopping = False
         self.streaming_text = False
         self.last_outcome = ""
@@ -154,6 +164,8 @@ class ChatSession:
         self._goal: GoalStateMachine | None = None
         self._goal_runner: GoalRunner | None = None
         self.goal_check_progress: tuple[int, int] | None = None
+        self._bg_unsubscribe: Callable[[], None] | None = None
+        self._subscribe_background()
 
     @property
     def turn_running(self) -> bool:
@@ -203,6 +215,69 @@ class ChatSession:
     @property
     def current_tool(self) -> str | None:
         return next(iter(self._tools_running.values()), None)
+
+    # ---- background Bash commands ------------------------------------------------
+
+    @property
+    def background_manager(self) -> BackgroundCommandManager | None:
+        mgr = getattr(self.session, "background", None)
+        if mgr is not None:
+            return mgr
+        return getattr(self._tools, "background", None)
+
+    @property
+    def background_running_count(self) -> int:
+        mgr = self.background_manager
+        return mgr.running_count if mgr is not None else 0
+
+    def running_background_commands(
+        self, *, include_output: bool = False
+    ) -> tuple[BackgroundCommandInfo, ...]:
+        mgr = self.background_manager
+        return mgr.running_commands(include_output=include_output) if mgr is not None else ()
+
+    def terminate_all_background(
+        self, *, reset: bool = False
+    ) -> tuple[BackgroundCommandInfo, ...]:
+        mgr = self.background_manager
+        if mgr is None:
+            return ()
+        return mgr.terminate_all(reset=reset)
+
+    def _subscribe_background(self) -> None:
+        if self._bg_unsubscribe is not None:
+            self._bg_unsubscribe()
+            self._bg_unsubscribe = None
+        mgr = self.background_manager
+        if mgr is not None:
+            self._bg_unsubscribe = mgr.subscribe(self._on_bg_thread_event)
+
+    def _on_bg_thread_event(self, kind: str, payload: Any) -> None:
+        if self._exit_pending:
+            return
+        dispatcher = self._call_from_thread
+        if dispatcher is not None:
+            try:
+                dispatcher(self._handle_bg_event, kind, payload)
+                return
+            except RuntimeError:
+                pass
+        self._handle_bg_event(kind, payload)
+
+    def _handle_bg_event(self, kind: str, payload: Any) -> None:
+        if self._exit_pending:
+            return
+        if kind == "completed" and isinstance(payload, BackgroundNotification):
+            self._notifications_paused = False
+            if not self.turn_running:
+                show_bg = getattr(self._presentation, "show_background_completed", None)
+                if callable(show_bg):
+                    show_bg(payload)
+                self._start_next()
+            else:
+                self._changed()
+            return
+        self._changed()
 
     # ---- goal loop ------------------------------------------------------------------
 
@@ -469,6 +544,7 @@ class ChatSession:
         )
         if not self.turn_running and resume_if_paused:
             self._inbox_paused = False
+            self._notifications_paused = False
         self._start_next()
         return item
 
@@ -493,8 +569,13 @@ class ChatSession:
         return item
 
     def resume(self) -> None:
-        if self._inbox_paused and self._inbox and not self.turn_running:
+        if self.turn_running:
+            return
+        mgr = self.background_manager
+        has_bg = mgr is not None and mgr.has_pending_deliveries
+        if (self._inbox_paused and self._inbox) or (self._notifications_paused and has_bg):
             self._inbox_paused = False
+            self._notifications_paused = False
             self._start_next()
 
     def recall_pending(self) -> InboxItem | None:
@@ -544,6 +625,7 @@ class ChatSession:
             self.request_stop()
         if immediate or not self.turn_running:
             self._settled = None
+            self.terminate_all_background()
             self._exit_chat()
 
     def shutdown(self) -> None:
@@ -551,6 +633,10 @@ class ChatSession:
         self._exit_pending = True
         self._settled = None
         self._active = None
+        if self._bg_unsubscribe is not None:
+            self._bg_unsubscribe()
+            self._bg_unsubscribe = None
+        self.terminate_all_background()
         if self._persistence is not None:
             self._persistence.close()
 
@@ -562,17 +648,20 @@ class ChatSession:
 
         The persistence controller releases the old session's lock first and
         records a fresh unsaved session id; whatever was already stored stays
-        on disk untouched. An active goal is cleared with the session (its
-        orchestration state lives only in memory).
+        on disk untouched. An active goal and any running background commands
+        are cleared/terminated with the session.
         """
         self._clear_goal_on_switch()
+        self.terminate_all_background(reset=True)
         if self._persistence is not None:
             self._persistence.switch_to_new()
         self.session = _call_factory(
             self._session_factory, self.entry, self._tools, self.thinking
         )
         self._bind_inbox()
+        self._subscribe_background()
         self._inbox_paused = False
+        self._notifications_paused = False
         self.usage_snapshot = None
 
     def load_resumed_session(
@@ -580,14 +669,17 @@ class ChatSession:
     ) -> None:
         """Adopt a resumed session: rebuild the loop with the loaded history."""
         self._clear_goal_on_switch()
+        self.terminate_all_background(reset=True)
         thinking = _resolved_thinking(entry, thinking)
         self.session = _call_factory(
             self._session_factory, entry, self._tools, thinking, tuple(history)
         )
         self._bind_inbox()
+        self._subscribe_background()
         self.entry = entry
         self.thinking = thinking
         self._inbox_paused = False
+        self._notifications_paused = False
         self.usage_snapshot = None
 
     def switch_model(self, entry: ModelEntry, thinking: ThinkingChoice | None) -> bool:
@@ -630,15 +722,42 @@ class ChatSession:
             self.usage_snapshot = snapshot
 
     def _start_next(self) -> None:
-        if (
-            self._exit_pending
-            or self.turn_running
-            or self._settled is not None
-            or self._inbox_paused
-            or not self._inbox
-        ):
+        if self._exit_pending or self.turn_running or self._settled is not None:
             self._changed()
             return
+        mgr = self.background_manager
+        goal_paused = self._goal is not None and self._goal.status == "paused"
+        user_ready = (not self._inbox_paused) and self._inbox.has_pending
+        bg_ready = (
+            (not goal_paused)
+            and (not self._notifications_paused)
+            and mgr is not None
+            and mgr.has_pending_deliveries
+        )
+        if not user_ready and not bg_ready:
+            self._changed()
+            return
+        pick_bg = False
+        if bg_ready and not user_ready:
+            pick_bg = True
+        elif bg_ready and user_ready and not self._inbox.has_steers:
+            next_bg = mgr.peek_next_delivery() if mgr is not None else None
+            next_queue = self._inbox.pending_queues[0] if self._inbox.pending_queues else None
+            if next_bg is not None and next_queue is not None and next_bg.seq < next_queue.id:
+                pick_bg = True
+
+        if pick_bg and mgr is not None:
+            notif = mgr.pop_next_delivery()
+            if notif is None:
+                self._changed()
+                return
+            ticket = self._active = object()
+            self.streaming_text = False
+            self.clear_outcome()
+            self._changed()
+            self._start_worker(self._run_background_turn(ticket, notif))
+            return
+
         item = self._inbox.pop_next_turn()
         if item is None:
             self._changed()
@@ -649,6 +768,81 @@ class ChatSession:
         self._presentation.begin_turn(item.text)
         self._changed()
         self._start_worker(self._run_turn(ticket, item.text))
+
+    async def _run_background_turn(
+        self, ticket: object, notif: BackgroundNotification
+    ) -> None:
+        """Deliver one completed background command while idle as a new turn."""
+        if self._active is not ticket:
+            return
+        model = self.entry.id
+        mgr = self.background_manager
+        notif_text = format_background_notification(notif)
+        show_bg = getattr(self._presentation, "show_background_completed", None)
+        if callable(show_bg):
+            show_bg(notif)
+        log_event("agent_turn_start", model=model, background_id=notif.command_id)
+
+        def _requeue_unclaimed() -> None:
+            if mgr is not None:
+                tok = object()
+                mgr.claim_deliveries(tok, (notif,))
+                mgr.requeue_deliveries(tok)
+            self._notifications_paused = True
+
+        try:
+            if self.stopping:
+                _requeue_unclaimed()
+                await self._present(
+                    TurnCancelled((), rolled_back_notifications=(notif,)), model
+                )
+                return
+            try:
+                api_key = read_api_key(self.entry)
+            except SnowError as err:
+                _requeue_unclaimed()
+                await self._present(
+                    TurnFailed(
+                        err.code,
+                        err.message,
+                        tuple(err.next_steps or ()),
+                        (),
+                        rolled_back_notifications=(notif,),
+                    ),
+                    model,
+                    pause_on_error=bool(self._inbox),
+                )
+                return
+            claimed = False
+            try:
+                claimed = True
+                async for event in self.session.run_turn(
+                    notif_text, api_key, initial_notifications=(notif,)
+                ):
+                    if self._active is not ticket:
+                        return
+                    if isinstance(event, TurnFinished):
+                        self._persist_finished_turn(notif_text, event)
+                    await self._present(event, model)
+            except Exception:  # noqa: BLE001 - the TUI must survive a broken turn
+                if not claimed:
+                    _requeue_unclaimed()
+                else:
+                    self._notifications_paused = True
+                if self._active is ticket:
+                    await self._present(
+                        TurnFailed(
+                            "model_request_failed",
+                            "The turn failed unexpectedly.",
+                            ("Retry the task; if it persists, switch models.",),
+                            (),
+                            rolled_back_notifications=(notif,),
+                        ),
+                        model,
+                    )
+        finally:
+            if self._active is ticket:
+                self._finish(ticket)
 
     async def _run_turn(self, ticket: object, text: str) -> None:
         if self._active is not ticket:
@@ -756,6 +950,9 @@ class ChatSession:
             # the pending preview and let the transcript print the block.
             log_event("agent_steer_injected", model=model, count=len(event.items))
             self._changed()
+        elif isinstance(event, BackgroundNotificationDelivered):
+            log_event("agent_bg_delivered", model=model, count=len(event.notifications))
+            self._changed()
         elif isinstance(event, TurnFinished):
             outcome = "finished"
             self.clear_outcome()
@@ -765,11 +962,15 @@ class ChatSession:
         elif isinstance(event, TurnFailed):
             outcome = self.last_outcome = "failed"
             self._inbox_paused |= pause_on_error
+            if getattr(event, "rolled_back_notifications", ()):
+                self._notifications_paused = True
             terminal_usage = getattr(event, "usage", None)
             if terminal_usage is not None:
                 self.usage_snapshot = terminal_usage
         elif isinstance(event, TurnCancelled):
             outcome = self.last_outcome = "cancelled"
+            if getattr(event, "rolled_back_notifications", ()):
+                self._notifications_paused = True
             terminal_usage = getattr(event, "usage", None)
             if terminal_usage is not None:
                 self.usage_snapshot = terminal_usage
@@ -810,6 +1011,7 @@ class ChatSession:
             return
         self._settled = None
         if self._exit_pending:
+            self.terminate_all_background()
             self._exit_chat()
         else:
             self._start_next()

@@ -89,3 +89,40 @@ def format_skills_listing(catalog: Any) -> list[Text]:
     if rows:
         lines.append(muted("Use /skills NAME to run a skill."))
     return lines
+
+
+def _one_line(text: str) -> str:
+    first, *rest = text.splitlines() or [""]
+    return first[:60] + "…" if rest or len(first) > 60 else first
+
+
+def format_queue_preview(
+    *,
+    steering: list[str] | None,
+    items: tuple[Any, ...],
+    steers: int,
+    steer_style: Any,
+    secondary: Any,
+) -> Text | None:
+    """Format the pending steer / queue / goal-steering preview lines."""
+    if steering is not None:
+        content = Text()
+        for index, line in enumerate(steering):
+            if index:
+                content.append("\n")
+            content.append(line, style=steer_style)
+        return content
+    if not items:
+        return None
+    content = Text()
+    for index, item in enumerate(items[:3]):
+        if index:
+            content.append("\n")
+        if index < steers:
+            content.append(f"steer [{index + 1}] ", style=steer_style)
+        else:
+            content.append(f"queue [{index - steers + 1}] ", style=secondary)
+        content.append(_one_line(item.text))
+    if len(items) > 3:
+        content.append(f"\n  … +{len(items) - 3} more")
+    return content

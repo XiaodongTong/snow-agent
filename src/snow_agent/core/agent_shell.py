@@ -76,10 +76,17 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+from .agent_background import (
+    MAX_BASH_HARD_TIMEOUT_SECONDS as MAX_BASH_HARD_TIMEOUT_SECONDS,
+)
+from .agent_background import (
+    BackgroundCommandManager,
+)
+
 #: Maximum characters accepted for one command string.
 MAX_BASH_COMMAND_CHARS = 8192
-#: Wall-clock timeout applied when the model omits ``timeout``.
-DEFAULT_BASH_TIMEOUT_SECONDS = 120
+#: Foreground wait seconds applied when the model omits ``timeout``.
+DEFAULT_BASH_TIMEOUT_SECONDS = 30
 #: Smallest accepted ``timeout`` value.
 MIN_BASH_TIMEOUT_SECONDS = 1
 #: Largest accepted ``timeout`` value.
@@ -123,16 +130,24 @@ BASH_SCHEMA: dict[str, Any] = {
         " prompt for input; pass non-interactive flags where needed. A"
         " non-zero exit_code is a normal result, not a tool error: read"
         " the output and react. exit_code -N means the command was killed"
-        " by signal N. 'timeout' caps wall-clock seconds (default"
+        " by signal N. 'timeout' is the foreground wait in seconds (default"
         f" {DEFAULT_BASH_TIMEOUT_SECONDS}, range"
-        f" {MIN_BASH_TIMEOUT_SECONDS}-{MAX_BASH_TIMEOUT_SECONDS}); on"
-        " timeout the whole process group is terminated and 'timed_out'"
-        " is true. Background jobs do not outlive the command: when it"
-        " ends, times out or is interrupted, every process it started is"
-        " terminated - keep long-running tasks in the foreground. Output"
-        " past the per-stream and result-envelope caps is truncated with"
-        " the head and the end kept and a marker where the middle was"
-        " skipped; 'truncated' is true with a 'note'."
+        f" {MIN_BASH_TIMEOUT_SECONDS}-{MAX_BASH_TIMEOUT_SECONDS}). If the"
+        " command finishes within that window, its final exit_code, stdout"
+        " and stderr are returned directly. If it is still running after"
+        " 'timeout', the command and its child processes are handed off to"
+        " the background and keep running; the tool returns immediately"
+        " with 'backgrounded': true, a 'command_id' and output captured so"
+        " far (no final exit_code yet). When a background command finishes,"
+        " the system automatically notifies you with its final exit_code"
+        " and complete output - do NOT poll, sleep-wait or re-run the"
+        " command while it runs in the background. Every command has a"
+        " 24-hour hard runtime limit (foreground + background combined);"
+        " reaching 24 hours terminates the whole process group and delivers"
+        " a timed_out completion notification. Output past the per-stream"
+        " and result-envelope caps is truncated with the head and the end"
+        " kept and a marker where the middle was skipped; 'truncated' is"
+        " true with a 'note'."
     ),
     "parameters": {
         "type": "object",
@@ -150,8 +165,12 @@ BASH_SCHEMA: dict[str, Any] = {
                 "minimum": MIN_BASH_TIMEOUT_SECONDS,
                 "maximum": MAX_BASH_TIMEOUT_SECONDS,
                 "description": (
-                    "Wall-clock seconds before the command's process group"
-                    f" is terminated (default {DEFAULT_BASH_TIMEOUT_SECONDS})."
+                    "Foreground wait seconds before handing a still-running"
+                    " command off to the background (default"
+                    f" {DEFAULT_BASH_TIMEOUT_SECONDS}, range"
+                    f" {MIN_BASH_TIMEOUT_SECONDS}-{MAX_BASH_TIMEOUT_SECONDS})."
+                    " Commands exceeding this wait continue running in the"
+                    " background up to the 24-hour hard limit."
                 ),
             },
         },
@@ -180,33 +199,55 @@ class _StreamBuffer:
     of the output, where test failures and summaries live.
     """
 
-    __slots__ = ("_head", "_tail", "_tail_len", "head_cap", "tail_cap", "total")
+    __slots__ = ("_head", "_lock", "_tail", "_tail_len", "head_cap", "tail_cap", "total")
 
     def __init__(self, head_cap: int, tail_cap: int) -> None:
         self.head_cap = head_cap
         self.tail_cap = tail_cap
+        self._lock = threading.Lock()
         self._head = bytearray()
         self._tail: deque[bytes] = deque()
         self._tail_len = 0
         self.total = 0
 
     def append(self, chunk: bytes) -> None:
-        self.total += len(chunk)
-        if len(self._head) < self.head_cap:
-            room = self.head_cap - len(self._head)
-            self._head += chunk[:room]
-            chunk = chunk[room:]
-        if chunk:
-            self._tail.append(chunk)
-            self._tail_len += len(chunk)
-            while self._tail_len > self.tail_cap:
-                oldest = self._tail.popleft()
-                self._tail_len -= len(oldest)
+        with self._lock:
+            self.total += len(chunk)
+            if len(self._head) < self.head_cap:
+                room = self.head_cap - len(self._head)
+                self._head += chunk[:room]
+                chunk = chunk[room:]
+            if chunk:
+                self._tail.append(chunk)
+                self._tail_len += len(chunk)
+                while self._tail_len > self.tail_cap:
+                    oldest = self._tail.popleft()
+                    self._tail_len -= len(oldest)
 
     @property
     def dropped(self) -> int:
         """Bytes discarded between the kept head and tail segments."""
-        return max(self.total - len(self._head) - self._tail_len, 0)
+        with self._lock:
+            return max(self.total - len(self._head) - self._tail_len, 0)
+
+    def snapshot(self) -> tuple[str, str, int]:
+        """Thread-safe decoded ``(head, tail, skipped)`` snapshot."""
+        with self._lock:
+            head_bytes = bytes(self._head)
+            tail_bytes = b"".join(self._tail)
+            dropped = max(self.total - len(head_bytes) - self._tail_len, 0)
+        if dropped != 0:
+            head = head_bytes.decode("utf-8", errors="replace")
+            tail = tail_bytes.decode("utf-8", errors="replace")
+            return head, tail, dropped
+        text = (head_bytes + tail_bytes).decode("utf-8", errors="replace")
+        used = 0
+        for index, char in enumerate(text):
+            width = len(char.encode("utf-8"))
+            if used + width > len(head_bytes):
+                return text[:index], text[index:], 0
+            used += width
+        return text, "", 0
 
     def segments(self) -> tuple[str, str]:
         """Decoded (head, tail) texts.
@@ -218,20 +259,8 @@ class _StreamBuffer:
         into two replacement markers. With bytes skipped in between, the
         segments are unrelated and decode separately.
         """
-        head_bytes = bytes(self._head)
-        tail_bytes = b"".join(self._tail)
-        if self.dropped != 0:
-            head = head_bytes.decode("utf-8", errors="replace")
-            tail = tail_bytes.decode("utf-8", errors="replace")
-            return head, tail
-        text = (head_bytes + tail_bytes).decode("utf-8", errors="replace")
-        used = 0
-        for index, char in enumerate(text):
-            width = len(char.encode("utf-8"))
-            if used + width > len(head_bytes):
-                return text[:index], text[index:]
-            used += width
-        return text, ""
+        head, tail, _dropped = self.snapshot()
+        return head, tail
 
 
 class _StreamText:
@@ -345,20 +374,48 @@ def _fit_envelope(data: dict[str, Any], out: _StreamText, err: _StreamText) -> b
     return out.clipped or err.clipped
 
 
-class BashTool:
-    """The Bash tool for one workspace root; safely interruptible at any time."""
+def _format_hard_cap(seconds: int) -> str:
+    if seconds % 3600 == 0 and seconds >= 3600:
+        return f"{seconds // 3600}h"
+    return f"{seconds}s"
 
-    def __init__(self, root: Path) -> None:
+
+class BashTool:
+    """The Bash tool for one workspace root; safely interruptible at any time.
+
+    When constructed with a :class:`BackgroundCommandManager`, ``timeout`` acts
+    as the foreground wait window and commands still running past it hand off
+    to the background manager (up to the 24-hour hard limit). Without a
+    background manager (e.g. deterministic Goal ``--check`` commands),
+    ``timeout`` stays a hard termination limit.
+    """
+
+    def __init__(
+        self,
+        root: Path,
+        *,
+        background: BackgroundCommandManager | None = None,
+        hard_timeout: int | None = None,
+    ) -> None:
         self._root = root
+        self._background = background
+        self._hard_timeout = hard_timeout
+        self._turn_token: object | None = None
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._starting = False
         self._interrupt_pending = False
+        self._interrupted = False
+
+    def set_turn_token(self, token: object | None) -> None:
+        """Bind the active agent turn token so backgrounded commands track ownership."""
+        with self._lock:
+            self._turn_token = token
 
     # ---- interruption -----------------------------------------------------------
 
     def interrupt(self) -> None:
-        """Terminate the running command and its process group; idle is a no-op.
+        """Terminate the running foreground command and its process group; idle is a no-op.
 
         Safe to call from the event-loop thread while ``execute`` runs on a
         worker. If the command is still starting (spawned but not yet
@@ -370,7 +427,9 @@ class BashTool:
             if proc is None:
                 if self._starting:
                     self._interrupt_pending = True
+                    self._interrupted = True
                 return
+            self._interrupted = True
         self._kill_group(proc)
 
     def _kill_group(self, proc: subprocess.Popen[bytes]) -> None:
@@ -438,6 +497,7 @@ class BashTool:
         timeout = params.get("timeout", DEFAULT_BASH_TIMEOUT_SECONDS)
         with self._lock:
             self._starting = True
+            self._interrupted = False
         try:
             return {"ok": True, "data": self._run(command, timeout)}
         except _ShellFailure as failure:
@@ -450,6 +510,7 @@ class BashTool:
                 self._starting = False
                 self._proc = None
                 self._interrupt_pending = False
+                self._interrupted = False
 
     def _shell_argv(self, command: str) -> list[str]:
         """``/bin/bash -c`` when available, else ``sh`` from ``PATH``."""
@@ -458,8 +519,14 @@ class BashTool:
             return [bash, "-c", command]
         return [shutil.which("sh") or "/bin/sh", "-c", command]
 
+    def _effective_hard_timeout(self) -> int:
+        if self._hard_timeout is not None:
+            return self._hard_timeout
+        return MAX_BASH_HARD_TIMEOUT_SECONDS
+
     def _run(self, command: str, timeout: int) -> dict[str, Any]:
         argv = self._shell_argv(command)
+        started_at = time.monotonic()
         try:
             proc = subprocess.Popen(
                 argv,
@@ -510,8 +577,51 @@ class BashTool:
             # interrupt() raced with the startup; apply it now.
             self._kill_group(proc)
             timed_out = False
-        else:
+            hard_limit = False
+            effective_timeout = timeout
+        elif self._background is None:
             timed_out = not self._wait_or_timeout(proc, timeout)
+            hard_limit = False
+            effective_timeout = timeout
+        else:
+            hard_cap = self._effective_hard_timeout()
+            fg_wait = min(timeout, hard_cap)
+            exited = self._wait_foreground(proc, fg_wait)
+            if exited:
+                timed_out = False
+                hard_limit = False
+                effective_timeout = timeout
+            else:
+                with self._lock:
+                    was_interrupted = self._interrupted or self._interrupt_pending
+                    turn_token = self._turn_token
+                    if not was_interrupted and hard_cap > timeout:
+                        # Hand off ownership atomically before releasing the lock
+                        # so a racing interrupt() won't kill an adopted process.
+                        self._proc = None
+                if was_interrupted:
+                    self._kill_group(proc)
+                    timed_out = False
+                    hard_limit = False
+                    effective_timeout = timeout
+                elif hard_cap <= timeout:
+                    self._kill_and_wait_hard(proc)
+                    timed_out = True
+                    hard_limit = True
+                    effective_timeout = hard_cap
+                else:
+                    return self._handoff_to_background(
+                        command=command,
+                        proc=proc,
+                        out_buffer=out_buffer,
+                        err_buffer=err_buffer,
+                        readers=readers,
+                        stop=stop,
+                        started_at=started_at,
+                        timeout=timeout,
+                        hard_cap=hard_cap,
+                        turn_token=turn_token,
+                    )
         # Nothing started by this call outlives it: terminate whatever is
         # still in the group, reap the child, then give the drains a short
         # bounded window to see EOF.
@@ -531,24 +641,106 @@ class BashTool:
         for stream in (proc.stdout, proc.stderr):
             with contextlib.suppress(OSError):
                 stream.close()
-        return self._envelope(proc, out_buffer, err_buffer, timed_out, timeout)
+        return self._envelope(
+            proc,
+            out_buffer,
+            err_buffer,
+            timed_out,
+            effective_timeout,
+            hard_limit=hard_limit,
+        )
 
-    def _wait_or_timeout(self, proc: subprocess.Popen[bytes], timeout: int) -> bool:
-        """Wait for the child up to ``timeout``; kill the group past it.
+    def _handoff_to_background(
+        self,
+        *,
+        command: str,
+        proc: subprocess.Popen[bytes],
+        out_buffer: _StreamBuffer,
+        err_buffer: _StreamBuffer,
+        readers: list[threading.Thread],
+        stop: threading.Event,
+        started_at: float,
+        timeout: int,
+        hard_cap: int,
+        turn_token: object | None,
+    ) -> dict[str, Any]:
+        """Register the still-running process in the background manager and return."""
+        assert self._background is not None
+        info = self._background.register(
+            command=command,
+            proc=proc,
+            out_buffer=out_buffer,
+            err_buffer=err_buffer,
+            readers=readers,
+            stop_readers=stop,
+            started_at=started_at,
+            foreground_wait_seconds=timeout,
+            hard_timeout_seconds=hard_cap,
+            owner_turn_token=turn_token,
+            build_envelope=self._envelope,
+            terminate_survivors=self._terminate_survivors,
+            reap_child=self._reap_child,
+        )
+        out_head, out_tail, out_skipped = out_buffer.snapshot()
+        err_head, err_tail, err_skipped = err_buffer.snapshot()
+        out = _StreamText(out_head, out_tail, skipped=out_skipped)
+        err = _StreamText(err_head, err_tail, skipped=err_skipped)
+        notes = [
+            f"Command {info.command_id} exceeded the {timeout}s foreground wait"
+            " and is continuing in the background"
+            f" ({_format_hard_cap(hard_cap)} hard limit). Output above is what"
+            " was captured so far; there is no final exit_code yet. You will"
+            " be notified automatically with the final result when it finishes."
+            " Do not poll or re-run this command."
+        ]
+        if out.skipped:
+            notes.append(
+                f"stdout exceeded the {MAX_BASH_STREAM_BYTES}-byte stream"
+                f" buffer; {out.skipped} middle bytes were skipped."
+            )
+        if err.skipped:
+            notes.append(
+                f"stderr exceeded the {MAX_BASH_STREAM_BYTES}-byte stream"
+                f" buffer; {err.skipped} middle bytes were skipped."
+            )
+        data: dict[str, Any] = {
+            "backgrounded": True,
+            "command_id": info.command_id,
+            "pid": proc.pid,
+            "status": "running",
+            "foreground_wait_seconds": timeout,
+            "hard_timeout_seconds": hard_cap,
+            "stdout": out.text(),
+            "stderr": err.text(),
+            "truncated": bool(out.skipped or err.skipped),
+            "note": " ".join(notes),
+        }
+        clipped = _fit_envelope(data, out, err)
+        if clipped:
+            data["truncated"] = True
+            notes.append(
+                "Output exceeded the"
+                f" {MAX_BASH_ENVELOPE_BYTES}-byte result-envelope budget and"
+                " was clipped."
+            )
+            data["note"] = " ".join(notes)
+            _fit_envelope(data, out, err)
+        return data
 
-        Returns ``True`` when the child exited by itself. On the deadline the
-        group gets SIGTERM, a short grace, then SIGKILL for hold-outs.
-        """
-        deadline = time.monotonic() + timeout
+    def _wait_foreground(self, proc: subprocess.Popen[bytes], wait_seconds: float) -> bool:
+        """Wait for the child up to ``wait_seconds`` without killing it on expiry."""
+        deadline = time.monotonic() + wait_seconds
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                break
+                return proc.poll() is not None
             try:
                 proc.wait(timeout=remaining)
                 return True
             except subprocess.TimeoutExpired:
                 continue
+
+    def _kill_and_wait_hard(self, proc: subprocess.Popen[bytes]) -> None:
         self._terminate_group(proc)
         try:
             proc.wait(timeout=_TERM_GRACE_SECONDS)
@@ -556,6 +748,16 @@ class BashTool:
             with contextlib.suppress(OSError):
                 os.killpg(proc.pid, signal.SIGKILL)
         proc.wait()
+
+    def _wait_or_timeout(self, proc: subprocess.Popen[bytes], timeout: int) -> bool:
+        """Wait for the child up to ``timeout``; kill the group past it.
+
+        Returns ``True`` when the child exited by itself. On the deadline the
+        group gets SIGTERM, a short grace, then SIGKILL for hold-outs.
+        """
+        if self._wait_foreground(proc, timeout):
+            return True
+        self._kill_and_wait_hard(proc)
         return False
 
     def _envelope(
@@ -565,17 +767,23 @@ class BashTool:
         err_buffer: _StreamBuffer,
         timed_out: bool,
         timeout: int,
+        *,
+        hard_limit: bool = False,
+        include_exit: bool = True,
     ) -> dict[str, Any]:
-        """Build the bounded result ``data`` for a finished command."""
-        out = _StreamText(*out_buffer.segments(), skipped=out_buffer.dropped)
-        err = _StreamText(*err_buffer.segments(), skipped=err_buffer.dropped)
+        """Build the bounded result ``data`` for a finished (or live) command."""
+        out_head, out_tail, out_skipped = out_buffer.snapshot()
+        err_head, err_tail, err_skipped = err_buffer.snapshot()
+        out = _StreamText(out_head, out_tail, skipped=out_skipped)
+        err = _StreamText(err_head, err_tail, skipped=err_skipped)
         data: dict[str, Any] = {
-            "exit_code": proc.returncode,
             "stdout": out.text(),
             "stderr": err.text(),
-            "timed_out": timed_out,
             "truncated": bool(out.skipped or err.skipped),
         }
+        if include_exit:
+            data["exit_code"] = proc.returncode
+            data["timed_out"] = timed_out
         notes: list[str] = []
         if out.skipped:
             notes.append(
@@ -597,14 +805,21 @@ class BashTool:
                 f" {MAX_BASH_ENVELOPE_BYTES}-byte result-envelope budget and"
                 " was clipped."
             )
-        if timed_out:
-            notes.append(
-                f"The command exceeded the {timeout}s timeout and the"
-                " process group was terminated (SIGTERM, then SIGKILL for"
-                " survivors)."
-            )
+        if include_exit and timed_out:
+            if hard_limit:
+                notes.append(
+                    f"The command exceeded the {_format_hard_cap(timeout)} hard"
+                    " runtime limit and the process group was terminated"
+                    " (SIGTERM, then SIGKILL for survivors)."
+                )
+            else:
+                notes.append(
+                    f"The command exceeded the {timeout}s timeout and the"
+                    " process group was terminated (SIGTERM, then SIGKILL for"
+                    " survivors)."
+                )
         exit_code = proc.returncode
-        if isinstance(exit_code, int) and exit_code < 0:
+        if include_exit and isinstance(exit_code, int) and exit_code < 0:
             notes.append(
                 "A negative exit_code -N means the command was killed by"
                 f" signal N (here {-exit_code})."

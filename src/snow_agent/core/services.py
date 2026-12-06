@@ -1157,7 +1157,13 @@ def _files_payload(files: Any) -> list[dict[str, str]]:
     return [{"path": change.path, "change": change.change} for change in files]
 
 
-async def _consume_one_turn(session: Any, task_text: str, api_key: str) -> dict[str, Any]:
+async def _consume_one_turn(
+    session: Any,
+    task_text: str,
+    api_key: str,
+    *,
+    initial_notifications: tuple[Any, ...] = (),
+) -> dict[str, Any]:
     """Run one turn and reduce its events to the final reply and changed files.
 
     The turn generator is always iterated to its natural end (never abandoned
@@ -1168,7 +1174,14 @@ async def _consume_one_turn(session: Any, task_text: str, api_key: str) -> dict[
     from .agent_loop import TextDelta, TurnCancelled, TurnFailed, TurnFinished
 
     outcome: dict[str, Any] | SnowError | None = None
-    async for event in session.run_turn(task_text, api_key):
+    stream = (
+        session.run_turn(
+            task_text, api_key, initial_notifications=initial_notifications
+        )
+        if initial_notifications
+        else session.run_turn(task_text, api_key)
+    )
+    async for event in stream:
         if isinstance(event, TextDelta):
             continue
         if isinstance(event, TurnFinished):
@@ -1227,6 +1240,16 @@ def agent_sessions_delete(session_id: str) -> dict[str, Any]:
     return _impl(session_id)
 
 
+def _merge_file_entries(
+    existing: list[dict[str, Any]], incoming: list[dict[str, Any]]
+) -> None:
+    seen = {item["path"] for item in existing}
+    for item in incoming:
+        if item["path"] not in seen:
+            existing.append(item)
+            seen.add(item["path"])
+
+
 def agent_run_task(
     task: str,
     config_path: str | None,
@@ -1236,13 +1259,12 @@ def agent_run_task(
     session_id: str | None = None,
     continue_latest: bool = False,
 ) -> dict[str, Any]:
-    """Run one foreground agent turn and return the model, reply and files.
+    """Run one foreground agent task (plus any background Bash continuations).
 
-    Finished turns persist into the built-in agent session store
-    (``agent_sessions.sqlite3`` — fully separate from the delegated-task
-    store); failed or cancelled turns and brand-new sessions that never
-    finish a turn write nothing at all.
+    Finished turns persist into ``agent_sessions.sqlite3``; failed or cancelled
+    turns write nothing. Interruption or exit terminates all background commands.
     """
+    from .agent_background import run_turns_until_background_done
     from .agent_capability_tools import AgentTools
     from .agent_models import load_models_config, read_api_key
     from .agent_sessions import open_or_resume_session
@@ -1263,6 +1285,8 @@ def agent_run_task(
         mode="run",
     )
     controller = opened.controller
+    tools: Any = None
+    all_files: list[dict[str, Any]] = []
     try:
         entry = opened.entry
         api_key = read_api_key(entry)
@@ -1282,22 +1306,45 @@ def agent_run_task(
             thinking=opened.thinking,
             initial_history=opened.messages,
         )
-        turn = asyncio.run(_consume_one_turn(session, task, api_key))
-        controller.commit_finished_turn(
-            session,
-            user_text=task,
-            reply=turn["reply"],
-            files=turn["files"],
-            entry=entry,
-            thinking=opened.thinking,
-        )
+
+        def _commit(user_text: str, completed: dict[str, Any]) -> None:
+            controller.commit_finished_turn(
+                session,
+                user_text=user_text,
+                reply=completed["reply"],
+                files=completed["files"],
+                entry=entry,
+                thinking=opened.thinking,
+            )
+
+        try:
+            turn = asyncio.run(
+                run_turns_until_background_done(
+                    session=session,
+                    task=task,
+                    api_key=api_key,
+                    consume_turn=_consume_one_turn,
+                    commit_turn=_commit,
+                    on_files=lambda incoming: _merge_file_entries(all_files, incoming),
+                    all_files_fn=lambda: list(all_files),
+                )
+            )
+        except KeyboardInterrupt:
+            raise SnowError(
+                "turn_cancelled",
+                "The agent turn was cancelled before the model answered.",
+                next_steps=("Run the task again, or submit a smaller one.",),
+                details={"files": list(all_files)},
+            ) from None
     finally:
+        if tools is not None:
+            tools.close()
         controller.close()
     result = {
         "session_id": controller.session_id,
         "model": {"id": entry.id, "provider": entry.provider, "model": entry.model},
         "reply": turn["reply"],
-        "files": turn["files"],
+        "files": all_files,
     }
     from .agent_usage import empty_usage_dict, usage_to_dict
 
