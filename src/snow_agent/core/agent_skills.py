@@ -33,6 +33,7 @@ import errno
 import os
 import re
 import stat
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -94,11 +95,32 @@ class SkippedSkill:
 
 
 @dataclass(frozen=True)
+class SkillExclusion:
+    """Rule matching a skill entry to exclude from discovery and Read loading."""
+
+    name: str
+    source: str | None = None
+
+    def matches(self, entry: SkillEntry) -> bool:
+        if entry.name.lower() != self.name.strip().lower():
+            return False
+        return self.source is None or entry.source == self.source
+
+
+#: Skill entries hidden from every subagent session while keeping independent
+#: project or global overrides available.
+SUBAGENT_EXCLUDED_SKILLS: tuple[SkillExclusion, ...] = (
+    SkillExclusion(name=_SNOW_NAME, source="builtin"),
+)
+
+
+@dataclass(frozen=True)
 class SkillCatalog:
     """The merged, priority-masked view of all three skill layers."""
 
     entries: tuple[SkillEntry, ...]
     skipped: tuple[SkippedSkill, ...]
+    excluded: tuple[SkillEntry, ...] = ()
 
     def find(self, name: str) -> SkillEntry | None:
         lowered = name.strip().lower()
@@ -246,34 +268,63 @@ def _builtin_entries() -> tuple[list[SkillEntry], list[SkippedSkill]]:
     return entries, skipped
 
 
-def discover_skills(workspace: Path, config_dir: Path | None = None) -> SkillCatalog:
+def discover_skills(
+    workspace: Path,
+    config_dir: Path | None = None,
+    *,
+    exclude: Collection[SkillExclusion] = (),
+) -> SkillCatalog:
     """Merge the three layers with priority project > global > builtin.
 
     Same-named skills from lower layers are masked, not removed, so the
     catalog carries the effective entry with its own source; damaged
     entries are skipped with a diagnostic log event and reported in
     ``catalog.skipped``. A broken skill never prevents the others or the
-    session from working.
+    session from working. When ``exclude`` is given, matching entries are
+    removed from the effective scope and recorded in ``catalog.excluded``
+    so direct file reads can enforce the same boundary.
     """
     layers: list[tuple[str, Path]] = [
         ("project", project_skills_dir(workspace)),
         ("global", global_skills_dir(config_dir)),
     ]
     entries: dict[str, SkillEntry] = {}
+    scanned: list[SkillEntry] = []
     skipped: list[SkippedSkill] = []
     for source, root in layers:
         layer_entries, layer_skipped = _scan_layer(source, root)
         skipped.extend(layer_skipped)
+        scanned.extend(layer_entries)
         for entry in layer_entries:
             entries.setdefault(entry.name.lower(), entry)
     builtin, builtin_skipped = _builtin_entries()
     skipped.extend(builtin_skipped)
+    scanned.extend(builtin)
     for entry in builtin:
         entries.setdefault(entry.name.lower(), entry)
     ordered = tuple(sorted(entries.values(), key=lambda item: item.name.lower()))
+    excluded: tuple[SkillEntry, ...] = ()
+    if exclude:
+        rules = tuple(exclude)
+        kept = tuple(
+            entry for entry in ordered if not any(rule.matches(entry) for rule in rules)
+        )
+        kept_targets = {entry.target for entry in kept}
+        excluded_list: list[SkillEntry] = []
+        seen_targets: set[Path] = set()
+        for entry in scanned:
+            if (
+                any(rule.matches(entry) for rule in rules)
+                and entry.target not in kept_targets
+                and entry.target not in seen_targets
+            ):
+                seen_targets.add(entry.target)
+                excluded_list.append(entry)
+        ordered = kept
+        excluded = tuple(excluded_list)
     for item in skipped:
         log_event("agent_skill_scan", skipped=True, path=item.path, reason=item.reason)
-    return SkillCatalog(entries=ordered, skipped=tuple(skipped))
+    return SkillCatalog(entries=ordered, skipped=tuple(skipped), excluded=excluded)
 
 
 # ---- loading -----------------------------------------------------------------
@@ -383,8 +434,10 @@ __all__ = [
     "MAX_SKILL_FILE_BYTES",
     "SKILL_FILENAME",
     "SKILL_NAME_RE",
+    "SUBAGENT_EXCLUDED_SKILLS",
     "SkillCatalog",
     "SkillEntry",
+    "SkillExclusion",
     "SkillInvocation",
     "SkippedSkill",
     "discover_skills",

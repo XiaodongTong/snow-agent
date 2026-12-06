@@ -23,6 +23,8 @@ from snow_agent.core.agent_loop import (
     TurnFinished,
 )
 from snow_agent.core.agent_models import ModelEntry, thinking_choices
+from snow_agent.core.agent_skills import SkillExclusion, project_skills_dir, global_skills_dir
+from snow_agent.core.agent_subagents import MAX_SUBAGENT_DEPTH, SubagentTree
 from snow_agent.core.errors import SnowError
 from snow_agent.core.model_messages import (
     AssistantDone,
@@ -111,19 +113,31 @@ def test_role_seeding_validation_and_refresh(tmp_path):
     initial = tools.load_subagent_roles()
     assert set(initial.roles) == {"explore", "general"}
     assert initial.roles["explore"].tag == "blue"
+    assert initial.roles["explore"].tools == {
+        "Glob", "Grep", "Read", "WebFetch", "WebSearch", "Bash",
+    }
     assert initial.roles["general"].tag == "green"
+    assert initial.roles["general"].tools == {
+        "Glob", "Grep", "Read", "WebFetch", "WebSearch", "Bash", "Write", "Edit",
+    }
     original = initial.roles["general"].path.read_bytes()
-    explore = write_role(config, "explore", tools=["Glob"])
+    explore = write_role(config, "explore", tools=["Glob", "Write", "Edit", "Subagent"])
     previous = explore.read_bytes()
     custom = write_role(config, "special")
+    legacy = write_role(
+        config, "legacy", tools=["Read", "Subagent", "Skill", "SkillCreate", "Snow"]
+    )
     broken = write_role(config, "broken", tools=["Oops"])
     bad_yaml = write_role(config, "bad-yaml")
     bad_yaml.write_text("description: [")  # malformed YAML
     refreshed = tools.load_subagent_roles()
-    assert set(refreshed.roles) == {"explore", "general", "special"}
+    assert set(refreshed.roles) == {"explore", "general", "legacy", "special"}
     assert refreshed.get("special").tag == "amber"
     assert refreshed.get("special").path == custom
+    assert refreshed.get("special").tools == initial.roles["general"].tools
     assert refreshed.roles["explore"].tools == {"Glob"}
+    assert refreshed.get("legacy").tools == {"Read"}
+    assert legacy.exists()
     assert explore.read_bytes() == previous
     assert refreshed.roles["general"].path.read_bytes() == original
     assert "Custom role description" in refreshed.schema()["description"]
@@ -138,6 +152,11 @@ def test_role_seeding_validation_and_refresh(tmp_path):
 
 
 def test_sync_subagents_use_isolated_history_and_enforce_role_tools(tmp_path, monkeypatch):
+    config = tmp_path / "config"
+    write_role(config, "custom-star", tools="*")
+    write_role(config, "custom-subset", tools=["Read", "Subagent"])
+    (tmp_path / "note.txt").write_text("before\n", encoding="utf-8")
+
     async def script(entry, history, schemas, key, thinking):
         names = {schema["name"] for schema in schemas}
         if history[0].role == "system":
@@ -145,38 +164,80 @@ def test_sync_subagents_use_isolated_history_and_enforce_role_tools(tmp_path, mo
             task = next(m["content"] for m in history if m.role == "user")
             assert "ROOT PRIVATE" not in repr(history)
             assert f"{tmp_path}" in history[0]["content"]
+            assert "Subagent" not in names
             if task == "discover":
                 assert history[0]["content"].startswith("Investigate the assigned question.")
-                assert names == root_names - {"Edit", "Write"}
+                assert names == {"Glob", "Grep", "Read", "WebFetch", "WebSearch", "Bash"}
                 if not results(history):
                     return [
-                        ToolCall("bad-edit", "Edit", {"path": "test.txt"}),
+                        ToolCall("bad-edit", "Edit", {"path": "note.txt"}),
                         ToolCall("bad-write", "Write", {"path": "test.txt", "content": "bad"}),
+                        call("bad-sub", "nested"),
+                        ToolCall("run-bash", "Bash", {"command": "echo explore-bash"}),
                     ]
-                assert {r["error"]["code"] for r in results(history).values()} == {"unknown_tool"}
+                paired = results(history)
+                assert paired["bad-edit"]["error"]["code"] == "unknown_tool"
+                assert paired["bad-write"]["error"]["code"] == "unknown_tool"
+                assert paired["bad-sub"]["error"]["code"] == "unknown_tool"
+                assert paired["run-bash"]["ok"] is True
+                assert "explore-bash" in paired["run-bash"]["data"]["stdout"]
                 return "child evidence"
-            assert task == "implement"
-            assert "child evidence" not in repr(history)
-            assert names == root_names
-            assert "Complete the assigned task" in history[0]["content"]
-            return "implemented"
+            if task == "implement":
+                assert "child evidence" not in repr(history)
+                assert names == root_names - {"Subagent"}
+                assert "Complete the assigned task" in history[0]["content"]
+                if not results(history):
+                    return [
+                        ToolCall("ok-write", "Write", {"path": "created.txt", "content": "hi\n"}),
+                        ToolCall("ok-edit", "Edit", {"path": "note.txt", "old_text": "before", "new_text": "after"}),
+                        call("bad-sub", "nested"),
+                    ]
+                paired = results(history)
+                assert paired["ok-write"]["ok"] is True
+                assert paired["ok-edit"]["ok"] is True
+                assert paired["bad-sub"]["error"]["code"] == "unknown_tool"
+                return "implemented"
+            if task == "custom-star":
+                assert names == root_names - {"Subagent"}
+                if not results(history):
+                    return [call("bad-sub", "nested")]
+                assert results(history)["bad-sub"]["error"]["code"] == "unknown_tool"
+                return "custom-star-ok"
+            assert task == "custom-subset"
+            assert names == {"Read"}
+            if not results(history):
+                return [call("bad-sub", "nested")]
+            assert results(history)["bad-sub"]["error"]["code"] == "unknown_tool"
+            return "custom-subset-ok"
 
         root_names.update(names)
+        assert "Subagent" in names
         schema = next(schema for schema in schemas if schema["name"] == "Subagent")
         assert "explore: Find code paths" in schema["description"]
         assert "general: Handle a self-contained task" in schema["description"]
         paired = results(history)
         if not paired:
-            return [call("one", "discover", role="explore"), call("two", "implement")]
+            return [
+                call("one", "discover", role="explore"),
+                call("two", "implement"),
+                call("three", "custom-star", role="custom-star"),
+                call("four", "custom-subset", role="custom-subset"),
+            ]
         assert paired["one"]["data"]["reply"] == "child evidence"
         assert paired["two"]["data"]["reply"] == "implemented"
-        assert not {"bad-edit", "bad-write"} & paired.keys()
-        assert [m.parts[0].call_id for m in history if m.role == "tool"] == ["one", "two"]
+        assert paired["three"]["data"]["reply"] == "custom-star-ok"
+        assert paired["four"]["data"]["reply"] == "custom-subset-ok"
+        assert not {"bad-edit", "bad-write", "bad-sub"} & paired.keys()
+        assert [m.parts[0].call_id for m in history if m.role == "tool"] == [
+            "one", "two", "three", "four",
+        ]
         return "parent conclusion"
 
     root_names = set()
     install_adapter(monkeypatch, script)
-    tools = AgentTools(tmp_path, config_dir=tmp_path / "config")
+    # Remove the pre-written explore override after checking legacy explore loading above?
+    # Keep it here to also verify legacy explore config listing Write & Subagent drops both.
+    tools = AgentTools(tmp_path, config_dir=config)
     session = AgentSession(ENTRY, tools, primer=tools.primer())
     events = asyncio.run(turn(session, "ROOT PRIVATE"))
     assert isinstance(events[-1], TurnFinished)
@@ -186,6 +247,21 @@ def test_sync_subagents_use_isolated_history_and_enforce_role_tools(tmp_path, mo
     paired = tool_events(events)
     assert paired["one"]["data"]["run_id"] != paired["two"]["data"]["run_id"]
     assert not (tmp_path / "test.txt").exists()
+    assert (tmp_path / "created.txt").read_text(encoding="utf-8") == "hi\n"
+    assert (tmp_path / "note.txt").read_text(encoding="utf-8") == "after\n"
+
+    # Legacy explore config listing Write / Edit / Subagent still loads and drops them.
+    write_role(
+        config,
+        "explore",
+        tools=["Glob", "Grep", "Read", "WebFetch", "WebSearch", "Bash", "Write", "Edit", "Subagent"],
+    )
+    legacy_tools = AgentTools(tmp_path, config_dir=config)
+    legacy_explore = legacy_tools.load_subagent_roles().get("explore")
+    assert legacy_explore.tools == {"Glob", "Grep", "Read", "WebFetch", "WebSearch", "Bash"}
+    legacy_child = legacy_tools.for_subagent(legacy_explore.tools)
+    assert legacy_child.execute("Write", {"path": "x.txt", "content": "no"})["error"]["code"] == "unknown_tool"
+    assert legacy_child.execute("Subagent", {"role": "general", "task": "no"})["error"]["code"] == "unknown_tool"
 
 
 @pytest.mark.parametrize("parent_level", [None, "high"])
@@ -314,64 +390,68 @@ def test_background_boundary_and_rollback_redelivery(tmp_path, monkeypatch, roll
     asyncio.run(run())
 
 
-def test_depth_limit_and_nested_background_results_are_private(tmp_path, monkeypatch):
+def test_subagents_cannot_spawn_children_and_depth_limit_is_one(tmp_path, monkeypatch):
+    child_sessions = 0
+    tree = SubagentTree()
+    assert MAX_SUBAGENT_DEPTH == 1
+    tree.check_capacity(0)
+    with pytest.raises(SnowError) as captured:
+        tree.check_capacity(1)
+    assert captured.value.code == "subagent_depth_limit"
+
     async def script(entry, history, schemas, key, thinking):
-        if history[0].role != "system":
-            if not results(history):
-                return [call("depth-1", "start grandchild")]
-            assert results(history)["depth-1"]["data"]["reply"] == "child integrated grandchild"
-            assert "grandchild evidence" not in repr(history)
-            return "done"
-        task = history[1]["content"]
-        if task == "start grandchild":
-            if not results(history):
-                return [call("depth-2", "probe limit", background=True)]
-            if history[-1].role == "user":
-                assert "grandchild evidence" in history[-1]["content"]
-                return "child integrated grandchild"
-            return "child waiting"
-        assert task == "probe limit"
-        limit = results(history).get("depth-3")
-        if not limit:
-            return [call("depth-3", "must never start")]
-        assert limit["error"]["code"] == "subagent_depth_limit"
-        return "grandchild evidence"
+        nonlocal child_sessions
+        names = {schema["name"] for schema in schemas}
+        if history[0].role == "system":
+            assert "Subagent" not in names
+            limit = results(history).get("nested")
+            if not limit:
+                child_sessions += 1
+                return [call("nested", "must never start")]
+            assert limit["error"]["code"] == "unknown_tool"
+            return "child resisted nesting"
+        if not results(history):
+            return [call("c1", "try nest", role="general"), call("c2", "try nest", role="explore")]
+        assert results(history)["c1"]["data"]["reply"] == "child resisted nesting"
+        assert results(history)["c2"]["data"]["reply"] == "child resisted nesting"
+        return "done"
 
     install_adapter(monkeypatch, script)
     session = AgentSession(ENTRY, AgentTools(tmp_path, config_dir=tmp_path / "config"))
     assert asyncio.run(turn(session, "root"))[-1].reply == "done"
+    assert child_sessions == 2
     assert not session.has_running_subagents
 
 
-def test_tree_capacity_and_slot_reuse_with_running_descendants(tmp_path, monkeypatch):
+def test_tree_capacity_and_slot_reuse_with_running_children(tmp_path, monkeypatch):
     async def run():
         release = asyncio.Event()
-        grandchild_started = asyncio.Event()
+        started = 0
+        all_four_started = asyncio.Event()
 
         async def script(entry, history, schemas, key, thinking):
+            nonlocal started
             paired = results(history)
             if history[0].role == "system":
                 task = history[1]["content"]
-                if task == "intermediate child":
-                    if not paired:
-                        return [call("nested", "grandchild")]
-                    return "intermediate finished"
-                if task == "grandchild":
-                    grandchild_started.set()
                 if task != "after release":
+                    started += 1
+                    if started == 4:
+                        all_four_started.set()
                     await release.wait()
                 return "child complete"
             if not paired:
-                return [call("child", "intermediate child", background=True)]
-            if "overflow" not in paired:
-                await grandchild_started.wait()
                 return [
                     call("leaf1", "first leaf", background=True),
                     call("leaf2", "second leaf", background=True),
-                    call("overflow", "must never start"),
+                    call("leaf3", "third leaf", background=True),
+                    call("leaf4", "fourth leaf", background=True),
                 ]
+            if "overflow" not in paired:
+                await all_four_started.wait()
+                return [call("overflow", "must never start")]
             if paired["overflow"]["error"]["code"] != "subagent_concurrency_limit":
-                pytest.fail("the subtree failed to enforce its shared capacity")
+                pytest.fail("the session tree failed to enforce its shared capacity")
             if "retry" not in paired:
                 release.set()
                 while session.has_running_subagents:
@@ -432,20 +512,18 @@ def test_background_failure_and_bounded_reply_keep_their_run_ids(tmp_path, monke
 
 def test_cancel_cascades_while_idle_and_close_discards_old_results(tmp_path, monkeypatch):
     async def run():
-        leaf_started = asyncio.Event()
-        leaf_closed = asyncio.Event()
+        child_started = asyncio.Event()
+        child_closed = asyncio.Event()
         parent_started = asyncio.Event()
         parent_closed = asyncio.Event()
 
         async def script(entry, history, schemas, key, thinking):
             if history[0].role == "system":
-                if history[1]["content"] == "branch":
-                    return [call("leaf", "leaf waiting")]
-                leaf_started.set()
+                child_started.set()
                 try:
                     await asyncio.Event().wait()
                 finally:
-                    leaf_closed.set()
+                    child_closed.set()
             if history[-1]["content"] == "launch":
                 return [call("branch", "branch", background=True)]
             if history[-1]["content"] == "hold parent turn":
@@ -460,11 +538,11 @@ def test_cancel_cascades_while_idle_and_close_discards_old_results(tmp_path, mon
         tools = AgentTools(tmp_path, config_dir=tmp_path / "config")
         old = AgentSession(ENTRY, tools)
         for discard in (False, True):
-            leaf_started.clear()
-            leaf_closed.clear()
+            child_started.clear()
+            child_closed.clear()
             events = await turn(old, "launch")
             spawned = tool_events(events)["branch"]["data"]["run_id"]
-            await asyncio.wait_for(leaf_started.wait(), 2)
+            await asyncio.wait_for(child_started.wait(), 2)
             if discard:
                 await old.close_subagents()
                 assert not old.background.has_pending_deliveries
@@ -486,7 +564,7 @@ def test_cancel_cascades_while_idle_and_close_discards_old_results(tmp_path, mon
                     old, format_background_notification(notification),
                     notifications=(notification,),
                 )
-            assert leaf_closed.is_set()
+            assert child_closed.is_set()
             assert not old.has_running_subagents
 
     asyncio.run(run())
@@ -528,3 +606,125 @@ def test_child_keeps_its_selected_model_and_thinking_after_parent_switch(tmp_pat
         assert requests == [(ENTRY.id, original)] * 2
 
     asyncio.run(run())
+
+
+def _write_skill(root: Path, name: str, description: str, body: str | None = None) -> Path:
+    directory = root / name
+    directory.mkdir(parents=True, exist_ok=True)
+    text = (
+        f"---\nname: {name}\ndescription: {description}\n---\n\n"
+        f"{body or f'# {name}\\n\\nBody of {name}.'}\n"
+    )
+    skill_md = directory / "SKILL.md"
+    skill_md.write_text(text, encoding="utf-8")
+    return skill_md
+
+
+def test_subagent_skill_scope_excludes_builtin_snow_and_supports_custom_exclusions(
+    tmp_path, monkeypatch
+):
+    config = tmp_path / "config"
+    config.mkdir()
+    _write_skill(project_skills_dir(tmp_path), "proj-skill", "Project skill.")
+    _write_skill(global_skills_dir(config), "glob-skill", "Global skill.")
+    _write_skill(project_skills_dir(tmp_path), "layered", "Project layered.")
+    _write_skill(global_skills_dir(config), "layered", "Global layered.")
+    write_role(config, "custom")
+
+    root_tools = AgentTools(tmp_path, config_dir=config)
+    builtin_snow = root_tools.list_skills().find("snow")
+    assert builtin_snow is not None and builtin_snow.source == "builtin"
+    symlink_to_snow = tmp_path / "snow-alias.md"
+    symlink_to_snow.symlink_to(builtin_snow.path)
+
+    # Root can discover, resolve and Read builtin snow as well as other skills.
+    assert "- snow [builtin] " in root_tools.primer()
+    assert root_tools.resolve_skill("/snow") is not None
+    assert root_tools.execute("Read", {"path": str(builtin_snow.path)})["ok"] is True
+    assert root_tools.execute("Read", {"path": "snow-alias.md"})["ok"] is True
+
+    # Verify child toolset directly for discovery, resolution and Read blocking.
+    child_tools = root_tools.for_subagent(frozenset({"Read", "Bash"}))
+    assert child_tools.list_skills().find("snow") is None
+    assert child_tools.resolve_skill("/snow") is None
+    assert "- snow [builtin] " not in child_tools.primer()
+    for kept in ("proj-skill", "glob-skill", "skill-creator", "plan-drafting"):
+        entry = child_tools.list_skills().find(kept)
+        assert entry is not None
+        assert f"- {kept} [{entry.source}] " in child_tools.primer()
+        assert child_tools.resolve_skill(f"/{kept}") is not None
+        assert child_tools.execute("Read", {"path": str(entry.path)})["ok"] is True
+    for blocked_path in (str(builtin_snow.path), "snow-alias.md"):
+        res = child_tools.execute("Read", {"path": blocked_path})
+        assert res["ok"] is False and res["error"]["code"] == "skill_not_allowed"
+
+    # Independent project or global snow override stays available to children,
+    # while builtin snow's path/symlink stays blocked.
+    proj_snow = _write_skill(project_skills_dir(tmp_path), "snow", "Project snow.")
+    assert child_tools.list_skills().find("snow").source == "project"
+    assert child_tools.resolve_skill("/snow").source == "project"
+    assert "- snow [project] " in child_tools.primer()
+    assert child_tools.execute("Read", {"path": str(proj_snow)})["ok"] is True
+    assert child_tools.execute("Read", {"path": str(builtin_snow.path)})["error"]["code"] == "skill_not_allowed"
+    assert child_tools.execute("Read", {"path": "snow-alias.md"})["error"]["code"] == "skill_not_allowed"
+    proj_snow.unlink()
+    proj_snow.parent.rmdir()
+
+    glob_snow = _write_skill(global_skills_dir(config), "snow", "Global snow.")
+    assert child_tools.list_skills().find("snow").source == "global"
+    assert child_tools.resolve_skill("/snow").source == "global"
+    assert child_tools.execute("Read", {"path": str(glob_snow)})["ok"] is True
+    assert child_tools.execute("Read", {"path": str(builtin_snow.path)})["error"]["code"] == "skill_not_allowed"
+    glob_snow.unlink()
+    glob_snow.parent.rmdir()
+
+    # Reusable exclusion rule on root is inherited by subagent and keeps layer masking:
+    # excluding ("project", "layered") hides layered completely rather than exposing global.
+    layered_proj = project_skills_dir(tmp_path) / "layered" / "SKILL.md"
+    layered_link = tmp_path / "layered-link.md"
+    layered_link.symlink_to(layered_proj)
+    filtered_root = AgentTools(
+        tmp_path,
+        config_dir=config,
+        excluded_skills=(SkillExclusion(name="layered", source="project"),),
+    )
+    assert filtered_root.list_skills().find("layered") is None
+    assert filtered_root.resolve_skill("/layered") is None
+    assert filtered_root.list_skills().find("snow").source == "builtin"
+    assert filtered_root.execute("Read", {"path": str(layered_proj)})["error"]["code"] == "skill_not_allowed"
+    assert filtered_root.execute("Read", {"path": "layered-link.md"})["error"]["code"] == "skill_not_allowed"
+
+    # End-to-end scripted turn across explore, general, and custom subagents.
+    async def script(entry, history, schemas, key, thinking):
+        if history[0].role == "system":
+            system = history[0]["content"]
+            assert "- snow [builtin] " not in system
+            assert "- layered " not in system
+            assert "- proj-skill [project] " in system
+            assert "- glob-skill [global] " in system
+            assert "- skill-creator [builtin] " in system
+            if not results(history):
+                return [
+                    ToolCall("read-snow", "Read", {"path": str(builtin_snow.path)}),
+                    ToolCall("read-alias", "Read", {"path": "snow-alias.md"}),
+                    ToolCall("read-layered", "Read", {"path": str(layered_proj)}),
+                    ToolCall("read-proj", "Read", {"path": str(project_skills_dir(tmp_path) / "proj-skill" / "SKILL.md")}),
+                ]
+            paired = results(history)
+            assert paired["read-snow"]["error"]["code"] == "skill_not_allowed"
+            assert paired["read-alias"]["error"]["code"] == "skill_not_allowed"
+            assert paired["read-layered"]["error"]["code"] == "skill_not_allowed"
+            assert paired["read-proj"]["ok"] is True
+            return "verified"
+        if not results(history):
+            return [
+                call("e", "check", role="explore"),
+                call("g", "check", role="general"),
+                call("c", "check", role="custom"),
+            ]
+        return "all checked"
+
+    install_adapter(monkeypatch, script)
+    session = AgentSession(ENTRY, filtered_root, primer=filtered_root.primer())
+    events = asyncio.run(turn(session, "verify skills"))
+    assert events[-1].reply == "all checked"

@@ -134,8 +134,6 @@ class CancellationEndpoints(LocalEndpoints):
         messages = body["messages"]
         latest = messages[-1]
         if messages[0]["role"] == "system":
-            if latest["content"] == "branch":
-                return tool("Subagent", role="general", task="leaf")
             if latest["content"] == "leaf":
                 return tool("Bash", command=_PID_COMMAND, timeout=120)
             return reply("unexpected child continuation")
@@ -145,7 +143,7 @@ class CancellationEndpoints(LocalEndpoints):
             assert '"status": "cancelled"' in latest["content"]
             return reply("cancellation acknowledged")
         if latest["content"] == "start children":
-            return tool("Subagent", role="general", task="branch", background=True)
+            return tool("Subagent", role="general", task="leaf", background=True)
         if latest["content"] == "normal turn":
             return reply("ordinary response")
         return reply("saved conversation")

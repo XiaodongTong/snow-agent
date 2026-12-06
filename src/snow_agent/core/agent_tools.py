@@ -54,7 +54,7 @@ import posixpath
 import re
 import stat
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -607,6 +607,7 @@ class WorkspaceTools:
         root: Path,
         *,
         background: BackgroundCommandManager | None = None,
+        read_guard: Callable[[Path], tuple[str, str] | None] | None = None,
     ) -> None:
         if not root.is_dir():
             raise SnowError(
@@ -620,6 +621,7 @@ class WorkspaceTools:
             background if background is not None else BackgroundCommandManager()
         )
         self._bash = BashTool(self._root, background=self._background)
+        self._read_guard = read_guard
         self._last_display: dict[str, Any] | None = None
 
     # ---- public API -----------------------------------------------------------
@@ -991,6 +993,10 @@ class WorkspaceTools:
     ) -> dict[str, Any]:
         target, rel = self._direct_target(path)
         self._stat_regular(target, rel)
+        if self._read_guard is not None:
+            blocked = self._read_guard(target)
+            if blocked is not None:
+                raise _ToolFailure(blocked[0], blocked[1])
         window = line_count if line_count is not None else MAX_READ_LINES
         first = start_line if start_line is not None else 1
         lines: list[dict[str, Any]] = []

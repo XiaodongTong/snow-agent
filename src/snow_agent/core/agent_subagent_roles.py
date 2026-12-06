@@ -14,9 +14,10 @@ import yaml
 
 from .errors import SnowError
 
-#: Tool names removed from the built-in toolset. A role file may still list
+#: Tool names not grantable to a subagent role. A role file may still list
 #: them; they are dropped from the role's tools instead of invalidating it.
-_RETIRED_TOOLS = frozenset({"Skill", "SkillCreate", "Snow"})
+_RETIRED_TOOLS = frozenset({"Subagent", "Skill", "SkillCreate", "Snow"})
+_EXPLORE_TOOLS = frozenset({"Glob", "Grep", "Read", "WebFetch", "WebSearch", "Bash"})
 
 
 @dataclass(frozen=True)
@@ -26,7 +27,7 @@ class SubagentRole:
     description: str
     model: str
     thinking: str
-    tools: frozenset[str] | None
+    tools: frozenset[str]
     system_prompt: str
     tag: str
 
@@ -138,19 +139,22 @@ def _load_role(path: Path, tool_names: Collection[str]) -> SubagentRole:
     provider, _, model_name = model.partition("/")
     if model != "default" and (not provider or not model_name):
         raise _invalid(path, "'model' must be 'default' or 'provider/model'.")
+    role_id = path.parent.name
+    available = frozenset(tool_names) - _RETIRED_TOOLS
+    role_scope = (available & _EXPLORE_TOOLS) if role_id == "explore" else available
     tools = raw.get("tools")
-    allowed = None
-    if tools != "*":
+    if tools == "*":
+        allowed = role_scope
+    else:
         if not isinstance(tools, list) or any(not isinstance(name, str) for name in tools):
             raise _invalid(path, "'tools' must be '*' or a list of known tool names.")
-        # Tools the built-in toolset no longer has stay accepted so role
-        # files written earlier keep loading; the role just does not
-        # include them.
+        # Retired or non-delegable names stay accepted so earlier role files
+        # keep loading; unknown tool typos still fail validation.
         names = [name for name in tools if name not in _RETIRED_TOOLS]
-        unknown = sorted(set(names) - set(tool_names))
+        unknown = sorted(set(names) - available)
         if unknown:
             raise _invalid(
                 path, f"'tools' lists unknown tool names: {', '.join(unknown)}."
             )
-        allowed = frozenset(names)
-    return SubagentRole(id=path.parent.name, path=path, tools=allowed, **strings)
+        allowed = frozenset(name for name in names if name in role_scope)
+    return SubagentRole(id=role_id, path=path, tools=allowed, **strings)

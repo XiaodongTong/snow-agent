@@ -332,7 +332,7 @@ class AgentSession:
         self._subagents: SubagentRuns | None = None
         self._subagent_tree = subagent_tree
         self._depth = depth
-        if isinstance(tools, AgentTools) and tools.allows("Subagent"):
+        if self._depth == 0 and isinstance(tools, AgentTools) and tools.allows("Subagent"):
             self._roles = self._roles or tools.load_subagent_roles()
             self._subagents = SubagentRuns(tools.background)
             self._subagent_tree = self._subagent_tree or SubagentTree()
@@ -546,8 +546,6 @@ class AgentSession:
                 thinking=thinking,
                 primer=child_tools.primer(),
                 system_prompt=role.system_prompt,
-                subagent_roles=roles,
-                subagent_tree=tree,
                 depth=self._depth + 1,
             )
             return await runs.start(

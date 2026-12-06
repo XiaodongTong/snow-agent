@@ -15,7 +15,7 @@ from .agent_subagent_roles import SubagentRole
 from .agent_tool_results import bounded_subagent_result
 from .errors import SnowError
 
-MAX_SUBAGENT_DEPTH = 2
+MAX_SUBAGENT_DEPTH = 1
 MAX_CONCURRENT_SUBAGENTS = 4
 
 
