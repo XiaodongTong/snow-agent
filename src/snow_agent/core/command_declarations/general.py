@@ -69,7 +69,8 @@ SKILL = _leaf(
         "Writes a thin discovery Skill named 'snow' so calling agents that load Skills "
         "can notice snow-agent and learn to delegate via layered --help. With no AGENT "
         "arguments, installs to every delivered target (codex, opencode, claude-code, "
-        "antigravity, zcode, cursor). Codex and cursor share "
+        "antigravity, zcode, and Grok Build via cursor, grok or grok-build). These three "
+        "names share the Grok Build adapter. Codex and the three Grok Build names share "
         "~/.agents/skills/snow/SKILL.md; each selected agent is still reported, and "
         "shared_with names the other supported agents on that path. The CLI remains "
         "fully usable without this Skill."
@@ -79,8 +80,8 @@ SKILL = _leaf(
             name="AGENT",
             help=(
                 "Delegation agent id to install into: codex, opencode, claude-code, "
-                "antigravity, zcode, or cursor. Omit to install into all six. "
-                "Repeated names install once. Codex and cursor share "
+                "antigravity, zcode, cursor, grok, or grok-build. Omit to install for all targets. "
+                "Codex and the three Grok Build names share "
                 "~/.agents/skills/snow/SKILL.md."
             ),
             required=False,
@@ -89,7 +90,7 @@ SKILL = _leaf(
     ),
     examples=(
         "snow-agent skill",
-        "snow-agent skill cursor",
+        "snow-agent skill grok",
         "snow-agent skill claude-code",
         "snow-agent skill codex opencode",
         "snow-agent skill --json",
@@ -112,7 +113,8 @@ SKILL = _leaf(
     side_effects=(
         "Creates or overwrites <agent-skills-root>/snow/SKILL.md under the user home. "
         "Each distinct path is written once per invocation. "
-        "claude-code: ~/.claude/skills; codex and cursor: ~/.agents/skills; "
+        "claude-code: ~/.claude/skills; "
+        "codex and the Grok Build names (cursor, grok, grok-build): ~/.agents/skills; "
         "opencode: ~/.config/opencode/skills; antigravity: ~/.gemini/config/skills; "
         "zcode: ~/.zcode/skills."
     ),

@@ -10,12 +10,14 @@ launch/resume/failure/cancel/adoption/free contracts.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
 import _agent_matrix as matrix
 from _agent_matrix import JsonlAgentHarness
+from snow_agent.cli.app import run_cli
 
 pytestmark = [pytest.mark.e2e, pytest.mark.e2e_delegation]
 
@@ -28,7 +30,20 @@ class CursorHarness(JsonlAgentHarness):
     PROMPT_DUMP_ENV = "SNOW_FAKE_CURSOR_DUMP_PROMPTS"
 
 
-harness = matrix.make_harness_fixture("fake_cursor_bin", CursorHarness)
+class GrokHarness(CursorHarness):
+    AGENT = "grok"
+
+
+@pytest.fixture(params=[("fake_cursor_bin", CursorHarness), ("fake_grok_bin", GrokHarness)],
+                ids=["legacy-cursor", "grok-build"])
+def harness(request, tmp_path, monkeypatch):
+    binary_fixture, harness_class = request.param
+    request.getfixturevalue(binary_fixture)
+    with matrix.deployment(harness_class, tmp_path, monkeypatch) as instance:
+        yield instance
+
+
+grok_harness = matrix.make_harness_fixture("fake_grok_bin", GrokHarness)
 
 
 def test_happy_path_single_repo(harness, tmp_path: Path) -> None:
@@ -39,8 +54,36 @@ def test_missing_report_auto_resume_same_session(harness, tmp_path: Path) -> Non
     matrix.missing_report_auto_resume_same_session(harness, tmp_path)
 
 
-def test_agent_exit_one_blocks_with_stderr_tail(harness, tmp_path: Path) -> None:
-    matrix.agent_exit_one_blocks_with_stderr_tail(harness, tmp_path)
+def test_agent_exit_one_blocks_with_redacted_diagnostic(harness, tmp_path: Path) -> None:
+    matrix.agent_exit_one_blocks_with_stderr_tail(
+        harness, tmp_path, stderr_message="Grok Build / Cursor Agent CLI wrote to stderr"
+    )
+
+
+@pytest.mark.parametrize("agent", ["grok", "grok-build"])
+def test_cli_alias_submission_and_rejected_task_dir(grok_harness, tmp_path, capsys, agent):
+    repo = matrix.make_repo(tmp_path / "repo")
+    grok_harness.add_project(repo, implement_steps=["noop"])
+    grok_harness.config["probe"] = {"reject_add_dir": True}
+    grok_harness._write_config()
+    assert run_cli([
+        "delegate", "submit", "--agent", agent, "--cwd", str(repo),
+        "--title", "Inspect workspace", "--task", "Inspect the workspace",
+        "--workflow", "free", "--json",
+    ]) == 0
+    task_id = json.loads(capsys.readouterr().out)["task_id"]
+    final = grok_harness.wait_for(task_id, "completed")
+    assert final["agent"] == agent
+    assert final["session"]["native_viewer"].startswith("grok --resume ")
+    assert "cursor-agent --resume" in final["session"]["view_hint"]
+    assert run_cli(["task", "list", "--type", "history", "--json"]) == 0
+    assert any(
+        item["task_id"] == task_id and item["agent"] == agent
+        for item in json.loads(capsys.readouterr().out)["tasks"]
+    )
+    first, second = matrix.argv_lines(grok_harness)
+    assert first[-3] == "--add-dir"
+    assert second == first[:-3] + first[-1:]
 
 
 def test_zero_event_round_gets_missing_report_continuation(

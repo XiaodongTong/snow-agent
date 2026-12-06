@@ -437,7 +437,7 @@ def _cmd_delegate_targets(parsed: ParsedInvocation) -> int:
     if not targets:
         print("No delegation targets are usable on the execution device.")
         print("  next: install and log in a supported agent (codex, opencode,")
-        print("  claude-code, antigravity, zcode or cursor).")
+        print("  claude-code, antigravity, zcode, or Grok Build via cursor, grok or grok-build).")
         return 0
     print("Delegation targets:")
     for target in targets:

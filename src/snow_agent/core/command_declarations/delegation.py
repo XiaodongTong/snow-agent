@@ -57,7 +57,8 @@ DELEGATE_SUBMIT = _leaf(
         _value(
             "--agent",
             "AGENT",
-            "Delegation target: codex, opencode, claude-code, antigravity, zcode or cursor.",
+            "Delegation target: codex, opencode, claude-code, antigravity, zcode,"
+            " or Grok Build (cursor, grok, grok-build).",
             required=True,
         ),
         _value(
@@ -99,7 +100,7 @@ DELEGATE_SUBMIT = _leaf(
             "MODEL",
             "Model id exactly as 'delegate models --agent AGENT' lists it"
             " (opencode takes provider/model). Omit to keep that agent's current"
-            " model. Cursor instead launches a policy-approved standard model."
+            " model. Grok Build launches a policy-approved standard model when omitted."
             " ZCode checks the id against the current plan, live entitlement"
             " and delegation policy on the execution device, and keeps that"
             " plan, model and reasoning for later rounds.",
@@ -108,13 +109,15 @@ DELEGATE_SUBMIT = _leaf(
             "--reasoning",
             "LEVEL",
             "Thinking strength as the target lists it (e.g. low, medium, high,"
-            " xhigh, max). Omit to keep the model's default.",
+            " xhigh, max). Use with --model for Grok Build. The current CLI takes"
+            " --reasoning-effort and legacy Cursor uses model-id suffixes."
+            " Omit to keep the model's default.",
         ),
         _flag(
             "--fast",
             "Request the fast speed tier where offered. Codex accepts it."
-            " Cursor accepts it only for a policy-explicit model such as"
-            " Grok 4.7, and only on this task. Defaults to false.",
+            " Grok Build requires a fast id in the live catalog and a policy grant."
+            " Defaults to false.",
         ),
     ),
     examples=(
@@ -201,7 +204,7 @@ DELEGATE_SUBMIT = _leaf(
         (
             "model_policy_rejected",
             "The model or tier is outside the delegation policy. The error lists"
-            " alternatives. Cursor fast on Composer 2.5, Grok 4.5, Grok 4.6 and"
+            " alternatives. Grok Build fast on Composer 2.5, Grok 4.5, Grok 4.6 and"
             " unapproved ids are rejected at submit. A denied ZCode model is"
             " rejected on the execution device before a model request.",
         ),
@@ -223,10 +226,9 @@ DELEGATE_TARGETS = _leaf(
     summary="List delegation targets usable on the execution device.",
     usage="snow-agent delegate targets [--host HOST]",
     details=(
-        "A target is listed only when its adapter is delivered and the device"
-        " passes its checks (binary, verified version baseline and login/"
-        "credentials state). Missing targets carry an unavailable_reason"
-        " instead of requiring extra diagnostics commands."
+        "Every delivered target name is listed with availability and the result of"
+        " its binary, version and credential checks. The cursor, grok and grok-build"
+        " names share one Grok Build probe. Unavailable targets include the reason."
     ),
     options=(
         _value("--host", "HOST", "Execution device: 'local' or a paired device.", default="local"),
@@ -250,7 +252,7 @@ DELEGATE_MODELS = _leaf(
         " it reflects what the logged-in account can see at query time."
         " claude-code publishes no headless catalog (static --model/--effort"
         " surface only). zcode groups its catalog by Start Plan (live grants)"
-        " and Coding Plan (connected plan plus the effective catalog). Cursor"
+        " and Coding Plan (connected plan plus the effective catalog). Grok Build"
         " and zcode rows carry policy allow/deny/explicit marks. native rows,"
         " allowed_models and default are distinct; default is the id a new"
         " task launches. zcode accepts a task-level --model and rejects"
@@ -262,7 +264,8 @@ DELEGATE_MODELS = _leaf(
         _value(
             "--agent",
             "AGENT",
-            "Delegation target: codex, opencode, claude-code, antigravity, zcode or cursor.",
+            "Delegation target: codex, opencode, claude-code, antigravity, zcode,"
+            " or Grok Build (cursor, grok, grok-build).",
             required=True,
         ),
         _value("--host", "HOST", "Execution device: 'local' or a paired device.", default="local"),
@@ -270,7 +273,7 @@ DELEGATE_MODELS = _leaf(
     examples=(
         "snow-agent delegate models --agent codex",
         "snow-agent delegate models --agent zcode",
-        "snow-agent delegate models --agent cursor --json",
+        "snow-agent delegate models --agent grok --json",
         "snow-agent delegate models --agent opencode --host main",
     ),
     output=(
@@ -280,7 +283,7 @@ DELEGATE_MODELS = _leaf(
         " catalog:{agent, source, source_command, provider_mode,"
         " fast_supported, providers:[{provider, models:[{model, reasoning,"
         " default_reasoning, fast, policy?, allowed?}]}], default, notes}}."
-        " Cursor also returns native_default and policy_version. ZCode also"
+        " Grok Build also returns native_default and policy_version. ZCode also"
         " returns native_models, allowed_models and policy_version."
     ),
     errors=(
@@ -660,9 +663,9 @@ DELEGATE = CommandDecl(
         " lands a verified git commit. free just runs the prompt in the agent"
         " and creates no git commit; reserve it for deliverables that are not"
         " code changes, such as a test report or research. Delivered targets"
-        " are codex, opencode, claude-code, antigravity, zcode and cursor;"
-        " both workflows apply to every delivered target. Only targets passing"
-        " the current device's checks are listed."
+        " are codex, opencode, claude-code, antigravity, zcode and Grok Build."
+        " Grok Build accepts cursor, grok and grok-build for the same target."
+        " Both workflows apply to every delivered target."
     ),
     subcommands=(DELEGATE_SUBMIT, DELEGATE_TARGETS, DELEGATE_MODELS),
 )

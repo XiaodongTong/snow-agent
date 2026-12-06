@@ -471,3 +471,74 @@ def test_cursor_binary_missing_fails(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert result.available is False
     assert "not found on PATH" in (result.unavailable_reason or "")
     assert _check(result, "binary")["result"] == "fail"
+
+
+def test_grok_only_on_path_probes_identically_through_all_names(
+    fake_grok_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from snow_agent.core.agent_adapters import adapter_for, validate_agent_name
+
+    monkeypatch.setenv("PATH", str(fake_grok_bin))
+    _probe_config(tmp_path, monkeypatch, CURSOR_ENV, {"auth": "fail", "api_key_notice": True})
+    results = []
+    for agent in ("cursor", "grok", "grok-build"):
+        validate_agent_name(agent)
+        assert adapter_for(agent) is adapter_for("cursor")
+        result = probe_target(agent)
+        assert result.agent == agent and result.available
+        assert _check(result, "binary")["detail"] == str(fake_grok_bin / "grok")
+        assert _check(result, "version")["detail"] == "grok 2.0.13"
+        assert _check(result, "login")["detail"] == "CLI reports using XAI_API_KEY"
+        results.append(result.checks)
+    assert results[0] == results[1] == results[2]
+
+
+def test_legacy_cursor_on_path_without_grok(
+    fake_cursor_bin: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("SNOW_CURSOR_AGENT_PATH")
+    monkeypatch.setenv("PATH", str(fake_cursor_bin))
+    result = probe_target("grok")
+    assert result.available
+    assert _check(result, "binary")["detail"] == str(fake_cursor_bin / "cursor-agent")
+
+
+def test_generic_agent_with_bare_semver_is_rejected(
+    fake_grok_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (fake_grok_bin / "grok").rename(fake_grok_bin / "agent")
+    monkeypatch.setenv("PATH", str(fake_grok_bin))
+    _probe_config(tmp_path, monkeypatch, CURSOR_ENV, {"version": "2.0.13"})
+    result = probe_target("grok-build")
+    assert not result.available
+    assert "Grok Build / Cursor Agent CLI" in result.unavailable_reason
+
+
+def test_generic_legacy_agent_needs_the_about_fingerprint(
+    fake_cursor_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    generic = fake_cursor_bin / "agent"
+    generic.unlink()
+    (fake_cursor_bin / "cursor-agent").rename(generic)
+    monkeypatch.delenv("SNOW_CURSOR_AGENT_PATH")
+    monkeypatch.setenv("PATH", str(fake_cursor_bin))
+    assert probe_target("cursor").available
+    _probe_config(tmp_path, monkeypatch, CURSOR_ENV, {"about": "fail"})
+    assert not probe_target("cursor").available
+
+
+@pytest.mark.parametrize("override", ["SNOW_GROK_AGENT_PATH", "SNOW_CURSOR_AGENT_PATH"])
+def test_grok_probe_uses_override_and_api_key_without_revealing_value(
+    fake_grok_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: str
+) -> None:
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv(override, str(fake_grok_bin / "grok"))
+    _probe_config(tmp_path, monkeypatch, CURSOR_ENV, {"auth": "fail"})
+    assert not probe_target("grok").available
+    reason = probe_target("grok").unavailable_reason
+    assert "grok login" in reason and "XAI_API_KEY" in reason
+    monkeypatch.setenv("XAI_API_KEY", "private-test-value")
+    result = probe_target("grok")
+    assert result.available
+    assert _check(result, "login")["detail"] == "XAI_API_KEY is set"
+    assert "private-test-value" not in str(result.to_dict())

@@ -16,7 +16,7 @@
 | Antigravity CLI(官方命令 `agy`) | `agy --output-format json/stream-json -p` | 条件支持 | [antigravity.md](antigravity.md) |
 | ZCode Desktop | 1. 无头 CLI (`node zcode.cjs`)<br>2. Web 远控 (`https://zcode.z.ai/remote/v4?sid=...`) | 条件支持 (受限/需桌面常驻) | [zcode.md](zcode.md) |
 | ZCode 内置 CLI(随桌面 App 分发,无头实测) | `node zcode.cjs --prompt --json`(+ `--target` / `--resume` / `--attach`) | 条件支持 (无头主链路已完整实测) | [zcode-cli.md](zcode-cli.md) |
-| Cursor Agent CLI | `agent` / `cursor-agent`（`--print --output-format stream-json --force --trust`） | 条件支持 (参数与鉴权失败已实测；真实编码闭环待登录设备补测) | [cursor.md](cursor.md) |
+| Grok Build | `grok`（兼容 `cursor-agent`），以 `cursor`、`grok` 或 `grok-build` 委派 | 真实无头写文件与同会话续接通过；假 CLI 覆盖 coding 和 free | [cursor.md](cursor.md) |
 
 ZCode 供应商目录、实时权益、任务选模与续接限制见 [供应商与模型调研](model-selection.md)；六目标的供应商-模型-思考强度目录与单任务指定调研见 [docs/agent-provider-models/](../agent-provider-models/README.md)，对应 Snow 的 `delegate models` 查询与 `delegate submit` 选模选项。
 
@@ -45,7 +45,7 @@ ZCode 供应商目录、实时权益、任务选模与续接限制见 [供应商
 | Antigravity(`agy`) | 版本 ≥1.5.3(1.1.x 有把文件写到 `$HOME` 的 cwd 缺陷);`agy models` 探针通过;Snow 启动显式 `--dangerously-skip-permissions` | v1.5.3 headless 下细粒度 `permissions.allow` 规则实测全部不生效,无人值守唯一授权路径是全放行;假完成风险实测存在(工具被拒/写错位置仍 SUCCESS+"DONE");取消信号必须直达 agy PID(经 timeout 包装转发无效) |
 | ZCode Desktop | 桌面端已登录且保持运行; 工作区需预先在桌面注册/信任; 桌面回显需启用 Web Remote Control | 原 CLI 方案无头运行但桌面端零回显(看不到任务); 桌面实时回显必须走 Web 远控或无障碍自动化; 远控依赖云端中继(`zcode.z.ai`); 纯 SSH 无图形环境无法驱动桌面回显 |
 | ZCode 内置 CLI | 桌面 App 已安装(bundle 内 CLI 0.17.1 或 0.18.0)+ `~/.zcode` 登录态;显式 `--mode yolo`;`--json` 信封,完成判定走 Snow Validate | 官方无独立 CLI 安装,App 升级替换 zcode.cjs 需 Preflight 版本校验;原生 CLI 无 `--model` 参数，Snow 用任务级 `--model` 或自动规则写入任务独立账号配置并固定模型，见选模调研；完整桌面账号与 standalone CLI 的套餐覆盖不同；SSH 双机未实测;取消时无 JSON 信封(仅 stderr 单行 cancelled) |
-| Cursor Agent CLI | CLI ≥2026.11.13;`agent login` 或 `CURSOR_API_KEY`;显式 `--print --force --trust`;优先 `cursor-agent` / `SNOW_CURSOR_AGENT_PATH` 指纹 | 通用名 `agent` 易冲突;`create-chat` 打印 id 后挂起(不得用于取会话);团队可禁用 headless / Run Everything;真实编码闭环与 429 形态待登录设备补测 |
+| Grok Build | `grok login`、`XAI_API_KEY`、旧版 `CURSOR_API_KEY` 或 CLI 报告正在使用 API key；Grok 使用 `--always-approve` 全放行 | 通用名 `agent` 需指纹校验；新会话拒绝附加目录时去掉参数重试，续接使用会话原有目录 |
 
 ## 未验证项(共同)
 
@@ -57,7 +57,7 @@ ZCode 供应商目录、实时权益、任务选模与续接限制见 [供应商
 
 ## Snow 接入现状
 
-持久任务、项目串行调度、双阶段上报与恢复骨架已交付，Codex / OpenCode / Claude Code / Antigravity / ZCode / Cursor 六个 Adapter 已注册（现行契约见 [docs/design.md](../design.md)）；前五目标通过本机真实产品闭环验收，Cursor 以假 CLI 场景矩阵交付并完成 CLI/鉴权探针实测，真实登录编码闭环待补测。跨设备转发经局域网 HTTP 配对通道承载（本机回环双部署与 CLI 双设备端到端验收），不要求真实远端环境。调研建议不是可用目标注册表；`delegate targets` 只列已经交付并通过接入验收且当前设备可用的实现。
+Codex / OpenCode / Claude Code / Antigravity / ZCode / Grok Build 的工作流与恢复规则见 [委派架构](../design.md)。`delegate targets` 返回各已交付名字及执行设备的可用状态。
 
 Agent 通过 `task report` 上报 implemented/committed，Snow 再核验验证结果、Git 状态及写入停止；正常轮次结束但漏报时有限续接原会话补报。各报告的产品级 success/退出码、原生目标循环均不能代替这一契约。
 

@@ -53,28 +53,28 @@ snow-agent host unpair main                        # 被调用方：解除配对
 会加载 Skills 的调用方往往不知道 snow-agent 的存在。`skill` 安装发现用 Skill（名字 `snow`），列出支持的 `--agent` 取值，并引导调用方通过各命令的 `--help` 使用委派。方案文件独立描述需求、约束和验收，目标 Agent、模型与工作流在提交时指定。对 `--workflow coding`（含省略工作流时的默认 `coding`），Skill 指导调用方在 `delegate submit` 成功并取得任务 ID 后即完成委派：多项工作直接继续提交，最后将提交成功的任务 ID 告知用户，默认不跟踪、轮询或等待目标 Agent 执行，也不自动用 `task list/show` 检查进度；`task` 命令保留用于用户主动查询或管理任务。CLI 可以直接使用。安装时只替换 [Skill 模板](../src/snow_agent/skills/snow/SKILL.md) 中的委派目标占位符。
 
 ```bash
-snow-agent skill                         # 安装到全部六个已交付目标（五个文件）
-snow-agent skill cursor                  # 只装 Cursor；与 Codex 共用同一文件
+snow-agent skill                         # 安装到所有已交付目标（八个名字、五个文件）
+snow-agent skill grok                    # 只装 Grok Build；与 Codex 共用同一文件
 snow-agent skill codex opencode --json   # 多个 Agent；结构化结果
 ```
 
 | Agent | 写入路径 |
 | --- | --- |
-| `codex` | `~/.agents/skills/snow/SKILL.md`（与 `cursor` 共用） |
+| `codex` | `~/.agents/skills/snow/SKILL.md`（与 `cursor`、`grok`、`grok-build` 共用） |
 | `opencode` | `~/.config/opencode/skills/snow/SKILL.md` |
 | `claude-code` | `~/.claude/skills/snow/SKILL.md` |
 | `antigravity` | `~/.gemini/config/skills/snow/SKILL.md` |
 | `zcode` | `~/.zcode/skills/snow/SKILL.md` |
-| `cursor` | `~/.agents/skills/snow/SKILL.md`（与 `codex` 共用） |
+| `cursor` / `grok` / `grok-build` | `~/.agents/skills/snow/SKILL.md`（与 `codex` 共用，Grok Build 会扫描该目录） |
 
-默认安装返回六条结果、五个不同文件。同一路径在一次调用里只写入一次；`created` / `updated` 由写入前该文件是否存在决定，共用该路径的所选 Agent 状态相同，与参数顺序无关。`installations` 按所选 Agent 返回 `agent`、`path`、`status` 和 `shared_with`（同一路径上的其他受支持 Agent；独立路径为空数组）。共享关系来自路径映射，不限于本次选择，也不探测对方程序是否安装。默认结果中 `codex.shared_with` 为 `["cursor"]`，`cursor.shared_with` 为 `["codex"]`。只安装其中一个时仍标明共用，但不返回未选择的另一条记录。
+默认安装按八个名字返回八条结果，共写入五个文件。同一路径在一次调用里只写入一次；`created` / `updated` 由写入前该文件是否存在决定，共用该路径的所选 Agent 状态相同，与参数顺序无关。`installations` 按所选 Agent 返回 `agent`、`path`、`status` 和 `shared_with`（同一路径上的其他受支持 Agent；独立路径为空数组）。共享关系来自路径映射，不限于本次选择，也不探测对方程序是否安装。例如 `codex.shared_with` 为 `["cursor", "grok", "grok-build"]`。只选择一个名字时也标明共用路径，安装结果仅报告所选名字。
 
 文本输出按所选 Agent 数汇总。首次默认安装里的共享项为：
 
 ```text
 Installed snow Skill into 6 agent(s):
-  codex: ~/.agents/skills/snow/SKILL.md (created; shared with cursor)
-  cursor: ~/.agents/skills/snow/SKILL.md (created; shared with codex)
+  codex: ~/.agents/skills/snow/SKILL.md (created; shared with cursor, grok, grok-build)
+  cursor: ~/.agents/skills/snow/SKILL.md (created; shared with codex, grok, grok-build)
 ```
 
 实际输出还包含其余四个 Agent 的路径与状态，以及 next 指引。Skill 正文仍列出全部可委派目标。重复执行覆盖同名 `SKILL.md`（文件已存在时状态为 `updated`）。未知 Agent 在任何写入前失败。
@@ -111,7 +111,7 @@ snow-agent delegate targets  # 列出当前设备可用的委派目标
 
 需要被其他设备调用时，用 `snow-agent daemon start --port 8801` 启动监听：daemon 会列出本机全部局域网地址（如 `http://192.168.1.10:8801`）供调用方配对；不带 `--port` 时只服务本机。
 
-`delegate targets` 只列出已交付且探测通过的目标；不可用时给出 `unavailable_reason`（如未安装、版本不在已验证基线、未登录），不需要额外诊断命令。已交付目标为 `codex`、`opencode`、`claude-code`、`antigravity`、`zcode`、`cursor`，探测要求与差异：
+`delegate targets` 列出全部已交付名字及可用状态。未安装、版本不符合基线或未登录时给出 `unavailable_reason`。三个 Grok Build 名字共用同一次探测，`task list` 和 `task show` 显示任务提交时填写的名字。
 
 | 目标 | 探测要求 | 执行差异 |
 | --- | --- | --- |
@@ -120,7 +120,7 @@ snow-agent delegate targets  # 列出当前设备可用的委派目标
 | `claude-code` | 已安装且版本在基线（2.1.204/2.1.269）、`claude auth status` 已登录 | 鉴权复用本机 `claude` 配置的登录态；以显式 `--permission-mode bypassPermissions` 全放行执行 |
 | `antigravity` | 已安装且版本 ≥1.5.3、`agy` 有可用凭据 | 以 `--dangerously-skip-permissions` 全放行执行 |
 | `zcode` | ZCode Desktop 内置 CLI（探针接受 0.17.x 与 0.18.x，基线 0.17.1 与 Desktop 4.0.0 捆绑的 0.18.0）、`node` 运行时、桌面账号凭据及已连接的 Coding Plan；使用任务独立配置的最小 ping 通过 | 按策略使用实时 Start Plan 的合规授予，否则使用已连接 Coding Plan 的合规型号；GLM-5.3 精确禁用，不回退到 OpenAI/MiniMax。目录取当前版本的生效缓存，缺失时用安装包，任务准备与原生启动使用同一份解析结果。可单任务指定 `--model`，不可用或不合规则在模型请求前失败。模型和思考强度随任务固定，不改共享默认项。需要完整 macOS Desktop 安装；非标准 CLI 位置用 `SNOW_ZCODE_CJS_PATH` 指定，但须保留对应 Desktop 资源目录。ping 消耗一次最小模型调用 |
-| `cursor` | Cursor Agent CLI（`cursor-agent`/`agent`，版本 ≥2026.11.13，经 `about`/`--version` 指纹）、`agent status --format json` 已登录或环境变量 `CURSOR_API_KEY` 非空 | 无头 `--print --output-format stream-json --force --trust` 全放行，并带策略选出的 `--model`；`--workspace` 指向项目、`--add-dir` 注入任务目录；优先解析 `cursor-agent` 或 `SNOW_CURSOR_AGENT_PATH`（避免 PATH 上其它名为 `agent` 的程序）；不调用 `create-chat`（验证版本上会挂起） |
+| `cursor` / `grok` / `grok-build` | Grok Build 以 `grok` 的语义版本横幅识别，兼容日期版 Cursor Agent CLI ≥2026.11.13。使用 `grok login`、`XAI_API_KEY`、旧版 `CURSOR_API_KEY`，或 CLI 自身报告的 API key 用法。 | 优先 `SNOW_GROK_AGENT_PATH`、`SNOW_CURSOR_AGENT_PATH`，否则按 `grok`、`cursor-agent`、经指纹校验的 `agent` 查找。Grok 无头启动使用 `--always-approve`，并使用 `--print --output-format stream-json --force --trust --workspace`。 |
 
 ZCode 使用实时 Start Plan 余额接口判断免费模型，不用 `coding-plan-cache.json` 决定可用性，也不按固定夜间时段推断。授权模型只来自有效套餐的 `model:` capabilities，并按生效目录做大小写无关归一；目录里有而余额没授予的 ID 不会进入实时列表，显示名只用于呈现。余额记录里的 `remaining_units` 若明确为 0，则该授予当前不可用，并可用 `expires_at` 表示刷新时点。Start Plan 仅在实时授予里有策略排名型号时优先，顺序为 GLM-5.4、GLM-5.3-Flash。无合规授予、无权益、过期、额度耗尽或查询失败时，已登录账号回退到已连接的 Coding Plan：个人套餐优先 GLM-5.4，否则 GLM-5.3-Flash；团队套餐去掉 GLM-5.3 后使用同一套餐的桌面模型，否则按目录顺序。只剩不合规型号时返回 `no_compliant_model`，不启动该型号。两种套餐都不可用时返回可恢复的 `agent_account_unavailable`。账号不可读时目录状态为未知，不把候选模型当成已确认默认。`delegate targets` 的 ping 详情与 `task show` 标出套餐（`plan=`）、源供应商、模型、思考强度及 Start Plan 状态。`delegate models --agent zcode`（含 `--json`）复用同一只读查询，按 Start Plan 与 Coding Plan 分组；`known_models` 是目录候选而不是当前权益，文本里标为 candidates。生效目录位于 `~/.zcode/v2/runtime/provider/<platform>/<Desktop 版本>/endpoint-<origin 哈希>/zcode-builtin.json`，缺失、损坏或 revision 不高于安装包时回退安装包并标注 `effective` / `bundled` / `override`。`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` 显式覆盖优先。查询不启动会话、不扣配额、不写任务配置。思考强度在选中桌面模型时沿用该选择，否则缺省 `high`。`delegate targets` 接受 CLI 0.17.x 与 0.18.x。任务准备解析出的目录会原样交给原生进程；显式 `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`、生效目录和安装包回退三者仍按原规则决定来源。提交 `--model` 时，执行端用当前套餐连接、实时权益和委派策略校验该型号，未知、当前套餐或权益不可用、以及策略拒绝都在发起模型请求前停止，并且不会改选其他型号。省略 `--model` 时仍按上述自动规则选模。首次成功选定的套餐、模型和思考强度在续接与重试中保持不变，失效时报告阻塞原因。缺失登录或基线外版本仍给出具体诊断。运行中额度失败按 `agent_failed` 阻塞，不自动换供应商重做代码。
 
@@ -153,7 +153,7 @@ snow-agent delegate submit --cwd /workspace/repo --agent codex \
 # OpenCode 的模型带供应商前缀；Cursor 仅对策略允许的型号显式请求 fast
 snow-agent delegate submit --cwd /workspace/repo --agent opencode \
   --model opencode-go/glm-5.3 --reasoning low --title '校验分库路由' --task '...'
-snow-agent delegate submit --cwd /workspace/repo --agent cursor \
+snow-agent delegate submit --cwd /workspace/repo --agent grok \
   --model grok-4.7 --reasoning high --fast --title '迁移配置加载器' --task '...'
 
 # 备用机提交到主力机（主力机需已运行 daemon）
@@ -164,7 +164,7 @@ snow-agent delegate submit --host main --cwd /workspace/repo --agent codex \
 - `--cwd` 是**执行设备上**的执行目录，按执行端真实路径规范化。队列按「仓库公共目录 + 提交时绑定的交付分支」串行：原工作区、其子目录、以及指向同一交付分支的隔离 worktree 共用一条 FIFO。不同分支是不同队列，仍共享仓库锁。项目可以是单仓库或多独立仓工作区。默认交付分支是 `--cwd` 所在检出的命名分支；`--cwd` 是隔离 worktree 或临时分支时，用 `--deliver-from` 指向仍检出目标分支的原工作区，Snow 在提交时读取该检出，不接受分支名。提交之后原工作区改切分支，不改变已入队任务的交付目标。
 - 交付扫描从 `--cwd` 所属的 Git 仓库开始，并遵守该仓库的忽略规则（`.gitignore`、`$GIT_DIR/info/exclude` 与全局排除文件，含否定规则，语义同 `git check-ignore`）。被忽略的目录不进入，里面的 `.git` 不是交付仓库：不绑定分支、不记基线、不监控改动，也不参与提交、合回、干净检查或停止回滚。未被忽略的嵌套仓库仍是交付仓库，发现后不再向其内部继续扫描。父仓库忽略的独立子目录即使自身是 Git 仓库，也不加入本任务；要交付它，把 `--cwd` 指到该仓库。未被忽略且处于 detached HEAD 的仓库仍以 `delivery_target_unverified` 拒绝。任务执行期间受管仓库或子仓库产生新提交（`HEAD` 推进）不会阻塞主线任务上报与提交。
 - `--title` 必填：把本次需求高度提炼为一行少于 50 个字符（最多 49 字）的标题，说清任务要做什么（不是文件名）。内部空白（含换行、制表符）折叠为单个空格并去首尾后校验；为空或达到 50 字符返回 `invalid_task_title`，漏传返回 `missing_required_option`。标题随任务持久化并纳入幂等指纹，`task list` / `task show` 以它为主要标识。
-- `--workflow` 选择委派流程，可省略，默认 `coding`（兼容旧名 `code-change`，持久层与展示统一归一为 `coding`）。选择引导：只要任务可能改动代码就必须走 `coding`；用户未明确要求 `free` 时一律用 `coding`，`free` 只用于产物不是代码改动的任务（如跑一次测试出报告、做一次调研）。两个值都作用于已交付的全部目标（codex、opencode、claude-code、antigravity、zcode、cursor）。
+- `--workflow` 选择委派流程，可省略，默认 `coding`（兼容旧名 `code-change`，持久层与展示统一归一为 `coding`）。选择引导：只要任务可能改动代码就必须走 `coding`；用户未明确要求 `free` 时一律用 `coding`，`free` 只用于产物不是代码改动的任务（如跑一次测试出报告、做一次调研）。两个值都作用于已交付的全部目标（codex、opencode、claude-code、antigravity、zcode 和 Grok Build）。
   - `coding`：代码变更闭环。preflight 若发现受管仓库（含未被忽略的嵌套仓库）已有未提交改动（例如刚写好的方案文档），先启动独立轮次让该任务的 Agent 将既有改动原样提交（Snow 校验提交树与分支祖先关系并记录到 `preflight_commits`；最多尝试 2 轮，仍未干净才进入 `worktree_not_clean` 阻塞，改动被篡改则以 `pending_commit_mismatch` 阻塞）；工作区干净后，若执行检出落后于交付分支则先快进或合并该分支尖端再冻结基线；Agent 在独立新会话中实现并自测，Snow 进入提交阶段并创建受控 git commit，结项前把核实过的提交合回交付分支。直接在交付分支上执行时，受控提交本身就是交付，无改动任务同样可以结项。目标分支无法合回时任务保持阻塞并占住队列。
   - `free`：只委派。把 `--task` 或 `--file` 的提示词原样交给所选 Agent，并在末尾追加一段固定上报说明（上报命令里带真实 task id，不单列 TASK_ID 或任务目录），不改写原文。不要求干净工作区，不进入提交阶段，不创建 git commit。Agent 做完后执行说明里的 `task report TASK_ID --stage done --summary`；聊天回复不算完成。本机任意 shell 只要知道 task id 就能补报，不需要 `SNOW_TASK_SOCKET`。进程成功退出且尚未上报时同样结项。提示词若要求写出报告文件，该文件是调用方要的产物，不是 Snow 受控提交。
   - 其他值返回 `unsupported_workflow`。
@@ -176,7 +176,7 @@ snow-agent delegate submit --host main --cwd /workspace/repo --agent codex \
 #### 模型选模（--provider / --model / --reasoning / --fast）
 
 - `snow-agent delegate models --agent AGENT [--host HOST]` 返回该目标在执行设备上的规范化目录（供应商分组、模型 id、每个模型的思考强度档位、fast 支持与账号默认值），模型 id 以目录列出的原样值传入 `--model`。查询失败以 `agent_catalog_unavailable` / `agent_binary_missing` 结构化报错。
-- 四个选项全部省略时，Codex、OpenCode、Claude Code 和 Antigravity 沿用自己的当前模型。Cursor 改为启动策略允许的标准档，并把该选择写入任务的 `model-selection.json`，续接和重试继续使用它。ZCode 接受任务级 `--model`，并在执行端按当前套餐、实时权益和委派策略校验；`--provider`、`--reasoning` 和 `--fast` 返回 `model_option_unsupported`。省略 `--model` 时由策略和账号套餐逐任务固定。
+- 四个选项全部省略时，Codex、OpenCode、Claude Code 和 Antigravity 沿用自己的当前模型。Grok Build 启动策略允许的标准档，并把该选择写入任务的 `model-selection.json`，续接和重试继续使用它。ZCode 接受任务级 `--model`，并在执行端按当前套餐、实时权益和委派策略校验；`--provider`、`--reasoning` 和 `--fast` 返回 `model_option_unsupported`。省略 `--model` 时由策略和账号套餐逐任务固定。
 - 逐目标参数映射与差异：
 
 | 目标 | provider | model | reasoning | fast |
@@ -185,10 +185,10 @@ snow-agent delegate submit --host main --cwd /workspace/repo --agent codex \
 | `opencode` | 必须成组：`--provider X --model Y` 等价 `--model X/Y` | `provider/model` | `--variant` 档位 | 不支持 |
 | `claude-code` | 不接受 | 别名或全名透传 | `--effort` 档位 | 不支持 |
 | `antigravity` | 不接受 | 目录 id（可带强度后缀） | 基础 id 时传 `--effort`；后缀 id 再传不同档位会被拒绝 | 不支持 |
-| `cursor` | 不接受 | 已批准的基础 id。未指定时由策略选择标准档 | 与 fast 分开判断；high 可以用于标准档。组合成目录 id（如 `grok-4.7-high`） | 仅显式请求且策略允许的型号（Grok 4.7）；Composer 2.5 Fast 在提交时拒绝 |
-| `zcode` | 整体不接受 | 整体不接受 | 整体不接受 | 整体不接受 |
+| `cursor` / `grok` / `grok-build` | 不接受 | 使用目录中的获准 id。省略时由策略选择标准档 | 与 `--model` 搭配。Grok Build 传 `--reasoning-effort`，日期版使用目录中的后缀档位 | 与 `--model` 搭配，需目录中存在且策略允许的 fast id。当前目录没有 fast 档时以 `agent_model_invalid` 停止 |
+| `zcode` | 不接受 | 按套餐、实时权益和策略核验 | 不接受 | 不接受 |
 
-- 指定的选模随任务持久化（`task show` 与 `task list` 的 `model_selection_request`；列表在 agent 名后显示模型与思考强度）。Cursor 未指定时，首次启动写入策略选出的标准档，之后各轮复用。实现、补报与提交续接使用已固定且仍合规的选择；该选择被策略拒绝、或目录里已经没有时，以 `model_policy_rejected` 或 `agent_model_invalid` 停止并给出替代项，不会改由原生默认值代选。显式的 Composer 2.5 Fast、Grok 4.5、Grok 4.6、auto 和其他未批准型号在提交时返回 `model_policy_rejected`。
+- 指定的选模随任务持久化（`task show` 与 `task list` 的 `model_selection_request`；列表在 agent 名后显示模型与思考强度）。Grok Build 未指定模型时，首次启动写入策略选出的标准档，之后各轮复用。实现、补报与提交续接使用已固定且仍合规的选择；该选择被策略拒绝、或目录里已经没有时，以 `model_policy_rejected` 或 `agent_model_invalid` 停止并给出替代项，不会改由原生默认值代选。显式的 Composer 2.5 Fast、Grok 4.5、Grok 4.6、auto 和其他未批准型号在提交时返回 `model_policy_rejected`。
 - 执行端 daemon 需升级到支持选模的版本并重启后，任务级选模才生效；旧 daemon 会忽略选模参数，客户端按提交回执缺字段检测并报 `executor_model_selection_unsupported`（附取消与升级指引）。
 - Claude Code 无头无目录（`delegate models` 标注 `static-help`），选模值透传，实际生效模型看轮次回执的 `modelUsage`。
 
@@ -228,7 +228,7 @@ snow-agent task show t-0000000000000000 --json     # 单任务全景（热库优
 | `queue_position` / `blocked_by` | 项目内排队位置 / 挡住本任务的更早任务；`paused` 与终态二者均为 `null` |
 | `retry` | 当前恢复周期已用执行次数、上限（3）与下次自动尝试时间 |
 | `credential_recovery` | 仅当轮次记录了凭据到期时间或发生过凭据过期自动续跑时出现：`count`（自动续跑次数）与 `latest_credential_expires_at`（最近轮次凭据的非敏感 UTC 到期时间） |
-| `session` | 原生 Agent 会话 ID、所在设备与按目标给出的查看指引（codex 用 `codex resume <id>`，opencode 用 `opencode export <id>`，claude-code 用 `claude --resume <id>`，antigravity 的会话存于执行设备 `~/.gemini/antigravity-cli/conversations/`，zcode 用 `node <zcode.cjs> --resume <id>` 且会话数据在执行设备 `~/.zcode/cli/db/db.sqlite` 与 `~/.zcode/cli/log/` JSONL，cursor 用 `agent --resume <id>` / `cursor-agent`） |
+| `session` | 原生 Agent 会话 ID、所在设备与按目标给出的查看指引（codex 用 `codex resume <id>`，opencode 用 `opencode export <id>`，claude-code 用 `claude --resume <id>`，antigravity 的会话存于执行设备 `~/.gemini/antigravity-cli/conversations/`，zcode 用 `node <zcode.cjs> --resume <id>` 且会话数据在执行设备 `~/.zcode/cli/db/db.sqlite` 与 `~/.zcode/cli/log/` JSONL，Grok Build 用 `grok --resume <id>` 或 `cursor-agent --resume <id>`） |
 | `plan_adjustments` | 方案校准记录（Agent 对照最新源码的调整说明；`no_change` 标记无需改码） |
 | `validation` | Agent 上报的自测结论（`source: agent`、`status: passed`、`summary`） |
 | `preflight_commits` | preflight 阶段由 Agent 自动提交既有未提交改动的 `repo` / `parent` → `head` 记录 |
@@ -547,7 +547,7 @@ snow-agent agent sessions delete s-9a1b2c3d4e5f6071
 - 模型可用的能力工具（与文件工具同一信封契约，失败返回 `{ok: false, error: {code, message, next_steps}}`）：
   - `Skill`：无参调用列出当前生效 skill（含 skipped 诊断）；传 `name` 加载该 skill 的完整 `SKILL.md` 正文并列出配套文件；再传 `file` 读取目录内的配套文件。配套文件路径限定为 skill 目录内的相对路径，symlink 按常规语义跟随读取。
   - `SkillCreate`：`name` + `target`（`project`/`global`）+ `content`（完整 SKILL.md 文本）创建新 skill，缺失目录自动创建；可选 `files` 写入配套文件。仅创建、绝不覆盖已有 skill；frontmatter `name` 必须与目录名一致；创建结果携带 `discoverable` 证明可被立即发现。项目级新建路径以 `created` 计入本轮改动文件清单。
-  - `Snow`：直接执行 Snow 能力——`targets`（委派目标）、`models`（某目标的模型目录）、`daemon_status`、`submit`（提交委派方案：`task` 方案文本或 `file` 工作区相对方案文件二选一，可带 `title`/`workflow`/`provider`/`model`/`reasoning`/`fast`/`host`）、`task_list`（`view`/`limit`/`cursor`）、`task_show`/`task_cancel`/`task_pause`/`task_resume`/`task_delete`（`task_id`）。返回真实结果或任务 ID，不生成"请手动执行"式回复。
+  - `Snow`：直接执行 Snow 能力（Grok Build 的三个名字都可用于 `models` 和 `submit`）——`targets`（委派目标）、`models`（某目标的模型目录）、`daemon_status`、`submit`（提交委派方案：`task` 方案文本或 `file` 工作区相对方案文件二选一，可带 `title`/`workflow`/`provider`/`model`/`reasoning`/`fast`/`host`）、`task_list`（`view`/`limit`/`cursor`）、`task_show`/`task_cancel`/`task_pause`/`task_resume`/`task_delete`（`task_id`）。返回真实结果或任务 ID，不生成"请手动执行"式回复。
 - `agent chat` 中 `/skills` 列出生效 skill（含来源与简介）；`/skills <name>` 显式触发指定 skill（作为一条用户消息进入轮次，过程在既有轮次视图中可见）。
 
 ### 工具与轮次语义
@@ -618,7 +618,7 @@ snow-agent doctor --network --timeout 3s
 snow-agent doctor --strict --json
 ```
 
-- 默认完全离线，覆盖 7 个域：`env`（Python ≥ 3.10、git、/bin/sh、CLI 解析、配置目录权限）、`models`（models.yaml 解析与凭据存在性、目录缓存 TTL）、`search`、`daemon`（进程判活与 tasks.sqlite3 只读核对）、`hosts`（legacy SSH 告警）、`adapters`（六大委派目标探测）、`jobs`。
+- 默认按本地配置诊断，原生 Adapter 探测可访问账号服务，覆盖 7 个域：`env`（Python ≥ 3.10、git、/bin/sh、CLI 解析、配置目录权限）、`models`（models.yaml 解析与凭据存在性、目录缓存 TTL）、`search`、`daemon`（进程判活与 tasks.sqlite3 只读核对）、`hosts`（legacy SSH 告警）、`adapters`（六大委派目标探测）、`jobs`。
 - 文本输出为缩进诊断树（`[PASS]/[WARN]/[FAIL]/[SKIP] <id>: <summary>`，末尾汇总与去重 `next:` 步骤）；`--json` 输出 `{schema_version, ok, status, mode, duration_ms, summary:{pass,warn,fail,skip}, categories, next_steps}`。
 - 退出码：有 `fail`（或 `--strict` 下有 `warn`）为 1，否则 0。`--only` 逗号分隔域过滤（未知域报 `invalid_option_value`）；`--network` 增加只读探针（已配对 host 的 `targets` RPC 与模型端点 `/models`，各受 `--timeout` 约束）。
 

@@ -1,7 +1,7 @@
 """Per-task provider / model / reasoning selection for delegation targets.
 
 A selection is what the caller may pin for one delegated task. Every field is
-optional. Cursor resolves a model from the versioned delegation policy and the
+optional. Grok Build resolves a model from the versioned delegation policy and the
 execution account. ZCode accepts ``--model`` and checks it against the current
 plan, live entitlement and the same policy when the round starts; other
 targets keep their own current model. The selection is validated at
@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .delegation_targets import GROK_BUILD_NAMES
 from .errors import SnowError
 
 #: Persisted next to the task input snapshot; written only when non-empty.
@@ -25,7 +26,7 @@ SELECTION_FILENAME = "model-selection.json"
 _PROVIDER_AGENTS = frozenset({"codex", "opencode"})
 
 #: Agents whose CLI can request the fast speed tier today.
-_FAST_AGENTS = frozenset({"codex", "cursor"})
+_FAST_AGENTS = frozenset(("codex", *GROK_BUILD_NAMES))
 
 
 @dataclass(frozen=True)
@@ -140,20 +141,21 @@ def validate_for_agent(agent: str, selection: ModelSelection) -> None:
         raise SnowError(
             "model_option_unsupported",
             f"Agent {agent!r} cannot request the fast speed tier; --fast is"
-            " accepted for codex and cursor only.",
+            " accepted for Codex and Grok Build when the target offers it.",
             next_steps=("Omit --fast (it defaults to false).",),
         )
-    if agent == "cursor" and not selection.model and (selection.reasoning or selection.fast):
+    if agent in GROK_BUILD_NAMES and not selection.model and (
+        selection.reasoning or selection.fast
+    ):
         raise SnowError(
             "model_option_unsupported",
-            "Cursor spells reasoning strength and the fast tier as model-id"
-            " suffixes; --reasoning/--fast need a base --model to compose with.",
+            "Grok Build requires --model with --reasoning or --fast.",
             next_steps=(
                 "Pass --model with the base id from 'snow-agent delegate models"
-                " --agent cursor'.",
+                " --agent grok'.",
             ),
         )
-    if agent == "cursor" and selection.model:
+    if agent in GROK_BUILD_NAMES and selection.model:
         from .delegation_model_policy import reject_cursor_submission
 
         reject_cursor_submission(selection)

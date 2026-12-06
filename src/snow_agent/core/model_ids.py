@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 #: Reasoning-strength suffixes that targets bake into flat model ids
-#: (antigravity, cursor). Order matters only for display.
+#: (Antigravity, legacy Cursor). Order matters only for display.
 EFFORT_SUFFIXES = ("low", "medium", "high", "xhigh", "max", "ultra", "none")
 
 _SUFFIX_RE = re.compile(

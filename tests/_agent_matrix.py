@@ -115,6 +115,7 @@ RESUME_FLAG = {
     "antigravity": "--conversation",
     "zcode": "--resume",
     "cursor": "--resume",
+    "grok": "--resume",
 }
 SESSION_PREFIX = {"opencode": "ses_fake-", "zcode": "sess_fake-"}
 PROMPT_IN_STDIN = {"opencode", "claude-code"}  # agy/zcode/cursor carry the prompt in argv
@@ -206,7 +207,7 @@ def assert_round_argv(
             else:
                 assert flags[5] == "--attach" and os.path.isabs(flags[6])
             assert flags[7] == "--prompt" and flags[8] and len(flags) == 9
-    elif agent == "cursor":
+    elif agent in ("cursor", "grok"):
         # cursor-agent [--resume <id>] --print --output-format stream-json
         # --force --trust --model <id> --workspace <cwd> --add-dir <task_dir> <prompt>
         expected = []
@@ -218,8 +219,10 @@ def assert_round_argv(
             "stream-json",
             "--force",
             "--trust",
-            "--model",
         ]
+        if agent == "grok":
+            expected.append("--always-approve")
+        expected.append("--model")
         assert rest[: len(expected)] == expected
         assert rest[len(expected)]  # policy-selected model id
         expected.append(rest[len(expected)])
@@ -229,6 +232,10 @@ def assert_round_argv(
         assert os.path.isabs(workspace)
         if cwd is not None:
             assert workspace == str(cwd)
+        if agent == "grok" and resumed:
+            assert len(rest) == len(expected) + 2
+            assert rest[-1]
+            return
         assert rest[len(expected) + 1] == "--add-dir"
         assert os.path.isabs(rest[len(expected) + 2])
         assert rest[len(expected) + 3]  # positional prompt
@@ -463,7 +470,7 @@ def report_after_round_with_live_child_blocks(
 
 
 def agent_exit_one_blocks_with_stderr_tail(
-    harness: JsonlAgentHarness, tmp_path: Path
+    harness: JsonlAgentHarness, tmp_path: Path, *, stderr_message: str = "scripted failure"
 ) -> None:
     """Exit 1 is a failed execution: budget retries, then paused."""
     repo = make_repo(tmp_path / "repo")
@@ -472,7 +479,7 @@ def agent_exit_one_blocks_with_stderr_tail(
     final = harness.wait_for(task_id, "paused", timeout_s=120)
     assert final["error"]["code"] == "agent_failed"
     assert final["error"]["details"]["exit_code"] == 1
-    assert "scripted failure" in final["error"]["details"]["stderr_tail"]
+    assert stderr_message in final["error"]["details"]["stderr_tail"]
     # every round ended before announcing a session
     assert final["session"] is None
     attempts = harness.store().attempts_for(task_id, "implement")

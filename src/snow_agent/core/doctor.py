@@ -1,9 +1,9 @@
 """Structured health diagnostics across seven offline-first domains.
 
 ``run_doctor`` renders a check tree (env / models / search / daemon /
-hosts / adapters / jobs). The default run is fully offline: no request
-leaves the machine and nothing is created or modified (SQLite stores are
-only ever opened read-only through a ``mode=ro`` URI). ``--network`` adds
+hosts / adapters / jobs). SQLite stores are opened read-only through a
+``mode=ro`` URI. Native adapter probes may use their account services.
+``--network`` adds Snow's own
 concurrent, timeout-bounded, read-only probes: paired hosts answer one
 ``targets`` RPC call and each deduplicated model endpoint receives one
 ``GET /models``. Every check returns ``pass`` / ``warn`` / ``fail`` /
@@ -28,6 +28,7 @@ from typing import Any
 
 from .agent_adapters import adapter_registry, probe_target
 from .config import ConfigStore, is_dev_runtime, resolve_config_dir
+from .delegation_targets import GROK_BUILD_LABEL, GROK_BUILD_NAMES
 from .errors import SnowError
 from .util import parse_duration, process_alive
 
@@ -920,9 +921,10 @@ def _probe_host(remote_call: Callable[..., Any], name: str, timeout_s: float) ->
 
 def _check_adapters(timeout_s: float) -> list[dict[str, Any]]:
     """Adapter availability probes, concurrent and timeout-bounded."""
-    agents = sorted(adapter_registry())
+    registry = adapter_registry()
 
     def probe(agent: str) -> dict[str, Any]:
+        product = GROK_BUILD_LABEL if agent in GROK_BUILD_NAMES else f"{agent} CLI"
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(probe_target, agent)
             try:
@@ -930,16 +932,21 @@ def _check_adapters(timeout_s: float) -> list[dict[str, Any]]:
             except concurrent.futures.TimeoutError as err:
                 raise SnowError(
                     "adapter_probe_timeout",
-                    f"The {agent} probe exceeded {timeout_s:g}s.",
-                    next_steps=(f"Check the '{agent}' CLI installation on this device.",),
+                    f"The {product} probe exceeded {timeout_s:g}s.",
+                    next_steps=(f"Check the {product} installation on this device.",),
                 ) from err
             return result.to_dict()
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=_POOL_SIZE) as pool:
-        futures = {pool.submit(probe, agent): agent for agent in agents}
+        futures = {}
+        for agent, module in sorted(registry.items()):
+            if module not in futures:
+                futures[module] = pool.submit(probe, agent)
         checks: list[dict[str, Any]] = []
-        for future, agent in futures.items():
+        for agent, module in sorted(registry.items()):
+            future = futures[module]
             check_id = f"adapters.{agent}"
+            product = GROK_BUILD_LABEL if agent in GROK_BUILD_NAMES else f"{agent} CLI"
             try:
                 payload = future.result()
             except SnowError as err:
@@ -969,7 +976,7 @@ def _check_adapters(timeout_s: float) -> list[dict[str, Any]]:
                         check_id,
                         f"Adapter {agent}",
                         "pass",
-                        f"{agent} CLI available on this device.",
+                        f"{product} available on this device.",
                     )
                 )
             else:
@@ -981,7 +988,7 @@ def _check_adapters(timeout_s: float) -> list[dict[str, Any]]:
                         "warn",
                         f"{agent}: {reason}",
                         next_steps=(
-                            f"Install the {agent} CLI to delegate to it;"
+                            f"Check the {product} installation and credentials;"
                             " other targets stay usable.",
                         ),
                     )
@@ -996,7 +1003,7 @@ def _check_adapters(timeout_s: float) -> list[dict[str, Any]]:
                 "No delegation target CLI is installed on this device.",
                 next_steps=(
                     "Install at least one supported coding agent CLI"
-                    " (codex, opencode, claude-code, antigravity, zcode, cursor).",
+                    " (Codex, OpenCode, Claude Code, Antigravity, ZCode or Grok Build).",
                 ),
             )
         )

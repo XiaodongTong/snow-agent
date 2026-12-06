@@ -18,7 +18,7 @@ from .errors import SnowError
 POLICY_PATH = Path(__file__).with_name("delegation_model_policy.json")
 
 _CURSOR_NEXT = (
-    "Run 'snow-agent delegate models --agent cursor' and use an allowed standard id.",
+    "Run 'snow-agent delegate models --agent grok' and use an allowed standard id.",
     "Fast is launched only when this task explicitly requests a model whose"
     " policy allows it and the account catalog lists that id.",
 )
@@ -189,12 +189,14 @@ def _reject(
     )
 
 
-def structural_cursor(composed: str, policy: dict[str, Any] | None = None) -> PolicyDecision:
+def structural_cursor(
+    composed: str, policy: dict[str, Any] | None = None, *, request_fast: bool = False
+) -> PolicyDecision:
     """Policy check that does not need the account catalog."""
     rules = policy or load_policy()
     ident = identify_cursor(composed, rules)
     approved = [rule["id"] for rule in _ranked_standard(rules)]
-    fast = bool(ident["fast"])
+    fast = request_fast or bool(ident["fast"])
     if ident["dynamic"]:
         return _reject(
             f"{composed} is dynamic routing and is not a delegation candidate.",
@@ -234,13 +236,12 @@ def structural_cursor(composed: str, policy: dict[str, Any] | None = None) -> Po
 
 
 def reject_cursor_submission(selection: Any) -> None:
-    """Reject a forbidden explicit Cursor request before a task is stored."""
+    """Reject a forbidden explicit Grok Build model before a task is stored."""
     if not getattr(selection, "model", None):
         return
-    composed = compose_cursor_model_id(
-        selection.model, selection.reasoning, bool(selection.fast)
-    )
-    decision = structural_cursor(composed)
+    # Effort is separate in Grok Build. The legacy adapter composes and
+    # checks its final id against the account catalog at launch.
+    decision = structural_cursor(selection.model, request_fast=selection.fast)
     if not decision.ok:
         raise decision.as_error()
 
@@ -305,7 +306,7 @@ def decide_cursor_auto(
         if picked:
             return PolicyDecision(True, model=picked)
     return _reject(
-        "No compliant Cursor standard model is available on this account.",
+        "No compliant Grok Build standard model is available on this account.",
         alternatives,
         code="model_policy_rejected",
     )

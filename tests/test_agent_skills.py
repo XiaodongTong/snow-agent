@@ -475,6 +475,17 @@ def test_snow_operations_map_to_services(catalog_env, snow_services) -> None:
     assert kwargs["fast"] is True and kwargs["workflow"] is None
 
 
+@pytest.mark.parametrize("agent", ["cursor", "grok", "grok-build"])
+def test_snow_tool_forwards_grok_target_names(catalog_env, snow_services, agent):
+    tools = _toolset(catalog_env)
+    result = tools.execute("Snow", {"operation": "models", "agent": agent})
+    assert result["ok"]
+    assert snow_services["delegate_models"][-1][0] == (agent,)
+    result = tools.execute("Snow", {"operation": "submit", "agent": agent, "task": "Plan"})
+    assert result["ok"]
+    assert snow_services["submit_delegation"][-1][1]["agent"] == agent
+
+
 def test_snow_task_list_passes_view_and_limit(catalog_env, snow_services) -> None:
     tools = _toolset(catalog_env)
     result = tools.execute("Snow", {"operation": "task_list", "view": "history", "limit": 5})

@@ -11,11 +11,12 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from queue import Queue
 from typing import Any
 
+from .delegation_targets import GROK_BUILD_NAMES
 from .errors import SnowError
 from .model_selection import ModelSelection
 
@@ -133,7 +134,7 @@ _ADAPTER_MODULES = {
     "claude-code": "claude_code",
     "antigravity": "antigravity",
     "zcode": "zcode",
-    "cursor": "cursor",
+    **dict.fromkeys(GROK_BUILD_NAMES, "cursor"),
 }
 
 
@@ -144,8 +145,8 @@ def _adapter_module(agent: str):
 
 
 def adapter_registry() -> dict[str, str]:
-    """Delivered and accepted adapter names."""
-    return dict.fromkeys(_ADAPTER_MODULES)
+    """Map every accepted target name to its delivered adapter module."""
+    return dict(_ADAPTER_MODULES)
 
 
 def validate_agent_name(agent: str) -> None:
@@ -169,7 +170,7 @@ def probe_target(agent: str) -> ProbeResult:
             checks=[],
             unavailable_reason=f"no adapter for {agent!r} is delivered in this build",
         )
-    return _adapter_module(agent).probe()
+    return replace(_adapter_module(agent).probe(), agent=agent)
 
 
 def catalog_for(agent: str) -> dict[str, Any]:
@@ -179,7 +180,7 @@ def catalog_for(agent: str) -> dict[str, Any]:
     ``SnowError`` when the native catalog cannot be read.
     """
     validate_agent_name(agent)
-    return _adapter_module(agent).catalog()
+    return {**_adapter_module(agent).catalog(), "agent": agent}
 
 
 def adapter_for(agent: str):
@@ -242,13 +243,12 @@ def native_viewer(agent: str, session_id: str) -> tuple[str, str]:
             " ~/.zcode/cli/db/db.sqlite and the ~/.zcode/cli/log/ JSONL files on"
             " the execution device.",
         )
-    if agent == "cursor":
+    if agent in GROK_BUILD_NAMES:
         return (
-            f"agent --resume {session_id}",
-            "On the execution device run 'agent --resume <session-id>' (or"
-            " cursor-agent) to inspect the native conversation; pause/block this"
-            " task before taking it over. Prefer the cursor-agent binary or"
-            " SNOW_CURSOR_AGENT_PATH when PATH has other programs named agent.",
+            f"grok --resume {session_id}",
+            "On the execution device run 'grok --resume <session-id>' or"
+            " 'cursor-agent --resume <session-id>' to inspect the native"
+            " conversation; pause/block this task before taking it over.",
         )
     return ("", "No native viewer is known for this agent.")
 

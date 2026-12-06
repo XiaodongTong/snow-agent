@@ -15,20 +15,21 @@ from pathlib import Path
 from typing import Any
 
 from .agent_adapters import adapter_registry, validate_agent_name
+from .delegation_targets import GROK_BUILD_NAMES
 from .errors import SnowError
 
 SKILL_NAME = "snow"
 
 # Canonical user-global skill roots per delivered delegation agent.
 # Paths are relative to the user's home directory so tests can redirect HOME.
-# Codex and Cursor share ~/.agents/skills (Cursor's user-level skill root).
+# Grok Build scans ~/.agents/skills alongside its own user-level skill root.
 _AGENT_SKILL_RELATIVE: dict[str, tuple[str, ...]] = {
     "claude-code": (".claude", "skills"),
     "codex": (".agents", "skills"),
     "opencode": (".config", "opencode", "skills"),
     "antigravity": (".gemini", "config", "skills"),
     "zcode": (".zcode", "skills"),
-    "cursor": (".agents", "skills"),
+    **dict.fromkeys(GROK_BUILD_NAMES, (".agents", "skills")),
 }
 
 # Prose labels for the Skill description; ids remain the CLI ``--agent`` values.
@@ -38,7 +39,7 @@ _AGENT_PROSE_NAMES: dict[str, str] = {
     "claude-code": "Claude Code",
     "antigravity": "Antigravity",
     "zcode": "ZCode",
-    "cursor": "Cursor",
+    **dict.fromkeys(GROK_BUILD_NAMES, "Grok Build"),
 }
 
 _TEMPLATE_PATH = Path(__file__).resolve().parent.parent / "skills" / "snow" / "SKILL.md"
@@ -112,7 +113,7 @@ def install_snow_skill(
     """Write the thin snow Skill into each selected agent's skill directory.
 
     ``agents`` ``None`` or empty installs to every delivered target. Agents
-    that share a path (Codex and Cursor) are each reported, but that file is
+    that share a path (Codex and the Grok Build aliases) are each reported, but that file is
     created and written once. ``created`` / ``updated`` is decided from whether
     the file existed before this call and applied to every result for that
     path. ``shared_with`` lists the other supported agents on the same path.
@@ -174,7 +175,7 @@ def _agent_bullets(agents: list[str]) -> str:
 
 
 def _agent_prose(agents: list[str]) -> str:
-    names = [_AGENT_PROSE_NAMES.get(agent, agent) for agent in agents]
+    names = list(dict.fromkeys(_AGENT_PROSE_NAMES.get(agent, agent) for agent in agents))
     if not names:
         return "another coding agent"
     if len(names) == 1:

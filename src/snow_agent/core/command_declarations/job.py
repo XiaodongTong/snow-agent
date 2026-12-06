@@ -70,7 +70,11 @@ JOB_ADD = _leaf(
             "Task template for agent/delegate actions ({{collector_stdout}} supported).",
         ),
         _value("--action-cwd", "PATH", "Workspace for agent/delegate actions."),
-        _value("--action-agent", "AGENT", "Delegation target for delegate actions, e.g. codex."),
+        _value(
+            "--action-agent",
+            "AGENT",
+            "Target for delegate actions. Grok Build accepts cursor, grok or grok-build.",
+        ),
         _value("--action-host", "HOST", "Execution host for delegate actions (default local)."),
         _value("--overlap", "POLICY", "skip (default: one run at a time) or allow."),
         _flag("--disabled", "Create the job disabled (no next run scheduled)."),

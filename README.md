@@ -49,7 +49,7 @@
 | `opencode` | OpenCode CLI | 自动识别凭据与模型，需配置放行权限 |
 | `antigravity` | Antigravity CLI (`agy`) | 全放行模式执行，建议独立沙盒仓库 |
 | `zcode` | ZCode Desktop | 经桌面端内置 bundle 无头执行 |
-| `cursor` | Cursor Agent CLI (`cursor-agent`) | 官方 headless print 模式，需 `agent login` 登录态或 `CURSOR_API_KEY` |
+| `cursor` / `grok` / `grok-build` | Grok Build（`grok`，兼容 `cursor-agent`） | 三个名字共用一个无头委派目标，使用 `grok login` 或 `XAI_API_KEY`，兼容旧版 `CURSOR_API_KEY` |
 
 ---
 
