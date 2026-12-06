@@ -12,8 +12,10 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from rich.console import Console
 from rich.segment import Segment
 from rich.style import Style
+from textual._compositor import InlineUpdate
 from textual import events
 from textual.drivers.linux_inline_driver import LinuxInlineDriver
 from textual.geometry import Offset
@@ -34,6 +36,7 @@ from snow_agent.entrypoints.agent_tui.inline_resize import (
     FrameSnapshot,
     cursor_sub_row,
     erase_live_region_sequence,
+    render_inline_update,
     rows_above_cursor,
     trim_strip_trailing_spaces,
     wrapped_row_count,
@@ -381,19 +384,37 @@ def test_inline_resize_math_trims_trailing_spaces_and_avoids_csi_2j() -> None:
     assert rows_above_cursor(frame, 4) == 1
     assert rows_above_cursor(frame, 8) == 1
 
-    seq_with_cur = erase_live_region_sequence(
-        cur_y=12, rows_above=2, height=4, fallback_height=4
-    )
+    # Clear only the reflowed live region. A missing cursor report moves up
+    # by rows_above; it does not climb the whole terminal and wipe the banner.
+    seq_with_cur = erase_live_region_sequence(cur_y=12, rows_above=2, region_rows=4)
     assert "\x1b[2J" not in seq_with_cur
     assert "\x1b[H" not in seq_with_cur
-    assert "\x1b[2K" in seq_with_cur
+    assert seq_with_cur.count("\x1b[2K") == 4
+    assert "\x1b[2A" in seq_with_cur
+    assert "\n" not in seq_with_cur
 
-    seq_fallback = erase_live_region_sequence(
-        cur_y=None, rows_above=1, height=3, fallback_height=3
-    )
+    seq_fallback = erase_live_region_sequence(cur_y=None, rows_above=1, region_rows=3)
     assert "\x1b[2J" not in seq_fallback
     assert "\x1b[H" not in seq_fallback
-    assert "\x1b[2K" in seq_fallback
+    assert seq_fallback.count("\x1b[2K") == 3
+    assert "\x1b[1A" in seq_fallback
+    assert "\n" not in seq_fallback
+
+
+def test_inline_update_never_fills_the_last_column() -> None:
+    """A full-width row is cropped before the last column and erased with CSI K.
+
+    Occupying the last column marks the row soft-wrapped. Resize then joins it
+    with the prompt row, so the old prompt survives the repaint.
+    """
+    width = 10
+    rule = Strip([Segment("─" * width)], cell_length=width)
+    update = InlineUpdate([rule, Strip([Segment(" ❯ hi")], cell_length=5)])
+    body, lines = render_inline_update(update, Console(width=width), width=width)
+    assert lines[0] == "─" * (width - 1)
+    assert lines[1] == " ❯ hi"
+    assert "\x1b[K" in body
+    assert "─" * width not in lines[0]
 
 
 def test_inline_resize_coordinator_buffers_transcript_and_suppresses_stale_display(

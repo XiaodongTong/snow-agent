@@ -67,6 +67,15 @@ _ESC = "\x1b"
 #: row while nothing is going on.
 _IDLE_FRAME_RE = re.compile(r"(?m)^─+\n(?=[^\n]*/workspace)")
 
+
+def _live_rule(cols: int) -> str:
+    """Composer rules stop one cell short of the terminal width.
+
+    A cell in the last column marks the row soft-wrapped. Resize then joins
+    that row with the prompt, so the old prompt stays on screen.
+    """
+    return "─" * max(1, cols - 1)
+
 #: The draft cursor as the region renders it: the prompt and its padding, the
 #: draft up to the cursor, then reverse video on the cursor cell. The
 #: terminal's own cursor stays hidden, so this block is the cursor seen.
@@ -1328,7 +1337,7 @@ def test_inline_pty_resize_reflows_and_keeps_single_live_region(tmp_path: Path) 
             cli,
             vt,
             cursor,
-            lambda: any("─" * 90 == ln for ln in vt.viewport_lines())
+            lambda: any(_live_rule(90) == ln for ln in vt.viewport_lines())
             and any("/workspace" in ln for ln in vt.viewport_lines()),
         )
 
@@ -1341,7 +1350,7 @@ def test_inline_pty_resize_reflows_and_keeps_single_live_region(tmp_path: Path) 
             cursor,
             lambda: "long turn 1 line 59" in vt.full_text()
             and len(nonempty_viewport()) >= 4
-            and nonempty_viewport()[-2] == "─" * 90
+            and nonempty_viewport()[-2] == _live_rule(90)
             and "/workspace" in nonempty_viewport()[-1],
         )
 
@@ -1353,10 +1362,10 @@ def test_inline_pty_resize_reflows_and_keeps_single_live_region(tmp_path: Path) 
             cli,
             vt,
             cursor,
-            lambda: sum(1 for ln in vt.viewport_lines() if "─" * 48 in ln) == 2
+            lambda: sum(1 for ln in vt.viewport_lines() if _live_rule(48) in ln) == 2
             and len(nonempty_viewport()) >= 4
-            and nonempty_viewport()[-2] == "─" * 48
-            and nonempty_viewport()[-4] == "─" * 48
+            and nonempty_viewport()[-2] == _live_rule(48)
+            and nonempty_viewport()[-4] == _live_rule(48)
             and "❯ Message Snow" in nonempty_viewport()[-3]
             and "e2e-chat-model" in nonempty_viewport()[-1],
         )
@@ -1377,8 +1386,8 @@ def test_inline_pty_resize_reflows_and_keeps_single_live_region(tmp_path: Path) 
             vt,
             cursor,
             lambda: len(nonempty_viewport()) >= 4
-            and nonempty_viewport()[-2] == "─" * 54
-            and nonempty_viewport()[-4] == "─" * 54
+            and nonempty_viewport()[-2] == _live_rule(54)
+            and nonempty_viewport()[-4] == _live_rule(54)
             and "❯ Message Snow" in nonempty_viewport()[-3],
         )
         assert "❯ Message Snow" in vt.viewport_lines()[vt.cur_y]
@@ -1399,7 +1408,7 @@ def test_inline_pty_resize_reflows_and_keeps_single_live_region(tmp_path: Path) 
             cursor,
             lambda: "long turn 2 line 59" in vt.full_text()
             and len(nonempty_viewport()) >= 4
-            and nonempty_viewport()[-2] == "─" * 54
+            and nonempty_viewport()[-2] == _live_rule(54)
             and "❯ Message Snow" in nonempty_viewport()[-3],
         )
         full = vt.full_text()
@@ -1466,8 +1475,8 @@ def test_tmux_resize_all_directions_menus_modals_and_exit(tmp_path: Path) -> Non
             time.sleep(0.05)
         time.sleep(0.35)
         vis = _visible_lines(_tmux_capture())
-        assert vis[-2] == "─" * 70, vis[-5:]
-        assert vis[-4] == "─" * 70, vis[-5:]
+        assert vis[-2] == _live_rule(70), vis[-5:]
+        assert vis[-4] == _live_rule(70), vis[-5:]
         assert sum(1 for ln in vis if "❯ Message Snow" in ln) == 1, vis
 
         # 2) Mid-turn streaming + queued draft while resizing narrower.
@@ -1480,7 +1489,7 @@ def test_tmux_resize_all_directions_menus_modals_and_exit(tmp_path: Path) -> Non
         _tmux_wait_pane("queued follow-up")
         time.sleep(0.4)
         vis = _visible_lines(_tmux_capture())
-        assert vis[-2] == "─" * 56, vis[-5:]
+        assert vis[-2] == _live_rule(56), vis[-5:]
         assert sum(1 for ln in vis if "❯ Message Snow" in ln) == 1, vis
 
         # 3) Slash menu /mo open across narrow -> wide resize, then Escape.
@@ -1490,7 +1499,7 @@ def test_tmux_resize_all_directions_menus_modals_and_exit(tmp_path: Path) -> Non
         time.sleep(0.3)
         vis = _visible_lines(_tmux_capture())
         assert "❯ /mo" in "\n".join(vis)
-        assert vis[-2] == "─" * 48, vis[-5:]
+        assert vis[-2] == _live_rule(48), vis[-5:]
         _tmux_key("BSpace", pause=0.1)
         _tmux_key("BSpace", pause=0.1)
         _tmux_key("BSpace", pause=0.1)
@@ -1510,7 +1519,7 @@ def test_tmux_resize_all_directions_menus_modals_and_exit(tmp_path: Path) -> Non
         _tmux_key("Enter", pause=0.5)
         _tmux_wait_pane("kept on disk.")
         vis = _visible_lines(_tmux_capture())
-        assert vis[-2] == "─" * 86, vis[-5:]
+        assert vis[-2] == _live_rule(86), vis[-5:]
         assert sum(1 for ln in vis if "❯ Message Snow" in ln) == 1, vis
 
         _tmux_type("/exit", pause=0.2)

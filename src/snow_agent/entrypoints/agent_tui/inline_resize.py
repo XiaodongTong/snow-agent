@@ -60,18 +60,32 @@ def trim_strip_trailing_spaces(strip: Strip) -> tuple[Strip, bool]:
 
 
 def render_inline_update(
-    renderable: InlineUpdate, console: Console
+    renderable: InlineUpdate, console: Console, *, width: int | None = None
 ) -> tuple[str, tuple[str, ...]]:
-    """Render an ``InlineUpdate`` without trailing padding spaces and return plain lines."""
+    """Render an ``InlineUpdate`` and return ``(sequence, plain lines)``.
+
+    Trailing default-background spaces are cropped. Any row that would still
+    occupy the terminal's last column is cropped to ``width - 1`` and finished
+    with ``CSI K``. A cell in the last column marks the row as soft-wrapped;
+    on a later resize the terminal joins that row with the next one, so the
+    cursor is no longer the logical line the live region was counted in and
+    the repaint leaves the previous prompt on screen.
+    """
+    columns = width if width is not None and width > 0 else int(console.width or 0)
     strips = renderable.strips
     sequences: list[str] = []
     plain_lines: list[str] = []
     append = sequences.append
     for last, strip in loop_last(strips):
         trimmed, was_trimmed = trim_strip_trailing_spaces(strip)
+        if columns > 1 and trimmed.cell_length >= columns:
+            trimmed = trimmed.crop(0, columns - 1)
+            was_trimmed = True
         plain_lines.append(trimmed.text)
         rendered = trimmed.render(console)
-        if was_trimmed:
+        # Always erase the remainder of the row. A full-width rule otherwise
+        # sits in the last column and the next resize reflows it into the prompt.
+        if was_trimmed or trimmed.cell_length < columns:
             append(f"{rendered}\x1b[0m\x1b[K" if rendered else "\x1b[0m\x1b[K")
         else:
             append(rendered)
@@ -143,28 +157,35 @@ def rows_above_cursor(frame: FrameSnapshot | None, width: int) -> int:
     return total + cursor_sub_row(frame.lines[py], frame.cursor.x, width)
 
 
-def erase_live_region_sequence(
-    *, cur_y: int | None, rows_above: int, height: int, fallback_height: int
-) -> str:
-    """Erase the old live region in-place with ``CSI 2K`` and park at its top-left.
+def live_region_rows(frame: FrameSnapshot | None, width: int) -> int:
+    """Physical rows the last live region occupies after wrapping at ``width``."""
+    if frame is None or not frame.lines:
+        return 1
+    return max(1, sum(wrapped_row_count(line, width) for line in frame.lines))
 
-    Never emits ``CSI 2J`` (which pushes the live region into tmux scrollback)
-    and never emits ``CSI H`` or ``\\n``. When ``cur_y`` is unknown (a silent
-    terminal or bare PTY), moves up to row 0 and clears all ``height`` rows.
+
+def erase_live_region_sequence(
+    *, cur_y: int | None, rows_above: int, region_rows: int
+) -> str:
+    """Erase only the live region with ``CSI 2K`` and park at its top-left.
+
+    Never emits ``CSI 2J`` (which pushes the live region into tmux scrollback),
+    ``CSI H``, or ``\\n`` (a line feed on the last row scrolls the banner into
+    scrollback). The clear spans the reflowed live region only — not the
+    terminal height. Clearing down to the bottom of the viewport, or climbing
+    to row 0 when the cursor report is missing, erases the banner that sits
+    above the region and repaints the prompt at the top of the screen.
+    When ``cur_y`` is unknown, move up by ``rows_above`` from the cursor,
+    which is still on the input row.
     """
-    rows = max(1, height)
+    rows = max(1, region_rows)
     if cur_y is not None:
-        clamped_y = max(0, min(cur_y, rows - 1))
-        move_up = min(clamped_y, max(0, rows_above))
-        start_row = clamped_y - move_up
-        rows_to_clear = rows - start_row
-        prefix = "\r" + (f"\x1b[{move_up}A" if move_up > 0 else "")
+        move_up = min(max(0, cur_y), max(0, rows_above))
     else:
-        up = max(rows, fallback_height, 1)
-        rows_to_clear = rows
-        prefix = f"\x1b[{up}A\r"
-    body = "\x1b[2K" + ("\x1b[B\x1b[2K" * (rows_to_clear - 1) if rows_to_clear > 1 else "")
-    back = f"\x1b[{rows_to_clear - 1}A\r" if rows_to_clear > 1 else "\r"
+        move_up = max(0, rows_above)
+    prefix = "\r" + (f"\x1b[{move_up}A" if move_up > 0 else "")
+    body = "\x1b[2K" + ("\x1b[B\x1b[2K" * (rows - 1) if rows > 1 else "")
+    back = f"\x1b[{rows - 1}A\r" if rows > 1 else "\r"
     return prefix + body + back
 
 
@@ -225,7 +246,6 @@ class InlineResizeCoordinator:
         self._last_rendered: tuple[str, Offset] | None = None
         self._last_height = 0
         self._pending_transcript: list[str] = []
-        self._deaf = False
         self._task: asyncio.Task[None] | None = None
 
     def begin_pending(self) -> int:
@@ -261,27 +281,24 @@ class InlineResizeCoordinator:
                 width = max(1, width)
                 height = max(1, height)
                 cur_y: int | None = None
-                if not self._deaf and hasattr(driver, "query_cursor_row"):
+                if hasattr(driver, "query_cursor_row"):
                     query_col = min(_RESIZE_QUERY_COLUMN, max(0, width - 1))
                     cur_y = await driver.query_cursor_row(
                         query_col, timeout=_CURSOR_QUERY_TIMEOUT
                     )
                     if gen != self._generation or app._closed or not app._running:
                         return
-                    if cur_y is None:
-                        self._deaf = True
                 new_w, new_h = driver._get_terminal_size()
                 if (max(1, new_w), max(1, new_h)) != (width, height):
                     continue
                 break
 
             rows_above = rows_above_cursor(self._last_frame, width)
-            fallback_h = self._last_height or app.size.height
+            region_rows = live_region_rows(self._last_frame, width)
             erase_seq = erase_live_region_sequence(
                 cur_y=cur_y,
                 rows_above=rows_above,
-                height=height,
-                fallback_height=fallback_h,
+                region_rows=region_rows,
             )
             driver.write(erase_seq)
             driver.flush()
@@ -389,7 +406,9 @@ class InlineResizeCoordinator:
         console = app.console
         sync_app_cursor(app)
         cursor_position = app.screen.outer_size.clamp_offset(app.cursor_position)
-        rendered_body, plain_lines = render_inline_update(renderable, console)
+        rendered_body, plain_lines = render_inline_update(
+            renderable, console, width=app.size.width
+        )
         if (
             self._last_rendered is not None
             and self._last_rendered == (rendered_body, cursor_position)
