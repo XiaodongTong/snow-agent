@@ -13,6 +13,7 @@ from textual.containers import Vertical
 from textual.widgets import Button, Input, OptionList, Select, Static
 
 from ...core.errors import SnowError
+from .brand import render_setup_header
 from .exit_keys import _EXIT_CONFIRM_TEXT, _EXIT_WINDOW_SECONDS
 from .inline_card import PickerList, PickerOption
 
@@ -109,11 +110,34 @@ class ProviderSetupFlow(Vertical):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="setup"):
-            yield Static(self._title, classes="wizard-title", markup=False)
+            yield Static(
+                self._title,
+                id="setup-title",
+                classes="wizard-title" if self._in_chat else "wizard-title wizard-brand",
+                markup=False,
+            )
             yield Vertical(id="setup-body")
             yield Static("", id="cred-status", classes="status", markup=False)
             yield Static("", id="setup-key-hints", classes="hint", markup=False)
             yield Static("", id="setup-exit-status", markup=False)
+
+    def _refresh_setup_header(self) -> None:
+        if self._in_chat:
+            return
+        from ... import __version__
+
+        try:
+            width = max(1, int(self.app.size.width) - 4)
+            height = int(self.app.size.height)
+            widget = self.query_one("#setup-title", Static)
+        except Exception:  # noqa: BLE001 - before mount
+            return
+        widget.update(
+            render_setup_header(
+                self._title, f"snow-agent {__version__}", width=width, height=height
+            )
+        )
+        widget.set_class(height >= 24 and width >= 44, "wizard-brand")
 
     @property
     def can_go_back(self) -> bool:
@@ -139,6 +163,7 @@ class ProviderSetupFlow(Vertical):
         self._discard_drafts()
 
     def on_mount(self) -> None:
+        self._refresh_setup_header()
         self.refresh_bindings()
         # markup=False: status lines carry error codes in [brackets] that
         # Rich markup would otherwise swallow as style tags.
@@ -151,6 +176,9 @@ class ProviderSetupFlow(Vertical):
             )
         )
         self._load_catalog()
+
+    def on_resize(self) -> None:
+        self._refresh_setup_header()
 
     @property
     def _body(self) -> Vertical:

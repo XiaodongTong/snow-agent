@@ -194,15 +194,15 @@ def banner_count(app: Any) -> int:
     """How many times the banner printed: once per first screen."""
     from snow_agent import __version__
 
-    title = f"snow-agent {__version__} "
-    return sum(line.startswith(title) for line in transcript_lines(app))
+    title = f"snow-agent {__version__}"
+    return sum(title in line for line in transcript_lines(app))
 
 
 def last_screen(app: Any) -> str:
     """The transcript from the last banner on: the current first screen."""
     from snow_agent import __version__
 
-    return transcript(app).rsplit(f"snow-agent {__version__} ", 1)[-1]
+    return transcript(app).rsplit(f"snow-agent {__version__}", 1)[-1]
 
 
 

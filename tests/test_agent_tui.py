@@ -50,10 +50,12 @@ def test_app_builds_inline_with_banner_status_and_workspace(tmp_path: Path) -> N
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
             lines = transcript_lines(app)
-            assert lines[0].startswith(f"snow-agent {snow_agent_version} ─")
-            assert lines[1].strip() == "gpt-6-luna"  # no reasoning options: no intensity
-            assert len(lines) == 2, lines  # the banner names no command or help entry
-            assert str(app.workspace_path) not in transcript(app)
+            assert len(lines) == 6, lines  # 6-row Nordic Starflake banner, no hint entry
+            assert any(ch in lines[0] for ch in ("▀", "▄", "█"))
+            assert lines[1].endswith(f"snow-agent {snow_agent_version}")
+            assert lines[2].endswith("gpt-6-luna")  # no reasoning options: no intensity
+            assert lines[3].endswith("/ws")
+            assert "/ commands" not in transcript(app) and "? help" not in transcript(app)
             assert app.workspace_path == app._tools.root
             assert app.turn_running is False
             assert app.session is sessions[first.id]

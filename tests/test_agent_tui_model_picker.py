@@ -243,8 +243,9 @@ def test_model_picker_confirms_thinking_and_switch(tmp_path: Path) -> None:
             assert app.session is shared  # protocol-neutral history kept
             assert banner_count(app) == 2
             reprinted = [line.strip() for line in last_screen(app).splitlines() if line.strip()]
-            assert reprinted[1] == "glm-4.7 · high"
-            assert reprinted[2] == "Switched to zhipu/glm-4.7 (thinking: high)."  # the banner has no hint row
+            assert reprinted[0].endswith("glm-4.7 · high")
+            assert reprinted[-1] == "Switched to zhipu/glm-4.7 (thinking: high)."
+            assert len(reprinted) == 5  # remaining 4 snowflake rows + switch note (no hint row)
             assert app.query_one("#input", TextArea).has_focus
 
     asyncio.run(scenario())
@@ -394,7 +395,7 @@ def test_model_with_intensities_starts_on_its_default_level(tmp_path: Path) -> N
             await pilot.pause()
             assert built and built[0].effort == "medium"  # the first session runs on it
             assert app.current_thinking.effort == "medium"
-            assert transcript_lines(app)[1].strip() == "glm-4.7 · medium"
+            assert transcript_lines(app)[2].endswith("glm-4.7 · medium")
             status_model = str(app.query_one("#status-model", Static).content)
             assert status_model.startswith("glm-4.7 · medium")
             assert "zhipu" not in status_model.lower()
@@ -529,7 +530,7 @@ def test_thinking_only_change_reprints_banner_and_preserves_prior_turns(
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
-            assert [line.strip() for line in transcript_lines(app)][1] == "glm-4.7 · low"
+            assert transcript_lines(app)[2].endswith("glm-4.7 · low")
             box = app.query_one("#input", TextArea)
             box.focus()
             await type_text(pilot, "hello")
@@ -550,8 +551,9 @@ def test_thinking_only_change_reprints_banner_and_preserves_prior_turns(
 
             assert banner_count(app) == 2
             reprinted = [line.strip() for line in last_screen(app).splitlines() if line.strip()]
-            assert reprinted[1] == "glm-4.7 · high"
-            assert reprinted[2] == "Switched to zhipu/glm-4.7 (thinking: high)."  # the banner has no hint row
+            assert reprinted[0].endswith("glm-4.7 · high")
+            assert reprinted[-1] == "Switched to zhipu/glm-4.7 (thinking: high)."
+            assert len(reprinted) == 5  # remaining 4 snowflake rows + switch note (no hint row)
             status_model = str(app.query_one("#status-model", Static).content)
             assert status_model.startswith("glm-4.7 · high")
             # Earlier turn remains in transcript before the reprinted banner.
@@ -587,7 +589,7 @@ def test_failed_or_noop_model_switch_keeps_existing_banner_and_model(
             await pilot.pause()
             assert banner_count(app) == 1
             assert app.current_entry.id == first.id
-            assert [line.strip() for line in transcript_lines(app)][1] == "gpt-6-luna"
+            assert transcript_lines(app)[2].endswith("gpt-6-luna")
             assert str(app.query_one("#status-model", Static).content).startswith("gpt-6-luna")
             assert any(
                 "Switch to zhipu/glm-4.7 failed (switch_broken); keeping gpt-6-luna." in line

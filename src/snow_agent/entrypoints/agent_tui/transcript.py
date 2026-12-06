@@ -40,6 +40,7 @@ from ...core.agent_loop import (
     TurnFinished,
     UsageUpdated,
 )
+from .brand import render_banner_rows
 from .markdown_render import SnowMarkdown, format_code_lines, highlight_code_lines
 from .palette import MARKDOWN_THEME, TranscriptPalette
 from .presentation import heading
@@ -159,20 +160,24 @@ class TranscriptWriter:
 
     # ---- public API ----------------------------------------------------------
 
-    def banner(self, title: str, model: str) -> None:
-        """Print the product title and the model information."""
-        width = max(1, self.width)
-        indent = min(2, width - 1)
-        accent = self._style("user_prefix")
-        header = []
-        for line in self._wrap(title, width):
-            row = Text(line, style=accent or "")
-            remaining = width - row.cell_len - 1
-            if remaining > 0:
-                row.append(" " + "─" * min(16, remaining), style=self._style("divider") or "")
-            header.append((row, ""))
-        details = [(row, "banner") for row in self._hang(model, indent, " " * indent)]
-        self._block("banner", [*header, *details])
+    def banner(
+        self,
+        title: str,
+        model: str,
+        *,
+        workspace: str = "",
+        branch: str = "",
+    ) -> None:
+        """Print the branded snowflake banner with version, model and workspace."""
+        rows = render_banner_rows(
+            title,
+            model,
+            width=max(1, self.width),
+            workspace=workspace,
+            branch=branch,
+            styled=self._palette is not None,
+        )
+        self._block("banner", [(row, "") for row in rows])
 
     def reset_screen(self) -> None:
         """The transcript starts over: the next block opens a new first screen."""

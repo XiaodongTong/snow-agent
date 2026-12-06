@@ -12,6 +12,7 @@ from textual.binding import Binding
 from textual.screen import ModalScreen
 
 from .inline_card import CARD_CSS
+from .palette import SNOW_INLINE_THEME_NAME, build_textual_inline_theme
 from .provider_setup import (
     ProviderSetupFlow,
     _default_catalog_loader,
@@ -40,6 +41,9 @@ def _setup_flow_css(host: str) -> str:
     }}
     .wizard-title {{
         color: $text-muted;
+    }}
+    .wizard-brand {{
+        margin-bottom: 1;
     }}
     .stage-title {{
         color: $accent;
@@ -107,6 +111,8 @@ class ProviderSetupApp(App[None]):
         saver: Callable[..., Any] = _default_provider_saver,
     ) -> None:
         super().__init__()
+        self.register_theme(build_textual_inline_theme())
+        self.theme = SNOW_INLINE_THEME_NAME
         self._flow = ProviderSetupFlow(
             config_path=config_path,
             title="Snow Agent setup",

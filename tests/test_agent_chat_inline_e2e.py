@@ -270,7 +270,7 @@ def test_inline_startup_bytes_and_clean_exit(tmp_path: Path) -> None:
         # neither the banner nor the activity row advertises commands or help
         assert "/ commands" not in plain and "? help" not in plain
         assert "e2e/" not in plain  # the banner names the model, not its provider
-        assert str(workspace.resolve()) not in plain[:frame_position]
+        assert "/workspace" in plain[:frame_position]
         assert "/workspace" in plain[frame_position:]
 
         _submit(cli, "/exit")
@@ -668,17 +668,18 @@ def test_tmux_scrollback_shares_terminal_history(tmp_path: Path) -> None:
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             visible = _tmux_capture()
-            if _visible_lines(visible)[:1] and _visible_lines(visible)[0].startswith(
-                "snow-agent "
-            ):
+            vlines = _visible_lines(visible)
+            if len(vlines) >= 2 and "snow-agent " in vlines[1]:
                 break
             time.sleep(0.2)
         lines = _visible_lines(visible)
-        assert lines[0].startswith("snow-agent "), f"the banner is not at the top:\n{visible}"
-        # the banner is the title and the model line: no command or help entry,
-        # so the kept-session note follows the model directly
-        assert lines[1].strip() == "e2e-chat-model"
-        assert lines[2].startswith("previous session "), lines[:3]
+        assert any(ch in lines[0] for ch in ("▀", "▄", "█")), f"snowflake missing at top:\n{visible}"
+        assert "snow-agent " in lines[1], f"the banner is not at the top:\n{visible}"
+        # 6-row Nordic Starflake banner with model & workspace on rows 2..3,
+        # no command or help entry, so the kept-session note follows directly.
+        assert lines[2].endswith("e2e-chat-model"), lines[:6]
+        assert lines[3].endswith("/workspace"), lines[:6]
+        assert lines[6].startswith("previous session "), lines[:7]
         assert not any("snow turn" in line for line in lines), "old turns stayed on screen"
         assert lines[-2].startswith("─") and "e2e-chat-model" in lines[-1]
 
@@ -692,11 +693,12 @@ def test_tmux_scrollback_shares_terminal_history(tmp_path: Path) -> None:
         assert sum("/workspace" in row and "e2e-chat-model" in row for row in rows) == 1, (
             "the context row reached the scrollback"
         )
-        banners = [i for i, row in enumerate(rows) if row.startswith("snow-agent ")]
+        # Each 6-row banner places "snow-agent " on row 1 (top tip is row 0).
+        banners = [i - 1 for i, row in enumerate(rows) if "snow-agent " in row]
         assert len(banners) == 2
         # the banner follows the last old reply directly: no blank rows in between
         reply_rows = [i for i, row in enumerate(rows) if "(done)" in row]
-        assert reply_rows[-1] + 1 == banners[1], rows[reply_rows[-1] : banners[1] + 1]
+        assert reply_rows[-1] + 1 == banners[1], rows[reply_rows[-1] : banners[1] + 2]
 
         # /exit returns to the shell; the prompt follows the last transcript line
         _tmux_type("/exit")
