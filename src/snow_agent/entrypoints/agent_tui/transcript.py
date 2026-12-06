@@ -160,7 +160,7 @@ class TranscriptWriter:
     # ---- public API ----------------------------------------------------------
 
     def banner(self, title: str, model: str) -> None:
-        """Print the product title, model information and entry points."""
+        """Print the product title and the model information."""
         width = max(1, self.width)
         indent = min(2, width - 1)
         accent = self._style("user_prefix")
@@ -172,8 +172,7 @@ class TranscriptWriter:
                 row.append(" " + "─" * min(16, remaining), style=self._style("divider") or "")
             header.append((row, ""))
         details = [(row, "banner") for row in self._hang(model, indent, " " * indent)]
-        hints = [(row, "note") for row in self._hang("/ commands · ? help", indent, " " * indent)]
-        self._block("banner", [*header, *details, *hints])
+        self._block("banner", [*header, *details])
 
     def reset_screen(self) -> None:
         """The transcript starts over: the next block opens a new first screen."""

@@ -105,7 +105,7 @@ def test_chat_ctrl_c_interrupts_running_command_and_exits_cleanly(
     workspace.mkdir()
     cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
     try:
-        cli.wait_for("ready")
+        cli.wait_for("/workspace")
         _press(cli, "run the command", gap=0.3)
         _press(cli, "\r", gap=0.3)
         self_pid, child_pid = _wait_pid_files(workspace)
@@ -423,7 +423,7 @@ def test_chat_steering_injects_at_boundary_and_queue_starts_next_turn(
     workspace.mkdir()
     cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
     try:
-        cli.wait_for("ready")
+        cli.wait_for("/workspace")
         _press(cli, "run the command", gap=0.3)
         _press(cli, "\r", gap=0.3)
         _wait_chat_requests(endpoints, 1)
@@ -470,7 +470,7 @@ def test_chat_queue_survives_ctrl_c_and_resumes_afterwards(tmp_path: Path) -> No
     workspace.mkdir()
     cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
     try:
-        cli.wait_for("ready")
+        cli.wait_for("/workspace")
         _press(cli, "run the command", gap=0.3)
         _press(cli, "\r", gap=0.3)
         _wait_chat_requests(endpoints, 1)

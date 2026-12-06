@@ -111,9 +111,7 @@ def run_scenario(writer: TranscriptWriter) -> None:
 def test_banner_is_one_chunk_without_leading_blank() -> None:
     writer, rec = make_writer(width=40)
     writer.banner("snow-agent 0.2.18", "gpt-6 · provider")
-    assert rec.chunks == [
-        "snow-agent 0.2.18 ────────────────\n  gpt-6 · provider\n  / commands · ? help\n"
-    ]
+    assert rec.chunks == ["snow-agent 0.2.18 ────────────────\n  gpt-6 · provider\n"]
 
 
 def test_user_block_wraps_and_indents_multiline() -> None:
@@ -155,7 +153,6 @@ def test_blank_line_policy_between_block_kinds() -> None:
     assert rec.lines == [
         "t ────────────────",
         "  model",
-        "  / commands · ? help",
         "",
         "❯ hello",
         "",

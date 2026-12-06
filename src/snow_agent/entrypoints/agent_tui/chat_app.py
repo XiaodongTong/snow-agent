@@ -259,7 +259,9 @@ class AgentTuiApp(App[None]):
         self._search_adder = search_adder
         self._search_default_setter = search_default_setter
         self._search_remover = search_remover
+        # The activity row only takes a row while it has something to say.
         self._status_widget = Static("", id="status", markup=False)
+        self._status_widget.display = False
         self._status_model_widget = Static("", id="status-model", markup=False)
         self._workspace_widget = Static("", id="workspace", markup=False)
         self._status_text = ""
@@ -501,8 +503,14 @@ class AgentTuiApp(App[None]):
         self.screen._compositor_refresh()
 
     def _page_budget(self) -> int:
-        used = 2  # status and context rows
-        for widget in (self._bg_view, self._queue_view, self._command_menu, self._composer):
+        used = 1  # the context row
+        for widget in (
+            self._bg_view,
+            self._queue_view,
+            self._command_menu,
+            self._composer,
+            self._status_widget,
+        ):
             if widget.display:
                 used += widget.region.height
         return max(0, self.size.height - used)
@@ -565,6 +573,10 @@ class AgentTuiApp(App[None]):
             self._activity_timer.stop()
             self._activity_timer = None
         self._render_status(columns)
+        shown = bool(text)
+        if self._status_widget.display != shown:
+            self._status_widget.display = shown
+            self.fit_page()
 
     def _activity_prefix(self) -> str:
         if self._active_since is None:

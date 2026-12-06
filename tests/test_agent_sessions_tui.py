@@ -806,7 +806,7 @@ def test_sessions_pty_resume_across_processes(tmp_path: Path) -> None:
     env = _chat_env(config_dir, endpoints)
     cli = PtyCli(["agent", "chat"], env=env, cwd=workspace)
     try:
-        cli.wait_for("ready")
+        cli.wait_for("/workspace")
         _press(cli, "hello persistence", _ENTER)
         _wait_chat_requests(endpoints, 1)
         _wait_reply(cli, "echo: hello persistence (done)")
@@ -823,7 +823,7 @@ def test_sessions_pty_resume_across_processes(tmp_path: Path) -> None:
 
     cli2 = PtyCli(["agent", "chat", "--continue"], env=env, cwd=workspace)
     try:
-        cli2.wait_for("ready")
+        cli2.wait_for("/workspace")
         raw = cli2.raw_output()
         screen = cli2.screen_text()
         assert f"resumed {sid}" in screen
@@ -887,7 +887,7 @@ def test_sessions_pty_in_use_refusal_and_recovery(tmp_path: Path) -> None:
 
     holder = PtyCli(["agent", "chat", "--session", sid], env=env, cwd=workspace)
     try:
-        holder.wait_for("ready")
+        holder.wait_for("/workspace")
         blocked = subprocess.run(
             [
                 sys.executable, "-m", "snow_agent", "agent", "run",

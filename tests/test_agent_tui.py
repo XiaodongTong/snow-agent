@@ -52,12 +52,13 @@ def test_app_builds_inline_with_banner_status_and_workspace(tmp_path: Path) -> N
             lines = transcript_lines(app)
             assert lines[0].startswith(f"snow-agent {snow_agent_version} ─")
             assert lines[1].strip() == "gpt-6-luna"  # no reasoning options: no intensity
-            assert lines[2].strip() == "/ commands · ? help"
+            assert len(lines) == 2, lines  # the banner names no command or help entry
             assert str(app.workspace_path) not in transcript(app)
             assert app.workspace_path == app._tools.root
             assert app.turn_running is False
             assert app.session is sessions[first.id]
-            assert str(app.query_one("#status", Static).content) == "ready · ? help"
+            status = app.query_one("#status", Static)
+            assert str(status.content) == "" and status.display is False  # idle: no activity row
             assert str(app.query_one("#status-model", Static).content) == "gpt-6-luna"
             workspace = str(app.query_one("#workspace", Static).content)
             assert workspace.startswith("…") and workspace.endswith("/ws")
@@ -1162,9 +1163,10 @@ def test_narrow_terminal_keeps_region_usable(tmp_path: Path) -> None:
             status = app.query_one("#status", Static)
             workspace_label = app.query_one("#workspace", Static)
             status_model = app.query_one("#status-model", Static)
-            # every region row is present, visible and the input is focused
+            # every region row is present, visible and the input is focused;
+            # idle takes no activity row
             assert box.region.height >= 1
-            assert status.region.height == 1
+            assert status.display is False
             assert status_model.region.height == 1
             assert workspace_label.region.height == 1
             assert box.has_focus

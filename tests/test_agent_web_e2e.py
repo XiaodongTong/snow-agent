@@ -245,7 +245,7 @@ def test_chat_search_add_keeps_the_key_out_of_the_terminal_stream(tmp_path: Path
     workspace.mkdir()
     cli = PtyCli(["agent", "chat"], env=_env(config_dir, endpoints), cwd=workspace)
     try:
-        cli.wait_for("ready")
+        cli.wait_for("/workspace")
         _press(cli, "/search add tavily", gap=0.03)
         _press(cli, "\r", gap=0.3)
         cli.wait_for("Search provider")

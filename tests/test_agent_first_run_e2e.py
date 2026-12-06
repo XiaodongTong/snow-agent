@@ -475,7 +475,6 @@ def test_first_run_wizard_saves_config_and_enters_chat(tmp_path: Path) -> None:
         # on; the workspace is in the context row.
         cli.wait_for("glm-e2e-a · low")
         assert "zhipu/" not in cli.screen_text()  # no provider in either row
-        cli.wait_for("ready · ? help")
         cli.wait_for("/workspace")
         assert "palette" not in cli.screen_text()
     finally:
@@ -675,7 +674,7 @@ def _wait_chat_requests(endpoints: LocalEndpoints, count: int, *, timeout: float
 
 
 def _wait_reply(cli: PtyCli, expected_reply: str, *, timeout: float = 30.0) -> None:
-    """Wait until the echoed reply appears on screen and status returns ready."""
+    """Wait until the echoed reply appears on screen, then let the turn settle."""
     cli.wait_for(expected_reply, timeout=timeout)
     time.sleep(0.3)
 
@@ -698,7 +697,7 @@ def test_chat_pty_sends_once_newlines_continuation_ime_and_paste(tmp_path: Path)
     workspace.mkdir()
     cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
     try:
-        cli.wait_for("ready")
+        cli.wait_for("/workspace")
         # Driver pushes Kitty flag 1 (disambiguate) rather than flag 25 (REPORT_ALL_KEYS)
         raw = cli.raw_output()
         assert b"\x1b[>1u" in raw
@@ -796,7 +795,7 @@ def test_chat_pty_ctrl_c_stops_esc_does_not_and_double_ctrl_c_exits(tmp_path: Pa
     workspace.mkdir()
     cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
     try:
-        cli.wait_for("ready")
+        cli.wait_for("/workspace")
 
         _press(cli, "hi", _ENTER)
         cli.wait_for("thinking…")

@@ -244,7 +244,7 @@ def test_model_picker_confirms_thinking_and_switch(tmp_path: Path) -> None:
             assert banner_count(app) == 2
             reprinted = [line.strip() for line in last_screen(app).splitlines() if line.strip()]
             assert reprinted[1] == "glm-4.7 · high"
-            assert reprinted[3] == "Switched to zhipu/glm-4.7 (thinking: high)."
+            assert reprinted[2] == "Switched to zhipu/glm-4.7 (thinking: high)."  # the banner has no hint row
             assert app.query_one("#input", TextArea).has_focus
 
     asyncio.run(scenario())
@@ -551,7 +551,7 @@ def test_thinking_only_change_reprints_banner_and_preserves_prior_turns(
             assert banner_count(app) == 2
             reprinted = [line.strip() for line in last_screen(app).splitlines() if line.strip()]
             assert reprinted[1] == "glm-4.7 · high"
-            assert reprinted[3] == "Switched to zhipu/glm-4.7 (thinking: high)."
+            assert reprinted[2] == "Switched to zhipu/glm-4.7 (thinking: high)."  # the banner has no hint row
             status_model = str(app.query_one("#status-model", Static).content)
             assert status_model.startswith("glm-4.7 · high")
             # Earlier turn remains in transcript before the reprinted banner.
