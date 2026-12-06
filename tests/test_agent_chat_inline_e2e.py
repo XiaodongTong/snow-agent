@@ -7,7 +7,8 @@ drives ``python -m snow_agent agent chat`` as a real process and asserts the
 raw byte stream itself - no alternate screen, no motion mouse tracking, transcript
 order for a streamed turn with a real tool call, the view switches, the
 screen reset of /clear and /new, the inline model popup, clean exit
-sequences and EOF disconnect - plus, via
+sequences and EOF disconnect, an idle chat writing nothing while the draft
+cursor stays drawn - plus, via
 a private tmux server, the user-visible scrollback contract: shell lines
 printed before the chat stay above the banner, earlier turns stay
 recoverable from scrollback after they scrolled off the visible pane, the
@@ -65,6 +66,21 @@ _ESC = "\x1b"
 #: followed directly by the context row, because the activity row takes no
 #: row while nothing is going on.
 _IDLE_FRAME_RE = re.compile(r"(?m)^─+\n(?=[^\n]*/workspace)")
+
+#: The draft cursor as the region renders it: the prompt and its padding, the
+#: draft up to the cursor, then reverse video on the cursor cell. The
+#: terminal's own cursor stays hidden, so this block is the cursor seen.
+_INPUT_CURSOR_RE = (
+    rb"\xe2\x9d\xaf(?:\x1b\[[0-9;]*m| ){1,8}%s(?:\x1b\[[0-9;]*m)*\x1b\[7;[0-9;]*m"
+)
+
+#: An idle chat must not write: every inline frame parks the terminal cursor
+#: on the region's top-left before it returns to the input row, and a terminal
+#: draws the IME composition where its cursor is. Once the raw stream held
+#: still this long it counts as settled; it must then stay byte-for-byte
+#: unchanged for this long (four blink periods of the TextArea default).
+_IDLE_SETTLE_SECONDS = 0.6
+_IDLE_WINDOW_SECONDS = 2.0
 
 _EXIT_TAIL_SEQUENCES = (
     b"\x1b[?2004l",  # bracketed paste off
@@ -250,6 +266,38 @@ def _assert_clean_exit_tail(raw: bytes) -> None:
         assert sequence in tail, f"exit tail misses {sequence!r}; got {tail!r}"
 
 
+def _settled_length(cli: PtyCli) -> int:
+    """Stream length once the raw stream held still for ``_IDLE_SETTLE_SECONDS``.
+
+    A stream that keeps changing gives up after three seconds, so it is the
+    caller's silence window - not this wait - that reports a chatty idle.
+    """
+    deadline = time.monotonic() + 3.0
+    length = len(cli.raw_output())
+    quiet_since = time.monotonic()
+    while time.monotonic() < deadline:
+        time.sleep(0.05)
+        current = len(cli.raw_output())
+        if current != length:
+            length, quiet_since = current, time.monotonic()
+        elif time.monotonic() - quiet_since >= _IDLE_SETTLE_SECONDS:
+            break
+    return length
+
+
+def _assert_idle_silence(cli: PtyCli) -> int:
+    """No bytes reach the terminal while the chat idles; returns the stream length."""
+    settled = _settled_length(cli)
+    time.sleep(_IDLE_WINDOW_SECONDS)
+    extra = cli.raw_output()[settled:]
+    assert not extra, (
+        f"the idle chat wrote {len(extra)} bytes in {_IDLE_WINDOW_SECONDS}s: every "
+        "frame carries the terminal cursor, and with it the IME composition, to "
+        f"the region's top-left; tail:\n{extra[-400:]!r}"
+    )
+    return settled
+
+
 def test_inline_startup_bytes_and_clean_exit(tmp_path: Path) -> None:
     """Startup contract of the raw stream, then a clean /exit exit tail.
 
@@ -279,6 +327,50 @@ def test_inline_startup_bytes_and_clean_exit(tmp_path: Path) -> None:
         assert "/workspace" in plain[:frame_position]
         assert "/workspace" in plain[frame_position:]
 
+        _submit(cli, "/exit")
+        exit_code = cli.wait_exit(timeout=10)
+        assert exit_code == 0, f"/exit ended with {exit_code}"
+        _assert_clean_exit_tail(cli.raw_output())
+    finally:
+        cli.close()
+        endpoints.stop()
+
+
+def test_inline_idle_stream_is_silent_and_the_cursor_stays_drawn(tmp_path: Path) -> None:
+    """An idle chat writes nothing, and the draft cursor is steady.
+
+    Every inline frame moves the terminal cursor to the region's top-left
+    before it lands back on the input row, and a terminal draws the IME
+    composition where its cursor is: a blinking draft cursor repainted the
+    region twice a second and the composition flickered up there. After the
+    first frame settles the raw stream must not grow. The cursor block is
+    drawn in the first frame, one keystroke redraws the input row with the
+    block on the new cursor cell, and the stream falls silent again.
+    """
+    endpoints = LocalEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
+    try:
+        cli.wait_for("/workspace")
+        _wait_plain_after(cli, _IDLE_FRAME_RE, 0)  # the banner names /workspace too
+        settled = _assert_idle_silence(cli)
+        first_frame = cli.raw_output()[:settled]
+        assert re.search(_INPUT_CURSOR_RE % b"", first_frame), (
+            "the first frame drew no cursor block on the first draft cell"
+        )
+
+        _press(cli, "a", gap=0.2)
+        typed = _settled_length(cli)
+        keystroke_frame = cli.raw_output()[settled:typed]
+        assert keystroke_frame, "the keystroke produced no frame"
+        assert re.search(_INPUT_CURSOR_RE % b"a", keystroke_frame), (
+            f"the input row after 'a' drew no cursor block behind it:\n{keystroke_frame!r}"
+        )
+        _assert_idle_silence(cli)  # a draft does not bring the blink back
+
+        _press(cli, "\x7f", gap=0.2)  # backspace clears the draft
         _submit(cli, "/exit")
         exit_code = cli.wait_exit(timeout=10)
         assert exit_code == 0, f"/exit ended with {exit_code}"
