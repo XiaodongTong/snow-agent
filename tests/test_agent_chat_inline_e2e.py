@@ -18,16 +18,22 @@ once and whole before the banner reopens at the top.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
+import termios
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from rich.cells import cell_len
 
 from test_agent_first_run_e2e import (
     LocalEndpoints,
@@ -409,7 +415,6 @@ def test_inline_view_switches_screen_reset_and_model_popup(tmp_path: Path) -> No
         cli.close()
         endpoints.stop()
 
-
 def test_inline_model_switch_reprints_banner_without_erasing(tmp_path: Path) -> None:
     """Switching models via /model lists names without provider and reprints the banner."""
     endpoints = LocalEndpoints()
@@ -477,7 +482,6 @@ providers:
     finally:
         cli.close()
         endpoints.stop()
-
 
 def test_pty_master_close_exits_inline_chat_when_idle(tmp_path: Path) -> None:
     """Closing the PTY master while idle ends the process cleanly (exit 0)."""
@@ -864,4 +868,570 @@ def test_inline_ctrl_o_opens_the_rows_a_turn_left_on_the_page(tmp_path: Path) ->
         _assert_no_screen_takeover(cli.raw_output())
     finally:
         cli.close()
+        endpoints.stop()
+
+
+@dataclass
+class _VtRow:
+    cells: list[str]
+    soft_wrapped: bool = False
+
+    def text(self) -> str:
+        return "".join(ch for ch in self.cells if ch != "").rstrip()
+
+
+class _ModeledInlineTerminal:
+    """Minimal VT/ANSI viewport+scrollback emulator that models real terminal
+    reflow + cursor repositioning on TIOCSWINSZ resize and answers CSI 6n DSR.
+
+    Bare PTY fds do not reflow buffer text or translate cursor coordinates across
+    window resizes on their own; this models an xterm.js/tmux-like grid so PTY
+    tests exercise real post-reflow DSR + CSI 2K clearing and verify cursor
+    and live-region invariants.
+    """
+
+    def __init__(
+        self,
+        cols: int,
+        rows: int,
+        responder: Callable[[bytes], None],
+    ) -> None:
+        self.cols = cols
+        self.rows = rows
+        self._respond = responder
+        self.scrollback: list[_VtRow] = []
+        self.screen: list[_VtRow] = [_VtRow([]) for _ in range(rows)]
+        self.cur_x = 0
+        self.cur_y = 0
+        self._buf = b""
+        self.saw_csi_2j = False
+        self.saw_csi_3j = False
+        self.saw_cup = False
+
+    def _newline(self) -> None:
+        if self.cur_y + 1 >= self.rows:
+            self.scrollback.append(self.screen.pop(0))
+            self.screen.append(_VtRow([]))
+        else:
+            self.cur_y += 1
+
+    def _put_char(self, ch: str) -> None:
+        cw = max(1, cell_len(ch))
+        if self.cur_x + cw > self.cols:
+            self.screen[self.cur_y].soft_wrapped = True
+            self.cur_x = 0
+            self._newline()
+        row = self.screen[self.cur_y]
+        if len(row.cells) < self.cur_x + cw:
+            row.cells.extend([" "] * (self.cur_x + cw - len(row.cells)))
+        row.cells[self.cur_x] = ch
+        if cw == 2:
+            row.cells[self.cur_x + 1] = ""
+        self.cur_x += cw
+
+    def _handle_csi(self, params: str, final: str) -> None:
+        clean = params.lstrip("?>=<")
+        parts = [int(p) if p.isdigit() else 0 for p in clean.split(";")] if clean else []
+        n1 = parts[0] if parts else 0
+        if final == "n" and params == "6":
+            self._respond(f"\x1b[{self.cur_y + 1};{self.cur_x + 1}R".encode("ascii"))
+        elif final == "A":
+            self.cur_y = max(0, self.cur_y - max(1, n1))
+        elif final == "B":
+            self.cur_y = min(self.rows - 1, self.cur_y + max(1, n1))
+        elif final == "C":
+            self.cur_x = min(self.cols - 1, self.cur_x + max(1, n1))
+        elif final == "D":
+            self.cur_x = max(0, self.cur_x - max(1, n1))
+        elif final == "G":
+            self.cur_x = max(0, min(self.cols - 1, max(1, n1) - 1))
+        elif final in ("H", "f"):
+            self.saw_cup = True
+            row = max(1, n1) if len(parts) >= 1 and parts[0] else 1
+            col = max(1, parts[1]) if len(parts) >= 2 and parts[1] else 1
+            self.cur_y = max(0, min(self.rows - 1, row - 1))
+            self.cur_x = max(0, min(self.cols - 1, col - 1))
+        elif final == "K":
+            row = self.screen[self.cur_y]
+            if n1 == 0:
+                row.cells = row.cells[: self.cur_x]
+                row.soft_wrapped = False
+            elif n1 == 1:
+                for idx in range(min(self.cur_x + 1, len(row.cells))):
+                    row.cells[idx] = " "
+            elif n1 == 2:
+                row.cells = []
+                row.soft_wrapped = False
+        elif final == "J":
+            if n1 == 0:
+                self.screen[self.cur_y].cells = self.screen[self.cur_y].cells[: self.cur_x]
+                self.screen[self.cur_y].soft_wrapped = False
+                for idx in range(self.cur_y + 1, self.rows):
+                    self.screen[idx] = _VtRow([])
+            elif n1 == 2:
+                self.saw_csi_2j = True
+                for idx in range(self.rows):
+                    self.screen[idx] = _VtRow([])
+            elif n1 == 3:
+                self.saw_csi_3j = True
+                self.scrollback.clear()
+
+    def feed(self, data: bytes) -> None:
+        buf = self._buf + data
+        self._buf = b""
+        idx = 0
+        while idx < len(buf):
+            b = buf[idx]
+            if b == 0x1B:
+                if idx + 1 >= len(buf):
+                    self._buf = buf[idx:]
+                    return
+                nxt = buf[idx + 1]
+                if nxt == ord("["):
+                    end = idx + 2
+                    while end < len(buf) and not (0x40 <= buf[end] <= 0x7E):
+                        end += 1
+                    if end >= len(buf):
+                        self._buf = buf[idx:]
+                        return
+                    params = buf[idx + 2 : end].decode("ascii", errors="ignore")
+                    final = chr(buf[end])
+                    self._handle_csi(params, final)
+                    idx = end + 1
+                    continue
+                if nxt == ord("]"):
+                    end = idx + 2
+                    while end < len(buf):
+                        if buf[end] == 0x07:
+                            end += 1
+                            break
+                        if buf[end] == 0x1B and end + 1 < len(buf) and buf[end + 1] == ord("\\"):
+                            end += 2
+                            break
+                        end += 1
+                    else:
+                        self._buf = buf[idx:]
+                        return
+                    idx = end
+                    continue
+                idx += 2
+                continue
+            if b == 0x0D:
+                self.cur_x = 0
+                idx += 1
+                continue
+            if b == 0x0A:
+                self._newline()
+                idx += 1
+                continue
+            if b == 0x08:
+                self.cur_x = max(0, self.cur_x - 1)
+                idx += 1
+                continue
+            if b < 0x20 or b == 0x7F:
+                idx += 1
+                continue
+            # UTF-8 character decoding with partial-sequence buffering
+            need = 1
+            if b >= 0xF0:
+                need = 4
+            elif b >= 0xE0:
+                need = 3
+            elif b >= 0xC0:
+                need = 2
+            if idx + need > len(buf):
+                self._buf = buf[idx:]
+                return
+            ch = buf[idx : idx + need].decode("utf-8", errors="replace")
+            idx += need
+            self._put_char(ch)
+
+    def resize(self, new_cols: int, new_rows: int) -> None:
+        all_rows = self.scrollback + self.screen
+        cur_abs = len(self.scrollback) + self.cur_y
+        last_used = cur_abs
+        for r_idx in range(len(all_rows) - 1, -1, -1):
+            if any(c not in (" ", "") for c in all_rows[r_idx].cells):
+                last_used = max(last_used, r_idx)
+                break
+
+        new_all: list[_VtRow] = []
+        new_cur_abs = 0
+        new_cur_x = 0
+
+        para_cells: list[str] = []
+        para_has_cursor = False
+        para_cursor_idx = 0
+
+        def flush_para() -> None:
+            nonlocal new_cur_abs, new_cur_x, para_cells, para_has_cursor, para_cursor_idx
+            # Trim trailing padding spaces on hard newline unless cursor sits beyond them.
+            end = len(para_cells)
+            min_keep = para_cursor_idx if para_has_cursor else 0
+            while end > min_keep and para_cells[end - 1] == " ":
+                end -= 1
+            cells = para_cells[:end]
+            if not cells:
+                row_idx = len(new_all)
+                new_all.append(_VtRow([], soft_wrapped=False))
+                if para_has_cursor:
+                    new_cur_abs = row_idx
+                    new_cur_x = min(para_cursor_idx, new_cols - 1)
+            else:
+                pos = 0
+                cur_row_cells: list[str] = []
+                cur_row_start = 0
+                while pos < len(cells):
+                    ch = cells[pos]
+                    if ch == "":
+                        pos += 1
+                        continue
+                    cw = max(1, cell_len(ch))
+                    if len(cur_row_cells) + cw > new_cols and cur_row_cells:
+                        row_idx = len(new_all)
+                        new_all.append(_VtRow(cur_row_cells, soft_wrapped=True))
+                        if para_has_cursor and cur_row_start <= para_cursor_idx < pos:
+                            new_cur_abs = row_idx
+                            new_cur_x = min(para_cursor_idx - cur_row_start, new_cols - 1)
+                        cur_row_start = pos
+                        cur_row_cells = []
+                    if cur_row_start == pos and len(cur_row_cells) == 0:
+                        pass
+                    if para_has_cursor and pos == para_cursor_idx:
+                        new_cur_abs = len(new_all)
+                        new_cur_x = len(cur_row_cells)
+                    cur_row_cells.append(ch)
+                    if cw == 2:
+                        cur_row_cells.append("")
+                    pos += cw if (pos + 1 < len(cells) and cells[pos + 1] == "" and cw == 2) else 1
+                last_row_idx = len(new_all)
+                new_all.append(_VtRow(cur_row_cells, soft_wrapped=False))
+                if para_has_cursor and para_cursor_idx >= pos:
+                    new_cur_abs = last_row_idx
+                    new_cur_x = min(len(cur_row_cells) + (para_cursor_idx - pos), new_cols - 1)
+            para_cells = []
+            para_has_cursor = False
+            para_cursor_idx = 0
+
+        for idx, row in enumerate(all_rows[: last_used + 1]):
+            if idx == cur_abs:
+                para_has_cursor = True
+                para_cursor_idx = len(para_cells) + self.cur_x
+            para_cells.extend(row.cells)
+            if not row.soft_wrapped:
+                flush_para()
+        if para_cells:
+            flush_para()
+
+        viewport_start = max(0, len(new_all) - new_rows)
+        if new_cur_abs < viewport_start:
+            viewport_start = new_cur_abs
+        self.scrollback = new_all[:viewport_start]
+        self.screen = new_all[viewport_start : viewport_start + new_rows]
+        while len(self.screen) < new_rows:
+            self.screen.append(_VtRow([]))
+        self.cols = new_cols
+        self.rows = new_rows
+        self.cur_y = max(0, min(new_rows - 1, new_cur_abs - viewport_start))
+        self.cur_x = max(0, min(new_cols - 1, new_cur_x))
+
+    def viewport_lines(self) -> list[str]:
+        return [row.text() for row in self.screen]
+
+    def full_text(self) -> str:
+        return "\n".join(row.text() for row in self.scrollback + self.screen)
+
+
+def _set_pty_winsz(master_fd: int, cols: int, rows: int) -> None:
+    fcntl.ioctl(
+        master_fd,
+        termios.TIOCSWINSZ,
+        struct.pack("HHHH", rows, cols, 0, 0),
+    )
+
+
+def _pump_vt(
+    cli: PtyCli,
+    vt: _ModeledInlineTerminal,
+    cursor: int,
+    *,
+    duration: float = 0.0,
+) -> int:
+    deadline = time.monotonic() + duration
+    while True:
+        raw = cli.raw_output()
+        if len(raw) > cursor:
+            vt.feed(raw[cursor:])
+            cursor = len(raw)
+        if time.monotonic() >= deadline:
+            return cursor
+        time.sleep(0.02)
+
+
+def _wait_vt(
+    cli: PtyCli,
+    vt: _ModeledInlineTerminal,
+    cursor: int,
+    predicate: Callable[[], bool],
+    *,
+    timeout: float = 20.0,
+) -> int:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        cursor = _pump_vt(cli, vt, cursor, duration=0.02)
+        if predicate():
+            return cursor
+    raise AssertionError(
+        "modeled terminal condition not met;\n"
+        f"cursor=({vt.cur_x},{vt.cur_y}) cols={vt.cols} rows={vt.rows}\n"
+        + "\n".join(f"{i:02d}: {line!r}" for i, line in enumerate(vt.viewport_lines()))
+    )
+
+
+def test_inline_pty_resize_reflows_and_keeps_single_live_region(tmp_path: Path) -> None:
+    """Real PTY + TIOCSWINSZ resize with modeled reflow and DSR cursor reports.
+
+    Models real terminal reflow + cursor translation on resize and answers
+    CSI 6n DSR queries over the PTY master. Pre-fix code emitted CSI 2J / stale
+    wide frames that wrapped and failed to climb back over the wrapped footer,
+    leaving duplicate/old-size live regions and a misplaced cursor.
+
+    Scope note: the modeled VT grid verifies POSIX PTY SIGWINCH delivery, DSR
+    cursor round-trip, reflow erase boundaries, and single live-region redraw;
+    actual IDE canvas/mouse-drag rendering in Antigravity IDE xterm.js cannot
+    be driven directly in headless POSIX PTY tests and is verified manually.
+    """
+    endpoints = _LongTurnEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cli = PtyCli(
+        ["agent", "chat"],
+        env=_chat_env(config_dir, endpoints),
+        cwd=workspace,
+        foreground=True,
+    )
+    vt: _ModeledInlineTerminal | None = None
+    assert cli._master is not None
+    master_fd = cli._master
+
+    def respond(payload: bytes) -> None:
+        if cli._master is not None:
+            try:
+                os.write(cli._master, payload)
+            except OSError:
+                pass
+
+    def nonempty_viewport() -> list[str]:
+        return [ln for ln in vt.viewport_lines() if ln.strip()]
+
+    try:
+        cols, rows = 90, 20
+        _set_pty_winsz(master_fd, cols, rows)
+        vt = _ModeledInlineTerminal(cols, rows, respond)
+        cursor = 0
+
+        # Wait until initial live region at 90 cols is painted.
+        cursor = _wait_vt(
+            cli,
+            vt,
+            cursor,
+            lambda: any("─" * 90 == ln for ln in vt.viewport_lines())
+            and any("/workspace" in ln for ln in vt.viewport_lines()),
+        )
+
+        # Fill more than one screen so TurnTail + scrollback are populated.
+        _submit(cli, "fill screen")
+        _wait_chat_requests(endpoints, 1)
+        cursor = _wait_vt(
+            cli,
+            vt,
+            cursor,
+            lambda: "long turn 1 line 59" in vt.full_text()
+            and len(nonempty_viewport()) >= 4
+            and nonempty_viewport()[-2] == "─" * 90
+            and "/workspace" in nonempty_viewport()[-1],
+        )
+
+        # Narrow + shorten via TIOCSWINSZ (90x20 -> 48x14) and model reflow simultaneously.
+        vt.resize(48, 14)
+        _set_pty_winsz(master_fd, 48, 14)
+        cursor = _pump_vt(cli, vt, cursor, duration=0.35)
+        cursor = _wait_vt(
+            cli,
+            vt,
+            cursor,
+            lambda: sum(1 for ln in vt.viewport_lines() if "─" * 48 in ln) == 2
+            and len(nonempty_viewport()) >= 4
+            and nonempty_viewport()[-2] == "─" * 48
+            and nonempty_viewport()[-4] == "─" * 48
+            and "❯ Message Snow" in nonempty_viewport()[-3]
+            and "e2e-chat-model" in nonempty_viewport()[-1],
+        )
+
+        vp = vt.viewport_lines()
+        assert all("─" * 49 not in ln for ln in vp), f"stale wide border remains: {vp}"
+        assert sum(1 for ln in vp if "❯ Message Snow" in ln) == 1, vp
+        assert "❯ Message Snow" in vp[vt.cur_y], f"cursor not on input row: cur=({vt.cur_x},{vt.cur_y}) vp={vp}"
+
+        # Rapid drag burst (48x14 -> 62x16 -> 54x15) leaves clean 54-col live region.
+        for next_c, next_r in ((62, 16), (54, 15)):
+            vt.resize(next_c, next_r)
+            _set_pty_winsz(master_fd, next_c, next_r)
+            cursor = _pump_vt(cli, vt, cursor, duration=0.01)
+        cursor = _pump_vt(cli, vt, cursor, duration=0.3)
+        cursor = _wait_vt(
+            cli,
+            vt,
+            cursor,
+            lambda: len(nonempty_viewport()) >= 4
+            and nonempty_viewport()[-2] == "─" * 54
+            and nonempty_viewport()[-4] == "─" * 54
+            and "❯ Message Snow" in nonempty_viewport()[-3],
+        )
+        assert "❯ Message Snow" in vt.viewport_lines()[vt.cur_y]
+
+        # Typing echoes onto the active input row, and Enter submits once above live region.
+        _press(cli, "hello after resize", gap=0.2)
+        cursor = _wait_vt(
+            cli,
+            vt,
+            cursor,
+            lambda: "hello after resize" in vt.viewport_lines()[vt.cur_y],
+        )
+        _press(cli, "\r", gap=0.2)
+        _wait_chat_requests(endpoints, 2)
+        cursor = _wait_vt(
+            cli,
+            vt,
+            cursor,
+            lambda: "long turn 2 line 59" in vt.full_text()
+            and len(nonempty_viewport()) >= 4
+            and nonempty_viewport()[-2] == "─" * 54
+            and "❯ Message Snow" in nonempty_viewport()[-3],
+        )
+        full = vt.full_text()
+        assert full.count("❯ hello after resize") == 1
+        assert full.count("long turn 2 line 59") == 1
+        assert full.find("❯ hello after resize") < full.find("long turn 2 line 00")
+
+        # Never took over screen or cleared viewport/scrollback with CSI 2J / CSI 3J / CSI H.
+        _assert_no_screen_takeover(cli.raw_output())
+        assert not vt.saw_csi_2j
+        assert not vt.saw_csi_3j
+        assert not vt.saw_cup
+
+        _submit(cli, "/exit")
+        exit_code = cli.wait_exit(timeout=15.0)
+        assert exit_code == 0
+        _pump_vt(cli, vt, cursor, duration=0.1)
+        _assert_clean_exit_tail(cli.raw_output())
+    finally:
+        cli.close()
+        endpoints.stop()
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not on PATH")
+def test_tmux_resize_all_directions_menus_modals_and_exit(tmp_path: Path) -> None:
+    """Real tmux pane resize matrix: narrow/wide/tall/short/drag bursts,
+    mid-turn streaming + queued draft, slash menu, /model modal, /new, and /exit."""
+    endpoints = ScriptedTurnEndpoints()
+    endpoints.stream_pause = 0.08
+    _tmux("kill-server", check=False)
+    try:
+        _tmux(
+            "new-session",
+            "-d",
+            "-x",
+            "100",
+            "-y",
+            "24",
+            "-s",
+            "inline",
+            f"exec env PS1='{_PROMPT}' /bin/sh -i",
+        )
+        config_dir = tmp_path / "config"
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        _chat_env(config_dir, endpoints)
+        launch = (
+            "env -u http_proxy -u https_proxy -u all_proxy"
+            f" SNOW_AGENT_CONFIG_DIR={config_dir} NO_PROXY=127.0.0.1,localhost"
+            f" {sys.executable} -m snow_agent agent chat"
+        )
+        _tmux_type(f"cd {workspace} && {launch}", pause=0.5)
+        _tmux_key("Enter", pause=1.0)
+        _tmux_wait_pane("/workspace")
+
+        # 1) Complete one turn, resize narrower+shorter, then wider+taller.
+        _tmux_type("turn one before resize", pause=0.2)
+        _tmux_key("Enter", pause=0.5)
+        _wait_chat_requests(endpoints, 1)
+        _tmux_wait_pane("files: answer.md")
+
+        for w, h in ((52, 16), (108, 28), (64, 20), (54, 15), (70, 22)):
+            _tmux("resize-window", "-t", "inline", "-x", str(w), "-y", str(h))
+            time.sleep(0.05)
+        time.sleep(0.35)
+        vis = _visible_lines(_tmux_capture())
+        assert vis[-2] == "─" * 70, vis[-5:]
+        assert vis[-4] == "─" * 70, vis[-5:]
+        assert sum(1 for ln in vis if "❯ Message Snow" in ln) == 1, vis
+
+        # 2) Mid-turn streaming + queued draft while resizing narrower.
+        _tmux_type("mid stream turn", pause=0.2)
+        _tmux_key("Enter", pause=0.2)
+        _tmux_type("queued follow-up", pause=0.1)
+        _tmux_key("C-n", pause=0.1)
+        _tmux("resize-window", "-t", "inline", "-x", "56", "-y", "18")
+        _wait_chat_requests(endpoints, 3, timeout=30.0)
+        _tmux_wait_pane("queued follow-up")
+        time.sleep(0.4)
+        vis = _visible_lines(_tmux_capture())
+        assert vis[-2] == "─" * 56, vis[-5:]
+        assert sum(1 for ln in vis if "❯ Message Snow" in ln) == 1, vis
+
+        # 3) Slash menu /mo open across narrow -> wide resize, then Escape.
+        _tmux_type("/mo", pause=0.2)
+        _tmux_wait_pane("/model")
+        _tmux("resize-window", "-t", "inline", "-x", "48", "-y", "16")
+        time.sleep(0.3)
+        vis = _visible_lines(_tmux_capture())
+        assert "❯ /mo" in "\n".join(vis)
+        assert vis[-2] == "─" * 48, vis[-5:]
+        _tmux_key("BSpace", pause=0.1)
+        _tmux_key("BSpace", pause=0.1)
+        _tmux_key("BSpace", pause=0.1)
+
+        # 4) Modal /model picker across narrow -> wide resize, then Escape.
+        _tmux_type("/model", pause=0.2)
+        _tmux_key("Enter", pause=0.5)
+        _tmux_wait_pane("e2e-chat-model")
+        _tmux("resize-window", "-t", "inline", "-x", "52", "-y", "18")
+        time.sleep(0.25)
+        _tmux("resize-window", "-t", "inline", "-x", "86", "-y", "24")
+        time.sleep(0.25)
+        _tmux_key("Escape", pause=0.4)
+
+        # 5) Post-resize /new reprints banner at new width, /exit returns clean shell prompt.
+        _tmux_type("/new", pause=0.2)
+        _tmux_key("Enter", pause=0.5)
+        _tmux_wait_pane("kept on disk.")
+        vis = _visible_lines(_tmux_capture())
+        assert vis[-2] == "─" * 86, vis[-5:]
+        assert sum(1 for ln in vis if "❯ Message Snow" in ln) == 1, vis
+
+        _tmux_type("/exit", pause=0.2)
+        _tmux_key("Enter", pause=0.5)
+        _tmux_wait_pane(_PROMPT, timeout=15)
+        full = _tmux_capture(history=1000)
+        assert "❯ turn one before resize" in full
+        assert "❯ mid stream turn" in full
+        assert full.count("❯ queued follow-up") == 1
+        assert "Message Snow" not in full
+        assert "kept on disk." in full
+    finally:
+        subprocess.run(
+            ["tmux", "-L", _TMUX_SERVER, "kill-server"], capture_output=True, timeout=30
+        )
         endpoints.stop()
