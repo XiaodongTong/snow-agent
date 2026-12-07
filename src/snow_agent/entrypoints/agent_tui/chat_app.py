@@ -46,6 +46,7 @@ from .pickers import (
     ThinkingPickerScreen,
     thinking_preselect,
 )
+from .plan_mode import PlanModeHost
 from .presentation import intensity_label, model_label, model_name, muted
 from .provider_setup import (
     _default_catalog_loader,
@@ -307,6 +308,8 @@ class AgentTuiApp(App[None]):
             reviewer_session_factory=reviewer_factory,
             call_from_thread=self._call_from_thread_safe,
         )
+        self._plan = PlanModeHost(self)
+        self._writer.on_card = self._plan.before_card
         self._exit_window_open = False
         self._exit_prompt_text = _EXIT_CONFIRM_TEXT
         self._exit_timer: Any = None
@@ -384,6 +387,7 @@ class AgentTuiApp(App[None]):
         ]
         if self.current_thinking is not None:
             info.append(("Thinking", self.current_thinking.label.removeprefix("thinking: ")))
+        info.append(("Mode", self._chat.mode.title()))
         persistence = self._persistence
         if persistence is not None:
             state = f"{persistence.turn_count} turns" if persistence.persisted else "Unsaved"
@@ -435,6 +439,7 @@ class AgentTuiApp(App[None]):
             self._writer.post_line(note, "note")
         post_orphaned_bg_note(self.session, self._writer)
         self._writer.visual_thinking = not self.is_headless
+        self._plan.mount()
 
     def _print_banner(self, notes: Any = ()) -> None:
         """The banner and its notes as final rows: never held as page blocks."""
@@ -456,6 +461,7 @@ class AgentTuiApp(App[None]):
             self._writer.visual_thinking = holding
 
     async def on_unmount(self) -> None:
+        self._plan.unmount()
         if self._activity_timer is not None:
             self._activity_timer.stop()
         self._screen_reset.stop()
@@ -626,6 +632,7 @@ class AgentTuiApp(App[None]):
             thinking=intensity_label(thinking),
             views=tuple(views),
             usage=self._chat.usage_snapshot,
+            mode=self._chat.mode,
         )
         self._workspace_widget.update(workspace)
         self._status_model_widget.update(model)
@@ -636,6 +643,7 @@ class AgentTuiApp(App[None]):
         self.fit_page()
         self._update_status()
         self._update_status_model()
+        self._plan.sync()
 
     def _refresh_queue_view(self) -> None:
         view = self._queue_view
@@ -693,6 +701,8 @@ class AgentTuiApp(App[None]):
     def handle_ctrl_c(self) -> None:
         if self._exit_window_open:
             self.request_exit(immediate=True)
+            return
+        if self._plan.ctrl_c():
             return
         if len(self.screen_stack) > 1:
             if self._chat.has_running_subagents:
@@ -1321,6 +1331,10 @@ class AgentTuiApp(App[None]):
         self._writer.tool_detail = not self._writer.tool_detail
         self._turn_tail.apply_detail()
         self._update_status_model()
+
+    def toggle_mode(self) -> None:
+        """shift+tab: Auto <-> Plan on the idle boundary (see PlanModeHost)."""
+        self._plan.toggle()
 
     def action_chat_ctrl_c(self) -> None:
         self.handle_ctrl_c()

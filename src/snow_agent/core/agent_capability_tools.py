@@ -16,6 +16,13 @@ The model-facing contract mirrors ``WorkspaceTools``: JSON Schema lists, and
 raise. The loop executes tools on a worker thread so a slow web fetch cannot
 freeze the UI. The web tools (WebFetch and WebSearch) are always present and
 interrupt like Bash: stopping the turn cuts their network calls short.
+
+The toolset also carries the session :dfn:`mode`. ``Auto`` is the regular
+tool set. ``Plan`` is read-only: only the exploration and web tools, plus the
+two Plan-only tools (``AskUserQuestion`` and ``SubmitPlan``) when a host is
+attached to answer them. Both layers follow the mode: a tool outside it is
+missing from :meth:`AgentTools.schemas` and refused by
+:meth:`AgentTools.execute` if the model calls it anyway.
 """
 
 from __future__ import annotations
@@ -25,6 +32,22 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
+from .agent_plan import (
+    AUTO,
+    INTERACTIVE_SCHEMAS,
+    MODES,
+    PLAN,
+    PLAN_TOOL,
+    PLAN_TOOL_NAMES,
+    QUESTION_TOOL,
+    READ_ONLY_TOOLS,
+    InteractionChannel,
+    InteractionUnavailable,
+    InvalidParams,
+    answer_result,
+    parse_plan,
+    parse_questions,
+)
 from .agent_skills import (
     SUBAGENT_EXCLUDED_SKILLS,
     SkillCatalog,
@@ -38,6 +61,7 @@ from .agent_subagent_roles import SubagentRoles, load_subagent_roles
 from .agent_tools import FileChange, WorkspaceTools
 from .agent_web_tools import WebTools
 from .config import resolve_config_dir
+from .errors import SnowError
 
 
 def _error(code: str, message: str) -> dict[str, Any]:
@@ -72,6 +96,11 @@ class AgentTools:
     ``interrupt`` surface the agent loop consumes, the session-start primer
     and the ``/{skill-name}`` resolution. ``root`` keeps working so callers
     can treat it like a ``WorkspaceTools``.
+
+    ``mode`` is the session mode (``auto`` or ``plan``). ``interactive``
+    decides whether this toolset has an :attr:`interaction` channel at all:
+    subagent toolsets are built without one, so the Plan-only tools cannot
+    appear in a subagent whatever is bound elsewhere.
     """
 
     def __init__(
@@ -82,10 +111,18 @@ class AgentTools:
         model_config_path: Path | None = None,
         allowed: frozenset[str] | None = None,
         excluded_skills: Collection[SkillExclusion] = (),
+        mode: str = AUTO,
+        interactive: bool = True,
     ) -> None:
         self._config_dir = resolve_config_dir(config_dir)
         self.model_config_path = model_config_path
         self._allowed = allowed
+        self._mode = mode
+        # ``None`` where no user can answer; a bound channel is what lets
+        # Plan mode offer AskUserQuestion and SubmitPlan.
+        self.interaction: InteractionChannel | None = (
+            InteractionChannel() if interactive else None
+        )
         self._excluded_skills = _merge_exclusions(excluded_skills)
         self._workspace = WorkspaceTools(root, read_guard=self._check_read_allowed)
         self._web = WebTools()
@@ -94,6 +131,21 @@ class AgentTools:
     def root(self) -> Path:
         """Resolved absolute path of the workspace directory."""
         return self._workspace.root
+
+    @property
+    def mode(self) -> str:
+        """The session mode: ``auto`` (the full tool set) or ``plan`` (read-only)."""
+        return self._mode
+
+    def set_mode(self, mode: str) -> None:
+        """Switch the session mode; takes effect on the next schema list and call."""
+        if mode not in MODES:
+            raise SnowError(
+                "invalid_arguments",
+                f"Unknown session mode {mode!r}.",
+                next_steps=(f"Use one of: {', '.join(MODES)}.",),
+            )
+        self._mode = mode
 
     @property
     def workspace(self) -> WorkspaceTools:
@@ -109,11 +161,31 @@ class AgentTools:
         return self._workspace.schemas() + self._web.schemas()
 
     def allows(self, name: str) -> bool:
-        return self._allowed is None or name in self._allowed
+        """Whether ``name`` belongs to this toolset's mode and allow-list.
+
+        The allow-list is the caller's; the mode then decides: Plan keeps the
+        read-only tools and ``Subagent``, and is the only mode that includes
+        the two interactive tools, which additionally need an attached host.
+        """
+        if self._allowed is not None and name not in self._allowed:
+            return False
+        if not isinstance(name, str):
+            return True
+        if name in INTERACTIVE_SCHEMAS:
+            return self._interactive()
+        return self._mode != PLAN or name in PLAN_TOOL_NAMES
+
+    def _interactive(self) -> bool:
+        """Whether the Plan-only tools are on: Plan mode with a host that can answer."""
+        channel = self.interaction
+        return self._mode == PLAN and channel is not None and channel.attached
 
     def schemas(self) -> list[dict]:
         """Schemas of the synchronous tools allowed in this session."""
-        return [schema for schema in self._base_schemas() if self.allows(schema["name"])]
+        schemas = [schema for schema in self._base_schemas() if self.allows(schema["name"])]
+        if self._interactive():
+            schemas.extend(INTERACTIVE_SCHEMAS[name] for name in (QUESTION_TOOL, PLAN_TOOL))
+        return schemas
 
     def _worker_tool_names(self) -> frozenset[str]:
         return frozenset(schema["name"] for schema in self._base_schemas())
@@ -129,6 +201,9 @@ class AgentTools:
     ) -> AgentTools:
         worker_names = self._worker_tool_names()
         effective = worker_names if allowed is None else (frozenset(allowed) & worker_names)
+        if self._mode == PLAN:
+            # A subagent of a Plan session stays read-only, whatever its role grants.
+            effective &= READ_ONLY_TOOLS
         return AgentTools(
             self.root,
             config_dir=self._config_dir,
@@ -137,6 +212,7 @@ class AgentTools:
             excluded_skills=_merge_exclusions(
                 self._excluded_skills, SUBAGENT_EXCLUDED_SKILLS, excluded_skills
             ),
+            interactive=False,
         )
 
     def _check_read_allowed(self, target: Path) -> tuple[str, str] | None:
@@ -152,13 +228,45 @@ class AgentTools:
 
     def execute(self, name: str, params: dict) -> dict:
         """Dispatch one tool call to its tool set; always returns a result envelope."""
+        if isinstance(name, str) and name in INTERACTIVE_SCHEMAS:
+            self._workspace._set_last_display(None)
+            return self._execute_interaction(name, params)
         if isinstance(name, str) and not self.allows(name):
             self._workspace._set_last_display(None)
+            if self._mode == PLAN and name not in PLAN_TOOL_NAMES:
+                return _error(
+                    "tool_not_allowed",
+                    f"Tool {name!r} cannot change the workspace or run commands in"
+                    " Plan mode; only the user can switch to Auto mode.",
+                )
             return _error("unknown_tool", f"Unknown tool {name!r}.")
         if isinstance(name, str) and name in ("WebFetch", "WebSearch"):
             self._workspace._set_last_display(None)
             return self._web.execute(name, params)
         return self._workspace.execute(name, params)
+
+    def _execute_interaction(self, name: str, params: dict) -> dict[str, Any]:
+        """Run AskUserQuestion or SubmitPlan: park until the host answers.
+
+        Refused like any tool outside the session when the mode or an attached
+        host is missing; malformed arguments return before anything is shown.
+        """
+        channel = self.interaction
+        if channel is None or not self._interactive():
+            return _error("unknown_tool", f"Unknown tool {name!r}.")
+        try:
+            if name == QUESTION_TOOL:
+                payload: dict[str, Any] = {"questions": parse_questions(params)}
+            else:
+                plan, suggested_path = parse_plan(params)
+                payload = {"plan": plan, "suggested_path": suggested_path}
+            # ``answer`` is None when the turn was interrupted while parked.
+            answer = channel.wait(name, **payload)
+        except InvalidParams as err:
+            return _error("invalid_params", str(err))
+        except InteractionUnavailable as err:
+            return _error("interaction_unavailable", str(err))
+        return answer_result(name, answer)
 
     def take_last_display(self) -> dict[str, Any] | None:
         """Pop the display-only metadata recorded by the latest Write / Edit."""
@@ -169,9 +277,12 @@ class AgentTools:
         return self._workspace.changed_files()
 
     def interrupt(self) -> None:
-        """Stop what is running: the Bash process group and the web calls; idle no-op."""
+        """Stop what is running: the Bash process group, the web calls and a
+        parked question; idle no-op."""
         self._workspace.interrupt()
         self._web.interrupt()
+        if self.interaction is not None:
+            self.interaction.cancel()
 
     @property
     def background(self) -> Any:

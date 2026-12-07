@@ -562,6 +562,11 @@ def _generic_result_summary(envelope: dict[str, Any] | None) -> str:
     return f"error[{err.get('code', 'unknown')}]: {err.get('message', '')}"
 
 
+def _skipped_args(name: str) -> frozenset[str]:
+    """Arguments the transcript already printed in full: a submitted plan's body."""
+    return frozenset({"plan"}) if name == "SubmitPlan" else frozenset()
+
+
 def render_tool_detail_rows(
     entry: dict[str, Any],
     *,
@@ -577,7 +582,7 @@ def render_tool_detail_rows(
     data = data_dict(envelope)
 
     if not ok:
-        rows = render_args_rows(entry, style_for=style_for)
+        rows = render_args_rows(entry, skip_keys=_skipped_args(name), style_for=style_for)
         err = error_dict(envelope)
         code = error_code or (str(err.get("code")) if err and err.get("code") else "unknown")
         message = str(err.get("message") or "") if err else ""
@@ -769,7 +774,7 @@ def render_tool_detail_rows(
             )
             return rows
 
-    rows = render_args_rows(entry, style_for=style_for)
+    rows = render_args_rows(entry, skip_keys=_skipped_args(name), style_for=style_for)
     clipped = clip_label(_generic_result_summary(envelope), TOOL_RESULT_DISPLAY_BYTES)
     rows.append(kv_row("  ╰─ ", "result", clipped, value_key="note", style_for=style_for))
     return rows

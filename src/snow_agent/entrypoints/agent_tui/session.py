@@ -56,6 +56,7 @@ from ...core.agent_models import (
     default_thinking,
     read_api_key,
 )
+from ...core.agent_plan import AUTO, PLAN, mode_of
 from ...core.errors import SnowError
 from ...core.logutil import log_event
 
@@ -173,6 +174,36 @@ class ChatSession:
     @property
     def turn_running(self) -> bool:
         return self._active is not None
+
+    @property
+    def mode(self) -> str:
+        """The session mode (``auto`` or ``plan``); the tool set keeps it."""
+        return mode_of(self._tools)
+
+    def switch_mode(self, mode: str, *, during_turn: bool = False) -> None:
+        """Switch between Auto and Plan on the idle boundary, or inside the
+        running turn when ``during_turn`` (an approved plan's handoff)."""
+        switch = getattr(self.session, "set_mode", None)
+        if callable(switch):
+            switch(mode, during_turn=during_turn)
+        else:
+            self._set_tools_mode(mode)
+        self._changed()
+
+    def _set_tools_mode(self, mode: str) -> None:
+        """Put the tool set in ``mode``; a new or resumed session starts in Auto."""
+        set_mode = getattr(self._tools, "set_mode", None)
+        if callable(set_mode):
+            set_mode(mode)
+
+    def _refuse_goal_in_plan(self, action: str) -> None:
+        if self.mode == PLAN:
+            raise SnowError(
+                "invalid_arguments",
+                f"Plan mode is read-only: {action} a goal changes the workspace and runs"
+                " check commands.",
+                next_steps=("Press shift+tab to switch to Auto mode first.",),
+            )
 
     @property
     def inbox(self) -> SessionInbox:
@@ -326,6 +357,7 @@ class ChatSession:
                 "turn_in_progress",
                 "A turn is running; stop it (ctrl+c) before starting a goal.",
             )
+        self._refuse_goal_in_plan("starting")
         machine = GoalStateMachine(objective=objective, criteria=criteria, budget=budget)
         self._goal = machine
         self.goal_check_progress = None
@@ -358,6 +390,7 @@ class ChatSession:
                 "turn_in_progress",
                 "A manual turn is running; wait for it to finish before resuming.",
             )
+        self._refuse_goal_in_plan("resuming")
         if steering:
             machine.add_steering(steering)
             machine.intervened_while_paused = True
@@ -693,8 +726,9 @@ class ChatSession:
         The persistence controller releases the old session's lock first and
         records a fresh unsaved session id; whatever was already stored stays
         on disk untouched. An active goal and any running background commands
-        are cleared/terminated with the session.
+        are cleared/terminated with the session, and the mode returns to Auto.
         """
+        self._set_tools_mode(AUTO)
         self._clear_goal_on_switch()
         self.terminate_all_background(reset=True)
         if self._persistence is not None:
@@ -711,7 +745,8 @@ class ChatSession:
     def load_resumed_session(
         self, entry: ModelEntry, thinking: ThinkingChoice | None, history: tuple[Any, ...]
     ) -> None:
-        """Adopt a resumed session: rebuild the loop with the loaded history."""
+        """Adopt a resumed session: rebuild the loop with the loaded history in Auto mode."""
+        self._set_tools_mode(AUTO)
         self._clear_goal_on_switch()
         self.terminate_all_background(reset=True)
         thinking = _resolved_thinking(entry, thinking)

@@ -15,6 +15,7 @@ from rich.style import Style
 
 from ...core.agent_background import BackgroundCommandInfo, BackgroundNotification
 from ...core.agent_goal import CheckOutcome, ReviewVerdict
+from ...core.agent_plan import PLAN_TOOL, QUESTION_TOOL
 from .tool_detail import (
     TOOL_DETAIL_DISPLAY_BYTES,
     TOOL_RESULT_DISPLAY_BYTES,
@@ -154,6 +155,17 @@ def _tool_target(
     if name == "Subagent":
         role = (data or {}).get("role") or args.get("role")
         return clip_cells(one_line(role), max_cells) if isinstance(role, str) else ""
+    if name == QUESTION_TOOL:
+        questions = args.get("questions")
+        headers = [
+            str(item["header"])
+            for item in (questions if isinstance(questions, list) else [])
+            if isinstance(item, dict) and item.get("header")
+        ]
+        return clip_cells(" · ".join(headers), max_cells) if headers else ""
+    if name == PLAN_TOOL:
+        path = args.get("suggested_path")
+        return clip_cells(path, max_cells, from_left=True) if isinstance(path, str) and path else ""
     for key in ("path", "file", "command", "query", "url", "name", "pattern"):
         value = args.get(key)
         if isinstance(value, str) and value.strip():
@@ -289,6 +301,12 @@ def _compact_summary_spans(
 
     if name == "Subagent":
         return [(str(data.get("status", "ok")), "detail")]
+
+    if name == QUESTION_TOOL:
+        return [("cancelled", "warning")] if data.get("cancelled") else [("answered", "tool_ok")]
+
+    if name == PLAN_TOOL:
+        return [(str(data.get("decision") or "ok"), "detail")]
 
     return [("ok", "tool_ok")]
 

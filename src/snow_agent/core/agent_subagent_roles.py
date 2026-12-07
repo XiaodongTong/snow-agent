@@ -6,12 +6,13 @@ import contextlib
 import os
 import tempfile
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib.resources import files
 from pathlib import Path
 
 import yaml
 
+from .agent_plan import EXPLORER_ROLE, READ_ONLY_TOOLS
 from .errors import SnowError
 
 #: Tool names not grantable to a subagent role. A role file may still list
@@ -98,6 +99,33 @@ def load_subagent_roles(config_dir: Path, tool_names: Collection[str]) -> Subage
         except SnowError as err:
             errors[role_dir.name] = err
     return SubagentRoles(directory, roles, errors)
+
+
+def plan_roles(roles: SubagentRoles) -> SubagentRoles:
+    """The Plan-mode view of ``roles``: read-only exploration only.
+
+    ``explore`` stays without its shell, a custom role stays when every tool
+    it holds is read-only, and each other role (``general`` included) gives
+    way to the error the model reads when it asks for that role.
+    """
+    visible: dict[str, SubagentRole] = {}
+    errors = dict(roles.errors)
+    for role_id, role in roles.roles.items():
+        if role_id == EXPLORER_ROLE:
+            tools = role.tools & READ_ONLY_TOOLS
+            if tools:
+                visible[role_id] = replace(role, tools=tools)
+                continue
+        elif role.tools <= READ_ONLY_TOOLS:
+            visible[role_id] = role
+            continue
+        errors[role_id] = SnowError(
+            "subagent_role_not_allowed",
+            f"Role {role_id!r} can write files or run commands, which Plan mode"
+            " does not allow. Only read-only roles are available; ask the user to"
+            " switch to Auto mode if the task needs this role.",
+        )
+    return SubagentRoles(roles.directory, visible, errors)
 
 
 def _seed_role(path: Path, role_id: str) -> None:
