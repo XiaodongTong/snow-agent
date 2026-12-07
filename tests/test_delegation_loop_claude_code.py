@@ -1,10 +1,11 @@
-"""Delegation adapter contract tests for the fake ``claude`` CLI.
+"""Adapter contract tests for the fake ``claude`` CLI.
 
 Runs the real daemon, workers and store against the scripted fake ``claude``
 (stream-json system/init + result events, ``--resume <id>``, stdin prompt; see
-conftest). Shared runtime invariants live in ``test_delegation_loop.py``,
-``test_delegation_recovery.py`` and ``test_delegation_loop_opencode.py``; this
-module pins Claude Code's launch/resume/failure/cancel/adoption/free contracts.
+conftest). Claude Code shares every process-level contract with OpenCode (same
+``JsonlProcess``, stop sequence and stdin prompt channel); those run once in
+``test_delegation_loop_opencode.py``. This module pins what differs: its
+launch/resume argv, session capture and prompt channel.
 """
 
 from __future__ import annotations
@@ -32,29 +33,3 @@ harness = matrix.make_harness_fixture("fake_claude_bin", ClaudeCodeHarness)
 
 def test_happy_path_single_repo(harness, tmp_path: Path) -> None:
     matrix.happy_path(harness, tmp_path)
-
-
-def test_missing_report_auto_resume_same_session(harness, tmp_path: Path) -> None:
-    matrix.missing_report_auto_resume_same_session(harness, tmp_path)
-
-
-def test_agent_exit_one_blocks_with_stderr_tail(harness, tmp_path: Path) -> None:
-    matrix.agent_exit_one_blocks_with_stderr_tail(harness, tmp_path)
-
-
-def test_zero_event_round_gets_missing_report_continuation(
-    harness, tmp_path: Path
-) -> None:
-    matrix.zero_event_round_gets_missing_report_continuation(harness, tmp_path)
-
-
-def test_cancel_running_stops_process_group(harness, tmp_path: Path) -> None:
-    matrix.cancel_running_stops_process_group(harness, tmp_path)
-
-
-def test_worker_crash_agent_round_adopted_and_completes(harness, tmp_path: Path) -> None:
-    matrix.worker_crash_agent_round_adopted_and_completes(harness, tmp_path)
-
-
-def test_free_workflow_runs_prompt_without_commit(harness, tmp_path: Path) -> None:
-    matrix.free_workflow_runs_prompt_without_commit(harness, tmp_path)

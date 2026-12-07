@@ -245,6 +245,11 @@ def test_fifo_b_then_c_same_project(harness: Harness, tmp_path: Path) -> None:
     task_c = harness.submit(repo, plan="plan C")
     assert task_b["task_id"] != task_c["task_id"]
 
+    # C is queued behind B while B holds the project's execution right
+    view_c = harness.wait_for(task_c["task_id"], "queued", timeout_s=15)
+    assert view_c["blocked_by"] == task_b["task_id"]
+    assert view_c["queue_position"] == 1
+
     final_b = harness.wait_for(task_b["task_id"], "completed")
     final_c = harness.wait_for(task_c["task_id"], "completed")
     # B fully succeeded before C started: C's commit parent is B's head.
@@ -513,14 +518,18 @@ def test_invalid_implementation_report_corrected_in_same_round(harness, tmp_path
     repo = make_repo(tmp_path / "repo")
     harness.add_project(repo, implement_steps=["invalid_implementation_then_report"])
     task_id = harness.submit(repo)["task_id"]
-    harness.wait_for(task_id, "completed")
+    final = harness.wait_for(task_id, "completed")
     store = harness.store()
     assert (store.task_dir(task_id) / "rejected-implementation.json").exists()
     assert len(store.attempts_for(task_id, "implement")) == 1
+    assert len(store.attempts_for(task_id, "commit")) == 1
     assert not store.steps_for(task_id, kind="validation_run")
+    assert final["validation"][0]["source"] == "agent"
 
 
 def test_missing_commit_report_resumes_same_session(harness, tmp_path: Path) -> None:
+    import _agent_matrix as matrix
+
     repo = make_repo(tmp_path / "repo")
     harness.add_project(repo, commit_steps=["missing", "report"])
     task_id = harness.submit(repo)["task_id"]
@@ -531,12 +540,22 @@ def test_missing_commit_report_resumes_same_session(harness, tmp_path: Path) -> 
     ]
     assert len(final["commits"]) == 1
     assert len(git("log", "--oneline", cwd=repo).splitlines()) == 2
+    # the commit continuation asks for the missing report and forbids code changes
+    blocks = matrix.prompt_blocks(harness)
+    assert "missing committed report" in blocks[2]
+    assert "Do not modify code" in blocks[2]
 
 
 def test_free_workflow_runs_prompt_without_commit(harness: Harness, tmp_path: Path) -> None:
     import _agent_matrix as matrix
 
     matrix.free_workflow_runs_prompt_without_commit(harness, tmp_path)
+
+
+def test_plan_secret_stays_out_of_logs_store_and_show(harness: Harness, tmp_path: Path) -> None:
+    import _agent_matrix as matrix
+
+    matrix.plan_secret_stays_out_of_logs_store_and_show(harness, tmp_path)
 
 
 def test_isolation_worktrees_land_on_the_original_branch(

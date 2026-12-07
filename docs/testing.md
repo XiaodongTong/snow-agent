@@ -2,18 +2,22 @@
 
 ## 命令入口与按改动选测
 
-`pyproject.toml` 注册了两个进程级标记：`e2e`（全部真实进程端到端测试）与 `e2e_delegation`（真实 daemon/worker 委派闭环与恢复矩阵）。默认 `addopts` 排除 `e2e_delegation`，使常规自测保持秒级到分钟内反馈；需要覆盖委派运行时或发版前通过 `-m ""` 跑全量。
+`pyproject.toml` 注册了两个进程级标记：`e2e`（全部真实进程端到端测试）与 `e2e_delegation`（真实 daemon/worker 委派闭环与恢复矩阵）。默认 `addopts` 排除 `e2e_delegation`，使默认 `pytest` 保持分钟级反馈；需要覆盖委派运行时时单独跑 `pytest -m e2e_delegation`，只跑其中某个文件则加 `-m ""` 指定该文件。
+
+跑什么由本次 diff 决定：先判断改动影响到哪些模块，只跑这些模块对应的测试文件或用例。改哪个模块就跑哪个模块的测试；只改测试文件时跑该文件自身；只改文档或 Skill 文本时默认不跑测试，有用例断言该文件内容时跑那些用例。提交和发版本身不是跑全量的理由：分支 push 的 CI 会对该提交跑默认 `pytest` 兜底（`s-tag` 推送的 tag 与分支指向同一提交）。
 
 | 改动范围 | 必跑命令 |
 | --- | --- |
-| 常规改动（CLI 文本/help、docs、Skill、models/provider、store/archive、单测模块） | 默认 `pytest` + 对应模块测试；**不要无故跑全量 `e2e_delegation`** |
-| 内置 Agent TUI（含内联聊天）/ 首跑向导 / 输入法与终端字节 | 默认 `pytest`（已包含 `tests/test_agent_first_run_e2e.py` 与 `tests/test_agent_chat_inline_e2e.py`） |
-| 内置 Agent 子会话与后台交付 | 默认 `pytest`，包括 `tests/test_agent_subagents.py`、`tests/test_agent_subagents_e2e.py`、现有后台 Bash 和 Goal 回归 |
-| 内置 Agent Goal 闭环（`core/agent_goal*`、`cli/agent_goal.py`、`agent_tui/goal_commands.py` 及 `session.py` / `transcript.py` 的 Goal 接入） | 默认 `pytest`：`tests/test_agent_goal*.py`、`tests/test_agent_tui_transcript.py` 与 `tests/test_agent_interrupt_e2e.py` 的 Goal 用例 |
-| 内置 Agent Plan 模式与提问 / 方案卡片（`core/agent_plan.py`、`agent_tui/plan_mode.py` 及工具集、`agent_loop.py` / `session.py` / `transcript.py` 的模式接入） | 默认 `pytest`：`tests/test_agent_plan.py`、`tests/test_agent_tui_plan_mode.py` 与 `tests/test_agent_chat_inline_e2e.py::test_inline_plan_mode_question_card_and_back_to_auto` |
-| 跨设备配对 / HTTP RPC 转发 | 默认 `pytest`（已包含 `tests/test_pairing*.py` 与 `tests/test_transport_rpc.py`） |
-| 单一外部 Agent Adapter（如 `zcode`） | 默认 `pytest` + `pytest -m "" tests/test_delegation_loop_<agent>.py` |
-| 共享委派运行时（`daemon`、`worker`、`delegation`、`task_contract`、`task_git`）或 job 调度内核（`job_scheduler`、`job_runner_core`、`runtime/job_runner`）改动或发版前 | 全量 `pytest -m ""`（或仅重矩阵 `pytest -m e2e_delegation`）；job 内核另跑 `pytest tests/test_job_cli_and_scheduler.py tests/test_job_schedule_filter.py` |
+| 常规改动（CLI 文本/help、docs、Skill、models/provider、store/archive、单测模块） | 对应模块的测试文件 |
+| 内置 Agent TUI（含内联聊天）/ 首跑向导 / 输入法与终端字节 | 改动涉及的 `tests/test_agent_tui*.py`；涉及输入、按键路由或弹窗布局时加跑 `tests/test_agent_first_run_e2e.py` 与 `tests/test_agent_chat_inline_e2e.py` |
+| 内置 Agent 子会话与后台交付 | `tests/test_agent_subagents.py`、`tests/test_agent_subagents_e2e.py` 与受影响的后台 Bash、Goal 回归 |
+| 内置 Agent Goal 闭环（`core/agent_goal*`、`cli/agent_goal.py`、`agent_tui/goal_commands.py` 及 `session.py` / `transcript.py` 的 Goal 接入） | `tests/test_agent_goal*.py`、`tests/test_agent_tui_transcript.py` 与 `tests/test_agent_interrupt_e2e.py` 的 Goal 用例 |
+| 内置 Agent Plan 模式与提问 / 方案卡片（`core/agent_plan.py`、`agent_tui/plan_mode.py` 及工具集、`agent_loop.py` / `session.py` / `transcript.py` 的模式接入） | `tests/test_agent_plan.py`、`tests/test_agent_tui_plan_mode.py` 与 `tests/test_agent_chat_inline_e2e.py::test_inline_plan_mode_question_card_and_back_to_auto` |
+| 跨设备配对 / HTTP RPC 转发 | `tests/test_pairing*.py` 与 `tests/test_transport_rpc.py` |
+| 单一外部 Agent Adapter（如 `zcode`） | 该 Adapter 的单元/组件测试与 `pytest -m "" tests/test_delegation_loop_<agent>.py` |
+| 共享委派运行时（`daemon`、`worker`、`delegation`、`task_contract`、`task_git`）或适配器共享进程代码（`adapters/_process.py`） | `pytest -m e2e_delegation` |
+| job 调度内核（`job_scheduler`、`job_runner_core`、`runtime/job_runner`） | `pytest tests/test_job_cli_and_scheduler.py tests/test_job_schedule_filter.py` |
+| 改动被多处共用、影响面收窄不到具体文件（`conftest.py`、共享夹具、`core/util.py`、`cli/app.py` 等） | 默认 `pytest` |
 
 ## 源码预算、依赖和产物
 
@@ -37,7 +41,7 @@
 - **内置 Agent 持久化会话**（`tests/test_agent_session_store.py`、`tests/test_agent_sessions_cli.py`、`tests/test_agent_sessions_tui.py`）：单元层覆盖全部 6 种协议中立部件与 3 类思考强度选择的无损往返（含 Anthropic signature、redacted 块、opaque payload、OpenAI 非法 JSON 的 `raw_args` 保留）及恢复后对两协议 adapter `encode_history` 与内存直传的一致性、损坏与高版本防护（`session_corrupt` / `session_store_version_too_new` 且不改原文件）、单事务原子性与注入失败的回滚、失败/取消轮次零污染、空会话不落盘、primer 不入库且恢复不重复、跨真实子进程的 flock 冲突与 SIGKILL 自动释放、删除锁安全、TaskStore/SessionStore 对象隔离、同秒记录的键集分页稳定性与游标过滤一致性校验；CLI 集成层以脚本化 adapter 走完整生命周期（run 落盘 → list/show/show --messages → `--session` 续跑断言历史含完整前轮与单份 primer → `--continue` → delete）、错误矩阵（互斥、`session_cwd_mismatch`、`session_not_found`、模型删除回退 `model_fallback_from`、跨进程 `session_in_use` 与恢复后重试）、0600/0700 权限、空配置目录离线只读、帮助驱动发现与 session/task 文案不混称；TUI 组件层用带 `conversation_history` 的脚本会话驱动真实 App、store 与控制器，覆盖落盘后跨 App 实例的恢复回放（分隔线、省略提示、启动 model 回退 note、完整历史进模型上下文且单份 primer）、`/sessions [all]`、`/resume <id>` 与内联选择器、`/new` `/clear` 保留磁盘会话、运行中/排队拒绝切换、其他工作区与被占用会话的错误保持当前会话与锁、模型切换同步落盘、失败/取消轮不写库；PTY e2e（标记 `e2e`）驱动两个真实 `agent chat` 进程验证 `--continue` 跨进程恢复回放、无备用屏序列与续跑请求携带完整前轮，以及 `agent chat --session` 占用期间 `agent run --session` 立即 `session_in_use` 失败、退出后重试成功。
 - **交互式链路回归**（`tests/test_agent_first_run_e2e.py`、`tests/test_agent_chat_inline_e2e.py` 与 `tests/test_agent_interrupt_e2e.py`，标记 `e2e`）：组合真实链路——真实进程、真实协作者，只在最外圈替换网络端点。三层各自通过不能保证组合成立；首跑目录不可达硬阻塞曾同时通过全部单元与组件测试，该层即为堵住此类缺口而设。
 - **运维与自动化命令**（`tests/test_config_cli.py`、`tests/test_doctor.py`、`tests/test_job_schedule_filter.py`、`tests/test_job_cli_and_scheduler.py`）：`config` 覆盖 `path`/`show` 全量与分区 JSON 契约、空目录严格零副作用（目录绝不创建）、损坏单文件分区容错与严格脱敏（密钥、token、token_hash、header 值、URL userinfo 零泄漏）；`doctor` 覆盖 7 个域的离线判定矩阵（缺失/损坏/权限/遗留 SSH/blocked 任务/死 pid 文件）、`--only` 过滤与非法值、`--network` 探针经 monkeypatch 缝隙映射 pass/auth/timeout 不可达判定、`--strict` 退出码与 JSON 契约；`job` 覆盖 interval/cron 解析边界（<10s 拒绝、步长/范围/列表/周日 0&7/跨年/IANA 时区/永不匹配的结构化失败）与 6 种确定性 filter（含 negate 与非法 JSON 降级），CLI 层覆盖全生命周期（含 `--spec` YAML）、四类动作（delegate 经真实 daemon 落入 tasks.sqlite3 的 requests 幂等键表、无 daemon 时结构化 `daemon_not_running`）、`--spec` 与短参数互斥校验、错误矩阵、100 条历史修剪、真实 runner 子进程闭环、调度器 spawn/重叠跳过/死 runner 回收与损坏 job 行的异常隔离。改动这三个命令的契约或 job 调度内核时按文件对应跑。
-- **委派运行时与多目标适配回归**（`tests/test_delegation_loop*.py`、`tests/test_delegation_recovery.py`，标记 `e2e` + `e2e_delegation`）：真实 daemon + Worker + SQLite + Git + 脚本化假 Agent。共享运行时不变量由 `test_delegation_loop.py`（Codex）、`test_delegation_recovery.py` 与代表性 JSONL 目标 `test_delegation_loop_opencode.py` 完整覆盖；`test_delegation_loop_zcode.py` 额外覆盖信封式会话差异；其余目标（Claude Code、Grok Build、Antigravity）专注各自的 Adapter 启动参数、会话续接、失败/取消杀进程组、崩溃接管与 `free` 契约，避免重复验证公共内核。Grok Build 矩阵文件为 `tests/test_delegation_loop_cursor.py`，用日期版 Cursor 和语义版本 Grok 的两套假 CLI 分别验证同一适配器、会话续接和进程组停止，并验证附加目录被拒绝时的重试和任务查询中的别名。探测、实时目录校验与 Skill 共用路径由对应组件测试覆盖。
+- **委派运行时与多目标适配回归**（`tests/test_delegation_loop*.py`、`tests/test_delegation_recovery.py`，标记 `e2e` + `e2e_delegation`）：真实 daemon + Worker + SQLite + Git + 脚本化假 Agent；场景正文在 `tests/_agent_matrix.py`，各目标文件只做绑定。每类场景只在一处跑：共享运行时不变量（队列、预算、补报、提交校验、崩溃恢复、方案正文不外泄）由 `test_delegation_loop.py` 与 `test_delegation_recovery.py` 在 Codex 上覆盖；适配器共用的 `JsonlProcess` 进程契约（启动与会话捕获、续接、失败诊断、零事件、取消杀进程组、崩溃接管、`free`）由代表性目标 `test_delegation_loop_opencode.py` 跑一次。其余目标只验证自己的代码与 OpenCode 不同的部分：Claude Code 只差启动/续接 argv 与事件解析，跑 `happy_path`；Antigravity 另有先发 `SIGINT` 的停止序列，加跑取消；Cursor / Grok Build（`tests/test_delegation_loop_cursor.py`，日期版 Cursor 与语义版本 Grok 两套假 CLI）另有 `_cursor_launch` 监督进程与 stderr 脱敏，加跑取消、崩溃接管与失败诊断，并验证附加目录被拒绝时的重试和任务查询中的别名；`test_delegation_loop_zcode.py` 使用独立的信封式进程类，覆盖会话信封生命周期、凭据过期自动恢复与 `free`。新增目标时按同一规则只补与 OpenCode 有差异的契约。探测、实时目录校验与 Skill 共用路径由对应组件测试覆盖。
 
 ## 交互式链路回归的契约
 
@@ -67,7 +71,7 @@ TUI 用户可见文本(错误码 `error[code]:` 等)必须字面渲染:状态与
 
 ## 委派任务生命周期回归
 
-- 预算重试、统一停止(pause/cancel/delete + 程序回滚)、分页与历史归档在两层验证:`tests/test_task_lifecycle.py`(单元层:真实 SQLite/git,无 daemon——预算计数与重置、队尾 resume、回滚归属与拒绝、删除墓碑、19/20/21 条保留边界、归档索引重建、v1→v2 迁移与备份、未来版本拒绝)与 `tests/test_delegation_loop*.py`、`tests/test_delegation_recovery.py`(真实 daemon + Worker + IPC + 脚本化 Agent:三次预算收敛为 paused、退避持久化跨 daemon 重启、paused 释放队列、停止回滚运行中任务、多轮 preflight 收敛、信封目标缺会话时的新会话提交)。交付分支绑定、跨目录 FIFO、合回与部分合回后拒绝释放队列在 `tests/test_delivery_target.py`(真实 git + TaskStore,无 daemon);隔离 worktree 上连续两个任务经 `--deliver-from` 合回原分支在 `tests/test_delegation_loop.py`。
+- 预算重试、统一停止(pause/cancel/delete + 程序回滚)、分页与历史归档在两层验证:`tests/test_task_lifecycle.py`(单元层:真实 SQLite/git,无 daemon——预算计数与重置、队尾 resume、回滚归属与拒绝、删除墓碑、19/20/21 条保留边界、归档索引重建、v1→v2 迁移与备份、未来版本拒绝)与 `tests/test_delegation_loop*.py`、`tests/test_delegation_recovery.py`(真实 daemon + Worker + IPC + 脚本化 Agent:三次预算收敛为 paused、退避持久化跨 daemon 重启、paused 释放队列、停止回滚运行中任务、多轮 preflight 收敛、宽限期内迟到上报被接受而过期上报被拒、方案正文不进提示词/日志/任务库/查询、信封目标缺会话时的新会话提交)。交付分支绑定、跨目录 FIFO、合回与部分合回后拒绝释放队列在 `tests/test_delivery_target.py`(真实 git + TaskStore,无 daemon);隔离 worktree 上连续两个任务经 `--deliver-from` 合回原分支在 `tests/test_delegation_loop.py`。
 - 委派 E2E 定时参数在测试夹具中通过环境变量注入更短周期（`SNOW_TASK_RETRY_DELAYS_S=0.6,1.0`、`SNOW_TASK_REPORT_GRACE_S=2.0`、`SNOW_DAEMON_TICK_S=0.1`、`SNOW_WORKER_POLL_S=0.05`、`SNOW_WORKER_LOCK_RETRY_S=0.5`），daemon/Worker 子进程继承读取，生产默认值不变，不引入生产开关；配置目录通过 `tempfile.mkdtemp(..., dir="/tmp")` 隔离，保证短 Unix socket 路径与并发安全。
 - 停止矩阵按状态覆盖:尚未执行(直接转换)、运行中(worker 收尾)、停止后与终态;归档/删除路径断言幂等键墓碑与 seq 不复用。
 

@@ -862,6 +862,12 @@ def test_dirty_nested_worktree_resume_continues_when_daemon_is_stopped(
 # ---- late (迟报) reports ---------------------------------------------------------
 
 
+def test_late_report_within_grace_is_accepted(harness: loop.Harness, tmp_path) -> None:
+    import _agent_matrix as matrix
+
+    matrix.late_report_within_grace_is_accepted(harness, tmp_path)
+
+
 def test_late_report_after_grace_is_rejected_stale(
     harness: loop.Harness, tmp_path
 ) -> None:
