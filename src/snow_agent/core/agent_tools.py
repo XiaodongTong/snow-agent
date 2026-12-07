@@ -60,8 +60,17 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from .agent_background import BackgroundCommandManager
-from .agent_edit import MAX_EDIT_TEXT_BYTES, apply_edit, build_diff_display
-from .agent_shell import BASH_SCHEMA, BashTool
+from .agent_edit import apply_edit, build_diff_display
+from .agent_shell import BashTool
+from .agent_tool_schemas import (
+    MAX_READ_LINES,
+    MAX_WRITE_BYTES,
+    SCHEMA_BY_NAME,
+    TOOL_SCHEMAS,
+    ToolFailure,
+    tool_error,
+    validate_params,
+)
 from .errors import SnowError
 from .logutil import log_event
 
@@ -73,9 +82,6 @@ MAX_GREP_MATCHES = 200
 MAX_GREP_SCAN_BYTES = 512 * 1024
 #: Maximum combined number of raw bytes scanned by one Grep call.
 MAX_GREP_TOTAL_SCAN_BYTES = 8 * 1024 * 1024
-#: Maximum number of lines returned by one Read call; also the schema max
-#: for ``line_count`` and the default window when ``line_count`` is omitted.
-MAX_READ_LINES = 2000
 #: Maximum number of returned content bytes per Read call.
 MAX_READ_BYTES = 256 * 1024
 #: Maximum raw bytes one Read call reads from the file while skipping ahead
@@ -86,13 +92,9 @@ MAX_READ_SKIP_BYTES = 8 * 1024 * 1024
 #: truncated (with a marker) and their remainder is skipped in raw byte
 #: space instead of being buffered.
 MAX_LINE_BYTES = 1024 * 1024
-#: Maximum size in encoded bytes of one Write payload.
-MAX_WRITE_BYTES = 256 * 1024
 #: Maximum characters kept for one Grep match line; cut text gets an
 #: ellipsis appended as its truncation marker.
 MAX_MATCH_TEXT_CHARS = 500
-#: Maximum length accepted for one path or glob pattern string.
-MAX_PATH_LENGTH = 4096
 
 _STREAM_CHUNK_BYTES = 64 * 1024
 
@@ -111,268 +113,6 @@ class FileChange:
 
     path: str
     change: str
-
-
-class _ToolFailure(Exception):
-    """Internal signal carrying a tool-level error code and a safe message."""
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-
-
-def _error(code: str, message: str) -> dict[str, Any]:
-    return {"ok": False, "error": {"code": code, "message": message}}
-
-
-def _string_schema(description: str, *, max_length: int, min_length: int = 1) -> dict[str, Any]:
-    return {
-        "type": "string",
-        "minLength": min_length,
-        "maxLength": max_length,
-        "description": description,
-    }
-
-
-def _integer_schema(description: str, *, minimum: int, maximum: int) -> dict[str, Any]:
-    return {
-        "type": "integer",
-        "minimum": minimum,
-        "maximum": maximum,
-        "description": description,
-    }
-
-
-def _build_schemas() -> list[dict[str, Any]]:
-    """The six tool schemas; descriptions teach ordinary path semantics."""
-    return [
-        {
-            "type": "function",
-            "name": "Glob",
-            "description": (
-                "List regular files matching a glob pattern. The pattern is"
-                " workspace-relative by default (absolute patterns and '..'"
-                " are allowed) and supports '*' within one path segment,"
-                " '?' for one character and '**' for zero or more whole"
-                " segments, e.g. 'notes/**/*.md'. Traversal starts at the"
-                " pattern's static directory prefix and follows symlinks."
-                " Paths inside the workspace are returned workspace-relative,"
-                " paths outside it as absolute posix paths. Results are"
-                " capped."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "pattern": _string_schema(
-                        "Glob pattern (workspace-relative or absolute), e.g."
-                        " '**/*.md'.",
-                        max_length=MAX_PATH_LENGTH,
-                    ),
-                },
-                "required": ["pattern"],
-                "additionalProperties": False,
-            },
-        },
-        {
-            "type": "function",
-            "name": "Grep",
-            "description": (
-                "Search UTF-8 text files whose path matches a glob pattern"
-                " (workspace-relative or absolute; '*', '?', '**' as in"
-                " Glob; a pattern without '*' or '?' is one exact file"
-                " path). By default query is a LITERAL substring (regex"
-                " metacharacters match literally); set regex=true to"
-                " interpret query as a regular expression matched against"
-                " each line. Returns matches with the path, 1-based line"
-                " number and the matched line. Scanning and match count"
-                " are capped."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": _string_schema(
-                        "Literal text or regular expression to search for.",
-                        max_length=1024,
-                    ),
-                    "pattern": _string_schema(
-                        "Glob filter (workspace-relative or absolute), e.g."
-                        " 'notes/*.md'; without '*' or '?' it is one exact"
-                        " file path.",
-                        max_length=MAX_PATH_LENGTH,
-                    ),
-                    "regex": {
-                        "type": "boolean",
-                        "description": (
-                            "Interpret query as a regular expression matched"
-                            " against each line (default false: literal"
-                            " substring)."
-                        ),
-                    },
-                },
-                "required": ["query", "pattern"],
-                "additionalProperties": False,
-            },
-        },
-        {
-            "type": "function",
-            "name": "Read",
-            "description": (
-                "Read a UTF-8 text file at the given path (workspace-relative"
-                " or absolute). Lines are numbered from 1; use start_line and"
-                " line_count (both optional) to read large files in segments."
-                " Returns the requested numbered lines and a truncated flag"
-                " telling whether the file continues beyond the returned"
-                " window. Directories and non-UTF-8 files are rejected."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": _string_schema(
-                        "File path (workspace-relative or absolute), e.g."
-                        " 'notes/a.md'.",
-                        max_length=MAX_PATH_LENGTH,
-                    ),
-                    "start_line": _integer_schema(
-                        "First line to return (1-based). Defaults to 1.",
-                        minimum=1,
-                        maximum=10_000_000,
-                    ),
-                    "line_count": _integer_schema(
-                        f"Number of lines to return (up to {MAX_READ_LINES};"
-                        " defaults to the maximum).",
-                        minimum=1,
-                        maximum=MAX_READ_LINES,
-                    ),
-                },
-                "required": ["path"],
-                "additionalProperties": False,
-            },
-        },
-        {
-            "type": "function",
-            "name": "Write",
-            "description": (
-                "Create a NEW UTF-8 text file at the given path"
-                " (workspace-relative or absolute), or fully replace an"
-                " existing regular file (atomic, with its permission bits"
-                " preserved). The parent directory of a new file must"
-                " already exist. For targeted changes inside an existing"
-                " file prefer Edit; after writing, run tests or builds with"
-                " Bash and fix what they report. Returns the path, the"
-                " resulting size in bytes and 'change': 'created' or"
-                " 'modified'. Content"
-                f" capped at {MAX_WRITE_BYTES} bytes."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": _string_schema(
-                        "Target path (workspace-relative or absolute), e.g."
-                        " 'out/summary.md'.",
-                        max_length=MAX_PATH_LENGTH,
-                    ),
-                    "content": _string_schema(
-                        "Full text content of the file (may be empty).",
-                        max_length=MAX_WRITE_BYTES,
-                        min_length=0,
-                    ),
-                },
-                "required": ["path", "content"],
-                "additionalProperties": False,
-            },
-        },
-        {
-            "type": "function",
-            "name": "Edit",
-            "description": (
-                "Replace exactly one occurrence of old_text with new_text in"
-                " an EXISTING UTF-8 text file at the given path"
-                " (workspace-relative or absolute)."
-                " Prefer Edit for targeted changes to files that already"
-                " exist; use Write only to create a new file or rewrite a"
-                " whole file, and Bash to run the tests or builds that"
-                " verify the change. old_text must match the file content"
-                " exactly and appear exactly once: zero matches and multiple"
-                " matches are rejected with distinct errors and the file is"
-                " left unchanged, so Read first and include enough"
-                " surrounding lines to make the match unique. new_text may"
-                " be empty to delete the matched text."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": _string_schema(
-                        "Path of the existing file (workspace-relative or"
-                        " absolute).",
-                        max_length=MAX_PATH_LENGTH,
-                    ),
-                    "old_text": _string_schema(
-                        "Exact text to replace, unique in the file, copied"
-                        " verbatim from a Read including indentation.",
-                        max_length=MAX_EDIT_TEXT_BYTES,
-                    ),
-                    "new_text": _string_schema(
-                        "Replacement text (may be empty to delete).",
-                        max_length=MAX_EDIT_TEXT_BYTES,
-                        min_length=0,
-                    ),
-                },
-                "required": ["path", "old_text", "new_text"],
-                "additionalProperties": False,
-            },
-        },
-        BASH_SCHEMA,
-    ]
-
-
-_TOOL_SCHEMAS = _build_schemas()
-_SCHEMA_BY_NAME = {schema["name"]: schema for schema in _TOOL_SCHEMAS}
-
-
-def _validate_params(schema: dict[str, Any], params: object) -> None:
-    """Check raw tool params against the schema; raise ``invalid_params``."""
-    if not isinstance(params, dict):
-        raise _ToolFailure("invalid_params", "Tool parameters must be a JSON object.")
-    parameters = schema["parameters"]
-    properties: dict[str, Any] = parameters["properties"]
-    for key in params:
-        if key not in properties:
-            raise _ToolFailure("invalid_params", f"Unknown parameter {key!r}.")
-    for key in parameters["required"]:
-        if key not in params:
-            raise _ToolFailure("invalid_params", f"Missing required parameter {key!r}.")
-    for key, spec in properties.items():
-        if key not in params:
-            continue
-        value = params[key]
-        if spec["type"] == "string":
-            if not isinstance(value, str):
-                raise _ToolFailure("invalid_params", f"Parameter {key!r} must be a string.")
-            if len(value) < spec["minLength"]:
-                raise _ToolFailure(
-                    "invalid_params",
-                    f"Parameter {key!r} must be at least {spec['minLength']} character(s).",
-                )
-            if len(value) > spec["maxLength"]:
-                raise _ToolFailure(
-                    "invalid_params",
-                    f"Parameter {key!r} must be at most {spec['maxLength']} characters.",
-                )
-        elif spec["type"] == "boolean":
-            if not isinstance(value, bool):
-                raise _ToolFailure("invalid_params", f"Parameter {key!r} must be a boolean.")
-        else:  # integer
-            if not isinstance(value, int) or isinstance(value, bool):
-                raise _ToolFailure("invalid_params", f"Parameter {key!r} must be an integer.")
-            if value < spec["minimum"]:
-                raise _ToolFailure(
-                    "invalid_params", f"Parameter {key!r} must be >= {spec['minimum']}."
-                )
-            if value > spec["maximum"]:
-                raise _ToolFailure(
-                    "invalid_params", f"Parameter {key!r} must be <= {spec['maximum']}."
-                )
 
 
 def _segment_regex(segment: str) -> str:
@@ -646,21 +386,21 @@ class WorkspaceTools:
 
     def schemas(self) -> list[dict]:
         """JSON Schema definitions of the six tools (fresh copies)."""
-        return copy.deepcopy(_TOOL_SCHEMAS)
+        return copy.deepcopy(TOOL_SCHEMAS)
 
     def execute(self, name: str, params: dict) -> dict:
         """Validate and run one tool call; always returns a result envelope."""
         self._last_display = None
-        schema = _SCHEMA_BY_NAME.get(name) if isinstance(name, str) else None
+        schema = SCHEMA_BY_NAME.get(name) if isinstance(name, str) else None
         if schema is None:
-            result = _error("unknown_tool", f"Unknown tool {name!r}.")
+            result = tool_error("unknown_tool", f"Unknown tool {name!r}.")
         else:
             try:
                 result = self._dispatch(name, params)
-            except _ToolFailure as failure:
-                result = _error(failure.code, failure.message)
+            except ToolFailure as failure:
+                result = tool_error(failure.code, failure.message)
             except OSError:
-                result = _error(
+                result = tool_error(
                     "io_error", f"Tool {name} failed with an operating-system error."
                 )
         if result["ok"]:
@@ -699,7 +439,7 @@ class WorkspaceTools:
 
     def _dispatch(self, name: str, params: dict) -> dict[str, Any]:
         """Run one validated tool call and return its full result envelope."""
-        _validate_params(_SCHEMA_BY_NAME[name], params)
+        validate_params(SCHEMA_BY_NAME[name], params)
         if name == "Glob":
             return {"ok": True, "data": self._glob(params["pattern"])}
         if name == "Grep":
@@ -741,7 +481,7 @@ class WorkspaceTools:
         followed by ``Path.resolve``.
         """
         if "\x00" in raw:
-            raise _ToolFailure("invalid_params", "path must not contain null bytes.")
+            raise ToolFailure("invalid_params", "path must not contain null bytes.")
         given = Path(raw)
         target = given if given.is_absolute() else self._root / given
         resolved = target.resolve()
@@ -752,16 +492,16 @@ class WorkspaceTools:
         try:
             st = os.stat(target)
         except FileNotFoundError as err:
-            raise _ToolFailure("not_found", f"Path {display!r} does not exist.") from err
+            raise ToolFailure("not_found", f"Path {display!r} does not exist.") from err
         except NotADirectoryError as err:
-            raise _ToolFailure(
+            raise ToolFailure(
                 "not_a_directory",
                 f"A parent component of {display!r} is not a directory.",
             ) from err
         except OSError as err:
-            raise _ToolFailure("io_error", f"Cannot inspect {display!r}.") from err
+            raise ToolFailure("io_error", f"Cannot inspect {display!r}.") from err
         if not stat.S_ISREG(st.st_mode):
-            raise _ToolFailure("not_regular_file", f"Path {display!r} is not a regular file.")
+            raise ToolFailure("not_regular_file", f"Path {display!r} is not a regular file.")
         return st
 
     # ---- traversal ---------------------------------------------------------------
@@ -810,7 +550,7 @@ class WorkspaceTools:
         escapes allowed), an absolute pattern at its own filesystem location.
         """
         if "\x00" in pattern:
-            raise _ToolFailure("invalid_params", "pattern must not contain null bytes.")
+            raise ToolFailure("invalid_params", "pattern must not contain null bytes.")
         segments = pattern.split("/")
         wildcard_index = next(
             (
@@ -851,7 +591,7 @@ class WorkspaceTools:
         try:
             compiled = re.compile(query)
         except re.error as err:
-            raise _ToolFailure(
+            raise ToolFailure(
                 "invalid_regex",
                 f"Invalid regular expression {query!r}: {err}. Fix the"
                 " pattern, or drop regex=true to search for a literal"
@@ -919,7 +659,7 @@ class WorkspaceTools:
         self._stat_regular(target, display)
         result = self._scan_file(target, display, matcher, MAX_GREP_TOTAL_SCAN_BYTES)
         if result is None:
-            raise _ToolFailure("not_utf8", f"File {display!r} is not valid UTF-8 text.")
+            raise ToolFailure("not_utf8", f"File {display!r} is not valid UTF-8 text.")
         _, file_matches, scan_truncated, line_cut = result
         reasons: list[str] = []
         truncated = scan_truncated or line_cut
@@ -996,7 +736,7 @@ class WorkspaceTools:
         if self._read_guard is not None:
             blocked = self._read_guard(target)
             if blocked is not None:
-                raise _ToolFailure(blocked[0], blocked[1])
+                raise ToolFailure(blocked[0], blocked[1])
         window = line_count if line_count is not None else MAX_READ_LINES
         first = start_line if start_line is not None else 1
         lines: list[dict[str, Any]] = []
@@ -1006,7 +746,7 @@ class WorkspaceTools:
         try:
             handle = open(target, "rb")
         except OSError as err:
-            raise _ToolFailure("io_error", f"Cannot open {rel!r} for reading.") from err
+            raise ToolFailure("io_error", f"Cannot open {rel!r} for reading.") from err
         reader = _LineReader(handle, max_bytes=MAX_READ_SKIP_BYTES)
         try:
             number = 0
@@ -1049,7 +789,7 @@ class WorkspaceTools:
                 number += 1
                 text = nxt
         except UnicodeDecodeError as err:
-            raise _ToolFailure("not_utf8", f"File {rel!r} is not valid UTF-8 text.") from err
+            raise ToolFailure("not_utf8", f"File {rel!r} is not valid UTF-8 text.") from err
         finally:
             handle.close()
         truncated = False
@@ -1089,7 +829,7 @@ class WorkspaceTools:
         target, rel = self._direct_target(path)
         payload = content.encode("utf-8")
         if len(payload) > MAX_WRITE_BYTES:
-            raise _ToolFailure(
+            raise ToolFailure(
                 "content_too_large",
                 f"Content exceeds the {MAX_WRITE_BYTES}-byte write limit; nothing was written.",
             )
@@ -1098,17 +838,17 @@ class WorkspaceTools:
         except FileNotFoundError:
             st = None
         except NotADirectoryError as err:
-            raise _ToolFailure(
+            raise ToolFailure(
                 "not_a_directory",
                 f"A parent component of {rel!r} is not a directory.",
             ) from err
         except OSError as err:
-            raise _ToolFailure("io_error", f"Cannot inspect {rel!r}.") from err
+            raise ToolFailure("io_error", f"Cannot inspect {rel!r}.") from err
         mode: int | None = None
         previous_text: str | None = None
         if st is not None:
             if not stat.S_ISREG(st.st_mode):
-                raise _ToolFailure(
+                raise ToolFailure(
                     "not_regular_file",
                     f"Target {rel!r} is not a regular file; Write creates or"
                     " replaces regular files only.",
@@ -1122,18 +862,18 @@ class WorkspaceTools:
             try:
                 parent_st = os.stat(parent)
             except FileNotFoundError as err:
-                raise _ToolFailure(
+                raise ToolFailure(
                     "not_found", f"Parent directory of {rel!r} does not exist."
                 ) from err
             except NotADirectoryError as err:
-                raise _ToolFailure(
+                raise ToolFailure(
                     "not_a_directory",
                     f"A parent component of {rel!r} is not a directory.",
                 ) from err
             except OSError as err:
-                raise _ToolFailure("io_error", f"Cannot inspect the parent of {rel!r}.") from err
+                raise ToolFailure("io_error", f"Cannot inspect the parent of {rel!r}.") from err
             if not stat.S_ISDIR(parent_st.st_mode):
-                raise _ToolFailure(
+                raise ToolFailure(
                     "not_a_directory", f"Parent of {rel!r} is not a directory."
                 )
         self._atomic_write(target, rel, payload, mode)
@@ -1159,7 +899,7 @@ class WorkspaceTools:
         try:
             fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".snow-write-")
         except OSError as err:
-            raise _ToolFailure("io_error", f"Cannot stage a temporary file for {rel!r}.") from err
+            raise ToolFailure("io_error", f"Cannot stage a temporary file for {rel!r}.") from err
         tmp_path = Path(tmp_name)
         try:
             with os.fdopen(fd, "wb") as handle:
@@ -1172,7 +912,7 @@ class WorkspaceTools:
         except OSError as err:
             with contextlib.suppress(OSError):
                 tmp_path.unlink()
-            raise _ToolFailure(
+            raise ToolFailure(
                 "io_error", f"Writing {rel!r} failed; nothing was left behind."
             ) from err
         except BaseException:

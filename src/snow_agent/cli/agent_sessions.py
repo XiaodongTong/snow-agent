@@ -10,6 +10,7 @@ conversation history, not delegated tasks.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timezone
 
 from ..core import services
@@ -128,3 +129,10 @@ def _cmd_agent_sessions_delete(parsed: ParsedInvocation) -> int:
         return 0
     print(f"Deleted agent session '{result['session_id']}'.")
     return 0
+
+
+HANDLERS: dict[tuple[str, ...], Callable[[ParsedInvocation], int]] = {
+    ('agent', 'sessions', 'list'): _cmd_agent_sessions_list,
+    ('agent', 'sessions', 'show'): _cmd_agent_sessions_show,
+    ('agent', 'sessions', 'delete'): _cmd_agent_sessions_delete,
+}

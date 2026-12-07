@@ -11,18 +11,18 @@
 | 常规改动（CLI 文本/help、docs、Skill、models/provider、store/archive、单测模块） | 对应模块的测试文件 |
 | 内置 Agent TUI（含内联聊天）/ 首跑向导 / 输入法与终端字节 | 改动涉及的 `tests/test_agent_tui*.py`；涉及输入、按键路由或弹窗布局时加跑 `tests/test_agent_first_run_e2e.py` 与 `tests/test_agent_chat_inline_e2e.py` |
 | 内置 Agent 子会话与后台交付 | `tests/test_agent_subagents.py`、`tests/test_agent_subagents_e2e.py` 与受影响的后台 Bash、Goal 回归 |
-| 内置 Agent Goal 闭环（`core/agent_goal*`、`cli/agent_goal.py`、`agent_tui/goal_commands.py` 及 `session.py` / `transcript.py` 的 Goal 接入） | `tests/test_agent_goal*.py`、`tests/test_agent_tui_transcript.py` 与 `tests/test_agent_interrupt_e2e.py` 的 Goal 用例 |
-| 内置 Agent Plan 模式与提问 / 方案卡片（`core/agent_plan.py`、`agent_tui/plan_mode.py` 及工具集、`agent_loop.py` / `session.py` / `transcript.py` 的模式接入） | `tests/test_agent_plan.py`、`tests/test_agent_tui_plan_mode.py` 与 `tests/test_agent_chat_inline_e2e.py::test_inline_plan_mode_question_card_and_back_to_auto` |
+| 内置 Agent Goal 闭环（`core/agent_goal*`、`cli/agent_goal.py`、`agent_tui/goal_commands.py` 及 `session.py` 与转录层的 Goal 接入（`transcript_goal.py`、`transcript.py`）） | `tests/test_agent_goal*.py`、`tests/test_agent_tui_transcript.py` 与 `tests/test_agent_interrupt_e2e.py` 的 Goal 用例 |
+| 内置 Agent Plan 模式与提问 / 方案卡片（`core/agent_plan.py`、`agent_tui/plan_mode.py` 及工具集、`agent_loop.py` / `session.py` / 转录层 `transcript*.py` 的模式接入） | `tests/test_agent_plan.py`、`tests/test_agent_tui_plan_mode.py` 与 `tests/test_agent_chat_inline_e2e.py::test_inline_plan_mode_question_card_and_back_to_auto` |
 | 跨设备配对 / HTTP RPC 转发 | `tests/test_pairing*.py` 与 `tests/test_transport_rpc.py` |
 | 单一外部 Agent Adapter（如 `zcode`） | 该 Adapter 的单元/组件测试与 `pytest -m "" tests/test_delegation_loop_<agent>.py` |
-| 共享委派运行时（`daemon`、`worker`、`delegation`、`task_contract`、`task_git`）或适配器共享进程代码（`adapters/_process.py`） | `pytest -m e2e_delegation` |
+| 共享委派运行时（`daemon`、`worker`、`worker_pending`、`delegation`、`task_contract`、`task_git`）或适配器共享进程代码（`adapters/_process.py`） | `pytest -m e2e_delegation` |
 | job 调度内核（`job_scheduler`、`job_runner_core`、`runtime/job_runner`） | `pytest tests/test_job_cli_and_scheduler.py tests/test_job_schedule_filter.py` |
-| 改动被多处共用、影响面收窄不到具体文件（`conftest.py`、共享夹具、`core/util.py`、`cli/app.py` 等） | 默认 `pytest` |
+| 改动被多处共用、影响面收窄不到具体文件（`conftest.py`、共享夹具、`core/util.py`、`core/errors.py`、`cli/app.py`、`cli/parser.py`、`cli/render.py` 等） | 默认 `pytest` |
 
 ## 源码预算、依赖和产物
 
 - `python3 script/check_source_budget.py` 检查 `src/snow_agent` 下每个维护文件的实际字节数，上限 51,200 字节，等于上限时通过。Python、JavaScript、样式、SQL、协议映射和随包交付的 Skill 都纳入统计。包外的文档、测试与构建目录以及包内 `__pycache__`、`.pytest_cache`、`.ruff_cache` 目录不纳入统计。
-- 默认 `pytest` 执行预算和导入检查。架构测试扫描 Core 和 TUI 模块，检出内部循环与逆向依赖，并在新进程中验证文字和 JSON 帮助的轻量导入以及组件可独立导入。
+- 默认 `pytest` 执行预算和导入检查。架构测试（`tests/test_source_architecture.py`）检出全包 import 循环（含函数内延迟导入）、Core 与 TUI 内部的循环与逆向依赖、Core 对上层（runtime / entrypoints / cli / adapters）的反向依赖（唯一例外是 `core/services/daemon.py` 驱动 `runtime/daemon.py` 做启动 / 停止 / 状态），校验转录层块家族只依赖输出内核 `transcript_blocks.py`、每条 CLI 命令只属于一个命令族模块的 `HANDLERS` 表且与声明树双向对齐，并在新进程中验证文字和 JSON 帮助的轻量导入以及组件可独立导入。
 - PR、push 和 tag 发布运行预算检查。打包后执行 `python script/check_distribution.py dist/*.whl dist/*.tar.gz`，核对维护文件进入两个产物，再用独立虚拟环境验证两个命令入口、TUI 类、Worker 和运行时资源。可用 `python -m build` 生成两种产物。
 
 ## 分层

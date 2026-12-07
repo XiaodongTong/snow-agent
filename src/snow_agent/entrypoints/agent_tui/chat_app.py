@@ -23,28 +23,24 @@ from textual.color import Color, ColorParseError
 from textual.containers import Horizontal
 from textual.widgets import Static
 
-from ...core.agent_sessions import OpenedSession
 from ...core.agent_usage import resolve_context_window
-from ...core.errors import SnowError
 from .background_ui import post_orphaned_bg_note, refresh_bg_strip, run_bg_command
 from .command_output import format_queue_preview, format_usage_detail
 from .commands import CHAT_COMMANDS
+from .connect_flow import ConnectFlow
 from .exit_keys import _EXIT_CONFIRM_TEXT, _EXIT_WINDOW_SECONDS
 from .goal_commands import goal_info_line, goal_steering_lines, run_goal_command
 from .inline_resize import InlineResizeCoordinator, sync_app_cursor
 from .input import ChatInput
+from .model_flow import ModelFlow
 from .palette import (
     SNOW_INLINE_THEME_NAME,
     build_textual_inline_theme,
     default_transcript_palette,
 )
 from .pickers import (
-    _THINKING_CANCEL,
     HelpScreen,
     HistorySearchScreen,
-    ModelPickerScreen,
-    ThinkingPickerScreen,
-    thinking_preselect,
 )
 from .plan_mode import PlanModeHost
 from .presentation import intensity_label, model_label, model_name, muted
@@ -55,21 +51,15 @@ from .provider_setup import (
 )
 from .screen_reset import ScreenReset
 from .search_setup import (
-    SearchKeyScreen,
+    SearchCommands,
     _default_search_adder,
     _default_search_default_setter,
     _default_search_lister,
     _default_search_remover,
-    format_search_listing,
-    parse_search_command,
 )
 from .session import ChatSession
-from .session_picker import (
-    SESSIONS_LISTING_LIMIT,
-    SessionPickerScreen,
-    format_sessions_listing,
-)
-from .setup_hosts import ProviderSetupScreen
+from .session_commands import SessionCommands
+from .setup_screen import ProviderSetupScreen
 from .skill_commands import run_skill_command, skill_candidates
 from .status import (
     SPINNER_FRAMES,
@@ -315,6 +305,10 @@ class AgentTuiApp(App[None]):
         self._exit_timer: Any = None
         self._screen_reset = ScreenReset(self)
         self._resize_coordinator = InlineResizeCoordinator(self)
+        self._model_flow = ModelFlow(self)
+        self._connect_flow = ConnectFlow(self)
+        self._search_commands = SearchCommands(self)
+        self._session_commands = SessionCommands(self)
 
     # ---- session and state properties ---------------------------------------
 
@@ -430,7 +424,7 @@ class AgentTuiApp(App[None]):
         self._print_banner()
         if self._initial_turns:
             self._writer.replay_session(
-                self._current_session_id() or "",
+                self._session_commands.current_session_id() or "",
                 self._initial_turns,
                 total_turns=self._total_turns,
                 model_id=self.current_entry.id,
@@ -744,6 +738,12 @@ class AgentTuiApp(App[None]):
         self._chat.request_exit(immediate=immediate)
 
     # ---- commands ---------------------------------------------------------------
+    #
+    # Commands that only touch the app's own members live below. The ones with
+    # a flow of their own are routed to their module: /model to model_flow,
+    # /connect to connect_flow, /search to search_setup, and /sessions, /resume,
+    # /new and /clear to session_commands; /goal, /bg and skills likewise go to
+    # goal_commands, background_ui and skill_commands.
 
     def slash_candidates(self) -> list[dict[str, str]]:
         """The slash menu entries: system commands, then the discovered skills."""
@@ -779,13 +779,19 @@ class AgentTuiApp(App[None]):
         self.open_key_help()
 
     def _command_model(self, argument: str) -> None:
-        if self.turn_running:
-            self._writer.post_line(
-                "Finish or cancel the current turn before switching models.", "note"
-            )
-            return
-        self._input.set_draft("")
-        self._open_model_flow(argument or None)
+        self._model_flow.run(argument)
+
+    def _command_connect(self, _argument: str) -> None:
+        self._connect_flow.run(_argument)
+
+    def _command_search(self, argument: str) -> None:
+        self._search_commands.run(argument)
+
+    def _command_sessions(self, argument: str) -> None:
+        self._session_commands.list_saved(argument)
+
+    def _command_resume(self, argument: str) -> None:
+        self._session_commands.resume(argument)
 
     def _command_usage(self, _argument: str) -> None:
         """Read-only usage / context detail, viewable while a turn runs."""
@@ -804,15 +810,6 @@ class AgentTuiApp(App[None]):
             window_source=window_source,
         )
         self._writer.post_result("Token usage", detail)
-
-    def _command_connect(self, _argument: str) -> None:
-        if self.turn_running:
-            self._writer.post_line(
-                "Finish or cancel the current turn before adding a provider.", "note"
-            )
-            return
-        self._input.set_draft("")
-        self._open_connect_flow()
 
     def _command_view(self, _argument: str) -> None:
         self._input.set_draft("")
@@ -847,145 +844,17 @@ class AgentTuiApp(App[None]):
         self._writer.post_line(f"pending: {counts}.", "note")
 
     def _command_clear(self, _argument: str) -> None:
-        if self._session_switch_blocked("clear"):
+        if self._session_commands.switch_blocked("clear"):
             return
         self._input.set_draft("")
-        self._start_fresh_session()
+        self._session_commands.start_fresh()
 
     def _command_new(self, _argument: str) -> None:
         """/new: fresh unsaved session on a cleared screen; a saved one stays on disk."""
-        if self._session_switch_blocked("switch sessions"):
+        if self._session_commands.switch_blocked("switch sessions"):
             return
         self._input.set_draft("")
-        self._start_fresh_session()
-
-    def _session_switch_blocked(self, action: str) -> bool:
-        if self.turn_running or self._chat.has_pending_inbox:
-            self._writer.post_line(
-                f"Stop the turn (ctrl+c) and recall pending messages (↑)"
-                f" before you {action}.",
-                "note",
-            )
-            return True
-        return False
-
-    def _start_fresh_session(self) -> None:
-        """/new and /clear: the conversation leaves the screen like a new chat."""
-        if self._chat.after_subagent_shutdown(self._start_fresh_session):
-            return
-        previous = None
-        persistence = self._persistence
-        if persistence is not None and persistence.persisted:
-            previous = f"previous session {persistence.session_id} kept on disk."
-        self._chat.start_new_session()
-        self._input.reset_recall()
-        self._screen_reset.start(previous)
-        self._update_status_model()
-
-    # ---- saved sessions: listing and resume --------------------------------------
-
-    def _command_sessions(self, argument: str) -> None:
-        """/sessions [all]: the workspace's (or every workspace's) recent sessions."""
-        self._input.set_draft("")
-        from ...core.agent_sessions import agent_sessions_list
-
-        show_all = argument.strip().lower() == "all"
-        try:
-            result = agent_sessions_list(
-                cwd=None if show_all else str(self._workspace),
-                limit=SESSIONS_LISTING_LIMIT,
-            )
-        except SnowError as err:
-            self._writer.post_line(self._command_error_text(err, "/sessions"), "error")
-            return
-        sessions = result["sessions"]
-        self._writer.post_result(
-            f"Saved sessions · {len(sessions)}",
-            format_sessions_listing(
-                sessions, self._current_session_id(), show_cwd=show_all,
-                width=max(1, self._writer.width - 2),
-            ),
-        )
-
-    def _command_resume(self, argument: str) -> None:
-        """/resume [ID]: switch to a saved session (inline picker without ID)."""
-        if self._session_switch_blocked("switch sessions"):
-            return
-        self._input.set_draft("")
-        if argument.strip():
-            self._resume_session(argument.strip())
-            return
-        from ...core.agent_sessions import agent_sessions_list
-
-        try:
-            result = agent_sessions_list(cwd=str(self._workspace), limit=SESSIONS_LISTING_LIMIT)
-        except SnowError as err:
-            self._writer.post_line(self._command_error_text(err, "/resume"), "error")
-            return
-        sessions = result["sessions"]
-        if not sessions:
-            self._writer.post_line(
-                "No saved agent sessions in this workspace yet.", "note"
-            )
-            return
-        self.push_screen(
-            SessionPickerScreen(sessions, self._current_session_id(), self.cancel_exit_window),
-            self._session_picked,
-        )
-
-    def _session_picked(self, session_id: str | None) -> None:
-        self._input.focus()
-        if session_id:
-            self._resume_session(session_id)
-
-    def _resume_session(self, session_id: str) -> None:
-        persistence = self._persistence
-        if persistence is None:
-            self._writer.post_line("saved sessions are not available here.", "note")
-            return
-        try:
-            opened = persistence.resume_in_place(
-                session_id,
-                config=self._models_config(),
-                current_workspace=self._workspace,
-            )
-        except SnowError as err:
-            self._writer.post_line(self._command_error_text(err, "/resume"), "error")
-            return
-        if not self._chat.after_subagent_shutdown(lambda: self._replay_session(opened)):
-            self._replay_session(opened)
-
-    def _replay_session(self, opened: OpenedSession) -> None:
-        self._chat.load_resumed_session(opened.entry, opened.thinking, opened.messages)
-        self._input.reset_recall()
-        self._writer.replay_session(
-            opened.session_id,
-            opened.turns,
-            total_turns=opened.total_turns,
-            model_id=opened.entry.id,
-        )
-        for note in opened.notes:
-            self._writer.post_line(note, "note")
-        post_orphaned_bg_note(self.session, self._writer)
-        self._update_status_model()
-
-    def _models_config(self) -> Any:
-        from ...core.agent_models import ModelsConfig
-
-        return ModelsConfig(
-            entries=self._entries,
-            default_id=self._default_model_id,
-            config_path=self._config_path,
-        )
-
-    def _current_session_id(self) -> str | None:
-        persistence = self._persistence
-        return persistence.session_id if persistence is not None else None
-
-    def _command_error_text(self, err: SnowError, command: str) -> str:
-        steps = " ".join(err.next_steps or ())
-        text = f"{command}: error[{err.code}]: {err.message}"
-        return f"{text}\n  next: {steps}" if steps else text
+        self._session_commands.start_fresh()
 
     # ---- submissions and modals ---------------------------------------------------
 
@@ -1032,292 +901,6 @@ class AgentTuiApp(App[None]):
             HelpScreen(self._session_info(), self.cancel_exit_window),
             lambda _r: self._input.focus(),
         )
-
-    def _open_model_flow(self, argument: str | None) -> None:
-        """/model [ID]: searchable picker, or direct switch by id."""
-        if argument:
-            entry = next((item for item in self._entries if item.id == argument), None)
-            if entry is None:
-                self._writer.post_line(
-                    f"/model: no model id {argument!r}; run /model without"
-                    " arguments to pick from the list.",
-                    "error",
-                )
-                return
-            self._push_thinking_flow(entry)
-            return
-        self.push_screen(
-            ModelPickerScreen(
-                self._model_groups(),
-                self.current_entry.id,
-                self.current_thinking,
-                self.cancel_exit_window,
-            ),
-            self._model_flow_result,
-        )
-
-    def _model_flow_result(self, result: Any) -> None:
-        if result is None:
-            self._input.focus()
-            return
-        entry, thinking = result
-        self._switch_entry(entry, thinking)
-        self._input.focus()
-
-    def _push_thinking_flow(self, entry: Any) -> None:
-        """Open the thinking picker for ``entry`` and apply on confirm."""
-        from ...core.agent_models import thinking_choices
-
-        choices = thinking_choices(entry)
-        if not choices:
-            self._switch_entry(entry, None)
-            self._input.focus()
-            return
-        self.push_screen(
-            ThinkingPickerScreen(
-                entry.id,
-                choices,
-                thinking_preselect(entry, choices, self.current_thinking),
-                self.cancel_exit_window,
-            ),
-            self._thinking_flow_result(entry),
-        )
-
-    def _thinking_flow_result(self, entry: Any) -> Callable[[Any], None]:
-        def _apply(choice: Any) -> None:
-            if choice is _THINKING_CANCEL:
-                return  # cancelled: nothing changes
-            self._switch_entry(entry, choice)
-            self._input.focus()
-
-        return _apply
-
-    def _model_groups(self) -> list[tuple[str, tuple[Any, ...]]]:
-        from ...core.agent_models import group_by_provider
-
-        return group_by_provider(self._entries)
-
-    # ---- /connect: add a provider inside the chat ----------------------------
-
-    def _open_connect_flow(self) -> None:
-        """/connect: the guided provider wizard as a bounded inline modal.
-
-        The wizard shares the first-run flow (same catalog, discovery and
-        merge semantics) and targets the models.yaml this session actually
-        loaded, so ``--config`` and the config-dir environment variable are
-        honoured.
-        """
-        self.push_screen(
-            ProviderSetupScreen(
-                config_path=self._config_path,
-                catalog_loader=self._catalog_loader,
-                model_lister=self._model_lister,
-                saver=self._provider_saver,
-            ),
-            self._connect_flow_result,
-        )
-
-    def _connect_flow_result(self, result: Any) -> None:
-        self._input.focus()
-        if not isinstance(result, Path):
-            return  # cancelled or backed out: session and config untouched
-        self._absorb_saved_config(result)
-
-    def _absorb_saved_config(self, path: Path) -> None:
-        """Refresh the session after /connect saved a provider.
-
-        Reloads the saved document (re-validated by the normal parser) and
-        replaces the picker's entry list. The active session keeps the
-        current model and conversation until the user switches via /model.
-        """
-        from ...core.agent_models import load_models_config
-
-        try:
-            config = load_models_config(path)
-        except SnowError as err:
-            self._writer.post_line(
-                f"/connect: saved {path.name} but it failed to reload"
-                f" ({err.code}); restart snow-agent to pick it up.",
-                "error",
-            )
-            return
-        before = {entry.id for entry in self._entries}
-        self._entries = tuple(config.entries)
-        added = [entry.id for entry in config.entries if entry.id not in before]
-        if added:
-            listed = ", ".join(added[:4]) + ("…" if len(added) > 4 else "")
-            note = (
-                f"Saved {listed} to {path.name} · Use /model to switch"
-            )
-        else:
-            note = (
-                f"Updated {path.name} ({len(config.entries)} models) · Use /model to switch"
-            )
-        self._writer.post_line(note, "note")
-
-    # ---- /search: the WebSearch providers --------------------------------------
-
-    def _command_search(self, argument: str) -> None:
-        """/search [add|default|remove ID]: list, add, choose and remove search providers."""
-        if self.turn_running:
-            self._writer.post_line(
-                "Finish or cancel the current turn before changing search providers.",
-                "note",
-            )
-            return
-        self._input.set_draft("")
-        operation, provider_id = parse_search_command(argument)
-        if operation == "list":
-            self._search_list()
-        elif operation == "unknown":
-            unknown = argument.split()[0]
-            self._writer.post_line(
-                f"/search: unknown operation {unknown!r}; use /search,"
-                " /search add ID, /search default ID or /search remove ID.",
-                "error",
-            )
-        elif provider_id is None:
-            self._writer.post_line(
-                f"/search {operation}: name a provider id; /search lists them.", "error"
-            )
-        elif operation == "add":
-            self._search_add(provider_id)
-        elif operation == "default":
-            self._search_set_default(provider_id)
-        else:
-            self._search_remove(provider_id)
-
-    def _search_list(self) -> None:
-        try:
-            result = self._search_lister()
-        except SnowError as err:
-            self._writer.post_line(self._search_error_text(err), "error")
-            return
-        self._writer.post_result("Search providers", format_search_listing(result))
-
-    def _search_add(self, provider_id: str) -> None:
-        """/search add ID: read the key in the masked modal, then save it off the UI thread."""
-        from ...core.search_providers import SEARCH_PROVIDERS
-
-        provider = SEARCH_PROVIDERS.get(provider_id)
-        if provider is None:
-            self._writer.post_line(
-                f"/search add: no search provider {provider_id!r}; supported:"
-                f" {', '.join(SEARCH_PROVIDERS)}.",
-                "error",
-            )
-            return
-        self.push_screen(
-            SearchKeyScreen(
-                provider_id=provider.id,
-                provider_name=provider.name,
-                key_url=provider.key_url,
-                cancel_exit_window=self.cancel_exit_window,
-            ),
-            self._search_key_entered(provider.id),
-        )
-
-    def _search_key_entered(self, provider_id: str) -> Callable[[str | None], None]:
-        """The modal callback: save a typed key; nothing happens on cancel."""
-        def _save(key: str | None) -> None:
-            self._input.focus()
-            if not key:
-                return
-
-            def job() -> None:
-                try:
-                    result = self._search_adder(provider_id, key)
-                except SnowError as err:
-                    self.call_from_thread(self._search_failed, err)
-                except Exception:  # noqa: BLE001 - the chat must survive a failed save
-                    self.call_from_thread(
-                        self._search_failed,
-                        SnowError(
-                            "search_config_invalid",
-                            "Saving the search provider failed unexpectedly.",
-                            next_steps=("Retry, or run 'snow-agent agent search add'.",),
-                        ),
-                    )
-                else:
-                    self.call_from_thread(self._search_saved, result)
-
-            self.run_worker(job, thread=True, exclusive=True, group="search-save")
-
-        return _save
-
-    def _search_saved(self, result: dict[str, Any]) -> None:
-        """A credential was saved: note that WebSearch uses it from now on."""
-        provider = result["provider"]
-        default_note = (
-            "; it is the default" if result.get("default_provider") == provider["id"] else ""
-        )
-        self._writer.post_line(
-            f"Saved the {provider['name']} search credential{default_note};"
-            " WebSearch uses it from now on.",
-            "note",
-        )
-
-    def _search_failed(self, err: SnowError) -> None:
-        self._writer.post_line(self._search_error_text(err, "/search add"), "error")
-
-    def _search_set_default(self, provider_id: str) -> None:
-        try:
-            result = self._search_default_setter(provider_id)
-        except SnowError as err:
-            self._writer.post_line(self._search_error_text(err, "/search default"), "error")
-            return
-        self._writer.post_line(
-            f"Default search provider: {result['default_provider']}.", "note"
-        )
-
-    def _search_remove(self, provider_id: str) -> None:
-        try:
-            result = self._search_remover(provider_id)
-        except SnowError as err:
-            self._writer.post_line(self._search_error_text(err, "/search remove"), "error")
-            return
-        default = result.get("default_provider")
-        tail = (
-            f"; the default is now {default}"
-            if default
-            else "; no search provider is configured"
-        )
-        self._writer.post_line(f"Removed search provider {result['removed']!r}{tail}.", "note")
-
-    def _search_error_text(self, err: SnowError, command: str = "/search") -> str:
-        steps = " ".join(err.next_steps or ())
-        text = f"{command}: error[{err.code}]: {err.message}"
-        return f"{text}\n  next: {steps}" if steps else text
-
-    def _switch_entry(self, entry: Any, thinking: Any) -> None:
-        """Apply a confirmed model selection to the current conversation."""
-        try:
-            if not self._chat.switch_model(entry, thinking):
-                return
-        except SnowError as err:
-            self._writer.post_line(
-                f"Switch to {entry.id} failed ({err.code}); keeping {self.current_entry.id}.",
-                "error",
-            )
-            return
-        except Exception:  # noqa: BLE001 - a broken switch keeps the session
-            self._writer.post_line(
-                f"Switch to {entry.id} failed; keeping {self.current_entry.id}.", "error"
-            )
-            return
-        from ...core.agent_sessions import remember_model_selection
-
-        try:
-            remember_model_selection(self._config_path, entry.id, self.current_thinking)
-        except SnowError as err:
-            self._writer.post_line(f"default model not saved ({err.code}).", "error")
-        else:
-            self._default_model_id = entry.id
-        note = f"Switched to {entry.id}."
-        if self.current_thinking is not None:
-            note = f"Switched to {entry.id} ({self.current_thinking.label})."
-        self._screen_reset.start(note)
-        self._update_status_model()
 
     # ---- view toggles -----------------------------------------------------------
 

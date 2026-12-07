@@ -27,9 +27,20 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from .agent_background import format_background_notification
+from .agent_events import TurnCancelled, TurnFailed, TurnFinished
 from .agent_goal import (
     CHECK_EXCERPT_BYTES,
+    REVIEW_FALLBACK_VERDICT,
     ROUND_PREVIEW_BYTES,
+    STOP_MAX_DURATION,
+    STOP_MAX_ROUNDS,
+    STOP_MAX_STALLS,
+    STOP_REVIEWER_BLOCKED,
+    STOP_REVIEWER_FAILED,
+    STOP_STEERING_AT_BUDGET,
+    STOP_TURN_FAILED,
+    STOP_USER_INTERRUPTED,
     CheckOutcome,
     GoalCheckFinished,
     GoalCheckStarted,
@@ -42,27 +53,16 @@ from .agent_goal import (
     GoalStateChanged,
     GoalStateMachine,
     GoalWorkerEvent,
-    REVIEW_FALLBACK_VERDICT,
     ReviewVerdict,
-    STOP_MAX_DURATION,
-    STOP_MAX_ROUNDS,
-    STOP_MAX_STALLS,
-    STOP_REVIEWER_BLOCKED,
-    STOP_REVIEWER_FAILED,
-    STOP_STEERING_AT_BUDGET,
-    STOP_TURN_FAILED,
-    STOP_USER_INTERRUPTED,
     build_initial_goal_prompt,
     build_next_round_prompt,
-    build_reviewer_prompt,
     build_reviewer_fix_prompt,
+    build_reviewer_prompt,
     clip_head_tail,
     compute_failure_fingerprint,
     is_round_stalled,
     parse_review_verdict,
 )
-from .agent_background import format_background_notification
-from .agent_loop import TurnCancelled, TurnFailed, TurnFinished
 from .agent_shell import BashTool
 from .agent_tools import FileChange, WorkspaceTools
 from .errors import SnowError

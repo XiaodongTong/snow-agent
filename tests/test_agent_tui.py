@@ -1181,7 +1181,7 @@ def test_narrow_terminal_keeps_region_usable(tmp_path: Path) -> None:
             assert cell_len(label) <= workspace_label.region.width
             # a long model id must not push the input off screen
             long_entry = second if len(second.id) > len(first.id) else first
-            app._switch_entry(long_entry, None)
+            app._model_flow.switch_entry(long_entry, None)
             await pilot.pause()
             assert app.query_one("#input", TextArea).region.height >= 1
 

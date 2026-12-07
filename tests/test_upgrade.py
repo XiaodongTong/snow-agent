@@ -713,7 +713,7 @@ def test_cli_check_and_upgrade_json(capsys, config: Path, monkeypatch) -> None:
 def test_cli_text_upgrade_mentions_a_running_daemon(capsys, config: Path, monkeypatch) -> None:
     latest = bump(__version__)
     patch_upgrade(monkeypatch, pip_info(), releases(__version__, latest), Runner(latest))
-    monkeypatch.setattr(services, "_daemon_is_running", lambda: True)
+    monkeypatch.setattr(services.daemon, "_daemon_is_running", lambda: True)
     code, out, err = cli(capsys, "upgrade")
     assert code == 0
     assert err == ""

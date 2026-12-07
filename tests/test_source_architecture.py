@@ -8,6 +8,7 @@ import subprocess
 import sys
 from importlib.util import resolve_name
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -143,6 +144,114 @@ def test_architecture_gate_rejects_new_modules_with_forbidden_edges(tmp_path: Pa
         "forbidden import: snow_agent.entrypoints.agent_tui.controls.new:2"
         " -> snow_agent.entrypoints.tui",
     ]
+
+
+UPPER_LAYERS = ("runtime", "entrypoints", "cli", "adapters")
+#: The one sanctioned upward edge: the daemon service drives the runtime's
+#: control object for start / stop / status.
+CORE_UPWARD_ALLOWED = {("snow_agent.core.services.daemon", "snow_agent.runtime.daemon")}
+TRANSCRIPT_CORE = f"{TUI}.transcript_blocks"
+TRANSCRIPT_FAMILIES = ("transcript_narration", "transcript_tools", "transcript_goal")
+
+
+def _module_graph(root: Path) -> dict[str, dict[str, int]]:
+    """Every package module and each package module it imports, at any depth.
+
+    Function-level imports count: a lazy import still couples two modules.
+    """
+    paths = {_module_name(root, path): path for path in sorted(root.rglob("*.py"))}
+    graph: dict[str, dict[str, int]] = {name: {} for name in paths}
+    for name, path in paths.items():
+        package = name if path.name == "__init__.py" else name.rpartition(".")[0]
+        for node in ast.walk(ast.parse(path.read_bytes(), filename=str(path))):
+            for target in _targets(node, package):
+                if target in paths and target != name:
+                    graph[name][target] = node.lineno
+    return graph
+
+
+def core_upward_edges(root: Path) -> list[str]:
+    """Core modules importing an upper layer, beyond the sanctioned edge."""
+    edges = []
+    for name, targets in _module_graph(root).items():
+        if not _in_domain(name, CORE):
+            continue
+        for target in sorted(targets):
+            layer = target.split(".")[1] if target.count(".") >= 1 else ""
+            if layer in UPPER_LAYERS and (name, target) not in CORE_UPWARD_ALLOWED:
+                edges.append(f"core imports upward: {name}:{targets[target]} -> {target}")
+    return edges
+
+
+def test_package_import_graph_has_no_cycle() -> None:
+    errors = _cycle_edges(_module_graph(SOURCE))
+    assert not errors, "\n".join(errors)
+
+
+def test_core_never_imports_an_upper_layer() -> None:
+    assert not core_upward_edges(SOURCE), "\n".join(core_upward_edges(SOURCE))
+
+
+def test_layering_gate_rejects_a_core_cycle_through_the_runtime(tmp_path: Path) -> None:
+    sources = {
+        "core/services/daemon.py": "from ...runtime.daemon import DaemonControl\n",
+        "core/task_transport.py": "def f():\n    from ..runtime.daemon import DaemonControl\n",
+        "runtime/daemon.py": "from ..core import task_transport\n",
+    }
+    for relative, code in sources.items():
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(code, encoding="utf-8")
+    graph = _module_graph(tmp_path)
+    assert _cycle_edges(graph) == [
+        "cyclic import: snow_agent.core.task_transport:2"
+        " -> snow_agent.runtime.daemon"
+    ]
+    assert core_upward_edges(tmp_path) == [
+        "core imports upward: snow_agent.core.task_transport:2"
+        " -> snow_agent.runtime.daemon"
+    ]
+
+
+def test_transcript_families_depend_only_on_the_emission_core() -> None:
+    graph = _module_graph(SOURCE)
+    family_modules = {f"{TUI}.{name}" for name in TRANSCRIPT_FAMILIES}
+    for name in sorted(family_modules):
+        assert not (graph[name].keys() & (family_modules | {f"{TUI}.transcript"})), (
+            f"{name} must build on {TRANSCRIPT_CORE} alone"
+        )
+    assert not graph[TRANSCRIPT_CORE].keys() & family_modules
+
+
+def _declared_leaves(decl: Any, into: set[tuple[str, ...]]) -> None:
+    if decl.subcommands:
+        for subcommand in decl.subcommands:
+            _declared_leaves(subcommand, into)
+    else:
+        into.add(decl.path)
+
+
+def test_cli_handlers_belong_to_one_command_family() -> None:
+    from snow_agent.cli import app
+    from snow_agent.core.capabilities import ROOT
+
+    owners: dict[tuple[str, ...], str] = {}
+    for family in app._FAMILIES:
+        for path in family.HANDLERS:
+            assert path not in owners, (
+                f"{' '.join(path)} is handled by both {owners[path]} and {family.__name__}"
+            )
+            owners[path] = family.__name__
+    assert owners.keys() == app.HANDLERS.keys()
+    assert not [name for name in vars(app) if name.startswith("_cmd_")], (
+        "cli.app only dispatches; a handler belongs to its command family module"
+    )
+    leaves: set[tuple[str, ...]] = set()
+    _declared_leaves(ROOT, leaves)
+    assert leaves == owners.keys(), (
+        f"declared without handler: {sorted(leaves - owners.keys())}; "
+        f"handled without declaration: {sorted(owners.keys() - leaves)}"
+    )
 
 
 @pytest.mark.parametrize(

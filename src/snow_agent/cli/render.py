@@ -35,6 +35,14 @@ def render_error(err: SnowError) -> None:
         print(f"  details: {json.dumps(err.details, ensure_ascii=False)}", file=sys.stderr)
 
 
+def stdout_is_tty() -> bool:
+    """Whether stdout is an interactive terminal; unavailable stdout is not."""
+    try:
+        return bool(sys.stdout is not None and sys.stdout.isatty())
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def render_host_line(host: dict[str, Any]) -> str:
     if host.get("transport") == "ssh":
         return (

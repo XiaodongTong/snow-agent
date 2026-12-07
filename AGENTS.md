@@ -49,6 +49,11 @@ config / doctor Job Scheduler     Task Store / Worker
 - 不擅自增加功能开关、默认禁用、灰度门控、手动启用或额外确认步骤；功能应随正常部署直接可用。实际必需的凭据、地址等部署参数与功能开关分开判断，能从现有配置确定的值不要求重复填写。
 - 日志不得泄漏凭据、令牌或用户消息正文。
 - `src/snow_agent` 的生产文件及运行时资源按实际字节计，每个文件上限为 51,200 字节。默认测试、CI 和 tag 发布共用 `python3 script/check_source_budget.py`。
+- 模块按命令族与职责归属，新增功能只改归属模块，避免并发开发时改到同一文件：
+  - CLI：一个命令族一个 `cli/<族名>.py`，handler 连同该族的 `HANDLERS` 表（命令路径到 handler）写在族模块内，`cli/app.py` 只合并各族的表并分发、不定义 handler；声明在 `core/command_declarations/`，服务在 `core/services/` 包（按领域分模块，包入口只聚合与再导出）。
+  - 内置 Agent Core：轮次事件类型在 `core/agent_events.py`，工具 schema 与参数校验在 `core/agent_tool_schemas.py`；只依赖事件的模块从 `agent_events` 导入。`models.yaml` 的解析与校验在 `core/agent_models_document.py`，`core/agent_models.py` 是其上的加载 / 选择 / 保存 API 并再导出 `ModelEntry` 与校验函数。
+  - TUI：`chat_app.py` 只做装配与命令路由，带流程的斜杠命令各自成模块；`transcript.py` 只做轮次编排，块家族在 `transcript_blocks.py`（输出内核）、`transcript_narration.py`、`transcript_tools.py`、`transcript_goal.py`，块家族只依赖输出内核、互不依赖。
+  - 依赖方向：`core` 不导入 `runtime` / `entrypoints` / `cli` / `adapters`，唯一例外是 `core/services/daemon.py` 驱动 daemon 启停与状态；全包不得出现 import 循环（含函数内导入）。以上边界由 `tests/test_source_architecture.py` 守护。
 - TUI 从 `entrypoints/tui.py` 延迟装配。终端驱动、控件和会话协调不依赖入口或 App，Core 不依赖 Textual 实现。会话协调器拥有轮次和 FIFO，编辑器拥有草稿与召回，呈现由无 Textual 依赖的追加式 transcript 层承担，首跑和聊天内向导共用一个设置组件。`agent chat` 不拥有屏幕：内联运行、不进备用屏、不开鼠标跟踪、没有自己的滚动条，对话行只追加打印进终端常规缓冲区（已打印的行不可再修改、删除或隐藏），滚动回看交给终端原生 scrollback；空闲且无弹窗时不向终端写字节（没有用户可见的状态变化就不重绘；草稿光标常亮不闪烁——inline 帧会经过常驻区左上角，输入法组词文本跟随终端光标）；`/new`、`/clear` 重置屏幕同样只滚动（常驻区先原地抹除），不发出擦屏或光标归位序列；终端尺寸变化（`SIGWINCH`）经 30ms 去抖、第 2 列游标查询与逐行 `CSI 2K` 只清除重折行后的旧常驻区（不发 `\x1b[2J` / `\x1b[H`，不按整屏高度上移到顶行；常驻区每一行都停在最后一列之前，避免软折行在变宽时和下一行拼接）并同步裁剪 `TurnTail`、刷新弹窗与光标定位；例外是首跑供应商向导，仍为全屏 App。
 - 内联弹窗共用卡片边界、选中标记与长列表位置提示。只读斜杠命令经追加式转录层呈现结构化结果。TUI 自有提示使用英文，常规快捷键采用 `ctrl+c`、`shift+enter`、`↑/↓`、`enter`、`esc` 等记法，同行提示以 `·` 分隔。
 - 涉及持久化结构变更时，考虑存量数据和新旧代码兼容。删除或重命名字段、改型、收紧约束、大批量回填等高风险操作，应单列方案并取得用户对具体变更及执行方案的明确授权。

@@ -57,7 +57,9 @@ def run_skill_command(app: Any, text: str) -> bool:
         invocation = resolver(text)
     except SnowError as err:
         app._input.set_draft("")
-        app._writer.post_line(app._command_error_text(err, text.split(" ", 1)[0]), "error")
+        app._writer.post_line(
+            app._session_commands.command_error_text(err, text.split(" ", 1)[0]), "error"
+        )
         return True
     if invocation is None:
         return False

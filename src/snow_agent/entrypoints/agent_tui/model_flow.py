@@ -1,0 +1,125 @@
+"""``/model``: pick a model and a thinking intensity, or switch by model id.
+
+The flow reads the chat app's model entries and the conversation's current
+model, opens the pickers and applies the confirmed selection (including the
+remembered default). It owns no state of its own: the app routes the command
+here and the pickers live in ``pickers.py``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+from ...core.errors import SnowError
+from .pickers import _THINKING_CANCEL, ModelPickerScreen, ThinkingPickerScreen, thinking_preselect
+
+
+class ModelFlow:
+    """The ``/model`` command: searchable picker, direct switch, entry switch."""
+
+    def __init__(self, app: Any) -> None:
+        self._app = app
+
+    def run(self, argument: str) -> None:
+        if self._app.turn_running:
+            self._app._writer.post_line(
+                "Finish or cancel the current turn before switching models.", "note"
+            )
+            return
+        self._app._input.set_draft("")
+        self._open_model_flow(argument or None)
+
+    def _open_model_flow(self, argument: str | None) -> None:
+        """/model [ID]: searchable picker, or direct switch by id."""
+        if argument:
+            entry = next((item for item in self._app._entries if item.id == argument), None)
+            if entry is None:
+                self._app._writer.post_line(
+                    f"/model: no model id {argument!r}; run /model without"
+                    " arguments to pick from the list.",
+                    "error",
+                )
+                return
+            self._push_thinking_flow(entry)
+            return
+        self._app.push_screen(
+            ModelPickerScreen(
+                self._model_groups(),
+                self._app.current_entry.id,
+                self._app.current_thinking,
+                self._app.cancel_exit_window,
+            ),
+            self._model_flow_result,
+        )
+
+    def _model_flow_result(self, result: Any) -> None:
+        if result is None:
+            self._app._input.focus()
+            return
+        entry, thinking = result
+        self.switch_entry(entry, thinking)
+        self._app._input.focus()
+
+    def _push_thinking_flow(self, entry: Any) -> None:
+        """Open the thinking picker for ``entry`` and apply on confirm."""
+        from ...core.agent_models import thinking_choices
+
+        choices = thinking_choices(entry)
+        if not choices:
+            self.switch_entry(entry, None)
+            self._app._input.focus()
+            return
+        self._app.push_screen(
+            ThinkingPickerScreen(
+                entry.id,
+                choices,
+                thinking_preselect(entry, choices, self._app.current_thinking),
+                self._app.cancel_exit_window,
+            ),
+            self._thinking_flow_result(entry),
+        )
+
+    def _thinking_flow_result(self, entry: Any) -> Callable[[Any], None]:
+        def _apply(choice: Any) -> None:
+            if choice is _THINKING_CANCEL:
+                return  # cancelled: nothing changes
+            self.switch_entry(entry, choice)
+            self._app._input.focus()
+
+        return _apply
+
+    def _model_groups(self) -> list[tuple[str, tuple[Any, ...]]]:
+        from ...core.agent_models import group_by_provider
+
+        return group_by_provider(self._app._entries)
+
+    def switch_entry(self, entry: Any, thinking: Any) -> None:
+        """Apply a confirmed model selection to the current conversation."""
+        try:
+            if not self._app._chat.switch_model(entry, thinking):
+                return
+        except SnowError as err:
+            self._app._writer.post_line(
+                f"Switch to {entry.id} failed ({err.code}); keeping {self._app.current_entry.id}.",
+                "error",
+            )
+            return
+        except Exception:  # noqa: BLE001 - a broken switch keeps the session
+            self._app._writer.post_line(
+                f"Switch to {entry.id} failed; keeping {self._app.current_entry.id}.", "error"
+            )
+            return
+        from ...core.agent_sessions import remember_model_selection
+
+        try:
+            remember_model_selection(self._app._config_path, entry.id, self._app.current_thinking)
+        except SnowError as err:
+            self._app._writer.post_line(f"default model not saved ({err.code}).", "error")
+        else:
+            self._app._default_model_id = entry.id
+        note = f"Switched to {entry.id}."
+        if self._app.current_thinking is not None:
+            note = f"Switched to {entry.id} ({self._app.current_thinking.label})."
+        self._app._screen_reset.start(note)
+        self._app._update_status_model()

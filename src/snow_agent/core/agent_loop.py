@@ -69,6 +69,19 @@ from .agent_background import (
     format_orphaned_background_notice,
 )
 from .agent_capability_tools import AgentTools
+from .agent_events import (
+    BackgroundNotificationDelivered,
+    SteerInjected,
+    TextDelta,
+    ThinkingDelta,
+    ToolCallFinished,
+    ToolCallStarted,
+    TurnCancelled,
+    TurnEvent,
+    TurnFailed,
+    TurnFinished,
+    UsageUpdated,
+)
 from .agent_inbox import InboxItem, SessionInbox
 from .agent_models import ModelEntry, ThinkingChoice, read_api_key
 from .agent_plan import AUTO, MODES, PLAN, PLAN_MODE_DIRECTIVE, mode_of
@@ -108,165 +121,6 @@ _TIMED_OUT = object()
 #: Returned by :meth:`AgentSession._run_tool_interruptibly` when cancellation
 #: won while the tool was running; the result of that call is discarded.
 _CANCELLED_MID_TOOL = object()
-
-
-@dataclass(frozen=True)
-class TextDelta:
-    """One incremental chunk of the model's answer text."""
-
-    text: str
-
-
-@dataclass(frozen=True)
-class ThinkingDelta:
-    """One incremental chunk of the model's reasoning (display only).
-
-    Re-emitted from the adapter beside the answer stream; the text is never
-    folded into the reply, the history or any log output.
-    """
-
-    text: str
-
-
-@dataclass(frozen=True)
-class ToolCallStarted:
-    """A tool call is about to execute.
-
-    ``arguments`` carries the JSON-parsed arguments of a valid call and
-    ``raw_args`` the unparsed argument fragment of an ``invalid_params``
-    call; exactly one of them is set (both default to ``None`` for callers
-    that construct the event with only the positional fields).
-    """
-
-    name: str
-    call_id: str
-    arguments: dict[str, Any] | None = None
-    raw_args: str | None = None
-
-
-@dataclass(frozen=True)
-class ToolCallFinished:
-    """A tool call returned its result envelope to the model.
-
-    ``result`` carries the (size-bounded) result envelope exactly as the
-    model received it, so a UI can render call details without re-reading
-    the workspace; ``duration_ms`` records wall-clock execution time;
-    ``display`` carries optional display-only metadata (such as line-numbered
-    Edit / Write diffs) that never joins the model history. All trailing
-    fields default to ``None`` for positional compatibility.
-    """
-
-    name: str
-    call_id: str
-    ok: bool
-    error_code: str | None = None
-    result: dict[str, Any] | None = None
-    duration_ms: int | None = None
-    display: dict[str, Any] | None = None
-
-
-@dataclass(frozen=True)
-class UsageUpdated:
-    """The usage / context occupancy changed after a model sub-request.
-
-    Emitted once per sub-request right after the assistant message joined
-    the history, carrying the tracker's current snapshot; display-only
-    (the transcript never prints it).
-    """
-
-    snapshot: ContextUsageSnapshot
-
-
-@dataclass(frozen=True)
-class TurnFinished:
-    """The model produced the final answer for this turn.
-
-    ``files`` lists what the turn changed (``FileChange`` entries with
-    ``path`` and ``change`` of ``"created"`` / ``"modified"``), in
-    first-change order; shell-side edits are not tracked. ``usage`` carries
-    the session usage snapshot at turn end, or ``None`` when the running
-    session predates usage tracking.
-    """
-
-    reply: str
-    files: tuple[FileChange, ...]
-    usage: ContextUsageSnapshot | None = None
-
-
-@dataclass(frozen=True)
-class SteerInjected:
-    """Pending steer messages injected at a safe step boundary.
-
-    Emitted only after every tool call of the finished batch is paired with
-    its result (or after a tool-free response), never mid-stream and never
-    inside a tool batch. The messages are already part of the neutral history
-    when this event is yielded; queue items are never included.
-    """
-
-    items: tuple[InboxItem, ...]
-
-    @property
-    def texts(self) -> tuple[str, ...]:
-        return tuple(item.text for item in self.items)
-
-
-@dataclass(frozen=True)
-class BackgroundNotificationDelivered:
-    """Completed background work notifications injected at a safe step boundary."""
-
-    notifications: tuple[BackgroundDelivery, ...]
-
-
-@dataclass(frozen=True)
-class TurnFailed:
-    """The turn failed; the conversation was restored to its snapshot.
-
-    ``rolled_back_steers`` lists the steer messages that had already been
-    injected into this turn's history and were rolled back with it; their
-    text stays recoverable in the UI draft history and pending inbox items
-    were never consumed. ``rolled_back_notifications`` lists background
-    completions rolled back into the delivery queue for a later turn.
-    """
-
-    code: str
-    message: str
-    next_steps: tuple[str, ...]
-    files: tuple[FileChange, ...]
-    rolled_back_steers: tuple[InboxItem, ...] = ()
-    usage: ContextUsageSnapshot | None = None
-    rolled_back_notifications: tuple[BackgroundDelivery, ...] = ()
-
-
-@dataclass(frozen=True)
-class TurnCancelled:
-    """The turn was cancelled; the conversation was restored to its snapshot.
-
-    ``rolled_back_steers`` lists the steer messages injected into this turn
-    and rolled back together with it (see :class:`TurnFailed`).
-    ``terminated_background`` lists background commands spawned by this
-    cancelled turn that were terminated with it (commands from earlier
-    finished turns stay alive).
-    """
-
-    files: tuple[FileChange, ...]
-    rolled_back_steers: tuple[InboxItem, ...] = ()
-    usage: ContextUsageSnapshot | None = None
-    rolled_back_notifications: tuple[BackgroundDelivery, ...] = ()
-    terminated_background: tuple[BackgroundCommandInfo, ...] = ()
-
-
-TurnEvent = (
-    TextDelta
-    | ThinkingDelta
-    | ToolCallStarted
-    | ToolCallFinished
-    | SteerInjected
-    | BackgroundNotificationDelivered
-    | UsageUpdated
-    | TurnFinished
-    | TurnFailed
-    | TurnCancelled
-)
 
 
 @dataclass

@@ -1213,7 +1213,7 @@ def test_list_detects_an_executor_that_predates_the_split(
             "pagination": {"limit": 10, "has_more": False, "next_cursor": None},
         }
 
-    monkeypatch.setattr(services, "remote_call", fake_remote_call)
+    monkeypatch.setattr(services.delegation, "remote_call", fake_remote_call)
     with pytest.raises(SnowError) as err:
         services.list_delegations()
     assert err.value.code == "executor_list_type_unsupported"
@@ -1428,7 +1428,7 @@ def test_submit_title_rpc_passthrough_and_legacy_client(
         captured.update({"host": host, "op": op, "params": params})
         return {"task_id": "t-remote", "state": "queued"}
 
-    monkeypatch.setattr(services, "remote_call", fake_remote_call)
+    monkeypatch.setattr(services.delegation, "remote_call", fake_remote_call)
     services.submit_delegation(
         cwd=str(repo), agent="codex", task="plan", title="Remote title"
     )
@@ -1606,7 +1606,7 @@ def test_cli_task_list_colors_tty_and_no_color(
     snow_config: Path, tmp_path: Path, capsys: pytest.CaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from snow_agent.cli import app
+    from snow_agent.cli import task_view
 
     repo = make_repo(tmp_path / "repo")
     store = TaskStore()
@@ -1625,7 +1625,7 @@ def test_cli_task_list_colors_tty_and_no_color(
         terminal_at="2026-11-22T03:00:00+00:00",
     )
     monkeypatch.delenv("NO_COLOR", raising=False)
-    monkeypatch.setattr(app, "_stdout_is_tty", lambda: True)
+    monkeypatch.setattr(task_view, "stdout_is_tty", lambda: True)
     assert run_cli(["task", "list", "--cwd", str(repo)]) == 0
     text = capsys.readouterr().out
     assert "\x1b[1mQUEUE\x1b[0m" in text
@@ -1657,7 +1657,7 @@ def test_cli_task_list_colors_tty_and_no_color(
 
     # a non-tty stdout stays plain even without NO_COLOR
     monkeypatch.delenv("NO_COLOR", raising=False)
-    monkeypatch.setattr(app, "_stdout_is_tty", lambda: False)
+    monkeypatch.setattr(task_view, "stdout_is_tty", lambda: False)
     assert run_cli(["task", "list", "--cwd", str(repo)]) == 0
     assert "\x1b[" not in capsys.readouterr().out
 
@@ -1671,7 +1671,7 @@ def test_cli_task_list_shows_persisted_model_pins(
     Text keeps the agent name when the pin is absent or unreadable, and the
     model segment uses the same dim style that disappears under NO_COLOR.
     """
-    from snow_agent.cli import app
+    from snow_agent.cli import task_view
     from snow_agent.core.model_selection import ModelSelection, write_selection
 
     monkeypatch.setattr(task_transport, "_require_daemon", lambda store: None)
@@ -1811,7 +1811,7 @@ def test_cli_task_list_shows_persisted_model_pins(
     assert shown_hot["model_selection_request"]["reasoning"] == "high"
 
     monkeypatch.delenv("NO_COLOR", raising=False)
-    monkeypatch.setattr(app, "_stdout_is_tty", lambda: True)
+    monkeypatch.setattr(task_view, "stdout_is_tty", lambda: True)
     assert run_cli(["task", "list", "--cwd", str(repo), "--limit", "20"]) == 0
     colored = capsys.readouterr().out
     assert "\x1b[2mgpt-6.2-sol (high)\x1b[0m" in colored
@@ -1830,7 +1830,7 @@ def test_cli_task_list_shows_persisted_model_pins(
     assert f"{zcode} · zcode · GLM-5.3-Flash (high)" in no_color
 
     monkeypatch.delenv("NO_COLOR", raising=False)
-    monkeypatch.setattr(app, "_stdout_is_tty", lambda: False)
+    monkeypatch.setattr(task_view, "stdout_is_tty", lambda: False)
     assert run_cli(["task", "list", "--cwd", str(repo), "--limit", "20"]) == 0
     plain = capsys.readouterr().out
     assert "\x1b[" not in plain
@@ -1852,7 +1852,9 @@ def test_cli_task_list_shows_persisted_model_pins(
             "pagination": {"limit": 10, "has_more": False, "next_cursor": None},
         }
 
-    monkeypatch.setattr(app.services, "list_delegations", legacy_executor)
+    from snow_agent.core import services
+
+    monkeypatch.setattr(services, "list_delegations", legacy_executor)
     assert run_cli(["task", "list", "--json"]) == 0
     legacy_json = json.loads(capsys.readouterr().out)
     assert "model_selection_request" not in legacy_json["tasks"][0]

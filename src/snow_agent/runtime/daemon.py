@@ -30,7 +30,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..core import delegation, task_archive
+from ..core import daemon_state, delegation, task_archive
+from ..core.daemon_state import read_pid_file
 from ..core.errors import SnowError
 from ..core.pairing import lan_addresses
 from ..core.task_store import TASK_STATES, TaskStore
@@ -53,14 +54,7 @@ class DaemonControl:
         self.store = store or TaskStore()
 
     def _read_pid_file(self) -> dict[str, Any] | None:
-        path = self.store.base_dir / "daemon.pid"
-        if not path.exists():
-            return None
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return None
-        return data if isinstance(data, dict) else None
+        return read_pid_file(self.store.base_dir)
 
     def listen_port(self) -> int | None:
         """The port this daemon listens on, when it was started with one."""
@@ -71,15 +65,7 @@ class DaemonControl:
         return port if isinstance(port, int) else None
 
     def running_pid(self) -> int | None:
-        data = self._read_pid_file()
-        if data is None:
-            return None
-        pid = data.get("pid")
-        if not isinstance(pid, int):
-            return None
-        if not process_alive(pid, data.get("started_at")):
-            return None
-        return pid
+        return daemon_state.running_pid(self.store.base_dir)
 
     def is_running(self) -> bool:
         return self.running_pid() is not None

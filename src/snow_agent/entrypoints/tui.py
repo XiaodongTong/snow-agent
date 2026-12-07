@@ -11,8 +11,8 @@ from ..core.errors import SnowError
 
 _LAZY_EXPORTS = {
     "AgentTuiApp": ".agent_tui.chat_app",
-    "ProviderSetupApp": ".agent_tui.setup_hosts",
-    "ProviderSetupScreen": ".agent_tui.setup_hosts",
+    "ProviderSetupApp": ".agent_tui.setup_app",
+    "ProviderSetupScreen": ".agent_tui.setup_screen",
 }
 
 
@@ -174,7 +174,7 @@ def _run_provider_setup(err: SnowError) -> Path | None:
     if not isinstance(raw, str) or not raw:
         _print_structured_error(err)
         return None
-    from .agent_tui.setup_hosts import ProviderSetupApp
+    from .agent_tui.setup_app import ProviderSetupApp
 
     app = ProviderSetupApp(config_path=Path(raw))
     app.run()
