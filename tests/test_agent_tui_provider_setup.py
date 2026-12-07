@@ -739,7 +739,8 @@ def test_connect_wizard_adds_second_provider_refreshes_picker_and_switch_keeps_c
     Saving merges the second provider into the loaded models.yaml (existing
     provider and default_model preserved), refreshes the grouped /model
     picker (both providers, non-selectable titles), and keeps the current
-    model and session until an explicit switch.
+    model and session until an explicit switch, which is then remembered as
+    the default for the next new session.
     """
     from snow_agent.core.agent_models import load_models_config, read_api_key
 
@@ -794,6 +795,8 @@ def test_connect_wizard_adds_second_provider_refreshes_picker_and_switch_keeps_c
             chat_text = transcript(app)
             assert key_marker not in chat_text  # the key never enters the chat
             assert app.query_one("#input", TextArea).has_focus
+            # the wizard merge alone keeps the existing default_model
+            assert load_models_config(config_path).default_id == "openai-cn/gpt-test"
 
             # the picker lists both providers under non-selectable titles and
             # keyboard navigation never rests on a title
@@ -833,7 +836,7 @@ def test_connect_wizard_adds_second_provider_refreshes_picker_and_switch_keeps_c
         "zhipu/glm-4.6",
         "zhipu/glm-4.7",
     ]
-    assert merged.default_id == "openai-cn/gpt-test"  # existing default preserved
+    assert merged.default_id == "zhipu/glm-4.7"  # the explicit switch is remembered
     assert read_api_key(merged.entries[0]) == "seed-key-1"
     assert read_api_key(merged.entries[1]) == key_marker
     # the running session's file tools read the saved config like any file
