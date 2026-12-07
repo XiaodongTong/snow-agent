@@ -3,9 +3,10 @@
 Runs the real daemon, workers and store against the scripted fake
 ``node <zcode.cjs>`` (single stdout envelope, ``--resume <id>``, ``--attach``
 plan snapshot, argv prompt; see conftest). Shared runtime invariants live in
-``test_delegation_loop.py``, ``test_delegation_recovery.py`` and
-``test_delegation_loop_opencode.py``; this module covers ZCode's envelope
-session lifecycle and adapter launch/stop/free contracts.
+``test_delegation_loop.py`` and ``test_delegation_recovery.py``; the inherited
+``JsonlProcess`` contracts run once in ``test_delegation_loop_opencode.py``.
+ZCode overrides the process class (envelope stdout, stop), so this module
+covers its envelope session lifecycle and adapter launch/stop/free contracts.
 """
 
 from __future__ import annotations

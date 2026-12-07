@@ -3,9 +3,12 @@
 Runs the real daemon, workers and store against the scripted fake
 ``cursor-agent`` (``system/init`` + ``result`` stream-json events,
 ``--resume <id>``, positional prompt; see conftest). Shared runtime invariants
-live in ``test_delegation_loop.py``, ``test_delegation_recovery.py`` and
-``test_delegation_loop_opencode.py``; this module pins Cursor's
-launch/resume/failure/cancel/adoption/free contracts.
+live in ``test_delegation_loop.py`` and ``test_delegation_recovery.py``, and
+the inherited ``JsonlProcess`` contracts run once in
+``test_delegation_loop_opencode.py``. This module pins Cursor's launch/resume
+argv, plus what its ``_cursor_launch`` supervisor and stderr redaction change:
+failure diagnostics, cancel killing the process group and worker-crash
+adoption.
 """
 
 from __future__ import annotations
@@ -50,10 +53,6 @@ def test_happy_path_single_repo(harness, tmp_path: Path) -> None:
     matrix.happy_path(harness, tmp_path)
 
 
-def test_missing_report_auto_resume_same_session(harness, tmp_path: Path) -> None:
-    matrix.missing_report_auto_resume_same_session(harness, tmp_path)
-
-
 def test_agent_exit_one_blocks_with_redacted_diagnostic(harness, tmp_path: Path) -> None:
     matrix.agent_exit_one_blocks_with_stderr_tail(
         harness, tmp_path, stderr_message="Grok Build / Cursor Agent CLI wrote to stderr"
@@ -86,19 +85,9 @@ def test_cli_alias_submission_and_rejected_task_dir(grok_harness, tmp_path, caps
     assert second == first[:-3] + first[-1:]
 
 
-def test_zero_event_round_gets_missing_report_continuation(
-    harness, tmp_path: Path
-) -> None:
-    matrix.zero_event_round_gets_missing_report_continuation(harness, tmp_path)
-
-
 def test_cancel_running_stops_process_group(harness, tmp_path: Path) -> None:
     matrix.cancel_running_stops_process_group(harness, tmp_path)
 
 
 def test_worker_crash_agent_round_adopted_and_completes(harness, tmp_path: Path) -> None:
     matrix.worker_crash_agent_round_adopted_and_completes(harness, tmp_path)
-
-
-def test_free_workflow_runs_prompt_without_commit(harness, tmp_path: Path) -> None:
-    matrix.free_workflow_runs_prompt_without_commit(harness, tmp_path)

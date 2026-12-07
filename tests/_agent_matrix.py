@@ -1,13 +1,16 @@
-"""Shared scenario matrix for the JSONL agent fakes (opencode/claude/agy/zcode/cursor).
+"""Shared scenario runners for the JSONL agent fakes (opencode/claude/agy/zcode/cursor).
 
 The per-target files (``test_delegation_loop_opencode.py``,
 ``test_delegation_loop_claude_code.py``, ``test_delegation_loop_antigravity.py``,
 ``test_delegation_loop_zcode.py``, ``test_delegation_loop_cursor.py``) bind
 their fake binary fixture to :func:`make_harness_fixture` and call the scenario
-runners below. The runners are agent-agnostic and mirror the codex coverage of
-``test_delegation_loop.py`` / ``test_delegation_recovery.py`` against the real
-daemon, real workers and the real SQLite store; only the agent binary is a
-scripted double (see ``PYFAKE_JSONL_AGENT`` in conftest). Envelope agents
+runners below. The runners are agent-agnostic and run against the real daemon,
+real workers and the real SQLite store; only the agent binary is a scripted
+double (see ``PYFAKE_JSONL_AGENT`` in conftest). Each scenario lives in one
+place: runtime invariants are tested in ``test_delegation_loop.py`` and
+``test_delegation_recovery.py`` (which call the agent-agnostic runners here),
+OpenCode runs the contracts every ``JsonlProcess`` target inherits, and the
+other targets add only the runners where their adapter differs. Envelope agents
 (zcode) differ where the session id only exists at round end: the crash-adoption
 runner below models the lost session handle, and per-target files add
 launch-argv/zero-envelope cases.
@@ -310,45 +313,6 @@ def happy_path(harness: JsonlAgentHarness, tmp_path: Path) -> None:
         assert "Goal: Complete the plan" in lines[0][-1]
 
 
-def fifo_b_then_c_same_project(harness: JsonlAgentHarness, tmp_path: Path) -> None:
-    repo = make_repo(tmp_path / "repo")
-    # per-plan variants: B lands on feature.py, C on feature2.py — deterministic
-    # regardless of which round the daemon starts first
-    harness.add_project(
-        repo,
-        variants={
-            "plan B": {
-                "files": [
-                    {"repo": str(repo), "path": "src/feature.py", "content": "VALUE = 1\n"}
-                ],
-                "changes": [{"repo": str(repo), "paths": ["src/feature.py"]}],
-            },
-            "plan C": {
-                "files": [
-                    {"repo": str(repo), "path": "src/feature2.py", "content": "VALUE = 2\n"}
-                ],
-                "changes": [{"repo": str(repo), "paths": ["src/feature2.py"]}],
-            },
-        },
-    )
-    task_b = harness.submit(repo, plan="plan B")
-    task_c = harness.submit(repo, plan="plan C")
-    assert task_b["task_id"] != task_c["task_id"]
-
-    # C is queued behind B while B holds the project's execution right
-    view_c = harness.wait_for(task_c["task_id"], "queued", timeout_s=15)
-    assert view_c["blocked_by"] == task_b["task_id"]
-    assert view_c["queue_position"] == 1
-
-    final_b = harness.wait_for(task_b["task_id"], "completed")
-    final_c = harness.wait_for(task_c["task_id"], "completed")
-    # B fully succeeded before C started: C's commit parent is B's head.
-    assert final_c["commits"][0]["parent"] == final_b["commits"][0]["head"]
-    # C used its own native session (independent context).
-    assert final_b["session"]["id"] != final_c["session"]["id"]
-    assert len(git("log", "--oneline", cwd=repo).splitlines()) >= 3
-
-
 def missing_report_auto_resume_same_session(
     harness: JsonlAgentHarness, tmp_path: Path
 ) -> None:
@@ -376,26 +340,6 @@ def missing_report_auto_resume_same_session(
     assert "implemented" in blocks[1]
 
 
-def duplicate_commit_report_does_not_commit_twice(
-    harness: JsonlAgentHarness, tmp_path: Path
-) -> None:
-    repo = make_repo(tmp_path / "repo")
-    baseline = git("rev-parse", "HEAD", cwd=repo)
-    harness.add_project(repo, commit_steps=["duplicate_report"])
-    task_id = harness.submit(repo)["task_id"]
-    final = harness.wait_for(task_id, "completed", timeout_s=120)
-
-    assert len(git("log", "--oneline", cwd=repo).splitlines()) == 2
-    head = git("rev-parse", "HEAD", cwd=repo)
-    assert head != baseline
-    assert final["commits"] == [{"repo": str(repo), "parent": baseline, "head": head}]
-    store = harness.store()
-    assert [a["kind"] for a in store.attempts_for(task_id, "commit")] == [
-        "start",
-    ]
-    assert len(store.steps_for(task_id, kind="commit_done")) == 1
-
-
 def late_report_within_grace_is_accepted(
     harness: JsonlAgentHarness, tmp_path: Path
 ) -> None:
@@ -420,53 +364,6 @@ def late_report_within_grace_is_accepted(
     content = result_path.read_text(encoding="utf-8")
     assert content.splitlines()[0] == "0"
     assert "accepted" in content
-
-
-def late_report_after_grace_is_rejected_stale(
-    harness: JsonlAgentHarness, tmp_path: Path
-) -> None:
-    repo = make_repo(tmp_path / "repo")
-    harness.add_project(repo, implement_steps=["late_report", "slow_report"])
-    # Daemon enforces a 5s per-task respawn guard; fire the late reporter after
-    # round 2 has opened the IPC socket (t~5.2s..11.2s) so it hits stale_attempt.
-    harness.config["projects"][str(repo)]["implement"]["late_report_s"] = 6.5
-    harness.config["projects"][str(repo)]["implement"]["slow_report_s"] = 6.0
-    harness._write_config()
-    task_id = harness.submit(repo)["task_id"]
-
-    final = harness.wait_for(task_id, "completed", timeout_s=150)
-    assert final["commits"]
-
-    store = harness.store()
-    attempts = store.attempts_for(task_id, "implement")
-    assert [a["kind"] for a in attempts] == ["start", "missing_report"]
-    # the first round never got a report; the second one did
-    assert store.report_for(task_id, attempts[0]["attempt_id"], "implemented") is None
-    assert store.report_for(task_id, attempts[1]["attempt_id"], "implemented") is not None
-
-    # the detached late reporter's outcome: the report CLI must have been
-    # rejected as stale against the finished attempt
-    result_path = store.task_dir(task_id) / "late-report-result.txt"
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline and not result_path.exists():
-        time.sleep(0.5)
-    assert result_path.exists(), "the late reporter never recorded its outcome"
-    content = result_path.read_text(encoding="utf-8")
-    assert content.splitlines()[0] == "1"
-    assert "stale_attempt" in content
-
-
-def report_after_round_with_live_child_blocks(
-    harness: JsonlAgentHarness, tmp_path: Path
-) -> None:
-    repo = make_repo(tmp_path / "repo")
-    harness.add_project(repo, implement_steps=["child_alive"])
-    task_id = harness.submit(repo)["task_id"]
-    try:
-        final = harness.wait_for(task_id, "blocked")
-        assert final["error"]["code"] == "agent_processes_alive"
-    finally:
-        loop.stop_agent_groups(harness, task_id)
 
 
 def agent_exit_one_blocks_with_stderr_tail(
@@ -537,20 +434,6 @@ def zero_event_rounds_exhaust_budget_block(
     assert view["blocked_by"] is None
 
 
-def cancel_queued_task(harness: JsonlAgentHarness, tmp_path: Path) -> None:
-    repo = make_repo(tmp_path / "repo")
-    harness.add_project(repo, implement_steps=["hang"])
-    first = harness.submit(repo, plan="blocking plan")
-    second = harness.submit(repo, plan="queued plan")
-    harness.wait_for(first["task_id"], "running", stage="implement")
-    result = services.cancel_delegation(second["task_id"])
-    assert result["cancelled_now"] is True
-    view = harness.show(second["task_id"])
-    assert view["state"] == "cancelled"
-    services.cancel_delegation(first["task_id"])
-    harness.wait_for(first["task_id"], ("blocked", "cancelled"))
-
-
 def cancel_running_stops_process_group(
     harness: JsonlAgentHarness, tmp_path: Path
 ) -> None:
@@ -601,92 +484,6 @@ def agent_self_test_failure_blocks_then_resumes(
     kinds = [a["kind"] for a in store.attempts_for(task_id, "implement")]
     assert kinds[0] == "start"
     assert kinds[-1] == "resume"
-
-
-def no_change_task_completes_without_commit(
-    harness: JsonlAgentHarness, tmp_path: Path
-) -> None:
-    repo = make_repo(tmp_path / "repo")
-    baseline = git("rev-parse", "HEAD", cwd=repo)
-    harness.add_project(
-        repo,
-        files=[],
-        changes=[],
-        no_change=True,
-        validation=[{"repo": str(repo), "argv": [sys.executable, "-c", "print('ok')"]}],
-    )
-    task_id = harness.submit(repo)["task_id"]
-    final = harness.wait_for(task_id, "completed")
-    # a no-change completion records the fact per repository, never a commit
-    assert final["commits"] == [{"repo": str(repo), "no_change": True}]
-    assert git("rev-parse", "HEAD", cwd=repo) == baseline
-
-
-def invalid_commit_report_corrected_in_same_round(
-    harness: JsonlAgentHarness, tmp_path: Path
-) -> None:
-    repo = make_repo(tmp_path / "repo")
-    harness.add_project(repo, commit_steps=["invalid_then_report"], implement_steps=["report"])
-    task_id = harness.submit(repo)["task_id"]
-    final = harness.wait_for(task_id, "completed")
-    store = harness.store()
-    assert (store.task_dir(task_id) / "rejected-report.json").exists()
-    assert len(store.attempts_for(task_id, "commit")) == 1
-    assert len(git("log", "--oneline", cwd=repo).splitlines()) == 2
-    assert final["commits"][0]["head"] == git("rev-parse", "HEAD", cwd=repo)
-
-
-def multi_repo_partial_commit_failure_resumes(
-    harness: JsonlAgentHarness, tmp_path: Path
-) -> None:
-    wk = tmp_path / "wk"
-    repo_a = make_repo(wk / "repoA")
-    repo_b = make_repo(wk / "repoB")
-    base_a = git("rev-parse", "HEAD", cwd=repo_a)
-    base_b = git("rev-parse", "HEAD", cwd=repo_b)
-    harness.add_project(
-        wk,
-        files=[
-            {"repo": str(repo_a), "path": "src/a.py", "content": "A = 1\n"},
-            {"repo": str(repo_b), "path": "src/b.py", "content": "B = 1\n"},
-        ],
-        changes=[
-            {"repo": str(repo_a), "paths": ["src/a.py"]},
-            {"repo": str(repo_b), "paths": ["src/b.py"]},
-        ],
-        validation=[
-            {"repo": str(repo_a), "argv": [sys.executable, "-c", "print('a ok')"]},
-            {"repo": str(repo_b), "argv": [sys.executable, "-c", "print('b ok')"]},
-        ],
-    )
-    hook = repo_b / ".git" / "hooks" / "pre-commit"
-    hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-    hook.chmod(0o755)
-
-    task_id = harness.submit(wk)["task_id"]
-    final = harness.wait_for(task_id, "paused", timeout_s=150)
-    assert final["error"]["code"] == "agent_failed"
-    # repo A kept its successful commit; repo B has none
-    head_a = git("rev-parse", "HEAD", cwd=repo_a)
-    assert head_a != base_a
-    assert git("rev-parse", "HEAD", cwd=repo_b) == base_b
-    store = harness.store()
-    assert [s["detail"]["repo"] for s in store.steps_for(task_id, kind="commit_done")] == [
-        str(repo_a)
-    ]
-
-    # fix the hook and resume: only repo B is committed now; repo A is not
-    # committed a second time
-    hook.unlink()
-    services.resume_delegation(task_id)
-    final = harness.wait_for(task_id, "completed", timeout_s=150)
-    assert git("rev-parse", "HEAD", cwd=repo_a) == head_a
-    head_b = git("rev-parse", "HEAD", cwd=repo_b)
-    assert head_b != base_b
-    assert final["commits"] == [
-        {"repo": str(repo_a), "parent": base_a, "head": head_a},
-        {"repo": str(repo_b), "parent": base_b, "head": head_b},
-    ]
 
 
 def worker_crash_agent_round_adopted_and_completes(
@@ -817,45 +614,6 @@ def plan_secret_stays_out_of_logs_store_and_show(
     dump = json.dumps(harness.show(task_id), ensure_ascii=False, default=str)
     assert marker not in dump
     assert token not in dump
-
-
-def submit_requires_daemon(snow_config: Path, agent: str) -> None:
-    repo = make_repo(snow_config.parent / "repo")
-    with pytest.raises(Exception) as err:  # noqa: B017 - mirrors loop's assertion
-        services.submit_delegation(cwd=str(repo), agent=agent, task="plan")
-    assert "daemon_not_running" in str(err.value)
-
-
-def invalid_implementation_report_corrected_in_same_round(
-    harness: JsonlAgentHarness, tmp_path: Path
-) -> None:
-    repo = make_repo(tmp_path / "repo")
-    harness.add_project(repo, implement_steps=["invalid_implementation_then_report"])
-    task_id = harness.submit(repo)["task_id"]
-    final = harness.wait_for(task_id, "completed")
-    store = harness.store()
-    assert (store.task_dir(task_id) / "rejected-implementation.json").exists()
-    assert len(store.attempts_for(task_id, "implement")) == 1
-    assert len(store.attempts_for(task_id, "commit")) == 1
-    assert not store.steps_for(task_id, kind="validation_run")
-    assert final["validation"][0]["source"] == "agent"
-
-
-def missing_commit_report_resumes_same_session(harness: JsonlAgentHarness, tmp_path: Path) -> None:
-    repo = make_repo(tmp_path / "repo")
-    harness.add_project(repo, commit_steps=["missing", "report"])
-    task_id = harness.submit(repo)["task_id"]
-    final = harness.wait_for(task_id, "completed")
-    store = harness.store()
-    assert [a["kind"] for a in store.attempts_for(task_id, "commit")] == [
-        "start", "missing_report",
-    ]
-    lines = argv_lines(harness)
-    assert len(lines) == 3
-    assert_round_argv(harness, lines[2], resumed=True, session_id=fake_session_id(store, task_id))
-    assert "missing committed report" in prompt_blocks(harness)[2]
-    assert "Do not modify code" in prompt_blocks(harness)[2]
-    assert len(final["commits"]) == 1
 
 
 FREE_PROMPT = "check each repo branch and write TEST-REPORT.md"
