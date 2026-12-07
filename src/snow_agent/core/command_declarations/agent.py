@@ -647,7 +647,10 @@ AGENT_RUN = _leaf(
             "model_stream_interrupted",
             "The response stream ended without a complete assistant message.",
         ),
-        ("model_request_timeout", "The model response exceeded the request timeout."),
+        (
+            "model_request_timeout",
+            "The provider stopped sending data for longer than the stall timeout.",
+        ),
         (
             "tool_execution_failed",
             "A tool call raised unexpectedly; the turn stopped with the"

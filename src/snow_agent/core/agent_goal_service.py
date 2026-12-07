@@ -32,7 +32,6 @@ from .agent_goal import (
     goal_to_public_dict,
 )
 from .agent_goal_verify import REVIEWER_PRIMER, GoalRunner, ReadOnlyAgentTools
-from .agent_loop import LoopLimits
 from .errors import SnowError
 
 #: stop_reason -> ``goal_*`` error code for the non-interactive CLI.
@@ -171,12 +170,11 @@ def agent_run_goal(
                 else entry
             )
 
-        def reviewer_factory(request_timeout: float) -> tuple[Any, str]:
+        def reviewer_factory() -> tuple[Any, str]:
             assert reviewer_entry is not None
             reviewer_session = make_session(
                 reviewer_entry,
                 ReadOnlyAgentTools(root),
-                limits=LoopLimits(request_timeout=request_timeout),
                 primer=REVIEWER_PRIMER,
             )
             return reviewer_session, read_api_key(reviewer_entry)

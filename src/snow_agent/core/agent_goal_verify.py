@@ -72,8 +72,6 @@ from .logutil import log_event
 _GIT_HINT_TIMEOUT = 2
 #: Cap of the tracked git hint text (UTF-8 bytes).
 _GIT_HINT_BYTES = 2048
-#: Base reviewer request timeout before the remaining-duration shrink.
-_REVIEWER_REQUEST_TIMEOUT = 180.0
 #: Reviewer tools: strictly read-only.
 REVIEWER_ALLOWED_TOOLS = ("Glob", "Grep", "Read")
 
@@ -257,9 +255,12 @@ class GoalRunner:
 
     One runner instance serves one start or resume; the caller keeps the
     state machine across pause/resume and builds a fresh runner per run.
-    ``reviewer_factory(request_timeout)`` must return ``(session, api_key)``
-    when the criteria enable the reviewer. ``request_pause`` is safe to call
-    from any thread and lands the goal in ``paused`` with the given reason.
+    ``reviewer_factory()`` must return ``(session, api_key)`` when the
+    criteria enable the reviewer. ``request_pause`` is safe to call from any
+    thread and lands the goal in ``paused`` with the given reason. A model
+    response has no time limit: the duration budget is enforced by
+    :meth:`_stop_at_duration_limit`, which pauses the goal whatever is in
+    flight once the active time is spent.
     """
 
     def __init__(
@@ -269,7 +270,7 @@ class GoalRunner:
         worker_session: Any,
         worker_api_key: str,
         workspace_root: Path,
-        reviewer_factory: Callable[[float], tuple[Any, str]] | None,
+        reviewer_factory: Callable[[], tuple[Any, str]] | None,
         persist_turn: Callable[[str, TurnFinished], None] | None = None,
     ) -> None:
         self._machine = machine
@@ -285,10 +286,6 @@ class GoalRunner:
         self._round_started_at: float | None = None
         self._reviewer_verdict: ReviewVerdict | None = None
         self.last_error: SnowError | None = None
-        limits = getattr(worker_session, "_limits", None)
-        self._original_timeout = (
-            float(limits.request_timeout) if hasattr(limits, "request_timeout") else None
-        )
 
     # ---- pause control -------------------------------------------------------------
 
@@ -317,12 +314,21 @@ class GoalRunner:
             except Exception:  # noqa: BLE001 - pausing must never raise
                 pass
 
-    def _shrink_request_timeout(self) -> None:
-        limits = getattr(self._worker, "_limits", None)
-        if not hasattr(limits, "request_timeout"):
-            return
-        remaining = self._machine.remaining_seconds()
-        limits.request_timeout = max(1.0, min(float(limits.request_timeout), remaining))
+    async def _stop_at_duration_limit(self) -> None:
+        """Pause the goal with ``STOP_MAX_DURATION`` once its active budget is spent.
+
+        The machine's clock only advances while the goal runs, so sleeping the
+        remaining budget covers this run: a pause ends the run and a resume
+        builds a fresh runner with the then-remaining budget. The pause lands
+        on whatever is in flight at that moment: a worker response, a check
+        or the reviewer.
+        """
+        while True:
+            remaining = self._machine.remaining_seconds()
+            if remaining <= 0:
+                self.request_pause(STOP_MAX_DURATION)
+                return
+            await asyncio.sleep(remaining)
 
     def _round_duration_ms(self) -> int:
         if self._round_started_at is None:
@@ -350,6 +356,7 @@ class GoalRunner:
             reviewer=machine.criteria.reviewer,
         )
         first = mode == "verify"
+        duration_limit = asyncio.create_task(self._stop_at_duration_limit())
         try:
             while True:
                 if not first:
@@ -360,7 +367,6 @@ class GoalRunner:
                         git_change_hint_sync, self._root
                     )
                     steering = machine.take_steering()
-                    self._shrink_request_timeout()
                     yield GoalRoundStarted(
                         machine.current_round, machine.budget.max_rounds, steering
                     )
@@ -416,9 +422,9 @@ class GoalRunner:
                     break
                 machine.advance_round()
         finally:
-            limits = getattr(self._worker, "_limits", None)
-            if self._original_timeout is not None and hasattr(limits, "request_timeout"):
-                limits.request_timeout = self._original_timeout
+            # Cancelling the watchdog cancels the sleep it waits on, so it can
+            # no longer request the pause and needs no await.
+            duration_limit.cancel()
             log_event(
                 "agent_goal_end",
                 goal_id=machine.goal_id,
@@ -468,7 +474,6 @@ class GoalRunner:
         if self._cancel_event.is_set():
             machine.pause(self._pause_reason)
             return
-        self._shrink_request_timeout()
         terminal: Any = None
         terminal_seen = False
         stream = (
@@ -680,13 +685,11 @@ class GoalRunner:
             )
             return
         machine.begin_verify("reviewer")
-        remaining = machine.remaining_seconds()
-        if remaining <= 0:
+        if machine.remaining_seconds() <= 0:
             machine.pause(STOP_MAX_DURATION)
             return
-        request_timeout = max(1.0, min(_REVIEWER_REQUEST_TIMEOUT, remaining))
         try:
-            session, api_key = self._reviewer_factory(request_timeout)
+            session, api_key = self._reviewer_factory()
         except SnowError as err:
             machine.pause(STOP_REVIEWER_FAILED)
             self.last_error = err

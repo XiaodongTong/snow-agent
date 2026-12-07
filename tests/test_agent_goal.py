@@ -51,7 +51,7 @@ from snow_agent.core.agent_goal_verify import (
     git_change_hint_sync,
     run_goal_check,
 )
-from snow_agent.core.agent_loop import TurnFinished
+from snow_agent.core.agent_loop import TurnCancelled, TurnFinished
 from snow_agent.core.agent_shell import BashTool
 from snow_agent.core.agent_tools import FileChange
 from snow_agent.core.errors import SnowError
@@ -675,7 +675,7 @@ def _drive(
 ) -> list[Any]:
     """Run one GoalRunner to its end and return the events it produced."""
 
-    def factory(_request_timeout: float) -> tuple[_FakeSession, str]:
+    def factory() -> tuple[_FakeSession, str]:
         assert reviewer is not None
         return reviewer, "reviewer-key"
 
@@ -832,8 +832,9 @@ def test_runner_resume_after_pause_before_review_reruns_verification(tmp_path: P
 
 
 def test_runner_stops_at_duration_budget(tmp_path: Path, fake_clock: _FakeClock) -> None:
-    """Active time past --max-duration stops the loop after the round that
-    outlived it; the resume needs a larger duration budget."""
+    """Active time past --max-duration pauses the goal. The budget here runs
+    out right after the round's review, so the round is recorded and the loop
+    stops before the next one; the resume needs a larger duration budget."""
     machine = make_machine(
         objective="write the feature",
         criteria=GoalCriteria(),
@@ -853,6 +854,40 @@ def test_runner_stops_at_duration_budget(tmp_path: Path, fake_clock: _FakeClock)
     with pytest.raises(SnowError):
         machine.resume()
     assert machine.resume(max_duration_seconds=60.0) == "round"
+
+
+def test_runner_pauses_when_duration_runs_out_mid_turn(
+    tmp_path: Path, fake_clock: _FakeClock
+) -> None:
+    """The duration budget bounds the goal's active time, not single requests:
+    when it runs out while the worker is still responding, the response is
+    cancelled and the goal pauses with max_duration instead of failing."""
+
+    class _SlowWorker(_FakeSession):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.cancelled = asyncio.Event()
+
+        async def run_turn(self, user_text: str, api_key: str):
+            self.turn_texts.append(user_text)
+            fake_clock.advance(30.0)  # the response outlives the 10s budget
+            await self.cancelled.wait()
+            yield TurnCancelled(files=())
+
+        def cancel(self) -> None:
+            self.cancelled.set()
+
+    machine = make_machine(
+        objective="write the feature",
+        criteria=GoalCriteria(),
+        budget=GoalBudget(max_duration_seconds=10.0),
+    )
+    worker = _SlowWorker()
+    machine.start()
+    _drive(machine, worker, tmp_path)
+    assert worker.cancelled.is_set()
+    assert machine.status == "paused" and machine.stop_reason == STOP_MAX_DURATION
+    assert machine.completed_rounds == 0 and len(worker.turn_texts) == 1
 
 
 # ---- log hygiene ----------------------------------------------------------------------------

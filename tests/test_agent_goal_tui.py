@@ -123,7 +123,7 @@ def test_goal_reviewer_loop_reaches_achieved(tmp_path: Path,entries) -> None:
             {"gpt-6-luna": worker},
             first,
             second,
-            reviewer_factory=lambda entry, tools, timeout: reviewer,
+            reviewer_factory=lambda entry, tools: reviewer,
         )
         async with app.run_test() as pilot:
             await start_goal(app, pilot, "/goal create a.md and b.md")
@@ -165,7 +165,7 @@ def test_goal_steering_while_running_and_recall(tmp_path: Path,entries) -> None:
             {"gpt-6-luna": worker},
             first,
             second,
-            reviewer_factory=lambda entry, tools, timeout: reviewer,
+            reviewer_factory=lambda entry, tools: reviewer,
         )
         async with app.run_test() as pilot:
             await start_goal(app, pilot, "/goal build the feature")
@@ -205,7 +205,7 @@ def test_goal_ctrl_c_pauses_then_resume_completes(tmp_path: Path,entries) -> Non
             {"gpt-6-luna": worker},
             first,
             second,
-            reviewer_factory=lambda entry, tools, timeout: reviewer,
+            reviewer_factory=lambda entry, tools: reviewer,
         )
         async with app.run_test() as pilot:
             await start_goal(app, pilot, "/goal long running objective")
@@ -301,7 +301,7 @@ def test_goal_steering_beats_premature_achieved(tmp_path: Path,entries) -> None:
             {"gpt-6-luna": worker},
             first,
             second,
-            reviewer_factory=lambda entry, tools, timeout: reviewer,
+            reviewer_factory=lambda entry, tools: reviewer,
         )
         async with app.run_test() as pilot:
             await start_goal(app, pilot, "/goal build the feature")
@@ -501,7 +501,7 @@ def test_goal_session_info_shows_goal_line(tmp_path: Path,entries) -> None:
             {"gpt-6-luna": worker},
             first,
             second,
-            reviewer_factory=lambda entry, tools, timeout: reviewer,
+            reviewer_factory=lambda entry, tools: reviewer,
         )
         async with app.run_test() as pilot:
             await start_goal(app, pilot, "/goal quick one")
