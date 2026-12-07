@@ -25,7 +25,14 @@ from typing import Any
 import httpx2
 import pytest
 
-from snow_agent.core import agent_loop, model_adapter, model_anthropic, model_openai, model_thinking
+from snow_agent.core import (
+    agent_loop,
+    model_adapter,
+    model_anthropic,
+    model_openai,
+    model_thinking,
+    model_transport,
+)
 from snow_agent.core.agent_loop import (
     AgentSession,
     LoopLimits,
@@ -729,45 +736,148 @@ def test_turn_events_carry_created_and_modified_files(tmp_path, monkeypatch):
     assert collected[-1].files == (FileChange("out/new.md", "created"),)
 
 
-def test_adapter_failure_maps_code_and_restores_history(tmp_path, monkeypatch):
+@pytest.mark.parametrize("code", ["model_auth_failed", "model_request_timeout"])
+def test_adapter_failure_maps_code_and_restores_history(tmp_path, monkeypatch, code):
     failure = SnowError(
-        "model_auth_failed",
+        code,
         "The endpoint rejected the credentials (HTTP 401).",
     )
     session, fake, _tools = _make_session(tmp_path, monkeypatch, [failure])
     events = _collect(session)
     assert isinstance(events[-1], TurnFailed)
-    assert events[-1].code == "model_auth_failed"
+    assert events[-1].code == code
     assert events[-1].message == failure.message
     assert events[-1].files == ()
     assert len(fake.requests) == 1
     assert session.history_len == 0
 
 
-def test_request_timeout(tmp_path, monkeypatch):
-    finally_ran = {"value": False}
+def test_sdk_clients_use_the_stall_timeout_without_a_total_limit():
+    """Both transports wait out the stall timeout and never cap a whole
+    response: the official SDK default."""
 
-    def stalled_stream() -> Any:
-        async def gen() -> Any:
+    async def check() -> None:
+        clients = [
+            model_transport._openai_sdk_client("https://api.openai.com/v1", "key-1"),
+            model_transport._anthropic_sdk_client("https://api.anthropic.com", "key-1"),
+        ]
+        try:
+            for client in clients:
+                assert client.timeout.read == 600.0
+                assert client.timeout.connect == model_transport._HTTP_CONNECT_TIMEOUT
+        finally:
+            for client in clients:
+                await client.close()
+
+    asyncio.run(check())
+
+
+def test_transport_timeouts_map_to_model_request_timeout(tmp_path, monkeypatch):
+    """A stalled transport is the only source of ``model_request_timeout``.
+    Both SDKs wrap httpx2 timeouts in ``APITimeoutError``, and the exception
+    they chain tells a failed connection from a stream that stopped sending."""
+    schemas = _tools_schemas(tmp_path)
+
+    def _stall(seam: str, entry: ModelEntry, error: Exception) -> SnowError:
+        fake = FakeAnthropicHttp().install(monkeypatch, seam)
+        fake.responses.append(error)
+        adapter = model_adapter.build_adapter(entry)
+        with pytest.raises(SnowError) as exc:
+            _run_all(adapter.stream([], schemas, "secret-key-1"))
+        assert exc.value.code == "model_request_timeout"
+        assert "secret-key-1" not in exc.value.message
+        assert "secret-key-1" not in json.dumps(exc.value.details)
+        return exc.value
+
+    for seam, entry in (
+        ("_openai_sdk_client", OPENAI_ENTRY),
+        ("_anthropic_sdk_client", ANTHROPIC_ENTRY),
+    ):
+        silent = _stall(seam, entry, httpx2.ReadTimeout("read timed out"))
+        assert f"sent no data for {model_transport._STALL_TIMEOUT:g}s" in silent.message
+        assert entry.id in silent.message
+        assert "read timed out" not in silent.message
+        assert any("unreachable or too slow" in step for step in silent.next_steps)
+        refused = _stall(seam, entry, httpx2.ConnectTimeout("connect timed out"))
+        assert (
+            f"did not connect within {model_transport._HTTP_CONNECT_TIMEOUT:g}s"
+            in refused.message
+        )
+
+
+def test_response_outlives_the_stall_timeout_while_data_flows(monkeypatch):
+    """Over a real socket, through the SDK client the adapters build: a
+    response may take longer than the stall timeout as long as data keeps
+    arriving, and only silence fails it. A reasoning model at a high effort
+    streams one answer for minutes; a total limit cut that answer."""
+
+    async def scenario(*, silent: bool) -> tuple[list[Any], float]:
+        monkeypatch.setattr(model_transport, "_STALL_TIMEOUT", 0.5)
+
+        def frame(finish: str | None) -> bytes:
+            chunk = {"choices": [{"index": 0, "delta": {"content": "x"}, "finish_reason": finish}]}
+            body = f"data: {json.dumps(chunk)}\n\n".encode()
+            return b"%x\r\n%s\r\n" % (len(body), body)
+
+        async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
             try:
-                await asyncio.sleep(30)
-                yield AdapterTextDelta("late")
+                await reader.readuntil(b"\r\n\r\n")
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                    b"Transfer-Encoding: chunked\r\n\r\n"
+                )
+                await writer.drain()
+                await asyncio.sleep(0.1)
+                writer.write(frame(None))
+                await writer.drain()
+                if silent:
+                    # Hold the connection open and send nothing until the
+                    # client gives up and closes its side.
+                    await reader.read()
+                    return
+                for index in range(1, 10):
+                    # Ten frames 0.1s apart: about twice the stall timeout in all.
+                    await asyncio.sleep(0.1)
+                    writer.write(frame("stop" if index == 9 else None))
+                    await writer.drain()
+                writer.write(b"0\r\n\r\n")
+                await writer.drain()
+            except (ConnectionError, asyncio.CancelledError):
+                pass
             finally:
-                finally_ran["value"] = True
+                writer.close()
 
-        return gen()
+        server = await asyncio.start_server(handler, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        entry = ModelEntry(
+            "local/stall",
+            "local",
+            "openai",
+            f"http://127.0.0.1:{port}/v1",
+            "m",
+            Path("/cfg/k.env"),
+        )
+        events: list[Any] = []
+        started = time.monotonic()
+        try:
+            async for event in model_adapter.build_adapter(entry).stream([], [], "key-1"):
+                events.append(event)
+        except SnowError as err:
+            events.append(err)
+        finally:
+            server.close()
+            await server.wait_closed()
+        return events, time.monotonic() - started
 
-    limits = LoopLimits(request_timeout=0.05)
-    session, fake, _tools = _make_session(
-        tmp_path, monkeypatch, [stalled_stream], limits=limits
-    )
-    events = _collect(session)
-    assert isinstance(events[-1], TurnFailed)
-    assert events[-1].code == "model_request_timeout"
-    assert len(fake.requests) == 1
-    assert session.history_len == 0
-    assert fake.closed_streams == 1  # the timed-out stream was closed
-    assert finally_ran["value"]  # the adapter's finally ran before aclose
+    flowing, elapsed = asyncio.run(scenario(silent=False))
+    assert [event.text for event in flowing if isinstance(event, AdapterTextDelta)] == ["x"] * 10
+    assert isinstance(flowing[-1], StreamDone)
+    assert elapsed > 0.5  # the whole response outlived the stall timeout
+
+    silent, _elapsed = asyncio.run(scenario(silent=True))
+    assert isinstance(silent[-1], SnowError)
+    assert silent[-1].code == "model_request_timeout"
+    assert "sent no data for 0.5s" in silent[-1].message
 
 
 def test_cancel_mid_stream_restores_and_next_turn_works(tmp_path, monkeypatch):
@@ -1160,10 +1270,7 @@ def test_turn_in_progress_guard(tmp_path, monkeypatch):
 
             return gen()
 
-        limits = LoopLimits(request_timeout=5.0)
-        session, fake, _tools = _make_session(
-            tmp_path, monkeypatch, [blocked_stream], limits=limits
-        )
+        session, fake, _tools = _make_session(tmp_path, monkeypatch, [blocked_stream])
         turn = session.run_turn("first", "key-1")
         await turn.__anext__()  # start the turn; it now blocks mid-stream
         code = ""

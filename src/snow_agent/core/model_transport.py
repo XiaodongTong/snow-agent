@@ -10,8 +10,11 @@ from .agent_models import ModelEntry
 from .errors import SnowError
 from .logutil import log_event
 
-#: loop keeps its own per-request deadline on top of this guard.
-_HTTP_TIMEOUT = 120.0
+#: Stall timeout (seconds) of the SDK transports: the official SDK default.
+#: httpx applies it to every silent stretch of a request, so a response may
+#: stream for any length of time and fails only when the provider sends
+#: nothing this long (a reasoning model sends nothing while it reasons).
+_STALL_TIMEOUT = 600.0
 
 #: Connect timeout (seconds) for the model transports.
 _HTTP_CONNECT_TIMEOUT = 30.0
@@ -44,9 +47,8 @@ def _openai_sdk_client(base_url: str, api_key: str) -> Any:
     """Build the ``openai`` SDK client for Chat Completions and Responses requests.
 
     Module-level seam so tests inject a client bound to a scripted
-    transport. The SDK retries nothing (``max_retries=0``): the agent
-    loop owns the deadlines and cancellation semantics, so a silent
-    retry would break both.
+    transport. The SDK retries nothing (``max_retries=0``): a silent
+    retry would break the agent loop's cancellation semantics.
     """
     import httpx2
     from openai import AsyncOpenAI
@@ -55,7 +57,7 @@ def _openai_sdk_client(base_url: str, api_key: str) -> Any:
         base_url=base_url,
         api_key=api_key,
         max_retries=0,
-        timeout=httpx2.Timeout(_HTTP_TIMEOUT, connect=_HTTP_CONNECT_TIMEOUT),
+        timeout=httpx2.Timeout(_STALL_TIMEOUT, connect=_HTTP_CONNECT_TIMEOUT),
     )
 
 
@@ -72,7 +74,7 @@ def _anthropic_sdk_client(base_url: str, api_key: str) -> Any:
         base_url=_anthropic_base_url(base_url),
         api_key=api_key,
         max_retries=0,
-        timeout=httpx2.Timeout(_HTTP_TIMEOUT, connect=_HTTP_CONNECT_TIMEOUT),
+        timeout=httpx2.Timeout(_STALL_TIMEOUT, connect=_HTTP_CONNECT_TIMEOUT),
     )
 
 
@@ -118,6 +120,20 @@ def _provider_error_type(err: BaseException) -> str | None:
     return None
 
 
+def _is_timeout(err: BaseException) -> bool:
+    """Whether ``err`` is the official SDKs' ``APITimeoutError`` (a stalled transport).
+
+    The SDKs raise it from ``httpx2`` timeout exceptions both when a request
+    cannot connect and when a stream stops delivering data. It is recognised
+    by name so this module keeps loading without the SDKs.
+    """
+    cls = type(err)
+    return cls.__name__ == "APITimeoutError" and cls.__module__.split(".", 1)[0] in {
+        "openai",
+        "anthropic",
+    }
+
+
 def _credential_step(entry: ModelEntry) -> str:
     """The recovery step naming where this entry's key lives."""
     if entry.api_key is not None:
@@ -158,6 +174,24 @@ def _map_provider_error(entry: ModelEntry, err: BaseException) -> SnowError:
             "model_rate_limited",
             f"The {provider} endpoint returned HTTP 429 (rate limited) for model {entry.id!r}.",
             next_steps=("Retry after a short wait, or switch to another model.",),
+            details={"model_id": entry.id, "provider": provider, "status_code": status},
+        )
+    if _is_timeout(err):
+        # The SDK chains the httpx2 exception it wrapped, which tells a
+        # failed connection from a stream that stopped delivering data.
+        stalled = (
+            f"did not connect within {_HTTP_CONNECT_TIMEOUT:g}s"
+            if type(err.__cause__).__name__ == "ConnectTimeout"
+            else f"sent no data for {_STALL_TIMEOUT:g}s"
+        )
+        return SnowError(
+            "model_request_timeout",
+            f"The model response of {entry.id!r} stalled:"
+            f" the {provider} endpoint {stalled}.",
+            next_steps=(
+                "Retry the task; repeated timeouts suggest the"
+                " endpoint is unreachable or too slow.",
+            ),
             details={"model_id": entry.id, "provider": provider, "status_code": status},
         )
     next_step = (

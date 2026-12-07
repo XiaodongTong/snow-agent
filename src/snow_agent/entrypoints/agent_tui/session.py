@@ -48,7 +48,6 @@ from ...core.agent_goal import (
 )
 from ...core.agent_goal_verify import REVIEWER_PRIMER, GoalRunner, ReadOnlyAgentTools
 from ...core.agent_inbox import Delivery, InboxItem, SessionInbox
-from ...core.agent_loop import LoopLimits
 from ...core.agent_models import (
     ModelEntry,
     ThinkingChoice,
@@ -98,14 +97,13 @@ def _resolved_thinking(
     return default_thinking(entry) if thinking is None else thinking
 
 
-def _default_reviewer_session(entry: Any, tools: Any, request_timeout: float) -> Any:
+def _default_reviewer_session(entry: Any, tools: Any) -> Any:
     """The real isolated reviewer session; tests inject their own factory."""
     from ...core.agent_loop import AgentSession
 
     return AgentSession(
         entry,
         tools,
-        limits=LoopLimits(request_timeout=request_timeout),
         primer=REVIEWER_PRIMER,
     )
 
@@ -127,7 +125,7 @@ class ChatSession:
         exit_chat: Callable[[], None],
         persistence: Any = None,
         initial_history: tuple[Any, ...] = (),
-        reviewer_session_factory: Callable[[Any, Any, float], Any] | None = None,
+        reviewer_session_factory: Callable[[Any, Any], Any] | None = None,
         call_from_thread: Callable[..., Any] | None = None,
     ) -> None:
         self.entry = entry
@@ -459,7 +457,7 @@ class ChatSession:
         if not machine.criteria.reviewer:
             return None
 
-        def factory(request_timeout: float) -> tuple[Any, str]:
+        def factory() -> tuple[Any, str]:
             assert self._goal is not None
             root = getattr(self._tools, "root", Path.cwd())
             entry = self.entry
@@ -471,7 +469,7 @@ class ChatSession:
                     " current session model.",
                 )
             tools = ReadOnlyAgentTools(root)
-            session = self._reviewer_session_factory(entry, tools, request_timeout)
+            session = self._reviewer_session_factory(entry, tools)
             return session, read_api_key(entry)
 
         return factory

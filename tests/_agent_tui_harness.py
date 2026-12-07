@@ -167,8 +167,8 @@ def make_app(
     """The real TUI App with the fake session factory injected.
 
     ``reviewer_factory`` optionally provides the goal reviewer sessions
-    (signature ``(entry, tools, request_timeout) -> session``); without it
-    the goal loop builds real reviewer sessions.
+    (signature ``(entry, tools) -> session``); without it the goal loop
+    builds real reviewer sessions.
     """
     workspace = tmp_path / "ws"
     workspace.mkdir(exist_ok=True)

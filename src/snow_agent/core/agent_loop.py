@@ -18,11 +18,12 @@ Guarantees:
 - Tool failures are returned to the model as result envelopes so it can
   correct course within the same turn. A tool call that raises unexpectedly
   ends the turn as ``tool_execution_failed`` with the conversation restored.
-- No per-turn model request limit: a turn runs until the model produces a
-  final answer, the user cancels or an error occurs. Each response is still
-  bounded by ``request_timeout`` and each tool result by
-  ``max_tool_result_bytes`` (oversized payloads are truncated with a
-  ``truncated`` marker).
+- No per-turn model request or time limit: a turn runs until the model
+  produces a final answer, the user cancels or an error occurs. A response
+  has no total time limit either: the transports report
+  ``model_request_timeout`` only when the provider sends nothing for the
+  stall timeout. Each tool result is bounded by ``max_tool_result_bytes``
+  (oversized payloads are truncated with a ``truncated`` marker).
 - A failed or cancelled turn leaves no history trace: the conversation is
   restored to its pre-turn snapshot, so the next turn starts clean and an
   executed Write is never replayed. The files the turn created or modified
@@ -114,10 +115,9 @@ from .model_adapter import TextDelta as AdapterTextDelta
 from .model_adapter import ThinkingDelta as AdapterThinkingDelta
 from .model_adapter import ToolCall as AdapterToolCall
 
-#: Module-level sentinels returned instead of adapter events on cancel or
-#: deadline hit; compared by identity only.
+#: Module-level sentinel returned instead of an adapter event on cancel;
+#: compared by identity only.
 _CANCELLED = object()
-_TIMED_OUT = object()
 #: Returned by :meth:`AgentSession._run_tool_interruptibly` when cancellation
 #: won while the tool was running; the result of that call is discarded.
 _CANCELLED_MID_TOOL = object()
@@ -125,10 +125,8 @@ _CANCELLED_MID_TOOL = object()
 
 @dataclass
 class LoopLimits:
-    """Per-turn budgets for the agent loop (a turn has no request limit)."""
+    """Per-turn budget for the agent loop (a turn has no request or time limit)."""
 
-    #: Wall-clock budget in seconds for each model response stream.
-    request_timeout: float = 180.0
     #: Maximum serialized size in bytes of one tool result envelope.
     max_tool_result_bytes: int = 64 * 1024
 
@@ -430,7 +428,7 @@ class AgentSession:
             child = AgentSession(
                 entry,
                 child_tools,
-                limits=LoopLimits(self._limits.request_timeout, self._limits.max_tool_result_bytes),
+                limits=LoopLimits(self._limits.max_tool_result_bytes),
                 thinking=thinking,
                 primer=child_tools.primer(),
                 system_prompt=role.system_prompt,
@@ -552,25 +550,20 @@ class AgentSession:
                 )
                 anext_task: asyncio.Future[Any] | None = None
                 cancel_task = loop.create_task(self._cancel_event.wait())
-                deadline = loop.time() + self._limits.request_timeout
                 text_parts: list[str] = []
                 batch: list[AdapterToolCall | ToolCallInvalid] = []
                 assistant_message: Any = None
                 failure: SnowError | None = None
-                timed_out = False
                 try:
                     while True:
                         event, anext_task = await self._next_adapter_event(
-                            stream, anext_task, cancel_task, deadline
+                            stream, anext_task, cancel_task
                         )
                         if event is _CANCELLED:
                             yield await self._cancel_turn(
                                 snapshot, before_files, injected_steers, turn_token
                             )
                             return
-                        if event is _TIMED_OUT:
-                            timed_out = True
-                            break
                         if isinstance(event, AdapterTextDelta):
                             text_parts.append(event.text)
                             yield TextDelta(event.text)
@@ -590,8 +583,6 @@ class AgentSession:
                             continue
                 except StopAsyncIteration:
                     pass  # stream complete; AssistantDone carries the message
-                except asyncio.TimeoutError:
-                    timed_out = True
                 except SnowError as err:
                     failure = err
                 except Exception:  # noqa: BLE001 - last-resort stream guard
@@ -602,21 +593,6 @@ class AgentSession:
                     )
                 finally:
                     await self._shutdown_request(stream, anext_task, cancel_task)
-                if timed_out:
-                    yield self._fail_turn(
-                        "model_request_timeout",
-                        f"The model response of {self._entry.id!r} exceeded the"
-                        f" {self._limits.request_timeout:g}s request timeout.",
-                        (
-                            "Retry the task; repeated timeouts suggest the"
-                            " endpoint is unreachable or too slow.",
-                        ),
-                        snapshot,
-                        before_files,
-                        injected_steers,
-                        turn_token,
-                    )
-                    return
                 if failure is not None:
                     yield self._fail_turn(
                         failure.code,
@@ -783,36 +759,29 @@ class AgentSession:
         stream: Any,
         anext_task: asyncio.Future[Any] | None,
         cancel_task: asyncio.Future[Any],
-        deadline: float,
     ) -> tuple[Any, asyncio.Future[Any] | None]:
         """The next adapter event plus the pending stream-read task handle.
 
         Returns ``(event, anext_task)``: the event is the adapter event or
-        the ``_CANCELLED`` / ``_TIMED_OUT`` sentinel, and ``anext_task`` is
-        the still-running ``stream.__anext__()`` task the caller must pass
-        to ``_shutdown_request`` (or ``None`` when the task completed and
-        its result is returned). Raises ``StopAsyncIteration`` when the
-        stream is complete and ``SnowError`` (or any other exception) when
-        the adapter fails.
+        the ``_CANCELLED`` sentinel, and ``anext_task`` is the still-running
+        ``stream.__anext__()`` task the caller must pass to
+        ``_shutdown_request`` (or ``None`` when the task completed and its
+        result is returned). Raises ``StopAsyncIteration`` when the stream is
+        complete and ``SnowError`` (or any other exception) when the adapter
+        fails. The wait has no deadline: a response takes as long as the
+        provider keeps sending data, and a stall is the transport's to report.
         """
         loop = asyncio.get_running_loop()
         if self._cancel_event.is_set():
             return _CANCELLED, anext_task
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            return _TIMED_OUT, anext_task
         if anext_task is None:
             anext_task = loop.create_task(stream.__anext__())
         done, _pending = await asyncio.wait(
-            {anext_task, cancel_task},
-            timeout=remaining,
-            return_when=asyncio.FIRST_COMPLETED,
+            {anext_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED
         )
         if cancel_task in done:
             return _CANCELLED, anext_task
-        if anext_task in done:
-            return anext_task.result(), None
-        return _TIMED_OUT, anext_task
+        return anext_task.result(), None
 
     async def _shutdown_request(
         self,
