@@ -742,7 +742,7 @@ def test_submit_detects_an_executor_that_ignored_the_selection(
             "project": str(tmp_path),
         }
 
-    monkeypatch.setattr(services, "remote_call", fake_remote_call)
+    monkeypatch.setattr(services.delegation, "remote_call", fake_remote_call)
     with pytest.raises(SnowError) as err:
         services.submit_delegation(
             cwd=str(tmp_path), agent="codex", task="plan", model="gpt-6.1-sol"

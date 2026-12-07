@@ -36,9 +36,9 @@ _RPC_TIMEOUT_S = 60.0
 
 
 def _require_daemon(store) -> None:
-    from ..runtime.daemon import DaemonControl
+    from .daemon_state import running_pid
 
-    if not DaemonControl(store).is_running():
+    if running_pid(store.base_dir) is None:
         raise SnowError(
             "daemon_not_running",
             "The task daemon is not running on this device, so the task cannot"

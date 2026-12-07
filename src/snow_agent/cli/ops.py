@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from ..core import config_inspect, doctor
@@ -207,3 +208,10 @@ def _render_doctor_text(result: dict[str, Any]) -> None:
     )
     for step in result["next_steps"]:
         print(f"next: {step}")
+
+
+HANDLERS: dict[tuple[str, ...], Callable[[ParsedInvocation], int]] = {
+    ('config', 'path'): _cmd_config_path,
+    ('config', 'show'): _cmd_config_show,
+    ('doctor',): _cmd_doctor,
+}

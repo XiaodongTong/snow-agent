@@ -83,6 +83,6 @@ Daemon 与 Worker 是独立进程；Loop 内嵌于 Worker，Adapter 接口与业
 
 ## 委派代码边界
 
-任务投影和 live/archive 分页由 `core/task_queries.py` 负责，`core/delegation.py` 负责提交、恢复决策和重试状态。停止流程在 `core/task_stop.py` 中按锁、进程身份、停止验证、Git 回滚和状态结算的顺序处理。Worker 持锁并控制阶段顺序，`runtime/worker_process.py` 封装文件锁与接管进程组的观察。中断提交的意图匹配由 `core/task_git.py` 提供，IPC 和恢复共用同一校验。
+任务投影和 live/archive 分页由 `core/task_queries.py` 负责，`core/delegation.py` 负责提交、恢复决策和重试状态。停止流程在 `core/task_stop.py` 中按锁、进程身份、停止验证、Git 回滚和状态结算的顺序处理。Worker 持锁并控制阶段顺序：`runtime/worker.py` 是阶段机本体，`runtime/worker_pending.py` 承载 preflight 把工作区既有未提交改动交给 Agent 提交的待提交轮次，`runtime/worker_signals.py` 是阶段抛出的停止 / 阻塞信号，`runtime/worker_process.py` 封装文件锁与接管进程组的观察。中断提交的意图匹配由 `core/task_git.py` 提供，IPC 和恢复共用同一校验。
 
 `core/task_schema.py` 管理 SQLite 定义、版本校验、备份和连续迁移；`TaskStore` 持有连接与业务事务，队列领取、幂等键和序列计数仍在各自的同一事务内更新。

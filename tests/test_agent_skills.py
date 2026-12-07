@@ -530,7 +530,7 @@ class ScriptedTurnSession:
 
 
 class RunCapture:
-    """Stands in for ``services._build_session`` and keeps what it was asked."""
+    """Stands in for ``services.agent_run._build_session`` and keeps what it was asked."""
 
     session: ScriptedTurnSession | None = None
     tools: Any = None
@@ -550,7 +550,7 @@ def _agent_run_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[Path, RunCapture]:
     capture = RunCapture()
-    monkeypatch.setattr(services, "_build_session", capture.factory)
+    monkeypatch.setattr(services.agent_run, "_build_session", capture.factory)
     monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(tmp_path / "cfg"))
     (tmp_path / "cfg").mkdir()
     key_file = tmp_path / "cfg" / "k.env"

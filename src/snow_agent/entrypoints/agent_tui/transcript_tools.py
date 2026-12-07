@@ -1,0 +1,213 @@
+"""The tool-side blocks of a turn: live and finished tool rows, Steer blocks,
+the error and files notes of a failed or finished turn, and the completion
+rows of background commands and subagents. Rows are rendered by
+``tool_render``; this module sequences them onto the page and scrollback.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from rich.text import Text
+
+from ...core.agent_background import (
+    BackgroundDelivery,
+    SubagentNotification,
+    background_delivery_id,
+)
+from ...core.agent_events import ToolCallFinished, ToolCallStarted
+from ...core.agent_inbox import InboxItem
+from ...core.agent_plan import INTERACTIVE_TOOLS
+from .tool_render import (
+    DURATION_DISPLAY_MIN_MS,
+    is_background_failure,
+    is_tool_failure,
+    render_background_completed,
+    render_tool_cancelled,
+    render_tool_finished,
+    render_tool_running,
+)
+from .transcript_blocks import _BlockEmitter
+
+
+class _ToolBlocks(_BlockEmitter):
+    """Tool calls of the active turn and its outcome notes."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        # Transcript-level state: each background completion prints once.
+        self._printed_bg_ids: set[str] = set()
+        # Per-turn state (reset by the writer's ``_reset_turn``).
+        self._calls: dict[str, dict[str, Any]] = {}
+
+    def show_background_completed(self, notification: BackgroundDelivery) -> None:
+        """Append one completion row per background run."""
+        run_id = background_delivery_id(notification)
+        if run_id in self._printed_bg_ids:
+            return
+        self._printed_bg_ids.add(run_id)
+        if isinstance(notification, SubagentNotification):
+            result = notification.result
+            if self.final_only and result["ok"]:
+                return
+            closed_rows, opened_rows = render_tool_finished(
+                {"name": "Subagent", "envelope": result},
+                ok=result["ok"],
+                error_code=result.get("error", {}).get("code"),
+                duration_ms=None,
+                width=self.width,
+                style_for=self._style,
+            )
+        else:
+            if self.final_only and not is_background_failure(notification):
+                return
+            closed_rows, opened_rows = render_background_completed(
+                notification, width=self.width, style_for=self._style
+            )
+        self._emit_tool_pair(
+            call_id=f"bg-done-{run_id}",
+            kind="tool",
+            closed_rows=closed_rows,
+            opened_rows=opened_rows,
+            live=False,
+            lead_blank=False,
+        )
+
+    # ---- tools and turn outcome ------------------------------------------------
+
+    def _start_call(self, event: ToolCallStarted) -> None:
+        if event.name in INTERACTIVE_TOOLS and self.on_card is not None:
+            self.on_card(event.name, event.arguments if isinstance(event.arguments, dict) else {})
+        entry: dict[str, Any] = {
+            "name": event.name,
+            "arguments": event.arguments,
+            "raw_args": event.raw_args,
+            "envelope": None,
+            "display": None,
+            "finished": False,
+            "started_at": time.monotonic(),
+            "live": False,
+            "lead_blank": False,
+        }
+        self._calls[event.call_id] = entry
+        if not self.final_only and self.visual_thinking and self.on_tool_event is not None:
+            lead_blank = bool(
+                self._emitted and not self._at_blank and self._last_kind != "tool"
+            )
+            closed_rows, opened_rows = render_tool_running(
+                entry, width=self.width, style_for=self._style
+            )
+            closed = self._compose_with_lead(closed_rows, lead_blank=lead_blank)
+            opened = self._compose_with_lead(opened_rows, lead_blank=lead_blank)
+            if closed:
+                entry["live"] = True
+                entry["lead_blank"] = lead_blank
+                self._mark_written(closed)
+                self._last_kind = "tool"
+                self.on_tool_event("start", event.call_id, closed, opened)
+
+    def _steer_block(self, items: Any) -> None:
+        """One ``↳ steer: …`` block for the injected items (2-space hang)."""
+        entries: list[tuple[str | Text, str]] = []
+        for item in items:
+            text = item.text if isinstance(item, InboxItem) else str(item)
+            entries.extend(
+                self._anchored_entries(
+                    text,
+                    indent=2,
+                    prefix="↳ steer: ",
+                    prefix_key="steer_prefix",
+                    body_key="steer",
+                )
+            )
+        self._block("steer", entries)
+
+    def _rolled_back_note(self, count: int, where: str) -> None:
+        """Note how many injected steers rolled back with a failed/cancelled turn."""
+        if count <= 0:
+            return
+        text = (
+            f"note: {count} mid-turn steer(s) rolled back with {where};"
+            " pending items kept."
+        )
+        self._block("note", [(row, "warning") for row in self._hang(text, 2)])
+
+    def _finish_call(self, event: ToolCallFinished) -> None:
+        entry = self._calls.get(event.call_id)
+        if entry is None:
+            return
+        entry["finished"] = True
+        entry["envelope"] = event.result if isinstance(event.result, dict) else None
+        entry["display"] = event.display if isinstance(event.display, dict) else None
+        failed = is_tool_failure(entry["name"], event.ok, entry["envelope"])
+        if self.final_only and not failed:
+            return
+        duration_ms = event.duration_ms
+        if duration_ms is None and isinstance(entry.get("started_at"), float):
+            elapsed = int((time.monotonic() - entry["started_at"]) * 1000)
+            if elapsed >= DURATION_DISPLAY_MIN_MS:
+                duration_ms = elapsed
+        closed_rows, opened_rows = render_tool_finished(
+            entry,
+            ok=event.ok,
+            error_code=event.error_code,
+            duration_ms=duration_ms,
+            width=self.width,
+            style_for=self._style,
+        )
+        self._emit_tool_pair(
+            call_id=event.call_id,
+            kind="tool",
+            closed_rows=closed_rows,
+            opened_rows=opened_rows,
+            live=bool(entry.get("live")),
+            lead_blank=bool(entry.get("lead_blank")),
+        )
+
+    def _abandon_calls(self) -> None:
+        """Print or converge ``cancelled`` rows for calls that never finished."""
+        for call_id, entry in self._calls.items():
+            if entry["finished"]:
+                continue
+            entry["finished"] = True
+            live = bool(entry.get("live"))
+            if self.final_only and not live:
+                continue
+            rows = render_tool_cancelled(entry, width=self.width, style_for=self._style)
+            self._emit_tool_pair(
+                call_id=call_id,
+                kind="tool",
+                closed_rows=rows,
+                opened_rows=rows,
+                live=live,
+                lead_blank=bool(entry.get("lead_blank")),
+            )
+        self._calls.clear()
+
+    def _error_block(self, code: str, message: str, next_steps: Any) -> None:
+        entries = [(row, "error") for row in self._hang(f"error[{code}]: {message}", 2)]
+        for step in next_steps or ():
+            rows = self._wrap(step, max(1, self.width - 8))
+            entries.append(("  next: " + rows[0], "error"))
+            entries.extend(("    " + row, "error") for row in rows[1:])
+        self._block("error", entries)
+
+    def _files_note(self, files: Any) -> None:
+        """One ``files:`` line listing this turn's changes as ``path (change)``."""
+        if not files:
+            return
+        labels = []
+        for change in files:
+            if isinstance(change, dict):
+                labels.append(f"{change.get('path')} ({change.get('change')})")
+            else:
+                labels.append(f"{change.path} ({change.change})")
+        self._block(
+            "files",
+            [("files: " + ", ".join(labels), "files")],
+            suppress_blank=self._last_kind == "text",
+        )
+
+    def _reset_calls(self) -> None:
+        self._calls = {}

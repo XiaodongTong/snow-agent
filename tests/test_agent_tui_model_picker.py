@@ -584,13 +584,13 @@ def test_failed_or_noop_model_switch_keeps_existing_banner_and_model(
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
             # No-op switch (same model & thinking) does not reprint banner or post note.
-            app._switch_entry(first, None)
+            app._model_flow.switch_entry(first, None)
             await pilot.pause()
             assert banner_count(app) == 1
             assert "Switched to" not in transcript(app)
 
             # Failed switch keeps old banner & status model and prints error.
-            app._switch_entry(second, _effort_choices(second)[0])
+            app._model_flow.switch_entry(second, _effort_choices(second)[0])
             await pilot.pause()
             assert banner_count(app) == 1
             assert app.current_entry.id == first.id

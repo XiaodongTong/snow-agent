@@ -10,6 +10,7 @@ budget.
 from __future__ import annotations
 
 import sys
+from collections.abc import Callable
 
 from ..core import services
 from ..core.errors import SnowError
@@ -107,3 +108,11 @@ def _cmd_agent_search_remove(parsed: ParsedInvocation) -> int:
     else:
         print(f"  next default: {default}")
     return 0
+
+
+HANDLERS: dict[tuple[str, ...], Callable[[ParsedInvocation], int]] = {
+    ('agent', 'search', 'list'): _cmd_agent_search_list,
+    ('agent', 'search', 'add'): _cmd_agent_search_add,
+    ('agent', 'search', 'default'): _cmd_agent_search_default,
+    ('agent', 'search', 'remove'): _cmd_agent_search_remove,
+}

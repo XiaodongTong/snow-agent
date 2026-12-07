@@ -15,6 +15,19 @@ from ...core.agent_background import (
     background_delivery_id,
     format_background_notification,
 )
+from ...core.agent_events import (
+    BackgroundNotificationDelivered,
+    SteerInjected,
+    TextDelta,
+    ThinkingDelta,
+    ToolCallFinished,
+    ToolCallStarted,
+    TurnCancelled,
+    TurnEvent,
+    TurnFailed,
+    TurnFinished,
+    UsageUpdated,
+)
 from ...core.agent_goal import (
     STOP_TURN_FAILED,
     STOP_USER_INTERRUPTED,
@@ -35,21 +48,7 @@ from ...core.agent_goal import (
 )
 from ...core.agent_goal_verify import REVIEWER_PRIMER, GoalRunner, ReadOnlyAgentTools
 from ...core.agent_inbox import Delivery, InboxItem, SessionInbox
-from ...core.agent_loop import (
-    BackgroundNotificationDelivered,
-    ContextUsageSnapshot,
-    LoopLimits,
-    SteerInjected,
-    TextDelta,
-    ThinkingDelta,
-    ToolCallFinished,
-    ToolCallStarted,
-    TurnCancelled,
-    TurnEvent,
-    TurnFailed,
-    TurnFinished,
-    UsageUpdated,
-)
+from ...core.agent_loop import LoopLimits
 from ...core.agent_models import (
     ModelEntry,
     ThinkingChoice,
@@ -57,6 +56,7 @@ from ...core.agent_models import (
     read_api_key,
 )
 from ...core.agent_plan import AUTO, PLAN, mode_of
+from ...core.agent_usage import ContextUsageSnapshot
 from ...core.errors import SnowError
 from ...core.logutil import log_event
 

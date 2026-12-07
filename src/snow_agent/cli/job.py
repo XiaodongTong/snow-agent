@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from ..core import job_ops
@@ -162,3 +163,15 @@ def _cmd_job_remove(parsed: ParsedInvocation) -> int:
     if not parsed.options.get("--json"):
         print(f"removed job {result['name']} and its history")
     return 0
+
+
+HANDLERS: dict[tuple[str, ...], Callable[[ParsedInvocation], int]] = {
+    ('job', 'add'): _cmd_job_add,
+    ('job', 'list'): _cmd_job_list,
+    ('job', 'show'): _cmd_job_show,
+    ('job', 'enable'): _cmd_job_enable,
+    ('job', 'disable'): _cmd_job_disable,
+    ('job', 'run-now'): _cmd_job_run_now,
+    ('job', 'history'): _cmd_job_history,
+    ('job', 'remove'): _cmd_job_remove,
+}

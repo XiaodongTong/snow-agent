@@ -1,0 +1,280 @@
+"""Foreground built-in agent services: ``agent run`` as one task or a goal loop."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+from pathlib import Path
+from typing import Any
+
+from ..errors import SnowError
+
+
+def _build_session(
+    entry: Any,
+    tools: Any,
+    limits: Any | None = None,
+    primer: str | None = None,
+    thinking: Any | None = None,
+    initial_history: Any = (),
+) -> Any:
+    """The AgentSession construction seam; tests replace this with a fake."""
+    from ..agent_loop import AgentSession
+
+    return AgentSession(
+        entry,
+        tools,
+        limits=limits,
+        thinking=thinking,
+        primer=primer,
+        initial_history=initial_history,
+    )
+
+
+def _call_session_factory(
+    factory: Any,
+    entry: Any,
+    tools: Any,
+    *,
+    limits: Any | None = None,
+    primer: str | None = None,
+    thinking: Any | None = None,
+    initial_history: Any = (),
+) -> Any:
+    """Invoke the session factory seam, tolerating legacy 4-argument fakes.
+
+    Tests monkeypatch ``_build_session`` with fakes declared before
+    persistence existed; when the replacement does not accept the newer
+    keyword arguments, the legacy call shape is used instead.
+    """
+    try:
+        params = inspect.signature(factory).parameters
+    except (TypeError, ValueError):
+        return factory(entry, tools, limits, primer)
+    if "thinking" in params and "initial_history" in params:
+        return factory(
+            entry,
+            tools,
+            limits=limits,
+            primer=primer,
+            thinking=thinking,
+            initial_history=initial_history,
+        )
+    return factory(entry, tools, limits=limits, primer=primer)
+
+
+def _files_payload(files: Any) -> list[dict[str, str]]:
+    """The ``[{path, change}]`` detail entries for a turn's FileChange tuple."""
+    return [{"path": change.path, "change": change.change} for change in files]
+
+
+async def _consume_one_turn(
+    session: Any,
+    task_text: str,
+    api_key: str,
+    *,
+    initial_notifications: tuple[Any, ...] = (),
+) -> dict[str, Any]:
+    """Run one turn and reduce its events to the final reply and changed files.
+
+    The turn generator is always iterated to its natural end (never abandoned
+    at a terminal event), so closing it never throws GeneratorExit back into
+    the running loop. ``usage`` carries the terminal event's usage snapshot,
+    ``None`` for sessions (or test fakes) predating usage tracking.
+    """
+    from ..agent_events import TextDelta, TurnCancelled, TurnFailed, TurnFinished
+
+    outcome: dict[str, Any] | SnowError | None = None
+    stream = (
+        session.run_turn(
+            task_text, api_key, initial_notifications=initial_notifications
+        )
+        if initial_notifications
+        else session.run_turn(task_text, api_key)
+    )
+    async for event in stream:
+        if isinstance(event, TextDelta):
+            continue
+        if isinstance(event, TurnFinished):
+            outcome = {
+                "reply": event.reply,
+                "files": _files_payload(event.files),
+                "usage": getattr(event, "usage", None),
+            }
+        elif isinstance(event, TurnFailed):
+            outcome = SnowError(
+                event.code,
+                event.message,
+                next_steps=event.next_steps,
+                details={"files": _files_payload(event.files)},
+            )
+        elif isinstance(event, TurnCancelled):
+            outcome = SnowError(
+                "turn_cancelled",
+                "The agent turn was cancelled before the model answered.",
+                next_steps=("Run the task again, or submit a smaller one.",),
+                details={"files": _files_payload(event.files)},
+            )
+    if outcome is None:
+        raise SnowError(
+            "model_stream_interrupted",
+            "The agent turn ended without a terminal event.",
+            next_steps=("Retry the task; if it persists, switch models.",),
+        )
+    if isinstance(outcome, SnowError):
+        raise outcome
+    return outcome
+
+
+def _merge_file_entries(
+    existing: list[dict[str, Any]], incoming: list[dict[str, Any]]
+) -> None:
+    seen = {item["path"] for item in existing}
+    for item in incoming:
+        if item["path"] not in seen:
+            existing.append(item)
+            seen.add(item["path"])
+
+
+def agent_run_task(
+    task: str,
+    config_path: str | None,
+    model_id: str | None,
+    cwd: str | None,
+    *,
+    session_id: str | None = None,
+    continue_latest: bool = False,
+) -> dict[str, Any]:
+    """Run one foreground agent task and its background continuations.
+
+    Finished turns persist into ``agent_sessions.sqlite3``. Interruption or
+    exit terminates the session's background commands and subagents.
+    """
+    from ..agent_background import run_turns_until_background_done
+    from ..agent_capability_tools import AgentTools
+    from ..agent_models import load_models_config, read_api_key
+    from ..agent_sessions import open_or_resume_session
+
+    if not isinstance(task, str) or not task.strip():
+        raise SnowError(
+            "invalid_task_input",
+            "The task text is empty.",
+            next_steps=("Pass the task with --task 'TEXT'.",),
+        )
+    config = load_models_config(config_path)
+    opened = open_or_resume_session(
+        config=config,
+        model_id=model_id,
+        cwd=cwd,
+        session_id=session_id,
+        continue_latest=continue_latest,
+        mode="run",
+    )
+    controller = opened.controller
+    tools: Any = None
+    all_files: list[dict[str, Any]] = []
+    try:
+        entry = opened.entry
+        api_key = read_api_key(entry)
+        root = Path(opened.cwd)
+        if not root.is_dir():
+            raise SnowError(
+                "invalid_workspace",
+                f"Workspace root {root} is not an existing directory.",
+                next_steps=("Point the agent at an existing workspace directory.",),
+            )
+        tools = AgentTools(root, model_config_path=config.config_path)
+        session = _call_session_factory(
+            _build_session,
+            entry,
+            tools,
+            primer=tools.primer(),
+            thinking=opened.thinking,
+            initial_history=opened.messages,
+        )
+        # A task written as an explicit /{skill-name} command reaches the
+        # model with the skill body; the stored turn keeps the command text.
+        invocation = tools.resolve_skill(task)
+        model_task = invocation.text if invocation is not None else task
+        first_turn = True
+
+        def _commit(user_text: str, completed: dict[str, Any]) -> None:
+            nonlocal first_turn
+            controller.commit_finished_turn(
+                session,
+                user_text=task if first_turn else user_text,
+                reply=completed["reply"],
+                files=completed["files"],
+                entry=entry,
+                thinking=opened.thinking,
+            )
+            first_turn = False
+
+        try:
+            turn = asyncio.run(
+                run_turns_until_background_done(
+                    session=session,
+                    task=model_task,
+                    api_key=api_key,
+                    consume_turn=_consume_one_turn,
+                    commit_turn=_commit,
+                    on_files=lambda incoming: _merge_file_entries(all_files, incoming),
+                    all_files_fn=lambda: list(all_files),
+                )
+            )
+        except KeyboardInterrupt:
+            raise SnowError(
+                "turn_cancelled",
+                "The agent turn was cancelled before the model answered.",
+                next_steps=("Run the task again, or submit a smaller one.",),
+                details={"files": list(all_files)},
+            ) from None
+    finally:
+        if tools is not None:
+            tools.close()
+        controller.close()
+    result = {
+        "session_id": controller.session_id,
+        "model": {"id": entry.id, "provider": entry.provider, "model": entry.model},
+        "reply": turn["reply"],
+        "files": all_files,
+    }
+    from ..agent_usage import empty_usage_dict, usage_to_dict
+
+    snapshot = turn.get("usage")
+    result["usage"] = usage_to_dict(snapshot) if snapshot is not None else empty_usage_dict()
+    if opened.model_fallback_from:
+        result["model_fallback_from"] = opened.model_fallback_from
+    return result
+
+
+def agent_run_goal(
+    goal: str,
+    *,
+    criteria: Any,
+    budget: Any,
+    config_path: str | None = None,
+    model_id: str | None = None,
+    cwd: str | None = None,
+    session_id: str | None = None,
+    continue_latest: bool = False,
+) -> dict[str, Any]:
+    """Run one foreground goal loop (worker rounds until checks and the
+    independent reviewer accept, or a budget stops it); see
+    :mod:`snow_agent.core.agent_goal_service` for the contract."""
+    from ..agent_goal_service import agent_run_goal as _impl
+
+    return _impl(
+        goal,
+        criteria=criteria,
+        budget=budget,
+        config_path=config_path,
+        model_id=model_id,
+        cwd=cwd,
+        session_id=session_id,
+        continue_latest=continue_latest,
+        build_session=lambda entry, tools, **kwargs: _call_session_factory(
+            _build_session, entry, tools, **kwargs
+        ),
+    )
+

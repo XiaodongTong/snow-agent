@@ -3,7 +3,7 @@
 ``agent run`` is exercised through two seams so no network and no provider
 HTTP call happens: ``snow_agent.core.agent_loop.build_adapter`` is
 patched with a scripted adapter (the real loop and workspace tools still
-run), and ``snow_agent.core.services._build_session`` is patched with a
+run), and ``snow_agent.core.services.agent_run._build_session`` is patched with a
 scripted session for the failure/cancellation envelopes. Key material uses a
 planted fake marker; the hygiene test reuses the log-capture pattern from
 ``tests/test_no_secret_leak.py``.
@@ -180,7 +180,7 @@ class ScriptedSession:
 
 @pytest.fixture
 def scripted_session(monkeypatch: pytest.MonkeyPatch):
-    """Patch services._build_session; returns an installer for event scripts."""
+    """Patch services.agent_run._build_session; returns an installer for event scripts."""
     holders: list[ScriptedSession] = []
 
     def install(events: list[Any]):
@@ -192,7 +192,7 @@ def scripted_session(monkeypatch: pytest.MonkeyPatch):
             holders.append(session)
             return session
 
-        monkeypatch.setattr(services, "_build_session", factory)
+        monkeypatch.setattr(services.agent_run, "_build_session", factory)
         return holders
 
     return install
