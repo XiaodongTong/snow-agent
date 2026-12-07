@@ -38,6 +38,7 @@ from snow_agent.entrypoints.agent_tui.inline_resize import (
     erase_live_region_sequence,
     render_inline_update,
     rows_above_cursor,
+    scrolled_block_prefix,
     trim_strip_trailing_spaces,
     wrapped_row_count,
 )
@@ -361,13 +362,23 @@ def test_inline_resize_math_trims_trailing_spaces_and_avoids_csi_2j() -> None:
     assert was_trimmed is True
     assert trimmed.text == " ❯ hi"
 
+    # A filled background is still padding. Leaving it makes every row
+    # width-1, and a narrower window wraps the whole page into scrollback.
     bg_strip = Strip(
         [Segment("hi   ", Style(bgcolor="blue"))],
         cell_length=5,
     )
     kept, kept_trimmed = trim_strip_trailing_spaces(bg_strip)
-    assert kept_trimmed is False
-    assert kept.text == "hi   "
+    assert kept_trimmed is True
+    assert kept.text == "hi"
+
+    cursor_strip = Strip(
+        [Segment("hi"), Segment(" ", Style(reverse=True, bgcolor="blue"))],
+        cell_length=3,
+    )
+    cursor, cursor_trimmed = trim_strip_trailing_spaces(cursor_strip)
+    assert cursor_trimmed is False
+    assert cursor.text == "hi "
 
     # CJK double-width wrapping math
     assert wrapped_row_count("中文ab", 4) == 2  # cell width 6 wraps across 2 rows
@@ -399,6 +410,63 @@ def test_inline_resize_math_trims_trailing_spaces_and_avoids_csi_2j() -> None:
     assert seq_fallback.count("\x1b[2K") == 3
     assert "\x1b[1A" in seq_fallback
     assert "\n" not in seq_fallback
+
+    # Narrowing can report the cursor two rows high. Climb those rows and no further.
+    slop_seq = erase_live_region_sequence(cur_y=26, rows_above=21, region_rows=26, slop=2)
+    assert "\x1b[2J" not in slop_seq
+    assert "\x1b[H" not in slop_seq
+    assert "\n" not in slop_seq
+    assert slop_seq.count("\x1b[2K") == 28
+    assert "\x1b[23A" in slop_seq
+    # A region that already runs off the top of the screen is not cleared from
+    # row 0 across the whole viewport just because a slop was requested.
+    overflow = erase_live_region_sequence(cur_y=15, rows_above=20, region_rows=23, slop=2)
+    assert overflow == erase_live_region_sequence(cur_y=15, rows_above=20, region_rows=23)
+    # Slop stops at row 0; it does not invent rows above the screen.
+    near_top = erase_live_region_sequence(cur_y=22, rows_above=21, region_rows=26, slop=2)
+    assert "\x1b[22A" in near_top
+    assert near_top.count("\x1b[2K") == 27
+
+
+def test_scrolled_block_prefix_drops_whole_blocks_and_keeps_a_partial() -> None:
+    """Rows above the viewport leave the page without taking a block still on screen."""
+    blocks = (
+        ("", "❯ hello"),
+        ("", "▸ thinking"),
+        ("", "✓ Write answer.md"),
+        ("Here is the summary.",),
+    )
+    # Five physical rows: the first two blocks and the leading blank of the third.
+    whole, omit = scrolled_block_prefix(blocks, 5, 80)
+    assert whole == 2
+    assert omit == 1
+    # The summary block is untouched: omit applies only to the boundary block.
+    assert blocks[3] == ("Here is the summary.",)
+
+    # Nothing above the viewport releases nothing.
+    assert scrolled_block_prefix(blocks, 0, 80) == (0, 0)
+    # A prefix taller than the page releases every block and does not invent an omit.
+    assert scrolled_block_prefix(blocks, 20, 80) == (4, 0)
+
+
+def test_discard_scrolled_does_not_print_and_keeps_the_partial_block() -> None:
+    from snow_agent.entrypoints.agent_tui.turn_tail import TurnTail
+
+    printed: list[str] = []
+    tail = TurnTail(printed.append, lambda: 10)
+    tail._blocks.append(_block("\n❯ hello\n"))
+    tail._blocks.append(_block("\n▸ thinking\n"))
+    tail._blocks.append(_block("\n✓ Write answer.md\n"))
+    tail.discard_scrolled(2, 1)
+    assert printed == []
+    assert len(tail._blocks) == 1
+    assert tail._blocks[0].lines(80) == ["✓ Write answer.md"]
+
+
+def _block(chunk: str):
+    from snow_agent.entrypoints.agent_tui.turn_tail import _Text
+
+    return _Text(chunk)
 
 
 def test_inline_update_never_fills_the_last_column() -> None:

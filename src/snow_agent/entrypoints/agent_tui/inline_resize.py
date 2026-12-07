@@ -32,16 +32,23 @@ class FrameSnapshot:
 
 
 def _is_trimmable_space_style(style: Any) -> bool:
+    """Padding spaces, including a filled background. Cursor marks stay.
+
+    Textual paints the inline theme's background as a concrete color, so a
+    default-background check leaves every row padded to the terminal width.
+    A later narrower window wraps that padding and scrolls the page into the
+    scrollback; the repaint then draws it a second time. Reverse, underline
+    and strike are the input cursor (or a real glyph) and are not padding.
+    """
     if style is None:
         return True
-    if style.reverse or style.underline or style.underline2 or style.strike or style.overline:
-        return False
-    bgcolor = style.bgcolor
-    return bgcolor is None or bool(bgcolor.is_default)
+    return not (
+        style.reverse or style.underline or style.underline2 or style.strike or style.overline
+    )
 
 
 def trim_strip_trailing_spaces(strip: Strip) -> tuple[Strip, bool]:
-    """Crop trailing default-background spaces so narrow terminals do not wrap padding."""
+    """Crop trailing padding spaces so a narrower terminal does not wrap them."""
     trailing = 0
     for segment in reversed(strip._segments):
         text = segment.text
@@ -64,7 +71,7 @@ def render_inline_update(
 ) -> tuple[str, tuple[str, ...]]:
     """Render an ``InlineUpdate`` and return ``(sequence, plain lines)``.
 
-    Trailing default-background spaces are cropped. Any row that would still
+    Trailing padding spaces are cropped, background fill included. Any row that would still
     occupy the terminal's last column is cropped to ``width - 1`` and finished
     with ``CSI K``. A cell in the last column marks the row as soft-wrapped;
     on a later resize the terminal joins that row with the next one, so the
@@ -164,25 +171,87 @@ def live_region_rows(frame: FrameSnapshot | None, width: int) -> int:
     return max(1, sum(wrapped_row_count(line, width) for line in frame.lines))
 
 
+def scrolled_block_prefix(
+    blocks: list[tuple[str, ...]] | tuple[tuple[str, ...], ...],
+    rows: int,
+    width: int,
+) -> tuple[int, int]:
+    """How much of the page the terminal has already scrolled above the viewport.
+
+    ``rows`` counts physical rows at ``width``. A block is released whole only
+    when every line sits in that prefix; ``omit_lines`` is the leading lines of
+    the next block that are above the viewport too. The rest of that block stays
+    on screen and must not be dropped.
+    """
+    if rows <= 0:
+        return (0, 0)
+    consumed = 0
+    whole = 0
+    for lines in blocks:
+        if consumed >= rows:
+            break
+        if not lines:
+            whole += 1
+            continue
+        heights = [wrapped_row_count(line, width) for line in lines]
+        if consumed + sum(heights) <= rows:
+            consumed += sum(heights)
+            whole += 1
+            continue
+        remain = rows - consumed
+        omit = 0
+        taken = 0
+        for height in heights:
+            if taken + height <= remain:
+                taken += height
+                omit += 1
+            else:
+                break
+        return (whole, omit)
+    return (whole, 0)
+
+
+#: Narrowing reflows width-1 rules (composer borders, the context row). tmux
+#: then reports the cursor up to two rows above the reflowed frame, so an
+#: erase that trusts the report alone leaves the old top row on screen and the
+#: repaint copies it. Two rows covers that error. More than that, or clearing
+#: from row 0 whenever the estimate is merely near the top, deletes lines that
+#: have already left the page and will not be drawn again.
+_REFLOW_SLOP = 2
+
+
 def erase_live_region_sequence(
-    *, cur_y: int | None, rows_above: int, region_rows: int
+    *,
+    cur_y: int | None,
+    rows_above: int,
+    region_rows: int,
+    slop: int = 0,
 ) -> str:
     """Erase only the live region with ``CSI 2K`` and park at its top-left.
 
     Never emits ``CSI 2J`` (which pushes the live region into tmux scrollback),
     ``CSI H``, or ``\\n`` (a line feed on the last row scrolls the banner into
-    scrollback). The clear spans the reflowed live region only — not the
-    terminal height. Clearing down to the bottom of the viewport, or climbing
-    to row 0 when the cursor report is missing, erases the banner that sits
-    above the region and repaints the prompt at the top of the screen.
+    scrollback). The clear spans the reflowed live region, plus at most
+    ``slop`` rows when the cursor report sits below that region. It does not
+    span the terminal height. Clearing down to the bottom of the viewport, or
+    climbing to row 0 just because the estimate is near the top, erases lines
+    that have left the page and repaints the prompt at the top of the screen.
     When ``cur_y`` is unknown, move up by ``rows_above`` from the cursor,
     which is still on the input row.
     """
     rows = max(1, region_rows)
+    rows_above = max(0, rows_above)
     if cur_y is not None:
-        move_up = min(max(0, cur_y), max(0, rows_above))
+        cur_y = max(0, cur_y)
+        # Rows of the region already above the viewport are not cleared here;
+        # they are out of the screen. Climb only to row 0.
+        move_up = min(cur_y, rows_above)
+        frame_top = cur_y - move_up
+        extra = min(max(0, slop), frame_top) if rows_above <= cur_y else 0
+        move_up += extra
+        rows += extra
     else:
-        move_up = max(0, rows_above)
+        move_up = rows_above
     prefix = "\r" + (f"\x1b[{move_up}A" if move_up > 0 else "")
     body = "\x1b[2K" + ("\x1b[B\x1b[2K" * (rows - 1) if rows > 1 else "")
     back = f"\x1b[{rows - 1}A\r" if rows > 1 else "\r"
@@ -247,6 +316,10 @@ class InlineResizeCoordinator:
         self._last_height = 0
         self._pending_transcript: list[str] = []
         self._task: asyncio.Task[None] | None = None
+        # Overflow printed above the region on the last resize still sits on
+        # screen. A later narrowing must not climb into those rows: they have
+        # left the page and will not be drawn again.
+        self._keep_above = False
 
     def begin_pending(self) -> int:
         """Freeze intermediate inline repaints until the settled resize renders."""
@@ -295,10 +368,15 @@ class InlineResizeCoordinator:
 
             rows_above = rows_above_cursor(self._last_frame, width)
             region_rows = live_region_rows(self._last_frame, width)
+            self._release_scrolled_page(cur_y=cur_y, rows_above=rows_above, width=width)
+            frame = self._last_frame
+            narrowing = frame is not None and width < frame.width
+            slop = 0 if self._keep_above or not narrowing else _REFLOW_SLOP
             erase_seq = erase_live_region_sequence(
                 cur_y=cur_y,
                 rows_above=rows_above,
                 region_rows=region_rows,
+                slop=slop,
             )
             driver.write(erase_seq)
             driver.flush()
@@ -315,12 +393,40 @@ class InlineResizeCoordinator:
                 for chunk in queued:
                     app.write_transcript(chunk, refresh=False)
 
-            self.apply_layout(Size(width, height), driver=driver)
+            tail = app._turn_tail
+            tail._defer_overflow = True
+            try:
+                self.apply_layout(Size(width, height), driver=driver)
+            finally:
+                if tail._defer_overflow:
+                    tail._defer_overflow = False
+                    tail.publish_deferred_overflow()
         except asyncio.CancelledError:
             return
         finally:
             if self._task is asyncio.current_task():
                 self._task = None
+
+    def _release_scrolled_page(self, *, cur_y: int | None, rows_above: int, width: int) -> None:
+        """Drop page rows the terminal already pushed into scrollback.
+
+        Redrawing them would copy the conversation. Printing them would copy
+        them again. A block that still has a line on screen stays; only its
+        already-scrolled leading lines are removed.
+        """
+        if cur_y is None:
+            return
+        above = max(0, rows_above - max(0, cur_y))
+        frame = self._last_frame
+        tail = getattr(self._app, "_turn_tail", None)
+        blocks = getattr(tail, "_blocks", None)
+        if above <= 0 or frame is None or not blocks:
+            return
+        old_width = max(1, frame.width)
+        lines = [tuple(block.lines(old_width)) for block in blocks]
+        whole, omit = scrolled_block_prefix(lines, above, max(1, width))
+        if whole or omit:
+            tail.discard_scrolled(whole, omit)
 
     def apply_layout(self, size: Size, *, driver: Any = None) -> None:
         """Apply ``size`` across widgets, modals and TurnTail, then paint once."""
@@ -358,7 +464,17 @@ class InlineResizeCoordinator:
             sync_app_cursor(app)
 
         if app.screen.is_current and not app._batch_count:
-            app.screen._compositor_refresh()
+            tail = app._turn_tail
+            # Rows that no longer fit are written before the repaint. The
+            # repaint then starts below them; on a full screen that scrolls
+            # the rows into scrollback, where a later erase cannot delete them.
+            if tail._defer_overflow and tail._deferred_overflow and tail._holding():
+                blocks = tail._deferred_overflow
+                tail._deferred_overflow = []
+                self._keep_above = True
+                tail._printer("".join(block.commit(tail._width()) for block in blocks))
+            else:
+                app.screen._compositor_refresh()
 
     def on_app_resize(self, event: Any) -> None:
         """Handle headless / non-driver resize events."""

@@ -114,6 +114,25 @@ class ThinkingRow:
             console.print(row, end="\n", overflow="ignore", crop=False)
         return console.file.getvalue()
 
+    def omit_leading_lines(self, count: int) -> bool:
+        """Drop leading rows the terminal already scrolled off. Keep the block."""
+        if count <= 0:
+            return not bool(self.text.strip())
+        if self.lead and count > 0:
+            self.lead = False
+            count -= 1
+        if count <= 0:
+            return not bool(self.text.strip())
+        if not self.expanded:
+            # The collapsed row is the part still on screen.
+            return not bool(self.text.strip())
+        lines = self.reel.text.split("\n")
+        if count >= len(lines):
+            self.reel.text = ""
+            return True
+        self.reel.text = "\n".join(lines[count:])
+        return not bool(self.reel.text.strip())
+
     def set_expanded(self, expanded: bool, width: int) -> None:
         """Show the full text, or the one line: the marquee stops on the newest cells."""
         self.reel.expanded = expanded

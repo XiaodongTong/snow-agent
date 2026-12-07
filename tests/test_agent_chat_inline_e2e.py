@@ -1541,6 +1541,92 @@ def test_inline_pty_resize_reflows_and_keeps_single_live_region(tmp_path: Path) 
         endpoints.stop()
 
 
+def _assert_turn_once(buffer: str, *, where: str) -> None:
+    """Each line of the scripted turn is stored once. Nothing already shown is lost."""
+    expected = {
+        "❯ " + _TURN_MESSAGE: 1,
+        "thinking line one. thinking line two.": 1,
+        "✓ Write answer.md · created +1": 1,
+        "Here is the summary.": 1,
+        "Key points": 1,
+        "files: answer.md": 1,
+        "❯ Message Snow": 1,
+    }
+    for needle, count in expected.items():
+        assert buffer.count(needle) == count, (
+            f"{where}: {needle!r} appears {buffer.count(needle)} times, want {count}\n{buffer}"
+        )
+    assert "▄▀▄" in buffer, f"{where}: the banner was erased\n{buffer}"
+    assert _PROMPT in buffer, f"{where}: the shell line was erased\n{buffer}"
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not on PATH")
+def test_tmux_resize_keeps_each_transcript_line_once(tmp_path: Path) -> None:
+    """One scripted turn, then width/height/drag resizes, inside real tmux.
+
+    Narrowing must not copy the turn into scrollback (padding used to wrap
+    every row). Shortening scrolls the top of the page into scrollback; those
+    rows are not drawn again. A later widen or drag must not erase lines that
+    have already left the page and exist only on screen or in scrollback.
+    """
+    endpoints = ScriptedTurnEndpoints()
+    _tmux("kill-server", check=False)
+    try:
+        _tmux(
+            "new-session",
+            "-d",
+            "-x",
+            "100",
+            "-y",
+            "32",
+            "-s",
+            "inline",
+            f"exec env PS1='{_PROMPT}' /bin/sh -i",
+        )
+        config_dir = tmp_path / "config"
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        _chat_env(config_dir, endpoints)
+        launch = (
+            "env -u http_proxy -u https_proxy -u all_proxy"
+            f" SNOW_AGENT_CONFIG_DIR={config_dir} NO_PROXY=127.0.0.1,localhost"
+            f" {sys.executable} -m snow_agent agent chat"
+        )
+        _tmux_type(f"cd {workspace} && {launch}", pause=0.4)
+        _tmux_key("Enter", pause=1.0)
+        _tmux_wait_pane("/workspace", timeout=20)
+        _tmux_type(_TURN_MESSAGE, pause=0.2)
+        _tmux_key("Enter", pause=0.4)
+        _wait_chat_requests(endpoints, 2, timeout=30)
+        _tmux_wait_pane("Here is the summary.", history=200, timeout=25)
+        _tmux_wait_pane("files: answer.md", history=200, timeout=20)
+        time.sleep(0.5)
+
+        def settle(where: str) -> None:
+            time.sleep(0.6)
+            _assert_turn_once(_tmux_capture(history=4000), where=where)
+
+        _tmux("resize-window", "-t", "inline", "-x", "70", "-y", "32")
+        settle("narrow 70x32")
+        _tmux("resize-window", "-t", "inline", "-x", "70", "-y", "16")
+        settle("short 70x16")
+        _tmux("resize-window", "-t", "inline", "-x", "100", "-y", "16")
+        settle("wide 100x16")
+        for width, height in ((80, 20), (60, 24), (90, 18), (70, 28)):
+            _tmux("resize-window", "-t", "inline", "-x", str(width), "-y", str(height))
+            time.sleep(0.04)
+        settle("drag burst")
+        # The banner and the shell line that preceded the chat are still there.
+        full = _tmux_capture(history=4000)
+        assert "snow-agent" in full
+        assert _PROMPT in full
+    finally:
+        subprocess.run(
+            ["tmux", "-L", _TMUX_SERVER, "kill-server"], capture_output=True, timeout=30
+        )
+        endpoints.stop()
+
+
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not on PATH")
 def test_tmux_resize_all_directions_menus_modals_and_exit(tmp_path: Path) -> None:
     """Real tmux pane resize matrix: narrow/wide/tall/short/drag bursts,
