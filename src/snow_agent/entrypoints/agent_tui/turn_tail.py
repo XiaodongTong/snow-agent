@@ -33,6 +33,20 @@ from .thinking_row import ThinkingRow
 _TICK_SECONDS = 0.04
 
 
+def _cut_leading_lines(text: str, count: int) -> str:
+    """Drop the first ``count`` lines of a newline-terminated chunk."""
+    if count <= 0 or not text:
+        return text
+    newline = text.endswith("\n")
+    parts = text.split("\n")
+    if newline and parts and parts[-1] == "":
+        parts.pop()
+    if count >= len(parts):
+        return ""
+    kept = parts[count:]
+    return "\n".join(kept) + "\n"
+
+
 def _rich_rows(chunk: str) -> list[Text]:
     """The styled rows a newline-terminated chunk prints, preserving SGR and blanks."""
     raw_rows = chunk.split("\n")
@@ -77,6 +91,18 @@ class _Text:
         text = self._shapes[int(self.expanded)]
         return text if text.endswith("\n") else text + "\n"
 
+    def omit_leading_lines(self, count: int) -> bool:
+        """Drop ``count`` leading source lines the terminal already scrolled off.
+
+        Returns True when the shown shape is empty and the block can be removed.
+        """
+        if count <= 0:
+            return False
+        closed, opened = self._shapes
+        self.update(_cut_leading_lines(closed, count), _cut_leading_lines(opened, count))
+        shown = self._shapes[int(self.expanded)]
+        return not shown.strip()
+
     def set_expanded(self, expanded: bool, width: int) -> None:
         del width
         self.expanded = expanded
@@ -111,6 +137,11 @@ class TurnTail(Static):
         self._lines = 0
         self._width_used = 0
         self._timer: Any = None
+        # Resize trims after the repaint, once the cursor is back on the input
+        # row. Printing earlier lands on the erased region and the next clear
+        # deletes lines that have already left the page.
+        self._defer_overflow = False
+        self._deferred_overflow: list[Any] = []
         self.display = False
 
     def attach(self, writer: Any) -> None:
@@ -202,31 +233,80 @@ class TurnTail(Static):
                 self.fit()
 
     def handle_terminal_resize(self, width: int) -> None:
-        """Synchronously rewrap and trim the live page to ``width`` during resize."""
+        """Synchronously rewrap the live page to ``width`` during resize.
+
+        Overflow leaves the page immediately. While a resize is in progress it
+        is held and printed only after the new region is on screen, so the
+        write starts from the input row and actually reaches scrollback.
+        """
         target = max(1, width)
         if not self._holding() or not self._blocks:
             self._width_used = target
+            if self._holding():
+                self._rebuild(width=target)
             return
         self._rebuild(width=target)
-        self.trim(width=target)
+        if self._defer_overflow:
+            self._deferred_overflow.extend(self._take_overflow(target))
+        else:
+            self.trim(width=target)
         self._relayout()
         self._sync_timer()
 
+    def discard_scrolled(self, whole_blocks: int, omit_lines: int) -> None:
+        """Forget a prefix the terminal has already stored in its scrollback.
+
+        Nothing is printed. ``whole_blocks`` blocks are removed. ``omit_lines``
+        leading lines of the next block are removed and the block itself stays
+        when any of it is still on screen.
+        """
+        if whole_blocks > 0:
+            del self._blocks[:whole_blocks]
+        if omit_lines > 0 and self._blocks:
+            block = self._blocks[0]
+            omit = getattr(block, "omit_leading_lines", None)
+            empty = bool(omit(omit_lines)) if callable(omit) else False
+            if empty:
+                self._blocks.pop(0)
+        if self._open is not None and self._open not in self._blocks:
+            self._open = None
+
+    def publish_deferred_overflow(self) -> None:
+        """Print blocks held back during a resize, now that the cursor is on the input."""
+        blocks = self._deferred_overflow
+        self._deferred_overflow = []
+        self._defer_overflow = False
+        if not blocks or not self._holding():
+            return
+        self._printer("".join(block.commit(self._width()) for block in blocks))
+
     def trim(self, *, width: int | None = None) -> None:
         """Move the oldest blocks into the scrollback once the page is full."""
+        target_width = self._width() if width is None else max(1, width)
+        moved = self._take_overflow(target_width)
+        if moved:
+            self._print(moved, target_width)
+
+    def _take_overflow(self, width: int) -> list[Any]:
+        """Pop the oldest blocks that no longer fit. Does not print them."""
         try:
             budget = int(self._budget())
         except Exception:  # noqa: BLE001 - before the first layout pass
-            return
-        target_width = self._width() if width is None else max(1, width)
+            return []
+        target_width = max(1, width)
         moved = []
         lines = self._lines
         while self._blocks and lines > budget:
             block = self._blocks.pop(0)
             moved.append(block)
             lines -= len(block.lines(target_width))
+        if self._open is not None and self._open not in self._blocks:
+            self._open = None
         if moved:
-            self._print(moved, target_width)
+            self._rebuild(width=target_width)
+        else:
+            self._lines = lines
+        return moved
 
     def flush(self) -> None:
         """Print the page into the scrollback, unless the writer already printed it."""
