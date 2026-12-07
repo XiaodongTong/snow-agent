@@ -887,7 +887,7 @@ def test_final_only_and_tool_detail_apply_to_later_output_only(tmp_path: Path) -
             await pilot.pause()
             assert transcript_lines(app) == before
             assert str(app.query_one("#status-model", Static).content) == (
-                "gpt-6-luna · final-only"
+                "gpt-6-luna · auto · final-only"
             )
             await _submit(app, pilot, "two")
             lines = transcript_lines(app)
@@ -899,7 +899,7 @@ def test_final_only_and_tool_detail_apply_to_later_output_only(tmp_path: Path) -
 
             # /view (the slash form) switches back
             await _submit(app, pilot, "/view")
-            assert str(app.query_one("#status-model", Static).content) == "gpt-6-luna"
+            assert str(app.query_one("#status-model", Static).content) == "gpt-6-luna · auto"
 
             # ctrl+o: tool detail lands on the tool rows that follow
             before = transcript_lines(app)
@@ -907,7 +907,7 @@ def test_final_only_and_tool_detail_apply_to_later_output_only(tmp_path: Path) -
             await pilot.pause()
             assert transcript_lines(app) == before
             assert str(app.query_one("#status-model", Static).content) == (
-                "gpt-6-luna · tool-detail"
+                "gpt-6-luna · auto · tool-detail"
             )
             await _submit(app, pilot, "three")
             lines = transcript_lines(app)
@@ -919,7 +919,7 @@ def test_final_only_and_tool_detail_apply_to_later_output_only(tmp_path: Path) -
             before = transcript_lines(app)
             await pilot.press("ctrl+o")
             await pilot.pause()
-            assert str(app.query_one("#status-model", Static).content) == "gpt-6-luna"
+            assert str(app.query_one("#status-model", Static).content) == "gpt-6-luna · auto"
             assert transcript_lines(app) == before
 
     asyncio.run(scenario())

@@ -440,6 +440,115 @@ def test_inline_streamed_turn_order_tool_call_and_files_note(tmp_path: Path) -> 
         endpoints.stop()
 
 
+#: What a terminal sends for Shift+Tab (the mode switch of the chat).
+_SHIFT_TAB = "\x1b[Z"
+_PLAN_NOTE = "Plan mode · read-only research and questions; shift+tab returns to Auto"
+_AUTO_NOTE = "Auto mode · the full tool set"
+#: One ``AskUserQuestion`` call: a single question with two options.
+_QUESTION_ARGS = {
+    "questions": [
+        {
+            "header": "Storage",
+            "question": "Which storage engine should the cache use?",
+            "options": [
+                {"label": "SQLite", "description": "Zero-config, file-based."},
+                {"label": "Redis", "description": "Needs a server."},
+            ],
+        }
+    ]
+}
+_QUESTION_LIST_HINT = "↑/↓ move · enter select · esc cancel"
+
+
+class PlanQuestionEndpoints(LocalEndpoints):
+    """Echo server whose first turn asks the user a question in Plan mode."""
+
+    def chat_stream_chunks(self, body: dict) -> list[str]:
+        turn = len(self.chat_requests)
+        if turn == 1:
+            call = {
+                "index": 0,
+                "id": "call-plan-e2e-1",
+                "type": "function",
+                "function": {"name": "AskUserQuestion", "arguments": json.dumps(_QUESTION_ARGS)},
+            }
+            return [
+                _sse_delta({"tool_calls": [call]}),
+                _sse_delta({}, finish_reason="tool_calls"),
+                "data: [DONE]\n\n",
+            ]
+        if turn == 2:
+            return [
+                _sse_delta({"content": "Chose Redis.\n"}),
+                _sse_delta({}, finish_reason="stop"),
+                "data: [DONE]\n\n",
+            ]
+        return super().chat_stream_chunks(body)
+
+
+def test_inline_plan_mode_question_card_and_back_to_auto(tmp_path: Path) -> None:
+    """Shift+Tab over a real terminal: Plan mode, a question card, then Auto.
+
+    Backtab switches an idle chat to Plan mode: its note reaches the
+    scrollback and the status row carries the ``plan`` badge. The model's
+    AskUserQuestion parks the turn on an inline card that replaces the live
+    region (never a screen takeover); the user block above it has settled
+    into the scrollback first, and no second model request leaves while the
+    card waits. Down and enter pick Redis: the same turn goes on with the
+    answer, and the question and its answer stay in the scrollback. Backtab
+    again returns to Auto mode.
+    """
+    endpoints = PlanQuestionEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
+    try:
+        cli.wait_for("/workspace")
+        settled = len(_plain(cli))
+        _press(cli, _SHIFT_TAB)
+        _wait_plain_after(cli, _PLAN_NOTE, settled)
+        _wait_plain_after(cli, "· plan", settled)
+        _assert_no_screen_takeover(cli.raw_output())
+
+        settled = len(_plain(cli))
+        _submit(cli, "which storage")
+        _wait_chat_requests(endpoints, 1)
+        _wait_plain_after(cli, "1/3 · options", settled)
+        card = _wait_plain_after(cli, "❯ SQLite", settled)
+        _wait_plain_after(cli, "╰", _plain(cli).find(_QUESTION_LIST_HINT, card))
+        frame = _plain(cli)[settled:]
+        # the user block went to the scrollback before the card covered the page
+        assert 0 <= frame.find("❯ which storage") < frame.find("Which storage engine")
+        assert "  Redis" in frame and "Other…" in frame
+        assert "Zero-config, file-based." in frame
+        assert len(endpoints.chat_requests) == 1, "the turn went on while the card waited"
+        _assert_no_screen_takeover(cli.raw_output())
+
+        _press(cli, "\x1b[B", gap=0.2)  # down: Redis
+        _press(cli, "\r", gap=0.2)
+        _wait_chat_requests(endpoints, 2)
+        _wait_plain(cli, "Chose Redis.")
+        later = _plain(cli)[card:]
+        assert "Storage: Which storage engine should the cache use?\n" in later
+        assert "→ Redis" in later and "✓ AskUserQuestion Storage · answered" in later
+        _wait_plain_after(cli, _IDLE_FRAME_RE, card)
+
+        settled = len(_plain(cli))
+        _press(cli, _SHIFT_TAB)
+        _wait_plain_after(cli, _AUTO_NOTE, settled)
+        assert "· plan" not in _plain(cli)[_plain(cli).find(_AUTO_NOTE, settled) :]
+        _assert_no_screen_takeover(cli.raw_output())
+
+        _submit(cli, "/exit")
+        exit_code = cli.wait_exit(timeout=10)
+        assert exit_code == 0, f"/exit ended with {exit_code}"
+        _assert_clean_exit_tail(cli.raw_output())
+    finally:
+        cli.close()
+        endpoints.stop()
+
+
 def test_inline_view_switches_screen_reset_and_model_popup(tmp_path: Path) -> None:
     """Silent view switches, the /clear screen reset and the inline model popup.
 

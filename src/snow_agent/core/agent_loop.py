@@ -71,7 +71,8 @@ from .agent_background import (
 from .agent_capability_tools import AgentTools
 from .agent_inbox import InboxItem, SessionInbox
 from .agent_models import ModelEntry, ThinkingChoice, read_api_key
-from .agent_subagent_roles import SubagentRoles
+from .agent_plan import AUTO, MODES, PLAN, PLAN_MODE_DIRECTIVE, mode_of
+from .agent_subagent_roles import SubagentRoles, plan_roles
 from .agent_subagents import (
     SUBAGENT_CANCELLED,
     SubagentOutcome,
@@ -351,14 +352,11 @@ class AgentSession:
             effective_primer = (
                 f"{primer}\n\n{orphan_notice}" if primer else orphan_notice
             )
+        self._system_prompt = system_prompt
+        self._base_primer = effective_primer
         self._history: list[NeutralMessage] = []
-        if system_prompt:
-            if effective_primer:
-                system_prompt = f"{system_prompt}\n\n{effective_primer}"
-            self._history.append(NeutralMessage("system", (TextPart(system_prompt),)))
-        elif effective_primer:
-            self._history.append(neutral_user_message(effective_primer))
-        self._primer_count = len(self._history)
+        self._primer_count = 0
+        self._write_primer()
         self._history.extend(normalized_initial)
         self._cancel_event = asyncio.Event()
         self._running = False
@@ -493,6 +491,34 @@ class AgentSession:
         window, window_source = resolve_context_window(entry)
         self._usage_tracker.configure_context_window(window, window_source)
 
+    @property
+    def mode(self) -> str:
+        """The session mode in effect: ``auto`` or ``plan``."""
+        return mode_of(self._tools)
+
+    def set_mode(self, mode: str, *, during_turn: bool = False) -> None:
+        """Switch between ``auto`` (the full tool set) and ``plan`` (read-only).
+
+        Plan mode also reaches the primer and the subagent roles. Raises
+        ``turn_in_progress`` while a turn runs, unless ``during_turn`` is set
+        for the SubmitPlan handoff, which leaves Plan mode from inside the
+        turn that waited for the user.
+        """
+        if mode not in MODES:
+            raise SnowError("invalid_arguments", f"Unknown session mode {mode!r}.")
+        if self._running and not during_turn:
+            raise SnowError(
+                "turn_in_progress",
+                "Cannot switch modes while a turn is running in this session.",
+                next_steps=(
+                    "Wait for the current turn to finish or cancel it before switching modes.",
+                ),
+            )
+        set_mode = getattr(self._tools, "set_mode", None)
+        if callable(set_mode):
+            set_mode(mode)
+        self._write_primer()
+
     def cancel(self) -> None:
         """Request cancellation of this turn and every active descendant.
 
@@ -520,12 +546,20 @@ class AgentSession:
 
     def _schemas(self) -> list[dict]:
         schemas = self._tools.schemas()
-        if self._subagents is not None and self._roles is not None:
-            schemas.append(self._roles.schema())
+        roles = self._visible_roles()
+        if self._subagents is not None and roles is not None:
+            schemas.append(roles.schema())
         return schemas
 
+    def _visible_roles(self) -> SubagentRoles | None:
+        """The roles the current mode offers: Plan mode keeps read-only work only."""
+        if self._roles is None or mode_of(self._tools) == AUTO:
+            return self._roles
+        return plan_roles(self._roles)
+
     async def _call_subagent(self, arguments: dict[str, Any], api_key: str) -> dict[str, Any]:
-        runs, tree, roles, tools = self._subagents, self._subagent_tree, self._roles, self._tools
+        runs, tree, tools = self._subagents, self._subagent_tree, self._tools
+        roles = self._visible_roles()
         assert runs is not None and tree is not None and roles is not None
         assert isinstance(tools, AgentTools)
         try:
@@ -1019,8 +1053,31 @@ class AgentSession:
     # ---- helpers -----------------------------------------------------------------
 
     def _restore_history(self, snapshot: list[NeutralMessage]) -> None:
-        """Restore the in-place history to the pre-turn snapshot."""
+        """Restore the in-place history to the pre-turn snapshot.
+
+        The head keeps stating the tool set's current mode: a handoff may have
+        left Plan mode inside the turn.
+        """
         self._history[:] = snapshot
+        self._write_primer()
+
+    def _write_primer(self) -> None:
+        """Lay the history head: the system prompt / primer plus the Plan directive.
+
+        The head is session memory, so it states the mode the tool set is in
+        right now; subagents carry no directive because their tool set is
+        capped by the parent's mode instead.
+        """
+        primer = self._base_primer
+        if self._depth == 0 and mode_of(self._tools) == PLAN:
+            primer = f"{primer}\n\n{PLAN_MODE_DIRECTIVE}" if primer else PLAN_MODE_DIRECTIVE
+        if self._system_prompt:
+            text = f"{self._system_prompt}\n\n{primer}" if primer else self._system_prompt
+            head = [NeutralMessage("system", (TextPart(text),))]
+        else:
+            head = [neutral_user_message(primer)] if primer else []
+        self._history[: self._primer_count] = head
+        self._primer_count = len(head)
 
     def _set_tools_turn_token(self, token: object | None) -> None:
         setter = getattr(self._tools, "set_turn_token", None)

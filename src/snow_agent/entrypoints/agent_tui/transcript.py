@@ -44,6 +44,7 @@ from ...core.agent_loop import (
     TurnFinished,
     UsageUpdated,
 )
+from ...core.agent_plan import INTERACTIVE_TOOLS
 from .brand import render_banner_rows
 from .markdown_render import SnowMarkdown, format_code_lines, highlight_code_lines
 from .palette import MARKDOWN_THEME, TranscriptPalette
@@ -140,11 +141,16 @@ class TranscriptWriter:
         # where ``phase`` is ``"start"`` or ``"finish"`` so the live page shows
         # in-progress rows at their exact position and converges them in place.
         self.on_tool_event: Callable[[str, str, str, str], None] | None = None
+        # ``(tool name, arguments)`` of a starting Plan-mode tool, once the
+        # narration settled: its card covers the live page, so the host
+        # settles the page into the scrollback first.
+        self.on_card: Callable[[str, dict[str, Any] | None], None] | None = None
         # Transcript-level state (never reset between turns).
         self._last_kind: str | None = None
         self._emitted = False
         self._at_blank = True  # transcript start counts as "after a blank"
         self._printed_bg_ids: set[str] = set()
+        self._text_kind = "text"  # block kind of the answer pipeline's units
         # Per-turn state (reset by begin_turn / finish_turn).
         self._streamed = ""  # raw answer text streamed this turn
         self._thinking = ""  # current thinking segment, not yet summarized
@@ -216,6 +222,31 @@ class TranscriptWriter:
                 line.rstrip()
                 entries.append((Text(" " * indent).append_text(line), ""))
         self._block("command-result", entries, force_blank=True)
+
+    def show_plan(self, plan: str) -> None:
+        """The submitted plan under a label, ahead of its confirmation card: a
+        block of its own kind, set apart from the narration, in every view."""
+        self._text_kind = "plan"
+        try:
+            self._block("plan", [(heading("Plan submitted"), "")])
+            self._feed_answer(plan if plan.endswith("\n") else plan + "\n")
+            self._flush_answer()
+        finally:
+            self._text_kind = "text"
+
+    def post_exchange(self, rows: list[tuple[str, str]]) -> None:
+        """What the user answered a Plan-mode tool: one block of ``(text, key)``
+        rows that, like a steer, prints in every view."""
+        self._block(
+            "steer",
+            [
+                entry
+                for text, key in rows
+                for entry in self._anchored_entries(
+                    text, indent=2, prefix="", prefix_key=key, body_key=key
+                )
+            ],
+        )
 
     def replay_session(
         self,
@@ -857,7 +888,7 @@ class TranscriptWriter:
         if self._blank_pending:
             entries.append(("", ""))
         entries.extend((line, "") for line in self._render_markdown(source))
-        if self._block("text", entries):
+        if self._block(self._text_kind, entries):
             self._text_emitted = True
         self._blank_pending = False
 
@@ -890,7 +921,7 @@ class TranscriptWriter:
         if open_cap and self._blank_pending:
             entries.append(("", ""))
         entries.extend((row, "") for row in rows)
-        if self._block("text", entries, suppress_blank=not open_cap):
+        if self._block(self._text_kind, entries, suppress_blank=not open_cap):
             self._text_emitted = True
         if open_cap:
             self._blank_pending = False
@@ -1063,6 +1094,8 @@ class TranscriptWriter:
         else:
             self._flush_answer()
         self._streamed = ""
+        if event.name in INTERACTIVE_TOOLS and self.on_card is not None:
+            self.on_card(event.name, event.arguments if isinstance(event.arguments, dict) else {})
         entry: dict[str, Any] = {
             "name": event.name,
             "arguments": event.arguments,

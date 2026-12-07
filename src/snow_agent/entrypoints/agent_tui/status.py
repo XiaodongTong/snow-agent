@@ -203,11 +203,15 @@ def status_metadata(
     thinking: str,
     views: tuple[str, ...],
     usage: ContextUsageSnapshot | None,
+    mode: str = "auto",
 ) -> tuple[Text, Text]:
     """Allocate one row between the workspace and the model, view and usage badges.
 
     ``model`` and ``thinking`` form one label (``<model> · <intensity>``). When
-    the row is narrow the name gives way and the intensity stays whole.
+    the row is narrow the name gives way and the intensity stays whole. The
+    session ``mode`` is the first badge: ``plan`` is the last thing to go (it
+    marks the session read-only); ``auto``, the quiet default, only appears
+    while the model label keeps its whole name beside it.
     """
     separator = SEPARATOR
     gap = 2
@@ -218,9 +222,15 @@ def status_metadata(
     metadata_width = max(0, width - path_floor - gap)
     percent, total = format_status_usage(usage) if usage is not None else (None, None)
     ratio = usage.context_ratio if usage is not None and usage.context_ratio is not None else 0
+    badge = (mode,) if mode else ()
+    badge_key = "warning" if mode == "plan" else "note"
+    name_cells = cell_len(model) + (cell_len(separator + thinking) if thinking else 0)
+    badge_cost = cell_len(separator) + cell_len(mode) if badge else 0
 
-    def badges(view_labels: tuple[str, ...], slots: int, tokens: str | None) -> Text:
-        parts = []
+    def badges(
+        view_labels: tuple[str, ...], slots: int, tokens: str | None, mode_labels: tuple[str, ...]
+    ) -> Text:
+        parts = [Text(label, style=SNOW_COLORS[badge_key]) for label in mode_labels]
         parts.extend(Text(view, style=SNOW_COLORS["accent"]) for view in view_labels)
         if percent:
             context = Text("ctx ", style=context_style(ratio))
@@ -233,6 +243,13 @@ def status_metadata(
             parts.append(Text(f"tok {tokens}", style=SNOW_COLORS["note"]))
         return Text(separator, style=SNOW_COLORS["divider"]).join(parts)
 
+    def mode_badge(view_labels: tuple[str, ...], slots: int, tokens: str | None) -> tuple[str, ...]:
+        if not badge or mode == "plan":
+            return badge
+        rest = badges(view_labels, slots, tokens, ())
+        taken = rest.cell_len + (cell_len(separator) if rest else 0)
+        return badge if name_cells + badge_cost + taken <= metadata_width else ()
+
     short_views = tuple(view.removesuffix("-only").removeprefix("tool-") for view in views)
     fallback_total = None if percent else total
     variants = (
@@ -244,7 +261,7 @@ def status_metadata(
         ((), 0, None),
     )
     for variant in variants:
-        details = badges(*variant)
+        details = badges(*variant, mode_badge(*variant))
         details_width = details.cell_len + (cell_len(separator) if details else 0)
         if model_floor + details_width <= metadata_width:
             break

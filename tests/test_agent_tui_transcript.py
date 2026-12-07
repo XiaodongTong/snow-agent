@@ -210,7 +210,7 @@ def test_fast_branch_and_status_metadata_styles(tmp_path: Path) -> None:
     )
     assert ws_text.plain == "~/workingspace/snow-agent (main)"
     assert any(span.style == SNOW_COLORS["detail"] for span in ws_text.spans)
-    assert model_text.plain == "MiniMax-M3.1-Flash · medium"
+    assert model_text.plain == "MiniMax-M3.1-Flash · medium · auto"
     assert any(span.style == SNOW_COLORS["accent"] for span in model_text.spans)
 
 

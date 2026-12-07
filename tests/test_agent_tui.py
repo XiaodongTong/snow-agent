@@ -62,7 +62,7 @@ def test_app_builds_inline_with_banner_status_and_workspace(tmp_path: Path) -> N
             assert app.session is sessions[first.id]
             status = app.query_one("#status", Static)
             assert str(status.content) == "" and status.display is False  # idle: no activity row
-            assert str(app.query_one("#status-model", Static).content) == "gpt-6-luna"
+            assert str(app.query_one("#status-model", Static).content) == "gpt-6-luna · auto"
             workspace = str(app.query_one("#workspace", Static).content)
             assert workspace.startswith("…") and workspace.endswith("/ws")
             composer = app.query_one("#composer")
@@ -1002,9 +1002,9 @@ def test_slash_help_lists_commands_from_single_table(tmp_path: Path) -> None:
             for cmd in CHAT_COMMANDS:
                 assert cmd["usage"] in joined
             assert "shift+enter" in joined
+            assert "shift+tab" in joined  # Auto and Plan mode
             assert "ctrl+j" not in joined
             # the removed gestures no longer appear in the help
-            assert "shift+tab" not in joined
             assert "finished turns" not in joined
             assert "scroll transcript" not in joined
             assert "stop" not in joined.lower().split("esc", 1)[1].splitlines()[0]
