@@ -15,6 +15,7 @@ from typing import Any
 
 from .agent_background import BackgroundCommandInfo, BackgroundDelivery
 from .agent_inbox import InboxItem
+from .agent_recovery import Recovery
 from .agent_tools import FileChange
 from .agent_usage import ContextUsageSnapshot
 
@@ -87,6 +88,13 @@ class UsageUpdated:
 
 
 @dataclass(frozen=True)
+class ModelRecoveryWait:
+    """A model request is waiting for its deadline, or has just resumed."""
+
+    recovery: Recovery | None
+
+
+@dataclass(frozen=True)
 class TurnFinished:
     """The model produced the final answer for this turn.
 
@@ -143,6 +151,7 @@ class TurnFailed:
     rolled_back_steers: tuple[InboxItem, ...] = ()
     usage: ContextUsageSnapshot | None = None
     rolled_back_notifications: tuple[BackgroundDelivery, ...] = ()
+    recovery: Recovery | None = None
 
 
 @dataclass(frozen=True)
@@ -171,6 +180,7 @@ TurnEvent = (
     | SteerInjected
     | BackgroundNotificationDelivered
     | UsageUpdated
+    | ModelRecoveryWait
     | TurnFinished
     | TurnFailed
     | TurnCancelled

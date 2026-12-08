@@ -8,6 +8,7 @@ of the goal result live here.
 
 from __future__ import annotations
 
+import sys
 from typing import Any
 
 from ..core.agent_goal import (
@@ -61,6 +62,8 @@ def split_agent_run_mode(parsed: ParsedInvocation) -> str:
         return "task"
     if has_goal:
         return "goal"
+    if not goal_only and ("--session" in parsed.options or parsed.options.get("--continue")):
+        return "task"
     raise SnowError(
         "invalid_arguments",
         "Provide --task TEXT for one turn or --goal TEXT for an iterative goal loop.",
@@ -142,6 +145,7 @@ def run_goal_command(parsed: ParsedInvocation) -> int:
         cwd=parsed.options.get("--cwd"),
         session_id=parsed.options.get("--session"),
         continue_latest=bool(parsed.options.get("--continue")),
+        report_recovery=lambda message: print(message, file=sys.stderr, flush=True),
     )
     if parsed.options.get("--json"):
         emit_json(success_envelope(result))

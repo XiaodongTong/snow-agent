@@ -5,6 +5,7 @@ own the rest of the family: ``agent_goal.py`` (``run --goal``),
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 
 from ..core import services
@@ -131,13 +132,17 @@ def _cmd_agent_run(parsed: ParsedInvocation) -> int:
 
     if split_agent_run_mode(parsed) == "goal":
         return run_goal_command(parsed)
+    def report_recovery(message: str) -> None:
+        print(message, file=sys.stderr, flush=True)
+
     result = services.agent_run_task(
-        task=str(parsed.options["--task"]),
+        task=parsed.options.get("--task"),
         config_path=parsed.options.get("--config"),
         model_id=parsed.options.get("--model"),
         cwd=parsed.options.get("--cwd"),
         session_id=parsed.options.get("--session"),
         continue_latest=bool(parsed.options.get("--continue")),
+        report_recovery=report_recovery,
     )
     if parsed.options.get("--json"):
         emit_json(success_envelope(result))

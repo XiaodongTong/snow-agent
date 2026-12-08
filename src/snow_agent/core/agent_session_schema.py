@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .errors import SnowError
 
-SESSION_SCHEMA_VERSION = 1
+SESSION_SCHEMA_VERSION = 2
 
 _SESSION_DDL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -82,6 +84,14 @@ CREATE INDEX IF NOT EXISTS idx_session_messages_order
 """
 
 
+_RECOVERY_DDL = """
+CREATE TABLE IF NOT EXISTS session_pending_requests (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+    payload_json TEXT NOT NULL
+)
+"""
+
+
 def read_schema_version(conn: sqlite3.Connection) -> int:
     """The stored ``schema_version``; 0 when the meta table does not exist yet."""
     try:
@@ -100,7 +110,7 @@ def backup_session_db(db_path: Path, version: int, timestamp: str, connect) -> P
     backup_path = db_path.with_suffix(
         db_path.suffix + f".v{version}-backup-{timestamp.replace(':', '')}"
     )
-    with connect() as source:
+    with closing(connect()) as source:
         target = sqlite3.connect(backup_path)
         try:
             source.backup(target)
@@ -130,12 +140,27 @@ def initialize_session_schema(conn: sqlite3.Connection, db_path: Path) -> None:
     long-lived process cannot silently write an old layout after an external
     upgrade moved the store forward.
     """
-    version = read_schema_version(conn)
-    if version > SESSION_SCHEMA_VERSION:
-        raise _too_new(db_path, version)
-    conn.executescript(_SESSION_DDL)
+    if read_schema_version(conn) == SESSION_SCHEMA_VERSION:
+        if conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN"
+            " ('meta','sessions','session_turns','session_turn_transcripts',"
+            " 'session_messages','session_pending_requests')"
+        ).fetchone()[0] == 6:
+            return
     conn.execute("BEGIN IMMEDIATE")
     try:
+        version = read_schema_version(conn)
+        if version > SESSION_SCHEMA_VERSION:
+            raise _too_new(db_path, version)
+        if version != 1:
+            for statement in _SESSION_DDL.strip().rstrip(";").split(";"):
+                conn.execute(statement)
+        if version == 1:
+            backup_session_db(
+                db_path, version, datetime.now(timezone.utc).isoformat(),
+                lambda: sqlite3.connect(db_path),
+            )
+        conn.execute(_RECOVERY_DDL)
         conn.execute(
             "INSERT INTO meta(key, value) VALUES('schema_version', ?)"
             " ON CONFLICT(key) DO UPDATE SET value=excluded.value",

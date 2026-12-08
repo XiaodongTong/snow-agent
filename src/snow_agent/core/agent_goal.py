@@ -682,6 +682,13 @@ class GoalStateMachine:
             return self.active_elapsed_seconds
         return self.active_elapsed_seconds + (time.monotonic() - self._active_since)
 
+    def set_model_waiting(self, waiting: bool) -> None:
+        """Exclude provider recovery waits from the active duration budget."""
+        if waiting:
+            self._exit_active()
+        elif self.status in ("working", "verifying"):
+            self._enter_active()
+
     def remaining_seconds(self) -> float:
         """Active seconds left before the duration budget stops the loop."""
         return self.budget.max_duration_seconds - self.active_elapsed()

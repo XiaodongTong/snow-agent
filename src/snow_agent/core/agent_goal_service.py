@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .agent_capability_tools import AgentTools
-from .agent_events import TurnFinished
+from .agent_events import ModelRecoveryWait, TurnFinished
 from .agent_goal import (
     STOP_TURN_FAILED,
     STOP_USER_INTERRUPTED,
@@ -100,6 +100,7 @@ def agent_run_goal(
     cwd: str | None = None,
     session_id: str | None = None,
     continue_latest: bool = False,
+    report_recovery: Callable[[str], None] | None = None,
     build_session: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Run the goal loop in the foreground; returns the success payload.
@@ -134,6 +135,7 @@ def agent_run_goal(
     controller = opened.controller
     tools: Any = None
     try:
+        controller.require_no_pending()
         entry = opened.entry
         api_key = read_api_key(entry)
         root = Path(opened.cwd)
@@ -187,6 +189,9 @@ def agent_run_goal(
             workspace_root=root,
             reviewer_factory=reviewer_factory,
             persist_turn=persist_turn,
+            worker_turn=lambda text, key, **kwargs: controller.run_turn(
+                session, text, key, owner="goal", **kwargs
+            ),
         )
         replies: list[str] = []
 
@@ -210,6 +215,11 @@ def agent_run_goal(
                         event.event, TurnFinished
                     ):
                         replies.append(event.event.reply)
+                    if isinstance(event, GoalWorkerEvent) and report_recovery is not None:
+                        wait = event.event
+                        if isinstance(wait, ModelRecoveryWait) and wait.recovery is not None:
+                            reason = wait.recovery.reason
+                            report_recovery(f"{reason} · retry at {wait.recovery.deadline}")
             finally:
                 if watched:
                     loop.remove_signal_handler(signal.SIGINT)

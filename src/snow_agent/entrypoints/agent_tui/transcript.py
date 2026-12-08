@@ -30,6 +30,7 @@ from typing import Any
 from ...core.agent_background import BG_ORPHANED_HEADER_PREFIX
 from ...core.agent_events import (
     BackgroundNotificationDelivered,
+    ModelRecoveryWait,
     SteerInjected,
     TextDelta,
     ThinkingDelta,
@@ -134,6 +135,12 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
             self._drop_or_flush_answer()
             for notif in event.notifications:
                 self.show_background_completed(notif)
+        elif isinstance(event, ModelRecoveryWait) and event.recovery is not None:
+            self._close_thinking()
+            self._drop_or_flush_answer()
+            self._block("note", [(
+                f"{event.recovery.reason} · retry at {event.recovery.deadline}", "note"
+            )])
         elif isinstance(event, TurnFinished):
             self._close_thinking()
             self._show_reply(event.reply, event.files)

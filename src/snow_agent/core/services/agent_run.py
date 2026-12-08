@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -74,6 +75,8 @@ async def _consume_one_turn(
     api_key: str,
     *,
     initial_notifications: tuple[Any, ...] = (),
+    stream: Any = None,
+    report_recovery: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run one turn and reduce its events to the final reply and changed files.
 
@@ -82,19 +85,20 @@ async def _consume_one_turn(
     the running loop. ``usage`` carries the terminal event's usage snapshot,
     ``None`` for sessions (or test fakes) predating usage tracking.
     """
-    from ..agent_events import TextDelta, TurnCancelled, TurnFailed, TurnFinished
+    from ..agent_events import ModelRecoveryWait, TextDelta, TurnCancelled, TurnFailed, TurnFinished
 
     outcome: dict[str, Any] | SnowError | None = None
-    stream = (
-        session.run_turn(
-            task_text, api_key, initial_notifications=initial_notifications
+    if stream is None:
+        stream = (
+            session.run_turn(task_text, api_key, initial_notifications=initial_notifications)
+            if initial_notifications else session.run_turn(task_text, api_key)
         )
-        if initial_notifications
-        else session.run_turn(task_text, api_key)
-    )
     async for event in stream:
         if isinstance(event, TextDelta):
             continue
+        if isinstance(event, ModelRecoveryWait) and report_recovery is not None:
+            if event.recovery is not None:
+                report_recovery(f"{event.recovery.reason} · retry at {event.recovery.deadline}")
         if isinstance(event, TurnFinished):
             outcome = {
                 "reply": event.reply,
@@ -102,11 +106,14 @@ async def _consume_one_turn(
                 "usage": getattr(event, "usage", None),
             }
         elif isinstance(event, TurnFailed):
+            details = {"files": _files_payload(event.files)}
+            if event.recovery is not None:
+                details["recovery"] = event.recovery.public()
             outcome = SnowError(
                 event.code,
                 event.message,
                 next_steps=event.next_steps,
-                details={"files": _files_payload(event.files)},
+                details=details,
             )
         elif isinstance(event, TurnCancelled):
             outcome = SnowError(
@@ -137,13 +144,14 @@ def _merge_file_entries(
 
 
 def agent_run_task(
-    task: str,
+    task: str | None,
     config_path: str | None,
     model_id: str | None,
     cwd: str | None,
     *,
     session_id: str | None = None,
     continue_latest: bool = False,
+    report_recovery: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run one foreground agent task and its background continuations.
 
@@ -155,7 +163,7 @@ def agent_run_task(
     from ..agent_models import load_models_config, read_api_key
     from ..agent_sessions import open_or_resume_session
 
-    if not isinstance(task, str) or not task.strip():
+    if task is not None and (not isinstance(task, str) or not task.strip()):
         raise SnowError(
             "invalid_task_input",
             "The task text is empty.",
@@ -174,6 +182,18 @@ def agent_run_task(
     tools: Any = None
     all_files: list[dict[str, Any]] = []
     try:
+        resume = task is None
+        if resume:
+            if controller.pending is None:
+                raise SnowError(
+                    "model_recovery_not_found", "The session has no pending model request.",
+                    next_steps=("Pass --task TEXT to start a new turn.",),
+                    details={"session_id": controller.session_id},
+                )
+            task = controller.pending.user_text
+        else:
+            controller.require_no_pending()
+        assert task is not None
         entry = opened.entry
         api_key = read_api_key(entry)
         root = Path(opened.cwd)
@@ -194,7 +214,7 @@ def agent_run_task(
         )
         # A task written as an explicit /{skill-name} command reaches the
         # model with the skill body; the stored turn keeps the command text.
-        invocation = tools.resolve_skill(task)
+        invocation = tools.resolve_skill(task) if not resume else None
         model_task = invocation.text if invocation is not None else task
         first_turn = True
 
@@ -210,13 +230,31 @@ def agent_run_task(
             )
             first_turn = False
 
+        async def _consume(
+            current: Any, prompt: str, key: str, *, initial_notifications: tuple[Any, ...] = ()
+        ) -> dict[str, Any]:
+            original = task if first_turn else prompt
+            stream = controller.run_turn(
+                current, original, key, model_text=prompt,
+                resume=resume and first_turn, initial_notifications=initial_notifications,
+            )
+            try:
+                return await _consume_one_turn(
+                    current, prompt, key, stream=stream, report_recovery=report_recovery
+                )
+            except SnowError as err:
+                if controller.pending is not None:
+                    err.details.setdefault("session_id", controller.session_id)
+                    err.details.setdefault("recovery", controller.pending.recovery.public())
+                raise
+
         try:
             turn = asyncio.run(
                 run_turns_until_background_done(
                     session=session,
                     task=model_task,
                     api_key=api_key,
-                    consume_turn=_consume_one_turn,
+                    consume_turn=_consume,
                     commit_turn=_commit,
                     on_files=lambda incoming: _merge_file_entries(all_files, incoming),
                     all_files_fn=lambda: list(all_files),
@@ -258,6 +296,7 @@ def agent_run_goal(
     cwd: str | None = None,
     session_id: str | None = None,
     continue_latest: bool = False,
+    report_recovery: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run one foreground goal loop (worker rounds until checks and the
     independent reviewer accept, or a budget stops it); see
@@ -273,6 +312,7 @@ def agent_run_goal(
         cwd=cwd,
         session_id=session_id,
         continue_latest=continue_latest,
+        report_recovery=report_recovery,
         build_session=lambda entry, tools, **kwargs: _call_session_factory(
             _build_session, entry, tools, **kwargs
         ),

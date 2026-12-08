@@ -24,6 +24,7 @@ from textual.containers import Horizontal
 from textual.widgets import Static
 
 from ...core.agent_usage import resolve_context_window
+from ...core.errors import SnowError
 from .background_ui import post_orphaned_bg_note, refresh_bg_strip, run_bg_command
 from .command_output import format_queue_preview, format_usage_detail
 from .commands import CHAT_COMMANDS
@@ -434,6 +435,7 @@ class AgentTuiApp(App[None]):
         post_orphaned_bg_note(self.session, self._writer)
         self._writer.visual_thinking = not self.is_headless
         self._plan.mount()
+        self._chat.retry_model_request(automatic=True)
 
     def _print_banner(self, notes: Any = ()) -> None:
         """The banner and its notes as final rows: never held as page blocks."""
@@ -766,6 +768,18 @@ class AgentTuiApp(App[None]):
 
     def _command_sessions(self, argument: str) -> None:
         self._session_commands.list_saved(argument)
+
+    def _command_retry(self, argument: str) -> None:
+        self._input.set_draft("")
+        try:
+            if argument == "cancel":
+                self._chat.cancel_model_request()
+            elif not argument:
+                self._chat.retry_model_request()
+            else:
+                raise SnowError("invalid_arguments", "Use /retry or /retry cancel.")
+        except SnowError as err:
+            self._writer.post_line(err.message, "error")
 
     def _command_resume(self, argument: str) -> None:
         self._session_commands.resume(argument)

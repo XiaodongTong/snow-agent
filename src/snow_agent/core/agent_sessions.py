@@ -10,12 +10,17 @@ wording that always says "session", never "task".
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import aclosing
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from .agent_background import find_orphaned_background_commands, format_orphaned_background_notice
+from .agent_events import TurnCancelled, TurnEvent
 from .agent_models import (
     _CONTROL_RE,
     ModelsConfig,
@@ -27,6 +32,7 @@ from .agent_models import (
     select_model,
     thinking_choices,
 )
+from .agent_recovery import PendingRequest
 from .agent_session_codec import (
     message_to_public_dict,
     new_session_id,
@@ -143,6 +149,8 @@ def agent_sessions_show(
         "session": session_to_public_dict(result["session"]),
         "turns": [turn_to_public_dict(turn) for turn in result["turns"]],
     }
+    if "recovery" in result:
+        payload["recovery"] = result["recovery"]
     if include_messages:
         payload["messages"] = [
             {
@@ -416,6 +424,15 @@ def open_or_resume_session(
         try:
             lock.acquire(mode=mode)
             loaded = effective_store.load_session(session_id, include_turns=mode == "chat")
+            if loaded.pending is not None and (entry.id != loaded.model_id or fallback):
+                raise SnowError(
+                    "model_recovery_pending",
+                    "The pending request requires the session's original model.",
+                    next_steps=(
+                        f"Restore model {loaded.model_id!r} in models.yaml and reopen the session.",
+                    ),
+                    details={"session_id": session_id, "model_id": loaded.model_id},
+                )
         except BaseException:
             lock.release()
             raise
@@ -489,8 +506,80 @@ class SessionPersistenceController:
         self.model_fallback_from = model_fallback_from
         self._persisted_count = len(loaded.messages) if loaded is not None else 0
         self._closed = False
+        self.pending = loaded.pending if loaded is not None else None
+        self._pending_from_disk = self.pending is not None
+        self.preserve_pending_on_cancel = False
 
     # ---- per-turn persistence ------------------------------------------------------
+
+    def save_pending(self, pending: PendingRequest | None) -> None:
+        try:
+            if self.lock is None:
+                self.lock = SessionLock(self.session_id, base_dir=self.store.base_dir).acquire(
+                    mode=self.mode
+                )
+            self.store.save_pending_request(
+                self.session_id, self.cwd, self.entry.id, self.thinking, pending
+            )
+        except (OSError, sqlite3.Error) as err:
+            raise SnowError(
+                "session_persist_failed", "The model request recovery state could not be saved.",
+                details={"session_id": self.session_id},
+            ) from err
+        self.pending = pending
+        self._pending_from_disk = False
+        self.persisted = pending is not None or self.turn_count > 0
+
+    def require_no_pending(self) -> None:
+        if self.pending is not None:
+            raise SnowError(
+                "model_recovery_pending", self.pending.recovery.reason + ".",
+                next_steps=(
+                    "Use /retry or /retry cancel in chat, or run"
+                    f" 'snow-agent agent run --session {self.session_id}' to continue.",
+                ),
+                details={"session_id": self.session_id, "recovery": self.pending.recovery.public()},
+            )
+
+    async def run_turn(
+        self, session: Any, text: str, api_key: str, *, model_text: str | None = None,
+        resume: bool = False, initial_notifications: tuple[Any, ...] = (),
+        owner: str = "turn",
+    ) -> AsyncIterator[TurnEvent]:
+        if not resume:
+            self.require_no_pending()
+        pending = self.pending if resume else None
+        if pending is not None and pending.mode == "plan" and self.mode != "chat":
+            raise SnowError(
+                "model_recovery_pending", "This pending request requires interactive Plan mode.",
+                next_steps=(f"Use 'snow-agent agent chat --session {self.session_id}'.",),
+                details={"session_id": self.session_id, "recovery": pending.recovery.public()},
+            )
+        kwargs: dict[str, Any] = {}
+        if initial_notifications:
+            kwargs["initial_notifications"] = initial_notifications
+        if getattr(session, "supports_model_recovery", False) is True:
+            self.thinking = session.thinking
+            if pending is not None and self._pending_from_disk:
+                orphaned = find_orphaned_background_commands(pending.messages)
+                if orphaned:
+                    notice = neutral_user_message(format_orphaned_background_notice(orphaned))
+                    pending = replace(pending, messages=(*pending.messages, notice))
+            kwargs.update(
+                pending=pending, save_recovery=self.save_pending, display_text=text,
+                recovery_owner=owner,
+            )
+        try:
+            async with aclosing(session.run_turn(model_text or text, api_key, **kwargs)) as stream:
+                async for event in stream:
+                    if (
+                        isinstance(event, TurnCancelled) and self.pending is not None
+                        and not self.preserve_pending_on_cancel
+                    ):
+                        self.save_pending(None)
+                    yield event
+        finally:
+            self.preserve_pending_on_cancel = False
 
     def commit_finished_turn(
         self,
@@ -526,7 +615,7 @@ class SessionPersistenceController:
                     next_steps=("Retry the task; if it persists, start a new session.",),
                     details={"session_id": self.session_id},
                 )
-        if not self.persisted:
+        if self.lock is None:
             self.lock = SessionLock(
                 self.session_id, base_dir=self.store.base_dir
             ).acquire(mode=self.mode)
@@ -548,6 +637,7 @@ class SessionPersistenceController:
             transcript=transcript,
         )
         self.persisted = True
+        self.pending = None
         if history is not None:
             self._persisted_count = len(history)
         self.turn_count = result["turn_count"]
@@ -570,6 +660,7 @@ class SessionPersistenceController:
         self.turn_count = 0
         self._persisted_count = 0
         self.model_fallback_from = None
+        self.pending = None
 
     def resume_in_place(
         self,
@@ -604,6 +695,8 @@ class SessionPersistenceController:
         self.entry = opened.entry
         self.thinking = opened.thinking
         self.model_fallback_from = opened.model_fallback_from
+        self.pending = opened.controller.pending
+        self._pending_from_disk = opened.controller._pending_from_disk
         if previous_lock is not None:
             previous_lock.release()
         return opened
@@ -611,6 +704,7 @@ class SessionPersistenceController:
     def _reopened_view(self) -> OpenedSession:
         """A fresh read of the session this controller already holds."""
         loaded = self.store.load_session(self.session_id, include_turns=self.mode == "chat")
+        self._pending_from_disk = loaded.pending is not None
         return OpenedSession(
             store=self.store,
             controller=self,

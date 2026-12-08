@@ -122,6 +122,7 @@ class SessionCommands:
             self._app._writer.post_line(note, "note")
         post_orphaned_bg_note(self._app.session, self._app._writer)
         self._app._update_status_model()
+        self._app._chat.retry_model_request(automatic=True)
 
     def replay(
         self, session_id: str, turns: Iterable[ReplayTurn], *, total_turns: int, model_id: str

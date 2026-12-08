@@ -9,6 +9,7 @@ from typing import Any
 from .agent_models import ModelEntry
 from .errors import SnowError
 from .logutil import log_event
+from .model_limits import LimitSignal, classify_limit
 
 #: Stall timeout (seconds) of the SDK transports: the official SDK default.
 #: httpx applies it to every silent stretch of a request, so a response may
@@ -144,6 +145,23 @@ def _credential_step(entry: ModelEntry) -> str:
     )
 
 
+class ModelLimitError(SnowError):
+    """A mapped model request error with safe, typed recovery information."""
+
+    def __init__(self, signal: LimitSignal, entry: ModelEntry, status: int | None) -> None:
+        self.signal = signal
+        super().__init__(
+            "model_quota_exhausted" if signal.kind == "budget" else "model_rate_limited",
+            f"The {entry.provider} endpoint limited requests for model {entry.id!r}.",
+            details={"model_id": entry.id, "provider": entry.provider, "status_code": status},
+        )
+
+
+def _stream_limit(entry: ModelEntry, body: Any) -> ModelLimitError | None:
+    signal = classify_limit(base_url=entry.base_url, status=None, body=body, headers={})
+    return ModelLimitError(signal, entry, None) if signal is not None else None
+
+
 def _map_provider_error(entry: ModelEntry, err: BaseException) -> SnowError:
     """Map a provider/stream exception to a SnowError with a safe message.
 
@@ -154,14 +172,21 @@ def _map_provider_error(entry: ModelEntry, err: BaseException) -> SnowError:
     provider = entry.provider
     status = _status_code(err)
     error_type = _provider_error_type(err)
+    response = getattr(err, "response", None)
+    limit = classify_limit(
+        base_url=entry.base_url,
+        status=status,
+        body=getattr(err, "body", None),
+        headers=getattr(response, "headers", None) or {},
+    )
     log_event(
         "agent_model_error",
         protocol=protocol,
         provider=provider,
         status_code=status,
-        category=error_type or type(err).__name__,
+        category=limit.kind if limit is not None else type(err).__name__,
     )
-    if status in (401, 403) or error_type == "authentication_error":
+    if status == 401 or error_type == "authentication_error" or (status == 403 and limit is None):
         label = f"HTTP {status}" if status in (401, 403) else f"error type {error_type}"
         return SnowError(
             "model_auth_failed",
@@ -169,13 +194,8 @@ def _map_provider_error(entry: ModelEntry, err: BaseException) -> SnowError:
             next_steps=(_credential_step(entry),),
             details={"model_id": entry.id, "provider": provider, "status_code": status},
         )
-    if status == 429 or error_type == "rate_limit_error":
-        return SnowError(
-            "model_rate_limited",
-            f"The {provider} endpoint returned HTTP 429 (rate limited) for model {entry.id!r}.",
-            next_steps=("Retry after a short wait, or switch to another model.",),
-            details={"model_id": entry.id, "provider": provider, "status_code": status},
-        )
+    if limit is not None:
+        return ModelLimitError(limit, entry, status)
     if _is_timeout(err):
         # The SDK chains the httpx2 exception it wrapped, which tells a
         # failed connection from a stream that stopped delivering data.

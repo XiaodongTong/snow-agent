@@ -52,6 +52,14 @@ def activity_status(chat: ChatSession, width: int, exit_prompt: str | None) -> t
     if exit_prompt:
         return exit_prompt, "status-exit"
     bg_count = int(getattr(chat, "background_running_count", 0) or 0)
+    recovery = getattr(chat, "model_wait", None)
+    if recovery is not None and not chat.stopping:
+        label = f"{recovery.reason} · {recovery.deadline} · ctrl+c cancel"
+        return clip_cells(label, width), "status-paused"
+    pending_request = getattr(chat, "pending_request", None)
+    if pending_request is not None and not chat.turn_running:
+        label = f"{pending_request.recovery.reason} · /retry · /retry cancel"
+        return clip_cells(label, width), "status-paused"
     goal_view = goal_status_view(chat, width=width)
     if goal_view is not None:
         text, state = goal_view
