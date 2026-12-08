@@ -16,6 +16,7 @@ from typing import Any
 
 from textual import events
 from textual.app import ComposeResult
+from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.widgets import Input, Static
 
@@ -70,6 +71,7 @@ class _ChoiceCard(InlineCardScreen):
     }
     """
     )
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
     def __init__(self, title: str, cancel_exit_window: Callable[[], None]) -> None:
         super().__init__(cancel_exit_window)
@@ -93,7 +95,6 @@ class _ChoiceCard(InlineCardScreen):
             yield self._detail
             yield self._field
             yield self._hint
-            yield Static("", id="modal-exit-hint", markup=False)
 
     def on_mount(self) -> None:
         self.watch(self._options, "highlighted", self._show_detail)
@@ -101,16 +102,16 @@ class _ChoiceCard(InlineCardScreen):
         self._options.focus()
 
     def on_key(self, event: events.Key) -> None:
-        if event.key == "ctrl+c":
-            return  # the app's binding stops the turn
         self._cancel_exit_window()
-        if self._field.has_focus:
-            handled = event.key == "escape" and self._close_field()
-        else:
-            handled = self._list_key(event.key)
-        if handled:
+        if not self._field.has_focus and self._list_key(event.key):
             event.stop()
             event.prevent_default()
+
+    def action_cancel(self) -> None:
+        if self._field.display:
+            self._close_field()
+        else:
+            self.dismiss(None)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input is self._field:
@@ -126,9 +127,6 @@ class _ChoiceCard(InlineCardScreen):
         raise NotImplementedError
 
     def _list_key(self, key: str) -> bool:
-        if key == "escape":
-            self.dismiss(None)
-            return True
         return False
 
     def _choose(self, option_id: str | None) -> None:
@@ -228,9 +226,6 @@ class QuestionScreen(_ChoiceCard):
             step = -1 if key == "left" else 1
             self._index = max(0, min(len(self._questions) - 1, self._index + step))
             self._refresh_rows()
-            return True
-        if key == "escape":
-            self.dismiss(None)
             return True
         return False
 
@@ -405,14 +400,6 @@ class PlanModeHost:
     def card_open(self) -> bool:
         return self._card is not None
 
-    def ctrl_c(self) -> bool:
-        """ctrl+c with a card open stops its turn like any other running turn."""
-        if not self.card_open():
-            return False
-        self._app._chat.request_stop()
-        self._app._open_exit_window("Turn stopped · ctrl+c again to quit")
-        return True
-
     def sync(self) -> None:
         """Close the card once its request is gone, i.e. the turn was stopped."""
         if self._card is None or self._app.screen is not self._card:
@@ -466,7 +453,7 @@ class PlanModeHost:
         if request.tool == QUESTION_TOOL:
             answers = result.get("answers") or []
             if not answers:
-                return {"answers": []}, [("question dismissed (esc)", "note")]
+                return {"answers": []}, [("question dismissed", "note")]
             rows = []
             for item in answers:
                 answer = " · ".join(item.get("answer") or ()) or "no answer"
@@ -483,7 +470,7 @@ class PlanModeHost:
             return result, [(summary, "user")]
         feedback = result.get("feedback")
         if not feedback:
-            return {"decision": "revise"}, [("plan kept open (esc)", "note")]
+            return {"decision": "revise"}, [("plan kept open", "note")]
         return result, [(f"plan kept open · feedback: {feedback}", "user")]
 
 

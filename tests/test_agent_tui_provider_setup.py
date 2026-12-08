@@ -846,7 +846,7 @@ def test_connect_wizard_adds_second_provider_refreshes_picker_and_switch_keeps_c
 def test_connect_cancel_and_fetch_error_return_to_chat_without_changes(
     tmp_path: Path,
 ) -> None:
-    """Cancelling (double ctrl+c) or a failing fetch leaves config and session alone."""
+    """Backing out after a failed fetch leaves the config and session untouched."""
     config_path, ws = _seed_config(tmp_path)
 
     async def lister(**kwargs: Any) -> list[Any]:
@@ -884,12 +884,18 @@ def test_connect_cancel_and_fetch_error_return_to_chat_without_changes(
             assert "model_request_failed" not in chat_text
             assert "doomed-key" not in chat_text
 
-            # double ctrl+c: first prompts in the wizard, second dismisses it
             await pilot.press("ctrl+c")
-            exit_bar = app.screen.query_one("#setup-exit-status", Static)
-            assert exit_bar.display is True
+            await wait_until(lambda: bool(app.screen.query("#base-url")), pilot)
+            await pilot.press("enter")
+            await wait_until(lambda: bool(app.screen.query("#api-key")), pilot)
+            assert app.screen.query_one("#api-key", Input).value == ""
+            await pilot.press("ctrl+c")
+            await wait_until(lambda: bool(app.screen.query("#base-url")), pilot)
+            await pilot.press("ctrl+c")
+            await wait_until(lambda: bool(app.screen.query("#provider-list")), pilot)
             await pilot.press("ctrl+c")
             await wait_until(lambda: len(app.screen_stack) == 1, pilot)
+            assert not app._exit_window_open
             assert config_path.read_bytes() == before_bytes
             assert app.session is session
             assert app.query_one("#input", TextArea).has_focus

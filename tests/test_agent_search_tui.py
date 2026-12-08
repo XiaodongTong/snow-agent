@@ -1,4 +1,4 @@
-"""``/search`` in the chat: list, add, default and remove the WebSearch providers.
+"""``/search`` in the chat: pick, add, default and remove WebSearch providers.
 
 Drives the real chat App with pilot. The app runs on the real composite
 tool set, so the same session can be asked to search right after ``/search
@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from textual.widgets import Input, Static
+from textual.widgets import Input, OptionList, Static
 
 from _agent_tui_harness import (
     FakeTuiSession,
@@ -98,20 +98,51 @@ async def add_key(pilot: Any, app: Any, key: str) -> None:
     await pilot.press("enter")
 
 
-def test_search_lists_providers_and_how_to_use_the_command(tmp_path: Path) -> None:
+def picker_rows(app: Any) -> list[str]:
+    options = app.screen.query_one("#search-provider-options", OptionList)
+    return [str(options.get_option_at_index(index).prompt) for index in range(options.option_count)]
+
+
+def test_search_picker_can_add_replace_and_cancel_keys(tmp_path: Path) -> None:
     app, _tools = make_app(tmp_path, {})
 
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
             await run_command(app, pilot, "/search")
-            await wait_until(lambda: "Search providers" in transcript(app), pilot)
-            lines = transcript_lines(app)
-            assert any("exa" in line and "Not configured" in line for line in lines)
-            assert any("tavily" in line and "Not configured" in line for line in lines)
-            assert any(line.split() == ["Default", "None", "configured"] for line in lines)
-            assert any("/search add ID" in line for line in lines)
-            assert app._input.text == ""  # the command itself does not stay in the draft
+            assert_inline_card(app)
+            rows = picker_rows(app)
+            assert any("Exa" in line and "Not configured" in line for line in rows)
+            assert any("Tavily" in line and "Not configured" in line for line in rows)
+            assert app._input.text == ""
+            await pilot.press("down", "enter")
+            assert key_input(app).has_focus
+            await add_key(pilot, app, TAVILY_KEY)
+            await wait_until(lambda: "Saved the Tavily" in transcript(app), pilot)
+            assert len(app.screen_stack) == 1 and app._input.has_focus
+
+            await run_command(app, pilot, "/search")
+            assert any(
+                "Tavily" in line and "Configured · Default" in line for line in picker_rows(app)
+            )
+            await pilot.press("down", "enter")
+            await type_text(pilot, "discard-this-key")
+            await pilot.press("ctrl+c")
+            assert len(app.screen_stack) == 2
+            assert app.screen.focused.id == "search-provider-options"
+            assert TAVILY_KEY in resolve_search_config_path().read_text(encoding="utf-8")
+            assert not app._exit_window_open
+            await pilot.press("enter")  # the picker kept the selected provider
+            assert key_input(app).value == ""
+            replacement = "replacement-tavily-key"
+            await add_key(pilot, app, replacement)
+            await wait_until(lambda: transcript(app).count("Saved the Tavily") == 2, pilot)
+            stored = resolve_search_config_path().read_text(encoding="utf-8")
+            assert replacement in stored and TAVILY_KEY not in stored
+            assert "discard-this-key" not in stored
+            assert all(
+                key not in transcript(app) for key in (TAVILY_KEY, replacement, "discard-this-key")
+            )
 
     asyncio.run(scenario())
 
@@ -237,12 +268,12 @@ def test_search_full_loop_adds_both_sets_the_default_and_removes(tmp_path: Path)
             )  # exa is not the default, so the note does not say so
 
             await run_command(app, pilot, "/search")
-            await wait_until(lambda: "Configured · Default" in transcript(app), pilot)
-            lines = transcript_lines(app)
-            exa = next(line for line in lines if line.strip().startswith("Exa (exa)"))
-            tavily = next(line for line in lines if line.strip().startswith("Tavily (tavily)"))
+            rows = picker_rows(app)
+            exa = next(line for line in rows if "Exa" in line)
+            tavily = next(line for line in rows if "Tavily" in line)
             assert exa.index("Configured") == tavily.index("Configured")
             assert tavily.endswith("Configured · Default")
+            await pilot.press("escape")
 
             await run_command(app, pilot, "/search default exa")
             await wait_until(lambda: "Default search provider: exa" in transcript(app), pilot)
@@ -324,7 +355,7 @@ def test_search_command_is_in_the_menu_and_the_help(tmp_path: Path) -> None:
             await pilot.pause()
             assert app._input.menu_open
             menu_text = str(app.query_one("#command-menu", Static).content)
-            assert "/search" in menu_text and "add / default / remove" in menu_text
+            assert "/search" in menu_text and "pick a search provider" in menu_text
             await pilot.press("tab")
             await pilot.pause()
             assert app._input.text == "/search "
@@ -335,7 +366,8 @@ def test_search_command_is_in_the_menu_and_the_help(tmp_path: Path) -> None:
             help_text = "\n".join(
                 str(widget.content) for widget in screen_query(app, "#help-screen Static")
             )
-            assert "/search" in help_text
+            assert "/search [add|default|remove ID]" in help_text
+            assert "add or replace its key" in help_text
 
     asyncio.run(scenario())
 
@@ -386,12 +418,22 @@ def test_search_changes_in_the_session_apply_to_the_next_search(
                 await add_key(pilot, app, key)
                 await wait_until(lambda: f"Saved the {label}" in transcript(app), pilot)
 
-            await add("tavily", TAVILY_KEY, "Tavily")
+            await run_command(app, pilot, "/search")
+            await pilot.press("down", "enter")
+            await add_key(pilot, app, TAVILY_KEY)
+            await wait_until(lambda: "Saved the Tavily" in transcript(app), pilot)
             served = app._tools.execute("WebSearch", query)
             assert (served["ok"], served["data"]["provider"]) == (True, "tavily")
             assert served["data"]["results"] == [
                 {"title": "News", "url": "https://news.example/one", "snippet": "Snippet"}
             ]
+
+            await run_command(app, pilot, "/search")
+            await pilot.press("down", "enter")
+            await type_text(pilot, "unsaved-key")
+            await pilot.press("ctrl+c", "ctrl+c")
+            assert app._tools.execute("WebSearch", query)["data"]["provider"] == "tavily"
+            assert server.seen("/tavily")[-1].headers["authorization"] == f"Bearer {TAVILY_KEY}"
 
             await add("exa", EXA_KEY, "Exa")  # a second provider leaves the default alone
             assert app._tools.execute("WebSearch", query)["data"]["provider"] == "tavily"

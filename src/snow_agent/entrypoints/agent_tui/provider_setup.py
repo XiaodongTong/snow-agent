@@ -15,7 +15,7 @@ from textual.widgets import Button, Input, OptionList, Select, Static
 from ...core.errors import SnowError
 from .brand import render_setup_header
 from .exit_keys import _EXIT_CONFIRM_TEXT, _EXIT_WINDOW_SECONDS
-from .inline_card import PickerList, PickerOption
+from .inline_card import MaskedKeyInput, PickerList, PickerOption
 
 #: Slug shape a custom provider id must fit (mirrors the parser rule).
 _PROVIDER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -104,7 +104,6 @@ class ProviderSetupFlow(Vertical):
         self._provider_query = ""
         self._fetch_token = 0
         self._saving = False
-        # unified double-ctrl+c exit confirmation
         self._exit_window_open = False
         self._exit_timer: Any = None
 
@@ -198,9 +197,12 @@ class ProviderSetupFlow(Vertical):
             "api_key": "enter find models",
             "models": "↑/↓ select · enter save",
         }.get(stage, "")
-        if self.can_go_back:
-            hints += " · esc back"
-        exit_hint = "ctrl+c cancel" if self._in_chat else "ctrl+c quit"
+        if self._in_chat:
+            exit_hint = "esc / ctrl+c back" if self.can_go_back else "esc / ctrl+c cancel"
+        else:
+            if self.can_go_back:
+                hints += " · esc back"
+            exit_hint = "ctrl+c quit"
         self.query_one("#setup-key-hints", Static).update(
             f"{hints} · {exit_hint}" if hints else exit_hint
         )
@@ -232,8 +234,7 @@ class ProviderSetupFlow(Vertical):
         self._exit_timer = self.set_timer(_EXIT_WINDOW_SECONDS, self._expire_exit_window)
         try:
             bar = self.query_one("#setup-exit-status", Static)
-            message = "Press ctrl+c again to cancel setup." if self._in_chat else _EXIT_CONFIRM_TEXT
-            bar.update(message)
+            bar.update(_EXIT_CONFIRM_TEXT)
             bar.display = True
         except Exception:  # noqa: BLE001 - teardown races
             pass
@@ -420,11 +421,6 @@ class ProviderSetupFlow(Vertical):
                 draft["base_url"] = self._input_value("base-url")
             except Exception:  # noqa: BLE001
                 pass
-        elif self._stage == "api_key":
-            try:
-                draft["api_key"] = self._input_value("api-key")
-            except Exception:  # noqa: BLE001
-                pass
 
     def _show_custom_endpoint(self) -> None:
         self._set_stage("custom_endpoint")
@@ -539,8 +535,7 @@ class ProviderSetupFlow(Vertical):
             )
         )
         body.mount(
-            Input(
-                password=True,
+            MaskedKeyInput(
                 placeholder=key_hint,
                 id="api-key",
                 value=draft.get("api_key", ""),
@@ -662,7 +657,12 @@ class ProviderSetupFlow(Vertical):
         if self._stage == "models":
             self._show_api_key()
         elif self._stage == "api_key":
-            self._capture_current_stage_draft()
+            if self._in_chat:
+                self.query_one("#api-key", Input).value = ""
+                self._provider_draft().pop("api_key", None)
+                self._pending = None
+            else:
+                self._provider_draft()["api_key"] = self._input_value("api-key")
             self._fetch_token += 1  # discard any in-flight fetch result
             self._show_base_url()
         elif self._stage == "base_url":
@@ -674,6 +674,12 @@ class ProviderSetupFlow(Vertical):
         elif self._stage == "custom_endpoint":
             self._capture_current_stage_draft()
             self._show_providers()
+
+    def go_back_or_cancel(self) -> None:
+        if self.can_go_back:
+            self.go_back()
+        elif not self._saving:
+            self._finish(None)
 
     # ---- flow helpers -------------------------------------------------------
 

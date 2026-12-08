@@ -1,6 +1,6 @@
 """Search provider management for the chat: the masked key entry and its collaborators.
 
-``/search`` in the chat lists the WebSearch providers, adds a credential,
+``/search`` in the chat opens the WebSearch provider picker, adds a credential,
 sets the default and removes one. The inline modal that reads a key behind a
 masked input, the service calls (replaceable in tests) and the text
 formatting need no chat app; :class:`SearchCommands` is the command flow
@@ -17,15 +17,14 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Vertical
+from textual.containers import Horizontal, Vertical
 from textual.widgets import Input, Static
 
 from ...core.errors import SnowError
-from .inline_card import InlineCardScreen
-from .presentation import SEPARATOR, detail_rows, muted
+from .inline_card import InlineCardScreen, MaskedKeyInput, PickerList, PickerOption
+from .presentation import SEPARATOR
 
 
 def _default_search_lister() -> dict[str, Any]:
@@ -54,45 +53,71 @@ def _default_search_remover(provider_id: str) -> dict[str, Any]:
     return services.agent_search_remove(provider_id)
 
 
-def format_search_listing(result: dict[str, Any]) -> list[Text]:
-    """Describe search provider state without accessing credentials."""
-    providers = []
-    for item in result["providers"]:
-        state = "Configured" if item["configured"] else "Not configured"
-        details = [state]
-        if item["default"]:
-            details.append("Default")
-        providers.append((f"{item['name']} ({item['id']})", SEPARATOR.join(details)))
-    providers.extend(
-        (item["id"], "Configured · Unsupported by this build")
-        for item in result.get("unrecognized") or []
-    )
-    return [
-        *detail_rows(
-            [
-                ("Config", str(result["config_path"])),
-                ("Default", result.get("default_provider") or "None configured"),
-                *providers,
-            ]
-        ),
-        muted("/search add ID · /search default ID · /search remove ID"),
-    ]
-
-
 def parse_search_command(argument: str) -> tuple[str, str | None]:
     """Split the ``/search`` argument into ``(operation, provider id)``.
 
-    The operation is ``list``, ``add``, ``default`` or ``remove``; the id is
-    ``None`` for ``list`` and for an ``add`` / ``default`` / ``remove`` that
+    The operation is ``pick``, ``add``, ``default`` or ``remove``; the id is
+    ``None`` for ``pick`` and for an ``add`` / ``default`` / ``remove`` that
     names no provider.
     """
     words = argument.split()
     if not words:
-        return "list", None
+        return "pick", None
     operation = words[0].lower()
     if operation not in ("add", "default", "remove"):
         return "unknown", None
     return operation, (words[1] if len(words) > 1 else None)
+
+
+class SearchProviderScreen(InlineCardScreen):
+    """Select a supported provider and open its key field over the list."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(
+        self,
+        providers: list[dict[str, Any]],
+        open_key: Callable[[str, SearchProviderScreen], None],
+        cancel_exit_window: Callable[[], None],
+    ) -> None:
+        super().__init__(cancel_exit_window)
+        self._providers = providers
+        self._open_key = open_key
+
+    def compose(self) -> ComposeResult:
+        counter = Static("", classes="card-count", markup=False)
+        self._options = PickerList(id="search-provider-options", counter=counter, noun="providers")
+        with Vertical(id="search-provider-picker", classes="inline-card"):
+            with Horizontal(classes="card-header"):
+                yield Static("Search providers", classes="card-title", markup=False)
+                yield counter
+            yield self._options
+            yield Static(
+                "↑/↓ select · enter add or replace key · esc / ctrl+c cancel",
+                classes="card-hint",
+                markup=False,
+            )
+
+    def on_mount(self) -> None:
+        options = []
+        for provider in self._providers:
+            state = "Configured" if provider["configured"] else "Not configured"
+            if provider["default"]:
+                state += f"{SEPARATOR}Default"
+            options.append(
+                PickerOption(provider["name"], id=provider["id"], details=((state, 20),))
+            )
+        self._options.set_rows(options, empty="No providers available")
+        self._options.focus()
+
+    def on_option_list_option_selected(self, event: PickerList.OptionSelected) -> None:
+        if event.option_id is not None:
+            # Let the app receive the save result even if the picker closes.
+            self.app.call_next(self._open_key, event.option_id, self)
+
+    def action_cancel(self) -> None:
+        self._cancel_exit_window()
+        self.dismiss()
 
 
 class SearchKeyScreen(InlineCardScreen):
@@ -142,12 +167,9 @@ class SearchKeyScreen(InlineCardScreen):
                 classes="card-hint",
                 markup=False,
             )
-            yield Input(
-                password=True, placeholder="API key", id="search-key-input", classes="card-field"
-            )
+            yield MaskedKeyInput(placeholder="API key", id="search-key-input", classes="card-field")
             yield Static("", id="search-key-status", markup=False)
-            yield Static("enter save · esc cancel", classes="card-hint", markup=False)
-            yield Static("", id="modal-exit-hint", markup=False)
+            yield Static("enter save · esc / ctrl+c cancel", classes="card-hint", markup=False)
 
     def on_mount(self) -> None:
         self.call_after_refresh(self.query_one("#search-key-input", Input).focus)
@@ -179,19 +201,18 @@ __all__ = [
     "_default_search_default_setter",
     "_default_search_lister",
     "_default_search_remover",
-    "format_search_listing",
     "parse_search_command",
 ]
 
 
 class SearchCommands:
-    """The ``/search`` command: list, add, choose the default and remove."""
+    """The ``/search`` command and credential save flow."""
 
     def __init__(self, app: Any) -> None:
         self._app = app
 
     def run(self, argument: str) -> None:
-        """/search [add|default|remove ID]: list, add, choose and remove search providers."""
+        """/search [add|default|remove ID]: choose or manage search providers."""
         if self._app.turn_running:
             self._app._writer.post_line(
                 "Finish or cancel the current turn before changing search providers.",
@@ -200,8 +221,8 @@ class SearchCommands:
             return
         self._app._input.set_draft("")
         operation, provider_id = parse_search_command(argument)
-        if operation == "list":
-            self._search_list()
+        if operation == "pick":
+            self._open_search_picker()
         elif operation == "unknown":
             unknown = argument.split()[0]
             self._app._writer.post_line(
@@ -211,7 +232,7 @@ class SearchCommands:
             )
         elif provider_id is None:
             self._app._writer.post_line(
-                f"/search {operation}: name a provider id; /search lists them.", "error"
+                f"/search {operation}: name a provider id, or use /search to choose one.", "error"
             )
         elif operation == "add":
             self._search_add(provider_id)
@@ -220,18 +241,24 @@ class SearchCommands:
         else:
             self._search_remove(provider_id)
 
-    def _search_list(self) -> None:
+    def _open_search_picker(self) -> None:
         try:
             result = self._app._search_lister()
         except SnowError as err:
             self._app._writer.post_line(self._search_error_text(err), "error")
             return
-        self._app._writer.post_result("Search providers", format_search_listing(result))
+        self._app.push_screen(
+            SearchProviderScreen(
+                result["providers"], self._search_add, self._app.cancel_exit_window
+            )
+        )
 
-    def _search_add(self, provider_id: str) -> None:
+    def _search_add(self, provider_id: str, picker: SearchProviderScreen | None = None) -> None:
         """/search add ID: read the key in the masked modal, then save it off the UI thread."""
         from ...core.search_providers import SEARCH_PROVIDERS
 
+        if picker is not None and picker is not self._app.screen:
+            return
         provider = SEARCH_PROVIDERS.get(provider_id)
         if provider is None:
             self._app._writer.post_line(
@@ -247,13 +274,18 @@ class SearchCommands:
                 key_url=provider.key_url,
                 cancel_exit_window=self._app.cancel_exit_window,
             ),
-            self._search_key_entered(provider.id),
+            self._search_key_entered(provider.id, picker),
         )
 
-    def _search_key_entered(self, provider_id: str) -> Callable[[str | None], None]:
-        """The modal callback: save a typed key; nothing happens on cancel."""
+    def _search_key_entered(
+        self, provider_id: str, picker: SearchProviderScreen | None
+    ) -> Callable[[str | None], None]:
+        """Return to the picker on cancel, or save a submitted key from chat."""
         def _save(key: str | None) -> None:
-            self._app._input.focus()
+            if picker is not None and picker is self._app.screen and key:
+                picker.dismiss()
+            if picker is None or key:
+                self._app._input.focus()
             if not key:
                 return
 

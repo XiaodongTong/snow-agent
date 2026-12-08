@@ -273,7 +273,6 @@ class BackgroundProcessScreen(InlineCardScreen):
                 classes="card-hint",
                 markup=False,
             )
-            yield Static("", id="modal-exit-hint", markup=False)
 
     def on_mount(self) -> None:
         self._populate()

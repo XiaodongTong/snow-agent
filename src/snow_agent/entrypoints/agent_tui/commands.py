@@ -29,9 +29,9 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
     {
         "name": "/search",
         "action": "_command_search",
-        "usage": "/search [add ID]",
+        "usage": "/search [add|default|remove ID]",
         "completion": "/search ",
-        "description": "search providers: list / add / default / remove",
+        "description": "pick a search provider to add or replace its key",
     },
     {
         "name": "/goal",
@@ -119,7 +119,8 @@ KEY_HELP = [
     ("ctrl+p", "Promote the oldest queued item to steer"),
     ("shift+enter", "Insert a newline · also alt+enter or \\ + enter"),
     ("ctrl+c", "Stop the turn, pause the goal or clear the draft · press twice to quit"),
-    ("esc", "Close the menu or dialog, or return to the draft"),
+    ("esc / ctrl+c", "Go back or cancel in a dialog"),
+    ("esc", "Close the slash menu and keep the draft"),
     ("ctrl+d", "Delete right, or quit when idle with an empty draft"),
     ("ctrl+r", "Search input history"),
     ("ctrl+o", "Toggle tool and thinking details"),

@@ -339,7 +339,7 @@ def test_escape_does_not_stop_running_turn_and_ctrl_c_stops(tmp_path: Path) -> N
 
 
 
-def test_ctrl_c_double_press_exits_idle_draft_running_and_modals(tmp_path: Path) -> None:
+def test_ctrl_c_exits_idle_chat_and_cancels_the_model_picker(tmp_path: Path) -> None:
     first, second = make_entries(tmp_path)
     session = FakeTuiSession(
         first,
@@ -383,24 +383,16 @@ def test_ctrl_c_double_press_exits_idle_draft_running_and_modals(tmp_path: Path)
             await pilot.pause()
             assert app._exit_window_open is False
 
-            # 3. Modal screen: 1st ctrl+c shows prompt on modal (does NOT just close modal),
-            #    another key cancels it, Esc still closes the modal
+            # The model picker's ctrl+c closes the picker and restores the draft.
             box.text = "/model"
             await pilot.press("enter")
             await wait_until(lambda: bool(screen_query(app, "#model-picker-options")), pilot)
             await pilot.press("ctrl+c")
             await pilot.pause()
             assert app.is_running
-            assert screen_query(app, "#model-picker-options")
-            modal_hint = app.screen.query_one("#modal-exit-hint", Static)
-            assert modal_hint.display is True
-            assert "Press ctrl+c again to quit." in str(modal_hint.content)
-            await pilot.press("down")
-            await pilot.pause()
+            assert not screen_query(app, "#model-picker-options")
             assert app._exit_window_open is False
-            assert modal_hint.display is False
-            await pilot.press("escape")
-            await wait_until(lambda: not screen_query(app, "#model-picker-options"), pilot)
+            assert box.has_focus
 
             # 4. Idle with non-empty draft: TWO consecutive ctrl+c presses exit (not three!)
             box.text = "unsent draft"
@@ -456,7 +448,7 @@ def test_ctrl_c_double_press_during_running_turn_exits_immediately(tmp_path: Pat
 
 
 
-def test_ctrl_c_double_press_on_modal_exits_app(tmp_path: Path) -> None:
+def test_help_modal_ctrl_c_does_not_count_toward_chat_exit(tmp_path: Path) -> None:
     first, second = make_entries(tmp_path)
     app = make_app(tmp_path, {first.id: FakeTuiSession(first, [])}, first, second)
 
@@ -469,9 +461,11 @@ def test_ctrl_c_double_press_on_modal_exits_app(tmp_path: Path) -> None:
             await pilot.press("ctrl+c")
             await pilot.pause()
             assert app.is_running
-            assert "Press ctrl+c again to quit." in str(
-                app.screen.query_one("#modal-exit-hint", Static).content
-            )
+            assert not screen_query(app, "#help-screen")
+            assert not app._exit_window_open
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            assert app.is_running and app._exit_window_open
             await pilot.press("ctrl+c")
             await pilot.pause()
             assert not app.is_running

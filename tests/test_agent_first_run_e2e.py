@@ -386,6 +386,16 @@ class PtyCli:
         self.send(keys)
         self.wait_for(needle, after=before, timeout=10.0)
 
+    def wait_for_raw(self, pattern: re.Pattern[bytes], *, after: int = 0) -> None:
+        with self._output:
+            found = self._output.wait_for(
+                lambda: pattern.search(self._buf, after) or self._reader_done.is_set(), timeout=10
+            )
+            assert found and pattern.search(self._buf, after), (
+                f"expected {pattern.pattern!r}; exit={self.proc.poll()}; screen was:\n"
+                f"{self.screen_text(after=after)}"
+            )
+
     def close_master(self) -> None:
         """Close the master side without signalling the child in any way.
 
@@ -439,6 +449,16 @@ def _press(cli: PtyCli, *keys: str, gap: float = 0.4) -> None:
         time.sleep(gap)
 
 
+def _key_caret(cell: str, *, prefix: str = "") -> re.Pattern[bytes]:
+    """Match the key caret's reverse video with distinct ink and background."""
+    color = rb"(?:5;[0-9]+|2;[0-9]+;[0-9]+;[0-9]+)"
+    return re.compile(
+        re.escape(prefix.encode())
+        + rb"(?:\x1b\[0m)?\x1b\[(?:[0-9]+;)*7;38;(?P<ink>" + color + rb");"
+        + rb"(?:4[0-7]|48;(?!(?P=ink)m)" + color + rb")m" + re.escape(cell.encode())
+    )
+
+
 def test_first_run_wizard_saves_config_and_enters_chat(tmp_path: Path) -> None:
     endpoints = LocalEndpoints()
     config_dir = tmp_path / "config"
@@ -469,8 +489,11 @@ def test_first_run_wizard_saves_config_and_enters_chat(tmp_path: Path) -> None:
 
         # Step 2/2: masked API key; Enter immediately fetches models.
         cli.wait_for("Step 2/2")
-        time.sleep(0.4)
-        _press(cli, "e2e-key-1", _ENTER)
+        cli.wait_for_raw(_key_caret("A"))
+        before = len(cli.raw_output())
+        cli.send("\x1b[200~e2e-key-1\x1b[201~")
+        cli.wait_for_raw(_key_caret(" ", prefix="•" * len("e2e-key-1")), after=before)
+        _press(cli, _ENTER)
 
         # Model stage: single Enter on highlighted model immediately saves and
         # enters chat (no second Enter on a Save button). The endpoint's five
