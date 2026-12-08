@@ -20,6 +20,14 @@ _CURSOR_QUERY_TIMEOUT = 0.08
 #: or Textual's InlineUpdate query (col 0).
 _RESIZE_QUERY_COLUMN = 2
 
+#: Synchronized output (DEC mode 2026). Between both markers a terminal
+#: presents the bytes as one update and keeps showing the cursor it had at
+#: the first one. A frame carries the cursor through the region's top-left,
+#: and a terminal draws the IME composition at its cursor: presented in
+#: pieces, the composition flickers up there while a turn runs.
+_SYNC_BEGIN = "\x1b[?2026h"
+_SYNC_END = "\x1b[?2026l"
+
 
 @dataclass(frozen=True)
 class FrameSnapshot:
@@ -321,6 +329,9 @@ class InlineResizeCoordinator:
         self._last_rendered: tuple[str, Offset] | None = None
         self._last_height = 0
         self._pending_transcript: list[str] = []
+        # Lines that just left the page. They lead the next repaint in one
+        # write, so the cursor never rests on the region's top-left in between.
+        self._leading_lines = ""
         self._task: asyncio.Task[None] | None = None
         # Overflow printed above the region on the last resize still sits on
         # screen. A later narrowing must not climb into those rows: they have
@@ -532,37 +543,39 @@ class InlineResizeCoordinator:
         rendered_body, plain_lines = render_inline_update(
             renderable, console, width=app.size.width
         )
-        if (
+        lines, self._leading_lines = self._leading_lines, ""
+        if not lines and (
             self._last_rendered is not None
             and self._last_rendered == (rendered_body, cursor_position)
             and app._previous_cursor_position == cursor_position
         ):
             app.post_display_hook()
             return
-        app._begin_update()
         try:
-            try:
-                terminal_sequence = (
-                    Control_move(-app._previous_cursor_position)
-                    + rendered_body
-                    + Control_move(cursor_position)
-                )
-                app._previous_cursor_position = cursor_position
-                self._last_frame = FrameSnapshot(
-                    lines=plain_lines,
-                    width=app.size.width,
-                    height=app.size.height,
-                    cursor=cursor_position,
-                    shows_turn_tail=screen is app.screen_stack[0],
-                )
-                self._last_rendered = (rendered_body, cursor_position)
-                self._last_height = app.size.height
-            except Exception as error:  # noqa: BLE001 - delegate to Textual handler
-                app._handle_exception(error)
-            else:
-                driver.write(terminal_sequence)
-        finally:
-            app._end_update()
+            terminal_sequence = (
+                lines
+                + Control_move(-app._previous_cursor_position)
+                + rendered_body
+                + Control_move(cursor_position)
+            )
+            if app._sync_available:
+                # Both markers in the same write: the terminal never
+                # presents this update with its cursor part-way through.
+                terminal_sequence = _SYNC_BEGIN + terminal_sequence + _SYNC_END
+            app._previous_cursor_position = cursor_position
+            self._last_frame = FrameSnapshot(
+                lines=plain_lines,
+                width=app.size.width,
+                height=app.size.height,
+                cursor=cursor_position,
+                shows_turn_tail=screen is app.screen_stack[0],
+            )
+            self._last_rendered = (rendered_body, cursor_position)
+            self._last_height = app.size.height
+        except Exception as error:  # noqa: BLE001 - delegate to Textual handler
+            app._handle_exception(error)
+        else:
+            driver.write(terminal_sequence)
         driver.flush()
         app.post_display_hook()
 
@@ -586,12 +599,30 @@ class InlineResizeCoordinator:
                     scheduler()
                     self.enqueue_transcript(chunk)
                     return
-        app._driver.write(Control_move(-app._previous_cursor_position))
-        app._driver.write("\x1b[0m\r")
-        app._driver.write(chunk.replace("\n", "\x1b[K\n"))
+        lines = (
+            Control_move(-app._previous_cursor_position)
+            + "\x1b[0m\r"
+            + chunk.replace("\n", "\x1b[K\n")
+        )
         app._previous_cursor_position = Offset(0, 0)
         self._last_rendered = None
-        app._driver.flush()
+        if refresh and driver.is_inline and not app._batch_count:
+            # The lines and the repaint that follows leave as one write, from
+            # the parked cursor and back to it. A terminal draws the IME
+            # composition at its cursor, which must not rest on the region's
+            # top-left between two writes.
+            self._leading_lines = lines
+            try:
+                app.screen._compositor_refresh()
+            finally:
+                # No repaint took them: they still reach the terminal.
+                if self._leading_lines:
+                    self._leading_lines = ""
+                    driver.write(lines)
+                    driver.flush()
+            return
+        driver.write(lines)
+        driver.flush()
         if refresh:
             app.screen._compositor_refresh()
 

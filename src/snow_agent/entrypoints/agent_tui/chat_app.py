@@ -473,6 +473,16 @@ class AgentTuiApp(App[None]):
     def _display(self, screen: Any, renderable: Any) -> None:
         self._resize_coordinator.display(screen, renderable, super()._display)
 
+    def _on_terminal_supports_synchronized_output(self, _message: Any) -> None:
+        """Take the terminal's mode 2026 report for the inline driver as well.
+
+        Textual keeps synchronized output for full-screen apps. An inline
+        frame carries the cursor through the region's top-left, where a
+        terminal draws the IME composition; presented as one update, the
+        cursor stays where it was parked for the whole frame.
+        """
+        self._sync_available = True
+
     def on_resize(self, event: Any) -> None:
         self._resize_coordinator.on_app_resize(event)
 
@@ -487,8 +497,9 @@ class AgentTuiApp(App[None]):
 
     # ---- transcript output ----------------------------------------------------
     #
-    # Inline mechanics: back to the region's top-left, print the chunk with
-    # each row clearing its line, then repaint the region at once. No erase to
+    # Inline mechanics: from the parked cursor back to the region's top-left,
+    # print the chunk with each row clearing its line, and repaint the region
+    # in the same write, which ends at the parked cursor again. No erase to
     # the screen end: a full page turns it into a full clear, which tmux keeps
     # in its scrollback. UI thread only.
 
