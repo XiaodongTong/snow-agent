@@ -4,10 +4,9 @@ A :class:`SessionInbox` holds the user input that arrives while a turn runs,
 split into two delivery channels that must never be confused with the
 cross-agent delegation task queue (SQLite + Task Daemon):
 
-- ``steer``: mid-turn course corrections. The active turn atomically drains
-  them at a safe step boundary (after every emitted tool call is paired with
-  its result) and injects them into the running model history; anything not
-  consumed before the turn ends starts the next turn first.
+- ``steer``: mid-turn course corrections. They wake an unfinished model
+  request or join the history at the next safe boundary. Anything left at
+  the end starts the next turn first.
 - ``queue``: follow-up messages. They stay pending for the whole turn and are
   delivered one-by-one as new turns from the idle boundary, after any steer.
 
@@ -18,6 +17,7 @@ synchronous so they cannot interleave mid-drain. Item texts never reach logs.
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from collections import deque
 from dataclasses import dataclass, replace
@@ -56,6 +56,7 @@ class SessionInbox:
     def __init__(self) -> None:
         self._steers: deque[InboxItem] = deque()
         self._queues: deque[InboxItem] = deque()
+        self._steer_ready: asyncio.Event | None = None
         self._seq_lock = threading.Lock()
         self._next_id = 1
 
@@ -88,8 +89,26 @@ class SessionInbox:
         if task_text is not None and (not isinstance(task_text, str) or not task_text.strip()):
             raise ValueError("inbox item task_text must be a non-empty string when given")
         item = InboxItem(id=self.allocate_seq(), text=text, delivery=delivery, task_text=task_text)
-        (self._steers if delivery == "steer" else self._queues).append(item)
+        if delivery == "steer":
+            self._append_steer(item)
+        else:
+            self._queues.append(item)
         return item
+
+    def _append_steer(self, item: InboxItem) -> None:
+        self._steers.append(item)
+        if self._steer_ready is not None:
+            self._steer_ready.set()
+
+    async def wait_for_steer(self) -> None:
+        """Wake the turn's model request when a correction is pending."""
+        ready = self._steer_ready = asyncio.Event()
+        try:
+            while not self._steers:
+                await ready.wait()
+                ready.clear()
+        finally:
+            self._steer_ready = None
 
     # ---- state queries ------------------------------------------------------------
 
@@ -160,7 +179,7 @@ class SessionInbox:
             return None
         item = self._queues.popleft()
         promoted = replace(item, delivery="steer")
-        self._steers.append(promoted)
+        self._append_steer(promoted)
         return promoted
 
     def promote_to_steer(self, item_id: int) -> InboxItem | None:
@@ -169,7 +188,7 @@ class SessionInbox:
             if item.id == item_id:
                 del self._queues[index]
                 promoted = replace(item, delivery="steer")
-                self._steers.append(promoted)
+                self._append_steer(promoted)
                 return promoted
         return None
 

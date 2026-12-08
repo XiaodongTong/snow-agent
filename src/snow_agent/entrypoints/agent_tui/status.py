@@ -64,12 +64,18 @@ def activity_status(chat: ChatSession, width: int, exit_prompt: str | None) -> t
     if chat.stopping:
         return _with_bg_badge("stopping…", bg_count, width), "status-busy"
     if chat.turn_running:
+        bg_part = f" · ⟳ {bg_count} bg" if bg_count > 0 else ""
+        stop_hint = " · ctrl+c stop"
+        if chat.pending_steers:
+            text = "steering…"
+            for hint in (bg_part, stop_hint):
+                if cell_len(text + hint) <= width:
+                    text += hint
+            return clip_cells(text, width), "status-busy"
         if chat.current_tool:
             phase = f"tool: {chat.current_tool}…"
         else:
             phase = "generating…" if chat.streaming_text else "thinking…"
-        bg_part = f" · ⟳ {bg_count} bg" if bg_count > 0 else ""
-        stop_hint = " · ctrl+c stop"
         if width <= cell_len(bg_part + stop_hint):
             return clip_cells(f"⟳ {bg_count} bg · ctrl+c stop" if bg_count else "ctrl+c stop", width), "status-busy"
         steer_hint = " · enter steer"

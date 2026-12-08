@@ -30,10 +30,10 @@ Guarantees:
   (:class:`~snow_agent.core.agent_tools.FileChange` entries) are reported
   with the terminal event.
 - Mid-turn steer messages (``delivery="steer"`` items of the session's
-  :class:`~snow_agent.core.agent_inbox.SessionInbox`) are injected only at
-  safe step boundaries — after a tool batch is fully paired, or right after
-  a tool-free response instead of finishing the turn — and are announced
-  with a ``SteerInjected`` event. Queue items are never injected mid-turn.
+  :class:`~snow_agent.core.agent_inbox.SessionInbox`) can replace an unfinished
+  model response, including while it is streaming text. Otherwise they join
+  the history after a fully paired tool batch or a complete tool-free response.
+  ``SteerInjected`` announces the injection. Queue items wait for a new turn.
   An item carries the text the model receives (``InboxItem.model_text``),
   which differs from what the user typed for an explicit ``/{skill-name}``
   command. Steers injected into a turn that later cancels or fails roll
@@ -118,6 +118,7 @@ from .model_adapter import ToolCall as AdapterToolCall
 #: Module-level sentinel returned instead of an adapter event on cancel;
 #: compared by identity only.
 _CANCELLED = object()
+_STEER_REQUESTED = object()
 #: Returned by :meth:`AgentSession._run_tool_interruptibly` when cancellation
 #: won while the tool was running; the result of that call is discarded.
 _CANCELLED_MID_TOOL = object()
@@ -550,20 +551,29 @@ class AgentSession:
                 )
                 anext_task: asyncio.Future[Any] | None = None
                 cancel_task = loop.create_task(self._cancel_event.wait())
+                steer_task = loop.create_task(self._inbox.wait_for_steer())
                 text_parts: list[str] = []
                 batch: list[AdapterToolCall | ToolCallInvalid] = []
                 assistant_message: Any = None
                 failure: SnowError | None = None
+                redirected = False
                 try:
                     while True:
                         event, anext_task = await self._next_adapter_event(
-                            stream, anext_task, cancel_task
+                            stream, anext_task, cancel_task,
+                            steer_task if assistant_message is None else None,
                         )
                         if event is _CANCELLED:
                             yield await self._cancel_turn(
                                 snapshot, before_files, injected_steers, turn_token
                             )
                             return
+                        if event is _STEER_REQUESTED:
+                            if self._inbox.has_steers:
+                                redirected = True
+                                break
+                            steer_task = loop.create_task(self._inbox.wait_for_steer())
+                            continue
                         if isinstance(event, AdapterTextDelta):
                             text_parts.append(event.text)
                             yield TextDelta(event.text)
@@ -592,7 +602,19 @@ class AgentSession:
                         next_steps=("Retry the task; if it persists, switch models.",),
                     )
                 finally:
-                    await self._shutdown_request(stream, anext_task, cancel_task)
+                    await self._shutdown_request(stream, anext_task, cancel_task, steer_task)
+                if redirected:
+                    # The incomplete assistant response and any proposed calls
+                    # are still local to this request. History is fully paired.
+                    if self._cancel_event.is_set():
+                        yield await self._cancel_turn(
+                            snapshot, before_files, injected_steers, turn_token
+                        )
+                        return
+                    steers = self._drain_steers_at_safe_boundary(injected_steers)
+                    if steers:
+                        yield SteerInjected(items=steers)
+                    continue
                 if failure is not None:
                     yield self._fail_turn(
                         failure.code,
@@ -759,11 +781,12 @@ class AgentSession:
         stream: Any,
         anext_task: asyncio.Future[Any] | None,
         cancel_task: asyncio.Future[Any],
+        steer_task: asyncio.Task[None] | None,
     ) -> tuple[Any, asyncio.Future[Any] | None]:
         """The next adapter event plus the pending stream-read task handle.
 
         Returns ``(event, anext_task)``: the event is the adapter event or
-        the ``_CANCELLED`` sentinel, and ``anext_task`` is the still-running
+        a cancellation or steer sentinel, and ``anext_task`` is the unread
         ``stream.__anext__()`` task the caller must pass to
         ``_shutdown_request`` (or ``None`` when the task completed and its
         result is returned). Raises ``StopAsyncIteration`` when the stream is
@@ -774,20 +797,26 @@ class AgentSession:
         loop = asyncio.get_running_loop()
         if self._cancel_event.is_set():
             return _CANCELLED, anext_task
+        if anext_task is None and steer_task is not None and steer_task.done():
+            return _STEER_REQUESTED, None
         if anext_task is None:
             anext_task = loop.create_task(stream.__anext__())
-        done, _pending = await asyncio.wait(
-            {anext_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED
-        )
+        waiters = {anext_task, cancel_task}
+        if steer_task is not None:
+            waiters.add(steer_task)
+        done, _pending = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
         if cancel_task in done:
             return _CANCELLED, anext_task
-        return anext_task.result(), None
+        if anext_task in done:
+            return anext_task.result(), None
+        return _STEER_REQUESTED, anext_task
 
     async def _shutdown_request(
         self,
         stream: Any,
         anext_task: asyncio.Future[Any] | None,
         cancel_task: asyncio.Future[Any],
+        steer_task: asyncio.Task[None],
     ) -> None:
         """Cancel pending request tasks and close the model stream.
 
@@ -795,15 +824,10 @@ class AgentSession:
         before the stream is closed, so the adapter's ``finally`` blocks run
         first and ``aclose`` never hits a still-running generator.
         """
-        tasks = [
-            task
-            for task in (anext_task, cancel_task)
-            if task is not None and not task.done()
-        ]
+        tasks = [task for task in (anext_task, cancel_task, steer_task) if task is not None]
         for task in tasks:
             task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
         await _aclose_quietly(stream)
 
     # ---- tool execution --------------------------------------------------------------
