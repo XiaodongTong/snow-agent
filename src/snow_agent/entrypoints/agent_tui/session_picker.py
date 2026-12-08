@@ -1,27 +1,24 @@
-"""Saved-session picker modal and ``/sessions`` listing formatter.
-
-Pure presentation helpers for the built-in agent's persistent sessions: the
-modal is a bounded inline frame like the other pickers (no visible
-scrollbars, no mouse tracking, the outer inline scroll is untouched), and the
-listing formatter only shapes text. Neither imports the chat App.
-"""
+"""Full-viewport session picker and append-only ``/sessions`` listing formatter."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
 from rich.text import Text
+from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
-from textual.widgets import Input, OptionList, Static
+from textual.screen import ModalScreen
+from textual.widgets import Input, Static
 
-from .inline_card import InlineCardScreen, PickerList, PickerOption
 from .presentation import fitted_row, heading, muted
 
-#: Sessions shown by ``/sessions`` and the picker in one shot.
+#: Recent sessions shown by the append-only ``/sessions`` command.
 SESSIONS_LISTING_LIMIT = 10
+_PICKER_HINT = "←/→ page · ↑/↓ select · enter resume · esc cancel"
 
 
 def _local_hhmm(value: Any) -> str:
@@ -39,7 +36,6 @@ def _local_hhmm(value: Any) -> str:
 
 def _session_columns(session: dict[str, Any]) -> tuple[tuple[str, int], ...]:
     return (
-        (str(session.get("session_id", ""))[:10], 10),
         (_local_hhmm(session.get("updated_at")), 11),
         (f"{session.get('turn_count', 0)}t", 4),
         ("In use" if session.get("active") else "", 6),
@@ -64,7 +60,8 @@ def format_sessions_listing(
     rows = []
     for session in sessions:
         title = _session_title(session, current_id)
-        rows.append(fitted_row(title, _session_columns(session), width))
+        short_id = (str(session.get("session_id", ""))[:10], 10)
+        rows.append(fitted_row(title, (short_id, *_session_columns(session)), width))
         if show_cwd:
             rows.append(muted(f"  Workspace · {session.get('cwd')}"))
     if not rows:
@@ -73,88 +70,174 @@ def format_sessions_listing(
     return rows
 
 
-class SessionPickerScreen(InlineCardScreen):
-    """Select a session by ID while the filter keeps keyboard focus."""
+class SessionPickerScreen(ModalScreen[str | None]):
+    """Browse a workspace's saved sessions in the terminal's live viewport."""
+
+    CSS = """
+    SessionPickerScreen {
+        height: 100vh;
+        background: ansi_default;
+        overflow: hidden;
+    }
+    #session-picker {
+        width: 100%;
+        height: 100%;
+        padding: 0 1;
+    }
+    #session-picker-header {
+        height: 1;
+    }
+    #session-picker-title {
+        width: 1fr;
+        color: $accent;
+        text-style: bold;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+    }
+    #session-picker-status {
+        width: auto;
+        color: $text-muted;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+    }
+    #session-picker-search {
+        border: none;
+        background: transparent;
+        padding: 0;
+        height: 1;
+    }
+    #session-picker-options {
+        height: 1fr;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+    }
+    #session-picker-hint {
+        height: 1;
+        color: $text-muted;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+    }
+    #session-picker-hint.exit-confirmation {
+        color: $warning;
+    }
+    """
 
     BINDINGS = [
         Binding("escape", "cancel", "Cancel"),
+        Binding("left,pageup", "page(-1)", "Previous page", priority=True),
+        Binding("right,pagedown", "page(1)", "Next page", priority=True),
+        Binding("up", "move(-1)", "Previous session", priority=True),
+        Binding("down", "move(1)", "Next session", priority=True),
     ]
 
     def __init__(
         self,
         sessions: list[dict[str, Any]],
         current_id: str | None,
-        cancel_exit_window: Any,
+        cancel_exit_window: Callable[[], None],
     ) -> None:
-        super().__init__(cancel_exit_window)
-        self._sessions = list(sessions)
+        super().__init__()
+        self._sessions = sessions
+        self._matches = sessions
         self._current_id = current_id
+        self._cancel_exit_window = cancel_exit_window
+        self._selected = 0
 
     def compose(self) -> ComposeResult:
-        status = Static("", id="session-picker-status", classes="card-count", markup=False)
-        with Vertical(id="session-picker", classes="inline-card"):
-            with Horizontal(classes="card-header"):
-                yield Static("Resume session", classes="card-title", markup=False)
-                yield status
-            yield Input(
-                placeholder="Filter by ID, title, summary or model…",
-                classes="card-field",
+        with Vertical(id="session-picker"):
+            with Horizontal(id="session-picker-header"):
+                yield Static("Resume session", id="session-picker-title", markup=False)
+                yield Static("", id="session-picker-status", markup=False)
+            search = Input(
+                placeholder="Filter by title, summary or model…",
                 id="session-picker-search",
             )
-            yield PickerList(id="session-picker-options", counter=status, noun="sessions")
-            yield Static(
-                "↑/↓ select · enter resume · esc cancel", classes="card-hint", markup=False
-            )
-            yield Static("", id="modal-exit-hint", markup=False)
+            search.cursor_blink = False
+            yield search
+            yield Static("", id="session-picker-options", markup=False)
+            yield Static(_PICKER_HINT, id="session-picker-hint", markup=False)
 
     def on_mount(self) -> None:
-        self._populate("")
+        self._render_page()
         self.call_after_refresh(self.query_one("#session-picker-search", Input).focus)
 
-    def _populate(self, query: str) -> None:
-        option_list = self.query_one(PickerList)
-        needle = query.strip().casefold()
+    def on_resize(self, event: events.Resize) -> None:
+        if self.is_mounted:
+            self._render_page()
+
+    @property
+    def _page_size(self) -> int:
+        # Header, filter and footer each occupy one viewport row.
+        return max(1, self.app.size.height - 3)
+
+    def _render_page(self) -> None:
+        options = self.query_one("#session-picker-options", Static)
+        status = self.query_one("#session-picker-status", Static)
+        total = len(self._matches)
+        if not total:
+            options.update(muted("No matching sessions"))
+            status.update("0 sessions")
+            return
+
+        size = self._page_size
+        page = self._selected // size
+        page_count = (total - 1) // size + 1
+        start = page * size
+        width = self.app.size.width - 2  # one column of padding on each side
         rows = []
-        for session in self._sessions:
-            if needle:
-                haystack = " ".join(
-                    str(session.get(field, "") or "").casefold()
-                    for field in ("session_id", "title", "summary", "model_id")
-                )
-                if needle not in haystack:
-                    continue
-            rows.append(
-                PickerOption(
-                    _session_title(session, self._current_id),
-                    id=session.get("session_id"),
-                    details=_session_columns(session),
-                )
+        for index, session in enumerate(self._matches[start : start + size], start):
+            title = _session_title(session, self._current_id)
+            selected = index == self._selected
+            marker = heading("❯ ") if selected else Text("  ")
+            if selected:
+                title.stylize("bold")
+            marker.append_text(
+                fitted_row(title, _session_columns(session), width - marker.cell_len)
             )
-        option_list.set_rows(rows, empty="No matching sessions")
+            rows.append(marker)
+        options.update(Text("\n").join(rows))
+        status.update(f"{self._selected + 1}/{total} · page {page + 1}/{page_count}")
 
     def on_input_changed(self, event: Input.Changed) -> None:
-        if event.input.id == "session-picker-search":
-            self._cancel_exit_window()
-            self._populate(event.value)
+        self._cancel_exit_window()
+        needle = event.value.strip().casefold()
+        self._matches = self._sessions
+        if needle:
+            self._matches = [
+                session for session in self._sessions
+                if any(
+                    needle in str(session.get(field) or "").casefold()
+                    for field in ("title", "summary", "model_id")
+                )
+            ]
+        self._selected = 0
+        self._render_page()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        if event.input.id == "session-picker-search":
-            self._cancel_exit_window()
-            self._select_highlighted()
-
-    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         self._cancel_exit_window()
-        self._select_highlighted()
+        if self._matches:
+            self.dismiss(self._matches[self._selected]["session_id"])
 
-    def _select_highlighted(self) -> None:
-        option_list = self.query_one("#session-picker-options", OptionList)
-        highlighted = option_list.highlighted
-        if highlighted is None:
+    def action_move(self, direction: int) -> None:
+        self._cancel_exit_window()
+        if self._matches:
+            self._selected = max(0, min(self._selected + direction, len(self._matches) - 1))
+            self._render_page()
+
+    def action_page(self, direction: int) -> None:
+        self._cancel_exit_window()
+        size = self._page_size
+        page, row = divmod(self._selected, size)
+        start = (page + direction) * size
+        if not 0 <= start < len(self._matches):
             return
-        option = option_list.get_option_at_index(highlighted)
-        if option.disabled or option.id is None:
-            return
-        self.dismiss(str(option.id))
+        self._selected = min(start + row, len(self._matches) - 1)
+        self._render_page()
+
+    def set_exit_hint(self, text: str | None) -> None:
+        hint = self.query_one("#session-picker-hint", Static)
+        hint.update(text or _PICKER_HINT)
+        hint.set_class(bool(text), "exit-confirmation")
 
     def action_cancel(self) -> None:
         self._cancel_exit_window()

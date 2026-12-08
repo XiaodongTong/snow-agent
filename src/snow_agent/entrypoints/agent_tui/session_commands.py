@@ -51,23 +51,18 @@ class SessionCommands:
         )
 
     def resume(self, argument: str) -> None:
-        """/resume [ID]: switch to a saved session (inline picker without ID)."""
+        """/resume [ID]: switch to a saved session or browse the workspace history."""
         if self.switch_blocked("switch sessions"):
             return
         self._app._input.set_draft("")
         if argument.strip():
             self._resume_session(argument.strip())
             return
-        from ...core.agent_sessions import agent_sessions_list
-
         try:
-            result = agent_sessions_list(
-                cwd=str(self._app._workspace), limit=SESSIONS_LISTING_LIMIT
-            )
+            sessions = self._workspace_sessions()
         except SnowError as err:
             self._app._writer.post_line(self.command_error_text(err, "/resume"), "error")
             return
-        sessions = result["sessions"]
         if not sessions:
             self._app._writer.post_line(
                 "No saved agent sessions in this workspace yet.", "note"
@@ -78,9 +73,23 @@ class SessionCommands:
             self._session_picked,
         )
 
+    def _workspace_sessions(self) -> list[dict[str, Any]]:
+        """Collect listing metadata so the picker can filter across every page."""
+        from ...core.agent_sessions import agent_sessions_list
+
+        cwd = str(self._app._workspace)
+        sessions = []
+        cursor = None
+        while True:
+            result = agent_sessions_list(cwd=cwd, limit=100, cursor=cursor)
+            sessions.extend(result["sessions"])
+            cursor = result["pagination"]["next_cursor"]
+            if cursor is None:
+                return sessions
+
     def _session_picked(self, session_id: str | None) -> None:
         self._app._input.focus()
-        if session_id:
+        if session_id and not self.switch_blocked("switch sessions"):
             self._resume_session(session_id)
 
     def _resume_session(self, session_id: str) -> None:

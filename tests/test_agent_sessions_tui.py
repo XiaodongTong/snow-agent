@@ -19,11 +19,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from textual.widgets import OptionList, Static
+from textual.widgets import Input, Static
 
 from _agent_tui_harness import (
     _SGR_RE,
-    assert_inline_card,
     banner_count,
     last_screen,
     make_entries,
@@ -591,23 +590,118 @@ def test_resume_by_id_switches_sessions_and_keeps_disk_state(
             app._input.text = "/resume"
             await pilot.press("enter")
             await wait_until(lambda: bool(screen_query(app, "#session-picker-options")), pilot)
-            assert_inline_card(app)
-            options = app.screen.query_one("#session-picker-options", OptionList)
-            labels = [str(option.prompt) for option in options.options]
-            current = next(label for label in labels if sid_b[:10] in label)
-            previous = next(label for label in labels if sid_a[:10] in label)
-            assert current.index(sid_b[:10]) == previous.index(sid_a[:10])
-            assert "older conversation" in current
+            options = app.screen.query_one("#session-picker-options", Static)
+            labels = str(options.content).splitlines()
+            assert all(sid[:10] not in str(options.content) for sid in (sid_a, sid_b))
+            current = next(label for label in labels if "older conversation" in label)
+            assert "● " in current
             assert current.endswith("In use")
             counter = app.screen.query_one("#session-picker-status", Static)
-            assert str(counter.content) == "1/2 · sessions"
+            assert str(counter.content) == "1/2 · page 1/1"
             await pilot.press("o", "l", "d", "e", "r")  # filter to sid_b's title
             await pilot.pause()
             await pilot.press("enter")
-            await pilot.pause()
-            await wait_until(lambda: app._persistence.session_id == sid_b, pilot)
+            await wait_until(lambda: len(app.screen_stack) == 1, pilot)
             text = transcript(app)
             assert f"resumed {sid_b} · 1 turns ·" in text
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        opened.controller.close()
+
+
+def test_resume_browses_every_workspace_page_and_filters_older_sessions(
+    tmp_path: Path, workspace: Path
+) -> None:
+    first, second = make_entries(tmp_path)
+    store = SessionStore()
+    long_title = "终端宽度用来展示会话标题" * 5
+    total = 103
+
+    def seed(number: int, cwd: Path, title: str, reply: str) -> str:
+        sid = f"s-{number:016x}"
+        store.commit_turn(
+            session_id=sid, cwd=str(cwd), model_id=first.id, thinking=None,
+            user_text=title, reply=reply, files=[],
+            delta_messages=[
+                neutral_user_message(title),
+                NeutralMessage("assistant", (TextPart(text=reply),)),
+            ],
+        )
+        return sid
+
+    oldest = seed(1, workspace, "Oldest saved chat", "Needle in the oldest summary")
+    for number in range(2, total):
+        seed(number, workspace, f"Saved chat {number}", "reply")
+    seed(total, workspace, long_title, "reply")
+    child = workspace / "other"
+    child.mkdir()
+    seed(total + 1, child, "Other workspace chat", "Needle outside the workspace")
+    opened = open_or_resume_session(
+        config=_session_config((first, second), tmp_path),
+        model_id=None, cwd=str(workspace), session_id=None,
+        continue_latest=False, mode="chat",
+    )
+    app = make_persist_app(
+        tmp_path, (first, second), opened.entry, workspace, controller=opened.controller
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(180, 14)) as pilot:
+            app._input.text = "/resume"
+            await pilot.press("enter")
+            await wait_until(lambda: bool(screen_query(app, "#session-picker-options")), pilot)
+            options = app.screen.query_one("#session-picker-options", Static)
+            status = app.screen.query_one("#session-picker-status", Static)
+            search = app.screen.query_one("#session-picker-search", Input)
+            assert app.screen.size.height == 14
+            assert options.region.width == 178
+            assert len(str(options.content).splitlines()) == 11
+            assert long_title in str(options.content)
+            assert "Other workspace chat" not in str(options.content)
+            assert str(status.content) == "1/103 · page 1/10"
+            assert app.screen.focused is search
+
+            await pilot.press("right")
+            assert str(status.content) == "12/103 · page 2/10"
+            assert "❯   Saved chat 92" in str(options.content)
+            await pilot.press("left")
+            assert str(status.content) == "1/103 · page 1/10"
+            await pilot.press(*(["down"] * 11))
+            assert str(status.content) == "12/103 · page 2/10"
+            await pilot.press("up")
+            assert str(status.content) == "11/103 · page 1/10"
+            await pilot.resize_terminal(100, 11)
+            await pilot.pause()
+            assert str(status.content) == "11/103 · page 2/13"
+            assert len(str(options.content).splitlines()) == 8
+
+            search.value = oldest
+            await pilot.pause()
+            assert str(options.content) == "No matching sessions"
+            await pilot.press("enter")
+            assert app.screen.focused is search
+            search.value = "NEEDLE"
+            await pilot.pause()
+            assert str(status.content) == "1/1 · page 1/1"
+            assert "Oldest saved chat" in str(options.content)
+            await pilot.press("enter")
+            await wait_until(lambda: app._persistence.session_id == oldest, pilot)
+            assert "❯ Oldest saved chat" in transcript(app)
+
+            app._input.text = "/resume"
+            await pilot.press("enter")
+            await wait_until(lambda: bool(screen_query(app, "#session-picker-options")), pilot)
+            app.session.script = ["wait"]
+            app.submit_message("turn started while browsing")
+            await wait_until(lambda: app.turn_running, pilot)
+            await pilot.press("enter")
+            await wait_until(lambda: len(app.screen_stack) == 1, pilot)
+            assert "Stop the turn (ctrl+c)" in transcript(app)
+            assert app._persistence.session_id == oldest
+            app._chat.request_stop()
+            await wait_until(lambda: not app.turn_running, pilot)
 
     try:
         asyncio.run(scenario())

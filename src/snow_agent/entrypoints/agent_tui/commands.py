@@ -58,7 +58,7 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
         "action": "_command_resume",
         "usage": "/resume [ID]",
         "completion": "/resume ",
-        "description": "switch to a saved session",
+        "description": "browse workspace history or resume a saved session",
     },
     {
         "name": "/new",
