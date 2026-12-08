@@ -41,6 +41,7 @@ from test_agent_first_run_e2e import (
     LocalEndpoints,
     PtyCli,
     _chat_env,
+    _key_caret,
     _press,
     _sse_delta,
 )
@@ -1470,6 +1471,59 @@ def test_inline_resume_uses_viewport_and_pages_with_terminal_arrows(tmp_path: Pa
         _submit(cli, "/exit")
         assert cli.wait_exit(timeout=10) == 0
         _assert_no_screen_takeover(cli.raw_output())
+    finally:
+        cli.close()
+        endpoints.stop()
+
+
+@pytest.mark.parametrize("command", ["/search add tavily", "/connect"])
+def test_inline_masked_key_caret_tracks_paste_arrows_and_resize(
+    tmp_path: Path, command: str
+) -> None:
+    endpoints = LocalEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    env = _chat_env(config_dir, endpoints)
+    env["SNOW_AGENT_CATALOG_URL"] = endpoints.catalog_url
+    cli = PtyCli(["agent", "chat"], env=env, cwd=workspace, foreground=True)
+    assert cli._master is not None
+    master = cli._master
+    vt = _ModeledInlineTerminal(100, 40, lambda data: os.write(master, data))
+    key = "masked-caret-" + "a" * 55
+    try:
+        _submit(cli, command)
+        if command == "/connect":
+            cli.wait_for("Zhipu GLM (e2e)")
+            cli.send_and_wait("zhip", "zhip")
+            cli.send_and_wait("\r", "Step 1/2")
+            cli.send_and_wait("\r", "Step 2/2")
+        else:
+            cli.wait_for("enter save")
+        cli.wait_for_raw(_key_caret("A"))
+
+        before = len(cli.raw_output())
+        cli.send(f"\x1b[200~{key}\x1b[201~")
+        cli.wait_for_raw(_key_caret(" ", prefix="•" * len(key)), after=before)
+        before = len(cli.raw_output())
+        cli.send("\x1b[D")
+        cli.wait_for_raw(_key_caret("•", prefix="•" * (len(key) - 1)), after=before)
+
+        def caret_on_last_bullet() -> bool:
+            row = vt.viewport_lines()[vt.cur_y]
+            return "•" in row and row.rfind("•") == vt.cur_x
+
+        cursor = _wait_vt(cli, vt, 0, caret_on_last_bullet)
+        vt.resize(48, 22)
+        _set_pty_winsz(master, 48, 22)
+        pattern = _key_caret("•", prefix="•")
+        _wait_vt(
+            cli,
+            vt,
+            cursor,
+            lambda: bool(pattern.search(cli.raw_output(), cursor)) and caret_on_last_bullet(),
+        )
+        assert key.encode() not in cli.raw_output()
     finally:
         cli.close()
         endpoints.stop()

@@ -117,9 +117,6 @@ class SessionPickerScreen(ModalScreen[str | None]):
         text-wrap: nowrap;
         text-overflow: ellipsis;
     }
-    #session-picker-hint.exit-confirmation {
-        color: $warning;
-    }
     """
 
     BINDINGS = [
@@ -233,11 +230,6 @@ class SessionPickerScreen(ModalScreen[str | None]):
             return
         self._selected = min(start + row, len(self._matches) - 1)
         self._render_page()
-
-    def set_exit_hint(self, text: str | None) -> None:
-        hint = self.query_one("#session-picker-hint", Static)
-        hint.update(text or _PICKER_HINT)
-        hint.set_class(bool(text), "exit-confirmation")
 
     def action_cancel(self) -> None:
         self._cancel_exit_window()

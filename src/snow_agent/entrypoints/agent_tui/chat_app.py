@@ -59,7 +59,6 @@ from .search_setup import (
 )
 from .session import ChatSession
 from .session_commands import SessionCommands
-from .setup_screen import ProviderSetupScreen
 from .skill_commands import run_skill_command, skill_candidates
 from .status import (
     SPINNER_FRAMES,
@@ -665,13 +664,6 @@ class AgentTuiApp(App[None]):
         if event.key != "ctrl+c":
             self.cancel_exit_window()
 
-    def _sync_modal_exit_hint(self, text: str | None) -> None:
-        if len(self.screen_stack) <= 1:
-            return
-        setter = getattr(self.screen, "set_exit_hint", None)
-        if callable(setter):
-            setter(text)
-
     def _open_exit_window(self, text: str) -> None:
         if self._exit_timer is not None:
             self._exit_timer.stop()
@@ -679,7 +671,6 @@ class AgentTuiApp(App[None]):
         self._exit_window_open = True
         self._exit_prompt_text = text
         self._exit_timer = self.set_timer(_EXIT_WINDOW_SECONDS, self._expire_exit_window)
-        self._sync_modal_exit_hint(text)
         self._update_status()
 
     def cancel_exit_window(self) -> None:
@@ -690,25 +681,11 @@ class AgentTuiApp(App[None]):
         if self._exit_timer is not None:
             self._exit_timer.stop()
             self._exit_timer = None
-        self._sync_modal_exit_hint(None)
         self._update_status()
 
     def handle_ctrl_c(self) -> None:
         if self._exit_window_open:
             self.request_exit(immediate=True)
-            return
-        if self._plan.ctrl_c():
-            return
-        if len(self.screen_stack) > 1:
-            if self._chat.has_running_subagents:
-                self._chat.request_stop()
-            if isinstance(self.screen, ProviderSetupScreen):
-                # The /connect wizard owns its quit flow: first press
-                # prompts, second press dismisses back to the chat with
-                # nothing saved.
-                self.screen.handle_setup_ctrl_c()
-                return
-            self._open_exit_window(_EXIT_CONFIRM_TEXT)
             return
         if self.turn_running or self._chat.has_running_subagents:
             goal_pause = self._chat.goal_running
@@ -730,7 +707,6 @@ class AgentTuiApp(App[None]):
         self._exit_window_open = False
         self._exit_prompt_text = _EXIT_CONFIRM_TEXT
         self._exit_timer = None
-        self._sync_modal_exit_hint(None)
         self._update_status()
 
     def request_exit(self, immediate: bool = False) -> None:
@@ -920,7 +896,14 @@ class AgentTuiApp(App[None]):
         """shift+tab: Auto <-> Plan on the idle boundary (see PlanModeHost)."""
         self._plan.toggle()
 
-    def action_chat_ctrl_c(self) -> None:
+    async def action_chat_ctrl_c(self) -> None:
+        if len(self.screen_stack) > 1:
+            self.cancel_exit_window()
+            # Use the same binding chain as Esc, including any focused
+            # control within the modal. Resolve it before the next key.
+            if not await self._check_bindings("escape", priority=True):
+                await self._check_bindings("escape")
+            return
         self.handle_ctrl_c()
 
     def action_toggle_tool_detail(self) -> None:

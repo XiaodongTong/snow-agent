@@ -372,8 +372,9 @@ def test_a_question_parks_the_turn_and_the_summary_stays_in_the_transcript(
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("cancel_key", ["escape", "ctrl+c"])
 def test_dismissing_the_question_tells_the_model_and_the_turn_goes_on(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_key: str
 ) -> None:
     def script(entry: ModelEntry, history: Any, schemas: list[dict]) -> Any:
         if not results(history):
@@ -389,35 +390,24 @@ def test_dismissing_the_question_tells_the_model_and_the_turn_goes_on(
             await enter_plan_mode(app, pilot)
             await send(app, pilot, "plan it")
             await wait_for_card(app, pilot)
-            await pilot.press("escape")
+            if cancel_key == "ctrl+c":
+                await pilot.press("down", "down", "enter")
+                await wait_until(
+                    lambda: app.screen.query_one("#choice-field", Input).has_focus, pilot
+                )
+                await type_text(pilot, "discarded answer")
+                await pilot.press(cancel_key)
+                assert app.turn_running and not app._exit_window_open
+                assert not app.screen.query_one("#choice-field", Input).display
+            await pilot.press(cancel_key)
             await wait_until(lambda: not app.turn_running, pilot)
             await pilot.pause()
             joined = "\n".join(transcript_lines(app))
-            assert "question dismissed (esc)" in joined
+            assert "question dismissed" in joined
             assert "went with SQLite by default" in joined
-
-    asyncio.run(scenario())
-
-
-def test_ctrl_c_with_a_question_open_stops_the_turn_and_closes_the_card(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    install_adapter(
-        monkeypatch, lambda entry, history, schemas: [ToolCall("q1", QUESTION_TOOL, ARGS)]
-    )
-    app = make_plan_app(tmp_path)
-
-    async def scenario() -> None:
-        async with app.run_test(size=(100, 30)) as pilot:
-            await enter_plan_mode(app, pilot)
-            await send(app, pilot, "plan it")
-            await wait_for_card(app, pilot)
-            await pilot.press("ctrl+c")
-            await wait_until(lambda: not app._plan.card_open(), pilot)
-            await wait_until(lambda: not app.turn_running, pilot)
-            await pilot.pause()
-            assert app._exit_window_open and app._exit_prompt_text.startswith("Turn stopped")
-            assert len(app.screen_stack) == 1
+            assert "discarded answer" not in joined
+            assert "turn cancelled" not in joined.lower()
+            assert not app._plan.card_open() and not app._exit_window_open
             assert app._tools.interaction.pending is None
 
     asyncio.run(scenario())
@@ -522,7 +512,12 @@ def test_staying_in_plan_returns_the_feedback_from_the_card(
             await enter_plan_mode(app, pilot)
             await send(app, pilot, "plan the cache")
             await wait_for_card(app, pilot)
-            await pilot.press("escape")  # keep planning, without a comment
+            await pilot.press("down", "enter")  # open the suggested path field
+            await wait_until(lambda: app.screen.query_one("#choice-field", Input).has_focus, pilot)
+            await pilot.press("ctrl+c")  # return to choices
+            assert app.turn_running and not app._exit_window_open
+            assert not app.screen.query_one("#choice-field", Input).display
+            await pilot.press("ctrl+c")  # keep planning, without a comment
             await wait_until(lambda: not app.turn_running, pilot)
             await pilot.pause()
             assert results(requests[1][0])["p1"]["data"]["decision"] == "revise"
@@ -541,7 +536,8 @@ def test_staying_in_plan_returns_the_feedback_from_the_card(
             assert app._chat.mode == PLAN and badge(app).startswith("gpt-6-luna · plan")
             assert results(requests[3][0])["p2"]["data"]["feedback"] == "Use Redis"
             joined = "\n".join(transcript_lines(app))
-            assert "plan kept open (esc)" in joined
+            assert "plan kept open" in joined
+            assert not app._exit_window_open
             assert "plan kept open · feedback: Use Redis" in joined
             assert "still here" in joined and "revised plan" in joined
 

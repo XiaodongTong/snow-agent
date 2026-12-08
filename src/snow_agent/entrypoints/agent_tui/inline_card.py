@@ -8,7 +8,7 @@ from typing import Any
 from rich.text import Text
 from textual import events
 from textual.css.query import NoMatches
-from textual.geometry import Size
+from textual.geometry import Region, Size
 from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
@@ -59,11 +59,6 @@ Screen.inline-modal {
     height: 1;
     margin: 1 0;
 }
-#modal-exit-hint {
-    height: auto;
-    color: $warning;
-    display: none;
-}
 """
 
 
@@ -77,17 +72,8 @@ class InlineCardScreen(ModalScreen[Any]):
         super().__init__(classes="inline-modal")
         self._cancel_exit_window = cancel_exit_window
 
-    def set_exit_hint(self, text: str | None) -> None:
-        try:
-            hint = self.query_one("#modal-exit-hint", Static)
-        except NoMatches:
-            return
-        hint.update(text or "")
-        hint.display = bool(text)
-
     def on_key(self, event: events.Key) -> None:
-        if event.key != "ctrl+c":
-            self._cancel_exit_window()
+        self._cancel_exit_window()
         if isinstance(self.focused, Input):
             try:
                 self.query_one(PickerList).navigate(event)
@@ -96,6 +82,38 @@ class InlineCardScreen(ModalScreen[Any]):
 
     def on_mouse_down(self) -> None:
         self._cancel_exit_window()
+
+
+class MaskedKeyInput(Input):
+    """Keep the masked caret visible even when a resize clips the field."""
+
+    DEFAULT_CSS = """
+    MaskedKeyInput:focus {
+        color: $accent;
+        background-tint: transparent;
+    }
+    MaskedKeyInput:focus > .input--placeholder {
+        color: $secondary;
+    }
+    MaskedKeyInput:focus > .input--cursor {
+        color: $accent;
+        background: ansi_black;
+        text-style: reverse;
+    }
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(password=True, **kwargs)
+        self.cursor_blink = False
+
+    def on_resize(self) -> None:
+        # A masked character occupies one cell. The selection watcher only
+        # scrolls the caret into view when its position changes.
+        self.scroll_to_region(
+            Region(self.cursor_position, 0, 1, 1), force=True, animate=False, immediate=True
+        )
+        if self.has_focus:
+            self.app.cursor_position = self.cursor_screen_offset
 
 
 class PickerOption(Option):

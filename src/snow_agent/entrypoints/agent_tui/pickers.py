@@ -90,7 +90,6 @@ class ModelPickerScreen(InlineCardScreen):
             yield Static(
                 "↑/↓ select · enter confirm · esc cancel", classes="card-hint", markup=False
             )
-            yield Static("", id="modal-exit-hint", markup=False)
 
     def on_mount(self) -> None:
         self._populate("")
@@ -228,7 +227,6 @@ class ThinkingPickerScreen(InlineCardScreen):
             yield Static(self._model_id, classes="card-hint", markup=False)
             yield PickerList(id="thinking-picker-options", counter=status, noun="options")
             yield Static("↑/↓ select · enter confirm · esc back", classes="card-hint", markup=False)
-            yield Static("", id="modal-exit-hint", markup=False)
 
     def on_mount(self) -> None:
         option_list = self.query_one(PickerList)
@@ -279,7 +277,6 @@ class HistorySearchScreen(InlineCardScreen):
             yield Static(
                 "↑/↓ select · enter restore · esc cancel", classes="card-hint", markup=False
             )
-            yield Static("", id="modal-exit-hint", markup=False)
 
     def on_mount(self) -> None:
         self._populate("")
@@ -390,7 +387,6 @@ class HelpScreen(InlineCardScreen):
                     markup=False,
                 )
             yield Static(f"↑/↓ scroll{SEPARATOR}esc close", classes="card-hint", markup=False)
-            yield Static("", id="modal-exit-hint", markup=False)
 
     @staticmethod
     def _section(title: str, rows: list[tuple[str, str]]) -> Vertical:

@@ -26,6 +26,7 @@ from test_agent_first_run_e2e import (
     LocalEndpoints,
     PtyCli,
     _chat_env,
+    _key_caret,
     _press,
     _sse_delta,
 )
@@ -236,9 +237,9 @@ def test_agent_run_ctrl_c_ends_a_slow_fetch_at_once(tmp_path: Path) -> None:
     assert len(endpoints.chat_requests) == 1  # the cancelled turn made no second request
 
 
-def test_chat_search_add_keeps_the_key_out_of_the_terminal_stream(tmp_path: Path) -> None:
-    """/search add through a real terminal: the saved key never appears in the
-    bytes the terminal would keep in its scrollback, and /search shows it."""
+def test_chat_search_picker_masks_keys_and_ctrl_c_backs_out_one_card_at_a_time(
+    tmp_path: Path,
+) -> None:
     endpoints = LocalEndpoints()
     config_dir = tmp_path / "config"
     workspace = tmp_path / "workspace"
@@ -246,31 +247,40 @@ def test_chat_search_add_keeps_the_key_out_of_the_terminal_stream(tmp_path: Path
     cli = PtyCli(["agent", "chat"], env=_env(config_dir, endpoints), cwd=workspace)
     try:
         cli.wait_for("/workspace")
-        _press(cli, "/search add tavily", gap=0.03)
-        _press(cli, "\r", gap=0.3)
-        cli.wait_for("Search provider")
-        cli.wait_for("enter save")  # the masked modal is up and focused
-
-        _press(cli, TAVILY_KEY, gap=0.01)
-        _press(cli, "\r", gap=0.3)
+        cli.send_and_wait("/search", "❯ /search")
+        cli.send_and_wait("\r", "enter add or replace key")
+        cli.send_and_wait("\x1b[B", "❯ Tavily")
+        before = len(cli.raw_output())
+        cli.send("\r")
+        cli.wait_for_raw(_key_caret("A"), after=before)
+        before = len(cli.raw_output())
+        cli.send(f"\x1b[200~{TAVILY_KEY}\x1b[201~")
+        cli.wait_for_raw(_key_caret(" ", prefix="•" * len(TAVILY_KEY)), after=before)
+        before = len(cli.raw_output())
+        cli.send("\x1b[D")
+        cli.wait_for_raw(_key_caret("•", prefix="•" * (len(TAVILY_KEY) - 1)), after=before)
+        cli.send("\r")
         cli.wait_for("Saved the Tavily search credential")
 
-        _press(cli, "/search", gap=0.03)
-        _press(cli, "\r", gap=0.3)
-        screen = cli.wait_for("Configured · Default")
-
-        raw = cli.raw_output().decode("utf-8", "replace")
-        assert TAVILY_KEY not in raw  # never echoed, never printed
-        assert TAVILY_KEY not in screen
-        assert "tavily" in screen and "Configured" in screen
-
-        # The key did reach the configuration, and only there.
+        cli.send_and_wait("/search", "❯ /search")
+        cli.send_and_wait("\r", "Configured · Default")
+        cli.send_and_wait("\x1b[B", "❯ Tavily")
+        cli.send_and_wait("\r", "enter save")
+        discarded = "discarded-pty-key"
+        cli.send_and_wait(f"\x1b[200~{discarded}\x1b[201~", "•" * len(discarded))
+        cli.send_and_wait("\x03\x03", "❯ Message Snow")
+        assert "Press ctrl+c again to quit." not in cli.screen_text()
         stored = (config_dir / "search.yaml").read_text(encoding="utf-8")
         assert f"api_key: {TAVILY_KEY}" in stored
         assert "default_provider: tavily" in stored
+        assert discarded not in stored
 
-        _press(cli, "/exit", gap=0.03)
-        _press(cli, "\r", gap=0.3)
+        cli.send_and_wait("/search add tavily", "❯ /search add tavily")
+        cli.send_and_wait("\r", "enter save")
+        cli.send_and_wait("\x03", "❯ Message Snow")
+        cli.send_and_wait("\x03", "Press ctrl+c again to quit.")
+        assert cli.proc.poll() is None
+        cli.send("\x03")
         exit_code = cli.wait_exit(timeout=10)
     finally:
         if cli.proc.poll() is None:
@@ -279,4 +289,5 @@ def test_chat_search_add_keeps_the_key_out_of_the_terminal_stream(tmp_path: Path
             cli.close_master()
         endpoints.stop()
     assert exit_code == 0, f"the chat exited with {exit_code}"
-    assert TAVILY_KEY not in cli.raw_output().decode("utf-8", "replace")
+    raw = cli.raw_output().decode("utf-8", "replace")
+    assert TAVILY_KEY not in raw and discarded not in raw

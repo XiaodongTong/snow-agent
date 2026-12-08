@@ -86,12 +86,7 @@ class ProviderSetupScreen(ModalScreen[Path | None]):
     """The guided setup pushed as a bounded inline modal over the chat.
 
     Dismisses with the saved models.yaml path, or ``None`` when the user
-    quits (two ctrl+c presses) or backs out after an error: in both
-    cases the chat session, the conversation and the existing
-    configuration stay untouched. ctrl+c is routed here by the host
-    chat app, which keeps its own exit-window contract for the other
-    modal screens; the API key input is masked and its value lives only
-    in the flow's in-memory draft until it is written into models.yaml.
+    cancels from the first step. Esc and ctrl+c share the same back action.
     """
 
     SCOPED_CSS = False
@@ -116,8 +111,7 @@ class ProviderSetupScreen(ModalScreen[Path | None]):
     )
 
     BINDINGS = [
-        Binding("ctrl+c", "quit_setup", "Cancel", show=True, priority=True),
-        Binding("escape", "wizard_back", "Back", show=True),
+        Binding("escape", "wizard_back", "Back or cancel", show=True),
     ]
 
     def __init__(
@@ -143,16 +137,5 @@ class ProviderSetupScreen(ModalScreen[Path | None]):
         self._flow.add_class("inline-card")
         yield self._flow
 
-    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        if action == "wizard_back":
-            return self._flow.can_go_back
-        return super().check_action(action, parameters)
-
     def action_wizard_back(self) -> None:
-        self._flow.go_back()
-
-    def action_quit_setup(self) -> None:
-        self._flow.action_quit_setup()
-
-    def handle_setup_ctrl_c(self) -> None:
-        self._flow.action_quit_setup()
+        self._flow.go_back_or_cancel()

@@ -693,6 +693,13 @@ def test_resume_browses_every_workspace_page_and_filters_older_sessions(
             app._input.text = "/resume"
             await pilot.press("enter")
             await wait_until(lambda: bool(screen_query(app, "#session-picker-options")), pilot)
+            await pilot.press("ctrl+c")
+            await wait_until(lambda: len(app.screen_stack) == 1, pilot)
+            assert app._input.has_focus and not app._exit_window_open
+
+            app._input.text = "/resume"
+            await pilot.press("enter")
+            await wait_until(lambda: bool(screen_query(app, "#session-picker-options")), pilot)
             app.session.script = ["wait"]
             app.submit_message("turn started while browsing")
             await wait_until(lambda: app.turn_running, pilot)
