@@ -490,9 +490,10 @@ class GoalRunner:
                     machine.staged_files, tuple(event.files)
                 )
                 machine.stage_worker_result(preview, merged_files)
+            yield GoalWorkerEvent(machine.current_round, event)
+            if isinstance(event, TurnFinished):
                 if self._persist_turn is not None:
                     self._persist_turn(prompt, event)
-            yield GoalWorkerEvent(machine.current_round, event)
             if isinstance(event, (TurnFinished, TurnFailed, TurnCancelled)):
                 terminal = event
                 terminal_seen = True

@@ -297,6 +297,7 @@ class AgentTuiApp(App[None]):
             initial_history=tuple(initial_history),
             reviewer_session_factory=reviewer_factory,
             call_from_thread=self._call_from_thread_safe,
+            transcript=self._turn_tail if persistence is not None else None,
         )
         self._plan = PlanModeHost(self)
         self._writer.on_card = self._plan.before_card
@@ -423,7 +424,7 @@ class AgentTuiApp(App[None]):
         self.set_interval(2, self._check_branch)
         self._print_banner()
         if self._initial_turns:
-            self._writer.replay_session(
+            self._session_commands.replay(
                 self._session_commands.current_session_id() or "",
                 self._initial_turns,
                 total_turns=self._total_turns,

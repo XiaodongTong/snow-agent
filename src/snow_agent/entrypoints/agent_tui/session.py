@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Callable, Coroutine
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from ...core.agent_background import (
     BackgroundCommandInfo,
@@ -58,6 +59,10 @@ from ...core.agent_plan import AUTO, PLAN, mode_of
 from ...core.agent_usage import ContextUsageSnapshot
 from ...core.errors import SnowError
 from ...core.logutil import log_event
+
+if TYPE_CHECKING:
+    from ...core.agent_session_store import SessionStore
+    from .turn_tail import TurnTail
 
 
 class TurnPresentation(Protocol):
@@ -127,6 +132,7 @@ class ChatSession:
         initial_history: tuple[Any, ...] = (),
         reviewer_session_factory: Callable[[Any, Any], Any] | None = None,
         call_from_thread: Callable[..., Any] | None = None,
+        transcript: TurnTail | None = None,
     ) -> None:
         self.entry = entry
         self.thinking = _resolved_thinking(entry, thinking)
@@ -145,6 +151,7 @@ class ChatSession:
         )
         self._bind_inbox()
         self._presentation = presentation
+        self._transcript = transcript
         self._start_worker = start_worker
         self._defer = defer
         self._changed = changed
@@ -506,13 +513,16 @@ class ChatSession:
 
     async def _present_goal_event(self, event: GoalEvent) -> None:
         if isinstance(event, GoalStarted):
+            self._begin_transcript()
             self._goal_hook("goal_started", event.snapshot)
         elif isinstance(event, GoalRoundStarted):
+            self._begin_transcript(new_worker=True)
             self.goal_check_progress = None
             self.streaming_text = False
             self._goal_hook("goal_round_started", event.round_no, event.max_rounds, event.steering)
             self._changed()
         elif isinstance(event, GoalWorkerEvent):
+            self._begin_transcript(new_worker=True)
             await self._present(event.event, self.entry.id)
         elif isinstance(event, GoalCheckStarted):
             self.goal_check_progress = (event.index, event.total)
@@ -842,6 +852,7 @@ class ChatSession:
         ticket = self._active = object()
         self.streaming_text = False
         self.clear_outcome()
+        self._begin_transcript()
         self._presentation.begin_turn(item.text)
         self._changed()
         self._start_worker(self._run_turn(ticket, item.text, item.model_text()))
@@ -855,6 +866,7 @@ class ChatSession:
         model = self.entry.id
         mgr = self.background_manager
         notif_text = format_background_notification(notif)
+        self._begin_transcript()
         show_bg = getattr(self._presentation, "show_background_completed", None)
         if callable(show_bg):
             show_bg(notif)
@@ -898,9 +910,9 @@ class ChatSession:
                 ):
                     if self._active is not ticket:
                         return
+                    await self._present(event, model)
                     if isinstance(event, TurnFinished):
                         self._persist_finished_turn(notif_text, event)
-                    await self._present(event, model)
             except Exception:  # noqa: BLE001 - the TUI must survive a broken turn
                 if not claimed:
                     _requeue_unclaimed()
@@ -947,11 +959,9 @@ class ChatSession:
                 async for event in self.session.run_turn(model_text or text, api_key):
                     if self._active is not ticket:
                         return
-                    if isinstance(event, TurnFinished):
-                        # Persist the finished turn before presenting it; a
-                        # failed save surfaces as an error line, never silent.
-                        self._persist_finished_turn(text, event)
                     await self._present(event, model)
+                    if isinstance(event, TurnFinished):
+                        self._persist_finished_turn(text, event)
             except Exception:  # noqa: BLE001 - the TUI must survive a broken turn
                 if self._active is ticket:
                     await self._present(
@@ -967,20 +977,38 @@ class ChatSession:
             if self._active is ticket:
                 self._finish(ticket)
 
+    def _begin_transcript(self, *, new_worker: bool = False) -> None:
+        if self._transcript is not None:
+            self._transcript.begin_capture(new_worker=new_worker)
+
     def _persist_finished_turn(self, text: str, event: TurnFinished) -> None:
         """Commit one finished turn to the session store (never silently)."""
         persistence = self._persistence
         if persistence is None:
             return
+        capture = None
+        if self._transcript is not None:
+            if self._goal_runner is None:
+                capture = self._transcript.end_capture()
+            else:
+                # The check and review rows that follow belong to this Worker.
+                capture = self._transcript.active_capture
         try:
-            persistence.commit_finished_turn(
+            stored = persistence.commit_finished_turn(
                 self.session,
                 user_text=text,
                 reply=event.reply,
                 files=event.files,
                 entry=self.entry,
                 thinking=self.thinking,
+                transcript=capture.render() if capture is not None else None,
             )
+            if capture is not None:
+                store = persistence.store
+                session_id, turn_no = stored["session_id"], stored["turn_no"]
+                capture.save = lambda rendered: self._update_turn_transcript(
+                    store, session_id, turn_no, rendered
+                )
         except SnowError as err:
             self._post_error_line(
                 f"session persist failed [{err.code}]: {err.message}", err
@@ -990,6 +1018,14 @@ class ChatSession:
                 "session persist failed: the finished turn could not be saved.",
                 None,
             )
+
+    def _update_turn_transcript(
+        self, store: SessionStore, session_id: str, turn_no: int, rendered: str
+    ) -> None:
+        try:
+            store.update_turn_transcript(session_id, turn_no, rendered)
+        except (OSError, SnowError, sqlite3.Error):
+            self._post_error_line("session persist failed: chat view could not be saved.", None)
 
     def _post_error_line(self, text: str, err: SnowError | None) -> None:
         """Post an error line through the presentation when it supports it."""
@@ -1075,6 +1111,8 @@ class ChatSession:
         try:
             self._presentation.finish_turn()
         finally:
+            if self._transcript is not None:
+                self._transcript.end_capture(sync=True)
             self._active = None
             self._settled = ticket
             self.stopping = False

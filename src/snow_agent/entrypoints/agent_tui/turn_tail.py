@@ -21,6 +21,7 @@ its rows.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from rich.text import Text
@@ -108,6 +109,21 @@ class _Text:
         self.expanded = expanded
 
 
+class TurnTranscript:
+    """Rendered text and any rows of this turn that still live on the page."""
+
+    def __init__(self, width: Callable[[], int]) -> None:
+        self.chunks: list[str | _Text | ThinkingRow] = []
+        self.save: Callable[[str], None] | None = None
+        self._width = width
+
+    def render(self) -> str:
+        width = self._width()
+        return "".join(
+            chunk if isinstance(chunk, str) else chunk.commit(width) for chunk in self.chunks
+        )
+
+
 class TurnTail(Static):
     """The newest blocks of the conversation that are still on the page."""
 
@@ -142,13 +158,46 @@ class TurnTail(Static):
         # deletes lines that have already left the page.
         self._defer_overflow = False
         self._deferred_overflow: list[Any] = []
+        self._capture: TurnTranscript | None = None
+        self._captured_rows: dict[_Text | ThinkingRow, tuple[TurnTranscript, int]] = {}
         self.display = False
 
     def attach(self, writer: Any) -> None:
         self._writer = writer
 
+    @property
+    def active_capture(self) -> TurnTranscript | None:
+        return self._capture
+
+    def begin_capture(self, *, new_worker: bool = False) -> None:
+        if new_worker and self._capture is not None and self._capture.save is not None:
+            self.end_capture(sync=True)
+        if self._capture is None:
+            self._capture = TurnTranscript(self._width)
+
+    def end_capture(self, *, sync: bool = False) -> TurnTranscript | None:
+        capture, self._capture = self._capture, None
+        if sync and capture is not None and capture.save is not None:
+            capture.save(capture.render())
+        return capture
+
+    def _record(self, chunk: str | _Text | ThinkingRow) -> None:
+        capture = self._capture
+        if capture is None:
+            return
+        if not isinstance(chunk, str):
+            self._captured_rows[chunk] = (capture, len(capture.chunks))
+        capture.chunks.append(chunk)
+
+    def _settle(self, block: _Text | ThinkingRow, text: str) -> None:
+        captured = self._captured_rows.pop(block, None)
+        if captured is not None:
+            capture, index = captured
+            capture.chunks[index] = text
+
     def emit(self, chunk: str) -> None:
         """Transcript sink: hold the chunk on the page, or pass it through."""
+        self._record(chunk)
         if not self._holding():
             self._printer(chunk)
             return
@@ -188,11 +237,14 @@ class TurnTail(Static):
         """Start or settle a tool / verification row in place on the live page."""
         if not self._holding():
             if phase != "start":
-                self._printer(opened if self._detail() else closed)
+                chunk = opened if self._detail() else closed
+                self._record(chunk)
+                self._printer(chunk)
             return
         if phase == "start":
             row = _Text(closed, opened, call_id=call_id or None)
             row.expanded = self._detail()
+            self._record(row)
             self._keep(row)
             return
         if call_id:
@@ -205,14 +257,22 @@ class TurnTail(Static):
                     return
         row = _Text(closed, opened)
         row.expanded = self._detail()
+        self._record(row)
         self._keep(row)
 
     def apply_detail(self) -> None:
         """Show the thinking and tool rows on the page in the shape the switch asks for."""
         detail, width = self._detail(), self._width()
+        changed = {
+            self._captured_rows[block][0] for block in self._blocks
+            if block in self._captured_rows and block.expanded != detail
+        }
         for block in self._blocks:
             block.set_expanded(detail, width)
         self._changed()
+        for capture in changed:
+            if capture.save is not None:
+                capture.save(capture.render())
 
     def fit(self) -> None:
         """Lay the live rows out, then give the page the room they left."""
@@ -261,9 +321,12 @@ class TurnTail(Static):
         when any of it is still on screen.
         """
         if whole_blocks > 0:
+            for block in self._blocks[:whole_blocks]:
+                self._settle(block, block.commit(self._width_used))
             del self._blocks[:whole_blocks]
         if omit_lines > 0 and self._blocks:
             block = self._blocks[0]
+            self._settle(block, block.commit(self._width_used))
             omit = getattr(block, "omit_leading_lines", None)
             empty = bool(omit(omit_lines)) if callable(omit) else False
             if empty:
@@ -278,7 +341,7 @@ class TurnTail(Static):
         self._defer_overflow = False
         if not blocks or not self._holding():
             return
-        self._printer("".join(block.commit(self._width()) for block in blocks))
+        self._print_committed(blocks, self._width())
 
     def trim(self, *, width: int | None = None) -> None:
         """Move the oldest blocks into the scrollback once the page is full."""
@@ -343,8 +406,16 @@ class TurnTail(Static):
             self._open = None
         self._rebuild(width=width)
         self._relayout()
-        self._printer("".join(block.commit(width) for block in blocks))
+        self._print_committed(blocks, width)
         self._sync_timer()
+
+    def _print_committed(self, blocks: list[Any], width: int) -> None:
+        chunks = []
+        for block in blocks:
+            chunk = block.commit(width)
+            self._settle(block, chunk)
+            chunks.append(chunk)
+        self._printer("".join(chunks))
 
     def _rebuild(self, *, width: int | None = None) -> None:
         """Rebuild the page from the blocks; Textual measures the content at once."""
@@ -422,6 +493,7 @@ class TurnTail(Static):
                 self._open.lead = bool(
                     writer is not None and writer.thinking_lead_blank()
                 )
+                self._record(self._open)
                 self._blocks.append(self._open)
         return self._open
 
@@ -429,6 +501,7 @@ class TurnTail(Static):
         row, self._open = self._open, None
         if row is not None and row in self._blocks:
             self._blocks.remove(row)
+            self._settle(row, "")
             self._changed()
 
     def _holding(self) -> bool:

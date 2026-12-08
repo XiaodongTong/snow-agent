@@ -57,6 +57,14 @@ CREATE TABLE IF NOT EXISTS session_turns (
 );
 CREATE INDEX IF NOT EXISTS idx_session_turns_session
     ON session_turns(session_id, turn_no);
+CREATE TABLE IF NOT EXISTS session_turn_transcripts (
+    session_id TEXT NOT NULL,
+    turn_no INTEGER NOT NULL,
+    rendered TEXT NOT NULL,
+    PRIMARY KEY(session_id, turn_no),
+    FOREIGN KEY(session_id, turn_no)
+        REFERENCES session_turns(session_id, turn_no) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS session_messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL

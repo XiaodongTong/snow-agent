@@ -7,8 +7,10 @@ The chat app routes these commands here and owns nothing about them.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 
+from ...core.agent_session_store import ReplayTurn
 from ...core.agent_sessions import OpenedSession
 from ...core.errors import SnowError
 from .background_ui import post_orphaned_bg_note
@@ -101,7 +103,7 @@ class SessionCommands:
     def _replay_session(self, opened: OpenedSession) -> None:
         self._app._chat.load_resumed_session(opened.entry, opened.thinking, opened.messages)
         self._app._input.reset_recall()
-        self._app._writer.replay_session(
+        self.replay(
             opened.session_id,
             opened.turns,
             total_turns=opened.total_turns,
@@ -111,6 +113,20 @@ class SessionCommands:
             self._app._writer.post_line(note, "note")
         post_orphaned_bg_note(self._app.session, self._app._writer)
         self._app._update_status_model()
+
+    def replay(
+        self, session_id: str, turns: Iterable[ReplayTurn], *, total_turns: int, model_id: str
+    ) -> None:
+        """Move the previous page to scrollback, then append the saved transcript."""
+        app = self._app
+        app._turn_tail.flush()
+        writer = app._writer
+        holding = writer.visual_thinking
+        writer.visual_thinking = False
+        try:
+            writer.replay_session(session_id, turns, total_turns=total_turns, model_id=model_id)
+        finally:
+            writer.visual_thinking = holding
 
     def models_config(self) -> Any:
         from ...core.agent_models import ModelsConfig

@@ -17,9 +17,9 @@ from typing import Any
 import yaml
 
 from .agent_models import (
+    _CONTROL_RE,
     ModelsConfig,
     ThinkingChoice,
-    _CONTROL_RE,
     _atomic_write_yaml,
     _invalid,
     _locked_yaml,
@@ -35,6 +35,7 @@ from .agent_session_codec import (
 )
 from .agent_session_store import (
     LoadedSession,
+    ReplayTurn,
     SessionLock,
     SessionRecord,
     SessionStore,
@@ -178,7 +179,7 @@ class OpenedSession:
     persisted: bool
     resumed: bool
     messages: tuple[NeutralMessage, ...]
-    turns: tuple[TurnRecord, ...]
+    turns: tuple[ReplayTurn, ...]
     total_turns: int
     model_fallback_from: str | None = None
     notes: tuple[str, ...] = field(default=())
@@ -410,13 +411,11 @@ def open_or_resume_session(
 
     lock: SessionLock | None = None
     loaded: LoadedSession | None = None
-    turns: tuple[TurnRecord, ...] = ()
     if meta is not None:
         lock = SessionLock(session_id, base_dir=effective_store.base_dir)
         try:
             lock.acquire(mode=mode)
-            loaded = effective_store.load_session(session_id)
-            turns = effective_store.show_session(session_id)["turns"]
+            loaded = effective_store.load_session(session_id, include_turns=mode == "chat")
         except BaseException:
             lock.release()
             raise
@@ -448,7 +447,7 @@ def open_or_resume_session(
         persisted=meta is not None,
         resumed=meta is not None,
         messages=loaded.messages if loaded is not None else (),
-        turns=turns,
+        turns=loaded.turns if loaded is not None else (),
         total_turns=loaded.turn_count if loaded is not None else 0,
         model_fallback_from=fallback,
         notes=notes,
@@ -502,6 +501,7 @@ class SessionPersistenceController:
         files: Any = (),
         entry: Any | None = None,
         thinking: ThinkingChoice | None = None,
+        transcript: str | None = None,
     ) -> dict[str, Any]:
         """Persist one finished turn's delta; only complete turns call this.
 
@@ -545,6 +545,7 @@ class SessionPersistenceController:
             reply=reply,
             files=files_payload,
             delta_messages=delta,
+            transcript=transcript,
         )
         self.persisted = True
         if history is not None:
@@ -609,8 +610,7 @@ class SessionPersistenceController:
 
     def _reopened_view(self) -> OpenedSession:
         """A fresh read of the session this controller already holds."""
-        loaded = self.store.load_session(self.session_id)
-        turns = self.store.show_session(self.session_id)["turns"]
+        loaded = self.store.load_session(self.session_id, include_turns=self.mode == "chat")
         return OpenedSession(
             store=self.store,
             controller=self,
@@ -621,7 +621,7 @@ class SessionPersistenceController:
             persisted=True,
             resumed=True,
             messages=loaded.messages,
-            turns=turns,
+            turns=loaded.turns,
             total_turns=loaded.turn_count,
             model_fallback_from=None,
             notes=(),
