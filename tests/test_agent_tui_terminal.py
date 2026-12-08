@@ -397,14 +397,18 @@ def test_inline_resize_math_trims_trailing_spaces_and_avoids_csi_2j() -> None:
 
     # Clear only the reflowed live region. A missing cursor report moves up
     # by rows_above; it does not climb the whole terminal and wipe the banner.
-    seq_with_cur = erase_live_region_sequence(cur_y=12, rows_above=2, region_rows=4)
+    seq_with_cur = erase_live_region_sequence(
+        cur_y=12, rows_above=2, region_rows=4, viewport_rows=20
+    )
     assert "\x1b[2J" not in seq_with_cur
     assert "\x1b[H" not in seq_with_cur
     assert seq_with_cur.count("\x1b[2K") == 4
     assert "\x1b[2A" in seq_with_cur
     assert "\n" not in seq_with_cur
 
-    seq_fallback = erase_live_region_sequence(cur_y=None, rows_above=1, region_rows=3)
+    seq_fallback = erase_live_region_sequence(
+        cur_y=None, rows_above=1, region_rows=3, viewport_rows=20
+    )
     assert "\x1b[2J" not in seq_fallback
     assert "\x1b[H" not in seq_fallback
     assert seq_fallback.count("\x1b[2K") == 3
@@ -412,7 +416,9 @@ def test_inline_resize_math_trims_trailing_spaces_and_avoids_csi_2j() -> None:
     assert "\n" not in seq_fallback
 
     # Narrowing can report the cursor two rows high. Climb those rows and no further.
-    slop_seq = erase_live_region_sequence(cur_y=26, rows_above=21, region_rows=26, slop=2)
+    slop_seq = erase_live_region_sequence(
+        cur_y=26, rows_above=21, region_rows=26, viewport_rows=32, slop=2
+    )
     assert "\x1b[2J" not in slop_seq
     assert "\x1b[H" not in slop_seq
     assert "\n" not in slop_seq
@@ -420,12 +426,27 @@ def test_inline_resize_math_trims_trailing_spaces_and_avoids_csi_2j() -> None:
     assert "\x1b[23A" in slop_seq
     # A region that already runs off the top of the screen is not cleared from
     # row 0 across the whole viewport just because a slop was requested.
-    overflow = erase_live_region_sequence(cur_y=15, rows_above=20, region_rows=23, slop=2)
-    assert overflow == erase_live_region_sequence(cur_y=15, rows_above=20, region_rows=23)
+    overflow = erase_live_region_sequence(
+        cur_y=15, rows_above=20, region_rows=23, viewport_rows=16, slop=2
+    )
+    assert overflow == erase_live_region_sequence(
+        cur_y=15, rows_above=20, region_rows=23, viewport_rows=16
+    )
     # Slop stops at row 0; it does not invent rows above the screen.
-    near_top = erase_live_region_sequence(cur_y=22, rows_above=21, region_rows=26, slop=2)
+    near_top = erase_live_region_sequence(
+        cur_y=22, rows_above=21, region_rows=26, viewport_rows=32, slop=2
+    )
     assert "\x1b[22A" in near_top
     assert near_top.count("\x1b[2K") == 27
+
+    # Reflow can extend past the bottom even when transcript rows sit above
+    # the live region. The return motion must land at the same start row.
+    clipped = erase_live_region_sequence(
+        cur_y=26, rows_above=13, region_rows=18, viewport_rows=28
+    )
+    assert clipped.startswith("\r\x1b[13A\x1b[2K")
+    assert clipped.count("\x1b[2K") == 15
+    assert clipped.endswith("\x1b[14A\r")
 
 
 def test_scrolled_block_prefix_drops_whole_blocks_and_keeps_a_partial() -> None:

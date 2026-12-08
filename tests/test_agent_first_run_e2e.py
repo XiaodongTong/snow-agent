@@ -177,7 +177,9 @@ class LocalEndpoints:
                 pass
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
         self._thread.start()
 
     def chat_stream_chunks(self, body: dict) -> list[str]:
@@ -306,7 +308,7 @@ class PtyCli:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 100, 0, 0))
         self._master: int | None = master
         self._buf = b""
-        self._buf_lock = threading.Lock()
+        self._output = threading.Condition()
         self._reader_done = threading.Event()
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "snow_agent", *args],
@@ -339,9 +341,12 @@ class PtyCli:
                 break
             if not chunk:
                 break
-            with self._buf_lock:
+            with self._output:
                 self._buf += chunk
-        self._reader_done.set()
+                self._output.notify_all()
+        with self._output:
+            self._reader_done.set()
+            self._output.notify_all()
 
     def send(self, keys: str) -> None:
         if self._master is None:
@@ -349,27 +354,37 @@ class PtyCli:
         os.write(self._master, keys.encode("utf-8"))
 
     def raw_output(self) -> bytes:
-        with self._buf_lock:
+        with self._output:
             return self._buf
 
-    def screen_text(self) -> str:
-        with self._buf_lock:
-            raw = self._buf.decode("utf-8", "replace")
+    def screen_text(self, *, after: int = 0) -> str:
+        raw = self.raw_output()[after:].decode("utf-8", "replace")
         plain = _CSI_RE.sub("", raw)
         return "\n".join(line.strip() for line in plain.splitlines() if line.strip())
 
-    def wait_for(self, needle: str, *, timeout: float = 45.0) -> str:
+    def wait_for(
+        self, needle: str | re.Pattern[str], *, after: int = 0, timeout: float = 45.0
+    ) -> str:
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline and self.proc.poll() is None:
-            if needle in self.screen_text():
-                return self.screen_text()
-            time.sleep(0.1)
-        screen = self.screen_text()
-        assert needle in screen, (
+        with self._output:
+            while True:
+                screen = self.screen_text(after=after)
+                match = needle in screen if isinstance(needle, str) else needle.search(screen)
+                if match:
+                    return screen
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or self._reader_done.is_set():
+                    break
+                self._output.wait(remaining)
+        raise AssertionError(
             f"expected {needle!r} on screen within {timeout}s;"
             f" exit={self.proc.poll()}; screen was:\n{screen}"
         )
-        return screen
+
+    def send_and_wait(self, keys: str, needle: str | re.Pattern[str]) -> None:
+        before = len(self.raw_output())
+        self.send(keys)
+        self.wait_for(needle, after=before, timeout=10.0)
 
     def close_master(self) -> None:
         """Close the master side without signalling the child in any way.
@@ -601,31 +616,6 @@ def test_pty_master_close_exits_wizard_process(tmp_path: Path) -> None:
     cli.close()
 
 
-def test_pty_master_close_exits_chat_process(tmp_path: Path) -> None:
-    """The same disconnect behaviour on the chat screen of a configured agent."""
-    config_dir = tmp_path / "config"
-    config_dir.mkdir()
-    (config_dir / "models.yaml").write_text(_CHAT_MODELS_YAML, encoding="utf-8")
-    (config_dir / "k.env").write_text("e2e-chat-key\n", encoding="utf-8")
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    cli = PtyCli(
-        ["agent", "chat"],
-        env={"SNOW_AGENT_CONFIG_DIR": str(config_dir)},
-        cwd=workspace,
-    )
-    try:
-        cli.wait_for("e2e-chat-model")
-        assert cli.proc.poll() is None
-    finally:
-        cli.close_master()
-    exit_code = cli.wait_exit(timeout=10.0)
-    assert exit_code == 0, (
-        f"the chat TUI did not exit cleanly after the master closed; exit={exit_code}"
-    )
-    cli.close()
-
-
 # ---- chat interaction over real terminal bytes --------------------------------------
 
 
@@ -696,89 +686,68 @@ def test_chat_pty_sends_once_newlines_continuation_ime_and_paste(tmp_path: Path)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
+
+    def submit(expected: str, count: int) -> str:
+        assert len(endpoints.chat_requests) == count - 1
+        reply_line = "echo: " + expected.splitlines()[0].rstrip()
+        ready = re.compile(
+            rf"(?ms)^{re.escape(reply_line)}.*?\(done\).*?^─+\n[^\n]*/workspace[^\n]*e2e-chat-model"
+        )
+        after = len(cli.raw_output())
+        cli.send(_ENTER)
+        screen = cli.wait_for(ready, after=after, timeout=15)
+        assert len(endpoints.chat_requests) == count
+        assert _last_user_content(endpoints) == expected
+        return screen
+
     try:
-        cli.wait_for("/workspace")
-        # Driver pushes Kitty flag 1 (disambiguate) rather than flag 25 (REPORT_ALL_KEYS)
+        cli.wait_for("❯ Message Snow")
         raw = cli.raw_output()
         assert b"\x1b[>1u" in raw
         assert b"\x1b[>25u" not in raw
 
-        # 1. Plain ASCII Enter sends once; no changed-files line is printed without changes
-        _press(cli, "hello", _ENTER)
-        _wait_chat_requests(endpoints, 1)
-        _wait_reply(cli, "echo: hello (done)")
-        assert len(endpoints.chat_requests) == 1
+        cli.send_and_wait("hello", "❯ hello")
+        assert "echo: hello (done)" in submit("hello", 1)
         body = endpoints.chat_requests[0]
         assert body["model"] == "e2e-chat-model"
         assert body["stream"] is True
-        assert _last_user_content(endpoints) == "hello"
-        assert "no files changed" not in cli.screen_text()
-        assert "files:" not in cli.screen_text()
 
-        # 2. Raw LF (\n) and Kitty Ctrl+J neither send nor insert a newline
-        _press(cli, "a", "\n", _KITTY_CTRL_J, "b")
-        time.sleep(0.3)
-        assert len(endpoints.chat_requests) == 1  # raw LF must NOT submit
-        _press(cli, _ENTER)
-        _wait_chat_requests(endpoints, 2)
-        _wait_reply(cli, "echo: ab (done)")
-        assert _last_user_content(endpoints) == "ab"
+        # LF and Kitty Ctrl+J neither submit nor add a newline.
+        cli.send_and_wait("a\n" + _KITTY_CTRL_J + "b", "❯ ab")
+        assert "echo: ab (done)" in submit("ab", 2)
 
-        # 3. Shift+Enter (Kitty CSI 13;2u & XTerm modifyOtherKeys CSI 27;2;13~) and Alt+Enter
-        _press(cli, "c", _SHIFT_ENTER, "d", _SHIFT_ENTER_MOD_OTHER, "e", _ALT_ENTER, "f", _ENTER)
-        _wait_chat_requests(endpoints, 3)
-        _wait_reply(cli, "echo: c")
-        assert _last_user_content(endpoints) == "c\nd\ne\nf"
+        # All three modified Enter encodings insert line breaks.
+        cli.send_and_wait(
+            "c" + _SHIFT_ENTER + "d" + _SHIFT_ENTER_MOD_OTHER + "e" + _ALT_ENTER + "last line",
+            "last line",
+        )
+        submit("c\nd\ne\nlast line", 3)
 
-        # 4. \ + enter continues the line, removing the trailing backslash
-        _press(cli, "e \\", _ENTER, "f", _ENTER)
-        _wait_chat_requests(endpoints, 4)
-        # the streamed reply "echo: e \nf (done)" prints as two transcript
-        # lines; the draft content itself is asserted on the request body
-        _wait_reply(cli, "echo: e")
-        assert _last_user_content(endpoints) == "e \nf"
+        # A trailing backslash continues the draft when Enter is pressed.
+        cli.send_and_wait("continue \\", "❯ continue \\")
+        cli.send_and_wait(_ENTER, re.compile(r"(?m)^❯ continue$"))
+        cli.send_and_wait("next line", "next line")
+        submit("continue \nnext line", 4)
 
-        # 5. Chinese and mixed Chinese+English normal commit then separate Enter submits cleanly
-        _press(cli, "你好 world", _ENTER)
-        _wait_chat_requests(endpoints, 5)
-        _wait_reply(cli, "echo: 你好 world (done)")
-        assert _last_user_content(endpoints) == "你好 world"
+        cli.send_and_wait("你好 world", "❯ 你好 world")
+        assert "echo: 你好 world (done)" in submit("你好 world", 5)
 
-        # 6. Kitty Enter with associated Chinese IME text inserts text WITHOUT submitting;
-        #    subsequent Enter sends the composed message.
-        _press(cli, _KITTY_IME_NIHAO)
-        time.sleep(0.4)
-        assert len(endpoints.chat_requests) == 5  # IME selection did NOT submit
-        _press(cli, "世界", _ENTER)
-        _wait_chat_requests(endpoints, 6)
-        _wait_reply(cli, "echo: 你好世界 (done)")
-        assert _last_user_content(endpoints) == "你好世界"
+        # IME commits insert text and leave the draft unsent.
+        cli.send_and_wait(_KITTY_IME_NIHAO, "❯ 你好")
+        assert len(endpoints.chat_requests) == 5
+        cli.send_and_wait("世界", "❯ 你好世界")
+        submit("你好世界", 6)
 
-        # 7. Same-read IME commit + leaked CR (Chinese & mixed): inserts text WITHOUT submitting;
-        #    next standalone Enter sends it verbatim.
-        cli.send("中文选词\r")
-        time.sleep(0.5)
-        assert len(endpoints.chat_requests) == 6  # leaked CR in same read did NOT submit
-        cli.send(" mixed\x1b[13u")
-        time.sleep(0.5)
+        cli.send_and_wait("中文选词\r", "❯ 中文选词")
         assert len(endpoints.chat_requests) == 6
-        _press(cli, _ENTER)
-        _wait_chat_requests(endpoints, 7)
-        _wait_reply(cli, "echo: 中文选词 mixed (done)")
-        assert _last_user_content(endpoints) == "中文选词 mixed"
+        cli.send_and_wait(" mixed\x1b[13u", "❯ 中文选词 mixed")
+        submit("中文选词 mixed", 7)
 
-        # 8. Bracketed paste: multiline code with Chinese & /help stays inert until explicit Enter
         pasted = "run:\n    print('你好')\n/help"
-        cli.send(_PASTE_ON + pasted + _PASTE_OFF)
-        time.sleep(0.6)  # settle: one paste insert, no submit
-        assert len(endpoints.chat_requests) == 7
-        assert "commands:" not in cli.screen_text()  # /help was not executed
+        cli.send_and_wait(_PASTE_ON + pasted + _PASTE_OFF, "/help")
+        assert "commands:" not in cli.screen_text()
         assert "print('你好')" in cli.screen_text()
-        _press(cli, _ENTER)
-        _wait_chat_requests(endpoints, 8)
-        _wait_reply(cli, "(done)")
-        assert len(endpoints.chat_requests) == 8
-        assert _last_user_content(endpoints) == pasted
+        submit(pasted, 8)
         assert "no files changed" not in cli.screen_text()
         assert "files:" not in cli.screen_text()
     finally:

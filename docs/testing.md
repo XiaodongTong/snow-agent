@@ -2,9 +2,11 @@
 
 ## 命令入口与按改动选测
 
-`pyproject.toml` 注册了两个进程级标记：`e2e`（全部真实进程端到端测试）与 `e2e_delegation`（真实 daemon/worker 委派闭环与恢复矩阵）。默认 `addopts` 排除 `e2e_delegation`，使默认 `pytest` 保持分钟级反馈；需要覆盖委派运行时时单独跑 `pytest -m e2e_delegation`，只跑其中某个文件则加 `-m ""` 指定该文件。
+本地和 CI 统一从仓库根目录运行 `python script/run_tests.py`。脚本原样转发 pytest 参数，从启动到收集、执行和清理共用 5 分钟预算。到 295 秒仍在运行时，脚本中断 pytest 进程组，最多给 4 秒清理，然后强制停止并返回退出码 `124`。CI 的测试步骤另设 5 分钟截止时间。
 
-跑什么由本次 diff 决定：先判断改动影响到哪些模块，只跑这些模块对应的测试文件或用例。改哪个模块就跑哪个模块的测试；只改测试文件时跑该文件自身；只改文档或 Skill 文本时默认不跑测试，有用例断言该文件内容时跑那些用例。提交和发版本身不是跑全量的理由：分支 push 的 CI 会对该提交跑默认 `pytest` 兜底（`s-tag` 推送的 tag 与分支指向同一提交）。
+开发依赖通过 `python -m pip install -e '.[dev]'` 安装。pytest 通过 `pytest-xdist` 按逻辑 CPU 数分配进程，最多 8 个。可用 `-n 0` 调试单个用例。默认套件覆盖单元测试、组件测试与非委派的进程级回归。`-m e2e` 选择全部真实进程回归，`-m e2e_delegation` 选择真实 daemon/worker 委派矩阵，`-m ""` 清除默认过滤，适合指定委派用例或合并选择不同标记的文件。
+
+按本次 diff 选择对应模块的文件或用例，将所需选择合并到一次调用，避免定向测试与默认套件重复。只改测试文件时跑该文件自身。只改文档或 Skill 文本时跑断言其内容的用例。影响面收窄不到具体文件时跑默认套件。分支 push 的 CI 跑默认套件（`s-tag` 推送的 tag 与分支指向同一提交）。下表中的参数均追加到 `python script/run_tests.py` 后。
 
 | 改动范围 | 必跑命令 |
 | --- | --- |
@@ -14,20 +16,21 @@
 | 内置 Agent Goal 闭环（`core/agent_goal*`、`cli/agent_goal.py`、`agent_tui/goal_commands.py` 及 `session.py` 与转录层的 Goal 接入（`transcript_goal.py`、`transcript.py`）） | `tests/test_agent_goal*.py`、`tests/test_agent_tui_transcript.py` 与 `tests/test_agent_interrupt_e2e.py` 的 Goal 用例 |
 | 内置 Agent Plan 模式与提问 / 方案卡片（`core/agent_plan.py`、`agent_tui/plan_mode.py` 及工具集、`agent_loop.py` / `session.py` / 转录层 `transcript*.py` 的模式接入） | `tests/test_agent_plan.py`、`tests/test_agent_tui_plan_mode.py` 与 `tests/test_agent_chat_inline_e2e.py::test_inline_plan_mode_question_card_and_back_to_auto` |
 | 跨设备配对 / HTTP RPC 转发 | `tests/test_pairing*.py` 与 `tests/test_transport_rpc.py` |
-| 单一外部 Agent Adapter（如 `zcode`） | 该 Adapter 的单元/组件测试与 `pytest -m "" tests/test_delegation_loop_<agent>.py` |
-| 共享委派运行时（`daemon`、`worker`、`worker_pending`、`delegation`、`task_contract`、`task_git`）或适配器共享进程代码（`adapters/_process.py`） | `pytest -m e2e_delegation` |
-| job 调度内核（`job_scheduler`、`job_runner_core`、`runtime/job_runner`） | `pytest tests/test_job_cli_and_scheduler.py tests/test_job_schedule_filter.py` |
-| 改动被多处共用、影响面收窄不到具体文件（`conftest.py`、共享夹具、`core/util.py`、`core/errors.py`、`cli/app.py`、`cli/parser.py`、`cli/render.py` 等） | 默认 `pytest` |
+| 单一外部 Agent Adapter（如 `zcode`） | `-m ""` 加上该 Adapter 的单元/组件测试和 `tests/test_delegation_loop_<agent>.py` |
+| 共享委派运行时（`daemon`、`worker`、`worker_pending`、`delegation`、`task_contract`、`task_git`）或适配器共享进程代码（`adapters/_process.py`） | `-m e2e_delegation` |
+| job 调度内核（`job_scheduler`、`job_runner_core`、`runtime/job_runner`） | `tests/test_job_cli_and_scheduler.py tests/test_job_schedule_filter.py` |
+| 改动被多处共用、影响面收窄不到具体文件（`conftest.py`、共享夹具、`core/util.py`、`core/errors.py`、`cli/app.py`、`cli/parser.py`、`cli/render.py` 等） | 默认套件 |
 
 ## 源码预算、依赖和产物
 
 - `python3 script/check_source_budget.py` 检查 `src/snow_agent` 下每个维护文件的实际字节数，上限 51,200 字节，等于上限时通过。Python、JavaScript、样式、SQL、协议映射和随包交付的 Skill 都纳入统计。包外的文档、测试与构建目录以及包内 `__pycache__`、`.pytest_cache`、`.ruff_cache` 目录不纳入统计。
-- 默认 `pytest` 执行预算和导入检查。架构测试（`tests/test_source_architecture.py`）检出全包 import 循环（含函数内延迟导入）、Core 与 TUI 内部的循环与逆向依赖、Core 对上层（runtime / entrypoints / cli / adapters）的反向依赖（唯一例外是 `core/services/daemon.py` 驱动 `runtime/daemon.py` 做启动 / 停止 / 状态），校验转录层块家族只依赖输出内核 `transcript_blocks.py`、每条 CLI 命令只属于一个命令族模块的 `HANDLERS` 表且与声明树双向对齐，并在新进程中验证文字和 JSON 帮助的轻量导入以及组件可独立导入。
+- 默认测试套件执行预算和导入检查。架构测试（`tests/test_source_architecture.py`）检出全包 import 循环（含函数内延迟导入）、Core 与 TUI 内部的循环与逆向依赖、Core 对上层（runtime / entrypoints / cli / adapters）的反向依赖（唯一例外是 `core/services/daemon.py` 驱动 `runtime/daemon.py` 做启动 / 停止 / 状态），校验转录层块家族只依赖输出内核 `transcript_blocks.py`、每条 CLI 命令只属于一个命令族模块的 `HANDLERS` 表且与声明树双向对齐，并在新进程中验证文字和 JSON 帮助的轻量导入以及组件可独立导入。
 - PR、push 和 tag 发布运行预算检查。打包后执行 `python script/check_distribution.py dist/*.whl dist/*.tar.gz`，核对维护文件进入两个产物，再用独立虚拟环境验证两个命令入口、TUI 类、Worker 和运行时资源。可用 `python -m build` 生成两种产物。
 
 ## 分层
 
 - **单元测试**：按模块断言内部契约，外部边界（网络、SDK、时间）在注入点替换，全套离线运行。
+- **CLI 和组件测试**：帮助用例从实际帮助导出调用，经真实 CLI 和存储验证入队与查询，用受控的 Daemon 状态和 Adapter 探测结果驱动。Doctor 用固定的探测结果验证诊断聚合，原生 CLI 调用协议由 Adapter 测试验证。需要验证进程、终端或跨设备行为时，由对应的端到端用例覆盖。
 - **TUI 组件测试**中，`test_agent_tui.py` 覆盖草稿编辑、斜杠菜单、Steer/Queue 待发预览与提升、暂停态召回与恢复、退出手势以及启动横幅、命令候选的选择与可见范围和工作区标签。`test_agent_inbox.py` 覆盖 Core 层 `SessionInbox` 的双通道入队校验、安全消费优先级（Steer 先于 Queue）、FIFO drain 幂等、最新召回与提升语义。`test_agent_tui_transcript.py` 以纯单元方式覆盖 `TranscriptWriter`：整行换行结尾的块、块间空行策略（含视觉思考行的分隔判定与相邻段不重复分隔）、轻量 Markdown（左对齐无框标题、无底色语言边框代码块与语法高亮、细线引用块与表格）、长段落（含无空格中文）与围栏代码块按行平滑流式输出、全工具类别紧凑摘要与耗时阈值、失败工具与 Bash 非零/超时默认错误摘要、展开树形详情与字节/行裁剪（含 `Edit`/`Write` 带行号红绿 Diff 预览与 `Bash` stdout/stderr 头尾折叠）、工具进行中原地收敛生命周期、无底色语义调色板（普通提示与成功态分离、零背景 SGR）、`SteerInjected` 块与回滚提示、final-only 隐藏常规成功工具但保留失败工具与错误。`test_agent_tui_conversation.py` 覆盖脚本化轮次的转录顺序（含安全步进点注入的 Steer 时序与收件日志脱敏）、当前页 `TurnTail` 完整保留着色/斜体思考/代码高亮/块间空行且界面零深底色块并与滚动缓冲提交一致、运行中工具原地显示并收敛（含取消收敛且无重复条目）、错误与取消块、视图开关（切换不打印任何内容、仅状态行徽标变化）、ctrl+o 同时切换页面上思考行（展开带左侧细引导线 `  │ `）与工具行（含 Bash 输出与 Edit Diff）的形态并对之后的输出生效、ctrl+t 隐藏成功工具同时保留失败工具、页面保留早先轮次并在满后让出最旧的块（块按打印行数占位，思考行与其余块一致携带块间分隔空行且逐出文本带同一空行；同一次同步爆发与逐块到达两种节奏下每次打印时布局高度与页面持有行数一致，打印 sink 拒绝重复块）、草稿增高或活动行重新出现时页面让位、长流式输出时待发预览和补全菜单仍与输入区相邻、各活跃阶段的 Spinner 和计时、走马灯行保持一行、终端变窄时行折叠并重新让位、页面形状变化后 `App.cursor_position` 停靠在输入行的屏幕偏移、pageup/pagedown/ctrl+end 只移动草稿光标不产生打印、命令说明行与 `/clear` 重打横幅的首个画面。`test_agent_tui_model_picker.py` 覆盖模型/思考模态：列表项不带供应商前缀（保留与 id 及末段不同的 `entry.model` 后缀与按供应商/id 过滤）、思考页只有真实档位并停在当前档位或模型的起始档位、带思考选项的模型一打开就落在起始档位（会话按它构建）、横幅与信息行的 `模型 · 档位` 标签不带供应商、切换模型或仅切换思考强度后重打带新标签的横幅并在其下方打印提示（原对话留在新横幅之前），以及无变更或切换失败时保持原横幅与原模型。成功切换把 `default_model` 与 `default_thinking` 写入该会话的 models.yaml。`test_agent_tui_screen_reset.py` 用记录写入的脚本化驱动覆盖 `/new`、`/clear` 清屏的字节协议：先把页面写入滚动缓冲并从第 1 列查询常驻区首行、后到的重绘上报不遮蔽这次应答、只滚动常驻区上方的行、终端不应答时整屏滚动且不再询问、无头与退出中不写终端。`test_agent_tui_background.py` 覆盖转后台与完成两行的追加式渲染、状态行的 `⏳ N bg` 计数、输入框上方的后台条与 `/bg` 卡片、`/bg list|show|stop` 子命令、一键停止与新会话终止后台进程、Goal 暂停时暂扣后台通知，以及空闲时用户消息与后台通知按到达顺序交替交付。`test_agent_tui_provider_setup.py` 覆盖首跑和聊天内向导。`test_agent_tui_terminal.py` 覆盖解析器、IME 同批事件、内联驱动的 stdout 输出、EOF 退出、30ms `SIGWINCH` 去抖与第 2 列游标查询（替代上游 `\x1b[2J` 回调并保留 Kitty flag 1 与无备用屏）、`inline_resize` 单元格折行/行尾补齐空格（含非默认背景，光标反色保留）/`CSI 2K` 擦除（变窄至多再擦两行，视口之上的整块不打印）/待决期转录缓存、内联驱动即使被要求也不开启鼠标上报、非 TTY 入口。`test_agent_tui_resize.py` 以 headless Pilot 覆盖缩高裁剪 `TurnTail`、增高不重复输出、缩宽草稿折叠、`/mo` 斜杠菜单与轮中待发队列跨越 resize 以及 `/model` / `HelpScreen` / `/bg` 内联弹窗重排与游标定位。无头组件测试的转录断言读取内存中的 `app.transcript_text`（剥除 SGR 后比较），不再经过控件树。共享夹具用 Textual pilot 驱动界面，并注入产生真实 Agent 事件的 fake session、目录与保存协作者。慢流、队列交接和保存测试可以用受控事件或回调驱动。
 - **会话内子 Agent**使用脚本化模型验证 YAML 安装与刷新、坏角色隔离、模型与思考档位、角色工作工具范围（`explore`/`general`/`tools: "*"`/显式子集/存量无效项与超范围过滤/未知工具名校验）、仅根会话暴露和执行 `Subagent`（子会话调用返回 `unknown_tool` 且不启动新会话）、父子历史隔离、同步配对、后台通知回滚重投、会话树并发名额（4）与槽位复用、子会话继承父级 skill 范围并屏蔽内置 `snow`（摘要、名称查找、显式调用与 `Read` 含符号链接，独立项目级/全局 `snow` 与可复用排除规则）。回环 HTTP 与真实 CLI 验证后台结果参与末轮输出、Goal 检查等待交付以及父会话独立持久化。PTY 覆盖 ctrl+c、`/new`、`/resume`、`/exit` 对后台子 Agent 的级联取消，并检查 Bash 进程组回收及旧通知隔离。打包检查在隔离安装中验证两个默认角色可从包资源写入配置目录。
 - **内置 Agent Plan 模式与提问 / 方案卡片**（`tests/test_agent_plan.py`、`tests/test_agent_tui_plan_mode.py`，以及 `tests/test_agent_chat_inline_e2e.py` 中的 Plan 用例）：Core 层以脚本化 adapter 断言 Auto 下是完整工具集且不提供交互工具、Plan 下工具暴露与执行两层只读（越界调用返回 `tool_not_allowed`）、两个交互工具须同时满足 Plan 模式与已绑定宿主、子 Agent 工具集没有交互通道且 Plan 会话派生的子会话只读（`explore` 保留，`general` 与含写或命令工具的角色返回 `subagent_role_not_allowed`）、primer 头部声明当前模式、`set_mode` 对运行中与未知模式的拒绝、提问停驻后同回合继续 / `esc` 取消 / 停止与中断释放停驻请求、参数校验先于出卡片、方案批准后在回合内切到 Auto 并实现 / 只保存到路径 / 留在 Plan 带反馈，以及失败轮回滚后头部按当前模式重建和 `InteractionChannel` 的停驻、取消与无宿主拒绝。TUI 组件层用真实 `AgentTools` 加脚本化 `AgentSession` 驱动真实 App，覆盖 shift+tab 切换与徽标、帮助登记、运行中拒绝切换、Plan 下 `/goal` 被拒、`/new` 回到 Auto、状态行徽标的列宽降级（`plan` 保留、`auto` 不挤占模型名）、提问卡片的逐题切换 / 多选勾选 / 自由输入 / 空输入不确认 / `esc`、提问停驻时页面先写进滚动缓冲与问答摘要、ctrl+c 关闭卡片并停止回合、方案卡片的实现 / 保存 / 继续规划三条路径与各自摘要。PTY e2e 以 `CSI Z` 驱动真实终端字节流下的模式切换、提问卡片、作答续接与切回 Auto，全程保持无备用屏、无鼠标上报、无擦屏的字节契约。
@@ -66,8 +69,8 @@ TUI 用户可见文本(错误码 `error[code]:` 等)必须字面渲染:状态与
 配对与配对后调用(`tests/test_pairing*.py`、`tests/test_transport_rpc.py`)同样走真实链路,只是把"两台设备"压缩到本机:
 
 - `test_pairing_server.py` 在临时端口起真实监听,用真实 HTTP 请求覆盖配对流程与拒绝矩阵(未配对 IP 无信息、凭据错误、IP 变化、解除配对、op 白名单、非本机确认、自定义配对头与 Host 头校验);无非回环 IPv4 的机器自动跳过"其他设备打开链接"用例。
-- `test_transport_rpc.py` 用真实 daemon(`daemon start --port`)+ 回环配对驱动委派闭环,并以丢弃首响应的本地代理验证"同 request id 重试不产生第二个任务";分页对象随 list 全链路透传。
-- `test_pairing_e2e.py` 以两个独立配置目录作为两台设备走 CLI 全链路:监听与地址输出 → `host pair`(从 stderr 取确认链接)→ 浏览器侧确认 → `--host` 委派提交与查询 → 反向未配对拒绝 → daemon 同端口重启免重配 → 解除配对即时生效。fixture teardown 保底停止被调用方 daemon(先 `daemon stop`,再按 pid 文件对进程组 SIGKILL),用例中途失败也不会遗留后台监听进程;`test_ensure_daemon_stopped_kills_running_daemon` 回归该保底行为。任务 IPC socket 受 unix 路径长度限制,双部署配置目录须用 `/tmp` 短路径。
+- `test_transport_rpc.py` 用回环 HTTP 监听、配对凭据和真实任务库验证路由、UTF-8 输入、分页、失败后状态、取消前后的业务错误。首次提交写入后断开连接，验证真实客户端重试返回同一任务 ID。
+- `test_pairing_e2e.py` 以两个独立配置目录模拟两台设备。真实 CLI 覆盖监听与地址输出、浏览器确认、`--host` 提交、Worker 交付 Git 提交、历史与时间字段、反向未配对拒绝、同端口重启免重配和解除配对即时生效。fixture 清理会停止被调用方 Daemon，必要时按 PID 文件终止进程组。任务 IPC socket 使用 `/tmp` 下的短配置路径。
 
 ## 委派任务生命周期回归
 
@@ -79,6 +82,7 @@ TUI 用户可见文本(错误码 `error[code]:` 等)必须字面渲染:状态与
 
 - models.dev 目录、端点模型清单与 OpenAI 协议流式对话端点由本地 HTTP 服务扮演(`LocalEndpoints`),对话端点经可覆盖的 `chat_stream_chunks(body)` 钩子生成流式回复(默认把最后一条用户消息回显为回复,内联聊天契约用例以子类脚本化思考、工具调用与 Markdown 回答),并可注入首 token 延迟,离线、确定性;`SNOW_AGENT_CATALOG_URL` 与带 `api` 的供应商 api_base 都指向该服务。第一方记录不带 `api` 时向导预填随包端点;该断言停在 base URL 步且不提交密钥,因此不会请求该真实地址。
 - `LocalWeb`(`tests/_web_harness.py`)是可脚本化的回环 HTTP 服务器,充当被抓取的网页与搜索 provider:按路径登记路由(状态码、正文、内容类型、响应头、`gzip`),`delay` 推迟响应头以驱动超时与停止,`drip` 在响应头之后逐字节慢发正文(用于总时限与读途中停止),记录每个请求的方法、头与正文;搜索 provider 经其 `endpoint` 实例属性指向该服务器。超时类用例缩短 `web_http` / `web_fetch` 的预算常量,生产默认值不变。
-- `PtyCli` 以伪终端启动 `python -m snow_agent`,剥离代理环境变量,按窗口尺寸渲染,按 ANSI 转义清洗后对累计屏幕文本断言;后台读取线程持续排空 master,防止 TUI 因输出缓冲写满而整体阻塞;`close_master()`/`wait_exit()` 服务于终端断开契约,常规清理仍 SIGKILL 进程组兜底。
-- PTY 按键时序:阶段画面稳定后再发键,键与键分开发送留间隔;一次性突发会在焦点落定前到达而被丢弃。向导列表默认高亮有效项,回车即选中默认高亮项;供应商页焦点在过滤输入框,打字即过滤。
+- `PtyCli` 以伪终端启动 `python -m snow_agent` 并剥离代理环境变量。后台线程排空 master，并在收到输出或 EOF 时唤醒等待方。用例可按输出位置等待本次画面变化。`close_master()` 和 `wait_exit()` 用于终端断开回归，常规清理以 SIGKILL 进程组兜底。
+- tmux 用例为每个测试进程使用独立服务。缩放回归同时验证常驻区重绘与既有转录行保留。常驻区重折行超出视口底边时，按实际清除的行数回到常驻区起点，避免重绘覆盖上方已打印的行。
+- 输入类用例等待草稿实际显示后单发 Enter，以保证草稿与 Enter 分次读取。IME 和粘贴用例按协议发送完整字节序列，Ctrl+C 与向导用例按画面阶段协调。使用脚本化会话的组件用例可用事件暂停 Worker，完成交互断言后释放。
 - 仅 POSIX(PTY);改动首跑向导、目录加载、入口 TTY 判定、TUI 错误渲染、聊天输入/按键路由、对话打印通道或常驻区/模态弹窗布局时,必须跑该层并按行为变化同步扩展断言。

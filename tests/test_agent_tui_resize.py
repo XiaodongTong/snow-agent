@@ -9,7 +9,6 @@ from textual.widgets import OptionList, Static, TextArea
 
 from _agent_tui_harness import (
     FakeTuiSession,
-    WaitBrief,
     assert_inline_card,
     make_app,
     make_entries,
@@ -86,10 +85,11 @@ def test_resize_wraps_draft_keeps_slash_menu_and_pending_queue(tmp_path: Path) -
     """Narrowing wraps long drafts to ChatInput width, keeps slash candidates open,
     and preserves queued drafts across mid-turn resizes."""
     first, second = make_entries(tmp_path)
+    release = asyncio.Event()
     session = FakeTuiSession(
         first,
         [
-            [WaitBrief(), TurnFinished("slow-done", ())],
+            [release, TurnFinished("slow-done", ())],
             [TurnFinished("queued-done", ())],
         ],
     )
@@ -134,6 +134,7 @@ def test_resize_wraps_draft_keeps_slash_menu_and_pending_queue(tmp_path: Path) -
             await pilot.resize_terminal(52, 16)
             await pilot.pause()
             assert app._queue_view.display is True
+            release.set()
             await wait_until(
                 lambda: "queued-done" in (
                     transcript(app)

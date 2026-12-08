@@ -26,7 +26,6 @@ from textual.widgets import TextArea
 
 from _agent_tui_harness import (
     FakeTuiSession,
-    WaitBrief,
     WaitCancel,
     make_app,
     make_entries,
@@ -150,10 +149,11 @@ def test_goal_reviewer_loop_reaches_achieved(tmp_path: Path,entries) -> None:
 def test_goal_steering_while_running_and_recall(tmp_path: Path,entries) -> None:
     async def scenario() -> None:
         first, second = entries
+        release = asyncio.Event()
         worker = FakeTuiSession(
             first,
             [
-                [WaitBrief(), TurnFinished(reply="round one", files=())],
+                [release, TurnFinished(reply="round one", files=())],
                 [TurnFinished(reply="round two", files=())],
             ],
         )
@@ -179,6 +179,7 @@ def test_goal_steering_while_running_and_recall(tmp_path: Path,entries) -> None:
             assert app.query_one("#input", TextArea).text == "also add tests"
             assert queue_text(app) == ""
             await pilot.press("enter")
+            release.set()
             await wait_until(lambda: len(worker.turn_texts) == 2, pilot)
             assert "also add tests" in worker.turn_texts[1]
             assert (
@@ -285,10 +286,11 @@ def test_goal_steering_beats_premature_achieved(tmp_path: Path,entries) -> None:
 
     async def scenario() -> None:
         first, second = entries
+        release = asyncio.Event()
         worker = FakeTuiSession(
             first,
             [
-                [WaitBrief(), TurnFinished(reply="round one", files=())],
+                [release, TurnFinished(reply="round one", files=())],
                 [TurnFinished(reply="round two", files=())],
             ],
         )
@@ -309,6 +311,7 @@ def test_goal_steering_beats_premature_achieved(tmp_path: Path,entries) -> None:
             await type_text(pilot, "also add tests")
             await pilot.press("enter")
             await wait_until(lambda: "steering [1]" in queue_text(app), pilot)
+            release.set()
             await wait_goal_status(app, pilot, "achieved")
             assert len(worker.turn_texts) == 2
             assert "also add tests" in worker.turn_texts[1]

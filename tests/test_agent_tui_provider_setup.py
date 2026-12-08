@@ -10,7 +10,7 @@ from textual.widgets import Input, OptionList, Static, TextArea
 
 from _agent_tui_harness import (
     FakeTuiSession,
-    WaitBrief,
+    WaitCancel,
     assert_inline_card,
     focus_and_enter,
     open_model_picker,
@@ -21,9 +21,7 @@ from _agent_tui_harness import (
     type_text,
     wait_until,
 )
-from snow_agent.core.agent_loop import (
-    TurnFinished,
-)
+from snow_agent.core.agent_loop import TurnCancelled
 from snow_agent.core.agent_tools import WorkspaceTools
 from snow_agent.entrypoints import tui
 from snow_agent.entrypoints.agent_tui.provider_setup import _default_provider_saver
@@ -915,7 +913,7 @@ def test_connect_refused_while_turn_running_keeps_draft(tmp_path: Path) -> None:
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
             session = app.session
-            session.turns = [[WaitBrief(), TurnFinished("busy reply", ())]]
+            session.turns = [[WaitCancel(), TurnCancelled(files=())]]
             app._input.text = "hello"
             await pilot.press("enter")
             await wait_until(lambda: app.turn_running, pilot)

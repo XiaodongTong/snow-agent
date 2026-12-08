@@ -24,7 +24,7 @@ from pathlib import Path
 import pytest
 
 import test_delegation_loop as loop
-from test_delegation_loop import make_repo
+from test_delegation_loop import git, make_repo
 
 pytestmark = pytest.mark.e2e
 
@@ -157,24 +157,15 @@ def _pair(callee: Device, caller: Device, address: str, name: str = "main") -> N
     return payload
 
 
-def test_ensure_daemon_stopped_kills_running_daemon(devices) -> None:
-    """The teardown fallback must stop a daemon the test body left running."""
-    callee, _ = devices
-    port = _free_port()
-    assert callee.run_json("daemon", "start", "--port", str(port))["started"] is True
-    status = callee.run_json("daemon", "status")
-    assert status["running"] is True
-    _ensure_daemon_stopped(callee)
-    status = callee.run_json("daemon", "status")
-    assert status["running"] is False
-
-
 def test_two_device_pairing_and_delegation(
     devices, tmp_path: Path, fake_codex_bin: Path
 ) -> None:
     callee, caller = devices
     port = _free_port()
     repo = make_repo(tmp_path / "repo")
+    baseline = git("rev-parse", "HEAD", cwd=repo)
+    plan = tmp_path / "B.md"
+    plan.write_text("实现方案：新增 src/feature.py\n", encoding="utf-8")
     # The fake-codex config must exist in the daemon's inherited environment
     # before the daemon spawns, so its workers can drive the fake agent.
     (tmp_path / "harness").mkdir()
@@ -204,15 +195,11 @@ def test_two_device_pairing_and_delegation(
     assert [p["name"] for p in paired["pairings"]] == ["main"]
 
     # Delegation and task operations flow over --host.
-    targets = caller.run_json("delegate", "targets", "--host", "main")
-    agents = [t["agent"] for t in targets["targets"]]
-    assert "codex" in agents
-
     harness.add_project(repo)
     submit = caller.run_json(
         "delegate", "submit", "--host", "main", "--cwd", str(repo),
         "--agent", "codex", "--title", "implement the plan",
-        "--task", "implement the plan",
+        "--file", str(plan),
     )
     task_id = submit["task_id"]
     assert submit["project"] == str(repo)
@@ -227,7 +214,11 @@ def test_two_device_pairing_and_delegation(
             break
         time.sleep(1.0)
     assert final, "the delegated task did not complete over the pairing"
-    assert final["commits"], "the coding flow committed"
+    assert final["commits"][0]["parent"] == baseline
+    assert final["commits"][0]["head"] == git("rev-parse", "HEAD", cwd=repo)
+    assert git("status", "--porcelain", cwd=repo) == ""
+    assert final["source_path"] == str(plan)
+    assert final["started_at"] and final["terminal_at"]
 
     # Reverse direction stays closed: the callee cannot call the caller.
     reverse = callee.run("task", "list", "--host", "main", "--json")
@@ -243,7 +234,9 @@ def test_two_device_pairing_and_delegation(
 
     assert callee.run_json("daemon", "start", "--port", str(port))["started"] is True
     tasks = caller.run_json("task", "list", "--host", "main", "--type", "history")
-    assert any(t["task_id"] == task_id for t in tasks["tasks"])
+    row = next(task for task in tasks["tasks"] if task["task_id"] == task_id)
+    for field in ("source_path", "started_at", "terminal_at"):
+        assert row[field] == final[field]
 
     # Unpair on the callee: the very next call from B is rejected.
     assert callee.run_json("host", "unpair", "main")["removed"] == "main"

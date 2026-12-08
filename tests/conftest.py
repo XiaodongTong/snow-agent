@@ -74,6 +74,19 @@ def snow_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return config_dir
 
 
+@pytest.fixture
+def stub_doctor_adapter_probes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise doctor aggregation without invoking the developer's agent CLIs."""
+    from snow_agent.core.agent_adapters import ProbeResult
+
+    def probe(agent: str) -> ProbeResult:
+        if agent == "codex":
+            return ProbeResult(agent, available=True)
+        return ProbeResult(agent, available=False, unavailable_reason="not installed")
+
+    monkeypatch.setattr("snow_agent.core.doctor.probe_target", probe)
+
+
 # ---- delegation harness: fake codex on PATH -----------------------------------
 #
 # The fake is a real subprocess that speaks the subset of the Codex CLI

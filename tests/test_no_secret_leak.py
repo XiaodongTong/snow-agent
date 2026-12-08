@@ -336,6 +336,7 @@ models:
         assert (backup.stat().st_mode & 0o777) == 0o600
 
 
+@pytest.mark.usefixtures("stub_doctor_adapter_probes")
 def test_ops_commands_never_leak_credentials(
     snow_config: Path,
     log_capture,

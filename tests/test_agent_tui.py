@@ -13,7 +13,6 @@ from textual.widgets import Input, OptionList, Static, TextArea
 from _agent_tui_harness import (
     DrainSteer,
     FakeTuiSession,
-    WaitBrief,
     WaitCancel,
     assert_inline_card,
     banner_count,
@@ -571,11 +570,11 @@ def test_running_enter_steers_and_ctrl_n_queues_fifo(tmp_path: Path) -> None:
     rides the running turn and starts as its own turn afterwards.
     """
     first, second = make_entries(tmp_path)
+    release = asyncio.Event()
     session = FakeTuiSession(
         first,
         [
-            # second WaitBrief holds the turn open so ctrl+n lands mid-turn
-            [WaitBrief(), DrainSteer(wait=True), WaitBrief(), TurnFinished("one", ())],
+            [DrainSteer(wait=True), release, TurnFinished("one", ())],
             [TurnFinished("two", ())],
         ],
     )
@@ -605,6 +604,7 @@ def test_running_enter_steers_and_ctrl_n_queues_fifo(tmp_path: Path) -> None:
                 lambda: [item.text for item in app.pending_queues] == ["queued later"],
                 pilot,
             )
+            release.set()
             # the queue item starts as its own turn after the current one
             await wait_until(
                 lambda: session.turn_texts == ["task one", "queued later"], pilot
@@ -669,10 +669,11 @@ def test_up_recalls_queued_message_and_cancel_pauses_queue(tmp_path: Path) -> No
 
 def test_failed_turn_pauses_queue_until_explicit_continue(tmp_path: Path) -> None:
     first, second = make_entries(tmp_path)
+    release = asyncio.Event()
     session = FakeTuiSession(
         first,
         [
-            [WaitBrief(), TurnFailed("model_auth_failed", "rejected", ("Check the key.",), ())],
+            [release, TurnFailed("model_auth_failed", "rejected", ("Check the key.",), ())],
             [TurnFinished("after resume", ())],
         ],
     )
@@ -689,7 +690,8 @@ def test_failed_turn_pauses_queue_until_explicit_continue(tmp_path: Path) -> Non
             # queue while the failing turn is still busy
             await type_text(pilot, "after failure")
             await pilot.press("enter")
-            await pilot.pause()
+            await wait_until(lambda: app.queued_messages == ("after failure",), pilot)
+            release.set()
             await wait_until(lambda: not app.turn_running, pilot)
             # the failure paused the queue instead of running the follow-up
             assert app.queue_paused is True
