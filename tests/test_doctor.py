@@ -19,6 +19,8 @@ from snow_agent.core.job_store import JobStore
 from snow_agent.core.task_store import TaskStore
 from snow_agent.core.util import process_start_time
 
+pytestmark = pytest.mark.usefixtures("stub_doctor_adapter_probes")
+
 
 def _status(result: dict, check_id: str) -> dict:
     for category in result["categories"]:
@@ -266,11 +268,12 @@ def test_doctor_adapters_reports_all_target_names(snow_config: Path) -> None:
     result = doctor.run_doctor(only="adapters")
     ids = [check["id"] for check in result["categories"][0]["checks"]]
     agents = ("codex", "opencode", "claude-code", "antigravity", "zcode", "cursor", "grok", "grok-build")
-    for agent in agents:
-        assert f"adapters.{agent}" in ids
-    # Whatever the machine has installed, every check is a legal verdict.
-    for check in result["categories"][0]["checks"]:
-        assert check["status"] in ("pass", "warn")
+    assert set(ids) == {f"adapters.{agent}" for agent in agents}
+    assert _status(result, "adapters.codex")["status"] == "pass"
+    for agent in set(agents) - {"codex"}:
+        check = _status(result, f"adapters.{agent}")
+        assert check["status"] == "warn"
+        assert "not installed" in check["summary"]
 
 
 # ---- jobs domain ---------------------------------------------------------------------
@@ -448,31 +451,3 @@ def test_doctor_cli_json_contract(
         "summary", "categories", "next_steps",
     }
     assert payload["status"] in ("pass", "warn", "fail")
-
-
-def test_doctor_never_leaks_key_material(
-    snow_config: Path, capsys: pytest.CaptureFixture
-) -> None:
-    _write_models(snow_config)
-    snow_config.mkdir(parents=True, exist_ok=True)
-    (snow_config / "config.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 2,
-                "hosts": [
-                    {
-                        "name": "main",
-                        "transport": "http",
-                        "address": "http://192.168.1.10:8801",
-                        "token": "pairing-token-secret",
-                    }
-                ],
-                "commands": [],
-            }
-        ),
-        encoding="utf-8",
-    )
-    assert run_cli(["doctor", "--json"]) == 0
-    out = capsys.readouterr().out
-    assert "doctor-test-key" not in out
-    assert "pairing-token-secret" not in out

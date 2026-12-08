@@ -29,15 +29,6 @@ class WaitCancel:
 
 
 
-class WaitBrief:
-    """Script step that keeps the fake turn busy for a moment.
-
-    Long enough for the pilot to type and queue follow-up drafts while the
-    turn is still running.
-    """
-
-
-
 class DrainSteer:
     """Script step that mimics the loop's safe step boundary.
 
@@ -82,8 +73,8 @@ class FakeTuiSession:
                 if isinstance(step, WaitCancel):
                     await self._cancel_event.wait()
                     continue
-                if isinstance(step, WaitBrief):
-                    await asyncio.sleep(2.0)
+                if isinstance(step, asyncio.Event):
+                    await step.wait()
                     continue
                 if isinstance(step, DrainSteer):
                     if step.wait:
@@ -236,9 +227,8 @@ def last_screen(app: Any) -> str:
 
 
 async def type_text(pilot: Any, text: str) -> None:
-    """Type through the real key path, one character at a time."""
-    for char in text:
-        await pilot.press(char)
+    """Send each character as a key and wait for the screen after the draft."""
+    await pilot.press(*text)
 
 
 

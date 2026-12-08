@@ -225,6 +225,7 @@ def erase_live_region_sequence(
     cur_y: int | None,
     rows_above: int,
     region_rows: int,
+    viewport_rows: int,
     slop: int = 0,
 ) -> str:
     """Erase only the live region with ``CSI 2K`` and park at its top-left.
@@ -240,18 +241,22 @@ def erase_live_region_sequence(
     which is still on the input row.
     """
     rows = max(1, region_rows)
+    viewport_rows = max(1, viewport_rows)
     rows_above = max(0, rows_above)
     if cur_y is not None:
-        cur_y = max(0, cur_y)
+        cur_y = min(max(0, cur_y), viewport_rows - 1)
         # Rows of the region already above the viewport are not cleared here;
         # they are out of the screen. Climb only to row 0.
         move_up = min(cur_y, rows_above)
         frame_top = cur_y - move_up
         extra = min(max(0, slop), frame_top) if rows_above <= cur_y else 0
         move_up += extra
-        rows += extra
+        # Cursor-down stops at the bottom row. Move back up only as many rows
+        # as we can actually clear, or the repaint will overwrite past output.
+        rows = min(rows + extra, viewport_rows - (frame_top - extra))
     else:
         move_up = rows_above
+        rows = min(rows, viewport_rows)
     prefix = "\r" + (f"\x1b[{move_up}A" if move_up > 0 else "")
     body = "\x1b[2K" + ("\x1b[B\x1b[2K" * (rows - 1) if rows > 1 else "")
     back = f"\x1b[{rows - 1}A\r" if rows > 1 else "\r"
@@ -376,6 +381,7 @@ class InlineResizeCoordinator:
                 cur_y=cur_y,
                 rows_above=rows_above,
                 region_rows=region_rows,
+                viewport_rows=height,
                 slop=slop,
             )
             driver.write(erase_seq)

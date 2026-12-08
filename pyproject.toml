@@ -39,7 +39,7 @@ Repository = "https://github.com/XiaodongTong/snow-agent"
 Issues = "https://github.com/XiaodongTong/snow-agent/issues"
 
 [project.optional-dependencies]
-dev = ["pytest>=7.4", "ruff>=0.4"]
+dev = ["pytest>=7.4", "pytest-xdist>=3.8", "ruff>=0.4"]
 
 [project.scripts]
 snow = "snow_agent.entrypoints.cli:main"
@@ -67,7 +67,7 @@ snow_agent = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q -m 'not e2e_delegation'"
+addopts = "-q -n logical --maxprocesses=8 --dist worksteal -m 'not e2e_delegation'"
 markers = [
     "e2e: Real-process end-to-end tests (daemon/worker, PTY, cross-device pairing)",
     "e2e_delegation: Real daemon/worker delegation loop and recovery E2E tests",

@@ -1192,8 +1192,6 @@ def test_live_page_running_tool_converges_and_ctrl_o_toggles_diff_and_bash(tmp_p
     """A running tool appears immediately on the live page, converges in place
     without duplicates on finish, and ctrl+o toggles both Bash output and Edit
     line-numbered diff previews live."""
-    from _agent_tui_harness import WaitBrief
-
     first, second = make_entries(tmp_path)
     gate = asyncio.Event()
 
@@ -1221,7 +1219,6 @@ def test_live_page_running_tool_converges_and_ctrl_o_toggles_diff_and_bash(tmp_p
             )
             yield TurnFinished("All green.", (FileChange("app.py", "modified"),))
 
-    del WaitBrief
     session = GatedSession(first, [])
     app = make_app(tmp_path, {first.id: session}, first, second)
 

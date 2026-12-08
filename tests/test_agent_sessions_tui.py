@@ -823,7 +823,9 @@ def test_sessions_pty_resume_across_processes(tmp_path: Path) -> None:
 
     cli2 = PtyCli(["agent", "chat", "--continue"], env=env, cwd=workspace)
     try:
-        cli2.wait_for("/workspace")
+        cli2.wait_for(f"resumed {sid}")
+        cli2.wait_for("echo: hello persistence (done)")
+        cli2.wait_for("Message Snow")
         raw = cli2.raw_output()
         screen = cli2.screen_text()
         assert f"resumed {sid}" in screen

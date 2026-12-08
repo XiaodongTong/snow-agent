@@ -17,7 +17,7 @@ from textual.widgets import Input, Static
 
 from _agent_tui_harness import (
     FakeTuiSession,
-    WaitBrief,
+    WaitCancel,
     assert_inline_card,
     make_entries,
     screen_query,
@@ -28,7 +28,7 @@ from _agent_tui_harness import (
 )
 from _web_harness import LocalWeb
 from snow_agent.core.agent_capability_tools import AgentTools
-from snow_agent.core.agent_loop import TurnFinished
+from snow_agent.core.agent_loop import TurnCancelled
 from snow_agent.core.search_config import resolve_search_config_path
 from snow_agent.core.search_providers import SEARCH_PROVIDERS
 from snow_agent.entrypoints import tui
@@ -266,7 +266,7 @@ def test_search_refused_while_a_turn_is_running_keeps_the_draft(tmp_path: Path) 
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
             session = app.session
-            session.turns = [[WaitBrief(), TurnFinished("busy reply", ())]]
+            session.turns = [[WaitCancel(), TurnCancelled(files=())]]
             app._input.text = "hello"
             await pilot.press("enter")
             await wait_until(lambda: app.turn_running, pilot)

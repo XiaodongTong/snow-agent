@@ -32,6 +32,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from rich.cells import cell_len
@@ -258,14 +259,11 @@ def _wait_chat_requests(endpoints: LocalEndpoints, count: int, *, timeout: float
     raise AssertionError(f"only {len(endpoints.chat_requests)} chat requests arrived; want {count}")
 
 
-def _submit(cli: PtyCli, text: str, *, gap: float = 0.4) -> None:
-    """Type a draft as one write, then send Enter as its own write.
-
-    Text and Enter arriving in one read are treated as an IME commit burst
-    and that Enter is dropped by design, so the two writes must be separate.
-    """
-    _press(cli, text, gap=gap)
-    _press(cli, "\r", gap=gap)
+def _submit(cli: PtyCli, text: str) -> None:
+    """Wait until the draft is rendered before sending standalone Enter."""
+    cli.wait_for("❯")
+    cli.send_and_wait(text, f"❯ {text}")
+    cli.send("\r")
 
 
 def _assert_clean_exit_tail(raw: bytes) -> None:
@@ -321,7 +319,7 @@ def test_inline_startup_bytes_and_clean_exit(tmp_path: Path) -> None:
     workspace.mkdir()
     cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
     try:
-        cli.wait_for("/workspace")
+        _wait_plain_after(cli, _IDLE_FRAME_RE, 0)
         raw = cli.raw_output()
         _assert_no_screen_takeover(raw)
         plain = _plain(cli)
@@ -738,7 +736,7 @@ def test_pty_master_close_exits_inline_chat_mid_turn(tmp_path: Path) -> None:
 # ---- real terminal emulation: tmux scrollback contract --------------------------------
 
 
-_TMUX_SERVER = "snowe2e"
+_TMUX_SERVER = f"snowe2e-{uuid4().hex}"
 
 #: Dummy shell output printed before the chat starts; it must stay above
 #: the banner and inside the terminal's own scrollback afterwards.
@@ -749,8 +747,8 @@ _DUMMY_CMDS = (
 )
 _DUMMY_NEEDLES = ("inline-e2e-dummy-one", "inline-e2e-dummy-two", "inline-e2e-dummy-3")
 _PROMPT = "e2e-prompt$"
-#: Enough turns in the 28-row pane to push the first ones into scrollback.
-_TURN_COUNT = 16
+#: Enough turns in the 20-row pane to push the first two into scrollback.
+_TURN_COUNT = 10
 
 
 def _tmux(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -777,7 +775,7 @@ def _tmux_wait_pane(needle: str, *, history: int = 0, timeout: float = 25.0) -> 
         pane = _tmux_capture(history=history)
         if needle in pane:
             return pane
-        time.sleep(0.2)
+        time.sleep(0.05)
     raise AssertionError(
         f"{needle!r} not in the tmux pane within {timeout}s; pane:\n{pane[-2000:]}"
     )
@@ -791,6 +789,12 @@ def _tmux_type(text: str, *, pause: float = 0.35) -> None:
 def _tmux_key(key: str, *, pause: float = 0.35) -> None:
     _tmux("send-keys", "-t", "inline", key)
     time.sleep(pause)
+
+
+def _tmux_submit(text: str) -> None:
+    _tmux_type(text, pause=0)
+    _tmux_wait_pane(f"❯ {text}")
+    _tmux_key("Enter", pause=0)
 
 
 def _visible_lines(pane: str) -> list[str]:
@@ -817,15 +821,11 @@ def test_tmux_scrollback_shares_terminal_history(tmp_path: Path) -> None:
             "-x",
             "110",
             "-y",
-            "28",
+            "20",
             "-s",
             "inline",
             f"exec env PS1='{_PROMPT}' /bin/sh -i",
         )
-        for line in _DUMMY_CMDS:
-            _tmux_type(line, pause=0.3)
-            _tmux_key("Enter", pause=0.5)
-
         config_dir = tmp_path / "config"
         workspace = tmp_path / "workspace"
         workspace.mkdir()
@@ -835,9 +835,10 @@ def test_tmux_scrollback_shares_terminal_history(tmp_path: Path) -> None:
             f" SNOW_AGENT_CONFIG_DIR={config_dir} NO_PROXY=127.0.0.1,localhost"
             f" {sys.executable} -m snow_agent agent chat"
         )
-        _tmux_type(f"cd {workspace} && {launch}", pause=0.5)
-        _tmux_key("Enter", pause=1.0)
-        _tmux_wait_pane("/workspace")
+        setup = "; ".join(_DUMMY_CMDS)
+        _tmux_type(f"{setup}; cd {workspace} && {launch}", pause=0)
+        _tmux_key("Enter", pause=0)
+        _tmux_wait_pane("❯ Message Snow")
 
         # the dummy shell lines are still above the banner in the pane buffer
         full = _tmux_capture(history=500)
@@ -852,8 +853,7 @@ def test_tmux_scrollback_shares_terminal_history(tmp_path: Path) -> None:
         # several turns; each reply is echoed and lands in the pane buffer
         for index in range(1, _TURN_COUNT + 1):
             message = f"snow turn {index} please"
-            _tmux_type(message)
-            _tmux_key("Enter")
+            _tmux_submit(message)
             _tmux_wait_pane(f"echo: {message} (done)", history=500, timeout=20)
 
         # the first turn left the full page but stays in the scrollback
@@ -877,8 +877,7 @@ def test_tmux_scrollback_shares_terminal_history(tmp_path: Path) -> None:
         # /new answers the row query: only the rows above the live region
         # scroll into the scrollback - each transcript row once, no live row
         # and no blank padding - and the banner reopens on the cleared screen.
-        _tmux_type("/new")
-        _tmux_key("Enter")
+        _tmux_submit("/new")
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             visible = _tmux_capture()
@@ -915,8 +914,7 @@ def test_tmux_scrollback_shares_terminal_history(tmp_path: Path) -> None:
         assert reply_rows[-1] + 1 == banners[1], rows[reply_rows[-1] : banners[1] + 2]
 
         # /exit returns to the shell; the prompt follows the last transcript line
-        _tmux_type("/exit")
-        _tmux_key("Enter")
+        _tmux_submit("/exit")
         _tmux_wait_pane(_PROMPT, timeout=15)
         visible = _tmux_capture()
         full = _tmux_capture(history=2000)

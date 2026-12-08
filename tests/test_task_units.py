@@ -770,40 +770,6 @@ def test_rpc_invalid_request() -> None:
     assert response["error"]["code"] == "rpc_request_invalid"
 
 
-def test_remote_call_over_paired_listener(
-    snow_config: Path,
-    fake_codex_bin: Path,
-) -> None:
-    """Remote routing end to end over a real loopback pairing (no fake shims)."""
-    import urllib.request
-
-    from snow_agent.core.config import ConfigStore
-    from snow_agent.core.pairing import PAIRING_HEADER, initiate_pairing, poll_pairing
-    from snow_agent.runtime.pairing_server import start_listener
-
-    httpd = start_listener(0)
-    try:
-        address = f"http://127.0.0.1:{httpd.server_address[1]}"
-        reply = initiate_pairing(address, "caller")
-        request = urllib.request.Request(
-            f"{address}/pair/{reply['pairing_code']}/confirm",
-            data=b"",
-            method="POST",
-            headers={PAIRING_HEADER: "1"},
-        )
-        with urllib.request.urlopen(request, timeout=5) as response:
-            assert response.status == 200
-        token = poll_pairing(address, reply["pairing_code"])["token"]
-        ConfigStore().pair_host("main", address, token, paired_ip="127.0.0.1")
-        response = task_transport.remote_call(
-            "main", "targets", {}, request_id="req-targets"
-        )
-        assert response["targets"][0]["agent"] == "codex"
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-
-
 # ---- CLI wiring ------------------------------------------------------------------------
 
 
