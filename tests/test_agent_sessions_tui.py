@@ -22,6 +22,7 @@ import pytest
 from textual.widgets import OptionList, Static
 
 from _agent_tui_harness import (
+    _SGR_RE,
     assert_inline_card,
     banner_count,
     last_screen,
@@ -31,15 +32,33 @@ from _agent_tui_harness import (
     transcript_lines,
     wait_until,
 )
-from snow_agent.core.agent_loop import TurnCancelled, TurnFailed, TurnFinished
+from snow_agent.core.agent_events import (
+    TextDelta,
+    ThinkingDelta,
+    ToolCallFinished,
+    ToolCallStarted,
+    TurnCancelled,
+    TurnFailed,
+    TurnFinished,
+)
 from snow_agent.core.agent_models import ModelsConfig
 from snow_agent.core.agent_session_store import SessionLock, SessionStore
 from snow_agent.core.agent_sessions import open_or_resume_session
 from snow_agent.core.agent_tools import WorkspaceTools
-from snow_agent.core.model_messages import NeutralMessage, TextPart, neutral_user_message
+from snow_agent.core.model_messages import (
+    NeutralMessage,
+    TextPart,
+    ThinkingPart,
+    ToolCallPart,
+    ToolResultPart,
+    neutral_user_message,
+)
 from snow_agent.entrypoints import tui
 
 PRIMER_MARKER = "PRIMER-MARKER-7f3a"
+DETAILED_REPLY = "# Findings\n\n" + "A complete paragraph with **emphasis**.\n\n" * 16 + (
+    "```python\nprint('end of answer')\n```"
+)
 
 
 class ScriptedPersistSession:
@@ -96,7 +115,18 @@ class ScriptedPersistSession:
             else:
                 yield TurnCancelled(())
         else:
-            reply = f"reply to {user_text}"
+            if step == "detailed":
+                yield ThinkingDelta("First reasoning line\nSecond reasoning line")
+                yield TextDelta("Narration before running the tool.\n")
+                yield ToolCallStarted("Bash", "call-1", {"command": "printf sample"})
+                yield ToolCallFinished(
+                    "Bash", "call-1", True,
+                    result={"ok": True, "data": {"stdout": "sample", "exit_code": 0}},
+                    duration_ms=350,
+                )
+                reply = DETAILED_REPLY
+            else:
+                reply = f"reply to {user_text}"
             self._history.append(NeutralMessage("assistant", (TextPart(text=reply),)))
             yield TurnFinished(reply, ())
 
@@ -255,23 +285,43 @@ def test_finished_turns_persist_and_a_new_app_replays_the_resume(
         opened.controller.close()
 
 
-def test_omission_note_appears_for_longer_histories(tmp_path: Path, workspace: Path) -> None:
-    """Only the most recent turns replay; the note names the omitted count."""
+def test_legacy_sessions_replay_all_turns_from_full_messages(
+    tmp_path: Path, workspace: Path
+) -> None:
     store = SessionStore()
     first, _second = make_entries(tmp_path)
     sid = "s-" + "e" * 16
     for index in range(5):
+        user = f"question {index}\nsecond line " + "long input " * 30
+        reply = f"reply {index}\n\n" + DETAILED_REPLY
+        arguments = {"command": "printf legacy"}
         store.commit_turn(
             session_id=sid,
             cwd=str(workspace.resolve()),
             model_id=first.id,
             thinking=None,
-            user_text=f"question {index}",
-            reply=f"reply {index}",
+            user_text=user,
+            reply=reply,
             files=[],
             delta_messages=[
-                neutral_user_message(f"question {index}"),
-                NeutralMessage("assistant", (TextPart(text=f"reply {index}"),)),
+                neutral_user_message(user),
+                NeutralMessage(
+                    "assistant",
+                    (
+                        ThinkingPart("Legacy reasoning"),
+                        TextPart("Before invoking Bash"),
+                        ToolCallPart("legacy-call", "Bash", arguments, json.dumps(arguments)),
+                    ),
+                ),
+                NeutralMessage("tool", (
+                    ToolResultPart(
+                        "legacy-call", "Bash",
+                        json.dumps({"ok": False, "error": {
+                            "code": "legacy_failure", "message": "Legacy result detail",
+                        }}),
+                    ),
+                )),
+                NeutralMessage("assistant", (TextPart(reply),)),
             ],
         )
     opened = open_or_resume_session(
@@ -295,15 +345,95 @@ def test_omission_note_appears_for_longer_histories(tmp_path: Path, workspace: P
             await pilot.pause()
             lines = transcript_lines(app)
             joined = "\n".join(lines)
-            assert "… 2 earlier turn(s) omitted (full history loaded in model context)" in joined
-            assert "❯ question 1" not in joined  # only the last three replay
-            assert "❯ question 2" in joined
-            assert "❯ question 4" in joined and "reply 4" in joined
+            for index in range(5):
+                assert f"❯ question {index}" in joined
+                assert f"reply {index}" in joined
+            assert joined.count("long input") == 150
+            assert joined.count("end of answer") == 5
+            assert joined.count("Legacy reasoning") == 5
+            assert joined.count("Before invoking Bash") == 5
+            assert joined.count("✗ Bash") == 5
+            assert joined.count("Legacy result detail") == 5
+            assert "earlier turn(s) omitted" not in joined
 
     try:
         asyncio.run(scenario())
     finally:
         opened.controller.close()
+
+
+def test_slash_resume_matches_original_styled_transcript(
+    tmp_path: Path, workspace: Path
+) -> None:
+    entries = make_entries(tmp_path)
+    opened = open_or_resume_session(
+        config=_session_config(entries, tmp_path), model_id=None, cwd=str(workspace),
+        session_id=None, continue_latest=False, mode="chat",
+    )
+    app = make_persist_app(tmp_path, entries, opened.entry, workspace, controller=opened.controller)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(100, 65)) as pilot:
+            await pilot.pause()
+            app._writer.visual_thinking = True
+            banner = app.transcript_text
+            for index in range(3):
+                app.submit_message(f"original question {index}")
+                await wait_until(lambda: not app.turn_running, pilot)
+            app.session.script = ["detailed"]
+            app.submit_message("show tool output\nwith a second input line")
+            await wait_until(lambda: not app.turn_running, pilot)
+            await pilot.press("ctrl+o")  # Change rows still on the page after the turn saved.
+            app._turn_tail.flush()
+            app.toggle_final_only()
+            app.session.script = ["detailed"]
+            app.submit_message("final-only turn")
+            await wait_until(lambda: not app.turn_running, pilot)
+            app._turn_tail.flush()
+            original = app.transcript_text[len(banner):]
+            plain = _SGR_RE.sub("", original)
+            assert original.count("end of answer") == 2
+            assert plain.count("✓ Bash") == 1
+            assert "Second reasoning line" in plain and "\x1b[" in original
+            assert "with a second input line" in original
+            sid = opened.controller.session_id
+            app._input.text = "/new"
+            await pilot.press("enter")
+            app._input.text = f"/resume {sid}"
+            await pilot.press("enter")
+            await wait_until(lambda: f"resumed {sid}" in transcript(app), pilot)
+            assert app._transcript_chunks[-1] == original
+
+    asyncio.run(scenario())
+
+
+def test_resume_includes_completed_goal_checks(tmp_path: Path, workspace: Path) -> None:
+    entries = make_entries(tmp_path)
+    opened = open_or_resume_session(
+        config=_session_config(entries, tmp_path), model_id=None, cwd=str(workspace),
+        session_id=None, continue_latest=False, mode="chat",
+    )
+    app = make_persist_app(tmp_path, entries, opened.entry, workspace, controller=opened.controller)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(120, 32)) as pilot:
+            await pilot.pause()
+            banner = app.transcript_text
+            app._input.text = '/goal --no-review --check "printf verified" Test saved checks'
+            await pilot.press("enter")
+            await wait_until(
+                lambda: "Goal achieved · All criteria passed" in transcript(app), pilot
+            )
+            await wait_until(lambda: not app.turn_running, pilot)
+            original = app.transcript_text[len(banner):]
+            assert "✓ check [1/1]" in _SGR_RE.sub("", original)
+            sid = opened.controller.session_id
+            app._input.text = f"/resume {sid}"
+            await pilot.press("enter")
+            await wait_until(lambda: f"resumed {sid}" in transcript(app), pilot)
+            assert app._transcript_chunks[-1] == original
+
+    asyncio.run(scenario())
 
 
 def test_model_fallback_note_prints_on_startup(tmp_path: Path, workspace: Path) -> None:

@@ -1,6 +1,6 @@
 """The append-only block engine of the inline transcript and the blocks that
 belong to no model turn: the banner, dividers, posted notes and errors,
-command results and the resumed-session replay.
+and command results.
 
 ``_BlockEmitter`` is the base every block family builds on. It owns the emit
 sink, the width, the view switches, the page hooks and the transcript-level
@@ -30,11 +30,6 @@ from .palette import MARKDOWN_THEME, TranscriptPalette
 from .presentation import heading
 from .tool_render import TOOL_DETAIL_DISPLAY_BYTES as TOOL_DETAIL_DISPLAY_BYTES
 from .tool_render import TOOL_RESULT_DISPLAY_BYTES as TOOL_RESULT_DISPLAY_BYTES
-
-#: Replay caps for a resumed session's per-turn reply preview: long Markdown
-#: answers must never flood the scrollback on resume.
-_REPLAY_REPLY_CHARS = 400
-_REPLAY_REPLY_LINES = 6
 
 #: SGR runs and OSC-8 hyperlink wrappers; only used to detect blank lines in
 #: styled Markdown output, never emitted by this module itself.
@@ -143,69 +138,6 @@ class _BlockEmitter:
                 )
             ],
         )
-
-    def replay_session(
-        self,
-        session_id: str,
-        turns: Any,
-        *,
-        total_turns: int,
-        model_id: str,
-        max_recent: int = 3,
-    ) -> None:
-        """Append the resume separator and the most recent turns' summaries.
-
-        Purely additive presentation for a restored session: a divider, an
-        omission note and compact per-turn summary rows into the regular
-        scrollback. It never clears, never rewrites printed lines and never
-        opens an alternate screen; the full restored history lives in the
-        model context, not on screen.
-        """
-        self.divider(f"resumed {session_id} · {total_turns} turns · {model_id}")
-        if total_turns > max_recent:
-            self._block(
-                "note",
-                [
-                    (
-                        f"… {total_turns - max_recent} earlier turn(s) omitted"
-                        " (full history loaded in model context)",
-                        "note",
-                    )
-                ],
-            )
-        for turn in list(turns)[-max_recent:]:
-            self._block(
-                "user",
-                self._user_entries(str(getattr(turn, "user_preview", "") or "")),
-                force_blank=True,
-            )
-            entries: list[tuple[str, str]] = []
-            calls = int(getattr(turn, "tool_call_count", 0) or 0)
-            if calls > 0:
-                entries.append((f"  · {calls} tool call(s)", "detail"))
-            files = getattr(turn, "files", ()) or ()
-            if files:
-                labels = ", ".join(
-                    f"{item.get('path')} ({item.get('change')})" for item in files
-                )
-                entries.append((f"  files: {labels}", "detail"))
-            reply = self._replay_reply_preview(getattr(turn, "reply_preview", "") or "")
-            if reply:
-                entries.append((f"  {reply}", "detail"))
-            if entries:
-                self._block("detail", entries)
-
-    def _replay_reply_preview(self, reply: str) -> str:
-        """A compact reply preview for the replay block (chars and lines cap)."""
-        source = reply.strip()
-        if not source:
-            return ""
-        rows = self._wrap(source, max(1, self.width - 4))
-        clipped = len(rows) > _REPLAY_REPLY_LINES or len(source) > _REPLAY_REPLY_CHARS
-        text = "\n  ".join(rows[:_REPLAY_REPLY_LINES])
-        if clipped:
-            text = text[:_REPLAY_REPLY_CHARS].rstrip() + " …"
-        return text
 
     def _emit_tool_pair(
         self,

@@ -3,7 +3,7 @@
 Owns ``agent_sessions.sqlite3`` and the per-session ``flock`` files under
 ``session_locks/``. Every finished turn is committed in one
 ``BEGIN IMMEDIATE`` transaction (sessions row, turn row and the turn's
-neutral messages together), so a crash can only ever leave the store at the
+neutral messages and optional chat transcript together), so a crash leaves the store at the
 previous complete-turn boundary. One process at a time may write or delete a
 session; the kernel releases the lock automatically when the holder dies.
 Diagnostic logging carries ids and counts only — never message bodies.
@@ -95,6 +95,15 @@ class TurnRecord:
 
 
 @dataclass(frozen=True)
+class ReplayTurn:
+    """Display data for one completed turn, with neutral history as a fallback."""
+
+    messages: tuple[NeutralMessage, ...]
+    files: tuple[dict[str, str], ...]
+    transcript: str | None
+
+
+@dataclass(frozen=True)
 class LoadedSession:
     """A session's full persisted state, ready to feed a new AgentSession."""
 
@@ -109,6 +118,11 @@ class LoadedSession:
     created_at: str
     updated_at: str
     messages: tuple[NeutralMessage, ...] = field(default=())
+    turns: tuple[ReplayTurn, ...] = ()
+
+
+def _turn_files(raw: str) -> tuple[dict[str, str], ...]:
+    return tuple(item for item in json.loads(raw or "[]") if isinstance(item, dict))
 
 
 def _corrupt(message: str, session_id: str | None = None) -> SnowError:
@@ -418,11 +432,12 @@ class SessionStore:
         reply: str,
         files: Any,
         delta_messages: Any,
+        transcript: str | None = None,
     ) -> dict[str, Any]:
         """Atomically append one finished turn; returns its stored counters.
 
         The whole turn (sessions row creation/update, turn row, message
-        rows) lands in a single transaction; any failure rolls everything
+        rows and optional transcript) lands in a single transaction; any failure rolls everything
         back, leaving the store at the previous complete turn.
         """
         validate_session_id(session_id)
@@ -503,6 +518,11 @@ class SessionStore:
                         now,
                     ),
                 )
+                if transcript is not None:
+                    conn.execute(
+                        "INSERT INTO session_turn_transcripts VALUES (?, ?, ?)",
+                        (session_id, turn_no, transcript),
+                    )
                 for offset, msg in enumerate(delta):
                     conn.execute(
                         "INSERT INTO session_messages(session_id, turn_no,"
@@ -563,6 +583,19 @@ class SessionStore:
             "turn_count": turn_no,
             "summary": summary,
         }
+
+    def update_turn_transcript(self, session_id: str, turn_no: int, rendered: str) -> None:
+        """Persist a view change to a finished turn's live page rows."""
+        conn = self.connect()
+        try:
+            ensure_supported_version(conn, self.db_path)
+            conn.execute(
+                "UPDATE session_turn_transcripts SET rendered = ?"
+                " WHERE session_id = ? AND turn_no = ?",
+                (rendered, session_id, turn_no),
+            )
+        finally:
+            conn.close()
 
     def _check_counts(self, conn: sqlite3.Connection, session_id: str, row: sqlite3.Row) -> None:
         """The stored counters must match the rows they count, else corrupt."""
@@ -691,8 +724,8 @@ class SessionStore:
             return None
         return self._session_record(row)
 
-    def load_session(self, session_id: str) -> LoadedSession:
-        """The session's metadata plus every neutral message in order."""
+    def load_session(self, session_id: str, *, include_turns: bool = False) -> LoadedSession:
+        """Load metadata and all messages, optionally grouped for chat replay."""
         validate_session_id(session_id)
         conn = self._open_read()
         if conn is None:
@@ -704,16 +737,29 @@ class SessionStore:
             if row is None:
                 raise self._missing(session_id)
             rows = conn.execute(
-                "SELECT payload_version, payload_json FROM session_messages"
+                "SELECT turn_no, payload_version, payload_json FROM session_messages"
                 " WHERE session_id = ? ORDER BY msg_index",
                 (session_id,),
             ).fetchall()
+            turn_rows = (
+                conn.execute(
+                    "SELECT t.turn_no, t.files_json, s.rendered FROM session_turns t"
+                    " LEFT JOIN session_turn_transcripts s USING (session_id, turn_no)"
+                    " WHERE t.session_id = ? ORDER BY t.turn_no",
+                    (session_id,),
+                ).fetchall()
+                if include_turns else ()
+            )
         finally:
             conn.close()
         messages = tuple(
             deserialize_message(item["payload_json"], payload_version=int(item["payload_version"]))
             for item in rows
         )
+        by_turn: dict[int, list[NeutralMessage]] = {}
+        if include_turns:
+            for item, message in zip(rows, messages, strict=True):
+                by_turn.setdefault(item["turn_no"], []).append(message)
         return LoadedSession(
             session_id=session_id,
             cwd=row["cwd"],
@@ -726,6 +772,14 @@ class SessionStore:
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             messages=messages,
+            turns=tuple(
+                ReplayTurn(
+                    messages=tuple(by_turn.get(item["turn_no"], ())),
+                    files=_turn_files(item["files_json"]),
+                    transcript=item["rendered"],
+                )
+                for item in turn_rows
+            ),
         )
 
     def latest_session_for_cwd(self, cwd: str) -> SessionRecord | None:
@@ -836,11 +890,7 @@ class SessionStore:
                 user_preview=item["user_preview"],
                 reply_preview=item["reply_preview"],
                 tool_call_count=int(item["tool_call_count"]),
-                files=tuple(
-                    dict(entry)
-                    for entry in json.loads(item["files_json"] or "[]")
-                    if isinstance(entry, dict)
-                ),
+                files=_turn_files(item["files_json"]),
                 created_at=item["created_at"],
             )
             for item in reversed(turn_rows)

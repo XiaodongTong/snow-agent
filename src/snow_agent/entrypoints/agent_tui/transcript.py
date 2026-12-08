@@ -22,8 +22,12 @@ the emission core and never importing another family:
 
 from __future__ import annotations
 
+import json
+import re
+from collections.abc import Iterable
 from typing import Any
 
+from ...core.agent_background import BG_ORPHANED_HEADER_PREFIX
 from ...core.agent_events import (
     BackgroundNotificationDelivered,
     SteerInjected,
@@ -37,6 +41,10 @@ from ...core.agent_events import (
     TurnFinished,
     UsageUpdated,
 )
+from ...core.agent_inbox import InboxItem
+from ...core.agent_session_store import ReplayTurn
+from ...core.agent_tools import FileChange
+from ...core.model_messages import TextPart, ThinkingPart, ToolCallPart, ToolResultPart
 from .palette import TranscriptPalette as TranscriptPalette
 from .tool_render import TOOL_DETAIL_DISPLAY_BYTES as TOOL_DETAIL_DISPLAY_BYTES
 from .tool_render import TOOL_RESULT_DISPLAY_BYTES as TOOL_RESULT_DISPLAY_BYTES
@@ -45,6 +53,24 @@ from .transcript_blocks import _BlockEmitter
 from .transcript_goal import _GoalBlocks
 from .transcript_narration import _NarrationBlocks
 from .transcript_tools import _ToolBlocks
+
+# A saved transcript may carry colors and emphasis. Replay only SGR escapes.
+_TRANSCRIPT_SGR = re.compile(r"(\x1b\[[0-9;]*m)")
+_TERMINAL_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def _safe_transcript(text: str) -> str:
+    pieces = _TRANSCRIPT_SGR.split(text)
+    pieces[::2] = (_TERMINAL_CONTROLS.sub("", piece) for piece in pieces[::2])
+    return "".join(pieces)
+
+
+def _tool_result(part: ToolResultPart) -> dict[str, Any] | None:
+    try:
+        value = json.loads(part.content)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
 
 
 class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter):
@@ -72,6 +98,9 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
 
     async def show_event(self, event: TurnEvent) -> None:
         """Present one loop event; sync work behind the session's await."""
+        self._show_event(event)
+
+    def _show_event(self, event: TurnEvent) -> None:
         if isinstance(event, UsageUpdated):
             # Per-request usage updates only feed the status bar and /usage;
             # printing them here would spam the append-only scrollback.
@@ -145,6 +174,81 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
         self._flush_answer()
         self._abandon_calls()
         self._reset_turn()
+
+    def replay_session(
+        self,
+        session_id: str,
+        turns: Iterable[ReplayTurn],
+        *,
+        total_turns: int,
+        model_id: str,
+    ) -> None:
+        """Append the complete saved chat to the terminal's scrollback."""
+        self.divider(f"resumed {session_id} · {total_turns} turns · {model_id}")
+        chunks: list[str] = []
+        renderer = TranscriptWriter(chunks.append, width=self.width, palette=self._palette)
+        for turn in turns:
+            if turn.transcript is None:
+                if not renderer._emitted:
+                    chunks.append("\n")
+                renderer._replay_history_turn(turn)
+            else:
+                chunk = turn.transcript
+                if chunk:
+                    chunks.append(chunk)
+                    renderer._mark_written(chunk)
+        if chunks:
+            self._write(_safe_transcript("".join(chunks)))
+            self._last_kind = "replay"
+
+    def _replay_history_turn(self, turn: ReplayTurn) -> None:
+        """Render older and CLI-created turns from their full neutral messages."""
+        results = {
+            part.call_id: _tool_result(part)
+            for message in turn.messages
+            for part in message.parts
+            if isinstance(part, ToolResultPart)
+        }
+        started = False
+        reply = ""
+        for index, message in enumerate(turn.messages):
+            if message.role == "user":
+                body = "".join(part.text for part in message.parts if isinstance(part, TextPart))
+                if body.startswith(BG_ORPHANED_HEADER_PREFIX):
+                    continue
+                command, separator, _ = body.partition('\n\nSkill "')
+                if separator and command.startswith("/"):
+                    body = command
+                if not started:
+                    self.begin_turn(body)
+                    started = True
+                else:
+                    self._show_event(SteerInjected((InboxItem(index, body, "steer"),)))
+            elif message.role == "assistant":
+                reply = "".join(part.text for part in message.parts if isinstance(part, TextPart))
+                for part in message.parts:
+                    if isinstance(part, ThinkingPart):
+                        self._show_event(ThinkingDelta(part.thinking))
+                    elif isinstance(part, TextPart):
+                        self._show_event(TextDelta(part.text))
+                for part in message.parts:
+                    if isinstance(part, ToolCallPart):
+                        self._replay_tool(part, results.get(part.call_id))
+        files = tuple(FileChange(item["path"], item["change"]) for item in turn.files)
+        self._show_event(TurnFinished(reply, files))
+        self.finish_turn()
+
+    def _replay_tool(self, call: ToolCallPart, result: dict[str, Any] | None) -> None:
+        raw_args = call.raw_args if call.arguments is None else None
+        self._show_event(ToolCallStarted(call.name, call.call_id, call.arguments, raw_args))
+        if result is None:
+            self._abandon_calls()
+            return
+        error = result.get("error")
+        code = error.get("code") if isinstance(error, dict) else None
+        self._show_event(
+            ToolCallFinished(call.name, call.call_id, bool(result.get("ok")), code, result, 0)
+        )
 
     def goal_round_started(self, round_no: int, max_rounds: int, steering: Any) -> None:
         """Flush the previous block, then the ``goal round k/N`` divider."""
