@@ -1396,6 +1396,85 @@ def _wait_vt(
     )
 
 
+def test_inline_resume_uses_viewport_and_pages_with_terminal_arrows(tmp_path: Path) -> None:
+    from snow_agent.core.agent_session_store import SessionStore
+    from snow_agent.core.model_messages import NeutralMessage, TextPart, neutral_user_message
+
+    endpoints = LocalEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    env = _chat_env(config_dir, endpoints)
+    store = SessionStore(base_dir=config_dir)
+    for number in range(1, 18):
+        sid = f"s-{number:016x}"
+        title = f"Saved conversation {number:02d}"
+        reply = "Original chat reply" if number == 17 else "Earlier reply"
+        store.commit_turn(
+            session_id=sid, cwd=str(workspace), model_id="e2e/e2e-chat-model",
+            thinking=None, user_text=title, reply=reply, files=[],
+            delta_messages=[
+                neutral_user_message(title),
+                NeutralMessage("assistant", (TextPart(text=reply),)),
+            ],
+        )
+    cli = PtyCli(
+        ["agent", "chat", "--session", sid], env=env, cwd=workspace, foreground=True,
+    )
+    assert cli._master is not None
+    fd = cli._master
+    vt = _ModeledInlineTerminal(120, 16, lambda payload: os.write(fd, payload))
+    try:
+        _set_pty_winsz(fd, 120, 16)
+        cursor = _wait_vt(
+            cli, vt, 0, lambda: "Original chat reply" in vt.full_text()
+            and _live_rule(120) in vt.viewport_lines(),
+        )
+        _submit(cli, "/resume")
+        cursor = _wait_vt(cli, vt, cursor, lambda: "1/17 · page 1/2" in vt.viewport_lines()[0])
+        viewport = vt.viewport_lines()
+        assert viewport[0].startswith(" Resume session")
+        assert "←/→ page" in viewport[-1]
+        assert "Saved conversation 05" in viewport[-2]
+        assert all("s-0000" not in line and "Message Snow" not in line for line in viewport)
+
+        _press(cli, "\x1b[C")
+        cursor = _wait_vt(cli, vt, cursor, lambda: "14/17 · page 2/2" in vt.viewport_lines()[0])
+        assert "❯   Saved conversation 04" in vt.viewport_lines()[2]
+        _press(cli, "\x1b[A")
+        cursor = _wait_vt(cli, vt, cursor, lambda: "13/17 · page 1/2" in vt.viewport_lines()[0])
+        _press(cli, "\x1b[B")
+        cursor = _wait_vt(cli, vt, cursor, lambda: "14/17 · page 2/2" in vt.viewport_lines()[0])
+        _press(cli, "\x1b[D")
+        cursor = _wait_vt(cli, vt, cursor, lambda: "1/17 · page 1/2" in vt.viewport_lines()[0])
+
+        vt.resize(95, 13)
+        _set_pty_winsz(fd, 95, 13)
+        cursor = _wait_vt(
+            cli, vt, cursor, lambda: "Saved conversation 08" in vt.viewport_lines()[-2]
+        )
+        assert "←/→ page" in vt.viewport_lines()[-1]
+        _press(cli, _ESC)
+        cursor = _wait_vt(
+            cli, vt, cursor, lambda: any("Message Snow" in line for line in vt.viewport_lines())
+            and all("Resume session" not in line for line in vt.viewport_lines()),
+        )
+        assert vt.full_text().count("Original chat reply") == 1
+
+        _submit(cli, "/resume")
+        cursor = _wait_vt(cli, vt, cursor, lambda: "1/17 · page 1/2" in vt.viewport_lines()[0])
+        _press(cli, "\x1b[C")
+        cursor = _wait_vt(cli, vt, cursor, lambda: "11/17 · page 2/2" in vt.viewport_lines()[0])
+        _press(cli, "\r")
+        _wait_vt(cli, vt, cursor, lambda: "❯ Saved conversation 07" in vt.full_text())
+        _submit(cli, "/exit")
+        assert cli.wait_exit(timeout=10) == 0
+        _assert_no_screen_takeover(cli.raw_output())
+    finally:
+        cli.close()
+        endpoints.stop()
+
+
 def test_inline_pty_resize_reflows_and_keeps_single_live_region(tmp_path: Path) -> None:
     """Real PTY + TIOCSWINSZ resize with modeled reflow and DSR cursor reports.
 

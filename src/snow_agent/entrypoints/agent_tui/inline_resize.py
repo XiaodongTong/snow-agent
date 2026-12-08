@@ -29,6 +29,7 @@ class FrameSnapshot:
     width: int
     height: int
     cursor: Offset
+    shows_turn_tail: bool = True
 
 
 def _is_trimmable_space_style(style: Any) -> bool:
@@ -426,7 +427,7 @@ class InlineResizeCoordinator:
         frame = self._last_frame
         tail = getattr(self._app, "_turn_tail", None)
         blocks = getattr(tail, "_blocks", None)
-        if above <= 0 or frame is None or not blocks:
+        if above <= 0 or frame is None or not frame.shows_turn_tail or not blocks:
             return
         old_width = max(1, frame.width)
         lines = [tuple(block.lines(old_width)) for block in blocks]
@@ -552,6 +553,7 @@ class InlineResizeCoordinator:
                     width=app.size.width,
                     height=app.size.height,
                     cursor=cursor_position,
+                    shows_turn_tail=screen is app.screen_stack[0],
                 )
                 self._last_rendered = (rendered_body, cursor_position)
                 self._last_height = app.size.height
