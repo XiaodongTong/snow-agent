@@ -33,6 +33,7 @@ from snow_agent.core.agent_loop import (
 )
 from snow_agent.entrypoints import tui
 from snow_agent.entrypoints.agent_tui.inline_resize import (
+    Control_move,
     FrameSnapshot,
     cursor_sub_row,
     erase_live_region_sequence,
@@ -589,6 +590,118 @@ def test_inline_resize_coordinator_buffers_transcript_and_suppresses_stale_displ
                 rendered = "".join(driver.output)
                 assert "\x1b[K" in rendered
                 assert " ❯ hi     " not in rendered
+            finally:
+                app._driver = orig_driver
+
+    asyncio.run(scenario())
+
+
+def test_lines_leaving_the_page_and_the_repaint_are_one_write_parked_at_the_cursor(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Lines that leave the page never reach the terminal on their own.
+
+    The terminal draws the IME composition at its cursor. A write that ends
+    with the cursor on the region's top-left - lines printed, repaint still
+    to come - made the composition flicker there between the two writes. The
+    lines and the repaint that follows them must be one write that starts
+    and ends at the parked cursor, with a single flush. A terminal that
+    reported synchronized output gets that whole write inside one pair of
+    mode 2026 markers; one that did not gets no marker at all.
+    """
+    from textual import messages
+
+    async def scenario() -> None:
+        first, second = make_entries(tmp_path)
+        sessions = {
+            first.id: FakeTuiSession(first, [[]]),
+            second.id: FakeTuiSession(second, [[]]),
+        }
+        app = make_app(tmp_path, sessions, first, second)
+
+        class StubDriver:
+            is_inline = True
+            is_headless = False
+
+            def __init__(self) -> None:
+                self.output: list[str] = []
+                self.flushes = 0
+
+            def _get_terminal_size(self) -> tuple[int, int]:
+                return (app.size.width, app.size.height)
+
+            def write(self, data: str) -> None:
+                self.output.append(data)
+
+            def flush(self) -> None:
+                self.flushes += 1
+
+        def fallback(_screen: Any, _renderable: Any) -> None:
+            raise AssertionError("the inline repaint took the non-inline fallback")
+
+        async with app.run_test(size=(40, 12)) as pilot:
+            await pilot.pause()
+            app_coord = app._resize_coordinator
+            driver = StubDriver()
+            orig_driver = app._driver
+            monkeypatch.setattr(app, "_driver", driver)
+            monkeypatch.setattr(
+                type(app), "is_headless", property(lambda _self: False)
+            )
+            try:
+                assert app._sync_available is False
+
+                app.write_transcript("❯ first line\n")
+                assert len(driver.output) == 1, (
+                    "the lines and the repaint reached the terminal as separate writes:\n"
+                    f"{[write[:60] for write in driver.output]}"
+                )
+                (first_write,) = driver.output
+                assert driver.flushes == 1
+                parked = app._previous_cursor_position
+                assert parked.y > 0, "the cursor did not park on a row below the page"
+                assert first_write.endswith("\x1b[6n" + Control_move(parked))
+
+                driver.output.clear()
+                driver.flushes = 0
+                app.write_transcript("❯ second line\n")
+                (second_write,) = driver.output
+                assert driver.flushes == 1, "the lines and the repaint were not flushed together"
+                assert second_write.startswith(
+                    Control_move(-parked) + "\x1b[0m\r❯ second line\x1b[K\n"
+                )
+                assert second_write.endswith("\x1b[6n" + Control_move(parked))
+                assert app._previous_cursor_position == parked
+                for marker in ("\x1b[?2026h", "\x1b[?2026l"):
+                    assert marker not in first_write + second_write
+
+                # The terminal's report is accepted for the inline driver too.
+                app._on_terminal_supports_synchronized_output(
+                    messages.TerminalSupportsSynchronizedOutput()
+                )
+                assert app._sync_available is True
+                driver.output.clear()
+                driver.flushes = 0
+                app.write_transcript("❯ third line\n")
+                (third_write,) = driver.output
+                assert driver.flushes == 1
+                assert third_write.startswith(
+                    "\x1b[?2026h" + Control_move(-parked) + "\x1b[0m\r❯ third line\x1b[K\n"
+                )
+                assert third_write.endswith("\x1b[6n" + Control_move(parked) + "\x1b[?2026l")
+                assert third_write.count("\x1b[?2026h") == 1
+                assert third_write.count("\x1b[?2026l") == 1
+
+                # A repaint without lines is one synchronized update as well.
+                driver.output.clear()
+                driver.flushes = 0
+                update = InlineUpdate([Strip([Segment(" ❯ hi     ")], cell_length=10)])
+                app_coord.display(app.screen, update, fallback)
+                (frame,) = driver.output
+                assert driver.flushes == 1
+                assert frame.startswith("\x1b[?2026h")
+                assert frame.endswith("\x1b[6n" + Control_move(parked) + "\x1b[?2026l")
+                assert frame.count("\x1b[?2026h") == 1 and frame.count("\x1b[?2026l") == 1
             finally:
                 app._driver = orig_driver
 

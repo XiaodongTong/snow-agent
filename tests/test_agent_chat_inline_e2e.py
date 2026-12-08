@@ -8,7 +8,9 @@ raw byte stream itself - no alternate screen, no motion mouse tracking, transcri
 order for a streamed turn with a real tool call, the view switches, the
 screen reset of /clear and /new, the inline model popup, clean exit
 sequences and EOF disconnect, an idle chat writing nothing while the draft
-cursor stays drawn - plus, via
+cursor stays drawn, a running turn reaching a terminal that reports
+synchronized output as whole updates that each end with the cursor back on
+the input row - plus, via
 a private tmux server, the user-visible scrollback contract: shell lines
 printed before the chat stay above the banner, earlier turns stay
 recoverable from scrollback after they scrolled off the visible pane, the
@@ -119,6 +121,15 @@ _FORBIDDEN_SEQUENCES = (
     b"\x1b[H",
 )
 
+#: Synchronized output (DEC mode 2026). Between both markers a terminal
+#: presents the bytes as one update and keeps showing the cursor it had at
+#: the first one, so the IME composition never follows a frame through the
+#: region's top-left. A terminal that never answered the mode query must not
+#: be sent either marker; one whole update is a block from marker to marker.
+_SYNC_BEGIN = b"\x1b[?2026h"
+_SYNC_END = b"\x1b[?2026l"
+_SYNC_BLOCK_RE = re.compile(rb"\x1b\[\?2026h(.*?)\x1b\[\?2026l", re.S)
+
 #: Status-row badges of the two view switches (the hint row spells the keys
 #: differently: ``ctrl+t final-only`` has no middle dot).
 _TOOL_DETAIL_BADGE = "· tool-detail"
@@ -202,19 +213,38 @@ class ScriptedTurnEndpoints(LocalEndpoints):
         return super().chat_stream_chunks(body)
 
 
-def _plain(cli: PtyCli) -> str:
-    """The accumulated raw stream with escape sequences and CR stripped."""
-    raw = cli.raw_output()
+def _stripped(raw: bytes) -> str:
+    """A raw byte stream with escape sequences and CR stripped."""
     stripped = _ANSI_BYTES_RE.sub(b"", raw).replace(b"\r", b"")
     return stripped.decode("utf-8", "replace")
 
 
-def _assert_no_screen_takeover(raw: bytes) -> None:
+def _plain(cli: PtyCli) -> str:
+    """The accumulated raw stream with escape sequences and CR stripped."""
+    return _stripped(cli.raw_output())
+
+
+def _assert_no_screen_takeover(raw: bytes, *, synchronized: bool = False) -> None:
     """The stream never takes over the screen and pushes Kitty flag 1 once."""
     for forbidden in _FORBIDDEN_SEQUENCES:
         assert forbidden not in raw, f"raw stream contains {forbidden!r}"
+    if not synchronized:
+        for marker in (_SYNC_BEGIN, _SYNC_END):
+            assert marker not in raw, (
+                f"a terminal that never reported mode 2026 was sent {marker!r}"
+            )
     kitty_pushes = raw.count(b"\x1b[>1u")
     assert kitty_pushes == 1, f"expected exactly one Kitty CSI >1u push, got {kitty_pushes}"
+
+
+def _assert_synchronized_updates(raw: bytes) -> list[bytes]:
+    """Every update is one whole block and no marker sits outside one; the blocks."""
+    blocks = _SYNC_BLOCK_RE.findall(raw)
+    rest = _SYNC_BLOCK_RE.sub(b"", raw)
+    assert _SYNC_BEGIN not in rest and _SYNC_END not in rest, (
+        "a synchronized-output marker lies outside one complete update"
+    )
+    return blocks
 
 
 def _wait_plain(cli: PtyCli, needle: str, *, timeout: float = 30.0) -> str:
@@ -267,8 +297,8 @@ def _submit(cli: PtyCli, text: str) -> None:
     cli.send("\r")
 
 
-def _assert_clean_exit_tail(raw: bytes) -> None:
-    _assert_no_screen_takeover(raw)
+def _assert_clean_exit_tail(raw: bytes, *, synchronized: bool = False) -> None:
+    _assert_no_screen_takeover(raw, synchronized=synchronized)
     tail = raw[-500:]
     for sequence in _EXIT_TAIL_SEQUENCES:
         assert sequence in tail, f"exit tail misses {sequence!r}; got {tail!r}"
@@ -1097,6 +1127,13 @@ class _ModeledInlineTerminal:
     window resizes on their own; this models an xterm.js/tmux-like grid so PTY
     tests exercise real post-reflow DSR + CSI 2K clearing and verify cursor
     and live-region invariants.
+
+    ``synchronized`` also answers the mode 2026 query with "set" and models
+    synchronized output: ``updates`` holds the cursor column and the row under
+    it as the terminal shows them at the end of each update. While an update
+    is in progress the terminal keeps the snapshot from its begin marker, the
+    cursor included, so a composition drawn at the cursor stays where that
+    snapshot put it.
     """
 
     def __init__(
@@ -1104,10 +1141,14 @@ class _ModeledInlineTerminal:
         cols: int,
         rows: int,
         responder: Callable[[bytes], None],
+        *,
+        synchronized: bool = False,
     ) -> None:
         self.cols = cols
         self.rows = rows
         self._respond = responder
+        self.synchronized = synchronized
+        self.updates: list[tuple[int, str]] = []
         self.scrollback: list[_VtRow] = []
         self.screen: list[_VtRow] = [_VtRow([]) for _ in range(rows)]
         self.cur_x = 0
@@ -1139,6 +1180,12 @@ class _ModeledInlineTerminal:
         self.cur_x += cw
 
     def _handle_csi(self, params: str, final: str) -> None:
+        if self.synchronized and params.startswith("?2026"):
+            if final == "p":
+                self._respond(b"\x1b[?2026;1$y")  # mode report: set, i.e. supported
+            elif final == "l":
+                self.updates.append((self.cur_x, self.screen[self.cur_y].text()))
+            return
         clean = params.lstrip("?>=<")
         parts = [int(p) if p.isdigit() else 0 for p in clean.split(";")] if clean else []
         n1 = parts[0] if parts else 0
@@ -1667,6 +1714,153 @@ def test_inline_pty_resize_reflows_and_keeps_single_live_region(tmp_path: Path) 
         assert exit_code == 0
         _pump_vt(cli, vt, cursor, duration=0.1)
         _assert_clean_exit_tail(cli.raw_output())
+    finally:
+        cli.close()
+        endpoints.stop()
+
+
+#: Answer rows of the streaming turn: more than the page of the 40-row
+#: terminal keeps, so rows keep leaving it for the scrollback while it runs.
+_STREAM_ROWS = tuple(f"streamed answer row {number:02d}" for number in range(90))
+
+
+class _StreamingTurnEndpoints(LocalEndpoints):
+    """One turn that waits for its first token, thinks, calls a tool, then streams.
+
+    The first response streams thinking and the Write call; the second streams
+    ``_STREAM_ROWS`` one row per chunk with a pause after each, so the page
+    keeps giving its oldest rows to the scrollback while the turn runs.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.first_token_delay = 0.3
+        self.chunk_pause = 0.01
+
+    def chat_stream_chunks(self, body: dict) -> list[str]:
+        turn = len(self.chat_requests)
+        if turn == 1:
+            call = {
+                "index": 0,
+                "id": "call-sync-e2e-1",
+                "type": "function",
+                "function": {
+                    "name": "Write",
+                    "arguments": json.dumps(
+                        {"path": "sync.md", "content": "written by the synchronized e2e turn"}
+                    ),
+                },
+            }
+            return [
+                _sse_delta({"reasoning_content": "thinking line one.\n"}),
+                _sse_delta({"reasoning_content": "thinking line two.\n"}),
+                _sse_delta({"tool_calls": [call]}),
+                _sse_delta({}, finish_reason="tool_calls"),
+                "data: [DONE]\n\n",
+            ]
+        if turn == 2:
+            return [_sse_delta({"content": row + "\n"}) for row in _STREAM_ROWS] + [
+                _sse_delta({}, finish_reason="stop"),
+                "data: [DONE]\n\n",
+            ]
+        return super().chat_stream_chunks(body)
+
+
+def test_inline_running_turn_is_whole_updates_with_the_cursor_kept_on_the_input_row(
+    tmp_path: Path,
+) -> None:
+    """A running turn on a terminal that reports synchronized output.
+
+    Every frame of a running turn carries the terminal cursor through the
+    region's top-left, and the lines leaving the page used to be a write of
+    their own that ended with the cursor left right there. A terminal draws
+    the IME composition at its cursor, so composing while a turn ran made the
+    composition flicker up to that corner. With the mode reported, the turn
+    must reach the terminal as complete updates only - the lines that leave
+    the page and the repaint that follows them in one update, a spinner tick
+    one update, nothing outside an update - and every update must end with
+    the cursor back on the input row. Keystroke echo is an update too.
+    """
+    endpoints = _StreamingTurnEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cli = PtyCli(["agent", "chat"], env=_chat_env(config_dir, endpoints), cwd=workspace)
+    assert cli._master is not None
+
+    def respond(payload: bytes) -> None:
+        if cli._master is not None:
+            try:
+                os.write(cli._master, payload)
+            except OSError:
+                pass
+
+    vt = _ModeledInlineTerminal(100, 40, respond, synchronized=True)
+    try:
+        cursor = _wait_vt(
+            cli, vt, 0, lambda: any(_live_rule(100) in ln for ln in vt.viewport_lines())
+        )
+
+        message = "stream a long answer"
+        cli.wait_for("❯")
+        cli.send_and_wait(message, f"❯ {message}")
+        settled = _settled_length(cli)
+        cursor = _pump_vt(cli, vt, cursor, duration=0.0)
+        typed = cli.raw_output()[:settled]
+        assert typed.endswith(_SYNC_END), (
+            "the draft echo was not sent as a synchronized update although the "
+            f"terminal reported mode 2026; tail:\n{typed[-300:]!r}"
+        )
+
+        first_update = len(vt.updates)
+        start = len(cli.raw_output())
+        cli.send("\r")
+        position = _wait_plain_after(cli, _STREAM_ROWS[-1], start)
+        _wait_plain_after(cli, _IDLE_FRAME_RE, position)  # the turn ended
+        end = _settled_length(cli)
+        cursor = _pump_vt(cli, vt, cursor, duration=0.0)
+
+        turn = cli.raw_output()[start:end]
+        outside = _SYNC_BLOCK_RE.sub(b"", turn)
+        assert not outside, (
+            "the running turn wrote outside a synchronized update; a terminal "
+            "shows every intermediate cursor position of such bytes:\n"
+            f"{outside[:600]!r}"
+        )
+        blocks = _SYNC_BLOCK_RE.findall(turn)
+        texts = [_stripped(block) for block in blocks]
+        # every update carries the whole live region and ends on the input row
+        assert all("❯ Message Snow" in text for text in texts)
+        updates = vt.updates[first_update:]
+        assert len(updates) == len(blocks)
+        assert all("❯ Message Snow" in row for _column, row in updates), (
+            "an update of the running turn ended with the cursor off the input row:\n"
+            f"{[row for _column, row in updates if '❯ Message Snow' not in row][:3]}"
+        )
+        # A row is drawn by the frames of every update until it leaves the page,
+        # which is the last update that shows it. That update is also the one
+        # that prints it: the lines and the repaint that follows are one update.
+        last_shown = {
+            row: max(index for index, text in enumerate(texts) if row in text)
+            for row in _STREAM_ROWS
+        }
+        printed = [row for row, index in last_shown.items() if index < len(blocks) - 1]
+        assert len(printed) >= len(_STREAM_ROWS) // 2, (
+            f"only {len(printed)} answer rows left the page while the turn ran"
+        )
+        assert len(blocks) > len(printed), "no update of the turn was a plain repaint"
+        for row in printed:
+            text = texts[last_shown[row]]
+            assert text.find(row) < text.find("❯ Message Snow"), (
+                f"{row!r} left the page in an update without the repaint that follows it"
+            )
+        assert (workspace / "sync.md").is_file()
+
+        _submit(cli, "/exit")
+        exit_code = cli.wait_exit(timeout=10)
+        assert exit_code == 0, f"/exit ended with {exit_code}"
+        _assert_synchronized_updates(cli.raw_output())
+        _assert_clean_exit_tail(cli.raw_output(), synchronized=True)
     finally:
         cli.close()
         endpoints.stop()
