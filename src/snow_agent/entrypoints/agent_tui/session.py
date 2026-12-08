@@ -18,6 +18,7 @@ from ...core.agent_background import (
 )
 from ...core.agent_events import (
     BackgroundNotificationDelivered,
+    ModelRecoveryWait,
     SteerInjected,
     TextDelta,
     ThinkingDelta,
@@ -56,6 +57,7 @@ from ...core.agent_models import (
     read_api_key,
 )
 from ...core.agent_plan import AUTO, PLAN, mode_of
+from ...core.agent_recovery import PendingRequest, Recovery
 from ...core.agent_usage import ContextUsageSnapshot
 from ...core.errors import SnowError
 from ...core.logutil import log_event
@@ -135,7 +137,10 @@ class ChatSession:
         transcript: TurnTail | None = None,
     ) -> None:
         self.entry = entry
-        self.thinking = _resolved_thinking(entry, thinking)
+        self.thinking = (
+            thinking if getattr(persistence, "pending", None) is not None
+            else _resolved_thinking(entry, thinking)
+        )
         self._tools = tools
         self._session_factory = session_factory
         self._persistence = persistence
@@ -164,6 +169,7 @@ class ChatSession:
         self.stopping = False
         self.streaming_text = False
         self.last_outcome = ""
+        self.model_wait: Recovery | None = None
         self._tools_running: dict[str, str] = {}
         self._exit_pending = False
         #: Latest usage / context snapshot (events or the live session);
@@ -362,6 +368,8 @@ class ChatSession:
                 "turn_in_progress",
                 "A turn is running; stop it (ctrl+c) before starting a goal.",
             )
+        if self.pending_request is not None:
+            self._persistence.require_no_pending()
         self._refuse_goal_in_plan("starting")
         machine = GoalStateMachine(objective=objective, criteria=criteria, budget=budget)
         self._goal = machine
@@ -375,6 +383,8 @@ class ChatSession:
             raise SnowError("invalid_arguments", "No running goal to pause.")
         self.stopping = True
         assert self._goal_runner is not None
+        if self.pending_request is not None:
+            self._persistence.preserve_pending_on_cancel = True
         self._goal_runner.request_pause(STOP_USER_PAUSED)
         self._changed()
 
@@ -395,6 +405,8 @@ class ChatSession:
                 "turn_in_progress",
                 "A manual turn is running; wait for it to finish before resuming.",
             )
+        if self.pending_request is not None and self._pending_goal_prompt() is None:
+            self._persistence.require_no_pending()
         self._refuse_goal_in_plan("resuming")
         if steering:
             machine.add_steering(steering)
@@ -451,6 +463,8 @@ class ChatSession:
             workspace_root=getattr(self._tools, "root", Path.cwd()),
             reviewer_factory=self._build_reviewer_factory(machine),
             persist_turn=self._persist_finished_turn if self._persistence is not None else None,
+            worker_turn=self._worker_stream if self._persistence is not None else None,
+            pending_prompt=self._pending_goal_prompt,
         )
         self._goal_runner = runner
         self._inbox_paused = False
@@ -653,6 +667,52 @@ class ChatSession:
         item = self.recall_pending()
         return item.text if item is not None else None
 
+    @property
+    def pending_request(self) -> PendingRequest | None:
+        return getattr(self._persistence, "pending", None)
+
+    def retry_model_request(self, *, automatic: bool = False) -> None:
+        pending = self.pending_request
+        if pending is None or self.turn_running:
+            if automatic:
+                return
+            raise SnowError("model_recovery_not_found", "No paused model request to retry.")
+        if automatic and not pending.recovery.waiting:
+            self._changed()
+            return
+        if pending.owner == "goal" and self._goal is not None:
+            self.resume_goal()
+            return
+        ticket = self._active = object()
+        self.clear_outcome()
+        self._inbox_paused = False
+        self._notifications_paused = False
+        self._begin_transcript()
+        self._presentation.begin_turn(pending.user_text)
+        self._changed()
+        self._start_worker(self._run_turn(ticket, pending.user_text, resume=True))
+
+    def cancel_model_request(self) -> None:
+        if self.pending_request is None:
+            raise SnowError("model_recovery_not_found", "No pending model request to cancel.")
+        if self.turn_running:
+            self.request_stop()
+            return
+        self._persistence.save_pending(None)
+        self._inbox_paused = True
+        self.last_outcome = "cancelled"
+        self._changed()
+
+    def _worker_stream(self, text: str, key: str, **kwargs: Any) -> Any:
+        pending = self.pending_request
+        return self._persistence.run_turn(
+            self.session, text, key, owner="goal", resume=pending is not None, **kwargs
+        )
+
+    def _pending_goal_prompt(self) -> str | None:
+        pending = self.pending_request
+        return pending.user_text if pending is not None and pending.owner == "goal" else None
+
     def request_stop(self) -> None:
         if self.goal_running:
             if self.stopping:
@@ -677,6 +737,8 @@ class ChatSession:
     def request_exit(self, *, immediate: bool = False) -> None:
         self._exit_pending = True
         if self.turn_running:
+            if self.pending_request is not None:
+                self._persistence.preserve_pending_on_cancel = True
             self.request_stop()
         if immediate or not self.turn_running:
             self._settled = None
@@ -757,7 +819,8 @@ class ChatSession:
         self._set_tools_mode(AUTO)
         self._clear_goal_on_switch()
         self.terminate_all_background(reset=True)
-        thinking = _resolved_thinking(entry, thinking)
+        if self.pending_request is None:
+            thinking = _resolved_thinking(entry, thinking)
         self.session = _call_factory(
             self._session_factory, entry, self._tools, thinking, tuple(history)
         )
@@ -773,6 +836,8 @@ class ChatSession:
         thinking = _resolved_thinking(entry, thinking)
         if entry.id == self.entry.id and thinking == self.thinking:
             return False
+        if self.pending_request is not None:
+            self._persistence.require_no_pending()
         switch = getattr(self.session, "switch_model", None)
         if callable(switch):
             switch(entry, thinking=thinking)
@@ -809,7 +874,10 @@ class ChatSession:
             self.usage_snapshot = snapshot
 
     def _start_next(self) -> None:
-        if self._exit_pending or self.turn_running or self._settled is not None:
+        if (
+            self._exit_pending or self.turn_running or self._settled is not None
+            or self.pending_request is not None
+        ):
             self._changed()
             return
         mgr = self.background_manager
@@ -905,9 +973,14 @@ class ChatSession:
             claimed = False
             try:
                 claimed = True
-                async for event in self.session.run_turn(
-                    notif_text, api_key, initial_notifications=(notif,)
-                ):
+                stream = (
+                    self._persistence.run_turn(
+                        self.session, notif_text, api_key, initial_notifications=(notif,)
+                    ) if self._persistence is not None else self.session.run_turn(
+                        notif_text, api_key, initial_notifications=(notif,)
+                    )
+                )
+                async for event in stream:
                     if self._active is not ticket:
                         return
                     await self._present(event, model)
@@ -933,7 +1006,9 @@ class ChatSession:
             if self._active is ticket:
                 self._finish(ticket)
 
-    async def _run_turn(self, ticket: object, text: str, model_text: str | None = None) -> None:
+    async def _run_turn(
+        self, ticket: object, text: str, model_text: str | None = None, *, resume: bool = False
+    ) -> None:
         """Run one turn: ``text`` is shown and stored, ``model_text`` is sent."""
         if self._active is not ticket:
             return
@@ -956,12 +1031,23 @@ class ChatSession:
                 )
                 return
             try:
-                async for event in self.session.run_turn(model_text or text, api_key):
+                stream = (
+                    self._persistence.run_turn(
+                        self.session, text, api_key, model_text=model_text, resume=resume
+                    ) if self._persistence is not None else self.session.run_turn(
+                        model_text or text, api_key
+                    )
+                )
+                async for event in stream:
                     if self._active is not ticket:
                         return
                     await self._present(event, model)
                     if isinstance(event, TurnFinished):
-                        self._persist_finished_turn(text, event)
+                        self._persist_finished_turn(text, event, recovered=resume)
+            except SnowError as err:
+                if self._active is ticket:
+                    failure = TurnFailed(err.code, err.message, err.next_steps, ())
+                    await self._present(failure, model)
             except Exception:  # noqa: BLE001 - the TUI must survive a broken turn
                 if self._active is ticket:
                     await self._present(
@@ -981,7 +1067,9 @@ class ChatSession:
         if self._transcript is not None:
             self._transcript.begin_capture(new_worker=new_worker)
 
-    def _persist_finished_turn(self, text: str, event: TurnFinished) -> None:
+    def _persist_finished_turn(
+        self, text: str, event: TurnFinished, *, recovered: bool = False
+    ) -> None:
         """Commit one finished turn to the session store (never silently)."""
         persistence = self._persistence
         if persistence is None:
@@ -1001,9 +1089,9 @@ class ChatSession:
                 files=event.files,
                 entry=self.entry,
                 thinking=self.thinking,
-                transcript=capture.render() if capture is not None else None,
+                transcript=capture.render() if capture is not None and not recovered else None,
             )
-            if capture is not None:
+            if capture is not None and not recovered:
                 store = persistence.store
                 session_id, turn_no = stored["session_id"], stored["turn_no"]
                 capture.save = lambda rendered: self._update_turn_transcript(
@@ -1049,6 +1137,9 @@ class ChatSession:
             if self.streaming_text != streaming_text:
                 self.streaming_text = streaming_text
                 self._changed()
+        elif isinstance(event, ModelRecoveryWait):
+            self.model_wait = event.recovery
+            self._changed()
         elif isinstance(event, UsageUpdated):
             self.usage_snapshot = event.snapshot
             self._changed()
@@ -1118,6 +1209,7 @@ class ChatSession:
             self._settled = ticket
             self.stopping = False
             self._tools_running.clear()
+            self.model_wait = None
             self._changed()
             # Only the continuation for this worker releases the FIFO. If a
             # keypress arrives first, submit() appends behind existing drafts.

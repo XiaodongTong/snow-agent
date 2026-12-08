@@ -47,6 +47,7 @@ from .model_transport import (
     _openai_sdk_client,
     _resolve_headers,
     _stream_interrupted,
+    _stream_limit,
 )
 from .provider_catalog import responses_base_urls
 
@@ -171,6 +172,11 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
                     item = _field(event, "item")
                     if _field(item, "type") == "function_call":
                         calls.append(item)
+                elif kind == "response.failed":
+                    error = _field(_field(event, "response"), "error")
+                    if hasattr(error, "model_dump"):
+                        error = error.model_dump()
+                    raise _stream_limit(self._entry, error) or _stream_interrupted(self._entry)
                 elif kind == "response.completed":
                     finished = True
                     # The completed response carries this request's usage.

@@ -54,6 +54,12 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
         "description": "list saved sessions (all: every workspace)",
     },
     {
+        "name": "/retry",
+        "action": "_command_retry",
+        "usage": "/retry [cancel]",
+        "description": "retry or cancel the pending model request",
+    },
+    {
         "name": "/resume",
         "action": "_command_resume",
         "usage": "/resume [ID]",

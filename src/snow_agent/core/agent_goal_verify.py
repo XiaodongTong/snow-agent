@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from .agent_background import format_background_notification
-from .agent_events import TurnCancelled, TurnFailed, TurnFinished
+from .agent_events import ModelRecoveryWait, TurnCancelled, TurnFailed, TurnFinished
 from .agent_goal import (
     CHECK_EXCERPT_BYTES,
     REVIEW_FALLBACK_VERDICT,
@@ -216,10 +216,14 @@ def git_change_hint_sync(root: Path) -> str:
 # ---- reviewer round -----------------------------------------------------------------
 
 
-async def _review_turn_reply(session: Any, prompt: str, api_key: str) -> str:
+async def _review_turn_reply(
+    session: Any, prompt: str, api_key: str, observe: Callable[[Any], None] | None
+) -> str:
     """One reviewer turn reduced to its final reply; failures raise."""
     reply: str | None = None
     async for event in session.run_turn(prompt, api_key):
+        if observe is not None:
+            observe(event)
         if isinstance(event, TurnFinished):
             reply = event.reply
         elif isinstance(event, TurnFailed):
@@ -235,12 +239,14 @@ async def _review_turn_reply(session: Any, prompt: str, api_key: str) -> str:
     return reply
 
 
-async def run_goal_review(*, session: Any, api_key: str, prompt: str) -> ReviewVerdict:
+async def run_goal_review(
+    *, session: Any, api_key: str, prompt: str, observe: Callable[[Any], None] | None = None
+) -> ReviewVerdict:
     """One isolated reviewer round: parse, repair once, fail closed."""
-    reply = await _review_turn_reply(session, prompt, api_key)
+    reply = await _review_turn_reply(session, prompt, api_key, observe)
     verdict = parse_review_verdict(reply)
     if verdict is None:
-        reply = await _review_turn_reply(session, build_reviewer_fix_prompt(), api_key)
+        reply = await _review_turn_reply(session, build_reviewer_fix_prompt(), api_key, observe)
         verdict = parse_review_verdict(reply)
     if verdict is None:
         verdict = REVIEW_FALLBACK_VERDICT
@@ -272,6 +278,8 @@ class GoalRunner:
         workspace_root: Path,
         reviewer_factory: Callable[[], tuple[Any, str]] | None,
         persist_turn: Callable[[str, TurnFinished], None] | None = None,
+        worker_turn: Callable[..., AsyncIterator[Any]] | None = None,
+        pending_prompt: Callable[[], str | None] | None = None,
     ) -> None:
         self._machine = machine
         self._worker = worker_session
@@ -279,6 +287,10 @@ class GoalRunner:
         self._root = workspace_root
         self._reviewer_factory = reviewer_factory
         self._persist_turn = persist_turn
+        self._worker_turn = worker_turn if worker_turn is not None else worker_session.run_turn
+        self._pending_prompt = pending_prompt if pending_prompt is not None else lambda: None
+        self._model_waiting = False
+        self._clock_changed = asyncio.Event()
         self._cancel_event = asyncio.Event()
         self._pause_reason = STOP_USER_INTERRUPTED
         self._active_cancel: Callable[[], None] | None = None
@@ -324,11 +336,24 @@ class GoalRunner:
         or the reviewer.
         """
         while True:
+            self._clock_changed.clear()
+            if self._model_waiting:
+                await self._clock_changed.wait()
+                continue
             remaining = self._machine.remaining_seconds()
             if remaining <= 0:
                 self.request_pause(STOP_MAX_DURATION)
                 return
-            await asyncio.sleep(remaining)
+            try:
+                await asyncio.wait_for(self._clock_changed.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                pass
+
+    def _observe_model_wait(self, event: Any) -> None:
+        if isinstance(event, ModelRecoveryWait):
+            self._model_waiting = event.recovery is not None
+            self._machine.set_model_waiting(self._model_waiting)
+            self._clock_changed.set()
 
     def _round_duration_ms(self) -> int:
         if self._round_started_at is None:
@@ -366,11 +391,13 @@ class GoalRunner:
                     self._git_before = await asyncio.to_thread(
                         git_change_hint_sync, self._root
                     )
-                    steering = machine.take_steering()
+                    pending = self._pending_prompt()
+                    steering = machine.take_steering() if pending is None else ()
                     yield GoalRoundStarted(
                         machine.current_round, machine.budget.max_rounds, steering
                     )
-                    async for event in self._worker_phase(self._round_prompt(steering)):
+                    prompt = self._round_prompt(steering) if pending is None else pending
+                    async for event in self._worker_phase(prompt, recovering=pending is not None):
                         yield event
                     if machine.status != "verifying":
                         break  # paused on a failed or cancelled worker turn
@@ -477,13 +504,14 @@ class GoalRunner:
         terminal: Any = None
         terminal_seen = False
         stream = (
-            self._worker.run_turn(
+            self._worker_turn(
                 prompt, self._worker_key, initial_notifications=initial_notifications
             )
             if initial_notifications
-            else self._worker.run_turn(prompt, self._worker_key)
+            else self._worker_turn(prompt, self._worker_key)
         )
         async for event in stream:
+            self._observe_model_wait(event)
             if isinstance(event, TurnFinished):
                 preview, _clipped = clip_head_tail(event.reply or "", ROUND_PREVIEW_BYTES)
                 merged_files = self._merge_staged_files(
@@ -503,7 +531,10 @@ class GoalRunner:
                 terminal.code,
                 terminal.message,
                 next_steps=tuple(terminal.next_steps or ()),
-                details={"files": _files_payload(tuple(terminal.files))},
+                details={
+                    "files": _files_payload(tuple(terminal.files)),
+                    **({"recovery": terminal.recovery.public()} if terminal.recovery else {}),
+                },
             )
         elif isinstance(terminal, TurnCancelled):
             machine.merge_external_files(tuple(terminal.files))
@@ -551,7 +582,9 @@ class GoalRunner:
             return
         machine.begin_verify("checks")
 
-    async def _worker_phase(self, prompt: str) -> AsyncIterator[GoalEvent]:
+    async def _worker_phase(
+        self, prompt: str, *, recovering: bool = False
+    ) -> AsyncIterator[GoalEvent]:
         """One worker round (plus background continuations); pauses on fail/cancel."""
         machine = self._machine
         if self._cancel_event.is_set():
@@ -564,7 +597,7 @@ class GoalRunner:
         # Deliver any pending background notifications that finished while paused
         # before sending the round prompt so the model has full context.
         bg = getattr(self._worker, "background", None)
-        while bg is not None and bg.has_pending_deliveries:
+        while not recovering and bg is not None and bg.has_pending_deliveries:
             if self._cancel_event.is_set():
                 machine.pause(self._pause_reason)
                 return
@@ -714,7 +747,9 @@ class GoalRunner:
             return
         self._active_cancel = getattr(session, "cancel", None)
         try:
-            verdict = await run_goal_review(session=session, api_key=api_key, prompt=prompt)
+            verdict = await run_goal_review(
+                session=session, api_key=api_key, prompt=prompt, observe=self._observe_model_wait
+            )
         except _GoalInterrupted:
             machine.pause(self._pause_reason)
             return

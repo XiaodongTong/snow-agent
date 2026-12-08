@@ -269,7 +269,8 @@ AGENT_CHAT = _leaf(
         " Every finished turn is persisted into this machine's built-in agent"
         " session store (a dedicated agent_sessions.sqlite3 in the"
         " configuration directory, entirely separate from delegated-task"
-        " storage); a failed or cancelled turn writes nothing. With"
+        " storage). A model quota wait saves the pending request and its tool results."
+        " With"
         " --continue the most recently updated session of the workspace"
         " resumes, with --session ID one specific session resumes (the"
         " session's own workspace applies unless --cwd names exactly that"
@@ -288,6 +289,8 @@ AGENT_CHAT = _leaf(
         " sessions, '/resume [ID]' switches to a saved session (a full-screen"
         " workspace history browser without an argument) and '/new' or '/clear' start a"
         " fresh unsaved session while everything already saved stays on disk."
+        " '/retry' continues a paused model request; '/retry cancel' discards it."
+        " A scheduled request resumes automatically when its saved session is opened."
         " '/goal' runs an iterative goal loop inside the chat"
         " ('/goal [--check CMD]... [--max-rounds N] [--max-stalls N]"
         " [--max-duration DUR] [--check-timeout SEC] [--no-review] OBJECTIVE',"
@@ -399,7 +402,7 @@ AGENT_RUN = _leaf(
     path=("agent", "run"),
     summary="Run one foreground agent task or goal loop and print the final answer.",
     usage=(
-        "snow-agent agent run (--task TEXT | --goal TEXT [--check CMD]...)"
+        "snow-agent agent run [--task TEXT | --goal TEXT [--check CMD]...]"
         " [--config PATH] [--model ID] [--cwd PATH]"
         " [--continue | --session ID]"
     ),
@@ -415,7 +418,9 @@ AGENT_RUN = _leaf(
         " command and its process group and cuts off a web call in flight."
         " Subagent runs isolated sessions with configurable roles."
         " --task runs the task and delivers any background results before"
-        " returning the final reply. --goal opens an iterative goal loop:"
+        " returning the final reply. With --session ID or --continue alone, run"
+        " resumes a pending model request while respecting its saved deadline."
+        " Recovery waits are reported on stderr. --goal opens an iterative goal loop:"
         " each round runs a worker turn and delivers its background results,"
         " then the verification decides"
         " whether to continue - every --check command must exit 0, and an"
@@ -427,14 +432,15 @@ AGENT_RUN = _leaf(
         " gaps do the same. Hard budgets stop the loop instead of spinning:"
         " --max-rounds worker rounds, --max-stalls consecutive stalled rounds"
         " (no file or check progress, or an identical failure fingerprint)"
-        " and --max-duration of accumulated active time (paused time does not"
-        " exist here: the loop runs to a terminal state). Stopping budgets are"
+        " and --max-duration of accumulated active time (model recovery waits"
+        " are excluded). Stopping budgets are"
         " failures with a goal_* error carrying the full goal snapshot in"
         " details.goal; resume later via 'agent chat --session ID'."
         " Every finished worker turn is persisted into this machine's built-in"
         " agent session store (a dedicated agent_sessions.sqlite3 in the"
         " configuration directory, entirely separate from delegated-task"
-        " storage); a failed or cancelled turn writes nothing. With"
+        " storage). A model quota wait saves the pending request and its tool results."
+        " With"
         " --continue the most recently updated session of the workspace"
         " resumes, with --session ID one specific session resumes (the"
         " session's own workspace applies unless --cwd names exactly that"
@@ -532,6 +538,7 @@ AGENT_RUN = _leaf(
         "snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna"
         " --task 'List the markdown files under notes/'",
         "snow-agent agent run --continue --task 'Then summarize what you changed' --json",
+        "snow-agent agent run --session s-9a1b2c3d4e5f6071 --json",
         "snow-agent agent run --goal 'make pytest -q pass for tests/test_new.py'"
         " --check 'pytest -q tests/test_new.py' --json",
         "snow-agent agent run --goal 'write summary.md from notes/'"
@@ -561,11 +568,15 @@ AGENT_RUN = _leaf(
     ),
     errors=(
         ("invalid_task_input", "The --task text is empty."),
+        ("model_recovery_pending", "The session has a pending model request."),
+        ("model_recovery_not_found", "The selected session has no pending model request."),
+        ("model_quota_exhausted", "The provider requires funds or a spending limit change."),
+        ("model_rate_limited", "The model request is paused after provider quota or rate limits."),
         (
             "invalid_arguments",
-            "--task and --goal were both given or neither, a goal-only option"
-            " was used with --task, --no-review came without --check, a --goal"
-            " budget value is invalid or out of range, or both --continue and"
+            "--task and --goal conflict, no task, goal or session was selected,"
+            " a goal-only option was used outside --goal, --no-review came without --check, a"
+            " goal budget is invalid or out of range, or both --continue and"
             " --session were given.",
         ),
         (

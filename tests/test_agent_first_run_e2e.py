@@ -144,6 +144,11 @@ class LocalEndpoints:
                 length = int(self.headers.get("content-length", "0"))
                 body = json.loads(self.rfile.read(length) or b"{}")
                 outer.chat_requests.append(body)
+                error = outer.chat_error()
+                if error is not None:
+                    status, headers, payload = error
+                    self._reply(status, json.dumps(payload).encode(), headers=headers)
+                    return
                 self.send_response(200)
                 self.send_header("content-type", "text/event-stream")
                 self.send_header("transfer-encoding", "chunked")
@@ -166,10 +171,14 @@ class LocalEndpoints:
                 except (BrokenPipeError, ConnectionResetError):
                     return  # the client cancelled mid-stream
 
-            def _reply(self, status: int, body: bytes) -> None:
+            def _reply(
+                self, status: int, body: bytes, *, headers: dict[str, str] | None = None
+            ) -> None:
                 self.send_response(status)
                 self.send_header("content-type", "application/json")
                 self.send_header("content-length", str(len(body)))
+                for key, value in (headers or {}).items():
+                    self.send_header(key, value)
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -181,6 +190,10 @@ class LocalEndpoints:
             target=self._server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
         )
         self._thread.start()
+
+    def chat_error(self) -> tuple[int, dict[str, str], dict] | None:
+        """Optionally reject the recorded chat request before starting its stream."""
+        return None
 
     def chat_stream_chunks(self, body: dict) -> list[str]:
         """SSE payloads of one chat completion; overridable for scripted turns.

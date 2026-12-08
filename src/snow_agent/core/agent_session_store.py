@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .agent_recovery import PendingRequest, decode_pending, encode_pending
 from .agent_session_codec import (
     PAYLOAD_VERSION,
     count_tool_calls,
@@ -119,6 +120,7 @@ class LoadedSession:
     updated_at: str
     messages: tuple[NeutralMessage, ...] = field(default=())
     turns: tuple[ReplayTurn, ...] = ()
+    pending: PendingRequest | None = None
 
 
 def _turn_files(raw: str) -> tuple[dict[str, str], ...]:
@@ -421,6 +423,59 @@ class SessionStore:
 
     # ---- write paths -------------------------------------------------------------
 
+    def save_pending_request(
+        self, session_id: str, cwd: str, model_id: str, thinking: Any,
+        pending: PendingRequest | None,
+    ) -> None:
+        """Store a paired request boundary under the controller's session lock."""
+        validate_session_id(session_id)
+        payload = encode_pending(pending) if pending is not None else None
+        self._ensure_schema()
+        conn = self.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            ensure_supported_version(conn, self.db_path)
+            if pending is None:
+                conn.execute(
+                    "DELETE FROM session_pending_requests WHERE session_id=?", (session_id,)
+                )
+                conn.execute(
+                    "DELETE FROM sessions WHERE session_id=? AND turn_count=0", (session_id,)
+                )
+            else:
+                now = now_iso()
+                row = conn.execute(
+                    "SELECT 1 FROM sessions WHERE session_id=?", (session_id,)
+                ).fetchone()
+                if row is None:
+                    conn.execute(
+                        "INSERT INTO sessions(session_id, seq, cwd, model_id, thinking_json,"
+                        " title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            session_id, next_seq(conn), cwd, model_id, serialize_thinking(thinking),
+                            derive_session_title(pending.user_text), now, now,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE sessions SET model_id=?, thinking_json=?, updated_at=?"
+                        " WHERE session_id=?",
+                        (model_id, serialize_thinking(thinking), now, session_id),
+                    )
+                conn.execute(
+                    "INSERT INTO session_pending_requests VALUES (?, ?)"
+                    " ON CONFLICT(session_id) DO UPDATE SET payload_json=excluded.payload_json",
+                    (session_id, payload),
+                )
+            conn.execute("COMMIT")
+        except sqlite3.Error as err:
+            raise SnowError(
+                "session_persist_failed", "The model request recovery state could not be saved.",
+                details={"session_id": session_id},
+            ) from err
+        finally:
+            conn.close()
+
     def commit_turn(
         self,
         *,
@@ -542,6 +597,9 @@ class SessionStore:
                     "UPDATE sessions SET turn_count = ?, message_count = ?"
                     " WHERE session_id = ?",
                     (turn_no, message_count + len(delta), session_id),
+                )
+                conn.execute(
+                    "DELETE FROM session_pending_requests WHERE session_id=?", (session_id,)
                 )
                 conn.execute("COMMIT")
             except BaseException:
@@ -736,6 +794,10 @@ class SessionStore:
             ).fetchone()
             if row is None:
                 raise self._missing(session_id)
+            pending = conn.execute(
+                "SELECT payload_json FROM session_pending_requests"
+                " WHERE session_id=?", (session_id,)
+            ).fetchone()
             rows = conn.execute(
                 "SELECT turn_no, payload_version, payload_json FROM session_messages"
                 " WHERE session_id = ? ORDER BY msg_index",
@@ -771,6 +833,7 @@ class SessionStore:
             message_count=int(row["message_count"]),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
+            pending=decode_pending(pending["payload_json"]) if pending is not None else None,
             messages=messages,
             turns=tuple(
                 ReplayTurn(
@@ -860,6 +923,10 @@ class SessionStore:
             ).fetchone()
             if row is None:
                 raise self._missing(session_id)
+            pending_row = conn.execute(
+                "SELECT payload_json FROM session_pending_requests"
+                " WHERE session_id=?", (session_id,)
+            ).fetchone()
             turn_sql = (
                 "SELECT * FROM session_turns WHERE session_id = ?"
                 " ORDER BY turn_no DESC"
@@ -899,6 +966,8 @@ class SessionStore:
             "session": self._session_record(row),
             "turns": turns,
         }
+        if pending_row is not None:
+            payload["recovery"] = decode_pending(pending_row["payload_json"]).recovery.public()
         if include_messages:
             payload["messages"] = tuple(
                 {

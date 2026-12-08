@@ -102,6 +102,11 @@ def _cmd_agent_sessions_show(parsed: ParsedInvocation) -> int:
         print(f"thinking: {session['thinking'].get('label')}")
     if session.get("active"):
         print("active: true (held by another running process)")
+    recovery = result.get("recovery")
+    if recovery is not None:
+        limit = f"{recovery['kind']} ({recovery['state']})"
+        deadline = recovery["retry_at"]
+        print(f"model request: {limit}" + (f" · retry at {deadline}" if deadline else ""))
     for turn in result.get("turns") or []:
         print(
             f"  #{turn['turn_no']} {_format_moment(turn.get('created_at'))}"
@@ -118,7 +123,8 @@ def _cmd_agent_sessions_show(parsed: ParsedInvocation) -> int:
     print(f"created: {_format_moment(session.get('created_at'))}")
     print(f"updated: {_format_moment(session.get('updated_at'))}")
     print(f"  next: snow-agent agent chat --session {session['session_id']}")
-    print(f"  next: snow-agent agent run --session {session['session_id']} --task 'TEXT'")
+    task = "" if recovery is not None else " --task 'TEXT'"
+    print(f"  next: snow-agent agent run --session {session['session_id']}{task}")
     return 0
 
 
