@@ -1567,6 +1567,7 @@ def test_narrow_terminal_keeps_input_usable(tmp_path: Path) -> None:
             await wait_until(lambda: app.pending_items, pilot)
             status = str(app.query_one("#status", Static).content)
             # the narrow layout drops the steer/queue hints, keeps stop
+            assert "steering…" in status
             assert "ctrl+c stop" in status
             assert "enter steer" not in status
             assert box.region.height >= 1  # the draft input never collapses

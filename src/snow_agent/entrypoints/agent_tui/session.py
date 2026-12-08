@@ -563,9 +563,9 @@ class ChatSession:
     ) -> InboxItem | None:
         """Enqueue one input; starts the next turn from the idle boundary.
 
-        Steer items submitted while a turn runs are injected by the loop at
-        its next safe step boundary; queue items stay pending until the turn
-        ends. An idle (non-running) submission clears the pause flag and
+        The loop incorporates steer items into the running turn as soon as
+        the history is safe. Queue items stay pending until the turn ends.
+        An idle (non-running) submission clears the pause flag and
         starts immediately unless ``resume_if_paused`` is False, so callers
         can keep a paused inbox paused while the user reorganizes it.
 
@@ -1062,6 +1062,7 @@ class ChatSession:
         elif isinstance(event, SteerInjected):
             # The steers left the inbox at the loop's safe boundary: refresh
             # the pending preview and let the transcript print the block.
+            self.streaming_text = False
             log_event("agent_steer_injected", model=model, count=len(event.items))
             self._changed()
         elif isinstance(event, BackgroundNotificationDelivered):

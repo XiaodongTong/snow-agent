@@ -106,10 +106,9 @@ class TurnFinished:
 class SteerInjected:
     """Pending steer messages injected at a safe step boundary.
 
-    Emitted only after every tool call of the finished batch is paired with
-    its result (or after a tool-free response), never mid-stream and never
-    inside a tool batch. The messages are already part of the neutral history
-    when this event is yielded; queue items are never included.
+    The history is fully paired when this is emitted: a replaced model
+    stream has closed, a tool batch has finished, or a tool-free response
+    has completed. The steer messages are already in the neutral history.
     """
 
     items: tuple[InboxItem, ...]

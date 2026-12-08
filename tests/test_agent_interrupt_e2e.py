@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -430,6 +431,7 @@ def test_chat_steering_injects_at_boundary_and_queue_starts_next_turn(
         # steer while the 4s Bash runs: enter goes to the steer channel
         _press(cli, "focus on the README", gap=0.2)
         _press(cli, "\r", gap=0.2)
+        cli.wait_for("steering…", timeout=3)
         # ctrl+n queues a follow-up for after the turn
         _press(cli, "afterwards list tests", gap=0.2)
         _press(cli, "\x0e", gap=0.2)
@@ -457,6 +459,43 @@ def test_chat_steering_injects_at_boundary_and_queue_starts_next_turn(
         exit_code = cli.wait_exit(timeout=10)
         assert exit_code == 0, f"the chat exited with {exit_code}"
     finally:
+        cli.close()
+        endpoints.stop()
+
+
+def test_chat_steer_restarts_a_model_request_waiting_for_answer(tmp_path: Path) -> None:
+    release = threading.Event()
+
+    class WaitingEndpoints(LocalEndpoints):
+        def chat_stream_chunks(self, body: dict) -> list[str]:
+            if _last_user_text(body) == "original request":
+                release.wait(30)
+            return super().chat_stream_chunks(body)
+
+    endpoints = WaitingEndpoints()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cli = PtyCli(
+        ["agent", "chat"], env=_chat_env(tmp_path / "config", endpoints), cwd=workspace
+    )
+    try:
+        cli.wait_for("/workspace")
+        cli.send_and_wait("original request", "original request")
+        cli.send("\r")
+        _wait_chat_requests(endpoints, 1)
+
+        cli.send_and_wait("correction", "correction")
+        cli.send("\r")
+        cli.wait_for("↳ steer: correction", timeout=5)
+        _wait_chat_requests(endpoints, 2)
+        assert not release.is_set()
+        second = endpoints.chat_requests[1]["messages"]
+        assert second[-2:] == [
+            {"role": "user", "content": "original request"},
+            {"role": "user", "content": "correction"},
+        ]
+    finally:
+        release.set()
         cli.close()
         endpoints.stop()
 

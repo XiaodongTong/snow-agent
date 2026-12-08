@@ -2670,6 +2670,43 @@ def test_boundary_one_merges_pending_steers_into_one_event(tmp_path, monkeypatch
     assert injected[0].texts == ("steer one", "steer two")
 
 
+def test_steer_replaces_streaming_reply_without_running_proposed_tools(tmp_path, monkeypatch):
+    session, fake, _tools = _make_session(tmp_path, monkeypatch, [])
+    waiting = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def first_stream() -> Any:
+        try:
+            yield AdapterTextDelta("unfinished reply")
+            yield _glob_call("proposed_call")
+            waiting.set()
+            await asyncio.Future()
+        finally:
+            closed.set()
+
+    fake.script = [first_stream, _final("adjusted")]
+
+    async def drive() -> list:
+        async def collect() -> list:
+            return [event async for event in session.run_turn("task", "key-1")]
+
+        turn = asyncio.create_task(collect())
+        try:
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+            session.inbox.enqueue("pivot", "steer")
+            return await asyncio.wait_for(turn, timeout=5)
+        finally:
+            if not turn.done():
+                turn.cancel()
+                await asyncio.gather(turn, return_exceptions=True)
+
+    events = [event for event in asyncio.run(drive()) if not isinstance(event, UsageUpdated)]
+    assert closed.is_set()
+    assert [type(event) for event in events] == [TextDelta, SteerInjected, TextDelta, TurnFinished]
+    assert events[1].texts == ("pivot",)
+    assert [message["content"] for message in fake.requests[1]["history"]] == ["task", "pivot"]
+
+
 def test_steer_injected_after_tool_free_response(tmp_path, monkeypatch):
     """Boundary 2: a tool-free response continues instead of finishing."""
     session, fake, _tools = _make_session(tmp_path, monkeypatch, [])
