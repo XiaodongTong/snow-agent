@@ -588,7 +588,7 @@ def test_running_enter_steers_and_ctrl_n_queues_fifo(tmp_path: Path) -> None:
             await pilot.press("enter")
             # the scripted boundary drains the steer exactly once
             await wait_until(
-                lambda: "↳ steer: steer now" in transcript_lines(app), pilot
+                lambda: "❯ steer now" in transcript_lines(app), pilot
             )
             assert app.pending_steers == ()
             # ctrl+n goes to the queue channel: never injected mid-turn
@@ -1320,7 +1320,7 @@ def test_queue_view_distinguishes_steer_and_queue_and_stays_within_4_lines(
             await pilot.press("ctrl+n")
             await wait_until(lambda: view.display is True, pilot)
             content = str(view.content)
-            assert "steer [1] steer item" in content
+            assert content.splitlines()[0] == "queued · steer item"
             assert "queue [1] queued item" in content
             # three more queue items: the preview caps at 4 lines total
             for extra in ("q3", "q4", "q5"):
@@ -1561,7 +1561,7 @@ def test_narrow_terminal_keeps_input_usable(tmp_path: Path) -> None:
             await wait_until(lambda: app.pending_items, pilot)
             status = str(app.query_one("#status", Static).content)
             # the narrow layout drops the steer/queue hints, keeps stop
-            assert "steering…" in status
+            assert "queued · steer item" in str(app.query_one("#queue-view", Static).content)
             assert "ctrl+c stop" in status
             assert "enter steer" not in status
             assert box.region.height >= 1  # the draft input never collapses

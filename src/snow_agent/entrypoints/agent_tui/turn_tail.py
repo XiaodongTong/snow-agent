@@ -62,10 +62,12 @@ class _Text:
     thinking = False
 
     def __init__(
-        self, closed: str, opened: str | None = None, *, call_id: str | None = None
+        self, closed: str, opened: str | None = None, *, call_id: str | None = None,
+        waiting: str | None = None,
     ) -> None:
         self.call_id = call_id
         self.expanded = False
+        self.waiting = _rich_rows(waiting) if waiting is not None else None
         self.update(closed, opened)
 
     def update(self, closed: str, opened: str | None = None) -> None:
@@ -76,9 +78,10 @@ class _Text:
 
     def rich_lines(self, width: int) -> list[Text]:
         """Styled rows the block takes on the page, folded when narrower."""
+        rows = self.waiting if self.waiting is not None else self._rich_rows[int(self.expanded)]
         return [
             row
-            for line in self._rich_rows[int(self.expanded)]
+            for line in rows
             for row in wrap_styled_cells(line, width)
         ]
 
@@ -101,6 +104,8 @@ class _Text:
             return False
         closed, opened = self._shapes
         self.update(_cut_leading_lines(closed, count), _cut_leading_lines(opened, count))
+        if self.waiting is not None:
+            self.waiting = self.waiting[count:]
         shown = self._shapes[int(self.expanded)]
         return not shown.strip()
 
@@ -203,6 +208,23 @@ class TurnTail(Static):
             return
         if chunk.strip():
             self._keep(_Text(chunk if chunk.endswith("\n") else chunk + "\n"))
+
+    def show_steer(self, message: str, waiting: str) -> None:
+        if not self._holding():
+            self.emit(message)
+            return
+        row = _Text(message, waiting=waiting)
+        self._record(row)
+        self._keep(row)
+
+    def settle_steers(self) -> None:
+        changed = False
+        for block in self._blocks:
+            if isinstance(block, _Text) and block.waiting is not None:
+                block.waiting = None
+                changed = True
+        if changed:
+            self._changed()
 
     def handle_thinking(self, kind: str, text: str) -> bool:
         """Route one thinking notice to the segment it belongs to."""

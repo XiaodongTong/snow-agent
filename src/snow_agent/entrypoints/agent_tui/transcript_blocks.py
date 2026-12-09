@@ -69,6 +69,9 @@ class _BlockEmitter:
         # where ``phase`` is ``"start"`` or ``"finish"`` so the live page shows
         # in-progress rows at their exact position and converges them in place.
         self.on_tool_event: Callable[[str, str, str, str], None] | None = None
+        # A pending user message has a live prefix and a regular scrollback form.
+        self.on_steer_row: Callable[[str, str], None] | None = None
+        self.on_steer_settled: Callable[[], None] | None = None
         # ``(tool name, arguments)`` of a starting Plan-mode tool, once the
         # narration settled: its card covers the live page, so the host
         # settles the page into the scrollback first.
@@ -274,8 +277,6 @@ class _BlockEmitter:
             return style
         fallbacks: dict[str, tuple[Style | None, ...]] = {
             "user_prefix": (palette.user,),
-            "steer": (palette.user,),
-            "steer_prefix": (palette.steer, palette.user),
             "thinking_icon": (palette.thinking,),
             "tool_running": (palette.tool, palette.note),
             "tool_ok": (palette.success, palette.files, palette.tool),
@@ -343,9 +344,10 @@ class _BlockEmitter:
                 entries.append((Text(row, style=b_style or ""), ""))
         return entries
 
-    def _user_entries(self, text: str) -> list[tuple[str | Text, str]]:
+    def _user_entries(self, text: str, *, waiting: bool = False) -> list[tuple[str | Text, str]]:
         return self._anchored_entries(
-            text, indent=2, prefix="❯ ", prefix_key="user_prefix", body_key="user"
+            text, indent=2, prefix="◌ " if waiting else "❯ ",
+            prefix_key="warning" if waiting else "user_prefix", body_key="user",
         )
 
     def _render_markdown(self, source: str) -> list[str]:

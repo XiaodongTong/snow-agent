@@ -169,7 +169,7 @@ class ChatSession:
         self._notifications_paused = False
         self.stopping = False
         self.streaming_text = False
-        self.awaiting_steered_response = False
+        self.awaiting_steered_reply = False
         self.last_outcome = ""
         self.model_wait: Recovery | None = None
         self._tools_running: dict[str, str] = {}
@@ -1163,8 +1163,6 @@ class ChatSession:
         outcome = None
         if isinstance(event, (ThinkingDelta, TextDelta)):
             streaming_text = isinstance(event, TextDelta)
-            if streaming_text:
-                self.awaiting_steered_response = False
             if self.streaming_text != streaming_text:
                 self.streaming_text = streaming_text
                 self._changed()
@@ -1175,7 +1173,6 @@ class ChatSession:
             self.usage_snapshot = event.snapshot
             self._changed()
         elif isinstance(event, ToolCallStarted):
-            self.awaiting_steered_response = False
             self._tools_running[event.call_id] = event.name
             self._changed()
         elif isinstance(event, ToolCallFinished):
@@ -1183,9 +1180,9 @@ class ChatSession:
             self.streaming_text = False
             self._changed()
         elif isinstance(event, SteerInjected):
-            # Keep the acknowledgement visible after the pending preview clears.
+            # Keep steering visible after the pending preview clears.
             self.streaming_text = False
-            self.awaiting_steered_response = True
+            self.awaiting_steered_reply = True
             log_event("agent_steer_injected", model=model, count=len(event.items))
             self._changed()
         elif isinstance(event, BackgroundNotificationDelivered):
@@ -1213,6 +1210,9 @@ class ChatSession:
             if terminal_usage is not None:
                 self.usage_snapshot = terminal_usage
         await self._presentation.show_event(event)
+        if self.awaiting_steered_reply and getattr(self._presentation, "reply_visible", False):
+            self.awaiting_steered_reply = False
+            self._changed()
         if isinstance(event, TurnFailed):
             log_event(
                 "agent_turn_end",
@@ -1241,7 +1241,7 @@ class ChatSession:
             self._settled = ticket
             self.stopping = False
             self._tools_running.clear()
-            self.awaiting_steered_response = False
+            self.awaiting_steered_reply = False
             self.model_wait = None
             self._changed()
             # Only the continuation for this worker releases the FIFO. If a

@@ -470,7 +470,7 @@ def test_live_activity_and_previews_stay_with_the_composer(tmp_path: Path) -> No
             box.text = "queue item"
             await pilot.press("ctrl+n")
             await pilot.pause()
-            assert "steer [1] steer item" in str(queue.content)
+            assert str(queue.content).splitlines()[0] == "queued · steer item"
             assert "queue [1] queue item" in str(queue.content)
             assert page.region.bottom == queue.region.y
             assert queue.region.bottom == composer.region.y
@@ -1030,6 +1030,7 @@ def test_steer_injection_prints_in_timeline_order(tmp_path: Path) -> None:
     """The steer block lands after the finished tool rows, before the answer."""
     from _agent_tui_harness import DrainSteer
 
+    show_reply, finish = asyncio.Event(), asyncio.Event()
     first, second = make_entries(tmp_path)
     session = FakeTuiSession(
         first,
@@ -1041,8 +1042,11 @@ def test_steer_injection_prints_in_timeline_order(tmp_path: Path) -> None:
                     name="Glob", call_id="c1", ok=True, result={"ok": True, "data": {}}
                 ),
                 DrainSteer(wait=True),
-                TextDelta("pivot done.\n"),
-                TurnFinished("pivot done.\n", ()),
+                TextDelta("pivot"),
+                show_reply,
+                TextDelta(" done.\n\n"),
+                finish,
+                TurnFinished("pivot done.\n\n", ()),
             ]
         ],
     )
@@ -1058,14 +1062,23 @@ def test_steer_injection_prints_in_timeline_order(tmp_path: Path) -> None:
             await type_text(pilot, "look in notes/")
             await pilot.press("enter")
             await wait_until(
-                lambda: "↳ steer: look in notes/" in transcript_lines(app), pilot
+                lambda: "❯ look in notes/" in transcript_lines(app), pilot
             )
+            await wait_until(lambda: app._chat.streaming_text, pilot)
+            status = app.query_one("#status", Static)
+            assert "enter steer" not in str(status.content)
+            assert "pivot" not in transcript(app)
+
+            show_reply.set()
+            await wait_until(lambda: "enter steer" in str(status.content), pilot)
+            assert "pivot done." in transcript_lines(app)
+            finish.set()
             await wait_until(lambda: not app.turn_running, pilot)
             lines = transcript_lines(app)
             order = [
                 lines.index("checking files."),
                 lines.index("✓ Glob *.md · ok"),
-                lines.index("↳ steer: look in notes/"),
+                lines.index("❯ look in notes/"),
                 lines.index("pivot done."),
             ]
             assert order == sorted(order)

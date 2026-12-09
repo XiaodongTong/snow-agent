@@ -99,7 +99,15 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
 
     async def show_event(self, event: TurnEvent) -> None:
         """Present one loop event; sync work behind the session's await."""
+        had_reply = self.reply_visible
         self._show_event(event)
+        if self.on_steer_settled is not None and self.reply_visible and not had_reply:
+            self.on_steer_settled()
+
+    @property
+    def reply_visible(self) -> bool:
+        """Whether reply text has been rendered since the turn or latest steer began."""
+        return self._text_emitted
 
     def _show_event(self, event: TurnEvent) -> None:
         if isinstance(event, UsageUpdated):
@@ -129,6 +137,7 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
             # block itself prints in both modes - it is a user-authored
             # boundary explaining the coming change of direction.
             self._drop_or_flush_answer()
+            self._text_emitted = False
             self._steer_block(event.items)
         elif isinstance(event, BackgroundNotificationDelivered):
             self._close_thinking()
@@ -179,6 +188,8 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
         """
         self._close_thinking()
         self._flush_answer()
+        if self.on_steer_settled is not None:
+            self.on_steer_settled()
         self._abandon_calls()
         self._reset_turn()
 
