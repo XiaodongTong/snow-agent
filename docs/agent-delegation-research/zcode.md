@@ -116,7 +116,7 @@ open "zcode://workspace/open?path=%2Fpath%2Fto%2Fproject"
 ```text
 ┌────────────────────────────────────────────────────────┐
 │  Electron GUI Window (Renderer Process)                │
-│  - 负责侧边栏任务树、Chat 对话流、Diff 渲染                │
+│  - 负责任务树、Chat 对话流、Diff 渲染                      │
 └───────────────────────────▲────────────────────────────┘
                             │ MessagePort (IPC 实时总线)
 ┌───────────────────────────▼────────────────────────────┐
@@ -130,7 +130,7 @@ open "zcode://workspace/open?path=%2Fpath%2Fto%2Fproject"
 └────────────────────────────────────────────────────────┘
 ```
 
-1. **界面纯事件驱动**：桌面客户端的对话流、侧栏任务树与代码 Diff 渲染不是靠定时轮询本地 SQLite 数据库实现的，而是完全由主窗口绑定的 `windowHostProcess`（`zcode-host-local`）通过 `MessagePort` 实时推送事件（`task_created`、`task_step`、`task_updated`）来驱动。
+1. **界面纯事件驱动**：桌面客户端的对话流、任务树与代码 Diff 渲染不是靠定时轮询本地 SQLite 数据库实现的，而是完全由主窗口绑定的 `windowHostProcess`（`zcode-host-local`）通过 `MessagePort` 实时推送事件（`task_created`、`task_step`、`task_updated`）来驱动。
 2. **CLI 进程完全脱节**：直接使用 `node zcode.cjs` 启动时，它是一个脱离桌面 Electron 主进程的独立 CLI 实例。它在执行完毕后虽然会将记录写入 `tasks-index.sqlite`，但**没有任何机制通知已有桌面窗口的渲染进程刷新视图**。
 3. **结论**：直接执行 `node zcode.cjs` 适合无人值守的纯后台脚本，但**完全无法满足“让桌面端用户看到任务与回复”的需求**。
 
