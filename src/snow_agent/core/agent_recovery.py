@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 
+from .agent_inbox import SessionInbox
 from .agent_session_codec import deserialize_message, serialize_message
 from .agent_tools import FileChange
 from .errors import SnowError
@@ -49,6 +50,16 @@ class Recovery:
         return datetime.fromtimestamp(self.retry_at, timezone.utc).isoformat(
             timespec="seconds"
         ).replace("+00:00", "Z")
+
+    def keeps_wait(self, forced: bool, signal: LimitSignal) -> bool:
+        """Whether a probe a steer forced hit the same short wait's limit.
+
+        User input does not spend the automatic retries: the same limit
+        re-arms that wait. A deferred probe still counts.
+        """
+        return (
+            forced and self.waiting and not self.deferred and signal.kind == self.kind
+        )
 
     def public(self) -> dict[str, Any]:
         return {
@@ -108,8 +119,7 @@ def schedule_retry(
     return state
 
 
-async def wait_for_retry(retry_at: float, cancel: asyncio.Event) -> None:
-    """Wait on the cancel signal with a wall-clock deadline."""
+async def _wait_until(retry_at: float, cancel: asyncio.Event) -> None:
     while not cancel.is_set():
         delay = retry_at - time.time()
         if delay <= 0:
@@ -118,6 +128,30 @@ async def wait_for_retry(retry_at: float, cancel: asyncio.Event) -> None:
             await asyncio.wait_for(cancel.wait(), timeout=min(delay, 60))
         except asyncio.TimeoutError:
             pass
+
+
+async def wait_for_retry(
+    retry_at: float, cancel: asyncio.Event, inbox: SessionInbox | None = None
+) -> bool:
+    """Wait on the cancel signal with a wall-clock deadline, or for a steer.
+
+    Returns whether a steer is pending: it ends the wait, so the request is
+    retried at once with it instead of holding the user's input to the
+    deadline. The caller checks the cancel signal itself.
+    """
+    if inbox is None:
+        await _wait_until(retry_at, cancel)
+        return False
+    loop = asyncio.get_running_loop()
+    deadline = loop.create_task(_wait_until(retry_at, cancel))
+    steer = loop.create_task(inbox.wait_for_steer())
+    try:
+        await asyncio.wait({deadline, steer}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        deadline.cancel()
+        steer.cancel()
+        await asyncio.gather(deadline, steer, return_exceptions=True)
+    return inbox.has_steers
 
 
 @dataclass(frozen=True)

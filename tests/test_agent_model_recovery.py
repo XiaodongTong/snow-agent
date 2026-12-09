@@ -210,6 +210,84 @@ def test_wait_can_be_cancelled_without_another_request(tmp_path: Path):
         endpoint.stop()
 
 
+class ModelQuotaEndpoint(LocalEndpoints):
+    """``e2e-chat-model`` is out of quota for an hour; ``spare-model`` answers."""
+
+    def chat_error(self):
+        if self.chat_requests[-1]["model"] == "e2e-chat-model":
+            error = {"code": "rate_limit_exceeded", "message": "Tokens per min (TPM)"}
+            return 429, {"Retry-After": "3600"}, {"error": error}
+        return None
+
+
+def _two_model_env(config_dir: Path, endpoints: LocalEndpoints) -> dict[str, str]:
+    config_dir.mkdir(parents=True, exist_ok=True)
+    (config_dir / "models.yaml").write_text(
+        f"""\
+default_model: e2e/e2e-chat-model
+providers:
+  - id: e2e
+    protocol: openai
+    base_url: {endpoints.base_url}
+    api_key_file: k.env
+    models:
+      - id: e2e-chat-model
+      - id: spare-model
+""",
+        encoding="utf-8",
+    )
+    (config_dir / "k.env").write_text("e2e-chat-key\n", encoding="utf-8")
+    return {"SNOW_AGENT_CONFIG_DIR": str(config_dir)}
+
+
+def _user_texts(body: dict) -> list[str]:
+    return [
+        message["content"] for message in body["messages"] if message.get("role") == "user"
+    ]
+
+
+@pytest.mark.e2e
+@pytest.mark.skipif(os.name != "posix", reason="the PTY harness is POSIX-only")
+def test_chat_input_is_never_held_by_a_quota_wait_or_a_paused_request(tmp_path: Path):
+    """Enter ends the quota wait; a paused request follows the model switch."""
+    endpoint = ModelQuotaEndpoint()
+    store = SessionStore(tmp_path / "config")
+    env = _two_model_env(store.base_dir, endpoint)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    chat = PtyCli(["agent", "chat"], env=env, cwd=workspace)
+    try:
+        chat.wait_for("/workspace")
+        _press(chat, "original task", "\r", gap=0.15)
+        chat.wait_for("retry at")
+        # enter retries at once with the steer instead of waiting an hour;
+        # the still-limited probe pauses the request with the steer kept
+        _press(chat, "continue", "\r", gap=0.15)
+        chat.wait_for("error[model_rate_limited]")
+        chat.wait_for("/retry · /retry cancel")
+        # the paused request no longer pins the exhausted model
+        _press(chat, "/model e2e/spare-model", "\r", gap=0.15)
+        chat.wait_for("Switched to e2e/spare-model.")
+        _press(chat, "go on", "\r", gap=0.15)
+        chat.wait_for("(done)", timeout=30)
+        limited = [body for body in endpoint.chat_requests if body["model"] == "e2e-chat-model"]
+        spare = [body for body in endpoint.chat_requests if body["model"] == "spare-model"]
+        assert len(limited) == 2 and len(spare) == 1
+        assert _user_texts(spare[0])[-3:] == ["original task", "continue", "go on"]
+        screen = chat.screen_text()
+        assert "queue [1]" not in screen and "model_recovery_pending" not in screen
+        assert "↳ steer: continue" in screen and "↳ steer: go on" in screen
+        _press(chat, "/exit", "\r", gap=0.15)
+        assert chat.wait_exit() == 0
+        rows = store.list_sessions()["sessions"]
+        assert len(rows) == 1
+        saved = store.load_session(rows[0].session_id)
+        assert saved.pending is None and saved.turn_count == 1
+    finally:
+        chat.close()
+        endpoint.stop()
+
+
 @pytest.mark.e2e
 def test_cli_budget_block_requires_manual_resume_without_rerunning_the_tool(tmp_path):
     endpoint = QuotaEndpoint(after="0", error={"code": "insufficient_quota"})
