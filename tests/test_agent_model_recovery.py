@@ -7,6 +7,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -244,6 +245,51 @@ def _user_texts(body: dict) -> list[str]:
     return [
         message["content"] for message in body["messages"] if message.get("role") == "user"
     ]
+
+
+@pytest.mark.e2e
+@pytest.mark.skipif(os.name != "posix", reason="the PTY harness is POSIX-only")
+def test_chat_shows_steer_confirmation_and_a_renewed_quota_wait(tmp_path: Path):
+    release_retry = threading.Event()
+
+    class RepeatedQuotaEndpoint(QuotaEndpoint):
+        def chat_error(self):
+            if len(self.chat_requests) == 2:
+                release_retry.wait(timeout=15)
+                return 429, {"Retry-After": self.after}, {"error": self.error}
+            return super().chat_error()
+
+    endpoint = RepeatedQuotaEndpoint(after="60", tools=False)
+    store = SessionStore(tmp_path / "config")
+    chat = PtyCli(["agent", "chat"], env=_chat_env(store.base_dir, endpoint), cwd=tmp_path)
+    try:
+        chat.wait_for("e2e-chat-model")
+        _press(chat, "original task", "\r", gap=0.15)
+        chat.wait_for("retry at")
+        sid = store.list_sessions()["sessions"][0].session_id
+        pending = store.load_session(sid).pending
+        assert pending is not None and pending.recovery.deadline is not None
+
+        before = len(chat.raw_output())
+        _press(chat, "first steer", "\r", gap=0.15)
+        chat.wait_for("↳ steer: first steer", after=before, timeout=5)
+        chat.wait_for("steer applied · awaiting reply…", after=before, timeout=5)
+        release_retry.set()
+        chat.wait_for(
+            f"steer applied · limited again · retry at {pending.recovery.deadline}",
+            after=before, timeout=5,
+        )
+        assert _user_texts(endpoint.chat_requests[1])[-2:] == ["original task", "first steer"]
+
+        _press(chat, "second steer", "\r", gap=0.15)
+        chat.wait_for("echo: second steer (done)", timeout=5)
+        assert _user_texts(endpoint.chat_requests[2])[-3:] == [
+            "original task", "first steer", "second steer",
+        ]
+    finally:
+        release_retry.set()
+        chat.close()
+        endpoint.stop()
 
 
 @pytest.mark.e2e
