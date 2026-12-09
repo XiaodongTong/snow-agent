@@ -199,11 +199,15 @@ def render_banner_rows(
     title_row = _format_title_line(title, right_width, styled=styled)
     model_row = _format_model_line(model, right_width, styled=styled)
     # Center the metadata block symmetrically beside the 6-row snowflake:
-    # - with workspace: rows 1 (title), 3 (model), 4 (workspace) -> 1 row top & bottom
+    # - with workspace: rows 1–4 (title, rule, model, workspace) -> 1 row top & bottom
     # - without workspace: rows 2 (title), 3 (model) -> 2 rows top & bottom
     if workspace:
         info_by_row: dict[int, Text] = {
             1: title_row,
+            2: Text(
+                "─" * title_row.cell_len,
+                style=SNOW_COLORS["divider"] if styled else "",
+            ),
             3: model_row,
             4: _format_workspace_line(workspace, branch, right_width, styled=styled),
         }

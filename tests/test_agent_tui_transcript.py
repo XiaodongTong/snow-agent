@@ -158,7 +158,9 @@ def test_wide_banner_renders_nordic_starflake_logo_and_metadata() -> None:
     assert "\x1b[38;2;" in raw
     lines = strip_sgr(raw).splitlines()
     assert len(lines) == 6
-    assert "snow-agent 0.4.0" in lines[1]
+    title_start = lines[1].index("snow-agent 0.4.0")
+    assert lines[2].index("─") == title_start
+    assert lines[2][title_start:] == "─" * cell_len(lines[1][title_start:])
     assert "MiniMax-M3.1-Flash · medium" in lines[3]
     assert "~/workingspace/snow-agent (main)" in lines[4]
     assert all(cell_len(line) <= 80 for line in lines)
