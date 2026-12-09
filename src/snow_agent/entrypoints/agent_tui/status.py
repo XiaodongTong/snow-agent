@@ -308,5 +308,5 @@ def _model_rich(model: str, thinking: str, cells: int) -> Text:
         return Text(clip_cells(model + suffix, cells), style=SNOW_COLORS["tool"])
     out = Text(clip_cells(model, cells - cell_len(suffix)), style=SNOW_COLORS["tool"])
     out.append(SEPARATOR, style=SNOW_COLORS["divider"])
-    out.append(thinking, style=SNOW_COLORS["accent"])
+    out.append(thinking, style=SNOW_COLORS["secondary"])
     return out

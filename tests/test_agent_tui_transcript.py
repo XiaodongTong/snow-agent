@@ -125,7 +125,7 @@ def test_wide_banner_renders_nordic_starflake_logo_and_metadata() -> None:
     )
     from snow_agent.entrypoints.agent_tui.palette import default_transcript_palette
 
-    # Bitmap is 12x13 and both horizontally and vertically symmetric.
+    # Bitmap is 12x13 (6x13 half-block cells) and both horizontally and vertically symmetric.
     assert len(SNOWFLAKE_PIXELS) == LOGO_HEIGHT * 2 == 12
     assert all(len(row) == LOGO_WIDTH == 13 for row in SNOWFLAKE_PIXELS)
     assert all(row == row[::-1] for row in SNOWFLAKE_PIXELS)
@@ -135,6 +135,15 @@ def test_wide_banner_renders_nordic_starflake_logo_and_metadata() -> None:
     plain_logo = render_snowflake_logo(styled=False)
     assert len(plain_logo) == LOGO_HEIGHT
     assert all(row.cell_len == LOGO_WIDTH and not row.spans for row in plain_logo)
+
+    # Styled logo uses saturated colors readable on white/light backgrounds (no near-white pixels).
+    styled_logo = render_snowflake_logo(styled=True)
+    for row in styled_logo:
+        for span in row.spans:
+            for color in (span.style.color, span.style.bgcolor):
+                if color is not None and color.triplet is not None:
+                    r, g, b = color.triplet
+                    assert min(r, g, b) < 200, f"logo color too pale on white background: {color}"
 
     # Wide styled banner emits one chunk, 6 rows, with RGB frost colors and metadata.
     writer, rec = make_writer(width=80, palette=default_transcript_palette())
@@ -150,8 +159,8 @@ def test_wide_banner_renders_nordic_starflake_logo_and_metadata() -> None:
     lines = strip_sgr(raw).splitlines()
     assert len(lines) == 6
     assert "snow-agent 0.4.0" in lines[1]
-    assert "MiniMax-M3.1-Flash · medium" in lines[2]
-    assert "~/workingspace/snow-agent (main)" in lines[3]
+    assert "MiniMax-M3.1-Flash · medium" in lines[3]
+    assert "~/workingspace/snow-agent (main)" in lines[4]
     assert all(cell_len(line) <= 80 for line in lines)
 
     # Long workspace clips cleanly on one line without breaking logo alignment.
@@ -165,7 +174,7 @@ def test_wide_banner_renders_nordic_starflake_logo_and_metadata() -> None:
     narrow_lines = rec2.text.splitlines()
     assert len(narrow_lines) == 6
     assert all(cell_len(line) <= 48 for line in narrow_lines)
-    assert "medium" in narrow_lines[2]
+    assert "medium" in narrow_lines[3]
 
     # Setup header adapts to short/narrow terminals without losing its title.
     tall = render_setup_header("Snow Agent setup", "snow-agent 0.4.0", width=72, height=26)
@@ -211,7 +220,7 @@ def test_fast_branch_and_status_metadata_styles(tmp_path: Path) -> None:
     assert ws_text.plain == "~/workingspace/snow-agent (main)"
     assert any(span.style == SNOW_COLORS["detail"] for span in ws_text.spans)
     assert model_text.plain == "MiniMax-M3.1-Flash · medium · auto"
-    assert any(span.style == SNOW_COLORS["accent"] for span in model_text.spans)
+    assert any(span.style == SNOW_COLORS["secondary"] for span in model_text.spans)
 
 
 def test_user_block_wraps_and_indents_multiline() -> None:
@@ -1169,8 +1178,8 @@ def test_command_result_keeps_semantic_styles_and_wraps_as_one_block() -> None:
     assert rows[1].index("/a/") == rows[-1].index("Ready")
     assert "[literal]" in rows[2]
     assert all(cell_len(row) <= 28 for row in rows)
-    assert "\x1b[1;38;2;125;211;252mSession" in raw
-    assert "\x1b[38;2;124;134;152mWorkspace\x1b[0m  /a/path" in raw
+    assert "\x1b[1;38;2;91;141;239mSession" in raw
+    assert "\x1b[38;2;116;128;148mWorkspace\x1b[0m  /a/path" in raw
     assert not _has_bg_sgr(raw)
 
 
@@ -1223,7 +1232,7 @@ def test_default_palette_has_no_background_fills_and_separates_note_from_success
         c for c in rec.chunks if "Goal achieved · All criteria passed" in strip_sgr(c)
     )
     user_chunk = next(c for c in rec.chunks if "check styling" in strip_sgr(c))
-    assert "\x1b[1;38;2;125;211;252m❯ \x1b[0m\x1b[1mcheck styling\x1b[0m" in user_chunk
+    assert "\x1b[1;38;2;91;141;239m❯ \x1b[0m\x1b[1mcheck styling\x1b[0m" in user_chunk
     paused_chunk = next(c for c in rec.chunks if "goal paused (" in strip_sgr(c))
     error_chunk = next(c for c in rec.chunks if "hard failure" in strip_sgr(c))
     note_sgr = re.findall(r"\x1b\[[0-9;]+m", note_chunk)
@@ -1473,7 +1482,7 @@ def test_edit_write_diff_preview_colors_line_numbers_and_truncation() -> None:
     # Green and red foreground SGR colors appear on added/removed lines
     del_line = next(line for line in raw.splitlines() if "row_10 = 10" in strip_sgr(line) and "-" in strip_sgr(line))
     add_line = next(line for line in raw.splitlines() if "row_10 = 100" in strip_sgr(line))
-    assert "229;115;123" in del_line  # SNOW_COLORS["error"] #E5737B
+    assert "224;108;117" in del_line  # SNOW_COLORS["error"] #E06C75
     assert "111;184;135" in add_line  # SNOW_COLORS["success"] #6FB887
 
     # Long Write diff truncates gracefully with omitted count
@@ -1529,7 +1538,7 @@ def test_bash_expanded_folded_stdout_stderr_and_final_only_failure_visibility() 
     assert "out-15" not in plain
     assert "├─ stderr:" in plain
     err_line = next(line for line in raw.splitlines() if "fatal: test failure" in strip_sgr(line))
-    assert "229;115;123" in err_line
+    assert "224;108;117" in err_line
 
     # final-only hides successful tools (including Bash exit 0) but keeps all failures
     fo_writer, fo_rec = make_writer(width=100, final_only=True)
