@@ -18,6 +18,8 @@ from rich.text import Text
 from .thinking_reel import (
     ThinkingReel,
     render_thinking_rich_lines,
+    style_thinking_collapsed,
+    style_thinking_window,
     thinking_commit_lines,
 )
 
@@ -76,13 +78,26 @@ class ThinkingRow:
         if not rows:
             return []
         icon_style, text_style = self._styles()
-        styled = render_thinking_rich_lines(
-            rows,
-            expanded=self.reel.expanded,
-            icon_style=icon_style,
-            text_style=text_style,
-        )
+        if self.reel.expanded:
+            styled = render_thinking_rich_lines(
+                rows, expanded=True, icon_style=icon_style, text_style=text_style
+            )
+        else:
+            styled = [self._collapsed_rich(width, icon_style, text_style)]
         return [Text(""), *styled] if self.lead else styled
+
+    def _collapsed_rich(
+        self, width: int, icon_style: Style | None, text_style: Style | None
+    ) -> Text:
+        """The collapsed row: the header, then the text window fading at its edges."""
+        body = self.reel.body_width(width)
+        if body <= 0:
+            return style_thinking_collapsed(
+                self.reel.collapsed_text(width), icon_style=icon_style, text_style=text_style
+            )
+        return style_thinking_window(
+            self.reel.view_runs(body), icon_style=icon_style, text_style=text_style
+        )
 
     def commit(self, width: int) -> str:
         """The scrollback text for this segment, collapsed or opened as shown."""
@@ -134,7 +149,7 @@ class ThinkingRow:
         return not bool(self.reel.text.strip())
 
     def set_expanded(self, expanded: bool, width: int) -> None:
-        """Show the full text, or the one line: the marquee stops on the newest cells."""
+        """Show the full text, or the one line: either way nothing is left to animate."""
+        del width
         self.reel.expanded = expanded
-        if not expanded:
-            self.reel.settle(width)
+        self.reel.settle()
