@@ -427,11 +427,12 @@ def test_chat_steering_injects_at_boundary_and_queue_starts_next_turn(
         cli.wait_for("/workspace")
         _press(cli, "run the command", gap=0.3)
         _press(cli, "\r", gap=0.3)
-        _wait_chat_requests(endpoints, 1)
+        cli.wait_for("tool: Bash…")
         # steer while the 4s Bash runs: enter goes to the steer channel
         _press(cli, "focus on the README", gap=0.2)
         _press(cli, "\r", gap=0.2)
-        cli.wait_for("steering…", timeout=3)
+        cli.wait_for("queued · focus on the README", timeout=3)
+        assert len(endpoints.chat_requests) == 1
         # ctrl+n queues a follow-up for after the turn
         _press(cli, "afterwards list tests", gap=0.2)
         _press(cli, "\x0e", gap=0.2)
@@ -439,7 +440,7 @@ def test_chat_steering_injects_at_boundary_and_queue_starts_next_turn(
         # request 2: the steer injected after the paired tool result, and
         # never the queued item
         _wait_chat_requests(endpoints, 2)
-        cli.wait_for("↳ steer: focus on the README")
+        cli.wait_for("❯ focus on the README\n")
         second = endpoints.chat_requests[1]["messages"]
         assert _last_user_text(endpoints.chat_requests[1]) == "focus on the README"
         assert second[-2]["role"] == "tool"
@@ -464,13 +465,24 @@ def test_chat_steering_injects_at_boundary_and_queue_starts_next_turn(
 
 
 def test_chat_steer_restarts_a_model_request_waiting_for_answer(tmp_path: Path) -> None:
-    release = threading.Event()
+    release_original = threading.Event()
+    release_thinking = threading.Event()
+    release_answer = threading.Event()
+    release_finish = threading.Event()
 
     class WaitingEndpoints(LocalEndpoints):
-        def chat_stream_chunks(self, body: dict) -> list[str]:
+        def chat_stream_chunks(self, body: dict):
             if _last_user_text(body) == "original request":
-                release.wait(30)
-            return super().chat_stream_chunks(body)
+                release_original.wait(30)
+                yield from super().chat_stream_chunks(body)
+                return
+            release_thinking.wait(15)
+            yield _sse_delta({"reasoning_content": "reasoning after correction"})
+            release_answer.wait(15)
+            yield _sse_delta({"content": "Correction response.\n\n"})
+            release_finish.wait(15)
+            yield _sse_delta({}, finish_reason="stop")
+            yield "data: [DONE]\n\n"
 
     endpoints = WaitingEndpoints()
     workspace = tmp_path / "workspace"
@@ -485,17 +497,32 @@ def test_chat_steer_restarts_a_model_request_waiting_for_answer(tmp_path: Path) 
         _wait_chat_requests(endpoints, 1)
 
         cli.send_and_wait("correction", "correction")
+        before = len(cli.raw_output())
         cli.send("\r")
-        cli.wait_for("↳ steer: correction", timeout=5)
+        cli.wait_for("◌ correction", after=before, timeout=5)
         _wait_chat_requests(endpoints, 2)
-        assert not release.is_set()
+        assert not release_original.is_set()
         second = endpoints.chat_requests[1]["messages"]
         assert second[-2:] == [
             {"role": "user", "content": "original request"},
             {"role": "user", "content": "correction"},
         ]
+
+        release_thinking.set()
+        screen = cli.wait_for("reasoning after correction", after=before, timeout=5)
+        steered = screen[screen.index("◌ correction"):]
+        assert "❯ correction" not in steered and "enter steer" not in steered
+
+        before_reply = len(cli.raw_output())
+        release_answer.set()
+        screen = cli.wait_for("enter steer", after=before_reply, timeout=5)
+        assert screen.index("❯ correction") < screen.index("enter steer")
+        assert screen.index("Correction response.") < screen.index("enter steer")
     finally:
-        release.set()
+        release_original.set()
+        release_thinking.set()
+        release_answer.set()
+        release_finish.set()
         cli.close()
         endpoints.stop()
 

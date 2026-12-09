@@ -108,20 +108,21 @@ class _ToolBlocks(_BlockEmitter):
                 self.on_tool_event("start", event.call_id, closed, opened)
 
     def _steer_block(self, items: Any) -> None:
-        """One ``↳ steer: …`` block for the injected items (2-space hang)."""
-        entries: list[tuple[str | Text, str]] = []
-        for item in items:
-            text = item.text if isinstance(item, InboxItem) else str(item)
-            entries.extend(
-                self._anchored_entries(
-                    text,
-                    indent=2,
-                    prefix="↳ steer: ",
-                    prefix_key="steer_prefix",
-                    body_key="steer",
-                )
-            )
-        self._block("steer", entries)
+        """Show an in-progress marker in place of the regular user prefix."""
+        texts = [item.text if isinstance(item, InboxItem) else str(item) for item in items]
+        entries = [line for text in texts for line in self._user_entries(text)]
+        if self.on_steer_row is None:
+            self._block("user", entries, force_blank=True)
+            return
+        waiting_entries = [
+            line for text in texts for line in self._user_entries(text, waiting=True)
+        ]
+        message = self._compose("user", entries, force_blank=True)
+        waiting = self._compose("user", waiting_entries, force_blank=True)
+        if message:
+            self._mark_written(message)
+            self._last_kind = "user"
+            self.on_steer_row(message, waiting)
 
     def _rolled_back_note(self, count: int, where: str) -> None:
         """Note how many injected steers rolled back with a failed/cancelled turn."""

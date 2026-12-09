@@ -272,11 +272,10 @@ def test_chat_shows_steer_confirmation_and_a_renewed_quota_wait(tmp_path: Path):
 
         before = len(chat.raw_output())
         _press(chat, "first steer", "\r", gap=0.15)
-        chat.wait_for("↳ steer: first steer", after=before, timeout=5)
-        chat.wait_for("steer applied · awaiting reply…", after=before, timeout=5)
+        chat.wait_for("◌ first steer", after=before, timeout=5)
         release_retry.set()
         chat.wait_for(
-            f"steer applied · limited again · retry at {pending.recovery.deadline}",
+            f"limited again · retry at {pending.recovery.deadline}",
             after=before, timeout=5,
         )
         assert _user_texts(endpoint.chat_requests[1])[-2:] == ["original task", "first steer"]
@@ -322,7 +321,7 @@ def test_chat_input_is_never_held_by_a_quota_wait_or_a_paused_request(tmp_path: 
         assert _user_texts(spare[0])[-3:] == ["original task", "continue", "go on"]
         screen = chat.screen_text()
         assert "queue [1]" not in screen and "model_recovery_pending" not in screen
-        assert "↳ steer: continue" in screen and "↳ steer: go on" in screen
+        assert "❯ continue" in screen.splitlines() and "❯ go on" in screen.splitlines()
         _press(chat, "/exit", "\r", gap=0.15)
         assert chat.wait_exit() == 0
         rows = store.list_sessions()["sessions"]

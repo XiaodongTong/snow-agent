@@ -958,19 +958,19 @@ def test_steer_block_flushes_answer_then_prints_and_keeps_streaming() -> None:
     lines = rec.lines
     assert lines[0] == "❯ task"
     assert "narration before the steer" in lines  # normal mode keeps it visible
-    steer_index = lines.index("↳ steer: actually check notes/")
+    steer_index = lines.index("❯ actually check notes/")
     assert steer_index > lines.index("narration before the steer")
     assert "after steer" in lines
     # the reply after the steer prints once (no duplicated tail)
     assert lines.count("after steer") == 1
 
 
-def test_steer_block_hangs_continuation_lines_and_wraps() -> None:
+def test_steer_block_uses_regular_user_message_layout() -> None:
     writer, rec = make_writer(width=30)
     writer.begin_turn("task")
     feed(writer, _steer_event("first line\nsecond line"))
     # the steer block opens with the standard blank separator after the user block
-    assert rec.lines == ["❯ task", "", "↳ steer: first line", "  second line"]
+    assert rec.lines == ["❯ task", "", "❯ first line", "  second line"]
 
 
 def test_steer_block_merges_items_into_one_chunk() -> None:
@@ -979,7 +979,7 @@ def test_steer_block_merges_items_into_one_chunk() -> None:
     feed(writer, _steer_event("steer one", "steer two"))
     # one steer block chunk after the user block: both items share it
     assert len(rec.chunks) == 2
-    assert rec.chunks[1] == "\n↳ steer: steer one\n↳ steer: steer two\n"
+    assert rec.chunks[1] == "\n❯ steer one\n❯ steer two\n"
 
 
 def test_final_only_still_prints_the_steer_block() -> None:
@@ -990,7 +990,7 @@ def test_final_only_still_prints_the_steer_block() -> None:
     feed(writer, TextDelta("the answer\n"), TurnFinished("the answer\n", ()))
     text = rec.text
     assert "narration to drop" not in text  # unprinted narration is dropped
-    assert "↳ steer: pivot now" in rec.lines  # steer boundary stays visible
+    assert "❯ pivot now" in rec.lines
     assert "the answer" in rec.lines
 
 
@@ -1024,16 +1024,14 @@ def test_terminal_outcomes_without_steers_print_no_rollback_note() -> None:
     assert not any("rolled back" in line for line in rec.lines)
 
 
-def test_steer_palette_falls_back_to_user_style() -> None:
-    """A palette without a steer style renders steer rows with the user style."""
+def test_steer_uses_user_style() -> None:
     from snow_agent.core.agent_inbox import InboxItem
 
     palette = TranscriptPalette(user=Style(color="red"))
     writer, rec = make_writer(width=60, palette=palette)
     writer.begin_turn("task")
     feed(writer, SteerInjected(items=(InboxItem(1, "styled", "steer"),)))
-    styled = "\n".join(rec.chunks)
-    assert "\x1b[31m" in styled  # the user (red) style carried the steer row
+    assert "\x1b[31mstyled" in rec.chunks[-1]
 
 
 # ---- goal loop blocks (append-only like every other block) ------------------------------

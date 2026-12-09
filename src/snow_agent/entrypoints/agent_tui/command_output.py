@@ -104,10 +104,11 @@ def format_queue_preview(
         if index:
             content.append("\n")
         if index < steers:
-            content.append(f"steer [{index + 1}] ", style=steer_style)
+            content.append("queued · ", style=steer_style)
+            content.append(_one_line(item.text), style=steer_style)
         else:
             content.append(f"queue [{index - steers + 1}] ", style=secondary)
-        content.append(_one_line(item.text))
+            content.append(_one_line(item.text))
     if len(items) > 3:
         content.append(f"\n  … +{len(items) - 3} more")
     return content

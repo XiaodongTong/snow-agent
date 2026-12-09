@@ -53,12 +53,12 @@ def activity_status(chat: ChatSession, width: int, exit_prompt: str | None) -> t
         return exit_prompt, "status-exit"
     bg_count = int(getattr(chat, "background_running_count", 0) or 0)
     recovery = getattr(chat, "model_wait", None)
-    steer_applied = getattr(chat, "awaiting_steered_response", False)
+    awaiting_steer_reply = getattr(chat, "awaiting_steered_reply", False)
     steer_pending = bool(chat.pending_steers)
     if recovery is not None and not chat.stopping and not steer_pending:
         label = (
-            f"steer applied · limited again · retry at {recovery.deadline}"
-            if steer_applied else f"{recovery.reason} · {recovery.deadline}"
+            f"limited again · retry at {recovery.deadline}"
+            if awaiting_steer_reply else f"{recovery.reason} · {recovery.deadline}"
         )
         return clip_cells(f"{label} · ctrl+c cancel", width), "status-paused"
     pending_request = getattr(chat, "pending_request", None)
@@ -79,21 +79,15 @@ def activity_status(chat: ChatSession, width: int, exit_prompt: str | None) -> t
     if chat.turn_running:
         bg_part = f" · ⟳ {bg_count} bg" if bg_count > 0 else ""
         stop_hint = " · ctrl+c stop"
-        steer_hint = " · enter steer" if not steer_pending else ""
-        if steer_pending or steer_applied:
-            text = "steering…" if steer_pending else "steer applied · awaiting reply…"
-            for hint in (bg_part, stop_hint, steer_hint):
-                if cell_len(text + hint) <= width:
-                    text += hint
-            return clip_cells(text, width), "status-busy"
         if chat.current_tool:
             phase = f"tool: {chat.current_tool}…"
         else:
             phase = "generating…" if chat.streaming_text else "thinking…"
         if width <= cell_len(bg_part + stop_hint):
             return clip_cells(f"⟳ {bg_count} bg · ctrl+c stop" if bg_count else "ctrl+c stop", width), "status-busy"
+        steer_hint = " · enter steer"
         tail = bg_part + stop_hint
-        if cell_len(phase + tail + steer_hint) <= width:
+        if not (steer_pending or awaiting_steer_reply) and cell_len(phase + tail + steer_hint) <= width:
             tail += steer_hint
         return clip_cells(phase, width - cell_len(tail)) + tail, "status-busy"
     pending = ", ".join(

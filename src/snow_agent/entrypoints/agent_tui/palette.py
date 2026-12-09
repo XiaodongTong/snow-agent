@@ -32,7 +32,6 @@ SNOW_COLORS: dict[str, str] = {
     "quote": "#76849B",
     "success": "#6FB887",
     "warning": "#D49A45",
-    "steer": "#C79850",
     "error": "#E06C75",
 }
 
@@ -44,8 +43,6 @@ class TranscriptPalette:
     banner: Style | None = None
     user: Style | None = None
     user_prefix: Style | None = None
-    steer: Style | None = None
-    steer_prefix: Style | None = None
     thinking: Style | None = None
     thinking_icon: Style | None = None
     text: Style | None = None
@@ -70,8 +67,6 @@ def default_transcript_palette() -> TranscriptPalette:
         banner=Style(color=c["note"]),
         user=Style(bold=True),
         user_prefix=Style(color=c["accent"], bold=True),
-        steer=Style(color=c["steer"]),
-        steer_prefix=Style(color=c["warning"], bold=True),
         thinking=Style(color=c["thinking"], italic=True),
         thinking_icon=Style(color=c["thinking_icon"]),
         text=None,

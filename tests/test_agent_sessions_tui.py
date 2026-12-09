@@ -1045,7 +1045,7 @@ def test_enter_steers_and_resumes_a_paused_model_request(
                 await _send(app, pilot, "continue")
                 assert not app.pending_items and not app.request_paused
                 assert "queue [1]" not in transcript(app)
-                assert "↳ steer: continue" in transcript(app)
+                assert "❯ continue" in transcript(app).splitlines()
                 assert "resumed answer" in transcript(app)
                 assert [
                     [message["content"] for message in request["history"]]
