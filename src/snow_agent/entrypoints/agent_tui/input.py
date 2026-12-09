@@ -26,6 +26,8 @@ class ChatInputActions(Protocol):
     @property
     def turn_running(self) -> bool: ...
     @property
+    def request_paused(self) -> bool: ...
+    @property
     def resetting_viewport(self) -> bool: ...
     def cancel_exit_window(self) -> None: ...
     def handle_ctrl_c(self) -> None: ...
@@ -306,9 +308,10 @@ class ChatInput(TextArea):
     def handle_enter(self) -> None:
         """Interpret the draft and hand a command or message to the host.
 
-        With a turn running, a plain draft steers the running turn (injected
-        at the loop's next safe step boundary); while idle it starts the next
-        turn. Queueing from the draft is ctrl+n's job.
+        With a turn running, or a model request paused in recovery, a plain
+        draft steers it (injected at the loop's next safe step boundary; a
+        paused request resumes with it); while idle it starts the next turn.
+        Queueing from the draft is ctrl+n's job.
         """
         self._actions.cancel_exit_window()
         if self._actions.resetting_viewport and self.text.strip() != "/exit":
@@ -327,7 +330,7 @@ class ChatInput(TextArea):
             return
         self.record_history(text)
         self.set_draft("")
-        if self._actions.turn_running:
+        if self._actions.turn_running or self._actions.request_paused:
             self._actions.submit_steer(text)
         else:
             self._actions.submit_message(text)

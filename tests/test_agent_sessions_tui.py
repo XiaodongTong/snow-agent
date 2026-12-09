@@ -15,15 +15,17 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
-from textual.widgets import Input, Static
+from textual.widgets import Input, Static, TextArea
 
 from _agent_tui_harness import (
     _SGR_RE,
     banner_count,
+    isolated_models_path,
     last_screen,
     make_entries,
     screen_query,
@@ -31,6 +33,7 @@ from _agent_tui_harness import (
     transcript_lines,
     wait_until,
 )
+from snow_agent.core import agent_loop
 from snow_agent.core.agent_events import (
     TextDelta,
     ThinkingDelta,
@@ -40,10 +43,13 @@ from snow_agent.core.agent_events import (
     TurnFailed,
     TurnFinished,
 )
+from snow_agent.core.agent_loop import AgentSession
 from snow_agent.core.agent_models import ModelsConfig
+from snow_agent.core.agent_recovery import PendingRequest, Recovery
 from snow_agent.core.agent_session_store import SessionLock, SessionStore
 from snow_agent.core.agent_sessions import open_or_resume_session
 from snow_agent.core.agent_tools import WorkspaceTools
+from snow_agent.core.model_limits import LimitSignal
 from snow_agent.core.model_messages import (
     NeutralMessage,
     TextPart,
@@ -52,7 +58,9 @@ from snow_agent.core.model_messages import (
     ToolResultPart,
     neutral_user_message,
 )
+from snow_agent.core.model_transport import ModelLimitError
 from snow_agent.entrypoints import tui
+from test_agent_loop import FakeAdapter, _final
 
 PRIMER_MARKER = "PRIMER-MARKER-7f3a"
 DETAILED_REPLY = "# Findings\n\n" + "A complete paragraph with **emphasis**.\n\n" * 16 + (
@@ -977,6 +985,117 @@ def test_model_switch_persists_for_stored_sessions(tmp_path: Path, workspace: Pa
         asyncio.run(scenario())
     finally:
         opened.controller.close()
+
+
+def _recovering_app(
+    tmp_path: Path, workspace: Path, monkeypatch: pytest.MonkeyPatch, script: list
+) -> tuple[Any, FakeAdapter]:
+    """The real app on real sessions over the real loop and session store.
+
+    The scripted model fails the first request on a quota limit; later
+    requests answer, whichever model the session switched to.
+    """
+    first, second = make_entries(tmp_path)
+    fake = FakeAdapter(script)
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry: fake)
+    opened = open_or_resume_session(
+        config=_session_config((first, second), tmp_path),
+        model_id=None, cwd=str(workspace), session_id=None,
+        continue_latest=False, mode="chat",
+    )
+    app = tui.AgentTuiApp(
+        entries=(first, second),
+        entry=first,
+        tools=WorkspaceTools(workspace),
+        workspace=workspace,
+        session_factory=lambda entry, tools, thinking=None: AgentSession(
+            entry, tools, thinking=thinking
+        ),
+        config_path=isolated_models_path(tmp_path, first, second),
+        persistence=opened.controller,
+        default_model_id=first.id,
+    )
+    return app, fake
+
+
+async def _send(app: Any, pilot: Any, text: str) -> None:
+    app.query_one("#input", TextArea).text = text
+    await pilot.press("enter")
+    await wait_until(lambda: not app.turn_running, pilot)
+
+
+def test_enter_steers_and_resumes_a_paused_model_request(
+    tmp_path: Path, workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A draft sent while a request waits in recovery never sits in the queue."""
+    first, _second = make_entries(tmp_path)
+    app, fake = _recovering_app(
+        tmp_path, workspace, monkeypatch,
+        [ModelLimitError(LimitSignal("budget"), first, 429), _final("resumed answer")],
+    )
+    try:
+        async def scenario() -> None:
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause()
+                await _send(app, pilot, "original task")
+                assert app.request_paused and not app.turn_running
+                assert "error[model_quota_exhausted]" in transcript(app)
+                # the failed turn left the inbox paused; enter still resumes
+                assert app._chat.inbox_paused
+                await _send(app, pilot, "continue")
+                assert not app.pending_items and not app.request_paused
+                assert "queue [1]" not in transcript(app)
+                assert "↳ steer: continue" in transcript(app)
+                assert "resumed answer" in transcript(app)
+                assert [
+                    [message["content"] for message in request["history"]]
+                    for request in fake.requests
+                ] == [["original task"], ["original task", "continue"]]
+                assert SessionStore().load_session(app._persistence.session_id).pending is None
+
+        asyncio.run(scenario())
+    finally:
+        app._persistence.close()
+
+
+def test_model_switch_keeps_the_paused_request_and_drops_its_deadline(
+    tmp_path: Path, workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Leaving an exhausted model is allowed: the request follows, unbound."""
+    first, second = make_entries(tmp_path)
+    app, fake = _recovering_app(tmp_path, workspace, monkeypatch, [_final("resumed answer")])
+    pending = PendingRequest(
+        Recovery(
+            "minute", time.time() + 3600, short_attempts=2, short_seconds=120,
+            deferred=("minute",),
+        ),
+        (neutral_user_message("original task"),), (), "original task", "auto",
+    )
+    try:
+        async def scenario() -> None:
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause()
+                app._persistence.save_pending(pending)
+                app._chat._inbox_paused = True
+                assert app._chat.switch_model(second, None) is True
+                assert app.request_paused
+                assert app._chat.pending_request.recovery == Recovery("minute")
+                sid = app._persistence.session_id
+                assert SessionStore().get_session_meta(sid).model_id == second.id
+                stored = SessionStore().load_session(sid).pending
+                assert stored is not None and stored.recovery.retry_at is None
+                await _send(app, pilot, "continue")
+                assert app.current_entry.id == second.id
+                assert "retry at" not in transcript(app)
+                assert "resumed answer" in transcript(app)
+                assert [
+                    [message["content"] for message in request["history"]]
+                    for request in fake.requests
+                ] == [["original task", "continue"]]
+
+        asyncio.run(scenario())
+    finally:
+        app._persistence.close()
 
 
 def test_unsaved_session_info_and_close_releases_the_lock(

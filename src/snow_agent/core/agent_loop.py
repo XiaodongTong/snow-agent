@@ -580,11 +580,15 @@ class AgentSession:
             retry_at = recovery.retry_at if recovery is not None else None
             report_retry = False
             while True:  # no request limit: until a final answer, cancel or error
+                # ``forced``: a steer ended the recovery wait before its deadline.
+                forced = False
                 if retry_at is not None:
-                    if report_retry or retry_at > time.time():
-                        assert recovery is not None
+                    assert recovery is not None
+                    due = report_retry or retry_at > time.time()
+                    forced = due and self._inbox.has_steers
+                    if due and not forced:
                         yield ModelRecoveryWait(recovery)
-                        await wait_for_retry(retry_at, self._cancel_event)
+                        forced = await wait_for_retry(retry_at, self._cancel_event, self._inbox)
                         yield ModelRecoveryWait(None)
                     retry_at = None
                     report_retry = False
@@ -593,6 +597,13 @@ class AgentSession:
                         snapshot, before_files, injected_steers, turn_token
                     )
                     return
+                if self._inbox.has_steers:
+                    # Paired history: the steer joins the next request instead
+                    # of waiting for a recovery deadline.
+                    steers = self._drain_steers_at_safe_boundary(injected_steers)
+                    if steers:
+                        save_boundary()
+                        yield SteerInjected(items=steers)
                 stream = self._adapter.stream(
                     self._history, self._schemas(), api_key, thinking=self._thinking
                 )
@@ -652,19 +663,13 @@ class AgentSession:
                     await self._shutdown_request(stream, anext_task, cancel_task, steer_task)
                 if redirected:
                     # The incomplete assistant response and any proposed calls
-                    # are still local to this request. History is fully paired.
-                    if self._cancel_event.is_set():
-                        yield await self._cancel_turn(
-                            snapshot, before_files, injected_steers, turn_token
-                        )
-                        return
-                    steers = self._drain_steers_at_safe_boundary(injected_steers)
-                    if steers:
-                        save_boundary()
-                    if steers:
-                        yield SteerInjected(items=steers)
+                    # are still local to this request. History is fully paired:
+                    # the loop start joins the pending steer before the request.
                     continue
                 if isinstance(failure, ModelLimitError) and assistant_message is None:
+                    if recovery is not None and recovery.keeps_wait(forced, failure.signal):
+                        retry_at, report_retry = recovery.retry_at, False
+                        continue
                     recovery = schedule_retry(failure.signal, recovery)
                     if recovery.waiting:
                         save_boundary()

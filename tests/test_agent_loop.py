@@ -27,6 +27,7 @@ import pytest
 
 from snow_agent.core import (
     agent_loop,
+    agent_recovery,
     model_adapter,
     model_anthropic,
     model_openai,
@@ -36,6 +37,7 @@ from snow_agent.core import (
 from snow_agent.core.agent_loop import (
     AgentSession,
     LoopLimits,
+    ModelRecoveryWait,
     SteerInjected,
     TextDelta,
     ToolCallFinished,
@@ -54,6 +56,7 @@ from snow_agent.core.agent_models import (
     load_models_config,
     thinking_choices,
 )
+from snow_agent.core.agent_recovery import PendingRequest, Recovery
 from snow_agent.core.agent_tools import FileChange, WorkspaceTools
 from snow_agent.core.errors import SnowError
 from snow_agent.core.model_adapter import (
@@ -79,6 +82,8 @@ from snow_agent.core.model_adapter import (
 from snow_agent.core.model_adapter import (
     ToolCall as AdapterToolCall,
 )
+from snow_agent.core.model_limits import LimitSignal
+from snow_agent.core.model_transport import ModelLimitError
 
 OPENAI_ENTRY = ModelEntry(
     id="gpt-6-luna",
@@ -2901,3 +2906,133 @@ def test_steer_logs_never_carry_message_text(tmp_path, monkeypatch):
     ]
     assert "SECRET-STEER-BODY" in json.dumps(wire_history)
     assert "SECRET-STEER-BODY" not in log_text
+
+
+def _limited(kind: str = "minute") -> ModelLimitError:
+    return ModelLimitError(LimitSignal(kind), OPENAI_ENTRY, 429)
+
+
+def _recovery_clock(monkeypatch, waits: list[float], hold: list[bool]) -> None:
+    """Replace the deadline clock: a held wait never ends, an unheld one at once.
+
+    The real wait still races the session's inbox, so a steer ends a held wait.
+    """
+
+    async def clock(retry_at: float, cancel: asyncio.Event) -> None:
+        waits.append(retry_at)
+        if hold[len(waits) - 1]:
+            await cancel.wait()
+
+    monkeypatch.setattr(agent_recovery, "_wait_until", clock)
+
+
+async def _drive_recovery(
+    session: AgentSession, saved: list[Any], steers: list[str]
+) -> list:
+    """Collect a turn, submitting the next steer whenever a wait is announced."""
+    collected = []
+    stream = session.run_turn("task", "key-1", save_recovery=saved.append)
+    async for event in stream:
+        if isinstance(event, UsageUpdated):
+            continue
+        collected.append(event)
+        if (
+            steers
+            and isinstance(event, ModelRecoveryWait)
+            and event.recovery is not None
+        ):
+            session.inbox.enqueue(steers.pop(0), delivery="steer")
+    return collected
+
+
+def test_steer_ends_the_recovery_wait_and_its_failed_probe_keeps_the_wait(
+    tmp_path, monkeypatch
+):
+    """A steer retries at once with it; the same limit re-arms the same wait."""
+    session, fake, _tools = _make_session(
+        tmp_path, monkeypatch, [_limited(), _limited(), _final("done")]
+    )
+    waits: list[float] = []
+    _recovery_clock(monkeypatch, waits, [True, True])
+    saved: list[Any] = []
+
+    events = asyncio.run(_drive_recovery(session, saved, ["steer one", "steer two"]))
+    assert [type(event) for event in events] == [
+        ModelRecoveryWait, ModelRecoveryWait, SteerInjected,
+        ModelRecoveryWait, ModelRecoveryWait, SteerInjected,
+        TextDelta, TurnFinished,
+    ]
+    assert [event.texts for event in events if isinstance(event, SteerInjected)] == [
+        ("steer one",), ("steer two",)
+    ]
+    assert [message["content"] for message in fake.requests[1]["history"]] == [
+        "task", "steer one"
+    ]
+    assert [message["content"] for message in fake.requests[2]["history"]] == [
+        "task", "steer one", "steer two"
+    ]
+    # Both waits share one deadline and the probes spent no automatic retry.
+    assert len(waits) == 2 and waits[0] == waits[1]
+    assert {item.recovery.short_attempts for item in saved} == {1}
+    assert {item.recovery.retry_at for item in saved} == {waits[0]}
+    assert [message["content"] for message in saved[-1].messages] == [
+        "task", "steer one", "steer two"
+    ]
+
+
+def test_probe_reaching_a_kept_wait_still_spends_the_retry_budget(tmp_path, monkeypatch):
+    session, _fake, _tools = _make_session(
+        tmp_path, monkeypatch, [_limited(), _limited(), _limited(), _final("done")]
+    )
+    waits: list[float] = []
+    _recovery_clock(monkeypatch, waits, [True, False, False])
+    saved: list[Any] = []
+
+    events = asyncio.run(_drive_recovery(session, saved, ["only steer"]))
+    assert isinstance(events[-1], TurnFinished)
+    assert len(waits) == 3 and waits[0] == waits[1] < waits[2]
+    # first schedule, the steer's boundary, then the probe that reached the wait
+    assert [item.recovery.short_attempts for item in saved] == [1, 1, 2]
+
+
+def test_paused_request_resumes_with_a_waiting_steer_before_its_deadline(tmp_path, monkeypatch):
+    waits: list[float] = []
+    _recovery_clock(monkeypatch, waits, [True])
+    pending = PendingRequest(
+        Recovery("unknown", time.time() + 3600), (neutral_user_message("original task"),),
+        (), "original task", "auto",
+    )
+
+    async def drive(session: AgentSession, saved: list) -> list:
+        stream = session.run_turn(
+            "original task", "key-1", pending=pending, save_recovery=saved.append
+        )
+        return [event async for event in stream if not isinstance(event, UsageUpdated)]
+
+    session, fake, _tools = _make_session(tmp_path, monkeypatch, [_final("done")])
+    session.inbox.enqueue("go on", delivery="steer")
+    events = asyncio.run(drive(session, []))
+    assert [type(event) for event in events] == [SteerInjected, TextDelta, TurnFinished]
+    assert waits == []  # the deadline never delayed the steered request
+    assert [message["content"] for message in fake.requests[0]["history"]] == [
+        "original task", "go on"
+    ]
+
+    # Without a steer the same request still waits for its deadline.
+    session, _fake, _tools = _make_session(tmp_path, monkeypatch, [_final("done")])
+
+    async def stalled() -> None:
+        turn = asyncio.create_task(drive(session, []))
+        try:
+            async def until_waiting() -> None:
+                while not waits:
+                    await asyncio.sleep(0)
+
+            await asyncio.wait_for(until_waiting(), timeout=5)
+            await asyncio.sleep(0)
+            assert not turn.done()
+        finally:
+            turn.cancel()
+            await asyncio.gather(turn, return_exceptions=True)
+
+    asyncio.run(stalled())

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable, Coroutine
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -632,7 +633,7 @@ class ChatSession:
                 pending_steers=len(self._inbox.pending_steers),
                 pending_queues=len(self._inbox.pending_queues),
             )
-            self._changed()
+            self._start_next()
         return item
 
     def resume(self) -> None:
@@ -670,6 +671,11 @@ class ChatSession:
     @property
     def pending_request(self) -> PendingRequest | None:
         return getattr(self._persistence, "pending", None)
+
+    @property
+    def request_paused(self) -> bool:
+        """A model request is paused in recovery: the next steer resumes it."""
+        return self.pending_request is not None and not self.turn_running
 
     def retry_model_request(self, *, automatic: bool = False) -> None:
         pending = self.pending_request
@@ -836,8 +842,6 @@ class ChatSession:
         thinking = _resolved_thinking(entry, thinking)
         if entry.id == self.entry.id and thinking == self.thinking:
             return False
-        if self.pending_request is not None:
-            self._persistence.require_no_pending()
         switch = getattr(self.session, "switch_model", None)
         if callable(switch):
             switch(entry, thinking=thinking)
@@ -853,6 +857,24 @@ class ChatSession:
                 self._post_error_line(
                     f"session model sync failed [{err.code}]: {err.message}", err
                 )
+            pending = self.pending_request
+            if pending is not None:
+                # The paused request continues on the new model: the previous
+                # model's quota deadline and retry budget no longer apply.
+                try:
+                    self._persistence.save_pending(
+                        replace(
+                            pending,
+                            recovery=replace(
+                                pending.recovery, retry_at=None, short_attempts=0,
+                                short_seconds=0, deferred=(),
+                            ),
+                        )
+                    )
+                except SnowError as err:
+                    self._post_error_line(
+                        f"session persist failed [{err.code}]: {err.message}", err
+                    )
         self._refresh_usage_snapshot()
         return True
 
@@ -874,10 +896,16 @@ class ChatSession:
             self.usage_snapshot = snapshot
 
     def _start_next(self) -> None:
-        if (
-            self._exit_pending or self.turn_running or self._settled is not None
-            or self.pending_request is not None
-        ):
+        if self._exit_pending or self.turn_running or self._settled is not None:
+            self._changed()
+            return
+        if self.pending_request is not None:
+            # The paused request waits for /retry; a steer resumes it now.
+            if not self._inbox_paused and self._inbox.has_steers:
+                try:
+                    self.retry_model_request()
+                except SnowError as err:
+                    self._post_error_line(err.message, err)
             self._changed()
             return
         mgr = self.background_manager

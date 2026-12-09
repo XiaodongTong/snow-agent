@@ -319,6 +319,11 @@ class AgentTuiApp(App[None]):
         return self._chat.turn_running
 
     @property
+    def request_paused(self) -> bool:
+        """Whether a model request is paused in recovery, waiting for a steer."""
+        return self._chat.request_paused
+
+    @property
     def resetting_viewport(self) -> bool:
         return self._screen_reset.pending
 
@@ -873,8 +878,10 @@ class AgentTuiApp(App[None]):
         self._chat.submit(text)
 
     def submit_steer(self, text: str) -> None:
-        """Steer the running turn (or start the next turn when idle)."""
-        self._chat.submit_steer(text, resume_if_paused=self._resume_on_submit())
+        """Steer the running turn, or resume a paused model request with it."""
+        self._chat.submit_steer(
+            text, resume_if_paused=self._resume_on_submit() or self.request_paused
+        )
 
     def submit_queue(self, text: str) -> None:
         """Queue the draft behind the current turn; a paused inbox stays paused."""
