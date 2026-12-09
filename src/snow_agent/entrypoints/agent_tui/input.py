@@ -41,7 +41,6 @@ class ChatInputActions(Protocol):
     def slash_candidates(self) -> list[dict[str, str]]: ...
     def execute_command(self, text: str) -> None: ...
     def submit_message(self, text: str) -> None: ...
-    def submit_steer(self, text: str) -> None: ...
     def submit_queue(self, text: str) -> None: ...
     def promote_queued(self) -> bool: ...
     def recall_queued(self) -> str | None: ...
@@ -308,10 +307,8 @@ class ChatInput(TextArea):
     def handle_enter(self) -> None:
         """Interpret the draft and hand a command or message to the host.
 
-        With a turn running, or a model request paused in recovery, a plain
-        draft steers it (injected at the loop's next safe step boundary; a
-        paused request resumes with it); while idle it starts the next turn.
-        Queueing from the draft is ctrl+n's job.
+        A draft queues behind an active or paused model request. A second
+        enter with an empty draft can promote that message to steer.
         """
         self._actions.cancel_exit_window()
         if self._actions.resetting_viewport and self.text.strip() != "/exit":
@@ -331,7 +328,7 @@ class ChatInput(TextArea):
         self.record_history(text)
         self.set_draft("")
         if self._actions.turn_running or self._actions.request_paused:
-            self._actions.submit_steer(text)
+            self._actions.submit_queue(text)
         else:
             self._actions.submit_message(text)
 

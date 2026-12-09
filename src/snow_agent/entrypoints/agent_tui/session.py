@@ -625,10 +625,17 @@ class ChatSession:
         """Submit on the queue channel (delivered after the current turn)."""
         return self.submit(text, delivery="queue", resume_if_paused=resume_if_paused)
 
-    def promote_queued(self) -> InboxItem | None:
-        """Promote the earliest queued item to the steer channel."""
-        item = self._inbox.promote_oldest_queue()
+    def promote_queued(self, *, latest: bool = False) -> InboxItem | None:
+        """Promote a queued item, using the newest for a repeated enter."""
+        if latest:
+            queued = self._inbox.pending_queues
+            item = self._inbox.promote_to_steer(queued[-1].id) if queued else None
+        else:
+            item = self._inbox.promote_oldest_queue()
         if item is not None:
+            if self.request_paused:
+                self._inbox_paused = False
+                self._notifications_paused = False
             log_event(
                 "agent_inbox_promoted",
                 pending_steers=len(self._inbox.pending_steers),

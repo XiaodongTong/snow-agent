@@ -27,7 +27,7 @@ from rich.text import Text
 from .brand import render_banner_rows
 from .markdown_render import SnowMarkdown
 from .palette import MARKDOWN_THEME, TranscriptPalette
-from .presentation import heading
+from .presentation import STEERING_PREFIX, heading
 from .tool_render import TOOL_DETAIL_DISPLAY_BYTES as TOOL_DETAIL_DISPLAY_BYTES
 from .tool_render import TOOL_RESULT_DISPLAY_BYTES as TOOL_RESULT_DISPLAY_BYTES
 
@@ -315,9 +315,11 @@ class _BlockEmitter:
         rows = Text(text).wrap(self._layout_console(), max(1, avail))
         return [row.plain.rstrip() for row in rows] or [""]
 
-    def _hang(self, text: str, indent: int, first: str = "") -> list[str]:
+    def _hang(
+        self, text: str, indent: int, first: str = "", *, wrap_indent: int | None = None
+    ) -> list[str]:
         """Wrap ``text`` with ``indent``-space hanging indent and first prefix."""
-        avail = max(1, self.width - indent)
+        avail = max(1, self.width - (indent if wrap_indent is None else wrap_indent))
         rows: list[str] = []
         for i, source in enumerate(text.splitlines() or [""]):
             for j, row in enumerate(self._wrap(source, avail)):
@@ -325,10 +327,11 @@ class _BlockEmitter:
         return rows
 
     def _anchored_entries(
-        self, text: str, *, indent: int, prefix: str, prefix_key: str, body_key: str
+        self, text: str, *, indent: int, prefix: str, prefix_key: str, body_key: str,
+        wrap_indent: int | None = None,
     ) -> list[tuple[str | Text, str]]:
         """Wrap ``text`` with a differently-styled leading anchor glyph/label."""
-        rows = self._hang(text, indent, prefix)
+        rows = self._hang(text, indent, prefix, wrap_indent=wrap_indent)
         if self._palette is None:
             return [(row, body_key) for row in rows]
         p_style = self._style(prefix_key)
@@ -344,10 +347,14 @@ class _BlockEmitter:
                 entries.append((Text(row, style=b_style or ""), ""))
         return entries
 
-    def _user_entries(self, text: str, *, waiting: bool = False) -> list[tuple[str | Text, str]]:
+    def _user_entries(
+        self, text: str, *, waiting: bool = False, wrap_for_waiting: bool = False
+    ) -> list[tuple[str | Text, str]]:
+        prefix = STEERING_PREFIX if waiting else "❯ "
         return self._anchored_entries(
-            text, indent=2, prefix="◌ " if waiting else "❯ ",
+            text, indent=cell_len(prefix), prefix=prefix,
             prefix_key="warning" if waiting else "user_prefix", body_key="user",
+            wrap_indent=cell_len(STEERING_PREFIX) if wrap_for_waiting else None,
         )
 
     def _render_markdown(self, source: str) -> list[str]:

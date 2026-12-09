@@ -7,7 +7,7 @@ from typing import Any
 from rich.text import Text
 
 from ...core.agent_usage import ContextUsageSnapshot, TokenUsage
-from .presentation import SEPARATOR, context_meter, detail_rows, muted
+from .presentation import SEPARATOR, STEERING_PREFIX, context_meter, detail_rows, muted
 
 
 def format_usage_detail(
@@ -104,11 +104,10 @@ def format_queue_preview(
         if index:
             content.append("\n")
         if index < steers:
-            content.append("queued · ", style=steer_style)
-            content.append(_one_line(item.text), style=steer_style)
+            content.append(STEERING_PREFIX, style=steer_style)
         else:
-            content.append(f"queue [{index - steers + 1}] ", style=secondary)
-            content.append(_one_line(item.text))
+            content.append("queued · ", style=secondary)
+        content.append(_one_line(item.text))
     if len(items) > 3:
         content.append(f"\n  … +{len(items) - 3} more")
     return content

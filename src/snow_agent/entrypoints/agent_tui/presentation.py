@@ -11,6 +11,7 @@ from rich.text import Text
 from .palette import SNOW_COLORS
 
 SEPARATOR = " · "
+STEERING_PREFIX = "steering...："
 
 
 def heading(value: str) -> Text:

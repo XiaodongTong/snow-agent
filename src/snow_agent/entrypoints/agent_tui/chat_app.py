@@ -897,6 +897,9 @@ class AgentTuiApp(App[None]):
         return self._chat.recall_queued()
 
     def resume_queue(self) -> None:
+        if (self.turn_running or self.request_paused) and not self._chat.goal_running:
+            self._chat.promote_queued(latest=True)
+            return
         self._chat.clear_outcome()
         self._chat.resume()
 

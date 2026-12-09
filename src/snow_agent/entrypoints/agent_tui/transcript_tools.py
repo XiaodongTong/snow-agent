@@ -110,7 +110,10 @@ class _ToolBlocks(_BlockEmitter):
     def _steer_block(self, items: Any) -> None:
         """Show an in-progress marker in place of the regular user prefix."""
         texts = [item.text if isinstance(item, InboxItem) else str(item) for item in items]
-        entries = [line for text in texts for line in self._user_entries(text)]
+        entries = [
+            line for text in texts
+            for line in self._user_entries(text, wrap_for_waiting=self.on_steer_row is not None)
+        ]
         if self.on_steer_row is None:
             self._block("user", entries, force_blank=True)
             return

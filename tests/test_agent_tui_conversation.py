@@ -466,12 +466,11 @@ def test_live_activity_and_previews_stay_with_the_composer(tmp_path: Path) -> No
             await wait_until(lambda: "tool: Read…" in str(status.content), pilot)
             await wait_until(lambda: "0:01 · " in str(status.content), pilot)
             box.text = "steer item"
-            await pilot.press("enter")
+            await pilot.press("enter", "enter")
             box.text = "queue item"
             await pilot.press("ctrl+n")
             await pilot.pause()
-            assert str(queue.content).splitlines()[0] == "queued · steer item"
-            assert "queue [1] queue item" in str(queue.content)
+            assert str(queue.content).splitlines() == ["steering...：steer item", "queued · queue item"]
             assert page.region.bottom == queue.region.y
             assert queue.region.bottom == composer.region.y
             box.text = "/"
@@ -1060,11 +1059,13 @@ def test_steer_injection_prints_in_timeline_order(tmp_path: Path) -> None:
             await wait_until(lambda: app.turn_running, pilot)
             # steer mid-turn while the scripted tool rows stream by
             await type_text(pilot, "look in notes/")
-            await pilot.press("enter")
+            await pilot.press("enter", "enter")
             await wait_until(
                 lambda: "❯ look in notes/" in transcript_lines(app), pilot
             )
             await wait_until(lambda: app._chat.streaming_text, pilot)
+            await type_text(pilot, "next question")
+            await pilot.press("enter")
             status = app.query_one("#status", Static)
             assert "enter steer" not in str(status.content)
             assert "pivot" not in transcript(app)
@@ -1072,6 +1073,7 @@ def test_steer_injection_prints_in_timeline_order(tmp_path: Path) -> None:
             show_reply.set()
             await wait_until(lambda: "enter steer" in str(status.content), pilot)
             assert "pivot done." in transcript_lines(app)
+            await pilot.press("up")  # recall the queued follow-up before the turn ends
             finish.set()
             await wait_until(lambda: not app.turn_running, pilot)
             lines = transcript_lines(app)
