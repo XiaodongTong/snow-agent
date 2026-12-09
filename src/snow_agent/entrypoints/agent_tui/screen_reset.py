@@ -1,4 +1,4 @@
-"""/new and /clear: the conversation on screen moves into the terminal scrollback.
+"""Move the visible conversation into the terminal scrollback before new output.
 
 The screen is never erased. An erase loses the lines on terminals that do
 not keep them, and tmux stores an erased screen together with the live
@@ -16,6 +16,8 @@ and is not asked again.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from time import monotonic
 from typing import Any
 
 from rich.control import Control
@@ -32,33 +34,70 @@ class ScreenReset:
     def __init__(self, app: Any) -> None:
         self._app = app
         self._poll: Any = None
-        self._deadline: Any = None
-        self._note: str | None = None
+        self._after: Callable[[], None] | None = None
+        self._query_generation: int | None = None
+        self._deadline = 0.0
+        self._flushed = False
         self._deaf = False
 
-    def start(self, note: str | None = None) -> None:
-        """The page goes into the scrollback, then the screen scrolls and the
-        banner returns; ``note`` is printed under it."""
+    @property
+    def pending(self) -> bool:
+        return self._after is not None
+
+    def start(
+        self, note: str | None = None, *, after: Callable[[], None] | None = None
+    ) -> None:
+        """Commit and scroll the page, then run ``after`` or redraw the banner."""
         self.stop()
-        self._note = note
         app = self._app
-        if app._driver is None or app.is_headless or app._closed or not app._running:
-            app._print_banner((note,) if note else ())
+        if app._closed or not app._running:
             return
-        app._turn_tail.flush()
-        if self._deaf:
-            self._scroll(None)
+        self._after = after or (lambda: app._print_banner((note,) if note else ()))
+        self._flushed = False
+        if app._driver is None or app.is_headless:
+            app._turn_tail.flush()
+            self._finish()
             return
-        self._ask()
-        self._poll = app.set_interval(_POLL_SECONDS, self._answer_arrived)
-        self._deadline = app.set_timer(_REPORT_TIMEOUT_SECONDS, self._gave_up)
+        self._poll = app.set_interval(_POLL_SECONDS, self._advance)
+        self._advance()
 
     def stop(self) -> None:
         """Forget a pending scroll; a reset in flight ends here."""
-        for timer in (self._poll, self._deadline):
-            if timer is not None:
-                timer.stop()
-        self._poll = self._deadline = None
+        if self._poll is not None:
+            self._poll.stop()
+        self._poll = self._after = self._query_generation = None
+
+    def _advance(self) -> None:
+        app = self._app
+        if app._closed or not app._running:
+            self.stop()
+        if not self.pending:
+            return
+
+        resize = app._resize_coordinator
+        generation = resize.settled_generation()
+        if generation is None:
+            return
+        if not self._flushed:
+            self._flushed = True
+            app._turn_tail.flush()
+            # The picker may have just closed with an empty page to flush.
+            # Paint the chat at its actual height before measuring its top row.
+            app.screen._refresh_layout(app.size)
+            if resize.settled_generation() != generation:
+                return
+        if self._deaf:
+            self._scroll(None)
+            return
+        if self._query_generation != generation:
+            self._query_generation = generation
+            self._ask()
+            self._deadline = monotonic() + _REPORT_TIMEOUT_SECONDS
+            return
+        row = self._reported_row()
+        if row is not None or monotonic() >= self._deadline:
+            self._deaf = row is None
+            self._scroll(row)
 
     def _ask(self) -> None:
         """Ask the terminal which row the live region starts on."""
@@ -74,17 +113,6 @@ class ScreenReset:
         )
         app._driver.flush()
 
-    def _answer_arrived(self) -> None:
-        row = self._reported_row()
-        if row is not None:
-            self._scroll(row)
-
-    def _gave_up(self) -> None:
-        """No answer reached a poll: an answer that raced the last one still counts."""
-        row = self._reported_row()
-        self._deaf = row is None
-        self._scroll(row)
-
     def _reported_row(self) -> int | None:
         """The row our query was answered with, or ``None`` until it arrives."""
         reports = self._app._driver.cursor_reports
@@ -95,10 +123,7 @@ class ScreenReset:
 
         ``None`` scrolls the whole screen.
         """
-        self.stop()
         app = self._app
-        if app._closed or not app._running:
-            return
         height = app.size.height
         rows = max(1, app._get_inline_height())
         column, line = app._previous_cursor_position
@@ -114,4 +139,10 @@ class ScreenReset:
         )
         app._driver.flush()
         app._previous_cursor_position = Offset(0, 0)
-        app._print_banner((self._note,) if self._note else ())
+        self._finish()
+
+    def _finish(self) -> None:
+        after = self._after
+        self.stop()
+        if after is not None:
+            after()

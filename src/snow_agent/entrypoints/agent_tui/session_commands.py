@@ -106,12 +106,18 @@ class SessionCommands:
         except SnowError as err:
             self._app._writer.post_line(self.command_error_text(err, "/resume"), "error")
             return
-        if not self._app._chat.after_subagent_shutdown(lambda: self._replay_session(opened)):
-            self._replay_session(opened)
+        if not self._app._chat.after_subagent_shutdown(lambda: self._switch_to_resumed(opened)):
+            self._switch_to_resumed(opened)
+
+    def _switch_to_resumed(self, opened: OpenedSession) -> None:
+        app = self._app
+        app._chat.load_resumed_session(opened.entry, opened.thinking, opened.messages)
+        app._input.reset_recall()
+        app._session_changed()
+        app._screen_reset.start(after=lambda: self._replay_session(opened))
 
     def _replay_session(self, opened: OpenedSession) -> None:
-        self._app._chat.load_resumed_session(opened.entry, opened.thinking, opened.messages)
-        self._app._input.reset_recall()
+        self._app._writer.reset_screen()
         self.replay(
             opened.session_id,
             opened.turns,
@@ -121,15 +127,13 @@ class SessionCommands:
         for note in opened.notes:
             self._app._writer.post_line(note, "note")
         post_orphaned_bg_note(self._app.session, self._app._writer)
-        self._app._update_status_model()
         self._app._chat.retry_model_request(automatic=True)
 
     def replay(
         self, session_id: str, turns: Iterable[ReplayTurn], *, total_turns: int, model_id: str
     ) -> None:
-        """Move the previous page to scrollback, then append the saved transcript."""
+        """Append the saved transcript as committed terminal rows."""
         app = self._app
-        app._turn_tail.flush()
         writer = app._writer
         holding = writer.visual_thinking
         writer.visual_thinking = False

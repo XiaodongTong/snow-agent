@@ -25,6 +25,8 @@ class ChatInputActions(Protocol):
 
     @property
     def turn_running(self) -> bool: ...
+    @property
+    def resetting_viewport(self) -> bool: ...
     def cancel_exit_window(self) -> None: ...
     def handle_ctrl_c(self) -> None: ...
     def request_exit(self) -> None: ...
@@ -239,7 +241,8 @@ class ChatInput(TextArea):
             else:
                 handled = False  # default delete-right
         elif key == "ctrl+r":
-            actions.open_history_search()
+            if not actions.resetting_viewport:
+                actions.open_history_search()
         elif key in ("ctrl+n", "ctrl+enter"):
             self.handle_queue_submit()
         elif key == "ctrl+p":
@@ -308,6 +311,8 @@ class ChatInput(TextArea):
         turn. Queueing from the draft is ctrl+n's job.
         """
         self._actions.cancel_exit_window()
+        if self._actions.resetting_viewport and self.text.strip() != "/exit":
+            return
         if self.menu_open:
             self._menu_confirm()
             return
@@ -335,6 +340,8 @@ class ChatInput(TextArea):
         '\\' drafts - lands in the queue. A paused inbox stays paused.
         """
         self._actions.cancel_exit_window()
+        if self._actions.resetting_viewport and self.text.strip() != "/exit":
+            return
         if self.menu_open:
             self.close_menu()
         text = self.text
