@@ -141,8 +141,12 @@ UPGRADE = _leaf(
         "The version check follows curl's proxy environment: https_proxy if set, "
         "otherwise all_proxy, skipping hosts in no_proxy. When none of those "
         "variables are set, it uses the operating-system proxy. TLS verification "
-        "stays enabled. upgrade_check_failed details.reason is the underlying "
-        "error with URL userinfo removed."
+        "stays enabled and trusts what the installers trust: the operating-system "
+        "certificate store, plus the CA bundles named by SSL_CERT_FILE, "
+        "SSL_CERT_DIR, PIP_CERT, pip's cert setting, REQUESTS_CA_BUNDLE, or "
+        "CURL_CA_BUNDLE. upgrade_check_failed details.reason is the underlying "
+        "error with URL userinfo removed; when this install can be upgraded in "
+        "place, its next steps also give the installer's own upgrade command."
     ),
     options=(_flag("--check", "Report the latest PyPI release and do not install anything."),),
     examples=(

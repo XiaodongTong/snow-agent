@@ -3,7 +3,8 @@
 The version check always uses the public PyPI JSON API. It follows curl's
 proxy environment (``https_proxy``, otherwise ``all_proxy``, honoring
 ``no_proxy``) and the operating-system proxy when those variables are unset.
-TLS verification stays enabled. The install step follows how this process was
+TLS verification stays enabled and trusts what the installers trust (see
+``upgrade_tls``). The install step follows how this process was
 installed: pip in the current interpreter, pipx, or ``uv tool``. Editable
 checkouts, local or VCS installs, and one-shot uvx environments are not replaced.
 A uv tool install pinned to an exact version (``uv tool install
@@ -40,6 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import __version__
+from . import upgrade_tls
 from .errors import SnowError
 from .logutil import log_event
 
@@ -98,7 +100,11 @@ def upgrade(*, check_only: bool = False, opener=None) -> dict[str, Any]:
     current = __version__
     current_key = _version_key(current)
     info = inspect_install()
-    latest = select_latest_version(fetch_pypi_payload(opener=opener))
+    try:
+        payload = fetch_pypi_payload(opener=opener)
+        latest = select_latest_version(payload)
+    except SnowError as err:
+        raise _check_failed(err, info) from err
     latest_key = _version_key(latest)
     newer = latest_key > current_key
     blocker = info.refusal_code if newer and not info.can_upgrade else None
@@ -160,6 +166,24 @@ def upgrade(*, check_only: bool = False, opener=None) -> dict[str, Any]:
         latest=latest,
     )
     return result
+
+
+def _check_failed(err: SnowError, info: InstallInfo) -> SnowError:
+    """Name the installer's own command when the PyPI check is what failed.
+
+    The check and the installer resolve trust and reach their index
+    separately. Where only the installer gets through, its command is how
+    this install is upgraded.
+    """
+    if err.code != "upgrade_check_failed" or not info.can_upgrade or not info.command:
+        return err
+    own_command = "Or upgrade without the PyPI check: " + " ".join(info.command)
+    return SnowError(
+        err.code,
+        err.message,
+        next_steps=(*err.next_steps, own_command),
+        details=err.details,
+    )
 
 
 def inspect_install() -> InstallInfo:
@@ -278,12 +302,24 @@ def _failure_reason(err: BaseException) -> str:
     else:
         reason = getattr(err, "reason", None)
         if isinstance(reason, BaseException):
-            text = f"{type(reason).__name__}: {reason}"
+            text = f"{type(reason).__name__}: {_ssl_error_text(reason)}"
         elif isinstance(reason, str) and reason.strip():
             text = reason.strip()
         else:
             text = str(err).strip() or type(err).__name__
     return scrub_text(text).strip() or type(err).__name__
+
+
+def _ssl_error_text(err: BaseException) -> str:
+    """``str()`` of an ``ssl.SSLError``, without the tuple around its message.
+
+    A rejection raised by the operating system's trust evaluation carries
+    the system's message as the only argument, which ``SSLError.__str__``
+    renders as a tuple.
+    """
+    if isinstance(err, ssl.SSLError) and len(err.args) == 1 and isinstance(err.args[0], str):
+        return err.args[0]
+    return str(err)
 
 
 def _proxy_map() -> dict[str, str]:
@@ -350,8 +386,8 @@ def _select_proxy(hostname: str) -> str | None:
 
 
 def _client_context() -> ssl.SSLContext:
-    """Default TLS context. Certificate verification stays enabled."""
-    context = ssl.create_default_context()
+    """Default TLS context: the installers' trust. Verification stays enabled."""
+    context = upgrade_tls.trusted_context()
     context.set_alpn_protocols(["http/1.1"])
     if getattr(context, "post_handshake_auth", None) is not None:
         context.post_handshake_auth = True

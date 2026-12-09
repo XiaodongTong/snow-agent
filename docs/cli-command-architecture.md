@@ -57,7 +57,8 @@ snow-agent
 - `uvx` / `uv tool run` 的一次性环境没有可持久替换的安装。有新版本时返回 `upgrade_ephemeral`，下一步是 `uvx --refresh snow-agent`，或先 `uv tool install snow-agent`。
 - 命令不接受包名、版本号或索引 URL，不用 sudo。安装器输出里的 URL 用户信息会从错误详情中去掉。
 - 版本检查的代理选择与 curl 一致：`https_proxy`/`HTTPS_PROXY` 优先于 `all_proxy`/`ALL_PROXY`，`http_proxy` 不用于这次 HTTPS 请求，`no_proxy`/`NO_PROXY` 命中则直连。环境里没有代理变量时使用操作系统代理（macOS 系统配置、Windows Internet 设置），包括只配置了 SOCKS 的系统代理。支持 `http`、`https` 和 `socks4`/`socks4a`/`socks5`/`socks5h`；没写协议的代理地址按 HTTP 代理，缺省端口与 curl 一样是 1080。不关闭 TLS 校验。
-- `upgrade_check_failed` 的 `details.reason` 是底层错误文本（URL 用户信息已去掉），不是只有异常类名。
+- 版本检查的 TLS 信任由 `core/upgrade_tls.py` 提供，与安装器一致：经 `truststore`（pip 内置的同一个库）信任操作系统证书库，并叠加安装器被配置的 CA 包——`SSL_CERT_FILE`、`SSL_CERT_DIR`，`PIP_CERT` 与 pip 配置文件（`pip.conf`/`pip.ini` 各级位置及 `PIP_CONFIG_FILE`）中的 `cert`，以及 `REQUESTS_CA_BUNDLE`、`CURL_CA_BUNDLE`。`truststore` 不可导入（平台或 Python 构建不支持）时退回 `ssl.create_default_context()`。读不出或路径不存在的 CA 包被跳过；证书与主机名校验始终开启。
+- `upgrade_check_failed` 的 `details.reason` 是底层错误文本（URL 用户信息已去掉），不是只有异常类名；系统证书库给出的拒绝原因使用操作系统的语言。当前安装可原地升级（`can_upgrade`）时，`next_steps` 追加安装器自己的升级命令。
 - 成功后当前进程仍是旧代码。`daemon_running` 为真时，调度器要 `daemon stop` 后再 `daemon start` 才加载新代码；已经在跑的 Worker 把当前轮次跑完。
 - `--check` 在有新版本但不能自动替换时仍成功退出：`can_upgrade` 为 false，`blocker` 为上面的错误码。真正执行升级时同一情况改为该错误码的失败结果。
 
