@@ -85,6 +85,7 @@ TUI 用户可见文本(错误码 `error[code]:` 等)必须字面渲染:状态与
 
 - models.dev 目录、端点模型清单与 OpenAI 协议流式对话端点由本地 HTTP 服务扮演(`LocalEndpoints`),对话端点经可覆盖的 `chat_stream_chunks(body)` 钩子生成流式回复(默认把最后一条用户消息回显为回复,内联聊天契约用例以子类脚本化思考、工具调用与 Markdown 回答),并可注入首 token 延迟,离线、确定性;`SNOW_AGENT_CATALOG_URL` 与带 `api` 的供应商 api_base 都指向该服务。第一方记录不带 `api` 时向导预填随包端点;该断言停在 base URL 步且不提交密钥,因此不会请求该真实地址。
 - `LocalWeb`(`tests/_web_harness.py`)是可脚本化的回环 HTTP 服务器,充当被抓取的网页与搜索 provider:按路径登记路由(状态码、正文、内容类型、响应头、`gzip`),`delay` 推迟响应头以驱动超时与停止,`drip` 在响应头之后逐字节慢发正文(用于总时限与读途中停止),记录每个请求的方法、头与正文;搜索 provider 经其 `endpoint` 实例属性指向该服务器。超时类用例缩短 `web_http` / `web_fetch` 的预算常量,生产默认值不变。
+- `snow upgrade` 的 TLS 信任用例(`tests/test_upgrade.py` 末尾一组)用 `openssl` 现场生成私有根 CA 与它签发的叶证书,扮演 TLS 拦截网络。锚点必须是带 `basicConstraints=CA:TRUE` 的根:macOS 的系统信任评估只接收 `get_ca_certs()` 上报的 CA 证书,OpenSSL 不把没有 `basicConstraints` 的自签名叶证书算作 CA(这种叶证书能通过纯 OpenSSL 校验,但不能代表真实的企业根 CA)。叶证书须带 `extendedKeyUsage=serverAuth`,否则 macOS 以"证书不允许这样使用"拒绝。
 - `PtyCli` 以伪终端启动 `python -m snow_agent` 并剥离代理环境变量。后台线程排空 master，并在收到输出或 EOF 时唤醒等待方。用例可按输出位置等待本次画面变化。`close_master()` 和 `wait_exit()` 用于终端断开回归，常规清理以 SIGKILL 进程组兜底。
 - tmux 用例为每个测试进程使用独立服务。缩放回归同时验证常驻区重绘与既有转录行保留。常驻区重折行超出视口底边时，按实际清除的行数回到常驻区起点，避免重绘覆盖上方已打印的行。
 - 输入类用例等待草稿实际显示后单发 Enter，以保证草稿与 Enter 分次读取。IME 和粘贴用例按协议发送完整字节序列，Ctrl+C 与向导用例按画面阶段协调。使用脚本化会话的组件用例可用事件暂停 Worker，完成交互断言后释放。
