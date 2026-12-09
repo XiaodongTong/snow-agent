@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal
 
 from .agent_models import ModelEntry
 from .errors import SnowError
@@ -19,6 +19,22 @@ _STALL_TIMEOUT = 600.0
 
 #: Connect timeout (seconds) for the model transports.
 _HTTP_CONNECT_TIMEOUT = 30.0
+
+_WireAPI = Literal["chat_completions", "responses", "messages"]
+_RequestPhase = Literal["create_stream", "read_stream"]
+_ErrorCategory = Literal[
+    "authentication",
+    "budget",
+    "rate",
+    "http_status",
+    "timeout",
+    "remote_protocol",
+    "read_error",
+    "connection",
+    "incomplete_stream",
+    "provider_error",
+    "unexpected",
+]
 
 
 def _anthropic_base_url(base_url: str) -> str:
@@ -104,7 +120,7 @@ async def _aclose_quietly(resource: Any) -> None:
 def _status_code(err: BaseException) -> int | None:
     """The provider HTTP status carried by an exception, if any."""
     status = getattr(err, "status_code", None)
-    if isinstance(status, int):
+    if isinstance(status, int) and 100 <= status <= 599:
         return status
     return None
 
@@ -157,34 +173,76 @@ class ModelLimitError(SnowError):
         )
 
 
-def _stream_limit(entry: ModelEntry, body: Any) -> ModelLimitError | None:
-    signal = classify_limit(base_url=entry.base_url, status=None, body=body, headers={})
-    return ModelLimitError(signal, entry, None) if signal is not None else None
+def _transport_category(err: BaseException) -> _ErrorCategory:
+    """Classify transport types along the SDK's explicit cause chain."""
+    import httpx2
+
+    seen: set[int] = set()
+    cause: BaseException | None = err
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, httpx2.RemoteProtocolError):
+            return "remote_protocol"
+        if isinstance(cause, httpx2.ReadError):
+            return "read_error"
+        if isinstance(cause, (httpx2.ConnectError, httpx2.ProxyError)):
+            return "connection"
+        cause = cause.__cause__
+    return "unexpected"
 
 
-def _map_provider_error(entry: ModelEntry, err: BaseException) -> SnowError:
-    """Map a provider/stream exception to a SnowError with a safe message.
+def _log_model_error(
+    entry: ModelEntry,
+    wire_api: _WireAPI,
+    phase: _RequestPhase,
+    category: _ErrorCategory,
+    failure: SnowError,
+    status: int | None,
+) -> SnowError:
+    log_event(
+        "agent_model_error",
+        protocol=entry.protocol,
+        provider=entry.provider,
+        wire_api=wire_api,
+        phase=phase,
+        category=category,
+        code=failure.code,
+        status_code=status,
+    )
+    return failure
 
-    The message carries the failure category and provider status code only;
-    API key material, auth headers and provider error bodies never enter it.
-    """
-    protocol = entry.protocol
-    provider = entry.provider
+
+def _map_provider_error(
+    entry: ModelEntry,
+    err: BaseException,
+    *,
+    wire_api: _WireAPI,
+    phase: _RequestPhase,
+    stream: Any,
+) -> SnowError:
+    """Map SDK failures and log only controlled categories and metadata."""
     status = _status_code(err)
+    failure, category = _provider_failure(entry, err, status, phase, wire_api)
+    response_status = status or _status_code(_field(stream, "response"))
+    return _log_model_error(entry, wire_api, phase, category, failure, response_status)
+
+
+def _provider_failure(
+    entry: ModelEntry,
+    err: BaseException,
+    status: int | None,
+    phase: _RequestPhase,
+    wire_api: _WireAPI,
+) -> tuple[SnowError, _ErrorCategory]:
+    provider = entry.provider
     error_type = _provider_error_type(err)
+    body = getattr(err, "body", None)
     response = getattr(err, "response", None)
     limit = classify_limit(
         base_url=entry.base_url,
         status=status,
-        body=getattr(err, "body", None),
+        body=body,
         headers=getattr(response, "headers", None) or {},
-    )
-    log_event(
-        "agent_model_error",
-        protocol=protocol,
-        provider=provider,
-        status_code=status,
-        category=limit.kind if limit is not None else type(err).__name__,
     )
     if status == 401 or error_type == "authentication_error" or (status == 403 and limit is None):
         label = f"HTTP {status}" if status in (401, 403) else f"error type {error_type}"
@@ -193,9 +251,9 @@ def _map_provider_error(entry: ModelEntry, err: BaseException) -> SnowError:
             f"The {provider} endpoint rejected the credentials ({label}) for model {entry.id!r}.",
             next_steps=(_credential_step(entry),),
             details={"model_id": entry.id, "provider": provider, "status_code": status},
-        )
+        ), "authentication"
     if limit is not None:
-        return ModelLimitError(limit, entry, status)
+        return ModelLimitError(limit, entry, status), "budget" if limit.kind == "budget" else "rate"
     if _is_timeout(err):
         # The SDK chains the httpx2 exception it wrapped, which tells a
         # failed connection from a stream that stopped delivering data.
@@ -206,14 +264,29 @@ def _map_provider_error(entry: ModelEntry, err: BaseException) -> SnowError:
         )
         return SnowError(
             "model_request_timeout",
-            f"The model response of {entry.id!r} stalled:"
-            f" the {provider} endpoint {stalled}.",
+            f"The model response of {entry.id!r} stalled: the {provider} endpoint {stalled}.",
             next_steps=(
                 "Retry the task; repeated timeouts suggest the"
                 " endpoint is unreachable or too slow.",
             ),
             details={"model_id": entry.id, "provider": provider, "status_code": status},
-        )
+        ), "timeout"
+    if status is not None:
+        category = "http_status"
+    elif body is not None:
+        category = "provider_error"
+    else:
+        category = _transport_category(err)
+
+    message = f"The request to the {provider} endpoint for model {entry.id!r} failed"
+    if wire_api != "messages":
+        if phase == "read_stream" and category in ("remote_protocol", "read_error"):
+            return _stream_interrupted(entry, read_disconnected=True), category
+        if phase == "create_stream" and category in ("remote_protocol", "read_error", "connection"):
+            message = (
+                f"Could not establish a response from the {provider} endpoint"
+                f" for model {entry.id!r}"
+            )
     next_step = (
         ("Verify the model id and base_url of the model entry in the models.yaml file, then retry.")
         if status == 404 or error_type == "not_found_error"
@@ -224,19 +297,46 @@ def _map_provider_error(entry: ModelEntry, err: BaseException) -> SnowError:
     )
     return SnowError(
         "model_request_failed",
-        f"The request to the {provider} endpoint for model {entry.id!r} failed"
-        + (f" (HTTP {status})." if status is not None else "."),
+        message + (f" (HTTP {status})." if status is not None else "."),
         next_steps=(next_step,),
         details={"model_id": entry.id, "provider": provider, "status_code": status},
+    ), category
+
+
+def _stream_ended(
+    entry: ModelEntry, wire_api: _WireAPI, stream: Any, *, failed: bool = False, body: Any = None
+) -> SnowError:
+    """Report an SDK stream that ended without a successful completion signal."""
+    status = _status_code(_field(stream, "response"))
+    if failed:
+        signal = classify_limit(base_url=entry.base_url, status=None, body=body, headers={})
+        if signal is not None:
+            category = "budget" if signal.kind == "budget" else "rate"
+            return _log_model_error(
+                entry,
+                wire_api,
+                "read_stream",
+                category,
+                ModelLimitError(signal, entry, None),
+                status,
+            )
+    category = "provider_error" if failed else "incomplete_stream"
+    return _log_model_error(
+        entry, wire_api, "read_stream", category, _stream_interrupted(entry), status
     )
 
 
-def _stream_interrupted(entry: ModelEntry) -> SnowError:
+def _stream_interrupted(entry: ModelEntry, *, read_disconnected: bool = False) -> SnowError:
+    detail = (
+        "The connection was interrupted while reading the response stream"
+        if read_disconnected
+        else "The provider did not report completion of the response stream"
+    )
     return SnowError(
         "model_stream_interrupted",
-        f"The response stream of model {entry.id!r} ended before the provider reported completion.",
+        f"{detail} for model {entry.id!r}.",
         next_steps=(
-            "Retry the task; repeated interruptions suggest a connectivity or endpoint problem.",
+            "Retry the task. If interruptions persist, check the model endpoint and any proxy.",
         ),
         details={"model_id": entry.id, "provider": entry.provider},
     )

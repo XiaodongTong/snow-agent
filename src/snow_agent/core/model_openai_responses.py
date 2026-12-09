@@ -46,8 +46,7 @@ from .model_transport import (
     _map_provider_error,
     _openai_sdk_client,
     _resolve_headers,
-    _stream_interrupted,
-    _stream_limit,
+    _stream_ended,
 )
 from .provider_catalog import responses_base_urls
 
@@ -138,11 +137,12 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
         extra_headers = _resolve_headers(self._entry, api_key)
         if extra_headers:
             request_kwargs["extra_headers"] = extra_headers
+        wire_api = "responses"
         log_event(
             "agent_model_request",
             protocol="openai",
             provider=self._entry.provider,
-            wire_api="responses",
+            wire_api=wire_api,
         )
         text_parts: list[str] = []
         reasoning_parts: list[str] = []
@@ -176,7 +176,7 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
                     error = _field(_field(event, "response"), "error")
                     if hasattr(error, "model_dump"):
                         error = error.model_dump()
-                    raise _stream_limit(self._entry, error) or _stream_interrupted(self._entry)
+                    raise _stream_ended(self._entry, wire_api, sdk_stream, failed=True, body=error)
                 elif kind == "response.completed":
                     finished = True
                     # The completed response carries this request's usage.
@@ -184,13 +184,16 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
                         _field(_field(event, "response"), "usage")
                     )
             if not finished:
-                raise _stream_interrupted(self._entry)
+                raise _stream_ended(self._entry, wire_api, sdk_stream)
         except SnowError:
             raise
         except (GeneratorExit, asyncio.CancelledError):
             raise
         except Exception as err:  # noqa: BLE001 - mapped to SnowError below
-            raise _map_provider_error(self._entry, err) from err
+            phase = "create_stream" if sdk_stream is None else "read_stream"
+            raise _map_provider_error(
+                self._entry, err, wire_api=wire_api, phase=phase, stream=sdk_stream
+            ) from err
         finally:
             if sdk_stream is not None:
                 await _aclose_quietly(sdk_stream)

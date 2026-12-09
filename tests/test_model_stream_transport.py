@@ -1,0 +1,511 @@
+"""Exercise SDK stream failures over loopback and their CLI and TUI delivery."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import random
+import shlex
+import subprocess
+import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import httpx2
+import pytest
+from openai import APIConnectionError, AsyncOpenAI
+
+from snow_agent.cli.app import run_cli
+from snow_agent.core import model_openai, model_openai_responses
+from snow_agent.core.agent_background import BackgroundNotification, format_background_notification
+from snow_agent.core.agent_events import (
+    BackgroundNotificationDelivered,
+    ToolCallStarted,
+    TurnCancelled,
+    TurnFailed,
+    TurnFinished,
+)
+from snow_agent.core.agent_events import (
+    TextDelta as TurnTextDelta,
+)
+from snow_agent.core.agent_loop import AgentSession
+from snow_agent.core.agent_models import ModelEntry
+from snow_agent.core.agent_session_store import SessionStore
+from snow_agent.core.agent_tools import WorkspaceTools
+from snow_agent.core.errors import SnowError
+from snow_agent.core.logutil import get_logger
+from snow_agent.core.model_adapter import build_adapter
+from snow_agent.core.model_messages import (
+    AssistantDone,
+    StreamDone,
+    TextDelta,
+    neutral_user_message,
+)
+from snow_agent.core.model_transport import _map_provider_error
+from snow_agent.entrypoints.agent_tui.transcript import TranscriptWriter
+
+_KEY = "test-secret-key-marker"
+_QUERY = "test-secret-query-marker"
+_BODY = "test-upstream-body-marker"
+_USER = "test-user-message-marker"
+_PKT_GAP = 6886
+_GIT_ERROR = f"error: {_PKT_GAP} bytes of body are still expected"
+
+
+class _QuietHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args: object) -> None:
+        pass
+
+    def reply(self, status: int, content_type: str, body: bytes, *, missing: int = 0) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body) + missing))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+        self.close_connection = True
+
+
+@contextmanager
+def _loopback(handler):
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def _sse(*events: dict) -> bytes:
+    return b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events)
+
+
+def _chat_chunk(delta: dict, finish: str | None = None) -> dict:
+    return {"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+
+
+@contextmanager
+def _model_endpoint(*replies: str | int):
+    requests: list[tuple[str, dict]] = []
+
+    class Handler(_QuietHandler):
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, body))
+            mode = replies[len(requests) - 1]
+            if mode == "before_headers":
+                self.close_connection = True
+                return
+            if isinstance(mode, int):
+                self.reply(
+                    mode, "application/json", json.dumps({"error": {"message": _BODY}}).encode()
+                )
+                return
+
+            if urlsplit(self.path).path.endswith("/responses"):
+                delta = _sse({"type": "response.output_text.delta", "delta": "partial"})
+                completed = _sse(
+                    {"type": "response.completed", "response": {"status": "completed"}}
+                )
+            else:
+                delta = _sse(_chat_chunk({"content": "partial"}))
+                completed = _sse(_chat_chunk({}, "stop")) + b"data: [DONE]\n\n"
+            if mode == "tool_then_truncated":
+                # Fully formed arguments still belong to an incomplete assistant response.
+                delta += _sse(
+                    _chat_chunk(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_incomplete",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "Write",
+                                        "arguments": '{"path":"unexpected.txt","content":"bad"}',
+                                    },
+                                }
+                            ]
+                        }
+                    )
+                )
+            if mode == "complete":
+                delta += completed
+            if mode == "before_delta":
+                delta = b""
+            missing = 24 if mode in ("truncated", "before_delta", "tool_then_truncated") else 0
+            self.reply(200, "text/event-stream", delta, missing=missing)
+
+    with _loopback(Handler) as url:
+        yield f"{url}/v1", requests
+
+
+def _entry(url: str) -> ModelEntry:
+    return ModelEntry(
+        id="local-model",
+        model="local-model",
+        provider="loopback",
+        protocol="openai",
+        base_url=url,
+        api_key_path=Path("/unused-key-file"),
+    )
+
+
+@pytest.fixture(autouse=True)
+def _loopback_bypasses_proxies(monkeypatch):
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+
+
+@pytest.fixture
+def info_logs(caplog):
+    get_logger()
+    with caplog.at_level(logging.INFO, logger="snow_agent"):
+        yield
+
+
+def _model_errors(stderr: str) -> list[dict]:
+    return [
+        json.loads(line.split("agent_model_error ", 1)[1])
+        for line in stderr.splitlines()
+        if "agent_model_error " in line
+    ]
+
+
+@pytest.mark.parametrize("wire_api", ["chat_completions", "responses"])
+@pytest.mark.parametrize(
+    ("mode", "code", "phase", "category", "status", "has_delta"),
+    [
+        ("truncated", "model_stream_interrupted", "read_stream", "remote_protocol", 200, True),
+        ("eof", "model_stream_interrupted", "read_stream", "incomplete_stream", 200, True),
+        ("before_headers", "model_request_failed", "create_stream", "remote_protocol", None, False),
+        ("before_delta", "model_stream_interrupted", "read_stream", "remote_protocol", 200, False),
+        ("complete", None, None, None, None, True),
+        (400, "model_request_failed", "create_stream", "http_status", 400, False),
+        (401, "model_auth_failed", "create_stream", "authentication", 401, False),
+        (403, "model_auth_failed", "create_stream", "authentication", 403, False),
+        (404, "model_request_failed", "create_stream", "http_status", 404, False),
+        (429, "model_rate_limited", "create_stream", "rate", 429, False),
+    ],
+)
+def test_openai_sdk_transport_phases(
+    wire_api, mode, code, phase, category, status, has_delta, monkeypatch, capsys, info_logs
+):
+    events = []
+    with _model_endpoint(mode) as (url, requests):
+        if wire_api == "responses":
+            monkeypatch.setattr(model_openai_responses, "responses_base_urls", lambda: (url,))
+        adapter = build_adapter(_entry(url))
+
+        async def consume() -> None:
+            async for event in adapter.stream([neutral_user_message(_USER)], [], _KEY):
+                events.append(event)
+
+        if code is None:
+            asyncio.run(consume())
+            assert isinstance(events[-2], AssistantDone)
+            assert isinstance(events[-1], StreamDone)
+        else:
+            with pytest.raises(SnowError) as error:
+                asyncio.run(consume())
+            assert error.value.code == code
+            assert not any(isinstance(event, (AssistantDone, StreamDone)) for event in events)
+            assert all(
+                marker not in repr(error.value.to_dict()) for marker in (_KEY, _QUERY, _BODY)
+            )
+            if category == "remote_protocol":
+                expected = (
+                    "while reading the response stream"
+                    if phase == "read_stream"
+                    else "Could not establish a response"
+                )
+                assert expected in error.value.message
+        assert len(requests) == 1
+        route = "responses" if wire_api == "responses" else "chat/completions"
+        assert urlsplit(requests[0][0]).path == f"/v1/{route}"
+
+    assert any(isinstance(event, TextDelta) for event in events) is has_delta
+    stderr = capsys.readouterr().err
+    assert all(marker not in stderr for marker in (_KEY, _QUERY, _BODY, _USER))
+    diagnostics = _model_errors(stderr)
+    if code is None:
+        assert diagnostics == []
+    else:
+        expected_fields = {
+            "protocol": "openai",
+            "provider": "loopback",
+            "wire_api": wire_api,
+            "phase": phase,
+            "category": category,
+            "code": code,
+        }
+        if status is not None:
+            expected_fields["status_code"] = status
+        assert diagnostics == [expected_fields]
+
+
+@pytest.mark.parametrize("error_type", [httpx2.ReadError, httpx2.RemoteProtocolError])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_direct_and_explicit_sdk_causes_use_the_same_phase_mapping(
+    error_type, wrapped, capsys, info_logs
+):
+    request = httpx2.Request("POST", f"http://127.0.0.1/v1?token={_QUERY}")
+    error = error_type(_BODY, request=request)
+    if wrapped:
+        wrapper = APIConnectionError(message=_KEY, request=request)
+        wrapper.__cause__ = error
+        error = wrapper
+    entry = _entry(str(request.url))
+    for phase, code in (
+        ("create_stream", "model_request_failed"),
+        ("read_stream", "model_stream_interrupted"),
+    ):
+        failure = _map_provider_error(entry, error, wire_api="responses", phase=phase, stream=None)
+        assert failure.code == code
+        assert all(marker not in repr(failure.to_dict()) for marker in (_KEY, _QUERY, _BODY))
+    stderr = capsys.readouterr().err
+    assert len(_model_errors(stderr)) == 2
+    assert all(marker not in stderr for marker in (_KEY, _QUERY, _BODY))
+
+
+def test_agent_run_json_stream_interruption(tmp_path, snow_config, capsys, info_logs, monkeypatch):
+    # Add the query marker on the SDK request while keeping the normal endpoint path.
+    def client(base_url: str, api_key: str) -> AsyncOpenAI:
+        return AsyncOpenAI(
+            base_url=base_url, api_key=api_key, default_query={"token": _QUERY}, max_retries=0
+        )
+
+    monkeypatch.setattr(model_openai, "_openai_sdk_client", client)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    config = tmp_path / "models.yaml"
+    (tmp_path / "key.txt").write_text(_KEY)
+    with _model_endpoint("tool_then_truncated") as (url, requests):
+        config.write_text(
+            f"models:\n"
+            f"  - id: local-model\n    model: local-model\n    provider: loopback\n"
+            f"    protocol: openai\n    base_url: {url}\n    api_key_file: key.txt\n"
+        )
+        code = run_cli(
+            [
+                "agent",
+                "run",
+                "--config",
+                str(config),
+                "--cwd",
+                str(workspace),
+                "--task",
+                _USER,
+                "--json",
+            ]
+        )
+    assert code == 1
+    output = capsys.readouterr()
+    payload = json.loads(output.out)
+    assert payload["error"]["code"] == "model_stream_interrupted"
+    assert "while reading" in payload["error"]["message"]
+    assert any("proxy" in step for step in payload["error"]["next_steps"])
+    assert len(requests) == 1
+    assert urlsplit(requests[0][0]).query == f"token={_QUERY}"
+    assert not (workspace / "unexpected.txt").exists()
+    assert not SessionStore(snow_config).db_path.exists()
+    assert _model_errors(output.err)[0]["code"] == "model_stream_interrupted"
+    assert all(marker not in str(output) for marker in (_KEY, _QUERY, _BODY, _USER))
+
+
+def _git(cwd: Path, *args: str, **kwargs) -> bytes:
+    return subprocess.run(
+        ["git", *args], cwd=cwd, check=True, capture_output=True, timeout=10, **kwargs
+    ).stdout
+
+
+def _pkt_line_cut(body: bytes) -> int:
+    offset = 0
+    while offset < len(body):
+        size = int(body[offset : offset + 4], 16)
+        if size > _PKT_GAP + 4:
+            return offset + size - _PKT_GAP
+        offset += max(4, size)
+    raise AssertionError("git-upload-pack sent no packet large enough for the test")
+
+
+@contextmanager
+def _git_endpoint(root: Path):
+    release_upload = threading.Event()
+
+    class Handler(_QuietHandler):
+        def do_GET(self) -> None:
+            self.serve_git()
+
+        def do_POST(self) -> None:
+            self.serve_git()
+
+        def serve_git(self) -> None:
+            url = urlsplit(self.path)
+            mode, path = url.path[1:].split("/", 1)
+            length = int(self.headers.get("Content-Length", "0"))
+            request_body = self.rfile.read(length)
+            response = _git(
+                root,
+                "http-backend",
+                input=request_body,
+                env={
+                    **os.environ,
+                    "GIT_PROJECT_ROOT": str(root),
+                    "GIT_HTTP_EXPORT_ALL": "1",
+                    "PATH_INFO": f"/{path}",
+                    "QUERY_STRING": url.query,
+                    "REQUEST_METHOD": self.command,
+                    "CONTENT_LENGTH": str(length),
+                    "CONTENT_TYPE": self.headers.get("Content-Type", ""),
+                    "HTTP_GIT_PROTOCOL": self.headers.get("Git-Protocol", ""),
+                },
+            )
+            headers, body = response.split(b"\r\n\r\n", 1)
+            headers = dict(line.decode().split(": ", 1) for line in headers.splitlines())
+            status = int(headers.get("Status", "200").split()[0])
+            content_type = headers["Content-Type"]
+            if mode == "cut" and status == 200 and request_body[4:].startswith(b"command=fetch"):
+                cut = _pkt_line_cut(body)
+                assert release_upload.wait(10), "Bash never handed the clone off to the background"
+                self.reply(status, content_type, body[:cut], missing=len(body) - cut)
+            else:
+                self.reply(status, content_type, body)
+
+    with _loopback(Handler) as url:
+        try:
+            yield url, release_upload
+        finally:
+            release_upload.set()
+
+
+def test_real_git_background_and_sdk_failure_are_independent(tmp_path, monkeypatch):
+    monkeypatch.setenv("LC_ALL", "C")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    upstream = tmp_path / "upstream.git"
+    _git(tmp_path, "init", str(upstream))
+    data = random.Random(0).randbytes(128 * 1024)
+    (upstream / "data.bin").write_bytes(data)
+    _git(upstream, "add", "data.bin")
+    _git(
+        upstream,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-m",
+        "Seed upload-pack fixture",
+    )
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    tools = WorkspaceTools(workspace)
+    try:
+        with _git_endpoint(tmp_path) as (url, release_upload):
+            _git(
+                workspace,
+                "-c",
+                "protocol.version=2",
+                "clone",
+                f"{url}/full/upstream.git",
+                "complete",
+            )
+            assert (workspace / "complete" / "data.bin").read_bytes() == data
+            assert _git(workspace / "complete", "status", "--porcelain") == b""
+            command = shlex.join(
+                [
+                    "git",
+                    "-c",
+                    "protocol.version=2",
+                    "clone",
+                    f"{url}/cut/upstream.git",
+                    "incomplete",
+                ]
+            )
+            result = tools.execute("Bash", {"command": command, "timeout": 1})
+            assert result["data"].get("backgrounded") is True, result
+            release_upload.set()
+
+            async def await_clone_notification():
+                assert await tools.background.wait_for_change(timeout=8)
+                return tools.background.pop_next_delivery()
+
+            notification = asyncio.run(await_clone_notification())
+
+        assert isinstance(notification, BackgroundNotification)
+        assert notification.command_id == result["data"]["command_id"] == "bg-1"
+        assert notification.exit_code == 128
+        assert _GIT_ERROR in notification.stderr
+
+        with _model_endpoint("tool_then_truncated", "complete") as (url, requests):
+            before = (neutral_user_message("earlier turn"),)
+            session = AgentSession(_entry(url), tools, initial_history=before)
+            transcript = []
+            writer = TranscriptWriter(transcript.append, width=200, palette=None)
+            writer.final_only = True
+
+            async def fail_then_deliver_again():
+                await writer.show_event(
+                    BackgroundNotificationDelivered(notifications=(notification,))
+                )
+                events = []
+                prompt = format_background_notification(notification)
+                async for event in session.run_turn(
+                    prompt, _KEY, initial_notifications=(notification,)
+                ):
+                    events.append(event)
+                    await writer.show_event(event)
+                writer.finish_turn()
+
+                terminal = [
+                    e for e in events if isinstance(e, (TurnFailed, TurnFinished, TurnCancelled))
+                ]
+                assert len(terminal) == 1 and isinstance(terminal[0], TurnFailed)
+                failure = terminal[0]
+                assert failure.code == "model_stream_interrupted"
+                assert failure.rolled_back_notifications == (notification,)
+                assert any(isinstance(event, TurnTextDelta) for event in events)
+                assert len(requests) == 1
+                assert not any(isinstance(event, ToolCallStarted) for event in events)
+                assert session.conversation_history == before
+                assert not (workspace / "unexpected.txt").exists()
+
+                assert tools.background.pop_next_delivery() == notification
+                recovered = [
+                    event
+                    async for event in session.run_turn(
+                        prompt,
+                        _KEY,
+                        initial_notifications=(notification,),
+                    )
+                ]
+                assert isinstance(recovered[-1], TurnFinished)
+                assert not tools.background.has_pending_deliveries
+
+            asyncio.run(fail_then_deliver_again())
+            assert len(requests) == 2
+            for _, request in requests:
+                assert (
+                    sum(_GIT_ERROR in (msg.get("content") or "") for msg in request["messages"])
+                    == 1
+                )
+
+        rendered = "".join(transcript)
+        bash_row = rendered.index("exit 128")
+        git_summary = rendered.index(_GIT_ERROR, bash_row)
+        model_error = rendered.index("error[model_stream_interrupted]", git_summary)
+        assert "while reading" in rendered[model_error:]
+    finally:
+        tools.close()

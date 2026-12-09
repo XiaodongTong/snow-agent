@@ -35,7 +35,7 @@ from .model_transport import (
     _map_provider_error,
     _openai_sdk_client,
     _resolve_headers,
-    _stream_interrupted,
+    _stream_ended,
 )
 
 
@@ -123,7 +123,11 @@ class OpenAIModelAdapter(ModelAdapter):
         extra_headers = _resolve_headers(self._entry, api_key)
         if extra_headers:
             request_kwargs["extra_headers"] = extra_headers
-        log_event("agent_model_request", protocol="openai", provider=self._entry.provider)
+        wire_api = "chat_completions"
+        log_event(
+            "agent_model_request", protocol="openai",
+            provider=self._entry.provider, wire_api=wire_api,
+        )
         aggregator = _OpenAICallAggregator()
         text_parts: list[str] = []
         reasoning_parts: list[str] = []
@@ -162,13 +166,16 @@ class OpenAIModelAdapter(ModelAdapter):
                 for fragment in fragments or ():
                     aggregator.add(fragment)
             if not finished:
-                raise _stream_interrupted(self._entry)
+                raise _stream_ended(self._entry, wire_api, sdk_stream)
         except SnowError:
             raise
         except (GeneratorExit, asyncio.CancelledError):
             raise
         except Exception as err:  # noqa: BLE001 - mapped to SnowError below
-            raise _map_provider_error(self._entry, err) from err
+            phase = "create_stream" if sdk_stream is None else "read_stream"
+            raise _map_provider_error(
+                self._entry, err, wire_api=wire_api, phase=phase, stream=sdk_stream
+            ) from err
         finally:
             if sdk_stream is not None:
                 await _aclose_quietly(sdk_stream)

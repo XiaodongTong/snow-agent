@@ -35,7 +35,7 @@ from .model_transport import (
     _anthropic_sdk_client,
     _map_provider_error,
     _resolve_headers,
-    _stream_interrupted,
+    _stream_ended,
 )
 
 #: ``max_tokens`` sent with every Anthropic Messages request; the parameter
@@ -196,7 +196,11 @@ class AnthropicModelAdapter(ModelAdapter):
         if extra_headers:
             request_kwargs["extra_headers"] = extra_headers
 
-        log_event("agent_model_request", protocol="anthropic", provider=self._entry.provider)
+        wire_api = "messages"
+        log_event(
+            "agent_model_request", protocol="anthropic",
+            provider=self._entry.provider, wire_api=wire_api,
+        )
         client = _anthropic_sdk_client(self._entry.base_url, api_key)
         sdk_stream: Any = None
         snapshot: Any = None
@@ -346,13 +350,16 @@ class AnthropicModelAdapter(ModelAdapter):
                 elif event_type == "message_stop":
                     finished = True
             if not finished:
-                raise _stream_interrupted(self._entry)
+                raise _stream_ended(self._entry, wire_api, sdk_stream)
         except SnowError:
             raise
         except (GeneratorExit, asyncio.CancelledError):
             raise
         except Exception as err:  # noqa: BLE001 - mapped to SnowError below
-            raise _map_provider_error(self._entry, err) from err
+            phase = "create_stream" if sdk_stream is None else "read_stream"
+            raise _map_provider_error(
+                self._entry, err, wire_api=wire_api, phase=phase, stream=sdk_stream
+            ) from err
         finally:
             if sdk_stream is not None:
                 await _aclose_quietly(sdk_stream)
