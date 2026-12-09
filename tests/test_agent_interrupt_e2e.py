@@ -428,14 +428,17 @@ def test_chat_steering_injects_at_boundary_and_queue_starts_next_turn(
         _press(cli, "run the command", gap=0.3)
         _press(cli, "\r", gap=0.3)
         cli.wait_for("tool: Bash…")
-        # steer while the 4s Bash runs: enter goes to the steer channel
+        # Queue while Bash runs, then promote the same input with a second enter.
         _press(cli, "focus on the README", gap=0.2)
         _press(cli, "\r", gap=0.2)
         cli.wait_for("queued · focus on the README", timeout=3)
         assert len(endpoints.chat_requests) == 1
-        # ctrl+n queues a follow-up for after the turn
+        cli.send("\r")
+        cli.wait_for("steering...：focus on the README", timeout=3)
+        # One enter leaves the follow-up queued until after the turn.
         _press(cli, "afterwards list tests", gap=0.2)
-        _press(cli, "\x0e", gap=0.2)
+        _press(cli, "\r", gap=0.2)
+        cli.wait_for("queued · afterwards list tests")
 
         # request 2: the steer injected after the paired tool result, and
         # never the queued item
@@ -499,7 +502,10 @@ def test_chat_steer_restarts_a_model_request_waiting_for_answer(tmp_path: Path) 
         cli.send_and_wait("correction", "correction")
         before = len(cli.raw_output())
         cli.send("\r")
-        cli.wait_for("◌ correction", after=before, timeout=5)
+        cli.wait_for("queued · correction", after=before, timeout=5)
+        assert len(endpoints.chat_requests) == 1
+        cli.send("\r")
+        cli.wait_for("steering...：correction", after=before, timeout=5)
         _wait_chat_requests(endpoints, 2)
         assert not release_original.is_set()
         second = endpoints.chat_requests[1]["messages"]
@@ -510,9 +516,12 @@ def test_chat_steer_restarts_a_model_request_waiting_for_answer(tmp_path: Path) 
 
         release_thinking.set()
         screen = cli.wait_for("reasoning after correction", after=before, timeout=5)
-        steered = screen[screen.index("◌ correction"):]
+        steered = screen[screen.index("steering...：correction"):]
         assert "❯ correction" not in steered and "enter steer" not in steered
 
+        cli.send_and_wait("queued next turn", "queued next turn")
+        cli.send("\r")
+        cli.wait_for("queued · queued next turn")
         before_reply = len(cli.raw_output())
         release_answer.set()
         screen = cli.wait_for("enter steer", after=before_reply, timeout=5)
@@ -543,7 +552,7 @@ def test_chat_queue_survives_ctrl_c_and_resumes_afterwards(tmp_path: Path) -> No
         # queue while the Bash runs, then stop the turn
         _press(cli, "queued survives", gap=0.2)
         _press(cli, "\x0e", gap=0.2)
-        cli.wait_for("queue [1] queued survives")
+        cli.wait_for("queued · queued survives")
         _press(cli, _CTRL_C)
         started = time.monotonic()
         plain = ""

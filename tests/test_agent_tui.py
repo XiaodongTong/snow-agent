@@ -556,8 +556,8 @@ def test_ctrl_d_running_and_escape_idle_do_nothing(tmp_path: Path) -> None:
 
 
 
-def test_running_enter_steers_and_ctrl_n_queues_fifo(tmp_path: Path) -> None:
-    """Running enter steers the turn; ctrl+n queues for the next turn.
+def test_running_enter_queues_and_empty_enter_steers_the_latest(tmp_path: Path) -> None:
+    """The first enter queues; another enter promotes the latest message.
 
     The steer is consumed once at the scripted safe boundary (one
     SteerInjected event, printed into the scrollback), the queue item never
@@ -583,17 +583,20 @@ def test_running_enter_steers_and_ctrl_n_queues_fifo(tmp_path: Path) -> None:
             await type_text(pilot, "task one")
             await pilot.press("enter")
             await wait_until(lambda: app.turn_running, pilot)
-            # running enter goes to the steer channel
+            await type_text(pilot, "queued later")
+            await pilot.press("enter")
             await type_text(pilot, "steer now")
+            await pilot.press("enter")
+            assert [item.text for item in app.pending_queues] == ["queued later", "steer now"]
+            assert not app.pending_steers
+            assert "❯ steer now" not in transcript_lines(app)
             await pilot.press("enter")
             # the scripted boundary drains the steer exactly once
             await wait_until(
                 lambda: "❯ steer now" in transcript_lines(app), pilot
             )
             assert app.pending_steers == ()
-            # ctrl+n goes to the queue channel: never injected mid-turn
-            await type_text(pilot, "queued later")
-            await pilot.press("ctrl+n")
+            # The older queued item still opens its own turn.
             await wait_until(
                 lambda: [item.text for item in app.pending_queues] == ["queued later"],
                 pilot,
@@ -1315,13 +1318,12 @@ def test_queue_view_distinguishes_steer_and_queue_and_stays_within_4_lines(
             view = app.query_one("#queue-view", Static)
             assert view.display is False  # hidden while the inbox is empty
             await type_text(pilot, "steer item")
-            await pilot.press("enter")
+            await pilot.press("enter", "enter")
             await type_text(pilot, "queued item")
             await pilot.press("ctrl+n")
             await wait_until(lambda: view.display is True, pilot)
             content = str(view.content)
-            assert content.splitlines()[0] == "queued · steer item"
-            assert "queue [1] queued item" in content
+            assert content.splitlines() == ["steering...：steer item", "queued · queued item"]
             # three more queue items: the preview caps at 4 lines total
             for extra in ("q3", "q4", "q5"):
                 await type_text(pilot, extra)
@@ -1427,7 +1429,7 @@ def test_ctrl_c_keeps_pending_inbox_then_double_press_exits(tmp_path: Path) -> N
             await pilot.press("enter")
             await wait_until(lambda: app.turn_running, pilot)
             await type_text(pilot, "steer keep")
-            await pilot.press("enter")
+            await pilot.press("enter", "enter")
             await type_text(pilot, "queue keep")
             await pilot.press("ctrl+n")
             await wait_until(lambda: app.pending_items, pilot)
@@ -1525,7 +1527,7 @@ def test_clear_refused_with_pending_steer(tmp_path: Path) -> None:
             await pilot.press("enter")
             await wait_until(lambda: app.turn_running, pilot)
             await type_text(pilot, "steer pending")
-            await pilot.press("enter")
+            await pilot.press("enter", "enter")
             await pilot.press("ctrl+c")  # idle + paused with a pending steer
             await wait_until(lambda: not app.turn_running, pilot)
             await type_text(pilot, "/clear")
@@ -1555,13 +1557,13 @@ def test_narrow_terminal_keeps_input_usable(tmp_path: Path) -> None:
             await pilot.press("enter")
             await wait_until(lambda: app.turn_running, pilot)
             await type_text(pilot, "steer item")
-            await pilot.press("enter")
+            await pilot.press("enter", "enter")
             await type_text(pilot, "queued item")
             await pilot.press("ctrl+n")
             await wait_until(lambda: app.pending_items, pilot)
             status = str(app.query_one("#status", Static).content)
             # the narrow layout drops the steer/queue hints, keeps stop
-            assert "queued · steer item" in str(app.query_one("#queue-view", Static).content)
+            assert "steering...：steer item" in str(app.query_one("#queue-view", Static).content)
             assert "ctrl+c stop" in status
             assert "enter steer" not in status
             assert box.region.height >= 1  # the draft input never collapses

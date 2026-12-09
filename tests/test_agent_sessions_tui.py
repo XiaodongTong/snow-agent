@@ -1024,10 +1024,10 @@ async def _send(app: Any, pilot: Any, text: str) -> None:
     await wait_until(lambda: not app.turn_running, pilot)
 
 
-def test_enter_steers_and_resumes_a_paused_model_request(
+def test_second_enter_steers_and_resumes_a_paused_model_request(
     tmp_path: Path, workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A draft sent while a request waits in recovery never sits in the queue."""
+    """A paused request resumes only after a queued draft is promoted."""
     first, _second = make_entries(tmp_path)
     app, fake = _recovering_app(
         tmp_path, workspace, monkeypatch,
@@ -1040,11 +1040,13 @@ def test_enter_steers_and_resumes_a_paused_model_request(
                 await _send(app, pilot, "original task")
                 assert app.request_paused and not app.turn_running
                 assert "error[model_quota_exhausted]" in transcript(app)
-                # the failed turn left the inbox paused; enter still resumes
                 assert app._chat.inbox_paused
                 await _send(app, pilot, "continue")
+                assert app.request_paused and len(fake.requests) == 1
+                assert [item.text for item in app.pending_queues] == ["continue"]
+                await pilot.press("enter")
+                await wait_until(lambda: not app.turn_running, pilot)
                 assert not app.pending_items and not app.request_paused
-                assert "queue [1]" not in transcript(app)
                 assert "❯ continue" in transcript(app).splitlines()
                 assert "resumed answer" in transcript(app)
                 assert [
@@ -1085,6 +1087,8 @@ def test_model_switch_keeps_the_paused_request_and_drops_its_deadline(
                 stored = SessionStore().load_session(sid).pending
                 assert stored is not None and stored.recovery.retry_at is None
                 await _send(app, pilot, "continue")
+                await pilot.press("enter")
+                await wait_until(lambda: not app.turn_running, pilot)
                 assert app.current_entry.id == second.id
                 assert "retry at" not in transcript(app)
                 assert "resumed answer" in transcript(app)

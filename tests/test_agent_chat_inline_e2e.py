@@ -802,12 +802,15 @@ def _tmux_capture(*, history: int = 0) -> str:
     return _tmux(*args).stdout
 
 
-def _tmux_wait_pane(needle: str, *, history: int = 0, timeout: float = 25.0) -> str:
+def _tmux_wait_pane(
+    needle: str, *, history: int = 0, timeout: float = 25.0,
+    ready: Callable[[str], bool] | None = None,
+) -> str:
     deadline = time.monotonic() + timeout
     pane = ""
     while time.monotonic() < deadline:
         pane = _tmux_capture(history=history)
-        if needle in pane:
+        if needle in pane and (ready is None or ready(pane)):
             return pane
         time.sleep(0.05)
     raise AssertionError(
@@ -1106,11 +1109,13 @@ def test_tmux_turn_taller_than_the_terminal_lands_once_and_the_chat_goes_on(tmp_
             _tmux_type("a long answer please")
             _tmux_key("Enter")
             last = f"long turn {turn} line 59"
-            _tmux_wait_pane(last, history=2000, timeout=20)
+            full = _tmux_wait_pane(
+                last, history=2000, timeout=20,
+                ready=lambda pane: _visible_lines(pane)[-2].startswith("─"),
+            )
 
             # the oldest lines are in the scrollback, the newest on the page:
             # every line of the answer is on the terminal exactly once, in order
-            full = _tmux_capture(history=2000)
             lines = _long_turn_lines(turn)
             positions = []
             for line in lines:
