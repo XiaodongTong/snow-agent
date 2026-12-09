@@ -653,10 +653,14 @@ AGENT_RUN = _leaf(
         ),
         ("model_auth_failed", "The provider endpoint rejected the credentials."),
         ("model_rate_limited", "The provider endpoint rate limited the request."),
-        ("model_request_failed", "The model request failed before an answer."),
+        (
+            "model_request_failed",
+            "The model request failed, for example before a response was established.",
+        ),
         (
             "model_stream_interrupted",
-            "The response stream ended without a complete assistant message.",
+            "Reading the model response was interrupted, or the stream ended without"
+            " a completion signal.",
         ),
         (
             "model_request_timeout",
