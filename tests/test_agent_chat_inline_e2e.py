@@ -988,10 +988,10 @@ def test_tmux_scrollback_shares_terminal_history(tmp_path: Path) -> None:
         lines = _visible_lines(visible)
         assert any(ch in lines[0] for ch in ("▀", "▄", "█")), f"snowflake missing at top:\n{visible}"
         assert "snow-agent " in lines[1], f"the banner is not at the top:\n{visible}"
-        # 6-row Nordic Starflake banner with model & workspace on rows 2..3,
+        # 6-row Glacier Crystal banner with model & workspace on rows 3..4,
         # no command or help entry, so the kept-session note follows directly.
-        assert lines[2].endswith("e2e-chat-model"), lines[:6]
-        assert lines[3].endswith("/workspace"), lines[:6]
+        assert lines[3].endswith("e2e-chat-model"), lines[:6]
+        assert lines[4].endswith("/workspace"), lines[:6]
         assert lines[6].startswith("previous session "), lines[:7]
         assert not any("snow turn" in line for line in lines), "old turns stayed on screen"
         assert lines[-2].startswith("─") and "e2e-chat-model" in lines[-1]
@@ -1993,7 +1993,7 @@ def _assert_turn_once(buffer: str, *, where: str) -> None:
         assert buffer.count(needle) == count, (
             f"{where}: {needle!r} appears {buffer.count(needle)} times, want {count}\n{buffer}"
         )
-    assert "▄▀▄" in buffer, f"{where}: the banner was erased\n{buffer}"
+    assert "▄ █ ▄" in buffer, f"{where}: the banner was erased\n{buffer}"
     assert _PROMPT in buffer, f"{where}: the shell line was erased\n{buffer}"
 
 

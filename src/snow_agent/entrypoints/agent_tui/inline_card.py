@@ -13,7 +13,6 @@ from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
 
-from .palette import SNOW_COLORS
 from .presentation import fitted_row, heading
 
 CARD_CSS = """
@@ -133,7 +132,7 @@ class PickerOption(Option):
         marker = heading("❯ ") if highlighted and not self.disabled else Text("  ")
         title = self.label.copy()
         if highlighted and not self.disabled:
-            title.stylize(f"bold {SNOW_COLORS['brand']}")
+            title.stylize("bold")
         marker.append_text(fitted_row(title, self.details, width - marker.cell_len))
         return marker
 

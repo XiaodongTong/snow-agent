@@ -15,24 +15,25 @@ from rich.style import Style
 from rich.theme import Theme
 
 #: Single source of truth for the semantic color tokens (no background fills).
+#: Tuned for crisp legibility on both dark and light terminal backgrounds.
 SNOW_COLORS: dict[str, str] = {
-    "brand": "#F1F5F9",
-    "brand_sub": "#CBD5E1",
-    "accent": "#7DD3FC",
-    "accent_soft": "#93C5FD",
-    "secondary": "#60A5FA",
-    "tool": "#94ABC4",
-    "note": "#7C8698",
-    "thinking": "#7E8A9F",
-    "thinking_icon": "#525D72",
-    "detail": "#68748A",
-    "divider": "#465066",
-    "border": "#323B4E",
-    "quote": "#9AA6BA",
+    "brand": "#5B8DEF",
+    "brand_sub": "#6D82A0",
+    "accent": "#5B8DEF",
+    "accent_soft": "#6E9AF8",
+    "secondary": "#0EA5E9",
+    "tool": "#647D9E",
+    "note": "#748094",
+    "thinking": "#748094",
+    "thinking_icon": "#5B677B",
+    "detail": "#647086",
+    "divider": "#525E74",
+    "border": "#4B566C",
+    "quote": "#76849B",
     "success": "#6FB887",
-    "warning": "#E0AE66",
-    "steer": "#E6C792",
-    "error": "#E5737B",
+    "warning": "#D49A45",
+    "steer": "#C79850",
+    "error": "#E06C75",
 }
 
 

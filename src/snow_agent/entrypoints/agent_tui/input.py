@@ -410,7 +410,7 @@ class ChatInput(TextArea):
             cmd = self._matches[index]
             selected = index == self._menu_index
             cmd_style = f"bold {SNOW_COLORS['accent']}" if selected else SNOW_COLORS["tool"]
-            desc_style = SNOW_COLORS["brand_sub"] if selected else SNOW_COLORS["note"]
+            desc_style = "" if selected else SNOW_COLORS["note"]
             content.append("› " if selected else "  ", style=cmd_style)
             content.append(f"{cmd['usage']:<{command_width}}  ", style=cmd_style)
             content.append(cmd["description"], style=desc_style)
