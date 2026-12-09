@@ -8,6 +8,7 @@ cursor position report like a terminal would, or stays silent.
 from __future__ import annotations
 
 from collections import deque
+from types import SimpleNamespace
 from typing import Any
 
 from textual.geometry import Offset, Size
@@ -62,6 +63,9 @@ class _App:
         self.size = Size(80, height)
         self.banners: list[tuple[str, ...]] = []
         self.scheduled: dict[str, Any] = {}
+        self.generation: int | None = 0
+        self._resize_coordinator = SimpleNamespace(settled_generation=lambda: self.generation)
+        self.screen = SimpleNamespace(_refresh_layout=lambda _size: None)
 
     def _get_inline_height(self) -> int:
         return self._rows
@@ -73,11 +77,6 @@ class _App:
         self.scheduled["poll"] = callback
         return _Timer()
 
-    def set_timer(self, _seconds: float, callback: Any) -> _Timer:
-        self.scheduled["deadline"] = callback
-        return _Timer()
-
-
 def test_page_is_flushed_and_the_row_asked_before_anything_scrolls() -> None:
     app = _App()
     ScreenReset(app).start("previous session s1 kept on disk.")
@@ -85,7 +84,7 @@ def test_page_is_flushed_and_the_row_asked_before_anything_scrolls() -> None:
     assert app._turn_tail.flushed == 1  # the held page is final before the screen moves
     # back to the region's top-left, one column aside, ask, then return to the cursor
     assert app._driver.written == "\x1b[2D\x1b[1A\x1b[1C\x1b[6n\r\x1b[2C\x1b[1B"
-    assert app.banners == [] and "poll" in app.scheduled and "deadline" in app.scheduled
+    assert app.banners == [] and "poll" in app.scheduled
 
 
 def test_reported_top_row_scrolls_exactly_the_rows_above_the_region() -> None:
@@ -118,7 +117,8 @@ def test_a_silent_terminal_scrolls_the_whole_screen_and_is_not_asked_again() -> 
     app.scheduled["poll"]()  # nothing answers: no report ever lands
     assert app.banners == []
 
-    app.scheduled["deadline"]()
+    reset._deadline = 0
+    app.scheduled["poll"]()
     assert "\n" * 24 in app._driver.written  # every row, blank ones included
     assert app.banners == [("note",)]
 
@@ -134,7 +134,8 @@ def test_an_answer_that_raced_the_last_poll_still_scrolls_exactly() -> None:
     reset.start()
 
     app._driver.cursor_reports.append((1, 5))  # landed after the last poll ran
-    app.scheduled["deadline"]()
+    reset._deadline = 0
+    app.scheduled["poll"]()
     assert "\n" * 5 in app._driver.written and "\n" * 6 not in app._driver.written
     assert app._driver.cursor_reports and not reset._deaf
 
@@ -150,8 +151,37 @@ def test_headless_app_only_prints_the_banner() -> None:
 def test_a_reset_in_flight_ends_when_the_app_shuts_down() -> None:
     app = _App()
     reset = ScreenReset(app)
-    reset.start()
+    output = []
+    reset.start(after=lambda: output.append("replay"))
     app._closed = True  # the app exited while the report was still pending
-    app.scheduled["deadline"]()
+    app.scheduled["poll"]()
 
-    assert app._driver.written.endswith("\x1b[1B") and app.banners == []
+    assert app._driver.written.endswith("\x1b[1B") and output == []
+    assert not reset.pending
+
+
+def test_reset_waits_for_resize_and_requeries_before_running_callback_once() -> None:
+    app = _App()
+    reset = ScreenReset(app)
+    output = []
+    app.generation = None
+    reset.start(after=lambda: output.append(app._driver.written))
+    poll = app.scheduled["poll"]
+    assert app._turn_tail.flushed == 0 and app._driver.written == ""
+
+    app.generation = 1
+    poll()
+    assert app._turn_tail.flushed == 1 and app._driver.written.count("\x1b[6n") == 1
+
+    app.generation = None
+    app._driver.cursor_reports.append((1, 7))
+    poll()
+    assert not output
+    app.generation = 2
+    poll()
+    assert app._turn_tail.flushed == 1 and app._driver.written.count("\x1b[6n") == 2
+    app._driver.cursor_reports.append((1, 5))
+    poll()
+    poll()
+    assert len(output) == 1 and "\n" * 5 in output[0] and "\n" * 6 not in output[0]
+    assert not app.banners

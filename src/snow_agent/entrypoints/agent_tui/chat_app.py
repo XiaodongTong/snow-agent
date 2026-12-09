@@ -319,6 +319,10 @@ class AgentTuiApp(App[None]):
         return self._chat.turn_running
 
     @property
+    def resetting_viewport(self) -> bool:
+        return self._screen_reset.pending
+
+    @property
     def queued_messages(self) -> tuple[str, ...]:
         """Pending inbox texts in priority order (steers first) - back-compat."""
         return self._chat.queued_messages
@@ -724,6 +728,7 @@ class AgentTuiApp(App[None]):
 
     def request_exit(self, immediate: bool = False) -> None:
         self.cancel_exit_window()
+        self._screen_reset.stop()
         self._turn_tail.flush()
         self._chat.request_exit(immediate=immediate)
 

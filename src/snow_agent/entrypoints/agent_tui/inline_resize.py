@@ -350,6 +350,17 @@ class InlineResizeCoordinator:
     def enqueue_transcript(self, chunk: str) -> None:
         self._pending_transcript.append(chunk)
 
+    def settled_generation(self) -> int | None:
+        """Identify the current layout, including size changes before SIGWINCH is handled."""
+        if self.pending:
+            return None
+        app = self._app
+        driver = app._driver
+        if driver.is_inline and driver._get_terminal_size() != tuple(app.size):
+            driver._schedule_resize()
+            return None
+        return self._generation
+
     def schedule_commit(self, driver: Any) -> None:
         app = self._app
         if app._closed or not app._running or app.is_headless:

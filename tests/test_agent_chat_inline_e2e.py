@@ -25,6 +25,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -39,6 +40,8 @@ from uuid import uuid4
 import pytest
 from rich.cells import cell_len
 
+from snow_agent.core.agent_session_store import SessionStore
+from snow_agent.core.model_messages import NeutralMessage, TextPart, neutral_user_message
 from test_agent_first_run_e2e import (
     LocalEndpoints,
     PtyCli,
@@ -832,6 +835,72 @@ def _visible_lines(pane: str) -> list[str]:
     return [line for line in pane.splitlines() if line.strip()]
 
 
+def _save_chat_turn(
+    store: SessionStore, workspace: Path, session_id: str, title: str, reply: str
+) -> None:
+    store.commit_turn(
+        session_id=session_id, cwd=str(workspace), model_id="e2e/e2e-chat-model",
+        thinking=None, user_text=title, reply=reply, files=[],
+        delta_messages=[
+            neutral_user_message(title),
+            NeutralMessage("assistant", (TextPart(text=reply),)),
+        ],
+    )
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not on PATH")
+def test_tmux_resume_leaves_only_the_selected_chat_visible(tmp_path: Path) -> None:
+    endpoints = LocalEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    _chat_env(config_dir, endpoints)
+    store = SessionStore(base_dir=config_dir)
+    second_id, third_id = "s-" + "b" * 16, "s-" + "c" * 16
+    _save_chat_turn(store, workspace, second_id, "Saved B", "Reply from B")
+    _save_chat_turn(store, workspace, third_id, "Saved C", "Reply from C")
+    launch = shlex.join([
+        "env", "-u", "http_proxy", "-u", "https_proxy", "-u", "all_proxy",
+        f"SNOW_AGENT_CONFIG_DIR={config_dir}", "NO_PROXY=127.0.0.1,localhost",
+        sys.executable, "-m", "snow_agent", "agent", "chat", "--cwd", str(workspace),
+    ])
+    _tmux("kill-server", check=False)
+    try:
+        _tmux("new-session", "-d", "-x", "110", "-y", "36", "-s", "inline", launch)
+        _tmux_wait_pane("❯ Message Snow")
+        _tmux_submit("Live turn in A")
+        reply_a = "echo: Live turn in A (done)"
+        _tmux_wait_pane(reply_a)
+        _tmux_submit("/resume")
+        _tmux_wait_pane("Resume session")
+        _tmux_type("Saved B", pause=0)
+        _tmux_wait_pane("1/1 · page 1/1")
+        _tmux("resize-window", "-t", "inline", "-x", "101", "-y", "33")
+        _tmux_key("Enter", pause=0)
+        visible = _tmux_wait_pane("Reply from B")
+        assert _visible_lines(visible)[0].startswith(f"── resumed {second_id}")
+        assert "❯ Message Snow" in visible and reply_a not in visible
+        assert _tmux_capture(history=500).count(reply_a) == 1
+
+        _tmux_submit(f"/resume {third_id}")
+        visible = _tmux_wait_pane("Reply from C")
+        assert _visible_lines(visible)[0].startswith(f"── resumed {third_id}")
+        assert "❯ Message Snow" in visible and "Reply from B" not in visible
+        full = _tmux_capture(history=500)
+        assert full.count(reply_a) == full.count("Reply from B") == 1
+
+        _tmux_submit("Follow-up in C")
+        _tmux_wait_pane("echo: Follow-up in C (done)")
+        messages = endpoints.chat_requests[-1]["messages"]
+        assert [message["content"] for message in messages[-3:]] == [
+            "Saved C", "Reply from C", "Follow-up in C",
+        ]
+        _tmux_submit("/exit")
+    finally:
+        _tmux("kill-server", check=False)
+        endpoints.stop()
+
+
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not on PATH")
 def test_tmux_scrollback_shares_terminal_history(tmp_path: Path) -> None:
     """The core requirement, inside a real terminal emulator.
@@ -1445,9 +1514,6 @@ def _wait_vt(
 
 
 def test_inline_resume_uses_viewport_and_pages_with_terminal_arrows(tmp_path: Path) -> None:
-    from snow_agent.core.agent_session_store import SessionStore
-    from snow_agent.core.model_messages import NeutralMessage, TextPart, neutral_user_message
-
     endpoints = LocalEndpoints()
     config_dir = tmp_path / "config"
     workspace = tmp_path / "workspace"
@@ -1458,14 +1524,7 @@ def test_inline_resume_uses_viewport_and_pages_with_terminal_arrows(tmp_path: Pa
         sid = f"s-{number:016x}"
         title = f"Saved conversation {number:02d}"
         reply = "Original chat reply" if number == 17 else "Earlier reply"
-        store.commit_turn(
-            session_id=sid, cwd=str(workspace), model_id="e2e/e2e-chat-model",
-            thinking=None, user_text=title, reply=reply, files=[],
-            delta_messages=[
-                neutral_user_message(title),
-                NeutralMessage("assistant", (TextPart(text=reply),)),
-            ],
-        )
+        _save_chat_turn(store, workspace, sid, title, reply)
     cli = PtyCli(
         ["agent", "chat", "--session", sid], env=env, cwd=workspace, foreground=True,
     )
@@ -1515,6 +1574,59 @@ def test_inline_resume_uses_viewport_and_pages_with_terminal_arrows(tmp_path: Pa
         cursor = _wait_vt(cli, vt, cursor, lambda: "11/17 · page 2/2" in vt.viewport_lines()[0])
         _press(cli, "\r")
         _wait_vt(cli, vt, cursor, lambda: "❯ Saved conversation 07" in vt.full_text())
+        _submit(cli, "/exit")
+        assert cli.wait_exit(timeout=10) == 0
+        _assert_no_screen_takeover(cli.raw_output())
+    finally:
+        cli.close()
+        endpoints.stop()
+
+
+def test_inline_resume_scrolls_long_history_after_resize_without_cursor_reports(
+    tmp_path: Path,
+) -> None:
+    endpoints = LocalEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    env = _chat_env(config_dir, endpoints)
+    store = SessionStore(base_dir=config_dir)
+    old_id, target_id = "s-" + "a" * 16, "s-" + "b" * 16
+    _save_chat_turn(store, workspace, old_id, "Previous session", "Previous reply")
+    replies = [f"Long history reply {index:02d}." for index in range(1, 17)]
+    for index, reply in enumerate(replies, 1):
+        _save_chat_turn(store, workspace, target_id, f"Long history turn {index:02d}", reply)
+    cli = PtyCli(["agent", "chat", "--session", old_id], env=env, cwd=workspace, foreground=True)
+    try:
+        assert cli._master is not None
+        fd = cli._master
+        _set_pty_winsz(fd, 110, 36)
+        vt = _ModeledInlineTerminal(110, 36, lambda _payload: None)
+        cursor = _wait_vt(
+            cli, vt, 0,
+            lambda: "Previous reply" in vt.viewport_lines()
+            and "❯ Message Snow" in vt.viewport_lines()[vt.cur_y],
+        )
+        _submit(cli, "/resume")
+        cursor = _wait_vt(
+            cli, vt, cursor,
+            lambda: any("❯   Long history turn 01" in line for line in vt.viewport_lines()),
+        )
+        vt.resize(95, 20)
+        _set_pty_winsz(fd, 95, 20)
+        _press(cli, "\r", gap=0)
+        _wait_vt(
+            cli, vt, cursor,
+            lambda: replies[-1] in vt.viewport_lines()
+            and "❯ Message Snow" in vt.viewport_lines()[vt.cur_y],
+        )
+        visible = vt.viewport_lines()
+        assert "Previous reply" not in visible and replies[0] not in visible
+        assert all("Resume session" not in line for line in visible)
+        full = vt.full_text()
+        assert full.count("Previous reply") == 1
+        assert all(full.count(reply) == 1 for reply in replies)
+        assert sorted(replies, key=full.index) == replies
         _submit(cli, "/exit")
         assert cli.wait_exit(timeout=10) == 0
         _assert_no_screen_takeover(cli.raw_output())
