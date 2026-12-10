@@ -40,19 +40,20 @@ _UNKNOWN_PROTOCOL_MESSAGE = (
 )
 
 
-def build_adapter(entry: ModelEntry) -> ModelAdapter:
+def build_adapter(entry: ModelEntry, session_id: str | None = None) -> ModelAdapter:
     """Build the protocol adapter for ``entry``; unknown protocols fail.
 
     An ``openai`` entry pointing at a bundled endpoint served through the
     Responses API gets the Responses adapter; every other ``openai`` entry
-    stays on Chat Completions.
+    stays on Chat Completions. ``session_id`` is the loop session's stable
+    conversation id, sent to gateways that require one (OpenCode).
     """
     if entry.protocol == "openai":
         if uses_responses_api(entry):
-            return OpenAIResponsesModelAdapter(entry)
-        return OpenAIModelAdapter(entry)
+            return OpenAIResponsesModelAdapter(entry, session_id)
+        return OpenAIModelAdapter(entry, session_id)
     if entry.protocol == "anthropic":
-        return AnthropicModelAdapter(entry)
+        return AnthropicModelAdapter(entry, session_id)
     raise SnowError(
         "model_protocol_unsupported",
         f"Model entry {entry.id!r} uses unsupported protocol {entry.protocol!r}.",

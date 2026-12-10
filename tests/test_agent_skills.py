@@ -474,7 +474,7 @@ def test_request_carries_skill_summary_then_the_explicit_body(
     to exactly the request of that task."""
     write_skill(catalog_env["project"], "extra", "Extra project skill.")
     fake = FakeAdapter([_final("done"), _final("again")])
-    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry: fake)
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry, *_args: fake)
     tools = _toolset(catalog_env)
     session = AgentSession(OPENAI_ENTRY, tools, primer=tools.primer())
     _collect(session, tools.resolve_skill("/extra with an argument").text)
@@ -497,7 +497,7 @@ def test_loop_delivers_a_promoted_skill_command_with_its_body(
     body while the item keeps the typed command for display and recall."""
     write_skill(catalog_env["project"], "extra", "Extra project skill.")
     fake = FakeAdapter([_final("working"), _final("done")])
-    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry: fake)
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry, *_args: fake)
     tools = _toolset(catalog_env)
     invocation = tools.resolve_skill("/extra steer me")
     inbox = SessionInbox()

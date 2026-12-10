@@ -17,6 +17,7 @@ import asyncio
 import copy
 import json
 import os
+import re
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -314,7 +315,7 @@ def _make_session(
 ) -> tuple[AgentSession, FakeAdapter, WorkspaceTools]:
     entry = entry if entry is not None else OPENAI_ENTRY
     fake = FakeAdapter(script)
-    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry: fake)
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry, *_args: fake)
     tools = WorkspaceTools(tmp_path)
     session = AgentSession(entry, tools, limits=limits)
     return session, fake, tools
@@ -3036,3 +3037,26 @@ def test_paused_request_resumes_with_a_waiting_steer_before_its_deadline(tmp_pat
             await asyncio.gather(turn, return_exceptions=True)
 
     asyncio.run(stalled())
+
+
+# ---- loop session id (OpenCode session header) --------------------------------
+
+
+def test_loop_session_id_generated_and_stable_across_model_switch(tmp_path, monkeypatch):
+    built: list[str | None] = []
+    real_build = agent_loop.build_adapter
+
+    def factory(entry, session_id=None):
+        built.append(session_id)
+        return real_build(entry, session_id)
+
+    monkeypatch.setattr(agent_loop, "build_adapter", factory)
+    session = AgentSession(OPENAI_ENTRY, WorkspaceTools(tmp_path))
+    assert re.fullmatch(r"s-[0-9a-f]{16}", session.adapter.session_id)
+    session.switch_model(OPENAI_ENTRY)
+    assert built == [session.adapter.session_id, session.adapter.session_id]
+
+
+def test_loop_session_uses_persisted_id(tmp_path):
+    session = AgentSession(OPENAI_ENTRY, WorkspaceTools(tmp_path), session_id="s-persisted01")
+    assert session.adapter.session_id == "s-persisted01"

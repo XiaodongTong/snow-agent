@@ -152,6 +152,7 @@ def agent_run_goal(
             primer=tools.primer(),
             thinking=opened.thinking,
             initial_history=opened.messages,
+            session_id=controller.session_id,
         )
 
         def persist_turn(text: str, event: TurnFinished) -> None:

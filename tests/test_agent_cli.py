@@ -151,7 +151,7 @@ def scripted_adapter(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """Patch the loop's build_adapter seam; the holder keeps the instance."""
     holder: dict[str, Any] = {}
 
-    def factory(entry: Any) -> ScriptedAdapter:
+    def factory(entry: Any, *_args: Any) -> ScriptedAdapter:
         adapter = ScriptedAdapter(entry)
         holder["adapter"] = adapter
         return adapter
@@ -548,7 +548,7 @@ models:
                 yield AssistantDone({"role": "assistant", "content": "read"})
                 yield StreamDone()
 
-    def factory(entry: Any) -> ReadProbingAdapter:
+    def factory(entry: Any, *_args: Any) -> ReadProbingAdapter:
         adapter = ReadProbingAdapter(entry)
         holder["adapter"] = adapter
         return adapter
@@ -1478,3 +1478,36 @@ def test_setup_custom_slug_matching_catalog_base_url_keeps_slug_name(
     assert payload["models"][0]["reasoning"] is True
 
 
+
+
+# ---- session factory seam ------------------------------------------------------
+
+
+def test_call_session_factory_passes_accepted_kwargs():
+    def factory(entry, tools, *, limits=None, primer=None, thinking=None,
+                initial_history=(), session_id=None):
+        del entry, tools
+        return (limits, primer, thinking, initial_history, session_id)
+
+    assert services.agent_run._call_session_factory(
+        factory, "entry", "tools", limits=1, primer="p", thinking="th",
+        initial_history=("h",), session_id="s-1",
+    ) == (1, "p", "th", ("h",), "s-1")
+
+
+def test_call_session_factory_drops_rejected_kwargs():
+    def factory(entry, tools, limits=None, primer=None):
+        del entry, tools
+        return (limits, primer)
+
+    assert services.agent_run._call_session_factory(
+        factory, "entry", "tools", primer="p", thinking="th", session_id="s-1",
+    ) == (None, "p")
+
+
+def test_call_session_factory_legacy_positional_shape():
+    def factory(entry, tools, limits, primer):
+        del entry, tools
+        return (limits, primer)
+
+    assert services.agent_run._call_session_factory(factory, "entry", "tools") == (None, None)

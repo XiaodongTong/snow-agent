@@ -167,7 +167,7 @@ def _build_session(
     initial_history: tuple[NeutralMessage, ...] = (),
 ) -> tuple[AgentSession, _ScriptedAdapter, WorkspaceTools]:
     adapter = _ScriptedAdapter(steps)
-    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry: adapter)
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry, *_args: adapter)
     tools = WorkspaceTools(tmp_path)
     session = AgentSession(ENTRY, tools, initial_history=initial_history)
     return session, adapter, tools
@@ -491,7 +491,7 @@ models:
             _reply_step("final summary after bg completed"),
         ]
     )
-    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry: adapter)
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry, *_args: adapter)
 
     result = services.agent_run_task(
         "run slow check",

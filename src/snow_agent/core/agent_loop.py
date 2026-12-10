@@ -88,6 +88,7 @@ from .agent_inbox import InboxItem, SessionInbox
 from .agent_models import ModelEntry, ThinkingChoice, read_api_key
 from .agent_plan import AUTO, MODES, PLAN, PLAN_MODE_DIRECTIVE, mode_of
 from .agent_recovery import PendingRequest, SaveRecovery, schedule_retry, wait_for_retry
+from .agent_session_codec import new_session_id
 from .agent_subagent_roles import SubagentRoles, plan_roles
 from .agent_subagents import (
     SUBAGENT_CANCELLED,
@@ -176,6 +177,7 @@ class AgentSession:
         subagent_roles: SubagentRoles | None = None,
         subagent_tree: SubagentTree | None = None,
         depth: int = 0,
+        session_id: str | None = None,
     ) -> None:
         self._entry = entry
         self._tools = tools
@@ -186,7 +188,10 @@ class AgentSession:
             bind_seq = getattr(self._background, "bind_seq_provider", None)
             if callable(bind_seq):
                 bind_seq(self._inbox.allocate_seq)
-        self._adapter: ModelAdapter = build_adapter(entry)
+        # Stable per-conversation id for gateways that route by one (OpenCode);
+        # resumed sessions reuse the persisted id, others mint a fresh one.
+        self._session_id = session_id or new_session_id()
+        self._adapter: ModelAdapter = build_adapter(entry, self._session_id)
         self._roles = subagent_roles
         self._subagents: SubagentRuns | None = None
         self._subagent_tree = subagent_tree
@@ -342,7 +347,7 @@ class AgentSession:
                     " before switching models.",
                 ),
             )
-        adapter = build_adapter(entry)
+        adapter = build_adapter(entry, self._session_id)
         self._entry = entry
         self._adapter = adapter
         self._thinking = thinking

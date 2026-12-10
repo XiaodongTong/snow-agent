@@ -31,12 +31,18 @@ def _default_session_factory(
     thinking: Any = None,
     primer: str | None = None,
     initial_history: Any = (),
+    session_id: str | None = None,
 ) -> Any:
     """Build the real AgentSession; tests inject their own factory instead."""
     from ..core.agent_loop import AgentSession
 
     return AgentSession(
-        entry, tools, thinking=thinking, primer=primer, initial_history=initial_history
+        entry,
+        tools,
+        thinking=thinking,
+        primer=primer,
+        initial_history=initial_history,
+        session_id=session_id,
     )
 
 

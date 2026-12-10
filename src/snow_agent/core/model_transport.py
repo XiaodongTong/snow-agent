@@ -50,14 +50,32 @@ def _anthropic_base_url(base_url: str) -> str:
     return cleaned
 
 
-def _resolve_headers(entry: ModelEntry, api_key: str) -> dict[str, str] | None:
-    """Resolve per-entry HTTP header overrides, substituting ``{api_key}`` / ``$api_key``."""
-    if not entry.headers:
-        return None
-    return {
+def _resolve_headers(
+    entry: ModelEntry, api_key: str, session_id: str | None = None
+) -> dict[str, str] | None:
+    """Resolve per-entry HTTP header overrides, substituting ``{api_key}`` / ``$api_key``.
+
+    OpenCode gateways (``opencode.ai/inference`` and ``opencode.ai/zen``)
+    reject chat requests without a stable per-conversation ``x-opencode-session``
+    header (HTTP 400 ``MissingSessionID``), so the loop session's stable id is
+    injected automatically; an explicit ``x-opencode-session`` in the entry's
+    ``headers`` wins.
+    """
+    headers = {
         key: value.replace("{api_key}", api_key).replace("$api_key", api_key)
-        for key, value in entry.headers.items()
+        for key, value in (entry.headers or {}).items()
     }
+    if session_id and "x-opencode-session" not in headers and _is_opencode_gateway(entry.base_url):
+        headers["x-opencode-session"] = session_id
+    return headers or None
+
+
+def _is_opencode_gateway(base_url: str) -> bool:
+    """Whether ``base_url`` points at the OpenCode Console inference gateway."""
+    from urllib.parse import urlparse
+
+    parsed = urlparse(base_url)
+    return parsed.hostname == "opencode.ai" and parsed.path.startswith(("/inference", "/zen"))
 
 
 def _openai_sdk_client(base_url: str, api_key: str) -> Any:
