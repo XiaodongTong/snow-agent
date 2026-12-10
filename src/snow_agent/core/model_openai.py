@@ -120,7 +120,7 @@ class OpenAIModelAdapter(ModelAdapter):
             request_kwargs["reasoning_effort"] = effort
         if extra_body:
             request_kwargs["extra_body"] = extra_body
-        extra_headers = _resolve_headers(self._entry, api_key)
+        extra_headers = _resolve_headers(self._entry, api_key, self._session_id)
         if extra_headers:
             request_kwargs["extra_headers"] = extra_headers
         wire_api = "chat_completions"

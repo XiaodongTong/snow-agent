@@ -585,7 +585,7 @@ def _make_session(
         _entry(context_window=context_window), WorkspaceTools(tmp_path)
     )
     fake = FakeAdapter(script)
-    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry: fake)
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry, *_args: fake)
     session._adapter = fake  # built before the patch; swap directly
     return session, fake
 

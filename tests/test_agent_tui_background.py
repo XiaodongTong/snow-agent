@@ -348,7 +348,7 @@ def _make_real_tui_app(
 ) -> tuple[AgentTuiApp, _ScriptedAdapter, WorkspaceTools]:
     first, second = make_entries(tmp_path)
     adapter = _ScriptedAdapter(steps)
-    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry: adapter)
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry, *_args: adapter)
     ws = tmp_path / "ws"
     ws.mkdir(exist_ok=True)
     tools = WorkspaceTools(ws)

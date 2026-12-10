@@ -134,7 +134,7 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
                 request_kwargs["reasoning"] = {"effort": effort}
             if translated:
                 request_kwargs["extra_body"] = translated
-        extra_headers = _resolve_headers(self._entry, api_key)
+        extra_headers = _resolve_headers(self._entry, api_key, self._session_id)
         if extra_headers:
             request_kwargs["extra_headers"] = extra_headers
         wire_api = "responses"

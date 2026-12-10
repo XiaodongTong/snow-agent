@@ -18,6 +18,7 @@ def _build_session(
     primer: str | None = None,
     thinking: Any | None = None,
     initial_history: Any = (),
+    session_id: str | None = None,
 ) -> Any:
     """The AgentSession construction seam; tests replace this with a fake."""
     from ..agent_loop import AgentSession
@@ -29,6 +30,7 @@ def _build_session(
         thinking=thinking,
         primer=primer,
         initial_history=initial_history,
+        session_id=session_id,
     )
 
 
@@ -38,30 +40,34 @@ def _call_session_factory(
     tools: Any,
     *,
     limits: Any | None = None,
-    primer: str | None = None,
+    primer: Any | None = None,
     thinking: Any | None = None,
     initial_history: Any = (),
+    session_id: str | None = None,
 ) -> Any:
-    """Invoke the session factory seam, tolerating legacy 4-argument fakes.
+    """Invoke the session factory seam, passing only accepted keyword args.
 
-    Tests monkeypatch ``_build_session`` with fakes declared before
-    persistence existed; when the replacement does not accept the newer
-    keyword arguments, the legacy call shape is used instead.
+    Tests monkeypatch ``_build_session`` with fakes of several vintages, from
+    the pre-persistence ``(entry, tools, limits, primer)`` shape to the full
+    keyword set; each accepted name is forwarded, the rest dropped.
     """
     try:
         params = inspect.signature(factory).parameters
     except (TypeError, ValueError):
         return factory(entry, tools, limits, primer)
-    if "thinking" in params and "initial_history" in params:
-        return factory(
-            entry,
-            tools,
-            limits=limits,
-            primer=primer,
-            thinking=thinking,
-            initial_history=initial_history,
-        )
-    return factory(entry, tools, limits=limits, primer=primer)
+    kwargs = {}
+    for name, value in (
+        ("limits", limits),
+        ("primer", primer),
+        ("thinking", thinking),
+        ("initial_history", initial_history),
+        ("session_id", session_id),
+    ):
+        if name in params:
+            kwargs[name] = value
+    if not kwargs:
+        return factory(entry, tools, limits, primer)
+    return factory(entry, tools, **kwargs)
 
 
 def _files_payload(files: Any) -> list[dict[str, str]]:
@@ -211,6 +217,7 @@ def agent_run_task(
             primer=tools.primer(),
             thinking=opened.thinking,
             initial_history=opened.messages,
+            session_id=controller.session_id,
         )
         # A task written as an explicit /{skill-name} command reaches the
         # model with the skill body; the stored turn keeps the command text.

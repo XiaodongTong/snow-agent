@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import sqlite3
 from collections.abc import Callable, Coroutine
 from dataclasses import replace
@@ -82,16 +83,30 @@ def _call_factory(
     tools: Any,
     thinking: Any,
     initial_history: tuple[Any, ...] = (),
+    session_id: str | None = None,
 ) -> Any:
-    """Invoke the injected session factory, passing history only when there is some.
+    """Invoke the injected session factory, passing accepted keyword args.
 
-    Factories injected before persistence existed keep their
-    ``(entry, tools, thinking)`` shape; only restored sessions carry a
-    persisted conversation history.
+    Legacy factories keep their ``(entry, tools, thinking)`` shape; persisted
+    history and the stable session id (OpenCode) pass only when accepted.
     """
-    if initial_history:
-        return factory(entry, tools, thinking, initial_history=initial_history)
-    return factory(entry, tools, thinking)
+    try:
+        params = inspect.signature(factory).parameters
+    except (TypeError, ValueError):
+        params = {}
+    kwargs: dict[str, Any] = {}
+    if initial_history and "initial_history" in params:
+        kwargs["initial_history"] = initial_history
+    if session_id and "session_id" in params:
+        kwargs["session_id"] = session_id
+    if not kwargs:
+        return factory(entry, tools, thinking)
+    return factory(entry, tools, thinking, **kwargs)
+
+
+def _persistence_session_id(persistence: Any) -> str | None:
+    """The persisted session id, or ``None`` without persistence."""
+    return getattr(persistence, "session_id", None)
 
 
 def _resolved_thinking(
@@ -153,7 +168,12 @@ class ChatSession:
         self._call_from_thread = call_from_thread
         self._inbox = SessionInbox()
         self.session = _call_factory(
-            session_factory, entry, tools, self.thinking, initial_history
+            session_factory,
+            entry,
+            tools,
+            self.thinking,
+            initial_history,
+            session_id=_persistence_session_id(persistence),
         )
         self._bind_inbox()
         self._presentation = presentation
@@ -818,7 +838,11 @@ class ChatSession:
         if self._persistence is not None:
             self._persistence.switch_to_new()
         self.session = _call_factory(
-            self._session_factory, self.entry, self._tools, self.thinking
+            self._session_factory,
+            self.entry,
+            self._tools,
+            self.thinking,
+            session_id=_persistence_session_id(self._persistence),
         )
         self._bind_inbox()
         self._subscribe_background()
@@ -836,7 +860,12 @@ class ChatSession:
         if self.pending_request is None:
             thinking = _resolved_thinking(entry, thinking)
         self.session = _call_factory(
-            self._session_factory, entry, self._tools, thinking, tuple(history)
+            self._session_factory,
+            entry,
+            self._tools,
+            thinking,
+            tuple(history),
+            session_id=_persistence_session_id(self._persistence),
         )
         self._bind_inbox()
         self._subscribe_background()
@@ -854,7 +883,13 @@ class ChatSession:
         if callable(switch):
             switch(entry, thinking=thinking)
         else:
-            self.session = _call_factory(self._session_factory, entry, self._tools, thinking)
+            self.session = _call_factory(
+                self._session_factory,
+                entry,
+                self._tools,
+                thinking,
+                session_id=_persistence_session_id(self._persistence),
+            )
             self._bind_inbox()
         self.entry = entry
         self.thinking = thinking

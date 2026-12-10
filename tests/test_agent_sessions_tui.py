@@ -997,7 +997,7 @@ def _recovering_app(
     """
     first, second = make_entries(tmp_path)
     fake = FakeAdapter(script)
-    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry: fake)
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry, *_args: fake)
     opened = open_or_resume_session(
         config=_session_config((first, second), tmp_path),
         model_id=None, cwd=str(workspace), session_id=None,
@@ -1277,3 +1277,39 @@ def test_sessions_pty_in_use_refusal_and_recovery(tmp_path: Path) -> None:
     payload = json.loads(retry.stdout)
     assert payload["session_id"] == sid
     endpoints.stop()
+
+
+# ---- chat session factory keyword forwarding -----------------------------------
+
+
+def test_call_factory_passes_history_and_session_id_when_accepted():
+    from snow_agent.entrypoints.agent_tui.session import _call_factory
+
+    def factory(entry, tools, thinking, initial_history=(), session_id=None):
+        return (entry, tools, thinking, initial_history, session_id)
+
+    assert _call_factory(factory, "e", "t", "th", ("h",), session_id="s-1") == (
+        "e",
+        "t",
+        "th",
+        ("h",),
+        "s-1",
+    )
+
+
+def test_call_factory_skips_rejected_kwargs():
+    from snow_agent.entrypoints.agent_tui.session import _call_factory
+
+    def factory(entry, tools, thinking=None):
+        return (entry, tools, thinking)
+
+    assert _call_factory(factory, "e", "t", "th", ("h",), session_id="s-1") == ("e", "t", "th")
+
+
+def test_call_factory_empty_history_passes_no_extra_kwargs():
+    from snow_agent.entrypoints.agent_tui.session import _call_factory
+
+    def factory(entry, tools, thinking, initial_history=(), session_id=None):
+        return (entry, tools, thinking, initial_history, session_id)
+
+    assert _call_factory(factory, "e", "t", "th") == ("e", "t", "th", (), None)

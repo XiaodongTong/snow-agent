@@ -405,7 +405,7 @@ default_thinking:               # 可选；/model 切换时与 default_model 一
 - 供应商条目的模型选择 id 统一为 `<provider id>/<model id>` 命名空间，与扁平条目在同一全局唯一性约束下。
 - `api_key`（内联，随 models.yaml 以 0600 权限保存）或 `api_key_file`（单行明文，按请求即时读取）必须恰好其一；密钥不进环境变量、日志或 shell，缺失/空白/含换行返回 `model_api_key_invalid`。
 - `thinking_params`（可选，可用于 `providers[*]`、`providers[*].models[*]` 或 `models[*]`）：覆盖思考强度的参数名或翻译模式（如 `thinking_type`、`thinking_adaptive`、`enable_thinking`、`effort_only`、`passthrough`，或按 `effort`/`toggle`/`budget` 指定字段路径与取值映射）；模型级覆盖叠加在供应商级之上。
-- `headers`（可选，可用于 `providers[*]`、`providers[*].models[*]` 或 `models[*]`）：按端点附加或覆盖 HTTP 请求头（例如只认旧版 `x-api-key: "{api_key}"` 或 `anthropic-version: "2023-06-01"` 的第三方 Anthropic 兼容端点）。
+- `headers`（可选，可用于 `providers[*]`、`providers[*].models[*]` 或 `models[*]`）：按端点附加或覆盖 HTTP 请求头（例如只认旧版 `x-api-key: "{api_key}"` 或 `anthropic-version: "2023-06-01"` 的第三方 Anthropic 兼容端点）。base URL 指向 OpenCode 网关（`opencode.ai/inference/...` 或 `opencode.ai/zen/...`）时，请求自动携带每个会话稳定的 `x-opencode-session`（同一会话跨轮次与 `--continue` / `--session` 恢复保持不变，子 Agent 与 Reviewer 等独立会话各有自己的值）；`headers` 里显式配置的 `x-opencode-session` 优先。
 - 模型选择优先级：`--model ID` > `default_model` > 第一个条目；id 区分大小写，未匹配返回 `model_not_found`。新建会话（未指定 `--model`，也不是 `--continue` / `--session`）落到 `default_model` 时，若 `default_thinking` 仍是该模型提供的档位则沿用，否则用该模型的起始档位。指定了另一个 `--model` 时不继承这份思考档位。
 - 配置缺失返回 `model_config_missing`；YAML 或字段不合法返回 `model_config_invalid`；两段均为空返回 `model_config_empty`。
 

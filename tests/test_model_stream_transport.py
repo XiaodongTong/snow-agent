@@ -45,7 +45,11 @@ from snow_agent.core.model_messages import (
     TextDelta,
     neutral_user_message,
 )
-from snow_agent.core.model_transport import _map_provider_error
+from snow_agent.core.model_transport import (
+    _is_opencode_gateway,
+    _map_provider_error,
+    _resolve_headers,
+)
 from snow_agent.entrypoints.agent_tui.transcript import TranscriptWriter
 
 _KEY = "test-secret-key-marker"
@@ -509,3 +513,113 @@ def test_real_git_background_and_sdk_failure_are_independent(tmp_path, monkeypat
         assert "while reading" in rendered[model_error:]
     finally:
         tools.close()
+
+
+# ---- OpenCode gateway session header -----------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://opencode.ai/inference/go/openai/v1", True),
+        ("https://opencode.ai/inference/openai/v1", True),
+        ("https://opencode.ai/zen/go/v1", True),
+        ("https://opencode.ai/zen/v1", True),
+        ("https://api.openai.com/v1", False),
+        ("https://opencode.ai/docs", False),
+        ("http://127.0.0.1:9/v1", False),
+    ],
+)
+def test_opencode_gateway_detection(url: str, expected: bool) -> None:
+    assert _is_opencode_gateway(url) is expected
+
+
+def _gateway_entry(url: str, headers: dict[str, str] | None = None) -> ModelEntry:
+    return ModelEntry(
+        id="local-model",
+        model="local-model",
+        provider="opencode-go",
+        protocol="openai",
+        base_url=url,
+        api_key_path=Path("/unused-key-file"),
+        headers=headers,
+    )
+
+
+@pytest.mark.parametrize(
+    ("base_url", "session_id", "headers", "expected"),
+    [
+        (
+            "https://opencode.ai/inference/go/openai/v1",
+            "s-fixed001",
+            None,
+            {"x-opencode-session": "s-fixed001"},
+        ),
+        ("https://opencode.ai/zen/go/v1", "s-fixed001", None, {"x-opencode-session": "s-fixed001"}),
+        ("https://api.openai.com/v1", "s-fixed001", None, None),
+        ("https://opencode.ai/inference/go/openai/v1", None, None, None),
+        (
+            "https://opencode.ai/inference/go/openai/v1",
+            "s-fixed001",
+            {"x-opencode-session": "ses-explicit"},
+            {"x-opencode-session": "ses-explicit"},
+        ),
+        (
+            "https://opencode.ai/inference/go/openai/v1",
+            "s-fixed001",
+            {"x-api-key": "{api_key}"},
+            {"x-api-key": _KEY, "x-opencode-session": "s-fixed001"},
+        ),
+    ],
+)
+def test_resolve_headers_opencode_session(
+    base_url: str,
+    session_id: str | None,
+    headers: dict[str, str] | None,
+    expected: dict[str, str] | None,
+) -> None:
+    assert _resolve_headers(_gateway_entry(base_url, headers), _KEY, session_id) == expected
+
+
+def _capture_create_stream(monkeypatch, captured: dict) -> None:
+    class _EmptyStream:
+        def __aiter__(self) -> object:
+            return self
+
+        async def __anext__(self) -> object:
+            raise StopAsyncIteration
+
+    async def fake_create_stream(client: object, request_kwargs: dict, provider: str) -> object:
+        del client, provider
+        captured.update(request_kwargs)
+        return _EmptyStream()
+
+    monkeypatch.setattr(model_openai, "_create_stream", fake_create_stream)
+
+
+def _consume_once(adapter: object) -> None:
+    async def consume() -> None:
+        async for _event in adapter.stream([neutral_user_message(_USER)], [], _KEY):
+            pass
+
+    asyncio.run(consume())
+
+
+def test_chat_completions_adapter_sends_opencode_session(monkeypatch) -> None:
+    captured: dict = {}
+    _capture_create_stream(monkeypatch, captured)
+    adapter = build_adapter(
+        _gateway_entry("https://opencode.ai/inference/go/openai/v1"), "s-fixed001"
+    )
+    with pytest.raises(SnowError):
+        _consume_once(adapter)
+    assert captured["extra_headers"]["x-opencode-session"] == "s-fixed001"
+
+
+def test_chat_completions_adapter_omits_session_header_off_gateway(monkeypatch) -> None:
+    captured: dict = {}
+    _capture_create_stream(monkeypatch, captured)
+    adapter = build_adapter(_gateway_entry("http://127.0.0.1:9/v1"), "s-fixed001")
+    with pytest.raises(SnowError):
+        _consume_once(adapter)
+    assert not captured.get("extra_headers")

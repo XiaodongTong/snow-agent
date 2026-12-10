@@ -360,7 +360,7 @@ models:
                     yield event
 
     adapter = ManyRoundsAdapter()
-    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry: adapter)
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry, *_args: adapter)
     result = services.agent_run_task(
         "many rounds please", str(config_dir / "models.yaml"), None, str(workspace)
     )

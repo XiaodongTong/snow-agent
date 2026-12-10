@@ -29,13 +29,19 @@ class ModelAdapter:
     :meth:`encode_history` and :meth:`decode_message`.
     """
 
-    def __init__(self, entry: ModelEntry) -> None:
+    def __init__(self, entry: ModelEntry, session_id: str | None = None) -> None:
         self._entry = entry
+        self._session_id = session_id
 
     @property
     def entry(self) -> ModelEntry:
         """The model entry this adapter was built for."""
         return self._entry
+
+    @property
+    def session_id(self) -> str | None:
+        """The stable loop-session id sent to gateways that require one."""
+        return self._session_id
 
     @property
     def protocol(self) -> str:

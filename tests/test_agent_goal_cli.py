@@ -172,7 +172,7 @@ def adapter_scripts(monkeypatch: pytest.MonkeyPatch):
     def install(*makers_in: Callable[[Any], Any]) -> list[StepAdapter]:
         makers.extend(makers_in)
 
-        def factory(entry: Any) -> StepAdapter:
+        def factory(entry: Any, *_args: Any) -> StepAdapter:
             adapter = makers.pop(0)(entry)
             made.append(adapter)
             return adapter
