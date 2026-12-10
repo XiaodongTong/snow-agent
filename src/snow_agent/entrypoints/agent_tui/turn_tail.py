@@ -235,7 +235,7 @@ class TurnTail(Static):
             row, self._open = self._open, None
             if row is None:
                 return False
-            row.reel.settle(self._width())
+            row.reel.settle()
             if self._holding():
                 self._changed()
             return row.expanded and bool(row.text.strip())
@@ -243,8 +243,6 @@ class TurnTail(Static):
             return False
         row = self._ensure_open()
         row.reel.push(text)
-        if not row.expanded:
-            row.reel.tick(self._body_width())
         if self._holding():
             self._changed()
         return False
@@ -477,8 +475,8 @@ class TurnTail(Static):
             self.screen._refresh_layout()
 
     def _sync_timer(self) -> None:
-        """Run the marquee while the open row still has cells to slide."""
-        if self._animating():
+        """Run the clock while the open row has a line replace to play or to wait for."""
+        if self._needs_clock():
             if self._timer is None and self.is_mounted:
                 self._timer = self.set_interval(_TICK_SECONDS, self._tick)
         else:
@@ -488,8 +486,8 @@ class TurnTail(Static):
         if self._open is None:  # a tick already queued when the row left
             self._stop_timer()
             return
-        self._open.reel.tick(self._body_width())
-        self._rebuild()
+        if self._open.reel.tick():
+            self._rebuild()
         self._sync_timer()
 
     def _stop_timer(self) -> None:
@@ -497,12 +495,10 @@ class TurnTail(Static):
             self._timer.stop()
             self._timer = None
 
-    def _animating(self) -> bool:
+    def _needs_clock(self) -> bool:
+        """Whether the open row's line replace needs the clock. A row at rest does not."""
         row = self._open
-        return row is not None and row.reel.is_animating(self._body_width())
-
-    def _body_width(self) -> int:
-        return self._open.reel.body_width(self._width())
+        return row is not None and row.reel.busy()
 
     def _ensure_open(self) -> ThinkingRow:
         # Keep the same row across deltas. Without the page (headless runs)

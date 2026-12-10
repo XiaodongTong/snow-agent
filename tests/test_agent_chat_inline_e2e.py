@@ -1987,7 +1987,8 @@ def _assert_turn_once(buffer: str, *, where: str) -> None:
     """Each line of the scripted turn is stored once. Nothing already shown is lost."""
     expected = {
         "❯ " + _TURN_MESSAGE: 1,
-        "thinking line one. thinking line two.": 1,
+        # the thinking row is the segment's last line, live and in the scrollback
+        "thinking line two.": 1,
         "✓ Write answer.md · created +1": 1,
         "Here is the summary.": 1,
         "Key points": 1,
@@ -1998,6 +1999,7 @@ def _assert_turn_once(buffer: str, *, where: str) -> None:
         assert buffer.count(needle) == count, (
             f"{where}: {needle!r} appears {buffer.count(needle)} times, want {count}\n{buffer}"
         )
+    assert "thinking line one." not in buffer, f"{where}: an earlier line reached the terminal"
     assert "▄ █ ▄" in buffer, f"{where}: the banner was erased\n{buffer}"
     assert _PROMPT in buffer, f"{where}: the shell line was erased\n{buffer}"
 

@@ -185,7 +185,7 @@ def test_ctrl_o_opens_the_thinking_rows_on_the_page_and_the_ones_to_come(
             # it from the block before is its first row, the thinking row's too
             assert page_blocks(app) == [
                 "\n❯ think",
-                "\n▸ thinking  alpha line beta line",
+                "\n▸ thinking  beta line",
                 "\nDone.",
             ]
             assert page.size.height == 6
@@ -671,36 +671,227 @@ def test_streamed_turn_moves_oldest_blocks_into_scrollback_once(tmp_path: Path) 
     asyncio.run(scenario())
 
 
-def test_open_thinking_row_slides_inside_its_one_row(tmp_path: Path) -> None:
-    """Thinking longer than the row stays one row: the marquee slides under its header.
+#: The collapsed thinking row's header; the text window follows it.
+_THINKING_HEADER = "▸ thinking  "
 
-    The page owns the timer now that the row is not a widget of its own. While
-    the text slides the page keeps its height: nothing below it moves.
+
+class _FakeClock:
+    """Time that only moves when a test moves it."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _thinking_row(app: Any) -> tuple[str, list[bool]]:
+    """The open thinking row on the page, and per cell whether it is drawn dim."""
+    content = app.query_one("#turn-tail").content
+    plain = content.plain
+    start = plain.index(_THINKING_HEADER)
+    end = plain.find("\n", start)
+    row = plain[start : end if end >= 0 else None]
+    dim = [False] * len(row)
+    for span in content.spans:
+        if isinstance(span.style, str) or span.style is None or not span.style.dim:
+            continue
+        for index in range(max(span.start, start), min(span.end, start + len(row))):
+            dim[index - start] = True
+    return row, dim
+
+
+def test_open_thinking_row_follows_the_tail_of_its_last_line(tmp_path: Path) -> None:
+    """The row is the tail of the last non-empty line; nothing moves without new text.
+
+    The page owns the clock now that the row is not a widget of its own, and
+    holds none while the row is at rest. The window is cut to the columns the
+    row really shows, wide characters whole, and lines up again when the
+    terminal changes width.
     """
     first, second = make_entries(tmp_path)
-    trace = "".join(f"step {number:02d} " for number in range(12))
     session = FakeTuiSession(first, [])
     app = make_app(tmp_path, {first.id: session}, first, second)
-    header = "▸ thinking  "
+    line = "abcdefghij" * 5
+    grown = line + "KLMN中"  # one wide character at the end of the line
 
     async def scenario() -> None:
         async with app.run_test(size=(40, 24)) as pilot:
             await pilot.pause()
             app._writer.visual_thinking = True
             app._writer.begin_turn("think")
-            await app._writer.show_event(ThinkingDelta(trace))
-            await pilot.pause()
             page = app.query_one("#turn-tail")
-            height = page.size.height
-            first = page_blocks(app)[-1]
+            window = 40 - 1 - len(_THINKING_HEADER)  # a live row spares the last column
 
+            await app._writer.show_event(ThinkingDelta(line))
+            await pilot.pause()
+            height = page.size.height
+            row, dim = _thinking_row(app)
+            assert row == _THINKING_HEADER + line[-window:]
+            # wider than the row: both edges of the window fade, the header never does
+            assert dim == [False] * len(_THINKING_HEADER) + [True, True] + [False] * (
+                window - 4
+            ) + [True, True]
+            assert page.size.height == height > 0 and page._timer is None
+
+            # the same line grows: the newest cells at once, then nothing moves.
+            # The window is the last 27 cells: 26 characters, the wide one whole.
+            await app._writer.show_event(ThinkingDelta("KLMN中"))
+            await pilot.pause()
             await pilot.pause(0.3)
-            moved = page_blocks(app)[-1]
-            # the separator blank stays put while the marquee slides underneath
-            assert moved.startswith("\n" + header) and moved.count("\n") == 1
-            assert moved != first
-            assert moved[len(header) + 1 :] in trace  # a stretch of the text, one row wide
-            assert page.size.height == height > 0
+            assert _thinking_row(app)[0] == _THINKING_HEADER + grown[-(window - 1) :]
+            assert page.size.height == height and page._timer is None
+
+            # a narrower terminal lines the same text up on fewer columns
+            await pilot.resize_terminal(24, 24)
+            await pilot.pause()
+            await pilot.pause()
+            narrow = 24 - 1 - len(_THINKING_HEADER)
+            assert _thinking_row(app)[0] == _THINKING_HEADER + grown[-(narrow - 1) :]
+            assert page.size.height == height
+
+            # the segment ends on its last line, which is what the scrollback keeps
+            await app._writer.show_event(ThinkingDelta("\n中 end"))
+            await pilot.pause(0.5)
+            assert _thinking_row(app)[0] == _THINKING_HEADER + "中 end"
+            assert page._timer is None
+            app._turn_tail.flush()
+            assert transcript_lines(app)[-1] == "▸ thinking  中 end"
+
+    asyncio.run(scenario())
+
+
+def test_thinking_line_replace_plays_once_then_holds(tmp_path: Path) -> None:
+    """A replace takes 300ms in the row's one line, then the line stays 800ms.
+
+    Lines that arrive while one plays or during the stay only keep the newest:
+    when the row is free again one replace goes straight to it. The page runs
+    the clock and lets go of it as soon as nothing is left to play.
+    """
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(first, [])
+    app = make_app(tmp_path, {first.id: session}, first, second)
+    clock = _FakeClock()
+    header = _THINKING_HEADER
+
+    async def scenario() -> None:
+        async with app.run_test(size=(40, 24)) as pilot:
+            await pilot.pause()
+            app._writer.visual_thinking = True
+            app._writer.begin_turn("think")
+            page = app.query_one("#turn-tail")
+            await app._writer.show_event(ThinkingDelta("one"))
+            await pilot.pause()
+            page._open.reel.clock = clock
+            height = page.size.height
+            start = clock.now
+            scrollback = transcript_lines(app)
+            plain = len(header)
+
+            async def show(text: str) -> None:
+                await app._writer.show_event(ThinkingDelta(text))
+                await pilot.pause()
+
+            async def at(seconds: float) -> tuple[str, bool, list[bool]]:
+                """The row at that moment of the replace: text, clock held, dim cells."""
+                clock.now = start + seconds
+                page._tick()
+                await pilot.pause()
+                row, dim = _thinking_row(app)
+                assert page.size.height == height
+                return row, page._timer is not None, dim
+
+            # the first line was on the row at once; the second one replaces it
+            await show("\ntwo")
+            row, ticking, dim = await at(0)
+            assert row == header + "one" and ticking and dim == [False] * len(row)
+            row, ticking, dim = await at(0.09)  # the old line on its way out
+            assert row == header + "one" and ticking
+            assert dim == [False] * plain + [True] * 3
+            await show("\nthree")  # arrives mid-replace: kept, never played
+            row, ticking, _ = await at(0.12)  # the new one coming in
+            assert row == header + "two" and ticking
+            await show("\nfour")  # newer still: three is dropped
+            row, ticking, dim = await at(0.3)
+            assert row == header + "two" and dim == [False] * len(row)
+            assert ticking  # four is waiting out the stay
+            row, ticking, _ = await at(1.09)
+            assert row == header + "two" and ticking
+            row, ticking, _ = await at(1.1)  # the stay is over: a replace starts
+            assert row == header + "two" and ticking
+            row, ticking, dim = await at(1.22)
+            assert row == header + "four" and ticking
+            assert dim == [False] * plain + [True] * 4
+            row, ticking, dim = await at(1.4)
+            assert row == header + "four" and dim == [False] * len(row)
+            assert not ticking and page._timer is None
+            # the whole replace stayed on the page: the scrollback saw nothing
+            assert transcript_lines(app) == scrollback
+
+    asyncio.run(scenario())
+
+
+def test_thinking_replace_ends_with_the_turn_the_view_and_the_page(tmp_path: Path) -> None:
+    """No clock outlives the row's replace: each way a segment can end stops it.
+
+    A replace cut short leaves the newest line on the row, so nothing shown
+    is lost and no timer is left running.
+    """
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(first, [])
+    app = make_app(tmp_path, {first.id: session}, first, second)
+    header = _THINKING_HEADER
+
+    async def scenario() -> None:
+        async with app.run_test(size=(40, 24)) as pilot:
+            await pilot.pause()
+            app._writer.visual_thinking = True
+            page = app.query_one("#turn-tail")
+
+            async def replace_in_flight() -> None:
+                """A new segment whose second line is replacing the first."""
+                clock = _FakeClock()
+                await app._writer.show_event(ThinkingDelta("one"))
+                await pilot.pause()
+                page._open.reel.clock = clock
+                await app._writer.show_event(ThinkingDelta("\ntwo"))
+                await pilot.pause()
+                assert page._timer is not None
+
+            # the turn ends
+            app._writer.begin_turn("end")
+            await replace_in_flight()
+            await app._writer.show_event(TurnFinished("Done.\n", ()))
+            await pilot.pause()
+            assert page._timer is None
+            assert page_blocks(app)[-2:] == [f"\n{header}two", "\nDone."]
+
+            # ctrl+c: the cancelled turn's segment closes on its newest line
+            app._writer.begin_turn("cancel")
+            await replace_in_flight()
+            await app._writer.show_event(ThinkingDelta("\nthree"))
+            await app._writer.show_event(TurnCancelled(()))
+            await pilot.pause()
+            assert page._timer is None
+            assert page_blocks(app)[-2:] == [f"\n{header}three", "\nturn cancelled."]
+
+            # ctrl+o opens the body mid-replace; closing it lands on the last line
+            app._writer.begin_turn("view")
+            await replace_in_flight()
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            assert page._timer is None
+            assert page_blocks(app)[-1] == "\n▾ thinking\n  │ one\n  │ two"
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            assert page_blocks(app)[-1] == f"\n{header}two" and page._timer is None
+
+            # the page is reset for a new screen
+            app._writer.begin_turn("reset")
+            await replace_in_flight()
+            app._turn_tail.flush()
+            assert page._timer is None
+            assert transcript_lines(app)[-1] == f"{header}two"
 
     asyncio.run(scenario())
 
