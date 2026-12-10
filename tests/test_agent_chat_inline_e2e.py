@@ -905,6 +905,108 @@ def test_tmux_resume_leaves_only_the_selected_chat_visible(tmp_path: Path) -> No
 
 
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not on PATH")
+def test_tmux_resume_occupied_screen_to_short_target_without_resize(tmp_path: Path) -> None:
+    endpoints = ScriptedTurnEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    _chat_env(config_dir, endpoints)
+    store = SessionStore(base_dir=config_dir)
+    short_b, short_c = "s-" + "b" * 16, "s-" + "c" * 16
+    _save_chat_turn(store, workspace, short_b, "Short target B", "Short reply B")
+    _save_chat_turn(store, workspace, short_c, "Short target C", "Short reply C")
+    launch = shlex.join([
+        "env", "-u", "http_proxy", "-u", "https_proxy", "-u", "all_proxy",
+        f"SNOW_AGENT_CONFIG_DIR={config_dir}", "NO_PROXY=127.0.0.1,localhost",
+        sys.executable, "-m", "snow_agent", "agent", "chat", "--cwd", str(workspace),
+    ])
+    _tmux("kill-server", check=False)
+    try:
+        _tmux("new-session", "-d", "-x", "100", "-y", "26", "-s", "inline", launch)
+        _tmux_wait_pane("❯ Message Snow")
+        _tmux_submit(_TURN_MESSAGE)
+        _tmux_wait_pane("files: answer.md", history=200)
+        for index in range(1, 4):
+            msg = f"Extra turn {index} in A"
+            _tmux_submit(msg)
+            _tmux_wait_pane(f"echo: {msg} (done)", history=200)
+
+        # Cancel picker and invalid ID both keep Session A visible on screen.
+        _tmux_submit("/resume")
+        _tmux_wait_pane("Resume session")
+        _tmux_key("Escape", pause=0)
+        _tmux_wait_pane("echo: Extra turn 3 in A (done)")
+        _tmux_submit("/resume s-0000000000000000")
+        _tmux_wait_pane("session_not_found")
+        assert "echo: Extra turn 3 in A (done)" in _tmux_capture()
+
+        # Confirm short_b from the picker without resizing: Session A leaves the viewport.
+        _tmux_submit("/resume")
+        _tmux_wait_pane("Resume session")
+        _tmux_type("Short target B", pause=0)
+        _tmux_wait_pane("1/1 · page 1/1")
+        _tmux_key("Enter", pause=0)
+        visible = _tmux_wait_pane(
+            "Short reply B",
+            ready=lambda pane: (
+                f"── resumed {short_b}" in pane.splitlines()[0]
+                and "❯ Message Snow" in pane
+            ),
+        )
+        assert visible.splitlines()[0].startswith(f"── resumed {short_b}")
+        assert visible.index("❯ Short target B") < visible.index("Short reply B")
+        for old_needle in (
+            _TURN_MESSAGE,
+            "✓ Write answer.md · created +1",
+            "Here is the summary.",
+            "Extra turn 3 in A",
+            "echo: Extra turn 3 in A (done)",
+        ):
+            assert old_needle not in visible, f"{old_needle!r} leaked into visible:\n{visible}"
+        full = _tmux_capture(history=1000)
+        for preserved in (
+            f"❯ {_TURN_MESSAGE}",
+            "✓ Write answer.md · created +1",
+            "Here is the summary.",
+            "echo: Extra turn 3 in A (done)",
+        ):
+            assert full.count(preserved) == 1, f"{preserved!r} count != 1 in scrollback"
+
+        # Direct /resume ID to another short session also clears short_b from the viewport.
+        _tmux_submit(f"/resume {short_c}")
+        visible = _tmux_wait_pane(
+            "Short reply C",
+            ready=lambda pane: (
+                f"── resumed {short_c}" in pane.splitlines()[0]
+                and "❯ Message Snow" in pane
+            ),
+        )
+        assert visible.splitlines()[0].startswith(f"── resumed {short_c}")
+        assert "Short reply B" not in visible and "echo: Extra turn 3 in A (done)" not in visible
+        assert _tmux_capture(history=1000).count("Short reply B") == 1
+
+        _tmux_submit("Follow-up in C")
+        _tmux_wait_pane("echo: Follow-up in C (done)")
+        messages = endpoints.chat_requests[-1]["messages"]
+        assert [message["content"] for message in messages[-3:]] == [
+            "Short target C", "Short reply C", "Follow-up in C",
+        ]
+
+        # /new contract stays intact after /resume.
+        _tmux_submit("/new")
+        _tmux_wait_pane(
+            "previous session ",
+            ready=lambda pane: len(_visible_lines(pane)) >= 2 and "snow-agent " in _visible_lines(pane)[1],
+        )
+        assert "Short reply C" not in _tmux_capture()
+        assert _tmux_capture(history=1000).count("Short reply C") == 1
+        _tmux_submit("/exit")
+    finally:
+        _tmux("kill-server", check=False)
+        endpoints.stop()
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not on PATH")
 def test_tmux_scrollback_shares_terminal_history(tmp_path: Path) -> None:
     """The core requirement, inside a real terminal emulator.
 
@@ -1578,7 +1680,16 @@ def test_inline_resume_uses_viewport_and_pages_with_terminal_arrows(tmp_path: Pa
         _press(cli, "\x1b[C")
         cursor = _wait_vt(cli, vt, cursor, lambda: "11/17 · page 2/2" in vt.viewport_lines()[0])
         _press(cli, "\r")
-        _wait_vt(cli, vt, cursor, lambda: "❯ Saved conversation 07" in vt.full_text())
+        cursor = _wait_vt(
+            cli, vt, cursor,
+            lambda: "Earlier reply" in vt.viewport_lines()
+            and "❯ Message Snow" in vt.viewport_lines()[vt.cur_y],
+        )
+        resumed_viewport = vt.viewport_lines()
+        assert resumed_viewport[0].startswith("── resumed ")
+        assert "Original chat reply" not in "\n".join(resumed_viewport)
+        assert "❯ Saved conversation 07" in resumed_viewport
+        assert vt.full_text().count("Original chat reply") == 1
         _submit(cli, "/exit")
         assert cli.wait_exit(timeout=10) == 0
         _assert_no_screen_takeover(cli.raw_output())
@@ -1632,6 +1743,125 @@ def test_inline_resume_scrolls_long_history_after_resize_without_cursor_reports(
         assert full.count("Previous reply") == 1
         assert all(full.count(reply) == 1 for reply in replies)
         assert sorted(replies, key=full.index) == replies
+        _submit(cli, "/exit")
+        assert cli.wait_exit(timeout=10) == 0
+        _assert_no_screen_takeover(cli.raw_output())
+    finally:
+        cli.close()
+        endpoints.stop()
+
+
+@pytest.mark.parametrize("answer_dsr", [True, False], ids=["dsr-reply", "dsr-fallback"])
+def test_inline_resume_clears_occupied_screen_for_short_target(
+    tmp_path: Path, answer_dsr: bool
+) -> None:
+    endpoints = ScriptedTurnEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    env = _chat_env(config_dir, endpoints)
+    store = SessionStore(base_dir=config_dir)
+    short_b, short_c = "s-" + "b" * 16, "s-" + "c" * 16
+    _save_chat_turn(store, workspace, short_b, "Short target B", "Short reply B")
+    _save_chat_turn(store, workspace, short_c, "Short target C", "Short reply C")
+    cli = PtyCli(["agent", "chat"], env=env, cwd=workspace, foreground=True)
+    try:
+        assert cli._master is not None
+        fd = cli._master
+        _set_pty_winsz(fd, 100, 26)
+        responder = (lambda payload: os.write(fd, payload)) if answer_dsr else (lambda _payload: None)
+        vt = _ModeledInlineTerminal(100, 26, responder)
+        cursor = _wait_vt(
+            cli, vt, 0, lambda: "❯ Message Snow" in vt.viewport_lines()[vt.cur_y],
+        )
+        _submit(cli, _TURN_MESSAGE)
+        cursor = _wait_vt(
+            cli, vt, cursor,
+            lambda: "files: answer.md" in vt.full_text()
+            and "❯ Message Snow" in vt.viewport_lines()[vt.cur_y],
+        )
+        for index in range(1, 4):
+            msg = f"Extra turn {index} in A"
+            _submit(cli, msg)
+            cursor = _wait_vt(
+                cli, vt, cursor,
+                lambda m=msg: f"echo: {m} (done)" in vt.full_text()
+                and "❯ Message Snow" in vt.viewport_lines()[vt.cur_y],
+            )
+
+        # Esc from picker and invalid ID keep Session A visible.
+        _submit(cli, "/resume")
+        cursor = _wait_vt(cli, vt, cursor, lambda: "Resume session" in vt.viewport_lines()[0])
+        _press(cli, _ESC)
+        cursor = _wait_vt(
+            cli, vt, cursor,
+            lambda: "echo: Extra turn 3 in A (done)" in vt.viewport_lines()
+            and "❯ Message Snow" in vt.viewport_lines()[vt.cur_y],
+        )
+        _submit(cli, "/resume s-0000000000000000")
+        cursor = _wait_vt(
+            cli, vt, cursor,
+            lambda: any("session_not_found" in line for line in vt.viewport_lines())
+            and "❯ Message Snow" in vt.viewport_lines()[vt.cur_y],
+        )
+        assert "echo: Extra turn 3 in A (done)" in vt.viewport_lines()
+
+        # Picker confirmation without resize moves Session A out of viewport.
+        _submit(cli, "/resume")
+        cursor = _wait_vt(cli, vt, cursor, lambda: "Resume session" in vt.viewport_lines()[0])
+        cli.send("Short target B")
+        cursor = _wait_vt(cli, vt, cursor, lambda: "1/1 · page 1/1" in vt.viewport_lines()[0])
+        _press(cli, "\r", gap=0)
+        cursor = _wait_vt(
+            cli, vt, cursor,
+            lambda: "Short reply B" in vt.viewport_lines()
+            and "❯ Message Snow" in vt.viewport_lines()[vt.cur_y],
+        )
+        visible = vt.viewport_lines()
+        assert visible[0].startswith(f"── resumed {short_b}")
+        assert visible.index("❯ Short target B") < visible.index("Short reply B")
+        visible_text = "\n".join(visible)
+        for old_needle in (
+            _TURN_MESSAGE,
+            "✓ Write answer.md · created +1",
+            "Here is the summary.",
+            "Extra turn 3 in A",
+            "echo: Extra turn 3 in A (done)",
+            "Resume session",
+        ):
+            assert old_needle not in visible_text, f"{old_needle!r} stayed in viewport"
+        full = vt.full_text()
+        for preserved in (
+            f"❯ {_TURN_MESSAGE}",
+            "✓ Write answer.md · created +1",
+            "Here is the summary.",
+            "echo: Extra turn 3 in A (done)",
+        ):
+            assert full.count(preserved) == 1
+
+        # Direct /resume ID (also exercises _deaf immediate fallback when answer_dsr is False).
+        _submit(cli, f"/resume {short_c}")
+        cursor = _wait_vt(
+            cli, vt, cursor,
+            lambda: "Short reply C" in vt.viewport_lines()
+            and "❯ Message Snow" in vt.viewport_lines()[vt.cur_y],
+        )
+        visible = vt.viewport_lines()
+        assert visible[0].startswith(f"── resumed {short_c}")
+        assert "Short reply B" not in visible and "echo: Extra turn 3 in A (done)" not in visible
+        assert vt.full_text().count("Short reply B") == 1
+
+        _submit(cli, "Follow-up after resume")
+        cursor = _wait_vt(
+            cli, vt, cursor,
+            lambda: "echo: Follow-up after resume (done)" in vt.viewport_lines()
+            and "❯ Message Snow" in vt.viewport_lines()[vt.cur_y],
+        )
+        messages = endpoints.chat_requests[-1]["messages"]
+        assert [message["content"] for message in messages[-3:]] == [
+            "Short target C", "Short reply C", "Follow-up after resume",
+        ]
+
         _submit(cli, "/exit")
         assert cli.wait_exit(timeout=10) == 0
         _assert_no_screen_takeover(cli.raw_output())
