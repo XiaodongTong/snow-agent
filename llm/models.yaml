@@ -2,6 +2,20 @@
 # API Key 分别存放在同目录对应的 *.env 文件中（已通过 .gitignore 忽略，文件内容为纯 Key 字符串）。
 
 models:
+  - id: MiniMax-M3.1-flash
+    provider: minimax
+    protocol: anthropic
+    base_url: https://api.minimaxi.com/anthropic
+    model: MiniMax-M3.1-flash
+    api_key_file: minimax.env
+    
+  - id: deepseek-v4.1-flash
+    provider: opencode
+    protocol: openai
+    base_url: https://opencode.ai/inference/go/openai/v1
+    model: deepseek-v4.1-flash
+    api_key_file: opencode.env
+
   - id: gpt-6-luna
     provider: openai
     protocol: openai
@@ -9,9 +23,4 @@ models:
     model: gpt-6-luna
     api_key_file: gpt.env
 
-  - id: MiniMax-M3.1-flash
-    provider: minimax
-    protocol: anthropic
-    base_url: https://api.minimaxi.com/anthropic
-    model: MiniMax-M3.1-flash
-    api_key_file: minimax.env
+
