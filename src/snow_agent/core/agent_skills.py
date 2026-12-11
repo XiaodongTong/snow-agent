@@ -5,8 +5,12 @@ masked by priority ``project (``<workspace>``/``.agents/skills/``) > global
 (``<config dir>/``skills/``) > builtin (shipped with the package)``. Every
 skill is a directory holding ``SKILL.md`` with a YAML frontmatter (``name``,
 ``description``) and an instruction body, plus optional companion files.
-``SKILL.md`` may be a symlink to a regular file: discovery follows it, reads
-the target's metadata and later loads the body from that same target.
+A skill directory may itself be a symlink (for example the
+``.agents/skills/<name> -> ../../skills/<name>`` install layout): discovery
+follows it and keeps the link path as the skill path, so companion files
+resolve from the link directory. ``SKILL.md`` may be a symlink to a regular
+file: discovery follows it, reads the target's metadata and later loads the
+body from that same target.
 
 The full text is never pushed into context up front. Sessions receive only
 name / source / path / description summaries (see :func:`session_primer`)
@@ -16,7 +20,8 @@ which hands the skill body to that task together with the text after the
 command (:func:`skill_invocation`).
 
 Damaged skills - missing or unparsable frontmatter, empty description,
-unreadable file, broken or looping ``SKILL.md`` symlink - are skipped with
+unreadable file, broken or looping ``SKILL.md`` symlink, a skill directory
+symlink that dangles, loops or points at a non-directory - are skipped with
 an observable ``agent_skill_scan`` diagnostic and never break discovery or
 the session.
 
@@ -217,8 +222,29 @@ def _entry_from_directory(source: str, directory: Path) -> SkillEntry | None:
     )
 
 
+def _symlink_directory_fault(path: Path) -> str | None:
+    """Why a directory symlink cannot serve as a skill directory; ``None`` when
+    it resolves to a directory (inside or outside the workspace, by intent:
+    ``.agents/skills/<name> -> ../../skills/<name>`` is a supported layout)."""
+    try:
+        mode = os.stat(path).st_mode
+    except FileNotFoundError:
+        return "skill directory is a dangling symlink"
+    except OSError as err:
+        if err.errno == errno.ELOOP:
+            return "skill directory symlink loop"
+        return f"skill directory is inaccessible ({err.__class__.__name__})"
+    if not stat.S_ISDIR(mode):
+        return "skill directory symlink does not point to a directory"
+    return None
+
+
 def _scan_layer(source: str, root: Path) -> tuple[list[SkillEntry], list[SkippedSkill]]:
-    """All usable entries under one skill root plus the damaged ones."""
+    """All usable entries under one skill root plus the damaged ones.
+
+    A child qualifies when it is a directory, directly or through a symlink;
+    one damaged child is skipped with a diagnostic and never breaks the scan.
+    """
     entries: list[SkillEntry] = []
     skipped: list[SkippedSkill] = []
     try:
@@ -226,12 +252,24 @@ def _scan_layer(source: str, root: Path) -> tuple[list[SkillEntry], list[Skipped
     except OSError:
         return entries, skipped  # a missing or unreadable layer simply has no skills
     for child in children:
-        if not child.is_dir(follow_symlinks=False):
-            continue
         try:
+            if child.is_symlink():
+                fault = _symlink_directory_fault(Path(child.path))
+                if fault is not None:
+                    skipped.append(SkippedSkill(path=child.path, reason=fault))
+                    continue
+            elif not child.is_dir(follow_symlinks=False):
+                continue  # a plain file never was a skill
             entry = _entry_from_directory(source, Path(child.path))
         except _InvalidSkill as invalid:
             skipped.append(SkippedSkill(path=child.path, reason=str(invalid)))
+            continue
+        except OSError as err:
+            skipped.append(
+                SkippedSkill(
+                    path=child.path, reason=f"skill directory is inaccessible ({err.__class__.__name__})"
+                )
+            )
             continue
         if entry is not None:
             entries.append(entry)
