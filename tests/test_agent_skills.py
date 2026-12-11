@@ -212,6 +212,103 @@ def test_relative_symlink_layout_is_a_project_skill(catalog_env) -> None:
     assert skill_body(entry) == canonical.read_text(encoding="utf-8")
 
 
+def test_symlinked_skill_directory_is_discovered(catalog_env) -> None:
+    """The ``.agents/skills/<name> -> ../../skills/<name>`` layout: the whole
+    skill entry is a directory symlink that resolves to the canonical skill.
+    Companion files resolve from the link directory through the symlink."""
+    workspace = catalog_env["workspace"]
+    canonical = workspace / "skills" / "linked-skill"
+    (canonical / "references").mkdir(parents=True)
+    body = VALID_FRONTMATTER.format(name="linked-skill", description="Use for linked skills.")
+    (canonical / "SKILL.md").write_text(body, encoding="utf-8")
+    (canonical / "references" / "style.md").write_text("style guide", encoding="utf-8")
+    link = catalog_env["project"] / "linked-skill"
+    link.symlink_to(canonical)
+    catalog = discover_skills(catalog_env["workspace"])
+    entry = catalog.find("linked-skill")
+    assert entry is not None and catalog.skipped == ()
+    assert entry.source == "project"
+    assert entry.path == link / "SKILL.md" and not entry.path.is_symlink()
+    assert entry.target == (canonical / "SKILL.md").resolve()
+    assert skill_body(entry) == body
+    assert "style guide" in (entry.path.parent / "references" / "style.md").read_text(
+        encoding="utf-8"
+    )
+
+
+def test_broken_directory_symlinks_are_skipped_alone(catalog_env) -> None:
+    project = catalog_env["project"]
+    workspace = catalog_env["workspace"]
+    (project / "dangling-dir").symlink_to(workspace / "moved-away")
+    (workspace / "plain.txt").write_text("token", encoding="utf-8")
+    (project / "to-file").symlink_to(workspace / "plain.txt")
+    (project / "self-loop").symlink_to(project / "self-loop")
+    write_skill(project, "healthy", "Use for healthy skills.")
+    catalog = discover_skills(catalog_env["workspace"])
+    assert "healthy" in [entry.name for entry in catalog.entries]
+    reasons = {Path(item.path).name: item.reason for item in catalog.skipped}
+    assert reasons == {
+        "dangling-dir": "skill directory is a dangling symlink",
+        "to-file": "skill directory symlink does not point to a directory",
+        "self-loop": "skill directory symlink loop",
+    }
+    # The other skills of the same layer stay discoverable and callable.
+    tools = _toolset(catalog_env)
+    assert tools.resolve_skill("/healthy now") is not None
+    assert tools.resolve_skill("/dangling-dir") is None
+    assert tools.resolve_skill("/to-file") is None
+    assert tools.resolve_skill("/self-loop") is None
+
+
+def test_directory_symlink_overrides_lower_layers(catalog_env) -> None:
+    """A project directory symlink masks same-named global and builtin skills."""
+    canonical = write_skill(catalog_env["global"], "snow", "Real snow directory.")
+    (catalog_env["project"] / "snow").symlink_to(canonical)
+    catalog = discover_skills(catalog_env["workspace"])
+    entry = catalog.find("snow")
+    assert entry is not None and entry.source == "project"
+    assert entry.description == "Real snow directory."
+
+
+def test_same_layer_duplicate_names_keep_the_first_sorted_entry(catalog_env) -> None:
+    """A same-named plain directory and directory symlink in one layer resolve
+    deterministically to the first entry in sorted scan order."""
+    write_skill(catalog_env["project"], "dup", "From the plain directory.")
+    linked = catalog_env["project"] / "dup-alt"
+    linked.mkdir()
+    (linked / "SKILL.md").write_text(
+        VALID_FRONTMATTER.format(name="dup", description="From the linked directory."),
+        encoding="utf-8",
+    )
+    link = catalog_env["project"] / "dup-link"
+    link.symlink_to(linked)
+    catalog = discover_skills(catalog_env["workspace"])
+    dupes = [entry for entry in catalog.entries if entry.name == "dup"]
+    assert [entry.description for entry in dupes] == ["From the plain directory."]
+    assert catalog.skipped == ()
+
+
+def test_directory_symlink_layout_works_through_agent_tools(catalog_env) -> None:
+    """Primer lists the linked skill's summary only; resolve_skill loads the
+    canonical body from the directory the symlink points at."""
+    workspace = catalog_env["workspace"]
+    canonical = workspace / "skills" / "linked-skill"
+    canonical.mkdir(parents=True)
+    body = VALID_FRONTMATTER.format(name="linked-skill", description="Use for linked skills.")
+    (canonical / "SKILL.md").write_text(body, encoding="utf-8")
+    (catalog_env["project"] / "linked-skill").symlink_to(canonical)
+    tools = _toolset(catalog_env)
+    entry = tools.list_skills().find("linked-skill")
+    primer = tools.primer()
+    assert f"- linked-skill [project] {entry.path}: Use for linked skills." in primer
+    assert "Body of linked-skill." not in primer
+    invocation = tools.resolve_skill("/linked-skill do it")
+    assert invocation is not None and invocation.source == "project"
+    assert invocation.text.splitlines()[0] == "/linked-skill do it"
+    assert body.strip() in invocation.text
+    assert str(catalog_env["project"] / "linked-skill") in invocation.text
+
+
 def test_broken_and_looping_symlinks_are_skipped_alone(catalog_env) -> None:
     project = catalog_env["project"]
     workspace = catalog_env["workspace"]

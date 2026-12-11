@@ -564,8 +564,8 @@ snow-agent agent sessions delete s-9a1b2c3d4e5f6071
 | 全局 | `<配置目录>/skills/`（默认 `~/.snow-agent/skills/`，遵循 `SNOW_AGENT_CONFIG_DIR`） | 其次 |
 | 内置 | 随 `snow-agent` 安装包交付 | 最低 |
 
-- 格式遵循现行 Agent Skills 规范：每个 skill 一个目录，`SKILL.md` 以 YAML frontmatter 声明 `name`、`description`，正文为 Markdown 指令；目录内可含 `references/`、`scripts/`、`assets/` 等配套文件。`SKILL.md` 可以是指向可读普通文件的符号链接（例如正本放在 `skills/<name>.md`，`.agents/skills/<name>/SKILL.md` 相对链接到它）：发现读取链接目标的元数据，调用时加载同一目标的正文，来源仍按 `SKILL.md` 所在目录计算。
-- 同名 skill 按「项目级 > 全局 > 内置」覆盖，只保留生效条目及其来源。frontmatter 缺失、YAML 损坏、`SKILL.md` 不可读或超过 256 KiB、断链或循环链接的目录被单独跳过并记录 `agent_skill_scan` 诊断，不影响其他 skill 与会话启动。
+- 格式遵循现行 Agent Skills 规范：每个 skill 一个目录，`SKILL.md` 以 YAML frontmatter 声明 `name`、`description`，正文为 Markdown 指令；目录内可含 `references/`、`scripts/`、`assets/` 等配套文件。skill 目录本身可以是指向目录的符号链接（例如 `.agents/skills/<name>` 相对链接到 `<工作区>/skills/<name>`）：发现跟随链接并保留链接路径作为 skill 路径，配套文件按链接所在目录解析。`SKILL.md` 也可以是指向可读普通文件的符号链接（例如正本放在 `skills/<name>.md`，`.agents/skills/<name>/SKILL.md` 相对链接到它）：发现读取链接目标的元数据，调用时加载同一目标的正文，来源仍按 `SKILL.md` 所在目录计算。
+- 同名 skill 按「项目级 > 全局 > 内置」覆盖，只保留生效条目及其来源；同一层内的重名按扫描顺序保留首个条目。frontmatter 缺失、YAML 损坏、`SKILL.md` 不可读或超过 256 KiB、断链或循环链接的目录被单独跳过并记录 `agent_skill_scan` 诊断，不影响其他 skill 与会话启动；skill 目录符号链接断链、循环或指向非目录时同样单独跳过并记录诊断。
 - 模型没有 skill 专用工具。会话建立时把摘要清单（名称、来源、`SKILL.md` 路径与描述）注入每轮请求头部；请求匹配某个 skill 的描述或用户点名时，模型用 `Read` 读取其 `SKILL.md` 与配套文件后按指引执行。
 - 直接调用：`/{skill-name} [参数]` 由 Snow 解析 skill 名，把该 skill 的正文、`SKILL.md` 所在目录和命令后的文本一并作为当次任务交给模型。`agent chat` 在 `/` 候选里列出每个生效的 `/{skill-name}` 及其来源（见「agent chat」）；运行中提交的调用按 Queue 通道排在当前轮次之后。`agent run --task` 以已发现的 `/<skill-name>` 开头时同样直接加载。与系统命令同名的 skill 不进入候选（系统命令保留名称与行为），仍可由模型按描述加载。
 - 内置 skill 随包交付三个：`snow`（单一事实源为[安装模板](../src/snow_agent/skills/snow/SKILL.md)，运行时动态渲染当前委派目标清单与工作流约束，与 `snow-agent skill` 安装到外部 Agent 的版本不漂移；指导通过 `snow` / `snow-agent` CLI 的逐级 `--help`、`--json` 与真实任务 ID 委派和管理任务；**子 Agent 会话继承主会话范围并屏蔽内置 `snow`**，不出现在其摘要、名称查找、`/snow` 解析及普通 `Read`（含符号链接）中，独立的项目级或全局同名 `snow` 照常可用）、`skill-creator`（指导用文件工具创建或更新 skill：按实际任务确定触发范围与简短描述，写入带 `name`、`description` 的 `SKILL.md`，按需补充脚本或参考资料，落盘后读回核对；含 `references/skill-format.md`）、`plan-drafting`（指导起草自包含的委派方案文档）。
