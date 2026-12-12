@@ -15,7 +15,6 @@ error codes pinned here.
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import stat as stat_module
@@ -31,6 +30,8 @@ from snow_agent.core.agent_shell import (
     MAX_BASH_TIMEOUT_SECONDS,
     MIN_BASH_TIMEOUT_SECONDS,
 )
+from snow_agent.core.agent_tool_results import result_json, serialized_bytes
+from snow_agent.core.agent_tool_text import MAX_TOOL_TEXT_BYTES, tool_result_text
 from snow_agent.core.agent_tools import (
     MAX_GLOB_ENTRIES,
     MAX_GREP_MATCHES,
@@ -1057,16 +1058,22 @@ def test_read_byte_cap_truncated_and_clips(workspace: Path) -> None:
     assert full["lines"][0]["line"] == 4 and full["next"] == 5
 
 
-def _stored_bytes(result: dict[str, Any]) -> int:
-    """Size of a tool result as the loop stores it."""
-    return len(json.dumps(result).encode("utf-8"))
+def _page_text(result: dict[str, Any]) -> str:
+    """The text the model receives for a stored Read page."""
+    return tool_result_text("Read", result_json(result))
+
+
+def _page_cost(data: dict[str, Any]) -> int:
+    """The counted lines of a Read page: number prefix, text and newline."""
+    return sum(agent_tools._line_bytes(entry["line"], entry["text"]) for entry in data["lines"])
 
 
 def test_read_pages_a_large_file(workspace: Path) -> None:
     """A page stops at the size cap and names where to go on; following ``next``
-    reads the whole file exactly once. A page is sized as the result the loop
-    stores - structure and escaped characters included - so the loop's own
-    bound never replaces a full page with a clipped marker."""
+    reads the whole file exactly once. A page is sized as the text the model
+    receives - ``tool_result_text`` of the stored envelope - and every page
+    keeps its counted lines within ``MAX_READ_BYTES``; the loop's bound on the
+    serialized envelope no longer replaces a full page with a clipped marker."""
     (workspace / "lines.txt").write_text(
         "".join(f"line {i}\n" for i in range(1, 2003)), encoding="utf-8"
     )
@@ -1079,12 +1086,13 @@ def test_read_pages_a_large_file(workspace: Path) -> None:
     )
     tools = make_tools(workspace)
     bound = LoopLimits().max_tool_result_bytes
-    for name, total in (("lines.txt", 2002), ("bytes.txt", 2000), ("guide.md", 400)):
+    for name, total in (("lines.txt", 2002), ("bytes.txt", 2000)):
         offset, seen, pages = 1, [], 0
         for _ in range(40):
             result = tools.execute("Read", {"file_path": name, "offset": offset})
             data = ok(result)
-            assert _stored_bytes(result) <= bound, (name, pages)
+            assert len(_page_text(result).encode("utf-8")) < MAX_TOOL_TEXT_BYTES, (name, pages)
+            assert _page_cost(data) <= agent_tools.MAX_READ_BYTES, (name, pages)
             assert data["start_line"] == offset
             seen += [entry["line"] for entry in data["lines"]]
             pages += 1
@@ -1097,34 +1105,123 @@ def test_read_pages_a_large_file(workspace: Path) -> None:
             raise AssertionError("paging never finished")
         assert seen == list(range(1, total + 1))
         assert pages > 1
+    # the stored envelope of a full page exceeds the loop's serialized bound:
+    # the loop now leaves a paging tool's result alone instead of clipping it
+    first = tools.execute("Read", {"file_path": "bytes.txt"})
+    assert serialized_bytes(first) > bound
+    # the CJK document fits one page now: the model text carries the whole
+    # file, far over half a page, where escaped storage needed a second page
+    result = tools.execute("Read", {"file_path": "guide.md"})
+    data = ok(result)
+    assert data["truncated"] is False and data["total_lines"] == 400
+    page_bytes = len(_page_text(result).encode("utf-8"))
+    assert agent_tools.MAX_READ_BYTES // 2 < page_bytes < MAX_TOOL_TEXT_BYTES
+    assert _page_cost(data) <= agent_tools.MAX_READ_BYTES
+    assert "请求进入处理器前，校验层检查字段类型与必填项" in _page_text(result)
     # a line count given by the caller still ends a page early
     data = ok(tools.execute("Read", {"file_path": "guide.md", "limit": 5}))
     assert len(data["lines"]) == 5 and data["next"] == 6
 
 
-def test_grep_listing_caps_count_the_stored_result(
+def test_read_45kb_ascii_file_fits_one_page(workspace: Path) -> None:
+    """About 45 KB of ordinary source-like lines (40 bytes each) comes back in
+    ONE page: its model-facing text holds the whole file while the stored
+    envelope exceeds the loop's serialized bound, which would have clipped it
+    before."""
+    body = "delay api gateway to friday  # ticket "  # 38 bytes
+    count = 1050
+    (workspace / "wide.md").write_text(
+        "".join(f"{body}{i}\n" for i in range(count)), encoding="utf-8"
+    )
+    tools = make_tools(workspace)
+    result = tools.execute("Read", {"file_path": "wide.md"})
+    data = ok(result)
+    assert data["truncated"] is False and data["total_lines"] == count
+    page_bytes = len(_page_text(result).encode("utf-8"))
+    assert 45 * 1024 < page_bytes < MAX_TOOL_TEXT_BYTES
+    assert serialized_bytes(result) > LoopLimits().max_tool_result_bytes
+    assert _page_cost(data) <= agent_tools.MAX_READ_BYTES
+
+
+def test_read_mixed_file_pages_stay_within_both_bounds(workspace: Path) -> None:
+    """Walking a mixed ASCII / CJK file page by page: every page keeps its
+    counted lines within ``MAX_READ_BYTES`` and its model text within the hard
+    text bound, and every line of the file is seen exactly once."""
+    ascii_line = "handle request with retries "  # 28 bytes
+    cjk_line = "校验字段类型与必填项，失败时返回明确错误。"
+    count = 1500
+    (workspace / "mixed.txt").write_text(
+        "".join(
+            f"{ascii_line}{i}\n" if i % 2 == 0 else f"{cjk_line} {i}\n" for i in range(count)
+        ),
+        encoding="utf-8",
+    )
+    tools = make_tools(workspace)
+    offset, seen = 1, []
+    for _ in range(20):
+        result = tools.execute("Read", {"file_path": "mixed.txt", "offset": offset})
+        data = ok(result)
+        assert _page_cost(data) <= agent_tools.MAX_READ_BYTES
+        assert len(_page_text(result).encode("utf-8")) < MAX_TOOL_TEXT_BYTES
+        assert data["start_line"] == offset
+        seen += [entry["line"] for entry in data["lines"]]
+        if not data["truncated"]:
+            break
+        offset = data["next"]
+    else:  # pragma: no cover - the loop must end
+        raise AssertionError("paging never finished")
+    assert seen == list(range(1, count + 1))
+
+
+def test_read_line_longer_than_a_page_is_clipped(workspace: Path) -> None:
+    """A single line longer than a page is returned cut so that its line -
+    number prefix included - fits ``MAX_READ_BYTES``; the result names the
+    following line as ``next`` and says the rest of the line is skipped."""
+    text = "needle " + "y" * (agent_tools.MAX_READ_BYTES + 10_000)
+    (workspace / "huge-line.md").write_text(text, encoding="utf-8")
+    tools = make_tools(workspace)
+    result = tools.execute("Read", {"file_path": "huge-line.md"})
+    data = ok(result)
+    assert [entry["line"] for entry in data["lines"]] == [1]
+    assert agent_tools._line_bytes(1, data["lines"][0]["text"]) <= agent_tools.MAX_READ_BYTES
+    assert len(_page_text(result).encode("utf-8")) < MAX_TOOL_TEXT_BYTES
+    assert data["truncated"] is True
+    assert data["next"] == 2
+    assert "A line longer than a page was cut" in data["note"]
+
+
+def test_grep_listing_caps_count_the_model_text(
     workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Non-ASCII text costs more once stored, so the size cap is measured on
-    the serialized result."""
+    """The size cap is measured on the text the model receives: one match
+    costs its ``Line n:`` line and, for its first match on the page, the
+    ``<path>:`` heading; a listed file costs its path and a newline. Non-ASCII
+    text now costs its UTF-8 size, not the size of a ``\\uXXXX`` escape."""
     (workspace / "cjk.md").write_text("重试\n" * 300, encoding="utf-8")
     monkeypatch.setattr(agent_tools, "MAX_GREP_OUTPUT_BYTES", 700)
     tools = make_tools(workspace)
-    data = ok(tools.execute("Grep", {"pattern": "重试", "path": "cjk.md"}))
+    result = tools.execute("Grep", {"pattern": "重试", "path": "cjk.md"})
+    data = ok(result)
     assert 0 < len(data["matches"]) < 300
     assert data["note"] == "Stopped at the output size limit."
-    assert len(json.dumps(data["matches"]).encode("utf-8")) <= 700
+    assert data["truncated"] is True
+    counted = sum(agent_tools._match_bytes(m["line"], m["text"]) for m in data["matches"])
+    counted += agent_tools._listing_bytes(data["matches"][0]["path"])
+    assert counted <= 700
+    # the heading above the matches and the truncation notice ride on top
+    model_bytes = len(tool_result_text("Grep", result_json(result)).encode("utf-8"))
+    assert counted < model_bytes <= 700 + 300
     for index in range(20):
         (workspace / f"dir{index:02d}").mkdir()
         (workspace / f"dir{index:02d}" / "a.md").write_text("hit", encoding="utf-8")
     monkeypatch.setattr(agent_tools, "MAX_GREP_OUTPUT_BYTES", 60)
     data = ok(tools.execute("Grep", {"pattern": "hit", "output_mode": "files_with_matches"}))
     assert 0 < len(data["files"]) < 20
-    assert len(json.dumps(data["files"]).encode("utf-8")) <= 60
+    assert sum(agent_tools._listing_bytes(path) for path in data["files"]) <= 60
     assert data["truncated"] is True
 
 
-def test_glob_listing_cap_counts_the_stored_result(
+def test_glob_listing_cap_counts_the_model_text(
     workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     for index in range(50):
@@ -1135,8 +1232,23 @@ def test_glob_listing_cap_counts_the_stored_result(
     data = ok(tools.execute("Glob", {"pattern": "*.txt"}))
     assert 0 < len(data["paths"]) < 50
     assert data["truncated"] is True
-    assert len(json.dumps(data["paths"]).encode("utf-8")) <= 200
+    assert sum(agent_tools._listing_bytes(path) for path in data["paths"]) <= 200
     assert data["note"] == f"Result truncated to the first {len(data['paths'])} matching paths."
+
+
+def test_grep_match_line_up_to_2000_chars_is_shown_whole(workspace: Path) -> None:
+    """A matching line of up to ``MAX_MATCH_TEXT_CHARS`` characters is shown
+    whole; a longer one is cut at the cap with an ellipsis appended."""
+    (workspace / "long.txt").write_text("hit " + "a" * 1196 + "\n", encoding="utf-8")
+    (workspace / "longer.txt").write_text("hit " + "b" * 3000 + "\n", encoding="utf-8")
+    tools = make_tools(workspace)
+    data = ok(tools.execute("Grep", {"pattern": "hit", "glob": "long.txt"}))
+    assert data["matches"][0]["text"] == "hit " + "a" * 1196  # 1200 chars, not cut
+    data = ok(tools.execute("Grep", {"pattern": "hit", "glob": "longer.txt"}))
+    text = data["matches"][0]["text"]
+    assert len(text) == agent_tools.MAX_MATCH_TEXT_CHARS + 1
+    assert text.startswith("hit ")
+    assert text.endswith("…")
 
 
 # ---- per-line cap and per-call skip budget -----------------------------------------------

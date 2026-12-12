@@ -27,15 +27,15 @@ command text or file contents.
 Return-size caps are module constants; every capped result carries
 ``truncated: true`` plus a ``note`` naming the limit that hit:
 
-- ``MAX_GLOB_ENTRIES`` paths per Glob (200) and ``MAX_GLOB_BYTES`` of
-  serialized paths
+- ``MAX_GLOB_ENTRIES`` paths per Glob (200) and ``MAX_GLOB_BYTES`` of text
+  as the model receives it
 - ``MAX_GREP_MATCHES`` matches or files per Grep (200) and
-  ``MAX_GREP_OUTPUT_BYTES`` of serialized matches
+  ``MAX_GREP_OUTPUT_BYTES`` of text as the model receives it
 - ``MAX_GREP_SCAN_BYTES`` scanned bytes per Grep file (512 KiB)
 - ``MAX_GREP_TOTAL_SCAN_BYTES`` scanned bytes per Grep call (64 MiB)
 - ``MAX_READ_LINES`` lines per Read (2000; also the schema max for ``limit``)
-- ``MAX_READ_BYTES`` of serialized line entries per Read (a larger file
-  continues at the line number the result names)
+- ``MAX_READ_BYTES`` of text per Read page as the model receives it (a
+  larger file continues at the line number the result names)
 - ``MAX_READ_SKIP_BYTES`` raw bytes one Read call reads while skipping ahead
   to ``offset`` (8 MiB; deeper content returns a truncated marker instead of
   scanning the whole file)
@@ -43,15 +43,15 @@ Return-size caps are module constants; every capped result carries
   lines are delivered truncated with a marker and their remainder is
   skipped in raw byte space)
 - ``MAX_WRITE_BYTES`` encoded content bytes per Write (256 KiB)
-- ``MAX_MATCH_TEXT_CHARS`` characters kept per Grep match line (500; cut
+- ``MAX_MATCH_TEXT_CHARS`` characters kept per Grep match line (2000; cut
   text is marked with an ellipsis)
 - Edit: ``MAX_EDIT_TEXT_BYTES`` / ``MAX_EDIT_FILE_BYTES`` in
   ``agent_edit``; Bash: ``MAX_BASH_*`` in ``agent_shell``
 
-The listing caps are serialized sizes: the loop bounds one tool result at
-64 KiB and replaces a larger one with a clipped marker, so Glob, Grep and
-Read keep a page under ``TOOL_RESULT_PAGE_BYTES`` as serialized, structure
-and escaped characters included.
+The listing caps measure the text the model receives, not the envelope it
+is stored in: one line costs its number prefix, its text and a newline.
+The envelope repeats structure on every line, which the model never sees,
+so it is not what a page is measured by.
 """
 
 from __future__ import annotations
@@ -75,7 +75,7 @@ from .agent_edit import apply_edit, build_diff_display
 from .agent_ignore import glob_regex, iter_files
 from .agent_shell import BashTool
 from .agent_tool_params import canonical_arguments
-from .agent_tool_results import TOOL_RESULT_PAGE_BYTES, serialized_bytes
+from .agent_tool_results import TOOL_RESULT_PAGE_BYTES
 from .agent_tool_schemas import (
     MAX_READ_LINES,
     MAX_WRITE_BYTES,
@@ -91,7 +91,7 @@ from .logutil import log_event
 
 #: Maximum number of paths returned by one Glob call.
 MAX_GLOB_ENTRIES = 200
-#: Maximum serialized size of the paths one Glob returns.
+#: Maximum size of the paths one Glob returns, as the model receives them.
 MAX_GLOB_BYTES = TOOL_RESULT_PAGE_BYTES
 #: Maximum number of match objects returned by one Grep call.
 MAX_GREP_MATCHES = 200
@@ -99,12 +99,11 @@ MAX_GREP_MATCHES = 200
 MAX_GREP_SCAN_BYTES = 512 * 1024
 #: Maximum combined number of raw bytes scanned by one Grep call.
 MAX_GREP_TOTAL_SCAN_BYTES = 64 * 1024 * 1024
-#: Maximum serialized size of the line entries one Read returns, kept below
-#: the loop's bound on a tool result; a larger file continues at the line
-#: number the result names.
+#: Maximum size of the text one Read page holds as the model receives it; a
+#: larger file continues at the line number the result names.
 MAX_READ_BYTES = TOOL_RESULT_PAGE_BYTES
-#: Maximum serialized size of the matches one Grep returns before it is cut
-#: short.
+#: Maximum size of the text one Grep returns before it is cut short, as the
+#: model receives it.
 MAX_GREP_OUTPUT_BYTES = TOOL_RESULT_PAGE_BYTES
 #: Maximum raw bytes one Read call reads from the file while skipping ahead
 #: to ``offset``; content beyond the budget returns a truncated marker
@@ -116,7 +115,7 @@ MAX_READ_SKIP_BYTES = 8 * 1024 * 1024
 MAX_LINE_BYTES = 1024 * 1024
 #: Maximum characters kept for one Grep match line; cut text gets an
 #: ellipsis appended as its truncation marker.
-MAX_MATCH_TEXT_CHARS = 500
+MAX_MATCH_TEXT_CHARS = 2000
 
 _STREAM_CHUNK_BYTES = 64 * 1024
 
@@ -137,35 +136,48 @@ class FileChange:
     change: str
 
 
-def _entry_bytes(number: int, text: str) -> int:
-    """Serialized size of one Read line entry, separators included."""
-    return serialized_bytes({"line": number, "text": text}) + 2
+def _line_bytes(number: int, text: str) -> int:
+    """UTF-8 size of one Read line as the model receives it, newline included."""
+    line = f"{number}: {text}\n"
+    return len(line.encode("utf-8"))
 
 
-def _clip_entry(number: int, text: str, budget: int) -> tuple[str, int]:
-    """The longest start of ``text`` whose entry fits ``budget`` bytes."""
+def _clip_line(number: int, text: str, budget: int) -> tuple[str, int]:
+    """The longest start of ``text`` whose line fits ``budget`` bytes."""
     low, high = 0, len(text)
     while low < high:
         middle = (low + high + 1) // 2
-        if _entry_bytes(number, text[:middle]) <= budget:
+        if _line_bytes(number, text[:middle]) <= budget:
             low = middle
         else:
             high = middle - 1
     clipped = text[:low]
-    return clipped, _entry_bytes(number, clipped)
+    return clipped, _line_bytes(number, clipped)
 
 
 def _fit_list(items: list[str], most: int, budget: int) -> list[str]:
-    """The first items of a listing that fit a count and a serialized size."""
+    """The first items of a listing that fit a count and a size as the model
+    receives them, one path per line."""
     kept: list[str] = []
     used = 0
     for item in items:
-        cost = serialized_bytes(item) + 2
+        cost = _listing_bytes(item)
         if len(kept) >= most or used + cost > budget:
             break
         kept.append(item)
         used += cost
     return kept
+
+
+def _listing_bytes(path: str) -> int:
+    """UTF-8 size of one listed path as the model receives it, newline included."""
+    return len(path.encode("utf-8")) + 1
+
+
+def _match_bytes(number: int, text: str) -> int:
+    """UTF-8 size of one Grep match as the model receives it, newline included."""
+    line = f"  Line {number}: {text}\n"
+    return len(line.encode("utf-8"))
 
 
 def _names_hidden(pattern: str) -> bool:
@@ -803,7 +815,7 @@ class WorkspaceTools:
             if files_only:
                 if not scan.found:
                     continue
-                cost = serialized_bytes(display) + 2
+                cost = _listing_bytes(display)
                 if size + cost > MAX_GREP_OUTPUT_BYTES:
                     reason = "Stopped at the output size limit."
                     break
@@ -811,7 +823,10 @@ class WorkspaceTools:
                 size += cost
                 continue
             for number, text in scan.found:
-                cost = serialized_bytes({"path": display, "line": number, "text": text}) + 2
+                cost = _match_bytes(number, text)
+                if not matches or matches[-1]["path"] != display:
+                    # The text names the file above its first match on the page.
+                    cost += _listing_bytes(display)
                 if len(matches) >= MAX_GREP_MATCHES:
                     reason = f"Stopped at the {MAX_GREP_MATCHES}-match limit."
                 elif size + cost > MAX_GREP_OUTPUT_BYTES:
@@ -923,14 +938,14 @@ class WorkspaceTools:
                     # returned window, so the file always continues here.
                     stop = "window"
                     break
-                cost = _entry_bytes(number, text)
+                cost = _line_bytes(number, text)
                 if collected + cost > MAX_READ_BYTES and lines:
                     stop = "bytes"
                     break
                 keep = text
                 if cost > MAX_READ_BYTES:
                     # One line alone exceeds a page: return its start.
-                    keep, cost = _clip_entry(number, text, MAX_READ_BYTES)
+                    keep, cost = _clip_line(number, text, MAX_READ_BYTES)
                     stop = "oversized"
                 lines.append({"line": number, "text": keep})
                 collected += cost

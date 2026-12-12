@@ -13,7 +13,6 @@ tests use 1-2 second timeouts and pid-file signals, never long sleeps.
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 import os
 import signal
@@ -36,8 +35,12 @@ from snow_agent.core.agent_shell import (
     MAX_BASH_TIMEOUT_SECONDS,
     MIN_BASH_TIMEOUT_SECONDS,
     BashTool,
+    _fit_envelope,
+    _halve_head,
     _StreamBuffer,
+    _StreamText,
 )
+from snow_agent.core.agent_tool_results import serialized_bytes
 from snow_agent.core.agent_tools import WorkspaceTools
 
 #: The agent loop replaces oversized tool results wholesale above this bound.
@@ -326,23 +329,90 @@ def test_bash_large_ascii_output_keeps_head_and_tail(workspace: Path) -> None:
     assert "x-line" in data["stdout"]  # the head survives
     assert "THE-END" in data["stdout"]  # the true tail survives (failure info)
     assert data["stdout"].endswith("THE-END")
-    serialized = len(json.dumps(result).encode("utf-8"))
+    serialized = serialized_bytes(result)  # as the loop serializes the result
     assert serialized <= MAX_BASH_ENVELOPE_BYTES
     assert serialized <= LOOP_TOOL_RESULT_LIMIT  # never re-truncated by the loop
 
 
 def test_bash_large_cjk_output_stays_within_loop_budget(workspace: Path) -> None:
     tools = make_tools(workspace)
-    # 30000 CJK chars: 90 KB raw fits the stream buffer, ~180 KB serialized
-    # (6 bytes/char escaped), so only the envelope budget clips it.
+    # 30000 CJK chars: 90 KB raw fits the stream buffer; the envelope budget
+    # (60 KiB, measured as the loop serializes the result with CJK kept
+    # unescaped) is what clips it.
     result = tools.execute("Bash", {"command": 'printf "雪%.0s" {1..30000}', "timeout": 30})
     data = ok(result)
     assert data["truncated"] is True
     assert _BUDGET_MARK in data["stdout"]
     assert len(data["stdout"]) > 0
-    serialized = len(json.dumps(result).encode("utf-8"))
+    serialized = serialized_bytes(result)
     assert serialized <= MAX_BASH_ENVELOPE_BYTES
     assert serialized <= LOOP_TOOL_RESULT_LIMIT  # never re-truncated by the loop
+
+
+def test_bash_output_between_budget_and_head_cap_keeps_both_ends(workspace: Path) -> None:
+    """Raw output that stayed whole inside the head buffer (between the 60 KiB
+    envelope budget and the 64 KiB head cap) is clipped by halving the head
+    first, so the END of the output survives together with its start - not
+    only the head's start."""
+    tools = make_tools(workspace)
+    command = "yes 'x-line' | head -c 63000; printf 'BUDGET-MARKER-END'"
+    result = tools.execute("Bash", {"command": command, "timeout": 30})
+    data = ok(result)
+    assert data["truncated"] is True
+    assert _BUDGET_MARK in data["stdout"]
+    assert data["stdout"].startswith("x-line")  # the start survives
+    assert data["stdout"].endswith("BUDGET-MARKER-END")  # the end survives too
+    assert serialized_bytes(result) <= MAX_BASH_ENVELOPE_BYTES
+
+
+def test_bash_cjk_output_under_budget_returned_whole(workspace: Path) -> None:
+    """CJK output measured as UTF-8 text fits the envelope budget: 17066
+    characters are 51 KB raw, so nothing is clipped."""
+    tools = make_tools(workspace)
+    result = tools.execute("Bash", {"command": 'printf "雪%.0s" {1..17066}', "timeout": 30})
+    data = ok(result)
+    assert data["truncated"] is False
+    assert _BUDGET_MARK not in data["stdout"]
+    assert len(data["stdout"]) == 17066
+    assert data["stdout"].endswith("雪")
+    assert serialized_bytes(result) <= MAX_BASH_ENVELOPE_BYTES
+
+
+# ---- envelope clipping units ---------------------------------------------------------
+
+
+def test_halve_head_splits_whole_head_stream() -> None:
+    """A stream whose whole output stayed inside its head is split in two, so
+    later clipping keeps the end of the output together with its start."""
+    stream = _StreamText("a" * 100, "", skipped=0)
+    _halve_head(stream)
+    assert stream.head == "a" * 50
+    assert stream.tail == "a" * 50
+
+
+def test_halve_head_untouched_when_tail_or_skipped() -> None:
+    tailed = _StreamText("a" * 100, "b" * 10, skipped=0)
+    _halve_head(tailed)
+    assert tailed.head == "a" * 100 and tailed.tail == "b" * 10
+    skipped = _StreamText("a" * 100, "", skipped=10)
+    _halve_head(skipped)
+    assert skipped.head == "a" * 100 and skipped.tail == ""
+
+
+def test_fit_envelope_shrinks_to_budget_and_keeps_both_ends() -> None:
+    data: dict[str, Any] = {"command": "big", "exit_code": 0}
+    out = _StreamText("o" * (60 * 1024), "", skipped=0)
+    err = _StreamText("", "", skipped=0)
+    assert _fit_envelope(data, out, err) is True
+    assert _BUDGET_MARK in data["stdout"]
+    assert data["stdout"].startswith("o")  # the start survives
+    assert data["stdout"].endswith("o")  # the end survives
+    assert serialized_bytes({"ok": True, "data": data}) <= MAX_BASH_ENVELOPE_BYTES
+    small: dict[str, Any] = {"command": "echo", "exit_code": 0}
+    out_small = _StreamText("hi\n", "", skipped=0)
+    err_small = _StreamText("", "", skipped=0)
+    assert _fit_envelope(small, out_small, err_small) is False
+    assert out_small.text() == "hi\n"
 
 
 def test_bash_both_streams_flood_without_deadlock(workspace: Path) -> None:
@@ -357,7 +427,7 @@ def test_bash_both_streams_flood_without_deadlock(workspace: Path) -> None:
     assert "bytes of output skipped" in data["stderr"]
     assert "out-line" in data["stdout"]
     assert "err-line" in data["stderr"]
-    assert len(json.dumps(result).encode("utf-8")) <= LOOP_TOOL_RESULT_LIMIT
+    assert serialized_bytes(result) <= LOOP_TOOL_RESULT_LIMIT
 
 
 # ---- head/tail junction decoding -----------------------------------------------------
