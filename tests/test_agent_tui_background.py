@@ -223,11 +223,12 @@ def test_transcript_background_honors_tool_detail_and_final_only() -> None:
         seq=2,
     )
     writer_detail.show_background_completed(notif_fail)
-    assert any("✗ Bash [bg-2] make build · exit 2 · 45.2s" in ln for ln in rec_detail.lines)
+    assert any("○ Bash [bg-2] make build · exit 2 · 45.2s" in ln for ln in rec_detail.lines)
     assert any("id: bg-2 (pid 5555)" in ln for ln in rec_detail.lines)
     assert any("error: missing symbol" in ln for ln in rec_detail.lines)
 
-    # Final-only (ctrl+t): hides backgrounded handoff & exit 0, shows failure/timeout & cancelled
+    # Final-only (ctrl+t): hides the backgrounded handoff and every completed
+    # command (exit 0 and non-zero alike), shows a time limit & cancelled
     writer_final, rec_final = _make_writer(width=160, final_only=True)
 
     async def drive_final() -> None:
@@ -271,7 +272,23 @@ def test_transcript_background_honors_tool_detail_and_final_only() -> None:
         assert rec_final.text == ""  # both handoff and exit 0 suppressed in final-only
 
         await writer_final.show_event(BackgroundNotificationDelivered(notifications=(notif_fail,)))
-        assert "✗ Bash [bg-2] make build · exit 2 · 45.2s" in rec_final.text
+        assert rec_final.text == ""  # a non-zero exit is a result, hidden like exit 0
+
+        timed_out = BackgroundNotification(
+            command_id="bg-4",
+            command="make test",
+            pid=6666,
+            exit_code=-15,
+            stdout="",
+            stderr="",
+            timed_out=True,
+            truncated=False,
+            note="The command exceeded the 86400s hard runtime limit.",
+            duration_ms=45200,
+            seq=3,
+        )
+        await writer_final.show_event(BackgroundNotificationDelivered(notifications=(timed_out,)))
+        assert "⊘ Bash [bg-4] make test · timed out · 45.2s" in rec_final.text
 
         # TurnCancelled with terminated background command always prints!
         cancelled_bg = BackgroundCommandInfo(
@@ -290,6 +307,31 @@ def test_transcript_background_honors_tool_detail_and_final_only() -> None:
 
     asyncio.run(drive_final())
     assert "⊘ Bash [bg-3] sleep 99 · cancelled · 2.0s" in rec_final.text
+
+
+def test_bg_badge_states_a_non_zero_exit_like_the_transcript_does() -> None:
+    """/bg and the transcript row of one command tell the same story: a non-zero exit
+    is an outcome, and only the time limit is pointed out."""
+    from snow_agent.entrypoints.agent_tui.background_ui import _status_badge
+
+    def info(status: str, exit_code: int | None) -> BackgroundCommandInfo:
+        return BackgroundCommandInfo(
+            command_id="bg-1",
+            command="make build",
+            pid=4242,
+            status=status,
+            started_at=0.0,
+            backgrounded_at=1.0,
+            ended_at=2.0,
+            foreground_wait_seconds=1,
+            hard_timeout_seconds=86400,
+            exit_code=exit_code,
+            duration_ms=1000,
+        )
+
+    assert _status_badge(info("finished", 2)) == ("○", "exit 2", "tool")
+    assert _status_badge(info("finished", 0)) == ("✓", "exit 0", "success")
+    assert _status_badge(info("timed_out", -15)) == ("⊘", "timed out", "warning")
 
 
 # ---- status line & live strip formatting ------------------------------------

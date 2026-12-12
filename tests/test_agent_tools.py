@@ -95,6 +95,11 @@ def test_schemas_shape(workspace: Path) -> None:
         assert isinstance(params["required"], list)
     grep_props = schemas[1]["parameters"]["properties"]
     assert grep_props["regex"]["type"] == "boolean"
+    # the directory a pattern is relative to is optional on both search tools
+    assert list(schemas[0]["parameters"]["properties"]) == ["pattern", "path"]
+    assert schemas[0]["parameters"]["required"] == ["pattern"]
+    assert list(grep_props) == ["query", "pattern", "path", "regex"]
+    assert schemas[1]["parameters"]["required"] == ["query", "pattern"]
     read_props = schemas[2]["parameters"]["properties"]
     assert read_props["start_line"]["minimum"] == 1
     assert read_props["line_count"]["maximum"] == MAX_READ_LINES
@@ -141,6 +146,40 @@ def test_glob_recursive_double_star_and_question_mark(workspace: Path) -> None:
     assert data["paths"] == ["notes/a.md"]
 
 
+def test_glob_path_scopes_the_search(workspace: Path) -> None:
+    """``path`` is the directory ``pattern`` is relative to."""
+    tools = make_tools(workspace)
+    data = ok(tools.execute("Glob", {"pattern": "**/*.md", "path": "notes"}))
+    assert data["paths"] == ["notes/a.md", "notes/b.md"]
+    data = ok(tools.execute("Glob", {"pattern": "*.md", "path": "nested"}))
+    assert data["paths"] == []
+    # an absolute ``path``; results inside the workspace stay workspace-relative
+    data = ok(tools.execute("Glob", {"pattern": "**/*.txt", "path": str(workspace / "nested")}))
+    assert data["paths"] == ["nested/deep/c.txt"]
+    # outside the workspace the results are absolute, as for any other path
+    (workspace.parent / "outside.txt").write_text("outside\n", encoding="utf-8")
+    data = ok(tools.execute("Glob", {"pattern": "*.txt", "path": str(workspace.parent)}))
+    assert [os.path.basename(path) for path in data["paths"]] == ["outside.txt"]
+    assert all(os.path.isabs(path) for path in data["paths"])
+    # a missing directory matches nothing; null bytes are still rejected
+    data = ok(tools.execute("Glob", {"pattern": "**/*.md", "path": "missing"}))
+    assert data["paths"] == []
+    err(tools.execute("Glob", {"pattern": "*.md", "path": "a\x00b"}), "invalid_params")
+
+
+def test_glob_pattern_keeps_ordinary_path_semantics_under_a_path(workspace: Path) -> None:
+    """An absolute pattern keeps its own location; '..' climbs out of ``path``."""
+    tools = make_tools(workspace)
+    data = ok(
+        tools.execute(
+            "Glob", {"pattern": str(workspace / "notes" / "*.md"), "path": "nested"}
+        )
+    )
+    assert data["paths"] == ["notes/a.md", "notes/b.md"]
+    data = ok(tools.execute("Glob", {"pattern": "../**/*.txt", "path": "notes"}))
+    assert data["paths"] == ["nested/deep/c.txt", "unrelated.txt"]
+
+
 # ---- Grep happy paths --------------------------------------------------------------
 
 
@@ -162,6 +201,27 @@ def test_grep_single_file_direct_mode(workspace: Path) -> None:
     ]
     data = ok(tools.execute("Grep", {"query": "absent", "pattern": "notes/a.md"}))
     assert data["matches"] == []
+
+
+def test_grep_path_scopes_the_search(workspace: Path) -> None:
+    """``path`` is where ``pattern`` starts, for a glob and for one exact file."""
+    tools = make_tools(workspace)
+    data = ok(tools.execute("Grep", {"query": "delay", "pattern": "**/*.md", "path": "notes"}))
+    assert [match["path"] for match in data["matches"]] == ["notes/a.md", "notes/b.md"]
+    data = ok(tools.execute("Grep", {"query": "nothing", "pattern": "**/*", "path": "notes"}))
+    assert data["matches"] == []
+    data = ok(tools.execute("Grep", {"query": "delay", "pattern": "a.md", "path": "notes"}))
+    assert data["matches"] == [
+        {"path": "notes/a.md", "line": 2, "text": "delay api gateway to friday"}
+    ]
+    err(
+        tools.execute("Grep", {"query": "delay", "pattern": "a.md", "path": "missing"}),
+        "not_found",
+    )
+    err(
+        tools.execute("Grep", {"query": "delay", "pattern": "a.md", "path": "a\x00b"}),
+        "invalid_params",
+    )
 
 
 def test_grep_literal_not_regex(workspace: Path) -> None:
@@ -834,7 +894,6 @@ def test_params_must_be_object(workspace: Path) -> None:
         ("Glob", {}),
         ("Glob", {"pattern": 7}),
         ("Glob", {"pattern": ""}),
-        ("Glob", {"pattern": "*.md", "flags": 1}),
         ("Grep", {"query": "x"}),
         ("Grep", {"pattern": "*.md"}),
         ("Grep", {"query": "", "pattern": "*.md"}),
@@ -849,7 +908,6 @@ def test_params_must_be_object(workspace: Path) -> None:
         ("Read", {"path": "notes/a.md", "start_line": "2"}),
         ("Read", {"path": "notes/a.md", "line_count": 0}),
         ("Read", {"path": "notes/a.md", "line_count": MAX_READ_LINES + 1}),
-        ("Read", {"path": "notes/a.md", "unknown": 1}),
         ("Write", {"content": "x"}),
         ("Write", {"path": "new.md"}),
         ("Write", {"path": "new.md", "content": 9}),
@@ -859,7 +917,6 @@ def test_params_must_be_object(workspace: Path) -> None:
         ("Edit", {"path": "notes/a.md", "old_text": "", "new_text": "x"}),
         ("Edit", {"path": "notes/a.md", "old_text": "x", "new_text": 7}),
         ("Edit", {"path": 5, "old_text": "x", "new_text": "y"}),
-        ("Edit", {"path": "notes/a.md", "old_text": "x", "new_text": "y", "extra": 1}),
         ("Bash", {}),
         ("Bash", {"command": ""}),
         ("Bash", {"command": 7}),
@@ -875,6 +932,93 @@ def test_invalid_params_rejected(
     result = make_tools(workspace).execute(tool, params)
     assert result["ok"] is False
     assert result["error"]["code"] == "invalid_params"
+
+
+@pytest.mark.parametrize(
+    "tool,params,ignored,accepted",
+    [
+        (
+            "Glob",
+            {"pattern": "notes/*.md", "flags": 1},
+            "'flags'",
+            "pattern (required), path",
+        ),
+        (
+            "Grep",
+            {"query": "delay", "pattern": "**/*.md", "output_mode": "files_with_matches"},
+            "'output_mode'",
+            "query (required), pattern (required), path, regex",
+        ),
+        ("Read", {"path": "notes/a.md", "unknown": 1}, "'unknown'", "path (required), start_line, line_count"),
+        (
+            "Write",
+            {"path": "new.md", "content": "x", "overwrite": True},
+            "'overwrite'",
+            "path (required), content (required)",
+        ),
+        (
+            "Edit",
+            {"path": "notes/a.md", "old_text": "third", "new_text": "3rd", "extra": 1},
+            "'extra'",
+            "path (required), old_text (required), new_text (required)",
+        ),
+        ("Bash", {"command": "echo hi", "description": "greet"}, "'description'", "command (required), timeout"),
+    ],
+)
+def test_undeclared_parameters_do_not_fail_the_call(
+    workspace: Path, tool: str, params: dict[str, Any], ignored: str, accepted: str
+) -> None:
+    """A key no schema declares runs the call; the result says what was ignored.
+
+    Models used to other agents' tool signatures send such keys, so the
+    model is told which ones had no effect and which names the tool takes
+    instead of losing the intent behind them without a word.
+    """
+    result = make_tools(workspace).execute(tool, params)
+    assert result["ok"] is True, result
+    assert result["note"] == (
+        f"Ignored unexpected parameter(s) {ignored}. Accepted parameters: {accepted}."
+    )
+    # the declared parameters keep their meaning beside the undeclared ones
+    if tool == "Glob":
+        assert result["data"]["paths"] == ["notes/a.md", "notes/b.md"]
+    elif tool == "Grep":
+        assert [match["path"] for match in result["data"]["matches"]] == [
+            "notes/a.md",
+            "notes/b.md",
+        ]
+    elif tool == "Bash":
+        assert result["data"]["exit_code"] == 0
+
+
+def test_undeclared_parameter_note_follows_a_failed_result_too(workspace: Path) -> None:
+    tools = make_tools(workspace)
+    assert "note" not in ok(tools.execute("Glob", {"pattern": "notes/*.md"}))
+    result = tools.execute("Read", {"path": "missing.py", "file_path": "missing.py"})
+    assert result["error"]["code"] == "not_found"
+    assert result["note"] == (
+        "Ignored unexpected parameter(s) 'file_path'. Accepted parameters:"
+        " path (required), start_line, line_count."
+    )
+
+
+def test_missing_parameter_message_names_the_accepted_ones(workspace: Path) -> None:
+    """The model sees which names the tool takes, so it corrects the call in one step."""
+    tools = make_tools(workspace)
+    message = err(tools.execute("Grep", {"pattern": "**/*.md", "glob": "*.md"}), "invalid_params")
+    assert message == (
+        "Missing required parameter 'query'. Accepted parameters:"
+        " query (required), pattern (required), path, regex."
+    )
+    message = err(tools.execute("Read", {"file_path": "notes/a.md"}), "invalid_params")
+    assert message == (
+        "Missing required parameter 'path'. Accepted parameters:"
+        " path (required), start_line, line_count."
+    )
+    message = err(tools.execute("Bash", {"cmd": "ls"}), "invalid_params")
+    assert message == (
+        "Missing required parameter 'command'. Accepted parameters: command (required), timeout."
+    )
 
 
 # ---- workspace root guard ---------------------------------------------------------------

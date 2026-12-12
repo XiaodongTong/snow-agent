@@ -68,6 +68,7 @@ from .agent_tool_schemas import (
     SCHEMA_BY_NAME,
     TOOL_SCHEMAS,
     ToolFailure,
+    ignored_parameters_note,
     tool_error,
     validate_params,
 )
@@ -439,14 +440,28 @@ class WorkspaceTools:
 
     def _dispatch(self, name: str, params: dict) -> dict[str, Any]:
         """Run one validated tool call and return its full result envelope."""
-        validate_params(SCHEMA_BY_NAME[name], params)
+        schema = SCHEMA_BY_NAME[name]
+        ignored = validate_params(schema, params)
+        try:
+            result = self._run(name, params)
+        except ToolFailure as failure:
+            result = tool_error(failure.code, failure.message)
+        note = ignored_parameters_note(schema, ignored)
+        if note is not None:
+            result["note"] = note
+        return result
+
+    def _run(self, name: str, params: dict) -> dict[str, Any]:
         if name == "Glob":
-            return {"ok": True, "data": self._glob(params["pattern"])}
+            return {"ok": True, "data": self._glob(params["pattern"], params.get("path"))}
         if name == "Grep":
             return {
                 "ok": True,
                 "data": self._grep(
-                    params["query"], params["pattern"], bool(params.get("regex", False))
+                    params["query"],
+                    params["pattern"],
+                    bool(params.get("regex", False)),
+                    params.get("path"),
                 ),
             }
         if name == "Read":
@@ -472,18 +487,19 @@ class WorkspaceTools:
         except ValueError:
             return target.as_posix()
 
-    def _direct_target(self, raw: str) -> tuple[Path, str]:
+    def _direct_target(self, raw: str, base: Path | None = None) -> tuple[Path, str]:
         """Resolve a direct path argument; return (absolute target, display).
 
         Ordinary filesystem semantics: ``\\x00`` is the only rejected byte
-        (``invalid_params``), relative paths anchor at the workspace root,
-        absolute paths and ``..`` are honored as given, and symlinks are
-        followed by ``Path.resolve``.
+        (``invalid_params``), relative paths anchor at ``base`` when given
+        (the directory a Glob / Grep ``path`` names) and at the workspace
+        root otherwise, absolute paths and ``..`` are honored as given, and
+        symlinks are followed by ``Path.resolve``.
         """
         if "\x00" in raw:
             raise ToolFailure("invalid_params", "path must not contain null bytes.")
         given = Path(raw)
-        target = given if given.is_absolute() else self._root / given
+        target = given if given.is_absolute() else (self._root if base is None else base) / given
         resolved = target.resolve()
         return resolved, self._display_path(resolved)
 
@@ -542,12 +558,26 @@ class WorkspaceTools:
 
     # ---- Glob ----------------------------------------------------------------------
 
-    def _glob_base(self, pattern: str) -> tuple[Path, str]:
+    def _search_base(self, path: str | None) -> Path | None:
+        """The directory a Glob / Grep ``pattern`` is relative to.
+
+        ``None`` (no ``path`` argument) keeps the workspace root; otherwise
+        it is an ordinary path argument (relative to the workspace, absolute
+        paths and ``..`` honored, symlinks followed). A directory that does
+        not exist simply matches nothing, like a pattern whose static prefix
+        is missing.
+        """
+        return None if path is None else self._direct_target(path)[0]
+
+    def _glob_base(
+        self, pattern: str, directory: Path | None = None
+    ) -> tuple[Path, str]:
         """Split a glob pattern into (static traversal base, wildcard tail).
 
         The components before the first wildcard form the static base
-        directory: a relative pattern anchors at the workspace root (``..``
-        escapes allowed), an absolute pattern at its own filesystem location.
+        directory: a relative pattern anchors at ``directory`` when given
+        and at the workspace root otherwise (``..`` escapes allowed), an
+        absolute pattern at its own filesystem location.
         """
         if "\x00" in pattern:
             raise ToolFailure("invalid_params", "pattern must not contain null bytes.")
@@ -565,11 +595,11 @@ class WorkspaceTools:
         if posixpath.isabs(pattern):
             base = Path("/", *prefix).resolve()
         else:
-            base = self._root.joinpath(*prefix).resolve()
+            base = (self._root if directory is None else directory).joinpath(*prefix).resolve()
         return base, tail
 
-    def _glob(self, pattern: str) -> dict[str, Any]:
-        base, tail = self._glob_base(pattern)
+    def _glob(self, pattern: str, path: str | None = None) -> dict[str, Any]:
+        base, tail = self._glob_base(pattern, self._search_base(path))
         regex = _glob_to_regex(tail)
         paths: list[str] = []
         for candidate in self._iter_files(base):
@@ -599,11 +629,14 @@ class WorkspaceTools:
             ) from err
         return lambda line: compiled.search(line) is not None
 
-    def _grep(self, query: str, pattern: str, regex: bool = False) -> dict[str, Any]:
+    def _grep(
+        self, query: str, pattern: str, regex: bool = False, path: str | None = None
+    ) -> dict[str, Any]:
         matcher = self._matcher(query, regex)
+        directory = self._search_base(path)
         if "*" not in pattern and "?" not in pattern:
-            return self._grep_single_file(pattern, matcher)
-        base, tail = self._glob_base(pattern)
+            return self._grep_single_file(pattern, matcher, directory)
+        base, tail = self._glob_base(pattern, directory)
         glob_regex = _glob_to_regex(tail)
         candidates = [
             candidate
@@ -654,8 +687,10 @@ class WorkspaceTools:
             data["note"] = " ".join(reasons)
         return data
 
-    def _grep_single_file(self, pattern: str, matcher: Any) -> dict[str, Any]:
-        target, display = self._direct_target(pattern)
+    def _grep_single_file(
+        self, pattern: str, matcher: Any, directory: Path | None = None
+    ) -> dict[str, Any]:
+        target, display = self._direct_target(pattern, directory)
         self._stat_regular(target, display)
         result = self._scan_file(target, display, matcher, MAX_GREP_TOTAL_SCAN_BYTES)
         if result is None:

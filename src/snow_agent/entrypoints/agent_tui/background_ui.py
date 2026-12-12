@@ -48,17 +48,22 @@ _STRIP_MAX_ROWS = 2
 
 
 def _status_badge(info: BackgroundCommandInfo) -> tuple[str, str, str]:
-    """Return ``(icon, label, color_key)`` for one background command."""
+    """Return ``(icon, label, color_key)`` for one background command.
+
+    Stated like the transcript row of the same command: a non-zero exit is a
+    result the model handled, and only a command the time limit cut short is
+    pointed out.
+    """
     if info.status == "running":
         return "⟳", "running", "warning"
     if info.status == "timed_out":
-        return "✗", "timed out", "error"
+        return "⊘", "timed out", "warning"
     if info.status == "stopped":
         return "⊘", "stopped", "warning"
     if info.status == "cancelled":
         return "⊘", "cancelled", "warning"
     if isinstance(info.exit_code, int) and info.exit_code != 0:
-        return "✗", f"exit {info.exit_code}", "error"
+        return "○", f"exit {info.exit_code}", "tool"
     return "✓", "exit 0", "success"
 
 

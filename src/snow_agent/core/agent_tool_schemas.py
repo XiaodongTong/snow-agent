@@ -3,8 +3,10 @@ agent's workspace tools.
 
 ``TOOL_SCHEMAS`` is what the model sees for ``Glob``, ``Grep``, ``Read``,
 ``Write``, ``Edit`` and ``Bash``; ``validate_params`` checks raw arguments
-against one schema before a tool runs. The size caps a schema bakes into its
-limits live here (``MAX_READ_LINES``, ``MAX_WRITE_BYTES``,
+against one schema before a tool runs and returns the keys the schema does
+not declare, which never fail the call (``ignored_parameters_note`` words
+the note that names them to the model). The size caps a schema bakes into
+its limits live here (``MAX_READ_LINES``, ``MAX_WRITE_BYTES``,
 ``MAX_PATH_LENGTH``) and ``agent_tools`` re-imports the ones its tools also
 enforce at run time. A rejected argument raises ``ToolFailure``; a tool
 returns failures to the model as ``tool_error`` envelopes, never raised.
@@ -69,21 +71,26 @@ def _build_schemas() -> list[dict[str, Any]]:
             "name": "Glob",
             "description": (
                 "List regular files matching a glob pattern. The pattern is"
-                " workspace-relative by default (absolute patterns and '..'"
-                " are allowed) and supports '*' within one path segment,"
-                " '?' for one character and '**' for zero or more whole"
-                " segments, e.g. 'notes/**/*.md'. Traversal starts at the"
-                " pattern's static directory prefix and follows symlinks."
-                " Paths inside the workspace are returned workspace-relative,"
-                " paths outside it as absolute posix paths. Results are"
-                " capped."
+                " relative to 'path' when given and workspace-relative"
+                " otherwise (absolute patterns and '..' are allowed) and"
+                " supports '*' within one path segment, '?' for one"
+                " character and '**' for zero or more whole segments, e.g."
+                " 'notes/**/*.md'. Traversal starts at the pattern's static"
+                " directory prefix and follows symlinks. Paths inside the"
+                " workspace are returned workspace-relative, paths outside"
+                " it as absolute posix paths. Results are capped."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "pattern": _string_schema(
-                        "Glob pattern (workspace-relative or absolute), e.g."
-                        " '**/*.md'.",
+                        "Glob pattern (relative to 'path', or workspace-relative"
+                        " or absolute), e.g. '**/*.md'.",
+                        max_length=MAX_PATH_LENGTH,
+                    ),
+                    "path": _string_schema(
+                        "Directory to search in (workspace-relative or"
+                        " absolute); defaults to the workspace root.",
                         max_length=MAX_PATH_LENGTH,
                     ),
                 },
@@ -96,9 +103,10 @@ def _build_schemas() -> list[dict[str, Any]]:
             "name": "Grep",
             "description": (
                 "Search UTF-8 text files whose path matches a glob pattern"
-                " (workspace-relative or absolute; '*', '?', '**' as in"
-                " Glob; a pattern without '*' or '?' is one exact file"
-                " path). By default query is a LITERAL substring (regex"
+                " (relative to 'path' when given and workspace-relative or"
+                " absolute otherwise; '*', '?', '**' as in Glob; a pattern"
+                " without '*' or '?' is one exact file path). By default query"
+                " is a LITERAL substring (regex"
                 " metacharacters match literally); set regex=true to"
                 " interpret query as a regular expression matched against"
                 " each line. Returns matches with the path, 1-based line"
@@ -113,9 +121,15 @@ def _build_schemas() -> list[dict[str, Any]]:
                         max_length=1024,
                     ),
                     "pattern": _string_schema(
-                        "Glob filter (workspace-relative or absolute), e.g."
+                        "Glob filter for the files to search (relative to"
+                        " 'path', or workspace-relative or absolute), e.g."
                         " 'notes/*.md'; without '*' or '?' it is one exact"
                         " file path.",
+                        max_length=MAX_PATH_LENGTH,
+                    ),
+                    "path": _string_schema(
+                        "Directory 'pattern' is relative to (workspace-relative"
+                        " or absolute); defaults to the workspace root.",
                         max_length=MAX_PATH_LENGTH,
                     ),
                     "regex": {
@@ -249,18 +263,49 @@ TOOL_SCHEMAS = _build_schemas()
 SCHEMA_BY_NAME = {schema["name"]: schema for schema in TOOL_SCHEMAS}
 
 
-def validate_params(schema: dict[str, Any], params: object) -> None:
-    """Check raw tool params against the schema; raise ``invalid_params``."""
+def accepted_parameters(schema: dict[str, Any]) -> str:
+    """``query (required), pattern (required), path``: a schema's parameters in order."""
+    parameters = schema["parameters"]
+    required = set(parameters["required"])
+    return ", ".join(
+        f"{key} (required)" if key in required else key for key in parameters["properties"]
+    )
+
+
+def ignored_parameters_note(schema: dict[str, Any], ignored: tuple[str, ...]) -> str | None:
+    """The result ``note`` naming the undeclared keys a call sent, or ``None``."""
+    if not ignored:
+        return None
+    names = ", ".join(map(repr, ignored))
+    return (
+        f"Ignored unexpected parameter(s) {names}. Accepted parameters:"
+        f" {accepted_parameters(schema)}."
+    )
+
+
+def validate_params(schema: dict[str, Any], params: object) -> tuple[str, ...]:
+    """Check raw tool params against the schema; raise ``invalid_params``.
+
+    Keys the schema does not declare never fail the call - models used to
+    other agents' tool signatures send extra keys, and a provider does not
+    guarantee ``additionalProperties: false``. They come back (in the order
+    sent) so the caller can name them to the model with
+    :func:`ignored_parameters_note`. Only a missing required parameter or a
+    value of the wrong type or range raises, and a missing parameter is
+    reported together with the accepted ones so the model corrects the call
+    in one step.
+    """
     if not isinstance(params, dict):
         raise ToolFailure("invalid_params", "Tool parameters must be a JSON object.")
     parameters = schema["parameters"]
     properties: dict[str, Any] = parameters["properties"]
-    for key in params:
-        if key not in properties:
-            raise ToolFailure("invalid_params", f"Unknown parameter {key!r}.")
     for key in parameters["required"]:
         if key not in params:
-            raise ToolFailure("invalid_params", f"Missing required parameter {key!r}.")
+            raise ToolFailure(
+                "invalid_params",
+                f"Missing required parameter {key!r}. Accepted parameters:"
+                f" {accepted_parameters(schema)}.",
+            )
     for key, spec in properties.items():
         if key not in params:
             continue
@@ -292,3 +337,4 @@ def validate_params(schema: dict[str, Any], params: object) -> None:
                 raise ToolFailure(
                     "invalid_params", f"Parameter {key!r} must be <= {spec['maximum']}."
                 )
+    return tuple(key for key in params if key not in properties)

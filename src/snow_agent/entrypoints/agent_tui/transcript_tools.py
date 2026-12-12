@@ -21,8 +21,8 @@ from ...core.agent_inbox import InboxItem
 from ...core.agent_plan import INTERACTIVE_TOOLS
 from .tool_render import (
     DURATION_DISPLAY_MIN_MS,
-    is_background_failure,
-    is_tool_failure,
+    is_background_interrupted,
+    is_tool_interrupted,
     render_background_completed,
     render_tool_cancelled,
     render_tool_finished,
@@ -42,14 +42,19 @@ class _ToolBlocks(_BlockEmitter):
         self._calls: dict[str, dict[str, Any]] = {}
 
     def show_background_completed(self, notification: BackgroundDelivery) -> None:
-        """Append one completion row per background run."""
+        """Append one completion row per background run.
+
+        Final-only keeps only what was cut short (a time limit, a stopped
+        child); a non-zero exit or a failed child is a result the model
+        handled, told like any other completed work.
+        """
         run_id = background_delivery_id(notification)
         if run_id in self._printed_bg_ids:
             return
         self._printed_bg_ids.add(run_id)
         if isinstance(notification, SubagentNotification):
             result = notification.result
-            if self.final_only and result["ok"]:
+            if self.final_only and not is_tool_interrupted("Subagent", result["ok"], result):
                 return
             closed_rows, opened_rows = render_tool_finished(
                 {"name": "Subagent", "envelope": result},
@@ -60,7 +65,7 @@ class _ToolBlocks(_BlockEmitter):
                 style_for=self._style,
             )
         else:
-            if self.final_only and not is_background_failure(notification):
+            if self.final_only and not is_background_interrupted(notification):
                 return
             closed_rows, opened_rows = render_background_completed(
                 notification, width=self.width, style_for=self._style
@@ -144,8 +149,9 @@ class _ToolBlocks(_BlockEmitter):
         entry["finished"] = True
         entry["envelope"] = event.result if isinstance(event.result, dict) else None
         entry["display"] = event.display if isinstance(event.display, dict) else None
-        failed = is_tool_failure(entry["name"], event.ok, entry["envelope"])
-        if self.final_only and not failed:
+        # Final-only hides every row that reported a result - a non-zero exit
+        # and a failed call included - and keeps only what was cut short.
+        if self.final_only and not is_tool_interrupted(entry["name"], event.ok, entry["envelope"]):
             return
         duration_ms = event.duration_ms
         if duration_ms is None and isinstance(entry.get("started_at"), float):

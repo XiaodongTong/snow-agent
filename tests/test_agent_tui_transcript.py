@@ -547,6 +547,7 @@ def test_final_only_still_prints_changed_files() -> None:
 
 
 def test_tool_rows_ok_failed_and_detail_toggle() -> None:
+    """A failed call is stated as an outcome next to a successful one, not flagged."""
     writer, rec = make_writer(width=200)
     feed(
         writer,
@@ -555,7 +556,7 @@ def test_tool_rows_ok_failed_and_detail_toggle() -> None:
         ToolCallStarted(name="Read", call_id="c2"),
         ToolCallFinished(name="Read", call_id="c2", ok=False, error_code="invalid_pattern"),
     )
-    assert rec.lines == ["✓ Glob · ok", "✗ Read · failed (invalid_pattern)"]
+    assert rec.lines == ["✓ Glob · ok", "○ Read · invalid_pattern"]
     assert len(rec.chunks) == 2
     rec.chunks.clear()
     writer.tool_detail = True
@@ -603,7 +604,9 @@ def test_tool_detail_summarizes_bash_and_write_results() -> None:
             },
         ),
     )
-    assert rec.lines[0] == "✗ Bash true · exit 3 · truncated"
+    # a non-zero exit is an outcome like any other; a time limit cut the
+    # command short and is pointed out like a cancelled call
+    assert rec.lines[0] == "○ Bash true · exit 3 · truncated"
     assert "  ├─ note: Output exceeded the 60KiB budget." in rec.lines
     assert "  ╰─ exit 3 · truncated" in rec.lines
     rec.chunks.clear()
@@ -626,7 +629,7 @@ def test_tool_detail_summarizes_bash_and_write_results() -> None:
             },
         ),
     )
-    assert rec.lines[0] == "✗ Bash sleep 1 · timed out"
+    assert rec.lines[0] == "⊘ Bash sleep 1 · timed out"
     assert "  ╰─ timed out (exit -15)" in rec.lines
     rec.chunks.clear()
     feed(
@@ -935,6 +938,64 @@ def test_palette_styles_lines_with_sgr() -> None:
     assert "error[model_auth_failed]: rejected" in strip_sgr(error_chunk)
     styled = [chunk for chunk in rec.chunks if "\x1b[" in chunk]
     assert len(styled) >= 5
+
+
+def test_tool_outcomes_stay_out_of_the_error_color_and_turn_errors_keep_it() -> None:
+    """A non-zero exit, a failed call and a timed-out command are stated without
+    the error color or a failure glyph; the turn failing is what keeps it."""
+    from snow_agent.entrypoints.agent_tui.palette import default_transcript_palette
+
+    error_rgb = "224;108;117"  # SNOW_COLORS["error"] #E06C75
+    writer, rec = make_writer(width=110, palette=default_transcript_palette(), tool_detail=True)
+    feed(
+        writer,
+        ToolCallStarted(name="Bash", call_id="b1", arguments={"command": "mvn -v"}),
+        ToolCallFinished(
+            name="Bash",
+            call_id="b1",
+            ok=True,
+            result={
+                "ok": True,
+                "data": {"exit_code": 127, "stdout": "", "stderr": "mvn: command not found\n"},
+            },
+        ),
+        ToolCallStarted(name="Read", call_id="r1", arguments={"path": "missing.py"}),
+        ToolCallFinished(
+            name="Read",
+            call_id="r1",
+            ok=False,
+            error_code="not_found",
+            result={"ok": False, "error": {"code": "not_found", "message": "Path 'missing.py' does not exist."}},
+        ),
+        ToolCallStarted(name="Bash", call_id="b2", arguments={"command": "sleep 1000"}),
+        ToolCallFinished(
+            name="Bash",
+            call_id="b2",
+            ok=True,
+            result={
+                "ok": True,
+                "data": {"exit_code": -15, "stdout": "", "stderr": "", "timed_out": True},
+            },
+        ),
+    )
+    tool_text = rec.text
+    plain = strip_sgr(tool_text)
+    assert "○ Bash mvn -v · exit 127" in plain
+    assert "○ Read missing.py · not_found" in plain
+    assert "error[not_found]: Path 'missing.py' does not exist." in plain
+    assert "⊘ Bash sleep 1000 · timed out" in plain
+    assert "✗" not in plain and "failed" not in plain
+    # stderr keeps the color as a stream label; no other line of a tool row does
+    stderr_lines = [line for line in tool_text.splitlines() if "command not found" in strip_sgr(line)]
+    assert stderr_lines and all(error_rgb in line for line in stderr_lines)
+    others = [line for line in tool_text.splitlines() if line not in stderr_lines]
+    assert others and all(error_rgb not in line for line in others)
+
+    feed(writer, TurnFailed("model_auth_failed", "rejected", ("retry",), ()))
+    error_chunk = next(
+        chunk for chunk in rec.chunks if "error[model_auth_failed]: rejected" in strip_sgr(chunk)
+    )
+    assert error_rgb in error_chunk
 
 
 # ---- steer injection blocks ---------------------------------------------------------
@@ -1435,12 +1496,50 @@ def test_tool_compact_semantics_for_all_tool_categories() -> None:
     assert "✓ Read src/a.py:10-12 · 3 lines · truncated" in lines
     assert "✓ Edit src/a.py · +2 -1" in lines
     assert "✓ Bash pytest -q · exit 0 · 1.4s" in lines
-    assert "✗ Bash pytest -q tests/bad.py · exit 1 · 2.1s" in lines
+    assert "○ Bash pytest -q tests/bad.py · exit 1 · 2.1s" in lines
     assert "  ╰─ FAILED tests/bad.py::test_x - AssertionError: 1 != 2" in lines
     assert '✓ WebSearch "python difflib" · 1 result (tavily, failover) · 650ms' in lines
     assert "✓ WebFetch https://example.com/guide · Guide · 11 B · 820ms" in lines
-    assert "✗ Read missing.py · failed (not_found)" in lines
+    assert "○ Read missing.py · not_found" in lines
     assert "  ╰─ Path 'missing.py' does not exist." in lines
+
+
+def test_search_rows_name_the_path_they_were_scoped_to() -> None:
+    """A Glob / Grep that named a ``path`` shows it in the row and in the detail, so
+    a scoped search never reads as a workspace-wide one."""
+    glob_result = {"ok": True, "data": {"paths": ["notes/a.md"], "truncated": False}}
+    grep_result = {
+        "ok": True,
+        "data": {"matches": [{"path": "notes/a.md", "line": 1, "text": "x"}], "truncated": False},
+    }
+    scoped = {
+        "Glob": {"pattern": "**/*.md", "path": "notes"},
+        "Grep": {"query": "x", "pattern": "**/*.md", "path": "notes"},
+    }
+    results = {"Glob": glob_result, "Grep": grep_result}
+    writer, rec = make_writer(width=120, tool_detail=True)
+    for index, name in enumerate(("Glob", "Grep")):
+        feed(
+            writer,
+            ToolCallStarted(name=name, call_id=f"s{index}", arguments=scoped[name]),
+            ToolCallFinished(name=name, call_id=f"s{index}", ok=True, result=results[name]),
+        )
+    assert "✓ Glob **/*.md in notes · 1 file" in rec.lines
+    assert '✓ Grep "x" in **/*.md under notes · 1 match in 1 file' in rec.lines
+    assert rec.lines.count("  ├─ path: notes") == 2
+
+    rec.chunks.clear()
+    unscoped = {"Glob": {"pattern": "**/*.md"}, "Grep": {"query": "x", "pattern": "**/*.md"}}
+    for index, name in enumerate(("Glob", "Grep")):
+        feed(
+            writer,
+            ToolCallStarted(name=name, call_id=f"w{index}", arguments=unscoped[name]),
+            ToolCallFinished(name=name, call_id=f"w{index}", ok=True, result=results[name]),
+        )
+    # without a ``path`` the rows and the detail read exactly as before
+    assert "✓ Glob **/*.md · 1 file" in rec.lines
+    assert '✓ Grep "x" in **/*.md · 1 match in 1 file' in rec.lines
+    assert "  ├─ path: notes" not in rec.lines
 
 
 def test_edit_write_diff_preview_colors_line_numbers_and_truncation() -> None:
@@ -1504,7 +1603,8 @@ def test_edit_write_diff_preview_colors_line_numbers_and_truncation() -> None:
 
 
 def test_bash_expanded_folded_stdout_stderr_and_final_only_failure_visibility() -> None:
-    """Bash expanded view folds long stdout and colors stderr red; final-only keeps failures."""
+    """Bash expanded view folds long stdout and colors stderr red; the row itself
+    never carries the error color, and final-only keeps only what was cut short."""
     from snow_agent.entrypoints.agent_tui.palette import default_transcript_palette
 
     writer, rec = make_writer(width=100, palette=default_transcript_palette(), tool_detail=True)
@@ -1532,6 +1632,7 @@ def test_bash_expanded_folded_stdout_stderr_and_final_only_failure_visibility() 
     raw = rec.text
     assert not _has_bg_sgr(raw)
     plain = strip_sgr(raw)
+    assert "○ Bash run-tests · exit 1 · 1.3s" in plain
     assert "├─ stdout (30 lines):" in plain
     assert "out-01" in plain and "out-30" in plain
     assert "… 14 lines omitted …" in plain
@@ -1539,8 +1640,14 @@ def test_bash_expanded_folded_stdout_stderr_and_final_only_failure_visibility() 
     assert "├─ stderr:" in plain
     err_line = next(line for line in raw.splitlines() if "fatal: test failure" in strip_sgr(line))
     assert "224;108;117" in err_line
+    # a non-zero exit is a result: the command, its status and footer stay
+    # out of the error color, which stderr keeps only as a stream label
+    for marker in ("○ Bash run-tests", "╰─ exit 1"):
+        line = next(line for line in raw.splitlines() if marker in strip_sgr(line))
+        assert "224;108;117" not in line, marker
 
-    # final-only hides successful tools (including Bash exit 0) but keeps all failures
+    # final-only hides every row that reported a result - a failed read and
+    # a non-zero exit included - and keeps what the time limit cut short
     fo_writer, fo_rec = make_writer(width=100, final_only=True)
     feed(
         fo_writer,
@@ -1564,13 +1671,28 @@ def test_bash_expanded_folded_stdout_stderr_and_final_only_failure_visibility() 
             result={"ok": True, "data": {"exit_code": 1, "stdout": "", "stderr": "boom\n"}},
         ),
     )
-    fo_text = fo_rec.text
-    assert "ok.py" not in fo_text
-    assert "echo hi" not in fo_text
-    assert "✗ Read nope.py · failed (not_found)" in fo_text
-    assert "  ╰─ Path 'nope.py' does not exist." in fo_text
-    assert "✗ Bash false · exit 1" in fo_text
-    assert "  ╰─ boom" in fo_text
+    assert fo_rec.text == ""
+    feed(
+        fo_writer,
+        ToolCallStarted(name="Bash", call_id="cut1", arguments={"command": "sleep 1000"}),
+        ToolCallFinished(
+            name="Bash",
+            call_id="cut1",
+            ok=True,
+            result={
+                "ok": True,
+                "data": {
+                    "exit_code": -15,
+                    "stdout": "",
+                    "stderr": "",
+                    "timed_out": True,
+                    "note": "The command exceeded the 86400s hard runtime limit.",
+                },
+            },
+        ),
+    )
+    assert "⊘ Bash sleep 1000 · timed out" in fo_rec.text
+    assert "╰─ The command exceeded the 86400s hard runtime limit." in fo_rec.text
 
 
 def test_live_tool_event_lifecycle_starts_and_converges_in_place() -> None:
