@@ -99,14 +99,14 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
                     {
                         "type": "function_call_output",
                         "call_id": p.call_id,
-                        "output": p.content,
+                        "output": self.tool_result_content(p),
                     }
                     for p in msg.parts
                     if isinstance(p, ToolResultPart)
                 )
         return out
 
-    async def stream(
+    async def _stream(
         self,
         history: Sequence[NeutralMessage | Mapping[str, Any]],
         tools: list[dict],

@@ -5,6 +5,17 @@ from __future__ import annotations
 import json
 from typing import Any
 
+#: Serialized size the workspace tools keep one page of a listing under. The
+#: loop bounds one tool result at 64 KiB (:class:`LoopLimits`), and a result
+#: above it is replaced by a clipped marker - so a tool that pages its output
+#: measures what it returns as serialized, not only the text it holds.
+TOOL_RESULT_PAGE_BYTES = 56 * 1024
+
+
+def serialized_bytes(value: Any) -> int:
+    """Size of ``value`` as the loop serializes a tool result, in bytes."""
+    return len(_json_text(value).encode("utf-8"))
+
 
 def _clip_utf8(text: str, budget: int) -> str:
     """Cut ``text`` to at most ``budget`` UTF-8 bytes on a character boundary."""

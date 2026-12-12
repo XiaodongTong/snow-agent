@@ -6,9 +6,12 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 
 from .agent_models import ModelEntry, ThinkingChoice
+from .agent_tool_params import canonical_event
+from .agent_tool_text import tool_result_failed, tool_result_text
 from .model_messages import (
     AssistantDone,
     NeutralMessage,
+    ToolResultPart,
     StreamDone,
     TextDelta,
     ThinkingDelta,
@@ -60,6 +63,19 @@ class ModelAdapter:
         """Build neutral tool-result messages pairing every call id with its result."""
         return neutral_tool_results(calls, results)
 
+    def tool_result_content(self, part: ToolResultPart) -> str:
+        """The text the model receives for one stored tool result.
+
+        The session stores each result as its envelope; the workspace tools'
+        envelopes become plain text here
+        (:mod:`~snow_agent.core.agent_tool_text`).
+        """
+        return tool_result_text(part.name, part.content)
+
+    def tool_result_failed(self, part: ToolResultPart) -> bool:
+        """Whether a stored tool result is a failure, for protocols that flag one."""
+        return tool_result_failed(part.content)
+
     def encode_history(
         self, history: Sequence[NeutralMessage | Mapping[str, Any]]
     ) -> list[dict[str, Any]]:
@@ -70,7 +86,7 @@ class ModelAdapter:
         """Deserialize a protocol-native message into neutral messages."""
         return normalize_neutral_message(message)
 
-    def stream(
+    async def stream(
         self,
         history: Sequence[NeutralMessage | Mapping[str, Any]],
         tools: list[dict],
@@ -80,5 +96,24 @@ class ModelAdapter:
     ) -> AsyncIterator[
         TextDelta | ThinkingDelta | ToolCall | ToolCallInvalid | AssistantDone | StreamDone
     ]:
-        """Run one model response; yields neutral events, raises SnowError."""
+        """Run one model response; yields neutral events, raises SnowError.
+
+        Tool names arrive in their declared spelling whatever the model
+        wrote (:func:`~snow_agent.core.agent_tool_params.canonical_tool_name`),
+        so the history, the turn events and the tools all see one name.
+        """
+        async for event in self._stream(history, tools, api_key, thinking=thinking):
+            yield canonical_event(event)
+
+    async def _stream(
+        self,
+        history: Sequence[NeutralMessage | Mapping[str, Any]],
+        tools: list[dict],
+        api_key: str,
+        *,
+        thinking: ThinkingChoice | None = None,
+    ) -> AsyncIterator[
+        TextDelta | ThinkingDelta | ToolCall | ToolCallInvalid | AssistantDone | StreamDone
+    ]:
+        """The protocol's own response stream; raises SnowError."""
         raise NotImplementedError

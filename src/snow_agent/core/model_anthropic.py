@@ -134,7 +134,8 @@ class AnthropicModelAdapter(ModelAdapter):
                     {
                         "type": "tool_result",
                         "tool_use_id": p.call_id,
-                        "content": p.content,
+                        "content": self.tool_result_content(p),
+                        **({"is_error": True} if self.tool_result_failed(p) else {}),
                     }
                     for p in msg.parts
                     if isinstance(p, ToolResultPart)
@@ -153,7 +154,7 @@ class AnthropicModelAdapter(ModelAdapter):
                     out.append({"role": "user", "content": result_blocks})
         return out
 
-    async def stream(
+    async def _stream(
         self,
         history: Sequence[NeutralMessage | Mapping[str, Any]],
         tools: list[dict],

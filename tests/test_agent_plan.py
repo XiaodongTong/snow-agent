@@ -234,8 +234,8 @@ def test_plan_mode_is_read_only_on_both_layers(tmp_path: Path) -> None:
     tools.set_mode(PLAN)
     assert names(tools.schemas()) == READ_ONLY  # no host yet: no interactive tools
     for name, params in (
-        ("Write", {"path": "out.txt", "content": "no\n"}),
-        ("Edit", {"path": "out.txt", "old_text": "a", "new_text": "b"}),
+        ("Write", {"file_path": "out.txt", "content": "no\n"}),
+        ("Edit", {"file_path": "out.txt", "old_string": "a", "new_string": "b"}),
         ("Bash", {"command": "echo hi > made.txt"}),
     ):
         assert not tools.allows(name)
@@ -245,11 +245,11 @@ def test_plan_mode_is_read_only_on_both_layers(tmp_path: Path) -> None:
     assert not (tmp_path / "out.txt").exists() and not (tmp_path / "made.txt").exists()
     (tmp_path / "note.md").write_text("plan\n", encoding="utf-8")
     assert tools.execute("Glob", {"pattern": "*.md"})["data"]["paths"] == ["note.md"]
-    assert tools.execute("Read", {"path": "note.md"})["ok"] is True
+    assert tools.execute("Read", {"file_path": "note.md"})["ok"] is True
     # Back to Auto: the full set returns and nothing Plan-only leaks in.
     tools.set_mode(AUTO)
     assert names(tools.schemas()) == FULL
-    assert tools.execute("Write", {"path": "out.txt", "content": "yes\n"})["ok"] is True
+    assert tools.execute("Write", {"file_path": "out.txt", "content": "yes\n"})["ok"] is True
 
 
 def test_plan_tools_need_both_plan_mode_and_an_attached_host(tmp_path: Path) -> None:
@@ -307,7 +307,11 @@ def test_subagents_of_a_plan_session_stay_read_only(
             paired = results(history)
             if not paired:
                 return [
-                    ToolCall("edit", "Edit", {"path": "x.txt", "old_text": "a", "new_text": "b"}),
+                    ToolCall(
+                        "edit",
+                        "Edit",
+                        {"file_path": "x.txt", "old_string": "a", "new_string": "b"},
+                    ),
                     ToolCall("bash", "Bash", {"command": "echo x > made.txt"}),
                     ToolCall("ask", QUESTION_TOOL, ARGS),
                 ]
@@ -674,7 +678,7 @@ def test_an_approved_plan_switches_to_auto_inside_the_turn_and_is_implemented(
         assert offered == [*FULL, "Subagent"]
         assert PLAN_MODE_DIRECTIVE not in history[0]["content"]
         if "w1" not in paired:
-            return [ToolCall("w1", "Write", {"path": "out.txt", "content": "done\n"})]
+            return [ToolCall("w1", "Write", {"file_path": "out.txt", "content": "done\n"})]
         assert paired["w1"]["ok"] is True
         return "implemented"
 
@@ -704,7 +708,11 @@ def test_saving_the_plan_hands_off_with_the_path(
         assert data["decision"] == "save" and data["path"] == "docs/plan.md"
         assert "Write the plan to docs/plan.md" in data["note"]
         if "w1" not in paired:
-            return [ToolCall("w1", "Write", {"path": "docs/plan.md", "content": "# Cache plan"})]
+            return [
+                ToolCall(
+                    "w1", "Write", {"file_path": "docs/plan.md", "content": "# Cache plan"}
+                )
+            ]
         assert paired["w1"]["ok"] is True
         return "saved"
 

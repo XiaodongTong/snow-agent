@@ -38,9 +38,8 @@ like any other file.
 
 ## 2. Write the files
 
-- Create the directory first: `mkdir -p <skills-root>/<name>` with Bash - Write
-  needs an existing parent directory.
-- Write `SKILL.md` with Write. The body holds the reusable procedure: numbered
+- Write `SKILL.md` to `<skills-root>/<name>/SKILL.md` with Write; it creates
+  the skill directory. The body holds the reusable procedure: numbered
   steps, the constraints that matter, what to ask before acting and what
   "done" looks like. Name the existing tools that carry out each step; a
   skill instructs, it grants no tools. Keep it under about 200 lines and move

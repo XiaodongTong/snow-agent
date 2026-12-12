@@ -89,12 +89,12 @@ class OpenAIModelAdapter(ModelAdapter):
                             {
                                 "role": "tool",
                                 "tool_call_id": p.call_id,
-                                "content": p.content,
+                                "content": self.tool_result_content(p),
                             }
                         )
         return out
 
-    async def stream(
+    async def _stream(
         self,
         history: Sequence[NeutralMessage | Mapping[str, Any]],
         tools: list[dict],

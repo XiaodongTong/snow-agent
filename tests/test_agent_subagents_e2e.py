@@ -61,15 +61,18 @@ class DeliveryEndpoints(LocalEndpoints):
             assert self.release_child.wait(5)
             return reply("child evidence")
         if latest["role"] == "tool":
-            data = json.loads(latest["content"])["data"]
-            if data.get("status") == "started":
+            # A subagent's result stays a JSON envelope; the result of a
+            # workspace tool reaches the model as plain text.
+            if latest["content"].startswith("{"):
+                assert json.loads(latest["content"])["data"]["status"] == "started"
                 if self.auto_release:
                     self.release_child.set()
                 return reply("initial response")
+            assert latest["content"] == "Created file delivered.txt"
             return reply("evidence integrated")
         if latest["content"].startswith("[Background Subagent Completed:"):
             assert "child evidence" in latest["content"]
-            return tool("Write", path="delivered.txt", content="delivered\n")
+            return tool("Write", file_path="delivered.txt", content="delivered\n")
         return tool("Subagent", role="explore", task="Find the evidence", background=True)
 
 

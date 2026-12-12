@@ -1,0 +1,222 @@
+"""The model-facing text of the built-in agent's workspace tool results.
+
+The six workspace tools (Glob, Grep, Read, Write, Edit, Bash) hand the model
+plain text in the shape other agents use - one path per line, ``Found N
+matches``, ``<line>: <content>``, ``Exit code: N`` - while the structured
+result envelope stays what the session stores and the TUI renders. The text
+is derived from the stored envelope when a request is encoded, so nothing
+persisted changes shape and a resumed session shows the same text.
+
+:func:`tool_result_text` returns the stored content unchanged for any other
+tool and for anything that is not an ``ok`` envelope;
+:func:`tool_result_failed` tells whether a stored result is a failure, for
+protocols that flag one.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+#: Largest model-facing tool result; beyond it the text is cut at a line end.
+MAX_TOOL_TEXT_BYTES = 64 * 1024
+
+WORKSPACE_TOOLS = frozenset({"Glob", "Grep", "Read", "Write", "Edit", "Bash"})
+
+_TRUNCATED = (
+    "(Results are truncated: showing first {count} results."
+    " Consider using a more specific path or pattern.)"
+)
+
+
+def _envelope(content: str) -> dict[str, Any] | None:
+    """The ``ok`` envelope stored as a tool result, if ``content`` is one."""
+    if not isinstance(content, str) or not content.startswith("{"):
+        return None
+    try:
+        value = json.loads(content)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) and "ok" in value else None
+
+
+def tool_result_failed(content: str) -> bool:
+    """Whether a stored tool result is a failure envelope."""
+    envelope = _envelope(content)
+    return envelope is not None and envelope.get("ok") is not True
+
+
+def _count(number: int, singular: str, plural: str | None = None) -> str:
+    return f"{number} {singular if number == 1 else plural or singular + 's'}"
+
+
+def _glob(data: dict[str, Any]) -> str:
+    paths = [str(path) for path in data.get("paths") or []]
+    note = data.get("note")
+    if not paths:
+        # An empty listing says why when the pattern named a missing directory.
+        return f"No files found ({str(note).rstrip('.')})" if note else "No files found"
+    lines = list(paths)
+    if data.get("truncated"):
+        lines += ["", _TRUNCATED.format(count=len(paths))]
+    return "\n".join(lines)
+
+
+def _grep(data: dict[str, Any]) -> str:
+    files = [str(path) for path in data.get("files") or []]
+    matches = [item for item in data.get("matches") or [] if isinstance(item, dict)]
+    if files:
+        lines = [f"Found {_count(len(files), 'file')}"] + files
+    elif matches:
+        lines = [f"Found {_count(len(matches), 'match', 'matches')}"]
+        current: Any = object()
+        for item in matches:
+            if item.get("path") != current:
+                current = item.get("path")
+                lines.append(f"{current}:")
+            lines.append(f"  Line {item.get('line')}: {item.get('text', '')}")
+    else:
+        return "No matches found"
+    if data.get("truncated"):
+        lines += ["", _TRUNCATED.format(count=len(files or matches))]
+    return "\n".join(lines)
+
+
+def _read(data: dict[str, Any]) -> str:
+    path = data.get("path", "")
+    lines = [item for item in data.get("lines") or [] if isinstance(item, dict)]
+    if not lines:
+        text = f"Read file {path}, 0 lines"
+    else:
+        text = f"Read file {path}, lines {data.get('start_line', 1)}-{lines[-1].get('line')}"
+        total = data.get("total_lines")
+        if isinstance(total, int):
+            text += f" of {total}"
+        text += "\n" + "\n".join(f"{item.get('line')}: {item.get('text', '')}" for item in lines)
+    following = data.get("next")
+    note = data.get("note")
+    if isinstance(following, int):
+        # The marker says all a continuing file has to say, except when a
+        # single line was cut.
+        text += f"\n[Output truncated. Continue reading with offset: {following}]"
+        if note and str(note).startswith("A line longer than a page"):
+            text += f"\n({str(note).rstrip('.')})"
+    elif note:
+        text += f"\n({str(note).rstrip('.')})"
+    return text
+
+
+def _write(data: dict[str, Any]) -> str:
+    text = (
+        f"{'Created' if data.get('change') == 'created' else 'Wrote'} file {data.get('path', '')}"
+    )
+    if data.get("parent_created"):
+        text += " (its directory was created too)"
+    return text
+
+
+def _edit(data: dict[str, Any]) -> str:
+    replacements = data.get("replacements")
+    count = f" ({_count(replacements, 'replacement')})" if isinstance(replacements, int) else ""
+    return f"Edited {data.get('path', '')}{count}"
+
+
+def _streams(data: dict[str, Any]) -> str:
+    """stdout, then stderr behind a marker when there is any."""
+    out = str(data.get("stdout") or "")
+    err = str(data.get("stderr") or "")
+    if not err:
+        return out
+    if out and not out.endswith("\n"):
+        out += "\n"
+    return f"{out}[stderr]\n{err}"
+
+
+def _bash(data: dict[str, Any]) -> str:
+    body = _streams(data)
+    if data.get("backgrounded"):
+        head = (
+            f"Command moved to the background (command ID:"
+            f" {data.get('command_id')}). It keeps running and you will be"
+            " notified with its final result; do not poll or re-run it."
+        )
+        text = f"{head}\n{body}" if body else head
+    else:
+        exit_code = data.get("exit_code")
+        text = body or "(no output)"
+        if isinstance(exit_code, int) and exit_code != 0:
+            why = f" (killed by signal {-exit_code})" if exit_code < 0 else ""
+            if text and not text.endswith("\n"):
+                text += "\n"
+            text += f"Exit code: {exit_code}{why}"
+        if data.get("timed_out"):
+            text += "\nCommand timed out and was terminated."
+    # Only a note about lost output says something the text itself cannot;
+    # the other notes (exit code, timeout, hand-off) repeat the lines above.
+    lost = [
+        f"({sentence.strip().rstrip('.')})"
+        for sentence in str(data.get("note") or "").split(". ")
+        if "skipped" in sentence or "clipped" in sentence
+    ]
+    return "\n".join([text, *lost])
+
+
+_RENDERERS = {
+    "Glob": _glob,
+    "Grep": _grep,
+    "Read": _read,
+    "Write": _write,
+    "Edit": _edit,
+    "Bash": _bash,
+}
+
+
+def bound_tool_text(text: str, limit: int = MAX_TOOL_TEXT_BYTES) -> str:
+    """``text`` cut at a line end to fit ``limit`` bytes, with a marker."""
+    if len(text.encode("utf-8")) <= limit:
+        return text
+    marker = "\n[Output truncated]"
+    cut = text.encode("utf-8")[: limit - len(marker.encode("utf-8"))].decode(
+        "utf-8", errors="ignore"
+    )
+    newline = cut.rfind("\n")
+    return (cut[:newline] if newline > 0 else cut) + marker
+
+
+def tool_result_text(name: str, content: str) -> str:
+    """The text the model receives for the stored tool result ``content``.
+
+    A workspace tool's envelope becomes plain text; a failure is its message;
+    a result that was clipped before it was stored is shown as it is. The
+    envelope's ``note`` (what the argument normalisation changed, which keys
+    stayed unknown) is repeated on the last line.
+    """
+    envelope = _envelope(content)
+    if envelope is None or name not in WORKSPACE_TOOLS:
+        return content
+    if envelope.get("ok") is not True:
+        error = envelope.get("error")
+        text = (
+            str(error.get("message") or "The tool failed.")
+            if isinstance(error, dict)
+            else "The tool failed."
+        )
+    else:
+        data = envelope.get("data")
+        if isinstance(data, dict):
+            text = _RENDERERS[name](data)
+        else:
+            text = str(data or "")  # a result that was clipped before it was stored
+    note = envelope.get("note")
+    if note:
+        text += ("\n" if text else "") + f"({note})"
+    return bound_tool_text(text)
+
+
+__all__ = [
+    "MAX_TOOL_TEXT_BYTES",
+    "WORKSPACE_TOOLS",
+    "bound_tool_text",
+    "tool_result_failed",
+    "tool_result_text",
+]

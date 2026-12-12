@@ -599,10 +599,10 @@ def test_agent_run_reads_search_credentials(
         yaml_path,
         tmp_path,
         [
-            ("Read", {"path": "config/search.yaml"}),
-            ("Grep", {"query": "api_key", "pattern": "config/search.yaml"}),
-            ("Read", {"path": "keys/exa.key"}),
-            ("Read", {"path": "config/nosuch.key"}),
+            ("Read", {"file_path": "config/search.yaml"}),
+            ("Grep", {"pattern": "api_key", "glob": "config/search.yaml"}),
+            ("Read", {"file_path": "keys/exa.key"}),
+            ("Read", {"file_path": "config/nosuch.key"}),
         ],
         capsys,
     )

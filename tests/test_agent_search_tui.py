@@ -176,7 +176,7 @@ def test_search_add_reads_the_key_behind_a_mask_and_never_prints_it(tmp_path: Pa
             assert TAVILY_KEY in stored and "default_provider: tavily" in stored
 
             # The saved credential is readable through the file tools.
-            read_back = tools.execute("Read", {"path": "config/search.yaml"})
+            read_back = tools.execute("Read", {"file_path": "config/search.yaml"})
             assert read_back["ok"] is True
 
     asyncio.run(scenario())
@@ -189,7 +189,7 @@ def test_search_add_cancel_leaves_no_config_file(tmp_path: Path) -> None:
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
-            assert tools.execute("Read", {"path": "config/search.yaml"})["error"]["code"] == (
+            assert tools.execute("Read", {"file_path": "config/search.yaml"})["error"]["code"] == (
                 "not_found"
             )
             await run_command(app, pilot, "/search add exa")

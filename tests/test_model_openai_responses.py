@@ -430,6 +430,22 @@ def test_call_missing_ids_get_index_derived_ones(monkeypatch: pytest.MonkeyPatch
     assert call == ToolCall(call_id="call_0", name="", arguments={})
 
 
+def test_tool_names_arrive_declared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A name in another spelling reaches the turn events as the declared one."""
+    fake = FakeHttp().install(monkeypatch)
+    fake.responses.append(
+        _sse(
+            [
+                _call("call_w", "write", '{"file_path":"out.txt","content":"data"}'),
+                _completed(_USAGE),
+            ]
+        )
+    )
+    events = _stream(build_adapter(OPENAI_ENTRY), tools=WorkspaceTools(tmp_path).schemas())
+    calls = [event for event in events if isinstance(event, ToolCall)]
+    assert [(call.call_id, call.name) for call in calls] == [("call_w", "Write")]
+
+
 # ---- agent session round trip -----------------------------------------------------------
 
 
@@ -437,7 +453,7 @@ def test_agent_session_tool_round_trip_over_responses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake = FakeHttp().install(monkeypatch)
-    write_args = json.dumps({"path": "out.txt", "content": "data"})
+    write_args = json.dumps({"file_path": "out.txt", "content": "data"})
     fake.responses.extend(
         [
             _sse([_call("call_w", "Write", write_args), _completed(_USAGE)]),
@@ -465,4 +481,4 @@ def test_agent_session_tool_round_trip_over_responses(
     output = follow_up[2]
     assert output["type"] == "function_call_output"
     assert output["call_id"] == "call_w"
-    assert json.loads(output["output"])["ok"] is True
+    assert output["output"] == "Created file out.txt"

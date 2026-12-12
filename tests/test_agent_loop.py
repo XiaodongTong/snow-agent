@@ -372,7 +372,7 @@ def test_tool_call_happy_path_glob_then_write(tmp_path, monkeypatch):
     write_call = AdapterToolCall(
         call_id="call_2",
         name="Write",
-        arguments={"path": "out/result.md", "content": "delayed"},
+        arguments={"file_path": "out/result.md", "content": "delayed"},
     )
     script = [
         _tool_request(glob_call),
@@ -571,12 +571,12 @@ def test_multiple_calls_in_one_batch_paired_in_order(tmp_path, monkeypatch):
 
 def test_tool_failure_returned_to_model_then_success(tmp_path, monkeypatch):
     read_call = AdapterToolCall(
-        call_id="call_1", name="Read", arguments={"path": "missing.md"}
+        call_id="call_1", name="Read", arguments={"file_path": "missing.md"}
     )
     write_call = AdapterToolCall(
         call_id="call_2",
         name="Write",
-        arguments={"path": "recovered.md", "content": "data"},
+        arguments={"file_path": "recovered.md", "content": "data"},
     )
     script = [
         _tool_request(read_call),
@@ -673,12 +673,12 @@ def test_turn_events_carry_created_and_modified_files(tmp_path, monkeypatch):
     write_call = AdapterToolCall(
         call_id="call_1",
         name="Write",
-        arguments={"path": "out/new.md", "content": "fresh"},
+        arguments={"file_path": "out/new.md", "content": "fresh"},
     )
     edit_call = AdapterToolCall(
         call_id="call_2",
         name="Edit",
-        arguments={"path": "notes/a.md", "old_text": "hello", "new_text": "hi"},
+        arguments={"file_path": "notes/a.md", "old_string": "hello", "new_string": "hi"},
     )
     bash_call = AdapterToolCall(
         call_id="call_3",
@@ -902,7 +902,7 @@ def test_cancel_mid_stream_restores_and_next_turn_works(tmp_path, monkeypatch):
         write_call = AdapterToolCall(
             call_id="call_1",
             name="Write",
-            arguments={"path": "out/x.md", "content": "hi"},
+            arguments={"file_path": "out/x.md", "content": "hi"},
         )
         script: list[Any] = [_tool_request(write_call), blocked_stream]
         session, fake, tools = _make_session(tmp_path, monkeypatch, script)
@@ -955,7 +955,7 @@ def test_cancel_mid_stream_closes_stream_and_runs_adapter_finally(
         write_call = AdapterToolCall(
             call_id="call_1",
             name="Write",
-            arguments={"path": "out/x.md", "content": "hi"},
+            arguments={"file_path": "out/x.md", "content": "hi"},
         )
         script: list[Any] = [_tool_request(write_call), blocked_stream]
         session, fake, _tools = _make_session(tmp_path, monkeypatch, script)
@@ -981,12 +981,12 @@ def test_cancel_between_tool_executions_skips_remaining(tmp_path, monkeypatch):
         first = AdapterToolCall(
             call_id="call_1",
             name="Write",
-            arguments={"path": "out/a.md", "content": "a"},
+            arguments={"file_path": "out/a.md", "content": "a"},
         )
         second = AdapterToolCall(
             call_id="call_2",
             name="Write",
-            arguments={"path": "out/b.md", "content": "b"},
+            arguments={"file_path": "out/b.md", "content": "b"},
         )
         session, _fake, _tools = _make_session(
             tmp_path, monkeypatch, [_tool_request(first, second)]
@@ -1231,7 +1231,7 @@ def test_generator_close_after_tool_call_restores_and_interrupts_safely(
 def test_oversized_tool_result_truncated(tmp_path, monkeypatch):
     (tmp_path / "big.md").write_text("x" * 1200, encoding="utf-8")
     read_call = AdapterToolCall(
-        call_id="call_1", name="Read", arguments={"path": "big.md"}
+        call_id="call_1", name="Read", arguments={"file_path": "big.md"}
     )
     script = [_tool_request(read_call), _final("summarized")]
     limits = LoopLimits(max_tool_result_bytes=500)
@@ -1329,7 +1329,7 @@ def _openai_chunks() -> list[dict]:
         chunk(content="He"),
         chunk(content="y"),
         chunk(tool_calls=[tool_delta(0, "call_a", "Glob", '{"pat')]),
-        chunk(tool_calls=[tool_delta(1, "call_b", "Read", '{"pa')]),
+        chunk(tool_calls=[tool_delta(1, "call_b", "Read", '{"file_pa')]),
         chunk(tool_calls=[tool_delta(0, None, None, 'tern":"n"}')]),
         chunk(tool_calls=[tool_delta(1, None, None, 'th":"x.md"}')]),
         chunk(content="!"),
@@ -1411,7 +1411,7 @@ def test_openai_stream_aggregation(tmp_path, monkeypatch):
     calls = [event for event in events if isinstance(event, AdapterToolCall)]
     assert [(c.call_id, c.name, c.arguments) for c in calls] == [
         ("call_a", "Glob", {"pattern": "n"}),
-        ("call_b", "Read", {"path": "x.md"}),
+        ("call_b", "Read", {"file_path": "x.md"}),
     ]
     done = [event for event in events if isinstance(event, AssistantDone)][0]
     message = done.message
@@ -1419,7 +1419,7 @@ def test_openai_stream_aggregation(tmp_path, monkeypatch):
     assert message["content"] == "Hey!"
     assert [tc["id"] for tc in message["tool_calls"]] == ["call_a", "call_b"]
     assert message["tool_calls"][0]["function"]["arguments"] == '{"pattern":"n"}'
-    assert message["tool_calls"][1]["function"]["arguments"] == '{"path":"x.md"}'
+    assert message["tool_calls"][1]["function"]["arguments"] == '{"file_path":"x.md"}'
     assert fake.closed  # adapter closes the HTTP client
 
 
@@ -1439,6 +1439,91 @@ def test_openai_tool_results_message(tmp_path):
     assert json.loads(messages[0]["content"]) == {"ok": True, "data": {"paths": []}}
     assert messages[1]["tool_call_id"] == "call_b"
     assert json.loads(messages[1]["content"])["error"]["code"] == "invalid_params"
+
+
+def test_openai_tool_names_arrive_declared(tmp_path, monkeypatch):
+    """A lowercase name or another agent's spelling reaches the turn events and
+    the history as the declared one, so the tool runs and the TUI shows it."""
+    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
+    fake.responses.append(
+        _openai_sse(
+            [
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_a",
+                                        "function": {
+                                            "name": "read",
+                                            "arguments": '{"file_path":"x.md"}',
+                                        },
+                                    },
+                                    {
+                                        "index": 1,
+                                        "id": "call_b",
+                                        "function": {
+                                            "name": "shell",
+                                            "arguments": '{"command":"ls"}',
+                                        },
+                                    },
+                                    {
+                                        "index": 2,
+                                        "id": "call_c",
+                                        "function": {"name": "grep", "arguments": '{"pattern":'},
+                                    },
+                                ]
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ]
+                }
+            ]
+        )
+    )
+    adapter = model_adapter.build_adapter(OPENAI_ENTRY)
+    events = _collect_adapter(adapter, _tools_schemas(tmp_path), "key-1")
+    calls = [event for event in events if isinstance(event, AdapterToolCall)]
+    assert [(c.call_id, c.name) for c in calls] == [("call_a", "Read"), ("call_b", "Bash")]
+    assert [event.name for event in events if isinstance(event, ToolCallInvalid)] == ["Grep"]
+    done = [event for event in events if isinstance(event, AssistantDone)][0]
+    parts = [part for part in done.message.parts if isinstance(part, ToolCallPart)]
+    assert [part.name for part in parts] == ["Read", "Bash", "Grep"]
+
+
+def test_openai_tool_results_reach_the_model_as_plain_text(tmp_path):
+    """Workspace tool results are encoded as text; a failure is its message and
+    a tool outside the six keeps its stored content."""
+    adapter = model_adapter.build_adapter(OPENAI_ENTRY)
+    calls = [
+        AdapterToolCall(call_id="call_a", name="Grep", arguments={"pattern": "delay"}),
+        AdapterToolCall(call_id="call_b", name="Read", arguments={"file_path": "x.md"}),
+        AdapterToolCall(call_id="call_c", name="WebFetch", arguments={"url": "https://e.test"}),
+    ]
+    results = [
+        {
+            "ok": True,
+            "data": {
+                "matches": [{"path": "a.md", "line": 2, "text": "delay"}],
+                "files": [],
+                "truncated": False,
+            },
+            "note": "Parameter 'query' was applied as 'pattern'.",
+        },
+        {"ok": False, "error": {"code": "not_found", "message": "File not found: 'x.md'."}},
+        {"ok": True, "data": {"url": "https://e.test", "title": "Page"}},
+    ]
+    encoded = adapter.encode_history(adapter.tool_results_message(calls, results))
+    assert [(message["tool_call_id"], message["content"]) for message in encoded] == [
+        (
+            "call_a",
+            "Found 1 match\na.md:\n  Line 2: delay\n(Parameter 'query' was applied as 'pattern'.)",
+        ),
+        ("call_b", "File not found: 'x.md'."),
+        ("call_c", json.dumps(results[2])),
+    ]
 
 
 def test_openai_error_mapping_and_interrupted_stream(tmp_path, monkeypatch):
@@ -1661,29 +1746,68 @@ def test_anthropic_stream_assembles_native_blocks(tmp_path, monkeypatch):
 
 
 def test_anthropic_tool_results_message_in_call_order(tmp_path):
+    """The model receives plain text and a failed call is flagged as an error."""
     adapter = model_adapter.build_adapter(ANTHROPIC_ENTRY)
     calls = [
         AdapterToolCall(call_id="toolu_1", name="Glob", arguments={"pattern": "*"}),
-        AdapterToolCall(call_id="toolu_2", name="Read", arguments={"path": "a.md"}),
+        AdapterToolCall(call_id="toolu_2", name="Read", arguments={"file_path": "a.md"}),
     ]
     results = [
         {"ok": True, "data": {"paths": ["a.md"]}},
         {"ok": False, "error": {"code": "not_found", "message": "gone"}},
     ]
     neutral_messages = adapter.tool_results_message(calls, results)
-    assert len(neutral_messages) == 2
+    # what the session stores stays the envelope
+    assert json.loads(neutral_messages[0].parts[0].content) == {
+        "ok": True,
+        "data": {"paths": ["a.md"]},
+    }
     encoded = adapter.encode_history(neutral_messages)
     assert len(encoded) == 1
     message = encoded[0]
     assert message["role"] == "user"
     blocks = message["content"]
-    assert [block["type"] for block in blocks] == ["tool_result", "tool_result"]
-    assert [block["tool_use_id"] for block in blocks] == ["toolu_1", "toolu_2"]
-    assert json.loads(blocks[0]["content"]) == {
-        "ok": True,
-        "data": {"paths": ["a.md"]},
-    }
-    assert json.loads(blocks[1]["content"])["error"]["code"] == "not_found"
+    assert blocks == [
+        {"type": "tool_result", "tool_use_id": "toolu_1", "content": "a.md"},
+        {"type": "tool_result", "tool_use_id": "toolu_2", "content": "gone", "is_error": True},
+    ]
+
+
+def _anthropic_tool_call_frames(name: str) -> list[bytes]:
+    return [
+        _sse({"type": "message_start", "message": {"role": "assistant"}}),
+        _sse(
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "tool_use", "id": "toolu_1", "name": name, "input": {}},
+            }
+        ),
+        _sse(
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": '{"pattern":"*.md"}'},
+            }
+        ),
+        _sse({"type": "content_block_stop", "index": 0}),
+        _sse({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}),
+        _sse({"type": "message_stop"}),
+    ]
+
+
+def test_anthropic_tool_names_arrive_declared(tmp_path, monkeypatch):
+    fake = FakeAnthropicHttp().install(monkeypatch)
+    fake.responses.append(_anthropic_tool_call_frames("glob"))
+    adapter = model_adapter.build_adapter(ANTHROPIC_ENTRY)
+    events = _collect_adapter(adapter, _tools_schemas(tmp_path), "key-2")
+    calls = [event for event in events if isinstance(event, AdapterToolCall)]
+    assert [(c.call_id, c.name, c.arguments) for c in calls] == [
+        ("toolu_1", "Glob", {"pattern": "*.md"})
+    ]
+    done = [event for event in events if isinstance(event, AssistantDone)][0]
+    parts = [part for part in done.message.parts if isinstance(part, ToolCallPart)]
+    assert [part.name for part in parts] == ["Glob"]
 
 
 def test_openai_reasoning_content_streams_thinking_delta(tmp_path, monkeypatch):
@@ -2409,7 +2533,7 @@ def test_session_same_protocol_switch_preserves_full_context(
                                         "id": "call_read_1",
                                         "function": {
                                             "name": "Read",
-                                            "arguments": '{"path":"notes/secret.md"}',
+                                            "arguments": '{"file_path":"notes/secret.md"}',
                                         },
                                     }
                                 ],
@@ -2615,7 +2739,7 @@ def test_steer_injected_after_tool_batch_pairing(tmp_path, monkeypatch):
     """Boundary 1: both tool results are paired before the steer joins."""
     first = _glob_call("call_1")
     second = AdapterToolCall(
-        call_id="call_2", name="Write", arguments={"path": "out/x.md", "content": "x"}
+        call_id="call_2", name="Write", arguments={"file_path": "out/x.md", "content": "x"}
     )
     (tmp_path / "out").mkdir()
     session, fake, tools = _make_session(
@@ -2835,8 +2959,8 @@ def test_anthropic_encoding_merges_steer_after_tool_results(tmp_path):
                 ToolCallPart(
                     call_id="toolu_1",
                     name="Read",
-                    arguments={"path": "a.md"},
-                    raw_args=json.dumps({"path": "a.md"}),
+                    arguments={"file_path": "a.md"},
+                    raw_args=json.dumps({"file_path": "a.md"}),
                 ),
             ),
         ),

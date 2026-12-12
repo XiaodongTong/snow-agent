@@ -1514,7 +1514,7 @@ def test_search_rows_name_the_path_they_were_scoped_to() -> None:
     }
     scoped = {
         "Glob": {"pattern": "**/*.md", "path": "notes"},
-        "Grep": {"query": "x", "pattern": "**/*.md", "path": "notes"},
+        "Grep": {"pattern": "x", "glob": "**/*.md", "path": "notes"},
     }
     results = {"Glob": glob_result, "Grep": grep_result}
     writer, rec = make_writer(width=120, tool_detail=True)
@@ -1525,11 +1525,11 @@ def test_search_rows_name_the_path_they_were_scoped_to() -> None:
             ToolCallFinished(name=name, call_id=f"s{index}", ok=True, result=results[name]),
         )
     assert "✓ Glob **/*.md in notes · 1 file" in rec.lines
-    assert '✓ Grep "x" in **/*.md under notes · 1 match in 1 file' in rec.lines
+    assert "✓ Grep /x/ in **/*.md under notes · 1 match in 1 file" in rec.lines
     assert rec.lines.count("  ├─ path: notes") == 2
 
     rec.chunks.clear()
-    unscoped = {"Glob": {"pattern": "**/*.md"}, "Grep": {"query": "x", "pattern": "**/*.md"}}
+    unscoped = {"Glob": {"pattern": "**/*.md"}, "Grep": {"pattern": "x", "glob": "**/*.md"}}
     for index, name in enumerate(("Glob", "Grep")):
         feed(
             writer,
@@ -1538,8 +1538,35 @@ def test_search_rows_name_the_path_they_were_scoped_to() -> None:
         )
     # without a ``path`` the rows and the detail read exactly as before
     assert "✓ Glob **/*.md · 1 file" in rec.lines
-    assert '✓ Grep "x" in **/*.md · 1 match in 1 file' in rec.lines
+    assert "✓ Grep /x/ in **/*.md · 1 match in 1 file" in rec.lines
     assert "  ├─ path: notes" not in rec.lines
+
+    rec.chunks.clear()
+    # a regular expression reads with its delimiters, literal text in quotes
+    for index, arguments in enumerate(
+        ({"pattern": "a.b"}, {"pattern": "a.b", "literal": True, "path": "notes"})
+    ):
+        feed(
+            writer,
+            ToolCallStarted(name="Grep", call_id=f"q{index}", arguments=arguments),
+            ToolCallFinished(name="Grep", call_id=f"q{index}", ok=True, result=grep_result),
+        )
+    assert "✓ Grep /a.b/ · 1 match in 1 file" in rec.lines
+    assert '✓ Grep "a.b" under notes · 1 match in 1 file' in rec.lines
+
+    rec.chunks.clear()
+    files_only = {"ok": True, "data": {"matches": [], "files": ["notes/a.md", "notes/b.md"], "truncated": False}}
+    feed(
+        writer,
+        ToolCallStarted(
+            name="Grep",
+            call_id="f0",
+            arguments={"pattern": "x", "output_mode": "files_with_matches"},
+        ),
+        ToolCallFinished(name="Grep", call_id="f0", ok=True, result=files_only),
+    )
+    assert "✓ Grep /x/ · 2 files" in rec.lines
+    assert rec.lines[-3:] == ["  │  notes/a.md", "  │  notes/b.md", "  ╰─ 2 files"]
 
 
 def test_edit_write_diff_preview_colors_line_numbers_and_truncation() -> None:

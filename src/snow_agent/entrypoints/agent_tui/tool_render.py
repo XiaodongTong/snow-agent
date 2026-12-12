@@ -104,8 +104,8 @@ def has_negative_outcome(name: str, ok: bool, envelope: dict[str, Any] | None) -
 
 
 def _read_range_label(path: str, args: dict[str, Any], data: dict[str, Any] | None) -> str:
-    start = args.get("start_line")
-    count = args.get("line_count")
+    start = args.get("offset")
+    count = args.get("limit")
     if data and isinstance(data.get("lines"), list) and data["lines"]:
         first_item, last_item = data["lines"][0], data["lines"][-1]
         first_no = first_item.get("line") if isinstance(first_item, dict) else None
@@ -131,12 +131,12 @@ def _tool_target(
     args = arguments if isinstance(arguments, dict) else {}
     data = data_dict(envelope)
     if name == "Read":
-        path = (data.get("path") if data else None) or args.get("path")
+        path = (data.get("path") if data else None) or args.get("file_path")
         if isinstance(path, str) and path:
             return clip_cells(_read_range_label(path, args, data), max_cells, from_left=True)
         return ""
     if name in ("Edit", "Write"):
-        path = (data.get("path") if data else None) or args.get("path")
+        path = (data.get("path") if data else None) or args.get("file_path")
         if isinstance(path, str) and path:
             return clip_cells(path, max_cells, from_left=True)
         return ""
@@ -151,11 +151,12 @@ def _tool_target(
             return clip_cells(text, max_cells)
         return ""
     if name == "Grep":
-        query = args.get("query")
-        pattern = args.get("pattern")
+        query = args.get("pattern")
+        pattern = args.get("glob")
         path = args.get("path")
         if isinstance(query, str) and query:
-            q_label = f"/{query}/" if args.get("regex") else f'"{query}"'
+            # A regex reads with its delimiters; literal text in quotes.
+            q_label = f'"{query}"' if args.get("literal") else f"/{query}/"
             text = q_label
             if isinstance(pattern, str) and pattern:
                 text = f"{q_label} in {pattern}"
@@ -243,17 +244,22 @@ def _compact_summary_spans(
     if name == "Grep":
         matches = data.get("matches")
         if isinstance(matches, list):
-            file_count = len(
-                {
-                    item.get("path")
-                    for item in matches
-                    if isinstance(item, dict) and item.get("path")
-                }
-            )
-            if matches and file_count:
-                summary = f"{plural(len(matches), 'match', 'matches')} in {plural(file_count, 'file')}"
+            files = data.get("files")
+            if isinstance(files, list) and files and not matches:
+                summary = plural(len(files), "file")  # the files-only output mode
             else:
-                summary = plural(len(matches), "match", "matches")
+                file_count = len(
+                    {
+                        item.get("path")
+                        for item in matches
+                        if isinstance(item, dict) and item.get("path")
+                    }
+                )
+                summary = (
+                    f"{plural(len(matches), 'match', 'matches')} in {plural(file_count, 'file')}"
+                    if matches and file_count
+                    else plural(len(matches), "match", "matches")
+                )
             if data.get("truncated"):
                 summary += " · truncated"
             return [(summary, "detail")]
@@ -387,7 +393,7 @@ def render_tool_running(
     parts.append((" …", "detail"))
     head = styled_row(parts, style_for=style_for)
     detail = render_args_rows(
-        entry, skip_keys=frozenset({"content", "old_text", "new_text"}), style_for=style_for
+        entry, skip_keys=frozenset({"content", "old_string", "new_string"}), style_for=style_for
     )
     detail.append(tree_row("  ╰─ ", [("running…", "tool_running")], style_for=style_for))
     return [head], [head, *detail]
