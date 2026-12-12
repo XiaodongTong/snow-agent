@@ -64,7 +64,7 @@ def write_role(config: Path, name: str, **overrides: Any) -> Path:
 
 def install_adapter(monkeypatch, script):
     class Adapter:
-        def __init__(self, entry):
+        def __init__(self, entry, session_id=None):
             self.entry = entry
 
         async def stream(self, history, schemas, key, *, thinking=None):

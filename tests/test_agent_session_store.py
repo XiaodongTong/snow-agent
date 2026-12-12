@@ -421,7 +421,7 @@ def test_controller_skips_cancelled_turns_and_commits_finished_ones(
     from snow_agent.core.model_adapter import TextDelta as AdapterTextDelta
 
     class CancelAfterFirstChunk:
-        def __init__(self, entry):
+        def __init__(self, entry, session_id=None):
             self.entry = entry
 
         async def stream(self, history, tools, api_key, *, thinking=None):
@@ -430,7 +430,7 @@ def test_controller_skips_cancelled_turns_and_commits_finished_ones(
             yield AssistantDone({"role": "assistant", "content": "never"})
 
     class FinishImmediately:
-        def __init__(self, entry):
+        def __init__(self, entry, session_id=None):
             self.entry = entry
 
         async def stream(self, history, tools, api_key, *, thinking=None):

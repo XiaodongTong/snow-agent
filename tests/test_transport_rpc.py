@@ -62,7 +62,13 @@ def test_rpc_targets_submit_show_route_over_http(tmp_path: Path, monkeypatch, ca
     assert (TaskStore().task_dir(task_id) / "input.md").read_text(encoding="utf-8") == plan
 
 
-def test_rpc_cancel_list_and_error_routing(paired_rpc, tmp_path: Path) -> None:
+def test_rpc_cancel_list_and_error_routing(
+    paired_rpc, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A bound-but-unlistening port can leave SYNs unanswered (macOS drops
+    # them instead of answering RST); keep each retry attempt short so the
+    # unreachable-endpoint path stays fast on every platform.
+    monkeypatch.setattr(task_transport, "_RPC_TIMEOUT_S", 1.0)
     repo = make_repo(tmp_path / "repo")
     task_id = rpc_call(
         "submit", {"cwd": str(repo), "agent": "codex", "task_text": "queued plan"}

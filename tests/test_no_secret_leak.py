@@ -257,7 +257,7 @@ def test_agent_session_store_and_logs_carry_no_content_or_keys(
     key_marker = "SNOW-TEST-AGENT-KEY-MARKER"
 
     class ScriptedAdapter:
-        def __init__(self, entry):
+        def __init__(self, entry, session_id=None):
             self.entry = entry
 
         async def stream(self, history, tools, api_key, *, thinking=None):

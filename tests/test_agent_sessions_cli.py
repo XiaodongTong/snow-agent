@@ -56,7 +56,7 @@ class RecordingAdapter:
     instances: list[RecordingAdapter] = []
     counter: int = 0
 
-    def __init__(self, entry: Any) -> None:
+    def __init__(self, entry: Any, session_id: str | None = None) -> None:
         self.entry = entry
         self.histories: list[list[Any]] = []
         RecordingAdapter.instances.append(self)
@@ -233,7 +233,7 @@ def test_run_turn_failure_writes_no_session(
     from snow_agent.core.errors import SnowError
 
     class FailingAdapter:
-        def __init__(self, entry):
+        def __init__(self, entry, session_id=None):
             self.entry = entry
 
         async def stream(self, history, tools, api_key, *, thinking=None):

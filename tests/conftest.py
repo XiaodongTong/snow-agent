@@ -8,13 +8,43 @@ often it ran.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import stat
 import sys
+import time
 from pathlib import Path
 
 import pytest
+import textual._wait
+import textual.app
+
+
+# Textual paces simulated keystrokes and pilot.pause() with wait_for_idle,
+# which loops in 20ms windows until it samples one where the process was
+# nearly idle (textual/_wait.py). Textual's own ~17ms render loop keeps
+# waking the process, so most 20ms windows look busy and a single pilot key
+# can stretch to 60-90ms on a quiet machine and to its 1s cap on loaded
+# workers, making typing-heavy TUI tests the dominant wall-clock cost of the
+# suite. Sample finer (5ms windows, below the render-loop period) with the
+# same busy-vs-wall idle check, bounded at 60ms so layout follow-ups still
+# land. Ordering guarantees come from pilot._wait_for_screen, which waits
+# for all pending events after each batch.
+async def _keystroke_settle(min_sleep: float = 0, max_sleep: float = 1) -> None:
+    start = time.monotonic()
+    while True:
+        cpu_time = time.process_time()
+        await asyncio.sleep(0.005)
+        elapsed = time.monotonic() - start
+        if elapsed >= 0.06:
+            return
+        if elapsed > min_sleep and time.process_time() - cpu_time < 0.0005:
+            return
+
+
+textual._wait.wait_for_idle = _keystroke_settle
+textual.app.wait_for_idle = _keystroke_settle
 
 ARG_DUMP_DELIM_START = b"\x1e"
 ARG_DUMP_DELIM_END = b"\x1f"
