@@ -459,7 +459,9 @@ def test_live_activity_and_previews_stay_with_the_composer(tmp_path: Path) -> No
             await pilot.pause()
             assert page.region.bottom <= menu.region.y
             assert menu.region.bottom == composer.region.y
-            assert app.cursor_position == box.cursor_screen_offset
+            # The inline driver tracks the input cursor during render cycles,
+            # so the equality converges asynchronously.
+            await wait_until(lambda: app.cursor_position == box.cursor_screen_offset, pilot)
             await pilot.press("escape")
 
             run_tool.set()

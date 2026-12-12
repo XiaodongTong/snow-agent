@@ -527,7 +527,7 @@ def run_with_tools(
     """Run one ``agent run`` turn whose model issues ``calls``; results and tool names."""
     holder: dict[str, Any] = {}
 
-    def factory(entry: Any) -> ToolRoundAdapter:
+    def factory(entry: Any, *_args: Any) -> ToolRoundAdapter:
         holder["adapter"] = ToolRoundAdapter(calls)
         return holder["adapter"]
 

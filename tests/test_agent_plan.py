@@ -125,7 +125,7 @@ def install_adapter(monkeypatch: pytest.MonkeyPatch, script: Any) -> list[Any]:
     requests: list[Any] = []
 
     class Adapter:
-        def __init__(self, entry: ModelEntry) -> None:
+        def __init__(self, entry: ModelEntry, session_id: str | None = None) -> None:
             self.entry = entry
 
         async def stream(self, history: Any, schemas: Any, key: str, *, thinking: Any = None):
