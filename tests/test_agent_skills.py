@@ -593,7 +593,7 @@ def test_loop_delivers_a_promoted_skill_command_with_its_body(
     """A queued /{skill} item promoted to steer reaches the model with the
     body while the item keeps the typed command for display and recall."""
     write_skill(catalog_env["project"], "extra", "Extra project skill.")
-    fake = FakeAdapter([_final("working"), _final("done")])
+    fake = FakeAdapter([_final("done")])
     monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry, *_args: fake)
     tools = _toolset(catalog_env)
     invocation = tools.resolve_skill("/extra steer me")
@@ -607,8 +607,13 @@ def test_loop_delivers_a_promoted_skill_command_with_its_body(
     assert [event.texts for event in events if isinstance(event, SteerInjected)] == [
         ("/extra steer me",)
     ]
-    assert "Body of extra." not in fake.requests[0]["history"][-1]["parts"][0].text
-    assert "Body of extra." in fake.requests[1]["history"][-1]["parts"][0].text
+    # One injection point: a steer pending when a request is due joins it at
+    # the loop top (the rule that also resumes a quota-paused request), so
+    # the promoted skill body rides the turn's first request as-is.
+    assert len(fake.requests) == 1
+    merged = fake.requests[0]["history"][-1]["parts"][0].text
+    assert merged == promoted.task_text
+    assert "Body of extra." in merged
 
 
 # ---- agent run -----------------------------------------------------------------------
