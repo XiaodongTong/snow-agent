@@ -109,7 +109,7 @@ def plan_script(entry: ModelEntry, history: Any, schemas: list[dict]) -> Any:
         return [ToolCall("p1", PLAN_TOOL, PLAN_ARGS)]
     assert paired["p1"]["data"]["decision"] == "execute"
     if "w1" not in paired:
-        return [ToolCall("w1", "Write", {"path": "out.txt", "content": "done\n"})]
+        return [ToolCall("w1", "Write", {"file_path": "out.txt", "content": "done\n"})]
     return "implemented"
 
 
@@ -455,7 +455,8 @@ def test_saving_the_plan_only_writes_the_plan_file(
         if "b1" not in paired:  # the note asks for the directory first
             return [ToolCall("b1", "Bash", {"command": "mkdir -p docs/plans"})]
         if "w1" not in paired:
-            return [ToolCall("w1", "Write", {"path": path, "content": PLAN_ARGS["plan"] + "\n"})]
+            args = {"file_path": path, "content": PLAN_ARGS["plan"] + "\n"}
+            return [ToolCall("w1", "Write", args)]
         return f"saved to {path}"
 
     install_adapter(monkeypatch, script)

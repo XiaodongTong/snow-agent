@@ -3,17 +3,19 @@
 Covers the six tool happy paths (Glob / Grep / Read / Write / Edit / Bash;
 Bash process behavior lives in ``test_agent_shell.py``), ordinary filesystem
 path semantics (absolute paths, ``..`` escapes, symlink following, traversal
-loop protection, special files), sensitive-file access (``.env`` /
-``.git/`` entries and key files behave like any other file), truncation caps
-on Glob / Grep / Read, literal and regex grep semantics, Write create-or-
-replace and Edit single-match replacement, the changed-files ledger,
-parameter validation and the workspace-root guard. The agent loop phases
-built on top of this module rely on the exact result envelopes and error
-codes pinned here.
+loop protection, special files), direct access to ``.env`` / ``.git/``
+entries and key files like any other file while file discovery skips hidden
+entries, truncation caps on Glob / Grep / Read, Grep regex and literal
+semantics and its output modes, Read paging, Write create-or-replace with
+parent creation, Edit unique and replace-all replacement, the changed-files
+ledger, parameter validation and the workspace-root guard. The agent loop
+phases built on top of this module rely on the exact result envelopes and
+error codes pinned here.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import stat as stat_module
@@ -23,6 +25,7 @@ from typing import Any
 import pytest
 
 from snow_agent.core import agent_edit, agent_tools
+from snow_agent.core.agent_loop import LoopLimits
 from snow_agent.core.agent_shell import (
     MAX_BASH_COMMAND_CHARS,
     MAX_BASH_TIMEOUT_SECONDS,
@@ -93,24 +96,36 @@ def test_schemas_shape(workspace: Path) -> None:
         assert params["type"] == "object"
         assert params["additionalProperties"] is False
         assert isinstance(params["required"], list)
-    grep_props = schemas[1]["parameters"]["properties"]
-    assert grep_props["regex"]["type"] == "boolean"
-    # the directory a pattern is relative to is optional on both search tools
-    assert list(schemas[0]["parameters"]["properties"]) == ["pattern", "path"]
+    glob_props = schemas[0]["parameters"]["properties"]
+    assert list(glob_props) == ["pattern", "path", "hidden"]
+    assert glob_props["hidden"]["type"] == "boolean"
     assert schemas[0]["parameters"]["required"] == ["pattern"]
-    assert list(grep_props) == ["query", "pattern", "path", "regex"]
-    assert schemas[1]["parameters"]["required"] == ["query", "pattern"]
+    # the directory a pattern is relative to is optional on both search tools
+    grep_props = schemas[1]["parameters"]["properties"]
+    assert list(grep_props) == [
+        "pattern",
+        "path",
+        "glob",
+        "ignore_case",
+        "output_mode",
+        "literal",
+    ]
+    assert grep_props["output_mode"]["enum"] == ["content", "files_with_matches"]
+    assert schemas[1]["parameters"]["required"] == ["pattern"]
     read_props = schemas[2]["parameters"]["properties"]
-    assert read_props["start_line"]["minimum"] == 1
-    assert read_props["line_count"]["maximum"] == MAX_READ_LINES
-    assert schemas[2]["parameters"]["required"] == ["path"]
+    assert list(read_props) == ["file_path", "offset", "limit"]
+    assert read_props["offset"]["minimum"] == 1
+    assert read_props["limit"]["maximum"] == MAX_READ_LINES
+    assert schemas[2]["parameters"]["required"] == ["file_path"]
     write_props = schemas[3]["parameters"]["properties"]
     assert write_props["content"]["maxLength"] == MAX_WRITE_BYTES
     edit_props = schemas[4]["parameters"]["properties"]
-    assert edit_props["old_text"]["minLength"] == 1
-    assert edit_props["new_text"]["minLength"] == 0
-    assert schemas[4]["parameters"]["required"] == ["path", "old_text", "new_text"]
+    assert list(edit_props) == ["file_path", "old_string", "new_string", "replace_all"]
+    assert edit_props["old_string"]["minLength"] == 1
+    assert edit_props["new_string"]["minLength"] == 0
+    assert schemas[4]["parameters"]["required"] == ["file_path", "old_string", "new_string"]
     bash_props = schemas[5]["parameters"]["properties"]
+    assert list(bash_props) == ["command", "workdir", "timeout", "background"]
     assert bash_props["timeout"]["minimum"] == MIN_BASH_TIMEOUT_SECONDS
     assert bash_props["timeout"]["maximum"] == MAX_BASH_TIMEOUT_SECONDS
     assert bash_props["command"]["maxLength"] == MAX_BASH_COMMAND_CHARS
@@ -161,10 +176,59 @@ def test_glob_path_scopes_the_search(workspace: Path) -> None:
     data = ok(tools.execute("Glob", {"pattern": "*.txt", "path": str(workspace.parent)}))
     assert [os.path.basename(path) for path in data["paths"]] == ["outside.txt"]
     assert all(os.path.isabs(path) for path in data["paths"])
-    # a missing directory matches nothing; null bytes are still rejected
-    data = ok(tools.execute("Glob", {"pattern": "**/*.md", "path": "missing"}))
-    assert data["paths"] == []
+    # a directory the pattern names that is missing matches nothing, and the
+    # result says why instead of looking merely empty
+    data = ok(tools.execute("Glob", {"pattern": "missing/**/*.md"}))
+    assert data == {
+        "paths": [],
+        "truncated": False,
+        "note": "Directory 'missing' does not exist.",
+    }
+    data = ok(tools.execute("Glob", {"pattern": "notes/a.md/*.md"}))
+    assert data["note"] == "'notes/a.md' is not a directory."
+    # a missing ``path`` is an error: the call asked for that directory
+    err(tools.execute("Glob", {"pattern": "**/*.md", "path": "missing"}), "not_found")
+    err(tools.execute("Glob", {"pattern": "**/*.md", "path": "notes/a.md"}), "not_a_directory")
     err(tools.execute("Glob", {"pattern": "*.md", "path": "a\x00b"}), "invalid_params")
+
+
+def test_glob_brace_and_character_class(workspace: Path) -> None:
+    tools = make_tools(workspace)
+    data = ok(tools.execute("Glob", {"pattern": "notes/*.{md,txt}"}))
+    assert data["paths"] == ["notes/a.md", "notes/b.md"]
+    data = ok(tools.execute("Glob", {"pattern": "notes/[ab].md"}))
+    assert data["paths"] == ["notes/a.md", "notes/b.md"]
+    data = ok(tools.execute("Glob", {"pattern": "notes/[!a].md"}))
+    assert data["paths"] == ["notes/b.md"]
+
+
+def test_glob_pattern_names_a_hidden_entry(workspace: Path) -> None:
+    """A pattern that names a dot entry lists dot entries; ``.git`` stays out."""
+    (workspace / ".config").mkdir()
+    (workspace / ".config" / "app.ini").write_text("[a]\n", encoding="utf-8")
+    (workspace / ".gitignore").write_text("notes/b.md\n", encoding="utf-8")
+    tools = make_tools(workspace)
+    data = ok(tools.execute("Glob", {"pattern": ".env"}))
+    assert data["paths"] == [".env"]
+    data = ok(tools.execute("Glob", {"pattern": ".config/*.ini"}))
+    assert data["paths"] == [".config/app.ini"]
+    data = ok(tools.execute("Glob", {"pattern": "**/.gitignore"}))
+    assert data["paths"] == [".gitignore"]
+    data = ok(tools.execute("Glob", {"pattern": ".git/*"}))
+    assert data["paths"] == []
+
+
+def test_glob_respects_gitignore(workspace: Path) -> None:
+    (workspace / ".gitignore").write_text("*.log\nbuild/\n!keep.log\n", encoding="utf-8")
+    (workspace / "notes" / "trace.log").write_text("x\n", encoding="utf-8")
+    (workspace / "build").mkdir()
+    (workspace / "build" / "out.txt").write_text("x\n", encoding="utf-8")
+    (workspace / "keep.log").write_text("x\n", encoding="utf-8")
+    tools = make_tools(workspace)
+    data = ok(tools.execute("Glob", {"pattern": "**/*"}))
+    assert "notes/trace.log" not in data["paths"]
+    assert "build/out.txt" not in data["paths"]
+    assert "keep.log" in data["paths"]
 
 
 def test_glob_pattern_keeps_ordinary_path_semantics_under_a_path(workspace: Path) -> None:
@@ -185,7 +249,7 @@ def test_glob_pattern_keeps_ordinary_path_semantics_under_a_path(workspace: Path
 
 def test_grep_happy_path(workspace: Path) -> None:
     tools = make_tools(workspace)
-    data = ok(tools.execute("Grep", {"query": "delay", "pattern": "**/*.md"}))
+    data = ok(tools.execute("Grep", {"pattern": "delay", "glob": "**/*.md"}))
     assert data["truncated"] is False
     assert data["matches"] == [
         {"path": "notes/a.md", "line": 2, "text": "delay api gateway to friday"},
@@ -194,88 +258,131 @@ def test_grep_happy_path(workspace: Path) -> None:
 
 
 def test_grep_single_file_direct_mode(workspace: Path) -> None:
+    """``path`` naming a file searches that file alone."""
     tools = make_tools(workspace)
-    data = ok(tools.execute("Grep", {"query": "delay", "pattern": "notes/a.md"}))
+    data = ok(tools.execute("Grep", {"pattern": "delay", "path": "notes/a.md"}))
     assert data["matches"] == [
         {"path": "notes/a.md", "line": 2, "text": "delay api gateway to friday"}
     ]
-    data = ok(tools.execute("Grep", {"query": "absent", "pattern": "notes/a.md"}))
+    assert data["files"] == []
+    data = ok(tools.execute("Grep", {"pattern": "absent", "path": "notes/a.md"}))
     assert data["matches"] == []
+
+
+def test_grep_options(workspace: Path) -> None:
+    """Case, output mode and a file filter that matches at any depth."""
+    (workspace / "notes" / "c.txt").write_text("Delay again\n", encoding="utf-8")
+    tools = make_tools(workspace)
+    data = ok(tools.execute("Grep", {"pattern": "delay"}))
+    assert [match["path"] for match in data["matches"]] == [
+        "notes/a.md",
+        "notes/b.md",
+        "unrelated.txt",
+    ]
+    data = ok(tools.execute("Grep", {"pattern": "DELAY", "ignore_case": True}))
+    assert len(data["matches"]) == 4
+    # a filter without a slash applies at any depth
+    data = ok(tools.execute("Grep", {"pattern": "delay", "glob": "*.md"}))
+    assert [match["path"] for match in data["matches"]] == ["notes/a.md", "notes/b.md"]
+    data = ok(tools.execute("Grep", {"pattern": "delay", "glob": "notes/*"}))
+    assert [match["path"] for match in data["matches"]] == ["notes/a.md", "notes/b.md"]
+    # the files-only mode returns paths without line numbers
+    data = ok(tools.execute("Grep", {"pattern": "delay", "output_mode": "files_with_matches"}))
+    assert data["files"] == ["notes/a.md", "notes/b.md", "unrelated.txt"]
+    assert data["matches"] == []
+    assert data["truncated"] is False
+
+
+def test_grep_skips_ignored_and_hidden_git_entries(workspace: Path) -> None:
+    (workspace / "notes" / "ignored.md").write_text("delay ignored\n", encoding="utf-8")
+    (workspace / ".gitignore").write_text("ignored.md\n", encoding="utf-8")
+    (workspace / ".git" / "hidden.md").write_text("delay hidden\n", encoding="utf-8")
+    tools = make_tools(workspace)
+    data = ok(tools.execute("Grep", {"pattern": "delay"}))
+    assert "notes/ignored.md" not in [match["path"] for match in data["matches"]]
+    # hidden files are searched when they are not inside .git
+    data = ok(tools.execute("Grep", {"pattern": "SECRET", "glob": "**/*"}))
+    assert {match["path"] for match in data["matches"]} == {".env", "secrets.env"}
+    assert ok(tools.execute("Grep", {"pattern": "delay", "path": ".git"}))["matches"] == []
 
 
 def test_grep_path_scopes_the_search(workspace: Path) -> None:
-    """``path`` is where ``pattern`` starts, for a glob and for one exact file."""
+    """``path`` is where the search starts, for a directory and for one file."""
     tools = make_tools(workspace)
-    data = ok(tools.execute("Grep", {"query": "delay", "pattern": "**/*.md", "path": "notes"}))
+    data = ok(tools.execute("Grep", {"pattern": "delay", "glob": "**/*.md", "path": "notes"}))
     assert [match["path"] for match in data["matches"]] == ["notes/a.md", "notes/b.md"]
-    data = ok(tools.execute("Grep", {"query": "nothing", "pattern": "**/*", "path": "notes"}))
+    data = ok(tools.execute("Grep", {"pattern": "nothing", "glob": "**/*", "path": "notes"}))
     assert data["matches"] == []
-    data = ok(tools.execute("Grep", {"query": "delay", "pattern": "a.md", "path": "notes"}))
+    data = ok(tools.execute("Grep", {"pattern": "delay", "glob": "a.md", "path": "notes"}))
     assert data["matches"] == [
         {"path": "notes/a.md", "line": 2, "text": "delay api gateway to friday"}
     ]
+    data = ok(tools.execute("Grep", {"pattern": "delay", "path": "notes/a.md", "glob": "*.md"}))
+    assert [match["path"] for match in data["matches"]] == ["notes/a.md"]
     err(
-        tools.execute("Grep", {"query": "delay", "pattern": "a.md", "path": "missing"}),
+        tools.execute("Grep", {"pattern": "delay", "glob": "a.md", "path": "missing"}),
         "not_found",
     )
+    message = err(
+        tools.execute("Grep", {"pattern": "delay", "glob": "a.md", "path": "notes/a.md/x"}),
+        "not_a_directory",
+    )
+    assert "notes/a.md" in message
     err(
-        tools.execute("Grep", {"query": "delay", "pattern": "a.md", "path": "a\x00b"}),
+        tools.execute("Grep", {"pattern": "delay", "glob": "a.md", "path": "a\x00b"}),
         "invalid_params",
     )
 
 
-def test_grep_literal_not_regex(workspace: Path) -> None:
+def test_grep_regex_by_default_and_literal_on_request(workspace: Path) -> None:
     (workspace / "regex.md").write_text(
         "has a.*b literally\nhas axxxb too\nplain\n", encoding="utf-8"
     )
     tools = make_tools(workspace)
-    data = ok(tools.execute("Grep", {"query": "a.*b", "pattern": "regex.md"}))
+    data = ok(tools.execute("Grep", {"pattern": "a.*b", "path": "regex.md"}))
+    assert [m["line"] for m in data["matches"]] == [1, 2]
+    data = ok(tools.execute("Grep", {"pattern": "a.*b", "path": "regex.md", "literal": True}))
     assert [m["line"] for m in data["matches"]] == [1]
-    data = ok(tools.execute("Grep", {"query": "a.*b", "pattern": "regex.md", "regex": False}))
-    assert [m["line"] for m in data["matches"]] == [1]
-    data = ok(tools.execute("Grep", {"query": "func(", "pattern": "regex.md"}))
-    assert data["matches"] == []
 
 
 def test_grep_regex_mode_matches_per_line(workspace: Path) -> None:
     tools = make_tools(workspace)
-    data = ok(
-        tools.execute("Grep", {"query": r"d\w+ay \w+", "pattern": "**/*.md", "regex": True})
-    )
+    data = ok(tools.execute("Grep", {"pattern": r"d\w+ay \w+", "glob": "**/*.md"}))
     assert [(m["path"], m["line"]) for m in data["matches"]] == [
         ("notes/a.md", 2),
         ("notes/b.md", 1),
     ]
-    data = ok(tools.execute("Grep", {"query": "^first", "pattern": "notes/a.md", "regex": True}))
+    data = ok(tools.execute("Grep", {"pattern": "^first", "path": "notes/a.md"}))
     assert [m["line"] for m in data["matches"]] == [1]
-    data = ok(tools.execute("Grep", {"query": r"x{2,}", "pattern": "**/*.md", "regex": True}))
+    data = ok(tools.execute("Grep", {"pattern": r"x{2,}", "glob": "**/*.md"}))
     assert data["matches"] == []
 
 
 def test_grep_invalid_regex_fails_explicitly(workspace: Path) -> None:
+    """Text that is not a valid expression fails with the way out named."""
     tools = make_tools(workspace)
-    message = err(
-        tools.execute("Grep", {"query": "delay(", "pattern": "**/*.md", "regex": True}),
-        "invalid_regex",
-    )
+    message = err(tools.execute("Grep", {"pattern": "delay(", "glob": "**/*.md"}), "invalid_regex")
     assert "delay(" in message
-    message = err(
-        tools.execute("Grep", {"query": "[unclosed", "pattern": "notes/a.md", "regex": True}),
-        "invalid_regex",
-    )
+    message = err(tools.execute(
+                            "Grep",
+                            {
+                                "pattern": "[unclosed",
+                                "path": "notes/a.md",
+                            }), "invalid_regex")
     assert "literal" in message
     # literal mode accepts the same text unchanged
-    data = ok(tools.execute("Grep", {"query": "delay(", "pattern": "**/*.md"}))
+    data = ok(tools.execute("Grep", {"pattern": "delay(", "glob": "**/*.md", "literal": True}))
     assert data["matches"] == []
 
 
 def test_grep_skips_non_utf8_files(workspace: Path) -> None:
     (workspace / "blob.bin").write_bytes(b"\xff\xfe\x00 delay nowhere \x89png")
     tools = make_tools(workspace)
-    data = ok(tools.execute("Grep", {"query": "delay", "pattern": "**/*"}))
+    data = ok(tools.execute("Grep", {"pattern": "delay", "glob": "**/*"}))
     assert all(match["path"] != "blob.bin" for match in data["matches"])
-    message = err(tools.execute("Grep", {"query": "delay", "pattern": "blob.bin"}), "not_utf8")
-    assert message
+    # a file named outright that is not text is an error, not a silent skip
+    message = err(tools.execute("Grep", {"pattern": "delay", "path": "blob.bin"}), "not_utf8")
+    assert "blob.bin" in message
 
 
 # ---- Read happy paths --------------------------------------------------------------
@@ -283,7 +390,7 @@ def test_grep_skips_non_utf8_files(workspace: Path) -> None:
 
 def test_read_happy_path_and_defaults(workspace: Path) -> None:
     tools = make_tools(workspace)
-    data = ok(tools.execute("Read", {"path": "notes/a.md"}))
+    data = ok(tools.execute("Read", {"file_path": "notes/a.md"}))
     assert data == {
         "path": "notes/a.md",
         "start_line": 1,
@@ -293,43 +400,67 @@ def test_read_happy_path_and_defaults(workspace: Path) -> None:
             {"line": 3, "text": "third"},
         ],
         "truncated": False,
+        "total_lines": 3,
     }
     windowed = ok(
-        tools.execute("Read", {"path": "notes/a.md", "start_line": 2, "line_count": 1})
+        tools.execute("Read", {"file_path": "notes/a.md", "offset": 2, "limit": 1})
     )
     assert windowed["lines"] == [{"line": 2, "text": "delay api gateway to friday"}]
     assert windowed["start_line"] == 2
     assert windowed["truncated"] is True
-    assert "note" in windowed
+    assert windowed["next"] == 3
+    assert windowed["note"] == "File continues beyond the returned window."
 
 
 def test_read_window_at_eof_is_not_truncated(workspace: Path) -> None:
     tools = make_tools(workspace)
-    data = ok(tools.execute("Read", {"path": "notes/a.md", "start_line": 3, "line_count": 5}))
+    data = ok(tools.execute("Read", {"file_path": "notes/a.md", "offset": 3, "limit": 5}))
     assert data["lines"] == [{"line": 3, "text": "third"}]
     assert data["truncated"] is False
-    exact = ok(tools.execute("Read", {"path": "notes/a.md", "line_count": 3}))
+    exact = ok(tools.execute("Read", {"file_path": "notes/a.md", "limit": 3}))
     assert len(exact["lines"]) == 3
     assert exact["truncated"] is False
 
 
 def test_read_start_line_beyond_eof(workspace: Path) -> None:
+    """An offset past the end is an empty page that says how long the file is."""
     tools = make_tools(workspace)
-    data = ok(tools.execute("Read", {"path": "notes/a.md", "start_line": 100}))
+    data = ok(tools.execute("Read", {"file_path": "notes/a.md", "offset": 100}))
     assert data["lines"] == []
     assert data["truncated"] is False
+    assert data["note"] == "Offset 100 is past the end of the file (3 lines)."
 
 
 def test_read_rejects_directory_and_non_utf8(workspace: Path) -> None:
     tools = make_tools(workspace)
-    err(tools.execute("Read", {"path": "notes"}), "not_regular_file")
+    message = err(tools.execute("Read", {"file_path": "notes"}), "not_regular_file")
+    assert "directory" in message and "Glob" in message
     (workspace / "latin.txt").write_bytes(b"caf\xe9 latin-1\n")
-    err(tools.execute("Read", {"path": "latin.txt"}), "not_utf8")
+    err(tools.execute("Read", {"file_path": "latin.txt"}), "not_utf8")
+
+
+def test_missing_file_names_similar_ones(workspace: Path) -> None:
+    """The not-found error offers the closest existing names."""
+    tools = make_tools(workspace)
+    message = err(tools.execute("Read", {"file_path": "unrelated.md"}), "not_found")
+    assert message == "File not found: 'unrelated.md'. Did you mean: unrelated.txt?"
+    # the same name in another letter case counts first (a case-sensitive
+    # filesystem resolves such a Read, so the lookup is checked directly)
+    assert tools._similar_names(workspace / "notes" / "A.MD") == ["notes/a.md"]
+    message = err(
+        tools.execute("Edit", {"file_path": "notes/b.xmd", "old_string": "a", "new_string": "b"}),
+        "not_found",
+    )
+    assert message == (
+        "File not found: 'notes/b.xmd'. Did you mean: notes/b.md, notes/a.md?"
+    )
+    message = err(tools.execute("Read", {"file_path": "zzz/qqq/zzz.txt"}), "not_found")
+    assert message == "File not found: 'zzz/qqq/zzz.txt'."
 
 
 def test_read_path_normalization_keeps_target_inside(workspace: Path) -> None:
     tools = make_tools(workspace)
-    data = ok(tools.execute("Read", {"path": "notes/../notes/a.md"}))
+    data = ok(tools.execute("Read", {"file_path": "notes/../notes/a.md"}))
     assert data["path"] == "notes/a.md"
     assert data["lines"][0]["text"] == "first line"
 
@@ -339,19 +470,19 @@ def test_read_path_normalization_keeps_target_inside(workspace: Path) -> None:
 
 def test_write_create_and_overwrite_changes(workspace: Path) -> None:
     tools = make_tools(workspace)
-    data = ok(tools.execute("Write", {"path": "notes/summary.md", "content": "hello\n"}))
+    data = ok(tools.execute("Write", {"file_path": "notes/summary.md", "content": "hello\n"}))
     assert data == {"path": "notes/summary.md", "bytes": 6, "change": "created"}
     assert (workspace / "notes" / "summary.md").read_text(encoding="utf-8") == "hello\n"
-    data = ok(tools.execute("Write", {"path": "notes/a.md", "content": "replaced\n"}))
+    data = ok(tools.execute("Write", {"file_path": "notes/a.md", "content": "replaced\n"}))
     assert data == {"path": "notes/a.md", "bytes": 9, "change": "modified"}
     assert (workspace / "notes" / "a.md").read_text(encoding="utf-8") == "replaced\n"
     # created-then-modified stays created; first-change order is kept
-    ok(tools.execute("Write", {"path": "notes/summary.md", "content": "again\n"}))
+    ok(tools.execute("Write", {"file_path": "notes/summary.md", "content": "again\n"}))
     assert tools.changed_files() == (
         FileChange("notes/summary.md", "created"),
         FileChange("notes/a.md", "modified"),
     )
-    data = ok(tools.execute("Write", {"path": "out_new.md", "content": ""}))
+    data = ok(tools.execute("Write", {"file_path": "out_new.md", "content": ""}))
     assert data["bytes"] == 0 and data["change"] == "created"
     assert tools.changed_files()[-1] == FileChange("out_new.md", "created")
 
@@ -360,23 +491,48 @@ def test_write_overwrite_preserves_permissions(workspace: Path) -> None:
     target = workspace / "notes" / "a.md"
     target.chmod(0o640)
     tools = make_tools(workspace)
-    data = ok(tools.execute("Write", {"path": "notes/a.md", "content": "new text\n"}))
+    data = ok(tools.execute("Write", {"file_path": "notes/a.md", "content": "new text\n"}))
     assert data["change"] == "modified"
     assert stat_module.S_IMODE(target.stat().st_mode) == 0o640
 
 
 def test_write_rejects_directory_target(workspace: Path) -> None:
     tools = make_tools(workspace)
-    message = err(tools.execute("Write", {"path": "notes", "content": "x"}), "not_regular_file")
+    message = err(tools.execute(
+                            "Write",
+                            {
+                                "file_path": "notes",
+                                "content": "x",
+                            }), "not_regular_file")
     assert "regular file" in message
     assert tools.changed_files() == ()
 
 
-def test_write_missing_parent(workspace: Path) -> None:
+def test_write_creates_missing_parents(workspace: Path) -> None:
     tools = make_tools(workspace)
-    err(tools.execute("Write", {"path": "missing/new.md", "content": "x"}), "not_found")
-    err(tools.execute("Write", {"path": "notes/a.md/child.md", "content": "x"}), "not_a_directory")
-    assert tools.changed_files() == ()
+    data = ok(tools.execute("Write", {"file_path": "missing/deep/new.md", "content": "x"}))
+    assert data == {
+        "path": "missing/deep/new.md",
+        "bytes": 1,
+        "change": "created",
+        "parent_created": True,
+    }
+    assert (workspace / "missing" / "deep" / "new.md").read_text(encoding="utf-8") == "x"
+    assert tools.changed_files() == (FileChange("missing/deep/new.md", "created"),)
+    # an existing parent adds nothing to the result
+    data = ok(tools.execute("Write", {"file_path": "missing/deep/next.md", "content": "x"}))
+    assert "parent_created" not in data
+    # a file in the way of a parent component is still an error
+    err(tools.execute(
+                  "Write",
+                  {
+                      "file_path": "notes/a.md/child.md",
+                      "content": "x",
+                  }), "not_a_directory")
+    err(
+        tools.execute("Write", {"file_path": "missing/deep/new.md/child.md", "content": "x"}),
+        "not_a_directory",
+    )
 
 
 def test_write_content_too_large_leaves_nothing(workspace: Path) -> None:
@@ -384,7 +540,7 @@ def test_write_content_too_large_leaves_nothing(workspace: Path) -> None:
     before = sorted(p.name for p in (workspace / "notes").iterdir())
     oversized = "雪" * 90_000  # 90k chars pass the schema, 270k bytes do not
     err(
-        tools.execute("Write", {"path": "notes/big.md", "content": oversized}),
+        tools.execute("Write", {"file_path": "notes/big.md", "content": oversized}),
         "content_too_large",
     )
     assert not (workspace / "notes" / "big.md").exists()
@@ -394,7 +550,12 @@ def test_write_content_too_large_leaves_nothing(workspace: Path) -> None:
 
 def test_write_boundary_size_ok(workspace: Path) -> None:
     tools = make_tools(workspace)
-    data = ok(tools.execute("Write", {"path": "boundary.md", "content": "x" * MAX_WRITE_BYTES}))
+    data = ok(tools.execute(
+                        "Write",
+                        {
+                            "file_path": "boundary.md",
+                            "content": "x" * MAX_WRITE_BYTES,
+                        }))
     assert data["bytes"] == MAX_WRITE_BYTES
 
 
@@ -404,7 +565,7 @@ def test_write_failure_cleans_temp_file(workspace: Path, monkeypatch: pytest.Mon
 
     monkeypatch.setattr(os, "replace", fail_replace)
     tools = make_tools(workspace)
-    err(tools.execute("Write", {"path": "notes/broken.md", "content": "data"}), "io_error")
+    err(tools.execute("Write", {"file_path": "notes/broken.md", "content": "data"}), "io_error")
     assert not (workspace / "notes" / "broken.md").exists()
     assert not list((workspace / "notes").glob(".snow-write-*"))
     assert tools.changed_files() == ()
@@ -419,9 +580,9 @@ def test_edit_replaces_unique_match(workspace: Path) -> None:
         tools.execute(
             "Edit",
             {
-                "path": "notes/a.md",
-                "old_text": "delay api gateway to friday",
-                "new_text": "delay api gateway to thursday\nextra",
+                "file_path": "notes/a.md",
+                "old_string": "delay api gateway to friday",
+                "new_string": "delay api gateway to thursday\nextra",
             },
         )
     )
@@ -430,6 +591,7 @@ def test_edit_replaces_unique_match(workspace: Path) -> None:
         "path": "notes/a.md",
         "bytes": len(expected.encode("utf-8")),
         "change": "modified",
+        "replacements": 1,
     }
     assert (workspace / "notes" / "a.md").read_text(encoding="utf-8") == expected
     assert tools.changed_files() == (FileChange("notes/a.md", "modified"),)
@@ -441,9 +603,9 @@ def test_edit_delete_with_empty_new_text(workspace: Path) -> None:
         tools.execute(
             "Edit",
             {
-                "path": "notes/b.md",
-                "old_text": "delay docs review to monday\n",
-                "new_text": "",
+                "file_path": "notes/b.md",
+                "old_string": "delay docs review to monday\n",
+                "new_string": "",
             },
         )
     )
@@ -455,9 +617,14 @@ def test_edit_zero_matches_leaves_file_untouched(workspace: Path) -> None:
     raw = (workspace / "notes" / "a.md").read_bytes()
     message = err(
         tools.execute(
-            "Edit", {"path": "notes/a.md", "old_text": "gateway to tuesday", "new_text": "x"}
+            "Edit",
+            {
+                "file_path": "notes/a.md",
+                "old_string": "gateway to tuesday",
+                "new_string": "x",
+            },
         ),
-        "old_text_not_found",
+        "old_string_not_found",
     )
     assert "0 matches" in message
     assert (workspace / "notes" / "a.md").read_bytes() == raw
@@ -469,11 +636,46 @@ def test_edit_multiple_matches_rejected(workspace: Path) -> None:
     tools = make_tools(workspace)
     raw = (workspace / "dup.txt").read_bytes()
     message = err(
-        tools.execute("Edit", {"path": "dup.txt", "old_text": "same", "new_text": "other"}),
-        "old_text_not_unique",
+        tools.execute(
+                  "Edit",
+                  {
+                      "file_path": "dup.txt",
+                      "old_string": "same",
+                      "new_string": "other",
+                  }),
+        "old_string_not_unique",
     )
     assert "2 times" in message
+    assert "replace_all" in message
     assert (workspace / "dup.txt").read_bytes() == raw
+    assert tools.changed_files() == ()
+    # replace_all rewrites every occurrence and says how many
+    data = ok(
+        tools.execute(
+            "Edit",
+            {
+                "file_path": "dup.txt",
+                "old_string": "same",
+                "new_string": "other",
+                "replace_all": True,
+            },
+        )
+    )
+    assert data["replacements"] == 2
+    assert (workspace / "dup.txt").read_text(encoding="utf-8") == "other\nmiddle\nother\n"
+
+
+def test_edit_identical_strings_change_nothing(workspace: Path) -> None:
+    tools = make_tools(workspace)
+    raw = (workspace / "notes" / "a.md").read_bytes()
+    message = err(
+        tools.execute(
+            "Edit", {"file_path": "notes/a.md", "old_string": "third", "new_string": "third"}
+        ),
+        "no_change",
+    )
+    assert "identical" in message
+    assert (workspace / "notes" / "a.md").read_bytes() == raw
     assert tools.changed_files() == ()
 
 
@@ -483,9 +685,9 @@ def test_edit_zero_match_on_crlf_file_explains_line_endings(workspace: Path) -> 
     tools = make_tools(workspace)
     message = err(
         tools.execute(
-            "Edit", {"path": "crlf.txt", "old_text": "alpha\nbeta", "new_text": "x"}
+            "Edit", {"file_path": "crlf.txt", "old_string": "alpha\nbeta", "new_string": "x"}
         ),
-        "old_text_not_found",
+        "old_string_not_found",
     )
     assert "CRLF" in message
     assert (workspace / "crlf.txt").read_bytes() == b"alpha\r\nbeta\r\n"
@@ -494,9 +696,9 @@ def test_edit_zero_match_on_crlf_file_explains_line_endings(workspace: Path) -> 
     message = err(
         tools.execute(
             "Edit",
-            {"path": "notes/a.md", "old_text": "gateway to tuesday", "new_text": "x"},
+            {"file_path": "notes/a.md", "old_string": "gateway to tuesday", "new_string": "x"},
         ),
-        "old_text_not_found",
+        "old_string_not_found",
     )
     assert "CRLF" not in message
 
@@ -507,7 +709,7 @@ def test_edit_preserves_permissions(workspace: Path) -> None:
     tools = make_tools(workspace)
     ok(
         tools.execute(
-            "Edit", {"path": "notes/b.md", "old_text": "monday", "new_text": "tuesday"}
+            "Edit", {"file_path": "notes/b.md", "old_string": "monday", "new_string": "tuesday"}
         )
     )
     assert stat_module.S_IMODE(target.stat().st_mode) == 0o604
@@ -518,21 +720,27 @@ def test_edit_rejects_directory_non_utf8_and_oversized(
 ) -> None:
     tools = make_tools(workspace)
     err(
-        tools.execute("Edit", {"path": "notes", "old_text": "a", "new_text": "b"}),
+        tools.execute("Edit", {"file_path": "notes", "old_string": "a", "new_string": "b"}),
         "not_regular_file",
     )
     (workspace / "latin.txt").write_bytes(b"caf\xe9 latin-1\n")
     err(
-        tools.execute("Edit", {"path": "latin.txt", "old_text": "a", "new_text": "b"}),
+        tools.execute("Edit", {"file_path": "latin.txt", "old_string": "a", "new_string": "b"}),
         "not_utf8",
     )
     monkeypatch.setattr(agent_edit, "MAX_EDIT_FILE_BYTES", 4)
     err(
-        tools.execute("Edit", {"path": "notes/a.md", "old_text": "first", "new_text": "x"}),
+        tools.execute(
+                  "Edit",
+                  {
+                      "file_path": "notes/a.md",
+                      "old_string": "first",
+                      "new_string": "x",
+                  }),
         "content_too_large",
     )
     err(
-        tools.execute("Edit", {"path": "absent.md", "old_text": "a", "new_text": "b"}),
+        tools.execute("Edit", {"file_path": "absent.md", "old_string": "a", "new_string": "b"}),
         "not_found",
     )
     assert tools.changed_files() == ()
@@ -541,12 +749,17 @@ def test_edit_rejects_directory_non_utf8_and_oversized(
 def test_write_and_edit_follow_in_workspace_symlink(workspace: Path) -> None:
     os.symlink(workspace / "notes" / "a.md", workspace / "inlink.md")
     tools = make_tools(workspace)
-    data = ok(tools.execute("Write", {"path": "inlink.md", "content": "via link\n"}))
+    data = ok(tools.execute("Write", {"file_path": "inlink.md", "content": "via link\n"}))
     assert data["change"] == "modified"
     assert (workspace / "notes" / "a.md").read_text(encoding="utf-8") == "via link\n"
     ok(
         tools.execute(
-            "Edit", {"path": "inlink.md", "old_text": "via link", "new_text": "edited link"}
+            "Edit",
+            {
+                "file_path": "inlink.md",
+                "old_string": "via link",
+                "new_string": "edited link",
+            },
         )
     )
     assert (workspace / "notes" / "a.md").read_text(encoding="utf-8") == "edited link\n"
@@ -556,17 +769,27 @@ def test_write_and_edit_follow_in_workspace_symlink(workspace: Path) -> None:
 
 
 def test_absolute_paths_work_across_tools(workspace: Path, tmp_path: Path) -> None:
-    outside = tmp_path / "outside.txt"
+    outside_dir = tmp_path / "outside-dir"
+    outside_dir.mkdir()
+    outside = outside_dir / "outside.txt"
     outside.write_text("delay outside\n", encoding="utf-8")
     tools = make_tools(workspace)
-    data = ok(tools.execute("Read", {"path": str(outside)}))
+    data = ok(tools.execute("Read", {"file_path": str(outside)}))
     assert data["path"] == str(outside)
     assert data["lines"][0]["text"] == "delay outside"
-    data = ok(tools.execute("Grep", {"query": "delay", "pattern": str(outside)}))
+    data = ok(tools.execute("Grep", {"pattern": "delay", "path": str(outside)}))
     assert [match["path"] for match in data["matches"]] == [str(outside)]
-    data = ok(tools.execute("Write", {"path": str(tmp_path / "made.md"), "content": "x\n"}))
+    data = ok(tools.execute("Grep", {"pattern": "delay", "path": str(outside_dir)}))
+    assert [match["path"] for match in data["matches"]] == [str(outside)]
+    data = ok(tools.execute("Write", {"file_path": str(tmp_path / "made.md"), "content": "x\n"}))
     assert data["path"] == str(tmp_path / "made.md")
-    ok(tools.execute("Edit", {"path": str(outside), "old_text": "outside", "new_text": "world"}))
+    ok(tools.execute(
+                 "Edit",
+                 {
+                     "file_path": str(outside),
+                     "old_string": "outside",
+                     "new_string": "world",
+                 }))
     assert outside.read_text(encoding="utf-8") == "delay world\n"
 
 
@@ -575,17 +798,17 @@ def test_parent_escape_paths_reach_outside_files(workspace: Path, path: str) -> 
     outside = workspace.parent / "outside.md"
     outside.write_text("do read now\n", encoding="utf-8")
     tools = make_tools(workspace)
-    data = ok(tools.execute("Read", {"path": path}))
+    data = ok(tools.execute("Read", {"file_path": path}))
     assert data["path"] == str(outside)
     assert data["lines"][0]["text"] == "do read now"
-    data = ok(tools.execute("Write", {"path": path, "content": "out\n"}))
+    data = ok(tools.execute("Write", {"file_path": path, "content": "out\n"}))
     assert data["path"] == str(outside)
     assert outside.read_text(encoding="utf-8") == "out\n"
 
 
 def test_parent_escape_landing_back_inside_stays_relative(workspace: Path) -> None:
     tools = make_tools(workspace)
-    data = ok(tools.execute("Read", {"path": f"notes/../../{workspace.name}/notes/a.md"}))
+    data = ok(tools.execute("Read", {"file_path": f"notes/../../{workspace.name}/notes/a.md"}))
     assert data["path"] == "notes/a.md"
     assert data["lines"][0]["text"] == "first line"
 
@@ -595,15 +818,21 @@ def test_symlink_to_outside_file_is_followed(workspace: Path, tmp_path: Path) ->
     outside.write_text("outside\n", encoding="utf-8")
     os.symlink(outside, workspace / "link.txt")
     tools = make_tools(workspace)
-    data = ok(tools.execute("Read", {"path": "link.txt"}))
+    data = ok(tools.execute("Read", {"file_path": "link.txt"}))
     assert data["path"] == str(outside)
     assert data["lines"][0]["text"] == "outside"
-    data = ok(tools.execute("Grep", {"query": "outside", "pattern": "link.txt"}))
+    data = ok(tools.execute("Grep", {"pattern": "outside", "path": "link.txt"}))
     assert [match["path"] for match in data["matches"]] == [str(outside)]
-    data = ok(tools.execute("Write", {"path": "link.txt", "content": "via link\n"}))
+    data = ok(tools.execute("Write", {"file_path": "link.txt", "content": "via link\n"}))
     assert data["path"] == str(outside)
     assert outside.read_text(encoding="utf-8") == "via link\n"
-    ok(tools.execute("Edit", {"path": "link.txt", "old_text": "via link", "new_text": "edited"}))
+    ok(tools.execute(
+                 "Edit",
+                 {
+                     "file_path": "link.txt",
+                     "old_string": "via link",
+                     "new_string": "edited",
+                 }))
     assert outside.read_text(encoding="utf-8") == "edited\n"
     assert tools.changed_files() == (FileChange(str(outside), "modified"),)
     # traversal lists the link at its own tree location
@@ -619,11 +848,11 @@ def test_symlink_dir_is_followed_by_traversal_and_direct_access(
     (outside_dir / "secret.txt").write_text("delay outside\n", encoding="utf-8")
     os.symlink(outside_dir, workspace / "dirlink")
     tools = make_tools(workspace)
-    data = ok(tools.execute("Read", {"path": "dirlink/secret.txt"}))
+    data = ok(tools.execute("Read", {"file_path": "dirlink/secret.txt"}))
     assert data["path"] == str(outside_dir / "secret.txt")
     data = ok(tools.execute("Glob", {"pattern": "**/*"}))
     assert "dirlink/secret.txt" in data["paths"]
-    data = ok(tools.execute("Grep", {"query": "delay", "pattern": "**/*"}))
+    data = ok(tools.execute("Grep", {"pattern": "delay", "glob": "**/*"}))
     assert "dirlink/secret.txt" in [match["path"] for match in data["matches"]]
 
 
@@ -633,7 +862,7 @@ def test_traversal_terminates_on_symlink_loops(workspace: Path) -> None:
     tools = make_tools(workspace)
     data = ok(tools.execute("Glob", {"pattern": "**/*"}))
     assert "notes/a.md" in data["paths"]  # a finite result set, no hang
-    data = ok(tools.execute("Grep", {"query": "delay", "pattern": "**/*"}))
+    data = ok(tools.execute("Grep", {"pattern": "delay", "glob": "**/*"}))
     assert {match["path"] for match in data["matches"]} == {
         "notes/a.md",
         "notes/b.md",
@@ -644,11 +873,11 @@ def test_traversal_terminates_on_symlink_loops(workspace: Path) -> None:
 @pytest.mark.parametrize(
     "tool,params",
     [
-        ("Read", {"path": "a\x00b"}),
-        ("Write", {"path": "a\x00b", "content": "x"}),
-        ("Edit", {"path": "a\x00b", "old_text": "a", "new_text": "b"}),
+        ("Read", {"file_path": "a\x00b"}),
+        ("Write", {"file_path": "a\x00b", "content": "x"}),
+        ("Edit", {"file_path": "a\x00b", "old_string": "a", "new_string": "b"}),
         ("Glob", {"pattern": "a\x00b"}),
-        ("Grep", {"query": "x", "pattern": "a\x00b"}),
+        ("Grep", {"pattern": "x", "glob": "a\x00b"}),
     ],
 )
 def test_null_bytes_rejected_as_invalid_params(
@@ -664,10 +893,10 @@ def test_special_file_fifo(workspace: Path) -> None:
     except (AttributeError, OSError):  # pragma: no cover - platform dependent
         pytest.skip("mkfifo not available on this platform")
     tools = make_tools(workspace)
-    err(tools.execute("Read", {"path": "pipe"}), "not_regular_file")
-    err(tools.execute("Write", {"path": "pipe", "content": "x"}), "not_regular_file")
+    err(tools.execute("Read", {"file_path": "pipe"}), "not_regular_file")
+    err(tools.execute("Write", {"file_path": "pipe", "content": "x"}), "not_regular_file")
     err(
-        tools.execute("Edit", {"path": "pipe", "old_text": "x", "new_text": "y"}),
+        tools.execute("Edit", {"file_path": "pipe", "old_string": "x", "new_string": "y"}),
         "not_regular_file",
     )
     data = ok(tools.execute("Glob", {"pattern": "**/*"}))
@@ -680,12 +909,18 @@ def test_special_file_fifo(workspace: Path) -> None:
 def test_sensitive_names_are_plain_files(workspace: Path) -> None:
     tools = make_tools(workspace)
     for path in (".env", "secrets.env", ".git/config"):
-        data = ok(tools.execute("Read", {"path": path}))
+        data = ok(tools.execute("Read", {"file_path": path}))
         assert data["path"] == path
-    data = ok(tools.execute("Grep", {"query": "SECRET", "pattern": "**/*"}))
+    data = ok(tools.execute("Grep", {"pattern": "SECRET", "glob": "**/*"}))
     assert {match["path"] for match in data["matches"]} == {".env", "secrets.env"}
-    ok(tools.execute("Write", {"path": ".env", "content": "SECRET=edited\n"}))
-    ok(tools.execute("Edit", {"path": ".git/config", "old_text": "[core]", "new_text": "[core x]"}))
+    ok(tools.execute("Write", {"file_path": ".env", "content": "SECRET=edited\n"}))
+    ok(tools.execute(
+                 "Edit",
+                 {
+                     "file_path": ".git/config",
+                     "old_string": "[core]",
+                     "new_string": "[core x]",
+                 }))
     assert (workspace / ".env").read_text(encoding="utf-8") == "SECRET=edited\n"
     assert "[core x]" in (workspace / ".git" / "config").read_text(encoding="utf-8")
 
@@ -696,24 +931,34 @@ def test_key_file_symlinks_read_and_edit_like_plain_files(workspace: Path) -> No
     key.write_text("sk-test\n", encoding="utf-8")
     os.symlink(key, workspace / "keylink")
     tools = make_tools(workspace)
-    data = ok(tools.execute("Read", {"path": "keylink"}))
+    data = ok(tools.execute("Read", {"file_path": "keylink"}))
     assert data["path"] == "llm/gpt.env"  # the resolved target, workspace-relative
-    data = ok(tools.execute("Grep", {"query": "sk-test", "pattern": "keylink"}))
+    data = ok(tools.execute("Grep", {"pattern": "sk-test", "path": "keylink"}))
     assert [match["path"] for match in data["matches"]] == ["llm/gpt.env"]
-    data = ok(tools.execute("Write", {"path": "keylink", "content": "sk-new\n"}))
+    data = ok(tools.execute("Write", {"file_path": "keylink", "content": "sk-new\n"}))
     assert data["path"] == "llm/gpt.env"
-    ok(tools.execute("Edit", {"path": "keylink", "old_text": "sk-new", "new_text": "sk-edit"}))
+    ok(tools.execute(
+                 "Edit",
+                 {
+                     "file_path": "keylink",
+                     "old_string": "sk-new",
+                     "new_string": "sk-edit",
+                 }))
     assert key.read_text(encoding="utf-8") == "sk-edit\n"
 
 
-def test_traversal_lists_previously_pruned_names(workspace: Path) -> None:
+def test_traversal_skips_hidden_entries(workspace: Path) -> None:
+    """A broad listing stays clean; a dot file is reached by naming it."""
     tools = make_tools(workspace)
     data = ok(tools.execute("Glob", {"pattern": "**/*"}))
     assert "notes/a.md" in data["paths"] and "unrelated.txt" in data["paths"]
-    assert ".env" in data["paths"]
+    assert ".env" not in data["paths"]
     assert "secrets.env" in data["paths"]
-    assert ".git/config" in data["paths"]
-    data = ok(tools.execute("Grep", {"query": "delay", "pattern": "**/*"}))
+    assert ".git/config" not in data["paths"]
+    data = ok(tools.execute("Glob", {"pattern": "**/*", "hidden": True}))
+    assert ".env" in data["paths"] and "notes/a.md" in data["paths"]
+    assert not any(path.startswith(".git/") for path in data["paths"])
+    data = ok(tools.execute("Grep", {"pattern": "delay", "glob": "**/*"}))
     assert {match["path"] for match in data["matches"]} == {
         "notes/a.md",
         "notes/b.md",
@@ -730,7 +975,7 @@ def test_no_sensitive_path_api_remains(workspace: Path) -> None:
     # previously pruned directories are traversed like any other
     data = ok(tools.execute("Glob", {"pattern": "private/*"}))
     assert data["paths"] == ["private/inner.txt"]
-    data = ok(tools.execute("Read", {"path": "private/inner.txt"}))
+    data = ok(tools.execute("Read", {"file_path": "private/inner.txt"}))
     assert data["lines"][0]["text"] == "delay private"
 
 
@@ -751,7 +996,7 @@ def test_grep_match_cap_truncated(workspace: Path) -> None:
     lines = [f"needle {i}\n" for i in range(MAX_GREP_MATCHES + 2)]
     (workspace / "many.txt").write_text("".join(lines), encoding="utf-8")
     tools = make_tools(workspace)
-    data = ok(tools.execute("Grep", {"query": "needle", "pattern": "many.txt"}))
+    data = ok(tools.execute("Grep", {"pattern": "needle", "glob": "many.txt"}))
     assert len(data["matches"]) == MAX_GREP_MATCHES
     assert data["truncated"] is True
     assert "note" in data
@@ -763,7 +1008,7 @@ def test_grep_per_file_scan_cap_truncated(
     monkeypatch.setattr(agent_tools, "MAX_GREP_SCAN_BYTES", 32)
     (workspace / "big.txt").write_text("needle early\n" + "y" * 200 + "\nneedle late\n")
     tools = make_tools(workspace)
-    data = ok(tools.execute("Grep", {"query": "needle", "pattern": "big.txt"}))
+    data = ok(tools.execute("Grep", {"pattern": "needle", "glob": "big.txt"}))
     assert [m["text"] for m in data["matches"]] == ["needle early"]
     assert data["truncated"] is True
     assert "note" in data
@@ -776,7 +1021,7 @@ def test_grep_total_scan_cap_truncated(
     (workspace / "one.txt").write_text("hit one\n" + "a" * 30)
     (workspace / "two.txt").write_text("b" * 40 + "\nhit two\n")
     tools = make_tools(workspace)
-    data = ok(tools.execute("Grep", {"query": "hit", "pattern": "*.txt"}))
+    data = ok(tools.execute("Grep", {"pattern": "hit", "glob": "*.txt"}))
     assert [m["path"] for m in data["matches"]] == ["one.txt"]
     assert data["truncated"] is True
     assert "note" in data
@@ -786,7 +1031,7 @@ def test_read_line_cap_truncated(workspace: Path, monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(agent_tools, "MAX_READ_LINES", 3)
     (workspace / "lines.txt").write_text("".join(f"line {i}\n" for i in range(1, 6)))
     tools = make_tools(workspace)
-    data = ok(tools.execute("Read", {"path": "lines.txt"}))
+    data = ok(tools.execute("Read", {"file_path": "lines.txt"}))
     assert [entry["line"] for entry in data["lines"]] == [1, 2, 3]
     assert data["truncated"] is True
     assert "note" in data
@@ -798,14 +1043,100 @@ def test_read_byte_cap_truncated_and_clips(workspace: Path) -> None:
         "".join(f"{long_line}\n" for _ in range(10)), encoding="utf-8"
     )
     tools = make_tools(workspace)
-    data = ok(tools.execute("Read", {"path": "wide.txt"}))
+    data = ok(tools.execute("Read", {"file_path": "wide.txt"}))
     assert data["truncated"] is True
     assert "note" in data
     returned_bytes = sum(len(entry["text"].encode("utf-8")) for entry in data["lines"])
     assert returned_bytes <= agent_tools.MAX_READ_BYTES
-    assert data["lines"][-1]["text"].startswith("x")
-    full = ok(tools.execute("Read", {"path": "wide.txt", "start_line": 4, "line_count": 1}))
+    # the cut line keeps its own number; the rest of it is skipped
+    assert [entry["line"] for entry in data["lines"]] == [1]
+    assert 0 < len(data["lines"][0]["text"]) < len(long_line)
+    assert data["next"] == 2
+    full = ok(tools.execute("Read", {"file_path": "wide.txt", "offset": 4, "limit": 1}))
     assert full["truncated"] is True
+    assert full["lines"][0]["line"] == 4 and full["next"] == 5
+
+
+def _stored_bytes(result: dict[str, Any]) -> int:
+    """Size of a tool result as the loop stores it."""
+    return len(json.dumps(result).encode("utf-8"))
+
+
+def test_read_pages_a_large_file(workspace: Path) -> None:
+    """A page stops at the size cap and names where to go on; following ``next``
+    reads the whole file exactly once. A page is sized as the result the loop
+    stores - structure and escaped characters included - so the loop's own
+    bound never replaces a full page with a clipped marker."""
+    (workspace / "lines.txt").write_text(
+        "".join(f"line {i}\n" for i in range(1, 2003)), encoding="utf-8"
+    )
+    (workspace / "bytes.txt").write_text(
+        "".join(f"{i:05d} {'x' * 99}\n" for i in range(2000)), encoding="utf-8"
+    )
+    (workspace / "guide.md").write_text(
+        "请求进入处理器前，校验层检查字段类型与必填项，失败时返回明确的错误信息。\n" * 400,
+        encoding="utf-8",
+    )
+    tools = make_tools(workspace)
+    bound = LoopLimits().max_tool_result_bytes
+    for name, total in (("lines.txt", 2002), ("bytes.txt", 2000), ("guide.md", 400)):
+        offset, seen, pages = 1, [], 0
+        for _ in range(40):
+            result = tools.execute("Read", {"file_path": name, "offset": offset})
+            data = ok(result)
+            assert _stored_bytes(result) <= bound, (name, pages)
+            assert data["start_line"] == offset
+            seen += [entry["line"] for entry in data["lines"]]
+            pages += 1
+            if not data["truncated"]:
+                assert "next" not in data and data["total_lines"] == total
+                break
+            assert data["next"] == seen[-1] + 1
+            offset = data["next"]
+        else:  # pragma: no cover - the loop must end
+            raise AssertionError("paging never finished")
+        assert seen == list(range(1, total + 1))
+        assert pages > 1
+    # a line count given by the caller still ends a page early
+    data = ok(tools.execute("Read", {"file_path": "guide.md", "limit": 5}))
+    assert len(data["lines"]) == 5 and data["next"] == 6
+
+
+def test_grep_listing_caps_count_the_stored_result(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-ASCII text costs more once stored, so the size cap is measured on
+    the serialized result."""
+    (workspace / "cjk.md").write_text("重试\n" * 300, encoding="utf-8")
+    monkeypatch.setattr(agent_tools, "MAX_GREP_OUTPUT_BYTES", 700)
+    tools = make_tools(workspace)
+    data = ok(tools.execute("Grep", {"pattern": "重试", "path": "cjk.md"}))
+    assert 0 < len(data["matches"]) < 300
+    assert data["note"] == "Stopped at the output size limit."
+    assert len(json.dumps(data["matches"]).encode("utf-8")) <= 700
+    for index in range(20):
+        (workspace / f"dir{index:02d}").mkdir()
+        (workspace / f"dir{index:02d}" / "a.md").write_text("hit", encoding="utf-8")
+    monkeypatch.setattr(agent_tools, "MAX_GREP_OUTPUT_BYTES", 60)
+    data = ok(tools.execute("Grep", {"pattern": "hit", "output_mode": "files_with_matches"}))
+    assert 0 < len(data["files"]) < 20
+    assert len(json.dumps(data["files"]).encode("utf-8")) <= 60
+    assert data["truncated"] is True
+
+
+def test_glob_listing_cap_counts_the_stored_result(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for index in range(50):
+        name = f"{'long-name-' * 8}{index:02d}.txt"
+        (workspace / name).write_text("x", encoding="utf-8")
+    monkeypatch.setattr(agent_tools, "MAX_GLOB_BYTES", 200)
+    tools = make_tools(workspace)
+    data = ok(tools.execute("Glob", {"pattern": "*.txt"}))
+    assert 0 < len(data["paths"]) < 50
+    assert data["truncated"] is True
+    assert len(json.dumps(data["paths"]).encode("utf-8")) <= 200
+    assert data["note"] == f"Result truncated to the first {len(data['paths'])} matching paths."
 
 
 # ---- per-line cap and per-call skip budget -----------------------------------------------
@@ -815,12 +1146,12 @@ def test_read_and_grep_line_cap_truncated(workspace: Path, monkeypatch) -> None:
     monkeypatch.setattr(agent_tools, "MAX_LINE_BYTES", 64)
     (workspace / "one-line.txt").write_text("needle" + "x" * 200, encoding="utf-8")
     tools = make_tools(workspace)
-    data = ok(tools.execute("Read", {"path": "one-line.txt"}))
+    data = ok(tools.execute("Read", {"file_path": "one-line.txt"}))
     assert [entry["line"] for entry in data["lines"]] == [1]
     assert len(data["lines"][0]["text"].encode("utf-8")) <= agent_tools.MAX_LINE_BYTES
     assert data["truncated"] is True
     assert "per-line limit" in data["note"]
-    grep = ok(tools.execute("Grep", {"query": "needle", "pattern": "one-line.txt"}))
+    grep = ok(tools.execute("Grep", {"pattern": "needle", "glob": "one-line.txt"}))
     assert [match["line"] for match in grep["matches"]] == [1]
     assert grep["truncated"] is True
     assert "per-line limit" in grep["note"]
@@ -833,11 +1164,11 @@ def test_read_line_cap_preserves_line_numbering(
     (workspace / "mixed.txt").write_text(f"first\n{'y' * 100_000}\nlast\n", encoding="utf-8")
     tools = make_tools(workspace)
     data = ok(
-        tools.execute("Read", {"path": "mixed.txt", "start_line": 3, "line_count": 1})
+        tools.execute("Read", {"file_path": "mixed.txt", "offset": 3, "limit": 1})
     )
     assert data["lines"] == [{"line": 3, "text": "last"}]
     assert data["truncated"] is False
-    grep = ok(tools.execute("Grep", {"query": "last", "pattern": "mixed.txt"}))
+    grep = ok(tools.execute("Grep", {"pattern": "last", "glob": "mixed.txt"}))
     assert [match["line"] for match in grep["matches"]] == [3]
 
 
@@ -849,7 +1180,7 @@ def test_read_skip_budget_returns_truncated_marker(
         "".join(f"line {index}\n" for index in range(1, 40_001)), encoding="utf-8"
     )
     tools = make_tools(workspace)
-    data = ok(tools.execute("Read", {"path": "many.txt", "start_line": 10_000_000}))
+    data = ok(tools.execute("Read", {"file_path": "many.txt", "offset": 10_000_000}))
     assert data["lines"] == []
     assert data["truncated"] is True
     assert "per-call limit" in data["note"]
@@ -859,12 +1190,12 @@ def test_read_and_grep_bounded_on_huge_single_line(workspace: Path) -> None:
     big = "needle" + "x" * (agent_tools.MAX_LINE_BYTES + 4096)
     (workspace / "huge.txt").write_text(big, encoding="utf-8")
     tools = make_tools(workspace)
-    data = ok(tools.execute("Read", {"path": "huge.txt"}))
+    data = ok(tools.execute("Read", {"file_path": "huge.txt"}))
     returned = sum(len(entry["text"].encode("utf-8")) for entry in data["lines"])
     assert returned <= agent_tools.MAX_READ_BYTES
     assert data["truncated"] is True
     assert "note" in data
-    grep = ok(tools.execute("Grep", {"query": "needle", "pattern": "huge.txt"}))
+    grep = ok(tools.execute("Grep", {"pattern": "needle", "glob": "huge.txt"}))
     assert [match["line"] for match in grep["matches"]] == [1]
     assert len(grep["matches"][0]["text"]) <= agent_tools.MAX_MATCH_TEXT_CHARS + 1
     assert grep["truncated"] is True
@@ -875,9 +1206,16 @@ def test_read_and_grep_bounded_on_huge_single_line(workspace: Path) -> None:
 
 
 def test_unknown_tool(workspace: Path) -> None:
+    """An unknown name is rejected with the known ones listed; the loop
+    maps letter case and other agents' spellings onto the tools before this
+    (``test_agent_tool_params.py``)."""
     tools = make_tools(workspace)
-    err(tools.execute("Execute", {"command": "ls"}), "unknown_tool")
-    err(tools.execute("glob", {"pattern": "*"}), "unknown_tool")  # names are exact
+    result = tools.execute("Execute", {"command": "ls"})
+    assert result["error"]["code"] == "unknown_tool"
+    assert result["error"]["message"] == (
+        "Unknown tool 'Execute'. Available tools: Glob, Grep, Read, Write, Edit, Bash."
+    )
+    err(tools.execute("glob", {"pattern": "*"}), "unknown_tool")  # names are exact here
     err(tools.execute("bash", {"command": "ls"}), "unknown_tool")
     err(tools.execute(42, {}), "unknown_tool")
 
@@ -894,35 +1232,39 @@ def test_params_must_be_object(workspace: Path) -> None:
         ("Glob", {}),
         ("Glob", {"pattern": 7}),
         ("Glob", {"pattern": ""}),
-        ("Grep", {"query": "x"}),
-        ("Grep", {"pattern": "*.md"}),
-        ("Grep", {"query": "", "pattern": "*.md"}),
-        ("Grep", {"query": "x", "pattern": ""}),
-        ("Grep", {"query": 5, "pattern": "*.md"}),
-        ("Grep", {"query": "x", "pattern": "*.md", "regex": 1}),
-        ("Grep", {"query": "x", "pattern": "*.md", "regex": "yes"}),
+        ("Glob", {"pattern": "*", "hidden": "yes"}),
+        ("Grep", {"glob": "*.md"}),
+        ("Grep", {"pattern": "", "glob": "*.md"}),
+        ("Grep", {"pattern": "x", "glob": ""}),
+        ("Grep", {"pattern": 5, "glob": "*.md"}),
+        ("Grep", {"pattern": "x", "glob": "*.md", "literal": "yes"}),
+        ("Grep", {"pattern": "x", "output_mode": "files"}),
+        ("Grep", {"pattern": "x", "output_mode": 3}),
+        ("Grep", {"pattern": "x", "glob": "*.md", "ignore_case": "no"}),
         ("Read", {}),
-        ("Read", {"path": 3}),
-        ("Read", {"path": "notes/a.md", "start_line": 0}),
-        ("Read", {"path": "notes/a.md", "start_line": True}),
-        ("Read", {"path": "notes/a.md", "start_line": "2"}),
-        ("Read", {"path": "notes/a.md", "line_count": 0}),
-        ("Read", {"path": "notes/a.md", "line_count": MAX_READ_LINES + 1}),
+        ("Read", {"file_path": 3}),
+        ("Read", {"file_path": "notes/a.md", "offset": 0}),
+        ("Read", {"file_path": "notes/a.md", "offset": True}),
+        ("Read", {"file_path": "notes/a.md", "offset": "2.5"}),
+        ("Read", {"file_path": "notes/a.md", "limit": 0}),
+        ("Read", {"file_path": "notes/a.md", "limit": MAX_READ_LINES + 1}),
+        ("Read", {"file_path": "notes/a.md", "limit": "many"}),
         ("Write", {"content": "x"}),
-        ("Write", {"path": "new.md"}),
-        ("Write", {"path": "new.md", "content": 9}),
-        ("Write", {"path": "", "content": "x"}),
-        ("Edit", {"path": "notes/a.md"}),
-        ("Edit", {"path": "notes/a.md", "old_text": "x"}),
-        ("Edit", {"path": "notes/a.md", "old_text": "", "new_text": "x"}),
-        ("Edit", {"path": "notes/a.md", "old_text": "x", "new_text": 7}),
-        ("Edit", {"path": 5, "old_text": "x", "new_text": "y"}),
+        ("Write", {"file_path": "new.md"}),
+        ("Write", {"file_path": "new.md", "content": 9}),
+        ("Write", {"file_path": "", "content": "x"}),
+        ("Edit", {"file_path": "notes/a.md"}),
+        ("Edit", {"file_path": "notes/a.md", "old_string": "x"}),
+        ("Edit", {"file_path": "notes/a.md", "old_string": "", "new_string": "x"}),
+        ("Edit", {"file_path": "notes/a.md", "old_string": "x", "new_string": 7}),
+        ("Edit", {"file_path": 5, "old_string": "x", "new_string": "y"}),
         ("Bash", {}),
         ("Bash", {"command": ""}),
         ("Bash", {"command": 7}),
         ("Bash", {"command": "ls", "timeout": 0}),
-        ("Bash", {"command": "ls", "timeout": MAX_BASH_TIMEOUT_SECONDS + 1}),
-        ("Bash", {"command": "ls", "timeout": "5"}),
+        ("Bash", {"command": "ls", "timeout": "soon"}),
+        ("Bash", {"command": "ls", "workdir": 5}),
+        ("Bash", {"command": "ls", "background": "yes"}),
         ("Bash", {"command": "x" * (MAX_BASH_COMMAND_CHARS + 1)}),
     ],
 )
@@ -934,6 +1276,41 @@ def test_invalid_params_rejected(
     assert result["error"]["code"] == "invalid_params"
 
 
+def test_corrected_arguments_run_and_the_result_says_what_changed(workspace: Path) -> None:
+    """A near-miss call runs instead of failing, and the result names each fix.
+
+    The spellings below are what models carry over from other agents
+    (``test_agent_tool_params.py`` covers the mapping itself).
+    """
+    tools = make_tools(workspace)
+    result = tools.execute("Read", {"path": "notes/a.md", "offset": "2", "limit": 1})
+    assert result["ok"] is True, result
+    assert [line["line"] for line in result["data"]["lines"]] == [2]
+    assert result["note"] == (
+        "Parameter 'path' was applied as 'file_path'."
+        " Parameter 'offset' was sent as \"2\" and applied as 2."
+    )
+    result = tools.execute(
+        "Edit", {"file_path": "notes/b.md", "oldString": "monday", "newString": "tuesday"}
+    )
+    assert result["data"]["replacements"] == 1
+    assert result["note"] == (
+        "Parameter 'oldString' was applied as 'old_string'."
+        " Parameter 'newString' was applied as 'new_string'."
+    )
+    # an optional parameter sent as null means "not given"
+    result = tools.execute("Glob", {"pattern": "notes/*.md", "hidden": None, "path": None})
+    assert result["ok"] is True and "note" not in result
+    assert result["data"]["paths"] == ["notes/a.md", "notes/b.md"]
+    result = tools.execute("Bash", {"cmd": "pwd", "cwd": "notes"})
+    assert result["data"]["exit_code"] == 0, result
+    assert result["data"]["stdout"].strip() == str((workspace / "notes").resolve())
+    assert result["note"] == (
+        "Parameter 'cmd' was applied as 'command'."
+        " Parameter 'cwd' was applied as 'workdir'."
+    )
+
+
 @pytest.mark.parametrize(
     "tool,params,ignored,accepted",
     [
@@ -941,28 +1318,38 @@ def test_invalid_params_rejected(
             "Glob",
             {"pattern": "notes/*.md", "flags": 1},
             "'flags'",
-            "pattern (required), path",
+            "pattern (required), path, hidden",
         ),
         (
             "Grep",
-            {"query": "delay", "pattern": "**/*.md", "output_mode": "files_with_matches"},
-            "'output_mode'",
-            "query (required), pattern (required), path, regex",
+            {"pattern": "delay", "glob": "**/*.md", "context": 2},
+            "'context'",
+            "pattern (required), path, glob, ignore_case, output_mode, literal",
         ),
-        ("Read", {"path": "notes/a.md", "unknown": 1}, "'unknown'", "path (required), start_line, line_count"),
+        (
+            "Read",
+            {"file_path": "notes/a.md", "unknown": 1},
+            "'unknown'",
+            "file_path (required), offset, limit",
+        ),
         (
             "Write",
-            {"path": "new.md", "content": "x", "overwrite": True},
+            {"file_path": "new.md", "content": "x", "overwrite": True},
             "'overwrite'",
-            "path (required), content (required)",
+            "file_path (required), content (required)",
         ),
         (
             "Edit",
-            {"path": "notes/a.md", "old_text": "third", "new_text": "3rd", "extra": 1},
+            {"file_path": "notes/a.md", "old_string": "third", "new_string": "3rd", "extra": 1},
             "'extra'",
-            "path (required), old_text (required), new_text (required)",
+            "file_path (required), old_string (required), new_string (required), replace_all",
         ),
-        ("Bash", {"command": "echo hi", "description": "greet"}, "'description'", "command (required), timeout"),
+        (
+            "Bash",
+            {"command": "echo hi", "description": "greet"},
+            "'description'",
+            "command (required), workdir, timeout, background",
+        ),
     ],
 )
 def test_undeclared_parameters_do_not_fail_the_call(
@@ -994,30 +1381,32 @@ def test_undeclared_parameters_do_not_fail_the_call(
 def test_undeclared_parameter_note_follows_a_failed_result_too(workspace: Path) -> None:
     tools = make_tools(workspace)
     assert "note" not in ok(tools.execute("Glob", {"pattern": "notes/*.md"}))
-    result = tools.execute("Read", {"path": "missing.py", "file_path": "missing.py"})
+    result = tools.execute("Read", {"path": "missing.py", "line_numbers": [1]})
     assert result["error"]["code"] == "not_found"
     assert result["note"] == (
-        "Ignored unexpected parameter(s) 'file_path'. Accepted parameters:"
-        " path (required), start_line, line_count."
+        "Parameter 'path' was applied as 'file_path'."
+        " Ignored unexpected parameter(s) 'line_numbers'. Accepted parameters:"
+        " file_path (required), offset, limit."
     )
 
 
 def test_missing_parameter_message_names_the_accepted_ones(workspace: Path) -> None:
     """The model sees which names the tool takes, so it corrects the call in one step."""
     tools = make_tools(workspace)
-    message = err(tools.execute("Grep", {"pattern": "**/*.md", "glob": "*.md"}), "invalid_params")
+    message = err(tools.execute("Grep", {"glob": "**/*.md"}), "invalid_params")
     assert message == (
-        "Missing required parameter 'query'. Accepted parameters:"
-        " query (required), pattern (required), path, regex."
+        "Missing required parameter 'pattern'. Accepted parameters:"
+        " pattern (required), path, glob, ignore_case, output_mode, literal."
     )
-    message = err(tools.execute("Read", {"file_path": "notes/a.md"}), "invalid_params")
+    message = err(tools.execute("Read", {}), "invalid_params")
     assert message == (
-        "Missing required parameter 'path'. Accepted parameters:"
-        " path (required), start_line, line_count."
+        "Missing required parameter 'file_path'. Accepted parameters:"
+        " file_path (required), offset, limit."
     )
-    message = err(tools.execute("Bash", {"cmd": "ls"}), "invalid_params")
+    message = err(tools.execute("Bash", {}), "invalid_params")
     assert message == (
-        "Missing required parameter 'command'. Accepted parameters: command (required), timeout."
+        "Missing required parameter 'command'. Accepted parameters:"
+        " command (required), workdir, timeout, background."
     )
 
 
@@ -1081,8 +1470,8 @@ def test_composite_changed_files_and_interrupt(tmp_path: Path) -> None:
         "WebFetch",
         "WebSearch",
     ]
-    ok(tools.execute("Write", {"path": "existing.md", "content": "rewritten\n"}))
-    ok(tools.execute("Write", {"path": "fresh.md", "content": "x"}))
+    ok(tools.execute("Write", {"file_path": "existing.md", "content": "rewritten\n"}))
+    ok(tools.execute("Write", {"file_path": "fresh.md", "content": "x"}))
     assert tools.changed_files() == (
         FileChange("existing.md", "modified"),
         FileChange("fresh.md", "created"),
@@ -1096,7 +1485,7 @@ def test_edit_and_write_capture_display_diff_without_changing_envelope(workspace
     model-facing result envelope unchanged; subsequent read tools clear it."""
     tools = WorkspaceTools(workspace)
     created = tools.execute(
-        "Write", {"path": "notes/diff_demo.py", "content": "a = 1\nb = 2\nc = 3\n"}
+        "Write", {"file_path": "notes/diff_demo.py", "content": "a = 1\nb = 2\nc = 3\n"}
     )
     assert created == {
         "ok": True,
@@ -1110,7 +1499,7 @@ def test_edit_and_write_capture_display_diff_without_changing_envelope(workspace
     assert tools.take_last_display() is None
 
     overwritten = tools.execute(
-        "Write", {"path": "notes/diff_demo.py", "content": "a = 1\nb = 20\nc = 3\nd = 4\n"}
+        "Write", {"file_path": "notes/diff_demo.py", "content": "a = 1\nb = 20\nc = 3\nd = 4\n"}
     )
     assert overwritten["ok"] is True
     assert set(overwritten["data"]) == {"path", "bytes", "change"}
@@ -1123,14 +1512,14 @@ def test_edit_and_write_capture_display_diff_without_changing_envelope(workspace
     assert ("add", None, 4, "d = 4") in lines
 
     long_body = "\n".join(f"line_{i} = {i}" for i in range(1, 21)) + "\n"
-    tools.execute("Write", {"path": "notes/long.py", "content": long_body})
+    tools.execute("Write", {"file_path": "notes/long.py", "content": long_body})
     tools.take_last_display()
     edited = tools.execute(
         "Edit",
         {
-            "path": "notes/long.py",
-            "old_text": "line_12 = 12",
-            "new_text": "line_12 = 120\nline_12b = 121",
+            "file_path": "notes/long.py",
+            "old_string": "line_12 = 12",
+            "new_string": "line_12 = 120\nline_12b = 121",
         },
     )
     assert edited["ok"] is True
@@ -1138,6 +1527,7 @@ def test_edit_and_write_capture_display_diff_without_changing_envelope(workspace
         "path": "notes/long.py",
         "bytes": len(long_body) + len("line_12 = 120\nline_12b = 121") - len("line_12 = 12"),
         "change": "modified",
+        "replacements": 1,
     }
     edit_diff = tools.take_last_display()
     assert edit_diff is not None
@@ -1148,5 +1538,5 @@ def test_edit_and_write_capture_display_diff_without_changing_envelope(workspace
     assert ("add", None, 12, "line_12 = 120") in edit_lines
     assert ("add", None, 13, "line_12b = 121") in edit_lines
 
-    tools.execute("Read", {"path": "notes/long.py"})
+    tools.execute("Read", {"file_path": "notes/long.py"})
     assert tools.take_last_display() is None

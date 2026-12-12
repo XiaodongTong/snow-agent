@@ -1,0 +1,286 @@
+"""Unit tests for the model-facing text of the built-in agent's workspace
+tool results.
+
+The session stores every tool result as its envelope. When a request is
+encoded the six workspace tools' envelopes become the plain text other
+agents use - one path per line, ``Found N matches``, ``<line>: <content>``,
+``Exit code: N`` - and a failure is its message. Nothing persisted changes
+shape, and other tools keep their stored content.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+
+from snow_agent.core.agent_tool_text import (
+    MAX_TOOL_TEXT_BYTES,
+    WORKSPACE_TOOLS,
+    bound_tool_text,
+    tool_result_failed,
+    tool_result_text,
+)
+
+_TRUNCATED = (
+    "(Results are truncated: showing first {count} results."
+    " Consider using a more specific path or pattern.)"
+)
+
+
+def stored(result: dict[str, Any]) -> str:
+    return json.dumps(result)
+
+
+def text(name: str, data: dict[str, Any], **envelope: Any) -> str:
+    return tool_result_text(name, stored({"ok": True, "data": data, **envelope}))
+
+
+def test_the_six_workspace_tools_are_the_rendered_ones() -> None:
+    assert WORKSPACE_TOOLS == {"Glob", "Grep", "Read", "Write", "Edit", "Bash"}
+
+
+def test_glob() -> None:
+    assert text("Glob", {"paths": ["src/a.ts", "src/b.ts"], "truncated": False}) == (
+        "src/a.ts\nsrc/b.ts"
+    )
+    assert text("Glob", {"paths": [], "truncated": False}) == "No files found"
+    # an empty listing says why when the pattern named a missing directory
+    assert (
+        text("Glob", {"paths": [], "truncated": False, "note": "Directory 'x' does not exist."})
+        == "No files found (Directory 'x' does not exist)"
+    )
+    paths = [f"src/f{index}.ts" for index in range(200)]
+    assert text("Glob", {"paths": paths, "truncated": True}) == "\n".join(
+        paths + ["", _TRUNCATED.format(count=200)]
+    )
+
+
+def test_grep() -> None:
+    assert text(
+        "Grep",
+        {
+            "matches": [
+                {"path": "src/a.py", "line": 3, "text": "delay = 1"},
+                {"path": "src/a.py", "line": 9, "text": "delay = 2"},
+                {"path": "src/b.py", "line": 1, "text": "delay = 3"},
+            ],
+            "files": [],
+            "truncated": False,
+        },
+    ) == (
+        "Found 3 matches\n"
+        "src/a.py:\n"
+        "  Line 3: delay = 1\n"
+        "  Line 9: delay = 2\n"
+        "src/b.py:\n"
+        "  Line 1: delay = 3"
+    )
+    assert text("Grep", {"matches": [], "files": [], "truncated": False}) == "No matches found"
+    assert (
+        text("Grep", {"matches": [], "files": ["src/a.py"], "truncated": False})
+        == "Found 1 file\nsrc/a.py"
+    )
+    assert text(
+        "Grep",
+        {
+            "matches": [],
+            "files": ["src/a.py", "src/b.py"],
+            "truncated": True,
+            "note": "Stopped at the 200-file limit.",
+        },
+    ) == "Found 2 files\nsrc/a.py\nsrc/b.py\n\n" + _TRUNCATED.format(count=2)
+
+
+def test_read() -> None:
+    lines = [{"line": 1, "text": "a = 1"}, {"line": 2, "text": "b = 2"}]
+    assert (
+        text(
+            "Read",
+            {
+                "path": "src/a.py",
+                "start_line": 1,
+                "lines": lines,
+                "truncated": False,
+                "total_lines": 2,
+            },
+        )
+        == "Read file src/a.py, lines 1-2 of 2\n1: a = 1\n2: b = 2"
+    )
+    # a page that leaves the file continuing names where to go on
+    page = {
+        "path": "src/a.py",
+        "start_line": 5,
+        "lines": [{"line": 5, "text": "a = 1"}],
+        "truncated": True,
+        "next": 6,
+        "note": "File continues beyond the returned window.",
+    }
+    assert text("Read", page) == (
+        "Read file src/a.py, lines 5-5\n5: a = 1\n"
+        "[Output truncated. Continue reading with offset: 6]"
+    )
+    assert text(
+        "Read",
+        {
+            "path": "src/a.py",
+            "start_line": 1,
+            "lines": lines[:1],
+            "truncated": True,
+            "next": 2,
+            "note": "A line longer than a page was cut; the rest of it is skipped.",
+        },
+    ) == (
+        "Read file src/a.py, lines 1-1\n1: a = 1\n"
+        "[Output truncated. Continue reading with offset: 2]\n"
+        "(A line longer than a page was cut; the rest of it is skipped)"
+    )
+    assert (
+        text(
+            "Read",
+            {
+                "path": "src/a.py",
+                "start_line": 900,
+                "lines": [],
+                "truncated": False,
+                "note": "Offset 900 is past the end of the file (40 lines).",
+            },
+        )
+        == "Read file src/a.py, 0 lines\n(Offset 900 is past the end of the file (40 lines))"
+    )
+
+
+def test_write_and_edit() -> None:
+    assert text("Write", {"path": "x/y/z.txt", "bytes": 1, "change": "created"}) == (
+        "Created file x/y/z.txt"
+    )
+    assert (
+        text(
+            "Write",
+            {"path": "x/y/z.txt", "bytes": 1, "change": "created", "parent_created": True},
+        )
+        == "Created file x/y/z.txt (its directory was created too)"
+    )
+    assert text("Write", {"path": "z.txt", "bytes": 1, "change": "modified"}) == (
+        "Wrote file z.txt"
+    )
+    assert (
+        text("Edit", {"path": "z.txt", "bytes": 1, "change": "modified", "replacements": 1})
+        == "Edited z.txt (1 replacement)"
+    )
+    assert (
+        text("Edit", {"path": "z.txt", "bytes": 1, "change": "modified", "replacements": 3})
+        == "Edited z.txt (3 replacements)"
+    )
+
+
+def test_bash() -> None:
+    done = {"exit_code": 0, "stdout": "out\n", "stderr": "", "timed_out": False, "truncated": False}
+    assert text("Bash", done) == "out\n"
+    assert text("Bash", {**done, "stdout": "", "stderr": "err\n"}) == "[stderr]\nerr\n"
+    assert text("Bash", {**done, "stdout": "", "stderr": ""}) == "(no output)"
+    assert text("Bash", {**done, "exit_code": 3, "stderr": "bad\n"}) == (
+        "out\n[stderr]\nbad\nExit code: 3"
+    )
+    assert text("Bash", {**done, "exit_code": -15, "stdout": ""}) == (
+        "(no output)\nExit code: -15 (killed by signal 15)"
+    )
+    assert text("Bash", {**done, "timed_out": True, "stdout": ""}) == (
+        "(no output)\nCommand timed out and was terminated."
+    )
+    # a handed-off command says so and that its result will arrive on its own
+    handed = {**done, "backgrounded": True, "command_id": "bg-2", "stdout": "start\n"}
+    del handed["exit_code"]
+    assert text("Bash", handed) == (
+        "Command moved to the background (command ID: bg-2). It keeps running and you"
+        " will be notified with its final result; do not poll or re-run it.\nstart\n"
+    )
+    # only a note about lost output is kept; the other notes (hand-off,
+    # timeout, exit code) repeat the lines above
+    clipped = {
+        **done,
+        "backgrounded": True,
+        "command_id": "bg-3",
+        "stdout": "x" * 1000,
+        "truncated": True,
+        "note": (
+            "Command bg-3 exceeded the 1s foreground wait and is continuing in the"
+            " background (24h hard limit). Output above is what was captured so far;"
+            " there is no final exit_code yet. You will be notified automatically"
+            " with the final result when it finishes. Do not poll or re-run this"
+            " command. stdout exceeded the 262144-byte stream buffer; 999 middle"
+            " bytes were skipped."
+        ),
+    }
+    del clipped["exit_code"]
+    rendered = text("Bash", clipped)
+    assert rendered.startswith("Command moved to the background (command ID: bg-3).")
+    assert rendered.endswith(
+        "x" * 1000
+        + "\n(stdout exceeded the 262144-byte stream buffer; 999 middle bytes were skipped)"
+    )
+
+
+def test_a_failure_is_its_message() -> None:
+    failure = stored({"ok": False, "error": {"code": "not_found", "message": "No such file."}})
+    assert tool_result_text("Read", failure) == "No such file."
+    assert tool_result_failed(failure) is True
+    assert tool_result_failed(stored({"ok": True, "data": {}})) is False
+    assert tool_result_failed("plain text") is False
+
+
+def test_the_envelope_note_is_the_last_line() -> None:
+    """What the argument normalisation changed and which keys were ignored."""
+    result = tool_result_text(
+        "Read",
+        stored(
+            {
+                "ok": True,
+                "data": {"path": "a.md", "start_line": 1, "lines": [], "truncated": False},
+                "note": "Parameter 'path' was applied as 'file_path'.",
+            }
+        ),
+    )
+    assert result == ("Read file a.md, 0 lines\n(Parameter 'path' was applied as 'file_path'.)")
+    failure = tool_result_text(
+        "Read",
+        stored(
+            {
+                "ok": False,
+                "error": {"code": "not_found", "message": "File not found: 'a.md'."},
+                "note": "Ignored unexpected parameter(s) 'line_numbers'.",
+            }
+        ),
+    )
+    assert failure == ("File not found: 'a.md'.\n(Ignored unexpected parameter(s) 'line_numbers'.)")
+
+
+def test_other_tools_and_raw_text_stay_as_stored() -> None:
+    fetched = {"ok": True, "data": {"url": "https://example.test", "title": "Page"}}
+    assert tool_result_text("WebFetch", stored(fetched)) == stored(fetched)
+    assert tool_result_text("Bash", "plain output") == "plain output"
+    assert tool_result_text("Bash", "[1, 2]") == "[1, 2]"
+    # a result that was clipped before it was stored is shown as it is
+    assert tool_result_text("Bash", stored({"ok": True, "data": "clipped"})) == "clipped"
+
+
+def test_bound_tool_text_cuts_at_a_line_end() -> None:
+    small = "line\n" * 10
+    assert bound_tool_text(small, limit=100) == small
+    lines = [f"{index:06d}" for index in range(10_000)]
+    cut = bound_tool_text("\n".join(lines), limit=MAX_TOOL_TEXT_BYTES)
+    assert len(cut.encode("utf-8")) <= MAX_TOOL_TEXT_BYTES
+    assert cut.endswith("\n[Output truncated]")
+    kept = cut[: -len("\n[Output truncated]")].split("\n")
+    assert kept == lines[: len(kept)]  # whole lines only, in order
+    # a single line with no end in sight is cut anywhere, on a character boundary
+    wide = "雪" * 40_000
+    cut = bound_tool_text(wide, limit=100)
+    assert len(cut.encode("utf-8")) <= 100
+    assert cut.endswith("[Output truncated]") and cut.startswith("雪雪")
+
+
+@pytest.mark.parametrize("name", sorted(WORKSPACE_TOOLS))
+def test_an_empty_result_still_renders(name: str) -> None:
+    assert isinstance(text(name, {}), str)

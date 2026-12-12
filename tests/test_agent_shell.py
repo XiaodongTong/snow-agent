@@ -1,8 +1,9 @@
 """Unit tests for the built-in agent Bash tool.
 
 Covers exit codes and stream capture, workspace cwd, closed stdin,
-inherited environment, bash execution, timeout termination of the whole
-process group, the nothing-outlives-the-call invariant for background
+inherited environment, bash execution, a working directory of the call's
+own, the ``background`` switch, a timeout sent in milliseconds, timeout
+termination of the whole process group, the nothing-outlives-the-call invariant for background
 children and setsid escapees, signal-kill note semantics, head-and-tail
 truncation for ASCII / CJK / dual-flood output, interrupt (running, during
 startup and idle), and the metadata-only logging contract. All process
@@ -184,6 +185,79 @@ def test_bash_exceeding_foreground_wait_hands_off_to_background(workspace: Path)
         assert tools.background.running_count == 0
     finally:
         tools.close()
+
+
+def test_bash_workdir_sets_the_working_directory(workspace: Path) -> None:
+    (workspace / "sub").mkdir()
+    (workspace / "sub" / "plain.txt").write_text("x", encoding="utf-8")
+    tools = make_tools(workspace)
+    sub = str((workspace / "sub").resolve())
+    # workspace-relative and absolute alike; the default stays the workspace
+    data = ok(tools.execute("Bash", {"command": "pwd -P", "workdir": "sub"}))
+    assert data["stdout"].strip() == sub
+    assert (
+        ok(tools.execute("Bash", {"command": "pwd -P", "workdir": sub}))["stdout"].strip()
+        == sub
+    )
+    assert ok(tools.execute("Bash", {"command": "pwd -P"}))["stdout"].strip() == str(tools.root)
+    # a working directory that is missing or not a directory fails before anything runs
+    result = tools.execute("Bash", {"command": "pwd > ran.txt", "workdir": "missing"})
+    assert result["error"]["code"] == "not_found"
+    assert "missing" in result["error"]["message"]
+    result = tools.execute("Bash", {"command": "pwd", "workdir": "sub/plain.txt"})
+    assert result["error"]["code"] == "not_a_directory"
+    result = tools.execute("Bash", {"command": "pwd", "workdir": "sub/plain.txt/deeper"})
+    assert result["error"]["code"] == "not_a_directory"
+    assert not (workspace / "ran.txt").exists()
+
+
+def test_bash_background_switch_hands_off_at_once(workspace: Path) -> None:
+    """``background: true`` does not wait for ``timeout``; the final result is
+    delivered when the command ends."""
+    tools = make_tools(workspace)
+    try:
+        started = time.monotonic()
+        data = ok(tools.execute("Bash", {"command": "sleep 3; echo done", "background": True}))
+        assert time.monotonic() - started < 2.5
+        assert data["backgrounded"] is True and data["status"] == "running"
+        assert tools.background.running_count == 1
+    finally:
+        tools.close()
+    assert tools.background.running_count == 0
+
+
+def test_bash_background_switch_reports_a_command_that_ends_at_once(workspace: Path) -> None:
+    """A command that finishes inside the hand-off second returns its own result."""
+    tools = make_tools(workspace)
+    try:
+        data = ok(tools.execute("Bash", {"command": "echo quick; exit 7", "background": True}))
+        assert "backgrounded" not in data
+        assert data["exit_code"] == 7 and data["stdout"] == "quick\n"
+        assert tools.background.running_count == 0
+    finally:
+        tools.close()
+
+
+def test_bash_timeout_given_in_milliseconds(workspace: Path) -> None:
+    """Other agents name the same parameter in milliseconds: such a value is
+    read in that unit and the result says so."""
+    tools = make_tools(workspace)
+    try:
+        started = time.monotonic()
+        result = tools.execute("Bash", {"command": "sleep 4; echo late", "timeout_ms": 1000})
+        assert time.monotonic() - started < 3
+        assert ok(result)["backgrounded"] is True
+        assert result["note"] == (
+            'Parameter \'timeout\' was sent as {"timeout_ms": 1000} and applied as 1.'
+        )
+    finally:
+        tools.close()
+    result = tools.execute("Bash", {"command": "echo hi", "timeout": MAX_BASH_TIMEOUT_SECONDS + 1})
+    assert ok(result)["stdout"] == "hi\n"
+    assert result["note"] == (
+        f"Parameter 'timeout' is in seconds (at most {MAX_BASH_TIMEOUT_SECONDS});"
+        f" {MAX_BASH_TIMEOUT_SECONDS + 1} was read as milliseconds and applied as 1."
+    )
 
 
 def test_bash_hard_timeout_kills_process_group_and_notifies(

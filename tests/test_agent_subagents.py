@@ -170,8 +170,8 @@ def test_sync_subagents_use_isolated_history_and_enforce_role_tools(tmp_path, mo
                 assert names == {"Glob", "Grep", "Read", "WebFetch", "WebSearch", "Bash"}
                 if not results(history):
                     return [
-                        ToolCall("bad-edit", "Edit", {"path": "note.txt"}),
-                        ToolCall("bad-write", "Write", {"path": "test.txt", "content": "bad"}),
+                        ToolCall("bad-edit", "Edit", {"file_path": "note.txt"}),
+                        ToolCall("bad-write", "Write", {"file_path": "test.txt", "content": "bad"}),
                         call("bad-sub", "nested"),
                         ToolCall("run-bash", "Bash", {"command": "echo explore-bash"}),
                     ]
@@ -188,8 +188,16 @@ def test_sync_subagents_use_isolated_history_and_enforce_role_tools(tmp_path, mo
                 assert "Complete the assigned task" in history[0]["content"]
                 if not results(history):
                     return [
-                        ToolCall("ok-write", "Write", {"path": "created.txt", "content": "hi\n"}),
-                        ToolCall("ok-edit", "Edit", {"path": "note.txt", "old_text": "before", "new_text": "after"}),
+                        ToolCall("ok-write", "Write", {"file_path": "created.txt", "content": "hi\n"}),
+                        ToolCall(
+                            "ok-edit",
+                            "Edit",
+                            {
+                                "file_path": "note.txt",
+                                "old_string": "before",
+                                "new_string": "after",
+                            },
+                        ),
                         call("bad-sub", "nested"),
                     ]
                 paired = results(history)
@@ -260,7 +268,7 @@ def test_sync_subagents_use_isolated_history_and_enforce_role_tools(tmp_path, mo
     legacy_explore = legacy_tools.load_subagent_roles().get("explore")
     assert legacy_explore.tools == {"Glob", "Grep", "Read", "WebFetch", "WebSearch", "Bash"}
     legacy_child = legacy_tools.for_subagent(legacy_explore.tools)
-    assert legacy_child.execute("Write", {"path": "x.txt", "content": "no"})["error"]["code"] == "unknown_tool"
+    assert legacy_child.execute("Write", {"file_path": "x.txt", "content": "no"})["error"]["code"] == "unknown_tool"
     assert legacy_child.execute("Subagent", {"role": "general", "task": "no"})["error"]["code"] == "unknown_tool"
 
 
@@ -640,8 +648,8 @@ def test_subagent_skill_scope_excludes_builtin_snow_and_supports_custom_exclusio
     # Root can discover, resolve and Read builtin snow as well as other skills.
     assert "- snow [builtin] " in root_tools.primer()
     assert root_tools.resolve_skill("/snow") is not None
-    assert root_tools.execute("Read", {"path": str(builtin_snow.path)})["ok"] is True
-    assert root_tools.execute("Read", {"path": "snow-alias.md"})["ok"] is True
+    assert root_tools.execute("Read", {"file_path": str(builtin_snow.path)})["ok"] is True
+    assert root_tools.execute("Read", {"file_path": "snow-alias.md"})["ok"] is True
 
     # Verify child toolset directly for discovery, resolution and Read blocking.
     child_tools = root_tools.for_subagent(frozenset({"Read", "Bash"}))
@@ -653,9 +661,9 @@ def test_subagent_skill_scope_excludes_builtin_snow_and_supports_custom_exclusio
         assert entry is not None
         assert f"- {kept} [{entry.source}] " in child_tools.primer()
         assert child_tools.resolve_skill(f"/{kept}") is not None
-        assert child_tools.execute("Read", {"path": str(entry.path)})["ok"] is True
+        assert child_tools.execute("Read", {"file_path": str(entry.path)})["ok"] is True
     for blocked_path in (str(builtin_snow.path), "snow-alias.md"):
-        res = child_tools.execute("Read", {"path": blocked_path})
+        res = child_tools.execute("Read", {"file_path": blocked_path})
         assert res["ok"] is False and res["error"]["code"] == "skill_not_allowed"
 
     # Independent project or global snow override stays available to children,
@@ -664,17 +672,17 @@ def test_subagent_skill_scope_excludes_builtin_snow_and_supports_custom_exclusio
     assert child_tools.list_skills().find("snow").source == "project"
     assert child_tools.resolve_skill("/snow").source == "project"
     assert "- snow [project] " in child_tools.primer()
-    assert child_tools.execute("Read", {"path": str(proj_snow)})["ok"] is True
-    assert child_tools.execute("Read", {"path": str(builtin_snow.path)})["error"]["code"] == "skill_not_allowed"
-    assert child_tools.execute("Read", {"path": "snow-alias.md"})["error"]["code"] == "skill_not_allowed"
+    assert child_tools.execute("Read", {"file_path": str(proj_snow)})["ok"] is True
+    assert child_tools.execute("Read", {"file_path": str(builtin_snow.path)})["error"]["code"] == "skill_not_allowed"
+    assert child_tools.execute("Read", {"file_path": "snow-alias.md"})["error"]["code"] == "skill_not_allowed"
     proj_snow.unlink()
     proj_snow.parent.rmdir()
 
     glob_snow = _write_skill(global_skills_dir(config), "snow", "Global snow.")
     assert child_tools.list_skills().find("snow").source == "global"
     assert child_tools.resolve_skill("/snow").source == "global"
-    assert child_tools.execute("Read", {"path": str(glob_snow)})["ok"] is True
-    assert child_tools.execute("Read", {"path": str(builtin_snow.path)})["error"]["code"] == "skill_not_allowed"
+    assert child_tools.execute("Read", {"file_path": str(glob_snow)})["ok"] is True
+    assert child_tools.execute("Read", {"file_path": str(builtin_snow.path)})["error"]["code"] == "skill_not_allowed"
     glob_snow.unlink()
     glob_snow.parent.rmdir()
 
@@ -691,8 +699,8 @@ def test_subagent_skill_scope_excludes_builtin_snow_and_supports_custom_exclusio
     assert filtered_root.list_skills().find("layered") is None
     assert filtered_root.resolve_skill("/layered") is None
     assert filtered_root.list_skills().find("snow").source == "builtin"
-    assert filtered_root.execute("Read", {"path": str(layered_proj)})["error"]["code"] == "skill_not_allowed"
-    assert filtered_root.execute("Read", {"path": "layered-link.md"})["error"]["code"] == "skill_not_allowed"
+    assert filtered_root.execute("Read", {"file_path": str(layered_proj)})["error"]["code"] == "skill_not_allowed"
+    assert filtered_root.execute("Read", {"file_path": "layered-link.md"})["error"]["code"] == "skill_not_allowed"
 
     # End-to-end scripted turn across explore, general, and custom subagents.
     async def script(entry, history, schemas, key, thinking):
@@ -705,10 +713,10 @@ def test_subagent_skill_scope_excludes_builtin_snow_and_supports_custom_exclusio
             assert "- skill-creator [builtin] " in system
             if not results(history):
                 return [
-                    ToolCall("read-snow", "Read", {"path": str(builtin_snow.path)}),
-                    ToolCall("read-alias", "Read", {"path": "snow-alias.md"}),
-                    ToolCall("read-layered", "Read", {"path": str(layered_proj)}),
-                    ToolCall("read-proj", "Read", {"path": str(project_skills_dir(tmp_path) / "proj-skill" / "SKILL.md")}),
+                    ToolCall("read-snow", "Read", {"file_path": str(builtin_snow.path)}),
+                    ToolCall("read-alias", "Read", {"file_path": "snow-alias.md"}),
+                    ToolCall("read-layered", "Read", {"file_path": str(layered_proj)}),
+                    ToolCall("read-proj", "Read", {"file_path": str(project_skills_dir(tmp_path) / "proj-skill" / "SKILL.md")}),
                 ]
             paired = results(history)
             assert paired["read-snow"]["error"]["code"] == "skill_not_allowed"

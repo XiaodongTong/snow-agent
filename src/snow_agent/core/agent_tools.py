@@ -3,17 +3,20 @@
 Implements the six workspace tools the model may call during an agent
 round - ``Glob``, ``Grep``, ``Read``, ``Write``, ``Edit`` and ``Bash`` - as
 one ``WorkspaceTools`` instance bound to a single workspace root. The Edit
-replacement engine lives in :mod:`~snow_agent.core.agent_edit` and the Bash
-process runner in :mod:`~snow_agent.core.agent_shell`; both reuse this
+replacement engine lives in :mod:`~snow_agent.core.agent_edit`, the Bash
+process runner in :mod:`~snow_agent.core.agent_shell` and the ignore rules
+of file discovery in :mod:`~snow_agent.core.agent_ignore`; all reuse this
 module's path-resolution boundary, atomic writer and result-envelope
 contract, and their size caps are documented there. Paths follow ordinary
 filesystem semantics: relative paths anchor at the workspace root, absolute
 paths and ``..`` are honored as given, symlinks are followed on direct
 access and traversal follows them with loop protection, and no path -
 inside or outside the workspace, including ``.git/`` or ``.env`` style
-entries and key files - is blocked. Results report files inside the
-workspace as workspace-relative posix paths and files outside it as
-normalized absolute posix paths.
+entries and key files - is blocked on direct access. Glob and Grep discover
+files the way ``git status`` does (ignore files honored, ``.git`` never
+entered), and Glob additionally skips hidden entries unless asked. Results
+report files inside the workspace as workspace-relative posix paths and
+files outside it as normalized absolute posix paths.
 
 Tool failures are returned to the model as ``{"ok": False, "error": ...}``
 result objects and never raised - only contract violations outside a tool
@@ -24,16 +27,18 @@ command text or file contents.
 Return-size caps are module constants; every capped result carries
 ``truncated: true`` plus a ``note`` naming the limit that hit:
 
-- ``MAX_GLOB_ENTRIES`` paths per Glob (200)
-- ``MAX_GREP_MATCHES`` matches per Grep (200)
+- ``MAX_GLOB_ENTRIES`` paths per Glob (200) and ``MAX_GLOB_BYTES`` of
+  serialized paths
+- ``MAX_GREP_MATCHES`` matches or files per Grep (200) and
+  ``MAX_GREP_OUTPUT_BYTES`` of serialized matches
 - ``MAX_GREP_SCAN_BYTES`` scanned bytes per Grep file (512 KiB)
-- ``MAX_GREP_TOTAL_SCAN_BYTES`` scanned bytes per Grep call (8 MiB)
-- ``MAX_READ_LINES`` lines per Read window (2000; also the schema max for
-  ``line_count`` and the default window)
-- ``MAX_READ_BYTES`` returned bytes per Read (256 KiB)
+- ``MAX_GREP_TOTAL_SCAN_BYTES`` scanned bytes per Grep call (64 MiB)
+- ``MAX_READ_LINES`` lines per Read (2000; also the schema max for ``limit``)
+- ``MAX_READ_BYTES`` of serialized line entries per Read (a larger file
+  continues at the line number the result names)
 - ``MAX_READ_SKIP_BYTES`` raw bytes one Read call reads while skipping ahead
-  or reading past the window (8 MiB; deeper content returns a truncated
-  marker instead of scanning the whole file)
+  to ``offset`` (8 MiB; deeper content returns a truncated marker instead of
+  scanning the whole file)
 - ``MAX_LINE_BYTES`` buffered bytes of one physical line (1 MiB; longer
   lines are delivered truncated with a marker and their remainder is
   skipped in raw byte space)
@@ -42,6 +47,11 @@ Return-size caps are module constants; every capped result carries
   text is marked with an ellipsis)
 - Edit: ``MAX_EDIT_TEXT_BYTES`` / ``MAX_EDIT_FILE_BYTES`` in
   ``agent_edit``; Bash: ``MAX_BASH_*`` in ``agent_shell``
+
+The listing caps are serialized sizes: the loop bounds one tool result at
+64 KiB and replaces a larger one with a clipped marker, so Glob, Grep and
+Read keep a page under ``TOOL_RESULT_PAGE_BYTES`` as serialized, structure
+and escaped characters included.
 """
 
 from __future__ import annotations
@@ -49,19 +59,23 @@ from __future__ import annotations
 import codecs
 import contextlib
 import copy
+import difflib
 import os
 import posixpath
 import re
 import stat
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, NamedTuple
 
 from .agent_background import BackgroundCommandManager
 from .agent_edit import apply_edit, build_diff_display
+from .agent_ignore import glob_regex, iter_files
 from .agent_shell import BashTool
+from .agent_tool_params import canonical_arguments
+from .agent_tool_results import TOOL_RESULT_PAGE_BYTES, serialized_bytes
 from .agent_tool_schemas import (
     MAX_READ_LINES,
     MAX_WRITE_BYTES,
@@ -77,17 +91,24 @@ from .logutil import log_event
 
 #: Maximum number of paths returned by one Glob call.
 MAX_GLOB_ENTRIES = 200
+#: Maximum serialized size of the paths one Glob returns.
+MAX_GLOB_BYTES = TOOL_RESULT_PAGE_BYTES
 #: Maximum number of match objects returned by one Grep call.
 MAX_GREP_MATCHES = 200
 #: Maximum number of raw bytes scanned per file by Grep.
 MAX_GREP_SCAN_BYTES = 512 * 1024
 #: Maximum combined number of raw bytes scanned by one Grep call.
-MAX_GREP_TOTAL_SCAN_BYTES = 8 * 1024 * 1024
-#: Maximum number of returned content bytes per Read call.
-MAX_READ_BYTES = 256 * 1024
+MAX_GREP_TOTAL_SCAN_BYTES = 64 * 1024 * 1024
+#: Maximum serialized size of the line entries one Read returns, kept below
+#: the loop's bound on a tool result; a larger file continues at the line
+#: number the result names.
+MAX_READ_BYTES = TOOL_RESULT_PAGE_BYTES
+#: Maximum serialized size of the matches one Grep returns before it is cut
+#: short.
+MAX_GREP_OUTPUT_BYTES = TOOL_RESULT_PAGE_BYTES
 #: Maximum raw bytes one Read call reads from the file while skipping ahead
-#: to ``start_line`` or reading past the returned window; content beyond the
-#: budget returns a truncated marker instead of scanning the whole file.
+#: to ``offset``; content beyond the budget returns a truncated marker
+#: instead of scanning the whole file.
 MAX_READ_SKIP_BYTES = 8 * 1024 * 1024
 #: Maximum buffered bytes of one physical line; longer lines are delivered
 #: truncated (with a marker) and their remainder is skipped in raw byte
@@ -116,38 +137,43 @@ class FileChange:
     change: str
 
 
-def _segment_regex(segment: str) -> str:
-    """Translate one glob segment: '*' and '?' stay within the segment."""
-    out: list[str] = []
-    for char in segment:
-        if char == "*":
-            out.append("[^/]*")
-        elif char == "?":
-            out.append("[^/]")
+def _entry_bytes(number: int, text: str) -> int:
+    """Serialized size of one Read line entry, separators included."""
+    return serialized_bytes({"line": number, "text": text}) + 2
+
+
+def _clip_entry(number: int, text: str, budget: int) -> tuple[str, int]:
+    """The longest start of ``text`` whose entry fits ``budget`` bytes."""
+    low, high = 0, len(text)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if _entry_bytes(number, text[:middle]) <= budget:
+            low = middle
         else:
-            out.append(re.escape(char))
-    return "".join(out)
+            high = middle - 1
+    clipped = text[:low]
+    return clipped, _entry_bytes(number, clipped)
 
 
-def _glob_to_regex(pattern: str) -> re.Pattern[str]:
-    """Translate a workspace glob ('*', '?', '**' segments) to an anchored regex.
+def _fit_list(items: list[str], most: int, budget: int) -> list[str]:
+    """The first items of a listing that fit a count and a serialized size."""
+    kept: list[str] = []
+    used = 0
+    for item in items:
+        cost = serialized_bytes(item) + 2
+        if len(kept) >= most or used + cost > budget:
+            break
+        kept.append(item)
+        used += cost
+    return kept
 
-    A non-final '**' segment matches zero or more whole path segments, so
-    'a/**/b' also matches 'a/b'; a final '**' matches everything below.
-    """
-    segments = pattern.split("/")
-    pieces: list[str] = []
-    for index, segment in enumerate(segments):
-        is_last = index == len(segments) - 1
-        if segment == "**":
-            pieces.append(".*" if is_last else r"(?:(?:[^/]+/)+)?")
-            if not is_last:
-                continue  # the group consumes its own separators
-        else:
-            pieces.append(_segment_regex(segment))
-            if not is_last:
-                pieces.append("/")
-    return re.compile("^" + "".join(pieces) + "$")
+
+def _names_hidden(pattern: str) -> bool:
+    """Whether a glob pattern names a hidden entry, e.g. ``.github/**/*.yml``."""
+    return any(
+        segment.startswith(".") and segment not in (".", "..")
+        for segment in pattern.split("/")
+    )
 
 
 def _clip_utf8(text: str, budget: int) -> tuple[str, int]:
@@ -330,6 +356,15 @@ class _LineReader:
             self._mid_line_cut = True
 
 
+class _Scan(NamedTuple):
+    """What one Grep file scan found."""
+
+    scanned: int  # raw bytes read
+    found: list[tuple[int, str]]  # ``(line number, line text)`` pairs
+    cut: bool  # content was left unread past the byte budget
+    line_cut: bool  # a delivered line was shorter than in the file
+
+
 class WorkspaceTools:
     """The six workspace tools (Glob / Grep / Read / Write / Edit / Bash).
 
@@ -338,9 +373,9 @@ class WorkspaceTools:
     failures come back as ``{"ok": False, "error": {"code", "message"}}``
     envelopes with codes ``unknown_tool``, ``invalid_params``, ``not_found``,
     ``not_a_directory``, ``not_regular_file``, ``not_utf8``,
-    ``invalid_regex``, ``old_text_not_found``, ``old_text_not_unique``,
-    ``content_too_large`` and ``io_error``; ``execute`` never raises for
-    them.
+    ``invalid_regex``, ``old_string_not_found``, ``old_string_not_unique``,
+    ``no_change``, ``content_too_large`` and ``io_error``; ``execute``
+    never raises for them.
     """
 
     def __init__(
@@ -394,7 +429,10 @@ class WorkspaceTools:
         self._last_display = None
         schema = SCHEMA_BY_NAME.get(name) if isinstance(name, str) else None
         if schema is None:
-            result = tool_error("unknown_tool", f"Unknown tool {name!r}.")
+            result = tool_error(
+                "unknown_tool",
+                f"Unknown tool {name!r}. Available tools: {', '.join(SCHEMA_BY_NAME)}.",
+            )
         else:
             try:
                 result = self._dispatch(name, params)
@@ -439,43 +477,65 @@ class WorkspaceTools:
     # ---- dispatch ---------------------------------------------------------------
 
     def _dispatch(self, name: str, params: dict) -> dict[str, Any]:
-        """Run one validated tool call and return its full result envelope."""
+        """Run one tool call and return its full result envelope.
+
+        The arguments are first mapped onto the declared names and types
+        (:mod:`~snow_agent.core.agent_tool_params`); the result's ``note``
+        tells the model what that changed and which keys stayed unknown.
+        """
         schema = SCHEMA_BY_NAME[name]
-        ignored = validate_params(schema, params)
+        if not isinstance(params, dict):
+            raise ToolFailure("invalid_params", "Tool parameters must be a JSON object.")
+        args, repairs = canonical_arguments(name, params)
+        ignored = validate_params(schema, args)
         try:
-            result = self._run(name, params)
+            result = self._run(name, args)
         except ToolFailure as failure:
             result = tool_error(failure.code, failure.message)
-        note = ignored_parameters_note(schema, ignored)
-        if note is not None:
-            result["note"] = note
+        notes = list(repairs)
+        ignored_note = ignored_parameters_note(schema, ignored)
+        if ignored_note is not None:
+            notes.append(ignored_note)
+        if notes:
+            result["note"] = " ".join(notes)
         return result
 
-    def _run(self, name: str, params: dict) -> dict[str, Any]:
+    def _run(self, name: str, args: dict) -> dict[str, Any]:
         if name == "Glob":
-            return {"ok": True, "data": self._glob(params["pattern"], params.get("path"))}
+            return {
+                "ok": True,
+                "data": self._glob(
+                    args["pattern"], args.get("path"), bool(args.get("hidden", False))
+                ),
+            }
         if name == "Grep":
             return {
                 "ok": True,
                 "data": self._grep(
-                    params["query"],
-                    params["pattern"],
-                    bool(params.get("regex", False)),
-                    params.get("path"),
+                    args["pattern"],
+                    args.get("path"),
+                    args.get("glob"),
+                    bool(args.get("ignore_case", False)),
+                    args.get("output_mode") == "files_with_matches",
+                    bool(args.get("literal", False)),
                 ),
             }
         if name == "Read":
             return {
                 "ok": True,
-                "data": self._read(
-                    params["path"], params.get("start_line"), params.get("line_count")
-                ),
+                "data": self._read(args["file_path"], args.get("offset"), args.get("limit")),
             }
         if name == "Write":
-            return {"ok": True, "data": self._write(params["path"], params["content"])}
+            return {"ok": True, "data": self._write(args["file_path"], args["content"])}
         if name == "Edit":
-            return apply_edit(self, params["path"], params["old_text"], params["new_text"])
-        return self._bash.execute(params)
+            return apply_edit(
+                self,
+                args["file_path"],
+                args["old_string"],
+                args["new_string"],
+                bool(args.get("replace_all", False)),
+            )
+        return self._bash.execute(args)
 
     # ---- shared path resolution -------------------------------------------------
 
@@ -490,7 +550,7 @@ class WorkspaceTools:
     def _direct_target(self, raw: str, base: Path | None = None) -> tuple[Path, str]:
         """Resolve a direct path argument; return (absolute target, display).
 
-        Ordinary filesystem semantics: ``\\x00`` is the only rejected byte
+        Ordinary filesystem semantics: ``\x00`` is the only rejected byte
         (``invalid_params``), relative paths anchor at ``base`` when given
         (the directory a Glob / Grep ``path`` names) and at the workspace
         root otherwise, absolute paths and ``..`` are honored as given, and
@@ -503,12 +563,42 @@ class WorkspaceTools:
         resolved = target.resolve()
         return resolved, self._display_path(resolved)
 
+    def missing_file_message(self, target: Path, display: str) -> str:
+        """``File not found`` for ``display``, plus similar names that exist."""
+        message = f"File not found: {display!r}."
+        close = self._similar_names(target)
+        return f"{message} Did you mean: {', '.join(close)}?" if close else message
+
+    def _similar_names(self, target: Path) -> list[str]:
+        """Display paths of up to three existing files named like ``target``.
+
+        The same name in another letter case counts first; otherwise the
+        closest names in the file's directory and in the workspace root.
+        """
+        names: dict[str, Path] = {}
+        for directory in dict.fromkeys((target.parent, self._root)):
+            try:
+                entries = list(os.scandir(directory))
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.name != target.name and entry.is_file():
+                    names.setdefault(entry.name, Path(entry.path))
+        wanted = target.name
+        folded = [name for name in names if name.lower() == wanted.lower()]
+        close = folded + [
+            name
+            for name in difflib.get_close_matches(wanted, list(names), n=3, cutoff=0.6)
+            if name not in folded
+        ]
+        return [self._display_path(names[name]) for name in close[:3]]
+
     def _stat_regular(self, target: Path, display: str) -> os.stat_result:
         """``os.stat`` with the shared error classification for direct targets."""
         try:
             st = os.stat(target)
         except FileNotFoundError as err:
-            raise ToolFailure("not_found", f"Path {display!r} does not exist.") from err
+            raise ToolFailure("not_found", self.missing_file_message(target, display)) from err
         except NotADirectoryError as err:
             raise ToolFailure(
                 "not_a_directory",
@@ -517,57 +607,44 @@ class WorkspaceTools:
         except OSError as err:
             raise ToolFailure("io_error", f"Cannot inspect {display!r}.") from err
         if not stat.S_ISREG(st.st_mode):
-            raise ToolFailure("not_regular_file", f"Path {display!r} is not a regular file.")
+            if stat.S_ISDIR(st.st_mode):
+                raise ToolFailure(
+                    "not_regular_file",
+                    f"{display!r} is a directory, not a file; use Glob to list it.",
+                )
+            raise ToolFailure("not_regular_file", f"{display!r} is not a regular file.")
         return st
 
-    # ---- traversal ---------------------------------------------------------------
+    def _stat_path(self, target: Path, display: str, what: str) -> os.stat_result:
+        """``os.stat`` of a path argument, classified when it cannot be reached."""
+        try:
+            return os.stat(target)
+        except FileNotFoundError as err:
+            raise ToolFailure("not_found", f"{what} does not exist: {display!r}.") from err
+        except NotADirectoryError as err:
+            raise ToolFailure(
+                "not_a_directory",
+                f"A parent component of {display!r} is not a directory.",
+            ) from err
+        except OSError as err:
+            raise ToolFailure("io_error", f"Cannot inspect {display!r}.") from err
 
-    def _iter_files(self, base: Path) -> Iterator[Path]:
-        """Yield absolute paths of the regular files under ``base``.
+    def _search_directory(self, path: str | None) -> Path | None:
+        """The directory a Glob ``path`` names; ``None`` keeps the workspace.
 
-        Symlinks are followed: directory symlinks are traversed (guarded by
-        a visited set of ``(st_dev, st_ino)`` directory ids so a loop back
-        through an ancestor terminates) and file symlinks are listed when
-        they point at a regular file. Unreadable directories are skipped
-        silently.
+        A path that is missing or not a directory fails the call: an empty
+        listing would not tell the two apart.
         """
-        stack = [str(base)]
-        visited: set[tuple[int, int]] = set()
-        while stack:
-            directory = stack.pop()
-            try:
-                st = os.stat(directory)
-            except OSError:
-                continue
-            marker = (st.st_dev, st.st_ino)
-            if marker in visited:
-                continue
-            visited.add(marker)
-            try:
-                entries = list(os.scandir(directory))
-            except OSError:
-                continue
-            for entry in entries:
-                try:
-                    if entry.is_dir(follow_symlinks=True):
-                        stack.append(entry.path)
-                    elif entry.is_file(follow_symlinks=True):
-                        yield Path(entry.path)
-                except OSError:
-                    continue
+        if path is None:
+            return None
+        target, display = self._direct_target(path)
+        if not stat.S_ISDIR(self._stat_path(target, display, "Search path").st_mode):
+            raise ToolFailure(
+                "not_a_directory", f"Search path is not a directory: {display!r}."
+            )
+        return target
 
     # ---- Glob ----------------------------------------------------------------------
-
-    def _search_base(self, path: str | None) -> Path | None:
-        """The directory a Glob / Grep ``pattern`` is relative to.
-
-        ``None`` (no ``path`` argument) keeps the workspace root; otherwise
-        it is an ordinary path argument (relative to the workspace, absolute
-        paths and ``..`` honored, symlinks followed). A directory that does
-        not exist simply matches nothing, like a pattern whose static prefix
-        is missing.
-        """
-        return None if path is None else self._direct_target(path)[0]
 
     def _glob_base(
         self, pattern: str, directory: Path | None = None
@@ -586,7 +663,7 @@ class WorkspaceTools:
             (
                 index
                 for index, segment in enumerate(segments)
-                if "*" in segment or "?" in segment
+                if any(char in segment for char in "*?[")
             ),
             len(segments) - 1,
         )
@@ -598,185 +675,227 @@ class WorkspaceTools:
             base = (self._root if directory is None else directory).joinpath(*prefix).resolve()
         return base, tail
 
-    def _glob(self, pattern: str, path: str | None = None) -> dict[str, Any]:
-        base, tail = self._glob_base(pattern, self._search_base(path))
-        regex = _glob_to_regex(tail)
+    def _glob(
+        self, pattern: str, path: str | None = None, hidden: bool = False
+    ) -> dict[str, Any]:
+        base, tail = self._glob_base(pattern, self._search_directory(path))
+        matching: list[str] = []
         paths: list[str] = []
-        for candidate in self._iter_files(base):
-            if regex.match(candidate.relative_to(base).as_posix()):
-                paths.append(self._display_path(candidate))
-        paths.sort()
-        truncated = len(paths) > MAX_GLOB_ENTRIES
-        data: dict[str, Any] = {"paths": paths[:MAX_GLOB_ENTRIES], "truncated": truncated}
+        note: str | None = None
+        if base.is_dir():
+            regex = glob_regex(tail)
+            matching = sorted(
+                self._display_path(candidate)
+                for candidate, _parts in iter_files(
+                    base, self._root, hidden=hidden or _names_hidden(pattern)
+                )
+                if regex.fullmatch(candidate.relative_to(base).as_posix())
+            )
+            paths = _fit_list(matching, MAX_GLOB_ENTRIES, MAX_GLOB_BYTES)
+        else:
+            # The pattern names a directory of its own: say so instead of
+            # returning a listing that merely looks empty.
+            shown = self._display_path(base)
+            note = (
+                f"{shown!r} is not a directory."
+                if base.exists()
+                else f"Directory {shown!r} does not exist."
+            )
+        truncated = len(matching) > len(paths)
+        data: dict[str, Any] = {"paths": paths, "truncated": truncated}
         if truncated:
-            data["note"] = f"Result truncated to the first {MAX_GLOB_ENTRIES} matching paths."
+            cut = f"Result truncated to the first {len(paths)} matching paths."
+            note = cut if note is None else f"{note} {cut}"
+        if note is not None:
+            data["note"] = note
         return data
 
     # ---- Grep ----------------------------------------------------------------------
 
-    def _matcher(self, query: str, regex: bool) -> Any:
-        """The per-line predicate for one Grep call; literal substring by default."""
-        if not regex:
-            return lambda line: query in line
+    def _matcher(self, pattern: str, *, literal: bool, ignore_case: bool) -> re.Pattern[str]:
+        """The per-line regular expression for one Grep call."""
         try:
-            compiled = re.compile(query)
+            return re.compile(
+                re.escape(pattern) if literal else pattern,
+                re.IGNORECASE if ignore_case else 0,
+            )
         except re.error as err:
             raise ToolFailure(
                 "invalid_regex",
-                f"Invalid regular expression {query!r}: {err}. Fix the"
-                " pattern, or drop regex=true to search for a literal"
-                " substring.",
+                f"Invalid regular expression {pattern!r}: {err}. Fix the"
+                " pattern, or set literal=true to search for exact text.",
             ) from err
-        return lambda line: compiled.search(line) is not None
 
     def _grep(
-        self, query: str, pattern: str, regex: bool = False, path: str | None = None
+        self,
+        pattern: str,
+        path: str | None = None,
+        glob: str | None = None,
+        ignore_case: bool = False,
+        files_only: bool = False,
+        literal: bool = False,
     ) -> dict[str, Any]:
-        matcher = self._matcher(query, regex)
-        directory = self._search_base(path)
-        if "*" not in pattern and "?" not in pattern:
-            return self._grep_single_file(pattern, matcher, directory)
-        base, tail = self._glob_base(pattern, directory)
-        glob_regex = _glob_to_regex(tail)
-        candidates = [
-            candidate
-            for candidate in self._iter_files(base)
-            if glob_regex.match(candidate.relative_to(base).as_posix())
-        ]
-        candidates.sort(key=self._display_path)
+        regex = self._matcher(pattern, literal=literal, ignore_case=ignore_case)
+        if glob is not None and "\x00" in glob:
+            raise ToolFailure("invalid_params", "glob must not contain null bytes.")
+        candidates: list[tuple[Path, str]]
+        single: tuple[Path, str] | None = None
+        base = self._root
+        if path is not None:
+            target, display = self._direct_target(path)
+            if stat.S_ISDIR(self._stat_path(target, display, "Search path").st_mode):
+                base = target
+            else:
+                # One file named outright is searched alone.
+                self._stat_regular(target, display)
+                single = (target, display)
+        if single is not None:
+            candidates = [single]
+        else:
+            # Like gitignore, a filter without a slash matches at any depth.
+            glob_re = None if glob is None else glob_regex(glob if "/" in glob else f"**/{glob}")
+            candidates = [
+                (candidate, self._display_path(candidate))
+                for candidate, _parts in iter_files(base, self._root, hidden=True)
+                if glob_re is None
+                or glob_re.fullmatch(candidate.relative_to(base).as_posix())
+            ]
+        candidates.sort(key=lambda item: item[1])
         matches: list[dict[str, Any]] = []
-        reasons: list[str] = []
+        files: list[str] = []
+        notes: list[str] = []
         total_bytes = 0
-        for candidate in candidates:
-            if len(matches) >= MAX_GREP_MATCHES:
-                reasons.append(f"Stopped at the {MAX_GREP_MATCHES}-match limit.")
-                break
-            if total_bytes >= MAX_GREP_TOTAL_SCAN_BYTES:
-                reasons.append(
+        size = 0
+        reason: str | None = None
+        for candidate, display in candidates:
+            kept = files if files_only else matches
+            if len(kept) >= MAX_GREP_MATCHES:
+                what = "file" if files_only else "match"
+                reason = f"Stopped at the {MAX_GREP_MATCHES}-{what} limit."
+            elif size >= MAX_GREP_OUTPUT_BYTES:
+                reason = "Stopped at the output size limit."
+            elif total_bytes >= MAX_GREP_TOTAL_SCAN_BYTES:
+                reason = (
                     f"Stopped scanning at the {MAX_GREP_TOTAL_SCAN_BYTES}-byte total limit."
                 )
+            if reason is not None:
                 break
-            display = self._display_path(candidate)
-            result = self._scan_file(
+            scan = self._scan_file(
                 candidate,
-                display,
-                matcher,
+                regex,
                 MAX_GREP_TOTAL_SCAN_BYTES - total_bytes,
+                first_only=files_only,
             )
-            if result is None:
+            if scan is None:
+                if single is not None:
+                    raise ToolFailure(
+                        "not_utf8", f"File {display!r} is not valid UTF-8 text."
+                    )
                 continue  # unreadable or non-UTF-8 files are skipped
-            scanned, file_matches, scan_truncated, line_cut = result
-            total_bytes += scanned
-            matches.extend(file_matches)
-            if scan_truncated:
-                reasons.append(
-                    f"File {display!r} was truncated at the"
-                    f" {MAX_GREP_SCAN_BYTES}-byte scan limit."
+            total_bytes += scan.scanned
+            if scan.cut:
+                notes.append(f"File {display!r} was not fully scanned.")
+            if scan.line_cut:
+                notes.append(
+                    f"A matching line in {display!r} exceeded the"
+                    f" {MAX_LINE_BYTES}-byte per-line limit and was cut."
                 )
-            if line_cut:
-                reasons.append(
-                    f"File {display!r} had a line truncated at the"
-                    f" {MAX_LINE_BYTES}-byte per-line limit."
-                )
-            if len(matches) > MAX_GREP_MATCHES:
-                del matches[MAX_GREP_MATCHES:]
-                reasons.append(f"Stopped at the {MAX_GREP_MATCHES}-match limit.")
+            if files_only:
+                if not scan.found:
+                    continue
+                cost = serialized_bytes(display) + 2
+                if size + cost > MAX_GREP_OUTPUT_BYTES:
+                    reason = "Stopped at the output size limit."
+                    break
+                files.append(display)
+                size += cost
+                continue
+            for number, text in scan.found:
+                cost = serialized_bytes({"path": display, "line": number, "text": text}) + 2
+                if len(matches) >= MAX_GREP_MATCHES:
+                    reason = f"Stopped at the {MAX_GREP_MATCHES}-match limit."
+                elif size + cost > MAX_GREP_OUTPUT_BYTES:
+                    reason = "Stopped at the output size limit."
+                if reason is not None:
+                    break
+                matches.append({"path": display, "line": number, "text": text})
+                size += cost
+            if reason is not None:
                 break
-        data: dict[str, Any] = {"matches": matches, "truncated": bool(reasons)}
-        if reasons:
-            data["note"] = " ".join(reasons)
-        return data
-
-    def _grep_single_file(
-        self, pattern: str, matcher: Any, directory: Path | None = None
-    ) -> dict[str, Any]:
-        target, display = self._direct_target(pattern, directory)
-        self._stat_regular(target, display)
-        result = self._scan_file(target, display, matcher, MAX_GREP_TOTAL_SCAN_BYTES)
-        if result is None:
-            raise ToolFailure("not_utf8", f"File {display!r} is not valid UTF-8 text.")
-        _, file_matches, scan_truncated, line_cut = result
-        reasons: list[str] = []
-        truncated = scan_truncated or line_cut
-        if scan_truncated:
-            reasons.append(
-                f"File was truncated at the {MAX_GREP_SCAN_BYTES}-byte scan limit."
-            )
-        if line_cut:
-            reasons.append(
-                f"A line was truncated at the {MAX_LINE_BYTES}-byte per-line limit."
-            )
-        if len(file_matches) > MAX_GREP_MATCHES:
-            del file_matches[MAX_GREP_MATCHES:]
-            truncated = True
-            reasons.append(f"Stopped at the {MAX_GREP_MATCHES}-match limit.")
-        data: dict[str, Any] = {"matches": file_matches, "truncated": truncated}
-        if reasons:
-            data["note"] = " ".join(reasons)
+        if reason is not None:
+            notes.append(reason)
+        data: dict[str, Any] = {
+            "matches": matches,
+            "files": files,
+            "truncated": bool(notes),
+        }
+        if notes:
+            data["note"] = " ".join(notes)
         return data
 
     def _scan_file(
-        self, target: Path, rel: str, matcher: Any, byte_budget: int
-    ) -> tuple[int, list[dict[str, Any]], bool, bool] | None:
-        """Scan one file with the per-line ``matcher`` predicate.
-
-        Returns ``(bytes_scanned, matches, scan_truncated, line_cut)`` or
-        ``None`` when the file is unreadable or not valid UTF-8 (skipped by
-        traversal). ``scan_truncated`` reports unread content past the byte
-        budget; ``line_cut`` reports a physical line longer than
-        ``MAX_LINE_BYTES`` delivered truncated.
-        """
+        self,
+        target: Path,
+        regex: re.Pattern[str],
+        byte_budget: int,
+        *,
+        first_only: bool = False,
+    ) -> _Scan | None:
+        """Scan one file for lines matching ``regex``, or ``None`` when the
+        file is unreadable or not valid UTF-8. With ``first_only`` the scan
+        stops at the first match."""
         limit = min(MAX_GREP_SCAN_BYTES, max(byte_budget, 0))
         if limit <= 0:
-            return (0, [], True, False)
+            return _Scan(0, [], True, False)
         try:
             handle = open(target, "rb")
         except OSError:
             return None
         reader = _LineReader(handle, max_bytes=limit)
-        matches: list[dict[str, Any]] = []
-        scan_truncated = False
+        found: list[tuple[int, str]] = []
+        cut = False
         line_cut = False
         number = 0
         try:
             while True:
                 if reader.bytes_read > limit:
-                    scan_truncated = reader.has_more()
+                    cut = reader.has_more()
                     break
                 text = reader.next_line()
                 if text is None:
-                    scan_truncated = reader.has_more()
+                    cut = reader.has_more()
                     break
                 number += 1
-                if reader.truncated_line:
-                    line_cut = True
-                if matcher(text):
-                    display = text
-                    if len(text) > MAX_MATCH_TEXT_CHARS:
-                        display = text[:MAX_MATCH_TEXT_CHARS] + "…"
-                    matches.append({"path": rel, "line": number, "text": display})
+                if regex.search(text):
+                    shown = text
+                    if len(text) > MAX_MATCH_TEXT_CHARS or reader.truncated_line:
+                        shown = text[:MAX_MATCH_TEXT_CHARS] + "…"
+                        line_cut = line_cut or reader.truncated_line
+                    found.append((number, shown))
+                    if first_only:
+                        break
         except UnicodeDecodeError:
             return None
         finally:
             handle.close()
-        return reader.bytes_read, matches, scan_truncated, line_cut
+        return _Scan(reader.bytes_read, found, cut, line_cut)
 
     # ---- Read ------------------------------------------------------------------------
 
     def _read(
-        self, path: str, start_line: int | None, line_count: int | None
+        self, file_path: str, offset: int | None, limit: int | None
     ) -> dict[str, Any]:
-        target, rel = self._direct_target(path)
+        target, rel = self._direct_target(file_path)
         self._stat_regular(target, rel)
         if self._read_guard is not None:
             blocked = self._read_guard(target)
             if blocked is not None:
                 raise ToolFailure(blocked[0], blocked[1])
-        window = line_count if line_count is not None else MAX_READ_LINES
-        first = start_line if start_line is not None else 1
+        window = limit if limit is not None else MAX_READ_LINES
+        first = offset if offset is not None else 1
         lines: list[dict[str, Any]] = []
         collected = 0
-        stop_reason: str | None = None
+        stop: str | None = None
         line_cap_hit = False
         try:
             handle = open(target, "rb")
@@ -790,36 +909,37 @@ class WorkspaceTools:
                 current = reader.next_line()
                 if current is None:
                     if reader.has_more():
-                        stop_reason = "budget"
-                    break  # start_line is beyond the end of the file
+                        stop = "budget"
+                    break  # offset is beyond the end of the file
                 number += 1
                 if number >= first:
                     text = current
                     break
             while text is not None:
+                if reader.truncated_line:
+                    line_cap_hit = True
                 if len(lines) >= window:
                     # ``text`` is the already-read line right after the
                     # returned window, so the file always continues here.
-                    stop_reason = "window"
+                    stop = "window"
                     break
-                if reader.truncated_line:
-                    line_cap_hit = True
-                encoded = len(text.encode("utf-8"))
-                if collected + encoded > MAX_READ_BYTES:
-                    remaining = MAX_READ_BYTES - collected
-                    if remaining > 0:
-                        clipped, used = _clip_utf8(text, remaining)
-                        if clipped:
-                            lines.append({"line": number, "text": clipped})
-                            collected += used
-                    stop_reason = "bytes"
+                cost = _entry_bytes(number, text)
+                if collected + cost > MAX_READ_BYTES and lines:
+                    stop = "bytes"
                     break
-                lines.append({"line": number, "text": text})
-                collected += encoded
+                keep = text
+                if cost > MAX_READ_BYTES:
+                    # One line alone exceeds a page: return its start.
+                    keep, cost = _clip_entry(number, text, MAX_READ_BYTES)
+                    stop = "oversized"
+                lines.append({"line": number, "text": keep})
+                collected += cost
+                if stop is not None:
+                    break
                 nxt = reader.next_line()
                 if nxt is None:
                     if reader.has_more():
-                        stop_reason = "budget"
+                        stop = "budget"
                     break
                 number += 1
                 text = nxt
@@ -829,18 +949,27 @@ class WorkspaceTools:
             handle.close()
         truncated = False
         note: str | None = None
-        if stop_reason == "bytes":
+        next_offset: int | None = None
+        total: int | None = None
+        if stop == "window" or stop == "bytes":
+            # ``number`` is the first line the page left out.
             truncated = True
-            note = f"Output truncated at the {MAX_READ_BYTES}-byte return limit."
-        elif stop_reason == "window":
-            truncated = True
+            next_offset = number
             note = "File continues beyond the returned window."
-        elif stop_reason == "budget":
+        elif stop == "oversized":
+            truncated = True
+            next_offset = number + 1  # the rest of the cut line is skipped
+            note = "A line longer than a page was cut; the rest of it is skipped."
+        elif stop == "budget":
             truncated = True
             note = (
                 f"Stopped reading at the {MAX_READ_SKIP_BYTES}-byte per-call"
                 " limit; the file may continue beyond it."
             )
+        elif not lines and first > 1:
+            note = f"Offset {first} is past the end of the file ({number} lines)."
+        else:
+            total = number
         if line_cap_hit:
             truncated = True
             line_note = (
@@ -854,6 +983,10 @@ class WorkspaceTools:
             "lines": lines,
             "truncated": truncated,
         }
+        if total is not None:
+            data["total_lines"] = total
+        if next_offset is not None:
+            data["next"] = next_offset
         if note:
             data["note"] = note
         return data
@@ -880,6 +1013,7 @@ class WorkspaceTools:
         except OSError as err:
             raise ToolFailure("io_error", f"Cannot inspect {rel!r}.") from err
         mode: int | None = None
+        parent_created = False
         previous_text: str | None = None
         if st is not None:
             if not stat.S_ISREG(st.st_mode):
@@ -893,24 +1027,18 @@ class WorkspaceTools:
                 with contextlib.suppress(OSError, UnicodeDecodeError):
                     previous_text = target.read_bytes().decode("utf-8")
         else:
-            parent = target.parent
+            parent_created = not target.parent.exists()
             try:
-                parent_st = os.stat(parent)
-            except FileNotFoundError as err:
-                raise ToolFailure(
-                    "not_found", f"Parent directory of {rel!r} does not exist."
-                ) from err
+                target.parent.mkdir(parents=True, exist_ok=True)
             except NotADirectoryError as err:
                 raise ToolFailure(
                     "not_a_directory",
                     f"A parent component of {rel!r} is not a directory.",
                 ) from err
             except OSError as err:
-                raise ToolFailure("io_error", f"Cannot inspect the parent of {rel!r}.") from err
-            if not stat.S_ISDIR(parent_st.st_mode):
                 raise ToolFailure(
-                    "not_a_directory", f"Parent of {rel!r} is not a directory."
-                )
+                    "io_error", f"Cannot create the parent directory of {rel!r}."
+                ) from err
         self._atomic_write(target, rel, payload, mode)
         change = "modified" if mode is not None else "created"
         self.record_change(rel, change)
@@ -922,7 +1050,10 @@ class WorkspaceTools:
                 new_text=content,
             )
         )
-        return {"path": rel, "bytes": len(payload), "change": change}
+        data: dict[str, Any] = {"path": rel, "bytes": len(payload), "change": change}
+        if parent_created:
+            data["parent_created"] = True
+        return data
 
     def _atomic_write(self, target: Path, rel: str, payload: bytes, mode: int | None) -> None:
         """Replace ``target`` atomically; a ``mode`` preserves permission bits.

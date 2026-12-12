@@ -1,9 +1,10 @@
 """Bash execution tool for the built-in agent loop.
 
 Implements the ``Bash`` workspace tool as one :class:`BashTool` instance
-bound to a workspace root. The tool runs one command with the workspace as
-cwd in its own process group (``start_new_session=True``), non-interactively
-(``stdin`` is DEVNULL) with the inherited environment, via ``/bin/bash -c``
+bound to a workspace root. The tool runs one command with the workspace (or
+the ``workdir`` the call names) as cwd in its own process group
+(``start_new_session=True``), non-interactively (``stdin`` is DEVNULL) with
+the inherited environment, via ``/bin/bash -c``
 (or ``sh`` from ``PATH`` when bash is missing). stdout and stderr are
 drained concurrently by reader threads over ``os.dup`` copies of the raw
 fds with ``select`` and a stop flag, so no output volume on either stream
@@ -43,6 +44,10 @@ Result ``data`` shape::
     {"exit_code": int, "stdout": str, "stderr": str,
      "timed_out": bool, "truncated": bool, "note"?: str}
 
+``background: true`` only shortens the foreground wait to
+``BACKGROUND_HANDOFF_SECONDS`` before the same hand-off to the background
+that a timed-out foreground wait performs.
+
 Truncation keeps the head and the true tail of each stream (the tail ring
 holds 3/4 of the stream buffer) and marks the skipped middle inline;
 envelope-budget clipping shrinks both segments proportionally, so failure
@@ -69,6 +74,7 @@ import os
 import select
 import shutil
 import signal
+import stat
 import subprocess
 import threading
 import time
@@ -78,8 +84,6 @@ from typing import Any
 
 from .agent_background import (
     MAX_BASH_HARD_TIMEOUT_SECONDS as MAX_BASH_HARD_TIMEOUT_SECONDS,
-)
-from .agent_background import (
     BackgroundCommandManager,
 )
 
@@ -117,37 +121,42 @@ _SKIPPED_MARK = "\n[... {skipped} bytes of output skipped ...]\n"
 #: Marker between head and tail when only the envelope budget clipped them.
 _BUDGET_MARK = "\n[... output truncated to fit the result budget ...]\n"
 
+#: Seconds a command runs in the foreground before ``background: true`` hands
+#: it off; long enough for a command that fails at once to report its exit.
+BACKGROUND_HANDOFF_SECONDS = 1
+
 BASH_SCHEMA: dict[str, Any] = {
     "type": "function",
     "name": "Bash",
     "description": (
-        "Run one shell command with the workspace root as the working"
-        " directory and get its exit_code, stdout and stderr. Use it to"
-        " run tests, builds or linters after editing files, then act on"
-        " the result: fix the code and run again until they pass. The"
+        "Run one shell command and get its exit code, stdout and stderr. Use"
+        " it to run tests, builds or linters after editing files, then act on"
+        " the result: fix the code and run again until they pass. Prefer the"
+        " dedicated tools (Glob, Grep, Read, Edit, Write) over shell commands,"
+        " and fall back to Bash when a tool cannot do what you need. The"
         " command runs under /bin/bash -c (or sh) non-interactively -"
         " stdin is closed and the environment is inherited, so it cannot"
-        " prompt for input; pass non-interactive flags where needed. A"
-        " non-zero exit_code is a normal result, not a tool error: read"
-        " the output and react. exit_code -N means the command was killed"
-        " by signal N. 'timeout' is the foreground wait in seconds (default"
+        " prompt for input; pass non-interactive flags where needed. 'workdir'"
+        " sets the working directory (default: the workspace); prefer it over"
+        " changing directories inside the command. A non-zero exit code is a"
+        " normal result, not a tool error: read the output and react;"
+        " 'Exit code: -N' means the command was killed by signal N."
+        " 'timeout' is the foreground wait in seconds (default"
         f" {DEFAULT_BASH_TIMEOUT_SECONDS}, range"
         f" {MIN_BASH_TIMEOUT_SECONDS}-{MAX_BASH_TIMEOUT_SECONDS}). If the"
-        " command finishes within that window, its final exit_code, stdout"
-        " and stderr are returned directly. If it is still running after"
-        " 'timeout', the command and its child processes are handed off to"
-        " the background and keep running; the tool returns immediately"
-        " with 'backgrounded': true, a 'command_id' and output captured so"
-        " far (no final exit_code yet). When a background command finishes,"
-        " the system automatically notifies you with its final exit_code"
-        " and complete output - do NOT poll, sleep-wait or re-run the"
-        " command while it runs in the background. Every command has a"
-        " 24-hour hard runtime limit (foreground + background combined);"
-        " reaching 24 hours terminates the whole process group and delivers"
-        " a timed_out completion notification. Output past the per-stream"
-        " and result-envelope caps is truncated with the head and the end"
-        " kept and a marker where the middle was skipped; 'truncated' is"
-        " true with a 'note'."
+        " command finishes within that window, its exit code, stdout and"
+        " stderr are returned. If it is still running after 'timeout', the"
+        " command and its child processes keep running in the background and"
+        " the tool returns at once with the output captured so far. Set"
+        " background=true to hand a command off right away instead of"
+        " waiting (useful for dev servers and long-running builds). When a"
+        " background command finishes, the system automatically notifies you"
+        " with its final exit code and complete output - do NOT poll,"
+        " sleep-wait or re-run the command while it runs in the background."
+        " Every command has a 24-hour hard runtime limit (foreground and"
+        " background combined); reaching it terminates the whole process"
+        " group. Very large output is truncated with its beginning and end"
+        " kept and a marker where the middle was skipped."
     ),
     "parameters": {
         "type": "object",
@@ -157,7 +166,19 @@ BASH_SCHEMA: dict[str, Any] = {
                 "minLength": 1,
                 "maxLength": MAX_BASH_COMMAND_CHARS,
                 "description": (
-                    "The shell command text; runs with the workspace as cwd."
+                    "The shell command text; runs with the workspace as cwd"
+                    " unless 'workdir' is given."
+                ),
+            },
+            "workdir": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096,
+                "description": (
+                    "Working directory to execute the command in"
+                    " (workspace-relative or absolute); defaults to the"
+                    " workspace. Prefer it over changing directories inside"
+                    " the command."
                 ),
             },
             "timeout": {
@@ -171,6 +192,15 @@ BASH_SCHEMA: dict[str, Any] = {
                     f" {MIN_BASH_TIMEOUT_SECONDS}-{MAX_BASH_TIMEOUT_SECONDS})."
                     " Commands exceeding this wait continue running in the"
                     " background up to the 24-hour hard limit."
+                ),
+            },
+            "background": {
+                "type": "boolean",
+                "description": (
+                    "Run the command in the background: it is handed off"
+                    " right away, you are notified when it finishes, and you"
+                    " do not need '&' at the end of the command (default"
+                    " false)."
                 ),
             },
         },
@@ -495,11 +525,14 @@ class BashTool:
         """
         command = params["command"]
         timeout = params.get("timeout", DEFAULT_BASH_TIMEOUT_SECONDS)
+        if params.get("background"):
+            timeout = min(timeout, BACKGROUND_HANDOFF_SECONDS)
         with self._lock:
             self._starting = True
             self._interrupted = False
         try:
-            return {"ok": True, "data": self._run(command, timeout)}
+            cwd = self._working_directory(params.get("workdir"))
+            return {"ok": True, "data": self._run(command, timeout, cwd)}
         except _ShellFailure as failure:
             return {
                 "ok": False,
@@ -511,6 +544,44 @@ class BashTool:
                 self._proc = None
                 self._interrupt_pending = False
                 self._interrupted = False
+
+    def _working_directory(self, workdir: str | None) -> Path:
+        """The directory a command runs in.
+
+        ``workdir`` is an ordinary path argument (workspace-relative or
+        absolute); ``None`` keeps the workspace root. A working directory
+        that is missing or not a directory fails the call before anything
+        starts, so a command never runs somewhere it was not meant to.
+        """
+        if workdir is None:
+            return self._root
+        if "\x00" in workdir:
+            raise _ShellFailure("invalid_params", "workdir must not contain null bytes.")
+        given = Path(workdir)
+        target = given if given.is_absolute() else self._root / given
+        target = target.resolve()
+        try:
+            display = target.relative_to(self._root).as_posix()
+        except ValueError:
+            display = target.as_posix()
+        try:
+            st = os.stat(target)
+        except FileNotFoundError as err:
+            raise _ShellFailure(
+                "not_found", f"Working directory does not exist: {display!r}."
+            ) from err
+        except NotADirectoryError as err:
+            raise _ShellFailure(
+                "not_a_directory",
+                f"A parent component of {display!r} is not a directory.",
+            ) from err
+        except OSError as err:
+            raise _ShellFailure("io_error", f"Cannot inspect {display!r}.") from err
+        if not stat.S_ISDIR(st.st_mode):
+            raise _ShellFailure(
+                "not_a_directory", f"Working directory is not a directory: {display!r}."
+            )
+        return target
 
     def _shell_argv(self, command: str) -> list[str]:
         """``/bin/bash -c`` when available, else ``sh`` from ``PATH``."""
@@ -524,13 +595,13 @@ class BashTool:
             return self._hard_timeout
         return MAX_BASH_HARD_TIMEOUT_SECONDS
 
-    def _run(self, command: str, timeout: int) -> dict[str, Any]:
+    def _run(self, command: str, timeout: int, cwd: Path | None = None) -> dict[str, Any]:
         argv = self._shell_argv(command)
         started_at = time.monotonic()
         try:
             proc = subprocess.Popen(
                 argv,
-                cwd=str(self._root),
+                cwd=str(self._root if cwd is None else cwd),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

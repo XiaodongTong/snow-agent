@@ -134,7 +134,7 @@ class StepAdapter:
         step = self.steps[index]
         if step[0] in ("write", "call"):
             if step[0] == "write":
-                name, arguments = "Write", {"path": step[1], "content": step[2]}
+                name, arguments = "Write", {"file_path": step[1], "content": step[2]}
             else:
                 name, arguments = step[1], step[2]
             yield AdapterTextDelta("calling ")
@@ -592,7 +592,7 @@ def test_goal_reviewer_write_attempt_rejected(
         lambda e: StepAdapter(
             e,
             [
-                ("call", "Write", {"path": "evil.md", "content": "no"}),
+                ("call", "Write", {"file_path": "evil.md", "content": "no"}),
                 ("json", ACHIEVED),
             ],
         ),

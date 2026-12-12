@@ -239,7 +239,11 @@ class AgentTools:
                     f"Tool {name!r} cannot change the workspace or run commands in"
                     " Plan mode; only the user can switch to Auto mode.",
                 )
-            return _error("unknown_tool", f"Unknown tool {name!r}.")
+            return _error(
+                "unknown_tool",
+                f"Unknown tool {name!r}. Available tools:"
+                f" {', '.join(schema['name'] for schema in self.schemas())}.",
+            )
         if isinstance(name, str) and name in ("WebFetch", "WebSearch"):
             self._workspace._set_last_display(None)
             return self._web.execute(name, params)

@@ -481,15 +481,16 @@ def test_file_tools_load_bodies_and_supporting_files_on_demand(catalog_env) -> N
     tools = _toolset(catalog_env)
     catalog = tools.list_skills()
     linked = catalog.find("release-notes")
-    assert "Body of release-notes." in _text(tools.execute("Read", {"path": str(linked.path)}))
-    companion = tools.execute("Read", {"path": str(linked.path.parent / "references" / "style.md")})
+    assert "Body of release-notes." in _text(tools.execute("Read", {"file_path": str(linked.path)}))
+    style = str(linked.path.parent / "references" / "style.md")
+    companion = tools.execute("Read", {"file_path": style})
     assert _text(companion) == "style guide"
     listed = tools.execute("Glob", {"pattern": str(linked.path.parent / "references" / "*.md")})
     assert listed["ok"] and [Path(p).name for p in listed["data"]["paths"]] == ["style.md"]
     creator = catalog.find("skill-creator")
-    assert "## 4. Verify" in _text(tools.execute("Read", {"path": str(creator.path)}))
+    assert "## 4. Verify" in _text(tools.execute("Read", {"file_path": str(creator.path)}))
     reference = tools.execute(
-        "Read", {"path": str(creator.path.parent / "references" / "skill-format.md")}
+        "Read", {"file_path": str(creator.path.parent / "references" / "skill-format.md")}
     )
     assert "## Discovery" in _text(reference)
 
@@ -503,9 +504,9 @@ def test_skill_written_with_file_tools_is_rediscovered_and_invocable(catalog_env
     root = catalog_env["project"] / "release-notes"
     document = VALID_FRONTMATTER.format(name="release-notes", description="Use for release notes.")
     assert tools.execute("Bash", {"command": f"mkdir -p '{root}/references'"})["ok"]
-    assert tools.execute("Write", {"path": str(root / "SKILL.md"), "content": document})["ok"]
+    assert tools.execute("Write", {"file_path": str(root / "SKILL.md"), "content": document})["ok"]
     assert tools.execute(
-        "Write", {"path": str(root / "references" / "style.md"), "content": "style guide"}
+        "Write", {"file_path": str(root / "references" / "style.md"), "content": "style guide"}
     )["ok"]
     entry = tools.list_skills().find("release-notes")
     assert entry is not None and entry.source == "project"
@@ -518,16 +519,16 @@ def test_skill_written_with_file_tools_is_rediscovered_and_invocable(catalog_env
         FileChange(".agents/skills/release-notes/references/style.md", "created"),
     )
     # The verify step of the skill: read back, and every referenced file exists.
-    assert "Body of release-notes." in _text(tools.execute("Read", {"path": str(entry.path)}))
+    assert "Body of release-notes." in _text(tools.execute("Read", {"file_path": str(entry.path)}))
     listed = tools.execute("Glob", {"pattern": f"{root}/**/*"})
     assert [Path(p).name for p in listed["data"]["paths"]] == ["SKILL.md", "style.md"]
     # An update through Edit changes what the next invocation loads.
     edited = tools.execute(
         "Edit",
         {
-            "path": str(root / "SKILL.md"),
-            "old_text": "Body of release-notes.",
-            "new_text": "Updated body.",
+            "file_path": str(root / "SKILL.md"),
+            "old_string": "Body of release-notes.",
+            "new_string": "Updated body.",
         },
     )
     assert edited["ok"]

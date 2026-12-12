@@ -545,8 +545,8 @@ def test_readonly_tools_expose_only_read_schemas(tmp_path: Path) -> None:
 def test_readonly_tools_reject_writes(tmp_path: Path) -> None:
     tools = ReadOnlyAgentTools(tmp_path)
     for name, params in (
-        ("Write", {"path": "x.md", "content": "no"}),
-        ("Edit", {"path": "x.md", "old_text": "a", "new_text": "b"}),
+        ("Write", {"file_path": "x.md", "content": "no"}),
+        ("Edit", {"file_path": "x.md", "old_string": "a", "new_string": "b"}),
         ("Bash", {"command": "echo hi"}),
         ("WebFetch", {"url": "https://example.com"}),
     ):
@@ -560,7 +560,7 @@ def test_readonly_tools_reject_writes(tmp_path: Path) -> None:
 def test_readonly_tools_allow_reads(tmp_path: Path) -> None:
     (tmp_path / "note.md").write_text("hello\n", encoding="utf-8")
     tools = ReadOnlyAgentTools(tmp_path)
-    result = tools.execute("Read", {"path": "note.md"})
+    result = tools.execute("Read", {"file_path": "note.md"})
     assert result["ok"] is True
 
 

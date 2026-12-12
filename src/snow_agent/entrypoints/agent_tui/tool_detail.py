@@ -212,16 +212,16 @@ def resolve_diff(entry: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(args, dict):
         return None
     data = data_dict(entry.get("envelope"))
-    path = str((data.get("path") if data else None) or args.get("path") or "")
+    path = str((data.get("path") if data else None) or args.get("file_path") or "")
     if name == "Edit":
-        old_text = args.get("old_text")
-        new_text = args.get("new_text")
-        if isinstance(old_text, str) and isinstance(new_text, str):
+        old_string = args.get("old_string")
+        new_string = args.get("new_string")
+        if isinstance(old_string, str) and isinstance(new_string, str):
             return build_diff_display(
                 path=path,
                 change="modified",
-                old_text=old_text,
-                new_text=new_text,
+                old_text=old_string,
+                new_text=new_string,
             )
     elif name == "Write":
         content = args.get("content")
@@ -489,6 +489,9 @@ def _render_bash_detail(
     if isinstance(command, str) and command.strip():
         clipped_cmd = clip_label(one_line(command), TOOL_DETAIL_DISPLAY_BYTES)
         rows.append(kv_row("  ├─ ", "cmd", clipped_cmd, value_key="", style_for=style_for))
+    workdir = args.get("workdir")
+    if isinstance(workdir, str) and workdir:
+        rows.append(kv_row("  ├─ ", "workdir", workdir, value_key="note", style_for=style_for))
     stdout = str(data.get("stdout") or "")
     stderr = str(data.get("stderr") or "")
     if stdout.strip():
@@ -618,7 +621,7 @@ def render_tool_detail_rows(
 
     if name == "Read" and data is not None:
         rows = []
-        path = data.get("path") or args.get("path")
+        path = data.get("path") or args.get("file_path")
         if isinstance(path, str) and path:
             rows.append(kv_row("  ├─ ", "path", path, value_key="", style_for=style_for))
         lines = data.get("lines")
@@ -665,9 +668,15 @@ def render_tool_detail_rows(
     if name == "Glob" and data is not None:
         rows = []
         if isinstance(args.get("pattern"), str):
-            rows.append(kv_row("  ├─ ", "pattern", args["pattern"], value_key="", style_for=style_for))
+            rows.append(
+                kv_row("  ├─ ", "pattern", args["pattern"], value_key="", style_for=style_for)
+            )
         if isinstance(args.get("path"), str) and args["path"]:
-            rows.append(kv_row("  ├─ ", "path", args["path"], value_key="note", style_for=style_for))
+            rows.append(
+                kv_row("  ├─ ", "path", args["path"], value_key="note", style_for=style_for)
+            )
+        if args.get("hidden"):
+            rows.append(kv_row("  ├─ ", "hidden", "true", value_key="note", style_for=style_for))
         paths = data.get("paths")
         if isinstance(paths, list):
             for path in paths[:MAX_LIST_PREVIEW_ITEMS]:
@@ -689,16 +698,38 @@ def render_tool_detail_rows(
 
     if name == "Grep" and data is not None:
         rows = []
-        query = args.get("query")
+        query = args.get("pattern")
         if isinstance(query, str):
-            q_val = f"{query} (regex)" if args.get("regex") else query
-            rows.append(kv_row("  ├─ ", "query", q_val, value_key="", style_for=style_for))
-        if isinstance(args.get("pattern"), str):
+            q_val = f"{query} (literal)" if args.get("literal") else query
+            if args.get("ignore_case"):
+                q_val += " (ignore case)"
+            rows.append(kv_row("  ├─ ", "pattern", q_val, value_key="", style_for=style_for))
+        if isinstance(args.get("glob"), str) and args["glob"]:
             rows.append(
-                kv_row("  ├─ ", "pattern", args["pattern"], value_key="note", style_for=style_for)
+                kv_row("  ├─ ", "glob", args["glob"], value_key="note", style_for=style_for)
             )
         if isinstance(args.get("path"), str) and args["path"]:
-            rows.append(kv_row("  ├─ ", "path", args["path"], value_key="note", style_for=style_for))
+            rows.append(
+                kv_row("  ├─ ", "path", args["path"], value_key="note", style_for=style_for)
+            )
+        if data.get("files"):
+            files = [str(item) for item in data["files"]]
+            for path in files[:MAX_LIST_PREVIEW_ITEMS]:
+                rows.append(tree_row("  │  ", [(path, "note")], style_for=style_for))
+            extra = len(files) - MAX_LIST_PREVIEW_ITEMS
+            if extra > 0:
+                rows.append(
+                    tree_row(
+                        "  │  ",
+                        [(f"… +{plural(extra, 'more file')}", "detail")],
+                        style_for=style_for,
+                    )
+                )
+            footer = [plural(len(files), "file")]
+            if data.get("truncated"):
+                footer.append("truncated")
+            rows.append(tree_row("  ╰─ ", [(" · ".join(footer), "detail")], style_for=style_for))
+            return rows
         matches = data.get("matches")
         if isinstance(matches, list):
             for item in matches[:MAX_LIST_PREVIEW_ITEMS]:

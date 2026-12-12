@@ -756,7 +756,7 @@ def test_connect_wizard_adds_second_provider_refreshes_picker_and_switch_keeps_c
             await pilot.pause()
             seeded_session = app.session
             # seeded config carries no inline key: the file tools can read it
-            assert tools.execute("Read", {"path": "models.yaml"})["ok"] is True
+            assert tools.execute("Read", {"file_path": "models.yaml"})["ok"] is True
 
             # /connect is a menu candidate and opens the wizard as a modal
             await type_text(pilot, "/co")
@@ -838,8 +838,8 @@ def test_connect_wizard_adds_second_provider_refreshes_picker_and_switch_keeps_c
     assert read_api_key(merged.entries[0]) == "seed-key-1"
     assert read_api_key(merged.entries[1]) == key_marker
     # the running session's file tools read the saved config like any file
-    assert tools.execute("Read", {"path": "models.yaml"})["ok"] is True
-    assert tools.execute("Read", {"path": "seed.key"})["ok"] is True
+    assert tools.execute("Read", {"file_path": "models.yaml"})["ok"] is True
+    assert tools.execute("Read", {"file_path": "seed.key"})["ok"] is True
 
 
 

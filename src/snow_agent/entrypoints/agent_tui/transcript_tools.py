@@ -17,6 +17,7 @@ from ...core.agent_background import (
     background_delivery_id,
 )
 from ...core.agent_events import ToolCallFinished, ToolCallStarted
+from ...core.agent_tool_params import canonical_arguments
 from ...core.agent_inbox import InboxItem
 from ...core.agent_plan import INTERACTIVE_TOOLS
 from .tool_render import (
@@ -86,7 +87,13 @@ class _ToolBlocks(_BlockEmitter):
             self.on_card(event.name, event.arguments if isinstance(event.arguments, dict) else {})
         entry: dict[str, Any] = {
             "name": event.name,
-            "arguments": event.arguments,
+            # Read the arguments under their declared names, whatever spelling
+            # the model sent.
+            "arguments": (
+                canonical_arguments(event.name, event.arguments)[0]
+                if isinstance(event.arguments, dict)
+                else event.arguments
+            ),
             "raw_args": event.raw_args,
             "envelope": None,
             "display": None,
