@@ -132,7 +132,7 @@ _CANCELLED_MID_TOOL = object()
 class LoopLimits:
     """Per-turn budget for the agent loop (a turn has no request or time limit)."""
 
-    #: Maximum serialized size in bytes of one tool result envelope.
+    #: Max serialized bytes of one tool result envelope; paged tools except.
     max_tool_result_bytes: int = 64 * 1024
 
 
@@ -986,7 +986,7 @@ class AgentSession:
                     " resend the call with a JSON object.",
                 },
             }
-        return bounded_tool_result(result, self._limits.max_tool_result_bytes)
+        return bounded_tool_result(result, self._limits.max_tool_result_bytes, tool=call.name)
 
     # ---- helpers -----------------------------------------------------------------
 

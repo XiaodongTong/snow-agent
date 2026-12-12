@@ -7,6 +7,8 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from .agent_tool_results import result_json
+
 
 @dataclass(frozen=True)
 class TokenUsage:
@@ -220,7 +222,11 @@ def neutral_tool_results(
     calls: Sequence[ToolCall | ToolCallInvalid],
     results: Sequence[dict[str, Any]],
 ) -> list[NeutralMessage]:
-    """Build one neutral tool-result message per call in call order."""
+    """Build one neutral tool-result message per call in call order.
+
+    Each result is stored as its envelope text, serialized the same way the
+    size limits measure it (:func:`~snow_agent.core.agent_tool_results.result_json`).
+    """
     return [
         NeutralMessage(
             role="tool",
@@ -228,7 +234,7 @@ def neutral_tool_results(
                 ToolResultPart(
                     call_id=call.call_id,
                     name=call.name,
-                    content=json.dumps(result),
+                    content=result_json(result),
                 ),
             ),
         )

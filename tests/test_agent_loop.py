@@ -58,6 +58,7 @@ from snow_agent.core.agent_models import (
     thinking_choices,
 )
 from snow_agent.core.agent_recovery import PendingRequest, Recovery
+from snow_agent.core.agent_tool_results import PAGED_TOOLS, serialized_bytes
 from snow_agent.core.agent_tools import FileChange, WorkspaceTools
 from snow_agent.core.errors import SnowError
 from snow_agent.core.model_adapter import (
@@ -1229,13 +1230,18 @@ def test_generator_close_after_tool_call_restores_and_interrupts_safely(
 
 
 def test_oversized_tool_result_truncated(tmp_path, monkeypatch):
-    (tmp_path / "big.md").write_text("x" * 1200, encoding="utf-8")
-    read_call = AdapterToolCall(
-        call_id="call_1", name="Read", arguments={"file_path": "big.md"}
+    """An oversized result of a tool outside the paging set (Bash here; Read,
+    Grep and Glob size their pages themselves) is replaced by the bounded
+    envelope: ``truncated`` with the limit in the note, ``data`` the clipped
+    text, within the limit measured as the loop serializes it."""
+    assert "Bash" not in PAGED_TOOLS
+    bash_call = AdapterToolCall(
+        call_id="call_1", name="Bash", arguments={"command": "cat big.md"}
     )
-    script = [_tool_request(read_call), _final("summarized")]
+    script = [_tool_request(bash_call), _final("summarized")]
     limits = LoopLimits(max_tool_result_bytes=500)
-    session, fake, _tools = _make_session(tmp_path, monkeypatch, script, limits=limits)
+    session, fake, tools = _make_session(tmp_path, monkeypatch, script, limits=limits)
+    (tmp_path / "big.md").write_text("x" * 1200, encoding="utf-8")
     events = _collect(session)
     finished = [event for event in events if isinstance(event, ToolCallFinished)]
     assert finished[0].ok is True  # the tool itself succeeded
@@ -1243,8 +1249,31 @@ def test_oversized_tool_result_truncated(tmp_path, monkeypatch):
     assert result["ok"] is True
     assert result["truncated"] is True
     assert "500" in result["note"]
-    assert len(json.dumps(result).encode("utf-8")) <= 500
+    assert serialized_bytes(result) <= 500
     assert isinstance(result["data"], str)
+
+
+def test_paged_tool_result_bypasses_loop_bound(tmp_path, monkeypatch):
+    """A paging tool's result is delivered as the tool returned it even when
+    its serialized envelope exceeds the loop bound: the page budget is the
+    text the model receives, which the tool already kept within bounds."""
+    assert "Read" in PAGED_TOOLS
+    read_call = AdapterToolCall(
+        call_id="call_1", name="Read", arguments={"file_path": "big.md"}
+    )
+    script = [_tool_request(read_call), _final("summarized")]
+    limits = LoopLimits(max_tool_result_bytes=500)
+    session, fake, tools = _make_session(tmp_path, monkeypatch, script, limits=limits)
+    (tmp_path / "big.md").write_text("x" * 4000, encoding="utf-8")
+    events = _collect(session)
+    finished = [event for event in events if isinstance(event, ToolCallFinished)]
+    assert finished[0].ok is True
+    result = json.loads(fake.requests[1]["history"][2]["content"])
+    assert result["ok"] is True
+    assert "truncated" not in result  # the loop left the envelope alone
+    assert result["data"]["truncated"] is False
+    assert serialized_bytes(result) > 500  # far over the loop bound, untouched
+    assert len(result["data"]["lines"]) == 1
 
 
 def test_tool_execution_crash_fails_turn_and_restores_history(

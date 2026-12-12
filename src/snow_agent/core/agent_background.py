@@ -30,6 +30,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from .agent_tool_results import result_json
 from .logutil import log_event
 from .model_messages import NeutralMessage, TextPart, ToolCallPart, ToolResultPart
 
@@ -160,7 +161,7 @@ def format_background_notification(notification: BackgroundDelivery) -> str:
     if isinstance(notification, SubagentNotification):
         return (
             f"[Background Subagent Completed: {notification.run_id}]\n"
-            + json.dumps(notification.result)
+            + result_json(notification.result)
         )
     cmd_text = notification.command
     if len(cmd_text) > _NOTIFICATION_CMD_PREVIEW_CHARS:

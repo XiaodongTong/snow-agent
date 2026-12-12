@@ -31,6 +31,7 @@ from snow_agent.core.agent_background import (
     BG_COMPLETED_HEADER_PREFIX,
     BG_ORPHANED_HEADER_PREFIX,
     BackgroundNotification,
+    SubagentNotification,
     find_orphaned_background_commands,
     format_background_notification,
 )
@@ -299,6 +300,29 @@ def test_failed_turn_requeues_background_notification_for_later_delivery(
         assert sum(f"{BG_COMPLETED_HEADER_PREFIX}bg-9]" in t for t in history_texts) == 1
     finally:
         tools.close()
+
+
+def test_subagent_background_notification_keeps_cjk_text() -> None:
+    """A background subagent's formatted notification carries a Chinese reply
+    as text, not as ``\\uXXXX`` escapes."""
+    notification = SubagentNotification(
+        run_id="run-7",
+        role="general",
+        status="completed",
+        result={
+            "ok": True,
+            "data": {
+                "role": "general",
+                "run_id": "run-7",
+                "status": "completed",
+                "reply": "已完成：修复了重试逻辑，全部测试通过。",
+            },
+        },
+    )
+    text = format_background_notification(notification)
+    assert text.startswith("[Background Subagent Completed: run-7]")
+    assert "已完成：修复了重试逻辑，全部测试通过。" in text
+    assert "\\u" not in text
 
 
 # ---- ctrl+c scoping: kill only current turn's bg, keep earlier turn's bg ----

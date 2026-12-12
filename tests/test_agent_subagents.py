@@ -25,6 +25,7 @@ from snow_agent.core.agent_loop import (
 from snow_agent.core.agent_models import ModelEntry, thinking_choices
 from snow_agent.core.agent_skills import SkillExclusion, project_skills_dir, global_skills_dir
 from snow_agent.core.agent_subagents import MAX_SUBAGENT_DEPTH, SubagentTree
+from snow_agent.core.agent_tool_results import serialized_bytes
 from snow_agent.core.errors import SnowError
 from snow_agent.core.model_messages import (
     AssistantDone,
@@ -504,7 +505,7 @@ def test_background_failure_and_bounded_reply_keep_their_run_ids(tmp_path, monke
         assert large["truncated"]
         assert large["data"]["reply"]
         assert large["data"]["status"] == "completed"
-        assert len(json.dumps(large).encode()) <= 300
+        assert serialized_bytes(large) <= 300
         release.set()
         assert await session.background.wait_for_change(timeout=2)
         notification = session.background.pop_next_delivery()

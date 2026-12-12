@@ -51,7 +51,9 @@ that a timed-out foreground wait performs.
 Truncation keeps the head and the true tail of each stream (the tail ring
 holds 3/4 of the stream buffer) and marks the skipped middle inline;
 envelope-budget clipping shrinks both segments proportionally, so failure
-summaries at the end of a long output stay visible.
+summaries at the end of a long output stay visible. An output that stayed
+whole inside the head is halved before it is clipped, so its end survives
+the budget as it does for a longer output.
 
 Caps (module constants):
 
@@ -69,7 +71,6 @@ Caps (module constants):
 from __future__ import annotations
 
 import contextlib
-import json
 import os
 import select
 import shutil
@@ -86,6 +87,7 @@ from .agent_background import (
     MAX_BASH_HARD_TIMEOUT_SECONDS as MAX_BASH_HARD_TIMEOUT_SECONDS,
     BackgroundCommandManager,
 )
+from .agent_tool_results import serialized_bytes
 
 #: Maximum characters accepted for one command string.
 MAX_BASH_COMMAND_CHARS = 8192
@@ -339,8 +341,8 @@ def _drain(fd: int, buffer: _StreamBuffer, stop: threading.Event) -> None:
 
 
 def _serialized_size(envelope: dict[str, Any]) -> int:
-    """Envelope size in bytes exactly as it will be shipped (``json.dumps``)."""
-    return len(json.dumps(envelope).encode("utf-8"))
+    """Envelope size in bytes exactly as it will be shipped."""
+    return serialized_bytes(envelope)
 
 
 def _shrink_segments(stream: _StreamText, cut_chars: int) -> None:
@@ -350,8 +352,8 @@ def _shrink_segments(stream: _StreamText, cut_chars: int) -> None:
     split between the two follows their serialized cost. Only non-empty
     segments shrink, and ``clipped`` is set only when something was cut.
     """
-    head_cost = max(len(json.dumps(stream.head)), 1)
-    tail_cost = max(len(json.dumps(stream.tail)), 1)
+    head_cost = max(serialized_bytes(stream.head), 1)
+    tail_cost = max(serialized_bytes(stream.tail), 1)
     share = head_cost + tail_cost
     head_cut = cut_chars * head_cost // share + 1
     tail_cut = cut_chars * tail_cost // share + 1
@@ -363,13 +365,24 @@ def _shrink_segments(stream: _StreamText, cut_chars: int) -> None:
         stream.clipped = True
 
 
+def _halve_head(stream: _StreamText) -> None:
+    """Split in two a stream whose whole output stayed inside its head.
+
+    Nothing was skipped and there is no tail, so shrinking could only cut
+    the end of the output - the part a longer output keeps. Moving the
+    second half into the tail first lets the end survive the clipping.
+    """
+    if stream.skipped == 0 and not stream.tail and stream.head:
+        half = len(stream.head) // 2
+        stream.head, stream.tail = stream.head[:half], stream.head[half:]
+
+
 def _fit_envelope(data: dict[str, Any], out: _StreamText, err: _StreamText) -> bool:
     """Shrink the head/tail segments until the envelope fits the budget.
 
-    The budget applies to the serialized envelope because ``json.dumps``
-    escapes non-ASCII as ``\\uXXXX`` (six bytes per character), so raw byte
-    counts would understate CJK output. Each stream loses a proportional
-    share of characters, cut from the head's end and the tail's start so
+    The budget applies to the serialized envelope, which is also how every
+    size limit counts a result. Each stream loses a proportional share of
+    its serialized size, cut from the head's end and the tail's start so
     the marker line between the segments always survives. Every iteration
     shrinks non-empty segments, so the loop terminates; ``True`` means
     something was cut.
@@ -380,13 +393,15 @@ def _fit_envelope(data: dict[str, Any], out: _StreamText, err: _StreamText) -> b
         return False
     limit = MAX_BASH_ENVELOPE_BYTES - _ENVELOPE_MARGIN
     streams = (out, err)
+    for stream in streams:
+        _halve_head(stream)
     for _round in range(64):
         size = _serialized_size(envelope)
         if size <= limit:
             break
         excess = size - limit
         texts = [stream.text() for stream in streams]
-        costs = [max(len(json.dumps(text)), 1) for text in texts]
+        costs = [max(serialized_bytes(text), 1) for text in texts]
         share = costs[0] + costs[1]
         for stream, text in zip(streams, texts, strict=True):
             cut_chars = excess * len(text) // share + 1
