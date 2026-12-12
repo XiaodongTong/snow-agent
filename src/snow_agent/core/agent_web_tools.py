@@ -28,6 +28,7 @@ import copy
 import threading
 from typing import Any
 
+from .agent_tool_schemas import accepted_parameters, ignored_parameters_note
 from .logutil import log_event
 from .web_fetch import MAX_URL_CHARS, FetchFailure, fetch_url
 from .web_http import AbortScope, WebAborted
@@ -124,18 +125,25 @@ class _ToolFailure(Exception):
         self.message = message
 
 
-def _validate_params(schema: dict[str, Any], params: object) -> None:
-    """Check raw tool params against the schema; raise ``invalid_params``."""
+def _validate_params(schema: dict[str, Any], params: object) -> tuple[str, ...]:
+    """Check raw tool params against the schema; raise ``invalid_params``.
+
+    Like the workspace tools: keys the schema does not declare come back
+    (never fail the call) so the caller can name them to the model, and a
+    missing required parameter is reported together with the accepted ones
+    so the model corrects the call in one step.
+    """
     if not isinstance(params, dict):
         raise _ToolFailure("invalid_params", "Tool parameters must be a JSON object.")
     parameters = schema["parameters"]
     properties: dict[str, Any] = parameters["properties"]
-    for key in params:
-        if key not in properties:
-            raise _ToolFailure("invalid_params", f"Unknown parameter {key!r}.")
     for key in parameters["required"]:
         if key not in params:
-            raise _ToolFailure("invalid_params", f"Missing required parameter {key!r}.")
+            raise _ToolFailure(
+                "invalid_params",
+                f"Missing required parameter {key!r}. Accepted parameters:"
+                f" {accepted_parameters(schema)}.",
+            )
     for key, spec in properties.items():
         if key not in params:
             continue
@@ -158,6 +166,7 @@ def _validate_params(schema: dict[str, Any], params: object) -> None:
                     f"Parameter {key!r} must be between {spec['minimum']}"
                     f" and {spec['maximum']}.",
                 )
+    return tuple(key for key in params if key not in properties)
 
 
 class WebTools:
@@ -227,24 +236,32 @@ class WebTools:
 
     def _run(self, name: str, params: dict) -> dict[str, Any]:
         """Validate, then run one call inside its own abort scope."""
+        schema = _SCHEMA_BY_NAME[name]
         try:
-            _validate_params(_SCHEMA_BY_NAME[name], params)
+            ignored = _validate_params(schema, params)
         except _ToolFailure as failure:
             return _error(failure.code, failure.message)
         scope = self._begin()
         try:
             if name == "WebFetch":
-                return {"ok": True, "data": fetch_url(params["url"].strip(), scope=scope)}
-            return run_search(
-                params["query"].strip(), params.get("limit", DEFAULT_SEARCH_RESULTS), scope=scope
-            )
+                result = {"ok": True, "data": fetch_url(params["url"].strip(), scope=scope)}
+            else:
+                result = run_search(
+                    params["query"].strip(),
+                    params.get("limit", DEFAULT_SEARCH_RESULTS),
+                    scope=scope,
+                )
         except WebAborted:
-            return {"ok": False, "error": {"code": "cancelled", "message": "The call was stopped."}}
+            result = {"ok": False, "error": {"code": "cancelled", "message": "The call was stopped."}}
         except FetchFailure as failure:
             status = {"status_code": failure.status_code} if failure.status_code is not None else {}
-            return _error(failure.code, failure.message, **status)
+            result = _error(failure.code, failure.message, **status)
         except OSError:
-            return _error("io_error", f"Tool {name} failed with an operating-system error.")
+            result = _error("io_error", f"Tool {name} failed with an operating-system error.")
+        note = ignored_parameters_note(schema, ignored)
+        if note is not None:
+            result["note"] = note
+        return result
 
 
 __all__ = ["WebTools"]

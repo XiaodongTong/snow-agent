@@ -993,14 +993,14 @@ def test_failed_turn_prints_error_block_with_next_steps_and_files(tmp_path: Path
             await pilot.pause()
             await _submit(app, pilot, "task")
             lines = transcript_lines(app)
-            assert "✗ Glob · failed (invalid_params)" in lines
+            assert "○ Glob · invalid_params" in lines
             error_index = next(
                 i
                 for i, line in enumerate(lines)
                 if line.startswith("error[model_auth_failed]: The endpoint rejected")
             )
             assert lines[error_index + 1] == "  next: Check the key file."
-            assert lines.index("✗ Glob · failed (invalid_params)") < error_index
+            assert lines.index("○ Glob · invalid_params") < error_index
             assert lines.index("files: a.md (modified)") > error_index
 
     asyncio.run(scenario())
@@ -1504,8 +1504,9 @@ def test_live_page_cancelled_tool_converges_without_duplicate(tmp_path: Path) ->
     asyncio.run(scenario())
 
 
-def test_final_only_in_chat_hides_success_tools_and_shows_failed_tools(tmp_path: Path) -> None:
-    """ctrl+t hides regular successful tools while keeping failed tools and errors visible."""
+def test_final_only_in_chat_hides_every_tool_that_reported_a_result(tmp_path: Path) -> None:
+    """ctrl+t keeps the answer and what was cut short: a failed edit and a non-zero
+    exit are results the model handled, so they go the way of successful work."""
     first, second = make_entries(tmp_path)
     session = FakeTuiSession(
         first,
@@ -1537,6 +1538,16 @@ def test_final_only_in_chat_hides_success_tools_and_shows_failed_tools(tmp_path:
                     ok=True,
                     result={"ok": True, "data": {"exit_code": 1, "stdout": "", "stderr": "1 failed\n"}},
                 ),
+                ToolCallStarted(name="Bash", call_id="b2", arguments={"command": "sleep 1000"}),
+                ToolCallFinished(
+                    name="Bash",
+                    call_id="b2",
+                    ok=True,
+                    result={
+                        "ok": True,
+                        "data": {"exit_code": -15, "stdout": "", "stderr": "", "timed_out": True},
+                    },
+                ),
                 TurnFinished("Could not complete cleanly.", ()),
             ]
         ],
@@ -1550,10 +1561,9 @@ def test_final_only_in_chat_hides_success_tools_and_shows_failed_tools(tmp_path:
             await _submit(app, pilot, "edit and test")
             text = transcript(app)
             assert "✓ Read ok.py" not in text
-            assert "✗ Edit ok.py · failed (old_text_not_found)" in text
-            assert "old_text was not found" in text
-            assert "✗ Bash pytest · exit 1" in text
-            assert "1 failed" in text
+            assert "Edit ok.py" not in text and "old_text was not found" not in text
+            assert "Bash pytest" not in text and "1 failed" not in text
+            assert "⊘ Bash sleep 1000 · timed out" in text
             assert "Could not complete cleanly." in text
 
     asyncio.run(scenario())

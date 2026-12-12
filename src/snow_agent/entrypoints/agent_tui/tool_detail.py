@@ -463,7 +463,7 @@ def render_args_rows(
                 "  ├─ ",
                 "args (invalid JSON)",
                 clipped,
-                value_key="error",
+                value_key="note",
                 style_for=style_for,
             )
         ]
@@ -517,13 +517,11 @@ def _render_bash_detail(
     timed_out = bool(data.get("timed_out"))
     footer_bits = []
     if timed_out:
-        footer_bits.append(("timed out", "tool_error"))
+        footer_bits.append(("timed out", "warning"))
         if isinstance(exit_code, int):
             footer_bits.append((f" (exit {exit_code})", "detail"))
     elif isinstance(exit_code, int):
-        footer_bits.append(
-            (f"exit {exit_code}", "tool_error" if exit_code != 0 else "detail")
-        )
+        footer_bits.append((f"exit {exit_code}", "detail"))
     if data.get("truncated"):
         if footer_bits:
             footer_bits.append((" · ", "detail"))
@@ -575,7 +573,12 @@ def render_tool_detail_rows(
     duration_text: str | None,
     style_for: StyleLookup,
 ) -> list[RenderedRow]:
-    """Build tree-mounted expanded detail rows for one finished tool call."""
+    """Build tree-mounted expanded detail rows for one finished tool call.
+
+    A call that did not get what it asked for is a result the model handled,
+    so its detail states the failure like any other value: the turn failing
+    is what error emphasis is for.
+    """
     name = str(entry.get("name", ""))
     args = entry.get("arguments") if isinstance(entry.get("arguments"), dict) else {}
     envelope = entry.get("envelope")
@@ -590,7 +593,7 @@ def render_tool_detail_rows(
         clipped_err = clip_label(err_text, TOOL_RESULT_DISPLAY_BYTES)
         next_steps = err.get("next_steps") if err and isinstance(err.get("next_steps"), list) else []
         branch = "  ├─ " if next_steps else "  ╰─ "
-        rows.append(tree_row(branch, [(clipped_err, "error")], style_for=style_for))
+        rows.append(tree_row(branch, [(clipped_err, "note")], style_for=style_for))
         for idx, step in enumerate(next_steps[:3]):
             last = idx == len(next_steps[:3]) - 1
             rows.append(
@@ -663,6 +666,8 @@ def render_tool_detail_rows(
         rows = []
         if isinstance(args.get("pattern"), str):
             rows.append(kv_row("  ├─ ", "pattern", args["pattern"], value_key="", style_for=style_for))
+        if isinstance(args.get("path"), str) and args["path"]:
+            rows.append(kv_row("  ├─ ", "path", args["path"], value_key="note", style_for=style_for))
         paths = data.get("paths")
         if isinstance(paths, list):
             for path in paths[:MAX_LIST_PREVIEW_ITEMS]:
@@ -692,6 +697,8 @@ def render_tool_detail_rows(
             rows.append(
                 kv_row("  ├─ ", "pattern", args["pattern"], value_key="note", style_for=style_for)
             )
+        if isinstance(args.get("path"), str) and args["path"]:
+            rows.append(kv_row("  ├─ ", "path", args["path"], value_key="note", style_for=style_for))
         matches = data.get("matches")
         if isinstance(matches, list):
             for item in matches[:MAX_LIST_PREVIEW_ITEMS]:

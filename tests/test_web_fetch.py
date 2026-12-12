@@ -390,10 +390,21 @@ def test_webfetch_schema_and_param_validation() -> None:
     assert schema["parameters"]["required"] == ["url"]
     assert schema["parameters"]["additionalProperties"] is False
 
-    for params in ({}, {"url": 5}, {"url": "  "}, {"url": "http://x/", "extra": 1}):
+    for params in ({}, {"url": 5}, {"url": "  "}):
         assert tools.execute("WebFetch", params)["error"]["code"] == "invalid_params"
     assert tools.execute("WebFetch", "not-a-dict")["error"]["code"] == "invalid_params"
     assert tools.execute("WebNope", {"url": "http://x/"})["error"]["code"] == "unknown_tool"
+    # a missing parameter is reported with the accepted ones, an undeclared
+    # key never fails the call: it runs and the result says what was ignored
+    missing = tools.execute("WebFetch", {"uri": "http://x/"})["error"]["message"]
+    assert missing == (
+        "Missing required parameter 'url'. Accepted parameters: url (required)."
+    )
+    refused = tools.execute("WebFetch", {"url": "ftp://x/", "extra": 1})
+    assert refused["error"]["code"] == "invalid_url"
+    assert refused["note"] == (
+        "Ignored unexpected parameter(s) 'extra'. Accepted parameters: url (required)."
+    )
 
 
 # ---- stopping ----------------------------------------------------------------------

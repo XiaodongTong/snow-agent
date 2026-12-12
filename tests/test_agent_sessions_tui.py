@@ -359,7 +359,9 @@ def test_legacy_sessions_replay_all_turns_from_full_messages(
             assert joined.count("end of answer") == 5
             assert joined.count("Legacy reasoning") == 5
             assert joined.count("Before invoking Bash") == 5
-            assert joined.count("✗ Bash") == 5
+            # the failed call is replayed as the outcome it was, not as an error
+            assert joined.count("○ Bash") == 5
+            assert "✗" not in joined
             assert joined.count("Legacy result detail") == 5
             assert "earlier turn(s) omitted" not in joined
 

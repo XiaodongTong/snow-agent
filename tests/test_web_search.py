@@ -201,6 +201,14 @@ def test_websearch_schema_and_limit_bounds(tools: WebTools) -> None:
     assert (limit["minimum"], limit["maximum"]) == (1, 10)
     for params in ({}, {"query": "  "}, {"query": "x", "limit": 0}, {"query": "x", "limit": 11}):
         assert tools.execute("WebSearch", params)["error"]["code"] == "invalid_params"
+    missing = tools.execute("WebSearch", {"q": "x"})["error"]["message"]
+    assert missing == (
+        "Missing required parameter 'query'. Accepted parameters: query (required), limit."
+    )
+    # an undeclared key is not what fails the call: the declared one is checked
+    out_of_range = tools.execute("WebSearch", {"query": "x", "limit": 11, "count": 5})
+    assert out_of_range["error"]["code"] == "invalid_params"
+    assert "'limit'" in out_of_range["error"]["message"]
 
 
 def test_every_failure_category_has_a_recovery_step() -> None:

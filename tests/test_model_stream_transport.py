@@ -458,7 +458,6 @@ def test_real_git_background_and_sdk_failure_are_independent(tmp_path, monkeypat
             session = AgentSession(_entry(url), tools, initial_history=before)
             transcript = []
             writer = TranscriptWriter(transcript.append, width=200, palette=None)
-            writer.final_only = True
 
             async def fail_then_deliver_again():
                 await writer.show_event(
