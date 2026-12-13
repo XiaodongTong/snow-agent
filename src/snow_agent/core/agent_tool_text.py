@@ -1,8 +1,9 @@
-"""The model-facing text of the built-in agent's workspace tool results.
+"""The model-facing text of the built-in agent's tool results.
 
 The six workspace tools (Glob, Grep, Read, Write, Edit, Bash) hand the model
 plain text in the shape other agents use - one path per line, ``Found N
-matches``, ``<line>: <content>``, ``Exit code: N`` - while the structured
+matches``, ``<line>: <content>``, ``Exit code: N`` - and WebFetch hands over
+the page as the text it was read as, not as a JSON envelope. The structured
 result envelope stays what the session stores and the TUI renders. The text
 is derived from the stored envelope when a request is encoded, so nothing
 persisted changes shape and a resumed session shows the same text.
@@ -20,8 +21,6 @@ from typing import Any
 
 #: Largest model-facing tool result; beyond it the text is cut at a line end.
 MAX_TOOL_TEXT_BYTES = 64 * 1024
-
-WORKSPACE_TOOLS = frozenset({"Glob", "Grep", "Read", "Write", "Edit", "Bash"})
 
 _TRUNCATED = (
     "(Results are truncated: showing first {count} results."
@@ -161,6 +160,22 @@ def _bash(data: dict[str, Any]) -> str:
     return "\n".join([text, *lost])
 
 
+def _webfetch(data: dict[str, Any]) -> str:
+    """The page as it was read, behind the URL it came from and its title."""
+    head = f"Fetched {data.get('url', '')}"
+    title = data.get("title")
+    if isinstance(title, str) and title.strip():
+        head += f" (title: {' '.join(title.split())})"  # a title written across lines
+    text = str(data.get("text") or "")
+    note = data.get("note")
+    if not text:
+        # An empty body says so instead of ending at the head.
+        text = f"({str(note).rstrip('.')})" if note else "(no content)"
+    elif note:
+        text += f"\n({str(note).rstrip('.')})"
+    return f"{head}\n{text}"
+
+
 _RENDERERS = {
     "Glob": _glob,
     "Grep": _grep,
@@ -168,7 +183,11 @@ _RENDERERS = {
     "Write": _write,
     "Edit": _edit,
     "Bash": _bash,
+    "WebFetch": _webfetch,
 }
+
+#: The tools whose ``ok`` envelope becomes plain text for the model.
+TEXT_TOOLS = frozenset(_RENDERERS)
 
 
 def bound_tool_text(text: str, limit: int = MAX_TOOL_TEXT_BYTES) -> str:
@@ -186,13 +205,13 @@ def bound_tool_text(text: str, limit: int = MAX_TOOL_TEXT_BYTES) -> str:
 def tool_result_text(name: str, content: str) -> str:
     """The text the model receives for the stored tool result ``content``.
 
-    A workspace tool's envelope becomes plain text; a failure is its message;
+    A rendered tool's envelope becomes plain text; a failure is its message;
     a result that was clipped before it was stored is shown as it is. The
     envelope's ``note`` (what the argument normalisation changed, which keys
     stayed unknown) is repeated on the last line.
     """
     envelope = _envelope(content)
-    if envelope is None or name not in WORKSPACE_TOOLS:
+    if envelope is None or name not in TEXT_TOOLS:
         return content
     if envelope.get("ok") is not True:
         error = envelope.get("error")
@@ -215,7 +234,7 @@ def tool_result_text(name: str, content: str) -> str:
 
 __all__ = [
     "MAX_TOOL_TEXT_BYTES",
-    "WORKSPACE_TOOLS",
+    "TEXT_TOOLS",
     "bound_tool_text",
     "tool_result_failed",
     "tool_result_text",
