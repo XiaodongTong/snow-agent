@@ -97,7 +97,7 @@ class OpenAIModelAdapter(ModelAdapter):
     async def _stream(
         self,
         history: Sequence[NeutralMessage | Mapping[str, Any]],
-        tools: list[dict],
+        tools: Sequence[dict],
         api_key: str,
         *,
         thinking: ThinkingChoice | None = None,
@@ -274,7 +274,7 @@ class _OpenAICallAggregator:
         return out
 
 
-def _openai_tools(tools: list[dict]) -> list[dict[str, Any]]:
+def _openai_tools(tools: Sequence[dict]) -> list[dict[str, Any]]:
     """Convert flat tool schemas to Chat Completions ``function`` wrappers."""
     return [
         {

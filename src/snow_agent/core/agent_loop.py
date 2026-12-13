@@ -70,6 +70,7 @@ from .agent_background import (
     format_orphaned_background_notice,
 )
 from .agent_capability_tools import AgentTools
+from .agent_context import build_primer, prepare_request
 from .agent_events import (
     BackgroundNotificationDelivered,
     ModelRecoveryWait,
@@ -86,7 +87,7 @@ from .agent_events import (
 )
 from .agent_inbox import InboxItem, SessionInbox
 from .agent_models import ModelEntry, ThinkingChoice, read_api_key
-from .agent_plan import AUTO, MODES, PLAN, PLAN_MODE_DIRECTIVE, mode_of
+from .agent_plan import AUTO, MODES, PLAN, mode_of
 from .agent_recovery import PendingRequest, SaveRecovery, schedule_retry, wait_for_retry
 from .agent_session_codec import new_session_id
 from .agent_subagent_roles import SubagentRoles, plan_roles
@@ -107,7 +108,6 @@ from .model_adapter import (
     ModelAdapter,
     NeutralMessage,
     StreamDone,
-    TextPart,
     ToolCallInvalid,
     build_adapter,
     neutral_tool_results,
@@ -200,11 +200,7 @@ class AgentSession:
             self._roles = self._roles or tools.load_subagent_roles()
             self._subagents = SubagentRuns(tools.background)
             self._subagent_tree = self._subagent_tree or SubagentTree()
-        # The primer (workspace and skill summaries) seeds the history so every
-        # request carries it; failed-turn restores keep it because snapshots
-        # are taken after seeding. Restored sessions additionally replay their
-        # persisted conversation history after the primer; the primer itself is
-        # never persisted (it is rebuilt fresh on every start / resume).
+        # The dynamic primer precedes restored messages and is never persisted.
         normalized_initial: list[NeutralMessage] = []
         for item in initial_history:
             normalized_initial.extend(normalize_neutral_message(item))
@@ -273,8 +269,7 @@ class AgentSession:
     def needs_compaction(self, threshold: float = 0.8) -> bool:
         """Whether the context window occupancy reached ``threshold``.
 
-        The single compaction signal for any future automatic history
-        compaction; ``False`` when the window or occupancy is unknown.
+        Uses the last occupancy snapshot, independent of request estimates.
         """
         ratio = self._usage_tracker.snapshot().context_ratio
         return ratio is not None and ratio >= threshold
@@ -536,7 +531,7 @@ class AgentSession:
         if pending is not None:
             self.set_mode(pending.mode)
         self._running = True
-        snapshot = list(self._history)
+        snapshot = self.conversation_history
         before_files = self._tools.changed_files()
         self._usage_tracker.begin_turn()
         # A fresh event per turn keeps the flag bound to the running loop
@@ -566,7 +561,7 @@ class AgentSession:
         def save_boundary() -> None:
             if save_recovery is not None and recovery is not None:
                 save_recovery(PendingRequest(
-                    recovery, tuple(self._history[len(snapshot):]), files(),
+                    recovery, self.conversation_history[len(snapshot):], files(),
                     display_text if display_text is not None else user_text,
                     self.mode, recovery_owner,
                 ))
@@ -609,8 +604,12 @@ class AgentSession:
                     if steers:
                         save_boundary()
                         yield SteerInjected(items=steers)
+                request = prepare_request(
+                    self._history, self._schemas(), primer_count=self._primer_count,
+                    context_window=self._usage_tracker.context_window,
+                )
                 stream = self._adapter.stream(
-                    self._history, self._schemas(), api_key, thinking=self._thinking
+                    request.messages, request.tools, api_key, thinking=self._thinking
                 )
                 anext_task: asyncio.Future[Any] | None = None
                 cancel_task = loop.create_task(self._cancel_event.wait())
@@ -990,30 +989,15 @@ class AgentSession:
 
     # ---- helpers -----------------------------------------------------------------
 
-    def _restore_history(self, snapshot: list[NeutralMessage]) -> None:
-        """Restore the in-place history to the pre-turn snapshot.
-
-        The head keeps stating the tool set's current mode: a handoff may have
-        left Plan mode inside the turn.
-        """
-        self._history[:] = snapshot
-        self._write_primer()
+    def _restore_history(self, snapshot: tuple[NeutralMessage, ...]) -> None:
+        # A Plan handoff may have changed even the length of the current head.
+        self._history[self._primer_count :] = snapshot
 
     def _write_primer(self) -> None:
-        """Lay the history head: the system prompt / primer plus the Plan directive.
-
-        The head is session memory, so it states the mode the tool set is in
-        right now; subagents carry no directive because their tool set is
-        capped by the parent's mode instead.
-        """
-        primer = self._base_primer
-        if self._depth == 0 and mode_of(self._tools) == PLAN:
-            primer = f"{primer}\n\n{PLAN_MODE_DIRECTIVE}" if primer else PLAN_MODE_DIRECTIVE
-        if self._system_prompt:
-            text = f"{self._system_prompt}\n\n{primer}" if primer else self._system_prompt
-            head = [NeutralMessage("system", (TextPart(text),))]
-        else:
-            head = [neutral_user_message(primer)] if primer else []
+        head = build_primer(
+            self._system_prompt, self._base_primer,
+            plan_mode=self._depth == 0 and self.mode == PLAN,
+        )
         self._history[: self._primer_count] = head
         self._primer_count = len(head)
 
@@ -1058,7 +1042,7 @@ class AgentSession:
         code: str,
         message: str,
         next_steps: Sequence[str],
-        snapshot: list[NeutralMessage],
+        snapshot: tuple[NeutralMessage, ...],
         before_files: tuple[FileChange, ...],
         injected_steers: list[InboxItem],
         turn_token: object,
@@ -1078,7 +1062,7 @@ class AgentSession:
 
     async def _cancel_turn(
         self,
-        snapshot: list[NeutralMessage],
+        snapshot: tuple[NeutralMessage, ...],
         before_files: tuple[FileChange, ...],
         injected_steers: list[InboxItem],
         turn_token: object,

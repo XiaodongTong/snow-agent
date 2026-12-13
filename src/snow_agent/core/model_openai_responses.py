@@ -109,7 +109,7 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
     async def _stream(
         self,
         history: Sequence[NeutralMessage | Mapping[str, Any]],
-        tools: list[dict],
+        tools: Sequence[dict],
         api_key: str,
         *,
         thinking: ThinkingChoice | None = None,
@@ -229,7 +229,7 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
         yield StreamDone(usage=captured_usage)
 
 
-def _responses_tools(tools: list[dict]) -> list[dict[str, Any]]:
+def _responses_tools(tools: Sequence[dict]) -> list[dict[str, Any]]:
     """Convert flat tool schemas to Responses ``function`` tools (no wrapper)."""
     return [
         {

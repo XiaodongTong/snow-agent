@@ -24,12 +24,14 @@ from .model_messages import NeutralMessage, NeutralPart
 from .model_messages import TokenUsage as TokenUsage
 
 __all__ = [
+    "MESSAGE_OVERHEAD_TOKENS",
     "ContextUsageSnapshot",
     "SessionUsageTracker",
     "TokenUsage",
     "add_usage",
     "empty_usage_dict",
     "estimate_history_tokens",
+    "estimate_text_tokens",
     "extract_anthropic_usage",
     "extract_openai_responses_usage",
     "extract_openai_usage",
@@ -229,22 +231,25 @@ def add_usage(base: TokenUsage, other: TokenUsage | None) -> TokenUsage:
 # ---- context estimation ------------------------------------------------------
 
 
-def _estimate_text_tokens(text: str) -> int:
+MESSAGE_OVERHEAD_TOKENS = 4
+
+
+def estimate_text_tokens(text: str) -> int:
     """A conservative token estimate for mixed ASCII / CJK text."""
     if not text:
         return 0
-    non_ascii = sum(1 for char in text if ord(char) > 0x7F)
-    ascii_chars = len(text) - non_ascii
+    ascii_chars = len(text) if text.isascii() else len(text.encode("ascii", errors="ignore"))
+    non_ascii = len(text) - ascii_chars
     return int(ascii_chars / 4) + int(non_ascii / 1.5) + 1
 
 
 def _part_tokens(part: NeutralPart) -> int:
     if isinstance(part, str):  # defensive; parts are dataclass objects
-        return _estimate_text_tokens(part)
+        return estimate_text_tokens(part)
     for attr in ("text", "thinking", "data", "raw_args", "content"):
         value = getattr(part, attr, None)
         if isinstance(value, str):
-            return _estimate_text_tokens(value)
+            return estimate_text_tokens(value)
     return 0
 
 
@@ -264,7 +269,7 @@ def estimate_history_tokens(history: Sequence[NeutralMessage | Mapping[str, Any]
         else:
             normalized = [message]
         for message in normalized:
-            total += 4 + sum(_part_tokens(part) for part in message.parts)
+            total += MESSAGE_OVERHEAD_TOKENS + sum(_part_tokens(part) for part in message.parts)
     return total
 
 
