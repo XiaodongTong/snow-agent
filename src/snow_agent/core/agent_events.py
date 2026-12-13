@@ -76,6 +76,20 @@ class ToolCallFinished:
 
 
 @dataclass(frozen=True)
+class CompactionProgress:
+    status: str
+    before: int
+    after: int
+    reason: str = ""
+
+    @property
+    def message(self) -> str:
+        suffix = f" · {self.reason}" if self.reason else ""
+        sizes = f"~{self.before:,} → ~{self.after:,} tokens"
+        return f"Context compaction {self.status} · {sizes}{suffix}"
+
+
+@dataclass(frozen=True)
 class UsageUpdated:
     """The usage / context occupancy changed after a model sub-request.
 
@@ -179,6 +193,7 @@ TurnEvent = (
     | ToolCallFinished
     | SteerInjected
     | BackgroundNotificationDelivered
+    | CompactionProgress
     | UsageUpdated
     | ModelRecoveryWait
     | TurnFinished

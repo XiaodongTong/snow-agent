@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import re
 from collections.abc import Mapping
 from typing import Any, Literal
 
@@ -245,6 +246,35 @@ def _map_provider_error(
     return _log_model_error(entry, wire_api, phase, category, failure, response_status)
 
 
+def context_overflow() -> SnowError:
+    return SnowError(
+        "model_context_overflow",
+        "The model rejected the context length. User input and the latest tool batch"
+        " must fit intact.",
+        next_steps=("Choose a model with a larger context window or reduce the input.",),
+    )
+
+
+def _context_rejected(body: Any) -> bool:
+    if isinstance(body, Mapping):
+        error = body.get("error", body)
+        if isinstance(error, Mapping):
+            for name in ("code", "type"):
+                if error.get(name) in (
+                    "context_length_exceeded", "context_window_exceeded",
+                    "prompt_too_long", "input_too_long",
+                ):
+                    return True
+            error = error.get("message")
+        body = error
+    return isinstance(body, str) and bool(re.search(
+        r"(?i)\b(?:(?:prompt|input) (?:is )?too long|context length exceeded|"
+        r"maximum context length is [\d,]+ tokens.{0,100}(?:requested|messages resulted)|"
+        r"(?:input|prompt).{0,60}exceeds? "
+        r"(?:the )?(?:maximum |model.s )?context (?:length|window))\b", body
+    ))
+
+
 def _provider_failure(
     entry: ModelEntry,
     err: BaseException,
@@ -289,6 +319,8 @@ def _provider_failure(
             ),
             details={"model_id": entry.id, "provider": provider, "status_code": status},
         ), "timeout"
+    if status in (None, 400, 413, 422) and _context_rejected(body):
+        return context_overflow(), "provider_error"
     if status is not None:
         category = "http_status"
     elif body is not None:
@@ -337,6 +369,10 @@ def _stream_ended(
                 category,
                 ModelLimitError(signal, entry, None),
                 status,
+            )
+        if _context_rejected(body):
+            return _log_model_error(
+                entry, wire_api, "read_stream", "provider_error", context_overflow(), status
             )
     category = "provider_error" if failed else "incomplete_stream"
     return _log_model_error(

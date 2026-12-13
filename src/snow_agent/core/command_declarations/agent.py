@@ -290,6 +290,8 @@ AGENT_CHAT = _leaf(
         " workspace history browser without an argument) and '/new' or '/clear' start a"
         " fresh unsaved session while everything already saved stays on disk."
         " '/retry' continues a paused model request; '/retry cancel' discards it."
+        " '/compact' summarizes earlier work while idle. At 80% context use, Snow"
+        " tries automatically. '/usage' includes summary requests in session totals."
         " A scheduled request resumes automatically when its saved session is opened."
         " '/goal' runs an iterative goal loop inside the chat"
         " ('/goal [--check CMD]... [--max-rounds N] [--max-stalls N]"
@@ -314,7 +316,8 @@ AGENT_CHAT = _leaf(
             "--model",
             "ID",
             "Model configuration id to start with (default: default_model or the first entry)."
-            " A new session on that default also restores default_thinking when the model still offers it.",
+            " A new session on that default also restores default_thinking"
+            " when the model still offers it.",
         ),
         _value(
             "--cwd",
@@ -515,7 +518,8 @@ AGENT_RUN = _leaf(
             "--model",
             "ID",
             "Model configuration id to run (default: default_model or the first entry)."
-            " A new session on that default also restores default_thinking when the model still offers it.",
+            " A new session on that default also restores default_thinking"
+            " when the model still offers it.",
         ),
         _value(
             "--cwd",
@@ -555,7 +559,8 @@ AGENT_RUN = _leaf(
         " output_tokens, total_tokens, cached_input_tokens,"
         " cache_creation_input_tokens, reasoning_tokens, requests,"
         " provider_reported, context_tokens, context_window,"
-        " context_percent, context_source}} plus model_fallback_from"
+        " context_percent, context_source, summary:{requests, token counts,"
+        " provider_reported}}} plus model_fallback_from"
         " when the saved session's model is no longer configured; goal runs"
         " add goal:{goal_id, status, stop_reason, current_round,"
         " rounds_completed, max_rounds, stalls, max_stalls, elapsed_seconds,"
@@ -645,6 +650,7 @@ AGENT_RUN = _leaf(
             "Writing the finished turn to the session store failed (disk full,"
             " permissions).",
         ),
+        ("model_context_overflow", "Context rejected. Reduce input or use a larger window."),
         ("turn_in_progress", "A turn is already running in this session."),
         (
             "turn_cancelled",

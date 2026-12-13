@@ -19,7 +19,7 @@ from pathlib import Path
 
 from .errors import SnowError
 
-SESSION_SCHEMA_VERSION = 2
+SESSION_SCHEMA_VERSION = 3
 
 _SESSION_DDL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -84,6 +84,17 @@ CREATE INDEX IF NOT EXISTS idx_session_messages_order
 """
 
 
+_CHECKPOINT_DDL = """
+CREATE TABLE IF NOT EXISTS session_checkpoints (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+    format_version INTEGER NOT NULL,
+    covered INTEGER NOT NULL,
+    summary_json TEXT NOT NULL,
+    digest TEXT NOT NULL
+)
+"""
+
+
 _RECOVERY_DDL = """
 CREATE TABLE IF NOT EXISTS session_pending_requests (
     session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
@@ -144,23 +155,23 @@ def initialize_session_schema(conn: sqlite3.Connection, db_path: Path) -> None:
         if conn.execute(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN"
             " ('meta','sessions','session_turns','session_turn_transcripts',"
-            " 'session_messages','session_pending_requests')"
-        ).fetchone()[0] == 6:
+            " 'session_messages','session_pending_requests','session_checkpoints')"
+        ).fetchone()[0] == 7:
             return
     conn.execute("BEGIN IMMEDIATE")
     try:
         version = read_schema_version(conn)
         if version > SESSION_SCHEMA_VERSION:
             raise _too_new(db_path, version)
-        if version != 1:
-            for statement in _SESSION_DDL.strip().rstrip(";").split(";"):
-                conn.execute(statement)
-        if version == 1:
+        if 0 < version < SESSION_SCHEMA_VERSION:
             backup_session_db(
                 db_path, version, datetime.now(timezone.utc).isoformat(),
                 lambda: sqlite3.connect(db_path),
             )
+        for statement in _SESSION_DDL.strip().rstrip(";").split(";"):
+            conn.execute(statement)
         conn.execute(_RECOVERY_DDL)
+        conn.execute(_CHECKPOINT_DDL)
         conn.execute(
             "INSERT INTO meta(key, value) VALUES('schema_version', ?)"
             " ON CONFLICT(key) DO UPDATE SET value=excluded.value",

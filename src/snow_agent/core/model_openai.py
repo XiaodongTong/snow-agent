@@ -31,6 +31,7 @@ from .model_messages import (
 from .model_thinking import translate_thinking_params
 from .model_transport import (
     _aclose_quietly,
+    _context_rejected,
     _field,
     _map_provider_error,
     _openai_sdk_client,
@@ -227,7 +228,7 @@ async def _create_stream(client: Any, request_kwargs: dict[str, Any], provider: 
 def _is_stream_options_rejection(err: Exception) -> bool:
     """Whether ``err`` is a 400/422 that names ``stream_options``."""
     status = getattr(err, "status_code", None)
-    if status not in (400, 422):
+    if status not in (400, 422) or _context_rejected(getattr(err, "body", None)):
         return False
     return "stream_options" in str(err).lower()
 

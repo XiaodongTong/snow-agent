@@ -8,49 +8,9 @@ the UI), pairs every tool call id with exactly one
 result and keeps requesting the model until it produces a final answer.
 The TUI and ``agent run`` consume the same :class:`AgentSession` turn events.
 
-Guarantees:
-
-- Only complete tool calls are executed; prose and code blocks are never
-  treated as calls, and calls whose argument JSON did not parse are paired
-  with an ``invalid_params`` error result instead of being executed.
-- Model reasoning deltas are re-emitted as display-only ``ThinkingDelta``
-  events: they never enter the reply text, the conversation history or logs.
-- Tool failures are returned to the model as result envelopes so it can
-  correct course within the same turn. A tool call that raises unexpectedly
-  ends the turn as ``tool_execution_failed`` with the conversation restored.
-- No per-turn model request or time limit: a turn runs until the model
-  produces a final answer, the user cancels or an error occurs. A response
-  has no total time limit either: the transports report
-  ``model_request_timeout`` only when the provider sends nothing for the
-  stall timeout. Each tool result is bounded by ``max_tool_result_bytes``
-  (oversized payloads are truncated with a ``truncated`` marker).
-- A failed or cancelled turn leaves no history trace: the conversation is
-  restored to its pre-turn snapshot, so the next turn starts clean and an
-  executed Write is never replayed. The files the turn created or modified
-  (:class:`~snow_agent.core.agent_tools.FileChange` entries) are reported
-  with the terminal event.
-- Mid-turn steer messages (``delivery="steer"`` items of the session's
-  :class:`~snow_agent.core.agent_inbox.SessionInbox`) can replace an unfinished
-  model response, including while it is streaming text. Otherwise they join
-  the history after a fully paired tool batch or a complete tool-free response.
-  ``SteerInjected`` announces the injection. Queue items wait for a new turn.
-  An item carries the text the model receives (``InboxItem.model_text``),
-  which differs from what the user typed for an explicit ``/{skill-name}``
-  command. Steers injected into a turn that later cancels or fails roll
-  back with the turn and are listed on the terminal event's
-  ``rolled_back_steers``.
-- Cancellation is requested via :meth:`AgentSession.cancel` (an asyncio
-  event set from the caller's context); the loop stops between stream
-  chunks, during each tool execution and between batches, cancelling the
-  pending stream-read task before closing the model stream instead of
-  draining it. When cancellation wins while a tool is running (a long Bash
-  command, a web fetch or search in flight), the tool set is interrupted so
-  the command and its process group terminate and the network call is cut
-  off, the running call is awaited to its bounded return and
-  the turn ends cancelled without a ``ToolCallFinished`` for that call.
-  Every exit path that can leave a tool running (cancel, ``GeneratorExit``,
-  ``asyncio.CancelledError``, an unexpected exception) interrupts the tool
-  set first, so nothing started by the turn outlives it.
+Only the effective request view is compacted. History, recovery and
+rollback always use complete neutral messages. Mid-turn Steer and background
+deliveries join history only at fully paired step boundaries.
 """
 
 from __future__ import annotations
@@ -70,7 +30,8 @@ from .agent_background import (
     format_orphaned_background_notice,
 )
 from .agent_capability_tools import AgentTools
-from .agent_context import build_primer, prepare_request
+from .agent_compaction import Compactor
+from .agent_context import TRIGGER_PERCENT, build_primer, message_tokens
 from .agent_events import (
     BackgroundNotificationDelivered,
     ModelRecoveryWait,
@@ -99,6 +60,7 @@ from .agent_subagents import (
     parse_subagent_args,
     resolve_subagent_model,
 )
+from .agent_summary import Checkpoint
 from .agent_tool_results import bounded_tool_result
 from .agent_tools import FileChange, WorkspaceTools
 from .agent_usage import ContextUsageSnapshot, SessionUsageTracker, resolve_context_window
@@ -117,7 +79,7 @@ from .model_adapter import (
 from .model_adapter import TextDelta as AdapterTextDelta
 from .model_adapter import ThinkingDelta as AdapterThinkingDelta
 from .model_adapter import ToolCall as AdapterToolCall
-from .model_transport import ModelLimitError
+from .model_transport import ModelLimitError, context_overflow
 
 #: Module-level sentinel returned instead of an adapter event on cancel;
 #: compared by identity only.
@@ -218,6 +180,7 @@ class AgentSession:
         self._write_primer()
         self._history.extend(normalized_initial)
         self._cancel_event = asyncio.Event()
+        self.checkpoint: Checkpoint | None = None
         self._running = False
         self._thinking = thinking
         window, window_source = resolve_context_window(entry)
@@ -266,7 +229,7 @@ class AgentSession:
         """The current token usage / context occupancy snapshot."""
         return self._usage_tracker.snapshot()
 
-    def needs_compaction(self, threshold: float = 0.8) -> bool:
+    def needs_compaction(self, threshold: float = TRIGGER_PERCENT / 100) -> bool:
         """Whether the context window occupancy reached ``threshold``.
 
         Uses the last occupancy snapshot, independent of request estimates.
@@ -499,6 +462,23 @@ class AgentSession:
         if callable(interrupt):
             interrupt()
 
+    async def compact(self, api_key, *, save=None) -> AsyncIterator[TurnEvent]:
+        """Compact idle history without a user turn or another history message."""
+        if self._running:
+            raise SnowError("turn_in_progress", "Wait for the active turn to finish.")
+        self._running = True
+        self._cancel_event = asyncio.Event()
+        compactor = Compactor(self.checkpoint, self._usage_tracker)
+        try:
+            async for event in compactor.process(
+                self._history, self._primer_count, self._schemas(), self._adapter,
+                api_key, self._thinking, self._cancel_event, manual=True, save=save,
+            ):
+                self.checkpoint = compactor.current
+                yield event
+        finally:
+            self._running = False
+
     async def run_turn(
         self,
         user_text: str,
@@ -531,6 +511,9 @@ class AgentSession:
         if pending is not None:
             self.set_mode(pending.mode)
         self._running = True
+        compactor = Compactor(self.checkpoint, self._usage_tracker)
+        overflow_size = None
+        retried = False
         snapshot = self.conversation_history
         before_files = self._tools.changed_files()
         self._usage_tracker.begin_turn()
@@ -604,10 +587,40 @@ class AgentSession:
                     if steers:
                         save_boundary()
                         yield SteerInjected(items=steers)
-                request = prepare_request(
-                    self._history, self._schemas(), primer_count=self._primer_count,
-                    context_window=self._usage_tracker.context_window,
+                attempted = False
+                async for progress in compactor.process(
+                    self._history, self._primer_count, self._schemas(), self._adapter,
+                    api_key, self._thinking, self._cancel_event,
+                    turn_start=len(snapshot), forced=overflow_size is not None,
+                ):
+                    attempted = True
+                    yield progress
+                request = compactor.request
+                steers = self._drain_steers_at_safe_boundary(injected_steers)
+                notifications = (
+                    self._drain_background_at_safe_boundary(turn_token) if attempted else ()
                 )
+                if steers or notifications:
+                    save_boundary()
+                    if steers:
+                        yield SteerInjected(items=steers)
+                    if notifications:
+                        yield BackgroundNotificationDelivered(notifications=notifications)
+                    request = compactor.prepare(self._history, self._primer_count, request.tools)
+                if self._cancel_event.is_set():
+                    yield await self._cancel_turn(
+                        snapshot, before_files, injected_steers, turn_token
+                    )
+                    return
+                if overflow_size is not None:
+                    if request.budget.input_tokens >= overflow_size:
+                        err = context_overflow()
+                        yield self._fail_turn(
+                            err.code, err.message, err.next_steps, snapshot, before_files,
+                            injected_steers, turn_token,
+                        )
+                        return
+                    retried, overflow_size = True, None
                 stream = self._adapter.stream(
                     request.messages, request.tools, api_key, thinking=self._thinking
                 )
@@ -618,7 +631,7 @@ class AgentSession:
                 batch: list[AdapterToolCall | ToolCallInvalid] = []
                 assistant_message: Any = None
                 failure: SnowError | None = None
-                redirected = False
+                redirected = visible = False
                 try:
                     while True:
                         event, anext_task = await self._next_adapter_event(
@@ -637,11 +650,13 @@ class AgentSession:
                             steer_task = loop.create_task(self._inbox.wait_for_steer())
                             continue
                         if isinstance(event, AdapterTextDelta):
+                            visible |= bool(event.text)
                             text_parts.append(event.text)
                             yield TextDelta(event.text)
                         elif isinstance(event, AdapterThinkingDelta):
                             # Display-only passthrough: reasoning never joins
                             # text_parts, so the reply stays thought-free.
+                            visible |= bool(event.text)
                             yield ThinkingDelta(event.text)
                         elif isinstance(event, (AdapterToolCall, ToolCallInvalid)):
                             batch.append(event)
@@ -669,6 +684,12 @@ class AgentSession:
                     # The incomplete assistant response and any proposed calls
                     # are still local to this request. History is fully paired:
                     # the loop start joins the pending steer before the request.
+                    continue
+                if (
+                    failure is not None and failure.code == "model_context_overflow"
+                    and not (retried or visible or batch or assistant_message is not None)
+                ):
+                    overflow_size = request.budget.input_tokens
                     continue
                 if isinstance(failure, ModelLimitError) and assistant_message is None:
                     if recovery is not None and recovery.keeps_wait(forced, failure.signal):
@@ -723,11 +744,16 @@ class AgentSession:
                         recovery, retry_at=None, short_attempts=0, short_seconds=0,
                         deferred=(), waiting=True,
                     )
-                self._history.extend(normalize_neutral_message(assistant_message))
+                retried = False
+                response = normalize_neutral_message(assistant_message)
+                self._history.extend(response)
                 # The assistant message is part of the context now: report
                 # the occupancy (provider-derived or estimated) for this
                 # sub-request before the loop continues.
-                self._usage_tracker.update_context(self._history)
+                self._usage_tracker.update_context(
+                    (*request.messages, *response),
+                    estimate=request.budget.input_tokens + sum(map(message_tokens, response)),
+                )
                 yield UsageUpdated(self._usage_tracker.snapshot())
                 if not batch:
                     # Safe step boundary 2 (tool-free response): before the
@@ -749,6 +775,7 @@ class AgentSession:
                         continue
                     self._commit_background(turn_token)
                     self._orphaned_background = ()
+                    self.checkpoint = compactor.current
                     committed = True
                     yield TurnFinished(
                         "".join(text_parts),
@@ -873,17 +900,7 @@ class AgentSession:
         cancel_task: asyncio.Future[Any],
         steer_task: asyncio.Task[None] | None,
     ) -> tuple[Any, asyncio.Future[Any] | None]:
-        """The next adapter event plus the pending stream-read task handle.
-
-        Returns ``(event, anext_task)``: the event is the adapter event or
-        a cancellation or steer sentinel, and ``anext_task`` is the unread
-        ``stream.__anext__()`` task the caller must pass to
-        ``_shutdown_request`` (or ``None`` when the task completed and its
-        result is returned). Raises ``StopAsyncIteration`` when the stream is
-        complete and ``SnowError`` (or any other exception) when the adapter
-        fails. The wait has no deadline: a response takes as long as the
-        provider keeps sending data, and a stall is the transport's to report.
-        """
+        """Return the event or interruption sentinel and any unread stream task."""
         loop = asyncio.get_running_loop()
         if self._cancel_event.is_set():
             return _CANCELLED, anext_task
@@ -925,17 +942,7 @@ class AgentSession:
     async def _run_tool_interruptibly(
         self, call: AdapterToolCall | ToolCallInvalid, api_key: str
     ) -> Any:
-        """Race one async or worker-thread tool call against the cancel event.
-
-        Returns the bounded result envelope, or the ``_CANCELLED_MID_TOOL``
-        sentinel when cancellation won while the call was executing: the tool
-        set is interrupted (a running Bash command and its process group
-        terminate), the running call is awaited to its own bounded return
-        (Bash dies quickly; a tool without interrupt support finishes on its
-        own) and its result is discarded, so the turn ends cancelled without
-        a ``ToolCallFinished`` for this call. When the call finished before
-        or with the cancel, its result is returned normally.
-        """
+        """Interrupt and settle the tool before reporting a cancellation."""
         loop = asyncio.get_running_loop()
         if (
             isinstance(call, AdapterToolCall)

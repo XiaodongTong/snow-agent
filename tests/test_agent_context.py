@@ -11,7 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from snow_agent.core import agent_loop
+from snow_agent.core import agent_compaction, agent_loop
 from snow_agent.core.agent_context import PreparedRequest, build_primer, prepare_request
 from snow_agent.core.agent_events import TurnFinished, UsageUpdated
 from snow_agent.core.agent_loop import AgentSession
@@ -220,7 +220,7 @@ def prepared(monkeypatch):
         requests.append(request)
         return request
 
-    monkeypatch.setattr(agent_loop, "prepare_request", capture)
+    monkeypatch.setattr(agent_compaction, "prepare_request", capture)
     return requests
 
 
@@ -275,7 +275,7 @@ def test_live_overflow_usage_persistence_and_restore(tmp_path, monkeypatch, prep
         assert len(actual) == len(prepared) == schemas.call_count == 2
         first, second = prepared
         assert first.messages == (neutral_user_message("first"), USER)
-        assert first.budget.fits and first.budget.reserved_tokens == 0
+        assert first.budget.fits and first.budget.reserved_tokens == 1600
         assert second.messages == session.history[:-1] and second.cut_points == (1,)
         assert "abcdefghij" in second.messages[-1]["content"]
         assert second.budget.fits is False

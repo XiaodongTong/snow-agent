@@ -30,6 +30,7 @@ from typing import Any
 from ...core.agent_background import BG_ORPHANED_HEADER_PREFIX
 from ...core.agent_events import (
     BackgroundNotificationDelivered,
+    CompactionProgress,
     ModelRecoveryWait,
     SteerInjected,
     TextDelta,
@@ -110,6 +111,9 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
         return self._text_emitted
 
     def _show_event(self, event: TurnEvent) -> None:
+        if isinstance(event, CompactionProgress):
+            self.post_line(event.message, "error" if event.status == "failed" else "note")
+            return
         if isinstance(event, UsageUpdated):
             # Per-request usage updates only feed the status bar and /usage;
             # printing them here would spam the append-only scrollback.

@@ -79,6 +79,12 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
         "description": "toggle final-only output (ctrl+t)",
     },
     {
+        "name": "/compact",
+        "action": "_command_compact",
+        "usage": "/compact",
+        "description": "summarize older work while idle and keep the full transcript",
+    },
+    {
         "name": "/usage",
         "action": "_command_usage",
         "usage": "/usage",

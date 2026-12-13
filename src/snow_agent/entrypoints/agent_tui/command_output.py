@@ -41,6 +41,8 @@ def format_usage_detail(
     turns = f"{turn_count} {'turn' if turn_count == 1 else 'turns'}"
     requests = f"{request_count} {'request' if request_count == 1 else 'requests'}"
     session.append_text(muted(f"{SEPARATOR}{turns}{SEPARATOR}{requests}"))
+    summary = _usage_counts(snapshot.summary_usage)
+    summary.append_text(muted(f"{SEPARATOR}{snapshot.summary_requests} requests"))
     rows = detail_rows(
         [
             ("Model", model_id),
@@ -49,6 +51,7 @@ def format_usage_detail(
             ("Context window", window_detail),
             ("Context", context),
             ("Last request", last),
+            ("Summaries", summary),
             ("Session total", session),
         ]
     )

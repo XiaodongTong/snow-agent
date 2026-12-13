@@ -91,7 +91,14 @@ async def _consume_one_turn(
     the running loop. ``usage`` carries the terminal event's usage snapshot,
     ``None`` for sessions (or test fakes) predating usage tracking.
     """
-    from ..agent_events import ModelRecoveryWait, TextDelta, TurnCancelled, TurnFailed, TurnFinished
+    from ..agent_events import (
+        CompactionProgress,
+        ModelRecoveryWait,
+        TextDelta,
+        TurnCancelled,
+        TurnFailed,
+        TurnFinished,
+    )
 
     outcome: dict[str, Any] | SnowError | None = None
     if stream is None:
@@ -102,6 +109,8 @@ async def _consume_one_turn(
     async for event in stream:
         if isinstance(event, TextDelta):
             continue
+        if isinstance(event, CompactionProgress) and report_recovery is not None:
+            report_recovery(event.message)
         if isinstance(event, ModelRecoveryWait) and report_recovery is not None:
             if event.recovery is not None:
                 report_recovery(f"{event.recovery.reason} · retry at {event.recovery.deadline}")
@@ -135,6 +144,11 @@ async def _consume_one_turn(
             next_steps=("Retry the task; if it persists, switch models.",),
         )
     if isinstance(outcome, SnowError):
+        snapshot = getattr(session, "usage_snapshot", None)
+        if snapshot is not None and snapshot.summary_requests:
+            from ..agent_usage import usage_to_dict
+
+            outcome.details["usage"] = usage_to_dict(snapshot)
         raise outcome
     return outcome
 
@@ -219,6 +233,8 @@ def agent_run_task(
             initial_history=opened.messages,
             session_id=controller.session_id,
         )
+        if controller.checkpoint is not None:
+            session.checkpoint = controller.checkpoint
         # A task written as an explicit /{skill-name} command reaches the
         # model with the skill body; the stored turn keeps the command text.
         invocation = tools.resolve_skill(task) if not resume else None

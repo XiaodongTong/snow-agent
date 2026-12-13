@@ -27,6 +27,20 @@ class SessionCommands:
     def __init__(self, app: Any) -> None:
         self._app = app
 
+    def compact(self, argument: str) -> None:
+        app = self._app
+        app._input.set_draft("")
+        if argument:
+            app._writer.post_line("Usage: /compact", "error")
+        elif app._chat.goal_running:
+            app._writer.post_line("Pause the running goal before using /compact.", "note")
+        elif app.turn_running:
+            app._writer.post_line("Wait for the active turn to finish before /compact.", "note")
+        elif app._chat.pending_request is not None:
+            app._writer.post_line("Pending model request. Use /retry or /retry cancel.", "note")
+        else:
+            app._chat.start_compaction()
+
     def list_saved(self, argument: str) -> None:
         """/sessions [all]: the workspace's (or every workspace's) recent sessions."""
         self._app._input.set_draft("")

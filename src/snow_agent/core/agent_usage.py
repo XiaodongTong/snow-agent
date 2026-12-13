@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +57,8 @@ class ContextUsageSnapshot:
     context_window: int | None
     context_ratio: float | None
     context_source: str  # "provider" | "estimated" | "unknown"
+    summary_requests: int = 0
+    summary_usage: TokenUsage = TokenUsage()
 
 
 def _clean_int(value: Any) -> int | None:
@@ -366,6 +368,8 @@ class SessionUsageTracker:
         self.session_usage = self._empty
         self.turn_requests = 0
         self.session_requests = 0
+        self.summary_requests = 0
+        self.summary_usage = self._empty
         self.session_turns = 0
         self.context_tokens: int | None = None
         self.context_source = "unknown"
@@ -390,8 +394,24 @@ class SessionUsageTracker:
         self.turn_usage = add_usage(self.turn_usage, usage)
         self.session_usage = add_usage(self.session_usage, usage)
 
+    def record_summary_request(self, *, manual: bool) -> None:
+        self.summary_requests += 1
+        self.session_requests += 1
+        if not manual:
+            self.turn_requests += 1
+
+    def add_summary_usage(self, usage: TokenUsage | None, *, manual: bool) -> None:
+        self.summary_usage = add_usage(self.summary_usage, usage)
+        self.session_usage = add_usage(self.session_usage, usage)
+        if not manual:
+            self.turn_usage = add_usage(self.turn_usage, usage)
+
+    def estimate_context(self, tokens: int) -> None:
+        self.context_tokens = tokens
+        self.context_source = "estimated"
+
     def update_context(
-        self, history: Sequence[NeutralMessage | Mapping[str, Any]]
+        self, history: Sequence[NeutralMessage | Mapping[str, Any]], *, estimate: int | None = None
     ) -> None:
         """Recompute the context occupancy from the last request or estimate."""
         usage = self.last_request
@@ -400,8 +420,9 @@ class SessionUsageTracker:
             self.context_source = "provider"
             return
         if self.session_requests > 0:
-            self.context_tokens = estimate_history_tokens(history)
-            self.context_source = "estimated"
+            self.estimate_context(
+                estimate if estimate is not None else estimate_history_tokens(history)
+            )
             return
         self.context_tokens = 0
         self.context_source = "unknown"
@@ -432,6 +453,8 @@ class SessionUsageTracker:
             session_usage=self.session_usage,
             turn_requests=self.turn_requests,
             session_requests=self.session_requests,
+            summary_requests=self.summary_requests,
+            summary_usage=self.summary_usage,
             session_turns=self.session_turns,
             context_tokens=self.context_tokens,
             context_window=self.context_window,
@@ -485,6 +508,7 @@ def usage_to_dict(snapshot: ContextUsageSnapshot) -> dict[str, Any]:
         "cache_creation_input_tokens": session.cache_creation_input_tokens,
         "reasoning_tokens": session.reasoning_tokens,
         "requests": snapshot.session_requests,
+        "summary": {"requests": snapshot.summary_requests, **asdict(snapshot.summary_usage)},
         "provider_reported": session.provider_reported,
         "context_tokens": snapshot.context_tokens,
         "context_window": snapshot.context_window,
