@@ -67,7 +67,7 @@ class ModelAdapter:
         """The text the model receives for one stored tool result.
 
         The session stores each result as its envelope; the workspace tools'
-        envelopes become plain text here
+        and WebFetch's envelopes become plain text here
         (:mod:`~snow_agent.core.agent_tool_text`).
         """
         return tool_result_text(part.name, part.content)

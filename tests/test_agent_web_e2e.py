@@ -92,12 +92,11 @@ class FetchTurnEndpoints(LocalEndpoints):
             ),
             "",
         )
-        result = json.loads(tool_content) if tool_content else {}
-        data = result.get("data") if result.get("ok") else None
-        if data:
-            answer = f"The page {data['title']!r} says: {data['text']}"
+        # The page reaches the model as plain text behind its URL and title.
+        if tool_content.startswith("Fetched "):
+            answer = f"The page says: {tool_content}"
         else:
-            answer = f"WebFetch failed: {json.dumps(result)}"
+            answer = f"WebFetch failed: {tool_content}"
         return [
             _sse_delta({"content": answer}),
             _sse_delta({}, finish_reason="stop"),
@@ -139,7 +138,7 @@ def test_agent_run_reads_a_page_and_answers_from_its_content(
     assert completed.returncode == 0, completed.stdout + completed.stderr
     payload = json.loads(completed.stdout)
     assert payload["ok"] is True
-    assert "'Release notes'" in payload["reply"]
+    assert "(title: Release notes)" in payload["reply"]
     assert PAGE_TOKEN in payload["reply"]  # the answer is based on the page
     assert payload["files"] == []
     assert len(endpoints.chat_requests) == 2  # one fetch round, one answer round
@@ -172,7 +171,7 @@ def test_agent_run_reports_a_failed_fetch_to_the_model(
         pages.close()
     assert completed.returncode == 0, completed.stdout + completed.stderr
     reply = json.loads(completed.stdout)["reply"]
-    assert "WebFetch failed" in reply and "http_error" in reply and "404" in reply
+    assert "WebFetch failed" in reply and "HTTP 404" in reply
 
 
 class SlowFetchEndpoints(LocalEndpoints):

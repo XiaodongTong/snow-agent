@@ -22,6 +22,7 @@ from snow_agent.core.agent_tool_results import (
 )
 from snow_agent.core.agent_tool_text import MAX_TOOL_TEXT_BYTES, tool_result_text
 from snow_agent.core.model_messages import ToolCall, neutral_tool_results
+from snow_agent.core.web_fetch import MAX_FETCH_TEXT_BYTES
 
 # ---- result_json / serialized_bytes ---------------------------------------------------
 
@@ -61,19 +62,24 @@ def test_result_json_non_serializable_falls_back_to_str() -> None:
 
 
 def test_neutral_tool_results_store_cjk_as_text() -> None:
-    """A tool outside the workspace six stores its result as the unescaped
-    JSON text the model receives; a workspace tool's model text is unaffected
+    """A tool outside the rendered ones stores its result as the unescaped
+    JSON text the model receives; a rendered tool's model text is unaffected
     (it is rendered from the stored envelope either way)."""
-    call = ToolCall(call_id="call_1", name="WebFetch", arguments={"url": "https://x"})
+    call = ToolCall(call_id="call_0", name="WebSearch", arguments={"query": "x"})
     result = {"ok": True, "data": {"title": "使用指南", "text": "按步骤重试"}}
     messages = neutral_tool_results([call], [result])
     content = messages[0].parts[0].content
     assert content == result_json(result)
     assert "使用指南" in content and "按步骤重试" in content
     assert "\\u" not in content
-    model_text = tool_result_text("WebFetch", content)
-    assert model_text == content  # non-workspace tools pass the text through
-    assert "使用指南" in model_text and "\\u" not in model_text
+    assert tool_result_text("WebSearch", content) == content  # passed through as stored
+    fetch_call = ToolCall(call_id="call_1", name="WebFetch", arguments={"url": "https://x"})
+    fetched = {"ok": True, "data": {"url": "https://x", "title": "使用指南", "text": "按步骤重试"}}
+    fetch_content = neutral_tool_results([fetch_call], [fetched])[0].parts[0].content
+    assert fetch_content == result_json(fetched) and "\\u" not in fetch_content
+    assert tool_result_text("WebFetch", fetch_content) == (
+        "Fetched https://x (title: 使用指南)\n按步骤重试"
+    )
     read_call = ToolCall(call_id="call_2", name="Read", arguments={"file_path": "a.md"})
     read_result = {"ok": True, "data": {"path": "a.md", "lines": [{"line": 1, "text": "正文"}]}}
     read_text = tool_result_text(
@@ -105,6 +111,29 @@ def test_bounded_tool_result_keeps_cjk_non_workspace_result_whole() -> None:
     assert "truncated" not in bounded
     assert isinstance(bounded["data"], dict)
     assert bounded["data"]["title"] == "使用指南"
+
+
+def test_bounded_tool_result_keeps_a_full_escaped_page_whole() -> None:
+    """Lines full of quotes are the heaviest a full page serializes to; the
+    envelope still fits the loop bound, so the loop never swaps the page for
+    a clipped JSON string and the model reads it as it was fetched."""
+    line = '  {"key": "value"},\n'
+    page = line * (MAX_FETCH_TEXT_BYTES // len(line))
+    envelope = {
+        "ok": True,
+        "data": {
+            "url": "https://example.com/data.json",
+            "title": None,
+            "content_type": "application/json",
+            "text": page,
+            "truncated": False,
+        },
+    }
+    assert serialized_bytes(envelope) > MAX_FETCH_TEXT_BYTES + 10 * 1024  # a quarter over the text
+    assert bounded_tool_result(envelope, 64 * 1024) is envelope
+    model_text = tool_result_text("WebFetch", result_json(envelope))
+    assert model_text == "Fetched https://example.com/data.json\n" + page
+    assert len(model_text.encode("utf-8")) < MAX_TOOL_TEXT_BYTES
 
 
 def test_bounded_tool_result_returns_whole_result_inside_limit() -> None:

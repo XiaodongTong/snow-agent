@@ -1,11 +1,11 @@
-"""Unit tests for the model-facing text of the built-in agent's workspace
-tool results.
+"""Unit tests for the model-facing text of the built-in agent's tool results.
 
 The session stores every tool result as its envelope. When a request is
-encoded the six workspace tools' envelopes become the plain text other
-agents use - one path per line, ``Found N matches``, ``<line>: <content>``,
-``Exit code: N`` - and a failure is its message. Nothing persisted changes
-shape, and other tools keep their stored content.
+encoded the six workspace tools' and WebFetch's envelopes become the plain
+text other agents use - one path per line, ``Found N matches``,
+``<line>: <content>``, ``Exit code: N``, a fetched page as it was read - and
+a failure is its message. Nothing persisted changes shape, and other tools
+keep their stored content.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ import pytest
 
 from snow_agent.core.agent_tool_text import (
     MAX_TOOL_TEXT_BYTES,
-    WORKSPACE_TOOLS,
+    TEXT_TOOLS,
     bound_tool_text,
     tool_result_failed,
     tool_result_text,
@@ -37,8 +37,8 @@ def text(name: str, data: dict[str, Any], **envelope: Any) -> str:
     return tool_result_text(name, stored({"ok": True, "data": data, **envelope}))
 
 
-def test_the_six_workspace_tools_are_the_rendered_ones() -> None:
-    assert WORKSPACE_TOOLS == {"Glob", "Grep", "Read", "Write", "Edit", "Bash"}
+def test_the_rendered_tools_are_the_six_workspace_tools_and_webfetch() -> None:
+    assert TEXT_TOOLS == {"Glob", "Grep", "Read", "Write", "Edit", "Bash", "WebFetch"}
 
 
 def test_glob() -> None:
@@ -256,9 +256,91 @@ def test_the_envelope_note_is_the_last_line() -> None:
     assert failure == ("File not found: 'a.md'.\n(Ignored unexpected parameter(s) 'line_numbers'.)")
 
 
+def test_webfetch_is_the_page_as_it_was_read() -> None:
+    """The body is not wrapped in a JSON envelope: a page that is itself JSON
+    keeps its quotes and newlines instead of arriving escaped."""
+    page = '{"name": "snow",\n  "path": "C:\\\\tmp"}'
+    fetched = {
+        "url": "https://example.test/data.json",
+        "title": None,
+        "text": page,
+        "truncated": False,
+    }
+    assert text("WebFetch", fetched) == (
+        "Fetched https://example.test/data.json\n" + page
+    )
+
+
+def test_webfetch_names_where_the_page_came_from() -> None:
+    """The URL is the final one after redirects; a title written across
+    lines stays one line."""
+    page = {
+        "url": "https://example.test/guide/",
+        "title": "  Release\n   notes  ",
+        "content_type": "text/html",
+        "text": "# Release notes\n\n- Fixed a crash",
+        "truncated": False,
+    }
+    assert text("WebFetch", page) == (
+        "Fetched https://example.test/guide/ (title: Release notes)\n"
+        "# Release notes\n\n- Fixed a crash"
+    )
+
+
+def test_webfetch_truncation_and_empty_pages_say_so() -> None:
+    cut = {
+        "url": "https://example.test/big",
+        "title": None,
+        "text": "x" * 10,
+        "truncated": True,
+        "note": "Content truncated at the 48 KiB text limit.",
+    }
+    assert text("WebFetch", cut) == (
+        "Fetched https://example.test/big\n"
+        + "x" * 10
+        + "\n(Content truncated at the 48 KiB text limit)"
+    )
+    nothing = {
+        "url": "https://example.test/empty",
+        "title": None,
+        "text": "",
+        "truncated": False,
+        "note": "The server returned no content (HTTP 204).",
+    }
+    assert text("WebFetch", nothing) == (
+        "Fetched https://example.test/empty\n(The server returned no content (HTTP 204))"
+    )
+    shell = {
+        "url": "https://example.test/app",
+        "title": "App",
+        "text": "",
+        "truncated": False,
+    }
+    assert text("WebFetch", shell) == (
+        "Fetched https://example.test/app (title: App)\n(no content)"
+    )
+
+
+def test_webfetch_failure_is_its_message() -> None:
+    failure = stored(
+        {
+            "ok": False,
+            "error": {
+                "code": "http_error",
+                "message": "The server returned HTTP 404 for https://example.test/gone.",
+                "status_code": 404,
+            },
+        }
+    )
+    assert tool_result_text("WebFetch", failure) == (
+        "The server returned HTTP 404 for https://example.test/gone."
+    )
+    assert tool_result_failed(failure) is True
+
+
 def test_other_tools_and_raw_text_stay_as_stored() -> None:
-    fetched = {"ok": True, "data": {"url": "https://example.test", "title": "Page"}}
-    assert tool_result_text("WebFetch", stored(fetched)) == stored(fetched)
+    searched = {"ok": True, "data": {"query": "snow", "results": []}}
+    assert tool_result_text("WebSearch", stored(searched)) == stored(searched)
     assert tool_result_text("Bash", "plain output") == "plain output"
     assert tool_result_text("Bash", "[1, 2]") == "[1, 2]"
     # a result that was clipped before it was stored is shown as it is
@@ -281,6 +363,6 @@ def test_bound_tool_text_cuts_at_a_line_end() -> None:
     assert cut.endswith("[Output truncated]") and cut.startswith("雪雪")
 
 
-@pytest.mark.parametrize("name", sorted(WORKSPACE_TOOLS))
+@pytest.mark.parametrize("name", sorted(TEXT_TOOLS))
 def test_an_empty_result_still_renders(name: str) -> None:
     assert isinstance(text(name, {}), str)

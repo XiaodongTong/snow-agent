@@ -1523,13 +1523,14 @@ def test_openai_tool_names_arrive_declared(tmp_path, monkeypatch):
 
 
 def test_openai_tool_results_reach_the_model_as_plain_text(tmp_path):
-    """Workspace tool results are encoded as text; a failure is its message and
-    a tool outside the six keeps its stored content."""
+    """Workspace tool and WebFetch results are encoded as text; a failure is
+    its message and a tool outside them keeps its stored content."""
     adapter = model_adapter.build_adapter(OPENAI_ENTRY)
     calls = [
         AdapterToolCall(call_id="call_a", name="Grep", arguments={"pattern": "delay"}),
         AdapterToolCall(call_id="call_b", name="Read", arguments={"file_path": "x.md"}),
         AdapterToolCall(call_id="call_c", name="WebFetch", arguments={"url": "https://e.test"}),
+        AdapterToolCall(call_id="call_d", name="WebSearch", arguments={"query": "e"}),
     ]
     results = [
         {
@@ -1542,7 +1543,8 @@ def test_openai_tool_results_reach_the_model_as_plain_text(tmp_path):
             "note": "Parameter 'query' was applied as 'pattern'.",
         },
         {"ok": False, "error": {"code": "not_found", "message": "File not found: 'x.md'."}},
-        {"ok": True, "data": {"url": "https://e.test", "title": "Page"}},
+        {"ok": True, "data": {"url": "https://e.test", "title": "Page", "text": "Body.\n"}},
+        {"ok": True, "data": {"query": "e", "results": []}},
     ]
     encoded = adapter.encode_history(adapter.tool_results_message(calls, results))
     assert [(message["tool_call_id"], message["content"]) for message in encoded] == [
@@ -1551,7 +1553,8 @@ def test_openai_tool_results_reach_the_model_as_plain_text(tmp_path):
             "Found 1 match\na.md:\n  Line 2: delay\n(Parameter 'query' was applied as 'pattern'.)",
         ),
         ("call_b", "File not found: 'x.md'."),
-        ("call_c", json.dumps(results[2])),
+        ("call_c", "Fetched https://e.test (title: Page)\nBody.\n"),
+        ("call_d", json.dumps(results[3])),
     ]
 
 
