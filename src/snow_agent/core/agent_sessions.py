@@ -47,6 +47,7 @@ from .agent_session_store import (
     SessionStore,
     TurnRecord,
 )
+from .agent_summary import Checkpoint
 from .errors import SnowError
 from .logutil import log_event
 from .model_messages import NeutralMessage, TextPart, neutral_user_message
@@ -506,11 +507,20 @@ class SessionPersistenceController:
         self.model_fallback_from = model_fallback_from
         self._persisted_count = len(loaded.messages) if loaded is not None else 0
         self._closed = False
+        self.checkpoint = loaded.checkpoint if loaded is not None else None
         self.pending = loaded.pending if loaded is not None else None
         self._pending_from_disk = self.pending is not None
         self.preserve_pending_on_cancel = False
 
     # ---- per-turn persistence ------------------------------------------------------
+
+    def save_checkpoint(self, session, checkpoint: Checkpoint) -> None:
+        self.require_no_pending()
+        history = session.conversation_history
+        if self.lock is None or self._closed or len(history) != self._persisted_count:
+            raise SnowError("session_persist_failed", "The session is no longer synchronized.")
+        self.store.save_checkpoint(self.session_id, checkpoint, history)
+        self.checkpoint = checkpoint
 
     def save_pending(self, pending: PendingRequest | None) -> None:
         try:
@@ -625,6 +635,10 @@ class SessionPersistenceController:
             else dict(item)
             for item in (files or ())
         ]
+        checkpoint = getattr(session, "checkpoint", None)
+        extra = {}
+        if isinstance(checkpoint, Checkpoint) and checkpoint != self.checkpoint:
+            extra = {"checkpoint": checkpoint, "history": history}
         result = self.store.commit_turn(
             session_id=self.session_id,
             cwd=self.cwd,
@@ -635,7 +649,10 @@ class SessionPersistenceController:
             files=files_payload,
             delta_messages=delta,
             transcript=transcript,
+            **extra,
         )
+        if extra:
+            self.checkpoint = checkpoint
         self.persisted = True
         self.pending = None
         if history is not None:
@@ -658,6 +675,7 @@ class SessionPersistenceController:
         self.session_id = new_session_id()
         self.persisted = False
         self.turn_count = 0
+        self.checkpoint = None
         self._persisted_count = 0
         self.model_fallback_from = None
         self.pending = None
@@ -695,6 +713,7 @@ class SessionPersistenceController:
         self.entry = opened.entry
         self.thinking = opened.thinking
         self.model_fallback_from = opened.model_fallback_from
+        self.checkpoint = opened.controller.checkpoint
         self.pending = opened.controller.pending
         self._pending_from_disk = opened.controller._pending_from_disk
         if previous_lock is not None:
@@ -704,6 +723,7 @@ class SessionPersistenceController:
     def _reopened_view(self) -> OpenedSession:
         """A fresh read of the session this controller already holds."""
         loaded = self.store.load_session(self.session_id, include_turns=self.mode == "chat")
+        self.checkpoint = loaded.checkpoint
         self._pending_from_disk = loaded.pending is not None
         return OpenedSession(
             store=self.store,

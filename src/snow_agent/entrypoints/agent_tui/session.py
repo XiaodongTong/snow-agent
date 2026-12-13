@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import sqlite3
 from collections.abc import Callable, Coroutine
 from dataclasses import replace
@@ -50,12 +49,11 @@ from ...core.agent_goal import (
     GoalStateMachine,
     GoalWorkerEvent,
 )
-from ...core.agent_goal_verify import REVIEWER_PRIMER, GoalRunner, ReadOnlyAgentTools
+from ...core.agent_goal_verify import GoalRunner, ReadOnlyAgentTools
 from ...core.agent_inbox import Delivery, InboxItem, SessionInbox
 from ...core.agent_models import (
     ModelEntry,
     ThinkingChoice,
-    default_thinking,
     read_api_key,
 )
 from ...core.agent_plan import AUTO, PLAN, mode_of
@@ -63,6 +61,14 @@ from ...core.agent_recovery import PendingRequest, Recovery
 from ...core.agent_usage import ContextUsageSnapshot
 from ...core.errors import SnowError
 from ...core.logutil import log_event
+from .session_factory import (
+    call_factory as _call_factory,
+)
+from .session_factory import (
+    default_reviewer_session,
+    persistence_session_id,
+    resolved_thinking,
+)
 
 if TYPE_CHECKING:
     from ...core.agent_session_store import SessionStore
@@ -75,60 +81,6 @@ class TurnPresentation(Protocol):
     def begin_turn(self, text: str) -> None: ...
     async def show_event(self, event: TurnEvent) -> None: ...
     def finish_turn(self) -> None: ...
-
-
-def _call_factory(
-    factory: Callable[..., Any],
-    entry: Any,
-    tools: Any,
-    thinking: Any,
-    initial_history: tuple[Any, ...] = (),
-    session_id: str | None = None,
-) -> Any:
-    """Invoke the injected session factory, passing accepted keyword args.
-
-    Legacy factories keep their ``(entry, tools, thinking)`` shape; persisted
-    history and the stable session id (OpenCode) pass only when accepted.
-    """
-    try:
-        params = inspect.signature(factory).parameters
-    except (TypeError, ValueError):
-        params = {}
-    kwargs: dict[str, Any] = {}
-    if initial_history and "initial_history" in params:
-        kwargs["initial_history"] = initial_history
-    if session_id and "session_id" in params:
-        kwargs["session_id"] = session_id
-    if not kwargs:
-        return factory(entry, tools, thinking)
-    return factory(entry, tools, thinking, **kwargs)
-
-
-def _persistence_session_id(persistence: Any) -> str | None:
-    """The persisted session id, or ``None`` without persistence."""
-    return getattr(persistence, "session_id", None)
-
-
-def _resolved_thinking(
-    entry: ModelEntry, thinking: ThinkingChoice | None
-) -> ThinkingChoice | None:
-    """A model with intensities always runs on one of them.
-
-    Only a model without reasoning options sends no thinking parameters;
-    there is no "provider default" the user could land on.
-    """
-    return default_thinking(entry) if thinking is None else thinking
-
-
-def _default_reviewer_session(entry: Any, tools: Any) -> Any:
-    """The real isolated reviewer session; tests inject their own factory."""
-    from ...core.agent_loop import AgentSession
-
-    return AgentSession(
-        entry,
-        tools,
-        primer=REVIEWER_PRIMER,
-    )
 
 
 class ChatSession:
@@ -155,13 +107,13 @@ class ChatSession:
         self.entry = entry
         self.thinking = (
             thinking if getattr(persistence, "pending", None) is not None
-            else _resolved_thinking(entry, thinking)
+            else resolved_thinking(entry, thinking)
         )
         self._tools = tools
         self._session_factory = session_factory
         self._persistence = persistence
         self._reviewer_session_factory = (
-            _default_reviewer_session
+            default_reviewer_session
             if reviewer_session_factory is None
             else reviewer_session_factory
         )
@@ -173,7 +125,7 @@ class ChatSession:
             tools,
             self.thinking,
             initial_history,
-            session_id=_persistence_session_id(persistence),
+            session_id=persistence_session_id(persistence),
         )
         self._bind_inbox()
         self._presentation = presentation
@@ -585,6 +537,9 @@ class ChatSession:
 
     def _bind_inbox(self) -> None:
         """Share the inbox with a rebuilt loop session (best effort)."""
+        checkpoint = getattr(self._persistence, "checkpoint", None)
+        if checkpoint is not None:
+            self.session.checkpoint = checkpoint
         bind = getattr(self.session, "bind_inbox", None)
         if callable(bind):
             bind(self._inbox)
@@ -747,6 +702,36 @@ class ChatSession:
         pending = self.pending_request
         return pending.user_text if pending is not None and pending.owner == "goal" else None
 
+    def start_compaction(self) -> None:
+        ticket = self._active = object()
+        self._changed()
+        self._start_worker(self._compact(ticket))
+
+    async def _compact(self, ticket: object) -> None:
+        session = self.session
+
+        def save(checkpoint):
+            if self._active is not ticket or session is not self.session or self._exit_pending:
+                raise SnowError("session_changed", "Compaction cancelled.")
+            if self._persistence is not None:
+                self._persistence.save_checkpoint(session, checkpoint)
+
+        try:
+            if self._active is not ticket or self.stopping:
+                return
+            async for event in session.compact(lambda: read_api_key(self.entry), save=save):
+                if self._active is not ticket:
+                    return
+                await self._present(event, self.entry.id)
+        except SnowError as err:
+            self._post_error_line(f"Compaction failed [{err.code}]: {err.message}", err)
+        except Exception:
+            self._post_error_line("Context compaction failed.", None)
+        finally:
+            if self._active is ticket:
+                self._refresh_usage_snapshot()
+                self._finish(ticket)
+
     def request_stop(self) -> None:
         if self.goal_running:
             if self.stopping:
@@ -842,7 +827,7 @@ class ChatSession:
             self.entry,
             self._tools,
             self.thinking,
-            session_id=_persistence_session_id(self._persistence),
+            session_id=persistence_session_id(self._persistence),
         )
         self._bind_inbox()
         self._subscribe_background()
@@ -858,14 +843,14 @@ class ChatSession:
         self._clear_goal_on_switch()
         self.terminate_all_background(reset=True)
         if self.pending_request is None:
-            thinking = _resolved_thinking(entry, thinking)
+            thinking = resolved_thinking(entry, thinking)
         self.session = _call_factory(
             self._session_factory,
             entry,
             self._tools,
             thinking,
             tuple(history),
-            session_id=_persistence_session_id(self._persistence),
+            session_id=persistence_session_id(self._persistence),
         )
         self._bind_inbox()
         self._subscribe_background()
@@ -876,7 +861,7 @@ class ChatSession:
         self.usage_snapshot = None
 
     def switch_model(self, entry: ModelEntry, thinking: ThinkingChoice | None) -> bool:
-        thinking = _resolved_thinking(entry, thinking)
+        thinking = resolved_thinking(entry, thinking)
         if entry.id == self.entry.id and thinking == self.thinking:
             return False
         switch = getattr(self.session, "switch_model", None)
@@ -888,7 +873,7 @@ class ChatSession:
                 entry,
                 self._tools,
                 thinking,
-                session_id=_persistence_session_id(self._persistence),
+                session_id=persistence_session_id(self._persistence),
             )
             self._bind_inbox()
         self.entry = entry

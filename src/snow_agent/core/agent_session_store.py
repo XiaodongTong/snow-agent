@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .agent_context import cut_points
 from .agent_recovery import PendingRequest, decode_pending, encode_pending
 from .agent_session_codec import (
     PAYLOAD_VERSION,
@@ -42,6 +43,7 @@ from .agent_session_schema import (
     initialize_session_schema,
     next_seq,
 )
+from .agent_summary import Checkpoint, validate_summary
 from .config import resolve_config_dir
 from .errors import SnowError
 from .logutil import log_event
@@ -121,6 +123,7 @@ class LoadedSession:
     messages: tuple[NeutralMessage, ...] = field(default=())
     turns: tuple[ReplayTurn, ...] = ()
     pending: PendingRequest | None = None
+    checkpoint: Checkpoint | None = None
 
 
 def _turn_files(raw: str) -> tuple[dict[str, str], ...]:
@@ -476,6 +479,49 @@ class SessionStore:
         finally:
             conn.close()
 
+    @staticmethod
+    def _write_checkpoint(conn, session_id, checkpoint: Checkpoint, messages) -> None:
+        if checkpoint.end not in cut_points(messages):
+            raise _corrupt("Invalid summary boundary.", session_id)
+        conn.execute(
+            "INSERT INTO session_checkpoints VALUES (?, 1, ?, ?, ?)"
+            " ON CONFLICT(session_id) DO UPDATE SET format_version=1,"
+            " covered=excluded.covered, summary_json=excluded.summary_json, digest=excluded.digest",
+            (session_id, checkpoint.end, checkpoint.text, checkpoint.digest(session_id, messages)),
+        )
+
+    @staticmethod
+    def _read_checkpoint(row, session_id, messages) -> Checkpoint | None:
+        if row is None or row["format_version"] != 1:
+            return None
+        end = row["covered"]
+        if type(end) is not int or end not in cut_points(messages):
+            return None
+        try:
+            checkpoint = Checkpoint(end, validate_summary(row["payload"].decode(), end))
+        except (ValueError, TypeError, RecursionError):
+            return None
+        valid = checkpoint.digest(session_id, messages).encode() == row["checksum"]
+        return checkpoint if valid else None
+
+    def save_checkpoint(self, session_id, checkpoint: Checkpoint, messages) -> None:
+        """Manual compaction under the open session lock. Never touch list metadata."""
+        conn = self.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            ensure_supported_version(conn, self.db_path)
+            row = conn.execute(
+                "SELECT message_count FROM sessions WHERE session_id=?", (session_id,)
+            ).fetchone()
+            if row is None or row[0] != len(messages):
+                raise _corrupt("Session history changed before compaction.", session_id)
+            self._write_checkpoint(conn, session_id, checkpoint, messages)
+            conn.execute("COMMIT")
+        except sqlite3.Error as err:
+            raise SnowError("session_persist_failed", "Could not save the summary.") from err
+        finally:
+            conn.close()
+
     def commit_turn(
         self,
         *,
@@ -487,6 +533,8 @@ class SessionStore:
         reply: str,
         files: Any,
         delta_messages: Any,
+        checkpoint: Checkpoint | None = None,
+        history: tuple[NeutralMessage, ...] = (),
         transcript: str | None = None,
     ) -> dict[str, Any]:
         """Atomically append one finished turn; returns its stored counters.
@@ -598,6 +646,10 @@ class SessionStore:
                     " WHERE session_id = ?",
                     (turn_no, message_count + len(delta), session_id),
                 )
+                if checkpoint is not None:
+                    if len(history) != message_count + len(delta):
+                        raise _corrupt("Unexpected summary history length.", session_id)
+                    self._write_checkpoint(conn, session_id, checkpoint, history)
                 conn.execute(
                     "DELETE FROM session_pending_requests WHERE session_id=?", (session_id,)
                 )
@@ -794,6 +846,11 @@ class SessionStore:
             ).fetchone()
             if row is None:
                 raise self._missing(session_id)
+            checkpoint_row = conn.execute(
+                "SELECT format_version, covered, CAST(summary_json AS BLOB) AS payload,"
+                " CAST(digest AS BLOB) AS checksum FROM session_checkpoints WHERE session_id=?",
+                (session_id,),
+            ).fetchone()
             pending = conn.execute(
                 "SELECT payload_json FROM session_pending_requests"
                 " WHERE session_id=?", (session_id,)
@@ -833,6 +890,7 @@ class SessionStore:
             message_count=int(row["message_count"]),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
+            checkpoint=self._read_checkpoint(checkpoint_row, session_id, messages),
             pending=decode_pending(pending["payload_json"]) if pending is not None else None,
             messages=messages,
             turns=tuple(

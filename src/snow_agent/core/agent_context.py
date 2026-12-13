@@ -23,6 +23,15 @@ from .model_messages import (
     neutral_user_message,
 )
 
+TRIGGER_PERCENT = 80
+TARGET_PERCENT = 50
+
+
+def reply_reserve(window: int | None) -> int:
+    # Rounding the reservation down makes the first integer at or above
+    # 80% the inclusive trigger, even for windows not divisible by five.
+    return (window or 0) * (100 - TRIGGER_PERCENT) // 100
+
 
 @dataclass(frozen=True)
 class RequestBudget:
@@ -121,7 +130,11 @@ def _part_tokens(part: NeutralPart) -> int:
     return 0
 
 
-def _cut_points(conversation: Sequence[NeutralMessage]) -> tuple[int, ...]:
+def message_tokens(message: NeutralMessage) -> int:
+    return MESSAGE_OVERHEAD_TOKENS + sum(_part_tokens(part) for part in message.parts)
+
+
+def cut_points(conversation: Sequence[NeutralMessage]) -> tuple[int, ...]:
     """Return internal message offsets, rejecting the entire set on ambiguity."""
     cuts = []
     pending: set[str] = set()
@@ -157,23 +170,22 @@ def prepare_request(
     primer_count: int,
     context_window: int | None,
     reserved_tokens: int = 0,
+    covered: int = 0,
+    prefix: Sequence[NeutralMessage] = (),
 ) -> PreparedRequest:
     """Estimate this full request, including its primer and current tool set."""
-    messages = tuple(history)
+    conversation = history[primer_count:]
+    messages = (*history[:primer_count], *prefix, *conversation[covered:])
     schemas = deepcopy(tuple(tools))
-    message_tokens = sum(
-        MESSAGE_OVERHEAD_TOKENS + sum(_part_tokens(part) for part in message.parts)
-        for message in messages
-    )
     return PreparedRequest(
         messages=messages,
         tools=schemas,
         primer_count=primer_count,
         budget=RequestBudget(
-            message_tokens,
+            sum(message_tokens(message) for message in messages),
             sum(_json_tokens(tool) for tool in schemas),
             context_window,
             reserved_tokens,
         ),
-        cut_points=_cut_points(messages[primer_count:]),
+        cut_points=cut_points(conversation),
     )

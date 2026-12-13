@@ -807,6 +807,9 @@ class AgentTuiApp(App[None]):
     def _command_resume(self, argument: str) -> None:
         self._session_commands.resume(argument)
 
+    def _command_compact(self, argument: str) -> None:
+        self._session_commands.compact(argument)
+
     def _command_usage(self, _argument: str) -> None:
         """Read-only usage / context detail, viewable while a turn runs."""
         self._input.set_draft("")

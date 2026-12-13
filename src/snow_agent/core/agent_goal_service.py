@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .agent_capability_tools import AgentTools
-from .agent_events import ModelRecoveryWait, TurnFinished
+from .agent_events import CompactionProgress, ModelRecoveryWait, TurnFinished
 from .agent_goal import (
     STOP_TURN_FAILED,
     STOP_USER_INTERRUPTED,
@@ -154,6 +154,8 @@ def agent_run_goal(
             initial_history=opened.messages,
             session_id=controller.session_id,
         )
+        if controller.checkpoint is not None:
+            session.checkpoint = controller.checkpoint
 
         def persist_turn(text: str, event: TurnFinished) -> None:
             controller.commit_finished_turn(
@@ -218,6 +220,8 @@ def agent_run_goal(
                         replies.append(event.event.reply)
                     if isinstance(event, GoalWorkerEvent) and report_recovery is not None:
                         wait = event.event
+                        if isinstance(wait, CompactionProgress):
+                            report_recovery(wait.message)
                         if isinstance(wait, ModelRecoveryWait) and wait.recovery is not None:
                             reason = wait.recovery.reason
                             report_recovery(f"{reason} · retry at {wait.recovery.deadline}")
@@ -245,10 +249,12 @@ def agent_run_goal(
             tools.close()
         controller.close()
     snapshot = machine.snapshot()
+    snapshot_usage = getattr(session, "usage_snapshot", None)
     if snapshot.status != "achieved":
-        raise _stop_error(
-            machine, controller.session_id, tools.changed_files(), runner=runner
-        )
+        error = _stop_error(machine, controller.session_id, tools.changed_files(), runner=runner)
+        if snapshot_usage is not None and snapshot_usage.summary_requests:
+            error.details["usage"] = usage_to_dict(snapshot_usage)
+        raise error
     result: dict[str, Any] = {
         "session_id": controller.session_id,
         "model": {"id": entry.id, "provider": entry.provider, "model": entry.model},
@@ -258,7 +264,6 @@ def agent_run_goal(
         ],
         "goal": goal_to_public_dict(snapshot),
     }
-    snapshot_usage = getattr(session, "usage_snapshot", None)
     result["usage"] = (
         usage_to_dict(snapshot_usage) if snapshot_usage is not None else empty_usage_dict()
     )
