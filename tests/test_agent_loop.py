@@ -34,7 +34,9 @@ from snow_agent.core import (
     model_openai,
     model_thinking,
     model_transport,
+    web_fetch,
 )
+from snow_agent.core.agent_capability_tools import AgentTools
 from snow_agent.core.agent_loop import (
     AgentSession,
     LoopLimits,
@@ -59,6 +61,7 @@ from snow_agent.core.agent_models import (
 )
 from snow_agent.core.agent_recovery import PendingRequest, Recovery
 from snow_agent.core.agent_tool_results import PAGED_TOOLS, serialized_bytes
+from snow_agent.core.agent_tool_text import tool_result_text
 from snow_agent.core.agent_tools import FileChange, WorkspaceTools
 from snow_agent.core.errors import SnowError
 from snow_agent.core.model_adapter import (
@@ -86,6 +89,7 @@ from snow_agent.core.model_adapter import (
 )
 from snow_agent.core.model_limits import LimitSignal
 from snow_agent.core.model_transport import ModelLimitError
+from snow_agent.core.web_http import WebResponse
 
 OPENAI_ENTRY = ModelEntry(
     id="gpt-6-luna",
@@ -1231,9 +1235,9 @@ def test_generator_close_after_tool_call_restores_and_interrupts_safely(
 
 def test_oversized_tool_result_truncated(tmp_path, monkeypatch):
     """An oversized result of a tool outside the paging set (Bash here; Read,
-    Grep and Glob size their pages themselves) is replaced by the bounded
-    envelope: ``truncated`` with the limit in the note, ``data`` the clipped
-    text, within the limit measured as the loop serializes it."""
+    Grep, Glob and WebFetch size their pages themselves) is replaced by the
+    bounded envelope: ``truncated`` with the limit in the note, ``data`` the
+    clipped text, within the limit measured as the loop serializes it."""
     assert "Bash" not in PAGED_TOOLS
     bash_call = AdapterToolCall(
         call_id="call_1", name="Bash", arguments={"command": "cat big.md"}
@@ -1251,6 +1255,49 @@ def test_oversized_tool_result_truncated(tmp_path, monkeypatch):
     assert "500" in result["note"]
     assert serialized_bytes(result) <= 500
     assert isinstance(result["data"], str)
+
+
+def test_oversized_webfetch_page_reaches_the_model_as_text_with_its_continuation(
+    tmp_path, monkeypatch
+):
+    """A page full of tabs and newlines is half again as large once stored, far
+    over the loop bound. WebFetch sizes its page itself, so the loop leaves the
+    envelope alone: the model reads the page as plain text, ending in the path
+    of the file the whole page was saved to and the line to continue at."""
+    config_dir = tmp_path / "state"
+    monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_dir))
+    body = ("1\t2\t3\n" * 20_000).encode()
+    monkeypatch.setattr(
+        web_fetch,
+        "fetch",
+        lambda url, **kwargs: WebResponse(
+            status=200,
+            headers={},
+            body=body,
+            truncated=False,
+            content_type="text/plain",
+            charset=None,
+        ),
+    )
+    fetch_call = AdapterToolCall(
+        call_id="call_1", name="WebFetch", arguments={"url": "https://example.test/data.tsv"}
+    )
+    script = [_tool_request(fetch_call), _final("done")]
+    fake = FakeAdapter(script)
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry, *_args: fake)
+    session = AgentSession(OPENAI_ENTRY, AgentTools(tmp_path, config_dir=config_dir))
+    events = _collect(session)
+    finished = [event for event in events if isinstance(event, ToolCallFinished)]
+    assert finished[0].ok is True
+    stored = fake.requests[1]["history"][2]["content"]
+    result = json.loads(stored)
+    assert "truncated" not in result  # the loop left the envelope alone
+    assert serialized_bytes(result) > 64 * 1024
+    assert result["data"]["next"] == 8193
+    assert Path(result["data"]["saved_path"]).read_bytes() == body
+    model_text = tool_result_text("WebFetch", stored)
+    assert model_text.startswith("Fetched https://example.test/data.tsv\n1\t2\t3\n")
+    assert model_text.endswith(" Continue reading with the Read tool at offset: 8193]")
 
 
 def test_paged_tool_result_bypasses_loop_bound(tmp_path, monkeypatch):

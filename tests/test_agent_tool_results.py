@@ -5,7 +5,8 @@ stores, measures and clips every tool result: non-ASCII kept as itself, lone
 surrogates and non-serializable values falling back safely), the storage of
 tool results in neutral history, the oversized non-workspace result that used
 to be clipped wholesale, and ``bounded_tool_result``'s exemption for the
-paging tools (Glob / Grep / Read keep their model text within a page).
+paging tools (Glob / Grep / Read / WebFetch keep their model text within a
+page).
 """
 
 from __future__ import annotations
@@ -151,15 +152,40 @@ def _oversized(tool: str) -> dict[str, Any]:
 
 
 def test_bounded_tool_result_spares_paging_tools() -> None:
-    assert PAGED_TOOLS == {"Glob", "Grep", "Read"}
+    assert PAGED_TOOLS == {"Glob", "Grep", "Read", "WebFetch"}
     for name in sorted(PAGED_TOOLS):
         result = _oversized(name)
         assert serialized_bytes(result) > TOOL_RESULT_PAGE_BYTES
         assert bounded_tool_result(result, 1024, tool=name) is result
 
 
+def test_escape_dense_fetch_page_stays_a_page_not_a_clipped_json_string() -> None:
+    """Tabs and newlines double when a page is stored, so a full TSV page
+    serializes far over the loop bound. WebFetch sizes its page as the model
+    receives it, so the loop leaves the envelope alone: the model reads the
+    page as text and still sees where it was saved and where to continue."""
+    envelope = {
+        "ok": True,
+        "data": {
+            "url": "https://example.test/data.tsv",
+            "title": None,
+            "content_type": "text/plain",
+            "text": "1\t2\t3\n" * (MAX_FETCH_TEXT_BYTES // 6),
+            "truncated": True,
+            "saved_path": "/state/web-fetch/20261213T000000Z-0123abcd.txt",
+            "next": MAX_FETCH_TEXT_BYTES // 6 + 1,
+        },
+    }
+    assert serialized_bytes(envelope) > 64 * 1024
+    assert bounded_tool_result(envelope, 64 * 1024, tool="WebFetch") is envelope
+    model_text = tool_result_text("WebFetch", result_json(envelope))
+    assert model_text.startswith("Fetched https://example.test/data.tsv\n1\t2\t3\n")
+    assert model_text.endswith(" Continue reading with the Read tool at offset: 8193]")
+    assert len(model_text.encode("utf-8")) <= MAX_TOOL_TEXT_BYTES
+
+
 def test_bounded_tool_result_bounds_other_tools() -> None:
-    for name in ("Bash", "Write", "Edit", "WebFetch", None):
+    for name in ("Bash", "Write", "Edit", None):
         result = _oversized("Bash")
         bounded = bounded_tool_result(result, 1024, tool=name)
         assert bounded is not result

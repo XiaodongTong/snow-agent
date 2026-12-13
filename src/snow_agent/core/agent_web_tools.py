@@ -6,11 +6,13 @@ like any other tool: a call runs on the loop's worker thread, its result is
 the usual ``{"ok": ..., "data"|"error"}`` envelope, and stopping the turn
 calls :meth:`WebTools.interrupt` from the event-loop thread.
 
-WebFetch needs no configuration. WebSearch always exists: with no configured
-provider it returns ``web_search_unconfigured`` with the exact commands that
-configure one, and a failing web call never affects the other tools or the
-session. A WebSearch call reads the configuration at call time, so a provider
-added inside a running session serves the next call.
+WebFetch needs no configuration. A page longer than the text limit is saved
+whole as a new file under ``web-fetch/`` in the state directory, and the
+result names that file and the line to continue at. WebSearch always exists:
+with no configured provider it returns ``web_search_unconfigured`` with the
+exact commands that configure one, and a failing web call never affects the
+other tools or the session. A WebSearch call reads the configuration at call
+time, so a provider added inside a running session serves the next call.
 
 Stopping: each running call owns an :class:`~snow_agent.core.web_http.AbortScope`.
 :meth:`interrupt` aborts it, which cuts the socket of a fetch or a search in
@@ -26,11 +28,13 @@ from __future__ import annotations
 
 import copy
 import threading
+from pathlib import Path
 from typing import Any
 
 from .agent_tool_schemas import accepted_parameters, ignored_parameters_note
+from .config import resolve_config_dir
 from .logutil import log_event
-from .web_fetch import MAX_URL_CHARS, FetchFailure, fetch_url
+from .web_fetch import MAX_URL_CHARS, SAVED_DIR_NAME, FetchFailure, fetch_url
 from .web_http import AbortScope, WebAborted
 from .web_search import DEFAULT_SEARCH_RESULTS, MAX_QUERY_CHARS, MAX_SEARCH_RESULTS, run_search
 
@@ -71,7 +75,9 @@ _TOOL_DESCRIPTIONS: dict[str, str] = {
         " documentation, API references, issues and release notes the user"
         " mentions or that a search result points at. No credentials are"
         " needed; binary content, non-http(s) URLs and HTTP errors return an"
-        " explicit error with the status code."
+        " explicit error with the status code. A page longer than the text"
+        " limit comes back as its first lines followed by the path of a file"
+        " holding all of it and the line to continue from with Read."
     ),
     "WebSearch": (
         "Search the web by keywords and return a list of results with title,"
@@ -172,11 +178,14 @@ def _validate_params(schema: dict[str, Any], params: object) -> tuple[str, ...]:
 class WebTools:
     """The WebFetch / WebSearch tools; safely interruptible at any time."""
 
-    def __init__(self) -> None:
+    def __init__(self, config_dir: Path | None = None) -> None:
         self._lock = threading.Lock()
         self._scope: AbortScope | None = None
         self._starting = False
         self._interrupt_pending = False
+        #: Where a page longer than the text limit is saved whole; absolute,
+        #: since the Read tool resolves a relative path against the workspace.
+        self._save_dir = resolve_config_dir(config_dir).absolute() / SAVED_DIR_NAME
 
     # ---- interruption -----------------------------------------------------------
 
@@ -244,7 +253,10 @@ class WebTools:
         scope = self._begin()
         try:
             if name == "WebFetch":
-                result = {"ok": True, "data": fetch_url(params["url"].strip(), scope=scope)}
+                result = {
+                    "ok": True,
+                    "data": fetch_url(params["url"].strip(), scope=scope, save_dir=self._save_dir),
+                }
             else:
                 result = run_search(
                     params["query"].strip(),

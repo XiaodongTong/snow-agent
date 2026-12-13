@@ -11,7 +11,9 @@ Every failure is an explicit :class:`FetchFailure` with a code: ``http_error``
 carries the status, ``invalid_url``, ``binary_content``,
 ``too_many_redirects``, ``timeout`` and ``unreachable`` name the cause.
 Nothing comes back as silently empty content, and only size limits truncate:
-a page longer than the budget is cut and marked ``truncated``.
+a page longer than the text budget is saved whole to a file and the result
+carries its first whole lines, the path of that file and the line to
+continue at, which is exactly where the Read tool picks the page up again.
 
 The HTML conversion is a best-effort readability pass over the standard
 library parser. It drops scripts, styles, navigation and other page chrome,
@@ -24,9 +26,14 @@ from __future__ import annotations
 
 import codecs
 import contextlib
+import os
 import re
+import tempfile
 import time
+from datetime import datetime, timezone
 from html.parser import HTMLParser
+from pathlib import Path
+from secrets import token_hex
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
@@ -38,8 +45,11 @@ MAX_REDIRECTS = 5
 MAX_URL_CHARS = 2048
 #: Decompressed body bytes one WebFetch reads before it stops and truncates.
 MAX_FETCH_BYTES = 2 * 1024 * 1024
-#: Returned text budget in UTF-8 bytes; longer content is cut and marked.
+#: Returned text budget in UTF-8 bytes: a longer page is saved whole and cut
+#: to the whole lines that fit.
 MAX_FETCH_TEXT_BYTES = 48 * 1024
+#: Directory, inside the state directory, that holds the pages saved whole.
+SAVED_DIR_NAME = "web-fetch"
 #: Total seconds one WebFetch call may spend across all its redirect hops.
 FETCH_TOTAL_TIMEOUT = 60.0
 
@@ -219,8 +229,16 @@ def validate_url(url: str) -> str:
     return url.split("#", 1)[0]
 
 
-def fetch_url(url: str, *, scope: AbortScope) -> dict[str, Any]:
+def fetch_url(
+    url: str, *, scope: AbortScope, save_dir: Path | None = None
+) -> dict[str, Any]:
     """Fetch ``url`` and return ``{url, title, content_type, text, truncated, note?}``.
+
+    A page longer than :data:`MAX_FETCH_TEXT_BYTES` is saved whole as a new
+    file under ``save_dir`` and ``text`` holds its first whole lines; the
+    result then also carries ``saved_path`` and, when lines follow the page,
+    ``next`` (the 1-based line Read continues at). Without ``save_dir``, or
+    when the file cannot be written, the page is only cut and ``note`` says so.
 
     Raises :class:`FetchFailure` for every failure and
     :class:`~snow_agent.core.web_http.WebAborted` when the user stops.
@@ -252,7 +270,7 @@ def fetch_url(url: str, *, scope: AbortScope) -> dict[str, Any]:
                 )
             target = validate_url(urljoin(target, location))
             continue
-        return _read(response, target)
+        return _read(response, target, save_dir)
     raise FetchFailure(
         "too_many_redirects",
         f"The URL redirected more than {MAX_REDIRECTS} times; the last target was"
@@ -263,7 +281,7 @@ def fetch_url(url: str, *, scope: AbortScope) -> dict[str, Any]:
 # ---- content handling ----------------------------------------------------------
 
 
-def _read(response: WebResponse, url: str) -> dict[str, Any]:
+def _read(response: WebResponse, url: str, save_dir: Path | None) -> dict[str, Any]:
     """Turn a 2xx response into the result; every other status is an error."""
     if not 200 <= response.status < 300:
         raise FetchFailure(
@@ -304,23 +322,44 @@ def _read(response: WebResponse, url: str) -> dict[str, Any]:
             f"The URL returned {media}, which is not text; WebFetch reads text only."
             " Use Bash with curl to download it.",
         )
+    data: dict[str, Any] = {
+        "url": url,
+        "title": title,
+        "content_type": media,
+        "text": text,
+        "truncated": bool(response.truncated),
+    }
     notes: list[str] = []
-    clipped, cut = _clip(text, MAX_FETCH_TEXT_BYTES)
-    if cut:
-        notes.append(f"Content truncated at the {MAX_FETCH_TEXT_BYTES // 1024} KiB text limit.")
-    if response.truncated and not cut:
+    if response.truncated:
         notes.append(
             f"The page is larger than the {MAX_FETCH_BYTES // (1024 * 1024)} MiB fetch"
             " limit; only its first part was read."
         )
-    return {
-        "url": url,
-        "title": title,
-        "content_type": media,
-        "text": clipped,
-        "truncated": bool(notes),
-        **({"note": " ".join(notes)} if notes else {}),
-    }
+    if len(text.encode("utf-8")) > MAX_FETCH_TEXT_BYTES:
+        stripped = text.rstrip()
+        if len(stripped.encode("utf-8")) <= MAX_FETCH_TEXT_BYTES:
+            data["text"] = stripped  # only trailing whitespace crossed the limit
+        else:
+            data["text"], following, line_cut = _first_page(text, MAX_FETCH_TEXT_BYTES)
+            data["truncated"] = True
+            saved = _save(text, save_dir) if save_dir is not None else None
+            if saved is None:
+                notes.insert(
+                    0, f"Content truncated at the {MAX_FETCH_TEXT_BYTES // 1024} KiB text limit."
+                )
+            else:
+                data["saved_path"] = saved
+                if following is not None:
+                    data["next"] = following
+                if line_cut:
+                    notes.insert(
+                        0,
+                        "The page stops inside line 1, which is longer than the text"
+                        " limit; the rest of that line is in the saved file.",
+                    )
+    if notes:
+        data["note"] = " ".join(notes)
+    return data
 
 
 def _sniff(head: bytes) -> str | None:
@@ -350,10 +389,60 @@ def _decode(body: bytes, charset: str | None, *, html: bool = False) -> str:
     return body.decode(encoding, errors="replace").lstrip("\ufeff")
 
 
-def _clip(text: str, budget: int) -> tuple[str, bool]:
-    """Cut ``text`` to at most ``budget`` UTF-8 bytes on a character boundary."""
+def _first_page(text: str, budget: int) -> tuple[str, int | None, bool]:
+    """Cut an oversized ``text`` to its first page: ``(page, next, line_cut)``.
+
+    The page is the longest prefix that ends at a newline and fits ``budget``
+    UTF-8 bytes, so ``next`` - the 1-based number of the first line the page
+    leaves out - is where the Read tool continues in the file the text was
+    saved to. When not even the first line fits, the page is the start of
+    that line cut on a character boundary: ``line_cut`` is set and ``next``
+    is the line after it, or ``None`` when the long line is the only one.
+    """
+    start = count = used = 0
+    while True:
+        end = text.find("\n", start)
+        if end < 0:
+            break
+        width = len(text[start:end].encode("utf-8")) + 1
+        if used + width > budget:
+            break
+        used += width
+        count += 1
+        start = end + 1
+    if count == 0:
+        return _clip(text, budget), (2 if "\n" in text else None), True
+    return text[:start], count + 1, False
+
+
+def _save(text: str, directory: Path) -> str | None:
+    """Write ``text`` to a new file under ``directory`` and return its path.
+
+    ``None`` when the file cannot be written: the page then comes back cut
+    without a saved copy instead of the fetch failing.
+    """
+    name = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{token_hex(4)}.txt"
+    temporary: Path | None = None
+    try:
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", newline="", dir=directory, suffix=".part", delete=False
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(text)  # newlines stay as read, so the lines are Read's
+        os.replace(temporary, directory / name)
+    except OSError:
+        if temporary is not None:
+            with contextlib.suppress(OSError):
+                temporary.unlink()
+        return None
+    return str(directory / name)
+
+
+def _clip(text: str, budget: int) -> str:
+    """``text`` cut to at most ``budget`` UTF-8 bytes on a character boundary."""
     if len(text.encode("utf-8")) <= budget:
-        return text, False
+        return text
     used = 0
     out: list[str] = []
     for char in text:
@@ -362,7 +451,7 @@ def _clip(text: str, budget: int) -> tuple[str, bool]:
             break
         out.append(char)
         used += width
-    return "".join(out).rstrip(), True
+    return "".join(out).rstrip()
 
 
 # ---- HTML to text --------------------------------------------------------------
@@ -688,6 +777,7 @@ __all__ = [
     "MAX_FETCH_TEXT_BYTES",
     "MAX_REDIRECTS",
     "MAX_URL_CHARS",
+    "SAVED_DIR_NAME",
     "fetch_url",
     "html_to_text",
     "validate_url",

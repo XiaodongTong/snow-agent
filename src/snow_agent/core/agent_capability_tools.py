@@ -125,7 +125,7 @@ class AgentTools:
         )
         self._excluded_skills = _merge_exclusions(excluded_skills)
         self._workspace = WorkspaceTools(root, read_guard=self._check_read_allowed)
-        self._web = WebTools()
+        self._web = WebTools(self._config_dir)
 
     @property
     def root(self) -> Path:
