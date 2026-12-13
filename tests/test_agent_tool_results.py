@@ -152,7 +152,7 @@ def _oversized(tool: str) -> dict[str, Any]:
 
 
 def test_bounded_tool_result_spares_paging_tools() -> None:
-    assert PAGED_TOOLS == {"Glob", "Grep", "Read", "WebFetch"}
+    assert PAGED_TOOLS == {"Glob", "Grep", "Read", "WebFetch", "HistorySearch", "HistoryRead"}
     for name in sorted(PAGED_TOOLS):
         result = _oversized(name)
         assert serialized_bytes(result) > TOOL_RESULT_PAGE_BYTES

@@ -40,7 +40,7 @@ MODES = (AUTO, PLAN)
 READ_ONLY_TOOLS = frozenset({"Glob", "Grep", "Read", "WebFetch", "WebSearch"})
 #: What a Plan session may run without a host: the read-only tools and the
 #: (read-only) subagents. The interactive tools need a host on top of this.
-PLAN_TOOL_NAMES = READ_ONLY_TOOLS | {"Subagent"}
+PLAN_TOOL_NAMES = READ_ONLY_TOOLS | {"Subagent", "HistorySearch", "HistoryRead"}
 #: The subagent role that explores; in Plan mode it keeps its read-only tools.
 EXPLORER_ROLE = "explore"
 

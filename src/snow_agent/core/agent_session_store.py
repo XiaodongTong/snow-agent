@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .agent_context import cut_points
+from .agent_evidence import EvidencePolicy
 from .agent_recovery import PendingRequest, decode_pending, encode_pending
 from .agent_session_codec import (
     PAYLOAD_VERSION,
@@ -502,7 +503,10 @@ class SessionStore:
         except (ValueError, TypeError, RecursionError):
             return None
         valid = checkpoint.digest(session_id, messages).encode() == row["checksum"]
-        return checkpoint if valid else None
+        try:
+            return checkpoint.checked(messages, EvidencePolicy()) if valid else None
+        except (ValueError, TypeError, RecursionError):
+            return None
 
     def save_checkpoint(self, session_id, checkpoint: Checkpoint, messages) -> None:
         """Manual compaction under the open session lock. Never touch list metadata."""
