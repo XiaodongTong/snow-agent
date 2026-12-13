@@ -46,6 +46,7 @@ from .agent_events import (
     TurnFinished,
     UsageUpdated,
 )
+from .agent_history import HistoryView
 from .agent_inbox import InboxItem, SessionInbox
 from .agent_models import ModelEntry, ThinkingChoice, read_api_key
 from .agent_plan import AUTO, MODES, PLAN, mode_of
@@ -62,6 +63,7 @@ from .agent_subagents import (
 )
 from .agent_summary import Checkpoint
 from .agent_tool_results import bounded_tool_result
+from .agent_tool_schemas import HISTORY_SCHEMAS
 from .agent_tools import FileChange, WorkspaceTools
 from .agent_usage import ContextUsageSnapshot, SessionUsageTracker, resolve_context_window
 from .errors import SnowError
@@ -366,7 +368,11 @@ class AgentSession:
             await self._subagents.wait()
 
     def _schemas(self) -> list[dict]:
-        schemas = self._tools.schemas()
+        tools = self._tools
+        schemas = (
+            tools.schemas(history=self._depth == 0)
+            if isinstance(tools, AgentTools) else tools.schemas()
+        )
         roles = self._visible_roles()
         if self._subagents is not None and roles is not None:
             schemas.append(roles.schema())
@@ -462,13 +468,17 @@ class AgentSession:
         if callable(interrupt):
             interrupt()
 
+    def _compactor(self) -> Compactor:
+        paths = self.entry.api_key_path, getattr(self._tools, "model_config_path", None)
+        return Compactor(self.checkpoint, self._usage_tracker, tuple(p.name for p in paths if p))
+
     async def compact(self, api_key, *, save=None) -> AsyncIterator[TurnEvent]:
         """Compact idle history without a user turn or another history message."""
         if self._running:
             raise SnowError("turn_in_progress", "Wait for the active turn to finish.")
         self._running = True
         self._cancel_event = asyncio.Event()
-        compactor = Compactor(self.checkpoint, self._usage_tracker)
+        compactor = self._compactor()
         try:
             async for event in compactor.process(
                 self._history, self._primer_count, self._schemas(), self._adapter,
@@ -511,7 +521,7 @@ class AgentSession:
         if pending is not None:
             self.set_mode(pending.mode)
         self._running = True
-        compactor = Compactor(self.checkpoint, self._usage_tracker)
+        compactor = self._compactor()
         overflow_size = None
         retried = False
         snapshot = self.conversation_history
@@ -746,6 +756,14 @@ class AgentSession:
                     )
                 retried = False
                 response = normalize_neutral_message(assistant_message)
+                view = None
+                if self._depth == 0 and isinstance(self._tools, AgentTools) and any(
+                    c.name in HISTORY_SCHEMAS and self._tools.allows(c.name) for c in batch
+                ):
+                    view = HistoryView(
+                        self.conversation_history, compactor.policy(api_key),
+                        self._cancel_event.is_set,
+                    )
                 self._history.extend(response)
                 # The assistant message is part of the context now: report
                 # the occupancy (provider-derived or estimated) for this
@@ -800,7 +818,7 @@ class AgentSession:
                         # Race tool execution against cancellation so a stop
                         # interrupts synchronous tools and child sessions.
                         started_at = time.monotonic()
-                        bounded = await self._run_tool_interruptibly(call, api_key)
+                        bounded = await self._run_tool_interruptibly(call, api_key, view)
                         if bounded is _CANCELLED_MID_TOOL:
                             break
                         duration_ms = int((time.monotonic() - started_at) * 1000)
@@ -940,7 +958,7 @@ class AgentSession:
     # ---- tool execution --------------------------------------------------------------
 
     async def _run_tool_interruptibly(
-        self, call: AdapterToolCall | ToolCallInvalid, api_key: str
+        self, call: AdapterToolCall | ToolCallInvalid, api_key: str, view: HistoryView | None
     ) -> Any:
         """Interrupt and settle the tool before reporting a cancellation."""
         loop = asyncio.get_running_loop()
@@ -951,7 +969,7 @@ class AgentSession:
         ):
             tool_task = loop.create_task(self._call_subagent(call.arguments, api_key))
         else:
-            tool_task = loop.create_task(asyncio.to_thread(self._run_tool, call))
+            tool_task = loop.create_task(asyncio.to_thread(self._run_tool, call, view))
         self._tool_task = tool_task
         cancel_task = loop.create_task(self._cancel_event.wait())
         try:
@@ -979,10 +997,15 @@ class AgentSession:
         self._tool_task = None
         return _CANCELLED_MID_TOOL
 
-    def _run_tool(self, call: AdapterToolCall | ToolCallInvalid) -> dict[str, Any]:
+    def _run_tool(
+        self, call: AdapterToolCall | ToolCallInvalid, view: HistoryView | None
+    ) -> dict[str, Any]:
         """Execute one collected call; invalid arguments are never executed."""
         if isinstance(call, AdapterToolCall):
-            result = self._tools.execute(call.name, call.arguments)
+            if view and call.name in HISTORY_SCHEMAS and self._tools.allows(call.name):
+                result = view.execute(call.name, call.arguments)
+            else:
+                result = self._tools.execute(call.name, call.arguments)
         else:
             result = {
                 "ok": False,

@@ -13,6 +13,7 @@ from .agent_context import (
     reply_reserve,
 )
 from .agent_events import CompactionProgress, UsageUpdated
+from .agent_evidence import EvidencePolicy
 from .agent_summary import Checkpoint, is_instruction, summarize
 from .agent_usage import SessionUsageTracker, estimate_text_tokens
 from .model_messages import NeutralMessage
@@ -58,10 +59,16 @@ def _boundary(
 
 
 class Compactor:
-    def __init__(self, checkpoint: Checkpoint | None, tracker: SessionUsageTracker):
+    def __init__(
+        self, checkpoint: Checkpoint | None, tracker: SessionUsageTracker, private_names=()
+    ):
+        self.private_names = private_names
         self.current = checkpoint
         self.tracker = tracker
         self._attempted: set[tuple[int, int]] = set()
+
+    def policy(self, key: str) -> EvidencePolicy:
+        return EvidencePolicy(key, self.private_names)
 
     def prepare(self, history, primer_count, tools, checkpoint: Checkpoint | None = None):
         summary = checkpoint or self.current
@@ -73,7 +80,7 @@ class Compactor:
             context_window=window,
             reserved_tokens=reply_reserve(window),
             covered=summary.end if summary else 0,
-            prefix=summary.prefix(history[primer_count:]) if summary else (),
+            prefix=summary.prefix(history[primer_count:], tools) if summary else (),
         )
 
     async def process(
@@ -119,7 +126,7 @@ class Compactor:
         try:
             candidate = await summarize(
                 adapter,
-                key() if callable(key) else key,
+                self.policy(key() if callable(key) else key),
                 thinking,
                 self.tracker,
                 cancel,

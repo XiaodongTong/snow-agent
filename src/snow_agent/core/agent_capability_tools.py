@@ -58,6 +58,7 @@ from .agent_skills import (
     skill_invocation,
 )
 from .agent_subagent_roles import SubagentRoles, load_subagent_roles
+from .agent_tool_schemas import HISTORY_SCHEMAS
 from .agent_tools import FileChange, WorkspaceTools
 from .agent_web_tools import WebTools
 from .config import resolve_config_dir
@@ -180,9 +181,11 @@ class AgentTools:
         channel = self.interaction
         return self._mode == PLAN and channel is not None and channel.attached
 
-    def schemas(self) -> list[dict]:
+    def schemas(self, *, history: bool = False) -> list[dict]:
         """Schemas of the synchronous tools allowed in this session."""
         schemas = [schema for schema in self._base_schemas() if self.allows(schema["name"])]
+        if history:
+            schemas.extend(schema for name, schema in HISTORY_SCHEMAS.items() if self.allows(name))
         if self._interactive():
             schemas.extend(INTERACTIVE_SCHEMAS[name] for name in (QUESTION_TOOL, PLAN_TOOL))
         return schemas

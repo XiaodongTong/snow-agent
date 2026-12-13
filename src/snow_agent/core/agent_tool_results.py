@@ -17,7 +17,7 @@ TOOL_RESULT_PAGE_BYTES = 56 * 1024
 #: own, smaller text budget). Their envelope is larger than that text by its
 #: own structure or by JSON escaping, so the loop's bound on a serialized
 #: envelope does not apply to them.
-PAGED_TOOLS = frozenset({"Glob", "Grep", "Read", "WebFetch"})
+PAGED_TOOLS = frozenset({"Glob", "Grep", "Read", "WebFetch", "HistorySearch", "HistoryRead"})
 
 
 def serialized_bytes(value: Any) -> int:

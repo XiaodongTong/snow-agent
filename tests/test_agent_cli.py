@@ -662,6 +662,12 @@ def test_agent_chat_non_interactive_returns_structured_error(capsys) -> None:
 # ---- help contract -------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("path", [(), ("chat",), ("run",)])
+def test_history_tools_in_help(capsys, path):
+    code, out, _ = cli(capsys, "agent", *path, "--help")
+    assert code == 0 and "HistorySearch" in out and "HistoryRead" in out
+
+
 def test_agent_group_help_contract(capsys) -> None:
     code, out, _ = cli(capsys, "agent", "--help")
     assert code == 0

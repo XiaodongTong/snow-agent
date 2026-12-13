@@ -21,7 +21,7 @@ from dataclasses import replace
 from typing import Any
 
 from .agent_shell import MAX_BASH_TIMEOUT_SECONDS
-from .agent_tool_schemas import SCHEMA_BY_NAME
+from .agent_tool_schemas import HISTORY_SCHEMAS, SCHEMA_BY_NAME
 from .model_messages import (
     AssistantDone,
     NeutralMessage,
@@ -41,6 +41,7 @@ BUILTIN_TOOLS = (
     "Bash",
     "WebFetch",
     "WebSearch",
+    *HISTORY_SCHEMAS,
     "Subagent",
     "Skill",
     "SkillCreate",
@@ -57,6 +58,8 @@ TOOL_ALIASES = {"bash": "Bash", "sh": "Bash", "shell": "Bash"}
 #: :func:`_grep_flags` instead.
 PARAM_ALIASES: dict[str, dict[str, str]] = {
     "Glob": {},
+    "HistorySearch": {"search": "query", "max_results": "limit"},
+    "HistoryRead": {"index": "message_index", "messageIndex": "message_index"},
     "Grep": {
         "query": "pattern",
         "search": "pattern",
@@ -164,6 +167,8 @@ def _coerce(value: Any, spec: dict[str, Any]) -> Any:
                 number = float(value.strip())
             except ValueError:
                 return value
+        elif type(value) is int:
+            return value
         elif _is_number(value):
             number = float(value)
         else:
@@ -272,7 +277,7 @@ def canonical_arguments(name: str, raw: object) -> tuple[dict[str, Any], tuple[s
     """
     if not isinstance(raw, Mapping):
         return {}, ()
-    schema = SCHEMA_BY_NAME.get(name)
+    schema = SCHEMA_BY_NAME.get(name) or HISTORY_SCHEMAS.get(name)
     if schema is None:
         return dict(raw), ()
     parameters = schema["parameters"]

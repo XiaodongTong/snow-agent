@@ -67,6 +67,7 @@ ENTRY = ModelEntry(
 )
 READ_ONLY = ["Glob", "Grep", "Read", "WebFetch", "WebSearch"]
 FULL = ["Glob", "Grep", "Read", "Write", "Edit", "Bash", "WebFetch", "WebSearch"]
+ROOT_TOOLS = [*FULL, "HistorySearch", "HistoryRead", "Subagent"]
 OPTIONS = [
     {"label": "SQLite", "description": "Zero-config, file-based."},
     {"label": "Redis", "description": "Needs a server."},
@@ -221,14 +222,14 @@ def test_auto_is_the_full_tool_set_and_never_offers_the_interactive_tools(
     session = AgentSession(ENTRY, tools, primer=tools.primer())
     assert tools.mode == session.mode == AUTO
     assert names(tools.schemas()) == FULL
-    assert names(session._schemas()) == [*FULL, "Subagent"]
+    assert names(session._schemas()) == ROOT_TOOLS
     assert not tools.allows(QUESTION_TOOL) and not tools.allows(PLAN_TOOL)
     refused = tools.execute(QUESTION_TOOL, ARGS)
     assert refused["error"]["code"] == "unknown_tool"
     assert tools.execute(PLAN_TOOL, PLAN_ARGS)["error"]["code"] == "unknown_tool"
     # The plan tools never reach the model either, whatever the turn does.
     turn(session)
-    assert names(session._schemas()) == [*FULL, "Subagent"]
+    assert names(session._schemas()) == ROOT_TOOLS
 
 
 def test_plan_mode_is_read_only_on_both_layers(tmp_path: Path) -> None:
@@ -677,7 +678,7 @@ def test_an_approved_plan_switches_to_auto_inside_the_turn_and_is_implemented(
         assert paired["p1"]["data"]["decision"] == "execute"
         assert "implement the plan now" in paired["p1"]["data"]["note"]
         # Auto from here on in the same turn: full tools, no Plan tools, no directive.
-        assert offered == [*FULL, "Subagent"]
+        assert offered == ROOT_TOOLS
         assert PLAN_MODE_DIRECTIVE not in history[0]["content"]
         if "w1" not in paired:
             return [ToolCall("w1", "Write", {"file_path": "out.txt", "content": "done\n"})]
@@ -781,7 +782,7 @@ def test_a_failed_turn_after_the_handoff_restores_history_with_the_current_mode(
     assert len(session.history) == 1  # the pre-turn snapshot: the primer alone
     # The restored head states the mode the tool set is really in.
     assert session.history[0]["content"] == tools.primer()
-    assert tools.mode == session.mode == AUTO and names(session._schemas()) == [*FULL, "Subagent"]
+    assert tools.mode == session.mode == AUTO and names(session._schemas()) == ROOT_TOOLS
 
 
 def test_quota_pause_after_handoff_without_base_primer_keeps_the_entire_batch(

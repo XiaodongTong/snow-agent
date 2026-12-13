@@ -185,7 +185,7 @@ def test_sync_subagents_use_isolated_history_and_enforce_role_tools(tmp_path, mo
                 return "child evidence"
             if task == "implement":
                 assert "child evidence" not in repr(history)
-                assert names == root_names - {"Subagent"}
+                assert names == root_names - {"Subagent", "HistorySearch", "HistoryRead"}
                 assert "Complete the assigned task" in history[0]["content"]
                 if not results(history):
                     return [
@@ -207,7 +207,7 @@ def test_sync_subagents_use_isolated_history_and_enforce_role_tools(tmp_path, mo
                 assert paired["bad-sub"]["error"]["code"] == "unknown_tool"
                 return "implemented"
             if task == "custom-star":
-                assert names == root_names - {"Subagent"}
+                assert names == root_names - {"Subagent", "HistorySearch", "HistoryRead"}
                 if not results(history):
                     return [call("bad-sub", "nested")]
                 assert results(history)["bad-sub"]["error"]["code"] == "unknown_tool"
@@ -220,7 +220,7 @@ def test_sync_subagents_use_isolated_history_and_enforce_role_tools(tmp_path, mo
             return "custom-subset-ok"
 
         root_names.update(names)
-        assert "Subagent" in names
+        assert {"Subagent", "HistorySearch", "HistoryRead"} <= names
         schema = next(schema for schema in schemas if schema["name"] == "Subagent")
         assert "explore: Find code paths" in schema["description"]
         assert "general: Handle a self-contained task" in schema["description"]

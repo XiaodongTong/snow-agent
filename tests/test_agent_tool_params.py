@@ -24,7 +24,7 @@ from snow_agent.core.agent_tool_params import (
     canonical_event,
     canonical_tool_name,
 )
-from snow_agent.core.agent_tool_schemas import TOOL_SCHEMAS
+from snow_agent.core.agent_tool_schemas import HISTORY_SCHEMAS, TOOL_SCHEMAS
 from snow_agent.core.model_messages import (
     AssistantDone,
     NeutralMessage,
@@ -86,7 +86,8 @@ def test_canonical_event_rewrites_the_names_of_stream_events() -> None:
 
 
 def test_every_alias_points_at_a_declared_parameter() -> None:
-    declared = {schema["name"]: schema["parameters"]["properties"] for schema in TOOL_SCHEMAS}
+    schemas = [*TOOL_SCHEMAS, *HISTORY_SCHEMAS.values()]
+    declared = {schema["name"]: schema["parameters"]["properties"] for schema in schemas}
     for tool, aliases in PARAM_ALIASES.items():
         for target in aliases.values():
             assert target in declared[tool], (tool, target)
