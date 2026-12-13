@@ -44,6 +44,7 @@ from snow_agent.core.agent_session_codec import deserialize_part, serialize_part
 from snow_agent.core.agent_subagent_roles import SubagentRoles, load_subagent_roles, plan_roles
 from snow_agent.core.agent_tools import WorkspaceTools
 from snow_agent.core.errors import SnowError
+from snow_agent.core.model_limits import LimitSignal
 from snow_agent.core.model_messages import (
     AssistantDone,
     NeutralMessage,
@@ -54,6 +55,7 @@ from snow_agent.core.model_messages import (
     ToolCallPart,
     ToolResultPart,
 )
+from snow_agent.core.model_transport import ModelLimitError
 
 ENTRY = ModelEntry(
     "local/planner",
@@ -780,6 +782,44 @@ def test_a_failed_turn_after_the_handoff_restores_history_with_the_current_mode(
     # The restored head states the mode the tool set is really in.
     assert session.history[0]["content"] == tools.primer()
     assert tools.mode == session.mode == AUTO and names(session._schemas()) == [*FULL, "Subagent"]
+
+
+def test_quota_pause_after_handoff_without_base_primer_keeps_the_entire_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def script(entry, history, schemas):
+        if not results(history):
+            return [ToolCall("p1", PLAN_TOOL, PLAN_ARGS)]
+        if len(requests) == 2:
+            raise ModelLimitError(LimitSignal("budget"), entry, 429)
+        return "done"
+
+    requests = install_adapter(monkeypatch, script)
+    tools = AgentTools(tmp_path, config_dir=tmp_path / "config")
+    session = AgentSession(ENTRY, tools)
+    _, host = handoff_host(tools, session, {"decision": "execute"})
+    tools.interaction.bind(host)
+    session.set_mode(PLAN)
+    saved = []
+
+    async def drive(pending=None):
+        stream = session.run_turn("task", "key", pending=pending, save_recovery=saved.append)
+        return [event async for event in stream]
+
+    paused = asyncio.run(drive())
+    assert isinstance(paused[-1], TurnFailed) and paused[-1].code == "model_quota_exhausted"
+    assert session.mode == AUTO and session.history == ()
+    first, second = requests
+    assert [m["content"] for m in first[0]] == [PLAN_MODE_DIRECTIVE, "task"]
+    assert PLAN_TOOL in names(first[1]) and PLAN_TOOL not in names(second[1])
+    assert saved[-1].messages == second[0]
+    assert [m.role for m in second[0]] == ["user", "assistant", "tool"]
+    session.inbox.enqueue("continue", delivery="steer")
+    resumed = asyncio.run(drive(saved[-1]))
+    assert isinstance(resumed[-1], TurnFinished) and len(requests) == 3
+    last = requests[-1][0]
+    assert last[:-1] == second[0] and last[-1]["content"] == "continue"
+    assert last == session.conversation_history[:-1]
 
 
 # ---- the channel on its own --------------------------------------------------------

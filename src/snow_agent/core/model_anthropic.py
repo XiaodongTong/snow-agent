@@ -157,7 +157,7 @@ class AnthropicModelAdapter(ModelAdapter):
     async def _stream(
         self,
         history: Sequence[NeutralMessage | Mapping[str, Any]],
-        tools: list[dict],
+        tools: Sequence[dict],
         api_key: str,
         *,
         thinking: ThinkingChoice | None = None,
@@ -429,7 +429,7 @@ def _anthropic_snapshot_to_parts(
     return tuple(parts)
 
 
-def _anthropic_tools(tools: list[dict]) -> list[dict[str, Any]] | None:
+def _anthropic_tools(tools: Sequence[dict]) -> list[dict[str, Any]] | None:
     """Convert flat tool schemas to Anthropic ``input_schema`` tool dicts."""
     converted = [
         {

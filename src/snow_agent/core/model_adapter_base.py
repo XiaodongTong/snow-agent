@@ -11,12 +11,12 @@ from .agent_tool_text import tool_result_failed, tool_result_text
 from .model_messages import (
     AssistantDone,
     NeutralMessage,
-    ToolResultPart,
     StreamDone,
     TextDelta,
     ThinkingDelta,
     ToolCall,
     ToolCallInvalid,
+    ToolResultPart,
     neutral_tool_results,
     neutral_user_message,
     normalize_neutral_message,
@@ -89,7 +89,7 @@ class ModelAdapter:
     async def stream(
         self,
         history: Sequence[NeutralMessage | Mapping[str, Any]],
-        tools: list[dict],
+        tools: Sequence[dict],
         api_key: str,
         *,
         thinking: ThinkingChoice | None = None,
@@ -108,7 +108,7 @@ class ModelAdapter:
     async def _stream(
         self,
         history: Sequence[NeutralMessage | Mapping[str, Any]],
-        tools: list[dict],
+        tools: Sequence[dict],
         api_key: str,
         *,
         thinking: ThinkingChoice | None = None,

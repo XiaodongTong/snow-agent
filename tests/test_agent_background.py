@@ -225,7 +225,10 @@ def test_mid_turn_background_completion_injects_at_safe_boundary_without_interru
         last_req_text = "\n".join(
             p.text for m in adapter.requests[-1] for p in m.parts if isinstance(p, TextPart)
         )
-        assert f"{BG_COMPLETED_HEADER_PREFIX}bg-1]" in last_req_text
+        assert last_req_text.count(f"{BG_COMPLETED_HEADER_PREFIX}bg-1]") == 1
+        assert [m.role for m in adapter.requests[-1]] == [
+            "user", "assistant", "tool", "assistant", "tool", "user",
+        ]
         assert "bg-finished" in last_req_text
         # Committed: queue is now empty (exactly-once)
         assert not tools.background.has_pending_deliveries
