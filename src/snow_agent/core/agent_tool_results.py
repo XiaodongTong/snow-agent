@@ -13,10 +13,11 @@ from typing import Any
 TOOL_RESULT_PAGE_BYTES = 56 * 1024
 
 #: Tools that keep each page of what they return within
-#: ``TOOL_RESULT_PAGE_BYTES`` as the model receives it. Their envelope is
-#: larger than that text by its own structure, so the loop's bound on a
-#: serialized envelope does not apply to them.
-PAGED_TOOLS = frozenset({"Glob", "Grep", "Read"})
+#: ``TOOL_RESULT_PAGE_BYTES`` as the model receives it (WebFetch within its
+#: own, smaller text budget). Their envelope is larger than that text by its
+#: own structure or by JSON escaping, so the loop's bound on a serialized
+#: envelope does not apply to them.
+PAGED_TOOLS = frozenset({"Glob", "Grep", "Read", "WebFetch"})
 
 
 def serialized_bytes(value: Any) -> int:

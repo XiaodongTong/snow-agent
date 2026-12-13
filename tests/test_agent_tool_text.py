@@ -288,6 +288,7 @@ def test_webfetch_names_where_the_page_came_from() -> None:
 
 
 def test_webfetch_truncation_and_empty_pages_say_so() -> None:
+    # A page that could not be saved is only cut, and its note says so.
     cut = {
         "url": "https://example.test/big",
         "title": None,
@@ -318,6 +319,39 @@ def test_webfetch_truncation_and_empty_pages_say_so() -> None:
     }
     assert text("WebFetch", shell) == (
         "Fetched https://example.test/app (title: App)\n(no content)"
+    )
+
+
+def test_webfetch_cut_page_ends_with_the_saved_file_and_the_line_to_continue_at() -> None:
+    saved = "/Users/me/.snow-agent/web-fetch/20261213T101530Z-ab12cd34.txt"
+    paged = {
+        "url": "https://example.test/big",
+        "title": "Big",
+        "text": "first\nsecond\n",
+        "truncated": True,
+        "saved_path": saved,
+        "next": 3,
+    }
+    assert text("WebFetch", paged) == (
+        "Fetched https://example.test/big (title: Big)\nfirst\nsecond\n"
+        f'[Output truncated. The full content was saved to: "{saved}".'
+        " Continue reading with the Read tool at offset: 3]"
+    )
+    # Cut inside one long line, there is no line to continue at; notes follow
+    # the marker, and a page that does not end in a newline gets one before it.
+    single = {
+        "url": "https://example.test/big",
+        "title": None,
+        "text": "x" * 10,
+        "truncated": True,
+        "saved_path": saved,
+        "note": "The page stops inside line 1.",
+    }
+    assert text("WebFetch", single) == (
+        "Fetched https://example.test/big\n"
+        + "x" * 10
+        + f'\n[Output truncated. The full content was saved to: "{saved}"]'
+        + "\n(The page stops inside line 1)"
     )
 
 

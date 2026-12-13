@@ -161,7 +161,11 @@ def _bash(data: dict[str, Any]) -> str:
 
 
 def _webfetch(data: dict[str, Any]) -> str:
-    """The page as it was read, behind the URL it came from and its title."""
+    """The page as it was read, behind the URL it came from and its title.
+
+    A page that was cut is followed by the file it was saved to and the line
+    Read continues at; notes come last in parentheses.
+    """
     head = f"Fetched {data.get('url', '')}"
     title = data.get("title")
     if isinstance(title, str) and title.strip():
@@ -171,8 +175,18 @@ def _webfetch(data: dict[str, Any]) -> str:
     if not text:
         # An empty body says so instead of ending at the head.
         text = f"({str(note).rstrip('.')})" if note else "(no content)"
-    elif note:
-        text += f"\n({str(note).rstrip('.')})"
+    else:
+        gap = "" if text.endswith("\n") else "\n"
+        saved = data.get("saved_path")
+        if isinstance(saved, str) and saved:
+            marker = f'[Output truncated. The full content was saved to: "{saved}"'
+            following = data.get("next")
+            if isinstance(following, int):
+                marker += f". Continue reading with the Read tool at offset: {following}"
+            text += f"{gap}{marker}]"
+            gap = "\n"
+        if note:
+            text += f"{gap}({str(note).rstrip('.')})"
     return f"{head}\n{text}"
 
 

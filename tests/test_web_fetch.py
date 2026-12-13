@@ -7,6 +7,7 @@ suite stays fast. Nothing contacts the network.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from pathlib import Path
@@ -15,6 +16,7 @@ import pytest
 
 from _web_harness import LocalWeb
 from snow_agent.core import web_fetch, web_http
+from snow_agent.core.agent_tools import WorkspaceTools
 from snow_agent.core.agent_web_tools import WebTools
 from snow_agent.core.web_fetch import (
     MAX_FETCH_TEXT_BYTES,
@@ -324,22 +326,151 @@ def test_fetch_fails_past_the_redirect_limit_or_into_another_scheme(web: LocalWe
     assert fetch(web.url("/to-file"))["error"]["code"] == "invalid_url"
 
 
-def test_fetch_truncates_oversized_pages_and_says_so(
+# ---- oversized pages: saved whole, read continues where the page stopped ---------
+
+
+def _numbered(count: int) -> bytes:
+    """A plain-text body of ``count`` numbered lines, 62 bytes each with its newline."""
+    return "".join(f"line {number:05d} " + "x" * 50 + "\n" for number in range(count)).encode()
+
+
+def _read_from(saved: Path, following: int, workspace: Path) -> dict:
+    """What the Read tool returns for ``saved`` from line ``following`` on."""
+    workspace.mkdir(exist_ok=True)
+    read = WorkspaceTools(workspace).execute("Read", {"file_path": str(saved), "offset": following})
+    return read["data"]
+
+
+def _lines_of(page: dict) -> str:
+    return "".join(f"{item['text']}\n" for item in page["lines"])
+
+
+def test_oversized_page_is_saved_whole_and_read_continues_where_it_stopped(
+    web: LocalWeb, tmp_path: Path
+) -> None:
+    body = _numbered(1400)  # 84 KiB: a full page plus a remainder Read returns at once
+    web.add("/long", body=body, ctype="text/plain")
+    data = fetch(web.url("/long"))["data"]
+
+    assert data["truncated"] is True
+    page = data["text"]
+    assert body.decode().startswith(page) and page.endswith("\n")
+    assert len(page.encode("utf-8")) <= MAX_FETCH_TEXT_BYTES < len(body)
+    assert "note" not in data
+    # The whole text is in a new file inside the state directory.
+    saved = Path(data["saved_path"])
+    assert saved.is_absolute()
+    assert saved.parent == Path(os.environ["SNOW_AGENT_CONFIG_DIR"]) / "web-fetch"
+    assert saved.read_bytes() == body
+    # ``next`` is the first line the page leaves out: Read carries on there.
+    assert data["next"] == page.count("\n") + 1 == 793
+    rest = _read_from(saved, data["next"], tmp_path / "workspace")
+    assert page + _lines_of(rest) == body.decode()
+    assert rest["total_lines"] == 1400
+
+
+def test_crlf_page_counts_lines_the_way_read_does(web: LocalWeb, tmp_path: Path) -> None:
+    body = _numbered(1400).replace(b"\n", b"\r\n")
+    web.add("/crlf", body=body, ctype="text/plain")
+    data = fetch(web.url("/crlf"))["data"]
+    page = data["text"]
+    saved = Path(data["saved_path"])
+    assert saved.read_bytes() == body
+    assert data["next"] == page.count("\n") + 1
+    rest = _read_from(saved, data["next"], tmp_path / "workspace")
+    assert page.replace("\r\n", "\n") + _lines_of(rest) == body.decode().replace("\r\n", "\n")
+
+
+def test_converted_html_page_is_saved_as_its_text(web: LocalWeb) -> None:
+    paragraph = "<p>" + "word " * 20 + "</p>"
+    html = (
+        "<html><head><title>Big</title></head><body><main>"
+        + paragraph * 1000
+        + "</main></body></html>"
+    )
+    web.add("/big.html", body=html.encode(), ctype="text/html")
+    data = fetch(web.url("/big.html"))["data"]
+    title, full = html_to_text(html, web.url("/big.html"))
+    assert data["title"] == title == "Big"
+    assert Path(data["saved_path"]).read_text(encoding="utf-8") == full
+    assert full.startswith(data["text"]) and data["text"].endswith("\n")
+    assert data["next"] == data["text"].count("\n") + 1
+
+
+def test_page_of_one_long_line_is_saved_and_says_where_it_stopped(web: LocalWeb) -> None:
+    """No whole line fits when the first one is longer than the text limit:
+    the page is the start of that line, and nothing follows it to continue at."""
+    body = b"x" * (MAX_FETCH_TEXT_BYTES * 2)
+    web.add("/one-line", body=body, ctype="text/plain")
+    data = fetch(web.url("/one-line"))["data"]
+    assert data["truncated"] is True
+    assert data["text"] == "x" * MAX_FETCH_TEXT_BYTES
+    assert Path(data["saved_path"]).read_bytes() == body
+    assert "next" not in data
+    assert data["note"] == (
+        "The page stops inside line 1, which is longer than the text limit;"
+        " the rest of that line is in the saved file."
+    )
+
+    # Lines after the long first one continue at offset 2.
+    web.add(
+        "/first-long",
+        body=b"y" * (MAX_FETCH_TEXT_BYTES + 10) + b"\nsecond\nthird\n",
+        ctype="text/plain",
+    )
+    data = fetch(web.url("/first-long"))["data"]
+    assert data["text"] == "y" * MAX_FETCH_TEXT_BYTES
+    assert data["next"] == 2
+    assert "stops inside line 1" in data["note"]
+
+
+def test_trailing_whitespace_alone_does_not_cut_a_page(web: LocalWeb) -> None:
+    body = b"z" * (MAX_FETCH_TEXT_BYTES - 4) + b"\n" * 8  # four bytes over, all of it blank
+    web.add("/padding", body=body, ctype="text/plain")
+    data = fetch(web.url("/padding"))["data"]
+    assert (data["truncated"], data["text"]) == (False, "z" * (MAX_FETCH_TEXT_BYTES - 4))
+    assert "saved_path" not in data and "note" not in data
+
+
+def test_page_that_cannot_be_saved_is_only_cut_and_says_so(
+    web: LocalWeb, tmp_path: Path
+) -> None:
+    """A state directory that cannot hold the file never fails the fetch."""
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory")
+    web.add("/long", body=_numbered(1400), ctype="text/plain")
+    data = WebTools(blocker).execute("WebFetch", {"url": web.url("/long")})["data"]
+    assert data["truncated"] is True
+    assert data["text"].endswith("\n")
+    assert len(data["text"].encode("utf-8")) <= MAX_FETCH_TEXT_BYTES
+    assert "saved_path" not in data and "next" not in data
+    assert data["note"] == "Content truncated at the 48 KiB text limit."
+
+
+def test_page_cut_by_the_fetch_limit_is_saved_as_read_and_says_so(
     web: LocalWeb, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    web.add("/long", body=b"x" * (MAX_FETCH_TEXT_BYTES * 2), ctype="text/plain")
-    data = fetch(web.url("/long"))["data"]
-    assert data["truncated"] is True
-    assert len(data["text"].encode("utf-8")) <= MAX_FETCH_TEXT_BYTES
-    assert "truncated at the 48 KiB text limit" in data["note"]
-
-    # A body past the byte budget stops reading and is marked as well.
-    monkeypatch.setattr(web_fetch, "MAX_FETCH_BYTES", 4096)
-    web.add("/huge", body=b"y" * 100_000, ctype="text/plain")
+    """Past the byte budget only part of the page is read; that part is what
+    gets saved, and the result still says the page goes on."""
+    monkeypatch.setattr(web_fetch, "MAX_FETCH_BYTES", 60 * 1024)
+    body = _numbered(1400)  # 84 KiB: more than the 60 KiB now read
+    web.add("/huge", body=body, ctype="text/plain")
     data = fetch(web.url("/huge"))["data"]
+    assert data["truncated"] is True
+    # The first 60 KiB were read: 990 whole lines and the start of the 991st.
+    assert Path(data["saved_path"]).read_bytes() == body[: 60 * 1024]
+    assert data["text"] == body[: 792 * 62].decode()  # the 792 whole lines of the first page
+    assert data["next"] == 793
+    assert "fetch limit" in data["note"]
+
+    # Within the text budget, a body past the byte budget is only marked.
+    monkeypatch.setattr(web_fetch, "MAX_FETCH_BYTES", 4096)
+    web.add("/huge-one-line", body=b"y" * 100_000, ctype="text/plain")
+    data = fetch(web.url("/huge-one-line"))["data"]
     assert data["truncated"] is True
     assert len(data["text"]) == 4096
     assert "fetch limit" in data["note"]
+    assert "saved_path" not in data
 
 
 def test_fetch_returns_no_content_statuses_as_marked_empty(
