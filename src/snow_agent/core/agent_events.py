@@ -81,11 +81,13 @@ class CompactionProgress:
     before: int
     after: int
     reason: str = ""
+    reduced_results: int = 0
 
     @property
     def message(self) -> str:
         suffix = f" · {self.reason}" if self.reason else ""
-        sizes = f"~{self.before:,} → ~{self.after:,} tokens"
+        count = f" · {self.reduced_results} results" if self.reduced_results else ""
+        sizes = f"~{self.before:,} → ~{self.after:,} tokens{count}"
         return f"Context compaction {self.status} · {sizes}{suffix}"
 
 

@@ -183,6 +183,7 @@ class AgentSession:
         self._history.extend(normalized_initial)
         self._cancel_event = asyncio.Event()
         self.checkpoint: Checkpoint | None = None
+        self._reduce_results = False
         self._running = False
         self._thinking = thinking
         window, window_source = resolve_context_window(entry)
@@ -470,7 +471,10 @@ class AgentSession:
 
     def _compactor(self) -> Compactor:
         paths = self.entry.api_key_path, getattr(self._tools, "model_config_path", None)
-        return Compactor(self.checkpoint, self._usage_tracker, tuple(p.name for p in paths if p))
+        return Compactor(
+            self.checkpoint, self._usage_tracker, tuple(p.name for p in paths if p),
+            reduce_results=self._reduce_results,
+        )
 
     async def compact(self, api_key, *, save=None) -> AsyncIterator[TurnEvent]:
         """Compact idle history without a user turn or another history message."""
@@ -601,7 +605,7 @@ class AgentSession:
                 async for progress in compactor.process(
                     self._history, self._primer_count, self._schemas(), self._adapter,
                     api_key, self._thinking, self._cancel_event,
-                    turn_start=len(snapshot), forced=overflow_size is not None,
+                    turn_start=len(snapshot), overflow_size=overflow_size,
                 ):
                     attempted = True
                     yield progress
@@ -794,6 +798,7 @@ class AgentSession:
                     self._commit_background(turn_token)
                     self._orphaned_background = ()
                     self.checkpoint = compactor.current
+                    self._reduce_results = compactor.reduce_results
                     committed = True
                     yield TurnFinished(
                         "".join(text_parts),

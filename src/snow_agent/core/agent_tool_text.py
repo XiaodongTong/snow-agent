@@ -19,6 +19,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from .model_messages import ToolResultPart
+
 #: Largest model-facing tool result; beyond it the text is cut at a line end.
 MAX_TOOL_TEXT_BYTES = 64 * 1024
 
@@ -28,20 +30,20 @@ _TRUNCATED = (
 )
 
 
-def _envelope(content: str) -> dict[str, Any] | None:
+def tool_envelope(content: str) -> dict[str, Any] | None:
     """The ``ok`` envelope stored as a tool result, if ``content`` is one."""
     if not isinstance(content, str) or not content.startswith("{"):
         return None
     try:
         value = json.loads(content)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return value if isinstance(value, dict) and "ok" in value else None
 
 
 def tool_result_failed(content: str) -> bool:
     """Whether a stored tool result is a failure envelope."""
-    envelope = _envelope(content)
+    envelope = tool_envelope(content)
     return envelope is not None and envelope.get("ok") is not True
 
 
@@ -224,7 +226,7 @@ def tool_result_text(name: str, content: str) -> str:
     envelope's ``note`` (what the argument normalisation changed, which keys
     stayed unknown) is repeated on the last line.
     """
-    envelope = _envelope(content)
+    envelope = tool_envelope(content)
     if envelope is None or name not in TEXT_TOOLS:
         return content
     if envelope.get("ok") is not True:
@@ -244,6 +246,12 @@ def tool_result_text(name: str, content: str) -> str:
     if note:
         text += ("\n" if text else "") + f"({note})"
     return bound_tool_text(text)
+
+
+def request_tool_text(part: ToolResultPart) -> str:
+    if part.request_text is not None:
+        return part.request_text
+    return tool_result_text(part.name, part.content)
 
 
 __all__ = [

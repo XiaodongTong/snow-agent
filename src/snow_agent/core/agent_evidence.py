@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from .agent_background import BG_COMPLETED_HEADER_PREFIX, BG_ORPHANED_HEADER_PREFIX
 from .agent_tool_params import BUILTIN_TOOLS, canonical_arguments, canonical_tool_name
 from .agent_tool_schemas import HISTORY_SCHEMAS
-from .agent_tool_text import tool_result_text
+from .agent_tool_text import tool_envelope, tool_result_text
 from .model_messages import NeutralMessage, TextPart, ToolCallPart, ToolResultPart
 
 _SECRET = re.compile(
@@ -29,10 +29,20 @@ _CONFIG = re.compile(
 
 
 @dataclass(frozen=True)
+class BashStatus:
+    exit_code: int
+    timed_out: bool
+    # Compared locally only. Kept out of the projected text and recall output.
+    invocation: tuple[str, str]
+
+
+@dataclass(frozen=True)
 class Evidence:
     text: str
     tools: tuple[str, ...] = ()
     call_index: int | None = None
+    bash: tuple[BashStatus, ...] = ()
+    successful_tool: bool = False
 
     def source(self, index: int, role: str) -> dict:
         data = {"message_index": index, "role": role}
@@ -95,13 +105,56 @@ class EvidencePolicy:
                 return True
         return False
 
+    def allows_result(self, call: ToolCallPart, part: ToolResultPart) -> bool:
+        name = canonical_tool_name(call.name)
+        return (
+            name in BUILTIN_TOOLS
+            and name not in HISTORY_SCHEMAS
+            and (not part.name or canonical_tool_name(part.name) == name)
+            and not self._private_result(call, part)
+        )
+
+    def tool_evidence(self, message, call_index, calls) -> Evidence | None:
+        parts, tools, statuses = [], [], []
+        successful = False
+        for part in message.parts:
+            if not isinstance(part, ToolResultPart):
+                continue
+            call = calls.get(part.call_id)
+            if call is None or not self.allows_result(call, part):
+                continue
+            name = canonical_tool_name(call.name)
+            parts.append(tool_result_text(name, part.content))
+            tools.append(name)
+            envelope = tool_envelope(part.content) or {}
+            data = envelope.get("data")
+            if envelope.get("ok") is not True or not isinstance(data, dict):
+                continue
+            if name in {"Write", "Edit"}:
+                successful = True
+            if (
+                name == "Bash"
+                and not data.get("backgrounded")
+                and type(data.get("exit_code")) is int
+            ):
+                args, _ = canonical_arguments(name, call.arguments)
+                invocation = (str(args.get("command", "")), str(args.get("workdir", "")))
+                status = BashStatus(data["exit_code"], data.get("timed_out") is True, invocation)
+                statuses.append(status)
+                successful |= status.exit_code == 0 and not status.timed_out
+        text = "\n".join(parts)
+        if not text:
+            return None
+        return Evidence(
+            self.redact(text), tuple(dict.fromkeys(tools)), call_index, tuple(statuses), successful
+        )
+
     def project(self, messages: Sequence[NeutralMessage], index: int) -> Evidence | None:
         """Never follow paths or replay arguments. IDs are local to the adjacent batch."""
         message = messages[index]
         if message.role not in ("user", "assistant", "tool"):
             return None
         tools = []
-        call_index = None
         if message.role == "tool":
             call_index = index - 1
             while call_index >= 0 and messages[call_index].role == "tool":
@@ -111,24 +164,7 @@ class EvidencePolicy:
             calls = {
                 p.call_id: p for p in messages[call_index].parts if isinstance(p, ToolCallPart)
             }
-            parts = []
-            for part in message.parts:
-                if not isinstance(part, ToolResultPart):
-                    continue
-                call = calls.get(part.call_id)
-                if call is None:
-                    continue
-                name = canonical_tool_name(call.name)
-                if (
-                    name not in BUILTIN_TOOLS
-                    or name in HISTORY_SCHEMAS
-                    or (part.name and canonical_tool_name(part.name) != name)
-                    or self._private_result(call, part)
-                ):
-                    continue
-                parts.append(tool_result_text(name, part.content))
-                tools.append(name)
-            text = "\n".join(parts)
+            return self.tool_evidence(message, call_index, calls)
         else:
             text = "".join(p.text for p in message.parts if isinstance(p, TextPart))
             if message.role == "assistant":
@@ -153,4 +189,4 @@ class EvidencePolicy:
                 tools.append("Subagent")
         if not text:
             return None
-        return Evidence(self.redact(text), tuple(dict.fromkeys(tools)), call_index)
+        return Evidence(self.redact(text), tuple(dict.fromkeys(tools)))

@@ -291,6 +291,7 @@ def test_live_overflow_usage_persistence_and_restore(tmp_path, monkeypatch, prep
         session.switch_model(replace(ENTRY, context_window=100))
         assert isinstance(_run(session, "next")[-1], TurnFinished)
         assert prepared[2].budget.context_window == 100 and not prepared[2].budget.fits
+        assert prepared[3].budget.input_tokens < prepared[2].budget.input_tokens
         controller.commit_finished_turn(
             session, user_text="next", reply="done", entry=session.entry
         )
@@ -306,15 +307,18 @@ def test_live_overflow_usage_persistence_and_restore(tmp_path, monkeypatch, prep
         )
         assert restored.usage_snapshot.session_requests == 0
         assert isinstance(_run(restored, "again")[-1], TurnFinished)
-        assert prepared[3].messages == (
+        assert prepared[4].messages == (
             neutral_user_message("fresh"),
             *loaded.messages,
             neutral_user_message("again"),
         )
-        assert prepared[3].budget.context_window == 100
-        assert prepared[3].budget.remaining_tokens < 0
-        assert len(actual) == len(prepared) == schemas.call_count == 4
-        for (messages, definitions), request in zip(actual, prepared, strict=True):
+        assert prepared[5].budget.context_window == 100
+        assert prepared[5].budget.remaining_tokens < 0
+        assert "Snow compacted Read result" in prepared[5].messages[3]["content"]
+        assert prepared[5].budget.input_tokens < prepared[4].budget.input_tokens
+        assert len(actual) == schemas.call_count == 4 and len(prepared) == 6
+        sent = [prepared[index] for index in (0, 1, 3, 5)]
+        for (messages, definitions), request in zip(actual, sent, strict=True):
             assert messages is request.messages and definitions is request.tools
         assert len(actual[0][0]) == 2
     finally:
