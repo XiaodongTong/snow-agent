@@ -9,7 +9,7 @@ Snow 已按本结论交付对应产品能力：`snow-agent delegate models --age
 | 目标 | 供应商 | 模型 | 思考强度 | fast 层 | 账号可用性 | 默认值 |
 | --- | --- | --- | --- | --- | --- | --- |
 | Codex | config `[model_providers.*]`，账号目录无需指定（[codex](codex.md)） | `codex debug models` JSON，12 个 slug（2 个 hide） | 每个 slug 的 `supported_reasoning_levels[].effort` | 每个模型带 `additional_speed_tiers:["fast"]`（`service_tier="priority"`，实际生效待验证） | 目录即账号视角 | config `model` / `model_reasoning_effort`（TUI 上次选择） |
-| OpenCode | `opencode models --verbose` 的 `providerID`，按 provider 分组 | 同命令，`provider/model` 复合 id | 每个模型的 `variants` 键即 `--variant` 取值 | 不支持 | models.dev 目录 + 凭据/自定义 provider 混合，随设备配置变化 | config `model`（本机未设，取已认证默认） |
+| OpenCode | `opencode models` 的 `provider/model`，按 `/` 前的 provider 分组（[opencode](opencode.md)） | 同命令，`provider/model` 复合 id | 每个模型的 variant 键：2.x 取自 `opencode api model.list`，2.x 之前取自 `models --verbose` | 不支持 | models.dev 目录 + 凭据/自定义 provider 混合，随设备配置变化 | 2.x 为 `opencode api model.default`（`run` 不带 `-m` 时的选择），2.x 之前为 config `model` |
 | Claude Code | 无供应商维度，由设备登录/中转配置决定 | 无头无目录；`--model` 收别名（fable/opus/sonnet/haiku）或全名透传 | `--effort` 固定档位 low/medium/high/xhigh/max（help 静态面） | 不支持（usage 里有 `speed` 字段，无 CLI 入口） | 不可枚举，实际生效模型由回执 `modelUsage` 记录 | settings env `ANTHROPIC_MODEL`（若设）或 CLI 当前选择 |
 | Antigravity | 无供应商维度（Google 登录） | `agy models` 全量 id 列表，思考强度内嵌在 id 后缀 | id 后缀（-low/-medium/-high/-xhigh/-max），或裸 `--effort` 与基础 id 原生组合 | 不支持 | `agy models` 即账号可用项 | 账号模型选择器，程序不可读 |
 | ZCode | 按 Start Plan / Coding Plan（Individual 或 Team）分组；账号族由登录决定（[zcode](zcode.md)） | Start Plan 只取实时 `model:` 授予并按生效目录归一；Coding Plan 取已连接套餐在生效目录中的规则，缺少规则时不用 API 模板 | `high`（原生 `session/create` 回执实证；选中桌面模型时沿用其档位） | 不支持 | 实时权益、套餐连接和目录候选分开；`known_models` 不是当前权益。`native_models` 是账号可见项，`allowed_models` 是策略允许项 | 与任务启动一致：免费权益按策略顺序在当期授予中取 GLM-5.4、GLM-5.3-Flash；个人 Coding Plan 优先 GLM-5.4，否则 Flash；团队在去掉 GLM-5.3 后沿用桌面同套餐选择或目录顺序 |
@@ -20,7 +20,7 @@ Snow 已按本结论交付对应产品能力：`snow-agent delegate models --age
 | 目标 | provider | model | reasoning | fast | 续接语义 | 关键限制 |
 | --- | --- | --- | --- | --- | --- | --- |
 | Codex | `-c model_provider='<id>'`（键已验证识别；未知 provider 原生报错） | `exec -m <slug>`，rollout `turn_context.model` 实证 | `-c model_reasoning_effort='<level>'`，`turn_context.effort` 实证 | `-c service_tier='priority'`（键已验证识别，实际提速待验证） | `exec resume` 接受同一组 `-m/-c` | 目录可读时提交值先经 Snow 校验；不可读时透传由原生报错 |
-| OpenCode | `-m provider/model` 复合（必须成组），server log `llm.runtime selected` 实证 | 同左 | `--variant <key>`，仅 help 与目录佐证，本机凭据过期未复现真实生成 | 不支持 | `run -s <id>` 接受 `-m/--variant` | provider 不在目录时透传（可能是 config 自定义 provider）；原生错误形同为笼统 UnknownError |
+| OpenCode | `-m provider/model` 复合（必须成组），server log `llm.runtime selected` 实证 | 同左 | 2.x 为 `-m provider/model#variant`，会话导出的 `model.variant` 实证；CLI 的 `run --help` 仍列出 `--variant` 时（2.x 之前）改用 `--variant <key>`，仅 help 与目录佐证 | 不支持 | `run -s <id>` 接受同一组 `-m` | provider 不在目录时透传（可能是 config 自定义 provider）；2.x 对不存在的档位返回 `provider.no-route` 并以退出码 1 结束 |
 | Claude Code | 不接受 | `--model <别名或全名>`，回执 `modelUsage` 实证（别名经中转映射为实际模型） | `--effort <level>`，接受已验证，实际档位效果无法与账号侧区分 | 不接受 | `--resume` 轮同样附加（help 层面；真实续接未复测） | 目录不可枚举，值透传；`modelUsage` 是唯一生效证据 |
 | Antigravity | 不接受 | `--model <id>`，会话库 blob 记录所传 id 实证 | `--effort <level>`，原生组合成 `gemini-3.8-flash-low` 落库实证 | 不接受 | `--conversation` 轮同样附加 | 内嵌后缀 id 与 `--effort` 冲突时 Snow 拒绝（原生优先级未验证） |
 | ZCode | 不接受 | `--model <id>`，执行端按当前套餐、实时权益和策略校验；`task show` 的 `model_selection_request` 与 `model_selection` 可核对 | 不接受；沿用桌面同模型档位，否则 `high` | 不接受 | 任务自身 `zcode-model.json` 固定首次成功的套餐、模型和思考强度 | 未知、权益不可用或策略拒绝在模型请求前失败，不改选。固定项失效同样失败。见 [model-selection](../agent-delegation-research/model-selection.md) |
@@ -42,4 +42,4 @@ Snow 已按本结论交付对应产品能力：`snow-agent delegate models --age
 - 一次成功的文本生成不证明模型或强度生效；本报告逐目标指认原生会话元数据（rollout `turn_context`、server log、会话库 blob、stream-json init、回执 `modelUsage`）作为生效证据。
 - 目录内容随账号、套餐与设备配置漂移，报告只记录查询时点的样例；`delegate models` 每次实时查询。
 - 执行端版本差：低于本功能版本的 snow-agent daemon 会忽略任务级选模参数并照常建任务。客户端在提交回执缺少 `model_selection_request` 字段时报 `executor_model_selection_unsupported`（实测本机旧 daemon 复现：任务完成后 rollout 显示仍是 config 默认模型）；按报错指引取消任务、升级执行端并重启 daemon 后重提。运行中的 daemon 在重启前一直用旧代码调度，升级 CLI 不会自动生效。
-- OpenCode 本机凭据过期，分篇列出复测命令；Codex fast 层与 OpenCode/Claude 续接指定为待验证项，分篇写明补测办法。
+- Codex fast 层与 Codex / Claude Code 的续接指定为待验证项，分篇写明补测办法；OpenCode 的档位与续接已在 2.5.1 上复测。

@@ -1,20 +1,31 @@
 """OpenCode CLI adapter for delegated execution.
 
-Launch contract (research-verified on 1.18.x, re-smoked on 1.19.5):
+Launch contract (verified on 1.18.x/1.19.x and 2.5.1):
 ``opencode run --format json --auto`` with the prompt on stdin; resume is
 ``opencode run -s <session-id> --format json --auto``. ``--auto`` auto-approves
 permissions that are not explicitly denied so delegated runs match human
-full-access usage (``ask`` rules otherwise auto-reject in headless). Execution
-ownership stays in the ``run`` process itself (it embeds the server; there is
-no attach client), so cancelling means stopping this process group. The NDJSON
+full-access usage (``ask`` rules otherwise auto-reject in headless). The NDJSON
 stream carries ``sessionID`` on every line; exit 0 only means the turn ended
 and exit 1 with ``Error:`` on stderr marks infrastructure failure — business
 success is decided by the workflow core, never here.
 
-No explicit ``-m`` model flag is passed: with credentials present the CLI
-selects an authenticated model; the probe rejects the no-credentials state
-explicitly because OpenCode would silently fall back to an anonymous free
-model.
+Since 2.x the turn runs in OpenCode's background service and every CLI command
+is a client of it. The ``run`` client forwards SIGTERM as a session interrupt
+and exits once the service acknowledged it, but a client that dies without
+handling the signal leaves the turn running, so a stop interrupts the native
+session again once the process group is gone. A cold service takes minutes to
+answer its first clients; service-backed calls wait for it instead of
+reporting the target unavailable.
+
+Surfaces are chosen by capability, never by version number: model ids come
+from ``opencode models``, variant keys from ``opencode api model.list``
+(``models --verbose`` before 2.x), and a reasoning strength rides as
+``-m provider/model#variant`` unless ``run --help`` still lists ``--variant``.
+
+No explicit ``-m`` model flag is passed without a task selection: with
+credentials present the CLI selects an authenticated model; the probe rejects
+the no-credentials state explicitly because OpenCode would silently fall back
+to an anonymous free model.
 """
 
 from __future__ import annotations
@@ -22,103 +33,183 @@ from __future__ import annotations
 import json
 import re
 import signal
+from typing import Any
 
 from ..core.agent_adapters import (
     AgentStartSpec,
     ProbeResult,
     probe_binary,
     run_probe,
+    version_check,
 )
 from ..core.errors import SnowError
-from ..core.model_catalog import parse_opencode_catalog
+from ..core.model_catalog import (
+    build_opencode_catalog,
+    opencode_default,
+    parse_opencode_listing,
+    parse_opencode_model_list,
+    parse_opencode_models_verbose,
+)
 from ..core.model_selection import ModelSelection
 from ._process import JsonlProcess, spawn_jsonl_agent
 
 AGENT_NAME = "opencode"
-ACCEPTED_VERSIONS = (("1", "18"), ("1", "19"))
 STOP_SEQUENCE = ((signal.SIGTERM, 10.0), (signal.SIGKILL, 5.0))
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+# A cold background service takes minutes to answer its first clients (about
+# two minutes from spawn to warm on 2.5.1).
+SERVICE_TIMEOUT_S = 240.0
+_INTERRUPT_TIMEOUT_S = 15.0
+_INSTALL = "Install the OpenCode CLI or add it to PATH on this device."
 
 
-def _version_supported(version: str) -> tuple[bool, str]:
-    match = re.match(r"^(\d+)\.(\d+)\.\d+", version.strip())
-    if not match:
-        return False, f"unrecognized version output: {version.strip()!r}"
-    pair = (match.group(1), match.group(2))
-    if pair in ACCEPTED_VERSIONS:
-        return True, ""
-    return (
-        False,
-        f"version {pair[0]}.{pair[1]}.x is outside the verified baseline"
-        " (1.18.x/1.19.x); upgrade acceptance has not been run for it",
-    )
+def _require_binary(action: str) -> str:
+    binary, reason = probe_binary("opencode")
+    if binary is None:
+        raise SnowError(
+            "agent_binary_missing",
+            f"Cannot {action}: {reason}.",
+            next_steps=(_INSTALL,),
+        )
+    return binary
 
 
 def _credentials_count(output: str) -> int:
-    match = re.search(r"(\d+) credential", _ANSI_RE.sub("", output))
-    return int(match.group(1)) if match else 0
+    """Stored credentials: ``N credentials`` before 2.x, an integration table since."""
+    text = _ANSI_RE.sub("", output)
+    match = re.search(r"(\d+) credential", text)
+    if match:
+        return int(match.group(1))
+    return sum(1 for line in text.splitlines() if line.rstrip().endswith("stored"))
+
+
+def _documented(config: object, key: str) -> object:
+    """One key of the config document: the 1.x object or inside a 2.x source list."""
+    if isinstance(config, dict):
+        return config.get(key)
+    if isinstance(config, list):
+        for source in config:
+            info = source.get("info") if isinstance(source, dict) else None
+            if isinstance(info, dict) and key in info:
+                return info[key]
+    return None
 
 
 def _permission_summary(config_output: str) -> str:
     """Summarize configured permission rules for probe detail only.
 
     Availability no longer depends on this: Snow always launches with ``--auto``,
-    which auto-approves ``ask`` rules (explicit ``deny`` still applies).
+    which auto-approves ``ask`` rules (explicit ``deny`` still applies). Only
+    the permission rules are read out; provider documents can carry
+    credentials and never reach the detail.
     """
     try:
         config = json.loads(config_output)
     except json.JSONDecodeError:
         return "could not parse 'opencode debug config' output"
-    permission = config.get("permission") if isinstance(config, dict) else None
+    permission = _documented(config, "permission")
     if permission is None:
         return "no permission configuration found (defaults to ask; --auto covers it)"
     if isinstance(permission, str):
         return f"permission: {permission}; launch uses --auto"
     if isinstance(permission, dict):
-        return (
-            "permission rules: "
-            + json.dumps(permission, ensure_ascii=False)
-            + "; launch uses --auto"
-        )
+        rules = json.dumps(permission, ensure_ascii=False)
+        return f"permission rules: {rules}; launch uses --auto"
     return "unrecognized permission configuration shape; launch uses --auto"
 
 
-def catalog() -> dict:
-    """The provider/model catalog (``opencode models --verbose``).
-
-    Variants are the reasoning strengths. Raises ``agent_catalog_unavailable``
-    when the CLI is missing or the listing cannot be parsed; validators treat
-    that as pass-through.
-    """
-    binary, reason = probe_binary("opencode")
-    if binary is None:
-        raise SnowError(
-            "agent_binary_missing",
-            f"Cannot read the opencode model catalog: {reason}.",
-            next_steps=("Install the OpenCode CLI or add it to PATH on this device.",),
-        )
-    raw = run_probe([binary, "models", "--verbose"])
-    if raw.returncode != 0:
-        raise SnowError(
-            "agent_catalog_unavailable",
-            f"opencode models --verbose exited {raw.returncode}.",
-            next_steps=(raw.stderr.strip()[-400:] or "Check the opencode installation.",),
-        )
+def _api(binary: str, operation: str) -> dict[str, Any] | None:
+    """Answer one ``opencode api`` operation; ``None`` when this CLI has no such surface."""
     try:
-        config = json.loads(run_probe([binary, "debug", "config"]).stdout)
+        raw = run_probe([binary, "api", operation], timeout_s=SERVICE_TIMEOUT_S)
+    except Exception:  # noqa: BLE001 - an optional surface, never a hard failure
+        return None
+    if raw.returncode != 0:
+        return None
+    try:
+        payload = json.loads(raw.stdout)
+    except json.JSONDecodeError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _current_default(binary: str) -> dict[str, Any] | None:
+    """The model ``run`` uses without ``-m``, as the service resolves it."""
+    payload = _api(binary, "model.default")
+    data = payload.get("data") if payload else None
+    if not isinstance(data, dict):
+        return None
+    provider, model = data.get("providerID"), data.get("id")
+    if isinstance(provider, str) and isinstance(model, str):
+        return opencode_default(f"{provider}/{model}")
+    return None
+
+
+def _legacy_default(binary: str) -> dict[str, Any] | None:
+    try:
+        config = json.loads(
+            run_probe([binary, "debug", "config"], timeout_s=SERVICE_TIMEOUT_S).stdout
+        )
     except Exception:  # noqa: BLE001 - the config default block is best-effort
-        config = {}
-    config_model = config.get("model") if isinstance(config, dict) else None
-    if not isinstance(config_model, str):
-        config_model = None
-    parsed = parse_opencode_catalog(raw.stdout, config_model)
-    if not parsed["providers"]:
+        return None
+    model = _documented(config, "model")
+    return opencode_default(model) if isinstance(model, str) else None
+
+
+def _variant_entries(
+    binary: str,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None, str]:
+    """Variant keys per model, the default model and the listing's source command."""
+    payload = _api(binary, "model.list")
+    if payload is not None:
+        source = "opencode models + opencode api model.list"
+        return parse_opencode_model_list(payload), _current_default(binary), source
+    try:
+        verbose = run_probe([binary, "models", "--verbose"], timeout_s=SERVICE_TIMEOUT_S)
+    except Exception:  # noqa: BLE001 - no verbose listing means no variant keys
+        verbose = None
+    if verbose is not None and verbose.returncode == 0:
+        source = "opencode models --verbose"
+        return parse_opencode_models_verbose(verbose.stdout), _legacy_default(binary), source
+    return {}, None, "opencode models"
+
+
+def catalog() -> dict:
+    """The provider/model catalog; variants are the reasoning strengths.
+
+    Raises ``agent_catalog_unavailable`` when the CLI is missing or the
+    listing cannot be read; validators treat that as pass-through. The raw
+    ``model.list`` payload carries provider credentials, so only ids and
+    variant keys leave :func:`parse_opencode_model_list`.
+    """
+    binary = _require_binary("read the opencode model catalog")
+    try:
+        listing = run_probe([binary, "models"], timeout_s=SERVICE_TIMEOUT_S)
+    except Exception as err:  # noqa: BLE001 - reported as an unavailable catalog
+        listing = None
+        detail = f"{err}; the background service may still be starting"
+    if listing is not None:
+        detail = listing.stderr.strip()[-400:] if listing.returncode else ""
+    if listing is None or listing.returncode != 0:
         raise SnowError(
             "agent_catalog_unavailable",
-            "opencode models --verbose returned no parsable model entries.",
+            "opencode models did not return a listing.",
+            next_steps=(
+                detail or "Check the output of 'opencode models' on this device.",
+            ),
+        )
+    variants, default, source = _variant_entries(binary)
+    entries = {
+        composite: variants.get(composite, {})
+        for composite in parse_opencode_listing(listing.stdout)
+    }
+    if not entries:
+        raise SnowError(
+            "agent_catalog_unavailable",
+            "opencode models returned no provider/model entries.",
             next_steps=("Run 'opencode models' on this device and check its output.",),
         )
-    return parsed
+    return build_opencode_catalog(entries, default, source_command=source)
 
 
 def _composite(selection: ModelSelection) -> str | None:
@@ -175,19 +266,64 @@ def _invalid(selection: ModelSelection, why: str) -> SnowError:
     )
 
 
-def selection_args(selection: ModelSelection) -> list[str]:
-    """``-m provider/model`` plus ``--variant <reasoning>`` when selected."""
+def _variant_flag(binary: str) -> bool:
+    """Whether ``run`` still takes ``--variant`` (before 2.x) instead of ``#variant``.
+
+    Read from the CLI's own help rather than a version baseline, so an
+    upgrade that moves the flag needs no adapter change.
+    """
+    try:
+        return "--variant" in run_probe([binary, "run", "--help"]).stdout
+    except Exception:  # noqa: BLE001 - the ``#variant`` syntax is the default
+        return False
+
+
+def selection_args(selection: ModelSelection, *, variant_flag: bool = False) -> list[str]:
+    """``-m provider/model`` plus the reasoning strength when one is selected.
+
+    The strength is a ``#variant`` suffix on the model id, or ``--variant
+    <key>`` for a CLI whose help still lists that flag.
+    """
     argv: list[str] = []
     composite = _composite(selection)
     if composite is not None:
+        if selection.reasoning and not variant_flag:
+            composite = f"{composite}#{selection.reasoning}"
         argv += ["-m", composite]
-    if selection.reasoning:
+    if selection.reasoning and variant_flag:
         argv += ["--variant", selection.reasoning]
     return argv
 
 
+def _launch_selection(binary: str, selection: ModelSelection) -> list[str]:
+    variant_flag = bool(selection.reasoning) and _variant_flag(binary)
+    return selection_args(selection, variant_flag=variant_flag)
+
+
+def interrupt_session(session_id: str | None) -> None:
+    """Best-effort interrupt of a session that may still run in the service.
+
+    Idempotent on the service side (an idle session answers
+    ``interrupted: false``); failures are ignored because the process group
+    is already gone and before 2.x, where the group owns the turn, the CLI
+    has no ``api`` command at all.
+    """
+    if not session_id:
+        return
+    binary, _reason = probe_binary("opencode")
+    if binary is None:
+        return
+    try:
+        run_probe(
+            [binary, "api", "session.interrupt", "--param", f"sessionID={session_id}"],
+            timeout_s=_INTERRUPT_TIMEOUT_S,
+        )
+    except Exception:  # noqa: BLE001 - best effort once the group is gone
+        return
+
+
 def probe() -> ProbeResult:
-    """Check binary, verified version baseline and credentials."""
+    """Check binary, version, stored credentials and the permission configuration."""
     result = ProbeResult(agent=AGENT_NAME, available=True)
     binary, reason = probe_binary("opencode")
     if binary is None:
@@ -197,28 +333,26 @@ def probe() -> ProbeResult:
         return result
     result.checks.append({"name": "binary", "result": "pass", "detail": binary})
     try:
-        version = run_probe([binary, "--version"]).stdout
+        version = run_probe([binary, "--version"], timeout_s=SERVICE_TIMEOUT_S).stdout
     except Exception as err:  # noqa: BLE001 - probe reports, never raises
         result.available = False
         reason = f"opencode --version failed: {err}"
         result.unavailable_reason = reason
         result.checks.append({"name": "version", "result": "fail", "detail": reason})
         return result
-    ok, detail = _version_supported(version)
-    result.checks.append(
-        {"name": "version", "result": "pass" if ok else "fail", "detail": detail or version.strip()}
-    )
-    if not ok:
-        result.available = False
-        result.unavailable_reason = detail
-        return result
+    result.checks.append(version_check(version))
     try:
-        auth = run_probe([binary, "auth", "list"])
+        auth = run_probe([binary, "auth", "list"], timeout_s=SERVICE_TIMEOUT_S)
+    except Exception as err:  # noqa: BLE001 - probe reports, never raises
+        auth = None
+        detail = f"opencode auth list failed: {err}"
+    if auth is not None:
         credentials = _credentials_count(auth.stdout + auth.stderr)
         detail = f"{credentials} stored credential(s)"
-    except Exception as err:  # noqa: BLE001 - probe reports, never raises
+        if auth.returncode != 0 and not credentials:
+            detail = (auth.stderr or auth.stdout).strip()[-400:] or detail
+    else:
         credentials = 0
-        detail = f"opencode auth list failed: {err}"
     result.checks.append(
         {"name": "credentials", "result": "pass" if credentials else "fail", "detail": detail}
     )
@@ -227,10 +361,13 @@ def probe() -> ProbeResult:
         result.unavailable_reason = (
             "opencode has no stored credentials; without them it silently routes"
             " tasks to an anonymous free model. Run 'opencode login' on this device."
+            if auth is not None and auth.returncode == 0
+            else f"opencode credentials could not be read: {detail}; check the"
+            " background service with 'opencode service status' on this device."
         )
         return result
     try:
-        config = run_probe([binary, "debug", "config"])
+        config = run_probe([binary, "debug", "config"], timeout_s=SERVICE_TIMEOUT_S)
         permission_detail = _permission_summary(config.stdout)
     except Exception as err:  # noqa: BLE001 - probe reports, never raises
         permission_detail = f"opencode debug config failed: {err}; launch still uses --auto"
@@ -252,9 +389,17 @@ class OpenCodeProcess(JsonlProcess):
         if self.session_id is None and isinstance(session_id, str) and session_id:
             self.session_id = session_id
 
+    def stop(self, *, grace_s: float = 10.0) -> None:
+        session_id = self.session_id
+        super().stop(grace_s=grace_s)
+        interrupt_session(session_id)
+
+
+settle_session = interrupt_session
+
 
 class OpenCodeAdapter:
-    """Launch and resume OpenCode CLI rounds with the verified argument set."""
+    """Launch and resume OpenCode CLI rounds."""
 
     def __init__(self, binary: str | None = None) -> None:
         self._binary = binary
@@ -262,14 +407,7 @@ class OpenCodeAdapter:
     def _resolve_binary(self) -> str:
         if self._binary:
             return self._binary
-        binary, reason = probe_binary("opencode")
-        if binary is None:
-            raise SnowError(
-                "agent_binary_missing",
-                f"Cannot start opencode: {reason}.",
-                next_steps=("Install the OpenCode CLI or add it to PATH on this device.",),
-            )
-        return binary
+        return _require_binary("start opencode")
 
     def _spawn(self, argv: list[str], spec: AgentStartSpec) -> OpenCodeProcess:
         return spawn_jsonl_agent(
@@ -287,7 +425,8 @@ class OpenCodeAdapter:
         validate_selection(selection)
         binary = self._resolve_binary()
         return self._spawn(
-            [binary, "run", *selection_args(selection), "--format", "json", "--auto"], spec
+            [binary, "run", *_launch_selection(binary, selection), "--format", "json", "--auto"],
+            spec,
         )
 
     def resume(self, session_id: str, spec: AgentStartSpec) -> OpenCodeProcess:
@@ -307,7 +446,7 @@ class OpenCodeAdapter:
                 "run",
                 "-s",
                 session_id,
-                *selection_args(selection),
+                *_launch_selection(binary, selection),
                 "--format",
                 "json",
                 "--auto",

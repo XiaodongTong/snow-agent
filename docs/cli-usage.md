@@ -112,18 +112,18 @@ snow-agent delegate targets  # 列出当前设备可用的委派目标
 
 需要被其他设备调用时，用 `snow-agent daemon start --port 8801` 启动监听：daemon 会列出本机全部局域网地址（如 `http://192.168.1.10:8801`）供调用方配对；不带 `--port` 时只服务本机。
 
-`delegate targets` 列出全部已交付名字及可用状态。未安装、版本不符合基线或未登录时给出 `unavailable_reason`。三个 Grok Build 名字共用同一次探测，`task list` 和 `task show` 显示任务提交时填写的名字。
+`delegate targets` 列出全部已交付名字及可用状态。未安装、可执行文件无法运行或未登录时给出 `unavailable_reason`。目标的版本号只作为探测信息展示，不参与可用性判断：Snow 按 CLI 自身暴露的能力选择参数面，不维护已验证版本清单，目标升级后无需等 Snow 更新基线。三个 Grok Build 名字共用同一次探测，`task list` 和 `task show` 显示任务提交时填写的名字。
 
 | 目标 | 探测要求 | 执行差异 |
 | --- | --- | --- |
-| `codex` | 已安装且版本在已验证基线（0.166.x/0.167.x）、`codex login status` 已登录 | 以 `--dangerously-bypass-approvals-and-sandbox` 关闭审批与沙箱（与本机人工全权限用法一致），任务目录经 `--add-dir` 注入 |
-| `opencode` | 已安装且版本在基线（1.18.x/1.19.x）、已存储登录凭据 | 无凭据会静默落到匿名免费模型，故探测明确拦截；启动显式传 `--auto` 自动批准 ask（与人用全权限一致，不依赖配置白名单）；模型由登录凭据自动选择 |
-| `claude-code` | 已安装且版本在基线（2.1.204/2.1.269）、`claude auth status` 已登录 | 鉴权复用本机 `claude` 配置的登录态；以显式 `--permission-mode bypassPermissions` 全放行执行 |
-| `antigravity` | 已安装且版本 ≥1.5.3、`agy` 有可用凭据 | 以 `--dangerously-skip-permissions` 全放行执行 |
-| `zcode` | ZCode Desktop 内置 CLI（探针接受 0.17.x 与 0.18.x，基线 0.17.1 与 Desktop 4.0.0 捆绑的 0.18.0）、`node` 运行时、桌面账号凭据及已连接的 Coding Plan；使用任务独立配置的最小 ping 通过 | 按策略使用实时 Start Plan 的合规授予，否则使用已连接 Coding Plan 的合规型号；GLM-5.3 精确禁用，不回退到 OpenAI/MiniMax。目录取当前版本的生效缓存，缺失时用安装包，任务准备与原生启动使用同一份解析结果。可单任务指定 `--model`，不可用或不合规则在模型请求前失败。模型和思考强度随任务固定，不改共享默认项。需要完整 macOS Desktop 安装；非标准 CLI 位置用 `SNOW_ZCODE_CJS_PATH` 指定，但须保留对应 Desktop 资源目录。ping 消耗一次最小模型调用 |
-| `cursor` / `grok` / `grok-build` | Grok Build 以 `grok` 的语义版本横幅识别，兼容日期版 Cursor Agent CLI ≥2026.11.13。使用 `grok login`、`XAI_API_KEY`、旧版 `CURSOR_API_KEY`，或 CLI 自身报告的 API key 用法。 | 优先 `SNOW_GROK_AGENT_PATH`、`SNOW_CURSOR_AGENT_PATH`，否则按 `grok`、`cursor-agent`、经指纹校验的 `agent` 查找。Grok 无头启动使用 `--always-approve`，并使用 `--print --output-format stream-json --force --trust --workspace`。 |
+| `codex` | 已安装且 `codex --version` 可执行、`codex login status` 已登录 | 以 `--dangerously-bypass-approvals-and-sandbox` 关闭审批与沙箱（与本机人工全权限用法一致），任务目录经 `--add-dir` 注入 |
+| `opencode` | 已安装、已存储登录凭据 | 无凭据会静默落到匿名免费模型，故探测明确拦截；启动显式传 `--auto` 自动批准 ask（与人用全权限一致，不依赖配置白名单）；模型由登录凭据自动选择。2.x 起 CLI 命令都经 OpenCode 的后台 service 执行，冷启动时首个命令可能阻塞约两分钟，探测与目录查询会等待 service 就绪而不误报不可用 |
+| `claude-code` | 已安装、`claude auth status` 已登录 | 鉴权复用本机 `claude` 配置的登录态；以显式 `--permission-mode bypassPermissions` 全放行执行 |
+| `antigravity` | 已安装、`agy` 有可用凭据 | 以 `--dangerously-skip-permissions` 全放行执行。1.5.3 之前的版本会把文件写到工作目录之外，探测只展示版本号，是否使用旧版本由使用者判断 |
+| `zcode` | ZCode Desktop 内置 CLI、`node` 运行时、桌面账号凭据及已连接的 Coding Plan；使用任务独立配置的最小 ping 通过 | 按策略使用实时 Start Plan 的合规授予，否则使用已连接 Coding Plan 的合规型号；GLM-5.3 精确禁用，不回退到 OpenCode/MiniMax。目录取当前版本的生效缓存，缺失时用安装包，任务准备与原生启动使用同一份解析结果。可单任务指定 `--model`，不可用或不合规则在模型请求前失败。模型和思考强度随任务固定，不改共享默认项。需要完整 macOS Desktop 安装；非标准 CLI 位置用 `SNOW_ZCODE_CJS_PATH` 指定，但须保留对应 Desktop 资源目录。ping 消耗一次最小模型调用 |
+| `cursor` / `grok` / `grok-build` | Grok Build 与日期版 Cursor Agent CLI 任一。使用 `grok login`、`XAI_API_KEY`、旧版 `CURSOR_API_KEY`，或 CLI 自身报告的 API key 用法。 | 优先 `SNOW_GROK_AGENT_PATH`、`SNOW_CURSOR_AGENT_PATH`，否则按 `grok`、`cursor-agent`、`agent` 查找。版本横幅可读时按横幅区分两个版本，横幅无法识别时沿用文件名或覆盖变量所指的版本；只有 PATH 上的 `agent` 必须给出可识别的指纹。Grok 无头启动使用 `--always-approve`，并使用 `--print --output-format stream-json --force --trust --workspace`。 |
 
-ZCode 使用实时 Start Plan 余额接口判断免费模型，不用 `coding-plan-cache.json` 决定可用性，也不按固定夜间时段推断。授权模型只来自有效套餐的 `model:` capabilities，并按生效目录做大小写无关归一；目录里有而余额没授予的 ID 不会进入实时列表，显示名只用于呈现。余额记录里的 `remaining_units` 若明确为 0，则该授予当前不可用，并可用 `expires_at` 表示刷新时点。Start Plan 仅在实时授予里有策略排名型号时优先，顺序为 GLM-5.4、GLM-5.3-Flash。无合规授予、无权益、过期、额度耗尽或查询失败时，已登录账号回退到已连接的 Coding Plan：个人套餐优先 GLM-5.4，否则 GLM-5.3-Flash；团队套餐去掉 GLM-5.3 后使用同一套餐的桌面模型，否则按目录顺序。只剩不合规型号时返回 `no_compliant_model`，不启动该型号。两种套餐都不可用时返回可恢复的 `agent_account_unavailable`。账号不可读时目录状态为未知，不把候选模型当成已确认默认。`delegate targets` 的 ping 详情与 `task show` 标出套餐（`plan=`）、源供应商、模型、思考强度及 Start Plan 状态。`delegate models --agent zcode`（含 `--json`）复用同一只读查询，按 Start Plan 与 Coding Plan 分组；`known_models` 是目录候选而不是当前权益，文本里标为 candidates。生效目录位于 `~/.zcode/v2/runtime/provider/<platform>/<Desktop 版本>/endpoint-<origin 哈希>/zcode-builtin.json`，缺失、损坏或 revision 不高于安装包时回退安装包并标注 `effective` / `bundled` / `override`。`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` 显式覆盖优先。查询不启动会话、不扣配额、不写任务配置。思考强度在选中桌面模型时沿用该选择，否则缺省 `high`。`delegate targets` 接受 CLI 0.17.x 与 0.18.x。任务准备解析出的目录会原样交给原生进程；显式 `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`、生效目录和安装包回退三者仍按原规则决定来源。提交 `--model` 时，执行端用当前套餐连接、实时权益和委派策略校验该型号，未知、当前套餐或权益不可用、以及策略拒绝都在发起模型请求前停止，并且不会改选其他型号。省略 `--model` 时仍按上述自动规则选模。首次成功选定的套餐、模型和思考强度在续接与重试中保持不变，失效时报告阻塞原因。缺失登录或基线外版本仍给出具体诊断。运行中额度失败按 `agent_failed` 阻塞，不自动换供应商重做代码。
+ZCode 使用实时 Start Plan 余额接口判断免费模型，不用 `coding-plan-cache.json` 决定可用性，也不按固定夜间时段推断。授权模型只来自有效套餐的 `model:` capabilities，并按生效目录做大小写无关归一；目录里有而余额没授予的 ID 不会进入实时列表，显示名只用于呈现。余额记录里的 `remaining_units` 若明确为 0，则该授予当前不可用，并可用 `expires_at` 表示刷新时点。Start Plan 仅在实时授予里有策略排名型号时优先，顺序为 GLM-5.4、GLM-5.3-Flash。无合规授予、无权益、过期、额度耗尽或查询失败时，已登录账号回退到已连接的 Coding Plan：个人套餐优先 GLM-5.4，否则 GLM-5.3-Flash；团队套餐去掉 GLM-5.3 后使用同一套餐的桌面模型，否则按目录顺序。只剩不合规型号时返回 `no_compliant_model`，不启动该型号。两种套餐都不可用时返回可恢复的 `agent_account_unavailable`。账号不可读时目录状态为未知，不把候选模型当成已确认默认。`delegate targets` 的 ping 详情与 `task show` 标出套餐（`plan=`）、源供应商、模型、思考强度及 Start Plan 状态。`delegate models --agent zcode`（含 `--json`）复用同一只读查询，按 Start Plan 与 Coding Plan 分组；`known_models` 是目录候选而不是当前权益，文本里标为 candidates。生效目录位于 `~/.zcode/v2/runtime/provider/<platform>/<Desktop 版本>/endpoint-<origin 哈希>/zcode-builtin.json`，缺失、损坏或 revision 不高于安装包时回退安装包并标注 `effective` / `bundled` / `override`。`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` 显式覆盖优先。查询不启动会话、不扣配额、不写任务配置。思考强度在选中桌面模型时沿用该选择，否则缺省 `high`。任务准备解析出的目录会原样交给原生进程；显式 `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`、生效目录和安装包回退三者仍按原规则决定来源。提交 `--model` 时，执行端用当前套餐连接、实时权益和委派策略校验该型号，未知、当前套餐或权益不可用、以及策略拒绝都在发起模型请求前停止，并且不会改选其他型号。省略 `--model` 时仍按上述自动规则选模。首次成功选定的套餐、模型和思考强度在续接与重试中保持不变，失效时报告阻塞原因。缺失登录或 `doctor` 无法运行时给出具体诊断。运行中额度失败按 `agent_failed` 阻塞，不自动换供应商重做代码。
 
 实现、补报及提交续接保持同一任务选择；已固定的 Start Plan 后续不可用时明确失败，不悄悄切换套餐。旧任务没有任务选模记录时拒绝直接续接，须先核查残留改动再提交新任务。每轮请求凭据只写入权限受限的临时配置，进程正常结束或取消后清理；中断 Worker 的残留配置在下一次启动该任务时清理，同时在轮次记录中保存非敏感的凭据到期时间（`credential_expires_at`）供诊断。Start Plan 的请求材料由账号 JWT（`Authorization` 头）与满足 CLI 客户端签名的项目令牌（`access.apiKey`）组成，无头轮次注入 Desktop 包版本号（`ZCODE_APP_VERSION`）满足网关官方客户端校验。共享账号默认项不变，项目令牌的正常刷新由 ZCode 原生客户端处理；若单轮执行中途遇到网关凭据过期（`1003 / Authorization Token已过期`，含 preflight 既有改动提交、coding 实现与提交及 free 流程），Snow 自动重新解析新凭据并原地续接原会话（已持久化会话用 `--resume`，未取得会话标识时用 `--continue`），不消耗执行失败重试预算，允许长任务跨越多次凭据寿命；若新凭据起跑后连续快速以同类过期失败终止，则停止自动恢复并转入 `paused`（`credential_expired`）释放队列，待核查登录或时钟后人工 `task resume`。
 
@@ -183,7 +183,7 @@ snow-agent delegate submit --host main --cwd /workspace/repo --agent codex \
 | 目标 | provider | model | reasoning | fast |
 | --- | --- | --- | --- | --- |
 | `codex` | `--provider`（自定义 provider 时） | slug 原样 | `model_reasoning_effort` | 支持（priority 速度档） |
-| `opencode` | 必须成组：`--provider X --model Y` 等价 `--model X/Y` | `provider/model` | `--variant` 档位 | 不支持 |
+| `opencode` | 必须成组：`--provider X --model Y` 等价 `--model X/Y` | `provider/model` | 模型的 variant 档位；作为 `-m provider/model#variant` 的后缀传入，CLI 仍提供 `--variant` 时（2.x 之前）改用该旗标 | 不支持 |
 | `claude-code` | 不接受 | 别名或全名透传 | `--effort` 档位 | 不支持 |
 | `antigravity` | 不接受 | 目录 id（可带强度后缀） | 基础 id 时传 `--effort`；后缀 id 再传不同档位会被拒绝 | 不支持 |
 | `cursor` / `grok` / `grok-build` | 不接受 | 使用目录中的获准 id。省略时由策略选择标准档 | 与 `--model` 搭配。Grok Build 传 `--reasoning-effort`，日期版使用目录中的后缀档位 | 与 `--model` 搭配，需目录中存在且策略允许的 fast id。当前目录没有 fast 档时以 `agent_model_invalid` 停止 |
@@ -233,7 +233,7 @@ snow-agent task show t-0000000000000000 --json     # 单任务全景（热库优
 | `queue_position` / `blocked_by` | 项目内排队位置 / 挡住本任务的更早任务；`paused` 与终态二者均为 `null` |
 | `retry` | 当前恢复周期已用执行次数、上限（3）与下次自动尝试时间 |
 | `credential_recovery` | 仅当轮次记录了凭据到期时间或发生过凭据过期自动续跑时出现：`count`（自动续跑次数）与 `latest_credential_expires_at`（最近轮次凭据的非敏感 UTC 到期时间） |
-| `session` | 原生 Agent 会话 ID、所在设备与按目标给出的查看指引（codex 用 `codex resume <id>`，opencode 用 `opencode export <id>`，claude-code 用 `claude --resume <id>`，antigravity 的会话存于执行设备 `~/.gemini/antigravity-cli/conversations/`，zcode 用 `node <zcode.cjs> --resume <id>` 且会话数据在执行设备 `~/.zcode/cli/db/db.sqlite` 与 `~/.zcode/cli/log/` JSONL，Grok Build 用 `grok --resume <id>` 或 `cursor-agent --resume <id>`） |
+| `session` | 原生 Agent 会话 ID、所在设备与按目标给出的查看指引（codex 用 `codex resume <id>`，opencode 用 `opencode session export <id>`（2.x 之前为 `opencode export <id>`），claude-code 用 `claude --resume <id>`，antigravity 的会话存于执行设备 `~/.gemini/antigravity-cli/conversations/`，zcode 用 `node <zcode.cjs> --resume <id>` 且会话数据在执行设备 `~/.zcode/cli/db/db.sqlite` 与 `~/.zcode/cli/log/` JSONL，Grok Build 用 `grok --resume <id>` 或 `cursor-agent --resume <id>`） |
 | `plan_adjustments` | 方案校准记录（Agent 对照最新源码的调整说明；`no_change` 标记无需改码） |
 | `validation` | Agent 上报的自测结论（`source: agent`、`status: passed`、`summary`） |
 | `preflight_commits` | preflight 阶段由 Agent 自动提交既有未提交改动的 `repo` / `parent` → `head` 记录 |

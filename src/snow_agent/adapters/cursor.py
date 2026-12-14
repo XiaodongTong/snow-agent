@@ -12,7 +12,12 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..core.agent_adapters import AgentStartSpec, ProbeResult, run_probe
+from ..core.agent_adapters import (
+    AgentStartSpec,
+    ProbeResult,
+    run_probe,
+    version_check,
+)
 from ..core.delegation_model_policy import (
     compose_cursor_model_id,
     decide_cursor_auto,
@@ -25,10 +30,16 @@ from ..core.model_ids import split_flat_model_id
 from ..core.model_selection import ModelSelection, write_selection
 from ._process import JsonlProcess, spawn_jsonl_agent
 
-MINIMUM_VERSION = (2026, 11, 13)
 STOP_SEQUENCE = ((signal.SIGTERM, 10.0), (signal.SIGKILL, 5.0))
 BINARY_OVERRIDES = ("SNOW_GROK_AGENT_PATH", "SNOW_CURSOR_AGENT_PATH")
 BINARY_CANDIDATES = ("grok", "cursor-agent", "agent")
+# Which edition a file name or override variable announces (True = Grok Build).
+_ANNOUNCED = {
+    "grok": True,
+    "SNOW_GROK_AGENT_PATH": True,
+    "cursor-agent": False,
+    "SNOW_CURSOR_AGENT_PATH": False,
+}
 _INSTALL = "Install Grok Build or set SNOW_GROK_AGENT_PATH (SNOW_CURSOR_AGENT_PATH also works)"
 _LOGIN = "Run 'grok login' or set XAI_API_KEY on the execution device"
 _MODELS = "Run 'snow-agent delegate models --agent grok' to inspect the live model ids."
@@ -44,30 +55,40 @@ class _Binary:
     path: str
     version: str
     grok: bool
-    unavailable_reason: str | None = None
 
 
-def _fingerprint(path: str, *, generic: bool = False) -> _Binary | None:
-    """Bare semver from about is ambiguous; Grok has a branded version banner."""
+def _announced(source: str, path: str) -> bool | None:
+    """The edition a binary is named after by its file name or override variable."""
+    return _ANNOUNCED.get(Path(path).name, _ANNOUNCED.get(source))
+
+
+def _fingerprint(
+    path: str, *, generic: bool = False, announced: bool | None = None
+) -> _Binary | None:
+    """Bare semver from about is ambiguous; Grok has a branded version banner.
+
+    A binary whose banner Snow cannot read keeps the edition its name
+    announces, so a rebranded upgrade still launches with its product's flags;
+    only the generic PATH ``agent`` needs a readable fingerprint.
+    """
     try:
         probe = run_probe([path, "--version"], timeout_s=15.0)
-        version = probe.stdout.strip() if probe.returncode == 0 else ""
-        match = _GROK_VERSION.fullmatch(version)
+        banner = probe.stdout.strip() if probe.returncode == 0 else ""
+        match = _GROK_VERSION.fullmatch(banner)
         if match:
             return _Binary(path, f"grok {match[1]}", grok=True)
-        legacy = _LEGACY_VERSION.fullmatch(version)
+        legacy = _LEGACY_VERSION.fullmatch(banner)
+        if legacy and not generic:
+            return _Binary(path, banner, grok=False)
+        if announced is not None:
+            return _Binary(path, banner or "unrecognized version output", grok=announced)
         # A bare date version alone cannot establish the product behind PATH 'agent'.
-        if not legacy or generic:
-            about = run_probe([path, "about", "--format", "json"], timeout_s=15.0)
-            payload = json.loads(about.stdout) if about.returncode == 0 else None
-            version = payload.get("cliVersion", "") if isinstance(payload, dict) else ""
-            version = version.strip() if isinstance(version, str) else ""
-            legacy = _LEGACY_VERSION.fullmatch(version)
-        if legacy:
-            reason = None
-            if tuple(map(int, legacy.groups())) < MINIMUM_VERSION:
-                reason = "Cursor Agent CLI version is below the required minimum 2026.11.13"
-            return _Binary(path, version, grok=False, unavailable_reason=reason)
+        about = run_probe([path, "about", "--format", "json"], timeout_s=15.0)
+        payload = json.loads(about.stdout) if about.returncode == 0 else None
+        version = payload.get("cliVersion", "") if isinstance(payload, dict) else ""
+        version = version.strip() if isinstance(version, str) else ""
+        if _LEGACY_VERSION.fullmatch(version):
+            return _Binary(path, version, grok=False)
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
     return None
@@ -75,7 +96,7 @@ def _fingerprint(path: str, *, generic: bool = False) -> _Binary | None:
 
 def _discover_binary(override_path: str | None = None) -> tuple[_Binary | None, str | None]:
     overrides = (("configured binary", override_path),) if override_path else (
-        (name, os.environ.get(name, "").strip()) for name in BINARY_OVERRIDES
+        (source, os.environ.get(source, "").strip()) for source in BINARY_OVERRIDES
     )
     for source, path in overrides:
         if not path:
@@ -84,24 +105,23 @@ def _discover_binary(override_path: str | None = None) -> tuple[_Binary | None, 
             return None, (
                 f"{source} points to a missing file or non-executable {GROK_BUILD_LABEL}"
             )
-        binary = _fingerprint(str(Path(path).absolute()))
+        binary = _fingerprint(str(Path(path).absolute()), announced=_announced(source, path))
         reason = f"{source}: unrecognized version output for {GROK_BUILD_LABEL}"
         return binary, None if binary else reason
 
-    old_binary = None
     found_candidate = False
     for name in BINARY_CANDIDATES:
         path = shutil.which(name)
         if not path:
             continue
         found_candidate = True
-        binary = _fingerprint(str(Path(path).absolute()), generic=name == "agent")
-        if binary and not binary.unavailable_reason:
+        binary = _fingerprint(
+            str(Path(path).absolute()),
+            generic=name == "agent",
+            announced=None if name == "agent" else _announced(name, path),
+        )
+        if binary:
             return binary, None
-        if binary and old_binary is None:
-            old_binary = binary
-    if old_binary:
-        return old_binary, None
     detail = (
         "unrecognized version output from PATH candidates"
         if found_candidate else "'grok', 'cursor-agent' and 'agent' not found on PATH"
@@ -131,7 +151,7 @@ def _login_state(binary: str) -> tuple[bool, str]:
 
 
 def probe() -> ProbeResult:
-    """Check the executable, supported version and native authentication."""
+    """Check the executable, its edition and the native authentication."""
     result = ProbeResult(agent="cursor", available=True, note=NOTE)
     binary, reason = _discover_binary()
     if binary is None:
@@ -140,16 +160,7 @@ def probe() -> ProbeResult:
         result.checks.append({"name": "binary", "result": "fail", "detail": reason})
         return result
     result.checks.append({"name": "binary", "result": "pass", "detail": binary.path})
-    reason = binary.unavailable_reason
-    result.checks.append({
-        "name": "version",
-        "result": "fail" if reason else "pass",
-        "detail": reason or binary.version,
-    })
-    if reason:
-        result.available = False
-        result.unavailable_reason = reason
-        return result
+    result.checks.append(version_check(binary.version))
     logged_in, detail = _login_state(binary.path)
     result.checks.append({
         "name": "login", "result": "pass" if logged_in else "fail", "detail": detail
@@ -162,10 +173,10 @@ def probe() -> ProbeResult:
 
 def _require_binary(override_path: str | None = None) -> _Binary:
     binary, reason = _discover_binary(override_path)
-    if binary is None or binary.unavailable_reason:
+    if binary is None:
         raise SnowError(
             "agent_binary_missing",
-            reason if binary is None else binary.unavailable_reason,
+            reason,
             next_steps=(f"{_INSTALL}.",),
         )
     return binary

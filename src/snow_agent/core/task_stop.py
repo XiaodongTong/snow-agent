@@ -29,9 +29,20 @@ def pending_stop_action(task: dict[str, Any]) -> str | None:
     return None
 
 
-def stop_task_agents(store: TaskStore, task: dict[str, Any]) -> None:
-    """Stop every agent process group this task ever started."""
+def stop_task_agents(
+    store: TaskStore, task: dict[str, Any], *, settle: bool = False
+) -> None:
+    """Stop every agent process group this task ever started.
+
+    The task's native session is also interrupted once the groups are gone —
+    for targets whose turn can outlive the client process — when ``settle`` is
+    asked for, when this call signalled a group, or while Snow still schedules
+    the task (running or queued: a hard-killed client leaves no group to
+    signal). A paused or blocked task with nothing running is left alone: its
+    session may have been taken over interactively.
+    """
     stop_sequence = agent_adapters.stop_sequence(task["agent"])
+    stopped = settle or task.get("state") in ("running", "queued")
     for stage in ("preflight", "implement", "commit"):
         attempt = store.active_attempt(task["task_id"], stage)
         pgid = attempt.get("agent_pid") if attempt else None
@@ -39,6 +50,7 @@ def stop_task_agents(store: TaskStore, task: dict[str, Any]) -> None:
             continue
         if not (process_alive(pgid, attempt.get("agent_started_at")) or group_alive(int(pgid))):
             continue
+        stopped = True
         for sig, wait_s in stop_sequence:
             try:
                 os.killpg(int(pgid), sig)
@@ -51,6 +63,8 @@ def stop_task_agents(store: TaskStore, task: dict[str, Any]) -> None:
                 time.sleep(0.2)
             if not group_alive(int(pgid)):
                 break
+    if stopped:
+        agent_adapters.settle_session(task["agent"], task.get("session_id"))
 
 
 def agent_groups_stopped(

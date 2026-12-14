@@ -15,7 +15,6 @@ probe reports whatever ``claude auth status`` says without touching tokens.
 from __future__ import annotations
 
 import json
-import re
 import signal
 from pathlib import Path
 
@@ -24,6 +23,7 @@ from ..core.agent_adapters import (
     ProbeResult,
     probe_binary,
     run_probe,
+    version_check,
 )
 from ..core.errors import SnowError
 from ..core.model_catalog import claude_static_catalog
@@ -31,7 +31,6 @@ from ..core.model_selection import ModelSelection
 from ._process import JsonlProcess, spawn_jsonl_agent
 
 AGENT_NAME = "claude-code"
-ACCEPTED_VERSIONS = ((2, 1, 204), (2, 1, 269))
 STOP_SEQUENCE = ((signal.SIGTERM, 10.0), (signal.SIGKILL, 5.0))
 _BASE_ARGV = (
     "-p",
@@ -82,23 +81,8 @@ def selection_args(selection: ModelSelection) -> list[str]:
     return argv
 
 
-def _version_supported(version: str) -> tuple[bool, str]:
-    match = re.search(r"(\d+)\.(\d+)\.(\d+)", version)
-    if not match:
-        return False, f"unrecognized version output: {version.strip()!r}"
-    triple = tuple(int(part) for part in match.groups())
-    if triple in ACCEPTED_VERSIONS:
-        return True, ""
-    dots = ".".join(str(part) for part in triple)
-    return (
-        False,
-        f"version {dots} is outside the verified baseline (2.1.204/2.1.269);"
-        " upgrade acceptance has not been run for it",
-    )
-
-
 def probe() -> ProbeResult:
-    """Check binary, verified version baseline and the CLI login state."""
+    """Check binary, version and the CLI login state."""
     result = ProbeResult(agent=AGENT_NAME, available=True)
     binary, reason = probe_binary("claude")
     if binary is None:
@@ -115,14 +99,7 @@ def probe() -> ProbeResult:
         result.unavailable_reason = reason
         result.checks.append({"name": "version", "result": "fail", "detail": reason})
         return result
-    ok, detail = _version_supported(version)
-    result.checks.append(
-        {"name": "version", "result": "pass" if ok else "fail", "detail": detail or version.strip()}
-    )
-    if not ok:
-        result.available = False
-        result.unavailable_reason = detail
-        return result
+    result.checks.append(version_check(version))
     try:
         auth = run_probe([binary, "auth", "status"])
         logged_in = False

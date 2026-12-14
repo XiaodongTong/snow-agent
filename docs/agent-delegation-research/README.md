@@ -41,10 +41,10 @@ ZCode 供应商目录、实时权益、任务选模与续接限制见 [供应商
 | --- | --- | --- |
 | Claude Code | `claude auth status` loggedIn;显式 `--permission-mode bypassPermissions` + 工具白名单;cwd 禁止 `$HOME` | 实测鉴权来自 `~/.claude/settings.json` env 块的第三方中转令牌(非 Anthropic OAuth 订阅),额度/限流行为未验证;信封 success 不反映业务成败 |
 | Codex | `codex login status` 通过;Snow 启动显式传 `--dangerously-bypass-approvals-and-sandbox`(不依赖 config.toml 默认、也不使用 `workspace-write`);stdin 必须 `</dev/null` | 任务内失败仍 exit 0;沙盒档在部分 Linux 上不可用,故委派统一关闭审批与沙箱以匹配本机人工全权限用法;401 鉴权失败需挂起队列 |
-| OpenCode | 有存储凭据(无凭据时会匿名兜底免费模型);Snow 启动显式传 `--auto` 自动批准 ask(不依赖配置白名单);serve 模式必须设 `OPENCODE_SERVER_PASSWORD` | 模型/provider/网络错误在 stderr 同形(笼统 UnknownError);执行所有权在 server(杀 attach 客户端≠取消,必须 abort API);版本将漂移到 V2(权限字段改名) |
-| Antigravity(`agy`) | 版本 ≥1.5.3(1.1.x 有把文件写到 `$HOME` 的 cwd 缺陷);`agy models` 探针通过;Snow 启动显式 `--dangerously-skip-permissions` | v1.5.3 headless 下细粒度 `permissions.allow` 规则实测全部不生效,无人值守唯一授权路径是全放行;假完成风险实测存在(工具被拒/写错位置仍 SUCCESS+"DONE");取消信号必须直达 agy PID(经 timeout 包装转发无效) |
+| OpenCode | 有存储凭据(无凭据时会匿名兜底免费模型);Snow 启动显式传 `--auto` 自动批准 ask(不依赖配置白名单);serve 模式必须设 `OPENCODE_SERVER_PASSWORD` | 2.x 起 `run` 是后台 service 的客户端:SIGTERM 经客户端转为会话中断,客户端被 SIGKILL 时会话继续运行,Snow 停止任务后补一次 `opencode api session.interrupt`(仍在调度的 running / queued 任务即使没有进程组也调用;已暂停或阻塞且无进程在跑的任务不调用,以免中断人工接管的会话);service 冷启动首条命令阻塞约两分钟;`models --verbose` 与 `--variant` 已移除(见 [opencode](opencode.md) 的 2.x 复测) |
+| Antigravity(`agy`) | `agy models` 探针通过;Snow 启动显式 `--dangerously-skip-permissions` | 1.5.3 之前的版本有把文件写到 `$HOME` 的 cwd 缺陷(Snow 探测只展示版本,是否用旧版由使用者判断);v1.5.3 headless 下细粒度 `permissions.allow` 规则实测全部不生效,无人值守唯一授权路径是全放行;假完成风险实测存在(工具被拒/写错位置仍 SUCCESS+"DONE");取消信号必须直达 agy PID(经 timeout 包装转发无效) |
 | ZCode Desktop | 桌面端已登录且保持运行; 工作区需预先在桌面注册/信任; 桌面回显需启用 Web Remote Control | 原 CLI 方案无头运行但桌面端零回显(看不到任务); 桌面实时回显必须走 Web 远控或无障碍自动化; 远控依赖云端中继(`zcode.z.ai`); 纯 SSH 无图形环境无法驱动桌面回显 |
-| ZCode 内置 CLI | 桌面 App 已安装(bundle 内 CLI 0.17.1 或 0.18.0)+ `~/.zcode` 登录态;显式 `--mode yolo`;`--json` 信封,完成判定走 Snow Validate | 官方无独立 CLI 安装,App 升级替换 zcode.cjs 需 Preflight 版本校验;原生 CLI 无 `--model` 参数，Snow 用任务级 `--model` 或自动规则写入任务独立账号配置并固定模型，见选模调研；完整桌面账号与 standalone CLI 的套餐覆盖不同；SSH 双机未实测;取消时无 JSON 信封(仅 stderr 单行 cancelled) |
+| ZCode 内置 CLI | 桌面 App 已安装(bundle 内 CLI,实测 0.17.1、0.18.0 与 0.18.4)+ `~/.zcode` 登录态;显式 `--mode yolo`;`--json` 信封,完成判定走 Snow Validate | 官方无独立 CLI 安装,App 升级替换 zcode.cjs 后供应商目录按 Desktop 版本重新解析,探测只展示 CLI 版本号;原生 CLI 无 `--model` 参数，Snow 用任务级 `--model` 或自动规则写入任务独立账号配置并固定模型，见选模调研；完整桌面账号与 standalone CLI 的套餐覆盖不同；SSH 双机未实测;取消时无 JSON 信封(仅 stderr 单行 cancelled) |
 | Grok Build | `grok login`、`XAI_API_KEY`、旧版 `CURSOR_API_KEY` 或 CLI 报告正在使用 API key；Grok 使用 `--always-approve` 全放行 | 通用名 `agent` 需指纹校验；新会话拒绝附加目录时去掉参数重试，续接使用会话原有目录 |
 
 ## 未验证项(共同)
@@ -57,7 +57,7 @@ ZCode 供应商目录、实时权益、任务选模与续接限制见 [供应商
 
 ## Snow 接入现状
 
-Codex / OpenCode / Claude Code / Antigravity / ZCode / Grok Build 的工作流与恢复规则见 [委派架构](../design.md)。`delegate targets` 返回各已交付名字及执行设备的可用状态。
+Codex / OpenCode / Claude Code / Antigravity / ZCode / Grok Build 的工作流与恢复规则见 [委派架构](../design.md)。`delegate targets` 返回各已交付名字及执行设备的可用状态：登录态与凭据是可用性门槛，版本号只作信息展示，Snow 不维护已验证版本清单，参数面按 CLI 自身暴露的能力选择。
 
 Agent 通过 `task report` 上报 implemented/committed，Snow 再核验验证结果、Git 状态及写入停止；正常轮次结束但漏报时有限续接原会话补报。各报告的产品级 success/退出码、原生目标循环均不能代替这一契约。
 

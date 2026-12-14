@@ -2,7 +2,7 @@
 
 - 研究对象:OpenCode CLI(opencode.ai,sst/opencode)
 - 任务书:[proposals/agent-delegation-research/opencode.md](../../proposals/agent-delegation-research/opencode.md)
-- 调研日期:2026-11-15
+- 调研日期:2026-11-15(1.18.x);2026-12-14 在 2.5.1 上复测(E10),与 Snow 现行实现相关的结论以 E10 为准
 - 报告人:外部 Agent 委派能力调研员(Snow Agent 委派)
 - 证据等级标注:【官方文档】=官方文档/官方 CLI help;【实测通过】=本调研真实执行并记录;【社区方案】=社区经验,未实测;【个人推断】=由已有证据推演;【未验证+障碍】=未能执行,写明原因。
 
@@ -10,7 +10,7 @@
 
 ## 1. 一句话接入结论
 
-**条件支持(置信度:高,核心路径全部实测)**:OpenCode 1.18.x 的 `opencode run`(CLI 模式)与 `opencode serve` + HTTP API(服务模式)都可在无人值守下真实启动 Agent、拿到 sessionID、事件流与结果文本,取消、断线恢复、SSH 非交互均已实测通过;阻碍在于三点必须由 Snow 侧条件化处理——(1) CLI 退出码只代表"对话轮完成"不代表任务成功,完成判定必须由 Snow 产物校验(测试/git);(2) 无 `-m` 时默认模型自动选择且无凭据时会匿名兜底免费模型,必须显式传模型;(3) `permission: ask` 在非交互下自动拒绝工具调用(不挂起、不提示),无人值守必须预配 allow 白名单或 `--auto`,且 `opencode serve` 默认无认证需设 `OPENCODE_SERVER_PASSWORD`。满足以上条件后可升级为正式无人值守执行端。
+**条件支持(置信度:高,核心路径全部实测)**:OpenCode 1.18.x 的 `opencode run`(CLI 模式)与 `opencode serve` + HTTP API(服务模式)都可在无人值守下真实启动 Agent、拿到 sessionID、事件流与结果文本,取消、断线恢复、SSH 非交互均已实测通过;2.5.1 上启动参数、NDJSON 事件流与 `-s` 续接不变(E10)。阻碍在于三点必须由 Snow 侧条件化处理——(1) CLI 退出码只代表"对话轮完成"不代表任务成功,完成判定必须由 Snow 产物校验(测试/git);(2) 无 `-m` 时默认模型自动选择且无凭据时会匿名兜底免费模型,必须显式传模型;(3) `permission: ask` 在非交互下自动拒绝工具调用(不挂起、不提示),无人值守必须预配 allow 白名单或 `--auto`,且 `opencode serve` 默认无认证需设 `OPENCODE_SERVER_PASSWORD`。满足以上条件后可升级为正式无人值守执行端。
 
 ---
 
@@ -201,9 +201,21 @@ stderr(黄色警告):permission requested: bash (echo PERM_PROBE_OK > perm.txt, 
 ### E9 其他观测(免费)
 
 - `opencode stats`:输出会话数/消息数/总成本/平均 token 等汇总(本机 265 sessions / $2.64 累计),可作额度感知的粗粒度信号。【实测通过】
-- `opencode models`、`opencode session list/delete`、`opencode export/import`、`opencode debug config/paths` 全部离线可用,不依赖 Daemon。【实测通过】
+- `opencode models`、`opencode session list/delete`、`opencode export/import`、`opencode debug config/paths` 在 1.18.x 全部离线可用,不依赖 Daemon。【实测通过】2.x 起这些命令都是后台 service 的客户端(见 E10)。
 - `/goal` 目标循环能力核查(二进制与 CLI help):内置斜杠命令仅含 `/help`、`/review`、`/rename`、`/permission`、`/question`、`/fmt` 等,**无内置 `/goal` 命令**,也无类似 `agy` / `claude` 的会话级 Stop Hook 循环防停机制。虽可通过 `.opencode/command/goal.md` 自定义命令配合 `opencode run --command goal` 使用,但本质仅为静态 Prompt 模板展开,无法在进程层阻止模型提前结束 turn;长任务目标闭环需由 Snow 外层通过 Validate + `-s <sessionID>` / `prompt_async` 续接驱动。【实测通过(二进制核查)】
-- 版本漂移提示:官方文档(opencode.ai/docs)已在描述 **V2 形态**(共享后台 server、`opencode service` 命令、`opencode mini`、权限字段改名),与实测的 1.18.x CLI(`run`/`serve`/`session`)存在差异;升级到 V2 后需重验本报告结论。【官方文档+实测对照】
+- 版本漂移提示:官方文档(opencode.ai/docs)已在描述 **V2 形态**(共享后台 server、`opencode service` 命令、`opencode mini`、权限字段改名),与实测的 1.18.x CLI(`run`/`serve`/`session`)存在差异;2.5.1 的实测差异见 E10。【官方文档+实测对照】
+
+### E10 2.5.1 复测(2026-12-14,本机 macOS arm64)
+
+- 进程形态:CLI 命令都是后台 service(`opencode serve --service`,ppid 为 1,首个需要它的命令自动拉起)的客户端,`run` 不再内嵌 server;`auth list`、`models`、`debug config`、`api` 都依赖它。【实测通过】
+- 冷启动:空配置环境下首条命令 24–40 秒返回,第二条约 71 秒,第三条约 5 秒,之后约 0.1 秒;`--version`、`run --help` 不依赖 service。service 端口被占用时所有命令报 "Managed service port … is already in use"。【实测通过】
+- `--standalone`:首事件约 35 秒才出现,SIGTERM 后约 10 秒才退出,不适合逐轮启动。【实测通过】
+- 启动与续接:`opencode run --format json --auto`(提示词走 stdin)与 `run -s <sessionID>` 不变,NDJSON 每行仍带 `sessionID`,`step_start` / `text` / `step_finish` 事件形态同前。【实测通过】
+- 命令面变化:`models` 不再接受 `--verbose`(打印 help 并退出 1),输出仍为每行一个 `provider/model`;`run` 不再接受 `--variant`,思考强度改为 `-m provider/model#variant`;顶层 `export` 命令移到 `session export`;新增 `opencode api <operation>`(`model.list`、`model.default`、`session.interrupt` 等,OpenAPI 在 `/openapi.json`、路径前缀 `/api`)。`debug config` 改为输出配置来源列表。【实测通过】
+- 取消:对 `run` 进程组发 SIGTERM,客户端向 service 发出中断并退出(退出码 143),会话 `outcome=interrupted`、工具子进程被回收;直接 SIGKILL 客户端时会话继续在 service 中执行到结束(实测 `sleep 40` 跑完后 `outcome=succeeded`);`opencode api session.interrupt --param sessionID=<id>` 返回 `{"interrupted":true}` 并终止该会话,对已结束的会话返回 `false`。对仍在运行的会话执行 `run -s`,新提示等当前轮次结束后才执行(实测阻塞约等于剩余时长),不并发。【实测通过】
+- 登录态:`auth list` 改为集成表(每行以 `stored` 结尾),无凭据时输出 `No authenticated integrations` 且 `models` 只剩 `opencode/*-free` 匿名免费模型——无凭据探测阻断的理由不变。【实测通过】
+- 目录与选模:`api model.list` 与 `models` 的 id 集合一致,`variants` 为数组;条目同时带 `settings.apiKey` 等供应商凭据。`#high` 生效由 `session export` 的 `info.model.variant` 证实,未知档位返回 `provider.no-route` 并退出 1。详见 [供应商与模型:OpenCode](../agent-provider-models/opencode.md)。【实测通过】
+- 跨网络(非同一局域网)与 SSH 双机在 2.x 上未复测。
 
 **模型调用预算使用**:本机 5 次(L1 标准任务、L2 续接、空 XDG "say OK"、E5 慢任务、E8 权限探测),远端 3 次(R1/R2/R3),均在限额内。
 
@@ -262,8 +274,8 @@ curl -s -u opencode:change-me -X POST http://127.0.0.1:4096/session/$SID/abort  
 
 ```text
 检查项                          命令/API                              判定
-binary 存在+版本               opencode --version                    >=1.18.x(1.18.23/1.18.31 实测基线)
-登录态                         opencode auth list(非泄密)            credentials 非空;否则阻塞(无凭据会匿名兜底,不算失败但模型不可控)
+binary 存在+版本               opencode --version                    版本只作信息展示,不设基线(1.18.x 与 2.5.1 均实测);命令无法执行才算安装损坏
+登录态                         opencode auth list(非泄密)            credentials 非空;否则阻塞(无凭据会匿名兜底,不算失败但模型不可控);2.x 读不到结果时报 service 未就绪
 模型可用性                     opencode models | grep <model>        目标 model 必须在列
 权限基线                       Snow 启动显式 `--auto`               ask 由 `--auto` 自动批准;探测不再因 ask 配置阻断(deny 仍生效)
 serve 健康(可选)             GET /global/health(带 basic auth)    server 模式可用性
@@ -272,7 +284,7 @@ serve 健康(可选)             GET /global/health(带 basic auth)    server �
 
 ### startTask(input, cwd, sessionPolicy) → TaskHandle
 
-- CLI 模式:`cd <cwd> && <stdin:prompt> opencode run [--auto] [-s <sessionID>|-c] [-m <provider/model>] [--agent build] --format json [--title <task 标题>]`,后台启动,记录 PID。Snow 现行启动**必须**带 `--auto`,与人用全权限一致,不依赖配置白名单。
+- CLI 模式:`cd <cwd> && <stdin:prompt> opencode run [--auto] [-s <sessionID>|-c] [-m <provider/model>] [--agent build] --format json [--title <task 标题>]`,后台启动,记录 PID。Snow 现行启动**必须**带 `--auto`,与人用全权限一致,不依赖配置白名单。带思考强度时 2.x 写作 `-m provider/model#variant`,2.x 之前写作 `-m provider/model --variant <key>`,按 `run --help` 是否列出 `--variant` 选择。
   - `sessionPolicy.isolation=new` → 不带 `-s/-c`;`resume` → `-s`;`fork` → `-s … --fork`【--fork 未实测】。
   - sessionID 从首个事件行提取(每行都带)。
 - Server 模式:`POST /session`(或复用 sessionID)→ `POST /session/{id}/prompt_async`(204);Handle = {serverBase, sessionID, auth}。执行所有权在 server,提交方退出不影响。
@@ -286,13 +298,13 @@ serve 健康(可选)             GET /global/health(带 basic auth)    server �
 ### getResult(handle) → {text, files, diff, sessionID}
 
 - 最终答复文本:CLI json 流最后一个 `text` part;或 `GET /session/{id}/message` 最后 assistant text part。
-- 结构化产物:`GET /session/{id}/diff`、`GET /vcs/status`、`GET /vcs/diff`【端点存在,未实测】;`opencode export <sessionID>` 全量 JSON(含全部 tool input/output)。
+- 结构化产物:`GET /session/{id}/diff`、`GET /vcs/status`、`GET /vcs/diff`【端点存在,未实测】;`opencode session export <sessionID>` 全量 JSON(含全部 tool input/output;2.x 之前为 `opencode export <sessionID>`)。
 - **files/diff 以 Snow 自己执行 `git -C <cwd> status/diff` 与测试为准**——这是唯一可信的任务成功判据。
 
 ### cancelTask(handle)
 
-- Server 模式:`POST /session/{id}/abort`(实测:立即停止模型与 shell 写入,文件停止增长)。备选 `POST /session/{id}/interrupt`。
-- CLI 模式:kill `opencode run` 进程(单进程内嵌 server,进程死=执行死)【个人推断,基于 E1 进程形态;E5 只实测了 attach 路径】。注意:**绝不能用"杀 run --attach 客户端"当取消**——客户端死任务照跑(E5 实测)。
+- Server 模式:`POST /session/{id}/abort`(实测:立即停止模型与 shell 写入,文件停止增长)。备选 `POST /session/{id}/interrupt`;2.x 为 `opencode api session.interrupt --param sessionID=<id>`。
+- CLI 模式:对 `opencode run` 进程组发 SIGTERM。1.x 的 run 单进程内嵌 server,进程死即执行结束;2.x 的 run 是后台 service 的客户端,SIGTERM 经客户端转为会话中断(会话 `outcome=interrupted`),客户端被直接 SIGKILL 时会话继续执行,因此 Snow 停止任务、进程组消失后再调用一次 `session.interrupt` 兜底(E10);仍在调度中的任务(running / queued)即使没有进程组可发信号也调用,已暂停或阻塞且没有进程组在跑的任务不调用,以免中断被人工接管的会话。注意:**绝不能用"杀 run --attach 客户端"当取消**——客户端死任务照跑(E5 实测)。
 
 ### recoverTask(handle)
 
@@ -312,7 +324,7 @@ serve 健康(可选)             GET /global/health(带 basic auth)    server �
 
 ### 进程所有权
 
-- CLI 模式:执行体 = `opencode run` 进程本身;Snow Daemon 持有其 PID,进程退出即轮结束。
+- CLI 模式:Snow Daemon 持有 `opencode run` 进程组的 PGID,进程退出即轮结束。1.x 的执行体就是该进程;2.x 的执行体是后台 service,Snow 停掉在跑的轮次后由 `session.interrupt` 确认原生会话不再运行。
 - Server 模式:执行体 = 常驻 serve 进程;任务挂在其下,与提交方(SSH 会话/备用机/Daemon 重启)解耦。**推荐 Server 模式承载无人值守长任务**,serve 由 Snow Daemon 以 `OPENCODE_SERVER_PASSWORD` 托管启停。
 
 ---
@@ -338,7 +350,7 @@ serve 健康(可选)             GET /global/health(带 basic auth)    server �
 | 6 | abort/kill 后深层子进程残留未系统验证(单层 bash 已实测终止) | 部分 | 取消后复查进程表与文件句柄;必要时 `pkill -g` 进程组 |
 | 7 | 登录过期/订阅额度耗尽的行为未实测 | 未验证+障碍(预算与凭据限制) | preflight 用一次极小 prompt 探活(消耗极小);失败按 UnknownError 处理 |
 | 8 | 同项目并发 session 同时写工作区可能互踩 | 未验证(未测并发) | Snow 项目队列本身串行;adapter 限制同 cwd 并发=1 |
-| 9 | 版本漂移:官方文档已转 V2(共享 server/`service`/权限字段改名),升级可能破坏 adapter | 官方文档+实测对照 | adapter 锁定 `opencode --version` 基线;升级前跑本报告 Demo 作回归 |
+| 9 | 版本漂移:2.x 已改变命令面(后台 service、移除 `models --verbose` 与 `--variant`、`export` 移入 `session`),后续升级可能继续改变 | 官方文档+实测(E10) | adapter 不锁定版本基线:启动参数按 `run --help` 选能力,目录按 `api` 是否可用回退,探测只展示版本号;升级后跑本报告 Demo 作回归 |
 | 10 | MCP/插件(user config 含 MiniMax MCP)拖慢每次启动、增加故障面 | 观测(config) | Snow 专用运行配置目录(`XDG_CONFIG_HOME` 指向精简 config)或 `--pure`【--pure 效果未实测】 |
 | 11 | 超长 prompt/大方案文件的输入上限未验证 | 未验证+障碍 | 方案文件走 `-f` 附件或落盘后 prompt 引用路径;先以 ~KB 级验证 |
 | 12 | `--attach`+`--dir` 跨 server 场景未实测 | 未验证+障碍(预算) | v1 adapter 不依赖 attach;Server 模式直连 serve API |
@@ -348,7 +360,7 @@ serve 健康(可选)             GET /global/health(带 basic auth)    server �
 ## 8. 最终建议
 
 - **纳入 `delegate targets` 可用列表:是,标记为"条件支持"**。启用条件(全部可自动 preflight):
-  1. `opencode --version` ≥ 1.18.x 且 `opencode auth list` 非空;
+  1. `opencode --version` 可执行且 `opencode auth list` 非空(不比较版本号);
   2. startTask 显式 `-m <provider/model>` 且该模型在 `opencode models` 中;
   3. 目标项目权限配置为 allow/白名单(或显式 `--auto`),绝不在含 ask 且无审批通道时提交;
   4. Server 模式必须设 `OPENCODE_SERVER_PASSWORD`,API 只经 SSH 隧道暴露。

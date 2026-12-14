@@ -12,7 +12,15 @@ from pathlib import Path
 import pytest
 
 from snow_agent.cli.app import run_cli
-from snow_agent.core import delegation, task_archive, task_contract, task_git, task_transport
+from snow_agent.core import (
+    agent_adapters,
+    delegation,
+    task_archive,
+    task_contract,
+    task_git,
+    task_stop,
+    task_transport,
+)
 from snow_agent.core.agent_adapters import probe_target
 from snow_agent.core.errors import SnowError
 from snow_agent.core.task_store import TaskStore
@@ -743,6 +751,165 @@ def test_targets_probe_unknown_agent() -> None:
     result = probe_target("not-a-real-agent")
     assert not result.available
     assert "no adapter" in (result.unavailable_reason or "")
+
+
+def _api_calls(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def test_opencode_stop_interrupts_the_native_session_once_the_group_is_gone(
+    fake_opencode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2.x keeps the turn in a background service; a dead group is no proof it stopped.
+
+    The ``run`` client forwards SIGTERM as an interrupt, but one killed without
+    handling the signal leaves the turn running, so the stop interrupts the
+    session again after the process group is gone.
+    """
+    from snow_agent.adapters import opencode
+
+    log = tmp_path / "api-log.jsonl"
+    monkeypatch.setenv("SNOW_FAKE_OPENCODE_API_LOG", str(log))
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        process = opencode.OpenCodeProcess(
+            child, argv_label="sleep", stop_sequence=opencode.STOP_SEQUENCE
+        )
+        process.session_id = "ses_fake-orphaned"
+        process.stop()
+        assert process.poll() is not None
+    finally:
+        if child.poll() is None:  # never leak the group when the stop failed
+            child.kill()
+            child.wait()
+    assert _api_calls(log) == [
+        {"operation": "session.interrupt", "sessionID": "ses_fake-orphaned"}
+    ]
+
+
+def test_settle_session_needs_a_session_and_an_out_of_process_target(
+    fake_opencode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = tmp_path / "api-log.jsonl"
+    monkeypatch.setenv("SNOW_FAKE_OPENCODE_API_LOG", str(log))
+    agent_adapters.settle_session("opencode", None)
+    agent_adapters.settle_session("codex", "sess-1")  # owns its turn in the group
+    agent_adapters.settle_session("not-registered", "ses_1")
+    assert _api_calls(log) == []
+
+
+def _task_with_session(snow_config: Path, tmp_path: Path) -> tuple[TaskStore, dict]:
+    store = TaskStore()
+    store.init()
+    repo = make_repo(tmp_path / "repo")
+    task = delegation.submit_task(
+        cwd=str(repo),
+        agent="opencode",
+        input_text="plan",
+        idempotency_key="unit-settle",
+        store=store,
+    )
+    store.update_task(task["task_id"], session_id="ses_fake-taken-over")
+    return store, task
+
+
+@pytest.mark.parametrize("state", ["paused", "blocked"])
+def test_stop_task_agents_leaves_a_released_tasks_session_alone(
+    snow_config: Path,
+    fake_opencode_bin: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    state: str,
+) -> None:
+    """Nothing is running: the session may have been taken over interactively."""
+    log = tmp_path / "api-log.jsonl"
+    monkeypatch.setenv("SNOW_FAKE_OPENCODE_API_LOG", str(log))
+    store, task = _task_with_session(snow_config, tmp_path)
+    if state == "paused":
+        store.set_paused(task["task_id"], "paused_by_user", {"stage": task["stage"]})
+    else:
+        store.set_blocked(task["task_id"], "worktree_not_clean", {})
+    task_stop.stop_task_agents(store, store.get_task(task["task_id"]))
+    assert _api_calls(log) == []
+
+
+@pytest.mark.parametrize("state", ["running", "queued"])
+def test_stop_task_agents_settles_a_task_snow_still_schedules(
+    snow_config: Path,
+    fake_opencode_bin: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    state: str,
+) -> None:
+    """A hard-killed client leaves no group to signal; its turn may still run."""
+    log = tmp_path / "api-log.jsonl"
+    monkeypatch.setenv("SNOW_FAKE_OPENCODE_API_LOG", str(log))
+    store, task = _task_with_session(snow_config, tmp_path)
+    store.update_task(task["task_id"], state=state)
+    task_stop.stop_task_agents(store, store.get_task(task["task_id"]))
+    assert _api_calls(log) == [
+        {"operation": "session.interrupt", "sessionID": "ses_fake-taken-over"}
+    ]
+
+
+def test_stop_task_agents_settles_when_the_worker_asks(
+    snow_config: Path, fake_opencode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A live worker has just stopped the round it owned, even if no group is left."""
+    log = tmp_path / "api-log.jsonl"
+    monkeypatch.setenv("SNOW_FAKE_OPENCODE_API_LOG", str(log))
+    store, task = _task_with_session(snow_config, tmp_path)
+    store.set_paused(task["task_id"], "paused_by_user", {"stage": task["stage"]})
+    task_stop.stop_task_agents(store, store.get_task(task["task_id"]), settle=True)
+    assert _api_calls(log) == [
+        {"operation": "session.interrupt", "sessionID": "ses_fake-taken-over"}
+    ]
+
+
+def test_stop_task_agents_settles_after_signalling_a_live_group(
+    snow_config: Path, fake_opencode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A client killed by the signal ladder can leave its turn in the service."""
+    from snow_agent.core.util import process_start_time
+
+    log = tmp_path / "api-log.jsonl"
+    monkeypatch.setenv("SNOW_FAKE_OPENCODE_API_LOG", str(log))
+    store, task = _task_with_session(snow_config, tmp_path)
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        attempt = store.create_attempt(task["task_id"], "implement", "round")
+        store.update_attempt(
+            attempt["attempt_id"],
+            agent_pid=child.pid,
+            agent_started_at=process_start_time(child.pid),
+        )
+        task_stop.stop_task_agents(store, store.get_task(task["task_id"]))
+        assert child.poll() is not None
+    finally:
+        if child.poll() is None:  # never leak the group when the stop failed
+            child.kill()
+            child.wait()
+    assert _api_calls(log) == [
+        {"operation": "session.interrupt", "sessionID": "ses_fake-taken-over"}
+    ]
+
+
+def test_native_viewer_names_the_targets_own_session_command() -> None:
+    command, hint = agent_adapters.native_viewer("opencode", "ses_1")
+    assert command == "opencode session export ses_1"
+    assert "opencode export <session-id>" in hint  # the form releases before 2.x take
 
 
 # ---- transport RPC --------------------------------------------------------------------
