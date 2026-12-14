@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 from pathlib import Path
 from threading import Event
@@ -69,6 +70,33 @@ def test_discovery_and_cache(home, monkeypatch):
         assert load() == [worktree, root]
         assert another in load_projects(another, refresh=False, cancelled=Event())[0]
     assert load(True) == [another, worktree, root, root / "renamed"]
+
+
+def test_hidden_projects_are_pruned_from_cache_and_skipped_on_refresh(home, monkeypatch):
+    visible = _repo(home / "work/demo.app")
+    hidden = [
+        _repo(home / ".nvm"),
+        _repo(home / ".grok/marketplace-cache/demo.app"),
+        _repo(visible / ".worktrees/branch"),
+    ]
+    cache = home / "config/projects.json"
+    cache.parent.mkdir()
+    cache.write_text(json.dumps([str(path) for path in [visible, *hidden]]))
+
+    def load(workspace, refresh=False):
+        return load_projects(workspace, refresh=refresh, cancelled=Event())[0]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(agent_projects, "scan_projects", lambda *_: pytest.fail("unexpected scan"))
+        assert load(home) == [visible]
+        assert json.loads(cache.read_text()) == [str(visible)]
+    assert load(home, refresh=True) == [visible]
+    assert load(hidden[-1], refresh=True) == [hidden[-1], visible]
+    assert json.loads(cache.read_text()) == [str(visible)]
+    assert load(home) == [visible]
+
+    cache.write_text(json.dumps([str(hidden[0])]))
+    assert load(home) == [visible]
 
 
 async def _open(app, pilot):
