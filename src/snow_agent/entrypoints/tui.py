@@ -127,7 +127,8 @@ def launch(
             return 1
 
         def session_factory(
-            entry: Any, tools: Any, thinking: Any = None, initial_history: Any = ()
+            entry: Any, tools: Any, thinking: Any = None, initial_history: Any = (),
+            session_id: str | None = None,
         ) -> Any:
             # A fresh primer on every (re)build: restored sessions pick up
             # the workspace's current skills, and no primer is ever persisted.
@@ -137,6 +138,7 @@ def launch(
                 thinking,
                 primer=tools.primer(),
                 initial_history=initial_history,
+                session_id=session_id,
             )
 
         from .agent_tui.chat_app import AgentTuiApp

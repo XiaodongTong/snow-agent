@@ -645,10 +645,17 @@ class SessionPersistenceController:
 
     # ---- session switches ------------------------------------------------------------
 
-    def switch_to_new(self) -> None:
-        """Drop to a fresh unsaved session; the old one stays on disk."""
+    def switch_to_new(
+        self, *, session_id: str | None = None, workspace: Path | None = None
+    ) -> None:
+        """Bind a fresh unsaved session after its tools and loop are ready."""
+        next_id = validate_session_id(session_id) if session_id is not None else new_session_id()
         self._release_lock()
-        self.session_id = new_session_id()
+        self.session_id = next_id
+        if workspace is not None:
+            self.cwd = str(workspace)
+        self._pending_from_disk = False
+        self.preserve_pending_on_cancel = False
         self.persisted = False
         self.turn_count = 0
         self.checkpoint = None

@@ -45,6 +45,7 @@ from .pickers import (
 )
 from .plan_mode import PlanModeHost
 from .presentation import intensity_label, model_label, model_name, muted
+from .project_picker import ProjectCommand
 from .provider_setup import (
     _default_catalog_loader,
     _default_model_lister,
@@ -312,6 +313,7 @@ class AgentTuiApp(App[None]):
         self._connect_flow = ConnectFlow(self)
         self._search_commands = SearchCommands(self)
         self._session_commands = SessionCommands(self)
+        self._project_command = ProjectCommand(self)
 
     # ---- session and state properties ---------------------------------------
 
@@ -788,6 +790,9 @@ class AgentTuiApp(App[None]):
 
     def _command_search(self, argument: str) -> None:
         self._search_commands.run(argument)
+
+    def _command_project(self, argument: str) -> None:
+        self._project_command.run(argument)
 
     def _command_sessions(self, argument: str) -> None:
         self._session_commands.list_saved(argument)

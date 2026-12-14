@@ -802,7 +802,7 @@ def test_session_switches_are_refused_while_running_or_queued(
             app.submit_message("slow turn")
             await wait_until(lambda: app.turn_running, pilot)
             app.submit_message("queued one")  # waits behind the running turn
-            for command in ("/resume", "/new", "/clear"):
+            for command in ("/resume", "/new", "/clear", "/project"):
                 before_sid = app._persistence.session_id
                 app._input.text = command
                 await pilot.press("enter")

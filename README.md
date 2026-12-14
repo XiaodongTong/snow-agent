@@ -151,6 +151,8 @@ snow-agent agent run --goal '从 notes/ 生成 summary.md' --check 'test -s summ
 snow-agent agent sessions list                     # 查看、检视与删除已保存的会话（agent sessions show/delete）
 ```
 
+在聊天中输入 `/project`，按名称或路径搜索本地 Git 仓库，按 `enter` 在所选仓库开启新会话。首次扫描后复用缓存，新建或移动仓库后可在选择器中按 `ctrl+r` 刷新。
+
 每轮完整结束的对话会持久化到配置目录独立的 `agent_sessions.sqlite3`（与委派任务存储完全隔离）；`agent chat` / `agent run` 均可用 `--continue` 或 `--session <id>` 恢复上下文继续对话，TUI 内用 `/resume` 浏览和恢复当前工作区历史，左右翻页、上下选行；另有 `/sessions`、`/new`、`/clear` 管理会话。
 
 ---

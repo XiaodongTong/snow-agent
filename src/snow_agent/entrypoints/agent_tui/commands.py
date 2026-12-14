@@ -48,6 +48,12 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
         "description": "inspect or stop background commands",
     },
     {
+        "name": "/project",
+        "action": "_command_project",
+        "usage": "/project",
+        "description": "switch Git workspaces in a new chat · ctrl+r refresh",
+    },
+    {
         "name": "/sessions",
         "action": "_command_sessions",
         "usage": "/sessions [all]",
