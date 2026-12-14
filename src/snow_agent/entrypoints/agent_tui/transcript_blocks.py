@@ -69,6 +69,11 @@ class _BlockEmitter:
         # where ``phase`` is ``"start"`` or ``"finish"`` so the live page shows
         # in-progress rows at their exact position and converges them in place.
         self.on_tool_event: Callable[[str, str, str, str], None] | None = None
+        # Grouped model-tool activity hook: carries tool metadata so the live
+        # page can aggregate thinking and tool calls under one top-level header.
+        self.on_tool_activity: Callable[[str, str, str, str, dict[str, Any]], None] | None = None
+        # Called at boundaries that close an open activity group (turn end, etc.).
+        self.on_activity_settle: Callable[[], None] | None = None
         # A pending user message has a live prefix and a regular scrollback form.
         self.on_steer_row: Callable[[str, str], None] | None = None
         self.on_steer_settled: Callable[[], None] | None = None
@@ -142,6 +147,10 @@ class _BlockEmitter:
             ],
         )
 
+    def _settle_activity(self) -> None:
+        if self.on_activity_settle is not None:
+            self.on_activity_settle()
+
     def _emit_tool_pair(
         self,
         *,
@@ -151,6 +160,7 @@ class _BlockEmitter:
         opened_rows: list[tuple[str | Text, str]],
         live: bool,
         lead_blank: bool,
+        meta: dict[str, Any] | None = None,
     ) -> None:
         """Emit one compact/expanded pair to the live page or scrollback."""
         effective_lead = (
@@ -165,7 +175,9 @@ class _BlockEmitter:
         if not live:
             self._mark_written(closed)
             self._last_kind = kind
-        if self.on_tool_event is not None:
+        if meta is not None and self.on_tool_activity is not None:
+            self.on_tool_activity("finish", call_id, closed, opened, meta)
+        elif self.on_tool_event is not None:
             self.on_tool_event("finish", call_id, closed, opened)
         elif self.on_tool_row is not None:
             self.on_tool_row(closed, opened)

@@ -99,10 +99,11 @@ def render_inline_update(
             was_trimmed = True
         plain_lines.append(trimmed.text)
         rendered = trimmed.render(console)
-        # Always erase the remainder of the row. A full-width rule otherwise
-        # sits in the last column and the next resize reflows it into the prompt.
+        # Clear the row from column 0 before writing its new content: tmux keeps
+        # a row's prior cellsize when EL runs past column 0, causing shorter
+        # rewritten rows to wrap phantom blank lines on a later narrowing.
         if was_trimmed or trimmed.cell_length < columns:
-            append(f"{rendered}\x1b[0m\x1b[K" if rendered else "\x1b[0m\x1b[K")
+            append(f"\x1b[0m\x1b[K{rendered}\x1b[0m" if rendered else "\x1b[0m\x1b[K")
         else:
             append(rendered)
         if not last:

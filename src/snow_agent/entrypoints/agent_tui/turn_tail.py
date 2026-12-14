@@ -28,6 +28,7 @@ from rich.text import Text
 from textual.widget import Widget
 from textual.widgets import Static
 
+from .activity_group import ActivityGroup
 from .markdown_render import wrap_styled_cells
 from .thinking_row import ThinkingRow
 
@@ -118,7 +119,7 @@ class TurnTranscript:
     """Rendered text and any rows of this turn that still live on the page."""
 
     def __init__(self, width: Callable[[], int]) -> None:
-        self.chunks: list[str | _Text | ThinkingRow] = []
+        self.chunks: list[str | _Text | ThinkingRow | ActivityGroup] = []
         self.save: Callable[[str], None] | None = None
         self._width = width
 
@@ -152,8 +153,9 @@ class TurnTail(Static):
         # changed, so the host can keep the terminal cursor on the input row.
         self._after_change = after_change
         self._writer: Any = None
-        # Blocks still on the page, in order; the open thinking row is one of them.
+        # Blocks still on the page, in order; the open activity group is one of them.
         self._blocks: list[Any] = []
+        self._active_group: ActivityGroup | None = None
         self._open: ThinkingRow | None = None
         self._lines = 0
         self._width_used = 0
@@ -164,7 +166,7 @@ class TurnTail(Static):
         self._defer_overflow = False
         self._deferred_overflow: list[Any] = []
         self._capture: TurnTranscript | None = None
-        self._captured_rows: dict[_Text | ThinkingRow, tuple[TurnTranscript, int]] = {}
+        self._captured_rows: dict[_Text | ThinkingRow | ActivityGroup, tuple[TurnTranscript, int]] = {}
         self.display = False
 
     def attach(self, writer: Any) -> None:
@@ -186,7 +188,7 @@ class TurnTail(Static):
             capture.save(capture.render())
         return capture
 
-    def _record(self, chunk: str | _Text | ThinkingRow) -> None:
+    def _record(self, chunk: str | _Text | ThinkingRow | ActivityGroup) -> None:
         capture = self._capture
         if capture is None:
             return
@@ -194,25 +196,45 @@ class TurnTail(Static):
             self._captured_rows[chunk] = (capture, len(capture.chunks))
         capture.chunks.append(chunk)
 
-    def _settle(self, block: _Text | ThinkingRow, text: str) -> None:
+    def _settle(self, block: _Text | ThinkingRow | ActivityGroup, text: str) -> None:
         captured = self._captured_rows.pop(block, None)
         if captured is not None:
             capture, index = captured
             capture.chunks[index] = text
 
+    def _settle_activity(self, *, redraw: bool = False) -> None:
+        group, self._active_group = self._active_group, None
+        self._open = None
+        if group is None:
+            return
+        was_settled = group.settled
+        group.settle()
+        if redraw and not was_settled and self._holding():
+            self._changed()
+
+    def settle_activity(self) -> None:
+        """Close the active thinking/tool group at a turn boundary."""
+        self._settle_activity(redraw=True)
+
     def emit(self, chunk: str) -> None:
         """Transcript sink: hold the chunk on the page, or pass it through."""
-        self._record(chunk)
         if not self._holding():
+            self._settle_activity(redraw=False)
+            self._record(chunk)
             self._printer(chunk)
             return
         if chunk.strip():
+            self._settle_activity(redraw=False)
+            self._record(chunk)
             self._keep(_Text(chunk if chunk.endswith("\n") else chunk + "\n"))
+        else:
+            self._record(chunk)
 
     def show_steer(self, message: str, waiting: str) -> None:
         if not self._holding():
             self.emit(message)
             return
+        self._settle_activity(redraw=False)
         row = _Text(message, waiting=waiting)
         self._record(row)
         self._keep(row)
@@ -233,6 +255,11 @@ class TurnTail(Static):
             return False
         if kind == "close":
             row, self._open = self._open, None
+            if self._active_group is not None:
+                opened_body = self._active_group.close_thinking()
+                if self._holding():
+                    self._changed()
+                return opened_body
             if row is None:
                 return False
             row.reel.settle()
@@ -251,16 +278,45 @@ class TurnTail(Static):
         """One tool row in both shapes: print the one the switch asks for, or keep it."""
         self.handle_tool_event("finish", "", closed, opened)
 
-    def handle_tool_event(
-        self, phase: str, call_id: str, closed: str, opened: str
+    def handle_tool_activity(
+        self, phase: str, call_id: str, closed: str, opened: str, meta: dict[str, Any]
     ) -> None:
-        """Start or settle a tool / verification row in place on the live page."""
+        """Group model tool calls with adjacent thinking under one live header."""
         if not self._holding():
             if phase != "start":
                 chunk = opened if self._detail() else closed
                 self._record(chunk)
                 self._printer(chunk)
             return
+        if phase == "start":
+            group = self._ensure_active_group(lead_blank=closed.startswith("\n"))
+            self._open = None
+            group.start_tool(call_id, closed, opened, meta)
+            self._changed()
+            return
+        target: ActivityGroup | None = None
+        if call_id:
+            for block in reversed(self._blocks):
+                if isinstance(block, ActivityGroup) and block.owns_call(call_id):
+                    target = block
+                    break
+        if target is None:
+            target = self._ensure_active_group(lead_blank=closed.startswith("\n"))
+        self._open = None
+        target.finish_tool(call_id, closed, opened, meta)
+        self._changed()
+
+    def handle_tool_event(
+        self, phase: str, call_id: str, closed: str, opened: str
+    ) -> None:
+        """Start or settle a standalone tool / verification row in place on the live page."""
+        if not self._holding():
+            if phase != "start":
+                chunk = opened if self._detail() else closed
+                self._record(chunk)
+                self._printer(chunk)
+            return
+        self._settle_activity(redraw=False)
         if phase == "start":
             row = _Text(closed, opened, call_id=call_id or None)
             row.expanded = self._detail()
@@ -351,7 +407,10 @@ class TurnTail(Static):
             empty = bool(omit(omit_lines)) if callable(omit) else False
             if empty:
                 self._blocks.pop(0)
-        if self._open is not None and self._open not in self._blocks:
+        if self._active_group is not None and self._active_group not in self._blocks:
+            self._active_group = None
+            self._open = None
+        elif self._open is not None and self._active_group is None and self._open not in self._blocks:
             self._open = None
 
     def publish_deferred_overflow(self) -> None:
@@ -383,7 +442,10 @@ class TurnTail(Static):
             block = self._blocks.pop(0)
             moved.append(block)
             lines -= len(block.lines(target_width))
-        if self._open is not None and self._open not in self._blocks:
+        if self._active_group is not None and self._active_group not in self._blocks:
+            self._active_group = None
+            self._open = None
+        elif self._open is not None and self._active_group is None and self._open not in self._blocks:
             self._open = None
         if moved:
             self._rebuild(width=target_width)
@@ -393,7 +455,9 @@ class TurnTail(Static):
 
     def flush(self) -> None:
         """Print the page into the scrollback, unless the writer already printed it."""
+        self._settle_activity(redraw=False)
         blocks, self._blocks = self._blocks, []
+        self._active_group = None
         self._open = None
         if self._holding():
             self._print(blocks, self._width())
@@ -422,7 +486,10 @@ class TurnTail(Static):
         """Blocks leave the page and their text goes above it in one step."""
         if not blocks:
             return
-        if self._open is not None and self._open not in self._blocks:
+        if self._active_group is not None and self._active_group not in self._blocks:
+            self._active_group = None
+            self._open = None
+        elif self._open is not None and self._active_group is None and self._open not in self._blocks:
             self._open = None
         self._rebuild(width=width)
         self._relayout()
@@ -475,7 +542,7 @@ class TurnTail(Static):
             self.screen._refresh_layout()
 
     def _sync_timer(self) -> None:
-        """Run the clock while the open row has a line replace to play or to wait for."""
+        """Run the clock while the open group has a spinner or line replace running."""
         if self._needs_clock():
             if self._timer is None and self.is_mounted:
                 self._timer = self.set_interval(_TICK_SECONDS, self._tick)
@@ -483,6 +550,12 @@ class TurnTail(Static):
             self._stop_timer()
 
     def _tick(self) -> None:
+        group = self._active_group
+        if group is not None:
+            if group.tick():
+                self._rebuild()
+            self._sync_timer()
+            return
         if self._open is None:  # a tick already queued when the row left
             self._stop_timer()
             return
@@ -496,30 +569,47 @@ class TurnTail(Static):
             self._timer = None
 
     def _needs_clock(self) -> bool:
-        """Whether the open row's line replace needs the clock. A row at rest does not."""
+        """Whether the open group needs the clock (spinner or line replace)."""
+        group = self._active_group
+        if group is not None and group.needs_clock():
+            return True
         row = self._open
         return row is not None and row.reel.busy()
+
+    def _ensure_active_group(self, *, lead_blank: bool) -> ActivityGroup:
+        if self._active_group is None:
+            palette = getattr(self._writer, "_palette", None)
+            group = ActivityGroup(self._detail(), palette=palette)
+            group.lead = lead_blank
+            self._active_group = group
+            if self._holding():
+                self._record(group)
+                self._blocks.append(group)
+        return self._active_group
 
     def _ensure_open(self) -> ThinkingRow:
         # Keep the same row across deltas. Without the page (headless runs)
         # the writer prints each segment itself, so the row only keeps the shape.
         if self._open is None:
-            palette = getattr(self._writer, "_palette", None)
-            self._open = ThinkingRow(self._detail(), palette=palette)
-            if self._holding():
-                writer = self._writer
-                self._open.lead = bool(
-                    writer is not None and writer.thinking_lead_blank()
-                )
-                self._record(self._open)
-                self._blocks.append(self._open)
+            writer = self._writer
+            lead = bool(writer is not None and writer.thinking_lead_blank())
+            group = self._ensure_active_group(lead_blank=lead)
+            self._open = group.ensure_open_thinking()
         return self._open
 
     def _discard_open(self) -> None:
-        row, self._open = self._open, None
-        if row is not None and row in self._blocks:
-            self._blocks.remove(row)
-            self._settle(row, "")
+        self._open = None
+        group = self._active_group
+        if group is None:
+            return
+        empty = group.drop_open_thinking()
+        if empty:
+            self._active_group = None
+            if group in self._blocks:
+                self._blocks.remove(group)
+                self._settle(group, "")
+                self._changed()
+        elif self._holding():
             self._changed()
 
     def _holding(self) -> bool:

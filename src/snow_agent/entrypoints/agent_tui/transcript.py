@@ -159,11 +159,13 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
             )])
         elif isinstance(event, TurnFinished):
             self._close_thinking()
+            self._settle_activity()
             self._show_reply(event.reply, event.files)
         elif isinstance(event, TurnFailed):
             self._close_thinking()
             self._drop_or_flush_answer()
             self._abandon_calls()
+            self._settle_activity()
             self._error_block(event.code, event.message, event.next_steps)
             self._rolled_back_note(len(event.rolled_back_steers), "the failed turn")
             self._files_note(event.files)
@@ -171,6 +173,7 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
             self._close_thinking()
             self._drop_or_flush_answer()
             self._abandon_calls()
+            self._settle_activity()
             for info in event.terminated_background:
                 rows = render_background_cancelled(
                     info, width=self.width, style_for=self._style
@@ -198,6 +201,7 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
         if self.on_steer_settled is not None:
             self.on_steer_settled()
         self._abandon_calls()
+        self._settle_activity()
         self._reset_turn()
 
     def replay_session(

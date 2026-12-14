@@ -82,6 +82,28 @@ class _ToolBlocks(_BlockEmitter):
 
     # ---- tools and turn outcome ------------------------------------------------
 
+    def _activity_meta(
+        self,
+        entry: dict[str, Any],
+        *,
+        ok: bool = True,
+        error_code: str | None = None,
+        duration_ms: int | None = None,
+        cancelled: bool = False,
+    ) -> dict[str, Any] | None:
+        if self.final_only or entry["name"] in INTERACTIVE_TOOLS:
+            return None
+        return {
+            "name": entry["name"],
+            "arguments": entry.get("arguments"),
+            "ok": ok,
+            "error_code": error_code,
+            "envelope": entry.get("envelope"),
+            "display": entry.get("display"),
+            "duration_ms": duration_ms,
+            "cancelled": cancelled,
+        }
+
     def _start_call(self, event: ToolCallStarted) -> None:
         if event.name in INTERACTIVE_TOOLS and self.on_card is not None:
             self.on_card(event.name, event.arguments if isinstance(event.arguments, dict) else {})
@@ -103,7 +125,8 @@ class _ToolBlocks(_BlockEmitter):
             "lead_blank": False,
         }
         self._calls[event.call_id] = entry
-        if not self.final_only and self.visual_thinking and self.on_tool_event is not None:
+        has_live_sink = self.on_tool_activity is not None or self.on_tool_event is not None
+        if not self.final_only and self.visual_thinking and has_live_sink:
             lead_blank = bool(
                 self._emitted and not self._at_blank and self._last_kind != "tool"
             )
@@ -117,7 +140,11 @@ class _ToolBlocks(_BlockEmitter):
                 entry["lead_blank"] = lead_blank
                 self._mark_written(closed)
                 self._last_kind = "tool"
-                self.on_tool_event("start", event.call_id, closed, opened)
+                meta = self._activity_meta(entry)
+                if meta is not None and self.on_tool_activity is not None:
+                    self.on_tool_activity("start", event.call_id, closed, opened, meta)
+                elif self.on_tool_event is not None:
+                    self.on_tool_event("start", event.call_id, closed, opened)
 
     def _steer_block(self, items: Any) -> None:
         """Show an in-progress marker in place of the regular user prefix."""
@@ -180,6 +207,9 @@ class _ToolBlocks(_BlockEmitter):
             opened_rows=opened_rows,
             live=bool(entry.get("live")),
             lead_blank=bool(entry.get("lead_blank")),
+            meta=self._activity_meta(
+                entry, ok=event.ok, error_code=event.error_code, duration_ms=duration_ms
+            ),
         )
 
     def _abandon_calls(self) -> None:
@@ -199,6 +229,9 @@ class _ToolBlocks(_BlockEmitter):
                 opened_rows=rows,
                 live=live,
                 lead_blank=bool(entry.get("lead_blank")),
+                meta=self._activity_meta(
+                    entry, ok=False, error_code="cancelled", duration_ms=None, cancelled=True
+                ),
             )
         self._calls.clear()
 

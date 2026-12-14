@@ -284,6 +284,8 @@ class AgentTuiApp(App[None]):
         self._turn_tail.attach(self._writer)
         self._writer.on_thinking = self._turn_tail.handle_thinking
         self._writer.on_tool_event = self._turn_tail.handle_tool_event
+        self._writer.on_tool_activity = self._turn_tail.handle_tool_activity
+        self._writer.on_activity_settle = self._turn_tail.settle_activity
         self._writer.on_steer_row = self._turn_tail.show_steer
         self._writer.on_steer_settled = self._turn_tail.settle_steers
         self._chat = ChatSession(

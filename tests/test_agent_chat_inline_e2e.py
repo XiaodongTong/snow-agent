@@ -137,13 +137,13 @@ _SYNC_BLOCK_RE = re.compile(rb"\x1b\[\?2026h(.*?)\x1b\[\?2026l", re.S)
 #: differently: ``ctrl+t final-only`` has no middle dot).
 _TOOL_DETAIL_BADGE = "· tool-detail"
 _FINAL_ONLY_BADGE = "· final-only"
-#: The opened thinking row and the opened tool row as the region renders them:
-#: one source line per row (rows are padded to the terminal width).
+#: The opened thinking segment and the opened tool row inside an expanded
+#: ActivityGroup as the region renders them (one source line per row).
 _OPENED_ROW_RE = re.compile(
-    r"▾ thinking *\n *│ thinking line one\. *\n *│ thinking line two\."
+    r"▾ thinking *\n *│ +thinking line one\. *\n *│ +thinking line two\."
 )
 _OPENED_TOOL_RE = re.compile(
-    r"✓ Write answer\.md · created \+1.*\n *│ 1 \+ created by the inline e2e turn"
+    r"✓ Write answer\.md · created \+1.*\n *│ +│ 1 \+ created by the inline e2e turn"
 )
 #: /clear and /new on a terminal that answers no cursor position report (a
 #: bare PTY): the live region is blanked, the whole 40-row screen scrolls
@@ -957,7 +957,7 @@ def test_tmux_resume_occupied_screen_to_short_target_without_resize(tmp_path: Pa
         assert visible.index("❯ Short target B") < visible.index("Short reply B")
         for old_needle in (
             _TURN_MESSAGE,
-            "✓ Write answer.md · created +1",
+            "answer.md (created +1)",
             "Here is the summary.",
             "Extra turn 3 in A",
             "echo: Extra turn 3 in A (done)",
@@ -966,7 +966,7 @@ def test_tmux_resume_occupied_screen_to_short_target_without_resize(tmp_path: Pa
         full = _tmux_capture(history=1000)
         for preserved in (
             f"❯ {_TURN_MESSAGE}",
-            "✓ Write answer.md · created +1",
+            "answer.md (created +1)",
             "Here is the summary.",
             "echo: Extra turn 3 in A (done)",
         ):
@@ -1823,7 +1823,7 @@ def test_inline_resume_clears_occupied_screen_for_short_target(
         visible_text = "\n".join(visible)
         for old_needle in (
             _TURN_MESSAGE,
-            "✓ Write answer.md · created +1",
+            "answer.md (created +1)",
             "Here is the summary.",
             "Extra turn 3 in A",
             "echo: Extra turn 3 in A (done)",
@@ -1833,7 +1833,7 @@ def test_inline_resume_clears_occupied_screen_for_short_target(
         full = vt.full_text()
         for preserved in (
             f"❯ {_TURN_MESSAGE}",
-            "✓ Write answer.md · created +1",
+            "answer.md (created +1)",
             "Here is the summary.",
             "echo: Extra turn 3 in A (done)",
         ):
@@ -2217,9 +2217,8 @@ def _assert_turn_once(buffer: str, *, where: str) -> None:
     """Each line of the scripted turn is stored once. Nothing already shown is lost."""
     expected = {
         "❯ " + _TURN_MESSAGE: 1,
-        # the thinking row is the segment's last line, live and in the scrollback
-        "thinking line two.": 1,
-        "✓ Write answer.md · created +1": 1,
+        "▸ 1 step · 1 edit": 1,
+        "answer.md (created +1)": 1,
         "Here is the summary.": 1,
         "Key points": 1,
         "files: answer.md": 1,
