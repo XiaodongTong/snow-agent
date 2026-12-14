@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -116,13 +116,8 @@ async def _aclose_quietly(iterator: Any) -> None:
 class AgentSession:
     """One conversation with one or more model entries over the agent tools.
 
-    The session owns the protocol-neutral conversation history, the active
-    protocol adapter, the turn guard and the cancellation flag. ``primer`` is
-    optional session-start context (the workspace and skill summaries) that
-    seeds the history once and rides along every request. Switching models
-    (:meth:`switch_model`) swaps the active adapter and thinking intensity
-    while preserving the neutral history. Turns are sequential: a second
-    ``run_turn`` while one is running raises ``turn_in_progress``.
+    The workspace and skill primer precedes history across model switches.
+    Interactive chat refreshes user rules once per turn. Turns are sequential.
     """
 
     supports_model_recovery = True
@@ -135,6 +130,7 @@ class AgentSession:
         limits: LoopLimits | None = None,
         thinking: ThinkingChoice | None = None,
         primer: str | None = None,
+        rule_loader: Callable[[], str] | None = None,
         initial_history: Sequence[NeutralMessage] = (),
         inbox: SessionInbox | None = None,
         system_prompt: str | None = None,
@@ -169,14 +165,13 @@ class AgentSession:
         for item in initial_history:
             normalized_initial.extend(normalize_neutral_message(item))
         self._orphaned_background = find_orphaned_background_commands(normalized_initial)
-        effective_primer = primer
         if self._orphaned_background:
             orphan_notice = format_orphaned_background_notice(self._orphaned_background)
-            effective_primer = (
-                f"{primer}\n\n{orphan_notice}" if primer else orphan_notice
-            )
+            primer = f"{primer}\n\n{orphan_notice}" if primer else orphan_notice
         self._system_prompt = system_prompt
-        self._base_primer = effective_primer
+        self._base_primer = primer
+        self._rule_loader = rule_loader
+        self._rules = ""
         self._history: list[NeutralMessage] = []
         self._primer_count = 0
         self._write_primer()
@@ -522,6 +517,9 @@ class AgentSession:
                     " then submit the task again.",
                 ),
             )
+        if self._rule_loader is not None:
+            self._rules = self._rule_loader()
+            self._write_primer()
         if pending is not None:
             self.set_mode(pending.mode)
         self._running = True
@@ -1030,7 +1028,7 @@ class AgentSession:
 
     def _write_primer(self) -> None:
         head = build_primer(
-            self._system_prompt, self._base_primer,
+            self._system_prompt, self._base_primer, rules=self._rules,
             plan_mode=self._depth == 0 and self.mode == PLAN,
         )
         self._history[: self._primer_count] = head

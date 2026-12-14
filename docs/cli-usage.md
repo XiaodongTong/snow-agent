@@ -458,6 +458,26 @@ snow-agent agent models --config ./llm/models.yaml
 
 只列出已配置的模型，不读密钥文件、不访问网络。`--json` 输出 `{schema_version, ok, models:[{id, provider, provider_name, protocol, model, reasoning, reasoning_levels, default_reasoning, context_window, default}], config_path}`。将 `id` 原样传给 `--model`，`model` 为上游名称。`default: true` 标明新会话实际选用的模型。`reasoning_levels` 列出可传给 `--reasoning` 的字符串，包括强度名、`on` / `off` 或 token 预算数字。`default_reasoning` 为已保存且仍可用的档位，否则是 `null`。
 
+### 自定义聊天规则（agent rules）
+
+`agent chat` 和直接运行 `snow` 进入的聊天会在每轮开始时自动加载匹配的规则。用 CLI 管理规则，无需启动聊天或配置模型。
+
+```bash
+snow agent rules add --prompt '请用简体中文回复。'
+snow agent rules add --path . --prompt '改动后用 pytest 验证相关模块。'
+snow agent rules list                  # 所有规则，按添加顺序列出 ID、作用范围和提示词
+snow agent rules list --cwd . --json   # 当前工作区命中的规则，按发送顺序列出
+snow agent rules update ID --prompt '运行 pytest -q。'
+snow agent rules update ID --path ./backend
+snow agent rules update ID --global
+snow agent rules remove ID
+```
+
+- 新增时省略 `--path` 即全局生效。指定目录后，工作区是该目录本身或其子目录时生效。保存时展开 `~`，相对路径按运行命令的目录解析为绝对路径，并解析符号链接。匹配依据是聊天工作区（包括 `--cwd` 或恢复会话绑定的目录），与工具访问的文件无关。
+- 同一范围可添加多条。先发送全局规则，再由父目录到子目录逐级发送，同一范围按添加顺序。模型遇到冲突时优先遵循本轮明确要求，其次是更具体的目录规则。规则不改变 Plan 模式和工具权限。
+- `update` 保留未指定的字段及原顺序。`--path` 与 `--global` 互斥。各命令支持 `--json`，规则包含 `id`、`path`（全局为 `null`）和 `prompt`。配置目录中的 `rules.yaml` 由 CLI 写入，可用 `snow config path` 查看路径。
+- 规则随工作区上下文发给聊天主模型，修改从下一轮生效。规则本身不写入对话历史，恢复会话时加载当前配置。`agent run`、子 Agent 和独立 Goal Reviewer 不自动加载。提示词会发给所选模型，请勿写入密钥。
+
 ### 搜索 provider 配置（agent search）
 
 内置 Agent 的 `WebSearch` 工具经用户自备凭据的搜索服务执行。凭据保存在配置目录的 `search.yaml`（目录遵循 `SNOW_AGENT_CONFIG_DIR`），已接入 Exa 与 Tavily，可同时配置多家；支持的 provider 及其配置状态以 `agent search list` 为准。
@@ -656,6 +676,7 @@ agent 命令组的错误码：
 | `invalid_reasoning` | 所选模型没有该档位 | 从 `agent models --json` 的 `reasoning_levels` 选择或省略 `--reasoning` |
 | `model_not_found` | `--model` id 不存在（区分大小写） | `agent models` 查可用 id |
 | `model_api_key_invalid` | 密钥缺失、空白或含换行 | 修正内联 `api_key` 或密钥文件 |
+| `rule_not_found` / `rules_config_invalid` / `rules_write_failed` | 规则 ID 不存在、配置无法读取或格式错误、配置无法保存 | 用 `agent rules list` 核对 ID，检查 `rules.yaml` 格式和目录权限。配置读取失败时当轮不会发给模型，修复后可重试 |
 | `search_provider_unsupported` / `search_provider_not_configured` / `search_api_key_invalid` / `search_config_invalid` | `agent search` 的 provider id 未接入或未配置、密钥无效、`search.yaml` 不合法 | `agent search list` 查看状态，修正后重试 |
 | `invalid_workspace` | `--cwd` 不是已存在目录 | 指向已存在的工作区目录 |
 | `tool_execution_failed` | 工具调用抛出意外异常，本轮终止（改动文件在 `details.files`） | 重试任务；持续失败则简化任务 |
@@ -678,7 +699,7 @@ snow-agent config show --section models
 snow-agent config show --section models --config ./llm/models.yaml --json
 ```
 
-- `config path` 输出配置目录与来源（`env:SNOW_AGENT_CONFIG_DIR` / `default_dev` / `default_release`）、开发/发布运行时判定，以及每个核心文件（config.json、pairings.json、models.yaml、search.yaml、tasks.sqlite3、agent_sessions.sqlite3、jobs.sqlite3、provider-catalog.json、daemon.pid、logs/、tasks/）的 `[exists|missing]` 与权限位。严格只读：缺失的目录与文件不会被创建。
+- `config path` 输出配置目录与来源（`env:SNOW_AGENT_CONFIG_DIR` / `default_dev` / `default_release`）、开发/发布运行时判定，以及每个核心文件（config.json、pairings.json、models.yaml、rules.yaml、search.yaml、tasks.sqlite3、agent_sessions.sqlite3、jobs.sqlite3、provider-catalog.json、daemon.pid、logs/、tasks/）的 `[exists|missing]` 与权限位。严格只读：缺失的目录与文件不会被创建。
 - `config show --section` 取 `all`（默认）`| paths | env | hosts | commands | models | search | jobs | daemon`；非法值报 `invalid_option_value`。models 分区只显示密钥来源与是否已配置（`key_source`/`key_configured`）与自定义 header 名称列表；env 分区中 URL 形态的值剥离 `user:pass@`。
 - 单个文件损坏只把对应分区标为 `status: "invalid"` 并附 `error:{code, message, next_steps}`，其余分区照常输出。
 

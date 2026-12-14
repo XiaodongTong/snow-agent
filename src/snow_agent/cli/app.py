@@ -21,6 +21,7 @@ from collections.abc import Callable
 from ..core.errors import SnowError
 from . import (
     agent,
+    agent_rules,
     agent_search,
     agent_sessions,
     command,
@@ -47,6 +48,7 @@ _FAMILIES = (
     task,
     daemon,
     agent,
+    agent_rules,
     agent_search,
     agent_sessions,
     job,

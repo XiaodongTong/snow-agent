@@ -35,12 +35,14 @@ def _default_session_factory(
 ) -> Any:
     """Build the real AgentSession; tests inject their own factory instead."""
     from ..core.agent_loop import AgentSession
+    from ..core.agent_rules import chat_rules
 
     return AgentSession(
         entry,
         tools,
         thinking=thinking,
         primer=primer,
+        rule_loader=lambda: chat_rules(tools.root),
         initial_history=initial_history,
         session_id=session_id,
     )

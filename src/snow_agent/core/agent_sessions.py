@@ -23,11 +23,10 @@ from .agent_background import find_orphaned_background_commands, format_orphaned
 from .agent_events import TurnCancelled, TurnEvent
 from .agent_models import (
     _CONTROL_RE,
+    MODELS_LOCK_FILENAME,
     ModelsConfig,
     ThinkingChoice,
-    _atomic_write_yaml,
     _invalid,
-    _locked_yaml,
     _parse_document,
     select_model,
     select_reasoning,
@@ -49,6 +48,7 @@ from .agent_session_store import (
     TurnRecord,
 )
 from .agent_summary import Checkpoint
+from .config_yaml import atomic_write_yaml, locked_yaml
 from .errors import SnowError
 from .logutil import log_event
 from .model_messages import NeutralMessage, TextPart, neutral_user_message
@@ -221,7 +221,7 @@ def remember_model_selection(
             next_steps=("Pass a selection id from 'snow-agent agent models'.",),
         )
     path = Path(config_path)
-    with _locked_yaml(path):
+    with locked_yaml(path, MODELS_LOCK_FILENAME):
         if not path.is_file():
             raise SnowError(
                 "model_config_missing",
@@ -253,7 +253,7 @@ def remember_model_selection(
             ordered, sort_keys=False, allow_unicode=True, default_flow_style=False
         )
         _parse_document(text, path)
-        _atomic_write_yaml(path, text)
+        atomic_write_yaml(path, text)
     log_event(
         "agent_models_default_saved",
         config_path=str(path),
