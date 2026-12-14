@@ -246,9 +246,9 @@ def test_ctrl_o_opens_the_thinking_rows_on_the_page_and_the_ones_to_come(
 
 
 def test_ctrl_o_reopens_the_tool_rows_already_on_the_page(tmp_path: Path) -> None:
-    """ctrl+o is one switch for the page: a tool row shown before the press opens too.
+    """ctrl+o is one switch for the page: a tool group shown before the press opens too.
 
-    Nothing reaches the scrollback when the switch flips. A row leaves in
+    Nothing reaches the scrollback when the switch flips. A group leaves in
     whichever shape is showing when it goes.
     """
     first, second = make_entries(tmp_path)
@@ -270,12 +270,13 @@ def test_ctrl_o_reopens_the_tool_rows_already_on_the_page(tmp_path: Path) -> Non
     )
     app = make_app(tmp_path, {first.id: session}, first, second)
     tool_opened = [
-        "✓ Glob *.md · 1 file",
-        "  ├─ pattern: *.md",
-        "  │  a.md",
-        "  ╰─ 1 file",
+        "▾ 1 step · 1 search",
+        "  │ ✓ Glob *.md · 1 file",
+        "  │   ├─ pattern: *.md",
+        "  │   │  a.md",
+        "  │   ╰─ 1 file",
     ]
-    closed = ["\n❯ find the notes", "\n✓ Glob *.md · 1 file", "\nDone."]
+    closed = ["\n❯ find the notes", "\n▸ 1 step · 1 search  (ctrl+o)", "\nDone."]
     opened = ["\n❯ find the notes", "\n" + "\n".join(tool_opened), "\nDone."]
 
     async def scenario() -> None:
@@ -1364,18 +1365,25 @@ def test_live_page_preserves_colors_blank_lines_and_native_background(
             assert isinstance(content, Text)
             plain = content.plain
             # Blank lines and structure are intact while still on the live page
-            assert "\n❯ inspect a.py\n\n▸ thinking  checking files\n\n✓ Read a.py · 10 B\n" in plain
+            assert "\n❯ inspect a.py\n\n▸ 1 step · 1 read  (ctrl+o)\n" in plain
             assert "\nSummary\n\nUse foo():\n\n╭─ python\n│ def hi():\n│     return 1\n╰─\n" in plain
             assert "files: a.py (modified)" in plain
-            # Styles (accent user prompt, italic thinking, syntax colors) survive on page
+            # Styles (accent user prompt, bold group header, syntax colors) survive on page
             assert content.spans, "TurnTail stripped all styles from the live page"
-            assert any(
-                isinstance(span.style, object) and getattr(span.style, "italic", False)
-                for span in content.spans
-            )
             assert any(
                 getattr(span.style, "bold", False) and getattr(span.style, "color", None) is not None
                 for span in content.spans
+            )
+            # Expanding via ctrl+o reveals styled italic thinking and full Read details
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            expanded = tail.content
+            assert isinstance(expanded, Text)
+            assert "▾ thinking" in expanded.plain and "checking files" in expanded.plain
+            assert "✓ Read a.py · 10 B" in expanded.plain
+            assert any(
+                isinstance(span.style, object) and getattr(span.style, "italic", False)
+                for span in expanded.spans
             )
             # Native terminal background: no hardcoded dark/blue-black background slabs
             for strip in app.screen._compositor.render_strips():
@@ -1390,16 +1398,16 @@ def test_live_page_preserves_colors_blank_lines_and_native_background(
             app._turn_tail.flush()
             committed = "".join(app._transcript_chunks[before_count:])
             assert "\x1b[" in committed
-            for needle in ("❯ inspect a.py", "▸ thinking", "✓ Read a.py · 10 B", "def hi():", "files: a.py"):
+            for needle in ("❯ inspect a.py", "▾ thinking", "✓ Read a.py · 10 B", "def hi():", "files: a.py"):
                 assert needle in transcript(app)
 
     asyncio.run(scenario())
 
 
 def test_live_page_running_tool_converges_and_ctrl_o_toggles_diff_and_bash(tmp_path: Path) -> None:
-    """A running tool appears immediately on the live page, converges in place
-    without duplicates on finish, and ctrl+o toggles both Bash output and Edit
-    line-numbered diff previews live."""
+    """A running tool appears immediately inside the live activity group, converges in
+    place without duplicates on finish, surfaces edits and command status in the
+    collapsed highlight line, and ctrl+o toggles full Bash output and Edit diffs live."""
     first, second = make_entries(tmp_path)
     gate = asyncio.Event()
 
@@ -1439,33 +1447,39 @@ def test_live_page_running_tool_converges_and_ctrl_o_toggles_diff_and_bash(tmp_p
             await wait_until(
                 lambda: any("◌ Bash pytest -q …" in block for block in page_blocks(app)), pilot
             )
-            # In-progress row is visible immediately while the tool is still executing
-            assert page_blocks(app) == ["\n❯ fix and test", "\n◌ Bash pytest -q …"]
+            # In-progress row is visible immediately under the live group header
+            live_blocks = page_blocks(app)
+            assert live_blocks[0] == "\n❯ fix and test"
+            assert "Running · 1 step" in live_blocks[1]
+            assert "  │ ◌ Bash pytest -q …" in live_blocks[1]
 
             gate.set()
             await wait_until(lambda: not app.turn_running, pilot)
             await pilot.pause()
 
-            # Converged in place: zero duplicate running rows left on the page
+            # Converged in place: zero duplicate running rows; collapsed summary + highlight anchor
             compact = page_blocks(app)
             assert not any("◌" in block for block in compact)
-            assert "\n✓ Bash pytest -q · exit 0 · 1.2s" in compact
-            assert "✓ Edit app.py · +2 -1" in compact
+            group_block = compact[1]
+            assert "▸ 2 steps · 1 edit · 1 bash · 1.2s" in group_block
+            assert "  ╰─ pytest -q (exit 0) · app.py (+2 -1)" in group_block
 
             # ctrl+o expands both Bash stdout and Edit line-numbered diff live
             await pilot.press("ctrl+o")
             await pilot.pause()
             expanded_text = "\n".join(page_blocks(app))
+            assert "✓ Bash pytest -q · exit 0 · 1.2s" in expanded_text
             assert "├─ stdout:" in expanded_text and "3 passed" in expanded_text
+            assert "✓ Edit app.py · +2 -1" in expanded_text
             assert "1 - x = 1" in expanded_text and "1 + x = 2" in expanded_text and "2 + y = 3" in expanded_text
 
-            # Second ctrl+o collapses both back to compact single lines
+            # Second ctrl+o collapses both back to the compact grouped summary
             await pilot.press("ctrl+o")
             await pilot.pause()
             collapsed_text = "\n".join(page_blocks(app))
             assert "3 passed" not in collapsed_text
             assert "1 - x = 1" not in collapsed_text
-            assert "✓ Edit app.py · +2 -1" in collapsed_text
+            assert "app.py (+2 -1)" in collapsed_text
 
     asyncio.run(scenario())
 
@@ -1499,7 +1513,10 @@ def test_live_page_cancelled_tool_converges_without_duplicate(tmp_path: Path) ->
             await pilot.pause()
             blocks = page_blocks(app)
             assert not any("◌" in block for block in blocks)
-            assert any("⊘ Bash sleep 30 · cancelled" in block for block in blocks)
+            assert any("sleep 30 (cancelled)" in block for block in blocks)
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            assert any("⊘ Bash sleep 30 · cancelled" in block for block in page_blocks(app))
 
     asyncio.run(scenario())
 
