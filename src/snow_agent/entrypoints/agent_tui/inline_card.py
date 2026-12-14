@@ -221,12 +221,26 @@ class PickerList(OptionList):
     def on_resize(self) -> None:
         self._update_rows()
 
+    def _row_lines(self, index: int) -> int:
+        prompt = self.get_option_at_index(index).prompt
+        plain = getattr(prompt, "plain", None)
+        if not isinstance(plain, str):
+            plain = str(prompt)
+        return max(1, len(plain.splitlines()))
+
     def get_content_height(self, container: Size, viewport: Size, width: int) -> int:
         # The auto-height card measures its children before layout. Bound that
         # measurement while OptionList still scrolls the complete virtual list.
         # Leave room for the filter, title, hints, and frame on short terminals.
+        # Multi-line rows stay whole: the measured height is a multiple of one row.
         visible = max(1, min(viewport.height // 2, viewport.height - 9))
-        return min(self.option_count, visible)
+        lines = sum(self._row_lines(index) for index in range(self.option_count))
+        if self.option_count and lines % self.option_count == 0:
+            row = lines // self.option_count
+            if row > 1 and visible > row:
+                snapped = visible - (visible % row)
+                visible = snapped or visible
+        return min(lines, visible)
 
     def watch_highlighted(self, highlighted: int | None) -> None:
         if self._marked is not None and self._marked < self.option_count:
