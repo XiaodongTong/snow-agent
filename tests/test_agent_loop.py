@@ -29,6 +29,7 @@ import pytest
 from snow_agent.core import (
     agent_loop,
     agent_recovery,
+    agent_transport_retry,
     model_adapter,
     model_anthropic,
     model_openai,
@@ -45,6 +46,7 @@ from snow_agent.core.agent_loop import (
     TextDelta,
     ToolCallFinished,
     ToolCallStarted,
+    TransportRetry,
     TurnCancelled,
     TurnFailed,
     TurnFinished,
@@ -761,6 +763,116 @@ def test_adapter_failure_maps_code_and_restores_history(tmp_path, monkeypatch, c
     assert events[-1].files == ()
     assert len(fake.requests) == 1
     assert session.history_len == 0
+
+
+def _cut_stream():
+    async def generate():
+        yield AdapterThinkingDelta("torn thought")
+        yield AdapterTextDelta("partial")
+        yield AdapterToolCall(
+            call_id="call_cut",
+            name="Write",
+            arguments={"file_path": "unexpected.txt", "content": "bad"},
+        )
+        raise SnowError("model_stream_interrupted", "The connection was interrupted.")
+
+    return generate
+
+
+def test_stream_interruption_retries_then_finishes(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent_transport_retry, "RETRY_DELAYS_S", (0, 0, 0))
+    session, fake, tools = _make_session(tmp_path, monkeypatch, [_cut_stream(), _final("done")])
+    events = _collect(session)
+    assert [type(event) for event in events] == [
+        LoopThinkingDelta, TextDelta, TransportRetry, TextDelta, TurnFinished,
+    ]
+    assert events[-1].reply == "done"
+    assert not any(isinstance(event, ToolCallStarted) for event in events)
+    assert not (tmp_path / "unexpected.txt").exists()
+    assert tools.changed_files() == ()
+    assert len(fake.requests) == 2
+    assert session.history_len == 2
+    saved = " ".join(
+        getattr(part, "text", "") or getattr(part, "thinking", "") or ""
+        for message in session.conversation_history
+        for part in message.parts
+    )
+    assert "done" in saved
+    assert "partial" not in saved and "torn thought" not in saved
+
+
+def test_repeated_stream_interruption_stops_after_the_budget(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent_transport_retry, "RETRY_DELAYS_S", (0, 0, 0))
+    failure = SnowError("model_stream_interrupted", "The connection was interrupted.")
+    session, fake, _tools = _make_session(tmp_path, monkeypatch, [failure] * 8)
+    events = _collect(session)
+    assert isinstance(events[-1], TurnFailed)
+    assert events[-1].code == "model_stream_interrupted"
+    assert sum(isinstance(event, TransportRetry) for event in events) == 3
+    assert len(fake.requests) == 4
+    assert session.history_len == 0
+
+
+def test_transport_retry_keeps_a_fresh_budget_after_a_finished_request(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent_transport_retry, "RETRY_DELAYS_S", (0,))
+    call = AdapterToolCall(call_id="call_1", name="Glob", arguments={"pattern": "*.md"})
+    session, fake, _tools = _make_session(
+        tmp_path,
+        monkeypatch,
+        [
+            SnowError("model_stream_interrupted", "cut"),
+            _tool_request(call),
+            SnowError("model_request_failed", "reset", details={"transient": True}),
+            _final("done"),
+        ],
+    )
+    events = _collect(session)
+    assert isinstance(events[-1], TurnFinished)
+    assert events[-1].reply == "done"
+    assert len(fake.requests) == 4
+
+
+def test_non_transient_request_failure_is_not_retried(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent_transport_retry, "RETRY_DELAYS_S", (0, 0, 0))
+    session, fake, _tools = _make_session(
+        tmp_path, monkeypatch, [SnowError("model_request_failed", "bad request"), _final("nope")]
+    )
+    events = _collect(session)
+    assert isinstance(events[-1], TurnFailed)
+    assert events[-1].code == "model_request_failed"
+    assert len(fake.requests) == 1
+    assert not any(isinstance(event, TransportRetry) for event in events)
+
+
+def test_cancel_during_transport_backoff_does_not_send_again(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent_transport_retry, "RETRY_DELAYS_S", (0.4,))
+    session, fake, _tools = _make_session(
+        tmp_path, monkeypatch, [SnowError("model_stream_interrupted", "cut"), _final("late")]
+    )
+
+    async def drive() -> list:
+        runner = asyncio.create_task(_collect_async(session))
+        for _ in range(50):
+            if fake.requests:
+                break
+            await asyncio.sleep(0.01)
+        session.cancel()
+        return await runner
+
+    started = time.monotonic()
+    events = asyncio.run(drive())
+    assert time.monotonic() - started < 0.35
+    assert isinstance(events[-1], TurnCancelled)
+    assert len(fake.requests) == 1
+    assert session.history_len == 0
+
+
+async def _collect_async(session: AgentSession) -> list:
+    events = []
+    async for event in session.run_turn("task", "key-1"):
+        if not isinstance(event, UsageUpdated):
+            events.append(event)
+    return events
 
 
 def test_sdk_clients_use_the_stall_timeout_without_a_total_limit():

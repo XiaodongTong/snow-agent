@@ -40,6 +40,7 @@ from .agent_events import (
     ThinkingDelta,
     ToolCallFinished,
     ToolCallStarted,
+    TransportRetry,
     TurnCancelled,
     TurnEvent,
     TurnFailed,
@@ -65,6 +66,7 @@ from .agent_summary import Checkpoint
 from .agent_tool_results import bounded_tool_result
 from .agent_tool_schemas import HISTORY_SCHEMAS
 from .agent_tools import FileChange, WorkspaceTools
+from .agent_transport_retry import TransportRetries
 from .agent_usage import ContextUsageSnapshot, SessionUsageTracker, resolve_context_window
 from .errors import SnowError
 from .model_adapter import (
@@ -574,6 +576,7 @@ class AgentSession:
                 self._history.extend(pending.messages)
             retry_at = recovery.retry_at if recovery is not None else None
             report_retry = False
+            transport = TransportRetries()
             while True:  # no request limit: until a final answer, cancel or error
                 # ``forced``: a steer ended the recovery wait before its deadline.
                 forced = False
@@ -693,9 +696,7 @@ class AgentSession:
                 finally:
                     await self._shutdown_request(stream, anext_task, cancel_task, steer_task)
                 if redirected:
-                    # The incomplete assistant response and any proposed calls
-                    # are still local to this request. History is fully paired:
-                    # the loop start joins the pending steer before the request.
+                    # Partial response stays local; the loop start joins the steer.
                     continue
                 if (
                     failure is not None and failure.code == "model_context_overflow"
@@ -714,6 +715,11 @@ class AgentSession:
                         report_retry = True
                         continue
                     failure = recovery.error(pending=save_recovery is not None)
+                if await transport.again(
+                    failure, assistant_message is None, self._cancel_event, self._inbox
+                ):
+                    yield TransportRetry()
+                    continue
                 if failure is not None and recovery is not None and save_recovery is not None:
                     # Preserve the paired request on an indefinite quota pause or
                     # a different provider failure during recovery.
@@ -751,6 +757,7 @@ class AgentSession:
                     )
                     return
 
+                transport.reset()
                 if recovery is not None:
                     recovery = replace(
                         recovery, retry_at=None, short_attempts=0, short_seconds=0,

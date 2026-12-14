@@ -111,6 +111,15 @@ class ModelRecoveryWait:
 
 
 @dataclass(frozen=True)
+class TransportRetry:
+    """The turn is repeating a model request after a transport blip.
+
+    Display only. Drop thinking and answer text that has not been printed
+    yet; lines already in the terminal stay. No error is shown.
+    """
+
+
+@dataclass(frozen=True)
 class TurnFinished:
     """The model produced the final answer for this turn.
 
@@ -198,6 +207,7 @@ TurnEvent = (
     | CompactionProgress
     | UsageUpdated
     | ModelRecoveryWait
+    | TransportRetry
     | TurnFinished
     | TurnFailed
     | TurnCancelled

@@ -658,6 +658,7 @@ tag: blue
 - 轮次没有模型请求次数与时长上限，一轮持续到模型给出最终回复、用户取消或发生错误；单次响应没有总时长上限，供应商连续 600s 没有发来任何数据才以 `model_request_timeout` 失败（连接 30s 未建立同样报该码）；单条工具结果信封 64 KiB（超限截断并带 `truncated` 标记；Glob / Grep / Read / WebFetch 按模型所见文本分页，HistorySearch / HistoryRead 按不超过 8 KiB 的序列化结果分页，不受该信封上限约束），送给模型的文本同样以 64 KiB 为上限、在行尾截断并附标记；工具结果信封以 UTF-8 JSON 存储、计量与截断，非 ASCII 字符原样保留（六个工作工具与 WebFetch 之外的结果以含真实字符的 JSON 文本送达模型），各字节上限均按 UTF-8 字节计。
 - 轮次事件流为 TUI 与 `agent run` 共同消费的契约：`ThinkingDelta` 是思考增量的纯展示事件，绝不进入 `reply`、协议中立历史与日志；`ToolCallStarted` / `ToolCallFinished` 携带已解析参数（非法参数时为原始片段 `raw_args`）与结果信封（`result`；送给模型的是由它转出的文本），TUI 直接用它渲染调用详情，不经工作区回读；`SteerInjected` 在安全步进点注入 Steer 后发出，携带注入的 `InboxItem` 元组（`agent run` 对其安全忽略，不改变返回结构与 CLI 选项）。
 - 协议路由：`openai` 按端点分两条路由。base URL 命中随包 `provider_endpoints.yaml` 中标注 `wire_api: responses` 的端点（OpenAI 第一方 `https://api.openai.com/v1`，忽略末尾斜杠）时经官方 `openai` SDK 流式 POST `<base_url>/responses`——OpenAI 第一方模型在 Chat Completions 上拒绝「函数工具 + 推理」（HTTP 400），Responses 端点同时支持两者；请求体 `model` 为配置的模型 id、`store: false`，重试关闭；中立历史编码为输入项（用户与助手文本为 message、工具调用为 `function_call` 项、工具结果为 `function_call_output` 项，思考部件不回放），工具定义平铺，工具调用取自完成的 `function_call` 输出项，usage 取自 `response.completed` 帧；未选择思考强度时不带 `reasoning`、由端点取模型默认。其余 `openai` 条目经同一 SDK 流式 POST `<base_url>/chat/completions`（请求体 `model` 为配置的模型 id，重试关闭；未选择思考强度且 `gpt-6-luna` 携带工具时保留 `reasoning_effort=none` 兼容行为）。两条路由的思考强度均由 `core/thinking_mappings.yaml` 内置翻译模式表与 `models.yaml` 的 `thinking_params` 用户覆盖数据化翻译——内置映射覆盖 zhipu/zai 与 deepseek 的 `thinking:{type:enabled|disabled}` + `reasoning_effort`、minimax 的 `thinking:{type:adaptive|disabled}` + `reasoning_effort`、alibaba/qwen 的 `enable_thinking` + `thinking_budget`、kimi/moonshot 的仅 `reasoning_effort` 以及 openrouter/openai 的直通 `passthrough`；翻译所得 `reasoning_effort` 在 Responses 路由作为 `reasoning.effort` 发送。`anthropic` 经官方 `anthropic` SDK（共用 `httpx2` 栈）流式传输 `<base_url>/v1/messages`（自动归一化末尾 `/v1` 避免重复，支持 `headers` 覆盖请求头；思考强度映射为 `thinking` 体参数，预算封顶 16384 以低于 `max_tokens`），`thinking` 块（含 `signature`）与 `redacted_thinking` 块在中立会话历史中原样保留并在 Anthropic 轮次间回放。
+- 读流中断、流结束但缺少完成信号，以及连接被拒、协议错误或读错误这类尚未建立完整响应的传输失败，在同一轮内按短退避自动再请求（0.05s、0.25s、0.7s，同一轮里每次成功的模型请求之后预算重新计算）。取消或已排队的 Steer 会立刻结束等待。自动重试不打印错误、不写入历史、不执行未完成的工具调用；尚未打印的思考与回答缓冲被丢掉，已经写入终端的行保留。预算用尽后才以原来的错误结束轮次。鉴权失败、HTTP 状态、限额、停顿或连接超时、上下文超限不走这条重试。
 - 失败或取消的轮次把会话历史恢复到轮前快照：下一轮从干净状态开始，已执行的 Write 永不回放；取消在流块间、工具执行前与批间生效（取消时先撤销挂起的流读取任务再关闭流，工具执行期间被取消会打断正在运行的命令），一轮运行中再次提交返回 `turn_in_progress`。工具调用抛出意外异常时本轮以 `tool_execution_failed` 终止并同样恢复历史。本轮已注入的 Steer 随快照一并回滚，终态事件以 `rolled_back_steers` 列出（仅元信息，不含正文），仍在 Inbox 中未消费的项不受影响。
 
 agent 命令组的错误码：
@@ -681,8 +682,8 @@ agent 命令组的错误码：
 | `invalid_workspace` | `--cwd` 不是已存在目录 | 指向已存在的工作区目录 |
 | `tool_execution_failed` | 工具调用抛出意外异常，本轮终止（改动文件在 `details.files`） | 重试任务；持续失败则简化任务 |
 | `model_auth_failed` / `model_request_timeout` | 供应商侧鉴权失败或传输超时 | 按 `next_steps` 检查密钥或重试 |
-| `model_request_failed` | 模型请求失败，例如 OpenAI 路由在建立响应前断开或收到未单独分类的 HTTP 错误 | 按 `next_steps` 检查模型配置及端点可达性 |
-| `model_stream_interrupted` | OpenAI 路由已取得响应，读取时断开（含首条数据前断开），或流结束时缺少完成信号 | 重试。反复断流时检查模型端点及经过的代理 |
+| `model_request_failed` | 模型请求失败。连接被拒、协议错误或读错误会先在轮次内自动重试；HTTP 状态和其他未分类错误直接失败 | 自动重试耗尽后按 `next_steps` 检查模型配置及端点可达性 |
+| `model_stream_interrupted` | 短退避后仍读不完响应流：读取时断开（含首条数据前断开），或流结束时缺少完成信号 | 单次抖动已在轮次内自动重试。仍出现时再重试任务；反复断流则检查模型端点及经过的代理 |
 | `model_rate_limited` / `model_quota_exhausted` | 频率或套餐限额暂停，或余额、硬预算需要处理 | 根据 `details.recovery` 和 `next_steps` 续接保存的请求 |
 | `model_recovery_pending` / `model_recovery_not_found` | 会话正在等待先前请求，或没有可续接的请求 | 有待恢复请求时先续接或取消 |
 | `turn_in_progress` / `turn_cancelled` | 重复提交 / 轮次被取消，含 `agent run` 被 Ctrl+C 中断（退出码 1，正在运行的命令随之终止）；改动文件在 `details.files` | 等当前轮结束或重新提交 |

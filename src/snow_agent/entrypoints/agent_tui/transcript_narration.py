@@ -367,6 +367,13 @@ class _NarrationBlocks(_BlockEmitter):
             self._flush_answer()
         self._streamed = ""
 
+    def _discard_incomplete_stream(self) -> None:
+        """Drop an unfinished thinking row and answer buffer before a silent retry."""
+        self._thinking = ""
+        self._notify_thinking("drop", "")
+        self._streamed = ""
+        self._reset_answer()
+
     def _reset_narration(self) -> None:
         self._streamed = ""
         self._thinking = ""
