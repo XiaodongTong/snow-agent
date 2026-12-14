@@ -4,7 +4,7 @@
 - 任务书：`proposals/agent-delegation-research/zcode.md`（判定标准以任务书为准）
 - 与 [zcode.md](zcode.md) 的关系：**互补报告，不替代**。zcode.md 覆盖 ZCode 桌面应用形态（无头/远控双路径、BigModel 与 Z.ai 账号体系、Start Plan 与 Coding Plan 套餐对比、模型与思考强度语法、Web Remote Control 机制），本报告专注**内置 CLI 无头委派链路的本机实测**与 Snow 稳定委派方案；对 zcode.md 中被本报告实测推翻的个别描述（无头会话是否写入 `tasks-index.sqlite` 等）在 3.9 节给出修正。
 - 实测环境：macOS 26.4 (25E246) arm64，ZCode.app 3.18.2（内含 `zcode` CLI 0.17.1，Node 运行时 v22.22.2）；实测全程桌面应用与本报告所属 Agent 会话同时在运行
-- 现行契约以 [design.md](../design.md) 为准：探针接受 0.17.x 与 0.18.x，任务级 `--model` 由 Snow 校验后写入任务配置。下文记录 2026-11-15 对 0.17.1 的实测，其中的版本基线描述属于该次测量。
+- 现行契约以 [design.md](../design.md) 为准：探针只展示 CLI 版本号、不设版本基线，任务级 `--model` 由 Snow 校验后写入任务配置。下文记录 2026-11-15 对 0.17.1 的实测，其中的版本基线描述属于该次测量。
 - 证据等级标注：【官方文档】= ZCode 官方文档；【实测通过】= 本机实验实测（实验编号 E1–E9，命令/退出码/产物可复现）；【CLI help】= 命令行 `--help` 输出；【代码/二进制静态核实】= 对 `zcode.cjs` bundle 与本地 SQLite/配置的核验；【个人推断】= 由证据推演、未直接复现；【未验证+障碍】= 因明确障碍未能验证
 
 ---
@@ -261,7 +261,7 @@ export interface ZCodeAdapter {
 | 风险项 | 触发场景 | 表现与后果 | 最低成本应对 |
 | --- | --- | --- | --- |
 | **假完成风险** | 任务内测试失败/工具异常 | exit 0 + 正常信封，业务上未完成 | Snow Validate 硬验收，信封不作数（与其他四家同款硬规则） |
-| **CLI 路径/版本漂移** | 桌面 App 升级 | zcode.cjs 被替换，接口行为可能变化 | Preflight 路径发现 + doctor 版本校验，基线 0.17.1 |
+| **CLI 路径/版本漂移** | 桌面 App 升级 | zcode.cjs 被替换，接口行为可能变化 | Preflight 路径发现 + `doctor` 可运行性检查与最小 ping 探针；版本号只作展示 |
 | **登录态失效** | Token 过期/异地踢出 | 无头报错退出（形态未实测） | Preflight ping 探针；失效挂起队列 + `zcode login --no-browser` 一次性人工 |
 | **额度耗尽/429** | 运行中供应商额度用完 | 例如 MiniMax HTTP 429 / `2056` | 启动前查询实时权益，运行中失败保留任务现场，不自动换供应商重做 |
 | **原生模型回退** | 默认模型不可选 | CLI 可退到目录首个可用模型，可能命中非预期供应商 | Snow 使用任务独立账号配置，只允许本任务选择的供应商和模型；见[选模调研](model-selection.md) |

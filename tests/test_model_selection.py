@@ -15,11 +15,14 @@ import pytest
 
 from snow_agent.core.errors import SnowError
 from snow_agent.core.model_catalog import (
+    build_opencode_catalog,
     claude_static_catalog,
+    opencode_default,
     parse_antigravity_catalog,
     parse_codex_catalog,
     parse_cursor_catalog,
-    parse_opencode_catalog,
+    parse_opencode_listing,
+    parse_opencode_model_list,
     parse_opencode_models_verbose,
     parse_zcode_catalog,
     split_flat_model_id,
@@ -213,9 +216,12 @@ zai/glm-5.3
 def test_opencode_parser_groups_by_provider_and_reads_variants() -> None:
     entries = parse_opencode_models_verbose(OPENCODE_LISTING)
     assert set(entries) == {"opencode-go/glm-5.3", "zai/glm-5.3"}
-    parsed = parse_opencode_catalog(OPENCODE_LISTING, "zai/glm-5.3")
+    parsed = build_opencode_catalog(
+        entries, opencode_default("zai/glm-5.3"), source_command="opencode models --verbose"
+    )
     assert parsed["provider_mode"] == "required"
     assert parsed["fast_supported"] is False
+    assert parsed["source_command"] == "opencode models --verbose"
     assert [group["provider"] for group in parsed["providers"]] == ["opencode-go", "zai"]
     zai = parsed["providers"][1]
     assert zai["models"][0]["reasoning"] == []  # empty variants = no choices
@@ -227,6 +233,51 @@ def test_opencode_parser_groups_by_provider_and_reads_variants() -> None:
 def test_opencode_parser_tolerates_unparsable_blocks() -> None:
     entries = parse_opencode_models_verbose("broken/model\n{not json\nother/model\n{}\n")
     assert set(entries) == {"other/model"}
+
+
+def test_opencode_listing_keeps_composite_ids_only() -> None:
+    listing = "opencode-go/glm-5.3\nzai/glm-5.3\n\nTip: run opencode auth login\nInvalid\n"
+    assert parse_opencode_listing(listing) == ["opencode-go/glm-5.3", "zai/glm-5.3"]
+
+
+def test_opencode_model_list_keeps_ids_and_variant_keys_only() -> None:
+    """The native payload carries provider credentials; only ids survive."""
+    payload = {
+        "location": {"directory": "/home/user"},
+        "data": [
+            {
+                "id": "muse-ember-1.1-free",
+                "providerID": "opencode",
+                "settings": {"apiKey": "sk-not-for-snow", "baseURL": "https://example.invalid"},
+                "variants": [
+                    {"id": "low", "settings": {"reasoningEffort": "low"}},
+                    {"id": "max", "settings": {"reasoningEffort": "max"}},
+                ],
+            },
+            {"id": "no-variants", "providerID": "opencode-go"},
+            {"id": 7, "providerID": "bad"},
+            "junk",
+        ],
+    }
+    entries = parse_opencode_model_list(payload)
+    assert entries == {
+        "opencode/muse-ember-1.1-free": {"variants": ["low", "max"]},
+        "opencode-go/no-variants": {"variants": []},
+    }
+    assert parse_opencode_model_list({"data": None}) == {}
+    catalog = build_opencode_catalog(entries, None, source_command="opencode api model.list")
+    assert "sk-not-for-snow" not in json.dumps(catalog)
+
+
+def test_opencode_catalog_lists_models_the_variant_source_does_not_know() -> None:
+    """A model in ``opencode models`` without variants still launches without one."""
+    entries = {"zai/glm-5.3": {}, "opencode-go/glm-5.3": {"variants": ["high"]}}
+    catalog = build_opencode_catalog(
+        entries, {"provider": "zai", "model": "glm-5.3"}, source_command="opencode models"
+    )
+    assert [group["provider"] for group in catalog["providers"]] == ["opencode-go", "zai"]
+    assert catalog["providers"][0]["models"][0]["reasoning"] == ["high"]
+    assert catalog["providers"][1]["models"][0]["reasoning"] == []
 
 
 AGY_LISTING = (
@@ -707,8 +758,14 @@ def test_opencode_selection_args_compose_provider_model() -> None:
         "-m",
         "zai/glm-5.3",
     ]
+    # 2.x takes the reasoning strength as a #variant suffix on the model id
     assert selection_args(
         ModelSelection(provider="zai", model="glm-5.3", reasoning="high")
+    ) == ["-m", "zai/glm-5.3#high"]
+    # a CLI whose help still lists --variant (1.x) keeps the separate flag
+    assert selection_args(
+        ModelSelection(provider="zai", model="glm-5.3", reasoning="high"),
+        variant_flag=True,
     ) == ["-m", "zai/glm-5.3", "--variant", "high"]
 
 

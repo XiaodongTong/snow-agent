@@ -13,12 +13,15 @@ where their adapter differs from this one.
 
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
 
 import pytest
 
 import _agent_matrix as matrix
 from _agent_matrix import JsonlAgentHarness
+from snow_agent.core import services
 
 pytestmark = [pytest.mark.e2e, pytest.mark.e2e_delegation]
 
@@ -29,6 +32,11 @@ class OpenCodeHarness(JsonlAgentHarness):
     CONFIG_NAME = "fake-opencode-config.json"
     ARGV_DUMP_ENV = "SNOW_FAKE_OPENCODE_ARGV_DUMP"
     PROMPT_DUMP_ENV = "SNOW_FAKE_OPENCODE_DUMP_PROMPTS"
+
+    def __init__(self, config_dir: Path, workdir: Path) -> None:
+        super().__init__(config_dir, workdir)
+        self.api_log_path = workdir / "fake-opencode-api.jsonl"
+        os.environ["SNOW_FAKE_OPENCODE_API_LOG"] = str(self.api_log_path)
 
 
 harness = matrix.make_harness_fixture("fake_opencode_bin", OpenCodeHarness)
@@ -54,6 +62,24 @@ def test_zero_event_round_gets_missing_report_continuation(
 
 def test_cancel_running_stops_process_group(harness, tmp_path: Path) -> None:
     matrix.cancel_running_stops_process_group(harness, tmp_path)
+
+
+def test_cancel_also_interrupts_the_native_session(harness, tmp_path: Path) -> None:
+    """2.x runs the turn in a background service the process group does not own.
+
+    Stopping the group is therefore followed by a native interrupt of the
+    task's session: a client that died without forwarding the signal must not
+    keep writing after the rollback.
+    """
+    repo = matrix.make_repo(tmp_path / "repo")
+    harness.add_project(repo, commit_steps=["hang"])
+    task_id = harness.submit(repo)["task_id"]
+    harness.wait_for(task_id, "running", stage="commit")
+    services.cancel_delegation(task_id)
+    harness.wait_for(task_id, "cancelled", timeout_s=120)
+    session = matrix.fake_session_id(harness.store(), task_id)
+    calls = [json.loads(line) for line in harness.api_log_path.read_text().splitlines()]
+    assert {"operation": "session.interrupt", "sessionID": session} in calls
 
 
 def test_worker_crash_agent_round_adopted_and_completes(harness, tmp_path: Path) -> None:

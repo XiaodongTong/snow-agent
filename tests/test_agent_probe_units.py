@@ -1,9 +1,9 @@
 """Probe unit tests for the delivered JSONL agent adapters.
 
 Each adapter probe runs the PATH-injected fake binary (``PYFAKE_JSONL_AGENT``
-in conftest); a per-product ``probe`` config drives the version gate, the
-login probe and the opencode permission policy through every pass/fail
-branch without real CLIs. The zcode probe resolves the bundle through
+in conftest); a per-product ``probe`` config drives the version report, the
+login probe and the opencode permission policy through every pass/fail branch
+without real CLIs. The zcode probe resolves the bundle through
 ``SNOW_ZCODE_CJS_PATH`` and reads credentials/plan cache from a redirected
 ``HOME``'s ``~/.zcode/v2`` (read-only), with the ping probe answered by the
 same fake.
@@ -60,29 +60,46 @@ def test_opencode_probe_passes(fake_opencode_bin: Path) -> None:
         "permission",
     ]
     assert all(check["result"] == "pass" for check in result.checks)
-    assert "1.19.5" in _check(result, "version")["detail"]
-    assert "3 stored credential(s)" in _check(result, "credentials")["detail"]
+    assert _check(result, "version")["detail"] == "opencode v2.5.1"
+    assert _check(result, "credentials")["detail"] == "3 stored credential(s)"
 
 
-def test_opencode_version_outside_baseline_fails(
-    fake_opencode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("version", ["1.10.0", "3.0.0-beta.2", "opencode beta"])
+def test_opencode_any_version_is_reported_never_gated(
+    fake_opencode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str
 ) -> None:
-    _probe_config(tmp_path, monkeypatch, OPENCODE_ENV, {"version": "1.10.0"})
+    """An upgrade must not need a new baseline: the version is information only."""
+    _probe_config(tmp_path, monkeypatch, OPENCODE_ENV, {"version": version})
+    result = probe_target("opencode")
+    assert result.available is True
+    assert _check(result, "version") == {"name": "version", "result": "pass", "detail": version}
+
+
+def test_opencode_version_command_failure_fails(
+    fake_opencode_bin: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A binary that cannot answer ``--version`` is broken, not merely newer."""
+    from snow_agent.adapters import opencode
+
+    def failing(argv, **kwargs):
+        raise OSError("exec format error")
+
+    monkeypatch.setattr(opencode, "run_probe", failing)
     result = probe_target("opencode")
     assert result.available is False
-    assert "outside the verified baseline" in result.unavailable_reason
-    assert _check(result, "version")["result"] == "fail"
-    # the probe stops at the failed gate
+    assert "opencode --version failed: exec format error" in result.unavailable_reason
     assert [check["name"] for check in result.checks] == ["binary", "version"]
 
 
-def test_opencode_unrecognized_version_fails(
+def test_opencode_legacy_cli_probe(
     fake_opencode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _probe_config(tmp_path, monkeypatch, OPENCODE_ENV, {"version": "opencode beta"})
+    """1.x prints ``N credentials`` and a config object; both are still read."""
+    _probe_config(tmp_path, monkeypatch, OPENCODE_ENV, {"cli": "legacy", "credentials": 2})
     result = probe_target("opencode")
-    assert result.available is False
-    assert "unrecognized version output" in result.unavailable_reason
+    assert result.available is True
+    assert _check(result, "version")["detail"] == "1.19.5"
+    assert _check(result, "credentials")["detail"] == "2 stored credential(s)"
 
 
 def test_opencode_without_credentials_fails(
@@ -94,6 +111,24 @@ def test_opencode_without_credentials_fails(
     assert "no stored credentials" in result.unavailable_reason
     assert _check(result, "credentials")["result"] == "fail"
     assert _check(result, "credentials")["detail"] == "0 stored credential(s)"
+    assert [check["name"] for check in result.checks] == ["binary", "version", "credentials"]
+
+
+def test_opencode_unreadable_credentials_name_the_service(
+    fake_opencode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A background service that never answers is not reported as 'no login'."""
+    from snow_agent.adapters import opencode
+
+    _probe_config(tmp_path, monkeypatch, OPENCODE_ENV, {"auth_hang": 5})
+    monkeypatch.setattr(opencode, "SERVICE_TIMEOUT_S", 0.5)
+    result = probe_target("opencode")
+    assert result.available is False
+    assert "credentials could not be read" in result.unavailable_reason
+    assert "opencode service status" in result.unavailable_reason
+    assert "no stored credentials" not in result.unavailable_reason
+    assert _check(result, "credentials")["result"] == "fail"
+    assert [check["name"] for check in result.checks] == ["binary", "version", "credentials"]
 
 
 def test_opencode_ask_permission_still_available_with_auto(
@@ -106,6 +141,8 @@ def test_opencode_ask_permission_still_available_with_auto(
     assert result.unavailable_reason is None
     assert _check(result, "permission")["result"] == "pass"
     assert "--auto" in _check(result, "permission")["detail"]
+    # the config sources also list provider credentials: only the rules are read out
+    assert "fake-secret-api-key" not in str(result.to_dict())
 
 
 def test_opencode_missing_permission_config_still_available(
@@ -116,6 +153,7 @@ def test_opencode_missing_permission_config_still_available(
     assert result.available is True
     assert _check(result, "permission")["result"] == "pass"
     assert "no permission configuration" in _check(result, "permission")["detail"]
+    assert "fake-secret-api-key" not in str(result.to_dict())
 
 
 # ---- claude-code ----------------------------------------------------------------
@@ -131,15 +169,19 @@ def test_claude_probe_passes(fake_claude_bin: Path) -> None:
     assert "oauth_token" in _check(result, "login")["detail"]
 
 
-def test_claude_version_outside_baseline_fails(
+def test_claude_any_version_is_reported_never_gated(
     fake_claude_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _probe_config(tmp_path, monkeypatch, CLAUDE_ENV, {"version": "2.1.100 (Claude Code)"})
+    """An upgrade must not need a new baseline: the version is information only."""
+    _probe_config(tmp_path, monkeypatch, CLAUDE_ENV, {"version": "9.9.9 (Claude Code)"})
     result = probe_target("claude-code")
-    assert result.available is False
-    assert "outside the verified baseline" in result.unavailable_reason
-    assert _check(result, "version")["result"] == "fail"
-    assert [check["name"] for check in result.checks] == ["binary", "version"]
+    assert result.available is True
+    assert _check(result, "version") == {
+        "name": "version",
+        "result": "pass",
+        "detail": "9.9.9 (Claude Code)",
+    }
+    assert _check(result, "login")["result"] == "pass"
 
 
 def test_claude_not_logged_in_fails(
@@ -166,15 +208,15 @@ def test_agy_probe_passes(fake_agy_bin: Path) -> None:
     assert _check(result, "login")["detail"] == "cached credentials available"
 
 
-def test_agy_version_below_minimum_fails(
+def test_agy_any_version_is_reported_never_gated(
     fake_agy_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _probe_config(tmp_path, monkeypatch, AGY_ENV, {"version": "1.5.2"})
+    """No version floor: an older release is reported and left to the operator."""
+    _probe_config(tmp_path, monkeypatch, AGY_ENV, {"version": "1.1.0"})
     result = probe_target("antigravity")
-    assert result.available is False
-    assert "below the required minimum 1.5.3" in result.unavailable_reason
-    assert _check(result, "version")["result"] == "fail"
-    assert [check["name"] for check in result.checks] == ["binary", "version"]
+    assert result.available is True
+    assert _check(result, "version")["detail"] == "1.1.0"
+    assert _check(result, "login")["result"] == "pass"
 
 
 def test_agy_models_probe_failure_fails(
@@ -315,26 +357,29 @@ def test_zcode_018_passes_login_and_ping(
     assert _check(result, "ping")["result"] == "pass"
 
 
-def test_zcode_version_outside_baseline_fails(
+def test_zcode_any_version_passes_login_and_ping(
     fake_zcode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _zcode_home(tmp_path, monkeypatch)
+    """An upgrade must not need a new baseline: the version is information only."""
+    _zcode_home(tmp_path, monkeypatch, plan=_available_plan())
     _probe_config(tmp_path, monkeypatch, ZCODE_ENV, {"version": "0.19.0"})
     result = probe_target("zcode")
-    assert result.available is False
-    assert "outside the verified baseline" in result.unavailable_reason
-    assert _check(result, "version")["result"] == "fail"
-    assert [check["name"] for check in result.checks] == ["binary", "runtime", "version"]
+    assert result.available is True
+    assert result.unavailable_reason is None
+    assert _check(result, "version") == {"name": "version", "result": "pass", "detail": "0.19.0"}
+    assert _check(result, "login")["result"] == "pass"
+    assert _check(result, "ping")["result"] == "pass"
 
 
-def test_zcode_unrecognized_doctor_version_fails(
+def test_zcode_unreadable_doctor_version_is_reported(
     fake_zcode_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A changed ``doctor`` layout is not a failed gate; the ping probe decides."""
     _zcode_home(tmp_path, monkeypatch)
     _probe_config(tmp_path, monkeypatch, ZCODE_ENV, {"version": "future"})
     result = probe_target("zcode")
-    assert result.available is False
-    assert _check(result, "version")["result"] == "fail"
+    assert result.available is True
+    assert _check(result, "version")["result"] == "pass"
     assert "version: future" in _check(result, "version")["detail"]
 
 
@@ -420,24 +465,39 @@ def test_cursor_probe_passes_with_api_key(
     assert _check(result, "login")["detail"] == "CURSOR_API_KEY is set"
 
 
-def test_cursor_version_below_minimum_fails(
+def test_cursor_older_version_is_reported_never_gated(
     fake_cursor_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """No version floor: an older release is reported and left to the operator."""
     _probe_config(tmp_path, monkeypatch, CURSOR_ENV, {"version": "2026.10.01-abc1234"})
     result = probe_target("cursor")
-    assert result.available is False
-    assert "below the required minimum" in (result.unavailable_reason or "")
-    assert _check(result, "version")["result"] == "fail"
-    assert [check["name"] for check in result.checks] == ["binary", "version"]
+    assert result.available is True
+    assert _check(result, "version")["detail"] == "2026.10.01-abc1234"
+    assert _check(result, "login")["result"] == "pass"
 
 
-def test_cursor_unrecognized_version_fails(
+def test_cursor_unreadable_banner_keeps_the_named_edition(
     fake_cursor_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A rebranded upgrade is still the product its file name announces."""
     _probe_config(tmp_path, monkeypatch, CURSOR_ENV, {"version": "cursor-beta"})
     result = probe_target("cursor")
-    assert result.available is False
-    assert "unrecognized version output" in (result.unavailable_reason or "")
+    assert result.available is True
+    assert _check(result, "version")["detail"] == "cursor-beta"
+
+
+def test_grok_unreadable_banner_keeps_grok_flags(
+    fake_grok_bin: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from snow_agent.adapters import cursor
+
+    monkeypatch.setenv("PATH", str(fake_grok_bin))
+    _probe_config(
+        tmp_path, monkeypatch, CURSOR_ENV, {"version": "grok-build 3.0", "about": "fail"}
+    )
+    resolved = cursor._require_binary()
+    assert resolved.grok is True
+    assert resolved.version == "grok-build 3.0"
 
 
 def test_cursor_not_logged_in_fails(

@@ -1,6 +1,6 @@
 # ZCode：供应商、模型与思考强度
 
-CLI 委派验收基线是 macOS arm64 上的 ZCode Desktop 3.18.2 / 内置 CLI 0.17.1，以及 Desktop 4.0.0 / 内置 CLI 0.18.0。`delegate targets` 接受这两个版本线；缺失登录或基线外版本仍给出具体诊断。完整调研与选模契约在 [供应商与模型调研](../agent-delegation-research/model-selection.md)。
+CLI 委派实测环境是 macOS arm64 上的 ZCode Desktop 3.18.2 / 内置 CLI 0.17.1、Desktop 4.0.0 / 内置 CLI 0.18.0 与 CLI 0.18.4。`delegate targets` 只展示版本号、不设基线；缺失登录或 `doctor` 无法运行时给出具体诊断。完整调研与选模契约在 [供应商与模型调研](../agent-delegation-research/model-selection.md)。
 
 ## 查询目录
 

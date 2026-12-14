@@ -505,15 +505,80 @@ def read_counter(counter: Path) -> int:
 
 PYFAKE_OPENCODE_SHIM = '''\
 # ---- opencode CLI contract shim -------------------------------------------------
+#
+# ``probe.cli`` selects the CLI generation the fake answers as. ``current``
+# (the default, 2.x) runs against a background service: model ids come from
+# ``models``, variants through ``api model.list``, a reasoning strength is a
+# ``#variant`` suffix on ``-m`` and a stop interrupts the session through
+# ``api session.interrupt``. ``legacy`` (1.x) lists variants in
+# ``models --verbose``, takes ``--variant`` and has no ``api`` command.
 
 CONFIG_ENV = "SNOW_FAKE_OPENCODE_CONFIG"
 ARGV_DUMP_ENV = "SNOW_FAKE_OPENCODE_ARGV_DUMP"
 PROMPT_DUMP_ENV = "SNOW_FAKE_OPENCODE_DUMP_PROMPTS"
-DEFAULT_VERSION = "1.19.5"
+API_LOG_ENV = "SNOW_FAKE_OPENCODE_API_LOG"
+CURRENT_VERSION = "2.5.1"
+LEGACY_VERSION = "1.19.5"
+CURRENT_HELP = (
+    "FLAGS\\n"
+    "  --session, -s string      Session ID to continue, or to create if it does not exist\\n"
+    "  --model, -m string        Model to use in the format provider/model#variant\\n"
+)
+LEGACY_HELP = (
+    "FLAGS\\n"
+    "  --session, -s string      Session ID to continue\\n"
+    "  --model, -m string        Model in the format provider/model\\n"
+    "  --variant string          Model variant (reasoning effort, e.g., high)\\n"
+)
 
 
 def new_session_id():
     return "ses_fake-" + os.urandom(6).hex()
+
+
+def is_legacy():
+    return probe_cfg().get("cli") == "legacy"
+
+
+def catalog_items():
+    return probe_cfg().get("catalog", [])
+
+
+def api(operation):
+    """Answer one ``opencode api`` operation; False when it does not exist."""
+    if operation == "model.list":
+        items = []
+        for index, item in enumerate(catalog_items()):
+            variants = item.get("variants")
+            entry = {
+                "id": item["id"],
+                "providerID": item["providerID"],
+                "name": item.get("name", item["id"]),
+                "variants": [{"id": key} for key in variants] if isinstance(variants, dict) else [],
+                "enabled": True,
+            }
+            if index == 0:
+                # real payloads carry provider settings next to the ids
+                entry["settings"] = {"apiKey": "fake-secret-api-key"}
+            items.append(entry)
+        out({"location": {"directory": os.getcwd()}, "data": items})
+    elif operation == "model.default":
+        chosen = probe_cfg().get("default_model")
+        data = None
+        if chosen:
+            provider, _, model = chosen.partition("/")
+            data = {"id": model, "providerID": provider}
+        out({"location": {"directory": os.getcwd()}, "data": data})
+    elif operation == "session.interrupt":
+        sid = sys.argv[sys.argv.index("--param") + 1].split("=", 1)[1]
+        log = os.environ.get(API_LOG_ENV, "")
+        if log:
+            with open(log, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"operation": operation, "sessionID": sid}) + "\\n")
+        out({"interrupted": True})
+    else:
+        return False
+    return True
 
 
 def handle_probe(argv):
@@ -521,27 +586,59 @@ def handle_probe(argv):
     head = argv[0] if argv else ""
     probe = probe_cfg()
     if head == "--version":
-        sys.stdout.write(probe.get("version", DEFAULT_VERSION) + "\\n")
+        default = LEGACY_VERSION if is_legacy() else "opencode v" + CURRENT_VERSION
+        sys.stdout.write(probe.get("version", default) + "\\n")
         return True
     if head == "auth":
-        sys.stdout.write(str(probe.get("credentials", 3)) + " credentials\\n")
+        time.sleep(float(probe.get("auth_hang", 0)))
+        count = int(probe.get("credentials", 3))
+        if is_legacy():
+            sys.stdout.write(str(count) + " credentials\\n")
+        elif not count:
+            sys.stdout.write("No authenticated integrations\\n")
+        else:
+            for index in range(count):
+                sys.stdout.write("Provider " + str(index) + "   API key   stored\\n")
         return True
     if head == "debug":
         permission = probe.get("permission", {"*": "allow"})
-        if permission == "absent":
-            sys.stdout.write(json.dumps({}) + "\\n")
+        if is_legacy():
+            config = {} if permission == "absent" else {"permission": permission}
+            if probe.get("default_model"):
+                config["model"] = probe["default_model"]
+            sys.stdout.write(json.dumps(config) + "\\n")
         else:
-            sys.stdout.write(json.dumps({"permission": permission}) + "\\n")
+            info = {"providers": {"fake": {"options": {"apiKey": "fake-secret-api-key"}}}}
+            if permission != "absent":
+                info["permission"] = permission
+            sys.stdout.write(json.dumps([
+                {"type": "document", "path": "/fake/opencode.json", "info": info},
+                {"type": "directory", "path": "/fake/opencode"},
+            ]) + "\\n")
         return True
     if head == "models":
-        listing = probe.get("catalog")
-        if not isinstance(listing, list):
+        if not isinstance(probe.get("catalog"), list):
             sys.stderr.write("no fake opencode catalog\\n")
             sys.exit(1)
-        for item in listing:
-            sys.stdout.write(item["composite"] + "\\n")
-            data = {k: v for k, v in item.items() if k != "composite"}
-            sys.stdout.write(json.dumps(data, indent=2) + "\\n")
+        if "--verbose" in argv:
+            if not is_legacy():
+                sys.stdout.write("USAGE\\n  opencode models [flags]\\n")
+                sys.exit(1)
+            for item in catalog_items():
+                sys.stdout.write(item["composite"] + "\\n")
+                data = {k: v for k, v in item.items() if k != "composite"}
+                sys.stdout.write(json.dumps(data, indent=2) + "\\n")
+        else:
+            for item in catalog_items():
+                sys.stdout.write(item["composite"] + "\\n")
+        return True
+    if head == "api":
+        if not is_legacy() and api(argv[1] if len(argv) > 1 else ""):
+            return True
+        sys.stderr.write("unknown command\\n")
+        sys.exit(1)
+    if head == "run" and "--help" in argv:
+        sys.stdout.write(LEGACY_HELP if is_legacy() else CURRENT_HELP)
         return True
     return False
 

@@ -13,12 +13,13 @@ the CLI usage guide, and enforced nowhere in code. Cancellation sends SIGINT
 first (agy reports ``finished_reason: interrupted``), then escalates; the
 signal must reach the real agy PID/group, never a ``timeout`` wrapper.
 ``status=SUCCESS`` only means the turn ended; business success is decided by
-the workflow core.
+the workflow core. Releases before 1.5.3 were measured writing files outside
+the working directory; the probe reports the version and leaves that to the
+operator, since a version floor cannot speak for newer releases either.
 """
 
 from __future__ import annotations
 
-import re
 import signal
 
 from ..core.agent_adapters import (
@@ -26,6 +27,7 @@ from ..core.agent_adapters import (
     ProbeResult,
     probe_binary,
     run_probe,
+    version_check,
 )
 from ..core.errors import SnowError
 from ..core.model_catalog import parse_antigravity_catalog, split_flat_model_id
@@ -33,7 +35,6 @@ from ..core.model_selection import ModelSelection
 from ._process import JsonlProcess, spawn_jsonl_agent
 
 AGENT_NAME = "antigravity"
-MINIMUM_VERSION = (1, 5, 3)
 STOP_SEQUENCE = ((signal.SIGINT, 10.0), (signal.SIGTERM, 5.0), (signal.SIGKILL, 5.0))
 _BASE_ARGV = ("--dangerously-skip-permissions", "--output-format", "stream-json")
 _EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
@@ -133,23 +134,8 @@ def selection_args(selection: ModelSelection) -> list[str]:
     return argv
 
 
-def _version_supported(version: str) -> tuple[bool, str]:
-    match = re.search(r"(\d+)\.(\d+)\.(\d+)", version)
-    if not match:
-        return False, f"unrecognized version output: {version.strip()!r}"
-    triple = tuple(int(part) for part in match.groups())
-    if triple >= MINIMUM_VERSION:
-        return True, ""
-    dots = ".".join(str(part) for part in triple)
-    return (
-        False,
-        f"version {dots} is below the required minimum 1.5.3 (1.1.x writes files"
-        " outside the working directory)",
-    )
-
-
 def probe() -> ProbeResult:
-    """Check binary, minimum version and cached credentials (``agy models``)."""
+    """Check binary, version and cached credentials (``agy models``)."""
     result = ProbeResult(agent=AGENT_NAME, available=True)
     binary, reason = probe_binary("agy")
     if binary is None:
@@ -166,14 +152,7 @@ def probe() -> ProbeResult:
         result.unavailable_reason = reason
         result.checks.append({"name": "version", "result": "fail", "detail": reason})
         return result
-    ok, detail = _version_supported(version)
-    result.checks.append(
-        {"name": "version", "result": "pass" if ok else "fail", "detail": detail or version.strip()}
-    )
-    if not ok:
-        result.available = False
-        result.unavailable_reason = detail
-        return result
+    result.checks.append(version_check(version))
     try:
         models = run_probe([binary, "models"], timeout_s=60.0)
         authenticated = models.returncode == 0 and bool(models.stdout.strip())

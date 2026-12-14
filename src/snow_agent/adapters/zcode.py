@@ -43,13 +43,13 @@ from ..core.agent_adapters import (
     ProbeResult,
     probe_binary,
     run_probe,
+    version_check,
 )
 from ..core.errors import SnowError
 from ..core.model_catalog import parse_zcode_catalog
 from ._process import JsonlProcess, spawn_jsonl_agent
 
 AGENT_NAME = "zcode"
-ACCEPTED_VERSIONS = (("0", "17"), ("0", "18"))
 STOP_SEQUENCE = ((signal.SIGTERM, 10.0), (signal.SIGKILL, 5.0))
 # Deployment parameter for non-bundle installs (and tests): an explicit
 # override wins even when it points at a missing file, so a wrong value fails
@@ -356,20 +356,6 @@ def _catalog_launch_env(
         overrides[BUILTIN_PROVIDER_ENV] = str(path)
         return overrides
     return _provider_env(cjs, env)
-
-
-def _version_supported(version: str) -> tuple[bool, str]:
-    match = re.match(r"^(\d+)\.(\d+)\.\d+$", version.strip())
-    if not match:
-        return False, f"unrecognized version output: {version.strip()!r}"
-    pair = (match.group(1), match.group(2))
-    if pair in ACCEPTED_VERSIONS:
-        return True, ""
-    return (
-        False,
-        f"version {pair[0]}.{pair[1]}.x is outside the verified baseline"
-        " (0.17.1 and 0.18.0); upgrade acceptance has not been run for it",
-    )
 
 
 def _state_dir() -> Path:
@@ -698,7 +684,7 @@ def catalog() -> dict:
 
 
 def probe() -> ProbeResult:
-    """Check bundle CLI, node runtime, version baseline, login and entitlement."""
+    """Check bundle CLI, node runtime, version, login and entitlement."""
     result = ProbeResult(agent=AGENT_NAME, available=True, note=NOTE)
     cjs, reason = discover_cjs()
     if cjs is None:
@@ -720,16 +706,12 @@ def probe() -> ProbeResult:
         version = match.group(1) if match else ""
         detail = version or (doctor.stderr or doctor.stdout).strip()[-_STDERR_TAIL:]
     except Exception as err:  # noqa: BLE001 - probe reports, never raises
-        version = ""
         detail = f"zcode doctor failed: {err}"
-    ok, gate = _version_supported(version) if version else (False, detail)
-    result.checks.append(
-        {"name": "version", "result": "pass" if ok else "fail", "detail": gate or version}
-    )
-    if not ok:
         result.available = False
-        result.unavailable_reason = gate
+        result.unavailable_reason = detail
+        result.checks.append({"name": "version", "result": "fail", "detail": detail})
         return result
+    result.checks.append(version_check(detail))
     credentials = _state_dir() / "credentials.json"
     logged_in = credentials.is_file()
     result.checks.append(

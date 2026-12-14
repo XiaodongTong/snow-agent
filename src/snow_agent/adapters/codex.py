@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import signal
 import subprocess
 import time
@@ -31,29 +30,15 @@ from ..core.agent_adapters import (
     ProbeResult,
     probe_binary,
     run_probe,
+    version_check,
 )
 from ..core.errors import SnowError
 from ..core.model_catalog import parse_codex_catalog
 from ..core.model_selection import ModelSelection
 
 AGENT_NAME = "codex"
-ACCEPTED_VERSIONS = (("0", "166"), ("0", "167"))
 _GRACE_S = 10.0
 _STDERR_TAIL_BYTES = 8192
-
-
-def _version_supported(version: str) -> tuple[bool, str]:
-    match = re.match(r"^codex-cli\s+(\d+)\.(\d+)\.", version)
-    if not match:
-        return False, f"unrecognized version output: {version.strip()!r}"
-    pair = (match.group(1), match.group(2))
-    if pair in ACCEPTED_VERSIONS:
-        return True, ""
-    return (
-        False,
-        f"version {pair[0]}.{pair[1]}.x is outside the verified baseline"
-        " (0.166.x/0.167.x); upgrade acceptance has not been run for it",
-    )
 
 
 def _config_model_keys() -> dict[str, Any]:
@@ -178,7 +163,7 @@ def selection_args(selection: ModelSelection) -> list[str]:
 
 
 def probe() -> ProbeResult:
-    """Check binary, verified version baseline and subscription login state."""
+    """Check binary, version and subscription login state."""
     result = ProbeResult(agent=AGENT_NAME, available=True)
     binary, reason = probe_binary("codex")
     if binary is None:
@@ -195,14 +180,7 @@ def probe() -> ProbeResult:
         result.unavailable_reason = reason
         result.checks.append({"name": "version", "result": "fail", "detail": reason})
         return result
-    ok, detail = _version_supported(version)
-    result.checks.append(
-        {"name": "version", "result": "pass" if ok else "fail", "detail": detail or version.strip()}
-    )
-    if not ok:
-        result.available = False
-        result.unavailable_reason = detail
-        return result
+    result.checks.append(version_check(version))
     try:
         login = run_probe([binary, "login", "status"])
         logged_in = login.returncode == 0

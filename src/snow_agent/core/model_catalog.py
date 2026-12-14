@@ -147,31 +147,73 @@ def parse_opencode_models_verbose(text: str) -> dict[str, dict[str, Any]]:
     return entries
 
 
-def parse_opencode_catalog(text: str, config_model: str | None) -> dict[str, Any]:
+def parse_opencode_listing(text: str) -> list[str]:
+    """The ``provider/model`` ids of ``opencode models``, one per line."""
+    ids: list[str] = []
+    for line in text.splitlines():
+        tokens = line.split()
+        if tokens and re.fullmatch(r"[\w.-]+/[\w.-]+", tokens[0]):
+            ids.append(tokens[0])
+    return ids
+
+
+def parse_opencode_model_list(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Variant keys per ``provider/model`` from ``opencode api model.list``.
+
+    The native payload carries provider settings including credentials;
+    only the ids and the variant keys survive here.
+    """
+    data = payload.get("data") if isinstance(payload, dict) else None
+    entries: dict[str, dict[str, Any]] = {}
+    for item in data if isinstance(data, list) else []:
+        if not isinstance(item, dict):
+            continue
+        provider, model = item.get("providerID"), item.get("id")
+        if not isinstance(provider, str) or not isinstance(model, str):
+            continue
+        keys = [
+            variant["id"]
+            for variant in item.get("variants") or []
+            if isinstance(variant, dict) and isinstance(variant.get("id"), str)
+        ]
+        entries[f"{provider}/{model}"] = {"variants": keys}
+    return entries
+
+
+def opencode_default(composite: str) -> dict[str, Any]:
+    """The default-model block of one ``provider/model`` id."""
+    provider, _, model = composite.partition("/")
+    return {"provider": provider or None, "model": model}
+
+
+def build_opencode_catalog(
+    entries: dict[str, dict[str, Any]],
+    default: dict[str, Any] | None,
+    *,
+    source_command: str,
+) -> dict[str, Any]:
     """Normalize the opencode catalog; variants are the reasoning strengths.
 
-    ``opencode run -m provider/model --variant <key>`` consumes one flat
-    ``provider/model`` id plus one variant key from the model's ``variants``
-    object, so a provider id is required whenever a model is specified.
+    ``entries`` maps each ``provider/model`` to its ``variants`` object (or
+    list of variant keys). A model is passed to ``-m`` as that flat id and
+    its reasoning strength is one variant key, so a provider id is required
+    whenever a model is specified.
     """
     groups: dict[str, list[dict[str, Any]]] = {}
-    for composite, data in parse_opencode_models_verbose(text).items():
+    for composite, data in entries.items():
         provider, _, model = composite.partition("/")
         variants = data.get("variants")
-        keys = sorted(variants.keys()) if isinstance(variants, dict) else None
-        groups.setdefault(provider, []).append(
-            _model_entry(model, reasoning=keys)
-        )
+        if isinstance(variants, dict):
+            keys = sorted(str(key) for key in variants)
+        else:
+            keys = sorted(str(key) for key in variants or [])
+        groups.setdefault(provider, []).append(_model_entry(model, reasoning=keys))
     for models in groups.values():
         models.sort(key=lambda item: item["model"])
-    default: dict[str, Any] | None = None
-    if config_model:
-        provider, _, model = config_model.partition("/")
-        default = {"provider": provider or None, "model": model}
     return {
         "agent": "opencode",
         "source": "cli-catalog",
-        "source_command": "opencode models --verbose",
+        "source_command": source_command,
         "provider_mode": "required",
         "fast_supported": False,
         "providers": [
@@ -181,7 +223,7 @@ def parse_opencode_catalog(text: str, config_model: str | None) -> dict[str, Any
         "default": default,
         "notes": (
             "A model is selected as provider/model; the reasoning strength is"
-            " the --variant key. The listing mixes the models.dev directory"
+            " one of its variant keys. The listing mixes the models.dev directory"
             " with credential and user-config providers, so its composition"
             " follows the device's configuration."
         ),

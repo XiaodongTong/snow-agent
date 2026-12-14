@@ -126,6 +126,20 @@ def run_probe(argv: list[str], *, timeout_s: float = 30.0) -> subprocess.Complet
     )
 
 
+def version_check(output: str) -> dict[str, Any]:
+    """The ``version`` check of a probe: the installed version, never a gate.
+
+    Availability is left to the checks that exercise the CLI; comparing the
+    number against a list of accepted versions would reject every upgrade of
+    the target before Snow had a chance to run on it.
+    """
+    return {
+        "name": "version",
+        "result": "pass",
+        "detail": " ".join(output.split())[:200] or "no version output",
+    }
+
+
 # Delivered adapter modules by agent name (lazy imports keep the module
 # importable without every target's adapter on the import path).
 _ADAPTER_MODULES = {
@@ -204,6 +218,19 @@ def stop_sequence(agent: str) -> tuple[tuple[int, float], ...]:
     return getattr(_adapter_module(agent), "STOP_SEQUENCE", default)
 
 
+def settle_session(agent: str, session_id: str | None) -> None:
+    """Stop a native session whose turn may outlive its process group.
+
+    Called once the group is gone. Only a target that executes outside the
+    launched process needs this (OpenCode's background service); adapters
+    without a ``settle_session`` own the turn in the process group and do
+    nothing.
+    """
+    if not session_id or agent not in adapter_registry():
+        return
+    getattr(_adapter_module(agent), "settle_session", lambda _session_id: None)(session_id)
+
+
 def native_viewer(agent: str, session_id: str) -> tuple[str, str]:
     """Per-product (command, hint) for inspecting a native conversation."""
     if agent == "codex":
@@ -214,10 +241,11 @@ def native_viewer(agent: str, session_id: str) -> tuple[str, str]:
         )
     if agent == "opencode":
         return (
-            f"opencode export {session_id}",
-            "On the execution device run 'opencode export <session-id>' for a"
-            " read-only dump of the native conversation; pause/block this task"
-            " before resuming it interactively.",
+            f"opencode session export {session_id}",
+            "On the execution device run 'opencode session export <session-id>'"
+            " ('opencode export <session-id>' before 2.x) for a read-only dump"
+            " of the native conversation; pause/block this task before resuming"
+            " it interactively.",
         )
     if agent == "claude-code":
         return (
@@ -266,5 +294,7 @@ __all__ = [
     "stop_sequence",
     "probe_target",
     "run_probe",
+    "settle_session",
     "validate_agent_name",
+    "version_check",
 ]

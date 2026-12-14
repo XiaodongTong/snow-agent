@@ -299,7 +299,8 @@ class Worker(_PendingRounds):
     def _stop_agent(self) -> None:
         if self.proc is not None:
             self.proc.stop()
-        delegation.stop_task_agents(self.store, self.store.get_task(self.task_id))
+        # this worker has just stopped the round it owned, adopted or fresh
+        delegation.stop_task_agents(self.store, self.store.get_task(self.task_id), settle=True)
 
     def _verify_all_agent_groups_stopped(self) -> bool:
         """A stop only concludes after every writer is confirmed gone."""

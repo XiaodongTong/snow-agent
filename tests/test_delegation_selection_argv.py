@@ -272,13 +272,29 @@ def oc_harness(
             "providerID": "zai",
             "name": "GLM 5.3",
             "variants": {"low": {"reasoningEffort": "low"}, "high": {"reasoningEffort": "high"}},
-        }
+        },
+        {
+            "composite": "opencode-go/glm-5.3-flash",
+            "id": "glm-5.3-flash",
+            "providerID": "opencode-go",
+            "name": "GLM 5.3 Flash",
+            "variants": {},
+        },
     ]
+    instance.config["probe"]["default_model"] = "zai/glm-5.3"
     instance._write_config()
     instance.start_daemon()
     yield instance
     instance.stop_daemon()
     shutil.rmtree(config_dir, ignore_errors=True)
+
+
+def _models_by_id(catalog: dict) -> dict[str, dict]:
+    return {
+        entry["model"]: entry
+        for group in catalog["providers"]
+        for entry in group["models"]
+    }
 
 
 def test_opencode_selection_applied_on_start_and_resume_rounds(
@@ -292,6 +308,48 @@ def test_opencode_selection_applied_on_start_and_resume_rounds(
         "model": "glm-5.3",
         "reasoning": "high",
     }
+    oc_harness.wait_for(submitted["task_id"], "completed")
+    session = matrix.fake_session_id(oc_harness.store(), submitted["task_id"])
+    lines = matrix.argv_lines(oc_harness)
+    assert len(lines) == 2
+    # 2.x takes the reasoning strength as a #variant suffix on the model id
+    assert lines[0] == [
+        "run", "-m", "zai/glm-5.3#high", "--format", "json", "--auto",
+    ]
+    assert lines[1] == [
+        "run", "-s", session, "-m", "zai/glm-5.3#high", "--format", "json", "--auto",
+    ]
+
+
+def test_opencode_catalog_served_through_delegate_models(
+    oc_harness: OpenCodeSelectionHarness,
+) -> None:
+    """2.x: ids from ``models``, variants and the default from ``api``."""
+    catalog = delegate_models("opencode")
+    assert catalog["source"] == "cli-catalog"
+    assert catalog["source_command"] == "opencode models + opencode api model.list"
+    assert catalog["default"] == {"provider": "zai", "model": "glm-5.3"}
+    models = _models_by_id(catalog)
+    assert models["glm-5.3"]["reasoning"] == ["high", "low"]
+    assert models["glm-5.3-flash"]["reasoning"] == []
+    # the native model list carries provider credentials; none reach the catalog
+    assert "fake-secret-api-key" not in str(catalog)
+
+
+def test_opencode_legacy_cli_keeps_the_variant_flag(
+    oc_harness: OpenCodeSelectionHarness, tmp_path: Path
+) -> None:
+    """A 1.x CLI still lists ``--variant``; its verbose listing feeds the catalog."""
+    oc_harness.config["probe"]["cli"] = "legacy"
+    oc_harness._write_config()
+    catalog = delegate_models("opencode")
+    assert catalog["source_command"] == "opencode models --verbose"
+    assert catalog["default"] == {"provider": "zai", "model": "glm-5.3"}
+    assert _models_by_id(catalog)["glm-5.3"]["reasoning"] == ["high", "low"]
+
+    repo = loop.make_repo(tmp_path / "repo")
+    oc_harness.add_project(repo)
+    submitted = oc_harness.submit(repo, provider="zai", model="glm-5.3", reasoning="high")
     oc_harness.wait_for(submitted["task_id"], "completed")
     session = matrix.fake_session_id(oc_harness.store(), submitted["task_id"])
     lines = matrix.argv_lines(oc_harness)
