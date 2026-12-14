@@ -23,7 +23,7 @@ from .errors import SnowError
 SELECTION_FILENAME = "model-selection.json"
 
 #: Agents whose start argv accepts an explicit provider override.
-_PROVIDER_AGENTS = frozenset({"codex", "opencode"})
+_PROVIDER_AGENTS = frozenset({"codex", "opencode", "snow"})
 
 #: Agents whose CLI can request the fast speed tier today.
 _FAST_AGENTS = frozenset(("codex", *GROK_BUILD_NAMES))
@@ -127,13 +127,18 @@ def validate_for_agent(agent: str, selection: ModelSelection) -> None:
                 " ZCode selection contract.",
             ),
         )
+    if agent == "snow" and selection.provider and not selection.model:
+        raise SnowError(
+            "invalid_model_selection", "Snow needs --model when --provider is supplied.",
+            next_steps=("Use the configured id from 'snow-agent delegate models --agent snow'.",),
+        )
     if selection.provider and agent not in _PROVIDER_AGENTS:
         raise SnowError(
             "model_option_unsupported",
             f"Agent {agent!r} has no provider dimension; --provider is not"
             " accepted for it.",
             next_steps=(
-                f"Pass --model without --provider for {agent}, or pick codex /"
+                f"Pass --model without --provider for {agent}, or pick snow / codex /"
                 " opencode when the provider matters.",
             ),
         )

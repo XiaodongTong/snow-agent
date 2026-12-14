@@ -97,6 +97,8 @@ TUI 用户可见文本(错误码 `error[code]:` 等)必须字面渲染:状态与
 
 ## 委派任务生命周期回归
 
+- `tests/test_delegation_loop_snow.py` 通过本地模型端点驱动真实 Snow CLI、Bash、阶段上报与 Git 受控提交，核对默认模型和档位、同会话续接、free 模式单任务覆盖以及限额恢复时工具只执行一次。
+
 - 预算重试、统一停止(pause/cancel/delete + 程序回滚)、分页与历史归档在两层验证:`tests/test_task_lifecycle.py`(单元层:真实 SQLite/git,无 daemon——预算计数与重置、队尾 resume、回滚归属与拒绝、删除墓碑、19/20/21 条保留边界、归档索引重建、v1→v2 迁移与备份、未来版本拒绝)与 `tests/test_delegation_loop*.py`、`tests/test_delegation_recovery.py`(真实 daemon + Worker + IPC + 脚本化 Agent:三次预算收敛为 paused、退避持久化跨 daemon 重启、paused 释放队列、停止回滚运行中任务、多轮 preflight 收敛、宽限期内迟到上报被接受而过期上报被拒、方案正文不进提示词/日志/任务库/查询、信封目标缺会话时的新会话提交)。交付分支绑定、跨目录 FIFO、合回与部分合回后拒绝释放队列在 `tests/test_delivery_target.py`(真实 git + TaskStore,无 daemon);隔离 worktree 上连续两个任务经 `--deliver-from` 合回原分支在 `tests/test_delegation_loop.py`。
 - 委派 E2E 定时参数在测试夹具中通过环境变量注入更短周期（`SNOW_TASK_RETRY_DELAYS_S=0.6,1.0`、`SNOW_TASK_REPORT_GRACE_S=2.0`、`SNOW_DAEMON_TICK_S=0.1`、`SNOW_WORKER_POLL_S=0.05`、`SNOW_WORKER_LOCK_RETRY_S=0.5`），daemon/Worker 子进程继承读取，生产默认值不变，不引入生产开关；配置目录通过 `tempfile.mkdtemp(..., dir="/tmp")` 隔离，保证短 Unix socket 路径与并发安全。
 - 停止矩阵按状态覆盖:尚未执行(直接转换)、运行中(worker 收尾)、停止后与终态;归档/删除路径断言幂等键墓碑与 seq 不复用。

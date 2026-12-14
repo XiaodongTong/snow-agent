@@ -65,7 +65,7 @@ class ModelEntry:
         return self.provider_name or self.provider
 
 
-def _parse_document(text: str, config_path: Path) -> tuple[list[ModelEntry], str | None]:
+def _parse_document(text: str, config_path: Path) -> tuple[list[ModelEntry], str | None, object]:
     try:
         doc = yaml.safe_load(text)
     except yaml.YAMLError as err:
@@ -127,7 +127,7 @@ def _parse_document(text: str, config_path: Path) -> tuple[list[ModelEntry], str
             ),
             details={"config_path": str(config_path)},
         )
-    return entries, _parse_default_model(doc, config_path, seen_ids)
+    return entries, _parse_default_model(doc, config_path, seen_ids), doc.get("default_thinking")
 
 
 def _parse_entry(

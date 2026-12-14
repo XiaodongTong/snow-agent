@@ -41,7 +41,12 @@ GOAL_ONLY_FLAGS = (
 
 def split_agent_run_mode(parsed: ParsedInvocation) -> str:
     """``"task"`` or ``"goal"``; raises ``invalid_arguments`` on conflicts."""
-    has_task = "--task" in parsed.options
+    if "--task" in parsed.options and "--task-stdin" in parsed.options:
+        raise SnowError(
+            "invalid_arguments", "Use either --task or --task-stdin.",
+            next_steps=("Choose a single source for the task text.",),
+        )
+    has_task = "--task" in parsed.options or "--task-stdin" in parsed.options
     has_goal = "--goal" in parsed.options
     goal_only = [
         flag
@@ -142,6 +147,7 @@ def run_goal_command(parsed: ParsedInvocation) -> int:
         budget=budget,
         config_path=parsed.options.get("--config"),
         model_id=parsed.options.get("--model"),
+        reasoning=parsed.options.get("--reasoning"),
         cwd=parsed.options.get("--cwd"),
         session_id=parsed.options.get("--session"),
         continue_latest=bool(parsed.options.get("--continue")),

@@ -171,6 +171,7 @@ def agent_run_task(
     *,
     session_id: str | None = None,
     continue_latest: bool = False,
+    reasoning: str | None = None,
     report_recovery: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run one foreground agent task and its background continuations.
@@ -196,6 +197,7 @@ def agent_run_task(
         cwd=cwd,
         session_id=session_id,
         continue_latest=continue_latest,
+        reasoning=reasoning,
         mode="run",
     )
     controller = opened.controller
@@ -319,6 +321,7 @@ def agent_run_goal(
     cwd: str | None = None,
     session_id: str | None = None,
     continue_latest: bool = False,
+    reasoning: str | None = None,
     report_recovery: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run one foreground goal loop (worker rounds until checks and the
@@ -335,6 +338,7 @@ def agent_run_goal(
         cwd=cwd,
         session_id=session_id,
         continue_latest=continue_latest,
+        reasoning=reasoning,
         report_recovery=report_recovery,
         build_session=lambda entry, tools, **kwargs: _call_session_factory(
             _build_session, entry, tools, **kwargs

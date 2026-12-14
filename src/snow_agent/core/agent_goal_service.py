@@ -100,6 +100,7 @@ def agent_run_goal(
     cwd: str | None = None,
     session_id: str | None = None,
     continue_latest: bool = False,
+    reasoning: str | None = None,
     report_recovery: Callable[[str], None] | None = None,
     build_session: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
@@ -130,6 +131,7 @@ def agent_run_goal(
         cwd=cwd,
         session_id=session_id,
         continue_latest=continue_latest,
+        reasoning=reasoning,
         mode="run",
     )
     controller = opened.controller

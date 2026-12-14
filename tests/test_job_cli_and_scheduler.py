@@ -284,7 +284,7 @@ def test_job_run_now_reentry_guard(
     assert json.loads(capsys.readouterr().out)["error"]["code"] == "job_already_running"
 
 
-@pytest.mark.parametrize("agent", ["codex", "cursor", "grok", "grok-build"])
+@pytest.mark.parametrize("agent", ["snow", "codex", "cursor", "grok", "grok-build"])
 def test_job_delegate_action_lands_in_task_fifo(
     snow_config: Path,
     capsys: pytest.CaptureFixture,
@@ -295,7 +295,8 @@ def test_job_delegate_action_lands_in_task_fifo(
     """A delegate action submits through the daemon like any other caller."""
     from snow_agent.runtime.daemon import DaemonControl
 
-    request.getfixturevalue("fake_codex_bin" if agent == "codex" else "fake_grok_bin")
+    if agent != "snow":
+        request.getfixturevalue("fake_codex_bin" if agent == "codex" else "fake_grok_bin")
     _register_command()
     workspace = snow_config.parent / "ws"
     workspace.mkdir(exist_ok=True)

@@ -1,6 +1,6 @@
 # 委派目标的供应商、模型与思考强度目录
 
-六个委派目标（Codex、OpenCode、Claude Code、Antigravity、ZCode、Grok Build）的模型目录与单任务选模实测。实测环境为本机 macOS arm64，各 CLI 版本和验证日期见分篇。
+实测环境为本机 macOS arm64，各 CLI 版本和验证日期见分篇。
 
 Snow 已按本结论交付对应产品能力：`snow-agent delegate models --agent AGENT` 返回下表规范化目录；`delegate submit` 接受 `--provider/--model/--reasoning/--fast`。Codex、OpenCode、Claude Code 与 Antigravity 在未指定时保持目标自己的当前模型。Grok Build 与 ZCode 用版本化策略 `src/snow_agent/core/delegation_model_policy.json` 在执行端账号的可见型号里选择，不把原生当前值或新出现的目录项自动当成允许项。ZCode 接受任务级 `--model`，不接受 `--provider`、`--reasoning` 和 `--fast`。现行命令契约见 [CLI 使用指南](../cli-usage.md)。
 
@@ -8,6 +8,7 @@ Snow 已按本结论交付对应产品能力：`snow-agent delegate models --age
 
 | 目标 | 供应商 | 模型 | 思考强度 | fast 层 | 账号可用性 | 默认值 |
 | --- | --- | --- | --- | --- | --- | --- |
+| Snow | 执行设备 `models.yaml` 中的 provider | `agent models --json` 的 `id` | `reasoning_levels` | 不支持 | 离线列出已配置模型 | 上次保存的 `default_model`、`default_thinking`，未设默认模型时选第一项 |
 | Codex | config `[model_providers.*]`，账号目录无需指定（[codex](codex.md)） | `codex debug models` JSON，12 个 slug（2 个 hide） | 每个 slug 的 `supported_reasoning_levels[].effort` | 每个模型带 `additional_speed_tiers:["fast"]`（`service_tier="priority"`，实际生效待验证） | 目录即账号视角 | config `model` / `model_reasoning_effort`（TUI 上次选择） |
 | OpenCode | `opencode models` 的 `provider/model`，按 `/` 前的 provider 分组（[opencode](opencode.md)） | 同命令，`provider/model` 复合 id | 每个模型的 variant 键：2.x 取自 `opencode api model.list`，2.x 之前取自 `models --verbose` | 不支持 | models.dev 目录 + 凭据/自定义 provider 混合，随设备配置变化 | 2.x 为 `opencode api model.default`（`run` 不带 `-m` 时的选择），2.x 之前为 config `model` |
 | Claude Code | 无供应商维度，由设备登录/中转配置决定 | 无头无目录；`--model` 收别名（fable/opus/sonnet/haiku）或全名透传 | `--effort` 固定档位 low/medium/high/xhigh/max（help 静态面） | 不支持（usage 里有 `speed` 字段，无 CLI 入口） | 不可枚举，实际生效模型由回执 `modelUsage` 记录 | settings env `ANTHROPIC_MODEL`（若设）或 CLI 当前选择 |
@@ -19,6 +20,7 @@ Snow 已按本结论交付对应产品能力：`snow-agent delegate models --age
 
 | 目标 | provider | model | reasoning | fast | 续接语义 | 关键限制 |
 | --- | --- | --- | --- | --- | --- | --- |
+| Snow | 可选，须与模型一起指定 | 配置 ID，可含供应商前缀 | `--reasoning LEVEL` | 不支持 | `agent run --session ID` | 任务覆盖不改写默认值 |
 | Codex | `-c model_provider='<id>'`（键已验证识别；未知 provider 原生报错） | `exec -m <slug>`，rollout `turn_context.model` 实证 | `-c model_reasoning_effort='<level>'`，`turn_context.effort` 实证 | `-c service_tier='priority'`（键已验证识别，实际提速待验证） | `exec resume` 接受同一组 `-m/-c` | 目录可读时提交值先经 Snow 校验；不可读时透传由原生报错 |
 | OpenCode | `-m provider/model` 复合（必须成组），server log `llm.runtime selected` 实证 | 同左 | 2.x 为 `-m provider/model#variant`，会话导出的 `model.variant` 实证；CLI 的 `run --help` 仍列出 `--variant` 时（2.x 之前）改用 `--variant <key>`，仅 help 与目录佐证 | 不支持 | `run -s <id>` 接受同一组 `-m` | provider 不在目录时透传（可能是 config 自定义 provider）；2.x 对不存在的档位返回 `provider.no-route` 并以退出码 1 结束 |
 | Claude Code | 不接受 | `--model <别名或全名>`，回执 `modelUsage` 实证（别名经中转映射为实际模型） | `--effort <level>`，接受已验证，实际档位效果无法与账号侧区分 | 不接受 | `--resume` 轮同样附加（help 层面；真实续接未复测） | 目录不可枚举，值透传；`modelUsage` 是唯一生效证据 |
@@ -28,9 +30,9 @@ Snow 已按本结论交付对应产品能力：`snow-agent delegate models --age
 
 ## Snow 侧规范化目录
 
-`delegate models` 把六个目标的原生目录归一为 `{agent, source, source_command, provider_mode, fast_supported, providers:[{provider, models:[{model, reasoning, default_reasoning, fast, base?}]}], default, notes}`：
+`delegate models` 把各目标的原生目录归一为 `{agent, source, source_command, provider_mode, fast_supported, providers:[{provider, models:[{model, reasoning, default_reasoning, fast, base?}]}], default, notes}`：
 
-- `source` 取 `cli-catalog`（Codex、OpenCode、Antigravity、Grok Build 的实时查询）、`static-help`（claude-code）或 `account-plan` / `builtin-catalog`（zcode，实时余额权益与内置套餐规则分组目录）。
+- `source` 取 `models.yaml`（Snow）、`cli-catalog`（Codex、OpenCode、Antigravity、Grok Build 的实时查询）、`static-help`（claude-code）或 `account-plan` / `builtin-catalog`（zcode，实时余额权益与内置套餐规则分组目录）。
 - `provider_mode` 取 `none/optional/required`，与指定表的 provider 列一致。
 - 查询失败以结构化 `agent_catalog_unavailable` / `agent_binary_missing` 报错；适配器在校验选模时读不到目录一律透传，由原生 CLI 报错。
 - 思考强度统一记在 `reasoning`；日期版 Cursor / Antigravity 的扁平 id 同时保留 `base`/`fast`/逐条 id（任何一条都能原样传给目标 CLI）。

@@ -18,7 +18,7 @@
 | ZCode 内置 CLI(随桌面 App 分发,无头实测) | `node zcode.cjs --prompt --json`(+ `--target` / `--resume` / `--attach`) | 条件支持 (无头主链路已完整实测) | [zcode-cli.md](zcode-cli.md) |
 | Grok Build | `grok`（兼容 `cursor-agent`），以 `cursor`、`grok` 或 `grok-build` 委派 | 真实无头写文件与同会话续接通过；假 CLI 覆盖 coding 和 free | [cursor.md](cursor.md) |
 
-ZCode 供应商目录、实时权益、任务选模与续接限制见 [供应商与模型调研](model-selection.md)；六目标的供应商-模型-思考强度目录与单任务指定调研见 [docs/agent-provider-models/](../agent-provider-models/README.md)，对应 Snow 的 `delegate models` 查询与 `delegate submit` 选模选项。
+ZCode 供应商目录、实时权益、任务选模与续接限制见 [供应商与模型调研](model-selection.md)；各目标的供应商-模型-思考强度目录与单任务指定调研见 [docs/agent-provider-models/](../agent-provider-models/README.md)，对应 Snow 的 `delegate models` 查询与 `delegate submit` 选模选项。
 
 ## 横向要点
 

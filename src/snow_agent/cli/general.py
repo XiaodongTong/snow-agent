@@ -63,7 +63,10 @@ def _cmd_skill(parsed: ParsedInvocation) -> int:
         emit_json(success_envelope(result))
         return 0
     installations = result["installations"]
-    print(f"Installed snow Skill into {len(installations)} agent(s):")
+    if any(item["status"] == "builtin" for item in installations):
+        print("Snow Skill locations:")
+    else:
+        print(f"Installed snow Skill into {len(installations)} agent(s):")
     for item in installations:
         print(f"  {item['agent']}: {item['path']} ({_skill_status_label(item)})")
     print("  next: snow-agent --help")

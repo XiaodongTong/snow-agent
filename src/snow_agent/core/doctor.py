@@ -1000,9 +1000,9 @@ def _check_adapters(timeout_s: float) -> list[dict[str, Any]]:
                 "adapters.summary",
                 "Delegation targets",
                 "warn",
-                "No delegation target CLI is installed on this device.",
+                "No delegation target is available on this device.",
                 next_steps=(
-                    "Install at least one supported coding agent CLI"
+                    "Configure Snow with agent setup or install a supported coding agent CLI"
                     " (Codex, OpenCode, Claude Code, Antigravity, ZCode or Grok Build).",
                 ),
             )

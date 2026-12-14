@@ -66,6 +66,7 @@ class ModelsConfig:
     entries: tuple[ModelEntry, ...]
     default_id: str | None
     config_path: Path
+    saved_thinking: ThinkingChoice | None = None
 
 
 @dataclass(frozen=True)
@@ -82,6 +83,13 @@ class ThinkingChoice:
     effort: str | None = None
     enabled: bool | None = None
     budget_tokens: int | None = None
+
+    @property
+    def value(self) -> str:
+        """Stable CLI value independent of the display label."""
+        if self.kind == "toggle":
+            return "on" if self.enabled else "off"
+        return self.effort or str(self.budget_tokens)
 
 
 _BUDGET_LEVELS = (2048, 4096, 8192, 16384)
@@ -168,6 +176,36 @@ def default_thinking(entry: ModelEntry) -> ThinkingChoice | None:
     return choices[0] if choices else None
 
 
+def select_reasoning(entry: ModelEntry, value: str) -> ThinkingChoice:
+    choices = thinking_choices(entry)
+    for choice in choices:
+        if choice.value == value:
+            return choice
+    raise SnowError(
+        "invalid_reasoning",
+        f"Model {entry.id!r} does not offer reasoning level {value!r}.",
+        next_steps=("Use a level from 'snow-agent agent models --json' or omit --reasoning.",),
+        details={"model": entry.id, "reasoning_levels": [c.value for c in choices]},
+    )
+
+
+def _saved_thinking(entry: ModelEntry, raw: object) -> ThinkingChoice | None:
+    """Ignore a saved choice the configured default model no longer offers."""
+    if not isinstance(raw, dict):
+        return None
+    kind = raw.get("kind")
+    for choice in thinking_choices(entry):
+        if choice.kind != kind:
+            continue
+        if kind == "effort" and choice.effort == raw.get("effort"):
+            return choice
+        if kind == "toggle" and choice.enabled is raw.get("enabled"):
+            return choice
+        if kind == "budget" and choice.budget_tokens == raw.get("budget_tokens"):
+            return choice
+    return None
+
+
 def load_models_config(path: str | Path | None = None) -> ModelsConfig:
     """Load and validate the model configuration document.
 
@@ -205,8 +243,10 @@ def load_models_config(path: str | Path | None = None) -> ModelsConfig:
             "Check the file permissions, or pass --config PATH pointing at a readable file.",
         ) from err
 
-    entries, default_id = _parse_document(text, config_path)
+    entries, default_id, saved = _parse_document(text, config_path)
     config = ModelsConfig(entries=tuple(entries), default_id=default_id, config_path=config_path)
+    if default_id is not None and saved is not None:
+        config.saved_thinking = _saved_thinking(select_model(config), saved)
     log_event(
         "agent_models_config_loaded",
         config_path=str(config_path),
@@ -308,6 +348,11 @@ def describe_models(config: ModelsConfig) -> list[dict[str, Any]]:
             "protocol": entry.protocol,
             "model": entry.model,
             "reasoning": entry.reasoning,
+            "reasoning_levels": [choice.value for choice in thinking_choices(entry)],
+            "default_reasoning": (
+                config.saved_thinking.value
+                if entry.id == config.default_id and config.saved_thinking else None
+            ),
             "context_window": entry.context_window,
             "default": entry.id == effective,
         }

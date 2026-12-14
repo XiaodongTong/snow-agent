@@ -267,7 +267,10 @@ def test_doctor_hosts_broken_config_fails(snow_config: Path) -> None:
 def test_doctor_adapters_reports_all_target_names(snow_config: Path) -> None:
     result = doctor.run_doctor(only="adapters")
     ids = [check["id"] for check in result["categories"][0]["checks"]]
-    agents = ("codex", "opencode", "claude-code", "antigravity", "zcode", "cursor", "grok", "grok-build")
+    agents = (
+        "snow", "codex", "opencode", "claude-code", "antigravity", "zcode",
+        "cursor", "grok", "grok-build",
+    )
     assert set(ids) == {f"adapters.{agent}" for agent in agents}
     assert _status(result, "adapters.codex")["status"] == "pass"
     for agent in set(agents) - {"codex"}:
