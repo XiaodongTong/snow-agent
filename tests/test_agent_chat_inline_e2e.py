@@ -2405,3 +2405,35 @@ def test_tmux_resize_all_directions_menus_modals_and_exit(tmp_path: Path) -> Non
             ["tmux", "-L", _TMUX_SERVER, "kill-server"], capture_output=True, timeout=30
         )
         endpoints.stop()
+
+
+def test_inline_project_switch_binds_write_and_history_to_target(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = tmp_path / "target-repo"
+    subprocess.run(["git", "init", "-q", str(target)], check=True)
+    endpoints = ScriptedTurnEndpoints()
+    config = tmp_path / "config"
+    env = {**_chat_env(config, endpoints), "HOME": str(tmp_path)}
+    cli = PtyCli(["agent", "chat"], env=env, cwd=workspace)
+    try:
+        cli.wait_for("~/workspace")
+        _submit(cli, "/project")
+        cli.wait_for("✓ Standalone workspace")
+        cli.wait_for("ctrl+r refresh")
+        cli.wait_for("~/target-repo")
+        cli.send_and_wait("target-repo", "1/1 · workspaces")
+        cli.send_and_wait("\r", "snow-agent ")
+        _submit(cli, _TURN_MESSAGE)
+        _wait_plain(cli, "files: answer.md")
+        _submit(cli, "/exit")
+        assert cli.wait_exit() == 0
+        _assert_clean_exit_tail(cli.raw_output())
+        assert (target / "answer.md").is_file()
+        assert not (workspace / "answer.md").exists()
+        store = SessionStore(base_dir=config)
+        assert store.latest_session_for_cwd(str(target.resolve())).turn_count == 1
+        assert store.latest_session_for_cwd(str(workspace.resolve())) is None
+    finally:
+        cli.close()
+        endpoints.stop()

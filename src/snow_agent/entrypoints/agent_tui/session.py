@@ -58,6 +58,7 @@ from ...core.agent_models import (
 )
 from ...core.agent_plan import AUTO, PLAN, mode_of
 from ...core.agent_recovery import PendingRequest, Recovery
+from ...core.agent_session_codec import new_session_id
 from ...core.agent_usage import ContextUsageSnapshot
 from ...core.errors import SnowError
 from ...core.logutil import log_event
@@ -809,26 +810,27 @@ class ChatSession:
     def clear_context(self) -> None:
         self.start_new_session()
 
-    def start_new_session(self) -> None:
-        """Replace the conversation with a fresh unsaved session (/new, /clear).
-
-        The persistence controller releases the old session's lock first and
-        records a fresh unsaved session id; whatever was already stored stays
-        on disk untouched. An active goal and any running background commands
-        are cleared/terminated with the session, and the mode returns to Auto.
-        """
-        self._set_tools_mode(AUTO)
+    def start_new_session(self, *, tools: Any = None) -> None:
+        """Build a fresh loop before giving up the old workspace and lock."""
+        session_id = new_session_id() if self._persistence is not None else None
+        if tools is None:
+            self._set_tools_mode(AUTO)
+        session = _call_factory(
+            self._session_factory,
+            self.entry,
+            self._tools if tools is None else tools,
+            self.thinking,
+            session_id=session_id,
+        )
         self._clear_goal_on_switch()
         self.terminate_all_background(reset=True)
         if self._persistence is not None:
-            self._persistence.switch_to_new()
-        self.session = _call_factory(
-            self._session_factory,
-            self.entry,
-            self._tools,
-            self.thinking,
-            session_id=persistence_session_id(self._persistence),
-        )
+            self._persistence.switch_to_new(
+                session_id=session_id, workspace=tools.root if tools is not None else None
+            )
+        if tools is not None:
+            self._tools = tools
+        self.session = session
         self._bind_inbox()
         self._subscribe_background()
         self._inbox_paused = False

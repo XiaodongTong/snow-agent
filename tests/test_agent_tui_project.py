@@ -1,0 +1,241 @@
+"""Local checkout discovery, cache and interactive workspace changes."""
+
+from __future__ import annotations
+
+import asyncio
+import subprocess
+from pathlib import Path
+from threading import Event
+
+import pytest
+from textual.widgets import Input, Static
+
+from _agent_tui_harness import last_screen, make_entries, transcript, wait_until
+from snow_agent.core import agent_projects
+from snow_agent.core.agent_projects import current_project, load_projects
+from snow_agent.core.agent_sessions import open_or_resume_session
+from snow_agent.entrypoints.agent_tui.inline_card import PickerList
+from snow_agent.entrypoints.agent_tui.project_picker import ProjectPickerScreen
+from test_agent_sessions_tui import _session_config, make_persist_app
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(tmp_path / "config"))
+    return tmp_path.resolve()
+
+
+def _repo(root: Path) -> Path:
+    root.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "-b", "topic", str(root)], check=True)
+    return root
+
+
+def _app(home, workspace):
+    entries = make_entries(home)
+    opened = open_or_resume_session(
+        config=_session_config(entries, home), model_id=None, cwd=str(workspace),
+        session_id=None, continue_latest=False, mode="chat",
+    )
+    return make_persist_app(home, entries, opened.entry, workspace, controller=opened.controller)
+
+
+def test_discovery_and_cache(home, monkeypatch):
+    root = _repo(home / "outer")
+    child = _repo(root / "nested")
+    worktree = home / "linked"
+    worktree.mkdir()
+    (worktree / ".git").write_text("gitdir: ../outer/.git\n")
+    (root / "loop").symlink_to(home, target_is_directory=True)
+    (home / "alias").symlink_to(root, target_is_directory=True)
+    _repo(home / "node_modules/ignore")
+    (home / "config").mkdir()
+    cache = home / "config/projects.json"
+    cache.write_text("not JSON")
+    assert current_project(child / "src") == child
+    assert current_project(worktree) == worktree
+    assert current_project(home) is None
+
+    def load(refresh=False):
+        return load_projects(root, refresh=refresh, cancelled=Event())[0]
+
+    assert load() == [worktree, child, root]
+    assert cache.stat().st_mode & 0o777 == 0o600
+    another = _repo(home / "another")
+    child.rename(root / "renamed")
+    with monkeypatch.context() as patch:
+        patch.setattr(agent_projects, "scan_projects", lambda *_: pytest.fail("unexpected scan"))
+        assert load() == [worktree, root]
+        assert another in load_projects(another, refresh=False, cancelled=Event())[0]
+    assert load(True) == [another, worktree, root, root / "renamed"]
+
+
+async def _open(app, pilot):
+    app._input.set_draft("/project")
+    await pilot.press("enter")
+    await wait_until(lambda: isinstance(app.screen, ProjectPickerScreen), pilot)
+    return app.screen.query_one(PickerList)
+
+
+def test_loading_empty_refresh_and_cancel(home, monkeypatch):
+    workspace = home / "notes"
+    workspace.mkdir()
+    app = _app(home, workspace)
+    scan = agent_projects.scan_projects
+    release = Event()
+    calls = []
+
+    def blocked(root, cancelled):
+        calls.append(cancelled)
+        release.wait(5)
+        return scan(root, cancelled)
+
+    monkeypatch.setattr(agent_projects, "scan_projects", blocked)
+
+    async def scenario():
+        async with app.run_test(size=(80, 24)) as pilot:
+            original = app.session
+            picker = await _open(app, pilot)
+            await wait_until(lambda: bool(calls), pilot)
+            status = app.screen.query_one("#project-status", Static)
+            await wait_until(lambda: "Loading projects" in str(status.content), pilot)
+            assert "✓ Standalone workspace" in str(picker.options[0].prompt)
+            assert picker.highlighted == 0
+            await pilot.press("ctrl+r", "ctrl+c")
+            await wait_until(lambda: calls[0].is_set(), pilot)
+            assert len(calls) == 1
+            assert not app._exit_window_open and app._input.has_focus
+            release.set()
+            picker = await _open(app, pilot)
+            status = app.screen.query_one("#project-status", Static)
+            await wait_until(lambda: "No Git projects found" in str(status.content), pilot)
+            _repo(home / "new-project")
+            await pilot.press("ctrl+r")
+            await wait_until(lambda: picker.option_count == 2, pilot)
+            assert "new-project" in str(picker.options[1].prompt)
+            await pilot.press("escape")
+            assert app.session is original
+            assert app.workspace_path == workspace
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        release.set()
+
+
+def test_project_switch_from_subdirectory_and_back(home):
+    root = _repo(home / "original")
+    workspace = root / "src"
+    workspace.mkdir()
+    target = _repo(home / "tools/demo")
+    _repo(home / "other/demo")
+    app = _app(home, workspace)
+
+    async def scenario():
+        async with app.run_test(size=(80, 24)) as pilot:
+            controller = app._persistence
+            original = app.session
+            original_id = controller.session_id
+            app.submit_message("first turn")
+            await wait_until(lambda: not app.turn_running, pilot)
+            picker = await _open(app, pilot)
+            await wait_until(lambda: picker.option_count == 3, pilot)
+            assert "✓ original" in str(picker.options[0].prompt)
+            assert picker.highlighted == 0
+            await pilot.press("enter")
+            assert app.session is original and app.workspace_path == workspace
+
+            picker = await _open(app, pilot)
+            await wait_until(lambda: picker.option_count == 3, pilot)
+            field = app.screen.query_one(Input)
+            assert field.has_focus
+            field.value = "DEMO"
+            await wait_until(lambda: picker.option_count == 2, pilot)
+            await pilot.press("down")
+            assert "tools/demo" in str(picker.options[picker.highlighted].prompt)
+            _repo(home / "aaa/demo")
+            await pilot.press("ctrl+r")
+            await wait_until(lambda: picker.option_count == 3, pilot)
+            assert field.value == "DEMO"
+            assert "tools/demo" in str(picker.options[picker.highlighted].prompt)
+            await pilot.resize_terminal(52, 14)
+            await pilot.press("enter")
+            await wait_until(lambda: app.workspace_path == target, pilot)
+            assert app._input.has_focus
+            assert app._tools.root == app._chat._tools.root == target
+            assert app._tools.interaction.attached
+            assert app._chat.mode == "auto"
+            assert app._branch == "topic" and "~/tools/demo" in last_screen(app)
+            assert app.session is not original and not app.session.conversation_history
+            assert controller.session_id != original_id
+            assert controller.cwd == str(target) and not controller.persisted
+            assert controller.store.latest_session_for_cwd(str(workspace)).session_id == original_id
+            app.submit_message("second turn")
+            await wait_until(lambda: not app.turn_running, pilot)
+            saved = controller.store.latest_session_for_cwd(str(target))
+            assert saved.session_id == controller.session_id
+            assert saved.turn_count == 1
+
+            picker = await _open(app, pilot)
+            await wait_until(lambda: picker.option_count == 4, pilot)
+            assert "✓ demo" in str(picker.options[0].prompt)
+            app.screen.query_one(Input).value = "no match"
+            await wait_until(lambda: picker.highlighted is None, pilot)
+            await pilot.press("enter")
+            assert isinstance(app.screen, ProjectPickerScreen)
+            app.screen.query_one(Input).value = "original"
+            await wait_until(lambda: picker.option_count == 1, pilot)
+            await pilot.press("enter")
+            assert app.workspace_path == root
+
+    asyncio.run(scenario())
+
+
+def test_stale_selection_keeps_workspace_and_session(home):
+    workspace = home / "scratch"
+    workspace.mkdir()
+    target = _repo(home / "other")
+    app = _app(home, workspace)
+
+    async def scenario():
+        async with app.run_test() as pilot:
+            original = app.session
+            picker = await _open(app, pilot)
+            await wait_until(lambda: picker.option_count == 2, pilot)
+            target.rename(home / "moved")
+            await pilot.press("down", "enter")
+            assert "project_missing" in transcript(app)
+            assert app.session is original and app.workspace_path == workspace
+
+    asyncio.run(scenario())
+
+
+def test_refresh_failure_preserves_choices_and_can_return_to_standalone(home, monkeypatch):
+    workspace = home / "scratch"
+    workspace.mkdir()
+    target = _repo(home / "demo")
+    app = _app(home, workspace)
+
+    def failed_scan(*args):
+        raise PermissionError
+
+    async def scenario():
+        async with app.run_test() as pilot:
+            picker = await _open(app, pilot)
+            await wait_until(lambda: picker.option_count == 2, pilot)
+            await pilot.press("down")
+            monkeypatch.setattr(agent_projects, "scan_projects", failed_scan)
+            await pilot.press("ctrl+r")
+            status = app.screen.query_one("#project-status", Static)
+            await wait_until(lambda: "Could not scan" in str(status.content), pilot)
+            assert picker.highlighted == 1
+            await pilot.press("enter")
+            assert app.workspace_path == target
+            picker = await _open(app, pilot)
+            await wait_until(lambda: picker.option_count == 2, pilot)
+            assert "Standalone workspace" in str(picker.options[1].prompt)
+            await pilot.press("down", "enter")
+            assert app.workspace_path == workspace and not app._branch
+
+    asyncio.run(scenario())

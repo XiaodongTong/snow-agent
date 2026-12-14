@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from rich.cells import cell_len
 from rich.text import Text
 
+from ...core.agent_projects import git_head_path
 from ...core.agent_usage import ContextUsageSnapshot, format_status_usage
 from .goal_commands import goal_status_view
 from .palette import SNOW_COLORS
@@ -134,20 +135,10 @@ def fast_branch(workspace: Path) -> str:
     except OSError:
         return ""
     for directory in (current, *current.parents):
-        dot_git = directory / ".git"
+        head_path = git_head_path(directory)
+        if head_path is None:
+            continue
         try:
-            if dot_git.is_dir():
-                head_path = dot_git / "HEAD"
-            elif dot_git.is_file():
-                pointer = dot_git.read_text(encoding="utf-8", errors="replace").strip()
-                if not pointer.startswith("gitdir:"):
-                    return ""
-                git_dir = Path(pointer.removeprefix("gitdir:").strip())
-                if not git_dir.is_absolute():
-                    git_dir = (directory / git_dir).resolve()
-                head_path = git_dir / "HEAD"
-            else:
-                continue
             head = head_path.read_text(encoding="utf-8", errors="replace").strip()
         except OSError:
             return ""
@@ -176,8 +167,9 @@ def current_branch(workspace: Path) -> str:
     return ref.removeprefix("refs/heads/")
 
 
-def workspace_path_label(workspace: Path) -> str:
-    home = Path.home().resolve()
+def workspace_path_label(workspace: Path, *, home: Path | None = None) -> str:
+    if home is None:
+        home = Path.home().resolve()
     if workspace == home:
         return "~"
     if workspace.is_relative_to(home):
