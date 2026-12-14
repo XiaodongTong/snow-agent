@@ -37,6 +37,7 @@ from ...core.agent_events import (
     ThinkingDelta,
     ToolCallFinished,
     ToolCallStarted,
+    TransportRetry,
     TurnCancelled,
     TurnEvent,
     TurnFailed,
@@ -148,6 +149,8 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
             self._drop_or_flush_answer()
             for notif in event.notifications:
                 self.show_background_completed(notif)
+        elif isinstance(event, TransportRetry):
+            self._discard_incomplete_stream()
         elif isinstance(event, ModelRecoveryWait) and event.recovery is not None:
             self._close_thinking()
             self._drop_or_flush_answer()

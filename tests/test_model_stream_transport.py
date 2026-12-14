@@ -24,7 +24,9 @@ from snow_agent.core import model_openai, model_openai_responses
 from snow_agent.core.agent_background import BackgroundNotification, format_background_notification
 from snow_agent.core.agent_events import (
     BackgroundNotificationDelivered,
+    ThinkingDelta,
     ToolCallStarted,
+    TransportRetry,
     TurnCancelled,
     TurnFailed,
     TurnFinished,
@@ -36,6 +38,7 @@ from snow_agent.core.agent_loop import AgentSession
 from snow_agent.core.agent_models import ModelEntry
 from snow_agent.core.agent_session_store import SessionStore
 from snow_agent.core.agent_tools import WorkspaceTools
+from snow_agent.core.agent_transport_retry import RETRY_DELAYS_S
 from snow_agent.core.errors import SnowError
 from snow_agent.core.logutil import get_logger
 from snow_agent.core.model_adapter import build_adapter
@@ -106,7 +109,7 @@ def _model_endpoint(*replies: str | int):
         def do_POST(self) -> None:
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append((self.path, body))
-            mode = replies[len(requests) - 1]
+            mode = replies[min(len(requests), len(replies)) - 1]
             if mode == "before_headers":
                 self.close_connection = True
                 return
@@ -223,6 +226,10 @@ def test_openai_sdk_transport_phases(
             with pytest.raises(SnowError) as error:
                 asyncio.run(consume())
             assert error.value.code == code
+            expect_transient = code == "model_stream_interrupted" or category in (
+                "remote_protocol", "read_error", "connection",
+            )
+            assert bool(error.value.details.get("transient")) is expect_transient
             assert not any(isinstance(event, (AssistantDone, StreamDone)) for event in events)
             assert all(
                 marker not in repr(error.value.to_dict()) for marker in (_KEY, _QUERY, _BODY)
@@ -283,6 +290,9 @@ def test_direct_and_explicit_sdk_causes_use_the_same_phase_mapping(
 
 
 def test_agent_run_json_stream_interruption(tmp_path, snow_config, capsys, info_logs, monkeypatch):
+    monkeypatch.setattr(
+        "snow_agent.core.agent_transport_retry.RETRY_DELAYS_S", (0, 0, 0)
+    )
     # Add the query marker on the SDK request while keeping the normal endpoint path.
     def client(base_url: str, api_key: str) -> AsyncOpenAI:
         return AsyncOpenAI(
@@ -319,7 +329,7 @@ def test_agent_run_json_stream_interruption(tmp_path, snow_config, capsys, info_
     assert payload["error"]["code"] == "model_stream_interrupted"
     assert "while reading" in payload["error"]["message"]
     assert any("proxy" in step for step in payload["error"]["next_steps"])
-    assert len(requests) == 1
+    assert len(requests) == len(RETRY_DELAYS_S) + 1
     assert urlsplit(requests[0][0]).query == f"token={_QUERY}"
     assert not (workspace / "unexpected.txt").exists()
     assert not SessionStore(snow_config).db_path.exists()
@@ -453,7 +463,13 @@ def test_real_git_background_and_sdk_failure_are_independent(tmp_path, monkeypat
         assert notification.exit_code == 128
         assert _GIT_ERROR in notification.stderr
 
-        with _model_endpoint("tool_then_truncated", "complete") as (url, requests):
+        monkeypatch.setattr(
+            "snow_agent.core.agent_transport_retry.RETRY_DELAYS_S", (0, 0, 0)
+        )
+        attempts = len(RETRY_DELAYS_S) + 1
+        with _model_endpoint(
+            *(("tool_then_truncated",) * attempts), "complete"
+        ) as (url, requests):
             before = (neutral_user_message("earlier turn"),)
             session = AgentSession(_entry(url), tools, initial_history=before)
             transcript = []
@@ -480,7 +496,7 @@ def test_real_git_background_and_sdk_failure_are_independent(tmp_path, monkeypat
                 assert failure.code == "model_stream_interrupted"
                 assert failure.rolled_back_notifications == (notification,)
                 assert any(isinstance(event, TurnTextDelta) for event in events)
-                assert len(requests) == 1
+                assert len(requests) == attempts
                 assert not any(isinstance(event, ToolCallStarted) for event in events)
                 assert session.conversation_history == before
                 assert not (workspace / "unexpected.txt").exists()
@@ -498,7 +514,7 @@ def test_real_git_background_and_sdk_failure_are_independent(tmp_path, monkeypat
                 assert not tools.background.has_pending_deliveries
 
             asyncio.run(fail_then_deliver_again())
-            assert len(requests) == 2
+            assert len(requests) == attempts + 1
             for _, request in requests:
                 assert (
                     sum(_GIT_ERROR in (msg.get("content") or "") for msg in request["messages"])
@@ -512,6 +528,60 @@ def test_real_git_background_and_sdk_failure_are_independent(tmp_path, monkeypat
         assert "while reading" in rendered[model_error:]
     finally:
         tools.close()
+
+
+def test_one_truncation_recovers_without_an_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "snow_agent.core.agent_transport_retry.RETRY_DELAYS_S", (0, 0, 0)
+    )
+    tools = WorkspaceTools(tmp_path)
+    try:
+        with _model_endpoint("tool_then_truncated", "complete") as (url, requests):
+            session = AgentSession(_entry(url), tools)
+            transcript: list[str] = []
+            writer = TranscriptWriter(transcript.append, width=200, palette=None)
+
+            async def run() -> list:
+                events = []
+                async for event in session.run_turn("task", _KEY):
+                    events.append(event)
+                    await writer.show_event(event)
+                writer.finish_turn()
+                return events
+
+            events = asyncio.run(run())
+        assert isinstance(events[-1], TurnFinished)
+        assert events[-1].reply == "partial"
+        assert any(isinstance(event, TransportRetry) for event in events)
+        assert not any(isinstance(event, ToolCallStarted) for event in events)
+        assert len(requests) == 2
+        assert not (tmp_path / "unexpected.txt").exists()
+        rendered = "".join(transcript)
+        assert "error[model_stream_interrupted]" not in rendered
+        assert "partial" in rendered
+    finally:
+        tools.close()
+
+
+def test_transport_retry_drops_unprinted_partial_output() -> None:
+    transcript: list[str] = []
+    writer = TranscriptWriter(transcript.append, width=80, palette=None)
+
+    async def run() -> None:
+        await writer.show_event(ThinkingDelta("torn thought"))
+        await writer.show_event(TransportRetry())
+        await writer.show_event(TurnTextDelta("par"))
+        await writer.show_event(TransportRetry())
+        await writer.show_event(TurnTextDelta("done"))
+        await writer.show_event(TurnFinished("done", ()))
+        writer.finish_turn()
+
+    asyncio.run(run())
+    rendered = "".join(transcript)
+    assert "torn thought" not in rendered
+    assert "par" not in rendered
+    assert "done" in rendered
+    assert "error[model_stream_interrupted]" not in rendered
 
 
 # ---- OpenCode gateway session header -----------------------------------------

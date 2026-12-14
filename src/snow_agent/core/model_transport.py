@@ -345,11 +345,16 @@ def _provider_failure(
             " then retry; switch models with the model menu if it persists."
         )
     )
+    details: dict[str, Any] = {
+        "model_id": entry.id, "provider": provider, "status_code": status,
+    }
+    if category in ("remote_protocol", "read_error", "connection"):
+        details["transient"] = True
     return SnowError(
         "model_request_failed",
         message + (f" (HTTP {status})." if status is not None else "."),
         next_steps=(next_step,),
-        details={"model_id": entry.id, "provider": provider, "status_code": status},
+        details=details,
     ), category
 
 
@@ -392,5 +397,5 @@ def _stream_interrupted(entry: ModelEntry, *, read_disconnected: bool = False) -
         next_steps=(
             "Retry the task. If interruptions persist, check the model endpoint and any proxy.",
         ),
-        details={"model_id": entry.id, "provider": entry.provider},
+        details={"model_id": entry.id, "provider": entry.provider, "transient": True},
     )

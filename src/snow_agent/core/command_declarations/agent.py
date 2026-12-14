@@ -685,7 +685,7 @@ AGENT_RUN = _leaf(
         (
             "model_stream_interrupted",
             "Reading the model response was interrupted, or the stream ended without"
-            " a completion signal.",
+            " a completion signal. The turn retries a short transport budget first.",
         ),
         (
             "model_request_timeout",
