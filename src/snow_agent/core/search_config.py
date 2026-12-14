@@ -27,10 +27,7 @@ can always clean it up.
 
 from __future__ import annotations
 
-import fcntl
-import os
 import re
-import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,6 +36,7 @@ from typing import Any
 import yaml
 
 from .config import ConfigStore
+from .config_yaml import atomic_write_yaml, locked_yaml
 from .errors import SnowError
 from .logutil import log_event
 from .search_providers import SEARCH_PROVIDERS
@@ -280,7 +278,7 @@ def _default_single(doc: dict[str, Any]) -> None:
 def _mutate(path: Path):
     """Read-modify-write the document under an flock; the write is validated."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with _locked_yaml(path):
+    with locked_yaml(path, SEARCH_LOCK_FILENAME):
         doc = _read_for_merge(path)
         yield doc
         ordered: dict[str, Any] = {}
@@ -294,7 +292,7 @@ def _mutate(path: Path):
             ordered, sort_keys=False, allow_unicode=True, default_flow_style=False
         )
         _parse_document(text, path)  # validate before anything touches the file
-        _atomic_write_yaml(path, text)
+        atomic_write_yaml(path, text)
 
 
 def _read_for_merge(path: Path) -> dict[str, Any]:
@@ -462,40 +460,6 @@ def _resolve_key_path(config_path: Path, value: str) -> Path:
     if not path.is_absolute():
         path = path.absolute()
     return path
-
-
-@contextmanager
-def _locked_yaml(path: Path):
-    """Serialise search.yaml writes across processes with an flock."""
-    fd = os.open(path.parent / SEARCH_LOCK_FILENAME, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
-
-
-def _atomic_write_yaml(path: Path, text: str) -> None:
-    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(text.encode("utf-8"))
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(tmp_name, 0o600)
-        os.replace(tmp_name, path)
-        dir_fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
 
 
 def _invalid(config_path: Path, message: str, next_step: str, **details: Any) -> SnowError:

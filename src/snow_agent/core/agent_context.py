@@ -85,9 +85,11 @@ class PreparedRequest:
 
 
 def build_primer(
-    system_prompt: str | None, primer: str | None, *, plan_mode: bool
+    system_prompt: str | None, primer: str | None, *, plan_mode: bool, rules: str = ""
 ) -> tuple[NeutralMessage, ...]:
     """Combine the dynamic directives into at most one history-head message."""
+    if rules:
+        primer = f"{primer}\n\n{rules}" if primer else rules
     if plan_mode:
         primer = f"{primer}\n\n{PLAN_MODE_DIRECTIVE}" if primer else PLAN_MODE_DIRECTIVE
     if system_prompt:

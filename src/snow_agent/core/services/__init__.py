@@ -45,6 +45,7 @@ from .pairing import (
     unpair_device,
 )
 from .providers import agent_list_models, agent_list_providers, agent_setup_provider
+from .rules import agent_rules_add, agent_rules_list, agent_rules_remove, agent_rules_update
 from .search import (
     agent_search_add,
     agent_search_list,
@@ -57,6 +58,10 @@ __all__ = [
     "add_command",
     "agent_list_models",
     "agent_list_providers",
+    "agent_rules_add",
+    "agent_rules_list",
+    "agent_rules_remove",
+    "agent_rules_update",
     "agent_run_goal",
     "agent_run_task",
     "agent_search_add",

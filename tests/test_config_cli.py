@@ -67,7 +67,7 @@ def test_config_path_zero_side_effects_on_empty_dir(
     assert payload["config_dir_source"] == "env:SNOW_AGENT_CONFIG_DIR"
     paths = payload["paths"]
     assert set(paths) >= {
-        "config_file", "pairings_file", "models_file", "search_file",
+        "config_file", "pairings_file", "models_file", "rules_file", "search_file",
         "tasks_db", "jobs_db", "catalog_cache", "daemon_pid", "logs_dir", "tasks_dir",
     }
     assert all(info["exists"] is False for info in paths.values())

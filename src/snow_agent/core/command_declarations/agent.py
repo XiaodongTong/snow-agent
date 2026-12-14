@@ -1,11 +1,11 @@
 """Declarations of the ``agent`` command tree and its model-side commands:
 ``providers``, ``setup``, ``models``, ``chat`` and ``run``. The sibling
-modules own the other sub-families: ``agent_search.py`` (``agent search``)
-and ``agent_sessions.py`` (``agent sessions``).
+modules own the rules, search and sessions sub-families.
 """
 
 from __future__ import annotations
 
+from .agent_rules import AGENT_RULES
 from .agent_search import AGENT_SEARCH
 from .agent_sessions import AGENT_SESSIONS
 from .types import CommandDecl, _flag, _leaf, _value
@@ -244,7 +244,9 @@ AGENT_CHAT = _leaf(
     ),
     details=(
         "Starts the same TUI as running 'snow-agent' with no arguments, with an"
-        " explicit model configuration, model id and workspace. Needs an"
+        " explicit model configuration, model id and workspace. Each turn loads global"
+        " and matching directory rules from 'agent rules' into the main chat context."
+        " Needs an"
         " interactive terminal; non-interactive callers (or --json /"
         " --no-input) get a structured error pointing at 'agent run' and"
         " 'agent setup'. The model works in the workspace with the Glob,"
@@ -359,6 +361,7 @@ AGENT_CHAT = _leaf(
             "provider_catalog_unavailable",
             "The guided setup could not load the provider catalog (no network and no cached copy).",
         ),
+        ("rules_config_invalid", "Check rules.yaml and retry the chat turn."),
         ("invalid_workspace", "The --cwd path is not an existing directory."),
         (
             "invalid_arguments",
@@ -745,6 +748,7 @@ AGENT = CommandDecl(
         AGENT_PROVIDERS,
         AGENT_SETUP,
         AGENT_MODELS,
+        AGENT_RULES,
         AGENT_SEARCH,
         AGENT_SESSIONS,
         AGENT_CHAT,

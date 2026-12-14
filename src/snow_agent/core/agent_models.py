@@ -27,11 +27,7 @@ validators are re-exported here for the modules that use them.
 
 from __future__ import annotations
 
-import fcntl
-import os
-import tempfile
 from collections.abc import Mapping, Sequence
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -50,6 +46,7 @@ from .agent_models_document import ALLOWED_PROTOCOLS as ALLOWED_PROTOCOLS
 from .agent_models_document import _base_url_problem as _base_url_problem
 from .agent_models_document import _resolve_key_path as _resolve_key_path
 from .config import ConfigStore
+from .config_yaml import atomic_write_yaml, locked_yaml
 from .errors import SnowError
 from .logutil import log_event
 
@@ -387,7 +384,7 @@ def save_provider(
     """
     path = Path(config_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with _locked_yaml(path):
+    with locked_yaml(path, MODELS_LOCK_FILENAME):
         doc: dict[str, Any] = {}
         if path.is_file():
             try:
@@ -437,7 +434,7 @@ def save_provider(
             ordered, sort_keys=False, allow_unicode=True, default_flow_style=False
         )
         _parse_document(text, path)  # validate before anything touches the file
-        _atomic_write_yaml(path, text)
+        atomic_write_yaml(path, text)
     log_event("agent_models_provider_saved", config_path=str(path), provider=str(provider_id))
     return path
 
@@ -477,37 +474,3 @@ def _resolve_config_path(path: str | Path | None) -> Path:
     if path is not None:
         return Path(path)
     return ConfigStore().base_dir / MODELS_FILENAME
-
-
-@contextmanager
-def _locked_yaml(path: Path):
-    """Serialise models.yaml writes across processes with an flock."""
-    fd = os.open(path.parent / MODELS_LOCK_FILENAME, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
-
-
-def _atomic_write_yaml(path: Path, text: str) -> None:
-    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(text.encode("utf-8"))
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(tmp_name, 0o600)
-        os.replace(tmp_name, path)
-        dir_fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise

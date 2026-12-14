@@ -106,6 +106,7 @@ def inspect_paths(base_dir: Path | None = None) -> dict[str, Any]:
         "config_file": _entry(root / CONFIG_FILENAME),
         "pairings_file": _entry(root / "pairings.json"),
         "models_file": _entry(root / "models.yaml"),
+        "rules_file": _entry(root / "rules.yaml"),
         "search_file": _entry(root / "search.yaml"),
         "tasks_db": _entry(root / "tasks.sqlite3"),
         "agent_sessions_db": _entry(root / "agent_sessions.sqlite3"),

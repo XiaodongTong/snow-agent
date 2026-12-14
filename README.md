@@ -137,6 +137,9 @@ snow-agent agent providers --filter zhipu          # 查看 models.dev 目录中
 printf '%s\n' "$API_KEY" | snow-agent agent setup --provider zhipu --api-key-stdin
 snow-agent agent models --json                     # 离线查看已配置模型、默认值和思考档位
 snow-agent agent run --task-stdin --json < task.md # 从标准输入读取任务
+snow-agent agent rules add --prompt '请用简体中文回复。'     # 所有聊天工作区
+snow-agent agent rules add --path . --prompt '使用 pytest。' # 当前目录及其子目录
+snow-agent agent rules list --cwd .                 # 预览当前工作区的聊天规则
 snow-agent agent search list                       # WebSearch 支持的搜索 provider 与配置状态
 printf '%s\n' "$TAVILY_API_KEY" | snow-agent agent search add --provider tavily --api-key-stdin
 snow-agent                                         # 交互式终端直接进入 Agent TUI（无配置时先跑向导）

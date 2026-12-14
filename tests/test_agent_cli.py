@@ -674,7 +674,7 @@ def test_agent_group_help_contract(capsys) -> None:
     code, out, _ = cli(capsys, "agent", "--help")
     assert code == 0
     assert "SUBCOMMANDS" in out
-    for name in ("providers", "setup", "models", "sessions", "chat", "run"):
+    for name in ("providers", "setup", "models", "rules", "search", "sessions", "chat", "run"):
         assert name in out
 
     # A bare group shows the group help.
@@ -770,9 +770,8 @@ def test_agent_help_examples_are_executable(
     The working directory is moved to an empty tmp dir so relative example
     paths (./llm/models.yaml) never resolve to a real configuration or key
     file: every example then stops at a business error before any model
-    request could start. The exceptions are the offline listings that are
-    complete without any configuration (``agent search list`` and
-    ``agent sessions list``): they succeed.
+    request could start. Offline listings and adding chat rules succeed
+    without any model configuration.
     """
     from snow_agent.core.capabilities import find_command
 
@@ -805,13 +804,21 @@ def test_agent_help_examples_are_executable(
         "session_not_found",
         "session_in_use",
         "session_cwd_mismatch",
+        "rule_not_found",
     }
-    succeeds_offline = {("agent", "search", "list"), ("agent", "sessions", "list")}
+    succeeds_offline = {
+        ("agent", "search", "list"), ("agent", "sessions", "list"),
+        ("agent", "rules", "list"), ("agent", "rules", "add"),
+    }
     checked = 0
     for path in (
         ("agent", "providers"),
         ("agent", "setup"),
         ("agent", "models"),
+        ("agent", "rules", "list"),
+        ("agent", "rules", "add"),
+        ("agent", "rules", "update"),
+        ("agent", "rules", "remove"),
         ("agent", "search", "list"),
         ("agent", "search", "add"),
         ("agent", "search", "default"),
