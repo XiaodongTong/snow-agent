@@ -32,9 +32,9 @@ from .status import SPINNER_FRAMES, STATUS_TICK_SECONDS, fast_branch, workspace_
 from .tool_detail import clip_cells
 
 _STANDALONE = "Standalone workspace"
-_CHEVRON_TOP = "╲"
-_CHEVRON_BOTTOM = "╱"
-_RULE = "┈"
+_GUTTER = 2
+_BAR = "│"
+_RULE = "─"
 _RULE_STYLE = Style(color="#3A465C")
 
 
@@ -86,19 +86,19 @@ def _fit_detail(indent: str, path: str, badge: Text, width: int) -> Text:
     return line
 
 
-def _gutter(char: str, highlighted: bool) -> Text:
-    """Two cells. The selected chevron's point sits on the boundary between the lines."""
-    if highlighted:
-        return Text(f"{char} ", style=f"bold {SNOW_COLORS['accent']}")
-    return Text("  ")
-
-
 def _rule(width: int) -> Text:
-    inset = 2
+    inset = _GUTTER
     line = Text(" " * min(inset, max(0, width)))
     if width > inset:
         line.append(_RULE * (width - inset), style=_RULE_STYLE)
     return line
+
+
+def _mark(highlighted: bool) -> Text:
+    """A continuous bar beside both lines, or the same gap when nothing is selected."""
+    if highlighted:
+        return Text(f"{_BAR} ", style=Style(color=SNOW_COLORS["accent"]))
+    return Text(" " * _GUTTER)
 
 
 def render_project_row(
@@ -110,18 +110,17 @@ def render_project_row(
     current: bool,
     highlighted: bool,
 ) -> Text:
-    """Name, then path with Git status. The selection point is between those lines."""
+    """Name directly above the path. A selected bar runs down the left of both."""
     width = max(1, width)
     name, path = _plain(name), _plain(path)
-    top = _gutter(_CHEVRON_TOP, highlighted)
-    bottom = _gutter(_CHEVRON_BOTTOM, highlighted)
-    first = top.copy()
+    mark = _mark(highlighted)
+    first = mark.copy()
     first.append_text(heading("✓ ") if current else Text("  "))
     name_budget = max(0, width - first.cell_len)
     shown_name = name if cell_len(name) <= name_budget else clip_cells(name, name_budget)
     first.append(shown_name, style="bold" if highlighted else "")
-    detail = _fit_detail("  ", path, badge, max(1, width - bottom.cell_len))
-    second = bottom.copy()
+    detail = _fit_detail("  ", path, badge, max(1, width - mark.cell_len))
+    second = mark.copy()
     second.append_text(detail)
     first.append("\n")
     first.append_text(second)

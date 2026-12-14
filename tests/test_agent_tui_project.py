@@ -138,14 +138,14 @@ def test_project_row_keeps_the_name_above_the_path_and_git_status():
         highlighted=True,
     )
     lines = text.plain.splitlines()
-    assert lines[0] == "╲   soldier_vs_zombie"
-    assert lines[1].startswith("╱")
+    assert lines[0].startswith("│") and lines[0].endswith("soldier_vs_zombie")
+    assert lines[1].startswith("│")
     assert "~" not in lines[0]
     assert "~/workingspace/game/soldier_vs_zombie" in lines[1]
     assert lines[1].rstrip().endswith("main ○ +33 ↑14")
     assert lines[1].index("~/") < lines[1].index("main ○")
     assert cell_len(lines[1]) == 72
-    assert lines[2].strip().startswith("┈")
+    assert set(lines[2].strip()) == {"─"}
     assert cell_len(lines[2]) == 72
 
     narrow = render_project_row(
@@ -157,18 +157,18 @@ def test_project_row_keeps_the_name_above_the_path_and_git_status():
         highlighted=False,
     ).plain.splitlines()
     assert narrow[0].strip() == "✓ soldier_vs_zombie"
-    assert not narrow[0].startswith("╲")
+    assert "│" not in narrow[0]
     assert narrow[1].rstrip().endswith("main ○ +33 ↑14")
     assert "…" in narrow[1]
     assert cell_len(narrow[1]) <= 28
-    assert narrow[2].strip().startswith("┈")
+    assert set(narrow[2].strip()) == {"─"}
 
     standalone = render_project_row(
         "Standalone workspace", "~/notes", Text(""), width=40, current=True, highlighted=False
     ).plain.splitlines()
     assert standalone[0].strip() == "✓ Standalone workspace"
     assert standalone[1].strip() == "~/notes"
-    assert standalone[2].strip().startswith("┈")
+    assert set(standalone[2].strip()) == {"─"}
 
 
 def test_hidden_projects_are_pruned_from_cache_and_skipped_on_refresh(home, monkeypatch):
@@ -230,9 +230,9 @@ def test_loading_empty_refresh_and_cancel(home, monkeypatch):
             opened = str(picker.options[0].prompt).splitlines()
             assert opened[0].rstrip().endswith("Standalone workspace")
             assert "✓" in opened[0] and "~" not in opened[0]
+            assert opened[0].startswith("│") and opened[1].startswith("│")
             assert "~/notes" in opened[1]
-            assert opened[0].startswith("╲") and opened[1].startswith("╱")
-            assert opened[2].strip().startswith("┈")
+            assert set(opened[2].strip()) == {"─"}
             assert picker.highlighted == 0
             await pilot.press("ctrl+r", "ctrl+c")
             await wait_until(lambda: calls[0].is_set(), pilot)
@@ -278,11 +278,11 @@ def test_project_switch_from_subdirectory_and_back(home):
             )
             current = str(picker.options[0].prompt).splitlines()
             assert current[0].rstrip().endswith("original") and "✓" in current[0]
-            assert current[0].startswith("╲") and current[1].startswith("╱")
+            assert current[0].startswith("│") and current[1].startswith("│")
             assert "~" not in current[0]
             assert "~/original" in current[1]
             assert current[1].rstrip().endswith("topic ●")
-            assert current[2].strip().startswith("┈")
+            assert set(current[2].strip()) == {"─"}
             assert picker.virtual_size.height == 9
             assert picker.highlighted == 0
             await pilot.press("enter")
