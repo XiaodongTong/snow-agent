@@ -25,6 +25,16 @@ These `--agent` values are supported for `delegate submit`:
 Confirm what is actually usable on the current device with
 `snow-agent delegate targets`.
 
+To delegate to the built-in Snow Agent, use `--agent snow`. Omit model
+options to use the execution device's last saved model and thinking level.
+For a requested override, use `snow-agent delegate models --agent snow --json`
+locally on the execution device and pass the configured id as
+`--model`. For example:
+
+```sh
+snow-agent delegate submit --agent snow --cwd "$PWD" --title "Fix login" --file plan.md --json
+```
+
 Keep each plan file self-contained. Describe the work, its constraints, and
 acceptance criteria. Never put delegation instructions, target Agent or model
 selection, or the choice of Snow workflow in the plan. Set those separately

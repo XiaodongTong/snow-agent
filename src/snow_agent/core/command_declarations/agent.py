@@ -201,7 +201,7 @@ AGENT_MODELS = _leaf(
     usage="snow-agent agent models [--config PATH]",
     details=(
         "Reads only the model configuration metadata: selection id, provider,"
-        " protocol, upstream model id and the default flag. Provider model"
+        " protocol, upstream model id, reasoning levels and the saved default. Provider model"
         " ids are namespaced as '<provider id>/<model id>'. Key files are"
         " not read and no network access happens."
     ),
@@ -217,7 +217,8 @@ AGENT_MODELS = _leaf(
         "stdout: one line per model (id, provider, protocol, upstream model id,"
         " default marker) plus the config path; --json:"
         " {schema_version, ok, models:[{id, provider, provider_name, protocol,"
-        " model, reasoning, default}], config_path}."
+        " model, reasoning, reasoning_levels, default_reasoning, context_window,"
+        " default}], config_path}."
     ),
     errors=(
         ("model_config_missing", "No models.yaml exists at the resolved location."),
@@ -407,8 +408,8 @@ AGENT_RUN = _leaf(
     path=("agent", "run"),
     summary="Run one foreground agent task or goal loop and print the final answer.",
     usage=(
-        "snow-agent agent run [--task TEXT | --goal TEXT [--check CMD]...]"
-        " [--config PATH] [--model ID] [--cwd PATH]"
+        "snow-agent agent run [--task TEXT | --task-stdin | --goal TEXT [--check CMD]...]"
+        " [--config PATH] [--model ID] [--reasoning LEVEL] [--cwd PATH]"
         " [--continue | --session ID]"
     ),
     details=(
@@ -471,6 +472,15 @@ AGENT_RUN = _leaf(
             " --goal). Text that starts with a discovered '/<skill-name>'"
             " loads that skill's instructions for the turn; the rest of the"
             " text is the task.",
+        ),
+        _flag(
+            "--task-stdin",
+            "Read the complete task from standard input through EOF instead of --task or --goal.",
+        ),
+        _value(
+            "--reasoning", "LEVEL",
+            "Thinking level for this task or goal worker, from agent models reasoning_levels."
+            " Does not change the saved model default.",
         ),
         _value(
             "--goal",
@@ -545,6 +555,7 @@ AGENT_RUN = _leaf(
         "snow-agent agent run --task 'Summarize notes/ and write summary.md' --json",
         "snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna"
         " --task 'List the markdown files under notes/'",
+        "snow-agent agent run --task-stdin --json",
         "snow-agent agent run --continue --task 'Then summarize what you changed' --json",
         "snow-agent agent run --session s-9a1b2c3d4e5f6071 --json",
         "snow-agent agent run --goal 'make pytest -q pass for tests/test_new.py'"
@@ -576,14 +587,15 @@ AGENT_RUN = _leaf(
         " and the same object with status failed in details.goal on failure."
     ),
     errors=(
-        ("invalid_task_input", "The --task text is empty."),
+        ("invalid_task_input", "The task text is empty or unreadable."),
+        ("invalid_reasoning", "The requested reasoning level is unavailable for the model."),
         ("model_recovery_pending", "The session has a pending model request."),
         ("model_recovery_not_found", "The selected session has no pending model request."),
         ("model_quota_exhausted", "The provider requires funds or a spending limit change."),
         ("model_rate_limited", "The model request is paused after provider quota or rate limits."),
         (
             "invalid_arguments",
-            "--task and --goal conflict, no task, goal or session was selected,"
+            "--task, --task-stdin or --goal conflict, no task, goal or session was selected,"
             " a goal-only option was used outside --goal, --no-review came without --check, a"
             " goal budget is invalid or out of range, or both --continue and"
             " --session were given.",

@@ -277,6 +277,8 @@ def test_agent_models_json_shape_has_no_key_material(
         "protocol": "openai",
         "model": "gpt-6-luna",
         "reasoning": False,
+        "reasoning_levels": [],
+        "default_reasoning": None,
         "context_window": None,
         "default": True,
     }

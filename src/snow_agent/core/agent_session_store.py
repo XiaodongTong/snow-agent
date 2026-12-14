@@ -822,6 +822,19 @@ class SessionStore:
 
     # ---- read paths ---------------------------------------------------------------
 
+    def has_pending_request(self, session_id: str) -> bool:
+        """Check for a paused model request without loading the conversation."""
+        validate_session_id(session_id)
+        conn = self._open_read()
+        if conn is None:
+            return False
+        try:
+            return conn.execute(
+                "SELECT 1 FROM session_pending_requests WHERE session_id=?", (session_id,)
+            ).fetchone() is not None
+        finally:
+            conn.close()
+
     def get_session_meta(self, session_id: str) -> SessionRecord | None:
         """One session's metadata view, or ``None`` when it does not exist."""
         validate_session_id(session_id)

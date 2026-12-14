@@ -143,6 +143,7 @@ def version_check(output: str) -> dict[str, Any]:
 # Delivered adapter modules by agent name (lazy imports keep the module
 # importable without every target's adapter on the import path).
 _ADAPTER_MODULES = {
+    "snow": "snow",
     "codex": "codex",
     "opencode": "opencode",
     "claude-code": "claude_code",
@@ -233,6 +234,12 @@ def settle_session(agent: str, session_id: str | None) -> None:
 
 def native_viewer(agent: str, session_id: str) -> tuple[str, str]:
     """Per-product (command, hint) for inspecting a native conversation."""
+    if agent == "snow":
+        return (
+            f"snow-agent agent sessions show {session_id}",
+            "Inspect the saved conversation on the execution device with"
+            " 'snow-agent agent sessions show <session-id>'.",
+        )
     if agent == "codex":
         return (
             f"codex resume {session_id}",

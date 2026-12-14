@@ -68,19 +68,20 @@ SKILL = _leaf(
     details=(
         "Writes a thin discovery Skill named 'snow' so calling agents that load Skills "
         "can notice snow-agent and learn to delegate via layered --help. With no AGENT "
-        "arguments, installs to every delivered target (codex, opencode, claude-code, "
+        "arguments, installs to every external target (codex, opencode, claude-code, "
         "antigravity, zcode, and Grok Build via cursor, grok or grok-build). These three "
         "names share the Grok Build adapter. Codex and the three Grok Build names share "
         "~/.agents/skills/snow/SKILL.md; each selected agent is still reported, and "
         "shared_with names the other supported agents on that path. The CLI remains "
-        "fully usable without this Skill."
+        "fully usable without this Skill. Snow already includes it."
     ),
     arguments=(
         ArgDecl(
             name="AGENT",
             help=(
                 "Delegation agent id to install into: codex, opencode, claude-code, "
-                "antigravity, zcode, cursor, grok, or grok-build. Omit to install for all targets. "
+                "antigravity, zcode, cursor, grok, or grok-build. Use snow to locate the"
+                " built-in Skill. "
                 "Codex and the three Grok Build names share "
                 "~/.agents/skills/snow/SKILL.md."
             ),
@@ -99,7 +100,8 @@ SKILL = _leaf(
         "stdout: one line per selected agent with path and status; a shared path "
         "appends '; shared with <agent>'. "
         "--json: {schema_version, ok, installations:[{agent, path, status, shared_with}]}. "
-        "status is created or updated. shared_with lists the other supported agents "
+        "status is created, updated or builtin (snow, no write). shared_with lists the"
+        " other supported agents "
         "that use the same path (empty when the path is not shared), including agents "
         "not selected in this call."
     ),

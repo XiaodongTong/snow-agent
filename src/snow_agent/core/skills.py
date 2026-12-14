@@ -34,6 +34,7 @@ _AGENT_SKILL_RELATIVE: dict[str, tuple[str, ...]] = {
 
 # Prose labels for the Skill description; ids remain the CLI ``--agent`` values.
 _AGENT_PROSE_NAMES: dict[str, str] = {
+    "snow": "Snow",
     "codex": "Codex",
     "opencode": "OpenCode",
     "claude-code": "Claude Code",
@@ -87,6 +88,8 @@ def render_snow_skill_markdown(agents: list[str] | None = None) -> str:
 def skill_dir_for(agent: str, *, home: Path | None = None) -> Path:
     """Return the user-global skills directory for one agent."""
     validate_agent_name(agent)
+    if agent == "snow":
+        return _TEMPLATE_PATH.parent.parent
     if agent not in _AGENT_SKILL_RELATIVE:
         raise SnowError(
             "skill_target_unsupported",
@@ -112,7 +115,7 @@ def install_snow_skill(
 ) -> dict[str, Any]:
     """Write the thin snow Skill into each selected agent's skill directory.
 
-    ``agents`` ``None`` or empty installs to every delivered target. Agents
+    ``agents`` ``None`` or empty installs to every external target. Agents
     that share a path (Codex and the Grok Build aliases) are each reported, but that file is
     created and written once. ``created`` / ``updated`` is decided from whether
     the file existed before this call and applied to every result for that
@@ -127,6 +130,9 @@ def install_snow_skill(
     status_by_path: dict[Path, str] = {}
     for agent in selected:
         path = skill_path_for(agent, home=home)
+        if agent == "snow":
+            status_by_path[path] = "builtin"
+            continue
         if path in status_by_path:
             continue
         status_by_path[path] = "updated" if path.is_file() else "created"
@@ -148,6 +154,8 @@ def install_snow_skill(
 
 def _shared_with(agent: str) -> list[str]:
     """Other supported agents that install to the same skill file."""
+    if agent == "snow":
+        return []
     relative = _AGENT_SKILL_RELATIVE[agent]
     return [
         other

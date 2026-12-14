@@ -54,7 +54,8 @@ snow-agent host unpair main                        # 被调用方：解除配对
 会加载 Skills 的调用方往往不知道 snow-agent 的存在。`skill` 安装发现用 Skill（名字 `snow`），列出支持的 `--agent` 取值，并引导调用方通过各命令的 `--help` 使用委派。方案文件独立描述需求、约束和验收，目标 Agent、模型与工作流在提交时指定。对 `--workflow coding`（含省略工作流时的默认 `coding`），Skill 指导调用方在 `delegate submit` 成功并取得任务 ID 后即完成委派：多项工作直接继续提交，最后将提交成功的任务 ID 告知用户，默认不跟踪、轮询或等待目标 Agent 执行，也不自动用 `task list/show` 检查进度；`task` 命令保留用于用户主动查询或管理任务。CLI 可以直接使用。安装时只替换 [Skill 模板](../src/snow_agent/skills/snow/SKILL.md) 中的委派目标占位符。
 
 ```bash
-snow-agent skill                         # 安装到所有已交付目标（八个名字、五个文件）
+snow-agent skill                         # 安装到所有外部目标（八个名字、五个文件）
+snow-agent skill snow                    # 查看内置 Skill，状态为 builtin，无需安装
 snow-agent skill grok                    # 只装 Grok Build；与 Codex 共用同一文件
 snow-agent skill codex opencode --json   # 多个 Agent；结构化结果
 ```
@@ -73,12 +74,12 @@ snow-agent skill codex opencode --json   # 多个 Agent；结构化结果
 文本输出按所选 Agent 数汇总。首次默认安装里的共享项为：
 
 ```text
-Installed snow Skill into 6 agent(s):
+Installed snow Skill into 8 agent(s):
   codex: ~/.agents/skills/snow/SKILL.md (created; shared with cursor, grok, grok-build)
   cursor: ~/.agents/skills/snow/SKILL.md (created; shared with codex, grok, grok-build)
 ```
 
-实际输出还包含其余四个 Agent 的路径与状态，以及 next 指引。Skill 正文仍列出全部可委派目标。重复执行覆盖同名 `SKILL.md`（文件已存在时状态为 `updated`）。未知 Agent 在任何写入前失败。
+实际输出还包含其余六个名字的路径与状态，以及 next 指引。Skill 正文仍列出全部可委派目标。重复执行覆盖同名 `SKILL.md`（文件已存在时状态为 `updated`）。未知 Agent 在任何写入前失败。
 
 ## 一次性执行与可复用命令
 
@@ -117,6 +118,7 @@ snow-agent delegate targets  # 列出当前设备可用的委派目标
 | 目标 | 探测要求 | 执行差异 |
 | --- | --- | --- |
 | `codex` | 已安装且 `codex --version` 可执行、`codex login status` 已登录 | 以 `--dangerously-bypass-approvals-and-sandbox` 关闭审批与沙箱（与本机人工全权限用法一致），任务目录经 `--add-dir` 注入 |
+| `snow` | 执行端已配置默认模型，可读取其密钥 | 直接使用内置 Agent，探测只检查本机配置，不请求模型服务 |
 | `opencode` | 已安装、已存储登录凭据 | 无凭据会静默落到匿名免费模型，故探测明确拦截；启动显式传 `--auto` 自动批准 ask（与人用全权限一致，不依赖配置白名单）；模型由登录凭据自动选择。2.x 起 CLI 命令都经 OpenCode 的后台 service 执行，冷启动时首个命令可能阻塞约两分钟，探测与目录查询会等待 service 就绪而不误报不可用 |
 | `claude-code` | 已安装、`claude auth status` 已登录 | 鉴权复用本机 `claude` 配置的登录态；以显式 `--permission-mode bypassPermissions` 全放行执行 |
 | `antigravity` | 已安装、`agy` 有可用凭据 | 以 `--dangerously-skip-permissions` 全放行执行。1.5.3 之前的版本会把文件写到工作目录之外，探测只展示版本号，是否使用旧版本由使用者判断 |
@@ -142,6 +144,10 @@ Delegation targets:
 snow-agent delegate submit --cwd /workspace/repo --agent codex \
   --title '修复登录失败并补充测试' --file ./plans/B.md
 
+# 在执行设备查询本机已配置模型，省略选模参数时沿用上次保存的选择
+snow-agent delegate models --agent snow --json
+snow-agent delegate submit --cwd /workspace/repo --agent snow --title '修复登录失败' --file ./plans/B.md
+
 # 简单任务直接写文字；--file 与 --task 二选一
 snow-agent delegate submit --cwd /workspace/repo --agent codex \
   --title '排查跨设备 RPC 超时' --task '修复登录失败并补充测试'
@@ -165,7 +171,7 @@ snow-agent delegate submit --host main --cwd /workspace/repo --agent codex \
 - `--cwd` 是**执行设备上**的执行目录，按执行端真实路径规范化。队列按「仓库公共目录 + 提交时绑定的交付分支」串行：原工作区、其子目录、以及指向同一交付分支的隔离 worktree 共用一条 FIFO。不同分支是不同队列，仍共享仓库锁。项目可以是单仓库或多独立仓工作区。默认交付分支是 `--cwd` 所在检出的命名分支；`--cwd` 是隔离 worktree 或临时分支时，用 `--deliver-from` 指向仍检出目标分支的原工作区，Snow 在提交时读取该检出，不接受分支名。提交之后原工作区改切分支，不改变已入队任务的交付目标。
 - 交付扫描从 `--cwd` 所属的 Git 仓库开始，并遵守该仓库的忽略规则（`.gitignore`、`$GIT_DIR/info/exclude` 与全局排除文件，含否定规则，语义同 `git check-ignore`）。被忽略的目录不进入，里面的 `.git` 不是交付仓库：不绑定分支、不记基线、不监控改动，也不参与提交、合回、干净检查或停止回滚。未被忽略的嵌套仓库仍是交付仓库，发现后不再向其内部继续扫描。父仓库忽略的独立子目录即使自身是 Git 仓库，也不加入本任务；要交付它，把 `--cwd` 指到该仓库。未被忽略且处于 detached HEAD 的仓库仍以 `delivery_target_unverified` 拒绝。任务执行期间受管仓库或子仓库产生新提交（`HEAD` 推进）不会阻塞主线任务上报与提交。
 - `--title` 必填：把本次需求高度提炼为一行少于 50 个字符（最多 49 字）的标题，说清任务要做什么（不是文件名）。内部空白（含换行、制表符）折叠为单个空格并去首尾后校验；为空或达到 50 字符返回 `invalid_task_title`，漏传返回 `missing_required_option`。标题随任务持久化并纳入幂等指纹，`task list` / `task show` 以它为主要标识。
-- `--workflow` 选择委派流程，可省略，默认 `coding`（兼容旧名 `code-change`，持久层与展示统一归一为 `coding`）。选择引导：只要任务可能改动代码就必须走 `coding`；用户未明确要求 `free` 时一律用 `coding`，`free` 只用于产物不是代码改动的任务（如跑一次测试出报告、做一次调研）。两个值都作用于已交付的全部目标（codex、opencode、claude-code、antigravity、zcode 和 Grok Build）。
+- `--workflow` 选择委派流程，可省略，默认 `coding`（兼容旧名 `code-change`，持久层与展示统一归一为 `coding`）。选择引导：只要任务可能改动代码就必须走 `coding`；用户未明确要求 `free` 时一律用 `coding`，`free` 只用于产物不是代码改动的任务（如跑一次测试出报告、做一次调研）。两个值都作用于已交付的全部目标（snow、codex、opencode、claude-code、antigravity、zcode 和 Grok Build）。
   - `coding`：代码变更闭环。preflight 若发现受管仓库（含未被忽略的嵌套仓库）已有未提交改动（例如刚写好的方案文档），先启动独立轮次让该任务的 Agent 将既有改动原样提交（Snow 校验提交树与分支祖先关系并记录到 `preflight_commits`；最多尝试 2 轮，仍未干净才进入 `worktree_not_clean` 阻塞，改动被篡改则以 `pending_commit_mismatch` 阻塞）；工作区干净后，若执行检出落后于交付分支则先快进或合并该分支尖端再冻结基线；Agent 在独立新会话中实现并自测，Snow 进入提交阶段并创建受控 git commit，结项前把核实过的提交合回交付分支。直接在交付分支上执行时，受控提交本身就是交付，无改动任务同样可以结项。目标分支无法合回时任务保持阻塞并占住队列。
   - `free`：只委派。把 `--task` 或 `--file` 的提示词原样交给所选 Agent，并在末尾追加一段固定上报说明（上报命令里带真实 task id，不单列 TASK_ID 或任务目录），不改写原文。不要求干净工作区，不进入提交阶段，不创建 git commit。Agent 做完后执行说明里的 `task report TASK_ID --stage done --summary`；聊天回复不算完成。本机任意 shell 只要知道 task id 就能补报，不需要 `SNOW_TASK_SOCKET`。进程成功退出且尚未上报时同样结项。提示词若要求写出报告文件，该文件是调用方要的产物，不是 Snow 受控提交。
   - 其他值返回 `unsupported_workflow`。
@@ -176,12 +182,14 @@ snow-agent delegate submit --host main --cwd /workspace/repo --agent codex \
 
 #### 模型选模（--provider / --model / --reasoning / --fast）
 
-- `snow-agent delegate models --agent AGENT [--host HOST]` 返回该目标在执行设备上的规范化目录（供应商分组、模型 id、每个模型的思考强度档位、fast 支持与账号默认值），模型 id 以目录列出的原样值传入 `--model`。查询失败以 `agent_catalog_unavailable` / `agent_binary_missing` 结构化报错。
+- 在执行设备本机运行 `snow-agent delegate models --agent AGENT`，返回该目标的规范化目录（供应商分组、模型 id、每个模型的思考强度档位、fast 支持与账号默认值），模型 id 以目录列出的原样值传入 `--model`。查询失败以 `agent_catalog_unavailable` / `agent_binary_missing` 结构化报错。
+- `--agent snow` 在执行设备新建任务会话，沿用该设备 `/model` 保存的 `default_model` 和仍有效的 `default_thinking`。未设置默认模型时使用配置中的第一项。任务级覆盖只影响本任务。后续轮次按任务自己的 `session_id` 续接，不会接入工作区里其他会话。配对提交也按执行端的配置选模。
 - 四个选项全部省略时，Codex、OpenCode、Claude Code 和 Antigravity 沿用自己的当前模型。Grok Build 启动策略允许的标准档，并把该选择写入任务的 `model-selection.json`，续接和重试继续使用它。ZCode 接受任务级 `--model`，并在执行端按当前套餐、实时权益和委派策略校验；`--provider`、`--reasoning` 和 `--fast` 返回 `model_option_unsupported`。省略 `--model` 时由策略和账号套餐逐任务固定。
 - 逐目标参数映射与差异：
 
 | 目标 | provider | model | reasoning | fast |
 | --- | --- | --- | --- | --- |
+| `snow` | 可省略。与 `--model` 同用时也可写 `--provider X --model Y` 选择 `X/Y` | 配置中的选择 ID，保留手工别名 | 目录中该模型的档位 | 不支持 |
 | `codex` | `--provider`（自定义 provider 时） | slug 原样 | `model_reasoning_effort` | 支持（priority 速度档） |
 | `opencode` | 必须成组：`--provider X --model Y` 等价 `--model X/Y` | `provider/model` | 模型的 variant 档位；作为 `-m provider/model#variant` 的后缀传入，CLI 仍提供 `--variant` 时（2.x 之前）改用该旗标 | 不支持 |
 | `claude-code` | 不接受 | 别名或全名透传 | `--effort` 档位 | 不支持 |
@@ -233,7 +241,7 @@ snow-agent task show t-0000000000000000 --json     # 单任务全景（热库优
 | `queue_position` / `blocked_by` | 项目内排队位置 / 挡住本任务的更早任务；`paused` 与终态二者均为 `null` |
 | `retry` | 当前恢复周期已用执行次数、上限（3）与下次自动尝试时间 |
 | `credential_recovery` | 仅当轮次记录了凭据到期时间或发生过凭据过期自动续跑时出现：`count`（自动续跑次数）与 `latest_credential_expires_at`（最近轮次凭据的非敏感 UTC 到期时间） |
-| `session` | 原生 Agent 会话 ID、所在设备与按目标给出的查看指引（codex 用 `codex resume <id>`，opencode 用 `opencode session export <id>`（2.x 之前为 `opencode export <id>`），claude-code 用 `claude --resume <id>`，antigravity 的会话存于执行设备 `~/.gemini/antigravity-cli/conversations/`，zcode 用 `node <zcode.cjs> --resume <id>` 且会话数据在执行设备 `~/.zcode/cli/db/db.sqlite` 与 `~/.zcode/cli/log/` JSONL，Grok Build 用 `grok --resume <id>` 或 `cursor-agent --resume <id>`） |
+| `session` | 原生 Agent 会话 ID、所在设备与按目标给出的查看指引（snow 用 `snow-agent agent sessions show <id>`，codex 用 `codex resume <id>`，opencode 用 `opencode session export <id>`（2.x 之前为 `opencode export <id>`），claude-code 用 `claude --resume <id>`，antigravity 的会话存于执行设备 `~/.gemini/antigravity-cli/conversations/`，zcode 用 `node <zcode.cjs> --resume <id>` 且会话数据在执行设备 `~/.zcode/cli/db/db.sqlite` 与 `~/.zcode/cli/log/` JSONL，Grok Build 用 `grok --resume <id>` 或 `cursor-agent --resume <id>`） |
 | `plan_adjustments` | 方案校准记录（Agent 对照最新源码的调整说明；`no_change` 标记无需改码） |
 | `validation` | Agent 上报的自测结论（`source: agent`、`status: passed`、`summary`） |
 | `preflight_commits` | preflight 阶段由 Agent 自动提交既有未提交改动的 `repo` / `parent` → `head` 记录 |
@@ -264,7 +272,7 @@ Snow 等待 Agent 轮次自然结束或收到停止请求。同一交付分支�
 
 ### 5. 阶段上报（由执行 Agent 或本机 shell 调用）
 
-Worker 在启动 Agent 前，于调用方提示词之后追加一段固定英文说明（不改写原文），六个已交付目标相同。说明给出与下面命令一致的上报入口，task id 写在命令里，不单列 `TASK_ID:` 或 `Task directory:`，并写明聊天回复不算完成。任务目录仍由环境变量 `SNOW_TASK_DIR` 提供，不写进这段说明。preflight 既有改动提交轮不追加这段说明，由 Snow 直接在 Git 中核验提交树。
+Worker 在启动 Agent 前，于调用方提示词之后追加一段固定英文说明（不改写原文），所有委派目标相同。说明给出与下面命令一致的上报入口，task id 写在命令里，不单列 `TASK_ID:` 或 `Task directory:`，并写明聊天回复不算完成。任务目录仍由环境变量 `SNOW_TASK_DIR` 提供，不写进这段说明。preflight 既有改动提交轮不追加这段说明，由 Snow 直接在 Git 中核验提交树。
 
 `free` 的说明要求做完就上报并结束，不要假设还会 commit：
 
@@ -448,7 +456,7 @@ snow-agent agent models --json
 snow-agent agent models --config ./llm/models.yaml
 ```
 
-只读配置元数据（id、provider、provider_name、protocol、上游 model、reasoning、default 标记、配置路径），不读密钥文件、不访问网络。文本模式每行一个模型并附配置路径；`--json` 输出 `{schema_version, ok, models:[{id, provider, provider_name, protocol, model, reasoning, default}], config_path}`。
+只列出已配置的模型，不读密钥文件、不访问网络。`--json` 输出 `{schema_version, ok, models:[{id, provider, provider_name, protocol, model, reasoning, reasoning_levels, default_reasoning, context_window, default}], config_path}`。将 `id` 原样传给 `--model`，`model` 为上游名称。`default: true` 标明新会话实际选用的模型。`reasoning_levels` 列出可传给 `--reasoning` 的字符串，包括强度名、`on` / `off` 或 token 预算数字。`default_reasoning` 为已保存且仍可用的档位，否则是 `null`。
 
 ### 搜索 provider 配置（agent search）
 
@@ -526,6 +534,7 @@ snow-agent agent chat --session s-9a1b2c3d4e5f6071     # 按会话 ID 恢复
 
 ```bash
 snow-agent agent run --task 'Summarize notes/ and write summary.md' --json
+snow-agent agent run --task-stdin --json < task.md
 snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna --task 'List the markdown files under notes/'
 snow-agent agent run --continue --task 'Then summarize what you changed' --json
 snow-agent agent run --session s-9a1b2c3d4e5f6071 --task 'Follow up on that'
@@ -535,7 +544,8 @@ snow-agent agent run --goal '从 notes/ 生成 summary.md' --check 'test -s summ
 snow-agent agent run --goal '补齐 README 的用法说明' --max-rounds 4 --max-duration 20m
 ```
 
-- `--task TEXT` 与 `--goal TEXT` 互斥。只给 `--session ID` 或 `--continue` 时继续待恢复的模型请求。在 `--goal` 以外使用任何 Goal 专属选项（`--check`、`--no-review`、`--max-rounds`、`--max-stalls`、`--max-duration`、`--check-timeout`、`--reviewer-model`）返回 `invalid_arguments`。`--task` 文本须非空（空文本返回 `invalid_task_input`），消费与 TUI 相同的轮次事件，只渲染最终答案与改动文件清单；一轮结束后会继续等待后台 Bash 和 Subagent，将完成通知交给模型开启续接轮，最终输出末轮答复。中断或退出时终止该会话的全部剩余后台工作。会话始终为 Auto 模式：`agent run` 没有 Plan 模式，也不提供 `AskUserQuestion` 与 `SubmitPlan`。
+- `--task-stdin` 从标准输入读取完整任务到 EOF，适用于多行提示词，支持与 `--task` 相同的 Skill 调用。`--task TEXT`、`--task-stdin`、`--goal TEXT` 三选一。`--reasoning LEVEL` 指定本次任务或 Goal Worker 的思考档位，随会话持久化，不改写模型配置。
+- 只给 `--session ID` 或 `--continue` 时继续待恢复的模型请求。在 `--goal` 以外使用任何 Goal 专属选项（`--check`、`--no-review`、`--max-rounds`、`--max-stalls`、`--max-duration`、`--check-timeout`、`--reviewer-model`）返回 `invalid_arguments`。`--task` 文本须非空（空文本返回 `invalid_task_input`），消费与 TUI 相同的轮次事件，只渲染最终答案与改动文件清单；一轮结束后会继续等待后台 Bash 和 Subagent，将完成通知交给模型开启续接轮，最终输出末轮答复。中断或退出时终止该会话的全部剩余后台工作。会话始终为 Auto 模式：`agent run` 没有 Plan 模式，也不提供 `AskUserQuestion` 与 `SubmitPlan`。
 - **Goal 闭环（`--goal TEXT`）**：在前台迭代推进一个目标，直到验收通过或触达护栏，与 `agent chat` 内的 `/goal` 共用同一 Core 编排。每轮 Worker 等后台 Bash 和 Subagent 完成并交付结果后才进入验收。用户暂停 Goal 时会取消在途子 Agent。此前已结束轮次留下的 Bash 命令继续运行，相关通知在恢复后交付。验收判据由 `--check CMD`（可重复，至多 10 条，单条 ≤ 8192 字符；每轮 Worker 结束后在工作区根按声明顺序全部执行，全部退出码 0 且未超时才算通过，单条超时取 `--check-timeout`，1–600 秒、默认 120，超时即判失败并终止进程组）与独立 Reviewer（默认启用，`--no-review` 关闭，关闭时至少要有一条 `--check`）组合而成：检查未全过则短路跳过评审；全部通过后，Reviewer 在一个只含 Glob / Grep / Read 的隔离只读会话里（不读 Worker 的对话历史、不写入会话库，调用其他工具返回 `tool_not_allowed`）对照目标、已吸收纠偏、变更文件清单、检查结果与 Worker 回复摘要核查工作区，给出 `achieved | continue | blocked` 裁决；`achieved` 却列有缺口时按 Fail-Closed 降为 `continue`，无法解析的结构化输出至多修正重试一次，连续两轮仍无效以 `goal_reviewer_failed` 停止。失败检查的裁剪诊断（stdout / stderr 各按头尾保留至 4096 字节）与评审缺口构成下一轮 Worker 的结构化提示。`--reviewer-model ID` 指定 Reviewer 使用的模型（默认与 Worker 相同）。
 - **硬护栏**：`--max-rounds`（Worker 轮次上限，1–50，默认 8）、`--max-stalls`（连续停滞轮次上限，1–10，默认 2；停滞指本轮无文件改动、无新增通过的检查且 Git 工作区无变化，或失败指纹与上一轮完全相同）、`--max-duration`（累计活跃时长，10s–12h，默认 30m，接受 `30s` / `5m` / `1h` 或裸秒数）任一触达即停，绝不多跑一轮；`--max-duration` 在活跃时长耗尽的当下暂停，在途的模型请求、检查命令或评审随之取消。每个完成的 Worker 轮次照常持久化（限额恢复期间只保存待恢复请求），Reviewer 轮次不入库。等待模型额度恢复的时间不计入活跃时长。
 - **停止与恢复**：护栏停止、Reviewer 判 `blocked`、评审失败、Worker 轮次失败（返回原始错误码）与 Ctrl+C 中断均以退出码 1 返回，`details` 带 `session_id`、`files` 与完整 `goal` 快照（`status` 为 `failed`，含 `stop_reason`、逐轮记录与末轮检查 / 评审）；Ctrl+C 会先终止在途模型请求、检查命令进程组或评审，再返回 `goal_cancelled`。Goal 编排状态不落盘：提高预算重跑时以 `--session <id>` 接续该会话的对话上下文，或 `agent chat --session <id>` 进入会话后用 `/goal` 继续。
@@ -643,6 +653,7 @@ agent 命令组的错误码：
 | `goal_cancelled` | Goal 运行中被 Ctrl+C 中断（在途模型请求、检查进程组与评审已先终止） | 需要时提高预算重跑 |
 | `model_config_missing` / `model_config_invalid` / `model_config_empty` | models.yaml 缺失、不合法或为空 | 走首跑引导，或按 error 详情修正 / 用 `--config` 指向有效文件 |
 | `provider_catalog_unavailable` | 引导向导拉不到或校验不过供应商目录，且无缓存（`details` 区分网络失败与文档无效） | 恢复网络后重试；用 `SNOW_AGENT_CATALOG_URL` 指向可达镜像；或手写 models.yaml |
+| `invalid_reasoning` | 所选模型没有该档位 | 从 `agent models --json` 的 `reasoning_levels` 选择或省略 `--reasoning` |
 | `model_not_found` | `--model` id 不存在（区分大小写） | `agent models` 查可用 id |
 | `model_api_key_invalid` | 密钥缺失、空白或含换行 | 修正内联 `api_key` 或密钥文件 |
 | `search_provider_unsupported` / `search_provider_not_configured` / `search_api_key_invalid` / `search_config_invalid` | `agent search` 的 provider id 未接入或未配置、密钥无效、`search.yaml` 不合法 | `agent search list` 查看状态，修正后重试 |

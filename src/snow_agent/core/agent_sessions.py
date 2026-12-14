@@ -30,6 +30,7 @@ from .agent_models import (
     _locked_yaml,
     _parse_document,
     select_model,
+    select_reasoning,
     thinking_choices,
 )
 from .agent_recovery import PendingRequest
@@ -273,35 +274,6 @@ def _thinking_document(thinking: ThinkingChoice) -> dict[str, Any]:
     return doc
 
 
-def _saved_thinking(config: ModelsConfig, entry: Any) -> ThinkingChoice | None:
-    """``default_thinking`` for a new session on the configured default model.
-
-    A different ``--model`` does not inherit it. A missing, unreadable or
-    stale value falls back to no stored choice; the caller then uses the
-    model's own starting intensity.
-    """
-    if config.default_id != entry.id:
-        return None
-    try:
-        loaded = yaml.safe_load(config.config_path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError):
-        return None
-    raw = loaded.get("default_thinking") if isinstance(loaded, dict) else None
-    if not isinstance(raw, dict):
-        return None
-    kind = raw.get("kind")
-    for choice in thinking_choices(entry):
-        if choice.kind != kind:
-            continue
-        if kind == "effort" and choice.effort == raw.get("effort"):
-            return choice
-        if kind == "toggle" and choice.enabled is raw.get("enabled"):
-            return choice
-        if kind == "budget" and choice.budget_tokens == raw.get("budget_tokens"):
-            return choice
-    return None
-
-
 def _resolve_entry(
     config: ModelsConfig, model_id: str | None, meta: SessionRecord
 ) -> tuple[Any, ThinkingChoice | None, str | None]:
@@ -340,6 +312,7 @@ def open_or_resume_session(
     session_id: str | None,
     continue_latest: bool,
     mode: str,
+    reasoning: str | None = None,
     store: SessionStore | None = None,
 ) -> OpenedSession:
     """Resolve --session / --continue into one locked, loaded session context.
@@ -416,7 +389,10 @@ def open_or_resume_session(
             )
         session_id = new_session_id()
         meta = None
-        thinking = _saved_thinking(config, entry)
+        thinking = config.saved_thinking if entry.id == config.default_id else None
+
+    if reasoning is not None:
+        thinking = select_reasoning(entry, reasoning)
 
     lock: SessionLock | None = None
     loaded: LoadedSession | None = None

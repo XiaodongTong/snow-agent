@@ -30,7 +30,9 @@ DELEGATE_SUBMIT = _leaf(
         " to produce a report or doing research. The daemon must be running"
         " on the execution device. Without"
         " --provider/--model/--reasoning/--fast the agent keeps using the model"
-        " the user last selected there. ZCode instead applies its account-plan"
+        " the user last selected there. Snow uses the execution device's saved /model"
+        " choice and thinking level, falling back to the first configured model. ZCode"
+        " instead applies its account-plan"
         " rules, or the requested --model when one was submitted. A specified"
         " selection is persisted with the task, applied on every round"
         " including resumes, and validated against the target's live model"
@@ -57,7 +59,7 @@ DELEGATE_SUBMIT = _leaf(
         _value(
             "--agent",
             "AGENT",
-            "Delegation target: codex, opencode, claude-code, antigravity, zcode,"
+            "Delegation target: snow, codex, opencode, claude-code, antigravity, zcode,"
             " or Grok Build (cursor, grok, grok-build).",
             required=True,
         ),
@@ -92,7 +94,8 @@ DELEGATE_SUBMIT = _leaf(
         _value(
             "--provider",
             "PROVIDER",
-            "Provider id for targets that have one (codex, opencode). Omit it"
+            "Provider id for targets that have one (snow, codex, opencode). Snow requires"
+            " --model with it. Omit it"
             " unless the target needs an explicit provider.",
         ),
         _value(
@@ -122,6 +125,8 @@ DELEGATE_SUBMIT = _leaf(
     ),
     examples=(
         "snow-agent delegate submit --cwd /workspace/repo --agent codex"
+        " --title 'Fix login failure' --file ./plans/B.md",
+        "snow-agent delegate submit --cwd /workspace/repo --agent snow"
         " --title 'Fix login failure' --file ./plans/B.md",
         "snow-agent delegate submit --cwd /workspace/repo --agent opencode"
         " --title 'Verify split-brain handling' --task 'Plan text'",
@@ -197,6 +202,7 @@ DELEGATE_SUBMIT = _leaf(
             "agent_model_unavailable",
             "The ZCode plan, model or reasoning fixed at first start is no longer usable.",
         ),
+        ("invalid_model_selection", "Snow requires --model with --provider."),
         (
             "model_option_unsupported",
             "The target has no provider dimension or fast tier for the given option.",
@@ -227,7 +233,8 @@ DELEGATE_TARGETS = _leaf(
     usage="snow-agent delegate targets [--host HOST]",
     details=(
         "Every delivered target name is listed with availability and the result of"
-        " its binary, version and credential checks. The cursor, grok and grok-build"
+        " its checks. Snow checks the configured default model and key locally. The"
+        " cursor, grok and grok-build"
         " names share one Grok Build probe. Unavailable targets include the reason."
     ),
     options=(
@@ -236,19 +243,20 @@ DELEGATE_TARGETS = _leaf(
     examples=("snow-agent delegate targets", "snow-agent delegate targets --host main --json"),
     output="stdout: one line per target; --json: {schema_version, ok, targets:[...]}.",
     errors=(("host_not_found", "The requested host is not registered."),),
-    side_effects="None beyond read-only probes of installed agent binaries.",
+    side_effects="None beyond read-only target probes.",
     next_steps=("snow-agent delegate submit --cwd PATH --agent AGENT --file PLAN.md",),
 )
 
 DELEGATE_MODELS = _leaf(
     path=("delegate", "models"),
     summary="List one target's providers, models and thinking strengths.",
-    usage="snow-agent delegate models --agent AGENT [--host HOST]",
+    usage="snow-agent delegate models --agent AGENT [--host local]",
     details=(
         "Reads the model catalog on the execution device and normalizes it:"
         " each provider group lists the model ids the target's own CLI"
         " consumes, the reasoning (thinking-strength) levels per model and"
-        " whether the fast speed tier exists. The result is account-scoped --"
+        " whether the fast speed tier exists. Snow lists configured ids from models.yaml"
+        " offline. For external agents,"
         " it reflects what the logged-in account can see at query time."
         " claude-code publishes no headless catalog (static --model/--effort"
         " surface only). zcode groups its catalog by Start Plan (live grants)"
@@ -264,17 +272,18 @@ DELEGATE_MODELS = _leaf(
         _value(
             "--agent",
             "AGENT",
-            "Delegation target: codex, opencode, claude-code, antigravity, zcode,"
+            "Delegation target: snow, codex, opencode, claude-code, antigravity, zcode,"
             " or Grok Build (cursor, grok, grok-build).",
             required=True,
         ),
-        _value("--host", "HOST", "Execution device: 'local' or a paired device.", default="local"),
+        _value("--host", "HOST", "Query on the execution device itself.", default="local"),
     ),
     examples=(
+        "snow-agent delegate models --agent snow --json",
         "snow-agent delegate models --agent codex",
         "snow-agent delegate models --agent zcode",
         "snow-agent delegate models --agent grok --json",
-        "snow-agent delegate models --agent opencode --host main",
+        "snow-agent delegate models --agent opencode",
     ),
     output=(
         "stdout: provider/plan groups with model lines (reasoning levels, fast"
@@ -294,7 +303,7 @@ DELEGATE_MODELS = _leaf(
             "The native catalog could not be read (login or CLI state); the"
             " error carries the native diagnostic.",
         ),
-        ("host_not_found", "The requested host is not registered."),
+        ("rpc_op_not_allowed", "Run this query locally on the execution device."),
     ),
     side_effects="None; read-only catalog queries of the logged-in agents.",
     next_steps=(
@@ -663,7 +672,7 @@ DELEGATE = CommandDecl(
         " lands a verified git commit. free just runs the prompt in the agent"
         " and creates no git commit; reserve it for deliverables that are not"
         " code changes, such as a test report or research. Delivered targets"
-        " are codex, opencode, claude-code, antigravity, zcode and Grok Build."
+        " are snow, codex, opencode, claude-code, antigravity, zcode and Grok Build."
         " Grok Build accepts cursor, grok and grok-build for the same target."
         " Both workflows apply to every delivered target."
     ),

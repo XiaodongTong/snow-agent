@@ -96,6 +96,10 @@ def _cmd_agent_models(parsed: ParsedInvocation) -> int:
     print(f"Model configs ({result['config_path']}):")
     for model in result["models"]:
         marker = "  [default]" if model["default"] else ""
+        if model["reasoning_levels"]:
+            marker += "  reasoning: " + "|".join(model["reasoning_levels"])
+        if model["default_reasoning"]:
+            marker += f" (default {model['default_reasoning']})"
         print(
             f"  {model['id']}  provider: {model['provider']}"
             f"  protocol: {model['protocol']}  model: {model['model']}{marker}"
@@ -135,8 +139,18 @@ def _cmd_agent_run(parsed: ParsedInvocation) -> int:
     def report_recovery(message: str) -> None:
         print(message, file=sys.stderr, flush=True)
 
+    task = parsed.options.get("--task")
+    if parsed.options.get("--task-stdin"):
+        try:
+            task = sys.stdin.read()
+        except (OSError, UnicodeError) as err:
+            raise SnowError(
+                "invalid_task_input", "Cannot read the task from standard input.",
+                next_steps=("Pipe UTF-8 text to --task-stdin or pass --task TEXT.",),
+            ) from err
     result = services.agent_run_task(
-        task=parsed.options.get("--task"),
+        task=task,
+        reasoning=parsed.options.get("--reasoning"),
         config_path=parsed.options.get("--config"),
         model_id=parsed.options.get("--model"),
         cwd=parsed.options.get("--cwd"),

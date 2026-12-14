@@ -56,8 +56,8 @@ def fake_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def test_skill_path_map_covers_all_adapters() -> None:
     assert skill_install_agents() == DELIVERED_SKILL_AGENTS
     assert "cursor" in skill_install_agents()
-    assert set(skill_install_agents()) == set(adapter_registry())
-    assert set(_AGENT_SKILL_RELATIVE) == set(adapter_registry())
+    assert set(skill_install_agents()) == set(adapter_registry()) - {"snow"}
+    assert set(_AGENT_SKILL_RELATIVE) == set(adapter_registry()) - {"snow"}
     assert _AGENT_SKILL_RELATIVE["cursor"] == (".agents", "skills")
     assert _AGENT_SKILL_RELATIVE["codex"] == (".agents", "skills")
 
@@ -81,6 +81,20 @@ def test_render_substitutes_placeholders_only() -> None:
         assert f"- `{agent}`" in rendered
     assert "Codex" in rendered
     assert "Claude Code" in rendered
+    assert "delegate models --agent snow --json" in rendered
+    assert "delegate submit --agent snow" in rendered
+
+
+def test_skill_snow_locates_builtin_without_shadowing_it(fake_home: Path, capsys) -> None:
+    code, payload = json_out(capsys, "skill", "snow", "--json")
+    assert code == 0
+    assert payload["installations"] == [
+        {
+            "agent": "snow", "path": str(skill_template_path()),
+            "status": "builtin", "shared_with": [],
+        }
+    ]
+    assert not list(fake_home.rglob("SKILL.md"))
 
 
 def test_skill_documents_coding_submission_boundary() -> None:

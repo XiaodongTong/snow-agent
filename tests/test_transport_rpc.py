@@ -38,25 +38,29 @@ def rpc_call(op: str, params: dict, request_id: str | None = None) -> dict:
 
 
 @pytest.mark.usefixtures("paired_rpc")
-def test_rpc_targets_submit_show_route_over_http(tmp_path: Path, monkeypatch, capsys) -> None:
+@pytest.mark.parametrize("target", ["codex", "snow"])
+def test_rpc_targets_submit_show_route_over_http(
+    tmp_path: Path, monkeypatch, capsys, target: str
+) -> None:
     monkeypatch.setattr(
         "snow_agent.core.agent_adapters.probe_target",
-        lambda agent: ProbeResult(agent, available=agent == "codex"),
+        lambda agent: ProbeResult(agent, available=agent == target),
     )
     assert run_cli(["delegate", "targets", "--host", "main", "--json"]) == 0
     targets = json.loads(capsys.readouterr().out)["targets"]
-    assert any(target["agent"] == "codex" and target["available"] for target in targets)
+    assert any(row["agent"] == target and row["available"] for row in targets)
 
     repo = make_repo(tmp_path / "repo")
     plan = "实现方案：新增 src/feature.py，包含中文注释与验收说明"
     result = rpc_call(
         "submit",
-        {"cwd": str(repo), "agent": "codex", "task_text": plan, "source_path": "./plans/B.md"},
+        {"cwd": str(repo), "agent": target, "task_text": plan, "source_path": "./plans/B.md"},
     )
     task_id = result["task_id"]
     assert result["workflow"] == "coding"
     assert result["state"] == "queued"
     task = rpc_call("show", {"task_id": task_id})
+    assert task["agent"] == target
     assert task["source_path"] == "./plans/B.md"
     assert task["started_at"] is None and task["terminal_at"] is None
     assert (TaskStore().task_dir(task_id) / "input.md").read_text(encoding="utf-8") == plan
