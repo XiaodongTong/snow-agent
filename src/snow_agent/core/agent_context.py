@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
 from .agent_plan import PLAN_MODE_DIRECTIVE
-from .agent_tool_text import tool_result_text
+from .agent_tool_text import request_tool_text
 from .agent_usage import MESSAGE_OVERHEAD_TOKENS, estimate_text_tokens
 from .model_messages import (
     NeutralMessage,
@@ -122,7 +122,7 @@ def _part_tokens(part: NeutralPart) -> int:
         return estimate_text_tokens(part.call_id) + estimate_text_tokens(part.name) + arguments
     if isinstance(part, ToolResultPart):
         try:
-            text = tool_result_text(part.name, part.content)
+            text = request_tool_text(part)
         except (TypeError, ValueError, RecursionError):
             # Leave errors from malformed stored envelopes to the adapter.
             text = part.content
@@ -172,10 +172,14 @@ def prepare_request(
     reserved_tokens: int = 0,
     covered: int = 0,
     prefix: Sequence[NeutralMessage] = (),
+    replacements: Mapping[int, NeutralMessage] | None = None,
 ) -> PreparedRequest:
     """Estimate this full request, including its primer and current tool set."""
     conversation = history[primer_count:]
-    messages = (*history[:primer_count], *prefix, *conversation[covered:])
+    tail = conversation[covered:] if not replacements else (
+        replacements.get(index, conversation[index]) for index in range(covered, len(conversation))
+    )
+    messages = (*history[:primer_count], *prefix, *tail)
     schemas = deepcopy(tuple(tools))
     return PreparedRequest(
         messages=messages,

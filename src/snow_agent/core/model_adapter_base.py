@@ -7,7 +7,7 @@ from typing import Any
 
 from .agent_models import ModelEntry, ThinkingChoice
 from .agent_tool_params import canonical_event
-from .agent_tool_text import tool_result_failed, tool_result_text
+from .agent_tool_text import request_tool_text, tool_result_failed
 from .model_messages import (
     AssistantDone,
     NeutralMessage,
@@ -70,7 +70,7 @@ class ModelAdapter:
         and WebFetch's envelopes become plain text here
         (:mod:`~snow_agent.core.agent_tool_text`).
         """
-        return tool_result_text(part.name, part.content)
+        return request_tool_text(part)
 
     def tool_result_failed(self, part: ToolResultPart) -> bool:
         """Whether a stored tool result is a failure, for protocols that flag one."""

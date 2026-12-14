@@ -112,7 +112,14 @@ class Script:
             n = len(self.summaries)
             if self.hook:
                 await self.hook()
-            value = self.bad.get(n, summary(data["through"], f"saved-fact-{n}"))
+            previous = data["previous"]
+            proposed = summary(data["through"], f"saved-fact-{n}")
+            if previous:
+                proposed = json.dumps({
+                    "base": previous["through"], "through": data["through"],
+                    "changes": {"decisions": f"{previous['decisions']}\nsaved-fact-{n}"},
+                })
+            value = self.bad.get(n, proposed)
             if isinstance(value, Exception):
                 raise value
             if value == "tool":
@@ -192,7 +199,7 @@ def test_long_turn_and_followups_keep_original_constraints_and_batches(tmp_path)
         text = "\n".join(m["content"] or "" for m in messages)
         assert text.count("Snow history summary") == text.count("live-workspace") == 1
         assert text.count("keep original goal") == text.count("new constraint") == 1
-        assert f"saved-fact-{i}" in text and f"saved-fact-{i - 1}" not in text
+        assert all(f"saved-fact-{n}" in text for n in range(1, i + 1))
         assert cut_points(messages) and tools == (SCHEMA,)
         assert [m["tool_call_id"] for m in messages if m.role == "tool"] == [
             f"{i + 1}a",
@@ -700,7 +707,7 @@ def test_non_context_client_error_does_not_retry(tmp_path, status):
     assert not statuses(events)
 
 
-def test_private_config_omitted_and_segment_merge_keeps_only_last(tmp_path):
+def test_private_config_omitted_and_segment_merge_preserves_earlier_fields(tmp_path):
     model = Script()
     call = ToolCallPart("config", "Read", {"file_path": "/dir/models.yaml"}, "{}")
     original = (
@@ -715,7 +722,7 @@ def test_private_config_omitted_and_segment_merge_keeps_only_last(tmp_path):
     assert statuses(manual(s))[-1] == "completed"
     assert 1 < len(model.summaries) <= 6
     assert "private-value" not in str(model.summaries)
-    assert "saved-fact-1" not in s.checkpoint.text
+    assert "saved-fact-1" in s.checkpoint.text
     assert s.checkpoint.end == model.summaries[-1]["through"]
     assert s.conversation_history == original
 

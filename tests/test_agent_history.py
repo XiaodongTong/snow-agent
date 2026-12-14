@@ -96,12 +96,13 @@ def payload(messages, index=-1):
 
 
 class Script:
-    def __init__(self, *steps, cite="", high=0):
+    def __init__(self, *steps, cite="", high=0, batch_text=""):
         self.steps = iter(steps)
         self.requests = []
         self.folds = []
         self.cite = cite
         self.high = high
+        self.batch_text = batch_text
 
     async def stream(self, messages, tools, key, *, thinking=None):
         usage = WORK_USAGE
@@ -110,7 +111,16 @@ class Script:
             self.folds.append(data)
             assert "[msg:N]" in messages[0]["content"]
             marker = self.cite(data) if callable(self.cite) else self.cite
-            step = summary(data["through"], "方案 A 验证失败 " + marker)
+            previous = data["previous"]
+            if previous and callable(self.cite):
+                step = summary(data["through"], "记录方案 A " + marker)
+            elif previous:
+                step = json.dumps({
+                    "base": previous["through"], "through": data["through"], "changes": {},
+                    "unchanged_evidence": [data["records"][0][0]] if data["records"] else [],
+                })
+            else:
+                step = summary(data["through"], "记录方案 A " + marker)
             usage = SUMMARY_USAGE
         else:
             self.requests.append((messages, tools))
@@ -127,7 +137,8 @@ class Script:
         else:
             for call in step:
                 yield call
-            yield AssistantDone(batch(*step))
+            detail = self.batch_text if len(self.requests) <= self.high else ""
+            yield AssistantDone(batch(*step, text=detail))
         yield StreamDone(usage=usage)
 
 
@@ -141,8 +152,8 @@ def root(path, script, initial=(), **kwargs):
 @pytest.mark.parametrize("cited", [True, False])
 def test_three_automatic_folds_in_one_uncommitted_turn_and_restart(tmp_path, monkeypatch, cited):
     proof = "E_UNIQUE_47"
-    (tmp_path / "log").write_text("validation failure\n" + "x" * 4000 + proof)
-    (tmp_path / "long").write_text("y" * 4200)
+    (tmp_path / "log").write_text("validation failure\n" + "x" * 330 + proof)
+    (tmp_path / "long").write_text("y" * 300)
     run = ToolCall("same", "Bash", {"command": "cat log; echo ran >> count; exit 9"})
     filler = ToolCall("same", "Read", {"file_path": "long"})
 
@@ -166,6 +177,7 @@ def test_three_automatic_folds_in_one_uncommitted_turn_and_restart(tmp_path, mon
         respond,
         cite="[msg:2] [msg:99999] [msg:-1]" if cited else "",
         high=4,
+        batch_text="独立工作步骤保留完整的助手正文。" * 100,
     )
     session = root(tmp_path, script, primer="private primer")
     session.switch_model(replace(UNKNOWN, context_window=100000))
@@ -403,13 +415,19 @@ def test_multiple_segments_may_only_retain_previously_cited_sources(tmp_path):
     initial = tuple(
         m for i in range(4) for m in (neutral_user_message(f"task {i}"), answer("x" * 2600))
     )
-    model = Script(cite=lambda data: "[msg:1]" if not data["previous"] else "[msg:1] [msg:0]")
+    model = Script(cite="[msg:1]")
     session = root(tmp_path, model, initial)
     session.switch_model(replace(UNKNOWN, context_window=1600))
     session._adapter = model
     assert statuses(manual(session))[-1] == "completed"
     assert len(model.folds) >= 2
     assert "[msg:1]" in session.checkpoint.text and "[msg:0]" not in session.checkpoint.text
+    forged = Script(cite=lambda data: "[msg:1]" if not data["previous"] else "[msg:1] [msg:0]")
+    rejected = root(tmp_path, forged, initial)
+    rejected.switch_model(replace(UNKNOWN, context_window=1600))
+    rejected._adapter = forged
+    assert statuses(manual(rejected))[-1] == "failed"
+    assert len(forged.folds) == 2 and rejected.checkpoint is None
     old = Checkpoint(2, summary(2, "old summary [msg:2] [msg:1]"))
     checked = old.checked(initial, EvidencePolicy())
     assert "[msg:2]" not in checked.text and "[msg:1]" in checked.text

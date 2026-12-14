@@ -143,6 +143,7 @@ class ToolResultPart:
     name: str
     content: str
     type: str = "tool_result"
+    request_text: str | None = None
 
 
 NeutralPart = (
@@ -181,7 +182,7 @@ class NeutralMessage(Mapping[str, Any]):
             return {
                 "role": "tool",
                 "tool_call_id": first.call_id,
-                "content": first.content,
+                "content": first.content if first.request_text is None else first.request_text,
                 "parts": self.parts,
             }
         text = "".join(p.text for p in self.parts if isinstance(p, TextPart))

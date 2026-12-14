@@ -14,7 +14,8 @@ from .agent_context import (
 )
 from .agent_events import CompactionProgress, UsageUpdated
 from .agent_evidence import EvidencePolicy
-from .agent_summary import Checkpoint, is_instruction, summarize
+from .agent_result_compaction import compact_results
+from .agent_summary import Checkpoint, SummaryReport, is_instruction, summarize
 from .agent_usage import SessionUsageTracker, estimate_text_tokens
 from .model_messages import NeutralMessage
 
@@ -46,10 +47,11 @@ def _boundary(
     old_size = estimate_text_tokens(old.text) if old else 0
     saving = 0
     cuts = set(request.cut_points)
+    shift = len(request.messages) - len(messages)
     best = None
     for i in range(start, stop):
         if not is_instruction(messages[i]):
-            saving += message_tokens(messages[i])
+            saving += message_tokens(request.messages[i + shift])
         if i + 1 not in cuts or messages[i].role == "user" or saving < MIN_SAVING:
             continue
         best = i + 1
@@ -60,17 +62,24 @@ def _boundary(
 
 class Compactor:
     def __init__(
-        self, checkpoint: Checkpoint | None, tracker: SessionUsageTracker, private_names=()
+        self,
+        checkpoint: Checkpoint | None,
+        tracker: SessionUsageTracker,
+        private_names=(),
+        *,
+        reduce_results: bool = False,
     ):
         self.private_names = private_names
         self.current = checkpoint
         self.tracker = tracker
+        self.reduce_results = reduce_results
+        self._replacements: dict[int, NeutralMessage] = {}
         self._attempted: set[tuple[int, int]] = set()
 
     def policy(self, key: str) -> EvidencePolicy:
         return EvidencePolicy(key, self.private_names)
 
-    def prepare(self, history, primer_count, tools, checkpoint: Checkpoint | None = None):
+    def prepare(self, history, primer_count, tools, checkpoint=None, *, replacements=None):
         summary = checkpoint or self.current
         window = self.tracker.context_window
         return prepare_request(
@@ -81,6 +90,7 @@ class Compactor:
             reserved_tokens=reply_reserve(window),
             covered=summary.end if summary else 0,
             prefix=summary.prefix(history[primer_count:], tools) if summary else (),
+            replacements=self._replacements if replacements is None else replacements,
         )
 
     async def process(
@@ -94,16 +104,57 @@ class Compactor:
         cancel: asyncio.Event,
         *,
         turn_start: int = 0,
-        forced: bool = False,
+        overflow_size: int | None = None,
         manual: bool = False,
         save: Callable[[Checkpoint], None] | None = None,
     ) -> AsyncIterator[CompactionProgress | UsageUpdated]:
-        self.request = self.prepare(history, primer_count, tools)
-        budget = self.request.budget
-        before = budget.input_tokens
-        if not (manual or forced) and (
-            budget.input_budget is None
-            or max(before, self.tracker.context_tokens or 0) < budget.input_budget
+        raw = self.prepare(history, primer_count, tools, replacements={})
+        self.request = raw
+        trigger = raw.budget.input_budget
+        before = raw.budget.input_tokens
+        over = trigger is not None and max(before, self.tracker.context_tokens or 0) >= trigger
+        if not (manual or overflow_size is not None or over or self.reduce_results):
+            return
+        try:
+            policy = self.policy(key() if callable(key) else key)
+        except Exception:
+            yield CompactionProgress("failed", before, before, "Summary credentials unavailable.")
+            return
+        replacements = await asyncio.to_thread(
+            compact_results,
+            history[primer_count:],
+            self.current.end if self.current else 0,
+            raw.cut_points,
+            policy,
+            any(t["name"] == "HistoryRead" for t in raw.tools),
+            cancel.is_set,
+        )
+        if cancel.is_set():
+            yield CompactionProgress("cancelled", before, before)
+            return
+        reduced = (
+            self.prepare(history, primer_count, tools, replacements=replacements)
+            if replacements
+            else raw
+        )
+        if before - reduced.budget.input_tokens >= MIN_SAVING:
+            self.request = reduced
+            self.reduce_results = True
+            if replacements != self._replacements:
+                yield CompactionProgress(
+                    "reduced",
+                    before,
+                    reduced.budget.input_tokens,
+                    "Local tool result excerpts.",
+                    len(replacements),
+                )
+            self._replacements = replacements
+        else:
+            self._replacements = {}
+        before = self.request.budget.input_tokens
+        if not manual and (
+            (overflow_size is not None and overflow_size - before >= MIN_SAVING)
+            or (overflow_size is None and (not over or (self._replacements and before < trigger)))
         ):
             return
         messages = history[primer_count:]
@@ -123,10 +174,11 @@ class Compactor:
         self._attempted.add(attempt)
         yield CompactionProgress("started", before, before)
         candidate = None
+        report = SummaryReport()
         try:
             candidate = await summarize(
                 adapter,
-                self.policy(key() if callable(key) else key),
+                policy,
                 thinking,
                 self.tracker,
                 cancel,
@@ -135,6 +187,7 @@ class Compactor:
                 self.current,
                 end,
                 manual=manual,
+                report=report,
             )
         except Exception:
             # Optional model failures, including limits, never become a pending task.
@@ -143,10 +196,15 @@ class Compactor:
             yield CompactionProgress("cancelled", before, before)
         elif candidate is None:
             yield CompactionProgress(
-                "failed", before, before, "Summary unavailable, invalid or over budget."
+                "failed",
+                before,
+                before,
+                report.rejected or "Summary unavailable, invalid or over budget.",
             )
         else:
-            smaller = self.prepare(history, primer_count, self.request.tools, candidate)
+            # Duplicate references always point forward. Reuse the same
+            # surviving excerpts so this comparison measures only the fold.
+            smaller = self.prepare(history, primer_count, tools, candidate)
             after = smaller.budget.input_tokens
             if before - after < MIN_SAVING:
                 yield CompactionProgress("skipped", before, before, "Insufficient savings.")
@@ -154,6 +212,11 @@ class Compactor:
                 if save is not None:
                     save(candidate)
                 self.current, self.request = candidate, smaller
+                self._replacements = {
+                    index: message
+                    for index, message in self._replacements.items()
+                    if index >= candidate.end
+                }
                 self.tracker.estimate_context(after)
-                yield CompactionProgress("completed", before, after)
+                yield CompactionProgress("completed", before, after, report.completed)
         yield UsageUpdated(self.tracker.snapshot())
