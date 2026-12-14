@@ -39,7 +39,7 @@
   - `test_thinking_reel.py` 使用受控时钟验证分块换行、空白行、重复内容的不同逻辑行、同一行续写、宽字符完整裁剪、换行限速、待显示行合并及结束时收敛。
   - `test_agent_tui_transcript.py` 覆盖 Markdown、长段落（含无空格中文）与代码块的流式输出、工具调用状态与耗时、非零退出与工具失败按结果陈述（附状态与一行原因摘要，不作错误强调）而超时与取消保留提示、Diff 行号、输出裁剪与省略提示、Steer 注入及回滚、final-only 下只保留被截断的工具行与错误块。
   - `test_agent_tui_conversation.py` 覆盖事件及安全步进点的先后顺序、收件日志脱敏、工具完成或取消后更新同一条记录、错误与取消记录、视图切换不追加说明、ctrl+o 联动思考与工具详情、折叠思考预览的续写与换行、思考结束后停止预览更新、ctrl+t 隐藏所有报告了结果的工具行并保留被截断的工具行与错误块、早期轮次按序移入滚动缓冲且不重复、草稿或活动变化时避免遮挡、长回复期间仍可操作待发预览和补全、活动计时、尺寸变化后输入焦点、pageup / pagedown / ctrl+end 不产生打印，以及 `/clear` 重置上下文。
-  - `test_agent_tui_project.py` 覆盖 Git 工作区发现、缓存、取消加载、过滤与刷新、当前目录判定及切换后的会话绑定。`test_agent_chat_inline_e2e.py` 通过 PTY 切换项目，验证文件写入和会话保存使用目标工作区。
+  - `test_agent_tui_project.py` 覆盖 Git 工作区发现、缓存、取消加载、过滤与刷新、两行项目名与路径及分支/未提交/领先落后、当前目录判定及切换后的会话绑定。`test_agent_chat_inline_e2e.py` 通过 PTY 切换项目，验证文件写入和会话保存使用目标工作区。
   - `test_agent_tui_model_picker.py` 覆盖模型名称省略供应商前缀、保留可区分的模型后缀、按供应商和 ID 过滤、仅列实际档位及默认选中当前或起始档位、切换模型或思考强度后保留原对话并报告新选择、失败或无变更时保留原模型。成功切换写入 models.yaml 的 `default_model` 与 `default_thinking`。
   - `test_agent_tui_screen_reset.py` 覆盖 `/new`、`/clear`、`/model` 和 `/resume` 共用的滚动重置。后到的重绘上报不抢占该查询的应答，终端不应答时使用整屏滚动且不再询问。尺寸变化后重新测量且仅回放一次，无头和退出中不写终端。
   - `test_agent_tui_background.py` 覆盖转后台和完成时追加通知、运行数量、`/bg` 预览和停止操作、`/bg list|show|stop`、切换会话终止后台进程、Goal 暂停时暂扣通知、空闲时用户消息与后台通知按到达顺序交付。`test_agent_tui_provider_setup.py` 覆盖首跑与聊天内向导。

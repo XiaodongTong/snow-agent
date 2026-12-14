@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
 
@@ -48,6 +52,92 @@ def git_head_path(root: Path) -> Path | None:
 def is_project(root: Path) -> bool:
     head = git_head_path(root)
     return head is not None and head.is_file()
+
+
+@dataclass(frozen=True)
+class RepoStatus:
+    """Branch name plus uncommitted changes and commits versus the recorded upstream."""
+
+    branch: str
+    dirty: int
+    ahead: int
+    behind: int
+
+
+def _count(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        return 0
+    return value if value > 0 else 0
+
+
+def parse_repo_status(output: str) -> RepoStatus:
+    """Read ``git status --porcelain=v2 --branch`` without requiring a clean parse of every line."""
+    branch = ""
+    ahead = behind = dirty = 0
+    for line in output.splitlines():
+        if line.startswith("# branch.head "):
+            value = line.removeprefix("# branch.head ").strip()
+            branch = "HEAD" if value == "(detached)" else value
+        elif line.startswith("# branch.ab "):
+            for part in line.removeprefix("# branch.ab ").split():
+                if part.startswith("+"):
+                    ahead = _count(part[1:])
+                elif part.startswith("-"):
+                    behind = _count(part[1:])
+        elif line[:1] in {"1", "2", "u", "?"}:
+            dirty += 1
+    return RepoStatus(branch, dirty, ahead, behind)
+
+
+def read_repo_status(root: Path) -> RepoStatus | None:
+    """One checkout's status, or None when Git cannot answer."""
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["LC_ALL"] = "C"
+    try:
+        result = subprocess.run(
+            [
+                "git", "--no-optional-locks", "-C", str(root),
+                "status", "--porcelain=v2", "--branch",
+            ],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            env=env,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    status = parse_repo_status(result.stdout)
+    return status if status.branch else None
+
+
+def read_repo_statuses(paths: Sequence[Path], cancelled: Event) -> dict[Path, RepoStatus]:
+    """Read many checkouts at once. A cancelled scan keeps the answers already in hand."""
+    if cancelled.is_set() or not paths:
+        return {}
+    found: dict[Path, RepoStatus] = {}
+    pool = ThreadPoolExecutor(max_workers=min(8, len(paths)))
+    try:
+        futures = {pool.submit(read_repo_status, path): path for path in paths}
+        for future in as_completed(futures):
+            if cancelled.is_set():
+                break
+            try:
+                status = future.result()
+            except (OSError, subprocess.SubprocessError):
+                status = None
+            if status is not None:
+                found[futures[future]] = status
+    finally:
+        pool.shutdown(wait=not cancelled.is_set(), cancel_futures=True)
+    return found
 
 
 def current_project(workspace: Path) -> Path | None:

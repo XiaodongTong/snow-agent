@@ -9,14 +9,26 @@ from pathlib import Path
 from threading import Event
 
 import pytest
+from rich.cells import cell_len
+from rich.text import Text
 from textual.widgets import Input, Static
 
 from _agent_tui_harness import last_screen, make_entries, transcript, wait_until
 from snow_agent.core import agent_projects
-from snow_agent.core.agent_projects import current_project, load_projects
+from snow_agent.core.agent_projects import (
+    RepoStatus,
+    current_project,
+    load_projects,
+    parse_repo_status,
+    read_repo_status,
+)
 from snow_agent.core.agent_sessions import open_or_resume_session
 from snow_agent.entrypoints.agent_tui.inline_card import PickerList
-from snow_agent.entrypoints.agent_tui.project_picker import ProjectPickerScreen
+from snow_agent.entrypoints.agent_tui.project_picker import (
+    ProjectPickerScreen,
+    render_project_row,
+    status_badge,
+)
 from test_agent_sessions_tui import _session_config, make_persist_app
 
 
@@ -70,6 +82,93 @@ def test_discovery_and_cache(home, monkeypatch):
         assert load() == [worktree, root]
         assert another in load_projects(another, refresh=False, cancelled=Event())[0]
     assert load(True) == [another, worktree, root, root / "renamed"]
+
+
+def _commit(repo: Path, path: str, text: str, message: str) -> None:
+    (repo / path).write_text(text)
+    subprocess.run(["git", "-C", str(repo), "add", path], check=True)
+    subprocess.run(
+        [
+            "git", "-C", str(repo),
+            "-c", "user.email=t@example.com", "-c", "user.name=Test",
+            "commit", "-q", "-m", message,
+        ],
+        check=True,
+    )
+
+
+def test_repo_status_reports_branch_dirty_ahead_and_behind(home):
+    origin = _repo(home / "origin")
+    _commit(origin, "README", "a\n", "init")
+    clone = home / "clone"
+    subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True)
+    (clone / "README").write_text("b\n")
+    (clone / "extra").write_text("x\n")
+    dirty = read_repo_status(clone)
+    assert dirty == RepoStatus("topic", dirty=2, ahead=0, behind=0)
+    (clone / "README").write_text("a\n")
+    _commit(clone, "extra", "x\n", "local")
+    _commit(origin, "other", "z\n", "remote")
+    subprocess.run(["git", "-C", str(clone), "fetch", "-q"], check=True)
+    diverged = read_repo_status(clone)
+    assert diverged == RepoStatus("topic", dirty=0, ahead=1, behind=1)
+    assert read_repo_status(home) is None
+
+
+def test_parse_repo_status_reads_detached_and_change_lines():
+    status = parse_repo_status(
+        "# branch.head main\n"
+        "# branch.ab +2 -1\n"
+        "1 .M N... 100644 100644 100644 a a README\n"
+        "? extra\n"
+    )
+    assert status == RepoStatus("main", dirty=2, ahead=2, behind=1)
+    assert parse_repo_status("# branch.head (detached)\n").branch == "HEAD"
+    assert parse_repo_status("# branch.ab +nope -0\n").ahead == 0
+
+
+def test_project_row_keeps_the_name_above_the_path_and_git_status():
+    badge = status_badge(RepoStatus("main", dirty=33, ahead=14, behind=0))
+    text = render_project_row(
+        "soldier_vs_zombie",
+        "~/workingspace/game/soldier_vs_zombie",
+        badge,
+        width=72,
+        current=False,
+        highlighted=True,
+    )
+    lines = text.plain.splitlines()
+    assert lines[0] == "╲   soldier_vs_zombie"
+    assert lines[1].startswith("╱")
+    assert "~" not in lines[0]
+    assert "~/workingspace/game/soldier_vs_zombie" in lines[1]
+    assert lines[1].rstrip().endswith("main ○ +33 ↑14")
+    assert lines[1].index("~/") < lines[1].index("main ○")
+    assert cell_len(lines[1]) == 72
+    assert lines[2].strip().startswith("┈")
+    assert cell_len(lines[2]) == 72
+
+    narrow = render_project_row(
+        "soldier_vs_zombie",
+        "~/workingspace/game/soldier_vs_zombie",
+        badge,
+        width=28,
+        current=True,
+        highlighted=False,
+    ).plain.splitlines()
+    assert narrow[0].strip() == "✓ soldier_vs_zombie"
+    assert not narrow[0].startswith("╲")
+    assert narrow[1].rstrip().endswith("main ○ +33 ↑14")
+    assert "…" in narrow[1]
+    assert cell_len(narrow[1]) <= 28
+    assert narrow[2].strip().startswith("┈")
+
+    standalone = render_project_row(
+        "Standalone workspace", "~/notes", Text(""), width=40, current=True, highlighted=False
+    ).plain.splitlines()
+    assert standalone[0].strip() == "✓ Standalone workspace"
+    assert standalone[1].strip() == "~/notes"
+    assert standalone[2].strip().startswith("┈")
 
 
 def test_hidden_projects_are_pruned_from_cache_and_skipped_on_refresh(home, monkeypatch):
@@ -128,7 +227,12 @@ def test_loading_empty_refresh_and_cancel(home, monkeypatch):
             await wait_until(lambda: bool(calls), pilot)
             status = app.screen.query_one("#project-status", Static)
             await wait_until(lambda: "Loading projects" in str(status.content), pilot)
-            assert "✓ Standalone workspace" in str(picker.options[0].prompt)
+            opened = str(picker.options[0].prompt).splitlines()
+            assert opened[0].rstrip().endswith("Standalone workspace")
+            assert "✓" in opened[0] and "~" not in opened[0]
+            assert "~/notes" in opened[1]
+            assert opened[0].startswith("╲") and opened[1].startswith("╱")
+            assert opened[2].strip().startswith("┈")
             assert picker.highlighted == 0
             await pilot.press("ctrl+r", "ctrl+c")
             await wait_until(lambda: calls[0].is_set(), pilot)
@@ -168,8 +272,18 @@ def test_project_switch_from_subdirectory_and_back(home):
             app.submit_message("first turn")
             await wait_until(lambda: not app.turn_running, pilot)
             picker = await _open(app, pilot)
-            await wait_until(lambda: picker.option_count == 3, pilot)
-            assert "✓ original" in str(picker.options[0].prompt)
+            await wait_until(
+                lambda: picker.option_count == 3 and "topic ●" in str(picker.options[0].prompt),
+                pilot,
+            )
+            current = str(picker.options[0].prompt).splitlines()
+            assert current[0].rstrip().endswith("original") and "✓" in current[0]
+            assert current[0].startswith("╲") and current[1].startswith("╱")
+            assert "~" not in current[0]
+            assert "~/original" in current[1]
+            assert current[1].rstrip().endswith("topic ●")
+            assert current[2].strip().startswith("┈")
+            assert picker.virtual_size.height == 9
             assert picker.highlighted == 0
             await pilot.press("enter")
             assert app.session is original and app.workspace_path == workspace
