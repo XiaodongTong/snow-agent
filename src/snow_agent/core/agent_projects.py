@@ -10,10 +10,23 @@ from threading import Event
 from .config import resolve_config_dir
 from .config_yaml import atomic_write_yaml
 
-_SKIP = frozenset({
-    ".Trash", ".cache", ".npm", ".docker", ".venv", ".vscode",
-    "node_modules", "__pycache__",
-})
+
+def _skip_directory(name: str, *, top_level: bool) -> bool:
+    return (
+        name.startswith(".")
+        or name in {"node_modules", "__pycache__"}
+        or (top_level and name in {"Library", "Applications"})
+    )
+
+
+def _discoverable(path: Path, home: Path) -> bool:
+    """Apply the walk's directory rules to cached and explicitly opened paths."""
+    in_home = path.is_relative_to(home)
+    parts = path.relative_to(home).parts if in_home else path.parts
+    return not any(
+        _skip_directory(part, top_level=in_home and index == 0)
+        for index, part in enumerate(parts)
+    )
 
 
 def git_head_path(root: Path) -> Path | None:
@@ -57,9 +70,7 @@ def scan_projects(root: Path, cancelled: Event) -> set[Path]:
                         path = Path(directory)
                         if is_project(path):
                             found.add(path)
-                    elif entry.name not in _SKIP:
-                        if directory == start and entry.name in {"Library", "Applications"}:
-                            continue
+                    elif not _skip_directory(entry.name, top_level=directory == start):
                         try:
                             if entry.is_dir(follow_symlinks=False):
                                 pending.append(entry.path)
@@ -91,21 +102,31 @@ def load_projects(
     cache = resolve_config_dir() / "projects.json"
     home = Path.home().resolve()
     cached = _cached_paths(cache)
-    projects = {p for p in cached if not cancelled.is_set() and is_project(p)}
+    projects = {
+        p for p in cached
+        if not cancelled.is_set() and _discoverable(p, home) and is_project(p)
+    }
     active = current_project(workspace)
     if refresh or not projects:
         projects = {p for p in projects if not p.is_relative_to(home)}
         projects.update(scan_projects(home, cancelled))
         extra = active or workspace
-        if not extra.is_relative_to(home) and not home.is_relative_to(extra):
+        if (
+            not extra.is_relative_to(home)
+            and not home.is_relative_to(extra)
+            and _discoverable(extra, home)
+        ):
             projects.update(scan_projects(extra, cancelled))
-    if active:
+    if active and _discoverable(active, home):
         projects.add(active)
     ordered = sorted(projects, key=lambda p: (p.name.casefold(), str(p)))
+    saved = True
     if projects != cached and not cancelled.is_set():
         try:
             cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             atomic_write_yaml(cache, json.dumps([str(p) for p in ordered]))
         except OSError:
-            return ordered, False
-    return ordered, True
+            saved = False
+    if active and active not in projects:
+        ordered.insert(0, active)
+    return ordered, saved
