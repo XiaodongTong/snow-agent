@@ -161,10 +161,11 @@ def test_sync_subagents_use_isolated_history_and_enforce_role_tools(tmp_path, mo
     async def script(entry, history, schemas, key, thinking):
         names = {schema["name"] for schema in schemas}
         if history[0].role == "system":
-            assert len([m for m in history if m.role == "user"]) == 1
-            task = next(m["content"] for m in history if m.role == "user")
+            users = [m["content"] for m in history if m.role == "user"]
+            task = users[-1]
             assert "ROOT PRIVATE" not in repr(history)
-            assert f"{tmp_path}" in history[0]["content"]
+            assert f"{tmp_path}" not in history[0]["content"]
+            assert any(f"{tmp_path}" in text for text in users)
             assert "Subagent" not in names
             if task == "discover":
                 assert history[0]["content"].startswith("Investigate the assigned question.")
@@ -305,7 +306,7 @@ def test_model_thinking_credentials_and_preflight_errors(tmp_path, monkeypatch, 
     async def script(entry, history, schemas, key, thinking):
         if history[0].role == "system":
             assert history[0]["content"].startswith("CUSTOM SYSTEM INSTRUCTIONS")
-            task = history[1]["content"]
+            task = next(m["content"] for m in reversed(history) if m.role == "user")
             requests[task] = (entry.id, key, thinking.effort if thinking else None)
             return task
         if not results(history):
@@ -442,7 +443,7 @@ def test_tree_capacity_and_slot_reuse_with_running_children(tmp_path, monkeypatc
             nonlocal started
             paired = results(history)
             if history[0].role == "system":
-                task = history[1]["content"]
+                task = next(m["content"] for m in reversed(history) if m.role == "user")
                 if task != "after release":
                     started += 1
                     if started == 4:
@@ -485,7 +486,7 @@ def test_background_failure_and_bounded_reply_keep_their_run_ids(tmp_path, monke
 
         async def script(entry, history, schemas, key, thinking):
             if history[0].role == "system":
-                task = history[1]["content"]
+                task = next(m["content"] for m in reversed(history) if m.role == "user")
                 if task == "huge reply":
                     return "汉" * 1000
                 await release.wait()
@@ -707,11 +708,16 @@ def test_subagent_skill_scope_excludes_builtin_snow_and_supports_custom_exclusio
     async def script(entry, history, schemas, key, thinking):
         if history[0].role == "system":
             system = history[0]["content"]
-            assert "- snow [builtin] " not in system
-            assert "- layered " not in system
-            assert "- proj-skill [project] " in system
-            assert "- glob-skill [global] " in system
-            assert "- skill-creator [builtin] " in system
+            primer = next(
+                m["content"] for m in history
+                if m.role == "user" and "Skills available" in m["content"]
+            )
+            assert "- snow [builtin] " not in primer
+            assert "- layered " not in primer
+            assert "- proj-skill [project] " in primer
+            assert "- glob-skill [global] " in primer
+            assert "- skill-creator [builtin] " in primer
+            assert "parent session" in system
             if not results(history):
                 return [
                     ToolCall("read-snow", "Read", {"file_path": str(builtin_snow.path)}),

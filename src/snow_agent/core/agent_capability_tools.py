@@ -32,6 +32,7 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
+from .agent_project_instructions import ProjectInstructions
 from .agent_plan import (
     AUTO,
     INTERACTIVE_SCHEMAS,
@@ -126,7 +127,13 @@ class AgentTools:
         )
         self._excluded_skills = _merge_exclusions(excluded_skills)
         self._workspace = WorkspaceTools(root, read_guard=self._check_read_allowed)
+        self.project = ProjectInstructions(self._workspace.root)
+        self._workspace.set_instruction_hooks(self.project.authorize, self.project.scope_note)
         self._web = WebTools(self._config_dir)
+
+    def reset_project(self) -> None:
+        """Drop instruction chains so a new session on this toolset starts clean."""
+        self.project.reset()
 
     @property
     def root(self) -> Path:

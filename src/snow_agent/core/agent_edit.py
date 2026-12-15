@@ -260,6 +260,14 @@ def _edit(
     workspace: Any, file_path: str, old_string: str, new_string: str, replace_all: bool
 ) -> dict[str, Any]:
     target, rel = workspace._direct_target(file_path)
+    note = getattr(workspace, "note_path", None)
+    if callable(note):
+        note("edit", target)
+    refuse = getattr(workspace, "refuse_write", None)
+    if callable(refuse):
+        blocked = refuse(target)
+        if blocked:
+            raise _EditFailure(blocked[0], blocked[1])
     try:
         st = os.stat(target)
     except FileNotFoundError as err:

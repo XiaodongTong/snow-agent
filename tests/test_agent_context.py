@@ -204,10 +204,13 @@ def test_estimate_tracks_visible_text_arguments_reasoning_and_schemas():
     ):
         assert measure(call=NeutralMessage("assistant", (part,))).input_tokens > base.input_tokens
     head = build_primer("system", "workspace", plan_mode=False)
-    assert len(head) == 1
-    with_head = prepare_request([*head, USER], (), primer_count=1, context_window=10)
+    assert [message.role for message in head] == ["system", "user"]
+    assert head[0]["content"] == "system" and head[1]["content"] == "workspace"
+    with_head = prepare_request([*head, USER], (), primer_count=2, context_window=10)
     assert with_head.budget.message_tokens == (
-        estimate_history_tokens([USER]) + 4 + estimate_text_tokens("system\n\nworkspace")
+        estimate_history_tokens([USER])
+        + 4 + estimate_text_tokens("system")
+        + 4 + estimate_text_tokens("workspace")
     )
 
 

@@ -342,9 +342,11 @@ def test_agent_run_json_happy_path_creates_file(
     assert (workspace / "summary.md").read_text(encoding="utf-8") == WRITE_ARGS["content"]
     # The loop ran two model requests: tool call, then the final answer.
     # The seeded skills primer message rides at the head of both requests.
-    assert scripted_adapter["adapter"].history_lengths == [2, 4]
-    first_head = scripted_adapter["adapter"].first_history[0]
-    assert first_head["parts"][0].text.startswith(
+    assert scripted_adapter["adapter"].history_lengths == [3, 5]
+    first = scripted_adapter["adapter"].first_history
+    assert first[0]["role"] == "system"
+    assert first[0]["parts"][0].text.startswith("You are Snow.")
+    assert first[1]["parts"][0].text.startswith(
         "You are the snow-agent built-in assistant"
     )
     assert KEY_MARKER not in out

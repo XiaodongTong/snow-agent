@@ -87,15 +87,42 @@ class PreparedRequest:
 def build_primer(
     system_prompt: str | None, primer: str | None, *, plan_mode: bool, rules: str = ""
 ) -> tuple[NeutralMessage, ...]:
-    """Combine the dynamic directives into at most one history-head message."""
-    if rules:
-        primer = f"{primer}\n\n{rules}" if primer else rules
+    """Split a stable system instruction from the dynamic user context.
+
+    Plan mode appends its directive to the system text. Workspace, skill and
+    rule text stay in a following user message and never enter system.
+    """
+    system = system_prompt or ""
     if plan_mode:
-        primer = f"{primer}\n\n{PLAN_MODE_DIRECTIVE}" if primer else PLAN_MODE_DIRECTIVE
-    if system_prompt:
-        text = f"{system_prompt}\n\n{primer}" if primer else system_prompt
-        return (NeutralMessage("system", (TextPart(text),)),)
-    return (neutral_user_message(primer),) if primer else ()
+        system = f"{system}\n\n{PLAN_MODE_DIRECTIVE}" if system else PLAN_MODE_DIRECTIVE
+    dynamic = primer or ""
+    if rules:
+        dynamic = f"{dynamic}\n\n{rules}" if dynamic else rules
+    messages: list[NeutralMessage] = []
+    if system:
+        messages.append(NeutralMessage("system", (TextPart(system),)))
+    if dynamic:
+        messages.append(neutral_user_message(dynamic))
+    return tuple(messages)
+
+
+def _splice(
+    conversation: Sequence[NeutralMessage],
+    covered: int,
+    replacements: Mapping[int, NeutralMessage] | None,
+    insertions: Mapping[int, Sequence[NeutralMessage]],
+) -> list[NeutralMessage]:
+    """Conversation tail with request-only blocks inserted at batch boundaries."""
+    total = len(conversation)
+    out: list[NeutralMessage] = []
+    for index in range(covered, total):
+        out.extend(insertions.get(index, ()))
+        message = conversation[index]
+        if replacements is not None:
+            message = replacements.get(index, message)
+        out.append(message)
+    out.extend(insertions.get(total, ()))
+    return out
 
 
 def _json_tokens(value: Any) -> int:
@@ -174,15 +201,21 @@ def prepare_request(
     reserved_tokens: int = 0,
     covered: int = 0,
     prefix: Sequence[NeutralMessage] = (),
+    lead: Sequence[NeutralMessage] = (),
+    insertions: Mapping[int, Sequence[NeutralMessage]] | None = None,
     replacements: Mapping[int, NeutralMessage] | None = None,
     count_message: Callable[[NeutralMessage], int] = message_tokens,
 ) -> PreparedRequest:
-    """Estimate this full request, including its primer and current tool set."""
+    """Estimate this full request, including its primer and current tool set.
+
+    ``lead`` is the startup instruction block, placed after the primer and
+    before a summary. ``insertions`` are later directory blocks, keyed by the
+    original conversation index they follow. Neither is part of history, and
+    cut points stay on the original conversation.
+    """
     conversation = history[primer_count:]
-    tail = conversation[covered:] if not replacements else (
-        replacements.get(index, conversation[index]) for index in range(covered, len(conversation))
-    )
-    messages = (*history[:primer_count], *prefix, *tail)
+    tail = _splice(conversation, covered, replacements, insertions or {})
+    messages = (*history[:primer_count], *tuple(lead), *prefix, *tail)
     schemas = deepcopy(tuple(tools))
     return PreparedRequest(
         messages=messages,

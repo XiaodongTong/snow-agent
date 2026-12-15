@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Sequence
+from typing import Any
 
 from .agent_context import (
     TARGET_PERCENT,
@@ -135,6 +136,8 @@ class Compactor:
         self._attempted: set[tuple[int, int]] = set()
         self._early = _EarlyScan(checkpoint.end if checkpoint else 0)
         self._tool_sizes: dict[ToolResultPart, int] = {}
+        self._lead: tuple[NeutralMessage, ...] = ()
+        self._insertions: dict[int, tuple[NeutralMessage, ...]] = {}
 
     def _count_message(self, message: NeutralMessage) -> int:
         # Original result parts contain only immutable strings. Avoid parsing
@@ -166,6 +169,8 @@ class Compactor:
             reserved_tokens=reply_reserve(window),
             covered=summary.end if summary else 0,
             prefix=summary.prefix(history[primer_count:], tools) if summary else (),
+            lead=self._lead,
+            insertions=self._insertions,
             replacements=self._replacements if replacements is None else replacements,
             count_message=self._count_message,
         )
@@ -184,9 +189,15 @@ class Compactor:
         overflow_size: int | None = None,
         manual: bool = False,
         save: Callable[[Checkpoint], None] | None = None,
+        project: Any = None,
     ) -> AsyncIterator[CompactionProgress | UsageUpdated]:
         # Reuse the adopted local view between scans. Pressure-mode excerpts
         # are recomputed against the full unsummarized tail as before.
+        covered_now = self.current.end if self.current else 0
+        if project is None:
+            self._lead, self._insertions = (), {}
+        else:
+            self._lead, self._insertions = project.blocks(covered_now)
         raw = self.prepare(
             history, primer_count, tools, replacements={} if self.reduce_results else None
         )
