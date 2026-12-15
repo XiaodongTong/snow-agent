@@ -170,7 +170,8 @@ def test_run_creates_session_and_round_trips_through_the_sessions_commands(
             1 for t in texts if t.startswith("You are the snow-agent built-in assistant")
         )
         assert primer_count == 1
-        assert texts[0].startswith("You are the snow-agent built-in assistant")
+        assert texts[0].startswith("You are Snow.")
+        assert texts[1].startswith("You are the snow-agent built-in assistant")
         assert "First question about the retry logic" in texts
         assert "answer 1" in texts
         assert "Second question" in texts

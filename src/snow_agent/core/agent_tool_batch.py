@@ -17,7 +17,24 @@ from .model_messages import ToolCall, ToolCallInvalid
 
 MAX_PARALLEL_TOOLS = 4
 _PARALLEL = READ_ONLY_TOOLS.union(HISTORY_SCHEMAS)
+_EFFECTS = frozenset({"Write", "Edit", "Bash", "Subagent"})
+_HOLD = frozenset({"project_instructions_changed", "project_instructions_unavailable"})
 Call = ToolCall | ToolCallInvalid
+
+
+def _not_executed(code: str) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "error": {
+            "code": code,
+            "message": (
+                "Not executed. An earlier call in this batch needs project"
+                " instructions that this request did not include, so nothing"
+                " was changed. The next request will include them; decide this"
+                " action again."
+            ),
+        },
+    }
 
 
 @dataclass(frozen=True)
@@ -36,6 +53,7 @@ async def run_batch(
     subagent: Callable[[dict], Coroutine[Any, Any, dict]] | None,
     cancelled: asyncio.Event,
     interrupt: Callable[[], None],
+    project: Any = None,
 ) -> AsyncIterator[ToolCallStarted | Completed]:
     """Admit only a runnable prefix. Never queue the rest on the executor.
 
@@ -49,11 +67,16 @@ async def run_batch(
 
     def worker(index: int) -> Completed | None:
         stop_requested.set(cancelled.is_set)
-        if cancelled.is_set():
-            return None
-        start = RequestTimer.now()
-        result, display = execute(calls[index])
-        return Completed(index, result, display, start, RequestTimer.now())
+        state = project.begin_access(index) if project is not None else None
+        try:
+            if cancelled.is_set():
+                return None
+            start = RequestTimer.now()
+            result, display = execute(calls[index])
+            return Completed(index, result, display, start, RequestTimer.now())
+        finally:
+            if state is not None:
+                project.end_access(state)
 
     async def child(index: int, args: dict) -> Completed | None:
         assert subagent is not None
@@ -65,11 +88,21 @@ async def run_batch(
 
     try:
         cursor = 0
+        hold: str | None = None
         while cursor < len(calls) or running:
             while cursor < len(calls) and len(running) < MAX_PARALLEL_TOOLS:
                 if cancelled.is_set():
                     return
                 call = calls[cursor]
+                if hold and isinstance(call, ToolCall) and call.name in _EFFECTS:
+                    if isinstance(call, ToolCall):
+                        yield ToolCallStarted(call.name, call.call_id, arguments=call.arguments)
+                    if project is not None:
+                        project.skip_call(call.name, call.arguments)
+                    now = RequestTimer.now()
+                    yield Completed(cursor, _not_executed(hold), None, now, now)
+                    cursor += 1
+                    continue
                 parallel = isinstance(call, ToolCall) and call.name in _PARALLEL
                 if running and (not parallel or call.call_id in running.values()):
                     break
@@ -88,6 +121,8 @@ async def run_batch(
                 if not parallel:
                     break
 
+            if not running:
+                continue
             done, _ = await asyncio.wait((*running, stop), return_when=asyncio.FIRST_COMPLETED)
             for future in tuple(running):
                 if cancelled.is_set():
@@ -96,6 +131,10 @@ async def run_batch(
                     del running[future]
                     completed = future.result()
                     if completed is not None:
+                        error = completed.result.get("error") if isinstance(completed.result, dict) else None
+                        code = error.get("code") if isinstance(error, dict) else None
+                        if code in _HOLD:
+                            hold = code
                         yield completed
     finally:
         stop.cancel()

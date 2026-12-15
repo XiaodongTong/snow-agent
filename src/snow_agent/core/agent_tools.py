@@ -78,6 +78,7 @@ from .agent_shell import BashTool
 from .agent_tool_cancel import tool_cancelled
 from .agent_tool_params import canonical_arguments
 from .agent_tool_results import TOOL_RESULT_PAGE_BYTES
+from .agent_project_instructions import note_access
 from .agent_tool_schemas import (
     MAX_READ_LINES,
     MAX_WRITE_BYTES,
@@ -414,7 +415,34 @@ class WorkspaceTools:
         )
         self._bash = BashTool(self._root, background=self._background)
         self._read_guard = read_guard
+        self._write_guard = None
+        self._scope_note = None
         self._display = threading.local()
+
+    def set_instruction_hooks(self, write_guard, scope_note) -> None:
+        """Attach the session's project-instruction checks. ``None`` disables them."""
+        self._write_guard = write_guard
+        self._scope_note = scope_note
+
+    def note_path(self, kind: str, path: Path) -> None:
+        """Report a resolved path to the in-flight tool batch, if one is collecting."""
+        note_access(kind, path)
+
+    def refuse_write(self, target: Path) -> tuple[str, str] | None:
+        """The instruction gate for one write, or ``None`` when the write may proceed."""
+        guard = self._write_guard
+        return guard(target) if guard is not None else None
+
+    def annotate_scope(self, data: dict[str, Any], path: Path) -> dict[str, Any]:
+        """Append an outside-project or unreadable-instruction note when one applies."""
+        note = self._scope_note
+        if note is None:
+            return data
+        extra = note(path)
+        if extra:
+            previous = data.get("note")
+            data["note"] = f"{previous} {extra}" if previous else extra
+        return data
 
     # ---- public API -----------------------------------------------------------
 
@@ -651,8 +679,10 @@ class WorkspaceTools:
         listing would not tell the two apart.
         """
         if path is None:
+            self.note_path("search", self._root)
             return None
         target, display = self._direct_target(path)
+        self.note_path("search", target)
         if not stat.S_ISDIR(self._stat_path(target, display, "Search path").st_mode):
             raise ToolFailure(
                 "not_a_directory", f"Search path is not a directory: {display!r}."
@@ -723,7 +753,8 @@ class WorkspaceTools:
             note = cut if note is None else f"{note} {cut}"
         if note is not None:
             data["note"] = note
-        return data
+        directory = self._root if path is None else self._direct_target(path)[0]
+        return self.annotate_scope(data, directory)
 
     # ---- Grep ----------------------------------------------------------------------
 
@@ -755,9 +786,13 @@ class WorkspaceTools:
             raise ToolFailure("invalid_params", "glob must not contain null bytes.")
         candidates: list[tuple[Path, str]]
         single: tuple[Path, str] | None = None
-        base = self._root
-        if path is not None:
+        base = noted = self._root
+        if path is None:
+            self.note_path("search", self._root)
+        else:
             target, display = self._direct_target(path)
+            noted = target
+            self.note_path("search", target)
             if stat.S_ISDIR(self._stat_path(target, display, "Search path").st_mode):
                 base = target
             else:
@@ -851,7 +886,7 @@ class WorkspaceTools:
         }
         if notes:
             data["note"] = " ".join(notes)
-        return data
+        return self.annotate_scope(data, noted)
 
     def _scan_file(
         self,
@@ -906,6 +941,7 @@ class WorkspaceTools:
         self, file_path: str, offset: int | None, limit: int | None
     ) -> dict[str, Any]:
         target, rel = self._direct_target(file_path)
+        self.note_path("read", target)
         self._stat_regular(target, rel)
         if self._read_guard is not None:
             blocked = self._read_guard(target)
@@ -1009,12 +1045,16 @@ class WorkspaceTools:
             data["next"] = next_offset
         if note:
             data["note"] = note
-        return data
+        return self.annotate_scope(data, target)
 
     # ---- Write -------------------------------------------------------------------------
 
     def _write(self, path: str, content: str) -> dict[str, Any]:
         target, rel = self._direct_target(path)
+        self.note_path("write", target)
+        blocked = self.refuse_write(target)
+        if blocked:
+            raise ToolFailure(blocked[0], blocked[1])
         payload = content.encode("utf-8")
         if len(payload) > MAX_WRITE_BYTES:
             raise ToolFailure(

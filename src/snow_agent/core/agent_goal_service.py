@@ -147,6 +147,8 @@ def agent_run_goal(
                 f"Workspace root {root} is not an existing directory.",
                 next_steps=("Point the agent at an existing workspace directory.",),
             )
+        from .agent_prompt import DEFAULT_SYSTEM_PROMPT
+
         tools = AgentTools(root, model_config_path=config.config_path)
         session = make_session(
             entry,
@@ -155,6 +157,7 @@ def agent_run_goal(
             thinking=opened.thinking,
             initial_history=opened.messages,
             session_id=controller.session_id,
+            system_prompt=DEFAULT_SYSTEM_PROMPT,
         )
         if controller.checkpoint is not None:
             session.checkpoint = controller.checkpoint

@@ -304,9 +304,10 @@ def test_subagents_of_a_plan_session_stay_read_only(
     child_schemas: list[list[str]] = []
 
     def script(entry: ModelEntry, history: Any, schemas: list[dict]) -> Any:
-        if history[0].role == "system":  # a subagent: its system prompt leads
+        if history[0].role == "system" and not str(history[0]["content"]).startswith("## Plan"):
+            # A subagent: its role prompt leads. Plan mode also has a system head.
             child_schemas.append(names(schemas))
-            task = next(message["content"] for message in history if message.role == "user")
+            task = next(message["content"] for message in reversed(history) if message.role == "user")
             paired = results(history)
             if not paired:
                 return [
@@ -396,10 +397,11 @@ def test_the_primer_head_states_the_current_mode(tmp_path: Path) -> None:
     assert PLAN_MODE_DIRECTIVE not in head and session.primer_count == 1
 
     session.set_mode(PLAN)
-    head = session.history[0]["content"]
-    assert head.startswith("You are the snow-agent built-in assistant")
-    assert head.endswith(PLAN_MODE_DIRECTIVE)
-    assert session.mode == PLAN and session.primer_count == 1
+    assert session.history[0].role == "system"
+    assert session.history[0]["content"] == PLAN_MODE_DIRECTIVE
+    assert session.history[1]["content"].startswith("You are the snow-agent built-in assistant")
+    assert PLAN_MODE_DIRECTIVE not in session.history[1]["content"]
+    assert session.mode == PLAN and session.primer_count == 2
     primers = [m for m in session.history if str(m["content"]).startswith("You are the snow")]
     assert len(primers) == 1
 
@@ -503,7 +505,7 @@ def test_a_question_parks_the_turn_and_the_same_turn_continues_with_the_answer(
     assert seen[0].questions[1]["multiSelect"] is True
     assert tools.interaction.pending is None
     # The parked call is part of the finished turn like any other tool call.
-    assert [part.name for part in session.history[2].parts] == [QUESTION_TOOL]
+    assert [part.name for part in session.history[3].parts] == [QUESTION_TOOL]
 
 
 def test_dismissing_the_question_returns_to_the_model_without_ending_the_turn(
@@ -554,7 +556,7 @@ def test_stopping_the_turn_while_parked_cancels_it_and_frees_the_tool(
     assert not [event for event in events if isinstance(event, ToolCallFinished)]
     assert tools.interaction.pending is None and len(seen) == 1
     assert len(requests) == 1  # nothing went back to the model
-    assert len(session.history) == 1  # restored: the primer alone, no half-paired call
+    assert len(session.history) == 2  # restored: plan system head and primer, no half-paired call
     assert session.mode == PLAN  # a stop leaves the mode alone
 
 

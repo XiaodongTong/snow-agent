@@ -43,6 +43,7 @@ from .agent_history import HistoryView
 from .agent_inbox import InboxItem, SessionInbox
 from .agent_models import ModelEntry, ThinkingChoice, read_api_key
 from .agent_plan import AUTO, MODES, PLAN, mode_of
+from .agent_prompt import subagent_system_prompt
 from .agent_progress import TurnProgress
 from .agent_progress_state import ProgressSnapshot
 from .agent_recovery import PendingRequest, SaveRecovery, schedule_retry, wait_for_retry
@@ -123,6 +124,9 @@ class AgentSession:
     ) -> None:
         self._entry = entry
         self._tools = tools
+        reset_project = getattr(tools, "reset_project", None)
+        if callable(reset_project):
+            reset_project()
         self._limits = limits if limits is not None else LoopLimits()
         self._inbox = inbox if inbox is not None else SessionInbox()
         self._background = getattr(tools, "background", None)
@@ -257,8 +261,11 @@ class AgentSession:
 
     @property
     def primer_count(self) -> int:
-        """How many history-head messages are the session primer (0 or 1)."""
+        """How many leading messages are the session primer (system and dynamic user)."""
         return self._primer_count
+
+    def _project(self):
+        return getattr(self._tools, "project", None)
 
     @property
     def conversation_history(self) -> tuple[NeutralMessage, ...]:
@@ -390,7 +397,7 @@ class AgentSession:
                 limits=LoopLimits(self._limits.max_tool_result_bytes),
                 thinking=thinking,
                 primer=child_tools.primer(),
-                system_prompt=role.system_prompt,
+                system_prompt=subagent_system_prompt(role.system_prompt),
                 depth=self._depth + 1,
             )
             return await runs.start(
@@ -470,6 +477,7 @@ class AgentSession:
             async for event in compactor.process(
                 self._history, self._primer_count, self._schemas(), self._adapter,
                 api_key, self._thinking, self._cancel_event, manual=True, save=save,
+                project=self._project(),
             ):
                 self.checkpoint = compactor.current
                 yield event
@@ -603,6 +611,7 @@ class AgentSession:
                     self._history, self._primer_count, self._schemas(), self._adapter,
                     api_key, self._thinking, self._cancel_event,
                     turn_start=len(snapshot), overflow_size=overflow_size,
+                    project=self._project(),
                 ):
                     attempted = True
                     yield progress
@@ -633,6 +642,9 @@ class AgentSession:
                         return
                     retried, overflow_size = True, None
                 timer = RequestTimer()
+                project = self._project()
+                if project is not None:
+                    project.commit()
                 stream = self._adapter.stream(
                     request.messages, request.tools, api_key, thinking=self._thinking
                 )
@@ -698,6 +710,9 @@ class AgentSession:
                     failure is not None and failure.code == "model_context_overflow"
                     and not (retried or visible or batch or assistant_message is not None)
                 ):
+                    project = self._project()
+                    if project is not None:
+                        project.shrink()
                     overflow_size = request.budget.input_tokens
                     continue
                 if isinstance(failure, ModelLimitError) and assistant_message is None:
@@ -811,6 +826,7 @@ class AgentSession:
                     if self._subagents is not None else None,
                     cancelled=self._cancel_event,
                     interrupt=self._stop_batch,
+                    project=self._project(),
                 )
                 try:
                     async with aclosing(batch_stream):
@@ -863,6 +879,9 @@ class AgentSession:
                 step = self._progress.step(index, assistant, paired)
                 self._history[-1] = replace(assistant, progress=step)
                 self._history.extend(paired)
+                project = self._project()
+                if project is not None:
+                    project.observe(len(self._history) - self._primer_count)
                 await self._progress.stalls.wait_for_result(
                     self._background, self._inbox, self._cancel_event
                 )
@@ -995,6 +1014,9 @@ class AgentSession:
         # A Plan handoff may have changed even the length of the current head.
         self._history[self._primer_count :] = snapshot
         self._progress = self._committed_progress
+        project = self._project()
+        if project is not None:
+            project.discard_after(len(snapshot))
 
     def _write_primer(self) -> None:
         head = build_primer(

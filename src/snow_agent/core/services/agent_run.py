@@ -19,6 +19,7 @@ def _build_session(
     thinking: Any | None = None,
     initial_history: Any = (),
     session_id: str | None = None,
+    system_prompt: str | None = None,
 ) -> Any:
     """The AgentSession construction seam; tests replace this with a fake."""
     from ..agent_loop import AgentSession
@@ -31,6 +32,7 @@ def _build_session(
         primer=primer,
         initial_history=initial_history,
         session_id=session_id,
+        system_prompt=system_prompt,
     )
 
 
@@ -44,6 +46,7 @@ def _call_session_factory(
     thinking: Any | None = None,
     initial_history: Any = (),
     session_id: str | None = None,
+    system_prompt: str | None = None,
 ) -> Any:
     """Invoke the session factory seam, passing only accepted keyword args.
 
@@ -62,6 +65,7 @@ def _call_session_factory(
         ("thinking", thinking),
         ("initial_history", initial_history),
         ("session_id", session_id),
+        ("system_prompt", system_prompt),
     ):
         if name in params:
             kwargs[name] = value
@@ -227,6 +231,8 @@ def agent_run_task(
                 f"Workspace root {root} is not an existing directory.",
                 next_steps=("Point the agent at an existing workspace directory.",),
             )
+        from ..agent_prompt import DEFAULT_SYSTEM_PROMPT
+
         tools = AgentTools(root, model_config_path=config.config_path)
         session = _call_session_factory(
             _build_session,
@@ -236,6 +242,7 @@ def agent_run_task(
             thinking=opened.thinking,
             initial_history=opened.messages,
             session_id=controller.session_id,
+            system_prompt=DEFAULT_SYSTEM_PROMPT,
         )
         if controller.checkpoint is not None:
             session.checkpoint = controller.checkpoint
