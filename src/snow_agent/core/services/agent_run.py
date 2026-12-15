@@ -122,6 +122,8 @@ async def _consume_one_turn(
             }
         elif isinstance(event, TurnFailed):
             details = {"files": _files_payload(event.files)}
+            if event.stall_reason:
+                details["stall_reason"] = event.stall_reason
             if event.recovery is not None:
                 details["recovery"] = event.recovery.public()
             outcome = SnowError(
@@ -268,6 +270,12 @@ def agent_run_task(
                     current, prompt, key, stream=stream, report_recovery=report_recovery
                 )
             except SnowError as err:
+                if err.code == "turn_stalled":
+                    err.details["session_id"] = controller.session_id
+                    err.next_steps = (
+                        f"Continue with agent run --session {controller.session_id} --task TEXT"
+                        " and supply a narrower task or new evidence.",
+                    )
                 if controller.pending is not None:
                     err.details.setdefault("session_id", controller.session_id)
                     err.details.setdefault("recovery", controller.pending.recovery.public())

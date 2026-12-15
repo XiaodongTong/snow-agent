@@ -264,7 +264,13 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
                     if isinstance(part, ToolCallPart):
                         self._replay_tool(part, results.get(part.call_id))
         files = tuple(FileChange(item["path"], item["change"]) for item in turn.files)
-        self._show_event(TurnFinished(reply, files))
+        progress = next(
+            (m.progress for m in reversed(turn.messages) if m.role == "assistant"), None
+        )
+        if progress and progress.stall_reason:
+            self._show_event(TurnFailed.stalled(progress.stall_reason, progress.batch, files))
+        else:
+            self._show_event(TurnFinished(reply, files))
         self.finish_turn()
 
     def _replay_tool(self, call: ToolCallPart, result: dict[str, Any] | None) -> None:

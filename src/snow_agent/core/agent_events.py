@@ -15,6 +15,7 @@ from typing import Any
 
 from .agent_background import BackgroundCommandInfo, BackgroundDelivery
 from .agent_inbox import InboxItem
+from .agent_progress_state import STALL_REASONS
 from .agent_recovery import Recovery
 from .agent_tools import FileChange
 from .agent_usage import ContextUsageSnapshot
@@ -73,6 +74,16 @@ class ToolCallFinished:
     result: dict[str, Any] | None = None
     duration_ms: int | None = None
     display: dict[str, Any] | None = None
+
+    @classmethod
+    def from_result(cls, call, result, duration_ms, display) -> ToolCallFinished:
+        ok = bool(result.get("ok"))
+        error = result.get("error")
+        code = str(error.get("code")) if isinstance(error, dict) else "unknown"
+        return cls(
+            call.name, call.call_id, ok, None if ok else code,
+            result=result, duration_ms=duration_ms, display=display,
+        )
 
 
 @dataclass(frozen=True)
@@ -160,7 +171,7 @@ class BackgroundNotificationDelivered:
 
 @dataclass(frozen=True)
 class TurnFailed:
-    """The turn failed; the conversation was restored to its snapshot.
+    """A stall keeps paired history. Ordinary errors restore the turn snapshot.
 
     ``rolled_back_steers`` lists the steer messages that had already been
     injected into this turn's history and were rolled back with it; their
@@ -177,6 +188,17 @@ class TurnFailed:
     usage: ContextUsageSnapshot | None = None
     rolled_back_notifications: tuple[BackgroundDelivery, ...] = ()
     recovery: Recovery | None = None
+    stall_reason: str | None = None
+
+    @classmethod
+    def stalled(cls, reason, batch, files, usage=None) -> TurnFailed:
+        return cls(
+            "turn_stalled",
+            f"Stopped after {batch} tool batches due to {STALL_REASONS[reason]}. "
+            "Paired results retained. Task completion is unverified.",
+            ("Continue in this session with a narrower task or new evidence.",),
+            files, usage=usage, stall_reason=reason,
+        )
 
 
 @dataclass(frozen=True)

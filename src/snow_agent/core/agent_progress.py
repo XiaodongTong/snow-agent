@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from .agent_background import BackgroundDelivery, BackgroundNotification, background_delivery_id
 from .agent_progress_state import ProgressSnapshot
 from .agent_result_freshness import bash_kind, literal_argv
+from .agent_stall import StallMonitor
 from .agent_tool_params import canonical_arguments
 from .agent_tool_text import tool_envelope
 from .model_messages import NeutralMessage, TextPart, ToolCallPart, ToolResultPart
@@ -44,6 +45,7 @@ class TurnProgress:
         self, start: int = 0, previous: TurnProgress | None = None, *, followup: bool = False
     ):
         self.pending = previous.pending.copy() if previous else {}
+        self.stalls = StallMonitor()
         self.seen: dict[bytes, int] = {}
         self.passes: dict[bytes, int] = {}
         self.due: dict[bytes, int] = {}
@@ -59,6 +61,7 @@ class TurnProgress:
         return tuple(item.index for item in self.pending.values())
 
     def steer(self, index: int) -> None:
+        self.stalls = StallMonitor()
         self.seen.clear()
         self.snapshot = ProgressSnapshot(
             index, last_change=self.snapshot.last_change, pending_tools=self._pending_refs(),
@@ -81,7 +84,9 @@ class TurnProgress:
         self.snapshot = step
         return step
 
-    def _observe(self, index: int, facts: list, *, evidence=False, failure=False) -> None:
+    def _observe(
+        self, index: int, facts: list, *, evidence=False, failure=False, source=None
+    ) -> None:
         """A subset or reordering of earlier facts adds no new evidence."""
         if failure:
             self.delta["failures"].append(index)
@@ -95,6 +100,9 @@ class TurnProgress:
                 self.delta["repeated_failures"].append(index)
         elif evidence:
             self.delta["new_evidence"].append(index)
+            # One representative per batch. Pages of a file or history entry
+            # share a source even though their evidence is new.
+            self._source = _key(source) if source is not None else keys[0]
         for key in keys:
             self.seen.setdefault(key, index)
 
@@ -174,14 +182,17 @@ class TurnProgress:
                 if not hits:
                     self.delta["empty_searches"].append(index)
                 self._observe(index, [(name, hit) for hit in hits] or [(name, "empty")],
-                              evidence=bool(hits))
+                              evidence=bool(hits),
+                              source=name if name == "HistorySearch" else None)
             return
         if name == "Read" and isinstance(rows := data.get("lines"), list):
             self._observe(index, [(name, data.get("path"), row) for row in rows]
-                          or [(name, data.get("path"), "empty")], evidence=bool(rows))
+                          or [(name, data.get("path"), "empty")], evidence=bool(rows),
+                          source=(name, data.get("path")))
         elif name == "HistoryRead" and data.get("text"):
-            self._observe(index, [(name, data.get("message_index"), data.get("offset"),
-                                   data["text"])], evidence=True)
+            source = (name, data.get("message_index"))
+            self._observe(index, [(*source, data.get("offset"), data["text"])],
+                          evidence=True, source=source)
         elif name in ("WebFetch", "Subagent", "AskUserQuestion", "SubmitPlan"):
             value = {
                 "WebFetch": data.get("text"), "Subagent": data.get("reply"),
@@ -194,6 +205,8 @@ class TurnProgress:
         self, index: int, assistant: NeutralMessage, results: Sequence[NeutralMessage],
     ) -> ProgressSnapshot:
         """Consume each paired result once. Never inspect a thinking or raw argument part."""
+        self._source = None
+        interactive = False
         calls = {p.call_id: p for p in assistant.parts if isinstance(p, ToolCallPart)}
         for ref, msg in enumerate(results, index + 1):
             for part in msg.parts:
@@ -203,12 +216,20 @@ class TurnProgress:
                     if call and call.name == part.name == "Bash":
                         args, _ = canonical_arguments("Bash", call.arguments)
                     self._tool(ref, part, args)
+                    if part.name in ("AskUserQuestion", "SubmitPlan"):
+                        interactive |= ref in self.delta.get("new_evidence", ())
         if results:
             self.snapshot = replace(self.snapshot, batch=self.snapshot.batch + 1)
         answered = not results and not calls and any(
             isinstance(p, TextPart) and p.text.strip() for p in assistant.parts
         )
-        return self._publish(answer=index if answered else None)
+        step = self._publish(answer=index if answered else None)
+        verified = set(step.checks_passed) & step.advance_refs
+        if not results or step.changes or interactive or verified:
+            self.stalls = StallMonitor()
+        else:
+            self.stalls.observe(step, self._source, assistant.request_metrics)
+        return step
 
     def deliver(self, index: int, item: BackgroundDelivery) -> ProgressSnapshot:
         launch = self.pending.pop(background_delivery_id(item), None)
@@ -221,7 +242,17 @@ class TurnProgress:
             reply = item.result.get("data", {}).get("reply")
             if reply:
                 self._observe(index, [("Subagent", reply)], evidence=True)
-        return self._publish(delivery_for=launch.index if launch else None)
+        step = self._publish(delivery_for=launch.index if launch else None)
+        self._delivery(step)
+        return step
+
+    def _delivery(self, step: ProgressSnapshot) -> None:
+        if step.advanced:
+            self.stalls = StallMonitor()
+        elif self.stalls.stop and not self.stalls.delivery_grace:
+            # Allow even a silent or failed completion to reach the model once.
+            self.stalls.delivery_grace = True
+            self.stalls.stop = None
 
     def close_on_restart(self) -> ProgressSnapshot:
         """A persisted launch is not a running process in the new session."""
@@ -261,3 +292,4 @@ class TurnProgress:
                                 self._record_check(index, launch, failed)
                                 self.delta.clear()
                 self.snapshot = saved
+                self._delivery(saved)

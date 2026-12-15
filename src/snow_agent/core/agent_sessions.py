@@ -20,7 +20,7 @@ from typing import Any
 import yaml
 
 from .agent_background import find_orphaned_background_commands, format_orphaned_background_notice
-from .agent_events import TurnCancelled, TurnEvent
+from .agent_events import TurnCancelled, TurnEvent, TurnFailed
 from .agent_models import (
     _CONTROL_RE,
     MODELS_LOCK_FILENAME,
@@ -558,6 +558,13 @@ class SessionPersistenceController:
                         and not self.preserve_pending_on_cancel
                     ):
                         self.save_pending(None)
+                    if isinstance(event, TurnFailed) and event.stall_reason:
+                        # A complete paired prefix is resumable as a new turn. This
+                        # transaction also retires any pending quota request.
+                        self.commit_finished_turn(
+                            session, user_text=text, reply=f"[{event.code}] {event.message}",
+                            files=event.files, thinking=self.thinking,
+                        )
                     yield event
         finally:
             self.preserve_pending_on_cancel = False
@@ -573,7 +580,7 @@ class SessionPersistenceController:
         thinking: ThinkingChoice | None = None,
         transcript: str | None = None,
     ) -> dict[str, Any]:
-        """Persist one finished turn's delta; only complete turns call this.
+        """Persist a terminal turn with a final answer or a fully paired stall.
 
         The delta is the conversation history past everything already
         persisted; sessions without a ``conversation_history`` view (test

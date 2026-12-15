@@ -261,7 +261,8 @@ AGENT_CHAT = _leaf(
         " until the model gives its final"
         " answer or fails - there is no per-turn request limit - and stopping"
         " a turn (ctrl+c) also interrupts its running command and cuts off"
-        " a web call in flight. Ctrl+C also cancels active subagents from any"
+        " a web call in flight. Persistent stalls stop with turn_stalled and"
+        " retain paired results for the next turn. Ctrl+C also cancels active subagents from any"
         " turn. A running turn accepts mid-turn steering:"
         " enter submits the draft as a steer, restarting an unfinished model"
         " response with the correction or waiting for an active tool batch to finish,"
@@ -425,6 +426,8 @@ AGENT_RUN = _leaf(
         " runs until the model gives its final answer or fails - there is no"
         " per-turn request limit - and an interruption terminates the running"
         " command and its process group and cuts off a web call in flight."
+        " Persistent stalls stop with turn_stalled and retain paired results."
+        " Continue with --session ID --task TEXT."
         " HistorySearch and HistoryRead retrieve past evidence in this session"
         " for the main model and Goal Worker only."
         " Subagent runs isolated sessions with configurable roles."
@@ -670,6 +673,11 @@ AGENT_RUN = _leaf(
             " permissions).",
         ),
         ("model_context_overflow", "Context rejected. Reduce input or use a larger window."),
+        (
+            "turn_stalled",
+            "Persistent tool stalls or costly exploration. See details.stall_reason"
+            " and continue with --session ID --task TEXT using details.session_id.",
+        ),
         ("turn_in_progress", "A turn is already running in this session."),
         (
             "turn_cancelled",

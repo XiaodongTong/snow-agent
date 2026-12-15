@@ -526,6 +526,8 @@ class GoalRunner:
                 terminal = event
                 terminal_seen = True
         if isinstance(terminal, TurnFailed):
+            if terminal.stall_reason:
+                machine.merge_external_files(tuple(terminal.files))
             machine.pause(STOP_TURN_FAILED)
             self.last_error = SnowError(
                 terminal.code,
@@ -533,6 +535,7 @@ class GoalRunner:
                 next_steps=tuple(terminal.next_steps or ()),
                 details={
                     "files": _files_payload(tuple(terminal.files)),
+                    **({"stall_reason": terminal.stall_reason} if terminal.stall_reason else {}),
                     **({"recovery": terminal.recovery.public()} if terminal.recovery else {}),
                 },
             )
