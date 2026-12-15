@@ -37,6 +37,7 @@ from snow_agent.entrypoints.agent_tui.inline_resize import (
     FrameSnapshot,
     cursor_sub_row,
     erase_live_region_sequence,
+    live_region_rows,
     render_inline_update,
     rows_above_cursor,
     scrolled_block_prefix,
@@ -590,6 +591,27 @@ def test_inline_resize_coordinator_buffers_transcript_and_suppresses_stale_displ
                 rendered = "".join(driver.output)
                 assert "\x1b[K" in rendered
                 assert " ❯ hi     " not in rendered
+
+                # A commit superseded before its repaint keeps the frame it
+                # erased. Dropping the frame made the next erase a single
+                # row, and the repaint scrolled the page into the scrollback
+                # once per step of a drag.
+                held = FrameSnapshot(
+                    lines=("keep-me", "second"),
+                    width=40,
+                    height=12,
+                    cursor=Offset(1, 1),
+                )
+                app_coord._last_frame = held
+
+                def _superseded(_size: Any, driver: Any = None) -> None:
+                    del driver
+                    app_coord.pending = True
+
+                app_coord.apply_layout = _superseded  # type: ignore[method-assign]
+                await app_coord.commit_resize(driver, app_coord._generation)
+                assert app_coord._last_frame is held
+                assert live_region_rows(app_coord._last_frame, 40) == 2
             finally:
                 app._driver = orig_driver
 
