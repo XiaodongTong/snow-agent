@@ -230,6 +230,11 @@ def test_mid_turn_background_completion_injects_at_safe_boundary_without_interru
             "user", "assistant", "tool", "assistant", "tool", "user",
         ]
         assert "bg-finished" in last_req_text
+        progress = [m.progress for m in session.conversation_history if m.progress]
+        assert progress[0].pending_tools == progress[1].pending_tools == (2,)
+        assert not progress[0].advanced
+        assert progress[2].delivery_for == 2 and progress[2].new_evidence == (5,)
+        assert not progress[2].pending_tools and progress[-1].can_finish
         # Committed: queue is now empty (exactly-once)
         assert not tools.background.has_pending_deliveries
     finally:

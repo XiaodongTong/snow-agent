@@ -1,13 +1,5 @@
 """Agent turn loop for the built-in agent.
 
-Drives one user turn against a selected model: streams the model response
-through a :class:`~snow_agent.core.model_adapter.ModelAdapter`, executes the
-tools the model calls (the workspace file tools and the WebFetch / WebSearch
-web tools; each call runs on a worker thread so a slow fetch cannot freeze
-the UI), pairs every tool call id with exactly one
-result and keeps requesting the model until it produces a final answer.
-The TUI and ``agent run`` consume the same :class:`AgentSession` turn events.
-
 Only the effective request view is compacted. History, recovery and
 rollback always use complete neutral messages. Mid-turn Steer and background
 deliveries join history only at fully paired step boundaries.
@@ -50,6 +42,8 @@ from .agent_history import HistoryView
 from .agent_inbox import InboxItem, SessionInbox
 from .agent_models import ModelEntry, ThinkingChoice, read_api_key
 from .agent_plan import AUTO, MODES, PLAN, mode_of
+from .agent_progress import TurnProgress
+from .agent_progress_state import ProgressSnapshot
 from .agent_recovery import PendingRequest, SaveRecovery, schedule_retry, wait_for_retry
 from .agent_request_metrics import RequestTimer
 from .agent_session_codec import new_session_id
@@ -165,6 +159,7 @@ class AgentSession:
         self._primer_count = 0
         self._write_primer()
         self._history.extend(normalized_initial)
+        self._progress = self._committed_progress = TurnProgress()
         self._cancel_event = asyncio.Event()
         self.checkpoint: Checkpoint | None = None
         self._reduce_results = False
@@ -210,6 +205,11 @@ class AgentSession:
         if self._background is None:
             return ()
         return self._background.terminate_all(reset=reset)
+
+    @property
+    def progress_snapshot(self) -> ProgressSnapshot:
+        """Most recent paired step or delivery, scoped to the latest input."""
+        return self._progress.snapshot
 
     @property
     def usage_snapshot(self) -> ContextUsageSnapshot:
@@ -488,15 +488,7 @@ class AgentSession:
         display_text: str | None = None,
         recovery_owner: str = "turn",
     ) -> AsyncIterator[TurnEvent]:
-        """Run one user turn; yields turn events until a terminal event.
-
-        Terminal events (:class:`TurnFinished`, :class:`TurnFailed`,
-        :class:`TurnCancelled`) end the turn. Failed and cancelled turns
-        restore the conversation snapshot taken before the turn and requeue
-        any in-flight background notifications; cancelled turns also terminate
-        background commands spawned during this turn (leaving earlier turns'
-        background commands alive).
-        """
+        """Run one turn, rolling back uncommitted history and deliveries on failure."""
         if self._running:
             raise SnowError(
                 "turn_in_progress",
@@ -557,10 +549,18 @@ class AgentSession:
                         format_orphaned_background_notice(self._orphaned_background)
                     )
                 )
+            start = len(self._history) - self._primer_count
+            self._progress = TurnProgress(
+                start, self._committed_progress, followup=bool(initial_notifications)
+            )
             if pending is None:
-                self._history.append(neutral_user_message(user_text))
+                user = neutral_user_message(user_text)
+                for item in initial_notifications:
+                    user = replace(user, progress=self._progress.deliver(start, item))
+                self._history.append(user)
             else:
                 self._history.extend(pending.messages)
+                self._progress.resume(pending.messages)
             request_no = sum(m.role == "assistant" for m in pending.messages) if pending else 0
             retry_at = recovery.retry_at if recovery is not None else None
             report_retry = False
@@ -756,7 +756,10 @@ class AgentSession:
                 response = normalize_neutral_message(assistant_message)
                 if not batch:
                     response[-1] = replace(
-                        response[-1], request_metrics=timer.metrics(request_no, request.budget)
+                        response[-1], request_metrics=timer.metrics(request_no, request.budget),
+                        progress=self._progress.step(
+                            len(self._history) - self._primer_count, response[-1], ()
+                        ),
                     )
                 view = None
                 if self._depth == 0 and isinstance(self._tools, AgentTools) and any(
@@ -793,6 +796,7 @@ class AgentSession:
                     self._orphaned_background = ()
                     self.checkpoint = compactor.current
                     self._reduce_results = compactor.reduce_results
+                    self._committed_progress = self._progress
                     committed = True
                     yield TurnFinished(
                         "".join(text_parts),
@@ -863,8 +867,13 @@ class AgentSession:
                     request_no, request.budget, calls=len(results),
                     errors=sum(not result.get("ok") for result in results),
                 )
-                self._history[-1] = replace(self._history[-1], request_metrics=metrics)
-                self._history.extend(neutral_tool_results(batch, results))
+                paired = neutral_tool_results(batch, results)
+                index = len(self._history) - self._primer_count - 1
+                self._history[-1] = replace(
+                    self._history[-1], request_metrics=metrics,
+                    progress=self._progress.step(index, self._history[-1], paired),
+                )
+                self._history.extend(paired)
                 # Only a fully paired batch admits steers and background completions.
                 steers = self._drain_steers_at_safe_boundary(injected_steers)
                 if steers:
@@ -1017,6 +1026,7 @@ class AgentSession:
     def _restore_history(self, snapshot: tuple[NeutralMessage, ...]) -> None:
         # A Plan handoff may have changed even the length of the current head.
         self._history[self._primer_count :] = snapshot
+        self._progress = self._committed_progress
 
     def _write_primer(self) -> None:
         head = build_primer(
@@ -1039,9 +1049,10 @@ class AgentSession:
             return ()
         notifications = self._background.take_pending_deliveries(turn_token)
         for item in notifications:
-            self._history.append(
-                neutral_user_message(format_background_notification(item))
-            )
+            self._history.append(replace(
+                neutral_user_message(format_background_notification(item)),
+                progress=self._progress.deliver(len(self._history) - self._primer_count, item),
+            ))
         return notifications
 
     def _commit_background(self, turn_token: object) -> None:
@@ -1108,22 +1119,12 @@ class AgentSession:
     def _drain_steers_at_safe_boundary(
         self, injected: list[InboxItem]
     ) -> tuple[InboxItem, ...]:
-        """Drain pending steers at a safe step boundary into the history.
-
-        Called only where every emitted tool call is already paired with its
-        result and the next model request follows immediately. Once
-        cancellation is set nothing is drained (the turn is unwinding and
-        pending items stay for the user); otherwise every pending steer is
-        appended as a neutral user message right here and recorded in
-        ``injected`` so a later cancel or failure rolls the whole turn —
-        steers included — back to its snapshot. Queue items are never touched.
-        Each steer joins the history as the model receives it
-        (:meth:`InboxItem.model_text`).
-        """
+        """Inject queued steers at a paired history boundary."""
         if self._cancel_event.is_set():
             return ()
         steers = self._inbox.drain_steers()
         for item in steers:
+            self._progress.steer(len(self._history) - self._primer_count)
             self._history.append(neutral_user_message(item.model_text()))
         injected.extend(steers)
         return steers

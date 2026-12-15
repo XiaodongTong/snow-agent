@@ -79,7 +79,10 @@ AGENT_SESSIONS_SHOW = _leaf(
         " consumption. In JSON, assistant messages can include request_metrics"
         " with the step number within the turn, first event and model latency,"
         " tool batch timing and counts, estimated input and reported token"
-        " counts (null when unknown). --limit bounds the most recent turns or"
+        " counts (null when unknown). Optional progress on assistant steps and"
+        " background notifications reports evidence, repeats, changes, checks and"
+        " outstanding work by msg_index. can_finish is advisory, acceptance is"
+        " unknown. --limit bounds the most recent turns or"
         " messages returned. This inspects the built-in agent's own"
         " conversation history - delegated-task details live in"
         " 'task show'."
@@ -114,7 +117,12 @@ AGENT_SESSIONS_SHOW = _leaf(
         " {request_no, first_event_ms, model_ms, tool_batch_ms, tool_call_count,"
         " tool_error_count, estimated_input_tokens, context_window, input_tokens,"
         " output_tokens, reasoning_tokens, cached_input_tokens,"
-        " cache_creation_input_tokens}."
+        " cache_creation_input_tokens}. Optional messages[].progress:"
+        " {scope, batch, advanced, last_advance, last_change, answer, delivery_for,"
+        " deliveries, new_evidence, repeated, repeat_sources, empty_searches,"
+        " failures, repeated_failures, changes, unchanged, checks_passed,"
+        " checks_failed, pending_tools, closed_tools, checks_due, current_passes,"
+        " remaining, can_finish, acceptance}."
     ),
     errors=(
         ("session_not_found", "No session with this id exists."),
