@@ -610,8 +610,13 @@ def test_inline_resize_coordinator_buffers_transcript_and_suppresses_stale_displ
 
                 app_coord.apply_layout = _superseded  # type: ignore[method-assign]
                 await app_coord.commit_resize(driver, app_coord._generation)
-                assert app_coord._last_frame is held
-                assert live_region_rows(app_coord._last_frame, 40) == 2
+                kept = app_coord._last_frame
+                assert kept is not None and kept is not held
+                assert kept.lines == ("", "")
+                # The old text would wrap taller at a narrower width and the
+                # next erase would climb into the shell line. Blank rows do not.
+                assert live_region_rows(kept, 30) == 2
+                assert rows_above_cursor(kept, 30) == 0
             finally:
                 app._driver = orig_driver
 

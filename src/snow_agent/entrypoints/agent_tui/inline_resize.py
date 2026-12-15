@@ -40,6 +40,27 @@ class FrameSnapshot:
     shows_turn_tail: bool = True
 
 
+def _erased_region_frame(
+    frame: FrameSnapshot | None, *, rows: int, width: int, height: int
+) -> FrameSnapshot:
+    """Blank rows standing in for a region that was cleared but not repainted.
+
+    Empty lines stay one row tall when the terminal narrows, so the next erase
+    does not re-wrap the old text and climb into the shell line above.
+    """
+    count = max(1, rows)
+    shows_turn_tail = True if frame is None else frame.shows_turn_tail
+    # The erase parked on the region's top row. The next erase must not climb
+    # above that cursor: the old input-row offset would reach the shell line.
+    return FrameSnapshot(
+        lines=tuple("" for _ in range(count)),
+        width=max(1, width),
+        height=max(1, height),
+        cursor=Offset(0, 0),
+        shows_turn_tail=shows_turn_tail,
+    )
+
+
 def _is_trimmable_space_style(style: Any) -> bool:
     """Padding spaces, including a filled background. Cursor marks stay.
 
@@ -412,11 +433,15 @@ class InlineResizeCoordinator:
             driver.flush()
             app._previous_cursor_position = Offset(0, 0)
             app._previous_inline_height = None
-            # Keep the frame until a later paint replaces it. A drag often
-            # supersedes this commit after the erase and before the paint.
-            # Dropping the frame made the next erase a single row; the
-            # repaint then started on the input row and each line feed
-            # scrolled another copy of the page into the scrollback.
+            # The region is blank now. A drag often supersedes this commit
+            # before the repaint. Forgetting the frame made the next erase a
+            # single row, and the repaint then scrolled the page into the
+            # scrollback. Keeping the old text is worse on a narrow follow-up:
+            # those lines wrap taller and the erase climbs into the shell
+            # prompt. Remember the blank rows that were just cleared.
+            erased = _erased_region_frame(
+                frame, rows=region_rows, width=width, height=height
+            )
             self._last_rendered = None
             self._last_height = height
             self.pending = False
@@ -435,12 +460,10 @@ class InlineResizeCoordinator:
                 if tail._defer_overflow:
                     tail._defer_overflow = False
                     tail.publish_deferred_overflow()
-            # A paint replaces the frame. Anything else — a superseded layout,
-            # a skipped repaint — must leave the geometry in place. The next
-            # erase would otherwise cover one row and the repaint would scroll
-            # the page into the scrollback.
-            if self._last_frame is None:
-                self._last_frame = frame
+            # A paint replaces the frame with the new text. A skipped repaint
+            # leaves the blank rows, so the next erase stays the same height.
+            if self._last_frame is None or self._last_frame is frame:
+                self._last_frame = erased
         except asyncio.CancelledError:
             return
         finally:
