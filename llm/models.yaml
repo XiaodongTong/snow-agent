@@ -1,14 +1,15 @@
 # Agent 模型验证配置
 # API Key 分别存放在同目录对应的 *.env 文件中（已通过 .gitignore 忽略，文件内容为纯 Key 字符串）。
+# MiniMax-M2.7 是我的老套餐，它会路由到 MiniMax-M3.1-flash 上，而且这样用会有更高的额度。
 
 models:
-  - id: MiniMax-M3.1-flash
+  - id: MiniMax-M2.7
     provider: minimax
     protocol: anthropic
     base_url: https://api.minimaxi.com/anthropic
-    model: MiniMax-M3.1-flash
+    model: MiniMax-M2.7
     api_key_file: minimax.env
-    
+
   - id: deepseek-v4.1-flash
     provider: opencode
     protocol: openai
