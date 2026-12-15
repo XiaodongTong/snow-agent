@@ -65,6 +65,8 @@ class AnthropicModelAdapter(ModelAdapter):
     alternation with every ``tool_result`` before the text blocks.
     """
 
+    wire_api = "messages"
+
     def encode_history(
         self, history: Sequence[NeutralMessage | Mapping[str, Any]]
     ) -> list[dict[str, Any]]:
@@ -94,11 +96,12 @@ class AnthropicModelAdapter(ModelAdapter):
                     out.append({"role": "user", "content": blocks})
             elif msg.role == "assistant":
                 blocks = []
+                same_source = msg.reasoning_source == self._reasoning_source
                 for p in msg.parts:
                     if isinstance(p, ThinkingPart):
                         # Anthropic requires a valid signature on replayed thinking blocks;
                         # unsigned thinking traces from other protocols are omitted on wire.
-                        if p.signature:
+                        if same_source and p.signature:
                             blocks.append(
                                 {
                                     "type": "thinking",
@@ -106,9 +109,9 @@ class AnthropicModelAdapter(ModelAdapter):
                                     "signature": p.signature,
                                 }
                             )
-                    elif isinstance(p, RedactedThinkingPart):
+                    elif same_source and isinstance(p, RedactedThinkingPart):
                         blocks.append({"type": "redacted_thinking", "data": p.data})
-                    elif isinstance(p, OpaqueReasoningPart):
+                    elif same_source and isinstance(p, OpaqueReasoningPart):
                         if p.protocol in (None, "anthropic"):
                             blocks.append(dict(p.data))
                     elif isinstance(p, TextPart):
@@ -197,7 +200,7 @@ class AnthropicModelAdapter(ModelAdapter):
         if extra_headers:
             request_kwargs["extra_headers"] = extra_headers
 
-        wire_api = "messages"
+        wire_api = self.wire_api
         log_event(
             "agent_model_request", protocol="anthropic",
             provider=self._entry.provider, wire_api=wire_api,
@@ -372,7 +375,7 @@ class AnthropicModelAdapter(ModelAdapter):
             delta_usage,
             getattr(snapshot, "usage", None),
         )
-        yield AssistantDone(NeutralMessage(role="assistant", parts=neutral_parts))
+        yield AssistantDone(self._assistant_message(neutral_parts))
         yield StreamDone(usage=captured_usage)
 
 

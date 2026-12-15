@@ -93,7 +93,10 @@ def serialize_part(part: NeutralPart) -> dict[str, Any]:
     if isinstance(part, TextPart):
         if not isinstance(part.text, str):
             raise _corrupt("TextPart.text must be a string.")
-        return {"type": "text", "text": part.text}
+        text = {"type": "text", "text": part.text}
+        if part.phase is not None:
+            text["phase"] = part.phase
+        return text
     if isinstance(part, ThinkingPart):
         if not isinstance(part.thinking, str):
             raise _corrupt("ThinkingPart.thinking must be a string.")
@@ -161,7 +164,10 @@ def deserialize_part(doc: Any) -> NeutralPart:
         raise _corrupt("A message part must be a JSON object.")
     ptype = doc.get("type")
     if ptype == "text":
-        return TextPart(text=_require(doc, "text", (str,), "text part"))
+        return TextPart(
+            text=_require(doc, "text", (str,), "text part"),
+            phase=_optional_str(doc, "phase", "text part"),
+        )
     if ptype == "thinking":
         signature = doc.get("signature")
         if signature is not None and not isinstance(signature, str):
@@ -210,6 +216,8 @@ def serialize_message(msg: NeutralMessage) -> str:
         "role": msg.role,
         "parts": [serialize_part(part) for part in msg.parts],
     }
+    if msg.reasoning_source is not None:
+        doc["reasoning_source"] = msg.reasoning_source
     return json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -256,14 +264,23 @@ def deserialize_message(raw: str, *, payload_version: int = PAYLOAD_VERSION) -> 
     if not isinstance(parts_field, list):
         raise _corrupt("Stored message parts must be a JSON array.")
     parts = tuple(deserialize_part(part) for part in parts_field)
-    return NeutralMessage(role=role, parts=parts)
+    return NeutralMessage(
+        role=role, parts=parts, reasoning_source=_optional_str(doc, "reasoning_source", "message")
+    )
 
 
 def message_to_public_dict(msg: NeutralMessage) -> dict[str, Any]:
     """The canonical JSON view for ``agent sessions show --messages``."""
     if not isinstance(msg, NeutralMessage):
         raise _corrupt("Only NeutralMessage values can be rendered.")
-    return {"role": msg.role, "parts": [serialize_part(part) for part in msg.parts]}
+    parts = []
+    for part in msg.parts:
+        if isinstance(part, OpaqueReasoningPart) and part.protocol == "responses":
+            continue
+        data = serialize_part(part)
+        data.pop("phase", None)
+        parts.append(data)
+    return {"role": msg.role, "parts": parts}
 
 
 # ---- ThinkingChoice -------------------------------------------------------------

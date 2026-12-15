@@ -20,6 +20,7 @@ import os
 import re
 import time
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +63,8 @@ from snow_agent.core.agent_models import (
     thinking_choices,
 )
 from snow_agent.core.agent_recovery import PendingRequest, Recovery
+from snow_agent.core.agent_session_codec import new_session_id
+from snow_agent.core.agent_session_store import SessionStore
 from snow_agent.core.agent_tool_results import PAGED_TOOLS, serialized_bytes
 from snow_agent.core.agent_tool_text import tool_result_text
 from snow_agent.core.agent_tools import FileChange, WorkspaceTools
@@ -2032,6 +2035,98 @@ def test_openai_reasoning_content_streams_thinking_delta(tmp_path, monkeypatch):
     )
 
 
+def test_chat_reasoning_multistep_restore_and_switch(tmp_path, monkeypatch):
+    cache = tmp_path / "missing.json"
+    monkeypatch.setattr("snow_agent.core.provider_catalog.catalog_cache_path", lambda: cache)
+    entry = replace(
+        OPENAI_ENTRY, id="local-alias", model="deepseek-v4.1-flash", provider="opencode",
+        base_url="https://opencode.ai/inference/go/openai/v1",
+    )
+    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
+
+    def thought(text):
+        return {"choices": [{"delta": {"reasoning_content": text}}]}
+
+    for cid in ("a", "b"):
+        call = {"index": 0, "id": cid, "function": {"name": "Glob", "arguments": "{}"}}
+        fake.responses.append(_openai_sse([
+            thought("private "), thought(cid),
+            {"choices": [{"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]},
+        ]))
+    fake.responses.append(_openai_sse([thought("private final"), *_finish_chunks()]))
+    session = AgentSession(entry, WorkspaceTools(tmp_path))
+    assert _collect(session)[-1].reply == "ok"
+    for index in (1, 2):
+        sent = _openai_json(fake.requests[index])["messages"]
+        assert [m["role"] for m in sent] == ["user"] + ["assistant", "tool"] * index
+        for assistant, tool, cid in zip(sent[1::2], sent[2::2], "ab"[:index], strict=True):
+            assert assistant["reasoning_content"] == "private " + cid
+            assert assistant["content"] is None
+            assert assistant["tool_calls"][0]["id"] == tool["tool_call_id"] == cid
+            assert "reasoning_content" not in tool
+
+    store = SessionStore(base_dir=tmp_path / "cfg")
+    sid = new_session_id()
+    store.commit_turn(
+        session_id=sid, cwd=str(tmp_path), model_id=entry.id, thinking=None,
+        user_text="task", reply="ok", files=[], delta_messages=session.conversation_history,
+    )
+    restored = store.load_session(sid).messages
+    assert restored == session.conversation_history
+    exported = store.show_session(sid, include_messages=True)["messages"]
+    assert exported[1]["parts"][0]["thinking"] == "private a"
+    assert "reasoning_source" not in json.dumps(exported)
+    resumed = AgentSession(entry, WorkspaceTools(tmp_path), initial_history=restored)
+    fake.responses.append(_openai_sse(_finish_chunks()))
+    assert _collect(resumed)[-1].reply == "ok"
+    sent = _openai_json(fake.requests[-1])["messages"]
+    assert [m.get("reasoning_content") for m in sent if m["role"] == "assistant"] == [
+        "private a", "private b", "private final",
+    ]
+    for other in (
+        replace(entry, provider="other"), replace(entry, model="deepseek-v4-pro"),
+        replace(entry, base_url="https://api.deepseek.com/v1"), ANTHROPIC_ENTRY,
+    ):
+        switched = model_adapter.build_adapter(other).encode_history(restored)
+        assert "private" not in json.dumps(switched)
+        assert "Glob" in json.dumps(switched)
+    legacy = replace(restored[1], reasoning_source=None)
+    assert "private" not in json.dumps(resumed.adapter.encode_history([legacy]))
+    fake.responses.append(_openai_sse(_finish_chunks()))
+    _run_all(resumed.adapter.stream(restored, [], "key-1"))
+    assert "private" not in fake.requests[-1].content.decode()
+
+
+@pytest.mark.parametrize("field", ["reasoning_content", "content", "reasoning_details", None])
+def test_chat_replay_requires_matching_endpoint_and_catalog_field(tmp_path, monkeypatch, field):
+    cache = tmp_path / "catalog.json"
+    monkeypatch.setattr("snow_agent.core.provider_catalog.catalog_cache_path", lambda: cache)
+    entry = replace(OPENAI_ENTRY, provider="local", model="other-model", reasoning=True)
+    catalog = {
+        "local": {"api": "https://different.example", "models": {
+            entry.model: {"interleaved": {"field": "reasoning_content"}},
+        }},
+        "actual": {"api": entry.base_url + "/", "models": {
+            entry.model: {"interleaved": {"field": field}},
+        }},
+    }
+    cache.write_text(json.dumps({"fetched_at": 1, "catalog": catalog}))
+    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
+    fake.responses.append(_openai_sse([
+        {"choices": [{"delta": {"reasoning_content": "trace"}}]}, *_finish_chunks(),
+    ]))
+    adapter = model_adapter.build_adapter(entry)
+    done = next(e for e in _collect_adapter(adapter, [], "key-1") if isinstance(e, AssistantDone))
+    expected = {"role": "assistant", "content": "ok"}
+    if field == "reasoning_content":
+        expected["reasoning_content"] = "trace"
+    assert adapter.encode_history([done.message]) == [expected]
+    cache.write_text("broken")
+    assert "trace" not in json.dumps(model_adapter.build_adapter(entry).encode_history(
+        [done.message]
+    ))
+
+
 def test_anthropic_history_replays_thinking_and_redacted_thinking_blocks(
     tmp_path, monkeypatch
 ):
@@ -2117,6 +2212,10 @@ def test_anthropic_history_replays_thinking_and_redacted_thinking_blocks(
     events = _collect_adapter(adapter, schemas, "key-2")
     assistant_msg = [event for event in events if isinstance(event, AssistantDone)][0].message
     assert any(isinstance(p, RedactedThinkingPart) for p in assistant_msg.parts)
+    other = model_adapter.build_adapter(replace(ANTHROPIC_ENTRY, model="other"))
+    assert [p["type"] for p in other.encode_history([assistant_msg])[0]["content"]] == [
+        "text", "tool_use",
+    ]
     history = [adapter.user_message("read the notes"), assistant_msg]
     history.extend(
         adapter.tool_results_message(

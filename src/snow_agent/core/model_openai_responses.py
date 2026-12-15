@@ -27,6 +27,7 @@ from .model_messages import (
     AssistantDone,
     NeutralMessage,
     NeutralPart,
+    OpaqueReasoningPart,
     StreamDone,
     TextDelta,
     TextPart,
@@ -64,9 +65,10 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
 
     Reasoning summaries stream as display-only :class:`ThinkingDelta`
     events and stay in neutral history as an opaque :class:`ThinkingPart`;
-    they are never replayed to the endpoint. Tool calls are read from the
-    completed ``function_call`` output items.
+    only completed native reasoning items with encrypted state are replayable.
     """
+
+    wire_api = "responses"
 
     def encode_history(
         self, history: Sequence[NeutralMessage | Mapping[str, Any]]
@@ -81,19 +83,27 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
                 text = "".join(p.text for p in msg.parts if isinstance(p, TextPart))
                 out.append({"role": msg.role, "content": text})
             elif msg.role == "assistant":
-                text = "".join(p.text for p in msg.parts if isinstance(p, TextPart))
-                if text:
-                    out.append({"role": "assistant", "content": text})
-                out.extend(
-                    {
-                        "type": "function_call",
-                        "call_id": p.call_id,
-                        "name": p.name,
-                        "arguments": p.raw_args,
-                    }
-                    for p in msg.parts
-                    if isinstance(p, ToolCallPart)
-                )
+                same_source = msg.reasoning_source == self._reasoning_source
+                for p in msg.parts:
+                    if isinstance(p, TextPart) and p.text:
+                        message = {"role": "assistant", "content": p.text}
+                        if same_source and p.phase in ("commentary", "final_answer"):
+                            message["phase"] = p.phase
+                        out.append(message)
+                    elif isinstance(p, ToolCallPart):
+                        out.append({
+                            "type": "function_call",
+                            "call_id": p.call_id,
+                            "name": p.name,
+                            "arguments": p.raw_args,
+                        })
+                    elif (
+                        same_source and isinstance(p, OpaqueReasoningPart)
+                        and p.protocol == self.wire_api
+                    ):
+                        item = _reasoning_item(p.data)
+                        if item is not None:
+                            out.append(item)
             elif msg.role == "tool":
                 out.extend(
                     {
@@ -121,6 +131,7 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
             "input": self.encode_history(history),
             "stream": True,
             "store": False,
+            "include": ["reasoning.encrypted_content"],
         }
         if tools:
             request_kwargs["tools"] = _responses_tools(tools)
@@ -137,16 +148,15 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
         extra_headers = _resolve_headers(self._entry, api_key, self._session_id)
         if extra_headers:
             request_kwargs["extra_headers"] = extra_headers
-        wire_api = "responses"
+        wire_api = self.wire_api
         log_event(
             "agent_model_request",
             protocol="openai",
             provider=self._entry.provider,
             wire_api=wire_api,
         )
-        text_parts: list[str] = []
+        output = _ResponseOutput()
         reasoning_parts: list[str] = []
-        calls: list[Any] = []
         captured_usage: TokenUsage | None = None
         client = _openai_sdk_client(self._entry.base_url, api_key)
         sdk_stream: Any = None
@@ -158,7 +168,7 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
                 if kind == "response.output_text.delta":
                     content = _field(event, "delta")
                     if isinstance(content, str) and content:
-                        text_parts.append(content)
+                        output.add_text(_field(event, "output_index"), content)
                         yield TextDelta(content)
                 elif kind == "response.reasoning_summary_text.delta":
                     summary = _field(event, "delta")
@@ -169,9 +179,7 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
                         # separate.
                         yield ThinkingDelta(summary)
                 elif kind == "response.output_item.done":
-                    item = _field(event, "item")
-                    if _field(item, "type") == "function_call":
-                        calls.append(item)
+                    output.finish_item(_field(event, "output_index"), _field(event, "item"))
                 elif kind == "response.failed":
                     error = _field(_field(event, "response"), "error")
                     if hasattr(error, "model_dump"):
@@ -179,10 +187,9 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
                     raise _stream_ended(self._entry, wire_api, sdk_stream, failed=True, body=error)
                 elif kind == "response.completed":
                     finished = True
-                    # The completed response carries this request's usage.
-                    captured_usage = extract_openai_responses_usage(
-                        _field(_field(event, "response"), "usage")
-                    )
+                    response = _field(event, "response")
+                    captured_usage = extract_openai_responses_usage(_field(response, "usage"))
+                    output.complete(_field(response, "output") or ())
             if not finished:
                 raise _stream_ended(self._entry, wire_api, sdk_stream)
         except SnowError:
@@ -199,17 +206,73 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
                 await _aclose_quietly(sdk_stream)
             await _aclose_quietly(client)
 
+        neutral_parts, parsed_events = output.parts(reasoning_parts)
+        yield AssistantDone(self._assistant_message(neutral_parts))
+        for event in parsed_events:
+            yield event
+        yield StreamDone(usage=captured_usage)
+
+
+class _ResponseOutput:
+    """Assemble one ordered sequence, even if streamed items finish out of order."""
+
+    def __init__(self) -> None:
+        self.items: dict[int, Any] = {}
+        self.text: dict[int, list[str]] = {}
+        self._next = 0
+
+    def add_text(self, index: int | None, delta: str) -> None:
+        self.text.setdefault(self._next if index is None else index, []).append(delta)
+
+    def finish_item(self, index: int | None, item: Any) -> None:
+        if index is None:
+            # Unindexed streams may omit message.done after the text deltas.
+            index = self._next
+            if index in self.text and _field(item, "type") != "message":
+                index += 1
+        self.items[index] = item
+        self._next = max(self._next, index + 1)
+
+    def complete(self, output: Sequence[Any]) -> None:
+        # The final snapshot and item.done describe the same output. Some
+        # endpoints only supply encrypted state in one of them.
+        for index, item in enumerate(output):
+            if index not in self.items or _reasoning_item(item) is not None:
+                self.items[index] = item
+
+    def parts(
+        self, reasoning_parts: list[str]
+    ) -> tuple[list[NeutralPart], list[ToolCall | ToolCallInvalid]]:
         neutral_parts: list[NeutralPart] = []
         if reasoning_parts:
             neutral_parts.append(ThinkingPart(thinking="".join(reasoning_parts), signature=None))
-        joined_text = "".join(text_parts)
-        if joined_text:
-            neutral_parts.append(TextPart(text=joined_text))
         parsed_events: list[ToolCall | ToolCallInvalid] = []
-        for index, item in enumerate(calls):
+        for index in sorted(self.items.keys() | self.text.keys()):
+            item = self.items.get(index)
+            kind = _field(item, "type")
+            if kind == "reasoning":
+                payload = _reasoning_item(item)
+                if payload is not None:
+                    neutral_parts.append(
+                        OpaqueReasoningPart(payload, protocol=OpenAIResponsesModelAdapter.wire_api)
+                    )
+                continue
+            if kind == "message" or index in self.text:
+                text = "".join(self.text.get(index, ())) or "".join(
+                    _field(part, "text") or "" for part in _field(item, "content") or ()
+                    if _field(part, "type") == "output_text"
+                )
+                if text:
+                    phase = _field(item, "phase")
+                    neutral_parts.append(TextPart(
+                        text, phase=phase if phase in ("commentary", "final_answer") else None
+                    ))
+            if kind != "function_call":
+                continue
+            call_index = len(parsed_events)
             call = _AggregatedCall(
-                index=index,
-                call_id=str(_field(item, "call_id") or f"call_{index}"),
+                index=call_index,
+                call_id=str(_field(item, "call_id") or f"call_{call_index}"),
                 name=str(_field(item, "name") or ""),
                 raw_args=str(_field(item, "arguments") or ""),
             )
@@ -223,10 +286,30 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
                     raw_args=call.raw_args,
                 )
             )
-        yield AssistantDone(NeutralMessage(role="assistant", parts=tuple(neutral_parts)))
-        for event in parsed_events:
-            yield event
-        yield StreamDone(usage=captured_usage)
+        return neutral_parts, parsed_events
+
+
+def _reasoning_item(item: Any) -> dict[str, Any] | None:
+    """Only self-contained Responses reasoning items can cross a stateless request."""
+    if _field(item, "type") != "reasoning":
+        return None
+    if hasattr(item, "model_dump"):
+        item = item.model_dump(exclude_none=True)
+    if not isinstance(item, Mapping):
+        return None
+    for key in ("id", "encrypted_content"):
+        if not isinstance(item.get(key), str) or not item[key]:
+            return None
+    if item.get("status") not in (None, "completed"):
+        return None
+    payload = {
+        "type": "reasoning", "id": item["id"], "encrypted_content": item["encrypted_content"]
+    }
+    payload["summary"] = item.get("summary") or []
+    for key in ("status", "content"):
+        if item.get(key) is not None:
+            payload[key] = item[key]
+    return payload
 
 
 def _responses_tools(tools: Sequence[dict]) -> list[dict[str, Any]]:
