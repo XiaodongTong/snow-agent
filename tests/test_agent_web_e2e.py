@@ -175,24 +175,27 @@ def test_agent_run_reports_a_failed_fetch_to_the_model(
 
 
 class SlowFetchEndpoints(LocalEndpoints):
-    """Model stand-in whose only turn calls WebFetch on a page that answers slowly."""
+    """Request two pages that cannot finish before the interrupt."""
 
     def __init__(self, page_url: str) -> None:
         super().__init__()
         self.page_url = page_url
 
     def chat_stream_chunks(self, body: dict[str, Any]) -> list[str]:
-        args = json.dumps({"url": self.page_url})
+        def args(i):
+            return json.dumps({"url": self.page_url + str(i)})
+
         return [
             _sse_delta(
                 {
                     "tool_calls": [
                         {
-                            "index": 0,
-                            "id": "call-slow-fetch-1",
+                            "index": i,
+                            "id": f"call-slow-fetch-{i}",
                             "type": "function",
-                            "function": {"name": "WebFetch", "arguments": args},
+                            "function": {"name": "WebFetch", "arguments": args(i)},
                         }
+                        for i in range(2)
                     ]
                 }
             ),
@@ -205,7 +208,8 @@ def test_agent_run_ctrl_c_ends_a_slow_fetch_at_once(tmp_path: Path) -> None:
     """Ctrl+C while WebFetch waits on a slow page ends the CLI in seconds,
     long before the page would have answered."""
     pages = LocalWeb()
-    pages.add("/slow", body=b"late", ctype="text/plain", delay=60.0)
+    for i in range(2):
+        pages.add(f"/slow{i}", body=b"late", ctype="text/plain", delay=60.0)
     endpoints = SlowFetchEndpoints(pages.url("/slow"))
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -216,7 +220,8 @@ def test_agent_run_ctrl_c_ends_a_slow_fetch_at_once(tmp_path: Path) -> None:
         foreground=True,  # the ctrl+c byte must reach the CLI as SIGINT
     )
     try:
-        pages.wait_hit("/slow", timeout=30)  # the fetch is in flight
+        for i in range(2):
+            pages.wait_hit(f"/slow{i}", timeout=12)
         assert cli.proc.poll() is None
         started = time.monotonic()
         _press(cli, "\x03", gap=0.1)

@@ -57,7 +57,7 @@ class ToolCallStarted:
 
 @dataclass(frozen=True)
 class ToolCallFinished:
-    """A tool call returned its result envelope to the model.
+    """One call completed. Match by call_id, as concurrent calls may finish out of order.
 
     ``result`` carries the (size-bounded) result envelope exactly as the
     model received it, so a UI can render call details without re-reading

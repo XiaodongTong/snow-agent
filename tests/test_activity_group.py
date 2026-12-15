@@ -272,3 +272,15 @@ def test_integrated_multi_step_turn_groups_interleaved_thinking_and_tools(tmp_pa
             assert any("locate files" in line for line in lines)
 
     asyncio.run(scenario())
+
+
+def test_group_clock_counts_overlapping_tools_once() -> None:
+    clock = _FakeClock()
+    group = ActivityGroup(clock=clock, palette=None)
+    for key in ("a", "b"):
+        group.start_tool(key, key, key, {"name": "Read"})
+    clock.now += 1
+    for key in ("b", "a"):
+        group.finish_tool(key, key, key, {"name": "Read", "duration_ms": 1000})
+    group.settle()
+    assert "1.0s" in group.lines(90)[0]

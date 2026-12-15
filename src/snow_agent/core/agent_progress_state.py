@@ -23,7 +23,7 @@ class ProgressSnapshot:
     last_change: int | None = None
     answer: int | None = None
     delivery_for: int | None = None
-    # Deltas at this boundary, in execution order.
+    # Deltas at this boundary, in model call order.
     deliveries: tuple[int, ...] = ()
     new_evidence: tuple[int, ...] = ()
     repeated: tuple[int, ...] = ()

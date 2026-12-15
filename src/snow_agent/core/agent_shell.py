@@ -87,6 +87,7 @@ from .agent_background import (
     MAX_BASH_HARD_TIMEOUT_SECONDS as MAX_BASH_HARD_TIMEOUT_SECONDS,
     BackgroundCommandManager,
 )
+from .agent_tool_cancel import tool_cancelled
 from .agent_tool_results import serialized_bytes
 
 #: Maximum characters accepted for one command string.
@@ -543,6 +544,8 @@ class BashTool:
         if params.get("background"):
             timeout = min(timeout, BACKGROUND_HANDOFF_SECONDS)
         with self._lock:
+            if tool_cancelled():
+                return {"ok": False, "error": {"code": "cancelled", "message": "Command stopped."}}
             self._starting = True
             self._interrupted = False
         try:

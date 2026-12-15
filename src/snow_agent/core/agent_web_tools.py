@@ -14,14 +14,8 @@ exact commands that configure one, and a failing web call never affects the
 other tools or the session. A WebSearch call reads the configuration at call
 time, so a provider added inside a running session serves the next call.
 
-Stopping: each running call owns an :class:`~snow_agent.core.web_http.AbortScope`.
-:meth:`interrupt` aborts it, which cuts the socket of a fetch or a search in
-flight and makes every later step (the next redirect hop, the next search
-provider) fail fast; the call then returns a ``cancelled`` envelope. An
-interrupt that arrives while a call is still starting is remembered and
-applied the moment the call registers its scope, so a just-started call never
-runs to completion. An interrupt while idle is a no-op and never affects a
-later call.
+Each call registers an independent abort scope before validation. Stopping
+interrupts all active sockets and prevents later redirects or provider retries.
 """
 
 from __future__ import annotations
@@ -31,6 +25,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from .agent_tool_cancel import tool_cancelled
 from .agent_tool_schemas import accepted_parameters, ignored_parameters_note
 from .config import resolve_config_dir
 from .logutil import log_event
@@ -180,9 +175,7 @@ class WebTools:
 
     def __init__(self, config_dir: Path | None = None) -> None:
         self._lock = threading.Lock()
-        self._scope: AbortScope | None = None
-        self._starting = False
-        self._interrupt_pending = False
+        self._scopes: set[AbortScope] = set()
         #: Where a page longer than the text limit is saved whole; absolute,
         #: since the Read tool resolves a relative path against the workspace.
         self._save_dir = resolve_config_dir(config_dir).absolute() / SAVED_DIR_NAME
@@ -190,35 +183,11 @@ class WebTools:
     # ---- interruption -----------------------------------------------------------
 
     def interrupt(self) -> None:
-        """Cut off the running call now; idle is a no-op.
-
-        Safe to call from the event-loop thread while ``execute`` runs on a
-        worker. A call that is still starting (not yet holding a scope) gets
-        the stop the moment it registers one, so it never runs to completion.
-        """
+        """Abort exactly the active calls, without holding the lock during I/O."""
         with self._lock:
-            scope = self._scope
-            if scope is None:
-                if self._starting:
-                    self._interrupt_pending = True
-                return
-        scope.abort()
-
-    def _begin(self) -> AbortScope:
-        """Open the scope of one call, applying an interrupt that arrived first."""
-        scope = AbortScope()
-        with self._lock:
-            self._scope = scope
-            pending = self._interrupt_pending
-        if pending:
+            active = tuple(self._scopes)
+        for scope in active:
             scope.abort()
-        return scope
-
-    def _end(self) -> None:
-        with self._lock:
-            self._scope = None
-            self._starting = False
-            self._interrupt_pending = False
 
     # ---- execution --------------------------------------------------------------
 
@@ -231,27 +200,31 @@ class WebTools:
         if not isinstance(name, str) or name not in _SCHEMA_BY_NAME:
             result = _error("unknown_tool", f"Unknown tool {name!r}.")
         else:
+            scope = AbortScope()
             with self._lock:
-                self._starting = True
+                self._scopes.add(scope)
             try:
-                result = self._run(name, params)
+                if tool_cancelled():
+                    scope.abort()
+                result = self._run(name, params, scope)
             finally:
-                self._end()
+                with self._lock:
+                    self._scopes.remove(scope)
         if result["ok"]:
             log_event("agent_tool", tool=name, ok=True)
         else:
             log_event("agent_tool", tool=name, ok=False, code=result["error"]["code"])
         return result
 
-    def _run(self, name: str, params: dict) -> dict[str, Any]:
+    def _run(self, name: str, params: dict, scope: AbortScope) -> dict[str, Any]:
         """Validate, then run one call inside its own abort scope."""
         schema = _SCHEMA_BY_NAME[name]
         try:
             ignored = _validate_params(schema, params)
         except _ToolFailure as failure:
             return _error(failure.code, failure.message)
-        scope = self._begin()
         try:
+            scope.check()
             if name == "WebFetch":
                 result = {
                     "ok": True,

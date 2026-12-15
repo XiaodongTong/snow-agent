@@ -31,6 +31,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from .agent_tool_cancel import tool_cancelled
+
 AUTO = "auto"
 PLAN = "plan"
 MODES = (AUTO, PLAN)
@@ -398,6 +400,8 @@ class InteractionChannel:
     def wait(self, tool: str, **payload: Any) -> dict[str, Any] | None:
         """Park until the host answers; ``None`` when the request was cancelled."""
         with self._lock:
+            if tool_cancelled():
+                return None
             notify = self._notify
             if notify is None or self._pending is not None:
                 raise InteractionUnavailable("No interactive host can answer this call.")

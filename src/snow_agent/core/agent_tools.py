@@ -65,6 +65,7 @@ import posixpath
 import re
 import stat
 import tempfile
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -74,6 +75,7 @@ from .agent_background import BackgroundCommandManager
 from .agent_edit import apply_edit, build_diff_display
 from .agent_ignore import glob_regex, iter_files
 from .agent_shell import BashTool
+from .agent_tool_cancel import tool_cancelled
 from .agent_tool_params import canonical_arguments
 from .agent_tool_results import TOOL_RESULT_PAGE_BYTES
 from .agent_tool_schemas import (
@@ -244,6 +246,8 @@ class _LineReader:
         exhausted, at most one pending partial line is delivered and later
         calls return ``None``.
         """
+        if tool_cancelled():
+            raise ToolFailure("cancelled", "Reading stopped.")
         self.truncated_line = False
         while True:
             index = self._pending.find("\n")
@@ -410,7 +414,7 @@ class WorkspaceTools:
         )
         self._bash = BashTool(self._root, background=self._background)
         self._read_guard = read_guard
-        self._last_display: dict[str, Any] | None = None
+        self._display = threading.local()
 
     # ---- public API -----------------------------------------------------------
 
@@ -438,7 +442,7 @@ class WorkspaceTools:
 
     def execute(self, name: str, params: dict) -> dict:
         """Validate and run one tool call; always returns a result envelope."""
-        self._last_display = None
+        self._set_last_display(None)
         schema = SCHEMA_BY_NAME.get(name) if isinstance(name, str) else None
         if schema is None:
             result = tool_error(
@@ -465,12 +469,11 @@ class WorkspaceTools:
         return tuple(self._changes)
 
     def _set_last_display(self, display: dict[str, Any] | None) -> None:
-        self._last_display = display
+        self._display.value = display
 
     def take_last_display(self) -> dict[str, Any] | None:
         """Pop the display-only metadata recorded by the latest Write / Edit."""
-        display, self._last_display = self._last_display, None
-        return display
+        return vars(self._display).pop("value", None)
 
     def interrupt(self) -> None:
         """Terminate the running Bash command and its process group; idle no-op."""
@@ -780,6 +783,8 @@ class WorkspaceTools:
         size = 0
         reason: str | None = None
         for candidate, display in candidates:
+            if tool_cancelled():
+                raise ToolFailure("cancelled", "Search stopped.")
             kept = files if files_only else matches
             if len(kept) >= MAX_GREP_MATCHES:
                 what = "file" if files_only else "match"

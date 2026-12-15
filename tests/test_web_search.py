@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 
 from _web_harness import LocalWeb
-from snow_agent.core import web_http, web_search
+from snow_agent.core import agent_web_tools, web_http, web_search
 from snow_agent.core.agent_web_tools import WebTools
 from snow_agent.core.search_config import (
     load_search_config,
@@ -30,7 +30,6 @@ from snow_agent.core.search_config import (
     set_default_search_provider,
 )
 from snow_agent.core.search_providers import SEARCH_PROVIDERS
-from snow_agent.core.web_http import WebAborted
 
 KEYS = {"exa": "exa-SECRET-KEY-0f1e2d", "tavily": "tvly-SECRET-KEY-9a8b7c"}
 QUERY = "latest ai news"
@@ -643,10 +642,12 @@ def test_an_interrupt_before_the_call_starts_prevents_any_request(
 ) -> None:
     configure("exa")
     point(monkeypatch, web, "exa", **ok_route("exa"))
-    tools._starting = True  # a call is between validation and opening its scope
-    tools.interrupt()
-    scope = tools._begin()
-    assert scope.aborted is True
-    with pytest.raises(WebAborted):
-        web_search.run_search(QUERY, 5, scope=scope)
+    validate = agent_web_tools._validate_params
+
+    def stop(schema, params):
+        tools.interrupt()
+        return validate(schema, params)
+
+    monkeypatch.setattr(agent_web_tools, "_validate_params", stop)
+    assert search(tools)["error"]["code"] == "cancelled"
     assert web.requests == []

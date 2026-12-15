@@ -15,13 +15,12 @@ from pathlib import Path
 import pytest
 
 from _web_harness import LocalWeb
-from snow_agent.core import web_fetch, web_http
+from snow_agent.core import agent_web_tools, web_fetch, web_http
 from snow_agent.core.agent_tools import WorkspaceTools
 from snow_agent.core.agent_web_tools import WebTools
 from snow_agent.core.web_fetch import (
     MAX_FETCH_TEXT_BYTES,
     FetchFailure,
-    fetch_url,
     html_to_text,
     validate_url,
 )
@@ -582,11 +581,15 @@ def test_scope_abort_is_idempotent_and_checks_fail_fast() -> None:
         scope.check()
 
 
-def test_an_abort_before_the_scope_exists_is_applied_at_start() -> None:
+def test_an_abort_during_validation_prevents_fetch(web, monkeypatch) -> None:
     tools = WebTools()
-    tools._starting = True  # a call is between validation and opening its scope
-    tools.interrupt()
-    scope = tools._begin()
-    assert scope.aborted is True
-    with pytest.raises(web_http.WebAborted):
-        fetch_url("http://127.0.0.1:1/", scope=scope)
+    validate = agent_web_tools._validate_params
+
+    def stop(schema, params):
+        tools.interrupt()
+        return validate(schema, params)
+
+    monkeypatch.setattr(agent_web_tools, "_validate_params", stop)
+    result = tools.execute("WebFetch", {"url": web.url("/unreachable")})
+    assert result["error"]["code"] == "cancelled"
+    assert web.requests == []

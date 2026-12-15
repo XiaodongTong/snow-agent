@@ -1,4 +1,4 @@
-"""Read-only history tools. A view lives for one response batch, on the tool thread."""
+"""Read-only history tools. One immutable view shared by all workers in a response batch."""
 
 from __future__ import annotations
 

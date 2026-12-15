@@ -566,9 +566,10 @@ def test_multiple_calls_in_one_batch_paired_in_order(tmp_path, monkeypatch):
         ("Glob", "call_a"),
         ("Grep", "call_b"),
     ]
-    assert [(event.name, event.call_id) for event in finished] == [
-        ("Glob", "call_a"),
-        ("Grep", "call_b"),
+    # Live finishes may race. The next request must still be ordered.
+    assert sorted((event.call_id, event.name) for event in finished) == [
+        ("call_a", "Glob"),
+        ("call_b", "Grep"),
     ]
     history = fake.requests[1]["history"]
     tool_messages = [message for message in history if message["role"] == "tool"]
@@ -1448,10 +1449,10 @@ def test_tool_execution_crash_fails_turn_and_restores_history(
         tmp_path, monkeypatch, [_tool_request(glob_call), _final("unused")]
     )
 
-    def exploding(name: str, params: dict) -> dict:
-        raise RuntimeError("simulated tool crash")
+    def exploding(call, view):
+        raise RuntimeError("simulated batch worker crash outside tool execution")
 
-    monkeypatch.setattr(tools, "execute", exploding)
+    monkeypatch.setattr(session, "_run_tool", exploding)
     events = _collect(session)
     assert [type(event) for event in events] == [ToolCallStarted, TurnFailed]
     assert events[-1].code == "tool_execution_failed"

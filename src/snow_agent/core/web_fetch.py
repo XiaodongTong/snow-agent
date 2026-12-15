@@ -270,7 +270,7 @@ def fetch_url(
                 )
             target = validate_url(urljoin(target, location))
             continue
-        return _read(response, target, save_dir)
+        return _read(response, target, save_dir, scope)
     raise FetchFailure(
         "too_many_redirects",
         f"The URL redirected more than {MAX_REDIRECTS} times; the last target was"
@@ -281,7 +281,9 @@ def fetch_url(
 # ---- content handling ----------------------------------------------------------
 
 
-def _read(response: WebResponse, url: str, save_dir: Path | None) -> dict[str, Any]:
+def _read(
+    response: WebResponse, url: str, save_dir: Path | None, scope: AbortScope
+) -> dict[str, Any]:
     """Turn a 2xx response into the result; every other status is an error."""
     if not 200 <= response.status < 300:
         raise FetchFailure(
@@ -342,7 +344,7 @@ def _read(response: WebResponse, url: str, save_dir: Path | None) -> dict[str, A
         else:
             data["text"], following, line_cut = _first_page(text, MAX_FETCH_TEXT_BYTES)
             data["truncated"] = True
-            saved = _save(text, save_dir) if save_dir is not None else None
+            saved = _save(text, save_dir, scope) if save_dir is not None else None
             if saved is None:
                 notes.insert(
                     0, f"Content truncated at the {MAX_FETCH_TEXT_BYTES // 1024} KiB text limit."
@@ -415,13 +417,14 @@ def _first_page(text: str, budget: int) -> tuple[str, int | None, bool]:
     return text[:start], count + 1, False
 
 
-def _save(text: str, directory: Path) -> str | None:
+def _save(text: str, directory: Path, scope: AbortScope) -> str | None:
     """Write ``text`` to a new file under ``directory`` and return its path.
 
     ``None`` when the file cannot be written: the page then comes back cut
     without a saved copy instead of the fetch failing.
     """
-    name = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{token_hex(4)}.txt"
+    scope.check()
+    name = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{token_hex(16)}.txt"
     temporary: Path | None = None
     try:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -430,12 +433,15 @@ def _save(text: str, directory: Path) -> str | None:
         ) as handle:
             temporary = Path(handle.name)
             handle.write(text)  # newlines stay as read, so the lines are Read's
-        os.replace(temporary, directory / name)
+        scope.check()
+        # Publish only complete pages, never overwrite a concurrent fetch.
+        os.link(temporary, directory / name)
     except OSError:
+        return None
+    finally:
         if temporary is not None:
             with contextlib.suppress(OSError):
                 temporary.unlink()
-        return None
     return str(directory / name)
 
 

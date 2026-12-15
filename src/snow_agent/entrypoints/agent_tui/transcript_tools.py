@@ -91,7 +91,7 @@ class _ToolBlocks(_BlockEmitter):
         duration_ms: int | None = None,
         cancelled: bool = False,
     ) -> dict[str, Any] | None:
-        if self.final_only or entry["name"] in INTERACTIVE_TOOLS:
+        if (self.final_only and not entry["live"]) or entry["name"] in INTERACTIVE_TOOLS:
             return None
         return {
             "name": entry["name"],
@@ -183,10 +183,10 @@ class _ToolBlocks(_BlockEmitter):
         entry["finished"] = True
         entry["envelope"] = event.result if isinstance(event.result, dict) else None
         entry["display"] = event.display if isinstance(event.display, dict) else None
-        # Final-only hides every row that reported a result - a non-zero exit
-        # and a failed call included - and keeps only what was cut short.
-        if self.final_only and not is_tool_interrupted(entry["name"], event.ok, entry["envelope"]):
-            return
+        # A row already live when final-only was enabled must still settle.
+        if self.final_only and not entry["live"]:
+            if not is_tool_interrupted(entry["name"], event.ok, entry["envelope"]):
+                return
         duration_ms = event.duration_ms
         if duration_ms is None and isinstance(entry.get("started_at"), float):
             elapsed = int((time.monotonic() - entry["started_at"]) * 1000)
