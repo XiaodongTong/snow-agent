@@ -32,6 +32,7 @@ from .agent_models import (
     select_reasoning,
     thinking_choices,
 )
+from .agent_progress import TurnProgress
 from .agent_recovery import PendingRequest
 from .agent_session_codec import (
     message_to_public_dict,
@@ -541,6 +542,9 @@ class SessionPersistenceController:
                 orphaned = find_orphaned_background_commands(pending.messages)
                 if orphaned:
                     notice = neutral_user_message(format_orphaned_background_notice(orphaned))
+                    progress = TurnProgress(self._persisted_count)
+                    progress.resume(pending.messages)
+                    notice = replace(notice, progress=progress.close_on_restart())
                     pending = replace(pending, messages=(*pending.messages, notice))
             kwargs.update(
                 pending=pending, save_recovery=self.save_pending, display_text=text,

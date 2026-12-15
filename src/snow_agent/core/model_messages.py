@@ -7,6 +7,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from .agent_progress_state import ProgressSnapshot
 from .agent_tool_results import result_json
 
 
@@ -191,6 +192,7 @@ class NeutralMessage(Mapping[str, Any]):
     reasoning_source: str | None = None
     # Local diagnostics never participate in the wire mapping or message equality.
     request_metrics: RequestMetrics | None = field(default=None, compare=False, repr=False)
+    progress: ProgressSnapshot | None = field(default=None, compare=False, repr=False)
 
     def _as_dict(self) -> dict[str, Any]:
         if self.role in ("system", "user"):

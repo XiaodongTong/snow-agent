@@ -10,6 +10,7 @@ commands. The store lives under an isolated ``SNOW_AGENT_CONFIG_DIR``.
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import subprocess
@@ -301,6 +302,10 @@ def test_request_metrics_follow_assistant_steps_across_batches_and_resume(
         "user", "assistant", "tool", "tool", "assistant", "tool", "assistant",
     ]
     assert all(("request_metrics" in m) == (m["role"] == "assistant") for m in messages)
+    progress = [m["progress"] for m in messages if m["role"] == "assistant"]
+    assert [step["batch"] for step in progress] == [1, 2, 2]
+    assert progress[0]["failures"] == [3] and progress[-1]["answer"] == 6
+    assert progress[-1]["acceptance"] == "unknown" and "private" not in json.dumps(progress)
     first, second, final = [m["request_metrics"] for m in messages if m["role"] == "assistant"]
     assert first["estimated_input_tokens"] > 0
     assert first == {
@@ -328,6 +333,7 @@ def test_request_metrics_follow_assistant_steps_across_batches_and_resume(
     code, limited = json_out(capsys, *show, "--limit", "1")
     last, = limited["messages"]
     assert last["turn_no"] == 2 and last["request_metrics"]["request_no"] == 1
+    assert last["progress"]["scope"] == 7 and last["progress"]["answer"] == 8
 
 
 def test_run_turn_failure_writes_no_session(

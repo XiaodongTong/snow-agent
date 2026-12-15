@@ -21,6 +21,7 @@ from dataclasses import asdict, fields
 from typing import Any
 
 from .agent_models import ThinkingChoice
+from .agent_progress_state import ProgressSnapshot
 from .errors import SnowError
 from .model_messages import (
     NeutralMessage,
@@ -237,6 +238,8 @@ def serialize_message(msg: NeutralMessage, *, include_metrics: bool = True) -> s
         doc["reasoning_source"] = msg.reasoning_source
     if include_metrics and msg.role == "assistant" and msg.request_metrics is not None:
         doc["request_metrics"] = asdict(msg.request_metrics)
+    if include_metrics and msg.progress is not None:
+        doc["progress"] = asdict(msg.progress)
     return json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -285,6 +288,7 @@ def deserialize_message(raw: str, *, payload_version: int = PAYLOAD_VERSION) -> 
     parts = tuple(deserialize_part(part) for part in parts_field)
     return NeutralMessage(
         role=role, parts=parts, reasoning_source=_optional_str(doc, "reasoning_source", "message"),
+        progress=ProgressSnapshot.decode(doc.get("progress")),
         request_metrics=(
             _request_metrics(doc.get("request_metrics")) if role == "assistant" else None
         ),
@@ -305,6 +309,8 @@ def message_to_public_dict(msg: NeutralMessage) -> dict[str, Any]:
     result = {"role": msg.role, "parts": parts}
     if msg.role == "assistant" and msg.request_metrics is not None:
         result["request_metrics"] = asdict(msg.request_metrics)
+    if msg.progress is not None:
+        result["progress"] = msg.progress.public()
     return result
 
 

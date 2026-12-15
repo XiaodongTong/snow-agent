@@ -242,7 +242,7 @@ def _listing_content(item: Observation) -> tuple | None:
     return None
 
 
-def _argv(args: dict) -> tuple[str, ...]:
+def literal_argv(args: dict) -> tuple[str, ...]:
     command = args.get("command")
     # Only a single literal invocation. Shell composition, redirects, expansion,
     # assignments and wrappers cannot establish tool identity here.
@@ -266,7 +266,7 @@ def _exit_code(data: dict) -> int | None:
     return data["exit_code"]
 
 
-def _bash_kind(argv: tuple[str, ...]) -> str | None:
+def bash_kind(argv: tuple[str, ...]) -> str | None:
     if not argv or any(
         arg.split("=", 1)[0]
         in {
@@ -664,7 +664,7 @@ class Freshness:
         return proofs
 
     def _bash(self, item: Observation) -> StaleResult | None:
-        argv = _argv(item.args)
+        argv = literal_argv(item.args)
         removed = _removed_by_command(item, argv)
         if removed is not None:
             path, target = removed
@@ -675,7 +675,7 @@ class Freshness:
                     target,
                     FileChange(item.index, "observed following a move", confirmation=witness),
                 )
-        kind, code = _bash_kind(argv), _exit_code(item.data)
+        kind, code = bash_kind(argv), _exit_code(item.data)
         if kind is None or code not in ({0} if kind == "workspace snapshot" else {0, 1}):
             return None
         key = _bash_key(item, argv)

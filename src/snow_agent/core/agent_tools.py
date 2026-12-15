@@ -1066,6 +1066,8 @@ class WorkspaceTools:
             )
         )
         data: dict[str, Any] = {"path": rel, "bytes": len(payload), "change": change}
+        if previous_text == content:
+            data["unchanged"] = True
         if parent_created:
             data["parent_created"] = True
         return data

@@ -595,6 +595,11 @@ snow-agent agent sessions delete s-9a1b2c3d4e5f6071
   - `first_event_ms` 从调用模型适配器计到首个非空正文、思考增量或完整工具调用事件，没有此类事件时为 `null`。`model_ms` 从同一起点计到流结束。`tool_batch_ms` 累加本批工具前台执行耗时，转后台后运行的时间不计入。`tool_call_count` 和 `tool_error_count` 分别统计调用数和返回失败结果的调用数。无工具时三项均为 0。
   - `input_tokens`、`output_tokens`、`reasoning_tokens`、`cached_input_tokens` 和 `cache_creation_input_tokens` 取自该次响应，未报告的字段为 `null`，报告为零时保留 0。`estimated_input_tokens` 是发送前对有效消息和工具定义的估算。`context_window` 是本次模型的窗口，未知时为 `null`。
   - 指标只覆盖进入已保存轮次的助手步骤。限额续接沿用已配对步骤的指标和编号。摘要请求、被纠偏打断的响应、失败尝试和重试等待不计入成功步骤的耗时。失败或取消后回滚的轮次不会出现在消息列表中。
+  - 运行 `snow-agent agent sessions show ID --messages --json | jq '.messages[] | select(.progress) | {turn_no, msg_index, progress}'` 可按助手步骤和后台通知排查进度。`progress` 中的引用对应完整历史从 0 起的 `msg_index`，可按编号回查原消息。`--limit` 可能截去引用的消息。旧记录可缺少此字段。
+  - `scope` 指向当前输入，`batch` 统计该输入后已配对的工具批数。新输入和 Steer 重新开始比较。Steer 保留本轮变更和待复验项。后台启动记入 `pending_tools`，结果交付记入 `deliveries`，`delivery_for` 指向可关联的启动结果。进程重启时通知关闭的待交付项记入 `closed_tools`。
+  - 每步的 `new_evidence`、`empty_searches`、`failures`、`repeated_failures` 分别列出有新增内容、空搜索、失败和重复失败的结果。`repeated` 与 `repeat_sources` 逐项对应，后者给出一条可回查的先前来源。读文件按路径、行号和内容比较，搜索按实际命中比较，换词或换序得到相同命中仍算重复。空搜索、仅启动后台任务或无输出的普通命令成功都不算推进。
+  - `changes` 和 `unchanged` 分别记录 Write / Edit 的变更与同内容写入。`last_change` 指向最近变更。`checks_passed` 和 `checks_failed` 记录能识别的单条测试或检查命令（如 `pytest`、`python -m pytest`、`ruff check`）的执行结果。`current_passes` 只保留变更后有效的通过记录，`checks_due` 列出失败或因变更失效、需要重跑的检查。复验按命令和工作目录匹配。复合 Shell 命令和任意脚本的副作用或测试覆盖范围无法据此确认。
+  - `advanced` 表示该步新增证据、发生变更或取得新的有效通过结果，`last_advance` 指向当前输入后最近一次推进。`answer` 指向无工具调用且有正文的助手消息。`remaining` 列出待回答（`answer`）、待交付（`tool_results`）、待复验（`recheck`）和变更后缺少有效检查（`verify_changes`）。清单为空时 `can_finish` 为真，仅供诊断。普通会话不判定用户目标是否通过验收，`acceptance` 为 `unknown`。
 - `delete` 校验存在性后先取独占锁再单事务删除（级联清除轮次与消息），占用中报 `session_in_use`；文本输出 `Deleted agent session '<id>'.`，`--json` 输出 `{schema_version, ok, deleted, session_id}`。
 - 会话专属错误码：`session_not_found`（ID 不存在或格式非法；`--continue` 在该工作区无历史）、`session_in_use`（另一进程持有该会话，details 带占用方 pid 与 mode）、`session_cwd_mismatch`（`--session` 配了不一致的 `--cwd`）、`session_corrupt`（存储记录或消息 JSON 损坏）、`session_store_version_too_new`（会话库由更高版本 snow-agent 写入）、`session_persist_failed`（轮次提交时的 I/O 失败）。所有文案与恢复建议只称 `session` 并指向 `agent sessions ...`、`agent chat`、`agent run`，绝不与委派 task 混称。
 
