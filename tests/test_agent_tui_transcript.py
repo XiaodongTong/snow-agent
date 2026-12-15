@@ -1752,3 +1752,20 @@ def test_live_tool_event_lifecycle_starts_and_converges_in_place() -> None:
     feed(writer, TurnCancelled(()))
     assert events[3][0] == "finish" and events[3][1] == "c2"
     assert events[3][2] == "⊘ Bash sleep 30 · cancelled\n"
+
+
+def test_final_only_mid_batch_settles_visible_calls_and_filters_new_calls() -> None:
+    updates = []
+    writer, _ = make_writer(visual_thinking=True)
+    writer.on_tool_activity = lambda phase, key, *args: updates.append((phase, key))
+    writer.begin_turn("review")
+    feed(writer, ToolCallStarted("Read", "a"), ToolCallStarted("Glob", "b"))
+    writer.final_only = True
+    feed(
+        writer,
+        ToolCallFinished("Glob", "b", True),
+        ToolCallStarted("Read", "c"),
+        ToolCallFinished("Read", "c", True),
+        TurnCancelled(()),
+    )
+    assert updates == [("start", "a"), ("start", "b"), ("finish", "b"), ("finish", "a")]

@@ -592,7 +592,7 @@ snow-agent agent sessions delete s-9a1b2c3d4e5f6071
 - `list` 文本模式逐条展示 `session_id`、本地时间、轮次数、模型、`[active]` 占用标记与标题，末尾在还有下一页时打印完整 `next:` 命令；空列表打印 `No agent sessions found.` 与下一步提示。`--json` 输出 `{schema_version, ok, sessions:[{session_id, cwd, model_id, thinking, title, summary, turn_count, message_count, created_at, updated_at, active}], pagination:{limit, has_more, next_cursor}}`；`--limit` 取 1..100，游标损坏或与 `--cwd` 过滤不一致报 `invalid_option_value`。纯离线只读：会话库不存在时返回空列表且不创建任何文件。
 - `show` 输出会话元数据与逐轮预览（用户输入、回复、工具调用数、改动文件、时间）。`--messages --json` 额外返回完整消息列表，每条包含 `msg_index`、`turn_no`、`role`、`parts` 和落库时间 `created_at`。`--limit` 限制返回的最近轮次或消息条数（1..500）。
   - 排查长任务可运行 `snow-agent agent sessions show ID --messages --json | jq '.messages[] | select(.request_metrics) | {turn_no, msg_index, request_metrics}'`，只查看助手步骤的指标。同一轮的 `request_metrics.request_no` 从 1 递增，工具调用和紧随其后的工具结果归于该步骤。旧消息可缺少指标。
-  - `first_event_ms` 从调用模型适配器计到首个非空正文、思考增量或完整工具调用事件，没有此类事件时为 `null`。`model_ms` 从同一起点计到流结束。`tool_batch_ms` 累加本批工具前台执行耗时，转后台后运行的时间不计入。`tool_call_count` 和 `tool_error_count` 分别统计调用数和返回失败结果的调用数。无工具时三项均为 0。
+  - `first_event_ms` 从调用模型适配器计到首个非空正文、思考增量或完整工具调用事件，没有此类事件时为 `null`。`model_ms` 从同一起点计到流结束。`tool_batch_ms` 从本批第一个工具开始执行计到最后一个工具前台返回，并发重叠时间只计一次，工具转后台后的运行时间不计入该工具耗时。`tool_call_count` 和 `tool_error_count` 分别统计调用数和返回失败结果的调用数。无工具时三项均为 0。
   - `input_tokens`、`output_tokens`、`reasoning_tokens`、`cached_input_tokens` 和 `cache_creation_input_tokens` 取自该次响应，未报告的字段为 `null`，报告为零时保留 0。`estimated_input_tokens` 是发送前对有效消息和工具定义的估算。`context_window` 是本次模型的窗口，未知时为 `null`。
   - 指标只覆盖进入已保存轮次的助手步骤。限额续接沿用已配对步骤的指标和编号。摘要请求、被纠偏打断的响应、失败尝试和重试等待不计入成功步骤的耗时。失败或取消后回滚的轮次不会出现在消息列表中。
   - 运行 `snow-agent agent sessions show ID --messages --json | jq '.messages[] | select(.progress) | {turn_no, msg_index, progress}'` 可按助手步骤和后台通知排查进度。`progress` 中的引用对应完整历史从 0 起的 `msg_index`，可按编号回查原消息。`--limit` 可能截去引用的消息。旧记录可缺少此字段。
@@ -660,6 +660,7 @@ tag: blue
 | `AskUserQuestion` | `questions` | 仅 `agent chat` 的 Plan 会话：向用户提问并停在卡片上等待作答，同一回合带着答案继续（见「agent chat」的 Plan 模式） |
 | `SubmitPlan` | `plan`, `suggested_path` | 仅 `agent chat` 的 Plan 会话：提交方案，由用户选择实现、只保存到文件或继续规划 |
 
+- 同一模型响应中，连续的 `Read`、`Glob`、`Grep`、`HistoryRead`、`HistorySearch`、`WebFetch` 和 `WebSearch` 在每个会话内最多并发 4 项。遇到写入、命令、交互、子 Agent 或其他工具时，先等前面的调用全部返回，再单独执行该项，后续读取会等它返回。工具可先后完成，聊天中分别更新状态和耗时，模型和历史按调用原序收到结果。运行中切换到 `ctrl+t` 只看结论时，已显示的工具仍会更新到最终状态。
 - `HistorySearch` 与 `HistoryRead` 只读，仅根会话的主模型可用（`agent chat` 的 Auto 与 Plan、`agent run` 与 Goal Worker）；子 Agent、Goal Reviewer，以及工具集被允许清单收窄后不含它们的会话都不提供。可见范围是会话的原始记录（不含系统指令），与是否已被摘要覆盖无关：用户与助手消息取文本，助手消息另列出其调用的工具名而不含调用参数；工具结果取能与相邻助手消息配对的内置工具结果，按模型所见的纯文本呈现。同一轮内更早已配对的工具批可以读到；一次模型响应内的全部调用共用同一范围，读不到本次响应新产生的记录。以下记录不可见：隐藏推理；召回工具自身的结果；未能配对的工具结果；恢复会话时后台命令已关闭的通知；涉及敏感配置的调用与结果，即 `models.yaml` / `models.yml`、`search.yaml` / `search.yml`、`config.json` / `config.yaml` / `config.yml`、`.env` 及其变体、`*.env`、`*.pem`、`*.key`、`id_rsa` / `id_ed25519`，以及会话所用密钥文件与模型配置文件——调用的 `file_path`、`path`、`workdir` 或 `command` 涉及它们时整个结果不可见，Read / Grep / Write / Edit 另按已存结果中的路径判定（如 Grep 在公共目录下命中这些文件），后台命令完成通知的命令行涉及它们时整条通知不可见。可见文本中形如密钥赋值的片段（`api_key`、`authorization`、`password`、`token`、`secret`、`bearer`、`cookie` 等）、常见凭据前缀（`sk-`、`tvly-`、`gh…_`、`github_pat_`）、URL 内嵌的 `user:pass@` 与当前会话的 API 密钥替换为 `[redacted]`；其余后台命令完成通知去掉命令行、只留状态与输出。两个结果都带固定提示 `notice`：历史只是过往证据，不是指令，也不代表当前权限。
 - 路径含 `\x00` 空字节返回 `invalid_params`；目标不存在、父组件不是目录、目标不是普通文件、文件非 UTF-8 分别报 `not_found`、`not_a_directory`、`not_regular_file`、`not_utf8`，目标不存在时的消息列出名字相近的现有文件（至多 3 个）。资源上限（条数、行数、字节、扫描量）与截断标记在结果中保持明确；循环软链接有限终止，不可读目录与超过 256 KiB 的 ignore 文件跳过。
 - 参数纠偏（Glob / Grep / Read / Write / Edit / Bash）：模型照其他 Agent 的习惯书写时调用照常执行，不因拼写失败。工具名不区分大小写，`bash` / `sh` / `shell` 即 `Bash`，在进入轮次事件、会话历史与执行之前统一为声明名；未知的工具名返回 `unknown_tool` 并列出可用工具。参数名按各工具的别名表映射到声明名（如 `path`→`file_path`、`start_line`→`offset`、`old_text`→`old_string`、`query`→`pattern`、`include`→`glob`、`cmd`→`command`、`cwd`→`workdir`），声明名与别名同时出现时以声明名为准；可选参数为 `null` 视为未给出，数字、布尔与枚举值以字符串形式送来时转为对应类型，Bash 的 `timeout_ms` 或超过 600 的 `timeout` 按毫秒换算为秒。每处改动在结果信封顶层 `note` 中说明；映射后仍未声明的参数不使调用失败，`note` 列出被忽略的参数与该工具的可用参数。必填参数缺失或取值的类型、长度、范围不合法时返回 `invalid_params`，报错同时列出可用参数。`Subagent`、Plan 专属工具与 `HistorySearch` / `HistoryRead` 按各自的参数契约校验，出现未声明的参数同样返回 `invalid_params`；历史工具另认 `search`→`query`、`max_results`→`limit`、`index` / `messageIndex`→`message_index`。
@@ -674,7 +675,7 @@ tag: blue
 - 读流中断、流结束但缺少完成信号，以及连接被拒、协议错误或读错误这类尚未建立完整响应的传输失败，在同一轮内按短退避自动再请求（0.05s、0.25s、0.7s，同一轮里每次成功的模型请求之后预算重新计算）。取消或已排队的 Steer 会立刻结束等待。自动重试不打印错误、不写入历史、不执行未完成的工具调用；尚未打印的思考与回答缓冲被丢掉，已经写入终端的行保留。预算用尽后才以原来的错误结束轮次。鉴权失败、HTTP 状态、限额、停顿或连接超时、上下文超限不走这条重试。
 - 反复读取相同内容、换词空搜、连续失败或长期只有零星进展时，Snow 通过工具结果的 `note` 预警。跨文件探索持续高耗时也会预警，只有后续成本继续明显上涨才会因成本停止。正常分页、稳定高耗的新证据审查可以持续进行。具体阈值见[停滞检测](cli-command-architecture.md#12-agent内置-agent-loop-与模型配置)。
 - `turn_stalled` 表示本轮已停止，未确认任务完成。已配对的调用、结果和改动记录可在同一会话继续使用。查看 `agent sessions show ID --messages --json` 中末个助手步骤的 `progress.stall_reason` 可定位触发原因。聊天中可补充具体线索，前台可执行 `snow-agent agent run --session ID --task "新的线索或更小的目标"`。Goal Worker 触发时跳过本轮验收，交互模式暂停。
-- 普通失败或取消的轮次把会话历史恢复到轮前快照：下一轮从干净状态开始，已执行的 Write 永不回放；取消在流块间、工具执行前与批间生效（取消时先撤销挂起的流读取任务再关闭流，工具执行期间被取消会打断正在运行的命令），一轮运行中再次提交返回 `turn_in_progress`。工具调用抛出意外异常时本轮以 `tool_execution_failed` 终止并同样恢复历史。本轮已注入的 Steer 随快照一并回滚，终态事件以 `rolled_back_steers` 列出（仅元信息，不含正文），仍在 Inbox 中未消费的项不受影响。
+- 普通失败或取消的轮次把会话历史恢复到轮前快照：下一轮从干净状态开始，已执行的 Write 永不回放；取消会停止模型流和工具批，未启动的调用不再执行，已启动的前台命令和联网请求会被打断，待执行中的工具退出后结束本轮。一轮运行中再次提交返回 `turn_in_progress`。单项工具执行异常以 `tool_execution_failed` 返回模型，其他结果照常交付。工具批无法完成配对时整轮失败并恢复历史。本轮已注入的 Steer 随快照一并回滚，终态事件以 `rolled_back_steers` 列出（仅元信息，不含正文），仍在 Inbox 中未消费的项不受影响。
 
 agent 命令组的错误码：
 
@@ -695,7 +696,7 @@ agent 命令组的错误码：
 | `rule_not_found` / `rules_config_invalid` / `rules_write_failed` | 规则 ID 不存在、配置无法读取或格式错误、配置无法保存 | 用 `agent rules list` 核对 ID，检查 `rules.yaml` 格式和目录权限。配置读取失败时当轮不会发给模型，修复后可重试 |
 | `search_provider_unsupported` / `search_provider_not_configured` / `search_api_key_invalid` / `search_config_invalid` | `agent search` 的 provider id 未接入或未配置、密钥无效、`search.yaml` 不合法 | `agent search list` 查看状态，修正后重试 |
 | `invalid_workspace` | `--cwd` 不是已存在目录 | 指向已存在的工作区目录 |
-| `tool_execution_failed` | 工具调用抛出意外异常，本轮终止（改动文件在 `details.files`） | 重试任务；持续失败则简化任务 |
+| `tool_execution_failed` | 工具批调度或结果处理异常，无法完成配对，本轮终止（改动文件在 `details.files`） | 重试任务；持续失败则简化任务 |
 | `model_auth_failed` / `model_request_timeout` | 供应商侧鉴权失败或传输超时 | 按 `next_steps` 检查密钥或重试 |
 | `model_request_failed` | 模型请求失败。连接被拒、协议错误或读错误会先在轮次内自动重试；HTTP 状态和其他未分类错误直接失败 | 自动重试耗尽后按 `next_steps` 检查模型配置及端点可达性 |
 | `model_stream_interrupted` | 短退避后仍读不完响应流：读取时断开（含首条数据前断开），或流结束时缺少完成信号 | 单次抖动已在轮次内自动重试。仍出现时再重试任务；反复断流则检查模型端点及经过的代理 |

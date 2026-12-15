@@ -442,14 +442,9 @@ class ActivityGroup:
     def _elapsed_ms(self) -> int:
         now = self._ended_at if self._ended_at is not None else self._clock()
         wall = max(0, int((now - self._started_at) * 1000))
-        reported = sum(
-            item.duration_ms
-            for item in self._items
-            if isinstance(item, ToolActivityItem)
-            and isinstance(item.duration_ms, int)
-            and item.duration_ms > 0
-        )
-        return max(wall, reported)
+        # Tool intervals can overlap. A single reported duration is a lower
+        # bound on the group span even when events were buffered.
+        return max(wall, max((item.duration_ms or 0 for item in self._tools()), default=0))
 
     def _spinner_frame(self) -> str:
         elapsed = max(0.0, self._clock() - self._started_at)
@@ -544,7 +539,7 @@ class ActivityGroup:
             hidden: list[ToolActivityItem] = []
         else:
             in_flight_indices = [i for i, t in enumerate(tools) if not t.finished]
-            chosen = set(in_flight_indices[-4:])
+            chosen = set(in_flight_indices[-_LIVE_VISIBLE_TOOLS:])
             for idx in range(len(tools) - 1, -1, -1):
                 if len(chosen) >= _LIVE_VISIBLE_TOOLS:
                     break

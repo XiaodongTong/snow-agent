@@ -23,6 +23,8 @@ import re
 from collections.abc import Iterator
 from pathlib import Path
 
+from .agent_tool_cancel import tool_cancelled
+
 #: Largest ignore file read; a bigger one is skipped like an unreadable one.
 MAX_IGNORE_FILE_BYTES = 256 * 1024
 
@@ -313,6 +315,8 @@ def iter_files(
     ]
     visited: set[tuple[int, int]] = set()
     while stack:
+        if tool_cancelled():
+            return
         directory, rules, parts = stack.pop()
         try:
             marker = os.stat(directory)
@@ -324,6 +328,8 @@ def iter_files(
         except OSError:
             continue
         for entry in entries:
+            if tool_cancelled():
+                return
             name = entry.name
             if name == ".git" or (not hidden and name.startswith(".")):
                 continue

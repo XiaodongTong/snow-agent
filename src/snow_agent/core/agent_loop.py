@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import aclosing
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -57,6 +58,7 @@ from .agent_subagents import (
     resolve_subagent_model,
 )
 from .agent_summary import Checkpoint
+from .agent_tool_batch import run_batch
 from .agent_tool_results import bounded_tool_result
 from .agent_tool_schemas import HISTORY_SCHEMAS
 from .agent_tools import FileChange, WorkspaceTools
@@ -83,9 +85,6 @@ from .model_transport import ModelLimitError, _aclose_quietly, context_overflow
 #: compared by identity only.
 _CANCELLED = object()
 _STEER_REQUESTED = object()
-#: Returned by :meth:`AgentSession._run_tool_interruptibly` when cancellation
-#: won while the tool was running; the result of that call is discarded.
-_CANCELLED_MID_TOOL = object()
 
 
 @dataclass
@@ -513,7 +512,6 @@ class AgentSession:
         # A fresh event per turn keeps the flag bound to the running loop
         # and drops stale cancellation requests from between turns.
         self._cancel_event = asyncio.Event()
-        self._tool_task: asyncio.Task[Any] | None = None
         turn_token = object()
         self._set_tools_turn_token(turn_token)
         if self._background is not None and initial_notifications:
@@ -805,40 +803,40 @@ class AgentSession:
                     yield TurnFinished("".join(text_parts), files(), usage=commit())
                     return
 
-                results: list[dict[str, Any]] = []
+                completed: dict[int, dict[str, Any]] = {}
+                batch_stream = run_batch(
+                    batch,
+                    execute=lambda call, view=view: self._run_tool(call, view),
+                    subagent=(lambda args: self._call_subagent(args, api_key))
+                    if self._subagents is not None else None,
+                    cancelled=self._cancel_event,
+                    interrupt=self._stop_batch,
+                )
                 try:
-                    for call in batch:
-                        if self._cancel_event.is_set():
-                            break
-                        if isinstance(call, AdapterToolCall):
-                            yield ToolCallStarted(
-                                call.name, call.call_id, arguments=call.arguments
+                    async with aclosing(batch_stream):
+                        async for event in batch_stream:
+                            if isinstance(event, ToolCallStarted):
+                                yield event
+                                continue
+                            call = batch[event.index]
+                            duration_ms = timer.record_tool(event.start, event.end)
+                            bounded = event.result
+                            if event.index == 0:
+                                bounded = self._progress.stalls.annotate(
+                                    call.name, bounded, self._limits.max_tool_result_bytes
+                                )
+                            completed[event.index] = bounded
+                            yield ToolCallFinished.from_result(
+                                call, bounded, duration_ms, event.display
                             )
-                        else:
-                            yield ToolCallStarted(
-                                call.name, call.call_id, raw_args=call.raw_args
-                            )
-                        # Race tool execution against cancellation so a stop
-                        # interrupts synchronous tools and child sessions.
-                        timer.start_tool()
-                        bounded = await self._run_tool_interruptibly(call, api_key, view)
-                        if bounded is _CANCELLED_MID_TOOL:
-                            break
-                        duration_ms = timer.end_tool()
-                        take_display = getattr(self._tools, "take_last_display", None)
-                        display = take_display() if callable(take_display) else None
-                        if not results:
-                            bounded = self._progress.stalls.annotate(
-                                call.name, bounded, self._limits.max_tool_result_bytes
-                            )
-                        yield ToolCallFinished.from_result(call, bounded, duration_ms, display)
-                        results.append(bounded)
+                    if not self._cancel_event.is_set():
+                        results = [completed[i] for i in range(len(batch))]
                 except Exception:  # noqa: BLE001 - a broken tool round must
                     # not escape the loop and corrupt the session state
                     self._interrupt_tools()
                     yield self._fail_turn(
                         "tool_execution_failed",
-                        "A tool call failed unexpectedly; the turn was"
+                        "Tool batch processing failed unexpectedly; the turn was"
                         " stopped and the conversation restored.",
                         ("Retry the task; if it persists, simplify it.",),
                         snapshot,
@@ -906,14 +904,6 @@ class AgentSession:
             self._set_tools_turn_token(None)
             if not committed:
                 self._requeue_background(turn_token)
-            # Last-resort guard for exit paths with no dedicated handler (an
-            # injected KeyboardInterrupt, a stray exception in the middle of
-            # an unwind): a tool call still in flight must not outlive the
-            # turn, so interrupt it here on the way out.
-            tool_task = self._tool_task
-            if tool_task is not None and not tool_task.done():
-                self._interrupt_tools()
-            self._tool_task = None
 
     # ---- per-request consumption ---------------------------------------------------
 
@@ -963,55 +953,30 @@ class AgentSession:
 
     # ---- tool execution --------------------------------------------------------------
 
-    async def _run_tool_interruptibly(
-        self, call: AdapterToolCall | ToolCallInvalid, api_key: str, view: HistoryView | None
-    ) -> Any:
-        """Interrupt and settle the tool before reporting a cancellation."""
-        loop = asyncio.get_running_loop()
-        if (
-            isinstance(call, AdapterToolCall)
-            and call.name == "Subagent"
-            and self._subagents is not None
-        ):
-            tool_task = loop.create_task(self._call_subagent(call.arguments, api_key))
-        else:
-            tool_task = loop.create_task(asyncio.to_thread(self._run_tool, call, view))
-        self._tool_task = tool_task
-        cancel_task = loop.create_task(self._cancel_event.wait())
-        try:
-            done, _pending = await asyncio.wait(
-                {tool_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED
-            )
-        except BaseException:
-            # The turn is unwinding while the tool may still run (cancel
-            # injected into this await, generator close, loop shutdown):
-            # interrupt the tool set and stop the cancel waiter before the
-            # exception continues, so nothing started here outlives the turn.
-            self._interrupt_tools()
-            cancel_task.cancel()
-            await asyncio.gather(cancel_task, return_exceptions=True)
-            raise
-        cancel_task.cancel()
-        await asyncio.gather(cancel_task, return_exceptions=True)
-        if tool_task in done:
-            self._tool_task = None
-            return tool_task.result()
+    def _stop_batch(self) -> None:
+        self.cancel()
         self._interrupt_tools()
-        if self._subagents is not None:
-            self._subagents.cancel()
-        await tool_task
-        self._tool_task = None
-        return _CANCELLED_MID_TOOL
 
     def _run_tool(
         self, call: AdapterToolCall | ToolCallInvalid, view: HistoryView | None
-    ) -> dict[str, Any]:
-        """Execute one collected call; invalid arguments are never executed."""
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Execute and consume display metadata on the same worker thread."""
+        display = None
         if isinstance(call, AdapterToolCall):
-            if view and call.name in HISTORY_SCHEMAS and self._tools.allows(call.name):
-                result = view.execute(call.name, call.arguments)
-            else:
-                result = self._tools.execute(call.name, call.arguments)
+            try:
+                if view and call.name in HISTORY_SCHEMAS and self._tools.allows(call.name):
+                    result = view.execute(call.name, call.arguments)
+                else:
+                    result = self._tools.execute(call.name, call.arguments)
+            except Exception:  # Never send exception text or discard sibling results.
+                result = {
+                    "ok": False,
+                    "error": {"code": "tool_execution_failed", "message": "Tool execution failed."},
+                }
+            if call.name in ("Write", "Edit"):
+                take_display = getattr(self._tools, "take_last_display", None)
+                if callable(take_display):
+                    display = take_display()
         else:
             result = {
                 "ok": False,
@@ -1021,7 +986,8 @@ class AgentSession:
                     " resend the call with a JSON object.",
                 },
             }
-        return bounded_tool_result(result, self._limits.max_tool_result_bytes, tool=call.name)
+        bounded = bounded_tool_result(result, self._limits.max_tool_result_bytes, tool=call.name)
+        return bounded, display
 
     # ---- helpers -----------------------------------------------------------------
 

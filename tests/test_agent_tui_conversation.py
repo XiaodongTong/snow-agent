@@ -1584,3 +1584,44 @@ def test_final_only_in_chat_hides_every_tool_that_reported_a_result(tmp_path: Pa
             assert "Could not complete cleanly." in text
 
     asyncio.run(scenario())
+
+
+def test_overlapping_calls_finish_out_of_order_then_cancel(tmp_path: Path) -> None:
+    first, second = make_entries(tmp_path)
+    release = asyncio.Event()
+    session = FakeTuiSession(first, [[
+        ToolCallStarted("Read", "a", {"file_path": "first.txt"}),
+        ToolCallStarted("Glob", "b", {"pattern": "*.py"}),
+        ToolCallStarted("Read", "c", {"file_path": "last.txt"}),
+        release,
+        ToolCallFinished("Glob", "b", True, result={"ok": True, "data": {"paths": ["a.py"]}}),
+        WaitCancel(),
+        TurnCancelled(()),
+    ]])
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario():
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            app._writer.visual_thinking = True
+            app.query_one("#input", TextArea).text = "inspect"
+            await pilot.press("enter")
+            await wait_until(lambda: app._chat.current_tool == "Read, Glob, Read", pilot)
+            release.set()
+            await wait_until(lambda: app._chat.current_tool == "Read, Read", pilot)
+            await pilot.press("ctrl+c")
+            await wait_until(lambda: not app.turn_running, pilot)
+            assert app._chat.current_tool is None
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            page = "\n".join(page_blocks(app))
+            calls = [
+                "⊘ Read first.txt · cancelled",
+                "✓ Glob *.py · 1 file",
+                "⊘ Read last.txt · cancelled",
+            ]
+            assert all(page.count(label) == 1 for label in calls)
+            assert page.index(calls[0]) < page.index(calls[1]) < page.index(calls[2])
+            assert "◌" not in page
+
+    asyncio.run(scenario())

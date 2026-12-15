@@ -234,7 +234,7 @@ class ChatSession:
 
     @property
     def current_tool(self) -> str | None:
-        return next(iter(self._tools_running.values()), None)
+        return ", ".join(self._tools_running.values()) or None
 
     # ---- background Bash commands ------------------------------------------------
 

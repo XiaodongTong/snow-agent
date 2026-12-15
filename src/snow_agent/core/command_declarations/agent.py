@@ -393,7 +393,7 @@ AGENT_CHAT = _leaf(
         ),
         (
             "tool_execution_failed",
-            "A workspace tool call raised unexpectedly during a chat turn;"
+            "Tool batch processing failed during a chat turn;"
             " the TUI renders the failure and re-enables input.",
         ),
     ),
@@ -701,7 +701,7 @@ AGENT_RUN = _leaf(
         ),
         (
             "tool_execution_failed",
-            "A tool call raised unexpectedly; the turn stopped with the"
+            "Tool batch processing failed; the turn stopped with the"
             " conversation restored and the changed files in details.files.",
         ),
     ),

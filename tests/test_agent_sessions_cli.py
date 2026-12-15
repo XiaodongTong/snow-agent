@@ -16,6 +16,7 @@ import shlex
 import subprocess
 import sys
 import textwrap
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -244,13 +245,19 @@ def test_request_metrics_follow_assistant_steps_across_batches_and_resume(
     monkeypatch.chdir(workspace)
     now = 0
     monkeypatch.setattr(agent_request_metrics, "monotonic_ns", lambda: now * 1_000_000)
-    delays = iter([7, 11, 31])
+
+    def advance(delay):
+        nonlocal now
+        now += delay
+
+    both_running = threading.Barrier(2, timeout=5, action=lambda: advance(18))
 
     def execute(self, name, params):
-        nonlocal now
-        delay = next(delays)
-        now += delay
-        if delay == 11:
+        if params["pattern"].startswith("parallel"):
+            both_running.wait()
+        else:
+            advance(31)
+        if params["pattern"] == "parallel-1":
             return {"ok": False, "error": {"code": "missing", "message": "private error"}}
         return {"ok": True, "data": []}
 
@@ -271,7 +278,7 @@ def test_request_metrics_follow_assistant_steps_across_batches_and_resume(
             if count:
                 parts = []
                 for i in range(count):
-                    args = {"pattern": "private pattern"}
+                    args = {"pattern": f"parallel-{i}" if count == 2 else "private pattern"}
                     yield ToolCall(str(i), "Glob", args)
                     parts.append(ToolCallPart(str(i), "Glob", args, "{}"))
                 yield AssistantDone(NeutralMessage("assistant", tuple(parts)))

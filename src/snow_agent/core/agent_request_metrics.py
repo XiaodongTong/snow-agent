@@ -24,6 +24,8 @@ class RequestTimer:
     def __init__(self) -> None:
         self._first_ms: int | None = None
         self._usage: TokenUsage | None = None
+        self._first_tool: int | None = None
+        self._last_tool = 0
         self._tool_ns = 0
         self._start = monotonic_ns()
 
@@ -39,13 +41,16 @@ class RequestTimer:
     def end_model(self) -> None:
         self._model_ms = (monotonic_ns() - self._start) // _NS_PER_MS
 
-    def start_tool(self) -> None:
-        self._tool_start = monotonic_ns()
+    @staticmethod
+    def now() -> int:
+        return monotonic_ns()
 
-    def end_tool(self) -> int:
-        elapsed = monotonic_ns() - self._tool_start
-        self._tool_ns += elapsed
-        return elapsed // _NS_PER_MS
+    def record_tool(self, start: int, end: int) -> int:
+        """Return this call's time and keep the span of the entire batch."""
+        self._first_tool = start if self._first_tool is None else min(self._first_tool, start)
+        self._last_tool = max(self._last_tool, end)
+        self._tool_ns = self._last_tool - self._first_tool
+        return (end - start) // _NS_PER_MS
 
     def metrics(
         self, request_no: int, budget: RequestBudget,
