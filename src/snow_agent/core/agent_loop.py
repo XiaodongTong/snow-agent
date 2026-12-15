@@ -534,6 +534,16 @@ class AgentSession:
 
         earlier_paths = {item.path for item in earlier_files}
 
+        def commit() -> ContextUsageSnapshot:
+            nonlocal committed
+            self._commit_background(turn_token)
+            self._orphaned_background = ()
+            self.checkpoint = compactor.current
+            self._reduce_results = compactor.reduce_results
+            self._committed_progress = self._progress
+            committed = True
+            return self._usage_tracker.finish_turn()
+
         def save_boundary() -> None:
             if save_recovery is not None and recovery is not None:
                 save_recovery(PendingRequest(
@@ -792,17 +802,7 @@ class AgentSession:
                         if bg_notifs:
                             yield BackgroundNotificationDelivered(notifications=bg_notifs)
                         continue
-                    self._commit_background(turn_token)
-                    self._orphaned_background = ()
-                    self.checkpoint = compactor.current
-                    self._reduce_results = compactor.reduce_results
-                    self._committed_progress = self._progress
-                    committed = True
-                    yield TurnFinished(
-                        "".join(text_parts),
-                        files(),
-                        usage=self._usage_tracker.finish_turn(),
-                    )
+                    yield TurnFinished("".join(text_parts), files(), usage=commit())
                     return
 
                 results: list[dict[str, Any]] = []
@@ -827,19 +827,11 @@ class AgentSession:
                         duration_ms = timer.end_tool()
                         take_display = getattr(self._tools, "take_last_display", None)
                         display = take_display() if callable(take_display) else None
-                        ok = bool(bounded.get("ok"))
-                        error_code = None
-                        if not ok:
-                            error = bounded.get("error")
-                            error_code = (
-                                str(error.get("code"))
-                                if isinstance(error, dict)
-                                else "unknown"
+                        if not results:
+                            bounded = self._progress.stalls.annotate(
+                                call.name, bounded, self._limits.max_tool_result_bytes
                             )
-                        yield ToolCallFinished(
-                            call.name, call.call_id, ok, error_code,
-                            result=bounded, duration_ms=duration_ms, display=display,
-                        )
+                        yield ToolCallFinished.from_result(call, bounded, duration_ms, display)
                         results.append(bounded)
                 except Exception:  # noqa: BLE001 - a broken tool round must
                     # not escape the loop and corrupt the session state
@@ -869,18 +861,26 @@ class AgentSession:
                 )
                 paired = neutral_tool_results(batch, results)
                 index = len(self._history) - self._primer_count - 1
-                self._history[-1] = replace(
-                    self._history[-1], request_metrics=metrics,
-                    progress=self._progress.step(index, self._history[-1], paired),
-                )
+                assistant = replace(self._history[-1], request_metrics=metrics)
+                step = self._progress.step(index, assistant, paired)
+                self._history[-1] = replace(assistant, progress=step)
                 self._history.extend(paired)
-                # Only a fully paired batch admits steers and background completions.
+                await self._progress.stalls.wait_for_result(
+                    self._background, self._inbox, self._cancel_event
+                )
                 steers = self._drain_steers_at_safe_boundary(injected_steers)
                 if steers:
                     yield SteerInjected(items=steers)
                 bg_notifs = self._drain_background_at_safe_boundary(turn_token)
                 if bg_notifs:
                     yield BackgroundNotificationDelivered(notifications=bg_notifs)
+                reason = self._progress.stalls.stop
+                if reason and not (self._cancel_event.is_set() or self._inbox.has_steers):
+                    step = replace(step, stall_reason=reason)
+                    self._history[self._primer_count + index] = replace(assistant, progress=step)
+                    self._progress.snapshot = replace(self.progress_snapshot, stall_reason=reason)
+                    yield TurnFailed.stalled(reason, step.batch, files(), commit())
+                    return
                 save_boundary()
         except SnowError:
             self._restore_history(snapshot)
@@ -892,6 +892,8 @@ class AgentSession:
                 snapshot, before_files, injected_steers, turn_token
             )
         except GeneratorExit:
+            if committed:
+                raise
             self._interrupt_tools()
             self._restore_history(snapshot)
             self._usage_tracker.rollback_turn()

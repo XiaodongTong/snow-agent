@@ -4,6 +4,16 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, fields
 
+STALL_REASONS = {
+    "repeated_failure": "repeated tool failures without progress",
+    "tool_failures": "consecutive failing batches without progress",
+    "empty_search": "consecutive empty searches without progress",
+    "no_progress": "consecutive batches without new evidence, changes or checks",
+    "sparse_progress": "progress in at most a quarter of recent tool batches",
+    "costly_exploration": "sustained high token use across many evidence sources",
+    "rising_exploration_cost": "exploration token use rose another 50% or more after warning",
+}
+
 
 @dataclass(frozen=True)
 class ProgressSnapshot:
@@ -30,6 +40,7 @@ class ProgressSnapshot:
     closed_tools: tuple[int, ...] = ()
     checks_due: tuple[int, ...] = ()
     current_passes: tuple[int, ...] = ()
+    stall_reason: str | None = None
 
     @property
     def advance_refs(self) -> set[int]:
@@ -73,7 +84,10 @@ class ProgressSnapshot:
         values = {}
         for field in fields(cls):
             value = data.get(field.name)
-            if field.default == ():
+            if field.name == "stall_reason":
+                if isinstance(value, str) and value in STALL_REASONS:
+                    values[field.name] = value
+            elif field.default == ():
                 if not isinstance(value, list) or any(type(i) is not int or i < 0 for i in value):
                     return None
                 values[field.name] = tuple(value)

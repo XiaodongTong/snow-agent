@@ -670,3 +670,34 @@ def test_goal_reviewer_model_not_found(
     )
     assert code == 1
     assert payload["error"]["code"] == "model_not_found"
+
+
+@pytest.mark.parametrize("goal", [False, True])
+def test_stall_saves_pairs_for_new_input_without_acceptance(
+    models_yaml, workspace, adapter_scripts, capsys, goal
+):
+    made = adapter_scripts(
+        lambda e: StepAdapter(e, [
+            ("write", "draft", "partial"),
+            ("call", "Read", {"file_path": "missing"}),
+        ]),
+        lambda e: StepAdapter(e, [("say", "continued")]),
+    )
+    args = ["--config", str(models_yaml), "--cwd", str(workspace), "--json"]
+    task = ["--goal", "draft", "--check", "touch verified"] if goal else ["--task", "draft"]
+    code, payload = json_out(capsys, "agent", "run", *task, *args)
+    assert code == 1 and payload["error"]["code"] == "turn_stalled"
+    details = payload["error"]["details"]
+    assert details["stall_reason"] == "repeated_failure"
+    assert details["files"] == [{"path": "draft", "change": "created"}]
+    assert not (workspace / "verified").exists() and len(made) == 1
+    if goal:
+        assert details["goal"]["status"] == "failed"
+        assert details["goal"]["rounds_completed"] == 0
+    sid = details["session_id"]
+    code, saved = json_out(capsys, "agent", "sessions", "show", sid, "--messages", "--json")
+    assert code == 0 and saved["messages"][-1]["role"] == "tool"
+    assert saved["messages"][-2]["progress"]["stall_reason"] == "repeated_failure"
+    code, reply = json_out(capsys, "agent", "run", "--session", sid, "--task", "new", *args)
+    assert code == 0 and reply["reply"] == "continued" and reply["session_id"] == sid
+    assert len(made) == 2 and made[1].request_no == 1
