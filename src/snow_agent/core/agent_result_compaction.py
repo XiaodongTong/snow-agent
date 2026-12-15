@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from bisect import bisect_right
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 
@@ -30,6 +31,14 @@ _ERROR = re.compile(
 class Excerpt:
     details: str
     body: str
+
+
+@dataclass(frozen=True)
+class EarlyCandidates:
+    """Only older evidence that can be replaced without sampling its body."""
+
+    stop: int
+    protected: frozenset[int]
 
 
 def _clip(text: str, size: int) -> str:
@@ -220,9 +229,11 @@ def compact_results(
     policy: EvidencePolicy,
     recall: bool,
     cancelled: Callable[[], bool],
+    *,
+    early: EarlyCandidates | None = None,
 ) -> dict[int, NeutralMessage]:
     """Return sparse replacements keyed by original message number."""
-    if not cuts:
+    if not cuts or (early is not None and not recall):
         return {}
     newest_step = next(
         (
@@ -249,7 +260,7 @@ def compact_results(
 
     result: dict[int, NeutralMessage] = {}
     representatives: dict[bytes, int] = {}
-    freshness = Freshness(cancelled)
+    freshness = Freshness(cancelled, include_checks=early is None)
     for index, call, part in reversed(paired):
         if cancelled():
             return {}
@@ -273,6 +284,18 @@ def compact_results(
             stale = freshness.inspect(Observation(index, part.name, args, data))
             if part.name in {"Edit", "Write"}:
                 continue  # These results are evidence, never replacement candidates.
+            if early is not None and part.name == "Bash" and stale is None:
+                continue
+            # Parallel readers in one batch are paired in call order, which
+            # cannot prove which of two different snapshots was newer.
+            if (
+                early
+                and stale
+                and part.name in _REPEATED
+                and stale.representative is not None
+                and bisect_right(cuts, index) == bisect_right(cuts, stale.representative)
+            ):
+                continue
             tokens = estimate_text_tokens(original)
             web = _web_duplicate(args, data) if part.name == "WebSearch" else None
             if web is not None:
@@ -281,7 +304,10 @@ def compact_results(
                 excerpt = _excerpt(part.name, data) if tokens >= 200 or stale else None
                 fingerprint = (
                     _fingerprint(part.name, args, envelope)
-                    if recall and part.name in _REPEATED and excerpt is not None and not stale
+                    if recall
+                    and excerpt is not None
+                    and not stale
+                    and (part.name in _REPEATED or (early is not None and part.name == "WebFetch"))
                     else None
                 )
         except (TypeError, ValueError, RecursionError, OverflowError, re.error):
@@ -290,6 +316,12 @@ def compact_results(
         if fingerprint is not None and representative is None:
             representatives[fingerprint] = index
         if index >= newest_step:
+            continue
+        if early is not None and (
+            index >= early.stop
+            or index in early.protected
+            or (stale is None and representative is None)
+        ):
             continue
         notes = [_details(part.name, data, excerpt)]
         if data.get("truncated"):
@@ -316,7 +348,7 @@ def compact_results(
             f"[Snow compacted {part.name} result, msg:{index}]\n" + "\n".join(notes)
         )
         if tokens - estimate_text_tokens(text) >= MIN_RESULT_SAVING:
-            result[index] = NeutralMessage("tool", (replace(part, request_text=text),))
+            result[index] = replace(messages[index], parts=(replace(part, request_text=text),))
             if representative is not None:
                 result.pop(representative, None)  # Keep the referenced record whole.
     return {} if cancelled() else result

@@ -2,27 +2,34 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from copy import deepcopy
 from dataclasses import replace
 
 import pytest
 
+from snow_agent.core import agent_compaction
 from snow_agent.core.agent_capability_tools import AgentTools
 from snow_agent.core.agent_context import cut_points, prepare_request
-from snow_agent.core.agent_events import CompactionProgress, TurnFinished
+from snow_agent.core.agent_events import CompactionProgress, TurnCancelled, TurnFailed, TurnFinished
 from snow_agent.core.agent_evidence import EvidencePolicy
 from snow_agent.core.agent_history import HistoryView
 from snow_agent.core.agent_loop import AgentSession
 from snow_agent.core.agent_result_compaction import compact_results
 from snow_agent.core.agent_session_codec import serialize_message
+from snow_agent.core.agent_session_store import SessionStore
 from snow_agent.core.agent_tools import WorkspaceTools
-from snow_agent.core.model_messages import ToolCall, neutral_user_message
-from test_agent_compaction import Script, answer, statuses
+from snow_agent.core.model_limits import LimitSignal
+from snow_agent.core.model_messages import ThinkingPart, ToolCall, neutral_user_message
+from snow_agent.core.model_transport import ModelLimitError
+from test_agent_compaction import SID, Script, answer, collect, controller, statuses
 from test_agent_context import ENTRY, USER, _run
+from test_agent_history import Script as ToolScript
 from test_agent_history import batch, result
 
 LONG = "chronological evidence text " * 157
+LARGE = replace(ENTRY, context_window=1_000_000)
 
 
 class History:
@@ -439,3 +446,190 @@ def test_work_request_savings_and_recall_of_older_evidence(tmp_path, monkeypatch
         f"freshness: {reduction.before} -> {reduction.after}; "
         f"{reduction.reduced_results} results; {len(model.summaries)} summaries"
     )
+
+
+def test_large_window_only_replaces_proven_old_evidence_and_recalls_it(tmp_path):
+    h = History()
+    old = h.read("report", "OLD_PROOF " + LONG)
+    h.messages[1] = replace(
+        h.messages[1], parts=(ThinkingPart("private", "signature"), *h.messages[1].parts)
+    )
+    h.write("report", "replacement")
+    snapshot = h.bash("git diff", "OLD_DIFF " + LONG)
+    latest = h.bash("git diff", "CURRENT_DIFF " + LONG)
+    h.bash("pytest", "original failure " + LONG, exit_code=1)
+    h.bash("pytest", "still failing " + LONG, exit_code=1)
+    h.bash("ruff check", "verification " + LONG)
+    h.bash("ruff check", "verification rerun")
+    h.bash("cat report", "independent " + LONG)
+    h.read("distinct", LONG)
+    h.read("distinct", LONG, start=2)
+    cited = h.read("cited", LONG)
+    h.read("cited", LONG)
+    hit = h.web("search", [LONG])
+    representative = h.web("search", [LONG])
+    h.read("latest", LONG)
+    h.read("latest", LONG)
+    original = h.finish()
+    task = f"Keep [msg:{cited}] and check the original report"
+    session = AgentSession(LARGE, AgentTools(tmp_path), initial_history=original, primer="fresh")
+    model = ToolScript(
+        [
+            ToolCall("find", "HistorySearch", {"query": "OLD_PROOF"}),
+            ToolCall("get", "HistoryRead", {"message_index": old}),
+        ],
+        "done",
+    )
+    session._adapter = model
+    events = _run(session, task)
+    assert isinstance(events[-1], TurnFinished) and statuses(events) == ["reduced"]
+    assert len(model.requests) == 2 and not model.folds
+    first = model.requests[0][0]
+    assert first[-1]["content"] == task
+    assert first[0] == neutral_user_message("fresh")
+    for index, message in enumerate(original):
+        sent = first[index + 1]
+        if index in {old, snapshot, hit}:
+            assert f"HistoryRead(message_index={index})" in sent["content"]
+            assert serialize_message(sent) == serialize_message(message)
+        else:
+            assert sent is message
+    assert f"[msg:{latest}]" in first[snapshot + 1]["content"]
+    assert f"[msg:{representative}]" in first[hit + 1]["content"]
+    second = model.requests[1][0]
+    assert second[: len(first)] == first
+    assert json.loads(second[-2]["content"])["data"]["hits"][0]["message_index"] == old
+    assert "OLD_PROOF" in json.loads(second[-1]["content"])["data"]["text"]
+    assert session.conversation_history[: len(original)] == original
+
+
+@pytest.mark.parametrize("kind", ["small", "unique", "ambiguous", "no_recall", "unknown"])
+def test_early_reduction_declines_low_value_or_unsafe_history(tmp_path, kind):
+    h = History()
+    text = LONG[:1200] if kind == "small" else LONG
+    h.read("one", text)
+    h.read("two" if kind == "unique" else "one", text)
+    h.read("three", LONG)
+    h.read("four", LONG)
+    if kind == "ambiguous":
+        h.messages.append(batch(ToolCall("orphan", "Read", {})))
+    entry = replace(LARGE, context_window=None) if kind == "unknown" else LARGE
+    session = AgentSession(
+        entry, AgentTools(tmp_path), initial_history=h.finish(), depth=int(kind == "no_recall")
+    )
+    session._adapter = Script()
+    assert not statuses(_run(session, "next"))
+    assert session.adapter.requests[0][0] == (*h.finish(), neutral_user_message("next"))
+    assert not session.adapter.summaries
+
+
+def test_live_early_selection_cadence_steer_and_rollback(tmp_path, monkeypatch):
+    for name in ("a", "b", "c", "d", "e"):
+        (tmp_path / name).write_text(name + LONG)
+    calls = [[ToolCall(name, "Read", {"file_path": name})] for name in "aaabcde"]
+    scans = []
+
+    def record(*args, **kwargs):
+        scans.append(kwargs["early"])
+        return compact_results(*args, **kwargs)
+
+    monkeypatch.setattr(agent_compaction, "compact_results", record)
+    session = AgentSession(LARGE, AgentTools(tmp_path))
+    session._adapter = ToolScript(*calls, "done")
+    assert statuses(_run(session, "inspect")) == ["reduced"]
+    assert len(scans) == 1 and scans[0].stop == 3
+    requests = [messages for messages, _ in session.adapter.requests]
+    assert all("Snow compacted" not in str(messages) for messages in requests[:5])
+    assert "Duplicate page" in requests[5][2]["content"]
+    assert requests[5][4].parts[0].request_text is None  # Still in the last four batches.
+    assert all(messages[:11] == requests[5] for messages in requests[6:])
+    assert session.conversation_history[3].progress.repeat_sources == (2,)
+    assert session.usage_snapshot.summary_requests == 0
+
+    original = session.conversation_history
+    session._adapter = Script()
+
+    async def cancel():
+        async for event in session.run_turn("continue", "key"):
+            if isinstance(event, CompactionProgress):
+                session.cancel()
+        return event
+
+    assert isinstance(asyncio.run(cancel()), TurnCancelled)
+    assert not session.adapter.requests and session.conversation_history == original
+
+    async def steer():
+        async for event in session.run_turn("continue", "key"):
+            if isinstance(event, CompactionProgress):
+                session.inbox.enqueue("compare [msg:2]", "steer")
+        return event
+
+    assert isinstance(asyncio.run(steer()), TurnFinished)
+    sent = session.adapter.requests[0][0]
+    assert sent[-1]["content"] == "compare [msg:2]" and sent[2] == original[2]
+    assert "Duplicate page" in sent[4]["content"]
+
+
+def test_early_reduction_rebuilt_from_pending_originals(tmp_path, monkeypatch):
+    store = SessionStore(tmp_path / "db")
+    (tmp_path / "a").write_text("old " + LONG)
+    (tmp_path / "b").write_text("unique " + LONG)
+    session = AgentSession(LARGE, AgentTools(tmp_path))
+    read = [ToolCall("a", "Read", {"file_path": "a"})]
+    other = [ToolCall("b", "Read", {"file_path": "b"})]
+    session._adapter = ToolScript(
+        read, read, read, read, other, ModelLimitError(LimitSignal("budget"), LARGE, 429)
+    )
+    persistence = controller(tmp_path, store, LARGE)
+    try:
+        events = asyncio.run(collect(persistence.run_turn(session, "original", "key")))
+        assert isinstance(events[-1], TurnFailed) and statuses(events) == ["reduced"]
+        loaded = store.load_session(SID)
+        assert not session.conversation_history and loaded.checkpoint is None
+        pending = loaded.pending.messages
+        assert pending[2].parts[0].request_text is None and LONG in pending[2]["content"]
+    finally:
+        persistence.close()
+
+    tools = AgentTools(tmp_path)
+    monkeypatch.setattr(tools, "execute", lambda *_: pytest.fail("unexpected tool replay"))
+    resumed = AgentSession(LARGE, tools)
+    resumed._adapter = Script()
+    persistence = controller(tmp_path, store, LARGE, loaded)
+    try:
+        events = asyncio.run(collect(persistence.run_turn(resumed, "original", "key", resume=True)))
+        assert isinstance(events[-1], TurnFinished) and statuses(events) == ["reduced"]
+        assert resumed.adapter.requests[0][0] == session.adapter.requests[-1][0]
+        assert resumed.conversation_history[:-1] == pending and not resumed.adapter.summaries
+        persistence.commit_finished_turn(resumed, user_text="original", reply="done")
+        assert store.load_session(SID).messages[:-1] == pending
+    finally:
+        persistence.close()
+
+
+def test_parallel_snapshots_and_progress_do_not_prove_supersession(tmp_path):
+    h = History()
+    old = h.read("report", "initial " + LONG)
+    latest = h.read("report", "changed " + LONG)
+    # Put both reads in the same batch. Their completion order is unknown.
+    call = replace(h.messages[latest - 1].parts[0], call_id="parallel")
+    h.messages[1] = replace(h.messages[1], parts=(*h.messages[1].parts, call))
+    h.messages[3:] = [
+        replace(
+            h.messages[latest], parts=(replace(h.messages[latest].parts[0], call_id="parallel"),)
+        )
+    ]
+    h.read("a", LONG)
+    h.read("b", LONG)
+    session = AgentSession(LARGE, AgentTools(tmp_path), initial_history=h.finish())
+    session._adapter = Script()
+    assert not statuses(_run(session, "continue"))
+    assert session.adapter.requests[0][0][old] == h.messages[old]
+
+    (tmp_path / "file").write_text(LONG)
+    read = [ToolCall("r", "Read", {"file_path": "file"})]
+    session = AgentSession(LARGE, AgentTools(tmp_path))
+    session._adapter = ToolScript(*([read] * 5), "done")
+    assert not statuses(_run(session, "inspect"))
+    assert session.conversation_history[-1].progress.last_advance == 2
+    assert session.adapter.requests[-1][0][2] == session.conversation_history[2]

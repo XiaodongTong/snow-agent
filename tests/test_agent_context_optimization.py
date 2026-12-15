@@ -74,6 +74,7 @@ def read_page(path="notes.txt", start=1, text=None):
     return batch(call), envelope(call, page(path, start, text))
 
 
+@pytest.mark.parametrize("window", [7000, 1_000_000])
 @pytest.mark.parametrize(
     "adapter,protocol",
     [
@@ -82,13 +83,18 @@ def read_page(path="notes.txt", start=1, text=None):
         (AnthropicModelAdapter, "messages"),
     ],
 )
-def test_fixed_work_request_savings_and_actual_wire(tmp_path, monkeypatch, adapter, protocol):
+def test_fixed_work_request_savings_and_actual_wire(
+    tmp_path, monkeypatch, adapter, protocol, window
+):
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     requests = []
+    sizes = []
+    early = window == 1_000_000
 
     class Handler(_QuietHandler):
         def do_POST(self):
-            requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            sizes.append(int(self.headers["Content-Length"]))
+            requests.append(json.loads(self.rfile.read(sizes[-1])))
             self.reply(200, "text/event-stream", response_bytes(protocol, "done"))
 
     latest = ToolCall("reused", "Read", {"file_path": "latest.txt"})
@@ -104,7 +110,7 @@ def test_fixed_work_request_savings_and_actual_wire(tmp_path, monkeypatch, adapt
         entry = replace(
             ENTRY,
             base_url=url + "/v1",
-            context_window=7000,
+            context_window=window,
             protocol="anthropic" if protocol == "messages" else "openai",
         )
         session = AgentSession(entry, AgentTools(tmp_path), initial_history=original)
@@ -115,6 +121,10 @@ def test_fixed_work_request_savings_and_actual_wire(tmp_path, monkeypatch, adapt
             primer_count=0,
             context_window=entry.context_window,
         )
+        if early:
+            # Send the same unmodified request directly to the loopback SDK endpoint.
+            asyncio.run(collect(session.adapter.stream(raw.messages, raw.tools, "key")))
+            assert requests.pop() and raw.budget.input_tokens < window // 100
         first = _run(session, "next steer")
         assert statuses(first) == ["reduced"]
         reduction = next(e for e in first if isinstance(e, CompactionProgress))
@@ -124,12 +134,15 @@ def test_fixed_work_request_savings_and_actual_wire(tmp_path, monkeypatch, adapt
         assert isinstance(first[-1], TurnFinished)
         assert isinstance(_run(session, "another")[-1], TurnFinished)
     assert len(requests) == 2 and session.usage_snapshot.summary_requests == 0
+    if early:
+        assert sizes[0] - sizes[1] > 12_000
+        print(f"{protocol} large window: {sizes[0]} -> {sizes[1]} bytes")
     for step, request in enumerate(requests):
         wire = json.dumps(request, ensure_ascii=False)
-        assert wire.count("Snow compacted Read result") == 3 + step
+        assert wire.count("Snow compacted Read result") == (3 if early else 3 + step)
         assert wire.count("Same result as [msg:8]") == 3
         assert "row-data-" * 520 in wire and "RECENT_RAW" in wire
-        assert ("RECENT_RAW" * 350 in wire) == (step == 0)
+        assert ("RECENT_RAW" * 350 in wire) == (early or step == 0)
         assert "Intentional failure" in wire and "next steer" in wire
         if protocol == "chat":
             calls = [c["id"] for m in request["messages"] for c in m.get("tool_calls", [])]
