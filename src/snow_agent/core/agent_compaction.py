@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import AsyncIterator, Callable, Sequence
 
 from .agent_context import (
@@ -14,12 +15,69 @@ from .agent_context import (
 )
 from .agent_events import CompactionProgress, UsageUpdated
 from .agent_evidence import EvidencePolicy
-from .agent_result_compaction import compact_results
+from .agent_result_compaction import EarlyCandidates, compact_results
 from .agent_summary import Checkpoint, SummaryReport, is_instruction, summarize
+from .agent_summary_drift import sources
 from .agent_usage import SessionUsageTracker, estimate_text_tokens
-from .model_messages import NeutralMessage
+from .model_messages import NeutralMessage, TextPart, ToolCallPart, ToolResultPart
 
 MIN_SAVING = 64
+EARLY_MIN_SAVING = 512
+
+
+class _EarlyScan:
+    """Track the append-only tail of one turn. Progress can veto, never prove, a cut."""
+
+    def __init__(self, covered: int):
+        self.cursor = self.scope = covered
+        self.recent = deque([covered] * 4, maxlen=4)
+        self.first_batch = covered
+        self.batches = self.next_scan = 0
+        self.protected: set[int] = set()
+        self.advance = None
+
+    def observe(self, messages: Sequence[NeutralMessage]) -> None:
+        for i in range(self.cursor, len(messages)):
+            message = messages[i]
+            if is_instruction(message):
+                self.scope = i
+                self.advance = None
+            if step := message.progress:
+                self.protected.update(
+                    step.failures,
+                    step.changes,
+                    step.checks_passed,
+                    step.checks_failed,
+                    step.checks_due,
+                    step.current_passes,
+                    step.pending_tools,
+                )
+                self.advance = step.last_advance
+            if message.role == "tool":
+                continue
+            if any(isinstance(p, ToolCallPart) for p in message.parts):
+                if not self.batches:
+                    self.first_batch = i
+                self.recent.append(i)
+                self.batches += 1
+            for part in message.parts:
+                if isinstance(part, TextPart):
+                    self.protected.update(sources(part.text))
+        self.cursor = len(messages)
+
+    def candidates(self) -> EarlyCandidates | None:
+        if self.batches < self.next_scan or self.batches < 3:
+            return None
+        # Keep two whole batches across scopes, four within the latest input.
+        stop = min(self.recent[-2], max(self.scope, self.recent[0]))
+        if stop <= self.first_batch:
+            return None
+        # Amortize reverse evidence comparisons and changes to a cached prefix.
+        self.next_scan = self.batches + min(24, max(6, self.batches // 8))
+        keep = self.protected.copy()
+        if self.advance is not None:
+            keep.add(self.advance)
+        return EarlyCandidates(stop, frozenset(keep))
 
 
 def _boundary(
@@ -75,6 +133,19 @@ class Compactor:
         self.reduce_results = reduce_results
         self._replacements: dict[int, NeutralMessage] = {}
         self._attempted: set[tuple[int, int]] = set()
+        self._early = _EarlyScan(checkpoint.end if checkpoint else 0)
+        self._tool_sizes: dict[ToolResultPart, int] = {}
+
+    def _count_message(self, message: NeutralMessage) -> int:
+        # Original result parts contain only immutable strings. Avoid parsing
+        # and rendering the entire result history again for each budget.
+        if message.role == "tool" and len(message.parts) == 1:
+            part = message.parts[0]
+            if isinstance(part, ToolResultPart) and part.request_text is None:
+                if part not in self._tool_sizes:
+                    self._tool_sizes[part] = message_tokens(message)
+                return self._tool_sizes[part]
+        return message_tokens(message)
 
     def policy(self, key: str) -> EvidencePolicy:
         return EvidencePolicy(key, self.private_names)
@@ -82,6 +153,11 @@ class Compactor:
     def prepare(self, history, primer_count, tools, checkpoint=None, *, replacements=None):
         summary = checkpoint or self.current
         window = self.tracker.context_window
+        if not self.reduce_results and window and replacements is None:
+            # A steer may cite a result after the local pass, before dispatch.
+            self._early.observe(history[primer_count:])
+            for index in self._early.protected.intersection(self._replacements):
+                del self._replacements[index]
         return prepare_request(
             history,
             tools,
@@ -91,6 +167,7 @@ class Compactor:
             covered=summary.end if summary else 0,
             prefix=summary.prefix(history[primer_count:], tools) if summary else (),
             replacements=self._replacements if replacements is None else replacements,
+            count_message=self._count_message,
         )
 
     async def process(
@@ -108,13 +185,27 @@ class Compactor:
         manual: bool = False,
         save: Callable[[Checkpoint], None] | None = None,
     ) -> AsyncIterator[CompactionProgress | UsageUpdated]:
-        raw = self.prepare(history, primer_count, tools, replacements={})
+        # Reuse the adopted local view between scans. Pressure-mode excerpts
+        # are recomputed against the full unsummarized tail as before.
+        raw = self.prepare(
+            history, primer_count, tools, replacements={} if self.reduce_results else None
+        )
         self.request = raw
         trigger = raw.budget.input_budget
         before = raw.budget.input_tokens
         over = trigger is not None and max(before, self.tracker.context_tokens or 0) >= trigger
+        recall = any(t.get("name") == "HistoryRead" for t in raw.tools)
+        covered = self.current.end if self.current else 0
+        early = None
         if not (manual or overflow_size is not None or over or self.reduce_results):
-            return
+            if trigger is None or not recall or not raw.cut_points:
+                return
+            early = self._early.candidates()
+            if early is None:
+                return
+        elif not self.reduce_results and self._replacements:
+            raw = self.prepare(history, primer_count, tools, replacements={})
+            before = raw.budget.input_tokens
         try:
             policy = self.policy(key() if callable(key) else key)
         except Exception:
@@ -123,11 +214,12 @@ class Compactor:
         replacements = await asyncio.to_thread(
             compact_results,
             history[primer_count:],
-            self.current.end if self.current else 0,
+            covered,
             raw.cut_points,
             policy,
-            any(t["name"] == "HistoryRead" for t in raw.tools),
+            recall,
             cancel.is_set,
+            early=early,
         )
         if cancel.is_set():
             yield CompactionProgress("cancelled", before, before)
@@ -137,9 +229,14 @@ class Compactor:
             if replacements
             else raw
         )
+        if early is not None:
+            # Charge the candidate against the view we would actually send.
+            # Never enable pressure excerpts or enter the summary path here.
+            if before - reduced.budget.input_tokens < max(EARLY_MIN_SAVING, before // 100):
+                return
         if before - reduced.budget.input_tokens >= MIN_SAVING:
             self.request = reduced
-            self.reduce_results = True
+            self.reduce_results = early is None
             if replacements != self._replacements:
                 yield CompactionProgress(
                     "reduced",
@@ -151,6 +248,8 @@ class Compactor:
             self._replacements = replacements
         else:
             self._replacements = {}
+        if early is not None:
+            return
         before = self.request.budget.input_tokens
         if not manual and (
             (overflow_size is not None and overflow_size - before >= MIN_SAVING)

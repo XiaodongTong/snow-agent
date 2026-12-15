@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
@@ -175,6 +175,7 @@ def prepare_request(
     covered: int = 0,
     prefix: Sequence[NeutralMessage] = (),
     replacements: Mapping[int, NeutralMessage] | None = None,
+    count_message: Callable[[NeutralMessage], int] = message_tokens,
 ) -> PreparedRequest:
     """Estimate this full request, including its primer and current tool set."""
     conversation = history[primer_count:]
@@ -188,7 +189,7 @@ def prepare_request(
         tools=schemas,
         primer_count=primer_count,
         budget=RequestBudget(
-            sum(message_tokens(message) for message in messages),
+            sum(count_message(message) for message in messages),
             sum(_json_tokens(tool) for tool in schemas),
             context_window,
             reserved_tokens,

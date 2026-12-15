@@ -400,8 +400,9 @@ def _keep_glob_paths(paths: tuple[str, ...]) -> str:
 class Freshness:
     """Reverse scan. Keys preserve scope, and references always point forward."""
 
-    def __init__(self, cancelled: Callable[[], bool]) -> None:
+    def __init__(self, cancelled: Callable[[], bool], *, include_checks: bool = True) -> None:
         self.cancelled = cancelled
+        self.include_checks = include_checks
         self.reads: dict[tuple, tuple[int, ReadPage, bool]] = {}
         self.listings: dict[str, tuple[Observation, tuple, bool]] = {}
         self.bash: dict[str, Observation] = {}
@@ -676,6 +677,8 @@ class Freshness:
                     FileChange(item.index, "observed following a move", confirmation=witness),
                 )
         kind, code = bash_kind(argv), _exit_code(item.data)
+        if not self.include_checks and kind == "test or check run":
+            return None
         if kind is None or code not in ({0} if kind == "workspace snapshot" else {0, 1}):
             return None
         key = _bash_key(item, argv)
