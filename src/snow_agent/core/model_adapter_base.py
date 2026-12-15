@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 
@@ -11,9 +13,14 @@ from .agent_tool_text import request_tool_text, tool_result_failed
 from .model_messages import (
     AssistantDone,
     NeutralMessage,
+    NeutralPart,
+    OpaqueReasoningPart,
+    RedactedThinkingPart,
     StreamDone,
     TextDelta,
+    TextPart,
     ThinkingDelta,
+    ThinkingPart,
     ToolCall,
     ToolCallInvalid,
     ToolResultPart,
@@ -32,9 +39,25 @@ class ModelAdapter:
     :meth:`encode_history` and :meth:`decode_message`.
     """
 
+    wire_api: str
+
     def __init__(self, entry: ModelEntry, session_id: str | None = None) -> None:
         self._entry = entry
         self._session_id = session_id
+        # Local model aliases can be rebound. Bind to the actual route, without
+        # persisting URLs (which may contain credentials) or key material.
+        route = (self.wire_api, entry.provider, entry.base_url.rstrip("/"), entry.model)
+        self._reasoning_source = hashlib.sha256(json.dumps(route).encode()).hexdigest()
+
+    def _assistant_message(self, parts: Sequence[NeutralPart]) -> NeutralMessage:
+        reasoning = (ThinkingPart, RedactedThinkingPart, OpaqueReasoningPart)
+        has_state = any(
+            isinstance(p, reasoning) or (isinstance(p, TextPart) and p.phase) for p in parts
+        )
+        return NeutralMessage(
+            "assistant", tuple(parts),
+            reasoning_source=self._reasoning_source if has_state else None,
+        )
 
     @property
     def entry(self) -> ModelEntry:

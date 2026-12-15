@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any
 
 from .agent_models import ThinkingChoice
@@ -33,11 +35,13 @@ from .model_transport import (
     _aclose_quietly,
     _context_rejected,
     _field,
+    _is_opencode_gateway,
     _map_provider_error,
     _openai_sdk_client,
     _resolve_headers,
     _stream_ended,
 )
+from .provider_catalog import cached_endpoint_model
 
 
 class OpenAIModelAdapter(ModelAdapter):
@@ -46,15 +50,31 @@ class OpenAIModelAdapter(ModelAdapter):
     The SDK client posts to ``<base_url>/chat/completions`` with the
     configured model id. Neutral history is encoded to OpenAI chat messages
     on each request: user text becomes ``role="user"``, assistant text and
-    tool calls become ``role="assistant"`` (reasoning/thinking parts stay in
-    neutral history as opaque context and are omitted from OpenAI wire
-    messages), and tool results become ``role="tool"`` messages with
+    tool calls become ``role="assistant"``, and tool results become
+    ``role="tool"`` messages with
     ``tool_call_id``. Thinking intensities translate via
     :func:`translate_thinking_params`.
     """
 
+    wire_api = "chat_completions"
+
+    @cached_property
+    def _replays_reasoning_content(self) -> bool:
+        entry = self._entry
+        model = cached_endpoint_model(entry.provider, entry.base_url, entry.model)
+        if model is not None and model.interleaved_field is not None:
+            # Never let the catalog choose arbitrary assistant message keys.
+            return model.interleaved_field == "reasoning_content"
+        # Known DeepSeek routes also work before setup has cached a catalog.
+        if not re.fullmatch(r"deepseek-(?:v4(?:[.]\d+)?-[\w.-]+|flash|reasoner)", entry.model):
+            return False
+        return (
+            entry.base_url.rstrip("/") in {"https://api.deepseek.com", "https://api.deepseek.com/v1"}
+            or _is_opencode_gateway(entry.base_url)
+        )
+
     def encode_history(
-        self, history: Sequence[NeutralMessage | Mapping[str, Any]]
+        self, history: Sequence[NeutralMessage | Mapping[str, Any]], *, with_tools: bool = True
     ) -> list[dict[str, Any]]:
         neutral: list[NeutralMessage] = []
         for item in history:
@@ -82,6 +102,17 @@ class OpenAIModelAdapter(ModelAdapter):
                 }
                 if calls:
                     wire["tool_calls"] = calls
+                if (
+                    with_tools
+                    and msg.reasoning_source == self._reasoning_source
+                    and self._replays_reasoning_content
+                ):
+                    reasoning = "".join(
+                        p.thinking for p in msg.parts
+                        if isinstance(p, ThinkingPart) and p.signature is None
+                    )
+                    if reasoning:
+                        wire["reasoning_content"] = reasoning
                 out.append(wire)
             elif msg.role == "tool":
                 for p in msg.parts:
@@ -108,7 +139,7 @@ class OpenAIModelAdapter(ModelAdapter):
         tool_schemas = _openai_tools(tools)
         request_kwargs: dict[str, Any] = {
             "model": self._entry.model,
-            "messages": self.encode_history(history),
+            "messages": self.encode_history(history, with_tools=bool(tool_schemas)),
             "stream": True,
             "stream_options": {"include_usage": True},
         }
@@ -124,7 +155,7 @@ class OpenAIModelAdapter(ModelAdapter):
         extra_headers = _resolve_headers(self._entry, api_key, self._session_id)
         if extra_headers:
             request_kwargs["extra_headers"] = extra_headers
-        wire_api = "chat_completions"
+        wire_api = self.wire_api
         log_event(
             "agent_model_request", protocol="openai",
             provider=self._entry.provider, wire_api=wire_api,
@@ -201,7 +232,7 @@ class OpenAIModelAdapter(ModelAdapter):
                     raw_args=call.raw_args,
                 )
             )
-        yield AssistantDone(NeutralMessage(role="assistant", parts=tuple(neutral_parts)))
+        yield AssistantDone(self._assistant_message(neutral_parts))
         for event in parsed_events:
             yield event
         yield StreamDone(usage=captured_usage)

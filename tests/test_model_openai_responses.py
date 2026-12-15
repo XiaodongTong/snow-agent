@@ -20,8 +20,11 @@ import httpx2
 import pytest
 
 from snow_agent.core import model_openai_responses
+from snow_agent.core.agent_evidence import EvidencePolicy
 from snow_agent.core.agent_loop import AgentSession, TurnFinished
 from snow_agent.core.agent_models import ModelEntry, ThinkingChoice
+from snow_agent.core.agent_recovery import PendingRequest, Recovery, decode_pending, encode_pending
+from snow_agent.core.agent_session_codec import message_to_public_dict
 from snow_agent.core.agent_tools import WorkspaceTools
 from snow_agent.core.errors import SnowError
 from snow_agent.core.model_adapter import (
@@ -384,6 +387,81 @@ def test_stream_parses_text_summary_calls_and_usage(monkeypatch: pytest.MonkeyPa
         {"id": "call_b", "type": "function", "function": {"name": "Read", "arguments": "broken"}},
     ]
     assert message.parts[0] == ThinkingPart(thinking="thinking", signature=None)
+
+
+@pytest.mark.parametrize("source", ["done", "completed", "both"])
+def test_stateless_reasoning_order_and_pending_restore(monkeypatch, source):
+    fake = FakeHttp().install(monkeypatch)
+    first = {"type": "reasoning", "id": "rs_a", "encrypted_content": "private-a", "summary": []}
+    second = dict(first, id="rs_b", encrypted_content="private-b", status="completed")
+    call_a = _call("a", "Glob", "{}")["item"]
+    call_b = _call("b", "Read", "{}")["item"]
+    message = {
+        "type": "message", "role": "assistant", "phase": "commentary",
+        "content": [{"type": "output_text", "text": "Checking"}],
+    }
+    output = [first, message, call_a, second, call_b]
+    frames = [
+        {"type": "response.output_item.added", "output_index": 0,
+         "item": dict(first, encrypted_content="partial")},
+        _summary("display"), dict(_text("Checking"), output_index=1),
+    ]
+    if source != "completed":
+        frames.extend(
+            {"type": "response.output_item.done", "output_index": i, "item": output[i]}
+            for i in (0, 1, 2, 4, 3)
+        )
+    end = _completed()
+    if source != "done":
+        end["response"]["output"] = output
+    fake.responses.extend([_sse([*frames, end]), _sse([_text("done"), _completed()])])
+    adapter = build_adapter(OPENAI_ENTRY)
+    events = _stream(adapter)
+    assistant = next(event.message for event in events if isinstance(event, AssistantDone))
+    assert [e.text for e in events if isinstance(e, ThinkingDelta)] == ["display"]
+    calls = [e for e in events if isinstance(e, ToolCall)]
+    assert [call.call_id for call in calls] == ["a", "b"]
+    results = adapter.tool_results_message(calls, [{"ok": True}, {"ok": True}])
+    history = (adapter.user_message("hi"), assistant, *results)
+    pending = PendingRequest(Recovery("minute"), history, (), "hi", "auto")
+    restored = decode_pending(encode_pending(pending)).messages
+    assert restored == history
+    _stream(build_adapter(OPENAI_ENTRY), history=restored)
+    assert _body(fake)["include"] == ["reasoning.encrypted_content"]
+    wire = _body(fake, 1)["input"]
+    assert wire[1:6] == [
+        first, {"role": "assistant", "content": "Checking", "phase": "commentary"},
+        call_a, second, call_b,
+    ]
+    assert [m["call_id"] for m in wire[6:]] == ["a", "b"]
+    assert "display" not in json.dumps(wire)
+    assert "private" not in str(EvidencePolicy().project(restored, 1))
+    public = message_to_public_dict(assistant)
+    assert [p["type"] for p in public["parts"]] == ["thinking", "text", "tool_call", "tool_call"]
+    assert public["parts"][0]["thinking"] == "display"
+    assert public["parts"][1] == {"type": "text", "text": "Checking"}
+    assert "private" not in json.dumps(public)
+    assert "reasoning_source" not in public
+    for other in (replace(OPENAI_ENTRY, model="other"), CHAT_ENTRY):
+        switched = build_adapter(other).encode_history(restored)
+        assert "private" not in json.dumps(switched)
+        assert "display" not in json.dumps(switched)
+        assert "Checking" in json.dumps(switched)
+
+
+def test_summary_and_unusable_reasoning_are_not_replayed(monkeypatch):
+    fake = FakeHttp().install(monkeypatch)
+    item = {"type": "reasoning", "id": "rs_a", "summary": [{"type": "summary_text", "text": "s"}]}
+    fake.responses.append(_sse([
+        _summary("display"),
+        {"type": "response.output_item.done", "item": item},
+        {"type": "response.output_item.done",
+         "item": dict(item, encrypted_content="partial", status="incomplete")},
+        _text("answer"), _completed(),
+    ]))
+    adapter = build_adapter(OPENAI_ENTRY)
+    assistant = next(e.message for e in _stream(adapter) if isinstance(e, AssistantDone))
+    assert adapter.encode_history([assistant]) == [{"role": "assistant", "content": "answer"}]
 
 
 def test_stream_without_completed_event_is_interrupted(monkeypatch: pytest.MonkeyPatch) -> None:

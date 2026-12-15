@@ -96,6 +96,7 @@ class TextPart:
 
     text: str
     type: str = "text"
+    phase: str | None = None
 
 
 @dataclass(frozen=True)
@@ -169,6 +170,8 @@ class NeutralMessage(Mapping[str, Any]):
 
     role: str
     parts: tuple[NeutralPart, ...]
+    # Private wire provenance. Missing on older rows and untrusted imported messages.
+    reasoning_source: str | None = None
 
     def _as_dict(self) -> dict[str, Any]:
         if self.role in ("system", "user"):
