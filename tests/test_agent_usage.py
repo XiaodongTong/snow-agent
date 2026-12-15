@@ -683,6 +683,7 @@ def test_loop_rollback_restores_context_but_keeps_spend(
     assert usage.context_tokens is None
     assert usage.context_source == "unknown"
     assert session.usage_snapshot == usage
+    assert session.conversation_history == ()
 
 
 def test_loop_usage_updated_per_sub_request_and_context_grows(
@@ -756,6 +757,21 @@ def test_loop_cancel_rolls_back_context(tmp_path, monkeypatch) -> None:
     assert cancelled.usage is not None
     assert cancelled.usage.context_source == "unknown"  # pre-turn state restored
     assert cancelled.usage.session_requests >= 0
+    assert session.conversation_history == ()
+
+
+def test_missing_stream_events_do_not_reuse_prior_usage(tmp_path, monkeypatch):
+    session, _ = _make_session(tmp_path, monkeypatch, [
+        [TextDelta("first"), AssistantDone({"content": "first", "role": "assistant"}),
+         StreamDone(TokenUsage(input_tokens=55, provider_reported=True))],
+        [AssistantDone({"content": "second", "role": "assistant"})],
+    ], context_window=10000)
+    for _ in range(2):
+        events, _session = _collect(session)
+        assert isinstance(events[-1], TurnFinished)
+    step = session.conversation_history[-1].request_metrics
+    assert step.request_no == 1 and step.context_window == 10000
+    assert step.first_event_ms is None and step.input_tokens is None
 
 
 def test_loop_switch_model_recomputes_window(tmp_path, monkeypatch) -> None:

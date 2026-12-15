@@ -30,6 +30,7 @@ from snow_agent.core.agent_session_codec import (
     derive_turn_preview,
     deserialize_message,
     deserialize_thinking,
+    message_to_public_dict,
     new_session_id,
     serialize_message,
     serialize_thinking,
@@ -138,6 +139,29 @@ def test_message_round_trip_is_lossless_for_every_part() -> None:
         doc = json.loads(raw)
         assert doc["v"] == PAYLOAD_VERSION
         assert deserialize_message(raw) == msg
+        assert "request_metrics" not in message_to_public_dict(deserialize_message(raw))
+
+
+def test_optional_metrics_accept_only_numbers_and_leave_checkpoint_digest_stable():
+    from snow_agent.core.agent_summary import Checkpoint
+
+    original = NeutralMessage("assistant", (TextPart("answer"),))
+    row = json.loads(serialize_message(original))
+    row["request_metrics"] = {
+        "request_no": 1, "model_ms": 42, "tool_batch_ms": 0, "tool_call_count": 0,
+        "tool_error_count": 0, "estimated_input_tokens": 120, "unknown": "private",
+    }
+    loaded = deserialize_message(json.dumps(row))
+    assert loaded.request_metrics.first_event_ms is None
+    assert "private" not in serialize_message(loaded)
+    assert "unknown" not in message_to_public_dict(loaded)["request_metrics"]
+    checkpoint = Checkpoint(1, "summary")
+    assert checkpoint.digest("sid", [loaded]) == checkpoint.digest("sid", [original])
+    for bad in ("private", True, -1, {}):
+        row["request_metrics"]["input_tokens"] = bad
+        recovered = deserialize_message(json.dumps(row))
+        assert recovered.request_metrics is None
+        assert recovered.parts == original.parts
 
 
 def test_round_trip_without_signature_and_empty_parts_keeps_identity() -> None:

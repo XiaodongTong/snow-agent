@@ -590,7 +590,11 @@ snow-agent agent sessions delete s-9a1b2c3d4e5f6071
 ```
 
 - `list` 文本模式逐条展示 `session_id`、本地时间、轮次数、模型、`[active]` 占用标记与标题，末尾在还有下一页时打印完整 `next:` 命令；空列表打印 `No agent sessions found.` 与下一步提示。`--json` 输出 `{schema_version, ok, sessions:[{session_id, cwd, model_id, thinking, title, summary, turn_count, message_count, created_at, updated_at, active}], pagination:{limit, has_more, next_cursor}}`；`--limit` 取 1..100，游标损坏或与 `--cwd` 过滤不一致报 `invalid_option_value`。纯离线只读：会话库不存在时返回空列表且不创建任何文件。
-- `show` 输出会话元数据与逐轮预览（用户输入、回复、工具调用数、改动文件、时间）；`--messages` 额外返回完整消息列表 `{msg_index, turn_no, role, parts, created_at}`（`parts` 为协议中立部件 JSON）；`--limit` 限制返回的最近轮次/消息条数（1..500）。
+- `show` 输出会话元数据与逐轮预览（用户输入、回复、工具调用数、改动文件、时间）。`--messages --json` 额外返回完整消息列表，每条包含 `msg_index`、`turn_no`、`role`、`parts` 和落库时间 `created_at`。`--limit` 限制返回的最近轮次或消息条数（1..500）。
+  - 排查长任务可运行 `snow-agent agent sessions show ID --messages --json | jq '.messages[] | select(.request_metrics) | {turn_no, msg_index, request_metrics}'`，只查看助手步骤的指标。同一轮的 `request_metrics.request_no` 从 1 递增，工具调用和紧随其后的工具结果归于该步骤。旧消息可缺少指标。
+  - `first_event_ms` 从调用模型适配器计到首个非空正文、思考增量或完整工具调用事件，没有此类事件时为 `null`。`model_ms` 从同一起点计到流结束。`tool_batch_ms` 累加本批工具前台执行耗时，转后台后运行的时间不计入。`tool_call_count` 和 `tool_error_count` 分别统计调用数和返回失败结果的调用数。无工具时三项均为 0。
+  - `input_tokens`、`output_tokens`、`reasoning_tokens`、`cached_input_tokens` 和 `cache_creation_input_tokens` 取自该次响应，未报告的字段为 `null`，报告为零时保留 0。`estimated_input_tokens` 是发送前对有效消息和工具定义的估算。`context_window` 是本次模型的窗口，未知时为 `null`。
+  - 指标只覆盖进入已保存轮次的助手步骤。限额续接沿用已配对步骤的指标和编号。摘要请求、被纠偏打断的响应、失败尝试和重试等待不计入成功步骤的耗时。失败或取消后回滚的轮次不会出现在消息列表中。
 - `delete` 校验存在性后先取独占锁再单事务删除（级联清除轮次与消息），占用中报 `session_in_use`；文本输出 `Deleted agent session '<id>'.`，`--json` 输出 `{schema_version, ok, deleted, session_id}`。
 - 会话专属错误码：`session_not_found`（ID 不存在或格式非法；`--continue` 在该工作区无历史）、`session_in_use`（另一进程持有该会话，details 带占用方 pid 与 mode）、`session_cwd_mismatch`（`--session` 配了不一致的 `--cwd`）、`session_corrupt`（存储记录或消息 JSON 损坏）、`session_store_version_too_new`（会话库由更高版本 snow-agent 写入）、`session_persist_failed`（轮次提交时的 I/O 失败）。所有文案与恢复建议只称 `session` 并指向 `agent sessions ...`、`agent chat`、`agent run`，绝不与委派 task 混称。
 

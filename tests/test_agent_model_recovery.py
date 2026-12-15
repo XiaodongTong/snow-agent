@@ -166,6 +166,8 @@ def test_chat_reopens_at_the_same_deadline_and_reuses_the_completed_tool(tmp_pat
         sid = rows[0].session_id
         pending = store.load_session(sid).pending
         assert pending is not None and pending.recovery.retry_at is not None
+        step, = [m.request_metrics for m in pending.messages if m.role == "assistant"]
+        assert step.request_no == 1 and step.tool_call_count == 1
         _press(chat, "/exit", "\r", gap=0.15)
         assert chat.wait_exit() == 0
         assert len(endpoint.chat_requests) == 2
@@ -184,6 +186,8 @@ def test_chat_reopens_at_the_same_deadline_and_reuses_the_completed_tool(tmp_pat
         assert chat.wait_exit() == 0
         saved = store.load_session(sid)
         assert saved.pending is None and saved.turn_count == 1
+        first, last = [m.request_metrics for m in saved.messages if m.role == "assistant"]
+        assert first == step and last.request_no == 2
     finally:
         chat.close()
         endpoint.stop()

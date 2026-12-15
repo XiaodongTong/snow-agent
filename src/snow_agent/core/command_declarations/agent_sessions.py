@@ -76,8 +76,11 @@ AGENT_SESSIONS_SHOW = _leaf(
         " changed files and timestamps per turn. --messages additionally"
         " returns the full protocol-neutral message list (every text,"
         " thinking, tool call and tool result part) for programmatic"
-        " consumption; --limit bounds how many of the most recent turns or"
-        " messages are returned. This inspects the built-in agent's own"
+        " consumption. In JSON, assistant messages can include request_metrics"
+        " with the step number within the turn, first event and model latency,"
+        " tool batch timing and counts, estimated input and reported token"
+        " counts (null when unknown). --limit bounds the most recent turns or"
+        " messages returned. This inspects the built-in agent's own"
         " conversation history - delegated-task details live in"
         " 'task show'."
     ),
@@ -104,10 +107,14 @@ AGENT_SESSIONS_SHOW = _leaf(
         "stdout: session metadata and one block per turn (text mode); --json:"
         " {schema_version, ok, session:{session_id, cwd, model_id, thinking,"
         " title, summary, turn_count, message_count, created_at, updated_at,"
-        " active, turns:[{turn_no, model_id, thinking, user_preview,"
-        " reply_preview, tool_call_count, files, created_at}]}}, plus"
+        " active}, turns:[{turn_no, model_id, thinking, user_preview,"
+        " reply_preview, tool_call_count, files, created_at}]}, plus"
         " messages:[{msg_index, turn_no, role, parts, created_at}] with"
-        " --messages."
+        " --messages. Optional messages[].request_metrics on assistant steps:"
+        " {request_no, first_event_ms, model_ms, tool_batch_ms, tool_call_count,"
+        " tool_error_count, estimated_input_tokens, context_window, input_tokens,"
+        " output_tokens, reasoning_tokens, cached_input_tokens,"
+        " cache_creation_input_tokens}."
     ),
     errors=(
         ("session_not_found", "No session with this id exists."),

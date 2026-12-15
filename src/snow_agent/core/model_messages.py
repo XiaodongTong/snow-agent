@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .agent_tool_results import result_json
@@ -28,6 +28,23 @@ class TokenUsage:
     cache_creation_input_tokens: int | None = None
     reasoning_tokens: int | None = None
     provider_reported: bool = False
+
+
+@dataclass(frozen=True)
+class RequestMetrics:
+    request_no: int
+    model_ms: int
+    tool_batch_ms: int
+    tool_call_count: int
+    tool_error_count: int
+    estimated_input_tokens: int
+    first_event_ms: int | None = None
+    context_window: int | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    cache_creation_input_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -172,6 +189,8 @@ class NeutralMessage(Mapping[str, Any]):
     parts: tuple[NeutralPart, ...]
     # Private wire provenance. Missing on older rows and untrusted imported messages.
     reasoning_source: str | None = None
+    # Local diagnostics never participate in the wire mapping or message equality.
+    request_metrics: RequestMetrics | None = field(default=None, compare=False, repr=False)
 
     def _as_dict(self) -> dict[str, Any]:
         if self.role in ("system", "user"):

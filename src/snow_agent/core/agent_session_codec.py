@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
+from dataclasses import asdict, fields
 from typing import Any
 
 from .agent_models import ThinkingChoice
@@ -26,6 +27,7 @@ from .model_messages import (
     NeutralPart,
     OpaqueReasoningPart,
     RedactedThinkingPart,
+    RequestMetrics,
     TextPart,
     ThinkingPart,
     ToolCallPart,
@@ -205,7 +207,22 @@ def deserialize_part(doc: Any) -> NeutralPart:
     raise _corrupt(f"Unknown message part type: {ptype!r}.")
 
 
-def serialize_message(msg: NeutralMessage) -> str:
+def _request_metrics(data: object) -> RequestMetrics | None:
+    """Accept only known numeric fields. Bad diagnostics must not block recovery."""
+    if not isinstance(data, dict):
+        return None
+    values = {}
+    for field in fields(RequestMetrics):
+        value = data.get(field.name)
+        if value is None and field.default is None:
+            continue
+        if type(value) is not int or value < 0:
+            return None
+        values[field.name] = value
+    return RequestMetrics(**values)
+
+
+def serialize_message(msg: NeutralMessage, *, include_metrics: bool = True) -> str:
     """One neutral message as compact JSON carrying ``PAYLOAD_VERSION``."""
     if not isinstance(msg, NeutralMessage):
         raise _corrupt("Only NeutralMessage values can be persisted.")
@@ -218,6 +235,8 @@ def serialize_message(msg: NeutralMessage) -> str:
     }
     if msg.reasoning_source is not None:
         doc["reasoning_source"] = msg.reasoning_source
+    if include_metrics and msg.role == "assistant" and msg.request_metrics is not None:
+        doc["request_metrics"] = asdict(msg.request_metrics)
     return json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -265,7 +284,10 @@ def deserialize_message(raw: str, *, payload_version: int = PAYLOAD_VERSION) -> 
         raise _corrupt("Stored message parts must be a JSON array.")
     parts = tuple(deserialize_part(part) for part in parts_field)
     return NeutralMessage(
-        role=role, parts=parts, reasoning_source=_optional_str(doc, "reasoning_source", "message")
+        role=role, parts=parts, reasoning_source=_optional_str(doc, "reasoning_source", "message"),
+        request_metrics=(
+            _request_metrics(doc.get("request_metrics")) if role == "assistant" else None
+        ),
     )
 
 
@@ -280,7 +302,10 @@ def message_to_public_dict(msg: NeutralMessage) -> dict[str, Any]:
         data = serialize_part(part)
         data.pop("phase", None)
         parts.append(data)
-    return {"role": msg.role, "parts": parts}
+    result = {"role": msg.role, "parts": parts}
+    if msg.role == "assistant" and msg.request_metrics is not None:
+        result["request_metrics"] = asdict(msg.request_metrics)
+    return result
 
 
 # ---- ThinkingChoice -------------------------------------------------------------

@@ -833,6 +833,8 @@ def test_transport_retry_keeps_a_fresh_budget_after_a_finished_request(tmp_path,
     assert isinstance(events[-1], TurnFinished)
     assert events[-1].reply == "done"
     assert len(fake.requests) == 4
+    assert [m.request_metrics.request_no for m in session.conversation_history
+            if m.role == "assistant"] == [1, 2]
 
 
 def test_non_transient_request_failure_is_not_retried(tmp_path, monkeypatch):
@@ -3125,6 +3127,8 @@ def test_steer_replaces_streaming_reply_without_running_proposed_tools(tmp_path,
     assert [type(event) for event in events] == [TextDelta, SteerInjected, TextDelta, TurnFinished]
     assert events[1].texts == ("pivot",)
     assert [message["content"] for message in fake.requests[1]["history"]] == ["task", "pivot"]
+    step = session.conversation_history[-1].request_metrics
+    assert step.request_no == 1 and step.tool_call_count == 0
 
 
 def test_steer_injected_after_tool_free_response(tmp_path, monkeypatch):

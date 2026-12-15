@@ -1048,12 +1048,11 @@ class SessionStore:
                 {
                     "msg_index": int(item["msg_index"]),
                     "turn_no": int(item["turn_no"]),
-                    "role": item["role"],
-                    "parts": message_to_public_dict(
+                    **message_to_public_dict(
                         deserialize_message(
                             item["payload_json"], payload_version=int(item["payload_version"])
                         )
-                    )["parts"],
+                    ),
                     "created_at": item["created_at"],
                 }
                 for item in reversed(message_rows)

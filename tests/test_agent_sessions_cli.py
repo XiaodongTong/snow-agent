@@ -227,6 +227,109 @@ def test_run_creates_session_and_round_trips_through_the_sessions_commands(
         os.chdir(monkey_cwd)
 
 
+def test_request_metrics_follow_assistant_steps_across_batches_and_resume(
+    models_yaml, workspace, monkeypatch, capsys
+):
+    from snow_agent.core import agent_request_metrics
+    from snow_agent.core.agent_tools import WorkspaceTools
+    from snow_agent.core.model_messages import (
+        NeutralMessage,
+        ThinkingDelta,
+        TokenUsage,
+        ToolCall,
+        ToolCallPart,
+    )
+
+    monkeypatch.chdir(workspace)
+    now = 0
+    monkeypatch.setattr(agent_request_metrics, "monotonic_ns", lambda: now * 1_000_000)
+    delays = iter([7, 11, 31])
+
+    def execute(self, name, params):
+        nonlocal now
+        delay = next(delays)
+        now += delay
+        if delay == 11:
+            return {"ok": False, "error": {"code": "missing", "message": "private error"}}
+        return {"ok": True, "data": []}
+
+    monkeypatch.setattr(WorkspaceTools, "execute", execute)
+    steps = iter([2, 1, 0, 0])
+
+    class TimedAdapter(RecordingAdapter):
+        async def stream(self, history, tools, api_key, *, thinking=None):
+            nonlocal now
+            assert all("request_metrics" not in dict(message) for message in history)
+            count = next(steps)
+            now += 2
+            yield AdapterTextDelta("")
+            if count == 2:
+                now += 3
+                yield ThinkingDelta("private thought")
+            now += 13
+            if count:
+                parts = []
+                for i in range(count):
+                    args = {"pattern": "private pattern"}
+                    yield ToolCall(str(i), "Glob", args)
+                    parts.append(ToolCallPart(str(i), "Glob", args, "{}"))
+                yield AssistantDone(NeutralMessage("assistant", tuple(parts)))
+            else:
+                yield AdapterTextDelta("answer")
+                yield AssistantDone({"role": "assistant", "content": "answer"})
+            now += 17
+            if count == 2:
+                yield StreamDone(TokenUsage(
+                    input_tokens=100, output_tokens=20, reasoning_tokens=6,
+                    cached_input_tokens=0, cache_creation_input_tokens=10, provider_reported=True,
+                ))
+            elif count == 1:
+                yield StreamDone()
+            else:
+                yield StreamDone(TokenUsage(output_tokens=3, provider_reported=True))
+
+    monkeypatch.setattr(agent_loop, "build_adapter", TimedAdapter)
+    run = ("agent", "run", "--config", str(models_yaml), "--task", "private task", "--json")
+    code, result = json_out(capsys, *run)
+    assert code == 0, result
+    sid = result["session_id"]
+    show = ("agent", "sessions", "show", sid, "--messages", "--json")
+    code, saved = json_out(capsys, *show)
+    assert code == 0
+    messages = saved["messages"]
+    assert [m["role"] for m in messages] == [
+        "user", "assistant", "tool", "tool", "assistant", "tool", "assistant",
+    ]
+    assert all(("request_metrics" in m) == (m["role"] == "assistant") for m in messages)
+    first, second, final = [m["request_metrics"] for m in messages if m["role"] == "assistant"]
+    assert first["estimated_input_tokens"] > 0
+    assert first == {
+        "request_no": 1, "first_event_ms": 5, "model_ms": 35,
+        "tool_batch_ms": 18, "tool_call_count": 2, "tool_error_count": 1,
+        "input_tokens": 100, "output_tokens": 20, "reasoning_tokens": 6,
+        "cached_input_tokens": 0, "cache_creation_input_tokens": 10,
+        "estimated_input_tokens": first["estimated_input_tokens"], "context_window": None,
+    }
+    assert second["request_no"] == 2
+    assert (second["first_event_ms"], second["model_ms"]) == (15, 32)
+    assert second["tool_batch_ms"] == 31
+    assert second["tool_call_count"] == 1 and second["tool_error_count"] == 0
+    assert all(second[name] is None for name in (
+        "input_tokens", "output_tokens", "cached_input_tokens",
+        "cache_creation_input_tokens", "reasoning_tokens",
+    ))
+    assert final["request_no"] == 3 and final["first_event_ms"] == 15
+    assert final["tool_call_count"] == final["tool_batch_ms"] == 0
+    assert final["input_tokens"] is None and final["output_tokens"] == 3
+    code, resumed = json_out(capsys, *run, "--session", sid)
+    assert code == 0, resumed
+    code, saved = json_out(capsys, *show)
+    assert saved["messages"][:-2] == messages
+    code, limited = json_out(capsys, *show, "--limit", "1")
+    last, = limited["messages"]
+    assert last["turn_no"] == 2 and last["request_metrics"]["request_no"] == 1
+
+
 def test_run_turn_failure_writes_no_session(
     models_yaml: Path, workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
