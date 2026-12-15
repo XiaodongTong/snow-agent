@@ -412,7 +412,11 @@ class InlineResizeCoordinator:
             driver.flush()
             app._previous_cursor_position = Offset(0, 0)
             app._previous_inline_height = None
-            self._last_frame = None
+            # Keep the frame until a later paint replaces it. A drag often
+            # supersedes this commit after the erase and before the paint.
+            # Dropping the frame made the next erase a single row; the
+            # repaint then started on the input row and each line feed
+            # scrolled another copy of the page into the scrollback.
             self._last_rendered = None
             self._last_height = height
             self.pending = False
@@ -431,6 +435,12 @@ class InlineResizeCoordinator:
                 if tail._defer_overflow:
                     tail._defer_overflow = False
                     tail.publish_deferred_overflow()
+            # A paint replaces the frame. Anything else — a superseded layout,
+            # a skipped repaint — must leave the geometry in place. The next
+            # erase would otherwise cover one row and the repaint would scroll
+            # the page into the scrollback.
+            if self._last_frame is None:
+                self._last_frame = frame
         except asyncio.CancelledError:
             return
         finally:
