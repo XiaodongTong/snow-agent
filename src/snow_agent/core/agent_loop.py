@@ -16,7 +16,6 @@ deliveries join history only at fully paired step boundaries.
 from __future__ import annotations
 
 import asyncio
-import inspect
 import time
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, replace
@@ -52,6 +51,7 @@ from .agent_inbox import InboxItem, SessionInbox
 from .agent_models import ModelEntry, ThinkingChoice, read_api_key
 from .agent_plan import AUTO, MODES, PLAN, mode_of
 from .agent_recovery import PendingRequest, SaveRecovery, schedule_retry, wait_for_retry
+from .agent_request_metrics import RequestTimer
 from .agent_session_codec import new_session_id
 from .agent_subagent_roles import SubagentRoles, plan_roles
 from .agent_subagents import (
@@ -83,7 +83,7 @@ from .model_adapter import (
 from .model_adapter import TextDelta as AdapterTextDelta
 from .model_adapter import ThinkingDelta as AdapterThinkingDelta
 from .model_adapter import ToolCall as AdapterToolCall
-from .model_transport import ModelLimitError, context_overflow
+from .model_transport import ModelLimitError, _aclose_quietly, context_overflow
 
 #: Module-level sentinel returned instead of an adapter event on cancel;
 #: compared by identity only.
@@ -100,19 +100,6 @@ class LoopLimits:
 
     #: Max serialized bytes of one tool result envelope; paged tools except.
     max_tool_result_bytes: int = 64 * 1024
-
-
-async def _aclose_quietly(iterator: Any) -> None:
-    """Close an underlying async iterator without raising."""
-    close = getattr(iterator, "aclose", None)
-    if close is None:
-        return
-    try:
-        result = close()
-        if inspect.isawaitable(result):
-            await result
-    except Exception:  # noqa: BLE001 - teardown must not mask the real outcome
-        pass
 
 
 class AgentSession:
@@ -574,6 +561,7 @@ class AgentSession:
                 self._history.append(neutral_user_message(user_text))
             else:
                 self._history.extend(pending.messages)
+            request_no = sum(m.role == "assistant" for m in pending.messages) if pending else 0
             retry_at = recovery.retry_at if recovery is not None else None
             report_retry = False
             transport = TransportRetries()
@@ -636,6 +624,7 @@ class AgentSession:
                         )
                         return
                     retried, overflow_size = True, None
+                timer = RequestTimer()
                 stream = self._adapter.stream(
                     request.messages, request.tools, api_key, thinking=self._thinking
                 )
@@ -664,6 +653,7 @@ class AgentSession:
                                 break
                             steer_task = loop.create_task(self._inbox.wait_for_steer())
                             continue
+                        timer.observe(event)
                         if isinstance(event, AdapterTextDelta):
                             visible |= bool(event.text)
                             text_parts.append(event.text)
@@ -678,13 +668,11 @@ class AgentSession:
                         elif isinstance(event, AssistantDone):
                             assistant_message = event.message
                         elif isinstance(event, StreamDone):
-                            # The request really happened: its reported usage
-                            # joins the session totals even if the turn later
-                            # fails or cancels (billing already occurred).
+                            # Billed usage survives a later turn rollback.
                             self._usage_tracker.record_request(event.usage)
                             continue
                 except StopAsyncIteration:
-                    pass  # stream complete; AssistantDone carries the message
+                    timer.end_model()
                 except SnowError as err:
                     failure = err
                 except Exception:  # noqa: BLE001 - last-resort stream guard
@@ -764,7 +752,12 @@ class AgentSession:
                         deferred=(), waiting=True,
                     )
                 retried = False
+                request_no += 1
                 response = normalize_neutral_message(assistant_message)
+                if not batch:
+                    response[-1] = replace(
+                        response[-1], request_metrics=timer.metrics(request_no, request.budget)
+                    )
                 view = None
                 if self._depth == 0 and isinstance(self._tools, AgentTools) and any(
                     c.name in HISTORY_SCHEMAS and self._tools.allows(c.name) for c in batch
@@ -774,18 +767,14 @@ class AgentSession:
                         self._cancel_event.is_set,
                     )
                 self._history.extend(response)
-                # The assistant message is part of the context now: report
-                # the occupancy (provider-derived or estimated) for this
-                # sub-request before the loop continues.
+                # Include this response in the context estimate.
                 self._usage_tracker.update_context(
                     (*request.messages, *response),
                     estimate=request.budget.input_tokens + sum(map(message_tokens, response)),
                 )
                 yield UsageUpdated(self._usage_tracker.snapshot())
                 if not batch:
-                    # Safe step boundary 2 (tool-free response): before the
-                    # turn would finish, pending steers and background
-                    # completions are injected and the loop continues.
+                    # A steer or background completion can extend a tool-free step.
                     if self._cancel_event.is_set():
                         yield await self._cancel_turn(
                             snapshot, before_files, injected_steers, turn_token
@@ -827,11 +816,11 @@ class AgentSession:
                             )
                         # Race tool execution against cancellation so a stop
                         # interrupts synchronous tools and child sessions.
-                        started_at = time.monotonic()
+                        timer.start_tool()
                         bounded = await self._run_tool_interruptibly(call, api_key, view)
                         if bounded is _CANCELLED_MID_TOOL:
                             break
-                        duration_ms = int((time.monotonic() - started_at) * 1000)
+                        duration_ms = timer.end_tool()
                         take_display = getattr(self._tools, "take_last_display", None)
                         display = take_display() if callable(take_display) else None
                         ok = bool(bounded.get("ok"))
@@ -844,13 +833,8 @@ class AgentSession:
                                 else "unknown"
                             )
                         yield ToolCallFinished(
-                            call.name,
-                            call.call_id,
-                            ok,
-                            error_code,
-                            result=bounded,
-                            duration_ms=duration_ms,
-                            display=display,
+                            call.name, call.call_id, ok, error_code,
+                            result=bounded, duration_ms=duration_ms, display=display,
                         )
                         results.append(bounded)
                 except Exception:  # noqa: BLE001 - a broken tool round must
@@ -875,12 +859,13 @@ class AgentSession:
                         snapshot, before_files, injected_steers, turn_token
                     )
                     return
-                self._history.extend(
-                    neutral_tool_results(batch, results)
+                metrics = timer.metrics(
+                    request_no, request.budget, calls=len(results),
+                    errors=sum(not result.get("ok") for result in results),
                 )
-                # Safe step boundary 1 (tool batch fully paired): pending
-                # steers and background completions join the history before
-                # the next model request.
+                self._history[-1] = replace(self._history[-1], request_metrics=metrics)
+                self._history.extend(neutral_tool_results(batch, results))
+                # Only a fully paired batch admits steers and background completions.
                 steers = self._drain_steers_at_safe_boundary(injected_steers)
                 if steers:
                     yield SteerInjected(items=steers)

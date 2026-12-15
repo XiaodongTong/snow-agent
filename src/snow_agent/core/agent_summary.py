@@ -116,7 +116,7 @@ class Checkpoint:
     def digest(self, session_id: str, messages: Sequence[NeutralMessage]) -> str:
         digest = hashlib.sha256(_json([session_id, self.end, self.text]).encode())
         for message in messages[: self.end]:
-            digest.update(serialize_message(message).encode())
+            digest.update(serialize_message(message, include_metrics=False).encode())
         return digest.hexdigest()
 
     def checked(self, messages: Sequence[NeutralMessage], policy: EvidencePolicy) -> Checkpoint:

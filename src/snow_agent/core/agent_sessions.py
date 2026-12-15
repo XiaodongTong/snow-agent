@@ -154,16 +154,7 @@ def agent_sessions_show(
     if "recovery" in result:
         payload["recovery"] = result["recovery"]
     if include_messages:
-        payload["messages"] = [
-            {
-                "msg_index": item["msg_index"],
-                "turn_no": item["turn_no"],
-                "role": item["role"],
-                "parts": item["parts"],
-                "created_at": item["created_at"],
-            }
-            for item in result["messages"]
-        ]
+        payload["messages"] = list(result["messages"])
     return payload
 
 
