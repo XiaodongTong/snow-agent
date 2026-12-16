@@ -127,6 +127,6 @@ class ModelFlow:
         note = f"Switched to {entry.id}."
         if self._app.current_thinking is not None:
             note = f"Switched to {entry.id} ({self._app.current_thinking.label})."
-        self._app._screen_reset.start(note)
+        self._app._writer.post_line(note, "note")
         self._app._update_status_model()
         return True

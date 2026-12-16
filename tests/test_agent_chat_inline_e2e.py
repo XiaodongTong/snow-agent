@@ -657,8 +657,8 @@ def test_inline_view_switches_screen_reset_and_model_popup(tmp_path: Path) -> No
         cli.close()
         endpoints.stop()
 
-def test_inline_model_switch_reprints_banner_without_erasing(tmp_path: Path) -> None:
-    """Switching models via /model lists names without provider and reprints the banner."""
+def test_inline_model_switch_keeps_one_banner_and_updates_status(tmp_path: Path) -> None:
+    """Repeated switches leave the conversation in place and update the model label."""
     endpoints = LocalEndpoints()
     config_dir = tmp_path / "config"
     workspace = tmp_path / "workspace"
@@ -711,15 +711,18 @@ providers:
         settled = len(_plain(cli))
         _press(cli, "\r", gap=0.4)
 
-        banner_position = _wait_plain_after(cli, _BANNER_TITLE, settled)
         note_position = _wait_plain_after(
-            cli, "Switched to other/second-model (thinking: low).", banner_position
+            cli, "Switched to other/second-model (thinking: low).", settled
         )
         _wait_plain_after(cli, "second-model · low", note_position)
-        reprinted_banner = _plain(cli)[banner_position:note_position]
-        assert "second-model · low" in reprinted_banner
-        assert _plain(cli).count(_BANNER_TITLE) == 2
-        assert _WHOLE_SCREEN_SCROLL in cli.raw_output().replace(b"\r", b"")
+
+        settled = len(_plain(cli))
+        _submit(cli, "/model e2e/e2e-chat-model")
+        note = "Switched to e2e/e2e-chat-model."
+        note_position = _wait_plain_after(cli, note, settled)
+        _wait_plain_after(cli, "e2e-chat-model", note_position + len(note))
+        assert _plain(cli).count(_BANNER_TITLE) == 1
+        assert _WHOLE_SCREEN_SCROLL not in cli.raw_output().replace(b"\r", b"")
         _assert_no_screen_takeover(cli.raw_output())
     finally:
         cli.close()

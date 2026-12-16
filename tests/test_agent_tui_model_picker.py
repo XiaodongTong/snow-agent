@@ -16,7 +16,6 @@ from _agent_tui_harness import (
     assert_inline_card,
     banner_count,
     focus_and_enter,
-    last_screen,
     make_grouped_app,
     make_grouped_entries,
     open_model_picker,
@@ -220,6 +219,7 @@ def test_model_picker_confirms_thinking_and_switch(tmp_path: Path) -> None:
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
+            startup = transcript_lines(app)
             picker = await open_model_picker(pilot, app)
             picker.highlighted = next(
                 index
@@ -243,11 +243,10 @@ def test_model_picker_confirms_thinking_and_switch(tmp_path: Path) -> None:
             assert "glm-4.7 · high" in status_model  # model and intensity, no provider
             assert "zhipu" not in status_model and "thinking:" not in status_model
             assert app.session is shared  # protocol-neutral history kept
-            assert banner_count(app) == 2
-            reprinted = [line.strip() for line in last_screen(app).splitlines() if line.strip()]
-            assert reprinted[1].endswith("glm-4.7 · high")
-            assert reprinted[-1] == "Switched to zhipu/glm-4.7 (thinking: high)."
-            assert len(reprinted) == 5  # remaining 4 snowflake rows + switch note (no hint row)
+            assert banner_count(app) == 1
+            assert transcript_lines(app) == [
+                *startup, "Switched to zhipu/glm-4.7 (thinking: high)."
+            ]
             assert app.query_one("#input", TextArea).has_focus
             saved = yaml.safe_load((tmp_path / "models.yaml").read_text(encoding="utf-8"))
             assert saved["default_model"] == "zhipu/glm-4.7"
@@ -524,7 +523,7 @@ def test_model_picker_hides_provider_prefix_and_keeps_distinct_model_suffix(
     asyncio.run(scenario())
 
 
-def test_thinking_only_change_reprints_banner_and_preserves_prior_turns(
+def test_thinking_only_change_appends_note_and_preserves_prior_turns(
     tmp_path: Path,
 ) -> None:
     first, second = make_grouped_entries(tmp_path)
@@ -541,6 +540,8 @@ def test_thinking_only_change_reprints_banner_and_preserves_prior_turns(
             await type_text(pilot, "hello")
             await pilot.press("enter")
             await wait_until(lambda: not app.turn_running, pilot)
+            prior = transcript_lines(app)
+            assert any("prior answer" in line for line in prior)
 
             box.text = "/model zhipu/glm-4.7"
             await pilot.press("enter")
@@ -554,16 +555,12 @@ def test_thinking_only_change_reprints_banner_and_preserves_prior_turns(
                 lambda: app.current_thinking and app.current_thinking.effort == "high", pilot
             )
 
-            assert banner_count(app) == 2
-            reprinted = [line.strip() for line in last_screen(app).splitlines() if line.strip()]
-            assert reprinted[1].endswith("glm-4.7 · high")
-            assert reprinted[-1] == "Switched to zhipu/glm-4.7 (thinking: high)."
-            assert len(reprinted) == 5  # remaining 4 snowflake rows + switch note (no hint row)
+            assert banner_count(app) == 1
+            assert transcript_lines(app) == [
+                *prior, "Switched to zhipu/glm-4.7 (thinking: high)."
+            ]
             status_model = str(app.query_one("#status-model", Static).content)
             assert status_model.startswith("glm-4.7 · high")
-            # Earlier turn remains in transcript before the reprinted banner.
-            before, after = transcript(app).rsplit("glm-4.7 · high", 1)
-            assert "prior answer" in before and "prior answer" not in after
 
     asyncio.run(scenario())
 
