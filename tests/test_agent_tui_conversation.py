@@ -1406,6 +1406,12 @@ def test_live_page_preserves_colors_blank_lines_and_native_background(
     asyncio.run(scenario())
 
 
+def _running_frame(app: Any, label: str) -> str | None:
+    # Read the widget's last update without re-rendering the group from the clock.
+    page = str(app._turn_tail.content)
+    return next((frame for frame in SPINNER_FRAMES if f"  │ {frame} {label} …" in page), None)
+
+
 def test_live_page_running_tool_converges_and_ctrl_o_toggles_diff_and_bash(tmp_path: Path) -> None:
     """A running tool appears immediately inside the live activity group, converges in
     place without duplicates on finish, surfaces edits and command status in the
@@ -1446,14 +1452,14 @@ def test_live_page_running_tool_converges_and_ctrl_o_toggles_diff_and_bash(tmp_p
             app._writer.visual_thinking = True
             app.query_one("#input", TextArea).text = "fix and test"
             await pilot.press("enter")
-            await wait_until(
-                lambda: any("◌ Bash pytest -q …" in block for block in page_blocks(app)), pilot
-            )
+            label = "Bash pytest -q"
+            await wait_until(lambda: _running_frame(app, label), pilot)
             # In-progress row is visible immediately under the live group header
             live_blocks = page_blocks(app)
             assert live_blocks[0] == "\n❯ fix and test"
             assert "Running · 1 step" in live_blocks[1]
-            assert "  │ ◌ Bash pytest -q …" in live_blocks[1]
+            frame = _running_frame(app, label)
+            await wait_until(lambda: _running_frame(app, label) not in (None, frame), pilot)
 
             gate.set()
             await wait_until(lambda: not app.turn_running, pilot)
@@ -1461,7 +1467,8 @@ def test_live_page_running_tool_converges_and_ctrl_o_toggles_diff_and_bash(tmp_p
 
             # Converged in place: zero duplicate running rows; collapsed summary + highlight anchor
             compact = page_blocks(app)
-            assert not any("◌" in block for block in compact)
+            assert "Bash pytest -q …" not in str(app._turn_tail.content)
+            assert app._turn_tail._timer is None
             group_block = compact[1]
             assert "▸ 2 steps · 1 edit · 1 bash · 1.2s" in group_block
             assert "  ╰─ pytest -q (exit 0) · app.py (+2 -1)" in group_block
@@ -1507,14 +1514,13 @@ def test_live_page_cancelled_tool_converges_without_duplicate(tmp_path: Path) ->
             app._writer.visual_thinking = True
             app.query_one("#input", TextArea).text = "sleep now"
             await pilot.press("enter")
-            await wait_until(
-                lambda: any("◌ Bash sleep 30 …" in block for block in page_blocks(app)), pilot
-            )
+            await wait_until(lambda: _running_frame(app, "Bash sleep 30"), pilot)
             await pilot.press("ctrl+c")
             await wait_until(lambda: not app.turn_running, pilot)
             await pilot.pause()
             blocks = page_blocks(app)
-            assert not any("◌" in block for block in blocks)
+            assert "Bash sleep 30 …" not in str(app._turn_tail.content)
+            assert app._turn_tail._timer is None
             assert any("sleep 30 (cancelled)" in block for block in blocks)
             await pilot.press("ctrl+o")
             await pilot.pause()
@@ -1624,6 +1630,6 @@ def test_overlapping_calls_finish_out_of_order_then_cancel(tmp_path: Path) -> No
             ]
             assert all(page.count(label) == 1 for label in calls)
             assert page.index(calls[0]) < page.index(calls[1]) < page.index(calls[2])
-            assert "◌" not in page
+            assert not any(frame in page for frame in SPINNER_FRAMES)
 
     asyncio.run(scenario())
