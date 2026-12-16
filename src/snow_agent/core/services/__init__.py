@@ -22,6 +22,7 @@ from .commands import (
 )
 from .config import config_paths, config_show, init_config, run_doctor
 from .daemon import daemon_start, daemon_status, daemon_stop, upgrade_package
+from .eval_baseline import eval_apply_score, eval_compare_records, run_checklist as eval_run_checklist
 from .delegation import (
     cancel_delegation,
     delegate_models,
@@ -83,6 +84,9 @@ __all__ = [
     "delegate_models",
     "delegate_targets",
     "delete_delegation",
+    "eval_apply_score",
+    "eval_compare_records",
+    "eval_run_checklist",
     "execute",
     "init_config",
     "install_snow_skill",

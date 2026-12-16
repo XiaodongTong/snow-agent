@@ -29,6 +29,7 @@ __all__ = [
     "SessionUsageTracker",
     "TokenUsage",
     "add_usage",
+    "attach_requested_usage",
     "empty_usage_dict",
     "estimate_history_tokens",
     "estimate_text_tokens",
@@ -37,6 +38,7 @@ __all__ = [
     "extract_openai_usage",
     "format_run_usage_line",
     "format_status_usage",
+    "requested_usage",
     "resolve_context_window",
     "resolve_context_windows",
     "usage_to_dict",
@@ -485,6 +487,24 @@ _EMPTY_SNAPSHOT = ContextUsageSnapshot(
 def empty_usage_dict() -> dict[str, Any]:
     """The canonical no-usage ``usage`` object (all fields unknown)."""
     return usage_to_dict(_EMPTY_SNAPSHOT)
+
+
+def requested_usage(snapshot: ContextUsageSnapshot | None) -> dict[str, Any] | None:
+    """Usage for an error envelope after at least one tracked request.
+
+    An empty tracker is omitted. Callers must not substitute zeros for that
+    absence. Summary requests count: they increment ``session_requests``.
+    """
+    if snapshot is None or not getattr(snapshot, "session_requests", 0):
+        return None
+    return usage_to_dict(snapshot)
+
+
+def attach_requested_usage(details: dict[str, Any], snapshot: ContextUsageSnapshot | None) -> None:
+    """Put :func:`requested_usage` on an error ``details`` mapping when present."""
+    usage = requested_usage(snapshot)
+    if usage is not None:
+        details["usage"] = usage
 
 
 def usage_to_dict(snapshot: ContextUsageSnapshot) -> dict[str, Any]:

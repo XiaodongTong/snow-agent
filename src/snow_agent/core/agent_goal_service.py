@@ -114,7 +114,7 @@ def agent_run_goal(
     """
     from .agent_models import load_models_config, read_api_key, select_model
     from .agent_sessions import open_or_resume_session
-    from .agent_usage import empty_usage_dict, usage_to_dict
+    from .agent_usage import attach_requested_usage, empty_usage_dict, usage_to_dict
 
     make_session = build_session if build_session is not None else _default_build_session
     if not isinstance(goal, str) or not goal.strip():
@@ -242,13 +242,15 @@ def agent_run_goal(
         except KeyboardInterrupt:
             if machine.status in ("working", "verifying"):
                 machine.pause(STOP_USER_INTERRUPTED)
-            raise _stop_error(
+            cancelled = _stop_error(
                 machine,
                 controller.session_id,
                 tools.changed_files(),
                 code="goal_cancelled",
                 runner=runner,
-            ) from None
+            )
+            attach_requested_usage(cancelled.details, getattr(session, "usage_snapshot", None))
+            raise cancelled from None
     finally:
         if tools is not None:
             tools.close()
@@ -257,8 +259,7 @@ def agent_run_goal(
     snapshot_usage = getattr(session, "usage_snapshot", None)
     if snapshot.status != "achieved":
         error = _stop_error(machine, controller.session_id, tools.changed_files(), runner=runner)
-        if snapshot_usage is not None and snapshot_usage.summary_requests:
-            error.details["usage"] = usage_to_dict(snapshot_usage)
+        attach_requested_usage(error.details, snapshot_usage)
         raise error
     result: dict[str, Any] = {
         "session_id": controller.session_id,

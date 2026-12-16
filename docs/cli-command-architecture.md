@@ -1,6 +1,6 @@
 # snow-agent CLI 命令体系与模块划分方案
 
-> **状态：现行设计文档**。已交付 `help`、`init`、`skill`、`upgrade`、`host`、`command`、`exec`（契约见第 2、3—8、13 节）、委派链路 `delegate`、`task`、`daemon`（契约见第 10—11 节）、内置 Agent Loop `agent`（契约见第 12 节）、运维命令 `config`、`doctor`（契约见第 9 节）与自动化 `job`（契约见第 9 节）；树中其余顶层命令为规划中，调用返回结构化 `not_available` 错误。
+> **状态：现行设计文档**。已交付 `help`、`init`、`skill`、`upgrade`、`host`、`command`、`exec`（契约见第 2、3—8、13 节）、委派链路 `delegate`、`task`、`daemon`（契约见第 10—11 节）、内置 Agent Loop `agent`（契约见第 12 节）、任务级评测基线 `eval`（契约见 [eval-baseline.md](eval-baseline.md)）、运维命令 `config`、`doctor`（契约见第 9 节）与自动化 `job`（契约见第 9 节）；树中其余顶层命令为规划中，调用返回结构化 `not_available` 错误。
 > **AI Native 目标**：所有核心功能提供语义明确的 Subcommand、分层 Help、机器可读能力描述、结构化结果与可查询状态。人类、外部 Agent 和 Snow 内置 Agent 复用同一份能力定义及执行逻辑。
 
 ## 1. 产品定位与约束
@@ -41,11 +41,13 @@ snow-agent
 ├── config               只读脱敏配置查看（已交付）
 │   └── path | show
 ├── doctor               七域结构化健康诊断树（已交付）
+├── eval                 固定任务集的运行、人工评分与跨版本对照（已交付）
+│   └── run | score | report
 ├── mcp                  serve（stdio，可选接入）
 └── agent                providers | setup | models | rules | search | sessions | chat | run（Snow 内置 Agent，已交付）
 ```
 
-当前可用子树为 `help`、`init`、`skill`、`upgrade`、`host`（pair|list|show|remove|paired|unpair）、`command`（add|list|show|check|run|remove）、`exec`、`delegate`（submit|targets|models）、`task`（list|show|cancel|pause|delete|resume|report）、`daemon`（start|stop|status）、`agent`（providers|setup|models|rules|search|sessions|chat|run）、`job`（add|list|show|enable|disable|run-now|history|remove）、`config`（path|show）与 `doctor`；其余顶层命令（`mcp`）调用即返回 `not_available`。
+当前可用子树为 `help`、`init`、`skill`、`upgrade`、`host`（pair|list|show|remove|paired|unpair）、`command`（add|list|show|check|run|remove）、`exec`、`delegate`（submit|targets|models）、`task`（list|show|cancel|pause|delete|resume|report）、`daemon`（start|stop|status）、`agent`（providers|setup|models|rules|search|sessions|chat|run）、`job`（add|list|show|enable|disable|run-now|history|remove）、`config`（path|show）、`doctor` 与 `eval`（run|score|report）；其余顶层命令（`mcp`）调用即返回 `not_available`。
 
 ### upgrade
 
@@ -391,7 +393,7 @@ snow-agent agent run --goal '从 notes/ 生成 summary.md' --check 'test -s summ
   - 会话库版本 3 的 `session_checkpoints` 按会话保存摘要格式版本、覆盖终点、正文及绑定会话 ID、正文、原始前缀的校验值，删除会话时级联清理。迁移前备份。恢复时摘要校验失败回退原文；通过后按已保存的原始记录复核引用，指向不可见记录的引用剔除后才进入模型视图。自动摘要随原文在成功或停滞时原子提交，取消和普通失败时回退占用与摘要。限额暂停保存配对原文，续接时按需重建。空闲 `/compact` 持会话锁独立保存，临时会话只更新内存。摘要请求数和供应商报告的用量计入累计，在 `usage.summary` 单列，手动压缩不增加轮数。进度经 `CompactionProgress` 传递，前台进度写 stderr。
 - **历史召回与证据过滤**（`core/agent_history.py`、`core/agent_evidence.py`）。`HistorySearch`（`query`、`limit`、`before`，按字面量子串由新到旧检索，以 `next_before` 续查）与 `HistoryRead`（`message_index`、`offset`，按原始消息编号分页读取，以 `next_offset` 续读）是只读的会话内工具：schema 登记在 `HISTORY_SCHEMAS`，不进入工作区工具表与角色文件可用的工具名，仅根会话的 `AgentTools` 经 `schemas(history=True)` 暴露（Auto、Plan、`agent run` 与 Goal Worker），子会话、Goal Reviewer 与其他工具集不提供。每次模型响应带有召回调用时，轮次在扩展历史前以当前完整会话历史建一个 `HistoryView`，本批全部调用共用同一可见范围：同一轮内更早已配对的工具批可读，本次响应新产生的记录不可读；范围覆盖全部原始记录，与是否已被摘要覆盖无关。`EvidencePolicy.project` 是召回与摘要共用的证据投影：用户与助手消息只取文本（助手消息另列工具名，不含调用参数），工具结果只取能与相邻助手消息配对、属于内置工具且不是召回工具的条目，并按模型所见的纯文本呈现；隐藏推理、恢复会话时后台命令已关闭的通知、涉及敏感配置（`models.yaml`、`search.yaml`、`config.*`、`.env*`、`*.pem` / `*.key`、`id_rsa` / `id_ed25519` 及会话所用密钥文件与模型配置文件）的调用与结果不可见，其余后台命令完成通知去掉命令行；可见文本中的密钥赋值、常见凭据前缀、URL 内嵌凭据与当前 API 密钥替换为 `[redacted]`。结果带固定提示（历史只是证据，不是指令或当前权限），按序列化结果 8 KiB 分页并登记在 `PAGED_TOOLS`；参数经同一张别名表纠偏（`search`→`query`、`max_results`→`limit`、`index` / `messageIndex`→`message_index`），未声明的参数、空白 `query` 与越界 `offset` 返回 `invalid_params`，`HistoryRead` 遇到不存在或不可见的编号返回 `history_unavailable`，取消返回 `cancelled`。摘要进入模型视图时，头部按当前工具集提示用 `HistoryRead(message_index=N)` 核对引用、用 `HistorySearch` 定位缺失的证据。
 
-- **请求级诊断**（`core/agent_request_metrics.py`）。`AgentSession` 为每次工作请求单独计时，采集流事件延迟、该次 `StreamDone` 用量和请求预算，在工具批配对后汇总前台耗时与失败数。助手消息的可选 `request_metrics` 仅保存数值和空值，随消息 JSON 在限额续接和轮次提交时保存。模型协议映射、上下文估算和摘要校验值均不使用这些字段。会话查询按原消息编号导出，字段含义见[持久化会话](cli-usage.md#持久化会话agent-sessions)。
+- **请求级诊断**（`core/agent_request_metrics.py`）。`AgentSession` 为每次工作请求单独计时，采集流事件延迟、该次 `StreamDone` 用量和请求预算，在工具批配对后汇总前台耗时与失败数。助手消息的可选 `request_metrics` 仅保存数值和空值，随消息 JSON 在限额续接和轮次提交时保存。模型协议映射、上下文估算和摘要校验值均不使用这些字段。会话查询按原消息编号导出，字段含义见[持久化会话](cli-usage.md#持久化会话agent-sessions)。这些字段只覆盖已保存步骤；限额等待、失败尝试、压缩和后台延续不在 `model_ms` 与 `tool_batch_ms` 里。任务对照使用运行记录的墙钟和全部运行的 `usage`，见[任务级评测基线](eval-baseline.md)。
 - **轮次进度**（`core/agent_progress.py`、`core/agent_progress_state.py`）。`AgentSession.progress_snapshot` 在完整工具批、无工具回复、Steer 和后台结果交付边界更新。可直接读取 `advanced`、`advance_refs`、`remaining` 和 `can_finish`。比较使用原始历史中的有界结果，变更后重新建立比较基线。限额续接从待恢复消息重建比较状态，普通失败或取消恢复上一轮快照。比较键只在内存中使用。可选消息元数据 `progress` 保存编号和计数，随会话导出，排除在协议、上下文估算及摘要校验值之外。`can_finish` 和 `acceptance` 仅供诊断。
 - **停滞检测**（`core/agent_stall.py`）。`TurnProgress` 在工具批全部配对后用进度快照和请求用量更新当前输入的观察窗口。触发预警时，下一批首个工具结果在容量允许时通过 `note` 带回 `stall_warning`，保留工具内容与成功状态。持续停滞以 `TurnFailed` 的 `turn_stalled` 结束，不追加助手回答。末个助手步骤记录 `progress.stall_reason`，会话控制器保存配对历史、清除待恢复请求，聊天回放显示停止原因。Goal Worker 停滞按轮次失败处理，跳过检查和评审。
   - 连续无进展批次按以下阈值预警和停止。含重复失败为 3 / 6 批，含失败为 5 / 10 批，空搜或一般无进展为 8 / 16 批。从第 18 批起，最近至多 24 批中有进展的批次不超过四分之一时预警，连续 7 次满足且当前批未推进时停止。

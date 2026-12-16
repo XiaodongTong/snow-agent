@@ -1,0 +1,1 @@
+Inventory notes. This directory is not part of the failing test.
