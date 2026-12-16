@@ -539,34 +539,25 @@ class GoalRunner:
             track is not None and getattr(track, "turn_insights", 0) > 0
         ):
             self._round_goal_progress = True
-        if isinstance(terminal, TurnFailed) and terminal.stall_reason:
-            # A stalled worker still enters verification so checks and reviewer
-            # can decide whether the goal can be delivered or what is still missing.
-            self._round_worker_stall = terminal.stall_reason
-            stall_summary = (
-                track.stalled_preview(terminal.stall_reason)
-                if track is not None and callable(getattr(track, "stalled_preview", None))
-                else f"[Worker stalled: {terminal.stall_reason}; paired results retained]"
-            )
-            combined = (
-                f"{machine.staged_reply_preview}\n\n{stall_summary}"
-                if machine.staged_reply_preview
-                else stall_summary
-            )
-            preview, _clipped = clip_head_tail(combined, ROUND_PREVIEW_BYTES)
-            merged_files = self._merge_staged_files(machine.staged_files, tuple(terminal.files))
-            machine.stage_worker_result(preview, merged_files)
-            self._last_worker_ok = True
-        elif isinstance(terminal, TurnFailed):
+        if isinstance(terminal, TurnFailed):
+            # When autonomous recovery exhausted / blocked with no deliverable
+            # conclusion (turn_stalled) or the turn failed, skip this round's
+            # verification and pause so interactive users can intervene/resume.
+            if terminal.stall_reason:
+                machine.merge_external_files(tuple(terminal.files))
             machine.pause(STOP_TURN_FAILED)
+            details: dict[str, Any] = {"files": _files_payload(tuple(terminal.files))}
+            if terminal.stall_reason:
+                details["stall_reason"] = terminal.stall_reason
+            if getattr(terminal, "blocked", None) is not None:
+                details["blocked"] = terminal.blocked.public()
+            if terminal.recovery is not None:
+                details["recovery"] = terminal.recovery.public()
             self.last_error = SnowError(
                 terminal.code,
                 terminal.message,
                 next_steps=tuple(terminal.next_steps or ()),
-                details={
-                    "files": _files_payload(tuple(terminal.files)),
-                    **({"recovery": terminal.recovery.public()} if terminal.recovery else {}),
-                },
+                details=details,
             )
         elif isinstance(terminal, TurnCancelled):
             machine.merge_external_files(tuple(terminal.files))

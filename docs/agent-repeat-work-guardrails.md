@@ -288,17 +288,19 @@ Anthropic 在自己的多 Agent 系统里列出的早期失败模式，第一条
   │ costly_exploration    │ warn  │       │ 持续高 token + 来源广度      │
   │ rising_cost           │       │ stop  │ 警告后成本又涨 ≥50%（排除假设免停）│
   │ insufficient_evidence │       │ stop  │ 多次交出缺少关键证据的回答    │
+  │ recovery_exhausted    │       │ stop  │ 自主纠偏或重规划次数用尽      │
+  │ blocked_no_direction  │       │ stop  │ 证据不足且无可行替代方向      │
   └───────────────────────┴───────┴───────┴────────────────────────────┘
 ```
 
-三个设计要点：
+四个设计要点：
 
-1. **分级而非一刀切。** 一次失败就掐断会误杀正常探索；连着 16 批毫无进展才停才是真信号。
-2. **先提醒，再停止。** 警告阶段把一条诊断（"stall_warning=..."）注入下一个工具结果的备注里，给模型一次自我纠偏的机会。**注入不能挤掉真实输出**——超字节上限就放弃注入。
-3. **区分"停滞"与"失败"。** 停滞时**保留已配对的结果**（不回滚历史），并标注"完成度未验证"；普通异常才回滚到轮次快照。理由很实际：停滞时模型往往已经拿到了 80% 有用的结果，回滚等于前功尽弃。
-4. **有后台任务在跑就先等。** 很多"停滞"其实是子 Agent 或后台命令还在跑，此时再发一次模型请求只是让它再无所事事地调一次工具。正确做法是等信号（后台完成 / 用户插话）。
+1. **分级而非一刀切。** 一次失败就掐断会误杀正常探索；持续偏离或无进展达到阈值再介入。
+2. **预警后有限次自主纠偏，而不是只贴标签。** 触发预警、停滞或高耗趋稳下持续翻无关新材料时，运行时对照原目标与已有证据落到五种结果之一：证据够就强制交付、只缺少量证据就收窄补证、方向无效就在有限次数内更换假设并重规划、依赖后台结果就先等待（不提前交付、不把等待计为停滞）、无法继续或纠偏用尽则停止并给出已确认事实、未决问题和阻塞原因。后续步骤若未实际改变策略，会消耗纠偏预算直至收束。
+3. **区分"停滞"与"失败"。** 停滞时**保留已配对的结果**（不回滚历史），输出结构化阻塞说明并标注并非完成结论，同一会话可用新输入续接；普通异常才回滚到轮次快照。Goal 中只在纠偏后交出结论时进入本轮验收，无结论的停滞跳过验收并允许暂停后续接。
+4. **有后台任务在跑就先等。** 很多"停滞"其实是子 Agent 或后台命令还在跑，此时再发一次模型请求只是让它再无所事事地调一次工具。正确做法是等信号（后台完成 / 用户插话），等待期间不提前交付也不判停滞。
 
-本项目对应实现：`core/agent_stall.py`。
+本项目对应实现：`core/agent_stall.py`、`core/agent_stall_recovery.py`、`core/agent_goal_assess.py`。
 
 ### 4.5 L4 阻断：把"无限"变成"有限且可解释"
 
@@ -425,7 +427,7 @@ Anthropic 建议收集的指标（可直接借用）：
 | L0 无害化 | `core/agent_tools.py`、`core/agent_web_tools.py` | 写操作幂等（`unchanged`）、不可逆动作需确认（`SubmitPlan`/`AskUserQuestion`） |
 | L1 去重 | `core/agent_result_compaction.py`、`core/agent_result_freshness.py` | 内容指纹、重复搜索结果引用同一保留记录、参数规范化 |
 | L2 记账 | `core/agent_progress.py`、`core/agent_progress_state.py`、`core/agent_goal_assess.py` | 进度快照、事实指纹、检查时序、目标推进与交付就绪判断 |
-| L3 检测 | `core/agent_stall.py` | 分级停滞阈值、警告注入、后台等待、停滞保留结果 |
+| L3 检测与纠偏 | `core/agent_stall.py`、`core/agent_stall_recovery.py` | 分级停滞阈值、高耗趋稳偏离收敛、有限次自主纠偏与重规划、后台等待、结构化阻塞说明与保留结果 |
 | L4 阻断 | `core/agent_goal_service.py`、`core/agent_goal_verify.py` | `--max-rounds` / `--max-stalls` / `--max-duration` 三道硬护栏 |
 | L5 恢复 | `core/agent_loop.py`、`core/agent_session_codec.py`、`core/agent_recovery.py` | 轮次快照回滚、已配对边界、检查点与限额续接、后台进程重启后失效处理 |
 | 上下文 | `core/agent_compaction.py`、`core/agent_history.py` | 请求视图内精简、保留 `msg:N` 编号、`HistoryRead`/`HistorySearch` 回查 |

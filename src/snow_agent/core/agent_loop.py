@@ -595,16 +595,13 @@ class AgentSession:
                     attempted = True
                     yield progress
                 request = compactor.request
-                steers = self._drain_steers_at_safe_boundary(injected_steers)
-                notifications = (
-                    self._drain_background_at_safe_boundary(turn_token) if attempted else ()
+                events = self._drain_boundary(
+                    injected_steers, turn_token, include_bg=attempted
                 )
-                if steers or notifications:
+                if events:
                     save_boundary()
-                    if steers:
-                        yield SteerInjected(items=steers)
-                    if notifications:
-                        yield BackgroundNotificationDelivered(notifications=notifications)
+                    for ev in events:
+                        yield ev
                     request = compactor.prepare(self._history, self._primer_count, request.tools)
                 if self._cancel_event.is_set():
                     yield await self._cancel_turn(
@@ -789,14 +786,11 @@ class AgentSession:
                             snapshot, before_files, injected_steers, turn_token
                         )
                         return
-                    steers = self._drain_steers_at_safe_boundary(injected_steers)
-                    bg_notifs = self._drain_background_at_safe_boundary(turn_token)
-                    if steers or bg_notifs:
+                    events = self._drain_boundary(injected_steers, turn_token)
+                    if events:
                         save_boundary()
-                        if steers:
-                            yield SteerInjected(items=steers)
-                        if bg_notifs:
-                            yield BackgroundNotificationDelivered(notifications=bg_notifs)
+                        for ev in events:
+                            yield ev
                         continue
                     assert ans_step is not None
                     if self._assess_goal:
@@ -812,25 +806,42 @@ class AgentSession:
                             )
                             return
                         if self._inbox.has_steers:
-                            steers = self._drain_steers_at_safe_boundary(injected_steers)
-                            if steers:
+                            for ev in self._drain_boundary(
+                                injected_steers, turn_token, include_bg=False
+                            ):
                                 save_boundary()
-                                yield SteerInjected(items=steers)
+                                yield ev
                             continue
                         pos = self._primer_count + ans_index
                         self._history[pos] = replace(self._history[pos], progress=ans_step)
+                        if decision == "wait_background":
+                            await self._progress.stalls.wait_for_result(
+                                self._background, self._inbox, self._cancel_event,
+                                wait_requested=True,
+                            )
+                            self._goal_track.wait_for_background = False
+                            if self._cancel_event.is_set():
+                                yield await self._cancel_turn(
+                                    snapshot, before_files, injected_steers, turn_token
+                                )
+                                return
+                            events = self._drain_boundary(injected_steers, turn_token)
+                            if events:
+                                save_boundary()
+                                for ev in events:
+                                    yield ev
+                            continue
                         if decision == "pushback" and pushback:
                             self._history.append(neutral_user_message(pushback))
                             save_boundary()
                             continue
                         if decision == "stall":
-                            ans_step = replace(ans_step, stall_reason="insufficient_evidence")
-                            self._history[pos] = replace(self._history[pos], progress=ans_step)
-                            self._progress.snapshot = replace(
-                                self.progress_snapshot, stall_reason="insufficient_evidence"
+                            code = (
+                                self._goal_track.blocked_stop[0]
+                                if self._goal_track.blocked_stop else "insufficient_evidence"
                             )
-                            yield TurnFailed.stalled(
-                                "insufficient_evidence", ans_step.batch, files(), commit()
+                            yield self._goal_track.finish_stalled_session(
+                                self, ans_index, ans_step, code, files(), commit()
                             )
                             return
                     self._progress.finish_step(
@@ -913,20 +924,17 @@ class AgentSession:
                 if project is not None:
                     project.observe(len(self._history) - self._primer_count)
                 await self._progress.stalls.wait_for_result(
-                    self._background, self._inbox, self._cancel_event
+                    self._background, self._inbox, self._cancel_event,
+                    wait_requested=self._goal_track.wait_for_background,
                 )
-                steers = self._drain_steers_at_safe_boundary(injected_steers)
-                if steers:
-                    yield SteerInjected(items=steers)
-                bg_notifs = self._drain_background_at_safe_boundary(turn_token)
-                if bg_notifs:
-                    yield BackgroundNotificationDelivered(notifications=bg_notifs)
+                self._goal_track.wait_for_background = False
+                for ev in self._drain_boundary(injected_steers, turn_token):
+                    yield ev
                 reason = self._progress.stalls.stop
                 if reason and not (self._cancel_event.is_set() or self._inbox.has_steers):
-                    step = replace(step, stall_reason=reason)
-                    self._history[self._primer_count + index] = replace(assistant, progress=step)
-                    self._progress.snapshot = replace(self.progress_snapshot, stall_reason=reason)
-                    yield TurnFailed.stalled(reason, step.batch, files(), commit())
+                    yield self._goal_track.finish_stalled_session(
+                        self, index, step, reason, files(), commit()
+                    )
                     return
                 save_boundary()
         except SnowError:
@@ -1109,6 +1117,19 @@ class AgentSession:
             rolled_back_notifications=rolled_bg,
             terminated_background=terminated_bg,
         )
+
+    def _drain_boundary(
+        self, injected: list[InboxItem], turn_token: object, *, include_bg: bool = True
+    ) -> list[TurnEvent]:
+        events: list[TurnEvent] = []
+        steers = self._drain_steers_at_safe_boundary(injected)
+        if steers:
+            events.append(SteerInjected(items=steers))
+        if include_bg:
+            bg = self._drain_background_at_safe_boundary(turn_token)
+            if bg:
+                events.append(BackgroundNotificationDelivered(notifications=bg))
+        return events
 
     def _drain_steers_at_safe_boundary(
         self, injected: list[InboxItem]
