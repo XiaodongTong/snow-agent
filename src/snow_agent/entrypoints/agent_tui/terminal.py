@@ -26,7 +26,10 @@ from textual.keys import KEY_NAME_REPLACEMENTS, Keys, _character_to_key
 #: enabling REPORT_ALL_KEYS which interferes with terminal IME composition.
 _KITTY_PUSH_RE = re.compile(r"^\x1b\[>\d+u$")
 _KITTY_DISAMBIGUATE_SEQ = "\x1b[>1u"
-_RESIZE_DEBOUNCE_SECONDS = 0.03
+# The grid can reflow continuously while the PTY reports only one size
+# per quarter second (observed under tmux). Wait out that interval before
+# asking for the post-reflow cursor. Each SIGWINCH freezes output immediately.
+_RESIZE_DEBOUNCE_SECONDS = 0.27
 
 
 def _filter_ime_burst_events(batch: list[Any]) -> list[Any]:

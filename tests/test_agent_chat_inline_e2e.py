@@ -2436,3 +2436,68 @@ def test_inline_project_switch_binds_write_and_history_to_target(tmp_path: Path)
     finally:
         cli.close()
         endpoints.stop()
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not on PATH")
+def test_tmux_drag_during_stream_preserves_mixed_width_text(tmp_path: Path) -> None:
+    """The grid can change several times between consecutive PTY size reports."""
+    prompt = "拖拽测试 " + "检查当前分支和工作区状态 " * 3 + "最后回到原分支"
+    replies = [
+        f"第{i:02}段 先阅读技能说明，然后检查各仓库当前状态。"
+        "The quick brown fox jumps over the lazy dog. 继续。"
+        for i in range(1, 9)
+    ]
+
+    class Stream(LocalEndpoints):
+        def chat_stream_chunks(self, body: dict) -> list[str]:
+            return [
+                _sse_delta({"reasoning_content": "Checking the repositories."}),
+                *[_sse_delta({"content": line + "\n\n"}) for line in replies],
+                _sse_delta({}, finish_reason="stop"),
+                "data: [DONE]\n\n",
+            ]
+
+    endpoints = Stream()
+    endpoints.chunk_pause = 0.16
+    try:
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        config = tmp_path / "config"
+        _chat_env(config, endpoints)
+        launch = shlex.join([
+            "env", f"SNOW_AGENT_CONFIG_DIR={config}", "NO_PROXY=127.0.0.1,localhost",
+            sys.executable, "-m", "snow_agent", "agent", "chat",
+        ])
+        _tmux("new-session", "-d", "-x", "120", "-y", "34", "-s", "inline",
+              "-c", str(workspace), f"echo SHELL-MARKER && exec {launch}")
+        _tmux_wait_pane("/workspace")
+        _tmux_submit(prompt)
+        _tmux_wait_pane("第01段")
+        for width in range(118, 59, -2):
+            _tmux("resize-window", "-t", "inline", "-x", str(width), "-y", str(14 + width // 6))
+            time.sleep(0.035)
+
+        def check_page(width: int) -> None:
+            full = _tmux_wait_pane(
+                "第08段", history=4000,
+                ready=lambda pane: pane.splitlines().count(_live_rule(width)) == 2,
+            )
+            joined = full.replace("\n", "")
+            markers = [
+                "SHELL-MARKER", "snow-agent ", "❯ " + prompt, "Checking the repositories.", *replies
+            ]
+            for marker in markers:
+                assert joined.count(marker) == 1, full
+            assert joined.count("拖拽测试") == 1, full
+            assert joined.count("第") == len(replies), full
+            assert sorted(markers, key=joined.index) == markers
+            assert full.count("❯ Message Snow") == 1
+
+        check_page(60)
+        for width in range(63, 121, 3):
+            _tmux("resize-window", "-t", "inline", "-x", str(width), "-y", "34")
+            time.sleep(0.035)
+        check_page(120)
+    finally:
+        _tmux("kill-server", check=False)
+        endpoints.stop()

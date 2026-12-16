@@ -46,6 +46,7 @@ from snow_agent.entrypoints.agent_tui.inline_resize import (
 )
 from snow_agent.entrypoints.agent_tui.terminal import (
     EofAwareLinuxInlineDriver,
+    _RESIZE_DEBOUNCE_SECONDS,
     ImeAwareXTermParser,
     _DeadTerminalQuiet,
     _filter_ime_burst_events,
@@ -334,7 +335,10 @@ def test_inline_driver_sigwinch_debounces_and_queries_cursor_row() -> None:
         driver._on_sigwinch(signal.SIGWINCH, None)
         driver._on_sigwinch(signal.SIGWINCH, None)
         await asyncio.sleep(0.08)
-        assert app.begins == 3
+        assert not app.commits
+        driver._on_sigwinch(signal.SIGWINCH, None)
+        await asyncio.sleep(_RESIZE_DEBOUNCE_SECONDS + 0.05)
+        assert app.begins == 4
         assert app.commits == [driver]
 
         # Cursor report matches requested column (col 2 -> x=2), ignoring col 0/1.
@@ -417,29 +421,20 @@ def test_inline_resize_math_trims_trailing_spaces_and_avoids_csi_2j() -> None:
     assert "\x1b[1A" in seq_fallback
     assert "\n" not in seq_fallback
 
-    # Narrowing can report the cursor two rows high. Climb those rows and no further.
-    slop_seq = erase_live_region_sequence(
-        cur_y=26, rows_above=21, region_rows=26, viewport_rows=32, slop=2
-    )
-    assert "\x1b[2J" not in slop_seq
-    assert "\x1b[H" not in slop_seq
-    assert "\n" not in slop_seq
-    assert slop_seq.count("\x1b[2K") == 28
-    assert "\x1b[23A" in slop_seq
-    # A region that already runs off the top of the screen is not cleared from
-    # row 0 across the whole viewport just because a slop was requested.
+    # A previous prompt or banner may sit directly above the live page.
+    # Neither a narrow window nor proximity to the top authorizes extra erasure.
+    for cursor_row in (26, 22, 21):
+        measured = erase_live_region_sequence(
+            cur_y=cursor_row, rows_above=21, region_rows=26, viewport_rows=32
+        )
+        assert measured.startswith("\r\x1b[21A\x1b[2K")
+        assert measured.count("\x1b[2K") == 26
+        assert "\x1b[2J" not in measured and "\x1b[H" not in measured and "\n" not in measured
     overflow = erase_live_region_sequence(
-        cur_y=15, rows_above=20, region_rows=23, viewport_rows=16, slop=2
-    )
-    assert overflow == erase_live_region_sequence(
         cur_y=15, rows_above=20, region_rows=23, viewport_rows=16
     )
-    # Slop stops at row 0; it does not invent rows above the screen.
-    near_top = erase_live_region_sequence(
-        cur_y=22, rows_above=21, region_rows=26, viewport_rows=32, slop=2
-    )
-    assert "\x1b[22A" in near_top
-    assert near_top.count("\x1b[2K") == 27
+    assert overflow.startswith("\r\x1b[15A")
+    assert overflow.count("\x1b[2K") == 16
 
     # Reflow can extend past the bottom even when transcript rows sit above
     # the live region. The return motion must land at the same start row.
@@ -486,6 +481,46 @@ def test_discard_scrolled_does_not_print_and_keeps_the_partial_block() -> None:
     assert tail._blocks[0].lines(80) == ["✓ Write answer.md"]
 
 
+def test_drag_retains_wrap_boundary_and_reconciles_deferred_stream_blocks(tmp_path: Path) -> None:
+    first, second = make_entries(tmp_path)
+    app = make_app(tmp_path, {first.id: FakeTuiSession(first, [])}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(20, 10)) as pilot:
+            await pilot.pause()
+            printed: list[str] = []
+            tail = app._turn_tail
+            tail._printer = printed.append
+            tail._budget = lambda: 2
+            app._writer.visual_thinking = True
+            tail._blocks = [_block("before\n"), _block("测试abcdef\n"), _block("after\n")]
+            tail._rebuild(width=20)
+            coordinator = app._resize_coordinator
+            frame = FrameSnapshot(
+                lines=("before", "测试abcdef", "after", "input"),
+                width=20, height=4, cursor=Offset(0, 3), block_ends=tail._block_ends,
+            )
+            coordinator._last_frame = frame
+            coordinator.begin_pending()
+            tail.emit("new\n")
+            assert not printed
+            assert len(tail._deferred_overflow) == 2
+            tail.restore_overflow()
+            # "before" and the first half of "测试abcdef" are already in history.
+            # Preserve its continuation at the top of the viewport. Neither of
+            # the two blocks evicted during the drag may be printed again.
+            retained = coordinator._release_scrolled_page(
+                cur_y=2, rows_above=rows_above_cursor(frame, 6), width=6
+            )
+            assert retained == 1
+            tail.handle_terminal_resize(6)
+            tail.publish_deferred_overflow()
+            assert not printed
+            assert [block.lines(6) for block in tail._blocks] == [["after"], ["new"]]
+
+    asyncio.run(scenario())
+
+
 def _block(chunk: str):
     from snow_agent.entrypoints.agent_tui.turn_tail import _Text
 
@@ -502,6 +537,8 @@ def test_inline_update_never_fills_the_last_column() -> None:
     rule = Strip([Segment("─" * width)], cell_length=width)
     update = InlineUpdate([rule, Strip([Segment(" ❯ hi")], cell_length=5)])
     body, lines = render_inline_update(update, Console(width=width), width=width)
+    assert body.startswith("\x1b[?7l")
+    assert body.endswith("\x1b[?7h\x1b[6n")
     assert lines[0] == "─" * (width - 1)
     assert lines[1] == " ❯ hi"
     assert "\x1b[K" in body
@@ -592,6 +629,25 @@ def test_inline_resize_coordinator_buffers_transcript_and_suppresses_stale_displ
                 assert "\x1b[K" in rendered
                 assert " ❯ hi     " not in rendered
 
+                # A resize arriving while a frame is composed must suppress
+                # both that frame and its transcript prefix until the retry.
+                driver.output.clear()
+                old_frame = app_coord._last_frame
+                app_coord.enqueue_transcript("one queued row\n")
+                with monkeypatch.context() as patch:
+                    sizes = iter([(50, 14), (47, 14)])
+                    patch.setattr(driver, "_get_terminal_size", lambda: next(sizes))
+                    patch.setattr(
+                        driver, "_schedule_resize", app_coord.begin_pending, raising=False
+                    )
+                    app_coord.display(app.screen, update, lambda *_: None)
+                assert app_coord.pending and not driver.output
+                assert app_coord._last_frame is old_frame
+                await app_coord.commit_resize(driver, app_coord._generation)
+                assert "".join(driver.output).count("one queued row") == 1
+                assert "one queued row" in driver.output[-1]
+                assert "\x1b[?7l" in driver.output[-1]
+
                 # A commit superseded before its repaint keeps the frame it
                 # erased. Dropping the frame made the next erase a single
                 # row, and the repaint scrolled the page into the scrollback
@@ -606,7 +662,7 @@ def test_inline_resize_coordinator_buffers_transcript_and_suppresses_stale_displ
 
                 def _superseded(_size: Any, driver: Any = None) -> None:
                     del driver
-                    app_coord.pending = True
+                    app_coord.begin_pending()
 
                 app_coord.apply_layout = _superseded  # type: ignore[method-assign]
                 await app_coord.commit_resize(driver, app_coord._generation)

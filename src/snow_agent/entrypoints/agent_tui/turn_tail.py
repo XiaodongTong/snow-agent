@@ -80,11 +80,9 @@ class _Text:
     def rich_lines(self, width: int) -> list[Text]:
         """Styled rows the block takes on the page, folded when narrower."""
         rows = self.waiting if self.waiting is not None else self._rich_rows[int(self.expanded)]
-        return [
-            row
-            for line in rows
-            for row in wrap_styled_cells(line, width)
-        ]
+        # Fold before the reserved last cell, just like the live renderer.
+        # Otherwise the glyph in that cell is cropped from every full row.
+        return [row for line in rows for row in wrap_styled_cells(line, max(1, width - 1))]
 
     def lines(self, width: int) -> list[str]:
         """Plain rows the block takes on the page, matching ``rich_lines`` 1-to-1."""
@@ -160,9 +158,9 @@ class TurnTail(Static):
         self._lines = 0
         self._width_used = 0
         self._timer: Any = None
-        # Resize trims after the repaint, once the cursor is back on the input
-        # row. Printing earlier lands on the erased region and the next clear
-        # deletes lines that have already left the page.
+        # Retain evictions as blocks until the driver accounts for the prefix
+        # that the terminal itself reflowed into scrollback during a drag.
+        self._block_ends: tuple[int, ...] = ()
         self._defer_overflow = False
         self._deferred_overflow: list[Any] = []
         self._capture: TurnTranscript | None = None
@@ -369,12 +367,7 @@ class TurnTail(Static):
                 self.fit()
 
     def handle_terminal_resize(self, width: int) -> None:
-        """Synchronously rewrap the live page to ``width`` during resize.
-
-        Overflow leaves the page immediately. While a resize is in progress it
-        is held and printed only after the new region is on screen, so the
-        write starts from the input row and actually reaches scrollback.
-        """
+        """Rewrap the live page, retaining overflow until the layout settles."""
         target = max(1, width)
         if not self._holding() or not self._blocks:
             self._width_used = target
@@ -382,12 +375,18 @@ class TurnTail(Static):
                 self._rebuild(width=target)
             return
         self._rebuild(width=target)
-        if self._defer_overflow:
-            self._deferred_overflow.extend(self._take_overflow(target))
-        else:
-            self.trim(width=target)
+        self.trim(width=target)
         self._relayout()
         self._sync_timer()
+
+    def begin_resize(self) -> None:
+        self._defer_overflow = True
+
+    def restore_overflow(self) -> None:
+        """Reconcile against the same block order that was on the terminal."""
+        if self._deferred_overflow:
+            self._blocks[:0] = self._deferred_overflow
+            self._deferred_overflow = []
 
     def discard_scrolled(self, whole_blocks: int, omit_lines: int) -> None:
         """Forget a prefix the terminal has already stored in its scrollback.
@@ -414,7 +413,7 @@ class TurnTail(Static):
             self._open = None
 
     def publish_deferred_overflow(self) -> None:
-        """Print blocks held back during a resize, now that the cursor is on the input."""
+        """Queue the evicted blocks to lead the first repaint at the new size."""
         blocks = self._deferred_overflow
         self._deferred_overflow = []
         self._defer_overflow = False
@@ -426,7 +425,9 @@ class TurnTail(Static):
         """Move the oldest blocks into the scrollback once the page is full."""
         target_width = self._width() if width is None else max(1, width)
         moved = self._take_overflow(target_width)
-        if moved:
+        if self._defer_overflow:
+            self._deferred_overflow.extend(moved)
+        elif moved:
             self._print(moved, target_width)
 
     def _take_overflow(self, width: int) -> list[Any]:
@@ -456,6 +457,7 @@ class TurnTail(Static):
     def flush(self) -> None:
         """Print the page into the scrollback, unless the writer already printed it."""
         self._settle_activity(redraw=False)
+        self.restore_overflow()
         blocks, self._blocks = self._blocks, []
         self._active_group = None
         self._open = None
@@ -510,12 +512,15 @@ class TurnTail(Static):
         self._width_used = target_width
         text = Text()
         lines = 0
+        ends: list[int] = []
         for block in self._blocks:
             for line in block.rich_lines(target_width):
                 if lines:
                     text.append("\n")
                 text.append(line)
                 lines += 1
+            ends.append(lines)
+        self._block_ends = tuple(ends)
         self._lines = lines
         self.display = lines > 0
         self.update(text)

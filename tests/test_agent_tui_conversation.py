@@ -960,9 +960,11 @@ def test_narrower_terminal_folds_the_page_and_keeps_it_inside(tmp_path: Path) ->
             await pilot.pause()
             tail = app.query_one("#turn-tail")
             assert [line for line in transcript_lines(app) if line in rows] == rows[:2]
-            assert page_blocks(app) == [
-                f"\n{row[:40]}\n{row[40:]}" for row in rows[2:]
-            ]
+            # The renderer reserves the last cell. Its glyph must start
+            # the continuation row and survive the round trip.
+            blocks = page_blocks(app)
+            assert blocks == [f"\n{row[:39]}\n{row[39:]}" for row in rows[2:]]
+            assert [block.replace("\n", "") for block in blocks] == rows[2:]
             assert tail.size.height == tail._lines == _PAGE_ROWS - 1
 
     asyncio.run(scenario())
