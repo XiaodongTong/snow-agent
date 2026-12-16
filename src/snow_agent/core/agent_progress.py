@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
 from .agent_background import BackgroundDelivery, BackgroundNotification, background_delivery_id
-from .agent_progress_state import ProgressSnapshot
+from .agent_progress_state import GOAL_GUIDANCE_PREFIX, ProgressSnapshot
 from .agent_result_freshness import bash_kind, literal_argv
 from .agent_stall import StallMonitor
 from .agent_tool_params import canonical_arguments
@@ -50,6 +50,8 @@ class TurnProgress:
         self.passes: dict[bytes, int] = {}
         self.due: dict[bytes, int] = {}
         self.delta: dict[str, list[int]] = defaultdict(list)
+        self.investigated = False
+        self._prior_last_advance: int | None = None
         self.snapshot = ProgressSnapshot(start, pending_tools=self._pending_refs())
         if previous and followup:
             self.passes.update(previous.passes)
@@ -63,6 +65,8 @@ class TurnProgress:
     def steer(self, index: int) -> None:
         self.stalls = StallMonitor()
         self.seen.clear()
+        self.investigated = False
+        self._prior_last_advance = None
         self.snapshot = ProgressSnapshot(
             index, last_change=self.snapshot.last_change, pending_tools=self._pending_refs(),
             checks_due=tuple(self.due.values()), current_passes=tuple(self.passes.values()),
@@ -70,10 +74,13 @@ class TurnProgress:
 
     def _publish(self, **updates) -> ProgressSnapshot:
         prior = self.snapshot
+        self._prior_last_advance = prior.last_advance
         step = ProgressSnapshot(
             prior.scope, batch=prior.batch, last_advance=prior.last_advance,
             last_change=prior.last_change, pending_tools=self._pending_refs(),
             checks_due=tuple(self.due.values()), current_passes=tuple(self.passes.values()),
+            acceptance=prior.acceptance if "acceptance" not in updates else updates.pop("acceptance"),
+            goal_insights=prior.goal_insights,
             **{name: tuple(refs) for name, refs in self.delta.items()}, **updates,
         )
         self.delta.clear()
@@ -163,6 +170,8 @@ class TurnProgress:
             return
         if name == "Bash":
             launch = _Launch(index, _check(args))
+            if launch.check is None:
+                self.investigated = True
             if data.get("backgrounded"):
                 if isinstance(key := data.get("command_id"), str):
                     self.pending[key] = launch
@@ -170,10 +179,13 @@ class TurnProgress:
                 self._bash(index, data, launch)
             return
         if name == "Subagent" and data.get("status") == "started":
+            self.investigated = True
             if isinstance(key := data.get("run_id"), str):
                 self.pending[key] = _Launch(index, None)
             return
         if name in ("Glob", "Grep", "WebSearch", "HistorySearch"):
+            if name != "HistorySearch":
+                self.investigated = True
             hits = {
                 "Glob": data.get("paths"), "Grep": data.get("files") or data.get("matches"),
                 "WebSearch": data.get("results"), "HistorySearch": data.get("hits"),
@@ -186,6 +198,7 @@ class TurnProgress:
                               source=name if name == "HistorySearch" else None)
             return
         if name == "Read" and isinstance(rows := data.get("lines"), list):
+            self.investigated = True
             self._observe(index, [(name, data.get("path"), row) for row in rows]
                           or [(name, data.get("path"), "empty")], evidence=bool(rows),
                           source=(name, data.get("path")))
@@ -194,6 +207,8 @@ class TurnProgress:
             self._observe(index, [(*source, data.get("offset"), data["text"])],
                           evidence=True, source=source)
         elif name in ("WebFetch", "Subagent", "AskUserQuestion", "SubmitPlan"):
+            if name in ("WebFetch", "Subagent"):
+                self.investigated = True
             value = {
                 "WebFetch": data.get("text"), "Subagent": data.get("reply"),
                 "AskUserQuestion": data.get("answers"), "SubmitPlan": data.get("decision"),
@@ -201,10 +216,10 @@ class TurnProgress:
             if value:
                 self._observe(index, [(name, value)], evidence=True)
 
-    def step(
+    def record_step(
         self, index: int, assistant: NeutralMessage, results: Sequence[NeutralMessage],
-    ) -> ProgressSnapshot:
-        """Consume each paired result once. Never inspect a thinking or raw argument part."""
+    ) -> tuple[ProgressSnapshot, bool]:
+        """Consume paired results and publish the pre-judgment snapshot."""
         self._source = None
         interactive = False
         calls = {p.call_id: p for p in assistant.parts if isinstance(p, ToolCallPart)}
@@ -224,12 +239,72 @@ class TurnProgress:
             isinstance(p, TextPart) and p.text.strip() for p in assistant.parts
         )
         step = self._publish(answer=index if answered else None)
+        return step, interactive
+
+    def apply_goal_judgment(
+        self,
+        step: ProgressSnapshot,
+        *,
+        acceptance: str,
+        goal_relation: str | None = None,
+        new_insights: int = 0,
+        off_goal_refs: tuple[int, ...] | None = None,
+    ) -> ProgressSnapshot:
+        """Fold a goal-relative judgment into ``step`` and update ``self.snapshot``."""
+        off_goal = (
+            step.new_evidence
+            if off_goal_refs is None and goal_relation == "unrelated"
+            else (off_goal_refs or ())
+        )
+        insights = step.goal_insights + max(0, new_insights)
+        if goal_relation == "hypothesis_eliminated" and new_insights <= 0:
+            insights += 1
+        updated = replace(
+            step,
+            acceptance=acceptance,
+            goal_relation=goal_relation,
+            off_goal_evidence=off_goal,
+            goal_insights=insights,
+        )
+        refs = updated.advance_refs
+        if refs:
+            last_advance = max(refs)
+        elif goal_relation == "hypothesis_eliminated":
+            last_advance = updated.answer if updated.answer is not None else self._prior_last_advance
+            if updated.new_evidence:
+                last_advance = max(updated.new_evidence)
+            elif updated.empty_searches:
+                last_advance = max(updated.empty_searches)
+        else:
+            last_advance = self._prior_last_advance
+        updated = replace(updated, last_advance=last_advance)
+        self.snapshot = updated
+        return updated
+
+    def finish_step(
+        self,
+        step: ProgressSnapshot,
+        metrics,
+        *,
+        has_results: bool,
+        interactive: bool,
+    ) -> ProgressSnapshot:
+        """Update stall monitoring using the final (possibly goal-judged) snapshot."""
         verified = set(step.checks_passed) & step.advance_refs
-        if not results or step.changes or interactive or verified:
+        if not has_results or step.changes or interactive or verified:
             self.stalls = StallMonitor()
         else:
-            self.stalls.observe(step, self._source, assistant.request_metrics)
+            self.stalls.observe(step, self._source, metrics)
         return step
+
+    def step(
+        self, index: int, assistant: NeutralMessage, results: Sequence[NeutralMessage],
+    ) -> ProgressSnapshot:
+        """Consume each paired result once. Never inspect a thinking or raw argument part."""
+        step, interactive = self.record_step(index, assistant, results)
+        return self.finish_step(
+            step, assistant.request_metrics, has_results=bool(results), interactive=interactive
+        )
 
     def deliver(self, index: int, item: BackgroundDelivery) -> ProgressSnapshot:
         launch = self.pending.pop(background_delivery_id(item), None)
@@ -273,8 +348,29 @@ class TurnProgress:
                 end = pos + 1
                 while end < len(messages) and messages[end].role == "tool":
                     end += 1
-                self.step(index, msg, messages[pos + 1:end])
+                paired = messages[pos + 1:end]
+                step, interactive = self.record_step(index, msg, paired)
+                saved = msg.progress
+                if saved is not None and (
+                    saved.acceptance != "unknown"
+                    or saved.goal_relation is not None
+                    or saved.off_goal_evidence
+                    or saved.goal_insights
+                ):
+                    delta = max(0, saved.goal_insights - step.goal_insights)
+                    step = self.apply_goal_judgment(
+                        step,
+                        acceptance=saved.acceptance,
+                        goal_relation=saved.goal_relation,
+                        new_insights=delta,
+                        off_goal_refs=saved.off_goal_evidence,
+                    )
+                self.finish_step(
+                    step, msg.request_metrics, has_results=bool(paired), interactive=interactive
+                )
             elif msg.role == "user":
+                if msg["content"].startswith(GOAL_GUIDANCE_PREFIX):
+                    continue
                 saved = msg.progress
                 if saved and saved.closed_tools:
                     self.close_on_restart()

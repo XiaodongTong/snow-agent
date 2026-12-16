@@ -61,4 +61,5 @@ def default_reviewer_session(entry: Any, tools: Any) -> Any:
         entry,
         tools,
         primer=REVIEWER_PRIMER,
+        assess_goal=False,
     )

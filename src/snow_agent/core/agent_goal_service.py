@@ -182,10 +182,21 @@ def agent_run_goal(
 
         def reviewer_factory() -> tuple[Any, str]:
             assert reviewer_entry is not None
+            import inspect
+
+            kwargs: dict[str, Any] = {"primer": REVIEWER_PRIMER}
+            try:
+                params = inspect.signature(make_session).parameters
+                if "assess_goal" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ):
+                    kwargs["assess_goal"] = False
+            except (TypeError, ValueError):
+                pass
             reviewer_session = make_session(
                 reviewer_entry,
                 ReadOnlyAgentTools(root),
-                primer=REVIEWER_PRIMER,
+                **kwargs,
             )
             return reviewer_session, read_api_key(reviewer_entry)
 
@@ -261,10 +272,16 @@ def agent_run_goal(
         error = _stop_error(machine, controller.session_id, tools.changed_files(), runner=runner)
         attach_requested_usage(error.details, snapshot_usage)
         raise error
+    last_round = snapshot.rounds[-1] if snapshot.rounds else None
+    fallback_reply = (
+        last_round.review.summary
+        if last_round and last_round.review and last_round.review.summary
+        else (last_round.worker_reply_preview if last_round else "")
+    )
     result: dict[str, Any] = {
         "session_id": controller.session_id,
         "model": {"id": entry.id, "provider": entry.provider, "model": entry.model},
-        "reply": replies[-1] if replies else "",
+        "reply": replies[-1] if replies else fallback_reply,
         "files": [
             {"path": item.path, "change": item.change} for item in tools.changed_files()
         ],

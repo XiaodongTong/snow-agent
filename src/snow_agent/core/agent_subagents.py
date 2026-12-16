@@ -9,7 +9,12 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
-from .agent_background import BackgroundCommandManager
+from .agent_background import (
+    BackgroundCommandManager,
+    BackgroundDelivery,
+    format_background_notification,
+)
+from .agent_events import TurnCancelled, TurnFailed, TurnFinished
 from .agent_models import ModelEntry, ThinkingChoice, load_models_config, thinking_choices
 from .agent_subagent_roles import SubagentRole
 from .agent_tool_results import bounded_subagent_result
@@ -87,6 +92,44 @@ def parse_subagent_args(params: dict[str, Any]) -> tuple[str, str, bool]:
     if not isinstance(background, bool):
         raise SnowError("invalid_params", "'background' must be a boolean.")
     return role, task, background
+
+
+async def run_subagent_to_completion(child: Any, task: str, api_key: str) -> SubagentOutcome:
+    """Run a private initial turn and settle all of its background continuations."""
+    notifications: tuple[BackgroundDelivery, ...] = ()
+    try:
+        while True:
+            terminal: TurnFinished | TurnFailed | TurnCancelled | None = None
+            async for event in child.run_turn(
+                task, api_key, initial_notifications=notifications
+            ):
+                if isinstance(event, (TurnFinished, TurnFailed, TurnCancelled)):
+                    terminal = event
+            if isinstance(terminal, TurnFailed):
+                return SubagentOutcome("failed", error=(terminal.code, terminal.message))
+            if isinstance(terminal, TurnCancelled):
+                return SUBAGENT_CANCELLED
+            if not isinstance(terminal, TurnFinished):
+                raise SnowError("model_stream_interrupted", "The subagent turn did not finish.")
+            delivery = None
+            while child._background and not child._cancel_event.is_set():
+                delivery = child._background.pop_next_delivery()
+                if delivery is not None:
+                    break
+                if not (
+                    child._background.has_running or child._background.has_pending_deliveries
+                ):
+                    break
+                await child._background.wait_for_change(cancel_event=child._cancel_event)
+            if child._cancel_event.is_set():
+                return SUBAGENT_CANCELLED
+            if delivery is None:
+                return SubagentOutcome("completed", reply=terminal.reply)
+            task = format_background_notification(delivery)
+            notifications = (delivery,)
+    finally:
+        await child.close_subagents()
+        await asyncio.to_thread(child.terminate_all_background, reset=True)
 
 
 @dataclass

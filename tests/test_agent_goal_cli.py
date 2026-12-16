@@ -672,9 +672,8 @@ def test_goal_reviewer_model_not_found(
     assert payload["error"]["code"] == "model_not_found"
 
 
-@pytest.mark.parametrize("goal", [False, True])
 def test_stall_saves_pairs_for_new_input_without_acceptance(
-    models_yaml, workspace, adapter_scripts, capsys, goal
+    models_yaml, workspace, adapter_scripts, capsys
 ):
     made = adapter_scripts(
         lambda e: StepAdapter(e, [
@@ -684,16 +683,12 @@ def test_stall_saves_pairs_for_new_input_without_acceptance(
         lambda e: StepAdapter(e, [("say", "continued")]),
     )
     args = ["--config", str(models_yaml), "--cwd", str(workspace), "--json"]
-    task = ["--goal", "draft", "--check", "touch verified"] if goal else ["--task", "draft"]
-    code, payload = json_out(capsys, "agent", "run", *task, *args)
+    code, payload = json_out(capsys, "agent", "run", "--task", "draft", *args)
     assert code == 1 and payload["error"]["code"] == "turn_stalled"
     details = payload["error"]["details"]
     assert details["stall_reason"] == "repeated_failure"
     assert details["files"] == [{"path": "draft", "change": "created"}]
-    assert not (workspace / "verified").exists() and len(made) == 1
-    if goal:
-        assert details["goal"]["status"] == "failed"
-        assert details["goal"]["rounds_completed"] == 0
+    assert len(made) == 1
     sid = details["session_id"]
     code, saved = json_out(capsys, "agent", "sessions", "show", sid, "--messages", "--json")
     assert code == 0 and saved["messages"][-1]["role"] == "tool"
@@ -701,3 +696,61 @@ def test_stall_saves_pairs_for_new_input_without_acceptance(
     code, reply = json_out(capsys, "agent", "run", "--session", sid, "--task", "new", *args)
     assert code == 0 and reply["reply"] == "continued" and reply["session_id"] == sid
     assert len(made) == 2 and made[1].request_no == 1
+
+
+def test_goal_worker_stall_still_runs_checks_and_review_for_delivery_or_gaps(
+    models_yaml, workspace, adapter_scripts, capsys
+):
+    # Outcome 1: worker stalls after writing the deliverable, yet checks and
+    # independent reviewer still run and confirm the goal can be delivered.
+    made = adapter_scripts(
+        lambda e: StepAdapter(e, [
+            ("write", "draft", "complete deliverable"),
+            ("call", "Read", {"file_path": "missing"}),
+        ]),
+        lambda e: StepAdapter(e, [("json", ACHIEVED)]),
+    )
+    args = ["--config", str(models_yaml), "--cwd", str(workspace), "--json"]
+    code, payload = json_out(
+        capsys, "agent", "run", "--goal", "draft", "--check", "touch verified", *args
+    )
+    assert code == 0, payload
+    assert (workspace / "verified").exists()
+    assert payload["goal"]["status"] == "achieved"
+    assert payload["goal"]["rounds_completed"] == 1
+    assert payload["goal"]["rounds"][0]["worker_stall_reason"] == "repeated_failure"
+    assert len(made) == 2
+
+    # Outcome 2: worker stalls with missing work; reviewer reports concrete gaps
+    # and the next round receives them and finishes the goal.
+    (workspace / "verified").unlink()
+    made2 = adapter_scripts(
+        lambda e: StepAdapter(e, [
+            *[("call", "Read", {"file_path": "missing"})] * 7,
+            ("write", "final.md", "evidence"),
+            ("say", "completed with evidence"),
+        ]),
+        lambda e: StepAdapter(e, [(
+            "json",
+            {
+                "verdict": "continue",
+                "summary": "missing final evidence",
+                "gaps": ["inspect order_service.py for idempotency check"],
+                "evidence": [],
+            },
+        )]),
+        lambda e: StepAdapter(e, [("json", ACHIEVED)]),
+    )
+    code2, payload2 = json_out(
+        capsys, "agent", "run", "--goal", "investigate draft",
+        "--check", "touch verified", "--max-rounds", "3", *args,
+    )
+    assert code2 == 0, payload2
+    assert (workspace / "verified").exists()
+    assert payload2["goal"]["status"] == "achieved"
+    assert payload2["goal"]["rounds_completed"] == 2
+    assert payload2["goal"]["rounds"][0]["worker_stall_reason"] == "repeated_failure"
+    assert payload2["goal"]["rounds"][0]["review"]["gaps"] == [
+        "inspect order_service.py for idempotency check"
+    ]
+    assert len(made2) == 5

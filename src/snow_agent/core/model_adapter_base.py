@@ -128,6 +128,19 @@ class ModelAdapter:
         async for event in self._stream(history, tools, api_key, thinking=thinking):
             yield canonical_event(event)
 
+    async def assess_goal(
+        self,
+        history: Sequence[NeutralMessage | Mapping[str, Any]],
+        api_key: str,
+        *,
+        thinking: ThinkingChoice | None = None,
+    ) -> AsyncIterator[
+        TextDelta | ThinkingDelta | ToolCall | ToolCallInvalid | AssistantDone | StreamDone
+    ]:
+        """Run one private, tool-free goal-assessment request on this adapter."""
+        async for event in self.stream(history, (), api_key, thinking=thinking):
+            yield event
+
     async def _stream(
         self,
         history: Sequence[NeutralMessage | Mapping[str, Any]],

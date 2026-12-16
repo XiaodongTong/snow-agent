@@ -20,6 +20,7 @@ def _build_session(
     initial_history: Any = (),
     session_id: str | None = None,
     system_prompt: str | None = None,
+    assess_goal: bool = True,
 ) -> Any:
     """The AgentSession construction seam; tests replace this with a fake."""
     from ..agent_loop import AgentSession
@@ -33,6 +34,7 @@ def _build_session(
         initial_history=initial_history,
         session_id=session_id,
         system_prompt=system_prompt,
+        assess_goal=assess_goal,
     )
 
 
@@ -47,6 +49,7 @@ def _call_session_factory(
     initial_history: Any = (),
     session_id: str | None = None,
     system_prompt: str | None = None,
+    assess_goal: bool | None = None,
 ) -> Any:
     """Invoke the session factory seam, passing only accepted keyword args.
 
@@ -59,14 +62,17 @@ def _call_session_factory(
     except (TypeError, ValueError):
         return factory(entry, tools, limits, primer)
     kwargs = {}
-    for name, value in (
+    pairs: list[tuple[str, Any]] = [
         ("limits", limits),
         ("primer", primer),
         ("thinking", thinking),
         ("initial_history", initial_history),
         ("session_id", session_id),
         ("system_prompt", system_prompt),
-    ):
+    ]
+    if assess_goal is not None:
+        pairs.append(("assess_goal", assess_goal))
+    for name, value in pairs:
         if name in params:
             kwargs[name] = value
     if not kwargs:

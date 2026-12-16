@@ -130,6 +130,8 @@ class GoalRoundRecord:
     stalled: bool
     duration_ms: int
     steering_applied: tuple[str, ...]
+    goal_progress: bool = False
+    worker_stall_reason: str | None = None
 
     @property
     def passed_checks(self) -> int:
@@ -350,22 +352,26 @@ def is_round_stalled(
     *,
     git_changed: bool,
 ) -> bool:
-    """Whether this not-yet-achieved round made no progress.
+    """Whether this not-yet-achieved round made no progress toward the goal.
 
-    A round is stalled when it produced zero output - no tracked file
-    changes, no newly passing check and no workspace (git) change - or when
-    it repeats the previous round's exact failure fingerprint.
+    A round is progressed when it changed tracked files, passed more checks,
+    changed the git workspace, or gained new goal-relevant insights (such as
+    newly eliminated necessary hypotheses). Repeating the previous round's
+    failure fingerprint without new goal-relevant insight counts as stalled.
     """
     passed_before = previous.passed_checks if previous is not None else 0
+    has_goal_insight = record.goal_progress
     zero_output = (
         len(record.files) == 0
         and record.passed_checks <= passed_before
         and not git_changed
+        and not has_goal_insight
     )
     repeated = (
         previous is not None
         and record.failure_fingerprint is not None
         and record.failure_fingerprint == previous.failure_fingerprint
+        and not has_goal_insight
     )
     return zero_output or repeated
 
@@ -572,6 +578,7 @@ def build_reviewer_prompt(
     total_files: tuple[FileChange, ...],
     worker_reply_preview: str,
     checks: tuple[CheckOutcome, ...],
+    worker_stall_reason: str | None = None,
 ) -> str:
     """The reviewer's structured prompt: evidence over self-reporting."""
     def _files(files: tuple[FileChange, ...]) -> str:
@@ -580,9 +587,9 @@ def build_reviewer_prompt(
         return "\n".join(f"  - {item.path} ({item.change})" for item in files)
 
     parts = [
-        "You are an independent, read-only reviewer for an iterative coding"
-        " goal. Verify the workspace yourself with Glob, Grep and Read;"
-        " never trust the worker's summary alone.",
+        "You are an independent, read-only reviewer for an iterative"
+        " goal. Verify claims against the workspace yourself with Glob, Grep"
+        " and Read; never trust the worker's summary alone.",
         "",
         f"Goal (round {round_no}):",
         objective,
@@ -602,19 +609,28 @@ def build_reviewer_prompt(
         for check in checks:
             label = "timed out" if check.timed_out else f"exit {check.exit_code}"
             parts.append(f"  - `{check.command}` -> {label} ({check.duration_ms}ms)")
-    parts.append("Worker's final reply (preview):")
+    if worker_stall_reason:
+        parts.append(
+            f"Worker round stopped early due to stall ({worker_stall_reason});"
+            " judge from the workspace, checks and collected findings whether"
+            " the goal can already be delivered or list which key evidence /"
+            " work is still missing."
+        )
+    parts.append("Worker's final reply or collected findings (preview):")
     parts.append(worker_reply_preview or "  (empty)")
     parts.append(
         "Check the goal's actual requirements against the workspace files"
-        " and the check results. Reply with ONLY one JSON object (it may be"
+        " and the check results (for analysis-only goals that forbid code"
+        " changes, verify that the worker's evidence and recommendations"
+        " match the actual code). Reply with ONLY one JSON object (it may be"
         ' wrapped in a ```json fence) of the form:\n'
         '{"verdict": "achieved | continue | blocked",'
         ' "summary": "<one objective sentence>",'
-        ' "gaps": ["<unmet requirement, defect location or missing test>"],'
+        ' "gaps": ["<unmet requirement, defect location or missing evidence>"],'
         ' "evidence": ["<file path / symbol / check you actually verified>"]}\n'
         'Use "achieved" only when every requirement is met with no open gaps,'
-        ' "continue" with concrete gaps when work remains, and "blocked" when'
-        " only a human decision can proceed."
+        ' "continue" with concrete gaps when work or evidence remains, and'
+        ' "blocked" when only a human decision can proceed.'
     )
     return "\n".join(parts)
 
@@ -922,15 +938,19 @@ def review_to_public_dict(verdict: ReviewVerdict | None) -> dict[str, Any] | Non
 
 
 def round_to_public_dict(record: GoalRoundRecord) -> dict[str, Any]:
-    return {
+    data: dict[str, Any] = {
         "round_no": record.round_no,
         "files": [{"path": item.path, "change": item.change} for item in record.files],
         "checks": [check_to_public_dict(item) for item in record.checks],
         "review": review_to_public_dict(record.review),
         "stalled": record.stalled,
+        "goal_progress": record.goal_progress,
         "duration_ms": record.duration_ms,
         "steering_applied": list(record.steering_applied),
     }
+    if record.worker_stall_reason is not None:
+        data["worker_stall_reason"] = record.worker_stall_reason
+    return data
 
 
 def goal_to_public_dict(snapshot: GoalSnapshot) -> dict[str, Any]:

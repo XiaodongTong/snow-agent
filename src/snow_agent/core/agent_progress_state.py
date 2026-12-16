@@ -9,10 +9,18 @@ STALL_REASONS = {
     "tool_failures": "consecutive failing batches without progress",
     "empty_search": "consecutive empty searches without progress",
     "no_progress": "consecutive batches without new evidence, changes or checks",
+    "off_goal_exploration": "consecutive batches expanding outside the user's goal",
+    "insufficient_evidence": "repeated candidate answers missing key evidence for the user's goal",
     "sparse_progress": "progress in at most a quarter of recent tool batches",
     "costly_exploration": "sustained high token use across many evidence sources",
     "rising_exploration_cost": "exploration token use rose another 50% or more after warning",
 }
+
+ACCEPTANCE_STATES = ("unknown", "insufficient", "ready", "satisfied")
+GOAL_RELATIONS = ("advancing", "hypothesis_eliminated", "unrelated", "no_new_info")
+GOAL_GUIDANCE_PREFIX = "[Snow Goal Assessment]"
+
+_OPTIONAL_FIELDS = frozenset({"acceptance", "goal_relation", "off_goal_evidence", "goal_insights"})
 
 
 @dataclass(frozen=True)
@@ -26,6 +34,7 @@ class ProgressSnapshot:
     # Deltas at this boundary, in model call order.
     deliveries: tuple[int, ...] = ()
     new_evidence: tuple[int, ...] = ()
+    off_goal_evidence: tuple[int, ...] = ()
     repeated: tuple[int, ...] = ()
     repeat_sources: tuple[int, ...] = ()
     empty_searches: tuple[int, ...] = ()
@@ -41,22 +50,33 @@ class ProgressSnapshot:
     checks_due: tuple[int, ...] = ()
     current_passes: tuple[int, ...] = ()
     stall_reason: str | None = None
+    acceptance: str = "unknown"
+    goal_relation: str | None = None
+    goal_insights: int = 0
 
     @property
     def advance_refs(self) -> set[int]:
         checks = set(self.checks_passed).intersection(self.current_passes)
-        return checks.difference(self.repeated).union(self.new_evidence, self.changes)
+        evidence = set(self.new_evidence).difference(self.off_goal_evidence)
+        return checks.difference(self.repeated).union(evidence, self.changes)
 
     @property
     def advanced(self) -> bool:
+        if self.goal_relation == "unrelated":
+            checks = set(self.checks_passed).intersection(self.current_passes)
+            return bool(checks.difference(self.repeated) or self.changes)
+        if self.goal_relation == "hypothesis_eliminated":
+            return True
         return bool(self.advance_refs)
 
     @property
     def remaining(self) -> tuple[str, ...]:
-        """Observable conditions only. No inference about natural-language intent."""
+        """Observable work conditions plus goal-evidence readiness."""
         reasons = []
         if self.answer is None:
             reasons.append("answer")
+        if self.acceptance == "insufficient":
+            reasons.append("evidence")
         if self.pending_tools:
             reasons.append("tool_results")
         if self.checks_due:
@@ -67,13 +87,13 @@ class ProgressSnapshot:
 
     @property
     def can_finish(self) -> bool:
-        """Advisory readiness under known conditions, independent of loop control."""
+        """Whether the turn has a verified-ready answer and no outstanding conditions."""
         return not self.remaining
 
     def public(self) -> dict:
         return dict(
             asdict(self), advanced=self.advanced, remaining=self.remaining,
-            can_finish=self.can_finish, acceptance="unknown",
+            can_finish=self.can_finish,
         )
 
     @classmethod
@@ -83,10 +103,23 @@ class ProgressSnapshot:
             return None
         values = {}
         for field in fields(cls):
+            present = field.name in data
             value = data.get(field.name)
+            if not present and field.name in _OPTIONAL_FIELDS:
+                continue
             if field.name == "stall_reason":
                 if isinstance(value, str) and value in STALL_REASONS:
                     values[field.name] = value
+            elif field.name == "acceptance":
+                if not isinstance(value, str) or value not in ACCEPTANCE_STATES:
+                    return None
+                values[field.name] = value
+            elif field.name == "goal_relation":
+                if value is None:
+                    continue
+                if not isinstance(value, str) or value not in GOAL_RELATIONS:
+                    return None
+                values[field.name] = value
             elif field.default == ():
                 if not isinstance(value, list) or any(type(i) is not int or i < 0 for i in value):
                     return None

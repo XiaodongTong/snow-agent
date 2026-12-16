@@ -223,3 +223,43 @@ def test_web_search_new_hits_and_empty_results(tmp_path, monkeypatch):
     assert search.empty_searches == (2, 3) and search.repeated == (3, 6)
     assert search.new_evidence == (4, 5)
     assert not final.can_finish and final.remaining == ("answer",)
+
+
+def test_goal_judgment_fields_update_advanced_acceptance_and_decode():
+    from snow_agent.core.agent_progress_state import ProgressSnapshot
+
+    # Unrelated newly read files do not count as advancing toward the goal.
+    off_goal = ProgressSnapshot(
+        scope=0, batch=2, last_advance=2, new_evidence=(4,),
+        off_goal_evidence=(4,), acceptance="ready", goal_relation="unrelated", goal_insights=1,
+    )
+    assert not off_goal.advanced and not off_goal.advance_refs
+    assert off_goal.public()["acceptance"] == "ready"
+    assert off_goal.remaining == ("answer",) and not off_goal.can_finish
+
+    # Candidate answer lacking key evidence cannot finish.
+    premature = ProgressSnapshot(
+        scope=0, batch=1, answer=3, acceptance="insufficient", goal_relation="no_new_info",
+    )
+    assert premature.remaining == ("evidence",) and not premature.can_finish
+    assert premature.public()["acceptance"] == "insufficient"
+
+    # Hypothesis elimination counts as goal-directed progress even without raw file reads.
+    elim = ProgressSnapshot(
+        scope=0, batch=3, empty_searches=(6,), acceptance="insufficient",
+        goal_relation="hypothesis_eliminated", goal_insights=2,
+    )
+    assert elim.advanced and elim.goal_insights == 2
+
+    # Round-trip decode accepts new fields, stays backward-compatible when omitted,
+    # and rejects invalid enum values.
+    payload = json.loads(json.dumps(off_goal.public()))
+    assert ProgressSnapshot.decode(payload) == off_goal
+    legacy = {
+        k: v for k, v in payload.items()
+        if k not in {"acceptance", "goal_relation", "off_goal_evidence", "goal_insights"}
+    }
+    decoded_legacy = ProgressSnapshot.decode(legacy)
+    assert decoded_legacy is not None and decoded_legacy.acceptance == "unknown"
+    assert ProgressSnapshot.decode({**payload, "acceptance": "bogus"}) is None
+    assert ProgressSnapshot.decode({**payload, "goal_relation": "bogus"}) is None
