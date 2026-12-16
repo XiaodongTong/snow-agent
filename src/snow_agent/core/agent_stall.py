@@ -18,6 +18,7 @@ class _Batch:
     advanced: bool
     source: bytes | None
     tokens: int | None
+    goal_progress: bool = False
 
 
 class StallMonitor:
@@ -26,7 +27,7 @@ class StallMonitor:
     def __init__(self) -> None:
         self.window: deque[_Batch] = deque(maxlen=24)
         self.delivery_grace = False
-        self.idle = self.failed = self.repeated = self.empty = 0
+        self.idle = self.failed = self.repeated = self.empty = self.off_goal = 0
         self.sparse = 0
         self.cost_warning: tuple[int, float] | None = None
         self.baseline: float | None = None
@@ -68,27 +69,36 @@ class StallMonitor:
         self, step: ProgressSnapshot, source: bytes | None, metrics: RequestMetrics | None
     ) -> None:
         self.warning = self.stop = None
+        goal_progress = step.goal_relation in ("advancing", "hypothesis_eliminated")
         if step.advanced:
             self.delivery_grace = False
         self.idle = 0 if step.advanced else self.idle + 1
         self.failed = self.failed + 1 if self.idle and step.failures else 0
         self.repeated = self.repeated + 1 if self.idle and step.repeated_failures else 0
         self.empty = self.empty + 1 if self.idle and step.empty_searches else 0
+        self.off_goal = (
+            self.off_goal + 1 if self.idle and step.goal_relation == "unrelated" else 0
+        )
 
         tokens = None
         if metrics:
             tokens = metrics.reasoning_tokens
             if tokens is None:
                 tokens = metrics.output_tokens
-        self.window.append(_Batch(step.advanced, source, tokens))
+        self.window.append(_Batch(step.advanced, source, tokens, goal_progress=goal_progress))
         recent = list(self.window)
         self._check_cost(recent, step.batch)
 
         # A few isolated hits must not mask a long run of mostly stale batches.
-        sparse = len(recent) >= 18 and sum(item.advanced for item in recent) * 4 <= len(recent)
+        sparse = (
+            not goal_progress
+            and len(recent) >= 18
+            and sum(item.advanced for item in recent) * 4 <= len(recent)
+        )
         self.sparse = self.sparse + 1 if sparse else 0
         for reason, count, warn, stop in (
             ("repeated_failure", self.repeated, 3, 6),
+            ("off_goal_exploration", self.off_goal, 2, 4),
             ("tool_failures", self.failed, 5, 10),
             ("empty_search", self.empty, 8, 16),
             ("no_progress", self.idle, 8, 16),
@@ -104,11 +114,15 @@ class StallMonitor:
         """Require sustained high cost and continued breadth, including after warning."""
         if len(recent) < 16:
             return
+        tail = recent[-6:]
+        # Systematic hypothesis elimination or confirmed goal progress is productive work.
+        if any(item.goal_progress for item in tail):
+            self.cost_warning = None
+            return
         if self.baseline is None:
             first = [b.tokens for b in recent[:4] if b.tokens is not None]
             self.baseline = median(first) if len(first) >= 3 else 4096
         threshold = min(4096, max(1024, 3 * self.baseline))
-        tail = recent[-6:]
         costs = [b.tokens for b in tail if b.tokens is not None]
         if (
             len({b.source for b in recent[-16:] if b.source}) < 8

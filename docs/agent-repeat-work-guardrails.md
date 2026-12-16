@@ -247,18 +247,19 @@ Anthropic 在《Building effective agents》里说，Agent 在执行中要不断
 
 只看"测试通过了吗"是不够的，必须看"**这次通过的测试，晚于最后一次改动吗**"。
 
-**产出物**：每个已配对步骤结束时发布一份不可变快照，包含可观察的剩余条件：
+**产出物**：每个已配对步骤结束时发布一份不可变快照，结合目标判断记录剩余条件：
 
 ```
-  剩余条件（都是可观察的，不猜意图）：
+  剩余条件：
     answer          还没有产出最终回答
+    evidence        相对用户目标仍缺少关键证据（会阻断不完整回答结项）
     tool_results    还有工具在途 / 后台未交付
     recheck         有检查需要重跑（改过代码，旧的绿灯作废）
     verify_changes  有变更但一次检查都没通过
-  全部为空 ⇒ 可以收尾
+  全部为空 ⇒ 可以收尾（can_finish 参与循环控制）
 ```
 
-本项目对应实现：`core/agent_progress.py`（进度快照、事实指纹、检查时序）、`core/agent_result_freshness.py`（旧证据是否被新观测取代）。
+本项目对应实现：`core/agent_progress.py`（进度快照、事实指纹、检查时序）、`core/agent_goal_assess.py`（目标相关推进与交付就绪判断）、`core/agent_result_freshness.py`（旧证据是否被新观测取代）。
 
 ### 4.4 L3 检测：什么时候该叫停
 
@@ -271,21 +272,23 @@ Anthropic 在自己的多 Agent 系统里列出的早期失败模式，第一条
 他们靠提示词缓解。但**提示词是概率性的**。工程上更硬的手段是分级检测：
 
 ```
-  每个已配对工具批完成后评估一次：
-      有新证据 / 有变更 / 有通过且有效的检查  ⇒ 推进，重置所有计数
-      否则                                ⇒ 累加对应类型的计数
+  每个已配对工具批完成后结合目标判断评估一次：
+      有目标相关新证据 / 排除必要假设 / 有变更 / 有通过且有效的检查  ⇒ 推进，重置计数
+      与目标无关的新读取 / 空搜 / 失败 / 重复                      ⇒ 不算推进，累加计数（证据已齐备时转入交付）
 
-  ┌──────────────────┬───────┬───────┬────────────────────────┐
-  │ 停滞原因          │ 警告  │ 停止  │ 触发条件                │
-  ├──────────────────┼───────┼───────┼────────────────────────┤
-  │ repeated_failure │  3    │  6    │ 同一失败反复出现         │
-  │ tool_failures    │  5    │ 10    │ 连续批次都在失败         │
-  │ empty_search     │  8    │ 16    │ 连续空搜索               │
-  │ no_progress      │  8    │ 16    │ 连续批次无新证据         │
-  │ sparse_progress  │  1    │  7    │ 18 批窗口内推进 ≤ 1/4    │
-  │ costly_exploration│ warn │       │ 持续高 token + 来源广度   │
-  │ rising_cost      │      │ stop  │ 警告后成本又涨 ≥50%       │
-  └──────────────────┴───────┴───────┴────────────────────────┘
+  ┌───────────────────────┬───────┬───────┬────────────────────────────┐
+  │ 停滞原因               │ 警告  │ 停止  │ 触发条件                    │
+  ├───────────────────────┼───────┼───────┼────────────────────────────┤
+  │ repeated_failure      │  3    │  6    │ 同一失败反复出现             │
+  │ off_goal_exploration  │  2    │  4    │ 连续扩大与用户目标无关的范围  │
+  │ tool_failures         │  5    │ 10    │ 连续批次都在失败             │
+  │ empty_search          │  8    │ 16    │ 连续空搜索                   │
+  │ no_progress           │  8    │ 16    │ 连续批次无目标推进           │
+  │ sparse_progress       │  1    │  7    │ 18 批窗口内推进 ≤ 1/4        │
+  │ costly_exploration    │ warn  │       │ 持续高 token + 来源广度      │
+  │ rising_cost           │       │ stop  │ 警告后成本又涨 ≥50%（排除假设免停）│
+  │ insufficient_evidence │       │ stop  │ 多次交出缺少关键证据的回答    │
+  └───────────────────────┴───────┴───────┴────────────────────────────┘
 ```
 
 三个设计要点：
@@ -421,7 +424,7 @@ Anthropic 建议收集的指标（可直接借用）：
 | --- | --- | --- |
 | L0 无害化 | `core/agent_tools.py`、`core/agent_web_tools.py` | 写操作幂等（`unchanged`）、不可逆动作需确认（`SubmitPlan`/`AskUserQuestion`） |
 | L1 去重 | `core/agent_result_compaction.py`、`core/agent_result_freshness.py` | 内容指纹、重复搜索结果引用同一保留记录、参数规范化 |
-| L2 记账 | `core/agent_progress.py`、`core/agent_progress_state.py` | 进度快照、事实指纹、检查时序、剩余条件 |
+| L2 记账 | `core/agent_progress.py`、`core/agent_progress_state.py`、`core/agent_goal_assess.py` | 进度快照、事实指纹、检查时序、目标推进与交付就绪判断 |
 | L3 检测 | `core/agent_stall.py` | 分级停滞阈值、警告注入、后台等待、停滞保留结果 |
 | L4 阻断 | `core/agent_goal_service.py`、`core/agent_goal_verify.py` | `--max-rounds` / `--max-stalls` / `--max-duration` 三道硬护栏 |
 | L5 恢复 | `core/agent_loop.py`、`core/agent_session_codec.py`、`core/agent_recovery.py` | 轮次快照回滚、已配对边界、检查点与限额续接、后台进程重启后失效处理 |

@@ -12,6 +12,7 @@ from .agent_events import ToolCallStarted
 from .agent_plan import READ_ONLY_TOOLS
 from .agent_request_metrics import RequestTimer
 from .agent_tool_cancel import stop_requested
+from .agent_tool_results import bounded_tool_result
 from .agent_tool_schemas import HISTORY_SCHEMAS
 from .model_messages import ToolCall, ToolCallInvalid
 
@@ -44,6 +45,38 @@ class Completed:
     display: dict[str, Any] | None
     start: int
     end: int
+
+
+def execute_tool_call(
+    tools: Any, call: Call, view: Any, max_bytes: int
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Execute one call and consume display metadata on the same worker thread."""
+    display = None
+    if isinstance(call, ToolCall):
+        try:
+            if view and call.name in HISTORY_SCHEMAS and tools.allows(call.name):
+                result = view.execute(call.name, call.arguments)
+            else:
+                result = tools.execute(call.name, call.arguments)
+        except Exception:  # Never send exception text or discard sibling results.
+            result = {
+                "ok": False,
+                "error": {"code": "tool_execution_failed", "message": "Tool execution failed."},
+            }
+        if call.name in ("Write", "Edit"):
+            take_display = getattr(tools, "take_last_display", None)
+            if callable(take_display):
+                display = take_display()
+    else:
+        result = {
+            "ok": False,
+            "error": {
+                "code": "invalid_params",
+                "message": "Tool arguments were not valid JSON;"
+                " resend the call with a JSON object.",
+            },
+        }
+    return bounded_tool_result(result, max_bytes, tool=call.name), display
 
 
 async def run_batch(

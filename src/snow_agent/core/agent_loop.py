@@ -39,6 +39,7 @@ from .agent_events import (
     TurnFinished,
     UsageUpdated,
 )
+from .agent_goal_assess import GoalAssessment, GoalTrack
 from .agent_history import HistoryView
 from .agent_inbox import InboxItem, SessionInbox
 from .agent_models import ModelEntry, ThinkingChoice, read_api_key
@@ -51,15 +52,14 @@ from .agent_request_metrics import RequestTimer
 from .agent_session_codec import new_session_id
 from .agent_subagent_roles import SubagentRoles, plan_roles
 from .agent_subagents import (
-    SUBAGENT_CANCELLED,
-    SubagentOutcome,
     SubagentRuns,
     SubagentTree,
     parse_subagent_args,
     resolve_subagent_model,
+    run_subagent_to_completion,
 )
 from .agent_summary import Checkpoint
-from .agent_tool_batch import run_batch
+from .agent_tool_batch import execute_tool_call, run_batch
 from .agent_tool_results import bounded_tool_result
 from .agent_tool_schemas import HISTORY_SCHEMAS
 from .agent_tools import FileChange, WorkspaceTools
@@ -121,6 +121,7 @@ class AgentSession:
         subagent_tree: SubagentTree | None = None,
         depth: int = 0,
         session_id: str | None = None,
+        assess_goal: bool = True,
     ) -> None:
         self._entry = entry
         self._tools = tools
@@ -163,6 +164,8 @@ class AgentSession:
         self._write_primer()
         self._history.extend(normalized_initial)
         self._progress = self._committed_progress = TurnProgress()
+        self._assess_goal = assess_goal and depth == 0
+        self._goal_track = self._committed_goal_track = GoalTrack()
         self._cancel_event = asyncio.Event()
         self.checkpoint: Checkpoint | None = None
         self._reduce_results = False
@@ -213,6 +216,14 @@ class AgentSession:
     def progress_snapshot(self) -> ProgressSnapshot:
         """Most recent paired step or delivery, scoped to the latest input."""
         return self._progress.snapshot
+
+    @property
+    def goal_assessment(self) -> GoalAssessment | None:
+        return self._goal_track.last_assessment
+
+    @property
+    def goal_track(self) -> GoalTrack:
+        return self._goal_track
 
     @property
     def usage_snapshot(self) -> ContextUsageSnapshot:
@@ -405,49 +416,12 @@ class AgentSession:
                 background=background,
                 tree=tree,
                 limit=self._limits.max_tool_result_bytes,
-                drive=lambda: child._run_to_completion(task, key),
+                drive=lambda: run_subagent_to_completion(child, task, key),
                 cancel=child.cancel,
             )
         except SnowError as err:
             result = {"ok": False, "error": {"code": err.code, "message": err.message}}
             return bounded_tool_result(result, self._limits.max_tool_result_bytes)
-
-    async def _run_to_completion(self, task: str, api_key: str) -> SubagentOutcome:
-        """Run a private initial turn and settle all of its background continuations."""
-        notifications: tuple[BackgroundDelivery, ...] = ()
-        try:
-            while True:
-                terminal: TurnFinished | TurnFailed | TurnCancelled | None = None
-                async for event in self.run_turn(
-                    task, api_key, initial_notifications=notifications
-                ):
-                    if isinstance(event, (TurnFinished, TurnFailed, TurnCancelled)):
-                        terminal = event
-                if isinstance(terminal, TurnFailed):
-                    return SubagentOutcome("failed", error=(terminal.code, terminal.message))
-                if isinstance(terminal, TurnCancelled):
-                    return SUBAGENT_CANCELLED
-                if not isinstance(terminal, TurnFinished):
-                    raise SnowError("model_stream_interrupted", "The subagent turn did not finish.")
-                delivery = None
-                while self._background and not self._cancel_event.is_set():
-                    delivery = self._background.pop_next_delivery()
-                    if delivery is not None:
-                        break
-                    if not (
-                        self._background.has_running or self._background.has_pending_deliveries
-                    ):
-                        break
-                    await self._background.wait_for_change(cancel_event=self._cancel_event)
-                if self._cancel_event.is_set():
-                    return SUBAGENT_CANCELLED
-                if delivery is None:
-                    return SubagentOutcome("completed", reply=terminal.reply)
-                task = format_background_notification(delivery)
-                notifications = (delivery,)
-        finally:
-            await self.close_subagents()
-            await asyncio.to_thread(self.terminate_all_background, reset=True)
 
     def _interrupt_tools(self) -> None:
         """Interrupt the tool set if it supports it (terminates a running Bash).
@@ -547,6 +521,7 @@ class AgentSession:
             self.checkpoint = compactor.current
             self._reduce_results = compactor.reduce_results
             self._committed_progress = self._progress
+            self._committed_goal_track = self._goal_track
             committed = True
             return self._usage_tracker.finish_turn()
 
@@ -569,6 +544,10 @@ class AgentSession:
             self._progress = TurnProgress(
                 start, self._committed_progress, followup=bool(initial_notifications)
             )
+            self._goal_track = self._committed_goal_track.copy()
+            self._goal_track.begin_turn()
+            if not initial_notifications and pending is None:
+                self._goal_track.reset_scope()
             if pending is None:
                 user = neutral_user_message(user_text)
                 for item in initial_notifications:
@@ -645,8 +624,12 @@ class AgentSession:
                 project = self._project()
                 if project is not None:
                     project.commit()
+                send_msgs, send_tools = (
+                    self._goal_track.prepare_send(request.messages, request.tools)
+                    if self._assess_goal else (request.messages, request.tools)
+                )
                 stream = self._adapter.stream(
-                    request.messages, request.tools, api_key, thinking=self._thinking
+                    send_msgs, send_tools, api_key, thinking=self._thinking
                 )
                 anext_task: asyncio.Future[Any] | None = None
                 cancel_task = loop.create_task(self._cancel_event.wait())
@@ -777,12 +760,13 @@ class AgentSession:
                 retried = False
                 request_no += 1
                 response = normalize_neutral_message(assistant_message)
+                ans_index = len(self._history) - self._primer_count + len(response) - 1
+                ans_metrics = timer.metrics(request_no, request.budget) if not batch else None
+                ans_step = None
                 if not batch:
+                    ans_step, _ = self._progress.record_step(ans_index, response[-1], ())
                     response[-1] = replace(
-                        response[-1], request_metrics=timer.metrics(request_no, request.budget),
-                        progress=self._progress.step(
-                            len(self._history) - self._primer_count, response[-1], ()
-                        ),
+                        response[-1], request_metrics=ans_metrics, progress=ans_step,
                     )
                 view = None
                 if self._depth == 0 and isinstance(self._tools, AgentTools) and any(
@@ -800,7 +784,6 @@ class AgentSession:
                 )
                 yield UsageUpdated(self._usage_tracker.snapshot())
                 if not batch:
-                    # A steer or background completion can extend a tool-free step.
                     if self._cancel_event.is_set():
                         yield await self._cancel_turn(
                             snapshot, before_files, injected_steers, turn_token
@@ -815,6 +798,44 @@ class AgentSession:
                         if bg_notifs:
                             yield BackgroundNotificationDelivered(notifications=bg_notifs)
                         continue
+                    assert ans_step is not None
+                    if self._assess_goal:
+                        ans_step, decision, pushback = (
+                            await self._goal_track.evaluate_session_answer(
+                                self, ans_step, "".join(text_parts),
+                                request.tools, api_key, compactor.policy(api_key),
+                            )
+                        )
+                        if self._cancel_event.is_set():
+                            yield await self._cancel_turn(
+                                snapshot, before_files, injected_steers, turn_token
+                            )
+                            return
+                        if self._inbox.has_steers:
+                            steers = self._drain_steers_at_safe_boundary(injected_steers)
+                            if steers:
+                                save_boundary()
+                                yield SteerInjected(items=steers)
+                            continue
+                        pos = self._primer_count + ans_index
+                        self._history[pos] = replace(self._history[pos], progress=ans_step)
+                        if decision == "pushback" and pushback:
+                            self._history.append(neutral_user_message(pushback))
+                            save_boundary()
+                            continue
+                        if decision == "stall":
+                            ans_step = replace(ans_step, stall_reason="insufficient_evidence")
+                            self._history[pos] = replace(self._history[pos], progress=ans_step)
+                            self._progress.snapshot = replace(
+                                self.progress_snapshot, stall_reason="insufficient_evidence"
+                            )
+                            yield TurnFailed.stalled(
+                                "insufficient_evidence", ans_step.batch, files(), commit()
+                            )
+                            return
+                    self._progress.finish_step(
+                        ans_step, ans_metrics, has_results=False, interactive=False
+                    )
                     yield TurnFinished("".join(text_parts), files(), usage=commit())
                     return
 
@@ -876,9 +897,18 @@ class AgentSession:
                 paired = neutral_tool_results(batch, results)
                 index = len(self._history) - self._primer_count - 1
                 assistant = replace(self._history[-1], request_metrics=metrics)
-                step = self._progress.step(index, assistant, paired)
+                step, interactive = self._progress.record_step(index, assistant, paired)
                 self._history[-1] = replace(assistant, progress=step)
                 self._history.extend(paired)
+                if self._assess_goal:
+                    step = await self._goal_track.evaluate_session_batch(
+                        self, step, interactive, metrics, api_key, compactor.policy(api_key)
+                    )
+                    self._history[self._primer_count + index] = replace(assistant, progress=step)
+                else:
+                    self._progress.finish_step(
+                        step, metrics, has_results=True, interactive=interactive
+                    )
                 project = self._project()
                 if project is not None:
                     project.observe(len(self._history) - self._primer_count)
@@ -979,34 +1009,7 @@ class AgentSession:
     def _run_tool(
         self, call: AdapterToolCall | ToolCallInvalid, view: HistoryView | None
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-        """Execute and consume display metadata on the same worker thread."""
-        display = None
-        if isinstance(call, AdapterToolCall):
-            try:
-                if view and call.name in HISTORY_SCHEMAS and self._tools.allows(call.name):
-                    result = view.execute(call.name, call.arguments)
-                else:
-                    result = self._tools.execute(call.name, call.arguments)
-            except Exception:  # Never send exception text or discard sibling results.
-                result = {
-                    "ok": False,
-                    "error": {"code": "tool_execution_failed", "message": "Tool execution failed."},
-                }
-            if call.name in ("Write", "Edit"):
-                take_display = getattr(self._tools, "take_last_display", None)
-                if callable(take_display):
-                    display = take_display()
-        else:
-            result = {
-                "ok": False,
-                "error": {
-                    "code": "invalid_params",
-                    "message": "Tool arguments were not valid JSON;"
-                    " resend the call with a JSON object.",
-                },
-            }
-        bounded = bounded_tool_result(result, self._limits.max_tool_result_bytes, tool=call.name)
-        return bounded, display
+        return execute_tool_call(self._tools, call, view, self._limits.max_tool_result_bytes)
 
     # ---- helpers -----------------------------------------------------------------
 
@@ -1014,6 +1017,7 @@ class AgentSession:
         # A Plan handoff may have changed even the length of the current head.
         self._history[self._primer_count :] = snapshot
         self._progress = self._committed_progress
+        self._goal_track = self._committed_goal_track.copy()
         project = self._project()
         if project is not None:
             project.discard_after(len(snapshot))
@@ -1115,6 +1119,7 @@ class AgentSession:
         steers = self._inbox.drain_steers()
         for item in steers:
             self._progress.steer(len(self._history) - self._primer_count)
+            self._goal_track.reset_scope()
             self._history.append(neutral_user_message(item.model_text()))
         injected.extend(steers)
         return steers

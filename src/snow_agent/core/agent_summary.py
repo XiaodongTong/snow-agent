@@ -12,6 +12,7 @@ from typing import Any
 from .agent_background import BG_COMPLETED_HEADER_PREFIX, BG_ORPHANED_HEADER_PREFIX
 from .agent_context import prepare_request, reply_reserve
 from .agent_evidence import EvidencePolicy
+from .agent_progress_state import GOAL_GUIDANCE_PREFIX
 from .agent_session_codec import serialize_message
 from .agent_summary_drift import (
     REFERENCE,
@@ -153,6 +154,7 @@ def is_instruction(message: NeutralMessage) -> bool:
             BG_COMPLETED_HEADER_PREFIX,
             BG_ORPHANED_HEADER_PREFIX,
             "[Background Subagent Completed:",
+            GOAL_GUIDANCE_PREFIX,
         )
     )
 
