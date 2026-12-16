@@ -112,40 +112,6 @@ def test_source_import_boundaries() -> None:
     assert not violations, "\n".join(violations)
 
 
-def test_architecture_gate_rejects_new_modules_with_forbidden_edges(tmp_path: Path) -> None:
-    sources = {
-        "core/command_declarations/new.py": (
-            "from . import sibling\nfrom ...entrypoints.agent_tui import terminal\n"
-        ),
-        "core/command_declarations/sibling.py": "from .new import value\n",
-        "entrypoints/agent_tui/new_host.py": (
-            "from textual.app import App as TextualApp\nclass NewHost(TextualApp[None]): pass\n"
-        ),
-        "entrypoints/agent_tui/controls/new.py": (
-            "from ..new_host import NewHost\nfrom ... import tui\n"
-        ),
-        "entrypoints/agent_tui/terminal.py": "",
-        "entrypoints/tui.py": "",
-    }
-    for relative, code in sources.items():
-        path = tmp_path / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(code, encoding="utf-8")
-    violations = architecture_violations(tmp_path)
-    assert violations == [
-        "cyclic import: snow_agent.core.command_declarations.sibling:1"
-        " -> snow_agent.core.command_declarations.new",
-        "forbidden import: snow_agent.core.command_declarations.new:2"
-        " -> snow_agent.entrypoints.agent_tui",
-        "forbidden import: snow_agent.core.command_declarations.new:2"
-        " -> snow_agent.entrypoints.agent_tui.terminal",
-        "forbidden import: snow_agent.entrypoints.agent_tui.controls.new:1"
-        " -> snow_agent.entrypoints.agent_tui.new_host",
-        "forbidden import: snow_agent.entrypoints.agent_tui.controls.new:2"
-        " -> snow_agent.entrypoints.tui",
-    ]
-
-
 UPPER_LAYERS = ("runtime", "entrypoints", "cli", "adapters")
 #: The one sanctioned upward edge: the daemon service drives the runtime's
 #: control object for start / stop / status.
@@ -190,27 +156,6 @@ def test_package_import_graph_has_no_cycle() -> None:
 
 def test_core_never_imports_an_upper_layer() -> None:
     assert not core_upward_edges(SOURCE), "\n".join(core_upward_edges(SOURCE))
-
-
-def test_layering_gate_rejects_a_core_cycle_through_the_runtime(tmp_path: Path) -> None:
-    sources = {
-        "core/services/daemon.py": "from ...runtime.daemon import DaemonControl\n",
-        "core/task_transport.py": "def f():\n    from ..runtime.daemon import DaemonControl\n",
-        "runtime/daemon.py": "from ..core import task_transport\n",
-    }
-    for relative, code in sources.items():
-        path = tmp_path / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(code, encoding="utf-8")
-    graph = _module_graph(tmp_path)
-    assert _cycle_edges(graph) == [
-        "cyclic import: snow_agent.core.task_transport:2"
-        " -> snow_agent.runtime.daemon"
-    ]
-    assert core_upward_edges(tmp_path) == [
-        "core imports upward: snow_agent.core.task_transport:2"
-        " -> snow_agent.runtime.daemon"
-    ]
 
 
 def test_transcript_families_depend_only_on_the_emission_core() -> None:

@@ -1,9 +1,9 @@
 ---
 name: s-commit
-description: 提交 snow-agent 仓库的全部或指定改动，由 AI 依据 diff 生成规范的中文 commit message。暂存区优先，敏感文件拦截，不 push 不 amend。用法：/s-commit [可选的补充说明]
+description: 提交并推送（commit and push）snow-agent 仓库的全部或指定改动，由 AI 依据 diff 生成规范的中文 commit message 并直接 push；仅需本地提交不推送时不要触发本 skill。暂存区优先，敏感文件拦截，不 amend。用法：/s-commit [可选的补充说明]
 ---
 
-# /s-commit — 提交仓库改动
+# /s-commit — 提交并推送仓库改动
 
 用户输入的参数为：`$ARGUMENTS`（若占位符未被替换，指用户本条消息中 `/s-commit` 之后的内容）。参数只是补充说明（例如"只提交文档"、"这是修复 XX 的提交"），不改变提交流程。
 
@@ -21,6 +21,7 @@ description: 提交 snow-agent 仓库的全部或指定改动，由 AI 依据 di
 2. 检查是否误加了敏感内容（`.env`、私钥、凭据、token、`.secrets/` 等）。发现可疑内容时停止并告知用户，不擅自提交。
 3. 按 AGENTS.md 的约束自检：本次改动若是功能开发或行为变化，检查文档（`docs/`、`AGENTS.md`、`README.md`）与测试是否需要同步而尚未同步。发现遗漏时在最终报告中单列提醒，不擅自扩大改动范围。
 4. 由 AI 依据本次范围内 diff 的实际行为与目的生成 commit message（规则见下节），执行 `git commit`。
+5. `git commit` 成功后直接执行 `git push` 推送当前分支。
 
 ## Commit message 生成规则
 
@@ -43,9 +44,9 @@ feat: 委派任务增加项目级 FIFO 队列
 
 ## 规则
 
-- 用户调用本命令即授权提交选定范围内的改动；不要因为改动较多而再次询问是否提交。
+- 用户调用本命令即授权提交并推送选定范围内的改动；不要因为改动较多而再次询问是否提交或推送。
 - 本轮最多创建一个 commit。暂存区提交完成后仍有 unstaged/untracked 内容时，不继续提交，只在报告中说明留待下次。
-- 不修改业务代码来"顺便修好"问题，不自动运行测试，不 amend，不 push，不 pull，不 rebase，不 reset，也不使用 `--no-verify`。
+- 不修改业务代码来"顺便修好"问题，不自动运行测试，不 amend，不 pull，不 rebase，不 reset，也不使用 `--no-verify`。
 - hook 失败时保留现场并如实报告，不绕过 hook。hook 若改写文件，重新检查状态后再报告。
 - 无改动时明确告知用户，不创建空提交。
-- 最终报告包含：提交范围、commit hash 与标题、剩余未提交内容（如有）、文档/测试同步提醒（如有）。
+- 最终报告包含：提交范围、commit hash 与标题、推送结果、剩余未提交内容（如有）、文档/测试同步提醒（如有）。
