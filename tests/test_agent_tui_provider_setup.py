@@ -21,6 +21,7 @@ from _agent_tui_harness import (
     FakeTuiSession,
     WaitCancel,
     assert_inline_card,
+    banner_count,
     focus_and_enter,
     open_model_picker,
     pick_highlighted,
@@ -1065,7 +1066,7 @@ def test_connect_wizard_switches_session_to_chosen_model_and_intensity(
     Saving merges the second provider into the loaded models.yaml, switches
     the running session to the chosen model (same session object, history
     intact), remembers it as the default, and refreshes the grouped /model
-    picker. Re-selecting the model through /model keeps the banner contract.
+    picker. Both switches share the same startup banner.
     """
     from snow_agent.core.agent_models import load_models_config, read_api_key
 
@@ -1153,6 +1154,7 @@ def test_connect_wizard_switches_session_to_chosen_model_and_intensity(
             )
             assert app.session is seeded_session  # same session, history intact
             assert "Switched to zhipu/glm-4.7 (thinking: high)." in transcript(app)
+            assert banner_count(app) == 1
 
     asyncio.run(scenario())
     assert config_path.read_bytes() != before_bytes  # the wizard really saved
