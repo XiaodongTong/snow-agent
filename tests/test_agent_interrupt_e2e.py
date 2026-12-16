@@ -517,19 +517,22 @@ def test_chat_steer_restarts_a_model_request_waiting_for_answer(tmp_path: Path) 
             {"role": "user", "content": "correction"},
         ]
 
-        release_thinking.set()
-        screen = cli.wait_for("reasoning after correction", after=before, timeout=5)
+        cli.send_and_wait("queued next turn", "queued next turn")
+        cli.send("\r")
+        screen = cli.wait_for("queued · queued next turn", after=before, timeout=5)
         steered = screen[screen.index("steering...：correction"):]
         assert "❯ correction" not in steered and "enter steer" not in steered
 
-        cli.send_and_wait("queued next turn", "queued next turn")
-        cli.send("\r")
-        cli.wait_for("queued · queued next turn")
+        before_thinking = len(cli.raw_output())
+        release_thinking.set()
+        cli.wait_for("reasoning after correction", after=before_thinking, timeout=5)
+        screen = cli.wait_for("enter steer", after=before_thinking, timeout=5)
+        assert screen.index("❯ correction") < screen.index("enter steer")
+        assert "Correction response." not in screen
+
         before_reply = len(cli.raw_output())
         release_answer.set()
-        screen = cli.wait_for("enter steer", after=before_reply, timeout=5)
-        assert screen.index("❯ correction") < screen.index("enter steer")
-        assert screen.index("Correction response.") < screen.index("enter steer")
+        cli.wait_for("Correction response.", after=before_reply, timeout=5)
     finally:
         release_original.set()
         release_thinking.set()

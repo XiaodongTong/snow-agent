@@ -101,15 +101,12 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
 
     async def show_event(self, event: TurnEvent) -> None:
         """Present one loop event; sync work behind the session's await."""
-        had_reply = self.reply_visible
         self._show_event(event)
-        if self.on_steer_settled is not None and self.reply_visible and not had_reply:
-            self.on_steer_settled()
 
-    @property
-    def reply_visible(self) -> bool:
-        """Whether reply text has been rendered since the turn or latest steer began."""
-        return self._text_emitted
+    def settle_steers(self) -> None:
+        """Show injected steers as regular user messages on the live page."""
+        if self.on_steer_settled is not None:
+            self.on_steer_settled()
 
     def _show_event(self, event: TurnEvent) -> None:
         if isinstance(event, CompactionProgress):
@@ -198,8 +195,7 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
         """
         self._close_thinking()
         self._flush_answer()
-        if self.on_steer_settled is not None:
-            self.on_steer_settled()
+        self.settle_steers()
         self._abandon_calls()
         self._settle_activity()
         self._reset_turn()
