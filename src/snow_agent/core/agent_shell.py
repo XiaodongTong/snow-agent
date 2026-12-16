@@ -132,34 +132,12 @@ BASH_SCHEMA: dict[str, Any] = {
     "type": "function",
     "name": "Bash",
     "description": (
-        "Run one shell command and get its exit code, stdout and stderr. Use"
-        " it to run tests, builds or linters after editing files, then act on"
-        " the result: fix the code and run again until they pass. Prefer the"
-        " dedicated tools (Glob, Grep, Read, Edit, Write) over shell commands,"
-        " and fall back to Bash when a tool cannot do what you need. The"
-        " command runs under /bin/bash -c (or sh) non-interactively -"
-        " stdin is closed and the environment is inherited, so it cannot"
-        " prompt for input; pass non-interactive flags where needed. 'workdir'"
-        " sets the working directory (default: the workspace); prefer it over"
-        " changing directories inside the command. A non-zero exit code is a"
-        " normal result, not a tool error: read the output and react;"
-        " 'Exit code: -N' means the command was killed by signal N."
-        " 'timeout' is the foreground wait in seconds (default"
-        f" {DEFAULT_BASH_TIMEOUT_SECONDS}, range"
-        f" {MIN_BASH_TIMEOUT_SECONDS}-{MAX_BASH_TIMEOUT_SECONDS}). If the"
-        " command finishes within that window, its exit code, stdout and"
-        " stderr are returned. If it is still running after 'timeout', the"
-        " command and its child processes keep running in the background and"
-        " the tool returns at once with the output captured so far. Set"
-        " background=true to hand a command off right away instead of"
-        " waiting (useful for dev servers and long-running builds). When a"
-        " background command finishes, the system automatically notifies you"
-        " with its final exit code and complete output - do NOT poll,"
-        " sleep-wait or re-run the command while it runs in the background."
-        " Every command has a 24-hour hard runtime limit (foreground and"
-        " background combined); reaching it terminates the whole process"
-        " group. Very large output is truncated with its beginning and end"
-        " kept and a marker where the middle was skipped."
+        "Run a non-interactive shell command (/bin/bash -c or sh) with inherited"
+        " environment and closed stdin. Returns stdout, stderr and exit code"
+        " (negative for signals). Large outputs keep the head and tail."
+        " Commands still running at timeout continue in the background."
+        " Snow automatically notifies you of the final result without polling."
+        " The 24-hour runtime limit includes foreground and background time."
     ),
     "parameters": {
         "type": "object",
@@ -180,8 +158,7 @@ BASH_SCHEMA: dict[str, Any] = {
                 "description": (
                     "Working directory to execute the command in"
                     " (workspace-relative or absolute); defaults to the"
-                    " workspace. Prefer it over changing directories inside"
-                    " the command."
+                    " workspace."
                 ),
             },
             "timeout": {
@@ -200,10 +177,7 @@ BASH_SCHEMA: dict[str, Any] = {
             "background": {
                 "type": "boolean",
                 "description": (
-                    "Run the command in the background: it is handed off"
-                    " right away, you are notified when it finishes, and you"
-                    " do not need '&' at the end of the command (default"
-                    " false)."
+                    "Hand off to the background after at most one second (default false)."
                 ),
             },
         },
@@ -780,7 +754,6 @@ class BashTool:
             f" ({_format_hard_cap(hard_cap)} hard limit). Output above is what"
             " was captured so far; there is no final exit_code yet. You will"
             " be notified automatically with the final result when it finishes."
-            " Do not poll or re-run this command."
         ]
         if out.skipped:
             notes.append(

@@ -1,22 +1,18 @@
 ---
 name: skill-creator
 description: >-
-  Create a new skill or update an existing one for the snow-agent built-in
-  agent. Use when the user asks to create a skill, capture a repeated
-  workflow as a skill, or change a skill's instructions, name or description.
+  Create or update a Snow skill for a reusable workflow.
 ---
 
 # skill-creator
 
 A skill is a directory holding a `SKILL.md` - YAML frontmatter (`name`,
 `description`) followed by Markdown instructions - plus optional supporting
-files. Snow discovers skills from `<workspace>/.agents/skills/` (project) and
+files. Snow discovers skills from `<workspace>/.agents/skills/` (project),
 `<config-dir>/skills/` (global; `snow-agent config path` prints the config
-directory). The session's skill list names the skills now in effect with
-their source and `SKILL.md` path.
-
-There is no skill tool: write and change skill files with the file tools,
-like any other file.
+directory), and `<config-dir>/builtin/skills/` (builtin). The skill list
+contains names, sources, `SKILL.md` paths and descriptions. File tools read,
+create and update skills.
 
 ## 1. Shape the skill
 
@@ -31,10 +27,8 @@ like any other file.
 - `name`: the directory name and the frontmatter `name`, a slug of lowercase
   letters, digits, `.`, `_`, `-` (1-64 characters, starting with a letter or
   digit), e.g. `release-notes`. It becomes the `/<name>` command.
-- `description`: one or two plain sentences stating what the skill does and
-  the situations that should trigger it; name what not to use it for when a
-  close confusion exists. It is the only text seen before loading, so it
-  decides whether the skill is picked.
+- `description`: a short statement of the skill's capabilities and scope.
+  It is visible in the skill list before loading.
 
 ## 2. Write the files
 

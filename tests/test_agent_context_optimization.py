@@ -318,9 +318,9 @@ def test_local_savings_and_saved_summary_have_separate_budgets(tmp_path, manual_
         USER,
         *read_page() * 4,
         batch(latest),
-        envelope(latest, page("latest.txt", text="RECENT_RAW" * 350)),
+        envelope(latest, page("latest.txt", text="RECENT_RAW" * 660)),
     )
-    # A manual request still tries to save a checkpoint in the larger window.
+    # After local reduction, the retained page puts only the smaller window above 80%.
     window = 7000 if manual_trigger else 6500
     session = AgentSession(
         replace(ENTRY, context_window=window), AgentTools(tmp_path), initial_history=history
@@ -329,6 +329,7 @@ def test_local_savings_and_saved_summary_have_separate_budgets(tmp_path, manual_
     events = manual(session) if manual_trigger else _run(session, "continue")
     progress = [e for e in events if isinstance(e, CompactionProgress)]
     assert [e.status for e in progress] == ["reduced", "started", "completed"]
+    assert (progress[0].after < window * 0.8) == manual_trigger
     assert progress[0].after == progress[1].before == progress[2].before
     assert progress[2].before - progress[2].after >= 64
     assert session.checkpoint and session.usage_snapshot.summary_requests == 1

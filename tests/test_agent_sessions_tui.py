@@ -1202,7 +1202,7 @@ def test_sessions_pty_resume_across_processes(tmp_path: Path) -> None:
         assert contents.count("hello persistence") == 1
         assert "echo: hello persistence (done)" in contents
         assert _last_user_content(endpoints) == "and once more"
-        primer_texts = [c for c in contents if c.startswith("You are the snow-agent")]
+        primer_texts = [c for c in contents if c.startswith("Workspace: ")]
         assert len(primer_texts) == 1
         _press(cli2, "\x03", "\x03")
         assert cli2.wait_exit(timeout=10.0) == 0

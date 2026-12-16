@@ -1,9 +1,7 @@
 ---
 name: plan-drafting
 description: >-
-  Draft a self-contained plan document for work that will be delegated to
-  another coding agent via Snow. Use when preparing to submit a delegation
-  task, or when the user asks to write or review a delegation plan.
+  Draft or review a self-contained plan for delegation to a coding agent.
 ---
 
 # plan-drafting

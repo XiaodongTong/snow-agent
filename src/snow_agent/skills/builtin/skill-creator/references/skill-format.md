@@ -8,7 +8,7 @@ A skill directory holds one `SKILL.md` and optional supporting files.
 ---
 name: my-skill
 description: >-
-  One or two sentences stating what the skill does and when to use it.
+  A short description of the skill's capabilities and scope.
 ---
 
 # my-skill
@@ -19,9 +19,8 @@ Instructions the agent follows after loading this skill.
 - The frontmatter sits between two `---` lines at the very top and is YAML.
 - `name` must equal the directory name: lowercase letters, digits, `.`, `_`,
   `-`, 1-64 characters, starting with a letter or digit.
-- `description` is required and is the only text visible before loading -
-  write it as a trigger condition, not a summary ("Use when the user asks
-  to...", not "This skill is about...").
+- `description` is required. It appears alongside the name, source and
+  `SKILL.md` path in the skill list.
 - The body is plain Markdown instructions: numbered steps, constraints, and
   the definition of done. Reference supporting files by relative path.
 - `SKILL.md` may be a symlink to a regular file kept elsewhere, for example
@@ -44,7 +43,7 @@ Three roots with priority project > global > builtin:
 
 1. `<workspace>/.agents/skills/` (project)
 2. `<config-dir>/skills/` (global; default `~/.snow-agent/skills/`)
-3. shipped builtin skills (including `snow`, `skill-creator`, `plan-drafting`)
+3. `<config-dir>/builtin/skills/` (builtin; synced automatically from `snow-agent`, including `snow`, `skill-creator`, `plan-drafting`)
 
 A same-named skill in a higher layer masks the lower one. Damaged skill
 directories (bad frontmatter, unreadable file, broken symlink) are skipped
@@ -52,8 +51,8 @@ with a diagnostic; they never break the session.
 
 ## Use
 
-- A request that matches a skill's description: the agent reads `SKILL.md`
-  and follows it.
+- A request that matches a skill's description: read `SKILL.md` with Read
+  and follow it.
 - `/<skill-name> [ARGS]` in `agent chat`, or `--task '/<skill-name> ARGS'`
   with `agent run`: Snow loads the body for that task and hands the text
   after the command to the model as the request.

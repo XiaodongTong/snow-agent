@@ -60,38 +60,19 @@ MAX_DESCRIPTION_CHARS = 500
 MAX_PLAN_CHARS = 200_000
 MAX_PATH_CHARS = 1024
 
-PLAN_MODE_DIRECTIVE = "\n".join(
-    [
-        "## Plan mode",
-        "This session is in Plan mode: a read-only phase for understanding the request, settling",
-        "what only the user can decide and producing a complete plan. You cannot modify files or",
-        "run commands in Plan mode, and only the user can leave it.",
-        "- Explore first: use Glob, Grep and Read (and WebFetch / WebSearch, or the `explore`",
-        "subagent) until you understand the code and the request. Do not ask for information you",
-        "can find yourself.",
-        "- When a decision belongs to the user (requirements, trade-offs, scope), call",
-        "AskUserQuestion with concrete options instead of guessing. The turn waits for the answer",
-        "and continues with it.",
-        "- When the plan is complete, call SubmitPlan with the full plan and a suggested file",
-        "path. The user may approve it for implementation, approve it for saving to that file,",
-        "or keep planning with feedback; never assume approval and never start implementing on",
-        "your own.",
-        "- If the user asks for something that needs writing or running commands, explain that it",
-        "needs Auto mode (the user switches with shift+tab) and offer to plan it instead.",
-    ]
+PLAN_MODE_DIRECTIVE = (
+    "## Plan mode\n"
+    "This session is read-only. Only the user can switch to Auto mode. "
+    "AskUserQuestion collects user input. SubmitPlan requests approval to implement "
+    "or save a plan. Feedback keeps the session in Plan mode."
 )
 
 QUESTION_SCHEMA: dict[str, Any] = {
     "type": "function",
     "name": QUESTION_TOOL,
     "description": (
-        "Ask the user up to 4 questions in one call when a decision is theirs"
-        " (requirements, trade-offs, scope) rather than something you can find out"
-        " yourself. Each question has a short header, the question and 2-4 options"
-        " with a one-line description; multiSelect allows several options. The user"
-        " can always answer with their own text instead. The turn pauses until the"
-        " user answers or dismisses the card, then continues with the answers in"
-        " the result."
+        "Ask 1-4 questions with answer options. Users may also enter text."
+        " The turn waits for a reply or dismissal."
     ),
     "parameters": {
         "type": "object",
@@ -120,7 +101,7 @@ QUESTION_SCHEMA: dict[str, Any] = {
                             "type": "array",
                             "minItems": MIN_OPTIONS,
                             "maxItems": MAX_OPTIONS,
-                            "description": "The choices, best first.",
+                            "description": "Choices in display order.",
                             "items": {
                                 "type": "object",
                                 "properties": {
@@ -160,16 +141,7 @@ QUESTION_SCHEMA: dict[str, Any] = {
 PLAN_SCHEMA: dict[str, Any] = {
     "type": "function",
     "name": PLAN_TOOL,
-    "description": (
-        "Present the finished plan for the user's decision once the research is"
-        " complete. `plan` is the full plan in Markdown and is what the user"
-        " reviews; `suggested_path` is a workspace-relative file path for saving"
-        " it, chosen from this repository's existing layout and naming"
-        " conventions. The user may approve it and switch to Auto mode to"
-        " implement it now, approve it and switch to Auto mode only to save it to"
-        " that path, or stay in Plan mode and send feedback; the result says"
-        " which, so read it before doing anything else."
-    ),
+    "description": "Present a plan for review. Returns the user's decision and any feedback.",
     "parameters": {
         "type": "object",
         "properties": {

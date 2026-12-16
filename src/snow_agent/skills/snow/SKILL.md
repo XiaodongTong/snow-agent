@@ -1,10 +1,8 @@
 ---
 name: snow
 description: >-
-  Delegate coding work to other agents via the snow-agent CLI. Use when the
-  user asks to hand off a plan or task to another coding agent
-  ({{DELEGATION_AGENT_PROSE}}), or to check or manage snow-agent delegated
-  tasks.
+  Delegate work to coding agents ({{DELEGATION_AGENT_PROSE}}) and manage
+  delegated tasks via the Snow CLI.
 ---
 
 # snow

@@ -47,7 +47,7 @@ _PARAM_SPECS: dict[str, dict[str, dict[str, Any]]] = {
             "type": "string",
             "minLength": 1,
             "maxLength": MAX_QUERY_CHARS,
-            "description": "Search keywords, in the language of the expected results.",
+            "description": "Search keywords.",
         },
         "limit": {
             "type": "integer",
@@ -63,24 +63,12 @@ _PARAM_SPECS: dict[str, dict[str, dict[str, Any]]] = {
 
 _TOOL_DESCRIPTIONS: dict[str, str] = {
     "WebFetch": (
-        "Read one web page or text resource over http(s) and return its"
-        " readable text. HTML pages come back converted (title, headings,"
-        " lists, tables and links); plain text, JSON and source files come"
-        " back as they are. Redirects are followed. Use it to read"
-        " documentation, API references, issues and release notes the user"
-        " mentions or that a search result points at. No credentials are"
-        " needed; binary content, non-http(s) URLs and HTTP errors return an"
-        " explicit error with the status code. A page longer than the text"
-        " limit comes back as its first lines followed by the path of a file"
-        " holding all of it and the line to continue from with Read."
+        "Fetch readable text over HTTP(S), following redirects. HTML is converted"
+        " to text. Long results include a saved file path and continuation line."
     ),
     "WebSearch": (
-        "Search the web by keywords and return a list of results with title,"
-        " url and a snippet; cite these URLs and read them with WebFetch for"
-        " details. Use it for anything likely to have changed since training"
-        " (new library versions, recent errors, current APIs) and when the"
-        " workspace has no answer. Requires a configured search provider: the"
-        " error says exactly how to configure one."
+        "Search the web by keyword. Returns titles, URLs and snippets."
+        " Requires a configured search provider."
     ),
 }
 

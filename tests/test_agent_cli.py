@@ -347,7 +347,7 @@ def test_agent_run_json_happy_path_creates_file(
     assert first[0]["role"] == "system"
     assert first[0]["parts"][0].text.startswith("You are Snow.")
     assert first[1]["parts"][0].text.startswith(
-        "You are the snow-agent built-in assistant"
+        "Workspace: "
     )
     assert KEY_MARKER not in out
 

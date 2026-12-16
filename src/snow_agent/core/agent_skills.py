@@ -2,15 +2,18 @@
 
 The built-in agent sees one effective skill list merged from three layers,
 masked by priority ``project (``<workspace>``/``.agents/skills/``) > global
-(``<config dir>/``skills/``) > builtin (shipped with the package)``. Every
-skill is a directory holding ``SKILL.md`` with a YAML frontmatter (``name``,
-``description``) and an instruction body, plus optional companion files.
-A skill directory may itself be a symlink (for example the
-``.agents/skills/<name> -> ../../skills/<name>`` install layout): discovery
-follows it and keeps the link path as the skill path, so companion files
-resolve from the link directory. ``SKILL.md`` may be a symlink to a regular
-file: discovery follows it, reads the target's metadata and later loads the
-body from that same target.
+(``<config dir>/``skills/``) > builtin (``<config dir>/``builtin/skills/``)``.
+Shipped builtin skills (including the rendered ``snow`` template) are synced
+into ``<config dir>/builtin/skills/`` so sessions expose clean local paths
+instead of package install directories and direct file reads always see
+rendered instructions. Every skill is a directory holding ``SKILL.md`` with
+a YAML frontmatter (``name``, ``description``) and an instruction body, plus
+optional companion files. A skill directory may itself be a symlink (for
+example the ``.agents/skills/<name> -> ../../skills/<name>`` install layout):
+discovery follows it and keeps the link path as the skill path, so companion
+files resolve from the link directory. ``SKILL.md`` may be a symlink to a
+regular file: discovery follows it, reads the target's metadata and later
+loads the body from that same target.
 
 The full text is never pushed into context up front. Sessions receive only
 name / source / path / description summaries (see :func:`session_primer`)
@@ -37,7 +40,9 @@ from __future__ import annotations
 import errno
 import os
 import re
+import shutil
 import stat
+import uuid
 from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
@@ -54,10 +59,13 @@ SKILL_FILENAME = "SKILL.md"
 PROJECT_SKILLS_RELATIVE = (".agents", "skills")
 #: Global skill root, relative to the Snow config directory.
 GLOBAL_SKILLS_DIRNAME = "skills"
+#: Materialized builtin skill root, relative to the Snow config directory.
+BUILTIN_SKILLS_RELATIVE = ("builtin", "skills")
 #: Package directory holding the shipped builtin skills.
 _BUILTIN_DIR = Path(__file__).resolve().parent.parent / "skills" / "builtin"
 #: The install template that is also the builtin ``snow`` skill.
 _SNOW_TEMPLATE = Path(__file__).resolve().parent.parent / "skills" / "snow" / SKILL_FILENAME
+_SKIP_BUILTIN_NAMES = frozenset({"__pycache__", ".DS_Store"})
 
 #: Names a skill directory may take; matches the documented Agent Skills slug.
 SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -119,6 +127,15 @@ SUBAGENT_EXCLUDED_SKILLS: tuple[SkillExclusion, ...] = (
 )
 
 
+def _same_target(first: Path, second: Path) -> bool:
+    if first == second:
+        return True
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
 @dataclass(frozen=True)
 class SkillCatalog:
     """The merged, priority-masked view of all three skill layers."""
@@ -130,6 +147,9 @@ class SkillCatalog:
     def find(self, name: str) -> SkillEntry | None:
         lowered = name.strip().lower()
         return next((e for e in self.entries if e.name.lower() == lowered), None)
+
+    def excluded_target(self, target: Path) -> SkillEntry | None:
+        return next((e for e in self.excluded if _same_target(target, e.target)), None)
 
 
 @dataclass(frozen=True)
@@ -149,6 +169,15 @@ def global_skills_dir(config_dir: Path | None = None) -> Path:
 
     return (config_dir if config_dir is not None else resolve_config_dir()) / (
         GLOBAL_SKILLS_DIRNAME
+    )
+
+
+def builtin_skills_dir(config_dir: Path | None = None) -> Path:
+    """The materialized builtin skill directory under the Snow config directory."""
+    from .config import resolve_config_dir
+
+    return (config_dir if config_dir is not None else resolve_config_dir()).joinpath(
+        *BUILTIN_SKILLS_RELATIVE
     )
 
 
@@ -276,13 +305,179 @@ def _scan_layer(source: str, root: Path) -> tuple[list[SkillEntry], list[Skipped
     return entries, skipped
 
 
-def _builtin_entries() -> tuple[list[SkillEntry], list[SkippedSkill]]:
-    """The shipped skills plus the ``snow`` entry rendered from the template.
+_SYNC_TMP_PREFIX = ".snow-sync-"
 
-    ``snow`` deliberately has no copy under ``skills/builtin/``: its single
-    source of truth is the reviewed install template, rendered with the
-    current delegation registry at read time so the two stay in sync.
-    """
+
+def _is_sync_temp(name: str) -> bool:
+    return name.startswith(_SYNC_TMP_PREFIX) and name.endswith(".tmp")
+
+
+def _desired_builtin_files() -> tuple[dict[Path, bytes], list[SkippedSkill]]:
+    """Collect shipped builtin skill files plus the rendered ``snow`` SKILL.md."""
+    desired: dict[Path, bytes] = {}
+    skipped: list[SkippedSkill] = []
+    if _BUILTIN_DIR.is_dir():
+        try:
+            children = sorted(os.scandir(_BUILTIN_DIR), key=lambda item: item.name)
+        except OSError as err:
+            skipped.append(SkippedSkill(path=str(_BUILTIN_DIR), reason=str(err)))
+            children = []
+        for child in children:
+            if (
+                child.name in _SKIP_BUILTIN_NAMES
+                or child.name.startswith(".")
+                or child.is_symlink()
+                or not child.is_dir(follow_symlinks=False)
+            ):
+                continue
+            skill_root = Path(child.path)
+            for dirpath, dirnames, filenames in os.walk(skill_root, followlinks=False):
+                dirnames[:] = sorted(
+                    d for d in dirnames if d not in _SKIP_BUILTIN_NAMES and not d.startswith(".")
+                )
+                for filename in sorted(filenames):
+                    if filename in _SKIP_BUILTIN_NAMES or filename.endswith((".pyc", ".pyo")):
+                        continue
+                    source_file = Path(dirpath) / filename
+                    if source_file.is_symlink() or not source_file.is_file():
+                        continue
+                    rel = source_file.relative_to(_BUILTIN_DIR)
+                    try:
+                        desired[rel] = source_file.read_bytes()
+                    except OSError as err:
+                        skipped.append(SkippedSkill(path=str(source_file), reason=str(err)))
+    if not _SNOW_TEMPLATE.is_file():
+        skipped.append(SkippedSkill(path=str(_SNOW_TEMPLATE), reason="builtin template missing"))
+    else:
+        try:
+            rendered = render_snow_skill_markdown()
+            _parse_skill_document(rendered)
+            desired[Path(_SNOW_NAME) / SKILL_FILENAME] = rendered.encode("utf-8")
+        except (_InvalidSkill, OSError, UnicodeDecodeError, RuntimeError) as err:
+            skipped.append(SkippedSkill(path=str(_SNOW_TEMPLATE), reason=str(err)))
+    return desired, skipped
+
+
+def _expected_dirs(desired: dict[Path, bytes]) -> set[Path]:
+    dirs: set[Path] = set()
+    for rel in desired:
+        parent = rel.parent
+        while parent != Path("."):
+            dirs.add(parent)
+            parent = parent.parent
+    return dirs
+
+
+def _matches_materialized(root: Path, desired: dict[Path, bytes]) -> bool:
+    """Fast check: True when ``root`` already matches ``desired`` byte-for-byte."""
+    if root.is_symlink() or not root.is_dir():
+        return False
+    expected_dirs = _expected_dirs(desired)
+    found_files: set[Path] = set()
+    found_dirs: set[Path] = set()
+    try:
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            current = Path(dirpath)
+            rel_dir = current.relative_to(root)
+            if rel_dir != Path("."):
+                found_dirs.add(rel_dir)
+            for dirname in dirnames:
+                if (current / dirname).is_symlink():
+                    return False
+            for filename in filenames:
+                if _is_sync_temp(filename):
+                    continue
+                candidate = current / filename
+                if candidate.is_symlink():
+                    return False
+                found_files.add(candidate.relative_to(root))
+        if found_files != set(desired) or found_dirs != expected_dirs:
+            return False
+        for rel, content in desired.items():
+            if (root / rel).read_bytes() != content:
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def _write_atomic(target: Path, content: bytes) -> None:
+    tmp = target.parent / f"{_SYNC_TMP_PREFIX}{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    try:
+        tmp.write_bytes(content)
+        os.replace(tmp, target)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _sync_builtin_tree(root: Path, desired: dict[Path, bytes]) -> bool:
+    """Materialize ``desired`` into ``root``, repairing edits and pruning stale files."""
+    if _matches_materialized(root, desired):
+        return True
+    try:
+        if root.is_symlink():
+            raise OSError("builtin skills root must not be a symlink")
+        if root.exists() and not root.is_dir():
+            root.unlink()
+        root.mkdir(parents=True, exist_ok=True)
+        expected_dirs = _expected_dirs(desired)
+        for rel_dir in sorted(expected_dirs, key=lambda item: len(item.parts)):
+            dir_path = root / rel_dir
+            if dir_path.is_symlink() or (dir_path.exists() and not dir_path.is_dir()):
+                dir_path.unlink()
+            dir_path.mkdir(parents=True, exist_ok=True)
+        for rel, content in desired.items():
+            target = root / rel
+            if target.is_symlink():
+                target.unlink()
+            elif target.is_dir():
+                shutil.rmtree(target)
+            elif target.is_file():
+                try:
+                    if target.read_bytes() == content:
+                        continue
+                except OSError:
+                    pass
+            _write_atomic(target, content)
+        for dirpath, dirnames, filenames in os.walk(root, topdown=False, followlinks=False):
+            current = Path(dirpath)
+            for filename in filenames:
+                if _is_sync_temp(filename):
+                    continue
+                candidate = current / filename
+                rel = candidate.relative_to(root)
+                if candidate.is_symlink() or rel not in desired:
+                    candidate.unlink(missing_ok=True)
+            for dirname in dirnames:
+                candidate = current / dirname
+                rel = candidate.relative_to(root)
+                if candidate.is_symlink():
+                    candidate.unlink(missing_ok=True)
+                elif rel not in expected_dirs:
+                    try:
+                        candidate.rmdir()
+                    except OSError:
+                        pass
+    except OSError as err:
+        log_event("agent_skill_sync", failed=True, path=str(root), reason=str(err))
+        return False
+    return True
+
+
+def sync_builtin_skills(config_dir: Path | None = None) -> Path:
+    """Materialize shipped builtin skills into ``<config_dir>/builtin/skills/``."""
+    root = builtin_skills_dir(config_dir)
+    desired, _ = _desired_builtin_files()
+    _sync_builtin_tree(root, desired)
+    return root
+
+
+def _fallback_builtin_entries() -> tuple[list[SkillEntry], list[SkippedSkill]]:
+    """Read shipped builtin skills directly when the config directory is unwritable."""
     entries, skipped = _scan_layer("builtin", _BUILTIN_DIR)
     if not _SNOW_TEMPLATE.is_file():
         skipped.append(SkippedSkill(path=str(_SNOW_TEMPLATE), reason="builtin template missing"))
@@ -304,6 +499,24 @@ def _builtin_entries() -> tuple[list[SkillEntry], list[SkippedSkill]]:
         )
     )
     return entries, skipped
+
+
+def _builtin_entries(
+    config_dir: Path | None = None,
+) -> tuple[list[SkillEntry], list[SkippedSkill]]:
+    """Materialize shipped skills (with rendered ``snow``) and scan that mirror.
+
+    ``snow`` deliberately has no copy under ``skills/builtin/``: its single
+    source of truth is the reviewed install template, rendered with the
+    current delegation registry before materialization so direct ``Read``
+    calls always see the rendered targets rather than raw placeholders.
+    """
+    desired, skipped = _desired_builtin_files()
+    root = builtin_skills_dir(config_dir)
+    if _sync_builtin_tree(root, desired):
+        entries, scan_skipped = _scan_layer("builtin", root)
+        return entries, [*skipped, *scan_skipped]
+    return _fallback_builtin_entries()
 
 
 def discover_skills(
@@ -335,7 +548,7 @@ def discover_skills(
         scanned.extend(layer_entries)
         for entry in layer_entries:
             entries.setdefault(entry.name.lower(), entry)
-    builtin, builtin_skipped = _builtin_entries()
+    builtin, builtin_skipped = _builtin_entries(config_dir)
     skipped.extend(builtin_skipped)
     scanned.extend(builtin)
     for entry in builtin:
@@ -344,22 +557,10 @@ def discover_skills(
     excluded: tuple[SkillEntry, ...] = ()
     if exclude:
         rules = tuple(exclude)
-        kept = tuple(
-            entry for entry in ordered if not any(rule.matches(entry) for rule in rules)
+        excluded = tuple(e for e in scanned if any(rule.matches(e) for rule in rules))
+        ordered = tuple(
+            e for e in ordered if not any(_same_target(e.target, x.target) for x in excluded)
         )
-        kept_targets = {entry.target for entry in kept}
-        excluded_list: list[SkillEntry] = []
-        seen_targets: set[Path] = set()
-        for entry in scanned:
-            if (
-                any(rule.matches(entry) for rule in rules)
-                and entry.target not in kept_targets
-                and entry.target not in seen_targets
-            ):
-                seen_targets.add(entry.target)
-                excluded_list.append(entry)
-        ordered = kept
-        excluded = tuple(excluded_list)
     for item in skipped:
         log_event("agent_skill_scan", skipped=True, path=item.path, reason=item.reason)
     return SkillCatalog(entries=ordered, skipped=tuple(skipped), excluded=excluded)
@@ -416,16 +617,10 @@ def skill_invocation(catalog: SkillCatalog, text: str) -> SkillInvocation | None
         return None
     argument = parsed[1]
     command = f"/{entry.name}" + (f" {argument}" if argument else "")
-    task_text = "\n".join(
-        (
-            command,
-            "",
-            f'Skill "{entry.name}" [{entry.source}]. Its full instructions follow below:'
-            " follow them for the request on the first line without reading SKILL.md"
-            f" again; supporting files are in {entry.path.parent}.",
-            "",
-            skill_body(entry).strip(),
-        )
+    task_text = (
+        f'{command}\n\n'
+        f'Skill "{entry.name}" [{entry.source}] ({entry.path.parent}).\n\n'
+        f"{skill_body(entry).strip()}"
     )
     return SkillInvocation(name=entry.name, source=entry.source, text=task_text)
 
@@ -434,41 +629,17 @@ def skill_invocation(catalog: SkillCatalog, text: str) -> SkillInvocation | None
 
 
 def session_primer(catalog: SkillCatalog, workspace: Path) -> str:
-    """Seed the workspace context and the skill summaries for a session.
-
-    Only name, source, path and description are listed: a body is read with
-    the file tools when a request matches it.
-    """
-    lines = [
-        "You are the snow-agent built-in assistant working in"
-        f" {workspace} (the file tools accept workspace-relative and"
-        " absolute paths).",
-        "",
-        "## Skills available in this session",
-    ]
-    for entry in catalog.entries:
-        lines.append(f"- {entry.name} [{entry.source}] {entry.path}: {entry.description}")
-    if not catalog.entries:
-        lines.append("- (none discovered)")
-    else:
-        lines += [
-            "",
-            "When a request matches a skill's description, or the user names a"
-            " skill, read its SKILL.md with the Read tool before acting and follow"
-            " it with the tools you have; supporting files sit in the same"
-            " directory. A request that already quotes a skill's instructions"
-            " carries them in full: follow them without reading the file again.",
-        ]
-    if catalog.skipped:
-        lines += [
-            "",
-            f"Note: {len(catalog.skipped)} skill director(ies) were skipped as damaged"
-            " and are not usable.",
-        ]
+    """Expose the workspace and effective skill summaries with their SKILL.md paths."""
+    lines = [f"Workspace: {workspace}"]
+    if catalog.entries:
+        lines.extend(("", "Skills available:"))
+        for entry in catalog.entries:
+            lines.append(f"- {entry.name} [{entry.source}] {entry.path}: {entry.description}")
     return "\n".join(lines)
 
 
 __all__ = [
+    "BUILTIN_SKILLS_RELATIVE",
     "MAX_SKILL_FILE_BYTES",
     "SKILL_FILENAME",
     "SKILL_NAME_RE",
@@ -478,6 +649,7 @@ __all__ = [
     "SkillExclusion",
     "SkillInvocation",
     "SkippedSkill",
+    "builtin_skills_dir",
     "discover_skills",
     "global_skills_dir",
     "project_skills_dir",
@@ -485,4 +657,5 @@ __all__ = [
     "skill_body",
     "skill_command",
     "skill_invocation",
+    "sync_builtin_skills",
 ]
