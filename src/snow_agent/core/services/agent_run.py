@@ -20,7 +20,6 @@ def _build_session(
     initial_history: Any = (),
     session_id: str | None = None,
     system_prompt: str | None = None,
-    assess_goal: bool = True,
 ) -> Any:
     """The AgentSession construction seam; tests replace this with a fake."""
     from ..agent_loop import AgentSession
@@ -34,7 +33,6 @@ def _build_session(
         initial_history=initial_history,
         session_id=session_id,
         system_prompt=system_prompt,
-        assess_goal=assess_goal,
     )
 
 
@@ -49,7 +47,6 @@ def _call_session_factory(
     initial_history: Any = (),
     session_id: str | None = None,
     system_prompt: str | None = None,
-    assess_goal: bool | None = None,
 ) -> Any:
     """Invoke the session factory seam, passing only accepted keyword args.
 
@@ -62,17 +59,14 @@ def _call_session_factory(
     except (TypeError, ValueError):
         return factory(entry, tools, limits, primer)
     kwargs = {}
-    pairs: list[tuple[str, Any]] = [
+    for name, value in (
         ("limits", limits),
         ("primer", primer),
         ("thinking", thinking),
         ("initial_history", initial_history),
         ("session_id", session_id),
         ("system_prompt", system_prompt),
-    ]
-    if assess_goal is not None:
-        pairs.append(("assess_goal", assess_goal))
-    for name, value in pairs:
+    ):
         if name in params:
             kwargs[name] = value
     if not kwargs:
@@ -137,10 +131,6 @@ async def _consume_one_turn(
             }
         elif isinstance(event, TurnFailed):
             details = {"files": _files_payload(event.files)}
-            if event.stall_reason:
-                details["stall_reason"] = event.stall_reason
-            if getattr(event, "blocked", None) is not None:
-                details["blocked"] = event.blocked.public()
             if event.recovery is not None:
                 details["recovery"] = event.recovery.public()
             outcome = SnowError(
@@ -300,12 +290,6 @@ def agent_run_task(
                     timing=timing,
                 )
             except SnowError as err:
-                if err.code == "turn_stalled":
-                    err.details["session_id"] = controller.session_id
-                    err.next_steps = (
-                        f"Continue with agent run --session {controller.session_id} --task TEXT"
-                        " and supply a narrower task or new evidence.",
-                    )
                 if controller.pending is not None:
                     err.details.setdefault("session_id", controller.session_id)
                     err.details.setdefault("recovery", controller.pending.recovery.public())

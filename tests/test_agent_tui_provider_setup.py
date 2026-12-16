@@ -1202,7 +1202,10 @@ def test_connect_reselecting_current_model_posts_already_current_note(
             await wait_until(lambda: bool(app.screen.query("#api-key")), pilot)
             app.screen.query_one("#api-key", Input).value = "refreshed-key"
             await pilot.press("enter")
-            await wait_until(lambda: bool(app.screen.query("#model-list")), pilot)
+            await wait_until(
+                lambda: bool(app.screen.query("#model-list"))
+                and app.screen.query_one("#model-list", OptionList).has_focus, pilot
+            )
             await pilot.press("enter")  # glm-4.6, the current model and intensity
 
             await wait_until(lambda: len(app.screen_stack) == 1, pilot)

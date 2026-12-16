@@ -62,7 +62,7 @@ EVAL_SCORE = _leaf(
     details=(
         "Writes the score into the record. The score is not stored in the"
         " session database. saw-cause records whether the root cause was"
-        " already visible; it does not turn a turn_stalled run into a success."
+        " already visible. It does not change the run label."
     ),
     arguments=(ArgDecl(name="RECORD", help="Checklist record path."),),
     options=(

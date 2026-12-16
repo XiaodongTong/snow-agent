@@ -55,7 +55,8 @@ class DeliveryEndpoints(LocalEndpoints):
     def chat_stream_chunks(self, body):
         messages = body["messages"]
         latest = messages[-1]
-        if messages[0]["role"] == "system":
+        assert messages[0]["role"] == "system"
+        if not any(tool["function"]["name"] == "Subagent" for tool in body["tools"]):
             assert messages[0]["content"].startswith("Investigate the assigned question.")
             assert latest["content"] == "Find the evidence"
             assert self.release_child.wait(5)
@@ -136,7 +137,9 @@ class CancellationEndpoints(LocalEndpoints):
     def chat_stream_chunks(self, body):
         messages = body["messages"]
         latest = messages[-1]
-        if messages[0]["role"] == "system":
+        assert messages[0]["role"] == "system"
+        if not any(tool["function"]["name"] == "Subagent" for tool in body["tools"]):
+            assert messages[0]["content"].startswith("Complete the assigned task")
             if latest["content"] == "leaf":
                 return tool("Bash", command=_PID_COMMAND, timeout=120)
             return reply("unexpected child continuation")

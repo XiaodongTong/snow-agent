@@ -130,8 +130,6 @@ class GoalRoundRecord:
     stalled: bool
     duration_ms: int
     steering_applied: tuple[str, ...]
-    goal_progress: bool = False
-    worker_stall_reason: str | None = None
 
     @property
     def passed_checks(self) -> int:
@@ -352,26 +350,22 @@ def is_round_stalled(
     *,
     git_changed: bool,
 ) -> bool:
-    """Whether this not-yet-achieved round made no progress toward the goal.
+    """Whether this not-yet-achieved round made no progress.
 
-    A round is progressed when it changed tracked files, passed more checks,
-    changed the git workspace, or gained new goal-relevant insights (such as
-    newly eliminated necessary hypotheses). Repeating the previous round's
-    failure fingerprint without new goal-relevant insight counts as stalled.
+    A round is stalled when it produced zero output - no tracked file
+    changes, no newly passing check and no workspace (git) change - or when
+    it repeats the previous round's exact failure fingerprint.
     """
     passed_before = previous.passed_checks if previous is not None else 0
-    has_goal_insight = record.goal_progress
     zero_output = (
         len(record.files) == 0
         and record.passed_checks <= passed_before
         and not git_changed
-        and not has_goal_insight
     )
     repeated = (
         previous is not None
         and record.failure_fingerprint is not None
         and record.failure_fingerprint == previous.failure_fingerprint
-        and not has_goal_insight
     )
     return zero_output or repeated
 
@@ -578,7 +572,6 @@ def build_reviewer_prompt(
     total_files: tuple[FileChange, ...],
     worker_reply_preview: str,
     checks: tuple[CheckOutcome, ...],
-    worker_stall_reason: str | None = None,
 ) -> str:
     """The reviewer's structured prompt: evidence over self-reporting."""
     def _files(files: tuple[FileChange, ...]) -> str:
@@ -609,13 +602,6 @@ def build_reviewer_prompt(
         for check in checks:
             label = "timed out" if check.timed_out else f"exit {check.exit_code}"
             parts.append(f"  - `{check.command}` -> {label} ({check.duration_ms}ms)")
-    if worker_stall_reason:
-        parts.append(
-            f"Worker round stopped early due to stall ({worker_stall_reason});"
-            " judge from the workspace, checks and collected findings whether"
-            " the goal can already be delivered or list which key evidence /"
-            " work is still missing."
-        )
     parts.append("Worker's final reply or collected findings (preview):")
     parts.append(worker_reply_preview or "  (empty)")
     parts.append(
@@ -938,19 +924,15 @@ def review_to_public_dict(verdict: ReviewVerdict | None) -> dict[str, Any] | Non
 
 
 def round_to_public_dict(record: GoalRoundRecord) -> dict[str, Any]:
-    data: dict[str, Any] = {
+    return {
         "round_no": record.round_no,
         "files": [{"path": item.path, "change": item.change} for item in record.files],
         "checks": [check_to_public_dict(item) for item in record.checks],
         "review": review_to_public_dict(record.review),
         "stalled": record.stalled,
-        "goal_progress": record.goal_progress,
         "duration_ms": record.duration_ms,
         "steering_applied": list(record.steering_applied),
     }
-    if record.worker_stall_reason is not None:
-        data["worker_stall_reason"] = record.worker_stall_reason
-    return data
 
 
 def goal_to_public_dict(snapshot: GoalSnapshot) -> dict[str, Any]:

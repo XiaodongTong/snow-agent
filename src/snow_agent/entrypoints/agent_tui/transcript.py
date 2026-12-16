@@ -260,11 +260,9 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
                     if isinstance(part, ToolCallPart):
                         self._replay_tool(part, results.get(part.call_id))
         files = tuple(FileChange(item["path"], item["change"]) for item in turn.files)
-        progress = next(
-            (m.progress for m in reversed(turn.messages) if m.role == "assistant"), None
-        )
-        if progress and progress.stall_reason:
-            self._show_event(TurnFailed.stalled(progress.stall_reason, progress.batch, files))
+        if turn.messages and turn.messages[-1].role == "tool":
+            # A saved partial turn has paired tools but no final answer.
+            self._show_event(TurnFailed("incomplete_turn", "No final answer recorded.", (), files))
         else:
             self._show_event(TurnFinished(reply, files))
         self.finish_turn()

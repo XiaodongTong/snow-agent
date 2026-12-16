@@ -118,7 +118,9 @@ def test_chat_sends_current_rules_once_outside_history(snow_config, tmp_path, ca
             _submit(cli, "first")
             _wait_reply(cli, "echo: first (done)")
             messages = endpoints.chat_requests[-1]["messages"]
-            head = messages[0]["content"]
+            assert [m["role"] for m in messages] == ["system", "user", "user"]
+            assert "everywhere-rule" not in messages[0]["content"]
+            head = messages[1]["content"]
             assert head.index("Skills available") < head.index("everywhere-rule")
             assert head.index("everywhere-rule") < head.index("repo-v1")
             assert "unrelated-rule" not in str(messages)
@@ -129,8 +131,8 @@ def test_chat_sends_current_rules_once_outside_history(snow_config, tmp_path, ca
             _submit(cli, "second")
             _wait_reply(cli, "echo: second (done)")
             messages = endpoints.chat_requests[-1]["messages"]
-            head = messages[0]["content"]
-            assert head.index("repo-v2") < head.index("## Plan mode")
+            assert messages[0]["role"] == "system" and "## Plan mode" in messages[0]["content"]
+            assert messages[1]["role"] == "user" and "repo-v2" in messages[1]["content"]
             assert "repo-v1" not in str(messages) and str(messages).count("repo-v2") == 1
             assert str(messages).count("everywhere-rule") == 1
             _submit(cli, "/exit")
@@ -149,7 +151,7 @@ def test_chat_sends_current_rules_once_outside_history(snow_config, tmp_path, ca
             _wait_reply(cli, "echo: third (done)")
             messages = endpoints.chat_requests[-1]["messages"]
             assert "repo-v" not in str(messages) and str(messages).count("everywhere-rule") == 1
-            assert messages[1]["content"] == "first"
+            assert messages[2]["content"] == "first"
             _submit(cli, "/exit")
             assert cli.wait_exit() == 0
         finally:

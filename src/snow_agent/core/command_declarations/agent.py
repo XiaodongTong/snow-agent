@@ -261,8 +261,7 @@ AGENT_CHAT = _leaf(
         " until the model gives its final"
         " answer or fails - there is no per-turn request limit - and stopping"
         " a turn (ctrl+c) also interrupts its running command and cuts off"
-        " a web call in flight. Persistent stalls stop with turn_stalled and"
-        " retain paired results for the next turn. Ctrl+C also cancels active subagents from any"
+        " a web call in flight. Ctrl+C also cancels active subagents from any"
         " turn. A running turn accepts mid-turn steering:"
         " enter submits the draft as a steer, restarting an unfinished model"
         " response with the correction or waiting for an active tool batch to finish,"
@@ -428,8 +427,6 @@ AGENT_RUN = _leaf(
         " runs until the model gives its final answer or fails - there is no"
         " per-turn request limit - and an interruption terminates the running"
         " command and its process group and cuts off a web call in flight."
-        " Persistent stalls stop with turn_stalled and retain paired results."
-        " Continue with --session ID --task TEXT."
         " HistorySearch and HistoryRead retrieve past evidence in this session"
         " for the main model and Goal Worker only."
         " Subagent runs isolated sessions with configurable roles."
@@ -447,14 +444,9 @@ AGENT_RUN = _leaf(
         " and their trimmed diagnostics feed the next worker round; reviewer"
         " gaps do the same. Hard budgets stop the loop instead of spinning:"
         " --max-rounds worker rounds, --max-stalls consecutive stalled rounds"
-        " (no file, check, git or goal-relevant analytical progress, or an"
-        " identical failure fingerprint without new goal-relevant insight)"
+        " (no file, Git or check progress, or an identical failure fingerprint)"
         " and --max-duration of accumulated active time (model recovery waits"
-        " are excluded). When a worker round recovers from a stall and delivers"
-        " a conclusion, verification runs normally; if recovery is exhausted"
-        " with no deliverable conclusion, turn_stalled skips verification for"
-        " that round and reports confirmed facts, unresolved questions and the"
-        " blocking reason. Stopping budgets are"
+        " are excluded). Stopping budgets are"
         " failures with a goal_* error carrying the full goal snapshot in"
         " details.goal; resume later via 'agent chat --session ID'."
         " Every finished worker turn is persisted into this machine's built-in"
@@ -680,13 +672,6 @@ AGENT_RUN = _leaf(
             " permissions).",
         ),
         ("model_context_overflow", "Context rejected. Reduce input or use a larger window."),
-        (
-            "turn_stalled",
-            "Autonomous recovery exhausted or blocked without a deliverable"
-            " conclusion. See details.stall_reason and details.blocked (confirmed"
-            " facts, open questions, blocking reason) and continue with"
-            " --session ID --task TEXT using details.session_id.",
-        ),
         ("turn_in_progress", "A turn is already running in this session."),
         (
             "turn_cancelled",

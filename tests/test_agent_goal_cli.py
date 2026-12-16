@@ -673,141 +673,63 @@ def test_goal_reviewer_model_not_found(
 
 
 @pytest.mark.parametrize("goal", [False, True])
-def test_stall_saves_pairs_for_new_input_without_acceptance(
+def test_worker_finishes_after_repeated_failures_and_keeps_history(
     models_yaml, workspace, adapter_scripts, capsys, goal
 ):
+    steps = [
+        ("write", "draft", "complete"),
+        *[("call", "Read", {"file_path": "missing"}) for _ in range(12)],
+        ("say", "draft saved, optional file unavailable"),
+    ]
     made = adapter_scripts(
-        lambda e: StepAdapter(e, [
-            ("write", "draft", "partial"),
-            ("call", "Read", {"file_path": "missing"}),
-        ]),
+        lambda e: StepAdapter(e, steps),
+        *([lambda e: StepAdapter(e, [("json", ACHIEVED)])] if goal else []),
         lambda e: StepAdapter(e, [("say", "continued")]),
     )
     args = ["--config", str(models_yaml), "--cwd", str(workspace), "--json"]
     task = ["--goal", "draft", "--check", "touch verified"] if goal else ["--task", "draft"]
     code, payload = json_out(capsys, "agent", "run", *task, *args)
-    assert code == 1 and payload["error"]["code"] == "turn_stalled"
-    details = payload["error"]["details"]
-    assert details["stall_reason"] == "repeated_failure"
-    assert details["files"] == [{"path": "draft", "change": "created"}]
-    assert details["blocked"]["blocking_reason"]
-    assert details["blocked"]["confirmed_facts"]
-    assert details["blocked"]["open_questions"]
-    assert "Confirmed facts:" in payload["error"]["message"]
-    assert "Unresolved questions:" in payload["error"]["message"]
-    assert not (workspace / "verified").exists() and len(made) == 1
+    assert code == 0, payload
+    assert payload["reply"] == steps[-1][1]
+    assert made[0].request_no == len(steps)
+    assert len(made[0].prompts) == 1 and all(made[0].schemas_seen)
+    assert (workspace / "verified").exists() == goal
     if goal:
-        assert details["goal"]["status"] == "failed"
-        assert details["goal"]["rounds_completed"] == 0
-    sid = details["session_id"]
+        assert payload["goal"]["status"] == "achieved"
+        assert payload["goal"]["rounds_completed"] == 1
+        assert made[1].request_no == 1
+    sid = payload["session_id"]
     code, saved = json_out(capsys, "agent", "sessions", "show", sid, "--messages", "--json")
-    assert code == 0 and saved["messages"][-1]["role"] == "tool"
-    assert saved["messages"][-2]["progress"]["stall_reason"] == "repeated_failure"
+    assert code == 0
+    assert [m["role"] for m in saved["messages"]] == (
+        ["user"] + ["assistant", "tool"] * 13 + ["assistant"]
+    )
+    assert saved["messages"][-3]["progress"]["repeated_failures"]
     code, reply = json_out(capsys, "agent", "run", "--session", sid, "--task", "new", *args)
     assert code == 0 and reply["reply"] == "continued" and reply["session_id"] == sid
-    assert len(made) == 2 and made[1].request_no == 1
+    assert made[-1].request_no == 1
 
 
-def test_goal_recovery_delivery_runs_checks_and_review_while_blocked_skips(
+def test_goal_checks_worker_failure_report_and_continues_from_diagnostics(
     models_yaml, workspace, adapter_scripts, capsys
 ):
-    from snow_agent.core.model_messages import AssistantDone, NeutralMessage, StreamDone, TextPart
-
-    class RecoveringStepAdapter(StepAdapter):
-        def __init__(self, entry, steps, judgments):
-            super().__init__(entry, steps)
-            self._judgments = list(judgments)
-
-        async def assess_goal(self, history, api_key, *, thinking=None):
-            payload = self._judgments.pop(0)
-            yield AssistantDone(NeutralMessage("assistant", (TextPart(json.dumps(payload)),)))
-            yield StreamDone(None)
-
-    # Outcome 1: worker hits repeated_failure warning after writing the deliverable,
-    # autonomous recovery chooses deliver -> worker delivers -> checks & reviewer run.
-    deliver_judgment = {
-        "step_relation": "no_new_info",
-        "evidence_sufficient": True,
-        "answer_complete": None,
-        "new_findings": ["draft written with deliverable"],
-        "new_eliminated_hypotheses": [],
-        "missing_evidence": [],
-        "next_action": "deliver",
-        "recovery_action": "deliver",
-        "focus": "Deliver the conclusion now from the written draft.",
-    }
-    accept_judgment = {
-        "step_relation": "advancing",
-        "evidence_sufficient": True,
-        "answer_complete": True,
-        "new_findings": [],
-        "new_eliminated_hypotheses": [],
-        "missing_evidence": [],
-        "next_action": "accept",
-        "recovery_action": "deliver",
-        "focus": "",
-    }
     made = adapter_scripts(
-        lambda e: RecoveringStepAdapter(
-            e,
-            [
-                ("write", "draft", "complete deliverable"),
-                ("call", "Read", {"file_path": "missing"}),
-                ("call", "Read", {"file_path": "missing"}),
-                ("call", "Read", {"file_path": "missing"}),
-                ("call", "Read", {"file_path": "missing"}),
-                ("say", "Delivered after recovery using draft."),
-            ],
-            [
-                # Repeated failure warning (3rd repeat) triggers mode="stall" recovery -> deliver!
-                deliver_judgment,
-                accept_judgment,
-            ],
-        ),
+        lambda e: StepAdapter(e, [
+            ("call", "Bash", {"command": "exit 128"}),
+            ("say", "Command failed with exit 128."),
+            ("write", "draft", "fixed"),
+            ("say", "ready"),
+        ]),
         lambda e: StepAdapter(e, [("json", ACHIEVED)]),
     )
-    args = ["--config", str(models_yaml), "--cwd", str(workspace), "--json"]
     code, payload = json_out(
-        capsys, "agent", "run", "--goal", "draft", "--check", "touch verified", *args
+        capsys, "agent", "run", "--goal", "prepare draft",
+        "--check", "test -f draft || { echo missing-draft; exit 1; }",
+        "--config", str(models_yaml), "--cwd", str(workspace), "--json",
     )
     assert code == 0, payload
-    assert (workspace / "verified").exists()
-    assert payload["goal"]["status"] == "achieved"
-    assert payload["goal"]["rounds_completed"] == 1
-    assert len(made) == 2
-
-    # Outcome 2: autonomous recovery judges blocked (no deliverable conclusion) ->
-    # verification is skipped, turn_stalled returns blocked facts/questions/reason.
-    (workspace / "verified").unlink()
-    blocked_judgment = {
-        "step_relation": "no_new_info",
-        "evidence_sufficient": False,
-        "answer_complete": None,
-        "new_findings": ["Checked missing path; file absent"],
-        "new_eliminated_hypotheses": [],
-        "missing_evidence": ["Production error log is unavailable in workspace"],
-        "next_action": "investigate",
-        "recovery_action": "blocked",
-        "blocking_reason": "Required external log does not exist locally.",
-        "focus": "Ask user to provide the missing production log.",
-    }
-    made2 = adapter_scripts(
-        lambda e: RecoveringStepAdapter(
-            e,
-            [("call", "Read", {"file_path": "missing"})] * 4,
-            [blocked_judgment] * 4,
-        ),
-    )
-    code2, payload2 = json_out(
-        capsys, "agent", "run", "--goal", "investigate missing log",
-        "--check", "touch verified", "--max-rounds", "3", *args,
-    )
-    assert code2 == 1
-    assert payload2["error"]["code"] == "turn_stalled"
-    assert not (workspace / "verified").exists()
-    assert payload2["error"]["details"]["goal"]["status"] == "failed"
-    assert payload2["error"]["details"]["goal"]["rounds_completed"] == 0
-    blocked = payload2["error"]["details"]["blocked"]
-    assert "Production error log" in blocked["open_questions"][0]
-    assert "Required external log" in blocked["blocking_reason"]
-    assert len(made2) == 3  # 2 from outcome 1 + 1 worker (no reviewer invoked)
+    first, second = payload["goal"]["rounds"]
+    assert first["checks"][0]["exit_code"] == 1 and first["review"] is None
+    assert "missing-draft" in made[0].prompts[-1]
+    assert second["checks"][0]["exit_code"] == 0 and second["review"]["verdict"] == "achieved"
+    assert [adapter.request_no for adapter in made] == [4, 1]

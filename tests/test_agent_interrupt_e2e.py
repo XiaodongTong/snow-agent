@@ -198,10 +198,9 @@ def test_agent_run_goal_ctrl_c_interrupts_running_check(tmp_path: Path) -> None:
     try:
         self_pid, child_pid = _wait_pid_files(workspace)
         assert cli.proc.poll() is None
-        # One worker round and its answer assessment precede the running check.
-        worker, assessment = endpoints.chat_requests
-        assert worker["tools"] and not assessment.get("tools")
-        assert json.loads(_last_user_text(assessment))["mode"] == "answer"
+        # The check follows the worker's first reply directly.
+        (worker,) = endpoints.chat_requests
+        assert worker["tools"]
         _press(cli, _CTRL_C)
         started = time.monotonic()
         exit_code = cli.wait_exit(timeout=10)

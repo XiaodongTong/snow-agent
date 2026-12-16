@@ -297,8 +297,6 @@ class GoalRunner:
         self._git_before: str | None = None
         self._round_started_at: float | None = None
         self._reviewer_verdict: ReviewVerdict | None = None
-        self._round_goal_progress = False
-        self._round_worker_stall: str | None = None
         self.last_error: SnowError | None = None
 
     # ---- pause control -------------------------------------------------------------
@@ -426,7 +424,6 @@ class GoalRunner:
                         checks_passed=record.passed_checks,
                         review_verdict=record.review.verdict if record.review else None,
                         stalled=record.stalled,
-                        goal_progress=record.goal_progress,
                         consecutive_stalls=machine.consecutive_stalls,
                         duration_ms=record.duration_ms,
                     )
@@ -506,9 +503,6 @@ class GoalRunner:
             return
         terminal: Any = None
         terminal_seen = False
-        before_insights = getattr(
-            getattr(self._worker, "progress_snapshot", None), "goal_insights", 0
-        )
         stream = (
             self._worker_turn(
                 prompt, self._worker_key, initial_notifications=initial_notifications
@@ -531,33 +525,16 @@ class GoalRunner:
             if isinstance(event, (TurnFinished, TurnFailed, TurnCancelled)):
                 terminal = event
                 terminal_seen = True
-        after_insights = getattr(
-            getattr(self._worker, "progress_snapshot", None), "goal_insights", 0
-        )
-        track = getattr(self._worker, "goal_track", None)
-        if after_insights > before_insights or (
-            track is not None and getattr(track, "turn_insights", 0) > 0
-        ):
-            self._round_goal_progress = True
         if isinstance(terminal, TurnFailed):
-            # When autonomous recovery exhausted / blocked with no deliverable
-            # conclusion (turn_stalled) or the turn failed, skip this round's
-            # verification and pause so interactive users can intervene/resume.
-            if terminal.stall_reason:
-                machine.merge_external_files(tuple(terminal.files))
             machine.pause(STOP_TURN_FAILED)
-            details: dict[str, Any] = {"files": _files_payload(tuple(terminal.files))}
-            if terminal.stall_reason:
-                details["stall_reason"] = terminal.stall_reason
-            if getattr(terminal, "blocked", None) is not None:
-                details["blocked"] = terminal.blocked.public()
-            if terminal.recovery is not None:
-                details["recovery"] = terminal.recovery.public()
             self.last_error = SnowError(
                 terminal.code,
                 terminal.message,
                 next_steps=tuple(terminal.next_steps or ()),
-                details=details,
+                details={
+                    "files": _files_payload(tuple(terminal.files)),
+                    **({"recovery": terminal.recovery.public()} if terminal.recovery else {}),
+                },
             )
         elif isinstance(terminal, TurnCancelled):
             machine.merge_external_files(tuple(terminal.files))
@@ -617,8 +594,6 @@ class GoalRunner:
             machine.pause(self._pause_reason)
             return
         self._round_started_at = time.monotonic()
-        self._round_goal_progress = False
-        self._round_worker_stall = None
         # Deliver any pending background notifications that finished while paused
         # before sending the round prompt so the model has full context.
         bg = getattr(self._worker, "background", None)
@@ -706,11 +681,7 @@ class GoalRunner:
             stalled=False,
             duration_ms=self._round_duration_ms(),
             steering_applied=machine.applied_steering,
-            goal_progress=self._round_goal_progress,
-            worker_stall_reason=self._round_worker_stall,
         )
-        self._round_goal_progress = False
-        self._round_worker_stall = None
         previous = machine.rounds[-1] if machine.rounds else None
         if not achieved:
             record = replace(
@@ -765,7 +736,6 @@ class GoalRunner:
             total_files=tuple(machine.total_files),
             worker_reply_preview=machine.staged_reply_preview,
             checks=outcomes,
-            worker_stall_reason=self._round_worker_stall,
         )
         entry = getattr(session, "entry", None)
         yield GoalReviewStarted(round_no, str(getattr(entry, "id", "?")))
