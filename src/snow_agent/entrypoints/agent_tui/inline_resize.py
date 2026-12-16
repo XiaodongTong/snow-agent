@@ -37,11 +37,11 @@ class FrameSnapshot:
     width: int
     height: int
     cursor: Offset
-    shows_turn_tail: bool = True
+    block_ends: tuple[int, ...] = ()
 
 
 def _erased_region_frame(
-    frame: FrameSnapshot | None, *, rows: int, width: int, height: int
+    *, rows: int, width: int, height: int
 ) -> FrameSnapshot:
     """Blank rows standing in for a region that was cleared but not repainted.
 
@@ -49,7 +49,6 @@ def _erased_region_frame(
     does not re-wrap the old text and climb into the shell line above.
     """
     count = max(1, rows)
-    shows_turn_tail = True if frame is None else frame.shows_turn_tail
     # The erase parked on the region's top row. The next erase must not climb
     # above that cursor: the old input-row offset would reach the shell line.
     return FrameSnapshot(
@@ -57,7 +56,6 @@ def _erased_region_frame(
         width=max(1, width),
         height=max(1, height),
         cursor=Offset(0, 0),
-        shows_turn_tail=shows_turn_tail,
     )
 
 
@@ -110,7 +108,10 @@ def render_inline_update(
     """
     columns = width if width is not None and width > 0 else int(console.width or 0)
     strips = renderable.strips
-    sequences: list[str] = []
+    # A terminal may already be narrower than the PTY, even after our
+    # final size check. Only explicit newlines may advance this frame.
+    # Restore autowrap before the cursor query and any transcript output.
+    sequences: list[str] = ["\x1b[?7l"]
     plain_lines: list[str] = []
     append = sequences.append
     for last, strip in loop_last(strips):
@@ -138,7 +139,7 @@ def render_inline_update(
         append(f"\x1b[{back_lines}A\r")
     else:
         append("\r")
-    append("\x1b[6n")
+    append("\x1b[?7h\x1b[6n")
     return "".join(sequences), tuple(plain_lines)
 
 
@@ -242,32 +243,19 @@ def scrolled_block_prefix(
     return (whole, 0)
 
 
-#: Narrowing reflows width-1 rules (composer borders, the context row). tmux
-#: then reports the cursor up to two rows above the reflowed frame, so an
-#: erase that trusts the report alone leaves the old top row on screen and the
-#: repaint copies it. Two rows covers that error. More than that, or clearing
-#: from row 0 whenever the estimate is merely near the top, deletes lines that
-#: have already left the page and will not be drawn again.
-_REFLOW_SLOP = 2
-
-
 def erase_live_region_sequence(
     *,
     cur_y: int | None,
     rows_above: int,
     region_rows: int,
     viewport_rows: int,
-    slop: int = 0,
 ) -> str:
     """Erase only the live region with ``CSI 2K`` and park at its top-left.
 
     Never emits ``CSI 2J`` (which pushes the live region into tmux scrollback),
     ``CSI H``, or ``\\n`` (a line feed on the last row scrolls the banner into
-    scrollback). The clear spans the reflowed live region, plus at most
-    ``slop`` rows when the cursor report sits below that region. It does not
-    span the terminal height. Clearing down to the bottom of the viewport, or
-    climbing to row 0 just because the estimate is near the top, erases lines
-    that have left the page and repaints the prompt at the top of the screen.
+    scrollback). Never add speculative rows above
+    the measured region: they belong to the transcript or the shell.
     When ``cur_y`` is unknown, move up by ``rows_above`` from the cursor,
     which is still on the input row.
     """
@@ -280,11 +268,9 @@ def erase_live_region_sequence(
         # they are out of the screen. Climb only to row 0.
         move_up = min(cur_y, rows_above)
         frame_top = cur_y - move_up
-        extra = min(max(0, slop), frame_top) if rows_above <= cur_y else 0
-        move_up += extra
         # Cursor-down stops at the bottom row. Move back up only as many rows
         # as we can actually clear, or the repaint will overwrite past output.
-        rows = min(rows + extra, viewport_rows - (frame_top - extra))
+        rows = min(rows, viewport_rows - frame_top)
     else:
         move_up = rows_above
         rows = min(rows, viewport_rows)
@@ -349,21 +335,14 @@ class InlineResizeCoordinator:
         self._generation = 0
         self._last_frame: FrameSnapshot | None = None
         self._last_rendered: tuple[str, Offset] | None = None
-        self._last_height = 0
         self._pending_transcript: list[str] = []
-        # Lines that just left the page. They lead the next repaint in one
-        # write, so the cursor never rests on the region's top-left in between.
-        self._leading_lines = ""
         self._task: asyncio.Task[None] | None = None
-        # Overflow printed above the region on the last resize still sits on
-        # screen. A later narrowing must not climb into those rows: they have
-        # left the page and will not be drawn again.
-        self._keep_above = False
 
     def begin_pending(self) -> int:
         """Freeze intermediate inline repaints until the settled resize renders."""
         self._generation += 1
         self.pending = True
+        self._app._turn_tail.begin_resize()
         if self._task is not None and not self._task.done():
             self._task.cancel()
             self._task = None
@@ -416,83 +395,83 @@ class InlineResizeCoordinator:
                     continue
                 break
 
-            rows_above = rows_above_cursor(self._last_frame, width)
-            region_rows = live_region_rows(self._last_frame, width)
-            self._release_scrolled_page(cur_y=cur_y, rows_above=rows_above, width=width)
+            tail = app._turn_tail
+            tail.restore_overflow()
             frame = self._last_frame
-            narrowing = frame is not None and width < frame.width
-            slop = 0 if self._keep_above or not narrowing else _REFLOW_SLOP
+            rows_above = rows_above_cursor(frame, width)
+            region_rows = live_region_rows(frame, width)
+            retained = self._release_scrolled_page(
+                cur_y=cur_y, rows_above=rows_above, width=width
+            )
+            # Leave the visible remainder of a block split by scrollback in
+            # place. Climbing to row zero would cut it in two or copy its start.
+            if retained and cur_y is not None:
+                rows_above = max(0, cur_y - retained)
+                region_rows = max(1, height - retained)
             erase_seq = erase_live_region_sequence(
                 cur_y=cur_y,
                 rows_above=rows_above,
                 region_rows=region_rows,
                 viewport_rows=height,
-                slop=slop,
             )
             driver.write(erase_seq)
             driver.flush()
             app._previous_cursor_position = Offset(0, 0)
             app._previous_inline_height = None
-            # The region is blank now. A drag often supersedes this commit
-            # before the repaint. Forgetting the frame made the next erase a
-            # single row, and the repaint then scrolled the page into the
-            # scrollback. Keeping the old text is worse on a narrow follow-up:
-            # those lines wrap taller and the erase climbs into the shell
-            # prompt. Remember the blank rows that were just cleared.
-            erased = _erased_region_frame(
-                frame, rows=region_rows, width=width, height=height
+            self._last_frame = _erased_region_frame(
+                rows=region_rows, width=width, height=height
             )
             self._last_rendered = None
-            self._last_height = height
+
+            # Keep the output gate closed through layout. Even a transcript
+            # eviction must wait for the final size check in display().
+            self.apply_layout(Size(width, height), driver=driver)
+            if gen != self._generation or app._closed or not app._running:
+                return
+            tail.publish_deferred_overflow()
             self.pending = False
-
-            if self._pending_transcript:
-                queued = self._pending_transcript[:]
-                self._pending_transcript.clear()
-                for chunk in queued:
-                    app.write_transcript(chunk, refresh=False)
-
-            tail = app._turn_tail
-            tail._defer_overflow = True
-            try:
-                self.apply_layout(Size(width, height), driver=driver)
-            finally:
-                if tail._defer_overflow:
-                    tail._defer_overflow = False
-                    tail.publish_deferred_overflow()
-            # A paint replaces the frame with the new text. A skipped repaint
-            # leaves the blank rows, so the next erase stays the same height.
-            if self._last_frame is None or self._last_frame is frame:
-                self._last_frame = erased
+            if app.screen.is_current and not app._batch_count:
+                app.screen._compositor_refresh()
         except asyncio.CancelledError:
             return
         finally:
             if self._task is asyncio.current_task():
                 self._task = None
 
-    def _release_scrolled_page(self, *, cur_y: int | None, rows_above: int, width: int) -> None:
-        """Drop page rows the terminal already pushed into scrollback.
-
-        Redrawing them would copy the conversation. Printing them would copy
-        them again. A block that still has a line on screen stays; only its
-        already-scrolled leading lines are removed.
-        """
-        if cur_y is None:
-            return
-        above = max(0, rows_above - max(0, cur_y))
+    def _release_scrolled_page(self, *, cur_y: int | None, rows_above: int, width: int) -> int:
+        """Return visible rows to preserve below a boundary inside a block."""
         frame = self._last_frame
-        tail = getattr(self._app, "_turn_tail", None)
-        blocks = getattr(tail, "_blocks", None)
-        if above <= 0 or frame is None or not frame.shows_turn_tail or not blocks:
-            return
-        old_width = max(1, frame.width)
-        lines = [tuple(block.lines(old_width)) for block in blocks]
-        whole, omit = scrolled_block_prefix(lines, above, max(1, width))
-        if whole or omit:
-            tail.discard_scrolled(whole, omit)
+        if cur_y is None or frame is None or not frame.block_ends:
+            return 0
+        above = rows_above - max(0, cur_y)
+        if above <= 0:
+            return 0
+
+        # Streaming can grow or evict blocks during a drag. Only the rows
+        # actually written to the terminal can have entered scrollback.
+        blocks = []
+        start = 0
+        for end in frame.block_ends:
+            blocks.append(frame.lines[start:end])
+            start = end
+        whole, omit = scrolled_block_prefix(blocks, above, width)
+        retained = 0
+        if whole < len(blocks):
+            before = sum(
+                wrapped_row_count(line, width) for block in blocks[:whole] for line in block
+            )
+            boundary = blocks[whole]
+            # A leading separator can be dropped independently. Never use
+            # a count of folded rows to slice source text or ANSI sequences.
+            if above > before and not (omit == 1 and not boundary[0] and above == before + 1):
+                retained = before + sum(wrapped_row_count(line, width) for line in boundary) - above
+                whole += 1
+                omit = 0
+        self._app._turn_tail.discard_scrolled(whole, omit)
+        return retained
 
     def apply_layout(self, size: Size, *, driver: Any = None) -> None:
-        """Apply ``size`` across widgets, modals and TurnTail, then paint once."""
+        """Apply ``size`` across widgets, modals and TurnTail, without painting."""
         app = self._app
         if app._closed or not app._running:
             return
@@ -526,19 +505,6 @@ class InlineResizeCoordinator:
                 app.screen._refresh_layout(target_size)
             sync_app_cursor(app)
 
-        if app.screen.is_current and not app._batch_count:
-            tail = app._turn_tail
-            # Rows that no longer fit are written before the repaint. The
-            # repaint then starts below them; on a full screen that scrolls
-            # the rows into scrollback, where a later erase cannot delete them.
-            if tail._defer_overflow and tail._deferred_overflow and tail._holding():
-                blocks = tail._deferred_overflow
-                tail._deferred_overflow = []
-                self._keep_above = True
-                tail._printer("".join(block.commit(tail._width()) for block in blocks))
-            else:
-                app.screen._compositor_refresh()
-
     def on_app_resize(self, event: Any) -> None:
         """Handle headless / non-driver resize events."""
         app = self._app
@@ -571,16 +537,8 @@ class InlineResizeCoordinator:
             fallback(screen, renderable)
             return
 
-        if self.pending:
+        if self.settled_generation() is None:
             return
-        get_size = getattr(driver, "_get_terminal_size", None)
-        if callable(get_size):
-            live_w, live_h = get_size()
-            if (max(1, live_w), max(1, live_h)) != (app.size.width, app.size.height):
-                scheduler = getattr(driver, "_schedule_resize", None)
-                if callable(scheduler):
-                    scheduler()
-                    return
 
         console = app.console
         sync_app_cursor(app)
@@ -588,7 +546,9 @@ class InlineResizeCoordinator:
         rendered_body, plain_lines = render_inline_update(
             renderable, console, width=app.size.width
         )
-        lines, self._leading_lines = self._leading_lines, ""
+        if self.settled_generation() is None:
+            return
+        lines = "".join(self._pending_transcript)
         if not lines and (
             self._last_rendered is not None
             and self._last_rendered == (rendered_body, cursor_position)
@@ -598,8 +558,8 @@ class InlineResizeCoordinator:
             return
         try:
             terminal_sequence = (
-                lines
-                + Control_move(-app._previous_cursor_position)
+                Control_move(-app._previous_cursor_position)
+                + (_transcript_sequence(lines) if lines else "")
                 + rendered_body
                 + Control_move(cursor_position)
             )
@@ -613,14 +573,14 @@ class InlineResizeCoordinator:
                 width=app.size.width,
                 height=app.size.height,
                 cursor=cursor_position,
-                shows_turn_tail=screen is app.screen_stack[0],
+                block_ends=app._turn_tail._block_ends if screen is app.screen_stack[0] else (),
             )
             self._last_rendered = (rendered_body, cursor_position)
-            self._last_height = app.size.height
         except Exception as error:  # noqa: BLE001 - delegate to Textual handler
             app._handle_exception(error)
         else:
             driver.write(terminal_sequence)
+            self._pending_transcript.clear()
         driver.flush()
         app.post_display_hook()
 
@@ -632,42 +592,20 @@ class InlineResizeCoordinator:
             return
         if not chunk.endswith("\n"):
             chunk += "\n"
-        if self.pending:
-            self.enqueue_transcript(chunk)
+        self.enqueue_transcript(chunk)
+        if self.settled_generation() is None:
             return
-        get_size = getattr(driver, "_get_terminal_size", None)
-        if callable(get_size) and driver.is_inline:
-            live_w, live_h = get_size()
-            if (max(1, live_w), max(1, live_h)) != (app.size.width, app.size.height):
-                scheduler = getattr(driver, "_schedule_resize", None)
-                if callable(scheduler):
-                    scheduler()
-                    self.enqueue_transcript(chunk)
-                    return
-        lines = (
+        if refresh and driver.is_inline and not app._batch_count:
+            app.screen._compositor_refresh()
+            return
+        driver.write(
             Control_move(-app._previous_cursor_position)
-            + "\x1b[0m\r"
-            + chunk.replace("\n", "\x1b[K\n")
+            + _transcript_sequence("".join(self._pending_transcript))
         )
+        driver.flush()
+        self._pending_transcript.clear()
         app._previous_cursor_position = Offset(0, 0)
         self._last_rendered = None
-        if refresh and driver.is_inline and not app._batch_count:
-            # The lines and the repaint that follows leave as one write, from
-            # the parked cursor and back to it. A terminal draws the IME
-            # composition at its cursor, which must not rest on the region's
-            # top-left between two writes.
-            self._leading_lines = lines
-            try:
-                app.screen._compositor_refresh()
-            finally:
-                # No repaint took them: they still reach the terminal.
-                if self._leading_lines:
-                    self._leading_lines = ""
-                    driver.write(lines)
-                    driver.flush()
-            return
-        driver.write(lines)
-        driver.flush()
         if refresh:
             app.screen._compositor_refresh()
 
@@ -675,6 +613,10 @@ class InlineResizeCoordinator:
         if self._task is not None and not self._task.done():
             self._task.cancel()
         self._task = None
+
+
+def _transcript_sequence(chunk: str) -> str:
+    return "\x1b[0m\r" + chunk.replace("\n", "\x1b[K\n")
 
 
 def Control_move(offset: Offset) -> str:

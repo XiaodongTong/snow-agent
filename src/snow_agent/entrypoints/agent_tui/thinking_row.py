@@ -57,7 +57,7 @@ class ThinkingRow:
         if not self.reel.text.strip():
             return []
         if self.reel.expanded:
-            body = self.reel.expanded_body(width)
+            body = self.reel.expanded_body(max(1, width - 1))
             return (
                 [self.reel.header_text(), *body.split("\n")]
                 if body
