@@ -66,7 +66,8 @@ config / doctor Job Scheduler     Task Store / Worker
 ### 研发与文档同步约束
 
 - **功能开发完成后，必须将当前的实现同步修改到对应文档**；每次改动核查受影响的文档、指令、验证设施和测试，需要时同步更新，清除与现行需求冲突的规则或基线。失败用例先查根因，不得通过删除测试来换取通过。
-- **自测按 [docs/testing.md](docs/testing.md) 的改动路由选测，整轮必须在 5 分钟内结束**。把所需文件和用例合并到一次 `python script/run_tests.py`，避免先跑定向测试再重复跑默认套件。影响面收窄不到具体文件时跑默认套件，`e2e_delegation` 矩阵只在改动共享委派运行时或适配器共享进程代码时跑。只改文档或 Skill 文本时跑断言其内容的用例。分支 push 的 CI 跑默认套件。**仅提交已有改动、未在本次任务中修改文件时，免于因提交而运行测试**，即使已有改动包含代码；须如实说明未运行测试。用户明确要求测试或全量验证时不适用此豁免。
+- **只测试产品核心代码与交付能力，不为仓库配套与研发 Harness 写测试**。禁止为本仓库的开发运维 Skills（`skills/`、`.agents/skills/`）、研发脚本（`script/`）、CI 工作流、测试运行器或架构/预算门禁自身编写单元测试，也不在产品测试中绑定本仓库自身的 `skills/` 等配套文件；测试资源聚焦 `src/snow_agent` 的核心功能与真实链路。
+- **自测按 [docs/testing.md](docs/testing.md) 的改动路由选测，整轮必须在 5 分钟内结束**。把所需文件和用例合并到一次 `python script/run_tests.py`，避免先跑定向测试再重复跑默认套件。影响面收窄不到具体文件时跑默认套件，`e2e_delegation` 矩阵只在改动共享委派运行时或适配器共享进程代码时跑。只改仓库文档或开发运维 Skill 文本时无需运行测试（改动随包内置 Skill 时跑 `tests/test_agent_skills.py`）。分支 push 的 CI 跑默认套件。**仅提交已有改动、未在本次任务中修改文件时，免于因提交而运行测试**，即使已有改动包含代码；须如实说明未运行测试。用户明确要求测试或全量验证时不适用此豁免。
 - 独立功能模块的设计与契约拆分到 `./docs` 目录下的文档，并在下方「功能路由」中添加与维护引用；文档只在职责独立或现有主题确实跨界时拆分，新增或移动正文时同步更新相关入口和引用。
 - 项目提案和实施方案写入 `proposals/` 目录。`AGENTS.md` 与 `README.md` 只维护当前状态，绝对禁止引用 `proposals/` 目录下的任何文件。
 - 除显式写方案或读方案外，不要查看或处理 `snow-agent-proposals/` 目录下的任何变化；写代码过程中该目录随时可能有其他 Agent 增删文件，一律忽略不管。
@@ -94,7 +95,7 @@ config / doctor Job Scheduler     Task Store / Worker
 - **跨 Agent 任务委派与协同架构**（委派核心流程、Task Daemon / Worker / Task Store / Agent Adapter 职责边界与待验证项）：[docs/design.md](docs/design.md)
 - **外部 Agent 被委派执行能力调研结果**（Claude Code / Codex / OpenCode / Antigravity CLI / ZCode Desktop / Grok Build 的实测接入结论、能力矩阵、Snow Adapter 接口草案与无人值守风险）：[docs/agent-delegation-research/README.md](docs/agent-delegation-research/README.md)
 - **委派目标供应商与模型目录调研**（各目标的供应商、模型、思考强度、fast 档目录查询结论与单任务指定语义，支撑 `delegate models` 与 `delegate submit` 选模选项）：[docs/agent-provider-models/README.md](docs/agent-provider-models/README.md)
-- **项目级开发运维 Skills**（`s-commit` / `s-plan` / `s-plan-v2` / `s-tag` 的调用契约、`script/s-*.sh` 工具与 GitHub Actions 发布流水线）：[docs/dev-skills.md](docs/dev-skills.md)
+- **项目级开发运维 Skills**（`s-commit` / `s-plan` / `s-tag` 的调用契约、`script/s-*.sh` 工具与 GitHub Actions 发布流水线）：[docs/dev-skills.md](docs/dev-skills.md)
 - **测试分层与交互式链路回归**（单元 / 组件 / 真实链路三层分工、PTY e2e 的覆盖契约、设施与时序约束）：[docs/testing.md](docs/testing.md)
 - **模型推理状态的跨请求延续**（各协议如何表示与回放模型思考、Anthropic 签名 / OpenAI 加密推理项 / DeepSeek 明文回声的能力边界、来源指纹与回放规则）：[docs/agent-reasoning-state.md](docs/agent-reasoning-state.md)
 - **Agent 重复执行的成因与防御**（无状态/随机采样/注意力预算三条性质、七类重复故障、六层防御框架与本仓库落地地图）：[docs/agent-repeat-work-guardrails.md](docs/agent-repeat-work-guardrails.md)

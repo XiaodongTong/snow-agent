@@ -52,7 +52,6 @@ VALID_FRONTMATTER = (
 
 BUILTIN_NAMES = ("plan-drafting", "skill-creator", "snow")
 RETIRED_TOOLS = ("Subagent", "Skill", "SkillCreate", "Snow")
-REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def write_skill(root: Path, name: str, description: str = "Does something.") -> Path:
@@ -372,24 +371,6 @@ def test_non_directory_entries_ignored(catalog_env) -> None:
     catalog = discover_skills(catalog_env["workspace"])
     assert [entry.name for entry in catalog.entries] == list(BUILTIN_NAMES)
     assert catalog.skipped == ()
-
-
-def test_repository_project_skills_load_through_relative_symlinks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """This repository's own ``s-*`` skills are project skills of the repo."""
-    config_dir = tmp_path / "cfg"
-    config_dir.mkdir()
-    monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_dir))
-    tools = AgentTools(REPO_ROOT, config_dir=config_dir)
-    project = {entry.name for entry in tools.list_skills().entries if entry.source == "project"}
-    assert sorted(project) == ["s-commit", "s-plan", "s-plan-v2", "s-tag"]
-    invocation = tools.resolve_skill("/s-plan v2 add a login page")
-    assert invocation is not None and invocation.source == "project"
-    assert invocation.text.splitlines()[0] == "/s-plan v2 add a login page"
-    canonical = (REPO_ROOT / "skills" / "s-plan.md").read_text(encoding="utf-8").strip()
-    assert canonical in invocation.text
-    assert str(REPO_ROOT / ".agents" / "skills" / "s-plan") in invocation.text
 
 
 # ---- loading and the session primer ------------------------------------------------
@@ -801,44 +782,6 @@ def test_slash_candidates_list_effective_skills_with_their_source(catalog_env) -
     assert by_name["/snow"][0]["usage"] == "/snow"
     assert by_name["/snow"][0]["completion"] == "/snow "
     assert "/skills" not in by_name
-
-
-def test_tui_launched_from_the_repository_lists_its_project_skills(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """From this repository's root, ``/`` finds the four ``s-*`` skills as
-    project skills and ``/s-plan`` loads the file its symlink points to."""
-    config_dir = tmp_path / "cfg"
-    config_dir.mkdir()
-    monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_dir))
-    session = FakeTuiSession({}, turns=[[TurnFinished("ok", ())]])
-    first, second = make_entries(config_dir)
-    app = tui.AgentTuiApp(
-        entries=(first, second),
-        entry=first,
-        tools=AgentTools(REPO_ROOT, config_dir=config_dir),
-        workspace=REPO_ROOT,
-        session_factory=lambda entry, tools, thinking=None: session,
-    )
-
-    async def drive() -> None:
-        async with app.run_test(size=(110, 24)) as pilot:
-            await _focused_input(app, pilot)
-            await type_text(pilot, "/s-")
-            names = ("s-commit", "s-plan", "s-plan-v2", "s-tag")
-            menu = _menu(app)
-            assert all(f"/{name}" in menu for name in names)
-            assert menu.count("skill · project · ") == 4 and "builtin" not in menu
-            by_name = {c["name"]: c for c in app.slash_candidates()}
-            assert all(by_name[f"/{name}"]["description"].startswith("skill · project · ") for name in names)
-            await type_text(pilot, "plan v2 add a login page")
-            await pilot.press("enter")
-            await wait_until(lambda: session.turn_texts, pilot)
-            [text] = session.turn_texts
-            assert text.splitlines()[0] == "/s-plan v2 add a login page"
-            assert (REPO_ROOT / "skills" / "s-plan.md").read_text(encoding="utf-8").strip() in text
-
-    asyncio.run(drive())
 
 
 def test_tui_slash_menu_shows_the_skill_source(catalog_env) -> None:
