@@ -80,6 +80,7 @@ class TurnPresentation(Protocol):
     """The transcript operations needed to present one active turn."""
 
     def begin_turn(self, text: str) -> None: ...
+    def settle_steers(self) -> None: ...
     async def show_event(self, event: TurnEvent) -> None: ...
     def finish_turn(self) -> None: ...
 
@@ -1190,9 +1191,17 @@ class ChatSession:
         pause_on_error: bool = True,
     ) -> None:
         outcome = None
+        # A response can be hidden by Final-only or buffered by Markdown.
+        settled = self.awaiting_steered_reply and (
+            isinstance(event, (ToolCallStarted, TurnFinished))
+            or (isinstance(event, (ThinkingDelta, TextDelta)) and bool(event.text.strip()))
+        )
+        if settled:
+            self.awaiting_steered_reply = False
+            self._presentation.settle_steers()
         if isinstance(event, (ThinkingDelta, TextDelta)):
             streaming_text = isinstance(event, TextDelta)
-            if self.streaming_text != streaming_text:
+            if settled or self.streaming_text != streaming_text:
                 self.streaming_text = streaming_text
                 self._changed()
         elif isinstance(event, ModelRecoveryWait):
@@ -1209,7 +1218,6 @@ class ChatSession:
             self.streaming_text = False
             self._changed()
         elif isinstance(event, SteerInjected):
-            # Keep steering visible after the pending preview clears.
             self.streaming_text = False
             self.awaiting_steered_reply = True
             log_event("agent_steer_injected", model=model, count=len(event.items))
@@ -1220,28 +1228,16 @@ class ChatSession:
         elif isinstance(event, TurnFinished):
             outcome = "finished"
             self.clear_outcome()
-            terminal_usage = getattr(event, "usage", None)
-            if terminal_usage is not None:
-                self.usage_snapshot = terminal_usage
         elif isinstance(event, TurnFailed):
             outcome = self.last_outcome = "failed"
             self._inbox_paused |= pause_on_error
-            if getattr(event, "rolled_back_notifications", ()):
-                self._notifications_paused = True
-            terminal_usage = getattr(event, "usage", None)
-            if terminal_usage is not None:
-                self.usage_snapshot = terminal_usage
         elif isinstance(event, TurnCancelled):
             outcome = self.last_outcome = "cancelled"
-            if getattr(event, "rolled_back_notifications", ()):
-                self._notifications_paused = True
-            terminal_usage = getattr(event, "usage", None)
-            if terminal_usage is not None:
-                self.usage_snapshot = terminal_usage
+        if isinstance(event, (TurnFailed, TurnCancelled)) and event.rolled_back_notifications:
+            self._notifications_paused = True
+        if isinstance(event, (TurnFinished, TurnFailed, TurnCancelled)) and event.usage is not None:
+            self.usage_snapshot = event.usage
         await self._presentation.show_event(event)
-        if self.awaiting_steered_reply and getattr(self._presentation, "reply_visible", False):
-            self.awaiting_steered_reply = False
-            self._changed()
         if isinstance(event, TurnFailed):
             log_event(
                 "agent_turn_end",

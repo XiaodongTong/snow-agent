@@ -1221,6 +1221,53 @@ def test_clear_reprints_the_banner_and_next_turn_uses_reset_context(tmp_path: Pa
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("final_only", [False, True])
+@pytest.mark.parametrize("response", [
+    ThinkingDelta("checking"),
+    TextDelta("partial"),
+    ToolCallStarted("Glob", "c1", {"pattern": "*.md"}),
+])
+def test_steer_settles_on_first_model_output(
+    tmp_path: Path, response: Any, final_only: bool
+) -> None:
+    from _agent_tui_harness import DrainSteer
+    from snow_agent.core.agent_events import TransportRetry
+
+    first, second = make_entries(tmp_path)
+    respond, finish = asyncio.Event(), asyncio.Event()
+    steps = [
+        DrainSteer(wait=True), ThinkingDelta(""), TextDelta(" \n"), TransportRetry(),
+        respond, response, finish,
+    ]
+    if isinstance(response, ToolCallStarted):
+        steps.append(ToolCallFinished("Glob", "c1", True))
+    steps.append(TurnFinished("done", ()))
+    session = FakeTuiSession(first, [steps])
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            app._writer.visual_thinking = True
+            app._writer.final_only = final_only
+            app._chat.submit("start")
+            await wait_until(lambda: app.turn_running, pilot)
+            app._chat.submit_steer("pivot")
+            app._chat.submit_queue("next")
+            status = app.query_one("#status", Static)
+            await wait_until(lambda: "steering...：pivot" in str(app._turn_tail.content), pilot)
+            assert "enter steer" not in str(status.content)
+
+            respond.set()
+            await wait_until(lambda: "❯ pivot" in str(app._turn_tail.content), pilot)
+            assert "steering..." not in str(app._turn_tail.content)
+            assert "enter steer" in str(status.content)
+            await pilot.press("up")
+            finish.set()
+            await wait_until(lambda: not app.turn_running, pilot)
+
+    asyncio.run(scenario())
+
+
 def test_steer_injection_prints_in_timeline_order(tmp_path: Path) -> None:
     """The steer block lands after the finished tool rows, before the answer."""
     from _agent_tui_harness import DrainSteer
@@ -1263,12 +1310,12 @@ def test_steer_injection_prints_in_timeline_order(tmp_path: Path) -> None:
             await type_text(pilot, "next question")
             await pilot.press("enter")
             status = app.query_one("#status", Static)
-            assert "enter steer" not in str(status.content)
+            assert "enter steer" in str(status.content)
             assert "pivot" not in transcript(app)
 
             show_reply.set()
-            await wait_until(lambda: "enter steer" in str(status.content), pilot)
-            assert "pivot done." in transcript_lines(app)
+            await wait_until(lambda: "pivot done." in transcript_lines(app), pilot)
+            assert "enter steer" in str(status.content)
             await pilot.press("up")  # recall the queued follow-up before the turn ends
             finish.set()
             await wait_until(lambda: not app.turn_running, pilot)
