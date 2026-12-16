@@ -19,6 +19,7 @@ class _Batch:
     source: bytes | None
     tokens: int | None
     goal_progress: bool = False
+    off_goal: bool = False
 
 
 class StallMonitor:
@@ -34,9 +35,28 @@ class StallMonitor:
         self.warning: str | None = None
         self.stop: str | None = None
 
-    async def wait_for_result(self, background, inbox, cancel: asyncio.Event) -> None:
+    def reset_for_replan(self) -> None:
+        """Reset transient stall counters when switching to a new hypothesis."""
+        self.window.clear()
+        self.delivery_grace = False
+        self.idle = self.failed = self.repeated = self.empty = self.off_goal = 0
+        self.sparse = 0
+        self.cost_warning = None
+        self.warning = None
+        self.stop = None
+
+    def soften_for_narrow(self) -> None:
+        """Clear an immediate stop/warning so a bounded narrowed verification can run."""
+        self.warning = None
+        self.stop = None
+
+    async def wait_for_result(
+        self, background, inbox, cancel: asyncio.Event, *, wait_requested: bool = False
+    ) -> None:
         """Stop issuing model requests while real work can still provide evidence."""
-        if not (self.stop and background and background.has_running) or self.delivery_grace:
+        if not (background and background.has_running):
+            return
+        if not wait_requested and (not self.stop or self.delivery_grace):
             return
         tasks = (
             asyncio.create_task(background.wait_for_change(cancel_event=cancel)),
@@ -70,24 +90,36 @@ class StallMonitor:
     ) -> None:
         self.warning = self.stop = None
         goal_progress = step.goal_relation in ("advancing", "hypothesis_eliminated")
+        off_goal = step.goal_relation == "unrelated"
         if step.advanced:
             self.delivery_grace = False
         self.idle = 0 if step.advanced else self.idle + 1
         self.failed = self.failed + 1 if self.idle and step.failures else 0
         self.repeated = self.repeated + 1 if self.idle and step.repeated_failures else 0
         self.empty = self.empty + 1 if self.idle and step.empty_searches else 0
-        self.off_goal = (
-            self.off_goal + 1 if self.idle and step.goal_relation == "unrelated" else 0
-        )
+        self.off_goal = self.off_goal + 1 if self.idle and off_goal else 0
 
         tokens = None
         if metrics:
             tokens = metrics.reasoning_tokens
             if tokens is None:
                 tokens = metrics.output_tokens
-        self.window.append(_Batch(step.advanced, source, tokens, goal_progress=goal_progress))
+        self.window.append(
+            _Batch(step.advanced, source, tokens, goal_progress=goal_progress, off_goal=off_goal)
+        )
         recent = list(self.window)
         self._check_cost(recent, step.batch)
+
+        # Sustained unrelated exploration across recent batches must converge even
+        # when isolated non-unrelated steps interrupt the consecutive counter.
+        off_goal_recent = sum(item.off_goal for item in recent[-6:])
+        off_goal_window = sum(item.off_goal for item in recent[-8:])
+        if off_goal and not self.stop:
+            if off_goal_window >= 5:
+                self.stop = "off_goal_exploration"
+                return
+            if off_goal_recent >= 3 and not self.warning:
+                self.warning = "off_goal_exploration"
 
         # A few isolated hits must not mask a long run of mostly stale batches.
         sparse = (
@@ -133,7 +165,8 @@ class StallMonitor:
             return
 
         # Even a very expensive review can be productive. Compare disjoint
-        # windows and require sustained *further* growth after the warning.
+        # windows and require sustained *further* growth after the warning,
+        # unless the exploration is actively expanding into unrelated scope.
         if self.cost_warning is None:
             self.warning = "costly_exploration"
             self.cost_warning = (batch, median(costs))
@@ -141,3 +174,9 @@ class StallMonitor:
         warned_at, reference = self.cost_warning
         if batch >= warned_at + 6 and sum(c >= 1.5 * reference for c in costs) >= 4:
             self.stop = "rising_exploration_cost"
+            return
+        tail_off_goal = sum(item.off_goal for item in tail)
+        if batch >= warned_at + 4 and tail_off_goal >= 3:
+            self.stop = "off_goal_exploration"
+        elif batch >= warned_at + 2 and tail_off_goal >= 2 and not self.warning:
+            self.warning = "off_goal_exploration"

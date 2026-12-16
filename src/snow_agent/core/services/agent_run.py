@@ -139,6 +139,8 @@ async def _consume_one_turn(
             details = {"files": _files_payload(event.files)}
             if event.stall_reason:
                 details["stall_reason"] = event.stall_reason
+            if getattr(event, "blocked", None) is not None:
+                details["blocked"] = event.blocked.public()
             if event.recovery is not None:
                 details["recovery"] = event.recovery.public()
             outcome = SnowError(

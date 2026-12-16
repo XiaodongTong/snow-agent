@@ -14,7 +14,42 @@ STALL_REASONS = {
     "sparse_progress": "progress in at most a quarter of recent tool batches",
     "costly_exploration": "sustained high token use across many evidence sources",
     "rising_exploration_cost": "exploration token use rose another 50% or more after warning",
+    "recovery_exhausted": "autonomous self-correction and replanning limit exhausted without resolving the goal",
+    "blocked_no_direction": "insufficient evidence to conclude and no viable alternative direction remains",
 }
+
+
+@dataclass(frozen=True)
+class BlockedReport:
+    """Structured explanation emitted when autonomous exploration stops without completion."""
+
+    reason: str
+    blocking_reason: str
+    confirmed_facts: tuple[str, ...] = ()
+    open_questions: tuple[str, ...] = ()
+    abandoned_directions: tuple[str, ...] = ()
+
+    def format_text(self) -> str:
+        lines = [
+            f"Blocked (not a completed conclusion): {self.blocking_reason}",
+            "Confirmed facts:",
+            *(f"- {item}" for item in (self.confirmed_facts or ("None confirmed yet.",))),
+            "Unresolved questions:",
+            *(f"- {item}" for item in (self.open_questions or ("Goal requirements remain unverified.",))),
+        ]
+        if self.abandoned_directions:
+            lines.append("Attempted directions that did not resolve the goal:")
+            lines.extend(f"- {item}" for item in self.abandoned_directions)
+        return "\n".join(lines)
+
+    def public(self) -> dict[str, object]:
+        return {
+            "reason": self.reason,
+            "blocking_reason": self.blocking_reason,
+            "confirmed_facts": list(self.confirmed_facts),
+            "open_questions": list(self.open_questions),
+            "abandoned_directions": list(self.abandoned_directions),
+        }
 
 ACCEPTANCE_STATES = ("unknown", "insufficient", "ready", "satisfied")
 GOAL_RELATIONS = ("advancing", "hypothesis_eliminated", "unrelated", "no_new_info")

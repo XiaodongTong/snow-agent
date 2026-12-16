@@ -448,9 +448,11 @@ AGENT_RUN = _leaf(
         " (no file, check, git or goal-relevant analytical progress, or an"
         " identical failure fingerprint without new goal-relevant insight)"
         " and --max-duration of accumulated active time (model recovery waits"
-        " are excluded). If a worker round stops on turn_stalled, verification"
-        " still runs so checks and the reviewer can judge delivery readiness"
-        " or report remaining gaps. Stopping budgets are"
+        " are excluded). When a worker round recovers from a stall and delivers"
+        " a conclusion, verification runs normally; if recovery is exhausted"
+        " with no deliverable conclusion, turn_stalled skips verification for"
+        " that round and reports confirmed facts, unresolved questions and the"
+        " blocking reason. Stopping budgets are"
         " failures with a goal_* error carrying the full goal snapshot in"
         " details.goal; resume later via 'agent chat --session ID'."
         " Every finished worker turn is persisted into this machine's built-in"
@@ -678,8 +680,10 @@ AGENT_RUN = _leaf(
         ("model_context_overflow", "Context rejected. Reduce input or use a larger window."),
         (
             "turn_stalled",
-            "Persistent tool stalls or costly exploration. See details.stall_reason"
-            " and continue with --session ID --task TEXT using details.session_id.",
+            "Autonomous recovery exhausted or blocked without a deliverable"
+            " conclusion. See details.stall_reason and details.blocked (confirmed"
+            " facts, open questions, blocking reason) and continue with"
+            " --session ID --task TEXT using details.session_id.",
         ),
         ("turn_in_progress", "A turn is already running in this session."),
         (
