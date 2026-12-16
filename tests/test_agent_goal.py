@@ -13,7 +13,6 @@ import asyncio
 import logging
 import os
 import time
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -271,10 +270,6 @@ def test_is_round_stalled_rules() -> None:
     assert is_round_stalled(with_files, previous, git_changed=False) is False
     progressed = _record(checks=(passed, failed), files=(), round_no=2)
     assert is_round_stalled(progressed, previous, git_changed=False) is False
-    # Pure analysis eliminating necessary hypotheses keeps the round progressed
-    # even without file, check or git workspace changes.
-    analytical = replace(current_zero, goal_progress=True)
-    assert is_round_stalled(analytical, previous, git_changed=False) is False
 
 
 def test_is_round_stalled_repeated_fingerprint() -> None:
@@ -303,10 +298,7 @@ def test_is_round_stalled_repeated_fingerprint() -> None:
         duration_ms=1,
         steering_applied=(),
     )
-    # Identical failure fingerprint with no new goal-relevant insight stays stalled.
     assert is_round_stalled(current, previous, git_changed=False) is True
-    # New goal-relevant insight (e.g. newly eliminated hypothesis) prevents false stall.
-    assert is_round_stalled(replace(current, goal_progress=True), previous, git_changed=False) is False
 
 
 # ---- state machine --------------------------------------------------------------------

@@ -39,7 +39,6 @@ from .agent_events import (
     TurnFinished,
     UsageUpdated,
 )
-from .agent_goal_assess import GoalAssessment, GoalTrack
 from .agent_history import HistoryView
 from .agent_inbox import InboxItem, SessionInbox
 from .agent_models import ModelEntry, ThinkingChoice, read_api_key
@@ -121,7 +120,6 @@ class AgentSession:
         subagent_tree: SubagentTree | None = None,
         depth: int = 0,
         session_id: str | None = None,
-        assess_goal: bool = True,
     ) -> None:
         self._entry = entry
         self._tools = tools
@@ -164,8 +162,6 @@ class AgentSession:
         self._write_primer()
         self._history.extend(normalized_initial)
         self._progress = self._committed_progress = TurnProgress()
-        self._assess_goal = assess_goal and depth == 0
-        self._goal_track = self._committed_goal_track = GoalTrack()
         self._cancel_event = asyncio.Event()
         self.checkpoint: Checkpoint | None = None
         self._reduce_results = False
@@ -216,14 +212,6 @@ class AgentSession:
     def progress_snapshot(self) -> ProgressSnapshot:
         """Most recent paired step or delivery, scoped to the latest input."""
         return self._progress.snapshot
-
-    @property
-    def goal_assessment(self) -> GoalAssessment | None:
-        return self._goal_track.last_assessment
-
-    @property
-    def goal_track(self) -> GoalTrack:
-        return self._goal_track
 
     @property
     def usage_snapshot(self) -> ContextUsageSnapshot:
@@ -521,7 +509,6 @@ class AgentSession:
             self.checkpoint = compactor.current
             self._reduce_results = compactor.reduce_results
             self._committed_progress = self._progress
-            self._committed_goal_track = self._goal_track
             committed = True
             return self._usage_tracker.finish_turn()
 
@@ -544,10 +531,6 @@ class AgentSession:
             self._progress = TurnProgress(
                 start, self._committed_progress, followup=bool(initial_notifications)
             )
-            self._goal_track = self._committed_goal_track.copy()
-            self._goal_track.begin_turn()
-            if not initial_notifications and pending is None:
-                self._goal_track.reset_scope()
             if pending is None:
                 user = neutral_user_message(user_text)
                 for item in initial_notifications:
@@ -621,12 +604,8 @@ class AgentSession:
                 project = self._project()
                 if project is not None:
                     project.commit()
-                send_msgs, send_tools = (
-                    self._goal_track.prepare_send(request.messages, request.tools)
-                    if self._assess_goal else (request.messages, request.tools)
-                )
                 stream = self._adapter.stream(
-                    send_msgs, send_tools, api_key, thinking=self._thinking
+                    request.messages, request.tools, api_key, thinking=self._thinking
                 )
                 anext_task: asyncio.Future[Any] | None = None
                 cancel_task = loop.create_task(self._cancel_event.wait())
@@ -757,13 +736,11 @@ class AgentSession:
                 retried = False
                 request_no += 1
                 response = normalize_neutral_message(assistant_message)
-                ans_index = len(self._history) - self._primer_count + len(response) - 1
-                ans_metrics = timer.metrics(request_no, request.budget) if not batch else None
-                ans_step = None
                 if not batch:
-                    ans_step, _ = self._progress.record_step(ans_index, response[-1], ())
+                    index = len(self._history) - self._primer_count + len(response) - 1
                     response[-1] = replace(
-                        response[-1], request_metrics=ans_metrics, progress=ans_step,
+                        response[-1], request_metrics=timer.metrics(request_no, request.budget),
+                        progress=self._progress.step(index, response[-1], ()),
                     )
                 view = None
                 if self._depth == 0 and isinstance(self._tools, AgentTools) and any(
@@ -792,61 +769,6 @@ class AgentSession:
                         for ev in events:
                             yield ev
                         continue
-                    assert ans_step is not None
-                    if self._assess_goal:
-                        ans_step, decision, pushback = (
-                            await self._goal_track.evaluate_session_answer(
-                                self, ans_step, "".join(text_parts),
-                                request.tools, api_key, compactor.policy(api_key),
-                            )
-                        )
-                        if self._cancel_event.is_set():
-                            yield await self._cancel_turn(
-                                snapshot, before_files, injected_steers, turn_token
-                            )
-                            return
-                        if self._inbox.has_steers:
-                            for ev in self._drain_boundary(
-                                injected_steers, turn_token, include_bg=False
-                            ):
-                                save_boundary()
-                                yield ev
-                            continue
-                        pos = self._primer_count + ans_index
-                        self._history[pos] = replace(self._history[pos], progress=ans_step)
-                        if decision == "wait_background":
-                            await self._progress.stalls.wait_for_result(
-                                self._background, self._inbox, self._cancel_event,
-                                wait_requested=True,
-                            )
-                            self._goal_track.wait_for_background = False
-                            if self._cancel_event.is_set():
-                                yield await self._cancel_turn(
-                                    snapshot, before_files, injected_steers, turn_token
-                                )
-                                return
-                            events = self._drain_boundary(injected_steers, turn_token)
-                            if events:
-                                save_boundary()
-                                for ev in events:
-                                    yield ev
-                            continue
-                        if decision == "pushback" and pushback:
-                            self._history.append(neutral_user_message(pushback))
-                            save_boundary()
-                            continue
-                        if decision == "stall":
-                            code = (
-                                self._goal_track.blocked_stop[0]
-                                if self._goal_track.blocked_stop else "insufficient_evidence"
-                            )
-                            yield self._goal_track.finish_stalled_session(
-                                self, ans_index, ans_step, code, files(), commit()
-                            )
-                            return
-                    self._progress.finish_step(
-                        ans_step, ans_metrics, has_results=False, interactive=False
-                    )
                     yield TurnFinished("".join(text_parts), files(), usage=commit())
                     return
 
@@ -869,10 +791,6 @@ class AgentSession:
                             call = batch[event.index]
                             duration_ms = timer.record_tool(event.start, event.end)
                             bounded = event.result
-                            if event.index == 0:
-                                bounded = self._progress.stalls.annotate(
-                                    call.name, bounded, self._limits.max_tool_result_bytes
-                                )
                             completed[event.index] = bounded
                             yield ToolCallFinished.from_result(
                                 call, bounded, duration_ms, event.display
@@ -908,34 +826,14 @@ class AgentSession:
                 paired = neutral_tool_results(batch, results)
                 index = len(self._history) - self._primer_count - 1
                 assistant = replace(self._history[-1], request_metrics=metrics)
-                step, interactive = self._progress.record_step(index, assistant, paired)
+                step = self._progress.step(index, assistant, paired)
                 self._history[-1] = replace(assistant, progress=step)
                 self._history.extend(paired)
-                if self._assess_goal:
-                    step = await self._goal_track.evaluate_session_batch(
-                        self, step, interactive, metrics, api_key, compactor.policy(api_key)
-                    )
-                    self._history[self._primer_count + index] = replace(assistant, progress=step)
-                else:
-                    self._progress.finish_step(
-                        step, metrics, has_results=True, interactive=interactive
-                    )
                 project = self._project()
                 if project is not None:
                     project.observe(len(self._history) - self._primer_count)
-                await self._progress.stalls.wait_for_result(
-                    self._background, self._inbox, self._cancel_event,
-                    wait_requested=self._goal_track.wait_for_background,
-                )
-                self._goal_track.wait_for_background = False
                 for ev in self._drain_boundary(injected_steers, turn_token):
                     yield ev
-                reason = self._progress.stalls.stop
-                if reason and not (self._cancel_event.is_set() or self._inbox.has_steers):
-                    yield self._goal_track.finish_stalled_session(
-                        self, index, step, reason, files(), commit()
-                    )
-                    return
                 save_boundary()
         except SnowError:
             self._restore_history(snapshot)
@@ -1025,7 +923,6 @@ class AgentSession:
         # A Plan handoff may have changed even the length of the current head.
         self._history[self._primer_count :] = snapshot
         self._progress = self._committed_progress
-        self._goal_track = self._committed_goal_track.copy()
         project = self._project()
         if project is not None:
             project.discard_after(len(snapshot))
@@ -1140,7 +1037,6 @@ class AgentSession:
         steers = self._inbox.drain_steers()
         for item in steers:
             self._progress.steer(len(self._history) - self._primer_count)
-            self._goal_track.reset_scope()
             self._history.append(neutral_user_message(item.model_text()))
         injected.extend(steers)
         return steers

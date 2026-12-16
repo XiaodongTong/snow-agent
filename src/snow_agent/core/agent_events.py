@@ -15,7 +15,6 @@ from typing import Any
 
 from .agent_background import BackgroundCommandInfo, BackgroundDelivery
 from .agent_inbox import InboxItem
-from .agent_progress_state import STALL_REASONS, BlockedReport
 from .agent_recovery import Recovery
 from .agent_tools import FileChange
 from .agent_usage import ContextUsageSnapshot
@@ -171,7 +170,7 @@ class BackgroundNotificationDelivered:
 
 @dataclass(frozen=True)
 class TurnFailed:
-    """A stall keeps paired history. Ordinary errors restore the turn snapshot.
+    """The turn failed and the conversation was restored to its snapshot.
 
     ``rolled_back_steers`` lists the steer messages that had already been
     injected into this turn's history and were rolled back with it; their
@@ -188,33 +187,6 @@ class TurnFailed:
     usage: ContextUsageSnapshot | None = None
     rolled_back_notifications: tuple[BackgroundDelivery, ...] = ()
     recovery: Recovery | None = None
-    stall_reason: str | None = None
-    blocked: BlockedReport | None = None
-
-    @classmethod
-    def stalled(
-        cls,
-        reason: str,
-        batch: int,
-        files: tuple[FileChange, ...],
-        usage: ContextUsageSnapshot | None = None,
-        *,
-        blocked: BlockedReport | None = None,
-    ) -> TurnFailed:
-        base = (
-            f"Stopped after {batch} tool batches due to {STALL_REASONS[reason]}. "
-            "Paired results retained. Task completion is unverified."
-        )
-        message = f"{base}\n{blocked.format_text()}" if blocked is not None else base
-        return cls(
-            "turn_stalled",
-            message,
-            ("Continue in this session with a narrower task or new evidence.",),
-            files,
-            usage=usage,
-            stall_reason=reason,
-            blocked=blocked,
-        )
 
 
 @dataclass(frozen=True)

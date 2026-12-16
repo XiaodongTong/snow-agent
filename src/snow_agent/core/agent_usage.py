@@ -408,16 +408,6 @@ class SessionUsageTracker:
         if not manual:
             self.turn_usage = add_usage(self.turn_usage, usage)
 
-    def record_auxiliary_request(self) -> None:
-        """Record one auxiliary (e.g. goal-assessment) model request without changing context."""
-        self.session_requests += 1
-        self.turn_requests += 1
-
-    def add_auxiliary_usage(self, usage: TokenUsage | None) -> None:
-        """Accumulate spend from an auxiliary model call without touching context occupancy."""
-        self.session_usage = add_usage(self.session_usage, usage)
-        self.turn_usage = add_usage(self.turn_usage, usage)
-
     def estimate_context(self, tokens: int) -> None:
         self.context_tokens = tokens
         self.context_source = "estimated"

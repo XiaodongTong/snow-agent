@@ -248,7 +248,8 @@ def test_batch_cutoff_steer_background_and_no_recursive_recall(tmp_path, monkeyp
 
     assert isinstance(asyncio.run(run()), TurnFinished)
     first, second, third, fourth = [r[0] for r in script.requests]
-    assert len(first) == 2
+    assert [m.role for m in first] == ["system", "user", "user"]
+    assert [m["content"] for m in first[1:]] == ["fact-117", "begin"]
     assert payload(second, -4)["data"]["hits"] == []
     assert payload(second, -3)["error"]["code"] == "history_unavailable"
     assert payload(third, -2)["error"] == payload(third)["error"] == payload(second, -3)["error"]
