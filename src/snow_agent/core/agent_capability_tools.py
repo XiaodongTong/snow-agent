@@ -27,7 +27,6 @@ missing from :meth:`AgentTools.schemas` and refused by
 
 from __future__ import annotations
 
-import os
 from collections.abc import Collection
 from pathlib import Path
 from typing import Any
@@ -68,15 +67,6 @@ from .errors import SnowError
 
 def _error(code: str, message: str) -> dict[str, Any]:
     return {"ok": False, "error": {"code": code, "message": message}}
-
-
-def _same_target(first: Path, second: Path) -> bool:
-    if first == second:
-        return True
-    try:
-        return os.path.samefile(first, second)
-    except OSError:
-        return False
 
 
 def _merge_exclusions(*groups: Collection[SkillExclusion]) -> tuple[SkillExclusion, ...]:
@@ -228,12 +218,12 @@ class AgentTools:
     def _check_read_allowed(self, target: Path) -> tuple[str, str] | None:
         if not self._excluded_skills:
             return None
-        for entry in self.list_skills().excluded:
-            if _same_target(target, entry.target):
-                return (
-                    "skill_not_allowed",
-                    f"Skill {entry.name!r} ({entry.source}) is not available in this session.",
-                )
+        entry = self.list_skills().excluded_target(target)
+        if entry:
+            return (
+                "skill_not_allowed",
+                f"Skill {entry.name!r} ({entry.source}) is not available in this session.",
+            )
         return None
 
     def execute(self, name: str, params: dict) -> dict:

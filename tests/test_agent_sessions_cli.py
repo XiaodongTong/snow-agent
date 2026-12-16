@@ -167,11 +167,11 @@ def test_run_creates_session_and_round_trips_through_the_sessions_commands(
         # exactly one primer at the head, then the persisted prior turn, then
         # the new turn: restoring never duplicates or loses the primer.
         primer_count = sum(
-            1 for t in texts if t.startswith("You are the snow-agent built-in assistant")
+            1 for t in texts if t.startswith("Workspace: ")
         )
         assert primer_count == 1
         assert texts[0].startswith("You are Snow.")
-        assert texts[1].startswith("You are the snow-agent built-in assistant")
+        assert texts[1].startswith("Workspace: ")
         assert "First question about the retry logic" in texts
         assert "answer 1" in texts
         assert "Second question" in texts

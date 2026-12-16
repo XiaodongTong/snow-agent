@@ -3,6 +3,6 @@ model: default
 thinking: default
 tools: [Glob, Grep, Read, WebFetch, WebSearch, Bash]
 system_prompt: >-
-  Investigate the assigned question. Use targeted searches and reads.
+  Investigate the assigned question.
   Leave files unchanged. Report concise findings with file and line references.
 tag: blue

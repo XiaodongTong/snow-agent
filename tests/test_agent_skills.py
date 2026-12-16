@@ -1,6 +1,7 @@
 """Skill discovery, loading and direct invocation for the built-in agent.
 
-Covers the merged project > global > builtin catalog (symlinked ``SKILL.md``,
+Covers the merged project > global > builtin catalog (materialized builtin
+skills under ``<config_dir>/builtin/skills/``, symlinked ``SKILL.md``,
 damaged-skill tolerance), on-demand loading through the file tools, the
 explicit ``/{skill-name}`` resolution with its TUI and ``agent run`` wiring,
 retired tool names in subagent roles, and the removed Skill / SkillCreate /
@@ -33,12 +34,16 @@ from snow_agent.core.agent_loop import (
 )
 from snow_agent.core.agent_skills import (
     MAX_SKILL_FILE_BYTES,
+    _BUILTIN_DIR,
+    _SNOW_TEMPLATE,
+    builtin_skills_dir,
     discover_skills,
     global_skills_dir,
     project_skills_dir,
     session_primer,
     skill_body,
     skill_command,
+    sync_builtin_skills,
 )
 from snow_agent.core.agent_tools import WorkspaceTools
 from snow_agent.core.errors import SnowError
@@ -394,29 +399,33 @@ def test_unreadable_skill_body_maps_to_structured_error(catalog_env) -> None:
     assert err.value.code == "skill_unreadable"
 
 
-def test_session_primer_lists_paths_without_tool_guidance(catalog_env) -> None:
+def test_session_primer_lists_paths_and_effective_summaries(catalog_env) -> None:
     write_skill(catalog_env["project"], "extra", "Extra project skill.")
+    write_skill(catalog_env["global"], "extra", "Masked description.")
+    write_skill(catalog_env["global"], "shared", "Shared skill.")
     catalog = discover_skills(catalog_env["workspace"])
     primer = session_primer(catalog, catalog_env["workspace"])
-    assert primer.startswith("You are the snow-agent built-in assistant")
+    assert primer.startswith(f"Workspace: {catalog_env['workspace']}")
     extra = catalog.find("extra")
+    shared = catalog.find("shared")
     snow = catalog.find("snow")
     assert f"- extra [project] {extra.path}: Extra project skill." in primer
-    assert f"- snow [builtin] {snow.path}:" in primer
-    # Bodies stay out of the summary; the model reads them on demand.
-    assert "Body of extra." not in primer
-    assert "read its SKILL.md with the Read tool" in primer
-    # No guidance for the removed tools; the file tools do the loading.
+    assert f"- shared [global] {shared.path}: Shared skill." in primer
+    assert f"- snow [builtin] {snow.path}: " in primer
+    assert "Body of extra." not in primer and "Masked description." not in primer
+    assert str(_BUILTIN_DIR) not in primer
+    assert str(_SNOW_TEMPLATE.parent) not in primer
     assert "SkillCreate" not in primer
-    assert "Skill tool" not in primer and "Snow tool" not in primer
+    assert "LoadSkill" not in primer
 
 
-def test_session_primer_reports_damaged_skills(catalog_env) -> None:
+def test_session_primer_omits_damaged_skills(catalog_env, log_capture) -> None:
     broken = catalog_env["global"] / "broken"
     broken.mkdir()
     (broken / "SKILL.md").write_text("junk", encoding="utf-8")
     primer = session_primer(discover_skills(catalog_env["workspace"]), catalog_env["workspace"])
-    assert "1 skill director(ies) were skipped as damaged" in primer
+    assert "broken" not in primer and str(broken) not in primer
+    assert "agent_skill_scan" in log_capture.getvalue()
 
 
 # ---- the retired tools and on-demand loading ---------------------------------------
@@ -438,6 +447,7 @@ def test_composite_schemas_exclude_retired_tools(catalog_env) -> None:
         ("Skill", {}),
         ("SkillCreate", {"name": "x", "target": "project", "content": "c"}),
         ("Snow", {"operation": "targets"}),
+        ("LoadSkill", {"name": "snow"}),
     ):
         result = tools.execute(name, params)
         assert not result["ok"] and result["error"]["code"] == "unknown_tool", name
@@ -445,9 +455,7 @@ def test_composite_schemas_exclude_retired_tools(catalog_env) -> None:
 
 
 def test_file_tools_load_bodies_and_supporting_files_on_demand(catalog_env) -> None:
-    """The primer path is all the model needs: Read follows the symlink and
-    reaches builtin skills outside the workspace; supporting files read by
-    their path relative to the skill directory."""
+    """File tools retain their independent path semantics."""
     target = catalog_env["workspace"] / "docs" / "release.md"
     target.parent.mkdir()
     target.write_text(
@@ -474,6 +482,75 @@ def test_file_tools_load_bodies_and_supporting_files_on_demand(catalog_env) -> N
         "Read", {"file_path": str(creator.path.parent / "references" / "skill-format.md")}
     )
     assert "## Discovery" in _text(reference)
+
+
+def test_builtin_skills_materialize_into_config_dir_with_rendered_snow(catalog_env) -> None:
+    """Builtin skills live under <config_dir>/builtin/skills/ with rendered snow text."""
+    tools = _toolset(catalog_env)
+    catalog = tools.list_skills()
+    mirror = builtin_skills_dir(catalog_env["config_dir"])
+    assert mirror == catalog_env["config_dir"] / "builtin" / "skills"
+    for name in BUILTIN_NAMES:
+        entry = catalog.find(name)
+        assert entry is not None and entry.source == "builtin"
+        assert entry.path == mirror / name / "SKILL.md"
+        assert entry.target == entry.path
+        assert str(_BUILTIN_DIR) not in str(entry.path)
+        assert str(_SNOW_TEMPLATE.parent) not in str(entry.path)
+    # Direct Read of materialized snow SKILL.md sees rendered delegation targets, not placeholders.
+    snow_text = _text(tools.execute("Read", {"file_path": str(mirror / "snow" / "SKILL.md")}))
+    assert "{{DELEGATION_AGENT" not in snow_text
+    assert "- `codex`" in snow_text
+    assert "delegate submit" in snow_text
+    # Companion references materialize alongside SKILL.md.
+    ref_path = mirror / "skill-creator" / "references" / "skill-format.md"
+    assert ref_path.is_file()
+    assert "## Discovery" in _text(tools.execute("Read", {"file_path": str(ref_path)}))
+    assert tools.changed_files() == ()
+
+
+def test_builtin_materialization_is_idempotent_and_repairs_drift(catalog_env) -> None:
+    """Repeated sync is a no-op when clean, and repairs tampered or stale mirror entries."""
+    config_dir = catalog_env["config_dir"]
+    mirror = sync_builtin_skills(config_dir)
+    snow_file = mirror / "snow" / "SKILL.md"
+    before_stat = snow_file.stat()
+    assert sync_builtin_skills(config_dir) == mirror
+    after_stat = snow_file.stat()
+    assert (after_stat.st_ino, after_stat.st_mtime_ns) == (
+        before_stat.st_ino,
+        before_stat.st_mtime_ns,
+    )
+    # Tamper with content, add a stale skill dir, a stray file, and a symlink.
+    snow_file.write_text("tampered", encoding="utf-8")
+    stale_dir = mirror / "retired-builtin"
+    stale_dir.mkdir()
+    (stale_dir / "SKILL.md").write_text("stale", encoding="utf-8")
+    stray = mirror / "stray.txt"
+    stray.write_text("extra", encoding="utf-8")
+    link = mirror / "snow" / "link.md"
+    link.symlink_to(catalog_env["workspace"])
+    catalog = discover_skills(catalog_env["workspace"], config_dir)
+    assert [e.name for e in catalog.entries] == list(BUILTIN_NAMES)
+    assert "{{DELEGATION_AGENT" not in snow_file.read_text(encoding="utf-8")
+    assert "- `codex`" in snow_file.read_text(encoding="utf-8")
+    assert not stale_dir.exists()
+    assert not stray.exists()
+    assert not link.exists() and not link.is_symlink()
+
+
+def test_builtin_materialization_falls_back_when_config_dir_unwritable(
+    catalog_env, log_capture
+) -> None:
+    """When the builtin mirror cannot be written, discovery logs and falls back to package files."""
+    mirror = builtin_skills_dir(catalog_env["config_dir"])
+    mirror.parent.mkdir(parents=True, exist_ok=True)
+    mirror.symlink_to(catalog_env["workspace"])
+    catalog = discover_skills(catalog_env["workspace"], catalog_env["config_dir"])
+    assert [e.name for e in catalog.entries] == list(BUILTIN_NAMES)
+    assert catalog.find("snow").path == _SNOW_TEMPLATE
+    assert "{{DELEGATION_AGENT" not in skill_body(catalog.find("snow"))
+    assert "agent_skill_sync" in log_capture.getvalue()
 
 
 def test_skill_written_with_file_tools_is_rediscovered_and_invocable(catalog_env) -> None:
@@ -540,9 +617,8 @@ def test_resolve_skill_matches_known_skills_only(catalog_env) -> None:
     assert invocation is not None
     assert invocation.name == "snow" and invocation.source == "builtin"
     assert invocation.text.splitlines()[:1] == ["/snow check the tasks"]
-    # The task names the skill and says its instructions are already aboard.
-    assert "Its full instructions follow below" in invocation.text
-    assert "without reading SKILL.md again" in invocation.text
+    snow_dir = tools.list_skills().find("snow").path.parent
+    assert f'Skill "snow" [builtin] ({snow_dir}).' in invocation.text
     assert "## How to call" in invocation.text
 
 
@@ -559,11 +635,12 @@ def test_request_carries_skill_summary_then_the_explicit_body(
     _collect(session, tools.resolve_skill("/extra with an argument").text)
     _collect(session, "a plain follow-up")
     summary = fake.requests[0]["history"][0]["parts"][0].text
-    assert f"- extra [project] {tools.list_skills().find('extra').path}:" in summary
+    extra = tools.list_skills().find("extra")
+    assert f"- extra [project] {extra.path}: Extra project skill." in summary
     assert "Body of extra." not in summary
     first = fake.requests[0]["history"][-1]["parts"][0].text
     assert first.startswith("/extra with an argument\n")
-    assert "Skill \"extra\" [project]." in first and "Body of extra." in first
+    assert f'Skill "extra" [project] ({extra.path.parent}).' in first and "Body of extra." in first
     # The body reaches only its own task; the summary rides every request.
     assert "Body of extra." not in fake.requests[1]["history"][-1]["parts"][0].text
     assert fake.requests[1]["history"][0]["parts"][0].text == summary
@@ -853,7 +930,8 @@ def test_tui_skill_command_hands_body_and_args_to_the_turn(
             [text] = session.turn_texts
             # The command line and the text after it arrive with the body.
             assert text.splitlines()[0] == command
-            assert f'Skill "{command.partition(" ")[0][1:]}" [{source}].' in text
+            name = command.partition(" ")[0][1:]
+            assert f'Skill "{name}" [{source}] (' in text
             assert marker in text
             assert f"❯ {command}" in _conversation_text(app)
             assert box.text == ""

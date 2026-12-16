@@ -24,8 +24,7 @@ from snow_agent.core.agent_tool_text import (
 )
 
 _TRUNCATED = (
-    "(Results are truncated: showing first {count} results."
-    " Consider using a more specific path or pattern.)"
+    "(Results are truncated: showing first {count} results.)"
 )
 
 
@@ -194,7 +193,7 @@ def test_bash() -> None:
     del handed["exit_code"]
     assert text("Bash", handed) == (
         "Command moved to the background (command ID: bg-2). It keeps running and you"
-        " will be notified with its final result; do not poll or re-run it.\nstart\n"
+        " will be notified with its final result.\nstart\n"
     )
     # only a note about lost output is kept; the other notes (hand-off,
     # timeout, exit code) repeat the lines above

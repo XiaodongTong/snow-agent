@@ -25,8 +25,7 @@ from .model_messages import ToolResultPart
 MAX_TOOL_TEXT_BYTES = 64 * 1024
 
 _TRUNCATED = (
-    "(Results are truncated: showing first {count} results."
-    " Consider using a more specific path or pattern.)"
+    "(Results are truncated: showing first {count} results.)"
 )
 
 
@@ -139,7 +138,7 @@ def _bash(data: dict[str, Any]) -> str:
         head = (
             f"Command moved to the background (command ID:"
             f" {data.get('command_id')}). It keeps running and you will be"
-            " notified with its final result; do not poll or re-run it."
+            " notified with its final result."
         )
         text = f"{head}\n{body}" if body else head
     else:

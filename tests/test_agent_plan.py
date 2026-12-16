@@ -393,16 +393,16 @@ def test_the_primer_head_states_the_current_mode(tmp_path: Path) -> None:
     tools = AgentTools(tmp_path, config_dir=tmp_path / "config")
     session = AgentSession(ENTRY, tools, primer=tools.primer(), initial_history=())
     head = session.history[0]["content"]
-    assert head.startswith("You are the snow-agent built-in assistant")
+    assert head.startswith("Workspace: ")
     assert PLAN_MODE_DIRECTIVE not in head and session.primer_count == 1
 
     session.set_mode(PLAN)
     assert session.history[0].role == "system"
     assert session.history[0]["content"] == PLAN_MODE_DIRECTIVE
-    assert session.history[1]["content"].startswith("You are the snow-agent built-in assistant")
+    assert session.history[1]["content"].startswith("Workspace: ")
     assert PLAN_MODE_DIRECTIVE not in session.history[1]["content"]
     assert session.mode == PLAN and session.primer_count == 2
-    primers = [m for m in session.history if str(m["content"]).startswith("You are the snow")]
+    primers = [m for m in session.history if str(m["content"]).startswith("Workspace: ")]
     assert len(primers) == 1
 
     session.set_mode(AUTO)
