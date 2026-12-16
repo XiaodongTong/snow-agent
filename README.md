@@ -121,7 +121,7 @@ snow-agent command run meishi -- unread            # 作为命名命令快速复
 
 ### 3. 内置 Agent Loop：直接与模型对话
 
-首次运行直接进入引导向导：选供应商（目录来自 models.dev，或自建 vLLM/Ollama 端点）→ 确认 base URL 与 API key → 自动拉取该供应商的模型清单并保存到 `~/.snow-agent/models.yaml` 的 `providers` 段；也可手写条目（或 `--config` 指定路径）：
+首次运行直接进入引导向导：选供应商（打开即显示随包的主流供应商精选目录，无需等待网络；models.dev 在后台加载补齐模型元数据，过滤可找到其余目录供应商；或自建 vLLM/Ollama 端点）→ 确认 base URL 与 API key → 自动拉取该供应商的模型清单、选择思考强度并保存到 `~/.snow-agent/models.yaml` 的 `providers` 段；也可手写条目（或 `--config` 指定路径）：
 ```yaml
 models:
   - id: gpt-6-luna

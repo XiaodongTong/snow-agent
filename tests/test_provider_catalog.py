@@ -19,9 +19,13 @@ import pytest
 from snow_agent.core import provider_catalog
 from snow_agent.core.errors import SnowError
 from snow_agent.core.provider_catalog import (
+    CATALOG_RETRY_SECONDS,
+    CATALOG_TTL_SECONDS,
+    CatalogDownload,
     ProviderCatalog,
     load_catalog,
     load_provider_endpoints,
+    read_cached_catalog,
     responses_base_urls,
 )
 
@@ -126,19 +130,37 @@ BUNDLED_ENDPOINTS = {
 
 
 class FetchCounter:
-    """Injected fetch that serves one document and counts the calls."""
+    """Injected fetch that serves one outcome and counts the calls.
 
-    def __init__(self, doc: Any = FAKE_DOC) -> None:
+    The contract is ``fetch(url, etag) -> CatalogDownload``. A plain
+    ``doc`` is wrapped as a ``200`` download carrying ``etag``; a
+    ``BaseException`` doc is raised; ``download`` delivers a ready-made
+    outcome (e.g. a ``304``) and wins over ``doc``.
+    """
+
+    def __init__(
+        self,
+        doc: Any = FAKE_DOC,
+        *,
+        etag: str | None = None,
+        download: CatalogDownload | None = None,
+    ) -> None:
         self.doc = doc
+        self.etag = etag
+        self.download = download
         self.urls: list[str] = []
+        self.etags: list[str | None] = []
         self.calls = 0
 
-    def __call__(self, url: str) -> Any:
+    def __call__(self, url: str, etag: str | None) -> CatalogDownload:
         self.calls += 1
         self.urls.append(url)
+        self.etags.append(etag)
         if isinstance(self.doc, BaseException):
             raise self.doc
-        return self.doc
+        if self.download is not None:
+            return self.download
+        return CatalogDownload(self.doc, self.etag)
 
 
 # ---- catalog view ----------------------------------------------------------------
@@ -480,6 +502,23 @@ def test_models_for_parses_family_release_date_and_text_chat() -> None:
 # ---- load_catalog caching ----------------------------------------------------------
 
 
+def _cache_payload() -> dict[str, Any]:
+    """The current cache file as a mutable JSON payload."""
+    return json.loads(provider_catalog.catalog_cache_path().read_text(encoding="utf-8"))
+
+
+def _write_cache_payload(payload: dict[str, Any]) -> None:
+    provider_catalog.catalog_cache_path().write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _age_cache(extra_seconds: float = 60) -> float:
+    """Age the cache past the TTL; returns the written ``fetched_at``."""
+    payload = _cache_payload()
+    payload["fetched_at"] = time.time() - CATALOG_TTL_SECONDS - extra_seconds
+    _write_cache_payload(payload)
+    return payload["fetched_at"]
+
+
 def test_load_catalog_fetches_once_then_serves_cache(snow_config: Path) -> None:
     counter = FetchCounter()
     catalog = load_catalog(fetch=counter)
@@ -574,6 +613,165 @@ def test_force_refetch_even_when_fresh(snow_config: Path) -> None:
     load_catalog(fetch=counter)
     load_catalog(fetch=counter, force=True)
     assert counter.calls == 2
+
+
+# ---- conditional refresh: etag, 304, backoff, offline read ------------------------
+
+
+def test_etag_from_200_is_persisted_and_sent_on_next_refresh(snow_config: Path) -> None:
+    counter = FetchCounter(etag='"v1"')
+    load_catalog(fetch=counter)
+    payload = _cache_payload()
+    assert payload["etag"] == '"v1"'
+    assert payload["refresh_failed_at"] is None
+    _age_cache()
+    load_catalog(fetch=counter)
+    assert counter.calls == 2
+    assert counter.etags == [None, '"v1"']
+
+
+def test_304_keeps_cached_document_and_etag_and_renews_age(snow_config: Path) -> None:
+    counter = FetchCounter(etag='"v1"')
+    load_catalog(fetch=counter)
+    stale_fetched_at = _age_cache()
+    not_modified = FetchCounter(download=CatalogDownload(None, '"v1"'))
+    catalog = load_catalog(fetch=not_modified)
+    assert not_modified.calls == 1
+    assert not_modified.etags == ['"v1"']
+    assert [item.id for item in catalog.providers()] == FAKE_PROVIDER_IDS
+    payload = _cache_payload()
+    assert payload["etag"] == '"v1"'  # kept, not dropped
+    assert payload["fetched_at"] > stale_fetched_at  # age renewed
+    assert payload["refresh_failed_at"] is None
+    assert payload["catalog"] == json.loads(json.dumps(FAKE_DOC))
+
+
+def test_failed_refresh_records_backoff_and_next_load_skips_network(
+    snow_config: Path,
+) -> None:
+    load_catalog(fetch=FetchCounter())
+    stale_fetched_at = _age_cache()
+    failing = FetchCounter(doc=RuntimeError("network down"))
+    catalog = load_catalog(fetch=failing)
+    assert failing.calls == 1
+    assert [item.id for item in catalog.providers()] == FAKE_PROVIDER_IDS
+    payload = _cache_payload()
+    assert payload["refresh_failed_at"] is not None
+    assert payload["refresh_failed_at"] <= time.time()
+    assert payload["fetched_at"] == stale_fetched_at  # preserved
+    # Even with the cache aged far past the TTL, the recorded backoff alone
+    # keeps the next load offline.
+    payload["fetched_at"] = 0
+    _write_cache_payload(payload)
+    again = load_catalog(fetch=failing)
+    assert failing.calls == 1
+    assert [item.id for item in again.providers()] == FAKE_PROVIDER_IDS
+
+
+def test_refresh_is_retried_after_the_backoff_window(snow_config: Path) -> None:
+    load_catalog(fetch=FetchCounter(etag='"v1"'))
+    _age_cache()
+    failing = FetchCounter(doc=RuntimeError("network down"))
+    load_catalog(fetch=failing)
+    payload = _cache_payload()
+    payload["refresh_failed_at"] -= CATALOG_RETRY_SECONDS + 60
+    _write_cache_payload(payload)
+    retried = FetchCounter(etag='"v2"')
+    catalog = load_catalog(fetch=retried)
+    assert retried.calls == 1
+    assert [item.id for item in catalog.providers()] == FAKE_PROVIDER_IDS
+    payload = _cache_payload()
+    assert payload["etag"] == '"v2"'
+    assert payload["refresh_failed_at"] is None
+
+
+def test_force_bypasses_freshness_and_backoff_but_sends_the_etag(
+    snow_config: Path,
+) -> None:
+    counter = FetchCounter(etag='"v1"')
+    load_catalog(fetch=counter)
+    payload = _cache_payload()
+    payload["refresh_failed_at"] = time.time()  # inside the backoff window
+    payload["fetched_at"] = time.time()  # inside the TTL
+    _write_cache_payload(payload)
+    forced = FetchCounter(etag='"v1"')
+    catalog = load_catalog(fetch=forced, force=True)
+    assert forced.calls == 1
+    assert forced.etags == ['"v1"']
+    assert [item.id for item in catalog.providers()] == FAKE_PROVIDER_IDS
+    assert _cache_payload()["refresh_failed_at"] is None  # successful rewrite
+
+
+def test_legacy_cache_without_new_keys_is_served_and_refreshed_without_etag(
+    snow_config: Path,
+) -> None:
+    cache = provider_catalog.catalog_cache_path()
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(
+        json.dumps({"fetched_at": time.time(), "catalog": FAKE_DOC}),
+        encoding="utf-8",
+    )
+    counter = FetchCounter()
+    catalog = load_catalog(fetch=counter)
+    assert counter.calls == 0  # fresh legacy cache is served as-is
+    assert [item.id for item in catalog.providers()] == FAKE_PROVIDER_IDS
+    _age_cache()
+    load_catalog(fetch=counter)
+    assert counter.calls == 1
+    assert counter.etags == [None]  # no etag known -> no If-None-Match
+    payload = _cache_payload()
+    assert payload["etag"] is None
+    assert payload["refresh_failed_at"] is None
+
+
+def test_read_cached_catalog_is_offline(
+    snow_config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert read_cached_catalog() is None  # no cache file at all
+    cache = provider_catalog.catalog_cache_path()
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(
+        json.dumps({"fetched_at": time.time(), "catalog": FAKE_DOC}),
+        encoding="utf-8",
+    )
+
+    def no_transport(url: str, etag: str | None) -> CatalogDownload:
+        raise AssertionError("read_cached_catalog must never touch the network")
+
+    monkeypatch.setattr(provider_catalog, "_http_fetch", no_transport)
+    catalog = read_cached_catalog()
+    assert catalog is not None
+    assert [item.id for item in catalog.providers()] == FAKE_PROVIDER_IDS
+    cache.write_text("{broken", encoding="utf-8")
+    assert read_cached_catalog() is None
+
+
+def test_http_fetch_conditions_on_the_etag_and_handles_304(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx2
+
+    seen: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        seen.append(request)
+        if len(seen) == 1:
+            return httpx2.Response(200, headers={"ETag": '"v1"'}, json=FAKE_DOC)
+        return httpx2.Response(304)
+
+    real_client = httpx2.Client
+
+    def patched_client(**kwargs: Any) -> httpx2.Client:
+        return real_client(transport=httpx2.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(httpx2, "Client", patched_client)
+    url = provider_catalog.DEFAULT_CATALOG_URL
+    first = provider_catalog._http_fetch(url)
+    assert first == CatalogDownload(FAKE_DOC, '"v1"')
+    second = provider_catalog._http_fetch(url, '"v1"')
+    assert second == CatalogDownload(None, '"v1"')
+    assert "if-none-match" not in dict(seen[0].headers)
+    assert seen[1].headers.get("if-none-match") == '"v1"'
 
 
 # ---- fault tolerance & degradation (Acceptance #4) ------------------------------

@@ -364,7 +364,7 @@ snow-agent daemon stop                # 停止调度与监听；运行中的任�
 
 `agent` 命令组驱动内置 Agent Loop：从 `models.yaml` 选定一个模型，在工作区内循环调用文件工具与联网工具，直到给出最终答案。不需要 daemon；每一轮完整结束的对话自动持久化到配置目录独立的会话库（见「持久化会话」），与委派任务存储（`tasks.sqlite3`、`task` 命令）完全隔离，两者不共用数据库、ID、锁目录或错误码。交互式终端（stdin 与 stdout 均为 TTY）直接运行 `snow-agent`（无参数）即启动该 Agent TUI，等价于 `snow-agent agent chat` 的默认参数；非交互终端无参数调用输出根帮助。没有可用模型配置时，TUI 先进入引导式供应商配置（见下），完成后自动进入对话。
 
-OpenAI 与 Anthropic 协议分别经官方 `openai` 与 `anthropic` Python SDK 传输（共用单一 `httpx2` 传输栈，只设 600s 停顿超时、不限制单次响应总时长，重试关闭以保持轮次自身的取消语义）；供应商与模型元数据来自 models.dev，运行时容错拉取并缓存；第一方供应商的 base URL 是唯一例外，由随包端点表兜底，目录带 api 时以目录为准；随包端点以 `wire_api` 标注请求 API，OpenAI 第一方端点（`https://api.openai.com/v1`）经 Responses API 服务，其余 openai 协议端点走 Chat Completions；思考强度的参数名与形状按随包发布的 `thinking_mappings.yaml` 数据表与 `models.yaml` 用户覆盖翻译。
+OpenAI 与 Anthropic 协议分别经官方 `openai` 与 `anthropic` Python SDK 传输（共用单一 `httpx2` 传输栈，只设 600s 停顿超时、不限制单次响应总时长，重试关闭以保持轮次自身的取消语义）；供应商与模型元数据来自 models.dev，运行时容错拉取并缓存（7 天内的缓存离线直读、不访问网络，过期缓存携带缓存中的 ETag 发起一次条件刷新，`304` 仅续期缓存年龄、`200` 重写文档与 ETag，刷新失败回退旧缓存并在 1 小时内不再尝试联网）；第一方供应商的 base URL 是唯一例外，由随包端点表兜底，目录带 api 时以目录为准；随包端点以 `wire_api` 标注请求 API，OpenAI 第一方端点（`https://api.openai.com/v1`）经 Responses API 服务，其余 openai 协议端点走 Chat Completions；思考强度的参数名与形状按随包发布的 `thinking_mappings.yaml` 数据表与 `models.yaml` 用户覆盖翻译。
 
 ### 模型配置 models.yaml
 
@@ -419,7 +419,7 @@ default_thinking:               # 可选；/model 切换时与 default_model 一
 
 ### 首跑引导与非交互配置（agent providers / agent setup）
 
-交互式终端下，`snow-agent agent chat`（或无参数 TUI）在 models.yaml 缺失或为空时进入引导向导；非交互环境或外部 Agent 可通过 `agent providers` 与 `agent setup` 完成完全等价的配置流程：
+交互式终端下，`snow-agent agent chat`（或无参数 TUI）在 models.yaml 缺失或为空时进入引导向导；非交互环境或外部 Agent 可通过 `agent providers` 与 `agent setup` 非交互地完成供应商配置与模型清单拉取：
 
 ```bash
 # 1. 从 models.dev 目录列出可用供应商（支持 --filter 过滤与 --refresh 强制刷新）
@@ -435,8 +435,8 @@ printf '%s\n' "$ZHIPU_API_KEY" | snow-agent agent setup --provider zhipu --defau
 printf '%s\n' "$VLLM_KEY" | snow-agent agent setup --provider my-vllm --protocol openai --base-url http://127.0.0.1:8000/v1 --api-key-stdin
 ```
 
-1. 拉取 models.dev 供应商目录（扁平 JSON，顶层即 provider id 到条目的映射；缓存于 `$SNOW_AGENT_CONFIG_DIR/provider-catalog.json`，7 天刷新、失败回退旧缓存；`SNOW_AGENT_CATALOG_URL` 可覆盖端点；拉取或校验失败且无缓存返回 `provider_catalog_unavailable`）。目录解析具备字段级容错：无法解析的供应商条目，以及没有目录 api 且无随包端点的条目，自动跳过并记录结构化日志（无端点记 `provider_catalog_provider_skipped`）；随包端点条目损坏时丢弃该条并记日志，对应供应商按无端点跳过，不影响其余条目。缺少或损坏元数据的模型条目自动降级为无思考强度选项的普通可用模型，不会崩溃或产生脏数据。
-2. 过滤并选择供应商（焦点留在搜索框，直接 `↑`/`↓` 移动选择、Enter 选中、空结果不误选，没有可返回步骤时不提示 `esc back`），或选择自定义端点接入自建 vLLM/Ollama 等（自填 provider slug 与协议，base URL 允许 loopback http）。
+1. 拉取 models.dev 供应商目录（扁平 JSON，顶层即 provider id 到条目的映射；缓存于 `$SNOW_AGENT_CONFIG_DIR/provider-catalog.json`：7 天内的缓存离线直读、不访问网络，过期缓存携带缓存中的 ETag 发起一次条件刷新，`304` 仅续期缓存年龄、`200` 重写文档与 ETag，刷新失败回退旧缓存并记录失败、1 小时内不再尝试联网，`--refresh` 跳过上述等待强制刷新；`SNOW_AGENT_CATALOG_URL` 可覆盖端点；仅当完全不存在有效缓存时，拉取或校验失败才返回 `provider_catalog_unavailable`）。目录解析具备字段级容错：无法解析的供应商条目，以及没有目录 api 且无随包端点的条目，自动跳过并记录结构化日志（无端点记 `provider_catalog_provider_skipped`）；随包端点条目损坏时丢弃该条并记日志，对应供应商按无端点跳过，不影响其余条目。缺少或损坏元数据的模型条目自动降级为无思考强度选项的普通可用模型，不会崩溃或产生脏数据。目录加载失败不阻塞引导向导：供应商页基于随包精选目录照常可用，模型页提示思考强度与上下文窗口可能缺失；发起模型发现前，向导至多等待 60 秒仍在进行的目录加载。
+2. 选择供应商：向导供应商页打开即显示随包的主流供应商精选目录（分组列出国内模型公司及其常用编码/Token 套餐端点、国际模型公司与聚合平台），无需等待网络；models.dev 目录在后台加载并只做增量修正——精选行的端点事实以有效目录记录为准，否则用随包行或内置端点表，显示名与过滤关键词始终来自精选目录。过滤框匹配精选行的名称、id 与关键词（含中文名）；目录加载后，命中的非精选目录供应商列在「More from models.dev」组下。「Custom endpoint」行保持不变，接入自建 vLLM/Ollama 等（自填 provider slug 与协议，base URL 允许 loopback http）。焦点留在搜索框，直接 `↑`/`↓` 移动选择、Enter 选中、空结果不误选，没有可返回步骤时不提示 `esc back`。等待目录加载、模型拉取或保存期间状态行持续显示进行中提示与已耗时。
 3. 凭据拆分为两个连续单输入步骤：先确认或编辑 base URL（目录供应商预填其目录地址或内置端点，直接回车采用），再聚焦遮罩 API key，粘贴/输入后回车立即拉取模型清单（非交互模式经 `--api-key-stdin` 从标准输入读取单行密钥，或经 `--api-key-file PATH` 引用密钥文件）；从供应商 `GET /models` 拉取模型清单（Anthropic 协议走官方 SDK `GET /v1/models`），目录元数据补齐每模型的思考强度选项。目录供应商按「`--provider` id 精确 → 大小写不敏感」解析；给了 `--base-url` 且该地址（忽略末尾斜杠）等于某目录供应商的 API base 时沿用该供应商的模型元数据，显示名保持用户给的 slug，其余地址按自定义端点处理。供应商会长期继续返回已淘汰模型，因此清单收敛为当前可选模型：
    - 端点公布了 `shutdown_date` 的模型被剔除（公布即弃用，不论日期是否到达；OpenAI 家端点随清单发布该日期）；
    - 带日期的快照 id（如 `gpt-4.1-2025-04-14`）在其无日期别名也在清单中时剔除（别名代表该代）；快照没有自有目录记录时继承别名的目录记录再应用同样规则；
@@ -446,7 +446,7 @@ printf '%s\n' "$VLLM_KEY" | snow-agent agent setup --provider my-vllm --protocol
    - 结果按目录 `release_date` 新到旧排序（无日期者殿后）。
 
    端点无清单路由或不可达时回退目录列表并应用同样的收敛，鉴权/限流错误就地报错。清单在保存时固定，重新执行 `agent setup`（或 `/connect` 选同一供应商 id）刷新。后续步骤可用 Esc 逐步返回并保留表单草稿。
-4. 在模型列表中按 Enter 或点击目标模型，立即作为默认模型将供应商段原子写入 models.yaml（0600、flock 串行、写前校验、保留已有内容；已有 `default_model` 优先，若其引用的条目在本次合并中消失则改用本次所选或移除）并直接进入会话，无需额外保存按钮。同一向导流程也以模态界面运行于已配置供应商的会话内（聊天中 `/connect`）：保存即合并进该会话加载的 models.yaml 并刷新模型列表，当前模型保持不变。
+4. 在模型列表中按 Enter 或点击目标模型：模型带思考档位时先进入「Thinking intensity」步骤，停在所选模型的默认档位（提供 `medium` 时优先，否则取第一个档位），`enter` 确认保存、`esc` 返回模型列表；无思考档位的模型直接保存。随后立即作为默认模型将供应商段原子写入 models.yaml（0600、flock 串行、写前校验、保留已有内容；已有 `default_model` 优先，若其引用的条目在本次合并中消失则改用本次所选或移除），首跑向导同时把所选模型与思考档位写入 `default_model` 与 `default_thinking`，保存后直接进入会话，无需额外保存按钮。同一向导流程也以模态界面运行于已配置供应商的会话内（聊天中 `/connect`，详见下文）：保存即合并进该会话加载的 models.yaml、刷新模型列表并把会话切换到所选模型与思考强度。
 
 ### agent models：离线查看模型目录
 
@@ -541,7 +541,7 @@ snow-agent agent chat --session s-9a1b2c3d4e5f6071     # 按会话 ID 恢复
 - 连续拖拽终端窗口时，聊天暂停重绘，仍接收流式回复。尺寸稳定后，应用保留终端历史和已滚入历史的对话，按顺序补上拖拽期间收到的内容。中英文混排的长行可重新折行，放不下的对话按顺序移入滚动缓冲。草稿和弹窗状态保留，光标恢复到输入焦点。
 - 会话历史在内部以协议中立的部件化格式维护：空闲时经 `/model` 切换模型（同协议或跨协议）或调整思考强度均保留当前对话上下文（用户消息、助手回答与工具往来完整保留；thinking/signature 与 `redacted_thinking` 等推理载荷保留在中立历史中，仅向原供应商、端点、请求协议和实际模型回传），不再清空对话；切换成功后将当前页面滚入终端 scrollback（不擦屏、不回改已打印行）并重新显示当前模型与思考强度，同时打印切换提示；无变更或切换失败时保持原横幅、原模型与会话不变（失败就地打印错误行）。切换后立即把新模型与思考强度写入 models.yaml 的 `default_model` 与 `default_thinking`（原子写、flock、写前校验；未知 id 不改文件），下次不带 `--model` 的新会话从这里启动；同时同步进已落盘会话记录，未落盘会话仅更新内存态、待首轮提交时一并写入。`--continue` 与 `--session` 仍使用该会话自己保存的模型与思考档位。
 - 持久化时机：最终回答或停滞记录和本轮消息在同一事务提交，同时清除本轮的待恢复请求。模型限额可先保存待恢复请求，普通失败或取消不提交轮次。提交失败报 `session_persist_failed`。
-- `/connect`：在已配置至少一家供应商的会话内继续添加供应商，打开与首跑向导同一流程的模态向导（目录供应商或自定义端点 → base URL → 遮罩 API key → 拉取模型清单 → `enter` 确认保存）。`esc` 或 `ctrl+c` 返回上一步，在供应商列表中按则返回聊天。离开密钥录入步骤返回 base URL 时丢弃本次密钥。运行中或停止中的轮次会先要求 ctrl+c 结束当前轮（提示保留草稿），与 `/model` 一致。保存把新供应商合并进本会话实际加载的 models.yaml（`--config` 或配置目录解析结果；已有其他供应商、`default_model` 与全部顶层内容原样保留，已有有效 `default_model` 不被改写），随后立即刷新本会话的 `/model` 列表（按供应商分组展示所有已配置供应商，含本次新增；可直接继续 `/connect` 连续添加多家）；当前模型与对话上下文保持不动，直到用户经 `/model` 主动切换。取消后返回聊天，会话与既有配置不变；拉取或保存失败时在向导内报错，可重试或逐步返回退出。密钥只经遮罩输入框进入向导内存草稿，不进入聊天记录或日志。
+- `/connect`：在已配置至少一家供应商的会话内继续添加供应商，打开与首跑向导同一流程的模态向导（目录供应商或自定义端点 → base URL → 遮罩 API key → 拉取模型清单 → 选模型，带思考档位的模型接着进入思考强度步骤 → 保存）。`esc` 或 `ctrl+c` 返回上一步，在供应商列表中按则返回聊天。离开密钥录入步骤返回 base URL 时丢弃本次密钥。运行中或停止中的轮次会先要求 ctrl+c 结束当前轮（提示保留草稿），与 `/model` 一致。保存把新供应商合并进本会话实际加载的 models.yaml（`--config` 或配置目录解析结果；已有其他供应商、`default_model` 与全部顶层内容原样保留，已有有效 `default_model` 不被改写），随后立即刷新本会话的 `/model` 列表（按供应商分组展示所有已配置供应商，含本次新增；可直接继续 `/connect` 连续添加多家），并把当前会话切换到所选模型与思考强度（同一会话、对话上下文完整保留，当前页面滚入 scrollback 后以新模型标签重打横幅并打印切换说明，与 `/model` 切换一致）；切换成功把所选模型与思考档位写入 models.yaml 的 `default_model` 与 `default_thinking` 作为新会话默认。会话已在该模型与档位上时打印 `Saved <选择 id> · already the current model`；切换失败保持原模型与会话不变。取消后返回聊天，会话与既有配置不变；拉取或保存失败时在向导内报错，可重试或逐步返回退出，保存的文件重载失败时提示重启后生效。密钥只经遮罩输入框进入向导内存草稿，不进入聊天记录或日志。
 - `/search`：在会话内管理 `WebSearch` 的搜索 provider，变更对当前会话立即生效、无需重启（`WebSearch` 每次调用读取当前配置）。无参数执行 `/search` 打开选择器，显示供应商名称、配置状态与默认标记。用 `↑/↓` 选择并按 `enter` 打开遮罩输入框，可首次录入或替换 API 密钥。`enter` 保存到配置目录的 `search.yaml` 并在聊天中显示结果；`esc` 或 `ctrl+c` 丢弃输入并返回供应商列表。`/search add <id>` 直接打开指定供应商的密钥输入框，取消时返回聊天。`/search default <id>` 指定默认，`/search remove <id>` 删除配置。运行中或停止中的轮次会先要求 ctrl+c 结束当前轮（提示保留草稿），与 `/model`、`/connect` 一致。搜索、`/connect` 和首跑向导的遮罩密钥字段打开时自动聚焦，光标在空框、输入或粘贴后、移动插入点和调整终端大小时均可见。搜索密钥只经遮罩输入框进入内存与保存线程，不进入聊天记录、终端滚动缓冲与输入历史。保存失败就地报错并给出恢复步骤。
 - `/goal`：会话内的迭代目标闭环，与 `agent run --goal` 共用同一 Core 编排（验收判据、Reviewer 与硬护栏见「agent run」一节）。`/goal [--check CMD]... [--max-rounds N] [--max-stalls N] [--max-duration DUR] [--check-timeout SEC] [--no-review] OBJECTIVE` 启动一个 Goal：只解析开头连续的 `--` 选项，遇到 `--` 或第一个非选项 token 起的剩余原文原样作为目标（无需转义），`--check` 的值可用双引号包裹；默认启用 Reviewer，须至少有一条 `--check` 或保留 Reviewer。已有 Goal 处于运行或暂停状态时拒绝覆盖（先 `/goal status`、`/goal pause` 或 `/goal clear`），普通轮次运行中须先 ctrl+c；参数不合法时打印错误块且不改变现有状态。每轮依次为 Worker 轮次（照常逐轮持久化）→ `--check` 命令按声明顺序全部执行 → 全部通过后运行 Reviewer，任一未过即把裁剪后的诊断与评审缺口作为下一轮提示。Goal 运行期间输入的普通文本（enter、ctrl+n、`/steer`、`/queue` 同样）不进入 Steer / Queue 通道，而是成为下一轮的纠偏：待发预览区显示 `steering [i] …`（最多预览三条，其余数量汇总），空草稿按 `↑` 可撤回最后一条到输入框重新编辑；下一轮把纠偏置顶吸收，验证全部通过但仍有未吸收纠偏时不会结项。ctrl+c（或 `/goal pause`）立即中断在途模型请求、检查进程组或评审，Goal 转入暂停并保留全部进度（活动行显示 `goal paused` 与 `/goal resume`），退出确认窗提示「Goal paused · ctrl+c again to quit」。暂停期间可照常发送消息人工介入、`/model` 换模型，之后 `/goal resume [--max-rounds N] [--max-stalls N] [--max-duration DUR] [补充纠偏]` 继续（清零停滞计数）：因 `max_rounds_reached` 或 `steering_pending_at_budget` 暂停时须把 `--max-rounds` 提高到已用上限之上、因 `max_duration_reached` 暂停时须提高 `--max-duration`，否则明确拒绝并给出增配命令；暂停发生在验证阶段且期间既无人工对话也无新纠偏时，恢复只重跑该轮验证而不重做 Worker 轮次。`/goal` 无参等价 `/goal status`（无 Goal 时打印用法）；`/goal status` 随时可用，打印目标、状态、轮次、停滞、累计活跃时长 / 上限、检查命令清单、Reviewer 开关、最近一轮结论与待生效纠偏条数；`/goal clear` 仅在暂停或终态可用并打印 `goal cleared`；`/new`、`/clear`、`/resume` 切换会话时清掉内存中的 Goal 并提示 `goal cleared with session switch.`；`/help` 的会话信息带一行 `goal: <状态> (round k/N)`。
 - Goal 转录按顺序记录启动信息（目标预览、轮次预算、检查数量与评审配置）、各轮进度、检查结果、评审结论和终态。有纠偏时打印 `steering applied`，构造的续接提示不回显成用户消息。每条检查即时显示运行状态，结束后报告结果和耗时。失败时提供错误摘要，超时记为 `timed out`。用 `ctrl+o` 可查看命令及 `stdout` / `stderr` 预览。final-only 隐藏通过的检查，保留失败检查。评审报告 `achieved`、`continue` 或 `blocked` 及摘要，最多显示 5 条 `gap`，可用 `ctrl+o` 查看 `evidence`。评审结论在任何过滤模式下都保留。终态记录轮次、累计活跃时长与后续操作。
@@ -712,7 +712,7 @@ agent 命令组的错误码：
 | `goal_reviewer_failed` | Reviewer 轮次失败，或连续两轮无法产出有效的结构化裁决 | 重试；持续失败则换模型或 `--reviewer-model` |
 | `goal_cancelled` | Goal 运行中被 Ctrl+C 中断（在途模型请求、检查进程组与评审已先终止） | 需要时提高预算重跑 |
 | `model_config_missing` / `model_config_invalid` / `model_config_empty` | models.yaml 缺失、不合法或为空 | 走首跑引导，或按 error 详情修正 / 用 `--config` 指向有效文件 |
-| `provider_catalog_unavailable` | 引导向导拉不到或校验不过供应商目录，且无缓存（`details` 区分网络失败与文档无效） | 恢复网络后重试；用 `SNOW_AGENT_CATALOG_URL` 指向可达镜像；或手写 models.yaml |
+| `provider_catalog_unavailable` | 供应商目录拉取或校验失败，且完全不存在有效缓存（有缓存时离线回退旧缓存、不报此错误；`details` 区分网络失败与文档无效） | 恢复网络后重试；用 `SNOW_AGENT_CATALOG_URL` 指向可达镜像；或手写 models.yaml |
 | `invalid_reasoning` | 所选模型没有该档位 | 从 `agent models --json` 的 `reasoning_levels` 选择或省略 `--reasoning` |
 | `model_not_found` | `--model` id 不存在（区分大小写） | `agent models` 查可用 id |
 | `model_api_key_invalid` | 密钥缺失、空白或含换行 | 修正内联 `api_key` 或密钥文件 |

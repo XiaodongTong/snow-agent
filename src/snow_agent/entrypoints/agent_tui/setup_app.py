@@ -18,6 +18,7 @@ from textual.binding import Binding
 from .palette import SNOW_INLINE_THEME_NAME, build_textual_inline_theme
 from .provider_setup import (
     ProviderSetupFlow,
+    SetupOutcome,
     _default_catalog_loader,
     _default_model_lister,
     _default_provider_saver,
@@ -86,6 +87,6 @@ class ProviderSetupApp(App[None]):
     def action_quit_setup(self) -> None:
         self._flow.action_quit_setup()
 
-    def _setup_complete(self, path: Path | None) -> None:
-        self.result = path
+    def _setup_complete(self, outcome: SetupOutcome | None) -> None:
+        self.result = outcome.path if outcome is not None else None
         self.exit()
