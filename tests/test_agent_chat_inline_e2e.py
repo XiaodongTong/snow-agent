@@ -1888,7 +1888,10 @@ def test_inline_masked_key_caret_tracks_paste_arrows_and_resize(
     try:
         _submit(cli, command)
         if command == "/connect":
-            cli.wait_for("Zhipu GLM (e2e)")
+            # The curated provider page is immediate; no catalog wait.
+            cli.wait_for("Select a model provider")
+            cli.wait_for("Custom endpoint")  # rows rendered
+            time.sleep(0.4)  # settle: the filter input takes focus after refresh
             cli.send_and_wait("zhip", "zhip")
             cli.send_and_wait("\r", "Step 1/2")
             cli.send_and_wait("\r", "Step 2/2")

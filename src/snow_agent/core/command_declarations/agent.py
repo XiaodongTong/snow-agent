@@ -287,9 +287,11 @@ AGENT_CHAT = _leaf(
         " conversation history. '/connect' runs the same guided setup as a"
         " modal wizard: it saves another provider (catalog pick or custom"
         " endpoint) into the models.yaml this session loaded, refreshes the"
-        " '/model' list and protects the config file and new key paths, while"
-        " the current model and conversation stay untouched until the user"
-        " switches. '/search' manages the WebSearch providers (list, add a"
+        " '/model' list and protects the config file and new key paths, then"
+        " switches the running session to the chosen model and thinking"
+        " intensity (same conversation history; a failed switch keeps the"
+        " current model) and remembers that choice as the default for new"
+        " sessions. '/search' manages the WebSearch providers (list, add a"
         " credential behind a masked input, set the default, remove) and"
         " takes effect in the running session. '/sessions' lists saved"
         " sessions, '/resume [ID]' switches to a saved session (a full-screen"
@@ -312,9 +314,13 @@ AGENT_CHAT = _leaf(
         " '/help' lists the slash commands and any other"
         " '/' input is sent to the model as regular text. On the first run,"
         " when no model configuration exists yet, a guided setup runs first:"
-        " pick a provider from the models.dev catalog (or a custom endpoint),"
-        " confirm the base URL and API key, fetch the provider's model list"
-        " and save it to models.yaml; quitting that wizard exits with code 0."
+        " pick a provider from the bundled curated mainstream provider"
+        " directory (opens instantly without waiting for the network;"
+        " models.dev loads in the background and the filter also finds other"
+        " catalog providers) or a custom endpoint, confirm the base URL and"
+        " API key, fetch the provider's model list, choose the thinking"
+        " intensity for models that offer levels, and save it to models.yaml;"
+        " quitting that wizard exits with code 0."
     ),
     options=(
         _value("--config", "PATH", "Path to a models.yaml file; overrides the default location."),
@@ -358,10 +364,6 @@ AGENT_CHAT = _leaf(
             "The models.yaml is not valid YAML or an entry is malformed.",
         ),
         ("model_not_found", "The --model id is not defined in the configuration."),
-        (
-            "provider_catalog_unavailable",
-            "The guided setup could not load the provider catalog (no network and no cached copy).",
-        ),
         ("rules_config_invalid", "Check rules.yaml and retry the chat turn."),
         ("invalid_workspace", "The --cwd path is not an existing directory."),
         (

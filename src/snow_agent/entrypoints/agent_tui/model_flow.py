@@ -94,22 +94,28 @@ class ModelFlow:
 
         return group_by_provider(self._app._entries)
 
-    def switch_entry(self, entry: Any, thinking: Any) -> None:
-        """Apply a confirmed model selection to the current conversation."""
+    def switch_entry(self, entry: Any, thinking: Any) -> bool | None:
+        """Apply a confirmed model selection to the current conversation.
+
+        ``True`` when the session switched (the switch note is posted and
+        the default remembered), ``False`` when nothing needed to change
+        (already on that model and intensity), ``None`` when the switch
+        failed (the failure line is posted here).
+        """
         try:
             if not self._app._chat.switch_model(entry, thinking):
-                return
+                return False
         except SnowError as err:
             self._app._writer.post_line(
                 f"Switch to {entry.id} failed ({err.code}); keeping {self._app.current_entry.id}.",
                 "error",
             )
-            return
+            return None
         except Exception:  # noqa: BLE001 - a broken switch keeps the session
             self._app._writer.post_line(
                 f"Switch to {entry.id} failed; keeping {self._app.current_entry.id}.", "error"
             )
-            return
+            return None
         from ...core.agent_sessions import remember_model_selection
 
         try:
@@ -123,3 +129,4 @@ class ModelFlow:
             note = f"Switched to {entry.id} ({self._app.current_thinking.label})."
         self._app._screen_reset.start(note)
         self._app._update_status_model()
+        return True

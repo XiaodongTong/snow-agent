@@ -1,7 +1,8 @@
 """The guided provider setup as a bounded inline modal over the chat.
 
 ``ProviderSetupScreen`` mounts the shared ``ProviderSetupFlow`` (see
-``provider_setup``) and dismisses with the saved models.yaml path.
+``provider_setup``) and dismisses with the run's ``SetupOutcome`` (saved
+models.yaml path, chosen model and thinking intensity).
 ``_setup_flow_css`` is the wizard stylesheet both hosts mount — this modal
 and the first-run ``ProviderSetupApp`` in ``setup_app``. No Textual App is
 declared here, so command flows such as ``connect_flow`` may push the modal.
@@ -20,6 +21,7 @@ from textual.screen import ModalScreen
 from .inline_card import CARD_CSS
 from .provider_setup import (
     ProviderSetupFlow,
+    SetupOutcome,
     _default_catalog_loader,
     _default_model_lister,
     _default_provider_saver,
@@ -82,10 +84,10 @@ def _setup_flow_css(host: str) -> str:
     """
 
 
-class ProviderSetupScreen(ModalScreen[Path | None]):
+class ProviderSetupScreen(ModalScreen[SetupOutcome | None]):
     """The guided setup pushed as a bounded inline modal over the chat.
 
-    Dismisses with the saved models.yaml path, or ``None`` when the user
+    Dismisses with the run's ``SetupOutcome``, or ``None`` when the user
     cancels from the first step. Esc and ctrl+c share the same back action.
     """
 

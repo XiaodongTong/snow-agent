@@ -6,11 +6,12 @@ snow_agent agent chat`` under a pseudo-terminal, the real catalog loader,
 the real model discovery and the real save path. models.dev and one
 OpenAI-protocol provider are played by a local HTTP server, so the chain
 runs offline and deterministically. The covered chain is the one a new
-user actually hits first: TTY check → setup wizard → catalog → provider
-search-first ↑/↓ selection → split Base URL / masked API key steps →
-endpoint model listing → direct model save → reload → chat screen with
-resolved absolute workspace path, plus the catalog-unreachable error path
-with a working Retry, the terminal-disconnect contract, and the chat input
+user actually hits first: TTY check → setup wizard → instant curated
+provider page → filter-first selection of a catalog provider → split Base
+URL / masked API key steps → endpoint model listing → thinking-intensity
+step → direct model save → reload → chat screen with resolved absolute
+workspace path, plus the catalog-unreachable path leaving the curated
+wizard usable, the terminal-disconnect contract, and the chat input
 contract driven as real terminal bytes: CR sends while Shift+Enter (Kitty
 CSI 13;2u & XTerm modifyOtherKeys CSI 27;2;13~), Alt+Enter and ``\\`` +
 enter insert newlines, Ctrl+J / raw LF neither inserts a newline nor
@@ -53,7 +54,6 @@ _CSI_RE = re.compile(
 
 _DOWN = "\x1b[B"
 _ENTER = "\r"
-_TAB = "\t"
 
 #: A saved configuration so the chat screen starts without the wizard; the
 #: endpoint is never contacted (no turn is sent before the master closes).
@@ -483,15 +483,20 @@ def test_first_run_wizard_saves_config_and_enters_chat(tmp_path: Path) -> None:
         cwd=workspace,
     )
     try:
-        # Provider stage: filter input owns focus, ↑/↓ move highlight while
-        # focus stays in the search box; root screen hides invalid Esc Back.
+        # Provider stage: the bundled curated page renders before models.dev
+        # answers; the filter input owns focus and the root screen hides
+        # invalid Esc Back.
         cli.wait_for("Select a model provider")
-        cli.wait_for("Zhipu GLM (e2e)")
+        cli.wait_for("DeepSeek")
         assert "esc back" not in cli.screen_text()
         time.sleep(0.4)  # settle: the filter input takes focus after refresh
-        # Arrow down three times from Custom endpoint -> MiniMax China ->
-        # OpenAI -> Zhipu GLM, without Tab or mouse, then Enter from the search box.
-        _press(cli, _DOWN, _DOWN, _DOWN, _ENTER)
+        # Filter to the zhipu rows; the loaded catalog appends the extended
+        # zhipu row (the one pointing at this server) under its own header.
+        _press(cli, "zhipu")
+        cli.wait_for("More from models.dev")
+        # Arrow down twice past the disabled headers -> extended zhipu row,
+        # without Tab or mouse, then Enter from the search box.
+        _press(cli, _DOWN, _DOWN, _ENTER)
 
         # Step 1/2: Base URL with catalog-prefilled address; Enter advances to API key.
         cli.wait_for("Zhipu GLM (e2e) · zhipu")
@@ -508,11 +513,11 @@ def test_first_run_wizard_saves_config_and_enters_chat(tmp_path: Path) -> None:
         cli.wait_for_raw(_key_caret(" ", prefix="•" * len("e2e-key-1")), after=before)
         _press(cli, _ENTER)
 
-        # Model stage: single Enter on highlighted model immediately saves and
-        # enters chat (no second Enter on a Save button). The endpoint's five
-        # ids curate to two rows: the dated snapshot folds into its served
-        # alias, the non-chat product word drops and the published shutdown
-        # date marks its model deprecated.
+        # Model stage: single Enter on highlighted model moves to the
+        # thinking step. The endpoint's five ids curate to two rows: the
+        # dated snapshot folds into its served alias, the non-chat product
+        # word drops and the published shutdown date marks its model
+        # deprecated.
         cli.wait_for("2 models (endpoint)")
         time.sleep(0.4)
         model_stage = cli.screen_text()
@@ -520,10 +525,13 @@ def test_first_run_wizard_saves_config_and_enters_chat(tmp_path: Path) -> None:
         assert "glm-e2e-c" not in model_stage
         assert "whisper" not in model_stage
         time.sleep(0.4)
-        _press(cli, _ENTER)
+        _press(cli, _ENTER)  # glm-e2e-a offers thinking levels
+        cli.wait_for("Thinking intensity")
+        time.sleep(0.4)
+        _press(cli, _ENTER)  # the preselected default (low: no medium offered)
 
-        # The saved model opens the banner, named with the intensity it starts
-        # on; the workspace is in the context row.
+        # The saved model opens the banner, named with the intensity chosen
+        # on the thinking step; the workspace is in the context row.
         cli.wait_for("glm-e2e-a · low")
         assert "zhipu/" not in cli.screen_text()  # no provider in either row
         cli.wait_for("/workspace")
@@ -540,6 +548,7 @@ def test_first_run_wizard_saves_config_and_enters_chat(tmp_path: Path) -> None:
     config = load_models_config(config_dir / "models.yaml")
     assert [entry.id for entry in config.entries] == ["zhipu/glm-e2e-a", "zhipu/glm-e2e-b"]
     assert config.default_id == "zhipu/glm-e2e-a"
+    assert config.saved_thinking is not None and config.saved_thinking.value == "low"
     assert read_api_key(config.entries[0]) == "e2e-key-1"
     assert config.entries[0].reasoning is True
     assert config.entries[0].reasoning_options == ({"type": "effort", "values": ["low", "high"]},)
@@ -559,6 +568,7 @@ def test_first_run_wizard_prefills_bundled_openai_endpoint(tmp_path: Path) -> No
         cwd=workspace,
     )
     try:
+        # The curated OpenAI row renders before models.dev answers.
         cli.wait_for("Select a model provider")
         cli.wait_for("OpenAI")
         time.sleep(0.4)
@@ -575,7 +585,9 @@ def test_first_run_wizard_prefills_bundled_openai_endpoint(tmp_path: Path) -> No
     assert endpoints.models_requests == 0
 
 
-def test_first_run_catalog_failure_shows_error_then_retry_recovers(tmp_path: Path) -> None:
+def test_first_run_catalog_failure_keeps_curated_wizard_usable(tmp_path: Path) -> None:
+    """models.dev returning 503 never blocks the wizard: the curated page
+    renders immediately, shows no error and no Retry, and stays interactive."""
     endpoints = LocalEndpoints()
     endpoints.catalog_broken = True
     config_dir = tmp_path / "config"
@@ -587,23 +599,22 @@ def test_first_run_catalog_failure_shows_error_then_retry_recovers(tmp_path: Pat
         cwd=workspace,
     )
     try:
-        cli.wait_for("provider_catalog_unavailable")
-        cli.wait_for("Retry")
-        assert cli.proc.poll() is None  # the wizard survives the failure
-        failed_requests = endpoints.catalog_requests
-        assert failed_requests >= 1
-
-        endpoints.catalog_broken = False
-        time.sleep(0.4)  # settle before keystrokes reach the mounted button
-        # AUTO_FOCUS only runs at app start, so tab first grabs the Retry
-        # button focus, then enter presses it.
-        _press(cli, _TAB, _ENTER)
         cli.wait_for("Select a model provider")
+        cli.wait_for("DeepSeek")  # curated rows, no loading stage
+        assert cli.proc.poll() is None  # the wizard survives the failure
+        time.sleep(0.4)  # give a failing loader time to be reported
+        screen = cli.screen_text()
+        assert "Retry" not in screen
+        assert "provider_catalog_unavailable" not in screen
+
+        # The page stays interactive while models.dev is unreachable.
+        _press(cli, "deepseek")
+        cli.wait_for("❯ DeepSeek")
+        assert "Step 1/2" not in cli.screen_text()
+        assert endpoints.catalog_requests >= 1  # models.dev was asked, in the background
     finally:
         cli.close()
         endpoints.stop()
-
-    assert endpoints.catalog_requests >= failed_requests + 1
 
 
 def test_agent_chat_without_tty_prints_structured_error(tmp_path: Path) -> None:

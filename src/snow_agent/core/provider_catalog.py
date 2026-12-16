@@ -39,10 +39,19 @@ never crash the process or silently emit bogus metadata:
   ``reasoning=False`` and ``reasoning_options=()``) and are logged as
   ``provider_catalog_model_degraded``.
 
-A cache older than :data:`CATALOG_TTL_SECONDS` triggers one refresh
-attempt; when that fails the stale cache is still served, so a temporary
-network problem never blocks provider setup. Only when no valid cache
-exists at all does loading raise ``provider_catalog_unavailable``.
+Caching: a cache younger than :data:`CATALOG_TTL_SECONDS` is served
+without any network access. An older cache triggers one conditional
+refresh: the stored ``etag`` travels as ``If-None-Match`` and models.dev
+answers ``304 Not Modified`` (document unchanged; only the cache age is
+renewed) or ``200`` with a fresh document and etag. When the refresh
+attempt fails, the failure is recorded in the cache
+(``refresh_failed_at``) and the stale cache is served immediately, with
+no further network attempts for :data:`CATALOG_RETRY_SECONDS`; a
+temporary network problem therefore never blocks provider setup nor
+slows every subsequent load. Only when no valid cache exists at all
+does loading raise ``provider_catalog_unavailable``.
+:func:`read_cached_catalog` reads the cache purely offline: it never
+touches the network and never writes.
 """
 
 from __future__ import annotations
@@ -72,8 +81,8 @@ CATALOG_FILENAME = "provider-catalog.json"
 #: Seconds a cached catalog is served without a refresh attempt.
 CATALOG_TTL_SECONDS = 7 * 24 * 3600
 
-#: HTTP timeout (seconds) for the catalog download and refresh attempts.
-_CATALOG_HTTP_TIMEOUT = 30.0
+#: Seconds to wait after a failed refresh before trying the network again.
+CATALOG_RETRY_SECONDS = 3600
 
 #: Request APIs an ``openai``-protocol bundled endpoint may serve.
 _ENDPOINT_WIRE_APIS = frozenset({"chat_completions", "responses"})
@@ -88,6 +97,28 @@ class BundledEndpoint(NamedTuple):
     #: Request API an ``openai``-protocol endpoint serves: ``responses``
     #: (OpenAI Responses API) or the default ``chat_completions``.
     wire_api: str = "chat_completions"
+
+
+class CatalogDownload(NamedTuple):
+    """One catalog transport outcome.
+
+    ``document is None`` means ``304 Not Modified``: the server reports
+    the known ``etag`` still current, so the caller keeps its cached
+    document. Otherwise ``document`` is the validated catalog and
+    ``etag`` the entity tag to send with the next conditional request.
+    """
+
+    document: Mapping[str, Any] | None
+    etag: str | None
+
+
+class _CacheEntry(NamedTuple):
+    """One on-disk cache record as ``(fetched_at, catalog, etag, refresh_failed_at)``."""
+
+    fetched_at: float
+    document: Mapping[str, Any]
+    etag: str | None
+    refresh_failed_at: float | None
 
 
 _PROVIDER_ENDPOINTS_PATH = Path(__file__).with_name("provider_endpoints.yaml")
@@ -830,33 +861,73 @@ def catalog_cache_path() -> Path:
 def load_catalog(
     *,
     force: bool = False,
-    fetch: Callable[[str], Mapping[str, Any]] | None = None,
+    fetch: Callable[[str, str | None], CatalogDownload] | None = None,
 ) -> ProviderCatalog:
-    """Load the provider catalog, refreshing the cache when stale.
+    """Load the provider catalog, refreshing the cache only when it can help.
 
-    A fresh-enough cache is served as-is. Otherwise one download attempt
-    runs (``fetch`` overrides the HTTP transport; tests inject fakes); on
-    success the cache is rewritten, on failure the stale cache is served.
-    With no cache at all the failure surfaces as
+    Policy: a cache younger than :data:`CATALOG_TTL_SECONDS` is served
+    as-is; a cache whose last refresh attempt failed less than
+    :data:`CATALOG_RETRY_SECONDS` ago is served stale without touching
+    the network. Otherwise one conditional download attempt runs through
+    ``fetch`` (which overrides the HTTP transport; tests inject fakes),
+    sending the stored ``etag`` as ``If-None-Match``. ``force=True``
+    skips both waits but still conditions on the etag. A ``200``
+    rewrites the cache with the new document and etag; ``304 Not
+    Modified`` keeps the cached document and etag and only renews the
+    cache age. On failure the stale cache is served and the failure is
+    recorded; with no cache at all the failure surfaces as
     ``provider_catalog_unavailable``.
     """
     cache_path = catalog_cache_path()
     cached = _read_cache(cache_path)
-    if not force and cached is not None and time.time() - cached[0] < CATALOG_TTL_SECONDS:
-        return ProviderCatalog(cached[1])
+    now = time.time()
+    if cached is not None and not force:
+        if now - cached.fetched_at < CATALOG_TTL_SECONDS:
+            return ProviderCatalog(cached.document)
+        if (
+            cached.refresh_failed_at is not None
+            and now - cached.refresh_failed_at < CATALOG_RETRY_SECONDS
+        ):
+            return ProviderCatalog(cached.document)
     url = os.environ.get(CATALOG_URL_ENV) or DEFAULT_CATALOG_URL
     try:
-        raw = (fetch or _http_fetch)(url)
-        _validate_document(raw)
+        download = (fetch or _http_fetch)(url, cached.etag if cached is not None else None)
+        document = download.document
+        if document is None and cached is None:
+            raise ValueError("304 Not Modified without a cached document")
+        if document is not None:
+            _validate_document(document)
     except Exception as err:  # noqa: BLE001 - any transport failure falls back
         if cached is not None:
+            _mark_refresh_failed(cache_path, cached)
             log_event("provider_catalog_stale_served", reason=type(err).__name__)
-            return ProviderCatalog(cached[1])
+            return ProviderCatalog(cached.document)
         raise _unavailable(url, err) from err
-    _write_cache(cache_path, raw)
-    catalog = ProviderCatalog(raw)
+    if document is None:
+        document = cached.document
+        etag = download.etag or cached.etag
+    else:
+        etag = download.etag
+    _write_cache(
+        cache_path,
+        document=document,
+        fetched_at=time.time(),
+        etag=etag,
+        refresh_failed_at=None,
+    )
+    catalog = ProviderCatalog(document)
     log_event("provider_catalog_refreshed", providers=len(catalog.providers()))
     return catalog
+
+
+def read_cached_catalog() -> ProviderCatalog | None:
+    """The valid cached catalog, read purely offline.
+
+    Never touches the network and never writes; ``None`` when no valid
+    cache file exists.
+    """
+    cached = _read_cache(catalog_cache_path())
+    return ProviderCatalog(cached.document) if cached is not None else None
 
 
 def _validate_document(payload: Any) -> None:
@@ -870,16 +941,26 @@ def _validate_document(payload: Any) -> None:
         raise ValueError("catalog document lists no API-backed providers")
 
 
-def _http_fetch(url: str) -> Mapping[str, Any]:
-    """Download and validate the catalog document; httpx2 loads lazily."""
+def _http_fetch(url: str, etag: str | None = None) -> CatalogDownload:
+    """Download the catalog document (conditionally when ``etag`` is known).
+
+    A ``304 Not Modified`` answer yields ``CatalogDownload(None, etag)``;
+    otherwise the response body is parsed, validated and returned together
+    with the response ``etag``. httpx2 loads lazily.
+    """
     import httpx2
 
-    with httpx2.Client(timeout=_CATALOG_HTTP_TIMEOUT, follow_redirects=True) as client:
-        response = client.get(url)
+    headers = {"If-None-Match": etag} if etag else None
+    with httpx2.Client(
+        timeout=httpx2.Timeout(30.0, connect=10.0), follow_redirects=True
+    ) as client:
+        response = client.get(url, headers=headers)
+        if response.status_code == 304:
+            return CatalogDownload(None, etag)
         response.raise_for_status()
         payload = response.json()
     _validate_document(payload)
-    return payload
+    return CatalogDownload(payload, response.headers.get("etag") or None)
 
 
 def cached_endpoint_model(provider_id: str, base_url: str, model: str) -> CatalogModel | None:
@@ -887,7 +968,7 @@ def cached_endpoint_model(provider_id: str, base_url: str, model: str) -> Catalo
     cached = _read_cache(catalog_cache_path())
     if cached is None:
         return None
-    catalog = ProviderCatalog(cached[1])
+    catalog = ProviderCatalog(cached.document)
     match = catalog.match_endpoint(provider_id)
     if match is None or match.provider.api_base.rstrip("/") != base_url.rstrip("/"):
         match = catalog.match_endpoint(None, base_url)
@@ -896,8 +977,12 @@ def cached_endpoint_model(provider_id: str, base_url: str, model: str) -> Catalo
     return next((m for m in catalog.models_for(match.provider.id) if m.id == model), None)
 
 
-def _read_cache(cache_path: Path) -> tuple[float, Mapping[str, Any]] | None:
-    """The cached ``(fetched_at, document)``; ``None`` when absent or broken."""
+def _read_cache(cache_path: Path) -> _CacheEntry | None:
+    """The cached record; ``None`` when absent or broken.
+
+    The optional ``etag`` and ``refresh_failed_at`` keys of older cache
+    files default to ``None``; wrong-typed values degrade the same way.
+    """
     try:
         payload = json.loads(cache_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -912,14 +997,40 @@ def _read_cache(cache_path: Path) -> tuple[float, Mapping[str, Any]] | None:
         _validate_document(document)
     except ValueError:
         return None
-    return float(fetched_at), document
+    raw_etag = payload.get("etag")
+    raw_failed = payload.get("refresh_failed_at")
+    return _CacheEntry(
+        fetched_at=float(fetched_at),
+        document=document,
+        etag=raw_etag if isinstance(raw_etag, str) and raw_etag else None,
+        refresh_failed_at=(
+            float(raw_failed) if isinstance(raw_failed, (int, float)) else None
+        ),
+    )
 
 
-def _write_cache(cache_path: Path, document: Mapping[str, Any]) -> None:
+def _write_cache(
+    cache_path: Path,
+    *,
+    document: Mapping[str, Any],
+    fetched_at: float,
+    etag: str | None,
+    refresh_failed_at: float | None,
+) -> None:
     """Atomically (re)write the cache file with owner-only permissions."""
     store = ConfigStore(base_dir=cache_path.parent)
     store.ensure_layout()
-    payload = json.dumps({"fetched_at": time.time(), "catalog": document}) + "\n"
+    payload = (
+        json.dumps(
+            {
+                "fetched_at": fetched_at,
+                "catalog": document,
+                "etag": etag,
+                "refresh_failed_at": refresh_failed_at,
+            }
+        )
+        + "\n"
+    )
     fd, tmp_name = tempfile.mkstemp(
         prefix=CATALOG_FILENAME + ".", suffix=".tmp", dir=cache_path.parent
     )
@@ -941,6 +1052,25 @@ def _write_cache(cache_path: Path, document: Mapping[str, Any]) -> None:
         except OSError:
             pass
         raise
+
+
+def _mark_refresh_failed(cache_path: Path, cached: _CacheEntry) -> None:
+    """Best-effort: record the failed refresh, keeping the rest of the cache.
+
+    Only ``refresh_failed_at`` changes; document, ``fetched_at`` and etag
+    stay as they are. Write errors are ignored: serving the stale cache
+    must never turn a failed refresh into a crash.
+    """
+    try:
+        _write_cache(
+            cache_path,
+            document=cached.document,
+            fetched_at=cached.fetched_at,
+            etag=cached.etag,
+            refresh_failed_at=time.time(),
+        )
+    except Exception:  # noqa: BLE001 - runs inside load_catalog's fallback
+        pass
 
 
 def _unavailable(url: str, err: BaseException) -> SnowError:

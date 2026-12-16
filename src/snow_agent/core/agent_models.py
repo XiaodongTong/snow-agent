@@ -93,18 +93,26 @@ _BUDGET_LEVELS = (2048, 4096, 8192, 16384)
 
 
 def thinking_choices(entry: ModelEntry) -> list[ThinkingChoice]:
-    """The thinking intensities ``entry`` accepts, from its reasoning options.
+    """The thinking intensities ``entry`` accepts, from its reasoning options."""
+    return thinking_choices_from_options(entry.reasoning_options)
+
+
+def thinking_choices_from_options(
+    reasoning_options: Sequence[Mapping[str, Any]] | Sequence[Any],
+) -> list[ThinkingChoice]:
+    """The thinking intensities a model with these reasoning options accepts.
 
     The list is data-driven: every option shape the catalog records
     (``effort`` values, ``toggle``, ``budget_tokens`` with a minimum)
     becomes selectable choices; models without reasoning options select
     nothing and send the provider's default behaviour, the others always run
-    on one of them (:func:`default_thinking` until the user picks). Malformed
-    option fields are ignored rather than crashing the caller.
+    on one of them (:func:`default_thinking_from_options` until the user
+    picks). Malformed option fields are ignored rather than crashing the
+    caller.
     """
     out: list[ThinkingChoice] = []
     seen: set[tuple[Any, ...]] = set()
-    for option in entry.reasoning_options:
+    for option in reasoning_options:
         if not isinstance(option, Mapping):
             continue
         kind = option.get("type")
@@ -160,13 +168,20 @@ _DEFAULT_EFFORT = "medium"
 
 
 def default_thinking(entry: ModelEntry) -> ThinkingChoice | None:
-    """The intensity ``entry`` runs on until the user picks another one.
+    """The intensity ``entry`` runs on until the user picks another one."""
+    return default_thinking_from_options(entry.reasoning_options)
+
+
+def default_thinking_from_options(
+    reasoning_options: Sequence[Mapping[str, Any]] | Sequence[Any],
+) -> ThinkingChoice | None:
+    """The intensity these options start on until the user picks another one.
 
     ``medium`` when the model offers it, otherwise its first choice: a
     toggle starts on and a budget at its smallest level. A model without
     reasoning options has none and sends no thinking parameters.
     """
-    choices = thinking_choices(entry)
+    choices = thinking_choices_from_options(reasoning_options)
     for choice in choices:
         if choice.kind == "effort" and choice.effort == _DEFAULT_EFFORT:
             return choice
