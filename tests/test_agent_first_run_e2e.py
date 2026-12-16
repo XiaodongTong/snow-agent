@@ -494,7 +494,7 @@ def test_first_run_wizard_saves_config_and_enters_chat(tmp_path: Path) -> None:
         # zhipu row (the one pointing at this server) under its own header.
         _press(cli, "zhipu")
         cli.wait_for("More from models.dev")
-        # Arrow down twice past the disabled headers -> extended zhipu row,
+        # Arrow down twice past the disabled header -> extended zhipu row,
         # without Tab or mouse, then Enter from the search box.
         _press(cli, _DOWN, _DOWN, _ENTER)
 

@@ -19,7 +19,6 @@ import yaml
 from snow_agent.core import provider_directory
 from snow_agent.core.provider_catalog import ProviderCatalog
 from snow_agent.core.provider_directory import (
-    DIRECTORY_GROUPS,
     DirectoryProvider,
     curated_providers,
     extended_providers,
@@ -61,17 +60,12 @@ def test_every_bundled_row_resolves_offline_to_endpoint_and_env() -> None:
         assert resolved.provider.env_var
 
 
-def test_rows_come_out_grouped_in_directory_groups_order() -> None:
+def test_rows_preserve_bundled_file_order() -> None:
     entries = load_directory()
     raw = yaml.safe_load(BUNDLED_PATH.read_text(encoding="utf-8"))
     assert isinstance(raw, dict) and isinstance(raw.get("providers"), list)
-    group_indices = [DIRECTORY_GROUPS.index(item.group) for item in entries]
-    assert group_indices == sorted(group_indices)  # groups never interleave
-    assert {item.group for item in entries} == set(DIRECTORY_GROUPS)
-    # Within a group the bundled file order is preserved (stable sort).
-    for group in DIRECTORY_GROUPS:
-        yaml_ids = [row["id"] for row in raw["providers"] if row.get("group") == group]
-        assert [item.id for item in entries if item.group == group] == yaml_ids
+    yaml_ids = [row["id"] for row in raw["providers"]]
+    assert [item.id for item in entries] == yaml_ids
 
 
 # ---- endpoint resolution order -----------------------------------------------------
@@ -122,7 +116,6 @@ def test_bundled_endpoint_table_is_the_last_resort() -> None:
     groq = resolve_directory_provider("groq", None)
     assert groq is not None
     assert groq.provider.api_base == "https://api.groq.com/openai/v1"
-    assert groq.group == "platform"
     assert resolve_directory_provider("not-in-the-directory", None) is None
 
 
@@ -198,52 +191,38 @@ def test_invalid_rows_are_skipped_and_valid_rows_survive(tmp_path: Path) -> None
     path.write_text(
         "providers:\n"
         "  - id: ok-row\n"
-        "    group: china\n"
         "    name: OK\n"
         "    base_url: https://ok.example/v1\n"
         "    protocol: openai\n"
         "    env: OK_KEY\n"
-        "  - group: china\n"
-        "    name: Missing Id\n"
+        "  - name: Missing Id\n"
         "  - id: bad id\n"
-        "    group: china\n"
         "    name: Bad Id\n"
-        "  - id: unknown-group\n"
-        "    group: galaxy\n"
-        "    name: Bad Group\n"
         "  - id: nameless\n"
-        "    group: global\n"
         "  - id: bad-base\n"
-        "    group: global\n"
         "    name: Bad Base\n"
         "    base_url: http://plain.example/v1\n"
         "    protocol: openai\n"
         "  - id: bad-protocol\n"
-        "    group: global\n"
         "    name: Bad Protocol\n"
         "    base_url: https://p.example/v1\n"
         "    protocol: gemini\n"
         "  - id: half-endpoint\n"
-        "    group: global\n"
         "    name: Half\n"
         "    base_url: https://h.example/v1\n"
         "  - id: other-half\n"
-        "    group: global\n"
         "    name: Other Half\n"
         "    protocol: openai\n"
         "  - id: degraded-env\n"
-        "    group: platform\n"
         "    name: Degraded\n"
         "    base_url: https://e.example/v1\n"
         "    protocol: openai\n"
         "    env: [not, a, string]\n"
         "  - id: dup\n"
-        "    group: platform\n"
         "    name: First\n"
         "    base_url: https://first.example/v1\n"
         "    protocol: openai\n"
         "  - id: dup\n"
-        "    group: platform\n"
         "    name: Second\n"
         "    base_url: https://second.example/v1\n"
         "    protocol: openai\n",
@@ -251,8 +230,7 @@ def test_invalid_rows_are_skipped_and_valid_rows_survive(tmp_path: Path) -> None
     )
     with _capture_logs() as logs:
         entries = load_directory(path)
-    # Display order: china rows first, then platform rows; duplicate id keeps
-    # the first row.
+    # Display order preserves file order; duplicate id keeps the first row.
     assert [(item.id, item.name) for item in entries] == [
         ("ok-row", "OK"),
         ("degraded-env", "Degraded"),
@@ -264,8 +242,6 @@ def test_invalid_rows_are_skipped_and_valid_rows_survive(tmp_path: Path) -> None
     captured = logs.getvalue()
     assert '"provider": "bad id"' in captured
     assert '"reason": "invalid_provider_id"' in captured
-    assert '"provider": "unknown-group"' in captured
-    assert '"reason": "invalid_group"' in captured
     assert '"provider": "nameless"' in captured
     assert '"reason": "invalid_name"' in captured
     assert '"provider": "bad-base"' in captured
@@ -280,7 +256,7 @@ def test_invalid_rows_are_skipped_and_valid_rows_survive(tmp_path: Path) -> None
 
 def test_all_invalid_rows_yield_no_entries(tmp_path: Path) -> None:
     path = tmp_path / "directory.yaml"
-    path.write_text("providers:\n  - group: china\n", encoding="utf-8")
+    path.write_text("providers:\n  - name: Missing Id\n", encoding="utf-8")
     with _capture_logs():
         assert load_directory(path) == ()
 
@@ -305,10 +281,9 @@ def test_curated_providers_rejects_unusable_catalog_rows() -> None:
 # ---- typing sanity for the wizard's view ------------------------------------------
 
 
-def test_directory_provider_exposes_group_and_keywords() -> None:
+def test_directory_provider_exposes_keywords() -> None:
     providers = {item.provider.id: item for item in curated_providers(None)}
     openrouter = providers["openrouter"]
-    assert openrouter.group == "platform"
     assert openrouter.keywords == ("router",)
     qwen = providers["alibaba-cn"]
     assert any(keyword == "通义千问" for keyword in qwen.keywords)
@@ -316,15 +291,15 @@ def test_directory_provider_exposes_group_and_keywords() -> None:
 
 
 @pytest.mark.parametrize(
-    ("provider_id", "group"),
+    ("provider_id", "name"),
     [
-        ("deepseek", "china"),
-        ("openai", "global"),
-        ("openrouter", "platform"),
+        ("deepseek", "DeepSeek"),
+        ("openai", "OpenAI"),
+        ("openrouter", "OpenRouter"),
     ],
 )
-def test_curated_provider_metadata(provider_id: str, group: str) -> None:
+def test_curated_provider_metadata(provider_id: str, name: str) -> None:
     resolved = resolve_directory_provider(provider_id, None)
     assert resolved is not None
-    assert resolved.group == group
+    assert resolved.provider.name == name
     assert resolved.provider.id == provider_id

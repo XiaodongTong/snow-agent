@@ -2,8 +2,7 @@
 
 models.dev lists hundreds of providers, most of them unknown to the people
 the guided setup addresses. The wizard therefore opens on the mainstream
-rows defined in ``provider_directory.yaml`` - model companies in China and
-abroad, plus the aggregator platforms - and finds the rest through its
+rows defined in ``provider_directory.yaml`` and finds the rest through its
 filter box (:func:`extended_providers`). The directory is a bundled offline
 resource, so the provider page never waits for models.dev; the fetched
 catalog only refines it.
@@ -16,11 +15,11 @@ names are not curated (``xai`` is listed there as ``SpaceXSI``).
 
 Fault tolerance mirrors the catalog: a directory file that is unreadable or
 not valid YAML is discarded and logged as ``provider_directory_invalid``;
-a row with an invalid id, group, name or endpoint is skipped and
-logged as ``provider_directory_entry_skipped``, while unusable keywords
-or a malformed ``env`` degrade to empty/``None``. The wizard then lists the
-remaining rows. The default file is cached for the process; ``path``
-bypasses that cache so tests can inject a damaged file.
+a row with an invalid id, name or endpoint is skipped and logged as
+``provider_directory_entry_skipped``, while unusable keywords or a malformed
+``env`` degrade to empty/``None``. The wizard then lists the remaining rows.
+The default file is cached for the process; ``path`` bypasses that cache so
+tests can inject a damaged file.
 """
 
 from __future__ import annotations
@@ -38,16 +37,6 @@ from .provider_catalog import CatalogProvider, ProviderCatalog, load_provider_en
 
 DIRECTORY_FILENAME = "provider_directory.yaml"
 
-#: Display order of the curated groups.
-DIRECTORY_GROUPS = ("china", "global", "platform")
-
-#: English heading of each group on the provider page.
-GROUP_LABELS = {
-    "china": "Model companies · China",
-    "global": "Model companies · International",
-    "platform": "Aggregator platforms",
-}
-
 _DIRECTORY_PATH = Path(__file__).with_name(DIRECTORY_FILENAME)
 _PROTOCOLS = frozenset({"openai", "anthropic"})
 _CACHED_ENTRIES: tuple[DirectoryEntry, ...] | None = None
@@ -58,7 +47,6 @@ class DirectoryEntry:
     """One bundled directory row, validated."""
 
     id: str
-    group: str
     name: str
     keywords: tuple[str, ...]
     base_url: str | None
@@ -68,10 +56,9 @@ class DirectoryEntry:
 
 @dataclass(frozen=True)
 class DirectoryProvider:
-    """One curated provider resolved for the wizard, plus how the page groups it."""
+    """One curated provider resolved for the wizard."""
 
     provider: CatalogProvider
-    group: str
     keywords: tuple[str, ...]
 
     def matches(self, needle: str) -> bool:
@@ -81,7 +68,7 @@ class DirectoryProvider:
 
 
 def load_directory(path: Path | None = None) -> tuple[DirectoryEntry, ...]:
-    """The bundled rows in display order (group order, then file order)."""
+    """The bundled rows in file order."""
     global _CACHED_ENTRIES
     if path is None and _CACHED_ENTRIES is not None:
         return _CACHED_ENTRIES
@@ -164,7 +151,6 @@ def _read_directory(path: Path) -> tuple[DirectoryEntry, ...]:
         entry = _parse_entry(row)
         if entry is not None and all(item.id != entry.id for item in out):
             out.append(entry)
-    out.sort(key=lambda item: DIRECTORY_GROUPS.index(item.group))  # stable within a group
     return tuple(out)
 
 
@@ -178,12 +164,6 @@ def _parse_entry(row: Any) -> DirectoryEntry | None:
             "provider_directory_entry_skipped",
             provider=str(provider_id),
             reason="invalid_provider_id",
-        )
-        return None
-    group = row.get("group")
-    if group not in DIRECTORY_GROUPS:
-        log_event(
-            "provider_directory_entry_skipped", provider=provider_id, reason="invalid_group"
         )
         return None
     name = row.get("name")
@@ -241,7 +221,6 @@ def _parse_entry(row: Any) -> DirectoryEntry | None:
         env_var = None
     return DirectoryEntry(
         id=provider_id,
-        group=group,
         name=name.strip(),
         keywords=tuple(keywords),
         base_url=base_url,
@@ -273,6 +252,5 @@ def _resolve_entry(
             env_var=(record.env_var if record is not None and record.env_var else entry.env_var),
             doc_url=record.doc_url if record is not None else None,
         ),
-        group=entry.group,
         keywords=entry.keywords,
     )

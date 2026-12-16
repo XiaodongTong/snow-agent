@@ -458,8 +458,6 @@ class ProviderSetupFlow(Vertical):
             return None
 
     def _rebuild_provider_options(self, query: str, *, selected_id: str | None = None) -> None:
-        from ...core.provider_directory import DIRECTORY_GROUPS, GROUP_LABELS
-
         try:
             option_list = self.query_one("#provider-list", PickerList)
         except Exception:  # noqa: BLE001 - stage left meanwhile
@@ -475,18 +473,15 @@ class ProviderSetupFlow(Vertical):
             if selected is None and option_id is not None and option_id == selected_id:
                 selected = len(options) - 1
 
-        for group in DIRECTORY_GROUPS:
-            rows = [row for row in self._curated if row.group == group and row.matches(needle)]
-            if not rows:
+        for row in self._curated:
+            if not row.matches(needle):
                 continue
-            options.append(PickerOption(heading(GROUP_LABELS[group]), disabled=True))
-            for row in rows:
-                provider = row.provider
-                options.append(
-                    PickerOption(provider.name, id=provider.id, details=((provider.id, 18),))
-                )
-                curated_ids.add(provider.id)
-                mark(provider.id)
+            provider = row.provider
+            options.append(
+                PickerOption(provider.name, id=provider.id, details=((provider.id, 18),))
+            )
+            curated_ids.add(provider.id)
+            mark(provider.id)
         if needle and self._custom_matches(needle):
             options.append(custom)
             mark("__custom__")
