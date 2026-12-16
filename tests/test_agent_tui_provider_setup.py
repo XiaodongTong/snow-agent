@@ -117,8 +117,8 @@ async def select_extended_provider(app: Any, pilot: Any, needle: str, provider_i
     """Filter the provider page and confirm the non-curated catalog row.
 
     The extended rows appear once the background catalog loader has
-    returned; the walk lands past the disabled group and "More from
-    models.dev" headers.
+    returned; the walk lands past the disabled "More from models.dev"
+    header.
     """
     filter_input = app.query_one("#provider-filter", Input)
     filter_input.value = needle
@@ -136,7 +136,7 @@ async def select_extended_provider(app: Any, pilot: Any, needle: str, provider_i
 
 
 
-def test_provider_page_opens_instantly_lists_curated_groups_and_exposes_extended(
+def test_provider_page_opens_instantly_lists_curated_rows_and_exposes_extended(
     tmp_path: Path,
 ) -> None:
     """The curated page renders while models.dev is still loading; the
@@ -177,18 +177,14 @@ def test_provider_page_opens_instantly_lists_curated_groups_and_exposes_extended
             ids = _option_ids(picker)
             assert ids[0] == "__custom__"  # Custom endpoint first on empty filter
             assert picker.highlighted == 0
-            headers = [option for option in picker.options if option.disabled]
-            assert len(headers) == 3  # china / global / platform all present
-            header_labels = " ".join(_header_texts(picker))
-            assert "Model companies · China" in header_labels
-            assert "Model companies · International" in header_labels
-            assert "Aggregator platforms" in header_labels
-            # Each group header is followed by its curated rows in display order.
-            assert picker.options[1].disabled and ids[2] == "deepseek"
-            assert picker.option_count == 1 + len(rows) + len(headers)
+            # Curated rows appear as a flat list with no group headers.
+            assert [option for option in picker.options if option.disabled] == []
+            assert ids[1:] == [row.provider.id for row in rows]
+            assert ids[1] == "deepseek"
+            assert picker.option_count == 1 + len(rows)
             assert all(option.id != "zhipu" for option in picker.options)  # not curated
 
-            # Keyboard navigation never rests on a header.
+            # Keyboard navigation walks the curated list cleanly.
             for _ in picker.options:
                 await pilot.press("down")
                 await pilot.pause()
@@ -201,7 +197,7 @@ def test_provider_page_opens_instantly_lists_curated_groups_and_exposes_extended
             filter_input.value = "zhip"
             await pilot.pause()
             picker = app.query_one("#provider-list", OptionList)
-            assert _option_ids(picker) == [None, "zhipuai", "zhipuai-coding-plan"]
+            assert _option_ids(picker) == ["zhipuai", "zhipuai-coding-plan"]
             await pilot.press("down")  # remember the highlight across the refresh
             await pilot.pause()
             assert picker.get_option_at_index(picker.highlighted).id == "zhipuai-coding-plan"
@@ -254,9 +250,8 @@ def test_provider_filter_matches_chinese_keywords(tmp_path: Path) -> None:
             await pilot.pause()
             picker = app.query_one("#provider-list", OptionList)
             ids = _option_ids(picker)
-            assert ids[0] is None  # the China header stays on top
-            for expected in ("zhipuai", "zhipuai-coding-plan", "zai"):
-                assert expected in ids
+            assert not any(option.disabled for option in picker.options)
+            assert ids == ["zhipuai", "zhipuai-coding-plan", "zai"]
             assert picker.get_option_at_index(picker.highlighted).id == "zhipuai"
 
     asyncio.run(scenario())
