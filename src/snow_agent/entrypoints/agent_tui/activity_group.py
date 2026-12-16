@@ -216,6 +216,7 @@ class ActivityGroup:
         self._tools_by_id: dict[str, ToolActivityItem] = {}
         self._tool_count = 0
         self._omitted_lines = 0
+        self._omitted_lead = False
         self._last_width = 80
 
     # ---- state queries ------------------------------------------------------
@@ -223,6 +224,23 @@ class ActivityGroup:
     @property
     def has_tools(self) -> bool:
         return self._tool_count > 0
+
+    @property
+    def tool_count(self) -> int:
+        return self._tool_count
+
+    @property
+    def expandable(self) -> bool:
+        if self.has_tools:
+            return True
+        return any(isinstance(item, ThinkingRow) and item.expandable for item in self._items)
+
+    @property
+    def has_omitted(self) -> bool:
+        if self._omitted_lines > 0 or self._omitted_lead:
+            return True
+        single = self._single_thinking
+        return bool(single is not None and single.has_omitted)
 
     @property
     def thinking(self) -> bool:
@@ -399,6 +417,22 @@ class ActivityGroup:
             console.print(row, end="\n", overflow="ignore", crop=False)
         return console.file.getvalue()
 
+    def expanded_rich_lines(self, width: int) -> list[Text]:
+        """Full expanded styled rows without mutating live-page state or omitting lines."""
+        target = max(1, width)
+        lead = self.lead or self._omitted_lead
+        single = self._single_thinking
+        if single is not None:
+            rows = single.expanded_rich_lines(target)
+            if not rows:
+                return []
+            has_lead = single.lead or single._omitted_lead
+            return [Text(""), *rows] if (lead and not has_lead) else rows
+        rows = self._render_group_rows(target, for_page=False, expanded=True)
+        if not rows:
+            return []
+        return [Text(""), *rows] if lead else rows
+
     def omit_leading_lines(self, count: int) -> bool:
         if count <= 0:
             return not bool(self.lines(self._last_width))
@@ -407,9 +441,12 @@ class ActivityGroup:
             single.lead = self.lead
             empty = single.omit_leading_lines(count)
             self.lead = single.lead
+            if single._omitted_lead:
+                self._omitted_lead = True
             return empty
         if self.lead and count > 0:
             self.lead = False
+            self._omitted_lead = True
             count -= 1
         if count > 0:
             self._omitted_lines += count
@@ -470,29 +507,49 @@ class ActivityGroup:
                 return summary_line(item.text, avail)
         return ""
 
-    def _render_group_rows(self, width: int, *, for_page: bool) -> list[Text]:
+    def _render_group_rows(
+        self, width: int, *, for_page: bool, expanded: bool | None = None
+    ) -> list[Text]:
         if not self._items:
             return []
+        show_expanded = self.expanded if expanded is None else expanded
         if not self.has_tools:
             # Multiple thinking segments without tools (rare fallback).
             rows: list[Text] = []
             for item in self._items:
                 if isinstance(item, ThinkingRow):
-                    item.lead = False
-                    item.reel.expanded = self.expanded
-                    rows.extend(item.rich_lines(width))
+                    if expanded is not None and show_expanded:
+                        rows.extend(item.expanded_rich_lines(width))
+                    else:
+                        item.lead = False
+                        item.reel.expanded = show_expanded
+                        rows.extend(item.rich_lines(width))
             return rows
 
-        frame = self._spinner_frame() if for_page and not self.settled and self._in_flight_count() else None
-        header = self._render_header(width, frame=frame, for_page=for_page and not self.expanded)
-        if self.expanded:
+        frame = (
+            self._spinner_frame()
+            if (for_page or expanded is not None) and not self.settled and self._in_flight_count()
+            else None
+        )
+        header = self._render_header(
+            width, frame=frame, for_page=for_page and not show_expanded, expanded=show_expanded
+        )
+        if show_expanded:
             return [header, *self._render_expanded_body(width, frame)]
         if not self.settled:
             return [header, *self._render_live_window(width, frame)]
         anchor = self._render_highlight_anchor(width)
         return [header, anchor] if anchor is not None else [header]
 
-    def _render_header(self, width: int, *, frame: str | None, for_page: bool) -> Text:
+    def _render_header(
+        self,
+        width: int,
+        *,
+        frame: str | None,
+        for_page: bool,
+        expanded: bool | None = None,
+    ) -> Text:
+        show_expanded = self.expanded if expanded is None else expanded
         limit = max(1, width - 1) if for_page else max(1, width)
         tools = self._tools()
         steps_label = plural(len(tools), "step")
@@ -510,7 +567,7 @@ class ActivityGroup:
             if dur_text:
                 parts.append((f" · {dur_text}", detail_style))
             out = self._clip_styled(parts, limit)
-            if not self.expanded:
+            if not show_expanded:
                 remaining = limit - out.cell_len - 2
                 if remaining >= 8:
                     preview = self._latest_thinking_preview(remaining)
@@ -519,7 +576,7 @@ class ActivityGroup:
                         out.append(preview, style=self._style("thinking") or "")
             return out
 
-        glyph = "▾ " if self.expanded else "▸ "
+        glyph = "▾ " if show_expanded else "▸ "
         cats = _category_summary(tools)
         parts = [
             (glyph, icon_style),
@@ -530,7 +587,7 @@ class ActivityGroup:
         if dur_text:
             parts.append((f" · {dur_text}", detail_style))
         out = self._clip_styled(parts, limit)
-        if for_page and not self.expanded and out.cell_len + cell_len(_CTRL_O_HINT) <= limit:
+        if for_page and not show_expanded and out.cell_len + cell_len(_CTRL_O_HINT) <= limit:
             out.append(_CTRL_O_HINT, style=self._dim_detail_style() or "")
         return out
 
@@ -583,7 +640,8 @@ class ActivityGroup:
 
         for item in self._items:
             if isinstance(item, ThinkingRow):
-                if not item.text.strip():
+                body_source = item.full_text
+                if not body_source.strip():
                     continue
                 head = Text()
                 head.append(_RAIL, style=rail_style or "")
@@ -595,7 +653,7 @@ class ActivityGroup:
                 rows.append(head)
                 body_width = max(1, inner_width - 2)
                 body_lines: list[str] = []
-                for source in item.text.splitlines():
+                for source in body_source.splitlines():
                     body_lines.extend(wrap_cells(source.rstrip(), body_width))
                 while body_lines and not body_lines[0].strip():
                     body_lines.pop(0)

@@ -14,6 +14,7 @@ from ...core.agent_session_store import ReplayTurn
 from ...core.agent_sessions import OpenedSession
 from ...core.errors import SnowError
 from .background_ui import post_orphaned_bg_note
+from .detail_view import build_history_blocks
 from .session_picker import (
     SESSIONS_LISTING_LIMIT,
     SessionPickerScreen,
@@ -125,6 +126,9 @@ class SessionCommands:
 
     def _switch_to_resumed(self, opened: OpenedSession) -> None:
         app = self._app
+        app.close_detail_view()
+        app._turn_tail.clear_history()
+        app._writer.tool_detail = False
         app._chat.load_resumed_session(opened.entry, opened.thinking, opened.messages)
         app._input.reset_recall()
         app._session_changed()
@@ -149,12 +153,16 @@ class SessionCommands:
         """Append the saved transcript as committed terminal rows."""
         app = self._app
         writer = app._writer
+        turn_list = tuple(turns)
         holding = writer.visual_thinking
         writer.visual_thinking = False
         try:
-            writer.replay_session(session_id, turns, total_turns=total_turns, model_id=model_id)
+            writer.replay_session(session_id, turn_list, total_turns=total_turns, model_id=model_id)
         finally:
             writer.visual_thinking = holding
+        app._turn_tail.load_history(
+            build_history_blocks(turn_list, width=writer.width, palette=writer._palette)
+        )
 
     def models_config(self) -> Any:
         from ...core.agent_models import ModelsConfig
@@ -192,6 +200,8 @@ class SessionCommands:
         persistence = self._app._persistence
         if persistence is not None and persistence.persisted:
             previous = f"previous session {persistence.session_id} kept on disk."
+        self._app.close_detail_view()
+        self._app._turn_tail.clear_history()
         self._app._chat.start_new_session()
         self._app._input.reset_recall()
         self._app._screen_reset.start(previous)

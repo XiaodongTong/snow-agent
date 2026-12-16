@@ -36,6 +36,8 @@ class ThinkingRow:
         #: The separator blank this segment prints ahead of its text, like any
         #: other block's chunk. Decided when the row enters the page.
         self.lead = False
+        self._omitted_lead = False
+        self._omitted_lines: list[str] = []
 
     @property
     def expanded(self) -> bool:
@@ -44,6 +46,35 @@ class ThinkingRow:
     @property
     def text(self) -> str:
         return self.reel.text
+
+    @property
+    def full_text(self) -> str:
+        if not self._omitted_lines:
+            return self.reel.text
+        prefix = "\n".join(self._omitted_lines)
+        return f"{prefix}\n{self.reel.text}" if self.reel.text else prefix
+
+    @property
+    def expandable(self) -> bool:
+        return bool(self.full_text.strip())
+
+    @property
+    def has_omitted(self) -> bool:
+        return self._omitted_lead or bool(self._omitted_lines)
+
+    def expanded_rich_lines(self, width: int) -> list[Text]:
+        """Full expanded styled rows without mutating live-page state."""
+        text = self.full_text
+        if not text.strip():
+            return []
+        lines = thinking_commit_lines(text, max(1, width - 1), expanded=True)
+        if not lines:
+            return []
+        icon_style, text_style = self._styles()
+        styled = render_thinking_rich_lines(
+            lines, expanded=True, icon_style=icon_style, text_style=text_style
+        )
+        return [Text(""), *styled] if (self.lead or self._omitted_lead) else styled
 
     def _styles(self) -> tuple[Style | None, Style | None]:
         palette = self._palette
@@ -135,6 +166,7 @@ class ThinkingRow:
             return not bool(self.text.strip())
         if self.lead and count > 0:
             self.lead = False
+            self._omitted_lead = True
             count -= 1
         if count <= 0:
             return not bool(self.text.strip())
@@ -143,8 +175,10 @@ class ThinkingRow:
             return not bool(self.text.strip())
         lines = self.reel.text.split("\n")
         if count >= len(lines):
+            self._omitted_lines.extend(lines)
             self.reel.text = ""
             return True
+        self._omitted_lines.extend(lines[:count])
         self.reel.text = "\n".join(lines[count:])
         return not bool(self.reel.text.strip())
 

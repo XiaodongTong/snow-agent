@@ -846,7 +846,7 @@ def test_thinking_replace_ends_with_the_turn_the_view_and_the_page(tmp_path: Pat
     header = _THINKING_HEADER
 
     async def scenario() -> None:
-        async with app.run_test(size=(40, 24)) as pilot:
+        async with app.run_test(size=(40, 30)) as pilot:
             await pilot.pause()
             app._writer.visual_thinking = True
             page = app.query_one("#turn-tail")

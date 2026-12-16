@@ -1289,6 +1289,86 @@ def test_inline_ctrl_o_opens_the_rows_a_turn_left_on_the_page(tmp_path: Path) ->
         endpoints.stop()
 
 
+class _LongAnswerTurnEndpoints(ScriptedTurnEndpoints):
+    """Turn 1 runs thinking + Write, then emits a long final answer past the viewport."""
+
+    def chat_stream_chunks(self, body: dict) -> list[str]:
+        if len(self.chat_requests) == 2:
+            body_text = "\n\n".join(
+                f"Long final answer paragraph {i} pushing activity off page."
+                for i in range(32)
+            )
+            return [
+                _sse_delta({"content": body_text + "\n"}),
+                _sse_delta({}, finish_reason="stop"),
+                "data: [DONE]\n\n",
+            ]
+        return super().chat_stream_chunks(body)
+
+
+def test_inline_ctrl_o_expands_after_long_answer_and_in_resumed_session(tmp_path: Path) -> None:
+    """ctrl+o opens and collapses details both after a long answer and after --continue."""
+    endpoints = _LongAnswerTurnEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    env = _chat_env(config_dir, endpoints)
+
+    cli = PtyCli(["agent", "chat"], env=env, cwd=workspace)
+    try:
+        cli.wait_for("/workspace")
+        _submit(cli, _TURN_MESSAGE)
+        files_at = _wait_plain(cli, "files: answer.md").find("files: answer.md")
+        _wait_plain_after(cli, _IDLE_FRAME_RE, files_at)
+
+        # ActivityGroup was evicted by the long final answer; ctrl+o still opens it.
+        settled = len(_plain(cli))
+        _press(cli, _CTRL_O)
+        _wait_plain_after(cli, "Transcript details", settled)
+        _wait_plain_after(cli, "thinking line one.", settled)
+        _wait_plain_after(cli, "thinking line two.", settled)
+        _wait_plain_after(cli, "✓ Write answer.md · created +1", settled)
+        _wait_plain_after(cli, "1 + created by the inline e2e turn", settled)
+        _assert_no_screen_takeover(cli.raw_output())
+
+        # Pressing ctrl+o again collapses cleanly back to the chat composer.
+        settled = len(_plain(cli))
+        _press(cli, _CTRL_O)
+        _wait_plain_after(cli, _IDLE_FRAME_RE, settled)
+
+        _submit(cli, "/exit")
+        assert cli.wait_exit(timeout=10) == 0
+        _assert_clean_exit_tail(cli.raw_output())
+    finally:
+        cli.close()
+
+    # Reopen the saved session via --continue; ctrl+o expands persisted thinking and tool diff.
+    resumed = PtyCli(["agent", "chat", "--continue"], env=env, cwd=workspace)
+    try:
+        _wait_plain(resumed, "files: answer.md")
+        _wait_plain_after(resumed, _IDLE_FRAME_RE, _plain(resumed).find("files: answer.md"))
+
+        settled = len(_plain(resumed))
+        _press(resumed, _CTRL_O)
+        _wait_plain_after(resumed, "Transcript details", settled)
+        _wait_plain_after(resumed, "thinking line one.", settled)
+        _wait_plain_after(resumed, "thinking line two.", settled)
+        _wait_plain_after(resumed, "✓ Write answer.md · created +1", settled)
+        _wait_plain_after(resumed, "1 + created by the inline e2e turn", settled)
+        _assert_no_screen_takeover(resumed.raw_output())
+
+        settled = len(_plain(resumed))
+        _press(resumed, _CTRL_O)
+        _wait_plain_after(resumed, _IDLE_FRAME_RE, settled)
+
+        _submit(resumed, "/exit")
+        assert resumed.wait_exit(timeout=10) == 0
+        _assert_clean_exit_tail(resumed.raw_output())
+    finally:
+        resumed.close()
+        endpoints.stop()
+
+
 @dataclass
 class _VtRow:
     cells: list[str]
