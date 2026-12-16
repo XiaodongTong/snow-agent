@@ -14,6 +14,7 @@
 - **委派给内置 Snow** 使用 `--agent snow`。执行端的 `agent models --json` 和 `delegate models --agent snow --json` 共用已配置的模型 ID 与思考档位。Worker 通过 `agent run --task-stdin --json` 启动独立会话，省略选模时沿用执行端上次通过 `/model` 保存的选择，后续轮次按任务会话 ID 续接。
 - **会话内 Subagent**由内置 Agent 在同一工作区启动独立子会话，角色从配置目录的 `subagent/<角色 ID>/config.yaml` 读取。仅根会话注册和执行 `Subagent`，子会话无法再次派生子会话；`explore` 使用 `Glob`/`Grep`/`Read`/`WebFetch`/`WebSearch`/`Bash`，`general`（`tools: "*"`）及自定义角色的工作范围不含 `Subagent`、`HistorySearch` 与 `HistoryRead`（存量配置中的 `Subagent`/`Skill`/`SkillCreate`/`Snow` 与 `explore` 超范围工具均按无效项忽略，保留未知工具名校验）。父会话处于 Plan 模式时只保留 `explore` 与工具全部只读的自定义角色（`general` 及含写或命令工具的角色返回 `subagent_role_not_allowed`），且子会话一律不含 `Bash` 与写工具。子会话继承主会话的 skill 范围并屏蔽内置 `snow`（发现、显式调用与普通 `Read` 含符号链接均受约束，独立项目级/全局同名 skill 照常可用），同时保留既有 `Bash` 执行语义。父、子各自拥有历史、工具和取消状态，每棵会话树最多同时运行 4 个子 Agent。后台子结果与 Bash 共用通知排序、回滚和续接机制。ctrl+c、退出或切换会话级联取消在途子 Agent，退出和切换等待清理。普通运行与 Goal Worker 都等待子结果，Reviewer 保持独立只读工具集。角色字段和调用见 [CLI 使用指南](docs/cli-usage.md#会话内子-agentsubagent)。
 - **AI Native 统一能力接口**：人类用户、外部 Agent 与内置 Agent 共用同一套能力定义与执行逻辑。任意外部 Agent 无需预置 Prompt，仅凭 CLI 逐级 `--help` 即可发现能力、查询状态、完成配置并根据结构化输出与错误提示自主处理；可选的 `skill` 命令可向已验证 Skill 目录的 Agent 写入薄的发现用 Skill，不安装也能完整使用。
+- **任务级评测基线**：`eval run|score|report` 用仓库 `eval/tasks/` 的固定四题对照成功率、误停率和成功运行的墙钟与 token。不改 `RequestMetrics`，不改会话库表。契约见 [docs/eval-baseline.md](docs/eval-baseline.md)。
 
 ### 整体架构
 
@@ -97,3 +98,4 @@ config / doctor Job Scheduler     Task Store / Worker
 - **测试分层与交互式链路回归**（单元 / 组件 / 真实链路三层分工、PTY e2e 的覆盖契约、设施与时序约束）：[docs/testing.md](docs/testing.md)
 - **模型推理状态的跨请求延续**（各协议如何表示与回放模型思考、Anthropic 签名 / OpenAI 加密推理项 / DeepSeek 明文回声的能力边界、来源指纹与回放规则）：[docs/agent-reasoning-state.md](docs/agent-reasoning-state.md)
 - **Agent 重复执行的成因与防御**（无状态/随机采样/注意力预算三条性质、七类重复故障、六层防御框架与本仓库落地地图）：[docs/agent-repeat-work-guardrails.md](docs/agent-repeat-work-guardrails.md)
+- **任务级评测基线**（固定任务集、运行记录账本、人工评分与跨版本对照）：[docs/eval-baseline.md](docs/eval-baseline.md)

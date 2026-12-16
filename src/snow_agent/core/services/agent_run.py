@@ -87,6 +87,7 @@ async def _consume_one_turn(
     initial_notifications: tuple[Any, ...] = (),
     stream: Any = None,
     report_recovery: Callable[[str], None] | None = None,
+    timing: TaskTiming | None = None,
 ) -> dict[str, Any]:
     """Run one turn and reduce its events to the final reply and changed files.
 
@@ -103,6 +104,8 @@ async def _consume_one_turn(
         TurnFailed,
         TurnFinished,
     )
+    from ..agent_task_ledger import TaskTiming
+    from ..agent_usage import attach_requested_usage
 
     outcome: dict[str, Any] | SnowError | None = None
     if stream is None:
@@ -111,6 +114,8 @@ async def _consume_one_turn(
             if initial_notifications else session.run_turn(task_text, api_key)
         )
     async for event in stream:
+        if timing is not None:
+            timing.observe(event)
         if isinstance(event, TextDelta):
             continue
         if isinstance(event, CompactionProgress) and report_recovery is not None:
@@ -150,13 +155,20 @@ async def _consume_one_turn(
             next_steps=("Retry the task; if it persists, switch models.",),
         )
     if isinstance(outcome, SnowError):
-        snapshot = getattr(session, "usage_snapshot", None)
-        if snapshot is not None and snapshot.summary_requests:
-            from ..agent_usage import usage_to_dict
-
-            outcome.details["usage"] = usage_to_dict(snapshot)
+        attach_requested_usage(outcome.details, getattr(session, "usage_snapshot", None))
         raise outcome
     return outcome
+
+
+def _attach_run_facts(err: SnowError, session: Any, timing: Any) -> None:
+    """Usage and in-process spans leave with the process, including on cancel."""
+    from ..agent_task_ledger import task_timing_payload
+    from ..agent_usage import attach_requested_usage
+
+    attach_requested_usage(err.details, getattr(session, "usage_snapshot", None))
+    err.details["task_timing"] = task_timing_payload(
+        timing, getattr(session, "conversation_history", None)
+    )
 
 
 def _merge_file_entries(
@@ -232,8 +244,10 @@ def agent_run_task(
                 next_steps=("Point the agent at an existing workspace directory.",),
             )
         from ..agent_prompt import DEFAULT_SYSTEM_PROMPT
+        from ..agent_task_ledger import TaskTiming, task_timing_payload
 
         tools = AgentTools(root, model_config_path=config.config_path)
+        timing = TaskTiming()
         session = _call_session_factory(
             _build_session,
             entry,
@@ -274,7 +288,8 @@ def agent_run_task(
             )
             try:
                 return await _consume_one_turn(
-                    current, prompt, key, stream=stream, report_recovery=report_recovery
+                    current, prompt, key, stream=stream, report_recovery=report_recovery,
+                    timing=timing,
                 )
             except SnowError as err:
                 if err.code == "turn_stalled":
@@ -298,15 +313,21 @@ def agent_run_task(
                     commit_turn=_commit,
                     on_files=lambda incoming: _merge_file_entries(all_files, incoming),
                     all_files_fn=lambda: list(all_files),
+                    on_background_wait=timing.await_background,
                 )
             )
+        except SnowError as err:
+            _attach_run_facts(err, session, timing)
+            raise
         except KeyboardInterrupt:
-            raise SnowError(
+            cancelled = SnowError(
                 "turn_cancelled",
                 "The agent turn was cancelled before the model answered.",
                 next_steps=("Run the task again, or submit a smaller one.",),
                 details={"files": list(all_files)},
-            ) from None
+            )
+            _attach_run_facts(cancelled, session, timing)
+            raise cancelled from None
     finally:
         if tools is not None:
             tools.close()
@@ -321,6 +342,9 @@ def agent_run_task(
 
     snapshot = turn.get("usage")
     result["usage"] = usage_to_dict(snapshot) if snapshot is not None else empty_usage_dict()
+    result["task_timing"] = task_timing_payload(
+        timing, getattr(session, "conversation_history", None)
+    )
     if opened.model_fallback_from:
         result["model_fallback_from"] = opened.model_fallback_from
     return result

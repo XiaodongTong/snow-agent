@@ -429,9 +429,9 @@ def test_agent_run_turn_failed_envelope_carries_files(
     assert code == 1
     assert payload["ok"] is False
     assert payload["error"]["code"] == "model_auth_failed"
-    assert payload["error"]["details"] == {
-        "files": [{"path": "summary.md", "change": "created"}]
-    }
+    details = payload["error"]["details"]
+    assert details["files"] == [{"path": "summary.md", "change": "created"}]
+    assert details["task_timing"]["recovery_wait_ms"] == 0
     assert any("key file" in step for step in payload["error"]["next_steps"])
 
 
@@ -455,9 +455,9 @@ def test_agent_run_turn_cancelled_envelope(
     )
     assert code == 1
     assert payload["error"]["code"] == "turn_cancelled"
-    assert payload["error"]["details"] == {
-        "files": [{"path": "draft.md", "change": "created"}]
-    }
+    details = payload["error"]["details"]
+    assert details["files"] == [{"path": "draft.md", "change": "created"}]
+    assert details["task_timing"]["background_wait_ms"] == 0
 
 
 def test_agent_run_reads_symlinked_key_files(

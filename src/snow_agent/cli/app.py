@@ -27,6 +27,7 @@ from . import (
     command,
     daemon,
     delegate,
+    eval as eval_commands,
     general,
     host,
     job,
@@ -51,6 +52,7 @@ _FAMILIES = (
     agent_rules,
     agent_search,
     agent_sessions,
+    eval_commands,
     job,
     ops,
 )
