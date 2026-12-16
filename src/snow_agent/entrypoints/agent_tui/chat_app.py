@@ -29,6 +29,7 @@ from .background_ui import post_orphaned_bg_note, refresh_bg_strip, run_bg_comma
 from .command_output import format_queue_preview, format_usage_detail
 from .commands import CHAT_COMMANDS
 from .connect_flow import ConnectFlow
+from .detail_view import TranscriptDetailScreen
 from .exit_keys import _EXIT_CONFIRM_TEXT, _EXIT_WINDOW_SECONDS
 from .goal_commands import goal_info_line, goal_steering_lines, run_goal_command
 from .inline_resize import InlineResizeCoordinator, sync_app_cursor
@@ -306,6 +307,7 @@ class AgentTuiApp(App[None]):
         )
         self._plan = PlanModeHost(self)
         self._writer.on_card = self._plan.before_card
+        self._detail_screen: TranscriptDetailScreen | None = None
         self._exit_window_open = False
         self._exit_prompt_text = _EXIT_CONFIRM_TEXT
         self._exit_timer: Any = None
@@ -939,10 +941,40 @@ class AgentTuiApp(App[None]):
         self._update_status_model()
 
     def toggle_tool_detail(self) -> None:
-        """ctrl+o: tool detail for the page and what follows; the status row reports it."""
-        self._writer.tool_detail = not self._writer.tool_detail
-        self._turn_tail.apply_detail()
-        self._update_status_model()
+        """ctrl+o: toggle expanded thinking & tool details anywhere in the session."""
+        if len(self.screen_stack) > 1:
+            if self._detail_screen is not None and self.screen is self._detail_screen:
+                self.close_detail_view()
+            return
+        if self._writer.tool_detail:
+            self._writer.tool_detail = False
+            self._turn_tail.apply_detail()
+            self._update_status_model()
+            return
+        if self._turn_tail.can_toggle_inline():
+            self._writer.tool_detail = True
+            self._turn_tail.apply_detail()
+            self._update_status_model()
+            return
+        screen = TranscriptDetailScreen(
+            self._turn_tail,
+            self.cancel_exit_window,
+            is_running=lambda: self.turn_running,
+        )
+        self._detail_screen = screen
+        self.push_screen(screen, self._detail_closed)
+
+    def close_detail_view(self) -> None:
+        """Dismiss the detail viewer if open (e.g. before a Plan card or session switch)."""
+        screen = self._detail_screen
+        if screen is not None:
+            self._detail_screen = None
+            if self.screen is screen:
+                screen.dismiss(None)
+
+    def _detail_closed(self, _result: Any) -> None:
+        self._detail_screen = None
+        self._input.focus()
 
     def toggle_mode(self) -> None:
         """shift+tab: Auto <-> Plan on the idle boundary (see PlanModeHost)."""
