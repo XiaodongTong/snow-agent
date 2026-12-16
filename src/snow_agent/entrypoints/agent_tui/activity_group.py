@@ -49,6 +49,7 @@ from .tool_detail import (
     resolve_diff,
 )
 from .tool_render import (
+    TOOL_RUNNING_MARK,
     format_duration,
     has_negative_outcome,
     is_tool_interrupted,
@@ -170,6 +171,15 @@ class ToolActivityItem:
     display: dict[str, Any] | None = None
     duration_ms: int | None = None
     cancelled: bool = False
+
+    def rows(self, *, expanded: bool, frame: str | None) -> list[Text]:
+        rows = self.expanded_rows if expanded else self.compact_rows
+        if self.finished or not frame or not rows or not rows[0].plain.startswith(TOOL_RUNNING_MARK):
+            return rows
+        # Keep the cached ANSI styles and never replace markers in arguments or output.
+        head = rows[0].copy()
+        head.plain = frame + head.plain[1:]
+        return [head, *rows[1:]]
 
 
 @dataclass
@@ -473,17 +483,16 @@ class ActivityGroup:
                     rows.extend(item.rich_lines(width))
             return rows
 
+        frame = self._spinner_frame() if for_page and not self.settled and self._in_flight_count() else None
+        header = self._render_header(width, frame=frame, for_page=for_page and not self.expanded)
         if self.expanded:
-            header = self._render_header(width, running=not self.settled, for_page=False)
-            return [header, *self._render_expanded_body(width)]
+            return [header, *self._render_expanded_body(width, frame)]
         if not self.settled:
-            header = self._render_header(width, running=True, for_page=for_page)
-            return [header, *self._render_live_window(width)]
-        header = self._render_header(width, running=False, for_page=for_page)
+            return [header, *self._render_live_window(width, frame)]
         anchor = self._render_highlight_anchor(width)
         return [header, anchor] if anchor is not None else [header]
 
-    def _render_header(self, width: int, *, running: bool, for_page: bool) -> Text:
+    def _render_header(self, width: int, *, frame: str | None, for_page: bool) -> Text:
         limit = max(1, width - 1) if for_page else max(1, width)
         tools = self._tools()
         steps_label = plural(len(tools), "step")
@@ -491,11 +500,10 @@ class ActivityGroup:
         icon_style = self._rail_style()
         detail_style = self._style("detail")
 
-        if running:
-            frame = self._spinner_frame() if self._in_flight_count() > 0 else "●"
+        if not self.settled:
             parts: list[tuple[str, Style | None]] = [
                 ("▾ ", icon_style),
-                (f"{frame} ", self._style("tool_running")),
+                (f"{frame or '●'} ", self._style("tool_running")),
                 ("Running", self._bold_tool_style()),
                 (f" · {steps_label}", detail_style),
             ]
@@ -526,7 +534,7 @@ class ActivityGroup:
             out.append(_CTRL_O_HINT, style=self._dim_detail_style() or "")
         return out
 
-    def _render_live_window(self, width: int) -> list[Text]:
+    def _render_live_window(self, width: int, frame: str | None) -> list[Text]:
         tools = self._tools()
         if not tools:
             return []
@@ -557,7 +565,7 @@ class ActivityGroup:
             rows.append(line)
 
         for item in visible:
-            for row in item.compact_rows:
+            for row in item.rows(expanded=False, frame=frame):
                 for wrapped in wrap_styled_cells(row, inner_width):
                     prefixed = Text()
                     prefixed.append(_RAIL, style=rail_style or "")
@@ -565,7 +573,7 @@ class ActivityGroup:
                     rows.append(prefixed)
         return rows
 
-    def _render_expanded_body(self, width: int) -> list[Text]:
+    def _render_expanded_body(self, width: int, frame: str | None) -> list[Text]:
         rail_width = cell_len(_RAIL)
         inner_width = max(1, width - rail_width)
         rail_style = self._rail_style()
@@ -604,7 +612,7 @@ class ActivityGroup:
                         row.append(text_line, style=thinking_style or "")
                     rows.append(row)
             else:
-                for row in item.expanded_rows:
+                for row in item.rows(expanded=True, frame=frame):
                     for wrapped in wrap_styled_cells(row, inner_width):
                         prefixed = Text()
                         prefixed.append(_RAIL, style=rail_style or "")

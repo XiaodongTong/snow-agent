@@ -43,6 +43,9 @@ from .tool_detail import (
 #: Minimum wall-clock duration (ms) before a normal tool row prints its timing.
 DURATION_DISPLAY_MIN_MS = 100
 
+# The live activity group replaces this single cell on each animation frame.
+TOOL_RUNNING_MARK = "◌"
+
 
 def format_duration(duration_ms: int | None, *, always: bool = False) -> str | None:
     """Compact human duration (``240ms``, ``1.2s``, ``1m 5s``, ``2h 3m``) or ``None``."""
@@ -380,12 +383,12 @@ def render_tool_running(
 ) -> tuple[list[RenderedRow], list[RenderedRow]]:
     """Render an in-progress tool call in compact and expanded shapes."""
     name = str(entry.get("name", ""))
-    fixed = cell_len(f"◌ {name}  …")
+    fixed = cell_len(f"{TOOL_RUNNING_MARK} {name}  …")
     target = _tool_target(
         name, entry.get("arguments"), None, max_cells=_target_budget(width, fixed)
     )
     parts: list[tuple[str, str | Style | None]] = [
-        ("◌ ", "tool_running"),
+        (f"{TOOL_RUNNING_MARK} ", "tool_running"),
         (name, _name_style(style_for) or "tool"),
     ]
     if target:

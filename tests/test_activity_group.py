@@ -29,6 +29,7 @@ from snow_agent.core.agent_inbox import InboxItem
 from snow_agent.core.agent_tools import FileChange
 from snow_agent.entrypoints.agent_tui.activity_group import ActivityGroup
 from snow_agent.entrypoints.agent_tui.palette import default_transcript_palette
+from snow_agent.entrypoints.agent_tui.status import SPINNER_FRAMES
 
 
 class _FakeClock:
@@ -74,7 +75,9 @@ def test_activity_group_live_window_caps_rows_and_settles_to_summary() -> None:
     assert live_lines[1] == "  │ … 2 earlier (2 search)"
     assert live_lines[2] == "  │ ✓ Read file2.py · ok"
     assert live_lines[3] == "  │ ✓ Read file3.py · ok"
-    assert live_lines[4] == "  │ ◌ Read file4.py …"
+    frame = live_lines[0].split()[1]
+    assert frame in SPINNER_FRAMES
+    assert live_lines[4] == f"  │ {frame} Read file4.py …"
     assert len(live_lines) == 5
     assert group.needs_clock() is True
 
@@ -96,6 +99,29 @@ def test_activity_group_live_window_caps_rows_and_settles_to_summary() -> None:
     plain_committed = _SGR_RE.sub("", committed)
     assert "(ctrl+o)" not in plain_committed
     assert "5 steps · 2 search · 3 read · 1.3s" in plain_committed
+
+
+def test_running_rows_animate_together_and_preserve_styled_text() -> None:
+    clock = _FakeClock()
+    group = ActivityGroup(clock=clock)
+    for name in ("Read", "Glob"):
+        head = f"\x1b[36m◌ \x1b[0m{name} ◌.py …\n"
+        group.start_tool(name, head, head + "  ╰─ running…\n", {"name": name})
+
+    first = group.lines(80)
+    assert first[1:] == ["  │ ⠋ Read ◌.py …", "  │ ⠋ Glob ◌.py …"]
+    group.set_expanded(True, 80)
+    clock.now += 0.15
+    expanded = group.rich_lines(80)
+    assert [line.plain for line in expanded[1:]] == [
+        "  │ ⠙ Read ◌.py …", "  │   ╰─ running…",
+        "  │ ⠙ Glob ◌.py …", "  │   ╰─ running…",
+    ]
+    assert any(span.start <= 4 < span.end and span.style.color for span in expanded[1].spans)
+    assert "◌ Read ◌.py …" in group.commit(80)
+    group.finish_tool("Glob", "✓ Glob ok", "✓ Glob ok", {"name": "Glob"})
+    clock.now += 0.15
+    assert group.lines(80)[1:] == ["  │ ⠹ Read ◌.py …", "  │   ╰─ running…", "  │ ✓ Glob ok"]
 
 
 def test_activity_group_highlight_anchor_aggregates_edits_and_surfaces_warnings() -> None:
