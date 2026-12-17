@@ -66,6 +66,7 @@ _ANSI_BYTES_RE = re.compile(
 
 _CTRL_C = "\x03"
 _CTRL_O = "\x0f"
+_SESSION_REDRAW = b"\x1b[2J\x1b[3J\x1b[H"
 _CTRL_T = "\x14"
 _ESC = "\x1b"
 
@@ -1267,6 +1268,7 @@ def test_inline_ctrl_o_opens_the_rows_a_turn_left_on_the_page(tmp_path: Path) ->
         assert "▾ thinking" not in _plain(cli)  # never rendered opened
 
         settled = len(_plain(cli))
+        mark = len(cli.raw_output())
         _press(cli, _CTRL_O)
         deadline = time.monotonic() + 15.0
         while True:
@@ -1276,16 +1278,101 @@ def test_inline_ctrl_o_opens_the_rows_a_turn_left_on_the_page(tmp_path: Path) ->
                 break
             time.sleep(0.1)
         assert _TOOL_DETAIL_BADGE in later
+        assert cli.raw_output()[mark:].count(_SESSION_REDRAW) == 1
 
         settled = len(_plain(cli))
+        mark = len(cli.raw_output())
         _press(cli, _CTRL_O)
         _wait_plain_after(cli, "/workspace", settled)  # the context row rendered again
         later = _plain(cli)[settled:]
         assert "▾ thinking" not in later and "│ 1 + created by the inline e2e turn" not in later
         assert _TOOL_DETAIL_BADGE not in later
-        _assert_no_screen_takeover(cli.raw_output())
+        assert cli.raw_output()[mark:].count(_SESSION_REDRAW) == 1
+        _assert_no_screen_takeover(cli.raw_output().replace(_SESSION_REDRAW, b""))
     finally:
         cli.close()
+        endpoints.stop()
+
+
+class _BashTurnEndpoints(LocalEndpoints):
+    """The second real Bash call waits for the test to release it."""
+
+    def chat_stream_chunks(self, body: dict) -> list[str]:
+        step = len(self.chat_requests)
+        if step > 2:
+            return [
+                _sse_delta({"reasoning_content": "review the results"}),
+                _sse_delta({"content": "Both checks finished."}),
+                _sse_delta({}, finish_reason="stop"),
+                "data: [DONE]\n\n",
+            ]
+        thought = "start second check" if step == 2 else "".join(
+            f"first trace {i:02}\n" for i in range(25)
+        )
+        command = "printf FIRST" if step == 1 else (
+            "while [ ! -f go ]; do sleep 0.1; done; printf SECOND"
+        )
+        call = {
+            "index": 0, "id": f"bash{step}", "type": "function",
+            "function": {"name": "Bash", "arguments": json.dumps({"command": command})},
+        }
+        return [
+            _sse_delta({"reasoning_content": thought}),
+            _sse_delta({"tool_calls": [call]}),
+            _sse_delta({}, finish_reason="tool_calls"),
+            "data: [DONE]\n\n",
+        ]
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not on PATH")
+def test_tmux_ctrl_o_keeps_running_bash_in_order_across_overflow(tmp_path: Path) -> None:
+    endpoints = _BashTurnEndpoints()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    config = tmp_path / "config"
+    _chat_env(config, endpoints)
+    launch = shlex.join([
+        "env", "-u", "http_proxy", "-u", "https_proxy", "-u", "all_proxy",
+        f"SNOW_AGENT_CONFIG_DIR={config}", "NO_PROXY=127.0.0.1,localhost",
+        sys.executable, "-m", "snow_agent", "agent", "chat", "--cwd", str(workspace),
+    ])
+
+    def check_order(pane: str, *extra: str) -> None:
+        markers = (
+            "❯ test order", "first trace 00", "first trace 24", "✓ Bash printf FIRST",
+            "│  FIRST", "start second check", "Bash while", *extra,
+        )
+        assert all(pane.count(marker) == 1 for marker in markers), pane
+        positions = [pane.index(marker) for marker in markers]
+        assert positions == sorted(positions), pane
+
+    try:
+        _tmux("new-session", "-d", "-x", "100", "-y", "17", "-s", "inline", launch)
+        _tmux_wait_pane("Message Snow")
+        _tmux_submit("test order")
+        _tmux_wait_pane("Bash while")
+        for press in range(3):
+            _tmux_key("C-o", pause=0)
+            if press == 1:
+                compact = _tmux_wait_pane(
+                    "Bash while", history=500, ready=lambda text: "tool-detail" not in text
+                )
+                assert "first trace" not in compact and "stdout:" not in compact
+            else:
+                check_order(_tmux_wait_pane("running…", history=500), "running…")
+        (workspace / "go").touch()
+        pane = _tmux_wait_pane("Both checks finished.", history=500)
+        check_order(pane, "│  SECOND", "review the results", "Both checks finished.")
+        assert "running…" not in pane and "Running ·" not in pane
+        _tmux_key("C-o", pause=0)
+        compact = _tmux_wait_pane("▸ 2 steps · 2 bash", history=500)
+        assert "first trace" not in compact and "stdout:" not in compact
+        assert compact.count("Both checks finished.") == 1
+        assert compact.index("printf FIRST") < compact.index("while [")
+        _tmux_submit("/exit")
+    finally:
+        (workspace / "go").touch()
+        _tmux("kill-server", check=False)
         endpoints.stop()
 
 
@@ -1345,7 +1432,7 @@ def test_inline_ctrl_o_expands_after_long_answer_and_in_resumed_session(tmp_path
         _wait_plain_after(cli, _OPENED_ROW_RE, settled)
         _wait_plain_after(cli, _OPENED_TOOL_RE, settled)
         _wait_plain_after(cli, _TOOL_DETAIL_BADGE, settled)
-        assert b"\x1b[2J\x1b[3J\x1b[H" in cli.raw_output()[raw_mark:]
+        assert _SESSION_REDRAW in cli.raw_output()[raw_mark:]
         _assert_no_alt_screen_or_mouse(cli.raw_output())
 
         # Pressing ctrl+o again redraws the whole session collapsed back cleanly.
@@ -1357,7 +1444,7 @@ def test_inline_ctrl_o_expands_after_long_answer_and_in_resumed_session(tmp_path
         later = _plain(cli)[settled:]
         assert "▾ thinking" not in later and "1 + created by the inline e2e turn" not in later
         assert _TOOL_DETAIL_BADGE not in later
-        assert b"\x1b[2J\x1b[3J\x1b[H" in cli.raw_output()[raw_mark:]
+        assert _SESSION_REDRAW in cli.raw_output()[raw_mark:]
         _assert_no_alt_screen_or_mouse(cli.raw_output())
 
         _submit(cli, "/exit")
@@ -1380,7 +1467,7 @@ def test_inline_ctrl_o_expands_after_long_answer_and_in_resumed_session(tmp_path
         _wait_plain_after(resumed, _OPENED_ROW_RE, settled)
         _wait_plain_after(resumed, _OPENED_TOOL_RE, settled)
         _wait_plain_after(resumed, _TOOL_DETAIL_BADGE, settled)
-        assert b"\x1b[2J\x1b[3J\x1b[H" in resumed.raw_output()[raw_mark:]
+        assert _SESSION_REDRAW in resumed.raw_output()[raw_mark:]
         _assert_no_alt_screen_or_mouse(resumed.raw_output())
 
         settled = len(_plain(resumed))
@@ -1391,7 +1478,7 @@ def test_inline_ctrl_o_expands_after_long_answer_and_in_resumed_session(tmp_path
         later = _plain(resumed)[settled:]
         assert "▾ thinking" not in later and "1 + created by the inline e2e turn" not in later
         assert _TOOL_DETAIL_BADGE not in later
-        assert b"\x1b[2J\x1b[3J\x1b[H" in resumed.raw_output()[raw_mark:]
+        assert _SESSION_REDRAW in resumed.raw_output()[raw_mark:]
         _assert_no_alt_screen_or_mouse(resumed.raw_output())
 
         _submit(resumed, "/exit")

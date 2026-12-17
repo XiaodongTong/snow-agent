@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import defaultdict, deque
 from collections.abc import Iterable
 from typing import Any
 
@@ -228,12 +229,12 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
 
     def _replay_history_turn(self, turn: ReplayTurn) -> None:
         """Render older and CLI-created turns from their full neutral messages."""
-        results = {
-            part.call_id: _tool_result(part)
-            for message in turn.messages
-            for part in message.parts
-            if isinstance(part, ToolResultPart)
-        }
+        # Call IDs can recur in a later model request within the same turn.
+        results: dict[str, deque[ToolResultPart]] = defaultdict(deque)
+        for message in turn.messages:
+            for part in message.parts:
+                if isinstance(part, ToolResultPart):
+                    results[part.call_id].append(part)
         started = False
         reply = ""
         for index, message in enumerate(turn.messages):
@@ -256,9 +257,10 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
                         self._show_event(ThinkingDelta(part.thinking))
                     elif isinstance(part, TextPart):
                         self._show_event(TextDelta(part.text))
-                for part in message.parts:
-                    if isinstance(part, ToolCallPart):
-                        self._replay_tool(part, results.get(part.call_id))
+                    elif isinstance(part, ToolCallPart):
+                        matches = results[part.call_id]
+                        result = _tool_result(matches.popleft()) if matches else None
+                        self._replay_tool(part, result)
         files = tuple(FileChange(item["path"], item["change"]) for item in turn.files)
         if turn.messages and turn.messages[-1].role == "tool":
             # A saved partial turn has paired tools but no final answer.

@@ -502,3 +502,85 @@ def test_build_history_blocks_reconstructs_resumed_turns_with_divider() -> None:
     assert "need to swap old with new" in rendered
     assert "1 - old" in rendered and "1 + new" in rendered
     assert "Swapped." in rendered
+
+
+def test_ctrl_o_keeps_streaming_thought_and_live_calls_together(tmp_path: Path) -> None:
+    first, second = make_entries(tmp_path)
+    app = make_app(tmp_path, {first.id: FakeTuiSession(first, [])}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(90, 15)) as pilot:
+            await pilot.pause()
+            writer = app._writer
+            writer.visual_thinking = True
+            writer.begin_turn("inspect")
+            await writer.show_event(ThinkingDelta("".join(f"step {i:02}\n" for i in range(24))))
+            await pilot.press("ctrl+o")
+            await writer.show_event(ThinkingDelta("continued thought\n"))
+            await pilot.pause()
+            text = _full_buffer_plain(app)
+            assert text.count("▾ thinking") == 1
+            assert text.index("step 00") < text.index("step 23") < text.index("continued thought")
+            await writer.show_event(ToolCallStarted("Read", "a", {"file_path": "first.txt"}))
+            await writer.show_event(ToolCallStarted("Read", "b", {"file_path": "second.txt"}))
+            for key, path in (("b", "second.txt"), ("a", "first.txt")):
+                result = {"ok": True, "data": {"path": path, "bytes": 10}}
+                await writer.show_event(ToolCallFinished("Read", key, True, result=result))
+            await writer.show_event(ThinkingDelta("finished reading"))
+            await writer.show_event(TurnFinished("Complete.", ()))
+            await pilot.pause()
+            for _ in range(2):
+                expanded = _full_buffer_plain(app)
+                markers = (
+                    "❯ inspect", "step 00", "continued thought", "✓ Read first.txt",
+                    "✓ Read second.txt", "finished reading", "Complete.",
+                )
+                assert all(expanded.count(item) == 1 for item in markers)
+                indices = [expanded.index(item) for item in markers]
+                assert indices == sorted(indices)
+                assert "Running" not in expanded and "running…" not in expanded
+                assert expanded.count("▾ thinking") == 2
+                await pilot.press("ctrl+o")
+                collapsed = _full_buffer_plain(app)
+                assert collapsed.count("▸ 2 steps · 2 read") == 1
+                assert "step 00" not in collapsed and "finished reading" not in collapsed
+                await pilot.press("ctrl+o")
+
+    asyncio.run(scenario())
+
+
+def test_replay_preserves_interleaved_parts_and_repeated_call_ids() -> None:
+    def call(command: str) -> ToolCallPart:
+        args = {"command": command}
+        return ToolCallPart("same", "Bash", args, json.dumps(args))
+
+    def result(output: str) -> NeutralMessage:
+        data = {"ok": True, "data": {"exit_code": 0, "stdout": output}}
+        return NeutralMessage("tool", (ToolResultPart("same", "Bash", json.dumps(data)),))
+
+    turn = ReplayTurn(
+        messages=(
+            neutral_user_message("inspect"),
+            NeutralMessage("assistant", (
+                ThinkingPart("before first"), call("command-one"),
+                ThinkingPart("after first"), TextPart("Interim reply."),
+            )),
+            result("output-one"),
+            NeutralMessage("assistant", (ThinkingPart("before second"), call("command-two"))),
+            result("output-two"),
+            NeutralMessage("assistant", (TextPart("Final reply."),)),
+        ),
+        files=(),
+        transcript=None,
+    )
+    blocks = build_history_blocks([turn], width=90)
+    for block in blocks:
+        block.set_expanded(True, 90)
+    rendered = "".join(block.commit(90) for block in blocks)
+    markers = (
+        "before first", "✓ Bash command-one", "output-one", "after first", "Interim reply.",
+        "before second", "✓ Bash command-two", "output-two", "Final reply.",
+    )
+    assert all(rendered.count(marker) == 1 for marker in markers)
+    indices = [rendered.index(marker) for marker in markers]
+    assert indices == sorted(indices)

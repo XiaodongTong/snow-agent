@@ -217,6 +217,8 @@ class ActivityGroup:
         self._tool_count = 0
         self._omitted_lines = 0
         self._omitted_lead = False
+        # Only the live page is sliced. History and saved turns own the full group.
+        self.page_start = 0
         self._last_width = 80
 
     # ---- state queries ------------------------------------------------------
@@ -234,13 +236,6 @@ class ActivityGroup:
         if self.has_tools:
             return True
         return any(isinstance(item, ThinkingRow) and item.expandable for item in self._items)
-
-    @property
-    def has_omitted(self) -> bool:
-        if self._omitted_lines > 0 or self._omitted_lead:
-            return True
-        single = self._single_thinking
-        return bool(single is not None and single.has_omitted)
 
     @property
     def thinking(self) -> bool:
@@ -369,6 +364,17 @@ class ActivityGroup:
                 item.set_expanded(expanded, width)
 
     def rich_lines(self, width: int) -> list[Text]:
+        return self._page_rows(width)[self.page_start :]
+
+    def release_prefix(self, count: int, width: int) -> str:
+        """Scroll off rendered rows without removing any thinking or tool items."""
+        rows = self.rich_lines(width)[:count]
+        self.page_start += len(rows)
+        # The compact sliding window is transient. Only expanded rows belong
+        # in scrollback while the group is still running.
+        return self._serialize(rows, width) if self.expanded else ""
+
+    def _page_rows(self, width: int) -> list[Text]:
         self._last_width = max(1, width)
         single = self._single_thinking
         if single is not None:
@@ -401,9 +407,11 @@ class ActivityGroup:
             rows = rows[self._omitted_lines :]
             if not rows:
                 return ""
+        return self._serialize([Text(""), *rows] if self.lead else rows, target)
+
+    def _serialize(self, rows: list[Text], target: int) -> str:
         if self._palette is None:
-            text = "".join(row.plain + "\n" for row in rows)
-            return ("\n" + text) if self.lead else text
+            return "".join(row.plain + "\n" for row in rows)
         console = Console(
             file=StringIO(),
             width=target,
@@ -411,30 +419,13 @@ class ActivityGroup:
             force_terminal=True,
             color_system="truecolor",
         )
-        if self.lead:
-            console.file.write("\n")
         for row in rows:
             console.print(row, end="\n", overflow="ignore", crop=False)
         return console.file.getvalue()
 
-    def expanded_rich_lines(self, width: int) -> list[Text]:
-        """Full expanded styled rows without mutating live-page state or omitting lines."""
-        target = max(1, width)
-        lead = self.lead or self._omitted_lead
-        single = self._single_thinking
-        if single is not None:
-            rows = single.expanded_rich_lines(target)
-            if not rows:
-                return []
-            has_lead = single.lead or single._omitted_lead
-            return [Text(""), *rows] if (lead and not has_lead) else rows
-        rows = self._render_group_rows(target, for_page=False, expanded=True)
-        if not rows:
-            return []
-        return [Text(""), *rows] if lead else rows
-
     def restore_full(self) -> None:
         """Restore any lines omitted during a resize reflow."""
+        self.page_start = 0
         if self._omitted_lead:
             self.lead = True
             self._omitted_lead = False
@@ -517,35 +508,28 @@ class ActivityGroup:
                 return summary_line(item.text, avail)
         return ""
 
-    def _render_group_rows(
-        self, width: int, *, for_page: bool, expanded: bool | None = None
-    ) -> list[Text]:
+    def _render_group_rows(self, width: int, *, for_page: bool) -> list[Text]:
         if not self._items:
             return []
-        show_expanded = self.expanded if expanded is None else expanded
         if not self.has_tools:
             # Multiple thinking segments without tools (rare fallback).
             rows: list[Text] = []
             for item in self._items:
                 if isinstance(item, ThinkingRow):
-                    if expanded is not None and show_expanded:
-                        rows.extend(item.expanded_rich_lines(width))
-                    else:
-                        item.lead = False
-                        item.reel.expanded = show_expanded
-                        rows.extend(item.rich_lines(width))
+                    item.lead = False
+                    item.reel.expanded = self.expanded
+                    rows.extend(item.rich_lines(width))
             return rows
 
         frame = (
             self._spinner_frame()
-            if (for_page or expanded is not None) and not self.settled and self._in_flight_count()
+            if for_page and not self.settled and self._in_flight_count()
             else None
         )
-        header = self._render_header(
-            width, frame=frame, for_page=for_page and not show_expanded, expanded=show_expanded
-        )
-        if show_expanded:
-            return [header, *self._render_expanded_body(width, frame)]
+        header = self._render_header(width, frame=frame, for_page=for_page)
+        if self.expanded:
+            body_width = max(1, width - 1) if for_page else width
+            return [header, *self._render_expanded_body(body_width, frame)]
         if not self.settled:
             return [header, *self._render_live_window(width, frame)]
         anchor = self._render_highlight_anchor(width)
@@ -557,9 +541,7 @@ class ActivityGroup:
         *,
         frame: str | None,
         for_page: bool,
-        expanded: bool | None = None,
     ) -> Text:
-        show_expanded = self.expanded if expanded is None else expanded
         limit = max(1, width - 1) if for_page else max(1, width)
         tools = self._tools()
         steps_label = plural(len(tools), "step")
@@ -577,7 +559,7 @@ class ActivityGroup:
             if dur_text:
                 parts.append((f" · {dur_text}", detail_style))
             out = self._clip_styled(parts, limit)
-            if not show_expanded:
+            if not self.expanded:
                 remaining = limit - out.cell_len - 2
                 if remaining >= 8:
                     preview = self._latest_thinking_preview(remaining)
@@ -586,7 +568,7 @@ class ActivityGroup:
                         out.append(preview, style=self._style("thinking") or "")
             return out
 
-        glyph = "▾ " if show_expanded else "▸ "
+        glyph = "▾ " if self.expanded else "▸ "
         cats = _category_summary(tools)
         parts = [
             (glyph, icon_style),
@@ -597,7 +579,7 @@ class ActivityGroup:
         if dur_text:
             parts.append((f" · {dur_text}", detail_style))
         out = self._clip_styled(parts, limit)
-        if for_page and not show_expanded and out.cell_len + cell_len(_CTRL_O_HINT) <= limit:
+        if for_page and not self.expanded and out.cell_len + cell_len(_CTRL_O_HINT) <= limit:
             out.append(_CTRL_O_HINT, style=self._dim_detail_style() or "")
         return out
 
@@ -697,15 +679,14 @@ class ActivityGroup:
             enumerate(highlights),
             key=lambda pair: (0 if pair[1].priority == 0 else 1, pair[0]),
         )
-        entries = [entry for _, entry in ordered]
         avail = max(1, width - cell_len(_ANCHOR))
         sep = " · "
         sep_cells = cell_len(sep)
 
-        chosen: list[_HighlightEntry] = []
+        chosen: list[tuple[int, _HighlightEntry]] = []
         used = 0
-        for idx, entry in enumerate(entries):
-            remaining = len(entries) - idx - 1
+        for idx, (position, entry) in enumerate(ordered):
+            remaining = len(ordered) - idx - 1
             more_reserve = cell_len(f"{sep}+{remaining} more") if remaining > 0 else 0
             entry_cells = cell_len(entry.plain)
             needed = (sep_cells if chosen else 0) + entry_cells
@@ -713,16 +694,17 @@ class ActivityGroup:
                 break
             if not chosen and entry_cells > avail:
                 clipped = clip_cells(entry.plain, avail)
-                chosen.append(_HighlightEntry(entry.priority, [(clipped, entry.spans[0][1])]))
-                used = cell_len(clipped)
+                shortened = _HighlightEntry(entry.priority, [(clipped, entry.spans[0][1])])
+                chosen.append((position, shortened))
                 break
-            chosen.append(entry)
+            chosen.append((position, entry))
             used += needed
 
-        omitted = len(entries) - len(chosen)
+        omitted = len(ordered) - len(chosen)
         line = Text()
         line.append(_ANCHOR, style=self._rail_style() or "")
-        for idx, entry in enumerate(chosen):
+        # Priority decides which entries fit, never the order of visible calls.
+        for idx, (_, entry) in enumerate(sorted(chosen)):
             if idx:
                 line.append(sep, style=self._style("detail") or "")
             for piece, key in entry.spans:

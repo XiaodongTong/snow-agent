@@ -274,7 +274,7 @@ class AgentTuiApp(App[None]):
         self._transcript_chunks: list[str] = []
         self._turn_tail = TurnTail(
             self.write_transcript_or_sink, self._page_budget, self._theme_style,
-            self._sync_cursor,
+            self._sync_cursor, redraw_session=self._redraw_session_for_detail,
         )
         self._writer = TranscriptWriter(
             self._turn_tail.emit,
@@ -942,13 +942,11 @@ class AgentTuiApp(App[None]):
         """ctrl+o: toggle expanded thinking & tool details across the entire session."""
         if len(self.screen_stack) > 1:
             return
-        target = not self._writer.tool_detail
-        self._writer.tool_detail = target
-        if self._turn_tail.can_toggle_inline(target):
-            self._turn_tail.apply_detail()
+        self._writer.tool_detail = not self._writer.tool_detail
+        if self._turn_tail.has_expandable_history():
+            self._redraw_session_for_detail()
+        else:
             self._update_status_model()
-            return
-        self._redraw_session_for_detail()
 
     def _redraw_session_for_detail(self) -> None:
         """Clear screen + scrollback and redraw the whole session in the new detail mode."""
