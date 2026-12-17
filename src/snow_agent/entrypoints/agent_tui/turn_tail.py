@@ -21,7 +21,8 @@ its rows.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from rich.text import Text
@@ -132,6 +133,15 @@ class _Text:
         shown = self._shapes[int(self.expanded)]
         return not shown.strip()
 
+    def restore_full(self) -> None:
+        """Restore any lines omitted during a resize reflow."""
+        if not self._omitted:
+            return
+        closed, opened = self._full_shapes
+        self._shapes = (closed, opened)
+        self._rich_rows = (_rich_rows(closed), self._full_opened_rows)
+        self._omitted = False
+
     def set_expanded(self, expanded: bool, width: int) -> None:
         del width
         self.expanded = expanded
@@ -177,10 +187,11 @@ class TurnTail(Static):
         self._writer: Any = None
         # Blocks still on the page, in order; the open activity group is one of them.
         self._blocks: list[Any] = []
-        # Complete session blocks in chronological order (resumed + live), retained
-        # after eviction/flush so ctrl+o can expand any collapsed step at any time.
+        # Complete session blocks in chronological order (banner, resumed turns,
+        # live turns), retained after eviction/flush so ctrl+o can re-render the
+        # full conversation expanded or collapsed directly in native scrollback.
         self._history: list[Any] = []
-        self._history_listeners: list[Callable[[], None]] = []
+        self._recording_history = True
         self._active_group: ActivityGroup | None = None
         self._open: ThinkingRow | None = None
         self._lines = 0
@@ -203,34 +214,30 @@ class TurnTail(Static):
         """All structured conversation blocks of the current session, in order."""
         return tuple(self._history)
 
-    def add_history_listener(self, callback: Callable[[], None]) -> None:
-        if callback not in self._history_listeners:
-            self._history_listeners.append(callback)
-
-    def remove_history_listener(self, callback: Callable[[], None]) -> None:
-        if callback in self._history_listeners:
-            self._history_listeners.remove(callback)
-
-    def _notify_history(self) -> None:
-        for callback in tuple(self._history_listeners):
-            callback()
+    @contextmanager
+    def pause_history_recording(self) -> Iterator[None]:
+        """Temporarily suppress raw chunk recording while structured blocks are appended."""
+        prev = self._recording_history
+        self._recording_history = False
+        try:
+            yield
+        finally:
+            self._recording_history = prev
 
     def clear_history(self) -> None:
         """Drop recorded session blocks when starting or switching sessions."""
         self._history.clear()
-        self._notify_history()
 
-    def load_history(self, blocks: Iterable[Any]) -> None:
-        """Replace recorded session history with reconstructed blocks from a resumed session."""
-        self._history = list(blocks)
-        self._notify_history()
+    def append_history(self, blocks: Iterable[Any]) -> None:
+        """Append reconstructed structured blocks (e.g. from a resumed session)."""
+        self._history.extend(blocks)
 
     def has_expandable_history(self) -> bool:
         """Whether the session contains any thinking or tool block that can be expanded."""
         return any(getattr(block, "expandable", False) for block in self._history)
 
-    def can_toggle_inline(self) -> bool:
-        """Whether ctrl+o can expand every session detail reversibly on the live page."""
+    def can_toggle_inline(self, target_expanded: bool) -> bool:
+        """Whether ctrl+o can switch every expandable block reversibly on the live page."""
         expandable_history = [
             block for block in self._history if getattr(block, "expandable", False)
         ]
@@ -244,6 +251,8 @@ class TurnTail(Static):
             for block in expandable_history
         ):
             return False
+        if not target_expanded:
+            return True
         first_exp = next(
             (i for i, block in enumerate(self._blocks) if getattr(block, "expandable", False)),
             None,
@@ -260,6 +269,68 @@ class TurnTail(Static):
             for block in self._blocks[first_exp:]
         )
         return needed <= budget
+
+    def redraw_for_detail(self) -> str:
+        """Re-render the full session history in the active detail mode.
+
+        Updates ``self._blocks`` to hold the newest tail blocks that fit within
+        the viewport budget and returns the committed scrollback text for every
+        earlier block.
+        """
+        detail = self._detail()
+        width = self._width()
+        self.restore_overflow()
+
+        changed_captures: set[TurnTranscript] = set()
+        for block in self._history:
+            if block in self._captured_rows and getattr(block, "expanded", False) != detail:
+                changed_captures.add(self._captured_rows[block][0])
+            restore = getattr(block, "restore_full", None)
+            if callable(restore):
+                restore()
+            block.set_expanded(detail, width)
+
+        try:
+            budget = int(self._budget())
+        except Exception:  # noqa: BLE001 - before the first layout pass
+            budget = 0
+
+        if self._holding() and budget > 0:
+            used = 0
+            split = len(self._history)
+            for index in range(len(self._history) - 1, -1, -1):
+                height = len(self._history[index].lines(width))
+                if used + height > budget:
+                    break
+                used += height
+                split = index
+            scrollback_blocks = self._history[:split]
+            page_blocks = self._history[split:]
+        else:
+            scrollback_blocks = list(self._history)
+            page_blocks = []
+
+        self._blocks = list(page_blocks)
+        if self._active_group is not None and self._active_group not in self._blocks:
+            self._active_group = None
+            self._open = None
+        elif (
+            self._open is not None
+            and self._active_group is None
+            and self._open not in self._blocks
+        ):
+            self._open = None
+
+        self._rebuild(width=width)
+        self._relayout()
+        self._sync_timer()
+        self._notify_change()
+
+        for capture in changed_captures:
+            if capture.save is not None:
+                capture.save(capture.render())
+
+        return "".join(block.commit(width) for block in scrollback_blocks)
 
     @property
     def active_capture(self) -> TurnTranscript | None:
@@ -300,8 +371,6 @@ class TurnTail(Static):
         group.settle()
         if redraw and not was_settled and self._holding():
             self._changed()
-        elif not was_settled:
-            self._notify_history()
 
     def settle_activity(self) -> None:
         """Close the active thinking/tool group at a turn boundary."""
@@ -312,6 +381,8 @@ class TurnTail(Static):
         if not self._holding():
             self._settle_activity(redraw=False)
             self._record(chunk)
+            if self._recording_history and chunk.strip():
+                self._history.append(_Text(chunk if chunk.endswith("\n") else chunk + "\n"))
             self._printer(chunk)
             return
         if chunk.strip():
@@ -332,7 +403,6 @@ class TurnTail(Static):
 
     def settle_steers(self) -> None:
         changed = False
-        history_changed = False
         for block in self._blocks:
             if isinstance(block, _Text) and block.waiting is not None:
                 block.waiting = None
@@ -340,11 +410,8 @@ class TurnTail(Static):
         for block in self._history:
             if isinstance(block, _Text) and block.waiting is not None:
                 block.waiting = None
-                history_changed = True
         if changed:
             self._changed()
-        elif history_changed:
-            self._notify_history()
 
     def handle_thinking(self, kind: str, text: str) -> bool:
         """Route one thinking notice to the segment it belongs to."""
@@ -439,7 +506,6 @@ class TurnTail(Static):
                     block.update(closed, opened)
                     block.expanded = self._detail()
                     block.call_id = None
-                    self._notify_history()
                     return
         row = _Text(closed, opened)
         row.expanded = self._detail()
@@ -582,7 +648,8 @@ class TurnTail(Static):
 
     def _keep(self, block: Any) -> None:
         self._blocks.append(block)
-        self._history.append(block)
+        if self._recording_history:
+            self._history.append(block)
         self._changed()
 
     def _changed(self) -> None:
@@ -591,7 +658,6 @@ class TurnTail(Static):
         self.trim()
         self._sync_timer()
         self._notify_change()
-        self._notify_history()
 
     def _notify_change(self) -> None:
         """One deferred host notification per shape change; none if unwanted."""
@@ -673,7 +739,6 @@ class TurnTail(Static):
         if group is not None:
             if group.tick():
                 self._rebuild()
-                self._notify_history()
             self._sync_timer()
             return
         if self._open is None:  # a tick already queued when the row left
@@ -681,7 +746,6 @@ class TurnTail(Static):
             return
         if self._open.reel.tick():
             self._rebuild()
-            self._notify_history()
         self._sync_timer()
 
     def _stop_timer(self) -> None:
@@ -706,7 +770,8 @@ class TurnTail(Static):
             if self._holding():
                 self._record(group)
                 self._blocks.append(group)
-                self._history.append(group)
+                if self._recording_history:
+                    self._history.append(group)
         return self._active_group
 
     def _ensure_open(self) -> ThinkingRow:
@@ -733,8 +798,6 @@ class TurnTail(Static):
                 self._blocks.remove(group)
                 self._settle(group, "")
                 self._changed()
-            else:
-                self._notify_history()
         elif self._holding():
             self._changed()
 

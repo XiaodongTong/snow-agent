@@ -433,6 +433,16 @@ class ActivityGroup:
             return []
         return [Text(""), *rows] if lead else rows
 
+    def restore_full(self) -> None:
+        """Restore any lines omitted during a resize reflow."""
+        if self._omitted_lead:
+            self.lead = True
+            self._omitted_lead = False
+        self._omitted_lines = 0
+        for item in self._items:
+            if isinstance(item, ThinkingRow):
+                item.restore_full()
+
     def omit_leading_lines(self, count: int) -> bool:
         if count <= 0:
             return not bool(self.lines(self._last_width))
