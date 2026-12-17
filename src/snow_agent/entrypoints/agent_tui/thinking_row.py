@@ -182,6 +182,16 @@ class ThinkingRow:
         self.reel.text = "\n".join(lines[count:])
         return not bool(self.reel.text.strip())
 
+    def restore_full(self) -> None:
+        """Restore any lines omitted during a resize reflow."""
+        if self._omitted_lines:
+            prefix = "\n".join(self._omitted_lines)
+            self.reel.text = f"{prefix}\n{self.reel.text}" if self.reel.text else prefix
+            self._omitted_lines.clear()
+        if self._omitted_lead:
+            self.lead = True
+            self._omitted_lead = False
+
     def set_expanded(self, expanded: bool, width: int) -> None:
         """Show the full text, or the one line: either way nothing is left to animate."""
         del width

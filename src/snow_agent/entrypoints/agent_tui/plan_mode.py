@@ -413,9 +413,6 @@ class PlanModeHost:
     def before_card(self, name: str, arguments: dict[str, Any]) -> None:
         """An interactive tool is starting: the card covers the live region, so
         print what belongs to the scrollback first and settle the page."""
-        close_detail = getattr(self._app, "close_detail_view", None)
-        if callable(close_detail):
-            close_detail()
         if name == PLAN_TOOL:
             self._app._writer.show_plan(str(arguments.get("plan") or ""))
         self._app._turn_tail.flush()

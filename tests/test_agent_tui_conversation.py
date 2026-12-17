@@ -222,17 +222,23 @@ def test_ctrl_o_opens_the_thinking_rows_on_the_page_and_the_ones_to_come(
             assert "\x1b[" in left_chunk
             assert "\n\n▾ thinking\n  │ alpha line\n" in _SGR_RE.sub("", left_chunk)
 
-            # ctrl+o again folds the rows; the ones after it arrive folded too
+            # ctrl+o again folds the entire session back (including the earlier
+            # long trace); the turn that follows arrives folded too
             await pilot.press("ctrl+o")
             await pilot.pause()
             await _submit(app, pilot, "last")
             assert page_blocks(app) == [
+                "\n❯ think",
+                "\n▸ thinking  beta line",
+                "\nDone.",
+                "\n❯ long trace",
+                "\n▸ thinking  reason 29",
                 "\nAfter.",
                 "\n❯ last",
                 "\n▸ thinking  gamma line",
                 "\nLast.",
             ]
-            assert app.query_one("#turn-tail").size.height == 8
+            assert app.query_one("#turn-tail").size.height == 18
 
             app._turn_tail.flush()  # what exit prints
             assert transcript_lines(app)[-4:] == [

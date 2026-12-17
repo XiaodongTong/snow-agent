@@ -336,7 +336,21 @@ class InlineResizeCoordinator:
         self._last_frame: FrameSnapshot | None = None
         self._last_rendered: tuple[str, Offset] | None = None
         self._pending_transcript: list[str] = []
+        self._pending_clear_screen = False
         self._task: asyncio.Task[None] | None = None
+
+    @property
+    def has_pending_redraw(self) -> bool:
+        return self._pending_clear_screen
+
+    def prepare_session_redraw(self, prefix: str) -> None:
+        """Queue a full screen + scrollback clear and session rewrite for the next paint."""
+        self._pending_clear_screen = True
+        self._pending_transcript = [prefix] if prefix else []
+        self._app._previous_cursor_position = Offset(0, 0)
+        self._app._previous_inline_height = None
+        self._last_frame = None
+        self._last_rendered = None
 
     def begin_pending(self) -> int:
         """Freeze intermediate inline repaints until the settled resize renders."""
@@ -549,7 +563,8 @@ class InlineResizeCoordinator:
         if self.settled_generation() is None:
             return
         lines = "".join(self._pending_transcript)
-        if not lines and (
+        clear_screen = self._pending_clear_screen
+        if not clear_screen and not lines and (
             self._last_rendered is not None
             and self._last_rendered == (rendered_body, cursor_position)
             and app._previous_cursor_position == cursor_position
@@ -557,8 +572,11 @@ class InlineResizeCoordinator:
             app.post_display_hook()
             return
         try:
+            clear_prefix = "\x1b[2J\x1b[3J\x1b[H" if clear_screen else ""
+            move_origin = "" if clear_screen else Control_move(-app._previous_cursor_position)
             terminal_sequence = (
-                Control_move(-app._previous_cursor_position)
+                clear_prefix
+                + move_origin
                 + (_transcript_sequence(lines) if lines else "")
                 + rendered_body
                 + Control_move(cursor_position)
@@ -581,6 +599,7 @@ class InlineResizeCoordinator:
         else:
             driver.write(terminal_sequence)
             self._pending_transcript.clear()
+            self._pending_clear_screen = False
         driver.flush()
         app.post_display_hook()
 

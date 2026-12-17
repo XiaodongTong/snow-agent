@@ -1306,8 +1306,25 @@ class _LongAnswerTurnEndpoints(ScriptedTurnEndpoints):
         return super().chat_stream_chunks(body)
 
 
+def _assert_no_alt_screen_or_mouse(raw: bytes) -> None:
+    """Even on full-session ctrl+o inline redraws, alternate screen and mouse stay off."""
+    for forbidden in (
+        b"\x1b[?1049h",
+        b"\x1b[?1049l",
+        b"\x1b[?1000h",
+        b"\x1b[?1006h",
+        b"\x1b[?1002h",
+        b"\x1b[?1003h",
+        b"\x1b[?1015h",
+        b"\x1b[>25u",
+    ):
+        assert forbidden not in raw, f"raw stream contains {forbidden!r}"
+    assert raw.count(b"\x1b[>1u") == 1
+
+
 def test_inline_ctrl_o_expands_after_long_answer_and_in_resumed_session(tmp_path: Path) -> None:
-    """ctrl+o opens and collapses details both after a long answer and after --continue."""
+    """ctrl+o redraws the full session expanded/collapsed in native scrollback
+    both after a long final answer and after --continue (Antigravity CLI style)."""
     endpoints = _LongAnswerTurnEndpoints()
     config_dir = tmp_path / "config"
     workspace = tmp_path / "workspace"
@@ -1321,49 +1338,67 @@ def test_inline_ctrl_o_expands_after_long_answer_and_in_resumed_session(tmp_path
         files_at = _wait_plain(cli, "files: answer.md").find("files: answer.md")
         _wait_plain_after(cli, _IDLE_FRAME_RE, files_at)
 
-        # ActivityGroup was evicted by the long final answer; ctrl+o still opens it.
+        # ActivityGroup was evicted by the long final answer; ctrl+o redraws full session expanded.
         settled = len(_plain(cli))
+        raw_mark = len(cli.raw_output())
         _press(cli, _CTRL_O)
-        _wait_plain_after(cli, "Transcript details", settled)
-        _wait_plain_after(cli, "thinking line one.", settled)
-        _wait_plain_after(cli, "thinking line two.", settled)
-        _wait_plain_after(cli, "✓ Write answer.md · created +1", settled)
-        _wait_plain_after(cli, "1 + created by the inline e2e turn", settled)
-        _assert_no_screen_takeover(cli.raw_output())
+        _wait_plain_after(cli, _OPENED_ROW_RE, settled)
+        _wait_plain_after(cli, _OPENED_TOOL_RE, settled)
+        _wait_plain_after(cli, _TOOL_DETAIL_BADGE, settled)
+        assert b"\x1b[2J\x1b[3J\x1b[H" in cli.raw_output()[raw_mark:]
+        _assert_no_alt_screen_or_mouse(cli.raw_output())
 
-        # Pressing ctrl+o again collapses cleanly back to the chat composer.
+        # Pressing ctrl+o again redraws the whole session collapsed back cleanly.
         settled = len(_plain(cli))
+        raw_mark = len(cli.raw_output())
         _press(cli, _CTRL_O)
+        _wait_plain_after(cli, "▸ 1 step · 1 edit", settled)
         _wait_plain_after(cli, _IDLE_FRAME_RE, settled)
+        later = _plain(cli)[settled:]
+        assert "▾ thinking" not in later and "1 + created by the inline e2e turn" not in later
+        assert _TOOL_DETAIL_BADGE not in later
+        assert b"\x1b[2J\x1b[3J\x1b[H" in cli.raw_output()[raw_mark:]
+        _assert_no_alt_screen_or_mouse(cli.raw_output())
 
         _submit(cli, "/exit")
         assert cli.wait_exit(timeout=10) == 0
-        _assert_clean_exit_tail(cli.raw_output())
+        tail = cli.raw_output()[-500:]
+        for seq in _EXIT_TAIL_SEQUENCES:
+            assert seq in tail
     finally:
         cli.close()
 
-    # Reopen the saved session via --continue; ctrl+o expands persisted thinking and tool diff.
+    # Reopen the saved session via --continue; ctrl+o expands & collapses persisted details inline.
     resumed = PtyCli(["agent", "chat", "--continue"], env=env, cwd=workspace)
     try:
         _wait_plain(resumed, "files: answer.md")
         _wait_plain_after(resumed, _IDLE_FRAME_RE, _plain(resumed).find("files: answer.md"))
 
         settled = len(_plain(resumed))
+        raw_mark = len(resumed.raw_output())
         _press(resumed, _CTRL_O)
-        _wait_plain_after(resumed, "Transcript details", settled)
-        _wait_plain_after(resumed, "thinking line one.", settled)
-        _wait_plain_after(resumed, "thinking line two.", settled)
-        _wait_plain_after(resumed, "✓ Write answer.md · created +1", settled)
-        _wait_plain_after(resumed, "1 + created by the inline e2e turn", settled)
-        _assert_no_screen_takeover(resumed.raw_output())
+        _wait_plain_after(resumed, _OPENED_ROW_RE, settled)
+        _wait_plain_after(resumed, _OPENED_TOOL_RE, settled)
+        _wait_plain_after(resumed, _TOOL_DETAIL_BADGE, settled)
+        assert b"\x1b[2J\x1b[3J\x1b[H" in resumed.raw_output()[raw_mark:]
+        _assert_no_alt_screen_or_mouse(resumed.raw_output())
 
         settled = len(_plain(resumed))
+        raw_mark = len(resumed.raw_output())
         _press(resumed, _CTRL_O)
+        _wait_plain_after(resumed, "▸ 1 step · 1 edit", settled)
         _wait_plain_after(resumed, _IDLE_FRAME_RE, settled)
+        later = _plain(resumed)[settled:]
+        assert "▾ thinking" not in later and "1 + created by the inline e2e turn" not in later
+        assert _TOOL_DETAIL_BADGE not in later
+        assert b"\x1b[2J\x1b[3J\x1b[H" in resumed.raw_output()[raw_mark:]
+        _assert_no_alt_screen_or_mouse(resumed.raw_output())
 
         _submit(resumed, "/exit")
         assert resumed.wait_exit(timeout=10) == 0
-        _assert_clean_exit_tail(resumed.raw_output())
+        tail = resumed.raw_output()[-500:]
+        for seq in _EXIT_TAIL_SEQUENCES:
+            assert seq in tail
     finally:
         resumed.close()
         endpoints.stop()

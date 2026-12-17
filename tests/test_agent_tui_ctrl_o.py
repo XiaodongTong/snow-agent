@@ -1,4 +1,4 @@
-"""Tests for always-accessible ctrl+o expanded thinking and tool details."""
+"""Tests for Antigravity-style full-session inline ctrl+o expand/collapse."""
 
 from __future__ import annotations
 
@@ -8,13 +8,13 @@ from pathlib import Path
 from typing import Any
 
 from _agent_tui_harness import (
+    _SGR_RE,
     FakeTuiSession,
     make_app,
     make_entries,
     transcript_lines,
     wait_until,
 )
-from textual.containers import VerticalScroll
 from textual.widgets import Static, TextArea
 
 from snow_agent.core.agent_events import (
@@ -26,7 +26,7 @@ from snow_agent.core.agent_events import (
 )
 from snow_agent.core.agent_models import ModelsConfig
 from snow_agent.core.agent_plan import PLAN, InteractionChannel
-from snow_agent.core.agent_session_store import SessionStore
+from snow_agent.core.agent_session_store import ReplayTurn, SessionStore
 from snow_agent.core.agent_sessions import open_or_resume_session
 from snow_agent.core.agent_tools import FileChange
 from snow_agent.core.model_messages import (
@@ -39,11 +39,7 @@ from snow_agent.core.model_messages import (
 )
 from snow_agent.entrypoints.agent_tui.activity_group import ActivityGroup
 from snow_agent.entrypoints.agent_tui.chat_app import AgentTuiApp
-from snow_agent.entrypoints.agent_tui.detail_view import (
-    TranscriptDetailScreen,
-    build_history_blocks,
-    render_detail_document,
-)
+from snow_agent.entrypoints.agent_tui.history_replay import build_history_blocks
 from snow_agent.entrypoints.agent_tui.thinking_row import ThinkingRow
 from snow_agent.entrypoints.agent_tui.turn_tail import _Text
 
@@ -61,18 +57,18 @@ def _page_blocks(app: AgentTuiApp) -> list[str]:
     return ["\n".join(block.lines(width)) for block in tail._blocks]
 
 
-def _detail_plain(app: AgentTuiApp) -> str:
-    assert isinstance(app.screen, TranscriptDetailScreen)
-    body = app.screen.query_one("#detail-body", Static)
-    content = body.content
-    return content.plain if hasattr(content, "plain") else str(content)
+def _full_buffer_plain(app: AgentTuiApp) -> str:
+    """Combined scrollback + live page text as rendered in the native terminal buffer."""
+    scrollback = _SGR_RE.sub("", app.transcript_text)
+    page = "\n".join(_page_blocks(app))
+    return f"{scrollback}\n{page}" if page else scrollback
 
 
-def test_ctrl_o_after_long_final_answer_opens_scrollable_details_and_collapses_cleanly(
+def test_ctrl_o_after_long_final_answer_redraws_inline_and_collapses_cleanly(
     tmp_path: Path,
 ) -> None:
-    """After a long answer evicts the ActivityGroup to scrollback, ctrl+o still
-    opens full thinking and tool details at any time and collapses right back."""
+    """After a long answer evicts ActivityGroup to scrollback, ctrl+o redraws the whole
+    conversation expanded in native scrollback (no modal!) and collapses back cleanly."""
     first, second = make_entries(tmp_path)
     long_answer = "\n\n".join(f"Paragraph {i}: detailed explanation line." for i in range(35)) + "\n"
     session = FakeTuiSession(
@@ -123,51 +119,61 @@ def test_ctrl_o_after_long_final_answer_opens_scrollable_details_and_collapses_c
             app._writer.visual_thinking = True
             await _submit(app, pilot, "fix auth ttl")
 
-            # The long answer evicted the ActivityGroup from the live page.
+            # Long answer pushed ActivityGroup out of the live page into scrollback.
             assert not any(isinstance(block, ActivityGroup) for block in app._turn_tail._blocks)
-            before_scrollback = list(app._transcript_chunks)
+            initial = _full_buffer_plain(app)
+            assert "▸ 3 steps · 1 read · 1 edit · 1 bash" in initial
+            assert "inspect auth module carefully" not in initial
 
-            # First ctrl+o opens TranscriptDetailScreen with full thinking & tool details.
+            # 1st ctrl+o: stays inline (no modal!), keeps input focus, expands full history.
             await pilot.press("ctrl+o")
             await pilot.pause()
-            assert isinstance(app.screen, TranscriptDetailScreen)
-            detail = _detail_plain(app)
-            assert "❯ fix auth ttl" in detail
-            assert "inspect auth module carefully" in detail
-            assert "check token expiry" in detail
-            assert "✓ Read auth.py · 42 B" in detail
-            assert "✓ Edit auth.py · +1 -1" in detail
-            assert "1 - ttl = 10" in detail and "1 + ttl = 60" in detail
-            assert "✓ Bash pytest -q · exit 0 · 420ms" in detail
-            assert "5 passed" in detail
-            # Initial scroll targets the expanded ActivityGroup rather than hiding it above the long answer.
-            scroll = app.screen.query_one("#detail-scroll", VerticalScroll)
-            assert scroll.scroll_offset.y <= app.screen._group_offsets[-1]
+            assert len(app.screen_stack) == 1
+            assert app._input.has_focus
+            assert app._writer.tool_detail is True
+            assert "tool-detail" in str(app.query_one("#status-model", Static).content)
 
-            # Pressing ctrl+o again collapses cleanly back to the chat with no scrollback spam.
+            expanded = _full_buffer_plain(app)
+            assert expanded.count("❯ fix auth ttl") == 1
+            assert "snow-agent " in expanded
+            assert "▾ 3 steps · 1 read · 1 edit · 1 bash" in expanded
+            assert "inspect auth module carefully" in expanded
+            assert "check token expiry" in expanded
+            assert "✓ Read auth.py · 42 B" in expanded
+            assert "✓ Edit auth.py · +1 -1" in expanded
+            assert "1 - ttl = 10" in expanded and "1 + ttl = 60" in expanded
+            assert "✓ Bash pytest -q · exit 0 · 420ms" in expanded
+            assert "5 passed" in expanded
+            assert "Paragraph 34: detailed explanation line." in expanded
+
+            # 2nd ctrl+o: collapses entire conversation back cleanly with zero duplicates.
             await pilot.press("ctrl+o")
             await pilot.pause()
-            assert not isinstance(app.screen, TranscriptDetailScreen)
-            assert app.screen_stack[-1] is app.screen_stack[0]
-            assert app._transcript_chunks == before_scrollback
+            assert len(app.screen_stack) == 1
+            assert app._writer.tool_detail is False
+            assert "tool-detail" not in str(app.query_one("#status-model", Static).content)
 
-            # Re-opening at any later time works, and ctrl+c closes the modal without quitting.
+            collapsed = _full_buffer_plain(app)
+            assert collapsed.count("❯ fix auth ttl") == 1
+            assert "▸ 3 steps · 1 read · 1 edit · 1 bash" in collapsed
+            assert "inspect auth module carefully" not in collapsed
+            assert "1 - ttl = 10" not in collapsed
+            assert "5 passed" not in collapsed
+            assert "Paragraph 34: detailed explanation line." in collapsed
+
+            # 3rd ctrl+o: can re-expand again at any time.
             await pilot.press("ctrl+o")
             await pilot.pause()
-            assert isinstance(app.screen, TranscriptDetailScreen)
-            await pilot.press("ctrl+c")
-            await pilot.pause()
-            assert not isinstance(app.screen, TranscriptDetailScreen)
-            assert not app._exit_window_open
+            assert "inspect auth module carefully" in _full_buffer_plain(app)
 
     asyncio.run(scenario())
 
 
-def test_ctrl_o_large_group_on_page_opens_detail_viewer_instead_of_irreversible_eviction(
+def test_ctrl_o_large_group_on_page_expands_and_collapses_reversibly_inline(
     tmp_path: Path,
 ) -> None:
-    """When expanding a live ActivityGroup would overflow the page budget and evict it
-    into scrollback, ctrl+o opens the detail viewer so collapsing keeps the compact page intact."""
+    """When expanding a live ActivityGroup overflows viewport height, ctrl+o redraws
+    it expanded in scrollback and a second ctrl+o collapses it back onto the compact page."""
     first, second = make_entries(tmp_path)
     long_stdout = "".join(f"test case {i} ok\n" for i in range(25))
     session = FakeTuiSession(
@@ -196,25 +202,24 @@ def test_ctrl_o_large_group_on_page_opens_detail_viewer_instead_of_irreversible_
             app._writer.visual_thinking = True
             await _submit(app, pilot, "run verbose tests")
 
-            # Collapsed group fits easily on the live page.
-            compact_before = _page_blocks(app)
-            assert any("▸ 1 step · 1 bash" in block for block in compact_before)
-            scrollback_before = list(app._transcript_chunks)
+            assert any("▸ 1 step · 1 bash" in block for block in _page_blocks(app))
 
-            # Expanded group exceeds the 20-row viewport, so ctrl+o opens the detail viewer.
+            # Expand: redraws into native buffer with full thinking and Bash output.
             await pilot.press("ctrl+o")
             await pilot.pause()
-            assert isinstance(app.screen, TranscriptDetailScreen)
-            detail = _detail_plain(app)
-            assert "reasoning step 0" in detail and "reasoning step 17" in detail
-            assert "test case 0 ok" in detail and "test case 24 ok" in detail
+            assert len(app.screen_stack) == 1
+            expanded = _full_buffer_plain(app)
+            assert "reasoning step 0" in expanded and "reasoning step 17" in expanded
+            assert "test case 0 ok" in expanded and "test case 24 ok" in expanded
 
-            # Closing with esc returns to the untouched compact page; nothing was evicted.
-            await pilot.press("escape")
+            # Collapse: returns cleanly to the compact summary with zero leftover expanded lines.
+            await pilot.press("ctrl+o")
             await pilot.pause()
-            assert not isinstance(app.screen, TranscriptDetailScreen)
-            assert _page_blocks(app) == compact_before
-            assert app._transcript_chunks == scrollback_before
+            collapsed = _full_buffer_plain(app)
+            assert "▸ 1 step · 1 bash" in collapsed
+            assert "reasoning step 0" not in collapsed
+            assert "test case 0 ok" not in collapsed
+            assert any("▸ 1 step · 1 bash" in block for block in _page_blocks(app))
 
     asyncio.run(scenario())
 
@@ -222,8 +227,8 @@ def test_ctrl_o_large_group_on_page_opens_detail_viewer_instead_of_irreversible_
 def test_ctrl_o_works_in_resumed_session_at_startup_and_via_slash_resume(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
-    """Resuming a saved session (--continue / --session / /resume) makes every turn's
-    thinking traces and tool details expandable via ctrl+o even when saved collapsed."""
+    """Resumed sessions (--continue / --session / /resume) expand and collapse all
+    persisted thinking and tool calls directly in the native buffer."""
     monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(tmp_path / "cfg"))
     workspace = tmp_path / "ws"
     workspace.mkdir()
@@ -265,7 +270,6 @@ def test_ctrl_o_works_in_resumed_session_at_startup_and_via_slash_resume(
             ),
             NeutralMessage("assistant", (TextPart("Updated app.py and tests pass."),)),
         ],
-        # Saved transcript only kept the collapsed 2-line summary.
         transcript=(
             "\n❯ fix app.py\n\n▸ 2 steps · 1 edit · 1 bash\n"
             "  ╰─ app.py (+1 -1) · pytest -q (exit 0)\n\nUpdated app.py and tests pass.\n"
@@ -281,11 +285,7 @@ def test_ctrl_o_works_in_resumed_session_at_startup_and_via_slash_resume(
         continue_latest=False,
         mode="chat",
     )
-
-    class _FollowUpSession(FakeTuiSession):
-        pass
-
-    live_session = _FollowUpSession(
+    live_session = FakeTuiSession(
         first,
         [
             [
@@ -324,48 +324,54 @@ def test_ctrl_o_works_in_resumed_session_at_startup_and_via_slash_resume(
             await pilot.pause()
             app._writer.visual_thinking = True
 
-            # Resumed scrollback shows the collapsed summary, not the expanded diff or thinking.
             scrollback = "\n".join(transcript_lines(app))
             assert "▸ 2 steps · 1 edit · 1 bash" in scrollback
             assert "check app.py then patch it" not in scrollback
 
-            # Pressing ctrl+o right after resume expands the persisted thinking, Edit diff and Bash output.
+            # 1st ctrl+o: expands the persisted thinking, Edit diff and Bash output inline.
             await pilot.press("ctrl+o")
             await pilot.pause()
-            assert isinstance(app.screen, TranscriptDetailScreen)
-            detail = _detail_plain(app)
-            assert "check app.py then patch it" in detail
-            assert "✓ Edit app.py · +1 -1" in detail
-            assert "1 - a = 1" in detail and "1 + a = 2" in detail
-            assert "✓ Bash pytest -q · exit 0" in detail
-            assert "2 passed" in detail
-            await pilot.press("ctrl+o")
-            await pilot.pause()
-            assert not isinstance(app.screen, TranscriptDetailScreen)
+            assert len(app.screen_stack) == 1
+            expanded = _full_buffer_plain(app)
+            assert f"resumed {sid}" in expanded
+            assert "check app.py then patch it" in expanded
+            assert "✓ Edit app.py · +1 -1" in expanded
+            assert "1 - a = 1" in expanded and "1 + a = 2" in expanded
+            assert "✓ Bash pytest -q · exit 0" in expanded
+            assert "2 passed" in expanded
 
-            # A new turn appends to the resumed detail history.
+            # 2nd ctrl+o: collapses cleanly back to compact summary.
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            collapsed = _full_buffer_plain(app)
+            assert "▸ 2 steps · 1 edit · 1 bash" in collapsed
+            assert "check app.py then patch it" not in collapsed
+            assert "1 - a = 1" not in collapsed
+
+            # Follow-up turn appends to history; ctrl+o toggles both turns together.
             await _submit(app, pilot, "list python files")
             await pilot.press("ctrl+o")
             await pilot.pause()
-            assert isinstance(app.screen, TranscriptDetailScreen)
-            combined = _detail_plain(app)
-            assert "check app.py then patch it" in combined
-            assert "follow-up check" in combined
-            assert "✓ Glob *.py · 1 file" in combined
-            await pilot.press("escape")
+            both_expanded = _full_buffer_plain(app)
+            assert "check app.py then patch it" in both_expanded
+            assert "follow-up check" in both_expanded
+            assert "✓ Glob *.py · 1 file" in both_expanded
+            await pilot.press("ctrl+o")
             await pilot.pause()
+            both_collapsed = _full_buffer_plain(app)
+            assert "check app.py then patch it" not in both_collapsed
+            assert "follow-up check" not in both_collapsed
 
-            # /new clears the detail history so old session details do not leak.
+            # /new clears history so old session turns never reappear on ctrl+o.
             app.query_one("#input", TextArea).text = "/new"
             await pilot.press("enter")
             await pilot.pause()
             assert not app._turn_tail.has_expandable_history()
             await pilot.press("ctrl+o")
             await pilot.pause()
-            assert not isinstance(app.screen, TranscriptDetailScreen)
-            assert app._writer.tool_detail is True
+            assert "check app.py then patch it" not in _full_buffer_plain(app)
 
-            # /resume switches back, resets tool_detail, and ctrl+o immediately opens the resumed details.
+            # /resume resets tool_detail and ctrl+o immediately expands the resumed session.
             app.query_one("#input", TextArea).text = f"/resume {sid}"
             await pilot.press("enter")
             await wait_until(lambda: f"resumed {sid}" in "\n".join(transcript_lines(app)), pilot)
@@ -373,11 +379,12 @@ def test_ctrl_o_works_in_resumed_session_at_startup_and_via_slash_resume(
             assert app._writer.tool_detail is False
             await pilot.press("ctrl+o")
             await pilot.pause()
-            assert isinstance(app.screen, TranscriptDetailScreen)
-            assert "check app.py then patch it" in _detail_plain(app)
+            resumed_expanded = _full_buffer_plain(app)
+            assert "check app.py then patch it" in resumed_expanded
+            assert "1 + a = 2" in resumed_expanded
             await pilot.press("ctrl+o")
             await pilot.pause()
-            assert not isinstance(app.screen, TranscriptDetailScreen)
+            assert "check app.py then patch it" not in _full_buffer_plain(app)
 
     try:
         asyncio.run(scenario())
@@ -385,94 +392,15 @@ def test_ctrl_o_works_in_resumed_session_at_startup_and_via_slash_resume(
         opened.controller.close()
 
 
-def test_ctrl_o_multi_turn_group_jump_and_live_updates(tmp_path: Path) -> None:
-    """Multi-turn sessions support [/] jumping across earlier groups and live updates while open."""
-    first, second = make_entries(tmp_path)
-    gate = asyncio.Event()
-
-    class MultiSession(FakeTuiSession):
-        def __init__(self, entry: Any) -> None:
-            super().__init__(entry, [])
-            self._call = 0
-
-        async def run_turn(self, text: str, api_key: str):
-            self._call += 1
-            if self._call == 1:
-                yield ThinkingDelta("turn one reasoning\n")
-                yield ToolCallStarted(name="Read", call_id="r1", arguments={"file_path": "one.py"})
-                yield ToolCallFinished(
-                    name="Read", call_id="r1", ok=True, result={"ok": True, "data": {"path": "one.py", "bytes": 5}}
-                )
-                body = "\n\n".join(f"turn one paragraph {i}" for i in range(25)) + "\n"
-                yield TextDelta(body)
-                yield TurnFinished(body, ())
-                return
-            yield ThinkingDelta("turn two live thought\n")
-            yield ToolCallStarted(name="Bash", call_id="b2", arguments={"command": "echo live"})
-            await gate.wait()
-            yield ToolCallFinished(
-                name="Bash",
-                call_id="b2",
-                ok=True,
-                duration_ms=150,
-                result={"ok": True, "data": {"exit_code": 0, "stdout": "live-done\n", "stderr": ""}},
-            )
-            yield TextDelta("Turn two finished.\n")
-            yield TurnFinished("Turn two finished.\n", ())
-
-    app = make_app(tmp_path, {first.id: MultiSession(first)}, first, second)
-
-    async def scenario() -> None:
-        async with app.run_test(size=(100, 22)) as pilot:
-            await pilot.pause()
-            app._writer.visual_thinking = True
-            await _submit(app, pilot, "first task")
-
-            # Start turn two and open ctrl+o while it is still running.
-            app.query_one("#input", TextArea).text = "second task"
-            await pilot.press("enter")
-            await wait_until(lambda: app._chat.current_tool == "Bash", pilot)
-
-            await pilot.press("ctrl+o")
-            await pilot.pause()
-            assert isinstance(app.screen, TranscriptDetailScreen)
-            title = str(app.screen.query_one("#detail-title", Static).content)
-            assert "running" in title
-            assert "turn one reasoning" in _detail_plain(app)
-            assert "turn two live thought" in _detail_plain(app)
-            assert len(app.screen._group_offsets) == 2
-
-            # Jump back to turn one's group with '[', then forward with ']'.
-            scroll = app.screen.query_one("#detail-scroll", VerticalScroll)
-            await pilot.press("left_square_bracket")
-            await pilot.pause()
-            y_first = scroll.scroll_offset.y
-            await pilot.press("right_square_bracket")
-            await pilot.pause()
-            assert scroll.scroll_offset.y > y_first
-
-            # Release turn two while the detail screen stays open; it updates live.
-            gate.set()
-            await wait_until(lambda: not app.turn_running, pilot)
-            await wait_until(lambda: "live-done" in _detail_plain(app), pilot)
-            assert "Turn two finished." in _detail_plain(app)
-
-            await pilot.press("ctrl+o")
-            await pilot.pause()
-            assert not isinstance(app.screen, TranscriptDetailScreen)
-
-    asyncio.run(scenario())
-
-
-def test_ctrl_o_survives_plan_card_flush(tmp_path: Path) -> None:
-    """Flushing TurnTail before a Plan-mode card keeps earlier thinking/tools expandable."""
+def test_ctrl_o_survives_plan_card_flush_and_restore_full_after_resize(tmp_path: Path) -> None:
+    """Plan-card flush and resize omit_leading_lines keep all history expandable and collapsible."""
     first, second = make_entries(tmp_path)
     channel = InteractionChannel()
     session = FakeTuiSession(
         first,
         [
             [
-                ThinkingDelta("investigating before asking\n"),
+                ThinkingDelta("investigating before asking\nsecond line\n"),
                 ToolCallStarted(name="Read", call_id="r1", arguments={"file_path": "plan.md"}),
                 ToolCallFinished(
                     name="Read", call_id="r1", ok=True, result={"ok": True, "data": {"path": "plan.md", "bytes": 8}}
@@ -491,31 +419,33 @@ def test_ctrl_o_survives_plan_card_flush(tmp_path: Path) -> None:
             await pilot.pause()
             app._writer.visual_thinking = True
             await _submit(app, pilot, "plan this")
-            # Simulate before_card flush that AskUserQuestion / SubmitPlan executes.
             app._plan.before_card("AskUserQuestion", {})
             assert app._turn_tail._blocks == []
 
             await pilot.press("ctrl+o")
             await pilot.pause()
-            assert isinstance(app.screen, TranscriptDetailScreen)
-            detail = _detail_plain(app)
-            assert "investigating before asking" in detail
-            assert "✓ Read plan.md · 8 B" in detail
+            expanded = _full_buffer_plain(app)
+            assert "investigating before asking" in expanded
+            assert "✓ Read plan.md · 8 B" in expanded
+
             await pilot.press("ctrl+o")
             await pilot.pause()
-            assert not isinstance(app.screen, TranscriptDetailScreen)
+            collapsed = _full_buffer_plain(app)
+            assert "▸ 1 step · 1 read" in collapsed
+            assert "investigating before asking" not in collapsed
 
     asyncio.run(scenario())
 
 
-def test_expanded_rich_lines_ignore_resize_omissions() -> None:
-    """Blocks trimmed by omit_leading_lines during resize still render complete details."""
+def test_restore_full_recovers_lines_after_resize_omissions() -> None:
+    """Blocks trimmed by omit_leading_lines restore complete content before redraw."""
     row = ThinkingRow(expanded=True)
     row.lead = True
     row.reel.push("line one\nline two\nline three\n")
     row.omit_leading_lines(2)
-    expanded = [line.plain for line in row.expanded_rich_lines(80)]
-    assert "  │ line one" in expanded and "  │ line three" in expanded
+    row.restore_full()
+    assert row.lead is True
+    assert "line one" in row.text and "line three" in row.text
 
     group = ActivityGroup(expanded=True)
     group.lead = True
@@ -530,22 +460,20 @@ def test_expanded_rich_lines_ignore_resize_omissions() -> None:
     )
     group.settle()
     group.omit_leading_lines(3)
-    group_expanded = "\n".join(line.plain for line in group.expanded_rich_lines(80))
-    assert "▾ 1 step · 1 read" in group_expanded
-    assert "group thought" in group_expanded
-    assert "✓ Read a.py · 1 line" in group_expanded
+    group.restore_full()
+    restored = "\n".join(group.lines(80))
+    assert "▾ 1 step · 1 read" in restored and "group thought" in restored
 
     text_block = _Text("✓ check [1/1]\n", "✓ check [1/1]\n  ├─ stdout:\n  │  ok\n")
     text_block.omit_leading_lines(2)
-    doc, offsets, exp_count, step_count = render_detail_document([text_block], width=80)
-    assert "✓ check [1/1]" in doc.plain and "ok" in doc.plain
-    assert offsets == [0] and exp_count == 1 and step_count == 1
+    text_block.restore_full()
+    text_block.set_expanded(True, 80)
+    assert "✓ check [1/1]" in "\n".join(text_block.lines(80))
+    assert "ok" in "\n".join(text_block.lines(80))
 
 
-def test_build_history_blocks_reconstructs_resumed_turns_without_fake_duration() -> None:
-    """Reconstructed replay groups include thinking and tool diffs with zero wall-clock noise."""
-    from snow_agent.core.agent_session_store import ReplayTurn
-
+def test_build_history_blocks_reconstructs_resumed_turns_with_divider() -> None:
+    """Reconstructed replay groups preserve divider, thinking, and Edit diffs."""
     args = {"file_path": "x.py", "old_string": "old\n", "new_string": "new\n"}
     turn = ReplayTurn(
         messages=(
@@ -566,9 +494,11 @@ def test_build_history_blocks_reconstructs_resumed_turns_without_fake_duration()
         files=({"path": "x.py", "change": "modified"},),
         transcript=None,
     )
-    blocks = build_history_blocks([turn], width=90)
-    doc, offsets, exp_count, step_count = render_detail_document(blocks, width=90)
-    assert "need to swap old with new" in doc.plain
-    assert "1 - old" in doc.plain and "1 + new" in doc.plain
-    assert "Swapped." in doc.plain
-    assert len(offsets) == 1 and exp_count == 1 and step_count == 1
+    blocks = build_history_blocks([turn], divider="resumed s-1 · 1 turns · m", width=90)
+    for block in blocks:
+        block.set_expanded(True, 90)
+    rendered = "".join(block.commit(90) for block in blocks)
+    assert "resumed s-1 · 1 turns · m" in rendered
+    assert "need to swap old with new" in rendered
+    assert "1 - old" in rendered and "1 + new" in rendered
+    assert "Swapped." in rendered

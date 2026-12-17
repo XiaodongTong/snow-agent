@@ -357,7 +357,6 @@ class ProjectCommand:
             message = app._session_commands.command_error_text(err, "/project")
             app._writer.post_line(message, "error")
             return
-        app.close_detail_view()
         app._turn_tail.clear_history()
         app._plan.unmount()
         app._tools = tools
