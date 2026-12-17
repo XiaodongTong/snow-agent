@@ -1430,6 +1430,7 @@ def test_setup_provider_slug_case_insensitive_uses_catalog_metadata(
     assert captured[0]["base_url"] == "https://open.bigmodel.cn/api/paas/v4"
     assert captured[0]["protocol"] == "openai"
     assert [model.id for model in captured[0]["catalog_models"]] == ["glm-chat"]
+    assert captured[0]["catalog_provider_id"] == "zhipu"
     # Matched by id: the catalog display name replaces the typed slug.
     assert payload["provider"]["name"] == "Zhipu GLM"
     assert payload["models"][0]["name"] == "GLM Chat"
@@ -1487,12 +1488,114 @@ def test_setup_custom_slug_matching_catalog_base_url_keeps_slug_name(
     assert code == 0
     # The catalog models of the matched provider back the discovery request.
     assert [model.id for model in captured[0]["catalog_models"]] == ["glm-chat"]
+    assert captured[0]["catalog_provider_id"] == "zhipu"
     # Matched by base URL only: protocol comes from the catalog provider but
     # the user's slug stays the display name.
     assert payload["provider"]["name"] == "myrelay"
     assert payload["provider"]["protocol"] == "openai"
     assert payload["models"][0]["name"] == "GLM Chat"
     assert payload["models"][0]["reasoning"] is True
+
+
+def test_setup_minimax_first_party_saves_retained_m27(
+    snow_config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+) -> None:
+    """A MiniMax first-party setup lists and saves MiniMax-M2.7 as the id to send."""
+    import types
+
+    import yaml
+
+    from snow_agent.cli import app as cli_app
+    from snow_agent.core import provider_catalog, provider_models
+    from snow_agent.core.provider_catalog import ProviderCatalog
+
+    fake_catalog = ProviderCatalog(
+        {
+            "minimax-cn-coding-plan": {
+                "name": "MiniMax Token Plan (minimax.cn)",
+                "api": "https://api.minimax.cn/anthropic/v1",
+                "env": ["MINIMAX_API_KEY"],
+                "models": {
+                    "MiniMax-M2.7": {
+                        "name": "MiniMax-M2.7",
+                        "status": "deprecated",
+                        "family": "minimax-m",
+                        "release_date": "2026-03-18",
+                        "reasoning": True,
+                        "tool_call": True,
+                        "limit": {"context": 204800},
+                    },
+                    "MiniMax-M2.7-highspeed": {
+                        "status": "deprecated",
+                        "family": "minimax-m",
+                        "release_date": "2026-03-18",
+                        "reasoning": True,
+                    },
+                    "MiniMax-M4": {
+                        "name": "MiniMax-M4",
+                        "family": "minimax-m",
+                        "release_date": "2026-12-03",
+                        "reasoning": True,
+                        "reasoning_options": [{"type": "effort", "values": ["low", "high"]}],
+                    },
+                },
+            }
+        }
+    )
+    monkeypatch.setattr(provider_catalog, "load_catalog", lambda force=False: fake_catalog)
+
+    class FakeModels:
+        async def list(self) -> Any:
+            return types.SimpleNamespace(
+                data=[
+                    types.SimpleNamespace(id=model_id)
+                    for model_id in (
+                        "MiniMax-M2.5",
+                        "MiniMax-M2.7",
+                        "MiniMax-M2.7-highspeed",
+                        "MiniMax-M4",
+                    )
+                ]
+            )
+
+    class FakeClient:
+        models = FakeModels()
+
+        async def aclose(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        provider_models, "_anthropic_listing_client", lambda base_url, api_key: FakeClient()
+    )
+    fake_stdin = types.SimpleNamespace(
+        buffer=io.BytesIO(b"minimax-key\n"),
+        isatty=lambda: False,
+    )
+    monkeypatch.setattr(cli_app.sys, "stdin", fake_stdin, raising=False)
+
+    code, payload = json_out(
+        capsys,
+        "agent",
+        "setup",
+        "--provider",
+        "minimax-cn-coding-plan",
+        "--api-key-stdin",
+        "--json",
+    )
+    assert code == 0
+    # The retired generations and the -highspeed variant drop; the retained
+    # id keeps its catalog metadata: reasoning without thinking levels.
+    assert [model["id"] for model in payload["models"]] == ["MiniMax-M4", "MiniMax-M2.7"]
+    assert payload["models"][1]["reasoning"] is True
+    assert payload["models"][1]["reasoning_options"] == []
+
+    doc = yaml.safe_load((snow_config / "models.yaml").read_text(encoding="utf-8"))
+    models_doc = doc["providers"][0]["models"]
+    assert [model["id"] for model in models_doc] == ["MiniMax-M4", "MiniMax-M2.7"]
+    assert models_doc[1]["reasoning"] is True
+    assert "reasoning_options" not in models_doc[1]
 
 
 
