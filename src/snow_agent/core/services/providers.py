@@ -254,6 +254,9 @@ def agent_setup_provider(
             base_url=effective_base_url,
             api_key=api_key,
             catalog_models=catalog_models,
+            catalog_provider_id=(
+                catalog_provider.id if catalog_provider is not None else None
+            ),
         )
     )
     if not discovered:

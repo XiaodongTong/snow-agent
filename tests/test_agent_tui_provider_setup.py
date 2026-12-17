@@ -13,8 +13,10 @@ import asyncio
 import re
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from textual.widgets import Input, OptionList, Static, TextArea
 
 from _agent_tui_harness import (
@@ -1516,6 +1518,7 @@ def test_setup_wizard_custom_endpoint_resolves_catalog_by_base_url(
     asyncio.run(scenario())
     # The zhipu catalog models backed the custom endpoint's discovery.
     assert [model.id for model in captured[0]["catalog_models"]] == ["glm-4.7"]
+    assert captured[0]["catalog_provider_id"] == "zhipu"
     # A base-URL-only match never renames the custom slug.
     assert "name" not in saved[0]
     assert app.result == config_path
@@ -1556,3 +1559,121 @@ def test_setup_wizard_custom_endpoint_unknown_base_url_gets_no_catalog_models(
 
     asyncio.run(scenario())
     assert captured[0]["catalog_models"] == []
+    assert captured[0]["catalog_provider_id"] is None
+
+
+def test_setup_wizard_minimax_row_offers_and_saves_retained_m27(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The MiniMax row lists MiniMax-M2.7 through the real curation and saves it."""
+    import yaml
+
+    from snow_agent.core import provider_models
+    from snow_agent.core.provider_catalog import ProviderCatalog
+
+    def minimax_catalog() -> Any:
+        return ProviderCatalog(
+            {
+                "minimax-cn": {
+                    "name": "MiniMax China",
+                    "api": "https://api.minimax.cn/anthropic/v1",
+                    "env": ["MINIMAX_API_KEY"],
+                    "models": {
+                        "MiniMax-M2.7": {
+                            "name": "MiniMax-M2.7",
+                            "status": "deprecated",
+                            "family": "minimax-m",
+                            "release_date": "2026-03-18",
+                            "reasoning": True,
+                            "tool_call": True,
+                            "limit": {"context": 204800},
+                        },
+                        "MiniMax-M2.7-highspeed": {
+                            "status": "deprecated",
+                            "family": "minimax-m",
+                            "release_date": "2026-03-18",
+                            "reasoning": True,
+                        },
+                        "MiniMax-M4": {
+                            "name": "MiniMax-M4",
+                            "family": "minimax-m",
+                            "release_date": "2026-12-03",
+                            "reasoning": True,
+                            "reasoning_options": [{"type": "effort", "values": ["low", "high"]}],
+                        },
+                    },
+                }
+            }
+        )
+
+    class FakeModels:
+        async def list(self) -> Any:
+            return SimpleNamespace(
+                data=[
+                    SimpleNamespace(id=model_id)
+                    for model_id in (
+                        "MiniMax-M2.5",
+                        "MiniMax-M2.7",
+                        "MiniMax-M2.7-highspeed",
+                        "MiniMax-M4",
+                    )
+                ]
+            )
+
+    class FakeClient:
+        models = FakeModels()
+
+        async def aclose(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        provider_models, "_anthropic_listing_client", lambda base_url, api_key: FakeClient()
+    )
+    config_path = tmp_path / "cfg" / "models.yaml"
+    app = tui.ProviderSetupApp(
+        config_path=config_path,
+        catalog_loader=minimax_catalog,
+        saver=_default_provider_saver,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await wait_for_stage(app, pilot, "#provider-list")
+            # "(minimax-cn)" hits the id of the MiniMax row alone.
+            app.query_one("#provider-filter", Input).value = "(minimax-cn)"
+            await wait_until(
+                lambda: _option_ids(app.query_one("#provider-list", OptionList))
+                == ["minimax-cn"],
+                pilot,
+            )
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#base-url")
+            assert (
+                app.query_one("#base-url", Input).value
+                == "https://api.minimax.cn/anthropic/v1"
+            )
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#api-key")
+            app.query_one("#api-key", Input).value = "minimax-key"
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#model-list")
+            assert _option_ids(app.query_one("#model-list", OptionList)) == [
+                "MiniMax-M4",
+                "MiniMax-M2.7",
+            ]
+            await pilot.press("down")
+            await pilot.press("enter")  # no thinking levels: saves and exits
+            await wait_until(lambda: app.result == config_path, pilot)
+            assert not app.query("#thinking-list")
+
+    asyncio.run(scenario())
+    doc = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    provider_doc = doc["providers"][0]
+    assert provider_doc["id"] == "minimax-cn"
+    assert [model["id"] for model in provider_doc["models"]] == [
+        "MiniMax-M4",
+        "MiniMax-M2.7",
+    ]
+    assert provider_doc["models"][1]["reasoning"] is True
+    assert "reasoning_options" not in provider_doc["models"][1]
+    assert doc["default_model"] == "minimax-cn/MiniMax-M2.7"

@@ -1093,3 +1093,151 @@ def test_catalog_fallback_applies_variant_rules(
     # the newest generation keeps base and variant, base first.
     assert [model.id for model in models] == ["m-11", "m-11-pro"]
     assert all(model.source == "catalog" for model in models)
+
+
+# ---- retained first-party ids ------------------------------------------------------
+
+
+def _minimax_catalog_models(*, m27_deprecated: bool = True) -> list[CatalogModel]:
+    """A MiniMax-shaped catalog slice: the ``minimax-m`` line and its flash line."""
+
+    def model(
+        model_id: str,
+        *,
+        family: str,
+        release_date: str,
+        deprecated: bool = False,
+    ) -> CatalogModel:
+        return CatalogModel(
+            id=model_id,
+            name=model_id,
+            reasoning=True,
+            reasoning_options=(),
+            tool_call=True,
+            context_length=204800,
+            deprecated=deprecated,
+            family=family,
+            release_date=release_date,
+        )
+
+    return [
+        model("MiniMax-M2.5", family="minimax-m", release_date="2026-02-12", deprecated=True),
+        model(
+            "MiniMax-M2.7",
+            family="minimax-m",
+            release_date="2026-03-18",
+            deprecated=m27_deprecated,
+        ),
+        model(
+            "MiniMax-M2.7-highspeed",
+            family="minimax-m",
+            release_date="2026-03-18",
+            deprecated=True,
+        ),
+        model("MiniMax-M3", family="minimax-m", release_date="2026-06-01", deprecated=True),
+        model("MiniMax-M4", family="minimax-m", release_date="2026-12-03"),
+        model("MiniMax-M3.1-Flash", family="minimax-m-flash", release_date="2026-10-19"),
+    ]
+
+
+_MINIMAX_LISTING = [
+    "MiniMax-M2.5",
+    "MiniMax-M2.7",
+    "MiniMax-M2.7-highspeed",
+    "MiniMax-M3",
+    "MiniMax-M4",
+    "MiniMax-M3.1-Flash",
+]
+
+
+def _discover_minimax(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    catalog_provider_id: str | None,
+    m27_deprecated: bool = True,
+) -> list[DiscoveredModel]:
+    _install_anthropic_listing(
+        monkeypatch,
+        lambda request: httpx2.Response(
+            200, json={"data": [{"id": item} for item in _MINIMAX_LISTING]}
+        ),
+    )
+    return asyncio.run(
+        discover_models(
+            protocol="anthropic",
+            base_url="https://api.minimax.cn/anthropic/v1",
+            api_key="k",
+            catalog_models=_minimax_catalog_models(m27_deprecated=m27_deprecated),
+            catalog_provider_id=catalog_provider_id,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "catalog_provider_id",
+    ["minimax", "minimax-coding-plan", "minimax-cn", "minimax-cn-coding-plan"],
+)
+def test_minimax_first_party_keeps_retained_m27(
+    monkeypatch: pytest.MonkeyPatch, catalog_provider_id: str
+) -> None:
+    models = _discover_minimax(monkeypatch, catalog_provider_id=catalog_provider_id)
+    # MiniMax-M2.7 survives the deprecation mark and the minimax-m fold on
+    # every MiniMax first-party provider, on its own catalog metadata; the
+    # other retired generations and the -highspeed variant still drop.
+    assert [model.id for model in models] == [
+        "MiniMax-M4",
+        "MiniMax-M3.1-Flash",
+        "MiniMax-M2.7",
+    ]
+    retained = models[2]
+    assert retained.source == "endpoint"
+    assert retained.name == "MiniMax-M2.7"
+    assert retained.reasoning is True
+    assert retained.reasoning_options == ()
+    assert retained.release_date == "2026-03-18"
+    assert retained.context_window == 204800
+
+
+@pytest.mark.parametrize("catalog_provider_id", [None, "some-router"])
+def test_retained_m27_is_minimax_only(
+    monkeypatch: pytest.MonkeyPatch, catalog_provider_id: str | None
+) -> None:
+    models = _discover_minimax(monkeypatch, catalog_provider_id=catalog_provider_id)
+    # Without a MiniMax first-party provider the deprecated id drops as before.
+    assert [model.id for model in models] == ["MiniMax-M4", "MiniMax-M3.1-Flash"]
+
+
+def test_retained_m27_survives_the_family_fold_without_deprecation_mark(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    models = _discover_minimax(
+        monkeypatch, catalog_provider_id="minimax-cn", m27_deprecated=False
+    )
+    # Not deprecated, the older release would still fold into MiniMax-M4.
+    assert [model.id for model in models] == [
+        "MiniMax-M4",
+        "MiniMax-M3.1-Flash",
+        "MiniMax-M2.7",
+    ]
+
+
+def test_catalog_fallback_keeps_retained_m27(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_anthropic_listing(
+        monkeypatch, lambda request: httpx2.Response(404, json={"error": {}})
+    )
+    models = asyncio.run(
+        discover_models(
+            protocol="anthropic",
+            base_url="https://api.minimax.cn/anthropic/v1",
+            api_key="k",
+            catalog_models=_minimax_catalog_models(),
+            catalog_provider_id="minimax-cn",
+        )
+    )
+    # The fallback list applies the same exception as the endpoint listing.
+    assert [model.id for model in models] == [
+        "MiniMax-M4",
+        "MiniMax-M3.1-Flash",
+        "MiniMax-M2.7",
+    ]
+    assert all(model.source == "catalog" for model in models)

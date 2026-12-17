@@ -944,14 +944,17 @@ class ProviderSetupFlow(Vertical):
             if self._flow_finished:
                 return
         catalog_models: list[Any] = []
+        catalog_provider_id: str | None = None
         if self._provider is not None:
-            catalog_models = list(self._catalog.models_for(self._provider.id))
+            catalog_provider_id = self._provider.id
+            catalog_models = list(self._catalog.models_for(catalog_provider_id))
         else:
             # A custom endpoint may still be a catalog provider reached
             # through a different slug; its base URL resolves the metadata.
             match = self._catalog.match_endpoint(pending["provider_id"], pending["base_url"])
             if match is not None:
-                catalog_models = list(self._catalog.models_for(match.provider.id))
+                catalog_provider_id = match.provider.id
+                catalog_models = list(self._catalog.models_for(catalog_provider_id))
         self._busy.start(status, "Fetching models from the provider…")
         try:
             models = await self._model_lister(
@@ -959,6 +962,7 @@ class ProviderSetupFlow(Vertical):
                 base_url=pending["base_url"],
                 api_key=pending["api_key"],
                 catalog_models=catalog_models,
+                catalog_provider_id=catalog_provider_id,
             )
         except SnowError as err:
             self._busy.stop()

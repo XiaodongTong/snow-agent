@@ -27,6 +27,12 @@ reasonably pick, newest first:
   not text chat models (no tool calling), are dropped. A dated snapshot
   with no catalog record of its own inherits its ``base`` alias's catalog
   record, so the same rules reach it.
+- One first-party exception: MiniMax retired ``MiniMax-M2.7`` but still
+  serves that id to subscribers of its former plan (requests are routed to
+  the M3.1 generation and billed under the M2.7 plan), so on MiniMax's
+  first-party catalog providers the exact id stays despite the ``deprecated``
+  mark and does not fold into the newer ``minimax-m`` releases. No other
+  deprecated model and no qualifier variant is kept.
 - A lettered qualifier variant (``-pro``, ``-highspeed``, ``-healthcare``,
   trailing ``@region`` markers ignored) with no catalog record of its own
   inherits only its base's lifecycle: deprecated flag, family and release
@@ -193,6 +199,7 @@ async def discover_models(
     api_key: str,
     catalog_models: Sequence[CatalogModel] = (),
     headers: Mapping[str, str] | None = None,
+    catalog_provider_id: str | None = None,
 ) -> list[DiscoveredModel]:
     """Discover the provider's models, preferring the live endpoint.
 
@@ -205,6 +212,11 @@ async def discover_models(
     source ``"catalog"``. Credential and rate-limit failures surface
     immediately - a wrong key must not silently succeed on the catalog
     list. Without any usable source the endpoint error surfaces.
+
+    ``catalog_provider_id`` is the catalog provider ``catalog_models``
+    belong to (the ``match_endpoint`` result, ``None`` for a custom
+    endpoint); it decides which catalog-deprecated ids the provider still
+    serves (:data:`_RETAINED_DEPRECATED`).
     """
     live: list[EndpointModel] | None = None
     failure: SnowError | None = None
@@ -214,14 +226,17 @@ async def discover_models(
         )
     except SnowError as err:
         failure = err
+    retained = _retained_ids(catalog_provider_id)
     catalog_by_id = {model.id: model for model in catalog_models}
     if live is not None:
-        return _curate_endpoint_models(live, catalog_by_id, protocol=protocol)
+        return _curate_endpoint_models(
+            live, catalog_by_id, protocol=protocol, retained=retained
+        )
     fallback_allowed = failure is not None and failure.code in (
         "model_list_unavailable",
         "model_request_failed",
     )
-    usable = _curate_catalog_models(catalog_models, catalog_by_id)
+    usable = _curate_catalog_models(catalog_models, catalog_by_id, retained=retained)
     if fallback_allowed and usable:
         log_event("provider_models_catalog_fallback", protocol=protocol, count=len(usable))
         return usable
@@ -265,14 +280,45 @@ _NON_CHAT_WORDS = frozenset(
     }
 )
 
+#: MiniMax's first-party catalog providers and the exact model id the
+#: curation keeps for each although the catalog marks it deprecated. MiniMax
+#: retired ``MiniMax-M2.7`` but still serves the id to subscribers of its
+#: former plan: the request is routed to the M3.1 generation and billed
+#: under the M2.7 plan, so the id has to go out unchanged. Exact id match
+#: only - no qualifier variant (``-highspeed``), no other generation and no
+#: other provider's model is part of that arrangement. Metadata stays the
+#: id's own catalog record: the endpoint still limits input by the M2.7
+#: context window, so the window is not the routed model's.
+_RETAINED_DEPRECATED: Mapping[str, frozenset[str]] = {
+    provider_id: frozenset({"MiniMax-M2.7"})
+    for provider_id in (
+        "minimax",
+        "minimax-coding-plan",
+        "minimax-cn",
+        "minimax-cn-coding-plan",
+    )
+}
+
+
+def _retained_ids(catalog_provider_id: str | None) -> frozenset[str]:
+    """The deprecated model ids kept for ``catalog_provider_id``."""
+    if not catalog_provider_id:
+        return frozenset()
+    return _RETAINED_DEPRECATED.get(catalog_provider_id, frozenset())
+
 
 def _curate_endpoint_models(
     live: Sequence[EndpointModel],
     catalog_by_id: Mapping[str, CatalogModel],
     *,
     protocol: str,
+    retained: frozenset[str] = frozenset(),
 ) -> list[DiscoveredModel]:
-    """Curate the endpoint listing to the currently offerable models."""
+    """Curate the endpoint listing to the currently offerable models.
+
+    Ids in ``retained`` survive the catalog's deprecation mark and the
+    family fold.
+    """
     seen: dict[str, EndpointModel] = {}
     for record in live:
         seen.setdefault(record.id, record)
@@ -292,12 +338,12 @@ def _curate_endpoint_models(
             dropped_non_chat += 1
             continue
         catalog_model = _resolve_catalog_model(record.id, catalog_by_id)
-        if _catalog_blocked(catalog_model):
+        if _catalog_blocked(catalog_model) and record.id not in retained:
             dropped_catalog += 1
             continue
         kept.append((record, catalog_model))
     kept, dropped_uncatalogued = _drop_uncatalogued(kept)
-    kept = _fold_superseded(kept, catalog_by_id)
+    kept = _fold_superseded(kept, catalog_by_id, retained=retained)
     effective_dates = {
         record.id: _effective_release_date(record.id, catalog_model, catalog_by_id)
         for record, catalog_model in kept
@@ -428,14 +474,19 @@ def _is_non_chat_id(model_id: str) -> bool:
 def _curate_catalog_models(
     catalog_models: Sequence[CatalogModel],
     catalog_by_id: Mapping[str, CatalogModel],
+    *,
+    retained: frozenset[str] = frozenset(),
 ) -> list[DiscoveredModel]:
     """Curate the catalog fallback list with the same rules."""
     usable = [
         model
         for model in catalog_models
-        if not _catalog_blocked(model) and not _is_non_chat_id(model.id)
+        if (not _catalog_blocked(model) or model.id in retained)
+        and not _is_non_chat_id(model.id)
     ]
-    folded = _fold_superseded([(None, model) for model in usable], catalog_by_id)
+    folded = _fold_superseded(
+        [(None, model) for model in usable], catalog_by_id, retained=retained
+    )
     effective_dates = {
         catalog_model.id: _effective_release_date(
             catalog_model.id, catalog_model, catalog_by_id
@@ -472,6 +523,8 @@ def _catalog_blocked(catalog_model: CatalogModel | None) -> bool:
 def _fold_superseded(
     entries: list[tuple[Any, CatalogModel | None]],
     catalog_by_id: Mapping[str, CatalogModel],
+    *,
+    retained: frozenset[str] = frozenset(),
 ) -> list[tuple[Any, CatalogModel | None]]:
     """Fold each catalog family to its newest served release.
 
@@ -479,7 +532,8 @@ def _fold_superseded(
     dropped when a newer effective release of the same family is also in
     the list (equal dates stay - aliases, dated snapshots and qualifier
     variants of the same generation share their date). Entries without
-    family or release metadata always stay.
+    family or release metadata always stay, and so do the ids in
+    ``retained``.
     """
     newest: dict[str, str] = {}
     for record, catalog_model in entries:
@@ -496,8 +550,12 @@ def _fold_superseded(
     out: list[tuple[Any, CatalogModel | None]] = []
     for record, catalog_model in entries:
         if _dated_family(catalog_model):
+            entry_id = _entry_id(record, catalog_model)
+            if entry_id in retained:
+                out.append((record, catalog_model))
+                continue
             effective = _effective_release_date(
-                _entry_id(record, catalog_model), catalog_model, catalog_by_id
+                entry_id, catalog_model, catalog_by_id
             )
             if effective is not None and effective < newest[catalog_model.family]:
                 continue
