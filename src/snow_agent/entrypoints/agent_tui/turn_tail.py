@@ -89,15 +89,6 @@ class _Text:
     def expandable(self) -> bool:
         return self._full_shapes[0] != self._full_shapes[1]
 
-    @property
-    def has_omitted(self) -> bool:
-        return self._omitted
-
-    def expanded_rich_lines(self, width: int) -> list[Text]:
-        """Full un-omitted expanded rows for the session detail viewer."""
-        rows = self.waiting if self.waiting is not None else self._full_opened_rows
-        return [row for line in rows for row in wrap_styled_cells(line, max(1, width - 1))]
-
     def rich_lines(self, width: int) -> list[Text]:
         """Styled rows the block takes on the page, folded when narrower."""
         rows = self.waiting if self.waiting is not None else self._rich_rows[int(self.expanded)]
@@ -173,10 +164,12 @@ class TurnTail(Static):
     """
 
     def __init__(
-        self, printer: Any, budget: Any, theme: Any = None, after_change: Any = None
+        self, printer: Any, budget: Any, theme: Any = None, after_change: Any = None,
+        *, redraw_session: Callable[[], None] | None = None,
     ) -> None:
         super().__init__("", markup=False, id="turn-tail")
         self._printer = printer
+        self._redraw_session = redraw_session
         # Rows the page may hold, asked for on every trim: the other live
         # rows grow and shrink while the chat runs.
         self._budget = budget
@@ -191,6 +184,7 @@ class TurnTail(Static):
         # live turns), retained after eviction/flush so ctrl+o can re-render the
         # full conversation expanded or collapsed directly in native scrollback.
         self._history: list[Any] = []
+        self._fixed_prefix = 0  # Startup output stays above the live conversation.
         self._recording_history = True
         self._active_group: ActivityGroup | None = None
         self._open: ThinkingRow | None = None
@@ -227,6 +221,7 @@ class TurnTail(Static):
     def clear_history(self) -> None:
         """Drop recorded session blocks when starting or switching sessions."""
         self._history.clear()
+        self._fixed_prefix = 0
 
     def append_history(self, blocks: Iterable[Any]) -> None:
         """Append reconstructed structured blocks (e.g. from a resumed session)."""
@@ -235,40 +230,6 @@ class TurnTail(Static):
     def has_expandable_history(self) -> bool:
         """Whether the session contains any thinking or tool block that can be expanded."""
         return any(getattr(block, "expandable", False) for block in self._history)
-
-    def can_toggle_inline(self, target_expanded: bool) -> bool:
-        """Whether ctrl+o can switch every expandable block reversibly on the live page."""
-        expandable_history = [
-            block for block in self._history if getattr(block, "expandable", False)
-        ]
-        if not expandable_history:
-            return True
-        if not self._holding():
-            return False
-        page_ids = {id(block) for block in self._blocks}
-        if any(
-            id(block) not in page_ids or getattr(block, "has_omitted", False)
-            for block in expandable_history
-        ):
-            return False
-        if not target_expanded:
-            return True
-        first_exp = next(
-            (i for i, block in enumerate(self._blocks) if getattr(block, "expandable", False)),
-            None,
-        )
-        if first_exp is None:
-            return False
-        try:
-            budget = int(self._budget())
-        except Exception:  # noqa: BLE001 - before the first layout pass
-            return False
-        width = self._width()
-        needed = sum(
-            len(block.expanded_rich_lines(width))
-            for block in self._blocks[first_exp:]
-        )
-        return needed <= budget
 
     def redraw_for_detail(self) -> str:
         """Re-render the full session history in the active detail mode.
@@ -295,32 +256,21 @@ class TurnTail(Static):
         except Exception:  # noqa: BLE001 - before the first layout pass
             budget = 0
 
-        if self._holding() and budget > 0:
-            used = 0
-            split = len(self._history)
-            for index in range(len(self._history) - 1, -1, -1):
-                height = len(self._history[index].lines(width))
-                if used + height > budget:
+        split = len(self._history)
+        active_prefix = ""
+        if self._holding():
+            for index in range(split - 1, self._fixed_prefix - 1, -1):
+                block = self._history[index]
+                height = len(block.lines(width))
+                if height > budget:
+                    if block is self._active_group:
+                        active_prefix = block.release_prefix(height - budget, width)
+                        split = index
                     break
-                used += height
+                budget -= height
                 split = index
-            scrollback_blocks = self._history[:split]
-            page_blocks = self._history[split:]
-        else:
-            scrollback_blocks = list(self._history)
-            page_blocks = []
 
-        self._blocks = list(page_blocks)
-        if self._active_group is not None and self._active_group not in self._blocks:
-            self._active_group = None
-            self._open = None
-        elif (
-            self._open is not None
-            and self._active_group is None
-            and self._open not in self._blocks
-        ):
-            self._open = None
-
+        self._blocks = self._history[split:]
         self._rebuild(width=width)
         self._relayout()
         self._sync_timer()
@@ -330,7 +280,7 @@ class TurnTail(Static):
             if capture.save is not None:
                 capture.save(capture.render())
 
-        return "".join(block.commit(width) for block in scrollback_blocks)
+        return "".join(block.commit(width) for block in self._history[:split]) + active_prefix
 
     @property
     def active_capture(self) -> TurnTranscript | None:
@@ -369,7 +319,12 @@ class TurnTail(Static):
             return
         was_settled = group.settled
         group.settle()
-        if redraw and not was_settled and self._holding():
+        if not group.expanded:
+            group.page_start = 0
+        if group.page_start and group.expanded and self._redraw_session is not None:
+            # Replace the running header and any provisional rows already scrolled off.
+            self._redraw_session()
+        elif redraw and not was_settled and self._holding():
             self._changed()
 
     def settle_activity(self) -> None:
@@ -383,6 +338,7 @@ class TurnTail(Static):
             self._record(chunk)
             if self._recording_history and chunk.strip():
                 self._history.append(_Text(chunk if chunk.endswith("\n") else chunk + "\n"))
+                self._fixed_prefix = len(self._history)
             self._printer(chunk)
             return
         if chunk.strip():
@@ -457,7 +413,7 @@ class TurnTail(Static):
             group = self._ensure_active_group(lead_blank=closed.startswith("\n"))
             self._open = None
             group.start_tool(call_id, closed, opened, meta)
-            self._changed()
+            self._activity_changed(group)
             return
         target: ActivityGroup | None = None
         if call_id:
@@ -474,7 +430,16 @@ class TurnTail(Static):
             target = self._ensure_active_group(lead_blank=closed.startswith("\n"))
         self._open = None
         target.finish_tool(call_id, closed, opened, meta)
-        self._changed()
+        self._activity_changed(target)
+
+    def _activity_changed(self, group: ActivityGroup) -> None:
+        """A new step or result may change the header or a previously printed row."""
+        if not group.expanded:
+            group.page_start = 0
+        if (group.page_start or group not in self._blocks) and self._redraw_session is not None:
+            self._redraw_session()
+        else:
+            self._changed()
 
     def handle_tool_event(
         self, phase: str, call_id: str, closed: str, opened: str
@@ -506,25 +471,13 @@ class TurnTail(Static):
                     block.update(closed, opened)
                     block.expanded = self._detail()
                     block.call_id = None
+                    if self._detail() and self._redraw_session is not None:
+                        self._redraw_session()
                     return
         row = _Text(closed, opened)
         row.expanded = self._detail()
         self._record(row)
         self._keep(row)
-
-    def apply_detail(self) -> None:
-        """Show the thinking and tool rows on the page in the shape the switch asks for."""
-        detail, width = self._detail(), self._width()
-        changed = {
-            self._captured_rows[block][0] for block in self._blocks
-            if block in self._captured_rows and block.expanded != detail
-        }
-        for block in self._blocks:
-            block.set_expanded(detail, width)
-        self._changed()
-        for capture in changed:
-            if capture.save is not None:
-                capture.save(capture.render())
 
     def fit(self) -> None:
         """Lay the live rows out, then give the page the room they left."""
@@ -573,22 +526,21 @@ class TurnTail(Static):
         leading lines of the next block are removed and the block itself stays
         when any of it is still on screen.
         """
-        if whole_blocks > 0:
-            for block in self._blocks[:whole_blocks]:
-                self._settle(block, block.commit(self._width_used))
-            del self._blocks[:whole_blocks]
+        for index, block in enumerate(self._blocks[:whole_blocks]):
+            if block is self._active_group:
+                block.page_start += len(block.lines(self._width_used))
+                del self._blocks[:index]
+                return
+            self._settle(block, block.commit(self._width_used))
+        del self._blocks[:whole_blocks]
         if omit_lines > 0 and self._blocks:
             block = self._blocks[0]
+            if block is self._active_group:
+                block.page_start += omit_lines
+                return
             self._settle(block, block.commit(self._width_used))
-            omit = getattr(block, "omit_leading_lines", None)
-            empty = bool(omit(omit_lines)) if callable(omit) else False
-            if empty:
+            if block.omit_leading_lines(omit_lines):
                 self._blocks.pop(0)
-        if self._active_group is not None and self._active_group not in self._blocks:
-            self._active_group = None
-            self._open = None
-        elif self._open is not None and self._active_group is None and self._open not in self._blocks:
-            self._open = None
 
     def publish_deferred_overflow(self) -> None:
         """Queue the evicted blocks to lead the first repaint at the new size."""
@@ -618,14 +570,19 @@ class TurnTail(Static):
         moved = []
         lines = self._lines
         while self._blocks and lines > budget:
-            block = self._blocks.pop(0)
-            moved.append(block)
+            block = self._blocks[0]
+            if block is self._active_group:
+                # Keep the same group and open thinking segment across viewport
+                # boundaries. Only its rendered prefix moves into scrollback.
+                prefix = block.release_prefix(lines - budget, target_width)
+                if prefix:
+                    moved.append(_Text(prefix))
+                elif not moved:
+                    self._rebuild(width=target_width)
+                    return []
+                break
+            moved.append(self._blocks.pop(0))
             lines -= len(block.lines(target_width))
-        if self._active_group is not None and self._active_group not in self._blocks:
-            self._active_group = None
-            self._open = None
-        elif self._open is not None and self._active_group is None and self._open not in self._blocks:
-            self._open = None
         if moved:
             self._rebuild(width=target_width)
         else:
@@ -668,11 +625,6 @@ class TurnTail(Static):
         """Blocks leave the page and their text goes above it in one step."""
         if not blocks:
             return
-        if self._active_group is not None and self._active_group not in self._blocks:
-            self._active_group = None
-            self._open = None
-        elif self._open is not None and self._active_group is None and self._open not in self._blocks:
-            self._open = None
         self._rebuild(width=width)
         self._relayout()
         self._print_committed(blocks, width)
@@ -797,9 +749,11 @@ class TurnTail(Static):
             if group in self._blocks:
                 self._blocks.remove(group)
                 self._settle(group, "")
+        if self._holding():
+            if group.page_start and group.expanded and self._redraw_session is not None:
+                self._redraw_session()
+            else:
                 self._changed()
-        elif self._holding():
-            self._changed()
 
     def _holding(self) -> bool:
         writer = self._writer

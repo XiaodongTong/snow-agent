@@ -58,24 +58,6 @@ class ThinkingRow:
     def expandable(self) -> bool:
         return bool(self.full_text.strip())
 
-    @property
-    def has_omitted(self) -> bool:
-        return self._omitted_lead or bool(self._omitted_lines)
-
-    def expanded_rich_lines(self, width: int) -> list[Text]:
-        """Full expanded styled rows without mutating live-page state."""
-        text = self.full_text
-        if not text.strip():
-            return []
-        lines = thinking_commit_lines(text, max(1, width - 1), expanded=True)
-        if not lines:
-            return []
-        icon_style, text_style = self._styles()
-        styled = render_thinking_rich_lines(
-            lines, expanded=True, icon_style=icon_style, text_style=text_style
-        )
-        return [Text(""), *styled] if (self.lead or self._omitted_lead) else styled
-
     def _styles(self) -> tuple[Style | None, Style | None]:
         palette = self._palette
         if palette is None:

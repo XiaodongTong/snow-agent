@@ -167,9 +167,9 @@ def test_activity_group_highlight_anchor_aggregates_edits_and_surfaces_warnings(
     lines = group.lines(110)
     assert len(lines) == 2
     assert lines[0] == "▸ 4 steps · 3 edit · 1 bash  (ctrl+o)"
-    # Warning/interrupted item is prioritized first; same-path edits are summed (+4 -2);
+    # Visible entries keep call order. Same-path edits are summed (+4 -2);
     # colliding basenames keep their distinguishing parent directory.
-    assert lines[1] == "  ╰─ sleep 60 (timed out) · a/render.py (+4 -2) · b/render.py (+1 -1)"
+    assert lines[1] == "  ╰─ a/render.py (+4 -2) · b/render.py (+1 -1) · sleep 60 (timed out)"
 
     # Narrow width truncates gracefully with +N more while keeping priority warning visible.
     narrow = group.lines(44)
