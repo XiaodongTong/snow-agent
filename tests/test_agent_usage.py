@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +36,7 @@ from snow_agent.core.agent_usage import (
     SessionUsageTracker,
     TokenUsage,
     add_usage,
+    attach_requested_usage,
     empty_usage_dict,
     estimate_history_tokens,
     extract_anthropic_usage,
@@ -42,6 +44,7 @@ from snow_agent.core.agent_usage import (
     extract_openai_usage,
     format_run_usage_line,
     format_status_usage,
+    requested_usage,
     resolve_context_window,
     usage_to_dict,
 )
@@ -50,6 +53,7 @@ from snow_agent.core.model_adapter import build_adapter
 from snow_agent.core.model_messages import (
     AssistantDone,
     NeutralMessage,
+    RequestMetrics,
     StreamDone,
     TextDelta,
     TextPart,
@@ -57,6 +61,7 @@ from snow_agent.core.model_messages import (
     ToolResultPart,
 )
 from snow_agent.core.model_transport import _anthropic_base_url
+from snow_agent.core.services.agent_run import _consume_one_turn
 
 # ---- shared fixtures ------------------------------------------------------------
 
@@ -978,3 +983,47 @@ def test_format_run_usage_line_variants() -> None:
         " · ctx 1.21% (1.6k/128k)"
     )
     assert format_run_usage_line({"provider_reported": False}) is None
+
+
+def test_failure_usage_follows_any_request_not_only_summaries() -> None:
+    empty = ContextUsageSnapshot(
+        last_request=None, turn_usage=TokenUsage(), session_usage=TokenUsage(),
+        turn_requests=0, session_requests=0, session_turns=0, context_tokens=None,
+        context_window=None, context_ratio=None, context_source="unknown",
+        summary_requests=0,
+    )
+    assert requested_usage(empty) is None
+    assert requested_usage(None) is None
+    charged = ContextUsageSnapshot(
+        last_request=TokenUsage(input_tokens=3, output_tokens=4, total_tokens=7),
+        turn_usage=TokenUsage(input_tokens=3, output_tokens=4, total_tokens=7),
+        session_usage=TokenUsage(input_tokens=3, output_tokens=4, total_tokens=7, provider_reported=True),
+        turn_requests=1, session_requests=1, session_turns=0, context_tokens=7,
+        context_window=100, context_ratio=0.07, context_source="provider",
+        summary_requests=0,
+    )
+    usage = requested_usage(charged)
+    assert usage is not None and usage["requests"] == 1 and usage["summary"]["requests"] == 0
+    details: dict = {}
+    attach_requested_usage(details, charged)
+    assert details["usage"]["total_tokens"] == 7
+
+    class Session:
+        usage_snapshot = charged
+
+        async def run_turn(self, *_args, **_kwargs):
+            yield TurnFailed("model_request_failed", "no", (), ())
+
+    with pytest.raises(SnowError) as caught:
+        asyncio.run(_consume_one_turn(Session(), "task", "key"))
+    assert caught.value.details["usage"]["requests"] == 1
+    assert caught.value.details["usage"]["summary"]["requests"] == 0
+
+
+def test_request_metrics_field_set_is_unchanged() -> None:
+    assert {item.name for item in fields(RequestMetrics)} == {
+        "request_no", "model_ms", "tool_batch_ms", "tool_call_count", "tool_error_count",
+        "estimated_input_tokens", "first_event_ms", "context_window", "input_tokens",
+        "output_tokens", "reasoning_tokens", "cached_input_tokens",
+        "cache_creation_input_tokens",
+    }
