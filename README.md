@@ -38,7 +38,6 @@
   - **Plan 模式与向用户提问**：`agent chat` 按 shift+tab 在 Auto（完整工具集）与只读的 Plan 之间切换，状态区显示当前模式。Plan 下模型只能调研与澄清：工具只剩 Glob / Grep / Read、WebFetch / WebSearch、HistorySearch / HistoryRead 与只读子 Agent，写文件与执行命令在工具暴露和实际执行两层都被拒绝，也不启动 `/goal`；可用 `AskUserQuestion` 在内联卡片上向用户提问（单选 / 多选 / 自由输入，同一回合带着答案继续），方案成熟后用 `SubmitPlan` 提交，由用户选择立即切到 Auto 实现、只把方案保存到建议路径，或留在 Plan 继续修改。模式只属于当前交互会话，`agent run` 与恢复的会话均为 Auto。
   - **Goal 闭环**：把「实现 → 验证 → 修正」交给内置 Agent 自主推进，`agent run --goal TEXT`（非交互）与 `agent chat` 内的 `/goal OBJECTIVE` 共用同一闭环：每轮由 Worker 执行并接收后台结果，随后按序运行可重复的 `--check` 确定性验收命令（全部退出码 0 才通过），再由独立只读 Reviewer（只有 Glob / Grep / Read 的隔离会话，不进主会话历史与会话库）对照目标核查工作区；检查失败则短路跳过评审，失败诊断与评审缺口作为下一轮的结构化反馈。硬护栏触达即停：`--max-rounds`（默认 8）、`--max-stalls`（连续停滞轮次，默认 2）、`--max-duration`（累计活跃时长，默认 30m，暂停不计时）。交互下运行中输入的普通文本成为下一轮的纠偏（`↑` 可撤回），验证通过但仍有未吸收纠偏时不会提前结项；ctrl+c 随时中断在途模型请求、检查进程组或评审并暂停（保留全部进度），可人工介入或换模型后 `/goal resume`（预算耗尽须显式增配）继续；`/goal status` 随时可用，`/goal pause` 与 `/goal clear` 分别用于运行中与暂停/终态。
   - **用量与上下文可观测**：采集 OpenAI / Anthropic 流式 `usage`（cached / reasoning 明细），`agent run --json` 返回规范 `usage` 对象；`agent chat` 实时显示上下文占用百分比与累计 token，占用达到 80% 和 95% 时分别提示警告和危急状态，`/usage` 输出完整明细。每次工作请求前，Core 估算有效消息与工具定义的输入量。窗口已知且可回查历史时，Core 在本地精简已消费的过期快照和重复结果，保留近期工作与独有证据。当前占用或预计输入达到窗口 80% 时，进一步摘录旧工具结果，仍需压缩时按完整步骤增量更新摘要，并用原始证据核查可能的结论漂移。保留用户原文和近期完整工具批。主模型可用 HistoryRead 按 `[msg:N]` 回查证据，或用 HistorySearch 检索原文。空闲时可用 `/compact` 主动压缩。恢复会话时沿用有效摘要，完整原文仍可回看。
-  - **任务级评测基线**：`eval run` 用 `eval/tasks/` 的四道固定题测量成功率、误停率以及成功运行的墙钟和 token。对照以运行记录为准，不把步骤耗时相加当成任务耗时。见 [任务级评测基线](docs/eval-baseline.md)。
 
 ---
 

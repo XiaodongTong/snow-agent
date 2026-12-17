@@ -849,7 +849,6 @@ async def run_turns_until_background_done(
     commit_turn: Callable[[str, dict[str, Any]], None],
     on_files: Callable[[list[dict[str, Any]]], None],
     all_files_fn: Callable[[], list[dict[str, Any]]],
-    on_background_wait: Callable[[Any], Any] | None = None,
 ) -> dict[str, Any]:
     """Drive ``agent run`` initial turn plus background completion continuations.
 
@@ -907,11 +906,7 @@ async def run_turns_until_background_done(
                 on_files(last_turn["files"])
                 commit_turn(notif_text, last_turn)
                 continue
-            waiting = background.wait_for_change(cancel_event=cancel_event)
-            if on_background_wait is not None:
-                await on_background_wait(waiting)
-            else:
-                await waiting
+            await background.wait_for_change(cancel_event=cancel_event)
         return last_turn
     finally:
         if watched:
