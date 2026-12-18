@@ -622,11 +622,15 @@ def test_inline_view_switches_screen_reset_and_model_popup(tmp_path: Path) -> No
         # scrollback, then the banner and a re-rendered region follow
         settled = len(_plain(cli))
         _submit(cli, "/clear")
-        banner_position = _wait_plain_after(cli, _BANNER_TITLE, settled)
-        _wait_plain_after(cli, _IDLE_FRAME_RE, banner_position)
+        vt = _ModeledInlineTerminal(100, 40, lambda _: None)
+        _wait_vt(
+            cli, vt, 0,
+            lambda: _BANNER_TITLE in vt.viewport_lines()[1]
+            and "❯ Message Snow" in vt.viewport_lines()[vt.cur_y]
+            and vt.full_text().count(_BANNER_TITLE) == 2,
+        )
         assert "model context reset" not in _plain(cli)[settled:]
         assert _WHOLE_SCREEN_SCROLL in cli.raw_output().replace(b"\r", b"")
-        assert _plain(cli).count(_BANNER_TITLE) == 2
 
         _assert_no_screen_takeover(cli.raw_output())
 
@@ -690,8 +694,20 @@ providers:
     )
     cli = PtyCli(["agent", "chat"], env=env, cwd=workspace)
     try:
-        cli.wait_for("/workspace")
-        assert _plain(cli).count(_BANNER_TITLE) == 1
+        # Count the rendered banner across viewport and scrollback, including
+        # repaints while typing, opening the picker and confirming a selection.
+        vt = _ModeledInlineTerminal(100, 40, lambda _: None)
+
+        def shows_model(label: str) -> bool:
+            rows = [line for line in vt.viewport_lines() if line.strip()]
+            return (
+                len(rows) >= 10 and _BANNER_TITLE in rows[1]
+                and rows[3].endswith(label) and f"{label} · auto" in rows[-1]
+                and "❯ Message Snow" in vt.viewport_lines()[vt.cur_y]
+            )
+
+        cursor = _wait_vt(cli, vt, 0, lambda: shows_model("e2e-chat-model"))
+        assert vt.full_text().count(_BANNER_TITLE) == 1
 
         _submit(cli, "/model")
         picker_position = _wait_plain(cli, _MODEL_PICKER_TITLE).find(_MODEL_PICKER_TITLE)
@@ -716,13 +732,19 @@ providers:
             cli, "Switched to other/second-model (thinking: low).", settled
         )
         _wait_plain_after(cli, "second-model · low", note_position)
+        cursor = _wait_vt(cli, vt, cursor, lambda: shows_model("second-model · low"))
+        assert vt.full_text().count(_BANNER_TITLE) == 1
+        assert "e2e-chat-model" not in vt.full_text()
 
         settled = len(_plain(cli))
         _submit(cli, "/model e2e/e2e-chat-model")
         note = "Switched to e2e/e2e-chat-model."
         note_position = _wait_plain_after(cli, note, settled)
         _wait_plain_after(cli, "e2e-chat-model", note_position + len(note))
-        assert _plain(cli).count(_BANNER_TITLE) == 1
+        _wait_vt(cli, vt, cursor, lambda: shows_model("e2e-chat-model"))
+        assert vt.full_text().count(_BANNER_TITLE) == 1
+        assert vt.full_text().count("Switched to other/second-model (thinking: low).") == 1
+        assert vt.full_text().count(note) == 1
         assert _WHOLE_SCREEN_SCROLL not in cli.raw_output().replace(b"\r", b"")
         _assert_no_screen_takeover(cli.raw_output())
     finally:
@@ -2629,13 +2651,25 @@ def test_inline_project_switch_binds_write_and_history_to_target(tmp_path: Path)
     env = {**_chat_env(config, endpoints), "HOME": str(tmp_path)}
     cli = PtyCli(["agent", "chat"], env=env, cwd=workspace)
     try:
-        cli.wait_for("~/workspace")
+        vt = _ModeledInlineTerminal(100, 40, lambda _: None)
+        cursor = _wait_vt(
+            cli, vt, 0,
+            lambda: "~/workspace" in vt.viewport_lines()[4]
+            and "❯ Message Snow" in vt.viewport_lines()[vt.cur_y],
+        )
         _submit(cli, "/project")
         cli.wait_for("✓ Standalone workspace")
         cli.wait_for("ctrl+r refresh")
         cli.wait_for("~/target-repo")
         cli.send_and_wait("target-repo", "1/1 · workspaces")
-        cli.send_and_wait("\r", "snow-agent ")
+        cli.send("\r")
+        _wait_vt(
+            cli, vt, cursor,
+            lambda: _BANNER_TITLE in vt.viewport_lines()[1]
+            and "~/target-repo" in vt.viewport_lines()[4]
+            and "❯ Message Snow" in vt.viewport_lines()[vt.cur_y]
+            and vt.full_text().count(_BANNER_TITLE) == 2,
+        )
         _submit(cli, _TURN_MESSAGE)
         _wait_plain(cli, "  │ A  answer.md")
         _submit(cli, "/exit")
