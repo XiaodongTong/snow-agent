@@ -57,6 +57,7 @@ class _BlockEmitter:
         self.tool_detail = False
         self.visual_thinking = False
         self._palette = palette
+        self.on_banner: Callable[[str], None] | None = None
         # ``delta`` / ``close`` / ``drop``. When ``visual_thinking`` is set,
         # the expandable row is the on-page block and close does not also
         # print a second copy.
@@ -95,16 +96,25 @@ class _BlockEmitter:
         workspace: str = "",
         branch: str = "",
     ) -> None:
-        """Print the branded snowflake banner with version, model and workspace."""
+        """Start the page with a banner and remember its spacing for the next block."""
+        chunk = self.banner_chunk(title, model, workspace=workspace, branch=branch)
+        self._mark_written(chunk)
+        (self.on_banner or self._emit)(chunk)
+        self._last_kind = "banner"
+
+    def banner_chunk(
+        self, title: str, model: str, *, workspace: str = "", branch: str = "",
+    ) -> str:
+        """Render a replacement without changing transcript spacing or turn state."""
         rows = render_banner_rows(
             title,
             model,
-            width=max(1, self.width),
+            width=max(1, self.width - int(self.visual_thinking)),
             workspace=workspace,
             branch=branch,
             styled=self._palette is not None,
         )
-        self._block("banner", [(row, "") for row in rows])
+        return self._compose_with_lead([(row, "") for row in rows], lead_blank=False)
 
     def divider(self, text: str) -> None:
         """One ``── text ───…`` rule line; overlong text wraps like a note."""

@@ -243,6 +243,7 @@ def test_model_picker_confirms_thinking_and_switch(tmp_path: Path) -> None:
             assert "zhipu" not in status_model and "thinking:" not in status_model
             assert app.created_sessions == [shared]  # protocol-neutral history kept
             assert banner_count(app) == 1
+            startup[3] = startup[3].replace("gpt-6-luna", "glm-4.7 · high")
             assert transcript_lines(app) == [
                 *startup, "Switched to zhipu/glm-4.7 (thinking: high)."
             ]
@@ -555,6 +556,7 @@ def test_thinking_only_change_appends_note_and_preserves_prior_turns(
             )
 
             assert banner_count(app) == 1
+            prior[3] = prior[3].replace("glm-4.7 · low", "glm-4.7 · high")
             assert transcript_lines(app) == [
                 *prior, "Switched to zhipu/glm-4.7 (thinking: high)."
             ]
@@ -596,5 +598,53 @@ def test_failed_or_noop_model_switch_keeps_existing_banner_and_model(
                 "Switch to zhipu/glm-4.7 failed (switch_broken); keeping gpt-6-luna." in line
                 for line in transcript_lines(app)
             )
+
+    asyncio.run(scenario())
+
+
+def test_live_page_banner_updates_in_place_and_never_duplicates_after_scroll_off(
+    tmp_path: Path,
+) -> None:
+    first, second = make_grouped_entries(tmp_path)
+    shared = FakeTuiSession(first, [])
+    app = make_grouped_app(tmp_path, {first.id: shared, second.id: shared}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app._turn_tail.clear_history()
+            app._transcript_chunks.clear()
+            app._writer.visual_thinking = True
+            app._print_banner()
+            await pilot.pause()
+
+            assert app._turn_tail._banner in app._turn_tail._blocks
+            assert app.transcript_text == ""
+            page_text = "\n".join(app._turn_tail._banner.lines(app._turn_tail._width()))
+            assert "gpt-6-luna" in page_text
+
+            # While still on the live page, switching model repaints the banner in place.
+            assert app._model_flow.switch_entry(second, _effort_choices(second)[-1]) is True
+            await pilot.pause()
+            assert app._turn_tail._banner in app._turn_tail._blocks
+            page_text = "\n".join(app._turn_tail._banner.lines(app._turn_tail._width()))
+            assert "glm-4.7 · high" in page_text
+            assert "gpt-6-luna" not in page_text
+            assert app.transcript_text == ""
+
+            # Once the banner leaves the live page, another switch does not reprint a second one.
+            app._turn_tail.flush()
+            assert banner_count(app) == 1
+            assert app._turn_tail._banner not in app._turn_tail._blocks
+            chunks_before = len(app._transcript_chunks)
+
+            assert app._model_flow.switch_entry(first, None) is True
+            await pilot.pause()
+            assert banner_count(app) == 1
+            assert len(app._transcript_chunks) == chunks_before
+            assert app._turn_tail._banner not in app._turn_tail._blocks
+            # History still carries the updated banner for any later ctrl+o redraw.
+            redrawn = app._turn_tail._banner.commit(app._turn_tail._width())
+            assert "gpt-6-luna" in redrawn and "glm-4.7" not in redrawn
 
     asyncio.run(scenario())

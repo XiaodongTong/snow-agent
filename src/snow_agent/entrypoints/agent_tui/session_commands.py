@@ -146,6 +146,7 @@ class SessionCommands:
         writer = app._writer
         turn_list = tuple(turns)
         has_prior = bool(app._turn_tail.history_blocks)
+        app._turn_tail.flush()
         holding = writer.visual_thinking
         writer.visual_thinking = False
         try:

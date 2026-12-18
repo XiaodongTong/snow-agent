@@ -30,6 +30,7 @@ from _agent_tui_harness import (
     screen_query,
     static_texts,
     transcript,
+    transcript_lines,
     type_text,
     wait_until,
 )
@@ -1124,6 +1125,9 @@ def test_connect_wizard_switches_session_to_chosen_model_and_intensity(
             assert app.query_one("#input", TextArea).has_focus
             # the wizard's choice applied to the running session and stuck
             assert app.current_entry.id == "zhipu/glm-4.6"
+            assert banner_count(app) == 1
+            assert transcript_lines(app)[3].endswith("glm-4.6")
+            assert str(app.query_one("#status-model", Static).content).startswith("glm-4.6 ·")
             assert app.current_thinking is None
             assert app.created_sessions == [seeded_session]  # same session, history intact
             assert load_models_config(config_path).default_id == "zhipu/glm-4.6"
@@ -1159,6 +1163,7 @@ def test_connect_wizard_switches_session_to_chosen_model_and_intensity(
             )
             assert app.created_sessions == [seeded_session]  # same session, history intact
             assert "Switched to zhipu/glm-4.7 (thinking: high)." in transcript(app)
+            assert transcript_lines(app)[3].endswith("glm-4.7 · high")
             assert banner_count(app) == 1
 
     asyncio.run(scenario())

@@ -302,6 +302,7 @@ class AgentTuiApp(App[None]):
             palette=self._transcript_palette(),
         )
         self._turn_tail.attach(self._writer)
+        self._writer.on_banner = self._turn_tail.show_banner
         self._writer.on_thinking = self._turn_tail.handle_thinking
         self._writer.on_tool_event = self._turn_tail.handle_tool_event
         self._writer.on_tool_activity = self._turn_tail.handle_tool_activity
@@ -458,6 +459,7 @@ class AgentTuiApp(App[None]):
         self._update_status_model()
         self._check_branch()
         self.set_interval(2, self._check_branch)
+        self._writer.visual_thinking = not self.is_headless
         self._print_banner()
         if self._initial_turns:
             self._session_commands.replay(
@@ -469,27 +471,38 @@ class AgentTuiApp(App[None]):
         for note in self._startup_notes:
             self._writer.post_line(note, "note")
         post_orphaned_bg_note(self._chat, self._writer)
-        self._writer.visual_thinking = not self.is_headless
         self._chat.retry_model_request(automatic=True)
 
     def _print_banner(self, notes: Any = ()) -> None:
-        """The banner and its notes as final rows: never held as page blocks."""
         from ... import __version__
 
         self._writer.reset_screen()
-        holding = self._writer.visual_thinking
-        self._writer.visual_thinking = False
-        try:
-            self._writer.banner(
-                f"snow-agent {__version__}",
-                self.header_text(),
-                workspace=self._workspace_path_label,
-                branch=self._branch,
-            )
-            for note in notes:
-                self._writer.post_line(note, "note")
-        finally:
-            self._writer.visual_thinking = holding
+        self._writer.banner(
+            f"snow-agent {__version__}",
+            self.header_text(),
+            workspace=self._workspace_path_label,
+            branch=self._branch,
+        )
+        for note in notes:
+            self._writer.post_line(note, "note")
+
+    def _refresh_banner(self) -> None:
+        from ... import __version__
+
+        chunk = self._writer.banner_chunk(
+            f"snow-agent {__version__}",
+            self.header_text(),
+            workspace=self._workspace_path_label,
+            branch=self._branch,
+        )
+        previous = self._turn_tail.update_banner(chunk)
+        if self.is_headless and previous:
+            # A detail redraw can combine the banner and older turns into one chunk.
+            for index in reversed(range(len(self._transcript_chunks))):
+                part = self._transcript_chunks[index]
+                if part.startswith(previous):
+                    self._transcript_chunks[index] = chunk + part[len(previous):]
+                    break
 
     async def on_unmount(self) -> None:
         if self._activity_timer is not None:

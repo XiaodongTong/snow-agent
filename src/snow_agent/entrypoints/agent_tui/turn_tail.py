@@ -85,6 +85,12 @@ class _Text:
         self._full_opened_rows = opened_rows
         self._omitted = False
 
+    def update_full(self, closed: str, opened: str | None = None) -> None:
+        """Replace the full shapes for future detail redraws without touching an omitted slice."""
+        opened_text = opened if opened is not None else closed
+        self._full_shapes = (closed, opened_text)
+        self._full_opened_rows = _rich_rows(opened_text)
+
     @property
     def expandable(self) -> bool:
         return self._full_shapes[0] != self._full_shapes[1]
@@ -184,7 +190,8 @@ class TurnTail(Static):
         # live turns), retained after eviction/flush so ctrl+o can re-render the
         # full conversation expanded or collapsed directly in native scrollback.
         self._history: list[Any] = []
-        self._fixed_prefix = 0  # Startup output stays above the live conversation.
+        self._banner: _Text | None = None
+        self._fixed_prefix = 0
         self._recording_history = True
         self._active_group: ActivityGroup | None = None
         self._open: ThinkingRow | None = None
@@ -221,6 +228,7 @@ class TurnTail(Static):
     def clear_history(self) -> None:
         """Drop recorded session blocks when starting or switching sessions."""
         self._history.clear()
+        self._banner = None
         self._fixed_prefix = 0
 
     def append_history(self, blocks: Iterable[Any]) -> None:
@@ -330,6 +338,30 @@ class TurnTail(Static):
     def settle_activity(self) -> None:
         """Close the active thinking/tool group at a turn boundary."""
         self._settle_activity(redraw=True)
+
+    def show_banner(self, chunk: str) -> None:
+        """Keep the banner on the same page as the conversation until it scrolls off."""
+        self._banner = _Text(chunk)
+        if self._holding():
+            self._keep(self._banner)
+        else:
+            self._history.append(self._banner)
+            self._fixed_prefix = len(self._history)
+            self._printer(chunk)
+
+    def update_banner(self, chunk: str) -> str | None:
+        """Replace the current banner in history and repaint only if it is still live."""
+        banner = self._banner
+        if banner is None:
+            return None
+        if banner._omitted:
+            banner.update_full(chunk)
+            return None
+        previous = banner.commit(self._width())
+        banner.update(chunk)
+        if banner in self._blocks:
+            self._changed()
+        return previous
 
     def emit(self, chunk: str) -> None:
         """Transcript sink: hold the chunk on the page, or pass it through."""

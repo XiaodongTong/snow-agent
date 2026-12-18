@@ -117,6 +117,7 @@ class ModelFlow:
             return None
         if not result.changed:
             return False
+        self._app._refresh_banner()
         if result.default_error is not None:
             self._app._writer.post_line(
                 f"default model not saved ({result.default_error.code}).", "error"
