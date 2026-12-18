@@ -7,9 +7,11 @@ import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 
+from .agent_images import ImagePart
 from .agent_models import ModelEntry, ThinkingChoice
 from .agent_tool_params import canonical_event
 from .agent_tool_text import request_tool_text, tool_result_failed
+from .errors import SnowError
 from .model_messages import (
     AssistantDone,
     NeutralMessage,
@@ -125,8 +127,23 @@ class ModelAdapter:
         wrote (:func:`~snow_agent.core.agent_tool_params.canonical_tool_name`),
         so the history, the turn events and the tools all see one name.
         """
-        async for event in self._stream(history, tools, api_key, thinking=thinking):
-            yield canonical_event(event)
+        try:
+            async for event in self._stream(history, tools, api_key, thinking=thinking):
+                yield canonical_event(event)
+        except SnowError as err:
+            if (
+                err.code == "model_request_failed"
+                and err.details.get("status_code") in (400, 413, 422)
+                and any(
+                    isinstance(part, ImagePart)
+                    for message in history for part in message.get("parts", ())
+                )
+            ):
+                err.next_steps = (
+                    "This request includes images. Check the image size and count limits"
+                    " or switch to a model that accepts image input.",
+                )
+            raise
 
     async def _stream(
         self,

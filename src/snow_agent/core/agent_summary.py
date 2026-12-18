@@ -12,6 +12,7 @@ from typing import Any
 from .agent_background import BG_COMPLETED_HEADER_PREFIX, BG_ORPHANED_HEADER_PREFIX
 from .agent_context import prepare_request, reply_reserve
 from .agent_evidence import EvidencePolicy
+from .agent_images import ImagePart
 from .agent_session_codec import serialize_message
 from .agent_summary_drift import (
     REFERENCE,
@@ -25,6 +26,7 @@ from .agent_usage import SessionUsageTracker, estimate_text_tokens
 from .model_messages import (
     AssistantDone,
     NeutralMessage,
+    NeutralPart,
     StreamDone,
     TextPart,
     ToolCall,
@@ -141,10 +143,22 @@ class Checkpoint:
             notes.append("Verify [msg:N] with HistoryRead(message_index=N).")
         if "HistorySearch" in names:
             notes.append("Use HistorySearch(query=keywords) to locate missing evidence.")
+        parts: list[NeutralPart] = []
         for index, message in enumerate(messages[: self.end]):
-            if is_instruction(message):
-                notes.append(f"[Original user message {index}]\n{message['content']}")
-        return (neutral_user_message("\n".join(notes)),)
+            if not is_instruction(message):
+                continue
+            notes.append(f"[Original user message {index}]\n")
+            for part in message.parts:
+                if isinstance(part, TextPart):
+                    notes[-1] += part.text
+                elif isinstance(part, ImagePart):
+                    if any(notes):
+                        parts.append(TextPart("\n".join(notes)))
+                    parts.append(part)
+                    notes = [""]
+        if any(notes):
+            parts.append(TextPart("\n".join(notes)))
+        return (NeutralMessage("user", tuple(parts)),)
 
 
 def is_instruction(message: NeutralMessage) -> bool:

@@ -20,6 +20,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from .agent_images import ImagePart
 from .model_messages import NeutralMessage, NeutralPart
 from .model_messages import TokenUsage as TokenUsage
 
@@ -248,6 +249,8 @@ def estimate_text_tokens(text: str) -> int:
 
 
 def _part_tokens(part: NeutralPart) -> int:
+    if isinstance(part, ImagePart):
+        return part.estimated_tokens
     if isinstance(part, str):  # defensive; parts are dataclass objects
         return estimate_text_tokens(part)
     for attr in ("text", "thinking", "data", "raw_args", "content"):

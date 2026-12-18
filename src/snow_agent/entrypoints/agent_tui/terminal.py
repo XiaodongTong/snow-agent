@@ -8,8 +8,8 @@ import re
 import selectors
 import signal
 import sys
-from collections import deque
 from codecs import getincrementaldecoder
+from collections import deque
 from typing import Any
 
 from textual import events
@@ -20,6 +20,8 @@ from textual._xterm_parser import SPECIAL_KEY_TO_CHARACTER, XTermParser, _re_ext
 from textual.drivers.linux_driver import LinuxDriver
 from textual.drivers.linux_inline_driver import LinuxInlineDriver
 from textual.keys import KEY_NAME_REPLACEMENTS, Keys, _character_to_key
+
+from .clipboard import terminal_image_path
 
 #: Kitty keyboard protocol push sequence matcher; overridden to flag 1
 #: (disambiguate escape codes) so Shift+Enter/Esc stay distinct without
@@ -54,6 +56,15 @@ def _filter_ime_burst_events(batch: list[Any]) -> list[Any]:
         )
     ):
         return batch[:-1]
+    return batch
+
+
+def _terminal_image_paste(batch: list[Any]) -> list[Any]:
+    """Some terminals write the generated path without bracketed-paste framing."""
+    if len(batch) > 1 and all(isinstance(e, events.Key) and e.is_printable for e in batch):
+        text = "".join(e.character for e in batch)
+        if terminal_image_path(text) is not None:
+            return [events.Paste(text)]
     return batch
 
 
@@ -278,7 +289,10 @@ def _run_eof_aware_input_thread(driver: Any, *, track_cursor_origin: bool = Fals
                     if not final:
                         exit_on_input_end()
                     break
-                for event in _filter_ime_burst_events(list(feed(unicode_data))):
+                batch = _filter_ime_burst_events(list(feed(unicode_data)))
+                if track_cursor_origin:
+                    batch = _terminal_image_paste(batch)
+                for event in batch:
                     take(event)
         for event in tick():
             take(event)
