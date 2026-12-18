@@ -460,7 +460,9 @@ def test_live_activity_and_previews_stay_with_the_composer(tmp_path: Path) -> No
             await wait_until(lambda: str(status.content)[0] != frame, pilot)
 
             generate.set()
-            await wait_until(lambda: "generating…" in str(status.content) and page.size.height > 12, pilot)
+            await wait_until(
+                lambda: "generating…" in str(status.content) and page.size.height > 12, pilot
+            )
             assert str(status.content)[0] in SPINNER_FRAMES
             box.text = "/"
             await pilot.pause()
@@ -479,7 +481,9 @@ def test_live_activity_and_previews_stay_with_the_composer(tmp_path: Path) -> No
             box.text = "queue item"
             await pilot.press("ctrl+n")
             await pilot.pause()
-            assert str(queue.content).splitlines() == ["steering...：steer item", "queued · queue item"]
+            assert str(queue.content).splitlines() == [
+                "steering...：steer item", "queued · queue item",
+            ]
             assert page.region.bottom == queue.region.y
             assert queue.region.bottom == composer.region.y
             box.text = "/"
@@ -1208,18 +1212,18 @@ def test_clear_reprints_the_banner_and_next_turn_uses_reset_context(tmp_path: Pa
     workspace = tmp_path / "ws"
     workspace.mkdir(exist_ok=True)
     app = make_grouped_app(tmp_path, {first.id: factory(first, None)}, first, second)
-    app._chat.runtime._session_factory = factory  # /clear rebuilds through this factory
+    app._chat.runtime._state.session_factory = factory  # /clear rebuilds through this factory
 
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
-            old_session = app.session
+            old_session = app.created_sessions[0]
             await _submit(app, pilot, "hello")
             await _submit(app, pilot, "/clear")
             # the screen restarts on the banner again, with no divider line
             assert banner_count(app) == 2
             assert "model context reset" not in transcript(app)
-            assert app.session is not old_session
+            assert app._chat.runtime._state.binding.session is not old_session
             # the next turn runs against the fresh session
             await _submit(app, pilot, "next")
             assert created[-1].turn_texts == ["next"]
@@ -1421,12 +1425,16 @@ def test_live_page_preserves_colors_blank_lines_and_native_background(
             plain = content.plain
             # Blank lines and structure are intact while still on the live page
             assert "\n❯ inspect a.py\n\n▸ 1 step · 1 read  (ctrl+o)\n" in plain
-            assert "\nSummary\n\nUse foo():\n\n╭─ python\n│ def hi():\n│     return 1\n╰─\n" in plain
+            assert (
+                "\nSummary\n\nUse foo():\n\n╭─ python\n│ def hi():\n│     return 1\n╰─\n"
+                in plain
+            )
             assert "files: a.py (modified)" in plain
             # Styles (accent user prompt, bold group header, syntax colors) survive on page
             assert content.spans, "TurnTail stripped all styles from the live page"
             assert any(
-                getattr(span.style, "bold", False) and getattr(span.style, "color", None) is not None
+                getattr(span.style, "bold", False)
+                and getattr(span.style, "color", None) is not None
                 for span in content.spans
             )
             # Expanding via ctrl+o reveals styled italic thinking and full Read details
@@ -1445,7 +1453,8 @@ def test_live_page_preserves_colors_blank_lines_and_native_background(
                 for seg in strip._segments:
                     if seg.style and seg.style.bgcolor is not None:
                         assert seg.style.bgcolor.type == ColorType.DEFAULT, (
-                            f"unexpected non-default background {seg.style.bgcolor!r} on {seg.text!r}"
+                            f"unexpected non-default background {seg.style.bgcolor!r}"
+                            f" on {seg.text!r}"
                         )
 
             # Flushing into scrollback preserves SGR on every block including thinking
@@ -1453,7 +1462,9 @@ def test_live_page_preserves_colors_blank_lines_and_native_background(
             app._turn_tail.flush()
             committed = "".join(app._transcript_chunks[before_count:])
             assert "\x1b[" in committed
-            for needle in ("❯ inspect a.py", "▾ thinking", "✓ Read a.py · 10 B", "def hi():", "files: a.py"):
+            for needle in (
+                "❯ inspect a.py", "▾ thinking", "✓ Read a.py · 10 B", "def hi():", "files: a.py",
+            ):
                 assert needle in transcript(app)
 
     asyncio.run(scenario())
@@ -1533,7 +1544,10 @@ def test_live_page_running_tool_converges_and_ctrl_o_toggles_diff_and_bash(tmp_p
             assert "✓ Bash pytest -q · exit 0 · 1.2s" in expanded_text
             assert "├─ stdout:" in expanded_text and "3 passed" in expanded_text
             assert "✓ Edit app.py · +2 -1" in expanded_text
-            assert "1 - x = 1" in expanded_text and "1 + x = 2" in expanded_text and "2 + y = 3" in expanded_text
+            assert (
+                "1 - x = 1" in expanded_text and "1 + x = 2" in expanded_text
+                and "2 + y = 3" in expanded_text
+            )
 
             # Second ctrl+o collapses both back to the compact grouped summary
             await pilot.press("ctrl+o")
@@ -1595,7 +1609,10 @@ def test_final_only_in_chat_hides_every_tool_that_reported_a_result(tmp_path: Pa
                     name="Read",
                     call_id="r1",
                     ok=True,
-                    result={"ok": True, "data": {"path": "ok.py", "lines": [{"line": 1, "text": "x"}]}},
+                    result={
+                        "ok": True,
+                        "data": {"path": "ok.py", "lines": [{"line": 1, "text": "x"}]},
+                    },
                 ),
                 ToolCallStarted(
                     name="Edit",
@@ -1607,14 +1624,23 @@ def test_final_only_in_chat_hides_every_tool_that_reported_a_result(tmp_path: Pa
                     call_id="e1",
                     ok=False,
                     error_code="old_text_not_found",
-                    result={"ok": False, "error": {"code": "old_text_not_found", "message": "old_text was not found"}},
+                    result={
+                        "ok": False,
+                        "error": {
+                            "code": "old_text_not_found",
+                            "message": "old_text was not found",
+                        },
+                    },
                 ),
                 ToolCallStarted(name="Bash", call_id="b1", arguments={"command": "pytest"}),
                 ToolCallFinished(
                     name="Bash",
                     call_id="b1",
                     ok=True,
-                    result={"ok": True, "data": {"exit_code": 1, "stdout": "", "stderr": "1 failed\n"}},
+                    result={
+                        "ok": True,
+                        "data": {"exit_code": 1, "stdout": "", "stderr": "1 failed\n"},
+                    },
                 ),
                 ToolCallStarted(name="Bash", call_id="b2", arguments={"command": "sleep 1000"}),
                 ToolCallFinished(

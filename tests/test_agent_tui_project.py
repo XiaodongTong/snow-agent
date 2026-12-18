@@ -222,7 +222,7 @@ def test_loading_empty_refresh_and_cancel(home, monkeypatch):
 
     async def scenario():
         async with app.run_test(size=(80, 24)) as pilot:
-            original = app.session
+            original = app.created_sessions[0]
             picker = await _open(app, pilot)
             await wait_until(lambda: bool(calls), pilot)
             status = app.screen.query_one("#project-status", Static)
@@ -247,7 +247,7 @@ def test_loading_empty_refresh_and_cancel(home, monkeypatch):
             await wait_until(lambda: picker.option_count == 2, pilot)
             assert "new-project" in str(picker.options[1].prompt)
             await pilot.press("escape")
-            assert app.session is original
+            assert app.created_sessions == [original]
             assert app.workspace_path == workspace
 
     try:
@@ -266,8 +266,8 @@ def test_project_switch_from_subdirectory_and_back(home):
 
     async def scenario():
         async with app.run_test(size=(80, 24)) as pilot:
-            controller = app._chat.runtime._persistence
-            original = app.session
+            controller = app._chat.runtime._state.binding.persistence
+            original = app.created_sessions[0]
             original_id = controller.session_id
             app.submit_message("first turn")
             await wait_until(lambda: not app.turn_running, pilot)
@@ -286,7 +286,7 @@ def test_project_switch_from_subdirectory_and_back(home):
             assert picker.virtual_size.height == 9
             assert picker.highlighted == 0
             await pilot.press("enter")
-            assert app.session is original and app.workspace_path == workspace
+            assert app.created_sessions == [original] and app.workspace_path == workspace
 
             picker = await _open(app, pilot)
             await wait_until(lambda: picker.option_count == 3, pilot)
@@ -305,11 +305,14 @@ def test_project_switch_from_subdirectory_and_back(home):
             await pilot.press("enter")
             await wait_until(lambda: app.workspace_path == target, pilot)
             assert app._input.has_focus
-            assert app.workspace_path == app._chat.workspace == app._chat.runtime._tools.root == target
-            assert app._chat.runtime._tools.interaction.attached
+            assert app.workspace_path == app._chat.workspace
+            assert app._chat.runtime._state.binding.tools.root == target
+            assert app._chat.runtime._state.binding.tools.interaction.attached
             assert app._chat.mode == "auto"
             assert app._branch == "topic" and "~/tools/demo" in last_screen(app)
-            assert app.session is not original and not app.session.conversation_history
+            assert app.created_sessions[-1] is not original and not (
+                app.created_sessions[-1].conversation_history
+            )
             assert controller.session_id != original_id
             assert controller.cwd == str(target) and not controller.persisted
             assert controller.store.latest_session_for_cwd(str(workspace)).session_id == original_id
@@ -342,13 +345,13 @@ def test_stale_selection_keeps_workspace_and_session(home):
 
     async def scenario():
         async with app.run_test() as pilot:
-            original = app.session
+            original = app.created_sessions[0]
             picker = await _open(app, pilot)
             await wait_until(lambda: picker.option_count == 2, pilot)
             target.rename(home / "moved")
             await pilot.press("down", "enter")
             assert "project_missing" in transcript(app)
-            assert app.session is original and app.workspace_path == workspace
+            assert app.created_sessions == [original] and app.workspace_path == workspace
 
     asyncio.run(scenario())
 

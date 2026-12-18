@@ -3,10 +3,10 @@
 ``agent run`` is exercised through two seams so no network and no provider
 HTTP call happens: ``snow_agent.core.agent_loop.build_adapter`` is
 patched with a scripted adapter (the real loop and workspace tools still
-run), and ``snow_agent.core.services.agent_run._build_session`` is patched with a
-scripted session for the failure/cancellation envelopes. Key material uses a
-planted fake marker; the hygiene test reuses the log-capture pattern from
-``tests/test_no_secret_leak.py``.
+run), and ``snow_agent.core.agent_runtime.session.assembly.build_root_session``
+is patched with a scripted session for the failure/cancellation envelopes.
+Key material uses a planted fake marker; the hygiene test reuses the
+log-capture pattern from ``tests/test_no_secret_leak.py``.
 """
 
 from __future__ import annotations
@@ -22,8 +22,9 @@ from typing import Any
 import pytest
 
 from snow_agent.cli.app import run_cli
-from snow_agent.core import agent_loop, services
+from snow_agent.core import agent_loop
 from snow_agent.core.agent_loop import TurnCancelled, TurnFailed, TurnFinished
+from snow_agent.core.agent_runtime.session import assembly as session_assembly
 from snow_agent.core.agent_tools import FileChange
 from snow_agent.core.model_adapter import AssistantDone, StreamDone
 from snow_agent.core.model_adapter import TextDelta as AdapterTextDelta
@@ -180,7 +181,7 @@ class ScriptedSession:
 
 @pytest.fixture
 def scripted_session(monkeypatch: pytest.MonkeyPatch):
-    """Patch services.agent_run._build_session; returns an installer for event scripts."""
+    """Patch the runtime's root-session factory; returns an event-script installer."""
     holders: list[ScriptedSession] = []
 
     def install(events: list[Any]):
@@ -192,7 +193,7 @@ def scripted_session(monkeypatch: pytest.MonkeyPatch):
             holders.append(session)
             return session
 
-        monkeypatch.setattr(services.agent_run, "_build_session", factory)
+        monkeypatch.setattr(session_assembly, "build_root_session", factory)
         return holders
 
     return install
@@ -1609,7 +1610,7 @@ def test_call_session_factory_passes_accepted_kwargs():
         del entry, tools
         return (limits, primer, thinking, initial_history, session_id)
 
-    assert services.agent_run._call_session_factory(
+    assert session_assembly.call_session_factory(
         factory, "entry", "tools", limits=1, primer="p", thinking="th",
         initial_history=("h",), session_id="s-1",
     ) == (1, "p", "th", ("h",), "s-1")
@@ -1620,7 +1621,7 @@ def test_call_session_factory_drops_rejected_kwargs():
         del entry, tools
         return (limits, primer)
 
-    assert services.agent_run._call_session_factory(
+    assert session_assembly.call_session_factory(
         factory, "entry", "tools", primer="p", thinking="th", session_id="s-1",
     ) == (None, "p")
 
@@ -1630,4 +1631,4 @@ def test_call_session_factory_legacy_positional_shape():
         del entry, tools
         return (limits, primer)
 
-    assert services.agent_run._call_session_factory(factory, "entry", "tools") == (None, None)
+    assert session_assembly.call_session_factory(factory, "entry", "tools") == (None, None)

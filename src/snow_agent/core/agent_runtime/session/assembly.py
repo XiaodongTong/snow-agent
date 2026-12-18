@@ -8,9 +8,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..agent_capability_tools import AgentTools
-from ..agent_goal_verify import REVIEWER_PRIMER, ReadOnlyAgentTools
-from ..agent_models import (
+from ...agent_capability_tools import AgentTools
+from ...agent_goal_verify import REVIEWER_PRIMER, ReadOnlyAgentTools
+from ...agent_models import (
     ModelEntry,
     ModelsConfig,
     ThinkingChoice,
@@ -20,11 +20,11 @@ from ..agent_models import (
     select_model,
     select_reasoning,
 )
-from ..agent_prompt import DEFAULT_SYSTEM_PROMPT
-from ..agent_rules import chat_rules as load_chat_rules
-from ..agent_sessions import open_or_resume_session
-from ..errors import SnowError
-from .state import RuntimeSpec, SessionInfo
+from ...agent_prompt import DEFAULT_SYSTEM_PROMPT
+from ...agent_rules import chat_rules as load_chat_rules
+from ...agent_sessions import open_or_resume_session
+from ...errors import SnowError
+from ..state import RuntimeSpec, SessionInfo
 
 
 def resolved_thinking(
@@ -32,6 +32,11 @@ def resolved_thinking(
 ) -> ThinkingChoice | None:
     """A model with intensities always runs on one of them."""
     return default_thinking(entry) if thinking is None else thinking
+
+
+def resolve_session_factory(factory: Callable[..., Any] | None) -> Callable[..., Any]:
+    """Resolve the effective root-session factory at call time."""
+    return factory or build_root_session
 
 
 def build_root_tools(
@@ -64,7 +69,7 @@ def build_root_session(
     chat_rules: bool = False,
 ) -> Any:
     """Construct the real root :class:`AgentSession` with explicit host differences."""
-    from ..agent_loop import AgentSession
+    from ...agent_loop import AgentSession
 
     effective_primer = primer
     if effective_primer is None:
@@ -103,18 +108,6 @@ def call_session_factory(
     chat_rules: bool = False,
 ) -> Any:
     """Invoke a root-session factory, forwarding only the keyword args it accepts."""
-    if factory is build_root_session:
-        return build_root_session(
-            entry,
-            tools,
-            limits=limits,
-            primer=primer,
-            thinking=thinking,
-            initial_history=initial_history,
-            session_id=session_id,
-            system_prompt=system_prompt,
-            chat_rules=chat_rules,
-        )
     try:
         params = inspect.signature(factory).parameters
     except (TypeError, ValueError):
@@ -160,7 +153,7 @@ def build_reviewer_session(
         else:
             session = factory(entry, tools)
     else:
-        from ..agent_loop import AgentSession
+        from ...agent_loop import AgentSession
 
         session = AgentSession(entry, tools, primer=REVIEWER_PRIMER)
     return session, read_api_key(entry)
@@ -219,7 +212,7 @@ def make_session_info(
     )
 
 
-def _fresh_primer(tools: Any) -> str | None:
+def fresh_primer(tools: Any) -> str | None:
     primer_fn = getattr(tools, "primer", None)
     return primer_fn() if callable(primer_fn) else None
 
@@ -327,13 +320,13 @@ def open_runtime_session(spec: RuntimeSpec) -> AssembledSession:
             if isinstance(tool_root, Path):
                 cwd = tool_root.resolve()
 
-        factory = spec.session_factory or build_root_session
+        factory = resolve_session_factory(spec.session_factory)
         session_id = getattr(persistence, "session_id", None) if persistence is not None else None
         session = call_session_factory(
             factory,
             entry,
             tools,
-            primer=_fresh_primer(tools),
+            primer=fresh_primer(tools),
             thinking=thinking,
             initial_history=initial_history,
             session_id=session_id,
@@ -385,7 +378,9 @@ __all__ = [
     "build_root_session",
     "build_root_tools",
     "call_session_factory",
+    "fresh_primer",
     "make_session_info",
     "open_runtime_session",
+    "resolve_session_factory",
     "resolved_thinking",
 ]

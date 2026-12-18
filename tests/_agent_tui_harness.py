@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-
 from textual.widgets import OptionList, TextArea
 
 from snow_agent.core.agent_loop import SteerInjected
@@ -159,19 +158,30 @@ def make_app(
 
     ``reviewer_factory`` optionally provides the goal reviewer sessions
     (signature ``(entry, tools) -> session``); without it the goal loop
-    builds real reviewer sessions.
+    builds real reviewer sessions. Every session the factory hands out is
+    recorded on the app as ``created_sessions`` (hand-out order), so tests
+    hold the session objects themselves.
     """
     workspace = tmp_path / "ws"
     workspace.mkdir(exist_ok=True)
-    return tui.AgentTuiApp(
+
+    def factory(entry: ModelEntry, tools: Any, thinking: Any = None) -> Any:
+        session = sessions[entry.id]
+        created.append(session)
+        return session
+
+    created: list[Any] = []
+    app = tui.AgentTuiApp(
         entries=(first, second),
         entry=first,
         tools=WorkspaceTools(workspace),
         workspace=workspace,
-        session_factory=lambda entry, tools, thinking=None: sessions[entry.id],
+        session_factory=factory,
         reviewer_factory=reviewer_factory,
         config_path=isolated_models_path(tmp_path, first, second),
     )
+    app.created_sessions = created
+    return app
 
 
 
@@ -274,16 +284,26 @@ def make_grouped_entries(tmp_path: Path) -> tuple[ModelEntry, ModelEntry]:
 def make_grouped_app(
     tmp_path: Path, sessions: dict[str, FakeTuiSession], first: ModelEntry, second: ModelEntry
 ) -> Any:
+    """Like :func:`make_app`; hand-outs recorded on ``app.created_sessions``."""
     workspace = tmp_path / "ws"
     workspace.mkdir(exist_ok=True)
-    return tui.AgentTuiApp(
+
+    def factory(entry: ModelEntry, tools: Any, thinking: Any = None) -> Any:
+        session = sessions[entry.id]
+        created.append(session)
+        return session
+
+    created: list[Any] = []
+    app = tui.AgentTuiApp(
         entries=(first, second),
         entry=first,
         tools=WorkspaceTools(workspace),
         workspace=workspace,
-        session_factory=lambda entry, tools, thinking=None: sessions[entry.id],
+        session_factory=factory,
         config_path=isolated_models_path(tmp_path, first, second),
     )
+    app.created_sessions = created
+    return app
 
 
 

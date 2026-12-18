@@ -14,7 +14,6 @@ from typing import Any
 
 from .agent_events import CompactionProgress, ModelRecoveryWait
 from .agent_goal import (
-    STOP_USER_INTERRUPTED,
     GoalBudget,
     GoalCriteria,
     GoalStateMachine,
@@ -23,20 +22,12 @@ from .agent_goal import (
 )
 from .agent_runtime import (
     ONESHOT_CAPABILITIES,
-    STOP_ERROR_CODES,
     AgentRuntime,
     GoalEventObserved,
     RuntimeEvent,
     RuntimeSpec,
-    budget_next_steps,
-    goal_stop_error,
 )
 from .errors import SnowError
-
-#: Re-exported for compatibility with callers referencing the error map.
-_STOP_ERROR_CODES = STOP_ERROR_CODES
-_budget_next_steps = budget_next_steps
-_stop_error = goal_stop_error
 
 
 def _watch_sigint(loop: asyncio.AbstractEventLoop, callback: Callable[[], None]) -> bool:
@@ -128,24 +119,7 @@ def agent_run_goal(
         outcome = asyncio.run(_drive())
     except KeyboardInterrupt:
         snap = runtime.snapshot()
-        machine = runtime._goal
-        if machine is not None and machine.status in ("working", "verifying"):
-            machine.pause(STOP_USER_INTERRUPTED)
-        cancelled = (
-            goal_stop_error(
-                machine,
-                runtime.session_id,
-                runtime._changed_files_from_tools(),
-                code="goal_cancelled",
-                runner=runtime._last_goal_runner,
-            )
-            if machine is not None
-            else SnowError(
-                "goal_cancelled",
-                "The goal loop was interrupted before finishing.",
-                details={"session_id": runtime.session_id},
-            )
-        )
+        cancelled = runtime.goal_interruption_error()
         attach_requested_usage(cancelled.details, snap.usage)
         runtime.close_sync()
         raise cancelled from None

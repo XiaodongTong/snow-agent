@@ -58,7 +58,7 @@ def test_app_builds_inline_with_banner_status_and_workspace(tmp_path: Path) -> N
             assert "/ commands" not in transcript(app) and "? help" not in transcript(app)
             assert app.workspace_path == app._chat.workspace == (tmp_path / "ws").resolve()
             assert app.turn_running is False
-            assert app.session is sessions[first.id]
+            assert app.created_sessions == [sessions[first.id]]
             status = app.query_one("#status", Static)
             assert str(status.content) == "" and status.display is False  # idle: no activity row
             assert str(app.query_one("#status-model", Static).content) == "gpt-6-luna · auto"
@@ -327,7 +327,7 @@ def test_escape_does_not_stop_running_turn_and_ctrl_c_stops(tmp_path: Path) -> N
             assert "no files changed" not in transcript(app)
 
             # Another key cancels the exit window; the next turn keeps the same session
-            assert app.session is session
+            assert app.created_sessions == [session]
             box.text = "follow-up"
             await pilot.press("enter")
             await wait_until(lambda: not app.turn_running, pilot)
@@ -868,7 +868,9 @@ def test_slash_menu_filters_and_tab_completes(tmp_path: Path) -> None:
             assert len({span.style for span in menu.content.spans}) > 1
             await type_text(pilot, "he")
             await pilot.pause()
-            assert str(menu.content).split() == ["›", "/help", "show", "commands", "and", "key", "help"]
+            assert str(menu.content).split() == [
+                "›", "/help", "show", "commands", "and", "key", "help",
+            ]
             # tab completes the highlighted candidate
             await pilot.press("tab")
             await pilot.pause()
@@ -918,7 +920,8 @@ def test_slash_menu_scrolls_through_all_commands(tmp_path: Path) -> None:
             await pilot.press("up")  # wrap to the last candidate
             await pilot.pause()
             assert "› /quit" in str(menu.content)
-            assert f"{len(CHAT_COMMANDS) - 3}–{len(CHAT_COMMANDS)} of {len(CHAT_COMMANDS)}" in str(menu.content)
+            expected = f"{len(CHAT_COMMANDS) - 3}–{len(CHAT_COMMANDS)} of {len(CHAT_COMMANDS)}"
+            assert expected in str(menu.content)
             await pilot.press("down")
             await pilot.pause()
             assert "› /help" in str(menu.content)
@@ -1078,7 +1081,7 @@ def test_clear_resets_model_context_and_reprints_the_banner(tmp_path: Path) -> N
         session_factory=pool,
     )
     # seed the first session with a finished turn
-    app.session.turns = [[TurnFinished("before clear", ())]]
+    pool.created[0].turns = [[TurnFinished("before clear", ())]]
 
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
@@ -1086,7 +1089,7 @@ def test_clear_resets_model_context_and_reprints_the_banner(tmp_path: Path) -> N
             box = app.query_one("#input", TextArea)
             box.focus()
             await pilot.pause()
-            old_session = app.session
+            old_session = pool.created[0]
             await type_text(pilot, "hello")
             await press_enter_and_finish(app, pilot)
             assert "❯ hello" in transcript(app)
@@ -1099,7 +1102,7 @@ def test_clear_resets_model_context_and_reprints_the_banner(tmp_path: Path) -> N
             assert "model context reset" not in transcript(app)
             before, after = transcript(app).rsplit(f"snow-agent {snow_agent_version}", 1)
             assert "before clear" in before and "before clear" not in after
-            assert app.session is not old_session
+            assert pool.created[-1] is not old_session
             assert old_session.turn_texts == ["hello"]
             # the next turn hits the fresh session (empty protocol history)
             await type_text(pilot, "next")
@@ -1428,7 +1431,7 @@ def test_clear_refused_with_pending_steer(tmp_path: Path) -> None:
                 "recall pending messages (↑)" in line for line in transcript_lines(app)
             )
             assert [item.text for item in app.pending_steers] == ["steer pending"]
-            assert app.session is session  # the conversation was not reset
+            assert app.created_sessions == [session]  # the conversation was not reset
 
     asyncio.run(scenario())
 

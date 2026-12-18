@@ -40,20 +40,30 @@ QUESTION_TWO = "How are migrations run?"
 
 
 def make_plan_app(tmp_path: Path) -> Any:
-    """The real app on a real tool set (channel included) and real sessions."""
+    """The real app on a real tool set (channel included) and real sessions.
+
+    The session the factory builds is recorded on ``app.created_sessions``.
+    """
     first, second = make_entries(tmp_path)
     workspace = tmp_path / "ws"
     workspace.mkdir()
-    return tui.AgentTuiApp(
+
+    def factory(entry: Any, tools: Any, thinking: Any = None) -> Any:
+        session = AgentSession(entry, tools, primer=tools.primer())
+        created.append(session)
+        return session
+
+    created: list[Any] = []
+    app = tui.AgentTuiApp(
         entries=(first, second),
         entry=first,
         tools=AgentTools(workspace, config_dir=tmp_path / "config"),
         workspace=workspace,
-        session_factory=lambda entry, tools, thinking=None: AgentSession(
-            entry, tools, primer=tools.primer()
-        ),
+        session_factory=factory,
         config_path=isolated_models_path(tmp_path, first, second),
     )
+    app.created_sessions = created
+    return app
 
 
 async def send(app: Any, pilot: Any, text: str) -> None:
@@ -124,20 +134,20 @@ def test_shift_tab_switches_modes_and_the_badge_and_help_follow(tmp_path: Path) 
             assert badge(app) == "gpt-6-luna · auto"
             assert ("Mode", "Auto") in app._session_info()
             await enter_plan_mode(app, pilot)
-            assert app._chat.mode == app.session.mode == PLAN
+            assert app._chat.mode == PLAN
             assert badge(app) == "gpt-6-luna · plan"
             assert ("Mode", "Plan") in app._session_info()
             assert "Plan mode · read-only research and questions" in "\n".join(
                 transcript_lines(app)
             )
             # the read-only set, and now the two Plan tools with the chat as host
-            offered = names(app.session._schemas())
+            offered = names(app.created_sessions[0]._schemas())
             assert "Write" not in offered and "Bash" not in offered
             assert offered[-3:] == [QUESTION_TOOL, PLAN_TOOL, "Subagent"]
             await pilot.press("shift+tab")
             await wait_until(lambda: app._chat.mode == AUTO, pilot)
             assert badge(app) == "gpt-6-luna · auto"
-            assert names(app.session._schemas())[-1] == "Subagent"
+            assert names(app.created_sessions[0]._schemas())[-1] == "Subagent"
             await pilot.press("question_mark")
             await pilot.pause()
             help_text = card_text(app)
@@ -186,7 +196,7 @@ def test_a_new_session_returns_to_auto(
             await enter_plan_mode(app, pilot)
             await send(app, pilot, "/new")
             await pilot.pause()
-            assert app._chat.mode == app.session.mode == AUTO
+            assert app._chat.mode == AUTO
             assert badge(app) == "gpt-6-luna · auto"
 
     asyncio.run(scenario())
@@ -366,7 +376,7 @@ def test_a_question_parks_the_turn_and_the_summary_stays_in_the_transcript(
             assert f"Storage: {QUESTION_ONE}\n→ SQLite" in joined
             assert f"Migrations: {QUESTION_TWO}\n→ Alembic" in joined
             assert "SQLite with Alembic and manual migrations" in joined
-            assert app._plan.card_open() is False and app.session.mode == PLAN
+            assert app._plan.card_open() is False and app._chat.mode == PLAN
             assert app.query_one("#input", TextArea).has_focus
 
     asyncio.run(scenario())
@@ -409,7 +419,7 @@ def test_dismissing_the_question_tells_the_model_and_the_turn_goes_on(
             assert "turn cancelled" not in joined.lower()
             assert not app._plan.card_open() and not app._exit_window_open
             assert app._chat.pending_interaction is None
-            assert app._chat.runtime._tools.interaction.pending is None
+            assert app._chat.runtime._state.binding.tools.interaction.pending is None
 
     asyncio.run(scenario())
 
@@ -434,7 +444,7 @@ def test_an_approved_plan_switches_to_auto_inside_the_turn_and_is_implemented(
             await wait_until(lambda: not app.turn_running, pilot)
             await pilot.pause()
             assert (app.workspace_path / "out.txt").read_text(encoding="utf-8") == "done\n"
-            assert app._chat.mode == app.session.mode == AUTO
+            assert app._chat.mode == AUTO
             assert badge(app).startswith("gpt-6-luna · auto")
             joined = "\n".join(transcript_lines(app))
             assert "plan approved · implementing in Auto mode" in joined

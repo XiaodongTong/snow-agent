@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-
 from textual.widgets import Input, OptionList, Static, TextArea
 
 from _agent_tui_harness import (
@@ -165,7 +164,7 @@ def test_model_picker_keyboard_nav_and_thinking_direct_select_keeps_history(
             await pilot.press("enter")
             await wait_until(lambda: app.current_entry.id == second.id, pilot)
             assert app.current_thinking.effort == "high"
-            assert app.session is shared  # existing session history preserved
+            assert app.created_sessions == [shared]  # existing session history preserved
 
     asyncio.run(scenario())
 
@@ -242,7 +241,7 @@ def test_model_picker_confirms_thinking_and_switch(tmp_path: Path) -> None:
             status_model = str(app.query_one("#status-model", Static).content)
             assert "glm-4.7 · high" in status_model  # model and intensity, no provider
             assert "zhipu" not in status_model and "thinking:" not in status_model
-            assert app.session is shared  # protocol-neutral history kept
+            assert app.created_sessions == [shared]  # protocol-neutral history kept
             assert banner_count(app) == 1
             assert transcript_lines(app) == [
                 *startup, "Switched to zhipu/glm-4.7 (thinking: high)."
@@ -429,7 +428,7 @@ def test_direct_switch_applies_the_targets_default_level(tmp_path: Path) -> None
             await focus_and_enter(pilot, thinking)
             await wait_until(lambda: app.current_entry.id == second.id, pilot)
             assert app.current_thinking.effort == "low"
-            assert app.session.thinking.effort == "low"  # the live session got it
+            assert sessions[first.id].thinking.effort == "low"  # the live session got it
 
     asyncio.run(scenario())
 
