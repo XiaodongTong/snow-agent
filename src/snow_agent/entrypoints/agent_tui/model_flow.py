@@ -103,8 +103,7 @@ class ModelFlow:
         failed (the failure line is posted here).
         """
         try:
-            if not self._app._chat.switch_model(entry, thinking):
-                return False
+            result = self._app._chat.switch_model_result(entry, thinking, remember_default=True)
         except SnowError as err:
             self._app._writer.post_line(
                 f"Switch to {entry.id} failed ({err.code}); keeping {self._app.current_entry.id}.",
@@ -116,13 +115,13 @@ class ModelFlow:
                 f"Switch to {entry.id} failed; keeping {self._app.current_entry.id}.", "error"
             )
             return None
-        from ...core.agent_sessions import remember_model_selection
-
-        try:
-            remember_model_selection(self._app._config_path, entry.id, self._app.current_thinking)
-        except SnowError as err:
-            self._app._writer.post_line(f"default model not saved ({err.code}).", "error")
-        else:
+        if not result.changed:
+            return False
+        if result.default_error is not None:
+            self._app._writer.post_line(
+                f"default model not saved ({result.default_error.code}).", "error"
+            )
+        elif result.default_saved:
             self._app._default_model_id = entry.id
         note = f"Switched to {entry.id}."
         if self._app.current_thinking is not None:

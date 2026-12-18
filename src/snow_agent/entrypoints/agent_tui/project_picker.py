@@ -16,7 +16,6 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.widgets import Input, OptionList, Static
 
-from ...core.agent_capability_tools import AgentTools
 from ...core.agent_projects import (
     RepoStatus,
     current_project,
@@ -24,6 +23,7 @@ from ...core.agent_projects import (
     load_projects,
     read_repo_statuses,
 )
+from ...core.agent_runtime import SessionInfo
 from ...core.errors import SnowError
 from .inline_card import InlineCardScreen, PickerList, PickerOption
 from .palette import SNOW_COLORS
@@ -346,25 +346,23 @@ class ProjectCommand:
         app._input.focus()
         if path is None or app._session_commands.switch_blocked("switch projects"):
             return
+
+        def _after_switch(info: SessionInfo) -> None:
+            app._turn_tail.clear_history()
+            app._workspace = info.cwd
+            app._workspace_path_label = workspace_path_label(info.cwd)
+            app._branch = fast_branch(info.cwd)
+            app._check_branch()
+            app._input.reset_recall()
+            app._session_changed()
+            app._screen_reset.start()
+
         try:
             if path != self._standalone and not is_project(path):
                 raise SnowError("project_missing", "Project unavailable. Use /project to refresh.")
-            tools = AgentTools(path, model_config_path=app._config_path)
-            if app._chat.after_subagent_shutdown(lambda: self._picked(path)):
-                return
-            app._chat.start_new_session(tools=tools)
+            app._chat.request_switch_to_new(
+                workspace=path, kind="project", on_done=_after_switch
+            )
         except SnowError as err:
             message = app._session_commands.command_error_text(err, "/project")
             app._writer.post_line(message, "error")
-            return
-        app._turn_tail.clear_history()
-        app._plan.unmount()
-        app._tools = tools
-        app._plan.mount()
-        app._workspace = tools.root
-        app._workspace_path_label = workspace_path_label(tools.root)
-        app._branch = fast_branch(tools.root)
-        app._check_branch()
-        app._input.reset_recall()
-        app._session_changed()
-        app._screen_reset.start()

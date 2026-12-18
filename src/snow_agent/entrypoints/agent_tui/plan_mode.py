@@ -25,7 +25,6 @@ from ...core.agent_plan import (
     PLAN,
     PLAN_TOOL,
     QUESTION_TOOL,
-    InteractionChannel,
     InteractionRequest,
 )
 from ...core.errors import SnowError
@@ -353,29 +352,16 @@ class PlanScreen(_ChoiceCard):
 class PlanModeHost:
     """The chat's side of Plan mode.
 
-    :meth:`mount` binds the chat to the tool set's interaction channel: the
-    model's ``AskUserQuestion`` / ``SubmitPlan`` call parks there until the
-    card answers. :meth:`toggle` is the shift+tab switch between the modes.
+    Presents :class:`QuestionScreen` and :class:`PlanScreen` cards when the
+    runtime emits :class:`InteractionRequested` and forwards the user's raw
+    choice back via :meth:`ChatSession.respond_interaction`. Permission and
+    mode transitions live in :class:`AgentRuntime`.
     """
 
     def __init__(self, app: Any) -> None:
         self._app = app
         self._card: _ChoiceCard | None = None
         self._request: InteractionRequest | None = None
-
-    @property
-    def _channel(self) -> InteractionChannel | None:
-        return getattr(self._app._tools, "interaction", None)
-
-    def mount(self) -> None:
-        channel = self._channel
-        if channel is not None:
-            channel.bind(self._notify)
-
-    def unmount(self) -> None:
-        channel = self._channel
-        if channel is not None:
-            channel.unbind(self._notify)
 
     def toggle(self) -> None:
         """shift+tab: Auto and Plan. A running turn keeps its mode, so the
@@ -404,8 +390,7 @@ class PlanModeHost:
         """Close the card once its request is gone, i.e. the turn was stopped."""
         if self._card is None or self._app.screen is not self._card:
             return
-        channel = self._channel
-        pending = channel.pending if channel is not None else None
+        pending = self._app._chat.pending_interaction
         request = self._request
         if pending is None or request is None or pending.id != request.id:
             self._card.dismiss(None)
@@ -416,14 +401,6 @@ class PlanModeHost:
         if name == PLAN_TOOL:
             self._app._writer.show_plan(str(arguments.get("plan") or ""))
         self._app._turn_tail.flush()
-
-    def _notify(self, request: InteractionRequest) -> None:
-        """Tool-thread side of the channel: hand the request to the UI thread.
-        Raising here parks nothing: the tool gets ``interaction_unavailable``."""
-        app = self._app
-        if app._closed or not app._running:
-            raise RuntimeError("The chat is closing.")
-        app.call_from_thread(self.open_request, request)
 
     def open_request(self, request: InteractionRequest) -> None:
         self._request = request
@@ -439,39 +416,36 @@ class PlanModeHost:
         self._card = None
         self._app._input.focus()
         request, self._request = self._request, None
-        channel = self._channel
-        if request is None or channel is None:
+        if request is None:
             return
-        answer, rows = self._resolve(request, result or {})
-        channel.respond(request.id, answer)
-        self._app._writer.post_exchange(rows)
+        payload = result or {}
+        if self._app._chat.respond_interaction(request.id, payload):
+            rows = self._summary_rows(request, payload)
+            self._app._writer.post_exchange(rows)
 
-    def _resolve(
+    def _summary_rows(
         self, request: InteractionRequest, result: dict[str, Any]
-    ) -> tuple[dict[str, Any], list[tuple[str, str]]]:
-        """The tool's answer and the lines the transcript keeps for it."""
+    ) -> list[tuple[str, str]]:
+        """The transcript summary lines for a resolved interactive card."""
         if request.tool == QUESTION_TOOL:
             answers = result.get("answers") or []
             if not answers:
-                return {"answers": []}, [("question dismissed", "note")]
+                return [("question dismissed", "note")]
             rows = []
             for item in answers:
                 answer = " · ".join(item.get("answer") or ()) or "no answer"
                 rows.append((f"{item['header']}: {item['question']}", "note"))
                 rows.append((f"→ {answer}", "user"))
-            return {"answers": answers}, rows
+            return rows
         decision = result.get("decision", "revise")
-        if decision in ("execute", "save"):
-            self._app._chat.switch_mode(AUTO, during_turn=True)
-            path = result.get("path")
-            summary = "plan approved · implementing in Auto mode"
-            if decision == "save":
-                summary = f"plan approved · saving to {path}"
-            return result, [(summary, "user")]
+        if decision == "execute":
+            return [("plan approved · implementing in Auto mode", "user")]
+        if decision == "save" and result.get("path"):
+            return [(f"plan approved · saving to {result['path']}", "user")]
         feedback = result.get("feedback")
         if not feedback:
-            return {"decision": "revise"}, [("plan kept open", "note")]
-        return result, [(f"plan kept open · feedback: {feedback}", "user")]
+            return [("plan kept open", "note")]
+        return [(f"plan kept open · feedback: {feedback}", "user")]
 
 
 __all__ = ["PlanModeHost", "PlanScreen", "QuestionScreen"]

@@ -403,13 +403,13 @@ def test_search_changes_in_the_session_apply_to_the_next_search(
     )
     monkeypatch.setattr(SEARCH_PROVIDERS["tavily"], "endpoint", server.url("/tavily"))
     monkeypatch.setattr(SEARCH_PROVIDERS["exa"], "endpoint", server.url("/exa"))
-    app, _tools = make_app(tmp_path, {})
+    app, tools = make_app(tmp_path, {})
     query = {"query": "latest ai news"}
 
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
-            before = app._tools.execute("WebSearch", query)
+            before = tools.execute("WebSearch", query)
             assert before["error"]["code"] == "web_search_unconfigured"
 
             async def add(provider_id: str, key: str, label: str) -> None:
@@ -422,7 +422,7 @@ def test_search_changes_in_the_session_apply_to_the_next_search(
             await pilot.press("down", "enter")
             await add_key(pilot, app, TAVILY_KEY)
             await wait_until(lambda: "Saved the Tavily" in transcript(app), pilot)
-            served = app._tools.execute("WebSearch", query)
+            served = tools.execute("WebSearch", query)
             assert (served["ok"], served["data"]["provider"]) == (True, "tavily")
             assert served["data"]["results"] == [
                 {"title": "News", "url": "https://news.example/one", "snippet": "Snippet"}
@@ -432,15 +432,15 @@ def test_search_changes_in_the_session_apply_to_the_next_search(
             await pilot.press("down", "enter")
             await type_text(pilot, "unsaved-key")
             await pilot.press("ctrl+c", "ctrl+c")
-            assert app._tools.execute("WebSearch", query)["data"]["provider"] == "tavily"
+            assert tools.execute("WebSearch", query)["data"]["provider"] == "tavily"
             assert server.seen("/tavily")[-1].headers["authorization"] == f"Bearer {TAVILY_KEY}"
 
             await add("exa", EXA_KEY, "Exa")  # a second provider leaves the default alone
-            assert app._tools.execute("WebSearch", query)["data"]["provider"] == "tavily"
+            assert tools.execute("WebSearch", query)["data"]["provider"] == "tavily"
 
             await run_command(app, pilot, "/search default exa")
             await wait_until(lambda: "Default search provider: exa" in transcript(app), pilot)
-            chosen = app._tools.execute("WebSearch", query)
+            chosen = tools.execute("WebSearch", query)
             assert chosen["data"]["provider"] == "exa"
             assert chosen["data"]["results"] == [
                 {
@@ -454,7 +454,7 @@ def test_search_changes_in_the_session_apply_to_the_next_search(
             await run_command(app, pilot, "/search remove exa")
             removed = "Removed search provider 'exa'; the default is now tavily"
             await wait_until(lambda: removed in transcript(app), pilot)
-            assert app._tools.execute("WebSearch", query)["data"]["provider"] == "tavily"
+            assert tools.execute("WebSearch", query)["data"]["provider"] == "tavily"
 
             text = transcript(app)
             assert TAVILY_KEY not in text and EXA_KEY not in text

@@ -591,7 +591,7 @@ def test_resume_by_id_switches_sessions_and_keeps_disk_state(
             text = transcript(app)
             assert f"resumed {sid_b} · 1 turns ·" in text
             assert "❯ older conversation" in text
-            controller = app._persistence
+            controller = app._chat.runtime._persistence
             assert controller.session_id == sid_b and controller.persisted
             # the previously open session stays complete on disk
             meta = store.get_session_meta(sid_a)
@@ -697,7 +697,7 @@ def test_resume_browses_every_workspace_page_and_filters_older_sessions(
             assert str(status.content) == "1/1 · page 1/1"
             assert "Oldest saved chat" in str(options.content)
             await pilot.press("enter")
-            await wait_until(lambda: app._persistence.session_id == oldest, pilot)
+            await wait_until(lambda: app._chat.runtime._persistence.session_id == oldest, pilot)
             assert "❯ Oldest saved chat" in transcript(app)
 
             app._input.text = "/resume"
@@ -716,7 +716,7 @@ def test_resume_browses_every_workspace_page_and_filters_older_sessions(
             await pilot.press("enter")
             await wait_until(lambda: len(app.screen_stack) == 1, pilot)
             assert "Stop the turn (ctrl+c)" in transcript(app)
-            assert app._persistence.session_id == oldest
+            assert app._chat.runtime._persistence.session_id == oldest
             app._chat.request_stop()
             await wait_until(lambda: not app.turn_running, pilot)
 
@@ -750,7 +750,7 @@ def test_new_and_clear_start_unsaved_sessions_and_keep_disk_state(
             assert banner_count(app) == 2
             assert "model context reset" not in transcript(app)
             assert f"previous session {sid} kept on disk." in last_screen(app)
-            controller = app._persistence
+            controller = app._chat.runtime._persistence
             assert controller.persisted is False
             assert controller.session_id != sid
             assert store.get_session_meta(sid).turn_count == 2  # untouched
@@ -803,13 +803,13 @@ def test_session_switches_are_refused_while_running_or_queued(
             await wait_until(lambda: app.turn_running, pilot)
             app.submit_message("queued one")  # waits behind the running turn
             for command in ("/resume", "/new", "/clear", "/project"):
-                before_sid = app._persistence.session_id
+                before_sid = app._chat.runtime._persistence.session_id
                 app._input.text = command
                 await pilot.press("enter")
                 await pilot.pause()
                 text = transcript(app)
                 assert "Stop the turn (ctrl+c)" in text
-                assert app._persistence.session_id == before_sid
+                assert app._chat.runtime._persistence.session_id == before_sid
             app._chat.request_stop()
             await wait_until(lambda: not app.turn_running, pilot)
             # the queued follow-up (paused after the stop) also blocks switches
@@ -847,20 +847,20 @@ def test_failed_and_cancelled_turns_write_nothing(tmp_path: Path, workspace: Pat
             # continuation runs, so waiting on turn_running edges is racy:
             # wait for the transcript / store evidence of the run itself
             await wait_until(lambda: "error[model_auth_failed]" in transcript(app), pilot)
-            assert app._persistence.persisted is False
-            assert store.get_session_meta(app._persistence.session_id) is None
+            assert app._chat.runtime._persistence.persisted is False
+            assert store.get_session_meta(app._chat.runtime._persistence.session_id) is None
             app.session.script = ["cancel"]
             app.submit_message("cancelled turn")
             await wait_until(lambda: "turn cancelled." in transcript(app), pilot)
-            assert app._persistence.persisted is False
-            assert store.get_session_meta(app._persistence.session_id) is None
+            assert app._chat.runtime._persistence.persisted is False
+            assert store.get_session_meta(app._chat.runtime._persistence.session_id) is None
             # the next finished turn is the session's first stored turn
             app.submit_message("good turn")
             await wait_until(
-                lambda: store.get_session_meta(app._persistence.session_id) is not None,
+                lambda: store.get_session_meta(app._chat.runtime._persistence.session_id) is not None,
                 pilot,
             )
-            meta = store.get_session_meta(app._persistence.session_id)
+            meta = store.get_session_meta(app._chat.runtime._persistence.session_id)
             assert meta.turn_count == 1 and meta.message_count == 2
             assert meta.title == "good turn"
 
@@ -924,21 +924,21 @@ def test_resume_errors_keep_current_session_and_lock(tmp_path: Path, workspace: 
             await pilot.pause()
             text = transcript(app)
             assert "session_cwd_mismatch" in text
-            assert app._persistence.session_id == sid
-            assert app._persistence.lock is not None
+            assert app._chat.runtime._persistence.session_id == sid
+            assert app._chat.runtime._persistence.lock is not None
             # a held session: refused with session_in_use
             app._input.text = f"/resume {locked_sid}"
             await pilot.press("enter")
             await pilot.pause()
             text = transcript(app)
             assert "session_in_use" in text
-            assert app._persistence.session_id == sid
+            assert app._chat.runtime._persistence.session_id == sid
             # resuming the session we already hold is a harmless re-open
             app._input.text = f"/resume {sid}"
             await pilot.press("enter")
             await pilot.pause()
             await wait_until(lambda: f"resumed {sid}" in transcript(app), pilot)
-            assert app._persistence.session_id == sid
+            assert app._chat.runtime._persistence.session_id == sid
             # the current session still works end to end
             app.submit_message("still here")
             await wait_until(lambda: not app.turn_running, pilot)
@@ -1055,11 +1055,11 @@ def test_second_enter_steers_and_resumes_a_paused_model_request(
                     [message["content"] for message in request["history"]]
                     for request in fake.requests
                 ] == [["original task"], ["original task", "continue"]]
-                assert SessionStore().load_session(app._persistence.session_id).pending is None
+                assert SessionStore().load_session(app._chat.runtime._persistence.session_id).pending is None
 
         asyncio.run(scenario())
     finally:
-        app._persistence.close()
+        app._chat.runtime._persistence.close()
 
 
 def test_model_switch_keeps_the_paused_request_and_drops_its_deadline(
@@ -1079,12 +1079,12 @@ def test_model_switch_keeps_the_paused_request_and_drops_its_deadline(
         async def scenario() -> None:
             async with app.run_test(size=(80, 24)) as pilot:
                 await pilot.pause()
-                app._persistence.save_pending(pending)
-                app._chat._inbox_paused = True
+                app._chat.runtime._persistence.save_pending(pending)
+                app._chat.runtime._inbox_paused = True
                 assert app._chat.switch_model(second, None) is True
                 assert app.request_paused
                 assert app._chat.pending_request.recovery == Recovery("minute")
-                sid = app._persistence.session_id
+                sid = app._chat.runtime._persistence.session_id
                 assert SessionStore().get_session_meta(sid).model_id == second.id
                 stored = SessionStore().load_session(sid).pending
                 assert stored is not None and stored.recovery.retry_at is None
@@ -1101,7 +1101,7 @@ def test_model_switch_keeps_the_paused_request_and_drops_its_deadline(
 
         asyncio.run(scenario())
     finally:
-        app._persistence.close()
+        app._chat.runtime._persistence.close()
 
 
 def test_unsaved_session_info_and_close_releases_the_lock(
@@ -1285,12 +1285,14 @@ def test_sessions_pty_in_use_refusal_and_recovery(tmp_path: Path) -> None:
 
 
 def test_call_factory_passes_history_and_session_id_when_accepted():
-    from snow_agent.entrypoints.agent_tui.session import _call_factory
+    from snow_agent.core.agent_runtime import call_session_factory
 
     def factory(entry, tools, thinking, initial_history=(), session_id=None):
         return (entry, tools, thinking, initial_history, session_id)
 
-    assert _call_factory(factory, "e", "t", "th", ("h",), session_id="s-1") == (
+    assert call_session_factory(
+        factory, "e", "t", thinking="th", initial_history=("h",), session_id="s-1"
+    ) == (
         "e",
         "t",
         "th",
@@ -1300,18 +1302,20 @@ def test_call_factory_passes_history_and_session_id_when_accepted():
 
 
 def test_call_factory_skips_rejected_kwargs():
-    from snow_agent.entrypoints.agent_tui.session import _call_factory
+    from snow_agent.core.agent_runtime import call_session_factory
 
     def factory(entry, tools, thinking=None):
         return (entry, tools, thinking)
 
-    assert _call_factory(factory, "e", "t", "th", ("h",), session_id="s-1") == ("e", "t", "th")
+    assert call_session_factory(
+        factory, "e", "t", thinking="th", initial_history=("h",), session_id="s-1"
+    ) == ("e", "t", "th")
 
 
 def test_call_factory_empty_history_passes_no_extra_kwargs():
-    from snow_agent.entrypoints.agent_tui.session import _call_factory
+    from snow_agent.core.agent_runtime import call_session_factory
 
     def factory(entry, tools, thinking, initial_history=(), session_id=None):
         return (entry, tools, thinking, initial_history, session_id)
 
-    assert _call_factory(factory, "e", "t", "th") == ("e", "t", "th", (), None)
+    assert call_session_factory(factory, "e", "t", thinking="th") == ("e", "t", "th", (), None)

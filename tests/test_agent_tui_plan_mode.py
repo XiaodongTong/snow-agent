@@ -408,7 +408,8 @@ def test_dismissing_the_question_tells_the_model_and_the_turn_goes_on(
             assert "discarded answer" not in joined
             assert "turn cancelled" not in joined.lower()
             assert not app._plan.card_open() and not app._exit_window_open
-            assert app._tools.interaction.pending is None
+            assert app._chat.pending_interaction is None
+            assert app._chat.runtime._tools.interaction.pending is None
 
     asyncio.run(scenario())
 

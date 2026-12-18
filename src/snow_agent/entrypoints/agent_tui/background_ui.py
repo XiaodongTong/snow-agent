@@ -27,10 +27,7 @@ from textual.containers import Horizontal, Vertical
 from textual.css.query import NoMatches
 from textual.widgets import OptionList, Static
 
-from ...core.agent_background import (
-    BackgroundCommandInfo,
-    BackgroundCommandManager,
-)
+from ...core.agent_background import BackgroundCommandInfo
 from .inline_card import InlineCardScreen, PickerList, PickerOption
 from .palette import SNOW_COLORS
 from .presentation import SEPARATOR, detail_rows, muted
@@ -255,14 +252,28 @@ class BackgroundProcessScreen(InlineCardScreen):
 
     def __init__(
         self,
-        manager: BackgroundCommandManager,
+        source: Any,
         cancel_exit_window: Callable[[], None],
     ) -> None:
         super().__init__(cancel_exit_window)
-        self._manager = manager
+        self._source = source
         self._command_ids: list[str] = []
         self._timer: Any = None
         self._stopping_ids: set[str] = set()
+
+    def _list_all(self, *, include_output: bool = False) -> tuple[BackgroundCommandInfo, ...]:
+        fn = getattr(self._source, "all_background_commands", None) or self._source.all_commands
+        return tuple(fn(include_output=include_output))
+
+    def _get_one(
+        self, command_id: str, *, include_output: bool = True
+    ) -> BackgroundCommandInfo | None:
+        fn = getattr(self._source, "get_background_command", None) or self._source.get_command
+        return fn(command_id, include_output=include_output)
+
+    def _stop_one(self, command_id: str) -> BackgroundCommandInfo | None:
+        fn = getattr(self._source, "stop_background_command", None) or self._source.stop_command
+        return fn(command_id, by_user=True)
 
     def compose(self) -> ComposeResult:
         status = Static("", id="bg-picker-status", classes="card-count", markup=False)
@@ -301,7 +312,7 @@ class BackgroundProcessScreen(InlineCardScreen):
 
     def _populate(self, *, keep_id: str | None = None) -> None:
         picker = self.query_one("#bg-picker-options", PickerList)
-        commands = self._manager.all_commands(include_output=False)
+        commands = self._list_all(include_output=False)
         options: list[PickerOption] = []
         self._command_ids = []
         selected: int | None = None
@@ -341,7 +352,7 @@ class BackgroundProcessScreen(InlineCardScreen):
         except NoMatches:
             return
         cmd_id = self._selected_id()
-        info = self._manager.get_command(cmd_id, include_output=True) if cmd_id else None
+        info = self._get_one(cmd_id, include_output=True) if cmd_id else None
         width = max(16, self.size.width - 8)
         preview.update(_render_modal_preview(info, width))
 
@@ -363,7 +374,7 @@ class BackgroundProcessScreen(InlineCardScreen):
         cmd_id = self._selected_id()
         if not cmd_id:
             return
-        info = self._manager.get_command(cmd_id, include_output=False)
+        info = self._get_one(cmd_id, include_output=False)
         if info is None or info.status != "running":
             self._set_note(f"{cmd_id} is not running.")
             return
@@ -374,7 +385,7 @@ class BackgroundProcessScreen(InlineCardScreen):
         self._populate(keep_id=cmd_id)
 
         def _stop_worker() -> None:
-            self._manager.stop_command(cmd_id, by_user=True)
+            self._stop_one(cmd_id)
             self.app.call_from_thread(self._on_stop_done, cmd_id)
 
         self.run_worker(_stop_worker, thread=True, group=f"bg-stop-{cmd_id}")
@@ -399,13 +410,13 @@ class BackgroundProcessScreen(InlineCardScreen):
 def run_bg_command(app: Any, argument: str) -> None:
     """Dispatch ``/bg [list|show ID|stop ID|stop all]`` against the chat app."""
     writer = app._writer
-    manager: BackgroundCommandManager | None = app._chat.background_manager
-    if manager is None:
+    chat = app._chat
+    if not chat.has_background_support:
         writer.post_line("Background commands are unavailable in this session.", "note")
         return
     parts = argument.strip().split()
     if not parts:
-        commands = manager.all_commands(include_output=False)
+        commands = chat.all_background_commands(include_output=False)
         if not commands:
             writer.post_line("No background commands in this session.", "note")
             return
@@ -413,19 +424,19 @@ def run_bg_command(app: Any, argument: str) -> None:
         def _on_modal_result(result: Any) -> None:
             app._input.focus()
             if isinstance(result, tuple) and len(result) == 2 and result[0] == "inspect":
-                info = manager.get_command(str(result[1]), include_output=True)
+                info = chat.get_background_command(str(result[1]), include_output=True)
                 if info is not None:
                     writer.post_result(f"Background {info.command_id}", format_bg_detail(info))
 
         app.push_screen(
-            BackgroundProcessScreen(manager, app.cancel_exit_window),
+            BackgroundProcessScreen(chat, app.cancel_exit_window),
             _on_modal_result,
         )
         return
 
     sub = parts[0].lower()
     if sub == "list":
-        commands = manager.all_commands(include_output=False)
+        commands = chat.all_background_commands(include_output=False)
         running = sum(1 for item in commands if item.status == "running")
         title = (
             f"Background commands · {running} running"
@@ -442,7 +453,7 @@ def run_bg_command(app: Any, argument: str) -> None:
         if len(parts) < 2:
             writer.post_line("/bg show: specify a command id, e.g. /bg show bg-1.", "error")
             return
-        info = manager.get_command(parts[1], include_output=True)
+        info = chat.get_background_command(parts[1], include_output=True)
         if info is None:
             writer.post_line(f"/bg show: no background command {parts[1]!r}.", "error")
             return
@@ -458,27 +469,25 @@ def run_bg_command(app: Any, argument: str) -> None:
             return
         target = parts[1]
         if target.lower() == "all":
-            running = manager.running_commands(include_output=False)
-            if not running:
+            stopped = chat.stop_all_background_commands(by_user=True)
+            if not stopped:
                 writer.post_line("No running background commands to stop.", "note")
                 return
-            for item in running:
-                manager.stop_command(item.command_id, by_user=True)
-            writer.post_line(f"Stopped {len(running)} background command(s).", "note")
+            writer.post_line(f"Stopped {stopped} background command(s).", "note")
             return
-        info = manager.get_command(target, include_output=False)
+        info = chat.get_background_command(target, include_output=False)
         if info is None:
             writer.post_line(f"/bg stop: no background command {target!r}.", "error")
             return
         if info.status != "running":
             writer.post_line(f"/bg stop: {target} is already {info.status}.", "note")
             return
-        manager.stop_command(target, by_user=True)
+        chat.stop_background_command(target, by_user=True)
         writer.post_line(f"Stopped background command {target}.", "note")
         return
 
     # Convenience shorthand: ``/bg bg-1`` acts like ``/bg show bg-1``.
-    info = manager.get_command(parts[0], include_output=True)
+    info = chat.get_background_command(parts[0], include_output=True)
     if info is not None:
         writer.post_result(f"Background {info.command_id}", format_bg_detail(info))
         return

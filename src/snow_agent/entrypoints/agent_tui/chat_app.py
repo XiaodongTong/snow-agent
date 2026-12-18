@@ -208,11 +208,12 @@ class AgentTuiApp(App[None]):
     def __init__(
         self,
         *,
-        entries: Any,
-        entry: Any,
-        tools: Any,
-        workspace: Path,
-        session_factory: Any,
+        runtime: Any = None,
+        entries: Any = (),
+        entry: Any = None,
+        tools: Any = None,
+        workspace: Path | None = None,
+        session_factory: Any = None,
         thinking: Any = None,
         config_path: Path | None = None,
         persistence: Any = None,
@@ -233,20 +234,38 @@ class AgentTuiApp(App[None]):
         super().__init__()
         self.register_theme(build_textual_inline_theme())
         self.theme = SNOW_INLINE_THEME_NAME
-        self._entries = tuple(entries)
-        self._tools = tools
-        resolved_root = getattr(tools, "root", None)
-        self._workspace = (
-            resolved_root if isinstance(resolved_root, Path) else Path(workspace).resolve()
-        )
+        if runtime is not None:
+            info = runtime.info
+            self._entries = tuple(runtime.entries)
+            self._workspace = info.cwd
+            self._config_path = (
+                Path(runtime.config_path)
+                if runtime.config_path is not None
+                else _default_models_path()
+            )
+            self._initial_turns = tuple(info.turns)
+            self._total_turns = int(info.total_turns)
+            self._startup_notes = tuple(info.notes)
+            self._default_model_id = runtime.default_model_id
+            has_persistence = runtime._persistence is not None
+        else:
+            self._entries = tuple(entries)
+            resolved_root = getattr(tools, "root", None)
+            self._workspace = (
+                resolved_root
+                if isinstance(resolved_root, Path)
+                else Path(workspace or Path.cwd()).resolve()
+            )
+            self._config_path = (
+                Path(config_path) if config_path is not None else _default_models_path()
+            )
+            self._initial_turns = tuple(initial_turns)
+            self._total_turns = int(total_turns)
+            self._startup_notes = tuple(startup_notes)
+            self._default_model_id = default_model_id
+            has_persistence = persistence is not None
         self._workspace_path_label = workspace_path_label(self._workspace)
         self._branch = fast_branch(self._workspace)
-        self._config_path = Path(config_path) if config_path is not None else _default_models_path()
-        self._persistence = persistence
-        self._initial_turns = tuple(initial_turns)
-        self._total_turns = int(total_turns)
-        self._startup_notes = tuple(startup_notes)
-        self._default_model_id = default_model_id
         self._catalog_loader = catalog_loader
         self._model_lister = model_lister
         self._provider_saver = provider_saver
@@ -293,18 +312,23 @@ class AgentTuiApp(App[None]):
             tools,
             thinking,
             session_factory,
+            runtime=runtime,
             presentation=self._writer,
-            start_worker=lambda work: self.run_worker(work, group="turn", exit_on_error=False),
-            defer=self.call_after_refresh,
             changed=self._session_changed,
             exit_chat=self.exit,
             persistence=persistence,
             initial_history=tuple(initial_history),
             reviewer_session_factory=reviewer_factory,
-            call_from_thread=self._call_from_thread_safe,
-            transcript=self._turn_tail if persistence is not None else None,
+            transcript=self._turn_tail if has_persistence else None,
+            entries=self._entries,
+            config_path=self._config_path,
+            default_model_id=self._default_model_id,
+            initial_turns=self._initial_turns,
+            total_turns=self._total_turns,
+            startup_notes=self._startup_notes,
         )
         self._plan = PlanModeHost(self)
+        self._chat.on_interaction = self._plan.open_request
         self._writer.on_card = self._plan.before_card
         self._exit_window_open = False
         self._exit_prompt_text = _EXIT_CONFIRM_TEXT
@@ -398,10 +422,10 @@ class AgentTuiApp(App[None]):
         if self.current_thinking is not None:
             info.append(("Thinking", self.current_thinking.label.removeprefix("thinking: ")))
         info.append(("Mode", self._chat.mode.title()))
-        persistence = self._persistence
-        if persistence is not None:
-            state = f"{persistence.turn_count} turns" if persistence.persisted else "Unsaved"
-            info.append(("Session ID", f"{persistence.session_id} · {state}"))
+        sid = self._chat.session_id
+        if sid is not None:
+            state = f"{self._chat.turn_count} turns" if self._chat.persisted else "Unsaved"
+            info.append(("Session ID", f"{sid} · {state}"))
         views = []
         if self._writer.final_only:
             views.append("Final only")
@@ -431,6 +455,7 @@ class AgentTuiApp(App[None]):
             yield self._status_model_widget
 
     def on_mount(self) -> None:
+        self._chat.attach_loop()
         self._writer.width = max(1, self.size.width)
         self._input.focus()
         self._update_status()
@@ -447,9 +472,8 @@ class AgentTuiApp(App[None]):
             )
         for note in self._startup_notes:
             self._writer.post_line(note, "note")
-        post_orphaned_bg_note(self.session, self._writer)
+        post_orphaned_bg_note(self._chat, self._writer)
         self._writer.visual_thinking = not self.is_headless
-        self._plan.mount()
         self._chat.retry_model_request(automatic=True)
 
     def _print_banner(self, notes: Any = ()) -> None:
@@ -472,7 +496,6 @@ class AgentTuiApp(App[None]):
             self._writer.visual_thinking = holding
 
     async def on_unmount(self) -> None:
-        self._plan.unmount()
         if self._activity_timer is not None:
             self._activity_timer.stop()
         self._screen_reset.stop()
@@ -660,6 +683,8 @@ class AgentTuiApp(App[None]):
         self._status_model_widget.update(model)
 
     def _session_changed(self) -> None:
+        if not self._running or not self._workspace_widget.is_mounted:
+            return
         self._refresh_bg_view()
         self._refresh_queue_view()
         self.fit_page()
@@ -753,7 +778,7 @@ class AgentTuiApp(App[None]):
 
     def slash_candidates(self) -> list[dict[str, str]]:
         """The slash menu entries: system commands, then the discovered skills."""
-        return skill_candidates(getattr(self._tools, "list_skills", None))
+        return skill_candidates(self._chat.list_skills)
 
     def execute_command(self, text: str) -> None:
         name, _, argument = text.partition(" ")

@@ -703,9 +703,10 @@ def test_tui_idle_interleaves_queued_user_messages_and_bg_notifications_in_arriv
             # 2) bg notification N1 (seq 2)
             # 3) a completed subagent (seq 3)
             # 4) user queue Q2 (seq 4)
-            app._chat._inbox_paused = True
-            app._chat._notifications_paused = True
-            q1 = app._chat.inbox.enqueue("first user msg", "queue")
+            rt = app._chat.runtime
+            rt._inbox_paused = True
+            rt._notifications_paused = True
+            q1 = rt._inbox.enqueue("first user msg", "queue")
             n1 = BackgroundNotification(
                 command_id="bg-1",
                 command="echo ok",
@@ -717,7 +718,7 @@ def test_tui_idle_interleaves_queued_user_messages_and_bg_notifications_in_arriv
                 truncated=False,
                 note=None,
                 duration_ms=1500,
-                seq=app._chat.inbox.allocate_seq(),
+                seq=rt._inbox.allocate_seq(),
             )
             tools.background._pending_deliveries.append(n1)
             child_result = {
@@ -732,7 +733,7 @@ def test_tui_idle_interleaves_queued_user_messages_and_bg_notifications_in_arriv
                 "sub-1", "explore", "completed", child_result, deliver=True
             )
             n2 = tools.background.pending_deliveries()[-1]
-            q2 = app._chat.inbox.enqueue("second user msg", "queue")
+            q2 = rt._inbox.enqueue("second user msg", "queue")
             assert q1.id < n1.seq < n2.seq < q2.id
 
             app._chat.resume()

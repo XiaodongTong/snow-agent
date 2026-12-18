@@ -1,8 +1,8 @@
-"""The saved-session commands: ``/sessions``, ``/resume``, ``/new`` and ``/clear``.
+"""The saved-session commands: ``/sessions``, ``/resume``, ``/new``, ``/clear``, ``/compact``.
 
-Listing and switching use the persistence controller the app was opened
-with; a fresh session keeps a saved one on disk and only resets the screen.
-The chat app routes these commands here and owns nothing about them.
+All session switching, lock validation and compaction execute through
+:class:`AgentRuntime` (via ``app._chat``); this module only parses slash
+command arguments, opens pickers and triggers viewport resets / replay.
 """
 
 from __future__ import annotations
@@ -10,8 +10,8 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any
 
+from ...core.agent_runtime import SessionInfo
 from ...core.agent_session_store import ReplayTurn
-from ...core.agent_sessions import OpenedSession
 from ...core.errors import SnowError
 from .background_ui import post_orphaned_bg_note
 from .history_replay import build_history_blocks
@@ -33,14 +33,11 @@ class SessionCommands:
         app._input.set_draft("")
         if argument:
             app._writer.post_line("Usage: /compact", "error")
-        elif app._chat.goal_running:
-            app._writer.post_line("Pause the running goal before using /compact.", "note")
-        elif app.turn_running:
-            app._writer.post_line("Wait for the active turn to finish before /compact.", "note")
-        elif app._chat.pending_request is not None:
-            app._writer.post_line("Pending model request. Use /retry or /retry cancel.", "note")
-        else:
+            return
+        try:
             app._chat.start_compaction()
+        except SnowError as err:
+            app._writer.post_line(err.message, "note")
 
     def list_saved(self, argument: str) -> None:
         """/sessions [all]: the workspace's (or every workspace's) recent sessions."""
@@ -108,42 +105,37 @@ class SessionCommands:
             self._resume_session(session_id)
 
     def _resume_session(self, session_id: str) -> None:
-        persistence = self._app._persistence
-        if persistence is None:
-            self._app._writer.post_line("saved sessions are not available here.", "note")
-            return
         try:
-            opened = persistence.resume_in_place(
+            self._app._chat.request_switch_to_resumed(
                 session_id,
                 config=self.models_config(),
-                current_workspace=self._app._workspace,
+                on_done=self._on_resumed_switched,
             )
         except SnowError as err:
+            if err.code == "session_unavailable":
+                self._app._writer.post_line("saved sessions are not available here.", "note")
+                return
             self._app._writer.post_line(self.command_error_text(err, "/resume"), "error")
-            return
-        if not self._app._chat.after_subagent_shutdown(lambda: self._switch_to_resumed(opened)):
-            self._switch_to_resumed(opened)
 
-    def _switch_to_resumed(self, opened: OpenedSession) -> None:
+    def _on_resumed_switched(self, info: SessionInfo) -> None:
         app = self._app
         app._turn_tail.clear_history()
         app._writer.tool_detail = False
-        app._chat.load_resumed_session(opened.entry, opened.thinking, opened.messages)
         app._input.reset_recall()
         app._session_changed()
-        app._screen_reset.start(after=lambda: self._replay_session(opened))
+        app._screen_reset.start(after=lambda: self._replay_session(info))
 
-    def _replay_session(self, opened: OpenedSession) -> None:
+    def _replay_session(self, info: SessionInfo) -> None:
         self._app._writer.reset_screen()
         self.replay(
-            opened.session_id,
-            opened.turns,
-            total_turns=opened.total_turns,
-            model_id=opened.entry.id,
+            info.session_id or "",
+            info.turns,
+            total_turns=info.total_turns,
+            model_id=info.entry.id,
         )
-        for note in opened.notes:
+        for note in info.notes:
             self._app._writer.post_line(note, "note")
-        post_orphaned_bg_note(self._app.session, self._app._writer)
+        post_orphaned_bg_note(self._app._chat, self._app._writer)
         self._app._chat.retry_model_request(automatic=True)
 
     def replay(
@@ -183,8 +175,7 @@ class SessionCommands:
         )
 
     def current_session_id(self) -> str | None:
-        persistence = self._app._persistence
-        return persistence.session_id if persistence is not None else None
+        return self._app._chat.session_id
 
     def command_error_text(self, err: SnowError, command: str) -> str:
         steps = " ".join(err.next_steps or ())
@@ -192,25 +183,28 @@ class SessionCommands:
         return f"{text}\n  next: {steps}" if steps else text
 
     def switch_blocked(self, action: str) -> bool:
-        if self._app.turn_running or self._app._chat.has_pending_inbox:
-            self._app._writer.post_line(
-                f"Stop the turn (ctrl+c) and recall pending messages (↑)"
-                f" before you {action}.",
-                "note",
-            )
+        try:
+            self._app._chat.check_switch_allowed(action)
+        except SnowError as err:
+            self._app._writer.post_line(err.message, "note")
             return True
         return False
 
     def start_fresh(self) -> None:
         """/new and /clear: the conversation leaves the screen like a new chat."""
-        if self._app._chat.after_subagent_shutdown(self.start_fresh):
-            return
-        previous = None
-        persistence = self._app._persistence
-        if persistence is not None and persistence.persisted:
-            previous = f"previous session {persistence.session_id} kept on disk."
-        self._app._turn_tail.clear_history()
-        self._app._chat.start_new_session()
-        self._app._input.reset_recall()
-        self._app._screen_reset.start(previous)
-        self._app._update_status_model()
+        previous = (
+            f"previous session {self._app._chat.session_id} kept on disk."
+            if self._app._chat.persisted and self._app._chat.session_id
+            else None
+        )
+
+        def _after_new(_info: SessionInfo) -> None:
+            self._app._turn_tail.clear_history()
+            self._app._input.reset_recall()
+            self._app._screen_reset.start(previous)
+            self._app._update_status_model()
+
+        try:
+            self._app._chat.request_switch_to_new(kind="new", on_done=_after_new)
+        except SnowError as err:
+            self._app._writer.post_line(err.message, "note")

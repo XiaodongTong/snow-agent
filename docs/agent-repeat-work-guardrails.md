@@ -381,8 +381,8 @@ Anthropic 建议收集的指标（可直接借用）：
 | L1 去重 | `core/agent_result_compaction.py`、`core/agent_result_freshness.py` | 内容指纹、重复搜索结果引用同一保留记录、参数规范化 |
 | L2 记账 | `core/agent_progress.py`、`core/agent_progress_state.py` | 进度快照、事实指纹、检查时序 |
 | L3 结果分析 | `agent sessions show --messages --json` | 按消息编号查看重复来源、失败结果和请求用量 |
-| L4 阻断 | `core/agent_goal_service.py`、`core/agent_goal_verify.py` | `--max-rounds` / `--max-stalls` / `--max-duration` 三道硬护栏 |
-| L5 恢复 | `core/agent_loop.py`、`core/agent_session_codec.py`、`core/agent_recovery.py` | 轮次快照回滚、已配对边界、检查点与限额续接、后台进程重启后失效处理 |
+| L4 阻断 | `core/agent_runtime/`、`core/agent_goal_service.py`、`core/agent_goal_verify.py` | `--max-rounds` / `--max-stalls` / `--max-duration` 三道硬护栏 |
+| L5 恢复 | `core/agent_runtime/`、`core/agent_loop.py`、`core/agent_session_codec.py`、`core/agent_recovery.py` | 轮次快照回滚、已配对边界、单点提交、检查点与限额续接、后台进程重启后失效处理 |
 | 上下文 | `core/agent_compaction.py`、`core/agent_history.py` | 请求视图内精简、保留 `msg:N` 编号、`HistoryRead`/`HistorySearch` 回查 |
 | 并发 | `core/agent_tool_batch.py` | 只读最多 4 并行、写入串行、结果按调用顺序配对 |
 

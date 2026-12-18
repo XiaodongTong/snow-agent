@@ -11,6 +11,7 @@
 | 改动范围 | 必跑命令 |
 | --- | --- |
 | 常规改动（CLI 文本/help、随包内置 Skill、models/provider、store/archive、单测模块） | 对应模块的测试文件 |
+| 内置 Agent 共享 Runtime（`core/agent_runtime/*`、`core/services/agent_run.py`、`core/agent_goal_service.py`） | `tests/test_agent_runtime.py tests/test_agent_cli.py tests/test_agent_goal_cli.py tests/test_agent_background.py tests/test_agent_model_recovery.py tests/test_agent_plan.py tests/test_agent_tui.py tests/test_source_architecture.py tests/test_source_budget.py` |
 | 内置 Agent 请求视图、工具结果精简、增量摘要和漂移核查、历史召回、预算、轮次进度、长轮次与工具批边界 | `tests/test_agent_tool_batch.py tests/test_agent_long_turns.py tests/test_agent_progress.py tests/test_agent_result_freshness.py tests/test_agent_context_optimization.py tests/test_agent_compaction.py tests/test_agent_context.py tests/test_agent_history.py tests/test_agent_loop.py tests/test_agent_usage.py tests/test_agent_tui_usage.py tests/test_agent_tool_text.py tests/test_agent_plan.py tests/test_agent_project_instructions.py tests/test_agent_background.py tests/test_agent_model_recovery.py tests/test_agent_session_store.py tests/test_agent_sessions_cli.py tests/test_agent_sessions_tui.py tests/test_source_architecture.py tests/test_source_budget.py`，涉及协议、Plan、子会话或 Goal 时合并对应回归 |
 | `agent run` 和 Goal 的失败用量 | `tests/test_agent_usage.py tests/test_agent_cli.py tests/test_agent_goal_cli.py` |
 | 模型流式传输与错误分类 | `tests/test_model_stream_transport.py tests/test_model_openai_responses.py tests/test_agent_loop.py tests/test_agent_usage.py tests/test_agent_model_recovery.py tests/test_agent_cli.py tests/test_agent_background.py tests/test_agent_tui_background.py tests/test_agent_tui_transcript.py tests/test_agent_interrupt_e2e.py` |
@@ -27,12 +28,13 @@
 ## 源码预算、依赖和产物
 
 - `python3 script/check_source_budget.py` 检查 `src/snow_agent` 下每个维护文件的实际字节数，上限 51,200 字节，等于上限时通过。Python、JavaScript、样式、SQL、协议映射和随包交付的 Skill 都纳入统计。包外的文档、测试与构建目录以及包内 `__pycache__`、`.pytest_cache`、`.ruff_cache` 目录不纳入统计。
-- 默认测试套件执行预算和导入检查。架构测试（`tests/test_source_architecture.py`）检出全包 import 循环（含函数内延迟导入）、Core 与 TUI 内部的循环与逆向依赖、Core 对上层（runtime / entrypoints / cli / adapters）的反向依赖（唯一例外是 `core/services/daemon.py` 驱动 `runtime/daemon.py` 做启动 / 停止 / 状态），校验转录层块家族只依赖输出内核 `transcript_blocks.py`、每条 CLI 命令只属于一个命令族模块的 `HANDLERS` 表且与声明树双向对齐，并在新进程中验证文字和 JSON 帮助的轻量导入以及组件可独立导入。
+- 默认测试套件执行预算和导入检查。架构测试（`tests/test_source_architecture.py`）检出全包 import 循环（含函数内延迟导入）、Core 与 TUI 内部的循环与逆向依赖、Core 对上层（runtime / entrypoints / cli / adapters）的反向依赖（唯一例外是 `core/services/daemon.py` 驱动 `runtime/daemon.py` 做启动 / 停止 / 状态），验证 `entrypoints/` 与 `cli/` 经 `core/agent_runtime` 驱动内置主会话生命周期（不绕过运行时直接编排 `agent_loop`、`agent_goal_verify`、`SessionInbox`、`GoalRunner` 或 `InteractionChannel`），校验转录层块家族只依赖输出内核 `transcript_blocks.py`、每条 CLI 命令只属于一个命令族模块的 `HANDLERS` 表且与声明树双向对齐，并在新进程中验证文字和 JSON 帮助的轻量导入以及组件可独立导入。
 - PR、push 和 tag 发布运行预算检查。打包后执行 `python script/check_distribution.py dist/*.whl dist/*.tar.gz`，核对维护文件进入两个产物，再用独立虚拟环境验证两个命令入口、TUI 类、Worker 和运行时资源。可用 `python -m build` 生成两种产物。
 
 ## 分层
 
 - **单元测试**：按模块断言内部契约，外部边界（网络、SDK、时间）在注入点替换，全套离线运行。
+- **共享 Agent Runtime 验收测试**（`tests/test_agent_runtime.py`）：不经 Textual 与 CLI 解析直接驱动 `AgentRuntime`，并对照 CLI（`--task` / `--task-stdin`）与 TUI 验证同任务和同 Skill 命令的请求序列、工具配对及单点落盘一致性；覆盖轮内排队与提升最新/队头、撤回、取消、暂停恢复与 `rolled_back_steers`、收尾窗口到达序与并发互斥、后台 Bash 与 Subagent 交付及领取前后回滚、配对工具后限额暂停/等待中 Steer/换模型/磁盘恢复且工具只执行一次、Plan 交互审批（`execute`/`save`/`revise`）、失效请求号拒绝与关闭解除阻塞、Goal 检查短路/验证阶段恢复/预算耗尽待吸收纠偏、以及保存失败与执行分离、被占用恢复目标、切换后旧代次回调屏蔽和幂等关闭。
 - **CLI 和组件测试**：帮助用例从实际帮助导出调用，经真实 CLI 和存储验证入队与查询，用受控的 Daemon 状态和 Adapter 探测结果驱动。Doctor 用固定的探测结果验证诊断聚合，原生 CLI 调用协议由 Adapter 测试验证。需要验证进程、终端或跨设备行为时，由对应的端到端用例覆盖。
 - **TUI 组件测试**覆盖以下行为。无头测试从 `app.transcript_text` 读取转录。共享夹具用 Textual Pilot 操作界面，注入产生真实 Agent 事件的脚本化会话、目录与保存协作者。慢流、队列交接和保存用例通过受控事件或回调驱动。Pilot 的逐键与 `pause()` 节奏由 conftest 用有上限的空闲检测替换 Textual 默认实现（按下批次的完成仍由 Pilot 等待全部待处理事件保证），断言异步布局态时用 `wait_until` 轮询，不依赖固定节奏。
 

@@ -30,6 +30,7 @@ from snow_agent.core.agent_loop import (
     UsageUpdated,
 )
 from snow_agent.core.agent_models import ModelEntry
+from snow_agent.core.agent_runtime import ONESHOT_CAPABILITIES, AgentRuntime, RuntimeSpec
 from snow_agent.core.agent_tools import WorkspaceTools
 from snow_agent.core.agent_usage import (
     ContextUsageSnapshot,
@@ -61,7 +62,6 @@ from snow_agent.core.model_messages import (
     ToolResultPart,
 )
 from snow_agent.core.model_transport import _anthropic_base_url
-from snow_agent.core.services.agent_run import _consume_one_turn
 
 # ---- shared fixtures ------------------------------------------------------------
 
@@ -1014,10 +1014,29 @@ def test_failure_usage_follows_any_request_not_only_summaries() -> None:
         async def run_turn(self, *_args, **_kwargs):
             yield TurnFailed("model_request_failed", "no", (), ())
 
-    with pytest.raises(SnowError) as caught:
-        asyncio.run(_consume_one_turn(Session(), "task", "key"))
-    assert caught.value.details["usage"]["requests"] == 1
-    assert caught.value.details["usage"]["summary"]["requests"] == 0
+    async def _run_failed() -> Any:
+        entry = ModelEntry(
+            id="local/test", provider="local", protocol="openai",
+            base_url="http://127.0.0.1/v1", model="test", api_key_path=None, api_key="key",
+        )
+        rt = AgentRuntime.open(
+            RuntimeSpec(
+                capabilities=ONESHOT_CAPABILITIES,
+                entry=entry,
+                use_persistence=False,
+                session_factory=lambda *_a, **_kw: Session(),
+            )
+        )
+        try:
+            rt.submit("task")
+            return await rt.wait_for_completion()
+        finally:
+            await rt.close()
+
+    outcome = asyncio.run(_run_failed())
+    assert outcome.error is not None
+    assert outcome.error.details["usage"]["requests"] == 1
+    assert outcome.error.details["usage"]["summary"]["requests"] == 0
 
 
 def test_request_metrics_field_set_is_unchanged() -> None:

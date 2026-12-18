@@ -232,10 +232,52 @@ assert not {
         assert "USAGE" in result.stdout
 
 
+def test_entrypoints_delegate_session_lifecycle_to_runtime() -> None:
+    """CLI and TUI entrypoints must go through ``core.agent_runtime`` rather than
+    constructing or driving root sessions, toolsets, or goal runners directly."""
+    forbidden_modules = {
+        f"{CORE}.agent_loop",
+        f"{CORE}.agent_goal_verify",
+        f"{CORE}.agent_capability_tools",
+    }
+    forbidden_symbols = {
+        "AgentSession",
+        "SessionInbox",
+        "GoalRunner",
+        "GoalStateMachine",
+        "AgentTools",
+        "InteractionChannel",
+    }
+    violations: list[str] = []
+    for folder in ("entrypoints", "cli"):
+        for path in sorted((SOURCE / folder).rglob("*.py")):
+            name = _module_name(SOURCE, path)
+            package = name if path.name == "__init__.py" else name.rpartition(".")[0]
+            tree = ast.parse(path.read_bytes(), filename=str(path))
+            for node in ast.walk(tree):
+                for target in _targets(node, package):
+                    if target in forbidden_modules:
+                        violations.append(
+                            f"entrypoint bypasses runtime: {name}:{node.lineno} -> {target}"
+                        )
+                if isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        if alias.name in forbidden_symbols:
+                            violations.append(
+                                f"entrypoint imports runtime internal:"
+                                f" {name}:{node.lineno} -> {alias.name}"
+                            )
+    assert not violations, "\n".join(violations)
+
+
 INDEPENDENT_MODULES = [
     *[
         _module_name(SOURCE, path)
-        for folder in ("entrypoints/agent_tui", "core/command_declarations")
+        for folder in (
+            "entrypoints/agent_tui",
+            "core/command_declarations",
+            "core/agent_runtime",
+        )
         for path in sorted((SOURCE / folder).rglob("*.py"))
     ],
     *[

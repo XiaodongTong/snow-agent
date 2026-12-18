@@ -280,6 +280,10 @@ class GoalRunner:
         persist_turn: Callable[[str, TurnFinished], None] | None = None,
         worker_turn: Callable[..., AsyncIterator[Any]] | None = None,
         pending_prompt: Callable[[], str | None] | None = None,
+        pop_background_delivery: Callable[[], Any] | None = None,
+        wait_background_change: Callable[..., Any] | None = None,
+        has_background_work: Callable[[], bool] | None = None,
+        has_pending_background: Callable[[], bool] | None = None,
     ) -> None:
         self._machine = machine
         self._worker = worker_session
@@ -289,6 +293,10 @@ class GoalRunner:
         self._persist_turn = persist_turn
         self._worker_turn = worker_turn if worker_turn is not None else worker_session.run_turn
         self._pending_prompt = pending_prompt if pending_prompt is not None else lambda: None
+        self._pop_bg_delivery = pop_background_delivery
+        self._wait_bg_change = wait_background_change
+        self._has_bg_work_fn = has_background_work
+        self._has_pending_bg_fn = has_pending_background
         self._model_waiting = False
         self._clock_changed = asyncio.Event()
         self._cancel_event = asyncio.Event()
@@ -298,6 +306,34 @@ class GoalRunner:
         self._round_started_at: float | None = None
         self._reviewer_verdict: ReviewVerdict | None = None
         self.last_error: SnowError | None = None
+
+    def _has_background_work(self) -> bool:
+        if self._has_bg_work_fn is not None:
+            return bool(self._has_bg_work_fn())
+        bg = getattr(self._worker, "background", None)
+        return bg is not None and bool(bg.has_running or bg.has_pending_deliveries)
+
+    def _has_pending_background(self) -> bool:
+        if self._has_pending_bg_fn is not None:
+            return bool(self._has_pending_bg_fn())
+        bg = getattr(self._worker, "background", None)
+        return bg is not None and bool(bg.has_pending_deliveries)
+
+    def _pop_background_delivery(self) -> Any:
+        if self._pop_bg_delivery is not None:
+            return self._pop_bg_delivery()
+        bg = getattr(self._worker, "background", None)
+        return bg.pop_next_delivery() if bg is not None else None
+
+    async def _wait_background_change(self, *, timeout: float) -> bool:
+        if self._wait_bg_change is not None:
+            return bool(
+                await self._wait_bg_change(cancel_event=self._cancel_event, timeout=timeout)
+            )
+        bg = getattr(self._worker, "background", None)
+        if bg is None:
+            return False
+        return bool(await bg.wait_for_change(cancel_event=self._cancel_event, timeout=timeout))
 
     # ---- pause control -------------------------------------------------------------
 
@@ -403,8 +439,7 @@ class GoalRunner:
                         break  # paused on a failed or cancelled worker turn
                 else:
                     first = False
-                    bg = getattr(self._worker, "background", None)
-                    if bg is not None and (bg.has_running or bg.has_pending_deliveries):
+                    if self._has_background_work():
                         machine.status = "working"
                         machine.verify_phase = None
                         async for event in self._drain_worker_background():
@@ -554,8 +589,7 @@ class GoalRunner:
     async def _drain_worker_background(self) -> AsyncIterator[GoalEvent]:
         """Wait for and deliver all background work before verification."""
         machine = self._machine
-        bg = getattr(self._worker, "background", None)
-        while bg is not None and (bg.has_running or bg.has_pending_deliveries):
+        while self._has_background_work():
             if self._cancel_event.is_set():
                 machine.pause(self._pause_reason)
                 return
@@ -563,7 +597,7 @@ class GoalRunner:
             if remaining <= 0:
                 machine.pause(STOP_MAX_DURATION)
                 return
-            notif = bg.pop_next_delivery()
+            notif = self._pop_background_delivery()
             if notif is not None:
                 notif_text = format_background_notification(notif)
                 async for event in self._run_one_worker_turn(
@@ -573,10 +607,7 @@ class GoalRunner:
                 if not self._last_worker_ok:
                     return
                 continue
-            await bg.wait_for_change(
-                cancel_event=self._cancel_event,
-                timeout=max(0.05, remaining),
-            )
+            await self._wait_background_change(timeout=max(0.05, remaining))
         if self._cancel_event.is_set():
             machine.pause(self._pause_reason)
             return
@@ -596,15 +627,14 @@ class GoalRunner:
         self._round_started_at = time.monotonic()
         # Deliver any pending background notifications that finished while paused
         # before sending the round prompt so the model has full context.
-        bg = getattr(self._worker, "background", None)
-        while not recovering and bg is not None and bg.has_pending_deliveries:
+        while not recovering and self._has_pending_background():
             if self._cancel_event.is_set():
                 machine.pause(self._pause_reason)
                 return
             if machine.remaining_seconds() <= 0:
                 machine.pause(STOP_MAX_DURATION)
                 return
-            notif = bg.pop_next_delivery()
+            notif = self._pop_background_delivery()
             if notif is None:
                 break
             notif_text = format_background_notification(notif)
