@@ -797,6 +797,11 @@ def test_chat_pty_sends_once_newlines_continuation_ime_and_paste(tmp_path: Path)
         submit(pasted, 8)
         assert "no files changed" not in cli.screen_text()
         assert "Changed " not in cli.screen_text()
+
+        # Tab expands a skill name fragment without submitting the draft.
+        cli.send_and_wait("/crea", "› /skill-creator")
+        cli.send_and_wait("\t", "❯ /skill-creator")
+        assert len(endpoints.chat_requests) == 8
     finally:
         cli.close()
         endpoints.stop()

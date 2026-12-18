@@ -379,7 +379,17 @@ class ChatInput(TextArea):
         if not self.menu_open:
             # Re-read on every open: skills change on disk while a session runs.
             self._candidates = tuple(self._actions.slash_candidates())
-        matches = [cmd for cmd in self._candidates if cmd["name"].startswith(token)]
+        # Keep prefix matches first. Only skills (no system action) also
+        # match a fragment anywhere in the name, e.g. /com → /s-commit.
+        fragment = token[1:]
+        matches = []
+        partial_skills = []
+        for cmd in self._candidates:
+            if cmd["name"].startswith(token):
+                matches.append(cmd)
+            elif "action" not in cmd and fragment in cmd["name"][1:]:
+                partial_skills.append(cmd)
+        matches.extend(partial_skills)
         if not matches:
             self.close_menu()
             return
@@ -436,6 +446,13 @@ class ChatInput(TextArea):
         self._menu_index = (self._menu_index + delta) % count
         self._render_menu()
 
+    def _menu_completion(self, cmd: dict[str, str]) -> str:
+        completion = cmd.get("completion", cmd["name"])
+        if "action" not in cmd:
+            # Skill completions already include the space before arguments.
+            completion += self.text.partition(" ")[2]
+        return completion
+
     def _menu_confirm(self) -> None:
         text = self.text.strip()
         token = text.split(" ", 1)[0]
@@ -450,7 +467,7 @@ class ChatInput(TextArea):
         if matches and 0 <= self._menu_index < len(matches):
             cmd = matches[self._menu_index]
             self.close_menu()
-            self._actions.execute_command(cmd["name"])
+            self._actions.execute_command(self._menu_completion(cmd).rstrip())
             return
         self.close_menu()
         self._actions.execute_command(token)
@@ -494,7 +511,7 @@ class ChatInput(TextArea):
         returns ``False`` so the TextArea inserts its indent."""
         if self.menu_open and self._matches:
             cmd = self._matches[self._menu_index]
-            self.set_draft(cmd.get("completion", cmd["name"]))
+            self.set_draft(self._menu_completion(cmd))
             self.sync_menu()
             return True
         return False
