@@ -1208,7 +1208,7 @@ def test_clear_reprints_the_banner_and_next_turn_uses_reset_context(tmp_path: Pa
     workspace = tmp_path / "ws"
     workspace.mkdir(exist_ok=True)
     app = make_grouped_app(tmp_path, {first.id: factory(first, None)}, first, second)
-    app._chat._session_factory = factory  # /clear rebuilds through this factory
+    app._chat.runtime._session_factory = factory  # /clear rebuilds through this factory
 
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:

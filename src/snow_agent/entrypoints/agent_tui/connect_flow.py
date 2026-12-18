@@ -74,6 +74,7 @@ class ConnectFlow:
             )
             return
         self._app._entries = tuple(config.entries)
+        self._app._chat.update_entries(self._app._entries)
         entry = next((item for item in config.entries if item.id == outcome.model_id), None)
         if entry is None:
             self._app._writer.post_line(

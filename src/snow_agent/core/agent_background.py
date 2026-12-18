@@ -585,6 +585,8 @@ class BackgroundCommandManager:
         self._wake_async_waiters()
         if deliver:
             self._notify_subscribers("completed", notification)
+        else:
+            self._notify_subscribers("changed", None)
 
     # ---- inspection ----------------------------------------------------------------
 
@@ -840,82 +842,6 @@ class BackgroundCommandManager:
                     self._async_waiters.remove(entry)
 
 
-async def run_turns_until_background_done(
-    *,
-    session: Any,
-    task: str,
-    api_key: str,
-    consume_turn: Callable[..., Any],
-    commit_turn: Callable[[str, dict[str, Any]], None],
-    on_files: Callable[[list[dict[str, Any]]], None],
-    all_files_fn: Callable[[], list[dict[str, Any]]],
-) -> dict[str, Any]:
-    """Drive ``agent run`` initial turn plus background completion continuations.
-
-    Installs a SIGINT handler on the running loop so interruption cancels
-    either an in-flight turn or a background wait cleanly and raises
-    ``turn_cancelled``.
-    """
-    from .errors import SnowError
-
-    loop = asyncio.get_running_loop()
-    background = getattr(session, "background", None)
-    cancel_event = asyncio.Event()
-    interrupted = False
-
-    def _on_sigint() -> None:
-        nonlocal interrupted
-        if interrupted:
-            loop.remove_signal_handler(signal.SIGINT)
-            return
-        interrupted = True
-        cancel_event.set()
-        cancel = getattr(session, "cancel", None)
-        if callable(cancel):
-            cancel()
-
-    watched = False
-    try:
-        loop.add_signal_handler(signal.SIGINT, _on_sigint)
-        watched = True
-    except (NotImplementedError, RuntimeError, ValueError):
-        pass
-    try:
-        last_turn = await consume_turn(session, task, api_key)
-        on_files(last_turn["files"])
-        commit_turn(task, last_turn)
-        while background is not None:
-            if cancel_event.is_set():
-                raise SnowError(
-                    "turn_cancelled",
-                    "The agent run was cancelled while waiting for background work.",
-                    next_steps=("Run the task again, or submit a smaller one.",),
-                    details={"files": all_files_fn()},
-                )
-            if not (background.has_running or background.has_pending_deliveries):
-                break
-            notif = background.pop_next_delivery()
-            if notif is not None:
-                notif_text = format_background_notification(notif)
-                last_turn = await consume_turn(
-                    session,
-                    notif_text,
-                    api_key,
-                    initial_notifications=(notif,),
-                )
-                on_files(last_turn["files"])
-                commit_turn(notif_text, last_turn)
-                continue
-            await background.wait_for_change(cancel_event=cancel_event)
-        return last_turn
-    finally:
-        if watched:
-            loop.remove_signal_handler(signal.SIGINT)
-        close = getattr(session, "close_subagents", None)
-        if callable(close):
-            await close()
-
-
 __all__ = [
     "BG_COMPLETED_HEADER_PREFIX",
     "BG_ORPHANED_HEADER_PREFIX",
@@ -932,5 +858,4 @@ __all__ = [
     "format_background_notification",
     "format_duration_text",
     "format_orphaned_background_notice",
-    "run_turns_until_background_done",
 ]

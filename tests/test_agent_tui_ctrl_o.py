@@ -411,8 +411,8 @@ def test_ctrl_o_survives_plan_card_flush_and_restore_full_after_resize(tmp_path:
         ],
     )
     app = make_app(tmp_path, {first.id: session}, first, second)
-    app._tools.interaction = channel
-    app._tools.mode = PLAN
+    app._chat.runtime._tools.interaction = channel
+    app._chat.runtime._tools.mode = PLAN
 
     async def scenario() -> None:
         async with app.run_test(size=(100, 24)) as pilot:

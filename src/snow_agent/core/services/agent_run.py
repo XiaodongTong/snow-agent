@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
+import signal
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
 
+from ..agent_runtime import (
+    ONESHOT_CAPABILITIES,
+    AgentRuntime,
+    RuntimeEvent,
+    RuntimeSpec,
+    TurnEventObserved,
+    call_session_factory,
+)
 from ..errors import SnowError
 
 
@@ -48,120 +55,27 @@ def _call_session_factory(
     session_id: str | None = None,
     system_prompt: str | None = None,
 ) -> Any:
-    """Invoke the session factory seam, passing only accepted keyword args.
-
-    Tests monkeypatch ``_build_session`` with fakes of several vintages, from
-    the pre-persistence ``(entry, tools, limits, primer)`` shape to the full
-    keyword set; each accepted name is forwarded, the rest dropped.
-    """
-    try:
-        params = inspect.signature(factory).parameters
-    except (TypeError, ValueError):
-        return factory(entry, tools, limits, primer)
-    kwargs = {}
-    for name, value in (
-        ("limits", limits),
-        ("primer", primer),
-        ("thinking", thinking),
-        ("initial_history", initial_history),
-        ("session_id", session_id),
-        ("system_prompt", system_prompt),
-    ):
-        if name in params:
-            kwargs[name] = value
-    if not kwargs:
-        return factory(entry, tools, limits, primer)
-    return factory(entry, tools, **kwargs)
-
-
-def _files_payload(files: Any) -> list[dict[str, str]]:
-    """The ``[{path, change}]`` detail entries for a turn's FileChange tuple."""
-    return [{"path": change.path, "change": change.change} for change in files]
-
-
-async def _consume_one_turn(
-    session: Any,
-    task_text: str,
-    api_key: str,
-    *,
-    initial_notifications: tuple[Any, ...] = (),
-    stream: Any = None,
-    report_recovery: Callable[[str], None] | None = None,
-) -> dict[str, Any]:
-    """Run one turn and reduce its events to the final reply and changed files.
-
-    The turn generator is always iterated to its natural end (never abandoned
-    at a terminal event), so closing it never throws GeneratorExit back into
-    the running loop. ``usage`` carries the terminal event's usage snapshot,
-    ``None`` for sessions (or test fakes) predating usage tracking.
-    """
-    from ..agent_events import (
-        CompactionProgress,
-        ModelRecoveryWait,
-        TextDelta,
-        TurnCancelled,
-        TurnFailed,
-        TurnFinished,
+    """Invoke the session factory seam, passing only accepted keyword args."""
+    return call_session_factory(
+        factory,
+        entry,
+        tools,
+        limits=limits,
+        primer=primer,
+        thinking=thinking,
+        initial_history=tuple(initial_history),
+        session_id=session_id,
+        system_prompt=system_prompt,
     )
-    from ..agent_usage import attach_requested_usage
-
-    outcome: dict[str, Any] | SnowError | None = None
-    if stream is None:
-        stream = (
-            session.run_turn(task_text, api_key, initial_notifications=initial_notifications)
-            if initial_notifications else session.run_turn(task_text, api_key)
-        )
-    async for event in stream:
-        if isinstance(event, TextDelta):
-            continue
-        if isinstance(event, CompactionProgress) and report_recovery is not None:
-            report_recovery(event.message)
-        if isinstance(event, ModelRecoveryWait) and report_recovery is not None:
-            if event.recovery is not None:
-                report_recovery(f"{event.recovery.reason} · retry at {event.recovery.deadline}")
-        if isinstance(event, TurnFinished):
-            outcome = {
-                "reply": event.reply,
-                "files": _files_payload(event.files),
-                "usage": getattr(event, "usage", None),
-            }
-        elif isinstance(event, TurnFailed):
-            details = {"files": _files_payload(event.files)}
-            if event.recovery is not None:
-                details["recovery"] = event.recovery.public()
-            outcome = SnowError(
-                event.code,
-                event.message,
-                next_steps=event.next_steps,
-                details=details,
-            )
-        elif isinstance(event, TurnCancelled):
-            outcome = SnowError(
-                "turn_cancelled",
-                "The agent turn was cancelled before the model answered.",
-                next_steps=("Run the task again, or submit a smaller one.",),
-                details={"files": _files_payload(event.files)},
-            )
-    if outcome is None:
-        raise SnowError(
-            "model_stream_interrupted",
-            "The agent turn ended without a terminal event.",
-            next_steps=("Retry the task; if it persists, switch models.",),
-        )
-    if isinstance(outcome, SnowError):
-        attach_requested_usage(outcome.details, getattr(session, "usage_snapshot", None))
-        raise outcome
-    return outcome
 
 
-def _merge_file_entries(
-    existing: list[dict[str, Any]], incoming: list[dict[str, Any]]
-) -> None:
-    seen = {item["path"] for item in existing}
-    for item in incoming:
-        if item["path"] not in seen:
-            existing.append(item)
-            seen.add(item["path"])
+def _watch_sigint(loop: asyncio.AbstractEventLoop, callback: Callable[[], None]) -> bool:
+    """Route SIGINT to ``callback`` while the loop runs; ``False`` if unsupported."""
+    try:
+        loop.add_signal_handler(signal.SIGINT, callback)
+    except (NotImplementedError, RuntimeError, ValueError):
+        return False
+    return True
 
 
 def agent_run_task(
@@ -180,10 +94,7 @@ def agent_run_task(
     Finished turns persist into ``agent_sessions.sqlite3``. Interruption or
     exit terminates the session's background commands and subagents.
     """
-    from ..agent_background import run_turns_until_background_done
-    from ..agent_capability_tools import AgentTools
-    from ..agent_models import load_models_config, read_api_key
-    from ..agent_sessions import open_or_resume_session
+    from ..agent_events import CompactionProgress, ModelRecoveryWait
     from ..agent_usage import attach_requested_usage, empty_usage_dict, usage_to_dict
 
     if task is not None and (not isinstance(task, str) or not task.strip()):
@@ -192,130 +103,90 @@ def agent_run_task(
             "The task text is empty.",
             next_steps=("Pass the task with --task 'TEXT'.",),
         )
-    config = load_models_config(config_path)
-    opened = open_or_resume_session(
-        config=config,
-        model_id=model_id,
-        cwd=cwd,
-        session_id=session_id,
-        continue_latest=continue_latest,
-        reasoning=reasoning,
-        mode="run",
-    )
-    controller = opened.controller
-    tools: Any = None
-    all_files: list[dict[str, Any]] = []
-    try:
-        resume = task is None
-        if resume:
-            if controller.pending is None:
-                raise SnowError(
-                    "model_recovery_not_found", "The session has no pending model request.",
-                    next_steps=("Pass --task TEXT to start a new turn.",),
-                    details={"session_id": controller.session_id},
-                )
-            task = controller.pending.user_text
-        else:
-            controller.require_no_pending()
-        assert task is not None
-        entry = opened.entry
-        api_key = read_api_key(entry)
-        root = Path(opened.cwd)
-        if not root.is_dir():
-            raise SnowError(
-                "invalid_workspace",
-                f"Workspace root {root} is not an existing directory.",
-                next_steps=("Point the agent at an existing workspace directory.",),
-            )
-        from ..agent_prompt import DEFAULT_SYSTEM_PROMPT
-
-        tools = AgentTools(root, model_config_path=config.config_path)
-        session = _call_session_factory(
-            _build_session,
-            entry,
-            tools,
-            primer=tools.primer(),
-            thinking=opened.thinking,
-            initial_history=opened.messages,
-            session_id=controller.session_id,
-            system_prompt=DEFAULT_SYSTEM_PROMPT,
+    runtime = AgentRuntime.open(
+        RuntimeSpec(
+            capabilities=ONESHOT_CAPABILITIES,
+            config_path=config_path,
+            model_id=model_id,
+            cwd=cwd,
+            session_id=session_id,
+            continue_latest=continue_latest,
+            reasoning=reasoning,
+            session_factory=_build_session,
         )
-        if controller.checkpoint is not None:
-            session.checkpoint = controller.checkpoint
-        # A task written as an explicit /{skill-name} command reaches the
-        # model with the skill body; the stored turn keeps the command text.
-        invocation = tools.resolve_skill(task) if not resume else None
-        model_task = invocation.text if invocation is not None else task
-        first_turn = True
+    )
 
-        def _commit(user_text: str, completed: dict[str, Any]) -> None:
-            nonlocal first_turn
-            controller.commit_finished_turn(
-                session,
-                user_text=task if first_turn else user_text,
-                reply=completed["reply"],
-                files=completed["files"],
-                entry=entry,
-                thinking=opened.thinking,
-            )
-            first_turn = False
+    if report_recovery is not None:
+        def _observe(event: RuntimeEvent) -> None:
+            if not isinstance(event, TurnEventObserved):
+                return
+            inner = event.event
+            if isinstance(inner, CompactionProgress):
+                report_recovery(inner.message)
+            elif isinstance(inner, ModelRecoveryWait) and inner.recovery is not None:
+                report_recovery(f"{inner.recovery.reason} · retry at {inner.recovery.deadline}")
 
-        async def _consume(
-            current: Any, prompt: str, key: str, *, initial_notifications: tuple[Any, ...] = ()
-        ) -> dict[str, Any]:
-            original = task if first_turn else prompt
-            stream = controller.run_turn(
-                current, original, key, model_text=prompt,
-                resume=resume and first_turn, initial_notifications=initial_notifications,
-            )
-            try:
-                return await _consume_one_turn(
-                    current, prompt, key, stream=stream, report_recovery=report_recovery,
-                )
-            except SnowError as err:
-                if controller.pending is not None:
-                    err.details.setdefault("session_id", controller.session_id)
-                    err.details.setdefault("recovery", controller.pending.recovery.public())
-                raise
+        runtime.subscribe(_observe)
 
+    async def _drive() -> Any:
+        loop = asyncio.get_running_loop()
+        runtime.attach_loop(loop)
+        interrupted = False
+
+        def _on_sigint() -> None:
+            nonlocal interrupted
+            if interrupted:
+                loop.remove_signal_handler(signal.SIGINT)
+                return
+            interrupted = True
+            runtime.stop()
+
+        watched = _watch_sigint(loop, _on_sigint)
         try:
-            turn = asyncio.run(
-                run_turns_until_background_done(
-                    session=session,
-                    task=model_task,
-                    api_key=api_key,
-                    consume_turn=_consume,
-                    commit_turn=_commit,
-                    on_files=lambda incoming: _merge_file_entries(all_files, incoming),
-                    all_files_fn=lambda: list(all_files),
-                )
-            )
-        except SnowError as err:
-            attach_requested_usage(err.details, getattr(session, "usage_snapshot", None))
-            raise
-        except KeyboardInterrupt:
-            cancelled = SnowError(
-                "turn_cancelled",
-                "The agent turn was cancelled before the model answered.",
-                next_steps=("Run the task again, or submit a smaller one.",),
-                details={"files": list(all_files)},
-            )
-            attach_requested_usage(cancelled.details, getattr(session, "usage_snapshot", None))
-            raise cancelled from None
-    finally:
-        if tools is not None:
-            tools.close()
-        controller.close()
-    result = {
-        "session_id": controller.session_id,
+            if task is None:
+                runtime.retry_request()
+            else:
+                runtime.submit(task)
+            return await runtime.wait_for_completion()
+        finally:
+            if watched:
+                loop.remove_signal_handler(signal.SIGINT)
+            await runtime.close()
+
+    try:
+        outcome = asyncio.run(_drive())
+    except KeyboardInterrupt:
+        snap = runtime.snapshot()
+        cancelled = SnowError(
+            "turn_cancelled",
+            "The agent turn was cancelled before the model answered.",
+            next_steps=("Run the task again, or submit a smaller one.",),
+            details={"files": []},
+        )
+        attach_requested_usage(cancelled.details, snap.usage)
+        runtime.close_sync()
+        raise cancelled from None
+    except BaseException:
+        runtime.close_sync()
+        raise
+
+    if not outcome.ok:
+        assert outcome.error is not None
+        attach_requested_usage(outcome.error.details, outcome.usage)
+        raise outcome.error
+
+    entry = outcome.entry
+    result: dict[str, Any] = {
+        "session_id": outcome.session_id,
         "model": {"id": entry.id, "provider": entry.provider, "model": entry.model},
-        "reply": turn["reply"],
-        "files": all_files,
+        "reply": outcome.reply,
+        "files": [dict(item) for item in outcome.files],
+        "usage": (
+            usage_to_dict(outcome.usage) if outcome.usage is not None else empty_usage_dict()
+        ),
     }
-    snapshot = turn.get("usage")
-    result["usage"] = usage_to_dict(snapshot) if snapshot is not None else empty_usage_dict()
-    if opened.model_fallback_from:
-        result["model_fallback_from"] = opened.model_fallback_from
+    if outcome.model_fallback_from:
+        result["model_fallback_from"] = outcome.model_fallback_from
     return result
 
 
@@ -352,4 +223,3 @@ def agent_run_goal(
             _build_session, entry, tools, **kwargs
         ),
     )
-

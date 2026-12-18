@@ -266,7 +266,7 @@ def test_project_switch_from_subdirectory_and_back(home):
 
     async def scenario():
         async with app.run_test(size=(80, 24)) as pilot:
-            controller = app._persistence
+            controller = app._chat.runtime._persistence
             original = app.session
             original_id = controller.session_id
             app.submit_message("first turn")
@@ -305,8 +305,8 @@ def test_project_switch_from_subdirectory_and_back(home):
             await pilot.press("enter")
             await wait_until(lambda: app.workspace_path == target, pilot)
             assert app._input.has_focus
-            assert app._tools.root == app._chat._tools.root == target
-            assert app._tools.interaction.attached
+            assert app.workspace_path == app._chat.workspace == app._chat.runtime._tools.root == target
+            assert app._chat.runtime._tools.interaction.attached
             assert app._chat.mode == "auto"
             assert app._branch == "topic" and "~/tools/demo" in last_screen(app)
             assert app.session is not original and not app.session.conversation_history

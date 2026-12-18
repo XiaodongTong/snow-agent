@@ -27,8 +27,11 @@ def skill_candidates(lister: Any) -> list[dict[str, str]]:
     candidates: list[dict[str, str]] = list(CHAT_COMMANDS)
     if not callable(lister):
         return candidates
+    catalog = lister()
+    if catalog is None:
+        return candidates
     taken = {cmd["name"] for cmd in CHAT_COMMANDS}
-    for entry in lister().entries:
+    for entry in catalog.entries:
         if f"/{entry.name}" in taken:
             continue
         candidates.append(
@@ -45,24 +48,18 @@ def skill_candidates(lister: Any) -> list[dict[str, str]]:
 def run_skill_command(app: Any, text: str) -> bool:
     """Run ``/{skill-name} [ARGS]``; ``False`` when it names no skill.
 
-    Snow resolves the skill and loads its body for this task. The inbox
-    keeps the command as typed (transcript, pending preview, recall); the
-    model receives the command plus the body. Queue delivery keeps an
-    unrelated running turn intact: the idle boundary starts it.
+    Skill resolution lives in :class:`AgentRuntime`; the inbox keeps the
+    command as typed while the model receives the command plus the skill body.
     """
-    resolver = getattr(app._tools, "resolve_skill", None)
-    if not callable(resolver):
-        return False
     try:
-        invocation = resolver(text)
+        result = app._chat.try_submit_skill(text)
     except SnowError as err:
         app._input.set_draft("")
         app._writer.post_line(
             app._session_commands.command_error_text(err, text.split(" ", 1)[0]), "error"
         )
         return True
-    if invocation is None:
+    if not result.accepted:
         return False
     app._input.set_draft("")
-    app._chat.submit(text, delivery="queue", task_text=invocation.text)
     return True

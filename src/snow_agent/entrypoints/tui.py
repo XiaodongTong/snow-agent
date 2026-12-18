@@ -25,31 +25,6 @@ def __getattr__(name: str) -> Any:
     return value
 
 
-def _default_session_factory(
-    entry: Any,
-    tools: Any,
-    thinking: Any = None,
-    primer: str | None = None,
-    initial_history: Any = (),
-    session_id: str | None = None,
-) -> Any:
-    """Build the real AgentSession; tests inject their own factory instead."""
-    from ..core.agent_loop import AgentSession
-    from ..core.agent_prompt import DEFAULT_SYSTEM_PROMPT
-    from ..core.agent_rules import chat_rules
-
-    return AgentSession(
-        entry,
-        tools,
-        thinking=thinking,
-        primer=primer,
-        rule_loader=lambda: chat_rules(tools.root),
-        initial_history=initial_history,
-        session_id=session_id,
-        system_prompt=DEFAULT_SYSTEM_PROMPT,
-    )
-
-
 def _terminal_is_interactive() -> bool:
     try:
         stdin_tty = bool(sys.stdin is not None and sys.stdin.isatty())
@@ -105,75 +80,39 @@ def launch(
         else:
             _print_structured_error(err)
             return 1
-    from ..core.agent_capability_tools import AgentTools
-    from ..core.agent_sessions import open_or_resume_session
+
+    from ..core.agent_runtime import INTERACTIVE_CAPABILITIES, AgentRuntime, RuntimeSpec
 
     try:
-        opened = open_or_resume_session(
-            config=config,
-            model_id=model_id,
-            cwd=cwd,
-            session_id=session_id,
-            continue_latest=continue_latest,
-            mode="chat",
+        runtime = AgentRuntime.open(
+            RuntimeSpec(
+                capabilities=INTERACTIVE_CAPABILITIES,
+                config=config,
+                model_id=model_id,
+                cwd=cwd,
+                session_id=session_id,
+                continue_latest=continue_latest,
+            )
         )
     except SnowError as err:
         _print_structured_error(err)
         return 1
-    controller = opened.controller
+
     try:
-        try:
-            tools = AgentTools(Path(opened.cwd), model_config_path=config.config_path)
-        except SnowError as err:
-            _print_structured_error(err)
-            return 1
-
-        def session_factory(
-            entry: Any, tools: Any, thinking: Any = None, initial_history: Any = (),
-            session_id: str | None = None,
-        ) -> Any:
-            # A fresh primer on every (re)build: restored sessions pick up
-            # the workspace's current skills, and no primer is ever persisted.
-            return _default_session_factory(
-                entry,
-                tools,
-                thinking,
-                primer=tools.primer(),
-                initial_history=initial_history,
-                session_id=session_id,
-            )
-
         from .agent_tui.chat_app import AgentTuiApp
 
-        app = AgentTuiApp(
-            entries=config.entries,
-            entry=opened.entry,
-            tools=tools,
-            workspace=tools.root,
-            session_factory=session_factory,
-            thinking=opened.thinking,
-            config_path=config.config_path,
-            persistence=controller,
-            initial_history=opened.messages,
-            initial_turns=opened.turns,
-            total_turns=opened.total_turns,
-            startup_notes=opened.notes,
-            default_model_id=config.default_id,
-        )
+        app = AgentTuiApp(runtime=runtime)
         # Inline mode: the transcript prints into the terminal's normal buffer
         # (native scrollback) and only a small live region belongs to the app.
         # Mouse tracking stays off so the wheel scrolls the terminal itself
         # and drags keep selecting text.
-        try:
-            app.run(inline=True, mouse=False)
-            code = getattr(app, "return_code", 0)
-            return code if isinstance(code, int) else 0
-        finally:
-            controller.close()
+        app.run(inline=True, mouse=False)
+        code = getattr(app, "return_code", 0)
+        return code if isinstance(code, int) else 0
     finally:
-        # Idempotent: covers failures before the app ran (tool construction,
-        # factory wiring) so a resumed session's lock is never left held.
-        controller.close()
+        # Idempotent: guarantees lock and tool cleanup even if startup failed
+        # before the app mounted.
+        runtime.close_sync()
 
 
 def _run_provider_setup(err: SnowError) -> Path | None:

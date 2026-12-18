@@ -699,14 +699,15 @@ class SessionStore:
         }
 
     def update_turn_transcript(self, session_id: str, turn_no: int, rendered: str) -> None:
-        """Persist a view change to a finished turn's live page rows."""
+        """Persist or update a rendered transcript for a committed turn."""
         conn = self.connect()
         try:
             ensure_supported_version(conn, self.db_path)
             conn.execute(
-                "UPDATE session_turn_transcripts SET rendered = ?"
-                " WHERE session_id = ? AND turn_no = ?",
-                (rendered, session_id, turn_no),
+                "INSERT INTO session_turn_transcripts (session_id, turn_no, rendered)"
+                " VALUES (?, ?, ?)"
+                " ON CONFLICT(session_id, turn_no) DO UPDATE SET rendered = excluded.rendered",
+                (session_id, turn_no, rendered),
             )
         finally:
             conn.close()
