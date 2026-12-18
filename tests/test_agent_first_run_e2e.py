@@ -13,7 +13,7 @@ step → direct model save → reload → chat screen with resolved absolute
 workspace path, plus the catalog-unreachable path leaving the curated
 wizard usable, the terminal-disconnect contract, and the chat input
 contract driven as real terminal bytes: CR sends while Shift+Enter (Kitty
-CSI 13;2u & XTerm modifyOtherKeys CSI 27;2;13~), Alt+Enter and ``\\`` +
+CSI 13;2u & XTerm modifyOtherKeys CSI 27;2;13~), ESC+CR, Alt+Enter and ``\\`` +
 enter insert newlines, Ctrl+J / raw LF neither inserts a newline nor
 submits, bracketed paste stays one inert text insert, Chinese & mixed IME
 commits (Kitty associated text CSI 13;...;<cp>u and same-read bursts) do
@@ -675,6 +675,7 @@ _CTRL_C = "\x03"
 _SHIFT_ENTER = "\x1b[13;2u"
 _SHIFT_ENTER_MOD_OTHER = "\x1b[27;2;13~"
 _ALT_ENTER = "\x1b[13;3u"
+_META_RETURN = "\x1b\r"
 _KITTY_CTRL_J = "\x1b[106;5u"
 _KITTY_IME_NIHAO = "\x1b[13;1;20320:22909u"
 _PASTE_ON = "\x1b[200~"
@@ -763,12 +764,12 @@ def test_chat_pty_sends_once_newlines_continuation_ime_and_paste(tmp_path: Path)
         cli.send_and_wait("a\n" + _KITTY_CTRL_J + "b", "❯ ab")
         assert "echo: ab (done)" in submit("ab", 2)
 
-        # All three modified Enter encodings insert line breaks.
+        # Each modified Enter inserts one line break and keeps the draft unsent.
         cli.send_and_wait(
-            "c" + _SHIFT_ENTER + "d" + _SHIFT_ENTER_MOD_OTHER + "e" + _ALT_ENTER + "last line",
+            f"c{_SHIFT_ENTER}d{_SHIFT_ENTER_MOD_OTHER}e{_ALT_ENTER}f{_META_RETURN}last line",
             "last line",
         )
-        submit("c\nd\ne\nlast line", 3)
+        submit("c\nd\ne\nf\nlast line", 3)
 
         # A trailing backslash continues the draft when Enter is pressed.
         cli.send_and_wait("continue \\", "❯ continue \\")

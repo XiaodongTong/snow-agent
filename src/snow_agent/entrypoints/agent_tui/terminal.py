@@ -10,6 +10,7 @@ import signal
 import sys
 from codecs import getincrementaldecoder
 from collections import deque
+from collections.abc import Callable
 from typing import Any
 
 from textual import events
@@ -32,6 +33,35 @@ _KITTY_DISAMBIGUATE_SEQ = "\x1b[>1u"
 # per quarter second (observed under tmux). Wait out that interval before
 # asking for the post-reflow cursor. Each SIGWINCH freezes output immediately.
 _RESIZE_DEBOUNCE_SECONDS = 0.27
+
+
+def _apple_terminal_shift_reader() -> Callable[[], bool] | None:
+    """Terminal.app can send the same CR for Return and Shift+Return.
+
+    Only a direct local terminal shares our Mac's modifier state. Load the
+    framework before the first key so the lookup doesn't delay sampling.
+    """
+    if (
+        sys.platform != "darwin"
+        or os.environ.get("TERM_PROGRAM") != "Apple_Terminal"
+        or any(os.environ.get(name) for name in ("SSH_TTY", "SSH_CONNECTION", "TMUX", "STY"))
+    ):
+        return None
+    try:
+        import ctypes
+
+        core = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        flags = core.CGEventSourceFlagsState
+        flags.argtypes = [ctypes.c_int32]
+        flags.restype = ctypes.c_uint64
+    except (ImportError, OSError, AttributeError):
+        return None
+
+    def shift_down() -> bool:
+        # Combined session state, kCGEventFlagMaskShift. Ignore Caps Lock.
+        return bool(flags(0) & (1 << 17))
+
+    return shift_down
 
 
 def _filter_ime_burst_events(batch: list[Any]) -> list[Any]:
@@ -81,6 +111,10 @@ class ImeAwareXTermParser(XTermParser):
     """
 
     def _parse_extended_key(self, sequence: str) -> list[events.Key] | None:
+        # Legacy Meta+Return (also Shift+Return on some Macs). Textual
+        # otherwise replays the CR as a plain Enter after the Esc timeout.
+        if sequence == "\x1b\r":
+            return [events.Key("alt+enter", None)]
         if (match := _re_extended_key.fullmatch(sequence)) is None:
             return None
 
@@ -247,6 +281,7 @@ def _run_eof_aware_input_thread(driver: Any, *, track_cursor_origin: bool = Fals
     fileno = driver.fileno
     EVENT_READ = selectors.EVENT_READ
     parser = ImeAwareXTermParser(driver._debug)
+    shift_down = _apple_terminal_shift_reader() if track_cursor_origin else None
     feed = parser.feed
     tick = parser.tick
     decode = getincrementaldecoder("utf-8")().decode
@@ -291,6 +326,17 @@ def _run_eof_aware_input_thread(driver: Any, *, track_cursor_origin: bool = Fals
                     break
                 batch = _filter_ime_burst_events(list(feed(unicode_data)))
                 if track_cursor_origin:
+                    # Only reinterpret a standalone CR after parsing. A CR
+                    # read inside a bracketed paste belongs to the paste.
+                    if (
+                        shift_down is not None
+                        and chunk == b"\r"
+                        and len(batch) == 1
+                        and isinstance(batch[0], events.Key)
+                        and batch[0].key == "enter"
+                        and shift_down()
+                    ):
+                        batch = [events.Key("shift+enter", None)]
                     batch = _terminal_image_paste(batch)
                 for event in batch:
                     take(event)

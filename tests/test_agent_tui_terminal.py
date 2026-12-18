@@ -11,12 +11,13 @@ import sys
 import threading
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 from rich.console import Console
 from rich.segment import Segment
 from rich.style import Style
-from textual._compositor import InlineUpdate
 from textual import events
+from textual._compositor import InlineUpdate
 from textual.drivers.linux_inline_driver import LinuxInlineDriver
 from textual.geometry import Offset
 from textual.strip import Strip
@@ -45,9 +46,10 @@ from snow_agent.entrypoints.agent_tui.inline_resize import (
     wrapped_row_count,
 )
 from snow_agent.entrypoints.agent_tui.terminal import (
-    EofAwareLinuxInlineDriver,
     _RESIZE_DEBOUNCE_SECONDS,
+    EofAwareLinuxInlineDriver,
     ImeAwareXTermParser,
+    _apple_terminal_shift_reader,
     _DeadTerminalQuiet,
     _filter_ime_burst_events,
     _run_eof_aware_input_thread,
@@ -100,10 +102,14 @@ def test_ime_aware_xterm_parser_sequences() -> None:
         evts = parse(seq)
         assert [ev.key for ev in evts] == ["shift+enter"], seq
 
-    # Alt+Enter across Kitty and XTerm modifyOtherKeys
-    for seq in ("\x1b[13;3u", "\x1b[27;3;13~"):
+    # Alt+Enter across Kitty, XTerm modifyOtherKeys and legacy Meta+Return
+    for seq in ("\x1b[13;3u", "\x1b[27;3;13~", "\x1b\r"):
         evts = parse(seq)
         assert [ev.key for ev in evts] == ["alt+enter"], seq
+
+    parser = parser_cls()
+    assert list(parser.feed("\x1b")) == []
+    assert [ev.key for ev in parser.feed("\r\x1b\r")] == ["alt+enter", "alt+enter"]
 
     # Raw LF and Kitty Ctrl+J parse as ctrl+j, never enter
     for seq in ("\n", "\x1b[106;5u"):
@@ -207,12 +213,40 @@ def _wait_for_events(probe: _DriverProbe, count: int, timeout: float = 3.0) -> N
     raise AssertionError(f"only {len(probe.events)} events arrived; want {count}")
 
 
-def test_inline_driver_eof_exits_promptly_after_ime_burst_and_enter() -> None:
+def test_shift_state_only_in_local_apple_terminal(monkeypatch) -> None:
+    load = Mock()
+    monkeypatch.setattr("ctypes.CDLL", load)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    for name in ("SSH_TTY", "SSH_CONNECTION", "TMUX", "STY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TERM_PROGRAM", "iTerm.app")
+    assert _apple_terminal_shift_reader() is None
+    monkeypatch.setenv("TERM_PROGRAM", "Apple_Terminal")
+    for name in ("SSH_TTY", "SSH_CONNECTION", "TMUX", "STY"):
+        with monkeypatch.context() as patch:
+            patch.setenv(name, "active")
+            assert _apple_terminal_shift_reader() is None
+    load.assert_not_called()
+
+    flags = load.return_value.CGEventSourceFlagsState
+    flags.side_effect = [0, 0x10000, 0x20000, 0x30000]
+    reader = _apple_terminal_shift_reader()
+    assert reader is not None
+    assert [reader() for _ in range(4)] == [False, False, True, True]
+    load.side_effect = OSError
+    assert _apple_terminal_shift_reader() is None
+
+
+def test_inline_driver_eof_exits_promptly_after_ime_burst_and_enter(monkeypatch) -> None:
     """The shared inline input loop: burst-filtered Enter, standalone Enter,
     then a closed pty master ends the loop (no 100% CPU spin)."""
     import termios
     import tty
 
+    shift = Mock(side_effect=[True, False])
+    monkeypatch.setattr(
+        "snow_agent.entrypoints.agent_tui.terminal._apple_terminal_shift_reader", lambda: shift
+    )
     master, slave = pty.openpty()
     # mirror the driver's start_application_mode termios patch: without it the
     # pty line discipline would translate CR to LF and mask the burst case
@@ -235,9 +269,19 @@ def test_inline_driver_eof_exits_promptly_after_ime_burst_and_enter() -> None:
         _wait_for_events(probe, 2)
         assert [ev.character for ev in probe.events] == ["你", "好"]
         assert all(ev.key != "enter" for ev in probe.events)
-        # a subsequent standalone Enter read submits immediately
+        # Only standalone CR uses the Mac modifier state. Explicit keyboard
+        # protocol events and pasted CR are already unambiguous.
+        os.write(master, b"\x1b[13u\x1b[200~a\rb\x1b[201~")
+        _wait_for_events(probe, 4)
+        assert probe.events[2].key == "enter"
+        assert probe.events[3].text == "a\rb"
+        shift.assert_not_called()
         os.write(master, b"\r")
-        _wait_for_events(probe, 3, timeout=5.0)
+        _wait_for_events(probe, 5)
+        assert probe.events[-1].key == "shift+enter"
+        # Releasing Shift immediately restores plain Enter.
+        os.write(master, b"\r")
+        _wait_for_events(probe, 6, timeout=5.0)
         assert probe.events[-1].key == "enter"
     finally:
         os.close(master)
@@ -397,7 +441,7 @@ def test_inline_resize_math_trims_trailing_spaces_and_avoids_csi_2j() -> None:
         height=3,
         cursor=Offset(4, 1),
     )
-    # Narrowed from 8 to 4 cols: line 0 wraps to 1 row, line 1 has ' ❯ h' then 'ello' (cursor at cell 4)
+    # At 4 cols line 0 fits one row, line 1 has ' ❯ h' then 'ello' (cursor at cell 4).
     assert rows_above_cursor(frame, 4) == 1
     assert rows_above_cursor(frame, 8) == 1
 
