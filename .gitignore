@@ -11,3 +11,4 @@ llm/*.env
 /snow-agent-proposals/
 /case/
 .DS_Store
+.zcode/plans
