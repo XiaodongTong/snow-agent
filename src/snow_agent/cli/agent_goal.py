@@ -1,10 +1,4 @@
-"""``agent run --goal`` option validation and output rendering.
-
-Keeps :mod:`snow_agent.cli.app` thin: the task/goal mode split, the goal
-option parsing (repeatable ``--check``, integer and duration budgets, the
-``--no-review`` / ``--check`` combination rule) and the text/JSON rendering
-of the goal result live here.
-"""
+"""Validate goal options and render text or JSON results for ``agent run --goal``."""
 
 from __future__ import annotations
 
@@ -27,7 +21,7 @@ from ..core.util import parse_duration
 from .parser import ParsedInvocation
 from .render import emit_json, success_envelope
 
-#: Options that only make sense with --goal; using them with --task fails.
+#: Options that only make sense with --goal.
 GOAL_ONLY_FLAGS = (
     "--check",
     "--no-review",
@@ -39,43 +33,16 @@ GOAL_ONLY_FLAGS = (
 )
 
 
-def split_agent_run_mode(parsed: ParsedInvocation) -> str:
-    """``"task"`` or ``"goal"``; raises ``invalid_arguments`` on conflicts."""
-    if "--task" in parsed.options and "--task-stdin" in parsed.options:
-        raise SnowError(
-            "invalid_arguments", "Use either --task or --task-stdin.",
-            next_steps=("Choose a single source for the task text.",),
-        )
-    has_task = "--task" in parsed.options or "--task-stdin" in parsed.options
-    has_goal = "--goal" in parsed.options
-    goal_only = [
-        flag
-        for flag in GOAL_ONLY_FLAGS
-        if flag in parsed.options or flag in parsed.multi_options
-    ]
-    if has_task and (has_goal or goal_only):
-        raise SnowError(
-            "invalid_arguments",
-            "--task and --goal are mutually exclusive.",
-            next_steps=(
-                "Use --task for exactly one turn, or --goal with the goal"
-                " options (--check, --no-review, --max-rounds, --max-stalls,"
-                " --max-duration, --check-timeout, --reviewer-model).",
-            ),
-        )
-    if has_task:
-        return "task"
-    if has_goal:
-        return "goal"
-    if not goal_only and ("--session" in parsed.options or parsed.options.get("--continue")):
-        return "task"
-    raise SnowError(
-        "invalid_arguments",
-        "Provide --task TEXT for one turn or --goal TEXT for an iterative goal loop.",
-        next_steps=(
-            "Run 'snow-agent agent run --help' for usage and examples.",
-        ),
-    )
+def validate_run_mode(parsed: ParsedInvocation) -> None:
+    if parsed.options.get("--goal"):
+        return
+    for flag in GOAL_ONLY_FLAGS:
+        if flag in parsed.options:
+            raise SnowError(
+                "invalid_arguments",
+                f"{flag} requires --goal.",
+                next_steps=("Add --goal to run an iterative goal or omit the goal options.",),
+            )
 
 
 def _bounded_int(
@@ -115,9 +82,8 @@ def _duration_seconds(parsed: ParsedInvocation) -> float:
     return seconds
 
 
-def parse_goal_options(parsed: ParsedInvocation) -> tuple[str, GoalCriteria, GoalBudget]:
-    """The validated (objective, criteria, budget) triple for --goal."""
-    objective = str(parsed.options.get("--goal") or "")
+def parse_goal_options(parsed: ParsedInvocation) -> tuple[GoalCriteria, GoalBudget]:
+    """Validate the acceptance criteria and budgets for --goal."""
     checks = tuple(parsed.multi_options.get("--check", ()))
     criteria = GoalCriteria(
         checks=checks,
@@ -133,14 +99,14 @@ def parse_goal_options(parsed: ParsedInvocation) -> tuple[str, GoalCriteria, Goa
         ),
     )
     validate_goal_spec(criteria, budget)
-    return objective, criteria, budget
+    return criteria, budget
 
 
-def run_goal_command(parsed: ParsedInvocation) -> int:
+def run_goal_command(parsed: ParsedInvocation, objective: str) -> int:
     """Dispatch the validated goal invocation; returns the exit code."""
     from ..core import services
 
-    objective, criteria, budget = parse_goal_options(parsed)
+    criteria, budget = parse_goal_options(parsed)
     result = services.agent_run_goal(
         objective,
         criteria=criteria,

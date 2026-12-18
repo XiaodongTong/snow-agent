@@ -102,7 +102,7 @@ def test_run_creates_session_and_round_trips_through_the_sessions_commands(
             "agent", "run",
             "--config", str(models_yaml),
             "--cwd", str(workspace),
-            "--task", "First question about the retry logic",
+            "First question about the retry logic",
             "--json",
         )
         assert code == 0, payload
@@ -156,7 +156,7 @@ def test_run_creates_session_and_round_trips_through_the_sessions_commands(
             "agent", "run",
             "--config", str(models_yaml),
             "--session", sid,
-            "--task", "Second question",
+            "Second question",
             "--json",
         )
         assert code == 0, payload
@@ -186,7 +186,7 @@ def test_run_creates_session_and_round_trips_through_the_sessions_commands(
             "agent", "run",
             "--config", str(models_yaml),
             "--continue",
-            "--task", "Third question",
+            "Third question",
             "--json",
         )
         assert code == 0, payload
@@ -201,7 +201,7 @@ def test_run_creates_session_and_round_trips_through_the_sessions_commands(
             "agent", "run",
             "--config", str(models_yaml),
             "--session", sid,
-            "--task", "Fourth question",
+            "Fourth question",
         )
         assert code == 0
         assert out.strip().endswith(f"session: {sid}")
@@ -219,7 +219,7 @@ def test_run_creates_session_and_round_trips_through_the_sessions_commands(
             capsys,
             "agent", "run",
             "--config", str(models_yaml),
-            "--task", "one more",
+            "one more",
             "--json",
         )
         sid2 = payload["session_id"]
@@ -298,7 +298,7 @@ def test_request_metrics_follow_assistant_steps_across_batches_and_resume(
                 yield StreamDone(TokenUsage(output_tokens=3, provider_reported=True))
 
     monkeypatch.setattr(agent_loop, "build_adapter", TimedAdapter)
-    run = ("agent", "run", "--config", str(models_yaml), "--task", "private task", "--json")
+    run = ("agent", "run", "--config", str(models_yaml), "private task", "--json")
     code, result = json_out(capsys, *run)
     assert code == 0, result
     sid = result["session_id"]
@@ -363,7 +363,7 @@ def test_run_turn_failure_writes_no_session(
         "agent", "run",
         "--config", str(models_yaml),
         "--cwd", str(workspace),
-        "--task", "doomed turn",
+        "doomed turn",
         "--json",
     )
     assert code == 1
@@ -383,7 +383,7 @@ def test_continue_and_session_are_mutually_exclusive(models_yaml: Path, capsys) 
         "--config", str(models_yaml),
         "--continue",
         "--session", "s-" + "a" * 16,
-        "--task", "text",
+        "text",
         "--json",
     )
     assert code == 1
@@ -398,7 +398,7 @@ def test_unknown_session_id_returns_session_not_found(models_yaml: Path, capsys)
         "agent", "run",
         "--config", str(models_yaml),
         "--session", missing,
-        "--task", "text",
+        "text",
         "--json",
     )
     assert code == 1
@@ -423,7 +423,7 @@ def test_continue_without_history_in_workspace_returns_session_not_found(
         "--config", str(models_yaml),
         "--cwd", str(workspace),
         "--continue",
-        "--task", "text",
+        "text",
         "--json",
     )
     assert code == 1
@@ -439,7 +439,7 @@ def test_session_with_mismatched_cwd_is_refused(
         "agent", "run",
         "--config", str(models_yaml),
         "--cwd", str(workspace),
-        "--task", "bound to workspace",
+        "bound to workspace",
         "--json",
     )
     sid = payload["session_id"]
@@ -451,7 +451,7 @@ def test_session_with_mismatched_cwd_is_refused(
         "--config", str(models_yaml),
         "--session", sid,
         "--cwd", str(other),
-        "--task", "text",
+        "text",
         "--json",
     )
     assert code == 1
@@ -463,7 +463,7 @@ def test_session_with_mismatched_cwd_is_refused(
         "agent", "run",
         "--config", str(models_yaml),
         "--session", sid,
-        "--task", "resumed without cwd",
+        "resumed without cwd",
         "--json",
     )
     assert code == 0 and payload["session_id"] == sid
@@ -478,7 +478,7 @@ def test_removed_model_falls_back_to_the_default_with_a_note(
         "--config", str(models_yaml),
         "--cwd", str(workspace),
         "--model", "MiniMax-M3.1-flash",
-        "--task", "with the second model",
+        "with the second model",
         "--json",
     )
     assert code == 0
@@ -494,7 +494,7 @@ def test_removed_model_falls_back_to_the_default_with_a_note(
         "agent", "run",
         "--config", str(models_yaml),
         "--session", sid,
-        "--task", "resume after removal",
+        "resume after removal",
         "--json",
     )
     assert code == 1  # the emptied config is invalid; the session is untouched
@@ -519,7 +519,7 @@ models:
         "agent", "run",
         "--config", str(models_yaml),
         "--session", sid,
-        "--task", "resume after removal",
+        "resume after removal",
         "--json",
     )
     assert code == 0
@@ -535,7 +535,7 @@ def test_in_use_session_refuses_a_second_process(
         "agent", "run",
         "--config", str(models_yaml),
         "--cwd", str(workspace),
-        "--task", "first holder",
+        "first holder",
         "--json",
     )
     sid = payload["session_id"]
@@ -559,7 +559,7 @@ def test_in_use_session_refuses_a_second_process(
             "agent", "run",
             "--config", str(models_yaml),
             "--session", sid,
-            "--task", "second process",
+            "second process",
             "--json",
         )
         assert code == 1
@@ -578,7 +578,7 @@ def test_in_use_session_refuses_a_second_process(
         "agent", "run",
         "--config", str(models_yaml),
         "--session", sid,
-        "--task", "after release",
+        "after release",
         "--json",
     )
     assert code == 0 and payload["session_id"] == sid
@@ -595,7 +595,7 @@ def test_store_files_and_locks_have_private_permissions(
         "agent", "run",
         "--config", str(models_yaml),
         "--cwd", str(workspace),
-        "--task", "permission probe",
+        "permission probe",
         "--json",
     )
     sid = payload["session_id"]
@@ -630,7 +630,7 @@ def test_listing_pagination_next_line_is_a_complete_command(
             capsys,
             "agent", "run",
             "--config", str(models_yaml),
-            "--task", f"page question {index}",
+            f"page question {index}",
             "--json",
         )
         assert code == 0

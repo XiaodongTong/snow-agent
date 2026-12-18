@@ -47,7 +47,7 @@
 
   | 目标 | 启动（新会话） | 续接 | 取消阶梯 | 探测门槛 |
   | --- | --- | --- | --- | --- |
-  | `snow` | Worker 的 Python 解释器运行 `-m snow_agent agent run --cwd <项目> --task-stdin --json` | 显式 `--session ID`，待恢复请求直接续接，不重复发送任务 | SIGINT→SIGKILL | 本地默认模型配置和密钥可读 |
+  | `snow` | Worker 的 Python 解释器运行 `-m snow_agent agent run --cwd <项目> --json`，从标准输入读取提示词 | 显式 `--session ID`，待恢复请求直接续接，不重复发送任务 | SIGINT→SIGKILL | 本地默认模型配置和密钥可读 |
   | `codex` | `codex exec --json --dangerously-bypass-approvals-and-sandbox -C <项目> --add-dir <任务目录> -`，提示词走 stdin | `codex exec resume <session-id> --json -`（拒绝 `-C`/沙盒旗标，继承原会话策略） | SIGTERM→SIGKILL | `codex login status` 已登录 |
   | `opencode` | `opencode run --format json --auto`，提示词走 stdin | `run -s <session-id> --format json --auto` | SIGTERM→SIGKILL，随后经 `opencode api session.interrupt` 中断原生会话 | 有存储凭据（`--auto` 自动批准 ask，不依赖配置白名单） |
   | `claude-code` | `claude -p --output-format stream-json --verbose --permission-mode bypassPermissions`，提示词走 stdin | `-p --resume <session-id>`（沿用同一会话） | SIGTERM→SIGKILL | `claude auth status` loggedIn |

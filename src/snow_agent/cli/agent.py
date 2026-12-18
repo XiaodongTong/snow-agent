@@ -113,7 +113,7 @@ def _cmd_agent_chat(parsed: ParsedInvocation) -> int:
             "agent_chat_not_interactive",
             "'agent chat' opens an interactive TUI and needs an interactive terminal.",
             next_steps=(
-                "Run 'snow-agent agent run --task TEXT [--json]' for"
+                "Run 'snow-agent agent run PROMPT [--json]' for"
                 " non-interactive one-shot tasks.",
             ),
         )
@@ -131,23 +131,53 @@ def _cmd_agent_chat(parsed: ParsedInvocation) -> int:
     )
 
 
-def _cmd_agent_run(parsed: ParsedInvocation) -> int:
-    from .agent_goal import run_goal_command, split_agent_run_mode
+def _run_prompt(parsed: ParsedInvocation) -> str | None:
+    """An explicit prompt takes precedence over redirected stdin."""
+    prompt = parsed.arguments.get("PROMPT")
+    if parsed.target_argv:
+        if prompt is not None or len(parsed.target_argv) != 1:
+            raise SnowError(
+                "unexpected_argument", "Expected a single prompt.",
+                next_steps=("Quote the whole prompt as one argument.",),
+            )
+        return parsed.target_argv[0]
+    if prompt is not None:
+        return str(prompt)
 
-    if split_agent_run_mode(parsed) == "goal":
-        return run_goal_command(parsed)
+    stream = sys.stdin
+    try:
+        if stream is None or stream.isatty():
+            return None
+        # Decode redirected bytes strictly, including on surrogateescape terminals.
+        buffer = getattr(stream, "buffer", None)
+        text = buffer.read().decode("utf-8") if buffer is not None else stream.read()
+        return text or None
+    except (OSError, ValueError) as err:
+        raise SnowError(
+            "invalid_task_input", "Cannot read the prompt from standard input.",
+            next_steps=("Pipe UTF-8 text or pass a quoted prompt to 'snow-agent agent run'.",),
+        ) from err
+
+
+def _cmd_agent_run(parsed: ParsedInvocation) -> int:
+    from .agent_goal import run_goal_command, validate_run_mode
+
+    validate_run_mode(parsed)
+    task = _run_prompt(parsed)
+    if task is None:
+        if parsed.options.get("--goal") or not (
+            parsed.options.get("--session") or parsed.options.get("--continue")
+        ):
+            raise SnowError(
+                "invalid_arguments", "A prompt is required.",
+                next_steps=("Pass a quoted prompt or pipe text to 'snow-agent agent run'.",),
+            )
+    elif parsed.options.get("--goal"):
+        return run_goal_command(parsed, task)
+
     def report_recovery(message: str) -> None:
         print(message, file=sys.stderr, flush=True)
 
-    task = parsed.options.get("--task")
-    if parsed.options.get("--task-stdin"):
-        try:
-            task = sys.stdin.read()
-        except (OSError, UnicodeError) as err:
-            raise SnowError(
-                "invalid_task_input", "Cannot read the task from standard input.",
-                next_steps=("Pipe UTF-8 text to --task-stdin or pass --task TEXT.",),
-            ) from err
     result = services.agent_run_task(
         task=task,
         reasoning=parsed.options.get("--reasoning"),

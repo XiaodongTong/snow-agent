@@ -540,7 +540,6 @@ def run_with_tools(
         str(yaml_path),
         "--cwd",
         str(workspace),
-        "--task",
         "use the tools",
         "--json",
     )

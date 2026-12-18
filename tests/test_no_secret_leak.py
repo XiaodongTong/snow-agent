@@ -291,7 +291,7 @@ models:
         "agent", "run",
         "--config", str(config_dir / "models.yaml"),
         "--cwd", str(workspace),
-        "--task", user_marker,
+        user_marker,
         "--json",
     )
     assert code == 0
@@ -304,7 +304,7 @@ models:
         "agent", "run",
         "--config", str(config_dir / "models.yaml"),
         "--session", sid,
-        "--task", user_marker + " round two",
+        user_marker + " round two",
         "--json",
     )
     assert code == 0

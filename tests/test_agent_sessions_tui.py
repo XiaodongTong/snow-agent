@@ -1250,7 +1250,7 @@ def test_sessions_pty_in_use_refusal_and_recovery(tmp_path: Path) -> None:
     seed = subprocess.run(
         [
             sys.executable, "-m", "snow_agent", "agent", "run",
-            "--task", "seed turn", "--json",
+            "seed turn", "--json",
         ],
         capture_output=True, text=True, env={**os.environ, **env}, cwd=workspace,
         timeout=60,
@@ -1264,7 +1264,7 @@ def test_sessions_pty_in_use_refusal_and_recovery(tmp_path: Path) -> None:
         blocked = subprocess.run(
             [
                 sys.executable, "-m", "snow_agent", "agent", "run",
-                "--session", sid, "--task", "blocked attempt", "--json",
+                "--session", sid, "blocked attempt", "--json",
             ],
             capture_output=True, text=True, env={**os.environ, **env}, cwd=workspace,
             timeout=60,
@@ -1285,7 +1285,7 @@ def test_sessions_pty_in_use_refusal_and_recovery(tmp_path: Path) -> None:
     retry = subprocess.run(
         [
             sys.executable, "-m", "snow_agent", "agent", "run",
-            "--session", sid, "--task", "after release", "--json",
+            "--session", sid, "after release", "--json",
         ],
         capture_output=True, text=True, env={**os.environ, **env}, cwd=workspace,
         timeout=60,

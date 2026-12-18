@@ -154,7 +154,7 @@ def test_agent_run_ctrl_c_interrupts_running_command(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     cli = PtyCli(
-        ["agent", "run", "--task", "run the command"],
+        ["agent", "run", "run the command"],
         env=_chat_env(config_dir, endpoints),
         cwd=workspace,
         foreground=True,  # the ctrl+c byte must become SIGINT, like a shell run

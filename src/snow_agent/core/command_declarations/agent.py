@@ -8,7 +8,7 @@ from __future__ import annotations
 from .agent_rules import AGENT_RULES
 from .agent_search import AGENT_SEARCH
 from .agent_sessions import AGENT_SESSIONS
-from .types import CommandDecl, _flag, _leaf, _value
+from .types import ArgDecl, CommandDecl, _flag, _leaf, _value
 
 AGENT_PROVIDERS = _leaf(
     path=("agent", "providers"),
@@ -191,7 +191,7 @@ AGENT_SETUP = _leaf(
     ),
     next_steps=(
         "snow-agent agent models",
-        "snow-agent agent run --task 'Summarize notes/ and write summary.md' --json",
+        "snow-agent agent run 'Summarize notes/ and write summary.md' --json",
     ),
 )
 
@@ -230,7 +230,7 @@ AGENT_MODELS = _leaf(
     ),
     side_effects="None; reads the model configuration file only.",
     next_steps=(
-        "snow-agent agent run --task 'Summarize notes/ and write summary.md' --json",
+        "snow-agent agent run 'Summarize notes/ and write summary.md' --json",
         "snow-agent agent chat",
     ),
 )
@@ -409,19 +409,23 @@ AGENT_CHAT = _leaf(
         " catalog) under the configuration directory. The interactive session"
         " itself may write workspace files and run shell commands."
     ),
-    next_steps=("snow-agent agent run --task 'Summarize notes/ and write summary.md' --json",),
+    next_steps=("snow-agent agent run 'Summarize notes/ and write summary.md' --json",),
 )
 
 AGENT_RUN = _leaf(
     path=("agent", "run"),
     summary="Run one foreground agent task or goal loop and print the final answer.",
     usage=(
-        "snow-agent agent run [--task TEXT | --task-stdin | --goal TEXT [--check CMD]...]"
+        "snow-agent agent run [PROMPT] [--goal [--check CMD]...]"
         " [--config PATH] [--model ID] [--reasoning LEVEL] [--cwd PATH]"
         " [--continue | --session ID]"
     ),
     details=(
-        "Consumes the same turn events as the TUI but renders only the final"
+        "Pass one quoted prompt or redirect UTF-8 text on stdin. An explicit"
+        " prompt takes precedence. Without one, both modes read non-terminal"
+        " stdin through EOF. Use -- before a prompt starting with a dash."
+        " Goal-specific options require --goal."
+        " Consumes the same turn events as the TUI but renders only the final"
         " answer and the files the turn changed. The model has the Glob, Grep,"
         " Read, Write and Edit file tools plus Bash shell execution with the"
         " workspace as the working directory (no per-call approval), and it"
@@ -433,7 +437,7 @@ AGENT_RUN = _leaf(
         " HistorySearch and HistoryRead retrieve past evidence in this session"
         " for the main model and Goal Worker only."
         " Subagent runs isolated sessions with configurable roles."
-        " --task runs the task and delivers any background results before"
+        " By default, run executes one turn and delivers background results before"
         " returning the final reply. With --session ID or --continue alone, run"
         " resumes a pending model request while respecting its saved deadline."
         " Recovery waits are reported on stderr. --goal opens an iterative goal loop:"
@@ -472,29 +476,25 @@ AGENT_RUN = _leaf(
         " turns return the error envelope with the same files list in"
         " details.files."
     ),
+    arguments=(
+        ArgDecl(
+            "PROMPT",
+            "Task or goal text. In single-turn mode, '/<skill-name> ARGS' loads"
+            " a discovered skill for this turn. Omit to read stdin or resume"
+            " a pending request with --session or --continue.",
+            required=False,
+        ),
+    ),
     options=(
-        _value(
-            "--task",
-            "TEXT",
-            "Task text for exactly one agent turn (mutually exclusive with"
-            " --goal). Text that starts with a discovered '/<skill-name>'"
-            " loads that skill's instructions for the turn; the rest of the"
-            " text is the task.",
-        ),
-        _flag(
-            "--task-stdin",
-            "Read the complete task from standard input through EOF instead of --task or --goal.",
-        ),
         _value(
             "--reasoning", "LEVEL",
             "Thinking level for this task or goal worker, from agent models reasoning_levels."
             " Does not change the saved model default.",
         ),
-        _value(
+        _flag(
             "--goal",
-            "TEXT",
-            "Objective for an iterative goal loop (mutually exclusive with --task):"
-            " worker rounds run until the checks and the independent reviewer"
+            "Use the prompt as an iterative goal. Run worker rounds until"
+            " the checks and the independent reviewer"
             " accept the result or a budget stops the loop.",
         ),
         _value(
@@ -560,16 +560,15 @@ AGENT_RUN = _leaf(
         ),
     ),
     examples=(
-        "snow-agent agent run --task 'Summarize notes/ and write summary.md' --json",
+        "snow-agent agent run 'Summarize notes/ and write summary.md' --json",
         "snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna"
-        " --task 'List the markdown files under notes/'",
-        "snow-agent agent run --task-stdin --json",
-        "snow-agent agent run --continue --task 'Then summarize what you changed' --json",
+        " 'List the markdown files under notes/'",
+        "snow-agent agent run --json < task.md",
+        "snow-agent agent run --continue 'Then summarize what you changed' --json",
         "snow-agent agent run --session s-9a1b2c3d4e5f6071 --json",
-        "snow-agent agent run --goal 'make pytest -q pass for tests/test_new.py'"
+        "snow-agent agent run 'make pytest -q pass for tests/test_new.py' --goal"
         " --check 'pytest -q tests/test_new.py' --json",
-        "snow-agent agent run --goal 'write summary.md from notes/'"
-        " --check 'test -s summary.md' --no-review",
+        "snow-agent agent run --goal --check 'test -s summary.md' --no-review < task.md",
     ),
     output=(
         "stdout: the final answer, then 'files:' with '  <path> (<change>)'"
@@ -603,7 +602,7 @@ AGENT_RUN = _leaf(
         ("model_rate_limited", "The model request is paused after provider quota or rate limits."),
         (
             "invalid_arguments",
-            "--task, --task-stdin or --goal conflict, no task, goal or session was selected,"
+            "Missing prompt outside pending request recovery, an empty goal,"
             " a goal-only option was used outside --goal, --no-review came without --check, a"
             " goal budget is invalid or out of range, or both --continue and"
             " --session were given.",

@@ -563,24 +563,27 @@ snow-agent agent chat --session s-9a1b2c3d4e5f6071     # 按会话 ID 恢复
 ### agent run：前台执行（普通任务与 Goal 闭环）
 
 ```bash
-snow-agent agent run --task 'Summarize notes/ and write summary.md' --json
-snow-agent agent run --task-stdin --json < task.md
-snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna --task 'List the markdown files under notes/'
-snow-agent agent run --continue --task 'Then summarize what you changed' --json
-snow-agent agent run --session s-9a1b2c3d4e5f6071 --task 'Follow up on that'
+snow-agent agent run 'Summarize notes/ and write summary.md' --json
+snow-agent agent run --json < task.md
+snow-agent agent run --goal < task.md
+snow-agent agent run --config ./llm/models.yaml --model gpt-6-luna 'List the markdown files under notes/'
+snow-agent agent run --continue 'Then summarize what you changed' --json
+snow-agent agent run --session s-9a1b2c3d4e5f6071 'Follow up on that'
 
-snow-agent agent run --goal '让 tests/test_new.py 通过' --check 'pytest -q tests/test_new.py' --json
-snow-agent agent run --goal '从 notes/ 生成 summary.md' --check 'test -s summary.md' --no-review
-snow-agent agent run --goal '补齐 README 的用法说明' --max-rounds 4 --max-duration 20m
+snow-agent agent run '让 tests/test_new.py 通过' --goal --check 'pytest -q tests/test_new.py' --json
+snow-agent agent run '从 notes/ 生成 summary.md' --goal --check 'test -s summary.md' --no-review
+snow-agent agent run '补齐 README 的用法说明' --goal --max-rounds 4 --max-duration 20m
 ```
 
-- `--task-stdin` 从标准输入读取完整任务到 EOF，适用于多行提示词，支持与 `--task` 相同的 Skill 调用。`--task TEXT`、`--task-stdin`、`--goal TEXT` 三选一。`--reasoning LEVEL` 指定本次任务或 Goal Worker 的思考档位，随会话持久化，不改写模型配置。
-- 只给 `--session ID` 或 `--continue` 时继续待恢复的模型请求。在 `--goal` 以外使用任何 Goal 专属选项（`--check`、`--no-review`、`--max-rounds`、`--max-stalls`、`--max-duration`、`--check-timeout`、`--reviewer-model`）返回 `invalid_arguments`。`--task` 文本须非空（空文本返回 `invalid_task_input`），消费与 TUI 相同的轮次事件，只渲染最终答案与改动文件清单；一轮结束后会继续等待后台 Bash 和 Subagent，将完成通知交给模型开启续接轮，最终输出末轮答复。中断或退出时终止该会话的全部剩余后台工作。会话始终为 Auto 模式：`agent run` 没有 Plan 模式，也不提供 `AskUserQuestion` 与 `SubmitPlan`。
-- **Goal 闭环（`--goal TEXT`）**：在前台迭代推进一个目标，直到验收通过或触达护栏，与 `agent chat` 内的 `/goal` 共用同一 Core 编排。每轮 Worker 等后台 Bash 和 Subagent 完成并交付结果后才进入验收。用户暂停 Goal 时会取消在途子 Agent。此前已结束轮次留下的 Bash 命令继续运行，相关通知在恢复后交付。验收判据由 `--check CMD`（可重复，至多 10 条，单条 ≤ 8192 字符；每轮 Worker 结束后在工作区根按声明顺序全部执行，全部退出码 0 且未超时才算通过，单条超时取 `--check-timeout`，1–600 秒、默认 120，超时即判失败并终止进程组）与独立 Reviewer（默认启用，`--no-review` 关闭，关闭时至少要有一条 `--check`）组合而成：检查未全过则短路跳过评审；全部通过后，Reviewer 在一个只含 Glob / Grep / Read 的隔离只读会话里（不读 Worker 的对话历史、不写入会话库，调用其他工具返回 `tool_not_allowed`）对照目标、已吸收纠偏、变更文件清单、检查结果与 Worker 回复摘要核查工作区，给出 `achieved | continue | blocked` 裁决；`achieved` 却列有缺口时按 Fail-Closed 降为 `continue`，无法解析的结构化输出至多修正重试一次，连续两轮仍无效以 `goal_reviewer_failed` 停止。失败检查的裁剪诊断（stdout / stderr 各按头尾保留至 4096 字节）与评审缺口构成下一轮 Worker 的结构化提示。`--reviewer-model ID` 指定 Reviewer 使用的模型（默认与 Worker 相同）。
+- 普通任务和 Goal 共用同一条提示词。优先使用单个位置参数，包含空格时用引号包裹。提示词以 `-` 开头时放在 `--` 后，例如 `snow-agent agent run -- '--help 的作用是什么？'`。省略位置参数时，从管道或重定向文件读取 UTF-8 文本到 EOF，不等待终端键盘输入。
+- 默认执行一次任务。加上 `--goal` 时将提示词作为迭代目标。`--goal` 可放在提示词前后。`--reasoning LEVEL` 指定本次任务或 Goal Worker 的思考档位，随会话持久化，不改写模型配置。
+- 没有提示词时，普通模式可用 `--session ID` 或 `--continue` 续接待恢复的模型请求，其他情况返回 `invalid_arguments`。在 `--goal` 以外使用任何 Goal 专属选项（`--check`、`--no-review`、`--max-rounds`、`--max-stalls`、`--max-duration`、`--check-timeout`、`--reviewer-model`）返回 `invalid_arguments`。
+- 普通任务消费与 TUI 相同的轮次事件，只渲染最终答案与改动文件清单；一轮结束后会继续等待后台 Bash 和 Subagent，将完成通知交给模型开启续接轮，最终输出末轮答复。中断或退出时终止该会话的全部剩余后台工作。会话始终为 Auto 模式：`agent run` 没有 Plan 模式，也不提供 `AskUserQuestion` 与 `SubmitPlan`。
+- **Goal 闭环（`--goal`）**：在前台迭代推进一个目标，直到验收通过或触达护栏，与 `agent chat` 内的 `/goal` 共用同一 Core 编排。每轮 Worker 等后台 Bash 和 Subagent 完成并交付结果后才进入验收。用户暂停 Goal 时会取消在途子 Agent。此前已结束轮次留下的 Bash 命令继续运行，相关通知在恢复后交付。验收判据由 `--check CMD`（可重复，至多 10 条，单条 ≤ 8192 字符；每轮 Worker 结束后在工作区根按声明顺序全部执行，全部退出码 0 且未超时才算通过，单条超时取 `--check-timeout`，1–600 秒、默认 120，超时即判失败并终止进程组）与独立 Reviewer（默认启用，`--no-review` 关闭，关闭时至少要有一条 `--check`）组合而成：检查未全过则短路跳过评审；全部通过后，Reviewer 在一个只含 Glob / Grep / Read 的隔离只读会话里（不读 Worker 的对话历史、不写入会话库，调用其他工具返回 `tool_not_allowed`）对照目标、已吸收纠偏、变更文件清单、检查结果与 Worker 回复摘要核查工作区，给出 `achieved | continue | blocked` 裁决；`achieved` 却列有缺口时按 Fail-Closed 降为 `continue`，无法解析的结构化输出至多修正重试一次，连续两轮仍无效以 `goal_reviewer_failed` 停止。失败检查的裁剪诊断（stdout / stderr 各按头尾保留至 4096 字节）与评审缺口构成下一轮 Worker 的结构化提示。`--reviewer-model ID` 指定 Reviewer 使用的模型（默认与 Worker 相同）。
 - **硬护栏**：`--max-rounds`（Worker 轮次上限，1–50，默认 8）、`--max-stalls`（连续停滞轮次上限，1–10，默认 2；停滞指本轮无文件改动、无新增通过的检查且 Git 工作区无变化，或失败指纹与上一轮完全相同）、`--max-duration`（累计活跃时长，10s–12h，默认 30m，接受 `30s` / `5m` / `1h` 或裸秒数）任一触达即停，绝不多跑一轮；`--max-duration` 在活跃时长耗尽的当下暂停，在途的模型请求、检查命令或评审随之取消。每个完成的 Worker 轮次照常持久化（限额恢复期间只保存待恢复请求），Reviewer 轮次不入库。等待模型额度恢复的时间不计入活跃时长。
 - **停止与恢复**：护栏停止、Reviewer 判 `blocked`、评审失败、Worker 轮次失败（返回原始错误码）与 Ctrl+C 中断均以退出码 1 返回，`details` 带 `session_id`、`files` 与完整 `goal` 快照（`status` 为 `failed`，含 `stop_reason`、逐轮记录与末轮检查 / 评审）；Ctrl+C 会先终止在途模型请求、检查命令进程组或评审，再返回 `goal_cancelled`。Goal 编排状态不落盘：提高预算重跑时以 `--session <id>` 接续该会话的对话上下文，或 `agent chat --session <id>` 进入会话后用 `/goal` 继续。
 - `--continue` / `--session ID` 与 `agent chat` 语义一致（互斥校验、工作区绑定校验、独占锁、模型回退），恢复后本轮接在该会话完整历史之后执行；`agent chat` 与 `agent run` 创建和消费的会话完全互通。
-- 与 `agent chat` 共用同一套 skill 发现与加载（见下节）：非交互任务同样按描述匹配 skill；`--task` 以已发现的 `/<skill-name>` 开头时同样直接加载该 skill，命令后的文本作为任务，落盘的轮次仍记录所键入的命令。会话内子 Agent、Snow 委派与任务管理同样可用。
+- 与 `agent chat` 共用同一套 skill 发现与加载（见下节）：非交互任务同样按描述匹配 skill；普通任务提示词以已发现的 `/<skill-name>` 开头时同样直接加载该 skill，命令后的文本作为任务，落盘的轮次仍记录所键入的命令。会话内子 Agent、Snow 委派与任务管理同样可用。
 - 文本模式 stdout 先输出答案再输出改动文件清单与归属会话：`files:` 行加每行 `  <path> (<change>)`（`change` 为 `created`/`modified`），无改动输出 `no files changed`；供应商上报了流式用量时输出 `usage: in … · out … · total … [· cached … · reasoning … · ctx <p>% (x/y)]`（未上报则省略，不打印误导性零值），同时输出 `session: <id>`；`--json` 成功输出 `{schema_version, ok, session_id, model:{id, provider, model}, reply, files, usage}`（`files` 为 `[{path, change}]`，按首次改动顺序、先新建后修改保持 `created`；`usage` 为 `{input_tokens, output_tokens, total_tokens, cached_input_tokens, cache_creation_input_tokens, reasoning_tokens, requests, provider_reported, context_tokens, context_window, context_percent, context_source, summary}`，`summary` 单列摘要及其核查的 `requests`、各 token 字段及 `provider_reported`，已包含在累计值中，`context_source` 为 `provider`（供应商上报）/`estimated`（有效视图估算）/`unknown`；发生模型回退时附加 `model_fallback_from`；Goal 运行另带 `goal:{goal_id, status, stop_reason, current_round, rounds_completed, max_rounds, stalls, max_stalls, elapsed_seconds, max_duration_seconds, checks, review, rounds, pending_steering}`，其中 `checks` 为末轮检查 `[{command, exit_code, timed_out, passed, duration_ms, stdout_excerpt, stderr_excerpt, truncated}]`、`review` 为末轮裁决 `{verdict, summary, gaps, evidence, parse_fallback}` 或 `null`、`rounds` 为逐轮 `[{round_no, files, checks, review, stalled, duration_ms, steering_applied}]`），失败走统一错误信封，已发生模型请求时终态错误的 `details.usage` 包含与成功结果同一形状的累计和摘要用量；跟踪器尚无请求时不附带，未知用量不写成 0，本轮改动文件在 `details.files`（同形状），失败轮次不写库。文本模式下 Goal 成功时在答案之后、`files:` 之前依次输出 `goal: achieved (k/N rounds, Ts)`、末轮每条检查 `check [i/n] ok|failed (exit <code>|timed out, <ms>ms): <命令>` 与 `review [<裁决>]: <摘要>`（至多 5 行 `  gap: …`）。
 
 ### 持久化会话（agent sessions）
@@ -623,7 +626,7 @@ snow-agent agent sessions delete s-9a1b2c3d4e5f6071
 - 格式遵循现行 Agent Skills 规范：每个 skill 一个目录，`SKILL.md` 以 YAML frontmatter 声明 `name`、`description`，正文为 Markdown 指令；目录内可含 `references/`、`scripts/`、`assets/` 等配套文件。skill 目录本身可以是指向目录的符号链接（例如 `.agents/skills/<name>` 相对链接到 `<工作区>/skills/<name>`）：发现跟随链接并保留链接路径作为 skill 路径，配套文件按链接所在目录解析。`SKILL.md` 也可以是指向可读普通文件的符号链接（例如正本放在 `skills/<name>.md`，`.agents/skills/<name>/SKILL.md` 相对链接到它）：发现读取链接目标的元数据，调用时加载同一目标的正文，来源仍按 `SKILL.md` 所在目录计算。
 - 同名 skill 按「项目级 > 全局 > 内置」覆盖，只保留生效条目及其来源；同一层内的重名按扫描顺序保留首个条目。frontmatter 缺失、YAML 损坏、`SKILL.md` 不可读或超过 256 KiB、断链或循环链接的目录被单独跳过并记录 `agent_skill_scan` 诊断，不影响其他 skill 与会话启动；skill 目录符号链接断链、循环或指向非目录时同样单独跳过并记录诊断。
 - Snow 在会话建立时扫描目录，模型看到的清单含生效的名称、来源、`SKILL.md` 路径和描述，需要时由模型用常规文件工具（如 `Read`）读取正文与配套文件，不单设 skill 工具。
-- 直接调用：`/{skill-name} [参数]` 由 Snow 解析 skill 名，把该 skill 的正文、所在目录和命令后的文本一并作为当次任务交给模型。`agent chat` 在 `/` 候选里列出每个生效的 `/{skill-name}` 及其来源（见「agent chat」）；运行中提交的调用按 Queue 通道排在当前轮次之后。`agent run --task` 以已发现的 `/<skill-name>` 开头时同样直接加载。与系统命令同名的 skill 不进入候选（系统命令保留名称与行为），仍可由模型按描述加载。
+- 直接调用：`/{skill-name} [参数]` 由 Snow 解析 skill 名，把该 skill 的正文、所在目录和命令后的文本一并作为当次任务交给模型。`agent chat` 在 `/` 候选里列出每个生效的 `/{skill-name}` 及其来源（见「agent chat」）；运行中提交的调用按 Queue 通道排在当前轮次之后。`agent run` 的普通任务提示词以已发现的 `/<skill-name>` 开头时同样直接加载。与系统命令同名的 skill 不进入候选（系统命令保留名称与行为），仍可由模型按描述加载。
 - 内置 skill 随包交付三个并自动物化到 `<配置目录>/builtin/skills/`：`snow`（单一事实源为[安装模板](../src/snow_agent/skills/snow/SKILL.md)，同步落盘时动态渲染当前委派目标清单与工作流约束，与 `snow-agent skill` 安装到外部 Agent 的版本不漂移，直接 `Read` 即可拿到已渲染正文；指导通过 `snow` / `snow-agent` CLI 的逐级 `--help`、`--json` 与真实任务 ID 委派和管理任务；**子 Agent 会话继承主会话范围并屏蔽内置 `snow`**，不出现在其摘要、`/snow` 解析及普通 `Read`（含符号链接）中，独立的项目级或全局同名 `snow` 照常可用）、`skill-creator`（指导用文件工具创建或更新 skill：按实际任务说明用途与适用范围，写入带 `name`、`description` 的 `SKILL.md`，按需补充脚本或参考资料，落盘后读回核对；含 `references/skill-format.md`）、`plan-drafting`（指导起草自包含的委派方案文档）。
 
 ### 会话内子 Agent（Subagent）
@@ -698,9 +701,9 @@ agent 命令组的错误码：
 
 | 错误码 | 场景 | 处理 |
 | --- | --- | --- |
-| `agent_chat_not_interactive` | `agent chat` 遇到非 TTY 或 `--json`/`--no-input` | 改用 `agent run --task TEXT [--json]` |
-| `invalid_task_input` | `--task` 为空 | 传入非空任务文本 |
-| `invalid_arguments` | `agent run` 的 `--task` / `--goal` 冲突（都给，或在缺少 `--goal` 时使用 Goal 专属选项）、`--no-review` 无 `--check`、`--continue` 与 `--session` 同给，或 Goal 预算选项不是整数 / 时长格式错误 / 超出范围 | 按 `next_steps` 改用 `--goal` 或修正取值 |
+| `agent_chat_not_interactive` | `agent chat` 遇到非 TTY 或 `--json`/`--no-input` | 改用 `agent run PROMPT [--json]` |
+| `invalid_task_input` | 普通任务显式传入空文本或只有空白，或标准输入读取失败 | 传入非空提示词，检查文件或管道的 UTF-8 编码 |
+| `invalid_arguments` | `agent run` 缺少提示词且未续接待恢复请求、Goal 目标为空、未加 `--goal` 时使用 Goal 专属选项、`--no-review` 无 `--check`、`--continue` 与 `--session` 同给，或 Goal 预算选项不是整数 / 时长格式错误 / 超出范围 | 按 `next_steps` 改用 `--goal` 或修正取值 |
 | `goal_max_rounds_reached` / `goal_max_stalls_reached` / `goal_max_duration_reached` | Goal 触达轮次 / 连续停滞 / 活跃时长护栏（退出码 1，`details.goal` 带完整进度） | 按 `next_steps` 提高预算后以 `--session` 重跑，或 `agent chat --session` 人工介入 |
 | `goal_reviewer_blocked` | 独立 Reviewer 判定需要人工决策（`details.goal.review` 带阻塞原因） | 人工处理阻塞点后重跑 |
 | `goal_reviewer_failed` | Reviewer 轮次失败，或连续两轮无法产出有效的结构化裁决 | 重试；持续失败则换模型或 `--reviewer-model` |

@@ -62,7 +62,7 @@ def _cmd_agent_sessions_list(parsed: ParsedInvocation) -> int:
     if not sessions:
         print("No agent sessions found.")
         print("  next: snow-agent agent chat")
-        print("  next: snow-agent agent run --task 'TEXT'")
+        print("  next: snow-agent agent run 'TEXT'")
         return 0
     for session in sessions:
         marker = "[active] " if session.get("active") else ""
@@ -123,7 +123,7 @@ def _cmd_agent_sessions_show(parsed: ParsedInvocation) -> int:
     print(f"created: {_format_moment(session.get('created_at'))}")
     print(f"updated: {_format_moment(session.get('updated_at'))}")
     print(f"  next: snow-agent agent chat --session {session['session_id']}")
-    task = "" if recovery is not None else " --task 'TEXT'"
+    task = "" if recovery is not None else " 'TEXT'"
     print(f"  next: snow-agent agent run --session {session['session_id']}{task}")
     return 0
 

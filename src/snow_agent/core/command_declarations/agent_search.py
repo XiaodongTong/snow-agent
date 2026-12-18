@@ -112,7 +112,7 @@ AGENT_SEARCH_ADD = _leaf(
     next_steps=(
         "snow-agent agent search list",
         "snow-agent agent search default ID",
-        "snow-agent agent run --task 'Search the web for the latest httpx release notes'",
+        "snow-agent agent run 'Search the web for the latest httpx release notes'",
     ),
 )
 

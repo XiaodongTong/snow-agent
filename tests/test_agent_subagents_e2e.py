@@ -83,7 +83,7 @@ def test_foreground_cli_waits_for_subagent_delivery_before_return_or_checks(tmp_
     try:
         env = _chat_env(tmp_path / "config", endpoints)
         args = ("--goal", "Show evidence", "--check", "test -f delivered.txt", "--no-review")
-        result = run_cli(env, tmp_path, "agent", "run", *(args if goal else ("--task", "Evidence")))
+        result = run_cli(env, tmp_path, "agent", "run", *(args if goal else ("Evidence",)))
         assert result.returncode == 0, result.stderr + result.stdout
         payload = json.loads(result.stdout)
         assert payload["reply"] == "evidence integrated"
@@ -166,7 +166,7 @@ def test_chat_cancels_old_background_descendants_by_real_controls(tmp_path, acti
         workspace.mkdir()
         saved_id = None
         if action == "/resume":
-            saved = run_cli(env, workspace, "agent", "run", "--task", "create saved conversation")
+            saved = run_cli(env, workspace, "agent", "run", "create saved conversation")
             assert saved.returncode == 0, saved.stderr + saved.stdout
             saved_id = json.loads(saved.stdout)["session_id"]
         cli = PtyCli(["agent", "chat"], env=env, cwd=workspace)

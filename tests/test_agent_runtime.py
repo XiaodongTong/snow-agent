@@ -1,7 +1,7 @@
 """Headless and cross-entrypoint acceptance tests for :mod:`snow_agent.core.agent_runtime`.
 
 Exercises the shared ``AgentRuntime`` directly without Textual or CLI parsing,
-and verifies parity across headless Runtime, CLI (``--task`` / ``--task-stdin``)
+and verifies parity across headless Runtime, CLI (positional prompt / stdin)
 and TUI (``AgentTuiApp``) for every acceptance scenario.
 """
 
@@ -62,11 +62,13 @@ from snow_agent.core.model_adapter import (
     AssistantDone,
     NeutralMessage,
     StreamDone,
+    ThinkingEnded,
 )
 from snow_agent.core.model_adapter import (
     TextDelta as AdapterTextDelta,
+)
+from snow_agent.core.model_adapter import (
     ThinkingDelta as AdapterThinkingDelta,
-    ThinkingEnded,
 )
 from snow_agent.core.model_adapter import (
     ToolCall as AdapterToolCall,
@@ -241,7 +243,7 @@ def test_runtime_thinking_only_during_visible_reasoning(tmp_path, monkeypatch):
     assert ("TextDelta", False) in phases
 
 
-# ---- Scenario 1: Parity across headless Runtime, CLI (--task / --task-stdin), TUI ----
+# ---- Scenario 1: Parity across headless Runtime, CLI (positional prompt / stdin), TUI ----
 
 
 def test_same_task_and_skill_parity_across_runtime_cli_and_tui(
@@ -306,7 +308,7 @@ def test_same_task_and_skill_parity_across_runtime_cli_and_tui(
         "file_content": (ws_rt / "hello.txt").read_text(encoding="utf-8"),
     }
 
-    # 2. CLI --task --json
+    # 2. CLI positional prompt with --json
     ws_cli, cfg_cli = _make_workspace("cli_task")
     monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(cfg_cli))
     cli_adapter = _ScriptedAdapter(_steps())
@@ -314,7 +316,7 @@ def test_same_task_and_skill_parity_across_runtime_cli_and_tui(
     rc = run_cli(
         [
             "agent", "run", "--config", str(cfg_path), "--cwd", str(ws_cli),
-            "--task", "/greet world", "--json",
+            "/greet world", "--json",
         ]
     )
     assert rc == 0
@@ -331,7 +333,7 @@ def test_same_task_and_skill_parity_across_runtime_cli_and_tui(
         "file_content": (ws_cli / "hello.txt").read_text(encoding="utf-8"),
     }
 
-    # 3. CLI --task-stdin (text output)
+    # 3. CLI stdin (text output)
     ws_stdin, cfg_stdin = _make_workspace("cli_stdin")
     monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(cfg_stdin))
     stdin_adapter = _ScriptedAdapter(_steps())
@@ -339,7 +341,7 @@ def test_same_task_and_skill_parity_across_runtime_cli_and_tui(
     import io
     monkeypatch.setattr(sys, "stdin", io.StringIO("/greet world"))
     rc_stdin = run_cli(
-        ["agent", "run", "--config", str(cfg_path), "--cwd", str(ws_stdin), "--task-stdin"]
+        ["agent", "run", "--config", str(cfg_path), "--cwd", str(ws_stdin)]
     )
     assert rc_stdin == 0
     out_text = capsys.readouterr().out
