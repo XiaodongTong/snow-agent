@@ -27,7 +27,7 @@ bash script/s-tag.sh [1|2|3|X.Y.Z]
 
 脚本依次完成：升级 `src/snow_agent/__init__.py` 的 `__version__`、同步 `README.md` 的 PyPI 版本链接、创建 `chore: 发布 vX.Y.Z` 提交、打 annotated tag `vX.Y.Z`、推送当前分支与 tag 到 origin，随后在超时时间（默认 300 秒，可通过 `S_TAG_WAIT_TIMEOUT` 覆盖）内轮询 GitHub Actions `Release` 工作流与 PyPI 新版本，发布就绪后自动更新本地安装的 `snow` 版本。
 
-- 若超时时间内未在 PyPI 检测到新版本，或 GitHub Actions 工作流/测试未通过（`conclusion` 非 `success`），脚本输出提示后直接正常结束（exit 0），忽略该问题且不再去排查或处理测试/构建失败。
+- 若超时时间内未在 PyPI 检测到新版本，或 GitHub Actions 工作流未通过（`conclusion` 非 `success`），脚本输出提示后直接正常结束（exit 0），忽略该问题且不再去排查或处理构建失败。
 - 打版与推送阶段任一步失败时如实报告现场（已改文件、已建 commit/tag），不手工补救，等用户决定。
 
 **报告结果**：版本变化（旧 → 新）、commit hash、tag 名、推送状态，以及 PyPI 发布等待与本地 `snow` 版本更新结果（若超时或工作流未通过则如实说明已忽略并结束）。

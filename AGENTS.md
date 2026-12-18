@@ -51,7 +51,7 @@ config / doctor Job Scheduler     Task Store / Worker
 - 设计和实现须遵循 [AI Native 与统一能力接口](docs/ai-native-capabilities.md) 中的原则。
 - 不擅自增加功能开关、默认禁用、灰度门控、手动启用或额外确认步骤；功能应随正常部署直接可用。实际必需的凭据、地址等部署参数与功能开关分开判断，能从现有配置确定的值不要求重复填写。
 - 日志不得泄漏凭据、令牌或用户消息正文。
-- `src/snow_agent` 的生产文件及运行时资源按实际字节计，每个文件上限为 51,200 字节。默认测试、CI 和 tag 发布共用 `python3 script/check_source_budget.py`。
+- `src/snow_agent` 的生产文件及运行时资源按实际字节计，每个文件上限为 51,200 字节。默认测试和 tag 发布共用 `python3 script/check_source_budget.py`。
 - 模块按命令族与职责归属，新增功能只改归属模块，避免并发开发时改到同一文件：
   - CLI：一个命令族一个 `cli/<族名>.py`，handler 连同该族的 `HANDLERS` 表（命令路径到 handler）写在族模块内，`cli/app.py` 只合并各族的表并分发、不定义 handler；声明在 `core/command_declarations/`，服务在 `core/services/` 包（按领域分模块，包入口只聚合与再导出）。
   - 内置 Agent Core：进程内共享会话运行时在 `core/agent_runtime/`（`AgentRuntime` 统一负责主会话装配、打开/恢复/切换/关闭、Steer/Queue/后台通知到达序调度、单点轮次提交与失败分离、Goal 编排驱动、Plan 交互审批与模式提升、换模型、手动压缩及一次性等待结项；`agent chat`、`agent run --task/--task-stdin/--goal` 与 `/goal` 均接入该运行时，核心 Agent 行为先在 `core/agent_runtime/` 及 Core 组件实现并直接测试，再由入口适配。包内按职责分模块：`runtime.py` 只持对外操作、校验、快照与组件装配，`events.py` 是宿主可观察的运行事件，`state.py` 承载对外不可变值对象，`context.py` 承载有类型的内部状态分组（由 `RuntimeState` 汇总）与事件分发，`session/` 负责根会话与 Reviewer 装配及换模型、新建/恢复会话，`loop/` 负责单轮流消费与单点提交、空闲边界调度与轮次驱动收尾及一次性完成判断，`goal/` 负责 Goal 控制接线与停止原因到错误码的映射。运行状态只存于分组且 `RuntimeState` 仅由 `AgentRuntime` 持有，各组件经构造函数只接收所需分组，回边以接线时注入的回调表达；包内 `_` 私有属性只能在 `self` / `cls` 上访问；导入方向为 `runtime.py` → `session/`、`loop/`、`goal/` 且 `goal/driver.py` → `loop/`，无反向导入与循环。新增运行时行为按归属落位：对外操作在 `runtime.py`，调度 / 轮次 / 收尾在 `loop/driver.py`，单轮执行在 `loop/single_turn.py`，会话装配与切换在 `session/`，Goal 在 `goal/driver.py`，跨组件共享状态落在 `context.py` 的对应分组）；轮次事件类型在 `core/agent_events.py`，同一模型响应的工具批由 `core/agent_tool_batch.py` 调度，连续的文件读取与检索、历史召回和联网工具每会话最多并发 4 项，其他工具串行，结果按调用顺序配对；工具 schema 与参数校验在 `core/agent_tool_schemas.py`，工具名与参数纠偏在 `core/agent_tool_params.py`，文件发现的 ignore 规则在 `core/agent_ignore.py`，模型可见的结果文本在 `core/agent_tool_text.py`，历史召回与证据过滤在 `core/agent_history.py` / `core/agent_evidence.py`，请求视图的工具结果精简在 `core/agent_result_compaction.py`，历史结果是否被后续证据替代由 `core/agent_result_freshness.py` 判断；只依赖事件的模块从 `agent_events` 导入。`models.yaml` 的解析与校验在 `core/agent_models_document.py`，`core/agent_models.py` 是其上的加载 / 选择 / 保存 API 并再导出 `ModelEntry` 与校验函数。
@@ -64,9 +64,10 @@ config / doctor Job Scheduler     Task Store / Worker
 
 ### 研发与文档同步约束
 
+- **改代码时需要同步文档并自测，其他场景不需要**：本次任务修改了 `src/snow_agent` 的生产代码或其测试，就按下面两条同步文档并自测；没有这类改动的任务（提交、推送、打版、查询、分析、只改文档或开发运维 Skill 文本）不涉及文档同步与自测。判断依据是本次任务自己做的改动，不看工作区里已有什么改动。
 - **功能开发完成后，必须将当前的实现同步修改到对应文档**；每次改动核查受影响的文档、指令、验证设施和测试，需要时同步更新，清除与现行需求冲突的规则或基线。失败用例先查根因，不得通过删除测试来换取通过。
 - **只测试产品核心代码与交付能力，不为仓库配套与研发 Harness 写测试**。禁止为本仓库的开发运维 Skills（`skills/`、`.agents/skills/`）、研发脚本（`script/`）、CI 工作流、测试运行器或架构/预算门禁自身编写单元测试，也不在产品测试中绑定本仓库自身的 `skills/` 等配套文件；测试资源聚焦 `src/snow_agent` 的核心功能与真实链路。
-- **自测按 [docs/testing.md](docs/testing.md) 的改动路由选测，整轮必须在 5 分钟内结束**。把所需文件和用例合并到一次 `python script/run_tests.py`，避免先跑定向测试再重复跑默认套件。影响面收窄不到具体文件时跑默认套件，`e2e_delegation` 矩阵只在改动共享委派运行时或适配器共享进程代码时跑。只改仓库文档或开发运维 Skill 文本时无需运行测试（改动随包内置 Skill 时跑 `tests/test_agent_skills.py`）。分支 push 的 CI 跑默认套件。**仅提交已有改动、未在本次任务中修改文件时，免于因提交而运行测试**，即使已有改动包含代码；须如实说明未运行测试。用户明确要求测试或全量验证时不适用此豁免。
+- **自测按 [docs/testing.md](docs/testing.md) 的改动路由选测，整轮必须在 5 分钟内结束**。把所需文件和用例合并到一次 `python script/run_tests.py`，避免先跑定向测试再重复跑默认套件。影响面收窄不到具体文件时跑默认套件，`e2e_delegation` 矩阵只在改动共享委派运行时或适配器共享进程代码时跑。只改仓库文档或开发运维 Skill 文本时无需运行测试（改动随包内置 Skill 时跑 `tests/test_agent_skills.py`）。
 - 独立功能模块的设计与契约拆分到 `./docs` 目录下的文档，并在下方「功能路由」中添加与维护引用；文档只在职责独立或现有主题确实跨界时拆分，新增或移动正文时同步更新相关入口和引用。
 - 项目提案和实施方案写入 `proposals/` 目录。`AGENTS.md` 与 `README.md` 只维护当前状态，绝对禁止引用 `proposals/` 目录下的任何文件。
 - 除显式写方案或读方案外，不要查看或处理 `snow-agent-proposals/` 目录下的任何变化；写代码过程中该目录随时可能有其他 Agent 增删文件，一律忽略不管。
