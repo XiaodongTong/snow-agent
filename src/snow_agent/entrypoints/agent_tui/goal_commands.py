@@ -32,7 +32,7 @@ from ...core.agent_images import prompt_tail
 from ...core.agent_shell import MAX_BASH_COMMAND_CHARS
 from ...core.errors import SnowError
 from ...core.util import parse_duration
-from .presentation import SEPARATOR, detail_rows, muted
+from .presentation import SEPARATOR, activity_label, detail_rows, muted
 
 _GOAL_USAGE = (
     "/goal [--check CMD]... [--max-rounds N] [--max-stalls N]"
@@ -272,14 +272,7 @@ def goal_status_view(chat: Any, *, width: int = 0) -> tuple[str, str] | None:
             detail = "verifying (reviewer…)"
             phase = "verifying"
         else:
-            activity = getattr(chat, "current_tool", None)
-            phase = "working"
-            if activity:
-                detail = f"working (tool: {activity}…)"
-            elif getattr(chat, "streaming_text", False):
-                detail = "working (generating…)"
-            else:
-                detail = "working (thinking…)"
+            detail = phase = activity_label(chat.streaming_thinking)
         return (
             _fit(
                 (

@@ -30,6 +30,7 @@ from .agent_events import (
     SteerInjected,
     TextDelta,
     ThinkingDelta,
+    ThinkingEnded,
     ToolCallFinished,
     ToolCallStarted,
     TransportRetry,
@@ -642,6 +643,8 @@ class AgentSession:
                             # text_parts, so the reply stays thought-free.
                             visible |= bool(event.text)
                             yield ThinkingDelta(event.text)
+                        elif isinstance(event, ThinkingEnded):
+                            yield event
                         elif isinstance(event, (AdapterToolCall, ToolCallInvalid)):
                             batch.append(event)
                         elif isinstance(event, AssistantDone):

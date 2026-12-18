@@ -429,7 +429,8 @@ def test_chat_steering_injects_at_boundary_and_queue_starts_next_turn(
         cli.wait_for("/workspace")
         _press(cli, "run the command", gap=0.3)
         _press(cli, "\r", gap=0.3)
-        cli.wait_for("tool: Bash…")
+        cli.wait_for("Bash sleep 4")
+        cli.wait_for("running… · ctrl+c stop")
         # Queue while Bash runs, then promote the same input with a second enter.
         _press(cli, "focus on the README", gap=0.2)
         _press(cli, "\r", gap=0.2)

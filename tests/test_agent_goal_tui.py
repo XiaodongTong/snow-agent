@@ -517,7 +517,9 @@ def test_goal_session_info_shows_goal_line(tmp_path: Path,entries) -> None:
 # ---- status row width ------------------------------------------------------------------
 
 
-def _status_view(status: str, *, width: int, verify_phase: Any = None) -> str:
+def _status_view(
+    status: str, *, width: int, verify_phase: Any = None, thinking: bool = False
+) -> str:
     """The status text for a running goal with a worker/tool-less session."""
     snapshot = GoalSnapshot(
         goal_id="g-0123456789ab",
@@ -543,8 +545,7 @@ def _status_view(status: str, *, width: int, verify_phase: Any = None) -> str:
         # a paused goal shows its row only while no manual turn owns it
         turn_running=status in ("working", "verifying"),
         goal_check_progress=(1, 2),
-        current_tool=None,
-        streaming_text=False,
+        streaming_thinking=thinking,
     )
     return goal_status_view(chat, width=width)[0]
 
@@ -571,7 +572,10 @@ def test_goal_status_view_keeps_key_hints_when_narrow() -> None:
         _status_view("verifying", width=0, verify_phase="reviewer")
         == "goal 2/8 · verifying (reviewer…) · ctrl+c pause"
     )
-    assert _status_view("working", width=80).endswith("working (thinking…) · ctrl+c pause")
+    assert _status_view("working", width=80) == "goal 2/8 · running… · ctrl+c pause"
+    assert _status_view("working", width=80, thinking=True) == (
+        "goal 2/8 · thinking… · ctrl+c pause"
+    )
     assert (
         _status_view("paused", width=80)
         == "goal paused (1/8, user_interrupted) · /goal resume · /goal clear"
@@ -592,7 +596,7 @@ def test_goal_status_row_adapts_to_narrow_terminal(tmp_path: Path,entries) -> No
         async with app.run_test(size=(45, 24)) as pilot:
             await start_goal(app, pilot, "/goal narrow terminal")
             await wait_until(lambda: app.turn_running, pilot)
-            assert status_text(app).endswith("goal 1/8 · working · ctrl+c pause")
+            assert status_text(app).endswith("goal 1/8 · running… · ctrl+c pause")
             await pilot.press("ctrl+c")
             await wait_goal_status(app, pilot, "paused")
             await pilot.press("escape")

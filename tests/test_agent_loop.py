@@ -1912,6 +1912,7 @@ def test_anthropic_stream_assembles_native_blocks(tmp_path, monkeypatch):
     assert [event.text for event in deltas] == ["Answer"]
     thinking = [event for event in events if isinstance(event, AdapterThinkingDelta)]
     assert [event.text for event in thinking] == ["step ", "one"]
+    assert events[2] == model_adapter.ThinkingEnded()
     calls = [event for event in events if isinstance(event, AdapterToolCall)]
     assert len(calls) == 1
     assert calls[0].call_id == "toolu_1"
@@ -2036,6 +2037,18 @@ def test_openai_reasoning_content_streams_thinking_delta(tmp_path, monkeypatch):
         ThinkingPart(thinking="think hard", signature=None),
         TextPart(text="Answer"),
     )
+
+
+def test_chat_thinking_ends_when_tool_arguments_start(tmp_path, monkeypatch):
+    chunks = [{"choices": [{"delta": {"reasoning_content": "plan"}}]}, *_openai_chunks()[2:]]
+    fake = FakeAnthropicHttp().install(monkeypatch, "_openai_sdk_client")
+    fake.responses.append(_openai_sse(chunks))
+    adapter = model_adapter.build_adapter(OPENAI_ENTRY)
+    events = _collect_adapter(adapter, _tools_schemas(tmp_path), "key-1")
+    assert events[:3] == [
+        AdapterThinkingDelta("plan"), model_adapter.ThinkingEnded(), AdapterTextDelta("!")
+    ]
+    assert events.count(model_adapter.ThinkingEnded()) == 1
 
 
 def test_chat_reasoning_multistep_restore_and_switch(tmp_path, monkeypatch):

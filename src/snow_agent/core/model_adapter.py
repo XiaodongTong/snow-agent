@@ -20,6 +20,7 @@ from .model_messages import StreamDone as StreamDone
 from .model_messages import TextDelta as TextDelta
 from .model_messages import TextPart as TextPart
 from .model_messages import ThinkingDelta as ThinkingDelta
+from .model_messages import ThinkingEnded as ThinkingEnded
 from .model_messages import ThinkingPart as ThinkingPart
 from .model_messages import ToolCall as ToolCall
 from .model_messages import ToolCallInvalid as ToolCallInvalid

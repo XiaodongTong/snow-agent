@@ -13,7 +13,7 @@ from ...core.agent_projects import git_head_path
 from ...core.agent_usage import ContextUsageSnapshot, format_status_usage
 from .goal_commands import goal_status_view
 from .palette import SNOW_COLORS
-from .presentation import SEPARATOR, context_meter, context_style
+from .presentation import SEPARATOR, activity_label, context_meter, context_style
 from .tool_detail import clip_cells
 
 if TYPE_CHECKING:
@@ -80,10 +80,7 @@ def activity_status(chat: ChatSession, width: int, exit_prompt: str | None) -> t
     if chat.turn_running:
         bg_part = f" · ⟳ {bg_count} bg" if bg_count > 0 else ""
         stop_hint = " · ctrl+c stop"
-        if chat.current_tool:
-            phase = f"tool: {chat.current_tool}…"
-        else:
-            phase = "generating…" if chat.streaming_text else "thinking…"
+        phase = activity_label(chat.streaming_thinking)
         if width <= cell_len(bg_part + stop_hint):
             return clip_cells(f"⟳ {bg_count} bg · ctrl+c stop" if bg_count else "ctrl+c stop", width), "status-busy"
         tail = bg_part + stop_hint

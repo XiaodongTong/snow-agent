@@ -23,6 +23,7 @@ from .model_messages import (
     TextDelta,
     TextPart,
     ThinkingDelta,
+    ThinkingEnded,
     ThinkingPart,
     ToolCall,
     ToolCallInvalid,
@@ -173,7 +174,7 @@ class AnthropicModelAdapter(ModelAdapter):
         *,
         thinking: ThinkingChoice | None = None,
     ) -> AsyncIterator[
-        TextDelta | ThinkingDelta | ToolCall | ToolCallInvalid | AssistantDone | StreamDone
+        TextDelta | ThinkingDelta | ThinkingEnded | ToolCall | ToolCallInvalid | AssistantDone | StreamDone
     ]:
         from anthropic.lib.streaming._messages import accumulate_event
         from anthropic.types.parsed_message import ParsedMessage
@@ -327,7 +328,9 @@ class AnthropicModelAdapter(ModelAdapter):
                         json_bufs=json_bufs,
                     )
                     block = snapshot.content[event.index]
-                    if getattr(block, "type", None) == "tool_use":
+                    if getattr(block, "type", None) == "thinking":
+                        yield ThinkingEnded()
+                    elif getattr(block, "type", None) == "tool_use":
                         raw = raw_tool_json.get(event.index, "")
                         try:
                             arguments = json.loads(raw) if raw.strip() else {}

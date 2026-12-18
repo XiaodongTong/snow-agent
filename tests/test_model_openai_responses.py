@@ -39,6 +39,7 @@ from snow_agent.core.model_messages import (
     TextDelta,
     TextPart,
     ThinkingDelta,
+    ThinkingEnded,
     ThinkingPart,
     ToolCall,
     ToolCallInvalid,
@@ -348,6 +349,7 @@ def test_stream_parses_text_summary_calls_and_usage(monkeypatch: pytest.MonkeyPa
             [
                 _summary("think"),
                 _summary("ing"),
+                {"type": "response.reasoning_summary_text.done", "text": "thinking"},
                 _text("Hey"),
                 _text("!"),
                 _call("call_a", "Glob", '{"pattern":"n"}'),
@@ -361,6 +363,7 @@ def test_stream_parses_text_summary_calls_and_usage(monkeypatch: pytest.MonkeyPa
         "think",
         "ing",
     ]
+    assert events[2] == ThinkingEnded()
     assert "".join(event.text for event in events if isinstance(event, TextDelta)) == "Hey!"
     calls = [event for event in events if isinstance(event, (ToolCall, ToolCallInvalid))]
     assert calls[0] == ToolCall(call_id="call_a", name="Glob", arguments={"pattern": "n"})

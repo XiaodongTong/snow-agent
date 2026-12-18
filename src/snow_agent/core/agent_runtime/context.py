@@ -185,7 +185,7 @@ class ActivityState:
         run_id = self.next_run_id
         self.active_run = run_id
         self.phase = phase
-        view.streaming_text = False
+        view.stream_kind = None
         view.last_outcome = ""
         return run_id
 
@@ -242,7 +242,7 @@ class InputState:
 class TurnView:
     """Ephemeral presentation and streaming view of the current turn."""
 
-    streaming_text: bool = False
+    stream_kind: Literal["text", "thinking"] | None = None
     awaiting_steered_reply: bool = False
     last_outcome: str = ""
     model_wait: Recovery | None = None
@@ -251,7 +251,7 @@ class TurnView:
     pending_interaction: InteractionRequest | None = None
 
     def reset(self) -> None:
-        self.streaming_text = False
+        self.stream_kind = None
         self.awaiting_steered_reply = False
         self.last_outcome = ""
         self.model_wait = None

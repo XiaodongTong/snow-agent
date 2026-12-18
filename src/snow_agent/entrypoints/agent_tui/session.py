@@ -182,6 +182,10 @@ class ChatSession:
         return self.runtime.snapshot().streaming_text
 
     @property
+    def streaming_thinking(self) -> bool:
+        return self.runtime.snapshot().streaming_thinking
+
+    @property
     def awaiting_steered_reply(self) -> bool:
         return self.runtime.snapshot().awaiting_steered_reply
 

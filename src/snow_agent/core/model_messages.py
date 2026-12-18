@@ -70,6 +70,11 @@ class ThinkingDelta:
 
 
 @dataclass(frozen=True)
+class ThinkingEnded:
+    """The provider finished a reasoning segment before the next visible output."""
+
+
+@dataclass(frozen=True)
 class ToolCall:
     """One complete tool call; ``arguments`` is already JSON-parsed."""
 

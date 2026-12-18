@@ -24,6 +24,7 @@ from .model_messages import (
     TextDelta,
     TextPart,
     ThinkingDelta,
+    ThinkingEnded,
     ThinkingPart,
     ToolCall,
     ToolCallInvalid,
@@ -144,7 +145,7 @@ class OpenAIModelAdapter(ModelAdapter):
         *,
         thinking: ThinkingChoice | None = None,
     ) -> AsyncIterator[
-        TextDelta | ThinkingDelta | ToolCall | ToolCallInvalid | AssistantDone | StreamDone
+        TextDelta | ThinkingDelta | ThinkingEnded | ToolCall | ToolCallInvalid | AssistantDone | StreamDone
     ]:
         tool_schemas = _openai_tools(tools)
         request_kwargs: dict[str, Any] = {
@@ -173,6 +174,7 @@ class OpenAIModelAdapter(ModelAdapter):
         aggregator = _OpenAICallAggregator()
         text_parts: list[str] = []
         reasoning_parts: list[str] = []
+        in_reasoning = False
         client = _openai_sdk_client(self._entry.base_url, api_key)
         sdk_stream: Any = None
         captured_usage: TokenUsage | None = None
@@ -197,14 +199,20 @@ class OpenAIModelAdapter(ModelAdapter):
                     reasoning_parts.append(reasoning_chunk)
                     # Display-only: the ThinkingPart below is assembled from
                     # reasoning_parts, so the reply text stays separate.
+                    in_reasoning = True
                     yield ThinkingDelta(reasoning_chunk)
                 content = getattr(delta, "content", None) if delta is not None else None
                 if isinstance(content, str) and content:
                     text_parts.append(content)
+                    in_reasoning = False
                     yield TextDelta(content)
                 if getattr(choice, "finish_reason", None):
                     finished = True
                 fragments = getattr(delta, "tool_calls", None) if delta is not None else None
+                # Tool arguments can stream for a long time before a complete call.
+                if in_reasoning and (fragments or finished):
+                    in_reasoning = False
+                    yield ThinkingEnded()
                 for fragment in fragments or ():
                     aggregator.add(fragment)
             if not finished:
