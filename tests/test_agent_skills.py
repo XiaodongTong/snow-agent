@@ -960,6 +960,35 @@ def test_tui_tab_completes_a_skill_command(catalog_env) -> None:
     asyncio.run(drive())
 
 
+def test_tui_skill_fragment_follows_prefix_matches_and_keeps_args(catalog_env) -> None:
+    write_skill(catalog_env["project"], "s-commit")
+    write_skill(catalog_env["global"], "compare")
+
+    async def drive() -> None:
+        session = FakeTuiSession({}, turns=[[TurnFinished("ok", ())]])
+        app = _tui_app(catalog_env, session)
+        async with app.run_test(size=(100, 24)) as pilot:
+            box = await _focused_input(app, pilot)
+            await type_text(pilot, "/com")
+            assert [line.strip("› ").split()[0] for line in _menu(app).splitlines()] == [
+                "/compact", "/compare", "/s-commit",
+            ]
+            await type_text(pilot, " staged files")
+            await pilot.press("down", "down", "tab")
+            assert box.text == "/s-commit staged files"
+            assert not session.turn_texts
+
+            box.set_draft("/mit staged files")
+            await pilot.pause()
+            assert "› /s-commit" in _menu(app)
+            await pilot.press("enter")
+            await wait_until(lambda: session.turn_texts, pilot)
+            assert session.turn_texts[0].startswith("/s-commit staged files\n")
+            assert "Body of s-commit." in session.turn_texts[0]
+
+    asyncio.run(drive())
+
+
 def test_tui_skill_command_waits_for_the_running_turn(catalog_env) -> None:
     write_skill(catalog_env["project"], "extra", "Extra project skill.")
 
