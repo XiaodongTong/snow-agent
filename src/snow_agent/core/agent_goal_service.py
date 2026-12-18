@@ -59,8 +59,8 @@ def agent_run_goal(
     if not isinstance(goal, str) or not goal.strip():
         raise SnowError(
             "invalid_arguments",
-            "The --goal text is empty.",
-            next_steps=("Pass the objective with --goal 'TEXT'.",),
+            "The goal objective is empty.",
+            next_steps=("Pass a prompt before --goal or pipe the objective on stdin.",),
         )
     # Validate goal spec before opening a session or taking a lock.
     GoalStateMachine(objective=goal, criteria=criteria, budget=budget)

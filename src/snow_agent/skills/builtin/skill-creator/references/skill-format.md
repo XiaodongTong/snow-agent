@@ -53,6 +53,6 @@ with a diagnostic; they never break the session.
 
 - A request that matches a skill's description: read `SKILL.md` with Read
   and follow it.
-- `/<skill-name> [ARGS]` in `agent chat`, or `--task '/<skill-name> ARGS'`
-  with `agent run`: Snow loads the body for that task and hands the text
+- `/<skill-name> [ARGS]` in `agent chat`, or `agent run '/<skill-name> ARGS'`.
+  Snow loads the body for that task and hands the text
   after the command to the model as the request.

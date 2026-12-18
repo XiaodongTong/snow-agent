@@ -311,6 +311,38 @@ def test_agent_models_invalid_config_returns_envelope(
 # ---- agent run ----------------------------------------------------------------------
 
 
+def test_agent_run_skips_terminal_stdin(monkeypatch, capsys) -> None:
+    terminal = io.StringIO("must not be read")
+    monkeypatch.setattr(terminal, "isatty", lambda: True)
+    monkeypatch.setattr("sys.stdin", terminal)
+    code, payload = json_out(capsys, "agent", "run", "--json")
+    assert code == 1 and payload["error"]["code"] == "invalid_arguments"
+    assert terminal.tell() == 0
+
+
+def test_agent_run_invalid_utf8(monkeypatch, capsys) -> None:
+    stdin = io.TextIOWrapper(io.BytesIO(b"bad\xff"), encoding="utf-8", errors="surrogateescape")
+    monkeypatch.setattr("sys.stdin", stdin)
+    code, payload = json_out(capsys, "agent", "run", "--json")
+    assert code == 1 and payload["error"]["code"] == "invalid_task_input"
+
+
+@pytest.mark.parametrize("escaped", [False, True])
+def test_agent_run_prompt_source(
+    models_yaml, workspace, scripted_adapter, monkeypatch, capsys, escaped
+) -> None:
+    prompt = "--goal\n请总结项目"
+    stdin = io.StringIO("ignored input" if escaped else prompt)
+    monkeypatch.setattr("sys.stdin", stdin)
+    code, payload = json_out(
+        capsys, "agent", "run", "--config", str(models_yaml), "--cwd", str(workspace),
+        "--json", *(["--", prompt] if escaped else []),
+    )
+    assert code == 0 and "goal" not in payload
+    assert scripted_adapter["adapter"].first_history[-1]["parts"][0].text == prompt
+    assert stdin.tell() == (0 if escaped else len(prompt))
+
+
 def test_agent_run_json_happy_path_creates_file(
     models_yaml: Path,
     workspace: Path,
@@ -325,7 +357,6 @@ def test_agent_run_json_happy_path_creates_file(
         str(models_yaml),
         "--cwd",
         str(workspace),
-        "--task",
         "Write the summary",
         "--json",
     )
@@ -367,7 +398,6 @@ def test_agent_run_text_mode_prints_reply_and_files(
         str(models_yaml),
         "--cwd",
         str(workspace),
-        "--task",
         "Write the summary",
     )
     assert code == 0
@@ -393,7 +423,6 @@ def test_agent_run_without_files_says_so(
         str(models_yaml),
         "--cwd",
         str(workspace),
-        "--task",
         "Say something",
     )
     assert code == 0
@@ -423,7 +452,6 @@ def test_agent_run_turn_failed_envelope_carries_files(
         str(models_yaml),
         "--cwd",
         str(workspace),
-        "--task",
         "task text",
         "--json",
     )
@@ -450,7 +478,6 @@ def test_agent_run_turn_cancelled_envelope(
         str(models_yaml),
         "--cwd",
         str(workspace),
-        "--task",
         "task text",
         "--json",
     )
@@ -567,7 +594,6 @@ models:
         str(yaml_path),
         "--model",
         "gpt-6-luna",
-        "--task",
         "read the linked key file",
         "--cwd",
         str(ws),
@@ -594,7 +620,6 @@ def test_agent_run_unknown_model_returns_model_not_found(
         str(workspace),
         "--model",
         "no-such-id",
-        "--task",
         "task text",
         "--json",
     )
@@ -617,7 +642,6 @@ def test_agent_run_invalid_workspace(
         str(models_yaml),
         "--cwd",
         "/nonexistent/workspace/xyz",
-        "--task",
         "task text",
         "--json",
     )
@@ -636,7 +660,6 @@ def test_agent_run_empty_task(
         str(models_yaml),
         "--cwd",
         str(workspace),
-        "--task",
         "",
         "--json",
     )
@@ -693,7 +716,7 @@ def test_agent_group_help_contract(capsys) -> None:
 def test_agent_run_help_contract(capsys) -> None:
     code, out, _ = cli(capsys, "agent", "run", "--help")
     assert code == 0
-    assert "--task TEXT" in out
+    assert "[PROMPT]" in out and "stdin" in out
     assert "--config PATH" in out and "--model ID" in out and "--cwd PATH" in out
     assert "--continue" in out and "--session ID" in out
     assert "EXAMPLES" in out and "OUTPUT" in out and "ERRORS" in out
@@ -711,12 +734,14 @@ def test_agent_run_help_contract(capsys) -> None:
 
     code, payload = json_out(capsys, "help", "agent", "run", "--format", "json")
     assert code == 0
-    task_option = next(opt for opt in payload["options"] if opt["flag"] == "--task")
-    # --task and --goal are the two alternative modes; neither is required
-    # (the split validation rejects having neither or both).
-    assert task_option["required"] is False
+    assert len(payload["arguments"]) == 1
+    prompt = payload["arguments"][0]
+    assert prompt["name"] == "PROMPT" and not prompt["required"] and not prompt["variadic"]
+    goal = next(opt for opt in payload["options"] if opt["flag"] == "--goal")
+    assert goal["kind"] == "flag" and goal["placeholder"] is None
     flags = {opt["flag"] for opt in payload["options"]}
     assert "--continue" in flags and "--session" in flags
+    assert flags.isdisjoint({"--task", "--task-stdin"})
     assert "--goal" in flags and "--check" in flags and "--no-review" in flags
     assert "--max-rounds" in flags and "--max-duration" in flags
     check_option = next(opt for opt in payload["options"] if opt["flag"] == "--check")
@@ -835,6 +860,12 @@ def test_agent_help_examples_are_executable(
         decl = find_command(path)
         for example in decl.examples:
             args = shlex.split(example)[1:]  # drop the 'snow-agent' program name
+            if args[-2:] == ["<", "task.md"]:
+                # Shell redirection supplies stdin and never appears in argv.
+                monkeypatch.setattr("sys.stdin", io.StringIO("Read the notes"))
+                args = args[:-2]
+            else:
+                monkeypatch.setattr("sys.stdin", io.StringIO())
             code, out, err = cli(capsys, *args)
             checked += 1
             combined = out + err
@@ -911,7 +942,6 @@ def test_key_material_never_reaches_output_or_logs(
         str(models_yaml),
         "--cwd",
         str(workspace),
-        "--task",
         "task text",
         "--json",
     )
@@ -1060,7 +1090,6 @@ def test_non_interactive_provider_setup_and_run_flow(
         "run",
         "--cwd",
         str(workspace),
-        "--task",
         "Write the summary",
         "--json",
     )
@@ -1241,7 +1270,6 @@ def test_non_interactive_setup_and_run_in_headless_subprocess(
                 "snow_agent",
                 "agent",
                 "run",
-                "--task",
                 "Say hello",
                 "--cwd",
                 str(ws),

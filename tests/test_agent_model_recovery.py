@@ -355,18 +355,19 @@ def test_cli_budget_block_requires_manual_resume_without_rerunning_the_tool(tmp_
     def run(*args: str):
         result = subprocess.run(
             [sys.executable, "-m", "snow_agent", "agent", "run", *args, "--json"],
-            env=env, cwd=tmp_path, capture_output=True, check=False, timeout=15,
+            env=env, cwd=tmp_path, stdin=subprocess.DEVNULL, capture_output=True,
+            check=False, timeout=15,
         )
         return result.returncode, json.loads(result.stdout)
 
     try:
-        code, payload = run("--task", "run the tool and answer")
+        code, payload = run("run the tool and answer")
         assert code == 1 and payload["error"]["code"] == "model_quota_exhausted"
         details = payload["error"]["details"]
         sid = details["session_id"]
         assert details["recovery"]["kind"] == "budget"
         assert len(endpoint.chat_requests) == 2
-        code, payload = run("--session", sid, "--task", "this should wait")
+        code, payload = run("--session", sid, "this should wait")
         assert code == 1 and payload["error"]["code"] == "model_recovery_pending"
         assert len(endpoint.chat_requests) == 2
         code, payload = run("--session", sid)

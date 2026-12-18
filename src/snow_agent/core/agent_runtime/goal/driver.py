@@ -88,8 +88,8 @@ class GoalDriver:
         if not isinstance(objective, str) or not objective.strip():
             raise SnowError(
                 "invalid_arguments",
-                "The --goal text is empty.",
-                next_steps=("Pass the objective with --goal 'TEXT'.",),
+                "The goal objective is empty.",
+                next_steps=("Provide a non-empty goal objective.",),
             )
         if self.goal.machine is not None and self.goal.machine.status in (
             "working",

@@ -318,7 +318,6 @@ def test_agent_run_json_stream_interruption(tmp_path, snow_config, capsys, info_
                 str(config),
                 "--cwd",
                 str(workspace),
-                "--task",
                 _USER,
                 "--json",
             ]

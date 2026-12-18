@@ -492,7 +492,7 @@ class AgentRuntime:
             raise SnowError(
                 "model_recovery_not_found",
                 "The session has no pending model request.",
-                next_steps=("Pass --task TEXT to start a new turn.",),
+                next_steps=("Pass a prompt to start a new turn.",),
                 details={"session_id": self.session_id} if self.session_id else {},
             )
         if automatic and not pending.recovery.waiting:

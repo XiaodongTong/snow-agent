@@ -601,7 +601,6 @@ def test_agent_run_json_resumes_checkpoint(tmp_path, snow_config, capsys, monkey
                     "--cwd",
                     str(tmp_path),
                     *resume,
-                    "--task",
                     "next",
                     "--json",
                 ]
@@ -748,7 +747,7 @@ def test_agent_run_json_auto_summary_cost_and_failure(
         c.close()
     monkeypatch.setattr(agent_loop, "build_adapter", lambda *_: model)
     code = run_cli(
-        ["agent", "run", "--config", str(config), "--session", SID, "--task", "next", "--json"]
+        ["agent", "run", "--config", str(config), "--session", SID, "next", "--json"]
     )
     output = capsys.readouterr()
     payload = json.loads(output.out)

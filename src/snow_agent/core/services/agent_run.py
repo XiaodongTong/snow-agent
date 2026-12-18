@@ -49,7 +49,7 @@ def agent_run_task(
         raise SnowError(
             "invalid_task_input",
             "The task text is empty.",
-            next_steps=("Pass the task with --task 'TEXT'.",),
+            next_steps=("Pass a non-empty prompt to 'snow-agent agent run' or pipe it on stdin.",),
         )
     runtime = AgentRuntime.open(
         RuntimeSpec(

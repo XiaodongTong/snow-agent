@@ -9,6 +9,7 @@ workspace. Sessions persist into an isolated ``SNOW_AGENT_CONFIG_DIR``.
 
 from __future__ import annotations
 
+import io
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -186,26 +187,26 @@ def adapter_scripts(monkeypatch: pytest.MonkeyPatch):
 # ---- option validation ------------------------------------------------------------
 
 
-def test_task_and_goal_are_mutually_exclusive(models_yaml: Path, capsys) -> None:
+def test_extra_prompt_rejected_in_goal_mode(models_yaml: Path, capsys) -> None:
     code, payload = json_out(
-        capsys, "agent", "run", "--task", "x", "--goal", "y", "--config", str(models_yaml), "--json"
+        capsys, "agent", "run", "x", "--goal", "y", "--config", str(models_yaml), "--json"
     )
     assert code == 1
-    assert payload["error"]["code"] == "invalid_arguments"
+    assert payload["error"]["code"] == "unexpected_argument"
 
 
 def test_task_with_goal_only_option_rejected(models_yaml: Path, capsys) -> None:
     code, payload = json_out(
-        capsys, "agent", "run", "--task", "x", "--check", "true", "--config", str(models_yaml), "--json"
+        capsys, "agent", "run", "x", "--check", "true", "--config", str(models_yaml), "--json"
     )
     assert code == 1
     assert payload["error"]["code"] == "invalid_arguments"
 
 
-def test_task_and_goal_both_missing_rejected(models_yaml: Path, capsys) -> None:
-    code, payload = json_out(
-        capsys, "agent", "run", "--config", str(models_yaml), "--json"
-    )
+@pytest.mark.parametrize("args", [[], ["--goal"], ["--goal", "--continue"]])
+def test_missing_prompt_rejected(args, monkeypatch, capsys) -> None:
+    monkeypatch.setattr("sys.stdin", io.StringIO())
+    code, payload = json_out(capsys, "agent", "run", *args, "--json")
     assert code == 1
     assert payload["error"]["code"] == "invalid_arguments"
 
@@ -235,10 +236,14 @@ def test_budget_out_of_range_rejected(models_yaml: Path, capsys) -> None:
 # ---- success paths -----------------------------------------------------------------
 
 
+@pytest.mark.parametrize("redirected", [False, True])
 def test_goal_achieved_with_check_no_review(
-    models_yaml: Path, workspace: Path, adapter_scripts, capsys
+    models_yaml: Path, workspace: Path, adapter_scripts, capsys, monkeypatch, redirected
 ) -> None:
-    adapter_scripts(
+    objective = "create summary.md\n写入结果"
+    stdin = io.StringIO(objective if redirected else "ignored input")
+    monkeypatch.setattr("sys.stdin", stdin)
+    made = adapter_scripts(
         lambda e: StepAdapter(
             e,
             [
@@ -250,7 +255,7 @@ def test_goal_achieved_with_check_no_review(
     code, payload = json_out(
         capsys,
         "agent", "run",
-        "--goal", "create summary.md",
+        *([] if redirected else [objective]), "--goal",
         "--check", "test -s summary.md",
         "--no-review",
         "--config", str(models_yaml),
@@ -258,6 +263,8 @@ def test_goal_achieved_with_check_no_review(
         "--json",
     )
     assert code == 0, payload
+    assert objective in made[0].prompts[0]
+    assert stdin.tell() == (len(objective) if redirected else 0)
     goal = payload["goal"]
     assert goal["status"] == "achieved"
     assert goal["stop_reason"] == "achieved"
@@ -687,7 +694,7 @@ def test_worker_finishes_after_repeated_failures_and_keeps_history(
         lambda e: StepAdapter(e, [("say", "continued")]),
     )
     args = ["--config", str(models_yaml), "--cwd", str(workspace), "--json"]
-    task = ["--goal", "draft", "--check", "touch verified"] if goal else ["--task", "draft"]
+    task = ["--goal", "draft", "--check", "touch verified"] if goal else ["draft"]
     code, payload = json_out(capsys, "agent", "run", *task, *args)
     assert code == 0, payload
     assert payload["reply"] == steps[-1][1]
@@ -705,7 +712,7 @@ def test_worker_finishes_after_repeated_failures_and_keeps_history(
         ["user"] + ["assistant", "tool"] * 13 + ["assistant"]
     )
     assert saved["messages"][-3]["progress"]["repeated_failures"]
-    code, reply = json_out(capsys, "agent", "run", "--session", sid, "--task", "new", *args)
+    code, reply = json_out(capsys, "agent", "run", "--session", sid, "new", *args)
     assert code == 0 and reply["reply"] == "continued" and reply["session_id"] == sid
     assert made[-1].request_no == 1
 

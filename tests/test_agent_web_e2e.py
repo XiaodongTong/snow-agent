@@ -122,7 +122,6 @@ def test_agent_run_reads_a_page_and_answers_from_its_content(
                 "snow_agent",
                 "agent",
                 "run",
-                "--task",
                 "summarise the release notes page",
                 "--json",
             ],
@@ -158,7 +157,7 @@ def test_agent_run_reports_a_failed_fetch_to_the_model(
         completed = subprocess.run(
             [
                 sys.executable, "-m", "snow_agent", "agent", "run",
-                "--task", "read the page", "--json",
+                "read the page", "--json",
             ],
             env=_env(tmp_path / "config", endpoints),
             cwd=workspace,
@@ -214,7 +213,7 @@ def test_agent_run_ctrl_c_ends_a_slow_fetch_at_once(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     cli = PtyCli(
-        ["agent", "run", "--task", "read the slow page"],
+        ["agent", "run", "read the slow page"],
         env=_env(tmp_path / "config", endpoints),
         cwd=workspace,
         foreground=True,  # the ctrl+c byte must reach the CLI as SIGINT

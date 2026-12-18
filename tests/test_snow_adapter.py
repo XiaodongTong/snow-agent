@@ -81,8 +81,9 @@ def test_snow_catalog_and_probe(snow_config, capsys):
 @pytest.mark.parametrize(
     ("extra", "error"),
     [
-        (["--task", "text"], "invalid_arguments"),
-        (["--goal", "text"], "invalid_arguments"),
+        (["--task", "text"], "unknown_option"),
+        (["--task-stdin"], "unknown_option"),
+        (["--goal=text"], "invalid_option_value"),
         (["--check", "true"], "invalid_arguments"),
         ([], "invalid_task_input"),
         (["--reasoning", "invalid"], "invalid_reasoning"),
@@ -92,5 +93,5 @@ def test_task_stdin_errors(snow_config, monkeypatch, capsys, extra, error):
     snow_config.mkdir()
     (snow_config / "models.yaml").write_text(CONFIG)
     monkeypatch.setattr(sys, "stdin", io.StringIO("hello" if extra else "  \n"))
-    assert run_cli(["agent", "run", "--task-stdin", *extra, "--json"]) == 1
+    assert run_cli(["agent", "run", *extra, "--json"]) == 1
     assert json.loads(capsys.readouterr().out)["error"]["code"] == error

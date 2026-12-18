@@ -153,7 +153,7 @@ class SnowAdapter:
         # A paused request already holds the prompt and paired tool results.
         pending = session_id is not None and SessionStore().has_pending_request(session_id)
         if not pending:
-            argv.extend(["--task-stdin", *selection_args(spec.selection or ModelSelection())])
+            argv.extend(selection_args(spec.selection or ModelSelection()))
         return spawn_jsonl_agent(
             argv,
             spec,
