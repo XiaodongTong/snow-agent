@@ -761,7 +761,7 @@ def test_pty_master_close_exits_inline_chat_mid_turn(tmp_path: Path) -> None:
         cli.wait_for("/workspace")
         _submit(cli, "slow hello")
         _wait_chat_requests(endpoints, 1)
-        cli.wait_for("thinking")
+        cli.wait_for("running… · ctrl+c stop")
         assert cli.proc.poll() is None
     finally:
         cli.close_master()
@@ -1359,7 +1359,10 @@ def test_tmux_ctrl_o_keeps_running_bash_in_order_across_overflow(tmp_path: Path)
                 )
                 assert "first trace" not in compact and "stdout:" not in compact
             else:
-                check_order(_tmux_wait_pane("running…", history=500), "running…")
+                check_order(
+                    _tmux_wait_pane("╰─ running…", history=500),
+                    "╰─ running…", "running… · ctrl+c stop",
+                )
         (workspace / "go").touch()
         pane = _tmux_wait_pane("Both checks finished.", history=500)
         check_order(pane, "│  SECOND", "review the results", "Both checks finished.")

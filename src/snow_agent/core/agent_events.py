@@ -18,6 +18,7 @@ from .agent_inbox import InboxItem
 from .agent_recovery import Recovery
 from .agent_tools import FileChange
 from .agent_usage import ContextUsageSnapshot
+from .model_messages import ThinkingEnded as ThinkingEnded
 
 
 @dataclass(frozen=True)
@@ -210,6 +211,7 @@ class TurnCancelled:
 TurnEvent = (
     TextDelta
     | ThinkingDelta
+    | ThinkingEnded
     | ToolCallStarted
     | ToolCallFinished
     | SteerInjected

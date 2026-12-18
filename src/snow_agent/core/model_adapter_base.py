@@ -22,6 +22,7 @@ from .model_messages import (
     TextDelta,
     TextPart,
     ThinkingDelta,
+    ThinkingEnded,
     ThinkingPart,
     ToolCall,
     ToolCallInvalid,
@@ -119,7 +120,7 @@ class ModelAdapter:
         *,
         thinking: ThinkingChoice | None = None,
     ) -> AsyncIterator[
-        TextDelta | ThinkingDelta | ToolCall | ToolCallInvalid | AssistantDone | StreamDone
+        TextDelta | ThinkingDelta | ThinkingEnded | ToolCall | ToolCallInvalid | AssistantDone | StreamDone
     ]:
         """Run one model response; yields neutral events, raises SnowError.
 
@@ -153,7 +154,7 @@ class ModelAdapter:
         *,
         thinking: ThinkingChoice | None = None,
     ) -> AsyncIterator[
-        TextDelta | ThinkingDelta | ToolCall | ToolCallInvalid | AssistantDone | StreamDone
+        TextDelta | ThinkingDelta | ThinkingEnded | ToolCall | ToolCallInvalid | AssistantDone | StreamDone
     ]:
         """The protocol's own response stream; raises SnowError."""
         raise NotImplementedError

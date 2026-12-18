@@ -344,7 +344,7 @@ def test_status_line_shows_background_count_while_idle_and_busy() -> None:
         stopping = False
         turn_running = False
         current_tool = None
-        streaming_text = False
+        streaming_thinking = False
         pending_steers = ()
         pending_queues = ()
         queue_paused = False
@@ -361,6 +361,7 @@ def test_status_line_shows_background_count_while_idle_and_busy() -> None:
     chat.current_tool = "Read"
     busy_text, busy_cls = activity_status(chat, 80, None)  # type: ignore[arg-type]
     assert busy_cls == "status-busy"
+    assert "running…" in busy_text
     assert "⟳ 2 bg" in busy_text
     assert "ctrl+c stop" in busy_text
 

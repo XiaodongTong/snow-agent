@@ -142,6 +142,7 @@ class RuntimeSnapshot:
     turn_running: bool = False
     stopping: bool = False
     streaming_text: bool = False
+    streaming_thinking: bool = False
     awaiting_steered_reply: bool = False
     last_outcome: str = ""
     inbox_paused: bool = False

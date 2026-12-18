@@ -305,14 +305,19 @@ class TurnLoop:
             self.view.awaiting_steered_reply = False
             await self.events.emit(SteersSettled(self.binding.session_id, run_id))
 
-        changed = settled
+        # Only deltas continue a stream. Tool, retry, steer and turn boundaries
+        # all return the activity indicator to its ordinary running state.
+        previous = self.view.stream_kind
+        if isinstance(event, ThinkingDelta):
+            if event.text.strip():
+                self.view.stream_kind = "thinking"
+        elif isinstance(event, TextDelta):
+            self.view.stream_kind = "text"
+        else:
+            self.view.stream_kind = None
+        changed = settled or self.view.stream_kind != previous
         outcome: str | None = None
-        if isinstance(event, (ThinkingDelta, TextDelta)):
-            streaming = isinstance(event, TextDelta)
-            if self.view.streaming_text != streaming:
-                self.view.streaming_text = streaming
-                changed = True
-        elif isinstance(event, ModelRecoveryWait):
+        if isinstance(event, ModelRecoveryWait):
             self.view.model_wait = event.recovery
             changed = True
         elif isinstance(event, UsageUpdated):
@@ -323,10 +328,8 @@ class TurnLoop:
             changed = True
         elif isinstance(event, ToolCallFinished):
             self.view.tools_running.pop(event.call_id, None)
-            self.view.streaming_text = False
             changed = True
         elif isinstance(event, SteerInjected):
-            self.view.streaming_text = False
             self.view.awaiting_steered_reply = True
             log_event("agent_steer_injected", model=model, count=len(event.items))
             changed = True
@@ -426,6 +429,7 @@ class TurnLoop:
     def finish(self, run_id: int, generation: int) -> None:
         if not self.activity.release(run_id, generation):
             return
+        self.view.stream_kind = None
         self.view.tools_running.clear()
         self.view.awaiting_steered_reply = False
         self.view.model_wait = None

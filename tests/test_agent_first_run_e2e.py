@@ -820,7 +820,7 @@ def test_chat_pty_ctrl_c_stops_esc_does_not_and_double_ctrl_c_exits(tmp_path: Pa
         cli.wait_for("/workspace")
 
         _press(cli, "hi", _ENTER)
-        cli.wait_for("thinking…")
+        cli.wait_for("running… · ctrl+c stop")
         assert "esc stops" not in cli.screen_text()
         time.sleep(0.3)
         # Esc must NOT cancel the running turn

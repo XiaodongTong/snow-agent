@@ -14,6 +14,10 @@ SEPARATOR = " · "
 STEERING_PREFIX = "steering...："
 
 
+def activity_label(streaming_thinking: bool) -> str:
+    return "thinking…" if streaming_thinking else "running…"
+
+
 def heading(value: str) -> Text:
     return Text(value, style=f"bold {SNOW_COLORS['accent']}")
 

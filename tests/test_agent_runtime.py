@@ -65,6 +65,8 @@ from snow_agent.core.model_adapter import (
 )
 from snow_agent.core.model_adapter import (
     TextDelta as AdapterTextDelta,
+    ThinkingDelta as AdapterThinkingDelta,
+    ThinkingEnded,
 )
 from snow_agent.core.model_adapter import (
     ToolCall as AdapterToolCall,
@@ -197,6 +199,46 @@ async def _wait_idle(rt: AgentRuntime, predicate: Any, timeout: float = 5.0) -> 
             return
         await asyncio.sleep(0.01)
     raise AssertionError("runtime condition not met before timeout")
+
+
+def test_runtime_thinking_only_during_visible_reasoning(tmp_path, monkeypatch):
+    cfg, _ = _write_models_yaml(tmp_path)
+    monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(tmp_path / "config"))
+    adapter = _ScriptedAdapter([
+        [AdapterThinkingDelta(" "), AdapterThinkingDelta("plan"), ThinkingEnded(),
+         *_tool_call("c1", "Glob", {"pattern": "*.md"})],
+        [AdapterThinkingDelta("again"), *_reply("done")],
+    ])
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda *_a, **_kw: adapter)
+    phases = []
+
+    async def run():
+        rt = AgentRuntime.open(RuntimeSpec(
+            capabilities=ONESHOT_CAPABILITIES, config_path=cfg, cwd=tmp_path,
+        ))
+
+        def observe(event):
+            if isinstance(event, TurnEventObserved):
+                snapshot = rt.snapshot()
+                phases.append((type(event.event).__name__, snapshot.streaming_thinking))
+
+        rt.subscribe(observe)
+        try:
+            rt.submit("start")
+            assert not rt.snapshot().streaming_thinking
+            assert (await rt.wait_for_completion()).ok
+            assert not rt.snapshot().streaming_thinking
+        finally:
+            await rt.close()
+
+    asyncio.run(run())
+    assert [kind for kind, thinking in phases if thinking] == ["ThinkingDelta", "ThinkingDelta"]
+    assert phases[:3] == [
+        ("ThinkingDelta", False), ("ThinkingDelta", True), ("ThinkingEnded", False)
+    ]
+    assert ("ToolCallStarted", False) in phases
+    assert ("ToolCallFinished", False) in phases
+    assert ("TextDelta", False) in phases
 
 
 # ---- Scenario 1: Parity across headless Runtime, CLI (--task / --task-stdin), TUI ----

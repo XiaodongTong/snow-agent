@@ -466,7 +466,7 @@ def test_live_activity_and_previews_stay_with_the_composer(tmp_path: Path) -> No
 
             generate.set()
             await wait_until(
-                lambda: "generating…" in str(status.content) and page.size.height > 12, pilot
+                lambda: "running…" in str(status.content) and page.size.height > 12, pilot
             )
             assert str(status.content)[0] in SPINNER_FRAMES
             box.text = "/"
@@ -479,7 +479,8 @@ def test_live_activity_and_previews_stay_with_the_composer(tmp_path: Path) -> No
             await pilot.press("escape")
 
             run_tool.set()
-            await wait_until(lambda: "tool: Read…" in str(status.content), pilot)
+            await wait_until(lambda: app._chat.current_tool == "Read", pilot)
+            assert "running…" in str(status.content)
             await wait_until(lambda: "0:01 · " in str(status.content), pilot)
             box.text = "steer item"
             await pilot.press("enter", "enter")

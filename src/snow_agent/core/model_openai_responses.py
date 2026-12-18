@@ -33,6 +33,7 @@ from .model_messages import (
     TextDelta,
     TextPart,
     ThinkingDelta,
+    ThinkingEnded,
     ThinkingPart,
     ToolCall,
     ToolCallInvalid,
@@ -134,7 +135,7 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
         *,
         thinking: ThinkingChoice | None = None,
     ) -> AsyncIterator[
-        TextDelta | ThinkingDelta | ToolCall | ToolCallInvalid | AssistantDone | StreamDone
+        TextDelta | ThinkingDelta | ThinkingEnded | ToolCall | ToolCallInvalid | AssistantDone | StreamDone
     ]:
         request_kwargs: dict[str, Any] = {
             "model": self._entry.model,
@@ -173,12 +174,22 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
         try:
             sdk_stream = await client.responses.create(**request_kwargs)
             finished = False
+            in_summary = False
             async for event in sdk_stream:
                 kind = _field(event, "type")
+                if in_summary and kind in (
+                    "response.reasoning_summary_text.done",
+                    "response.output_item.done",
+                    "response.function_call_arguments.delta",
+                    "response.completed",
+                ):
+                    in_summary = False
+                    yield ThinkingEnded()
                 if kind == "response.output_text.delta":
                     content = _field(event, "delta")
                     if isinstance(content, str) and content:
                         output.add_text(_field(event, "output_index"), content)
+                        in_summary = False
                         yield TextDelta(content)
                 elif kind == "response.reasoning_summary_text.delta":
                     summary = _field(event, "delta")
@@ -187,6 +198,7 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
                         # Display-only: the ThinkingPart below is assembled
                         # from reasoning_parts, so the reply text stays
                         # separate.
+                        in_summary = True
                         yield ThinkingDelta(summary)
                 elif kind == "response.output_item.done":
                     output.finish_item(_field(event, "output_index"), _field(event, "item"))

@@ -441,7 +441,7 @@ class GoalDriver:
         if isinstance(event, GoalRoundStarted):
             self.activity.phase = "goal_working"
             self.goal.check_progress = None
-            self.view.streaming_text = False
+            self.view.stream_kind = None
             self.emit_state()
         elif isinstance(event, GoalCheckStarted):
             self.activity.phase = "goal_verifying"
