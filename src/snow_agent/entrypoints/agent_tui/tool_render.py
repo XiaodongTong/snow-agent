@@ -8,6 +8,7 @@ details and Diff / stream previews live in :mod:`tool_detail`.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from rich.cells import cell_len
@@ -847,8 +848,154 @@ def render_goal_review_verdict(
     return compact, expanded
 
 
+# ---- turn file-change summary -----------------------------------------------
+
+#: Maximum files shown in the compact change summary before folding.
+MAX_VISIBLE_FILES = 6
+#: Number of leading files kept when folding a longer change list.
+_FOLDED_FILES_HEAD = 5
+#: Left rail shared with ActivityGroup so the block reads as TUI chrome.
+_FILES_RAIL = "  │ "
+#: Minimum cells reserved for the path column before showing diff stats.
+_MIN_FILE_PATH_CELLS = 8
+
+_CHANGE_BADGES: dict[str, tuple[str, str]] = {
+    "created": ("A", "tool_ok"),
+    "modified": ("M", "warning"),
+    "deleted": ("D", "tool_error"),
+}
+
+
+def _file_badge(change: str, style_for: StyleLookup) -> tuple[str, Style | None]:
+    letter, key = _CHANGE_BADGES.get(change, (change[:1].upper() or "?", "note"))
+    base = style_for(key)
+    return letter, (base + Style(bold=True) if base is not None else None)
+
+
+def _path_spans(path: str) -> list[tuple[str, str | Style | None]]:
+    if "/" in path:
+        directory, name = path.rsplit("/", 1)
+        if name:
+            return [(directory + "/", "detail"), (name, "")]
+    return [(path, "")]
+
+
+def _stat_spans(added: int, removed: int) -> list[tuple[str, str | Style | None]]:
+    spans: list[tuple[str, str | Style | None]] = []
+    if added > 0:
+        spans.append((f"+{added}", "tool_ok"))
+    if removed > 0:
+        if spans:
+            spans.append((" ", "detail"))
+        spans.append((f"-{removed}", "tool_error"))
+    return spans
+
+
+def _stat_width(added: int, removed: int) -> int:
+    if added <= 0 and removed <= 0:
+        return 0
+    parts: list[str] = []
+    if added > 0:
+        parts.append(f"+{added}")
+    if removed > 0:
+        parts.append(f"-{removed}")
+    return len(" ".join(parts))
+
+
+def _render_file_items(
+    items: list[tuple[str, str, int, int]],
+    *,
+    width: int,
+    style_for: StyleLookup,
+) -> list[RenderedRow]:
+    prefix_cells = cell_len(_FILES_RAIL) + 3  # rail + "<badge>  "
+    avail = max(1, width - prefix_cells)
+    max_stat = max((_stat_width(a, r) for _, _, a, r in items), default=0)
+    show_stats = max_stat > 0 and avail >= max_stat + 2 + _MIN_FILE_PATH_CELLS
+    path_budget = avail - max_stat - 2 if show_stats else avail
+    shown_paths = [clip_cells(path, path_budget, from_left=True) for path, _, _, _ in items]
+    align_width = max((cell_len(p) for p in shown_paths), default=0) if show_stats else 0
+
+    rows: list[RenderedRow] = []
+    for ( _, change, added, removed), shown in zip(items, shown_paths):
+        letter, badge_style = _file_badge(change, style_for)
+        parts: list[tuple[str, str | Style | None]] = [
+            (_FILES_RAIL, "border"),
+            (letter, badge_style),
+            ("  ", ""),
+            *_path_spans(shown),
+        ]
+        if show_stats and (added > 0 or removed > 0):
+            pad = max(2, align_width - cell_len(shown) + 2)
+            parts.append((" " * pad, ""))
+            parts.extend(_stat_spans(added, removed))
+        rows.append(styled_row(parts, style_for=style_for))
+    return rows
+
+
+def render_files_changed(
+    files: Sequence[Any],
+    *,
+    width: int,
+    style_for: StyleLookup,
+    diff_stats: dict[str, tuple[int, int]] | None = None,
+) -> tuple[list[RenderedRow], list[RenderedRow]]:
+    """Render a restrained, left-railed file-change summary block.
+
+    Returns ``(closed_rows, opened_rows)``. Lists up to :data:`MAX_VISIBLE_FILES`
+    are identical in both views; longer lists fold to the first five entries
+    with a ``ctrl+o`` expansion hint.
+    """
+    items: list[tuple[str, str, int, int]] = []
+    stats_map = diff_stats or {}
+    for entry in files:
+        if isinstance(entry, dict):
+            path = str(entry.get("path") or "")
+            change = str(entry.get("change") or "modified")
+        else:
+            path = str(getattr(entry, "path", "") or "")
+            change = str(getattr(entry, "change", "") or "modified")
+        if not path:
+            continue
+        added, removed = stats_map.get(path, (0, 0))
+        items.append((path, change, added, removed))
+    if not items:
+        return [], []
+
+    header = styled_row(
+        [(f"Changed {plural(len(items), 'file')}", "note")],
+        style_for=style_for,
+    )
+    opened = [header, *_render_file_items(items, width=width, style_for=style_for)]
+    if len(items) <= MAX_VISIBLE_FILES:
+        return opened, opened
+
+    hidden = len(items) - _FOLDED_FILES_HEAD
+    summary = f"… and {hidden} more"
+    hint = "  (ctrl+o)"
+    tail_budget = max(1, width - cell_len(_FILES_RAIL))
+    if cell_len(summary) + cell_len(hint) <= tail_budget:
+        tail_parts: list[tuple[str, str | Style | None]] = [
+            (_FILES_RAIL, "border"),
+            (summary, "detail"),
+            (hint, "detail"),
+        ]
+    else:
+        tail_parts = [
+            (_FILES_RAIL, "border"),
+            (clip_cells(summary, tail_budget), "detail"),
+        ]
+    closed = [
+        header,
+        *_render_file_items(items[:_FOLDED_FILES_HEAD], width=width, style_for=style_for),
+        styled_row(tail_parts, style_for=style_for),
+    ]
+    return closed, opened
+
+
 __all__ = [
     "DURATION_DISPLAY_MIN_MS",
+    "MAX_VISIBLE_FILES",
     "TOOL_DETAIL_DISPLAY_BYTES",
     "TOOL_RESULT_DISPLAY_BYTES",
     "clip_utf8",
@@ -858,6 +1005,7 @@ __all__ = [
     "is_tool_interrupted",
     "render_background_cancelled",
     "render_background_completed",
+    "render_files_changed",
     "render_goal_check_cancelled",
     "render_goal_check_finished",
     "render_goal_check_running",

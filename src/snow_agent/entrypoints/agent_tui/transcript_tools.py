@@ -20,11 +20,13 @@ from ...core.agent_events import ToolCallFinished, ToolCallStarted
 from ...core.agent_tool_params import canonical_arguments
 from ...core.agent_inbox import InboxItem
 from ...core.agent_plan import INTERACTIVE_TOOLS
+from .tool_detail import data_dict, resolve_diff
 from .tool_render import (
     DURATION_DISPLAY_MIN_MS,
     is_background_interrupted,
     is_tool_interrupted,
     render_background_completed,
+    render_files_changed,
     render_tool_cancelled,
     render_tool_finished,
     render_tool_running,
@@ -41,6 +43,7 @@ class _ToolBlocks(_BlockEmitter):
         self._printed_bg_ids: set[str] = set()
         # Per-turn state (reset by the writer's ``_reset_turn``).
         self._calls: dict[str, dict[str, Any]] = {}
+        self._file_diffs: dict[str, tuple[int, int]] = {}
 
     def show_background_completed(self, notification: BackgroundDelivery) -> None:
         """Append one completion row per background run.
@@ -176,6 +179,29 @@ class _ToolBlocks(_BlockEmitter):
         )
         self._block("note", [(row, "warning") for row in self._hang(text, 2)])
 
+    def _record_file_diff(self, entry: dict[str, Any]) -> None:
+        if entry.get("name") not in ("Edit", "Write"):
+            return
+        diff = resolve_diff(entry)
+        if not isinstance(diff, dict):
+            return
+        data = data_dict(entry.get("envelope"))
+        args = entry.get("arguments")
+        path = str(
+            (data.get("path") if data else None)
+            or diff.get("path")
+            or (args.get("file_path") if isinstance(args, dict) else None)
+            or ""
+        )
+        if not path:
+            return
+        added = int(diff.get("added", 0) or 0)
+        removed = int(diff.get("removed", 0) or 0)
+        if added <= 0 and removed <= 0:
+            return
+        prev_added, prev_removed = self._file_diffs.get(path, (0, 0))
+        self._file_diffs[path] = (prev_added + added, prev_removed + removed)
+
     def _finish_call(self, event: ToolCallFinished) -> None:
         entry = self._calls.get(event.call_id)
         if entry is None:
@@ -183,6 +209,8 @@ class _ToolBlocks(_BlockEmitter):
         entry["finished"] = True
         entry["envelope"] = event.result if isinstance(event.result, dict) else None
         entry["display"] = event.display if isinstance(event.display, dict) else None
+        if event.ok:
+            self._record_file_diff(entry)
         # A row already live when final-only was enabled must still settle.
         if self.final_only and not entry["live"]:
             if not is_tool_interrupted(entry["name"], event.ok, entry["envelope"]):
@@ -244,20 +272,29 @@ class _ToolBlocks(_BlockEmitter):
         self._block("error", entries)
 
     def _files_note(self, files: Any) -> None:
-        """One ``files:`` line listing this turn's changes as ``path (change)``."""
+        """Render the turn's file-change summary as a left-railed block."""
         if not files:
             return
-        labels = []
-        for change in files:
-            if isinstance(change, dict):
-                labels.append(f"{change.get('path')} ({change.get('change')})")
-            else:
-                labels.append(f"{change.path} ({change.change})")
-        self._block(
-            "files",
-            [("files: " + ", ".join(labels), "files")],
-            suppress_blank=self._last_kind == "text",
+        closed_rows, opened_rows = render_files_changed(
+            list(files),
+            width=self.width,
+            style_for=self._style,
+            diff_stats=self._file_diffs,
+        )
+        if not closed_rows:
+            return
+        if closed_rows == opened_rows:
+            self._block("files", closed_rows)
+            return
+        self._emit_tool_pair(
+            call_id="",
+            kind="files",
+            closed_rows=closed_rows,
+            opened_rows=opened_rows,
+            live=False,
+            lead_blank=False,
         )
 
     def _reset_calls(self) -> None:
         self._calls = {}
+        self._file_diffs = {}

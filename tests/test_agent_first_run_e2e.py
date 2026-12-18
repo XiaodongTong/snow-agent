@@ -796,7 +796,7 @@ def test_chat_pty_sends_once_newlines_continuation_ime_and_paste(tmp_path: Path)
         assert "print('你好')" in cli.screen_text()
         submit(pasted, 8)
         assert "no files changed" not in cli.screen_text()
-        assert "files:" not in cli.screen_text()
+        assert "Changed " not in cli.screen_text()
     finally:
         cli.close()
         endpoints.stop()
@@ -828,7 +828,7 @@ def test_chat_pty_ctrl_c_stops_esc_does_not_and_double_ctrl_c_exits(tmp_path: Pa
         cli.wait_for("turn cancelled.")
         assert len(endpoints.chat_requests) == 1
         assert "no files changed" not in cli.screen_text()
-        assert "files:" not in cli.screen_text()
+        assert "Changed " not in cli.screen_text()
 
         # Typing cancels the exit confirmation and recovers for another turn
         endpoints.first_token_delay = 0.0

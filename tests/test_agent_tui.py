@@ -105,7 +105,8 @@ def test_enter_sends_once_shift_enter_inserts_newline_and_ctrl_j_disabled(
             text = transcript(app)
             assert "❯ hello task" in text
             assert "Hello" in text
-            assert "files: out.md (created)" in text
+            assert "Changed 1 file" in text
+            assert "  │ A  out.md" in text
 
             # ctrl+j is removed: neither inserts a newline nor submits
             await type_text(pilot, "ab")

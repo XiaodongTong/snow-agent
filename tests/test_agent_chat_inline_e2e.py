@@ -169,7 +169,7 @@ _TURN_ORDER_MARKERS = (
     "╭─ python",
     "│ print('inline e2e code')",
     "╰─",
-    "files: answer.md",
+    "  │ A  answer.md",
 )
 
 
@@ -442,7 +442,7 @@ def test_inline_streamed_turn_order_tool_call_and_files_note(tmp_path: Path) -> 
         banner_position = _plain(cli).find("snow-agent ")
         _submit(cli, _TURN_MESSAGE)
         _wait_chat_requests(endpoints, 2)
-        plain = _wait_plain(cli, "files: answer.md")
+        plain = _wait_plain(cli, "  │ A  answer.md")
         previous = banner_position
         positions = []
         for marker in _TURN_ORDER_MARKERS:
@@ -929,7 +929,7 @@ def test_tmux_resume_occupied_screen_to_short_target_without_resize(tmp_path: Pa
         _tmux("new-session", "-d", "-x", "100", "-y", "26", "-s", "inline", launch)
         _tmux_wait_pane("❯ Message Snow")
         _tmux_submit(_TURN_MESSAGE)
-        _tmux_wait_pane("files: answer.md", history=200)
+        _tmux_wait_pane("  │ A  answer.md", history=200)
         for index in range(1, 4):
             msg = f"Extra turn {index} in A"
             _tmux_submit(msg)
@@ -1263,7 +1263,7 @@ def test_inline_ctrl_o_opens_the_rows_a_turn_left_on_the_page(tmp_path: Path) ->
     try:
         cli.wait_for("/workspace")
         _submit(cli, _TURN_MESSAGE)
-        files_at = _wait_plain(cli, "files: answer.md").find("files: answer.md")
+        files_at = _wait_plain(cli, "  │ A  answer.md").find("  │ A  answer.md")
         _wait_plain_after(cli, _IDLE_FRAME_RE, files_at)  # the turn ended
         assert "▾ thinking" not in _plain(cli)  # never rendered opened
 
@@ -1423,7 +1423,7 @@ def test_inline_ctrl_o_expands_after_long_answer_and_in_resumed_session(tmp_path
     try:
         cli.wait_for("/workspace")
         _submit(cli, _TURN_MESSAGE)
-        files_at = _wait_plain(cli, "files: answer.md").find("files: answer.md")
+        files_at = _wait_plain(cli, "  │ A  answer.md").find("  │ A  answer.md")
         _wait_plain_after(cli, _IDLE_FRAME_RE, files_at)
 
         # ActivityGroup was evicted by the long final answer; ctrl+o redraws full session expanded.
@@ -1459,8 +1459,8 @@ def test_inline_ctrl_o_expands_after_long_answer_and_in_resumed_session(tmp_path
     # Reopen the saved session via --continue; ctrl+o expands & collapses persisted details inline.
     resumed = PtyCli(["agent", "chat", "--continue"], env=env, cwd=workspace)
     try:
-        _wait_plain(resumed, "files: answer.md")
-        _wait_plain_after(resumed, _IDLE_FRAME_RE, _plain(resumed).find("files: answer.md"))
+        _wait_plain(resumed, "  │ A  answer.md")
+        _wait_plain_after(resumed, _IDLE_FRAME_RE, _plain(resumed).find("  │ A  answer.md"))
 
         settled = len(_plain(resumed))
         raw_mark = len(resumed.raw_output())
@@ -1983,7 +1983,7 @@ def test_inline_resume_clears_occupied_screen_for_short_target(
         _submit(cli, _TURN_MESSAGE)
         cursor = _wait_vt(
             cli, vt, cursor,
-            lambda: "files: answer.md" in vt.full_text()
+            lambda: "  │ A  answer.md" in vt.full_text()
             and "❯ Message Snow" in vt.viewport_lines()[vt.cur_y],
         )
         for index in range(1, 4):
@@ -2431,7 +2431,7 @@ def _assert_turn_once(buffer: str, *, where: str) -> None:
         "✓ Write answer.md · created +1": 1,
         "Here is the summary.": 1,
         "Key points": 1,
-        "files: answer.md": 1,
+        "  │ A  answer.md": 1,
         "❯ Message Snow": 1,
     }
     for needle, count in expected.items():
@@ -2482,7 +2482,7 @@ def test_tmux_resize_keeps_each_transcript_line_once(tmp_path: Path) -> None:
         _tmux_key("Enter", pause=0.4)
         _wait_chat_requests(endpoints, 2, timeout=30)
         _tmux_wait_pane("Here is the summary.", history=200, timeout=25)
-        _tmux_wait_pane("files: answer.md", history=200, timeout=20)
+        _tmux_wait_pane("  │ A  answer.md", history=200, timeout=20)
         time.sleep(0.5)
 
         def settle(where: str) -> None:
@@ -2546,7 +2546,7 @@ def test_tmux_resize_all_directions_menus_modals_and_exit(tmp_path: Path) -> Non
         _tmux_type("turn one before resize", pause=0.2)
         _tmux_key("Enter", pause=0.5)
         _wait_chat_requests(endpoints, 1)
-        _tmux_wait_pane("files: answer.md")
+        _tmux_wait_pane("  │ A  answer.md")
 
         for w, h in ((52, 16), (108, 28), (64, 20), (54, 15), (70, 22)):
             _tmux("resize-window", "-t", "inline", "-x", str(w), "-y", str(h))
@@ -2634,7 +2634,7 @@ def test_inline_project_switch_binds_write_and_history_to_target(tmp_path: Path)
         cli.send_and_wait("target-repo", "1/1 · workspaces")
         cli.send_and_wait("\r", "snow-agent ")
         _submit(cli, _TURN_MESSAGE)
-        _wait_plain(cli, "files: answer.md")
+        _wait_plain(cli, "  │ A  answer.md")
         _submit(cli, "/exit")
         assert cli.wait_exit() == 0
         _assert_clean_exit_tail(cli.raw_output())

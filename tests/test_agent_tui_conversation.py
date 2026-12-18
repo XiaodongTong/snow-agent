@@ -100,8 +100,9 @@ def test_scripted_turn_streams_transcript_in_order(tmp_path: Path) -> None:
             assert "╰─" in body
             assert "```" not in "\n".join(body)  # fences render, never print
             files_index = next(
-                i for i, line in enumerate(body) if line == "files: out.md (created)"
+                i for i, line in enumerate(body) if line == "Changed 1 file"
             )
+            assert body[files_index + 1] == "  │ A  out.md"
             answer_index = next(i for i, line in enumerate(body) if line == "All done.")
             assert answer_index < files_index
 
@@ -1018,7 +1019,8 @@ def test_failed_turn_prints_error_block_with_next_steps_and_files(tmp_path: Path
             )
             assert lines[error_index + 1] == "  next: Check the key file."
             assert lines.index("○ Glob · invalid_params") < error_index
-            assert lines.index("files: a.md (modified)") > error_index
+            assert lines.index("Changed 1 file") > error_index
+            assert lines[lines.index("Changed 1 file") + 1] == "  │ M  a.md"
 
     asyncio.run(scenario())
 
@@ -1436,7 +1438,7 @@ def test_live_page_preserves_colors_blank_lines_and_native_background(
                 "\nSummary\n\nUse foo():\n\n╭─ python\n│ def hi():\n│     return 1\n╰─\n"
                 in plain
             )
-            assert "files: a.py (modified)" in plain
+            assert "Changed 1 file\n  │ M  a.py" in plain
             # Styles (accent user prompt, bold group header, syntax colors) survive on page
             assert content.spans, "TurnTail stripped all styles from the live page"
             assert any(
@@ -1470,7 +1472,7 @@ def test_live_page_preserves_colors_blank_lines_and_native_background(
             committed = "".join(app._transcript_chunks[before_count:])
             assert "\x1b[" in committed
             for needle in (
-                "❯ inspect a.py", "▾ thinking", "✓ Read a.py · 10 B", "def hi():", "files: a.py",
+                "❯ inspect a.py", "▾ thinking", "✓ Read a.py · 10 B", "def hi():", "  │ M  a.py",
             ):
                 assert needle in transcript(app)
 
