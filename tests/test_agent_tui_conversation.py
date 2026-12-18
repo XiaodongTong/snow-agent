@@ -282,7 +282,11 @@ def test_ctrl_o_reopens_the_tool_rows_already_on_the_page(tmp_path: Path) -> Non
         "  │   │  a.md",
         "  │   ╰─ 1 file",
     ]
-    closed = ["\n❯ find the notes", "\n▸ 1 step · 1 search  (ctrl+o)", "\nDone."]
+    closed = [
+        "\n❯ find the notes",
+        "\n▾ ● Finished · 1 step  (ctrl+o)\n  │ ✓ Glob *.md · 1 file",
+        "\nDone.",
+    ]
     opened = ["\n❯ find the notes", "\n" + "\n".join(tool_opened), "\nDone."]
 
     async def scenario() -> None:
@@ -1424,7 +1428,10 @@ def test_live_page_preserves_colors_blank_lines_and_native_background(
             assert isinstance(content, Text)
             plain = content.plain
             # Blank lines and structure are intact while still on the live page
-            assert "\n❯ inspect a.py\n\n▸ 1 step · 1 read  (ctrl+o)\n" in plain
+            assert (
+                "\n❯ inspect a.py\n\n▾ ● Finished · 1 step  checking files  (ctrl+o)\n"
+                "  │ ✓ Read a.py · 10 B\n"
+            ) in plain
             assert (
                 "\nSummary\n\nUse foo():\n\n╭─ python\n│ def hi():\n│     return 1\n╰─\n"
                 in plain
@@ -1478,8 +1485,7 @@ def _running_frame(app: Any, label: str) -> str | None:
 
 def test_live_page_running_tool_converges_and_ctrl_o_toggles_diff_and_bash(tmp_path: Path) -> None:
     """A running tool appears immediately inside the live activity group, converges in
-    place without duplicates on finish, surfaces edits and command status in the
-    collapsed highlight line, and ctrl+o toggles full Bash output and Edit diffs live."""
+    place on finish and keeps both tool rows. ctrl+o toggles Bash output and Edit diffs."""
     first, second = make_entries(tmp_path)
     gate = asyncio.Event()
 
@@ -1529,13 +1535,16 @@ def test_live_page_running_tool_converges_and_ctrl_o_toggles_diff_and_bash(tmp_p
             await wait_until(lambda: not app.turn_running, pilot)
             await pilot.pause()
 
-            # Converged in place: zero duplicate running rows; collapsed summary + highlight anchor
+            # Converged in place: keep both results in call order without repeating them.
             compact = page_blocks(app)
             assert "Bash pytest -q …" not in str(app._turn_tail.content)
             assert app._turn_tail._timer is None
             group_block = compact[1]
-            assert "▸ 2 steps · 1 edit · 1 bash · 1.2s" in group_block
-            assert "  ╰─ pytest -q (exit 0) · app.py (+2 -1)" in group_block
+            assert "Finished · 2 steps · 1.2s" in group_block
+            assert group_block.splitlines()[2:] == [
+                "  │ ✓ Bash pytest -q · exit 0 · 1.2s",
+                "  │ ✓ Edit app.py · +2 -1",
+            ]
 
             # ctrl+o expands both Bash stdout and Edit line-numbered diff live
             await pilot.press("ctrl+o")
@@ -1555,7 +1564,7 @@ def test_live_page_running_tool_converges_and_ctrl_o_toggles_diff_and_bash(tmp_p
             collapsed_text = "\n".join(page_blocks(app))
             assert "3 passed" not in collapsed_text
             assert "1 - x = 1" not in collapsed_text
-            assert "app.py (+2 -1)" in collapsed_text
+            assert page_blocks(app)[1] == group_block
 
     asyncio.run(scenario())
 
@@ -1588,7 +1597,7 @@ def test_live_page_cancelled_tool_converges_without_duplicate(tmp_path: Path) ->
             blocks = page_blocks(app)
             assert "Bash sleep 30 …" not in str(app._turn_tail.content)
             assert app._turn_tail._timer is None
-            assert any("sleep 30 (cancelled)" in block for block in blocks)
+            assert any("⊘ Bash sleep 30 · cancelled" in block for block in blocks)
             await pilot.press("ctrl+o")
             await pilot.pause()
             assert any("⊘ Bash sleep 30 · cancelled" in block for block in page_blocks(app))

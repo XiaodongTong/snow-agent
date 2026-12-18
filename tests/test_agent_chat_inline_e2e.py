@@ -961,7 +961,7 @@ def test_tmux_resume_occupied_screen_to_short_target_without_resize(tmp_path: Pa
         assert visible.index("❯ Short target B") < visible.index("Short reply B")
         for old_needle in (
             _TURN_MESSAGE,
-            "answer.md (created +1)",
+            "✓ Write answer.md · created +1",
             "Here is the summary.",
             "Extra turn 3 in A",
             "echo: Extra turn 3 in A (done)",
@@ -970,7 +970,7 @@ def test_tmux_resume_occupied_screen_to_short_target_without_resize(tmp_path: Pa
         full = _tmux_capture(history=1000)
         for preserved in (
             f"❯ {_TURN_MESSAGE}",
-            "answer.md (created +1)",
+            "✓ Write answer.md · created +1",
             "Here is the summary.",
             "echo: Extra turn 3 in A (done)",
         ):
@@ -1365,10 +1365,11 @@ def test_tmux_ctrl_o_keeps_running_bash_in_order_across_overflow(tmp_path: Path)
         check_order(pane, "│  SECOND", "review the results", "Both checks finished.")
         assert "running…" not in pane and "Running ·" not in pane
         _tmux_key("C-o", pause=0)
-        compact = _tmux_wait_pane("▸ 2 steps · 2 bash", history=500)
+        compact = _tmux_wait_pane("Finished · 2 steps", history=500)
         assert "first trace" not in compact and "stdout:" not in compact
         assert compact.count("Both checks finished.") == 1
-        assert compact.index("printf FIRST") < compact.index("while [")
+        assert compact.index("✓ Bash printf FIRST") < compact.index("✓ Bash while [")
+        assert "review the results" in compact
         _tmux_submit("/exit")
     finally:
         (workspace / "go").touch()
@@ -1439,7 +1440,7 @@ def test_inline_ctrl_o_expands_after_long_answer_and_in_resumed_session(tmp_path
         settled = len(_plain(cli))
         raw_mark = len(cli.raw_output())
         _press(cli, _CTRL_O)
-        _wait_plain_after(cli, "▸ 1 step · 1 edit", settled)
+        _wait_plain_after(cli, "Finished · 1 step", settled)
         _wait_plain_after(cli, _IDLE_FRAME_RE, settled)
         later = _plain(cli)[settled:]
         assert "▾ thinking" not in later and "1 + created by the inline e2e turn" not in later
@@ -1473,7 +1474,7 @@ def test_inline_ctrl_o_expands_after_long_answer_and_in_resumed_session(tmp_path
         settled = len(_plain(resumed))
         raw_mark = len(resumed.raw_output())
         _press(resumed, _CTRL_O)
-        _wait_plain_after(resumed, "▸ 1 step · 1 edit", settled)
+        _wait_plain_after(resumed, "Finished · 1 step", settled)
         _wait_plain_after(resumed, _IDLE_FRAME_RE, settled)
         later = _plain(resumed)[settled:]
         assert "▾ thinking" not in later and "1 + created by the inline e2e turn" not in later
@@ -2028,7 +2029,7 @@ def test_inline_resume_clears_occupied_screen_for_short_target(
         visible_text = "\n".join(visible)
         for old_needle in (
             _TURN_MESSAGE,
-            "answer.md (created +1)",
+            "✓ Write answer.md · created +1",
             "Here is the summary.",
             "Extra turn 3 in A",
             "echo: Extra turn 3 in A (done)",
@@ -2038,7 +2039,7 @@ def test_inline_resume_clears_occupied_screen_for_short_target(
         full = vt.full_text()
         for preserved in (
             f"❯ {_TURN_MESSAGE}",
-            "answer.md (created +1)",
+            "✓ Write answer.md · created +1",
             "Here is the summary.",
             "echo: Extra turn 3 in A (done)",
         ):
@@ -2425,8 +2426,9 @@ def _assert_turn_once(buffer: str, *, where: str) -> None:
     """Each line of the scripted turn is stored once. Nothing already shown is lost."""
     expected = {
         "❯ " + _TURN_MESSAGE: 1,
-        "▸ 1 step · 1 edit": 1,
-        "answer.md (created +1)": 1,
+        "Finished · 1 step": 1,
+        "thinking line two.": 1,
+        "✓ Write answer.md · created +1": 1,
         "Here is the summary.": 1,
         "Key points": 1,
         "files: answer.md": 1,
