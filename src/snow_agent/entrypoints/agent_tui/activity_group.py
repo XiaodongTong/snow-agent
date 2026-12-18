@@ -10,10 +10,10 @@ shares a single top-level :class:`ActivityGroup` block on the live page:
   (spinner, step count, elapsed time, and latest thinking preview) over a
   bounded sliding window of recent tool rows.
 - When the run settles (answer text, steer, Plan card, or turn end), it
-  collapses into one summary line plus an optional highlight line surfacing
-  file edits, command outcomes, or interrupted/backgrounded work.
+  keeps the same window and preview, with a static status and elapsed time.
+  Only calls outside the window need highlights in the earlier-call summary.
 - Pressing ``ctrl+o`` toggles the whole group in place between its compact
-  summary and the full chronological timeline of thinking traces and tool
+  window and the full chronological timeline of thinking traces and tool
   details.
 
 Pure Rich presentation with no Textual dependency and no background fills.
@@ -59,10 +59,10 @@ from .tool_render import (
 _SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 _SPINNER_TICK_SECONDS = 0.12
 
-#: Maximum tool rows shown simultaneously in the live collapsed window.
-_LIVE_VISIBLE_TOOLS = 3
+#: Maximum calls shown simultaneously in the compact window.
+_VISIBLE_TOOLS = 3
 
-#: Maximum cells for a compact Bash command label in the highlight anchor row.
+#: Maximum cells for a Bash label in the earlier-call summary.
 _BASH_HIGHLIGHT_CELLS = 24
 
 #: Maximum body lines kept per expanded thinking segment inside a group.
@@ -97,7 +97,6 @@ _TOOL_CATEGORIES: dict[str, str] = {
 }
 
 _RAIL = "  │ "
-_ANCHOR = "  ╰─ "
 _CTRL_O_HINT = "  (ctrl+o)"
 
 
@@ -184,7 +183,7 @@ class ToolActivityItem:
 
 @dataclass
 class _HighlightEntry:
-    """One compact highlight item for the settled collapsed ``╰─`` row."""
+    """One result from an earlier call outside the compact window."""
 
     priority: int  # 0 = warning/interrupted/backgrounded, 1 = edit/failure, 2 = normal bash
     spans: list[tuple[str, str]]
@@ -530,10 +529,7 @@ class ActivityGroup:
         if self.expanded:
             body_width = max(1, width - 1) if for_page else width
             return [header, *self._render_expanded_body(body_width, frame)]
-        if not self.settled:
-            return [header, *self._render_live_window(width, frame)]
-        anchor = self._render_highlight_anchor(width)
-        return [header, anchor] if anchor is not None else [header]
+        return [header, *self._render_tool_window(width, frame)]
 
     def _render_header(
         self,
@@ -549,41 +545,31 @@ class ActivityGroup:
         icon_style = self._rail_style()
         detail_style = self._style("detail")
 
-        if not self.settled:
-            parts: list[tuple[str, Style | None]] = [
-                ("▾ ", icon_style),
-                (f"{frame or '●'} ", self._style("tool_running")),
-                ("Running", self._bold_tool_style()),
-                (f" · {steps_label}", detail_style),
-            ]
-            if dur_text:
-                parts.append((f" · {dur_text}", detail_style))
-            out = self._clip_styled(parts, limit)
-            if not self.expanded:
-                remaining = limit - out.cell_len - 2
-                if remaining >= 8:
-                    preview = self._latest_thinking_preview(remaining)
-                    if preview:
-                        out.append("  ")
-                        out.append(preview, style=self._style("thinking") or "")
-            return out
-
-        glyph = "▾ " if self.expanded else "▸ "
-        cats = _category_summary(tools)
-        parts = [
-            (glyph, icon_style),
-            (steps_label, self._bold_tool_style()),
-        ]
-        if cats:
-            parts.append((f" · {cats}", detail_style))
+        parts: list[tuple[str, Style | None]] = [("▾ ", icon_style)]
+        if self.settled and self.expanded:
+            parts.append((steps_label, self._bold_tool_style()))
+            parts.append((f" · {_category_summary(tools)}", detail_style))
+        else:
+            finished = self.settled and all(item.finished for item in tools)
+            marker_style = detail_style if finished else self._style("tool_running")
+            parts.append((f"{frame or '●'} ", marker_style))
+            parts.append(("Finished" if finished else "Running", self._bold_tool_style()))
+            parts.append((f" · {steps_label}", detail_style))
         if dur_text:
             parts.append((f" · {dur_text}", detail_style))
         out = self._clip_styled(parts, limit)
-        if for_page and not self.expanded and out.cell_len + cell_len(_CTRL_O_HINT) <= limit:
-            out.append(_CTRL_O_HINT, style=self._dim_detail_style() or "")
+        if not self.expanded:
+            remaining = limit - out.cell_len - 2
+            if remaining >= 8:
+                preview = self._latest_thinking_preview(remaining)
+                if preview:
+                    out.append("  ")
+                    out.append(preview, style=self._style("thinking") or "")
+            if self.settled and for_page and out.cell_len + cell_len(_CTRL_O_HINT) <= limit:
+                out.append(_CTRL_O_HINT, style=self._dim_detail_style() or "")
         return out
 
-    def _render_live_window(self, width: int, frame: str | None) -> list[Text]:
+    def _render_tool_window(self, width: int, frame: str | None) -> list[Text]:
         tools = self._tools()
         if not tools:
             return []
@@ -591,14 +577,14 @@ class ActivityGroup:
         inner_width = max(1, width - rail_width)
         rail_style = self._rail_style()
 
-        if len(tools) <= _LIVE_VISIBLE_TOOLS:
+        if len(tools) <= _VISIBLE_TOOLS:
             visible = tools
             hidden: list[ToolActivityItem] = []
         else:
             in_flight_indices = [i for i, t in enumerate(tools) if not t.finished]
-            chosen = set(in_flight_indices[-_LIVE_VISIBLE_TOOLS:])
+            chosen = set(in_flight_indices[-_VISIBLE_TOOLS:])
             for idx in range(len(tools) - 1, -1, -1):
-                if len(chosen) >= _LIVE_VISIBLE_TOOLS:
+                if len(chosen) >= _VISIBLE_TOOLS:
                     break
                 chosen.add(idx)
             visible = [tools[i] for i in sorted(chosen)]
@@ -611,6 +597,8 @@ class ActivityGroup:
             line = Text()
             line.append(_RAIL, style=rail_style or "")
             line.append(_reel_clip_cells(summary, inner_width), style=self._style("detail") or "")
+            if self.settled:
+                self._append_highlights(line, hidden, width)
             rows.append(line)
 
         for item in visible:
@@ -670,43 +658,37 @@ class ActivityGroup:
                         rows.append(prefixed)
         return rows
 
-    def _render_highlight_anchor(self, width: int) -> Text | None:
-        highlights = self._collect_highlights()
-        if not highlights:
-            return None
+    def _append_highlights(self, line: Text, hidden: list[ToolActivityItem], width: int) -> None:
+        """Use spare space on the earlier-call row without repeating visible results."""
+        sep = " · "
+        sep_cells = cell_len(sep)
+        avail = width - line.cell_len - sep_cells
+        if avail <= 0:
+            return
+        highlights = self._collect_highlights(hidden)
         # Keep warnings/interruptions prioritized when space is tight.
         ordered = sorted(
             enumerate(highlights),
             key=lambda pair: (0 if pair[1].priority == 0 else 1, pair[0]),
         )
-        avail = max(1, width - cell_len(_ANCHOR))
-        sep = " · "
-        sep_cells = cell_len(sep)
 
         chosen: list[tuple[int, _HighlightEntry]] = []
         used = 0
         for idx, (position, entry) in enumerate(ordered):
             remaining = len(ordered) - idx - 1
-            more_reserve = cell_len(f"{sep}+{remaining} more") if remaining > 0 else 0
+            more_reserve = cell_len(f"{sep}+{remaining} more") if chosen and remaining else 0
             entry_cells = cell_len(entry.plain)
             needed = (sep_cells if chosen else 0) + entry_cells
-            if chosen and used + needed + more_reserve > avail:
-                break
-            if not chosen and entry_cells > avail:
-                clipped = clip_cells(entry.plain, avail)
-                shortened = _HighlightEntry(entry.priority, [(clipped, entry.spans[0][1])])
-                chosen.append((position, shortened))
+            # A partial command label without its outcome adds no useful information.
+            if used + needed + more_reserve > avail:
                 break
             chosen.append((position, entry))
             used += needed
 
         omitted = len(ordered) - len(chosen)
-        line = Text()
-        line.append(_ANCHOR, style=self._rail_style() or "")
         # Priority decides which entries fit, never the order of visible calls.
-        for idx, (_, entry) in enumerate(sorted(chosen)):
-            if idx:
-                line.append(sep, style=self._style("detail") or "")
+        for _, entry in sorted(chosen):
+            line.append(sep, style=self._style("detail") or "")
             for piece, key in entry.spans:
                 line.append(piece, style=self._style(key) or "")
         if omitted > 0:
@@ -714,15 +696,13 @@ class ActivityGroup:
             if chosen and cell_len(line.plain) + sep_cells + cell_len(suffix) <= width:
                 line.append(sep, style=self._style("detail") or "")
                 line.append(suffix, style=self._style("detail") or "")
-        return line
 
-    def _collect_highlights(self) -> list[_HighlightEntry]:
-        tools = [item for item in self._tools() if item.finished]
+    def _collect_highlights(self, hidden: list[ToolActivityItem]) -> list[_HighlightEntry]:
+        tools = [item for item in hidden if item.finished]
         if not tools:
             return []
 
         # Aggregate successful Edit/Write changes by path in first-seen order.
-        file_order: list[str] = []
         file_stats: dict[str, dict[str, Any]] = {}
         file_paths_raw: list[str] = []
         for item in tools:
@@ -746,7 +726,6 @@ class ActivityGroup:
             removed = int(diff.get("removed", 0)) if diff else 0
             change = str((data or {}).get("change") or ("created" if item.name == "Write" else "modified"))
             if path not in file_stats:
-                file_order.append(path)
                 file_stats[path] = {"change": change, "added": added, "removed": removed}
             else:
                 file_stats[path]["added"] += added

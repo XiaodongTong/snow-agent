@@ -122,7 +122,7 @@ def test_ctrl_o_after_long_final_answer_redraws_inline_and_collapses_cleanly(
             # Long answer pushed ActivityGroup out of the live page into scrollback.
             assert not any(isinstance(block, ActivityGroup) for block in app._turn_tail._blocks)
             initial = _full_buffer_plain(app)
-            assert "▸ 3 steps · 1 read · 1 edit · 1 bash" in initial
+            assert "Finished · 3 steps" in initial
             assert "inspect auth module carefully" not in initial
 
             # 1st ctrl+o: stays inline (no modal!), keeps input focus, expands full history.
@@ -155,7 +155,9 @@ def test_ctrl_o_after_long_final_answer_redraws_inline_and_collapses_cleanly(
 
             collapsed = _full_buffer_plain(app)
             assert collapsed.count("❯ fix auth ttl") == 1
-            assert "▸ 3 steps · 1 read · 1 edit · 1 bash" in collapsed
+            assert "Finished · 3 steps" in collapsed
+            for marker in ("check token expiry", "✓ Read auth.py", "✓ Edit auth.py", "✓ Bash pytest -q"):
+                assert initial.count(marker) == collapsed.count(marker) == 1
             assert "inspect auth module carefully" not in collapsed
             assert "1 - ttl = 10" not in collapsed
             assert "5 passed" not in collapsed
@@ -202,7 +204,7 @@ def test_ctrl_o_large_group_on_page_expands_and_collapses_reversibly_inline(
             app._writer.visual_thinking = True
             await _submit(app, pilot, "run verbose tests")
 
-            assert any("▸ 1 step · 1 bash" in block for block in _page_blocks(app))
+            assert any("Finished · 1 step" in block for block in _page_blocks(app))
 
             # Expand: redraws into native buffer with full thinking and Bash output.
             await pilot.press("ctrl+o")
@@ -216,10 +218,10 @@ def test_ctrl_o_large_group_on_page_expands_and_collapses_reversibly_inline(
             await pilot.press("ctrl+o")
             await pilot.pause()
             collapsed = _full_buffer_plain(app)
-            assert "▸ 1 step · 1 bash" in collapsed
+            assert "Finished · 1 step" in collapsed
             assert "reasoning step 0" not in collapsed
             assert "test case 0 ok" not in collapsed
-            assert any("▸ 1 step · 1 bash" in block for block in _page_blocks(app))
+            assert any("Finished · 1 step" in block for block in _page_blocks(app))
 
     asyncio.run(scenario())
 
@@ -344,8 +346,11 @@ def test_ctrl_o_works_in_resumed_session_at_startup_and_via_slash_resume(
             await pilot.press("ctrl+o")
             await pilot.pause()
             collapsed = _full_buffer_plain(app)
-            assert "▸ 2 steps · 1 edit · 1 bash" in collapsed
-            assert "check app.py then patch it" not in collapsed
+            assert "Finished · 2 steps" in collapsed
+            assert "check app.py then patch it" in collapsed
+            assert "✓ Edit app.py · +1 -1" in collapsed
+            assert "✓ Bash pytest -q · exit 0" in collapsed
+            assert "2 passed" not in collapsed
             assert "1 - a = 1" not in collapsed
 
             # Follow-up turn appends to history; ctrl+o toggles both turns together.
@@ -359,17 +364,20 @@ def test_ctrl_o_works_in_resumed_session_at_startup_and_via_slash_resume(
             await pilot.press("ctrl+o")
             await pilot.pause()
             both_collapsed = _full_buffer_plain(app)
-            assert "check app.py then patch it" not in both_collapsed
-            assert "follow-up check" not in both_collapsed
+            assert "check app.py then patch it" in both_collapsed
+            assert "follow-up check" in both_collapsed
+            assert "▾ thinking" not in both_collapsed
 
-            # /new clears history so old session turns never reappear on ctrl+o.
+            # /new leaves prior output in scrollback, outside the scope of ctrl+o.
             app.query_one("#input", TextArea).text = "/new"
             await pilot.press("enter")
             await pilot.pause()
             assert not app._turn_tail.has_expandable_history()
+            after_new = _full_buffer_plain(app)
+            assert after_new.count("check app.py then patch it") == 1
             await pilot.press("ctrl+o")
             await pilot.pause()
-            assert "check app.py then patch it" not in _full_buffer_plain(app)
+            assert _full_buffer_plain(app) == after_new
 
             # /resume resets tool_detail and ctrl+o immediately expands the resumed session.
             app.query_one("#input", TextArea).text = f"/resume {sid}"
@@ -384,7 +392,9 @@ def test_ctrl_o_works_in_resumed_session_at_startup_and_via_slash_resume(
             assert "1 + a = 2" in resumed_expanded
             await pilot.press("ctrl+o")
             await pilot.pause()
-            assert "check app.py then patch it" not in _full_buffer_plain(app)
+            resumed_compact = _full_buffer_plain(app)
+            assert "check app.py then patch it" in resumed_compact
+            assert "1 + a = 2" not in resumed_compact
 
     try:
         asyncio.run(scenario())
@@ -431,7 +441,7 @@ def test_ctrl_o_survives_plan_card_flush_and_restore_full_after_resize(tmp_path:
             await pilot.press("ctrl+o")
             await pilot.pause()
             collapsed = _full_buffer_plain(app)
-            assert "▸ 1 step · 1 read" in collapsed
+            assert "Finished · 1 step" in collapsed
             assert "investigating before asking" not in collapsed
 
     asyncio.run(scenario())
@@ -542,8 +552,9 @@ def test_ctrl_o_keeps_streaming_thought_and_live_calls_together(tmp_path: Path) 
                 assert expanded.count("▾ thinking") == 2
                 await pilot.press("ctrl+o")
                 collapsed = _full_buffer_plain(app)
-                assert collapsed.count("▸ 2 steps · 2 read") == 1
-                assert "step 00" not in collapsed and "finished reading" not in collapsed
+                assert collapsed.count("Finished · 2 steps") == 1
+                assert "step 00" not in collapsed and "finished reading" in collapsed
+                assert collapsed.count("✓ Read first.txt") == collapsed.count("✓ Read second.txt") == 1
                 await pilot.press("ctrl+o")
 
     asyncio.run(scenario())

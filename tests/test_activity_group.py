@@ -1,4 +1,4 @@
-"""Unit and integrated tests for the Option 4 ActivityGroup presentation."""
+"""Unit and integrated tests for the ActivityGroup presentation."""
 
 from __future__ import annotations
 
@@ -46,8 +46,8 @@ def _page_blocks(app: Any) -> list[str]:
     return ["\n".join(block.lines(width)) for block in tail._blocks]
 
 
-def test_activity_group_live_window_caps_rows_and_settles_to_summary() -> None:
-    """Running tools stay inside a bounded 3-row sliding window and fold on settle."""
+def test_activity_group_keeps_recent_tool_window_on_settle() -> None:
+    """The compact group keeps its preview and recent calls when the answer starts."""
     clock = _FakeClock()
     group = ActivityGroup(palette=default_transcript_palette(), clock=clock)
 
@@ -81,7 +81,7 @@ def test_activity_group_live_window_caps_rows_and_settles_to_summary() -> None:
     assert len(live_lines) == 5
     assert group.needs_clock() is True
 
-    # Finishing the last tool stops the spinner clock; settling folds pure read/search to 1 line.
+    # The last result replaces the spinner before the group settles.
     clock.now += 0.3
     group.finish_tool(
         "c4",
@@ -90,15 +90,51 @@ def test_activity_group_live_window_caps_rows_and_settles_to_summary() -> None:
         {"name": "Read", "ok": True, "envelope": {"ok": True, "data": {}}},
     )
     assert group.needs_clock() is False
+    completed = group.lines(90)
+    assert completed[-1] == "  │ ✓ Read file4.py · ok"
     group.settle()
+    clock.now += 5
     settled_lines = group.lines(90)
-    assert settled_lines == ["▸ 5 steps · 2 search · 3 read · 1.3s  (ctrl+o)"]
+    assert settled_lines[0] == "▾ ● Finished · 5 steps · 1.3s  inspecting render modules  (ctrl+o)"
+    assert settled_lines[1:] == completed[1:]
+    assert len(settled_lines) == len(live_lines)
+    assert not group.tick()
 
     # Committed scrollback omits the interactive (ctrl+o) hint.
     committed = group.commit(90)
     plain_committed = _SGR_RE.sub("", committed)
     assert "(ctrl+o)" not in plain_committed
-    assert "5 steps · 2 search · 3 read · 1.3s" in plain_committed
+    assert plain_committed.splitlines() == [
+        settled_lines[0].removesuffix("  (ctrl+o)"), *completed[1:]
+    ]
+    group.set_expanded(True, 90)
+    assert "  │ ✓ Glob file0.py · ok" in group.lines(90)
+    group.set_expanded(False, 90)
+    assert group.lines(90) == settled_lines
+
+
+def test_settle_preserves_wrapped_read_and_bash_rows() -> None:
+    group = ActivityGroup(clock=_FakeClock())
+    group.ensure_open_thinking().reel.push("检查远程调用流程")
+    calls = [
+        ("Grep", "host pair · 2 matches"),
+        ("Read", "config.py · 100 lines"),
+        ("Bash", "pwd · exit 0"),
+        ("Read", "src/snow_agent/core/pairing.py · 582 lines"),
+        ("Read", "src/snow_agent/core/task_transport.py · 338 lines"),
+        ("Bash", "grep -n 'host pair' docs/cli-usage.md · exit 0"),
+    ]
+    for i, (name, target) in enumerate(calls):
+        result = f"✓ {name} {target}"
+        group.finish_tool(str(i), result, result, {"name": name})
+
+    before = group.lines(44)
+    assert len(before) > 5
+    assert "检查远程调用流程" in before[0]
+    assert before[1] == "  │ … 3 earlier (1 search · 1 read · 1 bash)"
+    group.settle()
+    assert group.lines(44) == [before[0].replace("Running", "Finished"), *before[1:]]
+    assert group.commit(44).splitlines() == group.lines(44)
 
 
 def test_running_rows_animate_together_and_preserve_styled_text() -> None:
@@ -124,9 +160,9 @@ def test_running_rows_animate_together_and_preserve_styled_text() -> None:
     assert group.lines(80)[1:] == ["  │ ⠹ Read ◌.py …", "  │   ╰─ running…", "  │ ✓ Glob ok"]
 
 
-def test_activity_group_highlight_anchor_aggregates_edits_and_surfaces_warnings() -> None:
+def test_activity_group_earlier_calls_aggregate_edits_and_surface_warnings() -> None:
     """Multiple edits to one file merge diff counts; colliding basenames disambiguate;
-    interrupted or backgrounded Bash calls stay visible on the highlight anchor."""
+    interrupted Bash calls take priority among earlier calls."""
     clock = _FakeClock()
     group = ActivityGroup(palette=None, clock=clock)
 
@@ -162,20 +198,28 @@ def test_activity_group_highlight_anchor_aggregates_edits_and_surfaces_warnings(
             "envelope": {"ok": True, "data": {"timed_out": True, "exit_code": -15}},
         },
     )
+    for i in range(3):
+        label = f"✓ Bash check-{i} · exit 0"
+        group.finish_tool(f"check-{i}", label, label, {
+            "name": "Bash", "arguments": {"command": f"check-{i}"},
+            "envelope": {"ok": True, "data": {"exit_code": 0}},
+        })
+    before = group.lines(110)
     group.settle()
 
     lines = group.lines(110)
-    assert len(lines) == 2
-    assert lines[0] == "▸ 4 steps · 3 edit · 1 bash  (ctrl+o)"
-    # Visible entries keep call order. Same-path edits are summed (+4 -2);
-    # colliding basenames keep their distinguishing parent directory.
-    assert lines[1] == "  ╰─ a/render.py (+4 -2) · b/render.py (+1 -1) · sleep 60 (timed out)"
+    assert len(lines) == len(before) == 5
+    assert lines[0] == "▾ ● Finished · 7 steps  (ctrl+o)"
+    assert lines[1] == (
+        "  │ … 4 earlier (3 edit · 1 bash) · a/render.py (+4 -2) · b/render.py (+1 -1)"
+        " · sleep 60 (timed out)"
+    )
+    assert lines[2:] == before[2:] == [f"  │ ✓ Bash check-{i} · exit 0" for i in range(3)]
 
-    # Narrow width truncates gracefully with +N more while keeping priority warning visible.
-    narrow = group.lines(44)
-    assert len(narrow) == 2
-    assert narrow[1].startswith("  ╰─ sleep 60 (timed out)")
-    assert "+2 more" in narrow[1] or "+1 more" in narrow[1]
+    narrow = group.lines(68)
+    assert narrow[1].endswith(" · sleep 60 (timed out) · +2 more")
+    assert narrow[2:] == before[2:]
+    assert all(row.cell_len <= 44 for row in group.rich_lines(44))
 
 
 def test_activity_group_expanded_mode_and_omit_leading_lines() -> None:
@@ -217,7 +261,7 @@ def test_activity_group_expanded_mode_and_omit_leading_lines() -> None:
 
 
 def test_integrated_multi_step_turn_groups_interleaved_thinking_and_tools(tmp_path: Path) -> None:
-    """Interleaved thinking and tool calls collapse into one group, break cleanly on
+    """Interleaved thinking and tool calls share one group, break cleanly on
     interim narration or steer, and survive TransportRetry without losing prior tools."""
     first, second = make_entries(tmp_path)
     session = FakeTuiSession(
@@ -275,11 +319,12 @@ def test_integrated_multi_step_turn_groups_interleaved_thinking_and_tools(tmp_pa
             # Pre-steer thinking + Glob + Edit are grouped into one block;
             # Steer starts a second group for Bash.
             assert blocks[0] == "\n❯ fix app.py"
-            assert "▸ 2 steps · 1 search · 1 edit" in blocks[1]
-            assert "  ╰─ app.py (+1 -1)" in blocks[1]
+            assert "Finished · 2 steps" in blocks[1]
+            assert "now edit and test" in blocks[1]
+            assert "  │ ✓ Glob *.py · 1 file\n  │ ✓ Edit app.py · +1 -1" in blocks[1]
             assert "also run tests" in blocks[2]
-            assert "▸ 1 step · 1 bash · 400ms" in blocks[3]
-            assert "  ╰─ pytest (exit 0)" in blocks[3]
+            assert "Finished · 1 step · 400ms" in blocks[3]
+            assert "  │ ✓ Bash pytest · exit 0 · 400ms" in blocks[3]
             assert "All fixed and tested." in blocks[4]
 
             # ctrl+o opens both groups; dropped retry thinking is absent.
