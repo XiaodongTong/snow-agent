@@ -6,6 +6,7 @@ import ast
 import json
 import subprocess
 import sys
+from functools import partial
 from importlib.util import resolve_name
 from pathlib import Path
 from typing import Any
@@ -267,6 +268,96 @@ def test_entrypoints_delegate_session_lifecycle_to_runtime() -> None:
                                 f"entrypoint imports runtime internal:"
                                 f" {name}:{node.lineno} -> {alias.name}"
                             )
+    assert not violations, "\n".join(violations)
+
+
+RUNTIME_PACKAGE = f"{CORE}.agent_runtime"
+# Names that production code binds an ``AgentRuntime`` to; tests use ``rt`` too.
+RUNTIME_RECEIVERS = {"runtime", "rt", "_runtime", "agent_runtime"}
+
+
+def _is_private(name: str) -> bool:
+    return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
+
+
+def _receiver_base(node: ast.Attribute) -> str:
+    """Rightmost name of the attribute chain, e.g. ``self.runtime._x`` -> ``runtime``."""
+    if isinstance(node.value, ast.Name):
+        return node.value.id
+    if isinstance(node.value, ast.Attribute):
+        return node.value.attr
+    return ""
+
+
+def _where(module: str, node: ast.AST) -> str:
+    return f"{module}:{node.lineno}"
+
+
+def test_runtime_package_encapsulates_privates() -> None:
+    """In ``core/agent_runtime`` a ``_private`` attribute is only touched on ``self``/``cls``."""
+    violations = []
+    for path in sorted((SOURCE / "core" / "agent_runtime").rglob("*.py")):
+        tree = ast.parse(path.read_bytes(), filename=str(path))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and _is_private(node.attr)
+                and not (isinstance(node.value, ast.Name) and node.value.id in {"self", "cls"})
+            ):
+                violations.append(
+                    f"private access off self: {_module_name(SOURCE, path)}:{node.lineno}"
+                    f" .{node.attr}"
+                )
+    assert not violations, "\n".join(violations)
+
+
+def test_runtime_is_used_through_its_public_surface() -> None:
+    """Outside its package the runtime is reached only via the names ``agent_runtime`` exports."""
+    from snow_agent.core import agent_runtime
+
+    public = set(agent_runtime.__all__)
+    violations = []
+    for folder in ("entrypoints", "cli", "core"):
+        for path in sorted((SOURCE / folder).rglob("*.py")):
+            name = _module_name(SOURCE, path)
+            if _in_domain(name, RUNTIME_PACKAGE):
+                continue
+            package = name if path.name == "__init__.py" else name.rpartition(".")[0]
+            tree = ast.parse(path.read_bytes(), filename=str(path))
+            uses_runtime = False
+            private_access = []
+            at = partial(_where, name)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    uses_runtime |= any(
+                        _in_domain(target, RUNTIME_PACKAGE) for target in _targets(node, package)
+                    )
+                if isinstance(node, ast.ImportFrom):
+                    module = _targets(node, package)[0]
+                    if _in_domain(module, RUNTIME_PACKAGE) and module != RUNTIME_PACKAGE:
+                        violations.append(f"runtime submodule imported: {at(node)} -> {module}")
+                    elif module == RUNTIME_PACKAGE:
+                        for alias in node.names:
+                            if alias.name not in public:
+                                violations.append(
+                                    f"runtime internal imported: {at(node)} -> {alias.name}"
+                                )
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        in_package = _in_domain(alias.name, RUNTIME_PACKAGE)
+                        if in_package and alias.name != RUNTIME_PACKAGE:
+                            violations.append(
+                                f"runtime submodule imported: {at(node)} -> {alias.name}"
+                            )
+                if (
+                    isinstance(node, ast.Attribute)
+                    and _is_private(node.attr)
+                    and _receiver_base(node) in RUNTIME_RECEIVERS
+                ):
+                    private_access.append(node.lineno)
+            if uses_runtime:
+                for lineno in private_access:
+                    violations.append(f"runtime private access: {name}:{lineno}")
     assert not violations, "\n".join(violations)
 
 

@@ -146,10 +146,6 @@ class ChatSession:
         self._thinking_override = value
 
     @property
-    def session(self) -> Any:
-        return self.runtime._session
-
-    @property
     def session_id(self) -> str | None:
         return self.runtime.session_id
 
@@ -214,10 +210,6 @@ class ChatSession:
         return self.runtime.snapshot().pending_queues
 
     @property
-    def has_pending_inbox(self) -> bool:
-        return bool(self.runtime.snapshot().pending_items)
-
-    @property
     def inbox_paused(self) -> bool:
         return self.runtime.snapshot().inbox_paused
 
@@ -280,11 +272,6 @@ class ChatSession:
         return self.runtime.snapshot().goal_active_elapsed
 
     @property
-    def goal_pending_steering(self) -> tuple[str, ...]:
-        snap = self.goal_snapshot
-        return snap.pending_steering if snap is not None else ()
-
-    @property
     def goal_check_progress(self) -> tuple[int, int] | None:
         return self.runtime.snapshot().goal_check_progress
 
@@ -329,9 +316,6 @@ class ChatSession:
 
     def resume(self) -> None:
         self.runtime.resume_inbox()
-
-    def recall_pending(self) -> InboxItem | None:
-        return self.runtime.recall()
 
     def recall_queued(self) -> str | None:
         return self.runtime.recall_text()
@@ -465,9 +449,7 @@ class ChatSession:
     def request_exit(self, *, immediate: bool = False) -> None:
         self._exit_pending = True
         if self.turn_running:
-            if self.pending_request is not None and self.runtime._persistence is not None:
-                self.runtime._persistence.preserve_pending_on_cancel = True
-            self.runtime.stop()
+            self.runtime.stop_for_exit()
         if immediate or not self.turn_running:
             self.runtime.stop_all_background_commands(by_user=False)
             self._exit_chat()

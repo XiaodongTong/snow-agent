@@ -247,7 +247,7 @@ class AgentTuiApp(App[None]):
             self._total_turns = int(info.total_turns)
             self._startup_notes = tuple(info.notes)
             self._default_model_id = runtime.default_model_id
-            has_persistence = runtime._persistence is not None
+            has_persistence = runtime.persistent
         else:
             self._entries = tuple(entries)
             resolved_root = getattr(tools, "root", None)
@@ -391,11 +391,6 @@ class AgentTuiApp(App[None]):
     def current_thinking(self) -> Any:
         """The thinking intensity applied to the active session."""
         return self._chat.thinking
-
-    @property
-    def session(self) -> Any:
-        """The active conversation session."""
-        return self._chat.session
 
     @property
     def workspace_path(self) -> Path:

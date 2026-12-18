@@ -65,8 +65,11 @@ def make_app(tmp_path: Path, sessions: dict[str, FakeTuiSession], **collaborator
     first, _second = make_entries(tmp_path)
 
     def factory(entry: Any, tools: Any, thinking: Any = None) -> FakeTuiSession:
-        return sessions.setdefault(entry.id, FakeTuiSession(entry, []))
+        session = sessions.setdefault(entry.id, FakeTuiSession(entry, []))
+        created.append(session)
+        return session
 
+    created: list[FakeTuiSession] = []
     app = tui.AgentTuiApp(
         entries=(first,),
         entry=first,
@@ -76,6 +79,7 @@ def make_app(tmp_path: Path, sessions: dict[str, FakeTuiSession], **collaborator
         config_path=tmp_path / "models.yaml",
         **collaborators,
     )
+    app.created_sessions = created
     return app, tools
 
 
@@ -296,7 +300,7 @@ def test_search_refused_while_a_turn_is_running_keeps_the_draft(tmp_path: Path) 
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
-            session = app.session
+            session = app.created_sessions[0]
             session.turns = [[WaitCancel(), TurnCancelled(files=())]]
             app._input.text = "hello"
             await pilot.press("enter")

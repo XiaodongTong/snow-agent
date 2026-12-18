@@ -50,6 +50,8 @@ from snow_agent.core.agent_runtime import (
     TurnCommitted,
     TurnEventObserved,
     TurnPersistenceFailed,
+)
+from snow_agent.core.agent_runtime.session.assembly import (
     build_reviewer_session,
     build_root_tools,
 )
@@ -688,7 +690,7 @@ def test_teardown_arrival_order_queue_a_bg_b_queue_c_with_barrier(
                     # Right at commit/teardown boundary: enqueue A, Bg B, C in order.
                     injected = True
                     rt.submit("Queue A", delivery="queue")
-                    mgr = rt._background_manager()
+                    mgr = rt._state.binding.background_manager()
                     assert mgr is not None
                     notif = BackgroundNotification(
                         command_id="bg-sync",
@@ -701,7 +703,7 @@ def test_teardown_arrival_order_queue_a_bg_b_queue_c_with_barrier(
                         truncated=False,
                         note=None,
                         duration_ms=10,
-                        seq=rt._inbox.allocate_seq(),
+                        seq=rt._state.inputs.inbox.allocate_seq(),
                     )
                     with mgr._lock:
                         mgr._pending_deliveries.append(notif)
@@ -734,7 +736,7 @@ def test_teardown_arrival_order_queue_a_bg_b_queue_c_with_barrier(
 
             # Part 2: Bg X (earlier seq) followed by Queue Y (later seq) -> Bg X starts first!
             adapter._steps.extend([_reply("rX"), _reply("rY")])
-            mgr = rt._background_manager()
+            mgr = rt._state.binding.background_manager()
             assert mgr is not None
             notif_x = BackgroundNotification(
                 command_id="bg-first",
@@ -747,11 +749,11 @@ def test_teardown_arrival_order_queue_a_bg_b_queue_c_with_barrier(
                 truncated=False,
                 note=None,
                 duration_ms=5,
-                seq=rt._inbox.allocate_seq(),
+                seq=rt._state.inputs.inbox.allocate_seq(),
             )
             # Enqueue Bg X before Queue Y while temporarily paused, then resume at idle boundary.
-            rt._notifications_paused = True
-            rt._inbox_paused = True
+            rt._state.inputs.notifications_paused = True
+            rt._state.inputs.inbox_paused = True
             with mgr._lock:
                 mgr._pending_deliveries.append(notif_x)
             rt.submit("Queue Y", delivery="queue", resume_if_paused=False)
@@ -879,7 +881,7 @@ def test_background_delivery_oneshot_waits_and_goal_waits_before_check(
                 store=store3,
             )
         )
-        mgr = rt._background_manager()
+        mgr = rt._state.binding.background_manager()
         assert mgr is not None
         mgr.start_subagent("sub-1")
 
@@ -934,7 +936,7 @@ def test_background_rollback_before_and_after_claim(
             )
         )
         try:
-            mgr = rt._background_manager()
+            mgr = rt._state.binding.background_manager()
             assert mgr is not None
             notif = BackgroundNotification(
                 command_id="bg-rb",
@@ -947,7 +949,7 @@ def test_background_rollback_before_and_after_claim(
                 truncated=False,
                 note=None,
                 duration_ms=5,
-                seq=rt._inbox.allocate_seq(),
+                seq=rt._state.inputs.inbox.allocate_seq(),
             )
             # Case A: pre-claim failure (missing API key) requeues and pauses notifications.
             entry.api_key_path.unlink()
@@ -1152,7 +1154,7 @@ def test_plan_interaction_approve_feedback_stale_id_and_close_unblocks(
         with pytest.raises(SnowError) as exc:
             rt_oneshot.set_mode(PLAN)
         assert exc.value.code == "invalid_arguments"
-        names = {s["name"] for s in rt_oneshot._tools.schemas()}
+        names = {s["name"] for s in rt_oneshot._state.binding.tools.schemas()}
         assert not (names & {QUESTION_TOOL, PLAN_TOOL})
     finally:
         rt_oneshot.close_sync()
@@ -1490,7 +1492,7 @@ def test_persist_failure_separates_execution_from_save_without_rerunning_tools(
         def _boom(*_a: Any, **_kw: Any) -> Any:
             raise SnowError("session_persist_failed", "disk full")
 
-        rt._persistence.commit_finished_turn = _boom
+        rt._state.binding.persistence.commit_finished_turn = _boom
         try:
             rt.submit("create side_effect.txt")
             outcome = await rt.wait_for_completion()
@@ -1562,7 +1564,7 @@ def test_locked_resume_target_stale_notifications_and_idempotent_close(
             await _wait_idle(rt, lambda: not rt.turn_running)
             sid_a = rt.session_id
             assert sid_a is not None
-            old_gen = rt._generation
+            old_gen = rt._state.activity.generation
 
             # Attempt to resume locked session B -> fails with session_in_use; A remains usable!
             with pytest.raises(SnowError) as exc:
@@ -1582,7 +1584,7 @@ def test_locked_resume_target_stale_notifications_and_idempotent_close(
                 stdout="stale", stderr="", timed_out=False, truncated=False,
                 note=None, duration_ms=1, seq=1,
             )
-            rt._handle_bg_event(old_gen, "completed", stale_notif)
+            rt._turn_loop.handle_background_event(old_gen, "completed", stale_notif)
             assert rt.turn_running is False
             assert rt.save_turn_transcript(sid_a, 1, "stale view", generation=old_gen) is False
 
@@ -1602,6 +1604,46 @@ def test_locked_resume_target_stale_notifications_and_idempotent_close(
             check_lock.release()
         finally:
             lock_b.release()
+            await rt.close()
+
+    asyncio.run(_run())
+
+
+def test_session_switch_clears_inbox_and_notification_pauses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Switching to a new or saved session clears both delivery pause flags."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    cfg_path, _ = _write_models_yaml(tmp_path)
+    store = SessionStore(tmp_path / "store")
+    adapter = _ScriptedAdapter([_reply("reply A1")])
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda *_a, **_kw: adapter)
+
+    async def _run() -> None:
+        rt = AgentRuntime.open(
+            RuntimeSpec(
+                capabilities=INTERACTIVE_CAPABILITIES,
+                config_path=cfg_path,
+                cwd=ws,
+                store=store,
+            )
+        )
+        try:
+            rt.submit("hello A1")
+            await _wait_idle(rt, lambda: not rt.turn_running)
+            sid_a = rt.session_id
+            assert sid_a is not None
+
+            switches = (rt.switch_to_new, lambda: rt.switch_to_resumed(sid_a))
+            for switch in switches:
+                rt._state.inputs.inbox_paused = True
+                rt._state.inputs.notifications_paused = True
+                await switch()
+                snap = rt.snapshot()
+                assert snap.inbox_paused is False
+                assert snap.notifications_paused is False
+        finally:
             await rt.close()
 
     asyncio.run(_run())

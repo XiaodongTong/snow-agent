@@ -1032,8 +1032,10 @@ def _make_connect_app(
     def factory(entry: Any, tools: Any, thinking: Any = None) -> FakeTuiSession:
         if entry.id not in store:
             store[entry.id] = FakeTuiSession(entry, [])
+        created.append(store[entry.id])
         return store[entry.id]
 
+    created: list[FakeTuiSession] = []
     tools = WorkspaceTools(ws)
     app = tui.AgentTuiApp(
         entries=config.entries,
@@ -1046,6 +1048,7 @@ def _make_connect_app(
         model_lister=lister,
         provider_saver=saver if saver is not None else _default_provider_saver,
     )
+    app.created_sessions = created
     return app, tools
 
 
@@ -1084,7 +1087,7 @@ def test_connect_wizard_switches_session_to_chosen_model_and_intensity(
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
-            seeded_session = app.session
+            seeded_session = app.created_sessions[0]
             # seeded config carries no inline key: the file tools can read it
             assert tools.execute("Read", {"file_path": "models.yaml"})["ok"] is True
 
@@ -1122,7 +1125,7 @@ def test_connect_wizard_switches_session_to_chosen_model_and_intensity(
             # the wizard's choice applied to the running session and stuck
             assert app.current_entry.id == "zhipu/glm-4.6"
             assert app.current_thinking is None
-            assert app.session is seeded_session  # same session, history intact
+            assert app.created_sessions == [seeded_session]  # same session, history intact
             assert load_models_config(config_path).default_id == "zhipu/glm-4.6"
 
             # the picker lists both providers under non-selectable titles and
@@ -1154,7 +1157,7 @@ def test_connect_wizard_switches_session_to_chosen_model_and_intensity(
             await wait_until(
                 lambda: app.current_thinking and app.current_thinking.effort == "high", pilot
             )
-            assert app.session is seeded_session  # same session, history intact
+            assert app.created_sessions == [seeded_session]  # same session, history intact
             assert "Switched to zhipu/glm-4.7 (thinking: high)." in transcript(app)
             assert banner_count(app) == 1
 
@@ -1195,7 +1198,7 @@ def test_connect_reselecting_current_model_posts_already_current_note(
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
-            session = app.session
+            session = app.created_sessions[0]
             await open_connect_wizard(pilot, app)
             await select_extended_provider(app.screen, pilot, "zhip", "zhipu")
             await wait_until(lambda: bool(app.screen.query("#base-url")), pilot)
@@ -1216,7 +1219,7 @@ def test_connect_reselecting_current_model_posts_already_current_note(
                 pilot,
             )
             assert "Switched to" not in transcript(app)
-            assert app.session is session
+            assert app.created_sessions == [session]
             assert app.current_entry.id == "zhipu/glm-4.6"
             assert app.query_one("#input", TextArea).has_focus
             assert load_models_config(config_path).default_id == "zhipu/glm-4.6"
@@ -1247,7 +1250,7 @@ def test_connect_cancel_and_fetch_error_return_to_chat_without_changes(
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
-            session = app.session
+            session = app.created_sessions[0]
             await open_connect_wizard(pilot, app)
             filter_input = app.screen.query_one("#provider-filter", Input)
             filter_input.value = "zhip"
@@ -1280,7 +1283,7 @@ def test_connect_cancel_and_fetch_error_return_to_chat_without_changes(
             await wait_until(lambda: len(app.screen_stack) == 1, pilot)
             assert not app._exit_window_open
             assert config_path.read_bytes() == before_bytes
-            assert app.session is session
+            assert app.created_sessions == [session]
             assert app.query_one("#input", TextArea).has_focus
             assert "Saved" not in transcript(app)
 
@@ -1301,7 +1304,7 @@ def test_connect_refused_while_turn_running_keeps_draft(tmp_path: Path) -> None:
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
-            session = app.session
+            session = app.created_sessions[0]
             session.turns = [[WaitCancel(), TurnCancelled(files=())]]
             app._input.text = "hello"
             await pilot.press("enter")

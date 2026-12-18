@@ -13,60 +13,8 @@ from ..agent_runtime import (
     RuntimeEvent,
     RuntimeSpec,
     TurnEventObserved,
-    call_session_factory,
 )
 from ..errors import SnowError
-
-
-def _build_session(
-    entry: Any,
-    tools: Any,
-    limits: Any | None = None,
-    primer: str | None = None,
-    thinking: Any | None = None,
-    initial_history: Any = (),
-    session_id: str | None = None,
-    system_prompt: str | None = None,
-) -> Any:
-    """The AgentSession construction seam; tests replace this with a fake."""
-    from ..agent_loop import AgentSession
-
-    return AgentSession(
-        entry,
-        tools,
-        limits=limits,
-        thinking=thinking,
-        primer=primer,
-        initial_history=initial_history,
-        session_id=session_id,
-        system_prompt=system_prompt,
-    )
-
-
-def _call_session_factory(
-    factory: Any,
-    entry: Any,
-    tools: Any,
-    *,
-    limits: Any | None = None,
-    primer: Any | None = None,
-    thinking: Any | None = None,
-    initial_history: Any = (),
-    session_id: str | None = None,
-    system_prompt: str | None = None,
-) -> Any:
-    """Invoke the session factory seam, passing only accepted keyword args."""
-    return call_session_factory(
-        factory,
-        entry,
-        tools,
-        limits=limits,
-        primer=primer,
-        thinking=thinking,
-        initial_history=tuple(initial_history),
-        session_id=session_id,
-        system_prompt=system_prompt,
-    )
 
 
 def _watch_sigint(loop: asyncio.AbstractEventLoop, callback: Callable[[], None]) -> bool:
@@ -112,7 +60,6 @@ def agent_run_task(
             session_id=session_id,
             continue_latest=continue_latest,
             reasoning=reasoning,
-            session_factory=_build_session,
         )
     )
 
@@ -219,7 +166,4 @@ def agent_run_goal(
         continue_latest=continue_latest,
         reasoning=reasoning,
         report_recovery=report_recovery,
-        build_session=lambda entry, tools, **kwargs: _call_session_factory(
-            _build_session, entry, tools, **kwargs
-        ),
     )
