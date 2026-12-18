@@ -23,6 +23,7 @@ from textual.color import Color, ColorParseError
 from textual.containers import Horizontal
 from textual.widgets import Static
 
+from ...core.agent_images import images_of, prompt_tail
 from ...core.agent_usage import resolve_context_window
 from ...core.errors import SnowError
 from .background_ui import post_orphaned_bg_note, refresh_bg_strip, run_bg_command
@@ -744,7 +745,7 @@ class AgentTuiApp(App[None]):
                 self._open_exit_window("Turn stopped · ctrl+c again to quit")
             return
         self._input.close_menu()
-        draft = self._input.text
+        draft = self._input.draft
         if draft:
             self._input.record_history(draft)
             self._input.set_draft("")
@@ -776,10 +777,13 @@ class AgentTuiApp(App[None]):
         return skill_candidates(self._chat.list_skills)
 
     def execute_command(self, text: str) -> None:
-        name, _, argument = text.partition(" ")
+        name = text.partition(" ")[0]
         command = next((cmd for cmd in CHAT_COMMANDS if cmd["name"] == name), None)
         if command is not None:
-            getattr(self, command["action"])(argument.strip())
+            if images_of(text) and name not in ("/queue", "/steer", "/goal"):
+                self.paste_notice(f"{name} does not accept images. Remove the attachment first.")
+                return
+            getattr(self, command["action"])(prompt_tail(text, len(name)))
             return
         if not run_skill_command(self, text):
             self._writer.post_line(
@@ -905,6 +909,9 @@ class AgentTuiApp(App[None]):
     def _resume_on_submit(self) -> bool:
         """Whether a queued/steered draft may clear a paused idle inbox."""
         return not (self._chat.inbox_paused and not self._chat.turn_running)
+
+    def paste_notice(self, message: str) -> None:
+        self._writer.post_line(message, "note")
 
     def submit_message(self, text: str) -> None:
         self._chat.submit(text)

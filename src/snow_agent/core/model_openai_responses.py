@@ -18,6 +18,7 @@ import asyncio
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 
+from .agent_images import ImagePart
 from .agent_models import ModelEntry, ThinkingChoice
 from .agent_usage import TokenUsage, extract_openai_responses_usage
 from .errors import SnowError
@@ -79,6 +80,15 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
 
         out: list[dict[str, Any]] = []
         for msg in neutral:
+            if msg.role == "user" and any(isinstance(p, ImagePart) for p in msg.parts):
+                content = [
+                    {"type": "input_image", "image_url": p.data_url}
+                    if isinstance(p, ImagePart)
+                    else {"type": "input_text", "text": p.text}
+                    for p in msg.parts if isinstance(p, (ImagePart, TextPart))
+                ]
+                out.append({"role": "user", "content": content})
+                continue
             if msg.role in ("system", "user"):
                 text = "".join(p.text for p in msg.parts if isinstance(p, TextPart))
                 out.append({"role": msg.role, "content": text})

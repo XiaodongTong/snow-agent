@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
 from typing import Any, Protocol
 
 from rich.text import Text
+from textual import events
 from textual.binding import Binding
 from textual.widgets import Static, TextArea
 
+from ...core.agent_images import images_of, prompt_slice
+from .clipboard import ClipboardError, read_image, read_terminal_image, terminal_image_path
 from .commands import CHAT_COMMANDS
+from .image_input import ImageTextArea
 from .palette import SNOW_COLORS
 
 #: Input height range in display rows: compact when empty, capped growth.
@@ -37,6 +43,7 @@ class ChatInputActions(Protocol):
     def toggle_tool_detail(self) -> None: ...
     def toggle_final_only(self) -> None: ...
     def toggle_mode(self) -> None: ...
+    def paste_notice(self, message: str) -> None: ...
     def fit_page(self) -> None: ...
     def slash_candidates(self) -> list[dict[str, str]]: ...
     def execute_command(self, text: str) -> None: ...
@@ -47,15 +54,15 @@ class ChatInputActions(Protocol):
     def resume_queue(self) -> None: ...
 
 
-class ChatInput(TextArea):
+class ChatInput(ImageTextArea):
     """The chat draft editor.
 
     Enter submits, shift+enter (and alt+enter when the terminal reports it)
     inserts a newline, and the app layer decides between send, queue and
     commands. All routing happens in ``_on_key`` so the widget's default
     bindings (copy on ctrl+c, redo on ctrl+y, escape focus moves) never
-    swallow chat keys. Bracketed paste arrives as one ``Paste`` event and
-    is inserted as text - it can never trigger a submit by itself.
+    swallow chat keys. A terminal paste inserts text or a temporary image
+    attachment and can never trigger a submit by itself.
 
     The slash menu lists the system commands plus the discovered skills as
     ``/{skill-name}``; the host supplies both (``slash_candidates``) each
@@ -89,6 +96,7 @@ class ChatInput(TextArea):
         self._matches: list[dict[str, str]] = []
         self._menu_index = 0
         self._menu_start = 0
+        self._image_number = 0
         self.draft_history: list[str] = []
         self._hist_pos: int | None = None
         self._hist_draft = ""
@@ -150,7 +158,7 @@ class ChatInput(TextArea):
     def _capture_kill(self, key: str) -> None:
         """Record the text the upcoming delete binding will remove."""
         if self.selected_text:
-            self._last_kill = self.selected_text
+            self._last_kill = self.draft_range(*self.selection)
             return
         cursor = self.cursor_location
         if key == "ctrl+w":
@@ -170,7 +178,7 @@ class ChatInput(TextArea):
             return
         start, end = sorted((target, cursor))
         if start != end:
-            self._last_kill = self.get_text_range(start, end)
+            self._last_kill = self.draft_range(start, end)
 
     def _yank(self) -> None:
         if self._last_kill:
@@ -193,6 +201,33 @@ class ChatInput(TextArea):
         except Exception:  # noqa: BLE001 - before the first layout pass
             total = self.document.line_count
         return self._display_row() >= total - 1
+
+    async def _on_paste(self, event: events.Paste) -> None:
+        path = terminal_image_path(event.text)
+        if path is None or self.read_only:
+            return  # TextArea handles ordinary text, including multiline pastes.
+        event.stop()
+        event.prevent_default()
+        self._actions.cancel_exit_window()
+        await self._paste_image(path)
+
+    async def _paste_image(self, path: Path | None = None) -> None:
+        number = self._image_number + 1
+        try:
+            if path is None:
+                image = await asyncio.to_thread(read_image, number)
+            else:
+                image = await asyncio.to_thread(read_terminal_image, number, path)
+        except ClipboardError as err:
+            self._actions.paste_notice(str(err))
+            return
+        if image is not None:
+            self._image_number = image.number
+            self.insert_image(image)
+        elif self.app.clipboard:
+            self.action_paste()
+        else:
+            self._actions.paste_notice("No image on the clipboard. Use terminal paste for text.")
 
     # ---- key routing ---------------------------------------------------------
 
@@ -232,6 +267,8 @@ class ChatInput(TextArea):
             # Ctrl+J newline is removed; consume raw LF / Ctrl+J as a no-op
             # so neither inserts a newline nor gets misread as submit.
             handled = True
+        elif key in ("ctrl+v", "super+v", "meta+v"):
+            await self._paste_image()
         elif key == "ctrl+c":
             actions.handle_ctrl_c()
         elif key == "escape":
@@ -269,7 +306,10 @@ class ChatInput(TextArea):
             self._yank()
         elif key in ("ctrl+w", "ctrl+u", "ctrl+k"):
             self._capture_kill(key)
-            handled = False  # the widget's delete binding performs it
+            if self.images and not self.selection.is_empty:
+                self.delete(*self.selection, maintain_selection_offset=False)
+            else:
+                handled = False  # the widget's delete binding performs it
         elif key in ("ctrl+underscore", "ctrl+z"):
             self.action_undo()
         elif key == "question_mark":
@@ -316,12 +356,12 @@ class ChatInput(TextArea):
         if self.menu_open:
             self._menu_confirm()
             return
-        text = self.text
+        text = self.draft
         if not text.strip():
             self._actions.resume_queue()
             return
         if text.startswith("\\") and "\n" not in text:
-            text = text[1:]  # escaped command or other literal text
+            text = prompt_slice(text, 1)  # escaped command or other literal text
         elif text.startswith("/") and "\n" not in text:
             self._actions.execute_command(text)
             return
@@ -344,14 +384,14 @@ class ChatInput(TextArea):
             return
         if self.menu_open:
             self.close_menu()
-        text = self.text
+        text = self.draft
         if not text.strip():
             return
         if text.startswith("/") and "\n" not in text:
             self._actions.execute_command(text)
             return
         if text.startswith("\\") and "\n" not in text:
-            text = text[1:]  # escaped command or other literal text
+            text = prompt_slice(text, 1)  # escaped command or other literal text
         self.record_history(text)
         self.set_draft("")
         self._actions.submit_queue(text)
@@ -362,7 +402,10 @@ class ChatInput(TextArea):
         self._refresh_height()
 
     def record_history(self, text: str) -> None:
-        if text and (not self.draft_history or self.draft_history[-1] != text):
+        if text and (
+            not self.draft_history or self.draft_history[-1] != text
+            or images_of(self.draft_history[-1]) != images_of(text)
+        ):
             self.draft_history.append(text)
             del self.draft_history[:-200]
 
@@ -372,7 +415,7 @@ class ChatInput(TextArea):
     def sync_menu(self) -> None:
         text = self.text
         active = text.startswith("/") and not text.startswith("\\") and "\n" not in text
-        if not active:
+        if not active or self.images:
             self.close_menu()
             return
         token = text.split(" ", 1)[0]
@@ -485,7 +528,7 @@ class ChatInput(TextArea):
             return
         if self._hist_pos is None:
             self._hist_pos = len(self.draft_history)
-            self._hist_draft = self.text
+            self._hist_draft = self.draft
         if self._hist_pos > 0:
             self._hist_pos -= 1
             self.set_draft(self.draft_history[self._hist_pos])

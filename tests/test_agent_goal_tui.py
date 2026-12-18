@@ -223,7 +223,7 @@ def test_goal_ctrl_c_pauses_then_resume_completes(tmp_path: Path,entries) -> Non
             await pilot.press("escape")
             assert status_text(app).startswith("goal paused (0/8, user_interrupted)")
             assert "goal paused (user_interrupted)" in transcript(app)
-            assert "x.md (created)" in transcript(app)
+            assert "Changed 1 file\n  │ A  x.md" in transcript(app)
             await submit_and_wait_idle(app, pilot, "/goal resume")
             await wait_goal_status(app, pilot, "achieved")
             # The interrupted round 1 never completed; the resume starts

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from typing import Any
 
+from .agent_images import ImagePart
 from .agent_models import ThinkingChoice
 from .agent_usage import TokenUsage, extract_openai_usage
 from .errors import SnowError
@@ -82,6 +83,15 @@ class OpenAIModelAdapter(ModelAdapter):
 
         out: list[dict[str, Any]] = []
         for msg in neutral:
+            if msg.role == "user" and any(isinstance(p, ImagePart) for p in msg.parts):
+                content = [
+                    {"type": "image_url", "image_url": {"url": p.data_url}}
+                    if isinstance(p, ImagePart)
+                    else {"type": "text", "text": p.text}
+                    for p in msg.parts if isinstance(p, (ImagePart, TextPart))
+                ]
+                out.append({"role": "user", "content": content})
+                continue
             if msg.role in ("system", "user"):
                 text = "".join(p.text for p in msg.parts if isinstance(p, TextPart))
                 out.append({"role": msg.role, "content": text})

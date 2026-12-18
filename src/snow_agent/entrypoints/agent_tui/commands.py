@@ -133,6 +133,7 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
 
 KEY_HELP = [
     ("enter", "Send or queue · empty draft steers the latest queued message"),
+    ("ctrl+v", "Paste a clipboard image · ←/→ select it · backspace/delete removes it"),
     ("ctrl+n", "Queue a follow-up · also ctrl+enter"),
     ("ctrl+p", "Promote the oldest queued item to steer"),
     ("shift+enter", "Insert a newline · also alt+enter or \\ + enter"),

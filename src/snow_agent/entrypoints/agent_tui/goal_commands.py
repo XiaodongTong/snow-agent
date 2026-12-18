@@ -28,6 +28,7 @@ from ...core.agent_goal import (
     GoalSnapshot,
     validate_goal_spec,
 )
+from ...core.agent_images import prompt_tail
 from ...core.agent_shell import MAX_BASH_COMMAND_CHARS
 from ...core.errors import SnowError
 from ...core.util import parse_duration
@@ -83,10 +84,10 @@ def _scan_options(text: str) -> tuple[dict[str, list[str]], set[str], str, str |
         if cursor >= size:
             return values, flags, "", None
         if text[cursor : cursor + 2] != "--":
-            return values, flags, text[cursor:], None
+            return values, flags, prompt_tail(text, cursor), None
         token, index = _read_token(text, cursor)
         if token == "--":
-            return values, flags, text[index:].strip(), None
+            return values, flags, prompt_tail(text, index), None
         name = token[2:]
         if name == "no-review":
             flags.add("--no-review")
@@ -105,12 +106,12 @@ def _scan_options(text: str) -> tuple[dict[str, list[str]], set[str], str, str |
 
 def parse_goal_command(text: str) -> GoalCommand:
     """Parse one ``/goal`` argument string into a :class:`GoalCommand`."""
-    stripped = text.strip()
+    stripped = prompt_tail(text)
     if not stripped:
         return GoalCommand(action="usage")
     head = stripped.split(None, 1)[0]
     if head in ("status", "pause", "resume", "clear"):
-        remainder = stripped[len(head) :].strip()
+        remainder = prompt_tail(stripped, len(head))
         if head == "resume":
             return _parse_resume(remainder)
         if remainder and head in ("status", "pause", "clear"):
@@ -119,7 +120,7 @@ def parse_goal_command(text: str) -> GoalCommand:
             )
         return GoalCommand(action=head)
     if head == "start":
-        return _parse_start(stripped[len("start") :].strip())
+        return _parse_start(prompt_tail(stripped, len("start")))
     return _parse_start(stripped)
 
 
@@ -163,7 +164,7 @@ def _parse_start(text: str) -> GoalCommand:
             action="start",
             error=f"unknown option {rest.split(None, 1)[0]}",
         )
-    objective = rest.strip()
+    objective = prompt_tail(rest)
     checks = tuple(values.get("--check", ()))
     if not objective:
         return GoalCommand(

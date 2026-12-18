@@ -7,6 +7,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from .agent_images import ImagePart, images_of
 from .agent_progress_state import ProgressSnapshot
 from .agent_tool_results import result_json
 
@@ -167,6 +168,7 @@ class ToolResultPart:
 
 NeutralPart = (
     TextPart
+    | ImagePart
     | ThinkingPart
     | RedactedThinkingPart
     | OpaqueReasoningPart
@@ -194,9 +196,15 @@ class NeutralMessage(Mapping[str, Any]):
     request_metrics: RequestMetrics | None = field(default=None, compare=False, repr=False)
     progress: ProgressSnapshot | None = field(default=None, compare=False, repr=False)
 
+    def display_text(self) -> str:
+        return "".join(
+            p.label if isinstance(p, ImagePart) else p.text
+            for p in self.parts if isinstance(p, (TextPart, ImagePart))
+        )
+
     def _as_dict(self) -> dict[str, Any]:
         if self.role in ("system", "user"):
-            text = "".join(p.text for p in self.parts if isinstance(p, TextPart))
+            text = self.display_text()
             return {"role": self.role, "content": text, "parts": self.parts}
         if self.role == "tool":
             first = next(
@@ -240,7 +248,16 @@ class NeutralMessage(Mapping[str, Any]):
 
 def neutral_user_message(text: str) -> NeutralMessage:
     """Build a neutral user message holding ``text``."""
-    return NeutralMessage(role="user", parts=(TextPart(text=text),))
+    parts: list[NeutralPart] = []
+    cursor = 0
+    for span in images_of(text):
+        if span.start > cursor:
+            parts.append(TextPart(text[cursor:span.start]))
+        parts.append(span.image)
+        cursor = span.end
+    if cursor < len(text) or not parts:
+        parts.append(TextPart(text[cursor:]))
+    return NeutralMessage(role="user", parts=tuple(parts))
 
 
 def neutral_tool_results(
@@ -285,6 +302,7 @@ def normalize_neutral_message(item: Any) -> list[NeutralMessage]:
             p,
             (
                 TextPart,
+                ImagePart,
                 ThinkingPart,
                 RedactedThinkingPart,
                 OpaqueReasoningPart,

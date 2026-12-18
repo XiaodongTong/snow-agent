@@ -239,7 +239,7 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
         reply = ""
         for index, message in enumerate(turn.messages):
             if message.role == "user":
-                body = "".join(part.text for part in message.parts if isinstance(part, TextPart))
+                body = message.display_text()
                 if body.startswith(BG_ORPHANED_HEADER_PREFIX):
                     continue
                 command, separator, _ = body.partition('\n\nSkill "')

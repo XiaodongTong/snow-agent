@@ -20,6 +20,7 @@ import secrets
 from dataclasses import asdict, fields
 from typing import Any
 
+from .agent_images import ImagePart
 from .agent_models import ThinkingChoice
 from .agent_progress_state import ProgressSnapshot
 from .errors import SnowError
@@ -93,6 +94,11 @@ def _corrupt(message: str, *, session_id: str | None = None) -> SnowError:
 
 def serialize_part(part: NeutralPart) -> dict[str, Any]:
     """One neutral part as its canonical JSON mapping (no version field)."""
+    if isinstance(part, ImagePart):
+        return {
+            "type": "image", "number": part.number,
+            "media_type": part.media_type, "data": part.data,
+        }
     if isinstance(part, TextPart):
         if not isinstance(part.text, str):
             raise _corrupt("TextPart.text must be a string.")
@@ -166,6 +172,13 @@ def deserialize_part(doc: Any) -> NeutralPart:
     if not isinstance(doc, dict):
         raise _corrupt("A message part must be a JSON object.")
     ptype = doc.get("type")
+    if ptype == "image":
+        if doc.get("media_type") != "image/png":
+            raise _corrupt("Unsupported image type.")
+        try:
+            return ImagePart(doc.get("number"), doc.get("data"))
+        except ValueError as err:
+            raise _corrupt("Invalid image attachment.") from err
     if ptype == "text":
         return TextPart(
             text=_require(doc, "text", (str,), "text part"),
@@ -229,6 +242,8 @@ def serialize_message(msg: NeutralMessage, *, include_metrics: bool = True) -> s
         raise _corrupt("Only NeutralMessage values can be persisted.")
     if msg.role not in _ROLES:
         raise _corrupt(f"Neutral message role {msg.role!r} is not persistable.")
+    if msg.role != "user" and any(isinstance(part, ImagePart) for part in msg.parts):
+        raise _corrupt("Only user messages can contain images.")
     doc = {
         "v": PAYLOAD_VERSION,
         "role": msg.role,
@@ -286,6 +301,8 @@ def deserialize_message(raw: str, *, payload_version: int = PAYLOAD_VERSION) -> 
     if not isinstance(parts_field, list):
         raise _corrupt("Stored message parts must be a JSON array.")
     parts = tuple(deserialize_part(part) for part in parts_field)
+    if role != "user" and any(isinstance(part, ImagePart) for part in parts):
+        raise _corrupt("Only user messages can contain images.")
     return NeutralMessage(
         role=role, parts=parts, reasoning_source=_optional_str(doc, "reasoning_source", "message"),
         progress=ProgressSnapshot.decode(doc.get("progress")),
@@ -302,6 +319,9 @@ def message_to_public_dict(msg: NeutralMessage) -> dict[str, Any]:
     parts = []
     for part in msg.parts:
         if isinstance(part, OpaqueReasoningPart) and part.protocol == "responses":
+            continue
+        if isinstance(part, ImagePart):
+            parts.append({"type": "image", "media_type": part.media_type, "label": part.label})
             continue
         data = serialize_part(part)
         data.pop("phase", None)

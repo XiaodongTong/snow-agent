@@ -8,6 +8,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
+from .agent_images import ImagePart
 from .agent_plan import PLAN_MODE_DIRECTIVE
 from .agent_tool_text import request_tool_text
 from .agent_usage import MESSAGE_OVERHEAD_TOKENS, estimate_text_tokens
@@ -135,6 +136,8 @@ def _json_tokens(value: Any) -> int:
 
 
 def _part_tokens(part: NeutralPart) -> int:
+    if isinstance(part, ImagePart):
+        return part.estimated_tokens
     # Count reasoning as if replayed, even on protocols that omit some blocks.
     if isinstance(part, TextPart):
         return estimate_text_tokens(part.text)

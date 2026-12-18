@@ -49,6 +49,7 @@ from pathlib import Path
 
 import yaml
 
+from .agent_images import join_prompt, prompt_tail
 from .errors import SnowError
 from .logutil import log_event
 from .skills import render_snow_skill_markdown
@@ -600,7 +601,7 @@ def skill_command(text: str) -> tuple[str, str] | None:
     match = _SKILL_COMMAND.match(text)
     if match is None:
         return None
-    return match.group("name"), match.group("argument").strip()
+    return match.group("name"), prompt_tail(text, match.start("argument"))
 
 
 def skill_invocation(catalog: SkillCatalog, text: str) -> SkillInvocation | None:
@@ -616,12 +617,12 @@ def skill_invocation(catalog: SkillCatalog, text: str) -> SkillInvocation | None
     if entry is None:
         return None
     argument = parsed[1]
-    command = f"/{entry.name}" + (f" {argument}" if argument else "")
-    task_text = (
-        f'{command}\n\n'
-        f'Skill "{entry.name}" [{entry.source}] ({entry.path.parent}).\n\n'
-        f"{skill_body(entry).strip()}"
-    )
+    task_text = join_prompt((
+        f"/{entry.name}" + (" " if argument else ""),
+        argument,
+        f'\n\nSkill "{entry.name}" [{entry.source}] ({entry.path.parent}).\n\n',
+        skill_body(entry).strip(),
+    ))
     return SkillInvocation(name=entry.name, source=entry.source, text=task_text)
 
 

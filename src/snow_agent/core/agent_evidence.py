@@ -11,7 +11,7 @@ from .agent_background import BG_COMPLETED_HEADER_PREFIX, BG_ORPHANED_HEADER_PRE
 from .agent_tool_params import BUILTIN_TOOLS, canonical_arguments, canonical_tool_name
 from .agent_tool_schemas import HISTORY_SCHEMAS
 from .agent_tool_text import tool_envelope, tool_result_text
-from .model_messages import NeutralMessage, TextPart, ToolCallPart, ToolResultPart
+from .model_messages import NeutralMessage, ToolCallPart, ToolResultPart
 
 _SECRET = re.compile(
     r"""(?i)(?:\b[\w-]{0,64}[_-])?(?:api[_-]?key|authorization|password|passwd|"""
@@ -166,7 +166,7 @@ class EvidencePolicy:
             }
             return self.tool_evidence(message, call_index, calls)
         else:
-            text = "".join(p.text for p in message.parts if isinstance(p, TextPart))
+            text = message.display_text()
             if message.role == "assistant":
                 for part in message.parts:
                     if isinstance(part, ToolCallPart):

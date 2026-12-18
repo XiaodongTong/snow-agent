@@ -7,6 +7,7 @@ import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
 
+from .agent_images import ImagePart
 from .agent_models import ThinkingChoice
 from .agent_usage import TokenUsage, extract_anthropic_usage
 from .errors import SnowError
@@ -78,7 +79,14 @@ class AnthropicModelAdapter(ModelAdapter):
         for msg in neutral:
             if msg.role == "user":
                 blocks = [
-                    {"type": "text", "text": p.text} for p in msg.parts if isinstance(p, TextPart)
+                    {
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": p.media_type, "data": p.data},
+                    }
+                    if isinstance(p, ImagePart)
+                    else {"type": "text", "text": p.text}
+                    for p in msg.parts
+                    if isinstance(p, ImagePart) or (isinstance(p, TextPart) and p.text.strip())
                 ]
                 blocks = blocks or [{"type": "text", "text": ""}]
                 previous = out[-1] if out else None

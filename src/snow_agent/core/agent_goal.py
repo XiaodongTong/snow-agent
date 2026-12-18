@@ -23,6 +23,7 @@ import time
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
+from .agent_images import join_prompt
 from .agent_shell import MAX_BASH_COMMAND_CHARS
 from .agent_tools import FileChange
 from .errors import SnowError
@@ -505,7 +506,7 @@ def build_initial_goal_prompt(
         " work, fix what they report, and finish the round with a short"
         " factual summary of what changed."
     )
-    return "\n".join(parts)
+    return join_prompt(parts, "\n")
 
 
 def build_next_round_prompt(
@@ -525,7 +526,7 @@ def build_next_round_prompt(
     if steering:
         parts.append("Highest priority - new user steering, satisfy it first:")
         for index, item in enumerate(steering, 1):
-            parts.append(f"  {index}. {item}")
+            parts.append(join_prompt((f"  {index}. ", item)))
         parts.append("")
     failed = [check for check in checks if not check.passed]
     if failed:
@@ -546,7 +547,7 @@ def build_next_round_prompt(
             for index, gap in enumerate(review.gaps, 1):
                 parts.append(f"  {index}. {gap}")
         parts.append("")
-    parts.append(f"Goal reminder: {objective}")
+    parts.append(join_prompt(("Goal reminder: ", objective)))
     if failed or (review is not None and review.verdict != "achieved"):
         parts.append(
             "Fix the listed gaps and failing checks directly, avoid repeating"
@@ -560,7 +561,7 @@ def build_next_round_prompt(
             " new steering without breaking them, run the checks yourself, and"
             " end with a short factual summary."
         )
-    return "\n".join(parts)
+    return join_prompt(parts, "\n")
 
 
 def build_reviewer_prompt(
@@ -591,7 +592,7 @@ def build_reviewer_prompt(
     if steering_history:
         parts.append("User steering that has been applied (all must be satisfied):")
         for item in steering_history:
-            parts.append(f"  - {item}")
+            parts.append(join_prompt(("  - ", item)))
         parts.append("")
     parts.append("Files changed in this round:")
     parts.append(_files(files_this_round))
@@ -618,7 +619,7 @@ def build_reviewer_prompt(
         ' "continue" with concrete gaps when work or evidence remains, and'
         ' "blocked" when only a human decision can proceed.'
     )
-    return "\n".join(parts)
+    return join_prompt(parts, "\n")
 
 
 def build_reviewer_fix_prompt() -> str:
