@@ -539,7 +539,12 @@ def test_final_only_still_prints_changed_files() -> None:
     )
     lines = rec.lines
     assert "answer" in lines
-    assert "files: new.py (created), old.py (modified)" in lines
+    assert lines[lines.index("answer") + 1 :] == [
+        "",
+        "Changed 2 files",
+        "  │ A  new.py",
+        "  │ M  old.py",
+    ]
     assert "Write" not in rec.text
 
 
@@ -724,9 +729,10 @@ def test_failed_turn_prints_cancelled_rows_next_steps_and_files() -> None:
         "error[model_auth_failed]: The API key was rejected."
     )
     assert "  next: Check the key file configured for this model." in lines
-    assert "files: a.md (modified)" in lines
+    assert "Changed 1 file" in lines
+    assert "  │ M  a.md" in lines
     assert lines.index("error[model_auth_failed]: The API key was rejected.") < lines.index(
-        "files: a.md (modified)"
+        "Changed 1 file"
     )
     assert any(line.startswith("    ") for line in lines)  # wrapped next step
     assert all(cell_len(line) <= 60 for line in lines)
@@ -748,7 +754,8 @@ def test_cancelled_turn_note_and_files() -> None:
         "",
         "turn cancelled.",
         "",
-        "files: b.md (created)",
+        "Changed 1 file",
+        "  │ A  b.md",
     ]
 
 
@@ -821,10 +828,22 @@ def test_files_note_lists_created_and_modified_with_change_kinds() -> None:
             (FileChange("new.py", "created"), FileChange("old.py", "modified")),
         ),
     )
-    assert rec.lines == ["answer", "files: new.py (created), old.py (modified)"]
+    assert rec.lines == [
+        "answer",
+        "",
+        "Changed 2 files",
+        "  │ A  new.py",
+        "  │ M  old.py",
+    ]
     rec.chunks.clear()
     feed(writer, TurnFailed("boom", "bad", (), (FileChange("x.md", "modified"),)))
-    assert rec.lines == ["", "error[boom]: bad", "", "files: x.md (modified)"]
+    assert rec.lines == [
+        "",
+        "error[boom]: bad",
+        "",
+        "Changed 1 file",
+        "  │ M  x.md",
+    ]
 
 
 def test_files_note_after_tool_rows_gets_blank() -> None:
@@ -835,7 +854,89 @@ def test_files_note_after_tool_rows_gets_blank() -> None:
         ToolCallFinished(name="Glob", call_id="c1", ok=True),
         TurnFinished("", (FileChange("new.py", "created"),)),
     )
-    assert rec.lines == ["✓ Glob · ok", "", "files: new.py (created)"]
+    assert rec.lines == [
+        "✓ Glob · ok",
+        "",
+        "Changed 1 file",
+        "  │ A  new.py",
+    ]
+
+
+def test_files_note_aggregates_turn_diff_stats_and_aligns_columns() -> None:
+    writer, rec = make_writer(width=60)
+    feed(
+        writer,
+        ToolCallStarted(
+            name="Write",
+            call_id="c1",
+            arguments={"file_path": "src/new.py", "content": "a\nb\nc\n"},
+        ),
+        ToolCallFinished(
+            name="Write",
+            call_id="c1",
+            ok=True,
+            result={"ok": True, "data": {"path": "src/new.py", "change": "created"}},
+        ),
+        ToolCallStarted(
+            name="Edit",
+            call_id="c2",
+            arguments={
+                "file_path": "AGENTS.md",
+                "old_string": "old1\nold2\n",
+                "new_string": "new1\n",
+            },
+        ),
+        ToolCallFinished(
+            name="Edit",
+            call_id="c2",
+            ok=True,
+            result={"ok": True, "data": {"path": "AGENTS.md", "change": "modified"}},
+        ),
+        TextDelta("Done.\n"),
+        TurnFinished(
+            "Done.\n",
+            (FileChange("src/new.py", "created"), FileChange("AGENTS.md", "modified")),
+        ),
+    )
+    tail = rec.lines[-3:]
+    assert tail == [
+        "Changed 2 files",
+        "  │ A  src/new.py  +3",
+        "  │ M  AGENTS.md   +1 -2",
+    ]
+
+
+def test_files_note_folds_over_six_files_and_expands_on_tool_detail() -> None:
+    changes = tuple(FileChange(f"src/f{i}.py", "modified") for i in range(8))
+    closed_writer, closed_rec = make_writer(width=60, tool_detail=False)
+    feed(closed_writer, TurnFinished("", changes))
+    assert closed_rec.lines == [
+        "Changed 8 files",
+        "  │ M  src/f0.py",
+        "  │ M  src/f1.py",
+        "  │ M  src/f2.py",
+        "  │ M  src/f3.py",
+        "  │ M  src/f4.py",
+        "  │ … and 3 more  (ctrl+o)",
+    ]
+
+    opened_writer, opened_rec = make_writer(width=60, tool_detail=True)
+    feed(opened_writer, TurnFinished("", changes))
+    assert opened_rec.lines == [
+        "Changed 8 files",
+        *(f"  │ M  src/f{i}.py" for i in range(8)),
+    ]
+
+
+def test_files_note_clips_long_paths_from_left_to_preserve_filename() -> None:
+    long_path = "src/very/deeply/nested/package/module_name.py"
+    writer, rec = make_writer(width=32)
+    feed(writer, TurnFinished("", (FileChange(long_path, "modified"),)))
+    assert len(rec.lines) == 2
+    assert rec.lines[0] == "Changed 1 file"
+    assert rec.lines[1].startswith("  │ M  …")
+    assert rec.lines[1].endswith("module_name.py")
+    assert all(cell_len(line) <= 32 for line in rec.lines)
 
 
 # ---- post_line, divider, finish_turn, width ----------------------------------------
@@ -1286,9 +1387,10 @@ def test_default_palette_has_no_background_fills_and_separates_note_from_success
     assert "\x1b[" in code_chunk
     # Blockquote uses thin left border
     assert "│ a short quote" in plain
-    # Ordinary note uses a different SGR style than success / files
+    # Ordinary note uses a different SGR style than success / file badges
     note_chunk = next(c for c in rec.chunks if "ordinary system note" in strip_sgr(c))
-    files_chunk = next(c for c in rec.chunks if "files: demo.py" in strip_sgr(c))
+    files_chunk = next(c for c in rec.chunks if "Changed 1 file" in strip_sgr(c))
+    assert "│ M  demo.py" in strip_sgr(files_chunk)
     achieved_chunk = next(
         c for c in rec.chunks if "Goal achieved · All criteria passed" in strip_sgr(c)
     )
@@ -1302,8 +1404,8 @@ def test_default_palette_has_no_background_fills_and_separates_note_from_success
     paused_sgr = re.findall(r"\x1b\[[0-9;]+m", paused_chunk)
     error_sgr = re.findall(r"\x1b\[[0-9;]+m", error_chunk)
     assert note_sgr and files_sgr and achieved_sgr and paused_sgr and error_sgr
-    assert note_sgr[0] != files_sgr[0]
-    assert files_sgr[0] == achieved_sgr[0]
+    assert "38;2;212;154;69" in files_chunk  # modified badge 'M' uses warning amber
+    assert note_sgr[0] != achieved_sgr[0]
     assert paused_sgr[0] != note_sgr[0]
     assert error_sgr[0] != paused_sgr[0]
 
