@@ -127,7 +127,7 @@ class ModelPickerScreen(_ModelScreen):
     ) -> None:
         super().__init__(cancel_exit_window)
         self._groups = groups
-        self._labels = ["Frequent", *(label for label, _ in groups)]
+        self._labels = ["Favorites", *(label for label, _ in groups)]
         self._active = 0
         self._favorites = favorites
         self._set_pin = set_pin
@@ -172,7 +172,7 @@ class ModelPickerScreen(_ModelScreen):
 
     def _show_tabs(self) -> None:
         searching = self.query_one("#picker-search", Input).value.strip()
-        self._labels[0] = "Search all" if searching else "Frequent"
+        self._labels[0] = "Search all" if searching else "Favorites"
         self.query_one("#model-tabs", Static).update(
             _tab_labels(self._labels, self._active, self.app.size.width - 2)
         )
@@ -204,15 +204,8 @@ class ModelPickerScreen(_ModelScreen):
             )
         ]
 
-    def _model_label(self, entry: ModelEntry) -> Text:
-        name = model_name(entry)
-        item = Text()
-        if entry.id in self._favorites.pinned:
-            item.append_text(heading("★ "))
-        item.append(name)
-        if entry.model not in (entry.id, name):
-            item.append_text(muted(f"{SEPARATOR}{entry.model}"))
-        return item
+    def _pin_marker(self, model_id: str) -> Text | None:
+        return heading(" ⬆︎") if model_id in self._favorites.pinned else None
 
     def _populate(self, query: str, preferred: str | None = None) -> None:
         option_list = self.query_one("#model-picker-options", PickerList)
@@ -221,6 +214,10 @@ class ModelPickerScreen(_ModelScreen):
         for entry in self._matches(query.strip().casefold()):
             if entry.id == (preferred or self._current_id):
                 selected = len(options)
+            name = model_name(entry)
+            label = Text(name)
+            if entry.model not in (entry.id, name):
+                label.append_text(muted(f"{SEPARATOR}{entry.model}"))
             window = self._windows_by_id[entry.id]
             details = []
             if not self._active:
@@ -231,7 +228,9 @@ class ModelPickerScreen(_ModelScreen):
                 (f"{window:,} ctx" if window else "", 13),
             ])
             options.append(
-                PickerOption(self._model_label(entry), id=entry.id, details=tuple(details))
+                PickerOption(
+                    label, id=entry.id, details=tuple(details), suffix=self._pin_marker(entry.id)
+                )
             )
         option_list.set_rows(options, selected=selected, empty="No matching models")
         self._update_hint()
@@ -281,7 +280,7 @@ class ModelPickerScreen(_ModelScreen):
         options = self.query_one(PickerList)
         for index, option in enumerate(options.options):
             if option.id in changed:
-                options.update_label(index, self._model_label(self._entries_by_id[option.id]))
+                options.update_suffix(index, self._pin_marker(option.id))
         self._update_hint()
 
     def on_input_changed(self, event: Input.Changed) -> None:

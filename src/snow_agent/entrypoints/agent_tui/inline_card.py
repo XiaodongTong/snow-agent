@@ -123,12 +123,14 @@ class PickerOption(Option):
         id: str | None = None,
         details: tuple[tuple[str, int], ...] = (),
         keep_details: bool = False,
+        suffix: Text | None = None,
         disabled: bool = False,
     ) -> None:
         super().__init__(label, id=id, disabled=disabled)
         self.label = label if isinstance(label, Text) else Text(label)
         self.details = details
         self.keep_details = keep_details
+        self.suffix = suffix
 
     def row(self, width: int, *, highlighted: bool) -> Text:
         marker = heading("❯ ") if highlighted and not self.disabled else Text("  ")
@@ -137,7 +139,8 @@ class PickerOption(Option):
             title.stylize("bold")
         marker.append_text(
             fitted_row(
-                title, self.details, width - marker.cell_len, keep_details=self.keep_details
+                title, self.details, width - marker.cell_len,
+                keep_details=self.keep_details, title_suffix=self.suffix,
             )
         )
         return marker
@@ -218,11 +221,11 @@ class PickerList(OptionList):
                 index, option.row(width, highlighted=index == self.highlighted)
             )
 
-    def update_label(self, index: int, label: Text) -> None:
-        """Refresh a single label without resetting selection or scroll position."""
+    def update_suffix(self, index: int, suffix: Text | None) -> None:
+        """Refresh a single suffix without resetting selection or scroll position."""
         option = self.get_option_at_index(index)
         if isinstance(option, PickerOption):
-            option.label = label
+            option.suffix = suffix
             self._render_row(index)
 
     def _update_rows(self) -> None:
