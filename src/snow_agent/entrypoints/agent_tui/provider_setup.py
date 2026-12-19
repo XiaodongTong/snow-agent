@@ -147,12 +147,14 @@ class ProviderSetupFlow(Vertical):
         model_lister: Callable[..., Any] = _default_model_lister,
         saver: Callable[..., Any] = _default_provider_saver,
         in_chat: bool = False,
+        configured: frozenset[str] = frozenset(),
     ) -> None:
         super().__init__()
         self._config_path = config_path
         self._title = title
         self._completed = completed
         self._in_chat = in_chat
+        self._configured = configured
         self._flow_finished = False
         self._catalog_token = 0
         self._catalog_loader = catalog_loader
@@ -168,6 +170,7 @@ class ProviderSetupFlow(Vertical):
         self._thinking_choices: list[Any] = []
         self._pending: dict[str, str] | None = None
         self._stage = "providers"
+        self._stage_field: Input | PickerList | None = None
         self._catalog_ready = False
         self._catalog_unavailable = False
         self._catalog_event = threading.Event()
@@ -214,6 +217,26 @@ class ProviderSetupFlow(Vertical):
             )
         )
         widget.set_class(height >= 24 and width >= 44, "wizard-brand")
+
+    @property
+    def saving(self) -> bool:
+        return self._saving
+
+    def _focus_stage(self, field: Input | PickerList) -> None:
+        # The previous step may still be unmounting. Keep the new control
+        # explicitly so a tab switch never restores focus to the old one.
+        self._stage_field = field
+        self.call_after_refresh(self._focus_visible_stage)
+
+    def _focus_visible_stage(self) -> None:
+        if self.display and not self._flow_finished and self._stage_field is not None:
+            self._stage_field.focus()
+
+    def activate(self) -> None:
+        """Restore this step even if discovery finished while the tab was hidden."""
+        if isinstance(self._stage_field, Input):
+            self._stage_field.select_on_focus = False
+        self.screen.set_focus(self._stage_field)
 
     @property
     def can_go_back(self) -> bool:
@@ -280,6 +303,8 @@ class ProviderSetupFlow(Vertical):
             "thinking": "↑/↓ select · enter confirm",
         }.get(stage, "")
         if self._in_chat:
+            if stage == "custom_endpoint":
+                hints = "↑/↓ protocol · enter continue"
             exit_hint = "esc / ctrl+c back" if self.can_go_back else "esc / ctrl+c cancel"
         else:
             if self.can_go_back:
@@ -364,6 +389,12 @@ class ProviderSetupFlow(Vertical):
     def on_key(self, event: Any) -> None:
         if event.key != "ctrl+c":
             self.cancel_exit_window()
+        if self._in_chat and self._stage == "custom_endpoint" and event.key in ("up", "down"):
+            protocol = self.query_one("#custom-protocol", Select)
+            protocol.value = "anthropic" if protocol.value == "openai" else "openai"
+            event.stop()
+            event.prevent_default()
+            return
         if self._stage != "providers":
             return
         try:
@@ -437,7 +468,7 @@ class ProviderSetupFlow(Vertical):
         option_list = PickerList(id="provider-list", counter=status, noun="providers")
         body.mount(option_list, status)
         self._rebuild_provider_options(self._provider_query)
-        self.call_after_refresh(self.query_one("#provider-filter", Input).focus)
+        self._focus_stage(self.query_one("#provider-filter", Input))
 
     @staticmethod
     def _custom_matches(needle: str) -> bool:
@@ -473,13 +504,18 @@ class ProviderSetupFlow(Vertical):
             if selected is None and option_id is not None and option_id == selected_id:
                 selected = len(options) - 1
 
+        def provider_option(provider: Any) -> PickerOption:
+            label = provider.name
+            if provider.id in self._configured:
+                label += " · Configured"
+            width = 24 if self._in_chat else 18
+            return PickerOption(label, id=provider.id, details=((provider.id, width),))
+
         for row in self._curated:
             if not row.matches(needle):
                 continue
             provider = row.provider
-            options.append(
-                PickerOption(provider.name, id=provider.id, details=((provider.id, 18),))
-            )
+            options.append(provider_option(provider))
             curated_ids.add(provider.id)
             mark(provider.id)
         if needle and self._custom_matches(needle):
@@ -490,9 +526,7 @@ class ProviderSetupFlow(Vertical):
             if extended:
                 options.append(PickerOption(heading("More from models.dev"), disabled=True))
                 for provider in extended:
-                    options.append(
-                        PickerOption(provider.name, id=provider.id, details=((provider.id, 18),))
-                    )
+                    options.append(provider_option(provider))
                     mark(provider.id)
         option_list.set_rows(
             options,
@@ -588,8 +622,9 @@ class ProviderSetupFlow(Vertical):
                 id="custom-protocol",
             )
         )
-        body.mount(Button("Continue", id="custom-next", variant="primary"))
-        self.call_after_refresh(self.query_one("#custom-id", Input).focus)
+        if not self._in_chat:
+            body.mount(Button("Continue", id="custom-next", variant="primary"))
+        self._focus_stage(self.query_one("#custom-id", Input))
 
     def _submit_custom_endpoint(self) -> None:
         provider_id = self._input_value("custom-id")
@@ -636,7 +671,7 @@ class ProviderSetupFlow(Vertical):
             )
             base_prefill = draft.get("base_url", "") or provider.api_base
         body.mount(Input(value=base_prefill, placeholder="https://…/v1", id="base-url"))
-        self.call_after_refresh(self.query_one("#base-url", Input).focus)
+        self._focus_stage(self.query_one("#base-url", Input))
 
     def _submit_base_url(self) -> None:
         base_url = self._input_value("base-url")
@@ -686,7 +721,7 @@ class ProviderSetupFlow(Vertical):
                 value=draft.get("api_key", ""),
             )
         )
-        self.call_after_refresh(self.query_one("#api-key", Input).focus)
+        self._focus_stage(self.query_one("#api-key", Input))
 
     # ---- model stage ------------------------------------------------------
 
@@ -728,7 +763,7 @@ class ProviderSetupFlow(Vertical):
             ),
             empty="No models available",
         )
-        self.call_after_refresh(option_list.focus)
+        self._focus_stage(option_list)
 
     def _choose_model(self, model_id: str) -> None:
         if self._saving or self._flow_finished:
@@ -767,7 +802,7 @@ class ProviderSetupFlow(Vertical):
             ),
             selected=preselect,
         )
-        self.call_after_refresh(option_list.focus)
+        self._focus_stage(option_list)
 
     def _choose_thinking(self, index: int) -> None:
         if self._saving or self._flow_finished:

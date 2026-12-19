@@ -247,11 +247,14 @@ def test_chat_search_picker_masks_keys_and_ctrl_c_backs_out_one_card_at_a_time(
     config_dir = tmp_path / "config"
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    cli = PtyCli(["agent", "chat"], env=_env(config_dir, endpoints), cwd=workspace)
+    env = _env(config_dir, endpoints)
+    env["SNOW_AGENT_CATALOG_URL"] = endpoints.catalog_url
+    cli = PtyCli(["agent", "chat"], env=env, cwd=workspace)
     try:
         cli.wait_for("/workspace")
-        cli.send_and_wait("/search", "❯ /search")
-        cli.send_and_wait("\r", "enter add or replace key")
+        cli.send_and_wait("/connect", "❯ /connect")
+        cli.send_and_wait("\r", "[LLM]")
+        cli.send_and_wait("\t", "enter add or replace key")
         cli.send_and_wait("\x1b[B", "❯ Tavily")
         before = len(cli.raw_output())
         cli.send("\r")
@@ -265,8 +268,9 @@ def test_chat_search_picker_masks_keys_and_ctrl_c_backs_out_one_card_at_a_time(
         cli.send("\r")
         cli.wait_for("Saved the Tavily search credential")
 
-        cli.send_and_wait("/search", "❯ /search")
-        cli.send_and_wait("\r", "Configured · Default")
+        cli.send_and_wait("/connect", "❯ /connect")
+        cli.send_and_wait("\r", "[LLM]")
+        cli.send_and_wait("\t", "Configured · Default")
         cli.send_and_wait("\x1b[B", "❯ Tavily")
         cli.send_and_wait("\r", "enter save")
         discarded = "discarded-pty-key"
@@ -278,8 +282,9 @@ def test_chat_search_picker_masks_keys_and_ctrl_c_backs_out_one_card_at_a_time(
         assert "default_provider: tavily" in stored
         assert discarded not in stored
 
-        cli.send_and_wait("/search add tavily", "❯ /search add tavily")
-        cli.send_and_wait("\r", "enter save")
+        cli.send_and_wait("/connect", "❯ /connect")
+        cli.send_and_wait("\r", "[LLM]")
+        cli.send_and_wait("\t", "[Web Search]")
         cli.send_and_wait("\x03", "❯ Message Snow")
         cli.send_and_wait("\x03", "Press ctrl+c again to quit.")
         assert cli.proc.poll() is None

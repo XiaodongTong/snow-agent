@@ -1,30 +1,19 @@
-"""Search provider management for the chat: the masked key entry and its collaborators.
-
-``/search`` in the chat opens the WebSearch provider picker, adds a credential,
-sets the default and removes one. The inline modal that reads a key behind a
-masked input, the service calls (replaceable in tests) and the text
-formatting need no chat app; :class:`SearchCommands` is the command flow
-that ties them together for the app, which only routes ``/search`` to it.
-
-The key typed into :class:`SearchKeyScreen` lives in that input's value and
-in the worker that saves it. It is never echoed, never written to the
-transcript (so it never reaches the terminal scrollback) and never put in
-the input history; the modal is the only place it is typed.
-"""
+"""Web Search configuration pane for /connect. Only public status leaves the pane."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
+from textual import events
 from textual.app import ComposeResult
-from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Vertical
 from textual.widgets import Input, Static
 
 from ...core.errors import SnowError
-from .inline_card import InlineCardScreen, MaskedKeyInput, PickerList, PickerOption
-from .presentation import SEPARATOR
+from .inline_card import MaskedKeyInput, PickerList, PickerOption
 
 
 def _default_search_lister() -> dict[str, Any]:
@@ -53,303 +42,179 @@ def _default_search_remover(provider_id: str) -> dict[str, Any]:
     return services.agent_search_remove(provider_id)
 
 
-def parse_search_command(argument: str) -> tuple[str, str | None]:
-    """Split the ``/search`` argument into ``(operation, provider id)``.
-
-    The operation is ``pick``, ``add``, ``default`` or ``remove``; the id is
-    ``None`` for ``pick`` and for an ``add`` / ``default`` / ``remove`` that
-    names no provider.
-    """
-    words = argument.split()
-    if not words:
-        return "pick", None
-    operation = words[0].lower()
-    if operation not in ("add", "default", "remove"):
-        return "unknown", None
-    return operation, (words[1] if len(words) > 1 else None)
+@dataclass(frozen=True)
+class SearchServices:
+    list_providers: Callable[[], dict[str, Any]] = _default_search_lister
+    add: Callable[[str, str], dict[str, Any]] = _default_search_adder
+    set_default: Callable[[str], dict[str, Any]] = _default_search_default_setter
+    remove: Callable[[str], dict[str, Any]] = _default_search_remover
 
 
-class SearchProviderScreen(InlineCardScreen):
-    """Select a supported provider and open its key field over the list."""
+@dataclass(frozen=True)
+class SearchOutcome:
+    message: str
 
-    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+class SearchSetupFlow(Vertical):
+    """Load metadata on demand and edit one provider without leaving the screen."""
 
     def __init__(
-        self,
-        providers: list[dict[str, Any]],
-        open_key: Callable[[str, SearchProviderScreen], None],
-        cancel_exit_window: Callable[[], None],
+        self, services: SearchServices, completed: Callable[[SearchOutcome | None], None]
     ) -> None:
-        super().__init__(cancel_exit_window)
-        self._providers = providers
-        self._open_key = open_key
+        super().__init__()
+        self._services = services
+        self._completed = completed
+        self._providers: list[dict[str, Any]] = []
+        self.saving = False
+        self._count = Static("", classes="hint", markup=False)
+        self._options = PickerList(
+            id="search-provider-options", counter=self._count, noun="providers"
+        )
+        self._key = MaskedKeyInput(placeholder="API key", id="search-key-input")
+        self._key.select_on_focus = False
+        self._key.display = False
+        self._title = Static("Select a search provider", classes="stage-title", markup=False)
+        self._detail = Static("", classes="hint", markup=False)
+        self._status = Static("", id="search-key-status", markup=False)
+        self._hints = Static("", classes="connect-hints", markup=False)
 
     def compose(self) -> ComposeResult:
-        counter = Static("", classes="card-count", markup=False)
-        self._options = PickerList(id="search-provider-options", counter=counter, noun="providers")
-        with Vertical(id="search-provider-picker", classes="inline-card"):
-            with Horizontal(classes="card-header"):
-                yield Static("Search providers", classes="card-title", markup=False)
-                yield counter
+        with Vertical(id="search-body"):
+            yield self._title
+            yield self._detail
+            yield self._key
             yield self._options
-            yield Static(
-                "↑/↓ select · enter add or replace key · esc / ctrl+c cancel",
-                classes="card-hint",
-                markup=False,
-            )
+            yield self._count
+            yield self._status
+        yield self._hints
 
-    def on_mount(self) -> None:
-        options = []
-        for provider in self._providers:
-            state = "Configured" if provider["configured"] else "Not configured"
-            if provider["default"]:
-                state += f"{SEPARATOR}Default"
-            options.append(
-                PickerOption(provider["name"], id=provider["id"], details=((state, 20),))
-            )
-        self._options.set_rows(options, empty="No providers available")
-        self._options.focus()
+    @property
+    def _selected(self) -> dict[str, Any] | None:
+        index = self._options.highlighted
+        return self._providers[index] if index is not None else None
+
+    def activate(self) -> None:
+        if not self._providers:
+            self._status.update("")
+            try:
+                self._providers = self._services.list_providers()["providers"]
+            except SnowError as err:
+                self._show_error(err)
+            rows = []
+            for provider in self._providers:
+                state = "Configured" if provider["configured"] else "Not configured"
+                if provider["default"]:
+                    state += " · Default"
+                rows.append(
+                    PickerOption(provider["name"], id=provider["id"], details=((state, 20),))
+                )
+            self._options.set_rows(rows, empty="No providers available")
+        self._update_hints()
+        self.screen.set_focus(self._key if self._key.display else self._options)
+
+    def _update_hints(self) -> None:
+        if self._key.display:
+            self._hints.update("enter save · esc / ctrl+c back")
+            return
+        provider = self._selected
+        actions = "↑/↓ select · enter add or replace key"
+        if provider and provider["configured"]:
+            if not provider["default"]:
+                actions += " · d make default"
+            actions += " · ctrl+x remove"
+        self._hints.update(f"{actions} · esc / ctrl+c cancel")
+        self._detail.update("WebSearch uses the default first and falls back on service errors.")
+
+    def on_option_list_option_highlighted(self) -> None:
+        self._update_hints()
 
     def on_option_list_option_selected(self, event: PickerList.OptionSelected) -> None:
-        if event.option_id is not None:
-            # Let the app receive the save result even if the picker closes.
-            self.app.call_next(self._open_key, event.option_id, self)
+        provider = self._selected
+        if not provider or self.saving or self._key.display:
+            return
+        self._status.update("")
+        self._options.display = self._count.display = False
+        self._title.update(f"Search provider · {provider['name']} ({provider['id']})")
+        url = provider.get("doc_url")
+        self._detail.update(f"Get a key at {url}" if url else "Enter the API key.")
+        self._key.display = True
+        self._update_hints()
+        self.screen.set_focus(self._key)
 
-    def action_cancel(self) -> None:
-        self._cancel_exit_window()
-        self.dismiss()
-
-
-class SearchKeyScreen(InlineCardScreen):
-    """Masked inline entry for one search provider's API key.
-
-    Dismisses with the typed key on enter, or ``None`` on escape. The value
-    lives only in the password input until then and is cleared from it on
-    both exits; nothing here prints it.
-    """
-
-    CSS = (
-        InlineCardScreen.CSS
-        + """
-    #search-key-status {
-        height: auto;
-        color: $error;
-    }
-    """
-    )
-
-    BINDINGS = [
-        Binding("escape", "cancel", "Cancel"),
-    ]
-
-    def __init__(
-        self,
-        *,
-        provider_id: str,
-        provider_name: str,
-        key_url: str,
-        cancel_exit_window: Any,
-    ) -> None:
-        super().__init__(cancel_exit_window)
-        self._provider_id = provider_id
-        self._provider_name = provider_name
-        self._key_url = key_url
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="search-key", classes="inline-card"):
-            yield Static(
-                f"Search provider · {self._provider_name} ({self._provider_id})",
-                classes="card-title",
-                markup=False,
-            )
-            yield Static(
-                f"Get a key at {self._key_url}" if self._key_url else "Enter the API key.",
-                classes="card-hint",
-                markup=False,
-            )
-            yield MaskedKeyInput(placeholder="API key", id="search-key-input", classes="card-field")
-            yield Static("", id="search-key-status", markup=False)
-            yield Static("enter save · esc / ctrl+c cancel", classes="card-hint", markup=False)
-
-    def on_mount(self) -> None:
-        self.call_after_refresh(self.query_one("#search-key-input", Input).focus)
+    def go_back_or_cancel(self) -> None:
+        if self.saving:
+            return
+        if not self._key.display:
+            self._completed(None)
+            return
+        self._key.value = ""
+        self._key.display = False
+        self._status.update("")
+        self._title.update("Select a search provider")
+        self._options.display = self._count.display = True
+        self._update_hints()
+        self.screen.set_focus(self._options)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        if event.input.id != "search-key-input":
+        if self.saving or not self._key.display or not self._selected:
             return
-        self._cancel_exit_window()
-        key = event.input.value.strip()
+        key = self._key.value.strip()
         if not key:
-            self.query_one("#search-key-status", Static).update("Enter the API key before saving.")
+            self._status.update("Enter the API key before saving.")
             return
-        # The key leaves only as the dismiss result: the input holds no copy.
-        event.input.value = ""
-        self.dismiss(key)
+        self._key.value = ""
+        provider_id = self._selected["id"]
+        self._save(lambda: self._services.add(provider_id, key))
 
-    def action_cancel(self) -> None:
-        self._cancel_exit_window()
-        try:
-            self.query_one("#search-key-input", Input).value = ""
-        except Exception:  # noqa: BLE001 - teardown races
-            pass
-        self.dismiss(None)
-
-
-__all__ = [
-    "SearchKeyScreen",
-    "_default_search_adder",
-    "_default_search_default_setter",
-    "_default_search_lister",
-    "_default_search_remover",
-    "parse_search_command",
-]
-
-
-class SearchCommands:
-    """The ``/search`` command and credential save flow."""
-
-    def __init__(self, app: Any) -> None:
-        self._app = app
-
-    def run(self, argument: str) -> None:
-        """/search [add|default|remove ID]: choose or manage search providers."""
-        if self._app.turn_running:
-            self._app._writer.post_line(
-                "Finish or cancel the current turn before changing search providers.",
-                "note",
-            )
+    def on_key(self, event: events.Key) -> None:
+        if self.saving or self._key.display or event.key not in ("d", "ctrl+x"):
             return
-        self._app._input.set_draft("")
-        operation, provider_id = parse_search_command(argument)
-        if operation == "pick":
-            self._open_search_picker()
-        elif operation == "unknown":
-            unknown = argument.split()[0]
-            self._app._writer.post_line(
-                f"/search: unknown operation {unknown!r}; use /search,"
-                " /search add ID, /search default ID or /search remove ID.",
-                "error",
-            )
-        elif provider_id is None:
-            self._app._writer.post_line(
-                f"/search {operation}: name a provider id, or use /search to choose one.", "error"
-            )
-        elif operation == "add":
-            self._search_add(provider_id)
-        elif operation == "default":
-            self._search_set_default(provider_id)
-        else:
-            self._search_remove(provider_id)
-
-    def _open_search_picker(self) -> None:
-        try:
-            result = self._app._search_lister()
-        except SnowError as err:
-            self._app._writer.post_line(self._search_error_text(err), "error")
+        event.stop()
+        event.prevent_default()
+        provider = self._selected
+        if not provider or not provider["configured"]:
+            self._status.update("Add a key for this provider first.")
             return
-        self._app.push_screen(
-            SearchProviderScreen(
-                result["providers"], self._search_add, self._app.cancel_exit_window
-            )
-        )
+        provider_id = provider["id"]
+        if event.key == "ctrl+x":
+            self._save(lambda: self._services.remove(provider_id))
+        elif not provider["default"]:
+            self._save(lambda: self._services.set_default(provider_id))
 
-    def _search_add(self, provider_id: str, picker: SearchProviderScreen | None = None) -> None:
-        """/search add ID: read the key in the masked modal, then save it off the UI thread."""
-        from ...core.search_providers import SEARCH_PROVIDERS
-
-        if picker is not None and picker is not self._app.screen:
-            return
-        provider = SEARCH_PROVIDERS.get(provider_id)
-        if provider is None:
-            self._app._writer.post_line(
-                f"/search add: no search provider {provider_id!r}; supported:"
-                f" {', '.join(SEARCH_PROVIDERS)}.",
-                "error",
-            )
-            return
-        self._app.push_screen(
-            SearchKeyScreen(
-                provider_id=provider.id,
-                provider_name=provider.name,
-                key_url=provider.key_url,
-                cancel_exit_window=self._app.cancel_exit_window,
-            ),
-            self._search_key_entered(provider.id, picker),
-        )
-
-    def _search_key_entered(
-        self, provider_id: str, picker: SearchProviderScreen | None
-    ) -> Callable[[str | None], None]:
-        """Return to the picker on cancel, or save a submitted key from chat."""
-        def _save(key: str | None) -> None:
-            if picker is not None and picker is self._app.screen and key:
-                picker.dismiss()
-            if picker is None or key:
-                self._app._input.focus()
-            if not key:
-                return
-
-            def job() -> None:
-                try:
-                    result = self._app._search_adder(provider_id, key)
-                except SnowError as err:
-                    self._app.call_from_thread(self._search_failed, err)
-                except Exception:  # noqa: BLE001 - the chat must survive a failed save
-                    self._app.call_from_thread(
-                        self._search_failed,
-                        SnowError(
-                            "search_config_invalid",
-                            "Saving the search provider failed unexpectedly.",
-                            next_steps=("Retry, or run 'snow-agent agent search add'.",),
-                        ),
-                    )
-                else:
-                    self._app.call_from_thread(self._search_saved, result)
-
-            self._app.run_worker(job, thread=True, exclusive=True, group="search-save")
-
-        return _save
-
-    def _search_saved(self, result: dict[str, Any]) -> None:
-        """A credential was saved: note that WebSearch uses it from now on."""
-        provider = result["provider"]
-        default_note = (
-            "; it is the default" if result.get("default_provider") == provider["id"] else ""
-        )
-        self._app._writer.post_line(
-            f"Saved the {provider['name']} search credential{default_note};"
-            " WebSearch uses it from now on.",
-            "note",
-        )
-
-    def _search_failed(self, err: SnowError) -> None:
-        self._app._writer.post_line(self._search_error_text(err, "/search add"), "error")
-
-    def _search_set_default(self, provider_id: str) -> None:
-        try:
-            result = self._app._search_default_setter(provider_id)
-        except SnowError as err:
-            self._app._writer.post_line(self._search_error_text(err, "/search default"), "error")
-            return
-        self._app._writer.post_line(
-            f"Default search provider: {result['default_provider']}.", "note"
-        )
-
-    def _search_remove(self, provider_id: str) -> None:
-        try:
-            result = self._app._search_remover(provider_id)
-        except SnowError as err:
-            self._app._writer.post_line(self._search_error_text(err, "/search remove"), "error")
-            return
-        default = result.get("default_provider")
-        tail = (
-            f"; the default is now {default}"
-            if default
-            else "; no search provider is configured"
-        )
-        self._app._writer.post_line(f"Removed search provider {result['removed']!r}{tail}.", "note")
-
-    def _search_error_text(self, err: SnowError, command: str = "/search") -> str:
+    def _show_error(self, err: SnowError) -> None:
         steps = " ".join(err.next_steps or ())
-        text = f"{command}: error[{err.code}]: {err.message}"
-        return f"{text}\n  next: {steps}" if steps else text
+        self._status.update(f"error[{err.code}]: {err.message}" + (f"\n{steps}" if steps else ""))
+
+    def _save(self, operation: Callable[[], dict[str, Any]]) -> None:
+        self.saving = True
+        self._status.update("")
+        self._hints.update("Saving configuration…")
+
+        async def save() -> None:
+            try:
+                result = await asyncio.to_thread(operation)
+            except SnowError as err:
+                self._show_error(err)
+            except Exception:  # A failed write must not expose the credential or end chat.
+                self._status.update("Saving failed. Retry or use 'snow-agent agent search'.")
+            else:
+                self._completed(SearchOutcome(_saved_message(result)))
+                return
+            self.saving = False
+            self._update_hints()
+
+        self.run_worker(save(), group="search-save")
+
+
+def _saved_message(result: dict[str, Any]) -> str:
+    default = result.get("default_provider")
+    if "removed" in result:
+        tail = f"the default is now {default}" if default else "no search provider is configured"
+        return f"Removed search provider {result['removed']!r}; {tail}."
+    if "provider" in result:
+        provider = result["provider"]
+        note = "; it is the default" if default == provider["id"] else ""
+        return (
+            f"Saved the {provider['name']} search credential{note}; WebSearch uses it from now on."
+        )
+    return f"Default search provider: {default}."

@@ -1,12 +1,4 @@
-"""The guided provider setup as a bounded inline modal over the chat.
-
-``ProviderSetupScreen`` mounts the shared ``ProviderSetupFlow`` (see
-``provider_setup``) and dismisses with the run's ``SetupOutcome`` (saved
-models.yaml path, chosen model and thinking intensity).
-``_setup_flow_css`` is the wizard stylesheet both hosts mount — this modal
-and the first-run ``ProviderSetupApp`` in ``setup_app``. No Textual App is
-declared here, so command flows such as ``connect_flow`` may push the modal.
-"""
+"""The full-viewport /connect screen and shared model wizard stylesheet."""
 
 from __future__ import annotations
 
@@ -14,11 +6,13 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.screen import ModalScreen
+from textual.widgets import Static
 
-from .inline_card import CARD_CSS
+from .presentation import heading, muted
 from .provider_setup import (
     ProviderSetupFlow,
     SetupOutcome,
@@ -26,6 +20,7 @@ from .provider_setup import (
     _default_model_lister,
     _default_provider_saver,
 )
+from .search_setup import SearchOutcome, SearchServices, SearchSetupFlow
 
 
 def _setup_flow_css(host: str) -> str:
@@ -84,36 +79,58 @@ def _setup_flow_css(host: str) -> str:
     """
 
 
-class ProviderSetupScreen(ModalScreen[SetupOutcome | None]):
-    """The guided setup pushed as a bounded inline modal over the chat.
-
-    Dismisses with the run's ``SetupOutcome``, or ``None`` when the user
-    cancels from the first step. Esc and ctrl+c share the same back action.
-    """
+class ProviderSetupScreen(ModalScreen[SetupOutcome | SearchOutcome | None]):
+    """Keep each provider type's current step mounted while switching tabs."""
 
     SCOPED_CSS = False
-    CSS = (
-        _setup_flow_css("ProviderSetupScreen")
-        + CARD_CSS
-        + """
-    ProviderSetupScreen > ProviderSetupFlow {
-        max-height: 100vh;
-        overflow-y: auto;
+    CSS = _setup_flow_css("ProviderSetupScreen") + """
+    ProviderSetupScreen {
+        height: 100vh;
+        background: ansi_default;
+        overflow: hidden;
+        padding: 0 1;
+    }
+    #connect-tabs {
+        height: auto;
+        border-bottom: solid $border-blurred;
     }
     ProviderSetupScreen #setup {
-        height: auto;
         padding: 0;
         scrollbar-size: 0 0;
+    }
+    ProviderSetupScreen #setup-title {
+        display: none;
+    }
+    ProviderSetupScreen #setup-body, #search-body {
+        height: 1fr;
+        overflow-y: auto;
+        scrollbar-size: 0 0;
+    }
+    ProviderSetupScreen #setup-body PickerList {
+        height: 1fr;
+        min-height: 1;
     }
     ProviderSetupScreen Input {
         background: transparent;
         padding: 0;
     }
+    #search-key-status {
+        color: $error;
+    }
+    #search-provider-options {
+        margin-top: 1;
+    }
+    #setup-key-hints, .connect-hints {
+        color: $text-muted;
+        border-top: solid $border-blurred;
+        height: auto;
+    }
     """
-    )
 
     BINDINGS = [
-        Binding("escape", "wizard_back", "Back or cancel", show=True),
+        Binding("escape", "wizard_back", "Back or cancel"),
+        Binding("tab", "switch_type(1)", "Next provider type", priority=True),
+        Binding("shift+tab", "switch_type(-1)", "Previous provider type", priority=True),
     ]
 
     def __init__(
@@ -123,21 +140,55 @@ class ProviderSetupScreen(ModalScreen[SetupOutcome | None]):
         catalog_loader: Callable[[], Any] = _default_catalog_loader,
         model_lister: Callable[..., Any] = _default_model_lister,
         saver: Callable[..., Any] = _default_provider_saver,
+        search: SearchServices | None = None,
+        configured: frozenset[str] = frozenset(),
     ) -> None:
-        super().__init__(classes="inline-modal")
-        self._flow = ProviderSetupFlow(
+        super().__init__()
+        models = ProviderSetupFlow(
             config_path=config_path,
-            title="Add a model provider",
+            title="LLM",
             completed=self.dismiss,
             catalog_loader=catalog_loader,
             model_lister=model_lister,
             saver=saver,
             in_chat=True,
+            configured=configured,
         )
+        self._tabs = (
+            ("LLM", models),
+            ("Web Search", SearchSetupFlow(search or SearchServices(), self.dismiss)),
+        )
+        self._active = 0
+
+    def _labels(self) -> Text:
+        line = Text("Connect   " if self.app.size.width >= 44 else "", style="bold")
+        for index, (label, _) in enumerate(self._tabs):
+            if index == self._active:
+                line.append_text(heading(f"[{label}]"))
+            else:
+                line.append_text(muted(f" {label} "))
+            line.append("  ")
+        return line.append_text(muted("tab switch"))
 
     def compose(self) -> ComposeResult:
-        self._flow.add_class("inline-card")
-        yield self._flow
+        yield Static(self._labels(), id="connect-tabs", markup=False)
+        for index, (_, pane) in enumerate(self._tabs):
+            pane.display = index == self._active
+            yield pane
+
+    def on_resize(self) -> None:
+        self.query_one("#connect-tabs", Static).update(self._labels())
+
+    def action_switch_type(self, delta: int) -> None:
+        _, current = self._tabs[self._active]
+        if current.saving:
+            return
+        current.display = False
+        self._active = (self._active + delta) % len(self._tabs)
+        self.query_one("#connect-tabs", Static).update(self._labels())
+        _, pane = self._tabs[self._active]
+        pane.display = True
+        pane.activate()
 
     def action_wizard_back(self) -> None:
-        self._flow.go_back_or_cancel()
+        self._tabs[self._active][1].go_back_or_cancel()

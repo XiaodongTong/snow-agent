@@ -889,7 +889,7 @@ async def _focused_input(app: Any, pilot: Any) -> Any:
 
 def test_command_table_keeps_system_commands_only() -> None:
     names = [cmd["name"] for cmd in CHAT_COMMANDS]
-    assert {"/help", "/model", "/search", "/goal", "/exit"} <= set(names)
+    assert {"/help", "/model", "/connect", "/goal", "/exit"} <= set(names)
     assert not {"/skills", "/skill"} & set(names)
 
 
