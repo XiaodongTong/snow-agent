@@ -325,7 +325,7 @@ def test_without_a_provider_the_tool_reports_how_to_configure_one(
     steps = "\n".join(error["next_steps"])
     assert "snow-agent agent search list" in steps
     assert "snow-agent agent search add --provider ID --api-key-stdin" in steps
-    assert "/search add ID" in steps
+    assert "/connect" in steps and "tab for Web Search" in steps
     assert web.requests == []  # guidance, not a network attempt
 
 

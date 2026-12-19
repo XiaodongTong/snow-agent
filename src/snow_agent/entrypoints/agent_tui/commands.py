@@ -24,14 +24,7 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
         "name": "/connect",
         "action": "_command_connect",
         "usage": "/connect",
-        "description": "add a provider and refresh models",
-    },
-    {
-        "name": "/search",
-        "action": "_command_search",
-        "usage": "/search [add|default|remove ID]",
-        "completion": "/search ",
-        "description": "pick a search provider to add or replace its key",
+        "description": "configure LLM and Web Search providers",
     },
     {
         "name": "/goal",

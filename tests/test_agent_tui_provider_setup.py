@@ -22,7 +22,6 @@ from textual.widgets import Input, OptionList, Static, TextArea
 from _agent_tui_harness import (
     FakeTuiSession,
     WaitCancel,
-    assert_inline_card,
     banner_count,
     focus_and_enter,
     open_model_picker,
@@ -1101,9 +1100,10 @@ def test_connect_wizard_switches_session_to_chosen_model_and_intensity(
             await pilot.press("enter")
             await wait_until(lambda: bool(screen_query(app, "#provider-list")), pilot)
             assert len(app.screen_stack) == 2
-            assert_inline_card(app)
-            title = str(screen_query(app, ".wizard-title").first().content)
-            assert "Add a model provider" in title
+            assert app.screen.outer_size == app.size
+            assert app.screen.query_one("#provider-list").size.height > app.size.height // 2
+            tabs = str(app.screen.query_one("#connect-tabs", Static).content)
+            assert "[LLM]" in tabs and "Web Search" in tabs and "tab switch" in tabs
 
             # provider (extended zhipu row) → base URL → masked key → models
             await select_extended_provider(app.screen, pilot, "zhip", "zhipu")
@@ -1685,3 +1685,47 @@ def test_setup_wizard_minimax_row_offers_and_saves_retained_m27(
     assert provider_doc["models"][1]["reasoning"] is True
     assert "reasoning_options" not in provider_doc["models"][1]
     assert doc["default_model"] == "minimax-cn/MiniMax-M2.7"
+
+
+def test_connect_background_discovery_preserves_other_tab_focus(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path, ws = _seed_config(tmp_path)
+    monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(tmp_path))
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def lister(**kwargs: Any) -> list[Any]:
+        assert kwargs["protocol"] == "anthropic"
+        started.set()
+        await release.wait()
+        return _discovered()
+
+    app, _tools = _make_connect_app(tmp_path, config_path, ws, lister)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(100, 26)) as pilot:
+            await open_connect_wizard(pilot, app)
+            await pilot.press("enter")
+            await type_text(pilot, "custom")
+            await pilot.press("down", "enter")
+            app.screen.query_one("#base-url", Input).value = "https://example.test/v1"
+            await pilot.press("enter")
+            app.screen.query_one("#api-key", Input).value = "model-key"
+            await pilot.press("enter")
+            await wait_until(started.is_set, pilot)
+            await pilot.press("tab", "enter")
+            await type_text(pilot, "partial")
+            release.set()
+            await wait_until(lambda: bool(app.screen.query("#model-list")), pilot)
+            await pilot.pause()
+            assert app.screen.focused.id == "search-key-input"
+            await pilot.press("tab")
+            assert app.screen.focused.id == "model-list"
+            await pilot.press("tab", "x")
+            assert app.screen.focused.value == "partialx"
+            await pilot.press("ctrl+c", "ctrl+c")
+            assert app._input.has_focus and not app._exit_window_open
+            assert "model-key" not in transcript(app) and "partial" not in transcript(app)
+
+    asyncio.run(scenario())

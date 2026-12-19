@@ -54,7 +54,7 @@ from .provider_setup import (
 )
 from .screen_reset import ScreenReset
 from .search_setup import (
-    SearchCommands,
+    SearchServices,
     _default_search_adder,
     _default_search_default_setter,
     _default_search_lister,
@@ -270,10 +270,9 @@ class AgentTuiApp(App[None]):
         self._catalog_loader = catalog_loader
         self._model_lister = model_lister
         self._provider_saver = provider_saver
-        self._search_lister = search_lister
-        self._search_adder = search_adder
-        self._search_default_setter = search_default_setter
-        self._search_remover = search_remover
+        self._search_services = SearchServices(
+            search_lister, search_adder, search_default_setter, search_remover
+        )
         # The activity row only takes a row while it has something to say.
         self._status_widget = Static("", id="status", markup=False)
         self._status_widget.display = False
@@ -339,7 +338,6 @@ class AgentTuiApp(App[None]):
         self._resize_coordinator = InlineResizeCoordinator(self)
         self._model_flow = ModelFlow(self)
         self._connect_flow = ConnectFlow(self)
-        self._search_commands = SearchCommands(self)
         self._session_commands = SessionCommands(self)
         self._project_command = ProjectCommand(self)
 
@@ -781,7 +779,7 @@ class AgentTuiApp(App[None]):
     #
     # Commands that only touch the app's own members live below. The ones with
     # a flow of their own are routed to their module: /model to model_flow,
-    # /connect to connect_flow, /search to search_setup, and /sessions, /resume,
+    # /connect to connect_flow, and /sessions, /resume,
     # /new and /clear to session_commands; /goal, /bg and skills likewise go to
     # goal_commands, background_ui and skill_commands.
 
@@ -826,9 +824,6 @@ class AgentTuiApp(App[None]):
 
     def _command_connect(self, _argument: str) -> None:
         self._connect_flow.run(_argument)
-
-    def _command_search(self, argument: str) -> None:
-        self._search_commands.run(argument)
 
     def _command_project(self, argument: str) -> None:
         self._project_command.run(argument)

@@ -1,10 +1,4 @@
-"""``/connect``: add a model provider from inside the chat.
-
-The guided provider wizard (the first-run flow, as an inline modal) targets
-the models.yaml this session actually loaded; on save the flow reloads the
-document, replaces the picker's entry list and switches the running session
-to the chosen model and thinking intensity.
-"""
+"""Open /connect and apply the selected provider's result to the running chat."""
 
 from __future__ import annotations
 
@@ -12,6 +6,7 @@ from typing import Any
 
 from ...core.errors import SnowError
 from .provider_setup import SetupOutcome
+from .search_setup import SearchOutcome
 from .setup_screen import ProviderSetupScreen
 
 
@@ -24,35 +19,28 @@ class ConnectFlow:
     def run(self, _argument: str) -> None:
         if self._app.turn_running:
             self._app._writer.post_line(
-                "Finish or cancel the current turn before adding a provider.", "note"
+                "Finish or cancel the current turn before configuring providers.", "note"
             )
             return
         self._app._input.set_draft("")
-        self._open_connect_flow()
-
-    def _open_connect_flow(self) -> None:
-        """/connect: the guided provider wizard as a bounded inline modal.
-
-        The wizard shares the first-run flow (same catalog, discovery and
-        merge semantics) and targets the models.yaml this session actually
-        loaded, so ``--config`` and the config-dir environment variable are
-        honoured.
-        """
         self._app.push_screen(
             ProviderSetupScreen(
                 config_path=self._app._config_path,
                 catalog_loader=self._app._catalog_loader,
                 model_lister=self._app._model_lister,
                 saver=self._app._provider_saver,
+                configured=frozenset(entry.provider for entry in self._app._entries),
+                search=self._app._search_services,
             ),
             self._connect_flow_result,
         )
 
     def _connect_flow_result(self, result: Any) -> None:
         self._app._input.focus()
-        if not isinstance(result, SetupOutcome):
-            return  # cancelled or backed out: session and config untouched
-        self._absorb_saved_config(result)
+        if isinstance(result, SearchOutcome):
+            self._app._writer.post_line(result.message, "note")
+        elif isinstance(result, SetupOutcome):
+            self._absorb_saved_config(result)
 
     def _absorb_saved_config(self, outcome: SetupOutcome) -> None:
         """Switch the session to the wizard's choice after /connect saved.

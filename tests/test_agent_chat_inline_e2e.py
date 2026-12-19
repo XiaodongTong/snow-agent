@@ -2101,9 +2101,9 @@ def test_inline_resume_clears_occupied_screen_for_short_target(
         endpoints.stop()
 
 
-@pytest.mark.parametrize("command", ["/search add tavily", "/connect"])
+@pytest.mark.parametrize("category", ["Web Search", "LLM"])
 def test_inline_masked_key_caret_tracks_paste_arrows_and_resize(
-    tmp_path: Path, command: str
+    tmp_path: Path, category: str
 ) -> None:
     endpoints = LocalEndpoints()
     config_dir = tmp_path / "config"
@@ -2117,8 +2117,9 @@ def test_inline_masked_key_caret_tracks_paste_arrows_and_resize(
     vt = _ModeledInlineTerminal(100, 40, lambda data: os.write(master, data))
     key = "masked-caret-" + "a" * 55
     try:
-        _submit(cli, command)
-        if command == "/connect":
+        _submit(cli, "/connect")
+        cli.wait_for("[LLM]")
+        if category == "LLM":
             # The curated provider page is immediate; no catalog wait.
             cli.wait_for("Select a model provider")
             cli.wait_for("Custom endpoint")  # rows rendered
@@ -2127,7 +2128,8 @@ def test_inline_masked_key_caret_tracks_paste_arrows_and_resize(
             cli.send_and_wait("\r", "Step 1/2")
             cli.send_and_wait("\r", "Step 2/2")
         else:
-            cli.wait_for("enter save")
+            cli.send_and_wait("\t", "[Web Search]")
+            cli.send_and_wait("\r", "enter save")
         cli.wait_for_raw(_key_caret("A"))
 
         before = len(cli.raw_output())
