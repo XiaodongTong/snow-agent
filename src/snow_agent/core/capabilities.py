@@ -12,7 +12,7 @@ from __future__ import annotations
 from .command_declarations.agent import AGENT
 from .command_declarations.daemon import DAEMON
 from .command_declarations.delegation import DELEGATE, TASK
-from .command_declarations.general import HELP, INIT, SHELL_INIT, SKILL, UPGRADE
+from .command_declarations.general import HELP, INIT, SKILL, UPGRADE
 from .command_declarations.job import JOB
 from .command_declarations.ops import CONFIG, DOCTOR
 from .command_declarations.resources import COMMAND, EXEC, HOST
@@ -79,7 +79,6 @@ ROOT = CommandDecl(
         INIT,
         SKILL,
         UPGRADE,
-        SHELL_INIT,
         HOST,
         COMMAND,
         EXEC,

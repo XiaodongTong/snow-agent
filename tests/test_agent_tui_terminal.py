@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
 
+import pytest
 from rich.console import Console
 from rich.segment import Segment
 from rich.style import Style
@@ -64,38 +65,104 @@ def test_launch_non_tty_returns_1_with_error(capsys) -> None:
     assert "agent run" in captured.err
 
 
-def test_launch_hands_off_the_moved_workspace_to_the_shell_wrapper(
-    tmp_path, monkeypatch
+@pytest.fixture
+def typed_terminal(monkeypatch):
+    """stdin on a PTY slave; TIOCSTI calls are recorded instead of performed."""
+    import fcntl
+    import termios
+    from types import SimpleNamespace
+
+    master, slave = pty.openpty()
+    state = SimpleNamespace(typed=[], echo_during=[], error=None)
+
+    def record(fd: int, request: int, arg: bytes) -> None:
+        if state.error is not None:
+            raise state.error
+        state.typed.append((fd, request, arg))
+        state.echo_during.append(bool(termios.tcgetattr(slave)[3] & termios.ECHO))
+
+    monkeypatch.setattr(fcntl, "ioctl", record)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(fileno=lambda: slave))
+    yield slave, state
+    os.close(master)
+    os.close(slave)
+
+
+def _typed(state: Any) -> bytes:
+    return b"".join(arg for _, _, arg in state.typed)
+
+
+def test_follow_exit_cwd_types_cd_for_the_shell(typed_terminal, capsys) -> None:
+    import termios
+
+    from snow_agent.core.exit_cwd import follow_exit_cwd
+
+    slave, state = typed_terminal
+    started, final = Path("/where/started"), Path("/where/the chat ended 目录")
+    assert follow_exit_cwd(started, started) is False
+    assert state.typed == [] and capsys.readouterr().out == ""
+
+    assert follow_exit_cwd(started, final) is True
+    assert _typed(state) == "cd '/where/the chat ended 目录'\n".encode()
+    assert {fd for fd, _, _ in state.typed} == {slave}
+    assert {request for _, request, _ in state.typed} == {termios.TIOCSTI}
+    # One byte per call keeps multi-byte path names whole; nothing is echoed.
+    assert all(len(arg) == 1 for _, _, arg in state.typed)
+    assert state.echo_during == [False] * len(state.typed)
+    assert termios.tcgetattr(slave)[3] & termios.ECHO
+    assert capsys.readouterr().out == ""
+
+
+def test_follow_exit_cwd_prints_cd_when_the_terminal_refuses_input(
+    typed_terminal, capsys
 ) -> None:
-    """The wrapper's report file receives the workspace the chat ended in."""
+    import errno
+    import termios
+
+    from snow_agent.core.exit_cwd import follow_exit_cwd
+
+    slave, state = typed_terminal
+    state.error = OSError(errno.EPERM, "not the controlling terminal")
+    final = Path("/where/the chat ended")
+    assert follow_exit_cwd(Path("/where/started"), final) is False
+    assert capsys.readouterr().out == (
+        "To stay in the chat's workspace, run: cd '/where/the chat ended'\n"
+    )
+    assert termios.tcgetattr(slave)[3] & termios.ECHO
+
+
+def test_launch_types_the_chat_workspace_after_the_app_closes(
+    typed_terminal, tmp_path, monkeypatch
+) -> None:
+    """The final workspace is typed once the app and the runtime are closed."""
     from types import SimpleNamespace
 
     from snow_agent.core import agent_models
     from snow_agent.core.agent_runtime import AgentRuntime
+    from snow_agent.core.exit_cwd import exit_cwd_command
     from snow_agent.entrypoints.agent_tui import chat_app
 
+    _slave, state = typed_terminal
     started, final = tmp_path / "started", tmp_path / "final"
     started.mkdir()
     final.mkdir()
-    report = tmp_path / "report"
-    report.touch()
     closed: list[str] = []
     runtime = SimpleNamespace(cwd=started, close_sync=lambda: closed.append("closed"))
 
     class FakeApp:
         def __init__(self, *, runtime) -> None:
-            self.return_code = 0
+            self.return_code = 3
 
         def run(self, **kwargs) -> None:
             runtime.cwd = final  # a /project switch moved the chat
+            assert state.typed == []
 
     monkeypatch.setattr(tui, "_terminal_is_interactive", lambda: True)
     monkeypatch.setattr(agent_models, "load_models_config", lambda path: object())
     monkeypatch.setattr(AgentRuntime, "open", staticmethod(lambda spec: runtime))
     monkeypatch.setattr(chat_app, "AgentTuiApp", FakeApp)
-    monkeypatch.setenv("SNOW_AGENT_EXIT_CWD_FILE", str(report))
-    assert tui.launch([]) == 0
-    assert report.read_text() == f"{final}\n"
+    assert tui.launch([]) == 3
+    assert _typed(state) == exit_cwd_command(final).encode()
     assert closed == ["closed"]
 
 
