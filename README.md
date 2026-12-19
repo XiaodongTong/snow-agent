@@ -31,6 +31,7 @@
 - **内置 Agent Loop（`agent`）**
   - **无参数即用**：交互式终端直接运行 `snow-agent` 即进入内置 Agent TUI，与选定模型流式对话并驱动工具执行；
   - **模型配置**：`models.yaml` 声明 openai / anthropic 协议模型条目（`id`/`provider`/`protocol`/`base_url`/`model`/`api_key_file`），或多供应商 `providers` 段（内联 key + 拉取的模型清单与思考强度选项，支持 `thinking_params` 思考参数映射覆盖与 `headers` 请求头覆盖）；首跑无配置时 TUI 向导或非交互 `agent providers` + `agent setup --provider ID --api-key-stdin`（密钥经 stdin 读取）选择供应商、拉取模型并保存；密钥不进命令行参数、环境变量与日志；`agent models` 离线查看已配置模型目录；
+  - **普通编码请求在当前工作区直接完成**。系统提示将委派限定为用户明确要求交给其他 Agent 或交到后台执行的任务。暂存文件、提交 Git 改动和启动常驻服务也需明确授权。[任务范围与权限](docs/cli-usage.md#默认系统提示与项目指令)
   - **工具与轮次**：Glob / Grep / Read / Write / Edit / Bash 六个工作区工具：文件工具可改写已有文件，找文件与搜内容遵守 `.gitignore`，模型收到的工具结果为纯文本，参数按其他 Agent 的习惯写法自动纠偏；Bash 以工作区根（或 `workdir`）为 cwd 执行 shell 命令；另有 WebFetch（读取网页与文本资源，HTML 转为可读文本；超长正文完整落盘，模型用 Read 按行续读）与 WebSearch（经用户自备凭据的搜索 provider 联网搜索，凭据以 `agent search` 或会话内 `/search` 配置，默认 provider 故障时自动切换）两个联网工具；主会话另有只读的 HistorySearch / HistoryRead，按关键词检索并按原始消息编号回读本会话的历史证据（含已被摘要覆盖的记录）；轮次没有固定请求次数上限。每批工具结果按调用顺序交给模型，由模型决定下一步或给出最终回答。
   - **会话内子 Agent**支持同步取回答复或后台继续执行，默认提供 `explore` 和 `general`，可在配置目录的 `subagent/<角色 ID>/config.yaml` 自定义。仅主 Agent 可派生子会话，子会话屏蔽内置 `snow` skill；后台结果归入父会话，ctrl+c 取消在途子 Agent。[角色配置与调用](docs/cli-usage.md#会话内子-agentsubagent)
   - **模型限额恢复**：短时限流自动重发原请求，套餐长窗口保存已完成的工具结果和恢复时间，重新打开后继续等待或续接。余额或硬预算暂停后可手动继续。见 [模型限额恢复](docs/cli-usage.md#模型限额恢复)。

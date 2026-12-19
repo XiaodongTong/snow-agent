@@ -390,6 +390,27 @@ def test_builtin_snow_body_renders_delegation_targets(catalog_env) -> None:
     assert "delegate submit" in body
 
 
+def test_delegation_scope_is_visible_before_and_after_loading_skills(catalog_env) -> None:
+    tools = _toolset(catalog_env)
+    primer = tools.primer()
+    assert "Only for explicit requests to delegate work" in primer
+    assert "when the user requests a delegation plan" in primer
+    assert "delegate submit" not in primer
+
+    handoff = tools.resolve_skill("/snow delegate this to Codex")
+    assert handoff is not None and handoff.source == "builtin"
+    body = " ".join(handoff.text.split())
+    assert "Submit a task only when the user explicitly requests delegation" in body
+    assert "Starting a daemon requires explicit user authorization" in body
+    assert "does not authorize the caller to stage or commit files" in body
+    assert "delegate submit" in body and "A task ID confirms submission only" in body
+
+    review = tools.resolve_skill("/plan-drafting review my plan")
+    assert review is not None and review.source == "builtin"
+    assert "Drafting or reviewing a plan does not authorize submission" in review.text
+    assert "A review alone does not require a new file" in review.text
+
+
 def test_unreadable_skill_body_maps_to_structured_error(catalog_env) -> None:
     directory = write_skill(catalog_env["global"], "vanishing")
     entry = discover_skills(catalog_env["workspace"]).find("vanishing")

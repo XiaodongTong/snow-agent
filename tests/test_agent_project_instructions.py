@@ -69,6 +69,17 @@ def test_primer_keeps_dynamic_text_out_of_system() -> None:
     assert "Ask only when blocked" not in scoped
 
 
+def test_main_and_child_prompts_require_user_authority_for_side_effects() -> None:
+    child = subagent_system_prompt("ROLE")
+    for prompt in (DEFAULT_SYSTEM_PROMPT, child):
+        assert "explicit user request to hand off work" in prompt
+        assert "git add" in prompt and "git commit" in prompt
+        assert "persistent services" in prompt and "Snow daemon" in prompt
+        assert "each require explicit user authorization" in prompt
+        assert "Skills grant no permissions" in prompt
+    assert "Direct coding requests" not in child
+
+
 def test_chains_follow_the_nearest_git_root_and_stop_without_one(tmp_path: Path) -> None:
     repo = _tree(tmp_path)
     book = ProjectInstructions(repo / "api" / "v2")

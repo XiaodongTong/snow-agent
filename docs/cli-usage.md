@@ -51,7 +51,7 @@ snow-agent host unpair main                        # 被调用方：解除配对
 
 ## 可选：向各 Agent 安装 snow Skill
 
-会加载 Skills 的调用方往往不知道 snow-agent 的存在。`skill` 安装发现用 Skill（名字 `snow`），列出支持的 `--agent` 取值，并引导调用方通过各命令的 `--help` 使用委派。方案文件独立描述需求、约束和验收，目标 Agent、模型与工作流在提交时指定。对 `--workflow coding`（含省略工作流时的默认 `coding`），Skill 指导调用方在 `delegate submit` 成功并取得任务 ID 后即完成委派：多项工作直接继续提交，最后将提交成功的任务 ID 告知用户，默认不跟踪、轮询或等待目标 Agent 执行，也不自动用 `task list/show` 检查进度；`task` 命令保留用于用户主动查询或管理任务。CLI 可以直接使用。安装时只替换 [Skill 模板](../src/snow_agent/skills/snow/SKILL.md) 中的委派目标占位符。
+会加载 Skills 的调用方往往不知道 snow-agent 的存在。`skill` 安装发现用 Skill（名字 `snow`），列出支持的 `--agent` 取值，并引导调用方通过各命令的 `--help` 使用委派。用户明确要求委派、交给其他 Agent 或交到后台执行时，调用方才提交任务。查询任务或起草方案不包含提交权限。方案文件独立描述需求、约束和验收，目标 Agent、模型与工作流在提交时指定。对 `--workflow coding`（含省略工作流时的默认 `coding`），Skill 指导调用方在 `delegate submit` 成功并取得任务 ID 后即完成委派。任务 ID 只证明任务已提交。多项工作直接继续提交，最后将提交成功的任务 ID 告知用户，默认不跟踪、轮询或等待目标 Agent 执行，也不自动用 `task list/show` 检查进度；`task` 命令保留用于用户主动查询或管理任务。CLI 可以直接使用。安装时只替换 [Skill 模板](../src/snow_agent/skills/snow/SKILL.md) 中的委派目标占位符。
 
 ```bash
 snow-agent skill                         # 安装到所有外部目标（八个名字、五个文件）
@@ -584,7 +584,8 @@ snow-agent agent run '补齐 README 的用法说明' --goal --max-rounds 4 --max
 - **硬护栏**：`--max-rounds`（Worker 轮次上限，1–50，默认 8）、`--max-stalls`（连续停滞轮次上限，1–10，默认 2；停滞指本轮无文件改动、无新增通过的检查且 Git 工作区无变化，或失败指纹与上一轮完全相同）、`--max-duration`（累计活跃时长，10s–12h，默认 30m，接受 `30s` / `5m` / `1h` 或裸秒数）任一触达即停，绝不多跑一轮；`--max-duration` 在活跃时长耗尽的当下暂停，在途的模型请求、检查命令或评审随之取消。每个完成的 Worker 轮次照常持久化（限额恢复期间只保存待恢复请求），Reviewer 轮次不入库。等待模型额度恢复的时间不计入活跃时长。
 - **停止与恢复**：护栏停止、Reviewer 判 `blocked`、评审失败、Worker 轮次失败（返回原始错误码）与 Ctrl+C 中断均以退出码 1 返回，`details` 带 `session_id`、`files` 与完整 `goal` 快照（`status` 为 `failed`，含 `stop_reason`、逐轮记录与末轮检查 / 评审）；Ctrl+C 会先终止在途模型请求、检查命令进程组或评审，再返回 `goal_cancelled`。Goal 编排状态不落盘：提高预算重跑时以 `--session <id>` 接续该会话的对话上下文，或 `agent chat --session <id>` 进入会话后用 `/goal` 继续。
 - `--continue` / `--session ID` 与 `agent chat` 语义一致（互斥校验、工作区绑定校验、独占锁、模型回退），恢复后本轮接在该会话完整历史之后执行；`agent chat` 与 `agent run` 创建和消费的会话完全互通。
-- 与 `agent chat` 共用同一套 skill 发现与加载（见下节）：非交互任务同样按描述匹配 skill；普通任务提示词以已发现的 `/<skill-name>` 开头时同样直接加载该 skill，命令后的文本作为任务，落盘的轮次仍记录所键入的命令。会话内子 Agent、Snow 委派与任务管理同样可用。
+- 与 `agent chat` 共用同一套 skill 发现与加载（见下节）：非交互任务同样按描述匹配 skill；普通任务提示词以已发现的 `/<skill-name>` 开头时同样直接加载该 skill，命令后的文本作为任务，落盘的轮次仍记录所键入的命令。会话内子 Agent、Snow 委派与任务管理同样可用。普通编码请求在当前工作区直接完成，委派和启动常驻服务的授权范围见[默认系统提示与项目指令](#默认系统提示与项目指令)。
+- 普通 `agent run` 的 `ok: true` 表示会话正常结束。`files` 列出文件工具记录的改动，可能不含脚本生成的文件。需要自动验收产物时，可通过 `--goal` 和 `--check` 指定检查命令。
 - 文本模式 stdout 先输出答案再输出改动文件清单与归属会话：`files:` 行加每行 `  <path> (<change>)`（`change` 为 `created`/`modified`），无改动输出 `no files changed`；供应商上报了流式用量时输出 `usage: in … · out … · total … [· cached … · reasoning … · ctx <p>% (x/y)]`（未上报则省略，不打印误导性零值），同时输出 `session: <id>`；`--json` 成功输出 `{schema_version, ok, session_id, model:{id, provider, model}, reply, files, usage}`（`files` 为 `[{path, change}]`，按首次改动顺序、先新建后修改保持 `created`；`usage` 为 `{input_tokens, output_tokens, total_tokens, cached_input_tokens, cache_creation_input_tokens, reasoning_tokens, requests, provider_reported, context_tokens, context_window, context_percent, context_source, summary}`，`summary` 单列摘要及其核查的 `requests`、各 token 字段及 `provider_reported`，已包含在累计值中，`context_source` 为 `provider`（供应商上报）/`estimated`（有效视图估算）/`unknown`；发生模型回退时附加 `model_fallback_from`；Goal 运行另带 `goal:{goal_id, status, stop_reason, current_round, rounds_completed, max_rounds, stalls, max_stalls, elapsed_seconds, max_duration_seconds, checks, review, rounds, pending_steering}`，其中 `checks` 为末轮检查 `[{command, exit_code, timed_out, passed, duration_ms, stdout_excerpt, stderr_excerpt, truncated}]`、`review` 为末轮裁决 `{verdict, summary, gaps, evidence, parse_fallback}` 或 `null`、`rounds` 为逐轮 `[{round_no, files, checks, review, stalled, duration_ms, steering_applied}]`），失败走统一错误信封，已发生模型请求时终态错误的 `details.usage` 包含与成功结果同一形状的累计和摘要用量；跟踪器尚无请求时不附带，未知用量不写成 0，本轮改动文件在 `details.files`（同形状），失败轮次不写库。文本模式下 Goal 成功时在答案之后、`files:` 之前依次输出 `goal: achieved (k/N rounds, Ts)`、末轮每条检查 `check [i/n] ok|failed (exit <code>|timed out, <ms>ms): <命令>` 与 `review [<裁决>]: <摘要>`（至多 5 行 `  gap: …`）。
 
 ### 持久化会话（agent sessions）
@@ -628,7 +629,7 @@ snow-agent agent sessions delete s-9a1b2c3d4e5f6071
 - 同名 skill 按「项目级 > 全局 > 内置」覆盖，只保留生效条目及其来源；同一层内的重名按扫描顺序保留首个条目。frontmatter 缺失、YAML 损坏、`SKILL.md` 不可读或超过 256 KiB、断链或循环链接的目录被单独跳过并记录 `agent_skill_scan` 诊断，不影响其他 skill 与会话启动；skill 目录符号链接断链、循环或指向非目录时同样单独跳过并记录诊断。
 - Snow 在会话建立时扫描目录，模型看到的清单含生效的名称、来源、`SKILL.md` 路径和描述，需要时由模型用常规文件工具（如 `Read`）读取正文与配套文件，不单设 skill 工具。
 - 直接调用：`/{skill-name} [参数]` 由 Snow 解析 skill 名，把该 skill 的正文、所在目录和命令后的文本一并作为当次任务交给模型。`agent chat` 在 `/` 候选里列出每个生效的 `/{skill-name}` 及其来源（见「agent chat」）；运行中提交的调用按 Queue 通道排在当前轮次之后。`agent run` 的普通任务提示词以已发现的 `/<skill-name>` 开头时同样直接加载。与系统命令同名的 skill 不进入候选（系统命令保留名称与行为），仍可由模型按描述加载。
-- 内置 skill 随包交付三个并自动物化到 `<配置目录>/builtin/skills/`：`snow`（单一事实源为[安装模板](../src/snow_agent/skills/snow/SKILL.md)，同步落盘时动态渲染当前委派目标清单与工作流约束，与 `snow-agent skill` 安装到外部 Agent 的版本不漂移，直接 `Read` 即可拿到已渲染正文；指导通过 `snow` / `snow-agent` CLI 的逐级 `--help`、`--json` 与真实任务 ID 委派和管理任务；**子 Agent 会话继承主会话范围并屏蔽内置 `snow`**，不出现在其摘要、`/snow` 解析及普通 `Read`（含符号链接）中，独立的项目级或全局同名 `snow` 照常可用）、`skill-creator`（指导用文件工具创建或更新 skill：按实际任务说明用途与适用范围，写入带 `name`、`description` 的 `SKILL.md`，按需补充脚本或参考资料，落盘后读回核对；含 `references/skill-format.md`）、`plan-drafting`（指导起草自包含的委派方案文档）。
+- 内置 skill 随包交付三个并自动物化到 `<配置目录>/builtin/skills/`：`snow`（单一事实源为[安装模板](../src/snow_agent/skills/snow/SKILL.md)，同步落盘时动态渲染当前委派目标清单与工作流约束，与 `snow-agent skill` 安装到外部 Agent 的版本不漂移，直接 `Read` 即可拿到已渲染正文；指导通过 `snow` / `snow-agent` CLI 的逐级 `--help`、`--json` 与真实任务 ID 委派和管理任务；**子 Agent 会话继承主会话范围并屏蔽内置 `snow`**，不出现在其摘要、`/snow` 解析及普通 `Read`（含符号链接）中，独立的项目级或全局同名 `snow` 照常可用）、`skill-creator`（指导用文件工具创建或更新 skill：按实际任务说明用途与适用范围，写入带 `name`、`description` 的 `SKILL.md`，按需补充脚本或参考资料，落盘后读回核对；含 `references/skill-format.md`）、`plan-drafting`（按需起草或评审自包含的委派方案，仅评审时无需新建文件，提交任务另需明确的委派请求）。
 
 ### 会话内子 Agent（Subagent）
 
@@ -655,6 +656,13 @@ tag: blue
 ### 默认系统提示与项目指令
 
 `agent chat`、`agent run` 和 Goal Worker 的主会话 system 以固定英文提示词开头。模型在用户请求范围内自行判断是否调用工具、选用哪些工具及其顺序。提示词要求遵循适用的项目指令、保留已有改动、验证变更，默认用用户的语言交付，并区分事实、推断和未知。Plan 模式下，Plan 指令接在这段提示词之后。工作区路径、技能摘要和聊天规则放在随后的 user 消息里，不进入 system。子会话使用角色自己的 system 指令，并附带一段作用域说明：父会话已经装入的规则不能代替子会话自己的发现，也不能授权写入。Goal Reviewer 和摘要请求不使用这段主提示词，也不自动装入项目指令。
+
+普通编码请求由内置 Agent 在当前工作区直接完成。要求交付可运行的改动时，仅生成方案或取得委派任务 ID 不算完成。主、子会话的系统提示都限定了以下权限。
+
+- 通过 Snow CLI 或外部 Agent 委派工作需要用户明确要求委派、交给其他 Agent 或交到后台执行。会话内的 `Subagent` 和 Bash 命令转后台仍按各自的工具契约执行。
+- 自行暂存文件（`git add`）、提交改动（`git commit`）或启动常驻服务（含 `snow-agent daemon start`）均需用户明确授权。委派请求本身不授权调用方手动操作 Git 或启动服务。执行端的 `coding` 工作流仍负责受控提交。
+
+这些权限由提示词和技能说明传达，Bash 仍以当前用户的权限执行命令。
 
 工作区内的 `AGENTS.md` 按目录链生效。Snow 从启动目录向上只检查最近的 `.git` 目录或文件（不读取其内容，不执行 git），以该目录为项目根；没有标记时项目根就是启动目录，不读取更上层的指令。链上再遇到 `.git` 时从那里重新起算。只读取根到目标目录上的普通 UTF-8 `AGENTS.md`（允许 BOM），不递归扫描。符号链接、设备、管道、无法解码、无权读取或单文件超过 64 KiB 时，该链不可用并说明路径和恢复办法。一次请求里指令正文去重后不超过 128 KiB。
 

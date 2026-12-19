@@ -1,16 +1,21 @@
 ---
 name: snow
 description: >-
-  Delegate work to coding agents ({{DELEGATION_AGENT_PROSE}}) and manage
-  delegated tasks via the Snow CLI.
+  Only for explicit requests to delegate work to a coding agent
+  ({{DELEGATION_AGENT_PROSE}}), hand it off as a background task,
+  or check or manage delegated tasks via the Snow CLI.
 ---
 
 # snow
 
-Use the local `snow` / `snow-agent` CLI (same entrypoint), run through your
-shell tool, to delegate work to other coding agents and, when the user asks,
-to check or manage those tasks. Do not invent flags or workflows from
-memory—discover them with layered `--help`.
+Submit a task only when the user explicitly requests delegation or a
+background handoff. Direct coding requests stay in the current workspace.
+Inspecting tasks or drafting a plan does not authorize submission.
+The coding workflow manages its own Git commits. Delegation does not
+authorize the caller to stage or commit files manually.
+
+The local `snow` / `snow-agent` CLI has two names for the same entrypoint.
+Discover its flags and workflows with layered `--help`.
 
 ## Delegation targets
 
@@ -58,20 +63,22 @@ result to land on the branch you started from.
    submit a plan
 3. `snow-agent task --help` — list / show / cancel / pause / delete /
    resume / report
-4. `snow-agent daemon --help` — ensure the task daemon is running on the
-   execution host
+4. `snow-agent daemon status` — check the execution host's daemon locally.
+   Starting a daemon requires explicit user authorization. If it is stopped
+   and startup is unauthorized, report the blocker.
 5. Prefer `--json` when you need structured output
 
 Layered `--help` is the source of truth for arguments, errors, and next steps.
 
-## Coding work: submit, then move on
+## Explicit coding delegation
 
-For coding work (`--workflow coding`, also the default when `--workflow` is
+For delegated coding work (`--workflow coding`, also the default when `--workflow` is
 omitted), the delegating agent's work is done when the task is successfully
 submitted: run `snow-agent delegate submit`, take the returned task ID, and
 continue. When there are multiple coding tasks to delegate, submit the
 remaining ones directly instead of waiting, then report the successfully
-submitted task IDs to the user.
+submitted task IDs to the user. A task ID confirms submission only. It is
+not evidence that the requested changes have landed.
 
 After submission, do not track, poll, or wait for the target agent to finish,
 and do not automatically run `snow-agent task list` or `snow-agent task show`

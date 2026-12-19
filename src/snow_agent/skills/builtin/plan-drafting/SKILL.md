@@ -1,15 +1,15 @@
 ---
 name: plan-drafting
 description: >-
-  Draft or review a self-contained plan for delegation to a coding agent.
+  Draft or review a self-contained handoff plan when the user requests
+  a delegation plan or explicitly asks to delegate work to a coding agent.
 ---
 
 # plan-drafting
 
-A delegated agent never sees this conversation. The plan file is its entire
-brief, so it must be self-contained and unambiguous. Write it to a Markdown
-file in the workspace with the Write tool, then submit it with the `snow`
-skill's delegation flow.
+A delegated agent never sees this conversation. Its brief must be
+self-contained and unambiguous. For a requested plan file, write Markdown
+in the workspace. A review alone does not require a new file.
 
 ## Gather what the plan needs
 
@@ -43,4 +43,6 @@ via Snow.
 - Are the acceptance criteria checkable without this conversation?
 - Is anything missing that the user said verbally? Ask before writing it in.
 
-Then follow the `snow` skill to submit the file and report the task ID.
+Drafting or reviewing a plan does not authorize submission. The `snow`
+skill covers submission only when the user explicitly requests delegation
+or a background handoff.
