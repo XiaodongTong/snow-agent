@@ -155,6 +155,8 @@ snow-agent agent sessions list                     # 查看、检视与删除已
 
 在聊天中输入 `/project`，按名称或路径搜索本地 Git 仓库，按 `enter` 在所选仓库开启新会话。首次扫描后复用缓存，新建或移动仓库后可在选择器中按 `ctrl+r` 刷新。经 `/project` 换过目录再退出时，shell 会停在该目录，无需额外配置。
 
+聊天回复或 Plan 方案中出现 `mermaid` 代码块时，Snow 会生成离线预览。点击链接或将 `file://` 地址粘贴到本机浏览器，可缩放图表、复制源码或导出 SVG 和 PNG。在终端按 `ctrl+o` 也能查看源码。
+
 在 `agent chat` 里按 `ctrl+v` 粘贴剪贴板图片。macOS 终端用 `⌘V` 插入临时 `pasted-image-*.png` 路径时，Snow 自动将它作为图片附上。可单独发送或配合文字提问。用 `←` / `→` 选中整张图片，按 `backspace` 或 `delete` 删除。请选择支持图片输入的模型。图片随会话保存在本机。
 
 每轮完整结束的对话会持久化到配置目录独立的 `agent_sessions.sqlite3`（与委派任务存储完全隔离）；`agent chat` / `agent run` 均可用 `--continue` 或 `--session <id>` 恢复上下文继续对话，TUI 内用 `/resume` 浏览和恢复当前工作区历史，左右翻页、上下选行；另有 `/sessions`、`/new`、`/clear` 管理会话。

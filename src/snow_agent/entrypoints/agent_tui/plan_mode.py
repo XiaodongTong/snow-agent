@@ -23,7 +23,6 @@ from textual.widgets import Input, Static
 from ...core.agent_plan import (
     AUTO,
     PLAN,
-    PLAN_TOOL,
     QUESTION_TOOL,
     InteractionRequest,
 )
@@ -395,11 +394,9 @@ class PlanModeHost:
         if pending is None or request is None or pending.id != request.id:
             self._card.dismiss(None)
 
-    def before_card(self, name: str, arguments: dict[str, Any]) -> None:
+    def before_card(self, _name: str, _arguments: dict[str, Any]) -> None:
         """An interactive tool is starting: the card covers the live region, so
         print what belongs to the scrollback first and settle the page."""
-        if name == PLAN_TOOL:
-            self._app._writer.show_plan(str(arguments.get("plan") or ""))
         self._app._turn_tail.flush()
 
     def open_request(self, request: InteractionRequest) -> None:

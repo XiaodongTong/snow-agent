@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'unsafe-inline' file:; img-src data: blob: file:; base-uri 'none'; form-action 'none'">
+<title>Mermaid · Snow</title>
+<link rel="icon" href="assets/snow.svg">
+<link rel="stylesheet" href="assets/viewer.css">
+<script defer src="assets/mermaid.min.js"></script>
+<script defer src="assets/viewer.js"></script>
+</head>
+<body>
+<header>
+  <img src="assets/snow.svg" width="25" height="25" alt="">
+  <strong>Snow</strong>
+  <span id="kind">Mermaid</span>
+  <div class="actions">
+    <button id="sourceBtn" aria-expanded="false" aria-controls="panel" title="View source">
+      <svg viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5m-4-14-2 18"/></svg>
+      <span>Source</span>
+    </button>
+    <button id="theme" title="Switch theme">
+      <svg viewBox="0 0 24 24"><path d="M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z"/></svg>
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/></svg>
+    </button>
+    <button id="exportBtn" aria-expanded="false" aria-controls="exports" disabled>
+      <svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>
+      Export
+      <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div id="exports" hidden>
+      <button id="svg">Download SVG</button>
+      <button id="png">Download PNG</button>
+    </div>
+  </div>
+</header>
+<main>
+  <section id="canvas" aria-label="Diagram">
+    <div id="drawing"></div>
+    <div id="error" role="alert" hidden></div>
+    <div id="tools" hidden>
+      <button id="out" title="Zoom out" aria-label="Zoom out"><svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg></button>
+      <button id="scale" title="Actual size">100%</button>
+      <button id="in" title="Zoom in" aria-label="Zoom in"><svg viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></svg></button>
+      <i></i>
+      <button id="fit" title="Fit to view"><svg viewBox="0 0 24 24"><path d="M3 9V4h5m8 0h5v5M3 15v5h5m8 0h5v-5"/><rect x="8" y="9" width="8" height="6" rx="1"/></svg></button>
+      <button id="full" title="Toggle fullscreen"><svg viewBox="0 0 24 24"><path d="M9 3H3v6m0-6 7 7m5-7h6v6m0-6-7 7M3 15v6h6m-6 0 7-7m5 7h6v-6m0 6-7-7"/></svg></button>
+    </div>
+  </section>
+  <aside id="panel" hidden>
+    <div><strong>Mermaid</strong><button id="copy">Copy</button>
+      <button id="close" title="Close source"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+    </div>
+    <pre><code id="source">{{source}}</code></pre>
+  </aside>
+</main>
+<div id="notice" role="status" hidden></div>
+</body>
+</html>

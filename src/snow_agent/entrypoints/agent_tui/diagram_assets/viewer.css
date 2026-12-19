@@ -1,0 +1,75 @@
+:root {
+  color-scheme: light;
+  --paper: #fff;
+  --field: #f8fafd;
+  --dot: #dce3ec;
+  --ink: #1c283b;
+  --sub: #57667b;
+  --line: #e1e6ee;
+  --hover: #eff3f9;
+  --blue: #246cd8;
+  --shadow: 0 4px 16px #293f6310, 0 1px 3px #293f630d;
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+:root.dark {
+  color-scheme: dark;
+  --paper: #19212e;
+  --field: #111823;
+  --dot: #263245;
+  --ink: #ecf1fa;
+  --sub: #b2bfd4;
+  --line: #2c3a50;
+  --hover: #25344b;
+  --blue: #8cbaff;
+  --shadow: 0 4px 24px #03081038;
+}
+* { box-sizing: border-box }
+[hidden], .dark #theme svg:first-child, :root:not(.dark) #theme svg:last-child { display: none }
+body { margin: 0; height: 100dvh; display: flex; flex-direction: column; background: var(--paper); color: var(--ink) }
+header, .actions, #tools, aside div { display: flex; align-items: center }
+header { height: 64px; padding: 0 24px; gap: 9px; border-bottom: 1px solid var(--line); z-index: 2 }
+header strong { font-size: 17px; font-weight: 650; letter-spacing: -.6px }
+#kind { margin-left: 8px; padding-left: 17px; color: var(--sub); border-left: 1px solid var(--line); font-size: 13px }
+.actions { margin-left: auto; gap: 6px; position: relative }
+button {
+  display: flex; justify-content: center; align-items: center; gap: 8px;
+  font: inherit; font-size: 13px; font-weight: 500;
+  color: var(--sub); padding: 0 9px; height: 34px; background: transparent;
+  border: 0; border-radius: 7px; cursor: pointer; transition: background .14s;
+}
+button:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px }
+button:hover, button[aria-expanded=true] { background: var(--hover); color: var(--ink) }
+button:disabled { opacity: .45; cursor: default }
+button svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linejoin: round; stroke-linecap: round }
+#exportBtn { margin-left: 6px; background: var(--ink); color: var(--paper); padding: 0 11px; font-weight: 550 }
+#exportBtn:hover { opacity: .88 }
+#exportBtn svg:last-child { width: 13px }
+#exports, #tools, #notice { position: absolute; background: var(--paper); box-shadow: var(--shadow); border: 1px solid var(--line); border-radius: 12px; padding: 5px }
+#exports { top: 42px; right: 0 }
+#exports button { width: 100%; white-space: nowrap }
+main { flex: 1; display: flex; min-height: 0 }
+#canvas {
+  flex: 1; position: relative; min-width: 0; overflow: hidden; touch-action: none;
+  background: radial-gradient(circle, var(--dot) .82px, transparent 1px) center / 20px 20px var(--field);
+}
+#drawing { position: absolute; transform-origin: 0 0; user-select: none; cursor: grab }
+#drawing:active { cursor: grabbing }
+#drawing svg { display: block; max-width: none !important; pointer-events: none }
+#tools { left: 50%; bottom: 24px; transform: translateX(-50%); gap: 2px }
+#tools i { height: 18px; margin: 0 4px; border-left: 1px solid var(--line) }
+#scale { min-width: 58px; color: var(--ink); font-variant-numeric: tabular-nums }
+aside { width: min(38%, 480px); border-left: 1px solid var(--line); display: flex; flex-direction: column }
+aside div { padding: 12px 14px 12px 22px; border-bottom: 1px solid var(--line) }
+#copy { margin-left: auto; color: var(--blue) }
+pre { margin: 0; padding: 20px 22px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.8 ui-monospace, monospace }
+#error { position: absolute; inset: 12%; margin: auto; height: fit-content; max-height: 76%; overflow: auto; max-width: 500px; background: var(--paper); border: 1px solid var(--line); border-radius: 12px; padding: 24px; white-space: pre-wrap; overflow-wrap: anywhere }
+#notice { bottom: 92px; left: 50%; transform: translateX(-50%); padding: 8px 14px; font-size: 13px }
+@media (max-width: 700px) {
+  header { padding: 0 12px; height: 54px; gap: 6px }
+  #kind, #sourceBtn span { display: none }
+  .actions { gap: 0 }
+  #exportBtn { margin-left: 2px }
+  main { flex-direction: column }
+  aside { width: 100%; height: 42%; border: none; border-top: 1px solid var(--line) }
+  #tools { bottom: 12px }
+}
