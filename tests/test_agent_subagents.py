@@ -252,6 +252,9 @@ def test_sync_subagents_use_isolated_history_and_enforce_role_tools(tmp_path, mo
     events = asyncio.run(turn(session, "ROOT PRIVATE"))
     assert isinstance(events[-1], TurnFinished)
     assert events[-1].reply == "parent conclusion"
+    assert {f.path: f.change for f in events[-1].files} == {
+        "created.txt": "created", "note.txt": "modified",
+    }
     assert tool_events(events)["one"]["data"]["status"] == "completed"
     assert tool_events(events)["one"]["data"]["role"] == "explore"
     paired = tool_events(events)

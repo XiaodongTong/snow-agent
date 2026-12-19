@@ -16,7 +16,6 @@ from ..context import (
 )
 from ..goal.errors import goal_stop_error
 from ..state import RuntimeOutcome
-from .single_turn import files_payload
 
 
 def _current_usage(binding: SessionBinding, view: TurnView) -> Any:
@@ -58,7 +57,7 @@ def _evaluate_goal_completion(
             model_fallback_from=binding.info.model_fallback_from,
         )
     snap = machine.snapshot()
-    all_files = files_payload(binding.changed_files())
+    all_files = tuple(task.files)
     if task.persist_error is not None:
         err = task.persist_error
         attach_requested_usage(err.details, usage)

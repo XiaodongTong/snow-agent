@@ -125,14 +125,10 @@ _STREAM_CHUNK_BYTES = 64 * 1024
 
 @dataclass(frozen=True)
 class FileChange:
-    """One file a tool changed this session, as a display posix path.
+    """A created or modified file, identified by its POSIX path.
 
-    The path is workspace-relative for files inside the workspace and a
-    normalized absolute posix path for files outside it. ``change`` is
-    ``"created"`` for a file newly written by Write and ``"modified"`` for
-    an existing file overwritten by Write or rewritten by Edit. First
-    change wins: a file created and then modified in the same session
-    stays ``created``.
+    Turn results use workspace-relative paths. The direct Write/Edit
+    ledger also accepts absolute paths for targets outside the workspace.
     """
 
     path: str
@@ -510,9 +506,8 @@ class WorkspaceTools:
     def record_change(self, rel: str, change: str) -> None:
         """Record the first change to ``rel``; later changes keep the original kind.
 
-        The single change ledger of one session: the file tools (Write,
-        Edit) record here, so a file created and then modified in the same
-        session is still reported as ``created``.
+        The direct tool ledger preserves the first kind across a session.
+        Turn results separately compare the workspace in TurnChanges.
         """
         if all(existing.path != rel for existing in self._changes):
             self._changes.append(FileChange(rel, change))

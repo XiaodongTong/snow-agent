@@ -372,7 +372,8 @@ def test_cli_budget_block_requires_manual_resume_without_rerunning_the_tool(tmp_
         assert len(endpoint.chat_requests) == 2
         code, payload = run("--session", sid)
         assert code == 0
-        assert payload["files"] == []  # Bash writes are outside the file ledger.
+        assert details["files"] == payload["files"] == [{"path": "runs", "change": "created"}]
+        assert list(store.show_session(sid)["turns"][0].files) == payload["files"]
         assert endpoint.chat_requests[1] == endpoint.chat_requests[2]
         assert (tmp_path / "runs").read_text() == "once\n"
         assert store.load_session(sid).pending is None

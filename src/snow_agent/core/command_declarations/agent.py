@@ -466,9 +466,12 @@ AGENT_RUN = _leaf(
         " session's own workspace applies unless --cwd names exactly that"
         " directory); one session can only be open in one process at a time."
         " Sessions created here and in 'agent chat' are fully interchangeable."
+        " The files list includes workspace changes from Write, Edit, Bash"
+        " and subprocesses, including untracked files. Bounded scans skip"
+        " ignored paths, .git and symlinks and may miss changes in large trees."
         " Text output is the answer, then"
         " 'files:' with one '  <path> (<change>)' line per changed file in"
-        " first-change order, or 'no files changed' when the turn made none,"
+        " first-observed order, or 'no files changed' when the turn made none,"
         " then a compact 'usage: ...' token summary line when the provider"
         " reported streaming usage, and a final 'session: <id>' line naming"
         " the saved session."
@@ -702,10 +705,8 @@ AGENT_RUN = _leaf(
         ),
     ),
     side_effects=(
-        "The model can create and modify files inside the workspace directory"
-        " via the Write and Edit tools and run shell commands there via the"
-        " Bash tool; paths outside the workspace and .git, .env and configured"
-        " key files are refused. Every finished turn is written to the"
+        "The model can write files and run Bash commands with your permissions."
+        " The files list covers the workspace only. Every finished turn is written to the"
         " built-in agent session store (agent_sessions.sqlite3 under the"
         " configuration directory) and holds an exclusive lock file for the"
         " session while it runs. WebFetch and WebSearch contact the URLs the"

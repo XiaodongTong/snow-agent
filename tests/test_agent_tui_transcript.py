@@ -895,14 +895,19 @@ def test_files_note_aggregates_turn_diff_stats_and_aligns_columns() -> None:
         TextDelta("Done.\n"),
         TurnFinished(
             "Done.\n",
-            (FileChange("src/new.py", "created"), FileChange("AGENTS.md", "modified")),
+            (
+                FileChange("src/new.py", "created"),
+                FileChange("AGENTS.md", "modified"),
+                FileChange("bash.txt", "modified"),
+            ),
         ),
     )
-    tail = rec.lines[-3:]
+    tail = rec.lines[-4:]
     assert tail == [
-        "Changed 2 files",
+        "Changed 3 files",
         "  │ A  src/new.py  +3",
         "  │ M  AGENTS.md   +1 -2",
+        "  │ M  bash.txt",
     ]
 
 

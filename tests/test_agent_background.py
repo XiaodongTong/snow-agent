@@ -514,7 +514,10 @@ models:
     call_bg = AdapterToolCall(
         call_id="c_run_bg",
         name="Bash",
-        arguments={"command": "echo $$ > run.pid; sleep 1.4; echo run-bg-ok", "timeout": 1},
+        arguments={
+            "command": "echo $$ > run.pid; sleep 1.4; echo ready > late.txt; echo run-bg-ok",
+            "timeout": 1,
+        },
     )
     adapter = _ScriptedAdapter(
         [
@@ -532,6 +535,12 @@ models:
         str(ws),
     )
     assert result["reply"] == "final summary after bg completed"
+    assert result["files"] == [
+        {"path": "run.pid", "change": "created"},
+        {"path": "late.txt", "change": "created"},
+    ]
+    turns = services.agent_sessions_show(result["session_id"])["turns"]
+    assert [t["files"] for t in turns] == [[item] for item in result["files"]]
     assert len(adapter.requests) == 3
     third_req = "\n".join(
         p.text for m in adapter.requests[2] for p in m.parts if isinstance(p, TextPart)

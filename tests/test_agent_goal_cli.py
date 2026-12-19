@@ -248,6 +248,7 @@ def test_goal_achieved_with_check_no_review(
             e,
             [
                 ("write", "summary.md", "created by the goal\n"),
+                ("call", "Bash", {"command": "cp summary.md copy.md"}),
                 ("say", "wrote summary.md"),
             ],
         )
@@ -273,7 +274,10 @@ def test_goal_achieved_with_check_no_review(
     assert goal["checks"][0]["passed"] is True
     assert goal["checks"][0]["exit_code"] == 0
     assert goal["review"] is None
-    assert any(item["path"] == "summary.md" for item in payload["files"])
+    assert payload["files"] == goal["rounds"][0]["files"] == [
+        {"path": "summary.md", "change": "created"},
+        {"path": "copy.md", "change": "created"},
+    ]
     assert payload["session_id"].startswith("s-")
     # The finished worker turn was persisted like a normal run's turn.
     listing = services.agent_sessions_list(cwd=str(workspace))

@@ -686,3 +686,45 @@ def test_session_wording_never_leaks_into_task_commands(
     code, out, _ = cli(capsys, "agent", "run", "--help")
     assert code == 0
     assert "task list" not in out
+
+
+@pytest.mark.parametrize(
+    ("name", "before", "command", "after", "change"),
+    [
+        ("win.ini", b"owner=ops\r\nmode=old\r\n", "sed 's/old/new/' win.ini > tmp && mv tmp win.ini",
+         b"owner=ops\r\nmode=new\r\n", "modified"),
+        ("note.txt", b"retain", "printf done > note.txt", b"done", "modified"),
+        ("new.txt", None, "printf new > new.txt", b"new", "created"),
+        ("keep.txt", b"same", "printf same > keep.txt", b"same", None),
+    ],
+)
+def test_bash_changes_in_unborn_repo_match_run_and_session(
+    models_yaml, workspace, monkeypatch, capsys, name, before, command, after, change
+):
+    from test_agent_goal_cli import StepAdapter
+
+    subprocess.run(["git", "init", "-q"], cwd=workspace, check=True)
+    target = workspace / name
+    steps = [("call", "Bash", {"command": command}), ("say", "done")]
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda entry, *_: StepAdapter(entry, steps))
+    args = ("agent", "run", "--config", str(models_yaml), "--cwd", str(workspace), "run")
+    for structured in (True, False):
+        if before is not None:
+            target.write_bytes(before)
+        else:
+            target.unlink(missing_ok=True)
+        if structured:
+            code, result = json_out(capsys, *args, "--json")
+            assert code == 0, result
+            expected = [{"path": name, "change": change}] if change else []
+            assert result["files"] == expected
+            code, saved = json_out(
+                capsys, "agent", "sessions", "show", result["session_id"], "--json"
+            )
+            assert code == 0
+            assert saved["turns"][0]["files"] == expected
+        else:
+            code, output, _ = cli(capsys, *args)
+            assert code == 0
+            assert (f"  {name} ({change})" if change else "no files changed") in output
+        assert target.read_bytes() == after

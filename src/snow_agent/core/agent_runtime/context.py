@@ -80,10 +80,6 @@ class SessionBinding:
         mgr = self.background_manager()
         return mgr is not None and bool(mgr.has_pending_deliveries)
 
-    def changed_files(self) -> tuple[Any, ...]:
-        fn = getattr(self.tools, "changed_files", None)
-        return tuple(fn()) if callable(fn) else ()
-
     def adopt(
         self,
         session: Any,
@@ -313,9 +309,11 @@ class TaskAccumulator:
             self.error = result.error
 
     def record_worker(self, result: TurnExecutionResult | None) -> None:
-        if result is not None and result.outcome == "finished":
+        if result is None:
+            return
+        merge_file_entries(self.files, result.files)
+        if result.outcome == "finished":
             self.reply = result.reply
-            merge_file_entries(self.files, result.files)
             if result.persist_error is not None:
                 self.persist_error = result.persist_error
 

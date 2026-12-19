@@ -31,6 +31,7 @@ from snow_agent.core import (
     agent_loop,
     agent_recovery,
     agent_transport_retry,
+    agent_workspace_changes,
     model_adapter,
     model_anthropic,
     model_openai,
@@ -668,11 +669,7 @@ def test_turn_runs_until_final_answer_without_request_cap(tmp_path, monkeypatch)
 
 
 def test_turn_events_carry_created_and_modified_files(tmp_path, monkeypatch):
-    """Terminal events list Write-created and Edit-modified files in order.
-
-    Files that a Bash command changed are shell-side edits and stay out of
-    the list. Failed and cancelled turns report the same kind of diff.
-    """
+    """Terminal events include both direct writes and subprocess changes in order."""
 
     def seeded_workspace(name: str) -> Path:
         root = tmp_path / name
@@ -697,8 +694,7 @@ def test_turn_events_carry_created_and_modified_files(tmp_path, monkeypatch):
         arguments={"command": "printf 'shell-side' > untracked.txt"},
     )
 
-    # Success: both changes listed in first-change order; the Bash-written
-    # file is a shell-side edit and stays untracked.
+    # The terminal event extends the ordered, direct Write/Edit ledger.
     root = seeded_workspace("success")
     script = [
         _tool_request(write_call),
@@ -714,15 +710,17 @@ def test_turn_events_carry_created_and_modified_files(tmp_path, monkeypatch):
     assert finished.files == (
         FileChange("out/new.md", "created"),
         FileChange("notes/a.md", "modified"),
+        FileChange("untracked.txt", "created"),
     )
     assert (root / "untracked.txt").read_text(encoding="utf-8") == "shell-side"
-    assert tools.changed_files() == finished.files
+    assert tools.changed_files() == finished.files[:2]
 
     # Failure: the changes made before the failure are reported too.
     root = seeded_workspace("failure")
     script = [
         _tool_request(write_call),
         _tool_request(edit_call),
+        _tool_request(bash_call),
         SnowError("model_auth_failed", "rejected"),
     ]
     failed_session, _fake, _tools = _make_session(root, monkeypatch, script)
@@ -732,6 +730,7 @@ def test_turn_events_carry_created_and_modified_files(tmp_path, monkeypatch):
     assert events[-1].files == (
         FileChange("out/new.md", "created"),
         FileChange("notes/a.md", "modified"),
+        FileChange("untracked.txt", "created"),
     )
 
     # Cancellation: the diff of the executed calls survives the cancel.
@@ -1225,6 +1224,9 @@ def test_cancel_during_running_bash_interrupts_command(tmp_path, monkeypatch):
     assert isinstance(events[0], ToolCallStarted)
     assert not any(isinstance(event, ToolCallFinished) for event in events)
     assert isinstance(events[-1], TurnCancelled)
+    assert set(events[-1].files) == {
+        FileChange("self.pid", "created"), FileChange("child.pid", "created"),
+    }
     self_pid, child_pid = _wait_pid_files(tmp_path)
     _wait_pid_gone(self_pid)
     _wait_pid_gone(child_pid)
@@ -3492,3 +3494,58 @@ def test_loop_session_id_generated_and_stable_across_model_switch(tmp_path, monk
 def test_loop_session_uses_persisted_id(tmp_path):
     session = AgentSession(OPENAI_ENTRY, WorkspaceTools(tmp_path), session_id="s-persisted01")
     assert session.adapter.session_id == "s-persisted01"
+
+
+def test_turn_files_merge_tools_by_first_change_and_reset_between_turns(tmp_path, monkeypatch):
+    (tmp_path / "old").write_bytes(b"original")
+    create = AdapterToolCall("c1", "Bash", {"command": "printf one > z"})
+    write = AdapterToolCall("c2", "Write", {"file_path": "a", "content": "a"})
+    edit = AdapterToolCall("c3", "Edit", {
+        "file_path": "z", "old_string": "one", "new_string": "two",
+    })
+    shell = AdapterToolCall("c4", "Bash", {"command": "printf b >> a; printf replaced > old"})
+    again = AdapterToolCall("c5", "Write", {"file_path": "a", "content": "again"})
+    session, _, _ = _make_session(tmp_path, monkeypatch, [
+        _tool_request(create, write, edit, shell), _final("one"),
+        _tool_request(again), _final("two"),
+        _tool_request(again), _final("same"),
+    ])
+    assert _collect(session)[-1].files == (
+        FileChange("z", "created"), FileChange("a", "created"), FileChange("old", "modified"),
+    )
+    assert _collect(session)[-1].files == (FileChange("a", "modified"),)
+    assert _collect(session)[-1].files == ()
+
+
+def test_workspace_files_filter_ignored_git_symlinks_and_transient_changes(tmp_path, monkeypatch):
+    root = tmp_path / "ws"
+    (root / ".git/info").mkdir(parents=True)
+    (root / ".git/info/exclude").write_text("excluded\n")
+    (root / ".gitignore").write_text("build/\n*.log\n")
+    (root / "link").symlink_to(tmp_path, target_is_directory=True)
+    (root / "alias").symlink_to(tmp_path / "external")
+    (root / "keep").write_bytes(b"same")
+    calls = [
+        AdapterToolCall("one", "Write", {"file_path": "build/skip", "content": "ignored"}),
+        AdapterToolCall("two", "Write", {"file_path": "../external", "content": "outside"}),
+        AdapterToolCall("three", "Write", {"file_path": "keep", "content": "new"}),
+        AdapterToolCall("four", "Bash", {"command": (
+            "touch excluded .git/internal ignored.log link/out; printf changed > alias; "
+            "printf same > keep; touch tmp; rm tmp; mkdir sub; printf ok > sub/.hidden"
+        )}),
+    ]
+    session, _, _ = _make_session(root, monkeypatch, [_tool_request(*calls), _final("done")])
+    assert _collect(session)[-1].files == (FileChange("sub/.hidden", "created"),)
+    assert (tmp_path / "external").read_bytes() == b"changed"
+
+
+def test_budget_does_not_invent_creations_or_lose_direct_writes(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent_workspace_changes, "MAX_ENTRIES", 1)
+    (tmp_path / "existing").write_text("untouched")
+    (tmp_path / "other").write_text("untouched")
+    write = AdapterToolCall("w", "Write", {"file_path": "new", "content": "abc"})
+    shell = AdapterToolCall("s", "Bash", {"command": "true"})
+    session, _, _ = _make_session(tmp_path, monkeypatch, [
+        _tool_request(shell, write), _final("done"),
+    ])
+    assert _collect(session)[-1].files == (FileChange("new", "created"),)

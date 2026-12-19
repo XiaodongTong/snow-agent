@@ -136,7 +136,7 @@ class TurnFinished:
 
     ``files`` lists what the turn changed (``FileChange`` entries with
     ``path`` and ``change`` of ``"created"`` / ``"modified"``), in
-    first-change order; shell-side edits are not tracked. ``usage`` carries
+    first-observed order, including subprocess writes. ``usage`` carries
     the session usage snapshot at turn end, or ``None`` when the running
     session predates usage tracking.
     """

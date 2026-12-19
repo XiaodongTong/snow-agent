@@ -65,6 +65,7 @@ from .agent_tool_schemas import HISTORY_SCHEMAS
 from .agent_tools import FileChange, WorkspaceTools
 from .agent_transport_retry import TransportRetries
 from .agent_usage import ContextUsageSnapshot, SessionUsageTracker, resolve_context_window
+from .agent_workspace_changes import Snapshot, TurnChanges
 from .errors import SnowError
 from .model_adapter import (
     AssistantDone,
@@ -129,6 +130,7 @@ class AgentSession:
             reset_project()
         self._limits = limits if limits is not None else LoopLimits()
         self._inbox = inbox if inbox is not None else SessionInbox()
+        self._background_snapshot: Snapshot | None = None
         self._background = getattr(tools, "background", None)
         if self._background is not None:
             bind_seq = getattr(self._background, "bind_seq_provider", None)
@@ -478,7 +480,7 @@ class AgentSession:
         overflow_size = None
         retried = False
         snapshot = self.conversation_history
-        before_files = self._tools.changed_files()
+        changes = TurnChanges(getattr(self._tools, "root", None), self._background_snapshot)
         self._usage_tracker.begin_turn()
         # A fresh event per turn keeps the flag bound to the running loop
         # and drops stale cancellation requests from between turns.
@@ -496,9 +498,9 @@ class AgentSession:
         recovery = pending.recovery if pending is not None else None
         earlier_files = pending.files if pending is not None else ()
 
-        def files() -> tuple[FileChange, ...]:
+        async def files(*, final: bool = True) -> tuple[FileChange, ...]:
             return (*earlier_files, *(
-                item for item in self._turn_files(before_files) if item.path not in earlier_paths
+                item for item in await changes.refresh(final=final) if item.path not in earlier_paths
             ))
 
         earlier_paths = {item.path for item in earlier_files}
@@ -513,10 +515,11 @@ class AgentSession:
             committed = True
             return self._usage_tracker.finish_turn()
 
-        def save_boundary() -> None:
+        async def save_boundary(saved_files: tuple[FileChange, ...] | None = None) -> None:
             if save_recovery is not None and recovery is not None:
                 save_recovery(PendingRequest(
-                    recovery, self.conversation_history[len(snapshot):], files(),
+                    recovery, self.conversation_history[len(snapshot):],
+                    saved_files if saved_files is not None else await files(final=False),
                     display_text if display_text is not None else user_text,
                     self.mode, recovery_owner,
                 ))
@@ -559,7 +562,7 @@ class AgentSession:
                     report_retry = False
                 if self._cancel_event.is_set():
                     yield await self._cancel_turn(
-                        snapshot, before_files, injected_steers, turn_token
+                        snapshot, changes, injected_steers, turn_token
                     )
                     return
                 if self._inbox.has_steers:
@@ -567,7 +570,7 @@ class AgentSession:
                     # of waiting for a recovery deadline.
                     steers = self._drain_steers_at_safe_boundary(injected_steers)
                     if steers:
-                        save_boundary()
+                        await save_boundary()
                         yield SteerInjected(items=steers)
                 attempted = False
                 async for progress in compactor.process(
@@ -583,20 +586,20 @@ class AgentSession:
                     injected_steers, turn_token, include_bg=attempted
                 )
                 if events:
-                    save_boundary()
+                    await save_boundary()
                     for ev in events:
                         yield ev
                     request = compactor.prepare(self._history, self._primer_count, request.tools)
                 if self._cancel_event.is_set():
                     yield await self._cancel_turn(
-                        snapshot, before_files, injected_steers, turn_token
+                        snapshot, changes, injected_steers, turn_token
                     )
                     return
                 if overflow_size is not None:
                     if request.budget.input_tokens >= overflow_size:
                         err = context_overflow()
-                        yield self._fail_turn(
-                            err.code, err.message, err.next_steps, snapshot, before_files,
+                        yield await self._fail_turn(
+                            err.code, err.message, err.next_steps, snapshot, changes,
                             injected_steers, turn_token,
                         )
                         return
@@ -624,7 +627,7 @@ class AgentSession:
                         )
                         if event is _CANCELLED:
                             yield await self._cancel_turn(
-                                snapshot, before_files, injected_steers, turn_token
+                                snapshot, changes, injected_steers, turn_token
                             )
                             return
                         if event is _STEER_REQUESTED:
@@ -683,7 +686,7 @@ class AgentSession:
                         continue
                     recovery = schedule_retry(failure.signal, recovery)
                     if recovery.waiting:
-                        save_boundary()
+                        await save_boundary()
                         retry_at = recovery.retry_at
                         report_retry = True
                         continue
@@ -697,34 +700,35 @@ class AgentSession:
                     # Preserve the paired request on an indefinite quota pause or
                     # a different provider failure during recovery.
                     recovery = replace(recovery, waiting=False)
-                    save_boundary()
+                    saved_files = await files()
+                    await save_boundary(saved_files)
                     self._commit_background(turn_token)
                     self._restore_history(snapshot)
                     self._usage_tracker.rollback_turn()
                     yield TurnFailed(
-                        failure.code, failure.message, failure.next_steps, files(),
+                        failure.code, failure.message, failure.next_steps, saved_files,
                         usage=self._usage_tracker.snapshot(), recovery=recovery,
                     )
                     return
                 if failure is not None:
-                    yield self._fail_turn(
+                    yield await self._fail_turn(
                         failure.code,
                         failure.message,
                         failure.next_steps,
                         snapshot,
-                        before_files,
+                        changes,
                         injected_steers,
                         turn_token,
                     )
                     return
                 if assistant_message is None:
-                    yield self._fail_turn(
+                    yield await self._fail_turn(
                         "model_stream_interrupted",
                         f"The response stream of model {self._entry.id!r} ended"
                         " without a complete assistant message.",
                         ("Retry the task; if it persists, switch models.",),
                         snapshot,
-                        before_files,
+                        changes,
                         injected_steers,
                         turn_token,
                     )
@@ -763,16 +767,20 @@ class AgentSession:
                 if not batch:
                     if self._cancel_event.is_set():
                         yield await self._cancel_turn(
-                            snapshot, before_files, injected_steers, turn_token
+                            snapshot, changes, injected_steers, turn_token
                         )
                         return
                     events = self._drain_boundary(injected_steers, turn_token)
                     if events:
-                        save_boundary()
+                        await save_boundary()
                         for ev in events:
                             yield ev
                         continue
-                    yield TurnFinished("".join(text_parts), files(), usage=commit())
+                    finished_files = await files()
+                    if self._cancel_event.is_set():
+                        yield await self._cancel_turn(snapshot, changes, injected_steers, turn_token)
+                        return
+                    yield TurnFinished("".join(text_parts), finished_files, usage=commit())
                     return
 
                 completed: dict[int, dict[str, Any]] = {}
@@ -790,11 +798,15 @@ class AgentSession:
                         async for event in batch_stream:
                             if isinstance(event, ToolCallStarted):
                                 yield event
+                                if event.arguments is not None and not self._cancel_event.is_set():
+                                    await changes.before_tool(event.name)
                                 continue
                             call = batch[event.index]
                             duration_ms = timer.record_tool(event.start, event.end)
                             bounded = event.result
                             completed[event.index] = bounded
+                            if call.name in ("Write", "Edit") and bounded.get("ok"):
+                                changes.record_write(bounded.get("data", {}))
                             yield ToolCallFinished.from_result(
                                 call, bounded, duration_ms, event.display
                             )
@@ -803,13 +815,13 @@ class AgentSession:
                 except Exception:  # noqa: BLE001 - a broken tool round must
                     # not escape the loop and corrupt the session state
                     self._interrupt_tools()
-                    yield self._fail_turn(
+                    yield await self._fail_turn(
                         "tool_execution_failed",
                         "Tool batch processing failed unexpectedly; the turn was"
                         " stopped and the conversation restored.",
                         ("Retry the task; if it persists, simplify it.",),
                         snapshot,
-                        before_files,
+                        changes,
                         injected_steers,
                         turn_token,
                     )
@@ -819,7 +831,7 @@ class AgentSession:
                     # call's result was discarded): the snapshot restore keeps
                     # the protocol history free of half-paired tool calls.
                     yield await self._cancel_turn(
-                        snapshot, before_files, injected_steers, turn_token
+                        snapshot, changes, injected_steers, turn_token
                     )
                     return
                 metrics = timer.metrics(
@@ -837,7 +849,7 @@ class AgentSession:
                     project.observe(len(self._history) - self._primer_count)
                 for ev in self._drain_boundary(injected_steers, turn_token):
                     yield ev
-                save_boundary()
+                await save_boundary()
         except SnowError:
             self._restore_history(snapshot)
             self._usage_tracker.rollback_turn()
@@ -845,7 +857,7 @@ class AgentSession:
         except asyncio.CancelledError:
             self._interrupt_tools()
             yield await self._cancel_turn(
-                snapshot, before_files, injected_steers, turn_token
+                snapshot, changes, injected_steers, turn_token
             )
         except GeneratorExit:
             if committed:
@@ -860,6 +872,12 @@ class AgentSession:
         finally:
             self._running = False
             self._set_tools_turn_token(None)
+            # Retain the exit observation across the idle gap until the last
+            # background completion has been delivered to a turn.
+            bg = self._background
+            self._background_snapshot = (
+                changes.current if bg and (bg.has_running or bg.has_pending_deliveries) else None
+            )
             if not committed:
                 self._requeue_background(turn_token)
 
@@ -975,13 +993,13 @@ class AgentSession:
             return ()
         return self._background.terminate_turn(turn_token)
 
-    def _fail_turn(
+    async def _fail_turn(
         self,
         code: str,
         message: str,
         next_steps: Sequence[str],
         snapshot: tuple[NeutralMessage, ...],
-        before_files: tuple[FileChange, ...],
+        changes: TurnChanges,
         injected_steers: list[InboxItem],
         turn_token: object,
     ) -> TurnFailed:
@@ -992,7 +1010,7 @@ class AgentSession:
             code,
             message,
             next_steps=tuple(next_steps),
-            files=self._turn_files(before_files),
+            files=await changes.refresh(final=True),
             rolled_back_steers=tuple(injected_steers),
             usage=self._usage_tracker.snapshot(),
             rolled_back_notifications=rolled_bg,
@@ -1001,7 +1019,7 @@ class AgentSession:
     async def _cancel_turn(
         self,
         snapshot: tuple[NeutralMessage, ...],
-        before_files: tuple[FileChange, ...],
+        changes: TurnChanges,
         injected_steers: list[InboxItem],
         turn_token: object,
     ) -> TurnCancelled:
@@ -1011,7 +1029,7 @@ class AgentSession:
         terminated_bg = self._terminate_turn_background(turn_token)
         await self._settle_subagents()
         return TurnCancelled(
-            self._turn_files(before_files),
+            await changes.refresh(final=True),
             rolled_back_steers=tuple(injected_steers),
             usage=self._usage_tracker.snapshot(),
             rolled_back_notifications=rolled_bg,
@@ -1043,12 +1061,3 @@ class AgentSession:
             self._history.append(neutral_user_message(item.model_text()))
         injected.extend(steers)
         return steers
-
-    def _turn_files(self, before: tuple[FileChange, ...]) -> tuple[FileChange, ...]:
-        """Files this turn changed (diff of the tool ledger against ``before``)."""
-        earlier = {change.path for change in before}
-        return tuple(
-            change
-            for change in self._tools.changed_files()
-            if change.path not in earlier
-        )
