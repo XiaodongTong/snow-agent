@@ -64,6 +64,41 @@ def test_launch_non_tty_returns_1_with_error(capsys) -> None:
     assert "agent run" in captured.err
 
 
+def test_launch_hands_off_the_moved_workspace_to_the_shell_wrapper(
+    tmp_path, monkeypatch
+) -> None:
+    """The wrapper's report file receives the workspace the chat ended in."""
+    from types import SimpleNamespace
+
+    from snow_agent.core import agent_models
+    from snow_agent.core.agent_runtime import AgentRuntime
+    from snow_agent.entrypoints.agent_tui import chat_app
+
+    started, final = tmp_path / "started", tmp_path / "final"
+    started.mkdir()
+    final.mkdir()
+    report = tmp_path / "report"
+    report.touch()
+    closed: list[str] = []
+    runtime = SimpleNamespace(cwd=started, close_sync=lambda: closed.append("closed"))
+
+    class FakeApp:
+        def __init__(self, *, runtime) -> None:
+            self.return_code = 0
+
+        def run(self, **kwargs) -> None:
+            runtime.cwd = final  # a /project switch moved the chat
+
+    monkeypatch.setattr(tui, "_terminal_is_interactive", lambda: True)
+    monkeypatch.setattr(agent_models, "load_models_config", lambda path: object())
+    monkeypatch.setattr(AgentRuntime, "open", staticmethod(lambda spec: runtime))
+    monkeypatch.setattr(chat_app, "AgentTuiApp", FakeApp)
+    monkeypatch.setenv("SNOW_AGENT_EXIT_CWD_FILE", str(report))
+    assert tui.launch([]) == 0
+    assert report.read_text() == f"{final}\n"
+    assert closed == ["closed"]
+
+
 
 def test_ime_aware_xterm_parser_sequences() -> None:
     """Verify Kitty associated-text IME commits, release ignore and modifyOtherKeys."""

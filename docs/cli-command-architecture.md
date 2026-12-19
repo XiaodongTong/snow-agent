@@ -1,6 +1,6 @@
 # snow-agent CLI 命令体系与模块划分方案
 
-> **状态：现行设计文档**。已交付 `help`、`init`、`skill`、`upgrade`、`host`、`command`、`exec`（契约见第 2、3—8、13 节）、委派链路 `delegate`、`task`、`daemon`（契约见第 10—11 节）、内置 Agent Loop `agent`（契约见第 12 节）、运维命令 `config`、`doctor`（契约见第 9 节）与自动化 `job`（契约见第 9 节）；树中其余顶层命令为规划中，调用返回结构化 `not_available` 错误。
+> **状态：现行设计文档**。已交付 `help`、`init`、`skill`、`upgrade`、`shell-init`、`host`、`command`、`exec`（契约见第 2、3—8、13 节）、委派链路 `delegate`、`task`、`daemon`（契约见第 10—11 节）、内置 Agent Loop `agent`（契约见第 12 节）、运维命令 `config`、`doctor`（契约见第 9 节）与自动化 `job`（契约见第 9 节）；树中其余顶层命令为规划中，调用返回结构化 `not_available` 错误。
 > **AI Native 目标**：所有核心功能提供语义明确的 Subcommand、分层 Help、机器可读能力描述、结构化结果与可查询状态。人类、外部 Agent 和 Snow 内置 Agent 复用同一份能力定义及执行逻辑。
 
 ## 1. 产品定位与约束
@@ -25,6 +25,7 @@ snow-agent
 ├── init                 初始化本地配置
 ├── skill                向已验证 Skill 目录的 Agent 安装可选的 snow 发现 Skill
 ├── upgrade              把当前安装更新到 PyPI 最新稳定版（--check 只查询）
+├── shell-init           输出 zsh / bash 包装函数：聊天中换过工作区时，退出后 shell 停在该目录
 ├── host                 设备配对管理（调用方 pair/list/show/remove；被调用方 paired/unpair）
 │   └── pair | list | show | remove | paired | unpair
 ├── command              注册可复用的本机 CLI 入口
@@ -45,7 +46,7 @@ snow-agent
 └── agent                providers | setup | models | rules | search | sessions | chat | run（Snow 内置 Agent，已交付）
 ```
 
-当前可用子树为 `help`、`init`、`skill`、`upgrade`、`host`（pair|list|show|remove|paired|unpair）、`command`（add|list|show|check|run|remove）、`exec`、`delegate`（submit|targets|models）、`task`（list|show|cancel|pause|delete|resume|report）、`daemon`（start|stop|status）、`agent`（providers|setup|models|rules|search|sessions|chat|run）、`job`（add|list|show|enable|disable|run-now|history|remove）、`config`（path|show） 与 `doctor`；其余顶层命令（`mcp`）调用即返回 `not_available`。
+当前可用子树为 `help`、`init`、`skill`、`upgrade`、`shell-init`、`host`（pair|list|show|remove|paired|unpair）、`command`（add|list|show|check|run|remove）、`exec`、`delegate`（submit|targets|models）、`task`（list|show|cancel|pause|delete|resume|report）、`daemon`（start|stop|status）、`agent`（providers|setup|models|rules|search|sessions|chat|run）、`job`（add|list|show|enable|disable|run-now|history|remove）、`config`（path|show） 与 `doctor`；其余顶层命令（`mcp`）调用即返回 `not_available`。
 
 ### upgrade
 
@@ -61,6 +62,14 @@ snow-agent
 - `upgrade_check_failed` 的 `details.reason` 是底层错误文本（URL 用户信息已去掉），不是只有异常类名；系统证书库给出的拒绝原因使用操作系统的语言。当前安装可原地升级（`can_upgrade`）时，`next_steps` 追加安装器自己的升级命令。
 - 成功后当前进程仍是旧代码。`daemon_running` 为真时，调度器要 `daemon stop` 后再 `daemon start` 才加载新代码；已经在跑的 Worker 把当前轮次跑完。
 - `--check` 在有新版本但不能自动替换时仍成功退出：`can_upgrade` 为 false，`blocker` 为上面的错误码。真正执行升级时同一情况改为该错误码的失败结果。
+
+### shell-init
+
+子进程改不了父 shell 的工作目录，所以聊天用 `/project` 换过目录后要让 shell 跟随，需要一段 shell 侧的包装。`snow shell-init` 向 stdout 输出 zsh 与 bash 通用的函数定义，在 `~/.zshrc` 或 `~/.bashrc` 里 `eval "$(snow shell-init)"` 后生效，其他 shell 不支持。`--json` 返回 `{schema_version, ok, script}`。
+
+- 包装把 `snow` 与 `snow-agent` 包成同名 shell 函数，经 `command` 调用真实入口。每次调用用 `mktemp` 在 `TMPDIR`（未设置时 `/tmp`）建一个私有临时文件，把它的路径经 `SNOW_AGENT_EXIT_CWD_FILE` 交给这条命令，结束后删除。
+- 只有交互聊天读取这个变量：`agent chat` 与无参数的 `snow` 正常退出时，聊天最后的工作区与启动时不同才把该目录写进文件（只写已存在的普通文件）；相同或变量未设置时不写。
+- 包装在文件非空且其中的目录仍存在时 `cd` 过去，命令的退出码原样返回，变量不留在 shell 环境里。
 
 ## 3. 任意 Agent 仅通过 help 即可自主操作
 
@@ -438,7 +447,7 @@ snow-agent agent run '从 notes/ 生成 summary.md' --goal --check 'test -s summ
 
 ## 14. 分阶段交付与验收
 
-**P0 — 命令复用/设备配对/基础 Scheduler**：`help`、`init`、`host`、`exec`、`command`、`job`、`task` 最小集、`daemon`、`config`、`doctor`。其中 `help`、`init`、`skill`、`upgrade`、`host`（配对）、`command`、`exec`（本机）、委派链路 `task`、`daemon`（含 `--port` 监听）、内置 Agent `agent` 与运维自动化三件套 `job`、`config`、`doctor` 均已交付（`job` 为 interval/cron 采集-粗筛-动作闭环，`config` 只读脱敏，`doctor` 离线诊断树）。验收为外部 Agent 只靠帮助完成设备配对、跨设备委派、持久命令注册、Job 创建与任务查询。
+**P0 — 命令复用/设备配对/基础 Scheduler**：`help`、`init`、`host`、`exec`、`command`、`job`、`task` 最小集、`daemon`、`config`、`doctor`。其中 `help`、`init`、`skill`、`upgrade`、`shell-init`、`host`（配对）、`command`、`exec`（本机）、委派链路 `task`、`daemon`（含 `--port` 监听）、内置 Agent `agent` 与运维自动化三件套 `job`、`config`、`doctor` 均已交付（`job` 为 interval/cron 采集-粗筛-动作闭环，`config` 只读脱敏，`doctor` 离线诊断树）。验收为外部 Agent 只靠帮助完成设备配对、跨设备委派、持久命令注册、Job 创建与任务查询。
 
 **P1 — 持久委派与项目串行流程（已交付）**：任务持久化（SQLite）、Daemon/Worker 双进程、内部项目队列、preflight 既有改动自动提交、分阶段上报、有限补报循环与崩溃恢复；已交付 Snow / Codex / OpenCode / Claude Code / Antigravity / ZCode / Grok Build 七个 Adapter，跑通实现与自测 → CLI 校验上报 → CLI 受控提交 → 核验 → 下一任务闭环。`--workflow` 默认 `coding`（兼容旧名 `code-change`）；`free` 对全部目标只运行提示词并在末尾追加上报说明、不进入提交阶段。查看与恢复收敛到 task list/show/cancel/resume。验收分两层：完整本机闭环场景矩阵（单任务、同项目 B/C 串行、漏报补报同会话续接、无变更结项、查询与取消、崩溃恢复）以脚本化假 CLI（conftest 的 `fake_opencode_bin` / `fake_claude_bin` / `fake_agy_bin` / `fake_zcode_bin` / `fake_cursor_bin` / `fake_grok_bin`）驱动真实 daemon/Worker/SQLite/IPC 纳入 pytest，共享矩阵在 `tests/_agent_matrix.py`；Codex 已以当前契约通过真实 CLI 的单任务与无变更闭环，其他目标的当前契约真实闭环仍待逐个补测（见 [docs/design.md](design.md)）。幂等键去重与崩溃恢复经同一设施验证；HTTP 配对转发经本机回环双部署与 CLI 双设备端到端验收。
 
