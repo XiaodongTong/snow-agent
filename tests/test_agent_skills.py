@@ -32,6 +32,7 @@ from snow_agent.core.agent_loop import (
     TurnCancelled,
     TurnFinished,
 )
+from snow_agent.core.agent_plan import PLAN
 from snow_agent.core.agent_skills import (
     _BUILTIN_DIR,
     _SNOW_TEMPLATE,
@@ -409,6 +410,41 @@ def test_delegation_scope_is_visible_before_and_after_loading_skills(catalog_env
     assert review is not None and review.source == "builtin"
     assert "Drafting or reviewing a plan does not authorize submission" in review.text
     assert "A review alone does not require a new file" in review.text
+
+
+def test_plan_drafting_leaves_the_plan_file_to_submitplan_in_a_plan_session(catalog_env) -> None:
+    """The builtin skill stays in a Plan session and no longer asks for a file there.
+
+    GitHub #22: the skill told the model to write a plan into the workspace,
+    which turned an approved plan into an extra ``plans/…`` file next to its
+    implementation. It is still listed and loadable in Plan mode, next to the
+    project's own plan skills; its body defers to the ``SubmitPlan`` decision
+    there and keeps the file workflow for delegation.
+    """
+    write_skill(catalog_env["project"], "release-plan", "Project release checklist.")
+    tools = AgentTools(catalog_env["workspace"], config_dir=catalog_env["config_dir"], mode=PLAN)
+    listed = {entry.name: entry for entry in tools.list_skills().entries}
+    assert listed["plan-drafting"].source == "builtin" and "release-plan" in listed
+    assert tools.resolve_skill("/release-plan 1.2") is not None
+    loaded = tools.resolve_skill("/plan-drafting draft a handoff plan")
+    assert loaded is not None and loaded.source == "builtin"
+    body = " ".join(loaded.text.split())
+    assert "In a session that offers `SubmitPlan` (interactive Plan mode)" in body
+    assert "the user's choice on its card is the only authority" in body
+    assert "Implementing and saving are alternatives" in body
+    assert "after an implement decision the plan text is not saved anywhere" in body
+    assert (
+        "a plan file is written only after a save decision, to the path its tool result names"
+        in body
+    )
+    # The delegation use is unchanged: without SubmitPlan, a requested plan is a file.
+    assert "when the user asks for a plan file, write the Markdown in the workspace" in body
+    # The plain Read the model uses to load a skill says the same as the command.
+    read = tools.execute("Read", {"file_path": str(listed["plan-drafting"].path)})
+    assert "Implementing and saving are alternatives" in _text(read)
+    auto = AgentTools(catalog_env["workspace"], config_dir=catalog_env["config_dir"])
+    handoff = auto.resolve_skill("/plan-drafting draft a handoff plan")
+    assert handoff is not None and handoff.text == loaded.text
 
 
 def test_unreadable_skill_body_maps_to_structured_error(catalog_env) -> None:

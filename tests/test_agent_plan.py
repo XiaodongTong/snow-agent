@@ -702,6 +702,66 @@ def test_an_approved_plan_switches_to_auto_inside_the_turn_and_is_implemented(
     assert seen[0].suggested_path == "docs/plans/cache.md"
 
 
+def test_an_implemented_plan_leaves_no_plan_file_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An approved plan is implemented, never also saved (GitHub #22).
+
+    The user's request names a path to save the plan to and so does the
+    SubmitPlan call. ``execute`` means the other alternative, and the result
+    has to say so: it names the choice, carries no path to write to and
+    keeps the plan text out of the workspace. Snow itself creates nothing at
+    the suggested path, so the turn ends with the plan's changes alone.
+    """
+    (tmp_path / "app.ini").write_text("banner=old\n", encoding="utf-8")
+
+    def script(entry: ModelEntry, history: Any, schemas: list[dict]) -> Any:
+        paired = results(history)
+        if not paired:
+            return [
+                ToolCall(
+                    "p1",
+                    PLAN_TOOL,
+                    {
+                        "plan": "# Banner\nSet `banner=spring` in app.ini.",
+                        "suggested_path": "plans/banner.md",
+                    },
+                )
+            ]
+        data = paired["p1"]["data"]
+        note = data["note"]
+        assert data["decision"] == "execute" and "path" not in data
+        assert "chose to implement it, not to save it as a file" in note
+        assert "do not write the plan text to any file" in note
+        if "e1" not in paired:
+            return [
+                ToolCall(
+                    "e1",
+                    "Edit",
+                    {
+                        "file_path": "app.ini",
+                        "old_string": "banner=old",
+                        "new_string": "banner=spring",
+                    },
+                )
+            ]
+        assert paired["e1"]["ok"] is True
+        return "banner is spring"
+
+    install_adapter(monkeypatch, script)
+    tools = AgentTools(tmp_path, config_dir=tmp_path / "config")
+    session = AgentSession(ENTRY, tools, primer=tools.primer())
+    _seen, host = handoff_host(tools, session, {"decision": "execute"})
+    tools.interaction.bind(host)
+    session.set_mode(PLAN)  # the chat's entry point: tools and primer together
+    events = turn(session, "Save the plan to plans/banner.md and change app.ini")
+    assert isinstance(events[-1], TurnFinished) and events[-1].reply == "banner is spring"
+    assert (tmp_path / "app.ini").read_text(encoding="utf-8") == "banner=spring\n"
+    assert not (tmp_path / "plans").exists()
+    assert [change.path for change in events[-1].files] == ["app.ini"]
+    assert tools.mode == session.mode == AUTO
+
+
 def test_saving_the_plan_hands_off_with_the_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

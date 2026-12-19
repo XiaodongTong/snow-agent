@@ -13,6 +13,11 @@ and adds two tools no other session has:
   implementation, approves it for saving to a file, or keeps planning with
   feedback.
 
+Implementing and saving are alternatives, and the result says which one the
+user chose. After ``execute`` the plan text stays out of the workspace, so
+the turn leaves only the changes the plan calls for; after ``save`` it is
+written to the chosen path and nothing else changes.
+
 Both tools run on the loop's worker thread and block on
 :class:`InteractionChannel` until the host (the chat TUI) hands back what the
 user chose, or the turn is interrupted. The channel only exists where a user
@@ -285,8 +290,11 @@ def answer_result(tool: str, answer: dict[str, Any] | None) -> dict[str, Any]:
     feedback = (answer or {}).get("feedback")
     notes = {
         "execute": (
-            "The user approved the plan. The session is now in Auto mode with the"
-            " full tool set: implement the plan now."
+            "The user approved the plan and chose to implement it, not to save it"
+            " as a file. The session is now in Auto mode with the full tool set:"
+            " implement the plan now. The suggested path was only for the save"
+            " option, which the user did not choose: do not write the plan text to"
+            " any file. Create or change only what the plan's work requires."
         ),
         "save": (
             "The user approved the plan and switched to Auto mode only to save it."

@@ -8,8 +8,17 @@ description: >-
 # plan-drafting
 
 A delegated agent never sees this conversation. Its brief must be
-self-contained and unambiguous. For a requested plan file, write Markdown
-in the workspace. A review alone does not require a new file.
+self-contained and unambiguous. A review alone does not require a new file.
+
+## When a plan becomes a file
+
+- In a session that offers `SubmitPlan` (interactive Plan mode) the plan goes
+  through that tool, and the user's choice on its card is the only authority.
+  Implementing and saving are alternatives: after an implement decision the
+  plan text is not saved anywhere, and a plan file is written only after a
+  save decision, to the path its tool result names.
+- Otherwise, when the user asks for a plan file, write the Markdown in the
+  workspace as described below.
 
 ## Gather what the plan needs
 
