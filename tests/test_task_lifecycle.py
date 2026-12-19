@@ -9,13 +9,14 @@ the store- and core-level rules they rely on.
 from __future__ import annotations
 
 import json
+import socket
 import sqlite3
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from snow_agent.core import delegation, task_archive, task_git, task_ipc
+from snow_agent.core import delegation, task_archive, task_git, task_ipc, task_socket
 from snow_agent.core.errors import SnowError
 from snow_agent.core.task_store import SCHEMA_VERSION, TaskStore, sha256_hex
 
@@ -105,6 +106,57 @@ def test_non_retryable_failure_pauses_without_spending_retries(
     row = store.get_task(task_id)
     assert row["state"] == "paused"
     assert row["attempt_count"] == 0  # deterministic: no budget burned
+
+
+def test_impossible_socket_path_pauses_before_retry_or_launch(tmp_path, monkeypatch) -> None:
+    from snow_agent.runtime.worker import Worker
+
+    store = TaskStore(tmp_path / ("config-" * 12))
+    task_id = submit(store, make_repo(tmp_path / "repo"), "too-long")["task_id"]
+    monkeypatch.setattr(task_socket, "PATH_LIMIT", 32)
+    assert Worker(store, task_id).run() == 0
+    view = delegation.show_task(task_id, store=store)
+    assert view["state"] == "paused"
+    assert view["error"]["code"] == "ipc_socket_path_too_long"
+    assert str(store.base_dir) in view["error"]["message"]
+    assert view["error"]["details"]["config_dir"] == str(store.base_dir)
+    assert "SNOW_AGENT_CONFIG_DIR" in " ".join(view["next_steps"])
+    assert f"task resume {task_id}" in " ".join(view["next_steps"])
+    assert view["retry"]["attempts_used"] == 0
+    assert view["retry"]["next_attempt_at"] is None
+    assert store.attempts_for(task_id) == []
+
+
+def test_socket_rejects_an_untrusted_short_directory(tmp_path, monkeypatch) -> None:
+    target = tmp_path / "target"
+    target.mkdir(mode=0o700)
+    root = tmp_path / "link"
+    root.symlink_to(target, target_is_directory=True)
+    monkeypatch.setattr(task_socket, "_SHORT_ROOT", root)
+    monkeypatch.setattr(task_socket, "PATH_LIMIT", 1024)
+    with pytest.raises(SnowError) as error:
+        task_socket.prepare(root / "test.sock", tmp_path)
+    assert error.value.code == "ipc_socket_dir_unsafe"
+    assert not list(target.iterdir())
+
+
+def test_dead_worker_socket_reclaimed_before_requeue(tmp_path) -> None:
+    from snow_agent.runtime.daemon import _recover_dead_workers
+
+    store = TaskStore(tmp_path / ("config-" * 12))
+    task_id = submit(store, make_repo(tmp_path / "repo"), "dead-worker")["task_id"]
+    store.update_task(task_id, state="running", stage="implement", worker_pid=None)
+    path = store.socket_path(task_id)
+    task_socket.prepare(path, store.base_dir)
+    with socket.socket(socket.AF_UNIX) as dead:
+        dead.bind(str(path))
+    try:
+        assert path.is_socket()
+        _recover_dead_workers(store)
+        assert store.get_task(task_id)["state"] == "queued"
+        assert not path.exists()
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def test_stage_progress_and_resume_reset_budget(snow_config: Path) -> None:
@@ -1157,7 +1209,9 @@ def test_credential_expired_pause_is_non_retryable_with_guidance(
         "count": 1,
         "latest_credential_expires_at": "2027-01-15T08:00:00+00:00",
     }
-    assert any("ZCode Desktop login" in step and "task resume" in step for step in view["next_steps"])
+    assert any(
+        "ZCode Desktop login" in step and "task resume" in step for step in view["next_steps"]
+    )
 
 
 def test_is_rapid_credential_failure_boundary_cases() -> None:

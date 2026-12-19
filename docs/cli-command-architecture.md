@@ -283,7 +283,7 @@ snow-agent task resume t-0000000000000000 --host main
 # 本机任意 shell，只需要 task id，不需要 SNOW_TASK_SOCKET
 snow-agent task report t-0000000000000000 --stage done --summary "分支差异已同步"
 snow-agent task report t-0000000000000000 --stage implemented --summary "实现了计划"
-# coding 提交轮仍用证据文件；有 socket 时走当前轮次，没有也可在该轮本地提交
+# coding 提交轮用证据文件，设置了 SNOW_TASK_SOCKET 时走指定端点
 snow-agent task report t-0000000000000000 --stage committed --evidence-file /absolute/task-dir/products/committed.json
 ```
 
@@ -293,7 +293,9 @@ snow-agent task report t-0000000000000000 --stage committed --evidence-file /abs
 
 失败与漏报统一进入**有限恢复流程**：每个恢复周期最多执行 3 次（首次 + 最多 2 次自动重试），失败后按数据库延迟（5s、30s）排回队列，Worker 不持锁睡眠；第 3 次失败进入 `paused` 并释放项目队列，由用户 `task resume` 恢复。预算与退避持久化，daemon/Worker 重启不清零、不重复扣减；分阶段成功推进开启新阶段预算，同阶段 Worker 重启与重复核实不重置，人工 resume 才开启新恢复周期；漏报补报与异常重试共享同一 3 次上限。Git 基线漂移、提交核实歧义等重执行无法解决的问题确认进程停止后直接 `paused`（不消耗预算），进程组核验超时仍以 `agent_processes_alive` 阻塞、由 Daemon 在进程组退出后自动重审。Agent 负责实现阶段的自测；失败处理后 `resume` 续接同一会话完成实现或上报。`resume` 先核实记录的事实（进程、回报、Git 基线）再从确认阶段续接，不重复实现或提交；核实通过后排到项目**当前队尾**（保留原 task_id 与不可变 seq），核实不能续接时返回 `resume_not_ready` 并保持原状态。实现阶段缺少原生会话且无有效上报时，从不可变方案与已核实事实开新会话；commit 阶段缺会话时建立只补报剩余提交消息的新会话。queued/running/completed/cancelled 状态不能 resume（cancelled 不再有例外），归档终态同样不能 resume。preflight 发现受管仓库（含未被忽略的嵌套仓库）有未提交变更时先启动最多 2 轮独立预提交轮次由 Agent 原样提交（若提交内容与 preflight 候选树或分支祖先不符则以 `pending_commit_mismatch` 直接 paused）；若多轮后仍有未提交变更，任务以 `worktree_not_clean` 进入有限重试并最终 `paused`，Snow 不 reset/clean/stash；预算耗尽后不因工作区变干净而自动重启，清理后 `task resume` 续接。
 
-`pause`、`cancel`、`delete` 共用统一停止流程：先持久化请求，停止本任务的 Agent 与可写工具子进程并核实写入结束；有本任务产生的未提交变更时按冻结基线程序回滚（保留用户原有改动、任务外改动与已完成提交），无法归属（preflight 未冻结基线、HEAD 偏离基线）时返回 `stop_rollback_unsafe` 并保留请求待重试。`paused` 不自动重启、不占队列；取消对排队/暂停任务直接生效，completed 可补取消（记录 `previous_state`），重复取消幂等；删除移除任务与从表、任务目录及归档（保留工作区与 Git 提交），幂等键转墓碑（同键重提返回 `task_deleted`）。没有活 Worker 时由执行端直接完成停止，daemon 停止调度也可受理。`task report` 是本机接口：知道 task id 即可上报，不依赖 `SNOW_TASK_SOCKET`。`done` 结束 free 任务；`implemented --summary` 记录 coding 实现并保留既有提交轮；`committed` 的证据文件仍触发受控提交。有 socket 时，实现/提交的证据文件仍交给当前轮次校验。不接受远程指定。
+`pause`、`cancel`、`delete` 共用统一停止流程：先持久化请求，停止本任务的 Agent 与可写工具子进程并核实写入结束；有本任务产生的未提交变更时按冻结基线程序回滚（保留用户原有改动、任务外改动与已完成提交），无法归属（preflight 未冻结基线、HEAD 偏离基线）时返回 `stop_rollback_unsafe` 并保留请求待重试。`paused` 不自动重启、不占队列；取消对排队/暂停任务直接生效，completed 可补取消（记录 `previous_state`），重复取消幂等；删除移除任务与从表、任务目录及归档（保留工作区与 Git 提交），幂等键转墓碑（同键重提返回 `task_deleted`）。没有活 Worker 时由执行端直接完成停止，daemon 停止调度也可受理。
+
+`task report` 只接受本机调用。`done --summary` 结束 free 任务，`implemented --summary` 记录 coding 实现并保留提交轮，两者凭任务 ID 直接访问任务库。`implemented` 和 `committed` 的证据文件在未设置 `SNOW_TASK_SOCKET` 时通过本机任务库校验，设置后只连接指定的 Worker 端点，连接失败返回 `task_ipc_unreachable`。`committed` 通过校验后触发受控提交。Worker 通过 `TaskStore.socket_path` 选择任务目录地址或私有短地址，并将绑定地址传给子进程。地址仍超限时，`task show` 返回 `paused`、`error.code=ipc_socket_path_too_long`、配置目录和恢复步骤，不消耗重试预算。
 
 跨设备查询与控制路由到执行设备的权威记录（SQLite 任务存储）；`--host` 经 HTTP 配对通道转发到执行端（凭据与来源 IP 双重校验，只开放委派与任务操作），本地调用直接读写本地核心。Daemon 与 Worker 的运行诊断日志位于执行设备配置目录的 `logs/`（`daemon.log`、`worker-<task_id>.log`），只记录阶段转换与调度事件，不含方案正文或凭据。
 

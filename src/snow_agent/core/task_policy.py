@@ -64,6 +64,8 @@ VERIFY_BLOCK_REASONS = frozenset(
 # stay inside the bounded budget instead of looping forever.
 NON_RETRYABLE_REASONS = frozenset(
     {
+        "ipc_socket_path_too_long",
+        "ipc_socket_dir_unsafe",
         "pending_commit_mismatch",
         "commit_hash_mismatch",
         "commit_precondition_failed",

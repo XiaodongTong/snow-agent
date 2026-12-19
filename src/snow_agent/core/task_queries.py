@@ -12,6 +12,7 @@ from . import agent_adapters, task_archive, task_contract, task_delivery, task_l
 from .errors import SnowError
 from .model_selection import read_selection
 from .task_policy import MAX_TASK_ATTEMPTS, is_free_workflow, normalize_project, normalize_workflow
+from .task_socket import PATH_REMEDY
 from .task_store import TERMINAL_STATES, TaskStore, device_id
 
 # The two task list views: the live execution queue and the terminal history.
@@ -204,7 +205,10 @@ def _next_steps(
         steps.append("The task is waiting for a worker; poll it again later.")
     elif task["state"] == "paused":
         reason = task.get("blocked_reason")
-        if reason == "credential_expired":
+        if reason == "ipc_socket_path_too_long":
+            steps.append(PATH_REMEDY)
+            steps.append(f"Run 'snow-agent task resume {task['task_id']}' using that path.")
+        elif reason == "credential_expired":
             steps.append(
                 "The agent credential expired repeatedly immediately after"
                 " refresh; automatic recovery stopped to avoid looping."

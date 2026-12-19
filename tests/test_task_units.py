@@ -4,6 +4,7 @@ transport RPC and CLI wiring (no daemon, no agent)."""
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -72,6 +73,25 @@ def _task_cards(text: str) -> list[dict]:
 
 
 # ---- task store ----------------------------------------------------------------
+
+
+def test_socket_path_uses_filesystem_bytes_and_isolates_deployments(monkeypatch) -> None:
+    task_id = "t-0123456789abcdef"
+    base = Path("/tmp") / ("配" * 20)
+    size = len(os.fsencode(TaskStore(base).task_dir(task_id) / "task.sock"))
+    short = TaskStore(Path(str(base) + "x" * (103 - size)))
+    legacy = short.task_dir(task_id) / "task.sock"
+    assert len(os.fsencode(legacy)) == 103
+    assert short.socket_path(task_id) == legacy
+
+    long = TaskStore(Path(str(short.base_dir) + "x"))
+    assert len(os.fsencode(long.task_dir(task_id) / "task.sock")) == 104
+    path = long.socket_path(task_id)
+    assert path.is_absolute() and len(os.fsencode(path)) < 104
+    monkeypatch.setenv("TMPDIR", "/tmp/another-tmpdir")
+    assert TaskStore(long.base_dir).socket_path(task_id) == path
+    assert TaskStore(str(long.base_dir) + "y").socket_path(task_id) != path
+    assert long.socket_path("t-0123456789abcdee") != path
 
 
 def test_store_roundtrip_and_idempotency(snow_config: Path, tmp_path: Path) -> None:

@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import task_socket
 from .config import resolve_config_dir
 from .errors import SnowError
 from .task_schema import SCHEMA_VERSION as SCHEMA_VERSION
@@ -112,7 +113,10 @@ class TaskStore:
         return self.task_dir(task_id) / "evidence"
 
     def socket_path(self, task_id: str) -> Path:
-        return self.task_dir(task_id) / "task.sock"
+        return task_socket.socket_path(self.task_dir(task_id))
+
+    def cleanup_socket(self, task_id: str) -> None:
+        task_socket.cleanup(self.socket_path(task_id))
 
     def create_task_layout(self, task_id: str) -> Path:
         """Create the protected per-task directories and return the task dir."""
@@ -644,6 +648,7 @@ class TaskStore:
     def remove_task_dir(self, task_id: str) -> None:
         import shutil
 
+        self.cleanup_socket(task_id)
         shutil.rmtree(self.task_dir(task_id), ignore_errors=True)
 
     def tombstone_for_key(self, key: str) -> dict[str, Any] | None:

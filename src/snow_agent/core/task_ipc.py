@@ -9,6 +9,7 @@ they are. Same-user access is the trust boundary; there is no extra signature.
 
 from __future__ import annotations
 
+import errno
 import hmac
 import json
 import os
@@ -17,7 +18,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from . import task_contract, task_git
+from . import task_contract, task_git, task_socket
 from .errors import SnowError
 from .task_policy import is_free_workflow
 from .task_store import TERMINAL_STATES, TaskStore, sha256_hex
@@ -59,31 +60,35 @@ def _send_json_line(conn: socket.socket, payload: dict[str, Any]) -> None:
 class TaskIpcServer:
     """One task's IPC endpoint; requests are answered by ``handler``."""
 
-    def __init__(self, socket_path: Path, handler) -> None:
-        self._path = socket_path
+    def __init__(self, socket_path: Path, handler, *, config_dir: Path | None = None) -> None:
+        self.path = socket_path
+        self._config_dir = config_dir
         self._handler = handler
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._server: socket.socket | None = None
 
     def start(self) -> None:
-        if len(str(self._path).encode()) >= 104:
-            raise SnowError(
-                "ipc_socket_path_too_long",
-                "The task socket path exceeds the unix socket limit.",
-                next_steps=("Move the snow-agent config directory to a shorter path.",),
-            )
-        self._path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if self._path.exists():
-            self._path.unlink()
+        task_socket.prepare(self.path, self._config_dir)
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        server.bind(str(self._path))
-        os.chmod(self._path, 0o600)
-        server.listen(4)
-        server.settimeout(0.5)
+        try:
+            server.bind(str(self.path))
+        except OSError as err:
+            server.close()
+            if err.errno == errno.ENAMETOOLONG or "AF_UNIX path too long" in str(err):
+                raise task_socket.path_error(self.path, self._config_dir) from err
+            raise
         self._server = server
-        self._thread = threading.Thread(target=self._serve, daemon=True)
-        self._thread.start()
+        try:
+            os.chmod(self.path, 0o600)
+            server.listen(4)
+            server.settimeout(0.5)
+            self._thread = threading.Thread(target=self._serve, daemon=True)
+            self._thread.start()
+        except BaseException:
+            server.close()
+            task_socket.cleanup(self.path)
+            raise
 
     def _serve(self) -> None:
         assert self._server is not None
@@ -125,10 +130,7 @@ class TaskIpcServer:
                 self._server.close()
             except OSError:
                 pass
-        try:
-            self._path.unlink()
-        except OSError:
-            pass
+            task_socket.cleanup(self.path)
         if self._thread is not None:
             self._thread.join(timeout=5)
 

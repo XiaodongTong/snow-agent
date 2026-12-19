@@ -170,6 +170,7 @@ def complete_stop(
     with the stop request still pending, so a retry converges.
     """
     task = store.get_task(task_id)
+    store.cleanup_socket(task_id)
     refusal = task_delivery.stop_refusal(store, task)
     if refusal is not None:
         store.clear_stop(task_id)
