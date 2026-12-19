@@ -649,10 +649,10 @@ def test_resume_browses_every_workspace_page_and_filters_older_sessions(
         )
         return sid
 
-    oldest = seed(1, workspace, "Oldest saved chat", "Needle in the oldest summary")
+    oldest = seed(1, workspace, "Oldest saved chat", "**Summary**\nFirst point\n- Needle")
     for number in range(2, total):
         seed(number, workspace, f"Saved chat {number}", "reply")
-    seed(total, workspace, long_title, "reply")
+    seed(total, workspace, f"## 讨论\n**{long_title}**", "reply")
     child = workspace / "other"
     child.mkdir()
     seed(total + 1, child, "Other workspace chat", "Needle outside the workspace")
@@ -676,7 +676,7 @@ def test_resume_browses_every_workspace_page_and_filters_older_sessions(
             assert app.screen.size.height == 14
             assert options.region.width == 178
             assert len(str(options.content).splitlines()) == 11
-            assert long_title in str(options.content)
+            assert f"讨论 {long_title}" in str(options.content)
             assert "Other workspace chat" not in str(options.content)
             assert str(status.content) == "1/103 · page 1/10"
             assert app.screen.focused is search
