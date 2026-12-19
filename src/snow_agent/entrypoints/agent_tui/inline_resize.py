@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -331,6 +332,13 @@ class InlineResizeCoordinator:
 
     def __init__(self, app: Any) -> None:
         self._app = app
+        # tmux 3.8 can count a wide glyph's padding cell again when it
+        # reflows an indexed background. Keep Textual's RGB backgrounds
+        # on the wire so the last frame and tmux agree on scrolled rows.
+        # tmux handles color conversion for the attached terminal.
+        self._frame_console = app.console
+        if os.environ.get("TMUX") and app.console.color_system in ("standard", "256"):
+            self._frame_console = Console(color_system="truecolor", force_terminal=True)
         self.pending = False
         self._generation = 0
         self._last_frame: FrameSnapshot | None = None
@@ -554,11 +562,10 @@ class InlineResizeCoordinator:
         if self.settled_generation() is None:
             return
 
-        console = app.console
         sync_app_cursor(app)
         cursor_position = app.screen.outer_size.clamp_offset(app.cursor_position)
         rendered_body, plain_lines = render_inline_update(
-            renderable, console, width=app.size.width
+            renderable, self._frame_console, width=app.size.width
         )
         if self.settled_generation() is None:
             return
