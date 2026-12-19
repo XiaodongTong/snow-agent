@@ -599,7 +599,9 @@ snow-agent agent run '补齐 README 的用法说明' --goal --max-rounds 4 --max
 
 `agent chat` 与 `agent run` 的每轮完整对话自动持久化到配置目录的 `agent_sessions.sqlite3`（0600，WAL 模式，由 `snow config path` 查看；与委派任务库完全独立）。会话绑定解析后的工作区绝对路径、模型与思考强度。初始工作区取启动时当前目录或 `--cwd` 的值，聊天中用 `/project` 切换后按新目录保存会话，子目录和独立 Git worktree 分别匹配各自路径。已保存的历史无条数上限；跨进程用 `session_locks/<id>.lock` 独占锁互斥，持锁进程被强杀时内核自动释放。首次打开旧库会先备份，再在事务中升级到版本 3。旧版程序可能拒绝打开升级后的会话库。恢复时校验摘要与原始前缀的对应关系，失效时使用完整历史。会话 ID 形如 `s-<16 位 hex>`；恢复时动态 primer（skill 摘要）实时重建、不落盘也不重复叠加。
 
-无参 `/resume` 按最近更新时间分页浏览当前工作区的全部已保存会话。每页容量适应终端尺寸，调整后可继续浏览。列表显示标题、更新时间、轮次数和占用状态。标题取首条用户消息的首行，最多保存 80 个字符。会话摘要与轮次预览取回复或用户输入中第一条非空且非 Markdown 标题行（如 `# …`、整行加粗 `**…**` / `__…__` 及其后附冒号）的行，折叠空白后按上限裁剪并附 `…`；回复只有标题行或为空时摘要回退为 `<N> file(s) changed` 或 `(empty reply)`，预览为空。搜索按标题、摘要或模型匹配全部历史。按 `←/→` 或 `pageup/pagedown` 翻页，按 `↑/↓` 逐条移动并在页边界跨页，`enter` 恢复，`esc` 返回聊天。
+无参 `/resume` 按最近更新时间分页浏览当前工作区的全部已保存会话。每页容量适应终端尺寸，调整后可继续浏览。列表显示标题、更新时间、轮次数和占用状态。搜索按标题、摘要或模型匹配全部历史。按 `←/→` 或 `pageup/pagedown` 翻页，按 `↑/↓` 逐条移动并在页边界跨页，`enter` 恢复，`esc` 返回聊天。
+
+标题取首条用户输入的开头（最多 80 个字符），摘要取最近一次回复的开头（最多 160 个字符）。每轮的用户输入和回复各保存最多 200 个字符的预览。三者都保留 Markdown 中的文字和标点，去掉格式标记，将换行和连续空白合并为空格，超长时以 `…` 结尾。回复没有可用文字时，摘要显示 `<N> file(s) changed` 或 `(empty reply)`。
 
 ```bash
 snow-agent agent sessions list                       # 最近活跃在前，--cwd 过滤、--limit/--cursor 键集分页
@@ -609,7 +611,7 @@ snow-agent agent sessions delete s-9a1b2c3d4e5f6071
 ```
 
 - `list` 文本模式逐条展示 `session_id`、本地时间、轮次数、模型、`[active]` 占用标记与标题，末尾在还有下一页时打印完整 `next:` 命令；空列表打印 `No agent sessions found.` 与下一步提示。`--json` 输出 `{schema_version, ok, sessions:[{session_id, cwd, model_id, thinking, title, summary, turn_count, message_count, created_at, updated_at, active}], pagination:{limit, has_more, next_cursor}}`；`--limit` 取 1..100，游标损坏或与 `--cwd` 过滤不一致报 `invalid_option_value`。纯离线只读：会话库不存在时返回空列表且不创建任何文件。
-- `show` 输出会话元数据与逐轮预览（用户输入、回复、工具调用数、改动文件、时间）；预览与会话摘要同源，跳过纯标题行。`--messages --json` 额外返回完整消息列表，每条包含 `msg_index`、`turn_no`、`role`、`parts` 和落库时间 `created_at`。`--limit` 限制返回的最近轮次或消息条数（1..500）。
+- `show` 输出会话元数据与逐轮预览（用户输入、回复、工具调用数、改动文件、时间）。`--messages --json` 额外返回完整消息列表，每条包含 `msg_index`、`turn_no`、`role`、`parts` 和落库时间 `created_at`。`--limit` 限制返回的最近轮次或消息条数（1..500）。
   - 排查长任务可运行 `snow-agent agent sessions show ID --messages --json | jq '.messages[] | select(.request_metrics) | {turn_no, msg_index, request_metrics}'`，只查看助手步骤的指标。同一轮的 `request_metrics.request_no` 从 1 递增，工具调用和紧随其后的工具结果归于该步骤。旧消息可缺少指标。
   - `first_event_ms` 从调用模型适配器计到首个非空正文、思考增量或完整工具调用事件，没有此类事件时为 `null`。`model_ms` 从同一起点计到流结束。`tool_batch_ms` 从本批第一个工具开始执行计到最后一个工具前台返回，并发重叠时间只计一次，工具转后台后的运行时间不计入该工具耗时。`tool_call_count` 和 `tool_error_count` 分别统计调用数和返回失败结果的调用数。无工具时三项均为 0。
   - `input_tokens`、`output_tokens`、`reasoning_tokens`、`cached_input_tokens` 和 `cache_creation_input_tokens` 取自该次响应，未报告的字段为 `null`，报告为零时保留 0。`estimated_input_tokens` 是发送前对有效消息和工具定义的估算。`context_window` 是本次模型的窗口，未知时为 `null`。

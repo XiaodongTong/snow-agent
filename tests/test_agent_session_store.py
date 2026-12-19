@@ -213,7 +213,7 @@ def test_session_id_format_and_validation() -> None:
 
 
 def test_derived_metadata_and_tool_count() -> None:
-    assert derive_session_title("  a  b\nsecond ") == "a b"
+    assert derive_session_title("  a  b\nsecond ") == "a b second"
     long = "字" * 100
     assert len(derive_session_title(long)) == 80
     assert derive_session_title(long).endswith("…")
@@ -224,32 +224,20 @@ def test_derived_metadata_and_tool_count() -> None:
     assert count_tool_calls(_rich_history()) == 2
 
 
-def test_derived_metadata_skips_heading_only_lines() -> None:
-    issue_reply = "**这场会定的：**\n发布日期：周五\n代号：海盐"
-    assert derive_session_summary(issue_reply, []) == "发布日期：周五"
-    assert derive_turn_preview(issue_reply) == "发布日期：周五"
-    for heading in (
-        "# 结论\n内容",
-        "## 结论\n内容",
-        "**加粗标题**：\n内容",
-        "**加粗标题**:\n内容",
-        "__标题__\n内容",
-        "  \n**标题**\n\n内容",
-    ):
-        assert derive_session_summary(heading, []).endswith("内容")
-        assert derive_turn_preview(heading).endswith("内容")
-    only_heading = "**这场会定的：**\n# 标题"
-    assert derive_session_summary(only_heading, []) == "(empty reply)"
-    assert derive_session_summary(only_heading, [{"path": "a", "change": "modified"}]) == (
-        "<1> file(s) changed"
-    )
-    assert derive_turn_preview(only_heading) == ""
-    long_reply = "**标题**\n" + "结论" * 200
-    summary = derive_session_summary(long_reply, [])
-    assert len(summary) == MAX_SUMMARY_CHARS and summary.endswith("…")
-    preview = derive_turn_preview(long_reply)
-    assert len(preview) == MAX_PREVIEW_CHARS and preview.endswith("…")
-    assert derive_session_title("**标题**\n内容") == "**标题**"
+def test_session_excerpts_use_the_plain_text_prefix() -> None:
+    reply = "**这场会定的：**\n发布日期：周五\n代号：海盐"
+    expected = "这场会定的： 发布日期：周五 代号：海盐"
+    assert derive_session_summary(reply, []) == expected
+    assert derive_turn_preview(reply) == expected
+    assert derive_session_summary("## **已完成**", []) == "已完成"
+    prompt = "# 发布计划\n\n> - 核对 `foo_bar`，见[说明](https://example.com)。"
+    assert derive_session_title(prompt) == "发布计划 核对 foo_bar，见说明。"
+    assert derive_turn_preview(prompt) == derive_session_title(prompt)
+
+    long_reply = "**标题**\n" + "字" * 200
+    plain = "标题 " + "字" * 200
+    assert derive_session_summary(long_reply, []) == plain[:MAX_SUMMARY_CHARS - 1] + "…"
+    assert derive_turn_preview(long_reply) == plain[:MAX_PREVIEW_CHARS - 1] + "…"
 
 
 # ---- corruption and version guards --------------------------------------------------
