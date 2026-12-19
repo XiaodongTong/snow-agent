@@ -412,13 +412,50 @@ def thinking_to_public_dict(thinking: ThinkingChoice | None) -> dict[str, Any] |
 # ---- derived metadata ------------------------------------------------------------
 
 
-def _one_line(text: str, limit: int) -> str:
-    """First line, whitespace-collapsed, clipped to ``limit`` characters."""
-    first = text.strip().splitlines()[0] if text.strip() else ""
-    collapsed = " ".join(first.split())
+_ATX_HEADING_RE = re.compile(r"^#{1,6}(?:\s|$)")
+
+
+def _clip_collapsed(line: str, limit: int) -> str:
+    collapsed = " ".join(line.split())
     if len(collapsed) <= limit:
         return collapsed
     return collapsed[: limit - 1].rstrip() + "…"
+
+
+def _one_line(text: str, limit: int) -> str:
+    """First line, whitespace-collapsed, clipped to ``limit`` characters."""
+    first = text.strip().splitlines()[0] if text.strip() else ""
+    return _clip_collapsed(first, limit)
+
+
+def _is_bold_heading(line: str) -> bool:
+    """Whether the whole line is wrapped in bold markers (optionally + colon)."""
+    for marker in ("**", "__"):
+        if not line.startswith(marker) or len(line) <= 2 * len(marker):
+            continue
+        rest = line[len(marker):]
+        body = rest.rstrip(":：")
+        if not body.endswith(marker):
+            continue
+        inner = body[: -len(marker)]
+        if inner.strip() and marker not in inner:
+            return True
+    return False
+
+
+def _is_heading_line(line: str) -> bool:
+    """Markdown heading lines and whole-line bold headings are not content."""
+    return bool(_ATX_HEADING_RE.match(line)) or _is_bold_heading(line)
+
+
+def _content_line(text: str, limit: int) -> str:
+    """First non-empty, non-heading line, whitespace-collapsed and clipped."""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or _is_heading_line(line):
+            continue
+        return _clip_collapsed(line, limit)
+    return ""
 
 
 def derive_session_title(user_text: str) -> str:
@@ -428,7 +465,7 @@ def derive_session_title(user_text: str) -> str:
 
 def derive_session_summary(reply_text: str, files: Any) -> str:
     """The per-turn summary line shown in listings, derived from the reply."""
-    summary = _one_line(reply_text or "", MAX_SUMMARY_CHARS)
+    summary = _content_line(reply_text or "", MAX_SUMMARY_CHARS)
     if summary:
         return summary
     count = len(files) if files else 0
@@ -439,7 +476,7 @@ def derive_session_summary(reply_text: str, files: Any) -> str:
 
 def derive_turn_preview(text: str) -> str:
     """The stored single-line preview of one turn's user text or reply."""
-    return _one_line(text or "", MAX_PREVIEW_CHARS)
+    return _content_line(text or "", MAX_PREVIEW_CHARS)
 
 
 def count_tool_calls(messages: Any) -> int:
