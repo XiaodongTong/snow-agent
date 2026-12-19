@@ -313,10 +313,8 @@ class BackgroundProcessScreen(InlineCardScreen):
     def _populate(self, *, keep_id: str | None = None) -> None:
         picker = self.query_one("#bg-picker-options", PickerList)
         commands = self._list_all(include_output=False)
-        options: list[PickerOption] = []
-        self._command_ids = []
-        selected: int | None = None
-        for index, info in enumerate(commands):
+        rows: list[tuple[BackgroundCommandInfo, str, str, str, str]] = []
+        for info in commands:
             icon, label, color_key = _status_badge(info)
             if info.command_id in self._stopping_ids and info.status == "running":
                 label = "stopping…"
@@ -325,6 +323,14 @@ class BackgroundProcessScreen(InlineCardScreen):
                 if info.status == "running"
                 else (format_duration(info.elapsed_ms(), always=True) or "0ms")
             )
+            rows.append((info, icon, label, color_key, elapsed))
+        label_width = max((cell_len(row[2]) for row in rows), default=0)
+        elapsed_width = max((cell_len(row[4]) for row in rows), default=0)
+
+        options: list[PickerOption] = []
+        self._command_ids = []
+        selected: int | None = None
+        for index, (info, icon, label, color_key, elapsed) in enumerate(rows):
             title = Text()
             title.append(f"{icon} ", style=SNOW_COLORS[color_key])
             title.append(info.command_id, style=f"bold {SNOW_COLORS['tool']}")
@@ -333,7 +339,8 @@ class BackgroundProcessScreen(InlineCardScreen):
                 PickerOption(
                     title,
                     id=info.command_id,
-                    details=((label, 1), (elapsed, 2)),
+                    details=((label, label_width), (elapsed, elapsed_width)),
+                    keep_details=True,
                 )
             )
             self._command_ids.append(info.command_id)

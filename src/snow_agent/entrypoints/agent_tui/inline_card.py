@@ -122,18 +122,24 @@ class PickerOption(Option):
         *,
         id: str | None = None,
         details: tuple[tuple[str, int], ...] = (),
+        keep_details: bool = False,
         disabled: bool = False,
     ) -> None:
         super().__init__(label, id=id, disabled=disabled)
         self.label = label if isinstance(label, Text) else Text(label)
         self.details = details
+        self.keep_details = keep_details
 
     def row(self, width: int, *, highlighted: bool) -> Text:
         marker = heading("❯ ") if highlighted and not self.disabled else Text("  ")
         title = self.label.copy()
         if highlighted and not self.disabled:
             title.stylize("bold")
-        marker.append_text(fitted_row(title, self.details, width - marker.cell_len))
+        marker.append_text(
+            fitted_row(
+                title, self.details, width - marker.cell_len, keep_details=self.keep_details
+            )
+        )
         return marker
 
 

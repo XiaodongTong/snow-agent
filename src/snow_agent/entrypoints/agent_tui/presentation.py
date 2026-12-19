@@ -62,19 +62,35 @@ def detail_rows(
 
 
 def fitted_row(
-    title: Text, details: tuple[tuple[str, int], ...], width: int, *, title_minimum: int = 7
+    title: Text,
+    details: tuple[tuple[str, int], ...],
+    width: int,
+    *,
+    title_minimum: int = 7,
+    keep_details: bool = False,
 ) -> Text:
-    """Fit a title with fixed-width metadata columns, dropping the trailing columns first."""
+    """Fit a title with fixed-width metadata columns.
+
+    Trailing columns are dropped first when space is tight. With
+    ``keep_details`` every column is kept and the title gives up its minimum
+    instead; columns are still dropped when they cannot fit even on their own.
+    """
     result = title.copy()
-    remaining = width - title_minimum
     visible = []
-    for value, size in details:
-        remaining -= size + 2
-        if remaining < 0:
-            break
-        visible.append((value, size))
+    if keep_details and sum(size + 2 for _, size in details) <= width:
+        visible = list(details)
+    else:
+        remaining = width - title_minimum
+        for value, size in details:
+            remaining -= size + 2
+            if remaining < 0:
+                break
+            visible.append((value, size))
     title_width = width - sum(size + 2 for _, size in visible)
-    result.truncate(max(0, title_width), overflow="ellipsis", pad=bool(visible))
+    if title_width <= 0:
+        result.truncate(0, overflow="crop", pad=False)
+    else:
+        result.truncate(title_width, overflow="ellipsis", pad=bool(visible))
     for value, size in visible:
         column = muted(value)
         column.truncate(size, overflow="ellipsis", pad=True)

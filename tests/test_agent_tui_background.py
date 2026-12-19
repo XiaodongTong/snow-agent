@@ -7,11 +7,15 @@ import json
 import os
 import time
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
-from textual.widgets import Static
+from rich.cells import cell_len
+from rich.text import Text
+from textual.app import App
+from textual.widgets import OptionList, Static
 
 from _agent_tui_harness import (
     assert_inline_card,
@@ -332,6 +336,126 @@ def test_bg_badge_states_a_non_zero_exit_like_the_transcript_does() -> None:
     assert _status_badge(info("finished", 2)) == ("○", "exit 2", "tool")
     assert _status_badge(info("finished", 0)) == ("✓", "exit 0", "success")
     assert _status_badge(info("timed_out", -15)) == ("⊘", "timed out", "warning")
+
+
+def test_bg_modal_rows_keep_status_and_elapsed_readable_at_narrow_widths() -> None:
+    """Every command row keeps its full status and elapsed time at 80 columns
+    and below, shrinking only the command text, including after live refreshes."""
+
+    def make_info(
+        command_id: str,
+        command: str,
+        status: Any,
+        *,
+        elapsed_seconds: float = 0.0,
+        duration_ms: int | None = None,
+        exit_code: int | None = None,
+        timed_out: bool = False,
+    ) -> BackgroundCommandInfo:
+        now = time.monotonic()
+        return BackgroundCommandInfo(
+            command_id=command_id,
+            command=command,
+            pid=4000,
+            status=status,
+            started_at=now - elapsed_seconds,
+            backgrounded_at=now - elapsed_seconds + 1.0,
+            ended_at=None if status == "running" else now,
+            foreground_wait_seconds=1,
+            hard_timeout_seconds=86400,
+            exit_code=exit_code,
+            timed_out=timed_out,
+            duration_ms=duration_ms,
+        )
+
+    commands = [
+        make_info("bg-1", "sh job.sh A 中文命令很长的后台任务", "running", elapsed_seconds=125.0),
+        make_info("bg-2", "sh job.sh B", "finished", duration_ms=20000, exit_code=0),
+        make_info("bg-3", "make build", "stopped", duration_ms=45200),
+        make_info(
+            "bg-4", "make test", "timed_out", duration_ms=62000, exit_code=-15, timed_out=True
+        ),
+        make_info("bg-5", "sleep 30", "cancelled", duration_ms=900),
+        make_info("bg-6", "false", "finished", duration_ms=1000, exit_code=2),
+        make_info("bg-7", "missing-command", "finished", duration_ms=1500, exit_code=127),
+    ]
+    expected = [
+        ("running", "2:05"),
+        ("exit 0", "20.0s"),
+        ("stopped", "45.2s"),
+        ("timed out", "1m 2s"),
+        ("cancelled", "900ms"),
+        ("exit 2", "1.0s"),
+        ("exit 127", "1.5s"),
+    ]
+
+    class _Source:
+        def __init__(self, items: list[BackgroundCommandInfo]) -> None:
+            self.items = items
+
+        def all_background_commands(self, *, include_output: bool = False) -> tuple[Any, ...]:
+            del include_output
+            return tuple(self.items)
+
+        def get_background_command(
+            self, command_id: str, *, include_output: bool = True
+        ) -> BackgroundCommandInfo | None:
+            del include_output
+            return next((item for item in self.items if item.command_id == command_id), None)
+
+    class _Host(App[None]):
+        pass
+
+    async def check_rows(host: _Host, pilot: Any) -> None:
+        screen = host.screen
+        picker = screen.query_one(OptionList)
+        width = picker.scrollable_content_region.width
+        assert width > 0
+        prompts: list[str] = []
+        for index, (label, elapsed) in enumerate(expected):
+            prompt = picker.get_option_at_index(index).prompt
+            plain = prompt.plain if isinstance(prompt, Text) else str(prompt)
+            prompts.append(plain)
+            assert "\n" not in plain
+            assert cell_len(plain) <= width
+            assert label in plain
+            assert elapsed in plain
+        joined = "\n".join(prompts)
+        assert "…  0…" not in joined
+        assert "…  2…" not in joined
+
+    async def scenario() -> None:
+        source = _Source(list(commands))
+        host = _Host()
+        async with host.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            host.push_screen(BackgroundProcessScreen(source, lambda: None))
+            await wait_until(lambda: isinstance(host.screen, BackgroundProcessScreen), pilot)
+            await pilot.pause()
+            await wait_until(
+                lambda: host.screen.query_one(OptionList).option_count == len(commands),
+                pilot,
+            )
+            await check_rows(host, pilot)
+            for width in (60, 44, 80):
+                await pilot.resize_terminal(width, 24)
+                await pilot.pause()
+                await check_rows(host, pilot)
+
+            # A running command's elapsed clock changes on refresh; the row
+            # still shows the new value and status in full.
+            running = source.items[0]
+            source.items[0] = replace(running, started_at=time.monotonic() - 130.0)
+            host.screen._refresh_live()
+            await pilot.pause()
+            picker = host.screen.query_one(OptionList)
+            prompt = picker.get_option_at_index(0).prompt
+            first_row = prompt.plain if isinstance(prompt, Text) else str(prompt)
+            assert "running" in first_row
+            assert "2:10" in first_row
+            assert cell_len(first_row) <= picker.scrollable_content_region.width
+
+    asyncio.run(scenario())
 
 
 # ---- status line & live strip formatting ------------------------------------
