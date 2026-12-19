@@ -52,7 +52,7 @@ class ModelFlow:
             favorites = store.model_favorites(path, available)
         except (OSError, sqlite3.Error, SnowError, ValueError):
             favorites = ModelFavorites()
-            self._app._writer.post_line("Could not load frequent models.", "note")
+            self._app._writer.post_line("Could not load Favorites.", "note")
 
         def set_pin(model_id: str, pinned: bool) -> tuple[str, ...]:
             try:

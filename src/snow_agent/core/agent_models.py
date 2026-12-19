@@ -382,7 +382,7 @@ def group_by_provider(entries: Sequence[ModelEntry]) -> list[tuple[str, tuple[Mo
     result = []
     for provider, group in groups.items():
         label = group[0].display_provider
-        if counts[label] > 1 or label == "Frequent":
+        if counts[label] > 1 or label == "Favorites":
             label = f"{label} ({provider})"
         result.append((label, tuple(group)))
     return result

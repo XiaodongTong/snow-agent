@@ -639,7 +639,7 @@ def test_inline_view_switches_screen_reset_and_model_popup(tmp_path: Path) -> No
         picker_position = _wait_plain(cli, _MODEL_PICKER_TITLE).find(_MODEL_PICKER_TITLE)
         picker_hint_position = _plain(cli).find(_MODEL_PICKER_HINT, picker_position)
         assert picker_hint_position > picker_position, "the picker frame rendered incompletely"
-        assert "[Frequent]" in _plain(cli)[picker_position:picker_hint_position]
+        assert "[Favorites]" in _plain(cli)[picker_position:picker_hint_position]
         assert "1/1 · models" in _plain(cli)[picker_position:]
         assert "❯ e2e-chat-model" in _plain(cli)[picker_position:]
         assert "e2e/e2e-chat-model" not in _plain(cli)[picker_position:]
@@ -712,7 +712,7 @@ providers:
         picker_position = _wait_plain(cli, _MODEL_PICKER_TITLE).find(_MODEL_PICKER_TITLE)
         picker_hint_position = _plain(cli).find(_MODEL_PICKER_HINT, picker_position)
         assert picker_hint_position > picker_position
-        assert "[Frequent]" in _plain(cli)[picker_position:picker_hint_position]
+        assert "[Favorites]" in _plain(cli)[picker_position:picker_hint_position]
         picker_text = _plain(cli)[picker_position:]
         assert "❯ e2e-chat-model" in picker_text
         assert "second-model" not in picker_text
@@ -724,7 +724,7 @@ providers:
             lambda: _MODEL_PICKER_TITLE in vt.viewport_lines()[0]
             and _MODEL_PICKER_HINT in vt.viewport_lines()[-1],
         )
-        # Switch to the second provider, pin, then select from Frequent.
+        # Switch to the second provider, pin, then select from Favorites.
         settled = len(_plain(cli))
         _press(cli, "\t", "\t", gap=0.2)
         _wait_plain_after(cli, "[other]", settled)
@@ -732,8 +732,8 @@ providers:
         _press(cli, "\x1b[C", gap=0.2)
         settled = _wait_plain_after(cli, "← unpin", settled)
         _press(cli, "\t", gap=0.2)
-        settled = _wait_plain_after(cli, "[Frequent]", settled)
-        _wait_plain_after(cli, "❯ ★ second-model", settled)
+        settled = _wait_plain_after(cli, "[Favorites]", settled)
+        _wait_plain_after(cli, "❯ second-model ⬆︎", settled)
         _press(cli, "\r", gap=0.4)
         _wait_plain_after(cli, "Thinking intensity", settled)
         settled = len(_plain(cli))

@@ -107,7 +107,7 @@ def test_model_picker_search_and_current_marking(tmp_path: Path) -> None:
             assert search.has_focus  # typing filters immediately
             prompts = [str(option.prompt) for option in picker.options]
             tabs = app.screen.query_one("#model-tabs", Static)
-            assert "[Frequent]   openai   Zhipu GLM" in str(tabs.content)
+            assert "[Favorites]   openai   Zhipu GLM" in str(tabs.content)
             assert all(not row.disabled for row in picker.options)
             active, other = (row for row in prompts if "ctx" in row)
             assert active.startswith("❯ gpt-6-luna") and "Current" in active
@@ -168,7 +168,7 @@ def test_model_picker_keyboard_nav_and_thinking_direct_select_keeps_history(
             picker = await open_model_picker(pilot, app)
             search = app.screen.query_one("#picker-search", Input)
             assert search.has_focus
-            # Backwards from Frequent wraps to the last provider.
+            # Backwards from Favorites wraps to the last provider.
             await pilot.press("shift+tab")
             await pilot.pause()
             assert search.has_focus
@@ -540,6 +540,10 @@ def test_model_picker_hides_provider_prefix_and_keeps_distinct_model_suffix(
             alias = str(picker.options[0].prompt)
             assert alias.startswith("❯ claude-3.7 · anthropic/claude-3.7")
             assert "openrouter/" not in alias
+            await pilot.press("right")
+            await pilot.resize_terminal(36, 16)
+            await pilot.pause()
+            assert "… ⬆︎" in str(picker.options[0].prompt)
             await pilot.press("tab")
 
             # Filtering still matches by provider id and full entry id.
@@ -693,19 +697,22 @@ def test_frequent_pins_persist_and_unpin_restores_usage_order(tmp_path: Path) ->
             hint = app.screen.query_one("#model-hint", Static)
             await pilot.press("down", "right")
             assert "pin" not in str(hint.content)
-            assert all("★" not in str(row.prompt) for row in picker.options)
+            assert all("⬆︎" not in str(row.prompt) for row in picker.options)
             await pilot.press("shift+tab")
             assert "→ pin" in str(hint.content)
             await pilot.press("right")
             assert "← unpin" in str(hint.content)
-            assert str(picker.options[0].prompt).startswith("❯ ★ glm-4.7")
+            assert str(picker.options[0].prompt).startswith("❯ glm-4.7 ⬆︎")
             await pilot.press("left")
             assert "→ pin" in str(hint.content)
-            assert "★" not in str(picker.options[0].prompt)
+            assert "⬆︎" not in str(picker.options[0].prompt)
             await pilot.press("right", "ctrl+c")
             picker = await open_model_picker(pilot, app)
             assert [row.id for row in picker.options] == [second.id, first.id]
-            assert "★" in str(picker.options[0].prompt)
+            pinned, automatic = (str(row.prompt) for row in picker.options)
+            assert pinned.startswith("  glm-4.7 ⬆︎")
+            assert automatic.startswith("❯ gpt-6-luna")
+            assert pinned.index("glm-4.7") == automatic.index("gpt-6-luna")
             await pilot.press("up")
             hint = app.screen.query_one("#model-hint", Static)
             assert "← unpin" in str(hint.content)
@@ -713,7 +720,7 @@ def test_frequent_pins_persist_and_unpin_restores_usage_order(tmp_path: Path) ->
             assert [row.id for row in picker.options] == [first.id, second.id]
             assert picker.highlighted == 1
             assert "pin" not in str(hint.content)
-            assert "★" not in str(picker.options[1].prompt)
+            assert "⬆︎" not in str(picker.options[1].prompt)
             assert app.current_entry.id == first.id
             assert (tmp_path / "models.yaml").read_bytes() == before
 
@@ -740,7 +747,7 @@ def test_many_tabs_long_provider_list_and_pin_capacity(tmp_path: Path) -> None:
         async with app.run_test(size=(44, 16)) as pilot:
             picker = await open_model_picker(pilot, app)
             tabs = app.screen.query_one("#model-tabs", Static)
-            assert "[Frequent]" in str(tabs.content) and "…" in str(tabs.content)
+            assert "[Favorites]" in str(tabs.content) and "…" in str(tabs.content)
             await pilot.press("tab", "tab")
             assert "[Gateway (p1)]" in str(tabs.content)
             assert [row.id for row in picker.options] == ["p1/same"]
@@ -767,13 +774,13 @@ def test_many_tabs_long_provider_list_and_pin_capacity(tmp_path: Path) -> None:
             await pilot.press("right")
             hint = app.screen.query_one("#model-hint", Static)
             assert "Unpin one" in str(hint.content)
-            assert "★" not in str(picker.options[6].prompt)
+            assert "⬆︎" not in str(picker.options[6].prompt)
             pinned = [row.id for row in picker.options[:6]]
             search.value = ""
             await pilot.pause()
             await pilot.press("tab")
             assert [row.id for row in picker.options] == pinned
-            assert all("★" in str(row.prompt) for row in picker.options)
+            assert all("⬆︎" in str(row.prompt) for row in picker.options)
             await pilot.press("left")
             assert [row.id for row in picker.options] == pinned[1:]
 

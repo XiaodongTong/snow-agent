@@ -1144,7 +1144,7 @@ def test_connect_wizard_switches_session_to_chosen_model_and_intensity(
             # The refreshed picker exposes both providers as separate tabs.
             picker = await open_model_picker(pilot, app)
             tabs = app.screen.query_one("#model-tabs", Static)
-            assert "[Frequent]   OpenAI China   Zhipu GLM" in str(tabs.content)
+            assert "[Favorites]   OpenAI China   Zhipu GLM" in str(tabs.content)
             await pilot.press("tab")
             assert [option.id for option in picker.options] == ["openai-cn/gpt-test"]
             await pilot.press("tab")

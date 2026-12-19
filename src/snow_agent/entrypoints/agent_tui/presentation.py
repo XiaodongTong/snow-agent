@@ -67,6 +67,7 @@ def fitted_row(
     width: int,
     *,
     title_minimum: int = 7,
+    title_suffix: Text | None = None,
     keep_details: bool = False,
 ) -> Text:
     """Fit a title with fixed-width metadata columns.
@@ -90,6 +91,9 @@ def fitted_row(
     if title_width <= 0:
         result.truncate(0, overflow="crop", pad=False)
     else:
+        if title_suffix:
+            result.truncate(max(0, title_width - title_suffix.cell_len), overflow="ellipsis")
+            result.append_text(title_suffix)
         result.truncate(title_width, overflow="ellipsis", pad=bool(visible))
     for value, size in visible:
         column = muted(value)
