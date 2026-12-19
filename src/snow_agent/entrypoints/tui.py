@@ -98,24 +98,28 @@ def launch(
         _print_structured_error(err)
         return 1
 
+    started_cwd = runtime.cwd
     try:
-        from ..core.shell_init import handoff_exit_cwd
         from .agent_tui.chat_app import AgentTuiApp
 
-        started_cwd = runtime.cwd
         app = AgentTuiApp(runtime=runtime)
         # Inline mode: the transcript prints into the terminal's normal buffer
         # (native scrollback) and only a small live region belongs to the app.
         # Mouse tracking stays off so the wheel scrolls the terminal itself
         # and drags keep selecting text.
         app.run(inline=True, mouse=False)
-        handoff_exit_cwd(started_cwd, runtime.cwd)
-        code = getattr(app, "return_code", 0)
-        return code if isinstance(code, int) else 0
+        final_cwd = runtime.cwd
     finally:
         # Idempotent: guarantees lock and tool cleanup even if startup failed
         # before the app mounted.
         runtime.close_sync()
+    # Last step before the process returns: the input thread is gone and the
+    # terminal restored, so the typed command waits for the shell outside.
+    from ..core.exit_cwd import follow_exit_cwd
+
+    follow_exit_cwd(started_cwd, final_cwd)
+    code = getattr(app, "return_code", 0)
+    return code if isinstance(code, int) else 0
 
 
 def _run_provider_setup(err: SnowError) -> Path | None:

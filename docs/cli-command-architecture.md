@@ -1,6 +1,6 @@
 # snow-agent CLI 命令体系与模块划分方案
 
-> **状态：现行设计文档**。已交付 `help`、`init`、`skill`、`upgrade`、`shell-init`、`host`、`command`、`exec`（契约见第 2、3—8、13 节）、委派链路 `delegate`、`task`、`daemon`（契约见第 10—11 节）、内置 Agent Loop `agent`（契约见第 12 节）、运维命令 `config`、`doctor`（契约见第 9 节）与自动化 `job`（契约见第 9 节）；树中其余顶层命令为规划中，调用返回结构化 `not_available` 错误。
+> **状态：现行设计文档**。已交付 `help`、`init`、`skill`、`upgrade`、`host`、`command`、`exec`（契约见第 2、3—8、13 节）、委派链路 `delegate`、`task`、`daemon`（契约见第 10—11 节）、内置 Agent Loop `agent`（契约见第 12 节）、运维命令 `config`、`doctor`（契约见第 9 节）与自动化 `job`（契约见第 9 节）；树中其余顶层命令为规划中，调用返回结构化 `not_available` 错误。
 > **AI Native 目标**：所有核心功能提供语义明确的 Subcommand、分层 Help、机器可读能力描述、结构化结果与可查询状态。人类、外部 Agent 和 Snow 内置 Agent 复用同一份能力定义及执行逻辑。
 
 ## 1. 产品定位与约束
@@ -25,7 +25,6 @@ snow-agent
 ├── init                 初始化本地配置
 ├── skill                向已验证 Skill 目录的 Agent 安装可选的 snow 发现 Skill
 ├── upgrade              把当前安装更新到 PyPI 最新稳定版（--check 只查询）
-├── shell-init           输出 zsh / bash 包装函数：聊天中换过工作区时，退出后 shell 停在该目录
 ├── host                 设备配对管理（调用方 pair/list/show/remove；被调用方 paired/unpair）
 │   └── pair | list | show | remove | paired | unpair
 ├── command              注册可复用的本机 CLI 入口
@@ -46,7 +45,7 @@ snow-agent
 └── agent                providers | setup | models | rules | search | sessions | chat | run（Snow 内置 Agent，已交付）
 ```
 
-当前可用子树为 `help`、`init`、`skill`、`upgrade`、`shell-init`、`host`（pair|list|show|remove|paired|unpair）、`command`（add|list|show|check|run|remove）、`exec`、`delegate`（submit|targets|models）、`task`（list|show|cancel|pause|delete|resume|report）、`daemon`（start|stop|status）、`agent`（providers|setup|models|rules|search|sessions|chat|run）、`job`（add|list|show|enable|disable|run-now|history|remove）、`config`（path|show） 与 `doctor`；其余顶层命令（`mcp`）调用即返回 `not_available`。
+当前可用子树为 `help`、`init`、`skill`、`upgrade`、`host`（pair|list|show|remove|paired|unpair）、`command`（add|list|show|check|run|remove）、`exec`、`delegate`（submit|targets|models）、`task`（list|show|cancel|pause|delete|resume|report）、`daemon`（start|stop|status）、`agent`（providers|setup|models|rules|search|sessions|chat|run）、`job`（add|list|show|enable|disable|run-now|history|remove）、`config`（path|show） 与 `doctor`；其余顶层命令（`mcp`）调用即返回 `not_available`。
 
 ### upgrade
 
@@ -62,14 +61,6 @@ snow-agent
 - `upgrade_check_failed` 的 `details.reason` 是底层错误文本（URL 用户信息已去掉），不是只有异常类名；系统证书库给出的拒绝原因使用操作系统的语言。当前安装可原地升级（`can_upgrade`）时，`next_steps` 追加安装器自己的升级命令。
 - 成功后当前进程仍是旧代码。`daemon_running` 为真时，调度器要 `daemon stop` 后再 `daemon start` 才加载新代码；已经在跑的 Worker 把当前轮次跑完。
 - `--check` 在有新版本但不能自动替换时仍成功退出：`can_upgrade` 为 false，`blocker` 为上面的错误码。真正执行升级时同一情况改为该错误码的失败结果。
-
-### shell-init
-
-子进程改不了父 shell 的工作目录，所以聊天用 `/project` 换过目录后要让 shell 跟随，需要一段 shell 侧的包装。`snow shell-init` 向 stdout 输出 zsh 与 bash 通用的函数定义，在 `~/.zshrc` 或 `~/.bashrc` 里 `eval "$(snow shell-init)"` 后生效，其他 shell 不支持。`--json` 返回 `{schema_version, ok, script}`。
-
-- 包装把 `snow` 与 `snow-agent` 包成同名 shell 函数，经 `command` 调用真实入口。每次调用用 `mktemp` 在 `TMPDIR`（未设置时 `/tmp`）建一个私有临时文件，把它的路径经 `SNOW_AGENT_EXIT_CWD_FILE` 交给这条命令，结束后删除。
-- 只有交互聊天读取这个变量：`agent chat` 与无参数的 `snow` 正常退出时，聊天最后的工作区与启动时不同才把该目录写进文件（只写已存在的普通文件）；相同或变量未设置时不写。
-- 包装在文件非空且其中的目录仍存在时 `cd` 过去，命令的退出码原样返回，变量不留在 shell 环境里。
 
 ## 3. 任意 Agent 仅通过 help 即可自主操作
 
@@ -420,7 +411,7 @@ snow-agent agent run '从 notes/ 生成 summary.md' --goal --check 'test -s summ
   - **轮次控制**。运行中或模型请求因限额暂停时，第一次 enter 排队并显示 `queued`，空草稿再按 enter 将最新待发项切换为 `steering...：原文`。Steer 让未完成的响应让位给携带纠偏的新模型请求；模型请求发出前已 pending 的 Steer（含回合开始前已提升的条目）随该请求注入，正在执行的工具批全部配对后才注入。等待限额重试时，Steer 中断等待并立即重试，暂停的模型请求可由 Steer 续接。`AgentRuntime` 收到注入后的首个非空白 `ThinkingDelta`、非空白 `TextDelta` 或 `ToolCallStarted` 时发出 `SteersSettled`，由 `ChatSession` 将纠偏消息恢复为普通用户消息，并按待发队列更新 `enter steer` 提示。ctrl+n（别名 ctrl+enter）排队，ctrl+p 提升最早的 Queue 项。空闲时 Steer 优先于 Queue，Queue 按 FIFO 开新轮。没有活动或待处理事项时保持静默。失败或取消时，已注入的 Steer 随轮回滚并以 `rolled_back_steers` 告知，未消费项保留。暂停态允许召回、继续暂存，或按 enter 显式恢复。普通轮次从发送起计时，Goal 只累计活跃时长，阶段切换不重置计时。
   - **转录与视图**。启动时报告版本、当前模型与档位、工作区和 Git 分支，模型名省略供应商，家目录缩写为 `~`。同一轮内连续的思考与模型工具调用归入同一活动分组。运行中报告状态、步数、耗时、最新思考预览和最近的工具调用。进入回答正文、Steer、交互卡片或轮次结束时，分组固定耗时，保留思考预览和最近调用的结果。更早的调用按类别计数，空间允许时补充文件改动、命令结果、失败、后台或中断信息。没有工具调用时保留单条思考摘要。回答支持 Markdown 流式输出。已注入的 Steer 记为用户消息。`ctrl+o` 统一切换当前会话的思考、活动分组、独立工具及 Goal 详情。存在可展开内容时，两种方向都由 `TurnTail` 从全会话历史重建滚动缓冲和实时内容，由 `InlineResizeCoordinator` 将清屏、历史、实时内容和输入焦点合并写出。展开中的活动分组只将超出视口的部分写入滚动缓冲，保留同一思考段及在途调用。工具完成时按调用 ID 更新原记录，已写入滚动缓冲的活动状态随整段会话刷新。摘要中的可见项按调用顺序排列。恢复会话时按中立消息部件顺序重放，同一轮内重复出现的调用 ID 按出现顺序与结果配对。展开的思考超出 80 行时保留最近 80 行并报告省略行数。工具参数与摘要各限 4096 UTF-8 字节，超出标明 `…[truncated]`，详情来自工具事件及结果信封，包括工具参数、结果摘要及失败错误，非法 JSON 参数保留原始片段。ctrl+t 或 `/view` 切换 final-only，只影响后续输出。该模式保留用户消息、最终回答、被截断的工具（`timed out`、`cancelled`）、错误（`error[code]: …` 与 `next: …`）与改动文件清单；隐藏的思考与工具调用记入会话历史但不显示，final-only 关闭后的 `ctrl+o` 重绘将其纳入，开关中途切换时已显示的部分留在原处并更新到最终状态。两种视图的开关状态可查询，切换不向对话追加文本，也不改变会话历史。
   - **模式与命令**。shift+tab 在空闲边界切换 Auto 与 Plan，状态区报告当前模式。Plan 保留探索、联网、历史召回、只读子 Agent 和两个专属交互工具 `AskUserQuestion`、`SubmitPlan`。草稿行首的 `/` 打开候选，键入过滤、tab 补全、esc 关闭并保留正文。`/model` 默认进入常用，`tab` / `shift+tab` 切换常用和各供应商。常用页跨供应商搜索，供应商页在本供应商内过滤。供应商页按 `→` 钉住，任一页按 `←` 取消钉住。`SessionStore` 在 `meta` 中按模型配置文件路径保存钉住的模型 ID，按 `session_turns.model_id` 统计各工作区已保存轮次。常用最多 6 个，先取钉住项，其余按次数、最近一次轮次编号降序补齐。`/model ID` 直接选定模型。模型有思考选项时提供实际可用的具体档位，默认优先 `medium`，否则取第一个档位。切换模型或思考强度时保留当前对话和页面。成功后追加切换提示，同步更新状态区与实时页面上的启动信息。已滚入终端历史的内容保持原样。失败时打印错误，选择未变时不输出提示。空闲时打开 `/connect`，按 `tab` 或 `shift+tab` 切换供应商类型，各自保留步骤和草稿。Web Search 的更改写入 `search.yaml`，下一次搜索使用新配置。LLM 复用首跑配置流程，成功后合并 models.yaml、立即刷新模型列表，并把当前会话切换到所选模型与思考强度（失败保持原模型），该选择同时写入 `default_model` 与 `default_thinking`。要用 `/project` 切换工作区时，`core/agent_projects.py` 负责仓库发现、路径缓存和每项的分支、未提交改动及相对上游的领先或落后，`project_picker.py` 以两行展示项目名与路径及这些 Git 状态，异步加载列表并在确认时复核目标。切换时先构建目标工作区的工具和新会话，再释放原会话锁，重新绑定交互通道与持久化目录。`/clear` 与 `/new` 清除模型上下文与输入召回，保留已保存会话。`/steer [TEXT]` 提交纠偏或提升最早的 Queue 项，`/queue [TEXT]` 提交或查看待发项。`/skills` 列出生效条目的名称、来源、简介与 skipped 诊断，显式调用走 Queue。`/goal` 与 `agent run --goal` 共用 Core 编排。空草稿 `?` 与 `/help` 打开同一帮助，提供会话、命令和快捷键信息。长列表报告当前选择和浏览进度。操作细节见 [CLI 使用指南](cli-usage.md)。
-  - **工作区与首跑**。无参数运行与 `agent chat` 默认使用启动时的当前目录，含 Git 子目录，显式 `--cwd` 可覆盖。非 TTY、`--json` 或 `--no-input` 调用 `agent chat` 返回 `agent_chat_not_interactive` 并指向 `agent run`。无可用模型配置时启动独立的首跑向导：供应商页打开即显示随包精选主流供应商目录（不等待网络，models.dev 在后台加载并补齐模型元数据），搜索并选择供应商，再确认 base URL、录入遮罩 API key、拉取模型；选定带思考档位的模型后确认思考强度，确认原子保存并把所选模型与档位写入 `default_model` / `default_thinking`。搜索无结果时不误选，首个步骤不提示返回，后续步骤允许返回。通过 Enter 或点击模型完成选择，未保存退出的退出码为 0。
+  - **工作区与首跑**。无参数运行与 `agent chat` 默认使用启动时的当前目录，含 Git 子目录，显式 `--cwd` 可覆盖。非 TTY、`--json` 或 `--no-input` 调用 `agent chat` 返回 `agent_chat_not_interactive` 并指向 `agent run`。无可用模型配置时启动独立的首跑向导：供应商页打开即显示随包精选主流供应商目录（不等待网络，models.dev 在后台加载并补齐模型元数据），搜索并选择供应商，再确认 base URL、录入遮罩 API key、拉取模型；选定带思考档位的模型后确认思考强度，确认原子保存并把所选模型与档位写入 `default_model` / `default_thinking`。搜索无结果时不误选，首个步骤不提示返回，后续步骤允许返回。通过 Enter 或点击模型完成选择，未保存退出的退出码为 0。聊天结束时的工作区与启动时不同（如经 `/project` 切换），`launch()` 在应用与运行时都关闭后由 `core/exit_cwd.py` 把 `cd '<工作区>'` 逐字节经 `TIOCSTI` 键入终端，等待它返回的 shell 读到后执行；键入期间关闭回显，命令只在 shell 提示符后显示一次。注入必须在输入线程已结束、终端模式已恢复之后、进程返回之前进行，否则会被自己读走或被 `TCIFLUSH` 清掉。终端拒绝注入（部分 Linux 内核未启用 `TIOCSTI`，或该终端不是本进程的控制终端）时改为在退出后打印该命令供手动执行。
 
 - **持久化会话存储**（`core/agent_session_codec.py` 无损编解码、`core/agent_session_schema.py` Schema v3、`core/agent_session_store.py` 存储与锁、`core/agent_sessions.py` 领域服务；`agent chat` 与 `agent run` 共用）：会话独立存放于配置目录 `agent_sessions.sqlite3`（0600，WAL）与 `session_locks/`（0700/0600 flock 锁），与委派任务库 `tasks.sqlite3` / `locks/` 在文件、表、ID（`s-<16 hex>` vs `t-<16 hex>`）、错误码（`session_*` vs `task_*`）五个层面完全隔离。全部 6 种协议中立部件与思考强度选择无损往返（高 schema/payload 版本拒绝读写并报 `session_store_version_too_new`，损坏报 `session_corrupt`）；动态 primer 不落盘、启动或恢复时实时重建。完整轮次在单 `BEGIN IMMEDIATE` 事务内原子提交（普通失败/取消轮次与空会话不写入；崩溃恢复到最近完整轮次边界，工具调用与结果必然成对）；跨进程独占锁拒绝并发写同一会话（`session_in_use` 带占用方 pid/mode），持锁进程崩溃由内核释放，删除会话持锁 unlink 锁文件并以 inode 复核消除竞态；恢复时 `--session` 校验工作区绑定（不一致报 `session_cwd_mismatch`），普通会话在原模型被移除时回退默认模型并提示 `model_fallback_from`，待恢复请求使用原模型。TUI 侧 `/sessions`、`/resume [ID]`、`/new`、`/clear` 均保留磁盘历史。无参 `/resume` 按解析后的工作区绝对路径读取全部会话元数据，并在终端常规缓冲区的历史页中筛选和分页，完成的聊天轮次将终端转录与协议中立消息在同一事务中保存。恢复时按原顺序回放全部已保存的转录，缺少转录的轮次使用完整协议中立消息渲染。聊天内两个 `/resume` 入口在加载成功并收尾旧会话后台资源后共用 `ScreenReset`。历史列表收起后，将旧对话滚入原生滚动缓冲，打印 `resumed` 提示，回放历史并续接待恢复请求。长历史的较早轮次进入滚动缓冲，最新轮次和输入区留在可见区。启动时恢复同样按序回放历史，切换失败时当前会话与锁仍可用。
 - **结果与依赖**：`agent run --json` 成功输出 `{schema_version, ok, session_id, model:{id, provider, model}, reply, files, usage}`（`files` 为 `[{path, change}]`；发生模型回退时附加 `model_fallback_from`；Goal 运行另带 `goal:{goal_id, status, stop_reason, current_round, rounds_completed, max_rounds, stalls, max_stalls, elapsed_seconds, max_duration_seconds, checks, review, rounds, pending_steering}`），文本模式输出 `usage: in … · out … · total … [· cached … · reasoning … · ctx <p>% (x/y)]`（供应商未上报用量时省略该行），同时提供 `session: <id>`；失败走统一 SnowError 信封，改动文件在 `details.files`（同形状），Goal 的护栏停止 / 评审 blocked / 中断以 `goal_*` 错误码返回并在 `details.goal` 带完整快照。`agent sessions` 各子命令 的 `--json` 结果见 [CLI 使用指南](cli-usage.md)。`agent models --json` 输出 `{schema_version, ok, models:[...], config_path}`；`agent search` 各子命令的 `--json` 结果见 [CLI 使用指南](cli-usage.md)。`openai`、`anthropic`、`httpx2`、`textual` 与 `PyYAML` 为运行时依赖（`httpx` 已从运行时依赖移除），且模型调用栈、TUI 与 web 工具的 HTTP 栈均为懒加载：帮助查看与 `agent models` 离线可用，不加载模型调用栈与 HTTP 栈。
@@ -447,7 +438,7 @@ snow-agent agent run '从 notes/ 生成 summary.md' --goal --check 'test -s summ
 
 ## 14. 分阶段交付与验收
 
-**P0 — 命令复用/设备配对/基础 Scheduler**：`help`、`init`、`host`、`exec`、`command`、`job`、`task` 最小集、`daemon`、`config`、`doctor`。其中 `help`、`init`、`skill`、`upgrade`、`shell-init`、`host`（配对）、`command`、`exec`（本机）、委派链路 `task`、`daemon`（含 `--port` 监听）、内置 Agent `agent` 与运维自动化三件套 `job`、`config`、`doctor` 均已交付（`job` 为 interval/cron 采集-粗筛-动作闭环，`config` 只读脱敏，`doctor` 离线诊断树）。验收为外部 Agent 只靠帮助完成设备配对、跨设备委派、持久命令注册、Job 创建与任务查询。
+**P0 — 命令复用/设备配对/基础 Scheduler**：`help`、`init`、`host`、`exec`、`command`、`job`、`task` 最小集、`daemon`、`config`、`doctor`。其中 `help`、`init`、`skill`、`upgrade`、`host`（配对）、`command`、`exec`（本机）、委派链路 `task`、`daemon`（含 `--port` 监听）、内置 Agent `agent` 与运维自动化三件套 `job`、`config`、`doctor` 均已交付（`job` 为 interval/cron 采集-粗筛-动作闭环，`config` 只读脱敏，`doctor` 离线诊断树）。验收为外部 Agent 只靠帮助完成设备配对、跨设备委派、持久命令注册、Job 创建与任务查询。
 
 **P1 — 持久委派与项目串行流程（已交付）**：任务持久化（SQLite）、Daemon/Worker 双进程、内部项目队列、preflight 既有改动自动提交、分阶段上报、有限补报循环与崩溃恢复；已交付 Snow / Codex / OpenCode / Claude Code / Antigravity / ZCode / Grok Build 七个 Adapter，跑通实现与自测 → CLI 校验上报 → CLI 受控提交 → 核验 → 下一任务闭环。`--workflow` 默认 `coding`（兼容旧名 `code-change`）；`free` 对全部目标只运行提示词并在末尾追加上报说明、不进入提交阶段。查看与恢复收敛到 task list/show/cancel/resume。验收分两层：完整本机闭环场景矩阵（单任务、同项目 B/C 串行、漏报补报同会话续接、无变更结项、查询与取消、崩溃恢复）以脚本化假 CLI（conftest 的 `fake_opencode_bin` / `fake_claude_bin` / `fake_agy_bin` / `fake_zcode_bin` / `fake_cursor_bin` / `fake_grok_bin`）驱动真实 daemon/Worker/SQLite/IPC 纳入 pytest，共享矩阵在 `tests/_agent_matrix.py`；Codex 已以当前契约通过真实 CLI 的单任务与无变更闭环，其他目标的当前契约真实闭环仍待逐个补测（见 [docs/design.md](design.md)）。幂等键去重与崩溃恢复经同一设施验证；HTTP 配对转发经本机回环双部署与 CLI 双设备端到端验收。
 

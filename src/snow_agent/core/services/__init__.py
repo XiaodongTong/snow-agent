@@ -53,7 +53,6 @@ from .search import (
     agent_search_set_default,
 )
 from .sessions import agent_sessions_delete, agent_sessions_list, agent_sessions_show
-from .shell import shell_init_script
 
 __all__ = [
     "add_command",
@@ -102,7 +101,6 @@ __all__ = [
     "run_doctor",
     "show_command",
     "show_delegation",
-    "shell_init_script",
     "show_host",
     "start_pairing",
     "submit_delegation",

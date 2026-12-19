@@ -153,7 +153,7 @@ snow-agent agent run '从 notes/ 生成 summary.md' --goal --check 'test -s summ
 snow-agent agent sessions list                     # 查看、检视与删除已保存的会话（agent sessions show/delete）
 ```
 
-在聊天中输入 `/project`，按名称或路径搜索本地 Git 仓库，按 `enter` 在所选仓库开启新会话。首次扫描后复用缓存，新建或移动仓库后可在选择器中按 `ctrl+r` 刷新。要让退出后的 shell 留在该目录，在 `~/.zshrc` 或 `~/.bashrc` 加一行 `eval "$(snow shell-init)"`（支持 zsh 与 bash）。
+在聊天中输入 `/project`，按名称或路径搜索本地 Git 仓库，按 `enter` 在所选仓库开启新会话。首次扫描后复用缓存，新建或移动仓库后可在选择器中按 `ctrl+r` 刷新。经 `/project` 换过目录再退出时，shell 会停在该目录，无需额外配置。
 
 在 `agent chat` 里按 `ctrl+v` 粘贴剪贴板图片。macOS 终端用 `⌘V` 插入临时 `pasted-image-*.png` 路径时，Snow 自动将它作为图片附上。可单独发送或配合文字提问。用 `←` / `→` 选中整张图片，按 `backspace` 或 `delete` 删除。请选择支持图片输入的模型。图片随会话保存在本机。
 

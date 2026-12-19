@@ -212,32 +212,3 @@ UPGRADE = _leaf(
         "snow-agent --version",
     ),
 )
-
-SHELL_INIT = _leaf(
-    path=("shell-init",),
-    summary="Print shell functions that keep the shell where the chat ended.",
-    usage="snow-agent shell-init",
-    details=(
-        "Prints a snippet for zsh and bash. Evaluated in the shell startup file,"
-        " it wraps snow and snow-agent: when the interactive chat ends in"
-        " another workspace than it started in (for example after /project),"
-        " the shell changes to that directory once the command returns. The"
-        " command's exit status is kept, and nothing changes when the chat"
-        " stayed in its starting workspace. The chat reports the directory by"
-        " writing it to the private temporary file the wrapper names in"
-        " SNOW_AGENT_EXIT_CWD_FILE. Other shells are not supported."
-    ),
-    examples=(
-        'eval "$(snow-agent shell-init)"   # in ~/.zshrc or ~/.bashrc',
-        "snow-agent shell-init --json",
-    ),
-    output="stdout: the shell snippet; --json: {schema_version, ok, script}.",
-    side_effects=(
-        "None here. Once installed, every snow command creates and removes one"
-        " private temporary file under TMPDIR."
-    ),
-    next_steps=(
-        'Add eval "$(snow-agent shell-init)" to ~/.zshrc or ~/.bashrc, then open a'
-        " new shell.",
-    ),
-)

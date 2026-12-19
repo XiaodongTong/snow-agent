@@ -301,10 +301,19 @@ class PtyCli:
     launches a foreground command. Without it the child never owns the
     tty, so a master close surfaces as plain read EOF (the disconnect
     contract) instead of a kernel hangup signal.
+
+    ``command`` replaces the ``python -m snow_agent`` argv, e.g. with a login
+    shell that then launches the CLI the way a user does.
     """
 
     def __init__(
-        self, args: list[str], *, env: dict[str, str], cwd: Path, foreground: bool = False
+        self,
+        args: list[str],
+        *,
+        env: dict[str, str],
+        cwd: Path,
+        foreground: bool = False,
+        command: list[str] | None = None,
     ) -> None:
         child_env = {
             key: value
@@ -324,7 +333,7 @@ class PtyCli:
         self._output = threading.Condition()
         self._reader_done = threading.Event()
         self.proc = subprocess.Popen(
-            [sys.executable, "-m", "snow_agent", *args],
+            command if command is not None else [sys.executable, "-m", "snow_agent", *args],
             stdin=slave,
             stdout=slave,
             stderr=slave,

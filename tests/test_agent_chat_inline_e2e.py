@@ -2673,13 +2673,7 @@ def test_inline_project_switch_binds_write_and_history_to_target(tmp_path: Path)
     subprocess.run(["git", "init", "-q", str(target)], check=True)
     endpoints = ScriptedTurnEndpoints()
     config = tmp_path / "config"
-    report = tmp_path / "exit-cwd"
-    report.touch()
-    env = {
-        **_chat_env(config, endpoints),
-        "HOME": str(tmp_path),
-        "SNOW_AGENT_EXIT_CWD_FILE": str(report),
-    }
+    env = {**_chat_env(config, endpoints), "HOME": str(tmp_path)}
     cli = PtyCli(["agent", "chat"], env=env, cwd=workspace)
     try:
         vt = _ModeledInlineTerminal(100, 40, lambda _: None)
@@ -2706,12 +2700,46 @@ def test_inline_project_switch_binds_write_and_history_to_target(tmp_path: Path)
         _submit(cli, "/exit")
         assert cli.wait_exit() == 0
         _assert_clean_exit_tail(cli.raw_output())
-        assert report.read_text().strip() == str(target.resolve())
         assert (target / "answer.md").is_file()
         assert not (workspace / "answer.md").exists()
         store = SessionStore(base_dir=config)
         assert store.latest_session_for_cwd(str(target.resolve())).turn_count == 1
         assert store.latest_session_for_cwd(str(workspace.resolve())) is None
+    finally:
+        cli.close()
+        endpoints.stop()
+
+
+@pytest.mark.skipif(shutil.which("zsh") is None, reason="zsh not on PATH")
+def test_shell_follows_the_chat_workspace_after_exit(tmp_path: Path) -> None:
+    """zsh launches the chat as a user does: after /project and /exit it stands in it."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = tmp_path / "目标 repo"
+    target.mkdir()
+    subprocess.run(["git", "init", "-q", str(target)], check=True)
+    endpoints = ScriptedTurnEndpoints()
+    config = tmp_path / "config"
+    env = {**_chat_env(config, endpoints), "HOME": str(tmp_path)}
+    cli = PtyCli([], env=env, cwd=workspace, foreground=True, command=["zsh", "-f", "-i"])
+    try:
+        cli.send(f"'{sys.executable}' -m snow_agent agent chat; echo \"SNOW-RC=$?\"\r")
+        cli.wait_for("Message Snow")
+        _submit(cli, "/project")
+        cli.wait_for("✓ Standalone workspace")
+        cli.wait_for("ctrl+r refresh")
+        cli.wait_for("目标 repo")
+        cli.send_and_wait("目标", "1/1 · workspaces")
+        switched = len(cli.raw_output())
+        cli.send("\r")
+        cli.wait_for(re.compile(r"~/目标 repo.*· auto"), after=switched)
+        exited = len(cli.raw_output())
+        _submit(cli, "/exit")
+        cli.wait_for("SNOW-RC=0")
+        if "To stay in the chat's workspace" in cli.screen_text(after=exited):
+            pytest.skip("this terminal does not accept injected input")
+        cli.send('echo "SHELL-PWD=$PWD"\r')
+        cli.wait_for(f"SHELL-PWD={target.resolve()}", after=exited, timeout=15.0)
     finally:
         cli.close()
         endpoints.stop()

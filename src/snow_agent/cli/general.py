@@ -1,6 +1,6 @@
 """CLI handlers for the top-level general commands: ``help``, ``init``,
-``skill``, ``upgrade`` and ``shell-init``, plus the help and version rendering
-the dispatcher uses for ``--help`` and ``--version`` at every level."""
+``skill`` and ``upgrade``, plus the help and version rendering the dispatcher
+uses for ``--help`` and ``--version`` at every level."""
 
 from __future__ import annotations
 
@@ -92,15 +92,6 @@ def _cmd_upgrade(parsed: ParsedInvocation) -> int:
     return 0
 
 
-def _cmd_shell_init(parsed: ParsedInvocation) -> int:
-    script = services.shell_init_script()
-    if parsed.options.get("--json"):
-        emit_json(success_envelope({"script": script}))
-        return 0
-    sys.stdout.write(script)
-    return 0
-
-
 def _render_upgrade(result: dict) -> str:
     version = result["version"]
     latest = result["latest_version"]
@@ -130,5 +121,4 @@ HANDLERS: dict[tuple[str, ...], Callable[[ParsedInvocation], int]] = {
     ("init",): _cmd_init,
     ("skill",): _cmd_skill,
     ("upgrade",): _cmd_upgrade,
-    ("shell-init",): _cmd_shell_init,
 }
