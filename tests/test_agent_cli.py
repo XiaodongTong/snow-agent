@@ -377,7 +377,11 @@ def test_agent_run_json_happy_path_creates_file(
     assert scripted_adapter["adapter"].history_lengths == [3, 5]
     first = scripted_adapter["adapter"].first_history
     assert first[0]["role"] == "system"
-    assert first[0]["parts"][0].text.startswith("You are Snow.")
+    system = first[0]["parts"][0].text
+    assert system.startswith("You are Snow.")
+    assert "complete in the current workspace" in system
+    assert "A plan or a queued task does not fulfill" in system
+    assert "explicit user request to hand off work" in system
     assert first[1]["parts"][0].text.startswith(
         "Workspace: "
     )
