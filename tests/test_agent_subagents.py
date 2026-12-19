@@ -152,6 +152,77 @@ def test_role_seeding_validation_and_refresh(tmp_path):
     assert captured.value.code == "subagent_role_not_found"
 
 
+def raw_role(config: Path, name: str, **fields: Any) -> Path:
+    path = config / "subagent" / name / "config.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(fields), encoding="utf-8")
+    return path
+
+
+def test_role_without_tag_loads_and_still_validates_other_fields(tmp_path, monkeypatch):
+    config = tmp_path / "config"
+    path = raw_role(
+        config,
+        "auditor",
+        description="Verify receipts against a manifest.",
+        model="default",
+        thinking="default",
+        tools=["Read", "Glob", "Grep"],
+        system_prompt="Cite the two filenames. Never write files.",
+    )
+    tools = AgentTools(tmp_path, config_dir=config)
+    audited = tools.load_subagent_roles().get("auditor")
+    assert audited.tag == ""
+    assert audited.tools == {"Read", "Glob", "Grep"}
+
+    async def script(entry, history, schemas, key, thinking):
+        if history[0].role == "system":
+            assert history[0]["content"].startswith("Cite the two filenames.")
+            return "auditor result"
+        if not results(history):
+            return [call("audit", "verify receipts", role="auditor")]
+        assert results(history)["audit"]["data"]["reply"] == "auditor result"
+        return "parent done"
+
+    install_adapter(monkeypatch, script)
+    session = AgentSession(ENTRY, tools)
+    events = asyncio.run(turn(session, "parent"))
+    paired = tool_events(events)
+    assert paired["audit"]["ok"] is True
+    assert paired["audit"]["data"]["status"] == "completed"
+    assert paired["audit"]["data"]["role"] == "auditor"
+
+    for bad_tag in ("", "   ", 6, None):
+        raw_role(
+            config,
+            "auditor",
+            description="Verify receipts against a manifest.",
+            model="default",
+            thinking="default",
+            tools=["Read"],
+            system_prompt="Cite the two filenames. Never write files.",
+            tag=bad_tag,
+        )
+        with pytest.raises(SnowError, match=str(path)) as captured:
+            tools.load_subagent_roles().get("auditor")
+        assert captured.value.code == "subagent_role_invalid"
+        assert "'tag'" in str(captured.value)
+
+    raw_role(
+        config,
+        "auditor",
+        description="Verify receipts against a manifest.",
+        model="default",
+        thinking="default",
+        tools=["Read", "UnknownProbe"],
+        system_prompt="Cite the two filenames. Never write files.",
+    )
+    with pytest.raises(SnowError, match=str(path)) as captured:
+        tools.load_subagent_roles().get("auditor")
+    assert captured.value.code == "subagent_role_invalid"
+    assert "UnknownProbe" in str(captured.value)
+
+
 def test_sync_subagents_use_isolated_history_and_enforce_role_tools(tmp_path, monkeypatch):
     config = tmp_path / "config"
     write_role(config, "custom-star", tools="*")

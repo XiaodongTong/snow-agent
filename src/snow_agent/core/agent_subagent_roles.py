@@ -30,7 +30,7 @@ class SubagentRole:
     thinking: str
     tools: frozenset[str]
     system_prompt: str
-    tag: str
+    tag: str = ""
 
 
 @dataclass(frozen=True)
@@ -158,7 +158,7 @@ def _load_role(path: Path, tool_names: Collection[str]) -> SubagentRole:
     if not isinstance(raw, dict):
         raise _invalid(path, "Expected a YAML mapping.")
     strings: dict[str, str] = {}
-    for field in ("description", "model", "thinking", "system_prompt", "tag"):
+    for field in ("description", "model", "thinking", "system_prompt"):
         value = raw.get(field)
         if not isinstance(value, str) or not value.strip():
             raise _invalid(path, f"'{field}' must be a non-empty string.")
@@ -185,4 +185,8 @@ def _load_role(path: Path, tool_names: Collection[str]) -> SubagentRole:
                 path, f"'tools' lists unknown tool names: {', '.join(unknown)}."
             )
         allowed = frozenset(name for name in names if name in role_scope)
+    tag = raw.get("tag", "")
+    if "tag" in raw and (not isinstance(tag, str) or not tag.strip()):
+        raise _invalid(path, "'tag' must be a non-empty string.")
+    strings["tag"] = tag.strip()
     return SubagentRole(id=role_id, path=path, tools=allowed, **strings)
