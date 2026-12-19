@@ -2539,8 +2539,23 @@ def test_tmux_resize_keeps_each_transcript_line_once(tmp_path: Path) -> None:
 def test_tmux_resize_all_directions_menus_modals_and_exit(tmp_path: Path) -> None:
     """Real tmux pane resize matrix: narrow/wide/tall/short/drag bursts,
     mid-turn streaming + queued draft, slash menu, /model modal, /new, and /exit."""
+
+    def wait_for_composer(width: int, marker: str) -> list[str]:
+        # tmux can reflow the previous frame before the app receives SIGWINCH.
+        # Check the same capture that shows the new width and an idle composer.
+        def ready(pane: str) -> bool:
+            lines = _visible_lines(pane)
+            return len(lines) >= 4 and lines[-2] == _live_rule(width)
+
+        return _visible_lines(_tmux_wait_pane(marker, ready=ready))
+
+    def picker_width(pane: str) -> int:
+        return next(
+            (cell_len(line) for line in pane.splitlines() if _MODEL_PICKER_TITLE in line), 0
+        )
+
     endpoints = ScriptedTurnEndpoints()
-    endpoints.stream_pause = 0.08
+    endpoints.chunk_pause = 0.08
     _tmux("kill-server", check=False)
     try:
         _tmux(
@@ -2576,53 +2591,50 @@ def test_tmux_resize_all_directions_menus_modals_and_exit(tmp_path: Path) -> Non
         for w, h in ((52, 16), (108, 28), (64, 20), (54, 15), (70, 22)):
             _tmux("resize-window", "-t", "inline", "-x", str(w), "-y", str(h))
             time.sleep(0.05)
-        time.sleep(0.35)
-        vis = _visible_lines(_tmux_capture())
-        assert vis[-2] == _live_rule(70), vis[-5:]
+        vis = wait_for_composer(70, "❯ Message Snow")
         assert vis[-4] == _live_rule(70), vis[-5:]
         assert sum(1 for ln in vis if "❯ Message Snow" in ln) == 1, vis
 
         # 2) Mid-turn streaming + queued draft while resizing narrower.
         _tmux_type("mid stream turn", pause=0.2)
-        _tmux_key("Enter", pause=0.2)
-        _tmux_type("queued follow-up", pause=0.1)
-        _tmux_key("C-n", pause=0.1)
+        _tmux_key("Enter", pause=0)
+        _tmux_wait_pane("echo: mid stream turn")
+        _tmux_type("queued follow-up", pause=0)
+        _tmux_key("C-n", pause=0)
         _tmux("resize-window", "-t", "inline", "-x", "56", "-y", "18")
         _wait_chat_requests(endpoints, 3, timeout=30.0)
-        _tmux_wait_pane("queued follow-up")
-        time.sleep(0.4)
-        vis = _visible_lines(_tmux_capture())
-        assert vis[-2] == _live_rule(56), vis[-5:]
+        vis = wait_for_composer(56, "queued follow-up")
         assert sum(1 for ln in vis if "❯ Message Snow" in ln) == 1, vis
 
-        # 3) Slash menu /mo open across narrow -> wide resize, then Escape.
+        # 3) Keep the slash menu open while narrowing, then clear the draft.
         _tmux_type("/mo", pause=0.2)
         _tmux_wait_pane("/model")
         _tmux("resize-window", "-t", "inline", "-x", "48", "-y", "16")
-        time.sleep(0.3)
-        vis = _visible_lines(_tmux_capture())
+        vis = wait_for_composer(48, "/model")
         assert "❯ /mo" in "\n".join(vis)
-        assert vis[-2] == _live_rule(48), vis[-5:]
         _tmux_key("BSpace", pause=0.1)
         _tmux_key("BSpace", pause=0.1)
         _tmux_key("BSpace", pause=0.1)
 
-        # 4) Modal /model picker across narrow -> wide resize, then Escape.
+        # 4) Widen the model picker twice, then dismiss it.
         _tmux_type("/model", pause=0.2)
         _tmux_key("Enter", pause=0.5)
-        _tmux_wait_pane("e2e-chat-model")
-        _tmux("resize-window", "-t", "inline", "-x", "52", "-y", "18")
-        time.sleep(0.25)
-        _tmux("resize-window", "-t", "inline", "-x", "86", "-y", "24")
-        time.sleep(0.25)
-        _tmux_key("Escape", pause=0.4)
+        picker = _tmux_wait_pane(_MODEL_PICKER_TITLE)
+        for w, h in ((52, 18), (86, 24)):
+            previous = picker_width(picker)
+            _tmux("resize-window", "-t", "inline", "-x", str(w), "-y", str(h))
+            picker = _tmux_wait_pane(
+                _MODEL_PICKER_TITLE,
+                ready=lambda pane, before=previous: picker_width(pane) > before,
+            )
+        assert "e2e-chat-model" in picker, picker
+        _tmux_key("Escape", pause=0)
+        wait_for_composer(86, "❯ Message Snow")
 
         # 5) Post-resize /new reprints banner at new width, /exit returns clean shell prompt.
         _tmux_type("/new", pause=0.2)
         _tmux_key("Enter", pause=0.5)
-        _tmux_wait_pane("kept on disk.")
-        vis = _visible_lines(_tmux_capture())
-        assert vis[-2] == _live_rule(86), vis[-5:]
+        vis = wait_for_composer(86, "kept on disk.")
         assert sum(1 for ln in vis if "❯ Message Snow" in ln) == 1, vis
 
         _tmux_type("/exit", pause=0.2)
@@ -2693,7 +2705,10 @@ def test_inline_project_switch_binds_write_and_history_to_target(tmp_path: Path)
 
 
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not on PATH")
-def test_tmux_drag_during_stream_preserves_mixed_width_text(tmp_path: Path) -> None:
+@pytest.mark.parametrize("color_system", ["256", "truecolor"])
+def test_tmux_drag_during_stream_preserves_mixed_width_text(
+    tmp_path: Path, color_system: str
+) -> None:
     """The grid can change several times between consecutive PTY size reports."""
     prompt = "拖拽测试 " + "检查当前分支和工作区状态 " * 3 + "最后回到原分支"
     replies = [
@@ -2720,6 +2735,7 @@ def test_tmux_drag_during_stream_preserves_mixed_width_text(tmp_path: Path) -> N
         _chat_env(config, endpoints)
         launch = shlex.join([
             "env", f"SNOW_AGENT_CONFIG_DIR={config}", "NO_PROXY=127.0.0.1,localhost",
+            f"TEXTUAL_COLOR_SYSTEM={color_system}",
             sys.executable, "-m", "snow_agent", "agent", "chat",
         ])
         _tmux("new-session", "-d", "-x", "120", "-y", "34", "-s", "inline",
@@ -2727,26 +2743,35 @@ def test_tmux_drag_during_stream_preserves_mixed_width_text(tmp_path: Path) -> N
         _tmux_wait_pane("/workspace")
         _tmux_submit(prompt)
         _tmux_wait_pane("第01段")
-        for width in range(118, 59, -2):
-            _tmux("resize-window", "-t", "inline", "-x", str(width), "-y", str(14 + width // 6))
-            time.sleep(0.035)
 
         def check_page(width: int) -> None:
             full = _tmux_wait_pane(
                 "第08段", history=4000,
                 ready=lambda pane: pane.splitlines().count(_live_rule(width)) == 2,
             )
-            joined = full.replace("\n", "")
             markers = [
                 "SHELL-MARKER", "snow-agent ", "❯ " + prompt, "Checking the repositories.", *replies
             ]
+            previous = -1
             for marker in markers:
-                assert joined.count(marker) == 1, full
+                # capture-pane trims trailing spaces. A single expected
+                # space can be a row break, but may not vanish inside a row.
+                pattern = r"\n?".join(r"[ \n]" if c == " " else re.escape(c) for c in marker)
+                matches = list(re.finditer(pattern, full))
+                assert len(matches) == 1, (marker, full)
+                assert matches[0].start() > previous, full
+                previous = matches[0].start()
+            joined = full.replace("\n", "")
             assert joined.count("拖拽测试") == 1, full
             assert joined.count("第") == len(replies), full
-            assert sorted(markers, key=joined.index) == markers
-            assert full.count("❯ Message Snow") == 1
+            assert full.count("❯ Message Snow") == 1, full
 
+        for width in range(118, 59, -2):
+            _tmux("resize-window", "-t", "inline", "-x", str(width), "-y", str(14 + width // 6))
+            time.sleep(0.035)
+            if color_system == "truecolor" and width == 62:
+                # Settle once with a space at the fold before dragging on.
+                check_page(width)
         check_page(60)
         for width in range(63, 121, 3):
             _tmux("resize-window", "-t", "inline", "-x", str(width), "-y", "34")
