@@ -23,6 +23,7 @@ import pytest
 from snow_agent.core.agent_models import ModelEntry, ThinkingChoice
 from snow_agent.core.agent_session_codec import (
     MAX_PREVIEW_CHARS,
+    MAX_SUMMARY_CHARS,
     PAYLOAD_VERSION,
     count_tool_calls,
     derive_session_summary,
@@ -221,6 +222,34 @@ def test_derived_metadata_and_tool_count() -> None:
     assert derive_session_summary("reply text", []) == "reply text"
     assert len(derive_turn_preview("x" * 500)) == MAX_PREVIEW_CHARS
     assert count_tool_calls(_rich_history()) == 2
+
+
+def test_derived_metadata_skips_heading_only_lines() -> None:
+    issue_reply = "**这场会定的：**\n发布日期：周五\n代号：海盐"
+    assert derive_session_summary(issue_reply, []) == "发布日期：周五"
+    assert derive_turn_preview(issue_reply) == "发布日期：周五"
+    for heading in (
+        "# 结论\n内容",
+        "## 结论\n内容",
+        "**加粗标题**：\n内容",
+        "**加粗标题**:\n内容",
+        "__标题__\n内容",
+        "  \n**标题**\n\n内容",
+    ):
+        assert derive_session_summary(heading, []).endswith("内容")
+        assert derive_turn_preview(heading).endswith("内容")
+    only_heading = "**这场会定的：**\n# 标题"
+    assert derive_session_summary(only_heading, []) == "(empty reply)"
+    assert derive_session_summary(only_heading, [{"path": "a", "change": "modified"}]) == (
+        "<1> file(s) changed"
+    )
+    assert derive_turn_preview(only_heading) == ""
+    long_reply = "**标题**\n" + "结论" * 200
+    summary = derive_session_summary(long_reply, [])
+    assert len(summary) == MAX_SUMMARY_CHARS and summary.endswith("…")
+    preview = derive_turn_preview(long_reply)
+    assert len(preview) == MAX_PREVIEW_CHARS and preview.endswith("…")
+    assert derive_session_title("**标题**\n内容") == "**标题**"
 
 
 # ---- corruption and version guards --------------------------------------------------
