@@ -251,7 +251,7 @@ class GoalDriver:
             return goal_stop_error(
                 machine,
                 self.binding.session_id,
-                self.binding.changed_files(),
+                self.task.files,
                 code="goal_cancelled",
                 runner=self.goal.last_runner,
             )

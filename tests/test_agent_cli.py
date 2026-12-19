@@ -729,6 +729,7 @@ def test_agent_run_help_contract(capsys) -> None:
     assert "no per-turn request limit" in out
     assert "Bash shell execution" in out
     assert "files:[{path, change}]" in out
+    assert "untracked files" in out and "ignored paths" in out
     assert "no files changed" in out
     # Session persistence is part of the contract; the wording keeps the
     # built-in agent session strictly separate from delegated tasks.

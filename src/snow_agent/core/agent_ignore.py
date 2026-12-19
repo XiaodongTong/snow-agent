@@ -246,7 +246,7 @@ class IgnoreRules:
         if directory == workspace or _relative(workspace, directory):
             start = cls._repository_root(workspace) or workspace
         files: list[IgnoreFile | None] = []
-        if start != workspace:
+        if (start / ".git").is_dir():
             files.append(
                 cls._read(start / ".git" / "info" / "exclude", _relative(start, workspace), 0)
             )
