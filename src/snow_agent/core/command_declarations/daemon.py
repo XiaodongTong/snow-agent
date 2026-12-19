@@ -33,7 +33,9 @@ DAEMON_START = _leaf(
     output=(
         "stdout: pid and started state, plus the listening addresses with"
         " --port; --json: {schema_version, ok, started, pid, listening,"
-        " port, addresses}."
+        " port, addresses, occupied}. occupied lists this config directory's"
+        " workspaces currently held by another config directory's task; tasks"
+        " for them queue until that task finishes."
     ),
     errors=(
         ("daemon_start_failed", "The daemon process did not become ready."),
@@ -72,7 +74,10 @@ DAEMON_STATUS = _leaf(
     examples=("snow-agent daemon status --json",),
     output=(
         "stdout: running state, pid, per-state task counts and active tasks;"
-        " --json: {schema_version, ok, running, pid, tasks, active}."
+        " --json: {schema_version, ok, running, pid, tasks, active, occupied}."
+        " occupied lists this config directory's workspaces currently held by"
+        " another config directory's task (holder config directory, daemon"
+        " pid, task id)."
     ),
     side_effects="None.",
     next_steps=("snow-agent daemon start", "snow-agent task list"),

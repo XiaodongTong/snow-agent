@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..core import daemon_state, delegation, task_archive
+from ..core import daemon_state, delegation, task_archive, task_locks
 from ..core.daemon_state import read_pid_file
 from ..core.errors import SnowError
 from ..core.pairing import lan_addresses
@@ -45,6 +45,18 @@ _STOP = {"requested": False}
 
 def _lock_path(store: TaskStore) -> Path:
     return store.base_dir / "daemon.lock"
+
+
+def _occupied_workspaces_safe(store: TaskStore) -> list[dict[str, Any]]:
+    """Workspaces of this store's tasks held by another config directory.
+
+    Best-effort: probe failures leave the section empty instead of failing
+    the command.
+    """
+    try:
+        return task_locks.occupied_workspaces(store)
+    except Exception:  # noqa: BLE001 - status must never fail over lock probes
+        return []
 
 
 class DaemonControl:
@@ -97,6 +109,7 @@ class DaemonControl:
             "port": port,
             "tasks": counts,
             "active": active,
+            "occupied": _occupied_workspaces_safe(self.store),
         }
         status["jobs"] = _jobs_counts()
         if port is not None:
@@ -133,6 +146,7 @@ class DaemonControl:
                 "pid": existing,
                 "listening": self.listen_port() is not None,
                 "port": self.listen_port(),
+                "occupied": _occupied_workspaces_safe(self.store),
             }
         if port is not None and not (0 < port < 65536):
             raise SnowError(
@@ -173,6 +187,7 @@ class DaemonControl:
                     "pid": pid,
                     "listening": port is not None,
                     "port": port,
+                    "occupied": _occupied_workspaces_safe(self.store),
                 }
                 if port is not None:
                     result["addresses"] = [

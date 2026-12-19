@@ -172,6 +172,14 @@ def _cmd_task_show(parsed: ParsedInvocation) -> int:
         print(line)
     if task.get("error"):
         print(f"error: {task['error'].get('code')}")
+    occupied = task.get("workspace_occupied")
+    if occupied:
+        holder = occupied.get("holder") or {}
+        print(f"workspace_occupied: {occupied.get('workspace')}")
+        print(
+            f"  held by another snow-agent config directory: {holder.get('config_dir')}"
+            f" (daemon pid {holder.get('daemon_pid')}, task {holder.get('task_id')})"
+        )
     for step in task.get("next_steps") or []:
         print(f"  next: {step}")
     return 0

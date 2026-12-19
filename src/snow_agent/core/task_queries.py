@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from . import agent_adapters, task_archive, task_contract, task_delivery
+from . import agent_adapters, task_archive, task_contract, task_delivery, task_locks
 from .errors import SnowError
 from .model_selection import read_selection
 from .task_policy import MAX_TASK_ATTEMPTS, is_free_workflow, normalize_project, normalize_workflow
@@ -123,9 +123,38 @@ def _commits_view(store: TaskStore, task_id: str) -> list[dict[str, Any]]:
     return commits
 
 
+def _workspace_occupied_view(
+    task: dict[str, Any], own_base_dir: Path
+) -> dict[str, Any] | None:
+    """The foreign holder this queued task waits for, verified live.
+
+    A losing worker records which lock it contended on. The holder is
+    reported only while that lock is still held by another configuration
+    directory, so the view never describes an occupancy that already ended;
+    the record itself stays until the next successful claim.
+    """
+    if (
+        task.get("state") != "queued"
+        or task.get("blocked_reason") != task_locks.WORKSPACE_OCCUPIED_REASON
+    ):
+        return None
+    try:
+        detail = json.loads(task.get("blocked_detail") or "")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(detail, dict) or not detail.get("lock_path"):
+        return None
+    lock_path = Path(detail["lock_path"])
+    return task_locks.foreign_occupancy(
+        lock_path, detail.get("workspace"), task_locks.probe_holder(lock_path), own_base_dir
+    )
+
+
 def _error_view(task: dict[str, Any]) -> dict[str, Any] | None:
     if not task.get("blocked_reason"):
         return None
+    if task["blocked_reason"] == task_locks.WORKSPACE_OCCUPIED_REASON:
+        return None  # a queued task's wait note, reported in workspace_occupied
     detail = {}
     if task.get("blocked_detail"):
         try:
@@ -139,9 +168,26 @@ def _error_view(task: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def _next_steps(task: dict[str, Any], blocked_by: str | None) -> list[str]:
+def workspace_occupied_hint(occupied: dict[str, Any]) -> str:
+    """The readable wait explanation for a workspace held by another config dir."""
+    holder = occupied.get("holder") or {}
+    return (
+        "The workspace is held by another snow-agent configuration"
+        f" directory: {holder.get('config_dir')}"
+        f" (daemon pid {holder.get('daemon_pid')},"
+        f" task {holder.get('task_id')}). This task starts when that task"
+        " releases the workspace; no action is needed."
+        " 'snow-agent daemon status' lists the occupied workspaces."
+    )
+
+
+def _next_steps(
+    task: dict[str, Any], blocked_by: str | None, occupied: dict[str, Any] | None
+) -> list[str]:
     steps: list[str] = []
-    if task["state"] == "queued" and blocked_by:
+    if task["state"] == "queued" and occupied:
+        steps.append(workspace_occupied_hint(occupied))
+    elif task["state"] == "queued" and blocked_by:
         steps.append(
             f"This project's queue is held by task {blocked_by};"
             " check it with 'snow-agent task show"
@@ -266,6 +312,9 @@ def task_view(
             effective_store.task_dir(task["task_id"]), task.get("agent")
         )
     )
+    occupied = _workspace_occupied_view(task, effective_store.base_dir)
+    if occupied:
+        view["workspace_occupied"] = occupied
     if not include_summary:
         return view
     blocked_by = blocking_task(effective_store, task)
@@ -275,6 +324,7 @@ def task_view(
             "blocked_by": (
                 blocked_by if task["state"] in ("queued", "blocked", "unknown") else None
             ),
+            "workspace_occupied": occupied,
             "retry": _retry_view(task),
             "session": _session_view(effective_store, task),
             "plan_adjustments": _adjustments_view(effective_store, task),
@@ -283,7 +333,7 @@ def task_view(
             "commits": _commits_view(effective_store, task["task_id"]),
             "delivery": task_delivery.public_targets(effective_store, task),
             "error": _error_view(task),
-            "next_steps": _next_steps(task, blocked_by),
+            "next_steps": _next_steps(task, blocked_by, occupied),
         }
     )
     cred_recovery = _credential_recovery_view(effective_store, task["task_id"])

@@ -147,7 +147,9 @@ DELEGATE_SUBMIT = _leaf(
         " blocked_by, session, plan_adjustments, validation, preflight_commits,"
         " commits, delivery (branch, source checkout, landed head, pending"
         " reason), error, next_steps; model_selection_request when a"
-        " provider/model/reasoning/fast selection was submitted)."
+        " provider/model/reasoning/fast selection was submitted;"
+        " workspace_occupied when another config directory's task currently"
+        " holds the workspace, so this task queues until it finishes)."
     ),
     errors=(
         ("daemon_not_running", "The task daemon on the execution device is not running."),
@@ -358,7 +360,10 @@ TASK_LIST = _leaf(
         " those existing task files; it does not query model catalogs,"
         " account entitlements or native session logs. The third line shows"
         " '↳ PATH' (the --file path string as typed) only when the task has"
-        " one. The text output prints the full next-page command; --json"
+        " one. A queued task whose workspace is currently held by another"
+        " config directory's task adds '↳ waiting for <config dir> (daemon"
+        " pid, task ID)'; it starts on its own once that task releases the"
+        " workspace. The text output prints the full next-page command; --json"
         " adds pagination: {limit, has_more, next_cursor} and the served type."
         " model_selection_request and model_selection are present only when"
         " that task has the corresponding data; an older executor that omits"
@@ -379,11 +384,13 @@ TASK_LIST = _leaf(
     output=(
         "stdout: view header with state summary and rule, one block per task"
         " (ordinal, fixed-width state badge, title; task id · agent ·"
-        " model pin · stage · time window; '↳ PATH' when present) plus the"
-        " next-page command; --json:"
+        " model pin · stage · time window; '↳ PATH' when present; '↳ waiting"
+        " for ...' while another config directory's task holds the workspace)"
+        " plus the next-page command; --json:"
         " {schema_version, ok, type, tasks:[{task_id, seq, host, project, agent,"
         " workflow, state, stage, started_at, terminal_at, title, source_path,"
-        " archived?, model_selection_request?, model_selection?}],"
+        " archived?, model_selection_request?, model_selection?,"
+        " workspace_occupied?}],"
         " pagination:{limit, has_more, next_cursor}}."
     ),
     errors=(
@@ -412,7 +419,10 @@ TASK_SHOW = _leaf(
         " is never displayed). Hot tasks are shown first; a task id that only"
         " exists in the archive is shown with archived=true and its archive"
         " location. Paused tasks hold no queue slot: their queue_position and"
-        " blocked_by are null and next_steps point at task resume."
+        " blocked_by are null and next_steps point at task resume. A queued"
+        " task whose workspace is held by another config directory's task"
+        " shows workspace_occupied with that holder and keeps retrying on its"
+        " own; no action is needed."
     ),
     arguments=(ArgDecl(name="TASK_ID", help="Task id returned by delegate submit."),),
     options=(
@@ -422,8 +432,9 @@ TASK_SHOW = _leaf(
     output=(
         "stdout: task summary; --json: {schema_version, ok, task_id, seq, host, project,"
         " agent, workflow, state, stage, started_at, terminal_at, title, source_path,"
-        " queue_position, blocked_by, retry, session, plan_adjustments, validation,"
-        " preflight_commits, commits, error, next_steps, archived?, archive_path?}."
+        " queue_position, blocked_by, workspace_occupied?, retry, session,"
+        " plan_adjustments, validation, preflight_commits, commits, error,"
+        " next_steps, archived?, archive_path?}."
     ),
     errors=(("task_not_found", "No task with this id exists on the execution device."),),
     side_effects="None.",

@@ -335,7 +335,9 @@ class TaskStore:
         same project holds the queue (queued/running/blocked/unknown in
         enqueue order). Paused and terminal tasks never hold the queue.
         ``started_at`` records the first claim only: retries, pauses, resumes
-        and worker restarts claim again without refreshing it.
+        and worker restarts claim again without refreshing it. Claiming also
+        clears any queued-state note such as the ``workspace_occupied``
+        marker a losing worker left while the workspace was foreign-held.
         """
         holders = ",".join(f"'{state}'" for state in QUEUE_HOLDING_STATES)
         with self.connect() as conn:
@@ -344,7 +346,8 @@ class TaskStore:
                 cur = conn.execute(
                     "UPDATE tasks SET state='running', worker_pid=?, worker_started_at=?,"
                     " started_at=COALESCE(started_at, ?),"
-                    " not_before=NULL, updated_at=? WHERE task_id=? AND state='queued'"
+                    " not_before=NULL, blocked_reason=NULL, blocked_detail=NULL,"
+                    " updated_at=? WHERE task_id=? AND state='queued'"
                     " AND (not_before IS NULL OR not_before <= ?)"
                     " AND NOT EXISTS (SELECT 1 FROM tasks t2 WHERE"
                     " t2.queue_seq < tasks.queue_seq"
@@ -379,6 +382,8 @@ class TaskStore:
                     "not_before": None,
                     "stop_request": None,
                     "cancel_requested": 0,
+                    "blocked_reason": None,
+                    "blocked_detail": None,
                     "updated_at": now_iso(),
                 }
                 if state in TERMINAL_STATES:
@@ -527,6 +532,36 @@ class TaskStore:
             blocked_reason=reason,
             blocked_detail=json.dumps(detail or {}, ensure_ascii=False),
         )
+
+    def note_waiting(
+        self, task_id: str, reason: str, detail: dict[str, Any] | None = None
+    ) -> bool:
+        """Attach a wait note to a task Snow still schedules; False otherwise.
+
+        A wait note such as ``workspace_occupied`` explains why a queued task
+        has not started, so it must never land on a task that was paused,
+        cancelled or finished between the worker's failed attempt and this
+        write. ``running`` is included for the worker that notes a contention
+        just before requeuing its own claimed task.
+        """
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    "UPDATE tasks SET blocked_reason=?, blocked_detail=?, updated_at=?"
+                    " WHERE task_id=? AND state IN ('queued','running')",
+                    (
+                        reason,
+                        json.dumps(detail or {}, ensure_ascii=False),
+                        now_iso(),
+                        task_id,
+                    ),
+                )
+                conn.execute("COMMIT")
+                return cur.rowcount == 1
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
 
     def set_paused(self, task_id: str, reason: str, detail: dict[str, Any] | None = None) -> None:
         self.update_task(

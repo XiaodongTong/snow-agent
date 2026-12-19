@@ -238,4 +238,12 @@ def task_card_lines(task: dict, position: int, palette: dict[str, str]) -> list[
     source_path = task.get("source_path")
     if source_path:
         lines.append(f"{_TASK_BODY_INDENT}{paint(palette, 'dim', f'↳ {source_path}')}")
+    occupied = task.get("workspace_occupied")
+    if occupied:
+        holder = occupied.get("holder") or {}
+        waiting = (
+            f"↳ waiting for {holder.get('config_dir')}"
+            f" (daemon pid {holder.get('daemon_pid')}, task {holder.get('task_id')})"
+        )
+        lines.append(f"{_TASK_BODY_INDENT}{paint(palette, 'dim', waiting)}")
     return lines

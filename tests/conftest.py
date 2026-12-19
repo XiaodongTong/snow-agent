@@ -96,6 +96,23 @@ def parse_arg_dump(raw: bytes) -> list[bytes]:
     return args
 
 
+@pytest.fixture(autouse=True)
+def machine_locks_dir(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """Keep machine-level workspace locks out of the real home directory.
+
+    Workspace locks fall back to a per-user location for non-git projects and
+    unwritable git dirs. Every test (and the daemons and workers it spawns)
+    gets its own directory, outside the test's ``tmp_path`` so that tests
+    which treat ``tmp_path`` as a configuration directory still see only
+    their own files.
+    """
+    machine_locks = tmp_path_factory.mktemp("snow-machine-locks")
+    monkeypatch.setenv("SNOW_AGENT_MACHINE_LOCK_DIR", str(machine_locks))
+    return machine_locks
+
+
 @pytest.fixture
 def snow_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Isolated configuration directory via SNOW_AGENT_CONFIG_DIR."""

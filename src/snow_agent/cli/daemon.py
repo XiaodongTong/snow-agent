@@ -10,6 +10,25 @@ from .parser import ParsedInvocation
 from .render import emit_json, success_envelope
 
 
+def _print_occupied(result: dict) -> None:
+    """This config directory's workspaces held by another config directory."""
+    occupied = result.get("occupied") or []
+    if not occupied:
+        return
+    print("workspaces held by another snow-agent config directory:")
+    for item in occupied:
+        holder = item.get("holder") or {}
+        print(f"  {item.get('workspace')}")
+        print(
+            f"    held by {holder.get('config_dir')}"
+            f" (daemon pid {holder.get('daemon_pid')}, task {holder.get('task_id')})"
+        )
+        print(
+            "    tasks for this workspace queue here until that task finishes;"
+            " they are not lost."
+        )
+
+
 def _cmd_daemon_start(parsed: ParsedInvocation) -> int:
     port_raw = parsed.options.get("--port")
     port = _daemon_port_value(port_raw)
@@ -29,6 +48,7 @@ def _cmd_daemon_start(parsed: ParsedInvocation) -> int:
         for address in result.get("addresses") or []:
             print(f"  {address}")
         print("  callers pair with: snow-agent host pair <address> <name>")
+    _print_occupied(result)
     return 0
 
 
@@ -87,6 +107,7 @@ def _cmd_daemon_status(parsed: ParsedInvocation) -> int:
     for active in result.get("active") or []:
         print(f"  active: {active['task_id']} stage={active['stage']}"
               f" worker_pid={active.get('worker_pid')}")
+    _print_occupied(result)
     return 0
 
 HANDLERS: dict[tuple[str, ...], Callable[[ParsedInvocation], int]] = {

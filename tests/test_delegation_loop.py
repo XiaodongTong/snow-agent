@@ -19,7 +19,8 @@ from pathlib import Path
 
 import pytest
 
-from snow_agent.core import services
+from snow_agent.cli.app import run_cli
+from snow_agent.core import services, task_locks
 from snow_agent.core.task_store import TaskStore
 
 pytestmark = [pytest.mark.e2e, pytest.mark.e2e_delegation]
@@ -621,6 +622,163 @@ def test_isolation_worktrees_land_on_the_original_branch(
     finally:
         harness.stop_daemon()
         shutil.rmtree(config_dir, ignore_errors=True)
+
+
+def test_two_config_dirs_serialize_on_one_workspace(
+    tmp_path: Path,
+    fake_codex_bin: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Two daemons with different config directories queue behind one lock.
+
+    Workspace locks live in the repository's git dir, so a second config
+    directory's daemon cannot start a second worker on the same checkout: its
+    task stays queued with the foreign holder named in the submit result, task
+    show, task list and daemon status, and it starts only once the first task
+    releases the workspace.
+    """
+    config_a = make_short_config_dir("snow-lock-a-")
+    config_b = make_short_config_dir("snow-lock-b-")
+    monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_a))
+    inject_fast_test_timings(monkeypatch)
+    workdir = tmp_path / "delegation"
+    workdir.mkdir()
+    harness = Harness(config_a, workdir)
+    repo = make_repo(tmp_path / "repo")
+    # Task A's implement round keeps the workspace for a known time, long
+    # enough for the whole waiting side of this test to be observed.
+    harness.add_project(repo, implement_steps=["slow_report"])
+    harness.config["projects"][str(repo)]["implement"]["slow_report_s"] = 6.0
+    harness._write_config()
+    daemon_a = services.daemon_start()
+    assert daemon_a["started"]
+    store_a = TaskStore(config_a)
+    store_b = TaskStore(config_b)
+    holder_line = f"held by {config_a} (daemon pid {daemon_a['pid']}, task"
+    try:
+        submitted_a = harness.submit(repo)
+        task_a = submitted_a["task_id"]
+        harness.wait_for(task_a, "running", stage="implement")
+        lock_dir = repo / ".git" / "snow-agent" / "locks"
+        assert any(lock_dir.glob("proj-*.lock"))
+
+        # The second daemon serves another config directory; both run side by
+        # side, but only one worker may hold this workspace.
+        monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_b))
+        daemon_b = services.daemon_start()
+        assert daemon_b["started"]
+        assert daemon_b["pid"] != daemon_a["pid"]
+        assert (daemon_b.get("occupied") or []) == []  # no task of B's yet
+
+        submitted_b = harness.submit(repo)
+        assert submitted_b["state"] == "queued"
+        assert submitted_b["workspace_occupied"] == {
+            "workspace": str(repo),
+            "lock_path": str(task_locks.primary_lock_path("proj", str(repo))),
+            "holder": {
+                "config_dir": str(config_a),
+                "daemon_pid": daemon_a["pid"],
+                "task_id": task_a,
+            },
+        }
+        assert "no action is needed" in submitted_b["next_steps"][-1]
+
+        task_b = submitted_b["task_id"]
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            current = store_b.get_task(task_b)
+            if current["blocked_reason"] == "workspace_occupied":
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError("task B never recorded the foreign holder")
+        assert current["state"] == "queued"
+        record = json.loads(current["blocked_detail"])
+        assert record["holder"]["task_id"] == task_a
+        assert record["lock_path"] == str(task_locks.primary_lock_path("proj", str(repo)))
+
+        # The same facts reach the waiting side's CLI, as text and as JSON.
+        assert store_a.get_task(task_a)["state"] == "running"
+        assert run_cli(["daemon", "status"]) == 0
+        status_text = capsys.readouterr().out
+        assert "workspaces held by another snow-agent config directory:" in status_text
+        assert f"  {repo}" in status_text
+        assert f"{holder_line} {task_a})" in status_text
+        assert "they are not lost." in status_text
+        assert run_cli(["daemon", "start"]) == 0
+        start_text = capsys.readouterr().out
+        assert f"Daemon already running (pid {daemon_b['pid']})." in start_text
+        assert f"{holder_line} {task_a})" in start_text
+        assert run_cli(["task", "show", task_b]) == 0
+        show_text = capsys.readouterr().out
+        assert f"workspace_occupied: {repo}" in show_text
+        assert f"held by another snow-agent config directory: {config_a}" in show_text
+        assert "no action is needed" in show_text
+        assert "error:" not in show_text
+        assert run_cli(["task", "list"]) == 0
+        waiting_line = f"waiting for {config_a} (daemon pid {daemon_a['pid']}, task {task_a})"
+        assert waiting_line in capsys.readouterr().out
+
+        status_b = services.daemon_status()
+        occupied_b = status_b.get("occupied") or []
+        assert occupied_b == [
+            {
+                "workspace": str(repo),
+                "holder": {
+                    "config_dir": str(config_a),
+                    "daemon_pid": daemon_a["pid"],
+                    "task_id": task_a,
+                },
+                "task_ids": [task_b],
+            }
+        ]
+
+        # A task of the same config directory holding the workspace is the
+        # local queue's business and is not reported as foreign occupancy.
+        monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_a))
+        assert (services.daemon_status().get("occupied") or []) == []
+        monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_b))
+
+        # Task B delivers a different file: task A already committed
+        # src/feature.py, so rewriting the same content would leave task B's
+        # implement round with a clean workspace and a rejected report. Task
+        # A's running round read the configuration at its own start; task B's
+        # round reports at once instead of holding the workspace again.
+        project = harness.config["projects"][str(repo)]
+        project["implement_steps"] = ["report"]
+        project["implement"]["files"] = [
+            {"repo": str(repo), "path": "src/second.py", "content": "SECOND = 1\n"}
+        ]
+        project["implement"]["changes"] = [{"repo": str(repo), "paths": ["src/second.py"]}]
+        harness._write_config()
+
+        # While task A holds the workspace, task B never runs. The sample
+        # count keeps this from passing once A has already finished.
+        overlap_samples = 0
+        while store_a.get_task(task_a)["state"] == "running":
+            assert store_b.get_task(task_b)["state"] != "running"
+            overlap_samples += 1
+            time.sleep(0.1)
+        assert overlap_samples >= 2, "task A ended before the overlap was observed"
+
+        monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_a))
+        harness.wait_for(task_a, "completed")
+        monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_b))
+        harness.wait_for(task_b, "completed", timeout_s=60.0)
+        final_b = harness.show(task_b)
+        assert final_b.get("workspace_occupied") is None
+        # The store proves the order: B's first claim is not earlier than A's end.
+        assert store_b.get_task(task_b)["started_at"] >= store_a.get_task(task_a)["terminal_at"]
+        assert git("status", "--porcelain", cwd=repo) == ""
+        assert len(git("log", "--oneline", cwd=repo).splitlines()) == 3
+    finally:
+        monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_a))
+        services.daemon_stop()
+        monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_b))
+        services.daemon_stop()
+        shutil.rmtree(config_a, ignore_errors=True)
+        shutil.rmtree(config_b, ignore_errors=True)
 
 
 def stop_agent_groups(harness: Harness, task_id: str) -> None:

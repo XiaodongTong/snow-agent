@@ -12,7 +12,15 @@ import os
 from pathlib import Path
 from typing import Any
 
-from . import agent_adapters, task_archive, task_contract, task_delivery, task_git, task_ipc
+from . import (
+    agent_adapters,
+    task_archive,
+    task_contract,
+    task_delivery,
+    task_git,
+    task_ipc,
+    task_locks,
+)
 from .errors import SnowError
 from .model_selection import ModelSelection, validate_for_agent, write_selection
 from .task_policy import CREDENTIAL_FAST_FAIL_WINDOW_S as CREDENTIAL_FAST_FAIL_WINDOW_S
@@ -42,6 +50,7 @@ from .task_queries import list_tasks as list_tasks
 from .task_queries import queue_position as queue_position
 from .task_queries import show_task as show_task
 from .task_queries import task_view as task_view
+from .task_queries import workspace_occupied_hint as workspace_occupied_hint
 from .task_stop import STOP_VERIFY_TIMEOUT_S as STOP_VERIFY_TIMEOUT_S
 from .task_stop import _blocked_pgid
 from .task_stop import agent_groups_stopped as agent_groups_stopped
@@ -63,6 +72,55 @@ from .task_store import (
 from .util import group_alive, process_alive, process_start_time
 
 MAX_TITLE_LENGTH = 49
+
+
+def _submit_workspace_occupancy(store: TaskStore, task: dict[str, Any]) -> dict[str, Any] | None:
+    """Best-effort probe: is this task's workspace held by another config directory?
+
+    Runs whenever a submission is answered so the caller learns immediately
+    that the task will wait for a foreign task instead of apparently idling.
+    Never raises; a failed probe simply reports nothing.
+    """
+    project_key = task["project_key"]
+    keys: list[tuple[str, str]] = [("proj", project_key)]
+    if not is_free_workflow(task.get("workflow")):
+        keys += [
+            ("repo", target["common_dir"])
+            for target in store.delivery_targets(task["task_id"])
+            if target.get("common_dir")
+        ]
+    try:
+        for kind, key in keys:
+            found = task_locks.held_holder(kind, key, legacy_dir=store.locks_dir)
+            if found is None:
+                continue
+            occupancy = task_locks.foreign_occupancy(
+                found[0], project_key, found[1], store.base_dir
+            )
+            if occupancy is not None:
+                return occupancy
+    except Exception:  # noqa: BLE001 - an occupancy probe never blocks submission
+        return None
+    return None
+
+
+def _submit_view(task: dict[str, Any], store: TaskStore) -> dict[str, Any]:
+    """The task view answering a submission, naming a foreign workspace holder.
+
+    A fresh submission and an idempotent retry get the same answer. The task
+    view already reports a holder recorded by a losing worker; only a queued
+    task without such a record is probed here.
+    """
+    view = task_view(task, store=store)
+    if task["state"] == "queued" and view.get("workspace_occupied") is None:
+        occupied = _submit_workspace_occupancy(store, task)
+        if occupied is not None:
+            view["workspace_occupied"] = occupied
+            view["next_steps"] = [
+                *(view.get("next_steps") or []),
+                workspace_occupied_hint(occupied),
+            ]
+    return view
 
 
 def normalize_task_title(title: str | None) -> str | None:
@@ -210,7 +268,7 @@ def submit_task(
                     " same input to retrieve the original task.",
                 ),
             )
-        return task_view(effective_store.get_task(existing["task_id"]), store=effective_store)
+        return _submit_view(effective_store.get_task(existing["task_id"]), effective_store)
     delivery_targets: list[dict[str, Any]] | None = None
     if not is_free_workflow(effective_workflow):
         try:
@@ -249,7 +307,7 @@ def submit_task(
         effective_store.replace_delivery_targets(task["task_id"], delivery_targets)
     effective_store.update_task(task["task_id"], input_path=str(input_path))
     task["input_path"] = str(input_path)
-    return task_view(task, store=effective_store)
+    return _submit_view(task, effective_store)
 
 
 # ---- queue views --------------------------------------------------------------
