@@ -844,7 +844,7 @@ def test_setup_wizard_double_ctrl_c_works_while_input_focused(tmp_path: Path) ->
 
 
 def test_setup_wizard_and_model_picker_tolerate_corrupted_catalog(
-    tmp_path: Path,
+    tmp_path: Path, snow_config: Path,
 ) -> None:
     """Wizard and /model keep working with missing/corrupted catalog fields.
 
@@ -950,6 +950,7 @@ def test_setup_wizard_and_model_picker_tolerate_corrupted_catalog(
         async with chat_app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
             picker = await open_model_picker(pilot, chat_app)
+            await pilot.press("tab")
             picker.highlighted = next(
                 index
                 for index, option in enumerate(picker.options)
@@ -1064,7 +1065,7 @@ async def open_connect_wizard(pilot: Any, app: Any) -> None:
 
 
 def test_connect_wizard_switches_session_to_chosen_model_and_intensity(
-    tmp_path: Path,
+    tmp_path: Path, snow_config: Path,
 ) -> None:
     """The full /connect loop on a seeded one-provider config.
 
@@ -1132,21 +1133,16 @@ def test_connect_wizard_switches_session_to_chosen_model_and_intensity(
             assert app.created_sessions == [seeded_session]  # same session, history intact
             assert load_models_config(config_path).default_id == "zhipu/glm-4.6"
 
-            # the picker lists both providers under non-selectable titles and
-            # keyboard navigation never rests on a title
+            # The refreshed picker exposes both providers as separate tabs.
             picker = await open_model_picker(pilot, app)
-            options = list(picker.options)
-            labels = [str(option.prompt).strip() for option in options]
-            assert "OpenAI China" in labels
-            assert "Zhipu GLM" in labels
-            assert any(option.id == "zhipu/glm-4.6" for option in options)
-            headers = [option for option in options if option.disabled]
-            assert len(headers) == 2
-            assert all(header.id is None for header in headers)
-            for _ in options:
-                await pilot.press("down")
-                await pilot.pause()
-                assert picker.get_option_at_index(picker.highlighted).disabled is False
+            tabs = app.screen.query_one("#model-tabs", Static)
+            assert "[Frequent]   OpenAI China   Zhipu GLM" in str(tabs.content)
+            await pilot.press("tab")
+            assert [option.id for option in picker.options] == ["openai-cn/gpt-test"]
+            await pilot.press("tab")
+            assert "[Zhipu GLM]" in str(tabs.content)
+            assert any(option.id == "zhipu/glm-4.6" for option in picker.options)
+            assert all(not option.disabled for option in picker.options)
 
             # switch to the added thinking model: picker, context preserved
             search = app.screen.query_one("#picker-search", Input)

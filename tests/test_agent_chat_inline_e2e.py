@@ -589,7 +589,7 @@ def test_inline_view_switches_screen_reset_and_model_popup(tmp_path: Path) -> No
     badge changes, in a re-rendered region frame. /clear scrolls the screen
     into the scrollback and prints the banner again as the first screen of
     the fresh session, without erasing anything; /model replaces the region
-    rows with the bounded picker card (never a screen takeover), and escape
+    rows with the full-viewport picker, and escape
     shrinks the region back to the base rows without any further picker
     frame.
     """
@@ -634,13 +634,12 @@ def test_inline_view_switches_screen_reset_and_model_popup(tmp_path: Path) -> No
 
         _assert_no_screen_takeover(cli.raw_output())
 
-        # /model opens the bounded inline popup: the card frame
-        # replaces the base region rows while it is open
+        # /model fills the live viewport in the normal terminal buffer.
         _submit(cli, "/model")
         picker_position = _wait_plain(cli, _MODEL_PICKER_TITLE).find(_MODEL_PICKER_TITLE)
         picker_hint_position = _plain(cli).find(_MODEL_PICKER_HINT, picker_position)
         assert picker_hint_position > picker_position, "the picker frame rendered incompletely"
-        _wait_plain_after(cli, "╰", picker_hint_position)
+        assert "[Frequent]" in _plain(cli)[picker_position:picker_hint_position]
         assert "1/1 · models" in _plain(cli)[picker_position:]
         assert "❯ e2e-chat-model" in _plain(cli)[picker_position:]
         assert "e2e/e2e-chat-model" not in _plain(cli)[picker_position:]
@@ -713,16 +712,28 @@ providers:
         picker_position = _wait_plain(cli, _MODEL_PICKER_TITLE).find(_MODEL_PICKER_TITLE)
         picker_hint_position = _plain(cli).find(_MODEL_PICKER_HINT, picker_position)
         assert picker_hint_position > picker_position
-        _wait_plain_after(cli, "╰", picker_hint_position)
+        assert "[Frequent]" in _plain(cli)[picker_position:picker_hint_position]
         picker_text = _plain(cli)[picker_position:]
         assert "❯ e2e-chat-model" in picker_text
-        assert "  second-model" in picker_text
+        assert "second-model" not in picker_text
         assert "e2e/e2e-chat-model" not in picker_text
         assert "other/second-model" not in picker_text
 
-        # Select second-model (down + enter), then confirm its default intensity (low).
+        cursor = _wait_vt(
+            cli, vt, cursor,
+            lambda: _MODEL_PICKER_TITLE in vt.viewport_lines()[0]
+            and _MODEL_PICKER_HINT in vt.viewport_lines()[-1],
+        )
+        # Switch to the second provider, pin, then select from Frequent.
         settled = len(_plain(cli))
-        _press(cli, "\x1b[B", gap=0.3)
+        _press(cli, "\t", "\t", gap=0.2)
+        _wait_plain_after(cli, "[other]", settled)
+        _wait_plain_after(cli, "❯ second-model", settled)
+        _press(cli, "\x1b[C", gap=0.2)
+        settled = _wait_plain_after(cli, "← unpin", settled)
+        _press(cli, "\t", gap=0.2)
+        settled = _wait_plain_after(cli, "[Frequent]", settled)
+        _wait_plain_after(cli, "❯ ★ second-model", settled)
         _press(cli, "\r", gap=0.4)
         _wait_plain_after(cli, "Thinking intensity", settled)
         settled = len(_plain(cli))

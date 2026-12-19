@@ -153,7 +153,9 @@ def test_resize_wraps_draft_keeps_slash_menu_and_pending_queue(tmp_path: Path) -
     asyncio.run(scenario())
 
 
-def test_resize_updates_modal_cards_and_cursor_positions(tmp_path: Path) -> None:
+def test_resize_updates_modal_cards_and_cursor_positions(
+    tmp_path: Path, snow_config: Path
+) -> None:
     """Modal inline cards (/model, HelpScreen, /bg) re-measure card bounds and keep
     app.cursor_position valid on narrow and wide resizes."""
     first, second = make_entries(tmp_path)
@@ -176,21 +178,21 @@ def test_resize_updates_modal_cards_and_cursor_positions(tmp_path: Path) -> None
         async with app.run_test(size=(100, 28)) as pilot:
             await pilot.pause()
 
-            # 1) /model picker modal card
+            # 1) /model full-viewport picker
             await open_model_picker(pilot, app)
             assert isinstance(app.screen, ModelPickerScreen)
-            assert_inline_card(app)
+            assert app.screen.query_one("#model-picker").region.size == app.size
             search = app.screen.query_one("#picker-search")
 
             await pilot.resize_terminal(48, 16)
             await pilot.pause()
-            assert_inline_card(app)
+            assert app.screen.query_one("#model-picker").region.size == app.size
             assert app.cursor_position.x >= search.region.x
             assert app.cursor_position.y == search.region.y
 
             await pilot.resize_terminal(105, 28)
             await pilot.pause()
-            assert_inline_card(app)
+            assert app.screen.query_one("#model-picker").region.size == app.size
             await pilot.press("escape")
             await wait_until(lambda: not isinstance(app.screen, ModelPickerScreen), pilot)
 

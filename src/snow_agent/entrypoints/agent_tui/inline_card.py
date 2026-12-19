@@ -218,6 +218,13 @@ class PickerList(OptionList):
                 index, option.row(width, highlighted=index == self.highlighted)
             )
 
+    def update_label(self, index: int, label: Text) -> None:
+        """Refresh a single label without resetting selection or scroll position."""
+        option = self.get_option_at_index(index)
+        if isinstance(option, PickerOption):
+            option.label = label
+            self._render_row(index)
+
     def _update_rows(self) -> None:
         for index in range(self.option_count):
             self._render_row(index)

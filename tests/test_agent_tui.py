@@ -340,7 +340,9 @@ def test_escape_does_not_stop_running_turn_and_ctrl_c_stops(tmp_path: Path) -> N
 
 
 
-def test_ctrl_c_exits_idle_chat_and_cancels_the_model_picker(tmp_path: Path) -> None:
+def test_ctrl_c_exits_idle_chat_and_cancels_the_model_picker(
+    tmp_path: Path, snow_config: Path
+) -> None:
     first, second = make_entries(tmp_path)
     session = FakeTuiSession(
         first,
