@@ -380,6 +380,17 @@ def test_machine_resume_requires_extension_after_max_rounds(
     assert mode == "round"
     assert machine.status == "working" and machine.current_round == 2
     assert machine.budget.max_rounds == 6
+    assert machine.snapshot().stop_reason is None
+
+
+def test_machine_resume_rejected_keeps_the_pause_reason(fake_clock: _FakeClock) -> None:
+    machine = make_machine(budget=GoalBudget(max_rounds=2))
+    machine.start()
+    machine.pause(STOP_MAX_ROUNDS)
+    with pytest.raises(SnowError):
+        machine.resume()
+    assert machine.status == "paused"
+    assert machine.snapshot().stop_reason == STOP_MAX_ROUNDS
 
 
 def test_machine_resume_requires_duration_extension(fake_clock: _FakeClock) -> None:
@@ -405,6 +416,21 @@ def test_machine_resume_mid_verify_reruns_verification(fake_clock: _FakeClock) -
     mode = machine.resume()
     assert mode == "verify"
     assert machine.status == "verifying" and machine.verify_phase == "checks"
+
+
+def test_machine_resume_drops_the_pause_reason(fake_clock: _FakeClock) -> None:
+    """A resumed goal runs again: its snapshot must not carry the pause reason."""
+    machine = make_machine()
+    machine.start()
+    machine.begin_verify("checks")
+    machine.pause(STOP_USER_INTERRUPTED)
+    assert machine.snapshot().stop_reason == STOP_USER_INTERRUPTED
+    assert machine.resume() == "verify"
+    assert machine.snapshot().stop_reason is None
+    machine.pause(STOP_USER_INTERRUPTED)
+    machine.intervened_while_paused = True
+    assert machine.resume() == "round"
+    assert machine.status == "working" and machine.snapshot().stop_reason is None
 
 
 def test_machine_resume_after_intervention_starts_round(fake_clock: _FakeClock) -> None:
