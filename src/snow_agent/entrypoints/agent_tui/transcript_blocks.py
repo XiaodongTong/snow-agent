@@ -98,6 +98,16 @@ class _BlockEmitter:
         """
         return page_width(self.width) if self.visual_thinking else max(1, self.width)
 
+    @property
+    def _records_hidden_activity(self) -> bool:
+        """Whether final-only activity is recorded instead of dropped.
+
+        The live page holds the structured blocks ctrl+o replays, so the
+        thinking and tool calls final-only hides are handed to it concealed.
+        Printed straight to a terminal, they simply do not exist.
+        """
+        return self.visual_thinking
+
     def banner(
         self,
         title: str,
@@ -181,8 +191,15 @@ class _BlockEmitter:
         live: bool,
         lead_blank: bool,
         meta: dict[str, Any] | None = None,
+        concealed: bool = False,
     ) -> None:
-        """Emit one compact/expanded pair to the live page or scrollback."""
+        """Emit one compact/expanded pair to the live page or scrollback.
+
+        A concealed row is one final-only hid: it reaches the activity page
+        hook alone, which keeps it for the session history without showing it.
+        Nothing is printed and the transcript cursor stays where the printed
+        blocks left it.
+        """
         effective_lead = (
             lead_blank
             if live
@@ -192,11 +209,13 @@ class _BlockEmitter:
         opened = self._compose_with_lead(opened_rows, lead_blank=effective_lead)
         if not closed:
             return
-        if not live:
+        if not live and not concealed:
             self._mark_written(closed)
             self._last_kind = kind
         if meta is not None and self.on_tool_activity is not None:
             self.on_tool_activity("finish", call_id, closed, opened, meta)
+        elif concealed:
+            return
         elif self.on_tool_event is not None:
             self.on_tool_event("finish", call_id, closed, opened)
         elif self.on_tool_row is not None:

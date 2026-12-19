@@ -99,13 +99,16 @@ class _NarrationBlocks(_BlockEmitter):
                 # The page row enters the stream here. Store its separator
                 # decision from the pre-thinking state, then count it like a
                 # composed thinking block so later blocks separate the same
-                # way they would around a printed one.
+                # way they would around a printed one. A segment final-only
+                # hides is recorded concealed and never prints: it takes the
+                # separator decision alone.
                 self._thinking_lead = bool(
                     self._emitted and not self._at_blank and self._last_kind != "thinking"
                 )
-                self._emitted = True
-                self._at_blank = False
-                self._last_kind = "thinking"
+                if not self.final_only:
+                    self._emitted = True
+                    self._at_blank = False
+                    self._last_kind = "thinking"
         self._thinking += text
         self._notify_thinking("delta", text)
 
@@ -118,7 +121,7 @@ class _NarrationBlocks(_BlockEmitter):
         text, self._thinking = self._thinking, ""
         if not text.strip():
             return
-        if self.final_only:
+        if self.final_only and not self._records_hidden_activity:
             self._notify_thinking("drop", "")
             return
         expanded = self._notify_thinking("close", text)

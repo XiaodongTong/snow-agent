@@ -5,6 +5,11 @@ re-render every thinking and tool row still on screen. Once the page is full
 the oldest blocks move into the terminal scrollback, where lines are final;
 everything left follows when the chat exits.
 
+A group final-only hides (``ActivityGroup.concealed``) is recorded like any
+other: the history and the saved turn hold it, so the tool-detail switch can
+show it once final-only is off. Until then it takes no room on the page and
+prints nothing when it leaves.
+
 A block shows the rows its text prints, blank separators included: the page
 fills the terminal up to its last row, so printing a block's text above the
 region scrolls the terminal whenever the page gives up fewer rows than were
@@ -268,23 +273,34 @@ class TurnTail(Static):
         self._history.extend(blocks)
 
     def has_expandable_history(self) -> bool:
-        """Whether the session contains any thinking or tool block that can be expanded."""
-        return any(getattr(block, "expandable", False) for block in self._history)
+        """Whether the session shows any thinking or tool block that can be expanded."""
+        return any(
+            getattr(block, "expandable", False) and not getattr(block, "concealed", False)
+            for block in self._history
+        )
 
     def redraw_for_detail(self) -> str:
         """Re-render the full session history in the active detail mode.
 
+        The activity final-only hid joins the redraw once final-only is off;
+        while it stays on, a concealed group prints nothing here either.
         Updates ``self._blocks`` to hold the newest tail blocks that fit within
         the viewport budget and returns the committed scrollback text for every
         earlier block.
         """
         detail = self._detail()
+        hiding = self._concealed()
         width = self._width()
         self.restore_overflow()
 
         changed_captures: set[TurnTranscript] = set()
         for block in self._history:
-            if block in self._captured_rows and getattr(block, "expanded", False) != detail:
+            revealed = not hiding and getattr(block, "concealed", False)
+            if revealed:
+                block.concealed = False
+            if block in self._captured_rows and (
+                revealed or getattr(block, "expanded", False) != detail
+            ):
                 changed_captures.add(self._captured_rows[block][0])
             restore = getattr(block, "restore_full", None)
             if callable(restore):
@@ -310,7 +326,9 @@ class TurnTail(Static):
                 budget -= height
                 split = index
 
-        self._blocks = self._history[split:]
+        self._blocks = [
+            block for block in self._history[split:] if not getattr(block, "concealed", False)
+        ]
         self._rebuild(width=width)
         self._relayout()
         self._sync_timer()
@@ -359,6 +377,8 @@ class TurnTail(Static):
             return
         was_settled = group.settled
         group.settle()
+        if group.concealed:
+            return  # nothing of it is on the page or in the scrollback
         if not group.expanded:
             group.page_start = 0
         if group.page_start and group.expanded and self._redraw_session is not None:
@@ -442,7 +462,7 @@ class TurnTail(Static):
             row, self._open = self._open, None
             if self._active_group is not None:
                 opened_body = self._active_group.close_thinking()
-                if self._holding():
+                if self._holding() and not self._active_group.concealed:
                     self._changed()
                 return opened_body
             if row is None:
@@ -455,7 +475,7 @@ class TurnTail(Static):
             return False
         row = self._ensure_open()
         row.reel.push(text)
-        if self._holding():
+        if self._holding() and not self._active_group.concealed:
             self._changed()
         return False
 
@@ -474,7 +494,9 @@ class TurnTail(Static):
                 self._printer(chunk)
             return
         if phase == "start":
-            group = self._ensure_active_group(lead_blank=closed.startswith("\n"))
+            group = self._ensure_active_group(
+                lead_blank=closed.startswith("\n"), concealed=self._concealed()
+            )
             self._open = None
             group.start_tool(call_id, closed, opened, meta)
             self._activity_changed(group)
@@ -491,13 +513,17 @@ class TurnTail(Static):
                         target = block
                         break
         if target is None:
-            target = self._ensure_active_group(lead_blank=closed.startswith("\n"))
+            target = self._ensure_active_group(
+                lead_blank=closed.startswith("\n"), concealed=self._concealed()
+            )
         self._open = None
         target.finish_tool(call_id, closed, opened, meta)
         self._activity_changed(target)
 
     def _activity_changed(self, group: ActivityGroup) -> None:
         """A new step or result may change the header or a previously printed row."""
+        if group.concealed:
+            return
         if not group.expanded:
             group.page_start = 0
         if (group.page_start or group not in self._blocks) and self._redraw_session is not None:
@@ -772,20 +798,39 @@ class TurnTail(Static):
     def _needs_clock(self) -> bool:
         """Whether the open group needs the clock (spinner or line replace)."""
         group = self._active_group
+        if group is not None and group.concealed:
+            return False
         if group is not None and group.needs_clock():
             return True
         row = self._open
         return row is not None and row.reel.busy()
 
-    def _ensure_active_group(self, *, lead_blank: bool) -> ActivityGroup:
-        if self._active_group is None:
+    def _ensure_active_group(
+        self, *, lead_blank: bool, concealed: bool = False
+    ) -> ActivityGroup:
+        group = self._active_group
+        if group is not None and group.concealed != concealed:
+            # The view switch changed mid-run: the open group closes where it
+            # is (its in-flight calls still settle in place) and the activity
+            # goes on in a group of the other kind.
+            group.settle()
+            self._open = None
+            self._active_group = None
+            if group in self._blocks:
+                self._changed()
+            group = None
+        if group is None:
             palette = getattr(self._writer, "_palette", None)
             group = ActivityGroup(self._detail(), palette=palette)
             group.lead = lead_blank
+            group.concealed = concealed
             self._active_group = group
             if self._holding():
                 self._record(group)
-                self._blocks.append(group)
+                # Final-only keeps the group off the page; history and the
+                # saved turn still hold it for the next ctrl+o redraw.
+                if not concealed:
+                    self._blocks.append(group)
                 if self._recording_history:
                     self._history.append(group)
         return self._active_group
@@ -793,10 +838,12 @@ class TurnTail(Static):
     def _ensure_open(self) -> ThinkingRow:
         # Keep the same row across deltas. Without the page (headless runs)
         # the writer prints each segment itself, so the row only keeps the shape.
+        # The group is asked every time: a view switch mid-segment moves the
+        # new text to a group of its own and leaves the visible row as it is.
+        writer = self._writer
+        lead = bool(writer is not None and writer.thinking_lead_blank())
+        group = self._ensure_active_group(lead_blank=lead, concealed=self._concealed())
         if self._open is None:
-            writer = self._writer
-            lead = bool(writer is not None and writer.thinking_lead_blank())
-            group = self._ensure_active_group(lead_blank=lead)
             self._open = group.ensure_open_thinking()
         return self._open
 
@@ -813,6 +860,8 @@ class TurnTail(Static):
             if group in self._blocks:
                 self._blocks.remove(group)
                 self._settle(group, "")
+        if group.concealed:
+            return
         if self._holding():
             if group.page_start and group.expanded and self._redraw_session is not None:
                 self._redraw_session()
@@ -822,6 +871,11 @@ class TurnTail(Static):
     def _holding(self) -> bool:
         writer = self._writer
         return writer is not None and bool(writer.visual_thinking)
+
+    def _concealed(self) -> bool:
+        """Whether final-only is hiding the activity recorded from now on."""
+        writer = self._writer
+        return writer is not None and bool(writer.final_only)
 
     def _detail(self) -> bool:
         writer = self._writer

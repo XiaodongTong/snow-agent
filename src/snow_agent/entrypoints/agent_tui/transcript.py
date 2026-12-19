@@ -84,9 +84,10 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
     ``row_width``, one column short while the live page holds them, so the
     page shows each row as rendered. ``final_only`` hides process content
     (thinking / tool rows / interim narration) and streams only the final
-    answer plus errors; ``tool_detail`` appends each tool row's args / result
-    block. All three are plain writable attributes and apply to later output
-    only.
+    answer plus errors; on the live page the hidden thinking and tool calls
+    are still recorded concealed, so ``ctrl+o`` shows them once final-only is
+    off. ``tool_detail`` appends each tool row's args / result block. All three
+    are plain writable attributes and apply to later output only.
     """
 
     def reset_screen(self) -> None:
@@ -120,7 +121,8 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
             # printing them here would spam the append-only scrollback.
             return
         if isinstance(event, ThinkingDelta):
-            if not self.final_only:
+            # The live page records the segment even when final-only hides it.
+            if not self.final_only or self._records_hidden_activity:
                 self._stream_thinking(event.text)
         elif isinstance(event, TextDelta):
             self._close_thinking()
