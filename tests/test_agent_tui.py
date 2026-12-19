@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,7 @@ from _agent_tui_harness import (
     wait_until,
 )
 from snow_agent import __version__ as snow_agent_version
+from snow_agent.core import model_transport
 from snow_agent.core.agent_loop import (
     TextDelta,
     TurnCancelled,
@@ -76,6 +78,60 @@ def test_app_builds_inline_with_banner_status_and_workspace(tmp_path: Path) -> N
 
     asyncio.run(scenario())
 
+
+
+def test_first_prompt_and_cancel_while_sdk_import_is_blocked(tmp_path, monkeypatch) -> None:
+    from test_agent_loop import FakeAnthropicHttp, _anthropic_text_frames
+
+    fake = FakeAnthropicHttp().install(monkeypatch)
+    fake.responses.append(_anthropic_text_frames())
+    first, second = make_entries(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+    imports = []
+
+    def slow_import(protocol):
+        imports.append((protocol, threading.get_ident()))
+        started.set()
+        assert release.wait(8)
+
+    monkeypatch.setattr(model_transport, "_ready_sdks", set())
+    monkeypatch.setattr(model_transport, "_import_sdk", slow_import)
+    app = tui.AgentTuiApp(
+        entries=(first, second), entry=second, tools=WorkspaceTools(tmp_path),
+        config_path=isolated_models_path(tmp_path, first, second),
+    )
+
+    async def scenario() -> None:
+        async with app.run_test() as pilot:
+            try:
+                await wait_until(started.is_set, pilot)
+                assert {p for p, _ in imports} == {"anthropic"}
+                box = app.query_one("#input", TextArea)
+                box.insert("first prompt")
+                await pilot.press("enter")
+                await pilot.pause()
+                assert app.turn_running and not box.text
+                assert "❯ first prompt" in transcript(app)
+                assert app.query_one("#status", Static).display
+                assert not fake.requests
+                await pilot.press("ctrl+c")
+                await wait_until(lambda: not app.turn_running, pilot)
+                assert not fake.requests
+            finally:
+                release.set()
+
+            await wait_until(lambda: "anthropic" in model_transport._ready_sdks, pilot)
+            box.insert("try again")
+            await press_enter_and_finish(app, pilot)
+            assert len(fake.requests) == 1
+            assert "hi" in transcript(app)
+            assert app._chat.switch_model(first)
+            await wait_until(lambda: "openai" in model_transport._ready_sdks, pilot)
+            assert imports[-1][0] == "openai"
+            assert all(tid != threading.get_ident() for _, tid in imports)
+
+    asyncio.run(scenario())
 
 
 def test_enter_sends_once_shift_enter_inserts_newline_and_ctrl_j_disabled(

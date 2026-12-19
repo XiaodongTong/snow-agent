@@ -665,6 +665,12 @@ def test_skill_command_parsing() -> None:
     assert skill_command("/missing-skill x") == ("missing-skill", "x")
 
 
+def test_plain_prompt_skips_skill_discovery(catalog_env, monkeypatch) -> None:
+    tools = _toolset(catalog_env)
+    monkeypatch.setattr(tools, "list_skills", lambda: pytest.fail("unexpected skill scan"))
+    assert tools.resolve_skill("explain /snow") is None
+
+
 def test_resolve_skill_matches_known_skills_only(catalog_env) -> None:
     tools = _toolset(catalog_env)
     assert tools.resolve_skill("explain /snow") is None

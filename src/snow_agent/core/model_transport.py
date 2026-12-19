@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import re
 from collections.abc import Mapping
+from importlib import import_module
 from typing import Any, Literal
 
 from .agent_models import ModelEntry
@@ -20,6 +22,30 @@ _STALL_TIMEOUT = 600.0
 
 #: Connect timeout (seconds) for the model transports.
 _HTTP_CONNECT_TIMEOUT = 30.0
+
+_SDK_MODULES = {
+    "anthropic": (
+        "anthropic", "anthropic.lib.streaming._messages", "anthropic.types.parsed_message",
+    ),
+    "openai": ("openai",),
+}
+_ready_sdks: set[str] = set()
+
+
+def _import_sdk(protocol: str) -> None:
+    # Python's module locks also serialize a first request racing the warm-up.
+    # Both callers must wait for those locks off the event loop.
+    for module in _SDK_MODULES[protocol]:
+        import_module(module)
+
+
+async def prepare_model_sdk(protocol: str) -> None:
+    """Load only local SDK modules. Clients and credentials stay request-scoped."""
+    if protocol not in _SDK_MODULES or protocol in _ready_sdks:
+        return
+    await asyncio.to_thread(_import_sdk, protocol)
+    _ready_sdks.add(protocol)
+
 
 _WireAPI = Literal["chat_completions", "responses", "messages"]
 _RequestPhase = Literal["create_stream", "read_stream"]
