@@ -27,7 +27,7 @@ pytestmark = [pytest.mark.e2e, pytest.mark.e2e_delegation]
 
 
 def make_short_config_dir(prefix: str = "snow-test-") -> Path:
-    """Create a short /tmp dir so per-task Unix sockets stay under OS path limits."""
+    """Use the original in-task socket layout for short-path deployments."""
     return Path(tempfile.mkdtemp(prefix=prefix, dir="/tmp"))
 
 
@@ -185,13 +185,10 @@ def harness(
 ) -> Harness:
     """One isolated deployment; stops the daemon after the test.
 
-    The config dir intentionally sits on a short path: the per-task unix
-    socket must stay below the OS limit, and pytest's tmp tree is deeper
-    than any real ~/.snow-agent layout. Retry backoff is shortened so the
-    bounded-retry scenarios run in seconds (the injection seam the testing
-    docs describe; production defaults stay 5s/30s).
+    Exercise short socket fallback throughout the shared lifecycle matrix,
+    including worker adoption, cancellation and both evidence rounds.
     """
-    config_dir = make_short_config_dir("snow-test-")
+    config_dir = tmp_path / ("long-config-" * 6) / "state"
     monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_dir))
     inject_fast_test_timings(monkeypatch)
     workdir = tmp_path / "delegation"
@@ -222,6 +219,11 @@ def test_happy_path_single_repo(harness: Harness, tmp_path: Path) -> None:
     assert final["commits"][0]["head"] == head
     assert final["validation"][0]["status"] == "passed"
     assert final["plan_adjustments"]["no_change"] is False
+    store = harness.store()
+    assert len(os.fsencode(store.task_dir(task_id) / "task.sock")) >= 104
+    assert len(os.fsencode(store.socket_path(task_id))) < 104
+    log = (store.logs_dir / f"worker-{task_id}.log").read_text()
+    assert "ipc_socket_path_too_long" not in log and "retry scheduled" not in log
     assert git("show", "-s", "--format=%s", "HEAD", cwd=repo).startswith("fake codex change")
 
 
@@ -379,8 +381,11 @@ def test_cancel_running_rolls_back_task_changes(
     harness.wait_for(task_id, "running", stage="commit")
     # the implementation wrote the feature file into the worktree
     assert (repo / "src" / "feature.py").exists()
+    endpoint = harness.store().socket_path(task_id)
+    assert endpoint.is_socket()
     services.cancel_delegation(task_id)
     final = harness.wait_for(task_id, "cancelled")
+    assert not endpoint.exists()
     assert final["commits"] == []  # cancelled task records no Snow commit
     assert git("status", "--porcelain", cwd=repo) == ""
     assert git("rev-parse", "HEAD", cwd=repo) == baseline  # no half-done commit

@@ -57,7 +57,7 @@ def run_device(config_dir: Path, *args: str, timeout: float = 60.0):
 
 class Device:
     def __init__(self, base: Path, name: str) -> None:
-        # Under /tmp: the task IPC socket must stay under the unix limit.
+        # Use separate short configuration paths for the two devices.
         short_base = Path(tempfile.mkdtemp(prefix=f"snow-e2e-{name}-", dir="/tmp"))
         self.config_dir = short_base
         self._cleanup_base = short_base

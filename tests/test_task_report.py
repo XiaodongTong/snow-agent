@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import json
-import shutil
-import tempfile
+import os
 from pathlib import Path
 
 import pytest
@@ -17,8 +16,7 @@ from test_task_units import git, make_repo
 
 @pytest.fixture
 def report_task(tmp_path, monkeypatch):
-    # macOS Unix sockets need a shorter path than pytest's default tree.
-    base = Path(tempfile.mkdtemp(prefix="snow-report-", dir="/tmp"))
+    base = tmp_path / ("配置" * 14) / "state"
     monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(base))
     repo = make_repo(tmp_path / "repo")
     store = TaskStore()
@@ -32,10 +30,10 @@ def report_task(tmp_path, monkeypatch):
     worker = Worker(store, task_id)
     worker._run_preflight(store.get_task(task_id))
     store.update_task(task_id, state="running", stage="implement")
-    server = task_ipc.TaskIpcServer(store.socket_path(task_id), task_ipc.make_worker_handler(store))
-    server.start()
-    monkeypatch.setenv("SNOW_TASK_SOCKET", str(store.socket_path(task_id)))
-    monkeypatch.setenv("SNOW_REPORT_TOKEN", "test-token")
+    worker._ensure_ipc()
+    endpoint = store.socket_path(task_id)
+    assert endpoint.is_socket() and endpoint.stat().st_mode & 0o777 == 0o600
+    assert endpoint.parent.stat().st_mode & 0o777 == 0o700
 
     def round_at(stage):
         prior = store.active_attempt(task_id, store.get_task(task_id)["stage"])
@@ -45,16 +43,17 @@ def report_task(tmp_path, monkeypatch):
         attempt = store.create_attempt(
             task_id, stage, "start", report_token_digest=sha256_hex(b"test-token"),
         )
-        monkeypatch.setenv("SNOW_ATTEMPT_ID", attempt["attempt_id"])
+        for key, value in worker._agent_env(attempt, "test-token").items():
+            monkeypatch.setenv(key, value)
+        assert os.environ["SNOW_TASK_SOCKET"] == str(endpoint)
         return attempt
 
     round_at("implement")
     try:
         yield store, task_id, repo, round_at
     finally:
-        server.stop()
         worker._teardown()
-        shutil.rmtree(base)
+        assert not endpoint.exists()
 
 
 def implemented(**updates):
@@ -113,6 +112,14 @@ def test_rejected_report_is_corrected_in_same_round_and_commit_is_synchronous(re
     assert rc != 0 and conflict["error"]["code"] == "report_conflict"
     accepted = store.latest_report(task_id, "committed")
     assert json.loads(Path(accepted["evidence_path"]).read_text()) == data
+
+
+def test_report_does_not_bypass_a_stale_inherited_endpoint(report_task, capsys, monkeypatch):
+    store, task_id, _, _ = report_task
+    monkeypatch.setenv("SNOW_TASK_SOCKET", str(store.task_dir(task_id) / "task.sock"))
+    rc, result = report(store, task_id, "implemented", implemented(no_change=True), capsys)
+    assert rc != 0 and result["error"]["code"] == "task_ipc_unreachable"
+    assert store.latest_report(task_id, "implemented") is None
 
 
 def test_content_drift_is_rejected_before_committing_and_can_be_fixed(report_task, capsys):

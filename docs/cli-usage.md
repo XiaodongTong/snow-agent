@@ -293,13 +293,15 @@ Snow 记下摘要和当前 Git 快照，随后已有的提交轮继续：Agent �
 
 以上命令在本机任意 shell 执行，只需要 task id。不读取 `SNOW_TASK_SOCKET`，也不要求任务环境变量。
 
-可选的详细证据文件仍然可用。`coding` 的实现轮可以提交 UTF-8 JSON（最大 256 KiB，放在任务目录内）：`schema_version`、`summary`、`plan_adjustments`、`tests`、`tests_passed: true`、`no_change`。当进程环境里有 `SNOW_TASK_SOCKET` 时，这份文件交给当前轮次的 socket；没有 socket 时，对正在运行的同一轮做同样的校验。提交轮不变：
+可选的详细证据文件仍然可用。`coding` 的实现轮可以提交 UTF-8 JSON（最大 256 KiB，放在任务目录内）：`schema_version`、`summary`、`plan_adjustments`、`tests`、`tests_passed: true`、`no_change`。实现轮和提交轮的证据文件都按 `SNOW_TASK_SOCKET` 指定的地址交给当前 Worker。未设置该变量时，CLI 在本机对活动轮次做同样的校验。提交轮使用以下命令。
 
 ```bash
 snow-agent task report TASK_ID --stage committed --evidence-file FILE
 ```
 
 `commit_message` 为非空文本，最大 64 KiB。CLI 校验工作区与已接收的实现一致后直接提交并记录哈希。无变更任务仍需说明结果，不创建空提交。相同报告重复调用返回同一回执；已接收轮次不接受不同内容。
+
+Worker 会自动选择上报地址。任务目录中的 `task.sock` 完整路径达到 104 字节时，Worker 在 `/tmp/snow-agent-<有效 UID>/` 下使用短地址。方案、证据和任务库仍在原配置目录。新旧 `task report` 都可以使用 Worker 传入的地址，无需手工拼接。旧 Worker 无法在超长路径上启动监听，需升级执行端并重启 daemon，已暂停的任务用 `snow-agent task resume TASK_ID` 恢复。
 
 实现阶段的方案审视、自测和 harness 要求仍由英文阶段提示词给出。Agent 可运行 `snow-agent task report --help` 查看字段；帮助离线可用。实现前对照当前代码审视方案，保持目标和验收标准，不修改原方案，不自行运行 `git commit`。
 
@@ -354,6 +356,9 @@ snow-agent daemon stop                # 停止调度与监听；运行中的任�
 | `task_deleted` | 幂等键对应的任务已被删除（墓碑） | 删除对键是终局；换新键重新提交 |
 | `resume_not_ready` | 核实未通过（如 Agent 进程仍存活、`worktree_not_clean` 的工作区仍脏，或基线被后续任务移离） | 按 error 详情处理后再 resume；工作区变干净时 daemon 也会自动继续未取消的 `worktree_not_clean` 任务 |
 | `worktree_not_clean` | preflight 发现受管仓库（含未被忽略的嵌套仓库）有未提交变更且 Agent 在多轮预提交后仍未提交干净 | 自行 commit 或 stash。Snow 不 reset/clean/stash。重试按有限预算收敛，预算耗尽进入 `paused` 后不自动重启；清理后 `task resume` 续接 |
+| `ipc_socket_path_too_long` | Worker 选出的上报路径仍超限，直接暂停且不消耗重试预算 | 查看 `task show TASK_ID --json` 的 `error.details.config_dir`。用指向同一配置目录的更短绝对路径设置 `SNOW_AGENT_CONFIG_DIR`，重启 daemon 后执行 `task resume TASK_ID` |
+| `ipc_socket_dir_unsafe` | 短地址所在目录不符合安全要求，任务直接暂停 | 核实该目录归当前用户所有、权限为 0700 且不是符号链接，修复后执行 `task resume TASK_ID` |
+| `task_ipc_unreachable` | 证据文件上报时指定的端点已失效或无法访问 | 用 `task show TASK_ID` 核对当前轮次，在该轮的环境中重新上报，并确保与 Worker 共享同一 `/tmp` |
 | `pending_commit_mismatch` | preflight 预提交轮次中 Agent 改动了既有变更内容、分支或非祖先历史 | 检查仓库历史与工作区；Snow 不 reset 或改写历史，恢复预期状态后 `task resume`（直接 `paused`，不消耗重试预算） |
 | `credential_expired` | ZCode 凭据刷新后仍连续快速以网关凭据过期终止，自动恢复收敛停止 | 检查 ZCode Desktop 登录态、Coding Plan 权益与本机时钟（可结合 `credential_recovery` / `error.details.credential_expires_at` 定位），处理后 `task resume`（直接 `paused`，不消耗重试预算） |
 | `timeout` | 同步 exec 超时 | 确认命令是否仍在运行 |

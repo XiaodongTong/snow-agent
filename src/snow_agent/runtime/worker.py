@@ -316,7 +316,8 @@ class Worker(_PendingRounds):
         if self.ipc is not None:
             return
         server = task_ipc.TaskIpcServer(
-            self.store.socket_path(self.task_id), task_ipc.make_worker_handler(self.store)
+            self.store.socket_path(self.task_id), task_ipc.make_worker_handler(self.store),
+            config_dir=self.store.base_dir,
         )
         server.start()
         self.ipc = server
@@ -363,11 +364,12 @@ class Worker(_PendingRounds):
         return adapter_cls()
 
     def _agent_env(self, attempt: dict[str, Any], token: str) -> dict[str, str]:
+        socket_path = self.ipc.path if self.ipc else self.store.socket_path(self.task_id)
         return {
             "SNOW_TASK_ID": self.task_id,
             "SNOW_TASK_DIR": str(self.store.task_dir(self.task_id)),
             "SNOW_ATTEMPT_ID": attempt["attempt_id"],
-            "SNOW_TASK_SOCKET": str(self.store.socket_path(self.task_id)),
+            "SNOW_TASK_SOCKET": str(socket_path),
             "SNOW_REPORT_TOKEN": token,
         }
 

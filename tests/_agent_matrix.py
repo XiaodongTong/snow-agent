@@ -76,9 +76,8 @@ def deployment(
 ):
     """One isolated deployment; stops the daemon after the test.
 
-    The config dir intentionally sits on a short path: the per-task unix
-    socket must stay below the OS limit, and pytest's tmp tree is deeper
-    than any real ~/.snow-agent layout (mirrors loop.harness).
+    Keep coverage of the original in-task socket path across adapters.
+    The shared lifecycle harness exercises long configuration directories.
     """
     config_dir = loop.make_short_config_dir("snow-test-")
     monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_dir))

@@ -23,7 +23,7 @@
 | 内置 Agent Plan 模式与提问 / 方案卡片（`core/agent_plan.py`、`agent_tui/plan_mode.py` 及工具集、`agent_loop.py` / `session.py` / 转录层 `transcript*.py` 的模式接入） | `tests/test_agent_plan.py`、`tests/test_agent_tui_plan_mode.py` 与 `tests/test_agent_chat_inline_e2e.py::test_inline_plan_mode_question_card_and_back_to_auto` |
 | 跨设备配对 / HTTP RPC 转发 | `tests/test_pairing*.py` 与 `tests/test_transport_rpc.py` |
 | 单一外部 Agent Adapter（如 `zcode`） | `-m ""` 加上该 Adapter 的单元/组件测试和 `tests/test_delegation_loop_<agent>.py` |
-| 共享委派运行时（`daemon`、`worker`、`worker_pending`、`delegation`、`task_contract`、`task_git`、`task_locks`）或适配器共享进程代码（`adapters/_process.py`） | `-m e2e_delegation` |
+| 共享委派运行时（`daemon`、`worker`、`worker_pending`、`delegation`、`task_contract`、`task_git`、`task_locks`、`task_ipc`、`task_socket`、`task_store`）或适配器共享进程代码（`adapters/_process.py`） | `-m e2e_delegation` |
 | job 调度内核（`job_scheduler`、`job_runner_core`、`runtime/job_runner`） | `tests/test_job_cli_and_scheduler.py tests/test_job_schedule_filter.py` |
 | 改动被多处共用、影响面收窄不到具体文件（`conftest.py`、共享夹具、`core/util.py`、`core/errors.py`、`cli/app.py`、`cli/parser.py`、`cli/render.py` 等） | 默认套件 |
 
@@ -112,7 +112,7 @@ TUI 用户可见文本(错误码 `error[code]:` 等)必须字面渲染:状态与
 - `tests/test_delegation_loop_snow.py` 通过本地模型端点驱动真实 Snow CLI、Bash、阶段上报与 Git 受控提交，核对默认模型和档位、同会话续接、free 模式单任务覆盖以及限额恢复时工具只执行一次。
 
 - 预算重试、统一停止(pause/cancel/delete + 程序回滚)、分页与历史归档在两层验证:`tests/test_task_lifecycle.py`(单元层:真实 SQLite/git,无 daemon——预算计数与重置、队尾 resume、回滚归属与拒绝、删除墓碑、19/20/21 条保留边界、归档索引重建、v1→v2 迁移与备份、未来版本拒绝)与 `tests/test_delegation_loop*.py`、`tests/test_delegation_recovery.py`(真实 daemon + Worker + IPC + 脚本化 Agent:三次预算收敛为 paused、退避持久化跨 daemon 重启、paused 释放队列、停止回滚运行中任务、多轮 preflight 收敛、宽限期内迟到上报被接受而过期上报被拒、方案正文不进提示词/日志/任务库/查询、信封目标缺会话时的新会话提交)。交付分支绑定、跨目录 FIFO、合回与部分合回后拒绝释放队列在 `tests/test_delivery_target.py`(真实 git + TaskStore,无 daemon);隔离 worktree 上连续两个任务经 `--deliver-from` 合回原分支在 `tests/test_delegation_loop.py`。
-- 委派 E2E 定时参数在测试夹具中通过环境变量注入更短周期（`SNOW_TASK_RETRY_DELAYS_S=0.6,1.0`、`SNOW_TASK_REPORT_GRACE_S=2.0`、`SNOW_DAEMON_TICK_S=0.1`、`SNOW_WORKER_POLL_S=0.05`、`SNOW_WORKER_LOCK_RETRY_S=0.5`），daemon/Worker 子进程继承读取，生产默认值不变，不引入生产开关；配置目录通过 `tempfile.mkdtemp(..., dir="/tmp")` 隔离，保证短 Unix socket 路径与并发安全；工作区锁的机器级退路位置由 conftest 的 autouse 夹具指向每个测试自己的临时目录（`SNOW_AGENT_MACHINE_LOCK_DIR`），测试不写真实家目录。
+- 委派 E2E 定时参数在测试夹具中通过环境变量注入更短周期（`SNOW_TASK_RETRY_DELAYS_S=0.6,1.0`、`SNOW_TASK_REPORT_GRACE_S=2.0`、`SNOW_DAEMON_TICK_S=0.1`、`SNOW_WORKER_POLL_S=0.05`、`SNOW_WORKER_LOCK_RETRY_S=0.5`），daemon/Worker 子进程继承读取，生产默认值不变，不引入生产开关；共享委派与恢复用例使用长配置目录，覆盖两阶段证据上报、取消和崩溃接管。多目标适配器用例保留短目录，覆盖任务目录内的 socket。`tests/test_task_units.py`、`tests/test_task_lifecycle.py` 与 `tests/test_task_report.py` 覆盖字节边界、目录隔离、超限直接暂停、端点回收和失效地址报错；工作区锁的机器级退路位置由 conftest 的 autouse 夹具指向每个测试自己的临时目录（`SNOW_AGENT_MACHINE_LOCK_DIR`），测试不写真实家目录。
 - 跨配置目录的工作区锁分两层验证。`tests/test_workspace_locks.py`（单元/CLI 层，进程内持锁）覆盖锁文件落位（git 公共目录且对 `git status` 不可见、worktree 共用、非 git 与不可写 git 目录退回机器级位置）、锁位与退路都不可用时失败关闭、同目录旧版锁位仍互斥且不误报为外方、竞争方在 queued 任务上记录持有方与领取清除、占用记录不落在已暂停或取消的任务上、`task list` / `task show` / `daemon status` / `delegate submit`（含同幂等键重试与 free 工作流）的实时占用视图与文本输出。`tests/test_delegation_loop.py::test_two_config_dirs_serialize_on_one_workspace`（两个临时配置目录各起一个 daemon，对同一临时仓库提交任务）断言任一时刻只有一个 worker 在该仓库上运行、被挡一方在 submit 结果与 CLI 文本里显示出占用方、对方结束后自动续跑。
 - 停止矩阵按状态覆盖:尚未执行(直接转换)、运行中(worker 收尾)、停止后与终态;归档/删除路径断言幂等键墓碑与 seq 不复用。
 

@@ -355,6 +355,7 @@ def _recover_dead_workers(store: TaskStore) -> None:
     for task in running:
         if process_alive(task.get("worker_pid"), task.get("worker_started_at")):
             continue
+        store.cleanup_socket(task["task_id"])
         _apply_recovery(store, task, delegation.verify_task(task, store=store))
     review = store.review_tasks()
     _finish_pending_stops(store, review)
