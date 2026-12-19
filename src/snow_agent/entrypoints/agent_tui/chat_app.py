@@ -26,6 +26,7 @@ from textual.widgets import Static
 from ...core.agent_images import images_of, prompt_tail
 from ...core.agent_usage import resolve_context_window
 from ...core.errors import SnowError
+from ...core.model_transport import prepare_model_sdk
 from .background_ui import post_orphaned_bg_note, refresh_bg_strip, run_bg_command
 from .command_output import format_queue_preview, format_usage_detail
 from .commands import CHAT_COMMANDS
@@ -283,6 +284,7 @@ class AgentTuiApp(App[None]):
         self._active_since: float | None = None
         self._bg_since: float | None = None
         self._activity_timer: Any = None
+        self._sdk_protocol: str | None = None
         self._bg_view = Static("", id="bg-view", markup=False)
         self._queue_view = Static("", id="queue-view", markup=False)
         self._command_menu = Static("", id="command-menu", markup=False)
@@ -469,7 +471,15 @@ class AgentTuiApp(App[None]):
         for note in self._startup_notes:
             self._writer.post_line(note, "note")
         post_orphaned_bg_note(self._chat, self._writer)
+        self.call_after_refresh(self._preload_model_sdk)
         self._chat.retry_model_request(automatic=True)
+
+    def _preload_model_sdk(self) -> None:
+        protocol = self.current_entry.protocol
+        if protocol != self._sdk_protocol:
+            self._sdk_protocol = protocol
+            # A failed warm-up must not close chat. The request retries the import.
+            self.run_worker(prepare_model_sdk(protocol), exit_on_error=False)
 
     def _print_banner(self, notes: Any = ()) -> None:
         from ... import __version__
@@ -692,6 +702,7 @@ class AgentTuiApp(App[None]):
     def _session_changed(self) -> None:
         if not self._running or not self._workspace_widget.is_mounted:
             return
+        self._preload_model_sdk()
         self._refresh_bg_view()
         self._refresh_queue_view()
         self.fit_page()

@@ -31,6 +31,7 @@ from .model_messages import (
     neutral_user_message,
     normalize_neutral_message,
 )
+from .model_transport import prepare_model_sdk
 
 
 class ModelAdapter:
@@ -129,6 +130,7 @@ class ModelAdapter:
         so the history, the turn events and the tools all see one name.
         """
         try:
+            await prepare_model_sdk(self.protocol)
             async for event in self._stream(history, tools, api_key, thinking=thinking):
                 yield canonical_event(event)
         except SnowError as err:

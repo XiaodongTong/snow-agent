@@ -314,6 +314,8 @@ class AgentTools:
         skill. Raises :class:`~snow_agent.core.errors.SnowError`
         (``skill_unreadable``) when the named skill's body cannot be read.
         """
+        if not text.startswith("/"):
+            return None
         return skill_invocation(self.list_skills(), text)
 
     def primer(self) -> str:

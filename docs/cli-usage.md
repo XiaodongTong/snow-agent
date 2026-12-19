@@ -372,6 +372,8 @@ snow-agent daemon stop                # 停止调度与监听；运行中的任�
 
 OpenAI 与 Anthropic 协议分别经官方 `openai` 与 `anthropic` Python SDK 传输（共用单一 `httpx2` 传输栈，只设 600s 停顿超时、不限制单次响应总时长，重试关闭以保持轮次自身的取消语义）；供应商与模型元数据来自 models.dev，运行时容错拉取并缓存（7 天内的缓存离线直读、不访问网络，过期缓存携带缓存中的 ETag 发起一次条件刷新，`304` 仅续期缓存年龄、`200` 重写文档与 ETag，刷新失败回退旧缓存并在 1 小时内不再尝试联网）；第一方供应商的 base URL 是唯一例外，由随包端点表兜底，目录带 api 时以目录为准；随包端点以 `wire_api` 标注请求 API，OpenAI 第一方端点（`https://api.openai.com/v1`）经 Responses API 服务，其余 openai 协议端点走 Chat Completions；思考强度的参数名与形状按随包发布的 `thinking_mappings.yaml` 数据表与 `models.yaml` 用户覆盖翻译。
 
+聊天首屏显示后，Snow 在后台加载当前模型协议的 SDK。切换到另一种协议时也会提前加载。预加载只读取本地模块，不连接供应商或发送模型请求。如果此时提交消息，界面可以先显示消息并接受 `ctrl+c` 取消，模型请求等 SDK 就绪后再发。普通文本提交跳过技能目录扫描，显式 `/{skill-name}` 调用仍按当前目录内容解析。
+
 ### 模型配置 models.yaml
 
 配置按 `--config PATH` > `$SNOW_AGENT_CONFIG_DIR/models.yaml` > `~/.snow-agent/models.yaml` 解析。两种顶层段可共存：
