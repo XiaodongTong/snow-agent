@@ -2748,3 +2748,215 @@ def test_tmux_drag_during_stream_preserves_mixed_width_text(tmp_path: Path) -> N
     finally:
         _tmux("kill-server", check=False)
         endpoints.stop()
+
+
+#: One turn of wide characters only, at 100 columns (GitHub issue #24). The
+#: page reserves the last column, so a row of it holds 49 of their characters
+#: in 98 cells and never has room for the next one: a row that is a single
+#: character is the orphan of a row the page folded a second time.
+_WIDE_PROMPT = "wrap wide text"
+_WIDE_PHRASE = "不包含文件里没有写明的送达时间：承运商名称和预计送达日期"
+_WIDE_PARAGRAPH = (
+    "物流状态说明：包裹已到达目的城市的分拨中心，预计在下一个工作日安排派送，"
+    "但是系统提示" + _WIDE_PHRASE + "都需要以承运商的正式通知为准，"
+    "如果超过三天仍然没有更新，请联系客服并提供运单号码，我们会继续核查。"
+    + "补充说明：夜间时段的查询量比较大，延迟刷新属于正常现象，请稍后再次查看。" * 25
+)
+#: The body of the fenced ``text`` block: one line, its rows behind the ``│ `` rail.
+_WIDE_CODE_LINE = "承运商名称和预计送达日期都需要以承运商的正式通知为准，" * 8
+_CODE_RAIL = ["│", " "]
+
+
+class _WideAnswerEndpoints(LocalEndpoints):
+    """One turn that streams a long Chinese paragraph and a fenced code line.
+
+    Both are wide characters without a space or a newline, in pieces of twelve
+    characters with a pause after each, the way a model streams prose.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.chunk_pause = 0.01
+
+    def chat_stream_chunks(self, body: dict) -> list[str]:
+        def pieces(text: str) -> list[str]:
+            return [
+                _sse_delta({"content": text[at : at + 12]}) for at in range(0, len(text), 12)
+            ]
+
+        return [
+            *pieces(_WIDE_PARAGRAPH),
+            _sse_delta({"content": "\n\n"}),
+            _sse_delta({"content": "```text\n"}),
+            *pieces(_WIDE_CODE_LINE),
+            _sse_delta({"content": "\n```\n"}),
+            _sse_delta({}, finish_reason="stop"),
+            "data: [DONE]\n\n",
+        ]
+
+
+def _cells_text(cells: list[str]) -> str:
+    """The characters of modeled cells; the second cell of a wide one is empty."""
+    return "".join(cell for cell in cells if cell != "")
+
+
+def _first_cells(cells: list[str]) -> int:
+    """Cells the first character of ``cells`` takes."""
+    return 2 if len(cells) > 1 and cells[1] == "" else 1
+
+
+def _rows_around(rows: list[list[str]], index: int) -> str:
+    """Row ``index`` with its neighbors, for an assertion message."""
+    lines = []
+    for at in range(max(0, index - 1), min(len(rows), index + 2)):
+        text = _cells_text(rows[at])
+        shown = f"{text[:16]}…{text[-16:]}" if len(text) > 32 else text
+        lines.append(f"  row {at} ({len(rows[at])} cells): {shown}")
+    return "\n".join(lines)
+
+
+def _assert_rows_fill_page(rows: list[list[str]], limit: int, *, where: str) -> None:
+    """Rows of one text of wide characters without a space, on a page of ``limit`` cells.
+
+    Every row fits the page and holds more than one character, and where the
+    text goes on in the next row its first character had no room on this one.
+    A row the page folded a second time breaks this: one lone character on a
+    row of its own, above a row that would have fitted on the row before it.
+    """
+    for index, cells in enumerate(rows):
+        assert len(cells) <= limit, (
+            f"{where}: row {index} takes {len(cells)} cells, more than the {limit} a row of "
+            f"the page may fill:\n{_rows_around(rows, index)}"
+        )
+        assert len(_cells_text(cells)) > 1, (
+            f"{where}: row {index} is a lone wide character, the orphan of a row the page "
+            f"folded again:\n{_rows_around(rows, index)}"
+        )
+    for index in range(len(rows) - 1):
+        free = limit - len(rows[index])
+        assert free < _first_cells(rows[index + 1]), (
+            f"{where}: row {index + 1} begins with a character that fitted on the row before "
+            f"it ({len(rows[index])} cells, {free} free):\n{_rows_around(rows, index + 1)}"
+        )
+
+
+def _answer_rows(vt: _ModeledInlineTerminal, cols: int) -> list[_VtRow]:
+    """Rows the terminal shows between the user prompt and the composer.
+
+    After the exit the composer is erased, so the transcript then ends at its
+    last non-blank row.
+    """
+    rows = vt.scrollback + vt.screen
+    texts = [row.text() for row in rows]
+    start = texts.index(f"❯ {_WIDE_PROMPT}")
+    end = len(rows)
+    for index in range(start + 1, len(rows)):
+        if texts[index] == _live_rule(cols):
+            end = index
+            break
+    else:
+        while end > start + 1 and not texts[end - 1]:
+            end -= 1
+    return rows[start + 1 : end]
+
+
+def _assert_wide_answer_kept(rows: list[_VtRow], page: int, *, where: str) -> list[str]:
+    """The wide answer fills the page and lost nothing; the row texts as shown."""
+    texts = [row.text() for row in rows]
+    for index, row in enumerate(rows):
+        assert len(row.cells) <= page and not row.soft_wrapped, (
+            f"{where}: row {index} takes {len(row.cells)} cells or reached the last column; "
+            f"a row of the page may fill {page}:\n{_rows_around([r.cells for r in rows], index)}"
+        )
+    cap = texts.index("╭─")
+    block = rows[cap + 1 : -1]
+    assert texts[0] == "" and texts[cap - 1] == "" and texts[-1] == "╰─", texts
+    paragraph = [row.cells for row in rows[1 : cap - 1]]
+    assert all(texts[1 : cap - 1]), texts
+    # The body sits behind the two-cell ``│ `` rail; the orphan of a row the
+    # page folded again has no rail.
+    code = [row.cells[2:] if row.cells[:2] == _CODE_RAIL else row.cells for row in block]
+    assert "".join(map(_cells_text, paragraph)) == _WIDE_PARAGRAPH, f"{where}: paragraph"
+    assert "".join(map(_cells_text, code)) == _WIDE_CODE_LINE, f"{where}: code block"
+    # The paragraph wraps at least four times, the code line at least three.
+    assert len(paragraph) >= 5 and len(code) >= 4, (len(paragraph), len(code))
+    _assert_rows_fill_page(paragraph, page, where=f"{where} paragraph")
+    _assert_rows_fill_page(code, page - 2, where=f"{where} code block")
+    assert all(row.cells[:2] == _CODE_RAIL for row in block), texts
+    return texts
+
+
+def test_inline_wide_rows_keep_their_breaks_from_live_page_to_scrollback(
+    tmp_path: Path,
+) -> None:
+    """Chinese prose and a fenced code line at 100 columns never fold twice.
+
+    The live page reserves the last column, so one of its rows fills at most
+    99 cells. Rows used to be rendered to all 100: the page folded each again
+    into 49 characters and a second row holding one orphan character, and the
+    scrollback kept the rows unfolded (GitHub issue #24). Every row the
+    terminal shows must fit the page and break only where the next character
+    did not fit - on the live page, and after the rows left it.
+    """
+    cols, height = 100, 30
+    page = cols - 1
+    endpoints = _WideAnswerEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cli = PtyCli(
+        ["agent", "chat"],
+        env=_chat_env(config_dir, endpoints),
+        cwd=workspace,
+        foreground=True,
+    )
+    assert cli._master is not None
+    master_fd = cli._master
+
+    def respond(payload: bytes) -> None:
+        if cli._master is not None:
+            try:
+                os.write(cli._master, payload)
+            except OSError:
+                pass
+
+    def idle() -> bool:
+        """No turn runs: the composer shows no activity row, the cursor is on the input."""
+        lines = vt.viewport_lines()
+        rules = [index for index, line in enumerate(lines) if line == _live_rule(cols)]
+        return (
+            len(rules) == 2
+            and "/workspace" in lines[rules[1] + 1]
+            and "❯ Message Snow" in lines[vt.cur_y]
+        )
+
+    vt = _ModeledInlineTerminal(cols, height, respond)
+    try:
+        _set_pty_winsz(master_fd, cols, height)
+        cursor = _wait_vt(cli, vt, 0, idle)
+        start = len(cli.raw_output())
+        _submit(cli, _WIDE_PROMPT)
+        _wait_plain_after(cli, "╰─", start)
+        cursor = _wait_vt(cli, vt, cursor, lambda: "╰─" in vt.full_text() and idle())
+        _settled_length(cli)
+        cursor = _pump_vt(cli, vt, cursor, duration=0.0)
+
+        live = _answer_rows(vt, cols)
+        shown = _assert_wide_answer_kept(live, page, where="live page")
+        # The answer outgrew the page: its first rows already left for the
+        # scrollback while the code block is still on the page.
+        scrolled = "".join(row.text() for row in vt.scrollback)
+        assert f"❯ {_WIDE_PROMPT}" in scrolled and shown[1] in scrolled, (
+            f"no row of the paragraph left the page; scrollback:\n{scrolled}"
+        )
+        assert any(line.startswith("│ ") for line in vt.viewport_lines())
+
+        _submit(cli, "/exit")
+        assert cli.wait_exit(timeout=10) == 0
+        cursor = _pump_vt(cli, vt, cursor, duration=0.1)
+        _assert_clean_exit_tail(cli.raw_output())
+        final = _answer_rows(vt, cols)
+        assert _assert_wide_answer_kept(final, page, where="after the exit") == shown
+    finally:
+        cli.close()
+        endpoints.stop()

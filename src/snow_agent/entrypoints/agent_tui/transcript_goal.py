@@ -51,7 +51,7 @@ class _GoalBlocks(_BlockEmitter):
             self._emitted and not self._at_blank and self._last_kind != "tool"
         )
         rows = render_goal_check_running(
-            index, total, command, width=self.width, style_for=self._style
+            index, total, command, width=self.row_width, style_for=self._style
         )
         chunk = self._compose_with_lead(rows, lead_blank=lead_blank)
         if not chunk:
@@ -68,7 +68,7 @@ class _GoalBlocks(_BlockEmitter):
         if outcome.passed and self.final_only:
             return
         closed_rows, opened_rows = render_goal_check_finished(
-            index, total, outcome, width=self.width, style_for=self._style
+            index, total, outcome, width=self.row_width, style_for=self._style
         )
         live = active is not None and active[1] == index and active[2] == total
         key = active[0] if live else f"goal-check-{index}"
@@ -158,7 +158,7 @@ class _GoalBlocks(_BlockEmitter):
         if check is not None:
             key, index, total, command, lead_blank = check
             rows = render_goal_check_cancelled(
-                index, total, command, width=self.width, style_for=self._style
+                index, total, command, width=self.row_width, style_for=self._style
             )
             self._emit_tool_pair(
                 call_id=key,

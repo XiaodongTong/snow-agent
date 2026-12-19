@@ -30,12 +30,14 @@ from snow_agent.core.agent_loop import (
     TurnFinished,
 )
 from snow_agent.core.agent_tools import FileChange
+from snow_agent.entrypoints.agent_tui.markdown_render import page_width
 from snow_agent.entrypoints.agent_tui.transcript import (
     TOOL_DETAIL_DISPLAY_BYTES,
     TOOL_RESULT_DISPLAY_BYTES,
     TranscriptPalette,
     TranscriptWriter,
 )
+from snow_agent.entrypoints.agent_tui.turn_tail import _Text
 
 
 @pytest.fixture(autouse=True)
@@ -1876,3 +1878,100 @@ def test_final_only_mid_batch_settles_visible_calls_and_filters_new_calls() -> N
         TurnCancelled(()),
     )
     assert updates == [("start", "a"), ("start", "b"), ("finish", "b"), ("finish", "a")]
+
+
+#: A Chinese reply without spaces: the Markdown renderer fills every line of
+#: it to the width it renders at.
+_CJK_REPLY = "".join(
+    (
+        "我们不包含文件里没有写明的送达时间：承运商名称和预计送达日期，请您以邮件通知为准。",
+        "如有其他问题随时联系我们，也欢迎补充订单号以便进一步核实处理进度。",
+    )
+) * 4
+_CJK_CODE = "```text\n" + "如有其他问题随时联系我们。" * 12 + "\n" + "x" * 150 + "\n```"
+
+
+def _plain_rows(chunk: str) -> list[str]:
+    """The plain rows a newline-terminated chunk carries."""
+    rows = chunk.split("\n")
+    return [strip_sgr(row) for row in (rows[:-1] if rows[-1] == "" else rows)]
+
+
+@pytest.mark.parametrize("width", [100, 80, 140, 41])
+@pytest.mark.parametrize("styled", [False, True])
+def test_page_never_folds_a_full_row_again(width: int, styled: bool) -> None:
+    """Rows the page holds are rendered to its width and shown as rendered.
+
+    Rendered at the terminal's full width, a Chinese paragraph and a code row
+    filled the last cell; the page then folded each of them a second time into
+    a row one wide character short and a lone character on the next row.
+    """
+    limit = page_width(width)
+    writer, recorder = make_writer(
+        width=width, palette=TranscriptPalette() if styled else None, visual_thinking=True
+    )
+    assert writer.row_width == limit
+    reply = _CJK_REPLY + "\n\n" + _CJK_CODE + "\n"
+    writer.begin_turn("两位不同的顾客，各要一条可以分别复制的客服回复")
+    for start in range(0, len(reply), 9):
+        feed(writer, TextDelta(reply[start : start + 9]))
+    feed(writer, TurnFinished(reply, ()))
+
+    chunks = recorder.chunks
+    rows = [row for chunk in chunks for row in _plain_rows(chunk)]
+    paragraph = [row for row in rows if row and row[0] not in "❯│╭╰─ "]
+    code_rows = [row for row in rows if row.startswith("│ ")]
+    # Nothing was lost while the reply streamed in pieces.
+    assert "".join(paragraph) == _CJK_REPLY
+    assert "不包含文件里没有写明的送达时间：承运商名称和预计送达日期" in _CJK_REPLY
+    assert len(paragraph) >= 4 and len(code_rows) >= 3
+    # The rows fill the page width and stop there: the wide-character rows a
+    # cell short of an odd limit, the narrow-character code row exactly at it.
+    assert max(map(cell_len, paragraph)) == limit - limit % 2
+    assert max(map(cell_len, code_rows)) == limit
+    assert max(map(cell_len, rows)) <= limit
+    # The page shows every row as rendered: nothing is folded a second time.
+    for chunk in chunks:
+        assert [row.plain for row in _Text(chunk).rich_lines(width)] == _plain_rows(chunk)
+
+
+def test_rows_printed_straight_to_the_terminal_fill_its_width() -> None:
+    """Without the live page no cell is reserved: a code row fills the terminal."""
+    writer, recorder = make_writer(width=100)
+    assert writer.row_width == 100
+    feed(writer, TextDelta("\n\n" + _CJK_CODE + "\n"), TurnFinished("\n\n" + _CJK_CODE + "\n", ()))
+    code_rows = [row for row in recorder.lines if row.startswith("│ ")]
+    assert len(code_rows) >= 3
+    assert max(map(cell_len, code_rows)) == 100
+
+
+@pytest.mark.parametrize("styled", [False, True])
+def test_committed_text_keeps_the_rows_the_page_showed(styled: bool) -> None:
+    """A row the page folded keeps its fold in the scrollback and the saved turn.
+
+    A block rendered on a wider terminal folds once the page narrows. It
+    leaves the page in the rows the page showed, so a line never breaks in
+    one place live and in another afterwards.
+    """
+    from snow_agent.entrypoints.agent_tui.palette import default_transcript_palette
+
+    line = "我们不包含文件里没有写明的送达时间：承运商名称和预计送达日期。" * 2
+    writer, recorder = make_writer(
+        width=140, palette=default_transcript_palette() if styled else None, visual_thinking=True
+    )
+    writer.post_line(line, "error")
+    chunk = recorder.chunks[-1]
+    assert _plain_rows(chunk) == [line]
+
+    # Never on a page: the chunk itself.
+    assert _Text(chunk).commit(100) == chunk
+    # The terminal narrowed from 140 to 100 columns: the page folds the row
+    # before its last cell and the scrollback keeps those rows.
+    block = _Text(chunk)
+    shown = block.rich_lines(100)
+    assert [cell_len(row.plain) for row in shown] == [98, cell_len(line) - 98]
+    committed = block.commit(100)
+    assert _plain_rows(committed) == [row.plain for row in shown]
+    # The styles of the folded rows survive.
+    assert ("\x1b[" in committed) is styled
+    assert strip_sgr(committed) == "".join(row.plain + "\n" for row in shown)

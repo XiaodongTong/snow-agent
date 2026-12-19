@@ -58,7 +58,7 @@ class SessionCommands:
             f"Saved sessions · {len(sessions)}",
             format_sessions_listing(
                 sessions, self.current_session_id(), show_cwd=show_all,
-                width=max(1, self._app._writer.width - 2),
+                width=max(1, self._app._writer.row_width - 2),
             ),
         )
 

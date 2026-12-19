@@ -80,11 +80,13 @@ def _tool_result(part: ToolResultPart) -> dict[str, Any] | None:
 class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter):
     """Renders turn events into newline-terminated chunks via ``emit``.
 
-    ``width`` is the terminal column count used for wrapping; ``final_only``
-    hides process content (thinking / tool rows / interim narration) and
-    streams only the final answer plus errors; ``tool_detail`` appends each
-    tool row's args / result block. All three are plain writable attributes
-    and apply to later output only.
+    ``width`` is the terminal column count; rows are rendered to
+    ``row_width``, one column short while the live page holds them, so the
+    page shows each row as rendered. ``final_only`` hides process content
+    (thinking / tool rows / interim narration) and streams only the final
+    answer plus errors; ``tool_detail`` appends each tool row's args / result
+    block. All three are plain writable attributes and apply to later output
+    only.
     """
 
     def reset_screen(self) -> None:
@@ -174,7 +176,7 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
             self._settle_activity()
             for info in event.terminated_background:
                 rows = render_background_cancelled(
-                    info, width=self.width, style_for=self._style
+                    info, width=self.row_width, style_for=self._style
                 )
                 self._emit_tool_pair(
                     call_id=f"bg-cancel-{info.command_id}",

@@ -371,3 +371,18 @@ def test_summary_line_is_the_last_line_clipped_to_width() -> None:
     assert cell_len(clipped) <= 10
     assert clipped.endswith("…")
     assert clip_cells("abcd", 4) == "abcd"
+
+
+def test_opened_trace_folds_the_same_rows_into_the_scrollback() -> None:
+    """An opened trace folds at the page width; the scrollback keeps those rows.
+
+    The page reserves the last cell, so a line of the trace breaks where the
+    page broke it, also after the row has left the page.
+    """
+    row = ThinkingRow()
+    row.reel.push("思考追踪内容与中文宽字符混合" * 20 + "\n" + "定位并核对调用链路" * 20)
+    row.set_expanded(True, 100)
+    page = row.lines(100)
+    assert len(page) > 4
+    assert max(map(cell_len, page)) <= 99
+    assert row.commit(100).splitlines() == page

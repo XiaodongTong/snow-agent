@@ -238,7 +238,7 @@ class _NarrationBlocks(_BlockEmitter):
         label = "" if state.info.lower() in ("", "text", "default") else state.info
         rows = format_code_lines(
             highlighted,
-            self.width,
+            self.row_width,
             border_style=self._style("border"),
             label=label,
             open_cap=open_cap,
@@ -274,7 +274,7 @@ class _NarrationBlocks(_BlockEmitter):
         buf = self._line
         if not buf or _BLOCK_PREFIX_RE.match(buf):
             return
-        width = max(1, self.width)
+        width = self.row_width
         lookahead = min(24, max(8, width // 3))
         total_cells = cell_len(buf)
         if total_cells < width + lookahead:
