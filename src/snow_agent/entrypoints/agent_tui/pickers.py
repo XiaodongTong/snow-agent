@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -17,9 +19,11 @@ from ...core.agent_models import (
     default_thinking,
     thinking_choices,
 )
+from ...core.agent_session_store import FREQUENT_MODEL_LIMIT, ModelFavorites
 from ...core.agent_usage import resolve_context_windows
+from ...core.errors import SnowError
 from .commands import CHAT_COMMANDS, KEY_HELP
-from .inline_card import InlineCardScreen, PickerList, PickerOption
+from .inline_card import CARD_CSS, InlineCardScreen, PickerList, PickerOption
 from .presentation import SEPARATOR, heading, model_name, muted
 
 #: Thinking-picker cancellation: ``None`` cannot separate "confirmed the
@@ -39,32 +43,98 @@ def thinking_preselect(
     return next(index for index, choice in enumerate(choices) if choice == default)
 
 
-class ModelPickerScreen(InlineCardScreen):
-    """Searchable modal model selection, grouped by provider.
+class _ModelScreen(InlineCardScreen):
+    """Use the terminal viewport for both steps while staying in inline mode."""
 
-    The result is ``(entry, thinking)`` on confirmation, ``None`` on
-    cancellation. Focus stays in the search input while up/down move the
-    option highlight (skipping disabled provider headers). The thinking
-    page opens on top of this screen, so cancelling it returns here with
-    nothing applied; only a confirmed thinking choice dismisses this screen.
+    CSS = CARD_CSS + """
+    ModelPickerScreen.inline-modal, ThinkingPickerScreen.inline-modal {
+        height: 100vh;
+        overflow: hidden;
+    }
+    .model-page {
+        height: 100%;
+        padding: 0 1;
+    }
+    .model-page .card-header, #model-tabs {
+        height: 1;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+    }
+    #model-tabs {
+        height: 2;
+        border-bottom: solid $border-blurred;
+    }
+    .model-page .card-field {
+        margin: 0 0 1 0;
+    }
+    .model-page PickerList {
+        height: 1fr;
+        min-height: 1;
+    }
+    .model-keys {
+        height: auto;
+        color: $text-muted;
+        border-top: solid $border-blurred;
+    }
     """
+
+
+def _tab_labels(labels: list[str], active: int, width: int) -> Text:
+    """Fit a contiguous window of tabs, always keeping the active label visible."""
+    title = heading(labels[active])
+    title.truncate(max(1, width - 6), overflow="ellipsis")
+    line = heading("[").append_text(title).append("]")
+    start = end = active
+    for step in (1, -1):
+        while 0 <= (index := (end if step > 0 else start) + step) < len(labels):
+            tab = muted(labels[index])
+            left, right = min(index, start), max(index, end)
+            reserve = (2 if left else 0) + (2 if right < len(labels) - 1 else 0)
+            if line.cell_len + tab.cell_len + 3 + reserve > width:
+                break
+            start, end = left, right
+            if step > 0:
+                line.append("   ").append_text(tab)
+            else:
+                line = tab.append("   ").append_text(line)
+    if start:
+        line = muted("… ").append_text(line)
+    if end < len(labels) - 1:
+        line.append_text(muted(" …"))
+    return line
+
+
+class ModelPickerScreen(_ModelScreen):
+    """Browse frequent models and provider tabs with the filter always focused."""
 
     BINDINGS = [
         Binding("escape", "cancel", "Cancel"),
+        Binding("tab", "switch_tab(1)", "Next tab", priority=True),
+        Binding("shift+tab", "switch_tab(-1)", "Previous tab", priority=True),
+        Binding("right", "pin(True)", "Pin", priority=True),
+        Binding("left", "pin(False)", "Unpin", priority=True),
     ]
 
     def __init__(
         self,
-        groups: list[tuple[str, tuple[Any, ...]]],
+        groups: list[tuple[str, tuple[ModelEntry, ...]]],
         current_id: str,
-        current_thinking: Any,
+        current_thinking: ThinkingChoice | None,
         cancel_exit_window: Callable[[], None],
+        *,
+        favorites: ModelFavorites,
+        set_pin: Callable[[str, bool], tuple[str, ...]],
     ) -> None:
         super().__init__(cancel_exit_window)
         self._groups = groups
+        self._labels = ["Frequent", *(label for label, _ in groups)]
+        self._active = 0
+        self._favorites = favorites
+        self._set_pin = set_pin
         self._current_id = current_id
         self._current_thinking = current_thinking
-
+        self._providers = {entry.id: label for label, entries in groups for entry in entries}
+        self._provider_width = min(22, max(map(cell_len, self._providers.values()), default=0))
         self._entries_by_id = {entry.id: entry for _, entries in groups for entry in entries}
         entries = tuple(self._entries_by_id.values())
         self._windows_by_id = {
@@ -77,71 +147,147 @@ class ModelPickerScreen(InlineCardScreen):
 
     def compose(self) -> ComposeResult:
         status = Static("", id="model-picker-status", classes="card-count", markup=False)
-        with Vertical(id="model-picker", classes="inline-card"):
+        with Vertical(id="model-picker", classes="model-page"):
             with Horizontal(classes="card-header"):
                 yield Static("Select model", classes="card-title", markup=False)
                 yield status
-            yield Input(
-                placeholder="Filter by provider, name or ID…",
+            yield Static("", id="model-tabs", markup=False)
+            search = Input(
+                placeholder="Search all providers by name or ID…",
                 id="picker-search",
                 classes="card-field",
             )
+            search.cursor_blink = False
+            yield search
             yield PickerList(id="model-picker-options", counter=status, noun="models")
-            yield Static(
-                "↑/↓ select · enter confirm · esc cancel", classes="card-hint", markup=False
-            )
+            yield Static("", id="model-hint", classes="model-keys", markup=False)
 
     def on_mount(self) -> None:
+        self._show_tabs()
         self._populate("")
         self.call_after_refresh(self.query_one("#picker-search", Input).focus)
 
-    def _populate(self, query: str) -> None:
+    def on_resize(self) -> None:
+        self._show_tabs()
+
+    def _show_tabs(self) -> None:
+        searching = self.query_one("#picker-search", Input).value.strip()
+        self._labels[0] = "Search all" if searching else "Frequent"
+        self.query_one("#model-tabs", Static).update(
+            _tab_labels(self._labels, self._active, self.app.size.width - 2)
+        )
+
+    def action_switch_tab(self, delta: int) -> None:
+        self._cancel_exit_window()
+        self._active = (self._active + delta) % len(self._labels)
+        self._show_tabs()
+        search = self.query_one("#picker-search", Input)
+        search.placeholder = (
+            "Filter this provider by name or ID…" if self._active
+            else "Search all providers by name or ID…"
+        )
+        self._populate(search.value)
+
+    def _matches(self, needle: str) -> list[ModelEntry]:
+        if self._active:
+            entries = self._groups[self._active - 1][1]
+        elif needle:
+            entries = tuple(self._entries_by_id.values())
+        else:
+            ids = self._favorites.frequent or (self._current_id,)
+            return [self._entries_by_id[key] for key in ids if key in self._entries_by_id]
+        return [
+            entry for entry in entries
+            if not needle or any(
+                needle in value.casefold()
+                for value in (entry.id, entry.model, entry.provider, self._providers[entry.id])
+            )
+        ]
+
+    def _model_label(self, entry: ModelEntry) -> Text:
+        name = model_name(entry)
+        item = Text()
+        if entry.id in self._favorites.pinned:
+            item.append_text(heading("★ "))
+        item.append(name)
+        if entry.model not in (entry.id, name):
+            item.append_text(muted(f"{SEPARATOR}{entry.model}"))
+        return item
+
+    def _populate(self, query: str, preferred: str | None = None) -> None:
         option_list = self.query_one("#model-picker-options", PickerList)
-        needle = query.strip().casefold()
         options = []
         selected = None
-        for label, entries in self._groups:
-            if needle and needle not in label.casefold():
-                entries = tuple(
-                    entry
-                    for entry in entries
-                    if needle in entry.id.casefold()
-                    or needle in entry.model.casefold()
-                    or needle in entry.display_provider.casefold()
-                )
-                if not entries:
-                    continue
-            options.append(PickerOption(heading(label), disabled=True))
-            for entry in entries:
-                current = entry.id == self._current_id
-                if current:
-                    selected = len(options)
-                window = self._windows_by_id[entry.id]
-                name = model_name(entry)
-                item = Text(name)
-                if entry.model not in (entry.id, name):
-                    item.append_text(muted(f"{SEPARATOR}{entry.model}"))
-                options.append(
-                    PickerOption(
-                        item,
-                        id=entry.id,
-                        details=(
-                            ("Current" if current else "", 7),
-                            (
-                                "Thinking"
-                                if entry.reasoning or self._choices_by_id[entry.id]
-                                else "",
-                                8,
-                            ),
-                            (f"{window:,} ctx" if window else "", 13),
-                        ),
-                    )
-                )
+        for entry in self._matches(query.strip().casefold()):
+            if entry.id == (preferred or self._current_id):
+                selected = len(options)
+            window = self._windows_by_id[entry.id]
+            details = []
+            if not self._active:
+                details.append((self._providers[entry.id], self._provider_width))
+            details.extend([
+                ("Current" if entry.id == self._current_id else "", 7),
+                ("Thinking" if entry.reasoning or self._choices_by_id[entry.id] else "", 8),
+                (f"{window:,} ctx" if window else "", 13),
+            ])
+            options.append(
+                PickerOption(self._model_label(entry), id=entry.id, details=tuple(details))
+            )
         option_list.set_rows(options, selected=selected, empty="No matching models")
+        self._update_hint()
+
+    def _selected_id(self) -> str | None:
+        options = self.query_one("#model-picker-options", PickerList)
+        if options.highlighted is None:
+            return None
+        return options.get_option_at_index(options.highlighted).id
+
+    def on_option_list_option_highlighted(self) -> None:
+        self._update_hint()
+
+    def _update_hint(self, message: str = "") -> None:
+        model_id = self._selected_id()
+        items = ["tab switch"]
+        if message:
+            items.append(message)
+        elif model_id in self._favorites.pinned:
+            items.append("← unpin")
+        elif self._active and model_id:
+            if len(self._favorites.pinned) >= FREQUENT_MODEL_LIMIT:
+                items.append(f"{FREQUENT_MODEL_LIMIT} pinned · unpin one first")
+            else:
+                items.append("→ pin")
+        items.extend(["↑/↓ select", "enter confirm", "esc cancel"])
+        self.query_one("#model-hint", Static).update(SEPARATOR.join(items))
+
+    def action_pin(self, pinned: bool) -> None:
+        self._cancel_exit_window()
+        model_id = self._selected_id()
+        if not model_id or (pinned and not self._active):
+            return
+        if pinned == (model_id in self._favorites.pinned):
+            return
+        try:
+            pins = self._set_pin(model_id, pinned)
+        except SnowError as err:
+            self._update_hint(err.message)
+            return
+        changed = set(self._favorites.pinned) ^ set(pins)
+        self._favorites = replace(self._favorites, pinned=pins)
+        query = self.query_one("#picker-search", Input).value
+        if not self._active and not query.strip():
+            self._populate(query, preferred=model_id)
+            return
+        options = self.query_one(PickerList)
+        for index, option in enumerate(options.options):
+            if option.id in changed:
+                options.update_label(index, self._model_label(self._entries_by_id[option.id]))
+        self._update_hint()
 
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id == "picker-search":
             self._cancel_exit_window()
+            self._show_tabs()
             self._populate(event.value)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
@@ -154,16 +300,10 @@ class ModelPickerScreen(InlineCardScreen):
         self._select_highlighted()
 
     def _select_highlighted(self) -> None:
-        option_list = self.query_one("#model-picker-options", OptionList)
-        highlighted = option_list.highlighted
-        if highlighted is None:
+        model_id = self._selected_id()
+        if model_id is None:
             return
-        option = option_list.get_option_at_index(highlighted)
-        if option.disabled or option.id is None:
-            return
-        entry = self._entries_by_id.get(option.id)
-        if entry is None:
-            return
+        entry = self._entries_by_id[model_id]
         choices = self._choices_by_id[entry.id]
         if not choices:
             self.dismiss((entry, None))
@@ -195,7 +335,7 @@ class ModelPickerScreen(InlineCardScreen):
         self.dismiss(None)
 
 
-class ThinkingPickerScreen(InlineCardScreen):
+class ThinkingPickerScreen(_ModelScreen):
     """Modal thinking-intensity selection for one model.
 
     Dismisses with the confirmed choice or ``_THINKING_CANCEL`` -
@@ -220,13 +360,15 @@ class ThinkingPickerScreen(InlineCardScreen):
 
     def compose(self) -> ComposeResult:
         status = Static("", classes="card-count", markup=False)
-        with Vertical(id="thinking-picker", classes="inline-card"):
+        with Vertical(id="thinking-picker", classes="model-page"):
             with Horizontal(classes="card-header"):
                 yield Static("Thinking intensity", classes="card-title", markup=False)
                 yield status
             yield Static(self._model_id, classes="card-hint", markup=False)
             yield PickerList(id="thinking-picker-options", counter=status, noun="options")
-            yield Static("↑/↓ select · enter confirm · esc back", classes="card-hint", markup=False)
+            yield Static(
+                "↑/↓ select · enter confirm · esc back", classes="model-keys", markup=False
+            )
 
     def on_mount(self) -> None:
         option_list = self.query_one(PickerList)

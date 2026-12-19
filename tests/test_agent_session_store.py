@@ -743,3 +743,30 @@ def test_list_on_missing_store_is_empty_and_creates_nothing(config_dir: Path) ->
     assert result["sessions"] == []
     assert result["pagination"]["has_more"] is False
     assert not store.db_path.exists()
+
+
+def test_model_favorites_rank_committed_turns_and_merge_pins(config_dir: Path) -> None:
+    store = SessionStore()
+    path = config_dir / "models.yaml"
+    ids = set("abcdefgh")
+    assert store.model_favorites(path, ids).frequent == ()
+    assert not store.db_path.exists()
+    for number, sequence in enumerate(("abcdefg", "bcaaxxx")):
+        for entry in sequence:
+            store.commit_turn(
+                session_id="s-" + str(number) * 16, cwd=f"/tmp/ws{number}",
+                model_id=entry, thinking=None, user_text="q", reply="r",
+                files=[], delta_messages=_pair("q", "r"),
+            )
+    # x is no longer configured. c and b tie, so more recently used c wins.
+    assert store.model_favorites(path, ids).frequent == tuple("acbgfe")
+    store.set_model_pin(path, ids, "d", pinned=True)
+    SessionStore().set_model_pin(path, ids, "h", pinned=True)
+    store.set_model_pin(path, ids, "c", pinned=True)
+    favorites = store.model_favorites(path, ids)
+    assert favorites.pinned == tuple("dhc")
+    assert favorites.frequent == tuple("dhcabg")
+    assert store.model_favorites(path, ids - {"d"}).frequent == tuple("hcabgf")
+    assert store.model_favorites(path.with_name("other.yaml"), ids).pinned == ()
+    store.delete_session("s-" + "1" * 16)
+    assert store.model_favorites(path, ids).frequent == tuple("dhcgfe")

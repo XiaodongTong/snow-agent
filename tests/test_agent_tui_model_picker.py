@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 from textual.widgets import Input, OptionList, Static, TextArea
 
@@ -15,6 +16,7 @@ from _agent_tui_harness import (
     assert_inline_card,
     banner_count,
     focus_and_enter,
+    isolated_models_path,
     make_grouped_app,
     make_grouped_entries,
     open_model_picker,
@@ -27,9 +29,31 @@ from _agent_tui_harness import (
 )
 from snow_agent.core.agent_loop import TurnFinished
 from snow_agent.core.agent_models import ModelEntry, ThinkingChoice
+from snow_agent.core.agent_session_store import SessionStore
 from snow_agent.core.agent_tools import WorkspaceTools
 from snow_agent.core.errors import SnowError
+from snow_agent.core.model_messages import NeutralMessage, TextPart
 from snow_agent.entrypoints import tui
+
+pytestmark = pytest.mark.usefixtures("snow_config")
+
+
+def _use_models(*models: str) -> None:
+    store = SessionStore()
+    for model in models:
+        store.commit_turn(
+            session_id="s-" + "1" * 16,
+            cwd="/test",
+            model_id=model,
+            thinking=None,
+            user_text="question",
+            reply="reply",
+            files=[],
+            delta_messages=[
+                NeutralMessage("user", (TextPart(text="question"),)),
+                NeutralMessage("assistant", (TextPart(text="reply"),)),
+            ],
+        )
 
 
 def test_menu_enter_executes_with_argument(tmp_path: Path) -> None:
@@ -65,6 +89,7 @@ def test_menu_enter_executes_with_argument(tmp_path: Path) -> None:
 
 def test_model_picker_search_and_current_marking(tmp_path: Path) -> None:
     first, second = make_grouped_entries(tmp_path)
+    _use_models(first.id, second.id, first.id)
     first = replace(first, context_window=128_000)
     second = replace(second, context_window=200_000)
     app = make_grouped_app(
@@ -81,9 +106,9 @@ def test_model_picker_search_and_current_marking(tmp_path: Path) -> None:
             search = app.screen.query_one("#picker-search", Input)
             assert search.has_focus  # typing filters immediately
             prompts = [str(option.prompt) for option in picker.options]
-            assert [str(row.prompt).strip() for row in picker.options if row.disabled] == [
-                "openai", "Zhipu GLM",
-            ]
+            tabs = app.screen.query_one("#model-tabs", Static)
+            assert "[Frequent]   openai   Zhipu GLM" in str(tabs.content)
+            assert all(not row.disabled for row in picker.options)
             active, other = (row for row in prompts if "ctx" in row)
             assert active.startswith("❯ gpt-6-luna") and "Current" in active
             assert other.startswith("  glm-4.7") and "Thinking" in other
@@ -96,7 +121,7 @@ def test_model_picker_search_and_current_marking(tmp_path: Path) -> None:
             highlighted = picker.get_option_at_index(picker.highlighted)
             assert highlighted.id == first.id  # the current model is preselected
 
-            # up/down from search box moves highlight across groups, skipping disabled headers
+            # Up/down navigates frequent models while the filter keeps focus.
             await pilot.press("down")
             await pilot.pause()
             assert search.has_focus  # focus stays in the search input
@@ -143,8 +168,8 @@ def test_model_picker_keyboard_nav_and_thinking_direct_select_keeps_history(
             picker = await open_model_picker(pilot, app)
             search = app.screen.query_one("#picker-search", Input)
             assert search.has_focus
-            # down skips the disabled "Zhipu GLM" header onto zhipu/glm-4.7
-            await pilot.press("down")
+            # Backwards from Frequent wraps to the last provider.
+            await pilot.press("shift+tab")
             await pilot.pause()
             assert search.has_focus
             assert picker.get_option_at_index(picker.highlighted).id == second.id
@@ -183,6 +208,7 @@ def test_thinking_cancel_returns_to_picker_and_applies_nothing(tmp_path: Path) -
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
             picker = await open_model_picker(pilot, app)
+            await pilot.press("tab", "tab")
             picker.highlighted = next(
                 index
                 for index, option in enumerate(picker.options)
@@ -220,6 +246,7 @@ def test_model_picker_confirms_thinking_and_switch(tmp_path: Path) -> None:
             await pilot.pause()
             startup = transcript_lines(app)
             picker = await open_model_picker(pilot, app)
+            await pilot.press("tab", "tab")
             picker.highlighted = next(
                 index
                 for index, option in enumerate(picker.options)
@@ -232,7 +259,7 @@ def test_model_picker_confirms_thinking_and_switch(tmp_path: Path) -> None:
             thinking = app.screen.query_one("#thinking-picker-options", OptionList)
             prompts = [str(option.prompt).strip() for option in thinking.options]
             assert prompts == ["❯ low", "high"]  # only real intensities, no "provider default"
-            assert_inline_card(app)
+            assert app.screen.query_one("#thinking-picker").region.size == app.size
             assert str(app.screen.query_one(".card-count", Static).content).startswith("1/")
             thinking.highlighted = [prompt.strip() for prompt in prompts].index("high")
             await focus_and_enter(pilot, thinking)
@@ -300,6 +327,7 @@ def test_flat_model_switches_without_thinking_page(tmp_path: Path) -> None:
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
             picker = await open_model_picker(pilot, app)
+            await pilot.press("tab", "tab")
             picker.highlighted = next(
                 index
                 for index, option in enumerate(picker.options)
@@ -349,8 +377,8 @@ def test_modals_fit_narrow_terminal_without_clipping(tmp_path: Path) -> None:
         async with app.run_test(size=(56, 18)) as pilot:
             await pilot.pause()
             picker = await open_model_picker(pilot, app)
-            assert_inline_card(app)
-            assert picker.region.height >= 3
+            assert app.screen.query_one("#model-picker").region.size == app.size
+            assert picker.region.height > app.size.height // 2
             await pilot.press("escape")
             await pilot.pause()
             await pilot.press("question_mark")
@@ -508,8 +536,11 @@ def test_model_picker_hides_provider_prefix_and_keeps_distinct_model_suffix(
             assert prompts[0].startswith("❯ MiniMax-M3.1-Flash")
             assert "minimax-cn-coding-plan/" not in prompts[0]
             assert "MiniMax-M3.1-Flash ·" not in prompts[0]
-            assert prompts[1].startswith("  claude-3.7 · anthropic/claude-3.7")
-            assert "openrouter/" not in prompts[1]
+            await pilot.press("shift+tab")
+            alias = str(picker.options[0].prompt)
+            assert alias.startswith("❯ claude-3.7 · anthropic/claude-3.7")
+            assert "openrouter/" not in alias
+            await pilot.press("tab")
 
             # Filtering still matches by provider id and full entry id.
             search = app.screen.query_one("#picker-search", Input)
@@ -646,5 +677,104 @@ def test_live_page_banner_updates_in_place_and_never_duplicates_after_scroll_off
             # History still carries the updated banner for any later ctrl+o redraw.
             redrawn = app._turn_tail._banner.commit(app._turn_tail._width())
             assert "gpt-6-luna" in redrawn and "glm-4.7" not in redrawn
+
+    asyncio.run(scenario())
+
+
+def test_frequent_pins_persist_and_unpin_restores_usage_order(tmp_path: Path) -> None:
+    first, second = make_grouped_entries(tmp_path)
+    _use_models(first.id, second.id, first.id)
+    app = make_grouped_app(tmp_path, {first.id: FakeTuiSession(first, [])}, first, second)
+    before = (tmp_path / "models.yaml").read_bytes()
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            picker = await open_model_picker(pilot, app)
+            hint = app.screen.query_one("#model-hint", Static)
+            await pilot.press("down", "right")
+            assert "pin" not in str(hint.content)
+            assert all("★" not in str(row.prompt) for row in picker.options)
+            await pilot.press("shift+tab")
+            assert "→ pin" in str(hint.content)
+            await pilot.press("right")
+            assert "← unpin" in str(hint.content)
+            assert str(picker.options[0].prompt).startswith("❯ ★ glm-4.7")
+            await pilot.press("left")
+            assert "→ pin" in str(hint.content)
+            assert "★" not in str(picker.options[0].prompt)
+            await pilot.press("right", "ctrl+c")
+            picker = await open_model_picker(pilot, app)
+            assert [row.id for row in picker.options] == [second.id, first.id]
+            assert "★" in str(picker.options[0].prompt)
+            await pilot.press("up")
+            hint = app.screen.query_one("#model-hint", Static)
+            assert "← unpin" in str(hint.content)
+            await pilot.press("left")
+            assert [row.id for row in picker.options] == [first.id, second.id]
+            assert picker.highlighted == 1
+            assert "pin" not in str(hint.content)
+            assert "★" not in str(picker.options[1].prompt)
+            assert app.current_entry.id == first.id
+            assert (tmp_path / "models.yaml").read_bytes() == before
+
+    asyncio.run(scenario())
+
+
+def test_many_tabs_long_provider_list_and_pin_capacity(tmp_path: Path) -> None:
+    base, _ = make_grouped_entries(tmp_path)
+    entries = [
+        replace(base, provider=f"p{i}", provider_name="Gateway", id=f"p{i}/same")
+        for i in range(12)
+    ]
+    entries.extend(
+        replace(base, provider="hub", id=f"hub/model-{i}", model=f"model-{i}")
+        for i in range(120)
+    )
+    app = tui.AgentTuiApp(
+        entries=tuple(entries), entry=entries[0], tools=WorkspaceTools(tmp_path),
+        workspace=tmp_path, config_path=isolated_models_path(tmp_path, *entries),
+        session_factory=lambda *args, **kwargs: FakeTuiSession(entries[0], []),
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(44, 16)) as pilot:
+            picker = await open_model_picker(pilot, app)
+            tabs = app.screen.query_one("#model-tabs", Static)
+            assert "[Frequent]" in str(tabs.content) and "…" in str(tabs.content)
+            await pilot.press("tab", "tab")
+            assert "[Gateway (p1)]" in str(tabs.content)
+            assert [row.id for row in picker.options] == ["p1/same"]
+            await pilot.press("shift+tab", "shift+tab", "shift+tab")
+            assert "[hub]" in str(tabs.content)
+            assert picker.option_count == 120
+            await pilot.press("pagedown", "pagedown", "up", "up")
+            assert picker.highlighted > 1
+            position = picker.scroll_y, picker.highlighted
+            await pilot.press("right")
+            assert (picker.scroll_y, picker.highlighted) == position
+            await pilot.press("left")
+            search = app.screen.query_one("#picker-search", Input)
+            search.value = "model-11"
+            await pilot.pause()
+            assert search.has_focus
+            assert picker.option_count == 11
+            await pilot.press("tab")
+            assert "[Search all]" in str(tabs.content)
+            assert picker.option_count == 11
+            await pilot.press("shift+tab")
+            for _ in range(6):
+                await pilot.press("right", "down")
+            await pilot.press("right")
+            hint = app.screen.query_one("#model-hint", Static)
+            assert "Unpin one" in str(hint.content)
+            assert "★" not in str(picker.options[6].prompt)
+            pinned = [row.id for row in picker.options[:6]]
+            search.value = ""
+            await pilot.pause()
+            await pilot.press("tab")
+            assert [row.id for row in picker.options] == pinned
+            assert all("★" in str(row.prompt) for row in picker.options)
+            await pilot.press("left")
+            assert [row.id for row in picker.options] == pinned[1:]
 
     asyncio.run(scenario())

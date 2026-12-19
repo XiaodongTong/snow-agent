@@ -27,6 +27,7 @@ validators are re-exported here for the modules that use them.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -373,11 +374,18 @@ def describe_models(config: ModelsConfig) -> list[dict[str, Any]]:
 
 
 def group_by_provider(entries: Sequence[ModelEntry]) -> list[tuple[str, tuple[ModelEntry, ...]]]:
-    """Group entries under their provider label, keeping first-seen order."""
+    """Keep first-seen provider order, disambiguating shared display names."""
     groups: dict[str, list[ModelEntry]] = {}
     for entry in entries:
-        groups.setdefault(entry.display_provider, []).append(entry)
-    return [(label, tuple(group)) for label, group in groups.items()]
+        groups.setdefault(entry.provider, []).append(entry)
+    counts = Counter(group[0].display_provider for group in groups.values())
+    result = []
+    for provider, group in groups.items():
+        label = group[0].display_provider
+        if counts[label] > 1 or label == "Frequent":
+            label = f"{label} ({provider})"
+        result.append((label, tuple(group)))
+    return result
 
 
 def save_provider(

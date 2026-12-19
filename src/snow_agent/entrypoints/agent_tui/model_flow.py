@@ -8,9 +8,11 @@ here and the pickers live in ``pickers.py``.
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Callable
 from typing import Any
 
+from ...core.agent_session_store import ModelFavorites, SessionStore
 from ...core.errors import SnowError
 from .pickers import _THINKING_CANCEL, ModelPickerScreen, ThinkingPickerScreen, thinking_preselect
 
@@ -43,12 +45,29 @@ class ModelFlow:
                 return
             self._push_thinking_flow(entry)
             return
+        store = SessionStore()
+        available = {entry.id for entry in self._app._entries}
+        path = self._app._config_path
+        try:
+            favorites = store.model_favorites(path, available)
+        except (OSError, sqlite3.Error, SnowError, ValueError):
+            favorites = ModelFavorites()
+            self._app._writer.post_line("Could not load frequent models.", "note")
+
+        def set_pin(model_id: str, pinned: bool) -> tuple[str, ...]:
+            try:
+                return store.set_model_pin(path, available, model_id, pinned=pinned)
+            except (OSError, sqlite3.Error, ValueError) as err:
+                raise SnowError("model_pin_failed", "Could not save model pins.") from err
+
         self._app.push_screen(
             ModelPickerScreen(
                 self._model_groups(),
                 self._app.current_entry.id,
                 self._app.current_thinking,
                 self._app.cancel_exit_window,
+                favorites=favorites,
+                set_pin=set_pin,
             ),
             self._model_flow_result,
         )

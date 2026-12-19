@@ -17,6 +17,8 @@ import json
 import os
 import sqlite3
 import threading
+from collections.abc import Collection
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -53,6 +55,7 @@ from .util import process_start_time
 
 DB_FILENAME = "agent_sessions.sqlite3"
 LOCK_DIRNAME = "session_locks"
+FREQUENT_MODEL_LIMIT = 6
 
 #: Cursor document version for keyset pagination.
 _CURSOR_VERSION = 1
@@ -316,6 +319,28 @@ def is_session_locked(session_id: str, *, base_dir: Path | str | None = None) ->
 # ---- store ------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class ModelFavorites:
+    pinned: tuple[str, ...] = ()
+    ranked: tuple[str, ...] = ()
+
+    @property
+    def frequent(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(self.pinned + self.ranked))[:FREQUENT_MODEL_LIMIT]
+
+
+def _model_pins(
+    conn: sqlite3.Connection, key: str, available: Collection[str]
+) -> tuple[str, ...]:
+    row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    if row is None:
+        return ()
+    pins = json.loads(row["value"])
+    if not isinstance(pins, list) or not all(isinstance(item, str) for item in pins):
+        raise ValueError("Invalid model pins")
+    return tuple(dict.fromkeys(item for item in pins if item in available))[:FREQUENT_MODEL_LIMIT]
+
+
 def _encode_cursor(updated_at: str, seq: int, cwd: str | None) -> str:
     doc = {"v": _CURSOR_VERSION, "updated_at": updated_at, "seq": seq, "cwd": cwd}
     raw = json.dumps(doc, separators=(",", ":")).encode("utf-8")
@@ -426,6 +451,35 @@ class SessionStore:
         return conn
 
     # ---- write paths -------------------------------------------------------------
+
+    def set_model_pin(
+        self, config_path: Path, available: Collection[str], model_id: str, *, pinned: bool
+    ) -> tuple[str, ...]:
+        """Merge a single pin change with other chats' changes under the write lock."""
+        if model_id not in available:
+            raise ValueError("Unknown model")
+        key = f"model_pins:{config_path.resolve()}"
+        self._ensure_schema()
+        with closing(self.connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            ensure_supported_version(conn, self.db_path)
+            pins = _model_pins(conn, key, available)
+            if pinned == (model_id in pins):
+                return pins
+            if pinned:
+                if len(pins) >= FREQUENT_MODEL_LIMIT:
+                    raise SnowError(
+                        "model_pins_full", f"Unpin one of the {FREQUENT_MODEL_LIMIT} models first."
+                    )
+                pins += (model_id,)
+            else:
+                pins = tuple(item for item in pins if item != model_id)
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES(?, ?)"
+                " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, json.dumps(pins)),
+            )
+            return pins
 
     def save_pending_request(
         self, session_id: str, cwd: str, model_id: str, thinking: Any,
@@ -822,6 +876,24 @@ class SessionStore:
         return {"deleted": True, "session_id": session_id}
 
     # ---- read paths ---------------------------------------------------------------
+
+    def model_favorites(self, config_path: Path, available: Collection[str]) -> ModelFavorites:
+        """Count committed turns across workspaces, breaking ties by last use."""
+        conn = self._open_read()
+        if conn is None:
+            return ModelFavorites()
+        with closing(conn):
+            pins = _model_pins(conn, f"model_pins:{config_path.resolve()}", available)
+            ranked = []
+            for row in conn.execute(
+                "SELECT model_id FROM session_turns GROUP BY model_id"
+                " ORDER BY COUNT(*) DESC, MAX(turn_id) DESC"
+            ):
+                if row["model_id"] in available:
+                    ranked.append(row["model_id"])
+                    if len(ranked) == FREQUENT_MODEL_LIMIT:
+                        break
+            return ModelFavorites(pins, tuple(ranked))
 
     def has_pending_request(self, session_id: str) -> bool:
         """Check for a paused model request without loading the conversation."""
