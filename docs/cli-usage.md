@@ -653,7 +653,7 @@ system_prompt: Report findings with paths and line numbers.
 tag: blue
 ```
 
-- `description` 随角色 ID 出现在父模型的工具说明中，`system_prompt` 作为子会话的系统指令，`tag` 为可选字符串元数据。无效角色在调用时返回包含配置路径的工具错误，其他角色照常使用。
+- `description` 随角色 ID 出现在父模型的工具说明中，`system_prompt` 作为子会话的系统指令，`tag` 为可选字符串元数据，省略时为空字符串，显式给出空串、纯空白或非字符串仍判无效。无效角色在调用时返回包含配置路径的工具错误，其他角色照常使用。
 - `model` 可写 `default` 或 `models.yaml` 中的 `供应商/模型`。两个 `default` 分别继承直接父会话启动时的模型和实际思考档位，包含父会话未设显式档位的情况。也可把 `thinking` 设为目标模型支持的档位，例如 `high`、`"on"` 或 `"4096"`。档位不兼容时工具会列出目标模型支持的值。
 - `tools` 同时限制子模型能看到和能执行的工具。仅主 Agent 根会话拥有 `Subagent` 工具；所有子会话均不可见且不可执行 `Subagent`（不能再派生子会话），每棵树同时运行的同步和后台子 Agent 合计最多 4 个。`explore` 默认清单为 `[Glob, Grep, Read, WebFetch, WebSearch, Bash]`（禁止 `Edit` 和 `Write`，保留 `Bash` 的常规执行权限；超范围工具只取有效项）；`general` 的 `"*"` 展开为全部工作工具 `[Glob, Grep, Read, WebFetch, WebSearch, Bash, Write, Edit]`；自定义角色按各自 `tools` 配置（`"*"` 或显式子集）确定工作范围并同样受子会话委派限制。角色文件的 `tools` 列出 `Subagent`、`Skill`、`SkillCreate`、`Snow` 时角色照常加载且这四个名字不授予工具，未知工具名仍报 `subagent_role_invalid`（`HistorySearch`、`HistoryRead` 只属于根会话，对角色文件同样是未知工具名）。达到并发限制的调用会直接返回工具错误。父会话处于 Plan 模式时，可用的只有 `explore` 与 `tools` 全部落在只读清单 `[Glob, Grep, Read, WebFetch, WebSearch]` 内的自定义角色，且子会话一律不含 `Bash` 与写工具（见「agent chat」的 Plan 模式）。
 - 子会话继承主会话的 skill 范围并统一屏蔽内置 `snow`（包括摘要清单、`/{skill-name}` 解析和普通 `Read` 及其符号链接目标），独立的项目级或全局同名 `snow` 照常可用。
