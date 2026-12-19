@@ -59,7 +59,7 @@
 
 ## 安装
 
-已发布至 [PyPI](https://pypi.org/project/snow-agent/1.3.4/)，要求 Python >= 3.10；运行时依赖 `openai` 与 `anthropic`（官方协议客户端与模型清单，共用 `httpx2` 传输栈）、`textual`（内置 Agent TUI）、`truststore`（`snow upgrade` 的版本检查信任操作系统证书库）与 `PyYAML`（`models.yaml` 与映射数据解析），分层帮助与能力发现仍离线可用。
+已发布至 [PyPI](https://pypi.org/project/snow-agent/1.3.5/)，要求 Python >= 3.10；运行时依赖 `openai` 与 `anthropic`（官方协议客户端与模型清单，共用 `httpx2` 传输栈）、`textual`（内置 Agent TUI）、`truststore`（`snow upgrade` 的版本检查信任操作系统证书库）与 `PyYAML`（`models.yaml` 与映射数据解析），分层帮助与能力发现仍离线可用。
 
 
 ```bash
