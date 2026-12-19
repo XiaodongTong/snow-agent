@@ -34,6 +34,16 @@ CODE_SYNTAX_THEME = "one-dark"
 DEFAULT_BORDER_STYLE = Style(color=SNOW_COLORS["border"])
 
 
+def page_width(width: int) -> int:
+    """Columns a row of the live page may fill: the terminal's last column stays free.
+
+    The live renderer crops a row that reaches the last column, so a block is
+    rendered to this width once. The page shows its rows as they are, and the
+    scrollback and the saved transcript keep the same rows.
+    """
+    return max(1, width - 1)
+
+
 def wrap_styled_cells(text: Text, width: int) -> list[Text]:
     """Fold styled ``Text`` into rows of at most ``width`` cells, keeping spans.
 

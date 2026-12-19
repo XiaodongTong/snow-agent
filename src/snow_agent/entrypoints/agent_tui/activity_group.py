@@ -32,7 +32,7 @@ from rich.console import Console
 from rich.style import Style
 from rich.text import Text
 
-from .markdown_render import wrap_styled_cells
+from .markdown_render import page_width, wrap_styled_cells
 from .thinking_reel import (
     clip_cells as _reel_clip_cells,
     style_thinking_header,
@@ -525,11 +525,13 @@ class ActivityGroup:
             if for_page and not self.settled and self._in_flight_count()
             else None
         )
-        header = self._render_header(width, frame=frame, for_page=for_page)
+        # Rows never reach the last column on the page, and the scrollback
+        # keeps the rows the page showed.
+        row_width = page_width(width)
+        header = self._render_header(row_width, frame=frame, for_page=for_page)
         if self.expanded:
-            body_width = max(1, width - 1) if for_page else width
-            return [header, *self._render_expanded_body(body_width, frame)]
-        return [header, *self._render_tool_window(width, frame)]
+            return [header, *self._render_expanded_body(row_width, frame)]
+        return [header, *self._render_tool_window(row_width, frame)]
 
     def _render_header(
         self,
@@ -538,7 +540,7 @@ class ActivityGroup:
         frame: str | None,
         for_page: bool,
     ) -> Text:
-        limit = max(1, width - 1) if for_page else max(1, width)
+        limit = max(1, width)
         tools = self._tools()
         steps_label = plural(len(tools), "step")
         dur_text = format_duration(self._elapsed_ms())

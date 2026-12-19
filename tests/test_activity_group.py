@@ -14,6 +14,7 @@ from _agent_tui_harness import (
     transcript_lines,
     wait_until,
 )
+from rich.cells import cell_len
 from textual.widgets import TextArea
 
 from snow_agent.core.agent_loop import (
@@ -131,7 +132,10 @@ def test_settle_preserves_wrapped_read_and_bash_rows() -> None:
     before = group.lines(44)
     assert len(before) > 5
     assert "检查远程调用流程" in before[0]
-    assert before[1] == "  │ … 3 earlier (1 search · 1 read · 1 bash)"
+    # The summary stops before the reserved last cell; the scrollback keeps
+    # the same row instead of a wider one the live renderer would crop.
+    assert before[1] == "  │ … 3 earlier (1 search · 1 read · 1 bas…"
+    assert all(row.cell_len <= 43 for row in group.rich_lines(44))
     group.settle()
     assert group.lines(44) == [before[0].replace("Running", "Finished"), *before[1:]]
     assert group.commit(44).splitlines() == group.lines(44)
@@ -307,7 +311,9 @@ def test_integrated_multi_step_turn_groups_interleaved_thinking_and_tools(tmp_pa
     app = make_app(tmp_path, {first.id: session}, first, second)
 
     async def scenario() -> None:
-        async with app.run_test(size=(100, 30)) as pilot:
+        # Tall enough for both opened groups to stay on the page: the first
+        # one takes 14 rows once its thinking and tool details are expanded.
+        async with app.run_test(size=(100, 32)) as pilot:
             await pilot.pause()
             app._writer.visual_thinking = True
             app.query_one("#input", TextArea).text = "fix app.py"
@@ -355,3 +361,24 @@ def test_group_clock_counts_overlapping_tools_once() -> None:
         group.finish_tool(key, key, key, {"name": "Read", "duration_ms": 1000})
     group.settle()
     assert "1.0s" in group.lines(90)[0]
+
+
+def test_opened_group_folds_the_same_rows_into_the_scrollback() -> None:
+    """An opened group stays inside the page width; the scrollback keeps its rows.
+
+    The page reserves the last cell: thinking and tool details fold at the
+    page width, and rows that leave the page keep those breaks.
+    """
+    group = ActivityGroup()
+    trace = "定位配置文件并核对内容" * 40 + "\n" + "检查调用链路" * 40
+    group.ensure_open_thinking().reel.push(trace)
+    running = "\n◌ Glob *.py …\n"
+    group.start_tool("g1", running, running + "  ╰─ running…\n", {"name": "Glob"})
+    done = "\n✓ Glob *.py · 1 file\n"
+    group.finish_tool("g1", done, done, {"name": "Glob"})
+    group.settle()
+    group.set_expanded(True, 100)
+    page = group.lines(100)
+    assert len(page) > 8
+    assert max(map(cell_len, page)) <= 99
+    assert group.commit(100).splitlines() == page

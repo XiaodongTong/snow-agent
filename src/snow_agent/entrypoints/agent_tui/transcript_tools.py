@@ -65,14 +65,14 @@ class _ToolBlocks(_BlockEmitter):
                 ok=result["ok"],
                 error_code=result.get("error", {}).get("code"),
                 duration_ms=None,
-                width=self.width,
+                width=self.row_width,
                 style_for=self._style,
             )
         else:
             if self.final_only and not is_background_interrupted(notification):
                 return
             closed_rows, opened_rows = render_background_completed(
-                notification, width=self.width, style_for=self._style
+                notification, width=self.row_width, style_for=self._style
             )
         self._emit_tool_pair(
             call_id=f"bg-done-{run_id}",
@@ -134,7 +134,7 @@ class _ToolBlocks(_BlockEmitter):
                 self._emitted and not self._at_blank and self._last_kind != "tool"
             )
             closed_rows, opened_rows = render_tool_running(
-                entry, width=self.width, style_for=self._style
+                entry, width=self.row_width, style_for=self._style
             )
             closed = self._compose_with_lead(closed_rows, lead_blank=lead_blank)
             opened = self._compose_with_lead(opened_rows, lead_blank=lead_blank)
@@ -225,7 +225,7 @@ class _ToolBlocks(_BlockEmitter):
             ok=event.ok,
             error_code=event.error_code,
             duration_ms=duration_ms,
-            width=self.width,
+            width=self.row_width,
             style_for=self._style,
         )
         self._emit_tool_pair(
@@ -249,7 +249,7 @@ class _ToolBlocks(_BlockEmitter):
             live = bool(entry.get("live"))
             if self.final_only and not live:
                 continue
-            rows = render_tool_cancelled(entry, width=self.width, style_for=self._style)
+            rows = render_tool_cancelled(entry, width=self.row_width, style_for=self._style)
             self._emit_tool_pair(
                 call_id=call_id,
                 kind="tool",
@@ -266,7 +266,7 @@ class _ToolBlocks(_BlockEmitter):
     def _error_block(self, code: str, message: str, next_steps: Any) -> None:
         entries = [(row, "error") for row in self._hang(f"error[{code}]: {message}", 2)]
         for step in next_steps or ():
-            rows = self._wrap(step, max(1, self.width - 8))
+            rows = self._wrap(step, max(1, self.row_width - 8))
             entries.append(("  next: " + rows[0], "error"))
             entries.extend(("    " + row, "error") for row in rows[1:])
         self._block("error", entries)
@@ -277,7 +277,7 @@ class _ToolBlocks(_BlockEmitter):
             return
         closed_rows, opened_rows = render_files_changed(
             list(files),
-            width=self.width,
+            width=self.row_width,
             style_for=self._style,
             diff_stats=self._file_diffs,
         )

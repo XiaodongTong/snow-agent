@@ -954,7 +954,8 @@ def test_narrower_terminal_folds_the_page_and_keeps_it_inside(tmp_path: Path) ->
 
     The writer wraps later text at the new width. Rows already on the page are
     longer than the terminal now: each counts by the rows it occupies, so the
-    page still fits and the oldest blocks leave in order.
+    page still fits and the oldest blocks leave first, in the folded rows the
+    page showed.
     """
     first, second = make_entries(tmp_path)
     session = FakeTuiSession(first, [])
@@ -975,7 +976,13 @@ def test_narrower_terminal_folds_the_page_and_keeps_it_inside(tmp_path: Path) ->
             await pilot.pause()
             await pilot.pause()
             tail = app.query_one("#turn-tail")
-            assert [line for line in transcript_lines(app) if line in rows] == rows[:2]
+            # The oldest blocks left the way the page showed them: the
+            # scrollback breaks each row where the live page did.
+            scrolled = transcript_lines(app)
+            for row in rows[:2]:
+                fold = scrolled.index(row[:39])
+                assert scrolled[fold : fold + 2] == [row[:39], row[39:]]
+            assert not any(row in scrolled for row in rows)
             # The renderer reserves the last cell. Its glyph must start
             # the continuation row and survive the round trip.
             blocks = page_blocks(app)

@@ -15,6 +15,7 @@ from rich.console import Console
 from rich.style import Style
 from rich.text import Text
 
+from .markdown_render import page_width
 from .thinking_reel import (
     ThinkingReel,
     render_thinking_rich_lines,
@@ -70,7 +71,7 @@ class ThinkingRow:
         if not self.reel.text.strip():
             return []
         if self.reel.expanded:
-            body = self.reel.expanded_body(max(1, width - 1))
+            body = self.reel.expanded_body(page_width(width))
             return (
                 [self.reel.header_text(), *body.split("\n")]
                 if body
@@ -113,9 +114,9 @@ class ThinkingRow:
         )
 
     def commit(self, width: int) -> str:
-        """The scrollback text for this segment, collapsed or opened as shown."""
+        """The scrollback text for this segment: the rows the page showed."""
         lines = thinking_commit_lines(
-            self.reel.text, width, expanded=self.reel.expanded
+            self.reel.text, page_width(width), expanded=self.reel.expanded
         )
         if not lines:
             return ""

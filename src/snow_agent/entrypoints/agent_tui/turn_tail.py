@@ -23,14 +23,16 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+from io import StringIO
 from typing import Any
 
+from rich.console import Console
 from rich.text import Text
 from textual.widget import Widget
 from textual.widgets import Static
 
 from .activity_group import ActivityGroup
-from .markdown_render import wrap_styled_cells
+from .markdown_render import page_width, wrap_styled_cells
 from .thinking_row import ThinkingRow
 
 _TICK_SECONDS = 0.04
@@ -58,6 +60,19 @@ def _rich_rows(chunk: str) -> list[Text]:
     return [Text.from_ansi(row) if row else Text("") for row in raw_rows]
 
 
+def _rows_text(rows: list[Text], width: int) -> str:
+    """Styled rows as the scrollback keeps them, each closed by a newline."""
+    if not any(row.spans or row.style for row in rows):
+        return "".join(row.plain + "\n" for row in rows)
+    console = Console(
+        file=StringIO(), width=max(1, width), height=1, force_terminal=True,
+        color_system="truecolor",
+    )
+    for row in rows:
+        console.print(row, end="\n", overflow="ignore", crop=False)
+    return console.file.getvalue()
+
+
 class _Text:
     """A transcript chunk, or a tool row in its two shapes, as styled rows."""
 
@@ -73,6 +88,8 @@ class _Text:
         self._omitted = False
         self._full_shapes: tuple[str, str] = ("", "")
         self._full_opened_rows: list[Text] = []
+        #: Width at which the page last showed a folded row of this block.
+        self._folded_at: int | None = None
         self.update(closed, opened)
 
     def update(self, closed: str, opened: str | None = None) -> None:
@@ -96,21 +113,36 @@ class _Text:
         return self._full_shapes[0] != self._full_shapes[1]
 
     def rich_lines(self, width: int) -> list[Text]:
-        """Styled rows the block takes on the page, folded when narrower."""
+        """Styled rows the block takes on the page, folded when narrower.
+
+        Rows are rendered to the page width, so only a block from a wider
+        terminal folds. The fold stays before the reserved last cell, just
+        like the live renderer: otherwise the glyph in that cell is cropped
+        from every full row.
+        """
         rows = self.waiting if self.waiting is not None else self._rich_rows[int(self.expanded)]
-        # Fold before the reserved last cell, just like the live renderer.
-        # Otherwise the glyph in that cell is cropped from every full row.
-        return [row for line in rows for row in wrap_styled_cells(line, max(1, width - 1))]
+        folded = [row for line in rows for row in wrap_styled_cells(line, page_width(width))]
+        self._folded_at = width if len(folded) > len(rows) else None
+        return folded
 
     def lines(self, width: int) -> list[str]:
         """Plain rows the block takes on the page, matching ``rich_lines`` 1-to-1."""
         return [row.plain for row in self.rich_lines(width)]
 
     def commit(self, width: int) -> str:
-        """The scrollback text, in the shape shown."""
-        del width
+        """The scrollback text, in the shape shown.
+
+        Rows the page showed as rendered are the chunk itself. A row the page
+        folded keeps that fold in the scrollback and in the saved transcript,
+        so a line never breaks in one place live and in another afterwards.
+        """
         text = self._shapes[int(self.expanded)]
-        return text if text.endswith("\n") else text + "\n"
+        text = text if text.endswith("\n") else text + "\n"
+        if width != self._folded_at:
+            return text
+        rows = self._rich_rows[int(self.expanded)]
+        folded = [row for line in rows for row in wrap_styled_cells(line, page_width(width))]
+        return text if len(folded) == len(rows) else _rows_text(folded, width)
 
     def omit_leading_lines(self, count: int) -> bool:
         """Drop ``count`` leading source lines the terminal already scrolled off.

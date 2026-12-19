@@ -25,7 +25,7 @@ from rich.style import Style
 from rich.text import Text
 
 from .brand import render_banner_rows
-from .markdown_render import SnowMarkdown
+from .markdown_render import SnowMarkdown, page_width
 from .palette import MARKDOWN_THEME, TranscriptPalette
 from .presentation import STEERING_PREFIX, heading
 from .tool_render import TOOL_DETAIL_DISPLAY_BYTES as TOOL_DETAIL_DISPLAY_BYTES
@@ -88,6 +88,16 @@ class _BlockEmitter:
         self._at_blank = True  # transcript start counts as "after a blank"
         self._layout: Console | None = None
 
+    @property
+    def row_width(self) -> int:
+        """Columns a rendered row may fill.
+
+        While the live page holds the rows they are rendered to its width, so
+        the page never folds a full row a second time. Printed straight to the
+        terminal, a row may fill ``width``.
+        """
+        return page_width(self.width) if self.visual_thinking else max(1, self.width)
+
     def banner(
         self,
         title: str,
@@ -109,7 +119,7 @@ class _BlockEmitter:
         rows = render_banner_rows(
             title,
             model,
-            width=max(1, self.width - int(self.visual_thinking)),
+            width=self.row_width,
             workspace=workspace,
             branch=branch,
             styled=self._palette is not None,
@@ -119,7 +129,7 @@ class _BlockEmitter:
     def divider(self, text: str) -> None:
         """One ``── text ───…`` rule line; overlong text wraps like a note."""
         base = f"── {text} "
-        pad = self.width - cell_len(base)
+        pad = self.row_width - cell_len(base)
         if pad < 0:
             self._block("divider", [(row, "divider") for row in self._hang(text, 2)])
             return
@@ -133,7 +143,7 @@ class _BlockEmitter:
 
     def post_result(self, title: str, rows: list[Text]) -> None:
         """Append a styled command result with width-aware, background-free rows."""
-        width = max(1, self.width)
+        width = self.row_width
         indent = min(2, width - 1)
         layout = self._layout_console()
         entries = [(line, "") for line in heading(title).wrap(layout, width)]
@@ -318,7 +328,7 @@ class _BlockEmitter:
         # the console wraps at the ambient terminal size instead of ``width``.
         return Console(
             file=StringIO(),
-            width=max(1, self.width),
+            width=self.row_width,
             height=1,
             force_terminal=styled,
             color_system="truecolor" if styled else None,
@@ -329,7 +339,7 @@ class _BlockEmitter:
         """Reusable plain console for wrap-only measurements."""
         if self._layout is None:
             self._layout = Console(file=StringIO(), width=80)
-        self._layout.width = max(1, self.width)
+        self._layout.width = self.row_width
         return self._layout
 
     def _wrap(self, text: str, avail: int) -> list[str]:
@@ -341,7 +351,7 @@ class _BlockEmitter:
         self, text: str, indent: int, first: str = "", *, wrap_indent: int | None = None
     ) -> list[str]:
         """Wrap ``text`` with ``indent``-space hanging indent and first prefix."""
-        avail = max(1, self.width - (indent if wrap_indent is None else wrap_indent))
+        avail = max(1, self.row_width - (indent if wrap_indent is None else wrap_indent))
         rows: list[str] = []
         for i, source in enumerate(text.splitlines() or [""]):
             for j, row in enumerate(self._wrap(source, avail)):

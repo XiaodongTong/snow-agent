@@ -445,7 +445,7 @@ def run_bg_command(app: Any, argument: str) -> None:
         )
         writer.post_result(
             title,
-            format_bg_list(commands, width=max(40, writer.width - 2)),
+            format_bg_list(commands, width=max(40, writer.row_width - 2)),
         )
         return
 
