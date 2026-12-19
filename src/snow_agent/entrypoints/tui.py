@@ -99,14 +99,17 @@ def launch(
         return 1
 
     try:
+        from ..core.shell_init import handoff_exit_cwd
         from .agent_tui.chat_app import AgentTuiApp
 
+        started_cwd = runtime.cwd
         app = AgentTuiApp(runtime=runtime)
         # Inline mode: the transcript prints into the terminal's normal buffer
         # (native scrollback) and only a small live region belongs to the app.
         # Mouse tracking stays off so the wheel scrolls the terminal itself
         # and drags keep selecting text.
         app.run(inline=True, mouse=False)
+        handoff_exit_cwd(started_cwd, runtime.cwd)
         code = getattr(app, "return_code", 0)
         return code if isinstance(code, int) else 0
     finally:

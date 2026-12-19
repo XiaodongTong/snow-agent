@@ -2648,7 +2648,13 @@ def test_inline_project_switch_binds_write_and_history_to_target(tmp_path: Path)
     subprocess.run(["git", "init", "-q", str(target)], check=True)
     endpoints = ScriptedTurnEndpoints()
     config = tmp_path / "config"
-    env = {**_chat_env(config, endpoints), "HOME": str(tmp_path)}
+    report = tmp_path / "exit-cwd"
+    report.touch()
+    env = {
+        **_chat_env(config, endpoints),
+        "HOME": str(tmp_path),
+        "SNOW_AGENT_EXIT_CWD_FILE": str(report),
+    }
     cli = PtyCli(["agent", "chat"], env=env, cwd=workspace)
     try:
         vt = _ModeledInlineTerminal(100, 40, lambda _: None)
@@ -2675,6 +2681,7 @@ def test_inline_project_switch_binds_write_and_history_to_target(tmp_path: Path)
         _submit(cli, "/exit")
         assert cli.wait_exit() == 0
         _assert_clean_exit_tail(cli.raw_output())
+        assert report.read_text().strip() == str(target.resolve())
         assert (target / "answer.md").is_file()
         assert not (workspace / "answer.md").exists()
         store = SessionStore(base_dir=config)

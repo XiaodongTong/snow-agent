@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -11,6 +14,7 @@ import pytest
 from snow_agent import __version__
 from snow_agent.cli.app import run_cli
 from snow_agent.core.help import capability_json, render_text
+from snow_agent.core.shell_init import EXIT_CWD_FILE_ENV, handoff_exit_cwd
 from snow_agent.entrypoints import cli as entrypoints_cli
 from snow_agent.entrypoints.cli import main
 
@@ -248,6 +252,103 @@ def test_version_is_declared_in_root_capability_and_help() -> None:
     payload = capability_json(())
     assert any(opt["flag"] == "--version" for opt in payload["options"])
     assert "--version" in render_text(())
+
+
+# ---- shell-init ---------------------------------------------------------------
+
+
+def test_shell_init_prints_the_wrapper_and_lists_itself(capsys) -> None:
+    code, out, _ = cli(capsys, "shell-init")
+    assert code == 0
+    assert f"{EXIT_CWD_FILE_ENV}=" in out
+    assert "snow() {" in out and "snow-agent() {" in out
+    code, payload = json_out(capsys, "shell-init", "--json")
+    assert code == 0
+    assert payload == {"schema_version": 1, "ok": True, "script": out}
+    code, out, _ = cli(capsys, "--help")
+    assert any(line.startswith("  shell-init") for line in out.splitlines())
+
+
+def test_handoff_exit_cwd_reports_only_a_moved_chat(tmp_path, monkeypatch) -> None:
+    started, final = tmp_path / "started", tmp_path / "final dir"
+    report = tmp_path / "report"
+    report.touch()
+    monkeypatch.delenv(EXIT_CWD_FILE_ENV, raising=False)
+    handoff_exit_cwd(started, final)
+    assert report.read_text() == ""
+
+    monkeypatch.setenv(EXIT_CWD_FILE_ENV, str(report))
+    handoff_exit_cwd(started, started)
+    assert report.read_text() == ""
+
+    handoff_exit_cwd(started, final)
+    assert report.read_text() == f"{final}\n"
+
+    monkeypatch.setenv(EXIT_CWD_FILE_ENV, str(tmp_path / "absent"))
+    handoff_exit_cwd(started, final)
+    assert not (tmp_path / "absent").exists()
+
+
+@pytest.mark.parametrize("shell", ["zsh", "bash"])
+def test_shell_init_wrapper_follows_the_chat_workspace(
+    tmp_path, capsys, shell: str
+) -> None:
+    """The snippet keeps the exit status and moves only on a reported workspace."""
+    if shutil.which(shell) is None:
+        pytest.skip(f"{shell} is not installed")
+    code, script, _ = cli(capsys, "shell-init")
+    assert code == 0
+    start, target, tmp = tmp_path / "start dir", tmp_path / "target dir", tmp_path / "tmp"
+    start.mkdir()
+    target.mkdir()
+    tmp.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("snow", "snow-agent"):
+        fake = bin_dir / name
+        fake.write_text(
+            '#!/bin/sh\n'
+            'case "$1" in\n'
+            '  moved) printf "%s\\n" "$TARGET" > "$SNOW_AGENT_EXIT_CWD_FILE" ;;\n'
+            '  gone) printf "%s\\n" "$PWD/deleted" > "$SNOW_AGENT_EXIT_CWD_FILE" ;;\n'
+            'esac\n'
+            'exit 5\n',
+            encoding="utf-8",
+        )
+        fake.chmod(0o755)
+    zdotdir = tmp_path / "zdotdir"
+    zdotdir.mkdir()
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+        "TMPDIR": str(tmp),
+        "ZDOTDIR": str(zdotdir),
+        "SCRIPT": script,
+        "TARGET": str(target),
+    }
+
+    def run(name: str, argument: str) -> str:
+        scenario = (
+            'eval "$SCRIPT"\n'
+            f'{name} "$ARG"\n'
+            'code=$?\n'
+            'printf "%s|%s|%s\\n" "$code" "$PWD" "${SNOW_AGENT_EXIT_CWD_FILE-unset}"\n'
+        )
+        proc = subprocess.run(
+            [shell, "-c", scenario],
+            cwd=start,
+            env={**env, "ARG": argument},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert proc.stderr == ""
+        return proc.stdout
+
+    assert run("snow", "moved") == f"5|{target}|unset\n"
+    assert run("snow-agent", "gone") == f"5|{start}|unset\n"
+    assert run("snow-agent", "keep") == f"5|{start}|unset\n"
+    assert list(tmp.iterdir()) == []
 
 
 # ---- exit code semantics ----------------------------------------------------
