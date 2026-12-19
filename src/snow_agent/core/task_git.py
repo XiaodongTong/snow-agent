@@ -352,6 +352,21 @@ def repo_identity(repo: Path) -> tuple[str, str]:
     return str(git_dir), str(common_dir)
 
 
+def enclosing_repo_identity(path: Path) -> tuple[str, str] | None:
+    """``(git_dir, common_dir)`` of the nearest worktree at or above ``path``.
+
+    ``None`` when the path is not inside a git worktree or git cannot be
+    resolved there; callers decide their own fallback for such directories.
+    """
+    owner = _enclosing_worktree(path)
+    if owner is None:
+        return None
+    try:
+        return repo_identity(owner)
+    except SnowError:
+        return None
+
+
 def heal_common_dir(repo: dict[str, Any]) -> dict[str, Any]:
     """Correct a frozen ``common_dir`` mis-resolved against the process cwd.
 

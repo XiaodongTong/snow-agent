@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import fcntl
-import hashlib
 import json
 import os
 import time
 from pathlib import Path
 from typing import Any
 
-from . import agent_adapters, task_archive, task_delivery, task_git
+from . import agent_adapters, task_archive, task_delivery, task_git, task_locks
 from .errors import SnowError
 from .task_policy import is_free_workflow
 from .task_store import TERMINAL_STATES, TaskStore
@@ -297,29 +295,37 @@ def execute_stop(store: TaskStore, task_id: str, action: str) -> dict[str, Any]:
             }
         task = store.get_task(task_id)  # claimed meanwhile; fall through
     proj_keys, repo_keys = _task_lock_keys(store, task)
+    holder = task_locks.holder_for(store.base_dir, task_id)
     fds: list[int] = []
     try:
         for kind, keys in (("proj", proj_keys), ("repo", repo_keys)):
             for key in keys:
-                digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:20]
-                path = store.locks_dir / f"{kind}-{digest}.lock"
-                store.locks_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-                fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError:
-                    os.close(fd)
-                    # A live worker owns a lock: it will observe the request.
+                taken, contention = task_locks.acquire_lock(
+                    kind, key, holder, legacy_dir=store.locks_dir
+                )
+                if contention is not None:
+                    # Another process owns a lock and will observe the request:
+                    # this task's live worker, or a task of another config
+                    # directory that still holds the workspace.
                     store.request_stop(task_id, action)
+                    if task_locks.holder_is_foreign(contention["holder"], store.base_dir):
+                        note = (
+                            "Stop request recorded; the workspace is currently held by"
+                            f" {task_locks.holder_summary(contention['holder'])}."
+                            f" The {action} completes once that task releases the"
+                            " workspace."
+                        )
+                    else:
+                        note = (
+                            f"Stop request recorded; the task's worker finishes the {action}."
+                        )
                     return {
                         "task_id": task_id,
                         "state": store.get_task(task_id)["state"],
                         "accepted": True,
-                        "note": (
-                            f"Stop request recorded; the task's worker finishes the {action}."
-                        ),
+                        "note": note,
                     }
-                fds.append(fd)
+                fds.extend(taken)
         stop_task_agents(store, store.get_task(task_id))
         if not wait_groups_stopped(store, store.get_task(task_id)):
             store.set_blocked(
@@ -336,15 +342,7 @@ def execute_stop(store: TaskStore, task_id: str, action: str) -> dict[str, Any]:
             )
         return complete_stop(store, task_id, action)
     finally:
-        for fd in fds:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        task_locks.release_fds(fds)
 
 
 def pause_task(task_id: str, *, store: TaskStore | None = None) -> dict[str, Any]:

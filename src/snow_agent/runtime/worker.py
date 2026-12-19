@@ -35,9 +35,10 @@ from ..core import (
     task_delivery,
     task_git,
     task_ipc,
+    task_locks,
 )
 from ..core.errors import SnowError
-from ..core.task_store import TaskStore, sha256_hex
+from ..core.task_store import TaskStore, now_iso, sha256_hex
 from ..core.util import process_start_time
 from .worker_pending import (
     MAX_PENDING_COMMIT_ROUNDS,
@@ -68,11 +69,36 @@ class Worker(_PendingRounds):
     def __init__(self, store: TaskStore, task_id: str) -> None:
         self.store = store
         self.task_id = task_id
-        self.locks = _Locks(store)
+        self.locks = _Locks(store, task_id)
         self.ipc: task_ipc.TaskIpcServer | None = None
         self.proc: agent_adapters.AgentProcess | None = None
 
     # ---- lifecycle -----------------------------------------------------------
+
+    def _note_foreign_holder(self) -> None:
+        """Explain on the task who holds the workspace right now.
+
+        Contention against another configuration directory is invisible to
+        this store's queue views, so the losing worker records the contended
+        lock and the holder identity read from it. Task views probe that lock
+        live and name the holder while the task keeps retrying; the next
+        successful claim clears the record. A task the user paused, cancelled
+        or finished in the meantime is left untouched.
+        """
+        contention = self.locks.contention
+        holder = (contention or {}).get("holder")
+        if not task_locks.holder_is_foreign(holder, self.store.base_dir):
+            return
+        self.store.note_waiting(
+            self.task_id,
+            task_locks.WORKSPACE_OCCUPIED_REASON,
+            {
+                "workspace": contention["key"],
+                "lock_path": contention["path"],
+                "holder": task_locks.holder_public_view(holder),
+                "recorded_at": now_iso(),
+            },
+        )
 
     def _frozen_repos(self) -> list[dict[str, Any]]:
         """Frozen repos with ``common_dir`` healed when an older build mis-resolved it."""
@@ -101,6 +127,7 @@ class Worker(_PendingRounds):
         """Hold the frozen repository locks; False when another task owns one."""
         for repo in self._frozen_repos():
             if not self.locks.acquire("repo", repo["common_dir"]):
+                self._note_foreign_holder()
                 self.locks.release()
                 self.store.requeue_task(self.task_id, delay_s=LOCK_RETRY_DELAY_S)
                 return False
@@ -119,6 +146,7 @@ class Worker(_PendingRounds):
             # Project lock only. Free delegation does not discover git repos,
             # so a dirty or non-git directory is not a preflight failure.
             if not self.locks.acquire("proj", task["project_key"]):
+                self._note_foreign_holder()
                 self.locks.release()
                 return False
             return True
@@ -128,10 +156,12 @@ class Worker(_PendingRounds):
         else:
             repo_keys = [repo["common_dir"] for repo in self._frozen_repos()]
         if not self.locks.acquire("proj", task["project_key"]):
+            self._note_foreign_holder()
             self.locks.release()
             return False
         for key in repo_keys:
             if not self.locks.acquire("repo", key):
+                self._note_foreign_holder()
                 self.locks.release()
                 return False
         return True
@@ -794,6 +824,7 @@ class Worker(_PendingRounds):
         repos = task_delivery.catch_up(self.store, task, repos)
         for repo in repos:
             if not self.locks.acquire("repo", repo.common_dir):
+                self._note_foreign_holder()
                 self.locks.release()
                 self.store.requeue_task(self.task_id, delay_s=LOCK_RETRY_DELAY_S)
                 return None

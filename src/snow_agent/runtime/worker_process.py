@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import fcntl
-import hashlib
 import os
 import time
-from pathlib import Path
+from typing import Any
 
-from ..core import agent_adapters
+from ..core import agent_adapters, task_locks
 from ..core.task_policy import env_float
 from ..core.task_store import TaskStore
 from ..core.util import group_alive
@@ -17,47 +15,52 @@ POLL_S = env_float("SNOW_WORKER_POLL_S", 0.5)
 
 
 class _Locks:
-    """OS file locks held by the worker for the whole task duration."""
+    """OS file locks held by the worker for the whole task duration.
 
-    def __init__(self, store: TaskStore) -> None:
+    Lock files live with the workspace (see :mod:`snow_agent.core.task_locks`)
+    so two configuration directories driving one checkout contend on the same
+    file; the config-directory file of releases without workspace locks is
+    taken alongside. On contention ``contention`` records the contended lock
+    and the holder identity read from it, so the task can explain who
+    occupies the workspace.
+    """
+
+    def __init__(self, store: TaskStore, task_id: str | None = None) -> None:
         self._store = store
+        self._task_id = task_id
         self._fds: list[int] = []
         self._held: set[tuple[str, str]] = set()
-
-    @staticmethod
-    def _lock_path(directory: Path, kind: str, key: str) -> Path:
-        digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:20]
-        return directory / f"{kind}-{digest}.lock"
+        self._holder: dict[str, Any] | None = None
+        self.contention: dict[str, Any] | None = None
 
     def acquire(self, kind: str, key: str) -> bool:
         if (kind, key) in self._held:
             # flock on a second fd of the same file would conflict with our
             # own first lock even inside one process; treat it as held.
             return True
-        path = self._lock_path(self._store.locks_dir, kind, key)
-        self._store.locks_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            os.close(fd)
+        self.contention = None
+        if self._holder is None:
+            self._holder = task_locks.holder_for(self._store.base_dir, self._task_id)
+        fds, contention = task_locks.acquire_lock(
+            kind, key, self._holder, legacy_dir=self._store.locks_dir
+        )
+        if contention is not None:
+            self.contention = {
+                "kind": kind,
+                "key": key,
+                "path": str(contention["path"]),
+                "holder": contention["holder"],
+            }
             return False
-        self._fds.append(fd)
+        self._fds.extend(fds)
         self._held.add((kind, key))
         return True
 
     def release(self) -> None:
-        while self._fds:
-            fd = self._fds.pop()
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        task_locks.release_fds(self._fds)
+        self._fds = []
         self._held.clear()
+        self.contention = None
 
 
 class AdoptedAgentProcess(agent_adapters.AgentProcess):

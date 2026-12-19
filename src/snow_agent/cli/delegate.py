@@ -34,6 +34,15 @@ def _cmd_delegate_submit(parsed: ParsedInvocation) -> int:
     if result.get("title"):
         print(f"  title: {result['title']}")
     print(f"  project: {result['project']}")
+    occupied = result.get("workspace_occupied")
+    if occupied:
+        holder = occupied.get("holder") or {}
+        print(
+            "  workspace occupied: held by"
+            f" {holder.get('config_dir')} (daemon pid {holder.get('daemon_pid')},"
+            f" task {holder.get('task_id')}); this task waits until that task"
+            " finishes."
+        )
     selection = result.get("model_selection_request")
     if selection:
         parts = []
