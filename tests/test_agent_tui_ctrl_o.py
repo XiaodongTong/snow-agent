@@ -595,3 +595,386 @@ def test_replay_preserves_interleaved_parts_and_repeated_call_ids() -> None:
     assert all(rendered.count(marker) == 1 for marker in markers)
     indices = [rendered.index(marker) for marker in markers]
     assert indices == sorted(indices)
+
+
+def _read_turn(call_id: str, path: str, line: str, answer: str) -> list[Any]:
+    """A turn that thinks, reads one file and answers."""
+    return [
+        ThinkingDelta(f"look up {path}\n"),
+        ToolCallStarted(name="Read", call_id=call_id, arguments={"file_path": path}),
+        ToolCallFinished(
+            name="Read",
+            call_id=call_id,
+            ok=True,
+            result={"ok": True, "data": {"path": path, "lines": [{"line": 1, "text": line}]}},
+        ),
+        TextDelta(answer),
+        TurnFinished(answer, ()),
+    ]
+
+
+def _assert_once_in_order(text: str, *markers: str) -> None:
+    assert all(text.count(marker) == 1 for marker in markers), [
+        (marker, text.count(marker)) for marker in markers
+    ]
+    indices = [text.index(marker) for marker in markers]
+    assert indices == sorted(indices), markers
+
+
+def test_ctrl_o_reveals_the_turns_final_only_hid_once_it_is_switched_off(
+    tmp_path: Path,
+) -> None:
+    """GitHub #23: a turn that ran under ctrl+t prints its user message and
+    answer only, yet keeps its thinking and tool calls in the session history.
+    ctrl+o shows them like any other turn once ctrl+t is off; while ctrl+t
+    stays on they stay hidden, and neither switch reprints or withdraws what
+    the scrollback already holds."""
+    first, second = make_entries(tmp_path)
+    session = FakeTuiSession(
+        first,
+        [
+            _read_turn("r1", "first.txt", "A17 已寄出 SF804", "First done.\n"),
+            _read_turn("r2", "second.txt", "B23 待取件 JD615", "Second done.\n"),
+            _read_turn("r3", "third.txt", "C31 已签收", "Third done.\n"),
+        ],
+    )
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            app._writer.visual_thinking = True
+            await _submit(app, pilot, "one")
+            await pilot.press("ctrl+t")
+            await _submit(app, pilot, "two")
+            hidden = _full_buffer_plain(app)
+            _assert_once_in_order(
+                hidden, "❯ one", "✓ Read first.txt", "First done.", "❯ two", "Second done."
+            )
+            for marker in ("second.txt", "look up second", "B23", "JD615"):
+                assert marker not in hidden
+            # recorded for the session, kept off the page
+            tail = app._turn_tail
+            concealed = [
+                block for block in tail.history_blocks
+                if isinstance(block, ActivityGroup) and block.concealed
+            ]
+            assert len(concealed) == 1 and concealed[0].tool_count == 1
+            assert not any(block is concealed[0] for block in tail._blocks)
+
+            # ctrl+o while ctrl+t stays on: the hidden turn stays hidden.
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            assert "look up first.txt" in _full_buffer_plain(app)
+            assert "second.txt" not in _full_buffer_plain(app)
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            assert "second.txt" not in _full_buffer_plain(app)
+
+            # ctrl+t off changes later output only: nothing is printed or redrawn.
+            printed = app.transcript_text
+            await pilot.press("ctrl+t")
+            await pilot.pause()
+            assert app.transcript_text == printed
+            assert "final-only" not in str(app.query_one("#status-model", Static).content)
+            assert "second.txt" not in _full_buffer_plain(app)
+
+            # ctrl+o: the second turn expands exactly like the first one.
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            expanded = _full_buffer_plain(app)
+            _assert_once_in_order(
+                expanded,
+                "❯ one", "look up first.txt", "A17 已寄出 SF804", "First done.",
+                "❯ two", "look up second.txt", "✓ Read second.txt · 1 line",
+                "├─ path: second.txt", "B23 待取件 JD615", "Second done.",
+            )
+            assert expanded.count("╰─ 1 line") == 2
+
+            # ctrl+o again: it collapses into the same compact group as turn one.
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            collapsed = _full_buffer_plain(app)
+            assert collapsed.count("Finished · 1 step") == 2
+            _assert_once_in_order(
+                collapsed, "❯ one", "✓ Read first.txt", "First done.",
+                "❯ two", "✓ Read second.txt · 1 line", "Second done.",
+            )
+            assert "B23 待取件 JD615" not in collapsed
+            assert "path: second.txt" not in collapsed
+
+            # ctrl+t on again: the rows already in the scrollback stay, once.
+            printed = app.transcript_text
+            await pilot.press("ctrl+t")
+            await pilot.pause()
+            assert app.transcript_text == printed
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            revealed = _full_buffer_plain(app)
+            _assert_once_in_order(
+                revealed, "✓ Read first.txt", "✓ Read second.txt · 1 line", "B23 待取件 JD615"
+            )
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+
+            # A later turn under ctrl+t is hidden again until the next reveal.
+            await _submit(app, pilot, "three")
+            later = _full_buffer_plain(app)
+            _assert_once_in_order(later, "❯ three", "Third done.")
+            assert "third.txt" not in later
+            await pilot.press("ctrl+t")
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            _assert_once_in_order(
+                _full_buffer_plain(app), "✓ Read third.txt · 1 line", "C31 已签收", "Third done."
+            )
+
+    asyncio.run(scenario())
+
+
+def test_ctrl_t_mid_turn_keeps_what_is_visible_and_hides_the_rest_until_revealed(
+    tmp_path: Path,
+) -> None:
+    """ctrl+t inside a running turn: the open thinking row and the in-flight
+    call stay and settle where they are; the activity after the switch is
+    recorded concealed. ctrl+o shows the whole run once ctrl+t is off."""
+    first, second = make_entries(tmp_path)
+    gate = asyncio.Event()
+
+    def result(path: str, line: str) -> dict[str, Any]:
+        return {"ok": True, "data": {"path": path, "lines": [{"line": 1, "text": line}]}}
+
+    session = FakeTuiSession(
+        first,
+        [[
+            ThinkingDelta("first thought\n"),
+            ToolCallStarted("Read", "a", {"file_path": "a.txt"}),
+            ThinkingDelta("second thought\n"),
+            gate,
+            ToolCallFinished("Read", "a", True, result=result("a.txt", "shown before the switch")),
+            ThinkingDelta("hidden thought\n"),
+            ToolCallStarted("Read", "c", {"file_path": "c.txt"}),
+            ToolCallFinished("Read", "c", True, result=result("c.txt", "started after the switch")),
+            TextDelta("Done.\n"),
+            TurnFinished("Done.\n", ()),
+        ]],
+    )
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            app._writer.visual_thinking = True
+            app.query_one("#input", TextArea).text = "inspect"
+            await pilot.press("enter")
+            await wait_until(lambda: "second thought" in "\n".join(_page_blocks(app)), pilot)
+            await pilot.press("ctrl+t")
+            gate.set()
+            await wait_until(lambda: not app.turn_running, pilot)
+            await pilot.pause()
+            shown = _full_buffer_plain(app)
+            _assert_once_in_order(
+                shown, "❯ inspect", "second thought", "✓ Read a.txt · 1 line", "Done."
+            )
+            for marker in ("hidden thought", "Read c.txt", "started after the switch"):
+                assert marker not in shown
+
+            await pilot.press("ctrl+t")
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            # A tool row sits where the call started: the thought that arrived
+            # while it was running follows it.
+            _assert_once_in_order(
+                _full_buffer_plain(app),
+                "❯ inspect", "first thought", "✓ Read a.txt · 1 line",
+                "shown before the switch", "second thought", "hidden thought",
+                "✓ Read c.txt · 1 line", "started after the switch", "Done.",
+            )
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            collapsed = _full_buffer_plain(app)
+            assert collapsed.count("Finished · 1 step") == 2
+            _assert_once_in_order(
+                collapsed, "✓ Read a.txt · 1 line", "✓ Read c.txt · 1 line", "Done."
+            )
+
+    asyncio.run(scenario())
+
+
+def test_final_only_keeps_cut_short_rows_and_reveals_the_rest_without_duplicates(
+    tmp_path: Path,
+) -> None:
+    """What ctrl+t cut short still prints on its own; the calls that reported a
+    result stay out of the transcript until ctrl+t is off, and appear once."""
+    first, second = make_entries(tmp_path)
+
+    def result(path: str, line: str) -> dict[str, Any]:
+        return {"ok": True, "data": {"path": path, "lines": [{"line": 1, "text": line}]}}
+
+    session = FakeTuiSession(
+        first,
+        [[
+            ToolCallStarted("Read", "r1", {"file_path": "ok.py"}),
+            ToolCallFinished("Read", "r1", True, result=result("ok.py", "read before the timeout")),
+            ToolCallStarted("Bash", "b1", {"command": "sleep 1000"}),
+            ToolCallFinished(
+                "Bash", "b1", True,
+                result={
+                    "ok": True,
+                    "data": {"exit_code": -15, "stdout": "", "stderr": "", "timed_out": True},
+                },
+            ),
+            ToolCallStarted("Read", "r2", {"file_path": "after.py"}),
+            ToolCallFinished(
+                "Read", "r2", True, result=result("after.py", "read after the timeout")
+            ),
+            TextDelta("Could not complete cleanly.\n"),
+            TurnFinished("Could not complete cleanly.\n", ()),
+        ]],
+    )
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            app._writer.visual_thinking = True
+            await pilot.press("ctrl+t")
+            await _submit(app, pilot, "edit and test")
+            shown = _full_buffer_plain(app)
+            _assert_once_in_order(
+                shown, "❯ edit and test", "⊘ Bash sleep 1000 · timed out",
+                "Could not complete cleanly.",
+            )
+            for marker in ("Read ok.py", "Read after.py", "read before", "read after"):
+                assert marker not in shown
+
+            # ctrl+o under ctrl+t expands the cut-short row alone.
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            assert "⊘ Bash sleep 1000 · timed out" in _full_buffer_plain(app)
+            assert "Read ok.py" not in _full_buffer_plain(app)
+            await pilot.press("ctrl+o")
+            await pilot.press("ctrl+t")
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            _assert_once_in_order(
+                _full_buffer_plain(app),
+                "✓ Read ok.py · 1 line", "read before the timeout",
+                "⊘ Bash sleep 1000 · timed out",
+                "✓ Read after.py · 1 line", "read after the timeout", "Could not complete cleanly.",
+            )
+
+    asyncio.run(scenario())
+
+
+def test_ctrl_o_reveals_a_final_only_turn_the_same_way_after_resume(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """A turn saved under ctrl+t replays as it printed, without its process;
+    ctrl+o rebuilds the process from the saved messages like it does live."""
+    monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(tmp_path / "cfg"))
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    first, second = make_entries(tmp_path)
+    store = SessionStore()
+    sid = "s-" + "b" * 16
+    read_args = {"file_path": "second.txt"}
+    store.commit_turn(
+        session_id=sid,
+        cwd=str(workspace.resolve()),
+        model_id=first.id,
+        thinking=None,
+        user_text="read second.txt",
+        reply="B23 is waiting for pickup, waybill JD615.",
+        files=[],
+        delta_messages=[
+            neutral_user_message("read second.txt"),
+            NeutralMessage(
+                "assistant",
+                (
+                    ThinkingPart("look up second.txt"),
+                    ToolCallPart("c1", "Read", read_args, json.dumps(read_args)),
+                ),
+            ),
+            NeutralMessage(
+                "tool",
+                (
+                    ToolResultPart(
+                        "c1",
+                        "Read",
+                        json.dumps(
+                            {
+                                "ok": True,
+                                "data": {
+                                    "path": "second.txt",
+                                    "lines": [{"line": 1, "text": "B23 待取件 JD615"}],
+                                },
+                            }
+                        ),
+                    ),
+                ),
+            ),
+            NeutralMessage("assistant", (TextPart("B23 is waiting for pickup, waybill JD615."),)),
+        ],
+        # what the live chat printed under ctrl+t
+        transcript="\n❯ read second.txt\n\nB23 is waiting for pickup, waybill JD615.\n",
+    )
+    cfg = ModelsConfig(
+        entries=(first, second), default_id=first.id, config_path=tmp_path / "models.yaml"
+    )
+    opened = open_or_resume_session(
+        config=cfg,
+        model_id=None,
+        cwd=str(workspace),
+        session_id=sid,
+        continue_latest=False,
+        mode="chat",
+    )
+    tools = type(
+        "StubTools",
+        (),
+        {"root": workspace.resolve(), "definitions": lambda self: ()},
+    )()
+    app = AgentTuiApp(
+        entries=(first, second),
+        entry=opened.entry,
+        tools=tools,
+        workspace=workspace,
+        session_factory=lambda *_a, **_kw: FakeTuiSession(first, []),
+        config_path=cfg.config_path,
+        persistence=opened.controller,
+        initial_history=opened.messages,
+        initial_turns=opened.turns,
+        total_turns=opened.total_turns,
+        default_model_id=first.id,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(100, 26)) as pilot:
+            await pilot.pause()
+            app._writer.visual_thinking = True
+            replayed = "\n".join(transcript_lines(app))
+            assert "❯ read second.txt" in replayed
+            assert "B23 is waiting for pickup, waybill JD615." in replayed
+            assert "Read second.txt" not in replayed and "look up second.txt" not in replayed
+
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            _assert_once_in_order(
+                _full_buffer_plain(app),
+                "❯ read second.txt", "look up second.txt", "✓ Read second.txt · 1 line",
+                "B23 待取件 JD615", "B23 is waiting for pickup, waybill JD615.",
+            )
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            collapsed = _full_buffer_plain(app)
+            _assert_once_in_order(
+                collapsed, "❯ read second.txt", "Finished · 1 step", "✓ Read second.txt · 1 line",
+                "B23 is waiting for pickup, waybill JD615.",
+            )
+            assert "B23 待取件 JD615" not in collapsed
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        opened.controller.close()

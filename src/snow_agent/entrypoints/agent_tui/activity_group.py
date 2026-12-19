@@ -206,6 +206,10 @@ class ActivityGroup:
         self.expanded = expanded
         self.settled = False
         self.lead = False
+        #: Set while final-only keeps the group off the page and out of the
+        #: scrollback. The session history still holds it, so ctrl+o shows it
+        #: once final-only is off.
+        self.concealed = False
         self._palette = palette
         self._clock = clock
         self._started_at = clock()
@@ -363,6 +367,8 @@ class ActivityGroup:
                 item.set_expanded(expanded, width)
 
     def rich_lines(self, width: int) -> list[Text]:
+        if self.concealed:
+            return []
         return self._page_rows(width)[self.page_start :]
 
     def release_prefix(self, count: int, width: int) -> str:
@@ -393,6 +399,8 @@ class ActivityGroup:
         return [row.plain for row in self.rich_lines(width)]
 
     def commit(self, width: int) -> str:
+        if self.concealed:
+            return ""
         target = max(1, width)
         single = self._single_thinking
         if single is not None:

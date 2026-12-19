@@ -94,7 +94,7 @@ class _ToolBlocks(_BlockEmitter):
         duration_ms: int | None = None,
         cancelled: bool = False,
     ) -> dict[str, Any] | None:
-        if (self.final_only and not entry["live"]) or entry["name"] in INTERACTIVE_TOOLS:
+        if entry["name"] in INTERACTIVE_TOOLS:
             return None
         return {
             "name": entry["name"],
@@ -128,8 +128,12 @@ class _ToolBlocks(_BlockEmitter):
             "lead_blank": False,
         }
         self._calls[event.call_id] = entry
-        has_live_sink = self.on_tool_activity is not None or self.on_tool_event is not None
-        if not self.final_only and self.visual_thinking and has_live_sink:
+        # Final-only starts no live row. With the activity page hooked, the
+        # call still reaches it: the page records the concealed group.
+        hidden = self.final_only
+        to_page = self.on_tool_activity is not None
+        has_live_sink = to_page or self.on_tool_event is not None
+        if self.visual_thinking and has_live_sink and (not hidden or to_page):
             lead_blank = bool(
                 self._emitted and not self._at_blank and self._last_kind != "tool"
             )
@@ -139,14 +143,15 @@ class _ToolBlocks(_BlockEmitter):
             closed = self._compose_with_lead(closed_rows, lead_blank=lead_blank)
             opened = self._compose_with_lead(opened_rows, lead_blank=lead_blank)
             if closed:
-                entry["live"] = True
-                entry["lead_blank"] = lead_blank
-                self._mark_written(closed)
-                self._last_kind = "tool"
+                if not hidden:
+                    entry["live"] = True
+                    entry["lead_blank"] = lead_blank
+                    self._mark_written(closed)
+                    self._last_kind = "tool"
                 meta = self._activity_meta(entry)
                 if meta is not None and self.on_tool_activity is not None:
                     self.on_tool_activity("start", event.call_id, closed, opened, meta)
-                elif self.on_tool_event is not None:
+                elif self.on_tool_event is not None and not hidden:
                     self.on_tool_event("start", event.call_id, closed, opened)
 
     def _steer_block(self, items: Any) -> None:
@@ -211,10 +216,14 @@ class _ToolBlocks(_BlockEmitter):
         entry["display"] = event.display if isinstance(event.display, dict) else None
         if event.ok:
             self._record_file_diff(entry)
-        # A row already live when final-only was enabled must still settle.
-        if self.final_only and not entry["live"]:
-            if not is_tool_interrupted(entry["name"], event.ok, entry["envelope"]):
-                return
+        # A row already live when final-only was enabled must still settle. A
+        # call final-only hid never prints: what was cut short goes out as its
+        # own row, the rest is only recorded (``concealed``) where a page can
+        # keep it for the session history.
+        hidden = self.final_only and not entry["live"]
+        cut_short = hidden and is_tool_interrupted(entry["name"], event.ok, entry["envelope"])
+        if hidden and not cut_short and not self._records_hidden_activity:
+            return
         duration_ms = event.duration_ms
         if duration_ms is None and isinstance(entry.get("started_at"), float):
             elapsed = int((time.monotonic() - entry["started_at"]) * 1000)
@@ -235,9 +244,11 @@ class _ToolBlocks(_BlockEmitter):
             opened_rows=opened_rows,
             live=bool(entry.get("live")),
             lead_blank=bool(entry.get("lead_blank")),
-            meta=self._activity_meta(
+            # What was cut short prints on its own, as before.
+            meta=None if cut_short else self._activity_meta(
                 entry, ok=event.ok, error_code=event.error_code, duration_ms=duration_ms
             ),
+            concealed=hidden and not cut_short,
         )
 
     def _abandon_calls(self) -> None:
@@ -247,7 +258,8 @@ class _ToolBlocks(_BlockEmitter):
                 continue
             entry["finished"] = True
             live = bool(entry.get("live"))
-            if self.final_only and not live:
+            hidden = self.final_only and not live
+            if hidden and not self._records_hidden_activity:
                 continue
             rows = render_tool_cancelled(entry, width=self.row_width, style_for=self._style)
             self._emit_tool_pair(
@@ -260,6 +272,7 @@ class _ToolBlocks(_BlockEmitter):
                 meta=self._activity_meta(
                     entry, ok=False, error_code="cancelled", duration_ms=None, cancelled=True
                 ),
+                concealed=hidden,
             )
         self._calls.clear()
 

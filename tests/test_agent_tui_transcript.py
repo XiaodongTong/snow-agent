@@ -1864,9 +1864,14 @@ def test_live_tool_event_lifecycle_starts_and_converges_in_place() -> None:
 
 
 def test_final_only_mid_batch_settles_visible_calls_and_filters_new_calls() -> None:
+    """ctrl+t inside a tool batch: the visible calls settle in place and the
+    calls after it reach the activity page concealed (final-only is on when
+    they arrive), so the session history keeps them; no row is printed."""
     updates = []
-    writer, _ = make_writer(visual_thinking=True)
-    writer.on_tool_activity = lambda phase, key, *args: updates.append((phase, key))
+    writer, rec = make_writer(visual_thinking=True)
+    writer.on_tool_activity = lambda phase, key, *_args: updates.append(
+        (phase, key, writer.final_only)
+    )
     writer.begin_turn("review")
     feed(writer, ToolCallStarted("Read", "a"), ToolCallStarted("Glob", "b"))
     writer.final_only = True
@@ -1877,7 +1882,34 @@ def test_final_only_mid_batch_settles_visible_calls_and_filters_new_calls() -> N
         ToolCallFinished("Read", "c", True),
         TurnCancelled(()),
     )
-    assert updates == [("start", "a"), ("start", "b"), ("finish", "b"), ("finish", "a")]
+    assert updates == [
+        ("start", "a", False),
+        ("start", "b", False),
+        ("finish", "b", True),
+        ("start", "c", True),
+        ("finish", "c", True),
+        ("finish", "a", True),
+    ]
+    assert rec.lines == ["❯ review", "", "turn cancelled."]
+
+
+def test_final_only_without_the_page_drops_tool_activity_entirely() -> None:
+    """Printed straight to a terminal there is no history to replay: the calls
+    after ctrl+t are dropped there, in a batch that was already running too."""
+    updates = []
+    writer, rec = make_writer()
+    writer.on_tool_activity = lambda phase, key, *args: updates.append((phase, key))
+    feed(writer, ToolCallStarted("Read", "a"))
+    writer.final_only = True
+    feed(
+        writer,
+        ToolCallFinished("Read", "a", True),
+        ToolCallStarted("Read", "c"),
+        ToolCallFinished("Read", "c", True),
+        TurnCancelled(()),
+    )
+    assert updates == []
+    assert rec.lines == ["turn cancelled."]
 
 
 #: A Chinese reply without spaces: the Markdown renderer fills every line of
