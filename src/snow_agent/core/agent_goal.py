@@ -151,7 +151,7 @@ class GoalSnapshot:
     completed_rounds: int
     consecutive_stalls: int
     active_elapsed_seconds: float
-    stop_reason: str | None
+    stop_reason: str | None  # only while paused or in a terminal state
     pending_steering: tuple[str, ...]
     steering_history: tuple[str, ...]
     rounds: tuple[GoalRoundRecord, ...]
@@ -793,7 +793,9 @@ class GoalStateMachine:
         mid-verify and nothing changed meanwhile); ``"round"`` starts the
         next worker round (fresh work, steering or a manual intervention
         happened while paused). Raises ``invalid_arguments`` when a reached
-        budget is not extended.
+        budget is not extended; a rejected resume stays paused with its
+        reason. An accepted one drops the pause reason: ``stop_reason`` is
+        only set while paused or in a terminal state.
         """
         if self.status != "paused":
             raise SnowError(
@@ -867,6 +869,7 @@ class GoalStateMachine:
         self.paused_mid_verify = False
         self.intervened_while_paused = False
         self.consecutive_stalls = 0
+        self.stop_reason = None
         if mode == "verify":
             phase: VerifyPhase = self.verify_phase or "checks"
             self.begin_verify(phase)

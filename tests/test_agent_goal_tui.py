@@ -280,6 +280,61 @@ def test_goal_ctrl_c_during_check_pauses_and_resume_reruns_verification(
 
     asyncio.run(scenario())
 
+def test_goal_status_after_resume_drops_stale_stop_reason(
+    tmp_path: Path,entries
+) -> None:
+    """/goal status while the resumed verification runs reports the running
+    state only: the pause reason was cleared by /goal resume."""
+
+    async def scenario() -> None:
+        first, second = entries
+        workspace = tmp_path / "ws"
+        worker = FakeTuiSession(first, [[TurnFinished(reply="did work", files=())]])
+        app = make_app(tmp_path, {"gpt-6-luna": worker}, first, second)
+        async with app.run_test() as pilot:
+            check = (
+                "if [ -f pass ]; then echo $$ > resume.pid;"
+                " while [ ! -f done ]; do sleep 0.05; done; exit 0;"
+                " else echo $$ > check.pid; sleep 20; fi"
+            )
+            await start_goal(
+                app, pilot, f'/goal --check "{check}" --no-review wait for the pass file'
+            )
+            await wait_until(
+                lambda: (workspace / "check.pid").exists()
+                and app._chat.goal_check_progress == (1, 1),
+                pilot,
+            )
+            pid = int((workspace / "check.pid").read_text())
+            await pilot.press("ctrl+c")
+            await wait_goal_status(app, pilot, "paused")
+            assert app._chat.goal_snapshot.stop_reason == "user_interrupted"
+            _wait_pid_gone(pid)
+            await pilot.press("escape")
+            (workspace / "pass").write_text("ok\n", encoding="utf-8")
+            await type_text(pilot, "/goal resume")
+            await pilot.press("enter")
+            # The re-run check waits for `done`, so the resumed verification
+            # stays observable while it is running.
+            await wait_until(
+                lambda: (workspace / "resume.pid").exists()
+                and app._chat.goal_snapshot.status == "verifying",
+                pilot,
+            )
+            assert app._chat.goal_snapshot.stop_reason is None
+            await type_text(pilot, "/goal status")
+            await pilot.press("enter")
+            await wait_until(lambda: "Goal status" in transcript(app), pilot)
+            lines = transcript(app).splitlines()
+            state = next(line for line in lines if line.strip().startswith("State"))
+            assert "Verifying" in state
+            assert not any(line.strip().startswith("Stop reason") for line in lines)
+            (workspace / "done").write_text("ok\n", encoding="utf-8")
+            await wait_goal_status(app, pilot, "achieved")
+            assert len(worker.turn_texts) == 1
+
+    asyncio.run(scenario())
+
 def test_goal_steering_beats_premature_achieved(tmp_path: Path,entries) -> None:
     """A round whose review passes must not finish the goal while a steering
     note typed during it is still waiting: the note gets its own round."""
