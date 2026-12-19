@@ -29,9 +29,12 @@ def production_files(root: Path) -> list[Path]:
 def check_budget(root: Path) -> list[tuple[Path, int]]:
     oversized = []
     for path in production_files(root):
+        relative = path.relative_to(root)
+        if "vendor" in relative.parent.parts:
+            continue
         size = path.stat().st_size
         if size > LIMIT_BYTES:
-            oversized.append((path.relative_to(root), size))
+            oversized.append((relative, size))
     return oversized
 
 

@@ -62,6 +62,8 @@ snow_agent = [
     "skills/builtin/*/SKILL.md",
     "skills/builtin/*/references/*",
     "adapters/*.mjs",
+    "entrypoints/agent_tui/diagram_assets/*",
+    "entrypoints/agent_tui/diagram_assets/vendor/*",
     "core/*.yaml",
     "core/subagent_roles/*.yaml",
     "core/*.json",

@@ -14,9 +14,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from rich.cells import cell_len
+from rich.style import Style
 from rich.text import Text
 
-from .markdown_render import format_code_lines, highlight_code_lines
+from .diagrams import preview_uri
+from .markdown_render import format_code_lines, highlight_code_lines, wrap_styled_cells
 from .presentation import heading
 from .thinking_reel import render_thinking_rich_lines, thinking_commit_lines
 from .transcript_blocks import _BlockEmitter
@@ -45,6 +47,10 @@ class _FenceState:
     lines: list[str]
     emitted: int = 0
     header_emitted: bool = False
+
+    @property
+    def mermaid(self) -> bool:
+        return bool(self.info) and self.info.split(maxsplit=1)[0].lower() == "mermaid"
 
 
 class _NarrationBlocks(_BlockEmitter):
@@ -154,7 +160,7 @@ class _NarrationBlocks(_BlockEmitter):
             buf = buf[newline + 1 :]
         self._line = buf
         if self._fence is not None:
-            if len(self._fence.lines) > self._fence.emitted:
+            if not self._fence.mermaid and len(self._fence.lines) > self._fence.emitted:
                 self._emit_fence(self._fence, close=False)
             return
         self._split_paragraph()
@@ -162,8 +168,11 @@ class _NarrationBlocks(_BlockEmitter):
     def _answer_line(self, line: str) -> None:
         if self._fence is not None:
             state = self._fence
-            if re.fullmatch(r" {0,3}" + re.escape(state.marker[0]) + r"{3,}\s*", line):
+            closer = rf"{state.marker[0]}{{{len(state.marker)},}}\s*"
+            if re.fullmatch(r" {0,3}" + closer, line):
                 self._fence = None
+                if state.mermaid and self._emit_diagram(state.lines):
+                    return
                 self._emit_fence(state, close=True)
             else:
                 state.lines.append(line)
@@ -221,6 +230,31 @@ class _NarrationBlocks(_BlockEmitter):
         if self._block(self._text_kind, entries):
             self._text_emitted = True
         self._blank_pending = False
+
+    def _emit_diagram(self, lines: list[str]) -> bool:
+        """Only a matching closing fence commits a preview, never an interrupted flush."""
+        source = "\n".join(lines)
+        uri = preview_uri(source) if source.strip() else None
+        if not uri:
+            return False
+        title = Text("❄  Mermaid ↗", style=self._style("user_prefix") or "")
+        url = Text(uri, style=self._style("note") or "")
+        rows: list[tuple[str | Text, str]] = [("", "")] if self._blank_pending else []
+        for label in (title, url):
+            label.stylize(Style(link=uri))
+            rows.extend((row, "") for row in wrap_styled_cells(label, self.row_width))
+        details = format_code_lines(
+            [Text(line) for line in lines], self.row_width, border_style=self._style("border"),
+            open_cap=True, close_cap=True,
+        )
+        self._emit_tool_pair(
+            call_id="", kind=self._text_kind, closed_rows=rows,
+            opened_rows=rows + [(row, "") for row in details],
+            live=False, lead_blank=False,
+        )
+        self._blank_pending = False
+        self._text_emitted = True
+        return True
 
     def _emit_fence(self, state: _FenceState, *, close: bool) -> None:
         """Emit newly completed lines of a fenced code block smoothly."""

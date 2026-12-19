@@ -46,6 +46,7 @@ from ...core.agent_events import (
     UsageUpdated,
 )
 from ...core.agent_inbox import InboxItem
+from ...core.agent_plan import PLAN_TOOL
 from ...core.agent_session_store import ReplayTurn
 from ...core.agent_tools import FileChange
 from ...core.model_messages import TextPart, ThinkingPart, ToolCallPart, ToolResultPart
@@ -60,11 +61,12 @@ from .transcript_tools import _ToolBlocks
 
 # A saved transcript may carry colors and emphasis. Replay only SGR escapes.
 _TRANSCRIPT_SGR = re.compile(r"(\x1b\[[0-9;]*m)")
+_LINK_WRAPPER = re.compile(r"\x1b\]8;[^\x1b\x07\n]*(?:\x1b\\|\x07)")
 _TERMINAL_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
 def _safe_transcript(text: str) -> str:
-    pieces = _TRANSCRIPT_SGR.split(text)
+    pieces = _TRANSCRIPT_SGR.split(_LINK_WRAPPER.sub("", text))
     pieces[::2] = (_TERMINAL_CONTROLS.sub("", piece) for piece in pieces[::2])
     return "".join(pieces)
 
@@ -134,6 +136,8 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
             # drops it unprinted. The tool family then starts the row.
             self._close_thinking()
             self._drop_or_flush_answer()
+            if event.name == PLAN_TOOL and isinstance(event.arguments, dict):
+                self.show_plan(str(event.arguments.get("plan") or ""))
             self._start_call(event)
         elif isinstance(event, ToolCallFinished):
             self._finish_call(event)
