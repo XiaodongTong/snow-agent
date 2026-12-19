@@ -1103,8 +1103,16 @@ def test_connect_wizard_switches_session_to_chosen_model_and_intensity(
             assert len(app.screen_stack) == 2
             assert app.screen.outer_size == app.size
             assert app.screen.query_one("#provider-list").size.height > app.size.height // 2
-            tabs = str(app.screen.query_one("#connect-tabs", Static).content)
-            assert "[LLM]" in tabs and "Web Search" in tabs and "tab switch" in tabs
+            title = app.screen.query_one("#connect-title", Static)
+            tabs = app.screen.query_one("#connect-tabs", Static)
+            hint = app.screen.query_one("#connect-switch-hint", Static)
+            assert str(title.content) == "Connect your providers"
+            assert str(tabs.content).split() == ["[LLM]", "Web", "Search"]
+            assert str(hint.content) == "Press Tab to switch"
+            assert hint.styles.color.hex == "#60FDFF"
+            assert not hint.rich_style.bold
+            assert title.region.bottom <= tabs.region.y == hint.region.y
+            assert hint.region.right == app.screen.content_region.right
 
             # provider (extended zhipu row) → base URL → masked key → models
             await select_extended_provider(app.screen, pilot, "zhip", "zhipu")

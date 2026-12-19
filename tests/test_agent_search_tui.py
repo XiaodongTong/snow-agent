@@ -482,6 +482,11 @@ def test_tabs_keep_independent_drafts_and_focus_across_resize(tmp_path: Path) ->
             await pilot.resize_terminal(40, 14)
             await pilot.pause()
             assert app.screen.outer_size == app.size
+            tabs = app.screen.query_one("#connect-tabs", Static)
+            hint = app.screen.query_one("#connect-switch-hint", Static)
+            assert "[Web Search]" in str(tabs.content)
+            assert tabs.region.bottom <= hint.region.y
+            assert hint.region.height == 1
             assert key_input(app).has_focus and key_input(app).value == "masked-draft"
             assert key_input(app).region.bottom <= app.size.height
             await pilot.press("escape")

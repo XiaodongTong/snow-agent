@@ -9,6 +9,7 @@ from typing import Any
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
+from textual.containers import Container
 from textual.screen import ModalScreen
 from textual.widgets import Static
 
@@ -90,9 +91,33 @@ class ProviderSetupScreen(ModalScreen[SetupOutcome | SearchOutcome | None]):
         overflow: hidden;
         padding: 0 1;
     }
-    #connect-tabs {
+    #connect-title {
+        text-style: bold;
+        margin-bottom: 1;
+    }
+    ProviderSetupScreen.short #connect-title {
+        margin-bottom: 0;
+    }
+    #connect-navigation {
+        layout: horizontal;
         height: auto;
         border-bottom: solid $border-blurred;
+    }
+    #connect-tabs {
+        width: 1fr;
+    }
+    #connect-switch-hint {
+        width: auto;
+        text-align: right;
+        color: #60FDFF;
+        text-style: none;
+    }
+    ProviderSetupScreen.narrow #connect-navigation {
+        layout: vertical;
+    }
+    ProviderSetupScreen.narrow #connect-tabs,
+    ProviderSetupScreen.narrow #connect-switch-hint {
+        width: 100%;
     }
     ProviderSetupScreen #setup {
         padding: 0;
@@ -161,23 +186,31 @@ class ProviderSetupScreen(ModalScreen[SetupOutcome | SearchOutcome | None]):
         self._active = 0
 
     def _labels(self) -> Text:
-        line = Text("Connect   " if self.app.size.width >= 44 else "", style="bold")
+        line = Text()
         for index, (label, _) in enumerate(self._tabs):
+            if index:
+                line.append("  ")
             if index == self._active:
                 line.append_text(heading(f"[{label}]"))
             else:
                 line.append_text(muted(f" {label} "))
-            line.append("  ")
-        return line.append_text(muted("tab switch"))
+        return line
 
     def compose(self) -> ComposeResult:
-        yield Static(self._labels(), id="connect-tabs", markup=False)
+        yield Static("Connect your providers", id="connect-title", markup=False)
+        with Container(id="connect-navigation"):
+            labels = self._labels()
+            hint = Text("Press Tab to switch")
+            self._navigation_width = labels.cell_len + 4 + hint.cell_len
+            yield Static(labels, id="connect-tabs", markup=False)
+            yield Static(hint, id="connect-switch-hint", markup=False)
         for index, (_, pane) in enumerate(self._tabs):
             pane.display = index == self._active
             yield pane
 
     def on_resize(self) -> None:
-        self.query_one("#connect-tabs", Static).update(self._labels())
+        self.set_class(self.size.width < self._navigation_width, "narrow")
+        self.set_class(self.size.height < 18, "short")
 
     def action_switch_type(self, delta: int) -> None:
         _, current = self._tabs[self._active]
