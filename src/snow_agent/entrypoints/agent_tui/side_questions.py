@@ -3,25 +3,25 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
 from time import monotonic
 from typing import Any
 
 from rich.text import Text
 from textual.widgets import Static
 
+from ...core.agent_buddies import BuddyConfig
+from ...core.agent_events import TurnCancelled, TurnFailed, TurnFinished
 from ...core.agent_runtime import (
     BackgroundCompleted,
     RuntimeEvent,
     RuntimeNote,
     RuntimeOutcome,
+    TaskCompleted,
     TurnEnded,
     TurnEventObserved,
     TurnStarted,
 )
 from ...core.errors import SnowError
-from ...core.agent_buddies import BuddyConfig
-from ...core.agent_events import TurnCancelled, TurnFailed, TurnFinished
 from .activity_group import ActivityGroup
 from .history_replay import BlockCollector
 from .markdown_render import page_width, wrap_styled_cells
@@ -127,12 +127,22 @@ class SideQuestions:
             return
 
         def observe(event: RuntimeEvent) -> Any:
+            if buddy is not None:
+                # A Bash delivery can start another turn after TurnFinished.
+                # Only the completed question has the final answer.
+                if isinstance(event, TaskCompleted):
+                    outcome = event.outcome
+                    error = outcome.error
+                    if outcome.ok:
+                        return writer.show_event(TurnFinished(outcome.reply, ()))
+                    if error is not None and error.code != "turn_cancelled":
+                        return writer.show_event(
+                            TurnFailed(error.code, error.message, error.next_steps, ())
+                        )
+                    return writer.show_event(TurnCancelled(()))
+                return None
             if isinstance(event, TurnEventObserved):
                 return show(event)
-            if buddy is not None:
-                if isinstance(event, TurnEnded):
-                    writer.finish_turn()
-                return None
             if isinstance(event, TurnStarted) and event.background_delivery is not None:
                 writer.show_background_completed(event.background_delivery)
             elif isinstance(event, BackgroundCompleted):
@@ -146,17 +156,6 @@ class SideQuestions:
             self._dirty = True
 
         async def show(event: TurnEventObserved) -> None:
-            if buddy is not None:
-                if isinstance(event.event, TurnFinished):
-                    # A Buddy contributes one final answer. Its thoughts,
-                    # intermediate narration, tool activity and file notes
-                    # stay out of the side panel and display history.
-                    await writer.show_event(replace(event.event, files=()))
-                    self._dirty = True
-                elif isinstance(event.event, (TurnFailed, TurnCancelled)):
-                    await writer.show_event(event.event)
-                    self._dirty = True
-                return
             writer.final_only = host._writer.final_only
             await writer.show_event(event.event)
             self._dirty = True

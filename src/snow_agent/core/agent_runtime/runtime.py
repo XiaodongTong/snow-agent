@@ -148,6 +148,7 @@ class AgentRuntime:
             emit_state=self._emit_state,
             check_allowed=self.check_switch_allowed,
             close_children=self._close_children,
+            close_idle_buddies=self._close_all_buddies_sync,
             refresh_usage_snapshot=self._turn_loop.refresh_usage_snapshot,
             set_tools_mode=self._set_tools_mode,
             terminate_all_background=self._terminate_all_background,
@@ -223,6 +224,10 @@ class AgentRuntime:
     @property
     def has_background_support(self) -> bool:
         return self._state.binding.background_manager() is not None
+
+    @property
+    def has_background_work(self) -> bool:
+        return self._state.binding.has_background_work()
 
     @property
     def closed(self) -> bool:
@@ -456,7 +461,10 @@ class AgentRuntime:
     ) -> asyncio.Task[RuntimeOutcome]:
         """Run the configured role in a private session, with its own tools and history."""
         activity = self._state.activity
-        if not self.capabilities.interactive or activity.closing or activity.closed:
+        if (
+            not self.capabilities.interactive or activity.closing or activity.closed
+            or activity.phase == "switching"
+        ):
             raise SnowError("runtime_unavailable", "Buddies need an active chat.")
         key = buddy.name.casefold()
         if not question.strip():
@@ -493,11 +501,19 @@ class AgentRuntime:
 
         async def run() -> RuntimeOutcome:
             unsubscribe = child.subscribe(observer)
+            outcome = None
             try:
                 child.submit(prompt, resolve_skill=False)
-                return await child.wait_for_completion()
+                outcome = await child.wait_for_completion()
+                return outcome
             finally:
                 unsubscribe()
+                # A cancelled waiter or failed request can leave Bash running.
+                # Explicit teardown takes ownership by removing the child first.
+                unfinished = outcome is None or (not outcome.ok and child.has_background_work)
+                if unfinished and self._buddy_runtimes.get(key) is child:
+                    self._buddy_runtimes.pop(key)
+                    await child.close()
 
         task = activity.ensure_loop().create_task(run())
         self._buddy_tasks[key] = task
@@ -530,6 +546,7 @@ class AgentRuntime:
             if not task.done():
                 task.cancel()
         for child in tuple(self._buddy_runtimes.values()):
+            child.stop()
             child.close_sync()
         self._buddy_tasks.clear()
         self._buddy_runtimes.clear()
@@ -885,7 +902,6 @@ class AgentRuntime:
         tools: Any = None,
         kind: Literal["new", "project"] | None = None,
     ) -> SessionInfo:
-        await self._close_all_buddies()
         return await self._switcher.to_new(workspace=workspace, tools=tools, kind=kind)
 
     def request_switch_to_new(
@@ -896,7 +912,6 @@ class AgentRuntime:
         kind: Literal["new", "project"] | None = None,
         on_done: Callable[[SessionInfo], None] | None = None,
     ) -> SessionInfo | None:
-        self._close_all_buddies_sync()
         return self._switcher.request_to_new(
             workspace=workspace, tools=tools, kind=kind, on_done=on_done
         )
@@ -904,7 +919,6 @@ class AgentRuntime:
     async def switch_to_resumed(
         self, target_session_id: str, *, config: ModelsConfig | None = None
     ) -> SessionInfo:
-        await self._close_all_buddies()
         return await self._switcher.to_resumed(target_session_id, config=config)
 
     def request_switch_to_resumed(
@@ -914,7 +928,6 @@ class AgentRuntime:
         config: ModelsConfig | None = None,
         on_done: Callable[[SessionInfo], None] | None = None,
     ) -> SessionInfo | None:
-        self._close_all_buddies_sync()
         return self._switcher.request_to_resumed(
             target_session_id, config=config, on_done=on_done
         )

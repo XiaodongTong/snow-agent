@@ -6,31 +6,37 @@ from dataclasses import replace
 
 from tests._agent_tui_harness import (
     FakeTuiSession,
+    WaitCancel,
     make_entries,
     transcript,
     wait_until,
 )
 
-from snow_agent.core.agent_events import TurnFinished
 from snow_agent.core.agent_buddies import (
     DEFAULT_ACTIVATION_PROMPT,
     default_buddy,
+    load_active_buddies,
     load_buddies,
     load_decision_model,
     manage_buddies,
+    save_active_buddies,
     save_decision_model,
 )
+from snow_agent.core.agent_events import TurnFinished
 from snow_agent.core.agent_runtime.buddy_gate import _enter_decision
 from snow_agent.core.agent_tools import WorkspaceTools
 from snow_agent.entrypoints.tui import AgentTuiApp
 
 
-def _app(tmp_path):
+def _app(tmp_path, *, config_path=None, buddy_turns=None):
     entry, _ = make_entries(tmp_path)
     sessions = []
 
     def factory(entry, tools, **kwargs):
-        session = FakeTuiSession(entry, [[TurnFinished("reply", ())]])
+        turns = [[TurnFinished("reply", ())]]
+        if sessions and buddy_turns is not None:
+            turns = buddy_turns
+        session = FakeTuiSession(entry, turns)
         sessions.append(session)
         return session
 
@@ -39,6 +45,7 @@ def _app(tmp_path):
         entry=entry,
         tools=WorkspaceTools(tmp_path),
         session_factory=factory,
+        config_path=config_path,
     )
     return app, sessions
 
@@ -50,16 +57,20 @@ def test_buddy_commands_clear_the_draft(tmp_path, snow_config):
         async with app.run_test(size=(96, 30)) as pilot:
             app._input.set_draft("/ask anything")
             await pilot.press("enter")
-            await wait_until(lambda: "尚未开启 Buddy" in transcript(app), pilot)
+            await wait_until(lambda: "No active Buddy" in transcript(app), pilot)
             assert app._input.text == ""
             app._input.set_draft("/buddy")
             await pilot.press("enter")
-            await wait_until(lambda: "已开启" in transcript(app), pilot)
+            await wait_until(lambda: "mentor enabled" in transcript(app), pilot)
             assert app._input.text == ""
             assert "mentor" in app._active_buddies
+            for command in ("/ask", "/ask mentor"):
+                app.execute_command(command)
+                assert "Usage: /ask mentor <question>" in transcript(app)
+                assert not app._side.active
             app._input.set_draft("/buddy mentor")
             await pilot.press("enter")
-            await wait_until(lambda: "已关闭" in transcript(app), pilot)
+            await wait_until(lambda: "mentor disabled" in transcript(app), pilot)
             assert app._input.text == ""
             assert not app._active_buddies
             app._input.set_draft("/buddy nobody")
@@ -277,5 +288,106 @@ def test_decision_provider_is_private_and_unavailable_model_stays_silent(
         decision_path().write_text("bad: [")
         assert await buddy_gate.admitted_exchange(buddy, main, (main,), turn) is None
         assert len(calls) == 1
+
+    asyncio.run(scenario())
+
+
+def test_workspace_state_is_private_and_merges_concurrent_toggles(tmp_path, snow_config):
+    manage_buddies("add", name="Helper", tools=("Write",))
+    other = tmp_path / "other"
+    other.mkdir()
+    save_active_buddies(other, {"HELPER", "unknown"})
+    models = tmp_path / "models.yaml"
+    app, _ = _app(tmp_path, config_path=models)
+
+    async def scenario():
+        async with app.run_test() as pilot:
+            assert not app._active_buddies
+            # Another chat changed the same workspace after this one opened.
+            save_active_buddies(tmp_path, {"Helper"})
+            app.execute_command("/buddy")
+            assert load_active_buddies(tmp_path) == {"helper", "mentor"}
+            assert not (tmp_path / "buddy_state.yaml").exists()
+            assert (snow_config / "buddy_state.yaml").stat().st_mode & 0o777 == 0o600
+            app.execute_command("/new")
+            await wait_until(lambda: app._active_buddies == {"helper", "mentor"}, pilot)
+            save_active_buddies(tmp_path, {"mentor"})
+            app.execute_command("/buddy mentor")
+            assert not load_active_buddies(tmp_path)
+            await app._chat.runtime.switch_to_new(workspace=other)
+            assert app._active_buddies == {"helper"}
+            await app._chat.runtime.switch_to_new(workspace=tmp_path)
+            assert not app._active_buddies
+
+    asyncio.run(scenario())
+
+
+def test_bad_state_does_not_break_chat_or_overwrite_other_workspaces(tmp_path, snow_config):
+    snow_config.mkdir(exist_ok=True)
+    state = snow_config / "buddy_state.yaml"
+    state.write_bytes(b"\xff")
+    app, _ = _app(tmp_path)
+
+    async def scenario():
+        async with app.run_test():
+            assert not app._active_buddies
+            for content in (b"\xff", b"workspaces: [invalid]", b"workspaces: ["):
+                state.write_bytes(content)
+                app.execute_command("/buddy")
+                assert not app._active_buddies
+                assert "Cannot save Buddy state" in transcript(app)
+                assert state.read_bytes() == content
+
+    asyncio.run(scenario())
+
+
+def test_buddy_stop_and_switch_wait_for_child_cleanup(tmp_path, snow_config):
+    app, sessions = _app(tmp_path, buddy_turns=[[WaitCancel()]])
+
+    async def scenario():
+        async with app.run_test() as pilot:
+            app.execute_command("/buddy")
+            for index, action in enumerate(("stop", "new"), 1):
+                app.execute_command("/ask wait for me")
+                await wait_until(
+                    lambda i=index: len(sessions) > i and sessions[i].running, pilot
+                )
+                if action == "stop":
+                    app._input.set_draft("keep my draft")
+                    await pilot.press("ctrl+c")
+                    assert app._input.text == "keep my draft"
+                else:
+                    app.execute_command("/new")
+                await wait_until(lambda: not app._side.active and not app.turn_running, pilot)
+                assert sessions[index].cancel_requested and not sessions[index].running
+                assert not sessions[0].cancel_requested
+                assert app._active_buddies == {"mentor"}
+
+    asyncio.run(scenario())
+
+
+def test_buddy_terminal_errors_hide_tool_and_file_details(tmp_path, snow_config):
+    from snow_agent.core.agent_events import TextDelta, ThinkingDelta, TurnCancelled, TurnFailed
+    from snow_agent.core.agent_workspace_changes import FileChange
+
+    files = (FileChange("hidden.txt", "created"),)
+    app, _ = _app(tmp_path, buddy_turns=[
+        [
+            ThinkingDelta("secret thought"), TextDelta("narration"),
+            TurnFailed("test", "buddy failed", (), files),
+        ],
+        [TurnCancelled(files)],
+    ])
+
+    async def scenario():
+        async with app.run_test() as pilot:
+            app.execute_command("/buddy")
+            for text in ("buddy failed", "turn cancelled."):
+                app.execute_command("/ask question text")
+                await wait_until(lambda expected=text: expected in transcript(app), pilot)
+            await pilot.press("ctrl+o")
+            rendered = transcript(app)
+            for hidden in ("hidden.txt", "question text", "secret thought", "narration"):
+                assert hidden not in rendered
 
     asyncio.run(scenario())

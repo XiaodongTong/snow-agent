@@ -489,9 +489,11 @@ snow agent rules remove ID
 
 ### 伴随 Buddy（agent buddies）
 
-在聊天里输入 `/buddy` 开启或关闭内置导师 `mentor`，也可以用 `/buddy NAME` 操作指定角色。启用状态按工作区保存在 `buddy_state.yaml`。用 `/new` 新建会话时，同一工作区会恢复启用状态，Buddy 的独立对话历史从空白开始。
+在聊天里输入 `/buddy` 开启或关闭内置导师 `mentor`，也可以用 `/buddy NAME` 操作指定角色。启用状态按工作区保存在 Snow 配置目录的 `buddy_state.yaml`，指定模型文件 `--config` 时也使用该目录。每次切换只保存指定角色的开关。新建、恢复会话或切换项目时，聊天会读取目标工作区的开关，Buddy 的独立对话历史从空白开始。保存失败时，当前聊天保留原来的开关状态。
 
 导师默认在主回复有关键概念没说清、步骤之间缺少解释，或容易让人误解结果时才补充。自动讲解时，提示词要求只解释一个要点，最多两句话，中文控制在 90 字以内。这是对模型的要求，终端会保留完整回答。回复已经清楚时，导师保持安静。你也可以用 `/ask [NAME] 问题` 直接提问，多个 Buddy 同时启用时须指定名称。
+
+Buddy 只显示最终回答、失败或取消提示。如果命令转入后台，Buddy 会等命令结束并处理结果后再回答。主线空闲时，`ctrl+c` 停止最近一条进行中的侧问。Buddy 提问失败或被取消时，Snow 会停止该次提问仍在运行的命令，已写入的文件会保留。
 
 #### 选择决策模型
 
@@ -513,7 +515,7 @@ snow agent buddies remove glossary
 
 - `--activation-prompt` 对应 `activation_prompt`，定义何时入场。`--prompt` 对应 `prompt`，定义入场后如何回答。缺少准入条件时，内置导师使用导师标准，自定义角色使用通用标准。`--no-follow-main-replies` 只保留手动提问。
 - `--model` 指定 Buddy 回答时使用的模型 ID，来自 `snow agent models`。省略时跟随当前聊天模型。各角色使用自己的系统提示词，自动跟随时收到通过判断的同一份对话片段。
-- `--tools` 决定可用工具，可从 `Glob,Grep,Read,WebFetch,WebSearch,Bash,Write,Edit` 中选择。内置导师和新建角色默认只用 `Glob,Grep,Read`。Plan 模式仅允许只读工具。
+- `--tools` 决定可用工具，可从 `Glob,Grep,Read,WebFetch,WebSearch,Bash,Write,Edit` 中选择。内置导师和新建角色默认只用 `Glob,Grep,Read`。Auto 下，获准自动跟随的角色和手动提问使用同一套工具，授予 `Bash`、`Write` 或 `Edit` 的角色可以直接改动文件。Plan 下提交的提问仅允许只读工具。
 - `buddies.yaml` 全局保存角色定义。`update mentor` 可覆盖内置导师，移除覆盖后恢复内置定义。聊天在新建或恢复会话时读取 CLI 修改。各命令支持 `--json`。
 
 ### 搜索 provider 配置（agent search）

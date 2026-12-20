@@ -23,7 +23,6 @@ from textual.color import Color, ColorParseError
 from textual.containers import Horizontal
 from textual.widgets import Static
 
-from ...core.agent_images import images_of, prompt_tail
 from ...core.agent_buddies import (
     DEFAULT_NAME,
     buddy_by_name,
@@ -31,9 +30,11 @@ from ...core.agent_buddies import (
     load_buddies,
     save_active_buddies,
 )
+from ...core.agent_images import images_of, prompt_tail
+from ...core.agent_plan import PLAN
+from ...core.agent_runtime import SessionSwitched, TurnCommitted
 from ...core.agent_usage import resolve_context_window
 from ...core.errors import SnowError
-from ...core.agent_runtime import SessionSwitched, TurnCommitted
 from ...core.model_transport import prepare_model_sdk
 from .background_ui import post_orphaned_bg_note, refresh_bg_strip, run_bg_command
 from .command_output import format_queue_preview, format_usage_detail
@@ -346,9 +347,7 @@ class AgentTuiApp(App[None]):
             startup_notes=self._startup_notes,
         )
         self._side = SideQuestions(self)
-        self._buddies = load_buddies()
-        configured_names = {buddy.name.casefold() for buddy in self._buddies}
-        self._active_buddies = set(load_active_buddies(self._workspace, self._config_path.parent)) & configured_names
+        self._restore_buddies()
         self._plan = PlanModeHost(self)
         self._chat.on_interaction = self._plan.open_request
         self._buddy_event_unsubscribe = self._chat.runtime.subscribe(self._on_buddy_runtime_event)
@@ -860,6 +859,11 @@ class AgentTuiApp(App[None]):
     def _command_side(self, argument: str) -> None:
         self._side.submit("/side", argument)
 
+    def _restore_buddies(self) -> None:
+        self._buddies = load_buddies()
+        configured = {buddy.name.casefold() for buddy in self._buddies}
+        self._active_buddies = configured & load_active_buddies(self._workspace)
+
     def _command_buddy(self, argument: str) -> None:
         self._input.set_draft("")
         name = argument.strip() or DEFAULT_NAME
@@ -869,55 +873,56 @@ class AgentTuiApp(App[None]):
             self._writer.post_line(f"No configured Buddy named {name!r}. Available: {configured}.", "note")
             return
         key = buddy.name.casefold()
-        was_active = key in self._active_buddies
-        if was_active:
-            self._active_buddies.remove(key)
-        else:
-            self._active_buddies.add(key)
+        selected = self._active_buddies ^ {key}
         try:
-            save_active_buddies(self._workspace, self._active_buddies, self._config_path.parent)
+            save_active_buddies(self._workspace, selected, previous=self._active_buddies)
         except OSError as err:
-            if was_active:
-                self._active_buddies.add(key)
-            else:
-                self._active_buddies.discard(key)
-            self._writer.post_line(f"无法保存 Buddy 状态：{err}", "error")
+            self._writer.post_line(f"Cannot save Buddy state: {err}", "error")
             return
-        if was_active:
+        self._active_buddies = selected
+        if key not in selected:
             asyncio.create_task(self._chat.runtime.close_buddy(buddy.name))
-            self._writer.post_line(f"✦ {buddy.name} 已关闭", "note")
+            self._writer.post_line(f"✦ {buddy.name} disabled", "note")
         else:
             model = buddy.model or self.current_entry.id
-            follow = " · 跟随主回复" if buddy.on_main_reply else ""
-            scope = "只读" if not ({"Bash", "Write", "Edit"} & set(buddy.tools)) else "可写工具已启用"
-            self._writer.post_line(f"✦ {buddy.name} 已开启（{model} · {scope}{follow}）· 再次执行 /buddy {buddy.name} 关闭", "note")
+            follow = " · follows main replies" if buddy.on_main_reply else ""
+            scope = "read-only"
+            if {"Bash", "Write", "Edit"}.intersection(buddy.tools):
+                scope = "write access"
+                if self._chat.mode == PLAN:
+                    scope = "read-only in Plan · write access in Auto"
+            self._writer.post_line(
+                f"✦ {buddy.name} enabled ({model} · {scope}{follow})"
+                f" · /buddy {buddy.name} to disable", "note"
+            )
         self._session_changed()
 
     def _command_ask(self, argument: str) -> None:
         self._input.set_draft("")
         active = [item for item in self._buddies if item.name.casefold() in self._active_buddies]
         if not active:
-            self._writer.post_line("尚未开启 Buddy，可用 /buddy 开启默认伴随 Agent。", "note")
+            self._writer.post_line("No active Buddy. Use /buddy to enable the mentor.", "note")
             return
         pieces = argument.strip().split(maxsplit=1)
-        buddy = active[0]
-        question = argument.strip()
-        if len(active) > 1:
-            if not pieces or (match := buddy_by_name(tuple(active), pieces[0])) is None:
-                self._writer.post_line("用法：/ask <活跃名称> <问题> · 活跃 Buddy：" + ", ".join(b.name for b in active), "note")
-                return
-            buddy = match
+        buddy = buddy_by_name(tuple(active), pieces[0]) if pieces else None
+        if buddy is not None:
             question = pieces[1] if len(pieces) > 1 else ""
-        elif len(pieces) == 2 and pieces[0].casefold() == buddy.name.casefold():
-            question = pieces[1]
+        elif len(active) == 1:
+            buddy = active[0]
+            question = argument.strip()
+        else:
+            names = ", ".join(b.name for b in active)
+            self._writer.post_line(f"Usage: /ask <name> <question> · Active: {names}", "note")
+            return
+        if not question:
+            self._writer.post_line(f"Usage: /ask {buddy.name} <question>", "note")
+            return
         self._side.submit("/ask " + buddy.name, question, buddy=buddy)
 
     def _on_buddy_runtime_event(self, event: Any) -> None:
         if isinstance(event, SessionSwitched):
             self._workspace = Path(event.info.cwd).expanduser().resolve()
-            self._buddies = load_buddies()
-            configured_names = {buddy.name.casefold() for buddy in self._buddies}
-            self._active_buddies = set(load_active_buddies(self._workspace, self._config_path.parent)) & configured_names
+            self._restore_buddies()
             self._session_changed()
             return
         if not isinstance(event, TurnCommitted) or not event.reply.strip():

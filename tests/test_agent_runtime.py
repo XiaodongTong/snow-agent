@@ -1796,3 +1796,97 @@ def test_side_question_during_stream_sees_no_queue_or_thinking(tmp_path, monkeyp
             await runtime.close()
 
     asyncio.run(scenario())
+
+
+def test_buddy_write_tools_plan_and_background_reply(tmp_path, snow_config, monkeypatch):
+    from snow_agent.core.agent_buddies import manage_buddies
+
+    config, _ = _write_models_yaml(tmp_path)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    manage_buddies("add", name="helper", tools=("Write", "Edit", "Bash", "Read"))
+    auto = _ScriptedAdapter([
+        _tool_call("write", "Write", {"file_path": "result.txt", "content": "before"}),
+        _tool_call("edit", "Edit", {
+            "file_path": "result.txt", "old_string": "before", "new_string": "after",
+        }),
+        _tool_call("bash", "Bash", {"command": "sleep 1.3; cat result.txt", "timeout": 1}),
+        _reply("intermediate answer"),
+        _reply("final result"),
+    ])
+    plan = _ScriptedAdapter([
+        _tool_call("write2", "Write", {"file_path": "blocked.txt", "content": "blocked"}),
+        _tool_call("bash2", "Bash", {"command": "touch forbidden"}),
+        _reply("plan result"),
+    ])
+    adapters = iter((_ScriptedAdapter([]), auto, plan))
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda *_a, **_kw: next(adapters))
+
+    async def scenario():
+        runtime = AgentRuntime.open(RuntimeSpec(
+            capabilities=INTERACTIVE_CAPABILITIES, config_path=config,
+            cwd=ws, use_persistence=False,
+        ))
+        app = tui.AgentTuiApp(runtime=runtime)
+        async with app.run_test(size=(100, 32)) as pilot:
+            app.execute_command("/buddy helper")
+            app.execute_command("/ask run it")
+            await wait_until(lambda: not app._side.active, pilot, timeout=10)
+            assert (ws / "result.txt").read_text() == "after"
+            assert set(auto.requests[0]["tool_names"]) == {"Write", "Edit", "Bash", "Read"}
+            assert len(auto.requests) == 5
+            await pilot.press("ctrl+o")
+            rendered = transcript(app)
+            assert rendered.count("final result") == 1
+            assert "intermediate answer" not in rendered and "result.txt" not in rendered
+            runtime.set_mode(PLAN)
+            app.execute_command("/ask check plan")
+            await wait_until(lambda: "plan result" in transcript(app), pilot)
+            assert plan.requests[0]["tool_names"] == ["Read"]
+            assert "tool_not_allowed" in str(plan.requests[-1]["history"])
+            assert not (ws / "blocked.txt").exists() and not (ws / "forbidden").exists()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_buddy_stops_bash_on_cancel_or_error(tmp_path, snow_config, monkeypatch, cancel):
+    import os
+    from dataclasses import replace
+
+    from snow_agent.core.agent_buddies import default_buddy
+
+    config, _ = _write_models_yaml(tmp_path)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    command = "echo $$ > running; exec sleep 30"
+    adapter = _ScriptedAdapter([
+        _tool_call("bash", "Bash", {"command": command, "timeout": 1}),
+        _reply("waiting") if cancel else SnowError("model_request_failed", "failed"),
+    ])
+    adapters = iter((_ScriptedAdapter([]), adapter))
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda *_a, **_kw: next(adapters))
+
+    async def scenario():
+        runtime = AgentRuntime.open(RuntimeSpec(
+            capabilities=INTERACTIVE_CAPABILITIES, config_path=config,
+            cwd=ws, use_persistence=False,
+        ))
+        try:
+            helper = replace(default_buddy(), tools=("Bash",))
+            task = runtime.ask_buddy(helper, "run", lambda _: None)
+            await _wait_idle(runtime, lambda: len(adapter.requests) == 2)
+            if cancel:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                result = await task
+                assert not result.ok and result.error.code == "model_request_failed"
+            pid = int((ws / "running").read_text())
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
+        finally:
+            await runtime.close()
+
+    asyncio.run(scenario())
