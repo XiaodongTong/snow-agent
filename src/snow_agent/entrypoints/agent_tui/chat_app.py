@@ -27,7 +27,7 @@ from ...core.agent_images import images_of, prompt_tail
 from ...core.agent_buddies import DEFAULT_NAME, buddy_by_name, load_buddies
 from ...core.agent_usage import resolve_context_window
 from ...core.errors import SnowError
-from ...core.agent_runtime.events import SessionSwitched, TurnCommitted
+from ...core.agent_runtime import SessionSwitched, TurnCommitted
 from ...core.model_transport import prepare_model_sdk
 from .background_ui import post_orphaned_bg_note, refresh_bg_strip, run_bg_command
 from .command_output import format_queue_preview, format_usage_detail
