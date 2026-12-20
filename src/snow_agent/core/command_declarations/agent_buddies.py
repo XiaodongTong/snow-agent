@@ -3,7 +3,7 @@
 from .types import ArgDecl, CommandDecl, _flag, _leaf, _value
 
 _NAME = (ArgDecl("NAME", "Buddy name from 'agent buddies list'."),)
-_TOOLS = _value("--tools", "LIST", "Comma-separated read-only tools: Glob,Grep,Read,WebFetch,WebSearch.")
+_TOOLS = _value("--tools", "LIST", "Comma-separated tools: Glob,Grep,Read,WebFetch,WebSearch,Bash,Write,Edit.")
 _FIELDS = (
     _value("--model", "ID", "Configured model ID; omit to follow the current chat model."),
     _value("--color", "HEX", "Display color such as #8B7CF6."),
@@ -54,9 +54,9 @@ AGENT_BUDDIES_REMOVE = _leaf(
     side_effects="Writes buddies.yaml atomically in the configuration directory (0600).",
 )
 AGENT_BUDDIES = CommandDecl(
-    path=("agent", "buddies"), summary="Manage read-only project Buddies.",
+    path=("agent", "buddies"), summary="Manage project companion agents (Buddies).",
     usage="snow-agent agent buddies SUBCOMMAND [OPTIONS]",
-    details=("The built-in mentor is named 'mentor', follows the current chat model and is available even when no buddies.yaml exists. User-defined entries are stored globally in buddies.yaml. Use /buddy in agent chat to enable or disable a Buddy; enabled Buddies follow main replies by default."),
+    details=("The built-in mentor is named 'mentor', follows the current chat model and is available even when no buddies.yaml exists. User-defined entries are stored globally in buddies.yaml. The --tools option accepts Glob,Grep,Read,WebFetch,WebSearch,Bash,Write,Edit; new Buddies default to Glob,Grep,Read. Use /buddy in agent chat to enable or disable a Buddy; enabled Buddies follow main replies by default."),
     examples=("snow-agent agent buddies list", "snow-agent agent buddies update mentor --prompt 'Explain technical terms simply.'"),
     subcommands=(AGENT_BUDDIES_LIST, AGENT_BUDDIES_SHOW, AGENT_BUDDIES_ADD, AGENT_BUDDIES_UPDATE, AGENT_BUDDIES_REMOVE),
 )

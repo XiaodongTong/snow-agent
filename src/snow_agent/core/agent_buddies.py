@@ -1,4 +1,4 @@
-"""Configuration for read-only chat companion agents (Buddies)."""
+"""Configuration for chat companion agents (Buddies)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,9 @@ import yaml
 from .config import resolve_config_dir
 
 CONFIG_FILENAME = "buddies.yaml"
-ALLOWED_TOOLS = frozenset({"Glob", "Grep", "Read", "WebFetch", "WebSearch"})
+ALLOWED_TOOLS = frozenset({
+    "Glob", "Grep", "Read", "WebFetch", "WebSearch", "Bash", "Write", "Edit",
+})
 DEFAULT_COLORS = ("#8B7CF6", "#2DD4BF", "#F4B942", "#E879A8", "#56A7D8")
 DEFAULT_NAME = "mentor"
 DEFAULT_PROMPT = (
@@ -83,7 +85,7 @@ def load_buddies(config_dir: str | Path | None = None) -> tuple[BuddyConfig, ...
         requested = {
             value.casefold() for value in raw_tools if isinstance(value, str)
         } if isinstance(raw_tools, list) else set()
-        tools = tuple(tool for tool in ("Glob", "Grep", "Read", "WebFetch", "WebSearch")
+        tools = tuple(tool for tool in ("Glob", "Grep", "Read", "WebFetch", "WebSearch", "Bash", "Write", "Edit")
                       if tool.casefold() in requested)
         result.append(BuddyConfig(
             name=name, model=model.strip() if isinstance(model, str) else None, color=color,
@@ -189,7 +191,7 @@ def manage_buddies(action: str, *, name: str | None = None, model: str | None = 
                 name, model, color if color is not None else DEFAULT_COLORS[len(buddies) % len(DEFAULT_COLORS)],
                 tools if tools is not None else ("Glob", "Grep", "Read"),
                 True if on_main_reply is None else on_main_reply,
-                prompt if prompt is not None else "Explain the user's question using read-only project context.",
+                prompt if prompt is not None else "Help with the user's request using the configured tools.",
             ))
             buddies.append(base)
             chosen = base
@@ -235,7 +237,7 @@ def _validated(buddy: BuddyConfig) -> BuddyConfig:
     if not re.fullmatch(r"#[0-9a-fA-F]{6}", buddy.color):
         raise SnowError("invalid_arguments", "Color must use #RRGGBB format.")
     if any(tool not in ALLOWED_TOOLS for tool in buddy.tools):
-        raise SnowError("invalid_arguments", "Buddy tools must be a subset of the supported read-only tools.")
+        raise SnowError("invalid_arguments", "Buddy tools must be a subset of Glob,Grep,Read,WebFetch,WebSearch,Bash,Write,Edit.")
     if not buddy.prompt.strip() or "\x00" in buddy.prompt:
         raise SnowError("invalid_arguments", "Buddy prompt must contain non-blank text.")
     if buddy.model is not None:

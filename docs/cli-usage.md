@@ -489,18 +489,19 @@ snow agent rules remove ID
 
 ### 伴随 Buddy（agent buddies）
 
-Snow 随包提供名为 `mentor` 的只读项目导师 Buddy。它默认关闭，使用当前聊天模型；开启后会跟随主 Agent 的每条回复，解释技术术语、方案步骤和不确定之处。涉及多步过程时可补充 Mermaid 流程图，聊天会沿用现有 Mermaid 离线预览。Buddy 可以读取工作区与有限的主聊天片段，不可写文件、执行命令或委派。
+Snow 随包提供名为 `mentor` 的项目导师 Buddy。它默认关闭，使用当前聊天模型；开启后会跟随主 Agent 的每条回复，解释技术术语、方案步骤和不确定之处。涉及多步过程时可补充 Mermaid 流程图，聊天会沿用现有 Mermaid 离线预览。内置 mentor 默认只启用 `Glob`、`Grep`、`Read`，其默认指令要求只解释、不改文件、不运行命令。
 
 ```bash
 snow agent buddies list
 snow agent buddies show mentor --json
 snow agent buddies update mentor --prompt '用简明中文解释技术概念，并在复杂流程时画 Mermaid。'
 snow agent buddies add glossary --prompt '解释主回复中的技术名词。' --tools Read,Glob,Grep
+snow agent buddies add weekly --prompt '把本周工作整理并追加到 weekly.md。' --tools Read,Write,Edit
 snow agent buddies update glossary --no-follow-main-replies
 snow agent buddies remove glossary
 ```
 
-- `list` / `show` 可查看内置 mentor 与 `buddies.yaml` 中的自定义 Buddy。新增 Buddy 默认跟随主回复，省略 `--model` 时使用当前聊天模型；显式模型 ID 必须存在于 `agent models` 清单中。工具只能从 `Glob,Grep,Read,WebFetch,WebSearch` 中选择。
+- `list` / `show` 可查看内置 mentor 与 `buddies.yaml` 中的自定义 Buddy。新增 Buddy 默认跟随主回复，省略 `--model` 时使用当前聊天模型；显式模型 ID 必须存在于 `agent models` 清单中。`--tools` 可从 `Glob,Grep,Read,WebFetch,WebSearch,Bash,Write,Edit` 中选择；未指定时新增 Buddy 仍默认只启用 `Glob,Grep,Read`。工具范围只决定可见和可执行的工具，Buddy 指令仍需说明要完成的工作。
 - `update mentor` 会在 `buddies.yaml` 中保存 mentor 的覆盖配置；删除该配置项后，内置默认重新生效。Buddy 配置全局存放在 Snow 配置目录，命令支持 `--json`。正在运行的聊天在下一次新建或恢复会话时读取 CLI 修改。
 - 聊天内 `/buddy` 开启或关闭默认 mentor，`/buddy NAME` 操作指定 Buddy；启用的 Buddy 自动解释主回复。`/ask [NAME] <问题>` 可随时向已启用 Buddy 单独提问。切换会话或退出时 Buddy 一并关闭。
 
