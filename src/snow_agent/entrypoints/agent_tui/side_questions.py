@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from time import monotonic
 from typing import Any
 
@@ -20,6 +21,7 @@ from ...core.agent_runtime import (
 )
 from ...core.errors import SnowError
 from ...core.agent_buddies import BuddyConfig
+from ...core.agent_events import TurnCancelled, TurnFailed, TurnFinished
 from .activity_group import ActivityGroup
 from .history_replay import BlockCollector
 from .markdown_render import page_width, wrap_styled_cells
@@ -108,15 +110,21 @@ class SideQuestions:
         )
         collector.attach(writer)
         writer.final_only = host._writer.final_only
-        writer.begin_turn(f"{command} {question}".rstrip())
+        if buddy is None:
+            writer.begin_turn(f"{command} {question}".rstrip())
         if not question:
-            collector.emit(f"  └ Usage: {command} <question>")
+            if buddy is None:
+                collector.emit(f"  └ Usage: {command} <question>")
             host._turn_tail.show_independent(block)
             return
 
         def observe(event: RuntimeEvent) -> Any:
             if isinstance(event, TurnEventObserved):
                 return show(event)
+            if buddy is not None:
+                if isinstance(event, TurnEnded):
+                    writer.finish_turn()
+                return None
             if isinstance(event, TurnStarted) and event.background_delivery is not None:
                 writer.show_background_completed(event.background_delivery)
             elif isinstance(event, BackgroundCompleted):
@@ -130,6 +138,17 @@ class SideQuestions:
             self._dirty = True
 
         async def show(event: TurnEventObserved) -> None:
+            if buddy is not None:
+                if isinstance(event.event, TurnFinished):
+                    # A Buddy contributes one final answer. Its thoughts,
+                    # intermediate narration, tool activity and file notes
+                    # stay out of the side panel and display history.
+                    await writer.show_event(replace(event.event, files=()))
+                    self._dirty = True
+                elif isinstance(event.event, (TurnFailed, TurnCancelled)):
+                    await writer.show_event(event.event)
+                    self._dirty = True
+                return
             writer.final_only = host._writer.final_only
             await writer.show_event(event.event)
             self._dirty = True
