@@ -126,43 +126,55 @@ def save_decision_model(
     return path
 
 
+def _read_workspaces(path: Path) -> dict[str, list[str]]:
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (ValueError, yaml.YAMLError) as err:
+        raise OSError(f"Cannot read Buddy state from {path}.") from err
+    if raw is None or raw == {}:
+        return {}
+    workspaces = raw.get("workspaces") if isinstance(raw, dict) else None
+    if not isinstance(workspaces, dict) or any(
+        not isinstance(key, str) or not isinstance(names, list)
+        or not all(isinstance(name, str) for name in names)
+        for key, names in workspaces.items()
+    ):
+        raise OSError(f"Invalid Buddy state in {path}.")
+    return workspaces
+
+
 def load_active_buddies(workspace: str | Path, config_dir: str | Path | None = None) -> frozenset[str]:
     """Return enabled Buddy names for one resolved workspace."""
     path = resolve_config_dir(config_dir) / STATE_FILENAME
     workspace_key = str(Path(workspace).expanduser().resolve())
     try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, OSError, yaml.YAMLError):
+        names = _read_workspaces(path).get(workspace_key, ())
+    except OSError:
         return frozenset()
-    if not isinstance(raw, dict) or not isinstance(raw.get("workspaces"), dict):
-        return frozenset()
-    names = raw["workspaces"].get(workspace_key, ())
-    if not isinstance(names, list):
-        return frozenset()
-    return frozenset(name.casefold() for name in names if isinstance(name, str))
+    return frozenset(name.casefold() for name in names)
 
 
 def save_active_buddies(
     workspace: str | Path, names: set[str] | frozenset[str], config_dir: str | Path | None = None,
+    *, previous: set[str] | frozenset[str] | None = None,
 ) -> None:
-    """Persist enabled Buddy names for one resolved workspace."""
+    """Replace a workspace selection, or merge just the changes from a chat's previous selection."""
     from .config_yaml import atomic_write_yaml, locked_yaml
 
     path = resolve_config_dir(config_dir) / STATE_FILENAME
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     workspace_key = str(Path(workspace).expanduser().resolve())
+    selected = {name.casefold() for name in names}
     with locked_yaml(path, STATE_FILENAME + ".lock"):
-        try:
-            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            raw = None
-        except (OSError, yaml.YAMLError) as err:
-            raise OSError(f"Cannot read Buddy state from {path}.") from err
-        workspaces = raw.get("workspaces") if isinstance(raw, dict) else None
-        if not isinstance(workspaces, dict):
-            workspaces = {}
-        if names:
-            workspaces[workspace_key] = sorted({name.casefold() for name in names})
+        workspaces = _read_workspaces(path)
+        if previous is not None:
+            before = {name.casefold() for name in previous}
+            current = {name.casefold() for name in workspaces.get(workspace_key, ())}
+            selected = (current - (before - selected)) | (selected - before)
+        if selected:
+            workspaces[workspace_key] = sorted(selected)
         else:
             workspaces.pop(workspace_key, None)
         atomic_write_yaml(path, yaml.safe_dump({"workspaces": workspaces}, sort_keys=True, allow_unicode=True))
@@ -175,7 +187,7 @@ def load_buddies(config_dir: str | Path | None = None) -> tuple[BuddyConfig, ...
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return (default_buddy(),)
-    except (OSError, yaml.YAMLError):
+    except (OSError, ValueError, yaml.YAMLError):
         return (default_buddy(),)
     if not isinstance(raw, dict) or not isinstance(raw.get("buddies"), list):
         return (default_buddy(),)
@@ -206,7 +218,7 @@ def load_buddies(config_dir: str | Path | None = None) -> tuple[BuddyConfig, ...
                       if tool.casefold() in requested)
         result.append(BuddyConfig(
             name=name, model=model.strip() if isinstance(model, str) else None, color=color,
-            tools=tools, on_main_reply=bool(item.get("on_main_reply", True)),
+            tools=tools, on_main_reply=item.get("on_main_reply", True) is True,
             prompt=prompt.strip(), activation_prompt=activation_prompt.strip(),
         ))
     if DEFAULT_NAME.casefold() not in names:

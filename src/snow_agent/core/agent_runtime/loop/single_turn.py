@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -174,15 +175,17 @@ async def stream_single_turn(
     claimed = False
     terminal: TurnEvent | None = None
     try:
-        stream = _open_turn_stream(session, persistence, turn, api_key)
-        claimed = True
-        async for event in stream:
-            if not is_active():
-                _record(TurnExecutionResult(outcome="cancelled"))
-                return
-            yield event, True
-            if isinstance(event, (TurnFinished, TurnFailed, TurnCancelled)):
-                terminal = event
+        # Closing a runtime can invalidate the turn while the model is streaming.
+        # Join the stream's cleanup before releasing its tools.
+        async with aclosing(_open_turn_stream(session, persistence, turn, api_key)) as stream:
+            claimed = True
+            async for event in stream:
+                if not is_active():
+                    _record(TurnExecutionResult(outcome="cancelled"))
+                    return
+                yield event, True
+                if isinstance(event, (TurnFinished, TurnFailed, TurnCancelled)):
+                    terminal = event
     except SnowError as err:
         if not claimed and turn.initial_notifications:
             requeue_unclaimed(turn.initial_notifications)

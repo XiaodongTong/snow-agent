@@ -54,6 +54,7 @@ class SessionSwitcher:
         emit_state: Callable[[], None],
         check_allowed: Callable[[str], None],
         close_children: Callable[[], Awaitable[None]],
+        close_idle_buddies: Callable[[], None],
         refresh_usage_snapshot: Callable[[], None],
         set_tools_mode: Callable[[str], None],
         terminate_all_background: Callable[..., None],
@@ -71,6 +72,7 @@ class SessionSwitcher:
         self.emit_state = emit_state
         self.check_allowed = check_allowed
         self.close_children = close_children
+        self.close_idle_buddies = close_idle_buddies
         self.refresh_usage_snapshot = refresh_usage_snapshot
         self.set_tools_mode = set_tools_mode
         self.terminate_all_background = terminate_all_background
@@ -252,6 +254,7 @@ class SessionSwitcher:
         old_tools = self.binding.tools
         old_owns_tools = self.binding.owns_tools
 
+        self.close_idle_buddies()
         self.activity.invalidate()
         self.binding.unbind_interaction(cancel=True)
         self.view.pending_interaction = None
@@ -342,6 +345,7 @@ class SessionSwitcher:
         prev_persisted = self.binding.info.persisted
         had_goal = self.goal.machine is not None
 
+        self.close_idle_buddies()
         self.activity.invalidate()
         self.binding.unbind_interaction(cancel=True)
         self.view.pending_interaction = None
