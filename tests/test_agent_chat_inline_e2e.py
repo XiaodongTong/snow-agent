@@ -3048,6 +3048,10 @@ def test_inline_task_list_details_and_return_to_chat(tmp_path: Path, snow_config
     cli = PtyCli(["agent", "chat"], env=_chat_env(snow_config, endpoints), cwd=workspace)
     try:
         _wait_plain_after(cli, _IDLE_FRAME_RE, 0)
+        _submit(cli, "/task codex")
+        _wait_plain(cli, "⎿  Usage: /task <agent> <prompt>")
+        cli.send(_CTRL_C)
+        _wait_plain(cli, "Draft cleared")
         _submit(cli, "/task-list")
         _wait_plain(cli, "Check project")
         cli.send("\r")

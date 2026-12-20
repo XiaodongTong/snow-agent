@@ -10,19 +10,27 @@ from typing import Any
 from rich.text import Text
 
 from ...core import services
+from ...core.agent_adapters import adapter_registry
 from ...core.agent_plan import PLAN
 from ...core.delegation import MAX_TITLE_LENGTH
 from ...core.errors import SnowError
+from .commands import TASK_USAGE
+from .presentation import muted
 from .task_picker import TaskScreen
 
-_USAGE = "/task AGENT [--workflow coding|free] [--model ID] [--reasoning LEVEL] TEXT"
+
+class IncompleteTask(ValueError):
+    """The draft still needs a delegation target or a prompt."""
+
+    def __init__(self) -> None:
+        super().__init__(f"Usage: {TASK_USAGE}")
 
 
 def parse_submission(argument: str) -> dict[str, str]:
     """Parse leading options only. Quotes, flags and spacing in TEXT are literal."""
     words = argument.split(None, 1)
-    if len(words) < 2 or words[0].startswith("-"):
-        raise ValueError(f"Usage: {_USAGE}")
+    if len(words) < 2 or words[0] not in adapter_registry():
+        raise IncompleteTask()
     agent, text = words
     options = {}
     while text.startswith("--"):
@@ -31,17 +39,19 @@ def parse_submission(argument: str) -> dict[str, str]:
             text = rest[0] if rest else ""
             break
         if flag not in ("--model", "--reasoning", "--workflow"):
-            raise ValueError(f"Unknown option {flag}. Usage: {_USAGE}")
+            raise ValueError(f"Unknown option {flag}. Usage: {TASK_USAGE}")
         key = flag[2:]
         if key in options:
             raise ValueError(f"Duplicate option {flag}.")
-        if not rest or rest[0].startswith("--"):
-            raise ValueError(f"{flag} needs a value. Usage: {_USAGE}")
+        if not rest:
+            raise IncompleteTask()
+        if rest[0].startswith("--"):
+            raise ValueError(f"{flag} needs a value. Usage: {TASK_USAGE}")
         value, *remaining = rest[0].split(None, 1)
         options[key] = value
         text = remaining[0] if remaining else ""
     if not text:
-        raise ValueError(f"Usage: {_USAGE}")
+        raise IncompleteTask()
     title = " ".join(text.split())
     if len(title) > MAX_TITLE_LENGTH:
         title = title[: MAX_TITLE_LENGTH - 1].rstrip() + "…"
@@ -49,13 +59,16 @@ def parse_submission(argument: str) -> dict[str, str]:
 
 
 def submit_task(app: Any, argument: str) -> None:
-    if app._chat.mode == PLAN:
-        app._writer.post_line("Plan is read-only. Use shift+tab to delegate in Auto.", "error")
-        return
     try:
         params = parse_submission(argument)
+    except IncompleteTask as err:
+        app._writer.post_result(f"❯ /task {argument}".rstrip(), [muted(f"⎿  {err}")])
+        return
     except ValueError as err:
         app._writer.post_line(str(err), "error")
+        return
+    if app._chat.mode == PLAN:
+        app._writer.post_line("Plan is read-only. Use shift+tab to delegate in Auto.", "error")
         return
     cwd = app.workspace_path
     draft = app._input.draft
