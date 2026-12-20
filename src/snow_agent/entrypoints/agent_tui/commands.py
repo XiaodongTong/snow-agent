@@ -5,6 +5,7 @@ from __future__ import annotations
 TASK_USAGE = "/task <agent> <prompt>"
 
 SIDE_COMMANDS = ("/btw", "/side")
+COMPANION_COMMANDS = ("/buddy", "/ask")
 
 
 def side_command(text: str) -> str | None:
@@ -158,6 +159,8 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
         }
         for name in SIDE_COMMANDS
     ),
+    {"name": "/buddy", "action": "_command_buddy", "usage": "/buddy [name]", "completion": "/buddy ", "description": "toggle a read-only companion agent"},
+    {"name": "/ask", "action": "_command_ask", "usage": "/ask [name] <question>", "completion": "/ask ", "description": "ask an active companion agent"},
     {
         "name": "/exit",
         "action": "_command_exit",

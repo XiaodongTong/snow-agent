@@ -53,6 +53,10 @@ def side_spec(
     config_path: Path | None,
     factory: Callable[..., Any] | None,
     streaming: str,
+    *,
+    model_id: str | None = None,
+    allowed_tools: frozenset[str] | None = None,
+    prompt: str | None = None,
 ) -> RuntimeSpec:
     """Create fresh tools, inbox and history, retaining the parent's mode at submission."""
     mode = binding.mode
@@ -63,7 +67,7 @@ def side_spec(
             root,
             model_config_path=config,
             mode=mode,
-            allowed=READ_ONLY_TOOLS | {"Bash"},
+            allowed=allowed_tools if allowed_tools is not None else READ_ONLY_TOOLS | {"Bash"},
             interactive=False,
         )
 
@@ -74,13 +78,14 @@ def side_spec(
             tools,
             thinking=thinking,
             primer=(primer or "") + reference,
-            system_prompt=_SIDE_PROMPT,
+            system_prompt=_SIDE_PROMPT if prompt is None else DEFAULT_SYSTEM_PROMPT + "\n" + prompt,
             chat_rules=True,
         )
 
     return RuntimeSpec(
         capabilities=replace(ONESHOT_CAPABILITIES, chat_rules=True),
         entry=binding.entry,
+        model_id=model_id,
         thinking=binding.thinking,
         cwd=binding.cwd,
         config_path=config_path,
