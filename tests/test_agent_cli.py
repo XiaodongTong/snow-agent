@@ -1574,6 +1574,17 @@ def test_setup_minimax_first_party_saves_retained_m27(
                         "reasoning": True,
                         "reasoning_options": [{"type": "effort", "values": ["low", "high"]}],
                     },
+                    "MiniMax-M3.1-Flash": {
+                        "name": "MiniMax-M3.1-Flash",
+                        "family": "minimax-m-flash",
+                        "release_date": "2026-10-19",
+                        "reasoning": True,
+                        "tool_call": True,
+                        "reasoning_options": [
+                            {"type": "effort", "values": ["low", "medium", "high"]}
+                        ],
+                        "limit": {"context": 1000000},
+                    },
                 },
             }
         }
@@ -1590,6 +1601,7 @@ def test_setup_minimax_first_party_saves_retained_m27(
                         "MiniMax-M2.7",
                         "MiniMax-M2.7-highspeed",
                         "MiniMax-M4",
+                        "MiniMax-M3.1-Flash",
                     )
                 ]
             )
@@ -1620,16 +1632,26 @@ def test_setup_minimax_first_party_saves_retained_m27(
     )
     assert code == 0
     # The retired generations and the -highspeed variant drop; the retained
-    # id keeps its catalog metadata: reasoning without thinking levels.
-    assert [model["id"] for model in payload["models"]] == ["MiniMax-M4", "MiniMax-M2.7"]
-    assert payload["models"][1]["reasoning"] is True
-    assert payload["models"][1]["reasoning_options"] == []
+    # id is saved as the id to send, offering the thinking levels of the
+    # MiniMax-M3.1-Flash the provider serves it with.
+    flash_options = [{"type": "effort", "values": ["low", "medium", "high"]}]
+    assert [model["id"] for model in payload["models"]] == [
+        "MiniMax-M4",
+        "MiniMax-M3.1-Flash",
+        "MiniMax-M2.7",
+    ]
+    assert payload["models"][2]["reasoning"] is True
+    assert payload["models"][2]["reasoning_options"] == flash_options
 
     doc = yaml.safe_load((snow_config / "models.yaml").read_text(encoding="utf-8"))
     models_doc = doc["providers"][0]["models"]
-    assert [model["id"] for model in models_doc] == ["MiniMax-M4", "MiniMax-M2.7"]
-    assert models_doc[1]["reasoning"] is True
-    assert "reasoning_options" not in models_doc[1]
+    assert [model["id"] for model in models_doc] == [
+        "MiniMax-M4",
+        "MiniMax-M3.1-Flash",
+        "MiniMax-M2.7",
+    ]
+    assert models_doc[2]["reasoning"] is True
+    assert models_doc[2]["reasoning_options"] == flash_options
 
 
 

@@ -8,6 +8,7 @@ with fakes, so no network access happens. Async entry points run through
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from datetime import date
 from types import SimpleNamespace
 from typing import Any
@@ -1098,6 +1099,11 @@ def test_catalog_fallback_applies_variant_rules(
 # ---- retained first-party ids ------------------------------------------------------
 
 
+_FLASH_EFFORT: tuple[Mapping[str, Any], ...] = (
+    {"type": "effort", "values": ["low", "medium", "high", "xhigh", "max"]},
+)
+
+
 def _minimax_catalog_models(*, m27_deprecated: bool = True) -> list[CatalogModel]:
     """A MiniMax-shaped catalog slice: the ``minimax-m`` line and its flash line."""
 
@@ -1107,14 +1113,16 @@ def _minimax_catalog_models(*, m27_deprecated: bool = True) -> list[CatalogModel
         family: str,
         release_date: str,
         deprecated: bool = False,
+        reasoning_options: tuple[Mapping[str, Any], ...] = (),
+        context_length: int = 204800,
     ) -> CatalogModel:
         return CatalogModel(
             id=model_id,
             name=model_id,
             reasoning=True,
-            reasoning_options=(),
+            reasoning_options=reasoning_options,
             tool_call=True,
-            context_length=204800,
+            context_length=context_length,
             deprecated=deprecated,
             family=family,
             release_date=release_date,
@@ -1136,7 +1144,13 @@ def _minimax_catalog_models(*, m27_deprecated: bool = True) -> list[CatalogModel
         ),
         model("MiniMax-M3", family="minimax-m", release_date="2026-06-01", deprecated=True),
         model("MiniMax-M4", family="minimax-m", release_date="2026-12-03"),
-        model("MiniMax-M3.1-Flash", family="minimax-m-flash", release_date="2026-10-19"),
+        model(
+            "MiniMax-M3.1-Flash",
+            family="minimax-m-flash",
+            release_date="2026-10-19",
+            reasoning_options=_FLASH_EFFORT,
+            context_length=1000000,
+        ),
     ]
 
 
@@ -1182,8 +1196,8 @@ def test_minimax_first_party_keeps_retained_m27(
 ) -> None:
     models = _discover_minimax(monkeypatch, catalog_provider_id=catalog_provider_id)
     # MiniMax-M2.7 survives the deprecation mark and the minimax-m fold on
-    # every MiniMax first-party provider, on its own catalog metadata; the
-    # other retired generations and the -highspeed variant still drop.
+    # every MiniMax first-party provider; the other retired generations and
+    # the -highspeed variant still drop.
     assert [model.id for model in models] == [
         "MiniMax-M4",
         "MiniMax-M3.1-Flash",
@@ -1193,7 +1207,9 @@ def test_minimax_first_party_keeps_retained_m27(
     assert retained.source == "endpoint"
     assert retained.name == "MiniMax-M2.7"
     assert retained.reasoning is True
-    assert retained.reasoning_options == ()
+    # The provider serves the id with MiniMax-M3.1-Flash, so the id offers
+    # that model's thinking levels; name, release date and window stay its own.
+    assert retained.reasoning_options == _FLASH_EFFORT
     assert retained.release_date == "2026-03-18"
     assert retained.context_window == 204800
 
@@ -1234,10 +1250,60 @@ def test_catalog_fallback_keeps_retained_m27(monkeypatch: pytest.MonkeyPatch) ->
             catalog_provider_id="minimax-cn",
         )
     )
-    # The fallback list applies the same exception as the endpoint listing.
+    # The fallback list applies the same exception as the endpoint listing,
+    # the routed model's thinking levels included.
     assert [model.id for model in models] == [
         "MiniMax-M4",
         "MiniMax-M3.1-Flash",
         "MiniMax-M2.7",
     ]
     assert all(model.source == "catalog" for model in models)
+    assert models[2].reasoning_options == _FLASH_EFFORT
+    assert models[2].context_window == 204800
+
+
+def test_retained_m27_without_routed_model_keeps_its_own_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_anthropic_listing(
+        monkeypatch,
+        lambda request: httpx2.Response(
+            200, json={"data": [{"id": item} for item in _MINIMAX_LISTING]}
+        ),
+    )
+    models = asyncio.run(
+        discover_models(
+            protocol="anthropic",
+            base_url="https://api.minimax.cn/anthropic/v1",
+            api_key="k",
+            catalog_models=[
+                model
+                for model in _minimax_catalog_models()
+                if model.id != "MiniMax-M3.1-Flash"
+            ],
+            catalog_provider_id="minimax-cn",
+        )
+    )
+    # The catalog does not list the routed model: the retained id falls back
+    # to its own record, which carries no thinking levels.
+    assert [model.id for model in models] == ["MiniMax-M4", "MiniMax-M2.7"]
+    assert models[1].reasoning is True
+    assert models[1].reasoning_options == ()
+
+
+def test_routed_levels_reach_the_retained_id_only() -> None:
+    catalog = {model.id: model for model in _minimax_catalog_models()}
+    m27, m4 = catalog["MiniMax-M2.7"], catalog["MiniMax-M4"]
+    retained = frozenset({"MiniMax-M2.7"})
+
+    def metadata(model_id: str, kept: frozenset[str]) -> tuple[bool, tuple[Any, ...]]:
+        return provider_models._reasoning_metadata(
+            model_id, catalog[model_id], catalog, retained=kept
+        )
+
+    # Only the id retained for this provider is routed; another id on the
+    # same provider, or the same id on a provider that does not route it,
+    # keeps its own record.
+    assert metadata("MiniMax-M2.7", retained) == (True, _FLASH_EFFORT)
+    assert metadata("MiniMax-M2.7", frozenset()) == (True, ())
+    assert metadata("MiniMax-M4", retained) == (True, ())

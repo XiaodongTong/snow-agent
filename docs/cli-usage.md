@@ -450,7 +450,7 @@ printf '%s\n' "$VLLM_KEY" | snow-agent agent setup --provider my-vllm --protocol
    - 带日期的快照 id（如 `gpt-4.1-2025-04-14`）在其无日期别名也在清单中时剔除（别名代表该代）；快照没有自有目录记录时继承别名的目录记录再应用同样规则；
    - id 完整分段命中非对话产品词（audio、healthcare、tts、whisper、transcribe、diarize、embedding、embeddings、embed、rerank、reranker、realtime、live、moderation、guard、image、video、sora、dall）的模型剔除，不论目录是否收录；目录标记 `deprecated` 或非文本对话（无工具调用）的模型剔除；
    - 同一目录模型族（`family`）内的旧代折叠为最新在售代；末段含字母的限定词变体（`-healthcare`、`-highspeed`、`-pro`、`-preview` 等，末尾 `@region` 标记先忽略）是同代变体，折叠与排序使用其基座（前缀 id，须已收录且同族）的发布日期——变体排在基座之后、也不会把基座挤掉，旧代的变体随基座一代一起折叠；纯数字后缀（`-5`、`-0813`、ISO 日期）是新一代或快照，折叠行为照旧；目录未收录的限定词变体若基座已收录，只继承基座的弃用状态、族与发布日期，不继承名称与思考强度等能力元数据；
-   - 唯一的例外是 MiniMax 第一方目录供应商（`minimax`、`minimax-coding-plan`、`minimax-cn`、`minimax-cn-coding-plan`）下的 `MiniMax-M2.7`：供应商已下线该模型，但对老套餐用户照旧服务（请求路由到 M3.1 一代、按 M2.7 套餐计费），因此该 id 原样保留、请求照原 id 发送——不因目录 `deprecated` 标记剔除，也不随 `minimax-m` 族折叠；元数据沿用目录记录，目录没有思考档位就不带，上下文窗口同样是 M2.7 的 204,800——端点按该 id 限制输入（超出即拒绝），路由到 M3.1 一代不改变窗口。其他已淘汰模型、限定词变体（如 `MiniMax-M2.7-highspeed`）与其他供应商不适用；
+   - 唯一的例外是 MiniMax 第一方目录供应商（`minimax`、`minimax-coding-plan`、`minimax-cn`、`minimax-cn-coding-plan`）下的 `MiniMax-M2.7`：供应商已下线该模型，但对老套餐用户照旧服务（请求路由到 `MiniMax-M3.1-Flash`、按 M2.7 套餐计费），因此该 id 原样保留、请求照原 id 发送——不因目录 `deprecated` 标记剔除，也不随 `minimax-m` 族折叠；思考档位取路由目标 `MiniMax-M3.1-Flash` 的目录记录（M2.7 自己的记录没有档位；目录未收录该模型时沿用自身记录、不带档位），其余元数据沿用自身记录，上下文窗口同样是 M2.7 的 204,800——端点按该 id 限制输入（超出即拒绝），路由到 M3.1-Flash 不改变窗口。其他已淘汰模型、限定词变体（如 `MiniMax-M2.7-highspeed`）与其他供应商不适用；
    - 目录未收录的模型在自建端点上一律保留；在目录供应商下，仅当目录已收录的模型数不足未收录模型数的两倍时保留（此时目录显然没有覆盖该端点）；
    - 结果按目录 `release_date` 新到旧排序（无日期者殿后）。
 
