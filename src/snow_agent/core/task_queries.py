@@ -737,3 +737,51 @@ def show_task(task_id: str, *, store: TaskStore | None = None) -> dict[str, Any]
         f"Task {task_id!r} does not exist on this execution device.",
         next_steps=("Run 'snow-agent task list' (or 'task list --type history').",),
     )
+
+
+def local_task_detail(*, cwd: str, task_id: str | None = None) -> dict[str, Any]:
+    """Inspect one local task, defaulting to the newest submission in the workspace.
+
+    Keep report text local. The standard task view also travels over paired RPC
+    and in submit receipts, neither of which needs the implementation summary.
+    """
+    store = TaskStore()
+    if task_id is None:
+        store.init()
+        project = normalize_project(cwd)
+        live = store.page_tasks(project_key=project, limit=1)
+        archived = task_archive.page_archived(store, project_key=project, limit=1)
+        latest = max(live + archived, key=lambda row: row["seq"], default=None)
+        if latest is None:
+            raise SnowError("task_not_found", "No tasks in this workspace yet.")
+        task_id = latest["task_id"]
+
+    view = show_task(task_id, store=store)
+    stage = "done" if is_free_workflow(view["workflow"]) else "implemented"
+    if view.get("archived"):
+        directory = Path(view["archive_path"])
+        try:
+            reports = json.loads((directory / "reports.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return view
+        if not isinstance(reports, list):
+            return view
+        report = next(
+            (r for r in reversed(reports) if isinstance(r, dict) and r.get("stage") == stage),
+            None,
+        )
+        evidence = directory / "evidence"
+    else:
+        report = store.latest_report(task_id, stage)
+        evidence = store.evidence_dir(task_id)
+    if not report or not isinstance(report.get("evidence_path"), str):
+        return view
+    try:
+        data = task_contract.read_evidence_file(evidence / Path(report["evidence_path"]).name)
+    except SnowError:
+        return view
+    if isinstance(data.get("summary"), str):
+        view["summary"] = data["summary"]
+    if view.get("archived") and data.get("tests_passed") is True:
+        view["validation"] = [{"source": "agent", "status": "passed", "summary": data.get("tests")}]
+    return view

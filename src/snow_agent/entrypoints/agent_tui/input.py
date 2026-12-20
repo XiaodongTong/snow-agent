@@ -94,6 +94,7 @@ class ChatInput(ImageTextArea):
         self.menu_open = False
         self._candidates: tuple[dict[str, str], ...] = CHAT_COMMANDS
         self._matches: list[dict[str, str]] = []
+        self._menu_navigated = False
         self._menu_index = 0
         self._menu_start = 0
         self._image_number = 0
@@ -413,6 +414,7 @@ class ChatInput(ImageTextArea):
         self._hist_pos = None
 
     def sync_menu(self) -> None:
+        self._menu_navigated = False
         text = self.text
         active = text.startswith("/") and not text.startswith("\\") and "\n" not in text
         if not active or self.images:
@@ -487,6 +489,7 @@ class ChatInput(ImageTextArea):
             return
         count = len(self._matches)
         self._menu_index = (self._menu_index + delta) % count
+        self._menu_navigated = True
         self._render_menu()
 
     def _menu_completion(self, cmd: dict[str, str]) -> str:
@@ -500,9 +503,9 @@ class ChatInput(ImageTextArea):
         text = self.text.strip()
         token = text.split(" ", 1)[0]
         known = {cmd["name"] for cmd in self._candidates}
-        if token in known:
-            # A complete command (possibly with an argument) wins over the
-            # highlighted candidate so "/model ID" switches directly.
+        if token in known and (text != token or not self._menu_navigated):
+            # Explicit navigation on a bare prefix may pick a longer command
+            # (e.g. /task → /task-list). Never discard a typed argument.
             self.close_menu()
             self._actions.execute_command(text)
             return

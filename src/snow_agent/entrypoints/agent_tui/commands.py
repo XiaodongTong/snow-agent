@@ -41,6 +41,31 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
         "description": "inspect or stop background commands",
     },
     {
+        "name": "/task",
+        "action": "_command_task",
+        "usage": "/task AGENT TEXT",
+        "completion": "/task ",
+        "description": "delegate locally · --workflow coding|free · --model · --reasoning",
+    },
+    {
+        "name": "/task-list",
+        "action": "_command_task_list",
+        "usage": "/task-list [all]",
+        "description": "browse queued and active tasks (all: every workspace)",
+    },
+    {
+        "name": "/task-show",
+        "action": "_command_task_show",
+        "usage": "/task-show [ID]",
+        "description": "inspect a task or the latest in this workspace",
+    },
+    {
+        "name": "/task-history",
+        "action": "_command_task_history",
+        "usage": "/task-history [all]",
+        "description": "browse finished tasks (all: every workspace)",
+    },
+    {
         "name": "/project",
         "action": "_command_project",
         "usage": "/project",

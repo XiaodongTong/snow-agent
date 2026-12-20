@@ -3033,3 +3033,36 @@ def test_inline_wide_rows_keep_their_breaks_from_live_page_to_scrollback(
     finally:
         cli.close()
         endpoints.stop()
+
+
+def test_inline_task_list_details_and_return_to_chat(tmp_path: Path, snow_config: Path) -> None:
+    from snow_agent.core import delegation
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    task = delegation.submit_task(
+        cwd=str(workspace), agent="snow", workflow="free", input_text="Check project",
+        title="Check project", idempotency_key="inspect",
+    )
+    endpoints = LocalEndpoints()
+    cli = PtyCli(["agent", "chat"], env=_chat_env(snow_config, endpoints), cwd=workspace)
+    try:
+        _wait_plain_after(cli, _IDLE_FRAME_RE, 0)
+        _submit(cli, "/task-list")
+        _wait_plain(cli, "Check project")
+        cli.send("\r")
+        _wait_plain(cli, "Workflow")
+        _wait_plain(cli, task["task_id"])
+        pos = len(_plain(cli))
+        cli.send(_CTRL_C)
+        _wait_plain_after(cli, "enter details", pos)
+        pos = len(_plain(cli))
+        cli.send(_ESC)
+        _wait_plain_after(cli, _IDLE_FRAME_RE, pos)
+        _submit(cli, "/exit")
+        assert cli.wait_exit(timeout=10) == 0
+        assert endpoints.chat_requests == []
+        _assert_clean_exit_tail(cli.raw_output())
+    finally:
+        cli.close()
+        endpoints.stop()
