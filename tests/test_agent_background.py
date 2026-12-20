@@ -47,13 +47,14 @@ from snow_agent.core.agent_goal_verify import GoalRunner
 from snow_agent.core.agent_loop import (
     AgentSession,
     BackgroundNotificationDelivered,
+    LoopLimits,
     ToolCallFinished,
     TurnCancelled,
     TurnFailed,
     TurnFinished,
 )
 from snow_agent.core.agent_models import ModelEntry
-from snow_agent.core.agent_tools import WorkspaceTools
+from snow_agent.core.agent_tools import FileChange, WorkspaceTools
 from snow_agent.core.errors import SnowError
 from snow_agent.core.model_adapter import (
     AssistantDone,
@@ -547,6 +548,68 @@ models:
     )
     assert "run-bg-ok" in third_req
     _assert_pid_gone(int((ws / "run.pid").read_text().strip()))
+
+
+def test_backgrounded_command_with_clipped_result_still_reports_late_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A backgrounded Bash call whose result the loop clipped (``data`` is plain
+    text, not an object) is still observed around its process group: the
+    foreground part lands in the turn that started it, the writes after the exit
+    in the turn that receives the completion."""
+    call_bg = AdapterToolCall(
+        call_id="c_bg",
+        name="Bash",
+        arguments={
+            "command": (
+                "head -c 70000 /dev/zero | tr '\\0' x; echo $$ > run.pid; "
+                "sleep 1.4; echo ready > late.txt; echo run-bg-ok"
+            ),
+            "background": True,
+        },
+    )
+    adapter = _ScriptedAdapter(
+        [
+            _tool_step(call_bg),
+            _reply_step("started in background"),
+            _reply_step("late.txt is ready"),
+        ]
+    )
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry, *_args: adapter)
+    # Bash keeps its own envelope at 60 KiB, under the loop's default 64 KiB
+    # bound: only a smaller bound makes the loop clip the result to plain text.
+    tools = WorkspaceTools(tmp_path)
+    session = AgentSession(ENTRY, tools, limits=LoopLimits(max_tool_result_bytes=500))
+
+    async def run() -> tuple[list[Any], list[Any], BackgroundNotification]:
+        first = await _collect_turn(session, "run noisy check")
+        assert await session.background.wait_for_change(timeout=5)
+        notification = tools.background.pop_next_delivery()
+        second = [
+            ev async for ev in session.run_turn(
+                format_background_notification(notification), "k",
+                initial_notifications=(notification,),
+            )
+        ]
+        return first, second, notification
+
+    try:
+        first, second, notification = asyncio.run(run())
+        assert isinstance(first[-1], TurnFinished) and isinstance(second[-1], TurnFinished)
+        assert notification.exit_code == 0 and "run-bg-ok" in notification.stdout
+        # The premise: the loop clipped the oversized result, so ``data`` is text.
+        clipped = json.loads(next(
+            part.content
+            for message in adapter.requests[1]
+            for part in message.parts
+            if isinstance(part, ToolResultPart)
+        ))
+        assert clipped["truncated"] is True and isinstance(clipped["data"], str)
+        assert first[-1].files == (FileChange("run.pid", "created"),)
+        assert second[-1].files == (FileChange("late.txt", "created"),)
+        _assert_pid_gone(int((tmp_path / "run.pid").read_text().strip()))
+    finally:
+        tools.close()
 
 
 # ---- Goal loop integration --------------------------------------------------

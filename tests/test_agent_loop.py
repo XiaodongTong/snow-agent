@@ -19,7 +19,7 @@ import json
 import os
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -3549,3 +3549,130 @@ def test_budget_does_not_invent_creations_or_lose_direct_writes(tmp_path, monkey
         _tool_request(shell, write), _final("done"),
     ])
     assert _collect(session)[-1].files == (FileChange("new", "created"),)
+
+
+def _request_after(
+    action: Callable[[], None], events: list[Any]
+) -> Callable[[], AsyncIterator[Any]]:
+    """A scripted request that runs ``action`` first, when the request is made.
+
+    ``action`` stands for another process writing to the workspace while the
+    model is busy with the previous tool results.
+    """
+
+    async def stream() -> AsyncIterator[Any]:
+        action()
+        for event in events:
+            yield event
+
+    return stream
+
+
+def _foreign_write(root: Path, name: str) -> Callable[[], None]:
+    """Another process creates ``name`` under ``root``."""
+    def write() -> None:
+        (root / name).write_text("other process", encoding="utf-8")
+
+    return write
+
+
+def test_foreign_writes_outside_bash_windows_are_not_reported(tmp_path, monkeypatch):
+    """Only what runs inside a Bash call is observed. A file another process
+    creates before the first call, between two calls and after the last one
+    stays out of ``files`` however long the model takes between them."""
+    first = AdapterToolCall("c1", "Bash", {"command": "true"})
+    second = AdapterToolCall("c2", "Bash", {"command": "true"})
+    session, _, _ = _make_session(tmp_path, monkeypatch, [
+        _request_after(_foreign_write(tmp_path, "before.txt"), _tool_request(first)),
+        _request_after(_foreign_write(tmp_path, "between.txt"), _tool_request(second)),
+        _request_after(_foreign_write(tmp_path, "after.txt"), _final("done")),
+    ])
+    assert _collect(session)[-1].files == ()
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "after.txt", "before.txt", "between.txt",
+    ]
+
+
+def test_bash_window_reports_its_own_writes_in_call_order(tmp_path, monkeypatch):
+    (tmp_path / "b.txt").write_text("original", encoding="utf-8")
+    first = AdapterToolCall(
+        "c1", "Bash", {"command": "printf one > a.txt; printf two > b.txt"}
+    )
+    second = AdapterToolCall("c2", "Bash", {"command": "printf three > c.txt"})
+    session, _, _ = _make_session(tmp_path, monkeypatch, [
+        _tool_request(first),
+        _request_after(_foreign_write(tmp_path, "foreign.txt"), _tool_request(second)),
+        _final("done"),
+    ])
+    assert _collect(session)[-1].files == (
+        FileChange("a.txt", "created"), FileChange("b.txt", "modified"),
+        FileChange("c.txt", "created"),
+    )
+    assert (tmp_path / "foreign.txt").read_text(encoding="utf-8") == "other process"
+
+
+def test_foreign_write_after_cancelled_bash_is_not_reported(tmp_path, monkeypatch):
+    """The window of a Bash call interrupted by a cancelled turn closes with
+    that turn: a file another process writes afterwards belongs to no window
+    of the next turn."""
+    again = AdapterToolCall("call_2", "Bash", {"command": "true"})
+    session, _, _ = _make_session(tmp_path, monkeypatch, [
+        _tool_request(_bash_with_pid_files(tmp_path)), _tool_request(again), _final("done"),
+    ])
+
+    async def cancel_while_running() -> list:
+        events: list = []
+        aiter = session.run_turn("task", "key-1").__aiter__()
+        first = await aiter.__anext__()
+        while isinstance(first, UsageUpdated):  # display-only usage frames
+            first = await aiter.__anext__()
+        events.append(first)  # ToolCallStarted
+        rest = asyncio.create_task(_collect_rest(aiter, events))
+        while not (
+            (tmp_path / "self.pid").exists() and (tmp_path / "child.pid").exists()
+        ):
+            await asyncio.sleep(0.02)
+        session.cancel()
+        await asyncio.wait_for(rest, timeout=10)
+        return events
+
+    events = asyncio.run(cancel_while_running())
+    assert isinstance(events[-1], TurnCancelled)
+    self_pid, child_pid = _wait_pid_files(tmp_path)
+    _wait_pid_gone(self_pid)
+    _wait_pid_gone(child_pid)
+    # No turn is running: another process writes before the next one starts.
+    _foreign_write(tmp_path, "foreign.txt")()
+    assert _collect(session)[-1].files == ()
+    assert (tmp_path / "foreign.txt").read_text(encoding="utf-8") == "other process"
+
+
+def test_foreign_write_after_a_held_bash_call_is_not_reported(tmp_path, monkeypatch):
+    """A Bash call held back because an earlier call of its batch lacked project
+    instructions never runs, yet the window it opened is closed with it: a file
+    another process writes after it is not this turn's."""
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    (repo / "AGENTS.md").write_text("ROOT-RULE", encoding="utf-8")
+    (repo / "web").mkdir()
+    (repo / "web" / "AGENTS.md").write_text("WEB-RULE", encoding="utf-8")
+    # The request carries the root chain only, so a write below ``web`` is
+    # refused and every later effectful call of the batch is held.
+    refused = AdapterToolCall("c1", "Write", {"file_path": "web/new/a.txt", "content": "a"})
+    held = AdapterToolCall("c2", "Bash", {"command": "echo ran > ran.txt"})
+    fake = FakeAdapter([
+        _tool_request(refused, held),
+        _request_after(_foreign_write(repo, "foreign.txt"), _final("stopped")),
+    ])
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry, *_args: fake)
+    config_dir = tmp_path / "state"
+    monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_dir))
+    session = AgentSession(OPENAI_ENTRY, AgentTools(repo, config_dir=config_dir))
+    events = _collect(session)
+    finished = [event for event in events if isinstance(event, ToolCallFinished)]
+    assert [event.result["error"]["code"] for event in finished] == [
+        "project_instructions_changed", "project_instructions_changed",
+    ]
+    assert not (repo / "ran.txt").exists() and not (repo / "web" / "new").exists()
+    assert events[-1].files == ()
+    assert (repo / "foreign.txt").read_text(encoding="utf-8") == "other process"

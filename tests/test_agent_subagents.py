@@ -26,6 +26,7 @@ from snow_agent.core.agent_models import ModelEntry, thinking_choices
 from snow_agent.core.agent_skills import SkillExclusion, project_skills_dir, global_skills_dir
 from snow_agent.core.agent_subagents import MAX_SUBAGENT_DEPTH, SubagentTree
 from snow_agent.core.agent_tool_results import serialized_bytes
+from snow_agent.core.agent_tools import FileChange
 from snow_agent.core.errors import SnowError
 from snow_agent.core.model_messages import (
     AssistantDone,
@@ -346,6 +347,48 @@ def test_sync_subagents_use_isolated_history_and_enforce_role_tools(tmp_path, mo
     legacy_child = legacy_tools.for_subagent(legacy_explore.tools)
     assert legacy_child.execute("Write", {"file_path": "x.txt", "content": "no"})["error"]["code"] == "unknown_tool"
     assert legacy_child.execute("Subagent", {"role": "general", "task": "no"})["error"]["code"] == "unknown_tool"
+
+
+def test_parent_reports_only_subagent_tool_windows(tmp_path, monkeypatch):
+    """A subagent hands its parent what its own tools wrote, in call order: the
+    window of its Bash call and the path of its Write. A file another process
+    writes between a child's tool call and its final answer is nobody's."""
+    ws = tmp_path / "ws"
+    ws.mkdir()  # the config dir stays outside the observed workspace
+
+    async def script(entry, history, schemas, key, thinking):
+        if history[0].role == "system":
+            task = next(m["content"] for m in reversed(history) if m.role == "user")
+            paired = results(history)
+            if task == "run a command":
+                if not paired:
+                    return [ToolCall("inside", "Bash", {"command": "echo in > inside.txt"})]
+                assert paired["inside"]["ok"] is True
+                # Another process writes while the child is answering.
+                (ws / "outside.txt").write_text("other process", encoding="utf-8")
+                return "ran the command"
+            assert task == "write a file"
+            if not paired:
+                return [
+                    ToolCall("direct", "Write", {"file_path": "written.txt", "content": "hi\n"})
+                ]
+            assert paired["direct"]["ok"] is True
+            return "wrote the file"
+        if not results(history):
+            return [call("one", "run a command"), call("two", "write a file")]
+        return "parent done"
+
+    install_adapter(monkeypatch, script)
+    session = AgentSession(ENTRY, AgentTools(ws, config_dir=tmp_path / "config"))
+    events = asyncio.run(turn(session, "parent"))
+    assert isinstance(events[-1], TurnFinished)
+    assert events[-1].files == (
+        FileChange("inside.txt", "created"), FileChange("written.txt", "created"),
+    )
+    assert sorted(path.name for path in ws.iterdir()) == [
+        "inside.txt", "outside.txt", "written.txt",
+    ]
+    assert (ws / "outside.txt").read_text(encoding="utf-8") == "other process"
 
 
 @pytest.mark.parametrize("parent_level", [None, "high"])

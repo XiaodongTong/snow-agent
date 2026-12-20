@@ -6,9 +6,12 @@ import asyncio
 import hashlib
 import os
 import stat
+import threading
 from collections import deque
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from .agent_ignore import IgnoreRules
 from .agent_tools import FileChange
@@ -17,7 +20,9 @@ MAX_ENTRIES = 20_000
 MAX_DIRECTORIES = 1_024
 MAX_HASH_BYTES = 32 * 1024 * 1024
 MAX_FILE_BYTES = 1024 * 1024
-MAX_CHECKPOINTS = 4
+EXIT_WAIT_SECONDS = 5.0
+# Tools that can leave the workspace different than they found it.
+MUTATING_TOOLS = frozenset({"Write", "Edit", "Bash", "Subagent"})
 
 
 @dataclass(frozen=True)
@@ -34,6 +39,12 @@ class _Stamp:
         if self.digest is not None and other.digest is not None:
             return self.digest != other.digest
         return self.mtime != other.mtime
+
+    def matches(self, info: os.stat_result) -> bool:
+        """Whether ``info`` still describes the file this stamp was taken from."""
+        return (info.st_size, info.st_mtime_ns, info.st_ctime_ns, stat.S_IMODE(info.st_mode)) == (
+            self.size, self.mtime, self.ctime, self.mode,
+        )
 
 
 @dataclass
@@ -58,22 +69,23 @@ class Snapshot:
 class _HashBudget:
     remaining: int = MAX_HASH_BYTES
 
-    def stamp(self, entry: os.DirEntry, info: os.stat_result, old: _Stamp | None) -> _Stamp:
-        size, mtime, ctime = info.st_size, info.st_mtime_ns, info.st_ctime_ns
-        mode = stat.S_IMODE(info.st_mode)
-        if old and (size, mtime, ctime, mode) == (old.size, old.mtime, old.ctime, old.mode):
+    def stamp(self, path: str, info: os.stat_result, old: _Stamp | None) -> _Stamp:
+        if old is not None and old.matches(info):
             return old
+        size = info.st_size
         digest = None
         if size <= min(self.remaining, MAX_FILE_BYTES):
             self.remaining -= size
             try:
-                fd = os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                 with os.fdopen(fd, "rb") as handle:
                     if stat.S_ISREG(os.fstat(fd).st_mode):
                         digest = hashlib.sha256(handle.read(size)).digest()
             except OSError:
                 pass  # Keep metadata for unreadable or concurrently replaced files.
-        return _Stamp(size, mtime, ctime, mode, digest)
+        return _Stamp(
+            size, info.st_mtime_ns, info.st_ctime_ns, stat.S_IMODE(info.st_mode), digest
+        )
 
 
 def _capture(root: Path, previous: Snapshot | None) -> Snapshot:
@@ -117,7 +129,7 @@ def _capture(root: Path, previous: Snapshot | None) -> Snapshot:
                         if not stat.S_ISREG(info.st_mode):
                             continue
                         old = previous.files.get(name) if previous else None
-                        result.files[name] = budget.stamp(entry, info, old)
+                        result.files[name] = budget.stamp(entry.path, info, old)
                     except (OSError, UnicodeEncodeError):
                         continue
             result.listed.add("/".join(parts))
@@ -146,67 +158,282 @@ def _visible(root: Path, name: str) -> bool:
         return False
 
 
-class TurnChanges:
-    """Observe the first possible mutation, tool order and net changes at exit."""
+def _diff(before: Snapshot, after: Snapshot) -> list[tuple[str, str]]:
+    """Net changes between two observations, each with its change kind.
 
-    def __init__(self, root: Path | None, baseline: Snapshot | None = None) -> None:
+    A path missing from ``before`` counts as created only when its parent
+    was fully enumerated; a truncated scan proves nothing either way.
+    """
+    changed: dict[str, str] = {}
+    for path, stamp in after.files.items():
+        old = before.files.get(path)
+        if old is not None:
+            if stamp.differs(old):
+                changed[path] = "modified"
+        elif before.missing(path):
+            changed[path] = "created"
+    # Paths first discovered together have no call order: use the last
+    # write time with a deterministic tie-break.
+    return sorted(changed.items(), key=lambda item: (after.files[item[0]].mtime, item[0]))
+
+
+def _current(root: Path, name: str, seen: _Stamp | None) -> _Stamp | None:
+    """Stamp a ledger path as it is now; ``None`` once it is no longer a regular file."""
+    path = root / name
+    try:
+        info = os.lstat(path)
+    except (OSError, ValueError):
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    if seen is not None and seen.matches(info):
+        return seen
+    return _HashBudget().stamp(str(path), info, None)
+
+
+class WorkspaceObserver:
+    """Session-wide attribution of workspace changes to the session's own processes.
+
+    Changes are observed around the executions that can write: the lifetime
+    of each foreground Bash call and, once a call moves to the background,
+    the remaining lifetime of its process group. Write and Edit report their
+    own path. A subagent session hands what it observes to its parent through
+    ``sink``. Whatever other processes write between those executions is
+    left unattributed.
+    """
+
+    def __init__(
+        self,
+        root: Path | None,
+        background: Any = None,
+        sink: Callable[[str, str, _Stamp | None], None] | None = None,
+    ) -> None:
         self.root = root
-        self.baseline = baseline
-        self.current = baseline
-        self._order: dict[str, None] = {}
-        self._last: tuple[FileChange, ...] = ()
-        self._writes: dict[str, str] = {}
-        self._pending = baseline is not None
-        self._checkpoints = 0
+        self.sink = sink
+        self._lock = threading.Lock()
+        self._pending: dict[str, tuple[str, _Stamp | None]] = {}
+        self._parked: dict[str, Snapshot] = {}  # Backgrounded commands awaiting exit
+        self._foreground: Snapshot | None = None
+        self._handoff: Callable[[str, Snapshot], None] | None = None
+        self._observing = 0
+        subscribe = getattr(background, "subscribe", None)
+        self._unsubscribe = (
+            subscribe(self._on_event) if root is not None and callable(subscribe) else None
+        )
+
+    def _on_event(self, kind: str, payload: Any) -> None:
+        if kind == "started":
+            with self._lock:
+                before, handoff = self._foreground, self._handoff
+                self._foreground = self._handoff = None
+            if before is not None and handoff is not None:
+                handoff(str(getattr(payload, "command_id", "")), before)
+        elif kind in ("completed", "terminated"):
+            self._exit(getattr(payload, "command_id", None))
+
+    def _exit(self, command_id: str | None) -> None:
+        """Settle the background part of a command whose process group is gone."""
+        if not command_id:
+            return
+        assert self.root is not None
+        with self._lock:
+            before = self._parked.pop(command_id, None)
+            if before is None:
+                return
+            self._observing += 1
+        try:
+            after = _capture(self.root, before)
+            found = [(path, kind, after.files[path]) for path, kind in _diff(before, after)]
+            with self._lock:
+                for item in found:
+                    self._pending.setdefault(item[0], (item[1], item[2]))
+            if self.sink is not None:
+                for item in found:
+                    self.sink(*item)
+        finally:
+            with self._lock:
+                self._observing -= 1
+
+    def arm(self, before: Snapshot, handoff: Callable[[str, Snapshot], None]) -> None:
+        """Announce the observation taken ahead of a foreground Bash call."""
+        with self._lock:
+            self._foreground, self._handoff = before, handoff
+
+    def disarm(self, before: Snapshot) -> None:
+        with self._lock:
+            if self._foreground is before:
+                self._foreground = self._handoff = None
+
+    def park(self, command_id: str, snapshot: Snapshot) -> None:
+        """Carry the handoff observation until the background command exits."""
+        with self._lock:
+            self._parked[command_id] = snapshot
+
+    def flush(self, command_ids: Sequence[str]) -> None:
+        """Settle commands whose processes a cancelled turn already terminated."""
+        for command_id in command_ids:
+            self._exit(command_id)
+
+    def note(self, path: str, kind: str, stamp: _Stamp | None) -> None:
+        """Receive one change observed by a subagent session."""
+        with self._lock:
+            self._pending.setdefault(path, (kind, stamp))
+
+    def take_pending(self) -> list[tuple[str, str, _Stamp | None]]:
+        with self._lock:
+            found = [(path, *item) for path, item in self._pending.items()]
+            self._pending.clear()
+        return found
+
+    async def wait_idle(self) -> None:
+        """Let exit observations already running land in the calling turn."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + EXIT_WAIT_SECONDS
+        while self._observing and loop.time() < deadline:
+            await asyncio.sleep(0.01)
+
+
+class TurnChanges:
+    """Attribute workspace changes to the tool executions of one turn.
+
+    Each Bash call is observed right before it starts and right after its
+    process group is gone, so only writes inside such an execution, or
+    inside the lifetime of a command it moved to the background, reach the
+    turn. ``refresh`` reports the net difference against the turn's start.
+    """
+
+    def __init__(self, observer: WorkspaceObserver) -> None:
+        self.root = observer.root
+        self._observer = observer
+        self._sink = observer.sink
+        self.baseline: Snapshot | None = None
+        self._latest: Snapshot | None = None
+        self._lock = threading.Lock()
+        self._entries: dict[str, str] = {}  # First observed kind per path
+        self._seen: dict[str, _Stamp] = {}
+        self._writes: set[str] = set()
+        self._open: Snapshot | None = None
+
+    async def _capture(self) -> Snapshot:
+        snapshot = await asyncio.to_thread(_capture, self.root, self._latest)
+        self._latest = snapshot
+        return snapshot
 
     async def before_tool(self, name: str) -> None:
-        if self.root is None or name not in ("Write", "Edit", "Bash", "Subagent"):
+        if self.root is None or name not in MUTATING_TOOLS:
             return
         if self.baseline is None:
-            self.baseline = await asyncio.to_thread(_capture, self.root, None)
-        elif self._pending:
-            # Observe subprocess writes before the next mutating tool, even
-            # when both calls belong to one batch.
-            await self.refresh(final=False)
-        self._pending = name in ("Bash", "Subagent")
+            self.baseline = await self._capture()
+            if name == "Bash":
+                self._arm(self.baseline)
+            return
+        if name == "Bash":
+            # Earlier tools of this turn, or other processes, may have written since.
+            self._arm(await self._capture())
+
+    def _arm(self, before: Snapshot) -> None:
+        self._open = before
+        self._observer.arm(before, self._handed_off)
+
+    async def after_tool(self, name: str, result: object) -> None:
+        if self.root is None:
+            return
+        if name in ("Write", "Edit"):
+            if isinstance(result, dict) and result.get("ok"):
+                self.record_write(result.get("data", {}))
+        elif name == "Bash":
+            await self._close()
 
     def record_write(self, data: object) -> None:
         if not isinstance(data, dict):  # A clipped result is text.
             return
         path = data.get("path")
         if path and not data.get("unchanged"):
-            self._writes.setdefault(path, data["change"])
-            self._order[path] = None
+            with self._lock:
+                self._writes.add(path)
+                self._add(path, data["change"])
 
     async def refresh(self, *, final: bool) -> tuple[FileChange, ...]:
-        if self.root is None or self.baseline is None:
+        """Return the net changes so far; ``final`` settles an interrupted call."""
+        if self.root is None:
             return ()
-        if final or self._checkpoints < MAX_CHECKPOINTS:
-            self._checkpoints += 1
-            return await asyncio.to_thread(self._compare)
-        return self._last
+        if final:
+            await self._close()
+            await self._observer.wait_idle()
+        for path, kind, stamp in self._observer.take_pending():
+            with self._lock:
+                # Only a direct Write/Edit result arrives without a stamp.
+                if stamp is None:
+                    self._writes.add(path)
+                else:
+                    self._seen[path] = stamp
+                self._add(path, kind, stamp)
+        if not self._entries:
+            return ()
+        return await asyncio.to_thread(self._reconcile)
 
-    def _compare(self) -> tuple[FileChange, ...]:
-        assert self.root is not None and self.baseline is not None
-        before = self.baseline
-        after = self.current = _capture(self.root, before)
-        changed: dict[str, str] = {}
-        for path, stamp in after.files.items():
-            old = before.files.get(path)
-            if old is not None:
-                if stamp.differs(old):
-                    changed[path] = "modified"
-            elif before.missing(path):
-                changed[path] = "created"
-            elif path in self._writes:
-                changed[path] = self._writes[path]
-        for path, kind in self._writes.items():
-            if path not in after.files and _visible(self.root, path):
-                changed[path] = kind
-        # Calls have an observed order. For several paths first discovered
-        # together, use the last write time with a deterministic tie-break.
-        unseen = changed.keys() - self._order.keys()
-        for path in sorted(unseen, key=lambda p: (after.files[p].mtime, p)):
-            self._order[path] = None
-        self._last = tuple(FileChange(p, changed[p]) for p in self._order if p in changed)
-        return self._last
+    def abandon(self) -> None:
+        """Forget a call left open by an exit path that reports nothing."""
+        before = self._take_open()
+        if before is not None:
+            self._observer.disarm(before)
+
+    def _take_open(self) -> Snapshot | None:
+        with self._lock:
+            before, self._open = self._open, None
+        return before
+
+    async def _close(self) -> None:
+        """Settle a call that returned without moving to the background."""
+        before = self._take_open()
+        if before is None:
+            return
+        self._observer.disarm(before)
+        after = await self._capture()
+        self._merge(before, after)
+
+    def _handed_off(self, command_id: str, before: Snapshot) -> None:
+        """Settle the foreground part; the rest is observed when the command exits."""
+        if self._take_open() is not before:
+            return
+        assert self.root is not None
+        after = _capture(self.root, before)
+        self._observer.park(command_id, after)
+        self._merge(before, after)
+
+    def _merge(self, before: Snapshot, after: Snapshot) -> None:
+        with self._lock:
+            self._latest = after
+            for path, kind in _diff(before, after):
+                self._seen[path] = after.files[path]
+                self._add(path, kind, after.files[path])
+
+    def _add(self, path: str, kind: str, stamp: _Stamp | None = None) -> None:
+        """Record the first observed kind; called with the lock held."""
+        if path in self._entries:
+            return
+        self._entries[path] = kind
+        if self._sink is not None:
+            self._sink(path, kind, stamp)
+
+    def _reconcile(self) -> tuple[FileChange, ...]:
+        """Drop entries that no longer differ from the turn's start."""
+        with self._lock:
+            entries = list(self._entries)
+        gone = [path for path in entries if not self._kept(path)]
+        with self._lock:
+            for path in gone:
+                del self._entries[path]
+            return tuple(FileChange(path, kind) for path, kind in self._entries.items())
+
+    def _kept(self, path: str) -> bool:
+        baseline = self.baseline
+        seen = self._seen.get(path)
+        if seen is None and not (path in self._writes and _visible(self.root, path)):
+            # Known only from a direct write that the scan cannot see.
+            return False
+        current = _current(self.root, path, seen)
+        if current is None:
+            return False
+        old = baseline.files.get(path) if baseline is not None else None
+        return old is None or current.differs(old)

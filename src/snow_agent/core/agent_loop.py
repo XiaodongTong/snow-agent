@@ -65,7 +65,7 @@ from .agent_tool_schemas import HISTORY_SCHEMAS
 from .agent_tools import FileChange, WorkspaceTools
 from .agent_transport_retry import TransportRetries
 from .agent_usage import ContextUsageSnapshot, SessionUsageTracker, resolve_context_window
-from .agent_workspace_changes import Snapshot, TurnChanges
+from .agent_workspace_changes import TurnChanges, WorkspaceObserver
 from .errors import SnowError
 from .model_adapter import (
     AssistantDone,
@@ -122,6 +122,7 @@ class AgentSession:
         subagent_tree: SubagentTree | None = None,
         depth: int = 0,
         session_id: str | None = None,
+        changes_sink: Callable[[str, str, Any], None] | None = None,
     ) -> None:
         self._entry = entry
         self._tools = tools
@@ -130,8 +131,11 @@ class AgentSession:
             reset_project()
         self._limits = limits if limits is not None else LoopLimits()
         self._inbox = inbox if inbox is not None else SessionInbox()
-        self._background_snapshot: Snapshot | None = None
         self._background = getattr(tools, "background", None)
+        # A subagent session reports what it observes to its parent's ledger.
+        self._observer = WorkspaceObserver(
+            getattr(tools, "root", None), self._background, changes_sink
+        )
         if self._background is not None:
             bind_seq = getattr(self._background, "bind_seq_provider", None)
             if callable(bind_seq):
@@ -401,6 +405,7 @@ class AgentSession:
                 primer=child_tools.primer(),
                 system_prompt=subagent_system_prompt(role.system_prompt),
                 depth=self._depth + 1,
+                changes_sink=self._observer.note,
             )
             return await runs.start(
                 role_id,
@@ -480,7 +485,7 @@ class AgentSession:
         overflow_size = None
         retried = False
         snapshot = self.conversation_history
-        changes = TurnChanges(getattr(self._tools, "root", None), self._background_snapshot)
+        changes = TurnChanges(self._observer)
         self._usage_tracker.begin_turn()
         # A fresh event per turn keeps the flag bound to the running loop
         # and drops stale cancellation requests from between turns.
@@ -805,8 +810,9 @@ class AgentSession:
                             duration_ms = timer.record_tool(event.start, event.end)
                             bounded = event.result
                             completed[event.index] = bounded
-                            if call.name in ("Write", "Edit") and bounded.get("ok"):
-                                changes.record_write(bounded.get("data", {}))
+                            # Settled before the next call is admitted, so nothing
+                            # else of this turn runs inside a Bash observation.
+                            await changes.after_tool(call.name, bounded)
                             yield ToolCallFinished.from_result(
                                 call, bounded, duration_ms, event.display
                             )
@@ -872,12 +878,8 @@ class AgentSession:
         finally:
             self._running = False
             self._set_tools_turn_token(None)
-            # Retain the exit observation across the idle gap until the last
-            # background completion has been delivered to a turn.
-            bg = self._background
-            self._background_snapshot = (
-                changes.current if bg and (bg.has_running or bg.has_pending_deliveries) else None
-            )
+            # Exit paths without a terminal event leave a running call unobserved.
+            changes.abandon()
             if not committed:
                 self._requeue_background(turn_token)
 
@@ -1028,6 +1030,11 @@ class AgentSession:
         rolled_bg = self._requeue_background(turn_token)
         terminated_bg = self._terminate_turn_background(turn_token)
         await self._settle_subagents()
+        if terminated_bg:
+            # Their exit notices may still be in flight; settle them in this turn.
+            await asyncio.to_thread(
+                self._observer.flush, [item.command_id for item in terminated_bg]
+            )
         return TurnCancelled(
             await changes.refresh(final=True),
             rolled_back_steers=tuple(injected_steers),
