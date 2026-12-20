@@ -1307,3 +1307,26 @@ def test_routed_levels_reach_the_retained_id_only() -> None:
     assert metadata("MiniMax-M2.7", retained) == (True, _FLASH_EFFORT)
     assert metadata("MiniMax-M2.7", frozenset()) == (True, ())
     assert metadata("MiniMax-M4", retained) == (True, ())
+
+
+def test_decision_discovery_uses_type_and_protocol_without_chat_folding(monkeypatch):
+    from snow_agent.core.agent_decisions import DecisionKey, discover_decisions
+
+    _install_openai_listing(monkeypatch, [
+        {"id": "chat", "type": "chat"},
+        {"id": "jev-1.14", "type": "decision", "api": {"systemone": {}}},
+        {"id": "jev-1.16", "type": "decision", "api": {"systemone": {}}},
+        {"id": "jev-1.16", "type": "decision"},
+        {"id": "new-name", "type": "decision"},
+        {"id": "other-protocol", "type": "decision", "api": {"other": {}}},
+        {"id": "old", "type": "decision", "shutdown_date": "2024-01-01"},
+        {"id": "vectors", "type": "embedding"},
+        {"id": "unknown-decision"},
+        {"id": "fake-decision", "type": "chat"},
+    ])
+    decisions = asyncio.run(discover_decisions("opencode-go", DecisionKey("test"), ()))
+    assert [d.model for d in decisions] == ["jev-1.14", "jev-1.16", "new-name"]
+    chat = asyncio.run(discover_models(
+        protocol="openai", base_url="https://example.com/v1", api_key="test",
+    ))
+    assert {item.id for item in chat} == {"chat", "unknown-decision", "fake-decision"}

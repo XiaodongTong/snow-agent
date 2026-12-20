@@ -17,13 +17,17 @@ from snow_agent.core.agent_buddies import (
     default_buddy,
     load_active_buddies,
     load_buddies,
-    load_decision_model,
     manage_buddies,
     save_active_buddies,
+)
+from snow_agent.core.agent_decisions import (
+    DecisionKey,
+    DecisionModel,
+    decision_path,
+    load_decision_model,
     save_decision_model,
 )
 from snow_agent.core.agent_events import TurnFinished
-from snow_agent.core.agent_runtime.buddy_gate import _enter_decision
 from snow_agent.core.agent_tools import WorkspaceTools
 from snow_agent.entrypoints.tui import AgentTuiApp
 
@@ -97,19 +101,10 @@ def test_buddy_activation_and_decision_model_configuration(snow_config):
     assert helper.activation_prompt == "Enter when an explanation is needed."
     assert helper.tools == ("Read", "Write")
 
-    save_decision_model("opencode-go/decision-model")
-    assert load_decision_model() == "opencode-go/decision-model"
-
-
-def test_buddy_admission_decision_fails_closed():
-    assert _enter_decision('{"enter": true}')
-    assert not _enter_decision('{"enter": false}')
-    assert not _enter_decision("yes")
-    assert not _enter_decision('{"enter": "true"}')
-
-    assert not _enter_decision('{"enter": 1}')
-    assert not _enter_decision('{"enter": false, "enter": true}')
-    assert not _enter_decision('{"enter": true, "other": 1}')
+    choice = DecisionModel("opencode-go", "jev-1.16", DecisionKey("private-test-key"))
+    save_decision_model(choice)
+    assert load_decision_model() == choice
+    assert decision_path().stat().st_mode & 0o777 == 0o600
 
 
 def test_cli_activation_compatibility_and_update(snow_config, capsys):
@@ -134,27 +129,21 @@ def test_cli_activation_compatibility_and_update(snow_config, capsys):
 
 def test_buddy_gate_and_manual_question(tmp_path, snow_config, monkeypatch):
     from snow_agent.core.agent_runtime import buddy_gate
-    from snow_agent.core.model_messages import AssistantDone, StreamDone
-
-    main, decision = make_entries(tmp_path)
-    save_decision_model(decision.id)
+    main, other = make_entries(tmp_path)
+    decision = DecisionModel("opencode-go", "jev-1.16", DecisionKey("private-test-key"))
+    save_decision_model(decision)
     calls, sessions = [], []
     release = asyncio.Event()
 
-    class Adapter:
-        async def stream(self, messages, tools, key, *, thinking):
-            assert not tools
-            calls.append(messages)
-            if len(calls) == 2:
-                await release.wait()
-            yield AssistantDone({"role": "assistant", "content": json.dumps({"enter": len(calls) == 2})})
-            yield StreamDone()
+    async def ask(choice, entries, **kwargs):
+        assert choice == decision and kwargs["question"] == "enter"
+        calls.append(kwargs)
+        if len(calls) == 2:
+            await release.wait()
+            return 0.7
+        return 0.69
 
-    def adapter(entry, session_id):
-        assert entry == decision and session_id
-        return Adapter()
-
-    monkeypatch.setattr(buddy_gate, "build_adapter", adapter)
+    monkeypatch.setattr(buddy_gate, "ask_probability", ask)
 
     def factory(entry, tools, **kwargs):
         replies = ["already clear", "second reply"] if not sessions else ["extra detail", "manual answer"]
@@ -165,7 +154,7 @@ def test_buddy_gate_and_manual_question(tmp_path, snow_config, monkeypatch):
     from snow_agent.core.agent_models import ModelsConfig
     from snow_agent.core.agent_sessions import open_or_resume_session
 
-    config = ModelsConfig((main, decision), main.id, tmp_path / "models.yaml")
+    config = ModelsConfig((main, other), main.id, tmp_path / "models.yaml")
     opened = open_or_resume_session(
         config=config, model_id=None, cwd=str(tmp_path), session_id=None,
         continue_latest=False, mode="chat",
@@ -183,8 +172,8 @@ def test_buddy_gate_and_manual_question(tmp_path, snow_config, monkeypatch):
                     await pilot.pause()
                     assert not app._side.active and len(sessions) == 1
             await wait_until(lambda: len(calls) == 2, pilot)
-            assert DEFAULT_ACTIVATION_PROMPT in calls[-1][0]["content"]
-            assert json.loads(calls[-1][1]["content"]) == {"user": "two", "assistant": "second reply"}
+            assert DEFAULT_ACTIVATION_PROMPT in calls[-1]["instructions"]
+            assert json.loads(calls[-1]["state"]) == {"user": "two", "assistant": "second reply"}
             app._input.set_draft("keep typing")
             release.set()
             await wait_until(lambda: "extra detail" in transcript(app), pilot)
@@ -251,43 +240,62 @@ def test_buddy_explicit_model_and_cancel_pending_decision(tmp_path, snow_config,
 def test_decision_provider_is_private_and_unavailable_model_stays_silent(
     tmp_path, snow_config, monkeypatch,
 ):
-    from snow_agent.core.agent_buddies import decision_path
+    import httpx2
+
     from snow_agent.core.agent_runtime import TurnCommitted, buddy_gate
-    from snow_agent.core.model_messages import AssistantDone, StreamDone
 
     main, _ = make_entries(tmp_path)
     turn = TurnCommitted(None, 1, 1, "question", "reply fake-tui-key", (), False, "user")
     calls = []
+    replies = iter([
+        b'{"answers":{"enter":{"type":"noul","noul":0.95}},"usage":{}}',
+        b'{"enter":true}', b'yes', b'{}',
+        b'{"answers":{"enter":{"type":"noul","noul":true}}}',
+        b'{"answers":{"enter":{"type":"noul","noul":"1"}}}',
+        b'{"answers":{"enter":{"type":"noul","noul":1.01}}}',
+        b'{"answers":{"enter":{"type":"noul","noul":0,"noul":1}}}',
+        b'{"answers":{"enter":{"type":"choice","noul":1}}}',
+        b'{"answers":{"enter":{"type":"noul","noul":1},"other":{}}}',
+    ])
 
-    class Adapter:
-        async def stream(self, messages, tools, key, *, thinking):
-            calls.append((messages, key))
-            yield AssistantDone({"role": "assistant", "content": '{"enter":true}'})
-            yield StreamDone()
+    async def send(client, request, **kwargs):
+        calls.append(request)
+        return httpx2.Response(200, content=next(replies), request=request)
 
-    def build(entry, session_id):
-        assert entry.id == "separate/decision"
-        return Adapter()
-
-    monkeypatch.setattr(buddy_gate, "build_adapter", build)
+    monkeypatch.setattr(httpx2.AsyncClient, "send", send)
 
     async def scenario():
         buddy = default_buddy()
-        save_decision_model("separate/decision", provider={
-            "id": "separate", "protocol": "openai", "base_url": "https://example.com/v1",
-            "api_key": "private-test-key", "models": [{"id": "decision"}],
-        })
-        assert decision_path().stat().st_mode & 0o777 == 0o600
-        evidence = await buddy_gate.admitted_exchange(buddy, main, (main,), turn)
-        assert evidence and "[redacted]" in evidence and "fake-tui-key" not in evidence
-        messages, key = calls[0]
-        assert key == "private-test-key" and len(messages) == 2
-        assert messages[-1]["content"] == evidence and buddy.prompt not in messages[0]["content"]
-        save_decision_model("unavailable")
-        assert await buddy_gate.admitted_exchange(buddy, main, (main,), turn) is None
+
+        async def admit():
+            return await buddy_gate.admitted_exchange(buddy, main, (main,), turn)
+
+        assert await admit() is None
+        snow_config.mkdir(exist_ok=True)
+        decision_path().write_text(f"model: {main.id}\n")
+        assert await admit() is None
         decision_path().write_text("bad: [")
-        assert await buddy_gate.admitted_exchange(buddy, main, (main,), turn) is None
-        assert len(calls) == 1
+        assert await admit() is None
+        assert not calls
+
+        save_decision_model(DecisionModel("opencode-go", "jev-1.14", DecisionKey("private-key")))
+        evidence = await admit()
+        assert evidence and "[redacted]" in evidence and "fake-tui-key" not in evidence
+        request, = calls
+        assert request.method == "POST"
+        assert str(request.url) == "https://opencode.ai/inference/go/systemone/v1/systemone"
+        assert request.headers["authorization"] == "Bearer private-key"
+        assert request.headers["x-opencode-session"]
+        body = json.loads(request.content)
+        assert body.keys() == {"model", "state", "questions"}
+        assert body["model"] == "jev-1.14" and body["state"] == evidence
+        question = body["questions"]["enter"]
+        assert question["type"] == "noul"
+        assert buddy.activation_prompt in question["instructions"]
+        assert buddy.prompt not in question["instructions"]
+        for _ in range(9):
+            assert await admit() is None
+        assert len(calls) == 10
 
     asyncio.run(scenario())
 

@@ -693,6 +693,9 @@ def _parse_catalog_model(provider_id: str, model_id: str, model: Any) -> Catalog
         model.get("modalities"), provider_id=provider_id, model_id=model_id
     )
 
+    if model.get("type") in ("decision", "embedding"):
+        text_chat = False
+
     interleaved = model.get("interleaved")
     field = interleaved.get("field") if isinstance(interleaved, Mapping) else None
     return CatalogModel(

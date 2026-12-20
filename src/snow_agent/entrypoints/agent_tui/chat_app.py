@@ -30,6 +30,7 @@ from ...core.agent_buddies import (
     load_buddies,
     save_active_buddies,
 )
+from ...core.agent_decisions import load_decision_model
 from ...core.agent_images import images_of, prompt_tail
 from ...core.agent_plan import PLAN
 from ...core.agent_runtime import SessionSwitched, TurnCommitted
@@ -885,7 +886,16 @@ class AgentTuiApp(App[None]):
             self._writer.post_line(f"✦ {buddy.name} disabled", "note")
         else:
             model = buddy.model or self.current_entry.id
-            follow = " · follows main replies" if buddy.on_main_reply else ""
+            follow = ""
+            if buddy.on_main_reply:
+                try:
+                    decision = load_decision_model()
+                except SnowError:
+                    decision = None
+                follow = (
+                    f" · auto via {decision.id}" if decision
+                    else " · /ask only until you configure /connect → Decision model"
+                )
             scope = "read-only"
             if {"Bash", "Write", "Edit"}.intersection(buddy.tools):
                 scope = "write access"

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ...core.errors import SnowError
+from .decision_setup import DecisionOutcome
 from .provider_setup import SetupOutcome
 from .search_setup import SearchOutcome
 from .setup_screen import ProviderSetupScreen
@@ -31,7 +32,7 @@ class ConnectFlow:
                 saver=self._app._provider_saver,
                 configured=frozenset(entry.provider for entry in self._app._entries),
                 search=self._app._search_services,
-                model_ids=tuple(entry.id for entry in self._app._entries),
+                entries=tuple(self._app._entries),
             ),
             self._connect_flow_result,
         )
@@ -40,11 +41,10 @@ class ConnectFlow:
         self._app._input.focus()
         if isinstance(result, SearchOutcome):
             self._app._writer.post_line(result.message, "note")
+        elif isinstance(result, DecisionOutcome):
+            self._app._writer.post_line(f"Decision model saved: {result.model_id}", "note")
         elif isinstance(result, SetupOutcome):
-            if result.purpose == "buddy_decision":
-                self._app._writer.post_line(f"Buddy decision model saved: {result.model_id}", "note")
-            else:
-                self._absorb_saved_config(result)
+            self._absorb_saved_config(result)
 
     def _absorb_saved_config(self, outcome: SetupOutcome) -> None:
         """Switch the session to the wizard's choice after /connect saved.

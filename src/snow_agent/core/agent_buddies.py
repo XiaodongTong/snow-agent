@@ -15,7 +15,6 @@ from .errors import SnowError
 
 CONFIG_FILENAME = "buddies.yaml"
 STATE_FILENAME = "buddy_state.yaml"
-DECISION_FILENAME = "buddy_decision.yaml"
 ALLOWED_TOOLS = frozenset({
     "Glob", "Grep", "Read", "WebFetch", "WebSearch", "Bash", "Write", "Edit",
 })
@@ -73,57 +72,6 @@ def default_buddy() -> BuddyConfig:
 
 def buddies_path(config_dir: str | Path | None = None) -> Path:
     return resolve_config_dir(config_dir) / CONFIG_FILENAME
-
-
-def decision_path(config_dir: str | Path | None = None) -> Path:
-    return resolve_config_dir(config_dir) / DECISION_FILENAME
-
-
-def decision_config(config_dir: str | Path | None = None) -> dict[str, Any]:
-    path = decision_path(config_dir)
-    try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError, yaml.YAMLError) as err:
-        raise SnowError("buddy_decision_config_invalid", "Cannot read Buddy decision settings.") from err
-    model = raw.get("model") if isinstance(raw, dict) else None
-    if not isinstance(model, str) or not model.strip():
-        raise SnowError("buddy_decision_config_invalid", "Missing Buddy decision model ID.")
-    return raw
-
-
-def load_decision_model(config_dir: str | Path | None = None) -> str | None:
-    return decision_config(config_dir).get("model")
-
-
-def save_decision_model(
-    model: str, config_dir: str | Path | None = None, *,
-    provider: dict[str, Any] | None = None, thinking: dict[str, Any] | None = None,
-) -> Path:
-    """Save an existing model reference or a separate provider for Buddy decisions."""
-    from .config_yaml import atomic_write_yaml, locked_yaml
-    from .agent_models_document import _parse_document
-
-    if not isinstance(model, str) or not model.strip() or "\x00" in model:
-        raise SnowError("invalid_arguments", "Decision model ID must contain non-blank text.")
-    path = decision_path(config_dir)
-    doc: dict[str, Any] = {"model": model.strip()}
-    if provider is not None:
-        doc["providers"] = [provider]
-        doc["default_model"] = model.strip()
-        if thinking is not None:
-            doc["default_thinking"] = thinking
-    text = yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)
-    if provider is not None:
-        _parse_document(text, path)
-    try:
-        path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        with locked_yaml(path, DECISION_FILENAME + ".lock"):
-            atomic_write_yaml(path, text)
-    except OSError as err:
-        raise SnowError("buddy_decision_config_write_failed", f"Cannot save Buddy decision model to {path}.") from err
-    return path
 
 
 def _read_workspaces(path: Path) -> dict[str, list[str]]:
@@ -383,7 +331,7 @@ def _not_found(name: str):
 
 __all__ = [
     "ALLOWED_TOOLS", "BuddyConfig", "DEFAULT_ACTIVATION_PROMPT", "DEFAULT_NAME",
-    "buddy_by_name", "buddies_path", "decision_config", "decision_path", "default_buddy",
-    "load_active_buddies", "load_buddies", "load_decision_model", "manage_buddies",
-    "save_active_buddies", "save_decision_model",
+    "buddy_by_name", "buddies_path", "default_buddy",
+    "load_active_buddies", "load_buddies", "manage_buddies",
+    "save_active_buddies",
 ]
