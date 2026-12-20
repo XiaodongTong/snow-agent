@@ -13,7 +13,7 @@ import asyncio
 import re
 import threading
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -132,7 +132,6 @@ class SetupOutcome:
     path: Path
     model_id: str
     thinking: ThinkingChoice | None = None
-    purpose: str = "llm"
 
 
 class ProviderSetupFlow(Vertical):
@@ -149,14 +148,12 @@ class ProviderSetupFlow(Vertical):
         saver: Callable[..., Any] = _default_provider_saver,
         in_chat: bool = False,
         configured: frozenset[str] = frozenset(),
-        decision_models: tuple[str, ...] | None = None,
     ) -> None:
         super().__init__()
         self._config_path = config_path
         self._title = title
         self._completed = completed
         self._in_chat = in_chat
-        self._decision_models = decision_models
         self._configured = configured
         self._flow_finished = False
         self._catalog_token = 0
@@ -471,14 +468,6 @@ class ProviderSetupFlow(Vertical):
         body = self._body
         body.remove_children()
         title = "Select a model provider"
-        if self._decision_models is not None:
-            from ...core.agent_buddies import load_decision_model
-
-            try:
-                current = load_decision_model() or "current chat model"
-            except SnowError:
-                current = "unavailable"
-            title = f"Choose a model or connect a provider · Current: {current}"
         body.mount(Static(title, classes="stage-title", markup=False))
         body.mount(
             Input(placeholder="Filter providers…", id="provider-filter", value=self._provider_query)
@@ -530,12 +519,6 @@ class ProviderSetupFlow(Vertical):
             width = 24 if self._in_chat else 18
             return PickerOption(label, id=provider.id, details=((provider.id, width),))
 
-        if self._decision_models is not None:
-            for model_id in self._decision_models:
-                if needle in model_id.casefold():
-                    options.append(PickerOption(model_id, id="model:" + model_id,
-                                                details=(("Use existing", 14),)))
-                    mark("model:" + model_id)
         if not needle:
             options.append(custom)
             mark("__custom__")
@@ -576,14 +559,6 @@ class ProviderSetupFlow(Vertical):
         self._choose_provider(option.id)
 
     def _choose_provider(self, option_id: str) -> None:
-        if self._decision_models is not None and option_id.startswith("model:"):
-            if self._saving:
-                return
-            self._chosen_model_id = option_id.removeprefix("model:")
-            self._chosen_thinking = None
-            self._saving = True
-            self._save_worker(None, self._chosen_model_id)
-            return
         if option_id == "__custom__":
             self._provider = None
             self._show_custom_endpoint()
@@ -1110,23 +1085,14 @@ class ProviderSetupFlow(Vertical):
                 ),
             }
             for model in self._discovered
-            if self._decision_models is None or model.id == self._chosen_model
         ]
         self._chosen_model_id = f"{provider_id}/{self._chosen_model}"
         self._save_worker(provider, self._chosen_model_id)
 
     @work(thread=True, exclusive=True, group="save")
-    def _save_worker(self, provider: dict[str, Any] | None, default_model: str) -> None:
+    def _save_worker(self, provider: dict[str, Any], default_model: str) -> None:
         try:
-            if self._decision_models is not None:
-                from ...core.agent_buddies import save_decision_model
-
-                path = save_decision_model(
-                    default_model, provider=provider,
-                    thinking=asdict(self._chosen_thinking) if self._chosen_thinking else None,
-                )
-            else:
-                path = self._saver(self._config_path, provider, default_model=default_model)
+            path = self._saver(self._config_path, provider, default_model=default_model)
         except SnowError as err:
             self.app.call_from_thread(self._save_failed, self._status_line(err))
             return
@@ -1174,6 +1140,5 @@ class ProviderSetupFlow(Vertical):
             path=path,
             model_id=self._chosen_model_id or "",
             thinking=self._chosen_thinking,
-            purpose="buddy_decision" if self._decision_models is not None else "llm",
         )
         self._finish(outcome)

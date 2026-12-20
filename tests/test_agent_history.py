@@ -395,7 +395,7 @@ def test_filter_before_match_read_and_fold_including_reused_ids(tmp_path):
     assert s.checkpoint.text.count("[msg:") == 1 and "[msg:4]" in s.checkpoint.text
 
 
-@pytest.mark.parametrize("path", [".env", "a/b.pem", "search.yaml", "x.key", "config.json"])
+@pytest.mark.parametrize("path", [".env", "a/b.pem", "search.yaml", "decision_model.yaml", "x.key", "config.json"])
 def test_private_paths_and_shell_notifications(path):
     call = ToolCall("same", "Bash", {"cmd": f"cat '{path}'"})
     history = view(

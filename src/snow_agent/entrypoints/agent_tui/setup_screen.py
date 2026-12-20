@@ -13,6 +13,8 @@ from textual.containers import Container
 from textual.screen import ModalScreen
 from textual.widgets import Static
 
+from ...core.agent_models import ModelEntry
+from .decision_setup import DecisionOutcome, DecisionSetupFlow
 from .presentation import heading, muted
 from .provider_setup import (
     ProviderSetupFlow,
@@ -80,7 +82,7 @@ def _setup_flow_css(host: str) -> str:
     """
 
 
-class ProviderSetupScreen(ModalScreen[SetupOutcome | SearchOutcome | None]):
+class ProviderSetupScreen(ModalScreen[SetupOutcome | SearchOutcome | DecisionOutcome | None]):
     """Keep each provider type's current step mounted while switching tabs."""
 
     SCOPED_CSS = False
@@ -126,7 +128,7 @@ class ProviderSetupScreen(ModalScreen[SetupOutcome | SearchOutcome | None]):
     ProviderSetupScreen #setup-title {
         display: none;
     }
-    ProviderSetupScreen #setup-body, #search-body {
+    ProviderSetupScreen #setup-body, #search-body, #decision-body {
         height: 1fr;
         overflow-y: auto;
         scrollbar-size: 0 0;
@@ -139,7 +141,7 @@ class ProviderSetupScreen(ModalScreen[SetupOutcome | SearchOutcome | None]):
         background: transparent;
         padding: 0;
     }
-    #search-key-status {
+    #search-key-status, #decision-status {
         color: $error;
     }
     #search-provider-options {
@@ -167,7 +169,7 @@ class ProviderSetupScreen(ModalScreen[SetupOutcome | SearchOutcome | None]):
         saver: Callable[..., Any] = _default_provider_saver,
         search: SearchServices | None = None,
         configured: frozenset[str] = frozenset(),
-        model_ids: tuple[str, ...] = (),
+        entries: tuple[ModelEntry, ...] = (),
     ) -> None:
         super().__init__()
         models = ProviderSetupFlow(
@@ -180,21 +182,10 @@ class ProviderSetupScreen(ModalScreen[SetupOutcome | SearchOutcome | None]):
             in_chat=True,
             configured=configured,
         )
-        buddy_decision = ProviderSetupFlow(
-            config_path=config_path,
-            title="Buddy decision model",
-            completed=self.dismiss,
-            catalog_loader=catalog_loader,
-            model_lister=model_lister,
-            saver=saver,
-            in_chat=True,
-            configured=configured,
-            decision_models=model_ids,
-        )
         self._tabs = (
             ("LLM", models),
             ("Web Search", SearchSetupFlow(search or SearchServices(), self.dismiss)),
-            ("Buddy decision", buddy_decision),
+            ("Decision model", DecisionSetupFlow(entries, self.dismiss)),
         )
         self._active = 0
 

@@ -78,6 +78,8 @@ class EndpointModel:
     id: str
     #: ISO shutdown date the provider publishes for the model, if any.
     retire_date: str | None
+    kind: str | None = None
+    apis: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -175,7 +177,12 @@ async def list_endpoint_models(
     finally:
         await _aclose_quietly(client)
     records = [
-        EndpointModel(id=model.id, retire_date=_retire_date(model))
+        EndpointModel(
+            id=model.id,
+            retire_date=_retire_date(model),
+            kind=getattr(model, "type", None),
+            apis=tuple(model.api) if isinstance(getattr(model, "api", None), Mapping) else None,
+        )
         for model in getattr(page, "data", None) or ()
         if isinstance(getattr(model, "id", None), str) and model.id
     ]
@@ -365,7 +372,7 @@ def _curate_endpoint_models(
             # The undated alias is served too; it stands for the generation.
             dropped_snapshots += 1
             continue
-        if _is_non_chat_id(record.id):
+        if record.kind in ("decision", "embedding") or _is_non_chat_id(record.id):
             dropped_non_chat += 1
             continue
         catalog_model = _resolve_catalog_model(record.id, catalog_by_id)

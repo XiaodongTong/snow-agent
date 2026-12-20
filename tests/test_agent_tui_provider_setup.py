@@ -1107,7 +1107,7 @@ def test_connect_wizard_switches_session_to_chosen_model_and_intensity(
             tabs = app.screen.query_one("#connect-tabs", Static)
             hint = app.screen.query_one("#connect-switch-hint", Static)
             assert str(title.content) == "Connect your providers"
-            assert str(tabs.content).split() == ["[LLM]", "Web", "Search", "Buddy", "decision"]
+            assert str(tabs.content).split() == ["[LLM]", "Web", "Search", "Decision", "model"]
             assert str(hint.content) == "Press Tab to switch"
             assert hint.styles.color.hex == "#60FDFF"
             assert not hint.rich_style.bold
@@ -1734,44 +1734,105 @@ def test_connect_background_discovery_preserves_other_tab_focus(
 
     asyncio.run(scenario())
 
-def test_decision_tab_reuses_models_and_isolates_new_provider(tmp_path, snow_config):
-    from snow_agent.core.agent_buddies import decision_path, load_decision_model
-    from snow_agent.core.agent_models import load_models_config, select_model
+
+def test_decision_tab_only_offers_typed_models_and_isolates_selection(
+    tmp_path, snow_config, monkeypatch,
+):
+    from snow_agent.core import agent_decisions
+    from snow_agent.core.provider_models import EndpointModel
 
     path, ws = _seed_config(tmp_path)
     original = path.read_bytes()
+    calls = []
 
-    async def lister(**kwargs):
-        return _discovered()
+    async def listing(**kwargs):
+        calls.append(kwargs)
+        return [
+            EndpointModel("gpt-6-luna", None, "chat"),
+            EndpointModel("jev-1.14", None, "decision"),
+            EndpointModel("gemini-embedding-2", None, "embedding"),
+            EndpointModel("jev-1.16", None, "decision"),
+            EndpointModel("gpt-6-luna-decision", None, "decision"),
+        ]
 
-    app, _ = _make_connect_app(tmp_path, path, ws, lister)
+    monkeypatch.setattr(agent_decisions, "list_endpoint_models", listing)
+    app, _ = _make_connect_app(tmp_path, path, ws, _discovered)
 
     async def scenario():
         async with app.run_test(size=(96, 26)) as pilot:
             initial = app.current_entry
             await open_connect_wizard(pilot, app)
             await pilot.press("shift+tab")
-            assert "[Buddy decision]" in str(app.screen.query_one("#connect-tabs", Static).content)
+            assert "[Decision model]" in str(app.screen.query_one("#connect-tabs", Static).content)
+            assert app.screen.focused.option_count == 2
             await pilot.press("enter")
-            await wait_until(lambda: len(app.screen_stack) == 1, pilot)
-            assert load_decision_model() == initial.id
-            await open_connect_wizard(pilot, app)
-            await pilot.press("tab", "tab")
-            await select_extended_provider(app.screen.focused.parent, pilot, "zhip", "zhipu")
-            await wait_until(lambda: getattr(app.screen.focused, "id", None) == "base-url", pilot)
-            await pilot.press("enter")
-            await wait_until(lambda: getattr(app.screen.focused, "id", None) == "api-key", pilot)
+            assert app.screen.focused.id == "decision-key" and app.screen.focused.password
             app.screen.focused.value = "decision-key-test"
+            await pilot.press("tab", "shift+tab")
+            assert app.screen.focused.value == "decision-key-test"
             await pilot.press("enter")
-            await wait_until(lambda: getattr(app.screen.focused, "id", None) == "model-list", pilot)
-            await pilot.press("down", "enter", "down", "enter")
+            await wait_until(lambda: getattr(app.screen.focused, "id", "") == "decision-options", pilot)
+            options = app.screen.focused
+            assert [options.get_option_at_index(i).id for i in range(options.option_count)] == [
+                "jev-1.14", "jev-1.16", "gpt-6-luna-decision",
+            ]
+            assert calls == [dict(protocol="openai", base_url="https://opencode.ai/inference/go/v1",
+                                  api_key="decision-key-test")]
+            await pilot.press("down", "enter")
             await wait_until(lambda: len(app.screen_stack) == 1, pilot)
-            assert load_decision_model() == "zhipu/glm-4.7"
-            config = load_models_config(decision_path())
-            assert select_model(config).id == "zhipu/glm-4.7"
-            assert config.saved_thinking.value == "high"
+            assert agent_decisions.load_decision_model().id == "opencode-go/jev-1.16"
+            assert "Decision model saved: opencode-go/jev-1.16" in transcript(app)
             assert path.read_bytes() == original
             assert app.current_entry == initial and tuple(app._entries) == (initial,)
             assert "decision-key-test" not in transcript(app)
+            await open_connect_wizard(pilot, app)
+            await pilot.press("tab", "tab", "enter", "enter")
+            await wait_until(lambda: len(calls) == 2, pilot)
+            assert calls[1] == calls[0]
+            await pilot.press("ctrl+c", "escape", "ctrl+c")
+            assert app._input.has_focus and not app._exit_window_open
+
+    asyncio.run(scenario())
+
+
+def test_decision_tab_empty_or_failed_listing_never_falls_back(tmp_path, snow_config, monkeypatch):
+    from snow_agent.core import agent_decisions
+    from snow_agent.core.provider_models import EndpointModel
+
+    path, ws = _seed_config(tmp_path)
+    path.write_text(path.read_text().replace(
+        "https://api.example.com/v1", "https://opencode.ai/inference/go/openai/v1"
+    ))
+    calls = []
+
+    async def listing(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise ValueError("private provider details")
+        if len(calls) == 2:
+            return [EndpointModel("fake-decision", None, "chat")]
+        return [EndpointModel("jev-1.16", None, "decision")]
+
+    monkeypatch.setattr(agent_decisions, "list_endpoint_models", listing)
+    app, _ = _make_connect_app(tmp_path, path, ws, _discovered)
+
+    async def scenario():
+        async with app.run_test(size=(96, 26)) as pilot:
+            await open_connect_wizard(pilot, app)
+            await pilot.press("shift+tab", "enter")
+            status = app.screen.query_one("#decision-status", Static)
+            for message in ("Could not load", "No supported decision models"):
+                await pilot.press("enter")
+                await wait_until(lambda: message in str(status.content), pilot)
+                assert app.screen.focused.id == "decision-key"
+                assert "private provider details" not in str(status.content)
+                assert not agent_decisions.decision_path().exists()
+            await pilot.press("enter", "enter")
+            await wait_until(lambda: len(app.screen_stack) == 1, pilot)
+            assert all(call["api_key"] == "seed-key-1" for call in calls)
+            assert "seed-key-1" not in agent_decisions.decision_path().read_text()
+            assert agent_decisions.load_decision_model().key.resolve(
+                "opencode-go", app._entries
+            ) == "seed-key-1"
 
     asyncio.run(scenario())
