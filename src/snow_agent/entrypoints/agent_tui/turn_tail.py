@@ -241,7 +241,9 @@ class TurnTail(Static):
         self._defer_overflow = False
         self._deferred_overflow: list[Any] = []
         self._capture: TurnTranscript | None = None
-        self._captured_rows: dict[_Text | ThinkingRow | ActivityGroup, tuple[TurnTranscript, int]] = {}
+        self._captured_rows: dict[
+            _Text | ThinkingRow | ActivityGroup, tuple[TurnTranscript, int]
+        ] = {}
         self.display = False
 
     def attach(self, writer: Any) -> None:
@@ -431,6 +433,22 @@ class TurnTail(Static):
             self._keep(_Text(chunk if chunk.endswith("\n") else chunk + "\n"))
         else:
             self._record(chunk)
+
+    def show_independent(self, block: Any) -> None:
+        """Keep one completed side exchange out of the main turn's saved transcript."""
+        if not self._holding():
+            self._history.append(block)
+            self._fixed_prefix = len(self._history)
+            self._printer(block.commit(self._width()))
+            return
+        # An open activity can grow beyond the viewport. Leave it at the
+        # trailing edge so overflow can still release its prefix in order.
+        for blocks in (self._history, self._blocks):
+            if self._active_group is not None and blocks and blocks[-1] is self._active_group:
+                blocks.insert(-1, block)
+            else:
+                blocks.append(block)
+        self._changed()
 
     def show_steer(self, message: str, waiting: str) -> None:
         if not self._holding():

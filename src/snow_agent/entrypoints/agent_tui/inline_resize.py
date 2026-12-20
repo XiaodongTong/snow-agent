@@ -510,6 +510,7 @@ class InlineResizeCoordinator:
 
         with app.batch_update():
             app._writer.width = width
+            app._side.refresh()
             app._update_status(width=width)
             app._update_status_model(width=width)
             app._refresh_bg_view(width=width)
@@ -532,6 +533,7 @@ class InlineResizeCoordinator:
         app = self._app
         width = max(1, event.size.width)
         app._writer.width = width
+        app._side.refresh()
         app._update_status(width=width)
         app._update_status_model(width=width)
         app._refresh_bg_view(width=width)

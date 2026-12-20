@@ -1691,3 +1691,108 @@ def test_session_switch_clears_inbox_and_notification_pauses(
             await rt.close()
 
     asyncio.run(_run())
+
+
+def test_side_questions_have_independent_tools_history_and_background(tmp_path, monkeypatch):
+    config, _ = _write_models_yaml(tmp_path)
+    store = SessionStore(tmp_path / "store")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "example.txt").write_text("side-only-file-data")
+    main = _ScriptedAdapter([_reply("primary answer"), _reply("ordinary answer")])
+    first = _ScriptedAdapter([
+        _tool_call("read1", "Read", {"file_path": "example.txt"}),
+        _tool_call("bash1", "Bash", {"command": "sleep 1.3; echo side-only-result", "timeout": 1}),
+        _reply("waiting for command"),
+        _reply("independent answer"),
+    ])
+    second = _ScriptedAdapter([
+        _tool_call("bash2", "Bash", {"command": "touch forbidden"}),
+        _reply("plan answer"),
+    ])
+    adapters = iter((main, first, second))
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda *_a, **_kw: next(adapters))
+
+    async def scenario():
+        runtime = AgentRuntime.open(RuntimeSpec(
+            capabilities=INTERACTIVE_CAPABILITIES, config_path=config, cwd=ws, store=store,
+        ))
+        events = []
+        runtime.subscribe(events.append)
+        try:
+            runtime.submit("original task password: secretvalue")
+            await _wait_idle(runtime, lambda: not runtime.turn_running)
+            observed = []
+            task = runtime.ask_side("side-only-question", observed.append)
+            outcome = await asyncio.wait_for(task, 10)
+            assert outcome.ok and outcome.reply == "independent answer"
+            assert len(first.requests) == 4
+            context = str(first.requests[0]["history"])
+            assert "original task" in context and "primary answer" in context
+            assert "secretvalue" not in context
+            assert "side-only-file-data" in str(first.requests[1]["history"])
+            assert "side-only-result" in str(first.requests[-1]["history"])
+            assert {"Bash", "Read"} <= set(first.requests[0]["tool_names"])
+            assert "side-only" not in str(events)
+            assert runtime.snapshot().turn_count == 1
+            assert not runtime.snapshot().pending_items
+            runtime.set_mode(PLAN)
+            result = await runtime.ask_side("check plan", observed.append)
+            assert result.ok
+            assert "Bash" not in second.requests[0]["tool_names"]
+            assert "tool_not_allowed" in str(second.requests[1]["history"])
+            assert not (ws / "forbidden").exists()
+            assert "side-only" not in str(second.requests)
+            runtime.submit("ordinary message")
+            await _wait_idle(runtime, lambda: not runtime.turn_running)
+            assert "side-only" not in str(main.requests)
+            assert "independent answer" not in str(main.requests)
+            assert store.get_session_meta(runtime.session_id).turn_count == 2
+        finally:
+            await runtime.close()
+
+    asyncio.run(scenario())
+
+
+def test_side_question_during_stream_sees_no_queue_or_thinking(tmp_path, monkeypatch):
+    config, _ = _write_models_yaml(tmp_path)
+    main = _ScriptedAdapter([
+        [AdapterThinkingDelta("hidden-trace"), ThinkingEnded(), *_reply("visible-progress")],
+        _reply("next reply"),
+    ])
+    side = _ScriptedAdapter([_reply("isolated-reply")])
+    adapters = iter((main, side))
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda *_a, **_kw: next(adapters))
+
+    async def scenario():
+        runtime = AgentRuntime.open(RuntimeSpec(
+            capabilities=INTERACTIVE_CAPABILITIES, config_path=config, cwd=tmp_path,
+        ))
+        streaming = asyncio.Event()
+        release = asyncio.Event()
+
+        def pause(event):
+            if isinstance(event, TurnEventObserved) and runtime.snapshot().streaming_text:
+                streaming.set()
+                return release.wait()
+
+        runtime.subscribe(pause)
+        try:
+            runtime.submit("started-task")
+            await asyncio.wait_for(streaming.wait(), 5)
+            queued = runtime.submit("not-sent-yet").item
+            result = await asyncio.wait_for(runtime.ask_side("why?", lambda _: None), 5)
+            assert result.ok and result.reply == "isolated-reply"
+            context = str(side.requests[0]["history"])
+            assert "started-task" in context and "visible-progress" in context
+            assert "hidden-trace" not in context and "not-sent-yet" not in context
+            assert runtime.snapshot().pending_items == (queued,)
+            assert runtime.turn_running
+            release.set()
+            await _wait_idle(runtime, lambda: len(main.requests) == 2 and not runtime.turn_running)
+            assert "isolated-reply" not in str(main.requests)
+        finally:
+            release.set()
+            await runtime.close()
+
+    asyncio.run(scenario())

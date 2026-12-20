@@ -4,6 +4,18 @@ from __future__ import annotations
 
 TASK_USAGE = "/task <agent> <prompt>"
 
+SIDE_COMMANDS = ("/btw", "/side")
+
+
+def side_command(text: str) -> str | None:
+    """Recognize an exact name, including when followed by a pasted line break."""
+    if text.startswith("/"):
+        name = text.split(maxsplit=1)[0]
+        if name in SIDE_COMMANDS:
+            return name
+    return None
+
+
 #: Chat slash commands. This table is the single source for ``/help`` and
 #: command dispatch; the command menu offers these plus the discovered
 #: ``/{skill-name}`` skills (see ``AgentTuiApp.slash_candidates``). A system
@@ -136,6 +148,16 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
         "usage": "/clear",
         "description": "start a fresh session (keeps saved history)",
     },
+    *(
+        {
+            "name": name,
+            "action": f"_command_{name[1:]}",
+            "usage": f"{name} <question>",
+            "completion": f"{name} ",
+            "description": "ask an independent question alongside the main chat",
+        }
+        for name in SIDE_COMMANDS
+    ),
     {
         "name": "/exit",
         "action": "_command_exit",
@@ -157,7 +179,7 @@ KEY_HELP = [
     ("ctrl+n", "Queue a follow-up · also ctrl+enter"),
     ("ctrl+p", "Promote the oldest queued item to steer"),
     ("shift+enter", "Insert a newline · also alt+enter or \\ + enter"),
-    ("ctrl+c", "Stop the turn, pause the goal or clear the draft · press twice to quit"),
+    ("ctrl+c", "Stop turn or goal · when idle, stop latest side question or clear draft"),
     ("esc / ctrl+c", "Go back or cancel in a dialog"),
     ("esc", "Close the slash menu and keep the draft"),
     ("ctrl+d", "Delete right, or quit when idle with an empty draft"),

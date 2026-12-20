@@ -165,6 +165,7 @@ class ActivityState:
     next_run_id: int = 0
     active_run: int | None = None
     active_task: asyncio.Task[Any] | None = None
+    side_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     pump_scheduled: bool = False
     phase: ActivityPhase = "idle"
     stopping: bool = False
@@ -181,6 +182,7 @@ class ActivityState:
         run_id = self.next_run_id
         self.active_run = run_id
         self.phase = phase
+        view.partial_answer = ""
         view.stream_kind = None
         view.last_outcome = ""
         return run_id
@@ -238,6 +240,7 @@ class InputState:
 class TurnView:
     """Ephemeral presentation and streaming view of the current turn."""
 
+    partial_answer: str = ""
     stream_kind: Literal["text", "thinking"] | None = None
     awaiting_steered_reply: bool = False
     last_outcome: str = ""
@@ -247,6 +250,7 @@ class TurnView:
     pending_interaction: InteractionRequest | None = None
 
     def reset(self) -> None:
+        self.partial_answer = ""
         self.stream_kind = None
         self.awaiting_steered_reply = False
         self.last_outcome = ""
