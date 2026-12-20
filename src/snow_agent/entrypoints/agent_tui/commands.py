@@ -39,7 +39,7 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
         "name": "/connect",
         "action": "_command_connect",
         "usage": "/connect",
-        "description": "configure LLM and Web Search providers",
+        "description": "configure LLM and Web Search providers or Buddy decisions",
     },
     {
         "name": "/goal",

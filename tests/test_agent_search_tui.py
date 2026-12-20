@@ -491,7 +491,7 @@ def test_tabs_keep_independent_drafts_and_focus_across_resize(tmp_path: Path) ->
             assert key_input(app).region.bottom <= app.size.height
             await pilot.press("escape")
             assert app.screen.focused.highlighted == 1
-            await pilot.press("tab")
+            await pilot.press("shift+tab")
             assert app.screen.focused.value == "kimi"
             assert options.highlighted == selected
             await pilot.press("escape")

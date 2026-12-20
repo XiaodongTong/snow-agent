@@ -9,7 +9,7 @@ from typing import Any
 
 from ...agent_capability_tools import AgentTools
 from ...agent_evidence import EvidencePolicy
-from ...agent_models import read_api_key
+from ...agent_models import ModelEntry, default_thinking, read_api_key
 from ...agent_plan import READ_ONLY_TOOLS
 from ...agent_prompt import DEFAULT_SYSTEM_PROMPT
 from ...model_messages import NeutralMessage
@@ -24,7 +24,7 @@ _SIDE_PROMPT = DEFAULT_SYSTEM_PROMPT + (
 )
 
 
-def _reference(binding: SessionBinding, config_path: Path | None, streaming: str) -> str:
+def main_reference(binding: SessionBinding, config_path: Path | None, streaming: str) -> str:
     history = getattr(binding.session, "conversation_history", ())
     paths = (binding.entry.api_key_path, config_path)
     policy = EvidencePolicy(read_api_key(binding.entry), tuple(p.name for p in paths if p))
@@ -54,13 +54,13 @@ def side_spec(
     factory: Callable[..., Any] | None,
     streaming: str,
     *,
-    model_id: str | None = None,
+    model: ModelEntry | None = None,
     allowed_tools: frozenset[str] | None = None,
     prompt: str | None = None,
 ) -> RuntimeSpec:
     """Create fresh tools, inbox and history, retaining the parent's mode at submission."""
     mode = binding.mode
-    reference = _reference(binding, config_path, streaming)
+    reference = main_reference(binding, config_path, streaming) if prompt is None else ""
 
     def tools_for_question(root: Path, config: Path | None, interactive: bool) -> AgentTools:
         return AgentTools(
@@ -78,15 +78,14 @@ def side_spec(
             tools,
             thinking=thinking,
             primer=(primer or "") + reference,
-            system_prompt=_SIDE_PROMPT if prompt is None else DEFAULT_SYSTEM_PROMPT + "\n" + prompt,
+            system_prompt=_SIDE_PROMPT if prompt is None else prompt,
             chat_rules=True,
         )
 
     return RuntimeSpec(
         capabilities=replace(ONESHOT_CAPABILITIES, chat_rules=True),
-        entry=binding.entry,
-        model_id=model_id,
-        thinking=binding.thinking,
+        entry=model or binding.entry,
+        thinking=binding.thinking if model is None or model == binding.entry else default_thinking(model),
         cwd=binding.cwd,
         config_path=config_path,
         tools_factory=tools_for_question,

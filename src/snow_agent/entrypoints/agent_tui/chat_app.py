@@ -915,6 +915,7 @@ class AgentTuiApp(App[None]):
     def _on_buddy_runtime_event(self, event: Any) -> None:
         if isinstance(event, SessionSwitched):
             self._workspace = Path(event.info.cwd).expanduser().resolve()
+            self._buddies = load_buddies()
             configured_names = {buddy.name.casefold() for buddy in self._buddies}
             self._active_buddies = set(load_active_buddies(self._workspace, self._config_path.parent)) & configured_names
             self._session_changed()
@@ -923,11 +924,7 @@ class AgentTuiApp(App[None]):
             return
         for buddy in self._buddies:
             if buddy.on_main_reply and buddy.name.casefold() in self._active_buddies:
-                self._side.submit(
-                    f"✦ {buddy.name}",
-                    "Explain the latest main assistant reply in plain language. Distinguish completed work from proposals and mention any uncertainty.",
-                    buddy=buddy,
-                )
+                self._chat.runtime.follow_buddy(buddy, event, self._side.follow)
 
     def _command_exit(self, _argument: str) -> None:
         self._input.set_draft("")

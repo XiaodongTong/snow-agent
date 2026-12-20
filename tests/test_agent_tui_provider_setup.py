@@ -1107,7 +1107,7 @@ def test_connect_wizard_switches_session_to_chosen_model_and_intensity(
             tabs = app.screen.query_one("#connect-tabs", Static)
             hint = app.screen.query_one("#connect-switch-hint", Static)
             assert str(title.content) == "Connect your providers"
-            assert str(tabs.content).split() == ["[LLM]", "Web", "Search"]
+            assert str(tabs.content).split() == ["[LLM]", "Web", "Search", "Buddy", "decision"]
             assert str(hint.content) == "Press Tab to switch"
             assert hint.styles.color.hex == "#60FDFF"
             assert not hint.rich_style.bold
@@ -1724,12 +1724,54 @@ def test_connect_background_discovery_preserves_other_tab_focus(
             await wait_until(lambda: bool(app.screen.query("#model-list")), pilot)
             await pilot.pause()
             assert app.screen.focused.id == "search-key-input"
-            await pilot.press("tab")
+            await pilot.press("shift+tab")
             assert app.screen.focused.id == "model-list"
             await pilot.press("tab", "x")
             assert app.screen.focused.value == "partialx"
             await pilot.press("ctrl+c", "ctrl+c")
             assert app._input.has_focus and not app._exit_window_open
             assert "model-key" not in transcript(app) and "partial" not in transcript(app)
+
+    asyncio.run(scenario())
+
+def test_decision_tab_reuses_models_and_isolates_new_provider(tmp_path, snow_config):
+    from snow_agent.core.agent_buddies import decision_path, load_decision_model
+    from snow_agent.core.agent_models import load_models_config, select_model
+
+    path, ws = _seed_config(tmp_path)
+    original = path.read_bytes()
+
+    async def lister(**kwargs):
+        return _discovered()
+
+    app, _ = _make_connect_app(tmp_path, path, ws, lister)
+
+    async def scenario():
+        async with app.run_test(size=(96, 26)) as pilot:
+            initial = app.current_entry
+            await open_connect_wizard(pilot, app)
+            await pilot.press("shift+tab")
+            assert "[Buddy decision]" in str(app.screen.query_one("#connect-tabs", Static).content)
+            await pilot.press("enter")
+            await wait_until(lambda: len(app.screen_stack) == 1, pilot)
+            assert load_decision_model() == initial.id
+            await open_connect_wizard(pilot, app)
+            await pilot.press("tab", "tab")
+            await select_extended_provider(app.screen.focused.parent, pilot, "zhip", "zhipu")
+            await wait_until(lambda: getattr(app.screen.focused, "id", None) == "base-url", pilot)
+            await pilot.press("enter")
+            await wait_until(lambda: getattr(app.screen.focused, "id", None) == "api-key", pilot)
+            app.screen.focused.value = "decision-key-test"
+            await pilot.press("enter")
+            await wait_until(lambda: getattr(app.screen.focused, "id", None) == "model-list", pilot)
+            await pilot.press("down", "enter", "down", "enter")
+            await wait_until(lambda: len(app.screen_stack) == 1, pilot)
+            assert load_decision_model() == "zhipu/glm-4.7"
+            config = load_models_config(decision_path())
+            assert select_model(config).id == "zhipu/glm-4.7"
+            assert config.saved_thinking.value == "high"
+            assert path.read_bytes() == original
+            assert app.current_entry == initial and tuple(app._entries) == (initial,)
+            assert "decision-key-test" not in transcript(app)
 
     asyncio.run(scenario())

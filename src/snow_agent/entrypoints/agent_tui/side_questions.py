@@ -98,9 +98,17 @@ class SideQuestions:
         self._timer = None
         self.active: dict[asyncio.Task[RuntimeOutcome], tuple[SideBlock, TranscriptWriter]] = {}
 
-    def submit(self, command: str, question: str, *, buddy: BuddyConfig | None = None) -> None:
+    def follow(self, buddy: BuddyConfig, evidence: str) -> None:
+        if not self.host._closed and buddy.name.casefold() in self.host._active_buddies:
+            self.submit("", evidence, buddy=buddy, automatic=True)
+
+    def submit(
+        self, command: str, question: str, *, buddy: BuddyConfig | None = None,
+        automatic: bool = False,
+    ) -> None:
         host = self.host
-        host._input.set_draft("")
+        if not automatic:
+            host._input.set_draft("")
         palette = default_transcript_palette()
         collector = BlockCollector(palette, clock=monotonic)
         block = SideBlock(collector.blocks, host._writer, color=buddy.color if buddy else None,
@@ -154,7 +162,7 @@ class SideQuestions:
             self._dirty = True
 
         try:
-            task = (host._chat.runtime.ask_buddy(buddy, question, observe)
+            task = (host._chat.runtime.ask_buddy(buddy, question, observe, automatic=automatic)
                     if buddy is not None else host._chat.runtime.ask_side(question, observe))
         except SnowError as err:
             writer.post_line(err.message, "error")
