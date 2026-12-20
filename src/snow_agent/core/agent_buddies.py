@@ -13,6 +13,7 @@ import yaml
 from .config import resolve_config_dir
 
 CONFIG_FILENAME = "buddies.yaml"
+STATE_FILENAME = "buddy_state.yaml"
 ALLOWED_TOOLS = frozenset({
     "Glob", "Grep", "Read", "WebFetch", "WebSearch", "Bash", "Write", "Edit",
 })
@@ -50,6 +51,48 @@ def default_buddy() -> BuddyConfig:
 
 def buddies_path(config_dir: str | Path | None = None) -> Path:
     return resolve_config_dir(config_dir) / CONFIG_FILENAME
+
+
+def load_active_buddies(workspace: str | Path, config_dir: str | Path | None = None) -> frozenset[str]:
+    """Return enabled Buddy names for one resolved workspace."""
+    path = resolve_config_dir(config_dir) / STATE_FILENAME
+    workspace_key = str(Path(workspace).expanduser().resolve())
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, yaml.YAMLError):
+        return frozenset()
+    if not isinstance(raw, dict) or not isinstance(raw.get("workspaces"), dict):
+        return frozenset()
+    names = raw["workspaces"].get(workspace_key, ())
+    if not isinstance(names, list):
+        return frozenset()
+    return frozenset(name.casefold() for name in names if isinstance(name, str))
+
+
+def save_active_buddies(
+    workspace: str | Path, names: set[str] | frozenset[str], config_dir: str | Path | None = None,
+) -> None:
+    """Persist enabled Buddy names for one resolved workspace."""
+    from .config_yaml import atomic_write_yaml, locked_yaml
+
+    path = resolve_config_dir(config_dir) / STATE_FILENAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    workspace_key = str(Path(workspace).expanduser().resolve())
+    with locked_yaml(path, STATE_FILENAME + ".lock"):
+        try:
+            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            raw = None
+        except (OSError, yaml.YAMLError) as err:
+            raise OSError(f"Cannot read Buddy state from {path}.") from err
+        workspaces = raw.get("workspaces") if isinstance(raw, dict) else None
+        if not isinstance(workspaces, dict):
+            workspaces = {}
+        if names:
+            workspaces[workspace_key] = sorted({name.casefold() for name in names})
+        else:
+            workspaces.pop(workspace_key, None)
+        atomic_write_yaml(path, yaml.safe_dump({"workspaces": workspaces}, sort_keys=True, allow_unicode=True))
 
 
 def load_buddies(config_dir: str | Path | None = None) -> tuple[BuddyConfig, ...]:
@@ -253,4 +296,4 @@ def _not_found(name: str):
     raise SnowError("buddy_not_found", f"No Buddy named {name!r} is configured.", next_steps=("Run 'snow-agent agent buddies list'.",))
 
 
-__all__ = ["ALLOWED_TOOLS", "BuddyConfig", "buddy_by_name", "buddies_path", "default_buddy", "load_buddies", "manage_buddies"]
+__all__ = ["ALLOWED_TOOLS", "BuddyConfig", "buddy_by_name", "buddies_path", "default_buddy", "load_active_buddies", "load_buddies", "manage_buddies", "save_active_buddies"]
