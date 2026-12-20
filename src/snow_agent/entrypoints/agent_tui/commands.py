@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+TASK_USAGE = "/task <agent> <prompt>"
+
 #: Chat slash commands. This table is the single source for ``/help`` and
 #: command dispatch; the command menu offers these plus the discovered
 #: ``/{skill-name}`` skills (see ``AgentTuiApp.slash_candidates``). A system
@@ -43,7 +45,7 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
     {
         "name": "/task",
         "action": "_command_task",
-        "usage": "/task AGENT TEXT",
+        "usage": TASK_USAGE,
         "completion": "/task ",
         "description": "delegate locally · --workflow coding|free · --model · --reasoning",
     },

@@ -79,6 +79,28 @@ def test_parse_submission():
             parse_submission(invalid)
 
 
+def test_incomplete_task_prints_usage_without_delegating_or_chatting(chat, monkeypatch):
+    def unexpected_submit(**kwargs):
+        pytest.fail("Incomplete /task reached the delegation service")
+
+    monkeypatch.setattr(services, "submit_delegation", unexpected_submit)
+
+    async def scenario():
+        async with chat.run_test() as pilot:
+            for draft in (
+                "/task", "/task codex", "/task codex    ", "/task 修复登录",
+                "/task fix login", "/task snow --workflow free", "/task codex --model",
+            ):
+                await send(chat, pilot, draft)
+                assert transcript(chat).rstrip().splitlines()[-2:] == [
+                    f"❯ {draft.rstrip()}", "  ⎿  Usage: /task <agent> <prompt>",
+                ]
+                assert chat._input.text == draft
+                assert not chat.turn_running
+
+    asyncio.run(scenario())
+
+
 def test_submit_and_inspect_latest_and_explicit_id(chat, monkeypatch, tmp_path):
     monkeypatch.setattr("snow_agent.core.daemon_state.running_pid", lambda _base: 1)
     app = chat
@@ -130,6 +152,8 @@ def test_submit_and_query_errors_keep_chat_usable(tmp_path, snow_config):
             await wait_until(lambda: "task_not_found" in content(app, "#task-note"), pilot)
             await pilot.press("ctrl+c")
             await enter_plan_mode(app, pilot)
+            await send(app, pilot, "/task")
+            assert transcript(app).rstrip().endswith("⎿  Usage: /task <agent> <prompt>")
             await send(app, pilot, "/task snow fix")
             assert "Plan is read-only" in transcript(app)
             await send(app, pilot, "/task-list")
