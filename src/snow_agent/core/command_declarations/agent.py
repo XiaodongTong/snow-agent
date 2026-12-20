@@ -1,11 +1,12 @@
 """Declarations of the ``agent`` command tree and its model-side commands:
 ``providers``, ``setup``, ``models``, ``chat`` and ``run``. The sibling
-modules own the rules, search and sessions sub-families.
+modules own rules, Buddies, search and sessions sub-families.
 """
 
 from __future__ import annotations
 
 from .agent_rules import AGENT_RULES
+from .agent_buddies import AGENT_BUDDIES
 from .agent_search import AGENT_SEARCH
 from .agent_sessions import AGENT_SESSIONS
 from .types import ArgDecl, CommandDecl, _flag, _leaf, _value
@@ -756,6 +757,7 @@ AGENT = CommandDecl(
         AGENT_SETUP,
         AGENT_MODELS,
         AGENT_RULES,
+        AGENT_BUDDIES,
         AGENT_SEARCH,
         AGENT_SESSIONS,
         AGENT_CHAT,

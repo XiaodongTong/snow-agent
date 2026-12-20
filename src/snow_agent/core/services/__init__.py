@@ -13,6 +13,7 @@ from ..probes import check_command
 from ..skills import install_snow_skill
 from ..task_queries import local_task_detail
 from .agent_run import agent_run_goal, agent_run_task
+from .buddies import agent_buddies
 from .commands import (
     add_command,
     list_commands,
@@ -59,6 +60,7 @@ __all__ = [
     "add_command",
     "agent_list_models",
     "agent_list_providers",
+    "agent_buddies",
     "agent_rules_add",
     "agent_rules_list",
     "agent_rules_remove",
