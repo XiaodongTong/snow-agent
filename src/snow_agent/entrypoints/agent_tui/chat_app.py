@@ -854,6 +854,7 @@ class AgentTuiApp(App[None]):
         self._side.submit("/side", argument)
 
     def _command_buddy(self, argument: str) -> None:
+        self._input.set_draft("")
         name = argument.strip() or DEFAULT_NAME
         buddy = buddy_by_name(self._buddies, name)
         if buddy is None:
@@ -873,6 +874,7 @@ class AgentTuiApp(App[None]):
         self._session_changed()
 
     def _command_ask(self, argument: str) -> None:
+        self._input.set_draft("")
         active = [item for item in self._buddies if item.name.casefold() in self._active_buddies]
         if not active:
             self._writer.post_line("尚未开启 Buddy，可用 /buddy 开启默认伴随 Agent。", "note")
