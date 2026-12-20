@@ -159,7 +159,7 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
         }
         for name in SIDE_COMMANDS
     ),
-    {"name": "/buddy", "action": "_command_buddy", "usage": "/buddy [name]", "completion": "/buddy ", "description": "toggle the read-only project mentor"},
+    {"name": "/buddy", "action": "_command_buddy", "usage": "/buddy [name]", "completion": "/buddy ", "description": "toggle a project companion"},
     {"name": "/ask", "action": "_command_ask", "usage": "/ask [name] <question>", "completion": "/ask ", "description": "ask an active companion agent"},
     {
         "name": "/exit",

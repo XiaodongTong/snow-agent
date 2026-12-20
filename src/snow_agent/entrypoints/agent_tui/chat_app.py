@@ -870,7 +870,8 @@ class AgentTuiApp(App[None]):
             self._active_buddies.add(key)
             model = buddy.model or self.current_entry.id
             follow = " · 跟随主回复" if buddy.on_main_reply else ""
-            self._writer.post_line(f"✦ {buddy.name} 已开启（{model} · 只读{follow}）· 再次执行 /buddy {buddy.name} 关闭", "note")
+            scope = "只读" if not ({"Bash", "Write", "Edit"} & set(buddy.tools)) else "可写工具已启用"
+            self._writer.post_line(f"✦ {buddy.name} 已开启（{model} · {scope}{follow}）· 再次执行 /buddy {buddy.name} 关闭", "note")
         self._session_changed()
 
     def _command_ask(self, argument: str) -> None:

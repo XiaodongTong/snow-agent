@@ -32,7 +32,7 @@ def _tools(parsed: ParsedInvocation) -> tuple[str, ...] | None:
         return None
     result = tuple(dict.fromkeys(part.strip() for part in str(raw).split(",") if part.strip()))
     if not result or any(tool not in ALLOWED_TOOLS for tool in result):
-        raise SnowError("invalid_arguments", "Buddy tools must be a comma-separated subset of Glob,Grep,Read,WebFetch,WebSearch.")
+        raise SnowError("invalid_arguments", "Buddy tools must be a comma-separated subset of Glob,Grep,Read,WebFetch,WebSearch,Bash,Write,Edit.")
     return result
 
 
