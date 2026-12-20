@@ -24,7 +24,13 @@ from textual.containers import Horizontal
 from textual.widgets import Static
 
 from ...core.agent_images import images_of, prompt_tail
-from ...core.agent_buddies import DEFAULT_NAME, buddy_by_name, load_buddies
+from ...core.agent_buddies import (
+    DEFAULT_NAME,
+    buddy_by_name,
+    load_active_buddies,
+    load_buddies,
+    save_active_buddies,
+)
 from ...core.agent_usage import resolve_context_window
 from ...core.errors import SnowError
 from ...core.agent_runtime import SessionSwitched, TurnCommitted
@@ -341,7 +347,8 @@ class AgentTuiApp(App[None]):
         )
         self._side = SideQuestions(self)
         self._buddies = load_buddies()
-        self._active_buddies: set[str] = set()
+        configured_names = {buddy.name.casefold() for buddy in self._buddies}
+        self._active_buddies = set(load_active_buddies(self._workspace, self._config_path.parent)) & configured_names
         self._plan = PlanModeHost(self)
         self._chat.on_interaction = self._plan.open_request
         self._buddy_event_unsubscribe = self._chat.runtime.subscribe(self._on_buddy_runtime_event)
@@ -862,12 +869,24 @@ class AgentTuiApp(App[None]):
             self._writer.post_line(f"No configured Buddy named {name!r}. Available: {configured}.", "note")
             return
         key = buddy.name.casefold()
-        if key in self._active_buddies:
+        was_active = key in self._active_buddies
+        if was_active:
             self._active_buddies.remove(key)
+        else:
+            self._active_buddies.add(key)
+        try:
+            save_active_buddies(self._workspace, self._active_buddies, self._config_path.parent)
+        except OSError as err:
+            if was_active:
+                self._active_buddies.add(key)
+            else:
+                self._active_buddies.discard(key)
+            self._writer.post_line(f"无法保存 Buddy 状态：{err}", "error")
+            return
+        if was_active:
             asyncio.create_task(self._chat.runtime.close_buddy(buddy.name))
             self._writer.post_line(f"✦ {buddy.name} 已关闭", "note")
         else:
-            self._active_buddies.add(key)
             model = buddy.model or self.current_entry.id
             follow = " · 跟随主回复" if buddy.on_main_reply else ""
             scope = "只读" if not ({"Bash", "Write", "Edit"} & set(buddy.tools)) else "可写工具已启用"
@@ -895,7 +914,9 @@ class AgentTuiApp(App[None]):
 
     def _on_buddy_runtime_event(self, event: Any) -> None:
         if isinstance(event, SessionSwitched):
-            self._active_buddies.clear()
+            self._workspace = Path(event.info.cwd).expanduser().resolve()
+            configured_names = {buddy.name.casefold() for buddy in self._buddies}
+            self._active_buddies = set(load_active_buddies(self._workspace, self._config_path.parent)) & configured_names
             self._session_changed()
             return
         if not isinstance(event, TurnCommitted) or not event.reply.strip():

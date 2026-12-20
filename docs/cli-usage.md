@@ -503,7 +503,7 @@ snow agent buddies remove glossary
 
 - `list` / `show` 可查看内置 mentor 与 `buddies.yaml` 中的自定义 Buddy。新增 Buddy 默认跟随主回复，省略 `--model` 时使用当前聊天模型；显式模型 ID 必须存在于 `agent models` 清单中。`--tools` 可从 `Glob,Grep,Read,WebFetch,WebSearch,Bash,Write,Edit` 中选择；未指定时新增 Buddy 仍默认只启用 `Glob,Grep,Read`。工具范围只决定可见和可执行的工具，Buddy 指令仍需说明要完成的工作。
 - `update mentor` 会在 `buddies.yaml` 中保存 mentor 的覆盖配置；删除该配置项后，内置默认重新生效。Buddy 配置全局存放在 Snow 配置目录，命令支持 `--json`。正在运行的聊天在下一次新建或恢复会话时读取 CLI 修改。
-- 聊天内 `/buddy` 开启或关闭默认 mentor，`/buddy NAME` 操作指定 Buddy；启用的 Buddy 自动解释主回复。`/ask [NAME] <问题>` 可随时向已启用 Buddy 单独提问。切换会话或退出时 Buddy 一并关闭。
+- 聊天内 `/buddy` 开启或关闭默认 mentor，`/buddy NAME` 操作指定 Buddy；启用的 Buddy 自动解释主回复。启用状态按工作区保存在 Snow 配置目录的 `buddy_state.yaml`，新会话进入同一工作区时恢复；`/ask [NAME] <问题>` 可随时向已启用 Buddy 单独提问。
 
 ### 搜索 provider 配置（agent search）
 
