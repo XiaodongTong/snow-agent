@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import yaml
 
@@ -14,16 +15,35 @@ from .config import resolve_config_dir
 CONFIG_FILENAME = "buddies.yaml"
 ALLOWED_TOOLS = frozenset({"Glob", "Grep", "Read", "WebFetch", "WebSearch"})
 DEFAULT_COLORS = ("#8B7CF6", "#2DD4BF", "#F4B942", "#E879A8", "#56A7D8")
+DEFAULT_NAME = "mentor"
+DEFAULT_PROMPT = (
+    "You are the user's project mentor and AI explainer. After each main assistant reply, "
+    "help the user understand the answer: explain unfamiliar technical terms in plain "
+    "language, describe the approach and why it works, and distinguish completed work "
+    "from suggestions or uncertainty. Use the visible project and conversation evidence "
+    "when relevant. When a process has meaningful steps or branches, include a concise, "
+    "valid Mermaid flowchart that makes the process easier to understand. Do not force a "
+    "diagram for simple answers. Be concise, kind, and clear. Never modify files, run "
+    "commands, or delegate work."
+)
 
 
 @dataclass(frozen=True)
 class BuddyConfig:
     name: str
-    model: str
+    model: str | None
     color: str
     tools: tuple[str, ...]
     on_main_reply: bool
     prompt: str
+
+
+def default_buddy() -> BuddyConfig:
+    """The packaged, opt-in project mentor uses the currently selected chat model."""
+    return BuddyConfig(
+        name=DEFAULT_NAME, model=None, color=DEFAULT_COLORS[0],
+        tools=("Glob", "Grep", "Read"), on_main_reply=True, prompt=DEFAULT_PROMPT,
+    )
 
 
 def buddies_path(config_dir: str | Path | None = None) -> Path:
@@ -31,16 +51,16 @@ def buddies_path(config_dir: str | Path | None = None) -> Path:
 
 
 def load_buddies(config_dir: str | Path | None = None) -> tuple[BuddyConfig, ...]:
-    """Load valid entries; unknown tool names are ignored by design."""
+    """Load user buddies and include the packaged mentor unless overridden."""
     path = buddies_path(config_dir)
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return ()
+        return (default_buddy(),)
     except (OSError, yaml.YAMLError):
-        return ()
+        return (default_buddy(),)
     if not isinstance(raw, dict) or not isinstance(raw.get("buddies"), list):
-        return ()
+        return (default_buddy(),)
     result: list[BuddyConfig] = []
     names: set[str] = set()
     for index, item in enumerate(raw["buddies"]):
@@ -51,7 +71,7 @@ def load_buddies(config_dir: str | Path | None = None) -> tuple[BuddyConfig, ...
         prompt = item.get("prompt", "")
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", name):
             continue
-        if name.casefold() in names or not isinstance(model, str) or not model.strip():
+        if name.casefold() in names or (model is not None and (not isinstance(model, str) or not model.strip())):
             continue
         if not isinstance(prompt, str):
             continue
@@ -66,10 +86,12 @@ def load_buddies(config_dir: str | Path | None = None) -> tuple[BuddyConfig, ...
         tools = tuple(tool for tool in ("Glob", "Grep", "Read", "WebFetch", "WebSearch")
                       if tool.casefold() in requested)
         result.append(BuddyConfig(
-            name=name, model=model.strip(), color=color,
+            name=name, model=model.strip() if isinstance(model, str) else None, color=color,
             tools=tools, on_main_reply=bool(item.get("on_main_reply", True)),
             prompt=prompt.strip(),
         ))
+    if DEFAULT_NAME.casefold() not in names:
+        result.insert(0, default_buddy())
     return tuple(result)
 
 
@@ -77,4 +99,156 @@ def buddy_by_name(configs: tuple[BuddyConfig, ...], name: str) -> BuddyConfig | 
     return next((buddy for buddy in configs if buddy.name.casefold() == name.casefold()), None)
 
 
-__all__ = ["ALLOWED_TOOLS", "BuddyConfig", "buddy_by_name", "buddies_path", "load_buddies"]
+def _parse_config(path: Path) -> list[BuddyConfig]:
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, yaml.YAMLError) as err:
+        raise ValueError from err
+    if not isinstance(raw, dict) or set(raw) != {"buddies"} or not isinstance(raw["buddies"], list):
+        raise ValueError
+    result: list[BuddyConfig] = []
+    seen: set[str] = set()
+    for item in raw["buddies"]:
+        if not isinstance(item, dict) or item.keys() - {"name", "model", "color", "tools", "on_main_reply", "prompt"}:
+            raise ValueError
+        name, model = item.get("name"), item.get("model")
+        color, tools, follow, prompt = item.get("color"), item.get("tools"), item.get("on_main_reply"), item.get("prompt")
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", name) or name.casefold() in seen:
+            raise ValueError
+        if model is not None and (not isinstance(model, str) or not model.strip()):
+            raise ValueError
+        if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+            raise ValueError
+        if not isinstance(tools, list) or any(not isinstance(tool, str) or tool not in ALLOWED_TOOLS for tool in tools):
+            raise ValueError
+        if not isinstance(follow, bool) or not isinstance(prompt, str) or not prompt.strip() or "\x00" in prompt:
+            raise ValueError
+        seen.add(name.casefold())
+        result.append(BuddyConfig(name, model.strip() if model else None, color, tuple(tools), follow, prompt.strip()))
+    return result
+
+
+def _config_error(path: Path, *, write: bool = False, cause: Exception | None = None):
+    from .errors import SnowError
+
+    code = "buddies_write_failed" if write else "buddies_config_invalid"
+    message = f"Cannot {'save' if write else 'load'} Buddy configuration at {path}."
+    return SnowError(code, message, next_steps=("Check buddies.yaml permissions and YAML fields. Use 'snow-agent agent buddies list --json' to inspect available Buddy names.",), details={"config_path": str(path)})
+
+
+@contextmanager
+def _edit(path: Path) -> Iterator[list[BuddyConfig]]:
+    from .config_yaml import atomic_write_yaml, locked_yaml
+
+    try:
+        path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        with locked_yaml(path, "buddies.lock"):
+            try:
+                buddies = _parse_config(path)
+            except ValueError as err:
+                raise _config_error(path, cause=err) from err
+            yield buddies
+            atomic_write_yaml(path, yaml.safe_dump({"buddies": [_public(b) for b in buddies]}, sort_keys=False, allow_unicode=True))
+    except Exception as err:
+        from .errors import SnowError
+
+        if isinstance(err, SnowError):
+            raise
+        raise _config_error(path, write=True, cause=err) from err
+
+
+def manage_buddies(action: str, *, name: str | None = None, model: str | None = None,
+                   color: str | None = None, tools: tuple[str, ...] | None = None,
+                   on_main_reply: bool | None = None, prompt: str | None = None) -> dict[str, Any]:
+    """Manage global Buddy definitions. The packaged mentor is the fallback default."""
+    path = buddies_path()
+    if action == "list":
+        loaded = load_buddies()
+        explicit = {b.name.casefold() for b in _read_cli_config(path)}
+        return {"config_path": str(path), "buddies": [_public(b) | {"source": "config" if b.name.casefold() in explicit else "builtin"} for b in loaded]}
+    if action not in {"show", "add", "update", "remove"}:
+        raise ValueError(action)
+    if not name or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", name):
+        from .errors import SnowError
+        raise SnowError("invalid_arguments", "Buddy name must start with a letter and contain at most 32 letters, digits, '_' or '-'.")
+    if action == "show":
+        buddy = buddy_by_name(load_buddies(), name)
+        if buddy is None:
+            raise _not_found(name)
+        explicit = {b.name.casefold() for b in _read_cli_config(path)}
+        return {"config_path": str(path), "buddy": _public(buddy) | {"source": "config" if buddy.name.casefold() in explicit else "builtin"}}
+    with _edit(path) as buddies:
+        index = next((i for i, b in enumerate(buddies) if b.name.casefold() == name.casefold()), None)
+        if action == "add":
+            if index is not None or name.casefold() == DEFAULT_NAME:
+                from .errors import SnowError
+                raise SnowError("buddy_already_exists", f"Buddy {name!r} already exists.", next_steps=("Use 'snow-agent agent buddies update NAME' to change it.",))
+            base = _validated(BuddyConfig(
+                name, model, color if color is not None else DEFAULT_COLORS[len(buddies) % len(DEFAULT_COLORS)],
+                tools if tools is not None else ("Glob", "Grep", "Read"),
+                True if on_main_reply is None else on_main_reply,
+                prompt if prompt is not None else "Explain the user's question using read-only project context.",
+            ))
+            buddies.append(base)
+            chosen = base
+        elif action == "remove":
+            if index is None:
+                raise _not_found(name)
+            buddies.pop(index)
+            chosen = None
+        else:
+            if index is None and name.casefold() == DEFAULT_NAME:
+                base = default_buddy()
+                buddies.insert(0, base)
+                index = 0
+            elif index is None:
+                raise _not_found(name)
+            old = buddies[index]
+            chosen = _validated(BuddyConfig(old.name, model if model is not None else old.model,
+                color if color is not None else old.color, tools if tools is not None else old.tools,
+                on_main_reply if on_main_reply is not None else old.on_main_reply,
+                prompt if prompt is not None else old.prompt))
+            buddies[index] = chosen
+    if chosen is None:
+        return {"config_path": str(path), "removed": name}
+    return {"config_path": str(path), "buddy": _public(chosen)}
+
+
+def _public(buddy: BuddyConfig) -> dict[str, Any]:
+    return asdict(buddy) | {"tools": list(buddy.tools)}
+
+
+def _read_cli_config(path: Path) -> list[BuddyConfig]:
+    try:
+        return _parse_config(path)
+    except ValueError as err:
+        from .errors import SnowError
+        raise SnowError("buddies_config_invalid", f"Cannot load Buddy configuration from {path}.", next_steps=("Check buddies.yaml syntax and required fields.",), details={"config_path": str(path)}) from err
+
+
+def _validated(buddy: BuddyConfig) -> BuddyConfig:
+    from .errors import SnowError
+    if buddy.model is not None and not buddy.model.strip():
+        raise SnowError("invalid_arguments", "Model ID must not be blank.")
+    if not re.fullmatch(r"#[0-9a-fA-F]{6}", buddy.color):
+        raise SnowError("invalid_arguments", "Color must use #RRGGBB format.")
+    if any(tool not in ALLOWED_TOOLS for tool in buddy.tools):
+        raise SnowError("invalid_arguments", "Buddy tools must be a subset of the supported read-only tools.")
+    if not buddy.prompt.strip() or "\x00" in buddy.prompt:
+        raise SnowError("invalid_arguments", "Buddy prompt must contain non-blank text.")
+    if buddy.model is not None:
+        from .agent_models import load_models_config
+        config = load_models_config()
+        if buddy.model not in {entry.id for entry in config.entries}:
+            raise SnowError("invalid_arguments", f"Model {buddy.model!r} is not configured.", next_steps=("Run 'snow-agent agent models --json' to list configured model IDs, or omit --model to follow the current chat model.",))
+    return buddy
+
+
+def _not_found(name: str):
+    from .errors import SnowError
+    raise SnowError("buddy_not_found", f"No Buddy named {name!r} is configured.", next_steps=("Run 'snow-agent agent buddies list'.",))
+
+
+__all__ = ["ALLOWED_TOOLS", "BuddyConfig", "buddy_by_name", "buddies_path", "default_buddy", "load_buddies", "manage_buddies"]

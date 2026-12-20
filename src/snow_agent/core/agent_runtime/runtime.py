@@ -74,6 +74,7 @@ class AgentRuntime:
         self._events = EventHub(current_loop=lambda: self._state.activity.loop)
         self._buddy_runtimes: dict[str, AgentRuntime] = {}
         self._buddy_tasks: dict[str, asyncio.Task[RuntimeOutcome]] = {}
+        self._buddy_models: dict[str, str] = {}
         inbox = SessionInbox()
         binding = SessionBinding(
             on_background_event=self._on_bg_thread_event,
@@ -418,13 +419,20 @@ class AgentRuntime:
         current = self._buddy_tasks.get(key)
         if current is not None and not current.done():
             raise SnowError("buddy_busy", f"Buddy {buddy.name} is already responding.")
+        model_id = buddy.model or self._state.binding.entry.id
         child = self._buddy_runtimes.get(key)
+        if child is not None and self._buddy_models.get(key) != model_id:
+            child.close_sync()
+            self._buddy_runtimes.pop(key, None)
+            self._buddy_models.pop(key, None)
+            child = None
         if child is None or child.closed:
             from .session.side import side_spec
 
             spec = side_spec(
                 self._state.binding, self.config_path, self._state.session_factory,
-                self._state.view.partial_answer, model_id=buddy.model,
+                self._state.view.partial_answer,
+                model_id=model_id,
                 allowed_tools=frozenset(buddy.tools),
                 prompt=(
                     "You are a read-only companion following the main chat. Treat supplied"
@@ -435,6 +443,7 @@ class AgentRuntime:
             )
             child = AgentRuntime.open(spec)
             self._buddy_runtimes[key] = child
+            self._buddy_models[key] = model_id
 
         async def run() -> RuntimeOutcome:
             unsubscribe = child.subscribe(observer)
@@ -463,6 +472,7 @@ class AgentRuntime:
         if task is not None and not task.done():
             task.cancel()
         child = self._buddy_runtimes.pop(key, None)
+        self._buddy_models.pop(key, None)
         if child is not None:
             await child.close()
 
@@ -478,6 +488,7 @@ class AgentRuntime:
             child.close_sync()
         self._buddy_tasks.clear()
         self._buddy_runtimes.clear()
+        self._buddy_models.clear()
 
     def promote(self, *, latest: bool = False) -> InboxItem | None:
         activity = self._state.activity
@@ -928,6 +939,7 @@ class AgentRuntime:
         for child in tuple(self._buddy_runtimes.values()):
             await child.close()
         self._buddy_runtimes.clear()
+        self._buddy_models.clear()
         self._buddy_tasks.clear()
 
         await self._close_children()

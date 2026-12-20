@@ -24,7 +24,7 @@ from textual.containers import Horizontal
 from textual.widgets import Static
 
 from ...core.agent_images import images_of, prompt_tail
-from ...core.agent_buddies import buddy_by_name, load_buddies
+from ...core.agent_buddies import DEFAULT_NAME, buddy_by_name, load_buddies
 from ...core.agent_usage import resolve_context_window
 from ...core.errors import SnowError
 from ...core.agent_runtime.events import SessionSwitched, TurnCommitted
@@ -854,7 +854,7 @@ class AgentTuiApp(App[None]):
         self._side.submit("/side", argument)
 
     def _command_buddy(self, argument: str) -> None:
-        name = argument.strip() or (self._buddies[0].name if self._buddies else "")
+        name = argument.strip() or DEFAULT_NAME
         buddy = buddy_by_name(self._buddies, name)
         if buddy is None:
             configured = ", ".join(item.name for item in self._buddies) or "none"
@@ -867,7 +867,9 @@ class AgentTuiApp(App[None]):
             self._writer.post_line(f"✦ {buddy.name} 已关闭", "note")
         else:
             self._active_buddies.add(key)
-            self._writer.post_line(f"✦ {buddy.name} 已开启（{buddy.model} · 只读）· 再次执行 /buddy {buddy.name} 关闭", "note")
+            model = buddy.model or self.current_entry.id
+            follow = " · 跟随主回复" if buddy.on_main_reply else ""
+            self._writer.post_line(f"✦ {buddy.name} 已开启（{model} · 只读{follow}）· 再次执行 /buddy {buddy.name} 关闭", "note")
         self._session_changed()
 
     def _command_ask(self, argument: str) -> None:
