@@ -19,6 +19,7 @@ from ...agent_events import (
     ThinkingDelta,
     ToolCallFinished,
     ToolCallStarted,
+    TransportRetry,
     TurnCancelled,
     TurnEvent,
     TurnFailed,
@@ -307,6 +308,13 @@ class TurnLoop:
 
         # Only deltas continue a stream. Tool, retry, steer and turn boundaries
         # all return the activity indicator to its ordinary running state.
+        if isinstance(event, TextDelta):
+            self.view.partial_answer = (self.view.partial_answer + event.text)[-2048:]
+        elif isinstance(
+            event, (ToolCallStarted, TransportRetry, SteerInjected, TurnCancelled,
+                    TurnFailed, TurnFinished)
+        ):
+            self.view.partial_answer = ""
         previous = self.view.stream_kind
         if isinstance(event, ThinkingDelta):
             if event.text.strip():

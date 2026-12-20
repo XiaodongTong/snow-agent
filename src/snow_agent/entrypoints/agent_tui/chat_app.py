@@ -29,7 +29,7 @@ from ...core.errors import SnowError
 from ...core.model_transport import prepare_model_sdk
 from .background_ui import post_orphaned_bg_note, refresh_bg_strip, run_bg_command
 from .command_output import format_queue_preview, format_usage_detail
-from .commands import CHAT_COMMANDS
+from .commands import CHAT_COMMANDS, side_command
 from .connect_flow import ConnectFlow
 from .exit_keys import _EXIT_CONFIRM_TEXT, _EXIT_WINDOW_SECONDS
 from .goal_commands import goal_info_line, goal_steering_lines, run_goal_command
@@ -63,6 +63,7 @@ from .search_setup import (
 )
 from .session import ChatSession
 from .session_commands import SessionCommands
+from .side_questions import SideQuestions
 from .skill_commands import run_skill_command, skill_candidates
 from .status import (
     SPINNER_FRAMES,
@@ -122,6 +123,11 @@ class AgentTuiApp(App[None]):
             border-top: none;
             border-bottom: none;
         }
+    }
+    #side-questions {
+        height: auto;
+        text-wrap: nowrap;
+        background: transparent;
     }
     #bg-view, #queue-view {
         height: auto;
@@ -331,6 +337,7 @@ class AgentTuiApp(App[None]):
             total_turns=self._total_turns,
             startup_notes=self._startup_notes,
         )
+        self._side = SideQuestions(self)
         self._plan = PlanModeHost(self)
         self._chat.on_interaction = self._plan.open_request
         self._writer.on_card = self._plan.before_card
@@ -443,6 +450,7 @@ class AgentTuiApp(App[None]):
 
     def compose(self) -> ComposeResult:
         yield self._turn_tail
+        yield self._side.view
         yield self._bg_view
         yield self._queue_view
         yield self._command_menu
@@ -579,6 +587,7 @@ class AgentTuiApp(App[None]):
     def _page_budget(self) -> int:
         used = 1  # the context row
         for widget in (
+            self._side.view,
             self._bg_view,
             self._queue_view,
             self._command_menu,
@@ -767,6 +776,8 @@ class AgentTuiApp(App[None]):
             else:
                 self._open_exit_window("Turn stopped · ctrl+c again to quit")
             return
+        if self._side.stop_latest():
+            return
         self._input.close_menu()
         draft = self._input.draft
         if draft:
@@ -800,7 +811,7 @@ class AgentTuiApp(App[None]):
         return skill_candidates(self._chat.list_skills)
 
     def execute_command(self, text: str) -> None:
-        name = text.partition(" ")[0]
+        name = side_command(text) or text.partition(" ")[0]
         command = next((cmd for cmd in CHAT_COMMANDS if cmd["name"] == name), None)
         if command is not None:
             if images_of(text) and name not in ("/queue", "/steer", "/goal"):
@@ -814,6 +825,12 @@ class AgentTuiApp(App[None]):
                 " the draft with '\\' to send it as plain text.",
                 "error",
             )
+
+    def _command_btw(self, argument: str) -> None:
+        self._side.submit("/btw", argument)
+
+    def _command_side(self, argument: str) -> None:
+        self._side.submit("/side", argument)
 
     def _command_exit(self, _argument: str) -> None:
         self._input.set_draft("")
@@ -1002,6 +1019,7 @@ class AgentTuiApp(App[None]):
         if len(self.screen_stack) > 1:
             return
         self._writer.tool_detail = not self._writer.tool_detail
+        self._side.refresh(detail_changed=True)
         if self._turn_tail.has_expandable_history():
             self._redraw_session_for_detail()
         else:

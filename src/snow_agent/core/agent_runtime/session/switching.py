@@ -53,7 +53,7 @@ class SessionSwitcher:
         catalog: ModelCatalog,
         emit_state: Callable[[], None],
         check_allowed: Callable[[str], None],
-        close_subagents: Callable[[], Awaitable[None]],
+        close_children: Callable[[], Awaitable[None]],
         refresh_usage_snapshot: Callable[[], None],
         set_tools_mode: Callable[[str], None],
         terminate_all_background: Callable[..., None],
@@ -70,7 +70,7 @@ class SessionSwitcher:
         self.catalog = catalog
         self.emit_state = emit_state
         self.check_allowed = check_allowed
-        self.close_subagents = close_subagents
+        self.close_children = close_children
         self.refresh_usage_snapshot = refresh_usage_snapshot
         self.set_tools_mode = set_tools_mode
         self.terminate_all_background = terminate_all_background
@@ -422,10 +422,10 @@ class SessionSwitcher:
         new_tools, created, next_id, new_session = self.prepare_switch_to_new(
             workspace=workspace, tools=tools
         )
-        if self.binding.has_running_subagents:
+        if self.binding.has_running_subagents or self.activity.side_tasks:
             self.activity.phase = "switching"
             try:
-                await self.close_subagents()
+                await self.close_children()
             except BaseException:
                 if not self.activity.closed:
                     self.activity.phase = "idle"
@@ -450,7 +450,7 @@ class SessionSwitcher:
         new_tools, created, next_id, new_session = self.prepare_switch_to_new(
             workspace=workspace, tools=tools
         )
-        if not self.binding.has_running_subagents:
+        if not self.binding.has_running_subagents and not self.activity.side_tasks:
             info = self.finalize_switch_to_new(
                 workspace=workspace,
                 new_tools=new_tools,
@@ -462,7 +462,7 @@ class SessionSwitcher:
             if on_done is not None:
                 on_done(info)
             return info
-        self._defer_switch_after_subagents(
+        self._defer_switch_after_children(
             lambda: self.finalize_switch_to_new(
                 workspace=workspace,
                 new_tools=new_tools,
@@ -482,10 +482,10 @@ class SessionSwitcher:
         self, target_session_id: str, *, config: ModelsConfig | None = None
     ) -> SessionInfo:
         opened = self.prepare_switch_to_resumed(target_session_id, config=config)
-        if self.binding.has_running_subagents:
+        if self.binding.has_running_subagents or self.activity.side_tasks:
             self.activity.phase = "switching"
             try:
-                await self.close_subagents()
+                await self.close_children()
             except BaseException:
                 if not self.activity.closed:
                     self.activity.phase = "idle"
@@ -500,17 +500,17 @@ class SessionSwitcher:
         on_done: Callable[[SessionInfo], None] | None = None,
     ) -> SessionInfo | None:
         opened = self.prepare_switch_to_resumed(target_session_id, config=config)
-        if not self.binding.has_running_subagents:
+        if not self.binding.has_running_subagents and not self.activity.side_tasks:
             info = self.finalize_switch_to_resumed(opened)
             if on_done is not None:
                 on_done(info)
             return info
-        self._defer_switch_after_subagents(
+        self._defer_switch_after_children(
             lambda: self.finalize_switch_to_resumed(opened), on_done=on_done
         )
         return None
 
-    def _defer_switch_after_subagents(
+    def _defer_switch_after_children(
         self,
         finalize: Callable[[], SessionInfo],
         *,
@@ -523,7 +523,7 @@ class SessionSwitcher:
 
         async def _finish() -> None:
             try:
-                await self.close_subagents()
+                await self.close_children()
             finally:
                 self.activity.release(run_id, gen)
             if self.activity.closed or self.activity.closing or gen != self.activity.generation:

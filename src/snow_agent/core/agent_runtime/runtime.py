@@ -51,6 +51,7 @@ from .loop.completion import evaluate_completion
 from .loop.driver import TurnLoop
 from .loop.single_turn import TurnInput
 from .session.assembly import AssembledSession, open_runtime_session
+from .session.side import side_spec
 from .session.switching import SessionSwitcher
 from .state import (
     ModelSwitchResult,
@@ -140,7 +141,7 @@ class AgentRuntime:
             catalog=self._state.catalog,
             emit_state=self._emit_state,
             check_allowed=self.check_switch_allowed,
-            close_subagents=self._close_subagents,
+            close_children=self._close_children,
             refresh_usage_snapshot=self._turn_loop.refresh_usage_snapshot,
             set_tools_mode=self._set_tools_mode,
             terminate_all_background=self._terminate_all_background,
@@ -370,6 +371,38 @@ class AgentRuntime:
             self._state.task.reset("turn", self._state.goal)
         self._turn_loop.pump()
         return SubmitResult(accepted=True, kind="inbox", item=item)
+
+    def ask_side(self, question: str, observer: RuntimeObserver) -> asyncio.Task[RuntimeOutcome]:
+        """Run one independent question. Its events go only to its own observer."""
+        activity = self._state.activity
+        if (
+            not self.capabilities.interactive
+            or activity.closing
+            or activity.closed
+            or activity.phase == "switching"
+        ):
+            raise SnowError("runtime_unavailable", "Side questions need an active chat.")
+        if not question.strip():
+            raise SnowError("invalid_task_input", "A side question is required.")
+        spec = side_spec(
+            self._state.binding, self.config_path, self._state.session_factory,
+            self._state.view.partial_answer,
+        )
+
+        async def run() -> RuntimeOutcome:
+            child = AgentRuntime.open(spec)
+            unsubscribe = child.subscribe(observer)
+            try:
+                child.submit(question, resolve_skill=False)
+                return await child.wait_for_completion()
+            finally:
+                unsubscribe()
+                await child.close()
+
+        task = activity.ensure_loop().create_task(run())
+        activity.side_tasks.add(task)
+        task.add_done_callback(activity.side_tasks.discard)
+        return task
 
     def promote(self, *, latest: bool = False) -> InboxItem | None:
         activity = self._state.activity
@@ -810,7 +843,7 @@ class AgentRuntime:
         activity.active_task = None
         self._state.goal.clear()
 
-        await self._close_subagents()
+        await self._close_children()
         self._terminate_all_background(reset=False)
         if binding.owns_tools and binding.tools is not None:
             close_tools = getattr(binding.tools, "close", None)
@@ -836,6 +869,8 @@ class AgentRuntime:
         binding.unsubscribe_background()
         binding.unbind_interaction(cancel=True)
         self._state.view.pending_interaction = None
+        for task in tuple(activity.side_tasks):
+            task.cancel()
         self._terminate_all_background(reset=False)
         if binding.owns_tools and binding.tools is not None:
             close_tools = getattr(binding.tools, "close", None)
@@ -935,7 +970,13 @@ class AgentRuntime:
         if mgr is not None:
             mgr.terminate_all(reset=reset)
 
-    async def _close_subagents(self) -> None:
+    async def _close_children(self) -> None:
+        tasks = tuple(self._state.activity.side_tasks)
+        for task in tasks:
+            if not getattr(task, "cancelling", lambda: False)():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         close = getattr(self._state.binding.session, "close_subagents", None)
         if callable(close):
             await close()

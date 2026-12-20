@@ -3070,3 +3070,43 @@ def test_inline_task_list_details_and_return_to_chat(tmp_path: Path, snow_config
     finally:
         cli.close()
         endpoints.stop()
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not on PATH")
+def test_tmux_side_tool_chain_in_scrollback(tmp_path: Path) -> None:
+    """A real Bash call, expanded tool output and final text share the question's rail."""
+    endpoints = _BashTurnEndpoints()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    config = tmp_path / "config"
+    _chat_env(config, endpoints)
+    launch = shlex.join([
+        "env", "-u", "http_proxy", "-u", "https_proxy", "-u", "all_proxy",
+        f"SNOW_AGENT_CONFIG_DIR={config}", "NO_PROXY=127.0.0.1,localhost",
+        sys.executable, "-m", "snow_agent", "agent", "chat", "--cwd", str(workspace),
+    ])
+    try:
+        _tmux("new-session", "-d", "-x", "85", "-y", "24", "-s", "inline", launch)
+        _tmux_wait_pane("Message Snow")
+        _tmux_submit("/btw inspect checks")
+        pane = _tmux_wait_pane("Bash while")
+        assert all(line.startswith("│") for line in pane.splitlines() if "Bash " in line)
+        _tmux_type("draft stays here", pause=0)
+        _tmux_wait_pane("draft stays here")
+        (workspace / "go").touch()
+        _tmux_wait_pane("Both checks finished.")
+        _tmux_key("C-o", pause=0)
+        pane = _tmux_wait_pane("first trace 00", history=300)
+        assert pane.count("/btw inspect checks") == pane.count("Both checks finished.") == 1
+        assert "draft stays here" in pane
+        start = pane.index("│ ❯ /btw")
+        end = pane.index("Both checks finished.")
+        rows = pane[start:end].splitlines()
+        assert all(row.startswith("│") for row in rows), pane
+        assert "│  FIRST" in pane and "│  SECOND" in pane
+        _tmux_key("C-o", pause=0)
+        _tmux_wait_pane("Both checks finished.", ready=lambda text: "tool-detail" not in text)
+    finally:
+        (workspace / "go").touch()
+        _tmux("kill-server", check=False)
+        endpoints.stop()

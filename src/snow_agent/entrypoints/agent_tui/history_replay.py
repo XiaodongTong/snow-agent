@@ -7,7 +7,7 @@ directly in the inline terminal buffer.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from ...core.agent_session_store import ReplayTurn
@@ -21,10 +21,11 @@ def _zero_clock() -> float:
     return 0.0
 
 
-class _HistoryCollector:
-    """In-memory sink turning replayed ``TranscriptWriter`` events into live blocks."""
+class BlockCollector:
+    """In-memory sink turning independent ``TranscriptWriter`` events into live blocks."""
 
-    def __init__(self, palette: Any) -> None:
+    def __init__(self, palette: Any, *, clock: Callable[[], float] = _zero_clock) -> None:
+        self._clock = clock
         self._palette = palette
         self.blocks: list[Any] = []
         self._active_group: ActivityGroup | None = None
@@ -33,6 +34,12 @@ class _HistoryCollector:
 
     def attach(self, writer: TranscriptWriter) -> None:
         self._writer = writer
+        writer.visual_thinking = True
+        writer.on_thinking = self.handle_thinking
+        writer.on_tool_activity = self.handle_tool_activity
+        writer.on_tool_event = self.handle_tool_event
+        writer.on_activity_settle = self.settle_activity
+        writer.on_steer_row = self.show_steer
 
     def settle_activity(self) -> None:
         group, self._active_group = self._active_group, None
@@ -110,8 +117,12 @@ class _HistoryCollector:
         self.blocks.append(_Text(closed, opened))
 
     def _ensure_active_group(self, *, lead_blank: bool) -> ActivityGroup:
+        hidden = bool(self._writer and self._writer.final_only)
+        if self._active_group is not None and self._active_group.concealed != hidden:
+            self.settle_activity()
         if self._active_group is None:
-            group = ActivityGroup(False, palette=self._palette, clock=_zero_clock)
+            group = ActivityGroup(False, palette=self._palette, clock=self._clock)
+            group.concealed = hidden
             group.lead = lead_blank
             self._active_group = group
             self.blocks.append(group)
@@ -127,19 +138,13 @@ def build_history_blocks(
     palette: Any = None,
 ) -> list[Any]:
     """Reconstruct structured expandable blocks from persisted ``ReplayTurn``s."""
-    collector = _HistoryCollector(palette)
+    collector = BlockCollector(palette)
     writer = TranscriptWriter(collector.emit, width=max(1, width), palette=palette)
     if has_prior_output:
         writer._emitted = True
         writer._at_blank = False
         writer._last_kind = "banner"
     collector.attach(writer)
-    writer.visual_thinking = True
-    writer.on_thinking = collector.handle_thinking
-    writer.on_tool_activity = collector.handle_tool_activity
-    writer.on_tool_event = collector.handle_tool_event
-    writer.on_activity_settle = collector.settle_activity
-    writer.on_steer_row = collector.show_steer
     if divider:
         writer.divider(divider)
     for turn in turns:
@@ -148,4 +153,4 @@ def build_history_blocks(
     return collector.blocks
 
 
-__all__ = ["build_history_blocks"]
+__all__ = ["BlockCollector", "build_history_blocks"]

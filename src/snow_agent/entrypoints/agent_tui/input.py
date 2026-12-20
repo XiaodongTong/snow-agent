@@ -13,7 +13,7 @@ from textual.widgets import Static, TextArea
 
 from ...core.agent_images import images_of, prompt_slice
 from .clipboard import ClipboardError, read_image, read_terminal_image, terminal_image_path
-from .commands import CHAT_COMMANDS
+from .commands import CHAT_COMMANDS, side_command
 from .image_input import ImageTextArea
 from .palette import SNOW_COLORS
 
@@ -363,7 +363,7 @@ class ChatInput(ImageTextArea):
             return
         if text.startswith("\\") and "\n" not in text:
             text = prompt_slice(text, 1)  # escaped command or other literal text
-        elif text.startswith("/") and "\n" not in text:
+        elif side_command(text) or (text.startswith("/") and "\n" not in text):
             self._actions.execute_command(text)
             return
         self.record_history(text)
@@ -388,7 +388,7 @@ class ChatInput(ImageTextArea):
         text = self.draft
         if not text.strip():
             return
-        if text.startswith("/") and "\n" not in text:
+        if side_command(text) or (text.startswith("/") and "\n" not in text):
             self._actions.execute_command(text)
             return
         if text.startswith("\\") and "\n" not in text:
@@ -417,7 +417,7 @@ class ChatInput(ImageTextArea):
         self._menu_navigated = False
         text = self.text
         active = text.startswith("/") and not text.startswith("\\") and "\n" not in text
-        if not active or self.images:
+        if not active or self.images or (side_command(text) and any(c.isspace() for c in text)):
             self.close_menu()
             return
         token = text.split(" ", 1)[0]
