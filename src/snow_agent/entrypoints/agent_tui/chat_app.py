@@ -74,6 +74,7 @@ from .status import (
     status_metadata,
     workspace_path_label,
 )
+from .task_commands import browse_tasks, submit_task
 from .terminal import EofAwareLinuxInlineDriver
 from .tool_detail import clip_cells
 from .transcript import TranscriptWriter
@@ -825,6 +826,18 @@ class AgentTuiApp(App[None]):
     def _command_bg(self, argument: str) -> None:
         self._input.set_draft("")
         run_bg_command(self, argument)
+
+    def _command_task(self, argument: str) -> None:
+        submit_task(self, argument)
+
+    def _command_task_list(self, argument: str) -> None:
+        browse_tasks(self, "queue", argument)
+
+    def _command_task_show(self, argument: str) -> None:
+        browse_tasks(self, "show", argument)
+
+    def _command_task_history(self, argument: str) -> None:
+        browse_tasks(self, "history", argument)
 
     def _command_help(self, _argument: str) -> None:
         self._input.set_draft("")

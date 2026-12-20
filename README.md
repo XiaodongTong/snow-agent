@@ -153,6 +153,8 @@ snow-agent agent run '从 notes/ 生成 summary.md' --goal --check 'test -s summ
 snow-agent agent sessions list                     # 查看、检视与删除已保存的会话（agent sessions show/delete）
 ```
 
+本机启动 `snow daemon start` 后，在聊天中输入 `/task codex 修复登录异常并补充测试` 即可委派当前工作区的任务。默认 `coding` 会提交已有改动和任务改动。用 `/task-list` 查看队列，`/task-show` 查看最近提交的任务，`/task-history` 查看历史。详见[聊天委派与查询](docs/cli-usage.md#在聊天中委派和查询本机任务)。
+
 在聊天中输入 `/project`，按名称或路径搜索本地 Git 仓库，按 `enter` 在所选仓库开启新会话。首次扫描后复用缓存，新建或移动仓库后可在选择器中按 `ctrl+r` 刷新。经 `/project` 换过目录再退出时，shell 会停在该目录，无需额外配置。
 
 聊天回复或 Plan 方案中出现 `mermaid` 代码块时，Snow 会生成离线预览。点击链接或将 `file://` 地址粘贴到本机浏览器，可缩放图表、复制源码或导出 SVG 和 PNG。在终端按 `ctrl+o` 也能查看源码。

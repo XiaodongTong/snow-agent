@@ -11,6 +11,7 @@ sessions, agent_run) instead of widening this file.
 from ..execution import execute
 from ..probes import check_command
 from ..skills import install_snow_skill
+from ..task_queries import local_task_detail
 from .agent_run import agent_run_goal, agent_run_task
 from .commands import (
     add_command,
@@ -90,6 +91,7 @@ __all__ = [
     "list_delegations",
     "list_hosts",
     "list_paired_devices",
+    "local_task_detail",
     "pause_delegation",
     "read_plan_input",
     "remove_command",

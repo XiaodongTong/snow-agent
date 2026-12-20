@@ -571,6 +571,26 @@ snow-agent agent chat --session s-9a1b2c3d4e5f6071     # 按会话 ID 恢复
 - Goal 转录按顺序记录启动信息（目标预览、轮次预算、检查数量与评审配置）、各轮进度、检查结果、评审结论和终态。有纠偏时打印 `steering applied`，构造的续接提示不回显成用户消息。每条检查即时显示运行状态，结束后报告结果和耗时。失败时提供错误摘要，超时记为 `timed out`。用 `ctrl+o` 可查看命令及 `stdout` / `stderr` 预览。final-only 隐藏通过的检查，保留失败检查。评审报告 `achieved`、`continue` 或 `blocked` 及摘要，最多显示 5 条 `gap`，可用 `ctrl+o` 查看 `evidence`。评审结论在任何过滤模式下都保留。终态记录轮次、累计活跃时长与后续操作。
 - 需要交互终端：`--json`、`--no-input` 或非 TTY 调用返回结构化 `agent_chat_not_interactive` 并指向 `agent run`。缺少可用模型配置时进入首跑引导向导；退出向导（未保存）以退出码 0 结束。
 
+#### 在聊天中委派和查询本机任务
+
+在 Auto 模式下输入单行 `/task AGENT [--workflow coding|free] [--model ID] [--reasoning LEVEL] 需求`。请先在本机运行 `snow daemon start`。提交使用当前聊天工作区，返回任务 ID 后可以继续聊天。四个命令都由 Snow 直接处理，不消耗当前对话模型的 Token。Plan 模式可以查询任务，提交前用 `shift+tab` 切回 Auto。
+
+```text
+/task codex 修复登录异常并补充回归测试
+/task snow --workflow free 分析项目架构并输出报告
+/task codex --model gpt-6.1-sol --reasoning high 重构登录模块
+/task-list
+/task-show
+/task-show t-1234567890abcdef
+/task-history all
+```
+
+- 默认 `coding` 沿用委派的 Git 提交流程，执行前已有的未提交改动也会先被提交。仅调研或生成报告时可显式指定 `--workflow free`。模型与思考档位遵循所选 Agent 的委派规则。
+- 选项写在 Agent 和需求之间。以第一个非选项词开始的正文按原文提交，正文以 `--` 开头时在其前面加一个独立的 `--`。任务标题从正文提取，连续空白合并为一个空格，超过 49 个字符时保留前 48 个字符并加省略号。
+- `/task-list` 浏览当前工作区的执行队列，`/task-history` 浏览已完成和已取消的任务，含归档记录。两者都支持追加 `all` 查看本机全部工作区。用 `↑/↓` 选行，`←/→` 翻页，`enter` 查看详情。
+- `/task-show [ID]` 直接打开任务详情。省略 ID 时按提交顺序查找当前工作区的最新任务，包含已结束的任务。详情显示状态、阶段、已知模型、分支、阻塞原因和已有的上报摘要、自测结果及提交记录。
+- 列表和详情中按 `r` 刷新，详情中用 `↑/↓` 滚动。按 `esc` 或 `ctrl+c` 返回上一级。从列表进入详情后返回时保留页码和选择。关闭后，非空列表的当前页或直接查询的详情会追加到聊天转录。
+
 ### 模型限额恢复
 
 - RPM / TPM 优先按供应商的 `Retry-After` 等待，缺少时使用已触发额度的重置信息，再回退至约 60 秒。原因未确认的 HTTP 429 同样遵守有效的等待提示，并在有限预算内探测。每个请求最多自动短重试两次，累计等待最多两分钟。服务端要求更长等待时可延后探测。
