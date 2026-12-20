@@ -29,10 +29,12 @@ reasonably pick, newest first:
   record, so the same rules reach it.
 - One first-party exception: MiniMax retired ``MiniMax-M2.7`` but still
   serves that id to subscribers of its former plan (requests are routed to
-  the M3.1 generation and billed under the M2.7 plan), so on MiniMax's
+  ``MiniMax-M3.1-Flash`` and billed under the M2.7 plan), so on MiniMax's
   first-party catalog providers the exact id stays despite the ``deprecated``
   mark and does not fold into the newer ``minimax-m`` releases. No other
-  deprecated model and no qualifier variant is kept.
+  deprecated model and no qualifier variant is kept. The retained id runs on
+  the routed model's thinking-intensity options; its other metadata is its
+  own record's.
 - A lettered qualifier variant (``-pro``, ``-highspeed``, ``-healthcare``,
   trailing ``@region`` markers ignored) with no catalog record of its own
   inherits only its base's lifecycle: deprecated flag, family and release
@@ -283,12 +285,14 @@ _NON_CHAT_WORDS = frozenset(
 #: MiniMax's first-party catalog providers and the exact model id the
 #: curation keeps for each although the catalog marks it deprecated. MiniMax
 #: retired ``MiniMax-M2.7`` but still serves the id to subscribers of its
-#: former plan: the request is routed to the M3.1 generation and billed
+#: former plan: the request is routed to ``MiniMax-M3.1-Flash`` and billed
 #: under the M2.7 plan, so the id has to go out unchanged. Exact id match
 #: only - no qualifier variant (``-highspeed``), no other generation and no
-#: other provider's model is part of that arrangement. Metadata stays the
-#: id's own catalog record: the endpoint still limits input by the M2.7
-#: context window, so the window is not the routed model's.
+#: other provider's model is part of that arrangement. Name, release date
+#: and context window stay the id's own catalog record: the endpoint still
+#: limits input by the M2.7 context window, so the window is not the routed
+#: model's. Only the thinking-intensity options follow the routed model
+#: (:data:`_RETAINED_ROUTING`): the retired id's record carries none.
 _RETAINED_DEPRECATED: Mapping[str, frozenset[str]] = {
     provider_id: frozenset({"MiniMax-M2.7"})
     for provider_id in (
@@ -299,12 +303,39 @@ _RETAINED_DEPRECATED: Mapping[str, frozenset[str]] = {
     )
 }
 
+#: The served model each retained id is routed to, whose reasoning support
+#: and thinking-intensity options the retained id runs on.
+_RETAINED_ROUTING: Mapping[str, str] = {"MiniMax-M2.7": "MiniMax-M3.1-Flash"}
+
 
 def _retained_ids(catalog_provider_id: str | None) -> frozenset[str]:
     """The deprecated model ids kept for ``catalog_provider_id``."""
     if not catalog_provider_id:
         return frozenset()
     return _RETAINED_DEPRECATED.get(catalog_provider_id, frozenset())
+
+
+def _reasoning_metadata(
+    model_id: str,
+    catalog_model: CatalogModel | None,
+    catalog_by_id: Mapping[str, CatalogModel],
+    *,
+    retained: frozenset[str] = frozenset(),
+) -> tuple[bool, tuple[Mapping[str, Any], ...]]:
+    """``(reasoning, reasoning_options)`` for ``model_id``.
+
+    A retained id takes both from the model its provider routes it to when
+    the catalog lists that model. Every other id, and a retained id whose
+    routed model is not listed, runs on its own record.
+    """
+    if model_id in retained:
+        routed_id = _RETAINED_ROUTING.get(model_id)
+        routed = catalog_by_id.get(routed_id) if routed_id else None
+        if routed is not None:
+            return routed.reasoning, routed.reasoning_options
+    if catalog_model is None:
+        return False, ()
+    return catalog_model.reasoning, catalog_model.reasoning_options
 
 
 def _curate_endpoint_models(
@@ -348,20 +379,22 @@ def _curate_endpoint_models(
         record.id: _effective_release_date(record.id, catalog_model, catalog_by_id)
         for record, catalog_model in kept
     }
-    out = [
-        DiscoveredModel(
-            id=record.id,
-            name=catalog_model.name if catalog_model else None,
-            reasoning=catalog_model.reasoning if catalog_model else False,
-            reasoning_options=(
-                catalog_model.reasoning_options if catalog_model else ()
-            ),
-            source="endpoint",
-            release_date=catalog_model.release_date if catalog_model else None,
-            context_window=catalog_model.context_length if catalog_model else None,
+    out = []
+    for record, catalog_model in kept:
+        reasoning, reasoning_options = _reasoning_metadata(
+            record.id, catalog_model, catalog_by_id, retained=retained
         )
-        for record, catalog_model in kept
-    ]
+        out.append(
+            DiscoveredModel(
+                id=record.id,
+                name=catalog_model.name if catalog_model else None,
+                reasoning=reasoning,
+                reasoning_options=reasoning_options,
+                source="endpoint",
+                release_date=catalog_model.release_date if catalog_model else None,
+                context_window=catalog_model.context_length if catalog_model else None,
+            )
+        )
     _sort_newest_first(out, effective_dates)
     log_event(
         "provider_models_curated",
@@ -493,18 +526,22 @@ def _curate_catalog_models(
         )
         for _record, catalog_model in folded
     }
-    out = [
-        DiscoveredModel(
-            id=catalog_model.id,
-            name=catalog_model.name,
-            reasoning=catalog_model.reasoning,
-            reasoning_options=catalog_model.reasoning_options,
-            source="catalog",
-            release_date=catalog_model.release_date,
-            context_window=catalog_model.context_length,
+    out = []
+    for _record, catalog_model in folded:
+        reasoning, reasoning_options = _reasoning_metadata(
+            catalog_model.id, catalog_model, catalog_by_id, retained=retained
         )
-        for _record, catalog_model in folded
-    ]
+        out.append(
+            DiscoveredModel(
+                id=catalog_model.id,
+                name=catalog_model.name,
+                reasoning=reasoning,
+                reasoning_options=reasoning_options,
+                source="catalog",
+                release_date=catalog_model.release_date,
+                context_window=catalog_model.context_length,
+            )
+        )
     _sort_newest_first(out, effective_dates)
     return out
 
