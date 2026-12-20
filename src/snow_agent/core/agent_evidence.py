@@ -22,7 +22,7 @@ _CREDENTIAL = re.compile(
     r"(?i)\b(?:sk-|tvly-|gh[pousr]_|github_pat_)[a-z0-9_-]{8,}|(?<=://)[^/\s@]+@"
 )
 _CONFIG = re.compile(
-    r"""(?ix)(?:^|[/\\\s"'=])(?:models\.ya?ml|search\.ya?ml|config\.(?:json|ya?ml)"""
+    r"""(?ix)(?:^|[/\\\s"'=])(?:models\.ya?ml|buddy_decision\.ya?ml|search\.ya?ml|config\.(?:json|ya?ml)"""
     r"""|\.env(?:\.[^/\\\s"'|;]*)?|[^/\\\s"']+\.(?:env|pem|key)|id_(?:rsa|ed25519))"""
     r"""(?=$|[\s"':;|&),])"""
 )

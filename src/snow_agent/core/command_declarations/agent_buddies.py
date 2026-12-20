@@ -9,8 +9,9 @@ _FIELDS = (
     _value("--color", "HEX", "Display color such as #8B7CF6."),
     _TOOLS,
     _value("--prompt", "TEXT", "Buddy instructions."),
-    _flag("--no-follow-main-replies", "Do not automatically explain each main reply."),
-    _flag("--follow-main-replies", "Automatically explain each main reply."),
+    _value("--activation-prompt", "TEXT", "When the decision model should let this Buddy enter."),
+    _flag("--no-follow-main-replies", "Only respond to manual /ask questions."),
+    _flag("--follow-main-replies", "Evaluate the activation criteria after main replies."),
 )
 
 AGENT_BUDDIES_LIST = _leaf(
@@ -29,7 +30,7 @@ AGENT_BUDDIES_SHOW = _leaf(
 )
 AGENT_BUDDIES_ADD = _leaf(
     path=("agent", "buddies", "add"), summary="Add a project Buddy.",
-    usage="snow-agent agent buddies add NAME --prompt TEXT [--model ID] [--tools LIST] [--color HEX] [--no-follow-main-replies]",
+    usage="snow-agent agent buddies add NAME --prompt TEXT [--activation-prompt TEXT] [--model ID] [--tools LIST] [--color HEX] [--no-follow-main-replies]",
     arguments=_NAME, options=(_value("--prompt", "TEXT", "Buddy instructions.", True),) + _FIELDS[:3] + _FIELDS[4:],
     examples=("snow-agent agent buddies add reviewer --prompt 'Explain the main reply.' --tools Glob,Grep,Read --json",),
     output="stdout: saved Buddy. --json: {schema_version, ok, config_path, buddy:{...}}.",
@@ -38,9 +39,9 @@ AGENT_BUDDIES_ADD = _leaf(
 )
 AGENT_BUDDIES_UPDATE = _leaf(
     path=("agent", "buddies", "update"), summary="Update a Buddy configuration.",
-    usage="snow-agent agent buddies update NAME [--model ID] [--tools LIST] [--color HEX] [--prompt TEXT] [--follow-main-replies | --no-follow-main-replies]",
+    usage="snow-agent agent buddies update NAME [--model ID] [--tools LIST] [--color HEX] [--prompt TEXT] [--activation-prompt TEXT] [--follow-main-replies | --no-follow-main-replies]",
     arguments=_NAME, options=_FIELDS,
-    examples=("snow-agent agent buddies update mentor --no-follow-main-replies",),
+    examples=("snow-agent agent buddies update mentor --activation-prompt 'Only clarify missing steps.'",),
     output="stdout: saved Buddy. --json: {schema_version, ok, config_path, buddy:{...}}.",
     errors=(("buddy_not_found", "No Buddy has this name."), ("invalid_arguments", "Check Buddy fields."), ("buddies_write_failed", "Cannot save buddies.yaml.")),
     side_effects="Writes buddies.yaml atomically in the configuration directory (0600).",
@@ -56,7 +57,7 @@ AGENT_BUDDIES_REMOVE = _leaf(
 AGENT_BUDDIES = CommandDecl(
     path=("agent", "buddies"), summary="Manage project companion agents (Buddies).",
     usage="snow-agent agent buddies SUBCOMMAND [OPTIONS]",
-    details=("The built-in mentor is named 'mentor', follows the current chat model and is available even when no buddies.yaml exists. User-defined entries are stored globally in buddies.yaml. The --tools option accepts Glob,Grep,Read,WebFetch,WebSearch,Bash,Write,Edit; new Buddies default to Glob,Grep,Read. Use /buddy in agent chat to enable or disable a Buddy; enabled Buddies follow main replies by default."),
+    details=("The built-in mentor is named 'mentor', follows the current chat model and is available even when no buddies.yaml exists. User-defined entries are stored globally in buddies.yaml. The --tools option accepts Glob,Grep,Read,WebFetch,WebSearch,Bash,Write,Edit; new Buddies default to Glob,Grep,Read. Use /buddy in agent chat to enable or disable a Buddy; automatic follow-up uses --activation-prompt to decide when to respond. Configure the decision model in /connect. Manual /ask questions bypass this decision."),
     examples=("snow-agent agent buddies list", "snow-agent agent buddies update mentor --prompt 'Explain technical terms simply.'"),
     subcommands=(AGENT_BUDDIES_LIST, AGENT_BUDDIES_SHOW, AGENT_BUDDIES_ADD, AGENT_BUDDIES_UPDATE, AGENT_BUDDIES_REMOVE),
 )

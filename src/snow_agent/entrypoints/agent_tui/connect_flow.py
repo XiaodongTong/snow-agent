@@ -31,6 +31,7 @@ class ConnectFlow:
                 saver=self._app._provider_saver,
                 configured=frozenset(entry.provider for entry in self._app._entries),
                 search=self._app._search_services,
+                model_ids=tuple(entry.id for entry in self._app._entries),
             ),
             self._connect_flow_result,
         )
@@ -40,7 +41,10 @@ class ConnectFlow:
         if isinstance(result, SearchOutcome):
             self._app._writer.post_line(result.message, "note")
         elif isinstance(result, SetupOutcome):
-            self._absorb_saved_config(result)
+            if result.purpose == "buddy_decision":
+                self._app._writer.post_line(f"Buddy decision model saved: {result.model_id}", "note")
+            else:
+                self._absorb_saved_config(result)
 
     def _absorb_saved_config(self, outcome: SetupOutcome) -> None:
         """Switch the session to the wizard's choice after /connect saved.

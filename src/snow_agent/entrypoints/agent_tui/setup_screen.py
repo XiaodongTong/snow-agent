@@ -167,6 +167,7 @@ class ProviderSetupScreen(ModalScreen[SetupOutcome | SearchOutcome | None]):
         saver: Callable[..., Any] = _default_provider_saver,
         search: SearchServices | None = None,
         configured: frozenset[str] = frozenset(),
+        model_ids: tuple[str, ...] = (),
     ) -> None:
         super().__init__()
         models = ProviderSetupFlow(
@@ -179,9 +180,21 @@ class ProviderSetupScreen(ModalScreen[SetupOutcome | SearchOutcome | None]):
             in_chat=True,
             configured=configured,
         )
+        buddy_decision = ProviderSetupFlow(
+            config_path=config_path,
+            title="Buddy decision model",
+            completed=self.dismiss,
+            catalog_loader=catalog_loader,
+            model_lister=model_lister,
+            saver=saver,
+            in_chat=True,
+            configured=configured,
+            decision_models=model_ids,
+        )
         self._tabs = (
             ("LLM", models),
             ("Web Search", SearchSetupFlow(search or SearchServices(), self.dismiss)),
+            ("Buddy decision", buddy_decision),
         )
         self._active = 0
 

@@ -15,6 +15,13 @@ def _render(parsed: ParsedInvocation, result: dict[str, Any]) -> int:
         emit_json(success_envelope(result))
     elif "removed" in result:
         print(f"Removed Buddy {result['removed']}.")
+    elif "buddy" in result and "source" in result["buddy"]:
+        buddy = result["buddy"]
+        print(f"{buddy['name']} ({buddy['source']}) · {buddy['model'] or 'current chat model'}")
+        print(f"Follow replies: {buddy['on_main_reply']}")
+        print(f"Tools: {', '.join(buddy['tools']) or 'none'}")
+        print(f"Activation prompt: {buddy['activation_prompt']}")
+        print(f"Prompt: {buddy['prompt']}")
     elif "buddy" in result:
         buddy = result["buddy"]
         print(f"Saved Buddy {buddy['name']} ({buddy['model'] or 'current chat model'}).")
@@ -48,7 +55,8 @@ def _action(action: str, parsed: ParsedInvocation) -> int:
     values: dict[str, Any] = {"name": parsed.arguments.get("NAME")}
     if action in {"add", "update"}:
         values.update(model=options.get("--model"), color=options.get("--color"),
-                      tools=_tools(parsed), on_main_reply=follow, prompt=options.get("--prompt"))
+                      tools=_tools(parsed), on_main_reply=follow, prompt=options.get("--prompt"),
+                      activation_prompt=options.get("--activation-prompt"))
     return _render(parsed, services.agent_buddies(action, **values))
 
 
