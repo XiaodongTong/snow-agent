@@ -24,8 +24,10 @@ from textual.containers import Horizontal
 from textual.widgets import Static
 
 from ...core.agent_images import images_of, prompt_tail
+from ...core.agent_buddies import buddy_by_name, load_buddies
 from ...core.agent_usage import resolve_context_window
 from ...core.errors import SnowError
+from ...core.agent_runtime.events import SessionSwitched, TurnCommitted
 from ...core.model_transport import prepare_model_sdk
 from .background_ui import post_orphaned_bg_note, refresh_bg_strip, run_bg_command
 from .command_output import format_queue_preview, format_usage_detail
@@ -338,8 +340,11 @@ class AgentTuiApp(App[None]):
             startup_notes=self._startup_notes,
         )
         self._side = SideQuestions(self)
+        self._buddies = load_buddies()
+        self._active_buddies: set[str] = set()
         self._plan = PlanModeHost(self)
         self._chat.on_interaction = self._plan.open_request
+        self._buddy_event_unsubscribe = self._chat.runtime.subscribe(self._on_buddy_runtime_event)
         self._writer.on_card = self._plan.before_card
         self._exit_window_open = False
         self._exit_prompt_text = _EXIT_CONFIRM_TEXT
@@ -694,6 +699,9 @@ class AgentTuiApp(App[None]):
             views.append("final-only")
         if self._writer.tool_detail:
             views.append("tool-detail")
+        active_buddies = [b.name for b in self._buddies if b.name.casefold() in self._active_buddies]
+        if active_buddies:
+            views.append("✦ " + " · ✦ ".join(active_buddies))
         thinking = self.current_thinking
         columns = self.size.width if width is None else width
         workspace, model = status_metadata(
@@ -769,6 +777,9 @@ class AgentTuiApp(App[None]):
             self.request_exit(immediate=True)
             return
         if self.turn_running or self._chat.has_running_subagents:
+            for buddy in self._buddies:
+                if buddy.name.casefold() in self._active_buddies:
+                    asyncio.create_task(self._chat.runtime.close_buddy(buddy.name))
             goal_pause = self._chat.goal_running
             self._chat.request_stop()
             if goal_pause:
@@ -793,6 +804,9 @@ class AgentTuiApp(App[None]):
         self._update_status()
 
     def request_exit(self, immediate: bool = False) -> None:
+        if self._buddy_event_unsubscribe is not None:
+            self._buddy_event_unsubscribe()
+            self._buddy_event_unsubscribe = None
         self.cancel_exit_window()
         self._screen_reset.stop()
         self._turn_tail.flush()
@@ -808,7 +822,14 @@ class AgentTuiApp(App[None]):
 
     def slash_candidates(self) -> list[dict[str, str]]:
         """The slash menu entries: system commands, then the discovered skills."""
-        return skill_candidates(self._chat.list_skills)
+        candidates = skill_candidates(self._chat.list_skills)
+        active = [b.name for b in self._buddies if b.name.casefold() in self._active_buddies]
+        for item in candidates:
+            if item.get("name") == "/buddy":
+                item["completion"] = "/buddy "
+            elif item.get("name") == "/ask" and len(active) > 1:
+                item["completion"] = "/ask "
+        return candidates
 
     def execute_command(self, text: str) -> None:
         name = side_command(text) or text.partition(" ")[0]
@@ -831,6 +852,56 @@ class AgentTuiApp(App[None]):
 
     def _command_side(self, argument: str) -> None:
         self._side.submit("/side", argument)
+
+    def _command_buddy(self, argument: str) -> None:
+        name = argument.strip() or (self._buddies[0].name if self._buddies else "")
+        buddy = buddy_by_name(self._buddies, name)
+        if buddy is None:
+            configured = ", ".join(item.name for item in self._buddies) or "none"
+            self._writer.post_line(f"No configured Buddy named {name!r}. Available: {configured}.", "note")
+            return
+        key = buddy.name.casefold()
+        if key in self._active_buddies:
+            self._active_buddies.remove(key)
+            asyncio.create_task(self._chat.runtime.close_buddy(buddy.name))
+            self._writer.post_line(f"✦ {buddy.name} 已关闭", "note")
+        else:
+            self._active_buddies.add(key)
+            self._writer.post_line(f"✦ {buddy.name} 已开启（{buddy.model} · 只读）· 再次执行 /buddy {buddy.name} 关闭", "note")
+        self._session_changed()
+
+    def _command_ask(self, argument: str) -> None:
+        active = [item for item in self._buddies if item.name.casefold() in self._active_buddies]
+        if not active:
+            self._writer.post_line("尚未开启 Buddy，可用 /buddy 开启默认伴随 Agent。", "note")
+            return
+        pieces = argument.strip().split(maxsplit=1)
+        buddy = active[0]
+        question = argument.strip()
+        if len(active) > 1:
+            if not pieces or (match := buddy_by_name(tuple(active), pieces[0])) is None:
+                self._writer.post_line("用法：/ask <活跃名称> <问题> · 活跃 Buddy：" + ", ".join(b.name for b in active), "note")
+                return
+            buddy = match
+            question = pieces[1] if len(pieces) > 1 else ""
+        elif len(pieces) == 2 and pieces[0].casefold() == buddy.name.casefold():
+            question = pieces[1]
+        self._side.submit("/ask " + buddy.name, question, buddy=buddy)
+
+    def _on_buddy_runtime_event(self, event: Any) -> None:
+        if isinstance(event, SessionSwitched):
+            self._active_buddies.clear()
+            self._session_changed()
+            return
+        if not isinstance(event, TurnCommitted) or not event.reply.strip():
+            return
+        for buddy in self._buddies:
+            if buddy.on_main_reply and buddy.name.casefold() in self._active_buddies:
+                self._side.submit(
+                    f"✦ {buddy.name}",
+                    "Explain the latest main assistant reply in plain language. Distinguish completed work from proposals and mention any uncertainty.",
+                    buddy=buddy,
+                )
 
     def _command_exit(self, _argument: str) -> None:
         self._input.set_draft("")

@@ -19,6 +19,7 @@ from ...core.agent_runtime import (
     TurnStarted,
 )
 from ...core.errors import SnowError
+from ...core.agent_buddies import BuddyConfig
 from .activity_group import ActivityGroup
 from .history_replay import BlockCollector
 from .markdown_render import page_width, wrap_styled_cells
@@ -30,9 +31,11 @@ from .turn_tail import _rows_text
 class SideBlock:
     """A TurnTail block containing the whole exchange, including nested tool groups."""
 
-    def __init__(self, blocks: list[Any], main: TranscriptWriter) -> None:
+    def __init__(self, blocks: list[Any], main: TranscriptWriter, *, color: str | None = None, title: str = "") -> None:
         self.blocks = blocks
         self.main = main
+        self.color = color
+        self.title = title
         self.expanded = main.tool_detail
         self.omitted = 0
         self.height = 0
@@ -51,12 +54,16 @@ class SideBlock:
     def rich_lines(self, width: int) -> list[Text]:
         inner = max(1, width - 2)
         rows = []
+        if self.title:
+            heading = Text(self.title, style=self.color or SNOW_COLORS["accent"], no_wrap=True)
+            heading.truncate(page_width(width))
+            rows.append(heading)
         for block in self.blocks:
             if block.expanded != self.expanded:
                 block.set_expanded(self.expanded, inner)
             for line in block.rich_lines(inner):
                 for part in wrap_styled_cells(line, page_width(inner)):
-                    row = Text().append("│ ", style=SNOW_COLORS["accent"])
+                    row = Text().append("┃ " if self.color else "│ ", style=self.color or SNOW_COLORS["accent"])
                     row.append_text(part)
                     row.truncate(page_width(width))
                     rows.append(row)
@@ -89,12 +96,13 @@ class SideQuestions:
         self._timer = None
         self.active: dict[asyncio.Task[RuntimeOutcome], tuple[SideBlock, TranscriptWriter]] = {}
 
-    def submit(self, command: str, question: str) -> None:
+    def submit(self, command: str, question: str, *, buddy: BuddyConfig | None = None) -> None:
         host = self.host
         host._input.set_draft("")
         palette = default_transcript_palette()
         collector = BlockCollector(palette, clock=monotonic)
-        block = SideBlock(collector.blocks, host._writer)
+        block = SideBlock(collector.blocks, host._writer, color=buddy.color if buddy else None,
+                          title=f"✦ {buddy.name}" if buddy else "")
         writer = TranscriptWriter(
             collector.emit, width=max(1, host._writer.width - 2), palette=palette
         )
@@ -127,7 +135,8 @@ class SideQuestions:
             self._dirty = True
 
         try:
-            task = host._chat.runtime.ask_side(question, observe)
+            task = (host._chat.runtime.ask_buddy(buddy, question, observe)
+                    if buddy is not None else host._chat.runtime.ask_side(question, observe))
         except SnowError as err:
             writer.post_line(err.message, "error")
             host._turn_tail.show_independent(block)
