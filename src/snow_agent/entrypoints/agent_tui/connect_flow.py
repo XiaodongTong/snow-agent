@@ -12,7 +12,7 @@ from .setup_screen import ProviderSetupScreen
 
 
 class ConnectFlow:
-    """The ``/connect`` command: the wizard modal and absorbing its saved config."""
+    """The ``/connect`` and ``/decision-model`` commands: the wizard and its saved config."""
 
     def __init__(self, app: Any) -> None:
         self._app = app
@@ -24,17 +24,28 @@ class ConnectFlow:
             )
             return
         self._app._input.set_draft("")
-        self._app.push_screen(
-            ProviderSetupScreen(
-                config_path=self._app._config_path,
-                catalog_loader=self._app._catalog_loader,
-                model_lister=self._app._model_lister,
-                saver=self._app._provider_saver,
-                configured=frozenset(entry.provider for entry in self._app._entries),
-                search=self._app._search_services,
-                entries=tuple(self._app._entries),
-            ),
-            self._connect_flow_result,
+        self._app.push_screen(self._screen(), self._connect_flow_result)
+
+    def run_decision(self, _argument: str) -> None:
+        """/decision-model: the same wizard opened on its Decision model tab."""
+        if self._app.turn_running:
+            self._app._writer.post_line(
+                "Finish or cancel the current turn before configuring the decision model.", "note"
+            )
+            return
+        self._app._input.set_draft("")
+        self._app.push_screen(self._screen("Decision model"), self._connect_flow_result)
+
+    def _screen(self, initial: str = "LLM") -> ProviderSetupScreen:
+        return ProviderSetupScreen(
+            config_path=self._app._config_path,
+            catalog_loader=self._app._catalog_loader,
+            model_lister=self._app._model_lister,
+            saver=self._app._provider_saver,
+            configured=frozenset(entry.provider for entry in self._app._entries),
+            search=self._app._search_services,
+            entries=tuple(self._app._entries),
+            initial=initial,
         )
 
     def _connect_flow_result(self, result: Any) -> None:

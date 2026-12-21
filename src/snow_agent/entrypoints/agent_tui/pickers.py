@@ -30,6 +30,10 @@ from .presentation import SEPARATOR, heading, model_name, muted
 #: lowest choice" from "cancelled the page", so the flow uses a sentinel.
 _THINKING_CANCEL = object()
 
+#: The ``/model-buddy`` Favorites row that keeps a Buddy on the chat model;
+#: its result is ``(None, None)``. Not a model id, so it cannot collide.
+FOLLOW_CHAT_ID = "@follow"
+
 
 def thinking_preselect(
     entry: ModelEntry, choices: list[ThinkingChoice], current: ThinkingChoice | None
@@ -118,12 +122,13 @@ class ModelPickerScreen(_ModelScreen):
     def __init__(
         self,
         groups: list[tuple[str, tuple[ModelEntry, ...]]],
-        current_id: str,
+        current_id: str | None,
         current_thinking: ThinkingChoice | None,
         cancel_exit_window: Callable[[], None],
         *,
         favorites: ModelFavorites,
         set_pin: Callable[[str, bool], tuple[str, ...]],
+        follow: str | None = None,
     ) -> None:
         super().__init__(cancel_exit_window)
         self._groups = groups
@@ -133,6 +138,9 @@ class ModelPickerScreen(_ModelScreen):
         self._set_pin = set_pin
         self._current_id = current_id
         self._current_thinking = current_thinking
+        #: ``/model-buddy``: a leading Favorites row that keeps following the
+        #: chat model, labelled ``follow``; ``None`` for the ``/model`` picker.
+        self._follow = follow
         self._providers = {entry.id: label for label, entries in groups for entry in entries}
         self._provider_width = min(22, max(map(cell_len, self._providers.values()), default=0))
         self._entries_by_id = {entry.id: entry for _, entries in groups for entry in entries}
@@ -211,8 +219,28 @@ class ModelPickerScreen(_ModelScreen):
         option_list = self.query_one("#model-picker-options", PickerList)
         options = []
         selected = None
-        for entry in self._matches(query.strip().casefold()):
-            if entry.id == (preferred or self._current_id):
+        target = preferred or self._current_id
+        needle = query.strip().casefold()
+        following = self._follow is not None and not self._active
+        if following and (not needle or needle in self._follow.casefold()):
+            # Following the chat model is the Buddy's unset state, so it leads
+            # the Favorites page and carries the Current mark when nothing is set.
+            options.append(
+                PickerOption(
+                    self._follow,
+                    id=FOLLOW_CHAT_ID,
+                    details=(
+                        ("", self._provider_width),
+                        ("Current" if target is None else "", 7),
+                        ("", 8),
+                        ("", 13),
+                    ),
+                )
+            )
+            if target is None:
+                selected = 0
+        for entry in self._matches(needle):
+            if entry.id == target:
                 selected = len(options)
             name = model_name(entry)
             label = Text(name)
@@ -262,7 +290,7 @@ class ModelPickerScreen(_ModelScreen):
     def action_pin(self, pinned: bool) -> None:
         self._cancel_exit_window()
         model_id = self._selected_id()
-        if not model_id or (pinned and not self._active):
+        if not model_id or model_id == FOLLOW_CHAT_ID or (pinned and not self._active):
             return
         if pinned == (model_id in self._favorites.pinned):
             return
@@ -301,6 +329,9 @@ class ModelPickerScreen(_ModelScreen):
     def _select_highlighted(self) -> None:
         model_id = self._selected_id()
         if model_id is None:
+            return
+        if model_id == FOLLOW_CHAT_ID:
+            self.dismiss((None, None))  # back on the chat model: no intensity of its own
             return
         entry = self._entries_by_id[model_id]
         choices = self._choices_by_id[entry.id]

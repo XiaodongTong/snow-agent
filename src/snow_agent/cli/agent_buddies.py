@@ -10,6 +10,12 @@ from .parser import ParsedInvocation
 from .render import emit_json, success_envelope
 
 
+def _model(buddy: dict[str, Any]) -> str:
+    """The model a Buddy answers with, with its thinking level when it has one."""
+    model = buddy["model"] or "current chat model"
+    return f"{model} · {buddy['thinking']}" if buddy.get("thinking") else model
+
+
 def _render(parsed: ParsedInvocation, result: dict[str, Any]) -> int:
     if parsed.options.get("--json"):
         emit_json(success_envelope(result))
@@ -17,19 +23,19 @@ def _render(parsed: ParsedInvocation, result: dict[str, Any]) -> int:
         print(f"Removed Buddy {result['removed']}.")
     elif "buddy" in result and "source" in result["buddy"]:
         buddy = result["buddy"]
-        print(f"{buddy['name']} ({buddy['source']}) · {buddy['model'] or 'current chat model'}")
+        print(f"{buddy['name']} ({buddy['source']}) · {_model(buddy)}")
         print(f"Follow replies: {buddy['on_main_reply']}")
         print(f"Tools: {', '.join(buddy['tools']) or 'none'}")
         print(f"Activation prompt: {buddy['activation_prompt']}")
         print(f"Prompt: {buddy['prompt']}")
     elif "buddy" in result:
         buddy = result["buddy"]
-        print(f"Saved Buddy {buddy['name']} ({buddy['model'] or 'current chat model'}).")
+        print(f"Saved Buddy {buddy['name']} ({_model(buddy)}).")
     else:
         print(f"Buddies ({result['config_path']}):")
         for buddy in result["buddies"]:
             status = "follows replies" if buddy["on_main_reply"] else "manual"
-            print(f"  {buddy['name']} · {buddy['model'] or 'current chat model'} · {status} · tools: {', '.join(buddy['tools']) or 'none'}")
+            print(f"  {buddy['name']} · {_model(buddy)} · {status} · tools: {', '.join(buddy['tools']) or 'none'}")
     return 0
 
 

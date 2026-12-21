@@ -36,10 +36,23 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
         "description": "pick a model and thinking intensity",
     },
     {
+        "name": "/model-buddy",
+        "action": "_command_model_buddy",
+        "usage": "/model-buddy [NAME]",
+        "completion": "/model-buddy ",
+        "description": "pick the default model and thinking intensity of a Buddy",
+    },
+    {
         "name": "/connect",
         "action": "_command_connect",
         "usage": "/connect",
         "description": "configure LLM and Web Search providers or a decision model",
+    },
+    {
+        "name": "/decision-model",
+        "action": "_command_decision_model",
+        "usage": "/decision-model",
+        "description": "configure the decision model that admits Buddy follow-ups",
     },
     {
         "name": "/goal",

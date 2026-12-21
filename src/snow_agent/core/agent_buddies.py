@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
 from .config import resolve_config_dir
 from .errors import SnowError
+
+if TYPE_CHECKING:
+    from .agent_models import ModelEntry, ThinkingChoice
+
+_NAME_RE = r"[A-Za-z][A-Za-z0-9_-]{0,31}"
 
 CONFIG_FILENAME = "buddies.yaml"
 STATE_FILENAME = "buddy_state.yaml"
@@ -50,6 +56,14 @@ def _activation_default(name: str) -> str:
     return DEFAULT_ACTIVATION_PROMPT if name.casefold() == DEFAULT_NAME else ROLE_ACTIVATION_PROMPT
 
 
+def _thinking_text(raw: object) -> str | None:
+    """A saved thinking level as text; YAML reads ``thinking: 4096`` as an int."""
+    if isinstance(raw, bool) or not isinstance(raw, (str, int)):
+        return None
+    text = str(raw).strip()
+    return text if text and text.isprintable() and "\x00" not in text else None
+
+
 @dataclass(frozen=True)
 class BuddyConfig:
     name: str
@@ -59,6 +73,10 @@ class BuddyConfig:
     on_main_reply: bool
     prompt: str
     activation_prompt: str = ROLE_ACTIVATION_PROMPT
+    #: The thinking level ``model`` answers on, as the CLI ``--reasoning``
+    #: value (``high``, ``on``, ``4096``); ``None`` keeps the model's
+    #: starting level. Meaningless while ``model`` follows the chat model.
+    thinking: str | None = None
 
 
 def default_buddy() -> BuddyConfig:
@@ -164,10 +182,12 @@ def load_buddies(config_dir: str | Path | None = None) -> tuple[BuddyConfig, ...
         } if isinstance(raw_tools, list) else set()
         tools = tuple(tool for tool in ("Glob", "Grep", "Read", "WebFetch", "WebSearch", "Bash", "Write", "Edit")
                       if tool.casefold() in requested)
+        model_id = model.strip() if isinstance(model, str) else None
         result.append(BuddyConfig(
-            name=name, model=model.strip() if isinstance(model, str) else None, color=color,
-            tools=tools, on_main_reply=item.get("on_main_reply", True) is True,
+            name=name, model=model_id, color=color, tools=tools,
+            on_main_reply=item.get("on_main_reply", True) is True,
             prompt=prompt.strip(), activation_prompt=activation_prompt.strip(),
+            thinking=_thinking_text(item.get("thinking")) if model_id else None,
         ))
     if DEFAULT_NAME.casefold() not in names:
         result.insert(0, default_buddy())
@@ -190,14 +210,17 @@ def _parse_config(path: Path) -> list[BuddyConfig]:
     result: list[BuddyConfig] = []
     seen: set[str] = set()
     for item in raw["buddies"]:
-        if not isinstance(item, dict) or item.keys() - {"name", "model", "color", "tools", "on_main_reply", "prompt", "activation_prompt"}:
+        if not isinstance(item, dict) or item.keys() - {"name", "model", "color", "tools", "on_main_reply", "prompt", "activation_prompt", "thinking"}:
             raise ValueError
         name, model = item.get("name"), item.get("model")
         color, tools, follow, prompt = item.get("color"), item.get("tools"), item.get("on_main_reply"), item.get("prompt")
-        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", name) or name.casefold() in seen:
+        if not isinstance(name, str) or not re.fullmatch(_NAME_RE, name) or name.casefold() in seen:
             raise ValueError
         activation_prompt = item.get("activation_prompt", _activation_default(name))
         if model is not None and (not isinstance(model, str) or not model.strip()):
+            raise ValueError
+        thinking = item.get("thinking")
+        if thinking is not None and _thinking_text(thinking) is None:
             raise ValueError
         if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
             raise ValueError
@@ -208,7 +231,10 @@ def _parse_config(path: Path) -> list[BuddyConfig]:
         if not isinstance(activation_prompt, str) or not activation_prompt.strip() or "\x00" in activation_prompt:
             raise ValueError
         seen.add(name.casefold())
-        result.append(BuddyConfig(name, model.strip() if model else None, color, tuple(tools), follow, prompt.strip(), activation_prompt.strip()))
+        result.append(BuddyConfig(
+            name, model.strip() if model else None, color, tuple(tools), follow, prompt.strip(),
+            activation_prompt.strip(), _thinking_text(thinking) if model else None,
+        ))
     return result
 
 
@@ -230,17 +256,25 @@ def _edit(path: Path) -> Iterator[list[BuddyConfig]]:
             except ValueError as err:
                 raise _config_error(path) from err
             yield buddies
-            atomic_write_yaml(path, yaml.safe_dump({"buddies": [_public(b) for b in buddies]}, sort_keys=False, allow_unicode=True))
+            atomic_write_yaml(path, yaml.safe_dump({"buddies": [_document(b) for b in buddies]}, sort_keys=False, allow_unicode=True))
     except SnowError:
         raise
     except Exception as err:
         raise _config_error(path, write=True) from err
 
 
+def _document(buddy: BuddyConfig) -> dict[str, Any]:
+    """The buddies.yaml row: ``thinking`` appears once a Buddy has a level of its own."""
+    row = _public(buddy)
+    if buddy.thinking is None:
+        del row["thinking"]
+    return row
+
+
 def manage_buddies(action: str, *, name: str | None = None, model: str | None = None,
                    color: str | None = None, tools: tuple[str, ...] | None = None,
                    on_main_reply: bool | None = None, prompt: str | None = None,
-                   activation_prompt: str | None = None) -> dict[str, Any]:
+                   activation_prompt: str | None = None, thinking: str | None = None) -> dict[str, Any]:
     """Manage global Buddy definitions. The packaged mentor is the fallback default."""
     path = buddies_path()
     if action == "list":
@@ -249,7 +283,7 @@ def manage_buddies(action: str, *, name: str | None = None, model: str | None = 
         return {"config_path": str(path), "buddies": [_public(b) | {"source": "config" if b.name.casefold() in explicit else "builtin"} for b in loaded]}
     if action not in {"show", "add", "update", "remove"}:
         raise ValueError(action)
-    if not name or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", name):
+    if not name or not re.fullmatch(_NAME_RE, name):
         raise SnowError("invalid_arguments", "Buddy name must start with a letter and contain at most 32 letters, digits, '_' or '-'.")
     if action == "show":
         buddy = buddy_by_name(load_buddies(), name)
@@ -268,6 +302,7 @@ def manage_buddies(action: str, *, name: str | None = None, model: str | None = 
                 True if on_main_reply is None else on_main_reply,
                 prompt if prompt is not None else "Help with the user's request using the configured tools.",
                 activation_prompt if activation_prompt is not None else _activation_default(name),
+                thinking,
             ))
             buddies.append(base)
             chosen = base
@@ -284,15 +319,56 @@ def manage_buddies(action: str, *, name: str | None = None, model: str | None = 
             elif index is None:
                 raise _not_found(name)
             old = buddies[index]
+            # A level belongs to its model: another model starts on its own default.
+            level = thinking
+            if level is None and (model is None or model == old.model):
+                level = old.thinking
             chosen = _validated(BuddyConfig(old.name, model if model is not None else old.model,
                 color if color is not None else old.color, tools if tools is not None else old.tools,
                 on_main_reply if on_main_reply is not None else old.on_main_reply,
                 prompt if prompt is not None else old.prompt,
-                activation_prompt if activation_prompt is not None else old.activation_prompt))
+                activation_prompt if activation_prompt is not None else old.activation_prompt, level))
             buddies[index] = chosen
     if chosen is None:
         return {"config_path": str(path), "removed": name}
     return {"config_path": str(path), "buddy": _public(chosen)}
+
+
+def set_buddy_model(
+    name: str, model: str | None, thinking: str | None = None, *,
+    entries: tuple[ModelEntry, ...] | None = None,
+) -> BuddyConfig:
+    """Point one Buddy at a configured model and thinking level, or back to the chat model.
+
+    ``entries`` are the models the chat loaded; the default models.yaml is
+    consulted when omitted. The packaged mentor is written to buddies.yaml
+    on its first override. The saved choice applies to the Buddy's next
+    answer; a running one keeps its session.
+    """
+    if not name or not re.fullmatch(_NAME_RE, name):
+        raise SnowError("invalid_arguments", "Buddy name must start with a letter and contain at most 32 letters, digits, '_' or '-'.")
+    with _edit(buddies_path()) as buddies:
+        index = next((i for i, b in enumerate(buddies) if b.name.casefold() == name.casefold()), None)
+        if index is None and name.casefold() == DEFAULT_NAME:
+            buddies.insert(0, default_buddy())
+            index = 0
+        elif index is None:
+            _not_found(name)
+        old = buddies[index]
+        buddies[index] = chosen = _validated(BuddyConfig(
+            old.name, model, old.color, old.tools, old.on_main_reply, old.prompt,
+            old.activation_prompt, thinking if model else None,
+        ), entries)
+    return chosen
+
+
+def buddy_thinking(entry: ModelEntry, value: str | None) -> ThinkingChoice | None:
+    """The saved level as this model's choice; ``None`` when unset or no longer offered."""
+    from .agent_models import thinking_choices
+
+    if value is None:
+        return None
+    return next((choice for choice in thinking_choices(entry) if choice.value == value), None)
 
 
 def _public(buddy: BuddyConfig) -> dict[str, Any]:
@@ -306,7 +382,9 @@ def _read_cli_config(path: Path) -> list[BuddyConfig]:
         raise SnowError("buddies_config_invalid", f"Cannot load Buddy configuration from {path}.", next_steps=("Check buddies.yaml syntax and required fields.",), details={"config_path": str(path)}) from err
 
 
-def _validated(buddy: BuddyConfig) -> BuddyConfig:
+def _validated(buddy: BuddyConfig, entries: tuple[ModelEntry, ...] | None = None) -> BuddyConfig:
+    if buddy.model is None and buddy.thinking is not None:
+        buddy = replace(buddy, thinking=None)  # a level belongs to a model of the Buddy's own
     if buddy.model is not None and not buddy.model.strip():
         raise SnowError("invalid_arguments", "Model ID must not be blank.")
     if not re.fullmatch(r"#[0-9a-fA-F]{6}", buddy.color):
@@ -318,10 +396,14 @@ def _validated(buddy: BuddyConfig) -> BuddyConfig:
     if not isinstance(buddy.activation_prompt, str) or not buddy.activation_prompt.strip() or "\x00" in buddy.activation_prompt:
         raise SnowError("invalid_arguments", "Buddy activation prompt must contain non-blank text.")
     if buddy.model is not None:
-        from .agent_models import load_models_config
-        config = load_models_config()
-        if buddy.model not in {entry.id for entry in config.entries}:
+        if entries is None:
+            from .agent_models import load_models_config
+            entries = load_models_config().entries
+        entry = next((item for item in entries if item.id == buddy.model), None)
+        if entry is None:
             raise SnowError("invalid_arguments", f"Model {buddy.model!r} is not configured.", next_steps=("Run 'snow-agent agent models --json' to list configured model IDs, or omit --model to follow the current chat model.",))
+        if buddy.thinking is not None and buddy_thinking(entry, buddy.thinking) is None:
+            raise SnowError("invalid_arguments", f"Model {buddy.model!r} does not offer thinking level {buddy.thinking!r}.", next_steps=("Pick a level from 'reasoning_levels' in 'snow-agent agent models --json', or omit it for the model's starting level.",))
     return buddy
 
 
@@ -331,7 +413,7 @@ def _not_found(name: str):
 
 __all__ = [
     "ALLOWED_TOOLS", "BuddyConfig", "DEFAULT_ACTIVATION_PROMPT", "DEFAULT_NAME",
-    "buddy_by_name", "buddies_path", "default_buddy",
+    "buddy_by_name", "buddies_path", "buddy_thinking", "default_buddy",
     "load_active_buddies", "load_buddies", "manage_buddies",
-    "save_active_buddies",
+    "save_active_buddies", "set_buddy_model",
 ]

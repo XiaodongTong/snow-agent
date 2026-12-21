@@ -1836,3 +1836,82 @@ def test_decision_tab_empty_or_failed_listing_never_falls_back(tmp_path, snow_co
             ) == "seed-key-1"
 
     asyncio.run(scenario())
+
+
+def test_decision_model_command_opens_the_decision_tab_directly(
+    tmp_path, snow_config, monkeypatch,
+):
+    """/decision-model is /connect started on Decision model; the other tabs stay reachable."""
+    from snow_agent.core import agent_decisions
+    from snow_agent.core.provider_models import EndpointModel
+
+    path, ws = _seed_config(tmp_path)
+    original = path.read_bytes()
+    calls = []
+
+    async def listing(**kwargs):
+        calls.append(kwargs)
+        return [EndpointModel("gpt-6-luna", None, "chat"), EndpointModel("jev-1.16", None, "decision")]
+
+    monkeypatch.setattr(agent_decisions, "list_endpoint_models", listing)
+    app, _ = _make_connect_app(tmp_path, path, ws, _discovered)
+
+    async def scenario():
+        async with app.run_test(size=(96, 26)) as pilot:
+            await pilot.pause()
+            initial = app.current_entry
+            session = app.created_sessions[0]
+            session.turns = [[WaitCancel(), TurnCancelled(files=())]]
+            app._input.text = "hello"
+            await pilot.press("enter")
+            await wait_until(lambda: app.turn_running, pilot)
+
+            # Like /connect: refused during a turn, the draft stays for later.
+            await type_text(pilot, "/decision-model")
+            await pilot.press("enter")
+            await wait_until(
+                lambda: "Finish or cancel the current turn" in transcript(app), pilot
+            )
+            assert len(app.screen_stack) == 1 and app._input.text == "/decision-model"
+            await pilot.press("ctrl+c")
+            await wait_until(lambda: not app.turn_running, pilot)
+
+            app._input.text = ""
+            await type_text(pilot, "/decision-model")
+            await pilot.press("enter")
+            await wait_until(
+                lambda: getattr(app.screen.focused, "id", "") == "decision-options", pilot
+            )
+            tabs = str(app.screen.query_one("#connect-tabs", Static).content)
+            assert "[Decision model]" in tabs and "LLM" in tabs and "Web Search" in tabs
+            assert app.screen.focused.option_count == 2
+            assert not screen_query(app, "#provider-list")  # the LLM page never started
+            await pilot.press("enter")
+            assert app.screen.focused.id == "decision-key" and app.screen.focused.password
+            app.screen.focused.value = "decision-key-test"
+            await pilot.press("enter")
+            await wait_until(
+                lambda: getattr(app.screen.focused, "id", "") == "decision-options", pilot
+            )
+            assert calls == [dict(protocol="openai", base_url="https://opencode.ai/inference/go/v1",
+                                  api_key="decision-key-test")]
+            await pilot.press("enter")
+            await wait_until(lambda: len(app.screen_stack) == 1, pilot)
+            assert agent_decisions.load_decision_model().id == "opencode-go/jev-1.16"
+            assert "Decision model saved: opencode-go/jev-1.16" in transcript(app)
+            assert path.read_bytes() == original and app.current_entry == initial
+            assert app._input.has_focus and "decision-key-test" not in transcript(app)
+
+            # The wizard keeps its tabs: tab from Decision model lands on the LLM page, which starts.
+            app.execute_command("/decision-model")
+            await wait_until(
+                lambda: getattr(app.screen.focused, "id", "") == "decision-options", pilot
+            )
+            await pilot.press("tab")
+            assert "[LLM]" in str(app.screen.query_one("#connect-tabs", Static).content)
+            await wait_until(lambda: bool(screen_query(app, "#provider-list")), pilot)
+            await pilot.press("ctrl+c")
+            await wait_until(lambda: len(app.screen_stack) == 1, pilot)
+            assert app._input.has_focus and not app._exit_window_open
+
+    asyncio.run(scenario())
