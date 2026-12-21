@@ -509,7 +509,7 @@ Buddy 运行期间只显示一行进度，持续刷新已用耗时并标明当�
 
 供应商、模型、调用端点（协议与 `base_url`，主机使用自定义路径时另有 `path`）和凭据保存在 Snow 配置目录的 `decision_model.yaml`（权限 `0600`）。复用聊天凭据时只记录来源模型 ID，调用时从当前聊天配置解析，来源缺失或端点变化时需重新配置；目录供应商按 ID 解析复用的凭据时读取本机的目录缓存。旧版本保存的文件没有端点字段，仍按 OpenCode Go / OpenCode 的内置端点调用。
 
-每个自动跟随的 Buddy 独立发起一次判断：`state` 只包含本轮脱敏的用户问题和主回复片段，`enter` 问题按角色的 `activation_prompt` 询问是否需要补充。System One 端点发送 `noul` 问题并读取 `answers.enter.noul`（见 [System One](https://opencode.ai/docs/console/models/#jev)），Decisions 端点发送 `predicate` 问题并读取同名答案的 `probability`。只有概率达到 0.7 才启动该角色回答。未配置决策模型、模型不可用、响应异常或 35 秒内没有完成时跳过自动跟随。`/ask` 直接向已启用的角色提问，无需决策模型。新的主回复会替代尚未完成的判断，手动提问会取消该角色待定的判断。
+每个自动跟随的 Buddy 独立发起一次判断：`state` 只包含本轮脱敏的用户问题和主回复片段，`enter` 问题按角色的 `activation_prompt` 询问是否需要补充。System One 端点发送 `noul` 问题并读取 `answers.enter.noul`（见 [System One](https://opencode.ai/docs/console/models/#jev)），Decisions 端点发送 `predicate` 问题并读取同名答案的 `probability`。只有概率达到 0.6 才启动该角色回答。未配置决策模型、模型不可用、响应异常或 35 秒内没有完成时跳过自动跟随。`/ask` 直接向已启用的角色提问，无需决策模型。新的主回复会替代尚未完成的判断，手动提问会取消该角色待定的判断。
 
 #### 设置角色和准入条件
 

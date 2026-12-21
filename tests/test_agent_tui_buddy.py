@@ -159,8 +159,8 @@ def test_buddy_gate_and_manual_question(tmp_path, snow_config, monkeypatch):
         calls.append(kwargs)
         if len(calls) == 2:
             await release.wait()
-            return 0.7
-        return 0.69
+            return 0.6
+        return 0.59
 
     monkeypatch.setattr(buddy_gate, "ask_probability", ask)
 
