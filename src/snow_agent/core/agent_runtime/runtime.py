@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..agent_background import BackgroundCommandInfo
-from ..agent_buddies import BuddyConfig
+from ..agent_buddies import BuddyConfig, buddy_thinking
 from ..agent_goal import (
     STOP_USER_INTERRUPTED,
     GoalBudget,
@@ -54,7 +54,7 @@ from .loop.completion import evaluate_completion
 from .loop.driver import TurnLoop
 from .loop.single_turn import TurnInput
 from .session.assembly import AssembledSession, open_runtime_session
-from .session.side import main_reference, side_spec
+from .session.side import main_reference, side_spec, side_thinking
 from .session.switching import SessionSwitcher
 from .state import (
     ModelSwitchResult,
@@ -479,8 +479,14 @@ class AgentRuntime:
             if selected is None:
                 raise SnowError("model_not_found", f"Buddy model {buddy.model!r} is unavailable.")
             model = selected
+        thinking = side_thinking(
+            self._state.binding, model,
+            buddy_thinking(model, buddy.thinking) if buddy.model else None,
+        )
         child = self._buddy_runtimes.get(key)
-        if child is not None and (child.entry != model or child.mode != self.mode):
+        if child is not None and (
+            child.entry != model or child.mode != self.mode or child.thinking != thinking
+        ):
             child.close_sync()
             self._buddy_runtimes.pop(key, None)
             child = None
@@ -488,6 +494,7 @@ class AgentRuntime:
             spec = side_spec(
                 self._state.binding, self.config_path, self._state.session_factory, "",
                 model=model, allowed_tools=frozenset(buddy.tools), prompt=buddy.prompt,
+                thinking=thinking,
             )
             child = AgentRuntime.open(spec)
             self._buddy_runtimes[key] = child

@@ -26,6 +26,7 @@ from textual.widgets import Static
 from ...core.agent_buddies import (
     DEFAULT_NAME,
     buddy_by_name,
+    buddy_thinking,
     load_active_buddies,
     load_buddies,
     save_active_buddies,
@@ -38,6 +39,7 @@ from ...core.agent_usage import resolve_context_window
 from ...core.errors import SnowError
 from ...core.model_transport import prepare_model_sdk
 from .background_ui import post_orphaned_bg_note, refresh_bg_strip, run_bg_command
+from .buddy_model_flow import BuddyModelFlow
 from .command_output import format_queue_preview, format_usage_detail
 from .commands import CHAT_COMMANDS, side_command
 from .connect_flow import ConnectFlow
@@ -359,6 +361,7 @@ class AgentTuiApp(App[None]):
         self._screen_reset = ScreenReset(self)
         self._resize_coordinator = InlineResizeCoordinator(self)
         self._model_flow = ModelFlow(self)
+        self._buddy_model_flow = BuddyModelFlow(self)
         self._connect_flow = ConnectFlow(self)
         self._session_commands = SessionCommands(self)
         self._project_command = ProjectCommand(self)
@@ -823,7 +826,8 @@ class AgentTuiApp(App[None]):
     #
     # Commands that only touch the app's own members live below. The ones with
     # a flow of their own are routed to their module: /model to model_flow,
-    # /connect to connect_flow, and /sessions, /resume,
+    # /model-buddy to buddy_model_flow, /connect and /decision-model to
+    # connect_flow, and /sessions, /resume,
     # /new and /clear to session_commands; /goal, /bg and skills likewise go to
     # goal_commands, background_ui and skill_commands.
 
@@ -886,6 +890,10 @@ class AgentTuiApp(App[None]):
             self._writer.post_line(f"✦ {buddy.name} disabled", "note")
         else:
             model = buddy.model or self.current_entry.id
+            entry = next((item for item in self._entries if item.id == buddy.model), None)
+            level = buddy_thinking(entry, buddy.thinking) if entry is not None else None
+            if level is not None:
+                model = f"{model} (thinking: {intensity_label(level)})"
             follow = ""
             if buddy.on_main_reply:
                 try:
@@ -894,7 +902,7 @@ class AgentTuiApp(App[None]):
                     decision = None
                 follow = (
                     f" · auto via {decision.id}" if decision
-                    else " · /ask only until you configure /connect → Decision model"
+                    else " · /ask only until you configure the /decision-model"
                 )
             scope = "read-only"
             if {"Bash", "Write", "Edit"}.intersection(buddy.tools):
@@ -972,8 +980,14 @@ class AgentTuiApp(App[None]):
     def _command_model(self, argument: str) -> None:
         self._model_flow.run(argument)
 
+    def _command_model_buddy(self, argument: str) -> None:
+        self._buddy_model_flow.run(argument)
+
     def _command_connect(self, _argument: str) -> None:
         self._connect_flow.run(_argument)
+
+    def _command_decision_model(self, _argument: str) -> None:
+        self._connect_flow.run_decision(_argument)
 
     def _command_project(self, argument: str) -> None:
         self._project_command.run(argument)

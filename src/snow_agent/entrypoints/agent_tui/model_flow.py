@@ -45,6 +45,20 @@ class ModelFlow:
                 return
             self._push_thinking_flow(entry)
             return
+        self._app.push_screen(
+            self.picker(self._app.current_entry.id, self._app.current_thinking),
+            self._model_flow_result,
+        )
+
+    def picker(
+        self, current_id: str | None, current_thinking: Any, *, follow: str | None = None,
+    ) -> ModelPickerScreen:
+        """The model list over the chat's entries with Favorites and pinning wired.
+
+        ``current_id`` and ``current_thinking`` mark and preselect the choice
+        in use; ``follow`` adds the leading "follow the chat model" row that
+        ``/model-buddy`` offers and that marks ``current_id is None``.
+        """
         store = SessionStore()
         available = {entry.id for entry in self._app._entries}
         path = self._app._config_path
@@ -60,16 +74,14 @@ class ModelFlow:
             except (OSError, sqlite3.Error, ValueError) as err:
                 raise SnowError("model_pin_failed", "Could not save model pins.") from err
 
-        self._app.push_screen(
-            ModelPickerScreen(
-                self._model_groups(),
-                self._app.current_entry.id,
-                self._app.current_thinking,
-                self._app.cancel_exit_window,
-                favorites=favorites,
-                set_pin=set_pin,
-            ),
-            self._model_flow_result,
+        return ModelPickerScreen(
+            self._model_groups(),
+            current_id,
+            current_thinking,
+            self._app.cancel_exit_window,
+            favorites=favorites,
+            set_pin=set_pin,
+            follow=follow,
         )
 
     def _model_flow_result(self, result: Any) -> None:

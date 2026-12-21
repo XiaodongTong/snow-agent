@@ -85,6 +85,9 @@ def _setup_flow_css(host: str) -> str:
 class ProviderSetupScreen(ModalScreen[SetupOutcome | SearchOutcome | DecisionOutcome | None]):
     """Keep each provider type's current step mounted while switching tabs."""
 
+    #: The tab labels in ``tab`` order; ``initial`` names the one opened first.
+    TABS = ("LLM", "Web Search", "Decision model")
+
     SCOPED_CSS = False
     CSS = _setup_flow_css("ProviderSetupScreen") + """
     ProviderSetupScreen {
@@ -170,6 +173,7 @@ class ProviderSetupScreen(ModalScreen[SetupOutcome | SearchOutcome | DecisionOut
         search: SearchServices | None = None,
         configured: frozenset[str] = frozenset(),
         entries: tuple[ModelEntry, ...] = (),
+        initial: str = "LLM",
     ) -> None:
         super().__init__()
         models = ProviderSetupFlow(
@@ -187,7 +191,7 @@ class ProviderSetupScreen(ModalScreen[SetupOutcome | SearchOutcome | DecisionOut
             ("Web Search", SearchSetupFlow(search or SearchServices(), self.dismiss)),
             ("Decision model", DecisionSetupFlow(entries, self.dismiss)),
         )
-        self._active = 0
+        self._active = self.TABS.index(initial)
 
     def _labels(self) -> Text:
         line = Text()
@@ -211,6 +215,12 @@ class ProviderSetupScreen(ModalScreen[SetupOutcome | SearchOutcome | DecisionOut
         for index, (_, pane) in enumerate(self._tabs):
             pane.display = index == self._active
             yield pane
+
+    def on_mount(self) -> None:
+        if self._active:
+            # The LLM pane starts itself when visible; a later tab opened
+            # first (``/decision-model``) starts the way a tab switch would.
+            self.call_after_refresh(self._tabs[self._active][1].activate)
 
     def on_resize(self) -> None:
         self.set_class(self.size.width < self._navigation_width, "narrow")

@@ -5,7 +5,7 @@ from .types import ArgDecl, CommandDecl, _flag, _leaf, _value
 _NAME = (ArgDecl("NAME", "Buddy name from 'agent buddies list'."),)
 _TOOLS = _value("--tools", "LIST", "Comma-separated tools: Glob,Grep,Read,WebFetch,WebSearch,Bash,Write,Edit.")
 _FIELDS = (
-    _value("--model", "ID", "Configured model ID; omit to follow the current chat model."),
+    _value("--model", "ID", "Configured model ID; omit to follow the current chat model. A new model starts on its default thinking level."),
     _value("--color", "HEX", "Display color such as #8B7CF6."),
     _TOOLS,
     _value("--prompt", "TEXT", "Buddy instructions."),
@@ -57,7 +57,7 @@ AGENT_BUDDIES_REMOVE = _leaf(
 AGENT_BUDDIES = CommandDecl(
     path=("agent", "buddies"), summary="Manage project companion agents (Buddies).",
     usage="snow-agent agent buddies SUBCOMMAND [OPTIONS]",
-    details=("The built-in mentor is named 'mentor', follows the current chat model and is available even when no buddies.yaml exists. User-defined entries are stored globally in buddies.yaml. The --tools option accepts Glob,Grep,Read,WebFetch,WebSearch,Bash,Write,Edit; new Buddies default to Glob,Grep,Read. Use /buddy in agent chat to enable or disable a Buddy; automatic follow-up uses --activation-prompt to decide when to respond. Configure the decision model in /connect. Manual /ask questions bypass this decision."),
+    details=("The built-in mentor is named 'mentor', follows the current chat model and is available even when no buddies.yaml exists. User-defined entries are stored globally in buddies.yaml. The --tools option accepts Glob,Grep,Read,WebFetch,WebSearch,Bash,Write,Edit; new Buddies default to Glob,Grep,Read. A row's optional thinking is a reasoning_levels value from 'snow-agent agent models --json' for its model; chat sets both with /model-buddy. Use /buddy in agent chat to enable or disable a Buddy; automatic follow-up uses --activation-prompt to decide when to respond. Configure the decision model with /decision-model or the Decision model tab of /connect. Manual /ask questions bypass this decision."),
     examples=("snow-agent agent buddies list", "snow-agent agent buddies update mentor --prompt 'Explain technical terms simply.'"),
     subcommands=(AGENT_BUDDIES_LIST, AGENT_BUDDIES_SHOW, AGENT_BUDDIES_ADD, AGENT_BUDDIES_UPDATE, AGENT_BUDDIES_REMOVE),
 )

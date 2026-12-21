@@ -4,21 +4,33 @@ import asyncio
 import json
 from dataclasses import replace
 
+import pytest
+import yaml
 from tests._agent_tui_harness import (
     FakeTuiSession,
     WaitCancel,
+    focus_and_enter,
+    isolated_models_path,
     make_entries,
+    make_grouped_app,
+    make_grouped_entries,
+    pick_highlighted,
+    screen_query,
     transcript,
     wait_until,
 )
+from textual.widgets import OptionList, Static
 
 from snow_agent.core.agent_buddies import (
     DEFAULT_ACTIVATION_PROMPT,
+    buddies_path,
+    buddy_thinking,
     default_buddy,
     load_active_buddies,
     load_buddies,
     manage_buddies,
     save_active_buddies,
+    set_buddy_model,
 )
 from snow_agent.core.agent_decisions import (
     DecisionKey,
@@ -28,7 +40,10 @@ from snow_agent.core.agent_decisions import (
     save_decision_model,
 )
 from snow_agent.core.agent_events import TurnFinished
+from snow_agent.core.agent_models import ThinkingChoice, thinking_choices
 from snow_agent.core.agent_tools import WorkspaceTools
+from snow_agent.core.errors import SnowError
+from snow_agent.entrypoints.agent_tui.pickers import FOLLOW_CHAT_ID
 from snow_agent.entrypoints.tui import AgentTuiApp
 
 
@@ -109,6 +124,7 @@ def test_buddy_activation_and_decision_model_configuration(snow_config):
 
 def test_cli_activation_compatibility_and_update(snow_config, capsys):
     import yaml
+
     from snow_agent.cli.app import run_cli
     from snow_agent.core.agent_buddies import buddies_path
 
@@ -120,7 +136,7 @@ def test_cli_activation_compatibility_and_update(snow_config, capsys):
     assert run_cli(["agent", "buddies", "update", "mentor", "--activation-prompt",
                     "Trigger only on request", "--json"]) == 0
     saved = json.loads(capsys.readouterr().out)["buddy"]
-    assert saved == dict(row, activation_prompt="Trigger only on request")
+    assert saved == dict(row, activation_prompt="Trigger only on request", thinking=None)
     assert manage_buddies("update", name="mentor", prompt="changed")["buddy"]["activation_prompt"] == saved["activation_prompt"]
     assert run_cli(["agent", "buddies", "add", "another", "--prompt", "Respond",
                     "--activation-prompt", "  ", "--json"]) != 0
@@ -194,7 +210,11 @@ def test_buddy_gate_and_manual_question(tmp_path, snow_config, monkeypatch):
 
 def test_buddy_explicit_model_and_cancel_pending_decision(tmp_path, snow_config, monkeypatch):
     from snow_agent.core.agent_runtime import (
-        AgentRuntime, INTERACTIVE_CAPABILITIES, RuntimeSpec, TurnCommitted, buddy_gate,
+        INTERACTIVE_CAPABILITIES,
+        AgentRuntime,
+        RuntimeSpec,
+        TurnCommitted,
+        buddy_gate,
     )
 
     main, other = make_entries(tmp_path)
@@ -399,3 +419,271 @@ def test_buddy_terminal_errors_hide_tool_and_file_details(tmp_path, snow_config)
                 assert hidden not in rendered
 
     asyncio.run(scenario())
+
+
+def test_model_buddy_sets_then_reverts_the_buddy_model(tmp_path, snow_config):
+    """/model-buddy reuses the /model pickers and saves only the Buddy's choice."""
+    first, second = make_grouped_entries(tmp_path)
+    app = make_grouped_app(
+        tmp_path, {first.id: FakeTuiSession(first, []), second.id: FakeTuiSession(second, [])},
+        first, second,
+    )
+    models = (tmp_path / "models.yaml").read_bytes()
+
+    async def scenario():
+        async with app.run_test(size=(96, 26)) as pilot:
+            async def open_picker():
+                app._input.set_draft("/model-buddy")
+                await pilot.press("enter")
+                await wait_until(lambda: bool(screen_query(app, "#model-picker-options")), pilot)
+                return app.screen.query_one("#model-picker-options", OptionList)
+
+            async def open_thinking():
+                await wait_until(lambda: bool(screen_query(app, "#thinking-picker-options")), pilot)
+                thinking = app.screen.query_one("#thinking-picker-options", OptionList)
+                await wait_until(lambda: thinking.has_focus, pilot)
+                return thinking
+
+            # One Buddy: no name step. The unset state leads the list and is Current.
+            picker = await open_picker()
+            assert not screen_query(app, "#buddy-picker-options")
+            prompts = [str(option.prompt) for option in picker.options]
+            assert prompts[0].startswith("❯ Follow current chat model (gpt-6-luna)")
+            assert "Current" in prompts[0]
+            assert picker.get_option_at_index(picker.highlighted).id == FOLLOW_CHAT_ID
+
+            # Another model is confirmed through the thinking page on its starting level.
+            await pilot.press("tab", "tab")
+            assert [option.id for option in picker.options] == [second.id]
+            assert "Current" not in str(picker.options[0].prompt)
+            await pick_highlighted(pilot, picker)
+            thinking = await open_thinking()
+            assert thinking.highlighted == 0
+            await pilot.press("enter")
+            await wait_until(
+                lambda: "✦ mentor now answers with zhipu/glm-4.7 (thinking: low)." in transcript(app),
+                pilot,
+            )
+            mentor = load_buddies()[0]
+            assert (mentor.model, mentor.thinking) == (second.id, "low")
+            row, = yaml.safe_load(buddies_path().read_text(encoding="utf-8"))["buddies"]
+            assert (row["name"], row["model"], row["thinking"]) == ("mentor", second.id, "low")
+            assert row["tools"] == ["Glob", "Grep", "Read"]  # the rest of the mentor survived
+            assert app._buddies[0] == mentor
+            assert app.current_entry.id == first.id and app.current_thinking is None
+            assert (tmp_path / "models.yaml").read_bytes() == models  # no chat default written
+            assert app._input.has_focus and app._input.text == ""
+
+            # /buddy reports the level; reopening marks the saved model Current and its level selected.
+            app.execute_command("/buddy")
+            assert "✦ mentor enabled (zhipu/glm-4.7 (thinking: low) · read-only" in transcript(app)
+            picker = await open_picker()
+            assert [option.id for option in picker.options] == [FOLLOW_CHAT_ID, second.id]
+            prompts = [str(option.prompt) for option in picker.options]
+            assert "Current" not in prompts[0] and "Current" in prompts[1]
+            assert picker.get_option_at_index(picker.highlighted).id == second.id
+            await pick_highlighted(pilot, picker)
+            thinking = await open_thinking()
+            assert thinking.highlighted == 0  # low, the saved level
+            await pilot.press("down", "enter")
+            await wait_until(
+                lambda: "✦ mentor now answers with zhipu/glm-4.7 (thinking: high)." in transcript(app),
+                pilot,
+            )
+            assert load_buddies()[0].thinking == "high"
+
+            # The leading row returns the Buddy to the chat model; cancelling keeps everything.
+            picker = await open_picker()
+            await pilot.press("up", "enter")
+            await wait_until(lambda: "✦ mentor follows the current chat model." in transcript(app), pilot)
+            mentor = load_buddies()[0]
+            assert mentor.model is None and mentor.thinking is None
+            row, = yaml.safe_load(buddies_path().read_text(encoding="utf-8"))["buddies"]
+            assert row["model"] is None and "thinking" not in row
+            picker = await open_picker()
+            assert picker.get_option_at_index(picker.highlighted).id == FOLLOW_CHAT_ID
+            await pilot.press("escape")
+            await wait_until(lambda: not screen_query(app, "#model-picker-options"), pilot)
+            assert app._input.has_focus and load_buddies()[0].model is None
+
+    asyncio.run(scenario())
+
+
+def test_model_buddy_asks_for_the_name_with_several_buddies(tmp_path, snow_config):
+    first, second = make_grouped_entries(tmp_path)
+    manage_buddies("add", name="helper", prompt="Explain the answer.", tools=("Read",))
+    app = make_grouped_app(
+        tmp_path, {first.id: FakeTuiSession(first, []), second.id: FakeTuiSession(second, [])},
+        first, second,
+    )
+
+    async def scenario():
+        async with app.run_test(size=(96, 26)) as pilot:
+            async def open_names():
+                app._input.set_draft("/model-buddy")
+                await pilot.press("enter")
+                await wait_until(lambda: bool(screen_query(app, "#buddy-picker-options")), pilot)
+                return app.screen.query_one("#buddy-picker-options", OptionList)
+
+            # The menu and the help list both new commands beside /model and /connect.
+            app._input.text = "/model"
+            await pilot.pause()
+            menu = str(app.query_one("#command-menu", Static).content)
+            assert "/model [ID]" in menu and "/model-buddy [NAME]" in menu
+            app.execute_command("/help")
+            await wait_until(lambda: bool(screen_query(app, "#help-screen")), pilot)
+            help_text = "\n".join(
+                str(widget.content) for widget in app.screen.query_one("#help-screen").query(Static)
+            )
+            assert "/model-buddy [NAME]" in help_text and "/decision-model" in help_text
+            await pilot.press("escape")
+            await wait_until(lambda: len(app.screen_stack) == 1, pilot)
+
+            app.execute_command("/buddy helper")  # the active Buddy is preselected
+            names = await open_names()
+            assert [option.id for option in names.options] == ["mentor", "helper"]
+            assert all("follows current chat model" in str(o.prompt) for o in names.options)
+            assert names.get_option_at_index(names.highlighted).id == "helper"
+            assert str(app.screen.query_one("#buddy-picker-status", Static).content) == "2/2 · buddies"
+            await pilot.press("escape")
+            await wait_until(lambda: len(app.screen_stack) == 1, pilot)
+            assert app._input.has_focus and not screen_query(app, "#model-picker-options")
+            assert all(buddy.model is None for buddy in load_buddies())
+
+            # Picking a name opens the model list for that Buddy; cancelling saves nothing.
+            names = await open_names()
+            await focus_and_enter(pilot, names)
+            await wait_until(lambda: bool(screen_query(app, "#model-picker-options")), pilot)
+            await pilot.press("escape")
+            await wait_until(lambda: len(app.screen_stack) == 1, pilot)
+            assert all(buddy.model is None for buddy in load_buddies())
+
+            # A name argument skips the list; an unknown one reports the configured names.
+            app.execute_command("/buddy mentor")
+            app._input.set_draft("/model-buddy helper")
+            await pilot.press("enter")
+            await wait_until(lambda: bool(screen_query(app, "#model-picker-options")), pilot)
+            assert not screen_query(app, "#buddy-picker-options")
+            await pilot.press("tab", "tab", "enter")
+            thinking = app.screen.query_one("#thinking-picker-options", OptionList)
+            await focus_and_enter(pilot, thinking)
+            await wait_until(
+                lambda: "✦ helper now answers with zhipu/glm-4.7 (thinking: low)." in transcript(app),
+                pilot,
+            )
+            helper = next(buddy for buddy in load_buddies() if buddy.name == "helper")
+            assert (helper.model, helper.thinking, helper.tools, helper.prompt) == (
+                second.id, "low", ("Read",), "Explain the answer.",
+            )
+            assert next(b for b in load_buddies() if b.name == "mentor").model is None
+            names = await open_names()
+            assert "follows current chat model" in str(names.options[0].prompt)
+            assert "glm-4.7 · low" in str(names.options[1].prompt)
+            await pilot.press("escape")
+            await pilot.pause()
+            app.execute_command("/model-buddy nobody")
+            assert "No configured Buddy named 'nobody'. Available: mentor, helper." in transcript(app)
+
+    asyncio.run(scenario())
+
+
+def test_buddy_saved_level_drives_its_session_and_child_reuse(tmp_path, snow_config):
+    from snow_agent.core.agent_runtime import INTERACTIVE_CAPABILITIES, AgentRuntime, RuntimeSpec
+
+    first, second = make_grouped_entries(tmp_path)
+    low = ThinkingChoice(label="thinking: low", kind="effort", effort="low")
+    high = ThinkingChoice(label="thinking: high", kind="effort", effort="high")
+    seen = []
+
+    def factory(entry, tools, **kwargs):
+        seen.append((entry, kwargs["thinking"]))
+        return FakeTuiSession(entry, [[TurnFinished("done", ())] for _ in range(3)])
+
+    async def scenario():
+        runtime = AgentRuntime.open(RuntimeSpec(
+            capabilities=INTERACTIVE_CAPABILITIES, use_persistence=False, entry=second,
+            thinking=high, entries=(first, second), tools=WorkspaceTools(tmp_path),
+            session_factory=factory,
+        ))
+        seen.clear()  # the main session came first; only Buddy sessions matter below
+
+        async def ask(name, **fields):
+            buddy = replace(default_buddy(), name=name, **fields)
+            outcome = await runtime.ask_buddy(buddy, "q", lambda _: None)
+            assert outcome.ok
+
+        try:
+            # A saved level beats the chat's on the same model; a second question reuses the child.
+            await ask("low", model=second.id, thinking="low")
+            await ask("low", model=second.id, thinking="low")
+            assert seen == [(second, low)]
+            # Without a saved level the Buddy shares the chat's intensity on the chat model,
+            # as does a level the model no longer offers; following shares it too.
+            await ask("high", model=second.id, thinking="high")
+            await ask("unsaved", model=second.id)
+            await ask("stale", model=second.id, thinking="ultra")
+            await ask("follow")
+            # A model without levels gets none even when the row names one.
+            await ask("flat", model=first.id, thinking="high")
+            assert seen[1:] == [(second, high), (second, high), (second, high), (second, high), (first, None)]
+            # A changed level rebuilds the same Buddy's child on it.
+            await ask("low", model=second.id, thinking="high")
+            assert len(seen) == 7 and seen[-1] == (second, high)
+        finally:
+            await runtime.close()
+
+    asyncio.run(scenario())
+
+
+def test_buddy_model_and_level_are_validated_and_survive_cli_updates(tmp_path, snow_config, capsys):
+    from snow_agent.cli.app import run_cli
+
+    first, second = make_grouped_entries(tmp_path)
+    snow_config.mkdir(exist_ok=True)
+    (snow_config / first.api_key_path.name).write_bytes(first.api_key_path.read_bytes())
+    isolated_models_path(snow_config, first, second)  # the default models.yaml
+    high = next(c for c in thinking_choices(second) if c.effort == "high")
+    assert buddy_thinking(second, "high") == high and buddy_thinking(second, "ultra") is None
+    assert buddy_thinking(first, "high") is None
+
+    # The chat's own entries decide; the mentor is written on its first override.
+    saved = set_buddy_model("mentor", second.id, "high", entries=(first, second))
+    assert (saved.model, saved.thinking, saved.tools) == (second.id, "high", ("Glob", "Grep", "Read"))
+    for name, model, level in (
+        ("mentor", "nope/model", None), ("mentor", second.id, "ultra"), ("nobody", second.id, None),
+    ):
+        with pytest.raises(SnowError) as rejected:
+            set_buddy_model(name, model, level, entries=(first, second))
+        assert rejected.value.code == ("buddy_not_found" if name == "nobody" else "invalid_arguments")
+    assert load_buddies()[0].thinking == "high"  # a rejected change leaves the file alone
+    set_buddy_model("mentor", None, entries=(first, second))
+    assert load_buddies()[0].model is None
+
+    # CLI updates keep the level with its model, drop it for another model and reject a bad one.
+    manage_buddies("update", name="mentor", model=second.id, thinking="high")
+    manage_buddies("update", name="mentor", prompt="changed")
+    assert load_buddies()[0].thinking == "high"
+    manage_buddies("update", name="mentor", model=first.id)
+    assert load_buddies()[0].model == first.id and load_buddies()[0].thinking is None
+    with pytest.raises(SnowError) as bad:
+        manage_buddies("update", name="mentor", model=second.id, thinking="ultra")
+    assert bad.value.code == "invalid_arguments" and load_buddies()[0].model == first.id
+    manage_buddies("update", name="mentor", model=second.id, thinking="high")
+    assert run_cli(["agent", "buddies", "show", "mentor"]) == 0
+    assert f"mentor (config) · {second.id} · high" in capsys.readouterr().out
+
+    # Hand-written rows: a numeric budget level reads as text, a non-text one fails the strict parser.
+    budget = replace(second, id="zhipu/glm-budget", reasoning_options=({"type": "budget_tokens", "min": 2048},))
+    row = {"name": "mentor", "prompt": "original", "tools": ["Read"], "on_main_reply": True,
+           "color": "#123456", "model": budget.id, "thinking": 4096}
+    buddies_path().write_text(yaml.safe_dump({"buddies": [row]}), encoding="utf-8")
+    assert load_buddies()[0].thinking == "4096"
+    assert buddy_thinking(budget, "4096").budget_tokens == 4096
+    row["thinking"] = True
+    buddies_path().write_text(yaml.safe_dump({"buddies": [row]}), encoding="utf-8")
+    with pytest.raises(SnowError) as invalid:
+        manage_buddies("list")
+    assert invalid.value.code == "buddies_config_invalid"
+    row.update(model=None, thinking="high")
+    buddies_path().write_text(yaml.safe_dump({"buddies": [row]}), encoding="utf-8")
+    assert load_buddies()[0].thinking is None  # a level without a model is dropped

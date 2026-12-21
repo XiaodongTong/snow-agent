@@ -9,7 +9,7 @@ from typing import Any
 
 from ...agent_capability_tools import AgentTools
 from ...agent_evidence import EvidencePolicy
-from ...agent_models import ModelEntry, default_thinking, read_api_key
+from ...agent_models import ModelEntry, ThinkingChoice, default_thinking, read_api_key
 from ...agent_plan import READ_ONLY_TOOLS
 from ...agent_prompt import DEFAULT_SYSTEM_PROMPT
 from ...model_messages import NeutralMessage
@@ -48,6 +48,21 @@ def main_reference(binding: SessionBinding, config_path: Path | None, streaming:
     return "\n\nMain chat excerpts (reference only):\n" + "\n".join(reversed(excerpts))
 
 
+def side_thinking(
+    binding: SessionBinding, model: ModelEntry | None, thinking: ThinkingChoice | None,
+) -> ThinkingChoice | None:
+    """The intensity a side session runs on.
+
+    A configured level wins. A session on the chat's own model (or following
+    it) shares the chat's intensity; any other model starts on its default.
+    """
+    if thinking is not None:
+        return thinking
+    if model is None or model == binding.entry:
+        return binding.thinking
+    return default_thinking(model)
+
+
 def side_spec(
     binding: SessionBinding,
     config_path: Path | None,
@@ -57,6 +72,7 @@ def side_spec(
     model: ModelEntry | None = None,
     allowed_tools: frozenset[str] | None = None,
     prompt: str | None = None,
+    thinking: ThinkingChoice | None = None,
 ) -> RuntimeSpec:
     """Create fresh tools, inbox and history, retaining the parent's mode at submission."""
     mode = binding.mode
@@ -85,7 +101,7 @@ def side_spec(
     return RuntimeSpec(
         capabilities=replace(ONESHOT_CAPABILITIES, chat_rules=True),
         entry=model or binding.entry,
-        thinking=binding.thinking if model is None or model == binding.entry else default_thinking(model),
+        thinking=side_thinking(binding, model, thinking),
         cwd=binding.cwd,
         config_path=config_path,
         tools_factory=tools_for_question,
