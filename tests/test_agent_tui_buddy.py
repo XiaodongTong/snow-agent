@@ -104,6 +104,9 @@ def test_buddy_commands_clear_the_draft(tmp_path, snow_config):
 def test_buddy_activation_and_decision_model_configuration(snow_config):
     mentor = default_buddy()
     assert mentor.activation_prompt == DEFAULT_ACTIVATION_PROMPT
+    assert "complex interactions" in mentor.activation_prompt
+    assert "long or dense" in mentor.activation_prompt
+    assert "```mermaid" in mentor.prompt
     assert mentor.tools == ("Glob", "Grep", "Read")
     assert "Never modify files" not in mentor.prompt
 
@@ -162,7 +165,8 @@ def test_buddy_gate_and_manual_question(tmp_path, snow_config, monkeypatch):
     monkeypatch.setattr(buddy_gate, "ask_probability", ask)
 
     def factory(entry, tools, **kwargs):
-        replies = ["already clear", "second reply"] if not sessions else ["extra detail", "manual answer"]
+        explanation = "extra detail\n\n```mermaid\nflowchart LR\n A --> B\n```"
+        replies = ["already clear", "second reply"] if not sessions else [explanation, "manual answer"]
         session = FakeTuiSession(entry, [[TurnFinished(text, ())] for text in replies])
         sessions.append((session, tools, kwargs))
         return session
@@ -193,6 +197,9 @@ def test_buddy_gate_and_manual_question(tmp_path, snow_config, monkeypatch):
             app._input.set_draft("keep typing")
             release.set()
             await wait_until(lambda: "extra detail" in transcript(app), pilot)
+            assert "Mermaid ↗" in transcript(app)
+            page, = (snow_config / "diagrams").glob("*.html")
+            assert "A --&gt; B" in page.read_text()
             assert app._input.text == "keep typing"
             session, tools, kwargs = sessions[1]
             assert session.entry == main and kwargs["system_prompt"] == default_buddy().prompt
