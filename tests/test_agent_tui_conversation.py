@@ -1600,6 +1600,71 @@ def test_live_page_running_tool_converges_and_ctrl_o_toggles_diff_and_bash(tmp_p
     asyncio.run(scenario())
 
 
+def test_live_page_group_keeps_running_between_tool_batches(tmp_path: Path) -> None:
+    """A batch has returned and the model thinks or stays silent: with no call in
+    flight the group header keeps its spinner and clock until the answer, and
+    settles with the turn."""
+    first, second = make_entries(tmp_path)
+    thinking, answer = asyncio.Event(), asyncio.Event()
+
+    class GatedSession(FakeTuiSession):
+        async def run_turn(self, text: str, api_key: str):
+            yield ToolCallStarted(name="Read", call_id="r1", arguments={"file_path": "a.py"})
+            yield ToolCallFinished(
+                name="Read",
+                call_id="r1",
+                ok=True,
+                result={"ok": True, "data": {"path": "a.py", "bytes": 10}},
+            )
+            await thinking.wait()
+            yield ThinkingDelta("planning the edit\n")
+            await answer.wait()
+            yield TurnFinished("Done.", ())
+
+    session = GatedSession(first, [])
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    def header() -> list[str]:
+        # Read the widget's last update without re-rendering the group from the clock.
+        line = next(
+            part for part in str(app._turn_tail.content).splitlines() if part.startswith("▾ ")
+        )
+        return line.split()
+
+    async def scenario() -> None:
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            app._writer.visual_thinking = True
+            app.query_one("#input", TextArea).text = "edit a.py"
+            await pilot.press("enter")
+            page = app.query_one("#turn-tail")
+            await wait_until(lambda: "✓ Read a.py" in str(page.content), pilot)
+
+            # Nothing is in flight and nothing arrives: the header still runs.
+            frame = header()[1]
+            assert frame in SPINNER_FRAMES and header()[2] == "Running"
+            assert page._timer is not None
+            await wait_until(lambda: header()[1] != frame, pilot)
+            await wait_until(lambda: header()[-1].endswith("ms"), pilot)
+
+            # The model thinks: the preview follows the open segment as before.
+            thinking.set()
+            await wait_until(lambda: header()[-3:] == ["planning", "the", "edit"], pilot)
+            assert header()[1] in SPINNER_FRAMES and header()[2] == "Running"
+
+            answer.set()
+            await wait_until(lambda: not app.turn_running, pilot)
+            await pilot.pause()
+            assert page._timer is None
+            lines = page_blocks(app)[1].splitlines()
+            head = next(line for line in lines if line.startswith("▾ "))
+            assert head.startswith("▾ ● Finished · 1 step")
+            assert head.endswith("planning the edit  (ctrl+o)")
+            assert lines[-1] == "  │ ✓ Read a.py · 10 B"
+
+    asyncio.run(scenario())
+
+
 def test_live_page_cancelled_tool_converges_without_duplicate(tmp_path: Path) -> None:
     """Interrupting a running tool replaces its in-progress row in place with cancelled."""
     first, second = make_entries(tmp_path)
