@@ -550,6 +550,66 @@ models:
     _assert_pid_gone(int((ws / "run.pid").read_text().strip()))
 
 
+@pytest.mark.parametrize("rewrite", [False, True])
+def test_background_exit_does_not_repeat_files_reported_by_an_earlier_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rewrite: bool
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    for i in range(28):
+        (ws / f"{i}.md").write_text("before")
+    # Keep the command alive until the foreground changes have been reported.
+    command = "while [ ! -f ../release ]; do sleep 0.02; done"
+    if rewrite:
+        command += "; printf before > 0.md; printf late > new.md"
+    session, _, tools = _build_session(ws, monkeypatch, [
+        _tool_step(AdapterToolCall("bg", "Bash", {"command": command, "background": True})),
+        _tool_step(AdapterToolCall("fg", "Bash", {
+            "command": 'for file in *.md; do printf after > "$file"; done',
+        })),
+        _tool_step(AdapterToolCall("write", "Write", {"file_path": "new.md", "content": "new"})),
+        _reply_step("edited"),
+        _reply_step("check finished"),
+        _tool_step(AdapterToolCall("check", "Bash", {"command": "ls"})),
+        _reply_step("checked"),
+    ])
+
+    async def run() -> None:
+        completed = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        def on_event(kind: str, payload: Any) -> None:
+            if kind == "completed":
+                loop.call_soon_threadsafe(completed.set)
+
+        tools.background.subscribe(on_event)
+        first = await _collect_turn(session, "edit while checking")
+        assert set(first[-1].files) == {
+            *(FileChange(f"{i}.md", "modified") for i in range(28)),
+            FileChange("new.md", "created"),
+        }
+        (tmp_path / "release").touch()
+        await asyncio.wait_for(completed.wait(), timeout=5)
+        notification = tools.background.pop_next_delivery()
+        assert notification.exit_code == 0
+        second = [
+            event async for event in session.run_turn(
+                format_background_notification(notification), "k",
+                initial_notifications=(notification,),
+            )
+        ]
+        assert isinstance(second[-1], TurnFinished)
+        assert set(second[-1].files) == (
+            {FileChange("0.md", "modified"), FileChange("new.md", "modified")}
+            if rewrite else set()
+        )
+        assert (await _collect_turn(session, "check again"))[-1].files == ()
+
+    try:
+        asyncio.run(run())
+    finally:
+        tools.close()
+
+
 def test_backgrounded_command_with_clipped_result_still_reports_late_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
