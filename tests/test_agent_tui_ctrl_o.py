@@ -917,7 +917,10 @@ def test_ctrl_o_reveals_a_final_only_turn_the_same_way_after_resume(
             NeutralMessage("assistant", (TextPart("B23 is waiting for pickup, waybill JD615."),)),
         ],
         # what the live chat printed under ctrl+t
-        transcript="\n❯ read second.txt\n\nB23 is waiting for pickup, waybill JD615.\n",
+        transcript=(
+            "\n❯ read second.txt\n\nB23 is waiting for pickup, waybill JD615.\n"
+            "\n\x1b[90mTotal time: 12s\x1b[0m\n"
+        ),
     )
     cfg = ModelsConfig(
         entries=(first, second), default_id=first.id, config_path=tmp_path / "models.yaml"
@@ -956,6 +959,7 @@ def test_ctrl_o_reveals_a_final_only_turn_the_same_way_after_resume(
             replayed = "\n".join(transcript_lines(app))
             assert "❯ read second.txt" in replayed
             assert "B23 is waiting for pickup, waybill JD615." in replayed
+            assert replayed.count("Total time: 12s") == 1
             assert "Read second.txt" not in replayed and "look up second.txt" not in replayed
 
             await pilot.press("ctrl+o")
@@ -964,6 +968,7 @@ def test_ctrl_o_reveals_a_final_only_turn_the_same_way_after_resume(
                 _full_buffer_plain(app),
                 "❯ read second.txt", "look up second.txt", "✓ Read second.txt · 1 line",
                 "B23 待取件 JD615", "B23 is waiting for pickup, waybill JD615.",
+                "Total time: 12s",
             )
             await pilot.press("ctrl+o")
             await pilot.pause()
@@ -971,6 +976,7 @@ def test_ctrl_o_reveals_a_final_only_turn_the_same_way_after_resume(
             _assert_once_in_order(
                 collapsed, "❯ read second.txt", "Finished · 1 step", "✓ Read second.txt · 1 line",
                 "B23 is waiting for pickup, waybill JD615.",
+                "Total time: 12s",
             )
             assert "B23 待取件 JD615" not in collapsed
 

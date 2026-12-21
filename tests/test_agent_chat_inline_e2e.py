@@ -170,6 +170,7 @@ _TURN_ORDER_MARKERS = (
     "│ print('inline e2e code')",
     "╰─",
     "  │ A  answer.md",
+    "Total time: ",
 )
 
 
@@ -427,7 +428,7 @@ def test_inline_streamed_turn_order_tool_call_and_files_note(tmp_path: Path) -> 
 
     After the banner the stream must show, in order: the user block, the
     one-line thinking summary, the tool row, the answer with its fenced code block and
-    the created-files note; an idle region frame without an activity row
+    the created-files note and total time; an idle region frame without an activity row
     renders after the last answer line. The Write tool call really creates
     the file, and the double Ctrl+C path exits cleanly with the same byte
     tail as /exit.
@@ -442,7 +443,7 @@ def test_inline_streamed_turn_order_tool_call_and_files_note(tmp_path: Path) -> 
         banner_position = _plain(cli).find("snow-agent ")
         _submit(cli, _TURN_MESSAGE)
         _wait_chat_requests(endpoints, 2)
-        plain = _wait_plain(cli, "  │ A  answer.md")
+        plain = _wait_plain(cli, "Total time: ")
         previous = banner_position
         positions = []
         for marker in _TURN_ORDER_MARKERS:
@@ -1151,9 +1152,12 @@ def test_tmux_scrollback_shares_terminal_history(tmp_path: Path) -> None:
         # Each 6-row banner places "snow-agent " on row 1 (top tip is row 0).
         banners = [i - 1 for i, row in enumerate(rows) if "snow-agent " in row]
         assert len(banners) == 2
-        # the banner follows the last old reply directly: no blank rows in between
+        # Every reply ends with one timing note. The next banner immediately follows.
         reply_rows = [i for i, row in enumerate(rows) if "(done)" in row]
-        assert reply_rows[-1] + 1 == banners[1], rows[reply_rows[-1] : banners[1] + 2]
+        totals = [i for i, row in enumerate(rows) if row.startswith("Total time: ")]
+        assert len(totals) == _TURN_COUNT
+        assert totals == [i + 2 for i in reply_rows]
+        assert totals[-1] + 1 == banners[1], rows[reply_rows[-1] : banners[1] + 2]
 
         # /exit returns to the shell; the prompt follows the last transcript line
         _tmux_submit("/exit")
@@ -2942,8 +2946,9 @@ def _assert_wide_answer_kept(rows: list[_VtRow], page: int, *, where: str) -> li
             f"a row of the page may fill {page}:\n{_rows_around([r.cells for r in rows], index)}"
         )
     cap = texts.index("╭─")
-    block = rows[cap + 1 : -1]
-    assert texts[0] == "" and texts[cap - 1] == "" and texts[-1] == "╰─", texts
+    assert texts[-1].startswith("Total time: ") and texts[-2] == "", texts
+    block = rows[cap + 1 : -3]
+    assert texts[0] == "" and texts[cap - 1] == "" and texts[-3] == "╰─", texts
     paragraph = [row.cells for row in rows[1 : cap - 1]]
     assert all(texts[1 : cap - 1]), texts
     # The body sits behind the two-cell ``│ `` rail; the orphan of a row the

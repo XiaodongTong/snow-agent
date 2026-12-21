@@ -47,6 +47,13 @@ from snow_agent.entrypoints.agent_tui.status import SPINNER_FRAMES
 _PAGE_ROWS = 24 - 5
 
 
+@pytest.fixture
+def turn_time(monkeypatch: pytest.MonkeyPatch) -> str:
+    """Keep exact transcript rows deterministic across layout and redraw."""
+    monkeypatch.setattr("snow_agent.entrypoints.agent_tui.session.monotonic", lambda: 10.0)
+    return "Total time: <1s"
+
+
 async def _submit(app: Any, pilot: Any, draft: str) -> None:
     """Set the draft, press enter, and wait for the turn to settle."""
     app.query_one("#input", TextArea).text = draft
@@ -141,7 +148,7 @@ def test_thinking_is_one_line_in_the_transcript_where_it_happened(tmp_path: Path
 
 
 def test_ctrl_o_opens_the_thinking_rows_on_the_page_and_the_ones_to_come(
-    tmp_path: Path,
+    tmp_path: Path, turn_time: str,
 ) -> None:
     """ctrl+o opens every thinking row on the page; later rows arrive opened.
 
@@ -177,7 +184,8 @@ def test_ctrl_o_opens_the_thinking_rows_on_the_page_and_the_ones_to_come(
     app = make_app(tmp_path, {first.id: session}, first, second)
 
     async def scenario() -> None:
-        async with app.run_test(size=(80, 24)) as pilot:
+        # Three folded turns fit, including their timing notes.
+        async with app.run_test(size=(80, 30)) as pilot:
             await pilot.pause()
             app._writer.visual_thinking = True
             await _submit(app, pilot, "think")
@@ -188,8 +196,9 @@ def test_ctrl_o_opens_the_thinking_rows_on_the_page_and_the_ones_to_come(
                 "\n❯ think",
                 "\n▸ thinking  beta line",
                 "\nDone.",
+                f"\n{turn_time}",
             ]
-            assert page.size.height == 6
+            assert page.size.height == 8
             banner = transcript_lines(app)
 
             await pilot.press("ctrl+o")
@@ -198,8 +207,9 @@ def test_ctrl_o_opens_the_thinking_rows_on_the_page_and_the_ones_to_come(
                 "\n❯ think",
                 "\n▾ thinking\n  │ alpha line\n  │ beta line",
                 "\nDone.",
+                f"\n{turn_time}",
             ]
-            assert page.size.height == 8
+            assert page.size.height == 10
             assert transcript_lines(app) == banner  # the switch printed nothing
 
             # the next turn pushes the page over its budget: the opened row
@@ -208,12 +218,12 @@ def test_ctrl_o_opens_the_thinking_rows_on_the_page_and_the_ones_to_come(
             await _submit(app, pilot, "long trace")
             await pilot.pause()
             trace = [f"  │ reason {number}" for number in range(30)]
-            left = ["❯ think", "▾ thinking", "  │ alpha line", "  │ beta line", "Done."]
+            left = ["❯ think", "▾ thinking", "  │ alpha line", "  │ beta line", "Done.", turn_time]
             assert transcript_lines(app)[-len(left + ["❯ long trace", "▾ thinking"] + trace) :] == (
                 left + ["❯ long trace", "▾ thinking"] + trace
             )
-            assert page_blocks(app) == ["\nAfter."]
-            assert app.query_one("#turn-tail").size.height <= _PAGE_ROWS
+            assert page_blocks(app) == ["\nAfter.", f"\n{turn_time}"]
+            assert app.query_one("#turn-tail").size.height <= app._page_budget()
             # the opened row left with its separator blank and SGR styling intact
             from _agent_tui_harness import _SGR_RE
 
@@ -232,27 +242,32 @@ def test_ctrl_o_opens_the_thinking_rows_on_the_page_and_the_ones_to_come(
                 "\n❯ think",
                 "\n▸ thinking  beta line",
                 "\nDone.",
+                f"\n{turn_time}",
                 "\n❯ long trace",
                 "\n▸ thinking  reason 29",
                 "\nAfter.",
+                f"\n{turn_time}",
                 "\n❯ last",
                 "\n▸ thinking  gamma line",
                 "\nLast.",
+                f"\n{turn_time}",
             ]
-            assert app.query_one("#turn-tail").size.height == 18
+            assert app.query_one("#turn-tail").size.height == 24
 
             app._turn_tail.flush()  # what exit prints
-            assert transcript_lines(app)[-4:] == [
+            assert transcript_lines(app)[-6:] == [
                 "After.",
+                turn_time,
                 "❯ last",
                 "▸ thinking  gamma line",
                 "Last.",
+                turn_time,
             ]
 
     asyncio.run(scenario())
 
 
-def test_ctrl_o_reopens_the_tool_rows_already_on_the_page(tmp_path: Path) -> None:
+def test_ctrl_o_reopens_the_tool_rows_already_on_the_page(tmp_path: Path, turn_time: str) -> None:
     """ctrl+o is one switch for the page: a tool group shown before the press opens too.
 
     Nothing reaches the scrollback when the switch flips. A group leaves in
@@ -287,8 +302,9 @@ def test_ctrl_o_reopens_the_tool_rows_already_on_the_page(tmp_path: Path) -> Non
         "\n❯ find the notes",
         "\n▾ ● Finished · 1 step  (ctrl+o)\n  │ ✓ Glob *.md · 1 file",
         "\nDone.",
+        f"\n{turn_time}",
     ]
-    opened = ["\n❯ find the notes", "\n" + "\n".join(tool_opened), "\nDone."]
+    opened = ["\n❯ find the notes", "\n" + "\n".join(tool_opened), "\nDone.", f"\n{turn_time}"]
 
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
@@ -312,14 +328,14 @@ def test_ctrl_o_reopens_the_tool_rows_already_on_the_page(tmp_path: Path) -> Non
             await pilot.press("ctrl+o")
             await pilot.pause()
             app._turn_tail.flush()
-            assert transcript_lines(app)[-len(tool_opened) - 2 :] == (
-                ["❯ find the notes", *tool_opened, "Done."]
+            assert transcript_lines(app)[-len(tool_opened) - 3 :] == (
+                ["❯ find the notes", *tool_opened, "Done.", turn_time]
             )
 
     asyncio.run(scenario())
 
 
-def test_page_gives_up_its_oldest_rows_when_the_draft_grows(tmp_path: Path) -> None:
+def test_page_gives_up_its_oldest_rows_when_the_draft_grows(tmp_path: Path, turn_time: str) -> None:
     """A taller draft costs the page its oldest rows, never the status rows.
 
     The page may fill every row the terminal leaves to it, less what whole
@@ -351,7 +367,8 @@ def test_page_gives_up_its_oldest_rows_when_the_draft_grows(tmp_path: Path) -> N
             assert tail.size.height == _PAGE_ROWS - 3
             gone = sum(line in paragraphs for line in before)
             assert transcript_lines(app)[len(before) :] == paragraphs[gone : gone + 1]
-            assert page_blocks(app) == [f"\n{line}" for line in paragraphs[gone + 1 :]]
+            remaining = [*paragraphs[gone + 1 :], turn_time]
+            assert page_blocks(app) == [f"\n{line}" for line in remaining]
 
     asyncio.run(scenario())
 
@@ -589,7 +606,9 @@ def test_page_on_screen_is_the_page_held_within_one_pass(tmp_path: Path) -> None
     asyncio.run(scenario())
 
 
-def test_turn_taller_than_the_page_is_trimmed_as_its_blocks_arrive(tmp_path: Path) -> None:
+def test_turn_taller_than_the_page_is_trimmed_as_its_blocks_arrive(
+    tmp_path: Path, turn_time: str,
+) -> None:
     """A turn taller than the terminal keeps only its newest lines on the page.
 
     A real terminal keeps the turn on the page (``visual_thinking``) until it
@@ -638,10 +657,12 @@ def test_turn_taller_than_the_page_is_trimmed_as_its_blocks_arrive(tmp_path: Pat
             await _submit(app, pilot, "thanks")
             await pilot.pause()
             lines = transcript_lines(app)
-            assert [line for line in lines if line in paragraphs] == paragraphs[: gone + 2]
-            assert page_blocks(app) == [f"\n{line}" for line in paragraphs[gone + 2 :]] + [
+            assert [line for line in lines if line in paragraphs] == paragraphs[: gone + 3]
+            assert page_blocks(app) == [f"\n{line}" for line in paragraphs[gone + 3 :]] + [
+                f"\n{turn_time}",
                 "\n❯ thanks",
                 "\nSecond answer.",
+                f"\n{turn_time}",
             ]
             assert app.query_one("#turn-tail").size.height == _PAGE_ROWS - 1
 

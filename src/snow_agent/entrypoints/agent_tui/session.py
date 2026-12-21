@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Protocol
 
 from ...core.agent_background import BackgroundCommandInfo
-from ...core.agent_events import TurnEvent
+from ...core.agent_events import TurnCancelled, TurnEvent, TurnFailed, TurnFinished
 from ...core.agent_goal import (
     GoalBudget,
     GoalCheckFinished,
@@ -58,6 +59,7 @@ class TurnPresentation(Protocol):
     """The transcript operations needed to present one active turn."""
 
     def begin_turn(self, text: str) -> None: ...
+    def show_total_time(self, elapsed: float) -> None: ...
     def settle_steers(self) -> None: ...
     async def show_event(self, event: TurnEvent) -> None: ...
     def finish_turn(self) -> None: ...
@@ -117,6 +119,7 @@ class ChatSession:
         self._exit_chat = exit_chat
         self.on_interaction = on_interaction
         self._exit_pending = False
+        self._turn_started_at: float | None = None
         self._usage_override: ContextUsageSnapshot | None = None
         self._thinking_override: ThinkingChoice | None = None
         self._unsubscribe = self.runtime.subscribe(self._on_runtime_event)
@@ -467,6 +470,7 @@ class ChatSession:
 
     def _on_runtime_event(self, event: RuntimeEvent) -> Any:
         if isinstance(event, TurnStarted):
+            self._turn_started_at = monotonic()
             self._begin_transcript()
             if event.source == "background" and event.background_delivery is not None:
                 show_bg = getattr(self._presentation, "show_background_completed", None)
@@ -477,7 +481,7 @@ class ChatSession:
         elif isinstance(event, SteersSettled):
             self._presentation.settle_steers()
         elif isinstance(event, TurnEventObserved):
-            return self._presentation.show_event(event.event)
+            return self._present_turn_event(event.event)
         elif isinstance(event, TurnCommitted):
             self._attach_transcript_save(event)
         elif isinstance(event, TurnPersistenceFailed):
@@ -512,6 +516,17 @@ class ChatSession:
                 self._exit_chat()
         return None
 
+    async def _present_turn_event(self, event: TurnEvent) -> None:
+        await self._presentation.show_event(event)
+        if isinstance(event, (TurnFinished, TurnFailed, TurnCancelled)):
+            # TurnCommitted saves the transcript before TurnEnded arrives.
+            self._show_total_time()
+
+    def _show_total_time(self) -> None:
+        started, self._turn_started_at = self._turn_started_at, None
+        if started is not None:
+            self._presentation.show_total_time(monotonic() - started)
+
     def _begin_transcript(self, *, new_worker: bool = False) -> None:
         if self._transcript is not None:
             self._transcript.begin_capture(new_worker=new_worker)
@@ -538,6 +553,9 @@ class ChatSession:
             self._begin_transcript()
             self._goal_hook("goal_started", event.snapshot)
         elif isinstance(event, GoalRoundStarted):
+            # A Goal round includes background continuations, checks and review.
+            self._show_total_time()
+            self._turn_started_at = monotonic()
             self._begin_transcript(new_worker=True)
             self._goal_hook("goal_round_started", event.round_no, event.max_rounds, event.steering)
         elif isinstance(event, GoalWorkerEvent):
@@ -555,6 +573,7 @@ class ChatSession:
             self._goal_hook("goal_review_verdict", event.round_no, event.verdict)
         elif isinstance(event, GoalStateChanged):
             if event.snapshot.status in ("paused", "achieved", "failed"):
+                self._show_total_time()
                 self._goal_hook("goal_terminal", event.snapshot)
         return None
 

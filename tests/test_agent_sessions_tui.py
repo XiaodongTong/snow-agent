@@ -410,6 +410,7 @@ def test_slash_resume_matches_original_styled_transcript(
             original = app.transcript_text[len(banner):]
             plain = _SGR_RE.sub("", original)
             assert original.count("end of answer") == 2
+            assert plain.count("Total time: ") == 5
             assert plain.count("✓ Bash") == 1
             assert "Second reasoning line" in plain and "\x1b[" in original
             assert "with a second input line" in original
@@ -444,11 +445,14 @@ def test_resume_includes_completed_goal_checks(tmp_path: Path, workspace: Path) 
             await wait_until(lambda: not app.turn_running, pilot)
             original = app.transcript_text[len(banner):]
             assert "✓ check [1/1]" in _SGR_RE.sub("", original)
+            assert original.count("Total time: ") == 1
             sid = opened.controller.session_id
             app._input.text = f"/resume {sid}"
             await pilot.press("enter")
             await wait_until(lambda: f"resumed {sid}" in transcript(app), pilot)
             assert app._transcript_chunks[-1] == original
+            history = "".join(block.commit(120) for block in app._turn_tail.history_blocks)
+            assert history.count("Total time: ") == 1
 
     asyncio.run(scenario())
 

@@ -53,7 +53,7 @@ from ...core.model_messages import TextPart, ThinkingPart, ToolCallPart, ToolRes
 from .palette import TranscriptPalette as TranscriptPalette
 from .tool_render import TOOL_DETAIL_DISPLAY_BYTES as TOOL_DETAIL_DISPLAY_BYTES
 from .tool_render import TOOL_RESULT_DISPLAY_BYTES as TOOL_RESULT_DISPLAY_BYTES
-from .tool_render import render_background_cancelled
+from .tool_render import format_duration, render_background_cancelled
 from .transcript_blocks import _BlockEmitter
 from .transcript_goal import _GoalBlocks
 from .transcript_narration import _NarrationBlocks
@@ -63,6 +63,12 @@ from .transcript_tools import _ToolBlocks
 _TRANSCRIPT_SGR = re.compile(r"(\x1b\[[0-9;]*m)")
 _LINK_WRAPPER = re.compile(r"\x1b\]8;[^\x1b\x07\n]*(?:\x1b\\|\x07)")
 _TERMINAL_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+# A Goal's final round is followed by its separate overall status.
+_TIME_FOOTER = re.compile(
+    r"^Total time: (?:<1s|(?:\d+h )?(?:\d+m )?\d+s|\d+h \d+m)"
+    r"(?=\s*(?:\Z|(?:── )?goal (?:achieved|paused|failed) ·))",
+    re.MULTILINE,
+)
 
 
 def _safe_transcript(text: str) -> str:
@@ -108,6 +114,15 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
     async def show_event(self, event: TurnEvent) -> None:
         """Present one loop event; sync work behind the session's await."""
         self._show_event(event)
+
+    def show_total_time(self, elapsed: float) -> None:
+        """Keep the completed turn's elapsed time visible in every view."""
+        seconds = int(elapsed)
+        if seconds < 60:
+            duration = f"{seconds}s" if seconds else "<1s"
+        else:
+            duration = format_duration(seconds * 1000)
+        self.post_line(f"Total time: {duration}", "note")
 
     def settle_steers(self) -> None:
         """Show injected steers as regular user messages on the live page."""
@@ -275,6 +290,11 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
             self._show_event(TurnFailed("incomplete_turn", "No final answer recorded.", (), files))
         else:
             self._show_event(TurnFinished(reply, files))
+        # Detail redraw rebuilds messages, but timing belongs only to the transcript.
+        if turn.transcript and "Total time: " in turn.transcript:
+            footer = _TIME_FOOTER.search(_TRANSCRIPT_SGR.sub("", turn.transcript))
+            if footer:
+                self.post_line(footer.group(), "note")
         self.finish_turn()
 
     def _replay_tool(self, call: ToolCallPart, result: dict[str, Any] | None) -> None:
