@@ -13,6 +13,9 @@ _EXIT = re.compile(
     r"(?:\bexit(?:[ _-]?(?:code|status))?|退出(?:码|状态)?(?:为)?)\s*[:=：]?\s*(-?\d+)",
     re.I,
 )
+_NO_SUCCESS = re.compile(
+    r"\b(?:not evidenced by (?:a )?|no |not )successful\b", re.I
+)
 _PASSED = re.compile(
     r"\b(?:tests?|checks?|build|lint|validation|verification)\b.{0,24}"
     r"\b(?:passed|succeeded|green|successful)\b"
@@ -30,7 +33,10 @@ _PENDING = re.compile(
     r"|尚[待未]|未(?:验证|运行|测试|验收|检查)|待(?:验证|运行|测试|验收|检查)",
     re.I,
 )
-_TIMEOUT = re.compile(r"\b(?:timed out|deadline exceeded)\b|(?:命令|测试|检查|构建)超时", re.I)
+_TIMEOUT = re.compile(
+    r"\btimed out\b(?:\s*[:=：]\s*(no|false)\b)?|\bdeadline exceeded\b|(?:命令|测试|检查|构建)超时",
+    re.I,
+)
 _SIGNAL = re.compile(r"\bsignal\s+(\d+)\b|信号\s*(\d+)", re.I)
 _CHECK = re.compile(r"\b(?:tests?|pytest|checks?|build|lint|ruff|verify|validate|unittest)\b", re.I)
 
@@ -75,6 +81,7 @@ class Assessment:
 
     def restore(self, field: str, value: str) -> None:
         self.fields[field] = value
+        self.disputed.pop(field, None)
         self.corrected = True
 
 
@@ -93,29 +100,39 @@ def _states(line: str, record: Callable[[int], Record | None]):
             yield from item.evidence.bash
 
 
-def _check_execution(line: str, record: Callable[[int], Record | None]):
+def _check_execution(line: str, record: Callable[[int], Record | None]) -> bool:
+    """Return False for missing citations, reject contradictory evidence outright."""
+    supported = True
     # A citation is evidence for its own clause. This keeps a later success
     # elsewhere in the field from overriding an older failure's exit code.
     for clause in re.split(r"[;；。]", line):
         text = claim(clause)
         exits = [int(value) for value in _EXIT.findall(text)]
         signals = [int(a or b) for a, b in _SIGNAL.findall(text)]
-        passed, failed, timeout = _PASSED.search(text), _FAILED.search(text), _TIMEOUT.search(text)
+        passed = _PASSED.search(_NO_SUCCESS.sub("", text))
+        failed = _FAILED.search(text)
+        # Record.wire includes "timed out: no" even for normal exits.
+        timeouts = {match[1] is None for match in _TIMEOUT.finditer(text)}
         if _PENDING.search(text):
-            passed, failed, timeout = None, None, None
-        if not (exits or signals or passed or failed or timeout):
+            passed, failed = None, None
+            timeouts.clear()
+        if not (exits or signals or passed or failed or timeouts):
             continue
         states = list(_states(clause, record))
-        if not states or any(
+        if not states:
+            supported = False
+            continue
+        if any(
             (exits and any(code != status.exit_code for code in exits))
             or (signals and any(signal != -status.exit_code for signal in signals))
             or (passed and (status.exit_code != 0 or status.timed_out))
             or (failed and status.exit_code == 0 and not status.timed_out)
-            or (timeout and not status.timed_out)
+            or (timeouts and timeouts != {status.timed_out})
             or ((passed or failed) and not _CHECK.search(status.invocation[0]))
             for status in states
         ):
             raise DriftError("Original execution status does not support the summary.")
+    return supported
 
 
 def assess(
@@ -149,13 +166,27 @@ def assess(
             same_claim = any(claim(line) == claim(previous) for previous in old_lines)
             if refs and max(refs) < first and not same_claim:
                 raise DriftError("An old citation was used for a new claim.")
-            _check_execution(line, record)
-            if field == "completed_and_evidence" and not any(
+            missing_execution = not _check_execution(line, record)
+            missing_completion = field == "completed_and_evidence" and not any(
                 item.role == "tool" or item.user_instruction
                 for i in refs
                 if (item := record(i)) is not None
-            ):
-                raise DriftError("Reported completion has no original tool or user evidence.")
+            )
+            if missing_execution or missing_completion:
+                # Only review sources proposed for this field or the actual
+                # results of cited calls. Never infer success from narration.
+                candidates = {
+                    item.index
+                    for item in observed
+                    if (item.index in fresh or item.evidence.call_index in refs)
+                    and (item.role == "tool" or item.user_instruction)
+                    and (not missing_execution or item.evidence.bash)
+                }
+                if review or not candidates:
+                    if missing_execution:
+                        raise DriftError("Execution claim lacks a cited Bash result.")
+                    raise DriftError("Reported completion has no original tool or user evidence.")
+                result.disputed.setdefault(field, set()).update(cited | candidates)
 
         if field == "objective_and_constraints" and not authority:
             if old or first or cited or not authorities:
@@ -205,8 +236,9 @@ def assess(
         # Replacing or removing an existing item remains a semantic judgment
         # even when its new evidence is well formed.
         if not review:
-            result.disputed[field] = fresh | set().union(
-                *(sources(line) for line in removed | added)
+            result.disputed.setdefault(field, set()).update(
+                fresh,
+                *(sources(line) for line in removed | added),
             )
             if field == "objective_and_constraints":
                 result.disputed[field].update(authorities)

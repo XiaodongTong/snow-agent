@@ -22,6 +22,7 @@ from .agent_usage import SessionUsageTracker, estimate_text_tokens
 from .model_messages import NeutralMessage, ToolResultPart
 
 MIN_SAVING = 64
+RETRY_GROWTH_PERCENT = 5
 
 
 def _boundary(
@@ -76,6 +77,7 @@ class Compactor:
         self.tracker = tracker
         self.replacements = replacements or {}
         self._attempted: set[tuple[int, int]] = set()
+        self._retry_at = 0
         self._tool_sizes: dict[ToolResultPart, int] = {}
         self._lead: tuple[NeutralMessage, ...] = ()
         self._insertions: dict[int, tuple[NeutralMessage, ...]] = {}
@@ -158,12 +160,13 @@ class Compactor:
         if cancel.is_set():
             yield CompactionProgress("cancelled", before, before)
             return
+        reduction = None
         if replacements and replacements != self.replacements:
             reduced = self.prepare(history, primer_count, tools, replacements=replacements)
             if before - reduced.budget.input_tokens >= MIN_SAVING:
                 self.request = reduced
                 self.replacements = replacements
-                yield CompactionProgress(
+                reduction = CompactionProgress(
                     "reduced",
                     before,
                     reduced.budget.input_tokens,
@@ -172,8 +175,16 @@ class Compactor:
                 )
         after = self.request.budget.input_tokens
         window = self.request.budget.context_window
+        automatic = not manual and overflow_size is None
+        pressure = max(after, self.tracker.context_tokens or 0)
+        # A tool batch can move the cut by a few messages without materially
+        # changing the failed summary. Still apply local savings on every step.
+        if automatic and pressure < self._retry_at:
+            return
+        if reduction:
+            yield reduction
         # Leave room for more steps before rewriting the request prefix again.
-        if not manual and overflow_size is None and window is not None:
+        if automatic and window is not None:
             if after < before and after <= window * LOCAL_TARGET_PERCENT // 100:
                 return
         if not manual and overflow_size is not None and overflow_size - after >= MIN_SAVING:
@@ -191,9 +202,10 @@ class Compactor:
             return
         attempt = (self.current.end if self.current else 0, end)
         if attempt in self._attempted:
-            yield CompactionProgress("skipped", before, before, "Already attempted this prefix.")
             return
         self._attempted.add(attempt)
+        if automatic and window:
+            self._retry_at = pressure + max(MIN_SAVING, window * RETRY_GROWTH_PERCENT // 100)
         yield CompactionProgress("started", before, before)
         candidate = None
         report = SummaryReport()
@@ -213,15 +225,18 @@ class Compactor:
             )
         except Exception:
             # Optional model failures, including limits, never become a pending task.
-            pass
+            report.rejected = "Summary request failed."
         if cancel.is_set():
             yield CompactionProgress("cancelled", before, before)
         elif candidate is None:
+            reason = report.rejected or "No summary was returned."
+            if automatic:
+                reason += " Continuing with existing context."
             yield CompactionProgress(
-                "failed",
+                "skipped" if automatic else "failed",
                 before,
                 before,
-                report.rejected or "Summary unavailable, invalid or over budget.",
+                reason,
             )
         else:
             # Duplicate references always point forward. Reuse the same
@@ -234,6 +249,7 @@ class Compactor:
                 if save is not None:
                     save(candidate)
                 self.current, self.request = candidate, smaller
+                self._retry_at = 0
                 self.replacements = {
                     index: message
                     for index, message in self.replacements.items()
