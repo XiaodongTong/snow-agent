@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from time import monotonic
 from typing import Any
 
@@ -10,7 +11,18 @@ from rich.text import Text
 from textual.widgets import Static
 
 from ...core.agent_buddies import BuddyConfig
-from ...core.agent_events import TurnCancelled, TurnFailed, TurnFinished
+from ...core.agent_events import (
+    ModelRecoveryWait,
+    TextDelta,
+    ThinkingDelta,
+    ToolCallFinished,
+    ToolCallStarted,
+    TransportRetry,
+    TurnCancelled,
+    TurnFailed,
+    TurnFinished,
+)
+from ...core.agent_recovery import Recovery
 from ...core.agent_runtime import (
     BackgroundCompleted,
     RuntimeEvent,
@@ -22,22 +34,114 @@ from ...core.agent_runtime import (
     TurnStarted,
 )
 from ...core.errors import SnowError
-from .activity_group import ActivityGroup
+from .activity_group import (
+    _SPINNER_FRAMES,
+    _SPINNER_TICK_SECONDS,
+    ActivityGroup,
+    _tool_category,
+)
 from .history_replay import BlockCollector
 from .markdown_render import page_width, wrap_styled_cells
 from .palette import SNOW_COLORS, default_transcript_palette
+from .tool_render import format_duration
 from .transcript import TranscriptWriter
 from .turn_tail import _rows_text
+
+#: What a Buddy is doing, by tool category. The status line names the kind of
+#: step only, never the call.
+_TOOL_PHASES: dict[str, str] = {
+    "search": "searching",
+    "read": "reading",
+    "edit": "editing",
+    "bash": "running",
+    "subagent": "delegating",
+}
+
+
+class BuddyProgress:
+    """The one status line of a running Buddy: spinner, elapsed time and phase.
+
+    It holds the phase, the clock and the ids of the calls in flight. What the
+    Buddy reads, thinks or says never enters it.
+    """
+
+    def __init__(self, clock: Callable[[], float]) -> None:
+        self._clock = clock
+        self._started_at = clock()
+        self._phase = "thinking"
+        self._in_flight: set[str] = set()
+        self._recovery: Recovery | None = None
+        self._line = ""
+        self.tick()
+
+    def observe(self, event: RuntimeEvent) -> bool:
+        """Fold one event into the phase; True when the phase or the wait changed."""
+        before = self._phase, self._recovery
+        self._fold(event)
+        return (self._phase, self._recovery) != before
+
+    def _fold(self, event: RuntimeEvent) -> None:
+        if isinstance(event, TurnStarted):
+            # A background delivery opens a new turn after a finished one.
+            self._in_flight.clear()
+            self._phase, self._recovery = "thinking", None
+            return
+        if not isinstance(event, TurnEventObserved):
+            return
+        inner = event.event
+        if isinstance(inner, ToolCallStarted):
+            self._in_flight.add(inner.call_id)
+            self._phase = _TOOL_PHASES.get(_tool_category(inner.name), "working")
+        elif isinstance(inner, ToolCallFinished):
+            self._in_flight.discard(inner.call_id)
+            if not self._in_flight:
+                # The next model request is on its way.
+                self._phase = "thinking"
+        elif isinstance(inner, ModelRecoveryWait):
+            # No recovery means the request has just resumed.
+            self._recovery = inner.recovery
+            if inner.recovery is None:
+                self._phase = "thinking"
+        elif isinstance(inner, TextDelta):
+            self._phase = "answering"
+        elif isinstance(inner, (ThinkingDelta, TransportRetry)):
+            self._phase = "thinking"
+
+    def tick(self) -> bool:
+        """Advance the spinner and the clock; True when the line changed."""
+        elapsed = max(0.0, self._clock() - self._started_at)
+        frame = _SPINNER_FRAMES[int(elapsed / _SPINNER_TICK_SECONDS) % len(_SPINNER_FRAMES)]
+        line = f"{frame} {format_duration(int(elapsed * 1000), always=True)}"
+        if self._recovery is None:
+            line += f" · {self._phase}"
+        else:
+            reason, deadline = self._recovery.reason, self._recovery.deadline
+            # The deadline leads: on a narrow page the reason is what gets cut.
+            line += f" · retry at {deadline} · {reason}" if deadline else f" · {reason}"
+        if line == self._line:
+            return False
+        self._line = line
+        return True
+
+    def line(self, width: int) -> Text:
+        status = Text("│   ", style=SNOW_COLORS["accent"])
+        status.append(self._line, style=SNOW_COLORS["accent"])
+        status.truncate(page_width(width))
+        return status
 
 
 class SideBlock:
     """A TurnTail block containing the whole exchange, including nested tool groups."""
 
-    def __init__(self, blocks: list[Any], main: TranscriptWriter, *, color: str | None = None, title: str = "") -> None:
+    def __init__(
+        self, blocks: list[Any], main: TranscriptWriter, *,
+        color: str | None = None, title: str = "", progress: BuddyProgress | None = None,
+    ) -> None:
         self.blocks = blocks
         self.main = main
         self.color = color
         self.title = title
+        self.progress = progress
         self.expanded = main.tool_detail
         self.omitted = 0
         self.height = 0
@@ -96,6 +200,7 @@ class SideQuestions:
         self._height = 0
         self._dirty = False
         self._timer = None
+        self._clock = monotonic
         self.active: dict[asyncio.Task[RuntimeOutcome], tuple[SideBlock, TranscriptWriter]] = {}
 
     def follow(self, buddy: BuddyConfig, evidence: str) -> None:
@@ -111,8 +216,9 @@ class SideQuestions:
             host._input.set_draft("")
         palette = default_transcript_palette()
         collector = BlockCollector(palette, clock=monotonic)
+        progress = BuddyProgress(self._clock) if buddy is not None else None
         block = SideBlock(collector.blocks, host._writer, color=buddy.color if buddy else None,
-                          title=f"✦ {buddy.name}" if buddy else "")
+                          title=f"✦ {buddy.name}" if buddy else "", progress=progress)
         writer = TranscriptWriter(
             collector.emit, width=max(1, host._writer.width - 2), palette=palette
         )
@@ -140,6 +246,9 @@ class SideQuestions:
                             TurnFailed(error.code, error.message, error.next_steps, ())
                         )
                     return writer.show_event(TurnCancelled(()))
+                # While it runs, only where the Buddy is gets a line, never what it reads or says.
+                if progress is not None:
+                    self._dirty |= progress.observe(event)
                 return None
             if isinstance(event, TurnEventObserved):
                 return show(event)
@@ -174,8 +283,10 @@ class SideQuestions:
         self.refresh()
 
     def _tick(self) -> None:
-        # Batch bursts of deltas and advance running tool/think indicators.
+        # Batch bursts of deltas and advance running tool/think indicators and Buddy status lines.
         for block, _ in self.active.values():
+            if block.progress is not None and block.progress.tick():
+                self._dirty = True
             for part in block.blocks:
                 if isinstance(part, ActivityGroup) and not part.concealed and part.needs_clock():
                     self._dirty |= part.tick()
@@ -222,7 +333,10 @@ class SideQuestions:
                 continue
             lines = block.rich_lines(width)
             if len(lines) == 1:
-                lines.append(Text("│   Working…", style=SNOW_COLORS["accent"]))
+                if block.progress is None:
+                    lines.append(Text("│   Working…", style=SNOW_COLORS["accent"]))
+                else:
+                    lines.append(block.progress.line(width))
             if len(lines) > room:
                 lines = lines[:1] + (lines[1:][-(room - 1) :] if room > 1 else [])
             rows[:0] = lines
