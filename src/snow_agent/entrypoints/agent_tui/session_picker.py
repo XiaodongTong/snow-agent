@@ -14,6 +14,7 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Input, Static
 
+from .inline_card import InlineCardScreen
 from .presentation import fitted_row, heading, muted
 
 #: Recent sessions shown by the append-only ``/sessions`` command.
@@ -234,3 +235,35 @@ class SessionPickerScreen(ModalScreen[str | None]):
     def action_cancel(self) -> None:
         self._cancel_exit_window()
         self.dismiss(None)
+
+
+class BuddyForkScreen(InlineCardScreen):
+    """The transcript has scrolled into view. Only the fork decision accepts keys."""
+
+    BINDINGS = [
+        Binding("enter", "fork", "Create independent chat"),
+        Binding("escape", "cancel", "Back"),
+    ]
+
+    def __init__(self, name: str, cancel_exit_window: Callable[[], None]) -> None:
+        super().__init__(cancel_exit_window)
+        self._buddy_name = name
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="buddy-fork", classes="inline-card"):
+            yield Static(
+                f"✦ {self._buddy_name} · Read-only Buddy history",
+                classes="card-title", markup=False,
+            )
+            yield Static(
+                "Copy the main chat and Buddy history into a new chat? "
+                "New messages won’t appear in the original chat or Buddy history.",
+                id="buddy-fork-notice", classes="card-hint", markup=False,
+            )
+            yield Static("enter fork chat · esc back", classes="card-hint", markup=False)
+
+    def action_fork(self) -> None:
+        self.dismiss(True)
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)

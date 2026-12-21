@@ -169,7 +169,9 @@ class SideBlock:
                 block.set_expanded(self.expanded, inner)
             for line in block.rich_lines(inner):
                 for part in wrap_styled_cells(line, page_width(inner)):
-                    row = Text().append("┃ " if self.color else "│ ", style=self.color or SNOW_COLORS["accent"])
+                    row = Text().append(
+                        "┃ " if self.color else "│ ", style=self.color or SNOW_COLORS["accent"],
+                    )
                     row.append_text(part)
                     row.truncate(page_width(width))
                     rows.append(row)
@@ -240,6 +242,8 @@ class SideQuestions:
                     outcome = event.outcome
                     error = outcome.error
                     if outcome.ok:
+                        if not automatic:
+                            writer.begin_turn(f"/ask {buddy.name} {question}")
                         return writer.show_event(TurnFinished(outcome.reply, ()))
                     if error is not None and error.code != "turn_cancelled":
                         return writer.show_event(

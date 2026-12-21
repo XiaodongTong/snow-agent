@@ -20,6 +20,8 @@ from typing import Any
 import yaml
 
 from .agent_background import find_orphaned_background_commands, format_orphaned_background_notice
+from .agent_buddy_context import BuddyTurn
+from .agent_buddy_store import append_buddy_turn
 from .agent_events import TurnCancelled, TurnEvent
 from .agent_models import (
     _CONTROL_RE,
@@ -475,10 +477,16 @@ class SessionPersistenceController:
         self.model_fallback_from = model_fallback_from
         self._persisted_count = len(loaded.messages) if loaded is not None else 0
         self._closed = False
+        self._buddy_positions: list[tuple[int, int]] = []
         self.checkpoint = loaded.checkpoint if loaded is not None else None
         self.pending = loaded.pending if loaded is not None else None
         self._pending_from_disk = self.pending is not None
         self.preserve_pending_on_cancel = False
+
+    @property
+    def message_count(self) -> int:
+        """Committed main-chat boundary, excluding the running turn."""
+        return self._persisted_count
 
     # ---- per-turn persistence ------------------------------------------------------
 
@@ -506,7 +514,31 @@ class SessionPersistenceController:
             ) from err
         self.pending = pending
         self._pending_from_disk = False
-        self.persisted = pending is not None or self.turn_count > 0
+        self.persisted = (
+            pending is not None or self.turn_count > 0
+            or self.store.get_session_meta(self.session_id) is not None
+        )
+
+    def save_buddy_turn(
+        self, name: str, turn: BuddyTurn, *, question: str | None, reply: str,
+        model_id: str, thinking: ThinkingChoice | None, live_count: int,
+    ) -> None:
+        if self._closed:
+            raise SnowError("session_persist_failed", "The chat is closed.")
+        if self.lock is None:
+            self.lock = SessionLock(self.session_id, base_dir=self.store.base_dir).acquire(
+                mode=self.mode
+            )
+        event_id = append_buddy_turn(
+            self.store, self.session_id, self.cwd, self.entry.id, self.thinking,
+            name=name, turn=turn, question=question, reply=reply,
+            model_id=model_id, thinking=thinking,
+        )
+        # A completed side answer can appear while a main request is still
+        # streaming. Bind it inside that turn only if the turn later commits.
+        if live_count > self._persisted_count:
+            self._buddy_positions.append((live_count - self._persisted_count, event_id))
+        self.persisted = True
 
     def require_no_pending(self) -> None:
         if self.pending is not None:
@@ -524,6 +556,7 @@ class SessionPersistenceController:
         resume: bool = False, initial_notifications: tuple[Any, ...] = (),
         owner: str = "turn",
     ) -> AsyncIterator[TurnEvent]:
+        self._buddy_positions.clear()
         if not resume:
             self.require_no_pending()
         pending = self.pending if resume else None
@@ -610,6 +643,8 @@ class SessionPersistenceController:
         extra = {}
         if isinstance(checkpoint, Checkpoint) and checkpoint != self.checkpoint:
             extra = {"checkpoint": checkpoint, "history": history}
+        if self._buddy_positions:
+            extra["buddy_positions"] = tuple(self._buddy_positions)
         result = self.store.commit_turn(
             session_id=self.session_id,
             cwd=self.cwd,
@@ -622,7 +657,8 @@ class SessionPersistenceController:
             transcript=transcript,
             **extra,
         )
-        if extra:
+        self._buddy_positions.clear()
+        if "checkpoint" in extra:
             self.checkpoint = checkpoint
         self.persisted = True
         self.pending = None

@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from ...agent_buddy_context import BUDDY_PRIMER
 from ...agent_capability_tools import AgentTools
 from ...agent_evidence import EvidencePolicy
 from ...agent_models import ModelEntry, ThinkingChoice, default_thinking, read_api_key
@@ -73,10 +74,13 @@ def side_spec(
     allowed_tools: frozenset[str] | None = None,
     prompt: str | None = None,
     thinking: ThinkingChoice | None = None,
+    initial_history: tuple[NeutralMessage, ...] = (),
 ) -> RuntimeSpec:
     """Create fresh tools, inbox and history, retaining the parent's mode at submission."""
     mode = binding.mode
-    reference = main_reference(binding, config_path, streaming) if prompt is None else ""
+    reference = (
+        main_reference(binding, config_path, streaming) if prompt is None else "\n\n" + BUDDY_PRIMER
+    )
 
     def tools_for_question(root: Path, config: Path | None, interactive: bool) -> AgentTools:
         return AgentTools(
@@ -93,6 +97,7 @@ def side_spec(
             entry,
             tools,
             thinking=thinking,
+            initial_history=initial_history,
             primer=(primer or "") + reference,
             system_prompt=_SIDE_PROMPT if prompt is None else prompt,
             chat_rules=True,

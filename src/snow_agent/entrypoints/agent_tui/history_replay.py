@@ -13,7 +13,7 @@ from typing import Any
 from ...core.agent_session_store import ReplayTurn
 from .activity_group import ActivityGroup
 from .thinking_row import ThinkingRow
-from .transcript import TranscriptWriter
+from .transcript import TranscriptWriter, replay_groups
 from .turn_tail import _Text
 
 
@@ -147,8 +147,8 @@ def build_history_blocks(
     collector.attach(writer)
     if divider:
         writer.divider(divider)
-    for turn in turns:
-        writer._replay_history_turn(turn)
+    for turn, inline in replay_groups(turns):
+        writer._replay_history_turn(turn, inline)
     collector.settle_activity()
     return collector.blocks
 
