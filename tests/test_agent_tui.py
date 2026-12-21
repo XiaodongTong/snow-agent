@@ -163,6 +163,7 @@ def test_enter_sends_once_shift_enter_inserts_newline_and_ctrl_j_disabled(
             assert "Hello" in text
             assert "Changed 1 file" in text
             assert "  │ A  out.md" in text
+            assert text.index("out.md") < text.index("Total time:")
 
             # ctrl+j is removed: neither inserts a newline nor submits
             await type_text(pilot, "ab")
@@ -381,6 +382,7 @@ def test_escape_does_not_stop_running_turn_and_ctrl_c_stops(tmp_path: Path) -> N
             status = app.query_one("#status", Static)
             assert str(status.content) == "Turn stopped · ctrl+c again to quit"
             assert "turn cancelled." in transcript(app)
+            assert transcript_lines(app)[-1].startswith("Total time: ")
             assert "no files changed" not in transcript(app)
 
             # Another key cancels the exit window; the next turn keeps the same session
@@ -615,13 +617,17 @@ def test_ctrl_d_running_and_escape_idle_do_nothing(tmp_path: Path) -> None:
 
 
 
-def test_running_enter_queues_and_empty_enter_steers_the_latest(tmp_path: Path) -> None:
+def test_running_enter_queues_and_empty_enter_steers_the_latest(
+    tmp_path: Path, monkeypatch
+) -> None:
     """The first enter queues; another enter promotes the latest message.
 
     The steer is consumed once at the scripted safe boundary (one
     SteerInjected event, printed into the scrollback), the queue item never
     rides the running turn and starts as its own turn afterwards.
     """
+    clock = iter((0.0, 134.6, 135.0, 135.2))
+    monkeypatch.setattr("snow_agent.entrypoints.agent_tui.session.monotonic", clock.__next__)
     first, second = make_entries(tmp_path)
     release = asyncio.Event()
     session = FakeTuiSession(
@@ -667,6 +673,12 @@ def test_running_enter_queues_and_empty_enter_steers_the_latest(tmp_path: Path) 
             )
             assert not app.turn_running
             assert not app.pending_items
+            lines = transcript_lines(app)
+            assert [line for line in lines if line.startswith("Total time:")] == [
+                "Total time: 2m 14s", "Total time: <1s",
+            ]
+            assert lines.index("Total time: 2m 14s") < lines.index("❯ queued later")
+            assert lines[-1] == "Total time: <1s"
 
     asyncio.run(scenario())
 
@@ -755,6 +767,7 @@ def test_failed_turn_pauses_queue_until_explicit_continue(tmp_path: Path) -> Non
             text = transcript(app)
             assert "error[model_auth_failed]" in text
             assert "Check the key." in text
+            assert transcript_lines(app)[-1].startswith("Total time: ")
             # submitting a draft (or empty enter) resumes explicitly, in order
             box.text = ""
             await pilot.pause()

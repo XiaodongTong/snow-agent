@@ -135,6 +135,10 @@ def test_goal_reviewer_loop_reaches_achieved(tmp_path: Path,entries) -> None:
             assert "goal round 2/8" in text
             assert "✓ review [achieved] · goal met" in text
             assert "goal achieved · 2/8 rounds" in text
+            assert text.count("Total time: ") == 2
+            first_total = text.index("Total time: ")
+            assert text.index("review [continue]") < first_total < text.index("goal round 2/8")
+            assert text.index("review [achieved]") < text.rindex("Total time: ")
             # The constructed round prompt is never echoed as a user block.
             assert "❯ [Goal Round 1/8]" not in text
             assert worker.turn_texts[0].startswith("[Goal Round 1/8]")
