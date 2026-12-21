@@ -102,12 +102,51 @@ class TurnRecord:
 
 
 @dataclass(frozen=True)
+class BuddyReply:
+    """An archived reply, either attached to a chat or inherited by a fork."""
+
+    name: str
+    question: str | None
+    reply: str
+    buddy_id: str | None = None
+    event_id: int | None = None
+    model_id: str | None = None
+    inline_position: int = 0
+
+
+@dataclass(frozen=True)
 class ReplayTurn:
     """Display data for one completed turn, with neutral history as a fallback."""
 
     messages: tuple[NeutralMessage, ...]
     files: tuple[dict[str, str], ...]
     transcript: str | None
+    buddy: BuddyReply | None = None
+
+
+def _with_buddy_replies(turns, replies, fork) -> tuple[ReplayTurn, ...]:
+    """Insert side blocks only in the display stream, never the parent's model history."""
+    try:
+        inherited = {
+            int(n): BuddyReply(**item)
+            for n, item in (json.loads(fork[0]) if fork else {}).items()
+        }
+    except (AttributeError, ValueError, TypeError) as err:
+        raise _corrupt("Invalid fork presentation data.") from err
+    after: dict[int, list[ReplayTurn]] = {}
+    for row in replies:
+        block = BuddyReply(
+            row["name"], row["question"], row["reply"], row["buddy_id"], row["id"], row["model_id"],
+            row["inline_position"],
+        )
+        after.setdefault(row["after_turn"], []).append(ReplayTurn((), (), None, block))
+    result = after.pop(0, [])
+    for number, turn in enumerate(turns, 1):
+        if item := inherited.get(number):
+            turn = ReplayTurn(turn.messages, (), None, item)
+        result.append(turn)
+        result.extend(after.get(number, ()))
+    return tuple(result)
 
 
 @dataclass(frozen=True)
@@ -498,7 +537,9 @@ class SessionStore:
                     "DELETE FROM session_pending_requests WHERE session_id=?", (session_id,)
                 )
                 conn.execute(
-                    "DELETE FROM sessions WHERE session_id=? AND turn_count=0", (session_id,)
+                    "DELETE FROM sessions WHERE session_id=? AND turn_count=0 AND NOT EXISTS"
+                    " (SELECT 1 FROM buddy_threads WHERE session_id=sessions.session_id)",
+                    (session_id,),
                 )
             else:
                 now = now_iso()
@@ -591,6 +632,7 @@ class SessionStore:
         reply: str,
         files: Any,
         delta_messages: Any,
+        buddy_positions: tuple[tuple[int, int], ...] = (),
         checkpoint: Checkpoint | None = None,
         history: tuple[NeutralMessage, ...] = (),
         transcript: str | None = None,
@@ -704,6 +746,13 @@ class SessionStore:
                     " WHERE session_id = ?",
                     (turn_no, message_count + len(delta), session_id),
                 )
+                if buddy_positions:
+                    conn.executemany(
+                        "UPDATE buddy_turns SET inline_position=? WHERE id=? AND after_turn=?"
+                        " AND buddy_id IN (SELECT buddy_id FROM buddy_threads WHERE session_id=?)",
+                        ((position, event_id, turn_count, session_id)
+                         for position, event_id in buddy_positions if 0 < position < len(delta)),
+                    )
                 if checkpoint is not None:
                     if len(history) != message_count + len(delta):
                         raise _corrupt("Unexpected summary history length.", session_id)
@@ -886,7 +935,8 @@ class SessionStore:
             pins = _model_pins(conn, f"model_pins:{config_path.resolve()}", available)
             ranked = []
             for row in conn.execute(
-                "SELECT model_id FROM session_turns GROUP BY model_id"
+                "SELECT model_id FROM session_turns LEFT JOIN session_forks USING(session_id)"
+                " WHERE turn_no > COALESCE(inherited_turns, 0) GROUP BY model_id"
                 " ORDER BY COUNT(*) DESC, MAX(turn_id) DESC"
             ):
                 if row["model_id"] in available:
@@ -931,6 +981,7 @@ class SessionStore:
         if conn is None:
             raise self._missing(session_id)
         try:
+            conn.execute("BEGIN")
             row = conn.execute(
                 "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
             ).fetchone()
@@ -959,6 +1010,18 @@ class SessionStore:
                 ).fetchall()
                 if include_turns else ()
             )
+            replies, fork = (), None
+            if include_turns:
+                replies = conn.execute(
+                    "SELECT b.buddy_id, b.name, t.id, t.model_id, t.after_turn,"
+                    " t.inline_position, t.question, t.reply"
+                    " FROM buddy_threads b JOIN buddy_turns t USING(buddy_id)"
+                    " WHERE b.session_id=? ORDER BY t.id", (session_id,),
+                ).fetchall()
+                fork = conn.execute(
+                    "SELECT presentations_json FROM session_forks WHERE session_id=?",
+                    (session_id,),
+                ).fetchone()
         finally:
             conn.close()
         messages = tuple(
@@ -983,14 +1046,14 @@ class SessionStore:
             checkpoint=self._read_checkpoint(checkpoint_row, session_id, messages),
             pending=decode_pending(pending["payload_json"]) if pending is not None else None,
             messages=messages,
-            turns=tuple(
+            turns=_with_buddy_replies((
                 ReplayTurn(
                     messages=tuple(by_turn.get(item["turn_no"], ())),
                     files=_turn_files(item["files_json"]),
                     transcript=item["rendered"],
                 )
                 for item in turn_rows
-            ),
+            ), replies, fork),
         )
 
     def latest_session_for_cwd(self, cwd: str) -> SessionRecord | None:

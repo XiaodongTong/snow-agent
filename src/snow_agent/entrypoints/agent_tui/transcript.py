@@ -85,6 +85,19 @@ def _tool_result(part: ToolResultPart) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
+def replay_groups(turns: Iterable[ReplayTurn]):
+    """Pair replies completed mid-turn with the main messages being displayed."""
+    pending = []
+    for turn in turns:
+        if turn.buddy and turn.buddy.inline_position:
+            pending.append(turn)
+            continue
+        yield turn, pending
+        pending = []
+    for turn in pending:
+        yield turn, ()
+
+
 class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter):
     """Renders turn events into newline-terminated chunks via ``emit``.
 
@@ -231,16 +244,17 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
         *,
         total_turns: int,
         model_id: str,
+        divider: str | None = None,
     ) -> None:
         """Append the complete saved chat to the terminal's scrollback."""
-        self.divider(f"resumed {session_id} · {total_turns} turns · {model_id}")
+        self.divider(divider or f"resumed {session_id} · {total_turns} turns · {model_id}")
         chunks: list[str] = []
         renderer = TranscriptWriter(chunks.append, width=self.width, palette=self._palette)
-        for turn in turns:
-            if turn.transcript is None:
+        for turn, inline in replay_groups(turns):
+            if turn.transcript is None or inline:
                 if not renderer._emitted:
                     chunks.append("\n")
-                renderer._replay_history_turn(turn)
+                renderer._replay_history_turn(turn, inline)
             else:
                 chunk = turn.transcript
                 if chunk:
@@ -250,8 +264,20 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
             self._write(_safe_transcript("".join(chunks)))
             self._last_kind = "replay"
 
-    def _replay_history_turn(self, turn: ReplayTurn) -> None:
+    def _replay_history_turn(
+        self, turn: ReplayTurn, inline: Iterable[ReplayTurn] = (),
+    ) -> None:
         """Render older and CLI-created turns from their full neutral messages."""
+        if turn.buddy is not None:
+            # Forks also have neutral messages. Their private tools and automatic
+            # prompts must stay out of both the initial replay and detail redraws.
+            buddy = turn.buddy
+            if buddy.question is not None:
+                self.begin_turn(f"/ask {buddy.name} {buddy.question}")
+            self._block("text", [(f"✦ {buddy.name}", "user_prefix")], force_blank=True)
+            self._show_event(TurnFinished(buddy.reply, ()))
+            self.finish_turn()
+            return
         # Call IDs can recur in a later model request within the same turn.
         results: dict[str, deque[ToolResultPart]] = defaultdict(deque)
         for message in turn.messages:
@@ -260,7 +286,12 @@ class TranscriptWriter(_GoalBlocks, _ToolBlocks, _NarrationBlocks, _BlockEmitter
                     results[part.call_id].append(part)
         started = False
         reply = ""
+        positions = defaultdict(list)
+        for item in inline:
+            positions[item.buddy.inline_position].append(item)
         for index, message in enumerate(turn.messages):
+            for item in positions.get(index, ()):
+                self._replay_history_turn(item)
             if message.role == "user":
                 body = message.display_text()
                 if body.startswith(BG_ORPHANED_HEADER_PREFIX):

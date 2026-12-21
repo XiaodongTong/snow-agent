@@ -283,6 +283,12 @@ class AgentSession:
         """
         return tuple(self._history[self._primer_count :])
 
+    def extend_reference_history(self, messages: Sequence[NeutralMessage]) -> None:
+        """Append completed, already-paired reference messages to an idle companion."""
+        if self._running:
+            raise SnowError("turn_in_progress", "Reference history needs an idle session.")
+        self._history.extend(messages)
+
     def switch_model(
         self,
         entry: ModelEntry,

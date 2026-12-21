@@ -5,18 +5,22 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from .. import agent_buddy_store
 from ..agent_background import BackgroundCommandInfo
 from ..agent_buddies import BuddyConfig, buddy_thinking
+from ..agent_buddy_context import BuddyTurn, buddy_history, main_references
+from ..agent_evidence import EvidencePolicy
 from ..agent_goal import (
     STOP_USER_INTERRUPTED,
     GoalBudget,
     GoalCriteria,
 )
 from ..agent_inbox import Delivery, InboxItem, SessionInbox
-from ..agent_models import ModelEntry, ModelsConfig, ThinkingChoice
+from ..agent_models import ModelEntry, ModelsConfig, ThinkingChoice, read_api_key
 from ..agent_plan import (
     AUTO,
     PLAN,
@@ -27,6 +31,7 @@ from ..agent_recovery import PendingRequest
 from ..agent_usage import ContextUsageSnapshot
 from ..errors import SnowError
 from ..logutil import log_event
+from ..model_messages import NeutralMessage, TextPart, neutral_user_message
 from .buddy_gate import admitted_exchange
 from .context import (
     ActivityState,
@@ -54,7 +59,7 @@ from .loop.completion import evaluate_completion
 from .loop.driver import TurnLoop
 from .loop.single_turn import TurnInput
 from .session.assembly import AssembledSession, open_runtime_session
-from .session.side import main_reference, side_spec, side_thinking
+from .session.side import side_spec, side_thinking
 from .session.switching import SessionSwitcher
 from .state import (
     ModelSwitchResult,
@@ -67,6 +72,12 @@ from .state import (
 )
 
 
+@dataclass(frozen=True)
+class _BuddyChild:
+    runtime: AgentRuntime
+    session: Any
+
+
 class AgentRuntime:
     """Single lifecycle and scheduling owner for one built-in agent root session."""
 
@@ -74,7 +85,8 @@ class AgentRuntime:
         loaded = assembled if assembled is not None else open_runtime_session(spec)
         self.capabilities: RuntimeCapabilities = spec.capabilities
         self._events = EventHub(current_loop=lambda: self._state.activity.loop)
-        self._buddy_runtimes: dict[str, AgentRuntime] = {}
+        self._buddy_turns: dict[str, list[BuddyTurn]] = {}
+        self._buddy_runtimes: dict[str, _BuddyChild] = {}
         self._buddy_tasks: dict[str, asyncio.Task[RuntimeOutcome]] = {}
         self._buddy_admission_tasks: dict[str, asyncio.Task[Any]] = {}
         inbox = SessionInbox()
@@ -422,7 +434,8 @@ class AgentRuntime:
         activity = self._state.activity
         if (
             not self.capabilities.interactive or activity.closing or activity.closed
-            or not buddy.on_main_reply or not turn.reply.strip() or turn.session_id != self.session_id
+            or not buddy.on_main_reply or not turn.reply.strip()
+            or turn.session_id != self.session_id
         ):
             return
         key = buddy.name.casefold()
@@ -455,6 +468,54 @@ class AgentRuntime:
         if task is not None:
             task.cancel()
 
+    def _load_buddy_turns(self, key: str) -> list[BuddyTurn]:
+        if key not in self._buddy_turns:
+            persistence = self._state.binding.persistence
+            store = getattr(persistence, "store", None)
+            self._buddy_turns[key] = (
+                agent_buddy_store.read_buddy_turns(store, self.session_id, key)
+                if store is not None and persistence.persisted else []
+            )
+        return self._buddy_turns[key]
+
+    def list_buddy_sessions(self) -> list[dict]:
+        store = getattr(self._state.binding.persistence, "store", None)
+        return agent_buddy_store.list_buddy_sessions(store, self.cwd) if store else []
+
+    def preview_buddy(self, buddy_id: str) -> agent_buddy_store.BuddyPreview:
+        self.check_switch_allowed()
+        store = getattr(self._state.binding.persistence, "store", None)
+        if store is None:
+            raise SnowError("session_unavailable", "Buddy history is unavailable here.")
+        return agent_buddy_store.preview_buddy(store, self.cwd, buddy_id)
+
+    def fork_buddy(self, preview: agent_buddy_store.BuddyPreview) -> str:
+        self.check_switch_allowed()
+        store = getattr(self._state.binding.persistence, "store", None)
+        if store is None:
+            raise SnowError("session_unavailable", "Buddy history is unavailable here.")
+        return agent_buddy_store.fork_buddy(store, self.cwd, preview)
+
+    def _record_buddy_turn(
+        self, buddy: BuddyConfig, turn: BuddyTurn, *, automatic: bool, question: str,
+        model_id: str, thinking: ThinkingChoice | None, reply: str,
+    ) -> None:
+        self._buddy_turns[buddy.name.casefold()].append(turn)
+        save = getattr(self._state.binding.persistence, "save_buddy_turn", None)
+        if save is not None:
+            try:
+                session = self._state.binding.session
+                save(
+                    buddy.name, turn, question=None if automatic else question,
+                    reply=reply, model_id=model_id, thinking=thinking,
+                    live_count=len(getattr(session, "conversation_history", ())),
+                )
+            except (SnowError, OSError, sqlite3.Error):
+                self._events.emit_sync(RuntimeNote(
+                    self.session_id, "Could not save Buddy history. This reply is in memory only.",
+                    level="error",
+                ))
+
     def ask_buddy(
         self, buddy: BuddyConfig, question: str, observer: RuntimeObserver, *,
         automatic: bool = False,
@@ -483,44 +544,90 @@ class AgentRuntime:
             self._state.binding, model,
             buddy_thinking(model, buddy.thinking) if buddy.model else None,
         )
+        binding = self._state.binding
+        parent_id = binding.session_id
+        main = tuple(getattr(binding.session, "conversation_history", ()))
+        count = min(len(main), getattr(binding.persistence, "message_count", len(main)))
+        paths = (binding.entry.api_key_path, self.config_path)
+        policy = EvidencePolicy(read_api_key(binding.entry), tuple(p.name for p in paths if p))
+        turns = self._load_buddy_turns(key)
+        cursor = turns[-1].main_count if turns else 0
+
+        # A decision can finish after the next main turn has started. Only
+        # explicit questions should see that still-rollbackable work.
+        provisional = ()
+        if not automatic:
+            provisional = main_references(main, policy, count, provisional=True)
+            partial = self._state.view.partial_answer
+            if partial.strip():
+                provisional += (NeutralMessage("assistant", (
+                    TextPart("[Main chat · partial reply · reference only]\n"
+                             + policy.redact(partial)),
+                )),)
+
         child = self._buddy_runtimes.get(key)
         if child is not None and (
-            child.entry != model or child.mode != self.mode or child.thinking != thinking
+            child.runtime.entry != model or child.runtime.mode != self.mode
+            or child.runtime.thinking != thinking
+            or provisional
+            or (count != cursor and not hasattr(child.session, "extend_reference_history"))
         ):
-            child.close_sync()
+            child.runtime.close_sync()
             self._buddy_runtimes.pop(key, None)
             child = None
-        if child is None or child.closed:
+        if child is None or child.runtime.closed:
             spec = side_spec(
-                self._state.binding, self.config_path, self._state.session_factory, "",
+                binding, self.config_path, self._state.session_factory, "",
                 model=model, allowed_tools=frozenset(buddy.tools), prompt=buddy.prompt,
                 thinking=thinking,
+                initial_history=buddy_history(main[:count], turns, policy) + provisional,
             )
-            child = AgentRuntime.open(spec)
+            opened = open_runtime_session(spec)
+            child = _BuddyChild(AgentRuntime(spec, assembled=opened), opened.session)
             self._buddy_runtimes[key] = child
-
-        if automatic:
-            prompt = "Main chat exchange (automatic follow-up):\n" + question
-        else:
-            prompt = question + main_reference(
-                self._state.binding, self.config_path, self._state.view.partial_answer,
+        elif count != cursor:
+            child.session.extend_reference_history(
+                main_references(main, policy, cursor, count)
             )
+
+        session = child.session
+        start = len(getattr(session, "conversation_history", ()))
+        prompt = question
+        if automatic:
+            prompt = "Buddy automatic follow-up: explain the latest completed main chat exchange."
+            if not main:
+                # Hosts with no neutral history can provide the triggering exchange only.
+                prompt += "\n" + question
 
         async def run() -> RuntimeOutcome:
-            unsubscribe = child.subscribe(observer)
+            unsubscribe = child.runtime.subscribe(observer)
             outcome = None
             try:
-                child.submit(prompt, resolve_skill=False)
-                outcome = await child.wait_for_completion()
+                child.runtime.submit(prompt, resolve_skill=False)
+                outcome = await child.runtime.wait_for_completion()
+                if outcome.ok and parent_id == self.session_id:
+                    history = getattr(session, "conversation_history", None)
+                    delta = tuple(history[start:]) if history is not None else (
+                        neutral_user_message(prompt),
+                        NeutralMessage("assistant", (TextPart(outcome.reply),)),
+                    )
+                    self._record_buddy_turn(
+                        buddy, BuddyTurn(count, delta), automatic=automatic, question=question,
+                        model_id=model.id, thinking=thinking, reply=outcome.reply,
+                    )
                 return outcome
             finally:
                 unsubscribe()
                 # A cancelled waiter or failed request can leave Bash running.
                 # Explicit teardown takes ownership by removing the child first.
-                unfinished = outcome is None or (not outcome.ok and child.has_background_work)
-                if unfinished and self._buddy_runtimes.get(key) is child:
+                # Provisional evidence can be rolled back and must never
+                # advance the committed cursor or appear twice after a commit.
+                discard = provisional or outcome is None or (
+                    not outcome.ok and (child.runtime.has_background_work or cursor != count)
+                )
+                if discard and self._buddy_runtimes.get(key) is child:
                     self._buddy_runtimes.pop(key)
-                    await child.close()
+                    await child.runtime.close()
 
         task = activity.ensure_loop().create_task(run())
         self._buddy_tasks[key] = task
@@ -536,7 +643,7 @@ class AgentRuntime:
             task.cancel()
         child = self._buddy_runtimes.pop(key, None)
         if child is not None:
-            await child.close()
+            await child.runtime.close()
 
     async def _close_all_buddies(self) -> None:
         for task in tuple(self._buddy_admission_tasks.values()):
@@ -553,10 +660,11 @@ class AgentRuntime:
             if not task.done():
                 task.cancel()
         for child in tuple(self._buddy_runtimes.values()):
-            child.stop()
-            child.close_sync()
+            child.runtime.stop()
+            child.runtime.close_sync()
         self._buddy_tasks.clear()
         self._buddy_runtimes.clear()
+        self._buddy_turns.clear()
 
     def promote(self, *, latest: bool = False) -> InboxItem | None:
         activity = self._state.activity

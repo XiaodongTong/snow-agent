@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any
 
+from ...core.agent_buddy_store import BuddyPreview
 from ...core.agent_runtime import SessionInfo
 from ...core.agent_session_store import ReplayTurn
 from ...core.errors import SnowError
@@ -17,9 +18,11 @@ from .background_ui import post_orphaned_bg_note
 from .history_replay import build_history_blocks
 from .session_picker import (
     SESSIONS_LISTING_LIMIT,
+    BuddyForkScreen,
     SessionPickerScreen,
     format_sessions_listing,
 )
+from .transcript import TranscriptWriter
 
 
 class SessionCommands:
@@ -90,11 +93,16 @@ class SessionCommands:
         from ...core.agent_sessions import agent_sessions_list
 
         cwd = str(self._app._workspace)
+        companions: dict[str, list[dict]] = {}
+        for buddy in self._app._chat.runtime.list_buddy_sessions():
+            companions.setdefault(buddy["parent_id"], []).append(buddy)
         sessions = []
         cursor = None
         while True:
             result = agent_sessions_list(cwd=cwd, limit=100, cursor=cursor)
-            sessions.extend(result["sessions"])
+            for session in result["sessions"]:
+                sessions.append(session)
+                sessions.extend(companions.get(session["session_id"], ()))
             cursor = result["pagination"]["next_cursor"]
             if cursor is None:
                 return sessions
@@ -106,6 +114,9 @@ class SessionCommands:
 
     def _resume_session(self, session_id: str) -> None:
         try:
+            if session_id.startswith("b-"):
+                self._preview_buddy(self._app._chat.runtime.preview_buddy(session_id))
+                return
             self._app._chat.request_switch_to_resumed(
                 session_id,
                 config=self.models_config(),
@@ -117,12 +128,56 @@ class SessionCommands:
                 return
             self._app._writer.post_line(self.command_error_text(err, "/resume"), "error")
 
-    def _on_resumed_switched(self, info: SessionInfo) -> None:
+    def _preview_buddy(self, preview: BuddyPreview) -> None:
+        """Print the read-only snapshot outside the active chat's redraw history."""
+        app = self._app
+        app._turn_tail.flush()
+        writer = TranscriptWriter(
+            app.write_transcript_or_sink, width=app._writer.width, palette=app._writer._palette,
+        )
+        divider = f"Buddy · {preview.name} · {preview.buddy_id} · from {preview.parent_id}"
+        writer.replay_session(
+            preview.buddy_id, preview.turns, total_turns=len(preview.turns),
+            model_id=preview.model_id, divider=divider,
+        )
+        app._input.disabled = True
+        app.push_screen(
+            BuddyForkScreen(preview.name, app.cancel_exit_window),
+            lambda confirmed: self._decide_fork(preview, confirmed),
+        )
+
+    def _decide_fork(self, preview: BuddyPreview, confirmed: bool) -> None:
+        app = self._app
+        app._input.disabled = False
+        app._input.focus()
+        if confirmed:
+            try:
+                target = app._chat.runtime.fork_buddy(preview)
+                app._chat.request_switch_to_resumed(
+                    target, config=self.models_config(),
+                    on_done=lambda info: self._on_resumed_switched(info, previewed=True),
+                )
+                return
+            except SnowError as err:
+                app._writer.post_line(self.command_error_text(err, "/resume"), "error")
+        app._writer.divider(f"Back to chat · {self.current_session_id()}")
+
+    def _on_resumed_switched(self, info: SessionInfo, *, previewed: bool = False) -> None:
         app = self._app
         app._turn_tail.clear_history()
         app._writer.tool_detail = False
         app._input.reset_recall()
         app._session_changed()
+        if previewed:
+            # The copy matches the printed preview. Only populate the detail
+            # redraw history, without printing the entire conversation twice.
+            app._writer.reset_screen()
+            app._turn_tail.append_history(build_history_blocks(
+                info.turns, width=app._writer.width, palette=app._writer._palette,
+            ))
+            app._writer.divider(f"Independent chat · {info.session_id} · {info.entry.id}")
+            self._resume_notes(info)
+            return
         app._screen_reset.start(after=lambda: self._replay_session(info))
 
     def _replay_session(self, info: SessionInfo) -> None:
@@ -133,6 +188,9 @@ class SessionCommands:
             total_turns=info.total_turns,
             model_id=info.entry.id,
         )
+        self._resume_notes(info)
+
+    def _resume_notes(self, info: SessionInfo) -> None:
         for note in info.notes:
             self._app._writer.post_line(note, "note")
         post_orphaned_bg_note(self._app._chat, self._app._writer)
