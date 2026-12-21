@@ -499,11 +499,15 @@ Buddy 只显示最终回答、失败或取消提示。如果命令转入后台�
 
 #### 选择决策模型
 
-在 `/connect` 从 LLM 按 `shift+tab` 进入 **Decision model**，或直接输入 `/decision-model` 打开同一向导的 Decision model 选项卡（`tab` 仍可切到 LLM 与 Web Search）。选择 **OpenCode Go** 或 **OpenCode**，输入 API Key 后按 `enter`。如果提示可复用已保存的密钥或同一端点的聊天凭据，留空按 `enter` 即可。选择模型后按 `enter` 保存。配置从下次判断生效，当前会话和默认聊天模型保持原样。
+在 `/connect` 从 LLM 按 `shift+tab` 进入 **Decision model**，或直接输入 `/decision-model` 打开同一向导的 Decision model 选项卡（`tab` 仍可切到 LLM 与 Web Search）。选择供应商，输入 API Key 后按 `enter`。如果提示可复用已保存的密钥或同一端点的聊天凭据，留空按 `enter` 即可。模型列表预选刚校验通过的模型（已配置的模型仍在列表中时预选它），按 `enter` 保存。配置从下次判断生效，当前会话和默认聊天模型保持原样。
 
-Snow 携带密钥读取 [OpenCode 的模型目录](https://opencode.ai/docs/console/api/models)。Go 使用 `/inference/go/v1/models`，OpenCode 使用 `/inference/v1/models`。只有目录标记为 `type: decision`、支持 System One 的模型可选，保留各可用版本。若没有可选项，检查工作区的模型授权和密钥的模型读取权限。供应商、模型和凭据保存在 Snow 配置目录的 `decision_model.yaml`（权限 `0600`）。复用聊天凭据时只记录来源模型 ID，调用时从当前聊天配置解析，来源缺失或端点变化时需重新配置。
+供应商来自两处。**OpenCode Go** 与 **OpenCode** 随包内置，模型取自各自的鉴权目录（见 [OpenCode 模型列表 API](https://opencode.ai/docs/console/api/models)）：Go 使用 `/inference/go/v1/models`，OpenCode 使用 `/inference/v1/models`，只保留 `type: decision`、支持 System One 且未公布下线日期的条目，各可用版本都列出；没有可选项时检查工作区的模型授权和密钥的模型读取权限。其余供应商来自 [models.dev](https://models.dev) 的决策模型目录（`type=decision`；v1 目录不含标记 `v2_only` 的记录，所以用 v2 文档），首次联网后缓存 7 天，过期按 ETag 条件刷新，`SNOW_AGENT_DECISION_CATALOG_URL` 可指向镜像。选项卡打开时先列出内置供应商，目录从缓存或网络到达后补齐；目录不可达时只有内置供应商，`Current` 行会说明。目录只收录 Snow 能调用的两种协议：System One（TypeSafe）与 OpenAI Decisions API（如 Vercel AI Gateway）；其他协议的模型、已弃用的模型和地址含账户变量占位的端点不列出。
 
-每个自动跟随的 Buddy 独立发起一次 [System One 判断](https://opencode.ai/docs/console/models/#jev)。`state` 只包含本轮脱敏的用户问题和主回复片段，`questions.enter` 按角色的 `activation_prompt` 询问是否需要补充。只有 `answers.enter.noul` 的概率达到 0.7 才启动该角色回答。未配置决策模型、模型不可用、响应异常或 35 秒内没有完成时跳过自动跟随。`/ask` 直接向已启用的角色提问，无需决策模型。新的主回复会替代尚未完成的判断，手动提问会取消该角色待定的判断。
+这些供应商自己的模型列表不暴露决策模型，所以输入密钥后 Snow 依次向目录中该供应商的模型发送一次最小判断请求（最多 5 个）：凭据被拒、限流或不可达立即提示，全部不回答则提示此密钥没有可用模型。保存前对所选模型再确认一次（OpenCode 的模型取自它自己的列表，只在保存时确认；目录供应商在列表阶段已回答过的模型不重复请求），不回答则留在列表并提示换一个。
+
+供应商、模型、调用端点（协议与 `base_url`，主机使用自定义路径时另有 `path`）和凭据保存在 Snow 配置目录的 `decision_model.yaml`（权限 `0600`）。复用聊天凭据时只记录来源模型 ID，调用时从当前聊天配置解析，来源缺失或端点变化时需重新配置；目录供应商按 ID 解析复用的凭据时读取本机的目录缓存。旧版本保存的文件没有端点字段，仍按 OpenCode Go / OpenCode 的内置端点调用。
+
+每个自动跟随的 Buddy 独立发起一次判断：`state` 只包含本轮脱敏的用户问题和主回复片段，`enter` 问题按角色的 `activation_prompt` 询问是否需要补充。System One 端点发送 `noul` 问题并读取 `answers.enter.noul`（见 [System One](https://opencode.ai/docs/console/models/#jev)），Decisions 端点发送 `predicate` 问题并读取同名答案的 `probability`。只有概率达到 0.7 才启动该角色回答。未配置决策模型、模型不可用、响应异常或 35 秒内没有完成时跳过自动跟随。`/ask` 直接向已启用的角色提问，无需决策模型。新的主回复会替代尚未完成的判断，手动提问会取消该角色待定的判断。
 
 #### 设置角色和准入条件
 

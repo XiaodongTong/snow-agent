@@ -14,7 +14,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Static
 
 from ...core.agent_models import ModelEntry
-from .decision_setup import DecisionOutcome, DecisionSetupFlow
+from .decision_setup import DecisionOutcome, DecisionSetupFlow, _default_decision_catalog_loader
 from .presentation import heading, muted
 from .provider_setup import (
     ProviderSetupFlow,
@@ -170,6 +170,7 @@ class ProviderSetupScreen(ModalScreen[SetupOutcome | SearchOutcome | DecisionOut
         catalog_loader: Callable[[], Any] = _default_catalog_loader,
         model_lister: Callable[..., Any] = _default_model_lister,
         saver: Callable[..., Any] = _default_provider_saver,
+        decision_catalog_loader: Callable[[], Any] = _default_decision_catalog_loader,
         search: SearchServices | None = None,
         configured: frozenset[str] = frozenset(),
         entries: tuple[ModelEntry, ...] = (),
@@ -189,7 +190,10 @@ class ProviderSetupScreen(ModalScreen[SetupOutcome | SearchOutcome | DecisionOut
         self._tabs = (
             ("LLM", models),
             ("Web Search", SearchSetupFlow(search or SearchServices(), self.dismiss)),
-            ("Decision model", DecisionSetupFlow(entries, self.dismiss)),
+            (
+                "Decision model",
+                DecisionSetupFlow(entries, self.dismiss, catalog_loader=decision_catalog_loader),
+            ),
         )
         self._active = self.TABS.index(initial)
 

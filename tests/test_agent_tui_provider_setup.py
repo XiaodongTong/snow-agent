@@ -1016,6 +1016,11 @@ def _seed_zhipu_config(tmp_path: Path) -> tuple[Path, Path]:
 
 
 
+def _decision_directory_down() -> Any:
+    """Stand in for an unreachable decision directory: the bundled providers remain."""
+    raise OSError("decision directory unreachable")
+
+
 def _make_connect_app(
     tmp_path: Path,
     config_path: Path,
@@ -1023,6 +1028,7 @@ def _make_connect_app(
     lister: Any,
     sessions: dict[str, FakeTuiSession] | None = None,
     saver: Any = None,
+    decision_catalog_loader: Any = _decision_directory_down,
 ) -> tuple[Any, Any]:
     """The chat app over the seeded config with the wizard collaborators injected."""
     from snow_agent.core.agent_models import load_models_config
@@ -1048,6 +1054,7 @@ def _make_connect_app(
         catalog_loader=_mini_catalog,
         model_lister=lister,
         provider_saver=saver if saver is not None else _default_provider_saver,
+        decision_catalog_loader=decision_catalog_loader,
     )
     app.created_sessions = created
     return app, tools
@@ -1756,6 +1763,12 @@ def test_decision_tab_only_offers_typed_models_and_isolates_selection(
         ]
 
     monkeypatch.setattr(agent_decisions, "list_endpoint_models", listing)
+    checked = []
+
+    async def verify(choice, entries, **kwargs):
+        checked.append(choice.model)
+
+    monkeypatch.setattr(agent_decisions, "verify_decision", verify)
     app, _ = _make_connect_app(tmp_path, path, ws, _discovered)
 
     async def scenario():
@@ -1765,6 +1778,9 @@ def test_decision_tab_only_offers_typed_models_and_isolates_selection(
             await pilot.press("shift+tab")
             assert "[Decision model]" in str(app.screen.query_one("#connect-tabs", Static).content)
             assert app.screen.focused.option_count == 2
+            # An unreachable directory leaves the bundled providers and says so.
+            await wait_until(lambda: "built-in providers only" in str(
+                app.screen.query_one("#decision-detail", Static).content), pilot)
             await pilot.press("enter")
             assert app.screen.focused.id == "decision-key" and app.screen.focused.password
             app.screen.focused.value = "decision-key-test"
@@ -1778,8 +1794,10 @@ def test_decision_tab_only_offers_typed_models_and_isolates_selection(
             ]
             assert calls == [dict(protocol="openai", base_url="https://opencode.ai/inference/go/v1",
                                   api_key="decision-key-test")]
+            assert checked == []  # a listing provider verifies nothing while listing
             await pilot.press("down", "enter")
             await wait_until(lambda: len(app.screen_stack) == 1, pilot)
+            assert checked == ["jev-1.16"]  # ... and the saved choice once before saving
             assert agent_decisions.load_decision_model().id == "opencode-go/jev-1.16"
             assert "Decision model saved: opencode-go/jev-1.16" in transcript(app)
             assert path.read_bytes() == original
@@ -1788,7 +1806,7 @@ def test_decision_tab_only_offers_typed_models_and_isolates_selection(
             await open_connect_wizard(pilot, app)
             await pilot.press("tab", "tab", "enter", "enter")
             await wait_until(lambda: len(calls) == 2, pilot)
-            assert calls[1] == calls[0]
+            assert calls[1] == calls[0] and checked == ["jev-1.16"]
             await pilot.press("ctrl+c", "escape", "ctrl+c")
             assert app._input.has_focus and not app._exit_window_open
 
@@ -1814,12 +1832,19 @@ def test_decision_tab_empty_or_failed_listing_never_falls_back(tmp_path, snow_co
         return [EndpointModel("jev-1.16", None, "decision")]
 
     monkeypatch.setattr(agent_decisions, "list_endpoint_models", listing)
+
+    async def verify(choice, entries, **kwargs):
+        assert choice.key.key_from == "openai-cn/gpt-test"
+
+    monkeypatch.setattr(agent_decisions, "verify_decision", verify)
     app, _ = _make_connect_app(tmp_path, path, ws, _discovered)
 
     async def scenario():
         async with app.run_test(size=(96, 26)) as pilot:
             await open_connect_wizard(pilot, app)
             await pilot.press("shift+tab", "enter")
+            assert "Leave blank to use the key from openai-cn/gpt-test" in str(
+                app.screen.query_one("#decision-detail", Static).content)
             status = app.screen.query_one("#decision-status", Static)
             for message in ("Could not load", "No supported decision models"):
                 await pilot.press("enter")
@@ -1854,6 +1879,11 @@ def test_decision_model_command_opens_the_decision_tab_directly(
         return [EndpointModel("gpt-6-luna", None, "chat"), EndpointModel("jev-1.16", None, "decision")]
 
     monkeypatch.setattr(agent_decisions, "list_endpoint_models", listing)
+
+    async def verify(choice, entries, **kwargs):
+        pass
+
+    monkeypatch.setattr(agent_decisions, "verify_decision", verify)
     app, _ = _make_connect_app(tmp_path, path, ws, _discovered)
 
     async def scenario():
@@ -1913,5 +1943,158 @@ def test_decision_model_command_opens_the_decision_tab_directly(
             await pilot.press("ctrl+c")
             await wait_until(lambda: len(app.screen_stack) == 1, pilot)
             assert app._input.has_focus and not app._exit_window_open
+
+    asyncio.run(scenario())
+
+
+def test_decision_tab_lists_directory_providers_and_saves_their_endpoint(
+    tmp_path, snow_config, monkeypatch,
+):
+    """Directory providers join the list with their models, endpoints and protocols."""
+    import json
+    import time
+
+    import httpx2
+    import yaml
+
+    from snow_agent.core import agent_decisions
+    from snow_agent.core.decision_catalog import DecisionCatalog, decision_catalog_cache_path
+    from snow_agent.core.provider_catalog import catalog_cache_path
+
+    raw = {
+        "openrouter": {
+            "name": "OpenRouter", "env": ["OPENROUTER_API_KEY"],
+            "models": {
+                "typesafe/jev-1.16": {
+                    "type": "decision", "release_date": "2026-12-16",
+                    "api": {"systemone": {"base_url": "https://openrouter.ai/api/v1"}},
+                },
+                "typesafe/jev-1.14": {
+                    "type": "decision", "release_date": "2026-10-14",
+                    "api": {"systemone": {"base_url": "https://openrouter.ai/api/v1"}},
+                },
+            },
+        },
+        "vercel": {
+            "name": "Vercel AI Gateway", "env": ["AI_GATEWAY_API_KEY"],
+            "models": {
+                "typesafe-ai/jev": {
+                    "type": "decision",
+                    "api": {"decisions": {"base_url": "https://ai-gateway.vercel.sh/v1"}},
+                },
+            },
+        },
+    }
+    for cache_path, document in (
+        (decision_catalog_cache_path(), raw),
+        (catalog_cache_path(), {"openrouter": {
+            "name": "OpenRouter", "npm": "@openrouter/ai-sdk-provider",
+            "api": "https://openrouter.ai/api/v1", "models": {},
+        }}),
+    ):
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps({
+            "fetched_at": time.time(), "etag": None, "refresh_failed_at": None, "catalog": document,
+        }), encoding="utf-8")
+    path, ws = _seed_config(tmp_path)
+    path.write_text(path.read_text().replace(
+        "https://api.example.com/v1", "https://openrouter.ai/api/v1"
+    ))
+    # A listing verification, a choice closed to the key, then the decisions protocol.
+    replies = iter([
+        (200, b'{"answers":{"check":{"type":"noul","noul":0.5}}}'),
+        (404, b'{"error":"model closed to this key"}'),
+        (200, b'{"answers":[{"type":"predicate","name":"check","probability":0.5}]}'),
+    ])
+    calls = []
+
+    async def send(client, request, **kwargs):
+        calls.append(request)
+        status, content = next(replies)
+        return httpx2.Response(status, content=content, request=request)
+
+    monkeypatch.setattr(httpx2.AsyncClient, "send", send)
+    app, _ = _make_connect_app(
+        tmp_path, path, ws, _discovered, decision_catalog_loader=lambda: DecisionCatalog(raw)
+    )
+
+    async def scenario():
+        async with app.run_test(size=(96, 26)) as pilot:
+            await open_connect_wizard(pilot, app)
+            await pilot.press("shift+tab")
+            options = app.screen.query_one("#decision-options", OptionList)
+            detail = app.screen.query_one("#decision-detail", Static)
+            status = app.screen.query_one("#decision-status", Static)
+            await wait_until(lambda: options.option_count == 4, pilot)
+            assert [str(options.get_option_at_index(i).label) for i in range(4)] == [
+                "OpenCode Go", "OpenCode", "OpenRouter", "Vercel AI Gateway",
+            ]
+
+            # The chat entry on the provider's host lends its key; one question
+            # verifies the key and the first answering model is preselected.
+            await pilot.press("down", "down", "enter")
+            assert app.screen.focused.id == "decision-key"
+            assert "Leave blank to use the key from openai-cn/gpt-test" in str(detail.content)
+            await pilot.press("enter")
+            await wait_until(lambda: options.noun == "models" and options.option_count == 2, pilot)
+            assert [options.get_option_at_index(i).id for i in range(2)] == [
+                "typesafe/jev-1.16", "typesafe/jev-1.14",
+            ]
+            assert options.highlighted == 0 and app.screen.focused.id == "decision-options"
+            listing, = calls
+            assert str(listing.url) == "https://openrouter.ai/api/v1/systemone"
+            assert listing.headers["authorization"] == "Bearer seed-key-1"
+            assert "x-opencode-session" not in listing.headers
+
+            # A choice that does not answer stays unsaved with a reason; the
+            # verified one saves without another request.
+            await pilot.press("down", "enter")
+            await wait_until(lambda: "did not answer" in str(status.content), pilot)
+            assert len(calls) == 2 and not agent_decisions.decision_path().exists()
+            assert app.screen.focused.id == "decision-options"
+            await pilot.press("up", "enter")
+            await wait_until(lambda: len(app.screen_stack) == 1, pilot)
+            assert len(calls) == 2
+            choice = agent_decisions.load_decision_model()
+            assert choice.id == "openrouter/typesafe/jev-1.16"
+            assert choice.resolve_endpoint().url == "https://openrouter.ai/api/v1/systemone"
+            saved = yaml.safe_load(agent_decisions.decision_path().read_text(encoding="utf-8"))
+            assert saved == {
+                "protocol": "systemone", "provider": "openrouter", "model": "typesafe/jev-1.16",
+                "base_url": "https://openrouter.ai/api/v1", "key_from": "openai-cn/gpt-test",
+            }
+
+            # The configured provider is preselected; a decisions-protocol
+            # provider verifies and saves in its own wire format.
+            app.execute_command("/decision-model")
+            await wait_until(lambda: screen_query(app, "#decision-options"), pilot)
+            options = app.screen.query_one("#decision-options", OptionList)
+            await wait_until(lambda: options.option_count == 4, pilot)
+            def highlighted() -> str:
+                option = options.get_option_at_index(options.highlighted)
+                return str(option.label)
+
+            await wait_until(lambda: highlighted() == "OpenRouter", pilot)
+            await pilot.press("down", "enter")
+            assert app.screen.focused.id == "decision-key"
+            app.screen.focused.value = "vercel-key"
+            await pilot.press("enter")
+            await wait_until(lambda: options.noun == "models" and options.option_count == 1, pilot)
+            request, = calls[2:]
+            assert str(request.url) == "https://ai-gateway.vercel.sh/v1/decisions"
+            assert request.headers["authorization"] == "Bearer vercel-key"
+            assert json.loads(request.content)["questions"] == [{
+                "type": "predicate", "name": "check",
+                "instructions": "Is this text a connectivity check?",
+            }]
+            await pilot.press("enter")
+            await wait_until(lambda: len(app.screen_stack) == 1, pilot)
+            assert len(calls) == 3
+            choice = agent_decisions.load_decision_model()
+            assert choice.id == "vercel/typesafe-ai/jev" and choice.key.api_key == "vercel-key"
+            assert choice.resolve_endpoint().url == "https://ai-gateway.vercel.sh/v1/decisions"
+            transcript_text = transcript(app)
+            assert "Decision model saved: vercel/typesafe-ai/jev" in transcript_text
+            assert "vercel-key" not in transcript_text and "seed-key-1" not in transcript_text
 
     asyncio.run(scenario())
