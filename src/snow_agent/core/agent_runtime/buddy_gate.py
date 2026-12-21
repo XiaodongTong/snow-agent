@@ -13,7 +13,7 @@ from ..logutil import log_event
 from .events import TurnCommitted
 
 _DECISION_TIMEOUT_SECONDS = 35
-_ENTER_THRESHOLD = 0.7
+_ENTER_THRESHOLD = 0.6
 
 
 def _excerpt(text: str, limit: int) -> str:
