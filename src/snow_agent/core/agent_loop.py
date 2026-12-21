@@ -171,7 +171,7 @@ class AgentSession:
         self._progress = self._committed_progress = TurnProgress()
         self._cancel_event = asyncio.Event()
         self.checkpoint: Checkpoint | None = None
-        self._reduce_results = False
+        self._result_excerpts: dict[int, NeutralMessage] = {}
         self._running = False
         self._thinking = thinking
         window, window_source = resolve_context_window(entry)
@@ -309,6 +309,7 @@ class AgentSession:
         self._adapter = adapter
         self._thinking = thinking
         window, window_source = resolve_context_window(entry)
+        self._result_excerpts = {}
         self._usage_tracker.configure_context_window(window, window_source)
 
     @property
@@ -433,7 +434,7 @@ class AgentSession:
         paths = self.entry.api_key_path, getattr(self._tools, "model_config_path", None)
         return Compactor(
             self.checkpoint, self._usage_tracker, tuple(p.name for p in paths if p),
-            reduce_results=self._reduce_results,
+            replacements=self._result_excerpts,
         )
 
     async def compact(self, api_key, *, save=None) -> AsyncIterator[TurnEvent]:
@@ -449,7 +450,9 @@ class AgentSession:
                 api_key, self._thinking, self._cancel_event, manual=True, save=save,
                 project=self._project(),
             ):
-                self.checkpoint = compactor.current
+                if compactor.current is not self.checkpoint:
+                    self.checkpoint = compactor.current
+                    self._result_excerpts = compactor.replacements
                 yield event
         finally:
             self._running = False
@@ -515,7 +518,7 @@ class AgentSession:
             self._commit_background(turn_token)
             self._orphaned_background = ()
             self.checkpoint = compactor.current
-            self._reduce_results = compactor.reduce_results
+            self._result_excerpts = compactor.replacements
             self._committed_progress = self._progress
             committed = True
             return self._usage_tracker.finish_turn()

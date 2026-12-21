@@ -25,6 +25,7 @@ from .model_messages import (
 )
 
 TRIGGER_PERCENT = 80
+LOCAL_TARGET_PERCENT = 60
 TARGET_PERCENT = 50
 
 

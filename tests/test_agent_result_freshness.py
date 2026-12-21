@@ -12,7 +12,13 @@ import pytest
 from snow_agent.core import agent_compaction
 from snow_agent.core.agent_capability_tools import AgentTools
 from snow_agent.core.agent_context import cut_points, prepare_request
-from snow_agent.core.agent_events import CompactionProgress, TurnCancelled, TurnFailed, TurnFinished
+from snow_agent.core.agent_events import (
+    CompactionProgress,
+    ToolCallFinished,
+    TurnCancelled,
+    TurnFailed,
+    TurnFinished,
+)
 from snow_agent.core.agent_evidence import EvidencePolicy
 from snow_agent.core.agent_history import HistoryView
 from snow_agent.core.agent_loop import AgentSession
@@ -448,15 +454,15 @@ def test_work_request_savings_and_recall_of_older_evidence(tmp_path, monkeypatch
     )
 
 
-def test_large_window_only_replaces_proven_old_evidence_and_recalls_it(tmp_path):
+def test_large_window_preserves_complete_history_and_recall(tmp_path):
     h = History()
     old = h.read("report", "OLD_PROOF " + LONG)
     h.messages[1] = replace(
         h.messages[1], parts=(ThinkingPart("private", "signature"), *h.messages[1].parts)
     )
     h.write("report", "replacement")
-    snapshot = h.bash("git diff", "OLD_DIFF " + LONG)
-    latest = h.bash("git diff", "CURRENT_DIFF " + LONG)
+    h.bash("git diff", "OLD_DIFF " + LONG)
+    h.bash("git diff", "CURRENT_DIFF " + LONG)
     h.bash("pytest", "original failure " + LONG, exit_code=1)
     h.bash("pytest", "still failing " + LONG, exit_code=1)
     h.bash("ruff check", "verification " + LONG)
@@ -466,8 +472,8 @@ def test_large_window_only_replaces_proven_old_evidence_and_recalls_it(tmp_path)
     h.read("distinct", LONG, start=2)
     cited = h.read("cited", LONG)
     h.read("cited", LONG)
-    hit = h.web("search", [LONG])
-    representative = h.web("search", [LONG])
+    h.web("search", [LONG])
+    h.web("search", [LONG])
     h.read("latest", LONG)
     h.read("latest", LONG)
     original = h.finish()
@@ -482,20 +488,12 @@ def test_large_window_only_replaces_proven_old_evidence_and_recalls_it(tmp_path)
     )
     session._adapter = model
     events = _run(session, task)
-    assert isinstance(events[-1], TurnFinished) and statuses(events) == ["reduced"]
+    assert isinstance(events[-1], TurnFinished) and not statuses(events)
     assert len(model.requests) == 2 and not model.folds
     first = model.requests[0][0]
     assert first[-1]["content"] == task
     assert first[0] == neutral_user_message("fresh")
-    for index, message in enumerate(original):
-        sent = first[index + 1]
-        if index in {old, snapshot, hit}:
-            assert f"HistoryRead(message_index={index})" in sent["content"]
-            assert serialize_message(sent) == serialize_message(message)
-        else:
-            assert sent is message
-    assert f"[msg:{latest}]" in first[snapshot + 1]["content"]
-    assert f"[msg:{representative}]" in first[hit + 1]["content"]
+    assert first[1:-1] == original
     second = model.requests[1][0]
     assert second[: len(first)] == first
     assert json.loads(second[-2]["content"])["data"]["hits"][0]["message_index"] == old
@@ -504,7 +502,7 @@ def test_large_window_only_replaces_proven_old_evidence_and_recalls_it(tmp_path)
 
 
 @pytest.mark.parametrize("kind", ["small", "unique", "ambiguous", "no_recall", "unknown"])
-def test_early_reduction_declines_low_value_or_unsafe_history(tmp_path, kind):
+def test_below_threshold_preserves_tool_results(tmp_path, kind):
     h = History()
     text = LONG[:1200] if kind == "small" else LONG
     h.read("one", text)
@@ -523,54 +521,81 @@ def test_early_reduction_declines_low_value_or_unsafe_history(tmp_path, kind):
     assert not session.adapter.summaries
 
 
-def test_live_early_selection_cadence_steer_and_rollback(tmp_path, monkeypatch):
+def test_below_threshold_keeps_prefix_through_steer_and_rollback(tmp_path, monkeypatch):
     for name in ("a", "b", "c", "d", "e"):
         (tmp_path / name).write_text(name + LONG)
     calls = [[ToolCall(name, "Read", {"file_path": name})] for name in "aaabcde"]
-    scans = []
 
-    def record(*args, **kwargs):
-        scans.append(kwargs["early"])
-        return compact_results(*args, **kwargs)
+    def unexpected_scan(*args, **kwargs):
+        pytest.fail("tool results should not be scanned below 80%")
 
-    monkeypatch.setattr(agent_compaction, "compact_results", record)
+    monkeypatch.setattr(agent_compaction, "compact_results", unexpected_scan)
     session = AgentSession(LARGE, AgentTools(tmp_path))
     session._adapter = ToolScript(*calls, "done")
-    assert statuses(_run(session, "inspect")) == ["reduced"]
-    assert len(scans) == 1 and scans[0].stop == 3
+
+    async def drive(cancel=False):
+        events = []
+        async for event in session.run_turn("inspect", "key"):
+            events.append(event)
+            if isinstance(event, ToolCallFinished) and event.call_id == "d":
+                if cancel:
+                    session.cancel()
+                else:
+                    session.inbox.enqueue("compare [msg:2]", "steer")
+        return events
+
+    events = asyncio.run(drive())
+    assert isinstance(events[-1], TurnFinished) and not statuses(events)
     requests = [messages for messages, _ in session.adapter.requests]
-    assert all("Snow compacted" not in str(messages) for messages in requests[:5])
-    assert "Duplicate page" in requests[5][2]["content"]
-    assert requests[5][4].parts[0].request_text is None  # Still in the last four batches.
-    assert all(messages[:11] == requests[5] for messages in requests[6:])
+    assert len(requests) == len(calls) + 1
+    assert requests[-2][-1]["content"] == "compare [msg:2]"
+    for request in requests:
+        assert request == session.conversation_history[:len(request)]
     assert session.conversation_history[3].progress.repeat_sources == (2,)
     assert session.usage_snapshot.summary_requests == 0
 
     original = session.conversation_history
+    session._adapter = ToolScript(*calls, "done")
+    events = asyncio.run(drive(cancel=True))
+    assert isinstance(events[-1], TurnCancelled) and not statuses(events)
+    assert session.conversation_history == original
+
+
+def test_reported_pressure_preserves_excerpts_until_threshold_returns(tmp_path):
+    h = History()
+    for _ in range(5):
+        h.read("repeated", LONG)
+    original = h.finish()
+    (tmp_path / "other").write_text("unabridged " + LONG)
+    call = [ToolCall("b", "Read", {"file_path": "other"})]
+    session = AgentSession(
+        replace(LARGE, context_window=100_000), AgentTools(tmp_path), initial_history=original
+    )
+    model = ToolScript(call, call, call, "done", high=1)
+    session._adapter = model
+    events = _run(session, "inspect")
+    assert isinstance(events[-1], TurnFinished) and statuses(events) == ["reduced"]
+    initial, reduced, following, final = [messages for messages, _ in model.requests]
+    assert initial[:-1] == original
+    assert "Duplicate page" in reduced[2]["content"]
+    assert following[:len(reduced)] == reduced and final[:len(following)] == following
+    assert LONG in final[-1]["content"] and LONG in final[-3]["content"]
+
+    # The reduced view remains stable across turns until actual usage hits 80% again.
     session._adapter = Script()
+    assert not statuses(_run(session, "next"))
+    assert session.adapter.requests[0][0][:len(final)] == final
+    session._usage_tracker.context_tokens = 80_000
+    assert statuses(_run(session, "check")) == ["reduced"]
+    assert session.adapter.requests[-1][0][len(final) - 3].parts[0].request_text
 
-    async def cancel():
-        async for event in session.run_turn("continue", "key"):
-            if isinstance(event, CompactionProgress):
-                session.cancel()
-        return event
-
-    assert isinstance(asyncio.run(cancel()), TurnCancelled)
-    assert not session.adapter.requests and session.conversation_history == original
-
-    async def steer():
-        async for event in session.run_turn("continue", "key"):
-            if isinstance(event, CompactionProgress):
-                session.inbox.enqueue("compare [msg:2]", "steer")
-        return event
-
-    assert isinstance(asyncio.run(steer()), TurnFinished)
-    sent = session.adapter.requests[0][0]
-    assert sent[-1]["content"] == "compare [msg:2]" and sent[2] == original[2]
-    assert "Duplicate page" in sent[4]["content"]
+    session.switch_model(LARGE)
+    session._adapter = Script()
+    assert not statuses(_run(session, "continue"))
+    assert session.adapter.requests[0][0][:-1] == session.conversation_history[:-2]
 
 
-def test_early_reduction_rebuilt_from_pending_originals(tmp_path, monkeypatch):
+def test_below_threshold_resumes_with_pending_originals(tmp_path, monkeypatch):
     store = SessionStore(tmp_path / "db")
     (tmp_path / "a").write_text("old " + LONG)
     (tmp_path / "b").write_text("unique " + LONG)
@@ -583,7 +608,7 @@ def test_early_reduction_rebuilt_from_pending_originals(tmp_path, monkeypatch):
     persistence = controller(tmp_path, store, LARGE)
     try:
         events = asyncio.run(collect(persistence.run_turn(session, "original", "key")))
-        assert isinstance(events[-1], TurnFailed) and statuses(events) == ["reduced"]
+        assert isinstance(events[-1], TurnFailed) and not statuses(events)
         loaded = store.load_session(SID)
         assert not session.conversation_history and loaded.checkpoint is None
         pending = loaded.pending.messages
@@ -598,7 +623,7 @@ def test_early_reduction_rebuilt_from_pending_originals(tmp_path, monkeypatch):
     persistence = controller(tmp_path, store, LARGE, loaded)
     try:
         events = asyncio.run(collect(persistence.run_turn(resumed, "original", "key", resume=True)))
-        assert isinstance(events[-1], TurnFinished) and statuses(events) == ["reduced"]
+        assert isinstance(events[-1], TurnFinished) and not statuses(events)
         assert resumed.adapter.requests[0][0] == session.adapter.requests[-1][0]
         assert resumed.conversation_history[:-1] == pending and not resumed.adapter.summaries
         persistence.commit_finished_turn(resumed, user_text="original", reply="done")

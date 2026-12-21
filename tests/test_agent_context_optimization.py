@@ -74,7 +74,7 @@ def read_page(path="notes.txt", start=1, text=None):
     return batch(call), envelope(call, page(path, start, text))
 
 
-@pytest.mark.parametrize("window", [7000, 1_000_000])
+@pytest.mark.parametrize("window", [8000, 1_000_000])
 @pytest.mark.parametrize(
     "adapter,protocol",
     [
@@ -89,7 +89,7 @@ def test_fixed_work_request_savings_and_actual_wire(
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     requests = []
     sizes = []
-    early = window == 1_000_000
+    large = window == 1_000_000
 
     class Handler(_QuietHandler):
         def do_POST(self):
@@ -121,28 +121,37 @@ def test_fixed_work_request_savings_and_actual_wire(
             primer_count=0,
             context_window=entry.context_window,
         )
-        if early:
-            # Send the same unmodified request directly to the loopback SDK endpoint.
+        if large:
+            # Compare the actual SDK request with a direct send of the full history.
             asyncio.run(collect(session.adapter.stream(raw.messages, raw.tools, "key")))
-            assert requests.pop() and raw.budget.input_tokens < window // 100
+            baseline = requests.pop()
+            assert raw.budget.input_tokens < window // 100
         first = _run(session, "next steer")
-        assert statuses(first) == ["reduced"]
-        reduction = next(e for e in first if isinstance(e, CompactionProgress))
-        assert reduction.before == raw.budget.input_tokens
-        assert reduction.before >= 5600 > reduction.after
-        assert reduction.reduced_results == 3
         assert isinstance(first[-1], TurnFinished)
-        assert isinstance(_run(session, "another")[-1], TurnFinished)
+        if large:
+            assert not statuses(first)
+            assert requests[0] == baseline and sizes[0] == sizes[1]
+        else:
+            assert statuses(first) == ["reduced"]
+            reduction = next(e for e in first if isinstance(e, CompactionProgress))
+            assert reduction.before == raw.budget.input_tokens
+            assert reduction.before >= window * 0.8
+            assert reduction.after <= window * 0.6
+            assert reduction.reduced_results == 3
+            print(f"{protocol}: {reduction.before} -> {reduction.after}, 3 results")
+        second = _run(session, "another")
+        assert isinstance(second[-1], TurnFinished) and not statuses(second)
     assert len(requests) == 2 and session.usage_snapshot.summary_requests == 0
-    if early:
-        assert sizes[0] - sizes[1] > 12_000
-        print(f"{protocol} large window: {sizes[0]} -> {sizes[1]} bytes")
-    for step, request in enumerate(requests):
+    # Once under budget the next turn must append to exactly the same tool history.
+    key = "input" if protocol == "responses" else "messages"
+    prefix = requests[0][key]
+    assert requests[1][key][:len(prefix)] == prefix
+    for request in requests:
         wire = json.dumps(request, ensure_ascii=False)
-        assert wire.count("Snow compacted Read result") == (3 if early else 3 + step)
-        assert wire.count("Same result as [msg:8]") == 3
-        assert "row-data-" * 520 in wire and "RECENT_RAW" in wire
-        assert ("RECENT_RAW" * 350 in wire) == (early or step == 0)
+        assert wire.count("Snow compacted Read result") == (0 if large else 3)
+        assert wire.count("Same result as [msg:8]") == (0 if large else 3)
+        assert wire.count("row-data-" * 520) == (4 if large else 1)
+        assert "RECENT_RAW" * 350 in wire
         assert "Intentional failure" in wire and "next steer" in wire
         if protocol == "chat":
             calls = [c["id"] for m in request["messages"] for c in m.get("tool_calls", [])]
@@ -165,10 +174,6 @@ def test_fixed_work_request_savings_and_actual_wire(
             assert [b["tool_use_id"] for b in tool_results if b.get("is_error")] == ["second"]
         assert calls == results == ["reused"] * 5 + ["second"]
     assert session.conversation_history[: len(original)] == original
-    print(
-        f"{protocol}: {reduction.before} -> {reduction.after}, "
-        f"{reduction.reduced_results} results, {session.usage_snapshot.summary_requests} summaries"
-    )
 
 
 def test_tool_specific_excerpts_permission_and_recall(tmp_path):
@@ -309,6 +314,49 @@ def test_restricted_sessions_keep_usable_excerpts_without_recall(tmp_path, revie
     assert all("row-data" in text and "Selected excerpts" in text for text in excerpts)
     assert all(READ not in text and "Same result" not in text for text in excerpts)
     assert session.conversation_history[: len(history)] == history
+
+
+@pytest.mark.parametrize("remaining", [6000, 6001, 7800, 7850, 7999])
+def test_automatic_compaction_leaves_headroom_before_next_request(tmp_path, remaining):
+    window = 10_000
+    entry = replace(ENTRY, context_window=window)
+    tools = AgentTools(tmp_path)
+    # Size the consumed answer so the local excerpts land at an exact token boundary.
+    pages = (USER, *read_page() * 4)
+    task = "continue"
+    baseline = (*pages, answer("x"), neutral_user_message(task))
+    excerpts = compact_results(
+        baseline, 0, cut_points(baseline), EvidencePolicy(), True, lambda: False
+    )
+    budget = prepare_request(
+        baseline, AgentSession(entry, tools)._schemas(), primer_count=0,
+        context_window=window, replacements=excerpts,
+    ).budget
+    history = (*pages, answer("x" + "data" * (remaining - budget.input_tokens)))
+    session = AgentSession(entry, tools, initial_history=history)
+    model = Script()
+    session._adapter = model
+    events = _run(session, task)
+    assert isinstance(events[-1], TurnFinished)
+    progress = [e for e in events if isinstance(e, CompactionProgress)]
+    assert progress[0].before >= 8000 and progress[0].after == remaining
+    if remaining == 6000:
+        assert statuses(events) == ["reduced"]
+        assert session.checkpoint is None and not model.summaries
+    else:
+        assert statuses(events) == ["reduced", "started", "completed"]
+        assert progress[1].before == remaining and progress[-1].after <= 5000
+        # Larger histories can require multiple batches for a single checkpoint.
+        assert session.checkpoint and model.summaries[-1]["through"] == session.checkpoint.end
+        assert all(
+            current["previous"]["through"] == prior["through"]
+            for prior, current in zip(model.summaries, model.summaries[1:])
+        )
+    assert len(model.requests) == 1
+    summary_calls = len(model.summaries)
+    assert not statuses(_run(session, "one more step"))
+    assert len(model.summaries) == summary_calls
+    assert model.requests[1][0][: len(model.requests[0][0])] == model.requests[0][0]
 
 
 @pytest.mark.parametrize("manual_trigger", [True, False])
@@ -618,7 +666,7 @@ def test_local_reduction_survives_new_steer_and_overflow_without_summary(tmp_pat
     model = Script()
     if forced:
         model.fail[1] = context_overflow()
-    entry = UNKNOWN if forced else replace(ENTRY, context_window=5700)
+    entry = UNKNOWN if forced else replace(ENTRY, context_window=6500)
     session = AgentSession(entry, AgentTools(tmp_path), initial_history=original)
     session._adapter = model
 
