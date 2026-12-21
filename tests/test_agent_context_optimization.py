@@ -350,7 +350,7 @@ def test_automatic_compaction_leaves_headroom_before_next_request(tmp_path, rema
         assert session.checkpoint and model.summaries[-1]["through"] == session.checkpoint.end
         assert all(
             current["previous"]["through"] == prior["through"]
-            for prior, current in zip(model.summaries, model.summaries[1:])
+            for prior, current in zip(model.summaries, model.summaries[1:], strict=False)
         )
     assert len(model.requests) == 1
     summary_calls = len(model.summaries)
@@ -522,6 +522,57 @@ def test_reject_contradiction_unverified_and_forged_sources(change):
     result, report, _, usage = fold(messages, 10, previous, delta(4, 10, change))
     assert result is None and report.rejected and usage.summary_requests == 1
     assert json.loads(previous.text)["through"] == 4
+
+
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_summary_checks_both_values_of_stored_timeout(timed_out):
+    call = ToolCall("test", "Bash", {"command": "pytest"})
+    result = envelope(call, {"exit_code": 1, "stdout": "results", "timed_out": timed_out})
+    messages = (USER, batch(call), result, answer("later"))
+    for label in ("no", "yes"):
+        fact = f"exit code 1, timed out: {label} [msg:2]"
+        summary, report, _, _ = fold(messages, 3, None, full(3, failed_attempts=fact))
+        assert bool(summary) == (timed_out == (label == "yes"))
+        assert bool(report.rejected) == (summary is None)
+
+
+def test_negated_success_does_not_mask_an_actual_contradiction():
+    messages = (USER, *outcome(1, "pytest"), answer("later"))
+    pending = "Verification is not evidenced by a successful Bash result [msg:2]."
+    result, _, _, _ = fold(messages, 3, None, full(3, unverified=pending))
+    assert result
+    conflict = pending + " Tests passed [msg:2]."
+    result, report, _, _ = fold(messages, 3, None, full(3, unverified=conflict))
+    assert not result and report.rejected
+
+
+@pytest.mark.parametrize("code, citation", [(0, 2), (9, 2), (0, 1)])
+def test_completion_citing_call_needs_review_with_original_result(code, citation):
+    messages = (USER, *outcome(code, "pytest"), answer("later"), USER)
+    field = "completed_and_evidence"
+    initial = full(3, completed_and_evidence="Tests passed [msg:1].")
+    reviewed = {field: f"Tests passed [msg:{citation}]."}
+    result, report, inputs, usage = fold(
+        messages, 3, None, initial, {"changes": reviewed}
+    )
+    assert usage.summary_requests == 2
+    assert [r[0] for r in inputs[1]["records"]] == [1, 2]
+    if code == 0 and citation == 2:
+        assert result and report.corrected and json.loads(result.text)[field] == reviewed[field]
+    else:
+        assert not result and report.rejected
+
+
+def test_summary_accepts_only_a_single_valid_fenced_document():
+    messages = (USER, answer("inspect"), USER)
+    doc = json.dumps(full(2, decisions="Inspect files [msg:0]"))
+    fenced = f"```json\n{doc}\n```"
+    result, _, _, usage = fold(messages, 2, None, fenced)
+    assert result and json.loads(result.text) == json.loads(doc) and usage.summary_requests == 1
+    wrong_end = fenced.replace('"through": 2', '"through": 3')
+    for bad in (fenced + "\n" + fenced, "extra\n" + fenced, wrong_end):
+        result, report, _, _ = fold(messages, 2, None, bad)
+        assert not result and report.rejected
 
 
 def test_constraint_weakening_and_source_loss_are_repaired_locally():

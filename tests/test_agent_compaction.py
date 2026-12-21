@@ -332,6 +332,32 @@ def test_rejected_summary_not_billed_twice_or_saved_as_recovery(tmp_path, bad):
     assert s.usage_snapshot.summary_requests == 1
 
 
+@pytest.mark.parametrize("batches, overflow", [(5, False), (11, False), (4, True)])
+def test_rejected_summary_waits_for_growth_or_explicit_overflow(tmp_path, batches, overflow):
+    # Around 168k input tokens. Each batch moves the cut but adds only ~1k.
+    original = history(4000) * 164
+    model = Script(batches)
+    model.bad[1] = "invalid JSON with private content"
+    if overflow:
+        model.fail[4] = context_overflow()
+    s = session(tmp_path, model, replace(ENTRY, context_window=200_000), original)
+    events = _run(s, "continue")
+    assert isinstance(events[-1], TurnFinished)
+    progress = [e for e in events if isinstance(e, CompactionProgress)]
+    assert "JSON" in progress[1].reason and "private content" not in str(progress)
+    assert s.conversation_history[:len(original)] == original
+    assert len(s._tools.calls) == len(set(s._tools.calls))
+    if batches == 5:
+        assert statuses(events) == ["started", "skipped"]
+        assert not s.checkpoint and s.usage_snapshot.summary_requests == 1
+        assert statuses(manual(s)) == ["started", "completed"]
+    else:
+        assert statuses(events) == ["started", "skipped", "started", "completed"]
+        assert (progress[2].before - progress[0].before < 10_000) == overflow
+        assert model.summaries[1]["through"] > model.summaries[0]["through"]
+        assert s.checkpoint and s.usage_snapshot.summary_requests == 2
+
+
 def test_segments_bounded_atomic_cancelled_and_unprofitable(tmp_path):
     original = history(2600) * 12
     model = Script()
