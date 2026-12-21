@@ -428,6 +428,71 @@ def test_buddy_terminal_errors_hide_tool_and_file_details(tmp_path, snow_config)
     asyncio.run(scenario())
 
 
+def test_buddy_status_line_shows_phase_and_time_only(tmp_path, snow_config):
+    from datetime import datetime, timezone
+
+    from snow_agent.core.agent_events import (
+        ModelRecoveryWait,
+        TextDelta,
+        ThinkingDelta,
+        ToolCallFinished,
+        ToolCallStarted,
+    )
+    from snow_agent.core.agent_recovery import Recovery
+
+    gates = [asyncio.Event() for _ in range(4)]
+    retry_at = datetime(2026, 12, 21, 12, 3, 45, tzinfo=timezone.utc).timestamp()
+    app, _ = _app(
+        tmp_path,
+        buddy_turns=[[
+            ThinkingDelta("secret thought"), gates[0],
+            ToolCallStarted("Read", "c1", {"path": "hidden.txt"}), gates[1],
+            ToolCallFinished("Read", "c1", True), TextDelta("narration"), gates[2],
+            ModelRecoveryWait(Recovery(kind="minute", retry_at=retry_at)), gates[3],
+            ModelRecoveryWait(None),
+            TurnFinished("final answer", ()),
+        ]],
+    )
+    now = [100.0]
+    app._side._clock = lambda: now[0]
+
+    def status() -> list[str]:
+        # Rows of the live side view; none of them ever joins the transcript.
+        return [row.rstrip() for row in app._side.view.content.plain.splitlines()]
+
+    def line() -> str:
+        return (status() or [""])[-1]
+
+    async def scenario():
+        async with app.run_test(size=(96, 30)) as pilot:
+            # A failed step must still let the scripted turn drain before the app closes.
+            try:
+                app.execute_command("/buddy")
+                app.execute_command("/ask explain")
+                await wait_until(lambda: "thinking" in line(), pilot)
+                assert status() == ["✦ mentor", "│   ⠋ 0ms · thinking"]
+                now[0] += 14.2
+                await wait_until(lambda: "14.2s" in line(), pilot)
+                for gate, phase in ((gates[0], "reading"), (gates[1], "answering")):
+                    gate.set()
+                    await wait_until(lambda phase=phase: line().endswith(f"14.2s · {phase}"), pilot)
+                    assert "hidden.txt" not in line()
+                gates[2].set()
+                await wait_until(lambda: "retry at 2026-12-21T12:03:45Z" in line(), pilot)
+                assert "rate limit" in line()
+                gates[3].set()
+                await wait_until(lambda: "final answer" in transcript(app), pilot)
+                assert not app._side.active and not app._side.view.display
+                rendered = transcript(app)
+                for hidden in ("hidden.txt", "secret thought", "narration", "14.2s", "retry at"):
+                    assert hidden not in rendered
+            finally:
+                for gate in gates:
+                    gate.set()
+
+    asyncio.run(scenario())
+
+
 def test_model_buddy_sets_then_reverts_the_buddy_model(tmp_path, snow_config):
     """/model-buddy reuses the /model pickers and saves only the Buddy's choice."""
     first, second = make_grouped_entries(tmp_path)
