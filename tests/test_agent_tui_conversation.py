@@ -116,6 +116,33 @@ def test_scripted_turn_streams_transcript_in_order(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
+def test_folded_file_summary_stays_with_the_turn_that_changed_files(tmp_path: Path) -> None:
+    first, second = make_entries(tmp_path)
+    files = tuple(FileChange(f"doc-{i}.md", "modified") for i in range(28))
+    session = FakeTuiSession(first, [
+        [TurnFinished("Edited.", files)],
+        [TurnFinished("Nothing to do.", ())],
+    ])
+    app = make_app(tmp_path, {first.id: session}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 60)) as pilot:
+            await pilot.pause()
+            app._writer.visual_thinking = True
+            await _submit(app, pilot, "edit docs")
+            await _submit(app, pilot, "check status")
+            for expanded in (False, True):
+                if expanded:
+                    await pilot.press("ctrl+o")
+                earlier, current = "\n".join(page_blocks(app)).split("❯ check status")
+                assert earlier.count("Changed 28 files") == 1
+                assert ("doc-27.md" in earlier) == expanded
+                assert "Nothing to do." in current
+                assert "Changed" not in current and "doc-0.md" not in current
+
+    asyncio.run(scenario())
+
+
 def test_thinking_is_one_line_in_the_transcript_where_it_happened(tmp_path: Path) -> None:
     """Without the page (headless runs) the segment is one line, in order."""
     first, second = make_entries(tmp_path)

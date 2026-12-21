@@ -9,7 +9,7 @@ import stat
 import threading
 from collections import deque
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -215,7 +215,7 @@ class WorkspaceObserver:
         self._parked: dict[str, Snapshot] = {}  # Backgrounded commands awaiting exit
         self._foreground: Snapshot | None = None
         self._handoff: Callable[[str, Snapshot], None] | None = None
-        self._observing = 0
+        self._observing: set[str] = set()
         subscribe = getattr(background, "subscribe", None)
         self._unsubscribe = (
             subscribe(self._on_event) if root is not None and callable(subscribe) else None
@@ -237,14 +237,16 @@ class WorkspaceObserver:
             return
         assert self.root is not None
         with self._lock:
-            before = self._parked.pop(command_id, None)
-            if before is None:
+            before = self._parked.get(command_id)
+            if before is None or command_id in self._observing:
                 return
-            self._observing += 1
+            self._observing.add(command_id)
         try:
             after = _capture(self.root, before)
-            found = [(path, kind, after.files[path]) for path, kind in _diff(before, after)]
             with self._lock:
+                # A turn may have reported changes while we were scanning.
+                baseline = self._parked.pop(command_id)
+                found = [(path, kind, after.files[path]) for path, kind in _diff(baseline, after)]
                 for item in found:
                     self._pending.setdefault(item[0], (item[1], item[2]))
             if self.sink is not None:
@@ -252,7 +254,8 @@ class WorkspaceObserver:
                     self.sink(*item)
         finally:
             with self._lock:
-                self._observing -= 1
+                self._parked.pop(command_id, None)
+                self._observing.remove(command_id)
 
     def arm(self, before: Snapshot, handoff: Callable[[str, Snapshot], None]) -> None:
         """Announce the observation taken ahead of a foreground Bash call."""
@@ -268,6 +271,20 @@ class WorkspaceObserver:
         """Carry the handoff observation until the background command exits."""
         with self._lock:
             self._parked[command_id] = snapshot
+
+    def reported(self, stamps: dict[str, _Stamp]) -> None:
+        """Advance overlapping background windows only for files this turn reported."""
+        if not stamps:
+            return
+        with self._lock:
+            for command_id, before in self._parked.items():
+                # The handoff snapshot also serves as a cache for ongoing scans.
+                self._parked[command_id] = replace(before, files=before.files | stamps)
+            # An exit can also land between take_pending() and reconciliation.
+            for path, stamp in stamps.items():
+                pending = self._pending.get(path)
+                if pending is not None and pending[1] == stamp:
+                    del self._pending[path]
 
     def flush(self, command_ids: Sequence[str]) -> None:
         """Settle commands whose processes a cancelled turn already terminated."""
@@ -367,10 +384,11 @@ class TurnChanges:
                     self._writes.add(path)
                 else:
                     self._seen[path] = stamp
-                self._add(path, kind, stamp)
+                # Background exits already notified the parent at observation time.
+                self._entries.setdefault(path, kind)
         if not self._entries:
             return ()
-        return await asyncio.to_thread(self._reconcile)
+        return await asyncio.to_thread(self._reconcile, final)
 
     def abandon(self) -> None:
         """Forget a call left open by an exit path that reports nothing."""
@@ -416,24 +434,27 @@ class TurnChanges:
         if self._sink is not None:
             self._sink(path, kind, stamp)
 
-    def _reconcile(self) -> tuple[FileChange, ...]:
+    def _reconcile(self, final: bool) -> tuple[FileChange, ...]:
         """Drop entries that no longer differ from the turn's start."""
         with self._lock:
             entries = list(self._entries)
-        gone = [path for path in entries if not self._kept(path)]
+        kept = {path: stamp for path in entries if (stamp := self._changed_stamp(path))}
+        if final:
+            self._observer.reported(kept)
         with self._lock:
-            for path in gone:
-                del self._entries[path]
+            for path in entries:
+                if path not in kept:
+                    del self._entries[path]
             return tuple(FileChange(path, kind) for path, kind in self._entries.items())
 
-    def _kept(self, path: str) -> bool:
+    def _changed_stamp(self, path: str) -> _Stamp | None:
         baseline = self.baseline
         seen = self._seen.get(path)
         if seen is None and not (path in self._writes and _visible(self.root, path)):
             # Known only from a direct write that the scan cannot see.
-            return False
+            return None
         current = _current(self.root, path, seen)
         if current is None:
-            return False
+            return None
         old = baseline.files.get(path) if baseline is not None else None
-        return old is None or current.differs(old)
+        return current if old is None or current.differs(old) else None
