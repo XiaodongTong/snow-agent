@@ -1324,8 +1324,8 @@ def test_decision_discovery_uses_type_and_protocol_without_chat_folding(monkeypa
         {"id": "unknown-decision"},
         {"id": "fake-decision", "type": "chat"},
     ])
-    decisions = asyncio.run(discover_decisions("opencode-go", DecisionKey("test"), ()))
-    assert [d.model for d in decisions] == ["jev-1.14", "jev-1.16", "new-name"]
+    found = asyncio.run(discover_decisions("opencode-go", DecisionKey("test"), ()))
+    assert [d.model for d in found.models] == ["jev-1.14", "jev-1.16", "new-name"]
     chat = asyncio.run(discover_models(
         protocol="openai", base_url="https://example.com/v1", api_key="test",
     ))

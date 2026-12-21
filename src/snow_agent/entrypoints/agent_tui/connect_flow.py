@@ -42,6 +42,7 @@ class ConnectFlow:
             catalog_loader=self._app._catalog_loader,
             model_lister=self._app._model_lister,
             saver=self._app._provider_saver,
+            decision_catalog_loader=self._app._decision_catalog_loader,
             configured=frozenset(entry.provider for entry in self._app._entries),
             search=self._app._search_services,
             entries=tuple(self._app._entries),

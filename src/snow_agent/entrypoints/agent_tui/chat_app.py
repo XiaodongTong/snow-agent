@@ -58,6 +58,7 @@ from .pickers import (
     HistorySearchScreen,
 )
 from .plan_mode import PlanModeHost
+from .decision_setup import _default_decision_catalog_loader
 from .presentation import intensity_label, model_label, model_name, muted
 from .project_picker import ProjectCommand
 from .provider_setup import (
@@ -247,6 +248,7 @@ class AgentTuiApp(App[None]):
         catalog_loader: Callable[[], Any] = _default_catalog_loader,
         model_lister: Callable[..., Any] = _default_model_lister,
         provider_saver: Callable[..., Any] = _default_provider_saver,
+        decision_catalog_loader: Callable[[], Any] = _default_decision_catalog_loader,
         search_lister: Callable[[], dict[str, Any]] = _default_search_lister,
         search_adder: Callable[[str, str], dict[str, Any]] = _default_search_adder,
         search_default_setter: Callable[[str], dict[str, Any]] = _default_search_default_setter,
@@ -290,6 +292,7 @@ class AgentTuiApp(App[None]):
         self._catalog_loader = catalog_loader
         self._model_lister = model_lister
         self._provider_saver = provider_saver
+        self._decision_catalog_loader = decision_catalog_loader
         self._search_services = SearchServices(
             search_lister, search_adder, search_default_setter, search_remover
         )
