@@ -856,6 +856,18 @@ def _tmux_wait_pane(
     )
 
 
+def _tmux_wait_turn_done(reply: str, *, history: int = 0, timeout: float = 25.0) -> str:
+    """Wait for ``reply`` and for the turn to close.
+
+    The reply lands before the TUI finishes the turn (persisting, scrolling
+    into the scrollback, redrawing); the activity row leaves only then.
+    """
+    return _tmux_wait_pane(
+        reply, history=history, timeout=timeout,
+        ready=lambda pane: "running… · ctrl+c stop" not in pane,
+    )
+
+
 def _tmux_type(text: str, *, pause: float = 0.35) -> None:
     _tmux("send-keys", "-t", "inline", "-l", text)
     time.sleep(pause)
@@ -1097,7 +1109,7 @@ def test_tmux_scrollback_shares_terminal_history(tmp_path: Path) -> None:
         for index in range(1, _TURN_COUNT + 1):
             message = f"snow turn {index} please"
             _tmux_submit(message)
-            _tmux_wait_pane(f"echo: {message} (done)", history=500, timeout=20)
+            _tmux_wait_turn_done(f"echo: {message} (done)", history=500, timeout=20)
 
         # the first turn left the full page but stays in the scrollback
         visible = _tmux_capture()

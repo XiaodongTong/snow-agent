@@ -340,8 +340,6 @@ def test_integrated_multi_step_turn_groups_interleaved_thinking_and_tools(tmp_pa
     app = make_app(tmp_path, {first.id: session}, first, second)
 
     async def scenario() -> None:
-        # Tall enough for both opened groups to stay on the page: the first
-        # one takes 14 rows once its thinking and tool details are expanded.
         async with app.run_test(size=(100, 32)) as pilot:
             await pilot.pause()
             app._writer.visual_thinking = True
@@ -362,16 +360,18 @@ def test_integrated_multi_step_turn_groups_interleaved_thinking_and_tools(tmp_pa
             assert "  │ ✓ Bash pytest · exit 0 · 400ms" in blocks[3]
             assert "All fixed and tested." in blocks[4]
 
-            # ctrl+o opens both groups; dropped retry thinking is absent.
+            # ctrl+o opens both groups; dropped retry thinking is absent. The
+            # redraw overflows the page, so the oldest blocks move into the
+            # scrollback: check the whole terminal buffer, each row once.
             await pilot.press("ctrl+o")
             await pilot.pause()
-            expanded = "\n".join(_page_blocks(app))
-            assert "locate files" in expanded
-            assert "now edit and test" in expanded
+            page = "\n".join(_page_blocks(app))
+            expanded = f"{_SGR_RE.sub('', app.transcript_text)}\n{page}"
+            for needle in ("locate files", "now edit and test", "✓ Glob *.py · 1 file"):
+                assert expanded.count(needle) == 1, needle
+            assert "✓ Bash pytest · exit 0 · 400ms" in page
             assert "partial dropped thought" not in expanded
-            assert "✓ Glob *.py · 1 file" in expanded
             assert "✓ Edit app.py · +1 -1" in expanded
-            assert "✓ Bash pytest · exit 0 · 400ms" in expanded
 
             app._turn_tail.flush()
             lines = transcript_lines(app)
