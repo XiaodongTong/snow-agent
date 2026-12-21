@@ -82,7 +82,8 @@ def test_activity_group_keeps_recent_tool_window_on_settle() -> None:
     assert len(live_lines) == 5
     assert group.needs_clock() is True
 
-    # The last result replaces the spinner before the group settles.
+    # The last result lands with no call in flight, and the run goes on: the
+    # header stays live until the answer settles the group.
     clock.now += 0.3
     group.finish_tool(
         "c4",
@@ -90,10 +91,12 @@ def test_activity_group_keeps_recent_tool_window_on_settle() -> None:
         "✓ Read file4.py · ok\n  ╰─ ok\n",
         {"name": "Read", "ok": True, "envelope": {"ok": True, "data": {}}},
     )
-    assert group.needs_clock() is False
+    assert group.needs_clock() is True and group.tick()
     completed = group.lines(90)
+    assert completed[0].split()[1] in SPINNER_FRAMES and "Running · 5 steps · 1.3s" in completed[0]
     assert completed[-1] == "  │ ✓ Read file4.py · ok"
     group.settle()
+    assert group.needs_clock() is False
     clock.now += 5
     settled_lines = group.lines(90)
     assert settled_lines[0] == "▾ ● Finished · 5 steps · 1.3s  inspecting render modules  (ctrl+o)"
@@ -137,8 +140,34 @@ def test_settle_preserves_wrapped_read_and_bash_rows() -> None:
     assert before[1] == "  │ … 3 earlier (1 search · 1 read · 1 bas…"
     assert all(row.cell_len <= 43 for row in group.rich_lines(44))
     group.settle()
-    assert group.lines(44) == [before[0].replace("Running", "Finished"), *before[1:]]
+    assert group.lines(44) == ["▾ ● " + before[0].split(" ", 2)[2].replace("Running", "Finished"), *before[1:]]
     assert group.commit(44).splitlines() == group.lines(44)
+
+
+def test_running_header_keeps_its_clock_between_tool_batches() -> None:
+    """No call is in flight and the run goes on: the header keeps its spinner and
+    clock while the model thinks, and only the settle makes it static."""
+    clock = _FakeClock()
+    group = ActivityGroup(clock=clock)
+    group.finish_tool("r1", "✓ Read a.py · 10 B", "✓ Read a.py · 10 B", {"name": "Read"})
+    group.ensure_open_thinking().reel.push("checking the next step\n")
+
+    assert group.lines(80) == ["▾ ⠋ Running · 1 step  checking the next step", "  │ ✓ Read a.py · 10 B"]
+    assert group.needs_clock() and group.tick()
+    clock.now += 0.26
+    assert group.lines(80) == [
+        "▾ ⠹ Running · 1 step · 260ms  checking the next step",
+        "  │ ✓ Read a.py · 10 B",
+    ]
+    # The page animates; the rows that leave for the scrollback do not.
+    assert group.commit(80).splitlines() == [
+        "▾ ● Running · 1 step · 260ms  checking the next step",
+        "  │ ✓ Read a.py · 10 B",
+    ]
+
+    group.settle()
+    assert not group.needs_clock() and not group.tick()
+    assert group.lines(80)[0] == "▾ ● Finished · 1 step · 260ms  checking the next step  (ctrl+o)"
 
 
 def test_running_rows_animate_together_and_preserve_styled_text() -> None:

@@ -8,7 +8,8 @@ shares a single top-level :class:`ActivityGroup` block on the live page:
   quiet one-line reel.
 - Once any tool call joins the run, the block renders a live dynamic header
   (spinner, step count, elapsed time, and latest thinking preview) over a
-  bounded sliding window of recent tool rows.
+  bounded sliding window of recent tool rows. The header stays live between
+  tool batches too, while the model thinks or its next output is on its way.
 - When the run settles (answer text, steer, Plan card, or turn end), it
   keeps the same window and preview, with a static status and elapsed time.
   Only calls outside the window need highlights in the earlier-call summary.
@@ -253,11 +254,6 @@ class ActivityGroup:
     def owns_call(self, call_id: str) -> bool:
         return bool(call_id and call_id in self._tools_by_id)
 
-    def _in_flight_count(self) -> int:
-        return sum(
-            1 for item in self._items if isinstance(item, ToolActivityItem) and not item.finished
-        )
-
     def _tools(self) -> list[ToolActivityItem]:
         return [item for item in self._items if isinstance(item, ToolActivityItem)]
 
@@ -346,15 +342,17 @@ class ActivityGroup:
     def needs_clock(self) -> bool:
         if self.settled:
             return False
-        if self._open_thinking is not None and self._open_thinking.reel.busy():
+        if self.has_tools:
+            # Between tool batches the model thinks or its next output is on
+            # the way: the run goes on, so the header stays live.
             return True
-        return self.has_tools and self._in_flight_count() > 0
+        return self._open_thinking is not None and self._open_thinking.reel.busy()
 
     def tick(self) -> bool:
         changed = False
         if self._open_thinking is not None and self._open_thinking.reel.tick():
             changed = True
-        if not self.settled and self.has_tools and self._in_flight_count() > 0:
+        if not self.settled and self.has_tools:
             changed = True
         return changed
 
@@ -528,11 +526,9 @@ class ActivityGroup:
                     rows.extend(item.rich_lines(width))
             return rows
 
-        frame = (
-            self._spinner_frame()
-            if for_page and not self.settled and self._in_flight_count()
-            else None
-        )
+        # The header keeps its spinner until the run settles, whether or not
+        # a call is in flight; only the page animates, the scrollback does not.
+        frame = self._spinner_frame() if for_page and not self.settled else None
         # Rows never reach the last column on the page, and the scrollback
         # keeps the rows the page showed.
         row_width = page_width(width)
