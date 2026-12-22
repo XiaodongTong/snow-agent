@@ -113,9 +113,14 @@ def machine_locks_dir(
     return machine_locks
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def snow_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Isolated configuration directory via SNOW_AGENT_CONFIG_DIR."""
+    """Isolated configuration directory via SNOW_AGENT_CONFIG_DIR.
+
+    Every test gets one, so state written to the configuration directory
+    during a test (input history, caches, materialised skills) never reaches
+    the real one. A test that needs another directory sets the variable again.
+    """
     config_dir = tmp_path / "config"
     monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_dir))
     return config_dir

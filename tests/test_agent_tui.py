@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,7 @@ from _agent_tui_harness import (
 )
 from snow_agent import __version__ as snow_agent_version
 from snow_agent.core import model_transport
+from snow_agent.core.agent_input_history import append_input_history
 from snow_agent.core.agent_loop import (
     TextDelta,
     TurnCancelled,
@@ -38,6 +40,7 @@ from snow_agent.core.agent_loop import (
     TurnFinished,
 )
 from snow_agent.core.agent_models import ModelEntry
+from snow_agent.core.agent_runtime import SessionInfo, SessionSwitched
 from snow_agent.core.agent_tools import FileChange, WorkspaceTools
 from snow_agent.entrypoints import tui
 from snow_agent.entrypoints.agent_tui.commands import CHAT_COMMANDS
@@ -852,6 +855,69 @@ def test_up_down_move_cursor_inside_multiline_draft(tmp_path: Path) -> None:
 
     asyncio.run(scenario())
 
+
+
+def test_input_history_persists_per_workspace_across_chats(tmp_path: Path) -> None:
+    first, second = make_entries(tmp_path)
+    script = [[TurnFinished("a", ())], [TurnFinished("b", ())]]
+
+    async def send_two(app: Any) -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app.query_one("#input", TextArea).focus()
+            for text in ("first message", "second message"):
+                await type_text(pilot, text)
+                await press_enter_and_finish(app, pilot)
+
+    session = FakeTuiSession(first, script)
+    asyncio.run(send_two(make_app(tmp_path, {first.id: session}, first, second)))
+    history_file = Path(os.environ["SNOW_AGENT_CONFIG_DIR"]) / "input-history.jsonl"
+    assert history_file.stat().st_mode & 0o777 == 0o600
+
+    # a later chat in the same workspace recalls what was sent before
+    app = make_app(tmp_path, {first.id: FakeTuiSession(first, [])}, first, second)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            box = app.query_one("#input", TextArea)
+            box.focus()
+            await pilot.press("up")
+            await pilot.pause()
+            assert box.text == "second message"
+            await pilot.press("up")
+            await pilot.pause()
+            assert box.text == "first message"
+            await pilot.press("down")
+            await pilot.pause()
+            assert box.text == "second message"
+            await pilot.press("down")
+            await pilot.pause()
+            assert box.text == ""  # past the newest: the draft left before recalling
+            # switching to another workspace brings in its own history
+            other = tmp_path / "other-ws"
+            append_input_history(other, "elsewhere")
+            app._on_buddy_runtime_event(
+                SessionSwitched(
+                    None,
+                    SessionInfo(
+                        session_id=None, cwd=other, entry=first, thinking=None,
+                        persisted=False, resumed=False, turn_count=0,
+                    ),
+                    None,
+                    False,
+                    "project",
+                )
+            )
+            await pilot.pause()
+            await pilot.press("up")
+            await pilot.pause()
+            assert box.text == "elsewhere"
+            await pilot.press("down")
+            await pilot.pause()
+            assert box.text == ""
+
+    asyncio.run(scenario())
 
 
 def test_ctrl_r_search_brings_result_and_esc_keeps_draft(tmp_path: Path) -> None:

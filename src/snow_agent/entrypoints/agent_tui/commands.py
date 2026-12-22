@@ -203,7 +203,7 @@ KEY_HELP = [
     ("ctrl+o", "Toggle tool and thinking details"),
     ("ctrl+t", "Toggle final-only output · also /view"),
     ("shift+tab", "Switch between Auto and Plan mode"),
-    ("↑/↓", "Move the cursor or recall drafts and pending items"),
+    ("↑/↓", "Move the cursor · at the edge, recall earlier messages and pending items"),
     ("pageup/pagedown", "Move the draft cursor"),
     ("ctrl+end", "Move to the end of the draft"),
     ("ctrl+w", "Delete the preceding word"),

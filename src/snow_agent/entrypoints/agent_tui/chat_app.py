@@ -33,6 +33,7 @@ from ...core.agent_buddies import (
 )
 from ...core.agent_decisions import load_decision_model
 from ...core.agent_images import images_of, prompt_tail
+from ...core.agent_input_history import append_input_history, load_input_history
 from ...core.agent_plan import PLAN
 from ...core.agent_runtime import SessionSwitched, TurnCommitted
 from ...core.agent_usage import resolve_context_window
@@ -311,6 +312,7 @@ class AgentTuiApp(App[None]):
         self._queue_view = Static("", id="queue-view", markup=False)
         self._command_menu = Static("", id="command-menu", markup=False)
         self._input = ChatInput(self, self._command_menu, id="input")
+        self._input.load_history(load_input_history(self._workspace))
         self._composer = Horizontal(
             Static("❯", id="input-prompt", markup=False), self._input, id="composer"
         )
@@ -942,7 +944,11 @@ class AgentTuiApp(App[None]):
 
     def _on_buddy_runtime_event(self, event: Any) -> None:
         if isinstance(event, SessionSwitched):
-            self._workspace = Path(event.info.cwd).expanduser().resolve()
+            workspace = Path(event.info.cwd).expanduser().resolve()
+            if workspace != self._workspace.expanduser().resolve():
+                # another workspace has its own input history
+                self._input.load_history(load_input_history(workspace))
+            self._workspace = workspace
             self._restore_buddies()
             self._session_changed()
             return
@@ -1107,6 +1113,9 @@ class AgentTuiApp(App[None]):
 
     def recall_queued(self) -> str | None:
         return self._chat.recall_queued()
+
+    def record_input_history(self, text: str) -> None:
+        append_input_history(self._workspace, text)
 
     def resume_queue(self) -> None:
         if (self.turn_running or self.request_paused) and not self._chat.goal_running:

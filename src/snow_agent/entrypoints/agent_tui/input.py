@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -12,6 +13,7 @@ from textual.binding import Binding
 from textual.widgets import Static, TextArea
 
 from ...core.agent_images import images_of, prompt_slice
+from ...core.agent_input_history import INPUT_HISTORY_LIMIT
 from .clipboard import ClipboardError, read_image, read_terminal_image, terminal_image_path
 from .commands import CHAT_COMMANDS, side_command
 from .image_input import ImageTextArea
@@ -49,6 +51,7 @@ class ChatInputActions(Protocol):
     def execute_command(self, text: str) -> None: ...
     def submit_message(self, text: str) -> None: ...
     def submit_queue(self, text: str) -> None: ...
+    def record_input_history(self, text: str) -> None: ...
     def promote_queued(self) -> bool: ...
     def recall_queued(self) -> str | None: ...
     def resume_queue(self) -> None: ...
@@ -403,12 +406,19 @@ class ChatInput(ImageTextArea):
         self._refresh_height()
 
     def record_history(self, text: str) -> None:
+        """Keep a sent or cleared draft for recall; new entries also go to disk."""
         if text and (
             not self.draft_history or self.draft_history[-1] != text
             or images_of(self.draft_history[-1]) != images_of(text)
         ):
             self.draft_history.append(text)
-            del self.draft_history[:-200]
+            del self.draft_history[:-INPUT_HISTORY_LIMIT]
+            self._actions.record_input_history(text)
+
+    def load_history(self, texts: Sequence[str]) -> None:
+        """Replace the recallable drafts, as when the workspace changes."""
+        self.draft_history = list(texts)
+        self.reset_recall()
 
     def reset_recall(self) -> None:
         self._hist_pos = None
