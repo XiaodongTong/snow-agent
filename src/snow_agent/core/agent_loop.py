@@ -813,7 +813,7 @@ class AgentSession:
                             if isinstance(event, ToolCallStarted):
                                 yield event
                                 if event.arguments is not None and not self._cancel_event.is_set():
-                                    await changes.before_tool(event.name)
+                                    await changes.before_tool(event.name, event.arguments)
                                 continue
                             call = batch[event.index]
                             duration_ms = timer.record_tool(event.start, event.end)

@@ -18,6 +18,8 @@ import copy
 import json
 import os
 import re
+import subprocess
+import sys
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
@@ -3676,3 +3678,116 @@ def test_foreign_write_after_a_held_bash_call_is_not_reported(tmp_path, monkeypa
     assert not (repo / "ran.txt").exists() and not (repo / "web" / "new").exists()
     assert events[-1].files == ()
     assert (repo / "foreign.txt").read_text(encoding="utf-8") == "other process"
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(repo), *args], check=True, capture_output=True, timeout=30
+    )
+
+
+def _committed_repo(path: Path) -> Path:
+    """A repository on ``main`` with one committed file and a usable identity."""
+    path.mkdir(parents=True)
+    _git(path, "init", "-q", "-b", "main")
+    for key, value in (
+        ("user.name", "Test"), ("user.email", "test@example.com"), ("commit.gpgsign", "false"),
+    ):
+        _git(path, "config", key, value)
+    (path / "tracked.txt").write_text("one", encoding="utf-8")
+    _git(path, "add", "-A")
+    _git(path, "commit", "-q", "-m", "base")
+    return path
+
+
+def test_git_syncs_and_commits_leave_the_turn_list(tmp_path, monkeypatch):
+    """Files that differ from the turn's start only because HEAD moved are clean
+    afterwards and are not listed; what the turn leaves uncommitted still is."""
+    repo = _committed_repo(tmp_path / "repo")
+    _git(repo, "checkout", "-q", "-b", "feature")
+    (repo / "tracked.txt").write_text("two", encoding="utf-8")
+    (repo / "added.txt").write_text("new", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "feature")
+    (repo / "notes.txt").write_text("mine", encoding="utf-8")  # The user's own pending file
+    origin = tmp_path / "origin.git"
+    _git(tmp_path, "init", "-q", "--bare", str(origin))
+    _git(repo, "remote", "add", "origin", str(origin))
+    _git(repo, "push", "-q", "origin", "feature")
+    _git(repo, "checkout", "-q", "main")
+
+    def edit(text: str) -> str:
+        write = f"import pathlib; pathlib.Path('tracked.txt').write_text('{text}')"
+        return f"{sys.executable} -c \"{write}\""
+
+    tracked = FileChange("tracked.txt", "modified")
+    turns = [
+        (["git checkout -q feature"], ()),
+        (["git checkout -q main"], ()),
+        (["git pull -q origin feature"], ()),
+        ([edit("three")], (tracked,)),
+        ([edit("four"), "git commit -q -am done"], ()),
+        (["git stash -q -u", "git stash pop -q"], ()),
+    ]
+    session, _, _ = _make_session(repo, monkeypatch, [
+        event
+        for commands, _ in turns
+        for event in (
+            _tool_request(*[
+                AdapterToolCall(command, "Bash", {"command": command}) for command in commands
+            ]),
+            _final("done"),
+        )
+    ])
+    for _, files in turns:
+        assert _collect(session)[-1].files == files
+    status = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain"], capture_output=True, text=True,
+        check=True, timeout=30,
+    ).stdout
+    assert status == "?? notes.txt\n"
+    assert (repo / "tracked.txt").read_text(encoding="utf-8") == "four"
+
+
+def _late_foreign_writer(root: Path, name: str, delay: float) -> subprocess.Popen:
+    """Another process that creates ``name`` under ``root`` after ``delay`` seconds."""
+    return subprocess.Popen([
+        sys.executable, "-c",
+        "import sys, time; from pathlib import Path; time.sleep(float(sys.argv[2]));"
+        "Path(sys.argv[1], sys.argv[3]).write_text('other process', encoding='utf-8')",
+        str(root), str(delay), name,
+    ])
+
+
+def test_readonly_bash_leaves_foreign_writes_unattributed(tmp_path, monkeypatch):
+    """A command that can only read opens no observation: a file another process
+    writes while it runs is not the turn's. An opaque command's own write still is."""
+    writer = _late_foreign_writer(tmp_path, "foreign.txt", 0.3)
+    readonly = AdapterToolCall("look", "Bash", {"command": "sleep 1"})
+    opaque = AdapterToolCall("write", "Bash", {"command": "sh -c 'echo own > own.txt'"})
+    try:
+        session, _, _ = _make_session(tmp_path, monkeypatch, [
+            _tool_request(readonly), _final("looked"),
+            _tool_request(opaque), _final("wrote"),
+        ])
+        assert _collect(session)[-1].files == ()
+        assert (tmp_path / "foreign.txt").read_text(encoding="utf-8") == "other process"
+        assert _collect(session)[-1].files == (FileChange("own.txt", "created"),)
+    finally:
+        writer.wait(timeout=10)
+
+
+def test_nested_repository_changes_follow_its_own_status(tmp_path, monkeypatch):
+    """A repository inside the workspace is asked on its own: its edit stays
+    listed until committed there, which the outer repository knows nothing about."""
+    repo = _committed_repo(tmp_path / "repo")
+    _committed_repo(repo / "vendor" / "lib")
+    target = "vendor/lib/tracked.txt"
+    first = AdapterToolCall("first", "Bash", {"command": f"printf changed > {target}"})
+    second = AdapterToolCall("second", "Bash", {"command": f"printf final > {target}"})
+    commit = AdapterToolCall("commit", "Bash", {"command": "git -C vendor/lib commit -qam nested"})
+    session, _, _ = _make_session(repo, monkeypatch, [
+        _tool_request(first), _final("edited"), _tool_request(second, commit), _final("committed"),
+    ])
+    assert _collect(session)[-1].files == (FileChange(target, "modified"),)
+    assert _collect(session)[-1].files == ()
