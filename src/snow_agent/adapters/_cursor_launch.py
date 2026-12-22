@@ -22,8 +22,8 @@ def _drain_stderr(stream, tail: bytearray) -> None:
         del tail[:-_TAIL_BYTES]
 
 
-def main() -> int:
-    argv = sys.argv[1:]
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
     # The supervisor is the process-group leader recorded by the worker.
     # Its child inherits that group, and exec preserves the leader on retry.
     with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:

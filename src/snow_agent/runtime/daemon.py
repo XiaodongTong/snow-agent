@@ -34,6 +34,7 @@ from ..core import daemon_state, delegation, task_archive, task_locks
 from ..core.daemon_state import read_pid_file
 from ..core.errors import SnowError
 from ..core.pairing import lan_addresses
+from ..core.runtime_exec import module_command
 from ..core.task_store import TASK_STATES, TaskStore
 from ..core.util import process_alive
 
@@ -163,7 +164,7 @@ class DaemonControl:
             os.chmod(log_path, 0o600)
         except OSError:
             pass
-        argv = [sys.executable, "-m", "snow_agent.runtime.daemon", "--run"]
+        argv = module_command("snow_agent.runtime.daemon", "--run")
         if port is not None:
             argv += ["--port", str(port)]
         try:
@@ -258,7 +259,7 @@ def _spawn_worker(store: TaskStore, task: dict[str, Any]) -> int:
         pass
     try:
         proc = subprocess.Popen(
-            [sys.executable, "-m", "snow_agent.runtime.worker", task["task_id"]],
+            module_command("snow_agent.runtime.worker", task["task_id"]),
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=subprocess.STDOUT,

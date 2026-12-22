@@ -18,6 +18,7 @@ from typing import Any
 
 from . import task_git
 from .errors import SnowError
+from .runtime_exec import is_frozen
 
 EVIDENCE_SCHEMA_VERSION = 1
 MAX_INPUT_BYTES = 256 * 1024
@@ -302,9 +303,12 @@ def dev_checkout() -> bool:
 def cli_invocation() -> list[str]:
     """CLI entry referenced inside agent prompts and generated scripts.
 
-    A released install presents ``snow-agent``. An editable checkout keeps the
+    A frozen standalone binary presents itself directly. A released Python
+    install presents ``snow-agent``. An editable checkout keeps the
     interpreter-pinned ``python -m snow_agent`` so the report runs this tree.
     """
+    if is_frozen():
+        return [sys.executable]
     if not dev_checkout() and shutil.which("snow-agent"):
         return ["snow-agent"]
     return [sys.executable or shutil.which("python3") or "python3", "-m", "snow_agent"]

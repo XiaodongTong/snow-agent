@@ -5,16 +5,18 @@ on:
     tags:
       - "v*"
 
-# 两个 scope 必须在同一级 permissions 声明：permissions 块内未列出的 scope 一律归 none，
-# 若只在 job 级写 id-token: write 会把 contents 覆盖归零，checkout 拉取本仓库报 Repository not found。
 permissions:
   contents: read
-  # PyPI Trusted Publishing：以 OIDC 换取发布凭据，仓库无需存放 token
-  id-token: write
 
 jobs:
   publish-pypi:
     runs-on: ubuntu-latest
+    # 两个 scope 必须在同一级 permissions 声明：permissions 块内未列出的 scope 一律归 none，
+    # 若只写 id-token: write 会把 contents 覆盖归零，checkout 拉取本仓库报 Repository not found。
+    permissions:
+      contents: read
+      # PyPI Trusted Publishing：以 OIDC 换取发布凭据，仓库无需存放 token
+      id-token: write
     steps:
       - uses: actions/checkout@v4
 
@@ -45,3 +47,86 @@ jobs:
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
+
+  build-standalone:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: macos-latest
+            target: macos-arm64
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check tag matches package version
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PKG_VERSION="$(grep -E '^__version__ = "[0-9]+\.[0-9]+\.[0-9]+"$' src/snow_agent/__init__.py | sed -E 's/^__version__ = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/')"
+          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+            echo "tag 版本 ($TAG_VERSION) 与包版本 ($PKG_VERSION) 不一致，停止构建。" >&2
+            exit 1
+          fi
+
+      - name: Install runtime and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install . pyinstaller
+
+      - name: Build and smoke-test standalone executable
+        run: >
+          python script/build_standalone.py
+          --mode onedir
+          --target "${{ matrix.target }}"
+          --output-dir dist-standalone
+
+      - name: Upload standalone archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: standalone-${{ matrix.target }}
+          path: dist-standalone/*
+
+  publish-github-release:
+    needs: [publish-pypi, build-standalone]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download standalone archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: standalone-*
+          path: dist-standalone
+          merge-multiple: true
+
+      - name: Assemble checksums
+        run: |
+          cat dist-standalone/*.sha256 | sort -k2 > dist-standalone/SHA256SUMS.txt
+          cat dist-standalone/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" \
+              dist-standalone/*.tar.gz \
+              dist-standalone/SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              dist-standalone/*.tar.gz \
+              dist-standalone/SHA256SUMS.txt \
+              --title "$GITHUB_REF_NAME" \
+              --generate-notes
+          fi

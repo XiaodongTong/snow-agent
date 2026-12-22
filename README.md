@@ -70,6 +70,8 @@ snow-agent --version
 snow-agent upgrade    # 与 pip install --upgrade snow-agent 等价
 ```
 
+也可以直接从 [GitHub Releases](https://github.com/XiaodongTong/snow-agent/releases) 下载免 Python 环境的独立可执行压缩包（`snow-agent-v<version>-<linux-x86_64|macos-arm64>.tar.gz`），解压后直接运行其中的 `snow` / `snow-agent`（附 `SHA256SUMS.txt` 校验文件）。
+
 ---
 
 ## 快速开始

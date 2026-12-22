@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import signal
-import sys
 from typing import Any
 
 from ..core.agent_adapters import AgentStartSpec, ProbeResult
@@ -12,6 +11,7 @@ from ..core.agent_models import describe_models, load_models_config, read_api_ke
 from ..core.agent_session_store import SessionStore
 from ..core.errors import SnowError
 from ..core.model_selection import ModelSelection
+from ..core.runtime_exec import module_command
 from ._process import JsonlProcess, spawn_jsonl_agent
 
 # agent run handles SIGINT by stopping its tool processes, including background Bash.
@@ -138,16 +138,14 @@ class SnowAdapter:
         return self._launch(spec, session_id)
 
     def _launch(self, spec: AgentStartSpec, session_id: str | None) -> JsonlProcess:
-        argv = [
-            sys.executable,
-            "-m",
+        argv = module_command(
             "snow_agent",
             "agent",
             "run",
             "--cwd",
             str(spec.cwd),
             "--json",
-        ]
+        )
         if session_id:
             argv.extend(["--session", session_id])
         # A paused request already holds the prompt and paired tool results.
