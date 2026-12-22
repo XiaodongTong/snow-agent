@@ -423,6 +423,55 @@ def test_inline_idle_stream_is_silent_and_the_cursor_stays_drawn(tmp_path: Path)
         endpoints.stop()
 
 
+def test_inline_up_arrow_recalls_a_message_sent_in_an_earlier_chat(tmp_path: Path) -> None:
+    """Input history outlives the chat: ↑ in a later chat recalls what was sent.
+
+    The first process sends one message and exits. The next process in the
+    same workspace starts with an empty draft; ↑ fills it with the earlier
+    text, ↓ past the newest empties it again, and the recalled draft submits
+    like a typed one.
+    """
+    endpoints = LocalEndpoints()
+    config_dir = tmp_path / "config"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    env = _chat_env(config_dir, endpoints)
+
+    cli = PtyCli(["agent", "chat"], env=env, cwd=workspace)
+    try:
+        cli.wait_for("/workspace")
+        _submit(cli, "earlier chat message")
+        _wait_plain(cli, "echo: earlier chat message (done)")
+        _submit(cli, "/exit")
+        exit_code = cli.wait_exit(timeout=10)
+        assert exit_code == 0, f"/exit ended with {exit_code}"
+    finally:
+        cli.close()
+    history = (config_dir / "input-history.jsonl").read_text(encoding="utf-8")
+    assert [json.loads(line)["text"] for line in history.splitlines()] == ["earlier chat message"]
+
+    cli = PtyCli(["agent", "chat"], env=env, cwd=workspace)
+    try:
+        _wait_plain_after(cli, _IDLE_FRAME_RE, 0)
+        _press(cli, "\x1b[A")  # ↑: the newest message of this workspace
+        cli.wait_for("❯ earlier chat message")
+        settled = len(cli.raw_output())
+        _press(cli, "\x1b[B")  # ↓ past the newest: the draft left before recalling
+        cli.wait_for("❯ Message Snow", after=settled)
+        settled = len(cli.raw_output())
+        _press(cli, "\x1b[A")
+        cli.wait_for("❯ earlier chat message", after=settled)
+        cli.send("\r")
+        _wait_plain(cli, "echo: earlier chat message (done)")
+        _submit(cli, "/exit")
+        exit_code = cli.wait_exit(timeout=10)
+        assert exit_code == 0, f"/exit ended with {exit_code}"
+        _assert_clean_exit_tail(cli.raw_output())
+    finally:
+        cli.close()
+        endpoints.stop()
+
+
 def test_inline_streamed_turn_order_tool_call_and_files_note(tmp_path: Path) -> None:
     """One real streamed turn in the raw stream, then the double-ctrl+c exit.
 
