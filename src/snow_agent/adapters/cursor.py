@@ -8,7 +8,6 @@ import re
 import shutil
 import signal
 import subprocess
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,6 +27,7 @@ from ..core.errors import SnowError
 from ..core.model_catalog import parse_cursor_catalog
 from ..core.model_ids import split_flat_model_id
 from ..core.model_selection import ModelSelection, write_selection
+from ..core.runtime_exec import module_command
 from ._process import JsonlProcess, spawn_jsonl_agent
 
 STOP_SEQUENCE = ((signal.SIGTERM, 10.0), (signal.SIGKILL, 5.0))
@@ -307,7 +307,7 @@ class CursorAdapter:
 
     def _spawn(self, argv: list[str], spec: AgentStartSpec) -> CursorProcess:
         if argv[-3] == "--add-dir":
-            argv = [sys.executable, "-m", "snow_agent.adapters._cursor_launch", *argv]
+            argv = module_command("snow_agent.adapters._cursor_launch", *argv)
         return spawn_jsonl_agent(
             argv,
             spec,

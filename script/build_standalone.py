@@ -1,0 +1,234 @@
+"""Build and smoke-test a standalone PyInstaller executable for snow-agent."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def package_version() -> str:
+    init_py = ROOT / "src" / "snow_agent" / "__init__.py"
+    for line in init_py.read_text(encoding="utf-8").splitlines():
+        if line.startswith("__version__ = "):
+            return line.split('"', 2)[1]
+    raise SystemExit(f"Could not parse __version__ from {init_py}")
+
+
+def platform_tag() -> str:
+    system = platform.system().lower()
+    os_name = {"darwin": "macos", "linux": "linux"}.get(system, system)
+    machine = platform.machine().lower()
+    arch = {
+        "x86_64": "x86_64",
+        "amd64": "x86_64",
+        "arm64": "arm64",
+        "aarch64": "arm64",
+    }.get(machine, machine)
+    return f"{os_name}-{arch}"
+
+
+def _entry_script(path: Path) -> None:
+    path.write_text(
+        "from __future__ import annotations\n"
+        "import sys\n"
+        "from snow_agent.entrypoints.cli import main\n"
+        "\n"
+        "if __name__ == '__main__':\n"
+        "    raise SystemExit(main())\n",
+        encoding="utf-8",
+    )
+
+
+def build_bundle(
+    *,
+    mode: str,
+    dist_dir: Path,
+    work_dir: Path,
+    pyinstaller_python: Path,
+) -> Path:
+    entry = work_dir / "_snow_entry.py"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    _entry_script(entry)
+
+    cmd = [
+        str(pyinstaller_python),
+        "-m",
+        "PyInstaller",
+        "--noconfirm",
+        "--clean",
+        f"--{mode}",
+        "--name",
+        "snow",
+        "--distpath",
+        str(dist_dir),
+        "--workpath",
+        str(work_dir / "build"),
+        "--specpath",
+        str(work_dir),
+        "--paths",
+        str(ROOT / "src"),
+        "--collect-submodules",
+        "snow_agent",
+        "--collect-data",
+        "snow_agent",
+        "--collect-data",
+        "textual",
+        "--collect-submodules",
+        "textual.widgets",
+        "--collect-submodules",
+        "rich._unicode_data",
+        "--copy-metadata",
+        "anthropic",
+        "--copy-metadata",
+        "openai",
+        "--copy-metadata",
+        "textual",
+        "--copy-metadata",
+        "httpx2",
+        "--exclude-module",
+        "pytest",
+        "--exclude-module",
+        "_pytest",
+        "--exclude-module",
+        "ruff",
+        str(entry),
+    ]
+    subprocess.run(cmd, cwd=ROOT, check=True)
+    if mode == "onefile":
+        return dist_dir / "snow"
+    return dist_dir / "snow" / "snow"
+
+
+def smoke_test(binary: Path, expected_version: str) -> None:
+    binary = binary.resolve()
+    with tempfile.TemporaryDirectory(prefix="snow-standalone-smoke-") as tmp:
+        tmp_path = Path(tmp)
+        config_dir = tmp_path / "config"
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"}
+        }
+        env["SNOW_AGENT_CONFIG_DIR"] = str(config_dir)
+
+        def run_snow(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [str(binary), *args],
+                cwd=tmp_path,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
+            )
+
+        ver = run_snow("--version").stdout.strip()
+        if expected_version not in ver:
+            raise SystemExit(f"Expected version {expected_version!r} in {ver!r}")
+
+        for cmd in (
+            ("agent", "chat", "--help", "--json"),
+            ("doctor", "--json"),
+            ("delegate", "targets", "--json"),
+            ("agent", "providers", "--json"),
+            ("init", "--json"),
+        ):
+            out = run_snow(*cmd).stdout
+            parsed = json.loads(out)
+            if not isinstance(parsed, dict):
+                raise SystemExit(f"snow {' '.join(cmd)} did not return a JSON object")
+
+        # Verify frozen internal-module subprocess dispatch via daemon start/status/stop.
+        started = json.loads(run_snow("daemon", "start", "--json").stdout)
+        try:
+            if not started.get("started"):
+                raise SystemExit(f"daemon failed to start: {started}")
+            status = json.loads(run_snow("daemon", "status", "--json").stdout)
+            if not status.get("running"):
+                raise SystemExit(f"daemon status not running: {status}")
+        finally:
+            run_snow("daemon", "stop", "--json")
+
+    print(f"Standalone smoke test passed for {binary} (v{expected_version}).")
+
+
+def package_archive(
+    *,
+    mode: str,
+    dist_dir: Path,
+    output_dir: Path,
+    version: str,
+    target_tag: str,
+) -> Path:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    stem = f"snow-agent-v{version}-{target_tag}"
+    archive_path = output_dir / f"{stem}.tar.gz"
+    with tempfile.TemporaryDirectory(prefix="snow-stage-") as stage:
+        stage_root = Path(stage) / stem
+        stage_root.mkdir(parents=True)
+        if mode == "onefile":
+            shutil.copy2(dist_dir / "snow", stage_root / "snow")
+        else:
+            shutil.copytree(dist_dir / "snow", stage_root, dirs_exist_ok=True, symlinks=True)
+        (stage_root / "snow").chmod(0o755)
+        alias = stage_root / "snow-agent"
+        if alias.exists() or alias.is_symlink():
+            alias.unlink()
+        alias.symlink_to("snow")
+        with tarfile.open(archive_path, "w:gz") as tar:
+            tar.add(stage_root, arcname=stem)
+
+    digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+    checksum_path = output_dir / f"{archive_path.name}.sha256"
+    checksum_path.write_text(f"{digest}  {archive_path.name}\n", encoding="utf-8")
+    print(f"Packaged {archive_path} ({archive_path.stat().st_size / (1024 * 1024):.1f} MiB)")
+    return archive_path
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=("onedir", "onefile"), default="onedir")
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "dist-standalone")
+    parser.add_argument("--target", default=platform_tag(), help="platform tag, e.g. linux-x86_64")
+    parser.add_argument("--skip-smoke", action="store_true")
+    parser.add_argument("--skip-archive", action="store_true")
+    args = parser.parse_args()
+
+    version = package_version()
+    with tempfile.TemporaryDirectory(prefix="snow-pyinstaller-") as tmp:
+        tmp_path = Path(tmp)
+        dist_dir = tmp_path / "dist"
+        work_dir = tmp_path / "work"
+        binary = build_bundle(
+            mode=args.mode,
+            dist_dir=dist_dir,
+            work_dir=work_dir,
+            pyinstaller_python=Path(sys.executable),
+        )
+        if not args.skip_smoke:
+            smoke_test(binary, version)
+        if not args.skip_archive:
+            package_archive(
+                mode=args.mode,
+                dist_dir=dist_dir,
+                output_dir=args.output_dir,
+                version=version,
+                target_tag=args.target,
+            )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

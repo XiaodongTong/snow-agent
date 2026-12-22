@@ -4,6 +4,7 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+dist-standalone/
 .pytest_cache/
 .ruff_cache/
 llm/*.env

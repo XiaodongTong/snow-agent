@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import os
 import subprocess
-import sys
 import uuid
 from datetime import datetime
 from datetime import timezone as dt_timezone
@@ -21,6 +20,7 @@ from typing import Any
 from .errors import SnowError
 from .job_schedule import compute_next_run
 from .job_store import JobStore
+from .runtime_exec import module_command
 from .util import process_alive
 
 
@@ -109,12 +109,7 @@ def _spawn_runner(job_name: str, run_id: str) -> int:
     try:
         os.chmod(log_path, 0o600)
         proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "snow_agent.runtime.job_runner",
-                run_id,
-            ],
+            module_command("snow_agent.runtime.job_runner", run_id),
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=subprocess.STDOUT,

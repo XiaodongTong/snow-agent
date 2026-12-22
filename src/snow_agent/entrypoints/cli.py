@@ -12,6 +12,7 @@ from __future__ import annotations
 import sys
 
 from ..cli.app import run_cli
+from ..core.runtime_exec import INTERNAL_MODULE_FLAG
 from . import tui
 
 
@@ -24,9 +25,32 @@ def _interactive_terminal() -> bool:
     return stdin_tty and stdout_tty
 
 
+def _run_internal_module(module: str, args: list[str]) -> int:
+    if module == "snow_agent.runtime.daemon":
+        from ..runtime import daemon
+
+        return daemon.main([sys.argv[0], *args])
+    if module == "snow_agent.runtime.worker":
+        from ..runtime import worker
+
+        return worker.main([sys.argv[0], *args])
+    if module == "snow_agent.runtime.job_runner":
+        from ..runtime import job_runner
+
+        return job_runner.main([sys.argv[0], *args])
+    if module == "snow_agent.adapters._cursor_launch":
+        from ..adapters import _cursor_launch
+
+        return _cursor_launch.main(args)
+    print(f"error: unknown internal module {module!r}", file=sys.stderr)
+    return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     """Console entry point. Returns the process exit code."""
     args = list(sys.argv[1:]) if argv is None else list(argv)
+    if len(args) >= 2 and args[0] == INTERNAL_MODULE_FLAG:
+        return _run_internal_module(args[1], args[2:])
     if not args:
         if _interactive_terminal():
             return tui.launch(args)
