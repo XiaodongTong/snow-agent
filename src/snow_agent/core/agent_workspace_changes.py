@@ -1,4 +1,4 @@
-"""Bounded, Git-independent observations of regular files during a turn."""
+"""Bounded observations of regular files during a turn, anchored to git where present."""
 
 from __future__ import annotations
 
@@ -14,7 +14,9 @@ from pathlib import Path
 from typing import Any
 
 from .agent_ignore import IgnoreRules
+from .agent_shell_readonly import is_readonly_shell
 from .agent_tools import FileChange
+from .agent_workspace_git import GitWorktree
 
 MAX_ENTRIES = 20_000
 MAX_DIRECTORIES = 1_024
@@ -195,11 +197,11 @@ class WorkspaceObserver:
     """Session-wide attribution of workspace changes to the session's own processes.
 
     Changes are observed around the executions that can write: the lifetime
-    of each foreground Bash call and, once a call moves to the background,
-    the remaining lifetime of its process group. Write and Edit report their
-    own path. A subagent session hands what it observes to its parent through
-    ``sink``. Whatever other processes write between those executions is
-    left unattributed.
+    of each foreground Bash call that is not read-only and, once a call
+    moves to the background, the remaining lifetime of its process group.
+    Write and Edit report their own path. A subagent session hands what it
+    observes to its parent through ``sink``. Whatever other processes write
+    between those executions is left unattributed.
     """
 
     def __init__(
@@ -211,6 +213,7 @@ class WorkspaceObserver:
         self.root = root
         self.sink = sink
         self._lock = threading.Lock()
+        self._git = GitWorktree(root) if root is not None else None
         self._pending: dict[str, tuple[str, _Stamp | None]] = {}
         self._parked: dict[str, Snapshot] = {}  # Backgrounded commands awaiting exit
         self._foreground: Snapshot | None = None
@@ -296,6 +299,10 @@ class WorkspaceObserver:
         with self._lock:
             self._pending.setdefault(path, (kind, stamp))
 
+    def uncommitted(self, paths: Sequence[str]) -> set[str] | None:
+        """Which of ``paths`` git still lists as changed; ``None`` where git cannot say."""
+        return self._git.uncommitted(paths) if self._git is not None else None
+
     def take_pending(self) -> list[tuple[str, str, _Stamp | None]]:
         with self._lock:
             found = [(path, *item) for path, item in self._pending.items()]
@@ -316,7 +323,11 @@ class TurnChanges:
     Each Bash call is observed right before it starts and right after its
     process group is gone, so only writes inside such an execution, or
     inside the lifetime of a command it moved to the background, reach the
-    turn. ``refresh`` reports the net difference against the turn's start.
+    turn. A Bash command that can only read opens no observation at all:
+    whatever changes meanwhile belongs to another process. ``refresh``
+    reports the net difference against the turn's start and, inside a git
+    repository, only the paths git still lists as uncommitted, so syncing
+    or committing leaves the turn's list.
     """
 
     def __init__(self, observer: WorkspaceObserver) -> None:
@@ -336,8 +347,11 @@ class TurnChanges:
         self._latest = snapshot
         return snapshot
 
-    async def before_tool(self, name: str) -> None:
+    async def before_tool(self, name: str, arguments: dict[str, Any] | None = None) -> None:
         if self.root is None or name not in MUTATING_TOOLS:
+            return
+        command = (arguments or {}).get("command")
+        if name == "Bash" and is_readonly_shell(command):
             return
         if self.baseline is None:
             self.baseline = await self._capture()
@@ -435,16 +449,19 @@ class TurnChanges:
             self._sink(path, kind, stamp)
 
     def _reconcile(self, final: bool) -> tuple[FileChange, ...]:
-        """Drop entries that no longer differ from the turn's start."""
+        """Drop entries that are committed or no longer differ from the turn's start."""
         with self._lock:
             entries = list(self._entries)
+        uncommitted = self._observer.uncommitted(entries)
+        if uncommitted is not None:
+            entries = [path for path in entries if path in uncommitted]
         kept = {path: stamp for path in entries if (stamp := self._changed_stamp(path))}
         if final:
             self._observer.reported(kept)
         with self._lock:
-            for path in entries:
-                if path not in kept:
-                    del self._entries[path]
+            self._entries = {
+                path: kind for path, kind in self._entries.items() if path in kept
+            }
             return tuple(FileChange(path, kind) for path, kind in self._entries.items())
 
     def _changed_stamp(self, path: str) -> _Stamp | None:
