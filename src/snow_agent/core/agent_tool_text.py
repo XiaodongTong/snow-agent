@@ -217,7 +217,7 @@ def bound_tool_text(text: str, limit: int = MAX_TOOL_TEXT_BYTES) -> str:
     return (cut[:newline] if newline > 0 else cut) + marker
 
 
-def tool_result_text(name: str, content: str, *, paginated: bool = False) -> str:
+def tool_result_text(name: str, content: str) -> str:
     """The text the model receives for the stored tool result ``content``.
 
     A rendered tool's envelope becomes plain text; a failure is its message;
@@ -244,8 +244,7 @@ def tool_result_text(name: str, content: str, *, paginated: bool = False) -> str
     note = envelope.get("note")
     if note:
         text += ("\n" if text else "") + f"({note})"
-    # A paginated history reader applies its own per-page bound after redaction.
-    return text if paginated else bound_tool_text(text)
+    return bound_tool_text(text)
 
 
 def request_tool_text(part: ToolResultPart) -> str:

@@ -114,7 +114,7 @@ class EvidencePolicy:
             and not self._private_result(call, part)
         )
 
-    def tool_evidence(self, message, call_index, calls, *, paginated=False) -> Evidence | None:
+    def tool_evidence(self, message, call_index, calls) -> Evidence | None:
         parts, tools, statuses = [], [], []
         successful = False
         for part in message.parts:
@@ -124,7 +124,7 @@ class EvidencePolicy:
             if call is None or not self.allows_result(call, part):
                 continue
             name = canonical_tool_name(call.name)
-            parts.append(tool_result_text(name, part.content, paginated=paginated))
+            parts.append(tool_result_text(name, part.content))
             tools.append(name)
             envelope = tool_envelope(part.content) or {}
             data = envelope.get("data")
@@ -149,9 +149,7 @@ class EvidencePolicy:
             self.redact(text), tuple(dict.fromkeys(tools)), call_index, tuple(statuses), successful
         )
 
-    def project(
-        self, messages: Sequence[NeutralMessage], index: int, *, paginated: bool = False,
-    ) -> Evidence | None:
+    def project(self, messages: Sequence[NeutralMessage], index: int) -> Evidence | None:
         """Never follow paths or replay arguments. IDs are local to the adjacent batch."""
         message = messages[index]
         if message.role not in ("user", "assistant", "tool"):
@@ -166,7 +164,7 @@ class EvidencePolicy:
             calls = {
                 p.call_id: p for p in messages[call_index].parts if isinstance(p, ToolCallPart)
             }
-            return self.tool_evidence(message, call_index, calls, paginated=paginated)
+            return self.tool_evidence(message, call_index, calls)
         else:
             text = message.display_text()
             if message.role == "assistant":

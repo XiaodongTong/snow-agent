@@ -14,7 +14,7 @@ import json
 import os
 import sqlite3
 import threading
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -35,7 +35,7 @@ from .agent_session_codec import (
     serialize_thinking,
     validate_session_id,
 )
-from .agent_session_jsonl import history_path, indexed_write, read_messages
+from .agent_session_jsonl import history_path, indexed_lines, indexed_write, read_messages
 from .agent_session_schema import (
     backup_session_db,
     ensure_supported_version,
@@ -964,14 +964,8 @@ class SessionStore:
             return None
         return self._session_record(row)
 
-    def message_range(
-        self, session_id: str, start: int, end: int,
-    ) -> tuple[int, tuple[NeutralMessage, ...]]:
-        """Read [start, end), including the caller for a leading tool result.
-
-        The returned base index accounts for any earlier records needed by
-        EvidencePolicy to resolve call IDs within the right tool batch.
-        """
+    def jsonl_range(self, session_id: str, start: int, end: int) -> Iterator[str]:
+        """Stream original JSONL records in the committed range [start, end)."""
         validate_session_id(session_id)
         if not 0 <= start <= end:
             raise ValueError("Invalid session message range.")
@@ -979,24 +973,15 @@ class SessionStore:
         if conn is None:
             raise self._missing(session_id)
         with closing(conn):
-            conn.execute("BEGIN")
-            if start and start < end:
-                caller = conn.execute(
-                    "SELECT msg_index FROM session_messages WHERE session_id=?"
-                    " AND msg_index<=? AND role!='tool' ORDER BY msg_index DESC LIMIT 1",
-                    (session_id, start),
-                ).fetchone()
-                if caller is None:
-                    raise _corrupt("Missing tool caller.", session_id)
-                start = caller[0]
             rows = conn.execute(
                 "SELECT * FROM session_messages WHERE session_id=?"
                 " AND msg_index>=? AND msg_index<? ORDER BY msg_index",
                 (session_id, start, end),
-            ).fetchall()
-            return start, read_messages(
-                self.base_dir, session_id, rows, start=start, count=end - start,
             )
+            for _, raw in indexed_lines(
+                self.base_dir, session_id, rows, start=start, count=end - start,
+            ):
+                yield raw
 
     def load_session(self, session_id: str, *, include_turns: bool = False) -> LoadedSession:
         """Load metadata and all messages, optionally grouped for chat replay."""

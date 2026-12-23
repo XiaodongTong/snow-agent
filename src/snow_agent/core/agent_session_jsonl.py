@@ -157,10 +157,23 @@ def read_messages(
     """Read only the selected contiguous index range, in chronological order."""
     if len(rows) != count:
         raise _corrupt(sid)
-    if not rows:
-        return ()
-    path = history_path(base, sid)
     messages = []
+    for row, raw in indexed_lines(base, sid, rows, start=start, count=count):
+        message = deserialize_message(raw, payload_version=row["payload_version"])
+        if message.role != row["role"]:
+            raise _corrupt(sid)
+        messages.append(message)
+    return tuple(messages)
+
+
+def indexed_lines(
+    base: Path, sid: str, rows: Iterable[sqlite3.Row], *, start: int, count: int,
+) -> Iterator[tuple[sqlite3.Row, str]]:
+    """Stream the exact stored records without decoding or re-encoding their JSON."""
+    if not count:
+        return
+    path = history_path(base, sid)
+    seen = 0
     try:
         if path.parent.is_symlink():
             raise _corrupt(sid)
@@ -169,9 +182,9 @@ def read_messages(
             if not stat.S_ISREG(info.st_mode):
                 raise _corrupt(sid)
             size = info.st_size
-            if start:
-                file.seek(rows[0]["byte_offset"])
             for index, row in enumerate(rows, start):
+                if start and index == start:
+                    file.seek(row["byte_offset"])
                 length = row["byte_length"]
                 if (
                     row["msg_index"] != index or row["byte_offset"] != file.tell()
@@ -181,13 +194,12 @@ def read_messages(
                 line = file.read(length)
                 if not line.endswith(b"\n") or hashlib.sha256(line).digest() != row["checksum"]:
                     raise _corrupt(sid)
-                message = deserialize_message(line.decode(), payload_version=row["payload_version"])
-                if message.role != row["role"]:
-                    raise _corrupt(sid)
-                messages.append(message)
+                seen += 1
+                yield row, line[:-1].decode("utf-8")
+            if seen != count:
+                raise _corrupt(sid)
     except (OSError, ValueError, TypeError, OverflowError) as err:
         raise _corrupt(sid) from err
-    return tuple(messages)
 
 
 def migrate_messages(conn: sqlite3.Connection, writer: HistoryWriter) -> None:

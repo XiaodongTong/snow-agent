@@ -78,6 +78,7 @@ class _BuddyChild:
     session: Any
     buddy: BuddyConfig
     lookup: BuddyHistoryView | None
+    policy: EvidencePolicy
 
 
 class AgentRuntime:
@@ -550,8 +551,10 @@ class AgentRuntime:
         parent_id = binding.session_id
         main = tuple(getattr(binding.session, "conversation_history", ()))
         count = min(len(main), getattr(binding.persistence, "message_count", len(main)))
-        paths = (binding.entry.api_key_path, self.config_path)
-        policy = EvidencePolicy(read_api_key(binding.entry), tuple(p.name for p in paths if p))
+        policy = EvidencePolicy(read_api_key(binding.entry))
+        # A direct question can refer to the ongoing main request. Only
+        # committed messages have stable line numbers and survive rollback.
+        live = () if automatic else main_references(main, policy, count, pending=True)
         turns = self._load_buddy_turns(key)
         cursor = turns[-1].main_count if turns else 0
 
@@ -561,7 +564,7 @@ class AgentRuntime:
             child.runtime.entry != model or child.runtime.mode != self.mode
             or child.runtime.thinking != thinking
             or child.buddy != buddy
-            or (child.lookup is not None and child.lookup.policy != policy)
+            or child.policy != policy or live
             or (count != cursor and not hasattr(child.session, "extend_reference_history"))
         ):
             child.runtime.close_sync()
@@ -569,16 +572,18 @@ class AgentRuntime:
             child = None
         if child is None or child.runtime.closed:
             lookup = (
-                BuddyHistoryView(store, parent_id, count, policy) if store and parent_id else None
+                BuddyHistoryView(store, parent_id, count) if store and parent_id else None
             )
             spec = side_spec(
                 binding, self.config_path, self._state.session_factory, "",
                 model=model, allowed_tools=frozenset(buddy.tools), prompt=buddy.prompt,
                 thinking=thinking,
-                initial_history=buddy_history(main[:count], turns, policy), lookup=lookup,
+                initial_history=buddy_history(main[:count], turns, policy) + live, lookup=lookup,
             )
             opened = open_runtime_session(spec)
-            child = _BuddyChild(AgentRuntime(spec, assembled=opened), opened.session, buddy, lookup)
+            child = _BuddyChild(
+                AgentRuntime(spec, assembled=opened), opened.session, buddy, lookup, policy,
+            )
             self._buddy_runtimes[key] = child
         elif count != cursor:
             if child.lookup is not None:
@@ -593,8 +598,7 @@ class AgentRuntime:
         if automatic:
             prompt = "Buddy automatic follow-up: explain the latest main assistant reply."
             if not main:
-                # A host without neutral history supplies just the redacted reply.
-                prompt += "\n" + question
+                prompt += "\n[Main chat · reference only]\n" + question
 
         async def run() -> RuntimeOutcome:
             unsubscribe = child.runtime.subscribe(observer)
@@ -617,7 +621,7 @@ class AgentRuntime:
                 unsubscribe()
                 # A cancelled waiter or failed request can leave Bash running.
                 # Explicit teardown takes ownership by removing the child first.
-                discard = outcome is None or (
+                discard = live or outcome is None or (
                     not outcome.ok and (child.runtime.has_background_work or cursor != count)
                 )
                 if discard and self._buddy_runtimes.get(key) is child:
