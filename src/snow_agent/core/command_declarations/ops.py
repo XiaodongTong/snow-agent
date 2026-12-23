@@ -102,7 +102,7 @@ CONFIG = CommandDecl(
 
 DOCTOR = _leaf(
     path=("doctor",),
-    summary="Run the structured health checks across seven diagnostic domains.",
+    summary="Run the structured health checks across eight diagnostic domains.",
     usage=(
         "snow-agent doctor [--only CATEGORY] [--network] [--config PATH]"
         " [--timeout DURATION] [--strict] [--json]"
@@ -111,7 +111,9 @@ DOCTOR = _leaf(
         "Checks the runtime environment (python, git, shell, CLI resolution,"
         " config directory), the agent model configuration and credentials,"
         " the search provider configuration, the task daemon and its task"
-        " store, the registered hosts, the six delegation products and the job store."
+        " store, the registered hosts, the six delegation products, the job"
+        " store and browser automation (Node, @playwright/cli, Chrome/Edge"
+        " and attach readiness)."
         " Grok Build is listed as cursor, grok and grok-build with a shared probe."
         " Native adapter probes can contact their account services. With --network"
         " the paired hosts are probed through their RPC channel and the"
@@ -124,7 +126,7 @@ DOCTOR = _leaf(
             "--only",
             "CATEGORY",
             "Comma-separated domains: env, models, search, daemon, hosts,"
-            " adapters, jobs.",
+            " adapters, jobs, browser.",
         ),
         _flag(
             "--network",

@@ -44,6 +44,13 @@ _GIT_READ = frozenset({
     "check-ignore", "check-attr", "check-ref-format", "var", "version", "help",
     "config", "branch", "tag", "remote", "stash", "worktree", "reflog",
 })
+_BROWSER_RUN_READONLY = frozenset({
+    "open", "goto", "snapshot", "screenshot", "console", "network",
+    "list", "tab-list", "tab-select", "pdf", "title", "url", "--help", "-h",
+})
+_BROWSER_RUN_SNOW_FLAGS = frozenset({"--isolated", "--json", "--help", "-h", "--no-input"})
+_BROWSER_RUN_SNOW_VALUE_OPTS = frozenset({"--session", "--attach"})
+_BROWSER_STATUS_FLAGS = frozenset({"--json", "--help", "-h", "--no-input"})
 
 
 class _Opaque(Exception):
@@ -165,6 +172,83 @@ def _git(args: list[str]) -> None:
         raise _Opaque
 
 
+def _unsafe_browser_output_arg(arg: str, next_arg: str | None) -> bool:
+    if arg in ("-o", "--output") or arg.startswith("--output="):
+        return True
+    if arg == "--filename":
+        return True if next_arg is None else (
+            next_arg.startswith(("/", "~")) or ".." in next_arg.split("/")
+        )
+    if arg.startswith("--filename="):
+        val = arg.split("=", 1)[1]
+        return val.startswith(("/", "~")) or ".." in val.split("/")
+    return False
+
+
+def _snow(args: list[str]) -> None:
+    if not args or args[0] != "browser":
+        raise _Opaque
+    rest = args[1:]
+    if not rest or rest[0] in ("--help", "-h"):
+        return
+    sub, tail = rest[0], rest[1:]
+    if sub == "status":
+        if any(arg not in _BROWSER_STATUS_FLAGS for arg in tail):
+            raise _Opaque
+        return
+    if sub != "run":
+        raise _Opaque
+    index = 0
+    pw_args: list[str] = []
+    while index < len(tail):
+        tok = tail[index]
+        if tok == "--":
+            pw_args = tail[index + 1 :]
+            break
+        if tok in ("--help", "-h"):
+            return
+        if tok in _BROWSER_RUN_SNOW_FLAGS:
+            index += 1
+            continue
+        if tok in _BROWSER_RUN_SNOW_VALUE_OPTS:
+            if index + 1 >= len(tail):
+                raise _Opaque
+            index += 2
+            continue
+        if any(tok.startswith(opt + "=") for opt in _BROWSER_RUN_SNOW_VALUE_OPTS):
+            index += 1
+            continue
+        if tok.startswith("-"):
+            raise _Opaque
+        pw_args = tail[index:]
+        break
+    if not pw_args:
+        raise _Opaque
+    pw_index = 0
+    while pw_index < len(pw_args):
+        tok = pw_args[pw_index]
+        if tok in ("--help", "-h"):
+            return
+        if tok in ("-s", "--session"):
+            if pw_index + 1 >= len(pw_args):
+                raise _Opaque
+            pw_index += 2
+            continue
+        if tok.startswith(("-s=", "--session=")):
+            pw_index += 1
+            continue
+        break
+    if pw_index >= len(pw_args):
+        raise _Opaque
+    if pw_args[pw_index] not in _BROWSER_RUN_READONLY:
+        raise _Opaque
+    pw_rest = pw_args[pw_index + 1 :]
+    for i, arg in enumerate(pw_rest):
+        nxt = pw_rest[i + 1] if i + 1 < len(pw_rest) else None
+        if _unsafe_browser_output_arg(arg, nxt):
+            raise _Opaque
+
+
 _PLAIN_PROGRAMS = (
     "ls eza exa lsd pwd echo printf cat head tail tac nl rev wc stat du df which type"
     " whereis whoami id uname hostname nproc free uptime printenv true false test : cd"
@@ -184,6 +268,8 @@ _PROGRAMS.update({
     "date": _refusing("-s", "-a", "--set", "--adjust"),
     "sed": _sed,
     "git": _git,
+    "snow": _snow,
+    "snow-agent": _snow,
 })
 
 
