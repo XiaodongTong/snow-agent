@@ -82,7 +82,7 @@ def load_subagent_roles(config_dir: Path, tool_names: Collection[str]) -> Subage
     directory = config_dir / "subagent"
     roles: dict[str, SubagentRole] = {}
     errors: dict[str, SnowError] = {}
-    for role_id in ("explore", "general"):
+    for role_id in ("browser", "explore", "general"):
         path = directory / role_id / "config.yaml"
         try:
             _seed_role(path, role_id)
@@ -105,8 +105,9 @@ def plan_roles(roles: SubagentRoles) -> SubagentRoles:
     """The Plan-mode view of ``roles``: read-only exploration only.
 
     ``explore`` stays without its shell, a custom role stays when every tool
-    it holds is read-only, and each other role (``general`` included) gives
-    way to the error the model reads when it asks for that role.
+    it holds is read-only, and each other role (``general`` and ``browser``
+    included) gives way to the error the model reads when it asks for that
+    role.
     """
     visible: dict[str, SubagentRole] = {}
     errors = dict(roles.errors)

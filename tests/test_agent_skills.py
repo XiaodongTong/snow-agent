@@ -56,7 +56,7 @@ VALID_FRONTMATTER = (
     "---\nname: {name}\ndescription: {description}\n---\n\n# {name}\n\nBody of {name}.\n"
 )
 
-BUILTIN_NAMES = ("plan-drafting", "skill-creator", "snow")
+BUILTIN_NAMES = ("browser", "plan-drafting", "skill-creator", "snow")
 RETIRED_TOOLS = ("Subagent", "Skill", "SkillCreate", "Snow")
 
 
@@ -804,7 +804,7 @@ def test_agent_run_seeds_the_primer_and_resolves_skill_tasks(
     result = services.agent_run_task("/extra do it", None, None, str(workspace))
     assert result["reply"] == "ok"
     assert isinstance(capture.tools, AgentTools)
-    for name in ("snow", "skill-creator", "plan-drafting"):
+    for name in ("browser", "snow", "skill-creator", "plan-drafting"):
         assert f"- {name} [builtin] " in capture.primer
     assert "- extra [project] " in capture.primer
     first_session = capture.session

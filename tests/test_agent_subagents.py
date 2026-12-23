@@ -113,7 +113,7 @@ def test_role_seeding_validation_and_refresh(tmp_path):
     config = tmp_path / "config"
     tools = AgentTools(tmp_path, config_dir=config)
     initial = tools.load_subagent_roles()
-    assert set(initial.roles) == {"explore", "general"}
+    assert set(initial.roles) == {"browser", "explore", "general"}
     assert initial.roles["explore"].tag == "blue"
     assert initial.roles["explore"].tools == {
         "Glob", "Grep", "Read", "WebFetch", "WebSearch", "Bash",
@@ -133,7 +133,7 @@ def test_role_seeding_validation_and_refresh(tmp_path):
     bad_yaml = write_role(config, "bad-yaml")
     bad_yaml.write_text("description: [")  # malformed YAML
     refreshed = tools.load_subagent_roles()
-    assert set(refreshed.roles) == {"explore", "general", "legacy", "special"}
+    assert set(refreshed.roles) == {"browser", "explore", "general", "legacy", "special"}
     assert refreshed.get("special").tag == "amber"
     assert refreshed.get("special").path == custom
     assert refreshed.get("special").tools == initial.roles["general"].tools
