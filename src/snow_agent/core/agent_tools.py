@@ -76,6 +76,14 @@ from typing import Any, BinaryIO, NamedTuple
 from .agent_background import BackgroundCommandManager
 from .agent_edit import apply_edit, build_diff_display
 from .agent_ignore import glob_regex, iter_files
+from .agent_images import (
+    MAX_IMAGE_BYTES,
+    PNG_SIGNATURE,
+    ImagePart,
+    is_png_bytes,
+    png_image_part,
+    validate_png_bytes,
+)
 from .agent_project_instructions import note_access
 from .agent_shell import BashTool
 from .agent_tool_cancel import tool_cancelled
@@ -423,6 +431,9 @@ class WorkspaceTools:
         self._write_guard = None
         self._scope_note = None
         self._display = threading.local()
+        self._images = threading.local()
+        self._image_lock = threading.Lock()
+        self._image_counter = 0
 
     def set_instruction_hooks(self, write_guard, scope_note) -> None:
         """Attach the session's project-instruction checks. ``None`` disables them."""
@@ -476,6 +487,7 @@ class WorkspaceTools:
     def execute(self, name: str, params: dict) -> dict:
         """Validate and run one tool call; always returns a result envelope."""
         self._set_last_display(None)
+        self._set_last_images(())
         schema = SCHEMA_BY_NAME.get(name) if isinstance(name, str) else None
         if schema is None:
             result = tool_error(
@@ -507,6 +519,18 @@ class WorkspaceTools:
     def take_last_display(self) -> dict[str, Any] | None:
         """Pop the display-only metadata recorded by the latest Write / Edit."""
         return vars(self._display).pop("value", None)
+
+    def _set_last_images(self, images: tuple[ImagePart, ...]) -> None:
+        self._images.value = images
+
+    def take_last_images(self) -> tuple[ImagePart, ...]:
+        """Pop the multimodal image attachments recorded by the latest Read."""
+        return vars(self._images).pop("value", ())
+
+    def _next_image_number(self) -> int:
+        with self._image_lock:
+            self._image_counter += 1
+            return self._image_counter
 
     def interrupt(self) -> None:
         """Terminate the running Bash command and its process group; idle no-op."""
@@ -967,7 +991,7 @@ class WorkspaceTools:
     ) -> dict[str, Any]:
         target, rel = self._direct_target(file_path)
         self.note_path("read", target)
-        self._stat_regular(target, rel)
+        st = self._stat_regular(target, rel)
         if self._read_guard is not None:
             blocked = self._read_guard(target)
             if blocked is not None:
@@ -980,9 +1004,21 @@ class WorkspaceTools:
         line_cap_hit = False
         try:
             page = self._history_page(target, MAX_READ_BYTES, message_line, first)
+            if page is None and target.suffix.lower() == ".png":
+                return self._read_png(target, rel, st, offset=offset, limit=limit)
             handle = page if page is not None else open(target, "rb")
         except OSError as err:
             raise ToolFailure("io_error", f"Cannot open {rel!r} for reading.") from err
+        if page is None:
+            try:
+                head = handle.read(len(PNG_SIGNATURE))
+                if is_png_bytes(head):
+                    handle.close()
+                    return self._read_png(target, rel, st, offset=offset, limit=limit)
+                handle.seek(0)
+            except OSError as err:
+                handle.close()
+                raise ToolFailure("io_error", f"Cannot open {rel!r} for reading.") from err
         reader = _LineReader(handle, max_bytes=MAX_READ_SKIP_BYTES)
         try:
             number = first - 1 if page is not None else 0
@@ -1071,6 +1107,56 @@ class WorkspaceTools:
             data["next"] = next_offset
         if note:
             data["note"] = note
+        return self.annotate_scope(data, target)
+
+    def _read_png(
+        self,
+        target: Path,
+        rel: str,
+        st: os.stat_result,
+        *,
+        offset: int | None,
+        limit: int | None,
+    ) -> dict[str, Any]:
+        if tool_cancelled():
+            raise ToolFailure("cancelled", "Reading stopped.")
+        if st.st_size > MAX_IMAGE_BYTES:
+            raise ToolFailure(
+                "image_too_large",
+                f"Image {rel!r} is {st.st_size} bytes, exceeding the"
+                f" {MAX_IMAGE_BYTES}-byte (5 MiB) limit.",
+            )
+        try:
+            with open(target, "rb") as handle:
+                raw = handle.read(MAX_IMAGE_BYTES + 1)
+        except OSError as err:
+            raise ToolFailure("io_error", f"Cannot open {rel!r} for reading.") from err
+        if tool_cancelled():
+            raise ToolFailure("cancelled", "Reading stopped.")
+        if len(raw) > MAX_IMAGE_BYTES:
+            raise ToolFailure(
+                "image_too_large",
+                f"Image {rel!r} exceeds the {MAX_IMAGE_BYTES}-byte (5 MiB) limit.",
+            )
+        try:
+            validate_png_bytes(raw)
+        except ValueError as err:
+            raise ToolFailure(
+                "invalid_image",
+                f"File {rel!r} is not a valid PNG image: {err}",
+            ) from err
+        image = png_image_part(self._next_image_number(), raw)
+        self._set_last_images((image,))
+        data: dict[str, Any] = {
+            "path": rel,
+            "media_type": image.media_type,
+            "width": image.width,
+            "height": image.height,
+            "bytes": image.size_bytes,
+            "image": image.label,
+        }
+        if offset is not None or limit is not None:
+            data["note"] = "Line offset/limit do not apply to PNG images."
         return self.annotate_scope(data, target)
 
     # ---- Write -------------------------------------------------------------------------

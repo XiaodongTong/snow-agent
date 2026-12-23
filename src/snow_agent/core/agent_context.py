@@ -159,7 +159,8 @@ def _part_tokens(part: NeutralPart) -> int:
         except (TypeError, ValueError, RecursionError):
             # Leave errors from malformed stored envelopes to the adapter.
             text = part.content
-        return estimate_text_tokens(part.call_id) + estimate_text_tokens(text)
+        image_tokens = sum(image.estimated_tokens for image in part.images)
+        return estimate_text_tokens(part.call_id) + estimate_text_tokens(text) + image_tokens
     return 0
 
 
