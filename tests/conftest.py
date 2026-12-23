@@ -126,6 +126,17 @@ def snow_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return config_dir
 
 
+@pytest.fixture(autouse=True)
+def quiet_desktop_notifications(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the developer's Notification Center free of test traffic.
+
+    Every test runs with desktop notifications switched off; daemons, workers
+    and PTY e2e children inherit the variable. Tests of the notification rules
+    stub the delivery function instead of switching them back on.
+    """
+    monkeypatch.setenv("SNOW_AGENT_NOTIFY", "0")
+
+
 @pytest.fixture
 def stub_doctor_adapter_probes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise doctor aggregation without invoking the developer's agent CLIs."""

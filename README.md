@@ -168,6 +168,8 @@ snow-agent agent sessions list                     # 查看、检视与删除已
 
 每轮完成后，主会话消息写入配置目录的 `sessions/<id>.jsonl`，由 `agent_sessions.sqlite3` 索引。备份时请同时保留两者。`agent chat` / `agent run` 均可用 `--continue` 或 `--session <id>` 恢复上下文继续对话，TUI 内用 `/resume` 浏览和恢复当前工作区历史，左右翻页、上下选行；另有 `/sessions`、`/new`、`/clear` 管理会话。
 
+macOS 上，`agent chat` 的回复完成、轮次失败与 Goal 的达成、暂停，以及 `agent run` 的任务结束（成功或失败）都会发送系统通知，副标题标明工作区。经管道、重定向或由其他程序拉起的 `agent run` 不通知；`SNOW_AGENT_NOTIFY=0` 可关闭。
+
 ---
 
 ## 当前边界

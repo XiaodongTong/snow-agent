@@ -105,20 +105,27 @@ def parse_goal_options(parsed: ParsedInvocation) -> tuple[GoalCriteria, GoalBudg
 def run_goal_command(parsed: ParsedInvocation, objective: str) -> int:
     """Dispatch the validated goal invocation; returns the exit code."""
     from ..core import services
+    from ..core.agent_notify import notify_run_finished
 
     criteria, budget = parse_goal_options(parsed)
-    result = services.agent_run_goal(
-        objective,
-        criteria=criteria,
-        budget=budget,
-        config_path=parsed.options.get("--config"),
-        model_id=parsed.options.get("--model"),
-        reasoning=parsed.options.get("--reasoning"),
-        cwd=parsed.options.get("--cwd"),
-        session_id=parsed.options.get("--session"),
-        continue_latest=bool(parsed.options.get("--continue")),
-        report_recovery=lambda message: print(message, file=sys.stderr, flush=True),
-    )
+    workspace = parsed.options.get("--cwd")
+    try:
+        result = services.agent_run_goal(
+            objective,
+            criteria=criteria,
+            budget=budget,
+            config_path=parsed.options.get("--config"),
+            model_id=parsed.options.get("--model"),
+            reasoning=parsed.options.get("--reasoning"),
+            cwd=workspace,
+            session_id=parsed.options.get("--session"),
+            continue_latest=bool(parsed.options.get("--continue")),
+            report_recovery=lambda message: print(message, file=sys.stderr, flush=True),
+        )
+    except SnowError as err:
+        notify_run_finished(err, workspace=workspace, subject="Goal")
+        raise
+    notify_run_finished(None, workspace=workspace, subject="Goal")
     if parsed.options.get("--json"):
         emit_json(success_envelope(result))
         return 0
