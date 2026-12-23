@@ -194,7 +194,7 @@ KEY_HELP = [
     ("ctrl+v", "Paste a clipboard image · ←/→ select it · backspace/delete removes it"),
     ("ctrl+n", "Queue a follow-up · also ctrl+enter"),
     ("ctrl+p", "Promote the oldest queued item to steer"),
-    ("shift+enter", "Insert a newline · also alt+enter or \\ + enter"),
+    ("shift+enter", "Insert a newline · also ctrl+j, alt+enter or \\ + enter"),
     ("ctrl+c", "Stop turn or goal · when idle, stop latest side question or clear draft"),
     ("esc / ctrl+c", "Go back or cancel in a dialog"),
     ("esc", "Close the slash menu and keep the draft"),

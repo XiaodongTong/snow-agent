@@ -168,20 +168,20 @@ def test_enter_sends_once_shift_enter_inserts_newline_and_ctrl_j_disabled(
             assert "  │ A  out.md" in text
             assert text.index("out.md") < text.index("Total time:")
 
-            # ctrl+j is removed: neither inserts a newline nor submits
+            # ctrl+j, shift+enter and alt+enter each insert a newline and
+            # keep the draft unsent
             await type_text(pilot, "ab")
             await pilot.press("ctrl+j")
-            await pilot.pause()
-            assert box.text == "ab"
-            assert session.turn_texts == ["hello task"]
-
-            # shift+enter and alt+enter insert a newline
             await pilot.press("shift+enter")
             await type_text(pilot, "cd")
+            await pilot.press("alt+enter")
             await pilot.pause()
-            assert box.text == "ab\ncd"
+            assert box.text == "ab\n\ncd\n"
+            assert session.turn_texts == ["hello task"]
+
+            await type_text(pilot, "e")
             await press_enter_and_finish(app, pilot)
-            assert session.turn_texts == ["hello task", "ab\ncd"]
+            assert session.turn_texts == ["hello task", "ab\n\ncd\ne"]
             # a turn without changes must NOT append "no files changed"
             assert "no files changed" not in transcript(app)
 
@@ -1142,8 +1142,8 @@ def test_slash_help_lists_commands_from_single_table(tmp_path: Path) -> None:
             for cmd in CHAT_COMMANDS:
                 assert cmd["usage"] in joined
             assert "shift+enter" in joined
+            assert "ctrl+j" in joined
             assert "shift+tab" in joined  # Auto and Plan mode
-            assert "ctrl+j" not in joined
             # the removed gestures no longer appear in the help
             assert "finished turns" not in joined
             assert "scroll transcript" not in joined

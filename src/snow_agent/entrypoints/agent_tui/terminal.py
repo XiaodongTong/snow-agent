@@ -29,6 +29,12 @@ from .clipboard import terminal_image_path
 #: enabling REPORT_ALL_KEYS which interferes with terminal IME composition.
 _KITTY_PUSH_RE = re.compile(r"^\x1b\[>\d+u$")
 _KITTY_DISAMBIGUATE_SEQ = "\x1b[>1u"
+_KITTY_POP_SEQ = "\x1b[<u"
+#: xterm modifyOtherKeys level 2, raised and reset next to the Kitty push.
+#: tmux drops ``CSI >1u`` as an unknown sequence and only reports a modified
+#: Enter as ``CSI 27;<mod>;13~`` once the application raised this mode.
+_MODIFY_OTHER_KEYS_SEQ = "\x1b[>4;2m"
+_MODIFY_OTHER_KEYS_RESET = "\x1b[>4m"
 # The grid can reflow continuously while the PTY reports only one size
 # per quarter second (observed under tmux). Wait out that interval before
 # asking for the post-reflow cursor. Each SIGWINCH freezes output immediately.
@@ -133,8 +139,11 @@ class ImeAwareXTermParser(XTermParser):
         except ValueError:
             return None
 
-        # Normalize XTerm modifyOtherKeys: CSI 27;<mod>;<key>~
-        if end == "~" and codepoint == 27 and text_str.isdecimal():
+        # Normalize XTerm modifyOtherKeys: CSI 27;<mod>;<key>~. Its last
+        # parameter is the unshifted key code rather than text, so a key that
+        # is not remapped must keep its Alt modifier below.
+        modify_other_keys = end == "~" and codepoint == 27 and text_str.isdecimal()
+        if modify_other_keys:
             mapped_cp = int(text_str)
             if mapped_cp in (9, 13, 27, 127):
                 codepoint = mapped_cp
@@ -166,7 +175,7 @@ class ImeAwareXTermParser(XTermParser):
                 if modifier_bits & 1 and (text is None or text.isspace()):
                     key_tokens.append("shift")
                 for bit, modifier in enumerate(mod_names, 1):
-                    if modifier == "alt" and text is not None:
+                    if modifier == "alt" and text is not None and not modify_other_keys:
                         continue
                     if modifier_bits & (1 << bit):
                         key_tokens.append(modifier)
@@ -357,7 +366,41 @@ def _run_eof_aware_input_thread(driver: Any, *, track_cursor_origin: bool = Fals
             pass
 
 
-class EofAwareLinuxDriver(_DeadTerminalQuiet, LinuxDriver):
+class _ExtendedKeyModes:
+    """Raises xterm modifyOtherKeys level 2 together with the Kitty push.
+
+    Upstream pushes Kitty flag 1 alone. Kitty terminals ignore the second
+    mode or keep Kitty on top of it; tmux, which drops ``CSI >1u`` as an
+    unknown sequence, only forwards a modified Enter as ``CSI 27;<mod>;13~``
+    instead of a bare byte once the application raised this mode.
+    """
+
+    _intercept_key_modes = False
+
+    def start_application_mode(self) -> None:
+        self._intercept_key_modes = True
+        try:
+            super().start_application_mode()
+        finally:
+            self._intercept_key_modes = False
+
+    def stop_application_mode(self) -> None:
+        self._intercept_key_modes = True
+        try:
+            super().stop_application_mode()
+        finally:
+            self._intercept_key_modes = False
+
+    def write(self, data: str) -> None:
+        if self._intercept_key_modes:
+            if _KITTY_PUSH_RE.match(data):
+                data = _KITTY_DISAMBIGUATE_SEQ + _MODIFY_OTHER_KEYS_SEQ
+            elif data == _KITTY_POP_SEQ:
+                data = _KITTY_POP_SEQ + _MODIFY_OTHER_KEYS_RESET
+        super().write(data)
+
+
+class EofAwareLinuxDriver(_ExtendedKeyModes, _DeadTerminalQuiet, LinuxDriver):
     """Full-screen driver with EOF exit, disambiguate-only Kitty mode and IME guard.
 
     During ``start_application_mode``, the Kitty keyboard protocol push is
@@ -367,27 +410,13 @@ class EofAwareLinuxDriver(_DeadTerminalQuiet, LinuxDriver):
     text path.
     """
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self._intercept_kitty_push = False
-
-    def start_application_mode(self) -> None:
-        self._intercept_kitty_push = True
-        try:
-            super().start_application_mode()
-        finally:
-            self._intercept_kitty_push = False
-
-    def write(self, data: str) -> None:
-        if self._intercept_kitty_push and _KITTY_PUSH_RE.match(data):
-            data = _KITTY_DISAMBIGUATE_SEQ
-        super().write(data)
-
     def run_input_thread(self) -> None:
         _run_eof_aware_input_thread(self)
 
 
-class EofAwareLinuxInlineDriver(_DeadTerminalQuiet, LinuxInlineDriver):
+class EofAwareLinuxInlineDriver(
+    _ExtendedKeyModes, _DeadTerminalQuiet, LinuxInlineDriver
+):
     """Inline driver for the transcript-in-scrollback chat.
 
     Upstream's inline driver already pushes Kitty flag 1, bracketed paste

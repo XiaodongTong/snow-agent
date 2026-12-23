@@ -60,12 +60,12 @@ class ChatInputActions(Protocol):
 class ChatInput(ImageTextArea):
     """The chat draft editor.
 
-    Enter submits, shift+enter (and alt+enter when the terminal reports it)
-    inserts a newline, and the app layer decides between send, queue and
-    commands. All routing happens in ``_on_key`` so the widget's default
-    bindings (copy on ctrl+c, redo on ctrl+y, escape focus moves) never
-    swallow chat keys. A terminal paste inserts text or a temporary image
-    attachment and can never trigger a submit by itself.
+    Enter submits, shift+enter, ctrl+j and alt+enter insert a newline, and
+    the app layer decides between send, queue and commands. All routing
+    happens in ``_on_key`` so the widget's default bindings (copy on
+    ctrl+c, redo on ctrl+y, escape focus moves) never swallow chat keys. A
+    terminal paste inserts text or a temporary image attachment and can
+    never trigger a submit by itself.
 
     The slash menu lists the system commands plus the discovered skills as
     ``/{skill-name}``; the host supplies both (``slash_candidates``) each
@@ -265,12 +265,11 @@ class ChatInput(ImageTextArea):
                 self._strip_continuation_and_newline()
             else:
                 self.handle_enter()
-        elif key in ("shift+enter", "alt+enter"):
+        elif key in ("shift+enter", "alt+enter", "ctrl+j"):
+            # Ctrl+J reaches the application as the same byte over SSH and
+            # through tmux without extended keys, where Shift+Enter degrades
+            # to a plain Enter.
             self.insert("\n")
-        elif key == "ctrl+j":
-            # Ctrl+J newline is removed; consume raw LF / Ctrl+J as a no-op
-            # so neither inserts a newline nor gets misread as submit.
-            handled = True
         elif key in ("ctrl+v", "super+v", "meta+v"):
             await self._paste_image()
         elif key == "ctrl+c":
