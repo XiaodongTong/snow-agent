@@ -9,6 +9,7 @@ dist-standalone/
 .ruff_cache/
 llm/*.env
 .venv-demo/
+/uv.lock
 /snow-agent-proposals/
 /case/
 .DS_Store
