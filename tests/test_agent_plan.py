@@ -356,7 +356,7 @@ def test_subagents_of_a_plan_session_stay_read_only(
     session.set_mode(AUTO)
     roles = session._visible_roles()
     assert roles is not None and set(roles.roles) == {
-        "explore", "general", "reader", "runner", "writer",
+        "browser", "explore", "general", "reader", "runner", "writer",
     }
     assert "Bash" in roles.roles["explore"].tools
 
@@ -372,7 +372,7 @@ def test_plan_roles_keep_errors_and_the_original_roles_untouched(tmp_path: Path)
     assert visible.roles["explore"].tools == set(READ_ONLY)
     assert visible.roles["legacy"].tools == {"Read"}
     assert "Bash" in roles.roles["explore"].tools  # the Auto view is not modified
-    assert set(roles.roles) == {"explore", "general", "legacy"}
+    assert set(roles.roles) == {"browser", "explore", "general", "legacy"}
     for role_id in ("general", "broken"):
         with pytest.raises(SnowError) as captured:
             visible.get(role_id)
