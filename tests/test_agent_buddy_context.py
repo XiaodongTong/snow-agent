@@ -1,4 +1,4 @@
-"""Independent Buddy histories and main-chat evidence projection."""
+"""Independent Buddy histories and on-demand access to committed main-chat JSONL."""
 
 import json
 
@@ -25,7 +25,7 @@ from snow_agent.core.model_messages import (
 )
 
 
-def test_buddy_reference_only_passes_conclusions_and_preserves_turn_anchors(tmp_path):
+def test_buddy_questions_replies_and_full_jsonl_lookup(tmp_path):
     policy = EvidencePolicy("private-test-key")
     picture = ImagePart(
         1,
@@ -51,14 +51,15 @@ def test_buddy_reference_only_passes_conclusions_and_preserves_turn_anchors(tmp_
         neutral_user_message(BG_ORPHANED_HEADER_PREFIX + "1]"),
         NeutralMessage("user", (TextPart("request private-test-key"), picture)),
         NeutralMessage(
-            "assistant", (ThinkingPart("hidden"), TextPart("checking"), read, confidential),
+            "assistant", (ThinkingPart("saved-thinking"), TextPart("checking"), read, confidential),
         ),
         NeutralMessage("tool", (ToolResultPart("read-1", "Read", result),)),
         NeutralMessage("tool", (ToolResultPart("read-2", "Read", "private-env-output"),)),
         NeutralMessage(
-            "assistant", (ThinkingPart("hidden"), TextPart("initial decision private-test-key")),
+            "assistant",
+            (ThinkingPart("saved-thinking"), TextPart("initial decision private-test-key")),
         ),
-        neutral_user_message("correction"),
+        neutral_user_message("correction\nsecond line"),
         NeutralMessage("assistant", (TextPart("final decision"),)),
     )
     private = (
@@ -66,16 +67,20 @@ def test_buddy_reference_only_passes_conclusions_and_preserves_turn_anchors(tmp_
         NeutralMessage("assistant", (TextPart("private"),)),
     )
     history = buddy_history(main, [BuddyTurn(6, private)], policy)
-    assert cut_points(history) == (1, 2, 3)
-    assert history[0]["content"].endswith("initial decision [redacted]")
-    assert "line 6" in history[0]["content"]
-    assert history[1:3] == private
-    assert history[3]["content"].endswith("final decision")
-    assert main_references(main, policy, 6) == history[3:]
-    for text in ("checking", "request", "proof", "correction", "ImagePart", "ToolCallPart",
-                 "ToolResultPart", "hidden", "private-test-key"):
+    assert cut_points(history) == (1, 2, 3, 4, 5)
+    assert history[0].role == "user"
+    assert "line 2" in history[0]["content"] and "request [redacted]" in history[0]["content"]
+    assert history[1]["content"].endswith("initial decision [redacted]")
+    assert "line 6" in history[1]["content"]
+    assert history[2:4] == private
+    assert history[4]["content"].endswith("correction\nsecond line")
+    assert history[5]["content"].endswith("final decision")
+    assert main_references(main, policy, 6) == history[4:]
+    for text in (
+        "checking", "proof", "ImagePart", "ToolCallPart", BG_ORPHANED_HEADER_PREFIX,
+        "ToolResultPart", "saved-thinking", "private-test-key",
+    ):
         assert text not in repr(history)
-    assert main[2].parts[0].thinking == "hidden"
 
     store = SessionStore(tmp_path)
     sid = new_session_id()
@@ -83,7 +88,7 @@ def test_buddy_reference_only_passes_conclusions_and_preserves_turn_anchors(tmp_
         session_id=sid, cwd=str(tmp_path), model_id="test", thinking=None, files=(),
         user_text="request", reply="final decision", delta_messages=main,
     )
-    view = BuddyHistoryView(store, sid, len(main), policy)
+    view = BuddyHistoryView(store, sid, len(main))
     tools = AgentTools(tmp_path, allowed=frozenset({"Read", "Grep"}), history_lines=view.lines)
     try:
         # Freeze lookup at submission even though the main chat later advances.
@@ -94,29 +99,33 @@ def test_buddy_reference_only_passes_conclusions_and_preserves_turn_anchors(tmp_
                             NeutralMessage("assistant", (TextPart("future answer"),))),
         )
         path = str(view.path)
-        lines = []
+        original = view.path.read_text().splitlines()
+        page = tools.execute("Read", {"file_path": path, "limit": 3})
+        assert [row["text"] for row in page["data"]["lines"]] == original[:3]
+        parts = json.loads(page["data"]["lines"][2]["text"])["parts"]
+        assert parts[0]["thinking"] == "saved-thinking"
+        assert parts[2]["raw_args"] == "raw args"
+
+        chunks = []
         offset = 1
         while True:
             page = tools.execute("Read", {"file_path": path, "message_line": 4, "offset": offset})
             assert page["ok"]
-            lines.extend(json.loads(line["text"]) for line in page["data"]["lines"])
+            chunks.extend(line["text"] for line in page["data"]["lines"])
             if not page["data"]["truncated"]:
                 break
             offset = page["data"]["next"]
         assert offset > 1
-        results = [line for line in lines if line["role"] == "tool"]
-        assert all(line["line"] == 4 and line["call_index"] == 2 for line in results)
-        assert proof in "".join(line["text"] for line in results)
-        assert lines[-1]["line"] == 8
-        assert "request" in str(tools.execute("Read", {"file_path": path, "limit": 1}))
-        for secret in ("raw args", "hidden", "do not show", "private-env-output",
-                       "private-test-key", "future", ".env"):
-            assert secret not in repr(lines)
+        assert "".join(chunks) == "".join(original[3:len(main)])
+        assert "future request" not in "".join(chunks)
         (tmp_path / "linked").symlink_to(view.path)
-        (view.path.parent / "other.jsonl").write_text("hidden")
+        (view.path.parent / "other.jsonl").write_text("other-session")
         for target in (path, str(tmp_path)):
-            grep = tools.execute("Grep", {"path": target, "pattern": "hidden|private-env-output"})
-            assert grep["ok"] and not grep["data"]["matches"]
+            grep = tools.execute("Grep", {
+                "path": target, "pattern": "saved-thinking|other-session|future request",
+            })
+            assert grep["ok"] and grep["data"]["matches"]
+            assert all("saved-thinking" in m["text"] for m in grep["data"]["matches"])
         view.path.write_text("raw unverified record")
         failure = tools.execute("Read", {"file_path": path})
         assert failure["error"]["code"] == "history_unavailable"
@@ -133,4 +142,6 @@ def test_running_buddy_reference_never_leaves_unpaired_calls():
             (ToolCallPart("in-progress", "Read", {"file_path": "case.md"}, ""),),
         ),
     )
-    assert main_references(main, EvidencePolicy()) == ()
+    refs = main_references(main, EvidencePolicy(), pending=True)
+    assert len(refs) == 1 and refs[0]["content"].endswith("live question")
+    assert "in progress" in refs[0]["content"]

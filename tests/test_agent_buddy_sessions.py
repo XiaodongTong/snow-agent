@@ -71,13 +71,15 @@ def test_buddy_history_across_silent_turns_and_roles(tmp_path, monkeypatch):
             await _ask(runtime, mentor, "explain-514")
             history = _history(fake)
             assert "other-413" not in history
-            for text in ("investigate-731", "evidence-7315", "correction-892", "proceed-883"):
-                assert text not in history
+            assert "evidence-7315" not in history
             expected = [
+                "investigate-731",
                 "reconsidered-421",
+                "correction-892",
                 "revised-883",
                 "why-827",
                 "insight-372",
+                "proceed-883",
                 "changed-322",
                 "explain-514",
             ]
@@ -96,7 +98,7 @@ def test_buddy_can_request_tool_results_from_committed_main_chat(tmp_path, monke
     def read_proof(history, tools):
         prompt = "\n".join(m["content"] or "" for m in history)
         assert requested[-1] in prompt
-        assert "verification-7241" not in prompt and "original-request" not in prompt
+        assert "verification-7241" not in prompt and prompt.count("original-request") == 1
         assert "line 4" in prompt and "conclusion-751" in prompt
         read = next(t for t in tools if t["name"] == "Read")
         assert "message_line" in read["parameters"]["properties"]
@@ -116,7 +118,7 @@ def test_buddy_can_request_tool_results_from_committed_main_chat(tmp_path, monke
             mentor = default_buddy()
             await _ask(runtime, mentor, "please verify")
             assert "verification-7241" in _history(fake)
-            assert "original-request" not in _history(fake)
+            assert _history(fake).count("original-request") == 1
             await _ask(runtime, replace(mentor, name="restricted", tools=("Glob",)), "check")
             assert requested[-1] not in _history(fake) and "verification-7241" not in _history(fake)
             assert "Read" not in fake.requests[-1]["tool_names"]
@@ -156,6 +158,8 @@ def test_buddy_persists_replays_and_forks_an_independent_snapshot(tmp_path, monk
                 mentor, "decision excerpt", lambda _: None, automatic=True
             )
             assert outcome.ok
+            assert _history(fake).count("original-1") == 1
+            assert "evidence-4721" not in _history(fake)
             await _ask(runtime, replace(mentor, name="peer"), "peer-question")
             await _chat(runtime, "update-3")
             assert store.latest_session_for_cwd(str(tmp_path)).session_id == parent
@@ -169,7 +173,7 @@ def test_buddy_persists_replays_and_forks_an_independent_snapshot(tmp_path, monk
             assert runtime.info.total_turns == 2
             await _ask(runtime, mentor, "follow-up-4")
             history = _history(fake)
-            assert "evidence-4721" not in history and "original-1" not in history
+            assert "evidence-4721" not in history and history.count("original-1") == 1
             for text in ("reason-1", "comment-2", "later-3", "follow-up-4"):
                 assert history.count(text) == 1
             assert "private-peer" not in history and "decision excerpt" not in history
@@ -268,7 +272,9 @@ def test_buddy_answer_while_main_is_running_replays_after_question(tmp_path, mon
         await release.wait()
         return _reply("final-main-answer")
 
-    spec, fake = _runtime_fixture(tmp_path, monkeypatch, [slow_main, _reply("early-mentor-answer")])
+    spec, fake = _runtime_fixture(
+        tmp_path, monkeypatch, [slow_main, _reply("early-mentor-answer"), _reply("follow-up")],
+    )
 
     async def scenario():
         runtime = AgentRuntime.open(spec)
@@ -276,9 +282,13 @@ def test_buddy_answer_while_main_is_running_replays_after_question(tmp_path, mon
             runtime.submit("waiting-main-question")
             await asyncio.wait_for(ready.wait(), 5)
             await _ask(runtime, default_buddy(), "while-waiting")
-            assert "waiting-main-question" not in _history(fake)
+            assert _history(fake).count("waiting-main-question") == 1
             release.set()
             assert (await runtime.wait_for_completion()).ok
+            await _ask(runtime, default_buddy(), "after completion")
+            assert _history(fake).count("waiting-main-question") == 1
+            assert _history(fake).count("final-main-answer") == 1
+            assert _history(fake).count("early-mentor-answer") == 1
             (thread,) = runtime.list_buddy_sessions()
             preview = runtime.preview_buddy(thread["session_id"])
             fork = runtime.fork_buddy(preview)

@@ -802,9 +802,8 @@ def test_jsonl_index_tail_repair_limited_reads_and_integrity(config_dir):
         out.write(b"!")
     page = store.show_session(sid, include_messages=True, limit=1)
     assert page["messages"][0]["role"] == "assistant"
-    # A range starting on result 2 needs the corresponding caller but
-    # neither the damaged first record nor the following assistant reply.
-    assert store.message_range(sid, 3, 4) == (1, tuple(history[1:4]))
+    # The original tool result is independently addressable by its line.
+    assert list(store.jsonl_range(sid, 3, 4)) == [serialize_message(history[3])]
     with pytest.raises(SnowError, match="JSONL"):
         store.load_session(sid)
     path.unlink()
