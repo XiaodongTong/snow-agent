@@ -328,6 +328,7 @@ def test_migrate_existing_chat_to_buddy_schema_with_backup(tmp_path, monkeypatch
         finally:
             await rt.close()
         with sqlite3.connect(store.db_path) as conn:
+            conn.execute("DROP TABLE buddy_messages")
             conn.execute("DROP TABLE buddy_turns")
             conn.execute("DROP TABLE buddy_threads")
             conn.execute("DROP TABLE session_forks")
@@ -342,6 +343,240 @@ def test_migrate_existing_chat_to_buddy_schema_with_backup(tmp_path, monkeypatch
             preview = rt.preview_buddy(rt.list_buddy_sessions()[0]["session_id"])
             assert preview.turns[0].messages[-1].display_text() == "old-1"
             assert preview.turns[1].buddy.reply == "new-2"
+        finally:
+            await rt.close()
+
+    asyncio.run(scenario())
+
+
+def test_buddy_jsonl_index_tail_repair_corruption_and_delete(tmp_path, monkeypatch):
+    import sqlite3
+
+    import pytest
+
+    from snow_agent.core.agent_buddy_store import read_buddy_turns
+    from snow_agent.core.agent_session_codec import serialize_message
+    from snow_agent.core.errors import SnowError
+
+    (tmp_path / "detail.txt").write_text("buddy-tool-evidence-9182")
+    spec, fake = _runtime_fixture(
+        tmp_path,
+        monkeypatch,
+        [
+            _reply("main-answer-1"),
+            _tool_call("b1", "Read", {"file_path": "detail.txt"}),
+            _reply("buddy-answer-1"),
+            _reply("buddy-answer-2"),
+            _reply("fork-answer-3"),
+        ],
+    )
+    store = spec.store
+
+    async def scenario():
+        rt = AgentRuntime.open(spec)
+        mentor = default_buddy()
+        try:
+            await _chat(rt, "main-question-1")
+            await _ask(rt, mentor, "check detail")
+            parent = rt.session_id
+            (thread,) = rt.list_buddy_sessions()
+            buddy_id = thread["session_id"]
+            buddy_path = store.base_dir / "sessions" / f"{buddy_id}.jsonl"
+            assert buddy_path.is_file()
+            assert buddy_path.stat().st_mode & 0o777 == 0o600
+            assert buddy_path.parent.stat().st_mode & 0o777 == 0o700
+
+            turns = read_buddy_turns(store, parent, "mentor")
+            assert len(turns) == 1 and len(turns[0].messages) == 4
+            expected_lines = [(serialize_message(m) + "\n").encode() for m in turns[0].messages]
+            assert buddy_path.read_bytes().splitlines(keepends=True) == expected_lines
+
+            with sqlite3.connect(store.db_path) as db:
+                turn_cols = {r[1] for r in db.execute("PRAGMA table_info(buddy_turns)")}
+                assert "messages_json" not in turn_cols
+                msg_rows = db.execute(
+                    "SELECT byte_offset, byte_length FROM buddy_messages"
+                    " WHERE buddy_id=? ORDER BY msg_index",
+                    (buddy_id,),
+                ).fetchall()
+                assert [buddy_path.read_bytes()[p:p + n] for p, n in msg_rows] == expected_lines
+                assert db.execute(
+                    "SELECT message_count FROM buddy_threads WHERE buddy_id=?", (buddy_id,),
+                ).fetchone() == (4,)
+
+            # Simulate a crashed append leaving an unindexed tail in Buddy's JSONL.
+            with buddy_path.open("ab") as out:
+                out.write(b'{"unfinished":')
+            assert read_buddy_turns(store, parent, "mentor") == turns
+
+            # The next Buddy turn truncates the unindexed tail and appends cleanly.
+            await _ask(rt, mentor, "second question")
+            assert len(buddy_path.read_bytes().splitlines()) == 6
+
+            # Fork carries both main context and Buddy's private tool results from JSONL.
+            preview = rt.preview_buddy(buddy_id)
+            fork = rt.fork_buddy(preview)
+            fork_path = store.base_dir / "sessions" / f"{fork}.jsonl"
+            assert fork_path.is_file()
+            await rt.switch_to_resumed(fork)
+            await _chat(rt, "continue in fork")
+            history = _history(fake)
+            assert "buddy-tool-evidence-9182" in history
+            assert "main-answer-1" in history
+            assert "buddy-answer-2" in history
+
+            # Tampering with Buddy JSONL breaks Buddy reads/forks, not main session replay.
+            with buddy_path.open("r+b") as out:
+                out.write(b"!")
+            loaded_parent = store.load_session(parent, include_turns=True)
+            assert [t.buddy.reply for t in loaded_parent.turns if t.buddy] == [
+                "buddy-answer-1", "buddy-answer-2",
+            ]
+            with pytest.raises(SnowError) as err:
+                read_buddy_turns(store, parent, "mentor")
+            assert err.value.code == "session_corrupt"
+            with pytest.raises(SnowError) as err:
+                rt.fork_buddy(preview)
+            assert err.value.code == "session_corrupt"
+        finally:
+            await rt.close()
+
+        # Deleting the parent removes both main and Buddy JSONLs, keeping the fork intact.
+        store.delete_session(parent)
+        assert not (store.base_dir / "sessions" / f"{parent}.jsonl").exists()
+        assert not buddy_path.exists()
+        assert fork_path.is_file()
+        fork_loaded = store.load_session(fork, include_turns=True)
+        assert fork_loaded.turns[-1].messages[-1].display_text() == "fork-answer-3"
+
+    asyncio.run(scenario())
+
+
+def test_v5_buddy_payload_migration_rolls_back_and_retries(tmp_path, monkeypatch):
+    import json
+    import sqlite3
+
+    import pytest
+
+    from snow_agent.core.agent_session_codec import new_buddy_id, serialize_message
+    from snow_agent.core.errors import SnowError
+    from snow_agent.core.model_messages import (
+        NeutralMessage,
+        TextPart,
+        ToolCallPart,
+        ToolResultPart,
+        neutral_user_message,
+    )
+
+    spec, fake = _runtime_fixture(
+        tmp_path, monkeypatch, [_reply("main-1"), _reply("buddy-after-mig")],
+    )
+    store = spec.store
+
+    async def scenario():
+        rt = AgentRuntime.open(spec)
+        try:
+            await _chat(rt, "main-q-1")
+            parent = rt.session_id
+        finally:
+            await rt.close()
+
+        buddy_id = new_buddy_id()
+        turn_msgs = (
+            neutral_user_message("旧问题 · Unicode"),
+            NeutralMessage(
+                "assistant", (ToolCallPart("c1", "Read", {"file_path": "a.txt"}, "{}"),),
+            ),
+            NeutralMessage("tool", (ToolResultPart("c1", "Read", '{"ok":true}'),)),
+            NeutralMessage("assistant", (TextPart("旧答复 · 完整结论"),)),
+        )
+        raw_list = [serialize_message(m) for m in turn_msgs]
+        bad_raw = raw_list[:]
+        bad_doc = json.loads(bad_raw[0])
+        bad_doc["v"] = 999
+        bad_raw[0] = json.dumps(bad_doc)
+
+        # Downgrade the DB to Schema v5 with legacy buddy_turns.messages_json.
+        with sqlite3.connect(store.db_path) as db:
+            db.execute("DROP TABLE buddy_messages")
+            db.execute("DROP TABLE buddy_turns")
+            db.execute("DROP TABLE buddy_threads")
+            db.execute(
+                "CREATE TABLE buddy_threads ("
+                " buddy_id TEXT PRIMARY KEY,"
+                " session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,"
+                " name TEXT NOT NULL, name_key TEXT NOT NULL, UNIQUE(session_id, name_key))"
+            )
+            db.execute(
+                "CREATE TABLE buddy_turns ("
+                " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                " buddy_id TEXT NOT NULL REFERENCES buddy_threads(buddy_id) ON DELETE CASCADE,"
+                " main_count INTEGER NOT NULL, after_turn INTEGER NOT NULL,"
+                " inline_position INTEGER NOT NULL DEFAULT 0, model_id TEXT NOT NULL,"
+                " thinking_json TEXT, question TEXT, reply TEXT NOT NULL,"
+                " messages_json TEXT NOT NULL, created_at TEXT NOT NULL)"
+            )
+            db.execute("CREATE INDEX idx_buddy_turns_thread ON buddy_turns(buddy_id, id)")
+            db.execute(
+                "INSERT INTO buddy_threads VALUES (?, ?, 'mentor', 'mentor')", (buddy_id, parent),
+            )
+            db.execute(
+                "INSERT INTO buddy_turns(id, buddy_id, main_count, after_turn, inline_position,"
+                " model_id, thinking_json, question, reply, messages_json, created_at)"
+                " VALUES (7, ?, 2, 1, 0, 'm1', NULL, '旧问题 · Unicode', '旧答复 · 完整结论',"
+                " ?, 'now')",
+                (buddy_id, json.dumps(bad_raw, ensure_ascii=False)),
+            )
+            db.execute("UPDATE meta SET value='5' WHERE key='schema_version'")
+
+        buddy_path = store.base_dir / "sessions" / f"{buddy_id}.jsonl"
+        with pytest.raises(SnowError) as err:
+            store.init()
+        assert err.value.code == "session_store_version_too_new"
+        assert not buddy_path.exists()
+        with sqlite3.connect(store.db_path) as db:
+            ver = db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+            assert ver == ("5",)
+            db.execute(
+                "UPDATE buddy_turns SET messages_json=? WHERE id=7",
+                (json.dumps(raw_list, ensure_ascii=False),),
+            )
+
+        # Unrelated pre-existing file is refused without overwriting it.
+        buddy_path.write_bytes(b"unrelated")
+        with pytest.raises(SnowError, match="JSONL"):
+            store.init()
+        assert buddy_path.read_bytes() == b"unrelated"
+
+        # Crash prefix partway through a multi-byte UTF-8 line resumes cleanly.
+        buddy_path.write_bytes(raw_list[0].encode("utf-8")[:-5])
+        rt = AgentRuntime.open(replace(spec, session_id=parent))
+        try:
+            assert any(store.base_dir.glob("*.v5-backup-*"))
+            assert [t.buddy.reply for t in rt.info.turns if t.buddy] == ["旧答复 · 完整结论"]
+            assert buddy_path.is_file()
+            with sqlite3.connect(store.db_path) as db:
+                ver = db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+                assert ver == ("6",)
+                assert not db.execute(
+                    "SELECT name FROM sqlite_master WHERE name='legacy_buddy_turns'"
+                ).fetchall()
+                assert db.execute(
+                    "SELECT name FROM sqlite_master"
+                    " WHERE type='index' AND name='idx_buddy_turns_thread'"
+                ).fetchone()
+                assert db.execute(
+                    "SELECT message_count FROM buddy_threads WHERE buddy_id=?", (buddy_id,),
+                ).fetchone() == (4,)
+
+            # Continuing the migrated Buddy retains both main context and migrated Buddy turns.
+            await _ask(rt, default_buddy(), "follow-up after v6")
+            history = _history(fake)
+            assert "main-1" in history
+            assert "旧问题 · Unicode" in history and "旧答复 · 完整结论" in history
+            preview = rt.preview_buddy(buddy_id)
+            fork = rt.fork_buddy(preview)
+            assert len(store.load_session(fork).messages) > 4
         finally:
             await rt.close()
 

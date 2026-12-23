@@ -116,6 +116,64 @@ def test_buddy_preview_is_read_only_until_fork_and_independent_afterwards(
     asyncio.run(scenario())
 
 
+def test_resume_replays_buddy_replies_with_saved_main_transcripts(
+    tmp_path, monkeypatch, snow_config,
+):
+    """Real chat turns save transcripts; resuming main still interleaves Buddy replies."""
+    config, _ = _write_models_yaml(tmp_path)
+    fake = _ScriptedAdapter([
+        _reply("main-turn-1"),
+        _reply("mentor-after-1"),
+        _reply("main-turn-2"),
+        _reply("mentor-after-2"),
+    ])
+    monkeypatch.setattr(agent_loop, "build_adapter", lambda *_a, **_kw: fake)
+    spec = RuntimeSpec(capabilities=INTERACTIVE_CAPABILITIES, config_path=config, cwd=tmp_path)
+
+    async def scenario():
+        rt = AgentRuntime.open(spec)
+        app = AgentTuiApp(runtime=rt)
+        async with app.run_test(size=(80, 24)) as pilot:
+            app.execute_command("/buddy")
+            app._input.set_draft("first main prompt")
+            await pilot.press("enter")
+            await wait_until(lambda: "main-turn-1" in transcript(app), pilot)
+            app._input.set_draft("/ask explain first")
+            await pilot.press("enter")
+            await wait_until(lambda: "mentor-after-1" in transcript(app), pilot)
+            app._input.set_draft("second main prompt")
+            await pilot.press("enter")
+            await wait_until(lambda: "main-turn-2" in transcript(app), pilot)
+            app._input.set_draft("/ask explain second")
+            await pilot.press("enter")
+            await wait_until(lambda: "mentor-after-2" in transcript(app), pilot)
+            parent = rt.session_id
+
+        # Reopen the saved main session: Buddy Q&A must replay in exact order.
+        reopened = AgentRuntime.open(replace(spec, session_id=parent))
+        app2 = AgentTuiApp(runtime=reopened)
+        async with app2.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            rendered = transcript(app2)
+            expected = [
+                "first main prompt",
+                "main-turn-1",
+                "/ask mentor explain first",
+                "mentor-after-1",
+                "second main prompt",
+                "main-turn-2",
+                "/ask mentor explain second",
+                "mentor-after-2",
+            ]
+            assert all(item in rendered for item in expected)
+            assert sorted(expected, key=rendered.index) == expected
+            await pilot.press("ctrl+o")
+            expanded = transcript(app2)
+            assert sorted(expected, key=expanded.index) == expected
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.e2e
 @pytest.mark.skipif(os.name != "posix", reason="The PTY harness requires POSIX.")
 def test_buddy_preview_and_confirmation_on_an_80_column_terminal(tmp_path):

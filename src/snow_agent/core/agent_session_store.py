@@ -35,7 +35,13 @@ from .agent_session_codec import (
     serialize_thinking,
     validate_session_id,
 )
-from .agent_session_jsonl import history_path, indexed_lines, indexed_write, read_messages
+from .agent_session_jsonl import (
+    buddy_history_path,
+    history_path,
+    indexed_lines,
+    indexed_write,
+    read_messages,
+)
 from .agent_session_schema import (
     backup_session_db,
     ensure_supported_version,
@@ -736,6 +742,13 @@ class SessionStore:
                         ((position, event_id, turn_count, session_id)
                          for position, event_id in buddy_positions if 0 < position < len(delta)),
                     )
+                    conn.executemany(
+                        "UPDATE buddy_turns SET after_turn=?, inline_position=0"
+                        " WHERE id=? AND after_turn=?"
+                        " AND buddy_id IN (SELECT buddy_id FROM buddy_threads WHERE session_id=?)",
+                        ((turn_no, event_id, turn_count, session_id)
+                         for position, event_id in buddy_positions if position >= len(delta)),
+                    )
                 if checkpoint is not None:
                     if len(history) != message_count + len(delta):
                         raise _corrupt("Unexpected summary history length.", session_id)
@@ -873,6 +886,13 @@ class SessionStore:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
                     ensure_supported_version(conn, self.db_path)
+                    buddy_ids = [
+                        row["buddy_id"]
+                        for row in conn.execute(
+                            "SELECT buddy_id FROM buddy_threads WHERE session_id = ?",
+                            (session_id,),
+                        ).fetchall()
+                    ]
                     cursor = conn.execute(
                         "DELETE FROM sessions WHERE session_id = ?", (session_id,)
                     )
@@ -892,12 +912,19 @@ class SessionStore:
                     raise
             finally:
                 conn.close()
-            path = history_path(self.base_dir, session_id)
-            try:
-                if path.parent.is_symlink():
-                    raise OSError("Unexpected session directory symlink")
-                path.unlink(missing_ok=True)
-            except OSError as err:
+            paths = [history_path(self.base_dir, session_id)]
+            paths.extend(buddy_history_path(self.base_dir, bid) for bid in buddy_ids)
+            failed: tuple[Path, OSError] | None = None
+            for path in paths:
+                try:
+                    if path.parent.is_symlink():
+                        raise OSError("Unexpected session directory symlink")
+                    path.unlink(missing_ok=True)
+                except OSError as err:
+                    if failed is None:
+                        failed = (path, err)
+            if failed is not None:
+                path, err = failed
                 raise SnowError(
                     "session_persist_failed",
                     "The index was deleted but the session JSONL could not be removed.",

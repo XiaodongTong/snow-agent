@@ -45,6 +45,9 @@ PAYLOAD_VERSION = 1
 #: format doubles as lock-file-name sanitation (no separators, no ``..``).
 SESSION_ID_RE = re.compile(r"^s-[0-9a-f]{16}$")
 
+#: Persisted Buddy thread ids: ``b-`` plus 16 lowercase hex digits.
+BUDDY_ID_RE = re.compile(r"^b-[0-9a-f]{16}$")
+
 #: Display caps for derived session metadata (Unicode characters).
 MAX_TITLE_CHARS = 80
 MAX_SUMMARY_CHARS = 160
@@ -56,6 +59,11 @@ _ROLES = ("user", "assistant", "tool")
 def new_session_id() -> str:
     """A fresh random session id in the documented ``s-<16 hex>`` format."""
     return "s-" + secrets.token_hex(8)
+
+
+def new_buddy_id() -> str:
+    """A fresh random Buddy thread id in the ``b-<16 hex>`` format."""
+    return "b-" + secrets.token_hex(8)
 
 
 def validate_session_id(value: Any) -> str:
@@ -72,6 +80,17 @@ def validate_session_id(value: Any) -> str:
                 "Run 'snow-agent agent sessions list' to see saved sessions.",
             ),
             details={"session_id": value if isinstance(value, str) else None},
+        )
+    return value
+
+
+def validate_buddy_id(value: Any) -> str:
+    """Return ``value`` when it is a well-formed Buddy thread id."""
+    if not isinstance(value, str) or BUDDY_ID_RE.match(value) is None:
+        raise SnowError(
+            "session_not_found",
+            f"Buddy id {value!r} is not a valid built-in Buddy thread id.",
+            details={"buddy_id": value if isinstance(value, str) else None},
         )
     return value
 

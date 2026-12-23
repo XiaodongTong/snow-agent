@@ -120,9 +120,11 @@ def test_buddy_questions_replies_and_full_jsonl_lookup(tmp_path):
         assert "future request" not in "".join(chunks)
         (tmp_path / "linked").symlink_to(view.path)
         (view.path.parent / "other.jsonl").write_text("other-session")
+        (view.path.parent / "b-0123456789abcdef.jsonl").write_text("private-buddy-jsonl")
         for target in (path, str(tmp_path)):
             grep = tools.execute("Grep", {
-                "path": target, "pattern": "saved-thinking|other-session|future request",
+                "path": target,
+                "pattern": "saved-thinking|other-session|private-buddy-jsonl|future request",
             })
             assert grep["ok"] and grep["data"]["matches"]
             assert all("saved-thinking" in m["text"] for m in grep["data"]["matches"])

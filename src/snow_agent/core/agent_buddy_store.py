@@ -8,7 +8,6 @@ has made progress in another terminal since the preview opened.
 from __future__ import annotations
 
 import json
-import secrets
 import sqlite3
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -21,12 +20,13 @@ from .agent_session_codec import (
     derive_session_summary,
     derive_session_title,
     derive_turn_preview,
-    deserialize_message,
+    new_buddy_id,
     new_session_id,
     serialize_message,
     serialize_thinking,
+    validate_buddy_id,
 )
-from .agent_session_jsonl import indexed_write
+from .agent_session_jsonl import indexed_write, read_buddy_messages
 from .agent_session_schema import ensure_supported_version, initialize_session_schema, next_seq
 from .agent_session_store import ReplayTurn, SessionStore, now_iso
 from .errors import SnowError
@@ -65,33 +65,66 @@ def _connection(store: SessionStore, *, write: bool = False):
         ) from err
 
 
-def _messages(row) -> tuple[NeutralMessage, ...]:
-    try:
-        messages = tuple(deserialize_message(raw) for raw in json.loads(row["messages_json"]))
-        if len(messages) < 2 or messages[0].role != "user" or messages[-1].role != "assistant":
-            raise ValueError
-        return messages
-    except (TypeError, ValueError) as err:
-        raise SnowError("session_corrupt", "Invalid Buddy conversation.") from err
+def _validate_turn_messages(messages: tuple[NeutralMessage, ...]) -> tuple[NeutralMessage, ...]:
+    if len(messages) < 2 or messages[0].role != "user" or messages[-1].role != "assistant":
+        raise SnowError("session_corrupt", "Invalid Buddy conversation.")
+    return messages
+
+
+def _group_buddy_messages(
+    base_dir: Path,
+    buddy_id: str,
+    msg_rows: list[sqlite3.Row],
+    turn_ids: list[int],
+    expected_count: int,
+) -> dict[int, tuple[NeutralMessage, ...]]:
+    messages = read_buddy_messages(base_dir, buddy_id, msg_rows, start=0, count=expected_count)
+    grouped: dict[int, list[NeutralMessage]] = {}
+    for row, message in zip(msg_rows, messages, strict=True):
+        grouped.setdefault(row["turn_id"], []).append(message)
+    if set(grouped) != set(turn_ids):
+        raise SnowError("session_corrupt", "Invalid Buddy conversation.")
+    return {
+        turn_id: _validate_turn_messages(tuple(grouped[turn_id]))
+        for turn_id in turn_ids
+    }
 
 
 def read_buddy_turns(store: SessionStore, parent_id: str, key: str) -> list[BuddyTurn]:
     if not store.db_path.exists():
         return []
     with _connection(store) as conn:
-        rows = conn.execute(
-            "SELECT t.main_count, t.messages_json, s.message_count FROM buddy_threads b"
-            " JOIN sessions s USING(session_id)"
-            " JOIN buddy_turns t USING(buddy_id)"
-            " WHERE b.session_id=? AND b.name_key=? ORDER BY t.id",
+        thread = conn.execute(
+            "SELECT b.buddy_id, b.message_count AS buddy_count, s.message_count AS main_count"
+            " FROM buddy_threads b JOIN sessions s USING(session_id)"
+            " WHERE b.session_id=? AND b.name_key=?",
             (parent_id, key),
+        ).fetchone()
+        if thread is None:
+            return []
+        buddy_id = thread["buddy_id"]
+        turn_rows = conn.execute(
+            "SELECT id, main_count FROM buddy_turns WHERE buddy_id=? ORDER BY id",
+            (buddy_id,),
+        ).fetchall()
+        if not turn_rows:
+            if thread["buddy_count"] != 0:
+                raise SnowError("session_corrupt", "Invalid Buddy message count.")
+            return []
+        msg_rows = conn.execute(
+            "SELECT * FROM buddy_messages WHERE buddy_id=? ORDER BY msg_index",
+            (buddy_id,),
+        ).fetchall()
+        by_turn = _group_buddy_messages(
+            store.base_dir, buddy_id, msg_rows,
+            [row["id"] for row in turn_rows], thread["buddy_count"],
         )
         turns = []
-        for row in rows:
+        for row in turn_rows:
             previous = turns[-1].main_count if turns else 0
-            if row["main_count"] < previous or row["main_count"] > row["message_count"]:
+            if row["main_count"] < previous or row["main_count"] > thread["main_count"]:
                 raise SnowError("session_corrupt", "Invalid Buddy reference to main history.")
-            turns.append(BuddyTurn(row["main_count"], _messages(row)))
+            turns.append(BuddyTurn(row["main_count"], by_turn[row["id"]]))
         return turns
 
 
@@ -101,9 +134,9 @@ def append_buddy_turn(
     question: str | None, reply: str, model_id: str, thinking: ThinkingChoice | None,
 ) -> int:
     """Commit the private delta and its presentation together, including /ask before turn 1."""
+    _validate_turn_messages(turn.messages)
     now = now_iso()
-    messages = json.dumps([serialize_message(m) for m in turn.messages], ensure_ascii=False)
-    with _connection(store, write=True) as (conn, _):
+    with _connection(store, write=True) as (conn, writer):
         parent = conn.execute(
             "SELECT turn_count, message_count FROM sessions WHERE session_id=?", (parent_id,),
         ).fetchone()
@@ -120,17 +153,36 @@ def append_buddy_turn(
         conn.execute(
             "INSERT INTO buddy_threads(buddy_id, session_id, name, name_key) VALUES (?, ?, ?, ?)"
             " ON CONFLICT(session_id, name_key) DO NOTHING",
-            ("b-" + secrets.token_hex(8), parent_id, name, key),
+            (new_buddy_id(), parent_id, name, key),
         )
+        thread = conn.execute(
+            "SELECT buddy_id, message_count FROM buddy_threads WHERE session_id=? AND name_key=?",
+            (parent_id, key),
+        ).fetchone()
+        buddy_id = thread["buddy_id"]
+        message_count = int(thread["message_count"])
+        max_msg = conn.execute(
+            "SELECT MAX(msg_index) AS value FROM buddy_messages WHERE buddy_id=?", (buddy_id,),
+        ).fetchone()["value"]
+        if (max_msg if max_msg is not None else -1) != message_count - 1:
+            raise SnowError("session_corrupt", "Buddy message counters do not match its index.")
         cursor = conn.execute(
             "INSERT INTO buddy_turns(buddy_id, main_count, after_turn, model_id, thinking_json,"
-            " question, reply, messages_json, created_at)"
-            " SELECT buddy_id, ?, ?, ?, ?, ?, ?, ?, ? FROM buddy_threads"
-            " WHERE session_id=? AND name_key=?",
-            (turn.main_count, parent["turn_count"] if parent else 0, model_id,
-             serialize_thinking(thinking), question, reply, messages, now, parent_id, key),
+            " question, reply, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            (buddy_id, turn.main_count, parent["turn_count"] if parent else 0, model_id,
+             serialize_thinking(thinking), question, reply, now),
         )
-        return cursor.lastrowid
+        turn_id = cursor.lastrowid
+        written = writer.append_buddy(
+            buddy_id,
+            message_count,
+            ((turn_id, msg.role, now, serialize_message(msg)) for msg in turn.messages),
+        )
+        conn.execute(
+            "UPDATE buddy_threads SET message_count=? WHERE buddy_id=?",
+            (message_count + written, buddy_id),
+        )
+        return turn_id
 
 
 def list_buddy_sessions(store: SessionStore, cwd: Path) -> list[dict]:
@@ -152,8 +204,9 @@ def list_buddy_sessions(store: SessionStore, cwd: Path) -> list[dict]:
 
 
 def _thread(conn, buddy_id: str, cwd: Path):
+    validate_buddy_id(buddy_id)
     row = conn.execute(
-        "SELECT b.name, b.session_id, s.cwd, s.title FROM buddy_threads b"
+        "SELECT b.name, b.session_id, b.message_count, s.cwd, s.title FROM buddy_threads b"
         " JOIN sessions s USING(session_id) WHERE b.buddy_id=?", (buddy_id,),
     ).fetchone()
     if row is None:
@@ -179,9 +232,10 @@ def preview_buddy(store: SessionStore, cwd: Path, buddy_id: str) -> BuddyPreview
     )
 
 
-def _fork_messages(row, name: str) -> tuple[NeutralMessage, ...]:
+def _fork_messages(
+    original: tuple[NeutralMessage, ...], row: sqlite3.Row, name: str,
+) -> tuple[NeutralMessage, ...]:
     """Keep the exchange, without turning automatic admission into a new instruction."""
-    original = _messages(row)
     prompt = f"[Buddy {name} · historical automatic comment]"
     if row["question"] is not None:
         prompt = f"[Question to Buddy {name}]\n{row['question']}"
@@ -205,9 +259,23 @@ def fork_buddy(store: SessionStore, cwd: Path, preview: BuddyPreview) -> str:
             if turn.buddy and turn.buddy.buddy_id == preview.buddy_id
         )
         events = {row["id"]: row for row in conn.execute(
-            "SELECT * FROM buddy_turns WHERE buddy_id=? AND id<=?",
+            "SELECT * FROM buddy_turns WHERE buddy_id=? AND id<=? ORDER BY id",
             (preview.buddy_id, latest.event_id),
         )}
+        msg_rows = conn.execute(
+            "SELECT * FROM buddy_messages WHERE buddy_id=? AND turn_id<=? ORDER BY msg_index",
+            (preview.buddy_id, latest.event_id),
+        ).fetchall()
+        max_turn_id = conn.execute(
+            "SELECT MAX(id) FROM buddy_turns WHERE buddy_id=?", (preview.buddy_id,),
+        ).fetchone()[0]
+        if len(msg_rows) > source["message_count"] or (
+            max_turn_id == latest.event_id and len(msg_rows) != source["message_count"]
+        ):
+            raise SnowError("session_corrupt", "Buddy message counters do not match its index.")
+        by_turn = _group_buddy_messages(
+            store.base_dir, preview.buddy_id, msg_rows, list(events), len(msg_rows),
+        )
         last = events[latest.event_id]
         title = derive_session_title(f"Fork · {source['name']} · {preview.title}")
         conn.execute(
@@ -228,7 +296,7 @@ def fork_buddy(store: SessionStore, cwd: Path, preview: BuddyPreview) -> str:
                 }
             if buddy and buddy.buddy_id:
                 event = events[buddy.event_id]
-                messages = _fork_messages(event, source["name"])
+                messages = _fork_messages(by_turn[buddy.event_id], event, source["name"])
                 conn.execute(
                     "INSERT INTO session_turns(session_id, turn_no, model_id, thinking_json,"
                     " user_preview, reply_preview, tool_call_count, created_at)"
