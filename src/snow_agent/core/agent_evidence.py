@@ -124,7 +124,13 @@ class EvidencePolicy:
             if call is None or not self.allows_result(call, part):
                 continue
             name = canonical_tool_name(call.name)
-            parts.append(tool_result_text(name, part.content))
+            rendered = tool_result_text(name, part.content)
+            if part.images:
+                missing_labels = [img.label for img in part.images if img.label not in rendered]
+                if missing_labels:
+                    suffix = " ".join(missing_labels)
+                    rendered = f"{rendered} {suffix}" if rendered else suffix
+            parts.append(rendered)
             tools.append(name)
             envelope = tool_envelope(part.content) or {}
             data = envelope.get("data")

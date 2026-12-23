@@ -188,10 +188,31 @@ def _web_duplicate(args: dict, data: dict) -> tuple[bytes, Excerpt] | None:
     return _fingerprint("WebSearch", limits, {"results": hits}), Excerpt(details, "")
 
 
+def _read_image_details(data: dict) -> str | None:
+    path = data.get("path")
+    if data.get("media_type") != "image/png" or "lines" in data or not isinstance(path, str):
+        return None
+    meta: list[str] = []
+    width, height, size = data.get("width"), data.get("height"), data.get("bytes")
+    if type(width) is int and type(height) is int:
+        meta.append(f"{width}x{height}")
+    meta.append("image/png")
+    if type(size) is int:
+        meta.append(f"{size} bytes")
+    details = f"Read image {path} ({', '.join(meta)})"
+    label = data.get("image")
+    if isinstance(label, str) and label:
+        details += f" {label}"
+    return details
+
+
 def _details(name: str, data: dict, excerpt: Excerpt | None) -> str:
     if excerpt is not None:
         return excerpt.details
     if name == "Read":
+        image_details = _read_image_details(data)
+        if image_details is not None:
+            return image_details
         return f"Read file {data.get('path')}"
     return f"{name} result"
 
@@ -273,7 +294,8 @@ def compact_results(
             stale = freshness.inspect(Observation(index, part.name, args, data))
             if part.name in {"Edit", "Write"}:
                 continue  # These results are evidence, never replacement candidates.
-            tokens = estimate_text_tokens(original)
+            image_tokens = sum(image.estimated_tokens for image in part.images)
+            tokens = estimate_text_tokens(original) + image_tokens
             web = _web_duplicate(args, data) if part.name == "WebSearch" else None
             if web is not None:
                 fingerprint, excerpt = web
@@ -282,6 +304,7 @@ def compact_results(
                 fingerprint = (
                     _fingerprint(part.name, args, envelope)
                     if recall
+                    and not part.images
                     and excerpt is not None
                     and not stale
                     and part.name in _REPEATED
@@ -298,7 +321,11 @@ def compact_results(
         if data.get("truncated"):
             notes.append("Original result incomplete or truncated.")
         notes.extend(str(note) for note in (data.get("note"), envelope.get("note")) if note)
-        if stale is not None:
+        if part.images:
+            if stale is not None:
+                notes.extend(stale.facts)
+            notes.append("Image payload omitted from compacted view; re-read path if needed.")
+        elif stale is not None:
             stale_notes = _stale_notes(stale, excerpt, recall)
             if stale_notes is None:
                 continue
@@ -319,7 +346,9 @@ def compact_results(
             f"[Snow compacted {part.name} result, msg:{index}]\n" + "\n".join(notes)
         )
         if tokens - estimate_text_tokens(text) >= MIN_RESULT_SAVING:
-            result[index] = replace(messages[index], parts=(replace(part, request_text=text),))
+            result[index] = replace(
+                messages[index], parts=(replace(part, request_text=text, images=()),)
+            )
             if representative is not None:
                 result.pop(representative, None)  # Keep the referenced record whole.
     return {} if cancelled() else result

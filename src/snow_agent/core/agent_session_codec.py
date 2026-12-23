@@ -172,12 +172,17 @@ def serialize_part(part: NeutralPart) -> dict[str, Any]:
             or not isinstance(part.content, str)
         ):
             raise _corrupt("ToolResultPart fields call_id, name and content must be strings.")
-        return {
+        doc: dict[str, Any] = {
             "type": "tool_result",
             "call_id": part.call_id,
             "name": part.name,
             "content": part.content,
         }
+        if part.images:
+            if not all(isinstance(image, ImagePart) for image in part.images):
+                raise _corrupt("ToolResultPart.images must contain ImagePart values.")
+            doc["images"] = [serialize_part(image) for image in part.images]
+        return doc
     raise _corrupt(f"Unknown neutral part type: {type(part).__name__}.")
 
 
@@ -234,10 +239,23 @@ def deserialize_part(doc: Any) -> NeutralPart:
             raw_args=_require(doc, "raw_args", (str,), "tool call part"),
         )
     if ptype == "tool_result":
+        raw_images = doc.get("images")
+        images: tuple[ImagePart, ...] = ()
+        if raw_images is not None:
+            if not isinstance(raw_images, list):
+                raise _corrupt("tool result images must be a JSON array.")
+            parsed_images: list[ImagePart] = []
+            for item in raw_images:
+                image = deserialize_part(item)
+                if not isinstance(image, ImagePart):
+                    raise _corrupt("tool result images must contain image parts.")
+                parsed_images.append(image)
+            images = tuple(parsed_images)
         return ToolResultPart(
             call_id=_require(doc, "call_id", (str,), "tool result part"),
             name=_require(doc, "name", (str,), "tool result part"),
             content=_require(doc, "content", (str,), "tool result part"),
+            images=images,
         )
     raise _corrupt(f"Unknown message part type: {ptype!r}.")
 
@@ -265,6 +283,10 @@ def serialize_message(msg: NeutralMessage, *, include_metrics: bool = True) -> s
         raise _corrupt(f"Neutral message role {msg.role!r} is not persistable.")
     if msg.role != "user" and any(isinstance(part, ImagePart) for part in msg.parts):
         raise _corrupt("Only user messages can contain images.")
+    if msg.role != "tool" and any(
+        isinstance(part, ToolResultPart) and part.images for part in msg.parts
+    ):
+        raise _corrupt("Only tool messages can contain tool result images.")
     doc = {
         "v": PAYLOAD_VERSION,
         "role": msg.role,
@@ -324,6 +346,10 @@ def deserialize_message(raw: str, *, payload_version: int = PAYLOAD_VERSION) -> 
     parts = tuple(deserialize_part(part) for part in parts_field)
     if role != "user" and any(isinstance(part, ImagePart) for part in parts):
         raise _corrupt("Only user messages can contain images.")
+    if role != "tool" and any(
+        isinstance(part, ToolResultPart) and part.images for part in parts
+    ):
+        raise _corrupt("Only tool messages can contain tool result images.")
     return NeutralMessage(
         role=role, parts=parts, reasoning_source=_optional_str(doc, "reasoning_source", "message"),
         progress=ProgressSnapshot.decode(doc.get("progress")),
@@ -343,6 +369,27 @@ def message_to_public_dict(msg: NeutralMessage) -> dict[str, Any]:
             continue
         if isinstance(part, ImagePart):
             parts.append({"type": "image", "media_type": part.media_type, "label": part.label})
+            continue
+        if isinstance(part, ToolResultPart):
+            data = {
+                "type": "tool_result",
+                "call_id": part.call_id,
+                "name": part.name,
+                "content": part.content,
+            }
+            if part.images:
+                data["images"] = [
+                    {
+                        "type": "image",
+                        "media_type": image.media_type,
+                        "label": image.label,
+                        "width": image.width,
+                        "height": image.height,
+                        "bytes": image.size_bytes,
+                    }
+                    for image in part.images
+                ]
+            parts.append(data)
             continue
         data = serialize_part(part)
         data.pop("phase", None)

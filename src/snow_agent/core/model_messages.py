@@ -169,6 +169,7 @@ class ToolResultPart:
     content: str
     type: str = "tool_result"
     request_text: str | None = None
+    images: tuple[ImagePart, ...] = ()
 
 
 NeutralPart = (
@@ -268,12 +269,20 @@ def neutral_user_message(text: str) -> NeutralMessage:
 def neutral_tool_results(
     calls: Sequence[ToolCall | ToolCallInvalid],
     results: Sequence[dict[str, Any]],
+    images: Sequence[Sequence[ImagePart]] | None = None,
 ) -> list[NeutralMessage]:
     """Build one neutral tool-result message per call in call order.
 
     Each result is stored as its envelope text, serialized the same way the
     size limits measure it (:func:`~snow_agent.core.agent_tool_results.result_json`).
+    Optional per-call ``images`` attach multimodal :class:`ImagePart` values
+    without embedding raw base64 inside ``content``.
     """
+    image_lists = (
+        tuple(() for _ in calls)
+        if images is None
+        else tuple(tuple(group) for group in images)
+    )
     return [
         NeutralMessage(
             role="tool",
@@ -282,11 +291,59 @@ def neutral_tool_results(
                     call_id=call.call_id,
                     name=call.name,
                     content=result_json(result),
+                    images=call_images,
                 ),
             ),
         )
-        for call, result in zip(calls, results, strict=True)
+        for call, result, call_images in zip(calls, results, image_lists, strict=True)
     ]
+
+
+def history_has_tool_images(history: Sequence[NeutralMessage | Mapping[str, Any]]) -> bool:
+    """Whether any tool result in ``history`` carries attached images."""
+    return any(
+        isinstance(part, ToolResultPart) and bool(part.images)
+        for message in history
+        for part in (
+            message.parts
+            if isinstance(message, NeutralMessage)
+            else (message.get("parts", ()) if isinstance(message, Mapping) else ())
+        )
+    )
+
+
+def _anthropic_tool_result_part(block: Mapping[str, Any]) -> ToolResultPart:
+    raw_content = block.get("content", "")
+    images: list[ImagePart] = []
+    if isinstance(raw_content, list):
+        texts: list[str] = []
+        for item in raw_content:
+            if not isinstance(item, Mapping):
+                continue
+            itype = item.get("type")
+            if itype == "text":
+                texts.append(str(item.get("text", "")))
+            elif itype == "image":
+                source = item.get("source")
+                if (
+                    isinstance(source, Mapping)
+                    and source.get("type") == "base64"
+                    and source.get("media_type") == "image/png"
+                    and isinstance(source.get("data"), str)
+                ):
+                    try:
+                        images.append(ImagePart(len(images) + 1, source["data"]))
+                    except ValueError:
+                        pass
+        content = "\n".join(texts)
+    else:
+        content = str(raw_content)
+    return ToolResultPart(
+        call_id=str(block.get("tool_use_id", "")),
+        name=str(block.get("name", "")),
+        content=content,
+        images=tuple(images),
+    )
 
 
 def normalize_neutral_message(item: Any) -> list[NeutralMessage]:
@@ -349,13 +406,7 @@ def normalize_neutral_message(item: Any) -> list[NeutralMessage]:
                 return [
                     NeutralMessage(
                         role="tool",
-                        parts=(
-                            ToolResultPart(
-                                call_id=str(block.get("tool_use_id", "")),
-                                name=str(block.get("name", "")),
-                                content=str(block.get("content", "")),
-                            ),
-                        ),
+                        parts=(_anthropic_tool_result_part(block),),
                     )
                     for block in tool_blocks
                 ]
