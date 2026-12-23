@@ -178,16 +178,24 @@ def _cmd_agent_run(parsed: ParsedInvocation) -> int:
     def report_recovery(message: str) -> None:
         print(message, file=sys.stderr, flush=True)
 
-    result = services.agent_run_task(
-        task=task,
-        reasoning=parsed.options.get("--reasoning"),
-        config_path=parsed.options.get("--config"),
-        model_id=parsed.options.get("--model"),
-        cwd=parsed.options.get("--cwd"),
-        session_id=parsed.options.get("--session"),
-        continue_latest=bool(parsed.options.get("--continue")),
-        report_recovery=report_recovery,
-    )
+    from ..core.agent_notify import notify_run_finished
+
+    workspace = parsed.options.get("--cwd")
+    try:
+        result = services.agent_run_task(
+            task=task,
+            reasoning=parsed.options.get("--reasoning"),
+            config_path=parsed.options.get("--config"),
+            model_id=parsed.options.get("--model"),
+            cwd=workspace,
+            session_id=parsed.options.get("--session"),
+            continue_latest=bool(parsed.options.get("--continue")),
+            report_recovery=report_recovery,
+        )
+    except SnowError as err:
+        notify_run_finished(err, workspace=workspace)
+        raise
+    notify_run_finished(None, workspace=workspace)
     if parsed.options.get("--json"):
         emit_json(success_envelope(result))
         return 0

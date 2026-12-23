@@ -26,6 +26,7 @@
 | 内置 `browser` Skill 与 `browser` 子 Agent 角色（`skills/builtin/browser/SKILL.md`、`core/subagent_roles/browser.yaml`、`core/agent_subagent_roles.py`） | `tests/test_browser_skill_and_role.py tests/test_agent_skills.py tests/test_agent_subagents.py tests/test_agent_plan.py tests/test_agent_subagents_e2e.py tests/test_source_architecture.py tests/test_source_budget.py` |
 | 内置 Agent Goal 闭环（`core/agent_goal*`、`cli/agent_goal.py`、`agent_tui/goal_commands.py` 及 `session.py` 与转录层的 Goal 接入（`transcript_goal.py`、`transcript.py`）） | `tests/test_agent_goal*.py`、`tests/test_agent_tui_transcript.py` 与 `tests/test_agent_interrupt_e2e.py` 的 Goal 用例 |
 | 内置 Agent Plan 模式与提问 / 方案卡片（`core/agent_plan.py`、`agent_tui/plan_mode.py` 及工具集、`agent_loop.py` / `session.py` / 转录层 `transcript*.py` 的模式接入） | `tests/test_agent_plan.py`、`tests/test_agent_tui_plan_mode.py` 与 `tests/test_agent_chat_inline_e2e.py::test_inline_plan_mode_question_card_and_back_to_auto` |
+| 桌面通知（`core/agent_notify.py`、`agent run` 的结束通知接入 `cli/agent.py` / `cli/agent_goal.py`、聊天的通知接入 `agent_tui/session.py`） | `tests/test_agent_notify.py tests/test_agent_notify_tui.py`，同时按上方 Runtime、TUI 或 Goal 的改动范围选测 |
 | 跨设备配对 / HTTP RPC 转发 | `tests/test_pairing*.py` 与 `tests/test_transport_rpc.py` |
 | 单一外部 Agent Adapter（如 `zcode`） | `-m ""` 加上该 Adapter 的单元/组件测试和 `tests/test_delegation_loop_<agent>.py` |
 | 共享委派运行时（`daemon`、`worker`、`worker_pending`、`delegation`、`task_contract`、`task_git`、`task_locks`、`task_ipc`、`task_socket`、`task_store`）或适配器共享进程代码（`adapters/_process.py`） | `-m e2e_delegation` |
@@ -128,6 +129,7 @@ TUI 用户可见文本(错误码 `error[code]:` 等)必须字面渲染:状态与
 
 ## 设施与约束
 
+- 桌面通知在测试中一律关闭：`tests/conftest.py` 的自动夹具设置 `SNOW_AGENT_NOTIFY=0`，daemon、Worker、PTY 与 tmux 子进程继承该变量，开发机的通知中心不会收到测试流量。通知规则用例替换投递函数（`agent_notify._post`）或会话适配层导入的通知函数来断言，不恢复真实投递。
 - models.dev 目录、端点模型清单与 OpenAI 协议流式对话端点由本地 HTTP 服务扮演(`LocalEndpoints`),对话端点经可覆盖的 `chat_stream_chunks(body)` 钩子生成流式回复(默认把最后一条用户消息回显为回复,内联聊天契约用例以子类脚本化思考、工具调用与 Markdown 回答),并可注入首 token 延迟,离线、确定性;`SNOW_AGENT_CATALOG_URL` 与带 `api` 的供应商 api_base 都指向该服务。第一方记录不带 `api` 时向导预填随包端点;该断言停在 base URL 步且不提交密钥,因此不会请求该真实地址。
 - `LocalWeb`(`tests/_web_harness.py`)是可脚本化的回环 HTTP 服务器,充当被抓取的网页与搜索 provider:按路径登记路由(状态码、正文、内容类型、响应头、`gzip`),`delay` 推迟响应头以驱动超时与停止,`drip` 在响应头之后逐字节慢发正文(用于总时限与读途中停止),记录每个请求的方法、头与正文;搜索 provider 经其 `endpoint` 实例属性指向该服务器。超时类用例缩短 `web_http` / `web_fetch` 的预算常量,生产默认值不变。
 - `snow upgrade` 的 TLS 信任用例(`tests/test_upgrade.py` 末尾一组)用 `openssl` 现场生成私有根 CA 与它签发的叶证书,扮演 TLS 拦截网络。锚点必须是带 `basicConstraints=CA:TRUE` 的根:macOS 的系统信任评估只接收 `get_ca_certs()` 上报的 CA 证书,OpenSSL 不把没有 `basicConstraints` 的自签名叶证书算作 CA(这种叶证书能通过纯 OpenSSL 校验,但不能代表真实的企业根 CA)。叶证书须带 `extendedKeyUsage=serverAuth`,否则 macOS 以"证书不允许这样使用"拒绝。
