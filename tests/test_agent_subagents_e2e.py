@@ -89,7 +89,7 @@ def test_foreground_cli_waits_for_subagent_delivery_before_return_or_checks(tmp_
         assert payload["reply"] == "evidence integrated"
         assert (tmp_path / "delivered.txt").read_text() == "delivered\n"
         assert {p.name for p in (tmp_path / "config" / "subagent").iterdir()} == {
-            "explore", "general",
+            "browser", "explore", "general",
         }
         listed = run_cli(env, tmp_path, "agent", "sessions", "list")
         assert listed.returncode == 0, listed.stdout + listed.stderr
