@@ -30,6 +30,7 @@ from .model_messages import (
     ToolCallInvalid,
     ToolCallPart,
     ToolResultPart,
+    history_has_tool_images,
     normalize_neutral_message,
 )
 from .model_thinking import translate_thinking_params
@@ -83,7 +84,22 @@ class OpenAIModelAdapter(ModelAdapter):
             neutral.extend(normalize_neutral_message(item))
 
         out: list[dict[str, Any]] = []
+        pending_tool_images: list[tuple[ToolResultPart, ImagePart]] = []
+
+        def flush_tool_images() -> None:
+            if not pending_tool_images:
+                return
+            content: list[dict[str, Any]] = []
+            for part, image in pending_tool_images:
+                caption = f"Image {image.label} from {part.name} tool result ({part.call_id}):"
+                content.append({"type": "text", "text": caption})
+                content.append({"type": "image_url", "image_url": {"url": image.data_url}})
+            out.append({"role": "user", "content": content})
+            pending_tool_images.clear()
+
         for msg in neutral:
+            if msg.role != "tool":
+                flush_tool_images()
             if msg.role == "user" and any(isinstance(p, ImagePart) for p in msg.parts):
                 content = [
                     {"type": "image_url", "image_url": {"url": p.data_url}}
@@ -135,6 +151,9 @@ class OpenAIModelAdapter(ModelAdapter):
                                 "content": self.tool_result_content(p),
                             }
                         )
+                        for image in p.images:
+                            pending_tool_images.append((p, image))
+        flush_tool_images()
         return out
 
     async def _stream(
@@ -223,9 +242,19 @@ class OpenAIModelAdapter(ModelAdapter):
             raise
         except Exception as err:  # noqa: BLE001 - mapped to SnowError below
             phase = "create_stream" if sdk_stream is None else "read_stream"
-            raise _map_provider_error(
+            mapped = _map_provider_error(
                 self._entry, err, wire_api=wire_api, phase=phase, stream=sdk_stream
-            ) from err
+            )
+            if (
+                mapped.code == "model_request_failed"
+                and mapped.details.get("status_code") in (400, 413, 422)
+                and history_has_tool_images(history)
+            ):
+                mapped.next_steps = (
+                    "This request includes images. Check the image size and count limits"
+                    " or switch to a model that accepts image input.",
+                )
+            raise mapped from err
         finally:
             if sdk_stream is not None:
                 await _aclose_quietly(sdk_stream)

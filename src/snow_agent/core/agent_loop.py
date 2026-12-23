@@ -41,6 +41,7 @@ from .agent_events import (
     UsageUpdated,
 )
 from .agent_history import HistoryView
+from .agent_images import ImagePart
 from .agent_inbox import InboxItem, SessionInbox
 from .agent_models import ModelEntry, ThinkingChoice, read_api_key
 from .agent_plan import AUTO, MODES, PLAN, mode_of
@@ -798,9 +799,12 @@ class AgentSession:
                     return
 
                 completed: dict[int, dict[str, Any]] = {}
+                completed_images: dict[int, tuple[ImagePart, ...]] = {}
                 batch_stream = run_batch(
                     batch,
-                    execute=lambda call, view=view: self._run_tool(call, view),
+                    execute=lambda call, view=view, imgs=completed_images: self._run_tool(
+                        call, view, imgs
+                    ),
                     subagent=(lambda args: self._call_subagent(args, api_key))
                     if self._subagents is not None else None,
                     cancelled=self._cancel_event,
@@ -853,7 +857,8 @@ class AgentSession:
                     request_no, request.budget, calls=len(results),
                     errors=sum(not result.get("ok") for result in results),
                 )
-                paired = neutral_tool_results(batch, results)
+                result_images = [completed_images.get(id(call), ()) for call in batch]
+                paired = neutral_tool_results(batch, results, result_images)
                 index = len(self._history) - self._primer_count - 1
                 assistant = replace(self._history[-1], request_metrics=metrics)
                 step = self._progress.step(index, assistant, paired)
@@ -944,10 +949,31 @@ class AgentSession:
         self.cancel()
         self._interrupt_tools()
 
+    def _take_tool_images(self) -> tuple[ImagePart, ...]:
+        for holder in (
+            self._tools,
+            getattr(self._tools, "workspace", None),
+            getattr(self._tools, "_workspace", None),
+        ):
+            take = getattr(holder, "take_last_images", None)
+            if callable(take):
+                images = take()
+                return tuple(images) if images else ()
+        return ()
+
     def _run_tool(
-        self, call: AdapterToolCall | ToolCallInvalid, view: HistoryView | None
+        self,
+        call: AdapterToolCall | ToolCallInvalid,
+        view: HistoryView | None,
+        images_by_call: dict[int, tuple[ImagePart, ...]] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-        return execute_tool_call(self._tools, call, view, self._limits.max_tool_result_bytes)
+        result, display = execute_tool_call(
+            self._tools, call, view, self._limits.max_tool_result_bytes
+        )
+        images = self._take_tool_images()
+        if images_by_call is not None and images and result.get("ok") is True:
+            images_by_call[id(call)] = images
+        return result, display
 
     # ---- helpers -----------------------------------------------------------------
 

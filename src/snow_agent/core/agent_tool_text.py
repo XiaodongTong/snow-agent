@@ -84,6 +84,24 @@ def _grep(data: dict[str, Any]) -> str:
 
 def _read(data: dict[str, Any]) -> str:
     path = data.get("path", "")
+    if data.get("media_type") == "image/png" and "lines" not in data:
+        meta: list[str] = []
+        width = data.get("width")
+        height = data.get("height")
+        if type(width) is int and type(height) is int:
+            meta.append(f"{width}x{height}")
+        meta.append("image/png")
+        size = data.get("bytes")
+        if type(size) is int:
+            meta.append(f"{size} bytes")
+        text = f"Read image {path} ({', '.join(meta)})"
+        label = data.get("image")
+        if isinstance(label, str) and label:
+            text += f" {label}"
+        note = data.get("note")
+        if note:
+            text += f"\n({str(note).rstrip('.')})"
+        return text
     lines = [item for item in data.get("lines") or [] if isinstance(item, dict)]
     if not lines:
         text = f"Read file {path}, 0 lines"

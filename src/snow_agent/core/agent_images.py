@@ -7,6 +7,25 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_PNG_IHDR_PREFIX = PNG_SIGNATURE + b"\0\0\0\rIHDR"
+
+
+def is_png_bytes(data: bytes) -> bool:
+    """Whether ``data`` begins with the 8-byte PNG file signature."""
+    return data.startswith(PNG_SIGNATURE)
+
+
+def validate_png_bytes(raw: bytes) -> tuple[int, int]:
+    """Validate PNG bytes against the image attachment rules; return ``(width, height)``."""
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise ValueError("Expected a PNG up to 5 MiB.")
+    if not raw.startswith(_PNG_IHDR_PREFIX):
+        raise ValueError("Invalid PNG.")
+    width, height = (int.from_bytes(raw[i : i + 4], "big") for i in (16, 20))
+    if not width or not height or b"IEND" not in raw[-12:]:
+        raise ValueError("Incomplete PNG.")
+    return width, height
 
 
 @dataclass(frozen=True)
@@ -15,6 +34,9 @@ class ImagePart:
     data: str = field(repr=False)
     type: str = field(default="image", init=False)
     media_type: str = field(default="image/png", init=False)
+    width: int = field(init=False, compare=False)
+    height: int = field(init=False, compare=False)
+    size_bytes: int = field(init=False, compare=False)
     estimated_tokens: int = field(init=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -23,13 +45,12 @@ class ImagePart:
         if not isinstance(self.data, str) or len(self.data) > 4 * ((MAX_IMAGE_BYTES + 2) // 3):
             raise ValueError("Expected a PNG up to 5 MiB.")
         raw = base64.b64decode(self.data, validate=True)
-        if len(raw) > MAX_IMAGE_BYTES or not raw.startswith(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"):
-            raise ValueError("Invalid PNG.")
-        width, height = (int.from_bytes(raw[i : i + 4], "big") for i in (16, 20))
-        if not width or not height or b"IEND" not in raw[-12:]:
-            raise ValueError("Incomplete PNG.")
+        width, height = validate_png_bytes(raw)
         # A rough patch count for local budgeting. Actual usage comes from the provider.
         patches = ((width + 31) // 32) * ((height + 31) // 32)
+        object.__setattr__(self, "width", width)
+        object.__setattr__(self, "height", height)
+        object.__setattr__(self, "size_bytes", len(raw))
         object.__setattr__(self, "estimated_tokens", min(4096, patches))
 
     @property
@@ -39,6 +60,12 @@ class ImagePart:
     @property
     def data_url(self) -> str:
         return f"data:{self.media_type};base64,{self.data}"
+
+
+def png_image_part(number: int, raw: bytes) -> ImagePart:
+    """Validate raw PNG bytes and wrap them as an :class:`ImagePart`."""
+    validate_png_bytes(raw)
+    return ImagePart(number, base64.b64encode(raw).decode("ascii"))
 
 
 @dataclass(frozen=True)
