@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -62,10 +63,64 @@ class ImagePart:
         return f"data:{self.media_type};base64,{self.data}"
 
 
+class PngReadError(ValueError):
+    """Structured failure when reading a PNG file from disk."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def read_png_bytes(target: Path, rel: str, st_size: int) -> bytes:
+    """Read and validate one local PNG file within ``MAX_IMAGE_BYTES``."""
+    if st_size > MAX_IMAGE_BYTES:
+        raise PngReadError(
+            "image_too_large",
+            f"Image {rel!r} is {st_size} bytes, exceeding the"
+            f" {MAX_IMAGE_BYTES}-byte (5 MiB) limit.",
+        )
+    try:
+        with open(target, "rb") as handle:
+            raw = handle.read(MAX_IMAGE_BYTES + 1)
+    except OSError as err:
+        raise PngReadError("io_error", f"Cannot open {rel!r} for reading.") from err
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise PngReadError(
+            "image_too_large",
+            f"Image {rel!r} exceeds the {MAX_IMAGE_BYTES}-byte (5 MiB) limit.",
+        )
+    try:
+        validate_png_bytes(raw)
+    except ValueError as err:
+        raise PngReadError(
+            "invalid_image",
+            f"File {rel!r} is not a valid PNG image: {err}",
+        ) from err
+    return raw
+
+
 def png_image_part(number: int, raw: bytes) -> ImagePart:
     """Validate raw PNG bytes and wrap them as an :class:`ImagePart`."""
     validate_png_bytes(raw)
     return ImagePart(number, base64.b64encode(raw).decode("ascii"))
+
+
+def png_read_data(
+    rel: str, image: ImagePart, *, offset: int | None = None, limit: int | None = None
+) -> dict[str, object]:
+    """Structured ``Read`` metadata envelope for one PNG image (no raw base64)."""
+    data: dict[str, object] = {
+        "path": rel,
+        "media_type": image.media_type,
+        "width": image.width,
+        "height": image.height,
+        "bytes": image.size_bytes,
+        "image": image.label,
+    }
+    if offset is not None or limit is not None:
+        data["note"] = "Line offset/limit do not apply to PNG images."
+    return data
 
 
 @dataclass(frozen=True)

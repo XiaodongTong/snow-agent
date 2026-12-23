@@ -77,12 +77,13 @@ from .agent_background import BackgroundCommandManager
 from .agent_edit import apply_edit, build_diff_display
 from .agent_ignore import glob_regex, iter_files
 from .agent_images import (
-    MAX_IMAGE_BYTES,
     PNG_SIGNATURE,
     ImagePart,
+    PngReadError,
     is_png_bytes,
     png_image_part,
-    validate_png_bytes,
+    png_read_data,
+    read_png_bytes,
 )
 from .agent_project_instructions import note_access
 from .agent_shell import BashTool
@@ -1110,54 +1111,19 @@ class WorkspaceTools:
         return self.annotate_scope(data, target)
 
     def _read_png(
-        self,
-        target: Path,
-        rel: str,
-        st: os.stat_result,
-        *,
-        offset: int | None,
-        limit: int | None,
+        self, target: Path, rel: str, st: os.stat_result, *, offset: int | None, limit: int | None
     ) -> dict[str, Any]:
         if tool_cancelled():
             raise ToolFailure("cancelled", "Reading stopped.")
-        if st.st_size > MAX_IMAGE_BYTES:
-            raise ToolFailure(
-                "image_too_large",
-                f"Image {rel!r} is {st.st_size} bytes, exceeding the"
-                f" {MAX_IMAGE_BYTES}-byte (5 MiB) limit.",
-            )
         try:
-            with open(target, "rb") as handle:
-                raw = handle.read(MAX_IMAGE_BYTES + 1)
-        except OSError as err:
-            raise ToolFailure("io_error", f"Cannot open {rel!r} for reading.") from err
+            raw = read_png_bytes(target, rel, st.st_size)
+        except PngReadError as err:
+            raise ToolFailure(err.code, err.message) from err
         if tool_cancelled():
             raise ToolFailure("cancelled", "Reading stopped.")
-        if len(raw) > MAX_IMAGE_BYTES:
-            raise ToolFailure(
-                "image_too_large",
-                f"Image {rel!r} exceeds the {MAX_IMAGE_BYTES}-byte (5 MiB) limit.",
-            )
-        try:
-            validate_png_bytes(raw)
-        except ValueError as err:
-            raise ToolFailure(
-                "invalid_image",
-                f"File {rel!r} is not a valid PNG image: {err}",
-            ) from err
         image = png_image_part(self._next_image_number(), raw)
         self._set_last_images((image,))
-        data: dict[str, Any] = {
-            "path": rel,
-            "media_type": image.media_type,
-            "width": image.width,
-            "height": image.height,
-            "bytes": image.size_bytes,
-            "image": image.label,
-        }
-        if offset is not None or limit is not None:
-            data["note"] = "Line offset/limit do not apply to PNG images."
-        return self.annotate_scope(data, target)
+        return self.annotate_scope(png_read_data(rel, image, offset=offset, limit=limit), target)
 
     # ---- Write -------------------------------------------------------------------------
 
