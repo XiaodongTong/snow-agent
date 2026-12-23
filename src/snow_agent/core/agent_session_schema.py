@@ -16,10 +16,10 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .agent_session_jsonl import indexed_write, migrate_messages
+from .agent_session_jsonl import indexed_write, migrate_buddy_messages, migrate_messages
 from .errors import SnowError
 
-SESSION_SCHEMA_VERSION = 5
+SESSION_SCHEMA_VERSION = 6
 
 _SESSION_DDL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS buddy_threads (
     session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     name_key TEXT NOT NULL,
+    message_count INTEGER NOT NULL DEFAULT 0,
     UNIQUE(session_id, name_key)
 );
 CREATE TABLE IF NOT EXISTS buddy_turns (
@@ -97,10 +98,23 @@ CREATE TABLE IF NOT EXISTS buddy_turns (
     thinking_json TEXT,
     question TEXT,
     reply TEXT NOT NULL,
-    messages_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_buddy_turns_thread ON buddy_turns(buddy_id, id);
+CREATE TABLE IF NOT EXISTS buddy_messages (
+    buddy_id TEXT NOT NULL
+        REFERENCES buddy_threads(buddy_id) ON DELETE CASCADE,
+    turn_id INTEGER NOT NULL
+        REFERENCES buddy_turns(id) ON DELETE CASCADE,
+    msg_index INTEGER NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('user', 'assistant', 'tool')),
+    payload_version INTEGER NOT NULL DEFAULT 1,
+    byte_offset INTEGER NOT NULL,
+    byte_length INTEGER NOT NULL,
+    checksum BLOB NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(buddy_id, msg_index)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS session_forks (
     session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
     source_buddy_id TEXT NOT NULL,
@@ -184,8 +198,8 @@ def initialize_session_schema(conn: sqlite3.Connection, db_path: Path) -> None:
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN"
             " ('meta','sessions','session_turns','session_turn_transcripts',"
             " 'session_messages','session_pending_requests','session_checkpoints',"
-            " 'buddy_threads','buddy_turns','session_forks')"
-        ).fetchone()[0] == 10:
+            " 'buddy_threads','buddy_turns','buddy_messages','session_forks')"
+        ).fetchone()[0] == 11:
             return
     try:
         _upgrade(conn, db_path)
@@ -212,10 +226,26 @@ def _upgrade(conn: sqlite3.Connection, db_path: Path) -> None:
         )
         if legacy:
             conn.execute("ALTER TABLE session_messages RENAME TO legacy_session_messages")
+        legacy_buddy = any(
+            row["name"] == "messages_json"
+            for row in conn.execute("PRAGMA table_info(buddy_turns)")
+        )
+        if legacy_buddy:
+            conn.execute("ALTER TABLE buddy_turns RENAME TO legacy_buddy_turns")
+            conn.execute("DROP INDEX IF EXISTS idx_buddy_turns_thread")
+        buddy_thread_cols = {
+            row["name"] for row in conn.execute("PRAGMA table_info(buddy_threads)")
+        }
+        if buddy_thread_cols and "message_count" not in buddy_thread_cols:
+            conn.execute(
+                "ALTER TABLE buddy_threads ADD COLUMN message_count INTEGER NOT NULL DEFAULT 0"
+            )
         for statement in _SESSION_DDL.strip().rstrip(";").split(";"):
             conn.execute(statement)
         if legacy:
             migrate_messages(conn, writer)
+        if legacy_buddy:
+            migrate_buddy_messages(conn, writer)
         conn.execute(_RECOVERY_DDL)
         conn.execute(_CHECKPOINT_DDL)
         conn.execute(

@@ -17,7 +17,12 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import BinaryIO
 
-from .agent_session_codec import PAYLOAD_VERSION, deserialize_message, validate_session_id
+from .agent_session_codec import (
+    PAYLOAD_VERSION,
+    deserialize_message,
+    validate_buddy_id,
+    validate_session_id,
+)
 from .errors import SnowError
 from .model_messages import NeutralMessage
 
@@ -26,10 +31,15 @@ def history_path(base: Path, session_id: str) -> Path:
     return base / "sessions" / f"{validate_session_id(session_id)}.jsonl"
 
 
+def buddy_history_path(base: Path, buddy_id: str) -> Path:
+    return base / "sessions" / f"{validate_buddy_id(buddy_id)}.jsonl"
+
+
 def _corrupt(sid: str) -> SnowError:
+    key = "buddy_id" if sid.startswith("b-") else "session_id"
     return SnowError(
         "session_corrupt", "Session JSONL is missing, damaged or inconsistent with its index.",
-        details={"session_id": sid},
+        details={key: sid},
         next_steps=("Restore the session file and database from a matching backup.",),
     )
 
@@ -74,16 +84,49 @@ class HistoryWriter:
 
     def append(
         self, sid: str, start: int, records: Iterable[tuple[int, str, str, str]],
-    ) -> None:
+    ) -> int:
         """Append (turn_no, role, created_at, serialized message) in message order."""
         path = history_path(self.base, sid)
         last = self.conn.execute(
             "SELECT msg_index, byte_offset, byte_length, checksum FROM session_messages"
             " WHERE session_id=? ORDER BY msg_index DESC LIMIT 1", (sid,),
         ).fetchone()
+        return self._append_stream(
+            path, sid, last, start, records,
+            "INSERT INTO session_messages(session_id, turn_no, msg_index, role,"
+            " payload_version, created_at, byte_offset, byte_length, checksum)"
+            " VALUES(?,?,?,?,?,?,?,?,?)",
+        )
+
+    def append_buddy(
+        self, buddy_id: str, start: int, records: Iterable[tuple[int, str, str, str]],
+    ) -> int:
+        """Append (turn_id, role, created_at, serialized message) in message order."""
+        path = buddy_history_path(self.base, buddy_id)
+        last = self.conn.execute(
+            "SELECT msg_index, byte_offset, byte_length, checksum FROM buddy_messages"
+            " WHERE buddy_id=? ORDER BY msg_index DESC LIMIT 1", (buddy_id,),
+        ).fetchone()
+        return self._append_stream(
+            path, buddy_id, last, start, records,
+            "INSERT INTO buddy_messages(buddy_id, turn_id, msg_index, role,"
+            " payload_version, created_at, byte_offset, byte_length, checksum)"
+            " VALUES(?,?,?,?,?,?,?,?,?)",
+        )
+
+    def _append_stream(
+        self,
+        path: Path,
+        owner_id: str,
+        last: sqlite3.Row | None,
+        start: int,
+        records: Iterable[tuple[int, str, str, str]],
+        insert_sql: str,
+    ) -> int:
         if (last["msg_index"] + 1 if last else 0) != start:
-            raise _corrupt(sid)
-        with _open_append(path, sid, last) as (file, offset, size):
+            raise _corrupt(owner_id)
+        written = 0
+        with _open_append(path, owner_id, last) as (file, offset, size):
             # After a crash during migration a file may exist before any
             # index row does. Only reuse a byte-for-byte prefix of our input.
             existing = size if not start else 0
@@ -92,23 +135,23 @@ class HistoryWriter:
                 line = (raw + "\n").encode("utf-8")
                 common = min(len(line), max(0, existing - offset))
                 if common and file.read(common) != line[:common]:
-                    raise _corrupt(sid)
+                    raise _corrupt(owner_id)
                 if common < len(line):
                     file.write(line[common:])
                 self.conn.execute(
-                    "INSERT INTO session_messages(session_id, turn_no, msg_index, role,"
-                    " payload_version, created_at, byte_offset, byte_length, checksum)"
-                    " VALUES(?,?,?,?,?,?,?,?,?)",
-                    (sid, turn, index, role, PAYLOAD_VERSION, created, offset, len(line),
+                    insert_sql,
+                    (owner_id, turn, index, role, PAYLOAD_VERSION, created, offset, len(line),
                      hashlib.sha256(line).digest()),
                 )
                 offset += len(line)
+                written += 1
             if existing > offset:
-                raise _corrupt(sid)
+                raise _corrupt(owner_id)
             file.flush()
             os.fsync(file.fileno())
         if not start:
             _sync_directory(path.parent)
+        return written
 
 
 @contextmanager
@@ -155,13 +198,28 @@ def read_messages(
     base: Path, sid: str, rows: list[sqlite3.Row], *, start: int, count: int,
 ) -> tuple[NeutralMessage, ...]:
     """Read only the selected contiguous index range, in chronological order."""
+    return _read_messages_at(history_path(base, sid), sid, rows, start=start, count=count)
+
+
+def read_buddy_messages(
+    base: Path, buddy_id: str, rows: list[sqlite3.Row], *, start: int, count: int,
+) -> tuple[NeutralMessage, ...]:
+    """Read a contiguous Buddy message range from its indexed JSONL file."""
+    return _read_messages_at(
+        buddy_history_path(base, buddy_id), buddy_id, rows, start=start, count=count,
+    )
+
+
+def _read_messages_at(
+    path: Path, owner_id: str, rows: list[sqlite3.Row], *, start: int, count: int,
+) -> tuple[NeutralMessage, ...]:
     if len(rows) != count:
-        raise _corrupt(sid)
+        raise _corrupt(owner_id)
     messages = []
-    for row, raw in indexed_lines(base, sid, rows, start=start, count=count):
+    for row, raw in _indexed_lines_at(path, owner_id, rows, start=start, count=count):
         message = deserialize_message(raw, payload_version=row["payload_version"])
         if message.role != row["role"]:
-            raise _corrupt(sid)
+            raise _corrupt(owner_id)
         messages.append(message)
     return tuple(messages)
 
@@ -170,17 +228,22 @@ def indexed_lines(
     base: Path, sid: str, rows: Iterable[sqlite3.Row], *, start: int, count: int,
 ) -> Iterator[tuple[sqlite3.Row, str]]:
     """Stream the exact stored records without decoding or re-encoding their JSON."""
+    yield from _indexed_lines_at(history_path(base, sid), sid, rows, start=start, count=count)
+
+
+def _indexed_lines_at(
+    path: Path, owner_id: str, rows: Iterable[sqlite3.Row], *, start: int, count: int,
+) -> Iterator[tuple[sqlite3.Row, str]]:
     if not count:
         return
-    path = history_path(base, sid)
     seen = 0
     try:
         if path.parent.is_symlink():
-            raise _corrupt(sid)
+            raise _corrupt(owner_id)
         with open(path, "rb", opener=_open_existing) as file:
             info = os.fstat(file.fileno())
             if not stat.S_ISREG(info.st_mode):
-                raise _corrupt(sid)
+                raise _corrupt(owner_id)
             size = info.st_size
             for index, row in enumerate(rows, start):
                 if start and index == start:
@@ -190,16 +253,16 @@ def indexed_lines(
                     row["msg_index"] != index or row["byte_offset"] != file.tell()
                     or not 0 < length <= size - file.tell()
                 ):
-                    raise _corrupt(sid)
+                    raise _corrupt(owner_id)
                 line = file.read(length)
                 if not line.endswith(b"\n") or hashlib.sha256(line).digest() != row["checksum"]:
-                    raise _corrupt(sid)
+                    raise _corrupt(owner_id)
                 seen += 1
                 yield row, line[:-1].decode("utf-8")
             if seen != count:
-                raise _corrupt(sid)
+                raise _corrupt(owner_id)
     except (OSError, ValueError, TypeError, OverflowError) as err:
-        raise _corrupt(sid) from err
+        raise _corrupt(owner_id) from err
 
 
 def migrate_messages(conn: sqlite3.Connection, writer: HistoryWriter) -> None:
@@ -231,3 +294,62 @@ def _legacy_records(sid: str, rows: sqlite3.Cursor, count: int):
         seen += 1
     if seen != count:
         raise _corrupt(sid)
+
+
+def migrate_buddy_messages(conn: sqlite3.Connection, writer: HistoryWriter) -> None:
+    """Export legacy buddy_turns.messages_json into per-Buddy JSONL files and SQLite index."""
+    conn.execute(
+        "INSERT INTO buddy_turns("
+        " id, buddy_id, main_count, after_turn, inline_position,"
+        " model_id, thinking_json, question, reply, created_at)"
+        " SELECT id, buddy_id, main_count, after_turn, inline_position,"
+        " model_id, thinking_json, question, reply, created_at"
+        " FROM legacy_buddy_turns ORDER BY id"
+    )
+    expected = 0
+    buddy_ids = [row["buddy_id"] for row in conn.execute("SELECT buddy_id FROM buddy_threads")]
+    for buddy_id in buddy_ids:
+        turns = conn.execute(
+            "SELECT id, messages_json, created_at FROM legacy_buddy_turns"
+            " WHERE buddy_id=? ORDER BY id",
+            (buddy_id,),
+        ).fetchall()
+        if not turns:
+            conn.execute("UPDATE buddy_threads SET message_count=0 WHERE buddy_id=?", (buddy_id,))
+            continue
+        count = writer.append_buddy(buddy_id, 0, _legacy_buddy_records(buddy_id, turns))
+        conn.execute(
+            "UPDATE buddy_threads SET message_count=? WHERE buddy_id=?", (count, buddy_id),
+        )
+        expected += count
+    if (
+        conn.execute("SELECT COUNT(*) FROM legacy_buddy_turns").fetchone()[0]
+        != conn.execute("SELECT COUNT(*) FROM buddy_turns").fetchone()[0]
+        or conn.execute("SELECT COUNT(*) FROM buddy_messages").fetchone()[0] != expected
+    ):
+        raise SnowError("session_corrupt", "The original Buddy message count is inconsistent.")
+    conn.execute("DROP TABLE legacy_buddy_turns")
+
+
+def _legacy_buddy_records(buddy_id: str, rows: list[sqlite3.Row]):
+    for row in rows:
+        try:
+            raw_list = json.loads(row["messages_json"])
+        except (TypeError, ValueError) as err:
+            raise _corrupt(buddy_id) from err
+        if not isinstance(raw_list, list) or len(raw_list) < 2:
+            raise _corrupt(buddy_id)
+        first_role = None
+        last_role = None
+        for pos, raw in enumerate(raw_list):
+            if not isinstance(raw, str):
+                raise _corrupt(buddy_id)
+            msg = deserialize_message(raw)
+            if pos == 0:
+                first_role = msg.role
+            last_role = msg.role
+            if "\n" in raw or "\r" in raw:
+                raw = json.dumps(json.loads(raw), ensure_ascii=False, separators=(",", ":"))
+            yield row["id"], msg.role, row["created_at"], raw
+        if first_role != "user" or last_role != "assistant":
+            raise _corrupt(buddy_id)
