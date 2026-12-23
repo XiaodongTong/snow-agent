@@ -13,9 +13,10 @@ step → direct model save → reload → chat screen with resolved absolute
 workspace path, plus the catalog-unreachable path leaving the curated
 wizard usable, the terminal-disconnect contract, and the chat input
 contract driven as real terminal bytes: CR sends while Shift+Enter (Kitty
-CSI 13;2u & XTerm modifyOtherKeys CSI 27;2;13~), ESC+CR, Alt+Enter and ``\\`` +
-enter insert newlines, Ctrl+J / raw LF neither inserts a newline nor
-submits, bracketed paste stays one inert text insert, Chinese & mixed IME
+CSI 13;2u & XTerm modifyOtherKeys CSI 27;2;13~), ESC+CR, Alt+Enter, Ctrl+J /
+raw LF and ``\\`` + enter insert newlines, the driver raises Kitty flag 1
+together with xterm modifyOtherKeys level 2, bracketed paste stays one inert
+text insert, Chinese & mixed IME
 commits (Kitty associated text CSI 13;...;<cp>u and same-read bursts) do
 not submit prematurely while subsequent Enter submits verbatim, Esc does
 not stop a running turn, and Ctrl+C stops / double Ctrl+C exits.
@@ -677,8 +678,9 @@ def test_pty_master_close_exits_wizard_process(tmp_path: Path) -> None:
 
 #: Control sequences the terminal really sends; sent as one write each so
 #: the parser sees them whole. Our driver pushes Kitty disambiguate mode
-#: (CSI >1u) on start so Shift+Enter / Alt+Enter report as CSI 13;<mod>u,
-#: and also normalizes XTerm modifyOtherKeys (CSI 27;<mod>;13~).
+#: (CSI >1u) with xterm modifyOtherKeys level 2 (CSI >4;2m) on start so
+#: Shift+Enter / Alt+Enter report as CSI 13;<mod>u, or as CSI 27;<mod>;13~
+#: through tmux, which ignores the Kitty push.
 _ESC = "\x1b"
 _CTRL_C = "\x03"
 _SHIFT_ENTER = "\x1b[13;2u"
@@ -737,7 +739,7 @@ def _last_user_content(endpoints: LocalEndpoints) -> str:
 
 
 def test_chat_pty_sends_once_newlines_continuation_ime_and_paste(tmp_path: Path) -> None:
-    """Real terminal bytes: CR send, Shift+Enter/modifyOtherKeys, LF/Ctrl+J off, IME, paste."""
+    """Real terminal bytes: CR send, every newline key, IME, paste."""
     endpoints = LocalEndpoints()
     config_dir = tmp_path / "config"
     workspace = tmp_path / "workspace"
@@ -762,6 +764,7 @@ def test_chat_pty_sends_once_newlines_continuation_ime_and_paste(tmp_path: Path)
         raw = cli.raw_output()
         assert b"\x1b[>1u" in raw
         assert b"\x1b[>25u" not in raw
+        assert b"\x1b[>4;2m" in raw
 
         cli.send_and_wait("hello", "❯ hello")
         assert "echo: hello (done)" in submit("hello", 1)
@@ -769,9 +772,10 @@ def test_chat_pty_sends_once_newlines_continuation_ime_and_paste(tmp_path: Path)
         assert body["model"] == "e2e-chat-model"
         assert body["stream"] is True
 
-        # LF and Kitty Ctrl+J neither submit nor add a newline.
-        cli.send_and_wait("a\n" + _KITTY_CTRL_J + "b", "❯ ab")
-        assert "echo: ab (done)" in submit("ab", 2)
+        # Raw LF (tmux without extended keys) and Kitty Ctrl+J each insert a
+        # newline and keep the draft unsent.
+        cli.send_and_wait("a\n" + _KITTY_CTRL_J + "tail", "tail")
+        submit("a\n\ntail", 2)
 
         # Each modified Enter inserts one line break and keeps the draft unsent.
         cli.send_and_wait(

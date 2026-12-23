@@ -48,10 +48,12 @@ from snow_agent.entrypoints.agent_tui.inline_resize import (
 )
 from snow_agent.entrypoints.agent_tui.terminal import (
     _RESIZE_DEBOUNCE_SECONDS,
+    EofAwareLinuxDriver,
     EofAwareLinuxInlineDriver,
     ImeAwareXTermParser,
     _apple_terminal_shift_reader,
     _DeadTerminalQuiet,
+    _ExtendedKeyModes,
     _filter_ime_burst_events,
     _run_eof_aware_input_thread,
 )
@@ -208,6 +210,15 @@ def test_ime_aware_xterm_parser_sequences() -> None:
     for seq in ("\x1b[13;3u", "\x1b[27;3;13~", "\x1b\r"):
         evts = parse(seq)
         assert [ev.key for ev in evts] == ["alt+enter"], seq
+
+    # modifyOtherKeys names the unshifted key code last, so printable keys
+    # keep their modifier: raising the mode must not turn Alt+B into "b"
+    for seq, key in (
+        ("\x1b[27;3;98~", "alt+b"),
+        ("\x1b[27;5;99~", "ctrl+c"),
+        ("\x1b[27;2;9~", "shift+tab"),
+    ):
+        assert [ev.key for ev in parse(seq)] == [key], seq
 
     parser = parser_cls()
     assert list(parser.feed("\x1b")) == []
@@ -398,7 +409,8 @@ def test_inline_driver_writes_to_stdout_and_keeps_upstream_sequences() -> None:
     """Inline output shares stdout with the transcript; upstream start/write
     paths keep Kitty flag 1 and no alternate screen while replacing SIGWINCH."""
     assert issubclass(EofAwareLinuxInlineDriver, LinuxInlineDriver)
-    assert EofAwareLinuxInlineDriver.__mro__[1] is _DeadTerminalQuiet
+    assert EofAwareLinuxInlineDriver.__mro__[1] is _ExtendedKeyModes
+    assert EofAwareLinuxInlineDriver.__mro__[2] is _DeadTerminalQuiet
     # start_application_mode wraps upstream startup to swap out upstream's
     # bare CSI 2J SIGWINCH handler for the debounced resize handler
     assert (
@@ -429,6 +441,56 @@ def test_inline_driver_writes_to_stdout_and_keeps_upstream_sequences() -> None:
     driver.write("more")
     driver.flush()
     assert buffer.getvalue() == "plain text"
+
+
+def test_drivers_raise_modify_other_keys_with_kitty_and_reset_on_stop(
+    monkeypatch,
+) -> None:
+    """``CSI >4;2m`` rides with the Kitty push and ``CSI >4m`` with its pop.
+
+    tmux drops ``CSI >1u`` as an unknown sequence and only forwards a
+    modified Enter as ``CSI 27;<mod>;13~`` once the application raised xterm
+    modifyOtherKeys level 2.
+    """
+    from textual.drivers.linux_driver import LinuxDriver
+
+    monkeypatch.setattr(signal, "signal", lambda *_args: None)
+
+    async def scenario() -> None:
+        written: list[str] = []
+
+        def record(self: Any, data: str) -> None:
+            written.append(data)
+
+        for cls, upstream, push in (
+            (EofAwareLinuxInlineDriver, LinuxInlineDriver, "\x1b[>1u"),
+            (EofAwareLinuxDriver, LinuxDriver, "\x1b[>25u"),
+        ):
+            def fake_start(self: Any, push: str = push) -> None:
+                self.write(push)
+
+            def fake_stop(self: Any) -> None:
+                self.write("\x1b[<u")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(upstream, "write", record)
+                patch.setattr(upstream, "start_application_mode", fake_start)
+                patch.setattr(upstream, "stop_application_mode", fake_stop)
+                driver = cls(object(), mouse=False)
+                written.clear()
+                driver.start_application_mode()
+                assert "".join(written) == "\x1b[>1u\x1b[>4;2m", cls.__name__
+                written.clear()
+                driver.stop_application_mode()
+                assert "".join(written) == "\x1b[<u\x1b[>4m", cls.__name__
+
+                # outside application mode the write path stays untouched
+                written.clear()
+                driver.write("\x1b[>1u")
+                driver.write("\x1b[<u")
+                assert "".join(written) == "\x1b[>1u\x1b[<u"
+
+    asyncio.run(scenario())
 
 
 def test_inline_driver_start_application_mode_delegates_and_replaces_sigwinch(

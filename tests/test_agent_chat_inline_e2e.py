@@ -102,6 +102,7 @@ _IDLE_WINDOW_SECONDS = 2.0
 _EXIT_TAIL_SEQUENCES = (
     b"\x1b[?2004l",  # bracketed paste off
     b"\x1b[<u",  # Kitty keyboard protocol pop
+    b"\x1b[>4m",  # xterm modifyOtherKeys reset
     b"\x1b[?25h",  # cursor shown
     b"\x1b[?1004l",  # focus events off
 )
