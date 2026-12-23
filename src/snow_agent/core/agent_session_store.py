@@ -1,10 +1,7 @@
 """Persistent storage engine for built-in agent sessions.
 
-Owns ``agent_sessions.sqlite3`` and the per-session ``flock`` files under
-``session_locks/``. Every finished turn is committed in one
-``BEGIN IMMEDIATE`` transaction (sessions row, turn row and the turn's
-neutral messages and optional chat transcript together), so a crash leaves the store at the
-previous complete-turn boundary. One process at a time may write or delete a
+SQLite holds the index into sessions/<id>.jsonl. Writers synchronize message
+bytes before committing the turn metadata and index. One process at a time may write or delete a
 session; the kernel releases the lock automatically when the holder dies.
 Diagnostic logging carries ids and counts only — never message bodies.
 """
@@ -28,18 +25,17 @@ from .agent_context import cut_points
 from .agent_evidence import EvidencePolicy
 from .agent_recovery import PendingRequest, decode_pending, encode_pending
 from .agent_session_codec import (
-    PAYLOAD_VERSION,
     count_tool_calls,
     derive_session_summary,
     derive_session_title,
     derive_turn_preview,
-    deserialize_message,
     deserialize_thinking,
     message_to_public_dict,
     serialize_message,
     serialize_thinking,
     validate_session_id,
 )
+from .agent_session_jsonl import history_path, indexed_write, read_messages
 from .agent_session_schema import (
     backup_session_db,
     ensure_supported_version,
@@ -424,7 +420,7 @@ def _decode_cursor(token: str, cwd: str | None) -> tuple[str, int]:
 
 
 class SessionStore:
-    """The SQLite-backed built-in agent session store (one process, one writer)."""
+    """JSONL message history and its SQLite index."""
 
     def __init__(self, base_dir: Path | str | None = None) -> None:
         self.base_dir = Path(resolve_config_dir(base_dir))
@@ -639,9 +635,8 @@ class SessionStore:
     ) -> dict[str, Any]:
         """Atomically append one finished turn; returns its stored counters.
 
-        The whole turn (sessions row creation/update, turn row, message
-        rows and optional transcript) lands in a single transaction; any failure rolls everything
-        back, leaving the store at the previous complete turn.
+        Sync the new message bytes before publishing the turn, its index
+        and optional transcript in one transaction.
         """
         validate_session_id(session_id)
         delta = tuple(delta_messages or ())
@@ -666,8 +661,7 @@ class SessionStore:
         self._ensure_schema()
         conn = self.connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
+            with indexed_write(conn, self.base_dir) as writer:
                 ensure_supported_version(conn, self.db_path)
                 row = conn.execute(
                     "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
@@ -726,21 +720,10 @@ class SessionStore:
                         "INSERT INTO session_turn_transcripts VALUES (?, ?, ?)",
                         (session_id, turn_no, transcript),
                     )
-                for offset, msg in enumerate(delta):
-                    conn.execute(
-                        "INSERT INTO session_messages(session_id, turn_no,"
-                        " msg_index, role, payload_version, payload_json,"
-                        " created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
-                        (
-                            session_id,
-                            turn_no,
-                            message_count + offset,
-                            msg.role,
-                            PAYLOAD_VERSION,
-                            serialize_message(msg),
-                            now,
-                        ),
-                    )
+                writer.append(
+                    session_id, message_count,
+                    ((turn_no, msg.role, now, serialize_message(msg)) for msg in delta),
+                )
                 conn.execute(
                     "UPDATE sessions SET turn_count = ?, message_count = ?"
                     " WHERE session_id = ?",
@@ -760,10 +743,6 @@ class SessionStore:
                 conn.execute(
                     "DELETE FROM session_pending_requests WHERE session_id=?", (session_id,)
                 )
-                conn.execute("COMMIT")
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
         except sqlite3.Error as err:
             raise SnowError(
                 "session_persist_failed",
@@ -913,6 +892,17 @@ class SessionStore:
                     raise
             finally:
                 conn.close()
+            path = history_path(self.base_dir, session_id)
+            try:
+                if path.parent.is_symlink():
+                    raise OSError("Unexpected session directory symlink")
+                path.unlink(missing_ok=True)
+            except OSError as err:
+                raise SnowError(
+                    "session_persist_failed",
+                    "The index was deleted but the session JSONL could not be removed.",
+                    details={"session_id": session_id, "path": str(path)},
+                ) from err
             # Still holding the lock: removing the file cannot race a new
             # acquirer because acquirers re-check the inode after flock.
             try:
@@ -974,6 +964,40 @@ class SessionStore:
             return None
         return self._session_record(row)
 
+    def message_range(
+        self, session_id: str, start: int, end: int,
+    ) -> tuple[int, tuple[NeutralMessage, ...]]:
+        """Read [start, end), including the caller for a leading tool result.
+
+        The returned base index accounts for any earlier records needed by
+        EvidencePolicy to resolve call IDs within the right tool batch.
+        """
+        validate_session_id(session_id)
+        if not 0 <= start <= end:
+            raise ValueError("Invalid session message range.")
+        conn = self._open_read()
+        if conn is None:
+            raise self._missing(session_id)
+        with closing(conn):
+            conn.execute("BEGIN")
+            if start and start < end:
+                caller = conn.execute(
+                    "SELECT msg_index FROM session_messages WHERE session_id=?"
+                    " AND msg_index<=? AND role!='tool' ORDER BY msg_index DESC LIMIT 1",
+                    (session_id, start),
+                ).fetchone()
+                if caller is None:
+                    raise _corrupt("Missing tool caller.", session_id)
+                start = caller[0]
+            rows = conn.execute(
+                "SELECT * FROM session_messages WHERE session_id=?"
+                " AND msg_index>=? AND msg_index<? ORDER BY msg_index",
+                (session_id, start, end),
+            ).fetchall()
+            return start, read_messages(
+                self.base_dir, session_id, rows, start=start, count=end - start,
+            )
+
     def load_session(self, session_id: str, *, include_turns: bool = False) -> LoadedSession:
         """Load metadata and all messages, optionally grouped for chat replay."""
         validate_session_id(session_id)
@@ -997,10 +1021,13 @@ class SessionStore:
                 " WHERE session_id=?", (session_id,)
             ).fetchone()
             rows = conn.execute(
-                "SELECT turn_no, payload_version, payload_json FROM session_messages"
+                "SELECT * FROM session_messages"
                 " WHERE session_id = ? ORDER BY msg_index",
                 (session_id,),
             ).fetchall()
+            messages = read_messages(
+                self.base_dir, session_id, rows, start=0, count=row["message_count"],
+            )
             turn_rows = (
                 conn.execute(
                     "SELECT t.turn_no, t.files_json, s.rendered FROM session_turns t"
@@ -1024,10 +1051,6 @@ class SessionStore:
                 ).fetchone()
         finally:
             conn.close()
-        messages = tuple(
-            deserialize_message(item["payload_json"], payload_version=int(item["payload_version"]))
-            for item in rows
-        )
         by_turn: dict[int, list[NeutralMessage]] = {}
         if include_turns:
             for item, message in zip(rows, messages, strict=True):
@@ -1129,6 +1152,7 @@ class SessionStore:
         if conn is None:
             raise self._missing(session_id)
         try:
+            conn.execute("BEGIN")
             row = conn.execute(
                 "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
             ).fetchone()
@@ -1156,6 +1180,12 @@ class SessionStore:
                     ).fetchall()
                 else:
                     message_rows = conn.execute(message_sql, (session_id,)).fetchall()
+                message_rows.reverse()
+                total = row["message_count"]
+                count = min(total, limit) if limit is not None else total
+                messages = read_messages(
+                    self.base_dir, session_id, message_rows, start=total - count, count=count,
+                )
         finally:
             conn.close()
         if limit is not None:
@@ -1184,14 +1214,10 @@ class SessionStore:
                 {
                     "msg_index": int(item["msg_index"]),
                     "turn_no": int(item["turn_no"]),
-                    **message_to_public_dict(
-                        deserialize_message(
-                            item["payload_json"], payload_version=int(item["payload_version"])
-                        )
-                    ),
+                    **message_to_public_dict(message),
                     "created_at": item["created_at"],
                 }
-                for item in reversed(message_rows)
+                for item, message in zip(message_rows, messages, strict=True)
             )
         return payload
 
@@ -1236,7 +1262,7 @@ class SessionStore:
         )
 
     def migration_backup(self, version: int) -> Path:
-        """A pre-migration snapshot; future additive migrations call this first."""
+        """Snapshot the database only. JSONL messages are stored separately."""
         return backup_session_db(
             self.db_path, version, datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
             self.connect,

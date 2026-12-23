@@ -60,32 +60,34 @@ import codecs
 import contextlib
 import copy
 import difflib
+import io
 import os
 import posixpath
 import re
 import stat
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Any, BinaryIO, NamedTuple
 
 from .agent_background import BackgroundCommandManager
 from .agent_edit import apply_edit, build_diff_display
 from .agent_ignore import glob_regex, iter_files
+from .agent_project_instructions import note_access
 from .agent_shell import BashTool
 from .agent_tool_cancel import tool_cancelled
 from .agent_tool_params import canonical_arguments
 from .agent_tool_results import TOOL_RESULT_PAGE_BYTES
-from .agent_project_instructions import note_access
 from .agent_tool_schemas import (
     MAX_READ_LINES,
     MAX_WRITE_BYTES,
     SCHEMA_BY_NAME,
-    TOOL_SCHEMAS,
     ToolFailure,
     ignored_parameters_note,
+    read_with_message_line,
     tool_error,
     validate_params,
 )
@@ -121,6 +123,8 @@ MAX_LINE_BYTES = 1024 * 1024
 MAX_MATCH_TEXT_CHARS = 2000
 
 _STREAM_CHUNK_BYTES = 64 * 1024
+
+HistoryLines = Callable[[Path, int], Iterator[str] | None]
 
 
 @dataclass(frozen=True)
@@ -397,6 +401,7 @@ class WorkspaceTools:
         *,
         background: BackgroundCommandManager | None = None,
         read_guard: Callable[[Path], tuple[str, str] | None] | None = None,
+        history_lines: HistoryLines | None = None,
     ) -> None:
         if not root.is_dir():
             raise SnowError(
@@ -411,6 +416,10 @@ class WorkspaceTools:
         )
         self._bash = BashTool(self._root, background=self._background)
         self._read_guard = read_guard
+        self._history_lines = history_lines
+        self._schemas = SCHEMA_BY_NAME
+        if history_lines:
+            self._schemas = {**SCHEMA_BY_NAME, "Read": read_with_message_line()}
         self._write_guard = None
         self._scope_note = None
         self._display = threading.local()
@@ -462,7 +471,7 @@ class WorkspaceTools:
 
     def schemas(self) -> list[dict]:
         """JSON Schema definitions of the six tools (fresh copies)."""
-        return copy.deepcopy(TOOL_SCHEMAS)
+        return copy.deepcopy(list(self._schemas.values()))
 
     def execute(self, name: str, params: dict) -> dict:
         """Validate and run one tool call; always returns a result envelope."""
@@ -521,7 +530,7 @@ class WorkspaceTools:
         (:mod:`~snow_agent.core.agent_tool_params`); the result's ``note``
         tells the model what that changed and which keys stayed unknown.
         """
-        schema = SCHEMA_BY_NAME[name]
+        schema = self._schemas[name]
         if not isinstance(params, dict):
             raise ToolFailure("invalid_params", "Tool parameters must be a JSON object.")
         args, repairs = canonical_arguments(name, params)
@@ -561,7 +570,10 @@ class WorkspaceTools:
         if name == "Read":
             return {
                 "ok": True,
-                "data": self._read(args["file_path"], args.get("offset"), args.get("limit")),
+                "data": self._read(
+                    args["file_path"], args.get("offset"), args.get("limit"),
+                    args.get("message_line", 1) if self._history_lines else 1,
+                ),
             }
         if name == "Write":
             return {"ok": True, "data": self._write(args["file_path"], args["content"])}
@@ -883,6 +895,23 @@ class WorkspaceTools:
             data["note"] = " ".join(notes)
         return self.annotate_scope(data, noted)
 
+    def _history_page(
+        self, target: Path, budget: int, message_line: int = 1, first: int = 1
+    ) -> io.BytesIO | None:
+        """Both Read and Grep must see the same projection, including directory scans."""
+        if self._history_lines is None:
+            return None
+        lines = self._history_lines(target, message_line)
+        if lines is None:
+            return None
+        page = io.BytesIO()
+        for line in islice(lines, first - 1, None):
+            page.write((line + "\n").encode("utf-8"))
+            if page.tell() > budget:  # Include a lookahead line for pagination.
+                break
+        page.seek(0)
+        return page
+
     def _scan_file(
         self,
         target: Path,
@@ -898,7 +927,8 @@ class WorkspaceTools:
         if limit <= 0:
             return _Scan(0, [], True, False)
         try:
-            handle = open(target, "rb")
+            page = self._history_page(target, limit)
+            handle = page if page is not None else open(target, "rb")
         except OSError:
             return None
         reader = _LineReader(handle, max_bytes=limit)
@@ -933,7 +963,7 @@ class WorkspaceTools:
     # ---- Read ------------------------------------------------------------------------
 
     def _read(
-        self, file_path: str, offset: int | None, limit: int | None
+        self, file_path: str, offset: int | None, limit: int | None, message_line: int = 1
     ) -> dict[str, Any]:
         target, rel = self._direct_target(file_path)
         self.note_path("read", target)
@@ -949,12 +979,13 @@ class WorkspaceTools:
         stop: str | None = None
         line_cap_hit = False
         try:
-            handle = open(target, "rb")
+            page = self._history_page(target, MAX_READ_BYTES, message_line, first)
+            handle = page if page is not None else open(target, "rb")
         except OSError as err:
             raise ToolFailure("io_error", f"Cannot open {rel!r} for reading.") from err
         reader = _LineReader(handle, max_bytes=MAX_READ_SKIP_BYTES)
         try:
-            number = 0
+            number = first - 1 if page is not None else 0
             text: str | None = None
             while True:
                 current = reader.next_line()

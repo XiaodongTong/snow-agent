@@ -38,7 +38,7 @@ from .model_messages import (
     ToolResultPart,
 )
 
-#: Payload layout version of ``session_messages.payload_json`` documents.
+#: Payload layout version of session JSONL records.
 PAYLOAD_VERSION = 1
 
 #: Built-in agent session ids: ``s-`` plus 16 lowercase hex digits. The
@@ -261,7 +261,7 @@ def serialize_message(msg: NeutralMessage, *, include_metrics: bool = True) -> s
 
 
 def deserialize_message(raw: str, *, payload_version: int = PAYLOAD_VERSION) -> NeutralMessage:
-    """One stored ``payload_json`` row back into a neutral message.
+    """One stored JSONL record back into a neutral message.
 
     ``payload_version`` is the column value; a stored version above the
     supported one (or a document ``v`` above it) raises

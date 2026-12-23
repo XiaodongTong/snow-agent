@@ -495,7 +495,9 @@ snow agent rules remove ID
 
 配置[决策模型](#选择决策模型)后，内置导师按用户能否一遍读懂主回复的结论、原因和下一步来判断是否入场。关键概念或因果关系没说清、结果容易被误解时，导师会补充解释。即使回答完整准确，关系复杂到需要反复阅读，或最终答复太长、细节淹没重点时，导师也会提炼要点。已有摘要或图示让人能快速抓住重点时，导师保持安静。
 
-每个角色收到完整的主会话可见历史，包括未触发讲解的轮次、用户纠偏、图片、主回复、工具调用与配对结果。主线消息按来源和顺序标为参考，与该角色自己的自动讲解和 `/ask` 问答交错排列。角色之间互不读取对方的回答，主模型也不会收到这些问答。更换角色的模型或思考档位会保留历史。历史沿用会话的上下文压缩机制。工作区工具按声明的参数名提供脱敏后的调用信息。主线参考排除隐藏推理、未解析的原始参数和敏感配置结果。主线仍在运行时，`/ask` 还可参考当时的进行中内容。
+Buddy 默认只收到主助手已完成的纯文本答复，按原消息顺序与该角色自己的自动讲解和 `/ask` 问答交错排列。即使某轮没有触发讲解，下次也能看到那轮结论。每个角色独立保存问答，切换角色模型或思考档位后仍能续问。主模型不会收到这些问答。
+
+需要核对用户问题或工具执行结果时，有 `Read` 权限的 Buddy 可按提示查阅 `sessions/<id>.jsonl` 的脱敏视图。答复标注对应的原始行号，`Read` 的 `message_line` 可定位到答复前的消息。长结果分段返回，保持 `message_line` 不变并按返回的偏移量续读。查阅范围以提问时已提交的主线历史为准。隐藏推理、图片数据、原始工具参数和敏感配置结果不进入该视图。
 
 自动讲解和 `/ask [NAME] 问题` 直接提问都优先用一张 Mermaid 图说明流程、分支、交互或状态变化。用一句话更容易讲清时，导师直接用文字回答。自动讲解聚焦一个要点，提示词要求图外文字最多两句，中文控制在 90 字以内。终端保留完整回答。直接提问按用户要求的深度回答，多个 Buddy 同时启用时须指定名称。
 
@@ -573,7 +575,7 @@ snow-agent agent chat --session s-9a1b2c3d4e5f6071     # 按会话 ID 恢复
 - 有后台 Bash 命令运行时显示命令编号、摘要、已耗时和运行中的总数，预览最多包含两条命令，其余数量汇总。可用 `/bg` 查看和管理。待发预览以 `queued`、`steering...：` 或 Goal 的 `steering [i]` 区分状态，普通待发项按 Steer 优先显示。最多预览三条，其余数量汇总。打开斜杠补全后，可随选项移动浏览候选。
 - 普通轮次和 Goal 执行阶段默认显示 `running…`。收到非空白的思考内容或推理摘要后显示 `thinking…`，收到思考结束信号、正文或工具调用时恢复 `running…`。等待首个响应片段、执行工具和重试请求时显示 `running…`。Goal 检查与评审单独显示进度。没有运行活动、待发事项或待处理结果时不显示活动提示。普通轮次从开始处理消息时计时，排队时间不计入，中途纠偏不重置计时。每轮完成、失败或取消时，聊天记录显示本轮总耗时（`Total time`），不足一秒记为 `<1s`。Goal 的每轮耗时包含检查和评审，整个目标的累计活跃时长在暂停期间停止计时。运行中仍可停止或暂停，有待发消息时可用 `enter` 纠偏，暂停后有恢复入口。停止提示 `stopped` 随草稿改动清除。工作区路径用 `~` 缩写家目录，有命名分支时显示当前分支，路径缩略时保留末尾目录以帮助辨认。界面报告模型、思考档位、模式、启用的视图、上下文占用百分比和累计 token。占用达到 80% 和 95% 时分别提示警告和危急状态，估算占比带 `~`，用 `/usage` 可查看明细。
 - 在聊天输入框按 `ctrl+v` 从运行 Snow 的设备读取剪贴板图片。macOS 终端支持转发 `⌘V` 或粘贴临时图片路径时也可用 `⌘V`。终端单独粘贴系统临时目录中的 `pasted-image-*.png` 路径时，Snow 当场读取图片，发送时无需保留临时文件。其他文件路径和混合文本按原文粘贴。Windows 和 WSL 通过 Windows PowerShell 读取，Linux 桌面使用 Wayland 的 `wl-paste` 或 X11 的 `xclip`。图片按 PNG 处理，每张最多 5 MiB。可连续粘贴多张、穿插文字或只发图片。按 `←` / `→` 整体选中或越过图片，`backspace` / `delete` 整张删除，`ctrl+z` 撤销。手动输入或复制标记文字不会附上图片。
-- 请用 `/model` 选择支持图片输入的模型。发送时按草稿顺序把图片作为原生图片内容交给模型，排队、纠偏和草稿召回保留附件。图片数据随已保存的轮次和待恢复请求写入本机 `agent_sessions.sqlite3`，恢复会话或切换模型后仍会随上下文发送。转录、历史召回工具和 `agent sessions show --messages` 只提供图片标记或元数据。
+- 请用 `/model` 选择支持图片输入的模型。发送时按草稿顺序把图片作为原生图片内容交给模型，排队、纠偏和草稿召回保留附件。图片数据随已完成轮次写入会话 JSONL，限额暂停期间保存在本机待恢复请求中，恢复会话或切换模型后仍会随上下文发送。转录、历史召回工具和 `agent sessions show --messages` 只提供图片标记或元数据。
 - enter 发送当前草稿：普通轮次运行中或模型请求因限额暂停时先入队；清空草稿后再按 enter，将最新待发消息切换为 Steer（中途纠偏）。Goal 运行期间的输入进入下一轮纠偏（见 `/goal`）。空闲时有草稿则启动下一轮，空草稿则继续被暂停的待发项；ctrl+n（备选别名 ctrl+enter）把草稿加入 Queue 通道（运行中保持 pending，暂停态追加且维持暂停，空闲未暂停立即启动），ctrl+p 把最早一条 queue 提升为 steer 且不改草稿。
 - 按 `shift+enter` 在光标处插入一个换行，草稿不会发送或入队。直接在本机 macOS 自带的“终端”中使用时，若终端只发出普通回车，Snow 会在收到回车时检查 Shift 是否仍按下。通过 SSH、tmux 或 screen 使用时，换行取决于终端能否传递组合键。也可按终端支持的 `alt+enter`，或在行尾输入 `\` 后按 `enter` 续行（自动去掉该反斜杠）。ctrl+j 为无操作（原始 LF 既不发送也不换行，也不被占用为排队键）；pageup/pagedown/ctrl+end 只移动草稿光标，滚动缓冲由终端控制。终端输入层使用 Kitty flag 1（`CSI >1u`）并处理关联文本及同次读取突发，防止中文输入法选词按 `enter` 误发消息，完成组字后再次按 `enter` 正常发送。空闲且没有弹窗时，界面不向终端写出字节，以保持输入法组词稳定。轮次进行中，对话追加与随后的重绘合并为一次写出，光标在写出前后跟随当前输入焦点。终端应答支持同步输出（DEC mode 2026）时，完整的同步输出序列与重绘在同一次写出内，使组词文本与候选窗持续跟随输入焦点。未应答的终端不接收同步输出序列。除上面的临时图片路径外，bracketed paste 整体按纯文本插入，粘贴内容含中文、`/`、换行或代码不会被执行或拆分，发送前不改写原文。
 - 用户消息、思考、工具和回复按事件顺序显示。折叠的流式思考预览跟随最后一个非空行。内容过长时保留最新文字，连续换行时跳过中间行。实时内容超出视口容量时，最旧的对话块先写入滚动缓冲，退出时写入剩余内容。满宽的长行在实时区不会被再次折行；移入滚动缓冲和保存到会话记录的行与实时区显示的换行一致。每段思考展开后最多显示最近 80 行，并标明省略行数。工具开始执行后，实时页面会持续刷新每个进行中调用的状态，即使工具暂时没有新输出；所在工具组的运行状态与耗时同样持续刷新，包括一批调用全部返回后模型思考或等待下一段输出、没有进行中调用的时候，直到正文、Steer、卡片或回合结束才固定。展开详情时也会继续刷新。调用结束时更新同一条记录，包含工具名、目标与结果摘要，适用时还提供增删行统计。耗时达到 100ms 时附耗时。工具组完成后保留最新思考预览和最近三次调用的结果，更早的调用按类别汇总。工具行只陈述调用如何结束，不把模型收到并处理的负面结果当作错误：Bash 非零退出与工具返回的失败（目标不存在、参数不合法等）在行内给出退出码或错误码，默认附一行原因摘要；只有被超时终止的调用标记为 `timed out` 并保留提示，未完成的调用标记为 `cancelled`。回合失败另以错误块报告。中途输入在注入模型上下文后记录为用户消息，final-only 模式也保留它，未定稿的中间叙述按工具行规则处理。回答支持 Markdown 流式输出，表格在内容完整后呈现。每轮成功、失败或取消时，只汇总本轮留下的文件改动（Git 仓库内只含仍未提交的路径）。没有新改动时不显示汇总。汇总先给出 `Changed N file` / `Changed N files` 数量标题，再逐文件列出改动类型标记（`A` 新建、`M` 修改、`D` 删除）、路径，以及该文件本轮经 `Edit`/`Write` 累计的增删行数（`+n` / `-n`，没有增删行时省略统计）。仅由 Bash 或子进程改动的文件列出类型和路径。同一文件还经 Edit/Write 改动时，行数只累计 Edit/Write 的增删。路径超出可用宽度时从左侧裁剪并保留文件名。超过 6 个文件时折叠为前 5 个并附剩余数量提示，可用 `ctrl+o` 展开完整清单。错误 `error[code]: …` 与后续操作 `next: …` 在任何过滤模式下都打印。
@@ -686,7 +688,12 @@ snow-agent agent run '补齐 README 的用法说明' --goal --max-rounds 4 --max
 
 ### 持久化会话（agent sessions）
 
-`agent chat` 与 `agent run` 的每轮完整对话自动持久化到配置目录的 `agent_sessions.sqlite3`（0600，WAL 模式，由 `snow config path` 查看；与委派任务库完全独立）。会话绑定解析后的工作区绝对路径、模型与思考强度。初始工作区取启动时当前目录或 `--cwd` 的值，聊天中用 `/project` 切换后按新目录保存会话，子目录和独立 Git worktree 分别匹配各自路径。已保存的历史无条数上限；跨进程用 `session_locks/<id>.lock` 独占锁互斥，持锁进程被强杀时内核自动释放。首次打开旧库会先备份，再在事务中升级到版本 4。旧版程序可能拒绝打开升级后的会话库。恢复时校验摘要与原始前缀的对应关系，失效时使用完整历史。会话 ID 形如 `s-<16 位 hex>`；恢复时动态 primer（skill 摘要）实时重建、不落盘也不重复叠加。
+`agent chat` 与 `agent run` 的完整轮次保存在当前配置目录中。用 `snow config path` 查看实际路径，安装版默认使用 `~/.snow-agent`，源码运行默认使用 `~/.snow-agent-dev`。
+
+- `sessions/<id>.jsonl` 按顺序保存主会话的原始消息，包括工具调用、结果和图片。每行一条消息，第 1 行对应 `msg_index=0`。目录权限为 0700，文件权限为 0600。原始内容可能含敏感数据。
+- `agent_sessions.sqlite3`（0600，WAL）保存消息位置、长度、校验值、轮次预览、摘要、回放转录、限额续接状态和 Buddy 私有记录。只有索引已提交的消息参与恢复。备份或迁移时请先关闭会话，将数据库及其 WAL 文件与 `sessions/` 一起复制。
+
+会话绑定解析后的工作区绝对路径、模型与思考强度。初始工作区取启动时当前目录或 `--cwd` 的值，聊天中用 `/project` 切换后按新目录保存会话，子目录和独立 Git worktree 分别匹配各自路径。已保存的历史无条数上限；跨进程用 `session_locks/<id>.lock` 独占锁互斥，持锁进程被强杀时内核自动释放。首次打开旧库会在原目录生成 0600 的数据库备份，导出消息文件并将索引升级到版本 5。旧版程序可能拒绝打开升级后的会话库。恢复时校验摘要与原始前缀的对应关系，失效时使用完整历史。会话 ID 形如 `s-<16 位 hex>`；恢复时动态 primer（skill 摘要）实时重建、不落盘也不重复叠加。
 
 无参 `/resume` 按最近更新时间分页浏览当前工作区的常规会话和关联的 [Buddy 记录](#回看-buddy-和分叉)。每页容量适应终端尺寸，调整后可继续浏览。列表显示标题、更新时间、轮次数和占用状态。搜索按标题、摘要或模型匹配全部历史。按 `←/→` 或 `pageup/pagedown` 翻页，按 `↑/↓` 逐条移动并在页边界跨页，`enter` 恢复，`esc` 返回聊天。
 
@@ -710,7 +717,7 @@ snow-agent agent sessions delete s-9a1b2c3d4e5f6071
   - 每步的 `new_evidence`、`empty_searches`、`failures`、`repeated_failures` 分别列出有新增内容、空搜索、失败和重复失败的结果。`repeated` 与 `repeat_sources` 逐项对应，后者给出一条可回查的先前来源。读文件按路径、行号和内容比较，搜索按实际命中比较，换词或换序得到相同命中仍算重复。空搜索、仅启动后台任务或无输出的普通命令成功都不算推进。
   - `changes` 和 `unchanged` 分别记录 Write / Edit 的变更与同内容写入。`last_change` 指向最近变更。`checks_passed` 和 `checks_failed` 记录能识别的单条测试或检查命令（如 `pytest`、`python -m pytest`、`ruff check`）的执行结果。`current_passes` 只保留变更后有效的通过记录，`checks_due` 列出失败或因变更失效、需要重跑的检查。复验按命令和工作目录匹配。复合 Shell 命令和任意脚本的副作用或测试覆盖范围无法据此确认。
   - `advanced` 表示该步取得新内容、产生文件变更或新增有效的检查通过记录。`last_advance` 指向当前输入后最近一次推进，`answer` 指向无工具调用且有正文的助手消息。`remaining` 列出待回答（`answer`）、待交付（`tool_results`）、待复验（`recheck`）和变更后缺少有效检查（`verify_changes`）。`can_finish` 表示该列表是否为空，仅供查询。`acceptance` 固定为 `unknown`。
-- `delete` 校验存在性后先取独占锁再单事务删除（级联清除轮次与消息），占用中报 `session_in_use`；文本输出 `Deleted agent session '<id>'.`，`--json` 输出 `{schema_version, ok, deleted, session_id}`。
+- `delete` 在会话独占锁下删除索引、关联记录和对应的 JSONL 文件，占用中报 `session_in_use`；文本输出 `Deleted agent session '<id>'.`，`--json` 输出 `{schema_version, ok, deleted, session_id}`。
 - 会话专属错误码：`session_not_found`（ID 不存在或格式非法；`--continue` 在该工作区无历史）、`session_in_use`（另一进程持有该会话，details 带占用方 pid 与 mode）、`session_cwd_mismatch`（`--session` 配了不一致的 `--cwd`）、`session_corrupt`（存储记录或消息 JSON 损坏）、`session_store_version_too_new`（会话库由更高版本 snow-agent 写入）、`session_persist_failed`（轮次提交时的 I/O 失败）。所有文案与恢复建议只称 `session` 并指向 `agent sessions ...`、`agent chat`、`agent run`，绝不与委派 task 混称。
 
 ### Skills：三层发现、按需加载与直接调用
@@ -843,7 +850,7 @@ snow-agent config show --section models
 snow-agent config show --section models --config ./llm/models.yaml --json
 ```
 
-- `config path` 输出配置目录与来源（`env:SNOW_AGENT_CONFIG_DIR` / `default_dev` / `default_release`）、开发/发布运行时判定，以及每个核心文件（config.json、pairings.json、models.yaml、rules.yaml、search.yaml、tasks.sqlite3、agent_sessions.sqlite3、jobs.sqlite3、provider-catalog.json、daemon.pid、logs/、tasks/）的 `[exists|missing]` 与权限位。严格只读：缺失的目录与文件不会被创建。
+- `config path` 输出配置目录与来源（`env:SNOW_AGENT_CONFIG_DIR` / `default_dev` / `default_release`）、开发/发布运行时判定，以及每个核心文件（config.json、pairings.json、models.yaml、rules.yaml、search.yaml、tasks.sqlite3、agent_sessions.sqlite3、sessions/、jobs.sqlite3、provider-catalog.json、daemon.pid、logs/、tasks/）的 `[exists|missing]` 与权限位。严格只读：缺失的目录与文件不会被创建。
 - `config show --section` 取 `all`（默认）`| paths | env | hosts | commands | models | search | jobs | daemon`；非法值报 `invalid_option_value`。models 分区只显示密钥来源与是否已配置（`key_source`/`key_configured`）与自定义 header 名称列表；env 分区中 URL 形态的值剥离 `user:pass@`。
 - 单个文件损坏只把对应分区标为 `status: "invalid"` 并附 `error:{code, message, next_steps}`，其余分区照常输出。
 

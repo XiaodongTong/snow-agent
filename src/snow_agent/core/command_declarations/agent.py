@@ -5,8 +5,8 @@ modules own rules, Buddies, search and sessions sub-families.
 
 from __future__ import annotations
 
-from .agent_rules import AGENT_RULES
 from .agent_buddies import AGENT_BUDDIES
+from .agent_rules import AGENT_RULES
 from .agent_search import AGENT_SEARCH
 from .agent_sessions import AGENT_SESSIONS
 from .types import ArgDecl, CommandDecl, _flag, _leaf, _value
@@ -276,7 +276,7 @@ AGENT_CHAT = _leaf(
         " queue). Each finished"
         " turn lists the files it created or modified as 'path (change)'."
         " Every finished turn is persisted into this machine's built-in agent"
-        " session store (a dedicated agent_sessions.sqlite3 in the"
+        " session store (sessions/<id>.jsonl indexed by agent_sessions.sqlite3 in the"
         " configuration directory, entirely separate from delegated-task"
         " storage). A model quota wait saves the pending request and its tool results."
         " With"
@@ -404,7 +404,8 @@ AGENT_CHAT = _leaf(
     ),
     side_effects=(
         "Every finished turn is written to the built-in agent session store"
-        " (agent_sessions.sqlite3 under the configuration directory) and"
+        " (sessions/<id>.jsonl indexed by agent_sessions.sqlite3 under the"
+        " configuration directory) and"
         " holds an exclusive lock file for the session while it runs; the"
         " first-run setup writes models.yaml (and caches the provider"
         " catalog) under the configuration directory. The interactive session"
@@ -458,7 +459,7 @@ AGENT_RUN = _leaf(
         " failures with a goal_* error carrying the full goal snapshot in"
         " details.goal; resume later via 'agent chat --session ID'."
         " Every finished worker turn is persisted into this machine's built-in"
-        " agent session store (a dedicated agent_sessions.sqlite3 in the"
+        " agent session store (sessions/<id>.jsonl indexed by agent_sessions.sqlite3 in the"
         " configuration directory, entirely separate from delegated-task"
         " storage). A model quota wait saves the pending request and its tool results."
         " With"
@@ -710,8 +711,8 @@ AGENT_RUN = _leaf(
     side_effects=(
         "The model can write files and run Bash commands with your permissions."
         " The files list covers the workspace only. Every finished turn is written to the"
-        " built-in agent session store (agent_sessions.sqlite3 under the"
-        " configuration directory) and holds an exclusive lock file for the"
+        " built-in agent session store (sessions/<id>.jsonl indexed by agent_sessions.sqlite3"
+        " under the configuration directory) and holds an exclusive lock file for the"
         " session while it runs. WebFetch and WebSearch contact the URLs the"
         " model names and the configured search provider with the search"
         " keywords."
@@ -739,7 +740,8 @@ AGENT = CommandDecl(
         " (no per-turn request limit). Turn results list the files the turn"
         " created or modified as 'path (change)', and every finished turn is"
         " persisted into the built-in agent session store"
-        " (agent_sessions.sqlite3, separate from delegated-task storage);"
+        " (sessions/<id>.jsonl indexed by agent_sessions.sqlite3,"
+        " separate from delegated-task storage);"
         " sessions can be listed, inspected, resumed (--continue / --session)"
         " and deleted under 'agent sessions'. The model configuration"
         " is resolved from --config, then SNOW_AGENT_CONFIG_DIR/models.yaml,"

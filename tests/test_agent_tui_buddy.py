@@ -205,6 +205,7 @@ def test_buddy_gate_and_manual_question(tmp_path, snow_config, monkeypatch):
             assert session.entry == main and kwargs["system_prompt"] == default_buddy().prompt
             assert tools.allows("Read") and not tools.allows("Write")
             assert "second reply" in session.turn_texts[0] and "already clear" not in session.turn_texts[0]
+            assert '"user"' not in session.turn_texts[0] and "two" not in session.turn_texts[0]
             assert "second reply" not in kwargs["primer"]
             app._input.set_draft("/ask tell me")
             await pilot.press("enter")
@@ -315,7 +316,9 @@ def test_decision_provider_is_private_and_unavailable_model_stays_silent(
         assert request.headers["x-opencode-session"]
         body = json.loads(request.content)
         assert body.keys() == {"model", "state", "questions"}
-        assert body["model"] == "jev-1.14" and body["state"] == evidence
+        assert body["model"] == "jev-1.14"
+        assert json.loads(body["state"]) == {"user": "question", "assistant": evidence}
+        assert "question" not in evidence
         question = body["questions"]["enter"]
         assert question["type"] == "noul"
         assert buddy.activation_prompt in question["instructions"]

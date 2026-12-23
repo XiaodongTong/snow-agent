@@ -4,9 +4,8 @@ The store lives beside ``tasks.sqlite3`` but is a fully separate database
 (``agent_sessions.sqlite3``); the delegated-task store and the built-in
 session store never share tables, ids or locks. Version handling follows the
 same contract as the task store: a higher stored version refuses every read
-and write (``session_store_version_too_new``), and future migrations must be
-additive, run inside one ``BEGIN IMMEDIATE`` transaction each and take a
-consistent ``0600`` backup first.
+and write (``session_store_version_too_new``), and migrations must run inside
+one ``BEGIN IMMEDIATE`` transaction each and take a consistent ``0600`` backup first.
 """
 
 from __future__ import annotations
@@ -17,9 +16,10 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .agent_session_jsonl import indexed_write, migrate_messages
 from .errors import SnowError
 
-SESSION_SCHEMA_VERSION = 4
+SESSION_SCHEMA_VERSION = 5
 
 _SESSION_DDL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -68,19 +68,18 @@ CREATE TABLE IF NOT EXISTS session_turn_transcripts (
         REFERENCES session_turns(session_id, turn_no) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS session_messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL
         REFERENCES sessions(session_id) ON DELETE CASCADE,
     turn_no INTEGER NOT NULL,
     msg_index INTEGER NOT NULL,
     role TEXT NOT NULL CHECK(role IN ('user', 'assistant', 'tool')),
     payload_version INTEGER NOT NULL DEFAULT 1,
-    payload_json TEXT NOT NULL,
+    byte_offset INTEGER NOT NULL,
+    byte_length INTEGER NOT NULL,
+    checksum BLOB NOT NULL,
     created_at TEXT NOT NULL,
-    UNIQUE(session_id, msg_index)
-);
-CREATE INDEX IF NOT EXISTS idx_session_messages_order
-    ON session_messages(session_id, msg_index);
+    PRIMARY KEY(session_id, msg_index)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS buddy_threads (
     buddy_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
@@ -148,6 +147,8 @@ def backup_session_db(db_path: Path, version: int, timestamp: str, connect) -> P
     backup_path = db_path.with_suffix(
         db_path.suffix + f".v{version}-backup-{timestamp.replace(':', '')}"
     )
+    # The snapshot can contain all messages and credentials in tool output.
+    os.close(os.open(backup_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
     with closing(connect()) as source:
         target = sqlite3.connect(backup_path)
         try:
@@ -186,8 +187,17 @@ def initialize_session_schema(conn: sqlite3.Connection, db_path: Path) -> None:
             " 'buddy_threads','buddy_turns','session_forks')"
         ).fetchone()[0] == 10:
             return
-    conn.execute("BEGIN IMMEDIATE")
     try:
+        _upgrade(conn, db_path)
+    except (OSError, sqlite3.Error) as err:
+        raise SnowError(
+            "session_persist_failed", "Could not initialize the session index and JSONL files.",
+            next_steps=("Check configuration directory permissions and available disk space.",),
+        ) from err
+
+
+def _upgrade(conn: sqlite3.Connection, db_path: Path) -> None:
+    with indexed_write(conn, db_path.parent) as writer:
         version = read_schema_version(conn)
         if version > SESSION_SCHEMA_VERSION:
             raise _too_new(db_path, version)
@@ -196,8 +206,16 @@ def initialize_session_schema(conn: sqlite3.Connection, db_path: Path) -> None:
                 db_path, version, datetime.now(timezone.utc).isoformat(),
                 lambda: sqlite3.connect(db_path),
             )
+        legacy = any(
+            row["name"] == "payload_json"
+            for row in conn.execute("PRAGMA table_info(session_messages)")
+        )
+        if legacy:
+            conn.execute("ALTER TABLE session_messages RENAME TO legacy_session_messages")
         for statement in _SESSION_DDL.strip().rstrip(";").split(";"):
             conn.execute(statement)
+        if legacy:
+            migrate_messages(conn, writer)
         conn.execute(_RECOVERY_DDL)
         conn.execute(_CHECKPOINT_DDL)
         conn.execute(
@@ -209,10 +227,6 @@ def initialize_session_schema(conn: sqlite3.Connection, db_path: Path) -> None:
             "INSERT INTO meta(key, value) VALUES('seq_counter', '0')"
             " ON CONFLICT(key) DO NOTHING"
         )
-        conn.execute("COMMIT")
-    except BaseException:
-        conn.execute("ROLLBACK")
-        raise
 
 
 def ensure_supported_version(conn: sqlite3.Connection, db_path: Path) -> None:

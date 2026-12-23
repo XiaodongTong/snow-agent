@@ -30,9 +30,10 @@ async def _evaluate(
         return None
 
     policy = EvidencePolicy(read_api_key(main))
+    reply = _excerpt(policy.redact(turn.reply), 16384)
     evidence = json.dumps({
         "user": _excerpt(policy.redact(turn.user_text), 4096),
-        "assistant": _excerpt(policy.redact(turn.reply), 16384),
+        "assistant": reply,
     }, ensure_ascii=False)
     probability = await ask_probability(
         choice, entries, state=evidence, question="enter",
@@ -42,13 +43,13 @@ async def _evaluate(
             f"{buddy.activation_prompt}"
         ),
     )
-    return evidence if probability >= _ENTER_THRESHOLD else None
+    return reply if probability >= _ENTER_THRESHOLD else None
 
 
 async def admitted_exchange(
     buddy: BuddyConfig, main: ModelEntry, entries: tuple[ModelEntry, ...], turn: TurnCommitted,
 ) -> str | None:
-    """Return the same exchange to the responder only after a positive verdict."""
+    """Keep the decision input private. Return only the redacted main reply."""
     try:
         return await asyncio.wait_for(
             _evaluate(buddy, main, entries, turn), timeout=_DECISION_TIMEOUT_SECONDS,
