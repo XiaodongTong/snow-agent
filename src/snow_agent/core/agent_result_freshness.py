@@ -57,6 +57,14 @@ class ReadPage:
     eof: int | None
 
 
+@dataclass(frozen=True)
+class ImageRead:
+    path: str
+    width: int
+    height: int
+    size_bytes: int
+
+
 def _path(value: object) -> str | None:
     # Tool outputs use workspace-relative or absolute display paths. Inferences
     # must not resolve a stored path against today's filesystem or aliases.
@@ -104,6 +112,24 @@ def _read_page(data: dict) -> ReadPage | None:
     if not rows and eof is None:
         return None
     return ReadPage(path, start, tuple(row["text"] for row in rows), eof)
+
+
+def _read_image(data: dict) -> ImageRead | None:
+    path = _path(data.get("path"))
+    width, height, size = data.get("width"), data.get("height"), data.get("bytes")
+    if (
+        path is None
+        or data.get("media_type") != "image/png"
+        or "lines" in data
+        or type(width) is not int
+        or width < 1
+        or type(height) is not int
+        or height < 1
+        or type(size) is not int
+        or size < 1
+    ):
+        return None
+    return ImageRead(path, width, height, size)
 
 
 def _file_lines(text: str) -> tuple[str, ...]:
@@ -403,6 +429,7 @@ class Freshness:
     def __init__(self, cancelled: Callable[[], bool]) -> None:
         self.cancelled = cancelled
         self.reads: dict[tuple, tuple[int, ReadPage, bool]] = {}
+        self.image_reads: dict[str, tuple[int, ImageRead]] = {}
         self.listings: dict[str, tuple[Observation, tuple, bool]] = {}
         self.bash: dict[str, Observation] = {}
         self.overwrites: dict[str, FileChange] = {}
@@ -459,7 +486,10 @@ class Freshness:
     def _read(self, item: Observation) -> StaleResult | None:
         page = _read_page(item.data)
         if page is None:
-            return None
+            image = _read_image(item.data)
+            if image is None:
+                return None
+            return self._read_image(item, image)
         self.present.setdefault(page.path, item.index)
         key = _same_range(item, page)
         newer = self.reads.get(key)
@@ -507,6 +537,24 @@ class Freshness:
             newer[0] if newer and any(i == newer[0] for i, _ in hits.values()) else None
         )
         return StaleResult(tuple(details), kept, representative)
+
+    def _read_image(self, item: Observation, image: ImageRead) -> StaleResult | None:
+        self.present.setdefault(image.path, item.index)
+        newer = self.image_reads.get(image.path)
+        self.image_reads.setdefault(image.path, (item.index, image))
+        if newer is not None:
+            newer_index, newer_image = newer
+            if newer_image != image:
+                fact = (
+                    f"Same image path was re-read with updated content [msg:{newer_index}]."
+                )
+            else:
+                fact = f"Same image path was read again later [msg:{newer_index}]."
+            return StaleResult((fact,), "")
+        absent = self._absent(image.path, item.index)
+        if absent is not None:
+            return StaleResult((f"{image.path} was {absent.action} [msg:{absent.index}].",), "")
+        return None
 
     def _file_changes(self, path: str) -> list[tuple[int, FileChange]]:
         overwrite = self.overwrites.get(path)

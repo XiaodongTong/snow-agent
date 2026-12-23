@@ -29,6 +29,7 @@ from .model_messages import (
     ToolCallInvalid,
     ToolCallPart,
     ToolResultPart,
+    history_has_tool_images,
     normalize_neutral_message,
 )
 from .model_thinking import translate_thinking_params
@@ -142,16 +143,36 @@ class AnthropicModelAdapter(ModelAdapter):
                     }
                 )
             elif msg.role == "tool":
-                result_blocks = [
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": p.call_id,
-                        "content": self.tool_result_content(p),
-                        **({"is_error": True} if self.tool_result_failed(p) else {}),
-                    }
-                    for p in msg.parts
-                    if isinstance(p, ToolResultPart)
-                ]
+                result_blocks = []
+                for p in msg.parts:
+                    if not isinstance(p, ToolResultPart):
+                        continue
+                    text = self.tool_result_content(p)
+                    if p.images:
+                        content: Any = [
+                            {"type": "text", "text": text},
+                            *(
+                                {
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": img.media_type,
+                                        "data": img.data,
+                                    },
+                                }
+                                for img in p.images
+                            ),
+                        ]
+                    else:
+                        content = text
+                    result_blocks.append(
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": p.call_id,
+                            "content": content,
+                            **({"is_error": True} if self.tool_result_failed(p) else {}),
+                        }
+                    )
                 if not result_blocks:
                     continue
                 if (
@@ -372,9 +393,19 @@ class AnthropicModelAdapter(ModelAdapter):
             raise
         except Exception as err:  # noqa: BLE001 - mapped to SnowError below
             phase = "create_stream" if sdk_stream is None else "read_stream"
-            raise _map_provider_error(
+            mapped = _map_provider_error(
                 self._entry, err, wire_api=wire_api, phase=phase, stream=sdk_stream
-            ) from err
+            )
+            if (
+                mapped.code == "model_request_failed"
+                and mapped.details.get("status_code") in (400, 413, 422)
+                and history_has_tool_images(history)
+            ):
+                mapped.next_steps = (
+                    "This request includes images. Check the image size and count limits"
+                    " or switch to a model that accepts image input.",
+                )
+            raise mapped from err
         finally:
             if sdk_stream is not None:
                 await _aclose_quietly(sdk_stream)
