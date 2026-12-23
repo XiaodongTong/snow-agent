@@ -13,7 +13,7 @@ AGENT_SESSIONS_LIST = _leaf(
         "Lists the built-in agent's saved conversation sessions (from"
         " 'agent chat' and 'agent run') with their workspace, model, title,"
         " summary, turn count and timestamps. These sessions are the built-in"
-        " agent's own persisted conversation history in agent_sessions.sqlite3"
+        " agent's own JSONL histories indexed by agent_sessions.sqlite3"
         " under the configuration directory - delegated-task storage is a"
         " separate database. Pass --cwd to only list sessions bound to one"
         " workspace (the directory need not exist anymore). The listing is"
@@ -55,7 +55,7 @@ AGENT_SESSIONS_LIST = _leaf(
     errors=(
         ("invalid_option_value", "The --limit or --cursor value is invalid."),
     ),
-    side_effects="None; offline and read-only (a missing store lists as empty).",
+    side_effects="Offline. Missing stores list as empty. Older stores are backed up and migrated.",
     next_steps=(
         "snow-agent agent chat --continue",
         "snow-agent agent sessions show SESSION_ID",
@@ -133,7 +133,7 @@ AGENT_SESSIONS_SHOW = _leaf(
         ),
         ("invalid_option_value", "The --limit value is out of range."),
     ),
-    side_effects="None; offline and read-only.",
+    side_effects="Offline. Older stores are backed up and migrated on first access.",
     next_steps=(
         "snow-agent agent chat --session SESSION_ID",
         "snow-agent agent sessions delete SESSION_ID",
@@ -170,7 +170,7 @@ AGENT_SESSIONS_DELETE = _leaf(
     ),
     side_effects=(
         "Deletes the session's rows from agent_sessions.sqlite3 in the"
-        " configuration directory and removes its lock file."
+        " configuration directory and removes sessions/<id>.jsonl and its lock file."
     ),
     next_steps=("snow-agent agent sessions list",),
 )
@@ -182,7 +182,8 @@ AGENT_SESSIONS = CommandDecl(
     usage="snow-agent agent sessions SUBCOMMAND [OPTIONS]",
     details=(
         "The built-in agent persists every finished turn of 'agent chat' and"
-        " 'agent run' into agent_sessions.sqlite3 under the configuration"
+        " 'agent run' in sessions/<id>.jsonl, one message per line,"
+        " indexed by agent_sessions.sqlite3 under the configuration"
         " directory (mode 0600, entirely separate from delegated-task"
         " storage). List the saved sessions with their workspace, model and"
         " title, inspect one session's turns or full protocol-neutral"

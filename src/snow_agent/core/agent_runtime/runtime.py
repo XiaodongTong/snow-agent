@@ -12,7 +12,7 @@ from typing import Any, Literal
 from .. import agent_buddy_store
 from ..agent_background import BackgroundCommandInfo
 from ..agent_buddies import BuddyConfig, buddy_thinking
-from ..agent_buddy_context import BuddyTurn, buddy_history, main_references
+from ..agent_buddy_context import BuddyHistoryView, BuddyTurn, buddy_history, main_references
 from ..agent_evidence import EvidencePolicy
 from ..agent_goal import (
     STOP_USER_INTERRUPTED,
@@ -76,6 +76,8 @@ from .state import (
 class _BuddyChild:
     runtime: AgentRuntime
     session: Any
+    buddy: BuddyConfig
+    lookup: BuddyHistoryView | None
 
 
 class AgentRuntime:
@@ -553,39 +555,34 @@ class AgentRuntime:
         turns = self._load_buddy_turns(key)
         cursor = turns[-1].main_count if turns else 0
 
-        # A decision can finish after the next main turn has started. Only
-        # explicit questions should see that still-rollbackable work.
-        provisional = ()
-        if not automatic:
-            provisional = main_references(main, policy, count, provisional=True)
-            partial = self._state.view.partial_answer
-            if partial.strip():
-                provisional += (NeutralMessage("assistant", (
-                    TextPart("[Main chat · partial reply · reference only]\n"
-                             + policy.redact(partial)),
-                )),)
-
+        store = getattr(binding.persistence, "store", None)
         child = self._buddy_runtimes.get(key)
         if child is not None and (
             child.runtime.entry != model or child.runtime.mode != self.mode
             or child.runtime.thinking != thinking
-            or provisional
+            or child.buddy != buddy
+            or (child.lookup is not None and child.lookup.policy != policy)
             or (count != cursor and not hasattr(child.session, "extend_reference_history"))
         ):
             child.runtime.close_sync()
             self._buddy_runtimes.pop(key, None)
             child = None
         if child is None or child.runtime.closed:
+            lookup = (
+                BuddyHistoryView(store, parent_id, count, policy) if store and parent_id else None
+            )
             spec = side_spec(
                 binding, self.config_path, self._state.session_factory, "",
                 model=model, allowed_tools=frozenset(buddy.tools), prompt=buddy.prompt,
                 thinking=thinking,
-                initial_history=buddy_history(main[:count], turns, policy) + provisional,
+                initial_history=buddy_history(main[:count], turns, policy), lookup=lookup,
             )
             opened = open_runtime_session(spec)
-            child = _BuddyChild(AgentRuntime(spec, assembled=opened), opened.session)
+            child = _BuddyChild(AgentRuntime(spec, assembled=opened), opened.session, buddy, lookup)
             self._buddy_runtimes[key] = child
         elif count != cursor:
+            if child.lookup is not None:
+                child.lookup.count = count
             child.session.extend_reference_history(
                 main_references(main, policy, cursor, count)
             )
@@ -594,9 +591,9 @@ class AgentRuntime:
         start = len(getattr(session, "conversation_history", ()))
         prompt = question
         if automatic:
-            prompt = "Buddy automatic follow-up: explain the latest completed main chat exchange."
+            prompt = "Buddy automatic follow-up: explain the latest main assistant reply."
             if not main:
-                # Hosts with no neutral history can provide the triggering exchange only.
+                # A host without neutral history supplies just the redacted reply.
                 prompt += "\n" + question
 
         async def run() -> RuntimeOutcome:
@@ -620,9 +617,7 @@ class AgentRuntime:
                 unsubscribe()
                 # A cancelled waiter or failed request can leave Bash running.
                 # Explicit teardown takes ownership by removing the child first.
-                # Provisional evidence can be rolled back and must never
-                # advance the committed cursor or appear twice after a commit.
-                discard = provisional or outcome is None or (
+                discard = outcome is None or (
                     not outcome.ok and (child.runtime.has_background_work or cursor != count)
                 )
                 if discard and self._buddy_runtimes.get(key) is child:

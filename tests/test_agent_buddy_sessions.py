@@ -63,19 +63,18 @@ def test_buddy_history_across_silent_turns_and_roles(tmp_path, monkeypatch):
             await _chat(runtime, "correction-892")
             await _ask(runtime, mentor, "why-827")
             history = _history(fake)
-            assert "evidence-7315" in history and "reconsidered-421" in history
+            assert "evidence-7315" not in history and "reconsidered-421" in history
             await _ask(runtime, replace(mentor, name="peer"), "check-943")
-            assert "evidence-7315" in _history(fake) and "insight-372" not in _history(fake)
+            assert "evidence-7315" not in _history(fake) and "insight-372" not in _history(fake)
             await _chat(runtime, "proceed-883")
             assert "insight-372" not in _history(fake) and "other-413" not in _history(fake)
             await _ask(runtime, mentor, "explain-514")
             history = _history(fake)
             assert "other-413" not in history
+            for text in ("investigate-731", "evidence-7315", "correction-892", "proceed-883"):
+                assert text not in history
             expected = [
-                "investigate-731",
-                "evidence-7315",
                 "reconsidered-421",
-                "correction-892",
                 "revised-883",
                 "why-827",
                 "insight-372",
@@ -84,6 +83,43 @@ def test_buddy_history_across_silent_turns_and_roles(tmp_path, monkeypatch):
             ]
             assert all(history.count(token) == 1 for token in expected)
             assert sorted(expected, key=history.index) == expected
+        finally:
+            await runtime.close()
+
+    asyncio.run(scenario())
+
+
+def test_buddy_can_request_tool_results_from_committed_main_chat(tmp_path, monkeypatch):
+    (tmp_path / "proof.txt").write_text("verification-7241")
+    requested = []
+
+    def read_proof(history, tools):
+        prompt = "\n".join(m["content"] or "" for m in history)
+        assert requested[-1] in prompt
+        assert "verification-7241" not in prompt and "original-request" not in prompt
+        assert "line 4" in prompt and "conclusion-751" in prompt
+        read = next(t for t in tools if t["name"] == "Read")
+        assert "message_line" in read["parameters"]["properties"]
+        return _tool_call("lookup", "Read", {"file_path": requested[-1], "message_line": 3})
+
+    spec, fake = _runtime_fixture(tmp_path, monkeypatch, [
+        _tool_call("proof", "Read", {"file_path": "proof.txt"}), _reply("conclusion-751"),
+        read_proof, _reply("verified"), _reply("restricted"),
+    ])
+
+    async def scenario():
+        runtime = AgentRuntime.open(spec)
+        try:
+            await _chat(runtime, "original-request")
+            requested.append(str(spec.store.base_dir / "sessions" / f"{runtime.session_id}.jsonl"))
+            assert not any("message_line" in str(m) for m in fake.requests[-1]["history"])
+            mentor = default_buddy()
+            await _ask(runtime, mentor, "please verify")
+            assert "verification-7241" in _history(fake)
+            assert "original-request" not in _history(fake)
+            await _ask(runtime, replace(mentor, name="restricted", tools=("Glob",)), "check")
+            assert requested[-1] not in _history(fake) and "verification-7241" not in _history(fake)
+            assert "Read" not in fake.requests[-1]["tool_names"]
         finally:
             await runtime.close()
 
@@ -133,7 +169,8 @@ def test_buddy_persists_replays_and_forks_an_independent_snapshot(tmp_path, monk
             assert runtime.info.total_turns == 2
             await _ask(runtime, mentor, "follow-up-4")
             history = _history(fake)
-            for text in ("evidence-4721", "reason-1", "comment-2", "later-3", "follow-up-4"):
+            assert "evidence-4721" not in history and "original-1" not in history
+            for text in ("reason-1", "comment-2", "later-3", "follow-up-4"):
                 assert history.count(text) == 1
             assert "private-peer" not in history and "decision excerpt" not in history
             sessions = runtime.list_buddy_sessions()
@@ -239,7 +276,7 @@ def test_buddy_answer_while_main_is_running_replays_after_question(tmp_path, mon
             runtime.submit("waiting-main-question")
             await asyncio.wait_for(ready.wait(), 5)
             await _ask(runtime, default_buddy(), "while-waiting")
-            assert "waiting-main-question" in _history(fake)
+            assert "waiting-main-question" not in _history(fake)
             release.set()
             assert (await runtime.wait_for_completion()).ok
             (thread,) = runtime.list_buddy_sessions()

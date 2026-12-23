@@ -305,6 +305,18 @@ TOOL_SCHEMAS = _build_schemas()
 SCHEMA_BY_NAME = {schema["name"]: schema for schema in TOOL_SCHEMAS}
 
 
+def read_with_message_line() -> dict[str, Any]:
+    """A Buddy may anchor Read to an original line of its main chat's JSONL."""
+    read = SCHEMA_BY_NAME["Read"]
+    params = read["parameters"]
+    properties = dict(params["properties"])
+    properties["message_line"] = _integer_schema(
+        "Main chat JSONL only: start the view at this original 1-based message line."
+        " Keep it fixed while paging with offset.", minimum=1, maximum=10_000_000,
+    )
+    return {**read, "parameters": {**params, "properties": properties}}
+
+
 def accepted_parameters(schema: dict[str, Any]) -> str:
     """``file_path (required), offset, limit``: a schema's parameters in order."""
     parameters = schema["parameters"]

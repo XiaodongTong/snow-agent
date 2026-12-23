@@ -308,14 +308,10 @@ def test_higher_versions_are_refused_without_touching_the_file(config_dir: Path)
     assert db.read_bytes() == before
 
     with sqlite3.connect(db) as conn:
-        row = conn.execute(
-            "SELECT payload_json FROM session_messages LIMIT 1"
-        ).fetchone()
-    payload = json.loads(row[0])
-    payload["v"] = 2
-    with sqlite3.connect(db) as conn:
-        conn.execute("UPDATE meta SET value='1' WHERE key='schema_version'")
-        conn.execute("UPDATE session_messages SET payload_json=?", (json.dumps(payload),))
+        conn.execute(
+            "UPDATE meta SET value=? WHERE key='schema_version'", (SESSION_SCHEMA_VERSION,)
+        )
+        conn.execute("UPDATE session_messages SET payload_version=2")
     with pytest.raises(SnowError) as err:
         store.load_session("s-" + "1" * 16)
     assert err.value.code == "session_store_version_too_new"
@@ -407,6 +403,8 @@ def test_commit_rollback_on_injected_failure_leaves_previous_turn(
         files=[],
         delta_messages=_pair("q1", "r1"),
     )
+    path = config_dir / "sessions" / f"{sid}.jsonl"
+    before = path.read_bytes()
     # Corrupt the codec seam mid-transaction: the store must roll back whole.
     from snow_agent.core import agent_session_store as store_module
 
@@ -432,6 +430,7 @@ def test_commit_rollback_on_injected_failure_leaves_previous_turn(
     assert err.value.code == "session_persist_failed"
     meta = store.get_session_meta(sid)
     assert meta.turn_count == 1
+    assert path.read_bytes() == before
     loaded = store.load_session(sid)
     assert [m.parts[0].text for m in loaded.messages] == ["q1", "r1"]
 
@@ -639,6 +638,7 @@ def test_delete_removes_the_lock_file_and_all_rows(config_dir: Path) -> None:
     assert store.delete_session(sid)["deleted"] is True
     assert store.get_session_meta(sid) is None
     assert not (store.lock_dir / f"{sid}.lock").exists()
+    assert not (config_dir / "sessions" / f"{sid}.jsonl").exists()
     with pytest.raises(SnowError) as err:
         store.delete_session(sid)
     assert err.value.code == "session_not_found"
@@ -770,3 +770,90 @@ def test_model_favorites_rank_committed_turns_and_merge_pins(config_dir: Path) -
     assert store.model_favorites(path.with_name("other.yaml"), ids).pinned == ()
     store.delete_session("s-" + "1" * 16)
     assert store.model_favorites(path, ids).frequent == tuple("dhcgfe")
+
+
+def test_jsonl_index_tail_repair_limited_reads_and_integrity(config_dir):
+    store = SessionStore()
+    sid = new_session_id()
+    args = {
+        "session_id": sid, "cwd": "/tmp", "model_id": "m", "thinking": None,
+        "user_text": "q", "reply": "r", "files": [],
+    }
+    history = _rich_history()
+    store.commit_turn(**args, delta_messages=history)
+    path = config_dir / "sessions" / f"{sid}.jsonl"
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+    lines = path.read_bytes().splitlines(keepends=True)
+    assert lines == [(serialize_message(m) + "\n").encode() for m in history]
+    with sqlite3.connect(store.db_path) as db:
+        rows = db.execute(
+            "SELECT byte_offset, byte_length FROM session_messages ORDER BY msg_index"
+        ).fetchall()
+        assert [path.read_bytes()[pos:pos + size] for pos, size in rows] == lines
+        columns = {r[1] for r in db.execute("PRAGMA table_info(session_messages)")}
+        assert "payload_json" not in columns
+    with path.open("ab") as out:
+        out.write(b'{"unfinished":')
+    assert store.load_session(sid).messages == tuple(history)
+    store.commit_turn(**args, delta_messages=_pair("next", "done"))
+    assert len(path.read_bytes().splitlines()) == len(history) + 2
+    with path.open("r+b") as out:
+        out.write(b"!")
+    page = store.show_session(sid, include_messages=True, limit=1)
+    assert page["messages"][0]["role"] == "assistant"
+    # A range starting on result 2 needs the corresponding caller but
+    # neither the damaged first record nor the following assistant reply.
+    assert store.message_range(sid, 3, 4) == (1, tuple(history[1:4]))
+    with pytest.raises(SnowError, match="JSONL"):
+        store.load_session(sid)
+    path.unlink()
+    assert store.list_sessions()["sessions"][0].turn_count == 2
+    with pytest.raises(SnowError) as err:
+        store.commit_turn(**args, delta_messages=_pair("lost", "lost"))
+    assert err.value.code == "session_corrupt"
+    assert not path.exists()
+
+
+def test_v4_payload_migration_rolls_back_and_retries(config_dir):
+    store = SessionStore()
+    store.init()
+    sid = new_session_id()
+    history = _rich_history()
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("UPDATE meta SET value='4' WHERE key='schema_version'")
+        db.execute("DROP TABLE session_messages")
+        db.execute(
+            "CREATE TABLE session_messages(session_id,turn_no,msg_index,role,"
+            "payload_version,payload_json,created_at)"
+        )
+        db.execute(
+            "INSERT INTO sessions(session_id,seq,cwd,model_id,turn_count,message_count,"
+            "created_at,updated_at) VALUES(?,1,'/tmp','m',1,?,'now','now')", (sid, len(history)),
+        )
+        db.executemany(
+            "INSERT INTO session_messages VALUES(?,1,?,?,1,?,'now')",
+            ((sid, i, msg.role, serialize_message(msg)) for i, msg in enumerate(history)),
+        )
+        db.execute("UPDATE session_messages SET payload_version=999 WHERE msg_index=2")
+    path = config_dir / "sessions" / f"{sid}.jsonl"
+    with pytest.raises(SnowError) as err:
+        store.init()
+    assert err.value.code == "session_store_version_too_new"
+    assert not path.exists()
+    with sqlite3.connect(store.db_path) as db:
+        assert db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone() == ("4",)
+        db.execute("UPDATE session_messages SET payload_version=1")
+    path.write_bytes(b"unrelated")
+    with pytest.raises(SnowError, match="JSONL"):
+        store.init()
+    assert path.read_bytes() == b"unrelated"
+    # Simulate a crash halfway through exporting a Unicode record.
+    path.write_bytes(serialize_message(history[0]).encode()[:-8])
+    assert store.load_session(sid).messages == tuple(history)
+    assert path.is_file()
+    assert any(config_dir.glob("*.v4-backup-*"))
+    with sqlite3.connect(store.db_path) as db:
+        assert not db.execute(
+            "SELECT name FROM sqlite_master WHERE name='legacy_session_messages'"
+        ).fetchall()

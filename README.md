@@ -165,7 +165,7 @@ snow-agent agent sessions list                     # 查看、检视与删除已
 
 在 `agent chat` 里按 `ctrl+v` 粘贴剪贴板图片。macOS 终端用 `⌘V` 插入临时 `pasted-image-*.png` 路径时，Snow 自动将它作为图片附上。可单独发送或配合文字提问。用 `←` / `→` 选中整张图片，按 `backspace` 或 `delete` 删除。请选择支持图片输入的模型。图片随会话保存在本机。
 
-每轮完整结束的对话会持久化到配置目录独立的 `agent_sessions.sqlite3`（与委派任务存储完全隔离）；`agent chat` / `agent run` 均可用 `--continue` 或 `--session <id>` 恢复上下文继续对话，TUI 内用 `/resume` 浏览和恢复当前工作区历史，左右翻页、上下选行；另有 `/sessions`、`/new`、`/clear` 管理会话。
+每轮完成后，主会话消息写入配置目录的 `sessions/<id>.jsonl`，由 `agent_sessions.sqlite3` 索引。备份时请同时保留两者。`agent chat` / `agent run` 均可用 `--continue` 或 `--session <id>` 恢复上下文继续对话，TUI 内用 `/resume` 浏览和恢复当前工作区历史，左右翻页、上下选行；另有 `/sessions`、`/new`、`/clear` 管理会话。
 
 ---
 

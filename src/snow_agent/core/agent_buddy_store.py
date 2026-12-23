@@ -17,7 +17,6 @@ from pathlib import Path
 from .agent_buddy_context import BuddyTurn
 from .agent_models import ThinkingChoice
 from .agent_session_codec import (
-    PAYLOAD_VERSION,
     count_tool_calls,
     derive_session_summary,
     derive_session_title,
@@ -27,6 +26,7 @@ from .agent_session_codec import (
     serialize_message,
     serialize_thinking,
 )
+from .agent_session_jsonl import indexed_write
 from .agent_session_schema import ensure_supported_version, initialize_session_schema, next_seq
 from .agent_session_store import ReplayTurn, SessionStore, now_iso
 from .errors import SnowError
@@ -50,10 +50,14 @@ def _connection(store: SessionStore, *, write: bool = False):
             raise SnowError("session_not_found", "No saved Buddy conversations.")
         with closing(store.connect()) as conn:
             initialize_session_schema(conn, store.db_path)
-            conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-            ensure_supported_version(conn, store.db_path)
-            yield conn
-            conn.commit()
+            if write:
+                with indexed_write(conn, store.base_dir) as writer:
+                    ensure_supported_version(conn, store.db_path)
+                    yield conn, writer
+            else:
+                conn.execute("BEGIN")
+                ensure_supported_version(conn, store.db_path)
+                yield conn
     except (sqlite3.Error, OSError) as err:
         raise SnowError(
             "session_persist_failed" if write else "session_unavailable",
@@ -99,7 +103,7 @@ def append_buddy_turn(
     """Commit the private delta and its presentation together, including /ask before turn 1."""
     now = now_iso()
     messages = json.dumps([serialize_message(m) for m in turn.messages], ensure_ascii=False)
-    with _connection(store, write=True) as conn:
+    with _connection(store, write=True) as (conn, _):
         parent = conn.execute(
             "SELECT turn_count, message_count FROM sessions WHERE session_id=?", (parent_id,),
         ).fetchone()
@@ -192,7 +196,7 @@ def fork_buddy(store: SessionStore, cwd: Path, preview: BuddyPreview) -> str:
     """Copy a complete preview into a new, independent chat in one transaction."""
     target = new_session_id()
     now = now_iso()
-    with _connection(store, write=True) as conn:
+    with _connection(store, write=True) as (conn, writer):
         source = _thread(conn, preview.buddy_id, cwd)
         if source["session_id"] != preview.parent_id:
             raise SnowError("session_not_found", "Buddy conversation no longer exists.")
@@ -213,7 +217,7 @@ def fork_buddy(store: SessionStore, cwd: Path, preview: BuddyPreview) -> str:
              title, derive_session_summary(last["reply"], ()), len(preview.turns), now, now),
         )
         source_turn = 0
-        offset = 0
+        batches = []
         presentations = {}
         for number, turn in enumerate(preview.turns, 1):
             buddy = turn.buddy
@@ -250,15 +254,13 @@ def fork_buddy(store: SessionStore, cwd: Path, preview: BuddyPreview) -> str:
                         "INSERT INTO session_turn_transcripts VALUES (?, ?, ?)",
                         (target, number, turn.transcript),
                     )
-            conn.executemany(
-                "INSERT INTO session_messages(session_id, turn_no, msg_index, role,"
-                " payload_version, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                ((target, number, offset + i, m.role, PAYLOAD_VERSION,
-                  serialize_message(m, include_metrics=False), now)
-                 for i, m in enumerate(messages)),
-            )
-            offset += len(messages)
-        conn.execute("UPDATE sessions SET message_count=? WHERE session_id=?", (offset, target))
+            batches.append((number, messages))
+        writer.append(target, 0, (
+            (number, m.role, now, serialize_message(m, include_metrics=False))
+            for number, messages in batches for m in messages
+        ))
+        count = sum(len(messages) for _, messages in batches)
+        conn.execute("UPDATE sessions SET message_count=? WHERE session_id=?", (count, target))
         conn.execute(
             "INSERT INTO session_forks VALUES (?, ?, ?, ?)",
             (target, preview.buddy_id, len(preview.turns),

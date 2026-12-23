@@ -39,7 +39,7 @@ def agent_run_task(
 ) -> dict[str, Any]:
     """Run one foreground agent task and its background continuations.
 
-    Finished turns persist into ``agent_sessions.sqlite3``. Interruption or
+    Finished turns persist in indexed JSONL files. Interruption or
     exit terminates the session's background commands and subagents.
     """
     from ..agent_events import CompactionProgress, ModelRecoveryWait

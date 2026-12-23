@@ -72,6 +72,7 @@ def test_config_path_zero_side_effects_on_empty_dir(
     }
     assert all(info["exists"] is False for info in paths.values())
     assert paths["config_dir"]["kind"] == "dir"
+    assert paths["sessions_dir"]["path"] == str(snow_config / "sessions")
     # The strictly-zero-side-effects contract: nothing was created.
     assert not snow_config.exists()
 

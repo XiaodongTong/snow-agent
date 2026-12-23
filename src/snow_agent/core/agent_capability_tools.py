@@ -31,7 +31,6 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
-from .agent_project_instructions import ProjectInstructions
 from .agent_plan import (
     AUTO,
     INTERACTIVE_SCHEMAS,
@@ -48,6 +47,7 @@ from .agent_plan import (
     parse_plan,
     parse_questions,
 )
+from .agent_project_instructions import ProjectInstructions
 from .agent_skills import (
     SUBAGENT_EXCLUDED_SKILLS,
     SkillCatalog,
@@ -59,7 +59,7 @@ from .agent_skills import (
 )
 from .agent_subagent_roles import SubagentRoles, load_subagent_roles
 from .agent_tool_schemas import HISTORY_SCHEMAS
-from .agent_tools import FileChange, WorkspaceTools
+from .agent_tools import FileChange, HistoryLines, WorkspaceTools
 from .agent_web_tools import WebTools
 from .config import resolve_config_dir
 from .errors import SnowError
@@ -105,6 +105,7 @@ class AgentTools:
         excluded_skills: Collection[SkillExclusion] = (),
         mode: str = AUTO,
         interactive: bool = True,
+        history_lines: HistoryLines | None = None,
     ) -> None:
         self._config_dir = resolve_config_dir(config_dir)
         self.model_config_path = model_config_path
@@ -116,7 +117,9 @@ class AgentTools:
             InteractionChannel() if interactive else None
         )
         self._excluded_skills = _merge_exclusions(excluded_skills)
-        self._workspace = WorkspaceTools(root, read_guard=self._check_read_allowed)
+        self._workspace = WorkspaceTools(
+            root, read_guard=self._check_read_allowed, history_lines=history_lines,
+        )
         self.project = ProjectInstructions(self._workspace.root)
         self._workspace.set_instruction_hooks(self.project.authorize, self.project.scope_note)
         self._web = WebTools(self._config_dir)

@@ -110,6 +110,7 @@ def inspect_paths(base_dir: Path | None = None) -> dict[str, Any]:
         "search_file": _entry(root / "search.yaml"),
         "tasks_db": _entry(root / "tasks.sqlite3"),
         "agent_sessions_db": _entry(root / "agent_sessions.sqlite3"),
+        "sessions_dir": _entry(root / "sessions", kind_hint="dir"),
         "jobs_db": _entry(root / "jobs.sqlite3"),
         "catalog_cache": _entry(root / CATALOG_FILENAME),
         "daemon_pid": _entry(root / "daemon.pid"),
