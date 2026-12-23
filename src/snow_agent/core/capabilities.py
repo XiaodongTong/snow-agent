@@ -10,6 +10,7 @@ instead of spawning the CLI to read help.
 from __future__ import annotations
 
 from .command_declarations.agent import AGENT
+from .command_declarations.browser import BROWSER
 from .command_declarations.daemon import DAEMON
 from .command_declarations.delegation import DELEGATE, TASK
 from .command_declarations.general import HELP, INIT, SKILL, UPGRADE
@@ -86,6 +87,7 @@ ROOT = CommandDecl(
         TASK,
         DAEMON,
         AGENT,
+        BROWSER,
         JOB,
         CONFIG,
         DOCTOR,

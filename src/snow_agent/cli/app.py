@@ -25,6 +25,7 @@ from . import (
     agent_rules,
     agent_search,
     agent_sessions,
+    browser,
     command,
     daemon,
     delegate,
@@ -53,6 +54,7 @@ _FAMILIES = (
     agent_rules,
     agent_search,
     agent_sessions,
+    browser,
     job,
     ops,
 )

@@ -76,6 +76,7 @@ def test_doctor_offline_covers_all_seven_domains(snow_config: Path) -> None:
         "models.config", "models.credentials", "models.catalog_cache",
         "search.config", "daemon.process", "daemon.task_store",
         "hosts.config", "jobs.store",
+        "browser.node", "browser.cli", "browser.chrome", "browser.attach",
     ):
         assert check_id in _check_ids(result), check_id
     # Every warn/fail carries executable next steps.

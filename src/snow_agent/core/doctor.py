@@ -1,7 +1,7 @@
-"""Structured health diagnostics across seven offline-first domains.
+"""Structured health diagnostics across eight offline-first domains.
 
 ``run_doctor`` renders a check tree (env / models / search / daemon /
-hosts / adapters / jobs). SQLite stores are opened read-only through a
+hosts / adapters / jobs / browser). SQLite stores are opened read-only through a
 ``mode=ro`` URI. Native adapter probes may use their account services.
 ``--network`` adds Snow's own
 concurrent, timeout-bounded, read-only probes: paired hosts answer one
@@ -32,7 +32,7 @@ from .delegation_targets import GROK_BUILD_LABEL, GROK_BUILD_NAMES
 from .errors import SnowError
 from .util import parse_duration, process_alive
 
-_CATEGORIES = ("env", "models", "search", "daemon", "hosts", "adapters", "jobs")
+_CATEGORIES = ("env", "models", "search", "daemon", "hosts", "adapters", "jobs", "browser")
 _POOL_SIZE = 6
 _STATUS_ORDER = {"pass": 0, "skip": 0, "warn": 1, "fail": 2}
 
@@ -48,7 +48,7 @@ def validate_only(value: str | None) -> tuple[str, ...]:
             "invalid_option_value",
             f"Unknown --only category: {', '.join(unknown or [value])!r}.",
             next_steps=(
-                "Pick from: env, models, search, daemon, hosts, adapters, jobs.",
+                "Pick from: env, models, search, daemon, hosts, adapters, jobs, browser.",
             ),
         )
     seen: dict[str, None] = {}
@@ -80,6 +80,7 @@ def run_doctor(
         "hosts": lambda: _check_hosts(network, timeout_s),
         "adapters": lambda: _check_adapters(timeout_s),
         "jobs": lambda: _check_jobs(),
+        "browser": lambda: _check_browser(timeout_s),
     }
     categories: list[dict[str, Any]] = []
     for category in selected:
@@ -136,6 +137,7 @@ _TITLES = {
     "hosts": "Paired Hosts",
     "adapters": "Delegation Adapters",
     "jobs": "Automation Jobs",
+    "browser": "Browser Automation",
 }
 
 
@@ -1076,4 +1078,162 @@ def _check_jobs() -> list[dict[str, Any]]:
             next_steps=steps,
         )
     )
+    return checks
+
+
+# ---- browser ----------------------------------------------------------------------
+
+
+def _check_browser(timeout_s: float) -> list[dict[str, Any]]:
+    from .browser_runtime import (
+        MIN_NODE_MAJOR,
+        detect_node,
+        detect_playwright_cli,
+        detect_system_browsers,
+    )
+    from .browser_sessions import probe_attachable_browsers
+
+    checks: list[dict[str, Any]] = []
+    node = detect_node()
+    if node.meets_requirement:
+        checks.append(
+            _check(
+                "browser.node",
+                "Node.js runtime",
+                "pass",
+                f"Node {node.version} ({node.source}) at {node.path}.",
+                details={"source": node.source, "version": node.version, "path": node.path},
+            )
+        )
+    elif node.source == "system":
+        checks.append(
+            _check(
+                "browser.node",
+                "Node.js runtime",
+                "warn",
+                f"System Node {node.version or 'unknown'} is below the required"
+                f" >= {MIN_NODE_MAJOR}.",
+                details={"source": node.source, "version": node.version, "path": node.path},
+                next_steps=(
+                    "Run 'snow browser setup' to install a managed Node.js LTS runtime.",
+                ),
+            )
+        )
+    else:
+        checks.append(
+            _check(
+                "browser.node",
+                "Node.js runtime",
+                "warn",
+                f"No Node.js >= {MIN_NODE_MAJOR} runtime found.",
+                details={"source": "missing"},
+                next_steps=(
+                    "Run 'snow browser setup' to install managed Node LTS and @playwright/cli.",
+                ),
+            )
+        )
+
+    cli = detect_playwright_cli(node=node if node.meets_requirement else None)
+    if cli.source != "missing":
+        ver = f" {cli.version}" if cli.version else ""
+        checks.append(
+            _check(
+                "browser.cli",
+                "@playwright/cli",
+                "pass",
+                f"playwright-cli{ver} ({cli.source}) at {cli.path}.",
+                details={"source": cli.source, "version": cli.version, "path": cli.path},
+            )
+        )
+    else:
+        checks.append(
+            _check(
+                "browser.cli",
+                "@playwright/cli",
+                "warn",
+                "@playwright/cli is not installed yet.",
+                details={"source": "missing"},
+                next_steps=(
+                    "Run 'snow browser setup' (or run any 'snow browser run' command"
+                    " to bootstrap automatically).",
+                ),
+            )
+        )
+
+    browsers = detect_system_browsers()
+    if browsers:
+        names = ", ".join(b.name for b in browsers)
+        checks.append(
+            _check(
+                "browser.chrome",
+                "System Chrome/Edge",
+                "pass",
+                f"Detected system browser(s): {names}.",
+                details={"browsers": [b.to_dict() for b in browsers]},
+            )
+        )
+    else:
+        checks.append(
+            _check(
+                "browser.chrome",
+                "System Chrome/Edge",
+                "warn",
+                "No system Chrome or Microsoft Edge installation detected.",
+                details={"browsers": []},
+                next_steps=(
+                    "Install Google Chrome or run 'snow browser setup --install-browser'"
+                    " to download Playwright Chromium.",
+                ),
+            )
+        )
+
+    if cli.source == "missing":
+        checks.append(
+            _check(
+                "browser.attach",
+                "Real browser attach",
+                "skip",
+                "@playwright/cli is not installed; skipping live attach probe.",
+            )
+        )
+        return checks
+
+    probe = probe_attachable_browsers(
+        cli,
+        node=node if node.meets_requirement else None,
+        timeout_s=min(timeout_s, 5.0),
+    )
+    attachable = probe.get("attachable") or []
+    if attachable:
+        targets = ", ".join(f"{t['channel']} ({t['mode']})" for t in attachable)
+        checks.append(
+            _check(
+                "browser.attach",
+                "Real browser attach",
+                "pass",
+                f"{len(attachable)} attachable browser target(s) ready: {targets}.",
+                details={"attachable": attachable},
+            )
+        )
+    elif probe.get("probed"):
+        checks.append(
+            _check(
+                "browser.attach",
+                "Real browser attach",
+                "pass",
+                "No live remote-debugging Chrome attached (isolated sessions ready;"
+                " run 'snow browser connect' to attach real Chrome).",
+                details={"needs_enable": probe.get("needs_enable") or []},
+            )
+        )
+    else:
+        checks.append(
+            _check(
+                "browser.attach",
+                "Real browser attach",
+                "warn",
+                f"Live attach probe did not complete: {probe.get('error') or 'unknown error'}.",
+                next_steps=("Run 'snow browser status' to inspect browser availability.",),
+            )
+        )
     return checks

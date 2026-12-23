@@ -13,6 +13,13 @@ from ..probes import check_command
 from ..skills import install_snow_skill
 from ..task_queries import local_task_detail
 from .agent_run import agent_run_goal, agent_run_task
+from .browser import (
+    browser_clean,
+    browser_connect,
+    browser_run,
+    browser_setup,
+    browser_status,
+)
 from .buddies import agent_buddies
 from .commands import (
     add_command,
@@ -76,6 +83,11 @@ __all__ = [
     "agent_sessions_show",
     "agent_setup_provider",
     "await_pairing",
+    "browser_clean",
+    "browser_connect",
+    "browser_run",
+    "browser_setup",
+    "browser_status",
     "cancel_delegation",
     "check_command",
     "config_paths",
