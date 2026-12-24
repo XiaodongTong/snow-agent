@@ -15,6 +15,8 @@ import yaml
 from .agent_plan import EXPLORER_ROLE, READ_ONLY_TOOLS
 from .errors import SnowError
 
+BUILTIN_SUBAGENT_ROLES: tuple[str, ...] = ("browser", "explore", "general")
+
 #: Tool names not grantable to a subagent role. A role file may still list
 #: them; they are dropped from the role's tools instead of invalidating it.
 _RETIRED_TOOLS = frozenset({"Subagent", "Skill", "SkillCreate", "Snow"})
@@ -82,7 +84,7 @@ def load_subagent_roles(config_dir: Path, tool_names: Collection[str]) -> Subage
     directory = config_dir / "subagent"
     roles: dict[str, SubagentRole] = {}
     errors: dict[str, SnowError] = {}
-    for role_id in ("browser", "explore", "general"):
+    for role_id in BUILTIN_SUBAGENT_ROLES:
         path = directory / role_id / "config.yaml"
         try:
             _seed_role(path, role_id)

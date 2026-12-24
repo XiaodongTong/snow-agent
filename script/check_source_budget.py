@@ -9,6 +9,7 @@ from pathlib import Path
 LIMIT_BYTES = 50 * 1024
 SOURCE_ROOT = Path(__file__).resolve().parents[1] / "src" / "snow_agent"
 CACHE_DIRS = {"__pycache__", ".pytest_cache", ".ruff_cache"}
+IGNORED_FILES = {".DS_Store"}
 
 
 def production_files(root: Path) -> list[Path]:
@@ -22,7 +23,7 @@ def production_files(root: Path) -> list[Path]:
     paths = []
     for directory, subdirectories, filenames in os.walk(root, onerror=raise_walk_error):
         subdirectories[:] = [name for name in subdirectories if name not in CACHE_DIRS]
-        paths.extend(Path(directory, name) for name in filenames)
+        paths.extend(Path(directory, name) for name in filenames if name not in IGNORED_FILES)
     return sorted(paths)
 
 
