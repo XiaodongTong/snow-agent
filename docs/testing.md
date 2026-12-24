@@ -129,7 +129,7 @@ TUI 用户可见文本(错误码 `error[code]:` 等)必须字面渲染:状态与
 
 ## 设施与约束
 
-- 桌面通知在测试中一律关闭：`tests/conftest.py` 的自动夹具设置 `SNOW_AGENT_NOTIFY=0`，daemon、Worker、PTY 与 tmux 子进程继承该变量，开发机的通知中心不会收到测试流量。通知规则用例替换投递函数（`agent_notify._post`）或会话适配层导入的通知函数来断言，不恢复真实投递。
+- 桌面通知在测试中一律关闭：`tests/conftest.py` 的自动夹具设置 `SNOW_AGENT_NOTIFY=0`，daemon、Worker、PTY 与 tmux 子进程继承该变量，开发机的通知中心不会收到测试流量。通知规则用例替换 `osascript` 投递函数（`agent_notify._post`）或终端序列写入函数（`agent_notify._write_tty`），或替换会话适配层导入的通知函数来断言，不恢复真实投递，也不依赖开发机自己的 `TERM_PROGRAM`。
 - models.dev 目录、端点模型清单与 OpenAI 协议流式对话端点由本地 HTTP 服务扮演(`LocalEndpoints`),对话端点经可覆盖的 `chat_stream_chunks(body)` 钩子生成流式回复(默认把最后一条用户消息回显为回复,内联聊天契约用例以子类脚本化思考、工具调用与 Markdown 回答),并可注入首 token 延迟,离线、确定性;`SNOW_AGENT_CATALOG_URL` 与带 `api` 的供应商 api_base 都指向该服务。第一方记录不带 `api` 时向导预填随包端点;该断言停在 base URL 步且不提交密钥,因此不会请求该真实地址。
 - `LocalWeb`(`tests/_web_harness.py`)是可脚本化的回环 HTTP 服务器,充当被抓取的网页与搜索 provider:按路径登记路由(状态码、正文、内容类型、响应头、`gzip`),`delay` 推迟响应头以驱动超时与停止,`drip` 在响应头之后逐字节慢发正文(用于总时限与读途中停止),记录每个请求的方法、头与正文;搜索 provider 经其 `endpoint` 实例属性指向该服务器。超时类用例缩短 `web_http` / `web_fetch` 的预算常量,生产默认值不变。
 - `snow upgrade` 的 TLS 信任用例(`tests/test_upgrade.py` 末尾一组)用 `openssl` 现场生成私有根 CA 与它签发的叶证书,扮演 TLS 拦截网络。锚点必须是带 `basicConstraints=CA:TRUE` 的根:macOS 的系统信任评估只接收 `get_ca_certs()` 上报的 CA 证书,OpenSSL 不把没有 `basicConstraints` 的自签名叶证书算作 CA(这种叶证书能通过纯 OpenSSL 校验,但不能代表真实的企业根 CA)。叶证书须带 `extendedKeyUsage=serverAuth`,否则 macOS 以"证书不允许这样使用"拒绝。
