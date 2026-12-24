@@ -38,10 +38,10 @@ def _cmd_task_list(parsed: ParsedInvocation) -> int:
     if not tasks:
         print("No tasks on this page.")
         print("  next: snow-agent delegate submit --cwd PATH --agent AGENT --file PLAN.md")
-        if view == "history":
+        if view != "queue":
             print("  next: snow-agent task list for the execution queue")
         else:
-            print("  next: snow-agent task list --type history for finished history")
+            print("  next: snow-agent task list --type history for history, including failures")
         return 0
     palette = task_list_palette()
     for line in task_list_header_lines(view, tasks, palette):
@@ -53,6 +53,8 @@ def _cmd_task_list(parsed: ParsedInvocation) -> int:
         print()
         for line in task_card_lines(task, position, palette):
             print(line)
+    if view == "failed":
+        print("\n  next: snow-agent task show TASK_ID / snow-agent task resume TASK_ID")
     if pagination.get("next_cursor"):
         command = _next_list_command(parsed, pagination["next_cursor"])
         print()
@@ -170,6 +172,8 @@ def _cmd_task_show(parsed: ParsedInvocation) -> int:
         if item.get("pending_reason"):
             line += f"  pending: {item['pending_reason']}"
         print(line)
+    for patch in task.get("saved_changes") or []:
+        print(f"saved_change: {patch}")
     if task.get("error"):
         print(f"error: {task['error'].get('code')}")
     occupied = task.get("workspace_occupied")

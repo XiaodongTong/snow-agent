@@ -202,8 +202,8 @@ def test_task_menu_paging_refresh_and_back(chat, tmp_path):
             picker = app.screen.query_one(PickerList)
             await wait_until(lambda: picker.option_count == 10, pilot)
             await pilot.press("right")
-            await wait_until(lambda: picker.option_count == 3, pilot)
-            assert picker.get_option_at_index(2).id == other
+            await wait_until(lambda: picker.option_count == 2, pilot)
+            assert picker.get_option_at_index(1).id == other
             await pilot.press("escape")
             assert other in transcript(app)
 

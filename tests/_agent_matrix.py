@@ -364,11 +364,11 @@ def late_report_within_grace_is_accepted(
 def agent_exit_one_blocks_with_stderr_tail(
     harness: JsonlAgentHarness, tmp_path: Path, *, stderr_message: str = "scripted failure"
 ) -> None:
-    """Exit 1 is a failed execution: budget retries, then paused."""
+    """Exit 1 is a failed execution: budget retries, then failed."""
     repo = make_repo(tmp_path / "repo")
     harness.add_project(repo, implement_steps=["fail_exit"] * 3)
     task_id = harness.submit(repo)["task_id"]
-    final = harness.wait_for(task_id, "paused", timeout_s=120)
+    final = harness.wait_for(task_id, "failed", timeout_s=120)
     assert final["error"]["code"] == "agent_failed"
     assert final["error"]["details"]["exit_code"] == 1
     assert stderr_message in final["error"]["details"]["stderr_tail"]
@@ -413,7 +413,7 @@ def zero_event_rounds_exhaust_budget_block(
         repo, implement_steps=["zero_events", "zero_events", "zero_events"]
     )
     task_id = harness.submit(repo)["task_id"]
-    final = harness.wait_for(task_id, "paused", timeout_s=120)
+    final = harness.wait_for(task_id, "failed", timeout_s=120)
     assert final["error"]["code"] == "missing_report"
     store = harness.store()
     auto_rounds = [
@@ -423,7 +423,7 @@ def zero_event_rounds_exhaust_budget_block(
     ]
     assert len(auto_rounds) == 2  # first execution plus at most two retries
     assert final["session"] is None
-    # paused frees the queue: the follow-up task is never blocked by it
+    # failed frees the queue: the follow-up task is never blocked by it
     second = harness.submit(repo, plan="plan D")
     view = harness.wait_for(second["task_id"], ("running", "completed"), timeout_s=60)
     assert view["blocked_by"] is None
@@ -461,7 +461,7 @@ def agent_self_test_failure_blocks_then_resumes(
         ],
     )
     task_id = harness.submit(repo)["task_id"]
-    final = harness.wait_for(task_id, "paused", timeout_s=120)
+    final = harness.wait_for(task_id, "failed", timeout_s=120)
     assert final["error"]["code"] == "agent_failed"
     assert final["retry"]["attempts_used"] == 3
     # Fix the agent self-test, then resume: a fresh recovery cycle completes.

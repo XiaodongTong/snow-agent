@@ -116,7 +116,7 @@ def list_delegations(
     cursor: str | None = None,
     view: str = "queue",
 ) -> dict[str, Any]:
-    """One page of one task list view (queue or history)."""
+    """One page of one task list view (queue, failed or history)."""
     result = remote_call(
         host,
         "list",

@@ -112,7 +112,7 @@ def _session_log(store, task_id: str) -> list[dict]:
 def test_implement_credential_expiry_auto_recovers_with_continue_and_zero_budget(
     harness, tmp_path: Path
 ) -> None:
-    """AC 1 & 2: mid-round 1003 expiry in implement auto-recovers via --continue without spending budget."""
+    """AC 1 & 2: recover a mid-round 1003 via --continue without spending retry budget."""
     import json
 
     prepare_log = tmp_path / "prepare.jsonl"
@@ -141,7 +141,7 @@ def test_implement_credential_expiry_auto_recovers_with_continue_and_zero_budget
     assert len(rec_steps) == 1
     assert rec_steps[0]["detail"]["continuation"] == "continue"
 
-    # argv contract: round 1 starts fresh (--attach), round 2 uses --continue (no --attach/--resume),
+    # Start fresh (--attach), then use --continue without --attach or --resume.
     # commit round uses --resume <session_id>; all 3 share the exact same session id.
     session = matrix.fake_session_id(store, task_id)
     assert final["session"]["id"] == session
@@ -223,7 +223,7 @@ def test_preflight_and_free_credential_expiry_auto_recover(
         ("credential_recovery", "done"),
     ]
     sessions = _session_log(store, task_id)
-    # preflight start + preflight continue share one preflight session, distinct from implement/commit
+    # Preflight start and continuation share their own session.
     assert sessions[0]["stage"] == "preflight" and sessions[1]["stage"] == "preflight"
     assert sessions[1]["mode"] == "continue"
     assert sessions[0]["session_id"] == sessions[1]["session_id"]
@@ -248,7 +248,7 @@ def test_preflight_and_free_credential_expiry_auto_recover(
 def test_long_round_survives_multiple_short_ttl_expiries(
     harness, tmp_path: Path
 ) -> None:
-    """AC 3: a round spanning 3+ token lifetimes completes across sequential expiries with continuous session."""
+    """AC 3: the session survives three or more consecutive token lifetimes."""
     harness.config["token_ttl_s"] = "1"
     repo = matrix.make_repo(tmp_path / "long-repo")
     harness.add_project(
@@ -287,10 +287,10 @@ def test_long_round_survives_multiple_short_ttl_expiries(
     assert {s["session_id"] for s in sessions} == {session}
 
 
-def test_rapid_consecutive_credential_expiries_converge_to_paused_with_guidance(
+def test_rapid_consecutive_credential_expiries_converge_to_failed_with_guidance(
     harness, tmp_path: Path
 ) -> None:
-    """AC 4: immediate repeated 1003 after refresh stops looping, pauses with guidance, frees queue, and resumes cleanly."""
+    """Repeated 1003 after refresh releases the queue and leaves recovery guidance."""
     from snow_agent.core import services
 
     repo = matrix.make_repo(tmp_path / "rapid-repo")
@@ -298,12 +298,14 @@ def test_rapid_consecutive_credential_expiries_converge_to_paused_with_guidance(
     harness.add_project(repo, implement_steps=["cred_expired"] * 10)
     task_id = harness.submit(repo)["task_id"]
 
-    paused = harness.wait_for(task_id, "paused", timeout_s=60)
-    assert paused["error"]["code"] == "credential_expired"
-    assert paused["error"]["details"]["credential_expires_at"]
-    assert paused["error"]["details"]["rapid_failures"] == 2
-    assert paused["retry"]["attempts_used"] == 0
-    assert any("ZCode Desktop login" in step and "task resume" in step for step in paused["next_steps"])
+    failed = harness.wait_for(task_id, "failed", timeout_s=60)
+    assert failed["error"]["code"] == "credential_expired"
+    assert failed["error"]["details"]["credential_expires_at"]
+    assert failed["error"]["details"]["rapid_failures"] == 2
+    assert failed["retry"]["attempts_used"] == 0
+    assert any(
+        "ZCode Desktop login" in step and "task resume" in step for step in failed["next_steps"]
+    )
 
     store = harness.store()
     impl_attempts = store.attempts_for(task_id, "implement")
@@ -320,7 +322,7 @@ def test_rapid_consecutive_credential_expiries_converge_to_paused_with_guidance(
     follow_done = harness.wait_for(follow_up, "completed", timeout_s=120)
     assert follow_done["workflow"] == "free"
 
-    # After the user fixes login and resumes, the paused task completes cleanly.
+    # After the user fixes login and resumes, the failed task completes cleanly.
     harness.set_steps(repo, implement=["report"])
     # Reset the per-task scripted step queue so the resumed round runs "report".
     step_file = store.task_dir(task_id) / "fake-step-implement"

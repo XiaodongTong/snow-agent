@@ -8,7 +8,7 @@ commit and finalize. ``free`` finishes on process exit or a done report.
 Failed executions (agent failures, missing reports, startup errors) converge
 into one bounded recovery cycle: the store schedules the next attempt with a
 database delay, the worker exits without sleeping on the locks, and once the
-budget is spent the task parks in ``paused`` for a user resume. Persisted
+budget is spent the task waits in history for a user resume. Persisted
 pause/cancel/delete requests share one stop flow: stop the agent groups,
 verify writes ended, roll back the task's own uncommitted changes, then apply
 the requested end state. Daemon restarts do not touch workers; a dead
@@ -31,6 +31,7 @@ from ..core import (
     delegation,
     model_selection,
     task_archive,
+    task_checkpoint,
     task_contract,
     task_delivery,
     task_git,
@@ -195,11 +196,35 @@ class Worker(_PendingRounds):
             if current is not None and current["state"] == "queued":
                 self._converge_failure(err.code, {"message": err.message, **err.details})
             return 0
+        # Losing a queue slot does not make a live process safe to race.
+        # Wait only while a previous writer can actually touch this checkout.
+        for previous in self.store.blocked_tasks():
+            if previous["blocked_reason"] not in (
+                "agent_processes_alive", "agent_process_alive", "stop_verify_failed",
+            ):
+                continue
+            if delegation.agent_groups_stopped(self.store, previous):
+                continue
+            repos = {r["common_dir"] for r in self.store.delivery_targets(self.task_id)}
+            if previous["project_key"] == task["project_key"] or any(
+                r["common_dir"] in repos
+                for r in self.store.delivery_targets(previous["task_id"])
+            ):
+                self.locks.release()
+                return 0
         if not self.store.claim_task(self.task_id, os.getpid(), started_at):
             self.locks.release()
             return 0
         try:
             self._check_stop()  # fresh read: a request may have landed pre-claim
+            try:
+                task_checkpoint.restore(self.store, self.store.get_task(self.task_id))
+            except (SnowError, OSError) as error:
+                raise StageBlocked("restore_conflict", {
+                    "message": "Saved changes could not be applied safely. Check the checkout"
+                    " and saved patches, then resume.",
+                    "reason": getattr(error, "code", "patch_unavailable"),
+                }) from error
             while True:
                 task = self.store.get_task(self.task_id)
                 if delegation.task_completed(self.store, self.task_id):
@@ -266,9 +291,26 @@ class Worker(_PendingRounds):
             self._teardown()
 
     def _converge_failure(self, reason: str, detail: dict[str, Any] | None) -> None:
-        """One failed execution: bounded retry with backoff, or paused."""
+        """One failed execution: bounded retry with backoff, or failed."""
         if delegation.task_completed(self.store, self.task_id):
             return
+        task = self.store.get_task(self.task_id)
+        # The task must still own its locks when we remove any unfinished work.
+        last_try = int(task["attempt_count"]) + 1 >= delegation.MAX_TASK_ATTEMPTS
+        if (
+            task["state"] == "running" and task["worker_pid"] == os.getpid()
+            and not delegation.is_free_workflow(task["workflow"])
+            and (last_try or reason in delegation.NON_RETRYABLE_REASONS
+                 or reason in delegation.VERIFY_BLOCK_REASONS)
+            and reason not in ("agent_processes_alive", "agent_process_alive", "restore_conflict")
+            and delegation.agent_groups_stopped(self.store, task)
+        ):
+            try:
+                task_checkpoint.save(self.store, task)
+            except Exception as error:  # A checkpoint failure must not wedge the queue.
+                detail = {
+                    **(detail or {}), "checkpoint_error": getattr(error, "code", "save_failed"),
+                }
         if reason in delegation.VERIFY_BLOCK_REASONS:
             # Not a failed execution: something still needs re-verification
             # (e.g. a process group that refused to stop). Keep it blocked.

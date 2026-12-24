@@ -8,16 +8,22 @@ import json
 from pathlib import Path
 from typing import Any
 
-from . import agent_adapters, task_archive, task_contract, task_delivery, task_locks
+from . import (
+    agent_adapters,
+    task_archive,
+    task_checkpoint,
+    task_contract,
+    task_delivery,
+    task_locks,
+)
 from .delegation_targets import GROK_BUILD_NAMES
 from .errors import SnowError
 from .model_selection import read_selection
 from .task_policy import MAX_TASK_ATTEMPTS, is_free_workflow, normalize_project, normalize_workflow
 from .task_socket import PATH_REMEDY
-from .task_store import TERMINAL_STATES, TaskStore, device_id
+from .task_store import FAILURE_STATES, TERMINAL_STATES, TaskStore, device_id
 
-# The two task list views: the live execution queue and the terminal history.
-LIST_VIEW_TYPES = ("queue", "history")
+LIST_VIEW_TYPES = ("queue", "history", "failed")
 
 # String fields task show already copies out of zcode-model.json.
 _ZCODE_SELECTION_KEYS = (
@@ -204,7 +210,7 @@ def _next_steps(
         )
     elif task["state"] == "queued":
         steps.append("The task is waiting for a worker; poll it again later.")
-    elif task["state"] == "paused":
+    elif task["state"] in ("paused", "failed"):
         reason = task.get("blocked_reason")
         if reason == "ipc_socket_path_too_long":
             steps.append(PATH_REMEDY)
@@ -231,6 +237,16 @@ def _next_steps(
                     " and confirm directory trust."
                     f" Then run 'snow-agent task resume {task['task_id']}'."
                 )
+        elif reason == "worktree_not_clean":
+            steps.append(
+                "Commit or stash the pending changes in every affected repository,"
+                f" then run 'snow-agent task resume {task['task_id']}'."
+            )
+        elif reason == "restore_conflict":
+            steps.append(
+                "Check the saved patches against the current branch. Resolve conflicting"
+                f" changes before retrying 'snow-agent task resume {task['task_id']}'."
+            )
         elif reason == "credential_expired":
             steps.append(
                 "The agent credential expired repeatedly immediately after"
@@ -249,7 +265,7 @@ def _next_steps(
             )
         else:
             steps.append(
-                "The task is paused and holds no queue slot. Run"
+                f"The task is {task['state']} and holds no queue slot. Run"
                 f" 'snow-agent task resume {task['task_id']}' to continue from"
                 " the verified stage."
             )
@@ -343,14 +359,14 @@ def task_view(
     if occupied:
         view["workspace_occupied"] = occupied
     if not include_summary:
+        if task["state"] in FAILURE_STATES:
+            view["error_code"] = task.get("blocked_reason")
         return view
     blocked_by = blocking_task(effective_store, task)
     view.update(
         {
             "queue_position": queue_position(effective_store, task),
-            "blocked_by": (
-                blocked_by if task["state"] in ("queued", "blocked", "unknown") else None
-            ),
+            "blocked_by": blocked_by if task["state"] == "queued" else None,
             "workspace_occupied": occupied,
             "retry": _retry_view(task),
             "session": _session_view(effective_store, task),
@@ -363,6 +379,14 @@ def task_view(
             "next_steps": _next_steps(task, blocked_by, occupied),
         }
     )
+    if task["state"] in FAILURE_STATES:
+        saved = task_checkpoint.pending(effective_store, task["task_id"])
+        if saved:
+            directory = effective_store.products_dir(task["task_id"])
+            view["saved_changes"] = [str(directory / entry["file"]) for entry in saved["patches"]]
+            view["next_steps"].append(f"Saved patches in {directory} are reapplied on resume.")
+        if (view.get("error") or {}).get("details", {}).get("checkpoint_error"):
+            view["next_steps"].append("Check the workspace. Snow could not safely isolate changes.")
     cred_recovery = _credential_recovery_view(effective_store, task["task_id"])
     if cred_recovery is not None:
         view["credential_recovery"] = cred_recovery
@@ -497,8 +521,8 @@ def _validate_view(view: str) -> str:
     if view not in LIST_VIEW_TYPES:
         raise SnowError(
             "invalid_option_value",
-            f"The --type value must be 'queue' or 'history', got {view!r}.",
-            next_steps=("Run 'snow-agent task list --help' to see the two views.",),
+            f"The --type value must be 'queue', 'failed' or 'history', got {view!r}.",
+            next_steps=("Run 'snow-agent task list --help' to see the views.",),
         )
     return view
 
@@ -511,10 +535,10 @@ def list_tasks(
     view: str = "queue",
     store: TaskStore | None = None,
 ) -> dict[str, Any]:
-    """One page of one list view: the live queue or the terminal history.
+    """One page of one list view: the live queue, failures or full history.
 
-    queue (default) holds the non-terminal tasks in execution order and pages
-    by position (its order is live); history holds completed/cancelled tasks
+    queue (default) holds active and explicitly paused tasks in execution order and pages
+    by position (its order is live); history includes failures and terminal tasks
     in creation order (seq, newest first), merged across the hot store and
     the archive with keyset pagination.
     """
@@ -583,9 +607,9 @@ def list_tasks(
             limit=page_size,
             top_seq=top_seq,
             last_seq=last_seq,
-            states=TERMINAL_STATES,
+            states=FAILURE_STATES if view == "failed" else TERMINAL_STATES + FAILURE_STATES,
         )
-        archived_entries = task_archive.page_archived(
+        archived_entries = [] if view == "failed" else task_archive.page_archived(
             effective_store,
             project_key=project_key,
             limit=page_size,
@@ -640,7 +664,7 @@ def list_tasks(
             next_cursor = _encode_cursor(
                 {
                     "v": 1,
-                    "type": "history",
+                    "type": view,
                     "top": top_seq,
                     "last": tasks[-1]["seq"],
                     "cwd": filter_label,

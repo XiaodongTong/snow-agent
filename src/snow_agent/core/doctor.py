@@ -739,7 +739,7 @@ def _check_task_store(root: Path, schema_version: int) -> dict[str, Any]:
                 row["state"]: row["n"]
                 for row in conn.execute(
                     "SELECT state, COUNT(*) AS n FROM tasks WHERE state IN"
-                    " ('blocked','unknown') GROUP BY state"
+                    " ('failed','blocked','unknown') GROUP BY state"
                 )
             }
         finally:
@@ -759,15 +759,15 @@ def _check_task_store(root: Path, schema_version: int) -> dict[str, Any]:
             "daemon.task_store",
             "Task store",
             "warn",
-            f"Schema {version}; {stuck} task(s) blocked/unknown awaiting attention.",
+            f"Schema {version}; {stuck} task(s) failed/blocked/unknown awaiting attention.",
             details={"db_path": str(db_path), "schema_version": version, "states": counts},
-            next_steps=("Review them with 'snow-agent task list --json'.",),
+            next_steps=("Review them with 'snow-agent task list --type failed --json'.",),
         )
     return _check(
         "daemon.task_store",
         "Task store",
         "pass",
-        f"Schema {version}, no blocked/unknown tasks.",
+        f"Schema {version}, no failed/blocked/unknown tasks.",
         details={"db_path": str(db_path), "schema_version": version},
     )
 

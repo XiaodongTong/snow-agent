@@ -154,7 +154,7 @@ def test_worker_crash_then_agent_exit_runs_missing_report_round(
     assert final["session"]["id"] == fake_session
 
 
-def test_externally_killed_agent_retries_then_pauses(harness: loop.Harness, tmp_path) -> None:
+def test_externally_killed_agent_retries_then_fails(harness: loop.Harness, tmp_path) -> None:
     """A worker-owned round that is killed from outside is a failed execution."""
     repo = make_repo(tmp_path / "repo")
     harness.add_project(repo, implement_steps=["hang", "hang", "hang"])
@@ -166,7 +166,7 @@ def test_externally_killed_agent_retries_then_pauses(harness: loop.Harness, tmp_
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
         task = store.get_task(task_id)
-        if task["state"] == "paused":
+        if task["state"] == "failed":
             break
         attempt = store.active_attempt(task_id, "implement")
         if (
@@ -180,7 +180,7 @@ def test_externally_killed_agent_retries_then_pauses(harness: loop.Harness, tmp_
             except (ProcessLookupError, PermissionError):
                 pass  # the group ended (or was recycled) between check and kill
         time.sleep(0.3)
-    final = harness.wait_for(task_id, "paused", timeout_s=10)
+    final = harness.wait_for(task_id, "failed", timeout_s=10)
     assert final["error"]["code"] == "agent_failed"
     assert final["error"]["details"]["stage"] == "implement"
     assert final["error"]["details"]["exit_code"] == -9
@@ -295,10 +295,10 @@ def test_verify_task_decision_table(snow_config) -> None:
         assert verdict["stage"] == "implement"
         assert "missing" in verdict["reason"]
 
-        # the shared retry budget is spent: recovery parks the task in paused
+        # the shared retry budget is spent: recovery parks the task in the failed state
         store.update_task(missing_id, attempt_count=3)
         verdict = delegation.verify_task(store.get_task(missing_id), store=store)
-        assert verdict["action"] == "pause"
+        assert verdict["action"] == "failed"
         assert verdict["reason"] == "retry_budget_exhausted"
         store.update_task(missing_id, attempt_count=0)
 
@@ -489,7 +489,7 @@ def test_multi_repo_partial_commit_failure_resumes_remaining_repo(
     hook.chmod(0o755)
 
     task_id = harness.submit(tmp_path / "wk")["task_id"]
-    final = harness.wait_for(task_id, "paused", timeout_s=120)
+    final = harness.wait_for(task_id, "failed", timeout_s=120)
     assert final["error"]["code"] == "agent_failed"
     # repo A kept its successful commit; repo B has none
     head_a = git("rev-parse", "HEAD", cwd=repo_a)
@@ -751,13 +751,13 @@ def test_dirty_nested_worktree_committed_by_agent_in_preflight(
     assert git("status", "--porcelain", cwd=nested) == ""
 
 
-def test_preflight_pending_commit_mismatch_pauses_when_agent_tampers(
+def test_preflight_pending_commit_mismatch_fails_when_agent_tampers(
     harness: loop.Harness, tmp_path
 ) -> None:
     """Preflight pauses with pending_commit_mismatch if the agent alters the dirty tree.
 
     A tampered pending-commit round cannot be solved by re-running it, so the
-    deterministic error parks the task in paused immediately (no retry budget).
+    deterministic error parks the task in the failed state immediately (no retry budget).
     """
     parent, _nested, _config = _dirty_nested_checkout(tmp_path)
     harness.add_project(
@@ -771,17 +771,17 @@ def test_preflight_pending_commit_mismatch_pauses_when_agent_tampers(
         ],
     )
     task_id = harness.submit(parent)["task_id"]
-    paused = harness.wait_for(task_id, "paused", timeout_s=60)
-    assert paused["error"]["code"] == "pending_commit_mismatch"
-    assert paused["retry"]["attempts_used"] == 0  # deterministic: no retries spent
+    failed = harness.wait_for(task_id, "failed", timeout_s=60)
+    assert failed["error"]["code"] == "pending_commit_mismatch"
+    assert failed["retry"]["attempts_used"] == 0  # deterministic: no retries spent
 
 
-def test_dirty_nested_worktree_pauses_after_budget_and_resumes(
+def test_dirty_nested_worktree_fails_after_budget_and_resumes(
     harness: loop.Harness, tmp_path
 ) -> None:
-    """Uncommitted preflight changes burn the retry budget, then park in paused.
+    """Uncommitted preflight changes burn the retry budget, then park in the failed state.
 
-    Once paused, cleaning the worktree does not auto-restart the task; only a
+    Once failed, cleaning the worktree does not auto-restart the task; only a
     user resume continues it.
     """
     parent, nested, config = _dirty_nested_checkout(tmp_path)
@@ -796,18 +796,18 @@ def test_dirty_nested_worktree_pauses_after_budget_and_resumes(
         ],
     )
     task_id = harness.submit(parent)["task_id"]
-    paused = harness.wait_for(task_id, "paused", timeout_s=120)
-    assert paused["state"] == "paused"
-    assert paused["error"]["code"] == "worktree_not_clean"
-    assert paused["retry"]["attempts_used"] == 3
+    failed = harness.wait_for(task_id, "failed", timeout_s=120)
+    assert failed["state"] == "failed"
+    assert failed["error"]["code"] == "worktree_not_clean"
+    assert failed["retry"]["attempts_used"] == 3
     assert config.read_text(encoding="utf-8") == "VALUE = 2\n"
     assert git("status", "--porcelain", cwd=nested) != ""
 
-    # the user cleans the worktree: the paused task stays paused (no auto restart)
+    # the user cleans the worktree: the failed task stays failed (no auto restart)
     git("checkout", "--", "src/config.py", cwd=nested)
     time.sleep(3)
     still = harness.show(task_id)
-    assert still["state"] == "paused"
+    assert still["state"] == "failed"
 
     services.resume_delegation(task_id)
     final = harness.wait_for(task_id, "completed", timeout_s=120)
@@ -824,7 +824,7 @@ def test_dirty_nested_worktree_pauses_after_budget_and_resumes(
 def test_dirty_nested_worktree_resume_continues_when_daemon_is_stopped(
     harness: loop.Harness, tmp_path
 ) -> None:
-    """Resume of a paused task is a real continuation, daemon or not."""
+    """Resume of a failed task is a real continuation, daemon or not."""
     parent, nested, config = _dirty_nested_checkout(tmp_path)
     harness.add_project(
         parent,
@@ -837,8 +837,8 @@ def test_dirty_nested_worktree_resume_continues_when_daemon_is_stopped(
         ],
     )
     task_id = harness.submit(parent)["task_id"]
-    paused = harness.wait_for(task_id, "paused", timeout_s=120)
-    assert paused["error"]["code"] == "worktree_not_clean"
+    failed = harness.wait_for(task_id, "failed", timeout_s=120)
+    assert failed["error"]["code"] == "worktree_not_clean"
     harness.stop_daemon()
 
     with pytest.raises(SnowError) as err:
@@ -1010,7 +1010,7 @@ def test_worker_crash_after_accepted_report_observes_existing_round(harness, tmp
     assert len(store.attempts_for(task_id, "implement")) == 1
 
 
-def test_deterministic_preflight_failure_pauses_and_cancels_without_discovery(
+def test_deterministic_preflight_failure_fails_and_cancels_without_discovery(
     harness: loop.Harness, tmp_path
 ) -> None:
     """A project that is not a git work tree parks the task, then cancels.
@@ -1022,10 +1022,10 @@ def test_deterministic_preflight_failure_pauses_and_cancels_without_discovery(
     project.mkdir()
     submitted = harness.submit(project)  # daemon is running; the store accepts it
     task_id = submitted["task_id"]
-    final = harness.wait_for(task_id, "paused")
+    final = harness.wait_for(task_id, "failed")
     assert final["error"]["code"] == "project_not_git"
     paused = services.pause_delegation(task_id)
-    assert paused["state"] == "paused"  # idempotent
+    assert paused["state"] == "paused"
     result = services.cancel_delegation(task_id)
     assert result["cancelled_now"] is True
     assert harness.show(task_id)["state"] == "cancelled"

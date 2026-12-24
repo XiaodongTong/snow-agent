@@ -18,7 +18,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from . import task_contract, task_git, task_socket
+from . import task_checkpoint, task_contract, task_git, task_socket
 from .errors import SnowError
 from .task_policy import is_free_workflow
 from .task_store import TERMINAL_STATES, TaskStore, sha256_hex
@@ -681,6 +681,11 @@ def _accept_implemented_summary(
     fresh = store.get_task(task_id)
     if fresh["state"] in TERMINAL_STATES:
         return _terminal_result(store, fresh, "implemented")
+    if task_checkpoint.pending(store, task_id):
+        raise SnowError(
+            "invalid_stage", "The saved work must be restored before implementation reporting.",
+            next_steps=(f"snow-agent task resume {task_id}",),
+        )
     if not store.repos_for(task_id):
         raise SnowError(
             "invalid_stage",
@@ -793,18 +798,11 @@ def _maybe_continue_commit(store: TaskStore, task: dict[str, Any]) -> None:
     after the agent exits. A live agent process is not raced.
     """
     fresh = store.get_task(task["task_id"])
-    if fresh["state"] not in ("blocked", "paused", "unknown"):
+    if fresh["state"] not in ("blocked", "paused", "unknown", "failed"):
         return
     if _agent_still_alive(store, fresh):
         return
     store.requeue_task(fresh["task_id"], stage="commit", tail=True)
-    store.update_task(
-        fresh["task_id"],
-        blocked_reason=None,
-        blocked_detail=None,
-        attempt_count=0,
-        resume_granted=1,
-    )
 
 
 def _submit_local_evidence(

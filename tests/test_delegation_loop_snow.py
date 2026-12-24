@@ -87,7 +87,7 @@ def _submit(deployment, repo, **options):
     result = services.submit_delegation(
         cwd=str(repo), agent="snow", task="finish this\n第二行", title="Snow test", **options
     )
-    final = deployment.wait_for(result["task_id"], ("completed", "paused", "blocked"))
+    final = deployment.wait_for(result["task_id"], ("completed", "failed", "blocked"))
     assert final["state"] == "completed", final
     return final["session"]
 

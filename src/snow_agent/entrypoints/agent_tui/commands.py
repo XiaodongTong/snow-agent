@@ -91,7 +91,7 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
         "name": "/task-history",
         "action": "_command_task_history",
         "usage": "/task-history [all]",
-        "description": "browse finished tasks (all: every workspace)",
+        "description": "browse failed and finished tasks (all: every workspace)",
     },
     {
         "name": "/project",
@@ -172,8 +172,14 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
         }
         for name in SIDE_COMMANDS
     ),
-    {"name": "/buddy", "action": "_command_buddy", "usage": "/buddy [name]", "completion": "/buddy ", "description": "toggle a project companion"},
-    {"name": "/ask", "action": "_command_ask", "usage": "/ask [name] <question>", "completion": "/ask ", "description": "ask an active companion agent"},
+    {
+        "name": "/buddy", "action": "_command_buddy", "usage": "/buddy [name]",
+        "completion": "/buddy ", "description": "toggle a project companion",
+    },
+    {
+        "name": "/ask", "action": "_command_ask", "usage": "/ask [name] <question>",
+        "completion": "/ask ", "description": "ask an active companion agent",
+    },
     {
         "name": "/exit",
         "action": "_command_exit",
