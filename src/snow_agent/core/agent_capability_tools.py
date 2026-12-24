@@ -61,6 +61,12 @@ from .agent_subagent_roles import SubagentRoles, load_subagent_roles
 from .agent_tool_schemas import HISTORY_SCHEMAS
 from .agent_tools import FileChange, HistoryLines, WorkspaceTools
 from .agent_web_tools import WebTools
+from .agent_worktree import (
+    WorktreeContext,
+    check_worktree_write_boundary,
+    format_worktree_primer,
+    worktree_unset_env,
+)
 from .config import resolve_config_dir
 from .errors import SnowError
 
@@ -106,6 +112,7 @@ class AgentTools:
         mode: str = AUTO,
         interactive: bool = True,
         history_lines: HistoryLines | None = None,
+        worktree: WorktreeContext | None = None,
     ) -> None:
         self._config_dir = resolve_config_dir(config_dir)
         self.model_config_path = model_config_path
@@ -117,12 +124,48 @@ class AgentTools:
             InteractionChannel() if interactive else None
         )
         self._excluded_skills = _merge_exclusions(excluded_skills)
+        self._history_lines = history_lines
+        self._turn_token: object | None = None
+        self._worktree: WorktreeContext | None = worktree
         self._workspace = WorkspaceTools(
             root, read_guard=self._check_read_allowed, history_lines=history_lines,
         )
         self.project = ProjectInstructions(self._workspace.root)
-        self._workspace.set_instruction_hooks(self.project.authorize, self.project.scope_note)
+        self._workspace.set_instruction_hooks(self._authorize_write, self.project.scope_note)
+        self._apply_worktree_env()
         self._web = WebTools(self._config_dir)
+
+    def _authorize_write(self, target: Path) -> tuple[str, str] | None:
+        blocked = check_worktree_write_boundary(target, self._worktree)
+        if blocked is not None:
+            return blocked
+        return self.project.authorize(target)
+
+    def _apply_worktree_env(self) -> None:
+        if self._worktree is not None:
+            self._workspace.set_env(self._worktree.env_vars())
+        else:
+            self._workspace.set_env(worktree_unset_env())
+
+    def rebind_workspace(
+        self, target_cwd: Path, *, worktree: WorktreeContext | None = None
+    ) -> Path:
+        """Rebind workspace tools in-place while preserving this toolset, interaction channel
+        and background manager subscriptions."""
+        new_workspace = WorkspaceTools(
+            target_cwd,
+            background=self._workspace.background,
+            read_guard=self._check_read_allowed,
+            history_lines=self._history_lines,
+        )
+        new_project = ProjectInstructions(new_workspace.root)
+        new_workspace.set_turn_token(self._turn_token)
+        self._worktree = worktree
+        self._workspace = new_workspace
+        self.project = new_project
+        self._workspace.set_instruction_hooks(self._authorize_write, self.project.scope_note)
+        self._apply_worktree_env()
+        return self.root
 
     def reset_project(self) -> None:
         """Drop instruction chains so a new session on this toolset starts clean."""
@@ -132,6 +175,11 @@ class AgentTools:
     def root(self) -> Path:
         """Resolved absolute path of the workspace directory."""
         return self._workspace.root
+
+    @property
+    def worktree(self) -> WorktreeContext | None:
+        """Active git worktree isolation context, or ``None``."""
+        return self._worktree
 
     @property
     def mode(self) -> str:
@@ -201,14 +249,20 @@ class AgentTools:
         allowed: frozenset[str] | None,
         *,
         excluded_skills: Collection[SkillExclusion] = (),
+        root: Path | None = None,
+        worktree: WorktreeContext | None = None,
     ) -> AgentTools:
         worker_names = self._worker_tool_names()
         effective = worker_names if allowed is None else (frozenset(allowed) & worker_names)
         if self._mode == PLAN:
             # A subagent of a Plan session stays read-only, whatever its role grants.
             effective &= READ_ONLY_TOOLS
+        effective_root = self.root if root is None else root
+        effective_worktree = (
+            self._worktree if (root is None and worktree is None) else worktree
+        )
         return AgentTools(
-            self.root,
+            effective_root,
             config_dir=self._config_dir,
             model_config_path=self.model_config_path,
             allowed=effective,
@@ -216,6 +270,7 @@ class AgentTools:
                 self._excluded_skills, SUBAGENT_EXCLUDED_SKILLS, excluded_skills
             ),
             interactive=False,
+            worktree=effective_worktree,
         )
 
     def _check_read_allowed(self, target: Path) -> tuple[str, str] | None:
@@ -298,6 +353,7 @@ class AgentTools:
 
     def set_turn_token(self, token: object | None) -> None:
         """Tag foreground Bash calls with the running turn token."""
+        self._turn_token = token
         self._workspace.set_turn_token(token)
 
     def close(self) -> None:
@@ -322,8 +378,13 @@ class AgentTools:
         return skill_invocation(self.list_skills(), text)
 
     def primer(self) -> str:
-        """The session-start context block: workspace and skill summaries."""
-        return session_primer(self.list_skills(), self.root)
+        """The session-start context block: workspace, optional worktree and skill summaries."""
+        base = session_primer(self.list_skills(), self.root)
+        if self._worktree is None or not self._worktree.managed:
+            return base
+        section = format_worktree_primer(self._worktree)
+        first, sep, rest = base.partition("\n")
+        return f"{first}\n\n{section}{sep}{rest}" if sep else f"{first}\n\n{section}"
 
 
 __all__ = ["AgentTools"]

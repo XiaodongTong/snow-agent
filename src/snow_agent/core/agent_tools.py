@@ -477,6 +477,9 @@ class WorkspaceTools:
         """Tag foreground Bash calls with the running turn token."""
         self._bash.set_turn_token(token)
 
+    def set_env(self, env: dict[str, str | None] | None) -> None:
+        self._bash.set_env(env)
+
     def close(self) -> None:
         """Terminate every running background command owned by this toolset."""
         self._background.terminate_all()

@@ -421,11 +421,32 @@ class BashTool:
         self._background = background
         self._hard_timeout = hard_timeout
         self._turn_token: object | None = None
+        self._env: dict[str, str | None] | None = None
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._starting = False
         self._interrupt_pending = False
         self._interrupted = False
+
+    def set_env(self, env: dict[str, str | None] | None) -> None:
+        """Set environment overrides (``None`` values unset inherited keys)."""
+        with self._lock:
+            self._env = dict(env) if env else None
+
+    def _subprocess_env(self) -> dict[str, str] | None:
+        with self._lock:
+            overrides = self._env
+        if not overrides:
+            return None
+        if all(value is None and key not in os.environ for key, value in overrides.items()):
+            return None
+        env = os.environ.copy()
+        for key, value in overrides.items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
+        return env
 
     def set_turn_token(self, token: object | None) -> None:
         """Bind the active agent turn token so backgrounded commands track ownership."""
@@ -594,6 +615,7 @@ class BashTool:
             proc = subprocess.Popen(
                 argv,
                 cwd=str(self._root if cwd is None else cwd),
+                env=self._subprocess_env(),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
