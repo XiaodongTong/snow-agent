@@ -1350,3 +1350,27 @@ def test_failed_commit_keeps_unrelated_staged_files(snow_config, tmp_path):
     with pytest.raises(SnowError, match="invalid_stage"):
         task_ipc.submit_local_report(task_id, "implemented", summary="late report")
     assert store.get_task(task_id)["state"] == "failed"
+
+
+def test_free_exit_cannot_pass_pending_instruction(snow_config, tmp_path):
+    from snow_agent.core import services, task_addenda
+    from snow_agent.runtime.worker import Worker
+
+    store = TaskStore()
+    task_id = delegation.submit_task(
+        cwd=str(tmp_path), agent="snow", workflow="free", input_text="plan",
+        idempotency_key="late-append", store=store,
+    )["task_id"]
+    store.update_task(task_id, state="running", stage="implement", attempt_count=1)
+    worker = Worker(store, task_id)
+    attempt = store.create_attempt(task_id, "implement", "start")
+    store.finish_attempt(attempt["attempt_id"], "done")
+    services.append_delegation(task_id, message="late instruction")
+    assert not worker._advance_stage(store.get_task(task_id), "finalize")
+    assert store.get_task(task_id)["stage"] == "implement"
+    assert store.get_task(task_id)["attempt_count"] == 1
+    next_attempt = store.create_attempt(task_id, "implement", "addendum")
+    task_addenda.record_applied(store, next_attempt, 1, "prompt")
+    store.finish_attempt(next_attempt["attempt_id"], "done")
+    assert worker._advance_stage(store.get_task(task_id), "finalize")
+    assert store.get_task(task_id)["stage"] == "finalize"

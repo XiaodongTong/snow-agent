@@ -59,6 +59,13 @@ def test_rpc_targets_submit_show_route_over_http(
     task_id = result["task_id"]
     assert result["workflow"] == "coding"
     assert result["state"] == "queued"
+    if target == "snow":
+        assert run_cli(["task", "append", task_id, "--message", "私密", "--host", "main",
+                        "--json"]) == 0
+        response = json.loads(capsys.readouterr().out)
+        assert response["seq"] == 1 and response["delivery"] == "next_round"
+        assert "私密" not in str(response)
+        assert rpc_call("show", {"task_id": task_id})["addenda"]["pending"] == 1
     task = rpc_call("show", {"task_id": task_id})
     assert task["agent"] == target
     assert task["source_path"] == "./plans/B.md"

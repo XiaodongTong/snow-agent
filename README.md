@@ -23,7 +23,7 @@
   - **AI Native**：任何外部 Agent 无需预装专属 Prompt 或 Skill，仅凭 `--help` 分层帮助即可自主感知能力与排错。
 
 - **辅助能力：局域网配对、常用命令与本地自动化**
-  - **跨设备委派（HTTP 配对）**：被调用方 `daemon start --port <port>` 在局域网监听并输出 `http://<ip>:<port>` 地址；调用方 `host pair` 发起配对，到被调用方本机浏览器确认后获得与其 IP 绑定的长期凭据。凭据与来源 IP 缺一不可，未配对设备得不到任何服务；两个方向各自独立配对。配对后经 `--host` 使用委派与任务能力（`delegate submit/targets`、`task list/show/cancel/pause/delete/resume`），不开放任意命令的远程执行；
+  - **跨设备委派（HTTP 配对）**：被调用方 `daemon start --port <port>` 在局域网监听并输出 `http://<ip>:<port>` 地址；调用方 `host pair` 发起配对，到被调用方本机浏览器确认后获得与其 IP 绑定的长期凭据。凭据与来源 IP 缺一不可，未配对设备得不到任何服务；两个方向各自独立配对。配对后经 `--host` 使用委派与任务能力（`delegate submit/targets`、`task list/show/append/cancel/pause/delete/resume`），不开放任意命令的远程执行；
   - **常用命令托管**：通过 `command` 将本机常用 CLI 注册为命名命令并自动检查可执行性，日常使用 `command run` 快速调用；
   - **运维体检与配置查看**：`doctor` 一条命令输出八域结构化诊断树（环境、模型与搜索配置、daemon 与存储、配对设备、委派目标、job 存储、浏览器自动化），默认全离线，每项告警都带可执行的恢复建议；`config show/path` 只读、脱敏查看激活配置，坏一个文件不影响其余分区；
   - **浏览器自动化（`browser`）**：`snow browser`（`setup`/`status`/`connect`/`run`/`clean`）托管 `@playwright/cli`（缺少 Node ≥ 20 时按需拉取校验过的便携 Node LTS）并将快照与截图隔离在配置目录下，不污染代码仓库；优先复用本机 Chrome/Edge，支持经 `connect` 附着真实 Chrome 复用登录态并在附着时阻止关闭用户浏览器；内置 `browser` Skill 与 `browser` 子 Agent 角色，配合 `Read` 读取 PNG 截图完成网页调试与验证；
@@ -92,7 +92,7 @@ snow-agent delegate submit --cwd /path/to/repo --agent snow \
   --title '高度提炼的需求标题' --file ./plans/feat.md
 snow-agent task show <task_id>                     # 查询执行阶段、验证结果与提交状态
 ```
-提交后即可关闭终端，后台守护进程接管排队与执行；默认 `coding` 在启动前若发现工作区已有未提交改动（如新写的方案文档）会先让 Agent 提交，并在任务完成且验证通过后自动受控提交 Git。只想把提示词交给 Agent、不要求干净工作区也不创建提交时，加 `--workflow free`（所有委派目标相同；做完后本机 `snow-agent task report <task-id> --stage done --summary "..."` 即可结项，不必带任务环境变量）。使用 `snow-agent task list/cancel/pause/delete/resume` 可随时查看和管理任务：重试耗尽或无法继续的任务退出队列，通过 `task list --type failed` 查看、`task resume TASK_ID` 恢复。人工暂停的任务仍在默认列表中，更早的终态历史自动归档并经 `task list --type history` 查看。
+提交后即可关闭终端，后台守护进程接管排队与执行；默认 `coding` 在启动前若发现工作区已有未提交改动（如新写的方案文档）会先让 Agent 提交，并在任务完成且验证通过后自动受控提交 Git。只想把提示词交给 Agent、不要求干净工作区也不创建提交时，加 `--workflow free`（所有委派目标相同；做完后本机 `snow-agent task report <task-id> --stage done --summary "..."` 即可结项，不必带任务环境变量）。对 `snow` 或 `zcode` 任务，可用 `snow-agent task append TASK_ID --message "只对当前改动做测试"` 补充要求，保留已完成的改动。使用 `snow-agent task list/show/append/cancel/pause/delete/resume` 可随时查看和管理任务：重试耗尽或无法继续的任务退出队列，通过 `task list --type failed` 查看、`task resume TASK_ID` 恢复。人工暂停的任务仍在默认列表中，更早的终态历史自动归档并经 `task list --type history` 查看。
 
 执行设备的 [`task_config.yaml`](docs/cli-usage.md#委派模型优先级) 可按 Agent 配置多个模型和供应商，按列表顺序尝试。空列表沿用各 Agent 的原生默认值。指定任意选模参数时跳过列表，例如
 ```bash

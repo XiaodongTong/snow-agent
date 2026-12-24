@@ -138,7 +138,7 @@ DELEGATE_SUBMIT = _leaf(
         "stdout: task id, title, host, project, state, queue position;"
         " --json: the full task view (task_id, seq, host, project, agent, workflow,"
         " state, stage, started_at, terminal_at, title, source_path, queue_position,"
-        " blocked_by, session, plan_adjustments, validation, preflight_commits,"
+        " blocked_by, session, addenda, plan_adjustments, validation, preflight_commits,"
         " commits, delivery (branch, source checkout, landed head, pending"
         " reason), error, next_steps; model_selection_request when a"
         " selection was submitted or configured;"
@@ -516,6 +516,36 @@ TASK_CANCEL = _leaf(
     next_steps=("snow-agent task show TASK_ID",),
 )
 
+TASK_APPEND = _leaf(
+    path=("task", "append"),
+    summary="Add an instruction to a snow or zcode task.",
+    usage="snow-agent task append TASK_ID --message TEXT [--host HOST]",
+    details=(
+        "Supplement or correct the original task before implementation is accepted. "
+        "Snow steers the current implementation round. ZCode stops it and continues "
+        "in its native session when available. Queued or preflight tasks pick up "
+        "instructions at implementation. Paused tasks need resume. Check addenda "
+        "in task show for delivery progress."
+    ),
+    arguments=(ArgDecl(name="TASK_ID", help="Task id."),),
+    options=(
+        _value("--message", "TEXT", "Non-empty UTF-8 text without NUL, up to 16 KiB.",
+               required=True),
+        _value("--host", "HOST", "Execution device: 'local' or a paired device.", default="local"),
+    ),
+    examples=('snow-agent task append t-0000000000000000 --message "Test the new path."',),
+    output="--json: {schema_version, ok, task_id, seq, state, stage, delivery}.",
+    errors=(
+        ("task_not_found", "No task with this id exists."),
+        ("append_agent_unsupported", "Only snow and zcode support additional instructions."),
+        ("invalid_task_state", "The task is already closed."),
+        ("append_stage_not_allowed", "Implementation is already accepted or finished."),
+        ("invalid_task_input", "Check the instruction text and size."),
+    ),
+    side_effects="Saves an instruction without rolling back changes or spending a retry.",
+    next_steps=("snow-agent task show TASK_ID",),
+)
+
 TASK_PAUSE = _leaf(
     path=("task", "pause"),
     summary="Pause a task: stop it, roll back its changes, free the queue.",
@@ -694,6 +724,7 @@ TASK_REPORT = _leaf(
         ("task_ipc_unreachable", "The in-round socket is set but not accepting."),
         ("stale_attempt", "The token or round no longer matches."),
         ("invalid_stage", "The stage does not apply to this task."),
+        ("addendum_pending", "Apply pending instructions and report again."),
         ("report_conflict", "A different report for this round already exists."),
         ("invalid_evidence", "Fix the named missing or invalid field and retry."),
         ("change_list_mismatch", "no_change disagrees with actual Git changes."),
@@ -729,7 +760,7 @@ DELEGATE = CommandDecl(
 
 TASK = CommandDecl(
     path=("task",),
-    summary="Inspect and control delegated tasks.",
+    summary="Inspect, append instructions to, and control delegated tasks.",
     usage="snow-agent task SUBCOMMAND [OPTIONS]",
     details=(
         "Tasks are persistent: list/show work after the caller disconnects."
@@ -745,6 +776,7 @@ TASK = CommandDecl(
         TASK_LIST,
         TASK_SHOW,
         TASK_CANCEL,
+        TASK_APPEND,
         TASK_PAUSE,
         TASK_DELETE,
         TASK_RESUME,

@@ -23,6 +23,7 @@ from . import (
 )
 from .errors import SnowError
 from .model_selection import ModelSelection, validate_for_agent, write_selection
+from .task_addenda import implementation_invalidated as implementation_invalidated
 from .task_config import task_defaults
 from .task_policy import CREDENTIAL_FAST_FAIL_WINDOW_S as CREDENTIAL_FAST_FAIL_WINDOW_S
 from .task_policy import CREDENTIAL_RAPID_DELAY_S as CREDENTIAL_RAPID_DELAY_S
@@ -508,23 +509,6 @@ def _missing_report_budget_left(store: TaskStore, task_id: str, stage: str) -> b
 def _attempt_budget_left(task: dict[str, Any]) -> bool:
     """Whether the current recovery cycle may still execute once more."""
     return int(task.get("attempt_count") or 0) < MAX_TASK_ATTEMPTS
-
-
-def implementation_invalidated(store: TaskStore, task_id: str) -> bool:
-    """Require fresh acceptance after rollback or replay onto a newer HEAD."""
-    recheck = store.latest_step(task_id, "recheck_implementation")
-    if recheck:
-        accepted = store.latest_step(task_id, "implementation_accepted")
-        if not accepted or accepted["id"] < recheck["id"]:
-            return True
-    report = store.latest_report(task_id, "implemented")
-    if report is None:
-        return False
-    marker = store.latest_step(task_id, kind="pause_rollback_invalidated")
-    return (
-        marker is not None
-        and marker["detail"].get("evidence_sha256") == report["evidence_sha256"]
-    )
 
 
 def _implementation_ready(store: TaskStore, task_id: str) -> bool:

@@ -1050,6 +1050,12 @@ def do_commit_pending(prompt, tamper=False):
 
 def run_step(stage, step, cfg, prompt=""):
     """Execute one scripted step; the exit-code-only steps may exit here."""
+    if step.startswith("wait_"):
+        step = step[5:]
+        with open(os.path.join(task_dir(), stage + ".waiting"), "w") as f:
+            f.write("ready")
+        while not os.path.exists(os.path.join(task_dir(), stage + ".go")):
+            time.sleep(0.02)
     if step == "commit_pending":
         do_commit_pending(prompt)
     elif step == "tamper":
@@ -1158,7 +1164,8 @@ def run_step(stage, step, cfg, prompt=""):
         if step == "cred_expired_after_ttl":
             wait_for_token_expiry()
         sys.stderr.write(
-            'Error: 401 {"error":{"code":"1003","message":"Authorization Token已过期，请重新生成/获取"}}\\n'
+            'Error: 401 {"error":{"code":"1003",'
+            '"message":"Authorization Token已过期，请重新生成/获取"}}\\n'
         )
         sys.stderr.flush()
         sys.exit(1)
@@ -1366,6 +1373,16 @@ def before_round(argv, stage):
     latest[cwd] = sid
     with open(latest_path, "w", encoding="utf-8") as fh:
         json.dump(latest, fh)
+    import sqlite3
+    folder = os.path.join(os.environ["ZCODE_DATA_BASE_DIR"], ".zcode", "cli", "db")
+    os.makedirs(folder, exist_ok=True)
+    with sqlite3.connect(os.path.join(folder, "db.sqlite")) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, directory TEXT)")
+        db.execute("CREATE TABLE IF NOT EXISTS session_runtime_presence "
+                   "(session_id TEXT, owner_id TEXT, process_id INTEGER PRIMARY KEY)")
+        db.execute("INSERT OR REPLACE INTO session VALUES (?, ?)", (sid, cwd))
+        db.execute("INSERT OR REPLACE INTO session_runtime_presence VALUES (?, ?, ?)",
+                   (sid, "fake-owner", os.getpid()))
     log_path = os.path.join(task_dir(), "fake-zcode-sessions.jsonl")
     with open(log_path, "a", encoding="utf-8") as fh:
         fh.write(json.dumps({"stage": stage, "mode": mode, "session_id": sid, "cwd": cwd}) + "\\n")
@@ -1417,6 +1434,7 @@ def fake_zcode_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     a `node` executable first on PATH and an empty .cjs file at the
     overridden path.
     """
+    monkeypatch.setenv("ZCODE_DATA_BASE_DIR", str(tmp_path / "zcode-state"))
     bin_dir = tmp_path / "fake-zcode-bin"
     install_executable(bin_dir, "node", jsonl_fake_source("zcode-node", PYFAKE_ZCODE_SHIM))
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
@@ -1525,8 +1543,12 @@ if cfg_path and os.path.exists(cfg_path):
         cfg_data = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
     except Exception:
         cfg_data = {}
-static_exp = os.environ.get("SNOW_FAKE_ZCODE_STATIC_EXP", str(cfg_data.get("static_exp", ""))).strip()
-ttl_raw = os.environ.get("SNOW_FAKE_ZCODE_TOKEN_TTL_S", str(cfg_data.get("token_ttl_s", ""))).strip()
+static_exp = os.environ.get(
+    "SNOW_FAKE_ZCODE_STATIC_EXP", str(cfg_data.get("static_exp", ""))
+).strip()
+ttl_raw = os.environ.get(
+    "SNOW_FAKE_ZCODE_TOKEN_TTL_S", str(cfg_data.get("token_ttl_s", ""))
+).strip()
 if static_exp == "none":
     cred_expires_at = None
 elif static_exp:
@@ -1547,7 +1569,9 @@ private.joinpath("provider_config.json").write_text(json.dumps({
 }))
 private.joinpath("provider_config.json").chmod(0o600)
 Path(sys.argv[4]).write_text(json.dumps(selection))
-prepare_log = os.environ.get("SNOW_FAKE_ZCODE_PREPARE_LOG", str(cfg_data.get("prepare_log", ""))).strip()
+prepare_log = os.environ.get(
+    "SNOW_FAKE_ZCODE_PREPARE_LOG", str(cfg_data.get("prepare_log", ""))
+).strip()
 if prepare_log:
     with open(prepare_log, "a", encoding="utf-8") as fh:
         fh.write(json.dumps({"credential_expires_at": cred_expires_at, "dir": str(private)}) + "\n")

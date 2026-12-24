@@ -1687,3 +1687,69 @@ def test_call_session_factory_legacy_positional_shape():
         return (limits, primer)
 
     assert session_assembly.call_session_factory(factory, "entry", "tools") == (None, None)
+
+
+def test_steer_socket_rejects_before_main_turn():
+    import asyncio
+    import tempfile
+
+    from snow_agent.core import agent_steer
+
+    class Idle:
+        turn_running = False
+
+    async def check(path):
+        async with agent_steer.listen(Idle(), str(path)):
+            assert path.stat().st_mode & 0o777 == 0o600
+            for message, code in [("early", "steer_not_running"), ("  ", "invalid_task_input")]:
+                reader, writer = await asyncio.open_unix_connection(path)
+                writer.write(json.dumps({"type": "steer", "text": message}).encode() + b"\n")
+                reply = json.loads(await reader.readline())
+                assert reply["ok"] is False and reply["error"]["code"] == code
+                writer.close()
+                await writer.wait_closed()
+        assert not path.exists()
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        asyncio.run(check(Path(directory) / "steer.sock"))
+
+
+def test_agent_run_steer_socket_delivers_to_running_turn(tmp_path, snow_config):
+    import tempfile
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from snow_agent.core import agent_steer, services
+    from test_agent_first_run_e2e import LocalEndpoints, _chat_env
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class Endpoint(LocalEndpoints):
+        def chat_stream_chunks(self, body):
+            if len(self.chat_requests) == 1:
+                started.set()
+                release.wait(10)
+            return super().chat_stream_chunks(body)
+
+    endpoint = Endpoint()
+    try:
+        _chat_env(snow_config, endpoint)
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory, ThreadPoolExecutor(1) as pool:
+            path = Path(directory) / "steer.sock"
+            future = pool.submit(
+                services.agent_run_task, "initial", None, None, str(tmp_path),
+                steer_socket=str(path),
+            )
+            try:
+                assert started.wait(12)
+                assert agent_steer.send(path, "new instructions")
+            finally:
+                release.set()
+            assert "new instructions" in future.result(timeout=15)["reply"]
+            assert not path.exists()
+            users = [m["content"] for m in endpoint.chat_requests[1]["messages"]
+                     if m["role"] == "user"]
+            assert users[-2:] == ["initial", "new instructions"]
+    finally:
+        endpoint.stop()

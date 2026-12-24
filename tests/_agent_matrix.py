@@ -566,11 +566,21 @@ def plan_secret_stays_out_of_logs_store_and_show(
     repo = make_repo(tmp_path / "repo")
     marker = "SNOW-SECRET-" + os.urandom(6).hex()
     token = "sk-fake-" + os.urandom(8).hex()
+    instruction = "SNOW-APPEND-" + os.urandom(8).hex()
     harness.add_project(repo)
-    task_id = harness.submit(
-        repo,
-        plan=f"implement the plan\nsecret marker: {marker}\ncredential: {token}\n",
-    )["task_id"]
+    plan = f"implement the plan\nsecret marker: {marker}\ncredential: {token}\n"
+    if getattr(harness, "AGENT", "") == "zcode":
+        from snow_agent.core import delegation
+
+        harness.stop_daemon()
+        task_id = delegation.submit_task(
+            cwd=str(repo), agent=harness.AGENT, input_text=plan, idempotency_key="snapshot",
+        )["task_id"]
+        result = services.append_delegation(task_id, message=instruction)
+        assert result["state"] == "queued"
+        harness.start_daemon()
+    else:
+        task_id = harness.submit(repo, plan=plan)["task_id"]
     harness.wait_for(task_id, "completed", timeout_s=120)
 
     # positive control: the plan snapshot holds it; the prompt only carries
@@ -582,6 +592,9 @@ def plan_secret_stays_out_of_logs_store_and_show(
     assert str(harness.store().task_dir(task_id) / "input.md") in prompt_text
     assert marker not in prompt_text
     assert token not in prompt_text
+    if getattr(harness, "AGENT", "") == "zcode":
+        assert instruction in prompt_text
+        assert (harness.store().task_dir(task_id) / "addenda/0001.md").read_text() == instruction
 
     # daemon and worker diagnostics never carry plan content; the task
     # archive directory under logs/ holds protected task data by design, so
@@ -594,6 +607,7 @@ def plan_secret_stays_out_of_logs_store_and_show(
         text = log_file.read_text(encoding="utf-8", errors="replace")
         assert marker not in text
         assert token not in text
+        assert instruction not in text
 
     # the sqlite store (steps, blocked_detail, requests) holds no plan content
     blob = b""
@@ -604,11 +618,13 @@ def plan_secret_stays_out_of_logs_store_and_show(
     database_text = blob.decode("utf-8", errors="replace")
     assert marker not in database_text
     assert token not in database_text
+    assert instruction not in database_text
 
     # the public task view carries no plan content
     dump = json.dumps(harness.show(task_id), ensure_ascii=False, default=str)
     assert marker not in dump
     assert token not in dump
+    assert instruction not in dump
 
 
 FREE_PROMPT = "check each repo branch and write TEST-REPORT.md"

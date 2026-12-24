@@ -271,6 +271,17 @@ def test_stage_prompts_are_thin_and_plan_first(tmp_path: Path) -> None:
         for internal in ("schema_version", "products/", "commit.py", "parent", "token"):
             assert internal not in recovery
         assert len(recovery) < 1100
+    extra = task_contract.build_addendum_prompt(
+        task_id="t-1", input_path=task_dir / "input.md", cli_argv=cli,
+    )
+    assert all(term in extra for term in (
+        "input.md", "task report --help", "Do not repeat", "self-tests", "harnesses",
+        "Do not run git commit",
+    ))
+    assert len(extra) < 1100
+    steer = task_contract.build_steer_text(" extra ")
+    assert steer.endswith(" extra ") and "precedence" in steer and "report" in steer
+    assert task_contract.append_instructions("exact", []) == "exact"
     pending_rec = task_contract.build_pending_commit_recovery_prompt(repos=["/repo/a"])
     assert pending_rec.startswith(task_contract.PENDING_COMMIT_GOAL)
     assert "credential expired" in pending_rec
@@ -341,6 +352,21 @@ def test_launched_prompt_appends_report_notice_for_every_agent(
                 assert "Do not assume a later commit" in notice
             if workflow == "coding" and stage == "implement":
                 assert "before any commit" in notice
+            assert prompt == task_contract.append_report_notice(user, task, stage, store)
+            if agent == "zcode" and workflow == "free":
+                from snow_agent.core import task_addenda
+
+                store.create_task_layout(task["task_id"])
+                path = store.task_dir(task["task_id"]) / "input.md"
+                path.write_text(user)
+                store.update_task(task["task_id"], input_path=str(path))
+                task_addenda.append_instruction(store, task["task_id"], "private-marker")
+                worker._launch_round(store.get_task(task["task_id"]), stage, user, authorized=True)
+                combined = captured["spec"].prompt
+                assert combined.startswith(user)
+                pos = combined.index("private-marker")
+                assert combined.index(task_contract.ADDENDUM_MARK) < pos
+                assert pos < combined.index(task_contract.REPORT_NOTICE_MARK)
 
 
 # ---- evidence contract -----------------------------------------------------------
@@ -1086,7 +1112,7 @@ def test_cli_declared_commands_help(snow_config: Path, capsys: pytest.CaptureFix
     for path in (
         ("delegate",), ("delegate", "submit"), ("delegate", "targets"),
         ("task",), ("task", "list"), ("task", "show"), ("task", "cancel"),
-        ("task", "pause"), ("task", "delete"), ("task", "resume"),
+        ("task", "append"), ("task", "pause"), ("task", "delete"), ("task", "resume"),
         ("task", "report"), ("daemon",), ("daemon", "start"),
         ("daemon", "stop"), ("daemon", "status"),
     ):
@@ -2143,3 +2169,87 @@ def test_cli_task_list_shows_persisted_model_pins(
     )
     assert legacy_card["meta"].endswith("t-legacy · codex")
 
+
+
+def test_append_acceptance_and_snapshot(snow_config, tmp_path, capsys):
+    from snow_agent.core import task_addenda
+    from snow_agent.core.task_store import sha256_hex
+
+    store = TaskStore()
+    task_id = delegation.submit_task(
+        cwd=str(tmp_path), agent="snow", input_text="original", workflow="free", store=store,
+        idempotency_key="append",
+    )["task_id"]
+    text = "  private-marker\r\n补充\n "
+    for seq, (state, stage, delivery) in enumerate([
+        ("queued", "commit", "next_round"), ("running", "preflight", "next_round"),
+        ("running", "implement", "immediate"), ("running", "validate", "immediate"),
+        ("paused", "implement", "after_resume"), ("blocked", "preflight", "next_round"),
+        ("unknown", "implement", "next_round"), ("failed", "implement", "next_round"),
+    ], 1):
+        store.update_task(task_id, state=state, stage=stage)
+        assert run_cli(["task", "append", task_id, "--message", text, "--json"]) == 0
+        assert json.loads(capsys.readouterr().out) == {
+            "task_id": task_id, "state": state, "stage": stage, "delivery": delivery,
+            "schema_version": 1, "ok": True, "seq": seq,
+        }
+    for bad in ("", "  ", "x\0y", "\ud800", "雪" * 5462):
+        with pytest.raises(SnowError) as error:
+            task_addenda.append_instruction(store, task_id, bad)
+        assert error.value.code == "invalid_task_input"
+    for state, stage, expected in (
+        ("running", "commit", "append_stage_not_allowed"),
+        ("paused", "finalize", "append_stage_not_allowed"),
+        ("completed", "implement", "invalid_task_state"),
+        ("cancelled", "preflight", "invalid_task_state"),
+    ):
+        store.update_task(task_id, state=state, stage=stage)
+        with pytest.raises(SnowError) as error:
+            task_addenda.append_instruction(store, task_id, text)
+        assert error.value.code == expected and error.value.details["state"] == state
+    store.update_task(task_id, state="queued", stage="preflight", agent="codex")
+    assert run_cli(["task", "append", task_id, "--message", text, "--json"]) != 0
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert error["code"] == "append_agent_unsupported"
+    assert error["details"] == {"agent": "codex", "supported": ["snow", "zcode"]}
+    steps = store.steps_for(task_id, kind="addendum")
+    assert len(steps) == 8 and "private-marker" not in str(steps)
+    first = steps[0]["detail"]
+    assert first["file"] == "addenda/0001.md" and first["sha256"] == sha256_hex(text.encode())
+    assert task_addenda.read_text(store, task_id, first) == text
+    (store.task_dir(task_id) / first["file"]).write_text("modified")
+    with pytest.raises(SnowError) as error:
+        task_addenda.read_text(store, task_id, first)
+    assert error.value.code == "addendum_snapshot_mismatch"
+    assert error.value.code in delegation.NON_RETRYABLE_REASONS
+    store.mark_terminal(task_id, "cancelled")
+    view = delegation.show_task(task_id, store=store)
+    assert view["addenda"]["items"][0] == {
+        "seq": 1, "created_at": steps[0]["created_at"],
+        "bytes": len(text.encode()), "applied": False,
+    }
+    assert "private-marker" not in str(view)
+    assert run_cli(["task", "show", task_id]) == 0
+    assert "addenda: 8 total, 8 pending" in capsys.readouterr().out
+    task_archive.archive_task(store, store.get_task(task_id))
+    assert delegation.show_task(task_id, store=store)["addenda"] == view["addenda"]
+
+
+def test_zcode_presence_requires_matching_pid_and_directory(tmp_path, monkeypatch):
+    import sqlite3
+
+    from snow_agent.adapters import zcode
+
+    monkeypatch.setenv("ZCODE_DATA_BASE_DIR", str(tmp_path))
+    db = tmp_path / ".zcode/cli/db/db.sqlite"
+    assert zcode.running_session(123, tmp_path) is None and not db.exists()
+    db.parent.mkdir(parents=True)
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE session (id, directory)")
+        assert zcode.running_session(123, tmp_path) is None
+        conn.execute("CREATE TABLE session_runtime_presence (process_id, session_id)")
+        conn.execute("INSERT INTO session VALUES ('correct', ?)", (str(tmp_path),))
+        conn.execute("INSERT INTO session_runtime_presence VALUES (123, 'correct')")
+    assert zcode.running_session(122, tmp_path) is None
+    assert zcode.running_session(123, tmp_path.parent) is None
+    assert zcode.running_session(123, tmp_path) == "correct"

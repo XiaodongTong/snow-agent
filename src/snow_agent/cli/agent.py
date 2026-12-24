@@ -163,6 +163,8 @@ def _cmd_agent_run(parsed: ParsedInvocation) -> int:
     from .agent_goal import run_goal_command, validate_run_mode
 
     validate_run_mode(parsed)
+    if parsed.options.get("--goal") and parsed.options.get("--steer-socket"):
+        raise SnowError("invalid_arguments", "--steer-socket cannot be used with --goal.")
     task = _run_prompt(parsed)
     if task is None:
         if parsed.options.get("--goal") or not (
@@ -191,6 +193,7 @@ def _cmd_agent_run(parsed: ParsedInvocation) -> int:
             session_id=parsed.options.get("--session"),
             continue_latest=bool(parsed.options.get("--continue")),
             report_recovery=report_recovery,
+            steer_socket=parsed.options.get("--steer-socket"),
         )
     except SnowError as err:
         notify_run_finished(err, workspace=workspace)

@@ -41,6 +41,7 @@ class AgentStartSpec:
     env: dict[str, str]
     attach: Path | None = None
     selection: ModelSelection | None = None
+    steer_socket: Path | None = None
 
 
 @dataclass
@@ -79,6 +80,9 @@ class AgentProcess:
         self.session_id: str | None = None
         self.startup_error: SnowError | None = None
         self.credential_expires_at: str | None = None
+
+    def steer(self, text: str) -> bool:
+        return False
 
     def is_credential_expired(self, exit_code: int | None) -> bool:
         """Whether a failed round ended due to an expired gateway credential."""
@@ -205,6 +209,17 @@ def adapter_for(agent: str):
     return _adapter_module(agent).Adapter
 
 
+def append_mode(agent: str) -> str | None:
+    if agent not in _ADAPTER_MODULES:
+        return None
+    return getattr(_adapter_module(agent), "APPEND_MODE", None)
+
+
+def running_session(agent: str, pid: int, cwd: Path) -> str | None:
+    lookup = getattr(_adapter_module(agent), "running_session", None)
+    return lookup(pid, cwd) if lookup else None
+
+
 def stop_sequence(agent: str) -> tuple[tuple[int, float], ...]:
     """The adapter's cancellation ladder as ``(signal, grace seconds)`` pairs.
 
@@ -296,6 +311,8 @@ __all__ = [
     "ProbeResult",
     "adapter_for",
     "adapter_registry",
+    "append_mode",
+    "running_session",
     "catalog_for",
     "native_viewer",
     "probe_binary",

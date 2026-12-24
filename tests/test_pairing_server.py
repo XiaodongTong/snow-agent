@@ -352,3 +352,32 @@ def test_pairing_initiate_validates_payload(server) -> None:
     )
     assert status == 400
     assert payload["error"]["code"] == "invalid_host_name"
+
+
+def test_append_replay_uses_transport_request_id(server, tmp_path):
+    from snow_agent.core import delegation
+
+    address, _, _ = server
+    token = _paired_token(server)
+    task_id = delegation.submit_task(
+        cwd=str(tmp_path), workflow="free", agent="snow", input_text="original",
+        idempotency_key="paired",
+    )["task_id"]
+    for forged in ("a", "b"):
+        data = rpc_request_bytes(
+            "append", {"task_id": task_id, "message": "secret", "request_id": forged}, "same",
+        )
+        status, payload = _post(f"{address}/v1/rpc", data, {"Authorization": f"Bearer {token}"})
+        assert status == 200 and payload["ok"] and payload["seq"] == 1
+        assert "secret" not in str(payload)
+    assert delegation.show_task(task_id)["addenda"]["count"] == 1
+
+    # Even retention between execution and transport retry preserves the receipt.
+    from snow_agent.core import task_archive
+    from snow_agent.core.task_store import TaskStore
+
+    store = TaskStore()
+    store.mark_terminal(task_id, "cancelled")
+    task_archive.archive_task(store, store.get_task(task_id))
+    _, replay = _post(f"{address}/v1/rpc", data, {"Authorization": f"Bearer {token}"})
+    assert replay == payload

@@ -35,6 +35,7 @@ def agent_run_task(
     session_id: str | None = None,
     continue_latest: bool = False,
     reasoning: str | None = None,
+    steer_socket: str | None = None,
     report_recovery: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run one foreground agent task and its background continuations.
@@ -42,6 +43,7 @@ def agent_run_task(
     Finished turns persist in indexed JSONL files. Interruption or
     exit terminates the session's background commands and subagents.
     """
+    from .. import agent_steer
     from ..agent_events import CompactionProgress, ModelRecoveryWait
     from ..agent_usage import attach_requested_usage, empty_usage_dict, usage_to_dict
 
@@ -90,11 +92,12 @@ def agent_run_task(
 
         watched = _watch_sigint(loop, _on_sigint)
         try:
-            if task is None:
-                runtime.retry_request()
-            else:
-                runtime.submit(task)
-            return await runtime.wait_for_completion()
+            async with agent_steer.listen(runtime, steer_socket):
+                if task is None:
+                    runtime.retry_request()
+                else:
+                    runtime.submit(task)
+                return await runtime.wait_for_completion()
         finally:
             if watched:
                 loop.remove_signal_handler(signal.SIGINT)

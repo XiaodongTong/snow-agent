@@ -30,6 +30,7 @@ from ..core import (
     agent_adapters,
     delegation,
     model_selection,
+    task_addenda,
     task_archive,
     task_checkpoint,
     task_contract,
@@ -37,10 +38,12 @@ from ..core import (
     task_git,
     task_ipc,
     task_locks,
+    task_socket,
 )
 from ..core.errors import SnowError
 from ..core.task_store import TaskStore, now_iso, sha256_hex
 from ..core.util import process_start_time
+from .worker_addenda import _InstructionRounds
 from .worker_pending import (
     MAX_PENDING_COMMIT_ROUNDS,
     _PendingRounds,
@@ -58,7 +61,7 @@ STOP_VERIFY_TIMEOUT_S = 30.0
 AGENT_STAGES = ("preflight", "implement", "commit")
 
 
-class Worker(_PendingRounds):
+class Worker(_PendingRounds, _InstructionRounds):
     """Drives exactly one claimed task through the fixed stages.
 
     The stage machine is split by concern across modules: ``worker_signals``
@@ -231,6 +234,9 @@ class Worker(_PendingRounds):
                     return 0
                 stage = task["stage"]
                 free = delegation.is_free_workflow(task.get("workflow"))
+                if stage in ("commit", "finalize") and self._needs_instructions(task):
+                    self.store.update_task(self.task_id, stage="implement")
+                    continue
                 if stage == "preflight":
                     next_stage = (
                         self._run_free_preflight(task) if free else self._run_preflight(task)
@@ -264,8 +270,9 @@ class Worker(_PendingRounds):
                     raise StageBlocked("unknown_stage", {"stage": stage})
                 if next_stage is None:
                     return 0  # terminal or requeued elsewhere
+                if not self._advance_stage(task, next_stage):
+                    continue
                 print(f"[worker] {self.task_id} stage {stage} -> {next_stage}", flush=True)
-                self.store.set_stage(self.task_id, next_stage)
         except TaskStopRequested as stop:
             print(f"[worker] {self.task_id} stopping ({stop.action})", flush=True)
             try:
@@ -282,10 +289,11 @@ class Worker(_PendingRounds):
             self._converge_failure(err.code, {"message": err.message, **err.details})
             return 0
         except Exception as err:  # noqa: BLE001 - a worker never dies silently
-            print(f"[worker] {self.task_id} worker_error: {err}", flush=True)
-            self._converge_failure(
-                "worker_error", {"message": f"{type(err).__name__}: {err}"[:500]}
-            )
+            message = type(err).__name__
+            if not self.store.latest_step(self.task_id, "addendum"):
+                message += f": {err}"[:500]
+            print(f"[worker] {self.task_id} worker_error: {message}", flush=True)
+            self._converge_failure("worker_error", {"message": message})
             return 0
         finally:
             self._teardown()
@@ -390,6 +398,10 @@ class Worker(_PendingRounds):
             report = self.store.report_for(self.task_id, attempt_id, stage)
             if report is not None:
                 return report
+            if stage == "implemented" and task_addenda.pending(
+                self.store, self.task_id, attempt_id,
+            ):
+                return None
             time.sleep(0.25)
         return self.store.report_for(self.task_id, attempt_id, stage)
 
@@ -487,6 +499,7 @@ class Worker(_PendingRounds):
         ``credential_recovery``).
         """
         self._check_stop()
+        mode = agent_adapters.append_mode(task["agent"]) if stage == "implement" else None
         if kind_override is None:
             active, agent_alive = delegation.attempt_agent_alive(self.store, task)
             if active is not None and agent_alive:
@@ -495,10 +508,19 @@ class Worker(_PendingRounds):
                     f" (pgid {active['agent_pid']})",
                     flush=True,
                 )
-                return active, self._adopt(int(active["agent_pid"]))
+                adopted = self._adopt(int(active["agent_pid"]))
+                if mode == "steer":
+                    adopted.steer_socket = task_socket.steer_path(active["attempt_id"])
+                return active, adopted
             if active is not None:
                 self.store.finish_attempt(active["attempt_id"], "aborted")
-        if kind_override is not None:
+        seq, previous = 0, None
+        if mode:
+            prompt, seq, previous = self._instruction_prompt(task, prompt)
+        if previous:
+            kind = "addendum"
+            continue_latest = False
+        elif kind_override is not None:
             kind = kind_override
         else:
             prior = self.store.attempts_for(self.task_id, stage)
@@ -525,6 +547,7 @@ class Worker(_PendingRounds):
             task_dir=self.store.task_dir(self.task_id),
             prompt=task_contract.append_report_notice(prompt, task, stage, self.store),
             env=self._agent_env(attempt, token),
+            steer_socket=task_socket.steer_path(attempt["attempt_id"]) if mode == "steer" else None,
             attach=Path(task["input_path"]) if task.get("input_path") else None,
         )
         session_id = task.get("session_id") if use_task_session else None
@@ -540,7 +563,15 @@ class Worker(_PendingRounds):
         attempt["agent_pid"] = proc.pid
         attempt["agent_started_at"] = started
         attempt["credential_expires_at"] = expires_at
+        if seq:
+            self._record_instructions(attempt, seq, previous, session_id, proc)
         return attempt, proc
+
+    def _diagnostic_tail(self, proc: agent_adapters.AgentProcess) -> str:
+        # Native CLIs can quote arbitrary prompt fragments in diagnostics.
+        if self.store.latest_step(self.task_id, "addendum"):
+            return ""
+        return (getattr(proc, "stderr_tail", "") or "")[-400:]
 
     def _sleep_stop_aware(self, seconds: float) -> None:
         deadline = time.monotonic() + max(0.0, seconds)
@@ -591,7 +622,7 @@ class Worker(_PendingRounds):
             )
             consecutive_rapid = consecutive_rapid + 1 if rapid else 0
         self.store.finish_attempt(attempt["attempt_id"], "credential_expired")
-        stderr_tail = (getattr(proc, "stderr_tail", "") or "")[-400:]
+        stderr_tail = self._diagnostic_tail(proc)
         if consecutive_rapid >= delegation.MAX_RAPID_CREDENTIAL_FAILURES:
             detail: dict[str, Any] = {
                 "stage": stage,
@@ -638,13 +669,17 @@ class Worker(_PendingRounds):
         return True
 
     def _observe_round(
-        self, proc: agent_adapters.AgentProcess, *, persist_session: bool = True
+        self, proc: agent_adapters.AgentProcess, attempt: dict[str, Any],
+        *, persist_session: bool = True,
     ) -> int | None:
         """Wait for the round to end and check for stop requests.
 
         ``persist_session`` is False for the preflight pending-commit round,
         whose session must not become the task session.
         """
+        mode = None
+        if persist_session and attempt["stage"] == "implement":
+            mode = agent_adapters.append_mode(self.store.get_task(self.task_id)["agent"])
         turn_failed = False
         while True:
             self._check_stop()
@@ -675,6 +710,8 @@ class Worker(_PendingRounds):
                     if event.get("type") == "turn.failed":
                         turn_failed = True
                 return (rc or 1) if turn_failed else rc
+            if mode:
+                self._deliver_instructions(proc, attempt, mode)
             time.sleep(POLL_S)
 
     def _finish_round(
@@ -683,7 +720,10 @@ class Worker(_PendingRounds):
     ) -> int | None:
         """Settle the process group before reporting a native startup blocker."""
         self.proc = proc
-        rc = self._observe_round(proc, persist_session=pending is None)
+        if pending is None and attempt["stage"] == "implement":
+            rc = self._observe_with_instructions(proc, attempt)
+        else:
+            rc = self._observe_round(proc, attempt, persist_session=pending is None)
         self._verify_writes_stopped(proc)
         self.proc = None
         if error := proc.startup_error:
@@ -742,10 +782,18 @@ class Worker(_PendingRounds):
                 kind_override=kind_override,
                 continue_latest=continue_latest,
             )
-            rc = self._finish_round(proc, attempt)
+            rc, restart = self._finish_instruction_round(proc, attempt)
+            if restart:
+                current_task = self.store.get_task(self.task_id)
+                kind_override, continue_latest = "addendum", False
+                continue
             report = self._wait_report(
                 report_stage, attempt["attempt_id"], delegation.REPORT_GRACE_S
             )
+            if self._restart_for_instructions(attempt):
+                current_task = self.store.get_task(self.task_id)
+                kind_override, continue_latest = "addendum", False
+                continue
             if report is not None:
                 self.store.finish_attempt(attempt["attempt_id"], "done")
                 return report
@@ -778,7 +826,7 @@ class Worker(_PendingRounds):
                 kind_override = "model_fallback"
                 continue_latest = False
                 continue
-            stderr_tail = (getattr(proc, "stderr_tail", "") or "")[-400:]
+            stderr_tail = self._diagnostic_tail(proc)
             detail: dict[str, Any] = {"stage": stage}
             expires_at = attempt.get("credential_expires_at") or getattr(
                 proc, "credential_expires_at", None
@@ -832,7 +880,11 @@ class Worker(_PendingRounds):
                 kind_override=kind_override,
                 continue_latest=continue_latest,
             )
-            rc = self._finish_round(proc, attempt)
+            rc, restart = self._finish_instruction_round(proc, attempt)
+            if restart:
+                current_task = self.store.get_task(self.task_id)
+                kind_override, continue_latest = "addendum", False
+                continue
             if rc == 0:
                 self.store.finish_attempt(attempt["attempt_id"], "done")
                 return "finalize"
@@ -861,7 +913,7 @@ class Worker(_PendingRounds):
                 kind_override = "model_fallback"
                 continue_latest = False
                 continue
-            stderr_tail = (getattr(proc, "stderr_tail", "") or "")[-400:]
+            stderr_tail = self._diagnostic_tail(proc)
             detail: dict[str, Any] = {
                 "stage": "implement",
                 "exit_code": rc,

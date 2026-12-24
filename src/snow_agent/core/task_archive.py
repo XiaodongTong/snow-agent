@@ -44,6 +44,18 @@ def task_archive_dir(store: TaskStore, task_id: str) -> Path:
     return archive_root(store) / task_id
 
 
+def archived_steps(directory: Path) -> list[dict[str, Any]]:
+    """Project raw SQLite step snapshots into the same shape as TaskStore.steps_for."""
+    try:
+        steps = json.loads((directory / "steps.json").read_text(encoding="utf-8"))
+        for step in steps:
+            if isinstance(step["detail"], str):
+                step["detail"] = json.loads(step["detail"])
+        return steps
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
 def _write_protected(path: Path, data: bytes) -> None:
     fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as handle:

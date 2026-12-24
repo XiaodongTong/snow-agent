@@ -11,6 +11,10 @@ from __future__ import annotations
 from typing import Any
 
 
+class AddendumRound(Exception):
+    """Continue implementation with new instructions, preserving work and retry budget."""
+
+
 class TaskStopRequested(Exception):
     """Raised when a persisted pause/cancel/delete request is observed."""
 

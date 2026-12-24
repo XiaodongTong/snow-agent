@@ -16,6 +16,7 @@ import os
 import secrets
 import sqlite3
 from contextlib import contextmanager
+from copy import copy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -95,6 +96,7 @@ class TaskStore:
 
     def __init__(self, base_dir: str | Path | None = None) -> None:
         self.base_dir = resolve_config_dir(base_dir)
+        self._connection: sqlite3.Connection | None = None
         self.db_path = self.base_dir / DB_FILENAME
         self.tasks_root = self.base_dir / TASKS_DIRNAME
         self.locks_dir = self.base_dir / LOCKS_DIRNAME
@@ -135,6 +137,9 @@ class TaskStore:
     @contextmanager
     def connect(self):
         """Open the database; ``BEGIN IMMEDIATE`` keeps writers serialized."""
+        if self._connection is not None:
+            yield self._connection
+            return
         self.ensure_layout()
         conn = sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
@@ -145,6 +150,24 @@ class TaskStore:
             yield conn
         finally:
             conn.close()
+
+    @contextmanager
+    def _writer(self):
+        with self.connect() as conn:
+            if conn.in_transaction:
+                yield conn
+                return
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                yield conn
+
+    @contextmanager
+    def transaction(self):
+        """Bind cooperating operations to one writer without sharing it across threads."""
+        with self._writer() as conn:
+            bound = copy(self)
+            bound._connection = conn
+            yield bound
 
     def init(self) -> None:
         """Create or migrate the store; old rows stay readable throughout."""
@@ -327,17 +350,11 @@ class TaskStore:
             return
         fields = dict(fields, updated_at=now_iso())
         assignments = ", ".join(f"{name}=?" for name in fields)
-        with self.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                conn.execute(
-                    f"UPDATE tasks SET {assignments} WHERE task_id=?",
-                    (*fields.values(), task_id),
-                )
-                conn.execute("COMMIT")
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
+        with self._writer() as conn:
+            conn.execute(
+                f"UPDATE tasks SET {assignments} WHERE task_id=?",
+                (*fields.values(), task_id),
+            )
 
     def claim_task(self, task_id: str, worker_pid: int, worker_started_at: str) -> bool:
         """Compare-and-update queued -> running; only one claimant wins.
@@ -609,20 +626,14 @@ class TaskStore:
     def mark_terminal(self, task_id: str, state: str) -> None:
         """Enter completed/cancelled; ``terminal_at`` is set once, never refreshed."""
         now = now_iso()
-        with self.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                conn.execute(
-                    "UPDATE tasks SET state=?, terminal_at=COALESCE(terminal_at, ?),"
-                    " blocked_reason=NULL, blocked_detail=NULL, worker_pid=NULL,"
-                    " worker_started_at=NULL, not_before=NULL, stop_request=NULL,"
-                    " cancel_requested=0, updated_at=? WHERE task_id=?",
-                    (state, now, now, task_id),
-                )
-                conn.execute("COMMIT")
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
+        with self._writer() as conn:
+            conn.execute(
+                "UPDATE tasks SET state=?, terminal_at=COALESCE(terminal_at, ?),"
+                " blocked_reason=NULL, blocked_detail=NULL, worker_pid=NULL,"
+                " worker_started_at=NULL, not_before=NULL, stop_request=NULL,"
+                " cancel_requested=0, updated_at=? WHERE task_id=?",
+                (state, now, now, task_id),
+            )
 
     # ---- stop requests --------------------------------------------------------
 
@@ -704,34 +715,28 @@ class TaskStore:
     ) -> dict[str, Any]:
         attempt_id = new_attempt_id()
         now = now_iso()
-        with self.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                row = conn.execute(
-                    "SELECT COALESCE(MAX(round_no), 0) + 1 AS next FROM attempts"
-                    " WHERE task_id=? AND stage=?",
-                    (task_id, stage),
-                ).fetchone()
-                conn.execute(
-                    "INSERT INTO attempts(attempt_id, task_id, stage, round_no, kind,"
-                    " report_token_digest, state, created_at, updated_at)"
-                    " VALUES(?,?,?,?,?,?,?,?,?)",
-                    (
-                        attempt_id,
-                        task_id,
-                        stage,
-                        row["next"],
-                        kind,
-                        report_token_digest,
-                        "active",
-                        now,
-                        now,
-                    ),
-                )
-                conn.execute("COMMIT")
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
+        with self._writer() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(round_no), 0) + 1 AS next FROM attempts"
+                " WHERE task_id=? AND stage=?",
+                (task_id, stage),
+            ).fetchone()
+            conn.execute(
+                "INSERT INTO attempts(attempt_id, task_id, stage, round_no, kind,"
+                " report_token_digest, state, created_at, updated_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    attempt_id,
+                    task_id,
+                    stage,
+                    row["next"],
+                    kind,
+                    report_token_digest,
+                    "active",
+                    now,
+                    now,
+                ),
+            )
         return self.get_attempt(attempt_id)
 
     def get_attempt(self, attempt_id: str) -> dict[str, Any]:
@@ -825,34 +830,27 @@ class TaskStore:
         """
         receipt_id = new_receipt_id()
         now = now_iso()
-        with self.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                existing = conn.execute(
-                    "SELECT * FROM reports WHERE task_id=? AND attempt_id=? AND stage=?",
-                    (task_id, attempt_id, stage),
-                ).fetchone()
-                if existing is not None:
-                    if existing["evidence_sha256"] != evidence_sha256:
-                        raise SnowError(  # the except clause rolls the read-only txn back
-                            "report_conflict",
-                            f"A different {stage} report for this attempt already exists.",
-                            next_steps=(
-                                "Reuse the original evidence file; conflicting evidence"
-                                " requires a new execution round.",
-                            ),
-                        )
-                    conn.execute("COMMIT")
-                    return dict(existing), False
-                conn.execute(
-                    "INSERT INTO reports(task_id, attempt_id, stage, evidence_sha256,"
-                    " evidence_path, receipt_id, created_at) VALUES(?,?,?,?,?,?,?)",
-                    (task_id, attempt_id, stage, evidence_sha256, evidence_path, receipt_id, now),
-                )
-                conn.execute("COMMIT")
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
+        with self._writer() as conn:
+            existing = conn.execute(
+                "SELECT * FROM reports WHERE task_id=? AND attempt_id=? AND stage=?",
+                (task_id, attempt_id, stage),
+            ).fetchone()
+            if existing is not None:
+                if existing["evidence_sha256"] != evidence_sha256:
+                    raise SnowError(  # the except clause rolls the read-only txn back
+                        "report_conflict",
+                        f"A different {stage} report for this attempt already exists.",
+                        next_steps=(
+                            "Reuse the original evidence file; conflicting evidence"
+                            " requires a new execution round.",
+                        ),
+                    )
+                return dict(existing), False
+            conn.execute(
+                "INSERT INTO reports(task_id, attempt_id, stage, evidence_sha256,"
+                " evidence_path, receipt_id, created_at) VALUES(?,?,?,?,?,?,?)",
+                (task_id, attempt_id, stage, evidence_sha256, evidence_path, receipt_id, now),
+            )
         return self.report_for(task_id, attempt_id, stage), True
 
     def report_for(self, task_id: str, attempt_id: str, stage: str) -> dict[str, Any] | None:

@@ -258,3 +258,10 @@ def test_detail_includes_validation_and_commits():
     )
     text = "\n".join(row.plain for row in rows)
     assert "passed 3 checks" in text and "main" in text and "123abc" in text
+
+
+def test_task_detail_instruction_summary(tmp_path, snow_config):
+    task_id = seed(tmp_path, "append")
+    services.append_delegation(task_id, message="private-marker")
+    rendered = "\n".join(row.plain for row in task_rows(services.show_delegation(task_id)))
+    assert "1 total, 1 pending" in rendered and "private-marker" not in rendered

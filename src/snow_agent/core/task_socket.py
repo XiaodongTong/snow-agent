@@ -20,6 +20,10 @@ PATH_REMEDY = (
 )
 
 
+def steer_path(attempt_id: str) -> Path:
+    return _SHORT_ROOT / f"steer-{attempt_id}.sock"
+
+
 def socket_path(task_dir: Path) -> Path:
     legacy = task_dir.absolute() / "task.sock"
     if len(os.fsencode(legacy)) < PATH_LIMIT:
@@ -56,7 +60,7 @@ def _check_private_directory(directory: Path) -> None:
         )
 
 
-def prepare(path: Path, config_dir: Path | None) -> None:
+def prepare(path: Path, config_dir: Path | None, *, replace: bool = True) -> None:
     if len(os.fsencode(path)) >= PATH_LIMIT:
         raise path_error(path, config_dir)
     if path.parent == _SHORT_ROOT:
@@ -66,7 +70,7 @@ def prepare(path: Path, config_dir: Path | None) -> None:
     else:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     # The worker owns the task lock. A previous worker may have died after bind.
-    if path.is_socket():
+    if replace and path.is_socket():
         path.unlink()
 
 

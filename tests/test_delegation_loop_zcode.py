@@ -332,3 +332,103 @@ def test_rapid_consecutive_credential_expiries_converge_to_failed_with_guidance(
     resumed_done = harness.wait_for(task_id, "completed", timeout_s=120)
     assert resumed_done["error"] is None
     assert resumed_done["commits"]
+
+
+def _wait_round(store, task_id, stage):
+    import time
+
+    path = store.task_dir(task_id) / (stage + ".waiting")
+    deadline = time.monotonic() + 20
+    while not path.exists():
+        assert time.monotonic() < deadline, store.get_task(task_id)
+        time.sleep(0.03)
+    return path.with_suffix(".go")
+
+
+@pytest.mark.parametrize("workflow,presence", [("coding", True), ("coding", False), ("free", True)])
+def test_append_interrupts_and_preserves_checkout(harness, tmp_path, workflow, presence):
+    import os
+    import sqlite3
+
+    from snow_agent.core import services, task_contract
+    from snow_agent.core.util import group_alive
+
+    repo = matrix.make_repo(tmp_path / "repo")
+    second = "report" if workflow == "coding" else "noop"
+    harness.add_project(repo, implement_steps=["wait_report", second])
+    task_id = harness.submit(repo, workflow=workflow)["task_id"]
+    store = harness.store()
+    _wait_round(store, task_id, "implement")
+    first = matrix.wait_for_agent_pid(store, task_id, "implement")
+    sid = _session_log(store, task_id)[0]["session_id"]
+    if not presence:
+        db = Path(os.environ["ZCODE_DATA_BASE_DIR"]) / ".zcode/cli/db/db.sqlite"
+        with sqlite3.connect(db) as conn:
+            conn.execute("DELETE FROM session_runtime_presence")
+    if workflow == "free":
+        task = store.get_task(task_id)
+        matrix.kill_worker(task)
+        matrix.wait_worker_replaced(harness, task_id, task["worker_pid"])
+    (repo / "partial").write_text("keep")
+    if workflow == "coding" and presence:
+        import signal
+
+        from snow_agent.core import task_ipc
+        from snow_agent.core.errors import SnowError
+
+        pid = store.get_task(task_id)["worker_pid"]
+        os.kill(pid, signal.SIGSTOP)
+        try:
+            services.append_delegation(task_id, message="check the existing file")
+            appended = services.append_delegation(task_id, message="only test changes")
+            with pytest.raises(SnowError) as err:
+                task_ipc.submit_local_report(task_id, "implemented", summary="before interrupt")
+            assert err.value.code == "addendum_pending"
+        finally:
+            os.kill(pid, signal.SIGCONT)
+    else:
+        appended = services.append_delegation(task_id, message="only test changes")
+    assert appended["delivery"] == "immediate"
+    final = harness.wait_for(task_id, ("completed", "failed", "blocked"), timeout_s=35)
+    assert final["state"] == "completed" and final["addenda"]["pending"] == 0
+    assert not group_alive(first["agent_pid"])
+    assert (repo / "partial").read_text() == "keep"
+    assert final["retry"]["attempts_used"] == 0 and not store.steps_for(task_id, "attempt_failed")
+    assert [(a["kind"], a["state"]) for a in store.attempts_for(task_id, "implement")] == [
+        ("start", "aborted"), ("addendum", "done"),
+    ]
+    launches = matrix.argv_lines(harness)
+    assert all("--continue" not in argv for argv in launches)
+    if presence:
+        assert launches[1][launches[1].index("--resume") + 1] == sid
+    else:
+        assert "--attach" in launches[1] and "--resume" not in launches[1]
+    prompt = matrix.prompt_blocks(harness)[1]
+    assert prompt.index("only test changes") < prompt.index(task_contract.REPORT_NOTICE_MARK)
+    if appended["seq"] == 2:
+        assert prompt.index("check the existing file") < prompt.index("only test changes")
+    assert store.steps_for(task_id, "addendum_round")[0]["detail"]["seq"] == appended["seq"]
+
+
+def test_append_preflight_and_commit(harness, tmp_path):
+    from snow_agent.core import services
+    from snow_agent.core.errors import SnowError
+
+    repo = matrix.make_repo(tmp_path / "repo")
+    (repo / "dirty").write_text("pre-existing")
+    harness.add_project(repo, preflight_steps=["wait_commit_pending"], commit_steps=["wait_report"])
+    task_id = harness.submit(repo)["task_id"]
+    resume = _wait_round(harness.store(), task_id, "preflight")
+    assert services.append_delegation(task_id, message="extra tests")["delivery"] == "next_round"
+    resume.touch()
+    commit = _wait_round(harness.store(), task_id, "commit")
+    with pytest.raises(SnowError) as err:
+        services.append_delegation(task_id, message="too late")
+    assert err.value.code == "append_stage_not_allowed"
+    commit.touch()
+    harness.wait_for(task_id, "completed", timeout_s=20)
+    assert ["extra tests" in p for p in matrix.prompt_blocks(harness)] == [False, True, False]
+
+
+def test_append_queued_private_snapshot(harness, tmp_path):
+    matrix.plan_secret_stays_out_of_logs_store_and_show(harness, tmp_path)
