@@ -190,6 +190,13 @@
   - 硬约束:① `<condition>` 长度上限硬编码为 **4000 字符**(`Goal condition is limited to 4000 characters`),长方案不可直接塞入 `/goal` 参数,须落盘为文件后以 `/goal 完成 <方案文件路径> 的要求并通过 pytest` 触发;② 禁止传 `--disable-slash-commands`,且 settings 中不得开启 `disableAllHooks` 或 `allowManagedHooksOnly`(否则报 `/goal can't run while hooks are restricted`)。【实测通过(二进制核查)】
 - 结论:`claude -p "/goal <条件>"` 可作为单次委派进程内的自驱动闭环增强,但 Stop hook 仍属模型自评,不能替代 Snow 侧的 Validate 产物核验。
 
+### E11 目录信任复测(2.1.204,独立 HOME/CLAUDE_CONFIG_DIR)
+
+- 在隔离的 `HOME` / `CLAUDE_CONFIG_DIR` 环境下复测 Claude Code 2.1.204:
+  - 全新 git 与非 git 目录上的 `claude -p`(含 `start` 与 `--resume`)均自动跳过工作区信任对话框,无需交互确认【实测通过】。
+  - 在 `--permission-mode bypassPermissions` 下可直接访问工作区外的 `task_dir`,无需传 `--add-dir`【实测通过】。
+  - 未受信任仓库包含 `.claude/settings.json` 时,仅在 stderr 输出非阻塞告警(`this workspace has not been trusted`),任务继续正常执行;该告警不得判定为目录信任失败【实测通过】。
+
 ## 5. 最小可复现 Demo
 
 macOS/Linux 通用(差异处已注释)。假定 `claude` 已在 PATH 且已配置鉴权。

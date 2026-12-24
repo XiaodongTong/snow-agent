@@ -132,6 +132,10 @@ node …/zcode.cjs --cwd <repo> --mode yolo --json \
 - 无头会话数据在共享的 `db.sqlite` 中，桌面端历史列表是否展示未做可视化确认【未验证+障碍】；可以确定的是它**不会**作为任务出现在 GUI 任务索引（tasks-index.sqlite）中【实测通过】。
 - 桌面 App 未运行时无头 CLI 是否可独立工作：机制上为独立 Node 进程 + `~/.zcode` 凭据，预期可独立运行【个人推断】；本次实测全程桌面 App 在运行，未能关闭验证【未验证+障碍：本会话即运行于该 App 内】。Snow 上线前应补一次"退出桌面 App 后无头跑通"的验证。
 
+### 3.10 目录信任复测（0.18.4，独立 HOME / ZCODE_DATA_BASE_DIR）
+
+- 在隔离的 `HOME` / `ZCODE_DATA_BASE_DIR` 环境下复测 ZCode 内置 CLI 0.18.4：无头 `--prompt --mode yolo --json` 在全新 git 与非 git 目录上的 `start`、`--resume` 与 `--continue` 均无目录信任提示，可通过 `--attach` 与 `Read` 访问工作区外的 `task_dir`；未受信任仓库中的 `.zcode/settings.json` 工作区钩子会被跳过而不阻塞执行【实测通过】。
+
 ---
 
 ## 4. 最小可复现 Demo：方案文件 → 无头执行 → 验收 → 串行下一步

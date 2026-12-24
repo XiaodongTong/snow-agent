@@ -2,10 +2,15 @@
 
 Launch contract (verified on 0.166.0/0.167.0; bypass flag required so delegated
 runs match human full-access usage and are not trapped by workspace-write):
-``codex exec --json --dangerously-bypass-approvals-and-sandbox -C <project>
---add-dir <task-dir> -`` with the prompt on stdin (EOF right after), and
-``codex exec resume <session_id> --json -`` for continuation (resume rejects
-``-C`` / sandbox flags and inherits the original session policy).
+``codex exec --json --dangerously-bypass-approvals-and-sandbox
+--skip-git-repo-check -C <project> --add-dir <task-dir> -`` with the prompt on
+stdin (EOF right after), and
+``codex exec resume <session_id> --json --skip-git-repo-check -`` for
+continuation (resume rejects ``-C`` / sandbox flags and inherits the original
+session policy). Both rounds pass ``--skip-git-repo-check`` without ``--trust``
+(avoiding mutations to ``$CODEX_HOME/config.toml``), and startup directory-trust
+prompts or errors seen before the first valid JSONL event are classified as
+``workspace_trust_required`` without leaking raw stderr.
 ``turn.completed`` + exit 0 only mean "the turn ended"; business success is
 decided by the workflow core, never here. A task-level model selection adds
 ``-m <model>``, ``-c model_reasoning_effort='<level>'`` and optionally
@@ -18,10 +23,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import time
-from threading import Thread
+from threading import Lock, Thread
 from typing import Any
 
 from ..core.agent_adapters import (
@@ -39,6 +45,41 @@ from ..core.model_selection import ModelSelection
 AGENT_NAME = "codex"
 _GRACE_S = 10.0
 _STDERR_TAIL_BYTES = 8192
+_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_TRUST_ERROR_MESSAGE = "Codex CLI requires directory trust before starting a session."
+_TRUST_PROMPTS = (
+    "do you trust the contents of this directory?",
+    "do you trust the files in this folder?",
+    "do you trust this workspace?",
+    "do you trust the authors of the files in this folder?",
+)
+_TRUST_ERRORS = (
+    "not inside a trusted directory",
+    "is marked as untrusted. update its trust setting first",
+    "untrusted projects must have their trust setting updated first",
+    "workspace is not trusted",
+    "workspace not trusted",
+    "workspace trust required",
+    "workspace trust is required",
+    "directory is not trusted",
+    "this folder is not trusted",
+    "workspace is untrusted",
+    "workspace_trust_required",
+)
+
+
+def _normalize_diag(text: str) -> str:
+    return " ".join(_ANSI_RE.sub("", text).lower().split())
+
+
+def _matches_trust_prompt(text: str) -> bool:
+    normalized = _normalize_diag(text)
+    return any(prompt in normalized for prompt in _TRUST_PROMPTS)
+
+
+def _matches_trust_marker(text: str) -> bool:
+    normalized = _normalize_diag(text)
+    return any(marker in normalized for marker in (*_TRUST_PROMPTS, *_TRUST_ERRORS))
 
 
 def _config_model_keys() -> dict[str, Any]:
@@ -208,6 +249,9 @@ class CodexProcess(AgentProcess):
         super().__init__()
         self._proc = proc
         self._argv_label = argv_label
+        self._lock = Lock()
+        self._started = False
+        self._stdout_diag = ""
         self.stderr_tail = ""
         self.exit_code: int | None = None
         self._threads = [
@@ -225,18 +269,41 @@ class CodexProcess(AgentProcess):
     def pgid(self) -> int | None:
         return self._proc.pid if self._proc.pid else None
 
-    def _read_stdout(self) -> None:
-        assert self._proc.stdout is not None
-        for line in self._proc.stdout:
-            text = line.decode("utf-8", errors="replace").strip()
-            if not text:
-                continue
+    def _kill_process_group(self) -> None:
+        pid = self.pid
+        if pid:
             try:
-                event = json.loads(text)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(event, dict):
-                continue
+                if os.getpgid(pid) == pid:
+                    os.killpg(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        try:
+            self._proc.kill()
+        except OSError:
+            pass
+
+    def _record_trust_prompt_and_kill(self) -> bool:
+        with self._lock:
+            if self._started or self.startup_error is not None:
+                return False
+            self.startup_error = SnowError(
+                "workspace_trust_required",
+                _TRUST_ERROR_MESSAGE,
+            )
+        self._kill_process_group()
+        return True
+
+    def _handle_stdout_line(self, raw_line: bytes, diag_buf: bytes) -> bytes:
+        text = raw_line.decode("utf-8", errors="replace").strip()
+        if not text:
+            return diag_buf
+        try:
+            event = json.loads(text)
+        except json.JSONDecodeError:
+            event = None
+        if isinstance(event, dict):
+            with self._lock:
+                self._started = True
             kind = event.get("type")
             if kind == "thread.started":
                 thread_id = event.get("thread_id")
@@ -249,14 +316,78 @@ class CodexProcess(AgentProcess):
                 self.events.put(payload)
             else:
                 self.events.put({"type": "event", "kind": kind})
+            return diag_buf
+        with self._lock:
+            started = self._started
+        if not started and not text.startswith("{"):
+            diag_buf = (diag_buf + raw_line + b"\n")[-_STDERR_TAIL_BYTES:]
+            self._stdout_diag = diag_buf.decode("utf-8", errors="replace")
+            if _matches_trust_prompt(self._stdout_diag):
+                self._record_trust_prompt_and_kill()
+        return diag_buf
+
+    def _read_stdout(self) -> None:
+        assert self._proc.stdout is not None
+        stream = self._proc.stdout
+        read_chunk = getattr(stream, "read1", stream.read)
+        pending = bytearray()
+        diag_buf = b""
+        while True:
+            try:
+                chunk = read_chunk(_STDERR_TAIL_BYTES)
+            except OSError:
+                break
+            if not chunk:
+                break
+            pending.extend(chunk)
+            lines = pending.split(b"\n")
+            pending = bytearray(lines.pop())
+            for raw_line in lines:
+                diag_buf = self._handle_stdout_line(raw_line, diag_buf)
+            with self._lock:
+                started = self._started
+                has_error = self.startup_error is not None
+            if (
+                not started
+                and not has_error
+                and pending
+                and not pending.lstrip().startswith(b"{")
+            ):
+                candidate = (diag_buf + bytes(pending))[-_STDERR_TAIL_BYTES:].decode(
+                    "utf-8", errors="replace"
+                )
+                if _matches_trust_prompt(candidate):
+                    self._stdout_diag = candidate
+                    self._record_trust_prompt_and_kill()
+                    return
+        if pending:
+            diag_buf = self._handle_stdout_line(bytes(pending), diag_buf)
+        with self._lock:
+            started = self._started
+        if not started:
+            self._stdout_diag = diag_buf.decode("utf-8", errors="replace")
 
     def _read_stderr(self) -> None:
         assert self._proc.stderr is not None
-        data = self._proc.stderr.read() or b""
-        try:
-            self.stderr_tail = data[-_STDERR_TAIL_BYTES:].decode("utf-8", errors="replace")
-        except Exception:
-            self.stderr_tail = ""
+        stream = self._proc.stderr
+        read_chunk = getattr(stream, "read1", stream.read)
+        tail = b""
+        while True:
+            try:
+                chunk = read_chunk(_STDERR_TAIL_BYTES)
+            except OSError:
+                break
+            if not chunk:
+                break
+            tail = (tail + chunk)[-_STDERR_TAIL_BYTES:]
+            decoded = tail.decode("utf-8", errors="replace")
+            self.stderr_tail = decoded
+            with self._lock:
+                started = self._started
+                has_error = self.startup_error is not None
+            if not started and not has_error and _matches_trust_prompt(decoded):
+                self._record_trust_prompt_and_kill()
+                return
 
     def poll(self) -> int | None:
         return self._proc.poll()
@@ -268,6 +399,14 @@ class CodexProcess(AgentProcess):
             return None
         for thread in self._threads:
             thread.join(timeout=5)
+        with self._lock:
+            if self.startup_error is None and not self._started:
+                combined = f"{self.stderr_tail}\n{self._stdout_diag}"
+                if _matches_trust_marker(combined):
+                    self.startup_error = SnowError(
+                        "workspace_trust_required",
+                        _TRUST_ERROR_MESSAGE,
+                    )
         return self.exit_code
 
     def group_alive(self) -> bool:
@@ -369,6 +508,7 @@ class CodexAdapter:
             "--json",
             *selection_args(selection),
             "--dangerously-bypass-approvals-and-sandbox",
+            "--skip-git-repo-check",
             "-C",
             str(spec.cwd),
             "--add-dir",
@@ -395,6 +535,7 @@ class CodexAdapter:
             session_id,
             "--json",
             *selection_args(selection),
+            "--skip-git-repo-check",
             "-",
         ]
         return self._spawn(argv, spec)

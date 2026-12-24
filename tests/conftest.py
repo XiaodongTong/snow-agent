@@ -179,12 +179,29 @@ def out(obj):
 def emit_turn(stage="implement"):
     sid = "fake-pre-" + os.urandom(6).hex() if stage == "preflight" else session_id()
     out({{"type": "thread.started", "thread_id": sid}})
+    if probe_cfg().get("quote_prompt"):
+        out({{
+            "type": "item.completed",
+            "item": {{
+                "type": "agent_message",
+                "text": (
+                    "Do you trust the contents of this directory?"
+                    " Not inside a trusted directory"
+                ),
+            }},
+        }})
     out({{"type": "turn.completed"}})
 
 
 def config():
     with open(CONFIG, encoding="utf-8") as fh:
         return json.load(fh)
+
+
+def probe_cfg():
+    if not CONFIG or not os.path.exists(CONFIG):
+        return {{}}
+    return config().get("probe", {{}})
 
 
 def project_cfg():
@@ -364,6 +381,32 @@ def main():
     if argv_dump:
         with open(argv_dump, "a", encoding="utf-8") as fh:
             fh.write(repr(sys.argv[1:]) + "\\n")
+    probe = probe_cfg()
+    trust_mode = probe.get("trust")
+    if trust_mode == "error":
+        sys.stderr.write(
+            "private-diagnostic\\n"
+            "Not inside a trusted directory and --skip-git-repo-check was not specified.\\n"
+        )
+        sys.stderr.flush()
+        sys.exit(1)
+    if trust_mode == "untrusted":
+        sys.stderr.write(
+            "private-diagnostic\\n"
+            "Error: /repo is marked as untrusted. Update its trust setting first.\\n"
+        )
+        sys.stderr.flush()
+        sys.exit(1)
+    if trust_mode == "prompt":
+        sys.stderr.write(
+            "private-diagnostic\\nDo you trust the \\x1b[1mcontents\\x1b[0m of this directory?"
+        )
+        sys.stderr.flush()
+        time.sleep(60)
+    if trust_mode == "resume" and "resume" in sys.argv:
+        sys.stdout.write("Do you trust the contents of this directory?")
+        sys.stdout.flush()
+        sys.exit(1)
     prompt = sys.stdin.read()
     if os.environ.get("SNOW_FAKE_CODEX_DUMP_PROMPTS"):
         with open(os.environ["SNOW_FAKE_CODEX_DUMP_PROMPTS"], "a", encoding="utf-8") as fh:

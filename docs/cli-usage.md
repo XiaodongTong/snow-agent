@@ -117,7 +117,7 @@ snow-agent delegate targets  # 列出当前设备可用的委派目标
 
 | 目标 | 探测要求 | 执行差异 |
 | --- | --- | --- |
-| `codex` | 已安装且 `codex --version` 可执行、`codex login status` 已登录 | 以 `--dangerously-bypass-approvals-and-sandbox` 关闭审批与沙箱（与本机人工全权限用法一致），任务目录经 `--add-dir` 注入 |
+| `codex` | 已安装且 `codex --version` 可执行、`codex login status` 已登录 | 以 `--dangerously-bypass-approvals-and-sandbox` 关闭审批与沙箱（与本机人工全权限用法一致），任务目录经 `--add-dir` 注入，启动与续接均传 `--skip-git-repo-check`（覆盖 `free` 流程的非 git 目录） |
 | `snow` | 执行端已配置默认模型，可读取其密钥 | 直接使用内置 Agent，探测只检查本机配置，不请求模型服务 |
 | `opencode` | 已安装、已存储登录凭据 | 无凭据会静默落到匿名免费模型，故探测明确拦截；启动显式传 `--auto` 自动批准 ask（与人用全权限一致，不依赖配置白名单）；模型由登录凭据自动选择。2.x 起 CLI 命令都经 OpenCode 的后台 service 执行，冷启动时首个命令可能阻塞约两分钟，探测与目录查询会等待 service 就绪而不误报不可用 |
 | `claude-code` | 已安装、`claude auth status` 已登录 | 鉴权复用本机 `claude` 配置的登录态；以显式 `--permission-mode bypassPermissions` 全放行执行 |
@@ -265,7 +265,7 @@ snow-agent task resume t-...    # 核实事实（进程/上报/Git/基线）后�
 - **暂停**：`paused` 不自动重启、不占项目队列，后续任务独立运行；保留输入、停止记录与仍有效的执行事实。重复暂停幂等成功，`completed/cancelled` 拒绝暂停。预算耗尽的自动暂停同样保留供恢复使用的工作成果。
 - **取消**：没有本任务活进程且无待收尾操作的排队/暂停任务直接取消；`completed` 任务接受取消并记录 `previous_state=completed`（保留结果、报告与提交，终态时间不刷新）；重复取消幂等成功。已归档任务按归档侧规则取消，不重回热库。
 - **删除**：删除移除任务记录、从表、专属任务数据、调度入口与归档材料，保留工作区、Git 提交与 Agent 原生会话库。幂等键变为墓碑：同键重提返回 `task_deleted`，换新键才是新任务。重复删除返回成功且 `deleted=false`，HTTP 丢响应可安全重试。
-- **Cursor / Grok Build 目录信任**：若 CLI 在创建会话前拒绝附加的任务目录，Snow 去掉 `--add-dir` 再启动一次，保留工作区和方案路径。若启动时仍询问是否信任工作区或明确报告未信任，任务直接暂停，`task show` 返回 `workspace_trust_required`，不消耗自动重试次数。在执行设备上进入提示的工作区，运行 `grok` 或 `cursor-agent` 确认信任后，执行 `snow-agent task resume TASK_ID`。
+- **目录信任（Cursor / Grok Build 与 Codex）**：Cursor / Grok Build 在创建会话前拒绝附加的任务目录时，Snow 去掉 `--add-dir` 再启动一次，保留工作区和方案路径；启动与续接均保留 `--trust`，若启动时仍询问是否信任工作区或明确报告未信任，任务直接暂停，`task show` 返回 `workspace_trust_required`，不消耗自动重试次数，在执行设备上进入提示的工作区运行 `grok` 或 `cursor-agent` 确认信任后，执行 `snow-agent task resume TASK_ID`。Codex 启动与续接均传 `--skip-git-repo-check`（不传 `--trust`）；若会话开始前仍遇到目录信任提示或未信任项目错误，任务同样直接暂停并返回 `workspace_trust_required`、不消耗自动重试次数，需在执行设备上检查 `~/.codex/config.toml`（`trust_level`）或在提示的工作区运行 `codex` 确认信任后，执行 `snow-agent task resume TASK_ID`。
 - **有限重试**：登录、网络、Agent 退出、启动异常与漏报统一进入有限恢复流程——每个恢复周期最多执行 3 次（首次 + 最多 2 次自动重试），第 1、2 次失败后分别延迟 5 秒、30 秒（延迟记录在数据库，Worker 不持锁睡眠），第 3 次失败后任务进入 `paused` 并释放队列。分阶段成功推进开启新阶段预算；同阶段 Worker 重启、重复核实不重置；人工 `resume` 才开启新恢复周期。漏报补报与异常重试共享同一 3 次上限，不会相乘。ZCode 轮次中途因网关凭据过期（`1003 / Authorization Token已过期`）终止属于正常运行中的续跑：Worker 自动重新解析凭据并原地续接原会话（已持久化会话用 `--resume`，未取得会话标识时用 `--continue`），不计入上述 3 次失败预算；但新凭据起跑后连续快速以同类过期失败终止时会停止自动恢复并直接进入 `paused`（`credential_expired`）。`worktree_not_clean` 等待处理同样按有限尝试收敛，预算耗尽进入 `paused` 后不因工作区后来变干净而自动重启。Git 基线漂移、计划快照不一致、提交核实歧义等重执行无法解决的问题在确认进程停止后直接 `paused` 并给出修复指引，不消耗重试预算。
 - **恢复**：`resume` 支持 `paused` 与既有 `blocked/unknown` 任务；`queued/running/completed/cancelled` 拒绝恢复（`cancelled` 不再有 `worktree_not_clean` 例外）。恢复先核实停止收尾、活进程、输入快照、上报与 Git 基线（基线被后续任务移离时返回 `resume_not_ready` 并保持 `paused`），核实通过后原子清理阻塞标记、重置预算、排到该项目**当前队尾**（不抢占 running、不倒插等待任务，保留原 task_id 与不可变 `seq`）。重复 resume 不会再追加队列或重置预算。有会话则续接同一会话；实现阶段缺会话时从不可变方案与已核实事实开新会话；commit 阶段缺会话时建立只补报剩余提交消息的新会话。因写入停止核验超时进入 `blocked`（`agent_processes_alive`）的任务在进程组仍存活时保持阻塞；进程组退出后 Daemon 自动按同一核实表 requeue（已有有效 `committed` 报告则直接进入 `finalize` 并复用原提交），无需人工 `resume`。
 - **工作区一致性**：实现上报自动记录实际变更与候选树；提交时必须保持内容、HEAD、分支与仓库身份一致。自测产生的临时文件应按项目规则忽略或处理后再报，实现上报的 `no_change` 必须与实际 Git 状态一致。
