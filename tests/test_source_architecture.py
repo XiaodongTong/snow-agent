@@ -382,6 +382,8 @@ INDEPENDENT_MODULES = [
             "agent_session_schema",
             "agent_session_store",
             "agent_sessions",
+            "agent_worktree",
+            "agent_worktree_include",
             "model_adapter_base",
             "model_anthropic",
             "model_messages",
