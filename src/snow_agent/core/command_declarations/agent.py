@@ -420,13 +420,16 @@ AGENT_RUN = _leaf(
     usage=(
         "snow-agent agent run [PROMPT] [--goal [--check CMD]...]"
         " [--config PATH] [--model ID] [--reasoning LEVEL] [--cwd PATH]"
-        " [--continue | --session ID]"
+        " [--continue | --session ID] [--steer-socket PATH]"
     ),
     details=(
         "Pass one quoted prompt or redirect UTF-8 text on stdin. An explicit"
         " prompt takes precedence. Without one, both modes read non-terminal"
         " stdin through EOF. Use -- before a prompt starting with a dash."
         " Goal-specific options require --goal."
+        ' With --steer-socket, send one JSON line {"type":"steer","text":"..."}'
+        ' per local connection during a running turn. A reply of {"ok":true}'
+        " confirms inbox delivery. This option cannot be combined with --goal."
         " Consumes the same turn events as the TUI but renders only the final"
         " answer and the files the turn changed. The model has the Glob, Grep,"
         " Read, Write and Edit file tools plus Bash shell execution with the"
@@ -493,6 +496,7 @@ AGENT_RUN = _leaf(
         ),
     ),
     options=(
+        _value("--steer-socket", "PATH", "Local Unix socket for live instructions (0600)."),
         _value(
             "--reasoning", "LEVEL",
             "Thinking level for this task or goal worker, from agent models reasoning_levels."

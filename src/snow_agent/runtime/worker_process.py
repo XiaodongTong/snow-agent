@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import time
+from pathlib import Path
 from typing import Any
 
 from ..core import agent_adapters, task_locks
@@ -71,6 +72,13 @@ class AdoptedAgentProcess(agent_adapters.AgentProcess):
     and stop the round without owning the original Popen handle. The stop
     ladder comes from the task's adapter (Antigravity wants SIGINT first).
     """
+
+    steer_socket: Path | None = None
+
+    def steer(self, text: str) -> bool:
+        from ..core.agent_steer import send
+
+        return self.steer_socket is not None and send(self.steer_socket, text)
 
     def __init__(self, pgid: int, stop_sequence: tuple[tuple[int, float], ...]) -> None:
         super().__init__()

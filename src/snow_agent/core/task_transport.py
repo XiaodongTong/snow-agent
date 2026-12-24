@@ -24,7 +24,7 @@ from .task_store import new_request_id
 
 RPC_SCHEMA_VERSION = 1
 # What a paired (remote) connection may execute: the delegation/task surface.
-REMOTE_OPS = ("submit", "targets", "list", "show", "cancel", "resume", "pause", "delete")
+REMOTE_OPS = ("submit", "targets", "list", "show", "append", "cancel", "resume", "pause", "delete")
 # The local CLI additionally serves the model catalog locally.
 ALL_OPS = REMOTE_OPS + ("models",)
 _MAX_ATTEMPTS = 3
@@ -89,6 +89,12 @@ def local_dispatch(op: str, params: dict[str, Any]) -> dict[str, Any]:
         }
     if op == "show":
         return delegation.show_task(params["task_id"], store=store)
+    if op == "append":
+        from .task_addenda import append_instruction
+
+        return append_instruction(
+            store, params["task_id"], params.get("message"), request_id=params.get("request_id"),
+        )
     if op == "cancel":
         return delegation.cancel_task(params["task_id"], store=store)
     if op == "resume":
@@ -140,7 +146,7 @@ def dispatch_rpc_request(
                     " or use one of: " + ", ".join(allowed_ops) + ".",
                 ),
             )
-        if op == "submit":
+        if op in ("submit", "append"):
             params = {**params, "request_id": request.get("request_id")}
         try:
             payload = local_dispatch(op, params)

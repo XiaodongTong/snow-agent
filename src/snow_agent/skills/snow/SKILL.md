@@ -105,7 +105,7 @@ result to land on the branch you started from.
 1. `snow-agent --help` — top-level capabilities
 2. `snow-agent delegate --help`, then `snow-agent delegate submit --help` —
    submit a plan
-3. `snow-agent task --help` — list / show / cancel / pause / delete /
+3. `snow-agent task --help` — list / show / append / cancel / pause / delete /
    resume / report
 4. `snow-agent daemon status` — check the execution host's daemon locally.
    Starting a daemon requires explicit user authorization. If it is stopped
@@ -113,6 +113,11 @@ result to land on the branch you started from.
 5. Prefer `--json` when you need structured output
 
 Layered `--help` is the source of truth for arguments, errors, and next steps.
+
+When the user adds or corrects an instruction after submission, use
+`snow-agent task append TASK_ID --message "..." [--host HOST]` for `snow` and
+`zcode`. This preserves the work in progress. Do not pause and resubmit to
+make a correction. Check `task show TASK_ID --json` for pending instructions.
 
 ## Explicit coding delegation
 

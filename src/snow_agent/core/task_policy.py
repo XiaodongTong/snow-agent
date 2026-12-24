@@ -73,6 +73,7 @@ NON_RETRYABLE_REASONS = frozenset(
         "repository_set_changed",
         "baseline_drift",
         "plan_snapshot_mismatch",
+        "addendum_snapshot_mismatch",
         "project_not_git",
         "submodule_unsupported",
         "git_operation_in_progress",

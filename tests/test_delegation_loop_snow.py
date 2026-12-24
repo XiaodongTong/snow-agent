@@ -152,3 +152,98 @@ def test_snow_cancel_stops_tool_process_group(harness, tmp_path):
         _wait_pid_gone(child)
     finally:
         endpoint.stop()
+
+
+@pytest.mark.parametrize("adopt", [False, True])
+def test_live_instruction_during_bash_keeps_attempt(harness, tmp_path, adopt):
+    import os
+    import signal
+    import time
+
+    from snow_agent.core import task_ipc
+    from snow_agent.core.errors import SnowError
+
+    class SteerEndpoint(CodingEndpoint):
+        def chat_stream_chunks(self, body):
+            if len(self.chat_requests) == 1:
+                command = ('touch "$SNOW_TASK_DIR/ready" && '
+                           'while ! test -f "$SNOW_TASK_DIR/go"; do sleep 0.05; done')
+                return [
+                    _sse_delta({"tool_calls": [{
+                        "index": 0, "id": "call-wait", "type": "function",
+                        "function": {"name": "Bash", "arguments": json.dumps({"command": command})},
+                    }]}),
+                    _sse_delta({}, finish_reason="tool_calls"), "data: [DONE]\n\n",
+                ]
+            if "only test changes" in body["messages"][-1]["content"]:
+                return super().chat_stream_chunks(self.chat_requests[0])
+            return super().chat_stream_chunks(body)
+
+    repo = make_repo(tmp_path / "repo")
+    endpoint = SteerEndpoint()
+    try:
+        _configure(harness, endpoint)
+        task_id = services.submit_delegation(
+            cwd=str(repo), agent="snow", task="finish this", title="Steer",
+        )["task_id"]
+        store = harness.store()
+        directory = store.task_dir(task_id)
+        deadline = time.monotonic() + 30
+        while not (directory / "ready").exists():
+            assert time.monotonic() < deadline, harness.show(task_id)
+            time.sleep(0.03)
+        first = store.active_attempt(task_id, "implement")
+        if adopt:
+            from test_delegation_recovery import kill_worker, wait_worker_replaced
+
+            task = store.get_task(task_id)
+            kill_worker(task)
+            wait_worker_replaced(harness, task_id, task["worker_pid"])
+        # Freeze polling so the early report deterministically precedes Steer.
+        pid = store.get_task(task_id)["worker_pid"]
+        os.kill(pid, signal.SIGSTOP)
+        try:
+            services.append_delegation(task_id, message="only test changes")
+            with pytest.raises(SnowError) as err:
+                task_ipc.submit_local_report(task_id, "implemented", summary="too early")
+            assert err.value.code == "addendum_pending"
+        finally:
+            os.kill(pid, signal.SIGCONT)
+        while not store.steps_for(task_id, "addendum_applied"):
+            assert time.monotonic() < deadline, harness.show(task_id)
+            time.sleep(0.03)
+        assert store.active_attempt(task_id, "implement")["agent_pid"] == first["agent_pid"]
+        (directory / "go").touch()
+        final = harness.wait_for(task_id, ("completed", "failed"), timeout_s=35)
+        assert final["state"] == "completed"
+        assert "only test changes" in endpoint.chat_requests[1]["messages"][-1]["content"]
+        assert store.steps_for(task_id, "addendum_applied")[0]["detail"]["mode"] == "steer"
+        assert [(a["kind"], a["state"]) for a in store.attempts_for(task_id, "implement")] == [
+            ("start", "done"),
+        ]
+    finally:
+        endpoint.stop()
+
+
+def test_snow_instruction_before_start(harness, tmp_path):
+    from snow_agent.core import delegation
+
+    repo = make_repo(tmp_path / "repo")
+    endpoint = CodingEndpoint()
+    try:
+        _configure(harness, endpoint)
+        harness.stop_daemon()
+        task_id = delegation.submit_task(
+            cwd=str(repo), agent="snow", input_text="plan", idempotency_key="queued",
+        )["task_id"]
+        services.append_delegation(task_id, message="extra tests")
+        harness.start_daemon()
+        final = harness.wait_for(task_id, ("completed", "failed"), timeout_s=35)
+        assert final["state"] == "completed"
+        prompt = endpoint.chat_requests[0]["messages"][-1]["content"]
+        assert prompt.index("extra tests") < prompt.index("Snow report (required)")
+        assert [s["detail"]["mode"] for s in harness.store().steps_for(
+            task_id, "addendum_applied",
+        )] == ["prompt"]
+    finally:
+        endpoint.stop()

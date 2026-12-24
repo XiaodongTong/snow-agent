@@ -47,7 +47,7 @@ snow-agent
 └── agent                providers | setup | models | rules | search | sessions | chat | run（Snow 内置 Agent，已交付）
 ```
 
-当前可用子树为 `help`、`init`、`skill`、`upgrade`、`host`（pair|list|show|remove|paired|unpair）、`command`（add|list|show|check|run|remove）、`exec`、`delegate`（submit|targets|models|config）、`task`（list|show|cancel|pause|delete|resume|report）、`daemon`（start|stop|status）、`agent`（providers|setup|models|rules|search|sessions|chat|run）、`job`（add|list|show|enable|disable|run-now|history|remove）、`config`（path|show）、`doctor` 与 `browser`（setup|status|connect|run|clean）；其余顶层命令（`mcp`）调用即返回 `not_available`。
+当前可用子树为 `help`、`init`、`skill`、`upgrade`、`host`（pair|list|show|remove|paired|unpair）、`command`（add|list|show|check|run|remove）、`exec`、`delegate`（submit|targets|models|config）、`task`（list|show|append|cancel|pause|delete|resume|report）、`daemon`（start|stop|status）、`agent`（providers|setup|models|rules|search|sessions|chat|run）、`job`（add|list|show|enable|disable|run-now|history|remove）、`config`（path|show）、`doctor` 与 `browser`（setup|status|connect|run|clean）；其余顶层命令（`mcp`）调用即返回 `not_available`。
 
 ### upgrade
 
@@ -100,7 +100,7 @@ snow-agent host unpair main                        # 被调用方：解除配对
 
 - 每次调用必须同时满足"来源 IP 在该配对白名单内"与"携带该配对的有效凭据"；调用方 IP 变化返回 `pairing_ip_changed`，被解除配对返回 `pairing_rejected`，未配对请求得到统一 404。
 
-- 配对只开放委派与任务操作（`delegate submit/targets`、`task list/show/cancel/pause/delete/resume`，list 透传视图与分页条件）；不存在任意命令的远程执行路径。被调用方凭据只存哈希，`host paired/unpair` 即时生效。
+- 配对只开放委派与任务操作（`delegate submit/targets`、`task list/show/append/cancel/pause/delete/resume`，list 透传视图与分页条件）；不存在任意命令的远程执行路径。被调用方凭据只存哈希，`host paired/unpair` 即时生效。
 
 - 存量配置中的 SSH 主机记录不崩溃：列出时标注已移除，使用时返回 `ssh_transport_removed` 并引导重新配对。
 
@@ -295,6 +295,7 @@ snow-agent browser clean [--session NAME] [--all] [--json]
 ```bash
 snow-agent task list --host main --cwd /workspace/repo --json
 snow-agent task show t-0000000000000000 --host main --json
+snow-agent task append t-0000000000000000 --message "补充集成测试" --host main
 snow-agent task cancel t-0000000000000000 --host main
 snow-agent task resume t-0000000000000000 --host main
 
@@ -310,6 +311,8 @@ snow-agent task report t-0000000000000000 --stage committed --evidence-file /abs
 状态为 queued/running/paused/failed/blocked/unknown/completed/cancelled，阶段为 preflight/implement/commit/finalize。持有项目队列执行权的只有 queued/running；`list` 按 `--type` 分三个视图。queue（默认）展示排队、运行和人工暂停的任务、按执行顺序排列（持槽状态按入队序号升序，`paused` 恢复时排到队尾故列在等待任务之后，按位置翻页），failed 展示可恢复的 failed/blocked/unknown，history 同时展示这些异常任务与 completed/cancelled 终态任务、按不可变创建序 seq 倒序并把热库与归档合并成一个连续 keyset 分页（默认 10 条、上限 20）。执行端热库默认保留最近 20 条终态历史，超出的最老任务自动归档到 `logs/tasks/<task_id>/`（可经 show/cancel/delete 按 ID 访问），seq 使用持久单调计数，删空热库也不复用。`coding` 在 preflight 发现既有未提交改动时先驱动 Agent 原样提交并由 Snow 校验提交树，随后由 Agent 分别上报实现完成和提交完成；回报按任务、阶段与执行轮次授权并幂等持久化，只接受当前轮次与阶段。Snow 核对上报、Agent 写入停止与 Git 状态后再结项；原生进程退出或 success 信封不等于 completed。`free` 不进入 commit。Worker 在提示词末尾追加上报说明；`task report --stage done --summary` 被接受后立即结项并释放队列，Agent 进程成功退出且尚未上报时同样结项。
 
 失败与漏报统一进入**有限恢复流程**：每个恢复周期最多执行 3 次（首次 + 最多 2 次自动重试），失败后按数据库延迟（5s、30s）排回队列，Worker 不持锁睡眠；第 3 次失败进入 `failed` 并释放项目队列，由用户 `task resume` 恢复。预算与退避持久化，daemon/Worker 重启不清零、不重复扣减；分阶段成功推进开启新阶段预算，同阶段 Worker 重启与重复核实不重置，人工 resume 才开启新恢复周期；漏报补报与异常重试共享同一 3 次上限。Git 基线漂移、提交核实歧义等重执行无法解决的问题确认进程停止后直接 `failed`（不消耗预算），进程组核验超时仍以 `agent_processes_alive` 阻塞、由 Daemon 在进程组退出后自动重审。Agent 负责实现阶段的自测；失败处理后 `resume` 续接同一会话完成实现或上报。`resume` 先核实记录的事实（进程、回报、Git 基线）再从确认阶段续接，已保存的补丁在工作区锁内恢复，HEAD 推进时重新核实实现；核实通过后排到项目**当前队尾**（保留原 task_id 与不可变 seq），核实不能续接时返回 `resume_not_ready` 并保持原状态。实现阶段缺少原生会话且无有效上报时，从不可变方案与已核实事实开新会话；commit 阶段缺会话时建立只补报剩余提交消息的新会话。queued/running/completed/cancelled 状态不能 resume（cancelled 不再有例外），归档终态同样不能 resume。preflight 发现受管仓库（含未被忽略的嵌套仓库）有未提交变更时先启动最多 2 轮独立预提交轮次由 Agent 原样提交（若提交内容与 preflight 候选树或分支祖先不符则以 `pending_commit_mismatch` 直接 failed）；若多轮后仍有未提交变更，任务以 `worktree_not_clean` 进入有限重试并最终 `failed`，Snow 不 reset/clean/stash；预算耗尽后不因工作区变干净而自动重启，清理后 `task resume` 续接。
+
+`task append` 支持 `snow` 和 `zcode` 的两种工作流。执行端在同一写事务内检查阶段并记录追加指令，按任务和 RPC 请求 ID 去重。排队、预检和暂停任务在下一实现轮按序接收，运行中的 Snow 接收 Steer，ZCode 停止当前轮后续接。追加保留改动和重试预算。上报时检查对应轮次是否已接收全部指令，提交时复查已接受的实现报告所属轮次，free 成功退出时复查最新实现轮。仍有待应用指令时继续实现。`task show.addenda` 展示序号和应用状态。
 
 `pause`、`cancel`、`delete` 共用统一停止流程：先持久化请求，停止本任务的 Agent 与可写工具子进程并核实写入结束；有本任务产生的未提交变更时按冻结基线程序回滚（保留用户原有改动、任务外改动与已完成提交），无法归属（preflight 未冻结基线、HEAD 偏离基线）时返回 `stop_rollback_unsafe` 并保留请求待重试。`paused` 不自动重启、不占队列；取消对排队/暂停任务直接生效，completed 可补取消（记录 `previous_state`），重复取消幂等；删除移除任务与从表、任务目录及归档（保留工作区与 Git 提交），幂等键转墓碑（同键重提返回 `task_deleted`）。没有活 Worker 时由执行端直接完成停止，daemon 停止调度也可受理。
 
@@ -340,7 +343,7 @@ snow-agent delegate submit --cwd /workspace/repo --agent codex --title '修复�
 - `coding` 固定流程：启动检查（若发现既有未提交改动，先由 Agent 在独立轮次中原样提交并经 Snow 校验树与祖先关系，再冻结干净基线）→ 新 Agent 会话先按最新源码审视方案、实现并自测 → implemented 当场校验并记录 Git 快照 → 续接同任务会话生成提交信息 → committed 当场校验并提交 Git → Snow 核对进程与 Git，并把核实提交合回交付分支后结项。提交阶段沿用当前候选，失败时按任务的候选顺序切换。交付仓库从 `--cwd` 所属仓库起按该仓库的忽略规则确定：被忽略目录不进入，其中的 Git 仓库不绑定、不监控、不提交、不合回、不回滚；未被忽略的嵌套仓库仍交付，且不再扫描其内部。父仓库忽略的独立子仓库要另行把 `--cwd` 指到该仓库。未被忽略的 detached HEAD 返回 `delivery_target_unverified`。任务执行期间受管仓库产生的新提交（`HEAD` 推进）不阻塞主线任务上报与提交。
 - `free` 把调用方提示词原样交给所选 Agent，并在末尾追加固定上报说明。做完执行 `task report TASK_ID --stage done --summary`，接受后结项；进程成功退出且尚未上报时同样结项。不要求干净工作区，不进入 commit 阶段，不创建 git commit。Agent 按提示词写出的报告文件是调用方要的产物，不是 Snow 受控提交。
 - 任务提示中的上报命令按执行设备的安装形态渲染 CLI 入口：正式安装（PyPI wheel、`uv tool install`/`pipx` 等非 editable 安装）写入全局命令名 `snow-agent`（与同包提供的 `snow` 入口等价；提示词保持单一规范名），Agent 进程继承 daemon 环境解析到同一全局入口；源码 editable 安装（开发 checkout）绑定当前解释器以 `<解释器> -m snow_agent` 调用，保证上报命令与执行端 daemon 运行同一份代码，不受 PATH 上发布版本影响。
-- `coding` 下各目标共用英文的预提交、实现、提交、漏报补报提示词。预提交轮次只提交启动前已存在的改动、不附带方案且不持久化为任务会话；实现、提交、补报提示词提供目标、要求和 CLI 上报入口。`free` 不使用这些阶段提示词；调用方提示词原样保留，Worker 只在末尾追加上报说明。实现前对照当前代码审视方案，保持目标与验收标准，按现状调整实施细节，自测通过，同步相关测试、文档与指令 harness，保留原方案，不自行 `git commit`。补报续接原会话并提供实现方案路径，已完成工作不重做；未完成先实现并自测。提交轮只整理实际改动的 commit message，不再改代码或原方案。
+- `coding` 下各目标共用英文的预提交、实现、提交、漏报补报提示词。预提交轮次只提交启动前已存在的改动、不附带方案且不持久化为任务会话；实现、提交、补报提示词提供目标、要求和 CLI 上报入口。`free` 不使用这些阶段提示词；调用方提示词原样保留，Worker 在上报说明前按需并入追加指令。实现前对照当前代码审视方案，保持目标与验收标准，按现状调整实施细节，自测通过，同步相关测试、文档与指令 harness，保留原方案，不自行 `git commit`。补报续接原会话并提供实现方案路径，已完成工作不重做；未完成先实现并自测。提交轮只整理实际改动的 commit message，不再改代码或原方案。
 - 上报字段、约束与示例由 `task report --help` 提供，完整使用方式见 [CLI 使用指南](cli-usage.md#5-阶段上报由执行-agent-或本机-shell-调用)。`free` 用 `--stage done --summary` 结项；`coding` 的 implemented 可以用 `--summary`，也可以提交含方案审视与自测结论的证据文件。CLI 自动捕获仓库变更；提交上报提供 commit message，CLI 当场校验并完成提交，自动记录哈希。缺漏和状态冲突必须在调用当场报错并给出可操作的修复建议，通过后才返回成功。同一任务的等价上报再提交一次会被接受或明确返回已完成。
 
 - 项目队列由执行端维护，以设备身份 + 仓库公共目录 + 提交时绑定的交付分支为键。原工作区、其子目录、以及 `--deliver-from` 指向同一分支的隔离 worktree 共用一条 FIFO；不同分支可各自排队，重叠仓库仍不并发写入。B 完成或退出队列后，C 在独立新会话中读取当前源码。执行失败、交付冲突和状态不明的任务留在历史中，后续任务仍需取得仓库锁并确认此前的写入进程已停止。分支名、共同历史或 worktree 路径不能代替可核验的检出。
@@ -369,6 +372,7 @@ snow-agent agent run '让 tests/test_new.py 通过' --goal --check 'pytest -q te
 snow-agent agent run '从 notes/ 生成 summary.md' --goal --check 'test -s summary.md' --no-review
 ```
 
+- 普通 `agent run` 可通过 `--steer-socket PATH` 接收本地 Steer。每个连接传入一行 JSON，运行时只在活动轮次接收，答复确认已入队。该参数与 `--goal` 互斥。
 - **模型请求恢复**：SDK 向 Core 提供限额类别与期限，轮次在完整的工具调用 / 结果边界重试。会话库以独立的待恢复记录保存限额预算和协议中立上下文，最终回答提交时在同一事务移除待恢复记录。CLI 与 TUI 共用恢复状态和期限。见 [模型限额恢复](cli-usage.md#模型限额恢复)。
 - **入口与能力面**：`agent` 下设 `providers | setup | models | rules | search | sessions | chat | run`。交互式终端（stdin 与 stdout 均为 TTY）直接运行 `snow-agent` 无参数即启动同一 TUI，工作区为当前目录；非交互终端输出根帮助。`agent providers` 从 models.dev 目录列出可用供应商（支持 `--filter` 与 `--refresh`）；`agent setup` 提供非交互供应商配置与模型清单拉取（`--provider` 按 id 精确、再大小写不敏感解析目录供应商；给了 `--base-url` 且等于某目录供应商的 API base 时沿用其模型元数据、显示名保持用户 slug；API key 经 `--api-key-stdin` 从 stdin 读取或 `--api-key-file` 指定文件，支持 `--dry-run` 仅拉取模型与原子写入 `models.yaml`）；`agent models` 只读模型配置元数据（id、provider、provider_name、protocol、上游 model、reasoning、default 标记、配置路径），不读密钥文件、不访问网络；`agent search` 管理 `WebSearch` 的搜索 provider 凭据（`list` 列出已接入的 provider 及配置状态与默认标记，`add --provider ID` 配合 `--api-key-stdin` 或 `--api-key-file` 添加或更新凭据，`default PROVIDER` 指定默认，`remove PROVIDER` 删除），全部离线、不读取密钥内容，「支持的 provider」列表由已接入的 provider 组件生成；`agent chat` 打开交互式 TUI（无可读模型配置时先走首跑引导向导）；`agent run [PROMPT]` 优先使用一个位置参数，否则从非终端标准输入读到 EOF。默认前台执行并在交付后台结果后输出末轮答案与改动文件清单。两种输入均可加 `--goal [--check CMD]... [--no-review] [--max-rounds N] [--max-stalls N] [--max-duration DUR] [--check-timeout SEC] [--reviewer-model ID]` 运行迭代目标闭环直到验收通过或触达护栏。Goal 专属选项要求同时给出 `--goal`。普通任务和 Goal Worker 可用 `--reasoning` 指定 `agent models --json` 的 `reasoning_levels` 中的档位。两者均支持 `--continue` / `--session ID` 恢复持久化会话。TUI 与 `agent run` 消费同一 `AgentSession` 轮次事件流。`agent sessions` 管理内置 Agent 的持久化会话（`list` 键集分页与 `--cwd` 过滤、`show` 轮次概览与 `--messages` 完整消息、`delete` 独占锁下删除），与委派任务命令分属完全独立的存储域。
 
@@ -465,7 +469,7 @@ snow-agent agent run '从 notes/ 生成 summary.md' --goal --check 'test -s summ
 
 **P0 — 命令复用/设备配对/基础 Scheduler**：`help`、`init`、`host`、`exec`、`command`、`job`、`task` 最小集、`daemon`、`config`、`doctor`。其中 `help`、`init`、`skill`、`upgrade`、`host`（配对）、`command`、`exec`（本机）、委派链路 `task`、`daemon`（含 `--port` 监听）、内置 Agent `agent`、浏览器自动化 `browser` 与运维自动化三件套 `job`、`config`、`doctor` 均已交付（`job` 为 interval/cron 采集-粗筛-动作闭环，`config` 只读脱敏，`doctor` 八域离线诊断树，`browser` 托管 `@playwright/cli` 与真实 Chrome 附着）。验收为外部 Agent 只靠帮助完成设备配对、跨设备委派、持久命令注册、Job 创建与任务查询。
 
-**P1 — 持久委派与项目串行流程（已交付）**：任务持久化（SQLite）、Daemon/Worker 双进程、内部项目队列、preflight 既有改动自动提交、分阶段上报、有限补报循环与崩溃恢复；已交付 Snow / Codex / OpenCode / Claude Code / Antigravity / ZCode / Grok Build 七个 Adapter，跑通实现与自测 → CLI 校验上报 → CLI 受控提交 → 核验 → 下一任务闭环。`--workflow` 默认 `coding`（兼容旧名 `code-change`）；`free` 对全部目标只运行提示词并在末尾追加上报说明、不进入提交阶段。查看与恢复收敛到 task list/show/cancel/resume。验收分两层：完整本机闭环场景矩阵（单任务、同项目 B/C 串行、漏报补报同会话续接、无变更结项、查询与取消、崩溃恢复）以脚本化假 CLI（conftest 的 `fake_opencode_bin` / `fake_claude_bin` / `fake_agy_bin` / `fake_zcode_bin` / `fake_cursor_bin` / `fake_grok_bin`）驱动真实 daemon/Worker/SQLite/IPC 纳入 pytest，共享矩阵在 `tests/_agent_matrix.py`；Codex 已以当前契约通过真实 CLI 的单任务与无变更闭环，其他目标的当前契约真实闭环仍待逐个补测（见 [docs/design.md](design.md)）。幂等键去重与崩溃恢复经同一设施验证；HTTP 配对转发经本机回环双部署与 CLI 双设备端到端验收。
+**P1 — 持久委派与项目串行流程（已交付）**：任务持久化（SQLite）、Daemon/Worker 双进程、内部项目队列、preflight 既有改动自动提交、分阶段上报、有限补报循环与崩溃恢复；已交付 Snow / Codex / OpenCode / Claude Code / Antigravity / ZCode / Grok Build 七个 Adapter，跑通实现与自测 → CLI 校验上报 → CLI 受控提交 → 核验 → 下一任务闭环。`--workflow` 默认 `coding`（兼容旧名 `code-change`）；`free` 对全部目标只运行提示词并在末尾追加上报说明、不进入提交阶段。用 `task list/show/append/cancel/pause/delete/resume` 查看和管理任务。验收分两层：完整本机闭环场景矩阵（单任务、同项目 B/C 串行、漏报补报同会话续接、无变更结项、查询与取消、崩溃恢复）以脚本化假 CLI（conftest 的 `fake_opencode_bin` / `fake_claude_bin` / `fake_agy_bin` / `fake_zcode_bin` / `fake_cursor_bin` / `fake_grok_bin`）驱动真实 daemon/Worker/SQLite/IPC 纳入 pytest，共享矩阵在 `tests/_agent_matrix.py`；Codex 已以当前契约通过真实 CLI 的单任务与无变更闭环，其他目标的当前契约真实闭环仍待逐个补测（见 [docs/design.md](design.md)）。幂等键去重与崩溃恢复经同一设施验证；HTTP 配对转发经本机回环双部署与 CLI 双设备端到端验收。
 
 **P2 — 统一入口与高级自主协作**：Snow 自有 Agent Loop/TUI 与 Goal 闭环已交付（`agent`，见第 12 节）；其余按实际需求逐个增加已验收 Adapter，提供 stdio MCP、增强能力描述、额度感知与安全路由；固定流程积累实践后再评估工作流配置化。CLI/MCP/Agent 复用同一 Core；不依赖 Snow 自身 LLM 才能使用 Delegate。
 

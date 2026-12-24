@@ -18,7 +18,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from . import task_checkpoint, task_contract, task_git, task_socket
+from . import task_addenda, task_checkpoint, task_contract, task_git, task_socket
 from .errors import SnowError
 from .task_policy import is_free_workflow
 from .task_store import TERMINAL_STATES, TaskStore, sha256_hex
@@ -181,7 +181,8 @@ def load_accepted_snapshots(store: TaskStore, task_id: str) -> list[dict[str, An
 def implementation_ready(store: TaskStore, task_id: str) -> bool:
     try:
         load_accepted_snapshots(store, task_id)
-        return True
+        report = store.latest_report(task_id, "implemented")
+        return not task_addenda.pending(store, task_id, report and report["attempt_id"])
     except SnowError:
         return False
 
@@ -334,6 +335,8 @@ def handle_report(
             "invalid_stage", "This report does not match the running task stage.",
             next_steps=("Check 'snow-agent task show TASK_ID' and report the current stage.",),
         )
+    if stage == "implemented":
+        task_addenda.require_applied(store, task_id, attempt_id)
     task_dir = store.task_dir(task_id)
     if not isinstance(evidence, str) or not evidence or not _inside(Path(evidence), task_dir):
         raise SnowError(
@@ -375,10 +378,6 @@ def handle_report(
     if stage == "implemented":
         snapshots = _check_workspace_baselines(store, task)
         task_contract.validate_implemented_evidence(data, snapshots=snapshots)
-        store.add_step(task_id, "implement", "implementation_accepted", {
-            "evidence_sha256": digest,
-            "snapshots": [snapshot.to_dict() for snapshot in snapshots.values()],
-        })
     else:
         message = task_contract.validate_committed_evidence(data)
         _commit_report(store, task_id, attempt_id, message)
@@ -392,11 +391,43 @@ def handle_report(
         os.fsync(handle.fileno())
     os.replace(tmp, persisted)
     os.chmod(persisted, 0o600)
+    if stage == "implemented":
+        return _record_implementation(
+            store, task_id, attempt_id, digest, str(persisted), snapshots, require_active=True,
+        )
     report, _ = store.record_report(
         task_id=task_id, attempt_id=attempt_id, stage=stage,
         evidence_sha256=digest, evidence_path=str(persisted),
     )
     return _receipt(report)
+
+
+def _record_implementation(
+    store: TaskStore, task_id: str, attempt_id: str, digest: str, path: str,
+    snapshots: dict[str, task_git.RepoSnapshot], *, require_active: bool,
+) -> dict[str, Any]:
+    # Keep Git and file I/O outside the writer. Revalidate the binding and
+    # publish the receipt and authorization together, serialized with append.
+    with store.transaction() as tx:
+        attempt = tx.get_attempt(attempt_id)
+        if require_active and attempt["state"] != "active":
+            raise SnowError("stale_attempt", "The execution round is no longer active.")
+        if tx.latest_step(task_id, "addendum") and (
+            attempt["state"] == "aborted"
+            or task_addenda.latest_attempt_id(tx.attempts_for(task_id, "implement")) != attempt_id
+        ):
+            raise SnowError("stale_attempt", "The execution round was interrupted.")
+        task_addenda.require_applied(tx, task_id, attempt_id)
+        report, created = tx.record_report(
+            task_id=task_id, attempt_id=attempt_id, stage="implemented",
+            evidence_sha256=digest, evidence_path=path,
+        )
+        if created:
+            tx.add_step(task_id, "implement", "implementation_accepted", {
+                "evidence_sha256": digest,
+                "snapshots": [snapshot.to_dict() for snapshot in snapshots.values()],
+            })
+        return _receipt(report)
 
 
 def make_worker_handler(store: TaskStore):
@@ -594,7 +625,8 @@ def _submit_free(
                 f"snow-agent task report {task['task_id']} --stage done --summary \"...\"",
             ),
         )
-    return _accept_done(store, task, summary)
+    with store.transaction() as tx:
+        return _accept_done(tx, task, summary)
 
 
 def _submit_coding(
@@ -633,6 +665,9 @@ def _accept_done(store: TaskStore, task: dict[str, Any], summary: str) -> dict[s
     fresh = store.get_task(task_id)
     if fresh["state"] in TERMINAL_STATES:
         return _terminal_result(store, fresh, "done")
+    task_addenda.require_applied(
+        store, task_id, task_addenda.latest_attempt_id(store.attempts_for(task_id, "implement")),
+    )
     existing = store.latest_report(task_id, "done")
     if existing is not None:
         _finish_free(store, task_id)
@@ -681,6 +716,10 @@ def _accept_implemented_summary(
     fresh = store.get_task(task_id)
     if fresh["state"] in TERMINAL_STATES:
         return _terminal_result(store, fresh, "implemented")
+    # Bind before inspecting Git. A new round may start during validation.
+    prior = store.attempts_for(task_id, "implement")
+    attempt = prior[-1] if prior else None
+    task_addenda.require_applied(store, task_id, attempt and attempt["attempt_id"])
     if task_checkpoint.pending(store, task_id):
         raise SnowError(
             "invalid_stage", "The saved work must be restored before implementation reporting.",
@@ -694,30 +733,14 @@ def _accept_implemented_summary(
         )
     _assert_plan_intact(fresh)
     snapshots = _check_workspace_baselines(store, fresh)
-    attempt = _bind_attempt(store, fresh, "implement")
+    attempt = attempt or _bind_attempt(store, fresh, "implement")
     data = {"schema_version": task_contract.EVIDENCE_SCHEMA_VERSION, "summary": summary}
     digest, path = _write_evidence(store, task_id, attempt["attempt_id"], "implemented", data)
-    previous = store.report_for(task_id, attempt["attempt_id"], "implemented")
-    if previous is not None:
-        if previous["evidence_sha256"] != digest:
-            raise SnowError(
-                "report_conflict",
-                "A different implemented report was already accepted.",
-                next_steps=("Reuse the accepted summary, or resume if the task is paused.",),
-            )
-        _maybe_continue_commit(store, fresh)
-        return _receipt(previous)
-    report, created = store.record_report(
-        task_id=task_id, attempt_id=attempt["attempt_id"], stage="implemented",
-        evidence_sha256=digest, evidence_path=path,
+    receipt = _record_implementation(
+        store, task_id, attempt["attempt_id"], digest, path, snapshots, require_active=False,
     )
-    if created:
-        store.add_step(task_id, "implement", "implementation_accepted", {
-            "evidence_sha256": digest,
-            "snapshots": [snapshot.to_dict() for snapshot in snapshots.values()],
-        })
     _maybe_continue_commit(store, fresh)
-    return _receipt(report)
+    return receipt
 
 
 def _assert_plan_intact(task: dict[str, Any]) -> None:

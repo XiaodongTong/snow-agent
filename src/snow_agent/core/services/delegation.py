@@ -160,6 +160,13 @@ def resume_delegation(
     return remote_call(host, "resume", params)
 
 
+def append_delegation(task_id: str, *, message: str, host: str = "local") -> dict[str, Any]:
+    from ..task_addenda import validate_message
+
+    validate_message(message)
+    return remote_call(host, "append", {"task_id": task_id, "message": message})
+
+
 def pause_delegation(task_id: str, *, host: str = "local") -> dict[str, Any]:
     return remote_call(host, "pause", {"task_id": task_id})
 

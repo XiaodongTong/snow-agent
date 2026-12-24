@@ -282,6 +282,43 @@ def build_free_credential_recovery_prompt() -> str:
 
 
 # Appended by the worker onto every agent prompt. The caller's text stays intact.
+ADDENDUM_MARK = "Snow additional instructions"
+
+
+def append_instructions(prompt: str, instructions: list[tuple[int, str]]) -> str:
+    if not instructions:
+        return prompt
+    return (
+        f"{prompt}\n\n{ADDENDUM_MARK}\n"
+        "These user instructions were added after submission. They supplement the original "
+        "task and take precedence in case of conflict.\n"
+        + "\n".join(f"Instruction #{seq}:\n{text}" for seq, text in instructions)
+    )
+
+
+def build_addendum_prompt(*, task_id: str, input_path: Path, cli_argv: list[str]) -> str:
+    return (
+        f"Goal: Apply the additional instructions below and complete the plan at {input_path}.\n"
+        "Do not repeat completed work. Run and pass the required self-tests. Update relevant "
+        "harnesses, including tests, docs and instructions. Do not modify the original plan "
+        "file. Do not run git commit.\n"
+        + _report_entry(task_id, "implemented", cli_argv)
+    )
+
+
+def build_free_addendum_prompt(prompt: str) -> str:
+    return (prompt + "\n\nContinue the interrupted task from the current context. "
+            "Apply the additional instructions below without repeating completed work.")
+
+
+def build_steer_text(text: str) -> str:
+    return (
+        "The user added this instruction while the task was running. It supplements the "
+        "original task and takes precedence in case of conflict. Continue without asking "
+        "for confirmation. Complete the original task and report as required.\n\n" + text
+    )
+
+
 REPORT_NOTICE_MARK = "Snow report (required)"
 
 

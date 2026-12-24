@@ -32,6 +32,7 @@ from .commands import (
 from .config import config_paths, config_show, init_config, run_doctor
 from .daemon import daemon_start, daemon_status, daemon_stop, upgrade_package
 from .delegation import (
+    append_delegation,
     cancel_delegation,
     delegate_config,
     delegate_models,
@@ -108,6 +109,7 @@ __all__ = [
     "list_hosts",
     "list_paired_devices",
     "local_task_detail",
+    "append_delegation",
     "pause_delegation",
     "read_plan_input",
     "remove_command",

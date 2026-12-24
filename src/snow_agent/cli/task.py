@@ -104,6 +104,9 @@ def _cmd_task_show(parsed: ParsedInvocation) -> int:
         f"  end: {format_task_time(task.get('terminal_at'))}"
     )
     print(f"plan: {format_task_plan(task)}")
+    addenda = task.get("addenda") or {}
+    if addenda.get("count"):
+        print(f"addenda: {addenda['count']} total, {addenda['pending']} pending")
     print(f"queue_position: {task.get('queue_position')}")
     if task.get("archived"):
         print(f"archived: true  location: {task.get('archive_path')}")
@@ -213,6 +216,26 @@ def _cmd_task_cancel(parsed: ParsedInvocation) -> int:
     return 0
 
 
+def _cmd_task_append(parsed: ParsedInvocation) -> int:
+    result = services.append_delegation(
+        parsed.arguments["TASK_ID"], message=str(parsed.options["--message"]),
+        host=str(parsed.options.get("--host", "local")),
+    )
+    if parsed.options.get("--json"):
+        emit_json(success_envelope(result))
+        return 0
+    task_id = result["task_id"]
+    print(f"Appended instruction #{result['seq']} to task {task_id} "
+          f"({result['state']}, {result['stage']}).")
+    hints = {
+        "immediate": "The running round picks it up now.",
+        "next_round": "It is included when the next round starts.",
+        "after_resume": f"It is included after 'snow-agent task resume {task_id}'.",
+    }
+    print("  " + hints[result["delivery"]])
+    return 0
+
+
 def _cmd_task_pause(parsed: ParsedInvocation) -> int:
     result = services.pause_delegation(
         parsed.arguments["TASK_ID"], host=str(parsed.options.get("--host", "local"))
@@ -287,6 +310,7 @@ HANDLERS: dict[tuple[str, ...], Callable[[ParsedInvocation], int]] = {
     ("task", "list"): _cmd_task_list,
     ("task", "show"): _cmd_task_show,
     ("task", "cancel"): _cmd_task_cancel,
+    ("task", "append"): _cmd_task_append,
     ("task", "pause"): _cmd_task_pause,
     ("task", "delete"): _cmd_task_delete,
     ("task", "resume"): _cmd_task_resume,

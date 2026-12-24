@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import signal
+from pathlib import Path
 from typing import Any
 
 from ..core.agent_adapters import AgentStartSpec, ProbeResult
@@ -15,6 +16,7 @@ from ..core.runtime_exec import module_command
 from ._process import JsonlProcess, spawn_jsonl_agent
 
 # agent run handles SIGINT by stopping its tool processes, including background Bash.
+APPEND_MODE = "steer"
 STOP_SEQUENCE = ((signal.SIGINT, 10.0), (signal.SIGKILL, 5.0))
 
 
@@ -103,6 +105,13 @@ def selection_args(selection: ModelSelection) -> list[str]:
 class SnowProcess(JsonlProcess):
     """agent run emits one multi-line JSON envelope at turn end."""
 
+    steer_socket: Path | None = None
+
+    def steer(self, text: str) -> bool:
+        from ..core.agent_steer import send
+
+        return self.steer_socket is not None and send(self.steer_socket, text)
+
     def _read_stdout(self) -> None:
         assert self._proc.stdout is not None
         try:
@@ -146,13 +155,15 @@ class SnowAdapter:
             str(spec.cwd),
             "--json",
         )
+        if spec.steer_socket:
+            argv.extend(["--steer-socket", str(spec.steer_socket)])
         if session_id:
             argv.extend(["--session", session_id])
         # A paused request already holds the prompt and paired tool results.
         pending = session_id is not None and SessionStore().has_pending_request(session_id)
         if not pending:
             argv.extend(selection_args(spec.selection or ModelSelection()))
-        return spawn_jsonl_agent(
+        proc = spawn_jsonl_agent(
             argv,
             spec,
             product="snow",
@@ -160,6 +171,9 @@ class SnowAdapter:
             prompt_stdin=not pending,
             process_cls=SnowProcess,
         )
+        proc.steer_socket = spec.steer_socket
+        proc.prompt_delivered = not pending
+        return proc
 
 
 Adapter = SnowAdapter

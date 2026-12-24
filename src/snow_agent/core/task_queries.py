@@ -10,6 +10,7 @@ from typing import Any
 
 from . import (
     agent_adapters,
+    task_addenda,
     task_archive,
     task_checkpoint,
     task_contract,
@@ -368,6 +369,10 @@ def task_view(
             "queue_position": queue_position(effective_store, task),
             "blocked_by": blocked_by if task["state"] == "queued" else None,
             "workspace_occupied": occupied,
+            "addenda": task_addenda.summary(
+                effective_store.steps_for(task["task_id"]),
+                effective_store.attempts_for(task["task_id"], "implement"),
+            ),
             "retry": _retry_view(task),
             "session": _session_view(effective_store, task),
             "plan_adjustments": _adjustments_view(effective_store, task),
@@ -683,7 +688,7 @@ def list_tasks(
 def _archived_snapshots(directory: Path) -> dict[str, Any]:
     data: dict[str, Any] = {}
     for name in (
-        "task", "attempts", "reports", "repos", "steps", "delivery_targets", "request",
+        "task", "attempts", "reports", "repos", "delivery_targets", "request",
     ):
         path = directory / f"{name}.json"
         try:
@@ -697,7 +702,7 @@ def archived_task_view(store: TaskStore, manifest: dict[str, Any]) -> dict[str, 
     """The public view of one archived task (hot-store-free)."""
     directory = task_archive.task_archive_dir(store, manifest["task_id"])
     snapshots = _archived_snapshots(directory)
-    steps = snapshots.get("steps") or []
+    steps = task_archive.archived_steps(directory)
     commits = [
         {
             "repo": step["detail"]["repo"],
@@ -734,6 +739,7 @@ def archived_task_view(store: TaskStore, manifest: dict[str, Any]) -> dict[str, 
         "stage": manifest.get("stage"),
         "archived": True,
         "archive_path": str(directory),
+        "addenda": task_addenda.summary(steps, snapshots.get("attempts") or []),
         "started_at": manifest.get("started_at"),
         "terminal_at": manifest.get("terminal_at"),
         "title": manifest.get("title"),

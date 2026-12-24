@@ -33,6 +33,9 @@ def task_rows(task: dict[str, Any]) -> list[Text]:
         ("Project", task["project"]),
         ("Plan", task.get("source_path")),
     ]
+    addenda = task.get("addenda") or {}
+    if addenda.get("count"):
+        fields.append(("Addenda", f"{addenda['count']} total, {addenda['pending']} pending"))
     for target in task.get("delivery") or []:
         branch = target.get("branch")
         if target.get("repo") and target["repo"] != task["project"]:

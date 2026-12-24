@@ -386,3 +386,71 @@ def test_report_help_documents_the_local_commands(capsys):
     assert "tests_passed" in text
     assert "commit_message" in text
     assert "not required" in text
+
+
+def test_instruction_gate_and_recovery(report_task, capsys, monkeypatch):
+    from snow_agent.core import services, task_addenda
+    from snow_agent.core.errors import SnowError
+
+    store, task_id, repo, _ = report_task
+    store.update_task(task_id, agent="snow")
+    (repo / "new").write_text("first")
+    services.append_delegation(task_id, message="extra")
+    rc, result = report(store, task_id, "implemented", implemented(), capsys)
+    assert rc and result["error"]["code"] == "addendum_pending"
+    monkeypatch.delenv("SNOW_TASK_SOCKET")
+    rc, result = report(store, task_id, "implemented", implemented(), capsys)
+    assert rc and result["error"]["code"] == "addendum_pending"
+    with pytest.raises(SnowError) as err:
+        task_ipc.submit_local_report(task_id, "implemented", summary="done", store=store)
+    assert err.value.code == "addendum_pending"
+    attempt = store.active_attempt(task_id, "implement")
+    task_addenda.record_applied(store, attempt, 1, "steer")
+    assert task_ipc.submit_local_report(task_id, "implemented", summary="done")["ok"]
+    assert delegation._implementation_ready(store, task_id)
+    with pytest.raises(SnowError) as err:
+        services.append_delegation(task_id, message="too late")
+    assert err.value.code == "append_stage_not_allowed"
+    store.update_task(task_id, state="queued")
+    services.append_delegation(task_id, message="next")
+    store.update_task(task_id, state="running")
+    assert not delegation._implementation_ready(store, task_id)
+    assert delegation.verify_task(store.get_task(task_id), store=store)["stage"] == "implement"
+
+
+def test_append_during_report_validation(report_task, monkeypatch):
+    from snow_agent.core import services
+    from snow_agent.core.errors import SnowError
+
+    store, task_id, _, _ = report_task
+    store.update_task(task_id, agent="zcode")
+    check = task_ipc._check_workspace_baselines
+
+    def race(*args):
+        snapshots = check(*args)
+        services.append_delegation(task_id, message="after validation")
+        return snapshots
+
+    monkeypatch.setattr(task_ipc, "_check_workspace_baselines", race)
+    with pytest.raises(SnowError) as err:
+        task_ipc.submit_local_report(task_id, "implemented", summary="done")
+    assert err.value.code == "addendum_pending"
+    assert not store.latest_step(task_id, "implementation_accepted")
+    assert not store.latest_report(task_id, "implemented")
+
+
+def test_free_done_checks_latest_instruction_round(report_task):
+    from snow_agent.core import services, task_addenda
+    from snow_agent.core.errors import SnowError
+
+    store, task_id, _, round_at = report_task
+    store.update_task(task_id, agent="snow", workflow="free")
+    services.append_delegation(task_id, message="extra")
+    task_addenda.record_applied(store, store.active_attempt(task_id, "implement"), 1, "steer")
+    latest = round_at("implement")
+    with pytest.raises(SnowError) as err:
+        task_ipc.submit_local_report(task_id, "done", summary="done")
+    assert err.value.code == "addendum_pending"
+    task_addenda.record_applied(store, latest, 1, "prompt")
+    assert task_ipc.submit_local_report(task_id, "done", summary="done")["ok"]
+    assert store.get_task(task_id)["state"] == "completed"

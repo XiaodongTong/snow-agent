@@ -30,6 +30,7 @@ import plistlib
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -51,6 +52,7 @@ from ..core.model_selection import ModelSelection, validate_for_agent
 from ._process import JsonlProcess, spawn_jsonl_agent
 
 AGENT_NAME = "zcode"
+APPEND_MODE = "interrupt"
 STOP_SEQUENCE = ((signal.SIGTERM, 10.0), (signal.SIGKILL, 5.0))
 # Deployment parameter for non-bundle installs (and tests): an explicit
 # override wins even when it points at a missing file, so a wrong value fails
@@ -365,6 +367,26 @@ def _state_dir() -> Path:
     if base:
         return Path(base).expanduser() / ".zcode" / "v2"
     return Path(STATE_DIR_RELATIVE).expanduser()
+
+
+def running_session(pid: int, cwd: Path) -> str | None:
+    """Only trust a unique live presence for this process in this checkout."""
+    db = _state_dir().parent / "cli" / "db" / "db.sqlite"
+    try:
+        conn = sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.1)
+        try:
+            rows = conn.execute(
+                "SELECT DISTINCT s.id FROM session_runtime_presence p"
+                " JOIN session s ON s.id=p.session_id WHERE p.process_id=? AND s.directory=?"
+                " LIMIT 2", (pid, str(cwd)),
+            ).fetchall()
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError, ValueError):
+        return None
+    if len(rows) == 1 and isinstance(rows[0][0], str) and rows[0][0]:
+        return rows[0][0]
+    return None
 
 
 def _read_json_optional(path: Path) -> dict[str, Any] | None:
