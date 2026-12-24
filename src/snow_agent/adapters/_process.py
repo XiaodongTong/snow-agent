@@ -75,6 +75,10 @@ class JsonlProcess(AgentProcess):
             except json.JSONDecodeError:
                 continue
             if isinstance(event, dict):
+                if event.get("type") == "error" or event.get("event") == "error" or (
+                    event.get("type") == "result" and event.get("is_error") is True
+                ):
+                    self.events.put({"type": "turn.failed"})
                 self._handle_event(event)
 
     def _read_stderr(self) -> None:

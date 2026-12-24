@@ -381,6 +381,51 @@ class Worker(_PendingRounds):
 
     # ---- agent rounds -----------------------------------------------------------
 
+    def _advance_model(self, reason: str) -> bool:
+        """Consume a configured fallback only after a failed launch or settled round."""
+        task_dir = self.store.task_dir(self.task_id)
+        choices = model_selection.read_candidates(task_dir)
+        if len(choices) < 2:
+            return False
+        task = self.store.get_task(self.task_id)
+        self._check_stop(task)
+        if delegation.task_completed(self.store, self.task_id):
+            return False
+        if task["agent"] in ("zcode", "snow"):
+            # These sessions can carry a pinned plan or a pending model request.
+            self.store.update_task(self.task_id, session_id=None)
+        if task["agent"] == "zcode":
+            (task_dir / "zcode-model.json").unlink(missing_ok=True)
+        model_selection.write_selection(task_dir, choices[1], choices[2:])
+        self.store.add_step(self.task_id, task["stage"], "model_fallback", {
+            "reason": reason, "from": choices[0].to_json(), "to": choices[1].to_json(),
+        })
+        return True
+
+    def _start_agent(
+        self, spec: agent_adapters.AgentStartSpec, session_id: str | None = None,
+        continue_latest: bool = False,
+    ) -> agent_adapters.AgentProcess:
+        adapter = self._adapter()
+        while True:
+            self._check_stop()
+            spec.selection = model_selection.read_selection(spec.task_dir)
+            try:
+                if session_id:
+                    return adapter.resume(session_id, spec)
+                if continue_latest and hasattr(adapter, "continue_latest"):
+                    return adapter.continue_latest(spec)
+                return adapter.start(spec)
+            except SnowError as err:
+                if err.code not in {
+                    "agent_model_invalid", "agent_model_unavailable", "model_unknown",
+                    "model_unavailable", "model_not_in_catalog", "agent_account_unavailable",
+                } or not self._advance_model(err.code):
+                    raise
+                if session_id:
+                    session_id = self.store.get_task(self.task_id).get("session_id")
+                continue_latest = False
+
     def _launch_round(
         self,
         task: dict[str, Any],
@@ -439,16 +484,9 @@ class Worker(_PendingRounds):
             prompt=task_contract.append_report_notice(prompt, task, stage, self.store),
             env=self._agent_env(attempt, token),
             attach=Path(task["input_path"]) if task.get("input_path") else None,
-            selection=model_selection.read_selection(self.store.task_dir(self.task_id)),
         )
-        adapter = self._adapter()
         session_id = task.get("session_id") if use_task_session else None
-        if session_id:
-            proc = adapter.resume(session_id, spec)
-        elif continue_latest and hasattr(adapter, "continue_latest"):
-            proc = adapter.continue_latest(spec)
-        else:
-            proc = adapter.start(spec)
+        proc = self._start_agent(spec, session_id, continue_latest)
         started = process_start_time(proc.pid) if proc.pid else None
         expires_at = getattr(proc, "credential_expires_at", None)
         self.store.update_attempt(
@@ -594,7 +632,7 @@ class Worker(_PendingRounds):
                         break
                     if event.get("type") == "turn.failed":
                         turn_failed = True
-                return (rc if rc is not None else 1) if turn_failed else rc
+                return (rc or 1) if turn_failed else rc
             time.sleep(POLL_S)
 
     def _finish_round(
@@ -691,6 +729,13 @@ class Worker(_PendingRounds):
                 kind_override = "credential_recovery"
                 continue_latest = not bool(current_task.get("session_id"))
                 continue
+            if rc and rc > 0 and self._advance_model("agent_failed"):
+                self.store.finish_attempt(attempt["attempt_id"], "aborted")
+                current_task = self.store.get_task(self.task_id)
+                prompt = initial_prompt
+                kind_override = "model_fallback"
+                continue_latest = False
+                continue
             stderr_tail = (getattr(proc, "stderr_tail", "") or "")[-400:]
             detail: dict[str, Any] = {"stage": stage}
             expires_at = attempt.get("credential_expires_at") or getattr(
@@ -728,7 +773,8 @@ class Worker(_PendingRounds):
             "consecutive_rapid": 0,
             "previous_expires_at": None,
         }
-        prompt = self._free_prompt(task)
+        initial_prompt = self._free_prompt(task)
+        prompt = initial_prompt
         authorized = True
         kind_override: str | None = None
         continue_latest = False
@@ -767,6 +813,12 @@ class Worker(_PendingRounds):
                 continue_latest = not bool(current_task.get("session_id"))
                 continue
             self.store.finish_attempt(attempt["attempt_id"], "aborted")
+            if rc and rc > 0 and self._advance_model("agent_failed"):
+                current_task = self.store.get_task(self.task_id)
+                prompt = initial_prompt
+                kind_override = "model_fallback"
+                continue_latest = False
+                continue
             stderr_tail = (getattr(proc, "stderr_tail", "") or "")[-400:]
             detail: dict[str, Any] = {
                 "stage": "implement",
@@ -834,7 +886,8 @@ class Worker(_PendingRounds):
                 )
             rounds += 1
             round_, attempt, proc = self._start_pending_round(task, repos, dirty)
-            self._run_pending_round(task, proc, attempt, round_)
+            if self._run_pending_round(task, proc, attempt, round_):
+                rounds -= 1  # candidate failures do not consume the dirty-round budget
         repos = task_delivery.catch_up(self.store, task, repos)
         for repo in repos:
             if not self.locks.acquire("repo", repo.common_dir):

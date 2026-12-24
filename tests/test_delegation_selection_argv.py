@@ -134,6 +134,45 @@ def test_codex_selection_rejected_against_catalog_before_spawn(
     ).stdout == ""
 
 
+def test_task_defaults_advance_on_rejection_and_process_failure(harness, tmp_path):
+    repo = loop.make_repo(tmp_path / "repo")
+    harness.add_project(repo, implement_steps=["fail", "report"])
+    (harness.store().base_dir / "task_config.yaml").write_text(
+        "codex:\n"
+        "  - {model: missing}\n"
+        "  - {provider: first, model: gpt-6-luna}\n"
+        "  - {provider: second, model: gpt-6.1-sol, effort: high, fast: true}\n"
+    )
+    submitted = harness.submit(repo)
+    final = harness.wait_for(submitted["task_id"], "completed")
+    assert final["model_selection_request"] == {
+        "provider": "second", "model": "gpt-6.1-sol", "reasoning": "high", "fast": True,
+    }
+    lines = codex_argv_lines(harness)
+    assert [line[line.index("-m") + 1] for line in lines] == [
+        "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-sol",
+    ]
+    assert all("model_provider='second'" in line for line in lines[1:])
+    assert len(harness.store().steps_for(submitted["task_id"], kind="model_fallback")) == 2
+
+
+def test_preflight_can_reach_third_candidate_and_keep_it(harness, tmp_path):
+    repo = loop.make_repo(tmp_path / "repo")
+    (repo / "draft.md").write_text("existing draft")
+    harness.add_project(repo, preflight_steps=["fail", "fail", "commit_pending"])
+    (harness.config_dir / "task_config.yaml").write_text(
+        "codex:\n"
+        "  - {provider: first, model: gpt-6-luna}\n"
+        "  - {provider: second, model: gpt-6-luna}\n"
+        "  - {provider: third, model: gpt-6.1-sol}\n"
+    )
+    final = harness.wait_for(harness.submit(repo)["task_id"], "completed")
+    assert final["model_selection_request"]["provider"] == "third"
+    lines = codex_argv_lines(harness)
+    assert len(lines) == 5
+    assert all("model_provider='third'" in line for line in lines[2:])
+
+
 def test_codex_default_rounds_stay_flag_free(
     harness: loop.Harness, tmp_path: Path
 ) -> None:
@@ -222,7 +261,7 @@ def test_submit_selection_persistence_idempotency_and_zcode_rule(
             agent="zcode",
             input_text="plan",
             idempotency_key="unit-zcode-tier",
-            selection=ModelSelection(model="GLM-5.4", reasoning="high"),
+            selection=ModelSelection(model="GLM-5.4", fast=True),
             store=store,
         )
     assert err.value.code == "model_option_unsupported"
@@ -318,6 +357,25 @@ def test_opencode_selection_applied_on_start_and_resume_rounds(
     ]
     assert lines[1] == [
         "run", "-s", session, "-m", "zai/glm-5.3#high", "--format", "json", "--auto",
+    ]
+
+
+def test_opencode_free_task_uses_next_provider_after_exit(oc_harness, tmp_path):
+    repo = loop.make_repo(tmp_path / "repo")
+    oc_harness.add_project(repo, implement_steps=["fail_exit", "noop"])
+    (oc_harness.config_dir / "task_config.yaml").write_text(
+        "opencode:\n"
+        "  - {model: zai/glm-5.3, effort: low}\n"
+        "  - {provider: opencode-go, model: glm-5.3-flash}\n"
+    )
+    task = oc_harness.submit(repo, workflow="free")
+    final = oc_harness.wait_for(task["task_id"], "completed")
+    assert final["model_selection_request"] == {
+        "provider": "opencode-go", "model": "glm-5.3-flash",
+    }
+    lines = matrix.argv_lines(oc_harness)
+    assert [line[line.index("-m") + 1] for line in lines] == [
+        "zai/glm-5.3#low", "opencode-go/glm-5.3-flash",
     ]
 
 

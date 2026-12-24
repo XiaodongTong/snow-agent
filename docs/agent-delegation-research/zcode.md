@@ -67,7 +67,7 @@ ZCode 在设计上区分了国内与国际两套完全独立的账号与接入�
 | :--- | :--- | :--- |
 | **国产 Provider ID** | `builtin:bigmodel-start-plan`<br>`account:bigmodel-start-plan` | `builtin:bigmodel-coding-plan`<br>`account:bigmodel-coding-plan`<br>`account:bigmodel-individual-coding-plan` |
 | **服务定位与权益** | 免费或活动配额，实际生效时间与模型由实时权益接口决定。 | 正式订阅套餐或绑定专属 API Key。享有专属通道与高并发保障。 |
-| **实际可用模型** | 由实时权益返回的模型决定，不能只据内置目录认定当前可用。Snow 启动另受 `delegation_model_policy.json` 约束，精确禁用 GLM-5.3 | **`GLM-5.3`**（满血旗舰模型，支持超深推理思考）<br>**`GLM-5.3-Flash`** |
+| **实际可用模型** | 由实时权益返回的模型决定，不能只据内置目录认定当前可用 | **`GLM-5.3`**（满血旗舰模型，支持超深推理思考）<br>**`GLM-5.3-Flash`** |
 | **思考强度档位** | `GLM-5.3-Flash`: `['low', 'high', 'max']`<br>*(对应客户端 UI 上的「低」、「高」、「最高」)* | `GLM-5.3`: `['low', 'max', 'high']`<br>`GLM-5.3-Flash`: `['low', 'max', 'high']` |
 | **上下文范围** | 约 128,000 上下文 | 支持 1,000,000 (100万) 超长上下文与 12.8万 输出上限。 |
 

@@ -33,6 +33,7 @@ from .config import config_paths, config_show, init_config, run_doctor
 from .daemon import daemon_start, daemon_status, daemon_stop, upgrade_package
 from .delegation import (
     cancel_delegation,
+    delegate_config,
     delegate_models,
     delegate_targets,
     delete_delegation,
@@ -95,6 +96,7 @@ __all__ = [
     "daemon_start",
     "daemon_status",
     "daemon_stop",
+    "delegate_config",
     "delegate_models",
     "delegate_targets",
     "delete_delegation",

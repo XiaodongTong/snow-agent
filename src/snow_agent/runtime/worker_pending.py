@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..core import agent_adapters, model_selection, task_contract, task_git
+from ..core import agent_adapters, task_contract, task_git
 from ..core.errors import SnowError
 from ..core.util import group_alive, process_alive, process_start_time
 from .worker_signals import StageBlocked
@@ -122,9 +122,8 @@ class _PendingRounds:
             # No report in this round: the token is never registered.
             env=self._agent_env(attempt, secrets.token_hex(16)),
             attach=None,
-            selection=model_selection.read_selection(self.store.task_dir(self.task_id)),
         )
-        proc = self._adapter().start(spec)
+        proc = self._start_agent(spec)
         started = process_start_time(proc.pid) if proc.pid else None
         expires_at = getattr(proc, "credential_expires_at", None)
         self.store.update_attempt(
@@ -152,13 +151,8 @@ class _PendingRounds:
             prompt=task_contract.build_pending_commit_recovery_prompt(repos=round_["dirty"]),
             env=self._agent_env(attempt, secrets.token_hex(16)),
             attach=None,
-            selection=model_selection.read_selection(self.store.task_dir(self.task_id)),
         )
-        adapter = self._adapter()
-        if hasattr(adapter, "continue_latest"):
-            proc = adapter.continue_latest(spec)
-        else:
-            proc = adapter.start(spec)
+        proc = self._start_agent(spec, continue_latest=True)
         started = process_start_time(proc.pid) if proc.pid else None
         expires_at = getattr(proc, "credential_expires_at", None)
         self.store.update_attempt(
@@ -178,7 +172,8 @@ class _PendingRounds:
         proc: agent_adapters.AgentProcess,
         attempt: dict[str, Any],
         round_: dict[str, Any],
-    ) -> None:
+    ) -> bool:
+        """Return True if a failed candidate was replaced during preflight."""
         recovery_state: dict[str, Any] = {
             "count": 0,
             "consecutive_rapid": 0,
@@ -195,7 +190,7 @@ class _PendingRounds:
                 self._check_pending_round(
                     round_, session=getattr(current_proc, "session_id", None)
                 )
-                return
+                return False
             try:
                 recovered = self._handle_credential_expiry(
                     attempt=current_attempt,
@@ -230,6 +225,9 @@ class _PendingRounds:
                 detail["credential_expires_at"] = expires_at
             if stderr_tail:
                 detail["stderr_tail"] = stderr_tail
+            if rc and rc > 0 and self._advance_model("agent_failed"):
+                self._check_pending_round(round_, fallback=True)
+                return True
             self._close_pending_round(round_, "agent_failed", {"exit_code": rc})
             raise StageBlocked("agent_failed", detail)
 
@@ -254,7 +252,7 @@ class _PendingRounds:
         self._check_pending_round(round_)
 
     def _check_pending_round(
-        self, round_: dict[str, Any], *, session: str | None = None
+        self, round_: dict[str, Any], *, session: str | None = None, fallback: bool = False
     ) -> None:
         """Verify committed repositories; record which ones stay dirty.
 
@@ -290,7 +288,8 @@ class _PendingRounds:
             extra["session"] = session
         if still:
             extra["repos"] = still
-            self._close_pending_round(round_, "still_dirty", extra)
+            result = "model_fallback" if fallback else "still_dirty"
+            self._close_pending_round(round_, result, extra)
         else:
             self._close_pending_round(round_, "committed", extra)
 

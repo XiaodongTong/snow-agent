@@ -2,7 +2,7 @@
 
 实测环境为本机 macOS arm64，各 CLI 版本和验证日期见分篇。
 
-Snow 已按本结论交付对应产品能力：`snow-agent delegate models --agent AGENT` 返回下表规范化目录；`delegate submit` 接受 `--provider/--model/--reasoning/--fast`。Codex、OpenCode、Claude Code 与 Antigravity 在未指定时保持目标自己的当前模型。Grok Build 与 ZCode 用版本化策略 `src/snow_agent/core/delegation_model_policy.json` 在执行端账号的可见型号里选择，不把原生当前值或新出现的目录项自动当成允许项。ZCode 接受任务级 `--model`，不接受 `--provider`、`--reasoning` 和 `--fast`。现行命令契约见 [CLI 使用指南](../cli-usage.md)。
+显式传入任意选模参数时，整次任务使用调用方的选择。否则按执行端 `task_config.yaml` 中该目标的候选顺序尝试。未配置或列表为空时，沿用目标自身的选择。详见[委派模型优先级](../cli-usage.md#委派模型优先级)。
 
 ## 查询表：能查到哪些可用组合
 
@@ -13,8 +13,8 @@ Snow 已按本结论交付对应产品能力：`snow-agent delegate models --age
 | OpenCode | `opencode models` 的 `provider/model`，按 `/` 前的 provider 分组（[opencode](opencode.md)） | 同命令，`provider/model` 复合 id | 每个模型的 variant 键：2.x 取自 `opencode api model.list`，2.x 之前取自 `models --verbose` | 不支持 | models.dev 目录 + 凭据/自定义 provider 混合，随设备配置变化 | 2.x 为 `opencode api model.default`（`run` 不带 `-m` 时的选择），2.x 之前为 config `model` |
 | Claude Code | 无供应商维度，由设备登录/中转配置决定 | 无头无目录；`--model` 收别名（fable/opus/sonnet/haiku）或全名透传 | `--effort` 固定档位 low/medium/high/xhigh/max（help 静态面） | 不支持（usage 里有 `speed` 字段，无 CLI 入口） | 不可枚举，实际生效模型由回执 `modelUsage` 记录 | settings env `ANTHROPIC_MODEL`（若设）或 CLI 当前选择 |
 | Antigravity | 无供应商维度（Google 登录） | `agy models` 全量 id 列表，思考强度内嵌在 id 后缀 | id 后缀（-low/-medium/-high/-xhigh/-max），或裸 `--effort` 与基础 id 原生组合 | 不支持 | `agy models` 即账号可用项 | 账号模型选择器，程序不可读 |
-| ZCode | 按 Start Plan / Coding Plan（Individual 或 Team）分组；账号族由登录决定（[zcode](zcode.md)） | Start Plan 只取实时 `model:` 授予并按生效目录归一；Coding Plan 取已连接套餐在生效目录中的规则，缺少规则时不用 API 模板 | `high`（原生 `session/create` 回执实证；选中桌面模型时沿用其档位） | 不支持 | 实时权益、套餐连接和目录候选分开；`known_models` 不是当前权益。`native_models` 是账号可见项，`allowed_models` 是策略允许项 | 与任务启动一致：免费权益按策略顺序在当期授予中取 GLM-5.4、GLM-5.3-Flash；个人 Coding Plan 优先 GLM-5.4，否则 Flash；团队在去掉 GLM-5.3 后沿用桌面同套餐选择或目录顺序 |
-| Grok Build | 无供应商维度 | `grok models` 项目符号 id，兼容旧版 `id - label`。每行标注政策与可用状态 | Grok Build 使用独立参数，日期版以 id 后缀表示 | 需目录存在 fast id，且策略允许 | 账号可见项经委派策略筛选 | `native_default` 保留原生默认，`default` 为实际启动的策略标准档 |
+| ZCode | 按 Start Plan / Coding Plan（Individual 或 Team）分组；账号族由登录决定（[zcode](zcode.md)） | Start Plan 只取实时 `model:` 授予并按生效目录归一；Coding Plan 取已连接套餐在生效目录中的规则，缺少规则时不用 API 模板 | `high`（原生 `session/create` 回执实证；选中桌面模型时沿用其档位） | 不支持 | 实时权益、套餐连接和目录候选分开；`known_models` 不是当前权益 | ZCode 优先使用当前账号和套餐下仍可用的桌面模型及思考档位。没有匹配项时，先取 Start Plan 实时可用的第一项，再取已连接的个人或团队 Coding Plan 目录第一项。 |
+| Grok Build | 无供应商维度 | `grok models` 项目符号 id，兼容日期版 `id - label` | 独立参数，日期版以 id 后缀表示 | `-fast` 后缀 | 原生 CLI 决定可用性 | `default` 为原生默认值 |
 
 ## 指定表：能按任务指定哪些值
 
@@ -25,8 +25,8 @@ Snow 已按本结论交付对应产品能力：`snow-agent delegate models --age
 | OpenCode | `-m provider/model` 复合（必须成组），server log `llm.runtime selected` 实证 | 同左 | 2.x 为 `-m provider/model#variant`，会话导出的 `model.variant` 实证；CLI 的 `run --help` 仍列出 `--variant` 时（2.x 之前）改用 `--variant <key>`，仅 help 与目录佐证 | 不支持 | `run -s <id>` 接受同一组 `-m` | provider 不在目录时透传（可能是 config 自定义 provider）；2.x 对不存在的档位返回 `provider.no-route` 并以退出码 1 结束 |
 | Claude Code | 不接受 | `--model <别名或全名>`，回执 `modelUsage` 实证（别名经中转映射为实际模型） | `--effort <level>`，接受已验证，实际档位效果无法与账号侧区分 | 不接受 | `--resume` 轮同样附加（help 层面；真实续接未复测） | 目录不可枚举，值透传；`modelUsage` 是唯一生效证据 |
 | Antigravity | 不接受 | `--model <id>`，会话库 blob 记录所传 id 实证 | `--effort <level>`，原生组合成 `gemini-3.8-flash-low` 落库实证 | 不接受 | `--conversation` 轮同样附加 | 内嵌后缀 id 与 `--effort` 冲突时 Snow 拒绝（原生优先级未验证） |
-| ZCode | 不接受 | `--model <id>`，执行端按当前套餐、实时权益和策略校验；`task show` 的 `model_selection_request` 与 `model_selection` 可核对 | 不接受；沿用桌面同模型档位，否则 `high` | 不接受 | 任务自身 `zcode-model.json` 固定首次成功的套餐、模型和思考强度 | 未知、权益不可用或策略拒绝在模型请求前失败，不改选。固定项失效同样失败。见 [model-selection](../agent-delegation-research/model-selection.md) |
-| Grok Build | 不接受 | `--model <目录 id>` | `--reasoning-effort`，日期版使用目录后缀 | 目录含获准 fast id 时可显式请求，否则返回 `agent_model_invalid` | `--resume` 使用已固定且仍合规的 id | `cursor`、`grok`、`grok-build` 共用策略和实时目录 |
+| ZCode | 不接受 | `--model <id>` | `--reasoning` | 不接受 | 每个候选用 `zcode-model.json` 固定套餐、模型和思考强度 | 见 [ZCode 选模](../agent-delegation-research/model-selection.md) |
+| Grok Build | 不接受 | `--model <id>` | `--reasoning-effort`，日期版使用目录后缀 | `-fast` 后缀 | `--resume` 使用任务选择 | `cursor`、`grok`、`grok-build` 共用配置 |
 
 ## Snow 侧规范化目录
 

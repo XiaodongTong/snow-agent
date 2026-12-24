@@ -339,7 +339,7 @@ def parse_cursor_catalog(text: str) -> dict[str, Any]:
         elif stripped.endswith("(default)"):
             marked_default = model_id
     default = native_default or current or marked_default
-    return _apply_cursor_policy({
+    return {
         "agent": "cursor",
         "source": "cli-catalog",
         "source_command": "grok models" if has_bullets else "cursor-agent models",
@@ -348,18 +348,11 @@ def parse_cursor_catalog(text: str) -> dict[str, Any]:
         "providers": [{"provider": None, "models": models}],
         "default": {"provider": None, "model": default} if default else None,
         "notes": (
-            "Grok Build takes reasoning effort separately. Fast requires a listed"
-            " and policy-approved fast id."
+            "Grok Build takes reasoning effort separately and uses a -fast suffix for Fast."
             if has_bullets
             else "This legacy catalog encodes reasoning strength and fast as model-id suffixes."
         ),
-    })
-
-
-def _apply_cursor_policy(parsed: dict[str, Any]) -> dict[str, Any]:
-    from .delegation_model_policy import apply_cursor_catalog
-
-    return apply_cursor_catalog(parsed)
+    }
 
 
 # ---- zcode ---------------------------------------------------------------------
@@ -401,23 +394,17 @@ def _dedupe_strings(items: Any) -> list[str]:
     return result
 
 
-def choose_zcode_start_model(live_models: list[str]) -> str | None:
-    """Highest policy-ranked usable Start Plan grant. Other grants are not defaults."""
-    from .delegation_model_policy import choose_zcode_free
+def _desktop_model(models: list[str], provider: str, desktop: dict[str, Any] | None) -> str | None:
+    if not desktop or desktop.get("provider_id") != provider:
+        return None
+    wanted = desktop.get("model_id")
+    if not isinstance(wanted, str):
+        return None
 
-    return choose_zcode_free(live_models)
+    def key(model: str) -> str:
+        return re.sub(r"[-_\s]+", "-", model.strip().casefold())
 
-
-def choose_zcode_coding_model(
-    coding_models: list[str],
-    family: str,
-    plan: str,
-    desktop_default: dict[str, Any] | None = None,
-) -> str | None:
-    """Policy order for a connected Coding Plan. Denied ids are not selected."""
-    from .delegation_model_policy import choose_zcode_plan
-
-    return choose_zcode_plan(coding_models, family, plan, desktop_default)
+    return next((item for item in models if key(item) == key(wanted)), None)
 
 
 def parse_zcode_catalog(snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -429,11 +416,7 @@ def parse_zcode_catalog(snapshot: dict[str, Any]) -> dict[str, Any]:
       ``known_models`` stays a candidate list and is not a support list.
     - Coding Plan lists the connected Individual or Team rule only. A missing
       rule does not borrow ordinary API template ids.
-    - ``default`` follows task startup and ``delegation_model_policy.json``.
-      Start Plan wins only when a ranked grant is currently usable. Individual
-      Coding Plan then prefers its allow list. Team Coding Plan drops the
-      exact GLM-5.3 ban and then uses the same-plan desktop model when that
-      id is still compliant, otherwise catalog order.
+    - The last available desktop selection takes precedence over catalog order.
     """
     family = "zai" if snapshot.get("family") == "zai" else "bigmodel"
     account_status = str(snapshot.get("account_status") or "account_unavailable")
@@ -609,30 +592,17 @@ def parse_zcode_catalog(snapshot: dict[str, Any]) -> dict[str, Any]:
         "known_models": list(coding_candidates),
     }
 
-    coding_default_model = (
-        choose_zcode_coding_model(coding_candidates, family, coding_plan, desktop_default)
-        if conn_connected
-        else None
-    )
-    same_plan_desktop = (
-        isinstance(desktop_default, dict)
-        and desktop_default.get("provider_id") == coding_provider_id
-        and desktop_default.get("model_id") == coding_default_model
-    )
-    coding_reasoning = (
-        desktop_reasoning if same_plan_desktop and desktop_reasoning else ZCODE_DEFAULT_REASONING
-    )
-    chosen_start = (
-        choose_zcode_start_model(list(usable or [])) if sp_status == "available" else None
-    )
-
-    if chosen_start:
+    desktop_coding = _desktop_model(coding_models, coding_provider_id, desktop_default)
+    desktop_start = _desktop_model(usable, start_provider_id, desktop_default)
+    coding_default_model = desktop_coding or next(iter(coding_models), None)
+    chosen_start = desktop_start or next(iter(usable), None)
+    if chosen_start and not (logged_in and desktop_coding):
         default: dict[str, Any] = {
             "plan": "start-plan",
             "label": "Start Plan",
             "provider": start_provider_id,
             "model": chosen_start,
-            "reasoning": ZCODE_DEFAULT_REASONING,
+            "reasoning": (desktop_start and desktop_reasoning) or ZCODE_DEFAULT_REASONING,
             "status": "confirmed",
             "availability": "available",
         }
@@ -642,19 +612,9 @@ def parse_zcode_catalog(snapshot: dict[str, Any]) -> dict[str, Any]:
             "label": coding_label,
             "provider": coding_provider_id,
             "model": coding_default_model,
-            "reasoning": coding_reasoning,
+            "reasoning": (desktop_coding and desktop_reasoning) or ZCODE_DEFAULT_REASONING,
             "status": "confirmed",
             "availability": "connected",
-        }
-    elif logged_in and coding_availability == "connected" and coding_models:
-        default = {
-            "plan": coding_plan,
-            "label": coding_label,
-            "provider": coding_provider_id,
-            "model": None,
-            "reasoning": ZCODE_DEFAULT_REASONING,
-            "status": "unavailable",
-            "availability": "no_compliant_model",
         }
     elif sp_status in ("query_failed", "account_unavailable"):
         default = {
@@ -677,12 +637,6 @@ def parse_zcode_catalog(snapshot: dict[str, Any]) -> dict[str, Any]:
             "availability": "no_usable_plan",
         }
 
-    from .delegation_model_policy import annotate_zcode_group, load_policy
-
-    annotate_zcode_group(start_group, "start-plan")
-    annotate_zcode_group(coding_group, coding_plan if conn_connected else "coding-plan")
-    policy_version = load_policy().get("version")
-
     parsed = {
         "agent": "zcode",
         "source": "account-plan" if start_live_checked else "builtin-catalog",
@@ -697,16 +651,9 @@ def parse_zcode_catalog(snapshot: dict[str, Any]) -> dict[str, Any]:
         },
         "providers": [start_group, coding_group],
         "default": default,
-        "policy_version": policy_version,
         "notes": (
-            "Snow selects ZCode models from delegation_model_policy.json."
-            " Start Plan uses only live grants that the policy ranks, in that"
-            " order. Individual Coding Plan prefers its allow list. Team Coding"
-            " Plan keeps desktop-then-catalog order after the exact GLM-5.3 ban."
-            " known_models are catalog candidates, not entitlements. native_models"
-            " are the account-visible rows; allowed_models are the Snow subset;"
-            " default is the launch choice. A pinned model that is no longer"
-            " compliant fails instead of being replaced."
+            "Use the last available desktop selection, then live Start Plan grants"
+            " or the connected Coding Plan catalog. known_models are candidates only."
         ),
     }
     if builtin_source:

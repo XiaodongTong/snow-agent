@@ -394,7 +394,12 @@ def test_builtin_snow_body_renders_delegation_targets(catalog_env) -> None:
 def test_delegation_scope_is_visible_before_and_after_loading_skills(catalog_env) -> None:
     tools = _toolset(catalog_env)
     primer = tools.primer()
-    assert "Only for explicit requests to delegate work" in primer
+    from snow_agent.core.agent_prompt import DEFAULT_SYSTEM_PROMPT
+
+    assert "task_config.yaml" not in DEFAULT_SYSTEM_PROMPT
+    assert "task_config.yaml" in primer and "default delegation models" in primer
+    assert "explicit requests to delegate work" in primer
+    assert "delegate config" not in primer and "known_models" not in primer
     assert "when the user requests a delegation plan" in primer
     assert "delegate submit" not in primer
 
@@ -405,6 +410,11 @@ def test_delegation_scope_is_visible_before_and_after_loading_skills(catalog_env
     assert "Starting a daemon requires explicit user authorization" in body
     assert "does not authorize the caller to stage or commit files" in body
     assert "delegate submit" in body and "A task ID confirms submission only" in body
+
+    assert "delegate config --agent zcode --json" in body
+    assert "delegate models --agent zcode --json" in body
+    assert "known_models" in body and "usable: false" in body
+    assert "individual-coding-plan" in body and "start-plan" in body
 
     review = tools.resolve_skill("/plan-drafting review my plan")
     assert review is not None and review.source == "builtin"

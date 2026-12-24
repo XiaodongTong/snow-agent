@@ -81,6 +81,8 @@ def test_render_substitutes_placeholders_only() -> None:
         assert f"- `{agent}`" in rendered
     assert "Codex" in rendered
     assert "Claude Code" in rendered
+    assert "delegate config --agent zcode --json" in rendered
+    assert "delegate models --agent zcode --json" in rendered
     assert "delegate models --agent snow --json" in rendered
     assert "delegate submit --agent snow" in rendered
 

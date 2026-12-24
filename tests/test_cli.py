@@ -531,6 +531,44 @@ def test_host_paired_and_unpair_lifecycle(capsys, config: Path) -> None:
 # ---- delegate models / model selection -------------------------------------
 
 
+def test_delegate_config_offline_discovery(capsys, config: Path, monkeypatch) -> None:
+    monkeypatch.setenv("PATH", "")
+    code, help_text, _ = cli(capsys, "delegate", "--help")
+    assert code == 0 and "task_config.yaml" in help_text and "config " in help_text
+    code, payload = json_out(capsys, "delegate", "config", "--agent", "zcode", "--json")
+    assert code == 0 and not config.exists()
+    info = payload["task_config"]
+    assert info["path"] == str(config / "task_config.yaml")
+    assert info["exists"] is False and info["entries"] == []
+    assert info["key"] == "zcode" and info["example_yaml"].startswith("zcode:")
+    assert info["required_fields"] == ["model"] and info["optional_fields"] == ["effort"]
+    assert info["models_command"] == "snow-agent delegate models --agent zcode --json"
+
+
+def test_delegate_config_preserves_alias_and_checks_order(capsys, config: Path) -> None:
+    config.mkdir()
+    path = config / "task_config.yaml"
+    contents = (
+        "# existing preferences\ncursor:\n  - {model: future, effort: high, fast: true}\n"
+        "  - {model: backup}\nzcode: [{model: private-value, fast: true}]\n"
+    )
+    path.write_text(contents)
+    code, payload = json_out(capsys, "delegate", "config", "--agent", "grok", "--json")
+    assert code == 0
+    info = payload["task_config"]
+    assert info["exists"] and info["key"] == "cursor"
+    assert info["entries"] == [{"model": "future", "effort": "high", "fast": True}, {"model": "backup"}]
+    assert "fast" in info["optional_fields"] and "provider" not in info["optional_fields"]
+    code, out, _ = cli(capsys, "delegate", "config", "--agent", "grok-build")
+    assert code == 0 and "cursor:" in out and "effort: high" in out and "private-value" not in out
+    code, error = json_out(capsys, "delegate", "config", "--agent", "zcode", "--json")
+    assert code != 0 and error["error"]["code"] == "task_config_invalid"
+    assert error["error"]["details"]["path"] == str(path)
+    assert "private-value" not in str(error) and path.read_text() == contents
+    code, error = json_out(capsys, "delegate", "config", "--agent", "unknown", "--json")
+    assert code != 0 and error["error"]["code"] == "unknown_agent"
+
+
 def test_delegate_models_json_envelope(capsys, config: Path, monkeypatch) -> None:
     from snow_agent.core import services
 
@@ -759,7 +797,7 @@ def test_delegate_models_text_and_json_render_zcode_plans(
     assert "status: query_failed" in out
     assert "candidates: GLM-5.3-Flash, GLM-5.2, GLM-5-Turbo" in out
     assert "Coding Plan (Team) (account:zai-team-coding-plan)" in out
-    assert "default: Coding Plan (Team) (account:zai-team-coding-plan) / GLM-5.3-Flash / reasoning=high [confirmed]" in out
+    assert "default: Coding Plan (Team) (account:zai-team-coding-plan) / GLM-5.3 / reasoning=high [confirmed]" in out
 
 
 def test_delegate_submit_renders_partial_selection(capsys, config: Path, monkeypatch) -> None:

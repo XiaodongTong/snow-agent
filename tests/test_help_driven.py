@@ -205,6 +205,7 @@ def test_help_is_offline_needs_no_daemon_and_no_config(
         ("command", "run", "--help"),
         ("delegate", "--help"),
         ("delegate", "submit", "--help"),
+        ("delegate", "config", "--help"),
         ("delegate", "targets", "--help"),
         ("task", "--help"),
         ("task", "list", "--help"),
@@ -226,6 +227,7 @@ def test_help_is_offline_needs_no_daemon_and_no_config(
     # every delivered command group.
     for path in (
         ("delegate", "submit"),
+        ("delegate", "config"),
         ("delegate", "targets"),
         ("task", "show"),
         ("daemon", "status"),
