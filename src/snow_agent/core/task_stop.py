@@ -8,10 +8,10 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import agent_adapters, task_archive, task_delivery, task_git, task_locks
+from . import agent_adapters, task_archive, task_checkpoint, task_delivery, task_git, task_locks
 from .errors import SnowError
 from .task_policy import is_free_workflow
-from .task_store import TERMINAL_STATES, TaskStore
+from .task_store import FAILURE_STATES, TERMINAL_STATES, TaskStore
 from .util import group_alive, process_alive
 
 STOP_VERIFY_TIMEOUT_S = 30.0
@@ -108,6 +108,10 @@ def rollback_task_changes(store: TaskStore, task: dict[str, Any]) -> list[dict[s
     if is_free_workflow(task.get("workflow")):
         return records  # free delegation has no frozen write scope to verify
     task_id = task["task_id"]
+    # A task outside the queue no longer owns today's checkout. Cancelling
+    # it later must never clean files written by a subsequent task or user.
+    if task["state"] in (*FAILURE_STATES, "paused") or task_checkpoint.pending(store, task_id):
+        return records
     frozen = store.repos_for(task_id)
     if not frozen:
         # Coding tasks before the freeze: a dirty project mixes the user's own
@@ -355,7 +359,7 @@ def pause_task(task_id: str, *, store: TaskStore | None = None) -> dict[str, Any
         raise SnowError(
             "invalid_task_state",
             f"Task {task_id} is already {task['state']}; pause applies to"
-            " queued, running, paused, blocked or unknown tasks.",
+            " queued, running, paused, failed, blocked or unknown tasks.",
             next_steps=(f"Run 'snow-agent task show {task_id}' for its final result.",),
         )
     if task["state"] == "paused":

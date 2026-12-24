@@ -127,7 +127,7 @@ snow-agent delegate targets  # 列出当前设备可用的委派目标
 
 ZCode 使用实时 Start Plan 余额接口判断免费模型，不用 `coding-plan-cache.json` 决定可用性，也不按固定夜间时段推断。授权模型只来自有效套餐的 `model:` capabilities，并按生效目录做大小写无关归一；目录里有而余额没授予的 ID 不会进入实时列表，显示名只用于呈现。余额记录里的 `remaining_units` 若明确为 0，则该授予当前不可用，并可用 `expires_at` 表示刷新时点。ZCode 优先使用当前账号和套餐下仍可用的桌面模型及思考档位。没有匹配项时，先取 Start Plan 实时可用的第一项，再取已连接的个人或团队 Coding Plan 目录第一项。两种套餐都不可用时返回可恢复的 `agent_account_unavailable`。账号不可读时目录状态为未知，不把候选模型当成已确认默认。`delegate targets` 的 ping 详情与 `task show` 标出套餐（`plan=`）、源供应商、模型、思考强度及 Start Plan 状态。`delegate models --agent zcode`（含 `--json`）复用同一只读查询，按 Start Plan 与 Coding Plan 分组；`known_models` 是目录候选而不是当前权益，文本里标为 candidates。生效目录位于 `~/.zcode/v2/runtime/provider/<platform>/<Desktop 版本>/endpoint-<origin 哈希>/zcode-builtin.json`，缺失、损坏或 revision 不高于安装包时回退安装包并标注 `effective` / `bundled` / `override`。`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` 显式覆盖优先。查询不启动会话、不扣配额、不写任务配置。思考强度在选中桌面模型时沿用该选择，否则缺省 `high`。任务准备解析出的目录会原样交给原生进程；显式 `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`、生效目录和安装包回退三者仍按原规则决定来源。指定型号时，优先用实际授予该型号的 Start Plan，否则使用已连接的 Coding Plan。目录尚未收录的新 ID 可直接交给已连接的 Coding Plan，由服务端判定。已知型号在当前套餐不可用时返回 `model_unavailable`。单个候选的套餐、模型和思考强度在后续轮次保持一致。缺失登录或 `doctor` 无法运行时给出具体诊断。
 
-同一候选的实现、补报及提交续接保持同一任务选择，已固定的 Start Plan 后续不可用时，该候选失败。旧任务没有任务选模记录时拒绝直接续接，须先核查残留改动再提交新任务。每轮请求凭据只写入权限受限的临时配置，进程正常结束或取消后清理；中断 Worker 的残留配置在下一次启动该任务时清理，同时在轮次记录中保存非敏感的凭据到期时间（`credential_expires_at`）供诊断。Start Plan 的请求材料由账号 JWT（`Authorization` 头）与满足 CLI 客户端签名的项目令牌（`access.apiKey`）组成，无头轮次注入 Desktop 包版本号（`ZCODE_APP_VERSION`）满足网关官方客户端校验。共享账号默认项不变，项目令牌的正常刷新由 ZCode 原生客户端处理；若单轮执行中途遇到网关凭据过期（`1003 / Authorization Token已过期`，含 preflight 既有改动提交、coding 实现与提交及 free 流程），Snow 自动重新解析新凭据并原地续接原会话（已持久化会话用 `--resume`，未取得会话标识时用 `--continue`），不消耗执行失败重试预算，允许长任务跨越多次凭据寿命；若新凭据起跑后连续快速以同类过期失败终止，则停止自动恢复并转入 `paused`（`credential_expired`）释放队列，待核查登录或时钟后人工 `task resume`。
+同一候选的实现、补报及提交续接保持同一任务选择，已固定的 Start Plan 后续不可用时，该候选失败。旧任务没有任务选模记录时拒绝直接续接，须先核查残留改动再提交新任务。每轮请求凭据只写入权限受限的临时配置，进程正常结束或取消后清理；中断 Worker 的残留配置在下一次启动该任务时清理，同时在轮次记录中保存非敏感的凭据到期时间（`credential_expires_at`）供诊断。Start Plan 的请求材料由账号 JWT（`Authorization` 头）与满足 CLI 客户端签名的项目令牌（`access.apiKey`）组成，无头轮次注入 Desktop 包版本号（`ZCODE_APP_VERSION`）满足网关官方客户端校验。共享账号默认项不变，项目令牌的正常刷新由 ZCode 原生客户端处理；若单轮执行中途遇到网关凭据过期（`1003 / Authorization Token已过期`，含 preflight 既有改动提交、coding 实现与提交及 free 流程），Snow 自动重新解析新凭据并原地续接原会话（已持久化会话用 `--resume`，未取得会话标识时用 `--continue`），不消耗执行失败重试预算，允许长任务跨越多次凭据寿命；若新凭据起跑后连续快速以同类过期失败终止，则停止自动恢复并转入 `failed`（`credential_expired`）释放队列，待核查登录或时钟后人工 `task resume`。
 
 ```text
 $ snow-agent delegate targets
@@ -172,7 +172,7 @@ snow-agent delegate submit --host main --cwd /workspace/repo --agent codex \
 - 交付扫描从 `--cwd` 所属的 Git 仓库开始，并遵守该仓库的忽略规则（`.gitignore`、`$GIT_DIR/info/exclude` 与全局排除文件，含否定规则，语义同 `git check-ignore`）。被忽略的目录不进入，里面的 `.git` 不是交付仓库：不绑定分支、不记基线、不监控改动，也不参与提交、合回、干净检查或停止回滚。未被忽略的嵌套仓库仍是交付仓库，发现后不再向其内部继续扫描。父仓库忽略的独立子目录即使自身是 Git 仓库，也不加入本任务；要交付它，把 `--cwd` 指到该仓库。未被忽略且处于 detached HEAD 的仓库仍以 `delivery_target_unverified` 拒绝。任务执行期间受管仓库或子仓库产生新提交（`HEAD` 推进）不会阻塞主线任务上报与提交。
 - `--title` 必填：把本次需求高度提炼为一行少于 50 个字符（最多 49 字）的标题，说清任务要做什么（不是文件名）。内部空白（含换行、制表符）折叠为单个空格并去首尾后校验；为空或达到 50 字符返回 `invalid_task_title`，漏传返回 `missing_required_option`。标题随任务持久化并纳入幂等指纹，`task list` / `task show` 以它为主要标识。
 - `--workflow` 选择委派流程，可省略，默认 `coding`（兼容旧名 `code-change`，持久层与展示统一归一为 `coding`）。选择引导：只要任务可能改动代码就必须走 `coding`；用户未明确要求 `free` 时一律用 `coding`，`free` 只用于产物不是代码改动的任务（如跑一次测试出报告、做一次调研）。两个值都作用于已交付的全部目标（snow、codex、opencode、claude-code、antigravity、zcode 和 Grok Build）。
-  - `coding`：代码变更闭环。preflight 若发现受管仓库（含未被忽略的嵌套仓库）已有未提交改动（例如刚写好的方案文档），先启动独立轮次让该任务的 Agent 将既有改动原样提交（Snow 校验提交树与分支祖先关系并记录到 `preflight_commits`；最多尝试 2 轮，仍未干净才进入 `worktree_not_clean` 阻塞，改动被篡改则以 `pending_commit_mismatch` 阻塞）；工作区干净后，若执行检出落后于交付分支则先快进或合并该分支尖端再冻结基线；Agent 在独立新会话中实现并自测，Snow 进入提交阶段并创建受控 git commit，结项前把核实过的提交合回交付分支。直接在交付分支上执行时，受控提交本身就是交付，无改动任务同样可以结项。目标分支无法合回时任务保持阻塞并占住队列。
+  - `coding`：代码变更闭环。preflight 若发现受管仓库（含未被忽略的嵌套仓库）已有未提交改动（例如刚写好的方案文档），先启动独立轮次让该任务的 Agent 将既有改动原样提交（Snow 校验提交树与分支祖先关系并记录到 `preflight_commits`；最多尝试 2 轮，仍未干净才进入 `worktree_not_clean` 重试，改动被篡改则以 `pending_commit_mismatch` 失败）；工作区干净后，若执行检出落后于交付分支则先快进或合并该分支尖端再冻结基线；Agent 在独立新会话中实现并自测，Snow 进入提交阶段并创建受控 git commit，结项前把核实过的提交合回交付分支。直接在交付分支上执行时，受控提交本身就是交付，无改动任务同样可以结项。目标分支无法合回时保留核实过的提交，任务进入 `blocked`，后续任务可继续执行。
   - `free`：只委派。把 `--task` 或 `--file` 的提示词原样交给所选 Agent，并在末尾追加一段固定上报说明（上报命令里带真实 task id，不单列 TASK_ID 或任务目录），不改写原文。不要求干净工作区，不进入提交阶段，不创建 git commit。Agent 做完后执行说明里的 `task report TASK_ID --stage done --summary`；聊天回复不算完成。本机任意 shell 只要知道 task id 就能补报，不需要 `SNOW_TASK_SOCKET`。进程成功退出且尚未上报时同样结项。提示词若要求写出报告文件，该文件是调用方要的产物，不是 Snow 受控提交。
   - 其他值返回 `unsupported_workflow`。
 - `--file` 的路径字符串按输入时的写法随任务持久化，`task list` / `task show`（含 `--json` 的 `source_path` 字段）原样显示；`--task` 内联提交没有方案路径。
@@ -219,7 +219,7 @@ zcode: []
 
 - 只有 `model` 必填。可选的 `effort` 对应 `--reasoning`，`fast: true` 对应 `--fast`。缺省时沿用目标默认值。含特殊字符或形似布尔值的 ID 和档位用引号包围。支持供应商的目标也可填 `provider`。`cursor`、`grok` 与 `grok-build` 共用一个列表，只写一个名称。示例中的 ID、档位和 Fast 能否使用由执行端决定。
 - `--provider`、`--model`、`--reasoning`、`--fast` 任一显式传入即跳过配置，不从列表补齐其他字段。配置格式或该目标的字段组合有误时，缺省提交返回 `task_config_invalid`。
-- 新任务保存候选顺序。启动时模型或账号不可用，或进程明确失败且该轮没有成功上报时，Worker 依次切换到下一项，记录 `model_fallback`。凭据过期先按原会话恢复。停止、工作区信任阻塞、正常退出后缺少上报及 Git 校验失败均不触发切换。候选耗尽后，最后一项沿用任务的有限重试与暂停流程。
+- 新任务保存候选顺序。启动时模型或账号不可用，或进程明确失败且该轮没有成功上报时，Worker 依次切换到下一项，记录 `model_fallback`。凭据过期先按原会话恢复。停止、工作区信任阻塞、正常退出后缺少上报及 Git 校验失败均不触发切换。候选耗尽后，最后一项沿用任务的有限重试与失败处理流程。
 - 切换会重新执行当前轮，已经产生的外部副作用可能重复。Snow 和 ZCode 在切换候选时新建会话以应用新选择。后续轮次沿用当前候选。已有任务、相同幂等键的重复提交均不重新读取文件。
 - `delegate models` 返回目标自己的目录与默认值。用 `task show` 查看任务当前的 `model_selection_request`，ZCode 启动后另有 `model_selection` 记录实际套餐、模型和思考档位。
 
@@ -249,18 +249,20 @@ zcode: []
 ```bash
 snow-agent task list                               # 执行队列（默认 --type queue，按执行顺序）
 snow-agent task list --cwd /workspace/repo         # 项目内队列（状态、阶段）
-snow-agent task list --type history                # 终态历史（完成/取消，创建时间倒序）
+snow-agent task list --type failed                 # 可恢复的异常任务和错误码
+snow-agent task list --type history                # 全部异常、完成和取消的任务
 snow-agent task list --limit 20 --json             # 指定页大小（1..20）并取 JSON
 snow-agent task list --cursor CURSOR               # 翻页：上一页输出的完整下一页命令
 snow-agent task show t-0000000000000000 --json     # 单任务全景（热库优先，其次归档）
 ```
 
-列表按 `--type` 分两个视图，两份列表共同覆盖全部任务：
+按 `--type` 选择要查看的任务。
 
-- **queue（默认）**：热库中的非终态任务（`queued/running/paused/blocked/unknown`），按执行顺序排列——谁先执行谁在前。持槽状态（排队、执行、重试中的 `blocked/unknown`）按入队序号 `queue_seq` 升序；`paused` 不占队列槽、恢复时排到项目队尾，因此固定排在所有等待任务之后。
-- **history**：`completed/cancelled` 终态任务，按创建时间倒序（不可变历史序号 `seq`），热库与归档合并成一个连续分页；已归档行带 `[archived]` 标记（JSON 中 `archived: true`），无队列位置。
+- **queue（默认）** 先按入队顺序列出 `queued`、`running`，再列出用户主动暂停的 `paused`。只有排队和运行中的任务占用队列位置。
+- **failed** 按创建时间倒序列出 `failed`、`blocked` 和 `unknown`，附错误码 `error_code`。用 `task show TASK_ID` 查看原因和恢复建议，处理后执行 `task resume TASK_ID`。这些任务保留在执行端，直到恢复、取消或删除。
+- **history** 包含异常任务和 `completed/cancelled` 终态任务，按创建时间倒序（不可变历史序号 `seq`），热库与归档合并成一个连续分页；已归档行带 `[archived]` 标记（JSON 中 `archived: true`），无队列位置。
 
-分页规则两个视图一致：默认每页 10 条、上限 20 条，`--limit` 越界与 `--type` 非 `queue/history` 返回结构化参数错误。history 用 seq keyset 游标，同一遍历中新提交不会挤入后续页；queue 的顺序是活的，游标按位置翻页。cursor 校验结构、版本、视图与筛选条件（`--type`/`--cwd` 变化返回 `invalid_cursor`）。文本输出包含视图（`QUEUE` / `HISTORY`）、本页任务数和各状态计数。每项包含本页序号、状态、标题、任务 ID、`agent`、已知模型与思考强度、适用的阶段、本地时间和归档状态。序号每页从 1 开始，`task show` 以任务 ID 查询。模型及档位都有时显示 `模型 (档位)`，只有档位时显示 `reasoning=档位`，只有模型时显示模型名。ZCode 使用启动时写入的 `zcode-model.json`，其他目标使用已提交的 `model-selection.json`。已完成或从未开始的排队任务省略阶段。有方案路径时原样输出调用方传入的路径，无路径时省略。非 TTY 或设置 `NO_COLOR` 时输出不含 ANSI 转义。有下一页时打印完整的查询命令。
+三个视图均支持分页。默认每页 10 条、上限 20 条，`--limit` 越界与 `--type` 非 `queue/failed/history` 返回结构化参数错误。failed 和 history 用 seq keyset 游标，同一遍历中新提交不会挤入后续页；queue 的顺序是活的，游标按位置翻页。cursor 校验结构、版本、视图与筛选条件（`--type`/`--cwd` 变化返回 `invalid_cursor`）。文本输出包含视图（`QUEUE` / `FAILED` / `HISTORY`）、本页任务数和各状态计数。每项包含本页序号、状态、标题、任务 ID、`agent`、已知模型与思考强度、适用的阶段、本地时间和归档状态。序号每页从 1 开始，`task show` 以任务 ID 查询。模型及档位都有时显示 `模型 (档位)`，只有档位时显示 `reasoning=档位`，只有模型时显示模型名。ZCode 使用启动时写入的 `zcode-model.json`，其他目标使用已提交的 `model-selection.json`。已完成或从未开始的排队任务省略阶段。有方案路径时原样输出调用方传入的路径，无路径时省略。非 TTY 或设置 `NO_COLOR` 时输出不含 ANSI 转义。有下一页时打印完整的查询命令。
 
 时间使用运行 CLI 的本地时间，采用 `MM-DD HH:MM` 24 小时制。同日的结束时间省略日期，跨日时两侧均含日期。耗时采用 `<1m`、`Nm`、`Xh` 或 `XhYm`。仅有开始时间时，运行中的结束时间显示为 `…`，其他状态显示为 `--`。仅有结束时间时，开始时间显示为 `--`。两者皆缺时省略时间区间。
 
@@ -270,18 +272,18 @@ snow-agent task show t-0000000000000000 --json     # 单任务全景（热库优
 - **开始时间**（`started_at`）：任务第一次被执行的时间，排队提交时间不算开始；重试、暂停、续接与进程退出不覆盖不清除。v2 及更早的存量任务在迁移时用首条 attempt 记录一次性回填，无法可信恢复时为 `null`。
 - **结束时间**（`terminal_at`）：沿用终态语义，任务首次到达 `completed/cancelled` 的时间，之后不刷新；排队中即被取消的任务没有开始时间但有结束时间。
 - **方案路径**（`source_path`）：`delegate submit --file` 的调用方路径字符串，按输入时的相对/绝对写法原样持久化，并随配对请求与归档保留；`--task` 内联与无来源路径的存量任务为 `null`。内部快照路径（任务目录的 `input.md`）不作为方案路径展示。
-- **列表模型**：本地与配对执行端的 queue / history（含带选模文件的归档任务）只读取该任务已有的 `model-selection.json` 或 `zcode-model.json`。排队中的显式选择可以显示；未到首次启动的 ZCode 与无记录的旧任务省略。不查询模型目录、账号权益或原生会话日志，不改变委派选模，也不做数据库迁移。可选文件缺失或损坏时列表仍可用。
+- **列表模型**：本地与配对执行端的 queue / failed / history（含带选模文件的归档任务）只读取该任务已有的 `model-selection.json` 或 `zcode-model.json`。排队中的显式选择可以显示；未到首次启动的 ZCode 与无记录的旧任务省略。不查询模型目录、账号权益或原生会话日志，不改变委派选模，也不做数据库迁移。可选文件缺失或损坏时列表仍可用。
 
 `task show` 的关键字段：
 
 | 字段 | 含义 |
 | --- | --- |
 | `title` | `--title` 提交并规范化后的任务标题；无标题的存量任务文本显示 `--`、JSON 为 `null` |
-| `state` | `queued` / `running` / `paused` / `blocked` / `unknown` / `completed` / `cancelled` |
+| `state` | `queued` / `running` / `paused` / `failed` / `blocked` / `unknown` / `completed` / `cancelled` |
 | `stage` | `coding`：`preflight` → `implement` → `commit` → `finalize`。`free`：`preflight` → `implement` → `finalize`，不进入 `commit` |
 | `started_at` / `terminal_at` | 第一次执行的 UTC 时间戳 / 首次到达终态的 UTC 时间戳；未开始、未结束或存量任务无法可信恢复时为 `null`（文本输出渲染为本地 `MM-DD/HH:mm`，缺失显示 `--`） |
 | `source_path` | `--file` 提交时的调用方路径字符串（原样保留）；`--task` 内联与存量无来源任务为 `null` |
-| `queue_position` / `blocked_by` | 项目内排队位置 / 挡住本任务的更早任务；`paused` 与终态二者均为 `null` |
+| `queue_position` / `blocked_by` | 项目内排队位置 / 挡住本任务的更早任务；除排队和运行外，其余状态的二者均为 `null` |
 | `workspace_occupied` | 读取时本任务的工作区正被另一个配置目录的任务持有时出现（`task list` 与 `task show` 都带，实时探测锁文件）：`workspace`、`lock_path` 与 `holder`（`config_dir`、`daemon_pid`、`task_id`），文本输出另有一行可读说明，`next_steps` 说明任务会自动开始、无需处理，`error` 保持 `null`。任务保持 queued 自动重试，占用结束后该字段消失；本配置目录内部的排队阻塞不在此字段显示 |
 | `retry` | 当前恢复周期已用执行次数、上限（3）与下次自动尝试时间 |
 | `credential_recovery` | 仅当轮次记录了凭据到期时间或发生过凭据过期自动续跑时出现：`count`（自动续跑次数）与 `latest_credential_expires_at`（最近轮次凭据的非敏感 UTC 到期时间） |
@@ -290,7 +292,7 @@ snow-agent task show t-0000000000000000 --json     # 单任务全景（热库优
 | `validation` | Agent 上报的自测结论（`source: agent`、`status: passed`、`summary`） |
 | `preflight_commits` | preflight 阶段由 Agent 自动提交既有未提交改动的 `repo` / `parent` → `head` 记录 |
 | `commits` | 每个仓库的 parent → head 提交哈希；无变更时记录 `no_change` |
-| `error` / `next_steps` | 阻塞或暂停原因与下一步建议 |
+| `error` / `next_steps` | 失败、阻塞或暂停原因与下一步建议 |
 | `archived` / `archive_path` | 仅归档任务：`archived: true` 与归档位置；归档终态不能 `resume` |
 
 外部流程用 `task show --json` 轮询即可获得进度与最终结论，无需保持连接。
@@ -304,16 +306,17 @@ snow-agent task delete t-...    # 删除任意状态任务（含归档）：幂�
 snow-agent task resume t-...    # 核实事实（进程/上报/Git/基线）后排到项目队尾续接
 ```
 
-- **统一停止流程**：`pause`、`cancel`、`delete` 共用一套停止语义——先停止本任务的 Agent 及可写工作区的工具子进程并核实写入已结束；有本任务产生的未提交文件变更时由程序回滚这些变更（恢复被修改/删除的文件、清除本任务新增文件），保留用户原有改动、任务外改动与已完成的 Git 提交。回滚依据 preflight 冻结的干净基线：基线缺失（preflight 未冻结）或 HEAD 偏离基线线无法归属时，返回 `stop_rollback_unsafe` 并保留停止请求，处理工作区后重试同一命令即可收敛。任一受管仓库已经合回交付分支时，pause/cancel/delete 不释放队列，任务保持 `blocked`（`delivery_incomplete`），已合回的提交保留。操作由执行端处理，daemon 停止调度时也能受理和完成；CLI 与 JSON 区分已受理（worker 收尾中）与已完成。
-- **暂停**：`paused` 不自动重启、不占项目队列，后续任务独立运行；保留输入、停止记录与仍有效的执行事实。重复暂停幂等成功，`completed/cancelled` 拒绝暂停。预算耗尽的自动暂停同样保留供恢复使用的工作成果。
+- **统一停止流程**：`pause`、`cancel`、`delete` 共用一套停止语义——先停止本任务的 Agent 及可写工作区的工具子进程并核实写入已结束；有本任务产生的未提交文件变更时由程序回滚这些变更（恢复被修改/删除的文件、清除本任务新增文件），保留用户原有改动、任务外改动与已完成的 Git 提交。回滚依据 preflight 冻结的干净基线：基线缺失（preflight 未冻结）或 HEAD 偏离基线线无法归属时，返回 `stop_rollback_unsafe` 并保留停止请求，处理工作区后重试同一命令即可收敛。任一受管仓库已经合回交付分支时，pause/cancel/delete 保留已交付结果，任务退出队列并进入 `blocked`（`delivery_incomplete`），已合回的提交保留。操作由执行端处理，daemon 停止调度时也能受理和完成；CLI 与 JSON 区分已受理（worker 收尾中）与已完成。
+- **暂停**：`paused` 不自动重启、不占项目队列，后续任务独立运行；保留输入、停止记录与仍有效的执行事实。重复暂停幂等成功，`completed/cancelled` 拒绝暂停。
 - **取消**：没有本任务活进程且无待收尾操作的排队/暂停任务直接取消；`completed` 任务接受取消并记录 `previous_state=completed`（保留结果、报告与提交，终态时间不刷新）；重复取消幂等成功。已归档任务按归档侧规则取消，不重回热库。
 - **删除**：删除移除任务记录、从表、专属任务数据、调度入口与归档材料，保留工作区、Git 提交与 Agent 原生会话库。幂等键变为墓碑：同键重提返回 `task_deleted`，换新键才是新任务。重复删除返回成功且 `deleted=false`，HTTP 丢响应可安全重试。
-- **目录信任（Cursor / Grok Build 与 Codex）**：Cursor / Grok Build 在创建会话前拒绝附加的任务目录时，Snow 去掉 `--add-dir` 再启动一次，保留工作区和方案路径；启动与续接均保留 `--trust`，若启动时仍询问是否信任工作区或明确报告未信任，任务直接暂停，`task show` 返回 `workspace_trust_required`，不消耗自动重试次数，在执行设备上进入提示的工作区运行 `grok` 或 `cursor-agent` 确认信任后，执行 `snow-agent task resume TASK_ID`。Codex 启动与续接均传 `--skip-git-repo-check`（不传 `--trust`）；若会话开始前仍遇到目录信任提示或未信任项目错误，任务同样直接暂停并返回 `workspace_trust_required`、不消耗自动重试次数，需在执行设备上检查 `~/.codex/config.toml`（`trust_level`）或在提示的工作区运行 `codex` 确认信任后，执行 `snow-agent task resume TASK_ID`。
-- **有限重试**：登录、网络、Agent 退出、启动异常与漏报统一进入有限恢复流程——每个恢复周期最多执行 3 次（首次 + 最多 2 次自动重试），第 1、2 次失败后分别延迟 5 秒、30 秒（延迟记录在数据库，Worker 不持锁睡眠），第 3 次失败后任务进入 `paused` 并释放队列。分阶段成功推进开启新阶段预算；同阶段 Worker 重启、重复核实不重置；人工 `resume` 才开启新恢复周期。漏报补报与异常重试共享同一 3 次上限，不会相乘。ZCode 轮次中途因网关凭据过期（`1003 / Authorization Token已过期`）终止属于正常运行中的续跑：Worker 自动重新解析凭据并原地续接原会话（已持久化会话用 `--resume`，未取得会话标识时用 `--continue`），不计入上述 3 次失败预算；但新凭据起跑后连续快速以同类过期失败终止时会停止自动恢复并直接进入 `paused`（`credential_expired`）。`worktree_not_clean` 等待处理同样按有限尝试收敛，预算耗尽进入 `paused` 后不因工作区后来变干净而自动重启。Git 基线漂移、计划快照不一致、提交核实歧义等重执行无法解决的问题在确认进程停止后直接 `paused` 并给出修复指引，不消耗重试预算。
-- **恢复**：`resume` 支持 `paused` 与既有 `blocked/unknown` 任务；`queued/running/completed/cancelled` 拒绝恢复（`cancelled` 不再有 `worktree_not_clean` 例外）。恢复先核实停止收尾、活进程、输入快照、上报与 Git 基线（基线被后续任务移离时返回 `resume_not_ready` 并保持 `paused`），核实通过后原子清理阻塞标记、重置预算、排到该项目**当前队尾**（不抢占 running、不倒插等待任务，保留原 task_id 与不可变 `seq`）。重复 resume 不会再追加队列或重置预算。有会话则续接同一会话；实现阶段缺会话时从不可变方案与已核实事实开新会话；commit 阶段缺会话时建立只补报剩余提交消息的新会话。因写入停止核验超时进入 `blocked`（`agent_processes_alive`）的任务在进程组仍存活时保持阻塞；进程组退出后 Daemon 自动按同一核实表 requeue（已有有效 `committed` 报告则直接进入 `finalize` 并复用原提交），无需人工 `resume`。
+- **目录信任（Cursor / Grok Build 与 Codex）**：Cursor / Grok Build 在创建会话前拒绝附加的任务目录时，Snow 去掉 `--add-dir` 再启动一次，保留工作区和方案路径；启动与续接均保留 `--trust`，若启动时仍询问是否信任工作区或明确报告未信任，任务直接失败，`task show` 返回 `workspace_trust_required`，不消耗自动重试次数，在执行设备上进入提示的工作区运行 `grok` 或 `cursor-agent` 确认信任后，执行 `snow-agent task resume TASK_ID`。Codex 启动与续接均传 `--skip-git-repo-check`（不传 `--trust`）；若会话开始前仍遇到目录信任提示或未信任项目错误，任务同样直接失败并返回 `workspace_trust_required`、不消耗自动重试次数，需在执行设备上检查 `~/.codex/config.toml`（`trust_level`）或在提示的工作区运行 `codex` 确认信任后，执行 `snow-agent task resume TASK_ID`。
+- **有限重试**：登录、网络、Agent 退出、启动异常与漏报统一进入有限恢复流程——每个恢复周期最多执行 3 次（首次 + 最多 2 次自动重试），第 1、2 次失败后分别延迟 5 秒、30 秒（延迟记录在数据库，Worker 不持锁睡眠），第 3 次失败后任务进入 `failed` 并释放队列。分阶段成功推进开启新阶段预算；同阶段 Worker 重启、重复核实不重置；人工 `resume` 才开启新恢复周期。漏报补报与异常重试共享同一 3 次上限，不会相乘。ZCode 轮次中途因网关凭据过期（`1003 / Authorization Token已过期`）终止属于正常运行中的续跑：Worker 自动重新解析凭据并原地续接原会话（已持久化会话用 `--resume`，未取得会话标识时用 `--continue`），不计入上述 3 次失败预算；但新凭据起跑后连续快速以同类过期失败终止时会停止自动恢复并直接进入 `failed`（`credential_expired`）。`worktree_not_clean` 等待处理同样按有限尝试收敛，预算耗尽进入 `failed` 后不因工作区后来变干净而自动重启。Git 基线漂移、计划快照不一致、提交核实歧义等重执行无法解决的问题在确认进程停止后直接 `failed` 并给出修复指引，不消耗重试预算。
+- **恢复**：`resume` 支持 `paused/failed/blocked/unknown` 任务；`queued/running/completed/cancelled` 拒绝恢复（`cancelled` 不再有 `worktree_not_clean` 例外）。恢复先核实停止收尾、活进程、输入快照、上报与 Git 基线（基线被后续任务移离时返回 `resume_not_ready` 并保持原状态），核实通过后原子清理阻塞标记、重置预算、排到该项目**当前队尾**（不抢占 running、不倒插等待任务，保留原 task_id 与不可变 `seq`）。重复 resume 不会再追加队列或重置预算。有会话则续接同一会话；实现阶段缺会话时从不可变方案与已核实事实开新会话；commit 阶段缺会话时建立只补报剩余提交消息的新会话。因写入停止核验超时进入 `blocked`（`agent_processes_alive`）的任务在进程组仍存活时保持阻塞；进程组退出后 Daemon 自动按同一核实表 requeue（已有有效 `committed` 报告则直接进入 `finalize` 并复用原提交），无需人工 `resume`。
+- **保存未完成的改动**  当 `coding` 的实现或提交阶段失败且不再重试，Worker 在持锁且确认进程已停止后，将仍在冻结基线上的未提交内容与暂存区分别保存为补丁。校验后仅撤出补丁涉及的改动，保留已完成提交。`task show` 的 `saved_changes` 列出执行端的补丁路径。恢复任务拿到锁后才尝试应用补丁，分支已向前推进时需要重新上报实现。遇到冲突会保留补丁并报告 `restore_conflict`。若无法安全保存，查看 `error.details.checkpoint_error` 并检查工作区。预提交阶段的既有改动和 `free` 任务的输出不走这个流程。
 - **工作区一致性**：实现上报自动记录实际变更与候选树；提交时必须保持内容、HEAD、分支与仓库身份一致。自测产生的临时文件应按项目规则忽略或处理后再报，实现上报的 `no_change` 必须与实际 Git 状态一致。
 
-Snow 等待 Agent 轮次自然结束或收到停止请求。同一交付分支（仓库公共目录 + 提交时绑定的分支）严格按入队顺序串行，持有队列执行权的只有 `queued/running/blocked/unknown`；`paused` 与终态不占位。不同分支、不同仓库可以并行，重叠仓库不并发写入。仓库锁文件随工作区存放在仓库 git 公共目录下并被所有配置目录共用（各配置目录都需是含工作区锁的版本），因此本机多个配置目录的 daemon 服务同一仓库时同样串行：被另一配置目录任务挡住的任务保持 queued 并在 `task list` / `task show` 显示 `workspace_occupied`（对方配置目录、daemon pid 与 task id），对方结束后自动继续。直接在原分支上执行的任务仍走受控提交；隔离检出的提交在结项阶段合回后才算完成。中断发生在临时提交之后、写回之后尚未记账、或多仓库只合回一部分时，恢复沿用已绑定的目标并复用已经落在该分支上的提交，剩余仓库核验完成后才放行后续任务。
+Snow 等待 Agent 轮次自然结束或收到停止请求。同一交付分支（仓库公共目录 + 提交时绑定的分支）严格按入队顺序串行，持有队列执行权的只有 `queued/running`。若上个任务的进程组仍能写入该工作区，Worker 等待写入停止后才启动下一项。不同分支、不同仓库可以并行，重叠仓库不并发写入。仓库锁文件随工作区存放在仓库 git 公共目录下并被所有配置目录共用（各配置目录都需是含工作区锁的版本），因此本机多个配置目录的 daemon 服务同一仓库时同样串行：被另一配置目录任务挡住的任务保持 queued 并在 `task list` / `task show` 显示 `workspace_occupied`（对方配置目录、daemon pid 与 task id），对方结束后自动继续。直接在原分支上执行的任务仍走受控提交；隔离检出的提交在结项阶段合回后才算完成。中断发生在临时提交之后、写回之后尚未记账、或多仓库只合回一部分时，恢复沿用已绑定的目标并复用已经落在该分支上的提交，其余仓库由恢复后的任务继续核验。
 
 ### 5. 阶段上报（由执行 Agent 或本机 shell 调用）
 
@@ -345,7 +348,7 @@ snow-agent task report TASK_ID --stage committed --evidence-file FILE
 
 `commit_message` 为非空文本，最大 64 KiB。CLI 校验工作区与已接收的实现一致后直接提交并记录哈希。无变更任务仍需说明结果，不创建空提交。相同报告重复调用返回同一回执；已接收轮次不接受不同内容。
 
-Worker 会自动选择上报地址。任务目录中的 `task.sock` 完整路径达到 104 字节时，Worker 在 `/tmp/snow-agent-<有效 UID>/` 下使用短地址。方案、证据和任务库仍在原配置目录。新旧 `task report` 都可以使用 Worker 传入的地址，无需手工拼接。旧 Worker 无法在超长路径上启动监听，需升级执行端并重启 daemon，已暂停的任务用 `snow-agent task resume TASK_ID` 恢复。
+Worker 会自动选择上报地址。任务目录中的 `task.sock` 完整路径达到 104 字节时，Worker 在 `/tmp/snow-agent-<有效 UID>/` 下使用短地址。方案、证据和任务库仍在原配置目录。新旧 `task report` 都可以使用 Worker 传入的地址，无需手工拼接。旧 Worker 无法在超长路径上启动监听，需升级执行端并重启 daemon，失败的任务用 `snow-agent task resume TASK_ID` 恢复。
 
 实现阶段的方案审视、自测和 harness 要求仍由英文阶段提示词给出。Agent 可运行 `snow-agent task report --help` 查看字段；帮助离线可用。实现前对照当前代码审视方案，保持目标和验收标准，不修改原方案，不自行运行 `git commit`。
 
@@ -376,7 +379,7 @@ snow-agent daemon status              # 运行状态、监听端口与地址、�
 snow-agent daemon stop                # 停止调度与监听；运行中的任务 Worker 继续完成当前轮次
 ```
 
-`--port` 启动后 daemon 输出全部可用地址（本机多个局域网地址时全部列出）；端口被占用返回 `daemon_port_in_use`。`daemon start` 与 `daemon status` 都会列出本配置目录的任务正被哪些工作区挡住（文本 `workspaces held by another snow-agent config directory:` 一节，`--json` 为 `occupied` 字段）：每个条目给出工作区、持有方（另一配置目录、其 daemon pid 与 task id）以及在本库等待的任务 id。典型场景：发布版（`~/.snow-agent`）的 daemon 正在某个仓库上跑任务时，源码运行（`~/.snow-agent-dev`）的 daemon 在该仓库上启动不了任务——它的任务保持 queued，`daemon start` / `daemon status` 明确指出占用方；该 daemon 服务其他工作区不受影响，也不需要重启。按「配置目录」表述，任意两个配置目录之间都如此，本机常见的就是发布版与源码运行各用一个目录。Daemon 重启自动恢复中断任务（依据 SQLite 中的持久记录核实进程、上报与 Git 状态），不重复执行或提交；重试预算与退避时间持久化，重启不清零、不超预算；既有 `blocked/unknown` 普通失败任务进入新的有限恢复周期，已受理的停止请求按停止流程继续收尾。daemon 周期维护终态历史保留窗口（热库最多 20 条，超出的最老终态先归档到 `logs/tasks/` 再移出热库）。已建立的配对关系持久保存，重启后无需重新配对（需以相同端口再次 `--port` 启动）。诊断日志位于配置目录 `logs/`（`daemon.log`、`worker-<task_id>.log`，随任务归档迁移），只记录阶段转换与调度事件，不含方案正文、凭据或令牌。`daemon status` 的任务计数用 SQL 聚合全热库（含 `paused` 与 `archived`），不受列表分页影响。
+`--port` 启动后 daemon 输出全部可用地址（本机多个局域网地址时全部列出）；端口被占用返回 `daemon_port_in_use`。`daemon start` 与 `daemon status` 都会列出本配置目录的任务正被哪些工作区挡住（文本 `workspaces held by another snow-agent config directory:` 一节，`--json` 为 `occupied` 字段）：每个条目给出工作区、持有方（另一配置目录、其 daemon pid 与 task id）以及在本库等待的任务 id。典型场景：发布版（`~/.snow-agent`）的 daemon 正在某个仓库上跑任务时，源码运行（`~/.snow-agent-dev`）的 daemon 在该仓库上启动不了任务——它的任务保持 queued，`daemon start` / `daemon status` 明确指出占用方；该 daemon 服务其他工作区不受影响，也不需要重启。按「配置目录」表述，任意两个配置目录之间都如此，本机常见的就是发布版与源码运行各用一个目录。Daemon 重启自动恢复中断任务（依据 SQLite 中的持久记录核实进程、上报与 Git 状态），不重复执行或提交；重试预算与退避时间持久化，重启不清零、不超预算；失败任务保留在历史中，已受理的停止请求按停止流程继续收尾。daemon 周期维护终态历史保留窗口（热库最多 20 条，超出的最老终态先归档到 `logs/tasks/` 再移出热库）。已建立的配对关系持久保存，重启后无需重新配对（需以相同端口再次 `--port` 启动）。诊断日志位于配置目录 `logs/`（`daemon.log`、`worker-<task_id>.log`，随任务归档迁移），只记录阶段转换与调度事件，不含方案正文、凭据或令牌。`daemon status` 的任务计数用 SQL 聚合全热库（含 `paused`、`failed` 与 `archived`），不受列表分页影响。
 
 ## 常见错误与处理
 
@@ -399,12 +402,12 @@ snow-agent daemon stop                # 停止调度与监听；运行中的任�
 | `stop_rollback_unsafe` | 停止时变更无法归属：preflight 未冻结回滚基线即有未提交变更，或 HEAD 已偏离冻结基线 | 按错误详情处理工作区（自行 commit/stash/恢复预期状态）后重试同一 stop 命令 |
 | `task_deleted` | 幂等键对应的任务已被删除（墓碑） | 删除对键是终局；换新键重新提交 |
 | `resume_not_ready` | 核实未通过（如 Agent 进程仍存活、`worktree_not_clean` 的工作区仍脏，或基线被后续任务移离） | 按 error 详情处理后再 resume；工作区变干净时 daemon 也会自动继续未取消的 `worktree_not_clean` 任务 |
-| `worktree_not_clean` | preflight 发现受管仓库（含未被忽略的嵌套仓库）有未提交变更且 Agent 在多轮预提交后仍未提交干净 | 自行 commit 或 stash。Snow 不 reset/clean/stash。重试按有限预算收敛，预算耗尽进入 `paused` 后不自动重启；清理后 `task resume` 续接 |
-| `ipc_socket_path_too_long` | Worker 选出的上报路径仍超限，直接暂停且不消耗重试预算 | 查看 `task show TASK_ID --json` 的 `error.details.config_dir`。用指向同一配置目录的更短绝对路径设置 `SNOW_AGENT_CONFIG_DIR`，重启 daemon 后执行 `task resume TASK_ID` |
-| `ipc_socket_dir_unsafe` | 短地址所在目录不符合安全要求，任务直接暂停 | 核实该目录归当前用户所有、权限为 0700 且不是符号链接，修复后执行 `task resume TASK_ID` |
+| `worktree_not_clean` | preflight 发现受管仓库（含未被忽略的嵌套仓库）有未提交变更且 Agent 在多轮预提交后仍未提交干净 | 自行 commit 或 stash。Snow 不 reset/clean/stash。重试按有限预算收敛，预算耗尽进入 `failed` 后不自动重启；清理后 `task resume` 续接 |
+| `ipc_socket_path_too_long` | Worker 选出的上报路径仍超限，直接失败且不消耗重试预算 | 查看 `task show TASK_ID --json` 的 `error.details.config_dir`。用指向同一配置目录的更短绝对路径设置 `SNOW_AGENT_CONFIG_DIR`，重启 daemon 后执行 `task resume TASK_ID` |
+| `ipc_socket_dir_unsafe` | 短地址所在目录不符合安全要求，任务直接失败 | 核实该目录归当前用户所有、权限为 0700 且不是符号链接，修复后执行 `task resume TASK_ID` |
 | `task_ipc_unreachable` | 证据文件上报时指定的端点已失效或无法访问 | 用 `task show TASK_ID` 核对当前轮次，在该轮的环境中重新上报，并确保与 Worker 共享同一 `/tmp` |
-| `pending_commit_mismatch` | preflight 预提交轮次中 Agent 改动了既有变更内容、分支或非祖先历史 | 检查仓库历史与工作区；Snow 不 reset 或改写历史，恢复预期状态后 `task resume`（直接 `paused`，不消耗重试预算） |
-| `credential_expired` | ZCode 凭据刷新后仍连续快速以网关凭据过期终止，自动恢复收敛停止 | 检查 ZCode Desktop 登录态、Coding Plan 权益与本机时钟（可结合 `credential_recovery` / `error.details.credential_expires_at` 定位），处理后 `task resume`（直接 `paused`，不消耗重试预算） |
+| `pending_commit_mismatch` | preflight 预提交轮次中 Agent 改动了既有变更内容、分支或非祖先历史 | 检查仓库历史与工作区；Snow 不 reset 或改写历史，恢复预期状态后 `task resume`（直接 `failed`，不消耗重试预算） |
+| `credential_expired` | ZCode 凭据刷新后仍连续快速以网关凭据过期终止，自动恢复收敛停止 | 检查 ZCode Desktop 登录态、Coding Plan 权益与本机时钟（可结合 `credential_recovery` / `error.details.credential_expires_at` 定位），处理后 `task resume`（直接 `failed`，不消耗重试预算） |
 | `timeout` | 同步 exec 超时 | 确认命令是否仍在运行 |
 | `session_not_found` / `session_in_use` / `session_cwd_mismatch` / `session_corrupt` / `session_store_version_too_new` / `session_persist_failed` | 内置 Agent 持久化会话的恢复、占用与存储错误（详见「持久化会话」） | 按 `next_steps` 处理：列会话后用 `--session` 重试、关闭占用进程或换新会话、升级 snow-agent、检查配置目录磁盘与权限 |
 
@@ -693,7 +696,7 @@ snow-agent agent chat --session s-9a1b2c3d4e5f6071     # 按会话 ID 恢复
 - `/task` 必须同时指定已支持的 Agent 和非空需求。输入不全时按 `enter`，Snow 在本地提示 `Usage: /task <agent> <prompt>`，保留草稿供补全，不提交任务，也不请求模型。
 - 默认 `coding` 沿用委派的 Git 提交流程，执行前已有的未提交改动也会先被提交。仅调研或生成报告时可显式指定 `--workflow free`。模型与思考档位遵循所选 Agent 的委派规则。
 - 选项写在 Agent 和需求之间。以第一个非选项词开始的正文按原文提交，正文以 `--` 开头时在其前面加一个独立的 `--`。任务标题从正文提取，连续空白合并为一个空格，超过 49 个字符时保留前 48 个字符并加省略号。
-- `/task-list` 浏览当前工作区的执行队列，`/task-history` 浏览已完成和已取消的任务，含归档记录。两者都支持追加 `all` 查看本机全部工作区。用 `↑/↓` 选行，`←/→` 翻页，`enter` 查看详情。
+- `/task-list` 浏览当前工作区的执行队列，`/task-history` 浏览异常、已完成和已取消的任务，含归档记录。两者都支持追加 `all` 查看本机全部工作区。用 `↑/↓` 选行，`←/→` 翻页，`enter` 查看详情。
 - `/task-show [ID]` 直接打开任务详情。省略 ID 时按提交顺序查找当前工作区的最新任务，包含已结束的任务。详情显示状态、阶段、已知模型、分支、阻塞原因和已有的上报摘要、自测结果及提交记录。
 - 列表和详情中按 `r` 刷新，详情中用 `↑/↓` 滚动。按 `esc` 或 `ctrl+c` 返回上一级。从列表进入详情后返回时保留页码和选择。关闭后，非空列表的当前页或直接查询的详情会追加到聊天转录。
 

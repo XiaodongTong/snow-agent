@@ -63,7 +63,7 @@ def freeze(store: TaskStore, task_id: str, repo: Path) -> None:
 # ---- retry budget ----------------------------------------------------------------
 
 
-def test_record_attempt_failure_counts_and_pauses(snow_config: Path) -> None:
+def test_record_attempt_failure_counts_and_fails(snow_config: Path) -> None:
     store = TaskStore()
     store.init()
     repo = make_repo(Path(snow_config.parent) / "repo")
@@ -80,19 +80,19 @@ def test_record_attempt_failure_counts_and_pauses(snow_config: Path) -> None:
     assert verdict["action"] == "retry" and verdict["attempt_count"] == 2
 
     verdict = delegation.record_execution_failure(store, task_id, "agent_failed", {})
-    assert verdict["action"] == "paused"
+    assert verdict["action"] == "failed"
     row = store.get_task(task_id)
-    assert row["state"] == "paused"
+    assert row["state"] == "failed"
     assert row["blocked_reason"] == "agent_failed"
     assert row["attempt_count"] == 3
 
-    # paused is not counted again by a late duplicate failure record
+    # failed is not counted again by a late duplicate failure record
     verdict = delegation.record_execution_failure(store, task_id, "agent_failed", {})
     assert verdict["action"] == "noop"
     assert store.get_task(task_id)["attempt_count"] == 3
 
 
-def test_non_retryable_failure_pauses_without_spending_retries(
+def test_non_retryable_failure_fails_without_spending_retries(
     snow_config: Path,
 ) -> None:
     store = TaskStore()
@@ -102,13 +102,13 @@ def test_non_retryable_failure_pauses_without_spending_retries(
     verdict = delegation.record_execution_failure(
         store, task_id, "pending_commit_mismatch", {}
     )
-    assert verdict["action"] == "paused" and verdict["non_retryable"] is True
+    assert verdict["action"] == "failed" and verdict["non_retryable"] is True
     row = store.get_task(task_id)
-    assert row["state"] == "paused"
+    assert row["state"] == "failed"
     assert row["attempt_count"] == 0  # deterministic: no budget burned
 
 
-def test_impossible_socket_path_pauses_before_retry_or_launch(tmp_path, monkeypatch) -> None:
+def test_impossible_socket_path_fails_before_retry_or_launch(tmp_path, monkeypatch) -> None:
     from snow_agent.runtime.worker import Worker
 
     store = TaskStore(tmp_path / ("config-" * 12))
@@ -116,7 +116,7 @@ def test_impossible_socket_path_pauses_before_retry_or_launch(tmp_path, monkeypa
     monkeypatch.setattr(task_socket, "PATH_LIMIT", 32)
     assert Worker(store, task_id).run() == 0
     view = delegation.show_task(task_id, store=store)
-    assert view["state"] == "paused"
+    assert view["state"] == "failed"
     assert view["error"]["code"] == "ipc_socket_path_too_long"
     assert str(store.base_dir) in view["error"]["message"]
     assert view["error"]["details"]["config_dir"] == str(store.base_dir)
@@ -532,27 +532,27 @@ def test_queue_view_orders_by_execution_and_pages_by_position(
     b = submit(store, repo, "q-b")["task_id"]
     c = submit(store, repo, "q-c")["task_id"]
     store.claim_task(a, 4321, "recycled-pid")  # running
-    store.set_blocked(b, "probe")  # blocked mid-recovery, keeps its slot
+    store.set_blocked(b, "probe")  # blocked mid-recovery, outside the queue
     assert delegation.pause_task(c, store=store)["state"] == "paused"  # holds no slot
     d = submit(store, repo, "q-d")["task_id"]  # queued behind
 
     # whoever runs first is listed first; the paused task lines up last
     assert [t["task_id"] for t in delegation.list_tasks(store=store)["tasks"]] == [
-        a, b, d, c,
+        a, d, c,
     ]
     # terminal tasks never appear in the queue view
     done = submit(store, repo, "q-done")["task_id"]
     _finish(store, done)
     ids = [t["task_id"] for t in delegation.list_tasks(store=store)["tasks"]]
-    assert done not in ids and ids == [a, b, d, c]
+    assert done not in ids and ids == [a, d, c]
 
     # pages walk the live order by position
     first = delegation.list_tasks(limit=2, store=store)
-    assert [t["task_id"] for t in first["tasks"]] == [a, b]
+    assert [t["task_id"] for t in first["tasks"]] == [a, d]
     second = delegation.list_tasks(
         limit=2, cursor=first["pagination"]["next_cursor"], store=store
     )
-    assert [t["task_id"] for t in second["tasks"]] == [d, c]
+    assert [t["task_id"] for t in second["tasks"]] == [c]
     assert second["pagination"]["has_more"] is False
 
 
@@ -1169,7 +1169,7 @@ def test_archive_and_history_preserve_title(snow_config: Path, tmp_path: Path) -
     assert entries[task_id]["title"] is None
 
 
-def test_credential_expired_pause_is_non_retryable_with_guidance(
+def test_credential_expired_is_non_retryable_with_guidance(
     snow_config: Path, tmp_path: Path
 ) -> None:
     store = TaskStore()
@@ -1199,9 +1199,9 @@ def test_credential_expired_pause_is_non_retryable_with_guidance(
         "credential_expired",
         {"stage": "implement", "credential_expires_at": "2027-01-15T08:00:00+00:00"},
     )
-    assert verdict["action"] == "paused" and verdict["non_retryable"] is True
+    assert verdict["action"] == "failed" and verdict["non_retryable"] is True
     row = store.get_task(task_id)
-    assert row["state"] == "paused"
+    assert row["state"] == "failed"
     assert row["attempt_count"] == 0
     view = delegation.show_task(task_id, store=store)
     assert view["error"]["code"] == "credential_expired"
@@ -1260,3 +1260,93 @@ def test_is_rapid_credential_failure_boundary_cases() -> None:
         previous_expires_at=None,
         fast_fail_window_s=60.0,
     ) is True
+
+
+def test_failures_leave_queue_and_resume_at_tail(snow_config, tmp_path):
+    repo = make_repo(tmp_path / "repo")
+    store = TaskStore()
+    legacy, failed, blocked, unknown, manual, follow = [
+        submit(store, repo, f"history-{i}")["task_id"] for i in range(6)
+    ]
+    store.set_paused(legacy, "missing_report")
+    store.set_failed(failed, "agent_failed")
+    store.set_blocked(blocked, "delivery_diverged")
+    store.set_unknown(unknown, "lost_worker")
+    delegation.pause_task(manual, store=store)
+    queue = delegation.list_tasks(store=store)["tasks"]
+    assert [t["task_id"] for t in queue] == [follow, manual]
+    assert store.state_counts()["failed"] == 2
+    assert store.state_counts()["paused"] == 1
+    assert store.claim_task(follow, 123, "now")
+    first = delegation.list_tasks(view="failed", limit=2, store=store)
+    second = delegation.list_tasks(
+        view="failed", limit=2, cursor=first["pagination"]["next_cursor"], store=store
+    )
+    assert [t["task_id"] for t in first["tasks"] + second["tasks"]] == [
+        unknown, blocked, failed, legacy,
+    ]
+    assert second["tasks"][-1]["error_code"] == "missing_report"
+    assert second["tasks"][-1]["state"] == "failed"
+    assert len(delegation.list_tasks(view="history", store=store)["tasks"]) == 4
+    assert delegation.resume_task(failed, store=store)["state"] == "queued"
+    assert delegation.show_task(failed, store=store)["blocked_by"] == follow
+    assert store.get_task(failed)["blocked_reason"] is None
+    assert len(delegation.list_tasks(view="failed", store=store)["tasks"]) == 3
+
+
+def test_recover_binary_and_staged_changes_without_overwriting_later_edits(snow_config, tmp_path):
+    from snow_agent.core import task_checkpoint
+
+    repo = make_repo(tmp_path / "repo").resolve()
+    store = TaskStore()
+    task_id = submit(store, repo, "save")["task_id"]
+    freeze(store, task_id, repo)
+    store.update_task(task_id, state="running", stage="implement")
+    task = store.get_task(task_id)
+    readme = repo / "README.md"
+    readme.write_text("staged\n")
+    git("add", "README.md", cwd=repo)
+    readme.write_text("unstaged\n")
+    binary = repo / "new file.dat"
+    binary.write_bytes(b"\0\xff\r\n")
+    task_checkpoint.save(store, task)
+    assert git("status", "--porcelain", cwd=repo) == ""
+    readme.write_text("user change\n")
+    with pytest.raises(SnowError, match="restore_conflict"):
+        task_checkpoint.restore(store, task)
+    assert readme.read_text() == "user change\n" and not binary.exists()
+    git("checkout", "--", "README.md", cwd=repo)
+    task_checkpoint.restore(store, task)
+    assert git("show", ":README.md", cwd=repo) == "staged"
+    assert readme.read_text() == "unstaged\n"
+    assert binary.read_bytes() == b"\0\xff\r\n"
+    assert task_checkpoint.pending(store, task_id) is None
+    task_checkpoint.save(store, task)
+    store.set_failed(task_id, "agent_failed")
+    readme.write_text("later user change\n")
+    delegation.cancel_task(task_id, store=store)
+    assert readme.read_text() == "later user change\n"
+
+
+def test_failed_commit_keeps_unrelated_staged_files(snow_config, tmp_path):
+    from snow_agent.core import task_checkpoint
+
+    repo = make_repo(tmp_path / "repo").resolve()
+    store = TaskStore()
+    task_id = submit(store, repo, "accepted")["task_id"]
+    freeze(store, task_id, repo)
+    store.update_task(task_id, state="running", stage="commit")
+    (repo / "feature.py").write_text("new code\n")
+    accepted = task_git.snapshot_repo(repo)
+    store.add_step(task_id, "implement", "implementation_accepted", {
+        "snapshots": [accepted.to_dict()],
+    })
+    (repo / "notes.md").write_text("my notes\n")
+    git("add", "notes.md", cwd=repo)
+    task_checkpoint.save(store, store.get_task(task_id))
+    assert git("status", "--porcelain", cwd=repo) == "A  notes.md"
+    assert git("show", ":notes.md", cwd=repo) == "my notes"
+    store.set_failed(task_id, "agent_failed")
+    with pytest.raises(SnowError, match="invalid_stage"):
+        task_ipc.submit_local_report(task_id, "implemented", summary="late report")
+    assert store.get_task(task_id)["state"] == "failed"

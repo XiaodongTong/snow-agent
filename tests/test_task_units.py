@@ -194,7 +194,8 @@ def test_claim_respects_project_fifo(snow_config: Path) -> None:
     assert not store.claim_task(second["task_id"], 2, "s")  # earlier task holds the queue
     assert store.claim_task(other["task_id"], 3, "s")  # other project independent
     store.update_task(first["task_id"], state="blocked")
-    assert not store.claim_task(second["task_id"], 4, "s")  # blocked still holds it
+    assert store.claim_task(second["task_id"], 4, "s")
+    store.requeue_task(second["task_id"])
     # paused releases the project queue: the later task claims immediately
     store.update_task(first["task_id"], state="paused")
     assert store.claim_task(second["task_id"], 5, "s")
@@ -1803,16 +1804,16 @@ def test_cli_task_list_card_contract(
     for i in range(8):  # two-digit ordinals need a page beyond nine cards
         _make_card_task(store, repo, f"card-fill-{i}", title=f"filler task {i}")
 
-    # queue view: 13 cards (5 states + 8 fillers), ordinals & title columns aligned
+    # queue view: 11 cards (3 states + 8 fillers), ordinals & title columns aligned
     assert run_cli(["task", "list", "--cwd", str(repo), "--limit", "20"]) == 0
     text = capsys.readouterr().out
     assert "\x1b[" not in text  # captured output never carries ANSI codes
     lines = text.splitlines()
-    assert lines[0].startswith("  QUEUE · 13 tasks")
-    assert "1 running · 9 queued · 1 paused · 1 blocked · 1 unknown" in lines[0]
+    assert lines[0].startswith("  QUEUE · 11 tasks")
+    assert "1 running · 9 queued · 1 paused" in lines[0]
     assert lines[1].startswith("  " + "─" * 50)
     cards = _task_cards(text)
-    assert len(cards) == 13
+    assert len(cards) == 11
     assert cards[0]["ordinal"] == "01" and cards[9]["ordinal"] == "10"
     assert all(len(c["badge"]) == 11 for c in cards)  # straight title column
 
@@ -1829,6 +1830,10 @@ def test_cli_task_list_card_contract(
     assert paused_card["badge"].strip() == "[paused]"
     assert "· codex · implement · " in paused_card["meta"]
     assert re.search(r"\d{2}-\d{2} \d{2}:\d{2} → --$", paused_card["meta"])
+    assert run_cli(["task", "list", "--cwd", str(repo), "--type", "failed"]) == 0
+    failures = capsys.readouterr().out
+    assert "FAILED · 2 tasks" in failures and "1 blocked · 1 unknown" in failures
+    cards = _task_cards(failures)
     blocked_card = next(c for c in cards if ids["blocked"] in c["meta"])
     assert blocked_card["badge"].strip() == "[blocked]"
     assert "· antigravity · commit · " in blocked_card["meta"]
@@ -1841,7 +1846,7 @@ def test_cli_task_list_card_contract(
                     "--limit", "20"]) == 0
     text = capsys.readouterr().out
     hlines = text.splitlines()
-    assert hlines[0].startswith("  HISTORY · 8 tasks")
+    assert hlines[0].startswith("  HISTORY · 10 tasks")
     assert "6 completed · 2 cancelled" in hlines[0]
     hcards = _task_cards(text)
     completed_card = next(c for c in hcards if ids["completed"] in c["meta"])

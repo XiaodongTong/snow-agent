@@ -338,7 +338,8 @@ def test_free_done_report_completes_without_socket(snow_config, tmp_path, monkey
         cwd=str(project), agent="cursor", input_text="follow up",
         workflow="free", idempotency_key="free-next", title="后续", store=store,
     )
-    assert task_id in {row["task_id"] for row in store.project_active_tasks(str(project.resolve()))}
+    holders = store.project_active_tasks(str(project.resolve()))
+    assert [row["task_id"] for row in holders] == [other["task_id"]]
     rc = run_cli([
         "task", "report", task_id, "--stage", "done",
         "--summary", "分支差异已写入报告", "--json",

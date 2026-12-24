@@ -46,7 +46,7 @@ VERIFY_BLOCK_REASONS = frozenset(
         "agent_processes_alive",
         "agent_process_alive",
         "stop_verify_failed",
-        # Delivery merge-back holds the queue until a person or a resumed
+        # Delivery merge-back waits in history until a person or a resumed
         # verification clears it. Retrying would not make the branch match.
         "delivery_target_required",
         "delivery_target_unverified",
@@ -60,10 +60,11 @@ VERIFY_BLOCK_REASONS = frozenset(
     }
 )
 # Deterministic problems a retry cannot solve: after confirming the processes
-# are stopped the task pauses immediately with repair guidance. Unknown codes
+# are stopped the task fails immediately with repair guidance. Unknown codes
 # stay inside the bounded budget instead of looping forever.
 NON_RETRYABLE_REASONS = frozenset(
     {
+        "restore_conflict",
         "ipc_socket_path_too_long",
         "ipc_socket_dir_unsafe",
         "pending_commit_mismatch",

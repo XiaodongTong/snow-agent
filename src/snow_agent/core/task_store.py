@@ -32,12 +32,18 @@ LOCKS_DIRNAME = "locks"
 LOGS_DIRNAME = "logs"
 
 TASK_STATES = (
-    "queued", "running", "paused", "blocked", "unknown", "completed", "cancelled",
+    "queued", "running", "paused", "failed", "blocked", "unknown", "completed", "cancelled",
 )
 STAGES = ("preflight", "implement", "commit", "finalize")
 REPORT_STAGES = ("implemented", "committed")
 # The one queue-right rule: exactly these states hold the project FIFO slot.
-ACTIVE_STATES = ("queued", "running", "blocked", "unknown")
+ACTIVE_STATES = ("queued", "running")
+FAILURE_STATES = ("failed", "blocked", "unknown")
+# Old automatic pauses recorded an error. Explicit pauses used NULL or paused_by_user.
+_VIEW_STATE = (
+    "CASE WHEN state='paused' AND blocked_reason IS NOT NULL"
+    " AND blocked_reason!='paused_by_user' THEN 'failed' ELSE state END"
+)
 QUEUE_HOLDING_STATES = ACTIVE_STATES
 TERMINAL_STATES = ("completed", "cancelled")
 STOP_ACTIONS = ("pause", "cancel", "delete")
@@ -280,6 +286,8 @@ class TaskStore:
 
     def _task_from_row(self, row: sqlite3.Row) -> dict[str, Any]:
         task = dict(row)
+        if task["state"] == "paused" and task["blocked_reason"] not in (None, "paused_by_user"):
+            task["state"] = "failed"
         task["cancel_requested"] = bool(task["cancel_requested"])
         task["resume_granted"] = bool(task["resume_granted"])
         if task.get("queue_seq") is None:
@@ -336,8 +344,8 @@ class TaskStore:
 
         The claim also re-checks the project FIFO right inside the same
         transaction: a queued task never starts while an earlier task of the
-        same project holds the queue (queued/running/blocked/unknown in
-        enqueue order). Paused and terminal tasks never hold the queue.
+        same project holds the queue (queued/running in
+        enqueue order). Paused, failed and terminal tasks never hold the queue.
         ``started_at`` records the first claim only: retries, pauses, resumes
         and worker restarts claim again without refreshing it. Claiming also
         clears any queued-state note such as the ``workspace_occupied``
@@ -434,20 +442,27 @@ class TaskStore:
         }
         if stage is not None:
             fields["stage"] = stage
-        if tail:
-            with self.connect() as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                try:
-                    row = conn.execute(
-                        "SELECT state FROM tasks WHERE task_id=?", (task_id,)
-                    ).fetchone()
-                    if row is not None:
-                        fields["queue_seq"] = self._next_counter(conn)
-                    conn.execute("COMMIT")
-                except BaseException:
-                    conn.execute("ROLLBACK")
-                    raise
-        self.update_task(task_id, **fields)
+        if not tail:
+            self.update_task(task_id, **fields)
+            return
+        # Resume publishes the new queue position and resets the retry cycle
+        # in one transaction. A worker cannot claim a half-resumed task.
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            fields.update(
+                queue_seq=self._next_counter(conn), updated_at=now_iso(),
+                resume_granted=1, attempt_count=0, blocked_reason=None, blocked_detail=None,
+            )
+            assignments = ", ".join(f"{key}=?" for key in fields)
+            cur = conn.execute(
+                f"UPDATE tasks SET {assignments} WHERE task_id=?"
+                " AND state IN ('paused','failed','blocked','unknown')"
+                " AND stop_request IS NULL AND cancel_requested=0",
+                (*fields.values(), task_id),
+            )
+            if not cur.rowcount:
+                raise SnowError("invalid_task_state", "The task is no longer waiting for resume.")
+            conn.execute("COMMIT")
 
     def record_attempt_failure(
         self,
@@ -463,7 +478,7 @@ class TaskStore:
         Counts only while the task is queued or running (the states a worker
         can be executing in), so daemon restarts, repeated verification and
         re-entry never double-count. Returns the verdict:
-        ``{"action": "retry"|"paused", "attempt_count": n, "not_before"?: str}``.
+        ``{"action": "retry"|"failed", "attempt_count": n, "not_before"?: str}``.
         """
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -478,7 +493,7 @@ class TaskStore:
                 now = now_iso()
                 if count >= max_attempts:
                     conn.execute(
-                        "UPDATE tasks SET state='paused', attempt_count=?,"
+                        "UPDATE tasks SET state='failed', attempt_count=?,"
                         " blocked_reason=?, blocked_detail=?, worker_pid=NULL,"
                         " worker_started_at=NULL, not_before=NULL, updated_at=?"
                         " WHERE task_id=?",
@@ -493,7 +508,7 @@ class TaskStore:
                         ),
                     )
                     conn.execute("COMMIT")
-                    return {"action": "paused", "attempt_count": count}
+                    return {"action": "failed", "attempt_count": count}
                 delay = retry_delays[min(count - 1, len(retry_delays) - 1)]
                 not_before = utc_from_timestamp(
                     datetime.now(timezone.utc).timestamp() + delay
@@ -566,6 +581,17 @@ class TaskStore:
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
+
+    def set_failed(self, task_id: str, reason: str, detail: dict[str, Any] | None = None) -> bool:
+        """Release a failed execution without overwriting a concurrent stop or terminal result."""
+        with self.connect() as conn:
+            cur = conn.execute(
+                "UPDATE tasks SET state='failed', blocked_reason=?, blocked_detail=?,"
+                " worker_pid=NULL, worker_started_at=NULL, not_before=NULL, updated_at=?"
+                " WHERE task_id=? AND state IN ('queued','running')",
+                (reason, json.dumps(detail or {}, ensure_ascii=False), now_iso(), task_id),
+            )
+            return cur.rowcount == 1
 
     def set_paused(self, task_id: str, reason: str, detail: dict[str, Any] | None = None) -> None:
         self.update_task(
@@ -886,7 +912,7 @@ class TaskStore:
 
         Same-directory tasks stay ordered together. Tasks submitted from a
         subdirectory or another worktree join that order when they bind the
-        same repository and branch. Paused and terminal tasks are absent.
+        same repository and branch. Paused, failed and terminal tasks are absent.
         """
         holders = ",".join(f"'{state}'" for state in QUEUE_HOLDING_STATES)
         with self.connect() as conn:
@@ -1004,6 +1030,8 @@ class TaskStore:
         with self.connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM tasks WHERE state IN ('blocked','unknown')"
+                " OR (state IN ('failed','paused')"
+                " AND (stop_request IS NOT NULL OR cancel_requested))"
                 " ORDER BY queue_seq"
             ).fetchall()
         return [self._task_from_row(row) for row in rows]
@@ -1023,7 +1051,7 @@ class TaskStore:
         counts = dict.fromkeys(TASK_STATES, 0)
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT state, COUNT(*) AS n FROM tasks GROUP BY state"
+                f"SELECT {_VIEW_STATE} AS state, COUNT(*) AS n FROM tasks GROUP BY 1"
             ).fetchall()
         for row in rows:
             counts[row["state"]] = counts.get(row["state"], 0) + int(row["n"])
@@ -1064,7 +1092,7 @@ class TaskStore:
             params.append(project_key)
         if states is not None:
             holders = ",".join(f"'{state}'" for state in states)
-            conditions.append(f"state IN ({holders})")
+            conditions.append(f"{_VIEW_STATE} IN ({holders})")
         if conditions:
             query += " WHERE " + " AND ".join(conditions)
         query += " ORDER BY seq DESC LIMIT ?"
@@ -1080,18 +1108,15 @@ class TaskStore:
         limit: int,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
-        """At most ``limit + 1`` non-terminal tasks in execution order.
+        """At most ``limit + 1`` active or manually paused tasks in execution order.
 
-        Slot-holding states (queued/running/blocked/unknown) line up by
+        Slot-holding states (queued/running) line up by
         queue_seq, whoever runs first listed first; paused tasks line up
         after them because resuming re-enqueues at the project tail. The
         queue is live, so pages walk by position, not by a keyset bound.
         """
         params: list[Any] = []
-        query = (
-            "SELECT * FROM tasks WHERE state IN"
-            " ('queued','running','blocked','unknown','paused')"
-        )
+        query = f"SELECT * FROM tasks WHERE {_VIEW_STATE} IN ('queued','running','paused')"
         conditions: list[str] = []
         if project_key is not None:
             conditions.append("project_key=?")

@@ -318,13 +318,13 @@ def test_missing_report_auto_resume_same_session(harness: Harness, tmp_path: Pat
     assert all(rounds), attempts
 
 
-def test_missing_report_pauses_after_budget_and_frees_queue(
+def test_missing_report_fails_after_budget_and_frees_queue(
     harness: Harness, tmp_path: Path
 ) -> None:
     repo = make_repo(tmp_path / "repo")
     harness.add_project(repo, implement_steps=["missing", "missing", "missing"])
     task_id = harness.submit(repo)["task_id"]
-    final = harness.wait_for(task_id, "paused")
+    final = harness.wait_for(task_id, "failed")
     assert final["error"]["code"] == "missing_report"
     assert final["retry"]["attempts_used"] == 3
     store = harness.store()
@@ -332,7 +332,7 @@ def test_missing_report_pauses_after_budget_and_frees_queue(
         a for a in store.attempts_for(task_id, "implement") if a["kind"] == "missing_report"
     ]
     assert len(auto_rounds) == 2  # first execution plus at most two retries
-    # paused frees the project queue: the follow-up task runs independently
+    # failed frees the project queue: the follow-up task runs independently
     second = harness.submit(repo, plan="plan D")
     followup = harness.wait_for(second["task_id"], ("running", "completed"), timeout_s=30)
     assert followup["blocked_by"] is None
@@ -414,7 +414,7 @@ def test_pause_running_rolls_back_and_frees_queue(
     assert followup["blocked_by"] != first["task_id"]
 
 
-def test_agent_self_test_failure_pauses_then_resumes(
+def test_agent_self_test_failure_fails_then_resumes(
     harness: Harness, tmp_path: Path
 ) -> None:
     repo = make_repo(tmp_path / "repo")
@@ -423,7 +423,7 @@ def test_agent_self_test_failure_pauses_then_resumes(
         validation=[{"repo": str(repo), "argv": [sys.executable, "-c", "raise SystemExit(2)"]}],
     )
     task_id = harness.submit(repo)["task_id"]
-    final = harness.wait_for(task_id, "paused")
+    final = harness.wait_for(task_id, "failed")
     assert final["error"]["code"] == "agent_failed"
     assert final["retry"]["attempts_used"] == 3
     # Fix the agent self-test, then resume: a fresh recovery cycle completes.
@@ -470,12 +470,12 @@ def test_invalid_commit_report_corrected_in_same_round(harness: Harness, tmp_pat
     assert final["commits"][0]["head"] == git("rev-parse", "HEAD", cwd=repo)
 
 
-def test_agent_failure_retries_then_pauses(harness: Harness, tmp_path: Path) -> None:
-    """A persistently failing agent exhausts the budget and parks in paused."""
+def test_agent_failure_retries_then_fails(harness: Harness, tmp_path: Path) -> None:
+    """A persistently failing agent exhausts the budget and parks in the failed state."""
     repo = make_repo(tmp_path / "repo")
     harness.add_project(repo, implement_steps=["fail", "fail", "fail"])
     task_id = harness.submit(repo)["task_id"]
-    final = harness.wait_for(task_id, "paused")
+    final = harness.wait_for(task_id, "failed")
     assert final["error"]["code"] == "agent_failed"
     assert final["error"]["details"]["exit_code"] == 1
     assert final["retry"]["attempts_used"] == 3
@@ -796,7 +796,7 @@ def test_two_config_dirs_serialize_on_one_workspace(
         ("coding", "commit", {"trust": "resume"}),
     ],
 )
-def test_codex_workspace_trust_pauses_once_and_resumes(
+def test_codex_workspace_trust_fails_once_and_resumes(
     harness: Harness,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -817,12 +817,12 @@ def test_codex_workspace_trust_pauses_once_and_resumes(
     harness.config["probe"] = probe
     harness.add_project(project, implement_steps=["noop" if workflow == "free" else "report"])
     task_id = harness.submit(project, workflow=workflow)["task_id"]
-    paused = harness.wait_for(task_id, "paused", timeout_s=25)
-    assert paused["stage"] == stage
-    assert paused["error"]["code"] == "workspace_trust_required"
-    assert "private-diagnostic" not in json.dumps(paused)
-    assert paused["retry"]["attempts_used"] == 0
-    assert paused["retry"]["next_attempt_at"] is None
+    failed = harness.wait_for(task_id, "failed", timeout_s=25)
+    assert failed["stage"] == stage
+    assert failed["error"]["code"] == "workspace_trust_required"
+    assert "private-diagnostic" not in json.dumps(failed)
+    assert failed["retry"]["attempts_used"] == 0
+    assert failed["retry"]["next_attempt_at"] is None
     assert len(harness.store().attempts_for(task_id, stage)) == 1
     assert run_cli(["task", "show", task_id]) == 0
     output = capsys.readouterr().out
@@ -852,3 +852,27 @@ def stop_agent_groups(harness: Harness, task_id: str) -> None:
     from snow_agent.runtime.worker import Worker
 
     Worker(harness.store(), task_id)._stop_agent()
+
+
+def test_failed_commit_isolated_before_next_task_and_resumes_on_new_head(harness, tmp_path):
+    repo = make_repo(tmp_path / "repo")
+    harness.add_project(repo, commit_steps=["fail"] * 3)
+    first = harness.submit(repo)["task_id"]
+    failed = harness.wait_for(first, "failed", timeout_s=50)
+    assert failed["stage"] == "commit" and failed["saved_changes"]
+    assert not (repo / "src" / "feature.py").exists()
+    assert git("status", "--porcelain", cwd=repo) == ""
+    harness.add_project(
+        repo, files=[{"repo": str(repo), "path": "other.py", "content": "OTHER = 2\n"}],
+        changes=[{"repo": str(repo), "paths": ["other.py"]}],
+    )
+    second = harness.submit(repo, plan="independent")["task_id"]
+    done = harness.wait_for(second, "completed", timeout_s=35)
+    assert done["preflight_commits"] == []
+    assert git("diff", "--name-only", "HEAD^", "HEAD", cwd=repo) == "other.py"
+    harness.add_project(repo)
+    services.resume_delegation(first)
+    resumed = harness.wait_for(first, ("completed", "failed"), timeout_s=40)
+    assert resumed["state"] == "completed", resumed.get("error")
+    assert git("diff", "--name-only", "HEAD^", "HEAD", cwd=repo) == "src/feature.py"
+    assert (repo / "other.py").exists()

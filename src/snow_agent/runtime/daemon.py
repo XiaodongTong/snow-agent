@@ -2,7 +2,7 @@
 
 The daemon owns no task truth - SQLite does. Each tick it finishes persisted
 stop requests for tasks without a live worker, re-verifies tasks whose worker
-died (legacy blocked/unknown tasks enter a fresh bounded recovery cycle),
+died,
 maintains the terminal-history retention window, then spawns one worker
 process per eligible queued task (workers enforce the project FIFO and
 repository locks themselves at claim time; backoff delays live in the
@@ -313,14 +313,13 @@ def _apply_recovery(store: TaskStore, task: dict[str, Any], verdict: dict[str, A
         flush=True,
     )
     if action == "requeue":
-        store.requeue_task(task["task_id"], stage=verdict.get("stage", task["stage"]))
-        if task.get("blocked_reason") == "worktree_not_clean":
-            store.update_task(
-                task["task_id"], blocked_reason=None, blocked_detail=None
-            )
-    elif action == "pause":
-        store.set_paused(
-            task["task_id"], verdict.get("reason", "paused"), verdict.get("detail")
+        store.requeue_task(
+            task["task_id"], stage=verdict.get("stage", task["stage"]),
+            tail=task["state"] in ("blocked", "unknown"),
+        )
+    elif action == "failed":
+        store.set_failed(
+            task["task_id"], verdict.get("reason", "retry_budget_exhausted"), verdict.get("detail")
         )
     elif action == "blocked":
         store.set_blocked(
@@ -354,6 +353,9 @@ def _recover_dead_workers(store: TaskStore) -> None:
     running = store.running_tasks()
     _finish_pending_stops(store, running)
     for task in running:
+        task = store.find_task(task["task_id"])
+        if not task or task["state"] != "running" or delegation.pending_stop_action(task):
+            continue
         if process_alive(task.get("worker_pid"), task.get("worker_started_at")):
             continue
         store.cleanup_socket(task["task_id"])
@@ -376,30 +378,6 @@ def _recover_dead_workers(store: TaskStore) -> None:
             # clean the same task retries preflight. Never resets or cleans.
             _apply_recovery(store, task, delegation.verify_task(task, store=store))
             continue
-        if reason in delegation.VERIFY_BLOCK_REASONS or reason in (
-            "stop_rollback_unsafe", "stop_verify_failed"
-        ):
-            continue  # needs a human decision or a retry of the stop command
-        # A legacy ordinary failure with no live worker/agent starts a fresh
-        # bounded recovery cycle instead of holding the project queue forever.
-        attempt, agent_alive = delegation.attempt_agent_alive(store, task)
-        if agent_alive and attempt is not None:
-            continue
-        verdict = delegation.verify_task(task, store=store)
-        if verdict.get("action") != "requeue":
-            continue
-        print(
-            f"[daemon] legacy blocked task {task['task_id']} enters a new"
-            " recovery cycle",
-            flush=True,
-        )
-        store.requeue_task(task["task_id"], stage=verdict.get("stage", task["stage"]))
-        store.update_task(
-            task["task_id"],
-            blocked_reason=None,
-            blocked_detail=None,
-            attempt_count=0,
-        )
 
 
 def _schedule(store: TaskStore, spawned: dict[str, tuple[int, float]]) -> None:

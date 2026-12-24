@@ -101,7 +101,7 @@ def test_worker_crash_agent_round_adopted_and_completes(harness, tmp_path: Path)
         ("coding", "commit", {"trust": "resume"}),
     ],
 )
-def test_workspace_trust_pauses_once_and_resumes(
+def test_workspace_trust_fails_once_and_resumes(
     grok_harness, tmp_path, capsys, workflow, stage, probe
 ):
     repo = matrix.make_repo(tmp_path / "new project")
@@ -110,12 +110,12 @@ def test_workspace_trust_pauses_once_and_resumes(
     grok_harness.config["probe"] = probe
     grok_harness.add_project(repo, implement_steps=["noop" if workflow == "free" else "report"])
     task_id = grok_harness.submit(repo, workflow=workflow)["task_id"]
-    paused = grok_harness.wait_for(task_id, "paused", timeout_s=25)
-    assert paused["stage"] == stage
-    assert paused["error"]["code"] == "workspace_trust_required"
-    assert "private-diagnostic" not in json.dumps(paused)
-    assert paused["retry"]["attempts_used"] == 0
-    assert paused["retry"]["next_attempt_at"] is None
+    failed = grok_harness.wait_for(task_id, "failed", timeout_s=25)
+    assert failed["stage"] == stage
+    assert failed["error"]["code"] == "workspace_trust_required"
+    assert "private-diagnostic" not in json.dumps(failed)
+    assert failed["retry"]["attempts_used"] == 0
+    assert failed["retry"]["next_attempt_at"] is None
     assert len(grok_harness.store().attempts_for(task_id, stage)) == 1
     assert run_cli(["task", "show", task_id]) == 0
     output = capsys.readouterr().out

@@ -42,7 +42,8 @@ _TASK_LIST_PLAIN_WIDTH = 74
 
 
 _STATE_SUMMARY_ORDER = {
-    "queue": ("running", "queued", "paused", "blocked", "unknown"),
+    "queue": ("running", "queued", "paused"),
+    "failed": ("failed", "blocked", "unknown"),
     "history": ("completed", "cancelled"),
 }
 
@@ -62,6 +63,7 @@ def task_list_palette() -> dict[str, str]:
         "pill_completed": "\x1b[38;5;120;48;5;22m",
         "pill_paused": "\x1b[38;5;222;48;5;58m",
         "pill_unknown": "\x1b[38;5;222;48;5;58m",
+        "pill_failed": "\x1b[1;38;5;210;48;5;52m",
         "pill_blocked": "\x1b[1;38;5;210;48;5;52m",
         "pill_cancelled": "\x1b[38;5;210;48;5;238m",
         "fg_running": "\x1b[38;5;80m",
@@ -69,6 +71,7 @@ def task_list_palette() -> dict[str, str]:
         "fg_completed": "\x1b[38;5;77m",
         "fg_paused": "\x1b[38;5;215m",
         "fg_unknown": "\x1b[38;5;215m",
+        "fg_failed": "\x1b[38;5;203m",
         "fg_blocked": "\x1b[38;5;203m",
         "fg_cancelled": "\x1b[38;5;203m",
     }
@@ -156,7 +159,7 @@ def task_list_header_lines(
     view: str, tasks: list[dict], palette: dict[str, str]
 ) -> list[str]:
     """View banner with task count, per-state summary, and a hairline rule."""
-    view_label = "HISTORY" if view == "history" else "QUEUE"
+    view_label = view.upper()
     count_word = "task" if len(tasks) == 1 else "tasks"
     count_label = f"{len(tasks)} {count_word}"
     left_plain = f"{view_label} · {count_label}"
@@ -227,6 +230,8 @@ def task_card_lines(task: dict, position: int, palette: dict[str, str]) -> list[
     stage = _task_stage_detail(task)
     if stage is not None:
         meta_parts.append(paint(palette, "dim", stage))
+    if task.get("error_code"):
+        meta_parts.append(task["error_code"])
     window = _task_time_window(task)
     if window is not None:
         meta_parts.append(paint(palette, "dim", window))

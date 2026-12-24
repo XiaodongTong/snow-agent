@@ -328,19 +328,20 @@ def record_execution_failure(
     reason: str,
     detail: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Converge one failed execution: bounded retry with backoff, else paused."""
+    """Converge one failed execution: bounded retry with backoff, else failed."""
     detail = dict(detail or {})
     if reason in NON_RETRYABLE_REASONS:
         current = store.find_task(task_id)
         if current is None:
-            return {"action": "paused", "reason": reason, "non_retryable": True}
+            return {"action": "failed", "reason": reason, "non_retryable": True}
         stage = current["stage"]
-        store.set_paused(task_id, reason, detail)
+        if not store.set_failed(task_id, reason, detail):
+            return {"action": "noop"}
         store.add_step(
             task_id, stage, "attempt_failed",
-            {"reason": reason, "action": "paused", "non_retryable": True},
+            {"reason": reason, "action": "failed", "non_retryable": True},
         )
-        return {"action": "paused", "reason": reason, "non_retryable": True}
+        return {"action": "failed", "reason": reason, "non_retryable": True}
     verdict = store.record_attempt_failure(
         task_id,
         reason,
@@ -375,7 +376,7 @@ def resume_task(
     store: TaskStore | None = None,
     deliver_from: str | None = None,
 ) -> dict[str, Any]:
-    """Verify a paused/blocked/unknown task and requeue it at the queue tail.
+    """Verify a paused or failed task and requeue it at the queue tail.
 
     Resume first verifies recorded facts (processes stopped, reports, git
     baselines); only then does it atomically clear the old blocker, open a new
@@ -402,7 +403,7 @@ def resume_task(
     if task["state"] in ("queued", "running"):
         raise SnowError(
             "invalid_task_state",
-            f"Task {task_id} is {task['state']}; resume applies to paused,"
+            f"Task {task_id} is {task['state']}; resume applies to failed, paused,"
             " blocked or unknown tasks.",
             next_steps=(f"Poll 'snow-agent task show {task_id}' instead.",),
         )
@@ -450,15 +451,6 @@ def resume_task(
     _check_resume_baseline(effective_store, task)
     effective_store.requeue_task(
         task_id, stage=verdict.get("stage", task["stage"]), tail=True
-    )
-    effective_store.update_task(
-        task_id,
-        resume_granted=1,
-        attempt_count=0,
-        blocked_reason=None,
-        blocked_detail=None,
-        stop_request=None,
-        cancel_requested=0,
     )
     resumed = effective_store.get_task(task_id)
     return {
@@ -519,7 +511,12 @@ def _attempt_budget_left(task: dict[str, Any]) -> bool:
 
 
 def implementation_invalidated(store: TaskStore, task_id: str) -> bool:
-    """Whether a pause rollback destroyed the accepted implementation report's work."""
+    """Require fresh acceptance after rollback or replay onto a newer HEAD."""
+    recheck = store.latest_step(task_id, "recheck_implementation")
+    if recheck:
+        accepted = store.latest_step(task_id, "implementation_accepted")
+        if not accepted or accepted["id"] < recheck["id"]:
+            return True
     report = store.latest_report(task_id, "implemented")
     if report is None:
         return False
@@ -679,8 +676,8 @@ def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict
 
     Returns ``{action, stage?, reason?, detail?, next_steps?}`` where action is
     one of ``hold`` (owner alive), ``requeue`` (continue at a stage),
-    ``blocked`` (needs human verification first) or ``pause`` (the bounded
-    retry budget is spent; the task parks in paused for a user resume).
+    ``blocked`` (needs human verification first) or ``failed`` (the bounded
+    retry budget is spent; the task waits in history for a user resume).
     """
     effective_store = store or TaskStore()
     if is_free_workflow(task.get("workflow")):
@@ -723,7 +720,7 @@ def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict
                 }
             if not _attempt_budget_left(task):
                 return {
-                    "action": "pause",
+                    "action": "failed",
                     "reason": "retry_budget_exhausted",
                     "detail": {
                         "stage": "implement",
@@ -775,7 +772,7 @@ def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict
                 }
             if not _attempt_budget_left(task):
                 return {
-                    "action": "pause",
+                    "action": "failed",
                     "reason": "retry_budget_exhausted",
                     "detail": {"stage": "commit", "session": task.get("session_id")},
                     "next_steps": (
@@ -799,7 +796,7 @@ def verify_task(task: dict[str, Any], *, store: TaskStore | None = None) -> dict
         if stage == "finalize":
             return {"action": "requeue", "stage": "finalize", "reason": "finalize is Snow-side"}
 
-    # paused / blocked / unknown: resume-side verification
+    # paused / failed / blocked / unknown: resume-side verification
     if (
         stage == "preflight"
         and task.get("blocked_reason") == "worktree_not_clean"

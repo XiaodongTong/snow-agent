@@ -346,20 +346,22 @@ DELEGATE_MODELS = _leaf(
 
 TASK_LIST = _leaf(
     path=("task", "list"),
-    summary="List one page of tasks: the execution queue or the terminal history.",
+    summary="List one page of tasks: the queue, recoverable failures or history.",
     usage="snow-agent task list [--host HOST] [--cwd PATH] [--type TYPE]"
     " [--limit N] [--cursor CURSOR]",
     details=(
-        "Two views selected by --type. queue (default): the live execution"
-        " queue - queued, running, paused, blocked and unknown tasks in"
+        "Three views selected by --type. queue (default): the live execution"
+        " queue - queued, running and manually paused tasks in"
         " execution order, whoever runs first listed first; paused tasks"
         " line up after the waiting ones because resuming re-enqueues them"
-        " at their project's tail. history: completed and cancelled tasks"
+        " at their project's tail. failed lists recoverable failed, blocked"
+        " and unknown tasks with error codes. Use task show and task resume."
+        " history includes these tasks alongside completed and cancelled tasks"
         " in creation order (seq, newest first), merged across the hot"
         " store and the archive; archived rows are marked and carry no"
-        " queue position. Both views accept --cwd (normalized on the"
+        " queue position. All views accept --cwd (normalized on the"
         " execution device). Default page size 10, maximum 20; --limit"
-        " outside 1..20 and --type outside queue/history are structured"
+        " outside 1..20 and --type outside queue/failed/history are structured"
         " parameter errors. history pages with a keyset cursor; queue"
         " pages by position because its order is live. The header shows the"
         " view name, page count and per-state summary above a horizontal rule."
@@ -402,13 +404,14 @@ TASK_LIST = _leaf(
     options=(
         _value("--host", "HOST", "Execution device: 'local' or a paired device.", default="local"),
         _value("--cwd", "PATH", "Project root on the execution host to filter by."),
-        _value("--type", "TYPE", "List scope: 'queue' (default) or 'history'.", default="queue"),
+        _value("--type", "TYPE", "'queue' (default), 'failed' or 'history'.", default="queue"),
         _value("--limit", "N", "Page size, 1-20 (default 10).", default="10"),
         _value("--cursor", "CURSOR", "Page token from the previous list result."),
     ),
     examples=(
         "snow-agent task list --cwd /workspace/repo --json",
         "snow-agent task list --limit 20",
+        "snow-agent task list --type failed",
         "snow-agent task list --type history",
     ),
     output=(
@@ -420,13 +423,13 @@ TASK_LIST = _leaf(
         " {schema_version, ok, type, tasks:[{task_id, seq, host, project, agent,"
         " workflow, state, stage, started_at, terminal_at, title, source_path,"
         " archived?, model_selection_request?, model_selection?,"
-        " workspace_occupied?}],"
+        " workspace_occupied?, error_code?}],"
         " pagination:{limit, has_more, next_cursor}}."
     ),
     errors=(
         ("invalid_cwd", "The filter path does not exist on the execution device."),
         ("invalid_cursor", "The cursor is malformed or was issued for another view or filter."),
-        ("invalid_option_value", "--limit is outside 1..20, or --type is not queue/history."),
+        ("invalid_option_value", "Use --limit 1..20 and --type queue/failed/history."),
     ),
     side_effects="None.",
     next_steps=("snow-agent task show TASK_ID",),
@@ -448,10 +451,10 @@ TASK_SHOW = _leaf(
         " ('--' for inline --task or legacy tasks; the internal snapshot path"
         " is never displayed). Hot tasks are shown first; a task id that only"
         " exists in the archive is shown with archived=true and its archive"
-        " location. Paused tasks hold no queue slot: their queue_position and"
+        " location. Paused tasks and failures hold no queue slot: their queue_position and"
         " blocked_by are null and next_steps point at task resume."
         " Long configuration paths use a private short socket under /tmp."
-        " If even that path is too long, ipc_socket_path_too_long pauses"
+        " If even that path is too long, ipc_socket_path_too_long fails"
         " the task without spending retries. A queued"
         " task whose workspace is held by another config directory's task"
         " shows workspace_occupied with that holder and keeps retrying on its"
@@ -467,7 +470,7 @@ TASK_SHOW = _leaf(
         " agent, workflow, state, stage, started_at, terminal_at, title, source_path,"
         " queue_position, blocked_by, workspace_occupied?, retry, session,"
         " plan_adjustments, validation, preflight_commits, commits, error,"
-        " next_steps, archived?, archive_path?}."
+        " next_steps, saved_changes?, archived?, archive_path?}."
     ),
     errors=(("task_not_found", "No task with this id exists on the execution device."),),
     side_effects="None.",
@@ -523,8 +526,7 @@ TASK_PAUSE = _leaf(
         " (foreign edits and finished commits are kept). The task then enters"
         " paused: it keeps its input, session and verified facts, holds no"
         " project queue slot and is never restarted automatically - later"
-        " tasks of the same project run independently. A task whose retry"
-        " budget was spent is also paused. Pausing an already paused task is"
+        " tasks of the same project run independently. Pausing an already paused task is"
         " idempotent; completed/cancelled tasks reject pause. When changes"
         " cannot be attributed, the same structured stop_rollback_unsafe error"
         " as cancel is returned and the request stays pending."
@@ -579,7 +581,7 @@ TASK_DELETE = _leaf(
 
 TASK_RESUME = _leaf(
     path=("task", "resume"),
-    summary="Verify a paused/blocked/unknown task and continue it.",
+    summary="Verify a failed/paused/blocked/unknown task and continue it.",
     usage="snow-agent task resume TASK_ID [--deliver-from PATH] [--host HOST]",
     details=(
         "Resume first re-verifies recorded facts (processes stopped, reports,"
@@ -594,7 +596,8 @@ TASK_RESUME = _leaf(
         " Completed and cancelled tasks are never resumed; a queued or running"
         " task rejects resume. If a later task moved a repository off this"
         " task's frozen baseline, resume returns resume_not_ready and keeps"
-        " the paused state untouched. A task blocked with"
+        " its prior state untouched. Saved work is applied under lock only if"
+        " the checkout allows it. A task blocked with"
         " delivery_target_required resumes only with --deliver-from pointing"
         " at the workspace checked out on the branch that should receive the"
         " commits; Snow reads that checkout and does not accept a branch name."
@@ -732,7 +735,7 @@ TASK = CommandDecl(
         "Tasks are persistent: list/show work after the caller disconnects."
         " The fixed queue is internal; same-project tasks run strictly in"
         " enqueue order. Failed executions retry a bounded number of times"
-        " and then park in paused, which frees the queue: cancel, pause and"
+        " and then leave the queue for 'task list --type failed'. Cancel, pause and"
         " delete share one stop flow that also rolls back the task's own"
         " uncommitted changes. Terminal history is archived after 20 entries"
         " and stays reachable through 'task list --type history' and"

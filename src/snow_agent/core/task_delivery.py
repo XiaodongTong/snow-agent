@@ -269,11 +269,10 @@ def land(store: TaskStore, task: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def stop_refusal(store: TaskStore, task: dict[str, Any]) -> dict[str, Any] | None:
-    """Refuse a queue-releasing stop once any repository has landed.
+    """Refuse a stop once any repository has landed.
 
     Nothing has landed: cancel, pause and delete proceed. A partial or complete
-    merge-back stays on the branch, and the task keeps the queue until every
-    repository is verified.
+    merge-back stays on the branch. The task waits in history for verification.
     """
     if is_free_workflow(task.get("workflow")):
         return None
