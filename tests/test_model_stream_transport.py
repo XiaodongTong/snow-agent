@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -114,8 +115,11 @@ def _model_endpoint(*replies: str | int):
                 self.close_connection = True
                 return
             if isinstance(mode, int):
+                error = {"message": _BODY}
+                if mode == 529:
+                    error["trace_id"] = _KEY  # Even an ID can contain a reflected credential.
                 self.reply(
-                    mode, "application/json", json.dumps({"error": {"message": _BODY}}).encode()
+                    mode, "application/json", json.dumps({"error": error}).encode()
                 )
                 return
 
@@ -203,6 +207,8 @@ def _model_errors(stderr: str) -> list[dict]:
         (403, "model_auth_failed", "create_stream", "authentication", 403, False),
         (404, "model_request_failed", "create_stream", "http_status", 404, False),
         (429, "model_rate_limited", "create_stream", "rate", 429, False),
+        (503, "model_request_failed", "create_stream", "http_status", 503, False),
+        (529, "model_request_failed", "create_stream", "http_status", 529, False),
     ],
 )
 def test_openai_sdk_transport_phases(
@@ -226,7 +232,7 @@ def test_openai_sdk_transport_phases(
             with pytest.raises(SnowError) as error:
                 asyncio.run(consume())
             assert error.value.code == code
-            expect_transient = code == "model_stream_interrupted" or category in (
+            expect_transient = status == 529 or code == "model_stream_interrupted" or category in (
                 "remote_protocol", "read_error", "connection",
             )
             assert bool(error.value.details.get("transient")) is expect_transient
@@ -262,6 +268,8 @@ def test_openai_sdk_transport_phases(
         }
         if status is not None:
             expected_fields["status_code"] = status
+        if status == 529:
+            expected_fields["trace_fingerprint"] = hashlib.sha256(_KEY.encode()).hexdigest()[:16]
         assert diagnostics == [expected_fields]
 
 
@@ -289,10 +297,14 @@ def test_direct_and_explicit_sdk_causes_use_the_same_phase_mapping(
     assert all(marker not in stderr for marker in (_KEY, _QUERY, _BODY))
 
 
-def test_agent_run_json_stream_interruption(tmp_path, snow_config, capsys, info_logs, monkeypatch):
+@pytest.mark.parametrize("last", ["tool_then_truncated", 529])
+def test_agent_run_json_stream_interruption(
+    tmp_path, snow_config, capsys, info_logs, monkeypatch, last
+):
     monkeypatch.setattr(
         "snow_agent.core.agent_transport_retry.RETRY_DELAYS_S", (0, 0, 0)
     )
+    monkeypatch.setattr("snow_agent.core.agent_transport_retry.HTTP_529_DELAYS_S", (0, 0, 0))
     # Add the query marker on the SDK request while keeping the normal endpoint path.
     def client(base_url: str, api_key: str) -> AsyncOpenAI:
         return AsyncOpenAI(
@@ -304,7 +316,7 @@ def test_agent_run_json_stream_interruption(tmp_path, snow_config, capsys, info_
     workspace.mkdir()
     config = tmp_path / "models.yaml"
     (tmp_path / "key.txt").write_text(_KEY)
-    with _model_endpoint("tool_then_truncated") as (url, requests):
+    with _model_endpoint("tool_then_truncated", last) as (url, requests):
         config.write_text(
             f"models:\n"
             f"  - id: local-model\n    model: local-model\n    provider: loopback\n"
@@ -325,9 +337,15 @@ def test_agent_run_json_stream_interruption(tmp_path, snow_config, capsys, info_
     assert code == 1
     output = capsys.readouterr()
     payload = json.loads(output.out)
-    assert payload["error"]["code"] == "model_stream_interrupted"
-    assert "while reading" in payload["error"]["message"]
-    assert any("proxy" in step for step in payload["error"]["next_steps"])
+    if last == 529:
+        assert payload["error"]["code"] == "model_request_failed"
+        assert "HTTP 529" in payload["error"]["message"]
+        assert "3 retries" in payload["error"]["message"]
+        assert any("Retry later" in step for step in payload["error"]["next_steps"])
+    else:
+        assert payload["error"]["code"] == "model_stream_interrupted"
+        assert "while reading" in payload["error"]["message"]
+        assert any("proxy" in step for step in payload["error"]["next_steps"])
     assert len(requests) == len(RETRY_DELAYS_S) + 1
     assert urlsplit(requests[0][0]).query == f"token={_QUERY}"
     assert not (workspace / "unexpected.txt").exists()

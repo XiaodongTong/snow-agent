@@ -812,7 +812,8 @@ tag: blue
 - 轮次事件流为 TUI 与 `agent run` 共同消费的契约：`ThinkingDelta` 是思考增量的纯展示事件，绝不进入 `reply`、协议中立历史与日志；`ToolCallStarted` / `ToolCallFinished` 携带已解析参数（非法参数时为原始片段 `raw_args`）与结果信封（`result`；送给模型的是由它转出的文本），TUI 直接用它渲染调用详情，不经工作区回读；`SteerInjected` 在安全步进点注入 Steer 后发出，携带注入的 `InboxItem` 元组（`agent run` 对其安全忽略，不改变返回结构与 CLI 选项）。
 - 协议路由：`openai` 按端点分两条路由。base URL 命中随包 `provider_endpoints.yaml` 中标注 `wire_api: responses` 的端点（OpenAI 第一方 `https://api.openai.com/v1`，忽略末尾斜杠）时经官方 `openai` SDK 流式 POST `<base_url>/responses`——OpenAI 第一方模型在 Chat Completions 上拒绝「函数工具 + 推理」（HTTP 400），Responses 端点同时支持两者；请求体 `model` 为配置的模型 id、`store: false`，重试关闭；中立历史编码为输入项（用户与助手文本为 message、工具调用为 `function_call` 项、工具结果为 `function_call_output` 项，带加密内容的原生 `reasoning` 项按输出顺序回传），工具定义平铺，工具调用取自完成的 `function_call` 输出项，usage 取自 `response.completed` 帧；未选择思考强度时不带 `reasoning`、由端点取模型默认。其余 `openai` 条目经同一 SDK 流式 POST `<base_url>/chat/completions`（请求体 `model` 为配置的模型 id，重试关闭；未选择思考强度且 `gpt-6-luna` 携带工具时保留 `reasoning_effort=none` 兼容行为）。两条路由的思考强度均由 `core/thinking_mappings.yaml` 内置翻译模式表与 `models.yaml` 的 `thinking_params` 用户覆盖数据化翻译——内置映射覆盖 zhipu/zai 与 deepseek 的 `thinking:{type:enabled|disabled}` + `reasoning_effort`、minimax 的 `thinking:{type:adaptive|disabled}` + `reasoning_effort`、alibaba/qwen 的 `enable_thinking` + `thinking_budget`、kimi/moonshot 的仅 `reasoning_effort` 以及 openrouter/openai 的直通 `passthrough`；翻译所得 `reasoning_effort` 在 Responses 路由作为 `reasoning.effort` 发送。`anthropic` 经官方 `anthropic` SDK（共用 `httpx2` 栈）流式传输 `<base_url>/v1/messages`（自动归一化末尾 `/v1` 避免重复，支持 `headers` 覆盖请求头；思考强度映射为 `thinking` 体参数，预算封顶 16384 以低于 `max_tokens`），`thinking` 块（含 `signature`）与 `redacted_thinking` 块在中立会话历史中原样保留并在 Anthropic 轮次间回放。
 - 推理状态随会话和限额续接记录保存。带工具的 Chat Completions 请求会为支持 `reasoning_content` 的模型逐条回传同来源的推理文本，能力来自本地 models.dev 目录或 DeepSeek 官方和 OpenCode 网关的已知模型。Responses 使用原生加密项续接，展示摘要不能代替加密项。旧会话中来源不明的推理只保留在本地。`agent sessions show --messages` 可查看原有思考文本，导出不含 Responses 加密项和内部来源指纹。
-- 读流中断、流结束但缺少完成信号，以及连接被拒、协议错误或读错误这类尚未建立完整响应的传输失败，在同一轮内按短退避自动再请求（0.05s、0.25s、0.7s，同一轮里每次成功的模型请求之后预算重新计算）。取消或已排队的 Steer 会立刻结束等待。自动重试不打印错误、不写入历史、不执行未完成的工具调用；尚未打印的思考与回答缓冲被丢掉，已经写入终端的行保留。预算用尽后才以原来的错误结束轮次。鉴权失败、HTTP 状态、限额、停顿或连接超时、上下文超限不走这条重试。
+- 当前模型请求遇到 HTTP 529 时，Snow 在本轮内按 1、2、4 秒退避重试。断流、缺少完成信号、连接被拒、协议错误或读错误按 0.05、0.25、0.7 秒退避。两类故障共用 3 次重试机会，按本次故障和重试序号选择等待时间。请求成功后，下一步重新计数。鉴权、限额、其他 HTTP 状态、停顿或连接超时、上下文超限按各自规则处理。
+- 重试沿用已配对的工具结果和本轮进度，不重放已执行的工具，也不执行未完成响应中的工具调用。取消会停止等待和重试，Steer 会立即结束等待并随下一次请求发出。重试期间不打印错误，未打印的思考和回答片段会被丢弃，已写入终端的行保留。耗尽重试后报告最后一次错误，若仍为 HTTP 529，错误中会注明重试次数。
 - 失败或取消的轮次把会话历史恢复到轮前快照：下一轮从干净状态开始，已执行的 Write 永不回放；取消会停止模型流和工具批，未启动的调用不再执行，已启动的前台命令和联网请求会被打断，待执行中的工具退出后结束本轮。一轮运行中再次提交返回 `turn_in_progress`。单项工具执行异常以 `tool_execution_failed` 返回模型，其他结果照常交付。工具批无法完成配对时整轮失败并恢复历史。本轮已注入的 Steer 随快照一并回滚，终态事件以 `rolled_back_steers` 列出（仅元信息，不含正文），仍在 Inbox 中未消费的项不受影响。
 
 agent 命令组的错误码：
@@ -836,13 +837,13 @@ agent 命令组的错误码：
 | `invalid_workspace` | `--cwd` 不是已存在目录 | 指向已存在的工作区目录 |
 | `tool_execution_failed` | 工具批调度或结果处理异常，无法完成配对，本轮终止（改动文件在 `details.files`） | 重试任务；持续失败则简化任务 |
 | `model_auth_failed` / `model_request_timeout` | 供应商侧鉴权失败或传输超时 | 按 `next_steps` 检查密钥或重试 |
-| `model_request_failed` | 模型请求失败。连接被拒、协议错误或读错误会先在轮次内自动重试；HTTP 状态和其他未分类错误直接失败 | 自动重试耗尽后按 `next_steps` 检查模型配置及端点可达性 |
+| `model_request_failed` | 模型请求失败。HTTP 529、连接被拒、协议错误或读错误会先在轮次内自动重试 | HTTP 529 持续时稍后再试或换模型，其他错误按 `next_steps` 排查 |
 | `model_stream_interrupted` | 短退避后仍读不完响应流：读取时断开（含首条数据前断开），或流结束时缺少完成信号 | 单次抖动已在轮次内自动重试。仍出现时再重试任务；反复断流则检查模型端点及经过的代理 |
 | `model_rate_limited` / `model_quota_exhausted` | 频率或套餐限额暂停，或余额、硬预算需要处理 | 根据 `details.recovery` 和 `next_steps` 续接保存的请求 |
 | `model_recovery_pending` / `model_recovery_not_found` | 会话正在等待先前请求，或没有可续接的请求 | 有待恢复请求时先续接或取消 |
 | `turn_in_progress` / `turn_cancelled` | 重复提交 / 轮次被取消，含 `agent run` 被 Ctrl+C 中断（退出码 1，正在运行的命令随之终止）；改动文件在 `details.files` | 等当前轮结束或重新提交 |
 
-排查模型传输时，设置 `SNOW_AGENT_LOG_LEVEL=INFO`，查看 `agent_model_error` 的 `wire_api`、`phase`、`category`、`code` 及实际收到的 HTTP 状态。后台 Bash 失败有独立的退出码和 stderr 摘要。聊天中可用 `ctrl+o` 展开当前会话的工具详情。Git 传输失败时先核对原命令、远端和目标目录，再独立复测相应的 clone 或 fetch。
+排查模型传输时，设置 `SNOW_AGENT_LOG_LEVEL=INFO`，查看 `agent_model_error` 的 `wire_api`、`phase`、`category`、`code` 及实际收到的 HTTP 状态。HTTP 529 的结构化 `trace_id` 或 `request_id` 可用时，`trace_fingerprint` 记录其 SHA-256 前 16 个十六进制字符，便于比对。`agent_transport_retry` 记录重试序号和计划等待秒数。后台 Bash 失败有独立的退出码和 stderr 摘要。聊天中可用 `ctrl+o` 展开当前会话的工具详情。Git 传输失败时先核对原命令、远端和目标目录，再独立复测相应的 clone 或 fetch。
 
 ## config：只读配置查看
 
