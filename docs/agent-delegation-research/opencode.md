@@ -217,6 +217,10 @@ stderr(黄色警告):permission requested: bash (echo PERM_PROBE_OK > perm.txt, 
 - 目录与选模:`api model.list` 与 `models` 的 id 集合一致,`variants` 为数组;条目同时带 `settings.apiKey` 等供应商凭据。`#high` 生效由 `session export` 的 `info.model.variant` 证实,未知档位返回 `provider.no-route` 并退出 1。详见 [供应商与模型:OpenCode](../agent-provider-models/opencode.md)。【实测通过】
 - 跨网络(非同一局域网)与 SSH 双机在 2.x 上未复测。
 
+### E11 目录信任与外部目录权限复测(2.5.1,独立 HOME/XDG_*)
+
+- 在隔离的 `HOME` / `XDG_*` 环境下复测 OpenCode 2.5.1:全新 git 与非 git 目录的 `start` 与 `-s` `resume` 均无目录信任拦截;`external_directory` 权限默认 `allow`,且传入 `--auto` 后可自动批准项目级与全局配置中的 `external_directory: ask`(覆盖 v1 与 v2 配置 schema),不会挂起或阻断执行【实测通过】。
+
 **模型调用预算使用**:本机 5 次(L1 标准任务、L2 续接、空 XDG "say OK"、E5 慢任务、E8 权限探测),远端 3 次(R1/R2/R3),均在限额内。
 
 ---

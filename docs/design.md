@@ -50,7 +50,7 @@
   | 目标 | 启动（新会话） | 续接 | 取消阶梯 | 探测门槛 |
   | --- | --- | --- | --- | --- |
   | `snow` | Worker 的 Python 解释器运行 `-m snow_agent agent run --cwd <项目> --json`，从标准输入读取提示词 | 显式 `--session ID`，待恢复请求直接续接，不重复发送任务 | SIGINT→SIGKILL | 本地默认模型配置和密钥可读 |
-  | `codex` | `codex exec --json --dangerously-bypass-approvals-and-sandbox -C <项目> --add-dir <任务目录> -`，提示词走 stdin | `codex exec resume <session-id> --json -`（拒绝 `-C`/沙盒旗标，继承原会话策略） | SIGTERM→SIGKILL | `codex login status` 已登录 |
+  | `codex` | `codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -C <项目> --add-dir <任务目录> -`，提示词走 stdin | `codex exec resume <session-id> --json --skip-git-repo-check -`（拒绝 `-C`/沙盒旗标，继承原会话策略） | SIGTERM→SIGKILL | `codex login status` 已登录 |
   | `opencode` | `opencode run --format json --auto`，提示词走 stdin | `run -s <session-id> --format json --auto` | SIGTERM→SIGKILL，随后经 `opencode api session.interrupt` 中断原生会话 | 有存储凭据（`--auto` 自动批准 ask，不依赖配置白名单） |
   | `claude-code` | `claude -p --output-format stream-json --verbose --permission-mode bypassPermissions`，提示词走 stdin | `-p --resume <session-id>`（沿用同一会话） | SIGTERM→SIGKILL | `claude auth status` loggedIn |
   | `antigravity` | `agy --dangerously-skip-permissions --output-format stream-json -p <提示词>`，提示词走 argv | `--conversation <id>` | SIGINT→SIGTERM→SIGKILL | `agy models` 有可用凭据 |
@@ -58,6 +58,8 @@
   | `cursor` / `grok` / `grok-build` | `grok --print --output-format stream-json --force --trust --always-approve --model <目录 id> --workspace <项目> <提示词>` | `--resume <session-id>` | SIGTERM→SIGKILL | 按 `grok`、`cursor-agent`、经指纹校验的 `agent` 查找，支持 `SNOW_GROK_AGENT_PATH` 和 `SNOW_CURSOR_AGENT_PATH`；接受登录态、`XAI_API_KEY`、`CURSOR_API_KEY` 或 CLI 报告正在使用 API key |
 
   Grok Build 的三个名字路由到一个 Adapter，任务保留原名。新会话给不重叠的任务目录传 `--add-dir`；在会话启动前明确拒绝该目录时去掉参数重试一次。续接恢复会话目录。启动与续接均通过 `--trust` 信任委派工作区。启动监督进程在原生会话开始前识别目录信任提示与错误，向 Worker 传递固定的 `workspace_trust_required` 诊断。日期版 Cursor 使用原有参数集，且支持续接时传 `--add-dir`。两个版本由版本横幅区分；横幅无法识别时沿用文件名或覆盖变量所指的版本，只有 PATH 上同名的 `agent` 必须给出可识别的指纹。
+
+  Codex 启动与续接均传 `--skip-git-repo-check`（覆盖 `free` 流程的非 git 目录），且刻意不传 `--trust`，避免改写 `~/.codex/config.toml` 或在显式标记为 untrusted 的条目上直接失败。原生会话开始前若出现目录信任提示或未信任错误，Adapter 同样向 Worker 传递固定的 `workspace_trust_required` 诊断直接暂停。
 
   探测只报告目标的版本号，不拿版本号决定可用性：Snow 不维护已验证版本清单，参数面按 CLI 自身暴露的能力选择，目标升级后无需等待 Snow 更新基线。版本命令本身无法执行属于安装损坏，仍判为不可用。
 

@@ -698,6 +698,8 @@ def test_codex_start_argv_bypasses_sandbox(
     assert len(captured) == 1
     argv = captured[0]
     assert "--dangerously-bypass-approvals-and-sandbox" in argv
+    assert "--skip-git-repo-check" in argv
+    assert "--trust" not in argv
     assert "workspace-write" not in argv
     assert "--sandbox" not in argv
     assert argv[argv.index("-C") + 1] == str(spec.cwd)
@@ -706,8 +708,127 @@ def test_codex_start_argv_bypasses_sandbox(
     adapter.resume("sess-1", spec)
     resume_argv = captured[1]
     assert resume_argv[1:4] == ["exec", "resume", "sess-1"]
+    assert "--skip-git-repo-check" in resume_argv
+    assert "--trust" not in resume_argv
     assert "--sandbox" not in resume_argv
     assert "--dangerously-bypass-approvals-and-sandbox" not in resume_argv
+
+
+def _spawn_codex_script(code: str):
+    from snow_agent.adapters.codex import CodexProcess
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    return CodexProcess(proc, argv_label="codex")
+
+
+def test_codex_process_detects_not_trusted_directory_error() -> None:
+    proc = _spawn_codex_script(
+        "import sys;"
+        "sys.stderr.write('private-secret-line\\n"
+        "Not inside a trusted directory and --skip-git-repo-check was not specified.\\n');"
+        "sys.exit(1)"
+    )
+    assert proc.wait(timeout=5) == 1
+    assert proc.startup_error is not None
+    assert proc.startup_error.code == "workspace_trust_required"
+    assert "private-secret-line" not in proc.startup_error.message
+
+
+def test_codex_process_detects_explicitly_untrusted_project_error() -> None:
+    proc = _spawn_codex_script(
+        "import sys;"
+        "sys.stderr.write('private-secret-line\\n"
+        "Error: /repo is marked as untrusted. Update its trust setting first.\\n');"
+        "sys.exit(1)"
+    )
+    assert proc.wait(timeout=5) == 1
+    assert proc.startup_error is not None
+    assert proc.startup_error.code == "workspace_trust_required"
+    assert "private-secret-line" not in proc.startup_error.message
+
+
+def test_codex_process_ignores_benign_untrusted_local_config_warning() -> None:
+    proc = _spawn_codex_script(
+        "import json, sys;"
+        "sys.stderr.write('warning: Untrusted project-local configuration is disabled\\n');"
+        "sys.stdout.write(json.dumps({'type': 'thread.started', 'thread_id': 'thr-1'}) + '\\n');"
+        "sys.stdout.write(json.dumps({'type': 'turn.completed'}) + '\\n');"
+        "sys.exit(0)"
+    )
+    assert proc.wait(timeout=5) == 0
+    assert proc.session_id == "thr-1"
+    assert proc.startup_error is None
+
+
+def test_codex_process_ignores_trust_text_inside_jsonl_events() -> None:
+    proc = _spawn_codex_script(
+        "import json, sys;"
+        "sys.stdout.write(json.dumps({'type': 'thread.started', 'thread_id': 'thr-2'}) + '\\n');"
+        "sys.stdout.write(json.dumps({'type': 'item.completed', 'text': "
+        "'Not inside a trusted directory / Do you trust the contents of this directory?'})"
+        " + '\\n');"
+        "sys.stdout.write(json.dumps({'type': 'turn.completed'}) + '\\n');"
+        "sys.exit(0)"
+    )
+    assert proc.wait(timeout=5) == 0
+    assert proc.session_id == "thr-2"
+    assert proc.startup_error is None
+
+
+def test_codex_process_kills_hanging_interactive_trust_prompt() -> None:
+    import time
+
+    started = time.monotonic()
+    proc = _spawn_codex_script(
+        "import sys, time;"
+        "sys.stderr.write('private-secret\\nDo you trust the \\x1b[1mcontents\\x1b[0m "
+        "of this directory?');"
+        "sys.stderr.flush();"
+        "time.sleep(60)"
+    )
+    rc = proc.wait(timeout=5)
+    elapsed = time.monotonic() - started
+    assert rc is not None
+    assert elapsed < 4.0
+    assert proc.startup_error is not None
+    assert proc.startup_error.code == "workspace_trust_required"
+    assert "private-secret" not in proc.startup_error.message
+
+
+def test_workspace_trust_next_steps_by_agent() -> None:
+    from snow_agent.core.task_queries import _next_steps
+
+    base = {
+        "task_id": "t-1234",
+        "project_key": "/tmp/my-repo",
+        "state": "paused",
+        "blocked_reason": "workspace_trust_required",
+    }
+    for agent in ("cursor", "grok", "grok-build"):
+        steps = _next_steps({**base, "agent": agent}, None, None)
+        assert len(steps) == 1
+        assert "Grok Build (grok) or Cursor Agent (cursor-agent)" in steps[0]
+        assert "/tmp/my-repo" in steps[0]
+        assert "snow-agent task resume t-1234" in steps[0]
+
+    codex_steps = _next_steps({**base, "agent": "codex"}, None, None)
+    assert len(codex_steps) == 1
+    assert "trust_level in ~/.codex/config.toml" in codex_steps[0]
+    assert "Codex (codex)" in codex_steps[0]
+    assert "/tmp/my-repo" in codex_steps[0]
+    assert "snow-agent task resume t-1234" in codex_steps[0]
+
+    other_steps = _next_steps({**base, "agent": "claude-code"}, None, None)
+    assert len(other_steps) == 1
+    assert "open claude-code in /tmp/my-repo" in other_steps[0]
+    assert "confirm directory trust" in other_steps[0]
+    assert "snow-agent task resume t-1234" in other_steps[0]
 
 
 def test_other_agents_start_argv_full_permissions(

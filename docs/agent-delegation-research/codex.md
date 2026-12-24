@@ -115,6 +115,14 @@ codex exec --json --sandbox workspace-write -o /tmp/.../e1-last-message.txt \
     2. **底层 `codex_goal_extension`(`ext/goal/src/{tool,extension,runtime,api}.rs`)**:提供模型工具 `create_goal`(参数 `objective`、可选 `token_budget`)与 `update_goal`(状态 `complete` / `blocked` / `paused`),以及 `app-server` 协议的 `ThreadGoalSet` / `ThreadGoalGet` / `ThreadGoalClear`。在持久化线程(要求非 `--ephemeral`,报错提示 `Goal tools require a persistent thread`)且挂载 `GoalExtension` 生命周期钩子(`on_turn_stop` / `on_thread_idle`)时,每轮停止会自动渲染 `goals/continuation.md` 模板(含逐项证据核验的 `Completion audit`、`No-progress check` 与 `token_budget` 计量),直至模型核验通过并调用 `update_goal(status="complete")`(或连续 3 轮同一阻塞条件后标 `blocked`)。【实测通过(二进制核查)】
   - 对 Snow 的含义:`codex exec` 属于单次非交互 runner,不应向 `codex exec` 传 `/goal` 斜杠文本;多轮目标闭环在 `exec` 模式下由 Snow 外层 Validate + `codex exec resume <thread_id>` 驱动(若未来接入 `app-server` 常驻通道,则可直接调用 `ThreadGoalSet` 或在指令中显式要求调用 `create_goal`)。
 
+### E10 目录信任与非 git 续接复测(codex-cli 0.179.0,独立 HOME/CODEX_HOME)
+
+- 实测环境:macOS 上使用隔离的临时 `HOME` / `CODEX_HOME` 验证 `codex-cli 0.179.0`。
+- 实测结论:
+  - 全新 git 仓库、git worktree 与 `--add-dir` 附加目录在 `codex exec` 下均不触发交互式目录信任提示【实测通过】。
+  - 非 git 目录(`--workflow free` 场景)在不带 `--skip-git-repo-check` 时,`codex exec resume` 直接失败并报错 `Not inside a trusted directory and --skip-git-repo-check was not specified.`【实测通过】。
+  - 因此 Snow 在 `start` 与 `resume` 两侧统一传入 `--skip-git-repo-check`,且刻意不传 `--trust`(后者会改写用户 `~/.codex/config.toml`,并在显式标记为 untrusted 的项目或旧版本 CLI 上直接失败);若原生会话开始前仍出现目录信任提示或未信任项目错误,Adapter 识别并上报固定的 `workspace_trust_required` 诊断,由 Worker 直接暂停任务并提示核查 `~/.codex/config.toml` 或在工作区运行 `codex` 确认信任。
+
 ## 4. 最小可复现 Demo
 
 前置:已安装 codex-cli 且 `codex login status` 退出码 0;沙盒 git 仓库内含 pytest 可用环境。以下脚本可直接运行(macOS/Linux 通用;macOS 无 timeout 用 gtimeout 替代):
@@ -152,8 +160,8 @@ gtimeout 600 codex exec resume "$THREAD" --json '在 hello.py 末尾追加一行
 - **进程所有权**:Snow 直接 spawn `codex exec`(前台模式,Snow 持有进程组,SIGTERM 即 cancel);后台模式由 Snow 生成 wrapper(`setsid nohup sh -c 'codex exec …; echo EXIT=$? >> <artdir>/exit.log'`),所有权转移到远端会话,Snow 凭落盘事件/退出码/rollout 判定。两条模式都必须以 `--json` + `-o <file>` 运行。
 - **inspectCapabilities**:① `codex --version`(记录版本,flag 兼容性随版本变化);② `codex login status` 退出码(0=已登录);③ 离线沙盒探针 `codex sandbox -- sh -c 'touch <tmp>/probe && rm probe'`:macOS 期望成功,返回 `bwrap: … Operation not permitted` 即该机沙盒不可用 → 能力声明降级为"仅 danger-full-access";④ 读 `config.toml` 的 `sandbox_mode`/`approval_policy` 仅作展示,运行时不依赖默认值。
 - **startTask(input, cwd, sessionPolicy)**:
-  - 命令模板:`codex exec --json --dangerously-bypass-approvals-and-sandbox [-C <cwd>] [--add-dir <task-dir>] [-o <artdir>/last-message.txt] [--skip-git-repo-check] [<prompt|->]`,stdin 显式 `</dev/null` 或管道;`-C` 与进程 cwd 二者都设为项目路径以避免歧义。不使用 `--sandbox workspace-write`(会拒写任务产物目录 / IPC / 家目录外路径,与人用全权限不一致)。
-  - sessionPolicy=`fresh`(默认)/`resume:<id>`(改用 `codex exec resume <id> --json [prompt]`,**不可传 `-C`/沙盒旗标**,继承原会话策略)/`fork:<id>`。暂不启用 `--ephemeral`(需要可恢复)与 `--worktree`(Snow 侧已有 git 隔离策略)。
+  - 命令模板:`codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check [-C <cwd>] [--add-dir <task-dir>] [-o <artdir>/last-message.txt] [<prompt|->]`,stdin 显式 `</dev/null` 或管道;`-C` 与进程 cwd 二者都设为项目路径以避免歧义。不使用 `--sandbox workspace-write`(会拒写任务产物目录 / IPC / 家目录外路径,与人用全权限不一致),亦不传 `--trust`(避免改写 `config.toml` 或在显式 untrusted 项目上失败)。
+  - sessionPolicy=`fresh`(默认)/`resume:<id>`(改用 `codex exec resume <id> --json --skip-git-repo-check [prompt]`,**不可传 `-C`/沙盒旗标**,继承原会话策略)/`fork:<id>`。暂不启用 `--ephemeral`(需要可恢复)与 `--worktree`(Snow 侧已有 git 隔离策略)。原生会话开始前若出现目录信任提示或未信任错误,向 Worker 上报 `workspace_trust_required` 直接暂停。
   - 启动后立即从 stdout 第一行解析 `thread.started.thread_id` 作为 Snow 侧 task 标识,并定位 rollout 文件路径(~/.codex/sessions/YYYY/MM/DD/rollout-*-<thread_id>.jsonl)用于断线恢复。
   - 后台模式额外写 exit.log;Preflight 必须包含登录态检查,失败则阻断提交。
 - **observeTask**:前台:流式读 stdout JSONL——`item.started/item.completed` 作进度(`command_execution` 可展示命令与退出码),`turn.completed`=本轮完成,`turn.failed`=执行失败(带 error.message);外层 `gtimeout`/`timeout` 兜底(退出码 124→超时)。后台/断线后:读 rollout 尾部——有 `turn.completed` 且 exit.log=0 → completed;最后事件为 `turn_aborted(reason=interrupted)` 或无 `turn.completed` → interrupted;`event_msg` 中 401/error → auth 阻塞。

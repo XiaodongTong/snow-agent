@@ -70,10 +70,12 @@ class Harness:
         self.config_dir = config_dir
         self.workdir = workdir
         self.config_path = workdir / "fake-codex-config.json"
+        self.argv_dump_path = workdir / "fake-codex-argv-dump.txt"
         self.prompt_dump_path = workdir / "fake-codex-prompts.txt"
         self.config: dict = {"projects": {}}
         self._write_config()
         os.environ["SNOW_FAKE_CODEX_CONFIG"] = str(self.config_path)
+        os.environ["SNOW_FAKE_CODEX_ARGV_DUMP"] = str(self.argv_dump_path)
         os.environ["SNOW_FAKE_CODEX_DUMP_PROMPTS"] = str(self.prompt_dump_path)
         # Same project map, so a second agent in one deployment can run.
         os.environ["SNOW_FAKE_OPENCODE_CONFIG"] = str(self.config_path)
@@ -784,6 +786,65 @@ def test_two_config_dirs_serialize_on_one_workspace(
         services.daemon_stop()
         shutil.rmtree(config_a, ignore_errors=True)
         shutil.rmtree(config_b, ignore_errors=True)
+
+
+@pytest.mark.parametrize(
+    ("workflow", "stage", "probe"),
+    [
+        ("free", "implement", {"trust": "prompt"}),
+        ("coding", "preflight", {"trust": "error"}),
+        ("coding", "commit", {"trust": "resume"}),
+    ],
+)
+def test_codex_workspace_trust_pauses_once_and_resumes(
+    harness: Harness,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    workflow: str,
+    stage: str,
+    probe: dict[str, object],
+) -> None:
+    import _agent_matrix as matrix
+
+    if workflow == "free":
+        project = tmp_path / "plain project"
+        project.mkdir()
+        project = project.resolve()
+    else:
+        project = make_repo(tmp_path / "new project").resolve()
+        if stage == "preflight":
+            (project / "plan.md").write_text("pending plan", encoding="utf-8")
+    harness.config["probe"] = probe
+    harness.add_project(project, implement_steps=["noop" if workflow == "free" else "report"])
+    task_id = harness.submit(project, workflow=workflow)["task_id"]
+    paused = harness.wait_for(task_id, "paused", timeout_s=25)
+    assert paused["stage"] == stage
+    assert paused["error"]["code"] == "workspace_trust_required"
+    assert "private-diagnostic" not in json.dumps(paused)
+    assert paused["retry"]["attempts_used"] == 0
+    assert paused["retry"]["next_attempt_at"] is None
+    assert len(harness.store().attempts_for(task_id, stage)) == 1
+    assert run_cli(["task", "show", task_id]) == 0
+    output = capsys.readouterr().out
+    assert str(project) in output
+    assert "trust_level in ~/.codex/config.toml" in output
+    assert "confirm directory trust" in output
+    assert f"task resume {task_id}" in output
+    launches = matrix.argv_lines(harness)
+    assert launches
+    assert all("--skip-git-repo-check" in args for args in launches)
+    assert all("--trust" not in args for args in launches)
+    if stage == "commit":
+        assert len(launches) >= 2
+        assert "resume" in launches[-1]
+
+    harness.config["probe"] = {"quote_prompt": True}
+    harness._write_config()
+    assert run_cli(["task", "resume", task_id]) == 0
+    assert harness.wait_for(task_id, "completed")["error"] is None
+    final_launches = matrix.argv_lines(harness)
+    assert all("--skip-git-repo-check" in args for args in final_launches)
+    assert all("--trust" not in args for args in final_launches)
 
 
 def stop_agent_groups(harness: Harness, task_id: str) -> None:

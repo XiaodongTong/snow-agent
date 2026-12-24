@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from . import agent_adapters, task_archive, task_contract, task_delivery, task_locks
+from .delegation_targets import GROK_BUILD_NAMES
 from .errors import SnowError
 from .model_selection import read_selection
 from .task_policy import MAX_TASK_ATTEMPTS, is_free_workflow, normalize_project, normalize_workflow
@@ -209,11 +210,27 @@ def _next_steps(
             steps.append(PATH_REMEDY)
             steps.append(f"Run 'snow-agent task resume {task['task_id']}' using that path.")
         elif reason == "workspace_trust_required":
-            steps.append(
-                "On the execution device, open Grok Build (grok) or Cursor Agent"
-                f" (cursor-agent) in {task['project_key']} and confirm directory trust."
-                f" Then run 'snow-agent task resume {task['task_id']}'."
-            )
+            agent = task.get("agent")
+            if agent in GROK_BUILD_NAMES:
+                steps.append(
+                    "On the execution device, open Grok Build (grok) or Cursor Agent"
+                    f" (cursor-agent) in {task['project_key']} and confirm directory trust."
+                    f" Then run 'snow-agent task resume {task['task_id']}'."
+                )
+            elif agent == "codex":
+                steps.append(
+                    "On the execution device, check the project's trust_level in"
+                    " ~/.codex/config.toml or open Codex (codex) in"
+                    f" {task['project_key']} and confirm directory trust."
+                    f" Then run 'snow-agent task resume {task['task_id']}'."
+                )
+            else:
+                label = agent or "the agent"
+                steps.append(
+                    f"On the execution device, open {label} in {task['project_key']}"
+                    " and confirm directory trust."
+                    f" Then run 'snow-agent task resume {task['task_id']}'."
+                )
         elif reason == "credential_expired":
             steps.append(
                 "The agent credential expired repeatedly immediately after"

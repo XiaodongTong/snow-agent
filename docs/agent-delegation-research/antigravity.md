@@ -151,6 +151,11 @@
   - 只读斜杠命令零配额直出:`agy -p "/help" --output-format json` → `num_turns:0`、`total_tokens:0`,直接返回 `command.data.commands` 结构化列表(`agents`/`changelog`/`config`/`credits`/`effort`/`help`/`hooks`/`model`/`permissions`/`plugin`/`skills`/`usage`)。【实测通过】
 - 结论:`agy -p "/goal <具体目标>"` 在无头委派下原生可用;但 `<!-- GOAL_COMPLETE -->` 仍属模型自评信号,不能替代 Snow Validate,且必须配合 `--print-timeout` 防无限循环。
 
+### E16 目录信任复测(1.6.1,独立 HOME)
+
+- 在隔离的 `HOME` 环境下复测 `agy` 1.6.1:无头 `-p` 模式在全新 git 与非 git 目录(`start` 与 `--conversation` `resume`)均自动跳过 TUI 的工作区信任提示;未受信任仓库中的定制项(如 `.agents/hooks.json`)仅被静默抑制,不阻塞任务执行【实测通过】。
+- 企业管理员策略将 `NonWorkspaceAccess` 设为 `false` 时,会限制对工作区外目录的访问(属托管策略边界,需在企业环境中留意)。
+
 ## 4. 最小可复现 Demo
 
 前置:`agy` 在 PATH 且本机完成过一次交互式登录(缓存凭据存在,`agy models` 10 秒内出清单即通过);在**专用沙盒 git 仓库**内运行。以下脚本 macOS/Linux 通用(macOS 无 timeout 用 gtimeout):
