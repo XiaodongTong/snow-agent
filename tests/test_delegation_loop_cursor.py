@@ -91,3 +91,45 @@ def test_cancel_running_stops_process_group(harness, tmp_path: Path) -> None:
 
 def test_worker_crash_agent_round_adopted_and_completes(harness, tmp_path: Path) -> None:
     matrix.worker_crash_agent_round_adopted_and_completes(harness, tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("workflow", "stage", "probe"),
+    [
+        ("free", "implement", {"reject_add_dir": "untrusted", "trust": "prompt"}),
+        ("coding", "preflight", {"trust": "error"}),
+        ("coding", "commit", {"trust": "resume"}),
+    ],
+)
+def test_workspace_trust_pauses_once_and_resumes(
+    grok_harness, tmp_path, capsys, workflow, stage, probe
+):
+    repo = matrix.make_repo(tmp_path / "new project")
+    if stage == "preflight":
+        (repo / "plan.md").write_text("pending plan")
+    grok_harness.config["probe"] = probe
+    grok_harness.add_project(repo, implement_steps=["noop" if workflow == "free" else "report"])
+    task_id = grok_harness.submit(repo, workflow=workflow)["task_id"]
+    paused = grok_harness.wait_for(task_id, "paused", timeout_s=25)
+    assert paused["stage"] == stage
+    assert paused["error"]["code"] == "workspace_trust_required"
+    assert "private-diagnostic" not in json.dumps(paused)
+    assert paused["retry"]["attempts_used"] == 0
+    assert paused["retry"]["next_attempt_at"] is None
+    assert len(grok_harness.store().attempts_for(task_id, stage)) == 1
+    assert run_cli(["task", "show", task_id]) == 0
+    output = capsys.readouterr().out
+    assert str(repo) in output and "confirm directory trust" in output
+    assert f"task resume {task_id}" in output
+    launches = matrix.argv_lines(grok_harness)
+    assert all("--trust" in args for args in launches)
+    if workflow == "free":
+        first, second = launches
+        assert first[-3] == "--add-dir" and second == first[:-3] + first[-1:]
+    if stage == "commit":
+        assert "--resume" in launches[-1] and "--add-dir" not in launches[-1]
+
+    grok_harness.config["probe"] = {"quote_prompt": True}
+    grok_harness._write_config()
+    assert run_cli(["task", "resume", task_id]) == 0
+    assert grok_harness.wait_for(task_id, "completed")["error"] is None

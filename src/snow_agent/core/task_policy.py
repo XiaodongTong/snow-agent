@@ -81,6 +81,7 @@ NON_RETRYABLE_REASONS = frozenset(
         "invalid_evidence",
         "change_list_mismatch",
         "credential_expired",
+        "workspace_trust_required",
     }
 )
 

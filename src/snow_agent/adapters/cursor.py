@@ -264,6 +264,12 @@ class CursorProcess(JsonlProcess):
 
     def _handle_event(self, event: dict) -> None:
         kind = event.get("type")
+        if kind == "snow.workspace_trust_required":
+            self.startup_error = SnowError(
+                "workspace_trust_required",
+                f"{GROK_BUILD_LABEL} requires directory trust despite --trust.",
+            )
+            return
         session_id = event.get("session_id")
         if not isinstance(session_id, str) or not session_id:
             return
@@ -306,8 +312,7 @@ class CursorAdapter:
         return [*argv, spec.prompt]
 
     def _spawn(self, argv: list[str], spec: AgentStartSpec) -> CursorProcess:
-        if argv[-3] == "--add-dir":
-            argv = module_command("snow_agent.adapters._cursor_launch", *argv)
+        argv = module_command("snow_agent.adapters._cursor_launch", *argv)
         return spawn_jsonl_agent(
             argv,
             spec,

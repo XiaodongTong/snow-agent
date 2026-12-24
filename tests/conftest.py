@@ -1620,14 +1620,30 @@ def handle_probe(argv):
 
 def read_prompt(argv):
     """Cursor takes the prompt as the trailing positional after boolean --print."""
+    probe = probe_cfg()
     if IS_GROK and "--add-dir" in argv:
         if "--resume" in argv:
             agent_fail("--resume cannot be used with --add-dir")
-        if probe_cfg().get("reject_add_dir"):
+        if probe.get("reject_add_dir") == "untrusted":
+            agent_fail("Couldn't create session: Invalid params:"
+                       " task folder not trusted; run grok there with --trust")
+        if probe.get("reject_add_dir"):
             agent_fail(
                 "Couldn't create session: Invalid params:"
                 " task folder is already one of the session's folders"
             )
+    if probe.get("trust") == "prompt":
+        sys.stderr.write("private-diagnostic\\nDo you trust the \\x1b[1mcontents\\x1b[0m ")
+        sys.stderr.flush()
+        sys.stderr.write("of this directory?")
+        sys.stderr.flush()
+        time.sleep(60)
+    if probe.get("trust") == "error":
+        out({"type": "error", "message": "Workspace is not trusted: private-diagnostic"})
+        sys.exit(1)
+    if probe.get("trust") == "resume" and "--resume" in argv:
+        sys.stdout.write("Do you trust the contents of this directory?")
+        sys.exit(0)
     skip_next = False
     value_flags = {
         "--output-format", "--workspace", "--add-dir", "--resume",
@@ -1656,6 +1672,8 @@ def agent_fail(message):
 
 
 def emit_start(sid):
+    if probe_cfg().get("quote_prompt"):
+        out({"type": "assistant", "text": "Do you trust the contents of this directory?"})
     model = "fake-cursor"
     argv = sys.argv[1:]
     if "--model" in argv:

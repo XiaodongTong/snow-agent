@@ -34,8 +34,8 @@ class _PendingRounds:
 
     The methods share the host worker's ``store``, ``task_id`` and ``proc``
     and use its round helpers (``_agent_env``, ``_adapter``, ``_adopt``,
-    ``_check_stop``, ``_handle_credential_expiry``, ``_observe_round``,
-    ``_verify_writes_stopped``); the worker's preflight and implement stages
+    ``_check_stop``, ``_handle_credential_expiry``, ``_finish_round``); the
+    worker's preflight and implement stages
     call back into ``_preflight_repos``, ``_dirty_repos``,
     ``_open_pending_round``, ``_start_pending_round``, ``_run_pending_round``,
     ``_resolve_open_round`` and ``_consecutive_still_dirty_rounds``.
@@ -189,10 +189,7 @@ class _PendingRounds:
         started_mono = time.monotonic()
         started_wall = time.time()
         while True:
-            self.proc = current_proc
-            rc = self._observe_round(current_proc, persist_session=False)
-            self._verify_writes_stopped(current_proc)
-            self.proc = None
+            rc = self._finish_round(current_proc, current_attempt, pending=round_)
             if rc in (0, None):
                 self.store.finish_attempt(current_attempt["attempt_id"], "done")
                 self._check_pending_round(
