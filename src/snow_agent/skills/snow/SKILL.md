@@ -1,9 +1,9 @@
 ---
 name: snow
 description: >-
-  Only for explicit requests to delegate work to a coding agent
-  ({{DELEGATION_AGENT_PROSE}}), hand it off as a background task,
-  or check or manage delegated tasks via the Snow CLI.
+  Use for task_config.yaml, default delegation models, plan access and fallback
+  ({{DELEGATION_AGENT_PROSE}}), or explicit requests to delegate work,
+  hand off background tasks or manage delegated tasks.
 ---
 
 # snow
@@ -17,6 +17,44 @@ authorize the caller to stage or commit files manually.
 The local `snow` / `snow-agent` CLI has two names for the same entrypoint.
 Discover its flags and workflows with layered `--help`.
 
+## Default delegation models (task_config.yaml)
+
+For questions about task config, model priority or plan access, inspect only.
+Configuration alone does not authorize a task, a daemon start or a test prompt.
+Run these on the execution device using the same Snow installation and config
+directory as the executor. Substitute the requested harness for `zcode`.
+
+1. `snow-agent delegate config --agent zcode --json` shows `task_config.path`,
+   the YAML `key`, ordered `entries`, supported fields and an example. The
+   usual path is `~/.snow-agent/task_config.yaml`. Use the returned path.
+2. `snow-agent delegate models --agent zcode --json` lists the native catalog.
+   Read `catalog.providers[].models[]`. Copy the exact `model` ID. Only set
+   `effort` (a `reasoning` level), `fast: true` or `provider` when requested
+   and supported. For OpenCode, combine the group and ID as `provider/model`.
+   Preserve new IDs the user supplies and flag uncertain support.
+3. When asked to change defaults, read the file and edit only that key, keeping
+   other entries and comments. Create the file if absent. Order candidates
+   first to last. Use `[]` to restore the native default. Rerun step 1 to
+   verify the order and syntax. One-task overrides belong on `delegate submit`.
+
+Example structure with placeholder IDs:
+
+```yaml
+opencode:
+  - {model: provider-a/model-a, effort: high}
+  - {model: provider-b/model-b}
+```
+
+For **ZCode**, report each group's `plan` and `availability` separately.
+Start Plan (体验套餐, `start-plan`) grants change over time. When `available`,
+list models except those with `usable: false`. Report `no_entitlement` or
+`quota_exhausted` as the current status. A failed lookup leaves access unknown.
+`known_models` are catalog candidates only. For a `connected` individual
+(个人套餐, `individual-coding-plan`) or team (`team-coding-plan`) Coding Plan,
+the models are candidates with unverified quota. Recheck when offers change.
+Use only `model` and optional `effort` for ZCode. A model may route to Coding
+Plan if Start Plan lacks a grant. Model order cannot enforce trial-only use.
+
 ## Delegation targets
 
 These `--agent` values are supported for `delegate submit`:
@@ -25,11 +63,17 @@ These `--agent` values are supported for `delegate submit`:
 
 `grok`, `grok-build`, and `cursor` all select the same Grok Build target.
 
-Confirm what is actually usable on the current device with
-`snow-agent delegate targets`.
+For an authorized handoff, `snow-agent delegate targets` checks readiness.
+It can send a ZCode test prompt and consume quota. Use `delegate models` for
+catalog questions.
 
-To delegate to the built-in Snow Agent, use `--agent snow`. Omit model
-options to use the execution device's last saved model and thinking level.
+Omit model options unless the user asks for an override. The execution device
+tries the agent's entries in `task_config.yaml` in order. With an empty or
+missing list, the agent uses its native default. Any explicit model option
+bypasses the list.
+
+To delegate to the built-in Snow Agent, use `--agent snow`. Its native default
+is the execution device's last saved model and thinking level.
 For a requested override, use `snow-agent delegate models --agent snow --json`
 locally on the execution device and pass the configured id as
 `--model`. For example:

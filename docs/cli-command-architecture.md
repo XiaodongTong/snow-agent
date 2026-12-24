@@ -36,7 +36,7 @@ snow-agent
 ├── task                 一次异步执行实例的生命周期
 │   └── list | show | cancel | pause | delete | resume | report
 ├── delegate             外部 Agent 委派与项目串行调度
-│   └── submit | targets | models
+│   └── submit | targets | models | config
 ├── daemon               start | stop | status
 ├── config               只读脱敏配置查看（已交付）
 │   └── path | show
@@ -47,7 +47,7 @@ snow-agent
 └── agent                providers | setup | models | rules | search | sessions | chat | run（Snow 内置 Agent，已交付）
 ```
 
-当前可用子树为 `help`、`init`、`skill`、`upgrade`、`host`（pair|list|show|remove|paired|unpair）、`command`（add|list|show|check|run|remove）、`exec`、`delegate`（submit|targets|models）、`task`（list|show|cancel|pause|delete|resume|report）、`daemon`（start|stop|status）、`agent`（providers|setup|models|rules|search|sessions|chat|run）、`job`（add|list|show|enable|disable|run-now|history|remove）、`config`（path|show）、`doctor` 与 `browser`（setup|status|connect|run|clean）；其余顶层命令（`mcp`）调用即返回 `not_available`。
+当前可用子树为 `help`、`init`、`skill`、`upgrade`、`host`（pair|list|show|remove|paired|unpair）、`command`（add|list|show|check|run|remove）、`exec`、`delegate`（submit|targets|models|config）、`task`（list|show|cancel|pause|delete|resume|report）、`daemon`（start|stop|status）、`agent`（providers|setup|models|rules|search|sessions|chat|run）、`job`（add|list|show|enable|disable|run-now|history|remove）、`config`（path|show）、`doctor` 与 `browser`（setup|status|connect|run|clean）；其余顶层命令（`mcp`）调用即返回 `not_available`。
 
 ### upgrade
 
@@ -322,6 +322,7 @@ snow-agent task report t-0000000000000000 --stage committed --evidence-file /abs
 ```bash
 # 可用目标以执行设备实际探测结果为准（snow / codex / opencode / claude-code / antigravity / zcode / Grok Build（cursor、grok、grok-build））
 snow-agent delegate targets --host main
+snow-agent delegate config --agent codex --json
 snow-agent delegate models --agent codex
 
 # workflow 默认 coding；自由委派显式传 free
@@ -333,8 +334,10 @@ snow-agent delegate submit --cwd /workspace/repo --agent codex --title '修复�
 ```
 
 - `submit` 异步持久化完整流程 Task，返回 task_id、host、project、state、queue_position、workflow。`--host` 为执行设备，默认 local；`--cwd` 为执行目录，`--deliver-from` 在隔离检出上指定仍检出交付分支的原工作区；`--title` 必填，是把需求提炼为一行少于 50 字符（最多 49 字）的标题，规范化后随任务持久化并纳入幂等指纹，`task list`/`task show` 以它为主要标识（缺失回退 `(no title)`，旧版配对端忽略该字段不报错）；`--file` 为调用端文件，提交后保存不可变快照（UTF-8，最大 256 KiB）；与 `--task` 互斥且必选其一。执行设备 daemon 未运行时返回 `daemon_not_running` 并提示 `daemon start`。
+- `delegate config --agent AGENT` 在执行设备本机离线检查该目标的配置，返回文件路径、键名、候选顺序、YAML 示例与目录查询命令。它与新任务提交共用解析和字段校验，查询不创建文件。
+- 委派模型按单任务选模参数、执行端 `task_config.yaml`、目标自身默认值的顺序决定。任一显式选模参数都会跳过文件。候选切换和续接见[委派模型优先级](cli-usage.md#委派模型优先级)。
 - **`--workflow` 可选，默认 `coding`。** 内置值为 `coding`（兼容旧名 `code-change`）与 `free`，其他值返回 `unsupported_workflow`。两个值都作用于已交付的全部目标。流程内部保留标识与步骤边界，不提供配置文件加载或工作流注册管理入口。
-- `coding` 固定流程：启动检查（若发现既有未提交改动，先由 Agent 在独立轮次中原样提交并经 Snow 校验树与祖先关系，再冻结干净基线）→ 新 Agent 会话先按最新源码审视方案、实现并自测 → implemented 当场校验并记录 Git 快照 → 续接同任务会话生成提交信息 → committed 当场校验并提交 Git → Snow 核对进程与 Git，并把核实提交合回交付分支后结项。提交信息由同一原生会话生成，不另选模型。交付仓库从 `--cwd` 所属仓库起按该仓库的忽略规则确定：被忽略目录不进入，其中的 Git 仓库不绑定、不监控、不提交、不合回、不回滚；未被忽略的嵌套仓库仍交付，且不再扫描其内部。父仓库忽略的独立子仓库要另行把 `--cwd` 指到该仓库。未被忽略的 detached HEAD 返回 `delivery_target_unverified`。任务执行期间受管仓库产生的新提交（`HEAD` 推进）不阻塞主线任务上报与提交。
+- `coding` 固定流程：启动检查（若发现既有未提交改动，先由 Agent 在独立轮次中原样提交并经 Snow 校验树与祖先关系，再冻结干净基线）→ 新 Agent 会话先按最新源码审视方案、实现并自测 → implemented 当场校验并记录 Git 快照 → 续接同任务会话生成提交信息 → committed 当场校验并提交 Git → Snow 核对进程与 Git，并把核实提交合回交付分支后结项。提交阶段沿用当前候选，失败时按任务的候选顺序切换。交付仓库从 `--cwd` 所属仓库起按该仓库的忽略规则确定：被忽略目录不进入，其中的 Git 仓库不绑定、不监控、不提交、不合回、不回滚；未被忽略的嵌套仓库仍交付，且不再扫描其内部。父仓库忽略的独立子仓库要另行把 `--cwd` 指到该仓库。未被忽略的 detached HEAD 返回 `delivery_target_unverified`。任务执行期间受管仓库产生的新提交（`HEAD` 推进）不阻塞主线任务上报与提交。
 - `free` 把调用方提示词原样交给所选 Agent，并在末尾追加固定上报说明。做完执行 `task report TASK_ID --stage done --summary`，接受后结项；进程成功退出且尚未上报时同样结项。不要求干净工作区，不进入 commit 阶段，不创建 git commit。Agent 按提示词写出的报告文件是调用方要的产物，不是 Snow 受控提交。
 - 任务提示中的上报命令按执行设备的安装形态渲染 CLI 入口：正式安装（PyPI wheel、`uv tool install`/`pipx` 等非 editable 安装）写入全局命令名 `snow-agent`（与同包提供的 `snow` 入口等价；提示词保持单一规范名），Agent 进程继承 daemon 环境解析到同一全局入口；源码 editable 安装（开发 checkout）绑定当前解释器以 `<解释器> -m snow_agent` 调用，保证上报命令与执行端 daemon 运行同一份代码，不受 PATH 上发布版本影响。
 - `coding` 下各目标共用英文的预提交、实现、提交、漏报补报提示词。预提交轮次只提交启动前已存在的改动、不附带方案且不持久化为任务会话；实现、提交、补报提示词提供目标、要求和 CLI 上报入口。`free` 不使用这些阶段提示词；调用方提示词原样保留，Worker 只在末尾追加上报说明。实现前对照当前代码审视方案，保持目标与验收标准，按现状调整实施细节，自测通过，同步相关测试、文档与指令 harness，保留原方案，不自行 `git commit`。补报续接原会话并提供实现方案路径，已完成工作不重做；未完成先实现并自测。提交轮只整理实际改动的 commit message，不再改代码或原方案。
@@ -344,7 +347,7 @@ snow-agent delegate submit --cwd /workspace/repo --agent codex --title '修复�
 - 排队情况和阻塞原因通过 `task list/show` 展示，人工处理后用 `task resume` 恢复具体任务；不开放独立队列管理命令组。
 - `targets` 列出已交付的名字及当前设备探测状态（Snow 检查默认模型及密钥，外部目标检查二进制、版本号、登录态/凭据，opencode 另查无人值守安全的权限配置，zcode 另查 node 运行时、套餐缓存与一次最小 ping 探针）；缺失目标返回 `unavailable_reason` 而不要求额外诊断命令。版本号只是探测信息，不参与可用性判断：参数面按 CLI 自身暴露的能力选择，不维护已验证版本清单。其他 Agent 依据独立调研逐个接入，不预注册全部产品。Adapter 的启动/观察/续接/取消接口与业务完成核验分离，CLI/MCP/Snow 内置 Agent 复用同一 Core。
 - **Adapter 模块契约**：每个产品一个模块（`src/snow_agent/adapters/<product>.py`），导出 `probe()`、`Adapter`（`start` 新会话 / `resume` 续接，返回的进程对象承载轮次事件与受控停止）与可选 `STOP_SEQUENCE`、`settle_session`（轮次可能在进程组之外继续的目标在停止后中断原生会话）；只有已交付且通过接入验收的目标才登记到 `core/agent_adapters.py` 的注册表，`probe_target` / `adapter_for` / `stop_sequence` / `settle_session` / `native_viewer` 按目标名分发，未注册名字返回 `unknown_agent`。Grok Build 的 `cursor`、`grok`、`grok-build` 都指向同一个模块，提交保留原名，`targets` 与 `doctor` 对这三个名字复用一次探测。取消默认 SIGTERM→SIGKILL 阶梯，antigravity 按产品中断路径覆写为 SIGINT→SIGTERM→SIGKILL。
-- `--agent snow` 复用内置 Agent，执行设备通过 `agent run --json` 从标准输入接收提示词，从结果中取得任务会话 ID。后续轮次用 `--session ID` 续接。默认模型与思考档位按执行端保存的选择解析。目录和任务级覆盖见 [CLI 使用指南](cli-usage.md#模型选模--provider----model----reasoning----fast)。
+- `--agent snow` 复用内置 Agent，执行设备通过 `agent run --json` 从标准输入接收提示词，从结果中取得任务会话 ID。后续轮次用 `--session ID` 续接。默认模型与思考档位按执行端保存的选择解析。目录和任务级覆盖见 [CLI 使用指南](cli-usage.md#委派模型优先级)。
 - 外部 Adapter 以产品自身验证过的非交互参数集启动，且统一显式全放行（与人用全权限一致）：codex 以 `codex exec --json --dangerously-bypass-approvals-and-sandbox` 执行、续接经 `codex exec resume <session-id>`（续接拒绝 `-C`/沙盒旗标并继承原会话策略）；opencode 以 `run --format json --auto`（提示词走 stdin）；claude-code 以 `-p --output-format stream-json --verbose --permission-mode bypassPermissions`（提示词走 stdin）；antigravity 以 `--dangerously-skip-permissions` 且提示词走 `-p` argv；zcode 以 `node <zcode.cjs> --cwd <项目> --mode yolo --json --prompt <提示词>` 执行（提示词走 argv，方案快照经 `--attach` 注入新会话轮，bundle 路径经候选探测或 `SNOW_ZCODE_CJS_PATH` 指定）、续接经 `--resume <session-id>`（轮次中途因凭据过期终止且未取得会话标识时经 `--continue` 续接当前目录最新会话）；Grok Build 以 `--print --output-format stream-json --force --trust --always-approve --workspace` 执行，提示词走位置参数。各目标的取消契约与探测门槛见 [docs/design.md](design.md)。Daemon 保存输入、轮次、回报、验证、提交意图和会话引用；跨设备调用只经 HTTP 配对通道转发到执行端 daemon 的 `/v1/rpc`（一次一个 JSON 请求与响应），重试复用同一 request id，执行端按幂等键去重，丢失响应不会产生第二个任务。
 
 ## 12. Agent：内置 Agent Loop 与模型配置

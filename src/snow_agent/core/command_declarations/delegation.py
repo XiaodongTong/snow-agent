@@ -28,15 +28,11 @@ DELEGATE_SUBMIT = _leaf(
         " agent and runs it, creating no git commit; reserve it for"
         " deliverables that are not code changes, such as running the tests"
         " to produce a report or doing research. The daemon must be running"
-        " on the execution device. Without"
-        " --provider/--model/--reasoning/--fast the agent keeps using the model"
-        " the user last selected there. Snow uses the execution device's saved /model"
-        " choice and thinking level, falling back to the first configured model. ZCode"
-        " instead applies its account-plan"
-        " rules, or the requested --model when one was submitted. A specified"
-        " selection is persisted with the task, applied on every round"
-        " including resumes, and validated against the target's live model"
-        " catalog when it starts."
+        " on the execution device. Explicit selection options apply to this task only."
+        " Otherwise the execution device tries the agent's task_config.yaml entries"
+        " in order on model rejection or failed agent rounds. With no entries, use"
+        " the harness's last selection. Snow follows /model and ZCode follows the"
+        " available Desktop choice. Successful choices persist across rounds."
     ),
     options=(
         _value(
@@ -101,25 +97,23 @@ DELEGATE_SUBMIT = _leaf(
         _value(
             "--model",
             "MODEL",
-            "Model id exactly as 'delegate models --agent AGENT' lists it"
-            " (opencode takes provider/model). Omit to keep that agent's current"
-            " model. Grok Build launches a policy-approved standard model when omitted."
-            " ZCode checks the id against the current plan, live entitlement"
-            " and delegation policy on the execution device, and keeps that"
-            " plan, model and reasoning for later rounds.",
+            "Model id (OpenCode accepts provider/model). Any explicit model,"
+            " provider, reasoning or fast option bypasses task_config.yaml."
+            " Otherwise the execution device tries its configured list in order"
+            " and uses the harness default when no list is configured.",
         ),
         _value(
             "--reasoning",
             "LEVEL",
             "Thinking strength as the target lists it (e.g. low, medium, high,"
-            " xhigh, max). Use with --model for Grok Build. The current CLI takes"
+            " xhigh, max). Use with --model for Grok Build and ZCode. Grok Build takes"
             " --reasoning-effort and legacy Cursor uses model-id suffixes."
             " Omit to keep the model's default.",
         ),
         _flag(
             "--fast",
             "Request the fast speed tier where offered. Codex accepts it."
-            " Grok Build requires a fast id in the live catalog and a policy grant."
+            " Grok Build uses the -fast suffix."
             " Defaults to false.",
         ),
     ),
@@ -147,7 +141,7 @@ DELEGATE_SUBMIT = _leaf(
         " blocked_by, session, plan_adjustments, validation, preflight_commits,"
         " commits, delivery (branch, source checkout, landed head, pending"
         " reason), error, next_steps; model_selection_request when a"
-        " provider/model/reasoning/fast selection was submitted;"
+        " selection was submitted or configured;"
         " workspace_occupied when another config directory's task currently"
         " holds the workspace, so this task queues until it finishes)."
     ),
@@ -198,7 +192,7 @@ DELEGATE_SUBMIT = _leaf(
         (
             "model_unavailable",
             "The ZCode model is outside the current plan or entitlement."
-            " Snow does not substitute another model.",
+            " An explicit request never switches models.",
         ),
         (
             "agent_model_unavailable",
@@ -210,11 +204,8 @@ DELEGATE_SUBMIT = _leaf(
             "The target has no provider dimension or fast tier for the given option.",
         ),
         (
-            "model_policy_rejected",
-            "The model or tier is outside the delegation policy. The error lists"
-            " alternatives. Grok Build fast on Composer 2.5, Grok 4.5, Grok 4.6 and"
-            " unapproved ids are rejected at submit. A denied ZCode model is"
-            " rejected on the execution device before a model request.",
+            "task_config_invalid",
+            "Correct the execution device's task_config.yaml or specify a model.",
         ),
     ),
     side_effects=(
@@ -249,6 +240,46 @@ DELEGATE_TARGETS = _leaf(
     next_steps=("snow-agent delegate submit --cwd PATH --agent AGENT --file PLAN.md",),
 )
 
+DELEGATE_CONFIG = _leaf(
+    path=("delegate", "config"),
+    summary="Inspect task_config.yaml and check one harness's default model order.",
+    usage="snow-agent delegate config --agent AGENT",
+    details=(
+        "Run locally on the execution device. Read task_config.path and edit only"
+        " task_config.key. Its YAML list is tried in order for new tasks without"
+        " explicit model options. An empty list uses the harness default."
+        " Each entry needs a model ID. Use the models_command catalog to find"
+        " model IDs, reasoning levels (effort), provider and fast support."
+        " Omit optional fields to use native defaults. Rerun this command to"
+        " validate the file structure and review the order after editing."
+        " This check does not verify account access, quota or model IDs."
+    ),
+    options=(
+        _value(
+            "--agent", "AGENT",
+            "snow, codex, opencode, claude-code, antigravity, zcode or grok-build"
+            " (aliases grok and cursor).",
+            required=True,
+        ),
+    ),
+    examples=(
+        "snow-agent delegate config --agent zcode --json",
+        "snow-agent delegate config --agent grok-build",
+    ),
+    output=(
+        "stdout: local path, normalized entries, fields, YAML example and catalog command."
+        " --json: {schema_version, ok, task_config:{path, exists, key, entries,"
+        " required_fields, optional_fields, example_yaml, models_command}}."
+    ),
+    errors=(
+        ("unknown_agent", "The agent is not a delivered delegation target."),
+        ("task_config_invalid", "Check the YAML and the selected harness's entries."),
+    ),
+    side_effects="None. Offline check without creating a file or starting a task.",
+    next_steps=("snow-agent delegate models --agent AGENT --json",),
+)
+
+
 DELEGATE_MODELS = _leaf(
     path=("delegate", "models"),
     summary="List one target's providers, models and thinking strengths.",
@@ -262,13 +293,13 @@ DELEGATE_MODELS = _leaf(
         " it reflects what the logged-in account can see at query time."
         " claude-code publishes no headless catalog (static --model/--effort"
         " surface only). zcode groups its catalog by Start Plan (live grants)"
-        " and Coding Plan (connected plan plus the effective catalog). Grok Build"
-        " and zcode rows carry policy allow/deny/explicit marks. native rows,"
-        " allowed_models and default are distinct; default is the id a new"
-        " task launches. zcode accepts a task-level --model and rejects"
-        " --provider, --reasoning and --fast. For targets that accept"
-        " task-level selection, use an allowed id"
-        " from the catalog in 'delegate submit'."
+        " and Coding Plan (connected plan plus the effective catalog)."
+        " The catalog describes native defaults before task_config.yaml overrides."
+        " For ZCode, check providers[].plan and availability. Use Start Plan models"
+        " only when available and usable is not false. known_models contains"
+        " candidates only. A connected individual or team Coding Plan lists"
+        " models without checking live quota. ZCode accepts --model and optional"
+        " --reasoning. Inspect persistent defaults with delegate config --agent AGENT."
     ),
     options=(
         _value(
@@ -293,9 +324,7 @@ DELEGATE_MODELS = _leaf(
         " the resolved or recommended default; --json: {schema_version, ok,"
         " catalog:{agent, source, source_command, provider_mode,"
         " fast_supported, providers:[{provider, models:[{model, reasoning,"
-        " default_reasoning, fast, policy?, allowed?}]}], default, notes}}."
-        " Grok Build also returns native_default and policy_version. ZCode also"
-        " returns native_models, allowed_models and policy_version."
+        " default_reasoning, fast}]}], default, notes}}."
     ),
     errors=(
         ("unknown_agent", "The agent is not a delivered delegation target."),
@@ -309,6 +338,7 @@ DELEGATE_MODELS = _leaf(
     ),
     side_effects="None; read-only catalog queries of the logged-in agents.",
     next_steps=(
+        "snow-agent delegate config --agent AGENT --json",
         "snow-agent delegate submit --cwd PATH --agent AGENT --model MODEL --file PLAN.md",
     ),
 )
@@ -678,7 +708,7 @@ TASK_REPORT = _leaf(
 
 DELEGATE = CommandDecl(
     path=("delegate",),
-    summary="Submit development work to native coding agents.",
+    summary="Delegate tasks and inspect models and task_config.yaml defaults.",
     usage="snow-agent delegate SUBCOMMAND [OPTIONS]",
     details=(
         "Delegation runs a task on the device that owns the project. --workflow"
@@ -691,7 +721,7 @@ DELEGATE = CommandDecl(
         " Grok Build accepts cursor, grok and grok-build for the same target."
         " Both workflows apply to every delivered target."
     ),
-    subcommands=(DELEGATE_SUBMIT, DELEGATE_TARGETS, DELEGATE_MODELS),
+    subcommands=(DELEGATE_SUBMIT, DELEGATE_TARGETS, DELEGATE_MODELS, DELEGATE_CONFIG),
 )
 
 TASK = CommandDecl(

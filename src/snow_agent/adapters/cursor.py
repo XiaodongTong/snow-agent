@@ -17,16 +17,11 @@ from ..core.agent_adapters import (
     run_probe,
     version_check,
 )
-from ..core.delegation_model_policy import (
-    compose_cursor_model_id,
-    decide_cursor_auto,
-    decide_cursor_explicit,
-)
 from ..core.delegation_targets import GROK_BUILD_LABEL
 from ..core.errors import SnowError
 from ..core.model_catalog import parse_cursor_catalog
 from ..core.model_ids import split_flat_model_id
-from ..core.model_selection import ModelSelection, write_selection
+from ..core.model_selection import ModelSelection
 from ..core.runtime_exec import module_command
 from ._process import JsonlProcess, spawn_jsonl_agent
 
@@ -217,39 +212,30 @@ def _invalid(selection: ModelSelection, why: str) -> SnowError:
 
 def composed_model_id(selection: ModelSelection) -> str:
     """Compose the native id for the legacy Cursor CLI."""
-    try:
-        return compose_cursor_model_id(selection.model or "", selection.reasoning, selection.fast)
-    except SnowError as err:
-        raise _invalid(selection, err.message) from err
+    model = selection.model or ""
+    base, effort, fast = split_flat_model_id(model)
+    if effort and ((selection.reasoning and selection.reasoning != effort) or
+                   (selection.fast and not fast)):
+        raise _invalid(selection, f"model {model!r} already pins a tier; pass {base!r} instead")
+    if not selection.reasoning and not selection.fast:
+        return model
+    level = selection.reasoning or effort
+    return base + (f"-{level}" if level else "") + ("-fast" if selection.fast or fast else "")
 
 
-def launch_model_args(selection: ModelSelection, task_dir: Path, binary: _Binary) -> list[str]:
-    data = _read_catalog(binary)
-    ids = [entry["model"] for entry in data["providers"][0]["models"]]
-    if selection.model:
-        _, effort, fast = split_flat_model_id(selection.model.lower())
-        if (selection.fast or fast) and not data["fast_supported"]:
-            raise _invalid(selection, "this target currently offers no fast tier")
-        if binary.grok:
-            model = selection.model
-            if selection.fast and not fast:
-                model = f"{model}-fast"
-            if effort and selection.reasoning and effort != selection.reasoning:
-                raise _invalid(selection, f"model {model!r} already pins reasoning {effort!r}")
-        else:
-            model = composed_model_id(selection)
-        decision = decide_cursor_explicit(model, ids)
-    else:
+def launch_model_args(selection: ModelSelection, binary: _Binary) -> list[str]:
+    """Leave the native selection intact unless the task supplies a model."""
+    if not selection.model:
         if selection.reasoning or selection.fast:
             raise _invalid(selection, "--reasoning and --fast require --model")
-        native = (data.get("native_default") or {}).get("model")
-        decision = decide_cursor_auto(native, ids)
-        if decision.ok and decision.model:
-            write_selection(task_dir, ModelSelection(model=decision.model))
-    if not decision.ok or not decision.model:
-        raise decision.as_error()
-    args = ["--model", decision.model]
-    if binary.grok and selection.reasoning:
+        return []
+    if not binary.grok:
+        return ["--model", composed_model_id(selection)]
+    model = selection.model
+    if selection.fast and not model.lower().endswith("-fast"):
+        model += "-fast"
+    args = ["--model", model]
+    if selection.reasoning:
         args += ["--reasoning-effort", selection.reasoning]
     return args
 
@@ -296,7 +282,7 @@ class CursorAdapter:
             argv += ["--resume", session_id]
         argv += [
             *flags,
-            *launch_model_args(selection, spec.task_dir, binary),
+            *launch_model_args(selection, binary),
             "--workspace",
             str(spec.cwd),
         ]

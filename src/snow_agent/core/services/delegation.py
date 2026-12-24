@@ -1,6 +1,6 @@
 """Delegation services: the caller's task operations.
 
-Every operation reaches the execution device through ``remote_call``, which
+Task operations reach the execution device through ``remote_call``, which
 serves ``local`` from this device's own daemon and a paired host over HTTP.
 """
 
@@ -171,6 +171,16 @@ def delete_delegation(task_id: str, *, host: str = "local") -> dict[str, Any]:
 def delegate_targets(*, host: str = "local") -> list[dict[str, Any]]:
     result = remote_call(host, "targets", {})
     return result["targets"]
+
+
+def delegate_config(agent: str) -> dict[str, Any]:
+    """Inspect defaults locally, without probing the harness or contacting the daemon."""
+    from ..agent_adapters import validate_agent_name
+    from ..config import resolve_config_dir
+    from ..task_config import inspect_task_config
+
+    validate_agent_name(agent)
+    return inspect_task_config(resolve_config_dir(), agent)
 
 
 def delegate_models(agent: str, *, host: str = "local") -> dict[str, Any]:

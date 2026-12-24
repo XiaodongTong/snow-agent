@@ -23,6 +23,7 @@ from . import (
 )
 from .errors import SnowError
 from .model_selection import ModelSelection, validate_for_agent, write_selection
+from .task_config import task_defaults
 from .task_policy import CREDENTIAL_FAST_FAIL_WINDOW_S as CREDENTIAL_FAST_FAIL_WINDOW_S
 from .task_policy import CREDENTIAL_RAPID_DELAY_S as CREDENTIAL_RAPID_DELAY_S
 from .task_policy import DEFAULT_RETRY_DELAYS_S as DEFAULT_RETRY_DELAYS_S
@@ -269,6 +270,12 @@ def submit_task(
                 ),
             )
         return _submit_view(effective_store.get_task(existing["task_id"]), effective_store)
+    # Fingerprint only the caller's request. Replays keep the original snapshot.
+    candidates = (
+        task_defaults(effective_store.base_dir, agent) if effective_selection.is_empty() else ()
+    )
+    if candidates:
+        effective_selection = candidates[0]
     delivery_targets: list[dict[str, Any]] | None = None
     if not is_free_workflow(effective_workflow):
         try:
@@ -294,6 +301,7 @@ def submit_task(
         fd = os.open(input_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "wb") as handle:
             handle.write(raw)
+        write_selection(task_dir, effective_selection, candidates[1:])
     except OSError as write_err:
         effective_store.update_task(task["task_id"], state="cancelled")
         effective_store.delete_request(key)  # same key must be able to retry
@@ -302,7 +310,6 @@ def submit_task(
             f"The task input snapshot could not be written under {str(task_dir)!r}.",
             next_steps=("Check permissions of the snow-agent config directory.",),
         ) from write_err
-    write_selection(task_dir, effective_selection)
     if delivery_targets:
         effective_store.replace_delivery_targets(task["task_id"], delivery_targets)
     effective_store.update_task(task["task_id"], input_path=str(input_path))

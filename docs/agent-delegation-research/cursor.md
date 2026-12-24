@@ -20,10 +20,10 @@ Snow 用同一个 Adapter 处理 `cursor`、`grok` 和 `grok-build`。提交与�
 ## Snow 执行契约
 
 - **发现与鉴权**：可通过 `SNOW_GROK_AGENT_PATH` 指定可执行文件，兼容 `SNOW_CURSOR_AGENT_PATH`，两项同时设置时优先用前者。默认依次探测 `grok`、`cursor-agent`、`agent`。Grok 以带产品名的 semver 横幅识别；日期版 Cursor Agent CLI 以 `--version` 或 `about.cliVersion` 的 `YYYY.MM.DD-<hash>` 指纹识别，最低为 `2026.11.13`。探测认可 `grok login` 的登录状态、`XAI_API_KEY`、旧版 `CURSOR_API_KEY`，以及 CLI 在目录输出中报告的 API key 用法。
-- **启动**：传入明确的 `--model`；Grok 的思考强度使用 `--reasoning-effort`。日期版沿用 `--print --output-format stream-json --force --trust --workspace` 及目录中的模型档位后缀。新会话可通过 `--add-dir` 注入不重叠的任务目录；若在创建会话前被 CLI 明确拒绝，Snow 去掉目录并重试一次，保留提示词中的方案绝对路径。
+- **启动**：有任务选择时传入 `--model`；Grok 的思考强度使用 `--reasoning-effort`。日期版沿用 `--print --output-format stream-json --force --trust --workspace` 及目录中的模型档位后缀。新会话可通过 `--add-dir` 注入不重叠的任务目录；若在创建会话前被 CLI 明确拒绝，Snow 去掉目录并重试一次，保留提示词中的方案绝对路径。
 - **目录信任**：初次启动、去掉附加目录后的重试和续接都保留 `--trust`。启动期间若出现目录信任询问或明确的未信任错误，Snow 以 `workspace_trust_required` 暂停，并给出执行设备上的确认和恢复步骤。匹配只使用启动诊断，任务记录只保存固定提示。正常会话中的用户消息、工具结果和模型回答不参与判断。
 - **观察、续接与取消**：从 `system/init` 和 `result` 读取会话 ID，不调用 `create-chat`。人工查看用 `grok --resume <id>` 或 `cursor-agent --resume <id>`。后台轮次通过进程组停止，先 SIGTERM 后 SIGKILL。进程退出表示一次轮次结束，任务交付由 Snow 的工作流核验。
 - **Skill**：Grok 自有用户级目录为 `~/.grok/skills/`，也扫描 `~/.agents/skills/`、`~/.claude/skills/` 与 `~/.cursor/skills/`。Snow 将同一份发现 Skill 安装到 Grok Build 和 Codex 共用的 `~/.agents/skills/snow/SKILL.md`。
 - **跨设备**：调用方通过已配对的执行设备提交任务，CLI、凭据、会话与工作区均在执行设备。三种名字适用相同的探测和运行规则。
 
-目录、策略与单任务选模见 [Grok Build 模型目录](../agent-provider-models/cursor.md)。
+目录与单任务选模见 [Grok Build 模型目录](../agent-provider-models/cursor.md)。

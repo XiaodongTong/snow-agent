@@ -55,14 +55,14 @@ def test_from_params_strips_and_rejects_dirty_values() -> None:
     assert err.value.code == "invalid_model_selection"
 
 
-def test_zcode_accepts_model_and_rejects_other_selection_fields() -> None:
+def test_zcode_accepts_model_and_effort() -> None:
     validate_for_agent("zcode", ModelSelection())
-    validate_for_agent("zcode", ModelSelection(model="GLM-5.4"))
+    validate_for_agent("zcode", ModelSelection(model="GLM-5.4", reasoning="high"))
     for selection in (
         ModelSelection(reasoning="high"),
         ModelSelection(fast=True),
         ModelSelection(provider="bigmodel"),
-        ModelSelection(model="GLM-5.4", reasoning="high"),
+        ModelSelection(model="GLM-5.4", fast=True),
     ):
         with pytest.raises(SnowError) as err:
             validate_for_agent("zcode", selection)
@@ -333,17 +333,14 @@ def test_cursor_parser_reads_fast_and_current_markers() -> None:
         "Available models:\n  * grok-4.7 (default)\n  - grok-4.6\n",
     ],
 )
-def test_grok_bullet_catalog_preserves_default_and_policy(listing: str) -> None:
+def test_grok_bullet_catalog_preserves_native_default(listing: str) -> None:
     parsed = parse_cursor_catalog(f"You are using XAI_API_KEY.\n\n{listing}")
-    assert parsed["native_default"] == parsed["default"] == {"provider": None, "model": "grok-4.7"}
+    assert parsed["default"] == {"provider": None, "model": "grok-4.7"}
     assert parsed["fast_supported"] is False
-    assert [(row["model"], row["policy"]) for row in parsed["providers"][0]["models"]] == [
-        ("grok-4.7", "allow"),
-        ("grok-4.6", "deny"),
-    ]
+    assert [row["model"] for row in parsed["providers"][0]["models"]] == ["grok-4.7", "grok-4.6"]
 
 
-def test_grok_launch_uses_native_effort_and_requires_live_model(
+def test_grok_launch_uses_native_effort_and_accepts_new_models(
     fake_grok_bin, tmp_path, monkeypatch
 ):
     from snow_agent.adapters.cursor import CursorAdapter
@@ -370,21 +367,17 @@ def test_grok_launch_uses_native_effort_and_requires_live_model(
         assert catalog_for(agent)["agent"] == agent
 
     spec.selection = ModelSelection(model="grok-4.7", reasoning="high", fast=True)
-    with pytest.raises(SnowError, match="currently offers no fast tier") as fast_error:
-        adapter._argv(spec)
-    assert fast_error.value.code == "agent_model_invalid"
-
-    spec.selection = ModelSelection(model="composer-2.5")
-    with pytest.raises(SnowError, match="not in the account catalog") as model_error:
-        adapter._argv(spec)
-    assert model_error.value.code == "agent_model_invalid"
-
+    argv = adapter._argv(spec)
+    assert argv[argv.index("--model") + 1] == "grok-4.7-fast"
+    spec.selection = ModelSelection(model="auto", reasoning="high", fast=True)
+    assert "auto-fast" in adapter._argv(spec)
+    spec.selection = ModelSelection(model="new-model")
     config = tmp_path / "grok-config.json"
     monkeypatch.setenv("SNOW_FAKE_CURSOR_CONFIG", str(config))
     config.write_text(json.dumps({"probe": {"catalog_models": False}}))
-    with pytest.raises(SnowError) as catalog_error:
-        adapter._argv(spec)
-    assert catalog_error.value.code == "agent_catalog_unavailable"
+    assert "new-model" in adapter._argv(spec)
+    spec.selection = None
+    assert "--model" not in adapter._argv(spec)
 
 
 def test_claude_static_catalog_reports_the_documented_surface() -> None:
@@ -458,13 +451,13 @@ def test_zcode_catalog_groups_start_plan_and_coding_plan_with_confirmed_default(
     assert [m["model"] for m in coding["models"]] == ["GLM-5.3", "GLM-5.3-Flash"]
 
     assert parsed["default"] == {
-        "plan": "start-plan",
-        "label": "Start Plan",
-        "provider": "account:bigmodel-start-plan",
-        "model": "GLM-5.3-Flash",
+        "plan": "individual-coding-plan",
+        "label": "Coding Plan (Individual)",
+        "provider": "account:bigmodel-individual-coding-plan",
+        "model": "GLM-5.3",
         "reasoning": "high",
         "status": "confirmed",
-        "availability": "available",
+        "availability": "connected",
     }
 
 
@@ -486,9 +479,8 @@ def test_zcode_catalog_supports_other_start_plan_models_and_zai_team_coding_plan
     assert coding["provider"] == "account:zai-team-coding-plan"
     assert coding["label"] == "Coding Plan (Team)"
     assert [m["model"] for m in coding["models"]] == ["GLM-5.3", "GLM-5.3-Flash"]
-    assert all(item["policy"] == "deny" for item in start["models"])
-    assert parsed["default"]["plan"] == "team-coding-plan"
-    assert parsed["default"]["model"] == "GLM-5.3-Flash"
+    assert parsed["default"]["plan"] == "start-plan"
+    assert parsed["default"]["model"] == "GLM-5.2"
     assert parsed["default"]["status"] == "confirmed"
 
 
@@ -508,7 +500,7 @@ def test_zcode_catalog_falls_back_default_to_connected_coding_plan(start_status:
     assert [m["model"] for m in coding["models"]] == ["GLM-5.3", "GLM-5.3-Flash"]
     assert parsed["default"]["plan"] == "individual-coding-plan"
     assert parsed["default"]["provider"] == "account:bigmodel-individual-coding-plan"
-    assert parsed["default"]["model"] == "GLM-5.3-Flash"
+    assert parsed["default"]["model"] == "GLM-5.3"
     assert parsed["default"]["status"] == "confirmed"
 
 
@@ -533,7 +525,7 @@ def test_zcode_catalog_entitlement_unknown_never_shows_desktop_last_as_confirmed
         if sp_status == "query_failed":
             assert parsed["default"]["status"] == "confirmed"
             assert parsed["default"]["plan"] == "individual-coding-plan"
-            assert parsed["default"]["model"] == "GLM-5.3-Flash"
+            assert parsed["default"]["model"] == "GLM-5.3"
         else:
             assert parsed["default"]["status"] == "unknown"
             assert parsed["default"]["model"] is None
@@ -578,7 +570,7 @@ def test_zcode_catalog_does_not_treat_template_or_candidates_as_authorized() -> 
     assert parsed["default"]["model"] is None
 
 
-def test_zcode_individual_policy_order_and_team_desktop_order() -> None:
+def test_zcode_individual_and_team_follow_desktop() -> None:
     builtin = {
         "start_plan_models": ["candidate-only-model"],
         "individual_coding_plan_models": ["GLM-5.3", "GLM-5.4", "GLM-5.3-Flash"],
@@ -597,13 +589,9 @@ def test_zcode_individual_policy_order_and_team_desktop_order() -> None:
         )
     )
     assert individual["default"]["plan"] == "individual-coding-plan"
-    assert individual["default"]["model"] == "GLM-5.4"
-    assert individual["default"]["reasoning"] == "high"
-    denied = next(
-        item for item in individual["providers"][1]["models"] if item["model"] == "GLM-5.3"
-    )
-    assert denied["policy"] == "deny" and denied["allowed"] is False
-    assert individual["providers"][1]["allowed_models"] == ["GLM-5.4", "GLM-5.3-Flash"]
+    assert individual["default"]["model"] == "GLM-5.3-Flash"
+    assert individual["default"]["reasoning"] == "max"
+    assert [item["model"] for item in individual["providers"][1]["models"]] == builtin["individual_coding_plan_models"]
     assert "template-only-model" not in json.dumps(individual)
 
     team = parse_zcode_catalog(
@@ -620,7 +608,7 @@ def test_zcode_individual_policy_order_and_team_desktop_order() -> None:
     )
     assert team["default"]["model"] == "GLM-5.3-Flash"
     assert team["default"]["reasoning"] == "max"
-    denied_desktop = parse_zcode_catalog(
+    other_desktop = parse_zcode_catalog(
         _zcode_snapshot(
             builtin=builtin,
             connection={"kind": "team-coding-plan", "connected": True, "status": "connected"},
@@ -632,8 +620,8 @@ def test_zcode_individual_policy_order_and_team_desktop_order() -> None:
             start_plan={"status": "no_entitlement", "models": [], "reason": "no_active_plan"},
         )
     )
-    assert denied_desktop["default"]["model"] == "GLM-5.4"
-    assert denied_desktop["default"]["reasoning"] == "high"
+    assert other_desktop["default"]["model"] == "GLM-5.3"
+    assert other_desktop["default"]["reasoning"] == "max"
 
 
 def test_zcode_quota_exhausted_grant_is_not_the_default() -> None:
@@ -659,7 +647,7 @@ def test_zcode_quota_exhausted_grant_is_not_the_default() -> None:
     assert start["models"][0]["usable"] is False
     assert "4000" in start["availability_detail"]
     assert parsed["default"]["plan"] == "individual-coding-plan"
-    assert parsed["default"]["model"] == "GLM-5.3-Flash"
+    assert parsed["default"]["model"] == "GLM-5.3"
     assert parsed["default"]["status"] == "confirmed"
 
 

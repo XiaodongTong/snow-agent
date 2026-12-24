@@ -211,7 +211,7 @@ def assert_round_argv(
             assert flags[7] == "--prompt" and flags[8] and len(flags) == 9
     elif agent in ("cursor", "grok"):
         # cursor-agent [--resume <id>] --print --output-format stream-json
-        # --force --trust --model <id> --workspace <cwd> --add-dir <task_dir> <prompt>
+        # --force --trust --workspace <cwd> --add-dir <task_dir> <prompt>
         expected = []
         if resumed:
             expected += ["--resume", session_id]
@@ -224,10 +224,6 @@ def assert_round_argv(
         ]
         if agent == "grok":
             expected.append("--always-approve")
-        expected.append("--model")
-        assert rest[: len(expected)] == expected
-        assert rest[len(expected)]  # policy-selected model id
-        expected.append(rest[len(expected)])
         expected.append("--workspace")
         assert rest[: len(expected)] == expected
         workspace = rest[len(expected)]

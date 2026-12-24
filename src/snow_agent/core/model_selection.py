@@ -1,12 +1,8 @@
 """Per-task provider / model / reasoning selection for delegation targets.
 
 A selection is what the caller may pin for one delegated task. Every field is
-optional. Grok Build resolves a model from the versioned delegation policy and the
-execution account. ZCode accepts ``--model`` and checks it against the current
-plan, live entitlement and the same policy when the round starts; other
-targets keep their own current model. The selection is validated at
-submission, persisted as ``model-selection.json`` in the task directory and
-applied by the adapter on every agent round.
+optional. The task directory's ``model-selection.json`` holds the active
+selection and any remaining defaults from the execution device.
 """
 
 from __future__ import annotations
@@ -112,21 +108,20 @@ def validate_structure(selection: ModelSelection) -> None:
             )
 
 
+def optional_config_fields(agent: str) -> list[str]:
+    """Options a harness can express, subject to the selected model's capabilities."""
+    fields = ["effort"]
+    if agent in _PROVIDER_AGENTS:
+        fields.append("provider")
+    if agent in _FAST_AGENTS:
+        fields.append("fast")
+    return fields
+
+
 def validate_for_agent(agent: str, selection: ModelSelection) -> None:
     """Structural per-target rules enforced at submission time."""
     if selection.is_empty():
         return
-    if agent == "zcode" and (selection.provider or selection.reasoning or selection.fast):
-        raise SnowError(
-            "model_option_unsupported",
-            "ZCode accepts a task-level --model only. --provider, --reasoning"
-            " and --fast are not accepted.",
-            next_steps=(
-                "Pass --model alone, or omit it to use the account plan rules.",
-                "See docs/agent-delegation-research/model-selection.md for the"
-                " ZCode selection contract.",
-            ),
-        )
     if agent == "snow" and selection.provider and not selection.model:
         raise SnowError(
             "invalid_model_selection", "Snow needs --model when --provider is supplied.",
@@ -149,33 +144,32 @@ def validate_for_agent(agent: str, selection: ModelSelection) -> None:
             " accepted for Codex and Grok Build when the target offers it.",
             next_steps=("Omit --fast (it defaults to false).",),
         )
-    if agent in GROK_BUILD_NAMES and not selection.model and (
+    if agent in (*GROK_BUILD_NAMES, "zcode") and not selection.model and (
         selection.reasoning or selection.fast
     ):
         raise SnowError(
             "model_option_unsupported",
-            "Grok Build requires --model with --reasoning or --fast.",
+            f"{agent} requires --model with --reasoning or --fast.",
             next_steps=(
                 "Pass --model with the base id from 'snow-agent delegate models"
-                " --agent grok'.",
+                f" --agent {agent}'.",
             ),
         )
-    if agent in GROK_BUILD_NAMES and selection.model:
-        from .delegation_model_policy import reject_cursor_submission
-
-        reject_cursor_submission(selection)
 
 
-def write_selection(task_dir: Path, selection: ModelSelection) -> None:
-    """Persist the request selection; an empty selection writes nothing."""
+def write_selection(
+    task_dir: Path, selection: ModelSelection, remaining: tuple[ModelSelection, ...] = (),
+) -> None:
+    """Replace the active candidate and its remaining choices in one write."""
     if selection.is_empty():
         return
+    from .config_yaml import atomic_write_yaml
+
     task_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    path = task_dir / SELECTION_FILENAME
-    fd = path.open("w", encoding="utf-8")
-    with fd:
-        json.dump(selection.to_json(), fd, ensure_ascii=False, indent=1, sort_keys=True)
-        fd.write("\n")
+    payload = selection.to_json()
+    if remaining:
+        payload["remaining"] = [item.to_json() for item in remaining]
+    atomic_write_yaml(task_dir / SELECTION_FILENAME, json.dumps(payload, ensure_ascii=False) + "\n")
 
 
 def list_model_label(task: dict[str, Any]) -> str | None:
@@ -206,16 +200,21 @@ def list_model_label(task: dict[str, Any]) -> str | None:
     return None
 
 
-def read_selection(task_dir: Path) -> ModelSelection:
-    """The persisted selection; an empty selection when absent/corrupt."""
+def read_candidates(task_dir: Path) -> tuple[ModelSelection, ...]:
+    """Read the current choice followed by untried task defaults."""
     try:
-        raw = (task_dir / SELECTION_FILENAME).read_text(encoding="utf-8")
-    except OSError:
-        return ModelSelection()
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError:
-        return ModelSelection()
+        payload = json.loads((task_dir / SELECTION_FILENAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ()
     if not isinstance(payload, dict):
-        return ModelSelection()
-    return ModelSelection.from_json(payload)
+        return ()
+    remaining = payload.get("remaining")
+    items = remaining if isinstance(remaining, list) else []
+    return tuple(
+        ModelSelection.from_json(item) for item in [payload, *items] if isinstance(item, dict)
+    )
+
+
+def read_selection(task_dir: Path) -> ModelSelection:
+    candidates = read_candidates(task_dir)
+    return candidates[0] if candidates else ModelSelection()

@@ -47,6 +47,7 @@ from ..core.agent_adapters import (
 )
 from ..core.errors import SnowError
 from ..core.model_catalog import parse_zcode_catalog
+from ..core.model_selection import ModelSelection, validate_for_agent
 from ._process import JsonlProcess, spawn_jsonl_agent
 
 AGENT_NAME = "zcode"
@@ -416,7 +417,8 @@ def _fallback_catalog_snapshot(
 
     selections = settings.get("providerFamilyConnectionSelections")
     conn = selections.get(family) if isinstance(selections, dict) else None
-    kind = conn.get("kind").strip() if isinstance(conn, dict) and isinstance(conn.get("kind"), str) else None
+    raw_kind = conn.get("kind") if isinstance(conn, dict) else None
+    kind = raw_kind.strip() if isinstance(raw_kind, str) else None
     if not kind:
         connection = {"kind": None, "connected": False, "status": "connection_missing"}
     elif kind == "individual-coding-plan":
@@ -434,9 +436,12 @@ def _fallback_catalog_snapshot(
     if isinstance(raw_default, dict):
         opts = raw_default.get("options") if isinstance(raw_default.get("options"), dict) else {}
         desktop_default = {
-            "provider_id": raw_default.get("providerId") if isinstance(raw_default.get("providerId"), str) else None,
-            "model_id": raw_default.get("modelId") if isinstance(raw_default.get("modelId"), str) else None,
-            "reasoning": opts.get("reasoningLevel") if isinstance(opts.get("reasoningLevel"), str) else None,
+            "provider_id": raw_default.get("providerId"),
+            "model_id": raw_default.get("modelId"),
+            "reasoning": opts.get("reasoningLevel"),
+        }
+        desktop_default = {
+            key: value if isinstance(value, str) else None for key, value in desktop_default.items()
         }
 
     return {
@@ -477,8 +482,6 @@ _SELECTION_ERROR_CODES = {
     "model_unknown": "model_unknown",
     "model_unavailable": "model_unavailable",
     "model_not_in_catalog": "model_not_in_catalog",
-    "model_policy_rejected": "model_policy_rejected",
-    "no_compliant_model": "no_compliant_model",
     "pinned_start_plan_unavailable": "agent_model_unavailable",
     "pinned_coding_plan_unavailable": "agent_model_unavailable",
     "account_family_changed": "agent_model_unavailable",
@@ -486,7 +489,7 @@ _SELECTION_ERROR_CODES = {
 
 
 def _prepare_model(
-    cjs: str, task_dir: Path, requested_model: str | None = None
+    cjs: str, task_dir: Path, requested_model: str | None = None, effort: str | None = None
 ) -> dict[str, Any]:
     resources = Path(cjs).resolve().parent.parent
     desktop = resources.parent / "MacOS" / "ZCode"
@@ -512,6 +515,8 @@ def _prepare_model(
         ]
         if requested_model:
             command.append(requested_model)
+            if effort:
+                command.append(effort)
         result = subprocess.run(
             command,
             env={**os.environ, "ELECTRON_RUN_AS_NODE": "1"},
@@ -802,25 +807,6 @@ class ZCodeAdapter:
         self._node = node
         self._cjs_path = cjs_path
 
-    @staticmethod
-    def _task_model(spec: AgentStartSpec) -> str | None:
-        """The optional ``--model`` for this task. Other selection fields are rejected."""
-        selection = spec.selection
-        if selection is None or selection.is_empty():
-            return None
-        if selection.provider or selection.reasoning or selection.fast or not selection.model:
-            raise SnowError(
-                "model_option_unsupported",
-                "ZCode accepts a task-level --model only. --provider,"
-                " --reasoning and --fast are not accepted.",
-                next_steps=(
-                    "Pass --model alone, using an id from 'snow-agent delegate"
-                    " models --agent zcode'.",
-                    "Omit --model to use the account plan rules.",
-                ),
-            )
-        return selection.model
-
     def _resolve(self) -> tuple[str, str]:
         node = self._node
         if node is None:
@@ -875,7 +861,9 @@ class ZCodeAdapter:
         return argv
 
     def _spawn(self, argv: list[str], spec: AgentStartSpec) -> ZCodeProcess:
-        prepared = _prepare_model(argv[1], spec.task_dir, self._task_model(spec))
+        selection = spec.selection or ModelSelection()
+        validate_for_agent("zcode", selection)
+        prepared = _prepare_model(argv[1], spec.task_dir, selection.model, selection.reasoning)
         env = {**_catalog_launch_env(argv[1], prepared, spec.env),
                "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE": prepared["personal"],
                **_app_version_env(prepared)}
@@ -886,7 +874,8 @@ class ZCodeAdapter:
             raise
         proc.runtime_directory = prepared["directory"]
         expires_at = prepared.get("credential_expires_at")
-        proc.credential_expires_at = expires_at if isinstance(expires_at, str) and expires_at else None
+        if isinstance(expires_at, str) and expires_at:
+            proc.credential_expires_at = expires_at
         return proc
 
     def _spawn_prepared(self, argv: list[str], spec: AgentStartSpec) -> ZCodeProcess:

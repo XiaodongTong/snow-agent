@@ -60,6 +60,22 @@ def _cmd_delegate_submit(parsed: ParsedInvocation) -> int:
     return 0
 
 
+def _cmd_delegate_config(parsed: ParsedInvocation) -> int:
+    config = services.delegate_config(str(parsed.options["--agent"]))
+    if parsed.options.get("--json"):
+        emit_json(success_envelope({"task_config": config}))
+        return 0
+    import yaml
+
+    print(config["path"] if config["exists"] else f"{config['path']} (file missing)")
+    print(yaml.safe_dump({config["key"]: config["entries"]}, sort_keys=False, allow_unicode=True).rstrip())
+    print("Required: model. Optional:", ", ".join(config["optional_fields"]))
+    print("Example (in priority order):")
+    print(config["example_yaml"])
+    print("Models:", config["models_command"])
+    return 0
+
+
 def _cmd_delegate_models(parsed: ParsedInvocation) -> int:
     catalog = services.delegate_models(
         str(parsed.options["--agent"]), host=str(parsed.options.get("--host", "local"))
@@ -93,5 +109,6 @@ def _cmd_delegate_targets(parsed: ParsedInvocation) -> int:
 HANDLERS: dict[tuple[str, ...], Callable[[ParsedInvocation], int]] = {
     ("delegate", "submit"): _cmd_delegate_submit,
     ("delegate", "targets"): _cmd_delegate_targets,
+    ("delegate", "config"): _cmd_delegate_config,
     ("delegate", "models"): _cmd_delegate_models,
 }
