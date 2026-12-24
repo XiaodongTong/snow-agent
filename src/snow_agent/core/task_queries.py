@@ -208,6 +208,12 @@ def _next_steps(
         if reason == "ipc_socket_path_too_long":
             steps.append(PATH_REMEDY)
             steps.append(f"Run 'snow-agent task resume {task['task_id']}' using that path.")
+        elif reason == "workspace_trust_required":
+            steps.append(
+                "On the execution device, open Grok Build (grok) or Cursor Agent"
+                f" (cursor-agent) in {task['project_key']} and confirm directory trust."
+                f" Then run 'snow-agent task resume {task['task_id']}'."
+            )
         elif reason == "credential_expired":
             steps.append(
                 "The agent credential expired repeatedly immediately after"

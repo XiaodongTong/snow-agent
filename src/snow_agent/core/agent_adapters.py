@@ -77,6 +77,7 @@ class AgentProcess:
     def __init__(self) -> None:
         self.events: Queue[AdapterEvent] = Queue()
         self.session_id: str | None = None
+        self.startup_error: SnowError | None = None
         self.credential_expires_at: str | None = None
 
     def is_credential_expired(self, exit_code: int | None) -> bool:

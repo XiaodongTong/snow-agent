@@ -597,6 +597,24 @@ class Worker(_PendingRounds):
                 return (rc if rc is not None else 1) if turn_failed else rc
             time.sleep(POLL_S)
 
+    def _finish_round(
+        self, proc: agent_adapters.AgentProcess, attempt: dict[str, Any],
+        *, pending: dict[str, Any] | None = None,
+    ) -> int | None:
+        """Settle the process group before reporting a native startup blocker."""
+        self.proc = proc
+        rc = self._observe_round(proc, persist_session=pending is None)
+        self._verify_writes_stopped(proc)
+        self.proc = None
+        if error := proc.startup_error:
+            self.store.finish_attempt(attempt["attempt_id"], "aborted")
+            if pending is not None:
+                self._close_pending_round(pending, error.code, {"exit_code": rc})
+            raise StageBlocked(error.code, {
+                "stage": attempt["stage"], "exit_code": rc, "message": error.message,
+            })
+        return rc
+
     def _verify_writes_stopped(self, proc: agent_adapters.AgentProcess) -> None:
         deadline = time.monotonic() + STOP_VERIFY_TIMEOUT_S
         while time.monotonic() < deadline:
@@ -644,10 +662,7 @@ class Worker(_PendingRounds):
                 kind_override=kind_override,
                 continue_latest=continue_latest,
             )
-            self.proc = proc
-            rc = self._observe_round(proc)
-            self._verify_writes_stopped(proc)
-            self.proc = None
+            rc = self._finish_round(proc, attempt)
             report = self._wait_report(
                 report_stage, attempt["attempt_id"], delegation.REPORT_GRACE_S
             )
@@ -729,10 +744,7 @@ class Worker(_PendingRounds):
                 kind_override=kind_override,
                 continue_latest=continue_latest,
             )
-            self.proc = proc
-            rc = self._observe_round(proc)
-            self._verify_writes_stopped(proc)
-            self.proc = None
+            rc = self._finish_round(proc, attempt)
             if rc == 0:
                 self.store.finish_attempt(attempt["attempt_id"], "done")
                 return "finalize"

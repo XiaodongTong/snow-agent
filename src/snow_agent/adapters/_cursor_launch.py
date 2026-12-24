@@ -1,12 +1,13 @@
-"""Retry a rejected Grok Build task folder within the same worker process group."""
+"""Observe Grok/Cursor startup without passing native diagnostics to task logs."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
+import selectors
 import subprocess
 import sys
-from threading import Thread
 
 _TAIL_BYTES = 8192
 _FOLDER_ERRORS = (
@@ -14,50 +15,114 @@ _FOLDER_ERRORS = (
     b"every folder of the session sits directly",
     b"not trusted; run grok there with",
 )
+_ANSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
+_TRUST_PROMPTS = (
+    b"do you trust the contents of this directory?",
+    b"do you trust the files in this folder?",
+    b"do you trust this workspace?",
+    b"[a] trust this workspace",
+    b"do you trust the authors of the files in this folder?",
+)
+_TRUST_ERRORS = (
+    b"workspace is not trusted",
+    b"workspace not trusted",
+    b"workspace trust required",
+    b"workspace trust is required",
+    b"directory is not trusted",
+    b"this folder is not trusted",
+    b"workspace is untrusted",
+    b"not trusted; run grok there with",
+    b"workspace_trust_required",
+)
 
 
-def _drain_stderr(stream, tail: bytearray) -> None:
-    for block in iter(lambda: stream.read1(_TAIL_BYTES), b""):
-        tail.extend(block)
-        del tail[:-_TAIL_BYTES]
+def _normalized(data: bytes) -> bytes:
+    return b" ".join(_ANSI.sub(b"", data).lower().split())
+
+
+def _is_event(line: bytes) -> bool:
+    """Forward session events only. Startup errors remain local diagnostics."""
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return False
+    kind = event.get("type") if isinstance(event, dict) else None
+    if not kind or kind == "error":
+        return False
+    if kind == "result" and event.get("is_error"):
+        text = _normalized(line)
+        if any(marker in text for marker in _TRUST_PROMPTS + _TRUST_ERRORS):
+            return False
+    if kind in ("system", "result"):
+        sys.stdout.buffer.write(line + b"\n")
+        sys.stdout.buffer.flush()
+    return True
+
+
+def _observe(proc: subprocess.Popen) -> tuple[bool, bytes]:
+    """Read both pipes even when an interactive prompt has no trailing newline."""
+    started = False
+    stderr = diagnostics = b""
+    pending = bytearray()
+    with selectors.DefaultSelector() as pipes:
+        pipes.register(proc.stdout, selectors.EVENT_READ)
+        pipes.register(proc.stderr, selectors.EVENT_READ)
+        while pipes.get_map():
+            for key, _ in pipes.select():
+                block = os.read(key.fd, _TAIL_BYTES)
+                if not block:
+                    pipes.unregister(key.fileobj)
+                if key.fileobj is proc.stderr:
+                    stderr = (stderr + block)[-_TAIL_BYTES:]
+                    text = stderr
+                else:
+                    pending.extend(block)
+                    if block and b"\n" not in block and pending.startswith(b"{"):
+                        continue
+                    lines = pending.split(b"\n")
+                    pending = lines.pop() if block else bytearray()
+                    for line in lines:
+                        if not line.strip():
+                            continue
+                        if _is_event(line):
+                            started = True
+                        elif not started:
+                            diagnostics = (diagnostics + line + b"\n")[-_TAIL_BYTES:]
+                    # Never match a partial JSON event containing a user prompt.
+                    text = diagnostics
+                    if not pending.lstrip().startswith(b"{"):
+                        text += pending[-_TAIL_BYTES:]
+                if not started:
+                    text = _normalized(text)
+                    if any(prompt in text for prompt in _TRUST_PROMPTS):
+                        # stdin is closed and --trust was already supplied.
+                        proc.kill()
+                        return False, text
+    return started, _normalized(stderr + b"\n" + diagnostics)
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
-    # The supervisor is the process-group leader recorded by the worker.
-    # Its child inherits that group, and exec preserves the leader on retry.
-    with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
-        stderr = bytearray()
-        reader = Thread(target=_drain_stderr, args=(proc.stderr, stderr))
-        reader.start()
-        started = False
-        stdout_tail = bytearray()
-        for line in proc.stdout:
-            try:
-                event = json.loads(line)
-            except ValueError:
-                stdout_tail.extend(line[-_TAIL_BYTES:])
-                del stdout_tail[:-_TAIL_BYTES]
+    # The supervisor remains the process-group leader across both launches.
+    while True:
+        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            started, text = _observe(proc)
+            exit_code = proc.wait()
+        if not started:
+            if (
+                exit_code > 0 and argv[-3] == "--add-dir"
+                and b"couldn't create session: invalid params:" in text
+                and any(marker in text for marker in _FOLDER_ERRORS)
+            ):
+                # Only drop the optional task folder, never the workspace or --trust.
+                del argv[-3:-1]
                 continue
-            kind = event.get("type") if isinstance(event, dict) else None
-            if isinstance(kind, str) and kind:
-                started = True
-                if kind in {"system", "result"}:
-                    sys.stdout.buffer.write(line)
-                    sys.stdout.buffer.flush()
-        exit_code = proc.wait()
-        reader.join()
-
-    if exit_code > 0 and not started and any(
-        b"Couldn't create session: Invalid params:" in output
-        and any(marker in output for marker in _FOLDER_ERRORS)
-        for output in (stderr, stdout_tail)
-    ):
-        # --add-dir and its value are immediately before the positional prompt.
-        os.execv(argv[0], [*argv[:-3], argv[-1]])
-    if stderr or stdout_tail:
-        print("Native CLI produced diagnostics.", file=sys.stderr)
-    return 128 - exit_code if exit_code < 0 else exit_code
+            if any(marker in text for marker in _TRUST_PROMPTS + _TRUST_ERRORS):
+                print('{"type":"snow.workspace_trust_required"}')
+                return 1
+        if text:
+            print("Native CLI produced diagnostics.", file=sys.stderr)
+        return 128 - exit_code if exit_code < 0 else exit_code
 
 
 if __name__ == "__main__":
