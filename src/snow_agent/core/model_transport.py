@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import re
 from collections.abc import Mapping
@@ -236,6 +237,17 @@ def _transport_category(err: BaseException) -> _ErrorCategory:
     return "unexpected"
 
 
+def _trace_fingerprint(err: BaseException) -> str | None:
+    """Correlate structured IDs without echoing untrusted response fields."""
+    body = getattr(err, "body", None)
+    for source in (body, _field(body, "error"), err):
+        for name in ("trace_id", "request_id"):
+            value = _field(source, name)
+            if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value):
+                return hashlib.sha256(value.encode("ascii")).hexdigest()[:16]
+    return None
+
+
 def _log_model_error(
     entry: ModelEntry,
     wire_api: _WireAPI,
@@ -243,6 +255,7 @@ def _log_model_error(
     category: _ErrorCategory,
     failure: SnowError,
     status: int | None,
+    trace_fingerprint: str | None = None,
 ) -> SnowError:
     log_event(
         "agent_model_error",
@@ -253,6 +266,7 @@ def _log_model_error(
         category=category,
         code=failure.code,
         status_code=status,
+        trace_fingerprint=trace_fingerprint,
     )
     return failure
 
@@ -269,7 +283,10 @@ def _map_provider_error(
     status = _status_code(err)
     failure, category = _provider_failure(entry, err, status, phase, wire_api)
     response_status = status or _status_code(_field(stream, "response"))
-    return _log_model_error(entry, wire_api, phase, category, failure, response_status)
+    return _log_model_error(
+        entry, wire_api, phase, category, failure, response_status,
+        _trace_fingerprint(err) if status == 529 else None,
+    )
 
 
 def context_overflow() -> SnowError:
@@ -374,7 +391,10 @@ def _provider_failure(
     details: dict[str, Any] = {
         "model_id": entry.id, "provider": provider, "status_code": status,
     }
-    if category in ("remote_protocol", "read_error", "connection"):
+    if status == 529:
+        details["transient"] = True
+        next_step = "Retry later or switch models if the endpoint keeps returning HTTP 529."
+    elif category in ("remote_protocol", "read_error", "connection"):
         details["transient"] = True
     return SnowError(
         "model_request_failed",

@@ -1975,7 +1975,7 @@ def test_anthropic_tool_results_message_in_call_order(tmp_path):
     ]
 
 
-def _anthropic_tool_call_frames(name: str) -> list[bytes]:
+def _anthropic_tool_call_frames(name: str, arguments: str = '{"pattern":"*.md"}') -> list[bytes]:
     return [
         _sse({"type": "message_start", "message": {"role": "assistant"}}),
         _sse(
@@ -1989,13 +1989,85 @@ def _anthropic_tool_call_frames(name: str) -> list[bytes]:
             {
                 "type": "content_block_delta",
                 "index": 0,
-                "delta": {"type": "input_json_delta", "partial_json": '{"pattern":"*.md"}'},
+                "delta": {"type": "input_json_delta", "partial_json": arguments},
             }
         ),
         _sse({"type": "content_block_stop", "index": 0}),
         _sse({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}),
         _sse({"type": "message_stop"}),
     ]
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_anthropic_529_retries_only_request_after_bash(tmp_path, monkeypatch, recovers):
+    monkeypatch.setattr(agent_transport_retry, "HTTP_529_DELAYS_S", (0, 0, 0))
+    fake = FakeAnthropicHttp().install(monkeypatch)
+    rejected = (529, b'{"error":{"type":"overloaded_error","message":"private"}}')
+    fake.responses = [
+        _anthropic_tool_call_frames("Bash", '{"command":"printf x >> count.txt && printf ran"}'),
+        rejected, rejected, rejected, _anthropic_text_frames() if recovers else rejected,
+    ]
+    tools = WorkspaceTools(tmp_path)
+    session = AgentSession(ANTHROPIC_ENTRY, tools)
+    try:
+        events = _collect(session)
+    finally:
+        tools.close()
+
+    assert len(fake.requests) == 5
+    assert sum(isinstance(e, TransportRetry) for e in events) == 3
+    assert sum(isinstance(e, ToolCallStarted) for e in events) == 1
+    assert not any(isinstance(e, ModelRecoveryWait) for e in events)
+    assert (tmp_path / "count.txt").read_text() == "x"
+    assert events[-1].files == (FileChange("count.txt", "created"),)
+    requests = [json.loads(req.content) for req in fake.requests[1:]]
+    assert requests == [requests[0]] * 4
+    result, = requests[0]["messages"][-1]["content"]
+    assert result["type"] == "tool_result" and result["tool_use_id"] == "toolu_1"
+    assert "ran" in result["content"]
+    if recovers:
+        assert isinstance(events[-1], TurnFinished) and events[-1].reply == "hi"
+        assert [m.request_metrics.request_no for m in session.conversation_history
+                if m.role == "assistant"] == [1, 2]
+        assert sum(isinstance(p, ToolResultPart) for m in session.conversation_history
+                   for p in m.parts) == 1
+    else:
+        assert isinstance(events[-1], TurnFailed) and events[-1].code == "model_request_failed"
+        assert "HTTP 529" in events[-1].message and "3 retries" in events[-1].message
+        assert events[-1].recovery is None and session.history_len == 0
+        assert "private" not in repr(events[-1])
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_anthropic_529_wait_wakes_for_cancel_or_steer(tmp_path, monkeypatch, cancel):
+    fake = FakeAnthropicHttp().install(monkeypatch)
+    fake.responses = [(529, b""), _anthropic_text_frames()]
+    tools = WorkspaceTools(tmp_path)
+    session = AgentSession(ANTHROPIC_ENTRY, tools)
+    waiting = asyncio.Event()
+    monkeypatch.setattr(agent_transport_retry, "HTTP_529_DELAYS_S", (60,))
+    monkeypatch.setattr(agent_transport_retry, "log_event", lambda *a, **kw: waiting.set())
+
+    async def drive():
+        runner = asyncio.create_task(_collect_async(session))
+        await asyncio.wait_for(waiting.wait(), timeout=3)
+        if cancel:
+            session.cancel()
+        else:
+            session.inbox.enqueue("change course", "steer")
+        return await asyncio.wait_for(runner, timeout=3)
+
+    try:
+        events = asyncio.run(drive())
+    finally:
+        tools.close()
+    if cancel:
+        assert isinstance(events[-1], TurnCancelled) and len(fake.requests) == 1
+        assert session.history_len == 0
+    else:
+        assert isinstance(events[-1], TurnFinished) and len(fake.requests) == 2
+        assert sum(isinstance(e, SteerInjected) for e in events) == 1
+        assert fake.requests[1].content.count(b"change course") == 1
 
 
 def test_anthropic_tool_names_arrive_declared(tmp_path, monkeypatch):
@@ -2351,6 +2423,11 @@ def test_anthropic_status_and_transport_errors(tmp_path, monkeypatch):
     assert any("key file" in step for step in auth.next_steps)
     assert _expect((403, b"forbidden"), "model_auth_failed")
     assert _expect((429, b'{"error":{"type":"rate_limit_error"}}'), "model_rate_limited")
+    for kind, code in (("rate_limit_error", "model_rate_limited"),
+                       ("insufficient_quota", "model_quota_exhausted"),
+                       ("authentication_error", "model_auth_failed")):
+        error = _expect((529, json.dumps({"error": {"type": kind}}).encode()), code)
+        assert not error.details.get("transient")
     not_found = _expect(
         (404, b'{"error":{"type":"not_found_error"}}'), "model_request_failed"
     )
