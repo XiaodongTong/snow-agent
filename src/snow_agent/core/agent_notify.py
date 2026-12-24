@@ -1,12 +1,15 @@
 """Desktop notifications for agent work that ended while nobody had to watch.
 
-macOS posts through ``osascript``; every other platform stays silent. Posting
-is best-effort: a notification that cannot be delivered never affects the run
-that asked for it.
+On macOS a terminal that posts notifications itself gets the escape sequence
+for one, so clicking it returns to the terminal that sent it. Every other
+terminal posts through ``osascript``, which the system attributes to Script
+Editor; other platforms stay silent. Posting is best-effort: a notification
+that cannot be delivered never affects the run that asked for it.
 """
 
 from __future__ import annotations
 
+import base64
 import os
 import subprocess
 import sys
@@ -16,7 +19,14 @@ from .errors import SnowError
 
 _TITLE = "snow-agent"
 _OSASCRIPT = "/usr/bin/osascript"
+_TTY = "/dev/tty"
 _SUPPORTED = sys.platform == "darwin"
+#: ``TERM_PROGRAM`` of terminals that turn a notification sequence into their
+#: own notification. iTerm2 takes a rich one, the others the OSC 9 message.
+_RICH_TERMINAL = "iTerm.app"
+_OSC9_TERMINALS = frozenset({"ghostty", "WezTerm", "kitty"})
+#: A multiplexer consumes sequences meant for the terminal behind it.
+_MULTIPLEXER_VARS = ("TMUX", "STY")
 _TIMEOUT_SECONDS = 5.0
 _BODY_LIMIT = 200
 _SUBTITLE_LIMIT = 60
@@ -38,6 +48,48 @@ def _quote(text: str) -> str:
     return text.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def _encode(text: str) -> str:
+    return base64.b64encode(text.encode()).decode("ascii")
+
+
+def _native_sequence(body: str, subtitle: str) -> str | None:
+    """Sequence the hosting terminal turns into a notification of its own.
+
+    ``None`` when the terminal is unknown, behind tmux or screen, or simply
+    has no notification sequence; those get ``osascript`` instead.
+    """
+    if any(os.environ.get(name) for name in _MULTIPLEXER_VARS):
+        return None
+    program = os.environ.get("TERM_PROGRAM", "")
+    if program == _RICH_TERMINAL:
+        parts = [f"title={_encode(_TITLE)}"]
+        if subtitle:
+            parts.append(f"subtitle={_encode(subtitle)}")
+        parts.append(f"message={_encode(body)}")
+        return "\x1b]1337;Notification=" + ";".join(parts) + "\x1b\\"
+    if program in _OSC9_TERMINALS:
+        prefix = f"{_TITLE} [{subtitle}]" if subtitle else _TITLE
+        return f"\x1b]9;{prefix}: {body}\x1b\\"
+    return None
+
+
+def _write_tty(sequence: str) -> bool:
+    """Write to the controlling terminal without touching the program's output."""
+    try:
+        fd = os.open(_TTY, os.O_WRONLY | getattr(os, "O_NOCTTY", 0))
+    except OSError:
+        return False
+    try:
+        data = sequence.encode()
+        while data:
+            data = data[os.write(fd, data) :]
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return True
+
+
 def _post(body: str, subtitle: str) -> bool:
     script = f'display notification "{_quote(body)}" with title "{_TITLE}"'
     if subtitle:
@@ -57,11 +109,12 @@ def _post(body: str, subtitle: str) -> bool:
 
 
 def post_notification(body: str, *, subtitle: str = "", background: bool = False) -> bool:
-    """Post one system notification and tell whether the OS accepted it.
+    """Post one system notification and tell whether it was handed over.
 
-    ``background`` hands delivery to a daemon thread for callers running on an
-    event loop. Unsupported platforms and ``SNOW_AGENT_NOTIFY=0`` return
-    ``False`` without starting anything.
+    A terminal with its own notification sequence gets it first. Otherwise
+    ``osascript`` posts; ``background`` hands that to a daemon thread for
+    callers running on an event loop. Unsupported platforms and
+    ``SNOW_AGENT_NOTIFY=0`` return ``False`` without starting anything.
     """
     off = os.environ.get(_DISABLE_ENV, "").strip().lower() in _OFF_VALUES
     if not _SUPPORTED or off:
@@ -69,6 +122,9 @@ def post_notification(body: str, *, subtitle: str = "", background: bool = False
     body, subtitle = _clean(body, _BODY_LIMIT), _clean(subtitle, _SUBTITLE_LIMIT)
     if not body:
         return False
+    sequence = _native_sequence(body, subtitle)
+    if sequence is not None and _write_tty(sequence):
+        return True
     if not background:
         return _post(body, subtitle)
     threading.Thread(target=_post, args=(body, subtitle), daemon=True).start()
