@@ -23,6 +23,7 @@ from ...agent_models import (
 from ...agent_prompt import DEFAULT_SYSTEM_PROMPT
 from ...agent_rules import chat_rules as load_chat_rules
 from ...agent_sessions import open_or_resume_session
+from ...agent_worktree import WorktreeContext
 from ...errors import SnowError
 from ..state import RuntimeSpec, SessionInfo
 
@@ -44,6 +45,7 @@ def build_root_tools(
     *,
     model_config_path: Path | None = None,
     interactive: bool = False,
+    worktree: WorktreeContext | None = None,
 ) -> AgentTools:
     """Construct the composite toolset for a root session after verifying workspace."""
     root = Path(workspace).resolve()
@@ -53,7 +55,9 @@ def build_root_tools(
             f"Workspace root {root} is not an existing directory.",
             next_steps=("Point the agent at an existing workspace directory.",),
         )
-    return AgentTools(root, model_config_path=model_config_path, interactive=interactive)
+    return AgentTools(
+        root, model_config_path=model_config_path, interactive=interactive, worktree=worktree
+    )
 
 
 def build_root_session(
@@ -188,6 +192,7 @@ def make_session_info(
     total_turns: int | None = None,
     model_fallback_from: str | None = None,
     notes: tuple[str, ...] = (),
+    worktree: WorktreeContext | None = None,
 ) -> SessionInfo:
     """Build immutable session metadata from the current runtime state."""
     persisted = bool(getattr(persistence, "persisted", False)) if persistence is not None else False
@@ -209,6 +214,7 @@ def make_session_info(
         model_fallback_from=model_fallback_from,
         notes=tuple(notes),
         orphaned_background=orphaned,
+        worktree=worktree,
     )
 
 
@@ -234,6 +240,7 @@ def open_runtime_session(spec: RuntimeSpec) -> AssembledSession:
     startup_notes = tuple(spec.startup_notes)
     model_fallback_from: str | None = None
     resumed = False
+    active_worktree: WorktreeContext | None = spec.worktree
 
     if persistence is None and spec.use_persistence and spec.entry is None:
         if config is None:
@@ -251,6 +258,7 @@ def open_runtime_session(spec: RuntimeSpec) -> AssembledSession:
             reasoning=spec.reasoning,
             mode=mode,
             store=spec.store,
+            worktree=spec.worktree,
         )
         persistence = opened.controller
         owns_persistence = True
@@ -263,6 +271,7 @@ def open_runtime_session(spec: RuntimeSpec) -> AssembledSession:
         startup_notes = opened.notes
         model_fallback_from = opened.model_fallback_from
         resumed = opened.resumed
+        active_worktree = opened.worktree
     else:
         if config is not None:
             if not entries:
@@ -291,6 +300,14 @@ def open_runtime_session(spec: RuntimeSpec) -> AssembledSession:
             cwd = Path(persistence.cwd).resolve()
         else:
             cwd = Path.cwd().resolve()
+        if active_worktree is None and persistence is not None:
+            persisted_wt = getattr(persistence, "worktree", None)
+            if isinstance(persisted_wt, WorktreeContext):
+                active_worktree = persisted_wt
+        if active_worktree is None and tools is not None:
+            tool_wt = getattr(tools, "worktree", None)
+            if isinstance(tool_wt, WorktreeContext):
+                active_worktree = tool_wt
         resumed = (
             bool(getattr(persistence, "persisted", False))
             if persistence is not None
@@ -307,18 +324,34 @@ def open_runtime_session(spec: RuntimeSpec) -> AssembledSession:
     try:
         if tools is None:
             if spec.tools_factory is not None:
-                tools = spec.tools_factory(cwd, config_path, spec.capabilities.interactive)
+                try:
+                    params = inspect.signature(spec.tools_factory).parameters
+                except (TypeError, ValueError):
+                    params = {}
+                if "worktree" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ):
+                    tools = spec.tools_factory(
+                        cwd, config_path, spec.capabilities.interactive, worktree=active_worktree
+                    )
+                else:
+                    tools = spec.tools_factory(cwd, config_path, spec.capabilities.interactive)
             else:
                 tools = build_root_tools(
                     cwd,
                     model_config_path=config_path,
                     interactive=spec.capabilities.interactive,
+                    worktree=active_worktree,
                 )
             owns_tools = True
         else:
             tool_root = getattr(tools, "root", None)
             if isinstance(tool_root, Path):
                 cwd = tool_root.resolve()
+            if active_worktree is None:
+                tool_wt = getattr(tools, "worktree", None)
+                if isinstance(tool_wt, WorktreeContext):
+                    active_worktree = tool_wt
 
         factory = resolve_session_factory(spec.session_factory)
         session_id = getattr(persistence, "session_id", None) if persistence is not None else None
@@ -356,6 +389,7 @@ def open_runtime_session(spec: RuntimeSpec) -> AssembledSession:
         total_turns=total_turns,
         model_fallback_from=model_fallback_from,
         notes=startup_notes,
+        worktree=active_worktree,
     )
     return AssembledSession(
         entry=entry,

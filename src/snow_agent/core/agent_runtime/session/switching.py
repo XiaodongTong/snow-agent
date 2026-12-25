@@ -268,11 +268,15 @@ class SessionSwitcher:
                 close_fn = getattr(old_tools, "close", None)
                 if callable(close_fn):
                     close_fn()
+        target_worktree = (
+            getattr(new_tools, "worktree", None) if new_tools is not None else self.binding.worktree
+        )
         if self.binding.persistence is not None:
             new_root = getattr(new_tools, "root", workspace) if new_tools is not None else None
             self.binding.persistence.switch_to_new(
                 session_id=next_session_id,
                 workspace=Path(new_root) if new_root is not None else None,
+                worktree=target_worktree,
             )
         if new_tools is not None:
             self.binding.adopt(new_session, tools=new_tools, owns_tools=created_tools)
@@ -292,6 +296,7 @@ class SessionSwitcher:
             entry=self.binding.entry,
             thinking=self.binding.thinking,
             resumed=False,
+            worktree=target_worktree,
         )
         if not self.activity.closed:
             self.activity.phase = "idle"
@@ -352,6 +357,10 @@ class SessionSwitcher:
         self.binding.unsubscribe_background()
         self.goal.clear()
         self.terminate_all_background(reset=True)
+        opened_wt = getattr(opened, "worktree", None)
+        rebind_tools = getattr(self.binding.tools, "rebind_workspace", None)
+        if opened_wt != self.binding.worktree and callable(rebind_tools):
+            rebind_tools(Path(opened.cwd), worktree=opened_wt)
         pending = self.binding.pending_request
         target_mode = (
             PLAN
@@ -394,6 +403,7 @@ class SessionSwitcher:
             total_turns=opened.total_turns,
             model_fallback_from=opened.model_fallback_from,
             notes=opened.notes,
+            worktree=opened_wt,
         )
         if not self.activity.closed:
             self.activity.phase = "idle"

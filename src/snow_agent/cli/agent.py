@@ -128,6 +128,8 @@ def _cmd_agent_chat(parsed: ParsedInvocation) -> int:
         cwd=parsed.options.get("--cwd"),
         session_id=parsed.options.get("--session"),
         continue_latest=bool(parsed.options.get("--continue")),
+        worktree=parsed.options.get("--worktree"),
+        worktree_base=parsed.options.get("--worktree-base"),
     )
 
 
@@ -160,11 +162,17 @@ def _run_prompt(parsed: ParsedInvocation) -> str | None:
 
 
 def _cmd_agent_run(parsed: ParsedInvocation) -> int:
+    from ..core.services.agent_worktrees import validate_worktree_options
     from .agent_goal import run_goal_command, validate_run_mode
 
     validate_run_mode(parsed)
     if parsed.options.get("--goal") and parsed.options.get("--steer-socket"):
         raise SnowError("invalid_arguments", "--steer-socket cannot be used with --goal.")
+    validate_worktree_options(
+        worktree=parsed.options.get("--worktree"),
+        worktree_base=parsed.options.get("--worktree-base"),
+        session_id=parsed.options.get("--session"),
+    )
     task = _run_prompt(parsed)
     if task is None:
         if parsed.options.get("--goal") or not (
@@ -192,6 +200,8 @@ def _cmd_agent_run(parsed: ParsedInvocation) -> int:
             cwd=workspace,
             session_id=parsed.options.get("--session"),
             continue_latest=bool(parsed.options.get("--continue")),
+            worktree=parsed.options.get("--worktree"),
+            worktree_base=parsed.options.get("--worktree-base"),
             report_recovery=report_recovery,
             steer_socket=parsed.options.get("--steer-socket"),
         )
@@ -215,6 +225,10 @@ def _cmd_agent_run(parsed: ParsedInvocation) -> int:
     if usage_line:
         print(usage_line)
     print(f"session: {result['session_id']}")
+    if result.get("worktree"):
+        from .agent_worktrees import render_worktree_footer
+
+        render_worktree_footer(result["worktree"])
     return 0
 
 HANDLERS: dict[tuple[str, ...], Callable[[ParsedInvocation], int]] = {

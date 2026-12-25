@@ -381,6 +381,7 @@ INDEPENDENT_MODULES = [
             "agent_session_codec",
             "agent_session_schema",
             "agent_session_store",
+            "agent_session_worktree",
             "agent_sessions",
             "agent_worktree",
             "agent_worktree_include",

@@ -13,6 +13,11 @@ from ..probes import check_command
 from ..skills import install_snow_skill
 from ..task_queries import local_task_detail
 from .agent_run import agent_run_goal, agent_run_task
+from .agent_worktrees import (
+    agent_worktree_list,
+    agent_worktree_prune,
+    agent_worktree_remove,
+)
 from .browser import (
     browser_clean,
     browser_connect,
@@ -84,6 +89,9 @@ __all__ = [
     "agent_sessions_list",
     "agent_sessions_show",
     "agent_setup_provider",
+    "agent_worktree_list",
+    "agent_worktree_prune",
+    "agent_worktree_remove",
     "await_pairing",
     "browser_clean",
     "browser_connect",

@@ -36,6 +36,8 @@ def agent_run_task(
     continue_latest: bool = False,
     reasoning: str | None = None,
     steer_socket: str | None = None,
+    worktree: str | None = None,
+    worktree_base: str | None = None,
     report_recovery: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run one foreground agent task and its background continuations.
@@ -46,22 +48,40 @@ def agent_run_task(
     from .. import agent_steer
     from ..agent_events import CompactionProgress, ModelRecoveryWait
     from ..agent_usage import attach_requested_usage, empty_usage_dict, usage_to_dict
+    from .agent_worktrees import (
+        resolve_startup_worktree,
+        summarize_active_worktree,
+        validate_worktree_options,
+    )
 
+    validate_worktree_options(
+        worktree=worktree,
+        worktree_base=worktree_base,
+        session_id=session_id,
+    )
     if task is not None and (not isinstance(task, str) or not task.strip()):
         raise SnowError(
             "invalid_task_input",
             "The task text is empty.",
             next_steps=("Pass a non-empty prompt to 'snow-agent agent run' or pipe it on stdin.",),
         )
+    effective_cwd, ensured = resolve_startup_worktree(
+        cwd=cwd,
+        worktree=worktree,
+        worktree_base=worktree_base,
+        session_id=session_id,
+        continue_latest=continue_latest,
+    )
     runtime = AgentRuntime.open(
         RuntimeSpec(
             capabilities=ONESHOT_CAPABILITIES,
             config_path=config_path,
             model_id=model_id,
-            cwd=cwd,
+            cwd=effective_cwd,
             session_id=session_id,
             continue_latest=continue_latest,
             reasoning=reasoning,
+            worktree=ensured.context if ensured is not None else None,
         )
     )
 
@@ -77,7 +97,10 @@ def agent_run_task(
 
         runtime.subscribe(_observe)
 
+    worktree_summary: dict[str, Any] | None = None
+
     async def _drive() -> Any:
+        nonlocal worktree_summary
         loop = asyncio.get_running_loop()
         runtime.attach_loop(loop)
         interrupted = False
@@ -101,12 +124,19 @@ def agent_run_task(
         finally:
             if watched:
                 loop.remove_signal_handler(signal.SIGINT)
-            await runtime.close()
+            try:
+                worktree_summary = summarize_active_worktree(
+                    runtime.worktree, ensured=ensured
+                )
+            finally:
+                await runtime.close()
 
     try:
         outcome = asyncio.run(_drive())
     except KeyboardInterrupt:
         snap = runtime.snapshot()
+        if worktree_summary is None:
+            worktree_summary = summarize_active_worktree(runtime.worktree, ensured=ensured)
         cancelled = SnowError(
             "turn_cancelled",
             "The agent turn was cancelled before the model answered.",
@@ -114,6 +144,8 @@ def agent_run_task(
             details={"files": []},
         )
         attach_requested_usage(cancelled.details, snap.usage)
+        if worktree_summary is not None:
+            cancelled.details["worktree"] = worktree_summary
         runtime.close_sync()
         raise cancelled from None
     except BaseException:
@@ -123,6 +155,8 @@ def agent_run_task(
     if not outcome.ok:
         assert outcome.error is not None
         attach_requested_usage(outcome.error.details, outcome.usage)
+        if worktree_summary is not None:
+            outcome.error.details["worktree"] = worktree_summary
         raise outcome.error
 
     entry = outcome.entry
@@ -137,6 +171,8 @@ def agent_run_task(
     }
     if outcome.model_fallback_from:
         result["model_fallback_from"] = outcome.model_fallback_from
+    if worktree_summary is not None:
+        result["worktree"] = worktree_summary
     return result
 
 
@@ -151,6 +187,8 @@ def agent_run_goal(
     session_id: str | None = None,
     continue_latest: bool = False,
     reasoning: str | None = None,
+    worktree: str | None = None,
+    worktree_base: str | None = None,
     report_recovery: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run one foreground goal loop (worker rounds until checks and the
@@ -168,5 +206,7 @@ def agent_run_goal(
         session_id=session_id,
         continue_latest=continue_latest,
         reasoning=reasoning,
+        worktree=worktree,
+        worktree_base=worktree_base,
         report_recovery=report_recovery,
     )

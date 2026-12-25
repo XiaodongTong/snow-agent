@@ -20,6 +20,7 @@ from .events import (
     TurnEventObserved,
     TurnPersistenceFailed,
     TurnStarted,
+    WorktreeChanged,
 )
 from .runtime import AgentRuntime, RuntimeObserver
 from .state import (
@@ -67,4 +68,5 @@ __all__ = [
     "TurnPersistenceFailed",
     "TurnSource",
     "TurnStarted",
+    "WorktreeChanged",
 ]

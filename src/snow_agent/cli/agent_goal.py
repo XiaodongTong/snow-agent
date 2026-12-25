@@ -120,6 +120,8 @@ def run_goal_command(parsed: ParsedInvocation, objective: str) -> int:
             cwd=workspace,
             session_id=parsed.options.get("--session"),
             continue_latest=bool(parsed.options.get("--continue")),
+            worktree=parsed.options.get("--worktree"),
+            worktree_base=parsed.options.get("--worktree-base"),
             report_recovery=lambda message: print(message, file=sys.stderr, flush=True),
         )
     except SnowError as err:
@@ -165,3 +167,7 @@ def _render_goal_result(result: dict[str, Any]) -> None:
     if usage_line:
         print(usage_line)
     print(f"session: {result['session_id']}")
+    if result.get("worktree"):
+        from .agent_worktrees import render_worktree_footer
+
+        render_worktree_footer(result["worktree"])

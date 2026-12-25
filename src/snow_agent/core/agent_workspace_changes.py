@@ -316,6 +316,12 @@ class WorkspaceObserver:
         while self._observing and loop.time() < deadline:
             await asyncio.sleep(0.01)
 
+    def close(self) -> None:
+        """Unsubscribe from background command events; safe to call more than once."""
+        unsub, self._unsubscribe = self._unsubscribe, None
+        if callable(unsub):
+            unsub()
+
 
 class TurnChanges:
     """Attribute workspace changes to the tool executions of one turn.
@@ -338,9 +344,26 @@ class TurnChanges:
         self._latest: Snapshot | None = None
         self._lock = threading.Lock()
         self._entries: dict[str, str] = {}  # First observed kind per path
+        self._prior: list[FileChange] = []  # Preserved across mid-turn workspace rebind
         self._seen: dict[str, _Stamp] = {}
         self._writes: set[str] = set()
         self._open: Snapshot | None = None
+
+    def rebind(self, observer: WorkspaceObserver) -> None:
+        """Switch future observations of an active turn onto ``observer``."""
+        self.abandon()
+        with self._lock:
+            for path, kind in self._entries.items():
+                if all(item.path != path for item in self._prior):
+                    self._prior.append(FileChange(path, kind))
+            self.root = observer.root
+            self._observer = observer
+            self._sink = observer.sink
+            self.baseline = None
+            self._latest = None
+            self._entries.clear()
+            self._seen.clear()
+            self._writes.clear()
 
     async def _capture(self) -> Snapshot:
         snapshot = await asyncio.to_thread(_capture, self.root, self._latest)
@@ -387,7 +410,7 @@ class TurnChanges:
     async def refresh(self, *, final: bool) -> tuple[FileChange, ...]:
         """Return the net changes so far; ``final`` settles an interrupted call."""
         if self.root is None:
-            return ()
+            return tuple(self._prior)
         if final:
             await self._close()
             await self._observer.wait_idle()
@@ -401,7 +424,7 @@ class TurnChanges:
                 # Background exits already notified the parent at observation time.
                 self._entries.setdefault(path, kind)
         if not self._entries:
-            return ()
+            return tuple(self._prior)
         return await asyncio.to_thread(self._reconcile, final)
 
     def abandon(self) -> None:
@@ -462,7 +485,15 @@ class TurnChanges:
             self._entries = {
                 path: kind for path, kind in self._entries.items() if path in kept
             }
-            return tuple(FileChange(path, kind) for path, kind in self._entries.items())
+            seen_paths = {item.path for item in self._prior}
+            return (
+                *self._prior,
+                *(
+                    FileChange(path, kind)
+                    for path, kind in self._entries.items()
+                    if path not in seen_paths
+                ),
+            )
 
     def _changed_stamp(self, path: str) -> _Stamp | None:
         baseline = self.baseline

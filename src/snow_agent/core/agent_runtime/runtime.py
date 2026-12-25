@@ -29,6 +29,7 @@ from ..agent_plan import (
 )
 from ..agent_recovery import PendingRequest
 from ..agent_usage import ContextUsageSnapshot
+from ..agent_worktree import EnsuredWorktree, WorktreeContext
 from ..errors import SnowError
 from ..logutil import log_event
 from ..model_messages import NeutralMessage, TextPart, neutral_user_message
@@ -61,6 +62,7 @@ from .loop.single_turn import TurnInput
 from .session.assembly import AssembledSession, open_runtime_session
 from .session.side import side_spec, side_thinking
 from .session.switching import SessionSwitcher
+from .session.worktree import WorktreeController
 from .state import (
     ModelSwitchResult,
     RuntimeCapabilities,
@@ -168,6 +170,18 @@ class AgentRuntime:
             set_tools_mode=self._set_tools_mode,
             terminate_all_background=self._terminate_all_background,
         )
+        self._worktree = WorktreeController(
+            binding=binding,
+            activity=self._state.activity,
+            goal=self._state.goal,
+            inputs=self._state.inputs,
+            events=self._events,
+            capabilities=self.capabilities,
+            emit_state=self._emit_state,
+            check_allowed=self.check_switch_allowed,
+            close_idle_buddies=self._close_all_buddies_sync,
+            refresh_usage_snapshot=self._turn_loop.refresh_usage_snapshot,
+        )
         binding.bind_session_inbox()
         binding.subscribe_background(self._state.activity.generation)
         binding.bind_interaction(
@@ -191,6 +205,10 @@ class AgentRuntime:
     @property
     def cwd(self) -> Path:
         return self._state.binding.cwd
+
+    @property
+    def worktree(self) -> WorktreeContext | None:
+        return self._state.binding.worktree
 
     @property
     def entry(self) -> ModelEntry:
@@ -311,6 +329,7 @@ class AgentRuntime:
             persisted=persisted,
             turn_count=turn_count,
             orphaned_background=tuple(getattr(binding.session, "orphaned_background", ()) or ()),
+            worktree=binding.worktree,
         )
 
     # ---- observation & event loop binding ------------------------------------------
@@ -1045,6 +1064,14 @@ class AgentRuntime:
         return self._switcher.request_to_resumed(
             target_session_id, config=config, on_done=on_done
         )
+
+    def enter_worktree(
+        self, name: str | None = None, *, base_ref: str | None = None
+    ) -> EnsuredWorktree:
+        return self._worktree.enter_worktree(name, base_ref=base_ref)
+
+    def exit_worktree(self, *, remove: bool = False) -> dict[str, Any]:
+        return self._worktree.exit_worktree(remove=remove)
 
     def save_turn_transcript(
         self,

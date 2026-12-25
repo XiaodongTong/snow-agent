@@ -51,6 +51,12 @@ from .agent_session_store import (
     TurnRecord,
 )
 from .agent_summary import Checkpoint
+from .agent_worktree import (
+    WorktreeContext,
+    bind_worktree_owner,
+    detect_git_repo,
+    find_worktree_by_path,
+)
 from .config_yaml import atomic_write_yaml, locked_yaml
 from .errors import SnowError
 from .logutil import log_event
@@ -81,7 +87,7 @@ def _limit_value(raw: Any, *, low: int, high: int, flag: str) -> int | None:
 
 def session_to_public_dict(record: SessionRecord) -> dict[str, Any]:
     """The JSON view of one session listing row."""
-    return {
+    doc: dict[str, Any] = {
         "session_id": record.session_id,
         "cwd": record.cwd,
         "model_id": record.model_id,
@@ -94,6 +100,9 @@ def session_to_public_dict(record: SessionRecord) -> dict[str, Any]:
         "updated_at": record.updated_at,
         "active": record.active,
     }
+    if record.worktree is not None:
+        doc["worktree"] = dict(record.worktree)
+    return doc
 
 
 def turn_to_public_dict(turn: TurnRecord) -> dict[str, Any]:
@@ -187,6 +196,7 @@ class OpenedSession:
     total_turns: int
     model_fallback_from: str | None = None
     notes: tuple[str, ...] = field(default=())
+    worktree: WorktreeContext | None = None
 
 
 def _validated_thinking(entry: Any, thinking: ThinkingChoice | None) -> ThinkingChoice | None:
@@ -298,6 +308,80 @@ def _cwd_mismatch(session_id: str, bound: str, requested: str) -> SnowError:
     )
 
 
+def _worktree_missing(session_id: str, ctx: WorktreeContext, cwd: str) -> SnowError:
+    return SnowError(
+        "worktree_missing",
+        f"The session's managed worktree {ctx.name!r} at {ctx.worktree_path}"
+        f" (branch {ctx.branch!r}, origin {ctx.origin_repo_root}) is missing or"
+        " no longer a valid git worktree.",
+        next_steps=(
+            f"Recreate it with 'snow agent chat --worktree {ctx.name}' from"
+            f" {ctx.origin_repo_root}, or start a new session.",
+        ),
+        details={
+            "session_id": session_id,
+            "name": ctx.name,
+            "worktree_path": str(ctx.worktree_path),
+            "branch": ctx.branch,
+            "origin_repo_root": str(ctx.origin_repo_root),
+            "cwd": cwd,
+        },
+    )
+
+
+def _restore_worktree_context(meta: SessionRecord, workspace: Path) -> WorktreeContext | None:
+    if meta.worktree is None:
+        return None
+    try:
+        ctx = WorktreeContext.from_dict(meta.worktree)
+    except ValueError as err:
+        raise SnowError(
+            "session_corrupt",
+            f"Stored worktree metadata for session {meta.session_id} is invalid: {err}",
+            details={"session_id": meta.session_id},
+        ) from err
+    if (
+        ctx.worktree_path.is_symlink()
+        or workspace.is_symlink()
+        or not workspace.is_dir()
+        or not ctx.worktree_path.is_dir()
+    ):
+        raise _worktree_missing(meta.session_id, ctx, meta.cwd)
+    resolved_wt = ctx.worktree_path.resolve()
+    resolved_origin = ctx.origin_repo_root.resolve()
+    if resolved_wt == resolved_origin:
+        raise _worktree_missing(meta.session_id, ctx, meta.cwd)
+    try:
+        repo = detect_git_repo(workspace)
+    except SnowError as err:
+        if err.code == "worktree_not_git":
+            raise _worktree_missing(meta.session_id, ctx, meta.cwd) from err
+        raise
+    if repo.common_dir != ctx.common_dir.resolve() or repo.repo_root != resolved_wt:
+        raise _worktree_missing(meta.session_id, ctx, meta.cwd)
+    return ctx
+
+
+def _bind_owner_best_effort(
+    base_dir: Path,
+    wt: WorktreeContext | None,
+    owner_id: str | None,
+    *,
+    expected_owner: str | None = None,
+) -> None:
+    if wt is None or not wt.managed:
+        return
+    try:
+        meta = find_worktree_by_path(wt.worktree_path, config_dir=base_dir)
+        if meta is None:
+            return
+        if owner_id is None and expected_owner is not None and meta.owner_id != expected_owner:
+            return
+        bind_worktree_owner(meta, owner_id, config_dir=base_dir)
+    except (SnowError, OSError):
+        pass
+
+
 def open_or_resume_session(
     *,
     config: ModelsConfig,
@@ -308,13 +392,15 @@ def open_or_resume_session(
     mode: str,
     reasoning: str | None = None,
     store: SessionStore | None = None,
+    worktree: WorktreeContext | None = None,
 ) -> OpenedSession:
     """Resolve --session / --continue into one locked, loaded session context.
 
     New sessions stay entirely in memory (no store row, no lock file) until
-    their first finished turn commits; resumed sessions take the exclusive
-    lock before any history is read and release it again on every failure
-    path.
+    their first finished turn commits (or immediately take a session lock when
+    opened inside a managed worktree so removal checks detect occupancy);
+    resumed sessions take the exclusive lock before any history is read and
+    release it again on every failure path.
     """
     if session_id and continue_latest:
         raise SnowError(
@@ -327,6 +413,7 @@ def open_or_resume_session(
         )
     effective_store = store if store is not None else SessionStore()
     fallback: str | None = None
+    resolved_worktree: WorktreeContext | None = worktree
     if session_id:
         validate_session_id(session_id)
         meta = effective_store.get_session_meta(session_id)
@@ -339,18 +426,22 @@ def open_or_resume_session(
             workspace = Path(requested)
         else:
             workspace = Path(meta.cwd)
-            if not workspace.is_dir():
-                raise SnowError(
-                    "invalid_workspace",
-                    f"The session's workspace {meta.cwd} no longer exists on"
-                    " disk.",
-                    next_steps=(
-                        "Recreate the directory, or run"
-                        " 'snow-agent agent sessions list' to pick another"
-                        " session.",
-                    ),
-                    details={"session_id": session_id, "cwd": meta.cwd},
-                )
+        if meta.worktree is not None:
+            resolved_worktree = _restore_worktree_context(meta, workspace)
+        elif not workspace.is_dir():
+            raise SnowError(
+                "invalid_workspace",
+                f"The session's workspace {meta.cwd} no longer exists on"
+                " disk.",
+                next_steps=(
+                    "Recreate the directory, or run"
+                    " 'snow-agent agent sessions list' to pick another"
+                    " session.",
+                ),
+                details={"session_id": session_id, "cwd": meta.cwd},
+            )
+        else:
+            resolved_worktree = None
         entry, thinking, fallback = _resolve_entry(config, model_id, meta)
     elif continue_latest:
         workspace = (
@@ -369,6 +460,8 @@ def open_or_resume_session(
                 details={"cwd": str(workspace)},
             )
         session_id = meta.session_id
+        if meta.worktree is not None:
+            resolved_worktree = _restore_worktree_context(meta, workspace)
         entry, thinking, fallback = _resolve_entry(config, model_id, meta)
     else:
         entry = select_model(config, model_id)
@@ -407,6 +500,9 @@ def open_or_resume_session(
         except BaseException:
             lock.release()
             raise
+    elif resolved_worktree is not None and resolved_worktree.managed:
+        lock = SessionLock(session_id, base_dir=effective_store.base_dir).acquire(mode=mode)
+        _bind_owner_best_effort(effective_store.base_dir, resolved_worktree, session_id)
     controller = SessionPersistenceController(
         store=effective_store,
         session_id=session_id,
@@ -418,6 +514,7 @@ def open_or_resume_session(
         mode=mode,
         loaded=loaded,
         model_fallback_from=fallback,
+        worktree=resolved_worktree,
     )
     notes: tuple[str, ...] = ()
     if fallback:
@@ -439,6 +536,7 @@ def open_or_resume_session(
         total_turns=loaded.turn_count if loaded is not None else 0,
         model_fallback_from=fallback,
         notes=notes,
+        worktree=resolved_worktree,
     )
 
 
@@ -464,10 +562,12 @@ class SessionPersistenceController:
         mode: str,
         loaded: LoadedSession | None = None,
         model_fallback_from: str | None = None,
+        worktree: WorktreeContext | None = None,
     ) -> None:
         self.store = store
         self.session_id = session_id
         self.cwd = cwd
+        self.worktree: WorktreeContext | None = worktree
         self.entry = entry
         self.thinking = thinking
         self.lock = lock
@@ -482,6 +582,9 @@ class SessionPersistenceController:
         self.pending = loaded.pending if loaded is not None else None
         self._pending_from_disk = self.pending is not None
         self.preserve_pending_on_cancel = False
+
+    def _worktree_dict(self) -> dict[str, Any] | None:
+        return self.worktree.to_dict() if self.worktree is not None else None
 
     @property
     def message_count(self) -> int:
@@ -505,7 +608,8 @@ class SessionPersistenceController:
                     mode=self.mode
                 )
             self.store.save_pending_request(
-                self.session_id, self.cwd, self.entry.id, self.thinking, pending
+                self.session_id, self.cwd, self.entry.id, self.thinking, pending,
+                worktree=self._worktree_dict(),
             )
         except (OSError, sqlite3.Error) as err:
             raise SnowError(
@@ -655,6 +759,7 @@ class SessionPersistenceController:
             files=files_payload,
             delta_messages=delta,
             transcript=transcript,
+            worktree=self._worktree_dict(),
             **extra,
         )
         self._buddy_positions.clear()
@@ -665,6 +770,8 @@ class SessionPersistenceController:
         if history is not None:
             self._persisted_count = len(history)
         self.turn_count = result["turn_count"]
+        if self.worktree is not None and self.worktree.managed:
+            _bind_owner_best_effort(self.store.base_dir, self.worktree, self.session_id)
         return result
 
     def sync_model(self, entry: Any, thinking: ThinkingChoice | None) -> None:
@@ -674,17 +781,53 @@ class SessionPersistenceController:
         if self.persisted:
             self.store.update_session_model(self.session_id, entry.id, thinking)
 
+    def update_workspace(self, cwd: Path | str, worktree: WorktreeContext | None) -> None:
+        """Persist an in-place workspace / worktree switch and track worktree ownership."""
+        old_worktree = self.worktree
+        resolved_cwd = str(Path(cwd).resolve())
+        wt_dict = worktree.to_dict() if worktree is not None else None
+        if self.persisted:
+            self.store.update_session_workspace(self.session_id, resolved_cwd, wt_dict)
+        if worktree is not None and worktree.managed and self.lock is None and not self._closed:
+            self.lock = SessionLock(
+                self.session_id, base_dir=self.store.base_dir
+            ).acquire(mode=self.mode)
+        self.cwd = resolved_cwd
+        self.worktree = worktree
+        if old_worktree is not None and (
+            worktree is None or worktree.worktree_path != old_worktree.worktree_path
+        ):
+            _bind_owner_best_effort(
+                self.store.base_dir, old_worktree, None, expected_owner=self.session_id
+            )
+        if worktree is not None and worktree.managed:
+            _bind_owner_best_effort(self.store.base_dir, worktree, self.session_id)
+
     # ---- session switches ------------------------------------------------------------
 
     def switch_to_new(
-        self, *, session_id: str | None = None, workspace: Path | None = None
+        self,
+        *,
+        session_id: str | None = None,
+        workspace: Path | None = None,
+        worktree: WorktreeContext | None = None,
     ) -> None:
         """Bind a fresh unsaved session after its tools and loop are ready."""
         next_id = validate_session_id(session_id) if session_id is not None else new_session_id()
+        if not self.persisted:
+            _bind_owner_best_effort(
+                self.store.base_dir, self.worktree, None, expected_owner=self.session_id
+            )
         self._release_lock()
         self.session_id = next_id
         if workspace is not None:
             self.cwd = str(workspace)
+        self.worktree = worktree
+        if worktree is not None and worktree.managed and not self._closed:
+            self.lock = SessionLock(
+                self.session_id, base_dir=self.store.base_dir
+            ).acquire(mode=self.mode)
+            _bind_owner_best_effort(self.store.base_dir, worktree, self.session_id)
         self._pending_from_disk = False
         self.preserve_pending_on_cancel = False
         self.persisted = False
@@ -719,8 +862,14 @@ class SessionPersistenceController:
             store=self.store,
         )
         previous_lock = self.lock
+        if not self.persisted:
+            _bind_owner_best_effort(
+                self.store.base_dir, self.worktree, None, expected_owner=self.session_id
+            )
         self.lock = opened.controller.lock
         self.session_id = opened.controller.session_id
+        self.cwd = opened.cwd
+        self.worktree = opened.worktree
         self.persisted = True
         self.turn_count = opened.controller.turn_count
         self._persisted_count = len(opened.messages)
@@ -753,6 +902,7 @@ class SessionPersistenceController:
             total_turns=loaded.turn_count,
             model_fallback_from=None,
             notes=(),
+            worktree=self.worktree,
         )
 
     def close(self) -> None:
@@ -760,6 +910,10 @@ class SessionPersistenceController:
         if self._closed:
             return
         self._closed = True
+        if not self.persisted:
+            _bind_owner_best_effort(
+                self.store.base_dir, self.worktree, None, expected_owner=self.session_id
+            )
         self._release_lock()
 
     def _release_lock(self) -> None:
