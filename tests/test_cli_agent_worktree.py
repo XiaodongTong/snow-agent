@@ -11,27 +11,11 @@ from typing import Any
 
 import pytest
 
+from _agent_worktree import calls, git, init_repo, script_model, write_models_yaml
 from snow_agent.cli.app import run_cli
-from snow_agent.core import agent_loop
 from snow_agent.core.agent_session_store import SessionLock
 from snow_agent.core.agent_worktree import ensure_worktree, worktrees_root_dir
-from snow_agent.core.model_adapter import AssistantDone, StreamDone
-from snow_agent.core.model_adapter import TextDelta as AdapterTextDelta
-from snow_agent.core.model_adapter import ToolCall as AdapterToolCall
 from snow_agent.entrypoints import tui
-
-KEY_MARKER = "SNOW-WT-CLI-KEY-MARKER-42"
-
-MODELS_YAML = """\
-default_model: gpt-wt-test
-models:
-  - id: gpt-wt-test
-    provider: openai
-    protocol: openai
-    base_url: https://api.example.com/v1
-    model: gpt-wt-test
-    api_key_file: k.env
-"""
 
 
 def cli(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, str, str]:
@@ -45,28 +29,13 @@ def json_out(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, dict[
     return code, json.loads(out)
 
 
-def _git(repo: Path, *args: str) -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return proc.stdout.strip()
-
-
 def _commit(repo: Path, rel: str, content: str, message: str) -> str:
     target = repo / rel
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
-    _git(repo, "add", rel)
-    _git(
-        repo,
-        "-c", "user.name=Snow Test",
-        "-c", "user.email=snow@example.com",
-        "commit", "-q", "-m", message,
-    )
-    return _git(repo, "rev-parse", "HEAD")
+    git(repo, "add", rel)
+    git(repo, "commit", "-qm", message)
+    return git(repo, "rev-parse", "HEAD")
 
 
 @pytest.fixture
@@ -76,86 +45,16 @@ def env_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Pa
     monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(config_dir))
     monkeypatch.setenv("SNOW_AGENT_NOTIFY", "0")
 
-    llm_dir = tmp_path / "llm"
-    llm_dir.mkdir(parents=True, exist_ok=True)
-    (llm_dir / "k.env").write_text(KEY_MARKER + "\n", encoding="utf-8")
-    models_yaml = llm_dir / "models.yaml"
-    models_yaml.write_text(MODELS_YAML, encoding="utf-8")
-
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    _git(repo, "init", "-q", "-b", "main")
-    _commit(repo, "README.md", "# hello\n", "initial commit")
-    return repo, models_yaml, config_dir
+    return init_repo(tmp_path / "repo"), write_models_yaml(tmp_path), config_dir
 
 
-class WriteOnceAdapter:
-    """Scripted model adapter: first request writes a file, second answers."""
-
-    def __init__(
-        self,
-        entry: Any,
-        *,
-        rel_path: str = "wt_note.txt",
-        content: str = "written inside session\n",
-        reply: str = "all done",
-    ) -> None:
-        self.entry = entry
-        self.rel_path = rel_path
-        self.content = content
-        self.reply = reply
-        self.calls = 0
-        self.histories: list[list[Any]] = []
-
-    def user_message(self, text: str) -> dict[str, Any]:
-        return {"role": "user", "content": text}
-
-    def tool_results_message(self, calls: Any, results: Any) -> list[dict[str, Any]]:
-        return [
-            {
-                "role": "tool",
-                "tool_call_id": call.call_id,
-                "content": json.dumps(result),
-            }
-            for call, result in zip(calls, results, strict=True)
-        ]
-
-    def stream(
-        self, history: Any, tools: Any, api_key: str, *, thinking: Any = None
-    ) -> Any:
-        del tools, api_key, thinking
-        self.calls += 1
-        self.histories.append(list(history))
-        return self._respond(self.calls)
-
-    async def _respond(self, call_no: int) -> Any:
-        if call_no == 1 and self.rel_path:
-            args = {"path": self.rel_path, "content": self.content}
-            yield AdapterToolCall(call_id="c1", name="Write", arguments=args)
-            yield AssistantDone(
-                {
-                    "role": "assistant",
-                    "content": None,
-                    "tool_calls": [
-                        {
-                            "id": "c1",
-                            "type": "function",
-                            "function": {
-                                "name": "Write",
-                                "arguments": json.dumps(args),
-                            },
-                        }
-                    ],
-                }
-            )
-            yield StreamDone()
-            return
-        yield AdapterTextDelta(self.reply)
-        yield AssistantDone({"role": "assistant", "content": self.reply})
-        yield StreamDone()
+def _run_args(repo: Path, config: Path, *options: str) -> tuple[str, ...]:
+    return "agent", "run", "--config", str(config), "--cwd", str(repo), *options
 
 
-# ---- help & lazy import tests --------------------------------------------------
+def _write_then_reply(monkeypatch: pytest.MonkeyPatch, path: str, reply: str) -> None:
+    args = {"path": path, "content": "written inside session\n"}
+    script_model(monkeypatch, calls(("c1", "Write", args)), reply)
 
 
 @pytest.mark.parametrize(
@@ -206,60 +105,20 @@ def test_agent_help_exposes_worktree_subcommand_and_flags(
         assert "--worktree-base" in out
 
 
-# ---- argument conflict validation ----------------------------------------------
-
-
 def test_run_rejects_worktree_flag_conflicts(
     capsys: pytest.CaptureFixture[str],
     env_setup: tuple[Path, Path, Path],
 ) -> None:
     repo, models_yaml, _ = env_setup
 
-    code, payload = json_out(
-        capsys,
-        "agent", "run",
-        "--config", str(models_yaml),
-        "--cwd", str(repo),
-        "--worktree-base", "main",
-        "hello", "--json",
-    )
-    assert code == 1
-    assert payload["error"]["code"] == "invalid_arguments"
-
-    code, payload = json_out(
-        capsys,
-        "agent", "run",
-        "--config", str(models_yaml),
-        "--cwd", str(repo),
-        "--worktree", "feat",
-        "--session", "s-0123456789abcdef",
-        "hello", "--json",
-    )
-    assert code == 1
-    assert payload["error"]["code"] == "invalid_arguments"
-
-    code, payload = json_out(
-        capsys,
-        "agent", "run", "--goal",
-        "--config", str(models_yaml),
-        "--cwd", str(repo),
-        "--worktree-base", "main",
-        "achieve goal", "--json",
-    )
-    assert code == 1
-    assert payload["error"]["code"] == "invalid_arguments"
-
-    code, payload = json_out(
-        capsys,
-        "agent", "run", "--goal",
-        "--config", str(models_yaml),
-        "--cwd", str(repo),
-        "--worktree", "feat",
-        "--session", "s-0123456789abcdef",
-        "achieve goal", "--json",
-    )
-    assert code == 1
-    assert payload["error"]["code"] == "invalid_arguments"
+    for mode in ((), ("--goal",)):
+        for flags in (
+            ("--worktree-base", "main"), ("--worktree", "feat", "--session", "s-0123456789abcdef"),
+        ):
+            args = _run_args(repo, models_yaml, *mode, *flags)
+            code, payload = json_out(capsys, *args, "hello", "--json")
+            assert code == 1
+            assert payload["error"]["code"] == "invalid_arguments"
 
 
 def test_tui_launch_rejects_worktree_flag_conflicts(
@@ -270,29 +129,12 @@ def test_tui_launch_rejects_worktree_flag_conflicts(
     repo, models_yaml, _ = env_setup
     monkeypatch.setattr(tui, "_terminal_is_interactive", lambda: True)
 
-    code = tui.launch(
-        [],
-        config_path=str(models_yaml),
-        cwd=str(repo),
-        worktree_base="main",
-    )
-    captured = capsys.readouterr()
-    assert code == 1
-    assert "invalid_arguments" in captured.err
-
-    code = tui.launch(
-        [],
-        config_path=str(models_yaml),
-        cwd=str(repo),
-        worktree="feat",
-        session_id="s-0123456789abcdef",
-    )
-    captured = capsys.readouterr()
-    assert code == 1
-    assert "invalid_arguments" in captured.err
-
-
-# ---- agent run (default zero-change & --worktree) ------------------------------
+    for kwargs in (
+        {"worktree_base": "main"}, {"worktree": "feat", "session_id": "s-0123456789abcdef"},
+    ):
+        code = tui.launch([], config_path=str(models_yaml), cwd=str(repo), **kwargs)
+        assert code == 1
+        assert "invalid_arguments" in capsys.readouterr().err
 
 
 def test_agent_run_default_without_worktree_unchanged(
@@ -301,17 +143,10 @@ def test_agent_run_default_without_worktree_unchanged(
     env_setup: tuple[Path, Path, Path],
 ) -> None:
     repo, models_yaml, config_dir = env_setup
-    monkeypatch.setattr(
-        agent_loop,
-        "build_adapter",
-        lambda entry, *_a: WriteOnceAdapter(entry, rel_path="direct.txt", reply="direct ok"),
-    )
+    _write_then_reply(monkeypatch, "direct.txt", "direct ok")
 
     code, payload = json_out(
-        capsys,
-        "agent", "run",
-        "--config", str(models_yaml),
-        "--cwd", str(repo),
+        capsys, *_run_args(repo, models_yaml),
         "write direct.txt", "--json",
     )
     assert code == 0
@@ -320,16 +155,9 @@ def test_agent_run_default_without_worktree_unchanged(
     assert (repo / "direct.txt").is_file()
     assert not worktrees_root_dir(config_dir).exists()
 
-    monkeypatch.setattr(
-        agent_loop,
-        "build_adapter",
-        lambda entry, *_a: WriteOnceAdapter(entry, rel_path="", reply="plain text ok"),
-    )
+    script_model(monkeypatch, "plain text ok")
     code, out, _ = cli(
-        capsys,
-        "agent", "run",
-        "--config", str(models_yaml),
-        "--cwd", str(repo),
+        capsys, *_run_args(repo, models_yaml),
         "say hi",
     )
     assert code == 0
@@ -343,22 +171,15 @@ def test_agent_run_with_worktree_json_text_and_base_ref(
     env_setup: tuple[Path, Path, Path],
 ) -> None:
     repo, models_yaml, config_dir = env_setup
-    first_commit = _git(repo, "rev-parse", "HEAD")
+    first_commit = git(repo, "rev-parse", "HEAD")
     _commit(repo, "second.txt", "second\n", "second commit")
     # Dirty origin checkout should not be copied into the new worktree.
     (repo / "origin_dirty.txt").write_text("untracked origin\n", encoding="utf-8")
 
-    monkeypatch.setattr(
-        agent_loop,
-        "build_adapter",
-        lambda entry, *_a: WriteOnceAdapter(entry, rel_path="isolated.txt", reply="isolated ok"),
-    )
+    _write_then_reply(monkeypatch, "isolated.txt", "isolated ok")
 
     code, payload = json_out(
-        capsys,
-        "agent", "run",
-        "--config", str(models_yaml),
-        "--cwd", str(repo),
+        capsys, *_run_args(repo, models_yaml),
         "--worktree", "feat-alpha",
         "--worktree-base", first_commit,
         "write isolated.txt", "--json",
@@ -382,16 +203,9 @@ def test_agent_run_with_worktree_json_text_and_base_ref(
     assert not (repo / "isolated.txt").exists()
 
     # Text mode attaches to the same worktree and prints concise footer + cleanup hint.
-    monkeypatch.setattr(
-        agent_loop,
-        "build_adapter",
-        lambda entry, *_a: WriteOnceAdapter(entry, rel_path="", reply="text reply"),
-    )
+    script_model(monkeypatch, "text reply")
     code, out, _ = cli(
-        capsys,
-        "agent", "run",
-        "--config", str(models_yaml),
-        "--cwd", str(repo),
+        capsys, *_run_args(repo, models_yaml),
         "--worktree", "feat-alpha",
         "check status",
     )
@@ -413,10 +227,7 @@ def test_agent_run_worktree_continue_existing_and_missing(
 
     # Missing worktree with --continue must fail with worktree_not_found and create nothing.
     code, payload = json_out(
-        capsys,
-        "agent", "run",
-        "--config", str(models_yaml),
-        "--cwd", str(repo),
+        capsys, *_run_args(repo, models_yaml),
         "--worktree", "missing-wt",
         "--continue",
         "resume please", "--json",
@@ -425,19 +236,9 @@ def test_agent_run_worktree_continue_existing_and_missing(
     assert payload["error"]["code"] == "worktree_not_found"
 
     # First run creates worktree and saves turn 1.
-    adapters: list[WriteOnceAdapter] = []
-
-    def make_adapter(entry: Any, *_args: Any) -> WriteOnceAdapter:
-        adapter = WriteOnceAdapter(entry, rel_path="", reply=f"turn-{len(adapters) + 1}")
-        adapters.append(adapter)
-        return adapter
-
-    monkeypatch.setattr(agent_loop, "build_adapter", make_adapter)
+    requests = script_model(monkeypatch, "turn-1", "turn-2")
     code, first = json_out(
-        capsys,
-        "agent", "run",
-        "--config", str(models_yaml),
-        "--cwd", str(repo),
+        capsys, *_run_args(repo, models_yaml),
         "--worktree", "cont-wt",
         "first message", "--json",
     )
@@ -446,10 +247,7 @@ def test_agent_run_worktree_continue_existing_and_missing(
 
     # Second run with --worktree cont-wt --continue resumes the exact same session.
     code, second = json_out(
-        capsys,
-        "agent", "run",
-        "--config", str(models_yaml),
-        "--cwd", str(repo),
+        capsys, *_run_args(repo, models_yaml),
         "--worktree", "cont-wt",
         "--continue",
         "second message", "--json",
@@ -458,7 +256,7 @@ def test_agent_run_worktree_continue_existing_and_missing(
     assert second["session_id"] == first_sid
     assert second["worktree"]["name"] == "cont-wt"
     # Second request history should include the prior turn (longer than turn 1's).
-    assert len(adapters[1].histories[0]) > len(adapters[0].histories[0])
+    assert len(requests[1][0]) > len(requests[0][0])
 
 
 def test_agent_run_goal_with_worktree_json_and_text(
@@ -467,22 +265,14 @@ def test_agent_run_goal_with_worktree_json_and_text(
     env_setup: tuple[Path, Path, Path],
 ) -> None:
     repo, models_yaml, _ = env_setup
-    monkeypatch.setattr(
-        agent_loop,
-        "build_adapter",
-        lambda entry, *_a: WriteOnceAdapter(
-            entry, rel_path="goal_done.txt", reply="goal complete"
-        ),
+    goal_args = _run_args(
+        repo, models_yaml, "--goal", "--no-review", "--check", "test -f goal_done.txt",
+        "--worktree", "goal-wt",
     )
+    _write_then_reply(monkeypatch, "goal_done.txt", "goal complete")
 
     code, payload = json_out(
-        capsys,
-        "agent", "run", "--goal",
-        "--no-review",
-        "--check", "test -f goal_done.txt",
-        "--config", str(models_yaml),
-        "--cwd", str(repo),
-        "--worktree", "goal-wt",
+        capsys, *goal_args,
         "create goal_done.txt", "--json",
     )
     assert code == 0
@@ -496,19 +286,9 @@ def test_agent_run_goal_with_worktree_json_and_text(
     assert not (repo / "goal_done.txt").exists()
 
     # Text output for --goal --worktree also includes the worktree footer.
-    monkeypatch.setattr(
-        agent_loop,
-        "build_adapter",
-        lambda entry, *_a: WriteOnceAdapter(entry, rel_path="", reply="goal text complete"),
-    )
+    script_model(monkeypatch, "goal text complete")
     code, out, _ = cli(
-        capsys,
-        "agent", "run", "--goal",
-        "--no-review",
-        "--check", "test -f goal_done.txt",
-        "--config", str(models_yaml),
-        "--cwd", str(repo),
-        "--worktree", "goal-wt",
+        capsys, *goal_args,
         "verify goal_done.txt",
     )
     assert code == 0
@@ -526,18 +306,12 @@ def test_agent_run_worktree_in_non_git_dir_fails(
     non_git.mkdir()
 
     code, payload = json_out(
-        capsys,
-        "agent", "run",
-        "--config", str(models_yaml),
-        "--cwd", str(non_git),
+        capsys, *_run_args(non_git, models_yaml),
         "--worktree", "nope",
         "hello", "--json",
     )
     assert code == 1
     assert payload["error"]["code"] == "worktree_not_git"
-
-
-# ---- snow agent worktree list | remove | prune ---------------------------------
 
 
 def test_agent_worktree_list_remove_and_prune(
@@ -546,12 +320,13 @@ def test_agent_worktree_list_remove_and_prune(
 ) -> None:
     repo, _, config_dir = env_setup
 
+    def manage(*args: str) -> tuple[int, dict[str, Any]]:
+        return json_out(capsys, "agent", "worktree", *args, "--cwd", str(repo), "--json")
+
     # Empty list (text & JSON).
     code, out, _ = cli(capsys, "agent", "worktree", "list", "--cwd", str(repo))
     assert code == 0 and "No managed worktrees found" in out
-    code, payload = json_out(
-        capsys, "agent", "worktree", "list", "--cwd", str(repo), "--json"
-    )
+    code, payload = manage("list")
     assert code == 0
     assert payload["count"] == 0
     assert payload["worktrees"] == []
@@ -568,9 +343,7 @@ def test_agent_worktree_list_remove_and_prune(
     code, out, _ = cli(capsys, "agent", "worktree", "list", "--cwd", str(repo))
     assert code == 0
     assert "wt-clean" in out and "wt-dirty" in out and "+1 commit(s)" in out
-    code, payload = json_out(
-        capsys, "agent", "worktree", "list", "--cwd", str(repo), "--json"
-    )
+    code, payload = manage("list")
     assert code == 0 and payload["count"] == 2
     by_name = {item["name"]: item for item in payload["worktrees"]}
     assert by_name["wt-clean"]["dirty"] is False
@@ -578,46 +351,29 @@ def test_agent_worktree_list_remove_and_prune(
     assert by_name["wt-dirty"]["ahead_commits"] == 1
 
     # Active session lock protects wt-dirty even with --force.
-    lock = SessionLock("s-1111222233334444", base_dir=config_dir).acquire(mode="chat")
-    try:
-        code, listed = json_out(
-            capsys, "agent", "worktree", "list", "--cwd", str(repo), "--json"
-        )
+    with SessionLock("s-1111222233334444", base_dir=config_dir).acquire(mode="chat"):
+        code, listed = manage("list")
         assert code == 0
         dirty_row = next(item for item in listed["worktrees"] if item["name"] == "wt-dirty")
         assert dirty_row["active"] is True
         assert "s-1111222233334444" in dirty_row["active_session_ids"]
 
-        code, err_payload = json_out(
-            capsys,
-            "agent", "worktree", "remove", "wt-dirty",
-            "--cwd", str(repo), "--force", "--json",
-        )
+        code, err_payload = manage("remove", "wt-dirty", "--force")
         assert code == 1
         assert err_payload["error"]["code"] == "worktree_in_use"
-    finally:
-        lock.release()
 
     # Dirty / ahead worktree refuses removal without --force.
-    code, err_payload = json_out(
-        capsys,
-        "agent", "worktree", "remove", "wt-dirty",
-        "--cwd", str(repo), "--json",
-    )
+    code, err_payload = manage("remove", "wt-dirty")
     assert code == 1
     assert err_payload["error"]["code"] == "worktree_has_changes"
 
     # --force removes wt-dirty while keeping branch by default.
-    code, rm_payload = json_out(
-        capsys,
-        "agent", "worktree", "remove", "wt-dirty",
-        "--cwd", str(repo), "--force", "--json",
-    )
+    code, rm_payload = manage("remove", "wt-dirty", "--force")
     assert code == 0
     assert rm_payload["removed"] is True
     assert rm_payload["branch_deleted"] is False
     assert not ensured_dirty.effective_cwd.exists()
-    assert _git(repo, "branch", "--list", "snow/wt/wt-dirty")
+    assert git(repo, "branch", "--list", "snow/wt/wt-dirty")
 
     # Clean worktree removes without --force and deletes branch with --delete-branch.
     code, out, _ = cli(
@@ -629,7 +385,7 @@ def test_agent_worktree_list_remove_and_prune(
     assert "Removed worktree 'wt-clean'" in out
     assert "branch deleted: snow/wt/wt-clean" in out
     assert not ensured_clean.effective_cwd.exists()
-    assert not _git(repo, "branch", "--list", "snow/wt/wt-clean")
+    assert not git(repo, "branch", "--list", "snow/wt/wt-clean")
 
     # Prune when nothing is stale.
     code, out, _ = cli(capsys, "agent", "worktree", "prune", "--cwd", str(repo))
@@ -638,15 +394,10 @@ def test_agent_worktree_list_remove_and_prune(
     # Create an orphaned worktree (manually deleted dir) and prune it.
     ensured_orphan = ensure_worktree(repo, "wt-orphan", config_dir=config_dir)
     shutil.rmtree(ensured_orphan.effective_cwd)
-    code, prune_payload = json_out(
-        capsys, "agent", "worktree", "prune", "--cwd", str(repo), "--json"
-    )
+    code, prune_payload = manage("prune")
     assert code == 0
     assert prune_payload["count"] == 1
     assert prune_payload["pruned"] == ["wt-orphan"]
-
-
-# ---- TUI exit-CWD protection ---------------------------------------------------
 
 
 def test_tui_exit_cwd_protection(
@@ -655,42 +406,24 @@ def test_tui_exit_cwd_protection(
     env_setup: tuple[Path, Path, Path],
 ) -> None:
     repo_a, models_yaml, config_dir = env_setup
-    repo_b = tmp_path / "repo_b"
-    repo_b.mkdir()
-    _git(repo_b, "init", "-q", "-b", "main")
-    _commit(repo_b, "README.md", "# b\n", "init b")
+    repo_b = init_repo(tmp_path / "repo_b")
+    managed = ensure_worktree(repo_a, "tui-wt-2", config_dir=config_dir)
+    vanished = tmp_path / "vanished_dir"
+    vanished.mkdir()
 
+    from unittest.mock import Mock
+
+    from snow_agent.core import agent_runtime, exit_cwd
+    from snow_agent.entrypoints.agent_tui import chat_app
+
+    follow = Mock(return_value=True)
     monkeypatch.setattr(tui, "_terminal_is_interactive", lambda: True)
-    follow_calls: list[tuple[Path, Path]] = []
+    monkeypatch.setattr(exit_cwd, "follow_exit_cwd", follow)
 
-    def fake_follow(started: Path, final: Path) -> bool:
-        follow_calls.append((started, final))
-        return True
+    def open_runtime(spec: Any) -> Mock:
+        return Mock(cwd=Path(spec.cwd).resolve(), worktree=spec.worktree)
 
-    from snow_agent.core import exit_cwd
-
-    monkeypatch.setattr(exit_cwd, "follow_exit_cwd", fake_follow)
-
-    class StubRuntime:
-        def __init__(self, spec: Any) -> None:
-            self.cwd = Path(spec.cwd).resolve()
-            self.worktree = spec.worktree
-            self.closed = False
-
-        def close_sync(self) -> None:
-            self.closed = True
-
-    active_stub: list[StubRuntime] = []
-    next_app_hook: list[Any] = [None]
-
-    from snow_agent.core import agent_runtime
-
-    def fake_open(spec: Any) -> StubRuntime:
-        stub = StubRuntime(spec)
-        active_stub.append(stub)
-        return stub
-
-    monkeypatch.setattr(agent_runtime.AgentRuntime, "open", staticmethod(fake_open))
+    monkeypatch.setattr(agent_runtime.AgentRuntime, "open", staticmethod(open_runtime))
 
     class StubApp:
         return_code = 0
@@ -699,70 +432,26 @@ def test_tui_exit_cwd_protection(
             self.runtime = runtime
 
         def run(self, **kwargs: Any) -> None:
-            del kwargs
-            if next_app_hook[0] is not None:
-                next_app_hook[0](self.runtime)
+            if destination is not None:
+                self.runtime.cwd = destination
+                self.runtime.worktree = None
+            if destination == vanished:
+                vanished.rmdir()
+            runtimes.append(self.runtime)
 
-    from snow_agent.entrypoints.agent_tui import chat_app
-
+    runtimes: list[Any] = []
     monkeypatch.setattr(chat_app, "AgentTuiApp", StubApp)
-
-    # 1. Start with --worktree and exit still inside the worktree: MUST NOT inject cd.
-    follow_calls.clear()
-    next_app_hook[0] = None
-    rc = tui.launch(
-        [], config_path=str(models_yaml), cwd=str(repo_a), worktree="tui-wt"
-    )
-    assert rc == 0
-    assert active_stub[-1].closed is True
-    assert active_stub[-1].worktree is not None
-    assert follow_calls == []
-
-    # 2. Even if runtime.worktree were None, a final_cwd inside managed worktrees MUST NOT inject.
-    follow_calls.clear()
-    managed_wt = ensure_worktree(repo_a, "tui-wt-2", config_dir=config_dir)
-
-    def move_to_managed(rt: StubRuntime) -> None:
-        rt.cwd = managed_wt.effective_cwd
-        rt.worktree = None
-
-    next_app_hook[0] = move_to_managed
-    rc = tui.launch([], config_path=str(models_yaml), cwd=str(repo_a))
-    assert rc == 0
-    assert follow_calls == []
-
-    # 3. Deleted final_cwd MUST NOT inject cd.
-    follow_calls.clear()
-    vanished = tmp_path / "vanished_dir"
-    vanished.mkdir()
-
-    def move_and_delete(rt: StubRuntime) -> None:
-        rt.cwd = vanished
-        rt.worktree = None
-        vanished.rmdir()
-
-    next_app_hook[0] = move_and_delete
-    rc = tui.launch([], config_path=str(models_yaml), cwd=str(repo_a))
-    assert rc == 0
-    assert follow_calls == []
-
-    # 4. Started in repo_a with --worktree, switched via /project to real repo_b: MUST inject cd.
-    follow_calls.clear()
-
-    def switch_project(rt: StubRuntime) -> None:
-        rt.cwd = repo_b.resolve()
-        rt.worktree = None
-
-    next_app_hook[0] = switch_project
-    rc = tui.launch(
-        [], config_path=str(models_yaml), cwd=str(repo_a), worktree="tui-wt"
-    )
-    assert rc == 0
-    assert follow_calls == [(repo_a.resolve(), repo_b.resolve())]
-
-    # 5. Normal start in repo_a, exit in repo_a: no cd needed.
-    follow_calls.clear()
-    next_app_hook[0] = None
-    rc = tui.launch([], config_path=str(models_yaml), cwd=str(repo_a))
-    assert rc == 0
-    assert follow_calls == []
+    for worktree, destination in (
+        ("tui-wt", None), (None, managed.effective_cwd), (None, vanished),
+        ("tui-wt", repo_b), (None, None),
+    ):
+        follow.reset_mock()
+        rc = tui.launch([], config_path=str(models_yaml), cwd=str(repo_a), worktree=worktree)
+        assert rc == 0
+        runtimes[-1].close_sync.assert_called_once()
+        if worktree and destination is None:
+            assert runtimes[-1].worktree is not None
+        if destination == repo_b:
+            follow.assert_called_once_with(repo_a, repo_b)
+        else:
+            follow.assert_not_called()

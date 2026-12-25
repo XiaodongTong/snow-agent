@@ -80,55 +80,27 @@ def finalize_subagent_worktree(
     config_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Clean an unchanged subagent worktree, or preserve and report dirty/ahead changes."""
+    ctx = ensured.context
+    report: dict[str, Any] = {
+        "isolated": True, "cleaned": False, "name": ctx.name,
+        "path": str(ctx.worktree_path), "branch": ctx.branch, "base_commit": ctx.base_commit,
+        "dirty": True, "ahead_commits": 0, "changed_files": [],
+    }
     try:
         status = inspect_worktree(ensured.meta, config_dir=config_dir)
-    except SnowError as err:
-        return {
-            "isolated": True,
-            "cleaned": False,
-            "name": ensured.meta.name,
-            "path": str(ensured.context.worktree_path),
-            "branch": ensured.context.branch,
-            "base_commit": ensured.context.base_commit,
-            "dirty": True,
-            "ahead_commits": 0,
-            "changed_files": [],
-            "cleanup_error": err.message,
-        }
-    if not status.dirty and status.ahead_commits == 0:
-        try:
+        report.update(
+            dirty=status.dirty, ahead_commits=status.ahead_commits,
+            changed_files=list(status.changed_files[:MAX_SUBAGENT_CHANGED_FILES]),
+        )
+        if not status.dirty and not status.ahead_commits:
             remove_worktree(
-                ensured.context.origin_repo_root,
-                ensured.meta.name,
-                force=True,
-                delete_branch=True,
+                ctx.origin_repo_root, ctx.name, force=True, delete_branch=True,
                 config_dir=config_dir,
             )
             return {"isolated": True, "cleaned": True}
-        except SnowError as err:
-            return {
-                "isolated": True,
-                "cleaned": False,
-                "name": ensured.meta.name,
-                "path": str(ensured.context.worktree_path),
-                "branch": ensured.context.branch,
-                "base_commit": ensured.context.base_commit,
-                "dirty": False,
-                "ahead_commits": 0,
-                "changed_files": [],
-                "cleanup_error": err.message,
-            }
-    return {
-        "isolated": True,
-        "cleaned": False,
-        "name": ensured.meta.name,
-        "path": str(ensured.context.worktree_path),
-        "branch": ensured.context.branch,
-        "base_commit": ensured.context.base_commit,
-        "dirty": status.dirty,
-        "ahead_commits": status.ahead_commits,
-        "changed_files": list(status.changed_files[:MAX_SUBAGENT_CHANGED_FILES]),
-    }
+    except SnowError as err:
+        report["cleanup_error"] = err.message
+    return report
 
 
 def resolve_subagent_model(

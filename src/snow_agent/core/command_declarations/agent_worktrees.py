@@ -5,6 +5,12 @@ from __future__ import annotations
 
 from .types import ArgDecl, CommandDecl, _flag, _leaf, _value
 
+_CWD = _value(
+    "--cwd", "PATH", "Directory inside the target git repository (default: current directory)."
+)
+_NOT_GIT = ("worktree_not_git", "The --cwd path is not inside a git repository.")
+_INVALID_PATH = ("worktree_invalid_path", "A managed worktree or its metadata has an unsafe path.")
+
 AGENT_WORKTREE_LIST = _leaf(
     path=("agent", "worktree", "list"),
     summary="List Snow-managed git worktrees for the current repository.",
@@ -16,13 +22,7 @@ AGENT_WORKTREE_LIST = _leaf(
         " state, commits ahead of base and whether any running agent session"
         " currently holds its lock."
     ),
-    options=(
-        _value(
-            "--cwd",
-            "PATH",
-            "Directory inside the target git repository (default: current directory).",
-        ),
-    ),
+    options=(_CWD,),
     examples=(
         "snow-agent agent worktree list",
         "snow-agent agent worktree list --cwd /workspace/repo --json",
@@ -37,8 +37,8 @@ AGENT_WORKTREE_LIST = _leaf(
         " changed_files}]}."
     ),
     errors=(
-        ("worktree_not_git", "The --cwd path is not inside a git repository."),
-        ("worktree_invalid_path", "A worktree directory or metadata path is a symbolic link."),
+        _NOT_GIT,
+        _INVALID_PATH,
         ("git_missing", "The git executable was not found on PATH."),
     ),
     side_effects="Read-only; inspects git state and session locks without modifying files.",
@@ -71,11 +71,7 @@ AGENT_WORKTREE_REMOVE = _leaf(
         ),
     ),
     options=(
-        _value(
-            "--cwd",
-            "PATH",
-            "Directory inside the target git repository (default: current directory).",
-        ),
+        _CWD,
         _flag(
             "--force",
             "Discard uncommitted changes or unmerged commits when removing the worktree.",
@@ -96,14 +92,14 @@ AGENT_WORKTREE_REMOVE = _leaf(
     ),
     errors=(
         ("invalid_arguments", "NAME is not a valid worktree slug."),
-        ("worktree_not_git", "The --cwd path is not inside a git repository."),
+        _NOT_GIT,
         ("worktree_not_found", "No managed worktree with NAME exists for this repository."),
         ("worktree_in_use", "An active agent session currently holds this worktree."),
         (
             "worktree_has_changes",
             "The worktree has uncommitted changes or commits ahead of base; pass --force.",
         ),
-        ("worktree_invalid_path", "A worktree directory or metadata path is a symbolic link."),
+        ("worktree_invalid_path", "Unsafe worktree path or mismatched worktree metadata."),
         ("git_failed", "git failed to remove the worktree or delete the branch."),
     ),
     side_effects=(
@@ -123,13 +119,7 @@ AGENT_WORKTREE_PRUNE = _leaf(
         " worktree metadata files whose directories no longer exist or are no"
         " longer registered with git (skipping entries held by active sessions)."
     ),
-    options=(
-        _value(
-            "--cwd",
-            "PATH",
-            "Directory inside the target git repository (default: current directory).",
-        ),
-    ),
+    options=(_CWD,),
     examples=(
         "snow-agent agent worktree prune",
         "snow-agent agent worktree prune --cwd /workspace/repo --json",
@@ -139,8 +129,8 @@ AGENT_WORKTREE_PRUNE = _leaf(
         " {schema_version, ok, pruned:[NAME...], count}."
     ),
     errors=(
-        ("worktree_not_git", "The --cwd path is not inside a git repository."),
-        ("worktree_invalid_path", "A worktree directory or metadata path is a symbolic link."),
+        _NOT_GIT,
+        _INVALID_PATH,
         ("git_failed", "git worktree prune failed."),
     ),
     side_effects=(

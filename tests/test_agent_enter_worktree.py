@@ -1,140 +1,36 @@
-"""Stage 3 tests for EnterWorktree tool exposure, pre-checks, batch holds, and runtime dispatch."""
+"""Tests for EnterWorktree tool exposure, pre-checks, batch holds, and runtime dispatch."""
 
 from __future__ import annotations
 
 import asyncio
-import json
-import subprocess
-from collections.abc import AsyncIterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
 
-from snow_agent.core import agent_loop
+from _agent_worktree import calls, git, init_repo, runtime, script_model, submit, write_models_yaml
 from snow_agent.core.agent_capability_tools import AgentTools
 from snow_agent.core.agent_goal import GoalBudget, GoalCriteria
 from snow_agent.core.agent_plan import AUTO, PLAN
 from snow_agent.core.agent_runtime import (
-    INTERACTIVE_CAPABILITIES,
-    ONESHOT_CAPABILITIES,
-    AgentRuntime,
     InteractionRequested,
     InteractionResolved,
     RuntimeEvent,
     RuntimeNote,
-    RuntimeSpec,
     WorktreeChanged,
 )
 from snow_agent.core.agent_session_store import SessionStore
 from snow_agent.core.agent_worktree import ENTER_WORKTREE_TOOL, ensure_worktree
 from snow_agent.core.errors import SnowError
-from snow_agent.core.model_adapter import AssistantDone, StreamDone
-from snow_agent.core.model_adapter import TextDelta as AdapterTextDelta
-from snow_agent.core.model_adapter import ToolCall as AdapterToolCall
 from snow_agent.core.model_messages import (
-    NeutralMessage,
     TextPart,
-    ToolCallPart,
-    ToolResultPart,
 )
-
-
-def _git(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(cwd), *args],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return proc.stdout.strip()
-
-
-def _init_repo(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    _git(path, "init", "-b", "main")
-    _git(path, "config", "user.email", "test@example.com")
-    _git(path, "config", "user.name", "Test User")
-    (path / "README.md").write_text("hello\n", encoding="utf-8")
-    _git(path, "add", ".")
-    _git(path, "commit", "-m", "initial")
-    return path.resolve()
-
-
-def _write_models_yaml(tmp_path: Path) -> Path:
-    key = tmp_path / "k.env"
-    key.write_text("fake-key\n", encoding="utf-8")
-    doc = {
-        "default_model": "m1",
-        "models": [
-            {
-                "id": "m1",
-                "provider": "openai",
-                "protocol": "openai",
-                "base_url": "https://api.example.com/v1",
-                "model": "gpt-test",
-                "api_key_file": key.name,
-            }
-        ],
-    }
-    cfg = tmp_path / "models.yaml"
-    cfg.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
-    return cfg
-
-
-class _ScriptedAdapter:
-    def __init__(self, scripts: list[Any]) -> None:
-        self._scripts = list(scripts)
-        self.seen_messages: list[list[NeutralMessage]] = []
-        self.seen_tool_names: list[list[str]] = []
-
-    async def stream(
-        self, messages: list[NeutralMessage], tools: list[dict[str, Any]], api_key: str, **_kw: Any
-    ) -> AsyncIterator[Any]:
-        del api_key
-        self.seen_messages.append(list(messages))
-        self.seen_tool_names.append([t["name"] for t in tools])
-        item = self._scripts.pop(0) if self._scripts else _reply("ok")
-        if isinstance(item, Exception):
-            raise item
-        for event in item:
-            yield event
-
-
-def _reply(text: str) -> list[Any]:
-    return [
-        AdapterTextDelta(text),
-        AssistantDone(NeutralMessage("assistant", (TextPart(text),))),
-        StreamDone(),
-    ]
-
-
-def _batch_calls(calls: list[tuple[str, str, dict[str, Any]]]) -> list[Any]:
-    events: list[Any] = []
-    parts: list[ToolCallPart] = []
-    for call_id, name, args in calls:
-        events.append(AdapterToolCall(call_id=call_id, name=name, arguments=args))
-        parts.append(ToolCallPart(call_id, name, args, json.dumps(args)))
-    events.append(AssistantDone(NeutralMessage("assistant", tuple(parts))))
-    events.append(StreamDone())
-    return events
-
-
-def _tool_results(messages: list[NeutralMessage]) -> dict[str, dict[str, Any]]:
-    out: dict[str, dict[str, Any]] = {}
-    for msg in messages:
-        for part in msg.parts:
-            if isinstance(part, ToolResultPart):
-                out[part.call_id] = json.loads(part.content)
-    return out
-
-
-# ---- 1. Exposure matrix & pre-checks without opening a card ---------------------
+from test_agent_plan import names, results
 
 
 def test_enter_worktree_exposure_matrix_and_prechecks(tmp_path: Path) -> None:
-    repo = _init_repo(tmp_path / "repo")
+    repo = init_repo(tmp_path / "repo")
     non_git = tmp_path / "plain"
     non_git.mkdir()
     cfg_dir = tmp_path / "cfg"
@@ -211,61 +107,51 @@ def test_enter_worktree_exposure_matrix_and_prechecks(tmp_path: Path) -> None:
     tools.close()
 
 
-# ---- 2. Approved EnterWorktree -> hold-ALL batch -> next request in worktree ----
+@contextmanager
+def _decision(tmp_path: Path, repo: Path, status: str = "approved", *, before_answer=None):
+    events: list[RuntimeEvent] = []
+
+    def respond(event: RuntimeEvent) -> None:
+        events.append(event)
+        if isinstance(event, InteractionRequested) and event.request.tool == ENTER_WORKTREE_TOOL:
+            if before_answer:
+                before_answer()
+            answer = {"approved": False, "status": status}
+            if status == "approved":
+                answer = {"approved": True, "name": event.request.worktree["name"]}
+            rt.respond_interaction(event.request.id, answer)
+
+    with runtime(write_models_yaml(tmp_path), SessionStore(tmp_path / "cfg"), repo) as rt:
+        unsubscribe = rt.subscribe(respond)
+        try:
+            yield rt, events
+        finally:
+            unsubscribe()
 
 
 def test_enter_worktree_approved_holds_all_remaining_batch_calls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _init_repo(tmp_path / "repo")
+    repo = init_repo(tmp_path / "repo")
     (repo / "README.md").write_text("dirty-origin-change\n", encoding="utf-8")
-    cfg_dir = tmp_path / "cfg"
-    models_yaml = _write_models_yaml(tmp_path)
-    store = SessionStore(cfg_dir)
-
-    adapter = _ScriptedAdapter([
-        _batch_calls([
+    requests = script_model(
+        monkeypatch,
+        calls(
             ("c1", ENTER_WORKTREE_TOOL, {"name": "feat-tool", "reason": "User requested worktree"}),
             ("c2", "Read", {"file_path": "README.md"}),
             ("c3", "Write", {"file_path": "after_enter.txt", "content": "should not run yet\n"}),
-        ]),
-        _batch_calls([
+        ),
+        calls(
             ("c4", "Write", {"file_path": "in_wt.txt", "content": "inside worktree\n"}),
-        ]),
-        _reply("done in worktree"),
-    ])
-    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry, _sid=None: adapter)
-
-    rt = AgentRuntime.open(
-        RuntimeSpec(
-            capabilities=INTERACTIVE_CAPABILITIES,
-            config_path=models_yaml,
-            cwd=repo,
-            store=store,
-        )
+        ),
+        "done in worktree",
     )
-    events: list[RuntimeEvent] = []
-    seen_req: list[InteractionRequested] = []
 
-    def _on_event(evt: RuntimeEvent) -> None:
-        events.append(evt)
-        if isinstance(evt, InteractionRequested) and evt.request.tool == ENTER_WORKTREE_TOOL:
-            seen_req.append(evt)
-            rt.respond_interaction(
-                evt.request.id,
-                {"approved": True, "name": evt.request.worktree["name"]},
-            )
-
-    unsub = rt.subscribe(_on_event)
-    try:
-        async def _run() -> None:
-            rt.submit("Please use a worktree to create in_wt.txt")
-            outcome = await rt.wait_for_completion()
-            assert outcome.ok is True
-            assert outcome.reply == "done in worktree"
-
-        asyncio.run(_run())
-
+    with _decision(tmp_path, repo) as (rt, events):
+        outcome = asyncio.run(submit(rt, "Please use a worktree to create in_wt.txt"))
+        assert outcome.ok is True
+        assert outcome.reply == "done in worktree"
+        seen_req = [e for e in events if isinstance(e, InteractionRequested)]
         assert len(seen_req) == 1
         preview = seen_req[0].request.worktree
         assert preview is not None
@@ -285,7 +171,7 @@ def test_enter_worktree_approved_holds_all_remaining_batch_calls(
 
         # In request 2 (right after batch 1), c1 entered and BOTH c2 (Read) and c3 (Write)
         # were held with worktree_switched!
-        res_after_batch1 = _tool_results(adapter.seen_messages[1])
+        res_after_batch1 = results(requests[1][0])
         assert res_after_batch1["c1"]["ok"] is True
         assert res_after_batch1["c1"]["data"]["status"] == "entered"
         assert "Uncommitted changes" in res_after_batch1["c1"]["data"]["note"]
@@ -294,11 +180,11 @@ def test_enter_worktree_approved_holds_all_remaining_batch_calls(
 
         # Request 2 saw refreshed worktree primer and no longer exposes EnterWorktree.
         primer2 = "".join(
-            p.text for p in adapter.seen_messages[1][1].parts if isinstance(p, TextPart)
+            p.text for p in requests[1][0][1].parts if isinstance(p, TextPart)
         )
         assert "Worktree (isolated):" in primer2
-        assert ENTER_WORKTREE_TOOL in adapter.seen_tool_names[0]
-        assert ENTER_WORKTREE_TOOL not in adapter.seen_tool_names[1]
+        assert ENTER_WORKTREE_TOOL in names(requests[0][1])
+        assert ENTER_WORKTREE_TOOL not in names(requests[1][1])
 
         # c3 never ran; c4 wrote inside worktree and left origin untouched.
         assert not (repo / "after_enter.txt").exists()
@@ -307,55 +193,31 @@ def test_enter_worktree_approved_holds_all_remaining_batch_calls(
         assert (rt.worktree.worktree_path / "in_wt.txt").read_text(encoding="utf-8") == (
             "inside worktree\n"
         )
-    finally:
-        unsub()
-        rt.close_sync()
-
-
-# ---- 3. Rejected / cancelled EnterWorktree -> no git writes & hold-_EFFECTS -----
 
 
 @pytest.mark.parametrize("status", ["rejected", "cancelled"])
 def test_enter_worktree_rejected_or_cancelled_holds_effects_and_leaves_git_clean(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str
 ) -> None:
-    repo = _init_repo(tmp_path / "repo")
-    cfg_dir = tmp_path / "cfg"
-    models_yaml = _write_models_yaml(tmp_path)
-    store = SessionStore(cfg_dir)
-
-    adapter = _ScriptedAdapter([
-        _batch_calls([
+    repo = init_repo(tmp_path / "repo")
+    requests = script_model(
+        monkeypatch,
+        calls(
             ("c1", ENTER_WORKTREE_TOOL, {"name": f"declined-{status}", "reason": "Try wt"}),
             ("c2", "Read", {"file_path": "README.md"}),
             ("c3", "Write", {"file_path": "origin_mutation.txt", "content": "MUST NOT WRITE\n"}),
-        ]),
-        _reply("stayed in origin"),
-    ])
-    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry, _sid=None: adapter)
-
-    rt = AgentRuntime.open(
-        RuntimeSpec(
-            capabilities=INTERACTIVE_CAPABILITIES,
-            config_path=models_yaml,
-            cwd=repo,
-            store=store,
-        )
+        ),
+        "stayed in origin",
     )
 
-    def _on_event(evt: RuntimeEvent) -> None:
-        if isinstance(evt, InteractionRequested) and evt.request.tool == ENTER_WORKTREE_TOOL:
-            rt.respond_interaction(evt.request.id, {"approved": False, "status": status})
-
-    unsub = rt.subscribe(_on_event)
-    try:
-        asyncio.run(_submit_and_wait(rt, "try worktree"))
+    with _decision(tmp_path, repo, status) as (rt, _):
+        asyncio.run(submit(rt, "try worktree"))
         assert rt.worktree is None
         assert rt.cwd == repo
-        assert _git(repo, "branch", "--list", f"snow/wt/declined-{status}") == ""
+        assert git(repo, "branch", "--list", f"snow/wt/declined-{status}") == ""
         assert not (repo / "origin_mutation.txt").exists()
 
-        res = _tool_results(adapter.seen_messages[1])
+        res = results(requests[1][0])
         assert res["c1"]["ok"] is True
         assert res["c1"]["data"]["approved"] is False
         assert res["c1"]["data"]["status"] == status
@@ -363,154 +225,80 @@ def test_enter_worktree_rejected_or_cancelled_holds_effects_and_leaves_git_clean
         assert res["c2"]["ok"] is True
         assert res["c3"]["ok"] is False
         assert res["c3"]["error"]["code"] == "worktree_rejected"
-    finally:
-        unsub()
-        rt.close_sync()
-
-
-# ---- 4. Creation failure during enter_for_tool emits error note gracefully ------
 
 
 def test_enter_worktree_creation_failure_returns_structured_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _init_repo(tmp_path / "repo")
-    cfg_dir = tmp_path / "cfg"
-    models_yaml = _write_models_yaml(tmp_path)
-    store = SessionStore(cfg_dir)
-
-    adapter = _ScriptedAdapter([
-        _batch_calls([
+    repo = init_repo(tmp_path / "repo")
+    requests = script_model(
+        monkeypatch,
+        calls(
             ("c1", ENTER_WORKTREE_TOOL, {"name": "race-wt", "reason": "Create worktree"}),
             ("c2", "Write", {"file_path": "should_skip.txt", "content": "nope\n"}),
-        ]),
-        _reply("handled error"),
-    ])
-    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry, _sid=None: adapter)
-
-    rt = AgentRuntime.open(
-        RuntimeSpec(
-            capabilities=INTERACTIVE_CAPABILITIES,
-            config_path=models_yaml,
-            cwd=repo,
-            store=store,
-        )
+        ),
+        "handled error",
     )
-    notes: list[RuntimeNote] = []
 
-    def _on_event(evt: RuntimeEvent) -> None:
-        if isinstance(evt, RuntimeNote):
-            notes.append(evt)
-        if isinstance(evt, InteractionRequested) and evt.request.tool == ENTER_WORKTREE_TOOL:
-            # Create the branch right before approval so enter_for_tool hits worktree_branch_exists.
-            _git(repo, "branch", "snow/wt/race-wt")
-            rt.respond_interaction(evt.request.id, {"approved": True, "name": "race-wt"})
+    def create_conflict():
+        git(repo, "branch", "snow/wt/race-wt")
 
-    unsub = rt.subscribe(_on_event)
-    try:
-        asyncio.run(_submit_and_wait(rt, "enter race-wt"))
+    with _decision(tmp_path, repo, before_answer=create_conflict) as (rt, events):
+        asyncio.run(submit(rt, "enter race-wt"))
+        notes = [e for e in events if isinstance(e, RuntimeNote)]
         assert rt.worktree is None
         assert not (repo / "should_skip.txt").exists()
         assert any(n.level == "error" and "worktree_branch_exists" in n.message for n in notes)
-        res = _tool_results(adapter.seen_messages[1])
+        res = results(requests[1][0])
         assert res["c1"]["ok"] is False
         assert res["c1"]["error"]["code"] == "worktree_branch_exists"
         assert res["c2"]["error"]["code"] == "worktree_rejected"
-    finally:
-        unsub()
-        rt.close_sync()
-
-
-# ---- 5. Post-approval turn failure rolls back history but keeps worktree --------
 
 
 def test_post_approval_turn_failure_keeps_entered_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _init_repo(tmp_path / "repo")
-    cfg_dir = tmp_path / "cfg"
-    models_yaml = _write_models_yaml(tmp_path)
-    store = SessionStore(cfg_dir)
-
-    adapter = _ScriptedAdapter([
-        _batch_calls([
+    repo = init_repo(tmp_path / "repo")
+    script_model(
+        monkeypatch,
+        calls(
             ("c1", ENTER_WORKTREE_TOOL, {"name": "keep-on-fail", "reason": "Isolate task"}),
-        ]),
+        ),
         SnowError("model_request_failed", "simulated network drop"),
-    ])
-    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry, _sid=None: adapter)
-
-    rt = AgentRuntime.open(
-        RuntimeSpec(
-            capabilities=INTERACTIVE_CAPABILITIES,
-            config_path=models_yaml,
-            cwd=repo,
-            store=store,
-        )
     )
 
-    def _on_event(evt: RuntimeEvent) -> None:
-        if isinstance(evt, InteractionRequested) and evt.request.tool == ENTER_WORKTREE_TOOL:
-            rt.respond_interaction(evt.request.id, {"approved": True, "name": "keep-on-fail"})
-
-    unsub = rt.subscribe(_on_event)
-    try:
-        outcome = asyncio.run(_submit_and_wait(rt, "enter keep-on-fail"))
+    with _decision(tmp_path, repo) as (rt, _):
+        outcome = asyncio.run(submit(rt, "enter keep-on-fail"))
         assert outcome.ok is False
         assert outcome.error is not None and outcome.error.code == "model_request_failed"
         # Turn failed and rolled back history, yet the completed worktree switch remains active.
         assert rt.worktree is not None and rt.worktree.name == "keep-on-fail"
         assert rt.cwd == rt.worktree.worktree_path
         assert rt.worktree.worktree_path.is_dir()
-    finally:
-        unsub()
-        rt.close_sync()
-
-
-# ---- 6. One-shot runtime never exposes EnterWorktree; Goal blocks it ------------
 
 
 def test_oneshot_hides_enter_worktree_and_goal_blocks_precheck(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _init_repo(tmp_path / "repo")
+    repo = init_repo(tmp_path / "repo")
     cfg_dir = tmp_path / "cfg"
-    models_yaml = _write_models_yaml(tmp_path)
+    models_yaml = write_models_yaml(tmp_path)
     store = SessionStore(cfg_dir)
 
-    adapter = _ScriptedAdapter([_reply("oneshot ok")])
-    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry, _sid=None: adapter)
+    requests = script_model(monkeypatch, "oneshot ok")
 
-    rt_one = AgentRuntime.open(
-        RuntimeSpec(
-            capabilities=ONESHOT_CAPABILITIES,
-            config_path=models_yaml,
-            cwd=repo,
-            store=store,
-        )
-    )
-    try:
-        asyncio.run(_submit_and_wait(rt_one, "hi"))
-        assert ENTER_WORKTREE_TOOL not in adapter.seen_tool_names[0]
-    finally:
-        rt_one.close_sync()
+    with runtime(models_yaml, store, repo, interactive=False) as rt_one:
+        asyncio.run(submit(rt_one, "hi"))
+        assert ENTER_WORKTREE_TOOL not in names(requests[0][1])
 
     # Interactive runtime with paused Goal blocks EnterWorktree pre-check without opening a card.
     tools = AgentTools(repo, config_dir=cfg_dir, model_config_path=models_yaml, interactive=True)
-    rt_goal = AgentRuntime.open(
-        RuntimeSpec(
-            capabilities=INTERACTIVE_CAPABILITIES,
-            config_path=models_yaml,
-            cwd=repo,
-            tools=tools,
-            store=store,
+    with closing(tools), runtime(models_yaml, store, repo, tools=tools) as rt_goal:
+        cards: list[InteractionRequested] = []
+        rt_goal.subscribe(
+            lambda e: cards.append(e) if isinstance(e, InteractionRequested) else None
         )
-    )
-    cards: list[InteractionRequested] = []
-    unsub = rt_goal.subscribe(
-        lambda e: cards.append(e) if isinstance(e, InteractionRequested) else None
-    )
-    try:
+
         async def _pause_goal() -> None:
             rt_goal.start_goal(
                 "check", criteria=GoalCriteria(checks=("true",)), budget=GoalBudget(max_rounds=1)
@@ -522,12 +310,3 @@ def test_oneshot_hides_enter_worktree_and_goal_blocks_precheck(
         res = tools.execute(ENTER_WORKTREE_TOOL, {"reason": "blocked by goal"})
         assert res["ok"] is False and res["error"]["code"] == "worktree_switch_blocked"
         assert cards == []
-    finally:
-        unsub()
-        rt_goal.close_sync()
-        tools.close()
-
-
-async def _submit_and_wait(rt: AgentRuntime, prompt: str) -> Any:
-    rt.submit(prompt)
-    return await rt.wait_for_completion()

@@ -1,14 +1,16 @@
-"""Tests for Stage 1 git worktree isolation management, write guards, and AgentTools hooks."""
+"""Tests for git worktree isolation management, write guards, and AgentTools hooks."""
 
 from __future__ import annotations
 
+import json
 import shutil
 import sqlite3
-import subprocess
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
+from _agent_worktree import git, init_repo
 from snow_agent.core import agent_worktree as wt_mod
 from snow_agent.core.agent_capability_tools import AgentTools
 from snow_agent.core.agent_plan import InvalidParams
@@ -44,30 +46,8 @@ from snow_agent.core.errors import SnowError
 from snow_agent.core.task_git import _scan_worktrees
 
 
-def _git(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(cwd), *args],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return proc.stdout.strip()
-
-
 def _init_repo(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    _git(path, "init", "-b", "main")
-    _git(path, "config", "user.email", "test@example.com")
-    _git(path, "config", "user.name", "Test User")
-    (path / "README.md").write_text("hello\n", encoding="utf-8")
-    (path / "pkg").mkdir()
-    (path / "pkg" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
-    _git(path, "add", ".")
-    _git(path, "commit", "-m", "initial")
-    return path.resolve()
-
-
-# ---- repo detection, naming & validation ----------------------------------------
+    return init_repo(path, app="pkg/app.py")
 
 
 def test_detect_git_repo_and_repo_key_consistency(tmp_path: Path) -> None:
@@ -125,9 +105,6 @@ def test_validate_name_branch_and_generator(tmp_path: Path) -> None:
         assert exc.value.code == "invalid_arguments"
 
 
-# ---- path isolation & subdirectory preservation ---------------------------------
-
-
 def test_path_isolation_and_task_git_non_interference(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path / "repo")
     cfg = tmp_path / "cfg"
@@ -145,7 +122,7 @@ def test_path_isolation_and_task_git_non_interference(tmp_path: Path) -> None:
     assert not (wt_path / ".meta").exists()
 
     # Origin repo stays clean and task_git._scan_worktrees does not see a nested repo.
-    assert _git(repo, "status", "--porcelain") == ""
+    assert git(repo, "status", "--porcelain") == ""
     assert _scan_worktrees(repo) == [repo]
 
     # Glob and Grep work inside the worktree (no .git segment suppression).
@@ -185,9 +162,6 @@ def test_subpath_preservation_and_fallback(tmp_path: Path) -> None:
     assert ensured_fb.meta.relative_subpath == "local_only/nested"
 
 
-# ---- attach, conflicts, dirty origin & rollback ---------------------------------
-
-
 def test_ensure_attach_conflicts_dirty_origin_and_rollback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -195,11 +169,11 @@ def test_ensure_attach_conflicts_dirty_origin_and_rollback(
     cfg = tmp_path / "cfg"
 
     # Make a second commit so we have two distinct refs.
-    first_commit = _git(repo, "rev-parse", "HEAD")
+    first_commit = git(repo, "rev-parse", "HEAD")
     (repo / "README.md").write_text("v2\n", encoding="utf-8")
-    _git(repo, "add", "README.md")
-    _git(repo, "commit", "-m", "second")
-    second_commit = _git(repo, "rev-parse", "HEAD")
+    git(repo, "add", "README.md")
+    git(repo, "commit", "-m", "second")
+    second_commit = git(repo, "rev-parse", "HEAD")
 
     # Dirty origin should be flagged and not copied into worktree.
     (repo / "README.md").write_text("dirty-uncommitted\n", encoding="utf-8")
@@ -225,7 +199,7 @@ def test_ensure_attach_conflicts_dirty_origin_and_rollback(
     assert conflict_exc.value.code == "worktree_conflict"
 
     # Pre-existing unused branch refuses silent reuse.
-    _git(repo, "branch", "snow/wt/preexisting")
+    git(repo, "branch", "snow/wt/preexisting")
     with pytest.raises(SnowError) as br_exc:
         ensure_worktree(repo, "preexisting", config_dir=cfg)
     assert br_exc.value.code == "worktree_branch_exists"
@@ -245,11 +219,8 @@ def test_ensure_attach_conflicts_dirty_origin_and_rollback(
     repo_key = compute_repo_key(detect_git_repo(repo).common_dir)
     assert not (cfg / "worktrees" / repo_key / "will-rollback").exists()
     assert not (cfg / "worktrees" / repo_key / ".meta" / "will-rollback.json").exists()
-    branches = _git(repo, "branch", "--list", "snow/wt/will-rollback")
+    branches = git(repo, "branch", "--list", "snow/wt/will-rollback")
     assert branches == ""
-
-
-# ---- symlink rejection ----------------------------------------------------------
 
 
 def test_symlink_safety_checks(tmp_path: Path) -> None:
@@ -258,40 +229,32 @@ def test_symlink_safety_checks(tmp_path: Path) -> None:
     real_dir = tmp_path / "external"
     real_dir.mkdir()
 
-    # 1. Symlinked worktrees root
-    cfg1 = tmp_path / "cfg1"
-    cfg1.mkdir()
-    (cfg1 / "worktrees").symlink_to(real_dir)
-    with pytest.raises(SnowError) as exc1:
-        ensure_worktree(repo, "wt", config_dir=cfg1)
-    assert exc1.value.code == "worktree_invalid_path"
-
-    # 2. Symlinked repo bucket
-    cfg2 = tmp_path / "cfg2"
-    (cfg2 / "worktrees").mkdir(parents=True)
-    (cfg2 / "worktrees" / repo_key).symlink_to(real_dir)
-    with pytest.raises(SnowError) as exc2:
-        ensure_worktree(repo, "wt", config_dir=cfg2)
-    assert exc2.value.code == "worktree_invalid_path"
-
-    # 3. Symlinked target worktree path
-    cfg3 = tmp_path / "cfg3"
-    (cfg3 / "worktrees" / repo_key).mkdir(parents=True)
-    (cfg3 / "worktrees" / repo_key / "wt").symlink_to(real_dir)
-    with pytest.raises(SnowError) as exc3:
-        ensure_worktree(repo, "wt", config_dir=cfg3)
-    assert exc3.value.code == "worktree_invalid_path"
-
-    # 4. Symlinked .meta directory
-    cfg4 = tmp_path / "cfg4"
-    (cfg4 / "worktrees" / repo_key).mkdir(parents=True)
-    (cfg4 / "worktrees" / repo_key / ".meta").symlink_to(real_dir)
-    with pytest.raises(SnowError) as exc4:
-        ensure_worktree(repo, "wt", config_dir=cfg4)
-    assert exc4.value.code == "worktree_invalid_path"
+    root = tmp_path / "cfg" / "worktrees"
+    bucket = root / repo_key
+    for link in (root, bucket, bucket / "wt", bucket / ".meta", bucket / ".meta/wt.json"):
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(real_dir)
+        with pytest.raises(SnowError) as exc:
+            ensure_worktree(repo, "wt", config_dir=root.parent)
+        assert exc.value.code == "worktree_invalid_path"
+        link.unlink()
 
 
-# ---- .worktreeinclude bounded copy ----------------------------------------------
+def test_attach_and_remove_refuse_mismatched_metadata(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    cfg = tmp_path / "cfg"
+    first = ensure_worktree(repo, "one", config_dir=cfg)
+    second = ensure_worktree(repo, "two", config_dir=cfg)
+    metadata = first.effective_cwd.parent / ".meta"
+    wrong = second.meta.to_dict() | {"name": "one"}
+    (metadata / "one.json").write_text(json.dumps(wrong), encoding="utf-8")
+    with pytest.raises(SnowError) as attach:
+        ensure_worktree(repo, "one", config_dir=cfg)
+    assert attach.value.code == "worktree_invalid_path"
+    with pytest.raises(SnowError) as exc:
+        remove_worktree(repo, "one", force=True, delete_branch=True, config_dir=cfg)
+    assert exc.value.code == "worktree_invalid_path"
+    assert first.effective_cwd.is_dir() and second.effective_cwd.is_dir()
 
 
 def test_worktreeinclude_copy_security_and_bounds(
@@ -314,8 +277,8 @@ def test_worktreeinclude_copy_security_and_bounds(
         "not_ignored.txt\n",
         encoding="utf-8",
     )
-    _git(repo, "add", ".gitignore", ".worktreeinclude")
-    _git(repo, "commit", "-m", "add ignore and worktreeinclude")
+    git(repo, "add", ".gitignore", ".worktreeinclude")
+    git(repo, "commit", "-m", "add ignore and worktreeinclude")
 
     # Ignored files to copy
     (repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
@@ -363,9 +326,6 @@ def test_worktreeinclude_copy_security_and_bounds(
     assert not (wt_path / ".env").exists()
 
 
-# ---- write boundary guard -------------------------------------------------------
-
-
 def test_write_boundary_blocks_origin_and_sibling_allows_active_and_tmp(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path / "repo")
     cfg = tmp_path / "cfg"
@@ -383,51 +343,39 @@ def test_write_boundary_blocks_origin_and_sibling_allows_active_and_tmp(tmp_path
     )
     assert res_edit["ok"] is True
 
-    # Write & Edit targeting origin repo are blocked.
-    origin_file = repo / "pkg" / "app.py"
-    res_origin_write = tools.execute(
-        "Write", {"file_path": str(origin_file), "content": "HACK = 1\n"}
-    )
-    assert res_origin_write["ok"] is False
-    assert res_origin_write["error"]["code"] == "worktree_origin_write_blocked"
-    assert origin_file.read_text(encoding="utf-8") == "VALUE = 1\n"
+    origin_file = repo / "pkg/app.py"
+    for target in (origin_file, wt2.context.worktree_path / "pkg/app.py"):
+        for tool, args in (
+            ("Write", {"content": "overwrite\n"}),
+            ("Edit", {"old_string": "VALUE = 1", "new_string": "VALUE = 9"}),
+        ):
+            result = tools.execute(tool, {"file_path": str(target), **args})
+            assert result["ok"] is False
+            assert result["error"]["code"] == "worktree_origin_write_blocked"
+            assert target.read_text(encoding="utf-8") == "VALUE = 1\n"
+        assert tools.execute("Read", {"file_path": str(target)})["ok"] is True
 
-    res_origin_edit = tools.execute(
-        "Edit",
-        {"file_path": str(origin_file), "old_string": "VALUE = 1", "new_string": "VALUE = 9"},
-    )
-    assert res_origin_edit["ok"] is False
-    assert res_origin_edit["error"]["code"] == "worktree_origin_write_blocked"
-
-    # Write targeting sibling linked worktree is blocked.
-    sibling_file = wt2.context.worktree_path / "pkg" / "app.py"
-    res_sib = tools.execute(
-        "Write", {"file_path": str(sibling_file), "content": "SIB = 1\n"}
-    )
-    assert res_sib["ok"] is False
-    assert res_sib["error"]["code"] == "worktree_origin_write_blocked"
-    assert sibling_file.read_text(encoding="utf-8") == "VALUE = 1\n"
-
-    # Read / Glob / Grep on origin and sibling remain allowed.
-    res_read_origin = tools.execute("Read", {"file_path": str(origin_file)})
-    assert res_read_origin["ok"] is True
-    res_read_sib = tools.execute("Read", {"file_path": str(sibling_file)})
-    assert res_read_sib["ok"] is True
-
-    # Writes outside repo (e.g. scratch/tmp or config dir outside worktrees) are allowed.
-    scratch_file = tmp_path / "scratch.txt"
-    res_scratch = tools.execute("Write", {"file_path": str(scratch_file), "content": "ok\n"})
-    assert res_scratch["ok"] is True
-    cfg_note = cfg / "notes.txt"
-    res_cfg = tools.execute("Write", {"file_path": str(cfg_note), "content": "note\n"})
-    assert res_cfg["ok"] is True
+    for target in (tmp_path / "scratch.txt", cfg / "notes.txt"):
+        result = tools.execute("Write", {"file_path": str(target), "content": "ok\n"})
+        assert result["ok"] is True
 
     # Direct helper check
     assert check_worktree_write_boundary(wt1.context.worktree_path / "a", wt1.context) is None
     assert check_worktree_write_boundary(origin_file, None) is None
 
 
-# ---- inspect, list, remove, active lock protection & prune ----------------------
+def _session_row(cfg: Path, session_id: str, cwd: Path) -> sqlite3.Connection:
+    db_path = cfg / DB_FILENAME
+    conn = sqlite3.connect(db_path)
+    initialize_session_schema(conn, db_path)
+    conn.execute(
+        "INSERT INTO sessions (session_id, seq, cwd, model_id, turn_count, message_count,"
+        " created_at, updated_at) VALUES (?, 1, ?, 'm', 1, 2, '2026-01-01T00:00:00Z',"
+        " '2026-01-01T00:00:00Z')",
+        (session_id, str(cwd)),
+    )
+    conn.commit()
+    return conn
 
 
 def test_remove_protects_dirty_ahead_and_active_session_lock(tmp_path: Path) -> None:
@@ -452,7 +400,7 @@ def test_remove_protects_dirty_ahead_and_active_session_lock(tmp_path: Path) -> 
     assert removed_clean["removed"] is True
     assert removed_clean["branch_deleted"] is True
     assert not wt_clean.context.worktree_path.exists()
-    assert _git(repo, "branch", "--list", "snow/wt/clean-wt") == ""
+    assert git(repo, "branch", "--list", "snow/wt/clean-wt") == ""
 
     # 2. Dirty worktree blocked without --force, removed with --force.
     (wt_dirty.context.worktree_path / "untracked.txt").write_text("wip\n", encoding="utf-8")
@@ -465,12 +413,12 @@ def test_remove_protects_dirty_ahead_and_active_session_lock(tmp_path: Path) -> 
     removed_dirty = remove_worktree(repo, "dirty-wt", force=True, config_dir=cfg)
     assert removed_dirty["removed"] is True
     assert removed_dirty["branch_deleted"] is False
-    assert _git(repo, "branch", "--list", "snow/wt/dirty-wt") != ""
+    assert git(repo, "branch", "--list", "snow/wt/dirty-wt") != ""
 
     # 3. Ahead commits blocked without --force, removed with --force + delete_branch.
     (wt_ahead.context.worktree_path / "README.md").write_text("committed\n", encoding="utf-8")
-    _git(wt_ahead.context.worktree_path, "add", "README.md")
-    _git(wt_ahead.context.worktree_path, "commit", "-m", "ahead commit")
+    git(wt_ahead.context.worktree_path, "add", "README.md")
+    git(wt_ahead.context.worktree_path, "commit", "-m", "ahead commit")
     st_ahead = inspect_worktree(wt_ahead.meta, config_dir=cfg)
     assert st_ahead.dirty is False
     assert st_ahead.ahead_commits == 1
@@ -481,45 +429,38 @@ def test_remove_protects_dirty_ahead_and_active_session_lock(tmp_path: Path) -> 
         repo, "ahead-wt", force=True, delete_branch=True, config_dir=cfg
     )
     assert removed_ahead["branch_deleted"] is True
-    assert _git(repo, "branch", "--list", "snow/wt/ahead-wt") == ""
+    assert git(repo, "branch", "--list", "snow/wt/ahead-wt") == ""
 
     # 4. Active session lock blocks removal EVEN WITH force=True (via SQLite sessions.cwd).
     session_id = new_session_id()
-    db_path = cfg / DB_FILENAME
-    conn = sqlite3.connect(db_path)
-    initialize_session_schema(conn, db_path)
-    conn.execute(
-        "INSERT INTO sessions (session_id, seq, cwd, model_id, turn_count, message_count,"
-        " created_at, updated_at) VALUES (?, 1, ?, 'm', 1, 2, '2026-01-01T00:00:00Z',"
-        " '2026-01-01T00:00:00Z')",
-        (session_id, str(wt_locked.context.worktree_path / "pkg")),
-    )
-    conn.commit()
-    conn.close()
-
-    lock = SessionLock(session_id, base_dir=cfg).acquire(mode="chat")
-    try:
+    _session_row(cfg, session_id, wt_locked.context.worktree_path / "pkg").close()
+    with SessionLock(session_id, base_dir=cfg).acquire(mode="chat"):
         st_locked = inspect_worktree(wt_locked.meta, config_dir=cfg)
         assert st_locked.active_session_ids == (session_id,)
         with pytest.raises(SnowError) as locked_exc:
             remove_worktree(repo, "locked-wt", force=True, delete_branch=True, config_dir=cfg)
         assert locked_exc.value.code == "worktree_in_use"
-    finally:
-        lock.release()
 
     # Also test lock detection via metadata owner_id before SQLite persistence.
     owner_sid = new_session_id()
     bind_worktree_owner(wt_locked.meta, owner_sid, config_dir=cfg)
-    owner_lock = SessionLock(owner_sid, base_dir=cfg).acquire(mode="chat")
-    try:
+    with SessionLock(owner_sid, base_dir=cfg).acquire(mode="chat"):
         with pytest.raises(SnowError) as owner_exc:
             remove_worktree(repo, "locked-wt", force=True, config_dir=cfg)
         assert owner_exc.value.code == "worktree_in_use"
-    finally:
-        owner_lock.release()
 
     # Once unlocked, removal succeeds.
     assert remove_worktree(repo, "locked-wt", delete_branch=True, config_dir=cfg)["removed"] is True
+
+
+def test_inspect_renamed_file_with_whitespace(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo with spaces")
+    cfg = tmp_path / "cfg with spaces"
+    wt = ensure_worktree(repo, "rename", config_dir=cfg)
+    git(wt.effective_cwd, "mv", "README.md", "new name.md")
+    (wt.effective_cwd / "extra.txt").touch()
+    assert inspect_worktree(wt.meta, config_dir=cfg).changed_files == ("new name.md", "extra.txt")
+    assert not ensure_worktree(repo, "rename", config_dir=cfg).created
 
 
 def test_prune_worktrees_cleans_orphaned_metadata(tmp_path: Path) -> None:
@@ -535,9 +476,6 @@ def test_prune_worktrees_cleans_orphaned_metadata(tmp_path: Path) -> None:
     assert res["count"] == 1
     assert [item.meta.name for item in list_worktrees(repo, config_dir=cfg)] == ["live-wt"]
     assert live.context.worktree_path.is_dir()
-
-
-# ---- AgentTools primer, Bash env vars & rebind_workspace ------------------------
 
 
 def test_agent_tools_default_primer_rebind_and_bash_env(
@@ -632,9 +570,6 @@ def test_agent_tools_default_primer_rebind_and_bash_env(
     unsub()
 
 
-# ---- WorktreeContext serialization & EnterWorktree codec ------------------------
-
-
 def test_worktree_context_serialization_roundtrip(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path / "repo")
     cfg = tmp_path / "cfg"
@@ -717,9 +652,6 @@ def test_enter_worktree_schema_parser_preview_and_result(tmp_path: Path) -> None
     assert failed_dict["error"] == {"code": "worktree_not_git", "message": "Not git"}
 
 
-# ---- verifier regression & edge-case tests --------------------------------------
-
-
 def test_exited_session_allows_remove_and_bind_owner_none(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path / "repo")
     cfg = tmp_path / "cfg"
@@ -730,19 +662,10 @@ def test_exited_session_allows_remove_and_bind_owner_none(tmp_path: Path) -> Non
     sid1 = new_session_id()
     bind_worktree_owner(wt1.meta, sid1, config_dir=cfg)
 
-    db_path = cfg / DB_FILENAME
-    conn = sqlite3.connect(db_path)
-    initialize_session_schema(conn, db_path)
-    conn.execute(
-        "INSERT INTO sessions (session_id, seq, cwd, model_id, turn_count, message_count,"
-        " created_at, updated_at) VALUES (?, 1, ?, 'm', 1, 2, '2026-01-01T00:00:00Z',"
-        " '2026-01-01T00:00:00Z')",
-        (sid1, str(wt1.context.worktree_path)),
-    )
-    conn.commit()
-
-    lock1 = SessionLock(sid1, base_dir=cfg).acquire(mode="chat")
-    try:
+    with (
+        closing(_session_row(cfg, sid1, wt1.context.worktree_path)) as conn,
+        SessionLock(sid1, base_dir=cfg).acquire(mode="chat"),
+    ):
         # While cwd is inside wt1, removal is blocked.
         with pytest.raises(SnowError) as exc_in:
             remove_worktree(repo, "exited-wt", force=True, config_dir=cfg)
@@ -754,16 +677,12 @@ def test_exited_session_allows_remove_and_bind_owner_none(tmp_path: Path) -> Non
         assert inspect_worktree(wt1.meta, config_dir=cfg).active_session_ids == ()
         res = remove_worktree(repo, "exited-wt", delete_branch=True, config_dir=cfg)
         assert res["removed"] is True
-    finally:
-        conn.close()
-        lock1.release()
 
     # Case 2: Unpersisted turn-0 session bound via owner_id cleared by bind_worktree_owner(None).
     wt2 = ensure_worktree(repo, "turn0-wt", config_dir=cfg)
     sid2 = new_session_id()
     meta2 = bind_worktree_owner(wt2.meta, sid2, config_dir=cfg)
-    lock2 = SessionLock(sid2, base_dir=cfg).acquire(mode="chat")
-    try:
+    with SessionLock(sid2, base_dir=cfg).acquire(mode="chat"):
         with pytest.raises(SnowError) as exc_turn0:
             remove_worktree(repo, "turn0-wt", force=True, config_dir=cfg)
         assert exc_turn0.value.code == "worktree_in_use"
@@ -772,8 +691,6 @@ def test_exited_session_allows_remove_and_bind_owner_none(tmp_path: Path) -> Non
         assert cleared.owner_id is None
         assert inspect_worktree(cleared, config_dir=cfg).active_session_ids == ()
         assert remove_worktree(repo, "turn0-wt", delete_branch=True, config_dir=cfg)["removed"]
-    finally:
-        lock2.release()
 
 
 def test_detached_head_on_managed_worktree_raises_conflict(tmp_path: Path) -> None:
@@ -781,7 +698,7 @@ def test_detached_head_on_managed_worktree_raises_conflict(tmp_path: Path) -> No
     cfg = tmp_path / "cfg"
 
     wt = ensure_worktree(repo, "detach-wt", config_dir=cfg)
-    _git(wt.context.worktree_path, "checkout", "--detach", "HEAD")
+    git(wt.context.worktree_path, "checkout", "--detach", "HEAD")
 
     with pytest.raises(SnowError) as exc:
         ensure_worktree(repo, "detach-wt", config_dir=cfg)
@@ -795,19 +712,19 @@ def test_worktreeinclude_bracket_brace_patterns_and_parent_file_collision(tmp_pa
 
     # Older commit where `secrets` is a tracked regular file.
     (repo / "secrets").write_text("tracked-regular-file\n", encoding="utf-8")
-    _git(repo, "add", "secrets")
-    _git(repo, "commit", "-m", "secrets as file")
-    older_commit = _git(repo, "rev-parse", "HEAD")
+    git(repo, "add", "secrets")
+    git(repo, "commit", "-m", "secrets as file")
+    older_commit = git(repo, "rev-parse", "HEAD")
 
     # Later commit replaces `secrets` file with ignored dir + adds bracket/brace include rules.
-    _git(repo, "rm", "secrets")
+    git(repo, "rm", "secrets")
     (repo / ".gitignore").write_text("secrets/\nbuild-1/\nenv-a/\n", encoding="utf-8")
     (repo / ".worktreeinclude").write_text(
         "secrets/api.key\nbuild-[0-9]/cfg.json\n{env-a,env-b}/*.local\n",
         encoding="utf-8",
     )
-    _git(repo, "add", ".gitignore", ".worktreeinclude")
-    _git(repo, "commit", "-m", "replace secrets with ignored dir")
+    git(repo, "add", ".gitignore", ".worktreeinclude")
+    git(repo, "commit", "-m", "replace secrets with ignored dir")
 
     (repo / "secrets").mkdir()
     (repo / "secrets" / "api.key").write_text("k\n", encoding="utf-8")

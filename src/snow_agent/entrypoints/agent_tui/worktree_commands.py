@@ -34,7 +34,7 @@ _ENTER_USAGE = "Usage: /worktree enter [NAME] [--base REF]"
 _EXIT_USAGE = "Usage: /worktree exit [--remove]"
 
 
-def _config_dir_for(app: Any, worktree: WorktreeContext | None) -> Path | None:
+def _config_dir_for(worktree: WorktreeContext | None) -> Path | None:
     """Infer the worktree config dir without accessing private runtime members."""
     if worktree is not None and worktree.worktree_path.parent.parent.name == WORKTREES_DIRNAME:
         return worktree.worktree_path.parent.parent.parent
@@ -50,50 +50,29 @@ def _error_text(err: SnowError, prefix: str = "/worktree") -> str:
 def _parse_enter_args(tokens: list[str]) -> tuple[str | None, str | None]:
     name: str | None = None
     base_ref: str | None = None
-    idx = 0
-    while idx < len(tokens):
-        token = tokens[idx]
-        if token == "--base":
-            if idx + 1 >= len(tokens) or not tokens[idx + 1].strip():
-                raise SnowError("invalid_arguments", f"Missing value for --base. {_ENTER_USAGE}")
-            if base_ref is not None:
-                raise SnowError("invalid_arguments", f"Duplicate --base option. {_ENTER_USAGE}")
-            base_ref = tokens[idx + 1]
-            idx += 2
-            continue
-        if token.startswith("--base="):
-            value = token.split("=", 1)[1]
+    args = iter(tokens)
+    for token in args:
+        if token == "--base" or token.startswith("--base="):
+            value = next(args, "") if token == "--base" else token.removeprefix("--base=")
             if not value.strip():
                 raise SnowError("invalid_arguments", f"Missing value for --base. {_ENTER_USAGE}")
             if base_ref is not None:
                 raise SnowError("invalid_arguments", f"Duplicate --base option. {_ENTER_USAGE}")
             base_ref = value
-            idx += 1
-            continue
-        if token.startswith("-"):
+        elif token.startswith("-"):
             raise SnowError("invalid_arguments", f"Unknown option {token!r}. {_ENTER_USAGE}")
-        if name is not None:
+        elif name is not None:
             raise SnowError(
                 "invalid_arguments", f"Unexpected extra argument {token!r}. {_ENTER_USAGE}"
             )
-        name = token
-        idx += 1
-    return name, base_ref
-
-
-def _parse_exit_args(tokens: list[str]) -> bool:
-    remove = False
-    for token in tokens:
-        if token == "--remove":
-            remove = True
         else:
-            raise SnowError("invalid_arguments", f"Unknown argument {token!r}. {_EXIT_USAGE}")
-    return remove
+            name = token
+    return name, base_ref
 
 
 def _status_rows(app: Any) -> list[Text]:
     wt: WorktreeContext | None = app._chat.worktree
-    cfg = _config_dir_for(app, wt)
+    cfg = _config_dir_for(wt)
     if wt is not None and wt.managed:
         items: list[tuple[str, str | Text]] = [
             ("Status", Text("active (isolated worktree)", style=SNOW_COLORS["accent"])),
@@ -131,7 +110,7 @@ def _status_rows(app: Any) -> list[Text]:
         return detail_rows(items)
     items.append(("Repository", str(repo.repo_root)))
     try:
-        managed = list_worktrees(app.workspace_path, config_dir=cfg)
+        managed = list_worktrees(repo, config_dir=cfg)
     except SnowError:
         managed = ()
     items.append(("Managed", str(len(managed))))
@@ -170,30 +149,19 @@ def _format_list_row(item: WorktreeStatus, *, current_name: str | None) -> Text:
 
 def _handle_list(app: Any) -> None:
     wt = app._chat.worktree
-    cfg = _config_dir_for(app, wt)
-    try:
-        items = list_worktrees(app.workspace_path, config_dir=cfg)
-    except SnowError as err:
-        app._writer.post_line(_error_text(err, "/worktree list"), "error")
-        return
-    if not items:
-        app._writer.post_result(
-            "Managed worktrees · 0",
-            [muted("No managed worktrees for this repository.")],
-        )
-        return
+    cfg = _config_dir_for(wt)
+    items = list_worktrees(app.workspace_path, config_dir=cfg)
     current_name = wt.name if wt is not None and wt.managed else None
     rows = [_format_list_row(item, current_name=current_name) for item in items]
-    app._writer.post_result(f"Managed worktrees · {len(items)}", rows)
+    app._writer.post_result(
+        f"Managed worktrees · {len(items)}",
+        rows or [muted("No managed worktrees for this repository.")],
+    )
 
 
 def _handle_enter(app: Any, tokens: list[str]) -> None:
-    try:
-        name, base_ref = _parse_enter_args(tokens)
-        ensured = app._chat.enter_worktree(name=name, base_ref=base_ref)
-    except SnowError as err:
-        app._writer.post_line(_error_text(err, "/worktree enter"), "error")
-        return
+    name, base_ref = _parse_enter_args(tokens)
+    ensured = app._chat.enter_worktree(name=name, base_ref=base_ref)
     wt = ensured.context
     action = "Entered new worktree" if ensured.created else "Attached to worktree"
     items: list[tuple[str, str | Text]] = [
@@ -224,86 +192,59 @@ def _handle_enter(app: Any, tokens: list[str]) -> None:
 
 
 def _handle_exit(app: Any, tokens: list[str]) -> None:
-    try:
-        remove = _parse_exit_args(tokens)
-        result = app._chat.exit_worktree(remove=remove)
-    except SnowError as err:
-        app._writer.post_line(_error_text(err, "/worktree exit"), "error")
-        return
-    name = str(result.get("name") or "")
-    branch = str(result.get("branch") or "")
-    wt_path = str(result.get("worktree_path") or "")
-    cwd = str(result.get("cwd") or app.workspace_path)
+    for token in tokens:
+        if token != "--remove":
+            raise SnowError("invalid_arguments", f"Unknown argument {token!r}. {_EXIT_USAGE}")
+    remove = bool(tokens)
+    result = app._chat.exit_worktree(remove=remove)
+    name = result["name"]
     items: list[tuple[str, str | Text]] = [
-        ("Workspace", cwd),
-        ("Left", f"{name} ({branch})"),
+        ("Workspace", result["cwd"]),
+        ("Left", f"{name} ({result['branch']})"),
     ]
-    if remove:
-        if result.get("removed"):
-            status_text = (
-                "removed (branch deleted)" if result.get("branch_deleted") else "removed"
-            )
-            items.append(("Cleanup", Text(status_text, style=SNOW_COLORS["success"])))
-        else:
-            reason = str(result.get("kept_reason") or "worktree could not be removed")
-            items.append(("Cleanup", Text(f"kept · {reason}", style=SNOW_COLORS["warning"])))
-            items.append(("Path", wt_path))
-            items.append(
-                (
-                    "Hint",
-                    muted(f"Force remove later with: snow agent worktree remove {name} --force"),
-                )
-            )
+    if result["removed"]:
+        label = "removed (branch deleted)" if result["branch_deleted"] else "removed"
+        items.append(("Cleanup", Text(label, style=SNOW_COLORS["success"])))
     else:
-        items.append(("Cleanup", muted("kept worktree and branch intact")))
-        items.append(("Path", wt_path))
-        items.append(("Hint", muted(f"Remove later with: snow agent worktree remove {name}")))
+        if remove:
+            reason = result.get("kept_reason") or "worktree could not be removed"
+            items.append(("Cleanup", Text(f"kept · {reason}", style=SNOW_COLORS["warning"])))
+            hint = f"Force remove later with: snow agent worktree remove {name} --force"
+        else:
+            items.append(("Cleanup", muted("kept worktree and branch intact")))
+            hint = f"Remove later with: snow agent worktree remove {name}"
+        items.extend([("Path", result["worktree_path"]), ("Hint", muted(hint))])
     app._writer.post_result("Worktree exited", detail_rows(items))
 
 
 def handle_worktree_command(app: Any, argument: str) -> None:
     """Dispatch ``/worktree [status|list|enter|exit]`` in the chat TUI."""
     app._input.set_draft("")
-    raw = argument.strip()
-    if not raw:
-        app._writer.post_result("Worktree status", _status_rows(app))
-        return
     try:
-        tokens = shlex.split(raw)
+        command, *rest = shlex.split(argument) or ["status"]
     except ValueError as err:
         app._writer.post_line(f"/worktree: invalid arguments: {err}", "error")
         return
-    sub = tokens[0].lower()
-    rest = tokens[1:]
-    if sub == "status":
-        if rest:
-            app._writer.post_line("Usage: /worktree status", "error")
-            return
-        app._writer.post_result("Worktree status", _status_rows(app))
-        return
-    if sub == "list":
-        if rest:
-            app._writer.post_line("Usage: /worktree list", "error")
-            return
-        _handle_list(app)
-        return
-    if sub == "enter":
-        _handle_enter(app, rest)
-        return
-    if sub == "exit":
-        _handle_exit(app, rest)
-        return
-    app._writer.post_line(f"Unknown subcommand {tokens[0]!r}. {_USAGE}", "error")
+    sub = command.lower()
+    try:
+        if sub in ("status", "list") and rest:
+            app._writer.post_line(f"Usage: /worktree {sub}", "error")
+        elif sub == "status":
+            app._writer.post_result("Worktree status", _status_rows(app))
+        elif sub == "list":
+            _handle_list(app)
+        elif sub == "enter":
+            _handle_enter(app, rest)
+        elif sub == "exit":
+            _handle_exit(app, rest)
+        else:
+            app._writer.post_line(f"Unknown subcommand {command!r}. {_USAGE}", "error")
+    except SnowError as err:
+        app._writer.post_line(_error_text(err, f"/worktree {sub}"), "error")
 
 
 class WorktreeConfirmScreen(InlineCardScreen):
-    """Inline confirmation card for model-requested ``EnterWorktree`` calls.
-
-    All model-supplied text (name, branch, base ref, reason) is rendered with
-    ``markup=False`` so Rich markup tokens display literally. ``esc`` and
-    ``ctrl+c`` both dismiss as cancelled (no worktree created) and never leak
-    into the app's quit confirmation window.
-    """
+    """Render model input literally and require an explicit entry decision."""
 
     APPROVE = "approve"
     REJECT = "reject"
@@ -311,23 +252,13 @@ class WorktreeConfirmScreen(InlineCardScreen):
     CSS = (
         InlineCardScreen.CSS
         + """
-    #worktree-body {
+    #worktree-body, #worktree-warning, #worktree-detail {
         width: 1fr;
         height: auto;
         margin: 1 0 0 0;
     }
-    #worktree-warning {
-        width: 1fr;
-        height: auto;
-        margin: 1 0 0 0;
-        color: $warning;
-    }
-    #worktree-detail {
-        width: 1fr;
-        height: auto;
-        margin: 1 0 0 0;
-        color: $text-muted;
-    }
+    #worktree-warning { color: $warning; }
+    #worktree-detail { color: $text-muted; }
     #worktree-hint {
         margin: 0 0 1 0;
     }
@@ -341,18 +272,17 @@ class WorktreeConfirmScreen(InlineCardScreen):
         cancel_exit_window: Callable[[], None],
     ) -> None:
         super().__init__(cancel_exit_window)
-        self._preview = dict(preview)
-        self._name = str(self._preview.get("name") or "")
-        self._branch = str(self._preview.get("branch") or "")
-        self._base_ref = str(self._preview.get("base_ref") or "HEAD")
+        self._name = str(preview.get("name") or "")
+        self._branch = str(preview.get("branch") or "")
+        self._base_ref = str(preview.get("base_ref") or "HEAD")
         self._short_commit = str(
-            self._preview.get("short_commit")
-            or self._preview.get("base_short")
-            or str(self._preview.get("base_commit") or "")[:12]
+            preview.get("short_commit")
+            or preview.get("base_short")
+            or str(preview.get("base_commit") or "")[:12]
         )
-        self._dirty_origin = bool(self._preview.get("dirty_origin"))
-        self._attaching = bool(self._preview.get("attaching") or self._preview.get("exists"))
-        self._reason = str(self._preview.get("reason") or "")
+        self._dirty_origin = bool(preview.get("dirty_origin"))
+        self._attaching = bool(preview.get("attaching") or preview.get("exists"))
+        self._reason = str(preview.get("reason") or "")
 
     def _title_text(self) -> str:
         return "Attach to isolated worktree" if self._attaching else "Enter isolated worktree"
@@ -387,35 +317,26 @@ class WorktreeConfirmScreen(InlineCardScreen):
         )
 
     def compose(self) -> ComposeResult:
-        self._title_widget = Static(self._title_text(), classes="card-title", markup=False)
-        self._counter = Static("", classes="card-count", markup=False)
-        self._body_widget = Static(self._body_text(), id="worktree-body", markup=False)
-        self._warning_widget = Static(
-            (
-                "Note: uncommitted changes in the origin workspace will stay in origin"
-                " and will NOT be carried into this worktree."
-            ),
-            id="worktree-warning",
-            markup=False,
-        )
-        self._options = PickerList(id="worktree-options", counter=self._counter, noun="options")
+        counter = Static("", classes="card-count", markup=False)
+        self._options = PickerList(id="worktree-options", counter=counter, noun="options")
         self._detail = Static("", id="worktree-detail", markup=False)
-        self._hint = Static(
-            "↑/↓ move · enter select · esc cancel",
-            id="worktree-hint",
-            classes="card-hint",
-            markup=False,
-        )
         with Vertical(classes="inline-card"):
             with Horizontal(classes="card-header"):
-                yield self._title_widget
-                yield self._counter
-            yield self._body_widget
+                yield Static(self._title_text(), classes="card-title", markup=False)
+                yield counter
+            yield Static(self._body_text(), id="worktree-body", markup=False)
             if self._dirty_origin:
-                yield self._warning_widget
+                yield Static(
+                    "Note: uncommitted changes in the origin workspace will stay in origin"
+                    " and will NOT be carried into this worktree.",
+                    id="worktree-warning", markup=False,
+                )
             yield self._options
             yield self._detail
-            yield self._hint
+            yield Static(
+                "↑/↓ move · enter select · esc cancel",
+                id="worktree-hint", classes="card-hint", markup=False,
+            )
 
     def on_mount(self) -> None:
         self.watch(self._options, "highlighted", self._show_detail)
@@ -430,9 +351,7 @@ class WorktreeConfirmScreen(InlineCardScreen):
     def _show_detail(self, highlighted: int | None) -> None:
         if highlighted is None:
             return
-        option = self._options.get_option_at_index(highlighted)
-        desc = next((text for cid, _, text in self._choices() if cid == option.id), "")
-        self._detail.update(desc)
+        self._detail.update(self._choices()[highlighted][2])
 
     def action_cancel(self) -> None:
         self._cancel_exit_window()
@@ -459,13 +378,8 @@ def worktree_decision_summary(
     branch = str(preview.get("branch") or "")
     if result.get("approved"):
         if active_worktree is not None and active_worktree.managed:
-            return [
-                (
-                    f"worktree approved · entered {active_worktree.name}"
-                    f" ({active_worktree.branch})",
-                    "user",
-                )
-            ]
+            label = f"{active_worktree.name} ({active_worktree.branch})"
+            return [(f"worktree approved · entered {label}", "user")]
         label = f"{name} ({branch})" if branch else name
         return [(f"worktree approved · failed to enter {label}".strip(), "note")]
     status = str(result.get("status") or "rejected")

@@ -13,9 +13,7 @@ from ...agent_worktree import (
     EnsuredWorktree,
     WorktreeContext,
     ensure_worktree,
-    find_worktree_by_path,
     generate_worktree_name,
-    inspect_worktree,
     remove_worktree,
 )
 from ...errors import SnowError
@@ -51,9 +49,8 @@ class WorktreeController:
         return None
 
     def _config_dir(self) -> Path | None:
-        persistence = self.binding.persistence
-        store = getattr(persistence, "store", None) if persistence is not None else None
-        base_dir = getattr(store, "base_dir", None) if store is not None else None
+        store = getattr(self.binding.persistence, "store", None)
+        base_dir = getattr(store, "base_dir", None)
         return base_dir if isinstance(base_dir, Path) else None
 
     def _check_preconditions(self, *, action: str, allow_during_turn: bool) -> None:
@@ -105,10 +102,8 @@ class WorktreeController:
         self.binding.unsubscribe_background()
         try:
             rebind_tools(target_cwd, worktree=worktree)
-        except BaseException:
+        finally:
             self.binding.subscribe_background(self.activity.generation)
-            raise
-        self.binding.subscribe_background(self.activity.generation)
 
         new_primer = fresh_primer(self.binding.tools)
         rule_loader = (
@@ -190,18 +185,12 @@ class WorktreeController:
                 "status": status if isinstance(status, str) and status else "rejected",
             }
         preview = pending.worktree if isinstance(pending.worktree, dict) else {}
-        req_name = raw.get("name")
-        name = (
-            req_name.strip()
-            if isinstance(req_name, str) and req_name.strip()
-            else preview.get("name")
-        )
-        req_base = raw.get("base_ref")
-        base_ref = (
-            req_base.strip()
-            if isinstance(req_base, str) and req_base.strip()
-            else preview.get("base_ref")
-        )
+
+        def choice(key: str) -> str | None:
+            value = raw.get(key)
+            return value.strip() if isinstance(value, str) and value.strip() else preview.get(key)
+
+        name, base_ref = choice("name"), choice("base_ref")
         if base_ref == "HEAD" and preview.get("attaching"):
             base_ref = None
         try:
@@ -241,42 +230,34 @@ class WorktreeController:
             )
         self._apply_rebind(target, None, action="exited")
 
-        removed = False
-        branch_deleted = False
-        kept_reason: str | None = None
+        cleanup: dict[str, Any] = {}
+        kept_reason = None
         if remove:
-            cfg = self._config_dir()
-            meta = find_worktree_by_path(current.worktree_path, config_dir=cfg)
-            if meta is None:
-                kept_reason = "worktree metadata was not found"
-            else:
-                status = inspect_worktree(meta, config_dir=cfg)
-                if status.active_session_ids:
-                    kept_reason = (
-                        "worktree is still held by active session(s): "
-                        + ", ".join(status.active_session_ids)
-                    )
-                elif status.dirty or status.ahead_commits > 0:
-                    reasons: list[str] = []
-                    if status.dirty:
-                        reasons.append("uncommitted changes")
-                    if status.ahead_commits > 0:
-                        reasons.append(f"{status.ahead_commits} commit(s) ahead of base")
+            try:
+                cleanup = remove_worktree(
+                    target, current.name, delete_branch=True, config_dir=self._config_dir()
+                )
+            except SnowError as err:
+                if err.code == "worktree_not_found":
+                    kept_reason = "worktree metadata was not found"
+                elif err.code == "worktree_in_use":
+                    holders = ", ".join(err.details["active_session_ids"])
+                    kept_reason = f"worktree is still held by active session(s): {holders}"
+                elif err.code == "worktree_has_changes":
+                    reasons = ["uncommitted changes"] if err.details["dirty"] else []
+                    if ahead := err.details["ahead_commits"]:
+                        reasons.append(f"{ahead} commit(s) ahead of base")
                     kept_reason = "kept because worktree has " + " and ".join(reasons)
                 else:
-                    res = remove_worktree(
-                        target, current.name, force=False, delete_branch=True, config_dir=cfg
-                    )
-                    removed = bool(res.get("removed"))
-                    branch_deleted = bool(res.get("branch_deleted"))
+                    raise
         return {
             "exited": True,
             "name": current.name,
             "branch": current.branch,
             "worktree_path": str(current.worktree_path),
             "cwd": str(self.binding.cwd),
-            "removed": removed,
-            "branch_deleted": branch_deleted,
+            "removed": cleanup.get("removed", False),
+            "branch_deleted": cleanup.get("branch_deleted", False),
             "kept_reason": kept_reason,
         }
 
