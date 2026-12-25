@@ -6,7 +6,8 @@ import asyncio
 import hashlib
 import inspect
 import re
-from collections.abc import Mapping
+import ssl
+from collections.abc import Iterator, Mapping
 from importlib import import_module
 from typing import Any, Literal
 
@@ -14,6 +15,7 @@ from .agent_models import ModelEntry
 from .errors import SnowError
 from .logutil import log_event
 from .model_limits import LimitSignal, classify_limit
+from .tls_trust import trusted_context
 
 #: Stall timeout (seconds) of the SDK transports: the official SDK default.
 #: httpx applies it to every silent stretch of a request, so a response may
@@ -59,6 +61,7 @@ _ErrorCategory = Literal[
     "remote_protocol",
     "read_error",
     "connection",
+    "certificate",
     "incomplete_stream",
     "provider_error",
     "unexpected",
@@ -111,16 +114,22 @@ def _openai_sdk_client(base_url: str, api_key: str) -> Any:
 
     Module-level seam so tests inject a client bound to a scripted
     transport. The SDK retries nothing (``max_retries=0``): a silent
-    retry would break the agent loop's cancellation semantics.
+    retry would break the agent loop's cancellation semantics. The HTTP
+    client is the SDK's own, built here only to hand it the TLS trust of
+    :func:`trusted_context`.
     """
     import httpx2
-    from openai import AsyncOpenAI
+    from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
+    timeout = httpx2.Timeout(_STALL_TIMEOUT, connect=_HTTP_CONNECT_TIMEOUT)
     return AsyncOpenAI(
         base_url=base_url,
         api_key=api_key,
         max_retries=0,
-        timeout=httpx2.Timeout(_STALL_TIMEOUT, connect=_HTTP_CONNECT_TIMEOUT),
+        timeout=timeout,
+        http_client=DefaultAsyncHttpxClient(
+            base_url=base_url, timeout=timeout, verify=trusted_context()
+        ),
     )
 
 
@@ -128,16 +137,23 @@ def _anthropic_sdk_client(base_url: str, api_key: str) -> Any:
     """Build the ``anthropic`` SDK client for Messages requests.
 
     Module-level seam so tests inject a client bound to a scripted
-    ``httpx2`` transport. Retries stay off (``max_retries=0``).
+    ``httpx2`` transport. Retries stay off (``max_retries=0``). The HTTP
+    client is the SDK's own, built here only to hand it the TLS trust of
+    :func:`trusted_context`.
     """
     import httpx2
-    from anthropic import AsyncAnthropic
+    from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
 
+    base_url = _anthropic_base_url(base_url)
+    timeout = httpx2.Timeout(_STALL_TIMEOUT, connect=_HTTP_CONNECT_TIMEOUT)
     return AsyncAnthropic(
-        base_url=_anthropic_base_url(base_url),
+        base_url=base_url,
         api_key=api_key,
         max_retries=0,
-        timeout=httpx2.Timeout(_STALL_TIMEOUT, connect=_HTTP_CONNECT_TIMEOUT),
+        timeout=timeout,
+        http_client=DefaultAsyncHttpxClient(
+            base_url=base_url, timeout=timeout, verify=trusted_context()
+        ),
     )
 
 
@@ -219,10 +235,54 @@ class ModelLimitError(SnowError):
         )
 
 
+def _related(err: BaseException) -> Iterator[BaseException]:
+    """``err`` and every exception it names, shallowest first.
+
+    Besides the explicit ``__cause__`` chain this follows ``__context__``
+    and the exceptions a wrapper carries as its arguments: httpcore2 wraps
+    the handshake failure in a ``ConnectError`` and the connection pool then
+    detaches it from ``__cause__``, so the rejected certificate survives only
+    there.
+    """
+    queue = [err]
+    seen: set[int] = set()
+    while queue:
+        item = queue.pop(0)
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        yield item
+        for linked in (item.__cause__, item.__context__, *item.args):
+            if isinstance(linked, BaseException):
+                queue.append(linked)
+
+
+def _cause_name(err: BaseException) -> str | None:
+    """Class name of the deepest exception behind ``err``; never its message."""
+    name = type(err).__name__
+    for cause in _related(err):
+        name = type(cause).__name__
+    return name
+
+
+def _certificate_error(err: BaseException) -> ssl.SSLCertVerificationError | None:
+    """The rejected certificate behind a transport failure, if that is what failed."""
+    return next(
+        (cause for cause in _related(err) if isinstance(cause, ssl.SSLCertVerificationError)),
+        None,
+    )
+
+
 def _transport_category(err: BaseException) -> _ErrorCategory:
-    """Classify transport types along the SDK's explicit cause chain."""
+    """Classify transport types along the SDK's explicit cause chain.
+
+    A rejected certificate ranks first wherever the failure names one:
+    httpx2 folds it into ``ConnectError`` with the DNS and refusal errors.
+    """
     import httpx2
 
+    if _certificate_error(err) is not None:
+        return "certificate"
     seen: set[int] = set()
     cause: BaseException | None = err
     while cause is not None and id(cause) not in seen:
@@ -267,6 +327,7 @@ def _log_model_error(
         code=failure.code,
         status_code=status,
         trace_fingerprint=trace_fingerprint,
+        cause=failure.details.get("cause"),
     )
     return failure
 
@@ -360,16 +421,21 @@ def _provider_failure(
                 "Retry the task; repeated timeouts suggest the"
                 " endpoint is unreachable or too slow.",
             ),
-            details={"model_id": entry.id, "provider": provider, "status_code": status},
+            details=_transport_details(entry, status, _cause_name(err)),
         ), "timeout"
     if status in (None, 400, 413, 422) and _context_rejected(body):
         return context_overflow(), "provider_error"
+    # Only a failure without an HTTP status is explained by its exception.
+    cause = None
     if status is not None:
         category = "http_status"
     elif body is not None:
         category = "provider_error"
     else:
         category = _transport_category(err)
+        cause = _cause_name(err)
+        if category == "certificate":
+            return _certificate_failure(entry, err, cause), category
 
     message = f"The request to the {provider} endpoint for model {entry.id!r} failed"
     if wire_api != "messages":
@@ -388,9 +454,7 @@ def _provider_failure(
             " then retry; switch models with the model menu if it persists."
         )
     )
-    details: dict[str, Any] = {
-        "model_id": entry.id, "provider": provider, "status_code": status,
-    }
+    details = _transport_details(entry, status, cause)
     if status == 529:
         details["transient"] = True
         next_step = "Retry later or switch models if the endpoint keeps returning HTTP 529."
@@ -402,6 +466,51 @@ def _provider_failure(
         next_steps=(next_step,),
         details=details,
     ), category
+
+
+def _transport_details(
+    entry: ModelEntry, status: int | None, cause: str | None
+) -> dict[str, Any]:
+    """Identify the model and the failure; ``cause`` names the exception class."""
+    details: dict[str, Any] = {
+        "model_id": entry.id, "provider": entry.provider, "status_code": status,
+    }
+    if cause is not None:
+        details["cause"] = cause
+    return details
+
+
+def _certificate_failure(
+    entry: ModelEntry, err: BaseException, cause: str | None
+) -> SnowError:
+    """A certificate this machine could not verify; retrying cannot change it.
+
+    The verify code is reported, not interpreted: OpenSSL and the macOS trust
+    evaluation number their results each in its own way, and a root this
+    machine does not trust is by far the most common one. The steps lead
+    with it.
+    """
+    code = getattr(_certificate_error(err), "verify_code", None)
+    details: dict[str, Any] = {
+        "model_id": entry.id, "provider": entry.provider, "status_code": None,
+        "verify_code": code,
+    }
+    if cause is not None:
+        details["cause"] = cause
+    outcome = f" (verify code {code})" if code is not None else ""
+    return SnowError(
+        "model_certificate_verification_failed",
+        f"The {entry.provider} endpoint for model {entry.id!r} presented a TLS certificate"
+        f" that could not be verified{outcome}.",
+        next_steps=(
+            "Trust the root that signed the endpoint's certificate, then retry: install the"
+            " system CA bundle (ca-certificates) in a container, or point SSL_CERT_FILE at a"
+            " bundle that includes the root, such as a private root or the root of a"
+            " TLS-inspecting proxy. For other verify codes, check that base_url matches the"
+            " certificate's hostname and that this machine's clock is right.",
+        ),
+        details=details,
+    )
 
 
 def _stream_ended(

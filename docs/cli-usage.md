@@ -24,7 +24,7 @@ snow upgrade --check --json
 
 - `pip` 安装使用当前解释器的 `python -m pip install --upgrade snow-agent`（用户目录安装加 `--user`；解释器被标记为外部管理时加 `--break-system-packages`）。`pipx` 安装执行 `pipx upgrade snow-agent`。`uv tool` 安装执行 `uv tool upgrade --reinstall-package snow-agent snow-agent`，该参数隐含对 snow-agent 缓存的强制刷新，避免刚发布的版本被 uv 缓存挡住；安装时被精确 pin 在某个版本（`uv tool install snow-agent==X.Y.Z`）的，改用 `uv tool install --reinstall-package snow-agent snow-agent@latest` 重装并解除 pin。
 - 版本检查只访问 `https://pypi.org/pypi/snow-agent/json`，不接受包名、版本号或索引 URL，也不使用 sudo。代理与 curl 相同：已设置时用 `https_proxy`/`HTTPS_PROXY`，否则用 `all_proxy`/`ALL_PROXY`；`no_proxy`/`NO_PROXY` 命中的主机直连。这些变量都没有时使用系统代理（macOS 系统配置、Windows Internet 设置）。代理 URL 可以是 `http`、`https`、`socks4`、`socks4a`、`socks5` 或 `socks5h`，没有写明协议时按 HTTP 代理。
-- TLS 校验保持开启，信任与安装器一致：pip、pipx 和 uv 信任操作系统证书库，版本检查同样信任它（企业网络把 TLS 拦截代理的根证书放在系统证书库里，所以 `pip install --upgrade snow-agent` 能通）；另外叠加安装器被配置的 CA 包：`SSL_CERT_FILE`、`SSL_CERT_DIR`（OpenSSL 与 uv 读取），`PIP_CERT` 以及 pip 配置文件里的 `cert`（pip 与 pipx 读取），`REQUESTS_CA_BUNDLE`、`CURL_CA_BUNDLE`（pip 经 requests 读取）。路径不存在或读不出的 CA 包被跳过，其余信任照常生效。版本检查不需要单独配置。
+- TLS 校验保持开启，信任与安装器一致：pip、pipx 和 uv 信任操作系统证书库，版本检查同样信任它（企业网络把 TLS 拦截代理的根证书放在系统证书库里，所以 `pip install --upgrade snow-agent` 能通）；另外叠加安装器被配置的 CA 包：`SSL_CERT_FILE`、`SSL_CERT_DIR`（OpenSSL 与 uv 读取），`PIP_CERT` 以及 pip 配置文件里的 `cert`（pip 与 pipx 读取），`REQUESTS_CA_BUNDLE`、`CURL_CA_BUNDLE`（pip 经 requests 读取）。路径不存在或读不出的 CA 包被跳过，其余信任照常生效。版本检查不需要单独配置。模型请求、WebFetch 与 WebSearch 共用这套信任（`core/tls_trust.py`）：Windows 与 macOS 信任操作系统证书库，其余平台取 OpenSSL 的系统根证书，机器上没有任何系统证书库时（如未安装 `ca-certificates` 的 Linux 容器）回退到随包的 Mozilla 根证书；证书与主机名校验始终开启。
 - 读不到 PyPI 时错误码是 `upgrade_check_failed`。`details.reason` 是底层失败原因（证书错误、连接被拒绝、隧道状态行等），URL 里的用户名和密码会去掉，不只给出异常类名。当前安装可以原地升级时，`next_steps` 还会给出安装器自己的升级命令（如 `python -m pip install --upgrade snow-agent`），供只有安装器能连上索引的网络直接使用。
 - 源码 editable、本地路径或 VCS 安装不会被 PyPI 包覆盖。`uvx` / `uv tool run` 没有持久安装；发现新版本时返回 `upgrade_ephemeral`，下一步是 `uvx --refresh snow-agent`，或先 `uv tool install snow-agent`。
 - 安装成功后当前进程仍是旧版本，需要新开一条命令。daemon 正在运行时，先 `daemon stop` 再 `daemon start`，调度器才会用新代码；已经在跑的 Worker 会把当前轮次跑完。
@@ -973,12 +973,13 @@ agent 命令组的错误码：
 | `tool_execution_failed` | 工具批调度或结果处理异常，无法完成配对，本轮终止（改动文件在 `details.files`） | 重试任务；持续失败则简化任务 |
 | `model_auth_failed` / `model_request_timeout` | 供应商侧鉴权失败或传输超时 | 按 `next_steps` 检查密钥或重试 |
 | `model_request_failed` | 模型请求失败。HTTP 529、连接被拒、协议错误或读错误会先在轮次内自动重试 | HTTP 529 持续时稍后再试或换模型，其他错误按 `next_steps` 排查 |
+| `model_certificate_verification_failed` | 端点的 TLS 证书无法校验：本机信任的根没有一个为它签名，或主机名、有效期不匹配。不在轮次内重试 | 按 `next_steps` 安装系统 CA 包（`ca-certificates`）或把 `SSL_CERT_FILE` 指向包含该根的证书包（私有根、TLS 拦截代理的根）；`details.cause` 与 `details.verify_code` 给出底层原因 |
 | `model_stream_interrupted` | 短退避后仍读不完响应流：读取时断开（含首条数据前断开），或流结束时缺少完成信号 | 单次抖动已在轮次内自动重试。仍出现时再重试任务；反复断流则检查模型端点及经过的代理 |
 | `model_rate_limited` / `model_quota_exhausted` | 频率或套餐限额暂停，或余额、硬预算需要处理 | 根据 `details.recovery` 和 `next_steps` 续接保存的请求 |
 | `model_recovery_pending` / `model_recovery_not_found` | 会话正在等待先前请求，或没有可续接的请求 | 有待恢复请求时先续接或取消 |
 | `turn_in_progress` / `turn_cancelled` | 重复提交 / 轮次被取消，含 `agent run` 被 Ctrl+C 中断（退出码 1，正在运行的命令随之终止）；改动文件在 `details.files` | 等当前轮结束或重新提交 |
 
-排查模型传输时，设置 `SNOW_AGENT_LOG_LEVEL=INFO`，查看 `agent_model_error` 的 `wire_api`、`phase`、`category`、`code` 及实际收到的 HTTP 状态。HTTP 529 的结构化 `trace_id` 或 `request_id` 可用时，`trace_fingerprint` 记录其 SHA-256 前 16 个十六进制字符，便于比对。`agent_transport_retry` 记录重试序号和计划等待秒数。后台 Bash 失败有独立的退出码和 stderr 摘要。聊天中可用 `ctrl+o` 展开当前会话的工具详情。Git 传输失败时先核对原命令、远端和目标目录，再独立复测相应的 clone 或 fetch。
+排查模型传输时，设置 `SNOW_AGENT_LOG_LEVEL=INFO`，查看 `agent_model_error` 的 `wire_api`、`phase`、`category`、`code` 及实际收到的 HTTP 状态；没有 HTTP 状态的传输失败带 `cause`（最底层异常的类名，如 `SSLCertVerificationError`、`gaierror`），`--json` 的 `error.details` 带同一个 `cause`，证书失败另有 `verify_code`，外部 harness 可据此自动归类。HTTP 529 的结构化 `trace_id` 或 `request_id` 可用时，`trace_fingerprint` 记录其 SHA-256 前 16 个十六进制字符，便于比对。`agent_transport_retry` 记录重试序号和计划等待秒数。后台 Bash 失败有独立的退出码和 stderr 摘要。聊天中可用 `ctrl+o` 展开当前会话的工具详情。Git 传输失败时先核对原命令、远端和目标目录，再独立复测相应的 clone 或 fetch。
 
 ## config：只读配置查看
 

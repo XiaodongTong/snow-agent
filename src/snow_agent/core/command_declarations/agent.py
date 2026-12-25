@@ -758,6 +758,11 @@ AGENT_RUN = _leaf(
             "The model request failed, for example before a response was established.",
         ),
         (
+            "model_certificate_verification_failed",
+            "The endpoint's TLS certificate could not be verified. It is not retried;"
+            " details.cause and details.verify_code name the failure.",
+        ),
+        (
             "model_stream_interrupted",
             "Reading the model response was interrupted, or the stream ended without"
             " a completion signal. The turn retries a short transport budget first.",

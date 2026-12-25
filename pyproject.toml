@@ -26,6 +26,7 @@ classifiers = [
 ]
 dependencies = [
     "anthropic>=2.0,<3",
+    "certifi>=2024",
     "httpx2>=2.12,<3",
     "markdown-it-py>=2.1",
     "openai>=3.20,<4",

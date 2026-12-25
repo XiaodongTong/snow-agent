@@ -8,18 +8,17 @@ import os
 import socket
 import ssl
 import subprocess
-import sys
 import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 import pytest
-import truststore
 
+from _tls_harness import make_chain
 from snow_agent import __version__
 from snow_agent.cli.app import run_cli
-from snow_agent.core import services, upgrade_tls
+from snow_agent.core import services, tls_trust
 from snow_agent.core import upgrade as upgrade_mod
 from snow_agent.core.errors import SnowError
 from snow_agent.core.upgrade import (
@@ -1218,86 +1217,13 @@ INSTALLER_STEP = (
     "Or upgrade without the PyPI check: /usr/bin/python3 -m pip install --upgrade"
     " --disable-pip-version-check snow-agent"
 )
-LEAF_EXTENSIONS = (
-    "basicConstraints=CA:FALSE\n"
-    "keyUsage=digitalSignature,keyEncipherment\n"
-    "extendedKeyUsage=serverAuth\n"
-    "subjectAltName=IP:127.0.0.1\n"
-)
-
-
-def _openssl(*args: str) -> None:
-    subprocess.run(["openssl", *args], check=True, capture_output=True)
-
-
-def _make_chain(directory: Path) -> tuple[Path, Path, Path]:
-    """A private root, and the leaf for 127.0.0.1 that it signed."""
-    directory.mkdir(parents=True, exist_ok=True)
-    root = directory / "root.pem"
-    root_key = directory / "root-key.pem"
-    request = directory / "leaf.csr"
-    extensions = directory / "leaf.ext"
-    leaf = directory / "leaf.pem"
-    leaf_key = directory / "leaf-key.pem"
-    _openssl(
-        "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-        "-keyout", str(root_key), "-out", str(root),
-        "-subj", "/CN=corp-root", "-addext", "basicConstraints=critical,CA:TRUE",
-    )
-    _openssl(
-        "req", "-newkey", "rsa:2048", "-nodes",
-        "-keyout", str(leaf_key), "-out", str(request), "-subj", "/CN=127.0.0.1",
-    )
-    extensions.write_text(LEAF_EXTENSIONS)
-    _openssl(
-        "x509", "-req", "-in", str(request), "-CA", str(root), "-CAkey", str(root_key),
-        "-CAcreateserial", "-out", str(leaf), "-days", "1", "-extfile", str(extensions),
-    )
-    return root, leaf, leaf_key
 
 
 def _intercepted_origin(monkeypatch, tmp_path: Path) -> Path:
     """Serve PyPI's JSON under the private chain; return its root bundle."""
-    root, leaf, key = _make_chain(tmp_path / "chain")
-    _use_origin(monkeypatch, _start_origin(leaf, key), None)
-    return root
-
-
-def test_trusted_context_uses_the_system_store_and_keeps_verifying() -> None:
-    context = upgrade_tls.trusted_context()
-    assert isinstance(context, truststore.SSLContext)
-    assert context.verify_mode == ssl.CERT_REQUIRED
-    assert context.check_hostname is True
-
-
-def test_trusted_context_falls_back_to_openssl_without_truststore(monkeypatch) -> None:
-    monkeypatch.setitem(sys.modules, "truststore", None)
-    context = upgrade_tls.trusted_context()
-    assert type(context) is ssl.SSLContext
-    assert context.verify_mode == ssl.CERT_REQUIRED
-    assert context.check_hostname is True
-
-
-def test_trusted_context_loads_configured_bundles_and_skips_broken_ones(
-    clean_proxy, monkeypatch, tmp_path: Path
-) -> None:
-    # get_ca_certs() exists on the plain context only.
-    monkeypatch.setitem(sys.modules, "truststore", None)
-    first, _, _ = _make_chain(tmp_path / "one")
-    second, _, _ = _make_chain(tmp_path / "two")
-    missing = tmp_path / "missing.pem"
-    monkeypatch.setenv("SSL_CERT_FILE", str(missing))
-    monkeypatch.setenv("PIP_CERT", str(first))
-    monkeypatch.setenv("CURL_CA_BUNDLE", str(second))
-    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(second))
-    context = upgrade_tls.trusted_context()
-    configured = {ssl.PEM_cert_to_DER_cert(path.read_text()) for path in (first, second)}
-    assert configured <= set(context.get_ca_certs(binary_form=True))
-    assert upgrade_tls._ca_locations() == [
-        {"cafile": str(missing)},
-        {"cafile": str(first)},
-        {"cafile": str(second)},
-    ]
+    chain = make_chain(tmp_path / "chain")
+    _use_origin(monkeypatch, _start_origin(chain.leaf, chain.leaf_key), None)
+    return chain.root
 
 
 def test_system_store_rejects_what_it_does_not_trust(clean_proxy, monkeypatch, tmp_path):
@@ -1347,13 +1273,13 @@ def test_pip_config_cert_is_read_from_every_pip_location(tmp_path: Path, monkeyp
     (user / "pip.conf").write_text("[global]\ncert = ${CORP_BUNDLE}\n")
     override = tmp_path / "override.conf"
     override.write_text(f"[global]\ncert = {tmp_path / 'override-ca.pem'}\n")
-    monkeypatch.setattr(upgrade_tls, "_GLOBAL_PIP_CONFIG_DIRS", ())
-    monkeypatch.setattr(upgrade_tls.sys, "prefix", str(site))
-    monkeypatch.setattr(upgrade_tls.Path, "home", lambda: home)
+    monkeypatch.setattr(tls_trust, "_GLOBAL_PIP_CONFIG_DIRS", ())
+    monkeypatch.setattr(tls_trust.sys, "prefix", str(site))
+    monkeypatch.setattr(tls_trust.Path, "home", lambda: home)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     monkeypatch.setenv("PIP_CONFIG_FILE", str(override))
     monkeypatch.setenv("CORP_BUNDLE", str(tmp_path / "user-ca.pem"))
-    assert upgrade_tls._pip_config_certs() == [
+    assert tls_trust._pip_config_certs() == [
         str(tmp_path / "override-ca.pem"),
         str(tmp_path / "site-ca.pem"),
         str(tmp_path / "user-ca.pem"),
@@ -1361,8 +1287,8 @@ def test_pip_config_cert_is_read_from_every_pip_location(tmp_path: Path, monkeyp
 
     # pip reads no configuration file at all when this is os.devnull.
     monkeypatch.setenv("PIP_CONFIG_FILE", os.devnull)
-    assert upgrade_tls._pip_config_files() == []
-    assert upgrade_tls._pip_config_certs() == []
+    assert tls_trust._pip_config_files() == []
+    assert tls_trust._pip_config_certs() == []
 
 
 def test_check_failure_offers_the_installers_own_command(capsys, config: Path, monkeypatch):
