@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -18,10 +19,24 @@ from .agent_events import TurnCancelled, TurnFailed, TurnFinished
 from .agent_models import ModelEntry, ThinkingChoice, load_models_config, thinking_choices
 from .agent_subagent_roles import SubagentRole
 from .agent_tool_results import bounded_subagent_result
+from .agent_worktree import (
+    EnsuredWorktree,
+    default_worktree_branch,
+    ensure_worktree,
+    inspect_worktree,
+    remove_worktree,
+)
 from .errors import SnowError
 
 MAX_SUBAGENT_DEPTH = 1
 MAX_CONCURRENT_SUBAGENTS = 4
+MAX_SUBAGENT_CHANGED_FILES = 20
+_BRANCH_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def new_subagent_run_id() -> str:
+    """Allocate one unique subagent run identifier."""
+    return f"sub-{uuid4().hex}"
 
 
 @dataclass(frozen=True)
@@ -29,11 +44,91 @@ class SubagentOutcome:
     status: Literal["completed", "failed", "cancelled"]
     reply: str = ""
     error: tuple[str, str] | None = None
+    worktree: dict[str, Any] | None = None
 
 
 SUBAGENT_CANCELLED = SubagentOutcome(
     "cancelled", error=("turn_cancelled", "The subagent was cancelled.")
 )
+
+
+def prepare_subagent_worktree(
+    parent_cwd: Path,
+    *,
+    role: SubagentRole,
+    run_id: str,
+    config_dir: Path | None = None,
+) -> EnsuredWorktree:
+    """Create a fresh isolated git worktree for one ``isolation: worktree`` subagent run."""
+    short_id = run_id.removeprefix("sub-")[:8] or uuid4().hex[:8]
+    wt_name = f"sub-{short_id}"
+    role_slug = _BRANCH_SLUG_RE.sub("-", role.id).strip(".-") or "role"
+    branch = default_worktree_branch(short_id, owner_kind="subagent", role_id=role_slug)
+    return ensure_worktree(
+        parent_cwd,
+        wt_name,
+        branch=branch,
+        config_dir=config_dir,
+        owner_kind="subagent",
+        owner_id=run_id,
+    )
+
+
+def finalize_subagent_worktree(
+    ensured: EnsuredWorktree,
+    *,
+    config_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Clean an unchanged subagent worktree, or preserve and report dirty/ahead changes."""
+    try:
+        status = inspect_worktree(ensured.meta, config_dir=config_dir)
+    except SnowError as err:
+        return {
+            "isolated": True,
+            "cleaned": False,
+            "name": ensured.meta.name,
+            "path": str(ensured.context.worktree_path),
+            "branch": ensured.context.branch,
+            "base_commit": ensured.context.base_commit,
+            "dirty": True,
+            "ahead_commits": 0,
+            "changed_files": [],
+            "cleanup_error": err.message,
+        }
+    if not status.dirty and status.ahead_commits == 0:
+        try:
+            remove_worktree(
+                ensured.context.origin_repo_root,
+                ensured.meta.name,
+                force=True,
+                delete_branch=True,
+                config_dir=config_dir,
+            )
+            return {"isolated": True, "cleaned": True}
+        except SnowError as err:
+            return {
+                "isolated": True,
+                "cleaned": False,
+                "name": ensured.meta.name,
+                "path": str(ensured.context.worktree_path),
+                "branch": ensured.context.branch,
+                "base_commit": ensured.context.base_commit,
+                "dirty": False,
+                "ahead_commits": 0,
+                "changed_files": [],
+                "cleanup_error": err.message,
+            }
+    return {
+        "isolated": True,
+        "cleaned": False,
+        "name": ensured.meta.name,
+        "path": str(ensured.context.worktree_path),
+        "branch": ensured.context.branch,
+        "base_commit": ensured.context.base_commit,
+        "dirty": status.dirty,
+        "ahead_commits": status.ahead_commits,
+        "changed_files": list(status.changed_files[:MAX_SUBAGENT_CHANGED_FILES]),
+    }
 
 
 def resolve_subagent_model(
@@ -94,9 +189,18 @@ def parse_subagent_args(params: dict[str, Any]) -> tuple[str, str, bool]:
     return role, task, background
 
 
-async def run_subagent_to_completion(child: Any, task: str, api_key: str) -> SubagentOutcome:
+async def run_subagent_to_completion(
+    child: Any,
+    task: str,
+    api_key: str,
+    *,
+    worktree: EnsuredWorktree | None = None,
+    config_dir: Path | None = None,
+) -> SubagentOutcome:
     """Run a private initial turn and settle all of its background continuations."""
     notifications: tuple[BackgroundDelivery, ...] = ()
+    outcome: SubagentOutcome | None = None
+    wt_report: dict[str, Any] | None = None
     try:
         while True:
             terminal: TurnFinished | TurnFailed | TurnCancelled | None = None
@@ -106,9 +210,11 @@ async def run_subagent_to_completion(child: Any, task: str, api_key: str) -> Sub
                 if isinstance(event, (TurnFinished, TurnFailed, TurnCancelled)):
                     terminal = event
             if isinstance(terminal, TurnFailed):
-                return SubagentOutcome("failed", error=(terminal.code, terminal.message))
+                outcome = SubagentOutcome("failed", error=(terminal.code, terminal.message))
+                break
             if isinstance(terminal, TurnCancelled):
-                return SUBAGENT_CANCELLED
+                outcome = SUBAGENT_CANCELLED
+                break
             if not isinstance(terminal, TurnFinished):
                 raise SnowError("model_stream_interrupted", "The subagent turn did not finish.")
             delivery = None
@@ -122,14 +228,30 @@ async def run_subagent_to_completion(child: Any, task: str, api_key: str) -> Sub
                     break
                 await child._background.wait_for_change(cancel_event=child._cancel_event)
             if child._cancel_event.is_set():
-                return SUBAGENT_CANCELLED
+                outcome = SUBAGENT_CANCELLED
+                break
             if delivery is None:
-                return SubagentOutcome("completed", reply=terminal.reply)
+                outcome = SubagentOutcome("completed", reply=terminal.reply)
+                break
             task = format_background_notification(delivery)
             notifications = (delivery,)
+    except asyncio.CancelledError:
+        outcome = SUBAGENT_CANCELLED
+    except SnowError as err:
+        outcome = SubagentOutcome("failed", error=(err.code, err.message))
+    except Exception:
+        outcome = SubagentOutcome(
+            "failed", error=("subagent_failed", "The subagent failed unexpectedly.")
+        )
     finally:
         await child.close_subagents()
         await asyncio.to_thread(child.terminate_all_background, reset=True)
+        if worktree is not None:
+            wt_report = await asyncio.to_thread(
+                finalize_subagent_worktree, worktree, config_dir=config_dir
+            )
+    assert outcome is not None
+    return replace(outcome, worktree=wt_report) if wt_report is not None else outcome
 
 
 @dataclass
@@ -166,6 +288,10 @@ class SubagentRuns:
         self._closed = False
 
     @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
     def has_running(self) -> bool:
         return bool(self._runs)
 
@@ -189,18 +315,28 @@ class SubagentRuns:
         limit: int,
         drive: Callable[[], Awaitable[SubagentOutcome]],
         cancel: Callable[[], None],
+        run_id: str | None = None,
+        on_skip_cleanup: Callable[[], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         if self._closed:
             raise SnowError("turn_cancelled", "This session is closing.")
-        run_id = f"sub-{uuid4().hex}"
-        run = self._runs[run_id] = _Run(cancel)
+        effective_run_id = run_id if run_id is not None else new_subagent_run_id()
+        run = self._runs[effective_run_id] = _Run(cancel)
         tree.running += 1
         if background:
-            self._background.start_subagent(run_id)
+            self._background.start_subagent(effective_run_id)
 
         async def execute() -> dict[str, Any]:
             try:
-                outcome = SUBAGENT_CANCELLED if run.cancelled else await drive()
+                if run.cancelled:
+                    wt = (
+                        await asyncio.to_thread(on_skip_cleanup)
+                        if on_skip_cleanup is not None
+                        else None
+                    )
+                    outcome = replace(SUBAGENT_CANCELLED, worktree=wt)
+                else:
+                    outcome = await drive()
             except asyncio.CancelledError:
                 outcome = SUBAGENT_CANCELLED
             except SnowError as err:
@@ -210,19 +346,28 @@ class SubagentRuns:
                     "failed", error=("subagent_failed", "The subagent failed unexpectedly.")
                 )
             if run.cancelled:
-                outcome = SUBAGENT_CANCELLED
+                outcome = replace(SUBAGENT_CANCELLED, worktree=outcome.worktree)
             result = bounded_subagent_result(
-                role, run_id, outcome.status, reply=outcome.reply, error=outcome.error, limit=limit
+                role,
+                effective_run_id,
+                outcome.status,
+                reply=outcome.reply,
+                error=outcome.error,
+                worktree=outcome.worktree,
+                limit=limit,
             )
             tree.running -= 1
-            del self._runs[run_id]
+            del self._runs[effective_run_id]
             if background:
                 self._background.finish_subagent(
-                    run_id, role, outcome.status, result, deliver=not self._closed
+                    effective_run_id, role, outcome.status, result, deliver=not self._closed
                 )
             return result
 
         run.job = asyncio.create_task(execute())
         if background:
-            return {"ok": True, "data": {"role": role, "run_id": run_id, "status": "started"}}
+            return {
+                "ok": True,
+                "data": {"role": role, "run_id": effective_run_id, "status": "started"},
+            }
         return await asyncio.shield(run.job)
