@@ -283,6 +283,34 @@ def test_model_picker_confirms_thinking_and_switch(tmp_path: Path) -> None:
 
 
 
+def test_custom_model_manual_effort_can_be_set_and_cleared(tmp_path: Path) -> None:
+    first, second = make_grouped_entries(tmp_path)
+    manual = replace(first, reasoning_options=({"type": "manual_effort"},))
+    shared = FakeTuiSession(second, [])
+    app = make_grouped_app(tmp_path, {first.id: shared, second.id: shared}, second, manual)
+    app._chat.switch_model(second, _effort_choices(second)[-1])
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            for expected, target in [(0, 3), (3, 0)]:
+                app.query_one("#input", TextArea).text = f"/model {manual.id}"
+                await pilot.press("enter")
+                await wait_until(lambda: bool(screen_query(app, "#thinking-picker-options")), pilot)
+                picker = app.screen.query_one("#thinking-picker-options", OptionList)
+                assert picker.highlighted == expected
+                assert "Use endpoint settings" in str(picker.options[0].prompt)
+                picker.highlighted = target
+                await focus_and_enter(pilot, picker)
+                await pilot.pause()
+                assert app.current_entry.id == manual.id
+                assert (app.current_thinking.value if app.current_thinking else None) == (
+                    "high" if target else None
+                )
+
+    asyncio.run(scenario())
+
+
 def test_same_model_preselects_current_thinking(tmp_path: Path) -> None:
     first, second = make_grouped_entries(tmp_path)
     shared = FakeTuiSession(second, [])

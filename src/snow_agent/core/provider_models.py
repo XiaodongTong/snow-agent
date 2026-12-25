@@ -64,7 +64,7 @@ from typing import Any
 from .errors import SnowError
 from .logutil import log_event
 from .model_adapter import _anthropic_base_url
-from .provider_catalog import CatalogModel
+from .provider_catalog import CatalogModel, ProviderCatalog, sanitize_reasoning_options
 
 #: HTTP timeouts (seconds) for the listing requests.
 _LISTING_TIMEOUT = 30.0
@@ -80,6 +80,7 @@ class EndpointModel:
     retire_date: str | None
     kind: str | None = None
     apis: tuple[str, ...] | None = None
+    reasoning_options: tuple[Mapping[str, Any], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -182,12 +183,35 @@ async def list_endpoint_models(
             retire_date=_retire_date(model),
             kind=getattr(model, "type", None),
             apis=tuple(model.api) if isinstance(getattr(model, "api", None), Mapping) else None,
+            reasoning_options=_listed_options(model, protocol),
         )
         for model in getattr(page, "data", None) or ()
         if isinstance(getattr(model, "id", None), str) and model.id
     ]
     log_event("provider_models_listed", protocol=protocol, count=len(records))
     return records
+
+
+def _listed_options(model: Any, protocol: str) -> tuple[Mapping[str, Any], ...] | None:
+    """Read explicit endpoint levels, distinguishing missing metadata from opt-out."""
+    if getattr(model, "reasoning", None) is False:
+        return ()
+    raw = getattr(model, "reasoning_options", None)
+    if raw is None or raw == []:
+        levels = getattr(model, "supported_reasoning_efforts", None)
+        effort = getattr(getattr(model, "capabilities", None), "effort", None)
+        if levels == [] or (levels is None and getattr(effort, "supported", None) is False):
+            return ()
+        if levels is None and getattr(effort, "supported", False) is True:
+            levels = [
+                level for level in ("low", "medium", "high", "xhigh", "max")
+                if getattr(getattr(effort, level, None), "supported", False) is True
+            ]
+        if not isinstance(levels, list):
+            return None
+        raw = [{"type": "effort", "values": levels}]
+    options, invalid = sanitize_reasoning_options(raw, provider_id=protocol, model_id=model.id)
+    return None if invalid and not options else options
 
 
 def _retire_date(model: Any) -> str | None:
@@ -209,6 +233,7 @@ async def discover_models(
     catalog_models: Sequence[CatalogModel] = (),
     headers: Mapping[str, str] | None = None,
     catalog_provider_id: str | None = None,
+    catalog: ProviderCatalog | None = None,
 ) -> list[DiscoveredModel]:
     """Discover the provider's models, preferring the live endpoint.
 
@@ -226,6 +251,9 @@ async def discover_models(
     belong to (the ``match_endpoint`` result, ``None`` for a custom
     endpoint); it decides which catalog-deprecated ids the provider still
     serves (:data:`_RETAINED_DEPRECATED`).
+
+    For a custom endpoint, the full ``catalog`` supplies thinking options
+    only. It cannot add models, affect filtering or replace the live list.
     """
     live: list[EndpointModel] | None = None
     failure: SnowError | None = None
@@ -238,8 +266,16 @@ async def discover_models(
     retained = _retained_ids(catalog_provider_id)
     catalog_by_id = {model.id: model for model in catalog_models}
     if live is not None:
+        # A relay can reuse a catalog slug while serving additional models.
+        # Keep provider-specific curation, but resolve thinking on the relay.
+        custom = not catalog_provider_id and not catalog_models
+        if catalog is not None and catalog_provider_id is not None:
+            provider = catalog.provider(catalog_provider_id)
+            if provider is not None:
+                custom = provider.api_base.rstrip("/") != base_url.rstrip("/")
         return _curate_endpoint_models(
-            live, catalog_by_id, protocol=protocol, retained=retained
+            live, catalog_by_id, protocol=protocol, retained=retained,
+            custom_catalog=(catalog or ProviderCatalog({})) if custom else None,
         )
     fallback_allowed = failure is not None and failure.code in (
         "model_list_unavailable",
@@ -350,6 +386,7 @@ def _curate_endpoint_models(
     catalog_by_id: Mapping[str, CatalogModel],
     *,
     protocol: str,
+    custom_catalog: ProviderCatalog | None = None,
     retained: frozenset[str] = frozenset(),
 ) -> list[DiscoveredModel]:
     """Curate the endpoint listing to the currently offerable models.
@@ -388,9 +425,19 @@ def _curate_endpoint_models(
     }
     out = []
     for record, catalog_model in kept:
-        reasoning, reasoning_options = _reasoning_metadata(
-            record.id, catalog_model, catalog_by_id, retained=retained
-        )
+        if custom_catalog is not None and record.id not in retained:
+            options = record.reasoning_options
+            if options is None:
+                if catalog_model is None:
+                    options = custom_catalog.custom_reasoning_options(record.id, protocol)
+                elif catalog_model.reasoning_options or not catalog_model.reasoning:
+                    options = catalog_model.reasoning_options
+            reasoning = bool(options)
+            reasoning_options = options if options is not None else ({"type": "manual_effort"},)
+        else:
+            reasoning, reasoning_options = _reasoning_metadata(
+                record.id, catalog_model, catalog_by_id, retained=retained
+            )
         out.append(
             DiscoveredModel(
                 id=record.id,

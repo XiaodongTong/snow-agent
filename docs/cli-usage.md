@@ -475,7 +475,7 @@ providers:
       - id: glm-4.7             # 上游模型 id；选择 id 变为 zhipu/glm-4.7
         name: GLM-4.7
         reasoning: true
-        reasoning_options:      # 思考强度取值，来自 models.dev 目录
+        reasoning_options:      # 思考强度取值，可来自端点或 models.dev
           - type: effort
             values: [low, high]
         thinking_params:        # 可选：按模型进一步覆盖思考参数名
@@ -522,8 +522,12 @@ printf '%s\n' "$VLLM_KEY" | snow-agent agent setup --provider my-vllm --protocol
    - 目录未收录的模型在自建端点上一律保留；在目录供应商下，仅当目录已收录的模型数不足未收录模型数的两倍时保留（此时目录显然没有覆盖该端点）；
    - 结果按目录 `release_date` 新到旧排序（无日期者殿后）。
 
-   端点无清单路由或不可达时回退目录列表并应用同样的收敛，鉴权/限流错误就地报错。清单在保存时固定，重新执行 `agent setup`（或 `/connect` 选同一供应商 id）刷新。后续步骤可用 Esc 逐步返回并保留表单草稿。
-4. 在模型列表中按 Enter 或点击目标模型：模型带思考档位时先进入「Thinking intensity」步骤，停在所选模型的默认档位（提供 `medium` 时优先，否则取第一个档位），`enter` 确认保存、`esc` 返回模型列表；无思考档位的模型直接保存。随后立即作为默认模型将供应商段原子写入 models.yaml（0600、flock 串行、写前校验、保留已有内容；已有 `default_model` 优先，若其引用的条目在本次合并中消失则改用本次所选或移除），首跑向导同时把所选模型与思考档位写入 `default_model` 与 `default_thinking`，保存后直接进入会话，无需额外保存按钮。聊天中的 `/connect` 在 LLM 选项卡复用此流程：保存即合并进该会话加载的 models.yaml、刷新模型列表并把会话切换到所选模型与思考强度。
+   自定义端点优先使用模型清单里的 `reasoning_options`、`supported_reasoning_efforts` 或 Anthropic `capabilities.effort`。缺少档位时，按模型 ID 查找目录记录，优先使用 ID 中明确指定的供应商（如 `openai/gpt-5.5`），其次是所选协议的第一方供应商，再取其他同名记录中一致的档位。跨供应商匹配只补思考选项，保留实际端点返回的模型 ID 和清单。OpenAI 兼容端点通过 `reasoning_effort` 接收强度，Anthropic 协议通过 `output_config.effort` 接收。
+
+   自定义模型的档位未知或同名记录存在冲突时，`reasoning_options` 保存 `type: manual_effort`。向导和 `/model` 会提示手动档位未经验证，`agent models --json` 对这些模型返回 `reasoning_unverified: true`。保留 `Use endpoint settings` 时由端点决定，确认端点支持后可选 `low`、`medium`、`high`、`xhigh` 或 `max`。端点拒绝所选强度时，用 `/model` 重新选择 `Use endpoint settings`。端点明确声明不支持思考时直接保存模型。
+
+   已匹配供应商的端点无清单路由或不可达时回退目录列表并应用同样的收敛，鉴权/限流错误就地报错。清单在保存时固定，重新执行 `agent setup`（或 `/connect` 选同一供应商 id）刷新。后续步骤可用 Esc 逐步返回并保留表单草稿。
+4. 在模型列表中按 Enter 或点击目标模型：有思考选项时进入「Thinking intensity」。已知档位优先选中 `medium`，没有 `medium` 时选中第一档，手动档位默认选中 `Use endpoint settings`，`enter` 确认保存、`esc` 返回模型列表；无思考档位的模型直接保存。随后立即作为默认模型将供应商段原子写入 models.yaml（0600、flock 串行、写前校验、保留已有内容；已有 `default_model` 优先，若其引用的条目在本次合并中消失则改用本次所选或移除），首跑向导同时把所选模型与思考档位写入 `default_model` 与 `default_thinking`，保存后直接进入会话，无需额外保存按钮。聊天中的 `/connect` 在 LLM 选项卡复用此流程：保存即合并进该会话加载的 models.yaml、刷新模型列表并把会话切换到所选模型与思考强度。
 
 ### agent models：离线查看模型目录
 
@@ -690,7 +694,7 @@ snow-agent agent chat --session s-9a1b2c3d4e5f6071     # 按会话 ID 恢复
   - 常用最多 6 个。手动钉住的模型按钉住顺序优先列出，余位按同一 Snow 配置目录下各工作区已保存的对话轮数从多到少补齐，次数相同优先最近使用的模型。只统计当前可选的模型，每个模型 ID 只出现一次。没有钉住项和可用历史时，常用显示当前模型。
   - 在供应商页选中模型按 `→` 钉住，在供应商页或常用页选中已钉住的模型按 `←` 取消。已钉住 6 个时，先取消一个再添加。取消钉住后，高频模型仍可按使用次数进入常用。钉住操作立即保存，按模型配置文件路径区分，不改变当前模型或默认模型。
   - 在常用页输入关键词可搜索全部供应商，清空后恢复常用。供应商页只过滤该供应商的模型。支持按供应商、名称和 ID 匹配，切换选项卡时保留查询。模型名省略供应商前缀，跨供应商选择时可核对供应商。上游模型与 ID 及其末段均不同时也提供上游模型名。
-  - 所选模型带 `reasoning_options` 时继续打开思考强度选择器（选项来自配置里的目录数据，按内置翻译模式表与 `thinking_params` 覆盖映射为对应供应商的参数）；思考页只列出该模型的真实档位，停在当前使用的档位（目标模型也提供时），否则停在该模型的起始档位。带思考选项的模型始终落在具体档位上，没有「供应商默认」这一项：起始档位为 `medium`（模型提供时），否则是它的第一个档位（toggle 为 on，budget 为最小档）；没有 `reasoning_options` 的模型不发送思考参数。
+  - 所选模型带 `reasoning_options` 时继续打开思考强度选择器。已知档位优先沿用当前强度，否则选中 `medium` 或第一档（toggle 为 on，budget 为最小档）。自定义模型的 `manual_effort` 仅在同一模型上预选当前强度，切换到该模型时预选 `Use endpoint settings`。请求参数由内置翻译模式表和 `thinking_params` 决定。
 - `/project` 在空闲且没有待发消息时打开本地 Git 项目选择器。每一项两行：第一行是项目名，当前项标 `✓`；第二行是路径，并在同一行给出分支、未提交文件数（没有则标明工作区干净）以及相对已记录上游的领先和落后提交数。选中项左侧有一条贯穿名称和路径的标记，每一项下面有一条实线分隔。没有上游时不显示领先或落后；读不到状态时只保留分支名；`Standalone workspace` 没有 Git 状态。路径放不下时保留末段，并尽量保留 Git 状态。输入名称或路径过滤，用 `↑/↓` 选择、`enter` 确认，`esc` 或 `ctrl+c` 取消。默认选中当前目录所属的最近仓库。在仓库外启动时，`Standalone workspace` 代表原工作目录，本次聊天中可切回该目录。确认当前项会保留原目录和对话，包括从仓库子目录启动的情况。
   - 没有可用缓存时，Snow 在后台扫描用户主目录并报告加载状态。扫描识别嵌套仓库和独立 worktree，跳过任意层级以点开头的隐藏目录、目录符号链接、无权读取的目录、常见依赖目录及主目录下的 `Library`、`Applications`。结果保存在 Snow 配置目录的 `projects.json`。再次打开时自动过滤缓存中的隐藏路径和失效条目。当前仓库即使位于隐藏目录也会显示为当前项，切走后不再列出。新建或移动仓库后，在选择器里按 `ctrl+r` 重新扫描，期间可继续筛选和选择。
   - 选择其他仓库会在其根目录开启新的 Auto 会话，沿用模型和思考档位，按目标目录加载规则和 Skills。原会话的后台任务会停止，已保存对话仍绑定原目录。可在相同目录用 `/resume` 恢复，或用 `snow agent chat --session ID` 直接打开原会话。
@@ -699,7 +703,7 @@ snow-agent agent chat --session s-9a1b2c3d4e5f6071     # 按会话 ID 恢复
 - 会话历史在内部以协议中立的部件化格式维护：空闲时经 `/model` 切换模型（同协议或跨协议）或调整思考强度均保留当前对话上下文（用户消息、助手回答与工具往来完整保留；thinking/signature 与 `redacted_thinking` 等推理载荷保留在中立历史中，仅向原供应商、端点、请求协议和实际模型回传）。切换成功后保留当前页面并追加切换提示。状态区和仍在当前页面的启动信息同步显示新模型与思考强度。选择未变时不输出提示，切换失败时保留原模型与会话并就地打印错误。切换后立即把新模型与思考强度写入 models.yaml 的 `default_model` 与 `default_thinking`（原子写、flock、写前校验；未知 id 不改文件），下次不带 `--model` 的新会话从这里启动；同时同步进已落盘会话记录，未落盘会话仅更新内存态、待首轮提交时一并写入。`--continue` 与 `--session` 仍使用该会话自己保存的模型与思考档位。
 - 持久化时机：最终回答和本轮消息在同一事务提交，同时清除本轮的待恢复请求。模型限额可先保存待恢复请求，失败或取消不提交轮次。提交失败报 `session_persist_failed`。
 - 空闲时输入 `/connect` 打开「Connect your providers」，默认进入 LLM；`/decision-model` 打开同一向导并直接进入 Decision model。按 `tab` 或 `shift+tab` 在 LLM、Web Search 和 Decision model 之间切换，各自保留步骤、选择和输入。用 `↑/↓` 选择供应商，`enter` 继续，`esc` 或 `ctrl+c` 返回上一步，在供应商列表中则返回聊天。保存当前类型后回到聊天，其他未保存的草稿随之丢弃。轮次运行或停止中时，命令保留草稿并提示先结束当前轮。
-  - **LLM** 可筛选目录供应商或选择自定义端点（输入供应商 ID，按 `↑/↓` 选择协议），确认 base URL、录入 API 密钥、拉取模型清单并选择模型。有思考档位时再确认思考强度。保存将供应商合并进本会话实际加载的 `models.yaml`（含 `--config` 指定的文件），保留其他供应商和顶层配置，刷新 `/model` 列表，并在保留对话上下文的情况下切换模型和思考强度。切换成功后将选择写入 `default_model` 和 `default_thinking`。选择未变时提示 `already the current model`，切换失败时保留原模型。加载已保存文件失败时提示重启。
+  - **LLM** 可筛选目录供应商或选择自定义端点（输入供应商 ID，按 `↑/↓` 选择协议），确认 base URL、录入 API 密钥、拉取模型清单并选择模型。有已知档位或可手动指定强度时，再确认思考选项。保存将供应商合并进本会话实际加载的 `models.yaml`（含 `--config` 指定的文件），保留其他供应商和顶层配置，刷新 `/model` 列表，并在保留对话上下文的情况下切换模型和思考强度。切换成功后将选择写入 `default_model` 和 `default_thinking`。选择未变时提示 `already the current model`，切换失败时保留原模型。加载已保存文件失败时提示重启。
   - **Web Search** 列出搜索供应商的配置状态和默认标记。选中后按 `enter` 录入或替换密钥，再按 `enter` 保存。在列表中选中已配置的供应商，按 `d` 设为默认，按 `ctrl+x` 移除其配置。变更写入配置目录的 `search.yaml`，当前会话下一次调用 WebSearch 即生效。
   - 密钥字段自动聚焦并遮罩输入，调整终端大小时保留光标。退回上一步会丢弃该字段的密钥。密钥不进入聊天记录、终端滚动缓冲、输入历史或日志。拉取或保存失败时可按提示重试。
 - `/goal`：会话内的迭代目标闭环，与 `agent run --goal` 共用同一 Core 编排（验收判据、Reviewer 与硬护栏见「agent run」一节）。`/goal [--check CMD]... [--max-rounds N] [--max-stalls N] [--max-duration DUR] [--check-timeout SEC] [--no-review] OBJECTIVE` 启动一个 Goal：只解析开头连续的 `--` 选项，遇到 `--` 或第一个非选项 token 起的剩余原文原样作为目标（无需转义），`--check` 的值可用双引号包裹；默认启用 Reviewer，须至少有一条 `--check` 或保留 Reviewer。已有 Goal 处于运行或暂停状态时拒绝覆盖（先 `/goal status`、`/goal pause` 或 `/goal clear`），普通轮次运行中须先 ctrl+c；参数不合法时打印错误块且不改变现有状态。每轮依次为 Worker 轮次（照常逐轮持久化）→ `--check` 命令按声明顺序全部执行 → 全部通过后运行 Reviewer，任一未过即把裁剪后的诊断与评审缺口作为下一轮提示。Goal 运行期间输入的普通文本（enter、ctrl+n、`/steer`、`/queue` 同样）不进入 Steer / Queue 通道，而是成为下一轮的纠偏：待发预览区显示 `steering [i] …`（最多预览三条，其余数量汇总），空草稿按 `↑` 可撤回最后一条到输入框重新编辑；下一轮把纠偏置顶吸收，验证全部通过但仍有未吸收纠偏时不会结项。ctrl+c（或 `/goal pause`）立即中断在途模型请求、检查进程组或评审，Goal 转入暂停并保留全部进度（活动行显示 `goal paused` 与 `/goal resume`），退出确认窗提示「Goal paused · ctrl+c again to quit」。暂停期间可照常发送消息人工介入、`/model` 换模型，之后 `/goal resume [--max-rounds N] [--max-stalls N] [--max-duration DUR] [补充纠偏]` 继续（清零停滞计数并清除暂停原因）：因 `max_rounds_reached` 或 `steering_pending_at_budget` 暂停时须把 `--max-rounds` 提高到已用上限之上、因 `max_duration_reached` 暂停时须提高 `--max-duration`，否则明确拒绝并给出增配命令；暂停发生在验证阶段且期间既无人工对话也无新纠偏时，恢复只重跑该轮验证而不重做 Worker 轮次。`/goal` 无参等价 `/goal status`（无 Goal 时打印用法）；`/goal status` 随时可用，打印目标、状态、轮次、停滞、累计活跃时长 / 上限、检查命令清单、Reviewer 开关、最近一轮结论与待生效纠偏条数，仅在暂停或终态另附停止原因；`/goal clear` 仅在暂停或终态可用并打印 `goal cleared`；`/new`、`/clear`、`/resume` 切换会话时清掉内存中的 Goal 并提示 `goal cleared with session switch.`；`/help` 的会话信息带一行 `goal: <状态> (round k/N)`。

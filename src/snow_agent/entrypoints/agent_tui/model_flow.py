@@ -14,7 +14,13 @@ from typing import Any
 
 from ...core.agent_session_store import ModelFavorites, SessionStore
 from ...core.errors import SnowError
-from .pickers import _THINKING_CANCEL, ModelPickerScreen, ThinkingPickerScreen, thinking_preselect
+from .pickers import (
+    _THINKING_CANCEL,
+    ModelPickerScreen,
+    ThinkingPickerScreen,
+    thinking_picker_choices,
+    thinking_preselect,
+)
 
 
 class ModelFlow:
@@ -94,9 +100,7 @@ class ModelFlow:
 
     def _push_thinking_flow(self, entry: Any) -> None:
         """Open the thinking picker for ``entry`` and apply on confirm."""
-        from ...core.agent_models import thinking_choices
-
-        choices = thinking_choices(entry)
+        choices = thinking_picker_choices(entry.reasoning_options)
         if not choices:
             self.switch_entry(entry, None)
             self._app._input.focus()
@@ -105,7 +109,9 @@ class ModelFlow:
             ThinkingPickerScreen(
                 entry.id,
                 choices,
-                thinking_preselect(entry, choices, self._app.current_thinking),
+                thinking_preselect(
+                    entry, choices, self._app.current_thinking, self._app.current_entry.id,
+                ),
                 self._app.cancel_exit_window,
             ),
             self._thinking_flow_result(entry),
