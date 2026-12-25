@@ -48,6 +48,8 @@ from .agent_session_schema import (
     initialize_session_schema,
     next_seq,
 )
+from .agent_session_worktree import encode_worktree_json, row_worktree
+from .agent_session_worktree import update_session_workspace as _update_session_workspace
 from .agent_summary import Checkpoint, validate_summary
 from .config import resolve_config_dir
 from .errors import SnowError
@@ -87,6 +89,7 @@ class SessionRecord:
     created_at: str
     updated_at: str
     active: bool = False
+    worktree: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -169,6 +172,7 @@ class LoadedSession:
     turns: tuple[ReplayTurn, ...] = ()
     pending: PendingRequest | None = None
     checkpoint: Checkpoint | None = None
+    worktree: dict[str, Any] | None = None
 
 
 def _turn_files(raw: str) -> tuple[dict[str, str], ...]:
@@ -524,7 +528,7 @@ class SessionStore:
 
     def save_pending_request(
         self, session_id: str, cwd: str, model_id: str, thinking: Any,
-        pending: PendingRequest | None,
+        pending: PendingRequest | None, *, worktree: dict[str, Any] | None = None,
     ) -> None:
         """Store a paired request boundary under the controller's session lock."""
         validate_session_id(session_id)
@@ -551,10 +555,12 @@ class SessionStore:
                 if row is None:
                     conn.execute(
                         "INSERT INTO sessions(session_id, seq, cwd, model_id, thinking_json,"
-                        " title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        " title, created_at, updated_at, worktree_json)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             session_id, next_seq(conn), cwd, model_id, serialize_thinking(thinking),
                             derive_session_title(pending.user_text), now, now,
+                            encode_worktree_json(worktree),
                         ),
                     )
                 else:
@@ -638,6 +644,7 @@ class SessionStore:
         checkpoint: Checkpoint | None = None,
         history: tuple[NeutralMessage, ...] = (),
         transcript: str | None = None,
+        worktree: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Atomically append one finished turn; returns its stored counters.
 
@@ -677,18 +684,12 @@ class SessionStore:
                     conn.execute(
                         "INSERT INTO sessions(session_id, seq, cwd, model_id,"
                         " thinking_json, title, summary, turn_count,"
-                        " message_count, created_at, updated_at)"
-                        " VALUES(?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)",
+                        " message_count, created_at, updated_at, worktree_json)"
+                        " VALUES(?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)",
                         (
-                            session_id,
-                            seq,
-                            str(Path(cwd).resolve()),
-                            model_id,
-                            thinking_json,
-                            title,
-                            summary,
-                            now,
-                            now,
+                            session_id, seq, str(Path(cwd).resolve()), model_id,
+                            thinking_json, title, summary, now, now,
+                            encode_worktree_json(worktree),
                         ),
                     )
                     turn_count = 0
@@ -873,6 +874,11 @@ class SessionStore:
             ) from err
         finally:
             conn.close()
+
+    def update_session_workspace(
+        self, session_id: str, cwd: str, worktree: dict[str, Any] | None
+    ) -> None:
+        _update_session_workspace(self, session_id, cwd, worktree)
 
     def delete_session(self, session_id: str) -> dict[str, Any]:
         """Delete one session under its exclusive lock; removes the lock file."""
@@ -1080,6 +1086,7 @@ class SessionStore:
             updated_at=row["updated_at"],
             checkpoint=self._read_checkpoint(checkpoint_row, session_id, messages),
             pending=decode_pending(pending["payload_json"]) if pending is not None else None,
+            worktree=row_worktree(row),
             messages=messages,
             turns=_with_buddy_replies((
                 ReplayTurn(
@@ -1271,6 +1278,7 @@ class SessionStore:
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             active=is_session_locked(row["session_id"], base_dir=self.base_dir),
+            worktree=row_worktree(row),
         )
 
     def migration_backup(self, version: int) -> Path:

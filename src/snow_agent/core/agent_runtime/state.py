@@ -15,6 +15,7 @@ from ..agent_plan import AUTO, InteractionRequest
 from ..agent_recovery import PendingRequest, Recovery
 from ..agent_session_store import ReplayTurn, SessionStore
 from ..agent_usage import ContextUsageSnapshot
+from ..agent_worktree import WorktreeContext
 from ..errors import SnowError
 
 ActivityPhase = Literal[
@@ -74,6 +75,7 @@ class RuntimeSpec:
     reasoning: str | None = None
     thinking: ThinkingChoice | None = None
     cwd: str | Path | None = None
+    worktree: WorktreeContext | None = None
     session_id: str | None = None
     continue_latest: bool = False
     store: SessionStore | None = None
@@ -105,6 +107,7 @@ class SessionInfo:
     model_fallback_from: str | None = None
     notes: tuple[str, ...] = ()
     orphaned_background: tuple[tuple[str, str], ...] = ()
+    worktree: WorktreeContext | None = None
 
 
 @dataclass(frozen=True)
@@ -167,6 +170,7 @@ class RuntimeSnapshot:
     persisted: bool = False
     turn_count: int = 0
     orphaned_background: tuple[tuple[str, str], ...] = ()
+    worktree: WorktreeContext | None = None
 
 
 @dataclass(frozen=True)

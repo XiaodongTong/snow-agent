@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 from ..agent_background import BackgroundDelivery
@@ -11,6 +12,7 @@ from ..agent_events import TurnEvent
 from ..agent_goal import GoalEvent
 from ..agent_models import ModelEntry, ThinkingChoice
 from ..agent_plan import InteractionRequest
+from ..agent_worktree import WorktreeContext
 from ..errors import SnowError
 from .state import RuntimeOutcome, RuntimeSnapshot, SessionInfo, TurnSource
 
@@ -148,6 +150,17 @@ class SessionSwitched:
 
 
 @dataclass(frozen=True)
+class WorktreeChanged:
+    """The active session entered or exited an isolated git worktree in-place."""
+
+    session_id: str | None
+    cwd: Path
+    worktree: WorktreeContext | None
+    previous_cwd: Path
+    action: Literal["entered", "exited"]
+
+
+@dataclass(frozen=True)
 class RuntimeNote:
     """Non-secret diagnostic or status notice for hosts to display if desired."""
 
@@ -185,6 +198,7 @@ RuntimeEvent = (
     | ModeChanged
     | ModelChanged
     | SessionSwitched
+    | WorktreeChanged
     | RuntimeNote
     | StateChanged
     | TaskCompleted
@@ -208,4 +222,5 @@ __all__ = [
     "TurnEventObserved",
     "TurnPersistenceFailed",
     "TurnStarted",
+    "WorktreeChanged",
 ]

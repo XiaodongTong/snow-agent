@@ -19,7 +19,7 @@ from pathlib import Path
 from .agent_session_jsonl import indexed_write, migrate_buddy_messages, migrate_messages
 from .errors import SnowError
 
-SESSION_SCHEMA_VERSION = 6
+SESSION_SCHEMA_VERSION = 7
 
 _SESSION_DDL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     turn_count INTEGER NOT NULL DEFAULT 0,
     message_count INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    worktree_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_updated
     ON sessions(updated_at DESC, seq DESC);
@@ -240,6 +241,11 @@ def _upgrade(conn: sqlite3.Connection, db_path: Path) -> None:
             conn.execute(
                 "ALTER TABLE buddy_threads ADD COLUMN message_count INTEGER NOT NULL DEFAULT 0"
             )
+        session_cols = {
+            row["name"] for row in conn.execute("PRAGMA table_info(sessions)")
+        }
+        if session_cols and "worktree_json" not in session_cols:
+            conn.execute("ALTER TABLE sessions ADD COLUMN worktree_json TEXT")
         for statement in _SESSION_DDL.strip().rstrip(";").split(";"):
             conn.execute(statement)
         if legacy:

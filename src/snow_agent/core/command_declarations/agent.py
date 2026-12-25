@@ -9,6 +9,7 @@ from .agent_buddies import AGENT_BUDDIES
 from .agent_rules import AGENT_RULES
 from .agent_search import AGENT_SEARCH
 from .agent_sessions import AGENT_SESSIONS
+from .agent_worktrees import AGENT_WORKTREE
 from .types import ArgDecl, CommandDecl, _flag, _leaf, _value
 
 AGENT_PROVIDERS = _leaf(
@@ -241,7 +242,7 @@ AGENT_CHAT = _leaf(
     summary="Open the interactive agent TUI with an explicit configuration.",
     usage=(
         "snow-agent agent chat [--config PATH] [--model ID] [--cwd PATH]"
-        " [--continue | --session ID]"
+        " [--worktree NAME [--worktree-base REF]] [--continue | --session ID]"
     ),
     details=(
         "Starts the same TUI as running 'snow-agent' with no arguments, with an"
@@ -339,6 +340,17 @@ AGENT_CHAT = _leaf(
             "PATH",
             "Workspace directory the file tools operate in (default: the current directory).",
         ),
+        _value(
+            "--worktree",
+            "NAME",
+            "Create or attach a Snow-managed isolated git worktree named NAME and"
+            " run this session in it. Cannot be combined with --session.",
+        ),
+        _value(
+            "--worktree-base",
+            "REF",
+            "Base git ref for a new --worktree checkout (default: HEAD; requires --worktree).",
+        ),
         _flag(
             "--continue",
             "Resume the workspace's most recently updated saved session.",
@@ -371,7 +383,21 @@ AGENT_CHAT = _leaf(
         ("invalid_workspace", "The --cwd path is not an existing directory."),
         (
             "invalid_arguments",
-            "Both --continue and --session were given.",
+            "Conflicting flags such as --continue with --session,"
+            " --worktree-base without --worktree, or --worktree with --session.",
+        ),
+        ("worktree_not_git", "The --cwd path is not inside a git repository."),
+        (
+            "worktree_not_found",
+            "The requested --worktree does not exist when --continue is used.",
+        ),
+        (
+            "worktree_conflict",
+            "The existing worktree conflicts with the requested --worktree-base or branch.",
+        ),
+        (
+            "worktree_missing",
+            "The saved session's managed worktree directory no longer exists.",
         ),
         (
             "session_not_found",
@@ -420,7 +446,8 @@ AGENT_RUN = _leaf(
     usage=(
         "snow-agent agent run [PROMPT] [--goal [--check CMD]...]"
         " [--config PATH] [--model ID] [--reasoning LEVEL] [--cwd PATH]"
-        " [--continue | --session ID] [--steer-socket PATH]"
+        " [--worktree NAME [--worktree-base REF]] [--continue | --session ID]"
+        " [--steer-socket PATH]"
     ),
     details=(
         "Pass one quoted prompt or redirect UTF-8 text on stdin. An explicit"
@@ -559,6 +586,17 @@ AGENT_RUN = _leaf(
             "PATH",
             "Workspace directory the file tools operate in (default: the current directory).",
         ),
+        _value(
+            "--worktree",
+            "NAME",
+            "Create or attach a Snow-managed isolated git worktree named NAME and"
+            " run this task in it (kept on finish). Cannot be combined with --session.",
+        ),
+        _value(
+            "--worktree-base",
+            "REF",
+            "Base git ref for a new --worktree checkout (default: HEAD; requires --worktree).",
+        ),
         _flag(
             "--continue",
             "Resume the workspace's most recently updated saved session.",
@@ -586,7 +624,8 @@ AGENT_RUN = _leaf(
         " rows or 'no files changed', then a 'usage: ...' line when the"
         " provider reported usage, then 'session: <id>' (text mode; goal"
         " success also prints a 'goal: achieved (k/N rounds, Ts)' line and the"
-        " final round's check and review summary);"
+        " final round's check and review summary; when running in a managed"
+        " worktree, appends a 'worktree: ...' summary and cleanup hint);"
         " --json: {schema_version, ok, session_id, model:{id, provider,"
         " model}, reply, files:[{path, change}], usage:{input_tokens,"
         " output_tokens, total_tokens, cached_input_tokens,"
@@ -594,7 +633,9 @@ AGENT_RUN = _leaf(
         " provider_reported, context_tokens, context_window,"
         " context_percent, context_source, summary:{requests, token counts,"
         " provider_reported}}} plus model_fallback_from"
-        " when the saved session's model is no longer configured; goal runs"
+        " when the saved session's model is no longer configured, and"
+        " worktree:{name, path, branch, origin_repo_root, base_commit, dirty,"
+        " ahead_commits} when running in a managed worktree; goal runs"
         " add goal:{goal_id, status, stop_reason, current_round,"
         " rounds_completed, max_rounds, stalls, max_stalls, elapsed_seconds,"
         " max_duration_seconds, checks:[{command, exit_code, timed_out,"
@@ -615,8 +656,22 @@ AGENT_RUN = _leaf(
             "invalid_arguments",
             "Missing prompt outside pending request recovery, an empty goal,"
             " a goal-only option was used outside --goal, --no-review came without --check, a"
-            " goal budget is invalid or out of range, or both --continue and"
+            " goal budget is invalid or out of range, --worktree-base was given without"
+            " --worktree, --worktree was combined with --session, or both --continue and"
             " --session were given.",
+        ),
+        ("worktree_not_git", "The --cwd path is not inside a git repository."),
+        (
+            "worktree_not_found",
+            "The requested --worktree does not exist when --continue is used.",
+        ),
+        (
+            "worktree_conflict",
+            "The existing worktree conflicts with the requested --worktree-base or branch.",
+        ),
+        (
+            "worktree_missing",
+            "The saved session's managed worktree directory no longer exists.",
         ),
         (
             "goal_max_rounds_reached",
@@ -766,6 +821,7 @@ AGENT = CommandDecl(
         AGENT_BUDDIES,
         AGENT_SEARCH,
         AGENT_SESSIONS,
+        AGENT_WORKTREE,
         AGENT_CHAT,
         AGENT_RUN,
     ),

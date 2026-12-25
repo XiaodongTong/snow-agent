@@ -17,6 +17,7 @@ from ..agent_models import ModelEntry, ThinkingChoice
 from ..agent_plan import InteractionChannel, InteractionRequest, mode_of
 from ..agent_recovery import PendingRequest, Recovery
 from ..agent_usage import ContextUsageSnapshot
+from ..agent_worktree import WorktreeContext
 from ..errors import SnowError
 from .events import RuntimeEvent
 from .loop.single_turn import TurnExecutionResult, merge_file_entries
@@ -53,6 +54,11 @@ class SessionBinding:
     def cwd(self) -> Path:
         root = getattr(self.tools, "root", None)
         return root if isinstance(root, Path) else self.info.cwd
+
+    @property
+    def worktree(self) -> WorktreeContext | None:
+        wt = getattr(self.tools, "worktree", None)
+        return wt if isinstance(wt, WorktreeContext) else self.info.worktree
 
     @property
     def mode(self) -> str:

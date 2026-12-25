@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from importlib import import_module
 from pathlib import Path
@@ -40,6 +41,26 @@ def _print_structured_error(err: SnowError) -> None:
     render_error(err)
 
 
+def _should_follow_exit_cwd(
+    started_cwd: Path,
+    final_cwd: Path,
+    final_worktree: Any,
+) -> bool:
+    """Only inject ``cd`` for an existing, non-managed directory different from start."""
+    if final_worktree is not None:
+        return False
+    if not final_cwd.is_dir():
+        return False
+    from ..core.agent_worktree import is_managed_worktree_path
+
+    if is_managed_worktree_path(final_cwd):
+        return False
+    try:
+        return final_cwd.resolve() != started_cwd.resolve()
+    except OSError:
+        return final_cwd != started_cwd
+
+
 def launch(
     argv: list[str],
     config_path: str | None = None,
@@ -48,6 +69,8 @@ def launch(
     *,
     session_id: str | None = None,
     continue_latest: bool = False,
+    worktree: str | None = None,
+    worktree_base: str | None = None,
 ) -> int:
     """Launch the interactive TUI agent; returns the process exit code."""
     del argv  # positional arguments carry no options; the rest arrive as keywords
@@ -63,6 +86,23 @@ def launch(
             )
         )
         return 1
+
+    from ..core.services.agent_worktrees import (
+        resolve_startup_worktree,
+        validate_worktree_options,
+    )
+
+    try:
+        validate_worktree_options(
+            worktree=worktree,
+            worktree_base=worktree_base,
+            session_id=session_id,
+        )
+    except SnowError as err:
+        _print_structured_error(err)
+        return 1
+
+    started_cwd = Path(cwd or os.getcwd()).resolve()
     from ..core.agent_models import load_models_config
 
     try:
@@ -84,21 +124,28 @@ def launch(
     from ..core.agent_runtime import INTERACTIVE_CAPABILITIES, AgentRuntime, RuntimeSpec
 
     try:
+        effective_cwd, ensured = resolve_startup_worktree(
+            cwd=cwd,
+            worktree=worktree,
+            worktree_base=worktree_base,
+            session_id=session_id,
+            continue_latest=continue_latest,
+        )
         runtime = AgentRuntime.open(
             RuntimeSpec(
                 capabilities=INTERACTIVE_CAPABILITIES,
                 config=config,
                 model_id=model_id,
-                cwd=cwd,
+                cwd=effective_cwd,
                 session_id=session_id,
                 continue_latest=continue_latest,
+                worktree=ensured.context if ensured is not None else None,
             )
         )
     except SnowError as err:
         _print_structured_error(err)
         return 1
 
-    started_cwd = runtime.cwd
     try:
         from .agent_tui.chat_app import AgentTuiApp
 
@@ -109,15 +156,17 @@ def launch(
         # and drags keep selecting text.
         app.run(inline=True, mouse=False)
         final_cwd = runtime.cwd
+        final_worktree = getattr(runtime, "worktree", None)
     finally:
         # Idempotent: guarantees lock and tool cleanup even if startup failed
         # before the app mounted.
         runtime.close_sync()
     # Last step before the process returns: the input thread is gone and the
     # terminal restored, so the typed command waits for the shell outside.
-    from ..core.exit_cwd import follow_exit_cwd
+    if _should_follow_exit_cwd(started_cwd, final_cwd, final_worktree):
+        from ..core.exit_cwd import follow_exit_cwd
 
-    follow_exit_cwd(started_cwd, final_cwd)
+        follow_exit_cwd(started_cwd, final_cwd)
     code = getattr(app, "return_code", 0)
     return code if isinstance(code, int) else 0
 

@@ -12,6 +12,7 @@ import time
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 from .agent_background import (
@@ -133,6 +134,8 @@ class AgentSession:
         self._limits = limits if limits is not None else LoopLimits()
         self._inbox = inbox if inbox is not None else SessionInbox()
         self._background = getattr(tools, "background", None)
+        self._changes_sink = changes_sink
+        self._active_changes: TurnChanges | None = None
         # A subagent session reports what it observes to its parent's ledger.
         self._observer = WorkspaceObserver(
             getattr(tools, "root", None), self._background, changes_sink
@@ -496,6 +499,7 @@ class AgentSession:
         retried = False
         snapshot = self.conversation_history
         changes = TurnChanges(self._observer)
+        self._active_changes = changes
         self._usage_tracker.begin_turn()
         # A fresh event per turn keeps the flag bound to the running loop
         # and drops stale cancellation requests from between turns.
@@ -891,6 +895,7 @@ class AgentSession:
             raise
         finally:
             self._running = False
+            self._active_changes = None
             self._set_tools_turn_token(None)
             # Exit paths without a terminal event leave a running call unobserved.
             changes.abandon()
@@ -992,6 +997,24 @@ class AgentSession:
         )
         self._history[: self._primer_count] = head
         self._primer_count = len(head)
+
+    def rebind_workspace(
+        self,
+        *,
+        primer: str | None,
+        workspace_root: Path | None,
+        rule_loader: Callable[[], str] | None = None,
+    ) -> None:
+        """Refresh primer, rules and workspace observer in-place without dropping history."""
+        self._base_primer = primer
+        self._rule_loader = rule_loader
+        self._rules = rule_loader() if rule_loader is not None else ""
+        self._write_primer()
+        self._observer.close()
+        self._background = getattr(self._tools, "background", None)
+        self._observer = WorkspaceObserver(workspace_root, self._background, self._changes_sink)
+        if self._active_changes is not None:
+            self._active_changes.rebind(self._observer)
 
     def _set_tools_turn_token(self, token: object | None) -> None:
         setter = getattr(self._tools, "set_turn_token", None)
