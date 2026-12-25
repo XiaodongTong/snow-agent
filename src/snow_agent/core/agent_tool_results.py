@@ -116,10 +116,13 @@ def bounded_subagent_result(
     *,
     reply: str = "",
     error: tuple[str, str] | None = None,
+    worktree: dict[str, Any] | None = None,
     limit: int,
 ) -> dict[str, Any]:
     """Clip the text of a child outcome while keeping its correlation metadata."""
-    data = {"role": role, "run_id": run_id, "status": status}
+    data: dict[str, Any] = {"role": role, "run_id": run_id, "status": status}
+    if worktree is not None:
+        data["worktree"] = dict(worktree)
     result: dict[str, Any] = {"ok": error is None, "data": data}
     if error is None:
         destination, key, source = data, "reply", reply

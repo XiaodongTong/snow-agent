@@ -56,7 +56,10 @@ from .agent_subagent_roles import SubagentRoles, plan_roles
 from .agent_subagents import (
     SubagentRuns,
     SubagentTree,
+    finalize_subagent_worktree,
+    new_subagent_run_id,
     parse_subagent_args,
+    prepare_subagent_worktree,
     resolve_subagent_model,
     run_subagent_to_completion,
 )
@@ -407,24 +410,55 @@ class AgentSession:
                 role, self.entry, self.thinking, tools.model_config_path
             )
             key = api_key if role.model == "default" else read_api_key(entry)
-            child_tools = tools.for_subagent(role.tools)
-            child = AgentSession(
-                entry,
-                child_tools,
-                limits=LoopLimits(self._limits.max_tool_result_bytes),
-                thinking=thinking,
-                primer=child_tools.primer(),
-                system_prompt=subagent_system_prompt(role.system_prompt),
-                depth=self._depth + 1,
-                changes_sink=self._observer.note,
-            )
+            if runs.closed:
+                raise SnowError("turn_cancelled", "This session is closing.")
+            run_id = new_subagent_run_id()
+            wt = None
+            if role.isolation == "worktree":
+                wt = await asyncio.to_thread(
+                    prepare_subagent_worktree,
+                    tools.root,
+                    role=role,
+                    run_id=run_id,
+                    config_dir=tools.config_dir,
+                )
+            try:
+                child_tools = (
+                    tools.for_subagent(role.tools, root=wt.effective_cwd, worktree=wt.context)
+                    if wt is not None
+                    else tools.for_subagent(role.tools)
+                )
+                child = AgentSession(
+                    entry,
+                    child_tools,
+                    limits=LoopLimits(self._limits.max_tool_result_bytes),
+                    thinking=thinking,
+                    primer=child_tools.primer(),
+                    system_prompt=subagent_system_prompt(role.system_prompt),
+                    depth=self._depth + 1,
+                    changes_sink=None if wt is not None else self._observer.note,
+                )
+            except BaseException:
+                if wt is not None:
+                    await asyncio.to_thread(
+                        finalize_subagent_worktree, wt, config_dir=tools.config_dir
+                    )
+                raise
             return await runs.start(
                 role_id,
+                run_id=run_id,
                 background=background,
                 tree=tree,
                 limit=self._limits.max_tool_result_bytes,
-                drive=lambda: run_subagent_to_completion(child, task, key),
+                drive=lambda: run_subagent_to_completion(
+                    child, task, key, worktree=wt, config_dir=tools.config_dir
+                ),
                 cancel=child.cancel,
+                on_skip_cleanup=(
+                    (lambda: finalize_subagent_worktree(wt, config_dir=tools.config_dir))
+                    if wt is not None
+                    else None
+                ),
             )
         except SnowError as err:
             result = {"ok": False, "error": {"code": err.code, "message": err.message}}

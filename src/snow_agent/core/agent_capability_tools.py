@@ -192,6 +192,11 @@ class AgentTools:
         return self._worktree
 
     @property
+    def config_dir(self) -> Path:
+        """Configuration directory owning skills, web config, and managed worktrees."""
+        return self._config_dir
+
+    @property
     def mode(self) -> str:
         """The session mode: ``auto`` (the full tool set) or ``plan`` (read-only)."""
         return self._mode

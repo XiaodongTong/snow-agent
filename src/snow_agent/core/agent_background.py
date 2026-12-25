@@ -159,10 +159,20 @@ def format_background_notification(notification: BackgroundDelivery) -> str:
     finished even without recalling earlier turns.
     """
     if isinstance(notification, SubagentNotification):
-        return (
-            f"[Background Subagent Completed: {notification.run_id}]\n"
-            + result_json(notification.result)
-        )
+        header = f"[Background Subagent Completed: {notification.run_id}]"
+        data = notification.result.get("data") if isinstance(notification.result, dict) else None
+        wt = data.get("worktree") if isinstance(data, dict) else None
+        if isinstance(wt, dict) and wt.get("isolated"):
+            if wt.get("cleaned") is False:
+                summary = (
+                    f"Worktree (preserved): {wt.get('path')}"
+                    f" (branch: {wt.get('branch')}, dirty={wt.get('dirty')},"
+                    f" ahead_commits={wt.get('ahead_commits')})"
+                )
+            else:
+                summary = "Worktree: isolated worktree cleaned (no changes)"
+            return f"{header}\n{summary}\n{result_json(notification.result)}"
+        return f"{header}\n{result_json(notification.result)}"
     cmd_text = notification.command
     if len(cmd_text) > _NOTIFICATION_CMD_PREVIEW_CHARS:
         cmd_text = cmd_text[: _NOTIFICATION_CMD_PREVIEW_CHARS - 3] + "..."

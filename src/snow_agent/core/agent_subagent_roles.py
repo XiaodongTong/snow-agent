@@ -9,6 +9,7 @@ from collections.abc import Collection
 from dataclasses import dataclass, replace
 from importlib.resources import files
 from pathlib import Path
+from typing import Literal
 
 import yaml
 
@@ -33,6 +34,7 @@ class SubagentRole:
     tools: frozenset[str]
     system_prompt: str
     tag: str = ""
+    isolation: Literal["none", "worktree"] = "none"
 
 
 @dataclass(frozen=True)
@@ -53,7 +55,11 @@ class SubagentRoles:
         )
 
     def schema(self) -> dict:
-        roles = "\n".join(f"- {role.id}: {role.description}" for role in self.roles.values())
+        roles = "\n".join(
+            f"- {role.id}: {role.description}"
+            + (" [isolated worktree]" if role.isolation == "worktree" else "")
+            for role in self.roles.values()
+        )
         return {
             "type": "function",
             "name": "Subagent",
@@ -107,13 +113,21 @@ def plan_roles(roles: SubagentRoles) -> SubagentRoles:
     """The Plan-mode view of ``roles``: read-only exploration only.
 
     ``explore`` stays without its shell, a custom role stays when every tool
-    it holds is read-only, and each other role (``general`` and ``browser``
-    included) gives way to the error the model reads when it asks for that
-    role.
+    it holds is read-only, and each other role (``general``, ``browser``, and
+    any role requesting ``isolation: worktree``) gives way to the error the
+    model reads when it asks for that role.
     """
     visible: dict[str, SubagentRole] = {}
     errors = dict(roles.errors)
     for role_id, role in roles.roles.items():
+        if role.isolation == "worktree":
+            errors[role_id] = SnowError(
+                "subagent_role_not_allowed",
+                f"Role {role_id!r} requires an isolated git worktree, which Plan mode"
+                " does not allow. Only read-only roles are available; ask the user to"
+                " switch to Auto mode if the task needs this role.",
+            )
+            continue
         if role_id == EXPLORER_ROLE:
             tools = role.tools & READ_ONLY_TOOLS
             if tools:
@@ -192,4 +206,10 @@ def _load_role(path: Path, tool_names: Collection[str]) -> SubagentRole:
     if "tag" in raw and (not isinstance(tag, str) or not tag.strip()):
         raise _invalid(path, "'tag' must be a non-empty string.")
     strings["tag"] = tag.strip()
-    return SubagentRole(id=role_id, path=path, tools=allowed, **strings)
+    raw_isolation = raw.get("isolation", "none")
+    if not isinstance(raw_isolation, str) or raw_isolation not in ("none", "worktree"):
+        raise _invalid(path, "'isolation' must be 'none' or 'worktree'.")
+    isolation: Literal["none", "worktree"] = (
+        "worktree" if raw_isolation == "worktree" else "none"
+    )
+    return SubagentRole(id=role_id, path=path, tools=allowed, isolation=isolation, **strings)
