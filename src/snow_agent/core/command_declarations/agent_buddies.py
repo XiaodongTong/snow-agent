@@ -9,7 +9,7 @@ _FIELDS = (
     _value("--color", "HEX", "Display color such as #8B7CF6."),
     _TOOLS,
     _value("--prompt", "TEXT", "Buddy instructions."),
-    _value("--activation-prompt", "TEXT", "When the decision model should let this Buddy enter."),
+    _value("--activation-prompt", "TEXT", "When this Buddy should follow up on a main reply."),
     _flag("--no-follow-main-replies", "Only respond to manual /ask questions."),
     _flag("--follow-main-replies", "Evaluate the activation criteria after main replies."),
 )
@@ -57,7 +57,7 @@ AGENT_BUDDIES_REMOVE = _leaf(
 AGENT_BUDDIES = CommandDecl(
     path=("agent", "buddies"), summary="Manage project companion agents (Buddies).",
     usage="snow-agent agent buddies SUBCOMMAND [OPTIONS]",
-    details=("The built-in mentor is named 'mentor', follows the current chat model and is available even when no buddies.yaml exists. User-defined entries are stored globally in buddies.yaml. The --tools option accepts Glob,Grep,Read,WebFetch,WebSearch,Bash,Write,Edit; new Buddies default to Glob,Grep,Read. A row's optional thinking is a reasoning_levels value from 'snow-agent agent models --json' for its model; chat sets both with /model-buddy. Use /buddy in agent chat to enable or disable a Buddy; automatic follow-up uses --activation-prompt to decide when to respond. Configure the decision model with /decision-model or the Decision model tab of /connect. Manual /ask questions bypass this decision."),
+    details=("The built-in mentor is named 'mentor', follows the current chat model and is available even when no buddies.yaml exists. User-defined entries are stored globally in buddies.yaml. The --tools option accepts Glob,Grep,Read,WebFetch,WebSearch,Bash,Write,Edit; new Buddies default to Glob,Grep,Read. A row's optional thinking is a reasoning_levels value from 'snow-agent agent models --json' for its model; chat sets both with /model-buddy. Use /buddy in agent chat to enable or disable a Buddy; automatic follow-up uses --activation-prompt to decide when to respond. Set an optional decision model with /decision-model or the Decision model tab of /connect. If unset, out of quota or rate limited, the Buddy uses its own chat model for this check. Manual /ask questions bypass this decision."),
     examples=("snow-agent agent buddies list", "snow-agent agent buddies update mentor --prompt 'Explain technical terms simply.'"),
     subcommands=(AGENT_BUDDIES_LIST, AGENT_BUDDIES_SHOW, AGENT_BUDDIES_ADD, AGENT_BUDDIES_UPDATE, AGENT_BUDDIES_REMOVE),
 )

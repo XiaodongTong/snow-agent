@@ -11,7 +11,7 @@ from typing import Any, Literal
 
 from .. import agent_buddy_store
 from ..agent_background import BackgroundCommandInfo
-from ..agent_buddies import BuddyConfig, buddy_thinking
+from ..agent_buddies import BuddyConfig
 from ..agent_buddy_context import BuddyHistoryView, BuddyTurn, buddy_history, main_references
 from ..agent_evidence import EvidencePolicy
 from ..agent_goal import (
@@ -60,7 +60,7 @@ from .loop.completion import evaluate_completion
 from .loop.driver import TurnLoop
 from .loop.single_turn import TurnInput
 from .session.assembly import AssembledSession, open_runtime_session
-from .session.side import side_spec, side_thinking
+from .session.side import buddy_model, side_spec
 from .session.switching import SessionSwitcher
 from .session.worktree import WorktreeController
 from .state import (
@@ -465,11 +465,11 @@ class AgentRuntime:
         if current is not None and not current.done():
             return
         self._cancel_admission(key)
-        main, entries = self.entry, self.entries
+        main, entries, thinking = self.entry, self.entries, self.thinking
 
         async def decide() -> None:
             try:
-                evidence = await admitted_exchange(buddy, main, entries, turn)
+                evidence = await admitted_exchange(buddy, main, entries, turn, thinking)
                 if (
                     evidence and self._buddy_admission_tasks.get(key) is task
                     and not activity.closing and not activity.closed
@@ -556,16 +556,7 @@ class AgentRuntime:
         current = self._buddy_tasks.get(key)
         if current is not None and not current.done():
             raise SnowError("buddy_busy", f"Buddy {buddy.name} is already responding.")
-        model = self.entry
-        if buddy.model and buddy.model != model.id:
-            selected = next((item for item in self.entries if item.id == buddy.model), None)
-            if selected is None:
-                raise SnowError("model_not_found", f"Buddy model {buddy.model!r} is unavailable.")
-            model = selected
-        thinking = side_thinking(
-            self._state.binding, model,
-            buddy_thinking(model, buddy.thinking) if buddy.model else None,
-        )
+        model, thinking = buddy_model(buddy, self.entry, self.entries, self.thinking)
         binding = self._state.binding
         parent_id = binding.session_id
         main = tuple(getattr(binding.session, "conversation_history", ()))

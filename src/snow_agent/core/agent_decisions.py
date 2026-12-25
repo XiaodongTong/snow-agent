@@ -42,7 +42,7 @@ from uuid import uuid4
 
 import yaml
 
-from .agent_models import ModelEntry, _PROVIDER_ID_RE, read_api_key
+from .agent_models import _PROVIDER_ID_RE, ModelEntry, read_api_key
 from .config import resolve_config_dir
 from .config_yaml import atomic_write_yaml, locked_yaml
 from .decision_catalog import (
@@ -55,6 +55,7 @@ from .decision_catalog import (
 )
 from .errors import SnowError
 from .logutil import log_event
+from .model_limits import classify_limit
 from .provider_catalog import read_cached_catalog
 from .provider_models import list_endpoint_models
 
@@ -348,7 +349,9 @@ async def _verify_key(models: tuple[DecisionModel, ...], api_key: str) -> int | 
             return index
         except SnowError as err:
             status = err.details.get("status_code")
-            if status is None or status in (401, 403, 429):
+            if status is None or err.code in (
+                "model_auth_failed", "model_rate_limited", "model_quota_exhausted",
+            ):
                 raise
     raise SnowError(
         "decision_models_unavailable",
@@ -387,9 +390,8 @@ def _body(
     }
 
 
-def _probability(payload: bytes, question: str, protocol: str) -> float:
+def _probability(data: object, question: str, protocol: str) -> float:
     """The probability of one strict yes/no answer; ``ValueError`` otherwise."""
-    data = json.loads(payload, object_pairs_hook=_unique_fields)
     if isinstance(data, dict) and "error" not in data:
         answers = data.get("answers")
         if protocol == DECISIONS:
@@ -425,19 +427,40 @@ async def _post(
     return response.status_code, response.content
 
 
-def _status_error(status: int) -> SnowError:
+def _response_error(status: int, endpoint: DecisionEndpoint, data: object) -> SnowError:
+    limit = classify_limit(base_url=endpoint.base_url, status=status, body=data, headers={})
+    # Some gateways report an empty balance as a typed error on a 403 response.
+    error = data.get("error", data) if isinstance(data, dict) else None
+    exhausted = isinstance(error, dict) and any(
+        error.get(field) in (
+            "InsufficientBalanceError", "insufficient_balance", "quota_exhausted", "quota_exceeded",
+        )
+        for field in ("code", "type")
+    )
+    if status == 402 or exhausted or (limit and limit.kind == "budget"):
+        return SnowError(
+            "model_quota_exhausted",
+            "The decision model has no remaining quota.",
+            next_steps=("Check the provider balance or choose another decision model.",),
+            details={"status_code": status},
+        )
+    if limit:
+        return SnowError(
+            "model_rate_limited",
+            f"The provider rate limited the decision request (HTTP {status}).",
+            next_steps=("Retry after a short wait.",),
+            details={"status_code": status},
+        )
+    if 200 <= status < 300:
+        return SnowError(
+            "decision_answer_invalid", "The decision model returned an unusable answer.",
+            details={"status_code": status},
+        )
     if status in (401, 403):
         return SnowError(
             "model_auth_failed",
             f"The provider rejected the decision model credentials (HTTP {status}).",
             next_steps=("Check the API key, then retry.",),
-            details={"status_code": status},
-        )
-    if status == 429:
-        return SnowError(
-            "model_rate_limited",
-            "The provider rate limited the decision request (HTTP 429).",
-            next_steps=("Retry after a short wait.",),
             details={"status_code": status},
         )
     return SnowError(
@@ -464,15 +487,14 @@ async def _ask(
             next_steps=("Check network reachability, then retry.",),
             details={"category": type(err).__name__},
         ) from err
-    if not 200 <= status < 300:
-        raise _status_error(status)
+    data = None
     try:
-        return _probability(content, question, endpoint.protocol)
-    except ValueError as err:
-        raise SnowError(
-            "decision_answer_invalid", "The decision model returned an unusable answer.",
-            details={"status_code": status},
-        ) from err
+        data = json.loads(content, object_pairs_hook=_unique_fields)
+        if 200 <= status < 300:
+            return _probability(data, question, endpoint.protocol)
+    except ValueError:
+        pass
+    raise _response_error(status, endpoint, data)
 
 
 async def ask_probability(

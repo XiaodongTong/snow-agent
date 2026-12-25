@@ -30,6 +30,7 @@ _SELECT_HINTS = "↑/↓ select · enter save · esc / ctrl+c back"
 #: Failures whose structured message already tells the user what to do.
 _EXPLAINED = (
     "model_auth_failed",
+    "model_quota_exhausted",
     "model_rate_limited",
     "decision_key_unavailable",
     "decision_endpoint_unavailable",

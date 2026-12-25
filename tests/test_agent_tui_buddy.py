@@ -81,6 +81,7 @@ def test_buddy_commands_clear_the_draft(tmp_path, snow_config):
             app._input.set_draft("/buddy")
             await pilot.press("enter")
             await wait_until(lambda: "mentor enabled" in transcript(app), pilot)
+            assert "auto via Buddy model" in transcript(app)
             assert app._input.text == ""
             assert "mentor" in app._active_buddies
             for command in ("/ask", "/ask mentor"):
@@ -146,23 +147,34 @@ def test_cli_activation_compatibility_and_update(snow_config, capsys):
     assert len(load_buddies()) == 1
 
 
-def test_buddy_gate_and_manual_question(tmp_path, snow_config, monkeypatch):
+@pytest.mark.parametrize("use_decision", [True, False])
+def test_buddy_gate_and_manual_question(tmp_path, snow_config, monkeypatch, use_decision):
     from snow_agent.core.agent_runtime import buddy_gate
     main, other = make_entries(tmp_path)
     decision = DecisionModel("opencode-go", "jev-1.16", DecisionKey("private-test-key"))
-    save_decision_model(decision)
     calls, sessions = [], []
     release = asyncio.Event()
 
-    async def ask(choice, entries, **kwargs):
-        assert choice == decision and kwargs["question"] == "enter"
-        calls.append(kwargs)
+    async def score(instructions, state):
+        calls.append({"instructions": instructions, "state": state})
         if len(calls) == 2:
             await release.wait()
             return 0.6
         return 0.59
 
-    monkeypatch.setattr(buddy_gate, "ask_probability", ask)
+    async def ask(choice, entries, **kwargs):
+        assert choice == decision and kwargs["question"] == "enter"
+        return await score(kwargs["instructions"], kwargs["state"])
+
+    async def ask_llm(model, thinking, instructions, evidence):
+        assert model == main and thinking is None
+        return await score(instructions, evidence)
+
+    if use_decision:
+        save_decision_model(decision)
+        monkeypatch.setattr(buddy_gate, "ask_probability", ask)
+    else:
+        monkeypatch.setattr(buddy_gate, "_llm_probability", ask_llm)
 
     def factory(entry, tools, **kwargs):
         explanation = "extra detail\n\n```mermaid\nflowchart LR\n A --> B\n```"
@@ -237,7 +249,7 @@ def test_buddy_explicit_model_and_cancel_pending_decision(tmp_path, snow_config,
         finally:
             cancelled.set()
 
-    monkeypatch.setattr(buddy_gate, "_evaluate", delayed)
+    monkeypatch.setattr(buddy_gate, "_llm_probability", delayed)
 
     def factory(entry, tools, **kwargs):
         seen.append((entry, tools, kwargs))
@@ -265,7 +277,135 @@ def test_buddy_explicit_model_and_cancel_pending_decision(tmp_path, snow_config,
     asyncio.run(scenario())
 
 
-def test_decision_provider_is_private_and_unavailable_model_stays_silent(
+def test_buddy_llm_admission_without_decision_and_on_quota(tmp_path, snow_config, monkeypatch):
+    from unittest.mock import Mock
+
+    import httpx2
+
+    from snow_agent.core.agent_runtime import TurnCommitted, buddy_gate
+    from snow_agent.core.logutil import get_logger, log_event
+
+    main, other = make_grouped_entries(tmp_path)
+    other = replace(
+        other, api_key="buddy-key", base_url="https://opencode.ai/inference/go/openai/v1",
+        headers={"X-OpenCode-Session": "shared", "x-api-key": "{api_key}"},
+    )
+    buddy = replace(default_buddy(), model=other.id, thinking="high", tools=("Write",))
+    turn = TurnCommitted(None, 1, 1, "question", "reply fake-tui-key", (), False, "user")
+    decision = DecisionModel("opencode-go", "jev-1.16", DecisionKey("decision-key"))
+    limited = [
+        (402, b"payment required"),
+        (429, b"slow down"),
+        (403, b'{"error":{"code":"insufficient_quota"}}'),
+        (403, b'{"error":{"type":"InsufficientBalanceError"}}'),
+        (200, b'{"error":{"type":"out_of_credits"}}'),
+    ]
+    no_fallback = [
+        (200, b'{"answers":{"enter":{"type":"noul","noul":0.59}}}'),
+        (401, b"bad key"),
+        (503, b"offline"),
+    ]
+    decisions = iter(limited + no_fallback)
+    requests, checks = [], []
+
+    async def send(client, request, **kwargs):
+        if request.url.path.endswith("/systemone"):
+            checks.append(request)
+            status, data = next(decisions)
+            return httpx2.Response(status, content=data, request=request)
+        requests.append(request)
+        chunk = {"choices": [{"index": 0, "delta": {"content": "0.6"}, "finish_reason": "stop"}]}
+        return httpx2.Response(
+            200, request=request, headers={"content-type": "text/event-stream"},
+            content=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode(),
+        )
+
+    monkeypatch.setattr(httpx2.AsyncClient, "send", send)
+    logged = Mock()
+    monkeypatch.setattr(get_logger(), "info", logged)
+
+    async def scenario():
+        async def admit():
+            return await buddy_gate.admitted_exchange(buddy, main, (main, other), turn)
+
+        expected = {"user": "question", "assistant": "reply [redacted]"}
+        assert json.loads(await admit()) == expected
+        assert len(requests) == 1 and not checks and not decision_path().exists()
+        save_decision_model(decision)
+        for _ in limited:
+            assert json.loads(await admit()) == expected
+        for _ in no_fallback:
+            assert await admit() is None
+        assert len(checks) == len(limited) + len(no_fallback)
+        assert len(requests) == 1 + len(limited)
+        logged.assert_not_called()
+        log_event("unrelated_chat")
+        logged.assert_called_once()
+        assert load_decision_model() == decision
+        ids = [req.headers["x-opencode-session"] for req in checks + requests]
+        assert len(set(ids)) == len(ids) and all(ids)
+        assert all("shared" not in sid for sid in ids)
+        assert other.headers["X-OpenCode-Session"] == "shared"
+        for request in requests:
+            assert str(request.url) == other.base_url + "/chat/completions"
+            assert request.headers["authorization"] == "Bearer buddy-key"
+            assert request.headers["x-api-key"] == "buddy-key"
+            body = json.loads(request.content)
+            assert body["model"] == other.model and body["reasoning_effort"] == "high"
+            assert "tools" not in body
+            system, user = body["messages"]
+            assert system["role"] == "system" and buddy.activation_prompt in system["content"]
+            assert buddy.prompt not in system["content"]
+            assert user["role"] == "user" and json.loads(user["content"]) == expected
+            assert user["content"] == json.loads(checks[0].content)["state"]
+
+    asyncio.run(scenario())
+
+
+def test_buddy_llm_admission_follows_chat_and_requires_valid_probability(
+    tmp_path, snow_config, monkeypatch,
+):
+    from snow_agent.core.agent_runtime import TurnCommitted, buddy_gate
+    from test_agent_runtime import _reply, _ScriptedAdapter, _tool_call
+
+    _, main = make_grouped_entries(tmp_path)
+    high = buddy_thinking(main, "high")
+    turn = TurnCommitted(None, 1, 1, "question", "reply", (), False, "user")
+    steps = [
+        _reply("1"), _reply("0.59"), _reply("true"), _reply('"1"'), _reply("NaN"),
+        _reply("1.01"), _reply("yes"), _reply("1")[:-1], _tool_call("c", "Read", {}),
+        SnowError("model_quota_exhausted", "exhausted"),
+    ]
+    seen = []
+
+    class Adapter(_ScriptedAdapter):
+        async def stream(self, history, tools, api_key, *, thinking):
+            seen.append(thinking)
+            async for event in super().stream(history, tools, api_key, thinking=thinking):
+                yield event
+
+    adapter = Adapter(steps)
+
+    def build(model, session_id):
+        assert model == main and session_id
+        return adapter
+
+    monkeypatch.setattr(buddy_gate, "build_adapter", build)
+
+    async def scenario():
+        async def admit(buddy):
+            return await buddy_gate.admitted_exchange(buddy, main, (main,), turn, high)
+
+        assert await admit(default_buddy())
+        for _ in steps[1:]:
+            assert await admit(default_buddy()) is None
+        assert await admit(replace(default_buddy(), model="missing")) is None
+        assert seen == [high] * len(steps)
+
+    asyncio.run(scenario())
+
+
+def test_decision_provider_is_private_and_invalid_answers_stay_silent(
     tmp_path, snow_config, monkeypatch,
 ):
     import httpx2
@@ -298,7 +438,6 @@ def test_decision_provider_is_private_and_unavailable_model_stays_silent(
         async def admit():
             return await buddy_gate.admitted_exchange(buddy, main, (main,), turn)
 
-        assert await admit() is None
         snow_config.mkdir(exist_ok=True)
         decision_path().write_text(f"model: {main.id}\n")
         assert await admit() is None
