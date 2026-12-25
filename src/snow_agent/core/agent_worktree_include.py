@@ -13,6 +13,7 @@ import os
 import shutil
 import stat
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 
 from .agent_ignore import IgnoreFile
@@ -25,14 +26,6 @@ MAX_INCLUDE_FILE_BYTES = 5 * 1024 * 1024
 MAX_INCLUDE_FILES = 200
 MAX_INCLUDE_TOTAL_BYTES = 50 * 1024 * 1024
 MAX_INCLUDE_SCAN_ENTRIES = 10_000
-
-
-def _is_same_or_within(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-        return True
-    except ValueError:
-        return False
 
 
 def _matches_include(include_rules: IgnoreFile, parts: tuple[str, ...]) -> bool:
@@ -70,22 +63,35 @@ def _dir_might_match(
     return False
 
 
-def _has_symlink(root: Path, rel_parts: tuple[str, ...]) -> bool:
+def _unsafe_path(root: Path, rel_parts: tuple[str, ...]) -> bool:
     cur = root
-    for part in rel_parts:
+    for index, part in enumerate(rel_parts):
         cur = cur / part
-        if cur.is_symlink():
+        if cur.is_symlink() or (index < len(rel_parts) - 1 and cur.exists() and not cur.is_dir()):
             return True
     return False
 
 
-def _has_non_dir_parent(root: Path, rel_parts: tuple[str, ...]) -> bool:
-    cur = root
-    for part in rel_parts[:-1]:
-        cur = cur / part
-        if cur.is_symlink() or (cur.exists() and not cur.is_dir()):
-            return True
-    return False
+def _ignored_files(
+    origin: Path, entries: bytes, rules: IgnoreFile, raw_lines: tuple[str, ...],
+) -> Iterator[tuple[str, ...]]:
+    """Expand only plausible ignored directories, yielding files in stable order."""
+    for raw in entries.split(b"\0"):
+        if not raw:
+            continue
+        entry = raw.decode("utf-8", errors="surrogateescape")
+        parts = tuple(entry.rstrip("/").split("/"))
+        if not all(parts) or ".git" in parts or ".." in parts:
+            continue
+        if not entry.endswith("/"):
+            yield parts
+        elif _dir_might_match(rules, parts, raw_lines) and not _unsafe_path(origin, parts):
+            for directory, dirs, files in os.walk(origin.joinpath(*parts), followlinks=False):
+                cur = Path(directory)
+                dirs[:] = sorted(d for d in dirs if d != ".git" and not (cur / d).is_symlink())
+                for name in sorted(files):
+                    if name != ".git":
+                        yield (cur / name).relative_to(origin).parts
 
 
 def copy_worktree_includes(
@@ -105,7 +111,7 @@ def copy_worktree_includes(
         inc_st = os.lstat(include_path)
     except OSError:
         return (), ()
-    if stat.S_ISLNK(inc_st.st_mode) or not stat.S_ISREG(inc_st.st_mode):
+    if not stat.S_ISREG(inc_st.st_mode):
         return (), ()
     if inc_st.st_size > max_rules_bytes:
         return (), (f"{WORKTREE_INCLUDE_FILENAME} exceeds {max_rules_bytes} bytes",)
@@ -123,15 +129,8 @@ def copy_worktree_includes(
     try:
         proc = subprocess.run(
             [
-                "git",
-                "-C",
-                str(origin_repo_root),
-                "ls-files",
-                "--others",
-                "--ignored",
-                "--exclude-standard",
-                "--directory",
-                "-z",
+                "git", "-C", str(origin_repo_root), "ls-files", "--others", "--ignored",
+                "--exclude-standard", "--directory", "-z",
             ],
             capture_output=True,
             timeout=git_timeout,
@@ -142,69 +141,33 @@ def copy_worktree_includes(
         return (), ()
 
     real_origin, real_wt = origin_repo_root.resolve(), worktree_path.resolve()
-    candidates: list[tuple[str, ...]] = []
-    scanned, truncated = 0, False
-    for raw_entry in proc.stdout.split(b"\0"):
-        if not raw_entry or truncated:
-            continue
-        entry = raw_entry.decode("utf-8", errors="surrogateescape")
-        is_dir, clean = entry.endswith("/"), entry.rstrip("/")
-        parts = tuple(clean.split("/")) if clean else ()
-        if not parts or ".git" in parts or ".." in parts:
-            continue
-        if not is_dir:
-            scanned += 1
-            if scanned > max_scan_entries:
-                truncated = True
-                break
-            if _matches_include(include_file, parts):
-                candidates.append(parts)
-            continue
-        if not _dir_might_match(include_file, parts, raw_lines) or _has_symlink(real_origin, parts):
-            continue
-        base_dir = real_origin.joinpath(*parts)
-        for dirpath, dirnames, filenames in os.walk(base_dir, followlinks=False):
-            cur = Path(dirpath)
-            dirnames[:] = sorted(d for d in dirnames if d != ".git" and not (cur / d).is_symlink())
-            for filename in sorted(filenames):
-                scanned += 1
-                if scanned > max_scan_entries:
-                    truncated = True
-                    break
-                try:
-                    rel_parts = (cur / filename).relative_to(real_origin).parts
-                except ValueError:
-                    continue
-                if (
-                    ".git" not in rel_parts
-                    and ".." not in rel_parts
-                    and _matches_include(include_file, rel_parts)
-                ):
-                    candidates.append(rel_parts)
-            if truncated:
-                break
+    candidates = []
+    skipped: list[str] = []
+    files = _ignored_files(real_origin, proc.stdout, include_file, raw_lines)
+    for index, parts in enumerate(files):
+        if index >= max_scan_entries:
+            skipped.append(f"scan cap ({max_scan_entries})")
+            break
+        if _matches_include(include_file, parts):
+            candidates.append(parts)
 
     copied: list[str] = []
-    skipped: list[str] = [f"scan cap ({max_scan_entries})"] if truncated else []
     total_bytes = 0
     for parts in candidates:
         rel = "/".join(parts)
         if len(copied) >= max_files:
             skipped.append(f"file count limit ({max_files}) reached")
             break
-        if _has_symlink(real_origin, parts):
+        if _unsafe_path(real_origin, parts):
             skipped.append(f"{rel} (symlink)")
             continue
         src = real_origin.joinpath(*parts)
         try:
-            st = os.lstat(src)
-        except OSError:
-            continue
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            skipped.append(f"{rel} (not regular file)")
-            continue
-        try:
-            if not _is_same_or_within(src.resolve(), real_origin):
+            st = src.lstat()
+            if not stat.S_ISREG(st.st_mode):
+                skipped.append(f"{rel} (not regular file)")
+                continue
+            if not src.resolve().is_relative_to(real_origin):
                 skipped.append(f"{rel} (outside repo)")
                 continue
         except OSError:
@@ -216,12 +179,7 @@ def copy_worktree_includes(
             skipped.append(f"{rel} (total copy limit)")
             continue
         dst = real_wt.joinpath(*parts)
-        if (
-            _has_symlink(real_wt, parts)
-            or _has_non_dir_parent(real_wt, parts)
-            or dst.exists()
-            or dst.is_symlink()
-        ):
+        if _unsafe_path(real_wt, parts) or dst.exists():
             skipped.append(f"{rel} (destination skipped)")
             continue
         try:

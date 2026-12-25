@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..errors import SnowError
+
+if TYPE_CHECKING:
+    from ..agent_worktree import EnsuredWorktree, WorktreeContext
 
 
 def validate_worktree_options(
@@ -44,37 +47,27 @@ def resolve_startup_worktree(
     session_id: str | None,
     continue_latest: bool,
     config_dir: Path | str | None = None,
-) -> tuple[str | Path | None, Any]:
-    """Validate and resolve startup ``--worktree`` flags before opening ``AgentRuntime``.
-
-    Returns ``(effective_cwd, ensured)`` where ``ensured`` is ``None`` when
-    ``--worktree`` was not requested (leaving ``cwd`` untouched).
-    """
-    validate_worktree_options(
-        worktree=worktree,
-        worktree_base=worktree_base,
-        session_id=session_id,
-    )
+) -> tuple[str | Path | None, EnsuredWorktree | None]:
+    """Return the effective workspace and optional isolation context."""
+    validate_worktree_options(worktree=worktree, worktree_base=worktree_base, session_id=session_id)
     if worktree is None:
         return cwd, None
     from ..agent_worktree import ensure_worktree
 
-    origin_cwd = Path(cwd) if cwd is not None else Path(os.getcwd())
     ensured = ensure_worktree(
-        origin_cwd,
+        cwd if cwd is not None else Path.cwd(),
         worktree,
         base_ref=worktree_base,
         config_dir=config_dir,
-        owner_kind="session",
         must_exist=continue_latest,
     )
     return ensured.effective_cwd, ensured
 
 
 def summarize_active_worktree(
-    worktree: Any,
+    worktree: WorktreeContext | None,
     *,
-    ensured: Any = None,
+    ensured: EnsuredWorktree | None = None,
     config_dir: Path | str | None = None,
 ) -> dict[str, Any] | None:
     """Inspect the active worktree and return the structured CLI/JSON summary."""
@@ -88,20 +81,7 @@ def summarize_active_worktree(
         else find_worktree_by_path(worktree.worktree_path, config_dir=config_dir)
     )
     if meta is None:
-        meta = WorktreeMeta(
-            name=worktree.name,
-            worktree_path=worktree.worktree_path,
-            branch=worktree.branch,
-            base_ref=worktree.base_ref,
-            base_commit=worktree.base_commit,
-            origin_repo_root=worktree.origin_repo_root,
-            origin_cwd=worktree.origin_cwd,
-            relative_subpath="",
-            common_dir=worktree.common_dir,
-            owner_kind="session",
-            owner_id=None,
-            created_at="",
-        )
+        meta = WorktreeMeta.from_context(worktree)
     status = inspect_worktree(meta, config_dir=config_dir)
     summary: dict[str, Any] = {
         "name": status.meta.name,
@@ -121,15 +101,9 @@ def agent_worktree_list(*, cwd: str | None = None) -> dict[str, Any]:
     """List Snow-managed git worktrees for the repository containing ``cwd``."""
     from ..agent_worktree import detect_git_repo, list_worktrees
 
-    origin = cwd or os.getcwd()
-    repo = detect_git_repo(origin)
-    statuses = list_worktrees(origin)
-    items = [status.to_public_dict() for status in statuses]
-    return {
-        "repo_root": str(repo.repo_root),
-        "count": len(items),
-        "worktrees": items,
-    }
+    repo = detect_git_repo(cwd or os.getcwd())
+    items = [status.to_public_dict() for status in list_worktrees(repo)]
+    return {"repo_root": str(repo.repo_root), "count": len(items), "worktrees": items}
 
 
 def agent_worktree_remove(

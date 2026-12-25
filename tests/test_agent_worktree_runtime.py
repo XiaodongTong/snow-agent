@@ -1,28 +1,29 @@
-"""Stage 2 runtime, loop, and persistence tests for git worktree isolation."""
+"""Runtime, loop, and persistence tests for git worktree isolation."""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import shutil
 import sqlite3
-import subprocess
-from collections.abc import AsyncIterator
+from contextlib import closing
 from pathlib import Path
-from typing import Any
 
 import pytest
 import yaml
 
-from snow_agent.core import agent_loop
+from _agent_worktree import (
+    git,
+    init_repo,
+    runtime,
+    script_model,
+    submit,
+    write_call,
+    write_models_yaml,
+)
 from snow_agent.core.agent_goal import GoalBudget, GoalCriteria
 from snow_agent.core.agent_prompt import DEFAULT_SYSTEM_PROMPT
 from snow_agent.core.agent_runtime import (
-    INTERACTIVE_CAPABILITIES,
-    ONESHOT_CAPABILITIES,
-    AgentRuntime,
     RuntimeEvent,
-    RuntimeSpec,
     WorktreeChanged,
 )
 from snow_agent.core.agent_session_codec import new_session_id
@@ -36,92 +37,7 @@ from snow_agent.core.agent_sessions import open_or_resume_session, session_to_pu
 from snow_agent.core.agent_workspace_changes import TurnChanges, WorkspaceObserver
 from snow_agent.core.agent_worktree import ensure_worktree, remove_worktree
 from snow_agent.core.errors import SnowError
-from snow_agent.core.model_adapter import AssistantDone, StreamDone
-from snow_agent.core.model_adapter import TextDelta as AdapterTextDelta
-from snow_agent.core.model_adapter import ToolCall as AdapterToolCall
-from snow_agent.core.model_messages import NeutralMessage, TextPart, ToolCallPart
-
-
-def _git(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(cwd), *args],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return proc.stdout.strip()
-
-
-def _init_repo(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    _git(path, "init", "-b", "main")
-    _git(path, "config", "user.email", "test@example.com")
-    _git(path, "config", "user.name", "Test User")
-    (path / "README.md").write_text("hello\n", encoding="utf-8")
-    (path / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
-    _git(path, "add", ".")
-    _git(path, "commit", "-m", "initial")
-    return path.resolve()
-
-
-def _write_models_yaml(tmp_path: Path) -> Path:
-    key = tmp_path / "k.env"
-    key.write_text("fake-key\n", encoding="utf-8")
-    doc = {
-        "default_model": "m1",
-        "models": [
-            {
-                "id": "m1",
-                "provider": "openai",
-                "protocol": "openai",
-                "base_url": "https://api.example.com/v1",
-                "model": "gpt-test",
-                "api_key_file": key.name,
-            }
-        ],
-    }
-    cfg = tmp_path / "models.yaml"
-    cfg.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
-    return cfg
-
-
-class _ScriptedAdapter:
-    """Deterministic fake model adapter recording every seen message list."""
-
-    def __init__(self, scripts: list[list[Any]]) -> None:
-        self._scripts = list(scripts)
-        self.seen_messages: list[list[NeutralMessage]] = []
-
-    async def stream(
-        self, messages: list[NeutralMessage], tools: list[dict[str, Any]], api_key: str, **_kw: Any
-    ) -> AsyncIterator[Any]:
-        del tools, api_key
-        self.seen_messages.append(list(messages))
-        events = self._scripts.pop(0) if self._scripts else _reply_script("ok")
-        for event in events:
-            yield event
-
-
-def _reply_script(text: str) -> list[Any]:
-    return [
-        AdapterTextDelta(text),
-        AssistantDone(NeutralMessage("assistant", (TextPart(text),))),
-        StreamDone(),
-    ]
-
-
-def _write_tool_script(call_id: str, file_path: str, content: str) -> list[Any]:
-    args = {"file_path": file_path, "content": content}
-    return [
-        AdapterToolCall(call_id=call_id, name="Write", arguments=args),
-        AssistantDone(
-            NeutralMessage("assistant", (ToolCallPart(call_id, "Write", args, json.dumps(args)),))
-        ),
-        StreamDone(),
-    ]
-
-
-# ---- 1. Schema v6 -> v7 idempotent migration ------------------------------------
+from snow_agent.core.model_messages import TextPart
 
 
 def test_schema_v6_to_v7_upgrade_is_idempotent_and_preserves_rows(tmp_path: Path) -> None:
@@ -181,33 +97,22 @@ def test_schema_v6_to_v7_upgrade_is_idempotent_and_preserves_rows(tmp_path: Path
     assert "worktree" not in session_to_public_dict(meta)
 
 
-# ---- 2. Persistence, --session / --continue restore & worktree_missing ----------
-
-
 def test_worktree_session_persist_resume_and_missing_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _init_repo(tmp_path / "repo")
+    repo = init_repo(tmp_path / "repo")
     cfg_dir = tmp_path / "cfg"
-    models_yaml = _write_models_yaml(tmp_path)
+    models_yaml = write_models_yaml(tmp_path)
     store = SessionStore(cfg_dir)
 
     ensured = ensure_worktree(repo, "persist-wt", config_dir=cfg_dir)
 
     # First run inside the worktree.
-    adapter1 = _ScriptedAdapter([_reply_script("done in worktree")])
-    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry, _sid=None: adapter1)
+    script_model(monkeypatch, "done in worktree")
 
-    rt1 = AgentRuntime.open(
-        RuntimeSpec(
-            capabilities=ONESHOT_CAPABILITIES,
-            config_path=models_yaml,
-            cwd=ensured.effective_cwd,
-            worktree=ensured.context,
-            store=store,
-        )
-    )
-    try:
+    with runtime(
+        models_yaml, store, ensured.effective_cwd, interactive=False, worktree=ensured.context
+    ) as rt1:
         assert rt1.worktree == ensured.context
         assert rt1.snapshot().worktree == ensured.context
         sid = rt1.session_id
@@ -215,15 +120,9 @@ def test_worktree_session_persist_resume_and_missing_error(
         # Even before turn 1 commits, a worktree session holds its lock.
         assert is_session_locked(sid, base_dir=cfg_dir) is True
 
-        async def _run1() -> None:
-            rt1.submit("hello in wt")
-            outcome = await rt1.wait_for_completion()
-            assert outcome.ok is True
-            assert outcome.reply == "done in worktree"
-
-        asyncio.run(_run1())
-    finally:
-        rt1.close_sync()
+        outcome = asyncio.run(submit(rt1, "hello in wt"))
+        assert outcome.ok is True
+        assert outcome.reply == "done in worktree"
 
     # Stored metadata carries worktree_json and exposes it in public dict.
     rec = store.get_session_meta(sid)
@@ -232,116 +131,69 @@ def test_worktree_session_persist_resume_and_missing_error(
     assert session_to_public_dict(rec)["worktree"]["branch"] == "snow/wt/persist-wt"
 
     # Resume via --session ID (without passing worktree): restores WorktreeContext, primer, guard.
-    adapter2 = _ScriptedAdapter([
-        _write_tool_script("c1", str(repo / "app.py"), "BLOCKED\n"),
-        _reply_script("write was blocked"),
-    ])
-    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry, _sid=None: adapter2)
-
-    rt2 = AgentRuntime.open(
-        RuntimeSpec(
-            capabilities=ONESHOT_CAPABILITIES,
-            config_path=models_yaml,
-            session_id=sid,
-            store=store,
-        )
+    requests2 = script_model(
+        monkeypatch,
+        write_call("c1", str(repo / "app.py"), "BLOCKED\n"),
+        "write was blocked",
     )
-    try:
+
+    with runtime(models_yaml, store, interactive=False, session_id=sid) as rt2:
         assert rt2.worktree == ensured.context
         assert rt2.cwd == ensured.effective_cwd
         assert rt2.snapshot().worktree == ensured.context
 
-        async def _run2() -> None:
-            rt2.submit("try editing origin")
-            outcome = await rt2.wait_for_completion()
-            assert outcome.ok is True
-
-        asyncio.run(_run2())
+        assert asyncio.run(submit(rt2, "try editing origin")).ok is True
         # Dynamic primer (message 1) includes worktree section while system message stays static.
-        sys_msg = adapter2.seen_messages[0][0].parts[0]
-        primer_msg = adapter2.seen_messages[0][1].parts[0]
+        history, _ = requests2[0]
+        sys_msg, primer_msg = history[0].parts[0], history[1].parts[0]
         assert isinstance(sys_msg, TextPart) and isinstance(primer_msg, TextPart)
         assert "Worktree (isolated):" not in sys_msg.text
         assert "Worktree (isolated):" in primer_msg.text
         assert (repo / "app.py").read_text(encoding="utf-8") == "VALUE = 1\n"
-    finally:
-        rt2.close_sync()
 
     # Resume via --continue in worktree cwd also restores WorktreeContext.
-    rt3 = AgentRuntime.open(
-        RuntimeSpec(
-            capabilities=ONESHOT_CAPABILITIES,
-            config_path=models_yaml,
-            cwd=ensured.effective_cwd,
-            continue_latest=True,
-            store=store,
-        )
-    )
-    try:
+    with runtime(
+        models_yaml, store, ensured.effective_cwd, interactive=False, continue_latest=True
+    ) as rt3:
         assert rt3.session_id == sid
         assert rt3.worktree == ensured.context
-    finally:
-        rt3.close_sync()
 
     # Delete worktree dir externally -> resuming via --session raises worktree_missing.
     shutil.rmtree(ensured.context.worktree_path)
     with pytest.raises(SnowError) as missing_exc:
-        AgentRuntime.open(
-            RuntimeSpec(
-                capabilities=ONESHOT_CAPABILITIES,
-                config_path=models_yaml,
-                session_id=sid,
-                store=store,
-            )
-        )
+        with runtime(models_yaml, store, interactive=False, session_id=sid):
+            pytest.fail("resumed an invalid worktree")
     assert missing_exc.value.code == "worktree_missing"
     assert missing_exc.value.details["name"] == "persist-wt"
     assert missing_exc.value.details["branch"] == "snow/wt/persist-wt"
     assert missing_exc.value.details["origin_repo_root"] == str(repo)
 
 
-# ---- 3. In-place enter_worktree / exit_worktree & history/context refresh -------
-
-
 def test_inplace_enter_and_exit_worktree_preserves_history_and_refreshes_context(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _init_repo(tmp_path / "repo")
+    repo = init_repo(tmp_path / "repo")
     cfg_dir = tmp_path / "cfg"
     cfg_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(cfg_dir))
-    models_yaml = _write_models_yaml(tmp_path)
+    models_yaml = write_models_yaml(tmp_path)
     store = SessionStore(cfg_dir)
 
-    # Scoped chat rule for origin workspace in rules.yaml.
     rules_yaml = cfg_dir / "rules.yaml"
-    rules_yaml.write_text(
-        yaml.safe_dump(
-            {"rules": [{"id": "origin_rule", "path": str(repo), "prompt": "ORIGIN_RULE_TOKEN"}]},
-            sort_keys=False,
-        ),
-        encoding="utf-8",
+    rules = [{"id": "origin_rule", "path": str(repo), "prompt": "ORIGIN_RULE_TOKEN"}]
+    rules_yaml.write_text(yaml.safe_dump({"rules": rules}), encoding="utf-8")
+
+    requests = script_model(
+        monkeypatch,
+        "turn 1 in origin",
+        write_call("c_wt", "wt_file.txt", "from wt\n"),
+        "turn 2 in wt",
+        "turn 3 back in origin",
     )
 
-    adapter = _ScriptedAdapter([
-        _reply_script("turn 1 in origin"),
-        _write_tool_script("c_wt", "wt_file.txt", "from wt\n"),
-        _reply_script("turn 2 in wt"),
-        _reply_script("turn 3 back in origin"),
-    ])
-    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry, _sid=None: adapter)
-
-    rt = AgentRuntime.open(
-        RuntimeSpec(
-            capabilities=INTERACTIVE_CAPABILITIES,
-            config_path=models_yaml,
-            cwd=repo,
-            store=store,
-        )
-    )
-    events: list[RuntimeEvent] = []
-    unsub = rt.subscribe(events.append)
-    try:
+    with runtime(models_yaml, store, repo) as rt:
+        events: list[RuntimeEvent] = []
+        rt.subscribe(events.append)
         sid = rt.session_id
         assert sid is not None
         assert rt.worktree is None
@@ -350,8 +202,7 @@ def test_inplace_enter_and_exit_worktree_preserves_history_and_refreshes_context
 
         async def _scenario() -> None:
             # Turn 1 in origin.
-            rt.submit("first message in origin")
-            out1 = await rt.wait_for_completion()
+            out1 = await submit(rt, "first message in origin")
             assert out1.ok is True and out1.reply == "turn 1 in origin"
 
             # Enter worktree in-place.
@@ -362,22 +213,11 @@ def test_inplace_enter_and_exit_worktree_preserves_history_and_refreshes_context
             assert rt.snapshot().worktree == ensured.context
 
             # Add a worktree-scoped chat rule in rules.yaml to verify rule_loader rebinding.
-            rules_yaml.write_text(
-                yaml.safe_dump(
-                    {
-                        "rules": [
-                            {"id": "origin_rule", "path": str(repo), "prompt": "ORIGIN_RULE_TOKEN"},
-                            {
-                                "id": "wt_rule",
-                                "path": str(ensured.effective_cwd),
-                                "prompt": "WORKTREE_RULE_TOKEN",
-                            },
-                        ]
-                    },
-                    sort_keys=False,
-                ),
-                encoding="utf-8",
-            )
+            rules.append({
+                "id": "wt_rule", "path": str(ensured.effective_cwd),
+                "prompt": "WORKTREE_RULE_TOKEN",
+            })
+            rules_yaml.write_text(yaml.safe_dump({"rules": rules}), encoding="utf-8")
 
             entered_evts = [e for e in events if isinstance(e, WorktreeChanged)]
             assert len(entered_evts) == 1
@@ -396,14 +236,13 @@ def test_inplace_enter_and_exit_worktree_preserves_history_and_refreshes_context
             assert lock_exc.value.code == "worktree_in_use"
 
             # Turn 2 inside worktree sees turn 1 history + refreshed worktree primer & rule.
-            rt.submit("second message in wt")
-            out2 = await rt.wait_for_completion()
+            out2 = await submit(rt, "second message in wt")
             assert out2.ok is True and out2.reply == "turn 2 in wt"
             assert any(f["path"] == "wt_file.txt" for f in out2.files)
             assert (ensured.context.worktree_path / "wt_file.txt").is_file()
             assert not (repo / "wt_file.txt").exists()
 
-            turn2_msgs = adapter.seen_messages[1]
+            turn2_msgs = requests[1][0]
             primer_text = "".join(
                 p.text for p in turn2_msgs[1].parts if isinstance(p, TextPart)
             )
@@ -439,40 +278,25 @@ def test_inplace_enter_and_exit_worktree_preserves_history_and_refreshes_context
             )["removed"]
 
             # Turn 3 back in origin has no worktree primer and still has full history.
-            rt.submit("third message back in origin")
-            out3 = await rt.wait_for_completion()
+            out3 = await submit(rt, "third message back in origin")
             assert out3.ok is True
             turn3_primer = "".join(
-                p.text for p in adapter.seen_messages[-1][1].parts if isinstance(p, TextPart)
+                p.text for p in requests[-1][0][1].parts if isinstance(p, TextPart)
             )
             assert "Worktree (isolated):" not in turn3_primer
             assert "ORIGIN_RULE_TOKEN" in turn3_primer
             assert "WORKTREE_RULE_TOKEN" not in turn3_primer
 
         asyncio.run(_scenario())
-    finally:
-        unsub()
-        rt.close_sync()
-
-
-# ---- 4. exit_worktree(remove=True) clean vs dirty vs ahead ----------------------
 
 
 def test_exit_worktree_remove_clean_dirty_and_ahead(tmp_path: Path) -> None:
-    repo = _init_repo(tmp_path / "repo")
+    repo = init_repo(tmp_path / "repo")
     cfg_dir = tmp_path / "cfg"
-    models_yaml = _write_models_yaml(tmp_path)
+    models_yaml = write_models_yaml(tmp_path)
     store = SessionStore(cfg_dir)
 
-    rt = AgentRuntime.open(
-        RuntimeSpec(
-            capabilities=INTERACTIVE_CAPABILITIES,
-            config_path=models_yaml,
-            cwd=repo,
-            store=store,
-        )
-    )
-    try:
+    with runtime(models_yaml, store, repo) as rt:
         # 1. Clean worktree -> removed and branch deleted.
         wt_clean = rt.enter_worktree("rm-clean")
         res_clean = rt.exit_worktree(remove=True)
@@ -480,7 +304,7 @@ def test_exit_worktree_remove_clean_dirty_and_ahead(tmp_path: Path) -> None:
         assert res_clean["branch_deleted"] is True
         assert res_clean["kept_reason"] is None
         assert not wt_clean.context.worktree_path.exists()
-        assert _git(repo, "branch", "--list", "snow/wt/rm-clean") == ""
+        assert git(repo, "branch", "--list", "snow/wt/rm-clean") == ""
 
         # 2. Dirty worktree -> kept with reason.
         wt_dirty = rt.enter_worktree("rm-dirty")
@@ -493,38 +317,24 @@ def test_exit_worktree_remove_clean_dirty_and_ahead(tmp_path: Path) -> None:
         # 3. Ahead commits -> kept with reason.
         wt_ahead = rt.enter_worktree("rm-ahead")
         (wt_ahead.context.worktree_path / "README.md").write_text("v2\n", encoding="utf-8")
-        _git(wt_ahead.context.worktree_path, "add", "README.md")
-        _git(wt_ahead.context.worktree_path, "commit", "-m", "ahead")
+        git(wt_ahead.context.worktree_path, "add", "README.md")
+        git(wt_ahead.context.worktree_path, "commit", "-m", "ahead")
         res_ahead = rt.exit_worktree(remove=True)
         assert res_ahead["removed"] is False
         assert res_ahead["kept_reason"] and "1 commit(s) ahead" in res_ahead["kept_reason"]
         assert wt_ahead.context.worktree_path.is_dir()
-    finally:
-        rt.close_sync()
-
-
-# ---- 5. Precondition guards (bg, subagent, goal, conflict, not active) ----------
 
 
 def test_worktree_preconditions_block_switch(tmp_path: Path) -> None:
     from snow_agent.core.agent_capability_tools import AgentTools
 
-    repo = _init_repo(tmp_path / "repo")
+    repo = init_repo(tmp_path / "repo")
     cfg_dir = tmp_path / "cfg"
-    models_yaml = _write_models_yaml(tmp_path)
+    models_yaml = write_models_yaml(tmp_path)
     store = SessionStore(cfg_dir)
     tools = AgentTools(repo, config_dir=cfg_dir, model_config_path=models_yaml)
 
-    rt = AgentRuntime.open(
-        RuntimeSpec(
-            capabilities=INTERACTIVE_CAPABILITIES,
-            config_path=models_yaml,
-            cwd=repo,
-            tools=tools,
-            store=store,
-        )
-    )
-    try:
+    with closing(tools), runtime(models_yaml, store, repo, tools=tools) as rt:
         # exit_worktree when not in a worktree -> worktree_not_active
         with pytest.raises(SnowError) as exc_inactive:
             rt.exit_worktree()
@@ -580,16 +390,11 @@ def test_worktree_preconditions_block_switch(tmp_path: Path) -> None:
             assert rt.exit_worktree(remove=True)["removed"] is True
 
         asyncio.run(_check_goal_and_bg())
-    finally:
-        rt.close_sync()
-        tools.close()
 
-
-# ---- 6. TurnChanges.rebind & DEFAULT_SYSTEM_PROMPT guard ------------------------
 
 
 def test_turn_changes_rebind_and_default_prompt(tmp_path: Path) -> None:
-    repo = _init_repo(tmp_path / "repo")
+    repo = init_repo(tmp_path / "repo")
     cfg_dir = tmp_path / "cfg"
     wt = ensure_worktree(repo, "tc-wt", config_dir=cfg_dir)
 
@@ -617,9 +422,9 @@ def test_turn_changes_rebind_and_default_prompt(tmp_path: Path) -> None:
 
 
 def test_open_or_resume_default_unchanged_without_worktree(tmp_path: Path) -> None:
-    repo = _init_repo(tmp_path / "repo")
+    repo = init_repo(tmp_path / "repo")
     cfg_dir = tmp_path / "cfg"
-    models_yaml = _write_models_yaml(tmp_path)
+    models_yaml = write_models_yaml(tmp_path)
     from snow_agent.core.agent_models import load_models_config
 
     opened = open_or_resume_session(
@@ -639,44 +444,23 @@ def test_open_or_resume_default_unchanged_without_worktree(tmp_path: Path) -> No
         opened.controller.close()
 
 
-# ---- 7. Verifier regression tests -----------------------------------------------
-
-
 def test_two_unpersisted_sessions_do_not_clobber_worktree_owner_lock(tmp_path: Path) -> None:
-    repo = _init_repo(tmp_path / "repo")
+    repo = init_repo(tmp_path / "repo")
     cfg_dir = tmp_path / "cfg"
-    models_yaml = _write_models_yaml(tmp_path)
+    models_yaml = write_models_yaml(tmp_path)
     store = SessionStore(cfg_dir)
     ensured = ensure_worktree(repo, "shared-wt", config_dir=cfg_dir)
 
-    rt1 = AgentRuntime.open(
-        RuntimeSpec(
-            capabilities=INTERACTIVE_CAPABILITIES,
-            config_path=models_yaml,
-            cwd=ensured.effective_cwd,
-            worktree=ensured.context,
-            store=store,
-        )
-    )
-    rt2 = AgentRuntime.open(
-        RuntimeSpec(
-            capabilities=INTERACTIVE_CAPABILITIES,
-            config_path=models_yaml,
-            cwd=ensured.effective_cwd,
-            worktree=ensured.context,
-            store=store,
-        )
-    )
-    try:
+    with (
+        runtime(models_yaml, store, ensured.effective_cwd, worktree=ensured.context) as rt1,
+        runtime(models_yaml, store, ensured.effective_cwd, worktree=ensured.context) as rt2,
+    ):
         # Closing rt1 must not wipe rt2's owner_id -> remove_worktree stays blocked.
         rt1.close_sync()
         with pytest.raises(SnowError) as exc:
             remove_worktree(repo, "shared-wt", force=True, config_dir=cfg_dir)
         assert exc.value.code == "worktree_in_use"
         assert rt2.session_id in exc.value.details["active_session_ids"]
-    finally:
-        rt1.close_sync()
-        rt2.close_sync()
 
     # Once both are closed, removal succeeds.
     assert remove_worktree(repo, "shared-wt", delete_branch=True, config_dir=cfg_dir)["removed"]
@@ -685,67 +469,39 @@ def test_two_unpersisted_sessions_do_not_clobber_worktree_owner_lock(tmp_path: P
 def test_resume_rejects_symlinked_worktree_pointing_to_origin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _init_repo(tmp_path / "repo")
+    repo = init_repo(tmp_path / "repo")
     cfg_dir = tmp_path / "cfg"
-    models_yaml = _write_models_yaml(tmp_path)
+    models_yaml = write_models_yaml(tmp_path)
     store = SessionStore(cfg_dir)
     ensured = ensure_worktree(repo, "sym-resume", config_dir=cfg_dir)
 
-    adapter = _ScriptedAdapter([_reply_script("saved in wt")])
-    monkeypatch.setattr(agent_loop, "build_adapter", lambda _entry, _sid=None: adapter)
+    script_model(monkeypatch, "saved in wt")
 
-    rt = AgentRuntime.open(
-        RuntimeSpec(
-            capabilities=ONESHOT_CAPABILITIES,
-            config_path=models_yaml,
-            cwd=ensured.effective_cwd,
-            worktree=ensured.context,
-            store=store,
-        )
-    )
-    try:
+    with runtime(
+        models_yaml, store, ensured.effective_cwd, interactive=False, worktree=ensured.context
+    ) as rt:
         sid = rt.session_id
         assert sid is not None
 
-        async def _commit_one() -> None:
-            rt.submit("hello")
-            assert (await rt.wait_for_completion()).ok is True
-
-        asyncio.run(_commit_one())
-    finally:
-        rt.close_sync()
+        assert asyncio.run(submit(rt, "hello")).ok is True
 
     # Replace worktree directory with a symlink pointing back to origin_repo_root.
     shutil.rmtree(ensured.context.worktree_path)
     ensured.context.worktree_path.symlink_to(repo)
 
     with pytest.raises(SnowError) as exc:
-        AgentRuntime.open(
-            RuntimeSpec(
-                capabilities=ONESHOT_CAPABILITIES,
-                config_path=models_yaml,
-                session_id=sid,
-                store=store,
-            )
-        )
+        with runtime(models_yaml, store, interactive=False, session_id=sid):
+            pytest.fail("resumed an invalid worktree")
     assert exc.value.code == "worktree_missing"
 
 
 def test_exit_worktree_remove_reports_missing_metadata(tmp_path: Path) -> None:
-    repo = _init_repo(tmp_path / "repo")
+    repo = init_repo(tmp_path / "repo")
     cfg_dir = tmp_path / "cfg"
-    models_yaml = _write_models_yaml(tmp_path)
+    models_yaml = write_models_yaml(tmp_path)
     store = SessionStore(cfg_dir)
 
-    rt = AgentRuntime.open(
-        RuntimeSpec(
-            capabilities=INTERACTIVE_CAPABILITIES,
-            config_path=models_yaml,
-            cwd=repo,
-            store=store,
-        )
-    )
-    try:
+    with runtime(models_yaml, store, repo) as rt:
         ensured = rt.enter_worktree("vanishing-meta")
         meta_file = ensured.context.worktree_path.parent / ".meta" / "vanishing-meta.json"
         meta_file.unlink()
@@ -753,6 +509,4 @@ def test_exit_worktree_remove_reports_missing_metadata(tmp_path: Path) -> None:
         assert res["exited"] is True
         assert res["removed"] is False
         assert res["kept_reason"] == "worktree metadata was not found"
-    finally:
-        rt.close_sync()
 

@@ -814,7 +814,7 @@ snow-agent agent worktree remove NAME [--cwd PATH] [--force] [--delete-branch] [
 snow-agent agent worktree prune [--cwd PATH] [--json]
 ```
 
-- **存放位置、命名与 `.worktreeinclude`**：受管 worktree 位于仓库树之外的 `<配置目录>/worktrees/<repo-key>/<name>`，元数据保存在同级 `<配置目录>/worktrees/<repo-key>/.meta/<name>.json`（不落入仓库树、不含 `.git` 路径段，避免触发文件发现忽略或污染原工作区 `git status`）。`<repo-key>` 由规范化后的 git 公共目录决定，同一仓库的任意子目录或已有 linked worktree 归入同一桶。路径中若出现符号链接一律拒绝并报 `worktree_invalid_path`。名称 `NAME` 须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`（禁止 `..`、`/`、`\` 与 `.meta`）；主会话默认分支为 `snow/wt/<name>`，子 Agent 隔离分支为 `snow/sub/<role_id>-<short_id>`。若从原仓库子目录启动，进入 worktree 后保留对应相对子目录（该子目录在基线提交中不存在时回退到 worktree 根并附注）。新建 worktree 时若原仓库根目录存在普通文件 `.worktreeinclude`，按 `.gitignore` 语法将原仓库中已被 git 忽略且匹配的普通文件有界复制到新 worktree（跳过符号链接与越界路径）。`git worktree add` 始终从基线提交检出，绝不自动拷贝或 `stash` 原工作区的未提交改动；原工作区有未提交改动时会在确认卡片与创建回执中明确提示。
+- **存放位置、命名与 `.worktreeinclude`**：受管 worktree 位于仓库树之外的 `<配置目录>/worktrees/<repo-key>/<name>`，元数据保存在同级 `<配置目录>/worktrees/<repo-key>/.meta/<name>.json`（不落入仓库树、不含 `.git` 路径段，避免触发文件发现忽略或污染原工作区 `git status`）。`<repo-key>` 由规范化后的 git 公共目录决定，同一仓库的任意子目录或已有 linked worktree 归入同一桶。挂接或移除时会核对元数据中的名称和路径。记录与目标不符或路径中出现符号链接时，拒绝操作并报 `worktree_invalid_path`。名称 `NAME` 须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`（禁止 `..`、`/`、`\` 与 `.meta`）；主会话默认分支为 `snow/wt/<name>`，子 Agent 隔离分支为 `snow/sub/<role_id>-<short_id>`。若从原仓库子目录启动，进入 worktree 后保留对应相对子目录（该子目录在基线提交中不存在时回退到 worktree 根并附注）。新建 worktree 时若原仓库根目录存在普通文件 `.worktreeinclude`，按 `.gitignore` 语法将原仓库中已被 git 忽略且匹配的普通文件有界复制到新 worktree（跳过符号链接与越界路径）。`git worktree add` 始终从基线提交检出，绝不自动拷贝或 `stash` 原工作区的未提交改动；原工作区有未提交改动时会在确认卡片与创建回执中明确提示。
 - **启动参数与冲突规则**：`--worktree-base REF`（默认 `HEAD`）必须与 `--worktree NAME` 同时使用，单独传入报 `invalid_arguments`；`--worktree` 与 `--session ID` 互斥，同用报 `invalid_arguments`。目标目录不在 Git 仓库内报 `worktree_not_git`。`--worktree NAME --continue` 要求同名受管 worktree 已存在（不存在报 `worktree_not_found`）；不带 `--continue` 时若同名受管 worktree 已存在且属于同一仓库，未产生基准/分支冲突则直接附着，基准或分支冲突报 `worktree_conflict`。目标分支已被其他 worktree 检出报 `worktree_branch_in_use`；目标分支已存在且未检出报 `worktree_branch_exists`（不静默复用旧分支）。
 - **离线 CLI 命令 `snow agent worktree`**：
   - `list [--cwd PATH] [--json]`：只读列举目标仓库的全部受管 worktree，文本与 JSON 均输出名称、路径、分支、当前分支、基准 ref/提交、原仓库与原目录、归属类型与 ID、创建时间、目录存在性、脏状态、领先提交数、变更文件及活跃会话锁信息；`--json` 为 `{schema_version, ok, repo_root, count, worktrees:[...]}`。
@@ -942,7 +942,7 @@ agent 命令组的错误码：
 | `worktree_conflict` / `worktree_branch_in_use` / `worktree_branch_exists` | 同名受管 worktree 与请求的 `--worktree-base`/分支冲突、路径已被非受管目录占用、或目标分支已检出/已存在 | 省略 `--worktree-base` 直接附着、更换名称，或先清理旧分支 / `agent worktree prune` |
 | `worktree_in_use` | `agent worktree remove` 目标正被活跃会话持锁（即使传 `--force` 也拒绝） | 关闭或切离对应会话后再删除 |
 | `worktree_has_changes` | `agent worktree remove` 未传 `--force` 且存在未提交改动或领先提交 | 检查/合并改动，或显式传 `--force` 丢弃 |
-| `worktree_invalid_path` | worktree 根目录、仓库桶、目标路径或元数据路径为符号链接或含 `.git` 段 | 移除符号链接并使用真实目录 |
+| `worktree_invalid_path` | worktree 根目录、仓库桶、目标路径或元数据路径为符号链接或含 `.git` 段，或元数据与目标名称、路径不符 | 核对目标目录和对应的元数据记录，使用真实目录 |
 | `worktree_missing` | `--session ID` 恢复带 worktree 记录的会话时，该受管 worktree 目录已不存在 | 按错误详情核对原仓库与分支，或新建会话 |
 | `worktree_already_active` / `worktree_not_active` | 已在受管 worktree 内重复调用 `EnterWorktree` / 未在受管 worktree 内执行 `/worktree exit` | 先 `/worktree exit` 或先 `/worktree enter` |
 | `worktree_switch_blocked` | 存在运行中/待交付的后台 Bash、运行中子 Agent、活跃或暂停的 Goal，或会话非空闲时尝试切换 worktree | 停止或清理相关工作后再切换 |

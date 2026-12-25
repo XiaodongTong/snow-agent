@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +21,7 @@ from _agent_tui_harness import (
     transcript_lines,
     wait_until,
 )
+from _agent_worktree import init_repo
 from snow_agent.core.agent_capability_tools import AgentTools
 from snow_agent.core.agent_loop import AgentSession
 from snow_agent.core.agent_models import ModelEntry
@@ -34,28 +34,6 @@ from snow_agent.entrypoints.agent_tui.commands import CHAT_COMMANDS
 from snow_agent.entrypoints.agent_tui.status import status_metadata
 from snow_agent.entrypoints.agent_tui.worktree_commands import WorktreeConfirmScreen
 from test_agent_plan import install_adapter, names, results
-
-
-def _git(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(cwd), *args],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return proc.stdout.strip()
-
-
-def _init_repo(tmp_path: Path, name: str = "repo") -> Path:
-    repo = tmp_path / name
-    repo.mkdir(parents=True, exist_ok=True)
-    _git(repo, "init", "-b", "main")
-    _git(repo, "config", "user.email", "test@example.com")
-    _git(repo, "config", "user.name", "Test User")
-    (repo / "app.txt").write_text("origin-v1\n", encoding="utf-8")
-    _git(repo, "add", "app.txt")
-    _git(repo, "commit", "-m", "initial commit")
-    return repo
 
 
 def _make_worktree_app(
@@ -115,9 +93,6 @@ def _rows(option_list: OptionList) -> list[str]:
     ]
 
 
-# ---- command registration & status formatting ---------------------------------
-
-
 def test_worktree_command_registered_without_displacing_model() -> None:
     assert CHAT_COMMANDS[1]["name"] == "/model"
     names_list = [cmd["name"] for cmd in CHAT_COMMANDS]
@@ -154,9 +129,6 @@ def test_status_metadata_shows_worktree_indicator_and_degrades_cleanly() -> None
     )
     assert "wt:feat-x" in ws_narrow.plain
     assert "plan" in model_narrow.plain
-
-
-# ---- WorktreeConfirmScreen card unit tests ------------------------------------
 
 
 def test_worktree_confirm_card_renders_literal_markup_and_dirty_warning(tmp_path: Path) -> None:
@@ -249,13 +221,10 @@ def test_worktree_confirm_card_reject_and_cancel_keys(
     asyncio.run(scenario())
 
 
-# ---- /worktree slash command lifecycle ----------------------------------------
-
-
 def test_worktree_slash_commands_enter_status_list_exit_and_preserve_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _init_repo(tmp_path)
+    repo = init_repo(tmp_path / "repo", app="app.txt")
     seen_histories: list[int] = []
 
     def script(entry: ModelEntry, history: Any, schemas: list[dict]) -> str:
@@ -373,13 +342,10 @@ def test_worktree_slash_commands_enter_status_list_exit_and_preserve_history(
     asyncio.run(scenario())
 
 
-# ---- EnterWorktree confirmation card full integration -------------------------
-
-
 def test_enter_worktree_approval_flushes_holds_same_batch_and_switches_in_place(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _init_repo(tmp_path)
+    repo = init_repo(tmp_path / "repo", app="app.txt")
     (repo / "dirty_origin.txt").write_text("leave in origin\n", encoding="utf-8")
     step = {"n": 0}
 
@@ -489,7 +455,7 @@ def test_enter_worktree_rejection_blocks_same_batch_edit_and_never_quits(
     expected_status: str,
     expected_summary: str,
 ) -> None:
-    repo = _init_repo(tmp_path)
+    repo = init_repo(tmp_path / "repo", app="app.txt")
 
     def script(entry: ModelEntry, history: Any, schemas: list[dict]) -> Any:
         paired = results(history)
@@ -549,13 +515,10 @@ def test_enter_worktree_rejection_blocks_same_batch_edit_and_never_quits(
     asyncio.run(scenario())
 
 
-# ---- Exposure boundaries: Plan mode and agent run -----------------------------
-
-
 def test_plan_mode_and_agent_run_do_not_expose_enter_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _init_repo(tmp_path)
+    repo = init_repo(tmp_path / "repo", app="app.txt")
     cfg = tmp_path / "snow-cfg"
     cfg.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("SNOW_AGENT_CONFIG_DIR", str(cfg))
@@ -601,13 +564,10 @@ def test_plan_mode_and_agent_run_do_not_expose_enter_worktree(
         rt.close_sync()
 
 
-# ---- Exit while in managed worktree (component + PTY) -------------------------
-
-
 def test_exiting_tui_while_in_worktree_prints_cleanup_hint_and_keeps_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _init_repo(tmp_path)
+    repo = init_repo(tmp_path / "repo", app="app.txt")
     app = _make_worktree_app(tmp_path, repo, monkeypatch)
     wt_path_holder: dict[str, Path] = {}
 
@@ -636,7 +596,7 @@ def test_exiting_tui_while_in_worktree_prints_cleanup_hint_and_keeps_worktree(
 def test_pty_worktree_status_and_exit_note_keeps_worktree_intact(tmp_path: Path) -> None:
     from test_agent_first_run_e2e import _ENTER, LocalEndpoints, PtyCli, _chat_env
 
-    repo = _init_repo(tmp_path, "pty-repo")
+    repo = init_repo(tmp_path / "pty-repo", app="app.txt")
     endpoints = LocalEndpoints()
     cli: PtyCli | None = None
     try:
