@@ -176,9 +176,19 @@ def workspace_path_label(workspace: Path, *, home: Path | None = None) -> str:
     return Text(" ".join(path.splitlines())).plain.replace("\t", " ")
 
 
-def _workspace_label(path: str, branch: str, width: int) -> Text:
+def _workspace_label(path: str, branch: str, width: int, *, worktree: str = "") -> Text:
     # Keep the named branch whole when possible. Long branch names still
     # leave space for the last directory, and shorten from the left too.
+    width = max(0, width)
+    out = Text()
+    if worktree:
+        tag = f"wt:{worktree}"
+        sep = SEPARATOR
+        if width <= cell_len(tag) + cell_len(sep) + 2:
+            return Text(clip_cells(tag, max(1, width)), style=SNOW_COLORS["accent"])
+        out.append(tag, style=SNOW_COLORS["accent"])
+        out.append(sep, style=SNOW_COLORS["divider"])
+        width -= cell_len(tag) + cell_len(sep)
     path_minimum = min(cell_len(path.rsplit("/", 1)[-1]) or 1, max(1, width // 2))
     branch_width = width - path_minimum - 3
     suffix = ""
@@ -189,7 +199,7 @@ def _workspace_label(path: str, branch: str, width: int) -> Text:
         path = "~/" + clip_cells(path[2:], path_width - 2, from_left=True)
     else:
         path = clip_cells(path, path_width, from_left=True)
-    out = Text(path, style=SNOW_COLORS["note"])
+    out.append(path, style=SNOW_COLORS["note"])
     if suffix:
         out.append(suffix, style=SNOW_COLORS["detail"])
     return out
@@ -205,6 +215,7 @@ def status_metadata(
     views: tuple[str, ...],
     usage: ContextUsageSnapshot | None,
     mode: str = "auto",
+    worktree: str = "",
 ) -> tuple[Text, Text]:
     """Allocate one row between the workspace and the model, view and usage badges.
 
@@ -218,7 +229,8 @@ def status_metadata(
     gap = 2
     path_tail = path.rsplit("/", 1)[-1]
     branch_suffix = f" ({branch})" if branch else ""
-    path_floor = min(cell_len(path_tail + branch_suffix) + 3, width // 3)
+    wt_prefix_len = cell_len(f"wt:{worktree}{separator}") if worktree else 0
+    path_floor = min(wt_prefix_len + cell_len(path_tail + branch_suffix) + 3, width // 3)
     model_floor = min(cell_len(model), 10)
     metadata_width = max(0, width - path_floor - gap)
     percent, total = format_status_usage(usage) if usage is not None else (None, None)
@@ -269,13 +281,16 @@ def status_metadata(
     else:
         # At very small widths even the lower-priority model can disappear.
         details.truncate(metadata_width, overflow="ellipsis")
-        return _workspace_label(path, branch, width - details.cell_len - gap), details
+        return (
+            _workspace_label(path, branch, width - details.cell_len - gap, worktree=worktree),
+            details,
+        )
 
     right = _model_rich(model, thinking, metadata_width - details_width)
     if details:
         right.append(separator, style=SNOW_COLORS["divider"])
         right.append_text(details)
-    return _workspace_label(path, branch, width - right.cell_len - gap), right
+    return _workspace_label(path, branch, width - right.cell_len - gap, worktree=worktree), right
 
 
 def _model_text(model: str, thinking: str, cells: int) -> str:

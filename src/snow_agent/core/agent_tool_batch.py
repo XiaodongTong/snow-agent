@@ -14,6 +14,7 @@ from .agent_request_metrics import RequestTimer
 from .agent_tool_cancel import stop_requested
 from .agent_tool_results import bounded_tool_result
 from .agent_tool_schemas import HISTORY_SCHEMAS
+from .agent_worktree import ENTER_WORKTREE_TOOL
 from .model_messages import ToolCall, ToolCallInvalid
 
 MAX_PARALLEL_TOOLS = 4
@@ -24,16 +25,31 @@ Call = ToolCall | ToolCallInvalid
 
 
 def _not_executed(code: str) -> dict[str, Any]:
+    if code == "worktree_switched":
+        message = (
+            "Not executed. The session switched into an isolated git worktree"
+            " earlier in this batch. The next request will include the updated"
+            " workspace primer and project instructions; decide and re-issue"
+            " any needed reads or edits there."
+        )
+    elif code == "worktree_rejected":
+        message = (
+            "Not executed. Entering a git worktree was not approved earlier in"
+            " this batch, so workspace-changing actions were skipped. Ask the"
+            " user how to proceed before making edits."
+        )
+    else:
+        message = (
+            "Not executed. An earlier call in this batch needs project"
+            " instructions that this request did not include, so nothing"
+            " was changed. The next request will include them; decide this"
+            " action again."
+        )
     return {
         "ok": False,
         "error": {
             "code": code,
-            "message": (
-                "Not executed. An earlier call in this batch needs project"
-                " instructions that this request did not include, so nothing"
-                " was changed. The next request will include them; decide this"
-                " action again."
-            ),
+            "message": message,
         },
     }
 
@@ -121,19 +137,31 @@ async def run_batch(
 
     try:
         cursor = 0
-        hold: str | None = None
+        hold_all: str | None = None
+        hold_effects: str | None = None
         while cursor < len(calls) or running:
             while cursor < len(calls) and len(running) < MAX_PARALLEL_TOOLS:
                 if cancelled.is_set():
                     return
                 call = calls[cursor]
-                if hold and isinstance(call, ToolCall) and call.name in _EFFECTS:
+                skip_code = (
+                    hold_all
+                    if hold_all is not None
+                    else (
+                        hold_effects
+                        if (hold_effects and isinstance(call, ToolCall) and call.name in _EFFECTS)
+                        else None
+                    )
+                )
+                if skip_code is not None:
                     if isinstance(call, ToolCall):
                         yield ToolCallStarted(call.name, call.call_id, arguments=call.arguments)
-                    if project is not None:
-                        project.skip_call(call.name, call.arguments)
+                        if project is not None:
+                            project.skip_call(call.name, call.arguments)
+                    else:
+                        yield ToolCallStarted(call.name, call.call_id, raw_args=call.raw_args)
                     now = RequestTimer.now()
-                    yield Completed(cursor, _not_executed(hold), None, now, now)
+                    yield Completed(cursor, _not_executed(skip_code), None, now, now)
                     cursor += 1
                     continue
                 parallel = isinstance(call, ToolCall) and call.name in _PARALLEL
@@ -164,10 +192,24 @@ async def run_batch(
                     del running[future]
                     completed = future.result()
                     if completed is not None:
-                        error = completed.result.get("error") if isinstance(completed.result, dict) else None
-                        code = error.get("code") if isinstance(error, dict) else None
-                        if code in _HOLD:
-                            hold = code
+                        res = completed.result
+                        if isinstance(res, dict):
+                            done_call = calls[completed.index]
+                            if (
+                                isinstance(done_call, ToolCall)
+                                and done_call.name == ENTER_WORKTREE_TOOL
+                            ):
+                                data = res.get("data")
+                                status = data.get("status") if isinstance(data, dict) else None
+                                if res.get("ok") is True and status == "entered":
+                                    hold_all = "worktree_switched"
+                                else:
+                                    hold_effects = "worktree_rejected"
+                            else:
+                                error = res.get("error")
+                                code = error.get("code") if isinstance(error, dict) else None
+                                if code in _HOLD:
+                                    hold_effects = code
                         yield completed
     finally:
         stop.cancel()

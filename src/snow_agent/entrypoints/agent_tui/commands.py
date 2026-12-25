@@ -100,6 +100,13 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
         "description": "switch Git workspaces in a new chat · ctrl+r refresh",
     },
     {
+        "name": "/worktree",
+        "action": "_command_worktree",
+        "usage": "/worktree [status|list|enter|exit]",
+        "completion": "/worktree ",
+        "description": "inspect, list, enter or exit isolated git worktrees",
+    },
+    {
         "name": "/sessions",
         "action": "_command_sessions",
         "usage": "/sessions [all]",

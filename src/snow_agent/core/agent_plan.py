@@ -327,6 +327,7 @@ class InteractionRequest:
     questions: tuple[dict[str, Any], ...] = ()
     plan: str = ""
     suggested_path: str = ""
+    worktree: dict[str, Any] | None = None
 
 
 @dataclass

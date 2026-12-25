@@ -29,7 +29,7 @@ from ..agent_plan import (
 )
 from ..agent_recovery import PendingRequest
 from ..agent_usage import ContextUsageSnapshot
-from ..agent_worktree import EnsuredWorktree, WorktreeContext
+from ..agent_worktree import ENTER_WORKTREE_TOOL, EnsuredWorktree, WorktreeContext
 from ..errors import SnowError
 from ..logutil import log_event
 from ..model_messages import NeutralMessage, TextPart, neutral_user_message
@@ -887,6 +887,8 @@ class AgentRuntime:
         switched_to_auto = False
         if pending.tool == QUESTION_TOOL:
             normalized: dict[str, Any] = {"answers": list(raw.get("answers") or [])}
+        elif pending.tool == ENTER_WORKTREE_TOOL:
+            normalized = self._worktree.handle_interaction(pending, raw)
         else:
             decision = raw.get("decision", "revise")
             if decision == "execute":

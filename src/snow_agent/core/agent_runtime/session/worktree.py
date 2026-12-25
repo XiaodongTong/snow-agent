@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
+from ...agent_plan import InteractionRequest
 from ...agent_rules import chat_rules as load_chat_rules
 from ...agent_worktree import (
     EnsuredWorktree,
@@ -19,7 +20,7 @@ from ...agent_worktree import (
 )
 from ...errors import SnowError
 from ..context import ActivityState, EventHub, GoalState, InputState, SessionBinding
-from ..events import WorktreeChanged
+from ..events import RuntimeNote, WorktreeChanged
 from ..state import RuntimeCapabilities, SessionInfo
 from .assembly import fresh_primer
 
@@ -38,6 +39,16 @@ class WorktreeController:
     check_allowed: Callable[[str], None]
     close_idle_buddies: Callable[[], None]
     refresh_usage_snapshot: Callable[[], None]
+
+    def __post_init__(self) -> None:
+        self.binding.bind_worktree_blocker(self._active_tool_blocker)
+
+    def _active_tool_blocker(self) -> str | None:
+        if self.binding.has_running_subagents:
+            return "Cannot enter worktree while subagents are running."
+        if self.goal.machine is not None:
+            return "Cannot enter worktree while a Goal is active or paused."
+        return None
 
     def _config_dir(self) -> Path | None:
         persistence = self.binding.persistence
@@ -167,6 +178,49 @@ class WorktreeController:
         """Enter a managed worktree while the turn is parked on ``InteractionChannel``."""
         self._check_preconditions(action="enter worktree", allow_during_turn=True)
         return self._enter_impl(name, base_ref=base_ref)
+
+    def handle_interaction(
+        self, pending: InteractionRequest, raw: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Resolve a parked ``EnterWorktree`` confirmation response from the host."""
+        if not raw.get("approved"):
+            status = raw.get("status")
+            return {
+                "approved": False,
+                "status": status if isinstance(status, str) and status else "rejected",
+            }
+        preview = pending.worktree if isinstance(pending.worktree, dict) else {}
+        req_name = raw.get("name")
+        name = (
+            req_name.strip()
+            if isinstance(req_name, str) and req_name.strip()
+            else preview.get("name")
+        )
+        req_base = raw.get("base_ref")
+        base_ref = (
+            req_base.strip()
+            if isinstance(req_base, str) and req_base.strip()
+            else preview.get("base_ref")
+        )
+        if base_ref == "HEAD" and preview.get("attaching"):
+            base_ref = None
+        try:
+            ensured = self.enter_for_tool(name=name, base_ref=base_ref)
+        except SnowError as err:
+            self.events.emit_sync(
+                RuntimeNote(
+                    self.binding.session_id,
+                    f"worktree enter failed [{err.code}]: {err.message}",
+                    level="error",
+                    error=err,
+                )
+            )
+            return {"approved": False, "error": {"code": err.code, "message": err.message}}
+        wt_info = ensured.context.to_dict()
+        wt_info["effective_cwd"] = str(ensured.effective_cwd)
+        wt_info["created"] = ensured.created
+        wt_info["dirty_origin"] = ensured.dirty_origin
+        return {"approved": True, "worktree": wt_info}
 
     def exit_worktree(self, *, remove: bool = False) -> dict[str, Any]:
         """Leave the active managed worktree back to its origin workspace in-place."""

@@ -9,17 +9,16 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from rich.text import Text
-
 from ...core.agent_background import (
     BackgroundDelivery,
     SubagentNotification,
     background_delivery_id,
 )
 from ...core.agent_events import ToolCallFinished, ToolCallStarted
-from ...core.agent_tool_params import canonical_arguments
 from ...core.agent_inbox import InboxItem
 from ...core.agent_plan import INTERACTIVE_TOOLS
+from ...core.agent_tool_params import canonical_arguments
+from ...core.agent_worktree import ENTER_WORKTREE_TOOL
 from .tool_detail import data_dict, resolve_diff
 from .tool_render import (
     DURATION_DISPLAY_MIN_MS,
@@ -32,6 +31,8 @@ from .tool_render import (
     render_tool_running,
 )
 from .transcript_blocks import _BlockEmitter
+
+_CARD_TOOLS = INTERACTIVE_TOOLS | frozenset({ENTER_WORKTREE_TOOL})
 
 
 class _ToolBlocks(_BlockEmitter):
@@ -94,7 +95,7 @@ class _ToolBlocks(_BlockEmitter):
         duration_ms: int | None = None,
         cancelled: bool = False,
     ) -> dict[str, Any] | None:
-        if entry["name"] in INTERACTIVE_TOOLS:
+        if entry["name"] in _CARD_TOOLS:
             return None
         return {
             "name": entry["name"],
@@ -108,7 +109,7 @@ class _ToolBlocks(_BlockEmitter):
         }
 
     def _start_call(self, event: ToolCallStarted) -> None:
-        if event.name in INTERACTIVE_TOOLS and self.on_card is not None:
+        if event.name in _CARD_TOOLS and self.on_card is not None:
             self.on_card(event.name, event.arguments if isinstance(event.arguments, dict) else {})
         entry: dict[str, Any] = {
             "name": event.name,

@@ -43,6 +43,7 @@ def resolve_session_factory(factory: Callable[..., Any] | None) -> Callable[...,
 def build_root_tools(
     workspace: Path,
     *,
+    config_dir: Path | None = None,
     model_config_path: Path | None = None,
     interactive: bool = False,
     worktree: WorktreeContext | None = None,
@@ -56,7 +57,11 @@ def build_root_tools(
             next_steps=("Point the agent at an existing workspace directory.",),
         )
     return AgentTools(
-        root, model_config_path=model_config_path, interactive=interactive, worktree=worktree
+        root,
+        config_dir=config_dir,
+        model_config_path=model_config_path,
+        interactive=interactive,
+        worktree=worktree,
     )
 
 
@@ -337,8 +342,11 @@ def open_runtime_session(spec: RuntimeSpec) -> AssembledSession:
                 else:
                     tools = spec.tools_factory(cwd, config_path, spec.capabilities.interactive)
             else:
+                store_obj = getattr(persistence, "store", None) if persistence is not None else None
+                store_dir = getattr(store_obj, "base_dir", None) if store_obj is not None else None
                 tools = build_root_tools(
                     cwd,
+                    config_dir=store_dir if isinstance(store_dir, Path) else None,
                     model_config_path=config_path,
                     interactive=spec.capabilities.interactive,
                     worktree=active_worktree,

@@ -46,6 +46,15 @@ def model_label(entry: Any, thinking: Any) -> str:
     return f"{name}{SEPARATOR}{intensity}" if intensity else name
 
 
+def worktree_branch_label(branch: str, worktree: Any) -> str:
+    """Combine a managed worktree marker with the active branch for the banner."""
+    if worktree is not None and getattr(worktree, "managed", False):
+        effective = branch or str(getattr(worktree, "branch", "") or "")
+        tag = f"wt:{worktree.name}"
+        return f"{tag}{SEPARATOR}{effective}" if effective else tag
+    return branch
+
+
 def detail_rows(
     items: Iterable[tuple[str, str | Text]], *, key_style: str = SNOW_COLORS["note"]
 ) -> list[Text]:
