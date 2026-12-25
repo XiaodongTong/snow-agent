@@ -7,12 +7,14 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from ...agent_buddies import BuddyConfig, buddy_thinking
 from ...agent_buddy_context import BUDDY_PRIMER, BuddyHistoryView
 from ...agent_capability_tools import AgentTools
 from ...agent_evidence import EvidencePolicy
 from ...agent_models import ModelEntry, ThinkingChoice, default_thinking, read_api_key
 from ...agent_plan import READ_ONLY_TOOLS
 from ...agent_prompt import DEFAULT_SYSTEM_PROMPT
+from ...errors import SnowError
 from ...model_messages import NeutralMessage
 from ..context import SessionBinding
 from ..state import ONESHOT_CAPABILITIES, RuntimeSpec
@@ -49,19 +51,19 @@ def main_reference(binding: SessionBinding, config_path: Path | None, streaming:
     return "\n\nMain chat excerpts (reference only):\n" + "\n".join(reversed(excerpts))
 
 
-def side_thinking(
-    binding: SessionBinding, model: ModelEntry | None, thinking: ThinkingChoice | None,
-) -> ThinkingChoice | None:
-    """The intensity a side session runs on.
-
-    A configured level wins. A session on the chat's own model (or following
-    it) shares the chat's intensity; any other model starts on its default.
-    """
-    if thinking is not None:
-        return thinking
-    if model is None or model == binding.entry:
-        return binding.thinking
-    return default_thinking(model)
+def buddy_model(
+    buddy: BuddyConfig, main: ModelEntry, entries: tuple[ModelEntry, ...],
+    main_thinking: ThinkingChoice | None,
+) -> tuple[ModelEntry, ThinkingChoice | None]:
+    """Resolve the same model and intensity for admission and replies."""
+    if not buddy.model:
+        return main, main_thinking
+    if buddy.model == main.id:
+        return main, buddy_thinking(main, buddy.thinking) or main_thinking
+    model = next((item for item in entries if item.id == buddy.model), None)
+    if model is None:
+        raise SnowError("model_not_found", f"Buddy model {buddy.model!r} is unavailable.")
+    return model, buddy_thinking(model, buddy.thinking) or default_thinking(model)
 
 
 def side_spec(
@@ -111,7 +113,7 @@ def side_spec(
     return RuntimeSpec(
         capabilities=replace(ONESHOT_CAPABILITIES, chat_rules=True),
         entry=model or binding.entry,
-        thinking=side_thinking(binding, model, thinking),
+        thinking=binding.thinking if model is None else thinking,
         cwd=binding.cwd,
         config_path=config_path,
         tools_factory=tools_for_question,

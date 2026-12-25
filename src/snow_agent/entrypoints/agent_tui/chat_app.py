@@ -942,11 +942,12 @@ class AgentTuiApp(App[None]):
                 try:
                     decision = load_decision_model()
                 except SnowError:
-                    decision = None
-                follow = (
-                    f" · auto via {decision.id}" if decision
-                    else " · /ask only until you configure the /decision-model"
-                )
+                    follow = " · /ask only · check /decision-model settings"
+                else:
+                    follow = (
+                        f" · auto via {decision.id} (Buddy model on quota limits)"
+                        if decision else " · auto via Buddy model"
+                    )
             scope = "read-only"
             if {"Bash", "Write", "Edit"}.intersection(buddy.tools):
                 scope = "write access"

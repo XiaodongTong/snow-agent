@@ -1,6 +1,7 @@
 """Read-only Buddy previews and confirmed forks in the in-terminal session picker."""
 
 import asyncio
+import json
 import os
 from dataclasses import replace
 
@@ -120,7 +121,11 @@ def test_resume_replays_buddy_replies_with_saved_main_transcripts(
     tmp_path, monkeypatch, snow_config,
 ):
     """Real chat turns save transcripts; resuming main still interleaves Buddy replies."""
+    from snow_agent.core.agent_runtime import buddy_gate
+
     config, _ = _write_models_yaml(tmp_path)
+    admission = _ScriptedAdapter([_reply("0.12345678"), _reply("0.23456789")])
+    monkeypatch.setattr(buddy_gate, "build_adapter", lambda *_: admission)
     fake = _ScriptedAdapter([
         _reply("main-turn-1"),
         _reply("mentor-after-1"),
@@ -138,16 +143,37 @@ def test_resume_replays_buddy_replies_with_saved_main_transcripts(
             app._input.set_draft("first main prompt")
             await pilot.press("enter")
             await wait_until(lambda: "main-turn-1" in transcript(app), pilot)
+            await wait_until(lambda: len(admission.requests) == 1, pilot)
+            assert not rt.list_buddy_sessions()
             app._input.set_draft("/ask explain first")
             await pilot.press("enter")
             await wait_until(lambda: "mentor-after-1" in transcript(app), pilot)
             app._input.set_draft("second main prompt")
             await pilot.press("enter")
             await wait_until(lambda: "main-turn-2" in transcript(app), pilot)
+            await wait_until(lambda: len(admission.requests) == 2, pilot)
+            system, user = admission.requests[1]["history"]
+            assert system == admission.requests[0]["history"][0]
+            assert system.role == "system"
+            assert default_buddy().activation_prompt in system.display_text()
+            assert user.role == "user" and json.loads(user.display_text()) == {
+                "user": "second main prompt", "assistant": "main-turn-2",
+            }
             app._input.set_draft("/ask explain second")
             await pilot.press("enter")
             await wait_until(lambda: "mentor-after-2" in transcript(app), pilot)
             parent = rt.session_id
+            thread, = rt.list_buddy_sessions()
+            assert thread["turn_count"] == 2
+
+        store = SessionStore()
+        assert len(store.list_sessions()["sessions"]) == 1
+        assert store.get_session_meta(parent).turn_count == 2
+        paths = list((snow_config / "sessions").glob("*.jsonl"))
+        assert {path.stem for path in paths} == {parent, thread["session_id"]}
+        history = str(fake.requests) + "".join(path.read_text() for path in paths)
+        for text in ("0.12345678", "0.23456789", default_buddy().activation_prompt):
+            assert text not in history
 
         # Reopen the saved main session: Buddy Q&A must replay in exact order.
         reopened = AgentRuntime.open(replace(spec, session_id=parent))

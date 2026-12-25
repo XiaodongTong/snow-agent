@@ -12,8 +12,22 @@ import json
 import logging
 import os
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 _LOGGER_NAME = "snow_agent"
+_SUPPRESS_EVENTS = ContextVar("snow_suppress_events", default=False)
+
+
+@contextmanager
+def suppress_event_logging() -> Iterator[None]:
+    """Silence Snow events in this task without affecting concurrent work."""
+    token = _SUPPRESS_EVENTS.set(True)
+    try:
+        yield
+    finally:
+        _SUPPRESS_EVENTS.reset(token)
 
 
 class _LiveStderrHandler(logging.StreamHandler):
@@ -45,5 +59,7 @@ def get_logger() -> logging.Logger:
 
 def log_event(event: str, **fields: object) -> None:
     """Log one structured diagnostic event at INFO level."""
+    if _SUPPRESS_EVENTS.get():
+        return
     payload = {key: value for key, value in fields.items() if value is not None}
     get_logger().info("%s %s", event, json.dumps(payload, default=str))

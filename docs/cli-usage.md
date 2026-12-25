@@ -489,7 +489,7 @@ default_thinking:               # 可选；/model 切换时与 default_model 一
 - 供应商条目的模型选择 id 统一为 `<provider id>/<model id>` 命名空间，与扁平条目在同一全局唯一性约束下。
 - `api_key`（内联，随 models.yaml 以 0600 权限保存）或 `api_key_file`（单行明文，按请求即时读取）必须恰好其一；密钥不进环境变量、日志或 shell，缺失/空白/含换行返回 `model_api_key_invalid`。
 - `thinking_params`（可选，可用于 `providers[*]`、`providers[*].models[*]` 或 `models[*]`）：覆盖思考强度的参数名或翻译模式（如 `thinking_type`、`thinking_adaptive`、`enable_thinking`、`effort_only`、`passthrough`，或按 `effort`/`toggle`/`budget` 指定字段路径与取值映射）；模型级覆盖叠加在供应商级之上。
-- `headers`（可选，可用于 `providers[*]`、`providers[*].models[*]` 或 `models[*]`）：按端点附加或覆盖 HTTP 请求头（例如只认旧版 `x-api-key: "{api_key}"` 或 `anthropic-version: "2023-06-01"` 的第三方 Anthropic 兼容端点）。base URL 指向 OpenCode 网关（`opencode.ai/inference/...` 或 `opencode.ai/zen/...`）时，请求自动携带每个会话稳定的 `x-opencode-session`（同一会话跨轮次与 `--continue` / `--session` 恢复保持不变，子 Agent 与 Reviewer 等独立会话各有自己的值）；`headers` 里显式配置的 `x-opencode-session` 优先。
+- `headers`（可选，可用于 `providers[*]`、`providers[*].models[*]` 或 `models[*]`）：按端点附加或覆盖 HTTP 请求头（例如只认旧版 `x-api-key: "{api_key}"` 或 `anthropic-version: "2023-06-01"` 的第三方 Anthropic 兼容端点）。base URL 指向 OpenCode 网关（`opencode.ai/inference/...` 或 `opencode.ai/zen/...`）时，请求自动携带每个会话稳定的 `x-opencode-session`（同一会话跨轮次与 `--continue` / `--session` 恢复保持不变，子 Agent 与 Reviewer 等独立会话各有自己的值）；`headers` 里显式配置的 `x-opencode-session` 优先。Buddy 入场判断始终使用一次性标识。
 - 模型选择优先级：`--model ID` > `default_model` > 第一个条目；id 区分大小写，未匹配返回 `model_not_found`。新建会话（未指定 `--model`，也不是 `--continue` / `--session`）落到 `default_model` 时，若 `default_thinking` 仍是该模型提供的档位则沿用，否则用该模型的起始档位。指定了另一个 `--model` 时不继承这份思考档位。
 - 配置缺失返回 `model_config_missing`；YAML 或字段不合法返回 `model_config_invalid`；两段均为空返回 `model_config_empty`。
 
@@ -561,7 +561,7 @@ snow agent rules remove ID
 
 用 `/model-buddy [NAME]` 设置角色回答时使用的默认模型。只有一个角色时直接打开模型列表，多个角色时先选名称（已启用的角色预选，`/model-buddy NAME` 可跳过）。模型列表与 `/model` 相同（常用与供应商选项卡、搜索、钉住），首行多出「Follow current chat model」：这是未配置时的状态，带 `Current` 标记，选中即回到跟随当前聊天模型。选定模型后同样经过思考强度页，停在该角色已保存的档位（模型提供时），否则停在该模型的起始档位。确认后写入 `buddies.yaml` 的 `model` 与 `thinking`，从该角色的下一次回答生效，正在进行的回答不受影响；聊天模型与 `default_model` 保持原样。轮次运行或停止中时提示先结束当前轮并保留草稿。
 
-配置[决策模型](#选择决策模型)后，内置导师按用户能否一遍读懂主回复的结论、原因和下一步来判断是否入场。关键概念或因果关系没说清、结果容易被误解时，导师会补充解释。即使回答完整准确，关系复杂到需要反复阅读，或最终答复太长、细节淹没重点时，导师也会提炼要点。已有摘要或图示让人能快速抓住重点时，导师保持安静。
+开启后，内置导师按用户能否一遍读懂主回复的结论、原因和下一步来判断是否入场。关键概念或因果关系没说清、结果容易被误解时，导师会补充解释。即使回答完整准确，关系复杂到需要反复阅读，或最终答复太长、细节淹没重点时，导师也会提炼要点。已有摘要或图示让人能快速抓住重点时，导师保持安静。
 
 Buddy 默认收到主会话中用户的原始问题、后续纠偏和主助手的最终答复正文。它们按原消息顺序与该角色自己的自动讲解和 `/ask` 问答交错排列。默认传入的文本会遮盖可识别的凭据，图片用标记表示。即使某轮没有触发讲解，后续提问也能引用那轮问答。主线还在运行时，`/ask` 可以参考主助手正在处理的问题。每个角色独立保存问答，切换角色模型或思考档位后仍能续问。主模型不会收到这些问答。
 
@@ -587,11 +587,17 @@ Buddy 运行期间只显示一行进度，持续刷新已用耗时并标明当�
 
 供应商来自两处。**OpenCode Go** 与 **OpenCode** 随包内置，模型取自各自的鉴权目录（见 [OpenCode 模型列表 API](https://opencode.ai/docs/console/api/models)）：Go 使用 `/inference/go/v1/models`，OpenCode 使用 `/inference/v1/models`，只保留 `type: decision`、支持 System One 且未公布下线日期的条目，各可用版本都列出；没有可选项时检查工作区的模型授权和密钥的模型读取权限。其余供应商来自 [models.dev](https://models.dev) 的决策模型目录（`type=decision`；v1 目录不含标记 `v2_only` 的记录，所以用 v2 文档），首次联网后缓存 7 天，过期按 ETag 条件刷新，`SNOW_AGENT_DECISION_CATALOG_URL` 可指向镜像。选项卡打开时先列出内置供应商，目录从缓存或网络到达后补齐；目录不可达时只有内置供应商，`Current` 行会说明。目录只收录 Snow 能调用的两种协议：System One（TypeSafe）与 OpenAI Decisions API（如 Vercel AI Gateway）；其他协议的模型、已弃用的模型和地址含账户变量占位的端点不列出。
 
-这些供应商自己的模型列表不暴露决策模型，所以输入密钥后 Snow 依次向目录中该供应商的模型发送一次最小判断请求（最多 5 个）：凭据被拒、限流或不可达立即提示，全部不回答则提示此密钥没有可用模型。保存前对所选模型再确认一次（OpenCode 的模型取自它自己的列表，只在保存时确认；目录供应商在列表阶段已回答过的模型不重复请求），不回答则留在列表并提示换一个。
+这些供应商自己的模型列表不暴露决策模型，所以输入密钥后 Snow 依次向目录中该供应商的模型发送一次最小判断请求（最多 5 个）：凭据被拒、额度耗尽、限流或不可达时立即提示，全部不回答则提示此密钥没有可用模型。保存前对所选模型再确认一次（OpenCode 的模型取自它自己的列表，只在保存时确认；目录供应商在列表阶段已回答过的模型不重复请求），不回答则留在列表并提示换一个。
 
 供应商、模型、调用端点（协议与 `base_url`，主机使用自定义路径时另有 `path`）和凭据保存在 Snow 配置目录的 `decision_model.yaml`（权限 `0600`）。复用聊天凭据时只记录来源模型 ID，调用时从当前聊天配置解析，来源缺失或端点变化时需重新配置；目录供应商按 ID 解析复用的凭据时读取本机的目录缓存。旧版本保存的文件没有端点字段，仍按 OpenCode Go / OpenCode 的内置端点调用。
 
-每个自动跟随的 Buddy 独立发起一次判断：`state` 只包含本轮脱敏的用户问题和主回复片段，`enter` 问题按角色的 `activation_prompt` 询问是否需要补充。System One 端点发送 `noul` 问题并读取 `answers.enter.noul`（见 [System One](https://opencode.ai/docs/console/models/#jev)），Decisions 端点发送 `predicate` 问题并读取同名答案的 `probability`。只有概率达到 0.6 才启动该角色回答。未配置决策模型、模型不可用、响应异常或 35 秒内没有完成时跳过自动跟随。`/ask` 直接向已启用的角色提问，无需决策模型。新的主回复会替代尚未完成的判断，手动提问会取消该角色待定的判断。
+每个自动跟随的 Buddy 按自己的 `activation_prompt` 判断是否需要补充。每次判断都从空上下文开始，只发送入场规则和本轮脱敏后的用户问题与主回复片段。不加载主会话、Buddy 或此前判断的历史，不提供工具。判断请求和结果不写入 Snow 会话库、转录或诊断日志。Buddy 入场后的正式回答照常使用和保存角色历史。
+
+Snow 优先调用已配置的决策模型。未配置决策模型、额度耗尽或请求被限流时，Snow 自动用该 Buddy 的回答模型和思考档位判断一次。角色没有单独选模型时跟随当前聊天。降级判断会消耗对应大模型的用量。下次判断仍优先使用已配置的决策模型。
+
+决策模型的 `enter` 问题通过两种协议发送。System One 端点发送 `noul` 问题并读取 `answers.enter.noul`（见 [System One](https://opencode.ai/docs/console/models/#jev)），Decisions 端点发送 `predicate` 问题并读取同名答案的 `probability`。
+
+两种判断方式都要求概率达到 0.6 才启动该角色回答。低于阈值时直接跳过，不再让其他模型复判。配置损坏、其他请求错误、判断结果无效或整个判断过程超过 35 秒时跳过本次自动跟随。`/ask` 直接向已启用的角色提问，无需决策模型。新的主回复会替代尚未完成的判断，手动提问会取消该角色待定的判断。
 
 #### 设置角色和准入条件
 

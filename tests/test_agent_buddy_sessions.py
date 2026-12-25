@@ -6,6 +6,7 @@ from dataclasses import replace
 from snow_agent.core import agent_loop
 from snow_agent.core.agent_buddies import default_buddy
 from snow_agent.core.agent_runtime import INTERACTIVE_CAPABILITIES, AgentRuntime, RuntimeSpec
+from snow_agent.core.agent_session_schema import SESSION_SCHEMA_VERSION
 from snow_agent.core.agent_session_store import SessionStore
 from test_agent_runtime import _reply, _ScriptedAdapter, _tool_call, _write_models_yaml
 
@@ -557,7 +558,7 @@ def test_v5_buddy_payload_migration_rolls_back_and_retries(tmp_path, monkeypatch
             assert buddy_path.is_file()
             with sqlite3.connect(store.db_path) as db:
                 ver = db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-                assert ver == ("6",)
+                assert ver == (str(SESSION_SCHEMA_VERSION),)
                 assert not db.execute(
                     "SELECT name FROM sqlite_master WHERE name='legacy_buddy_turns'"
                 ).fetchall()
@@ -570,7 +571,7 @@ def test_v5_buddy_payload_migration_rolls_back_and_retries(tmp_path, monkeypatch
                 ).fetchone() == (4,)
 
             # Continuing the migrated Buddy retains both main context and migrated Buddy turns.
-            await _ask(rt, default_buddy(), "follow-up after v6")
+            await _ask(rt, default_buddy(), "follow-up after migration")
             history = _history(fake)
             assert "main-1" in history
             assert "旧问题 · Unicode" in history and "旧答复 · 完整结论" in history
