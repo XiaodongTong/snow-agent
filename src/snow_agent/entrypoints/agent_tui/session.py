@@ -48,8 +48,10 @@ from ...core.agent_runtime import (
     TurnEventObserved,
     TurnPersistenceFailed,
     TurnStarted,
+    WorktreeChanged,
 )
 from ...core.agent_usage import ContextUsageSnapshot
+from ...core.agent_worktree import EnsuredWorktree, WorktreeContext
 from ...core.errors import SnowError
 
 if TYPE_CHECKING:
@@ -91,6 +93,7 @@ class ChatSession:
         total_turns: int = 0,
         startup_notes: tuple[str, ...] = (),
         on_interaction: Callable[[InteractionRequest], None] | None = None,
+        on_worktree_changed: Callable[[WorktreeChanged], None] | None = None,
     ) -> None:
         if runtime is None:
             assert entry is not None
@@ -119,6 +122,7 @@ class ChatSession:
         self._changed = changed
         self._exit_chat = exit_chat
         self.on_interaction = on_interaction
+        self.on_worktree_changed = on_worktree_changed
         self._exit_pending = False
         self._turn_started_at: float | None = None
         self._announce_runs: set[int] = set()
@@ -169,6 +173,10 @@ class ChatSession:
     @property
     def workspace(self) -> Path:
         return self.runtime.cwd
+
+    @property
+    def worktree(self) -> WorktreeContext | None:
+        return self.runtime.worktree
 
     @property
     def mode(self) -> str:
@@ -452,6 +460,14 @@ class ChatSession:
             target_session_id, config=config, on_done=on_done
         )
 
+    def enter_worktree(
+        self, name: str | None = None, *, base_ref: str | None = None
+    ) -> EnsuredWorktree:
+        return self.runtime.enter_worktree(name, base_ref=base_ref)
+
+    def exit_worktree(self, *, remove: bool = False) -> dict[str, Any]:
+        return self.runtime.exit_worktree(remove=remove)
+
     def request_stop(self) -> None:
         self.runtime.stop()
 
@@ -512,6 +528,10 @@ class ChatSession:
         elif isinstance(event, InteractionRequested):
             if self.on_interaction is not None:
                 self.on_interaction(event.request)
+        elif isinstance(event, WorktreeChanged):
+            if self.on_worktree_changed is not None:
+                self.on_worktree_changed(event)
+            self._changed()
         elif isinstance(event, RuntimeNote):
             if event.level == "error":
                 self._post_error_line(event.message, event.error)

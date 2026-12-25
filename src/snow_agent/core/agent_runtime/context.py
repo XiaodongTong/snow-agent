@@ -43,6 +43,7 @@ class SessionBinding:
     bg_unsubscribe: Callable[[], None] | None = None
     interaction_channel: InteractionChannel | None = None
     interaction_notify: Callable[[InteractionRequest], None] | None = None
+    worktree_blocker: Callable[[], str | None] | None = None
 
     @property
     def session_id(self) -> str | None:
@@ -86,6 +87,12 @@ class SessionBinding:
         mgr = self.background_manager()
         return mgr is not None and bool(mgr.has_pending_deliveries)
 
+    def bind_worktree_blocker(self, blocker: Callable[[], str | None] | None) -> None:
+        self.worktree_blocker = blocker
+        setter = getattr(self.tools, "set_worktree_switch_blocker", None)
+        if callable(setter):
+            setter(blocker)
+
     def adopt(
         self,
         session: Any,
@@ -99,6 +106,8 @@ class SessionBinding:
         self.session = session
         if tools is not None:
             self.tools = tools
+            if self.worktree_blocker is not None:
+                self.bind_worktree_blocker(self.worktree_blocker)
         if owns_tools is not None:
             self.owns_tools = owns_tools
         if entry is not None:

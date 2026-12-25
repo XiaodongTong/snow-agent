@@ -26,8 +26,10 @@ from ...core.agent_plan import (
     QUESTION_TOOL,
     InteractionRequest,
 )
+from ...core.agent_worktree import ENTER_WORKTREE_TOOL
 from ...core.errors import SnowError
 from .inline_card import InlineCardScreen, PickerList, PickerOption
+from .worktree_commands import WorktreeConfirmScreen, worktree_decision_summary
 
 #: Rows of a question that are not one of the model's options.
 OTHER = "other"
@@ -359,7 +361,7 @@ class PlanModeHost:
 
     def __init__(self, app: Any) -> None:
         self._app = app
-        self._card: _ChoiceCard | None = None
+        self._card: InlineCardScreen | None = None
         self._request: InteractionRequest | None = None
 
     def toggle(self) -> None:
@@ -403,7 +405,9 @@ class PlanModeHost:
         self._request = request
         cancel = self._app.cancel_exit_window
         if request.tool == QUESTION_TOOL:
-            card: _ChoiceCard = QuestionScreen(request.questions, cancel)
+            card: InlineCardScreen = QuestionScreen(request.questions, cancel)
+        elif request.tool == ENTER_WORKTREE_TOOL:
+            card = WorktreeConfirmScreen(getattr(request, "worktree", None) or {}, cancel)
         else:
             card = PlanScreen(request.suggested_path, cancel)
         self._card = card
@@ -415,7 +419,10 @@ class PlanModeHost:
         request, self._request = self._request, None
         if request is None:
             return
-        payload = result or {}
+        if request.tool == ENTER_WORKTREE_TOOL and result is None:
+            payload: dict[str, Any] = {"approved": False, "status": "cancelled"}
+        else:
+            payload = result or {}
         if self._app._chat.respond_interaction(request.id, payload):
             rows = self._summary_rows(request, payload)
             self._app._writer.post_exchange(rows)
@@ -434,6 +441,10 @@ class PlanModeHost:
                 rows.append((f"{item['header']}: {item['question']}", "note"))
                 rows.append((f"→ {answer}", "user"))
             return rows
+        if request.tool == ENTER_WORKTREE_TOOL:
+            return worktree_decision_summary(
+                request, result, active_worktree=self._app._chat.worktree
+            )
         decision = result.get("decision", "revise")
         if decision == "execute":
             return [("plan approved · implementing in Auto mode", "user")]

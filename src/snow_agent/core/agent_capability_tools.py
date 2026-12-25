@@ -27,7 +27,7 @@ missing from :meth:`AgentTools.schemas` and refused by
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any
 
@@ -62,9 +62,14 @@ from .agent_tool_schemas import HISTORY_SCHEMAS
 from .agent_tools import FileChange, HistoryLines, WorkspaceTools
 from .agent_web_tools import WebTools
 from .agent_worktree import (
+    ENTER_WORKTREE_SCHEMA,
+    ENTER_WORKTREE_TOOL,
     WorktreeContext,
     check_worktree_write_boundary,
+    enter_worktree_result,
     format_worktree_primer,
+    parse_enter_worktree,
+    preview_enter_worktree,
     worktree_unset_env,
 )
 from .config import resolve_config_dir
@@ -127,6 +132,7 @@ class AgentTools:
         self._history_lines = history_lines
         self._turn_token: object | None = None
         self._worktree: WorktreeContext | None = worktree
+        self._worktree_switch_blocker: Callable[[], str | None] | None = None
         self._workspace = WorkspaceTools(
             root, read_guard=self._check_read_allowed, history_lines=history_lines,
         )
@@ -134,6 +140,10 @@ class AgentTools:
         self._workspace.set_instruction_hooks(self._authorize_write, self.project.scope_note)
         self._apply_worktree_env()
         self._web = WebTools(self._config_dir)
+
+    def set_worktree_switch_blocker(self, blocker: Callable[[], str | None] | None) -> None:
+        """Register a read-only runtime guard checked before parking ``EnterWorktree``."""
+        self._worktree_switch_blocker = blocker
 
     def _authorize_write(self, target: Path) -> tuple[str, str] | None:
         blocked = check_worktree_write_boundary(target, self._worktree)
@@ -215,6 +225,8 @@ class AgentTools:
         The allow-list is the caller's; the mode then decides: Plan keeps the
         read-only tools and ``Subagent``, and is the only mode that includes
         the two interactive tools, which additionally need an attached host.
+        ``EnterWorktree`` is exposed only in interactive Auto mode outside a
+        managed worktree.
         """
         if self._allowed is not None and name not in self._allowed:
             return False
@@ -222,12 +234,25 @@ class AgentTools:
             return True
         if name in INTERACTIVE_SCHEMAS:
             return self._interactive()
+        if name == ENTER_WORKTREE_TOOL:
+            return self._can_enter_worktree()
         return self._mode != PLAN or name in PLAN_TOOL_NAMES
 
     def _interactive(self) -> bool:
         """Whether the Plan-only tools are on: Plan mode with a host that can answer."""
         channel = self.interaction
         return self._mode == PLAN and channel is not None and channel.attached
+
+    def _can_enter_worktree(self) -> bool:
+        """Whether ``EnterWorktree`` is offered: interactive Auto mode, not in a worktree."""
+        channel = self.interaction
+        return (
+            self._mode == AUTO
+            and channel is not None
+            and channel.attached
+            and self._worktree is None
+            and (self._allowed is None or ENTER_WORKTREE_TOOL in self._allowed)
+        )
 
     def schemas(self, *, history: bool = False) -> list[dict]:
         """Schemas of the synchronous tools allowed in this session."""
@@ -236,6 +261,8 @@ class AgentTools:
             schemas.extend(schema for name, schema in HISTORY_SCHEMAS.items() if self.allows(name))
         if self._interactive():
             schemas.extend(INTERACTIVE_SCHEMAS[name] for name in (QUESTION_TOOL, PLAN_TOOL))
+        if self._can_enter_worktree():
+            schemas.append(ENTER_WORKTREE_SCHEMA)
         return schemas
 
     def _worker_tool_names(self) -> frozenset[str]:
@@ -289,6 +316,9 @@ class AgentTools:
         if isinstance(name, str) and name in INTERACTIVE_SCHEMAS:
             self._workspace._set_last_display(None)
             return self._execute_interaction(name, params)
+        if isinstance(name, str) and name == ENTER_WORKTREE_TOOL:
+            self._workspace._set_last_display(None)
+            return self._execute_enter_worktree(params)
         if isinstance(name, str) and not self.allows(name):
             self._workspace._set_last_display(None)
             if self._mode == PLAN and name not in PLAN_TOOL_NAMES:
@@ -306,6 +336,59 @@ class AgentTools:
             self._workspace._set_last_display(None)
             return self._web.execute(name, params)
         return self._workspace.execute(name, params)
+
+    def _execute_enter_worktree(self, params: dict) -> dict[str, Any]:
+        """Run read-only pre-checks for ``EnterWorktree``, then park for user approval."""
+        if self._mode == PLAN:
+            return _error(
+                "tool_not_allowed",
+                f"Tool {ENTER_WORKTREE_TOOL!r} cannot change the workspace or enter a worktree"
+                " in Plan mode; only the user can switch to Auto mode.",
+            )
+        channel = self.interaction
+        if (
+            channel is None
+            or not channel.attached
+            or (self._allowed is not None and ENTER_WORKTREE_TOOL not in self._allowed)
+        ):
+            return _error("unknown_tool", f"Unknown tool {ENTER_WORKTREE_TOOL!r}.")
+        if self._worktree is not None:
+            return _error(
+                "worktree_already_active",
+                f"This session is already isolated in worktree {self._worktree.name!r}"
+                f" ({self._worktree.worktree_path}).",
+            )
+        try:
+            args = parse_enter_worktree(params)
+        except InvalidParams as err:
+            return _error("invalid_params", str(err))
+        if self.background.has_running or self.background.has_pending_deliveries:
+            return _error(
+                "worktree_switch_blocked",
+                "Cannot enter worktree while background commands or subagents are running"
+                " or pending delivery.",
+            )
+        if self._worktree_switch_blocker is not None:
+            blocked_msg = self._worktree_switch_blocker()
+            if blocked_msg:
+                return _error("worktree_switch_blocked", blocked_msg)
+        try:
+            preview = preview_enter_worktree(
+                self.root,
+                name=args.name,
+                base_ref=args.base_ref,
+                config_dir=self._config_dir,
+            )
+        except SnowError as err:
+            return _error(err.code, err.message)
+        preview["short_commit"] = preview["base_short"]
+        preview["exists"] = preview["attaching"]
+        preview["reason"] = args.reason
+        try:
+            answer = channel.wait(ENTER_WORKTREE_TOOL, worktree=preview)
+        except InteractionUnavailable as err:
+            return _error("interaction_unavailable", str(err))
+        return enter_worktree_result(answer)
 
     def _execute_interaction(self, name: str, params: dict) -> dict[str, Any]:
         """Run AskUserQuestion or SubmitPlan: park until the host answers.

@@ -35,7 +35,7 @@ from ...core.agent_decisions import load_decision_model
 from ...core.agent_images import images_of, prompt_tail
 from ...core.agent_input_history import append_input_history, load_input_history
 from ...core.agent_plan import PLAN
-from ...core.agent_runtime import SessionSwitched, TurnCommitted
+from ...core.agent_runtime import SessionSwitched, TurnCommitted, WorktreeChanged
 from ...core.agent_usage import resolve_context_window
 from ...core.errors import SnowError
 from ...core.model_transport import prepare_model_sdk
@@ -60,7 +60,13 @@ from .pickers import (
 )
 from .plan_mode import PlanModeHost
 from .decision_setup import _default_decision_catalog_loader
-from .presentation import intensity_label, model_label, model_name, muted
+from .presentation import (
+    intensity_label,
+    model_label,
+    model_name,
+    muted,
+    worktree_branch_label,
+)
 from .project_picker import ProjectCommand
 from .provider_setup import (
     _default_catalog_loader,
@@ -94,6 +100,7 @@ from .terminal import EofAwareLinuxInlineDriver
 from .tool_detail import clip_cells
 from .transcript import TranscriptWriter
 from .turn_tail import TurnTail
+from .worktree_commands import format_exit_worktree_note, handle_worktree_command
 
 
 def _default_models_path() -> Path:
@@ -358,9 +365,11 @@ class AgentTuiApp(App[None]):
         self._restore_buddies()
         self._plan = PlanModeHost(self)
         self._chat.on_interaction = self._plan.open_request
+        self._chat.on_worktree_changed = self._on_worktree_changed
         self._buddy_event_unsubscribe = self._chat.runtime.subscribe(self._on_buddy_runtime_event)
         self._writer.on_card = self._plan.before_card
         self._exit_window_open = False
+        self._exit_worktree_noted = False
         self._exit_prompt_text = _EXIT_CONFIRM_TEXT
         self._exit_timer: Any = None
         self._screen_reset = ScreenReset(self)
@@ -444,6 +453,9 @@ class AgentTuiApp(App[None]):
             ("Protocol", entry.protocol),
             ("Workspace", str(self._workspace)),
         ]
+        wt = self._chat.worktree
+        if wt is not None and wt.managed:
+            info.append(("Worktree", f"{wt.name} ({wt.branch})"))
         if self.current_thinking is not None:
             info.append(("Thinking", self.current_thinking.label.removeprefix("thinking: ")))
         info.append(("Mode", self._chat.mode.title()))
@@ -518,7 +530,7 @@ class AgentTuiApp(App[None]):
             f"snow-agent {__version__}",
             self.header_text(),
             workspace=self._workspace_path_label,
-            branch=self._branch,
+            branch=worktree_branch_label(self._branch, self._chat.worktree),
         )
         for note in notes:
             self._writer.post_line(note, "note")
@@ -530,7 +542,7 @@ class AgentTuiApp(App[None]):
             f"snow-agent {__version__}",
             self.header_text(),
             workspace=self._workspace_path_label,
-            branch=self._branch,
+            branch=worktree_branch_label(self._branch, self._chat.worktree),
         )
         previous = self._turn_tail.update_banner(chunk)
         if self.is_headless and previous:
@@ -546,6 +558,8 @@ class AgentTuiApp(App[None]):
             self._activity_timer.stop()
         self._screen_reset.stop()
         self._resize_coordinator.stop()
+        if self._post_exit_worktree_note():
+            self._turn_tail.flush()
         await self._chat.shutdown()
 
     def _begin_terminal_resize(self) -> None:
@@ -719,6 +733,7 @@ class AgentTuiApp(App[None]):
             views.append("✦ " + " · ✦ ".join(active_buddies))
         thinking = self.current_thinking
         columns = self.size.width if width is None else width
+        wt = self._chat.worktree
         workspace, model = status_metadata(
             max(0, columns - 2),
             path=self._workspace_path_label,
@@ -728,9 +743,31 @@ class AgentTuiApp(App[None]):
             views=tuple(views),
             usage=self._chat.usage_snapshot,
             mode=self._chat.mode,
+            worktree=wt.name if wt is not None and wt.managed else "",
         )
         self._workspace_widget.update(workspace)
         self._status_model_widget.update(model)
+
+    def _on_worktree_changed(self, event: WorktreeChanged) -> None:
+        self._workspace = event.cwd
+        self._workspace_path_label = workspace_path_label(event.cwd)
+        self._branch = (
+            event.worktree.branch
+            if event.worktree is not None and event.worktree.branch
+            else fast_branch(event.cwd)
+        )
+        self._check_branch()
+        if self._running and self._workspace_widget.is_mounted:
+            self._refresh_banner()
+            self._update_status_model()
+
+    def _post_exit_worktree_note(self) -> bool:
+        wt = self._chat.worktree
+        if self._exit_worktree_noted or wt is None or not wt.managed:
+            return False
+        self._exit_worktree_noted = True
+        self._writer.post_line(format_exit_worktree_note(wt), "note")
+        return True
 
     def _session_changed(self) -> None:
         if not self._running or not self._workspace_widget.is_mounted:
@@ -824,6 +861,7 @@ class AgentTuiApp(App[None]):
             self._buddy_event_unsubscribe = None
         self.cancel_exit_window()
         self._screen_reset.stop()
+        self._post_exit_worktree_note()
         self._turn_tail.flush()
         self._chat.request_exit(immediate=immediate)
 
@@ -948,6 +986,8 @@ class AgentTuiApp(App[None]):
             if workspace != self._workspace.expanduser().resolve():
                 # another workspace has its own input history
                 self._input.load_history(load_input_history(workspace))
+                self._workspace_path_label = workspace_path_label(workspace)
+                self._branch = fast_branch(workspace)
             self._workspace = workspace
             self._restore_buddies()
             self._session_changed()
@@ -1000,6 +1040,9 @@ class AgentTuiApp(App[None]):
 
     def _command_project(self, argument: str) -> None:
         self._project_command.run(argument)
+
+    def _command_worktree(self, argument: str) -> None:
+        handle_worktree_command(self, argument)
 
     def _command_sessions(self, argument: str) -> None:
         self._session_commands.list_saved(argument)
