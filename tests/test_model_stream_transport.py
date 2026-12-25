@@ -16,12 +16,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import anthropic
 import httpx2
 import pytest
 from openai import APIConnectionError, AsyncOpenAI
 
+from _tls_harness import Chain, make_chain, remove_system_store, speak_tls
 from snow_agent.cli.app import run_cli
-from snow_agent.core import model_openai, model_openai_responses
+from snow_agent.core import (
+    model_anthropic,
+    model_openai,
+    model_openai_responses,
+    tls_trust,
+)
 from snow_agent.core.agent_background import BackgroundNotification, format_background_notification
 from snow_agent.core.agent_events import (
     BackgroundNotificationDelivered,
@@ -81,14 +88,18 @@ class _QuietHandler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def _loopback(handler):
+def _loopback(handler, chain: Chain | None = None):
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        scheme = "http"
+        if chain is not None:
+            speak_tls(server, chain)
+            scheme = "https"
         thread = threading.Thread(
             target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
         )
         thread.start()
         try:
-            yield f"http://127.0.0.1:{server.server_port}"
+            yield f"{scheme}://127.0.0.1:{server.server_port}"
         finally:
             server.shutdown()
             thread.join()
@@ -103,7 +114,7 @@ def _chat_chunk(delta: dict, finish: str | None = None) -> dict:
 
 
 @contextmanager
-def _model_endpoint(*replies: str | int):
+def _model_endpoint(*replies: str | int, chain: Chain | None = None):
     requests: list[tuple[str, dict]] = []
 
     class Handler(_QuietHandler):
@@ -157,7 +168,7 @@ def _model_endpoint(*replies: str | int):
             missing = 24 if mode in ("truncated", "before_delta", "tool_then_truncated") else 0
             self.reply(200, "text/event-stream", delta, missing=missing)
 
-    with _loopback(Handler) as url:
+    with _loopback(Handler, chain) as url:
         yield f"{url}/v1", requests
 
 
@@ -236,6 +247,10 @@ def test_openai_sdk_transport_phases(
                 "remote_protocol", "read_error", "connection",
             )
             assert bool(error.value.details.get("transient")) is expect_transient
+            # A failure without an HTTP status names the exception behind it.
+            assert error.value.details.get("cause") == (
+                "RemoteProtocolError" if status is None else None
+            )
             assert not any(isinstance(event, (AssistantDone, StreamDone)) for event in events)
             assert all(
                 marker not in repr(error.value.to_dict()) for marker in (_KEY, _QUERY, _BODY)
@@ -268,6 +283,9 @@ def test_openai_sdk_transport_phases(
         }
         if status is not None:
             expected_fields["status_code"] = status
+        else:
+            # A failure without an HTTP status names the exception behind it.
+            expected_fields["cause"] = "RemoteProtocolError"
         if status == 529:
             expected_fields["trace_fingerprint"] = hashlib.sha256(_KEY.encode()).hexdigest()[:16]
         assert diagnostics == [expected_fields]
@@ -295,6 +313,159 @@ def test_direct_and_explicit_sdk_causes_use_the_same_phase_mapping(
     stderr = capsys.readouterr().err
     assert len(_model_errors(stderr)) == 2
     assert all(marker not in stderr for marker in (_KEY, _QUERY, _BODY))
+
+
+@pytest.fixture
+def empty_trust_store(monkeypatch, tmp_path):
+    """No system CA bundle and no installer bundle, as in a bare Linux container."""
+    remove_system_store(monkeypatch, tmp_path)
+
+
+async def _stream_all(adapter) -> list:
+    return [event async for event in adapter.stream([neutral_user_message(_USER)], [], _KEY)]
+
+
+def _adapter_for(wire_api: str, url: str, monkeypatch):
+    if wire_api == "responses":
+        monkeypatch.setattr(model_openai_responses, "responses_base_urls", lambda: (url,))
+    return build_adapter(_entry(url))
+
+
+_CERTIFICATE_DETAILS = {"model_id": "local-model", "provider": "loopback", "status_code": None}
+_UNVERIFIED_CERTIFICATE = "presented a TLS certificate that could not be verified"
+
+
+@pytest.mark.parametrize("wire_api", ["chat_completions", "responses"])
+def test_untrusted_certificate_is_named_by_its_cause(
+    wire_api, tmp_path, monkeypatch, capsys, info_logs
+):
+    """The endpoint's root is in no store: a certificate failure, not a connection blip."""
+    with _model_endpoint(401, chain=make_chain(tmp_path / "chain")) as (url, requests):
+        with pytest.raises(SnowError) as error:
+            asyncio.run(_stream_all(_adapter_for(wire_api, url, monkeypatch)))
+    failure = error.value
+    assert failure.code == "model_certificate_verification_failed"
+    assert failure.details.pop("cause") == "SSLCertVerificationError"
+    assert isinstance(failure.details.pop("verify_code"), int)
+    assert failure.details == _CERTIFICATE_DETAILS
+    assert _UNVERIFIED_CERTIFICATE in failure.message
+    assert any("SSL_CERT_FILE" in step and "ca-certificates" in step for step in failure.next_steps)
+    assert requests == []
+    diagnostics = _model_errors(capsys.readouterr().err)
+    assert diagnostics == [{
+        "protocol": "openai",
+        "provider": "loopback",
+        "wire_api": wire_api,
+        "phase": "create_stream",
+        "category": "certificate",
+        "code": "model_certificate_verification_failed",
+        "cause": "SSLCertVerificationError",
+    }]
+
+
+def test_an_untrusted_certificate_ends_the_turn_without_retries(tmp_path, capsys, info_logs):
+    with _model_endpoint(401, chain=make_chain(tmp_path / "chain")) as (url, requests):
+        tools = WorkspaceTools(tmp_path)
+        try:
+            session = AgentSession(_entry(url), tools)
+
+            async def run() -> list:
+                return [event async for event in session.run_turn("task", _KEY)]
+
+            events = asyncio.run(run())
+        finally:
+            tools.close()
+    failure = events[-1]
+    assert isinstance(failure, TurnFailed)
+    assert failure.code == "model_certificate_verification_failed"
+    # The same handshake fails the same way every time, so no retry is spent on it.
+    assert not any(isinstance(event, TransportRetry) for event in events)
+    details = dict(failure.details)
+    assert details.pop("cause") == "SSLCertVerificationError"
+    assert isinstance(details.pop("verify_code"), int)
+    assert details == _CERTIFICATE_DETAILS
+    assert "agent_transport_retry" not in capsys.readouterr().err
+    assert requests == []
+
+
+@pytest.mark.parametrize("wire_api", ["chat_completions", "responses"])
+def test_bundled_roots_complete_the_handshake_without_a_system_store(
+    wire_api, tmp_path, monkeypatch, empty_trust_store
+):
+    chain = make_chain(tmp_path / "chain")
+    # The private root stands in for the Mozilla roots shipped with Snow.
+    monkeypatch.setattr(tls_trust, "_bundled_roots", lambda: str(chain.root))
+    with _model_endpoint("complete", chain=chain) as (url, requests):
+        events = asyncio.run(_stream_all(_adapter_for(wire_api, url, monkeypatch)))
+    assert isinstance(events[-2], AssistantDone)
+    assert isinstance(events[-1], StreamDone)
+    assert len(requests) == 1
+
+
+def test_anthropic_client_trusts_the_bundled_roots_without_a_system_store(
+    tmp_path, monkeypatch, empty_trust_store
+):
+    chain = make_chain(tmp_path / "chain")
+    monkeypatch.setattr(tls_trust, "_bundled_roots", lambda: str(chain.root))
+    with _model_endpoint(401, chain=chain) as (url, requests):
+        client = model_anthropic._anthropic_sdk_client(url, _KEY)
+
+        async def create() -> None:
+            await client.messages.create(
+                model="local-model", max_tokens=8,
+                messages=[{"role": "user", "content": "hi"}],
+            )
+
+        with pytest.raises(anthropic.AuthenticationError) as error:
+            asyncio.run(create())
+        asyncio.run(client.close())
+        failure = _map_provider_error(
+            _entry(url), error.value, wire_api="messages", phase="create_stream", stream=None
+        )
+    # HTTP 401 is the endpoint's own answer: the handshake and the request went through.
+    assert failure.code == "model_auth_failed"
+    assert len(requests) == 1
+
+
+def test_agent_run_json_names_an_untrusted_certificate(tmp_path, snow_config, capsys, info_logs):
+    chain = make_chain(tmp_path / "chain")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    config = tmp_path / "models.yaml"
+    (tmp_path / "key.txt").write_text(_KEY)
+    with _model_endpoint(401, chain=chain) as (url, requests):
+        config.write_text(
+            f"models:\n"
+            f"  - id: local-model\n    model: local-model\n    provider: loopback\n"
+            f"    protocol: openai\n    base_url: {url}\n    api_key_file: key.txt\n"
+        )
+        code = run_cli(
+            [
+                "agent",
+                "run",
+                "--config",
+                str(config),
+                "--cwd",
+                str(workspace),
+                _USER,
+                "--json",
+            ]
+        )
+    assert code == 1
+    output = capsys.readouterr()
+    error = json.loads(output.out)["error"]
+    assert error["code"] == "model_certificate_verification_failed"
+    assert _UNVERIFIED_CERTIFICATE in error["message"]
+    assert any("SSL_CERT_FILE" in step for step in error["next_steps"])
+    # The transport's own details travel with the envelope instead of being dropped.
+    details = dict(error["details"])
+    assert details.pop("cause") == "SSLCertVerificationError"
+    assert isinstance(details.pop("verify_code"), int)
+    assert details == {**_CERTIFICATE_DETAILS, "files": []}
+    assert len(_model_errors(output.err)) == 1
+    assert "agent_transport_retry" not in output.err
+    assert requests == []
+    assert all(marker not in str(output) for marker in (_KEY, _QUERY, _BODY, _USER))
 
 
 @pytest.mark.parametrize("last", ["tool_then_truncated", 529])

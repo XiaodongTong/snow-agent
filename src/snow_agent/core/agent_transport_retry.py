@@ -2,7 +2,8 @@
 
 Connection failures, incomplete streams and HTTP 529 share one retry budget.
 Cancellation and a pending steer end the wait immediately. Auth, other HTTP
-statuses, quota, stall timeout and context overflow are not retried here.
+statuses, quota, stall timeout, context overflow and a certificate this
+machine cannot verify are not retried here.
 """
 
 from __future__ import annotations

@@ -314,7 +314,9 @@ async def stream_single_turn(
         usage = terminal.usage if terminal.usage is not None else getattr(
             session, "usage_snapshot", None
         )
-        details: dict[str, Any] = {"files": [dict(item) for item in files]}
+        # The failure's own details (model, cause) travel with the envelope's.
+        details: dict[str, Any] = dict(terminal.details or {})
+        details["files"] = [dict(item) for item in files]
         if terminal.recovery is not None:
             details["recovery"] = terminal.recovery.public()
         attach_requested_usage(details, usage)

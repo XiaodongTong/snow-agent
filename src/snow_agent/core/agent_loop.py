@@ -761,6 +761,7 @@ class AgentSession:
                     yield TurnFailed(
                         failure.code, failure.message, failure.next_steps, saved_files,
                         usage=self._usage_tracker.snapshot(), recovery=recovery,
+                        details=failure.details,
                     )
                     return
                 if failure is not None:
@@ -772,6 +773,7 @@ class AgentSession:
                         changes,
                         injected_steers,
                         turn_token,
+                        details=failure.details,
                     )
                     return
                 if assistant_message is None:
@@ -1096,6 +1098,7 @@ class AgentSession:
         changes: TurnChanges,
         injected_steers: list[InboxItem],
         turn_token: object,
+        details: dict[str, Any] | None = None,
     ) -> TurnFailed:
         self._restore_history(snapshot)
         self._usage_tracker.rollback_turn()
@@ -1108,6 +1111,7 @@ class AgentSession:
             rolled_back_steers=tuple(injected_steers),
             usage=self._usage_tracker.snapshot(),
             rolled_back_notifications=rolled_bg,
+            details=details,
         )
 
     async def _cancel_turn(

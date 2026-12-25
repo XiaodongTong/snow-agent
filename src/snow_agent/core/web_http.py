@@ -169,7 +169,9 @@ def _client(scope: AbortScope) -> Any:
     """A one-call ``httpx2`` client whose connections the scope can abort."""
     import httpx2
 
-    transport = httpx2.HTTPTransport()
+    from .tls_trust import trusted_context
+
+    transport = httpx2.HTTPTransport(verify=trusted_context())
     # httpx2 exposes no public option for a custom network backend, so this
     # is the one private name the module relies on; the abort tests fail if
     # an upgrade ever moves it.

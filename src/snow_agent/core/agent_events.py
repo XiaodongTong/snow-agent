@@ -179,6 +179,8 @@ class TurnFailed:
     text stays recoverable in the UI draft history and pending inbox items
     were never consumed. ``rolled_back_notifications`` lists background
     completions rolled back into the delivery queue for a later turn.
+    ``details`` carries the failure's structured details, such as the cause
+    of a transport error, through to the error the caller receives.
     """
 
     code: str
@@ -189,6 +191,7 @@ class TurnFailed:
     usage: ContextUsageSnapshot | None = None
     rolled_back_notifications: tuple[BackgroundDelivery, ...] = ()
     recovery: Recovery | None = None
+    details: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

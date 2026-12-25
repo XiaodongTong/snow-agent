@@ -4,7 +4,7 @@ The version check always uses the public PyPI JSON API. It follows curl's
 proxy environment (``https_proxy``, otherwise ``all_proxy``, honoring
 ``no_proxy``) and the operating-system proxy when those variables are unset.
 TLS verification stays enabled and trusts what the installers trust (see
-``upgrade_tls``). The install step follows how this process was
+``tls_trust``). The install step follows how this process was
 installed: pip in the current interpreter, pipx, or ``uv tool``. Editable
 checkouts, local or VCS installs, and one-shot uvx environments are not replaced.
 A uv tool install pinned to an exact version (``uv tool install
@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import __version__
-from . import upgrade_tls
+from . import tls_trust
 from .errors import SnowError
 from .logutil import log_event
 
@@ -387,7 +387,7 @@ def _select_proxy(hostname: str) -> str | None:
 
 def _client_context() -> ssl.SSLContext:
     """Default TLS context: the installers' trust. Verification stays enabled."""
-    context = upgrade_tls.trusted_context()
+    context = tls_trust.trusted_context()
     context.set_alpn_protocols(["http/1.1"])
     if getattr(context, "post_handshake_auth", None) is not None:
         context.post_handshake_auth = True
