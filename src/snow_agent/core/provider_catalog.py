@@ -300,6 +300,44 @@ class ProviderCatalog:
         out.sort(key=lambda item: item.id)
         return out
 
+    def custom_reasoning_options(
+        self, model_id: str, protocol: str
+    ) -> tuple[Mapping[str, Any], ...] | None:
+        """Look up thinking options without treating a relay as another provider.
+
+        Prefer an explicit upstream namespace, then the protocol's own
+        provider. Otherwise require agreement among same-id option lists.
+        None means unknown, an empty tuple means a known plain model.
+        """
+        def lookup(provider_id: str, key: str) -> CatalogModel | None:
+            info = self._raw.get(provider_id)
+            models = info.get("models") if isinstance(info, Mapping) else None
+            if not isinstance(models, Mapping) or key not in models:
+                return None
+            if self.provider(provider_id) is None:
+                return None
+            return _parse_catalog_model(provider_id, key, models[key])
+
+        namespace, separator, upstream = model_id.partition("/")
+        preferred = lookup(namespace, upstream) if separator else None
+        preferred = preferred or lookup(protocol, model_id)
+        if preferred is not None:
+            return preferred.reasoning_options or (None if preferred.reasoning else ())
+
+        options = None
+        plain = False
+        for provider_id in self._raw:
+            record = lookup(provider_id, model_id)
+            if record is None:
+                continue
+            if not record.reasoning_options:
+                plain |= not record.reasoning
+                continue
+            if options is not None and options != record.reasoning_options:
+                return None
+            options = record.reasoning_options
+        return options or (() if plain else None)
+
 
 def load_provider_endpoints(path: Path | None = None) -> dict[str, tuple[str, str]]:
     """Load bundled first-party endpoints as ``{id: (base_url, protocol)}``.
@@ -586,7 +624,7 @@ def _parse_catalog_model(provider_id: str, model_id: str, model: Any) -> Catalog
         reasoning = False
         reasoning_bad = True
 
-    options, options_bad = _sanitize_reasoning_options(
+    options, options_bad = sanitize_reasoning_options(
         model.get("reasoning_options"), provider_id=provider_id, model_id=model_id
     )
     if reasoning_bad or (options_bad and not options):
@@ -757,7 +795,7 @@ def _parse_text_chat(
     return "text" in raw_in and raw_out == ["text"]
 
 
-def _sanitize_reasoning_options(
+def sanitize_reasoning_options(
     raw_options: Any,
     *,
     provider_id: str,

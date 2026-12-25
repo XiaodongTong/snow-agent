@@ -103,12 +103,6 @@ def _extended_rows(catalog: Any, needle: str, exclude: set[str]) -> list[Any]:
     return extended_providers(catalog, needle, exclude=exclude)
 
 
-def _thinking_choices_for(reasoning_options: Any) -> list[Any]:
-    from ...core.agent_models import thinking_choices_from_options
-
-    return thinking_choices_from_options(reasoning_options)
-
-
 def _default_thinking_for(reasoning_options: Any) -> Any:
     from ...core.agent_models import default_thinking_from_options
 
@@ -777,6 +771,8 @@ class ProviderSetupFlow(Vertical):
         self._focus_stage(option_list)
 
     def _choose_model(self, model_id: str) -> None:
+        from .pickers import thinking_picker_choices
+
         if self._saving or self._flow_finished:
             return
         model = next((item for item in self._discovered if item.id == model_id), None)
@@ -784,19 +780,22 @@ class ProviderSetupFlow(Vertical):
             return
         self._chosen_model = model_id
         self._chosen_thinking = None
-        choices = _thinking_choices_for(model.reasoning_options)
+        choices = thinking_picker_choices(model.reasoning_options)
         if not choices:
             self._save()
             return
         self._show_thinking(model, choices)
 
     def _show_thinking(self, model: Any, choices: list[Any]) -> None:
+        from .pickers import thinking_label
+
         self._thinking_choices = list(choices)
         self._set_stage("thinking")
         body = self._body
         body.remove_children()
         body.mount(Static("Thinking intensity", classes="stage-title", markup=False))
-        body.mount(Static(model.id, classes="hint", markup=False))
+        hint = " · Manual levels are unverified" if None in choices else ""
+        body.mount(Static(model.id + hint, classes="hint", markup=False))
         count = Static("", classes="hint", markup=False)
         option_list = PickerList(id="thinking-list", counter=count, noun="options")
         body.mount(option_list, count)
@@ -806,9 +805,7 @@ class ProviderSetupFlow(Vertical):
         )
         option_list.set_rows(
             (
-                PickerOption(
-                    choice.label.removeprefix("thinking: "), id=str(index)
-                )
+                PickerOption(thinking_label(choice), id=str(index))
                 for index, choice in enumerate(choices)
             ),
             selected=preselect,
@@ -1009,6 +1006,7 @@ class ProviderSetupFlow(Vertical):
                 api_key=pending["api_key"],
                 catalog_models=catalog_models,
                 catalog_provider_id=catalog_provider_id,
+                catalog=self._catalog,
             )
         except SnowError as err:
             self._busy.stop()

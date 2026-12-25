@@ -19,7 +19,7 @@ import pytest
 from snow_agent.core import provider_models
 from snow_agent.core.errors import SnowError
 from snow_agent.core.model_adapter import _anthropic_base_url
-from snow_agent.core.provider_catalog import CatalogModel
+from snow_agent.core.provider_catalog import CatalogModel, ProviderCatalog
 from snow_agent.core.provider_models import DiscoveredModel, discover_models
 
 
@@ -793,6 +793,64 @@ def test_custom_endpoint_keeps_uncatalogued_models(
         "chat-latest",
         "gpt-5-search-api",
     ]
+
+
+def test_custom_endpoint_uses_live_levels_then_scoped_catalog_without_filtering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    standard = [{"type": "effort", "values": ["medium", "high"]}]
+    other = [{"type": "effort", "values": ["low"]}]
+    catalog = ProviderCatalog({
+        "other": {"api": "https://other.example/v1", "models": {
+            "same": {"reasoning_options": other},
+            "conflict": {"reasoning_options": other},
+        }},
+        "openai": {"models": {
+            "same": {"reasoning_options": standard},
+            "listed": {"reasoning_options": standard},
+            "disabled": {"reasoning_options": standard},
+            "plain": {"reasoning": False},
+            "unlisted": {"reasoning_options": standard},
+        }},
+        "vendor": {"api": "https://vendor.example/v1", "models": {
+            "conflict": {"reasoning_options": standard},
+        }},
+    })
+    _install_openai_listing(monkeypatch, [
+        "same", "other/same", "plain", "conflict", "private",
+        {"id": "listed", "reasoning_options": other},
+        {"id": "alias", "supported_reasoning_efforts": ["high", "", 123]},
+        {"id": "disabled", "reasoning": False},
+    ])
+    models = asyncio.run(discover_models(
+        protocol="openai", base_url="https://relay.example/v1", api_key="k",
+        catalog=catalog,
+    ))
+    options = {model.id: list(model.reasoning_options) for model in models}
+    assert options == {
+        "same": standard, "other/same": other, "listed": other,
+        "alias": [{"type": "effort", "values": ["high"]}],
+        "plain": [], "disabled": [],
+        "conflict": [{"type": "manual_effort"}], "private": [{"type": "manual_effort"}],
+    }
+    assert all(model.source == "endpoint" and model.name is None for model in models)
+
+
+def test_anthropic_custom_endpoint_uses_supported_efforts(monkeypatch: pytest.MonkeyPatch) -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json={"data": [{
+            "id": "private",
+            "capabilities": {"effort": {
+                "supported": True, "low": {"supported": False},
+                "medium": {"supported": True}, "max": {"supported": True},
+            }},
+        }]})
+
+    _install_anthropic_listing(monkeypatch, handler)
+    models = asyncio.run(discover_models(
+        protocol="anthropic", base_url="https://relay.example", api_key="k",
+    ))
+    assert models[0].reasoning_options == ({"type": "effort", "values": ["medium", "max"]},)
 
 
 def test_uncatalogued_models_drop_where_catalog_covers_endpoint(

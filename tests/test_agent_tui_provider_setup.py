@@ -1544,15 +1544,33 @@ def test_setup_wizard_custom_endpoint_resolves_catalog_by_base_url(
 
 
 
-def test_setup_wizard_custom_endpoint_unknown_base_url_gets_no_catalog_models(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("model_id", "levels", "selected"),
+    [
+        ("glm-4.7", ["low", "high"], "high"),
+        ("alias", ["Use endpoint settings", "low", "medium", "high", "xhigh", "max"], "high"),
+        ("alias", ["Use endpoint settings", "low", "medium", "high", "xhigh", "max"], None),
+    ],
+)
+def test_setup_wizard_custom_endpoint_chooses_thinking_before_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    model_id: str, levels: list[str], selected: str | None,
 ) -> None:
+    from snow_agent.core import provider_models
+    from snow_agent.core.agent_models import default_thinking, load_models_config
+    from snow_agent.core.model_thinking import translate_thinking_params
+
     config_path = tmp_path / "models.yaml"
     captured: list[dict[str, Any]] = []
 
+    async def listing(**kwargs: Any) -> list[Any]:
+        return [provider_models.EndpointModel(model_id, None)]
+
+    monkeypatch.setattr(provider_models, "list_endpoint_models", listing)
+
     async def lister(**kwargs: Any) -> list[Any]:
         captured.append(kwargs)
-        return _discovered()
+        return await provider_models.discover_models(**kwargs)
 
     app = tui.ProviderSetupApp(
         config_path=config_path,
@@ -1575,10 +1593,28 @@ def test_setup_wizard_custom_endpoint_unknown_base_url_gets_no_catalog_models(
             app.query_one("#api-key", Input).value = "relay-key"
             await pilot.press("enter")
             await wait_for_stage(app, pilot, "#model-list")
+            await pilot.press("enter")
+            await wait_for_stage(app, pilot, "#thinking-list")
+            assert not config_path.exists()
+            picker = app.query_one("#thinking-list", OptionList)
+            assert [str(row.prompt).lstrip("❯ ").strip() for row in picker.options] == levels
+            assert picker.highlighted == 0
+            if selected:
+                picker.highlighted = levels.index(selected)
+            await focus_and_enter(pilot, picker)
+            await wait_until(lambda: app.result is not None, pilot)
 
     asyncio.run(scenario())
     assert captured[0]["catalog_models"] == []
     assert captured[0]["catalog_provider_id"] is None
+    config = load_models_config(config_path)
+    assert config.default_id == f"myrelay/{model_id}"
+    entry, = config.entries
+    assert (config.saved_thinking.value if config.saved_thinking else None) == selected
+    actual = config.saved_thinking or default_thinking(entry)
+    assert translate_thinking_params(entry, [], actual) == (
+        {"reasoning_effort": selected} if selected else {}
+    )
 
 
 def test_setup_wizard_minimax_row_offers_and_saves_retained_m27(

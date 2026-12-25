@@ -50,7 +50,8 @@ modes:
       param: thinking_budget
 
   anthropic_default:
-    effort: null
+    effort:
+      param: output_config.effort
     toggle:
       "on":
         thinking:

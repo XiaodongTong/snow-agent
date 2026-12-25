@@ -91,6 +91,7 @@ class ThinkingChoice:
 
 
 _BUDGET_LEVELS = (2048, 4096, 8192, 16384)
+_MANUAL_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
 def thinking_choices(entry: ModelEntry) -> list[ThinkingChoice]:
@@ -106,10 +107,9 @@ def thinking_choices_from_options(
     The list is data-driven: every option shape the catalog records
     (``effort`` values, ``toggle``, ``budget_tokens`` with a minimum)
     becomes selectable choices; models without reasoning options select
-    nothing and send the provider's default behaviour, the others always run
-    on one of them (:func:`default_thinking_from_options` until the user
-    picks). Malformed option fields are ignored rather than crashing the
-    caller.
+    nothing. A custom endpoint with unknown support offers manual effort
+    overrides without applying one until the user picks it. Malformed
+    option fields are ignored rather than crashing the caller.
     """
     out: list[ThinkingChoice] = []
     seen: set[tuple[Any, ...]] = set()
@@ -117,8 +117,8 @@ def thinking_choices_from_options(
         if not isinstance(option, Mapping):
             continue
         kind = option.get("type")
-        if kind == "effort":
-            raw_values = option.get("values")
+        if kind in ("effort", "manual_effort"):
+            raw_values = _MANUAL_EFFORTS if kind == "manual_effort" else option.get("values")
             if not isinstance(raw_values, (list, tuple)):
                 continue
             for value in raw_values:
@@ -182,7 +182,11 @@ def default_thinking_from_options(
     toggle starts on and a budget at its smallest level. A model without
     reasoning options has none and sends no thinking parameters.
     """
-    choices = thinking_choices_from_options(reasoning_options)
+    # Manual overrides for undocumented endpoints are never sent implicitly.
+    choices = thinking_choices_from_options([
+        option for option in reasoning_options
+        if isinstance(option, Mapping) and option.get("type") != "manual_effort"
+    ])
     for choice in choices:
         if choice.kind == "effort" and choice.effort == _DEFAULT_EFFORT:
             return choice
@@ -362,6 +366,11 @@ def describe_models(config: ModelsConfig) -> list[dict[str, Any]]:
             "model": entry.model,
             "reasoning": entry.reasoning,
             "reasoning_levels": [choice.value for choice in thinking_choices(entry)],
+            **(
+                {"reasoning_unverified": True}
+                if any(o.get("type") == "manual_effort" for o in entry.reasoning_options)
+                else {}
+            ),
             "default_reasoning": (
                 config.saved_thinking.value
                 if entry.id == config.default_id and config.saved_thinking else None

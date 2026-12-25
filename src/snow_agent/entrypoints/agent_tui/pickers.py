@@ -17,7 +17,8 @@ from ...core.agent_models import (
     ModelEntry,
     ThinkingChoice,
     default_thinking,
-    thinking_choices,
+    default_thinking_from_options,
+    thinking_choices_from_options,
 )
 from ...core.agent_session_store import FREQUENT_MODEL_LIMIT, ModelFavorites
 from ...core.agent_usage import resolve_context_windows
@@ -35,11 +36,25 @@ _THINKING_CANCEL = object()
 FOLLOW_CHAT_ID = "@follow"
 
 
+def thinking_picker_choices(options: Any) -> list[ThinkingChoice | None]:
+    choices = thinking_choices_from_options(options)
+    if choices and default_thinking_from_options(options) is None:
+        return [None, *choices]
+    return list(choices)
+
+
+def thinking_label(choice: ThinkingChoice | None) -> str:
+    return choice.label.removeprefix("thinking: ") if choice else "Use endpoint settings"
+
+
 def thinking_preselect(
-    entry: ModelEntry, choices: list[ThinkingChoice], current: ThinkingChoice | None
+    entry: ModelEntry, choices: list[ThinkingChoice | None],
+    current: ThinkingChoice | None, current_id: str | None,
 ) -> int:
     """The row the thinking page opens on: the intensity in use when this
     model offers the same one, otherwise the one the model starts on."""
+    if choices[0] is None and entry.id != current_id:
+        return 0  # Never carry an unverified level across models.
     for index, choice in enumerate(choices):
         if choice == current:
             return index
@@ -150,7 +165,8 @@ class ModelPickerScreen(_ModelScreen):
             for entry, (window, _) in zip(entries, resolve_context_windows(entries), strict=True)
         }
         self._choices_by_id = {
-            entry_id: thinking_choices(entry) for entry_id, entry in self._entries_by_id.items()
+            entry_id: thinking_picker_choices(entry.reasoning_options)
+            for entry_id, entry in self._entries_by_id.items()
         }
 
     def compose(self) -> ComposeResult:
@@ -247,12 +263,14 @@ class ModelPickerScreen(_ModelScreen):
             if entry.model not in (entry.id, name):
                 label.append_text(muted(f"{SEPARATOR}{entry.model}"))
             window = self._windows_by_id[entry.id]
+            choices = self._choices_by_id[entry.id]
+            has_thinking = entry.reasoning or (bool(choices) and choices[0] is not None)
             details = []
             if not self._active:
                 details.append((self._providers[entry.id], self._provider_width))
             details.extend([
                 ("Current" if entry.id == self._current_id else "", 7),
-                ("Thinking" if entry.reasoning or self._choices_by_id[entry.id] else "", 8),
+                ("Thinking" if has_thinking else "", 8),
                 (f"{window:,} ctx" if window else "", 13),
             ])
             options.append(
@@ -342,7 +360,7 @@ class ModelPickerScreen(_ModelScreen):
             ThinkingPickerScreen(
                 entry.id,
                 choices,
-                thinking_preselect(entry, choices, self._current_thinking),
+                thinking_preselect(entry, choices, self._current_thinking, self._current_id),
                 self._cancel_exit_window,
             ),
             self._thinking_result(entry),
@@ -394,7 +412,8 @@ class ThinkingPickerScreen(_ModelScreen):
             with Horizontal(classes="card-header"):
                 yield Static("Thinking intensity", classes="card-title", markup=False)
                 yield status
-            yield Static(self._model_id, classes="card-hint", markup=False)
+            hint = " · Manual levels are unverified" if None in self._choices else ""
+            yield Static(self._model_id + hint, classes="card-hint", markup=False)
             yield PickerList(id="thinking-picker-options", counter=status, noun="options")
             yield Static(
                 "↑/↓ select · enter confirm · esc back", classes="model-keys", markup=False
@@ -404,7 +423,7 @@ class ThinkingPickerScreen(_ModelScreen):
         option_list = self.query_one(PickerList)
         option_list.set_rows(
             [
-                PickerOption(choice.label.removeprefix("thinking: "), id=str(index))
+                PickerOption(thinking_label(choice), id=str(index))
                 for index, choice in enumerate(self._choices)
             ],
             selected=max(0, min(self._preselect, len(self._choices) - 1)),

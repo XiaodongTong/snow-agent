@@ -2839,6 +2839,19 @@ def test_openai_explicit_thinking_overrides_luna_default(tmp_path, monkeypatch):
     assert body["reasoning_effort"] == "low"  # not the legacy "none"
 
 
+def test_anthropic_custom_effort_reaches_output_config(monkeypatch):
+    from snow_agent.core.agent_models import select_reasoning
+
+    fake = FakeAnthropicHttp().install(monkeypatch)
+    fake.responses.append(_anthropic_text_frames())
+    entry = replace(
+        ANTHROPIC_ENTRY, provider="relay", reasoning_options=({"type": "manual_effort"},),
+    )
+    adapter = model_adapter.build_adapter(entry)
+    _run_all(adapter.stream([], [], "key-1", thinking=select_reasoning(entry, "high")))
+    assert json.loads(fake.requests[0].content)["output_config"] == {"effort": "high"}
+
+
 def test_anthropic_thinking_budget_body(tmp_path, monkeypatch):
     from snow_agent.core.agent_models import ThinkingChoice
 

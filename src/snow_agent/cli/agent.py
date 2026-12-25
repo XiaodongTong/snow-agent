@@ -98,6 +98,8 @@ def _cmd_agent_models(parsed: ParsedInvocation) -> int:
         marker = "  [default]" if model["default"] else ""
         if model["reasoning_levels"]:
             marker += "  reasoning: " + "|".join(model["reasoning_levels"])
+            if model.get("reasoning_unverified"):
+                marker += " (unverified)"
         if model["default_reasoning"]:
             marker += f" (default {model['default_reasoning']})"
         print(

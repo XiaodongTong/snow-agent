@@ -1531,6 +1531,37 @@ def test_setup_custom_slug_matching_catalog_base_url_keeps_slug_name(
     assert payload["models"][0]["reasoning"] is True
 
 
+@pytest.mark.parametrize("slug", ["myrelay", "zhipu"])
+def test_setup_custom_provider_uses_only_live_ids_and_enriches_effort(
+    snow_config: Path, monkeypatch: pytest.MonkeyPatch, capsys, slug: str,
+) -> None:
+    from snow_agent.core import provider_catalog, provider_models
+
+    async def listing(**kwargs: Any) -> list[Any]:
+        return [
+            provider_models.EndpointModel("glm-chat", None),
+            provider_models.EndpointModel("private", None),
+        ]
+
+    monkeypatch.setattr(provider_catalog, "load_catalog", _relay_style_catalog)
+    monkeypatch.setattr(provider_models, "list_endpoint_models", listing)
+    snow_config.mkdir(exist_ok=True)
+    key_path = snow_config / "relay.key"
+    key_path.write_text(KEY_MARKER)
+    code, payload = json_out(
+        capsys, "agent", "setup", "--provider", slug,
+        "--base-url", "https://relay.example/v1", "--api-key-file", str(key_path), "--json",
+    )
+    assert code == 0
+    assert payload["models"][0]["selection_id"] == f"{slug}/glm-chat"
+    assert payload["models"][1]["reasoning_options"] == [{"type": "manual_effort"}]
+    code, payload = json_out(capsys, "agent", "models", "--json")
+    assert code == 0
+    assert payload["models"][0]["reasoning_levels"] == ["low", "high"]
+    assert payload["models"][1]["reasoning_unverified"] is True
+    assert payload["models"][1]["default_reasoning"] is None
+
+
 def test_setup_minimax_first_party_saves_retained_m27(
     snow_config: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -79,7 +79,10 @@ AGENT_SETUP = _leaf(
         " accepted as command-line arguments and never appear in output or logs."
         " Connects to the provider's model listing endpoint (enriched with"
         " catalog reasoning metadata, falling back to the catalog model list"
-        " when the endpoint has no listing route). With --dry-run, reports the"
+        " when the endpoint has no listing route). Custom endpoints use listed"
+        " thinking levels or matching model IDs. A manual_effort option means"
+        " unverified levels are available only by explicit choice."
+        " With --dry-run, reports the"
         " discovered models without writing models.yaml; otherwise atomically"
         " merges the provider section into models.yaml (mode 0600)."
     ),
@@ -203,7 +206,9 @@ AGENT_MODELS = _leaf(
     usage="snow-agent agent models [--config PATH]",
     details=(
         "Reads only the model configuration metadata: selection id, provider,"
-        " protocol, upstream model id, reasoning levels and the saved default. Provider model"
+        " protocol, upstream model id, reasoning levels and the saved default."
+        " reasoning_unverified=true marks manual levels without confirmed endpoint support."
+        " Provider model"
         " ids are namespaced as '<provider id>/<model id>'. Key files are"
         " not read and no network access happens."
     ),
