@@ -75,13 +75,18 @@ class TurnPersistenceFailed:
 
 @dataclass(frozen=True)
 class TurnEnded:
-    """A single turn finished, failed or was cancelled (after commit or rollback)."""
+    """A single turn finished, failed or was cancelled (after commit or rollback).
+
+    ``reply`` is the final text of a finished turn (empty otherwise); hosts use
+    it to announce the outcome without replaying the turn events.
+    """
 
     session_id: str | None
     run_id: int
     outcome: Literal["finished", "failed", "cancelled"]
     source: TurnSource
     error: SnowError | None = None
+    reply: str = ""
 
 
 @dataclass(frozen=True)

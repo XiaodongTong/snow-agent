@@ -48,6 +48,7 @@ from snow_agent.core.agent_runtime import (
     RuntimeEvent,
     RuntimeSpec,
     TurnCommitted,
+    TurnEnded,
     TurnEventObserved,
     TurnPersistenceFailed,
 )
@@ -298,6 +299,10 @@ def test_same_task_and_skill_parity_across_runtime_cli_and_tui(
     rt_outcome, rt_events = asyncio.run(_run_headless())
     assert rt_outcome.ok and rt_outcome.reply == "greeted world"
     assert sum(isinstance(e, TurnCommitted) for e in rt_events) == 1
+    # The end event carries the final reply so hosts can announce it without the stream.
+    assert [(e.outcome, e.reply) for e in rt_events if isinstance(e, TurnEnded)] == [
+        ("finished", "greeted world")
+    ]
     rt_store = SessionStore(cfg_rt)
     rt_loaded = rt_store.load_session(rt_outcome.session_id, include_turns=True)
     recorded["runtime"] = {

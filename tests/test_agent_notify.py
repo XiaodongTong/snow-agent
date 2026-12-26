@@ -325,33 +325,67 @@ def test_run_failed_reports_the_code_unless_the_person_stopped_it(
 # ---- agent chat -----------------------------------------------------------------
 
 
-def test_chat_turn_announces_replies_and_failures_only(
+def test_chat_turn_announces_the_reply_itself_or_the_failure(
     delivered: list[tuple[str, str]],
 ) -> None:
-    assert notify_chat_turn("finished", workspace="/w") is True
+    assert notify_chat_turn("finished", reply="All good.", workspace="/w") is True
     assert notify_chat_turn("failed", error=_error("model_rate_limited"), workspace="/w") is True
-    assert notify_chat_turn("cancelled", workspace="/w") is False
+    assert notify_chat_turn("cancelled", reply="half said", workspace="/w") is False
     assert notify_chat_turn("failed", workspace="/w") is True
     assert delivered == [
-        ("Reply finished", "w"),
+        ("All good.", "w"),
         ("Turn failed [model_rate_limited]", "w"),
         ("Turn failed", "w"),
     ]
 
 
-def test_chat_goal_announces_the_states_that_stop_on_their_own(
+@pytest.mark.parametrize("reply", ["", "   \n\t", "```python\nprint(1)\n```"])
+def test_a_turn_without_readable_text_keeps_the_plain_label(
+    delivered: list[tuple[str, str]], reply: str
+) -> None:
+    assert notify_chat_turn("finished", reply=reply, workspace="/w") is True
+    assert delivered == [("Reply finished", "w")]
+
+
+def test_the_reply_is_abbreviated_to_fit_the_banner(delivered: list[tuple[str, str]]) -> None:
+    """Code blocks, heading markers and emphasis are dropped; the rest is one
+    abbreviated line of at most 200 characters ending in an ellipsis."""
+    reply = (
+        "## 结论\n\n**可以。** `agent_notify.py` 已改好。\n\n```python\nprint(1)\n```\n\n"
+        "后文不再重要。"
+    ) + "细" * 300
+
+    assert notify_chat_turn("finished", reply=reply, workspace="/w") is True
+
+    ((body, subtitle),) = delivered
+    assert subtitle == "w"
+    assert body.startswith("结论 可以。 agent_notify.py 已改好。 后文不再重要。细细细")
+    assert len(body) == 200 and body.endswith("…")
+
+
+def test_the_goal_names_its_objective_after_the_state(
     delivered: list[tuple[str, str]],
 ) -> None:
     for status in ("working", "verifying"):
-        assert notify_chat_goal(status, workspace="/w") is False
+        assert notify_chat_goal(status, workspace="/w", objective="make it so") is False
     for status in ("achieved", "failed", "paused"):
-        assert notify_chat_goal(status, workspace="/w") is True
-    assert [body for body, _ in delivered] == [
-        "Goal achieved",
-        "Goal failed",
-        "Goal paused",
+        assert notify_chat_goal(status, workspace="/w", objective="make it so") is True
+    assert notify_chat_goal("paused", workspace="/w") is True
+    assert delivered == [
+        ("Goal achieved · make it so", "w"),
+        ("Goal failed · make it so", "w"),
+        ("Goal paused · make it so", "w"),
+        ("Goal paused", "w"),
     ]
-    assert all(subtitle == "w" for _, subtitle in delivered)
+
+
+def test_a_long_objective_leaves_room_for_the_goal_state(
+    delivered: list[tuple[str, str]],
+) -> None:
+    assert notify_chat_goal("achieved", workspace="/w", objective="目标" * 300) is True
+    ((body, _),) = delivered
+    assert body.startswith("Goal achieved · " + "目标" * 10) and body.endswith("…")
+    assert len(body) == 200
 
 
 # ---- the CLI entry points -------------------------------------------------------
@@ -376,7 +410,7 @@ def test_agent_run_tells_the_terminal_when_the_task_ends(
     code, out, err = cli(capsys, *_run_args(models_yaml, workspace, "Say something"))
 
     assert code == 0 and err == "" and "all good" in out
-    assert posted == [("Task finished", "ws")]
+    assert posted == [("all good", "ws")]
 
 
 def test_agent_run_leaves_its_output_alone_when_iterm_posts_the_notification(
@@ -394,7 +428,7 @@ def test_agent_run_leaves_its_output_alone_when_iterm_posts_the_notification(
 
     assert code == 0 and err == "" and "all good" in out
     assert "\x1b" not in out
-    assert written == [_rich("Task finished", "ws")]
+    assert written == [_rich("all good", "ws")]
 
 
 def test_agent_run_stays_silent_in_a_terminal_without_its_own_notifications(
@@ -472,4 +506,4 @@ def test_agent_run_goal_announces_an_achieved_goal(
     )
 
     assert code == 0 and err == ""
-    assert posted == [("Goal finished", "ws")]
+    assert posted == [("Goal finished · make it so", "ws")]
