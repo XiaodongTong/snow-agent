@@ -144,6 +144,7 @@ class ChatClients:
                     "through": self.seq,
                     "truncated": self.truncated,
                     "background": runtime.has_background_support,
+                    "turn_elapsed": runtime.turn_elapsed,
                 }
             )
         )

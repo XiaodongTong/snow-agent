@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import inspect
 import socket
+import time
 import uuid
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
 from . import agent_buddy_store as buddies
+from . import agent_goal as goal
 from . import agent_live as live
 from . import agent_runtime as rt
 from .agent_models import load_models_config
@@ -49,6 +51,15 @@ class Binding:
             self.through = hello["through"]
             self.truncated = hello["truncated"]
             self.background = hello["background"]
+            elapsed = hello.get("turn_elapsed")
+            self.turn_started_at: float | None = (
+                time.monotonic() - float(elapsed)
+                if isinstance(elapsed, (int, float))
+                and not isinstance(elapsed, bool)
+                and elapsed >= 0
+                else None
+            )
+            self.replaying = True
             snap = self.snapshot
             turns = []
             if snap.persisted:
@@ -181,6 +192,17 @@ class ChatConnection:
     def has_background_support(self):
         return self.binding.background
 
+    @property
+    def replaying(self) -> bool:
+        return self.binding.replaying
+
+    @property
+    def turn_elapsed(self) -> float | None:
+        started = self.binding.turn_started_at
+        if started is None or not self.turn_running:
+            return None
+        return max(0.0, time.monotonic() - started)
+
     def snapshot(self) -> rt.RuntimeSnapshot:
         return self.binding.snapshot
 
@@ -227,6 +249,7 @@ class ChatConnection:
                 if self.binding is not binding:
                     return
                 if data.get("ready"):
+                    binding.replaying = False
                     await self.emit(rt.StateChanged(self.snapshot()))
                     if request := self.snapshot().interaction:
                         await self.emit(rt.InteractionRequested(self.session_id, request))
@@ -256,6 +279,15 @@ class ChatConnection:
                     binding.snapshot = replace(self.snapshot(), interaction=event.request)
                 elif isinstance(event, rt.TurnStarted) and data["seq"] > binding.through:
                     binding.truncated = False
+                    binding.turn_started_at = time.monotonic()
+                elif (
+                    isinstance(event, rt.GoalEventObserved)
+                    and isinstance(event.event, goal.GoalRoundStarted)
+                    and data["seq"] > binding.through
+                ):
+                    binding.turn_started_at = time.monotonic()
+                elif isinstance(event, rt.TurnEnded) and data["seq"] > binding.through:
+                    binding.turn_started_at = None
                 elif isinstance(event, rt.TurnCommitted) and event.turn_no:
 
                     def save(text, number=event.turn_no):

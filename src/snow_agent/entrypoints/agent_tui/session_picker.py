@@ -15,7 +15,9 @@ from textual.screen import ModalScreen
 from textual.widgets import Input, Static
 
 from .inline_card import InlineCardScreen
+from .palette import SNOW_COLORS
 from .presentation import fitted_row, heading, muted
+from .status import SPINNER_FRAMES, STATUS_TICK_SECONDS
 
 #: Recent sessions shown by the append-only ``/sessions`` command.
 SESSIONS_LISTING_LIMIT = 10
@@ -35,11 +37,18 @@ def _local_hhmm(value: Any) -> str:
     return moment.astimezone().strftime("%m-%d %H:%M")
 
 
-def _session_columns(session: dict[str, Any]) -> tuple[tuple[str, int], ...]:
+def _session_columns(
+    session: dict[str, Any], *, spinner_frame: str | None = None
+) -> tuple[tuple[str | Text, int], ...]:
+    live = session.get("live")
+    if live == "running" and spinner_frame is not None:
+        status: str | Text = Text(spinner_frame, style=SNOW_COLORS["secondary"])
+    else:
+        status = live or ("In use" if session.get("active") else "")
     return (
         (_local_hhmm(session.get("updated_at")), 11),
         (f"{session.get('turn_count', 0)}t", 4),
-        (session.get("live") or ("In use" if session.get("active") else ""), 10),
+        (status, 10),
     )
 
 
@@ -140,6 +149,9 @@ class SessionPickerScreen(ModalScreen[str | None]):
         self._current_id = current_id
         self._cancel_exit_window = cancel_exit_window
         self._selected = 0
+        self._frame = 0
+        self._spinner_timer: Any = None
+        self._has_running = any(session.get("live") == "running" for session in sessions)
 
     def compose(self) -> ComposeResult:
         with Vertical(id="session-picker"):
@@ -157,7 +169,28 @@ class SessionPickerScreen(ModalScreen[str | None]):
 
     def on_mount(self) -> None:
         self._render_page()
+        if self._has_running:
+            self._spinner_timer = self.set_interval(STATUS_TICK_SECONDS, self._spin)
         self.call_after_refresh(self.query_one("#session-picker-search", Input).focus)
+
+    def on_unmount(self) -> None:
+        if self._spinner_timer is not None:
+            self._spinner_timer.stop()
+            self._spinner_timer = None
+
+    def _spin(self) -> None:
+        if not self.is_mounted:
+            return
+        self._frame += 1
+        if not self._matches:
+            return
+        size = self._page_size
+        start = (self._selected // size) * size
+        if any(
+            session.get("live") == "running"
+            for session in self._matches[start : start + size]
+        ):
+            self._render_page()
 
     def on_resize(self, event: events.Resize) -> None:
         if self.is_mounted:
@@ -182,6 +215,7 @@ class SessionPickerScreen(ModalScreen[str | None]):
         page_count = (total - 1) // size + 1
         start = page * size
         width = self.app.size.width - 2  # one column of padding on each side
+        frame = SPINNER_FRAMES[self._frame % len(SPINNER_FRAMES)]
         rows = []
         for index, session in enumerate(self._matches[start : start + size], start):
             title = _session_title(session, self._current_id)
@@ -190,7 +224,11 @@ class SessionPickerScreen(ModalScreen[str | None]):
             if selected:
                 title.stylize("bold")
             marker.append_text(
-                fitted_row(title, _session_columns(session), width - marker.cell_len)
+                fitted_row(
+                    title,
+                    _session_columns(session, spinner_frame=frame),
+                    width - marker.cell_len,
+                )
             )
             rows.append(marker)
         options.update(Text("\n").join(rows))

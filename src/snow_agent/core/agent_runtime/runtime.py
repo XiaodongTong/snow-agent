@@ -239,6 +239,10 @@ class AgentRuntime:
         return self._state.activity.active_run is not None
 
     @property
+    def turn_elapsed(self) -> float | None:
+        return self._state.activity.turn_elapsed
+
+    @property
     def goal_running(self) -> bool:
         return self._state.goal.running
 

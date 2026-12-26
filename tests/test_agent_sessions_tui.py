@@ -1343,3 +1343,221 @@ def test_call_factory_empty_history_passes_no_extra_kwargs():
         return (entry, tools, thinking, initial_history, session_id)
 
     assert call_session_factory(factory, "e", "t", thinking="th") == ("e", "t", "th", (), None)
+
+
+# ---- resume picker running spinner & elapsed timer across re-attach ----------
+
+
+def test_session_picker_animates_running_session_without_running_text():
+    from textual.app import App
+    from textual.widgets import Static
+
+    from snow_agent.entrypoints.agent_tui.session_picker import SessionPickerScreen
+    from snow_agent.entrypoints.agent_tui.status import SPINNER_FRAMES
+
+    sessions = [
+        {
+            "session_id": "s-running",
+            "title": "active task",
+            "updated_at": "2026-12-26T14:07:00+00:00",
+            "turn_count": 4,
+            "live": "running",
+        },
+        {
+            "session_id": "s-idle",
+            "title": "older task",
+            "updated_at": "2026-12-26T13:31:00+00:00",
+            "turn_count": 2,
+        },
+    ]
+
+    class Host(App[None]):
+        pass
+
+    async def scenario() -> None:
+        app = Host()
+        async with app.run_test(size=(80, 12)) as pilot:
+            picker = SessionPickerScreen(sessions, "s-running", lambda: None)
+            await app.push_screen(picker)
+            await pilot.pause()
+
+            options = picker.query_one("#session-picker-options", Static)
+            first_text = options.content.plain
+            assert "running" not in first_text
+            assert SPINNER_FRAMES[0] in first_text
+
+            picker._spin()
+            second_text = options.content.plain
+            assert "running" not in second_text
+            assert SPINNER_FRAMES[1] in second_text
+
+            assert picker._spinner_timer is not None
+            await app.pop_screen()
+            await pilot.pause()
+            assert picker._spinner_timer is None
+
+    asyncio.run(scenario())
+
+
+def test_session_picker_keeps_static_text_for_non_running_live_states():
+    from snow_agent.entrypoints.agent_tui.session_picker import format_sessions_listing
+
+    rows = format_sessions_listing(
+        [
+            {
+                "session_id": "s-bg",
+                "title": "bg task",
+                "updated_at": "2026-12-26T14:07:00+00:00",
+                "turn_count": 1,
+                "live": "background",
+            },
+            {
+                "session_id": "s-wait",
+                "title": "wait task",
+                "updated_at": "2026-12-26T14:06:00+00:00",
+                "turn_count": 2,
+                "live": "waiting",
+            },
+            {
+                "session_id": "s-run",
+                "title": "run task",
+                "updated_at": "2026-12-26T14:05:00+00:00",
+                "turn_count": 3,
+                "live": "running",
+            },
+        ],
+        width=80,
+    )
+    plain = "\n".join(row.plain for row in rows)
+    assert "background" in plain
+    assert "waiting" in plain
+    assert "running" in plain
+
+
+def test_reattached_hosted_session_preserves_turn_elapsed_and_total_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from snow_agent.core.agent_events import TurnFinished
+    from snow_agent.core.agent_runtime import (
+        SessionInfo,
+        SessionSwitched,
+        TurnEventObserved,
+        TurnStarted,
+    )
+    from snow_agent.entrypoints.agent_tui.session import ChatSession
+
+    first, _ = make_entries(tmp_path)
+    shown_totals: list[float] = []
+
+    class FakePresentation:
+        def begin_turn(self, text: str) -> None:
+            pass
+
+        def show_total_time(self, elapsed: float) -> None:
+            shown_totals.append(elapsed)
+
+        def finish_turn(self) -> None:
+            pass
+
+        def settle_steers(self) -> None:
+            pass
+
+        async def show_event(self, event: Any) -> None:
+            pass
+
+    class FakeHostedRuntime:
+        hosted = True
+
+        def __init__(self) -> None:
+            self.session_id = "s-a"
+            self.cwd = tmp_path
+            self.entry = first
+            self.thinking = None
+            self.turn_running = True
+            self.goal_running = False
+            self.turn_elapsed: float | None = 45.0
+            self.replaying = True
+            self._observers: list[Any] = []
+
+        def subscribe(self, observer: Any):
+            self._observers.append(observer)
+            return lambda: self._observers.remove(observer)
+
+        def emit(self, event: Any):
+            return self._observers[0](event)
+
+    now = [100.0]
+    monkeypatch.setattr(
+        "snow_agent.entrypoints.agent_tui.session.monotonic", lambda: now[0]
+    )
+
+    runtime = FakeHostedRuntime()
+    chat = ChatSession(
+        runtime=runtime,
+        presentation=FakePresentation(),
+        transcript=None,
+        changed=lambda: None,
+        exit_chat=lambda: None,
+    )
+    assert chat._turn_started_at == pytest.approx(55.0)
+
+    # Simulate switching away and back to the still-running session.
+    now[0] = 110.0
+    runtime.turn_elapsed = 55.0
+    runtime.replaying = True
+    info = SessionInfo(
+        session_id="s-a",
+        cwd=tmp_path,
+        entry=first,
+        thinking=None,
+        persisted=True,
+        resumed=True,
+        turn_count=1,
+    )
+    runtime.emit(SessionSwitched("s-a", info, "s-b", True, "resume"))
+    assert chat._turn_started_at == pytest.approx(55.0)
+
+    # Replayed TurnStarted must not reset the timer to "now".
+    runtime.emit(TurnStarted("s-a", 1, "work", "user"))
+    assert chat._turn_started_at == pytest.approx(55.0)
+
+    # Replay ends; turn completes 11s later -> Total time is 66s, not 11s.
+    runtime.replaying = False
+    now[0] = 121.0
+    asyncio.run(runtime.emit(TurnEventObserved("s-a", 1, TurnFinished("done", ()), first.id)))
+    assert shown_totals == [pytest.approx(66.0)]
+
+    # Subsequent live turn starts cleanly from 0s.
+    now[0] = 130.0
+    runtime.emit(TurnStarted("s-a", 2, "next", "user"))
+    assert chat._turn_started_at == pytest.approx(130.0)
+    now[0] = 134.0
+    asyncio.run(runtime.emit(TurnEventObserved("s-a", 2, TurnFinished("ok", ()), first.id)))
+    assert shown_totals == [pytest.approx(66.0), pytest.approx(4.0)]
+
+
+def test_status_bar_timer_uses_hosted_turn_elapsed_on_attach(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from snow_agent.entrypoints.agent_tui.session import ChatSession
+
+    first, second = make_entries(tmp_path)
+    app = make_persist_app(
+        tmp_path,
+        (first, second),
+        first,
+        tmp_path,
+        controller=None,
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            # Simulate attaching to a hosted session whose turn has already run 45s.
+            monkeypatch.setattr(ChatSession, "turn_running", property(lambda _self: True))
+            monkeypatch.setattr(ChatSession, "turn_elapsed", property(lambda _self: 45.2))
+            app._active_since = None
+            app._update_status()
+            assert "0:45" in app._status_widget.content.plain if hasattr(app._status_widget.content, "plain") else "0:45" in str(app._status_widget.content)
+
+    asyncio.run(scenario())
