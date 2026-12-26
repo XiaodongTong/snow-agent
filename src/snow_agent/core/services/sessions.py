@@ -1,4 +1,4 @@
-"""Saved built-in agent session services: offline listing, reading and deletion."""
+"""Built-in chat services for live sessions and saved history."""
 
 from __future__ import annotations
 
@@ -28,3 +28,29 @@ def agent_sessions_delete(session_id: str) -> dict[str, Any]:
     from ..agent_sessions import agent_sessions_delete as _impl
 
     return _impl(session_id)
+
+
+def agent_sessions_create(
+    prompt: str, *, cwd: str | None = None, model: str | None = None, config: str | None = None
+) -> dict:
+    from ..agent_live import create
+
+    return create(prompt, cwd=cwd, model=model, config=config)
+
+
+def agent_sessions_send(session_id: str, prompt: str, *, steer: bool = False) -> dict:
+    from ..agent_live import request
+
+    return request(session_id, "send", text=prompt, steer=steer)
+
+
+def agent_sessions_stop(session_id: str) -> dict:
+    from ..agent_live import request
+
+    return request(session_id, "stop")
+
+
+async def agent_sessions_watch(session_id: str, emit=None) -> dict:
+    from ..agent_live import watch
+
+    return await watch(session_id, emit)

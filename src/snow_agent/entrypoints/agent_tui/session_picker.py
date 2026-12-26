@@ -39,7 +39,7 @@ def _session_columns(session: dict[str, Any]) -> tuple[tuple[str, int], ...]:
     return (
         (_local_hhmm(session.get("updated_at")), 11),
         (f"{session.get('turn_count', 0)}t", 4),
-        ("In use" if session.get("active") else "", 6),
+        (session.get("live") or ("In use" if session.get("active") else ""), 10),
     )
 
 

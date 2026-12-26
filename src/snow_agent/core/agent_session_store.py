@@ -44,6 +44,7 @@ from .agent_session_jsonl import (
 )
 from .agent_session_schema import (
     backup_session_db,
+    enable_session_wal,
     ensure_supported_version,
     initialize_session_schema,
     next_seq,
@@ -386,13 +387,13 @@ def _model_pins(
     return tuple(dict.fromkeys(item for item in pins if item in available))[:FREQUENT_MODEL_LIMIT]
 
 
-def _encode_cursor(updated_at: str, seq: int, cwd: str | None) -> str:
+def encode_cursor(updated_at: str, seq: int, cwd: str | None) -> str:
     doc = {"v": _CURSOR_VERSION, "updated_at": updated_at, "seq": seq, "cwd": cwd}
     raw = json.dumps(doc, separators=(",", ":")).encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
-def _decode_cursor(token: str, cwd: str | None) -> tuple[str, int]:
+def decode_cursor(token: str, cwd: str | None) -> tuple[str, int]:
     """Decode a pagination cursor; a damaged or mismatched one is a CLI error."""
     try:
         padded = token + "=" * (-len(token) % 4)
@@ -455,7 +456,11 @@ class SessionStore:
         fresh = not self.db_path.exists()
         conn = sqlite3.connect(self.db_path, isolation_level=None, timeout=30.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
+        try:
+            enable_session_wal(conn)
+        except BaseException:
+            conn.close()
+            raise
         conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA synchronous=NORMAL")
@@ -1129,7 +1134,7 @@ class SessionStore:
             where.append("cwd = ?")
             params.append(target)
         if cursor is not None:
-            updated_at, seq = _decode_cursor(cursor, target)
+            updated_at, seq = decode_cursor(cursor, target)
             where.append("(updated_at < ? OR (updated_at = ? AND seq < ?))")
             params.extend([updated_at, updated_at, seq])
         conn = self._open_read()
@@ -1152,7 +1157,7 @@ class SessionStore:
         next_cursor = None
         if has_more and records:
             last = records[-1]
-            next_cursor = _encode_cursor(last.updated_at, last.seq, target)
+            next_cursor = encode_cursor(last.updated_at, last.seq, target)
         return {
             "sessions": records,
             "pagination": {

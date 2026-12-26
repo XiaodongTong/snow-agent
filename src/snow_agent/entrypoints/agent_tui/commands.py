@@ -109,8 +109,9 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
     {
         "name": "/sessions",
         "action": "_command_sessions",
-        "usage": "/sessions [all]",
-        "description": "list saved sessions (all: every workspace)",
+        "usage": "/sessions [ID|all]",
+        "completion": "/sessions ",
+        "description": "browse or resume live and saved sessions (all: every workspace)",
     },
     {
         "name": "/retry",
@@ -121,9 +122,9 @@ CHAT_COMMANDS: tuple[dict[str, str], ...] = (
     {
         "name": "/resume",
         "action": "_command_resume",
-        "usage": "/resume [ID]",
+        "usage": "/resume [ID|all]",
         "completion": "/resume ",
-        "description": "browse workspace history or resume a saved session",
+        "description": "browse or resume live and saved sessions (all: every workspace)",
     },
     {
         "name": "/new",
@@ -211,7 +212,7 @@ KEY_HELP = [
     ("ctrl+c", "Stop turn or goal · when idle, stop latest side question or clear draft"),
     ("esc / ctrl+c", "Go back or cancel in a dialog"),
     ("esc", "Close the slash menu and keep the draft"),
-    ("ctrl+d", "Delete right, or quit when idle with an empty draft"),
+    ("ctrl+d", "Delete right, or quit with an empty draft (offers background when running)"),
     ("ctrl+r", "Search input history"),
     ("ctrl+o", "Toggle tool and thinking details"),
     ("ctrl+t", "Toggle final-only output · also /view"),

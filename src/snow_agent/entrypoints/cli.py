@@ -34,6 +34,10 @@ def _run_internal_module(module: str, args: list[str]) -> int:
         from ..runtime import worker
 
         return worker.main([sys.argv[0], *args])
+    if module == "snow_agent.runtime.session_host":
+        from ..runtime import session_host
+
+        return session_host.main()
     if module == "snow_agent.runtime.job_runner":
         from ..runtime import job_runner
 

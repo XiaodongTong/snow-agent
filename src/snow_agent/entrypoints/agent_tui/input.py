@@ -277,7 +277,9 @@ class ChatInput(ImageTextArea):
         elif key == "escape":
             self.close_menu()
         elif key == "ctrl+d":
-            if not self.text and not actions.turn_running:
+            if not self.text and (
+                not actions.turn_running or getattr(actions, "can_background_exit", False)
+            ):
                 actions.request_exit()
             else:
                 handled = False  # default delete-right

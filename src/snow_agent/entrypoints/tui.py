@@ -102,6 +102,19 @@ def launch(
         _print_structured_error(err)
         return 1
 
+    if session_id and not continue_latest:
+        from ..core.agent_live import attach
+
+        try:
+            if connection := attach(session_id):
+                try:
+                    return _attached_chat(connection, cwd, model_id)
+                finally:
+                    connection.close()
+        except SnowError as err:
+            _print_structured_error(err)
+            return 1
+
     started_cwd = Path(cwd or os.getcwd()).resolve()
     from ..core.agent_models import load_models_config
 
@@ -187,3 +200,24 @@ def _run_provider_setup(err: SnowError) -> Path | None:
     app.run()
     result = getattr(app, "result", None)
     return result if isinstance(result, Path) else None
+
+def _attached_chat(connection: Any, cwd: str | None, model: str | None) -> int:
+    from ..core.agent_runtime import AgentRuntime, RuntimeSpec
+    from .agent_tui.chat_app import AgentTuiApp
+
+    snapshot = connection.snapshot
+    if cwd is not None and Path(cwd).resolve() != Path(snapshot["cwd"]):
+        raise SnowError("session_cwd_mismatch", "The live chat belongs to another workspace.")
+    if model and model != snapshot["model_id"]:
+        raise SnowError("invalid_arguments", "A live chat already has a selected model.")
+    # Supply the inline shell's local presentation dependencies without
+    # opening the host's session or taking a second persistence lock.
+    shell = AgentRuntime.open(RuntimeSpec(
+        use_persistence=False, config_path=snapshot["config"], model_id=snapshot["model_id"],
+        cwd=snapshot["cwd"],
+    ))
+    try:
+        AgentTuiApp(runtime=shell, attachment=connection).run(inline=True, mouse=False)
+    finally:
+        shell.close_sync()
+    return 0

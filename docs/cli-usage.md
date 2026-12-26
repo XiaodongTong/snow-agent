@@ -773,6 +773,32 @@ snow-agent agent run '补齐 README 的用法说明' --goal --max-rounds 4 --max
 - 文本模式 stdout 先输出答案再输出改动文件清单与归属会话：`files:` 行加每行 `  <path> (<change>)`（`change` 为 `created`/`modified`），无改动输出 `no files changed`；供应商上报了流式用量时输出 `usage: in … · out … · total … [· cached … · reasoning … · ctx <p>% (x/y)]`（未上报则省略，不打印误导性零值），同时输出 `session: <id>`；在受管 worktree 中运行时，末尾追加 `worktree: <name> (<branch>, clean|dirty[, +N ahead])`、`path` 与清理提示（原工作区有未提交改动时一并提示未带入）。`--json` 成功输出 `{schema_version, ok, session_id, model:{id, provider, model}, reply, files, usage}`（`files` 为 `[{path, change}]`，按首次观测顺序排列，同次扫描发现的文件按修改时间、路径排序；`usage` 为 `{input_tokens, output_tokens, total_tokens, cached_input_tokens, cache_creation_input_tokens, reasoning_tokens, requests, provider_reported, context_tokens, context_window, context_percent, context_source, summary}`，`summary` 单列摘要及其核查的 `requests`、各 token 字段及 `provider_reported`，已包含在累计值中，`context_source` 为 `provider`（供应商上报）/`estimated`（有效视图估算）/`unknown`；发生模型回退时附加 `model_fallback_from`；在受管 worktree 中运行时附加 `worktree:{name, path, branch, origin_repo_root, base_commit, dirty, ahead_commits}`，通过 `--worktree` 启动时另含 `dirty_origin`；Goal 运行另带 `goal:{goal_id, status, stop_reason, current_round, rounds_completed, max_rounds, stalls, max_stalls, elapsed_seconds, max_duration_seconds, checks, review, rounds, pending_steering}`，其中 `checks` 为末轮检查 `[{command, exit_code, timed_out, passed, duration_ms, stdout_excerpt, stderr_excerpt, truncated}]`、`review` 为末轮裁决 `{verdict, summary, gaps, evidence, parse_fallback}` 或 `null`、`rounds` 为逐轮 `[{round_no, files, checks, review, stalled, duration_ms, steering_applied}]`），失败走统一错误信封。`model_response_truncated` 和 `model_empty_response` 的 `error.details` 包含末次响应的 `stop_reason`、`output_tokens`（未上报为 `null`）和供应商上报的 `reasoning_tokens`，Responses 另带 `status`。已发生模型请求时终态错误的 `details.usage` 包含与成功结果同一形状的累计和摘要用量；跟踪器尚无请求时不附带，未知用量不写成 0，本轮改动文件在 `details.files`（同形状），失败轮次不写库。文本模式下 Goal 成功时在答案之后、`files:` 之前依次输出 `goal: achieved (k/N rounds, Ts)`、末轮每条检查 `check [i/n] ok|failed (exit <code>|timed out, <ms>ms): <命令>` 与 `review [<裁决>]: <摘要>`（至多 5 行 `  gap: …`）。
 - macOS 上任务结束时发送系统通知：成功为 `Task finished`（`--goal` 为 `Goal finished`），失败为 `Task failed [错误码]`（`--goal` 为 `Goal failed [错误码]`），副标题为工作区目录名，正文不含任务与回复内容。仅当 stdout 是终端时发送：经管道、重定向或由其他程序（含委派 Worker）拉起的运行不通知，`ctrl+c` 取消也不通知。投递方式、平台与 `SNOW_AGENT_NOTIFY=0` 同 `agent chat`。
 
+### 后台会话与实时接入
+
+通过 `snow agent sessions create` 创建的独立后台会话会以空白上下文、Auto 模式运行，不引入新的 TUI 斜杠命令，直接复用现有的 `/resume`、`/sessions`、`ctrl+d` 与 `/exit` 交互：
+
+- `/resume` 与 `/sessions` 完全等价：不带参数（或加 `all` 查看全部工作区）打开交互式会话列表，正在运行中的后台会话会置顶并标注状态（`running` / `waiting` / `background` / `paused`）；带会话 ID（如 `/resume ID` 或 `/sessions ID`）直接切入。即使当前本地会话正在执行中，也可以直接通过 `/resume` / `/sessions` 切入运行中的后台会话。
+- 接入后显示已保存的历史、本轮已有的输出和后续实时事件。输入文本可继续对话，运行中按 `enter` 排队，空草稿再按 `enter` 提升为纠偏，或用 `/steer 内容`。接入界面支持文本输入和 Auto 模式。模型限额等待时显示 `waiting`，附上已知的重试时间。请求转为暂停后可用 `/retry` 续接或 `/retry cancel` 取消。
+- 退出与打断分离：任务运行时直接按 `ctrl+c` 仍用于停止当前轮；按 `ctrl+d`（空输入）或输入 `/exit` 会弹出提示框，按 `y` 断开界面并让任务继续在后台运行，弹框后继续按 `ctrl+c` 则停止任务并退出，按 `esc` 取消。直接关闭终端也会断开连接并保留后台运行。
+- 每个后台会话单独启动一个进程，无需启动 Daemon。只要有连接、正在执行的轮次、可运行的排队输入或待完成的后台工作，进程就保持运行。最后一个客户端离开且工作结束后，进程自动退出。普通前台 `agent chat` 的执行仍随终端退出而结束。
+
+也可以用 CLI 创建和观察会话。将下面的 `ID` 换成创建时返回的完整会话 ID。
+
+```bash
+snow agent sessions create '分析项目性能问题，先给出建议' --json
+snow agent sessions list
+snow agent chat --session ID
+snow agent sessions show ID --json
+snow agent sessions watch ID
+snow agent sessions send ID '补充相关测试'
+snow agent sessions send ID '优先检查数据库查询' --steer
+snow agent sessions stop ID
+```
+
+`create` 接受 `--cwd`、`--model` 和 `--config`。它和 `send` 都可以从标准输入读取提示词。`create --json` 返回 `session_id`、`cwd` 和 `model_id`，表示会话已启动。`send` 和 `stop` 返回 `session_id` 与 `accepted`。`watch` 只读跟随当前轮的正文和工具名，退出观察不会中断执行。`watch --json` 在本轮结束时返回 `session_id`、`outcome` 和可用的 `reply`。
+
+`list` 和 `show` 在第一轮完成前也能查到后台会话。可接入的记录含 `live` 状态、`tool` 和 `queued`。仅有 `active` 表示其他进程占用。`show` 的 `session.preview` 返回本轮最近的正文片段。已退出的宿主无法接收消息，使用 `agent chat --session ID` 恢复已保存的轮次。普通失败或取消的首轮没有可恢复历史。运行中的事件仅在内存中保留最近 8 MiB，超出时接入界面会提示。宿主崩溃或机器关机后，未完成的操作不会自动重跑。
+
 ### 持久化会话（agent sessions）
 
 `agent chat` 与 `agent run` 的完整轮次保存在当前配置目录中。用 `snow config path` 查看实际路径，安装版默认使用 `~/.snow-agent`，源码运行默认使用 `~/.snow-agent-dev`。
@@ -793,7 +819,7 @@ snow-agent agent sessions show s-9a1b2c3d4e5f6071    # 轮次概览；--messages
 snow-agent agent sessions delete s-9a1b2c3d4e5f6071
 ```
 
-- `list` 文本模式逐条展示 `session_id`、本地时间、轮次数、模型、`[active]` 占用标记与标题，末尾在还有下一页时打印完整 `next:` 命令；空列表打印 `No agent sessions found.` 与下一步提示。`--json` 输出 `{schema_version, ok, sessions:[{session_id, cwd, model_id, thinking, title, summary, turn_count, message_count, created_at, updated_at, active, worktree?}], pagination:{limit, has_more, next_cursor}}`（仅当会话绑定了受管 worktree 时包含 `worktree` 字段）；`--limit` 取 1..100，游标损坏或与 `--cwd` 过滤不一致报 `invalid_option_value`。纯离线只读：会话库不存在时返回空列表且不创建任何文件。
+- `list` 文本模式逐条展示 `session_id`、本地时间、轮次数、模型、后台状态或 `[active]` 占用标记与标题，末尾在还有下一页时打印完整 `next:` 命令；空列表打印 `No agent sessions found.` 与下一步提示。`--json` 输出 `{schema_version, ok, sessions:[{session_id, cwd, model_id, thinking, title, summary, turn_count, message_count, created_at, updated_at, active, live?, tool?, queued?, worktree?}], pagination:{limit, has_more, next_cursor}}`（仅当会话绑定了受管 worktree 时包含 `worktree` 字段）；`--limit` 取 1..100，游标损坏或与 `--cwd` 过滤不一致报 `invalid_option_value`。纯离线只读：会话库不存在时返回空列表且不创建任何文件。
 - `show` 输出会话元数据与逐轮预览（用户输入、回复、工具调用数、改动文件、时间）。`--messages --json` 额外返回完整消息列表，每条包含 `msg_index`、`turn_no`、`role`、`parts` 和落库时间 `created_at`。`--limit` 限制返回的最近轮次或消息条数（1..500）。
   - 排查长任务可运行 `snow-agent agent sessions show ID --messages --json | jq '.messages[] | select(.request_metrics) | {turn_no, msg_index, request_metrics}'`，只查看助手步骤的指标。同一轮的 `request_metrics.request_no` 从 1 递增，工具调用和紧随其后的工具结果归于该步骤。旧消息可缺少指标。
   - `first_event_ms` 从调用模型适配器计到首个非空正文、思考增量或完整工具调用事件，没有此类事件时为 `null`。`model_ms` 从同一起点计到流结束。`tool_batch_ms` 从本批第一个工具开始执行计到最后一个工具前台返回，并发重叠时间只计一次，工具转后台后的运行时间不计入该工具耗时。`tool_call_count` 和 `tool_error_count` 分别统计调用数和返回失败结果的调用数。无工具时三项均为 0。

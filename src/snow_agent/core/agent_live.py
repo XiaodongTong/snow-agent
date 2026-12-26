@@ -1,0 +1,224 @@
+"""Local, per-session endpoints. No registry process or credentials on disk."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import socket
+import stat
+import subprocess
+import threading
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from .agent_session_codec import validate_session_id
+from .config import resolve_config_dir
+from .errors import SnowError
+from .runtime_exec import module_command
+
+MAX_LINE = 16 * 1024 * 1024
+
+
+def directory(*, create: bool = False) -> Path:
+    # Keep sun_path short even with a long config directory on macOS.
+    key = hashlib.sha256(os.fsencode(Path(resolve_config_dir()).resolve())).hexdigest()[:24]
+    root = Path(f"/tmp/snow-chat-{os.geteuid()}-{key}")
+    if create:
+        root.mkdir(mode=0o700, exist_ok=True)
+    try:
+        info = root.lstat()
+    except FileNotFoundError:
+        if create:
+            raise
+        return root
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or stat.S_IMODE(info.st_mode) != 0o700
+    ):
+        raise SnowError("ipc_socket_dir_unsafe", "Unsafe local chat socket directory.")
+    return root
+
+
+def endpoint(sid: str) -> Path:
+    validate_session_id(sid)
+    return directory() / sid
+
+
+def encode(data: dict) -> bytes:
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+
+
+def decode(data: bytes) -> dict:
+    if not data:
+        raise SnowError("session_disconnected", "The session host disconnected.")
+    payload = json.loads(data)
+    if error := payload.get("error"):
+        raise SnowError(**error)
+    return payload
+
+
+def create(
+    prompt: str, *, cwd: str | None = None, model: str | None = None, config: str | None = None
+) -> dict:
+    """Wait only for startup. Prompt and readiness travel over a private socketpair."""
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise SnowError("invalid_task_input", "Provide a non-empty prompt.")
+    data = encode({"prompt": prompt, "cwd": cwd, "model": model, "config": config})
+    if len(data) >= MAX_LINE:
+        raise SnowError("invalid_task_input", "Prompt exceeds the local message limit.")
+    try:
+        with _startup_channel() as channel:
+            channel.settimeout(15)
+            channel.sendall(data)
+            with channel.makefile("rb") as stream:
+                return decode(stream.readline(MAX_LINE))
+    except (OSError, ValueError) as exc:
+        raise SnowError("session_start_failed", "Could not start the session host.") from exc
+
+
+def _startup_channel() -> socket.socket:
+    parent, child = socket.socketpair()
+    try:
+        with child:
+            process = subprocess.Popen(
+                module_command("snow_agent.runtime.session_host"),
+                stdin=child,
+                stdout=child,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+    except BaseException:
+        parent.close()
+        raise
+    # A long-lived chat can create many sessions. Reap each without keeping
+    # the creator alive or forwarding its terminal signals to the host.
+    threading.Thread(target=process.wait, daemon=True).start()
+    return parent
+
+
+def request(sid: str, op: str, **fields: Any) -> dict:
+    path = endpoint(sid)
+    line = encode(dict(op=op, **fields))
+    if len(line) >= MAX_LINE:
+        raise SnowError("invalid_task_input", "Message exceeds the local message limit.")
+    try:
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(2)
+            sock.connect(str(path))
+            sock.sendall(line)
+            with sock.makefile("rb") as stream:
+                return decode(stream.readline(MAX_LINE))
+    except (FileNotFoundError, ConnectionRefusedError) as exc:
+        raise SnowError(
+            "session_not_live",
+            f"No live session host for {sid}.",
+            next_steps=(f"snow agent chat --session {sid}",),
+        ) from exc
+    except (OSError, ValueError) as exc:
+        raise SnowError("session_disconnected", "Cannot reach the session host.") from exc
+
+
+def status(sid: str, *, preview: bool = False) -> dict | None:
+    if not endpoint(sid).is_socket():
+        return None
+    try:
+        return request(sid, "show" if preview else "status")
+    except SnowError as exc:
+        if exc.code != "session_not_live":
+            raise
+        return None
+
+
+def discover(cwd: str | None = None) -> dict[str, dict]:
+    target = str(Path(cwd).resolve()) if cwd else None
+    sessions = {}
+    for path in directory().glob("s-*"):
+        try:
+            item = status(path.name)
+            if item and (target is None or item["cwd"] == target):
+                sessions[path.name] = item
+        except SnowError:
+            continue
+    return sessions
+
+
+class Attachment:
+    """Reserve the host before mounting a terminal, even if the turn ends meanwhile."""
+
+    def __init__(self, sid: str):
+        self.sid = sid
+        self.writer: asyncio.StreamWriter | None = None
+        self.sock = socket.socket(socket.AF_UNIX)
+        try:
+            self.sock.settimeout(3)
+            self.sock.connect(str(endpoint(sid)))
+            self.sock.sendall(encode({"op": "attach"}))
+            # Leave every byte after the greeting for the asyncio reader.
+            with self.sock.makefile("rb", buffering=0) as stream:
+                self.snapshot = decode(stream.readline(65536))
+            self.sock.setblocking(False)
+        except BaseException as exc:
+            self.close()
+            if isinstance(exc, (OSError, ValueError)):
+                raise SnowError("session_not_live", f"Cannot attach to {sid}.") from exc
+            raise
+
+    def close(self) -> None:
+        if self.writer is None:
+            self.sock.close()
+        elif not self.writer.is_closing():
+            self.writer.close()
+
+    async def events(self):
+        try:
+            reader, self.writer = await asyncio.open_connection(sock=self.sock, limit=MAX_LINE)
+            try:
+                while True:
+                    yield decode(await reader.readline())
+            finally:
+                self.close()
+        except (OSError, ValueError) as exc:
+            raise SnowError("session_disconnected", "The session host disconnected.") from exc
+
+
+def attach(sid: str) -> Attachment | None:
+    if not endpoint(sid).is_socket():
+        return None
+    try:
+        return Attachment(sid)
+    except SnowError as exc:
+        if exc.code != "session_not_live":
+            raise
+        return None
+
+
+async def watch(sid: str, emit: Callable[[str], None] | None = None) -> dict:
+    """Read-only observation through the end of the current turn."""
+    connection = Attachment(sid)
+    try:
+        snap = connection.snapshot
+        if snap["live"] not in ("running", "waiting", "background"):
+            return {"session_id": sid, "outcome": snap["live"]}
+        reply = ""
+        async for event in connection.events():
+            kind = event["type"]
+            if kind == "TextDelta" and emit:
+                emit(event["text"])
+            elif kind == "ToolCallStarted" and emit:
+                emit(f"\n[{event['name']}]\n")
+            elif kind == "note" and emit:
+                emit(f"\n{event['message']}\n")
+            elif kind == "failed":
+                reply = event["message"]
+                if emit:
+                    emit(reply)
+            elif kind == "finished":
+                reply = event["reply"]
+            elif kind == "end":
+                return {"session_id": sid, "outcome": event["outcome"], "reply": reply}
+    finally:
+        connection.close()
