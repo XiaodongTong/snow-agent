@@ -211,7 +211,7 @@ def test_reopened_pending_command_is_closed_and_needs_another_check(tmp_path, mo
 def test_web_search_new_hits_and_empty_results(tmp_path, monkeypatch):
     calls = [ToolCall(str(i), "WebSearch", {"query": str(i)}) for i in range(5)]
     session, _, tools = _make_session(tmp_path, monkeypatch, [
-        _tool_request(*calls), _final(""),
+        _tool_request(*calls), _final("Found two results."),
     ])
     a, b = {"url": "https://a.test"}, {"url": "https://b.test"}
     hits = iter([[], [], [a], [a, b], [b, a]])
@@ -222,7 +222,8 @@ def test_web_search_new_hits_and_empty_results(tmp_path, monkeypatch):
     search, final = steps(session)
     assert search.empty_searches == (2, 3) and search.repeated == (3, 6)
     assert search.new_evidence == (4, 5)
-    assert not final.can_finish and final.remaining == ("answer",)
+    assert not search.can_finish and search.remaining == ("answer",)
+    assert final.can_finish and not final.remaining
 
 
 def test_saved_progress_decodes_observations_independently_of_old_judgments():

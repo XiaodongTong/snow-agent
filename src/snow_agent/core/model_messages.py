@@ -109,6 +109,35 @@ class StreamDone:
     """
 
     usage: TokenUsage | None = None
+    # Anthropic stop_reason, Chat finish_reason, or Responses incomplete reason.
+    stop_reason: str | None = None
+    status: str | None = None
+
+    @property
+    def output_limited(self) -> bool:
+        if self.status is not None:
+            return self.status == "incomplete" and self.stop_reason == "max_output_tokens"
+        return self.stop_reason in ("max_tokens", "length")
+
+    def diagnostics(self) -> dict[str, Any]:
+        """Only known identifiers can leave the stream as logs or error details."""
+        reason = self.stop_reason
+        if reason not in (
+            "end_turn", "max_tokens", "stop_sequence", "tool_use", "pause_turn", "refusal",
+            "model_context_window_exceeded", "stop", "length", "tool_calls", "function_call",
+            "content_filter", "max_output_tokens", "completed", "incomplete", "max_messages",
+            "steered", "reasoning_deadline_exceeded", "schema_enforcement_failed",
+        ):
+            reason = "unknown"
+        fields: dict[str, Any] = {
+            "stop_reason": reason,
+            "output_tokens": self.usage.output_tokens if self.usage else None,
+        }
+        if self.status is not None:
+            fields["status"] = (
+                self.status if self.status in ("completed", "incomplete") else "unknown"
+            )
+        return fields
 
 
 # ---- neutral conversation history ---------------------------------------------

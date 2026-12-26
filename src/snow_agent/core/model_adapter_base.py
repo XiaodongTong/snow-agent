@@ -12,6 +12,7 @@ from .agent_models import ModelEntry, ThinkingChoice
 from .agent_tool_params import canonical_event
 from .agent_tool_text import request_tool_text, tool_result_failed
 from .errors import SnowError
+from .logutil import log_event
 from .model_messages import (
     AssistantDone,
     NeutralMessage,
@@ -132,6 +133,8 @@ class ModelAdapter:
         try:
             await prepare_model_sdk(self.protocol)
             async for event in self._stream(history, tools, api_key, thinking=thinking):
+                if isinstance(event, StreamDone):
+                    log_event("agent_model_response", wire_api=self.wire_api, **event.diagnostics())
                 yield canonical_event(event)
         except SnowError as err:
             if (

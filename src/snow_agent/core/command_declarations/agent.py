@@ -768,6 +768,16 @@ AGENT_RUN = _leaf(
             " a completion signal. The turn retries a short transport budget first.",
         ),
         (
+            "model_response_truncated",
+            "The output limit was reached without text or tool calls after two"
+            " continuations. Lower --reasoning or split the task.",
+        ),
+        (
+            "model_empty_response",
+            "The model ended without text or tool calls. Check details.stop_reason"
+            " and details.output_tokens.",
+        ),
+        (
             "model_request_timeout",
             "The provider stopped sending data for longer than the stall timeout.",
         ),

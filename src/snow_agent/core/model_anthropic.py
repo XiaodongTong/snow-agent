@@ -240,6 +240,7 @@ class AnthropicModelAdapter(ModelAdapter):
         snapshot: Any = None
         start_usage: Any = None
         delta_usage: Any = None
+        stop_reason = None
         captured_usage: TokenUsage | None = None
         json_bufs: dict[int, bytes] = {}
         started_indices: set[int] = set()
@@ -373,6 +374,8 @@ class AnthropicModelAdapter(ModelAdapter):
                                 arguments=arguments,
                             )
                 elif event_type == "message_delta":
+                    delta = getattr(event, "delta", None)
+                    stop_reason = getattr(delta, "stop_reason", None) or stop_reason
                     delta_usage = getattr(event, "usage", None) or delta_usage
                     if snapshot is not None and getattr(snapshot, "usage", None) is not None:
                         try:
@@ -418,7 +421,9 @@ class AnthropicModelAdapter(ModelAdapter):
             getattr(snapshot, "usage", None),
         )
         yield AssistantDone(self._assistant_message(neutral_parts))
-        yield StreamDone(usage=captured_usage)
+        yield StreamDone(
+            usage=captured_usage, stop_reason=stop_reason or getattr(snapshot, "stop_reason", None)
+        )
 
 
 def _anthropic_snapshot_to_parts(

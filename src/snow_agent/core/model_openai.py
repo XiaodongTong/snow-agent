@@ -199,7 +199,7 @@ class OpenAIModelAdapter(ModelAdapter):
         captured_usage: TokenUsage | None = None
         try:
             sdk_stream = await _create_stream(client, request_kwargs, self._entry.provider)
-            finished = False
+            finish_reason = None
             async for chunk in sdk_stream:
                 # The usage frame arrives as a final chunk with empty choices;
                 # extract it before the choices check, never drop it.
@@ -225,16 +225,15 @@ class OpenAIModelAdapter(ModelAdapter):
                     text_parts.append(content)
                     in_reasoning = False
                     yield TextDelta(content)
-                if getattr(choice, "finish_reason", None):
-                    finished = True
+                finish_reason = getattr(choice, "finish_reason", None) or finish_reason
                 fragments = getattr(delta, "tool_calls", None) if delta is not None else None
                 # Tool arguments can stream for a long time before a complete call.
-                if in_reasoning and (fragments or finished):
+                if in_reasoning and (fragments or finish_reason):
                     in_reasoning = False
                     yield ThinkingEnded()
                 for fragment in fragments or ():
                     aggregator.add(fragment)
-            if not finished:
+            if not finish_reason:
                 raise _stream_ended(self._entry, wire_api, sdk_stream)
         except SnowError:
             raise
@@ -282,7 +281,7 @@ class OpenAIModelAdapter(ModelAdapter):
         yield AssistantDone(self._assistant_message(neutral_parts))
         for event in parsed_events:
             yield event
-        yield StreamDone(usage=captured_usage)
+        yield StreamDone(usage=captured_usage, stop_reason=finish_reason)
 
 
 async def _create_stream(client: Any, request_kwargs: dict[str, Any], provider: str) -> Any:

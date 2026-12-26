@@ -468,6 +468,84 @@ def test_agent_run_json_names_an_untrusted_certificate(tmp_path, snow_config, ca
     assert all(marker not in str(output) for marker in (_KEY, _QUERY, _BODY, _USER))
 
 
+@pytest.mark.parametrize(
+    ("protocol", "reason", "wire_api"),
+    [
+        ("anthropic", "max_tokens", "messages"),
+        ("openai", "length", "chat_completions"),
+        ("openai", "max_output_tokens", "responses"),
+    ],
+)
+def test_agent_run_json_exhausts_empty_continuations(
+    tmp_path, snow_config, capsys, info_logs, monkeypatch, protocol, reason, wire_api,
+):
+    requests = []
+
+    class Handler(_QuietHandler):
+        def do_POST(self) -> None:
+            requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            count = 32768 if len(requests) == 1 else 32000
+            usage = {"output_tokens": count}
+            if wire_api == "messages":
+                events = (
+                    {"type": "message_start", "message": {"role": "assistant", "content": []}},
+                    {"type": "message_delta", "delta": {"stop_reason": reason}, "usage": usage},
+                    {"type": "message_stop"},
+                )
+                frames = b"".join(
+                    f"event: {event['type']}\n".encode() + _sse(event) for event in events
+                )
+            elif wire_api == "responses":
+                frames = _sse({
+                    "type": "response.incomplete",
+                    "response": {"status": "incomplete", "usage": usage, "output": [],
+                                 "incomplete_details": {"reason": reason}},
+                })
+            else:
+                frames = _sse(
+                    _chat_chunk({"reasoning_content": _BODY}, reason),
+                    {"choices": [], "usage": {"completion_tokens": count}},
+                ) + b"data: [DONE]\n\n"
+            self.reply(200, "text/event-stream", frames)
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    config = tmp_path / "models.yaml"
+    (tmp_path / "key.txt").write_text(_KEY)
+    with _loopback(Handler) as url:
+        if wire_api == "responses":
+            monkeypatch.setattr(model_openai_responses, "responses_base_urls", lambda: {url})
+        config.write_text(
+            f"models:\n  - id: local-model\n    model: local-model\n    provider: loopback\n"
+            f"    protocol: {protocol}\n    base_url: {url}\n    api_key_file: key.txt\n"
+        )
+        code = run_cli([
+            "agent", "run", "--config", str(config), "--cwd", str(workspace), _USER, "--json",
+        ])
+    output = capsys.readouterr()
+    payload = json.loads(output.out)
+    assert code == 1 and payload["ok"] is False
+    assert len(requests) == 3
+    error = payload["error"]
+    assert error["code"] == "model_response_truncated"
+    assert "output limit" in error["message"] and "reasoning" in error["next_steps"][0]
+    details = error["details"]
+    assert details["stop_reason"] == reason and details["output_tokens"] == 32000
+    if wire_api == "responses":
+        assert details["status"] == "incomplete"
+    assert details["usage"]["requests"] == 3
+    assert details["usage"]["output_tokens"] == 96768
+    assert not SessionStore(snow_config).db_path.exists()
+    assert "agent_transport_retry" not in output.err
+    records = [
+        json.loads(line.split("agent_model_response ", 1)[1])
+        for line in output.err.splitlines() if "agent_model_response " in line
+    ]
+    assert [r["output_tokens"] for r in records] == [32768, 32000, 32000]
+    assert all(r["stop_reason"] == reason and r["wire_api"] == wire_api for r in records)
+    assert all(marker not in str(output) for marker in (_KEY, _BODY, _USER, url))
+
+
 @pytest.mark.parametrize("last", ["tool_then_truncated", 529])
 def test_agent_run_json_stream_interruption(
     tmp_path, snow_config, capsys, info_logs, monkeypatch, last

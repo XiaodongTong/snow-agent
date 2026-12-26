@@ -186,7 +186,7 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
         sdk_stream: Any = None
         try:
             sdk_stream = await client.responses.create(**request_kwargs)
-            finished = False
+            status = None
             in_summary = False
             async for event in sdk_stream:
                 kind = _field(event, "type")
@@ -195,6 +195,7 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
                     "response.output_item.done",
                     "response.function_call_arguments.delta",
                     "response.completed",
+                    "response.incomplete",
                 ):
                     in_summary = False
                     yield ThinkingEnded()
@@ -220,12 +221,13 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
                     if hasattr(error, "model_dump"):
                         error = error.model_dump()
                     raise _stream_ended(self._entry, wire_api, sdk_stream, failed=True, body=error)
-                elif kind == "response.completed":
-                    finished = True
+                elif kind in ("response.completed", "response.incomplete"):
                     response = _field(event, "response")
+                    status = _field(response, "status") or kind.removeprefix("response.")
+                    reason = _field(_field(response, "incomplete_details"), "reason")
                     captured_usage = extract_openai_responses_usage(_field(response, "usage"))
                     output.complete(_field(response, "output") or ())
-            if not finished:
+            if status is None:
                 raise _stream_ended(self._entry, wire_api, sdk_stream)
         except SnowError:
             raise
@@ -255,7 +257,7 @@ class OpenAIResponsesModelAdapter(ModelAdapter):
         yield AssistantDone(self._assistant_message(neutral_parts))
         for event in parsed_events:
             yield event
-        yield StreamDone(usage=captured_usage)
+        yield StreamDone(usage=captured_usage, status=status, stop_reason=reason or status)
 
 
 class _ResponseOutput:
