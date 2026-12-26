@@ -6,6 +6,7 @@ import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 from .agent_background import BG_COMPLETED_HEADER_PREFIX, BG_ORPHANED_HEADER_PREFIX
 from .agent_tool_params import BUILTIN_TOOLS, canonical_arguments, canonical_tool_name
@@ -13,11 +14,11 @@ from .agent_tool_schemas import HISTORY_SCHEMAS
 from .agent_tool_text import tool_envelope, tool_result_text
 from .model_messages import NeutralMessage, ToolCallPart, ToolResultPart
 
-_SECRET = re.compile(
+_SECRET_NAME = (
     r"""(?i)(?:\b[\w-]{0,64}[_-])?(?:api[_-]?key|authorization|password|passwd|"""
     r"""(?:access[_-]?|refresh[_-]?)?token|secret|bearer|cookie)"""
-    r"""["']?\s*[:= ]\s*[^\n]+"""
 )
+_SECRET = re.compile(_SECRET_NAME + r"""["']?\s*[:= ]\s*[^\n]+""")
 _CREDENTIAL = re.compile(
     r"(?i)\b(?:sk-|tvly-|gh[pousr]_|github_pat_)[a-z0-9_-]{8,}|(?<=://)[^/\s@]+@"
 )
@@ -67,6 +68,24 @@ class EvidencePolicy:
             text = text.replace(self.key, "[redacted]")
         return text
 
+    def redact_data(self, value: Any) -> Any:
+        """Mask credentials without breaking structured arguments or result envelopes."""
+        if isinstance(value, str):
+            if value.startswith(BG_COMPLETED_HEADER_PREFIX):
+                header, _, rest = value.partition("\n")
+                if self._private(rest.partition("\nStatus: ")[0]):
+                    return self.redact(header) + "\n[redacted]"
+            return self.redact(value)
+        if isinstance(value, dict):
+            return {
+                self.redact(k): "[redacted]" if re.fullmatch(_SECRET_NAME, k)
+                else self.redact_data(v)
+                for k, v in value.items()
+            }
+        if isinstance(value, (list, tuple)):
+            return [self.redact_data(item) for item in value]
+        return value
+
     def _private(self, path: object) -> bool:
         if not isinstance(path, str):
             return False
@@ -78,11 +97,14 @@ class EvidencePolicy:
             for name in self.private_names
         )
 
-    def _private_result(self, call: ToolCallPart, part: ToolResultPart) -> bool:
-        name = canonical_tool_name(call.name)
-        args, _ = canonical_arguments(name, call.arguments)
-        if any(self._private(args.get(k)) for k in ("file_path", "path", "workdir", "command")):
+    def private_call(self, call: ToolCallPart) -> bool:
+        args, _ = canonical_arguments(canonical_tool_name(call.name), call.arguments)
+        return any(self._private(args.get(k)) for k in ("file_path", "path", "workdir", "command"))
+
+    def private_result(self, call: ToolCallPart, part: ToolResultPart) -> bool:
+        if self.private_call(call):
             return True
+        name = canonical_tool_name(call.name)
         # Grep may discover a private file under an otherwise public directory.
         # Inspect stored provenance too, before rendering even a failure envelope.
         if name not in {"Read", "Grep", "Write", "Edit"}:
@@ -111,7 +133,7 @@ class EvidencePolicy:
             name in BUILTIN_TOOLS
             and name not in HISTORY_SCHEMAS
             and (not part.name or canonical_tool_name(part.name) == name)
-            and not self._private_result(call, part)
+            and not self.private_result(call, part)
         )
 
     def tool_evidence(self, message, call_index, calls) -> Evidence | None:

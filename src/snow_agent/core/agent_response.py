@@ -1,7 +1,8 @@
-"""Decide how a finished model stream advances the current agent turn."""
+"""Consume interruptible model streams and advance the current agent turn."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any
@@ -16,6 +17,53 @@ from .model_messages import (
     neutral_user_message,
     normalize_neutral_message,
 )
+from .model_transport import _aclose_quietly
+
+#: Module-level sentinel returned instead of an adapter event on cancel;
+#: compared by identity only.
+CANCELLED = object()
+STEER_REQUESTED = object()
+
+
+async def next_adapter_event(
+    cancel: asyncio.Event,
+    stream: Any,
+    anext_task: asyncio.Future[Any] | None,
+    cancel_task: asyncio.Future[Any],
+    steer_task: asyncio.Task[None] | None,
+) -> tuple[Any, asyncio.Future[Any] | None]:
+    """Return the event or interruption sentinel and any unread stream task."""
+    loop = asyncio.get_running_loop()
+    if cancel.is_set():
+        return CANCELLED, anext_task
+    if anext_task is None and steer_task is not None and steer_task.done():
+        return STEER_REQUESTED, None
+    if anext_task is None:
+        anext_task = loop.create_task(stream.__anext__())
+    waiters = {anext_task, cancel_task}
+    if steer_task is not None:
+        waiters.add(steer_task)
+    done, _pending = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+    if cancel_task in done:
+        return CANCELLED, anext_task
+    if anext_task in done:
+        return anext_task.result(), None
+    return STEER_REQUESTED, anext_task
+
+
+async def shutdown_request(
+    stream: Any,
+    anext_task: asyncio.Future[Any] | None,
+    cancel_task: asyncio.Future[Any],
+    steer_task: asyncio.Task[None],
+) -> None:
+    """Await any pending __anext__ before closing the stream."""
+    tasks = [task for task in (anext_task, cancel_task, steer_task) if task is not None]
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    await _aclose_quietly(stream)
+
 
 _CONTINUE = (
     "The previous response reached the output limit. Continue from where you stopped. "

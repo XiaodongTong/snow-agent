@@ -90,7 +90,7 @@ class _HashBudget:
         )
 
 
-def _capture(root: Path, previous: Snapshot | None) -> Snapshot:
+def _capture(root: Path, previous: Snapshot | None, exclude: str | None = None) -> Snapshot:
     result = Snapshot()
     if ".git" in root.parts:
         return result
@@ -111,7 +111,7 @@ def _capture(root: Path, previous: Snapshot | None) -> Snapshot:
                     if not entries_left:
                         return result
                     entries_left -= 1
-                    if entry.name == ".git":
+                    if entry.name == ".git" or entry.path == exclude:
                         continue
                     child = (*parts, entry.name)
                     name = "/".join(child)
@@ -213,6 +213,9 @@ class WorkspaceObserver:
         self.root = root
         self.sink = sink
         self._lock = threading.Lock()
+        # The session may store its live journal inside the workspace.
+        # Ignore only that file across foreground and background Bash windows.
+        self.excluded_path: str | None = None
         self._git = GitWorktree(root) if root is not None else None
         self._pending: dict[str, tuple[str, _Stamp | None]] = {}
         self._parked: dict[str, Snapshot] = {}  # Backgrounded commands awaiting exit
@@ -245,7 +248,7 @@ class WorkspaceObserver:
                 return
             self._observing.add(command_id)
         try:
-            after = _capture(self.root, before)
+            after = _capture(self.root, before, self.excluded_path)
             with self._lock:
                 # A turn may have reported changes while we were scanning.
                 baseline = self._parked.pop(command_id)
@@ -336,7 +339,8 @@ class TurnChanges:
     or committing leaves the turn's list.
     """
 
-    def __init__(self, observer: WorkspaceObserver) -> None:
+    def __init__(self, observer: WorkspaceObserver, *, exclude: Path | None = None) -> None:
+        observer.excluded_path = os.path.realpath(exclude) if exclude is not None else None
         self.root = observer.root
         self._observer = observer
         self._sink = observer.sink
@@ -356,6 +360,7 @@ class TurnChanges:
             for path, kind in self._entries.items():
                 if all(item.path != path for item in self._prior):
                     self._prior.append(FileChange(path, kind))
+            observer.excluded_path = self._observer.excluded_path
             self.root = observer.root
             self._observer = observer
             self._sink = observer.sink
@@ -366,7 +371,9 @@ class TurnChanges:
             self._writes.clear()
 
     async def _capture(self) -> Snapshot:
-        snapshot = await asyncio.to_thread(_capture, self.root, self._latest)
+        snapshot = await asyncio.to_thread(
+            _capture, self.root, self._latest, self._observer.excluded_path
+        )
         self._latest = snapshot
         return snapshot
 
@@ -452,7 +459,7 @@ class TurnChanges:
         if self._take_open() is not before:
             return
         assert self.root is not None
-        after = _capture(self.root, before)
+        after = _capture(self.root, before, self._observer.excluded_path)
         self._observer.park(command_id, after)
         self._merge(before, after)
 

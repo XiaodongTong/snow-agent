@@ -23,7 +23,8 @@ from . import agent_live
 from .agent_background import find_orphaned_background_commands, format_orphaned_background_notice
 from .agent_buddy_context import BuddyTurn
 from .agent_buddy_store import append_buddy_turn
-from .agent_events import TurnCancelled, TurnEvent
+from .agent_events import TurnCancelled, TurnEvent, TurnFailed
+from .agent_evidence import EvidencePolicy
 from .agent_models import (
     _CONTROL_RE,
     MODELS_LOCK_FILENAME,
@@ -54,6 +55,7 @@ from .agent_session_store import (
     encode_cursor,
 )
 from .agent_summary import Checkpoint
+from .agent_turn_journal import TurnJournal
 from .agent_worktree import (
     WorktreeContext,
     bind_worktree_owner,
@@ -609,6 +611,7 @@ class SessionPersistenceController:
         self.model_fallback_from = model_fallback_from
         self._persisted_count = len(loaded.messages) if loaded is not None else 0
         self._closed = False
+        self._journal: TurnJournal | None = None
         self._buddy_positions: list[tuple[int, int]] = []
         self.checkpoint = loaded.checkpoint if loaded is not None else None
         self.pending = loaded.pending if loaded is not None else None
@@ -705,6 +708,7 @@ class SessionPersistenceController:
         kwargs: dict[str, Any] = {}
         if initial_notifications:
             kwargs["initial_notifications"] = initial_notifications
+        self._journal = None
         if getattr(session, "supports_model_recovery", False) is True:
             self.thinking = session.thinking
             if pending is not None and self._pending_from_disk:
@@ -719,9 +723,19 @@ class SessionPersistenceController:
                 pending=pending, save_recovery=self.save_pending, display_text=text,
                 recovery_owner=owner,
             )
+        if getattr(session, "supports_turn_journal", False) is True:
+            key_path = self.entry.api_key_path
+            self._journal = TurnJournal(
+                self.store.base_dir, self.session_id, self.turn_count + 1, self.entry.id,
+                EvidencePolicy(api_key, (key_path.name,) if key_path else ()),
+            )
+            kwargs["journal"] = self._journal
         try:
             async with aclosing(session.run_turn(model_text or text, api_key, **kwargs)) as stream:
                 async for event in stream:
+                    if self._journal is not None and isinstance(event, (TurnFailed, TurnCancelled)):
+                        outcome = "failed" if isinstance(event, TurnFailed) else "cancelled"
+                        self._journal.stopped(outcome)
                     if (
                         isinstance(event, TurnCancelled) and self.pending is not None
                         and not self.preserve_pending_on_cancel
@@ -729,6 +743,8 @@ class SessionPersistenceController:
                         self.save_pending(None)
                     yield event
         finally:
+            if self._journal is not None:
+                self._journal.close()
             self.preserve_pending_on_cancel = False
 
     def commit_finished_turn(
@@ -794,6 +810,9 @@ class SessionPersistenceController:
             worktree=self._worktree_dict(),
             **extra,
         )
+        if self._journal is not None:
+            self._journal.committed()
+            self._journal = None
         self._buddy_positions.clear()
         if "checkpoint" in extra:
             self.checkpoint = checkpoint
