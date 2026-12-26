@@ -51,6 +51,7 @@ from .agent_progress import TurnProgress
 from .agent_progress_state import ProgressSnapshot
 from .agent_recovery import PendingRequest, SaveRecovery, schedule_retry, wait_for_retry
 from .agent_request_metrics import RequestTimer
+from .agent_response import ResponseContinuation
 from .agent_session_codec import new_session_id
 from .agent_subagent_roles import SubagentRoles, plan_roles
 from .agent_subagents import (
@@ -600,6 +601,7 @@ class AgentSession:
             retry_at = recovery.retry_at if recovery is not None else None
             report_retry = False
             transport = TransportRetries()
+            continuation = ResponseContinuation()
             while True:  # no request limit: until a final answer, cancel or error
                 # ``forced``: a steer ended the recovery wait before its deadline.
                 forced = False
@@ -627,8 +629,8 @@ class AgentSession:
                         yield SteerInjected(items=steers)
                 attempted = False
                 async for progress in compactor.process(
-                    self._history, self._primer_count, self._schemas(), self._adapter,
-                    api_key, self._thinking, self._cancel_event,
+                    continuation.history(self._history), self._primer_count,
+                    self._schemas(), self._adapter, api_key, self._thinking, self._cancel_event,
                     turn_start=len(snapshot), overflow_size=overflow_size,
                     project=self._project(),
                 ):
@@ -642,7 +644,9 @@ class AgentSession:
                     await save_boundary()
                     for ev in events:
                         yield ev
-                    request = compactor.prepare(self._history, self._primer_count, request.tools)
+                    request = compactor.prepare(
+                        continuation.history(self._history), self._primer_count, request.tools
+                    )
                 if self._cancel_event.is_set():
                     yield await self._cancel_turn(
                         snapshot, changes, injected_steers, turn_token
@@ -670,6 +674,7 @@ class AgentSession:
                 text_parts: list[str] = []
                 batch: list[AdapterToolCall | ToolCallInvalid] = []
                 assistant_message: Any = None
+                done = StreamDone()
                 failure: SnowError | None = None
                 redirected = visible = False
                 try:
@@ -695,8 +700,7 @@ class AgentSession:
                             text_parts.append(event.text)
                             yield TextDelta(event.text)
                         elif isinstance(event, AdapterThinkingDelta):
-                            # Display-only passthrough: reasoning never joins
-                            # text_parts, so the reply stays thought-free.
+                            # Display only. Keep reasoning out of the reply.
                             visible |= bool(event.text)
                             yield ThinkingDelta(event.text)
                         elif isinstance(event, ThinkingEnded):
@@ -706,7 +710,7 @@ class AgentSession:
                         elif isinstance(event, AssistantDone):
                             assistant_message = event.message
                         elif isinstance(event, StreamDone):
-                            # Billed usage survives a later turn rollback.
+                            done = event
                             self._usage_tracker.record_request(event.usage)
                             continue
                 except StopAsyncIteration:
@@ -764,28 +768,19 @@ class AgentSession:
                         details=failure.details,
                     )
                     return
+                text = "".join(text_parts)
+                step = None
+                if failure is None:
+                    try:
+                        step = continuation.finish(
+                            assistant_message, done, text, bool(batch), self._entry.id
+                        )
+                    except SnowError as err:
+                        failure = err
                 if failure is not None:
                     yield await self._fail_turn(
-                        failure.code,
-                        failure.message,
-                        failure.next_steps,
-                        snapshot,
-                        changes,
-                        injected_steers,
-                        turn_token,
-                        details=failure.details,
-                    )
-                    return
-                if assistant_message is None:
-                    yield await self._fail_turn(
-                        "model_stream_interrupted",
-                        f"The response stream of model {self._entry.id!r} ended"
-                        " without a complete assistant message.",
-                        ("Retry the task; if it persists, switch models.",),
-                        snapshot,
-                        changes,
-                        injected_steers,
-                        turn_token,
+                        failure.code, failure.message, failure.next_steps, snapshot,
+                        changes, injected_steers, turn_token, details=failure.details,
                     )
                     return
 
@@ -796,8 +791,13 @@ class AgentSession:
                         deferred=(), waiting=True,
                     )
                 retried = False
+                if step is None:
+                    yield UsageUpdated(self._usage_tracker.snapshot())
+                    continue
                 request_no += 1
-                response = normalize_neutral_message(assistant_message)
+                response, reply = step
+                if reply != text:
+                    yield TextDelta(reply)
                 if not batch:
                     index = len(self._history) - self._primer_count + len(response) - 1
                     response[-1] = replace(
@@ -835,7 +835,7 @@ class AgentSession:
                     if self._cancel_event.is_set():
                         yield await self._cancel_turn(snapshot, changes, injected_steers, turn_token)
                         return
-                    yield TurnFinished("".join(text_parts), finished_files, usage=commit())
+                    yield TurnFinished(reply, finished_files, usage=commit())
                     return
 
                 completed: dict[int, dict[str, Any]] = {}

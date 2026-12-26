@@ -384,6 +384,21 @@ def test_text_mode_renders_goal_summary(
 # ---- guardrails ---------------------------------------------------------------------
 
 
+def test_goal_empty_worker_reply_keeps_stop_details_and_files(
+    models_yaml: Path, workspace: Path, adapter_scripts, capsys
+) -> None:
+    adapter_scripts(lambda e: StepAdapter(e, [("write", "work.txt", "x"), ("say", "  ")]))
+    code, payload = json_out(
+        capsys, "agent", "run", "--goal", "task", "--config", str(models_yaml),
+        "--cwd", str(workspace), "--json",
+    )
+    assert code == 1 and payload["error"]["code"] == "model_empty_response"
+    details = payload["error"]["details"]
+    assert details["stop_reason"] == "unknown" and details["output_tokens"] is None
+    assert details["files"] == [{"path": "work.txt", "change": "created"}]
+    assert details["goal"]["status"] == "failed"
+
+
 def test_goal_max_rounds_guard(
     models_yaml: Path, workspace: Path, adapter_scripts, capsys
 ) -> None:

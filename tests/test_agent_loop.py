@@ -1998,6 +1998,77 @@ def _anthropic_tool_call_frames(name: str, arguments: str = '{"pattern":"*.md"}'
     ]
 
 
+def _anthropic_empty(reason="max_tokens") -> list[bytes]:
+    return [
+        _sse({"type": "message_start", "message": {"role": "assistant", "content": []}}),
+        _sse({"type": "message_delta", "delta": {"stop_reason": reason},
+              "usage": {"output_tokens": 32768}}),
+        _sse({"type": "message_stop"}),
+    ]
+
+
+def test_anthropic_continue_after_tool_without_replaying_or_saving_empty_step(
+    tmp_path, monkeypatch,
+):
+    fake = FakeAnthropicHttp().install(monkeypatch)
+    fake.responses = [
+        _anthropic_tool_call_frames("Bash", '{"command":"printf x >> count.txt"}'),
+        _anthropic_empty(), _anthropic_empty(), _anthropic_text_frames(),
+    ]
+    tools = WorkspaceTools(tmp_path)
+    session = AgentSession(ANTHROPIC_ENTRY, tools)
+    try:
+        events = _collect(session)
+    finally:
+        tools.close()
+    assert isinstance(events[-1], TurnFinished) and events[-1].reply == "hi"
+    assert events[-1].usage.session_requests == 4
+    assert events[-1].usage.session_usage.output_tokens == 65536
+    assert (tmp_path / "count.txt").read_text() == "x"
+    assert not any(isinstance(e, TransportRetry) for e in events)
+    roles = [m.role for m in session.conversation_history]
+    assert roles == ["user", "assistant", "tool", "assistant"]
+    assert session.conversation_history[-1].request_metrics.request_no == 2
+    for req in fake.requests[2:]:
+        result, prompt = json.loads(req.content)["messages"][-1]["content"]
+        assert result["type"] == "tool_result" and result["tool_use_id"] == "toolu_1"
+        assert prompt["type"] == "text" and "output limit" in prompt["text"]
+
+
+@pytest.mark.parametrize("reason", ["end_turn", "refusal", "https://private/key"])
+def test_anthropic_empty_without_output_limit_rolls_back_immediately(
+    tmp_path, monkeypatch, reason,
+):
+    fake = FakeAnthropicHttp().install(monkeypatch)
+    fake.responses = [_anthropic_empty(reason)]
+    session = AgentSession(ANTHROPIC_ENTRY, WorkspaceTools(tmp_path))
+    failure = _collect(session)[-1]
+    assert isinstance(failure, TurnFailed) and failure.code == "model_empty_response"
+    assert failure.details == {
+        "stop_reason": "unknown" if reason.startswith("https") else reason,
+        "output_tokens": 32768,
+    }
+    assert len(fake.requests) == 1 and not session.conversation_history
+
+
+def test_truncated_thinking_then_tool_resets_continuations(tmp_path, monkeypatch):
+    thought = NeutralMessage("assistant", (ThinkingPart("private"), TextPart("  ")))
+    empty = [
+        AdapterThinkingDelta("private"), AdapterTextDelta("  "),
+        AssistantDone(thought), StreamDone(stop_reason="length"),
+    ]
+    call = AdapterToolCall("one", "Glob", {"pattern": "*.md"})
+    tool = [*_tool_request(call), StreamDone(stop_reason="length")]
+    script = [empty, empty, tool, empty, empty, _final("done")]
+    session, fake, _ = _make_session(tmp_path, monkeypatch, script)
+    events = _collect(session)
+    assert isinstance(events[-1], TurnFinished) and events[-1].reply == "done"
+    assert sum(isinstance(e, ToolCallFinished) for e in events) == 1
+    assert len(fake.requests) == 6
+    assert fake.requests[3]["history"][-1]["role"] == "tool"
+    assert "private" not in repr(session.conversation_history)
+
+
 @pytest.mark.parametrize("recovers", [True, False])
 def test_anthropic_529_retries_only_request_after_bash(tmp_path, monkeypatch, recovers):
     monkeypatch.setattr(agent_transport_retry, "HTTP_529_DELAYS_S", (0, 0, 0))

@@ -530,6 +530,28 @@ def test_tool_names_arrive_declared(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 # ---- agent session round trip -----------------------------------------------------------
 
 
+def test_incomplete_status_on_completed_frame_continues_to_snapshot_only_text(
+    tmp_path, monkeypatch,
+):
+    fake = FakeHttp().install(monkeypatch)
+    truncated = _completed()
+    truncated["response"].update(
+        status="incomplete", incomplete_details={"reason": "max_output_tokens"}
+    )
+    answer = _completed(None)
+    answer["response"]["output"] = [
+        {"type": "message", "content": [{"type": "output_text", "text": "answer"}]}
+    ]
+    fake.responses = [_sse([_summary("private"), truncated]), _sse([answer])]
+    session = AgentSession(OPENAI_ENTRY, WorkspaceTools(tmp_path))
+    events = asyncio.run(_run_all(session.run_turn("task", "key-1")))
+    assert isinstance(events[-1], TurnFinished) and events[-1].reply == "answer"
+    assert events[-1].usage.session_usage.output_tokens == 350
+    assert len(fake.requests) == 2
+    assert "private" not in repr(_body(fake, 1)["input"])
+    assert session.conversation_history[-1].parts == (TextPart("answer"),)
+
+
 def test_agent_session_tool_round_trip_over_responses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

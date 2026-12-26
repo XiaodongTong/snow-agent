@@ -567,6 +567,8 @@ class GoalRunner:
                 terminal.message,
                 next_steps=tuple(terminal.next_steps or ()),
                 details={
+                    **{key: value for key, value in (terminal.details or {}).items()
+                       if key in ("stop_reason", "status", "output_tokens")},
                     "files": _files_payload(tuple(terminal.files)),
                     **({"recovery": terminal.recovery.public()} if terminal.recovery else {}),
                 },
