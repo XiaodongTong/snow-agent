@@ -1,11 +1,9 @@
-"""Desktop notifications: terminal sequences, osascript delivery and the rules of
-each entry point.
+"""Desktop notifications: terminal sequences and the rules of each entry point.
 
-The real ``osascript`` is never spawned and nothing reaches a terminal.
-``delivered`` makes the module believe it runs on a Mac without a terminal it
-can address and records what ``osascript`` would post; ``terminal`` records the
-sequence a terminal with its own notifications receives instead. The delivery
-tests replace ``subprocess.run`` to check the script being handed over.
+Nothing reaches a terminal. ``delivered`` makes the module believe it runs in
+iTerm2 and records the ``(body, subtitle)`` of each notification it hands
+over; ``terminal`` records the raw sequence a terminal with its own
+notifications receives instead.
 """
 
 from __future__ import annotations
@@ -13,9 +11,7 @@ from __future__ import annotations
 import base64
 import io
 import os
-import subprocess
 import sys
-import threading
 from pathlib import Path
 from typing import Any
 
@@ -38,40 +34,6 @@ from test_agent_cli import cli, models_yaml, scripted_session, workspace  # noqa
 from test_agent_goal_cli import StepAdapter, adapter_scripts  # noqa: F401
 
 
-def record_notifications(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
-    """Make the module believe it runs on a Mac and record what it would post.
-
-    The terminal stays unidentified, so every notification takes the
-    ``osascript`` path whatever terminal runs the test suite.
-    """
-    monkeypatch.setattr(agent_notify, "_SUPPORTED", True)
-    monkeypatch.delenv("SNOW_AGENT_NOTIFY", raising=False)
-    monkeypatch.delenv("TERM_PROGRAM", raising=False)
-    posted: list[tuple[str, str]] = []
-    monkeypatch.setattr(
-        agent_notify, "_post", lambda body, subtitle: not posted.append((body, subtitle))
-    )
-    return posted
-
-
-@pytest.fixture
-def delivered(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
-    """Record each ``(body, subtitle)`` ``osascript`` would post."""
-    return record_notifications(monkeypatch)
-
-
-@pytest.fixture
-def terminal(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Make the module believe it runs on a Mac and collect what the terminal gets."""
-    written: list[str] = []
-    monkeypatch.setattr(agent_notify, "_SUPPORTED", True)
-    monkeypatch.delenv("SNOW_AGENT_NOTIFY", raising=False)
-    monkeypatch.setattr(
-        agent_notify, "_write_tty", lambda sequence: not written.append(sequence)
-    )
-    return written
-
-
 def _in_terminal(monkeypatch: pytest.MonkeyPatch, program: str) -> None:
     """Run outside tmux and screen inside the terminal ``TERM_PROGRAM`` names."""
     for name in ("TMUX", "STY"):
@@ -79,8 +41,51 @@ def _in_terminal(monkeypatch: pytest.MonkeyPatch, program: str) -> None:
     monkeypatch.setenv("TERM_PROGRAM", program)
 
 
-def _unexpected_post(body: str, subtitle: str) -> bool:
-    raise AssertionError(f"osascript posted although the terminal has its own: {body!r}")
+def _on_a_mac(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the module believe it runs on a Mac with the switch left on."""
+    monkeypatch.setattr(agent_notify, "_SUPPORTED", True)
+    monkeypatch.delenv("SNOW_AGENT_NOTIFY", raising=False)
+
+
+def _decode(sequence: str) -> tuple[str, str]:
+    """The ``(body, subtitle)`` an iTerm2 notification sequence carries."""
+    payload = sequence.removeprefix("\x1b]1337;Notification=").removesuffix("\x1b\\")
+    fields = dict(part.split("=", 1) for part in payload.split(";"))
+    body = base64.b64decode(fields["message"]).decode()
+    subtitle = base64.b64decode(fields.get("subtitle", "")).decode()
+    return body, subtitle
+
+
+def record_notifications(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    """Make the module believe it runs in iTerm2 and record what it tells it.
+
+    Returns the ``(body, subtitle)`` of each notification, whatever terminal
+    runs the test suite.
+    """
+    posted: list[tuple[str, str]] = []
+    _in_terminal(monkeypatch, "iTerm.app")
+    _on_a_mac(monkeypatch)
+    monkeypatch.setattr(
+        agent_notify, "_write_tty", lambda sequence: not posted.append(_decode(sequence))
+    )
+    return posted
+
+
+@pytest.fixture
+def delivered(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    """Record each ``(body, subtitle)`` a terminal with its own notifications gets."""
+    return record_notifications(monkeypatch)
+
+
+@pytest.fixture
+def terminal(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Make the module believe it runs on a Mac and collect what the terminal gets."""
+    written: list[str] = []
+    _on_a_mac(monkeypatch)
+    monkeypatch.setattr(
+        agent_notify, "_write_tty", lambda sequence: not written.append(sequence)
+    )
+    return written
 
 
 def _unexpected_tty(sequence: str) -> bool:
@@ -120,9 +125,8 @@ def test_iterm_gets_a_notification_with_its_own_title(
     terminal: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _in_terminal(monkeypatch, "iTerm.app")
-    monkeypatch.setattr(agent_notify, "_post", _unexpected_post)
 
-    assert post_notification('  said "hi"\n ', subtitle="ws", background=True) is True
+    assert post_notification('  said "hi"\n ', subtitle="ws") is True
 
     assert terminal == [
         "\x1b]1337;Notification=title=c25vdy1hZ2VudA==;subtitle=d3M="
@@ -135,10 +139,9 @@ def test_osc9_terminals_get_the_message(
     terminal: list[str], monkeypatch: pytest.MonkeyPatch, program: str
 ) -> None:
     _in_terminal(monkeypatch, program)
-    monkeypatch.setattr(agent_notify, "_post", _unexpected_post)
 
     assert post_notification("Reply finished", subtitle="ws") is True
-    assert post_notification("Goal paused", background=True) is True
+    assert post_notification("Goal paused") is True
 
     assert terminal == [
         "\x1b]9;snow-agent [ws]: Reply finished\x1b\\",
@@ -156,31 +159,26 @@ def test_osc9_terminals_get_the_message(
         ("WezTerm", "STY"),
     ],
 )
-def test_other_terminals_and_multiplexers_post_through_osascript(
-    delivered: list[tuple[str, str]],
-    monkeypatch: pytest.MonkeyPatch,
-    program: str,
-    multiplexer: str | None,
+def test_other_terminals_and_multiplexers_get_nothing(
+    terminal: list[str], monkeypatch: pytest.MonkeyPatch, program: str, multiplexer: str | None
 ) -> None:
+    """A terminal that cannot post the notification itself is told nothing."""
     _in_terminal(monkeypatch, program)
     monkeypatch.setattr(agent_notify, "_write_tty", _unexpected_tty)
     if multiplexer is not None:
         monkeypatch.setenv(multiplexer, "/tmp/socket,1,0")
 
-    assert post_notification("Reply finished", subtitle="ws", background=True) is True
+    assert post_notification("Reply finished", subtitle="ws") is False
 
-    assert delivered == [("Reply finished", "ws")]
+    assert terminal == []
 
 
-def test_a_terminal_that_cannot_be_written_falls_back_to_osascript(
-    delivered: list[tuple[str, str]], monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_terminal_that_cannot_be_written_gets_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     _in_terminal(monkeypatch, "iTerm.app")
+    _on_a_mac(monkeypatch)
     monkeypatch.setattr(agent_notify, "_write_tty", lambda sequence: False)
 
-    assert post_notification("Reply finished", background=True) is True
-
-    assert delivered == [("Reply finished", "")]
+    assert post_notification("Reply finished") is False
 
 
 def test_the_switch_also_keeps_the_terminal_sequence_out(
@@ -205,6 +203,19 @@ def test_the_text_cannot_end_the_sequence_early(
     assert terminal == ["\x1b]9;snow-agent [ws]: done\\ bell\x1b\\"]
 
 
+def test_long_text_is_cut_and_control_characters_are_dropped(
+    terminal: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _in_terminal(monkeypatch, "iTerm.app")
+
+    body = 'said "hi"\x00 ' + "x" * 300
+    subtitle = "ws\x00name" + "y" * 80
+
+    assert post_notification(body, subtitle=subtitle) is True
+
+    assert terminal == [_rich('said "hi" ' + "x" * 190, "wsname" + "y" * 54)]
+
+
 def test_the_sequence_reaches_the_terminal_device_itself(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -223,11 +234,25 @@ def test_the_sequence_reaches_the_terminal_device_itself(
     assert agent_notify._write_tty("x") is False
 
 
+def test_a_failed_write_never_reaches_the_caller(monkeypatch: pytest.MonkeyPatch) -> None:
+    def lost(fd: int, data: bytes) -> int:
+        raise OSError("terminal went away")
+
+    master, slave = os.openpty()
+    try:
+        monkeypatch.setattr(agent_notify, "_TTY", os.ttyname(slave))
+        monkeypatch.setattr(agent_notify.os, "write", lost)
+
+        assert agent_notify._write_tty("\x1b]9;hi\x1b\\") is False
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
 def test_chat_and_run_rules_feed_the_terminal_the_same_news(
     terminal: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _in_terminal(monkeypatch, "iTerm.app")
-    monkeypatch.setattr(agent_notify, "_post", _unexpected_post)
 
     assert notify_chat_turn("failed", error=_error("model_rate_limited"), workspace="/w") is True
     assert notify_chat_turn("cancelled", workspace="/w") is False
@@ -243,7 +268,7 @@ def test_chat_and_run_rules_feed_the_terminal_the_same_news(
     ]
 
 
-# ---- osascript delivery ----------------------------------------------------------
+# ---- platforms and the switch ----------------------------------------------------
 
 
 def test_other_platforms_and_the_switch_stay_silent(
@@ -261,85 +286,10 @@ def test_other_platforms_and_the_switch_stay_silent(
     assert delivered == [("Task finished", "")]
 
 
-def test_post_hands_a_quoted_script_to_osascript(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    calls: list[dict[str, Any]] = []
-
-    def fake_run(argv: list[str], **kwargs: Any) -> Any:
-        calls.append({"argv": argv, **kwargs})
-        return subprocess.CompletedProcess(argv, 0)
-
-    monkeypatch.setattr(agent_notify, "_SUPPORTED", True)
-    monkeypatch.delenv("SNOW_AGENT_NOTIFY", raising=False)
-    monkeypatch.setattr(agent_notify.subprocess, "run", fake_run)
-    body = '  said "hi"\nand \\ this\x07 ' + "x" * 300
-
-    assert post_notification(body, subtitle="ws\x00name") is True
-
-    assert len(calls) == 1
-    argv = calls[0]["argv"]
-    assert argv[:2] == ["/usr/bin/osascript", "-e"]
-    assert argv[2] == (
-        'display notification "said \\"hi\\" and \\\\ this '
-        + "x" * 179
-        + '" with title "snow-agent" subtitle "wsname"'
-    )
-    assert calls[0]["stdin"] is subprocess.DEVNULL
-    assert calls[0]["stdout"] is subprocess.DEVNULL
-    assert calls[0]["stderr"] is subprocess.DEVNULL
-    assert calls[0]["timeout"] == agent_notify._TIMEOUT_SECONDS
-    assert calls[0]["check"] is False
-
-
-def test_post_failures_never_reach_the_caller(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(agent_notify, "_SUPPORTED", True)
-    monkeypatch.delenv("SNOW_AGENT_NOTIFY", raising=False)
-    for outcome in (OSError("no osascript"), subprocess.TimeoutExpired("osascript", 5)):
-        monkeypatch.setattr(
-            agent_notify.subprocess,
-            "run",
-            lambda *a, _outcome=outcome, **k: (_ for _ in ()).throw(_outcome),
-        )
-        assert post_notification("Task finished") is False
-    monkeypatch.setattr(
-        agent_notify.subprocess, "run", lambda argv, **k: subprocess.CompletedProcess(argv, 1)
-    )
-    assert post_notification("Task finished") is False
-
-
 def test_a_body_without_printable_text_is_dropped(delivered: list[tuple[str, str]]) -> None:
     assert post_notification(" \n\t\x00") is False
     assert post_notification("", subtitle="ws") is False
     assert delivered == []
-
-
-def test_background_delivery_leaves_the_caller_thread(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(agent_notify, "_SUPPORTED", True)
-    monkeypatch.delenv("SNOW_AGENT_NOTIFY", raising=False)
-    monkeypatch.delenv("TERM_PROGRAM", raising=False)
-    done = threading.Event()
-    threads: list[threading.Thread] = []
-
-    def slow_post(body: str, subtitle: str) -> bool:
-        done.wait(2)
-        return True
-
-    real_thread = threading.Thread
-    monkeypatch.setattr(agent_notify, "_post", slow_post)
-    monkeypatch.setattr(
-        agent_notify.threading,
-        "Thread",
-        lambda *a, **k: threads.append(real_thread(*a, **k)) or threads[-1],
-    )
-
-    assert post_notification("Reply finished", background=True) is True
-    assert not done.is_set() and threads[0].daemon is True
-    done.set()
-    threads[0].join(2)
-    assert not threads[0].is_alive()
 
 
 # ---- agent run ------------------------------------------------------------------
@@ -434,11 +384,9 @@ def test_agent_run_leaves_its_output_alone_when_iterm_posts_the_notification(
 ) -> None:
     """The sequence goes to the terminal device, never into the text on stdout."""
     written: list[str] = []
-    monkeypatch.setattr(agent_notify, "_SUPPORTED", True)
-    monkeypatch.delenv("SNOW_AGENT_NOTIFY", raising=False)
     _in_terminal(monkeypatch, "iTerm.app")
+    _on_a_mac(monkeypatch)
     monkeypatch.setattr(agent_notify, "_write_tty", lambda sequence: not written.append(sequence))
-    monkeypatch.setattr(agent_notify, "_post", _unexpected_post)
     _terminal_stdout(monkeypatch)
     scripted_session([AdapterTextDelta("Just talking"), TurnFinished("all good", ())])
 
@@ -447,6 +395,21 @@ def test_agent_run_leaves_its_output_alone_when_iterm_posts_the_notification(
     assert code == 0 and err == "" and "all good" in out
     assert "\x1b" not in out
     assert written == [_rich("Task finished", "ws")]
+
+
+def test_agent_run_stays_silent_in_a_terminal_without_its_own_notifications(
+    models_yaml: Path, workspace: Path, scripted_session, capsys, monkeypatch
+) -> None:
+    """IDE terminals and the rest are told nothing; the run itself is unaffected."""
+    _in_terminal(monkeypatch, "vscode")
+    _on_a_mac(monkeypatch)
+    monkeypatch.setattr(agent_notify, "_write_tty", _unexpected_tty)
+    _terminal_stdout(monkeypatch)
+    scripted_session([AdapterTextDelta("Just talking"), TurnFinished("all good", ())])
+
+    code, out, err = cli(capsys, *_run_args(models_yaml, workspace, "Say something"))
+
+    assert code == 0 and err == "" and "all good" in out
 
 
 def test_agent_run_announces_a_failure_with_its_code(
